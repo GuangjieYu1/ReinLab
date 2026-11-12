@@ -4,15 +4,21 @@
  * 自写确定性强（同一个 seed 出同一张图）、能直接测。坐标是平面 km。
  */
 
+export type Direction = 'north' | 'south' | 'east' | 'west' | 'northeast' | 'northwest' | 'southeast' | 'southwest';
+export type MapPlace = { name: string; direction?: Direction; at?: [number, number]; kind?: 'city' | 'landmark' | 'region' };
 export type MapSpec = {
   name: string;
   widthKm: number;
   heightKm: number;
   seed?: number;
-  /** 0–1：水域占比基调（越大海越多）。 */
   sea?: number;
-  mountains?: number;
-  cities?: string[];
+  /** 山脉：数字=数量，或方位（把山放在那一侧）。 */
+  mountains?: number | Direction | Direction[];
+  /** 海/水：方位（海放在那一侧的边缘）。 */
+  seaSide?: Direction;
+  cities?: (string | MapPlace)[];
+  /** 道路：生成连接主要地点的道路（默认 true）。 */
+  roads?: boolean;
 };
 
 const rand = (seed: number) => {
@@ -25,9 +31,27 @@ const rand = (seed: number) => {
 
 const ring = (points: [number, number][]) => ({ type: 'Polygon' as const, coordinates: [[...points, points[0]!]] });
 
+const anchorOf = (direction: Direction | undefined, width: number, height: number): [number, number] => {
+  const cx = width / 2;
+  const cy = height / 2;
+  const ax = width * 0.3;
+  const ay = height * 0.3;
+  switch (direction) {
+    case 'north': return [cx, cy + ay];
+    case 'south': return [cx, cy - ay];
+    case 'east': return [cx + ax, cy];
+    case 'west': return [cx - ax, cy];
+    case 'northeast': return [cx + ax, cy + ay];
+    case 'northwest': return [cx - ax, cy + ay];
+    case 'southeast': return [cx + ax, cy - ay];
+    case 'southwest': return [cx - ax, cy - ay];
+    default: return [cx, cy];
+  }
+};
+
 export function generateMap(spec: MapSpec): {
   bounds: [number, number, number, number];
-  layers: { land: object; water: object; relief: object; labels: object };
+  layers: { land: object; water: object; relief: object; labels: object; roads: object };
   name: string;
 } {
   const width = Math.max(20, spec.widthKm);
@@ -52,8 +76,9 @@ export function generateMap(spec: MapSpec): {
   // 水：内部湖泊 + 一条大河
   const sea = spec.sea ?? 0.25;
   const lakes = Array.from({ length: 1 + Math.round(sea * 3) }, () => {
-    const cx = width * (0.2 + random() * 0.6);
-    const cy = height * (0.2 + random() * 0.6);
+    const anchor = spec.seaSide ? anchorOf(spec.seaSide, width, height) : null;
+    const cx = anchor ? Math.min(width * 0.85, Math.max(width * 0.15, anchor[0] + (random() - 0.5) * width * 0.2)) : width * (0.2 + random() * 0.6);
+    const cy = anchor ? Math.min(height * 0.85, Math.max(height * 0.15, anchor[1] + (random() - 0.5) * height * 0.2)) : height * (0.2 + random() * 0.6);
     const r = Math.min(width, height) * (0.03 + random() * 0.05);
     return {
       type: 'Feature',
@@ -70,9 +95,15 @@ export function generateMap(spec: MapSpec): {
     features: [...lakes, { type: 'Feature', properties: { kind: 'river' }, geometry: { type: 'LineString', coordinates: river } }],
   };
   // 地形：几条山脉带
-  const ranges = Array.from({ length: 1 + Math.round((spec.mountains ?? 0.4) * 3) }, () => {
-    const cx = width * (0.2 + random() * 0.6);
-    const cy = height * (0.2 + random() * 0.6);
+  const mountainDirs: Direction[] = Array.isArray(spec.mountains)
+    ? spec.mountains
+    : typeof spec.mountains === 'string'
+      ? [spec.mountains]
+      : [];
+  const ranges = Array.from({ length: Array.isArray(spec.mountains) || typeof spec.mountains === 'string' ? Math.max(1, mountainDirs.length) : 1 + Math.round((spec.mountains ?? 0.4) * 3) }, (_, index) => {
+    const anchor = mountainDirs.length ? anchorOf(mountainDirs[index % mountainDirs.length], width, height) : null;
+    const cx = anchor ? Math.min(width * 0.85, Math.max(width * 0.15, anchor[0] + (random() - 0.5) * width * 0.12)) : width * (0.2 + random() * 0.6);
+    const cy = anchor ? Math.min(height * 0.85, Math.max(height * 0.15, anchor[1] + (random() - 0.5) * height * 0.12)) : height * (0.2 + random() * 0.6);
     const rx = width * (0.08 + random() * 0.1);
     const ry = height * (0.03 + random() * 0.05);
     return {
@@ -86,16 +117,37 @@ export function generateMap(spec: MapSpec): {
     };
   });
   const relief = { type: 'FeatureCollection', features: ranges };
-  const cityNames = spec.cities?.length ? spec.cities : ['临川城', '北山关', '渡口镇', '西岭寨', '南浦港'];
+  const places: MapPlace[] = (spec.cities?.length ? spec.cities : ['临川城', '北山关', '渡口镇', '西岭寨', '南浦港']).map((item, index) =>
+    typeof item === 'string' ? { name: item, kind: index === 0 ? 'city' : 'city' } : item,
+  );
+  const labelPoints = places.map((place, index) => {
+    const base = place.at ?? anchorOf(place.direction, width, height);
+    // 没给坐标也没给方位时随机撒；给了方位的只加一点点抖动，保证「在北边」还在北边
+    const jitter = place.at || place.direction ? 0 : 1;
+    const x = Number(Math.min(width * 0.95, Math.max(width * 0.05, base[0] + (jitter ? (random() - 0.5) * width * 0.5 : (random() - 0.5) * width * 0.04))).toFixed(2));
+    const y = Number(Math.min(height * 0.95, Math.max(height * 0.05, base[1] + (jitter ? (random() - 0.5) * height * 0.5 : (random() - 0.5) * height * 0.04))).toFixed(2));
+    return { place, index, point: [x, y] as [number, number] };
+  });
   const labels = {
     type: 'FeatureCollection',
-    features: cityNames.map((name, index) => ({
+    features: labelPoints.map(({ place, index, point }) => ({
       type: 'Feature',
-      properties: { name, kind: index === 0 ? 'city' : index === 1 ? 'landmark' : 'city' },
-      geometry: { type: 'Point', coordinates: [Number((width * (0.15 + random() * 0.7)).toFixed(2)), Number((height * (0.15 + random() * 0.7)).toFixed(2))] },
+      properties: { name: place.name, kind: place.kind ?? (index === 0 ? 'city' : 'city') },
+      geometry: { type: 'Point', coordinates: point },
     })),
   };
-  return { bounds, layers: { land, water, relief, labels }, name: spec.name };
+  // 道路：主要地点之间连一条折线（弯曲一点，避免全直线）
+  const roadFeatures: object[] = [];
+  if (spec.roads !== false) {
+    for (let i = 1; i < labelPoints.length; i += 1) {
+      const a = labelPoints[i - 1]!.point;
+      const b = labelPoints[i]!.point;
+      const mid: [number, number] = [Number(((a[0] + b[0]) / 2 + (random() - 0.5) * width * 0.05).toFixed(2)), Number(((a[1] + b[1]) / 2 + (random() - 0.5) * height * 0.05).toFixed(2))];
+      roadFeatures.push({ type: 'Feature', properties: { kind: 'road', name: `${labelPoints[i - 1]!.place.name}—${labelPoints[i]!.place.name}` }, geometry: { type: 'LineString', coordinates: [a, mid, b] } });
+    }
+  }
+  const roads = { type: 'FeatureCollection', features: roadFeatures };
+  return { bounds, layers: { land, water, relief, labels, roads }, name: spec.name };
 }
 
 /** 平面坐标里算出这个底图的推荐比例（km 每单位 = 1，因为本身就是 km）。 */

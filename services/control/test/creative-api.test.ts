@@ -2583,3 +2583,46 @@ describe("MVP-3 3A：白模与镜头", () => {
     expect(after.shots[0].preview.url).toBe(body.url);
   });
 });
+
+describe("§15 接受底图提议后道路进路网", () => {
+  it("world.set basemap 带 roads 层 → creative_edge 写入 generated 边，network 标 generated", async () => {
+    const assetId = randomUUID();
+    const roads = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { kind: "road" },
+          geometry: { type: "LineString", coordinates: [[10, 10], [50, 50], [90, 20]] },
+        },
+      ],
+    };
+    await admin.query("insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)", [
+      assetId, A, dossierA, "测试道路", "geojson", JSON.stringify(roads),
+    ]);
+    const before = (await (await api(`/v1/creative/worlds/${dossierA}`)).json()).world.revision;
+    const applied = await ops({
+      baseRevision: before,
+      ops: [
+        {
+          op: "world.set",
+          patch: {
+            basemap: {
+              kind: "fictional", source: "generated", name: "测试架空底图", bounds: [0, 0, 100, 100],
+              scaleKnown: true,
+              layers: { land: null, water: null, relief: null, labels: null, image: null, roads: assetId },
+              credit: null,
+            },
+          },
+        },
+      ],
+    });
+    const appliedText = await applied.text();
+    expect(applied.status, appliedText.slice(0, 300)).toBe(200);
+    const edges = await admin.query("select count(*)::int n from creative_edge where account_id=$1 and dossier_id=$2 and kind='generated'", [A, dossierA]);
+    expect(edges.rows[0].n).toBe(2);
+    const snapshot = await (await api(`/v1/creative/worlds/${dossierA}`)).json();
+    expect(snapshot.world.basemap.kind).toBe("fictional");
+    expect(snapshot.world.network.sources.some((source: { kind: string }) => source.kind === "generated")).toBe(true);
+  });
+});

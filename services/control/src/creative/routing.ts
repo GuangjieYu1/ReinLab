@@ -108,6 +108,7 @@ async function nearestNode(
   input: { account: string; dossier: string },
   point: [number, number],
   filter: EdgeFilter,
+  planar = false,
 ): Promise<{ node: string; meters: number } | null> {
   const result = await client.query<{ node: string; meters: number }>(
     `with valid as (
@@ -119,7 +120,7 @@ async function nearestNode(
        select target node, st_endpoint(geom) geom from valid
      )
      select node::text node,
-            st_distance(geom::geography, st_setsrid(st_makepoint($3,$4),4326)::geography) meters
+            ${planar ? 'st_distance(geom, st_setsrid(st_makepoint($3,$4),4326)) * 1000' : 'st_distance(geom::geography, st_setsrid(st_makepoint($3,$4),4326)::geography)'} meters
        from nodes order by meters asc limit 1`,
     [input.account, input.dossier, point[0], point[1]],
   );
@@ -222,8 +223,9 @@ export async function routeOnNetwork(
     return { kind: 'none', path: null, distanceKm: null, durationMin: null, failure: `「${request.to.label}」没有坐标，接不上路网。` };
 
   const filter: EdgeFilter = { networks, at: request.at, closedOsmIds: closedOsmIdsAt(input.document, request.at) };
-  const start = await nearestNode(client, input, request.from.point, filter);
-  const finish = await nearestNode(client, input, request.to.point, filter);
+  const planar = input.document.basemap?.kind === 'fictional';
+  const start = await nearestNode(client, input, request.from.point, filter, planar);
+  const finish = await nearestNode(client, input, request.to.point, filter, planar);
   if (!start || !finish)
     return { kind: 'none', path: null, distanceKm: null, durationMin: null, failure: '这一刻的路网上没有这类边，先在右栏导入路网或加改造层。' };
   if (start.meters > SNAP_MAX_METERS)
@@ -244,7 +246,6 @@ export async function routeOnNetwork(
       failure: `「${request.from.label}」到「${request.to.label}」这一刻在路网里不连通（可能被拆桥、封路或本来就没路）。`,
     };
   const path = assemblePath(edges, request.from.point, request.to.point);
-  const planar = input.document.basemap?.kind === 'fictional';
   const distanceKm = Math.round(pathDistanceKm(path, planar) * 1000) / 1000;
   return {
     kind: 'network',

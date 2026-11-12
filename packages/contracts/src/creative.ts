@@ -50,7 +50,7 @@ export type Calendar = { id: string; name: string; kind: 'gregorian' | 'chinese_
 export type NetworkStatus = {
   state: 'none' | 'importing' | 'ready' | 'failed';
   sources: {
-    kind: 'osm' | 'azgaar' | 'manual';
+    kind: 'osm' | 'azgaar' | 'manual' | 'found' | 'generated';
     bbox?: [number, number, number, number];
     edges: number;
     importedAt: CreativeIso;
@@ -76,6 +76,8 @@ export type CreativeBasemap =
         relief: string | null;
         labels: string | null;
         image: string | null;
+        /** §15：道路（GeoJSON LineString），接受到底图时写进路网。 */
+        roads?: string | null;
       };
       credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
     };

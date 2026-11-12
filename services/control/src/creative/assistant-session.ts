@@ -123,8 +123,27 @@ const TOOLS_BASEMAP: ToolDef[] = [
         heightKm: { type: 'number' },
         seed: { type: 'number' },
         sea: { type: 'number', description: '0–1，越大海越多' },
-        mountains: { type: 'number', description: '0–1，山地占比' },
-        cities: { type: 'array', items: { type: 'string' } },
+        mountains: { description: '数量或方位：把山放在那一侧（north/east/…）' },
+        cities: {
+          type: 'array',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  direction: { type: 'string', enum: ['north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'] },
+                  at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+                  kind: { type: 'string', enum: ['city', 'landmark', 'region'] },
+                },
+                required: ['name'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        seaSide: { type: 'string', enum: ['north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'] },
       },
       required: ['name', 'widthKm', 'heightKm'],
       additionalProperties: false,
@@ -144,6 +163,7 @@ const TOOLS_BASEMAP: ToolDef[] = [
         relief: { type: 'string' },
         labels: { type: 'string' },
         image: { type: 'string' },
+        roads: { type: 'string', description: '道路层 assetId（generate_map 返回的 roads 层）' },
         source: { type: 'string', enum: ['found', 'generated'] },
         scaleKnown: { type: 'boolean' },
         creditTitle: { type: 'string' },
@@ -991,8 +1011,22 @@ export async function runTool(
         heightKm: Number(call.input.heightKm ?? 400),
         ...(call.input.seed !== undefined ? { seed: Number(call.input.seed) } : {}),
         ...(call.input.sea !== undefined ? { sea: Number(call.input.sea) } : {}),
-        ...(call.input.mountains !== undefined ? { mountains: Number(call.input.mountains) } : {}),
-        ...(Array.isArray(call.input.cities) ? { cities: call.input.cities.map(String) } : {}),
+        ...(call.input.mountains !== undefined ? { mountains: call.input.mountains as never } : {}),
+        ...(call.input.seaSide ? { seaSide: call.input.seaSide as never } : {}),
+        ...(Array.isArray(call.input.cities)
+          ? {
+              cities: (call.input.cities as (string | Record<string, unknown>)[]).map((item) =>
+                typeof item === 'string'
+                  ? item
+                  : {
+                      name: String(item.name ?? '地点'),
+                      ...(item.direction ? { direction: item.direction as never } : {}),
+                      ...(Array.isArray(item.at) ? { at: item.at as [number, number] } : {}),
+                      ...(item.kind ? { kind: item.kind as never } : {}),
+                    },
+              ),
+            }
+          : {}),
       });
       const ids: Record<string, string> = {};
       for (const [layer, data] of Object.entries(generated.layers)) {

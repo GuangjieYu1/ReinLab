@@ -21,7 +21,7 @@ import { runCheck } from './check';
 import { appendEvents, cursorOf } from './events';
 import { buildLegs, routingSignatureOf } from './routing';
 import { buildTracks, type TrackRange } from './tracks';
-import { edgeCount, fetchOsmEdges, importAzgaar, insertEdges, syncEditEdges, type OverpassTransport } from './network';
+import { edgeCount, fetchOsmEdges, importAzgaar, importBasemapRoads, insertEdges, syncEditEdges, type OverpassTransport } from './network';
 import { applyOps, currentWhitebox, emptyDocument, worldOf, type CreativeDocument } from './world';
 import { diffDocuments } from './items';
 import { selectedPortraits } from './asset-query';
@@ -280,6 +280,10 @@ export async function applyBatch(
   const outcome = applyOps(state.document, request.ops, { actor: request.actor });
   const revision = state.revision + 1;
   const now = new Date().toISOString();
+  // 架空底图自带的道路层：接受到底图时写进路网（平面 km）
+  await importBasemapRoads(client, { account, dossier, revision }, outcome.next).catch((error: unknown) => {
+    console.error(JSON.stringify({ code: 'BASEMAP_ROADS_FAILED', message: String((error as Error)?.message ?? error).slice(0, 160) }));
+  });
 
   await client.query(
     'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',

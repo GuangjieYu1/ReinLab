@@ -283,3 +283,19 @@ describe("地图源转平面坐标（§15）", () => {
     expect(result.bounds[2] - result.bounds[0]).toBeCloseTo(94.93, 0);
   });
 });
+
+describe("按作者方位放地点（§15）", () => {
+  it("北 = y 大、东南 = x 大 y 小；同 seed 稳定", async () => {
+    const { generateMap } = await import("../src/creative/basemap-gen");
+    const map = generateMap({
+      name: "中土", widthKm: 600, heightKm: 400, seed: 7,
+      cities: [{ name: "瑞文戴尔", direction: "north" }, { name: "刚铎", direction: "southeast" }],
+    });
+    const labels = (map.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: [number, number] } }[] }).features;
+    const north = labels.find((f) => f.properties.name === "瑞文戴尔")!.geometry.coordinates;
+    const southeast = labels.find((f) => f.properties.name === "刚铎")!.geometry.coordinates;
+    expect(north[1]).toBeGreaterThan(200);      // 北：y > 中心
+    expect(southeast[0]).toBeGreaterThan(300);  // 东南：x > 中心
+    expect(southeast[1]).toBeLessThan(200);     // 且 y < 中心
+  });
+});
