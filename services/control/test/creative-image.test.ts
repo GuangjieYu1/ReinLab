@@ -299,3 +299,31 @@ describe("按作者方位放地点（§15）", () => {
     expect(southeast[1]).toBeLessThan(200);     // 且 y < 中心
   });
 });
+
+describe("单条 travel 事件就是一段行程（§15）", () => {
+  it("planLegs 给出 1 段：fromId → toId，start 作为出发时间", async () => {
+    const { planLegs } = await import("../src/creative/routing");
+    const { emptyDocument } = await import("../src/creative/world");
+    const document = emptyDocument("行程测试");
+    document.entities = [
+      { id: "frodo", kind: "person", name: "佛罗多", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], person: { look: "" } },
+      { id: "shire", kind: "place", name: "夏尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [10, 10] }, geoCertainty: "exact", connects: [] } },
+      { id: "rivendell", kind: "place", name: "瑞文戴尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [90, 90] }, geoCertainty: "exact", connects: [] } },
+    ] as never;
+    document.events = [
+      {
+        id: "e1", title: "去瑞文戴尔", what: "赶路", kind: "travel",
+        participants: [{ entityId: "frodo", as: "行路人" }],
+        placeId: "rivendell", travel: { fromId: "shire", toId: "rivendell", modeId: "walk" }, narrative: "fact",
+        origin: { basis: "author", by: "user" }, status: "accepted", gaps: [], workRefs: [],
+        start: { t: 1000, label: "九月", certainty: "exact", calendar: "gregorian", relative: null },
+        end: { t: 2000, label: "十月", certainty: "exact", calendar: "gregorian", relative: null },
+      },
+    ] as never;
+    const plans = planLegs(document);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.fromPlaceId).toBe("shire");
+    expect(plans[0]!.toPlaceId).toBe("rivendell");
+    expect(plans[0]!.departureT).toBe(1000);
+  });
+});

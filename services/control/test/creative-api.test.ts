@@ -2626,3 +2626,4 @@ describe("§15 接受底图提议后道路进路网", () => {
     expect(snapshot.world.network.sources.some((source: { kind: string }) => source.kind === "generated")).toBe(true);
   });
 });
+

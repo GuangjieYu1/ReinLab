@@ -263,6 +263,10 @@ export type LegPlan = {
   toEvent: WorldEvent;
   legId: string;
   modeId: string | null;
+  /** 出行事件自带起止地点（单条 travel 事件就是一段行程）。 */
+  fromPlaceId?: string | null;
+  toPlaceId?: string | null;
+  departureT?: number | null;
 };
 
 /** 路由相关的部分（事件时间/地点、地点坐标与归属、交通方式、改造层、手绘/推断路线）。
@@ -299,11 +303,27 @@ export function planLegs(document: CreativeDocument): LegPlan[] {
     const events = document.events
       .filter((event) => {
         const participant = event.participants.find((item) => item.entityId === entity.id);
-        return participant && (participant.as === 'actor' || participant.as === 'present');
+        // 角色是自由文本：只把「被提到」的排除掉，其余（actor/present/行路人…）都当参与者
+        return participant && participant.as !== 'mentioned';
       })
       .map((event) => ({ event, t: tOf(event.start) }))
       .filter((item): item is { event: WorldEvent; t: number } => item.t !== null)
       .sort((a, b) => a.t - b.t || tOf(a.event.end)! - tOf(b.event.end)!);
+    // 只有一条出行事件的孤例：它自己就是一段行程（多人多事件仍走相邻两件的老逻辑）
+    const travel = events.length === 1 ? events[0]!.event.travel : null;
+    if (travel?.fromId && travel?.toId) {
+      const event = events[0]!.event;
+      plans.push({
+        entityId: entity.id,
+        fromEvent: event,
+        toEvent: event,
+        legId: legIdFor(entity.id, event.id, event.id),
+        modeId: travel.modeId ?? document.modes[0]?.id ?? null,
+        fromPlaceId: travel.fromId,
+        toPlaceId: travel.toId,
+        departureT: tOf(event.start),
+      });
+    }
     for (let index = 1; index < events.length; index += 1) {
       const fromEvent = events[index - 1].event;
       const toEvent = events[index].event;
@@ -373,12 +393,14 @@ export async function buildLegs(
       continue;
     }
 
-    const fromEntity = input.document.entities.find((item) => item.id === plan.fromEvent.placeId);
-    const toEntity = input.document.entities.find((item) => item.id === plan.toEvent.placeId);
-    const departure = endT(plan.fromEvent.end) ?? tOf(plan.fromEvent.start) ?? 0;
+    const fromPlaceId = plan.fromPlaceId ?? plan.fromEvent.placeId;
+    const toPlaceId = plan.toPlaceId ?? plan.toEvent.placeId;
+    const fromEntity = input.document.entities.find((item) => item.id === fromPlaceId);
+    const toEntity = input.document.entities.find((item) => item.id === toPlaceId);
+    const departure = plan.departureT ?? endT(plan.fromEvent.end) ?? tOf(plan.fromEvent.start) ?? 0;
     const key = [
-      plan.fromEvent.placeId,
-      plan.toEvent.placeId,
+      fromPlaceId,
+      toPlaceId,
       plan.modeId,
       departure,
       pointOf(fromEntity?.place?.geo)?.join(',') ?? '',
@@ -389,8 +411,8 @@ export async function buildLegs(
     let routed = cache.get(key);
     if (!routed) {
       routed = await routeOnNetwork(client, input, {
-        from: { placeId: plan.fromEvent.placeId ?? '', point: pointOf(fromEntity?.place?.geo), label: fromEntity?.name ?? '上一处' },
-        to: { placeId: plan.toEvent.placeId ?? '', point: pointOf(toEntity?.place?.geo), label: toEntity?.name ?? '下一处' },
+        from: { placeId: fromPlaceId ?? '', point: pointOf(fromEntity?.place?.geo), label: fromEntity?.name ?? '上一处' },
+        to: { placeId: toPlaceId ?? '', point: pointOf(toEntity?.place?.geo), label: toEntity?.name ?? '下一处' },
         modeId: plan.modeId,
         at: departure,
       });
