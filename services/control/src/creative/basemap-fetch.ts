@@ -117,6 +117,23 @@ export async function fetchMapSource(url: string, options: { timeoutMs?: number 
   const isZip = /zip/.test(contentType) || lower.endsWith('.zip');
   const isImage = /image\//.test(contentType) || /\.(png|jpe?g|webp)(\?|$)/.test(lower);
   const isJson = /json/.test(contentType) || /\.geojson|\.json(\?|$)/.test(lower) || (!isZip && !isImage && bytes[0] === 0x7b);
+  // 单个 .shp（ME-GIS 这类仓库是散文件，没有 zip）
+  const isShp = lower.includes('.shp') || (bytes.length > 100 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0x27 && bytes[3] === 0x0a);
+  if (isShp) {
+    const features = parseShp(bytes).map((shape) => ({
+      type: 'Feature',
+      properties: { kind: shape.type === 3 ? 'road' : 'land' },
+      geometry:
+        shape.type === 3
+          ? { type: 'LineString', coordinates: shape.rings[0] ?? [] }
+          : { type: 'Polygon', coordinates: shape.rings.map((ring) => [...ring, ring[0]!]) },
+    }));
+    if (!features.length) throw new Error('这份 shapefile 里没有面或线要素。');
+    const planar = planify(features as never);
+    const rawPath = join(mapFolder(), `${hash}.shp`);
+    await writeFile(rawPath, bytes);
+    return { kind: 'shapefile', bounds: planar.bounds, scaleKnown: false, layers: planar.layers as never, creditUrl: url, rawPath };
+  }
   if (isZip) {
     const files = unzip(bytes);
     const shp = [...files.entries()].find(([name]) => name.toLowerCase().endsWith('.shp'));

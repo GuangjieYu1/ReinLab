@@ -19,6 +19,7 @@ import { downloadVideo, LoginRequiredError } from './download';
 import { saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
 import { fetchMapSource } from './basemap-fetch';
+import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
 import { selectedVersions } from './asset-query';
 import { buildShell, solveLayout } from './whitebox-layout';
@@ -163,6 +164,11 @@ const TOOLS_BASEMAP: ToolDef[] = [
       required: ['name', 'widthKm', 'heightKm'],
       additionalProperties: false,
     },
+  },
+  {
+    name: 'load_basemap_preset',
+    description: '载入内置的简化地图预设（目前有「中土」）。网络取不到大文件时用它，credit 会标明是简化示意。',
+    input_schema: { type: 'object', properties: { preset: { type: 'string' } }, required: ['preset'], additionalProperties: false },
   },
   {
     name: 'fetch_map_source',
@@ -1105,6 +1111,22 @@ export async function runTool(
       } catch (error) {
         return { text: `读网页失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false };
       }
+    }
+    case 'load_basemap_preset': {
+      const preset = PRESETS[String(call.input.preset ?? '')];
+      if (!preset) return { text: `没有这个预设。可用：${Object.keys(PRESETS).join('、')}。`, refs: [], ok: false };
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(preset.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `${preset.name} · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      return {
+        text: `已载入《${preset.name}》：bounds ${JSON.stringify(preset.bounds)}；层 land=${ids.land} water=${ids.water} relief=${ids.relief} labels=${ids.labels}。credit：${preset.credit.title}，${preset.credit.license ?? ''}。用 propose_basemap 交 found 提议（source:'found'，带上这些 id 和 credit）。`,
+        refs: [],
+      };
     }
     case 'fetch_map_source': {
       const url = String(call.input.url ?? '');
