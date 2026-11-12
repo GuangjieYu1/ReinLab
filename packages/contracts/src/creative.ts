@@ -667,7 +667,8 @@ export type ProposalPreview = {
   /** 白模摆放里没满足的要求（人话）。 */
   unmet?: string[];
   /** 这一版替代了旧版时：和旧版比变了什么（条目级）。 */
-  vsPrevious?: ItemChange[] | null;
+  vsPrevious?: ItemChange[] | null;  /** §15：底图提议时，接受后的底图（只读预览）。 */
+  basemap?: CreativeBasemap | null;
 };
 
 /** 看板上的一处东西。 */

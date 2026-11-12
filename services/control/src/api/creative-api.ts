@@ -259,6 +259,21 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     return response;
   });
 
+  /** §15：读一份 GeoJSON 资产（架空底图各层）。 */
+  app.get('/v1/creative/worlds/:dossierId/assets/:assetId', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const row = (
+        await client.query<{ content: string; format: string }>(
+          'select content, format from creative_asset where id=$1 and account_id=$2 and dossier_id=$3',
+          [c.req.param('assetId'), c.get('accountId'), c.req.param('dossierId')],
+        )
+      ).rows[0];
+      if (!row) throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
+      if (row.format !== 'geojson') throw new ApiFailure('INVALID_INPUT', 400, '这份资产不是 GeoJSON。');
+      return c.json(JSON.parse(row.content) as Record<string, unknown>);
+    }),
+  );
+
   /** 上传 Azgaar 导出的 Routes GeoJSON：拿到 assetId 再导入。 */
   app.post('/v1/creative/worlds/:dossierId/assets', (c) =>
     mutate(c, database, AssetBody, async (client, input) => {

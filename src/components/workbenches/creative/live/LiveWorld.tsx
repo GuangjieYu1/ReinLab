@@ -11,7 +11,7 @@ import { bucketOf, positionsAt, trailsAt, type Pos } from './geo';
 import LiveNovel from './LiveNovel';
 import LiveVideo from './LiveVideo';
 import { CreativeAssistant } from './NovelPanels';
-import WorldMap, { type DrawMode, type Ghost, type MapPick } from './WorldMap';
+import WorldMap, { type DrawMode, type FictionalLayers, type Ghost, type MapPick } from './WorldMap';
 import { PersonLook, fileUrl, type AssetEvent } from './PersonLook';
 import { ProposalBar, GhostConflicts } from './Board';
 import StoryTimeline from './StoryTimeline';
@@ -161,7 +161,18 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const persons = useMemo(() => (snap?.entities ?? []).filter(e => e.kind === 'person'), [snap]);
   const places = useMemo(() => (snap?.entities ?? []).filter(e => e.kind === 'place'), [snap]);
   const conflicts = snap?.check?.conflicts ?? [];
-  const realMap = !!snap && (snap.world.basemap.kind === 'real' || snap.world.network.sources.some(s => s.kind === 'osm'));
+  const realMap = !!snap && snap.world.basemap.kind !== 'fictional' && (snap.world.basemap.kind === 'real' || snap.world.network.sources.some(s => s.kind === 'osm'));
+  // §15 架空底图：世界里的，或正在看的提议里的（提议优先，半透明画）
+  const ghostMap = ghostId && preview?.proposalId === ghostId && preview.basemap?.kind === 'fictional' ? preview.basemap : null;
+  const worldFic = snap?.world.basemap.kind === 'fictional' ? snap.world.basemap : null;
+  const ficSrc = ghostMap ?? worldFic, ficKey = ficSrc ? `${ghostMap ? 'g' : 'w'}:${JSON.stringify(ficSrc.layers)}:${ficSrc.bounds.join(',')}` : '';
+  const [fic, setFic] = useState<FictionalLayers | null>(null);
+  useEffect(() => {
+    if (!ficSrc) { setFic(null); return; }
+    let off = false; const L = ficSrc.layers, get = (id: string | null) => id ? adapter.assetGeo(id).catch(() => null) : Promise.resolve(null);
+    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels)]).then(([land, water, relief, labels]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels }); });
+    return () => { off = true; };
+  }, [adapter, ficKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // 没有真实底图（空白纸面 / 架空）时，路网只能自己画：拉一次导入的路网几何
   const [netGeo, setNetGeo] = useState<unknown>(null);
   const netKey = snap ? `${snap.world.network.state}:${snap.world.network.sources.length}:${realMap}` : '';
@@ -344,6 +355,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     { id: 'net', title: '底图与路网', folded: !!snap.world.network.sources.length, body: <div className="cw-net">
       <div className="cw-seg" role="group" aria-label="底图">{([['real', '真实地图'], ['blank', '空白纸面']] as const).map(([k, l]) => <button key={k} aria-pressed={(k === 'real') === realMap} disabled={readOnly || busy || snap.world.basemap.kind === 'generated'} onClick={() => setBasemap(k)}>{l}</button>)}</div>
       {snap.world.basemap.kind === 'generated' && <small>架空地图（Azgaar）</small>}
+      {worldFic && <div className="cw-fic"><b>{worldFic.name}</b><small>{worldFic.source === 'found' ? '找到的地图' : '原创生成'} · {Math.round(worldFic.bounds[2] - worldFic.bounds[0])}×{Math.round(worldFic.bounds[3] - worldFic.bounds[1])} km{worldFic.scaleKnown ? '' : ' · 比例估算'}</small>
+        {worldFic.credit && <small>来源：{worldFic.credit.url ? <a href={worldFic.credit.url} target="_blank" rel="noreferrer">{worldFic.credit.title}</a> : worldFic.credit.title}{worldFic.credit.license ? ` · ${worldFic.credit.license}` : ''}{worldFic.credit.note ? ` · ${worldFic.credit.note}` : ''}</small>}</div>}
       <p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
       {!readOnly && <><button className="rh-btn" disabled={busy || net?.state === 'importing'} onClick={importOsm}>按当前视野导入 OSM</button>
         <label className="rh-btn cw-file">上传 Azgaar 道路 GeoJSON<input type="file" accept=".geojson,.json,application/geo+json" onChange={e => { const f = e.target.files?.[0]; if (f) importAzgaar(f); e.target.value = ''; }} /></label></>}
@@ -394,7 +407,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
         {loadErr && !snap ? <div className="cw-blank"><p>世界观没读出来：{loadErr}</p><button className="rh-btn" onClick={() => void reload()}>重试</button></div>
           : !snap ? <div className="cw-blank"><p>载入中…</p></div>
           : <div className="cw-stage">
-            <WorldMap cfg={cfg} real={realMap} network={netGeo}
+            <WorldMap cfg={cfg} real={realMap} network={netGeo} planar={!!ficSrc} fictional={fic}
               places={places} edits={edits} legs={[...legs.values()]} people={people} moment={moment} events={mapEvents} portraits={portraits} ghost={board?.g ?? null} ai={aiMarks}
               sel={{ entityId: sel?.kind === 'person' ? sel.id : undefined, placeId: sel?.kind === 'place' ? sel.id : undefined, legIds: sel?.kind === 'leg' ? [sel.id] : undefined }}
               flags={{ legs: flags.legs, people: flags.people }} hiLegs={new Set(selConf?.legIds ?? [])} focus={focus} draw={draw}

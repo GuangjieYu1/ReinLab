@@ -1002,12 +1002,24 @@ export async function runTool(
         ]);
         ids[layer] = id;
       }
-      return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}；层 ${Object.keys(ids).join('、')}。用 propose_basemap 交提议（把 bounds 和这些 assetId 带上）。`, refs: [] };
+      const cities = ((generated.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: number[] } }[] }).features).map(f => `${f.properties.name}(${f.geometry.coordinates.join(',')})`).join('、');
+      return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
     }
     case 'propose_basemap': {
-      if (!context.workId && role !== 'writer') return { text: '先打开一部作品再定底图。', refs: [], ok: false };
       const bounds = (call.input.bounds as number[]) ?? [];
       if (bounds.length !== 4) return { text: 'bounds 要 4 个数：[minX, minY, maxX, maxY]（km）。', refs: [], ok: false };
+      // 模型有时把层名（land/water…）当 assetId 传：按名字找本档案最新生成的那层
+      const layerId = async (layer: string) => {
+        const raw = call.input[layer]; if (!raw) return null;
+        const v = String(raw);
+        if (/^[0-9a-f-]{36}$/i.test(v)) return v;
+        const hit = (await client.query<{ id: string }>(
+          "select id from creative_asset where account_id=$1 and dossier_id=$2 and format='geojson' and name like $3 order by created_at desc limit 1",
+          [account, dossier, `% · ${layer}`],
+        )).rows[0];
+        return hit?.id ?? null;
+      };
+      const resolved = { land: await layerId('land'), water: await layerId('water'), relief: await layerId('relief'), labels: await layerId('labels') };
       const basemap = {
         kind: 'fictional' as const,
         source: (call.input.source === 'found' ? 'found' : 'generated') as 'found' | 'generated',
@@ -1015,10 +1027,7 @@ export async function runTool(
         bounds: bounds as [number, number, number, number],
         scaleKnown: call.input.scaleKnown !== false,
         layers: {
-          land: call.input.land ? String(call.input.land) : null,
-          water: call.input.water ? String(call.input.water) : null,
-          relief: call.input.relief ? String(call.input.relief) : null,
-          labels: call.input.labels ? String(call.input.labels) : null,
+          ...resolved,
           image: call.input.image ? String(call.input.image) : null,
         },
         credit:
@@ -1040,7 +1049,7 @@ export async function runTool(
             name: String(place.name ?? '地点'),
             aliases: [],
             place: {
-              level: String(place.kind ?? 'town') === 'region' ? 'region' : 'town',
+              level: String(place.kind ?? 'city') === 'region' ? 'region' : 'city',
               parentId: null,
               geo: { type: 'Point', coordinates: [Number(place.x ?? 0), Number(place.y ?? 0)] },
               geoCertainty: 'exact',

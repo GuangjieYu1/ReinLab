@@ -84,6 +84,7 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     check: () => call('POST', `${base}/check`, {}),
     importNetwork: req => call('POST', `${base}/network/import`, req),
     uploadAsset: (name, content) => call('POST', `${base}/assets`, { name, content, format: 'geojson' }),
+    assetGeo: id => call('GET', `${base}/assets/${enc(id)}`),
     saveVersion: summary => call('POST', `${base}/versions`, { summary }),
     version: n => call('GET', `${base}/versions/${n}`),
     draftDiff: () => call('GET', `${base}/versions/draft`),

@@ -160,6 +160,8 @@
 .cw-net { display:grid; gap:8px; padding:6px 12px 10px; font-size:12.5px; }
 .cw-net p { margin:0; color:var(--rh-ink-3); line-height:1.5; }
 .cw-net .rh-btn { padding:5px 10px; justify-content:center; }
+.cw-fic { display:grid; gap:2px; padding:6px 8px; border:1px solid var(--rh-line); background:#f7f1e3; }
+.cw-fic b { font-size:13px; } .cw-fic small { color:var(--rh-ink-3); line-height:1.5; } .cw-fic a { color:inherit; }
 .cw-file { position:relative; overflow:hidden; cursor:pointer; }
 .cw-file input { position:absolute; inset:0; opacity:0; cursor:pointer; }
 

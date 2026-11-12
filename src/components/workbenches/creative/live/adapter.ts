@@ -82,6 +82,8 @@ export interface CreativeAdapter {
   check(): Promise<CheckRun>;
   importNetwork(req: NetworkImport): Promise<{ jobId: string }>;
   uploadAsset(name: string, content: string): Promise<{ assetId: string }>;
+  /** §15：架空底图图层（GeoJSON）。 */
+  assetGeo(assetId: string): Promise<unknown>;
   saveVersion(summary: string): Promise<WorldVersion>;
   /** 1C：版本差异、草稿差异、影响清单、扫正文、作品实际设定。 */
   version(n: number): Promise<WorldVersion>;
