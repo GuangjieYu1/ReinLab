@@ -1128,6 +1128,19 @@ export async function runTool(
       };
     }
     case 'propose_basemap': {
+      if (call.input.kind === 'real') {
+        const bbox = (call.input.bbox as number[]) ?? [];
+        if (bbox.length !== 4 || bbox.some((value) => !Number.isFinite(Number(value))))
+          return { text: '现实地图要给 bbox：[minLng, minLat, maxLng, maxLat]。', refs: [], ok: false };
+        return createProposal(defs, world, {
+          kind: 'basemap',
+          title: `底图：真实地图（${bbox.map((v) => Number(v).toFixed(2)).join(', ')}）`,
+          summary: '接受后换成真实地图；可再让我按这个范围导入 OSM 路网',
+          ops: [{ op: 'world.set', patch: { basemap: { kind: 'real', bbox: bbox.map(Number) } } }],
+          doubts: [],
+          ...(defs.about ? { supersedes: defs.about } : {}),
+        });
+      }
       const bounds = (call.input.bounds as number[]) ?? [];
       if (bounds.length !== 4) return { text: 'bounds 要 4 个数：[minX, minY, maxX, maxY]（km）。', refs: [], ok: false };
       // 模型有时把层名（land/water…）当 assetId 传：按名字找本档案最新生成的那层
