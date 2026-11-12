@@ -16,6 +16,7 @@ import { advisorOps } from './advisor';
 import { loadWorld } from './service';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
+import { generateMap } from './basemap-gen';
 import { recordBreakdownUsage } from './vision-usage';
 import { selectedVersions } from './asset-query';
 import { buildShell, solveLayout } from './whitebox-layout';
@@ -110,6 +111,66 @@ const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
 底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。`,
 };
 
+const TOOLS_BASEMAP: ToolDef[] = [
+  {
+    name: 'generate_map',
+    description: '生成一张原创架空地图（平面 km），返回各层 assetId 和 bounds，供 propose_basemap 用。作者要原创地图、或找不到现成地图时用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '地图名，如「中土 · 第三纪元」' },
+        widthKm: { type: 'number' },
+        heightKm: { type: 'number' },
+        seed: { type: 'number' },
+        sea: { type: 'number', description: '0–1，越大海越多' },
+        mountains: { type: 'number', description: '0–1，山地占比' },
+        cities: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['name', 'widthKm', 'heightKm'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_basemap',
+    description: '交一条底图提议（看板上半透明预览，作者接受才换）。fictional：给名字、bounds、各层 assetId、来源与版权；可顺带提议地点。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        title: { type: 'string' },
+        bounds: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+        land: { type: 'string' },
+        water: { type: 'string' },
+        relief: { type: 'string' },
+        labels: { type: 'string' },
+        image: { type: 'string' },
+        source: { type: 'string', enum: ['found', 'generated'] },
+        scaleKnown: { type: 'boolean' },
+        creditTitle: { type: 'string' },
+        creditUrl: { type: 'string' },
+        creditLicense: { type: 'string' },
+        creditNote: { type: 'string' },
+        places: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              kind: { type: 'string', enum: ['city', 'town', 'landmark', 'region'] },
+            },
+            required: ['name', 'x', 'y'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['name', 'bounds'],
+      additionalProperties: false,
+    },
+  },
+];
+
 const TOOLS_REFERENCE: ToolDef[] = [
   {
     name: 'read_reference',
@@ -181,6 +242,7 @@ const TOOLS_READ: ToolDef[] = [
 
 const TOOLS_ADVISOR: ToolDef[] = [
   ...TOOLS_REFERENCE,
+  ...TOOLS_BASEMAP,
   ...TOOLS_DOWNLOAD,
   ...TOOLS_READ,
   {
@@ -276,6 +338,7 @@ const TOOLS_ADVISOR: ToolDef[] = [
 
 const TOOLS_DIRECTOR: ToolDef[] = [
   ...TOOLS_DOWNLOAD,
+  ...TOOLS_BASEMAP,
   ...TOOLS_REFERENCE,
   ...TOOLS_READ,
   {
@@ -920,6 +983,81 @@ export async function runTool(
       } catch {
         return { text: '还没下载过参考视频。', refs: [], ok: false };
       }
+    }
+    case 'generate_map': {
+      const generated = generateMap({
+        name: String(call.input.name ?? '原创地图'),
+        widthKm: Number(call.input.widthKm ?? 500),
+        heightKm: Number(call.input.heightKm ?? 400),
+        ...(call.input.seed !== undefined ? { seed: Number(call.input.seed) } : {}),
+        ...(call.input.sea !== undefined ? { sea: Number(call.input.sea) } : {}),
+        ...(call.input.mountains !== undefined ? { mountains: Number(call.input.mountains) } : {}),
+        ...(Array.isArray(call.input.cities) ? { cities: call.input.cities.map(String) } : {}),
+      });
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(generated.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `${generated.name} · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}；层 ${Object.keys(ids).join('、')}。用 propose_basemap 交提议（把 bounds 和这些 assetId 带上）。`, refs: [] };
+    }
+    case 'propose_basemap': {
+      if (!context.workId && role !== 'writer') return { text: '先打开一部作品再定底图。', refs: [], ok: false };
+      const bounds = (call.input.bounds as number[]) ?? [];
+      if (bounds.length !== 4) return { text: 'bounds 要 4 个数：[minX, minY, maxX, maxY]（km）。', refs: [], ok: false };
+      const basemap = {
+        kind: 'fictional' as const,
+        source: (call.input.source === 'found' ? 'found' : 'generated') as 'found' | 'generated',
+        name: String(call.input.name ?? '原创地图'),
+        bounds: bounds as [number, number, number, number],
+        scaleKnown: call.input.scaleKnown !== false,
+        layers: {
+          land: call.input.land ? String(call.input.land) : null,
+          water: call.input.water ? String(call.input.water) : null,
+          relief: call.input.relief ? String(call.input.relief) : null,
+          labels: call.input.labels ? String(call.input.labels) : null,
+          image: call.input.image ? String(call.input.image) : null,
+        },
+        credit:
+          call.input.creditTitle || call.input.creditUrl
+            ? {
+                title: String(call.input.creditTitle ?? '来源不详'),
+                url: call.input.creditUrl ? String(call.input.creditUrl) : null,
+                license: call.input.creditLicense ? String(call.input.creditLicense) : null,
+                note: call.input.creditNote ? String(call.input.creditNote) : null,
+              }
+            : null,
+      };
+      const ops: unknown[] = [{ op: 'world.set', patch: { basemap } }];
+      for (const place of (call.input.places as Record<string, unknown>[]) ?? []) {
+        ops.push({
+          op: 'entity.add',
+          entity: {
+            kind: 'place',
+            name: String(place.name ?? '地点'),
+            aliases: [],
+            place: {
+              level: String(place.kind ?? 'town') === 'region' ? 'region' : 'town',
+              parentId: null,
+              geo: { type: 'Point', coordinates: [Number(place.x ?? 0), Number(place.y ?? 0)] },
+              geoCertainty: 'exact',
+              connects: [],
+            },
+          },
+        });
+      }
+      const proposed = await createProposal(defs, world, {
+        kind: 'basemap',
+        title: `底图：${basemap.name}`,
+        summary: '看板上预览，接受后换底图',
+        ops,
+        doubts: [],
+        ...(defs.about ? { supersedes: defs.about } : {}),
+      });
+      return proposed;
     }
     case 'download_video': {
       const downloadDeps = download;
