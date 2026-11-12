@@ -138,12 +138,31 @@ export function generateMap(spec: MapSpec): {
   };
   // 道路：主要地点之间连一条折线（弯曲一点，避免全直线）
   const roadFeatures: object[] = [];
-  if (spec.roads !== false) {
-    for (let i = 1; i < labelPoints.length; i += 1) {
-      const a = labelPoints[i - 1]!.point;
-      const b = labelPoints[i]!.point;
-      const mid: [number, number] = [Number(((a[0] + b[0]) / 2 + (random() - 0.5) * width * 0.05).toFixed(2)), Number(((a[1] + b[1]) / 2 + (random() - 0.5) * height * 0.05).toFixed(2))];
-      roadFeatures.push({ type: 'Feature', properties: { kind: 'road', name: `${labelPoints[i - 1]!.place.name}—${labelPoints[i]!.place.name}` }, geometry: { type: 'LineString', coordinates: [a, mid, b] } });
+  if (spec.roads !== false && labelPoints.length > 1) {
+    // 网，不是一条链：每个地点连到最近的 2 个相邻地点（去重），中间点放在两地之间
+    const pairs = new Set<string>();
+    for (const [index, point] of labelPoints.entries()) {
+      const others = labelPoints
+        .map((other, otherIndex) => ({ other, otherIndex, distance: Math.hypot(other.point[0] - point.point[0], other.point[1] - point.point[1]) }))
+        .filter((item) => item.otherIndex !== index)
+        .sort((a, b) => a.distance - b.distance)
+        .slice(0, 2);
+      for (const { other, otherIndex } of others) {
+        const key = [index, otherIndex].sort((a, b) => a - b).join('-');
+        if (pairs.has(key)) continue;
+        pairs.add(key);
+        const a = point.point;
+        const b = other.point;
+        const mid: [number, number] = [
+          Number(((a[0] + b[0]) / 2 + (random() - 0.5) * width * 0.03).toFixed(2)),
+          Number(((a[1] + b[1]) / 2 + (random() - 0.5) * height * 0.03).toFixed(2)),
+        ];
+        roadFeatures.push({
+          type: 'Feature',
+          properties: { kind: 'road', name: `${point.place.name}—${other.place.name}` },
+          geometry: { type: 'LineString', coordinates: [a, mid, b] },
+        });
+      }
     }
   }
   const roads = { type: 'FeatureCollection', features: roadFeatures };

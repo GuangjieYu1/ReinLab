@@ -34,6 +34,15 @@ export function buildTracks(
 
     const spans: Track['spans'] = [];
     for (const [index, item] of events.entries()) {
+      // 单条出行事件：从 fromId 出发 → 沿 leg 走 durationMin → 到 toId 停到 end
+      const travelLeg =
+        item.event.travel?.fromId && item.event.travel?.toId
+          ? legs.find((candidate) => candidate.id === legIdFor(entity.id, item.event.id, item.event.id))
+          : undefined;
+      if (travelLeg && travelLeg.kind !== 'none' && item.start !== null && item.end !== null) {
+        spans.push(...spansOfTravel(document, item.event, travelLeg, item.start, item.end));
+        continue;
+      }
       spans.push(...spansOfEvent(document, item.event, item.start, item.end));
       const nextItem = events[index + 1];
       if (!nextItem) continue;
@@ -81,6 +90,29 @@ export function buildTracks(
     tracks.push({ entityId: entity.id, spans: filled });
   }
   return tracks;
+}
+
+/** 出行事件自己的轨迹：出发地 → 路线上 → 目的地。 */
+function spansOfTravel(
+  document: CreativeDocument,
+  event: WorldEvent,
+  leg: CreativeRouteLeg,
+  start: number,
+  end: number,
+): Track['spans'] {
+  const fromId = event.travel?.fromId ?? null;
+  const toId = event.travel?.toId ?? null;
+  const from = fromId ? document.entities.find((item) => item.id === fromId) : undefined;
+  const to = toId ? document.entities.find((item) => item.id === toId) : undefined;
+  const fromPoint = pointOf(from?.place?.geo);
+  const toPoint = pointOf(to?.place?.geo);
+  const travelMin = Math.max(0, leg.durationMin ?? 0);
+  const arrive = Math.min(end, start + travelMin * 60);
+  const spans: Track['spans'] = [];
+  if (fromPoint && fromId) spans.push({ kind: 'at', t0: start, t1: start, eventId: event.id, placeId: fromId, at: fromPoint });
+  spans.push({ kind: 'move', t0: start, t1: arrive, legId: leg.id, routeKind: leg.kind });
+  if (toPoint && toId) spans.push({ kind: 'at', t0: arrive, t1: end, eventId: event.id, placeId: toId, at: toPoint });
+  return spans;
 }
 
 function spansOfEvent(

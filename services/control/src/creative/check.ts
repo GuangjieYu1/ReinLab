@@ -148,8 +148,10 @@ export function runCheck(input: CheckInput): CheckRun {
     const toEvent = document.events.find((item) => item.id === leg.toEventId);
     if (!fromEvent || !toEvent) continue;
     if (leg.kind === 'none' || leg.durationMin === null) continue;
-    const departure = boundsOf(fromEvent.end).end ?? boundsOf(fromEvent.end).start;
-    const arrival = boundsOf(toEvent.start).start;
+    // 出行事件自己成段：出发 = start，到达 = end（不能拿同一个事件的首尾互换）
+    const selfTravel = fromEvent.id === toEvent.id;
+    const departure = selfTravel ? (boundsOf(fromEvent.start).start) : (boundsOf(fromEvent.end).end ?? boundsOf(fromEvent.end).start);
+    const arrival = selfTravel ? (boundsOf(toEvent.end).end) : (boundsOf(toEvent.start).start);
     if (departure === null || arrival === null) continue;
     const haveMin = arrival - departure;
     if (haveMin >= leg.durationMin) continue;

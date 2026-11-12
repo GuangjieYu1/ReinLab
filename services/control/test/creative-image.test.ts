@@ -327,3 +327,54 @@ describe("单条 travel 事件就是一段行程（§15）", () => {
     expect(plans[0]!.departureT).toBe(1000);
   });
 });
+
+describe("单条 travel 的轨迹与道路网（§15）", () => {
+  it("tracks 含 move 段：从夏尔出发、沿 leg 走到瑞文戴尔", async () => {
+    const { buildTracks } = await import("../src/creative/tracks");
+    const { emptyDocument, legIdFor } = await import("../src/creative/world");
+    const document = emptyDocument("轨迹测试");
+    document.entities = [
+      { id: "frodo", kind: "person", name: "佛罗多", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], person: { look: "" } },
+      { id: "shire", kind: "place", name: "夏尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [10, 10] }, geoCertainty: "exact", connects: [] } },
+      { id: "rivendell", kind: "place", name: "瑞文戴尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [90, 90] }, geoCertainty: "exact", connects: [] } },
+    ] as never;
+    const event = {
+      id: "e1", title: "去瑞文戴尔", what: "赶路", kind: "travel",
+      participants: [{ entityId: "frodo", as: "行路人" }],
+      placeId: "rivendell", travel: { fromId: "shire", toId: "rivendell", modeId: "walk" }, narrative: "fact",
+      origin: { basis: "author", by: "user" }, status: "accepted", gaps: [], workRefs: [],
+      start: { t: 1000, label: "九月", certainty: "exact", calendar: "gregorian", relative: null },
+      end: { t: 2000, label: "十月", certainty: "exact", calendar: "gregorian", relative: null },
+    };
+    document.events = [event] as never;
+    const leg = {
+      id: legIdFor("frodo", "e1", "e1"),
+      entityId: "frodo", fromEventId: "e1", toEventId: "e1", modeId: "walk",
+      kind: "network" as const, path: { type: "LineString" as const, coordinates: [[10, 10], [90, 90]] as [number, number][] },
+      distanceKm: 113, durationMin: 600, failure: null, inferred: null,
+    };
+    const tracks = buildTracks(document, [leg] as never, { from: null, to: null });
+    const spans = tracks[0]!.spans;
+    const move = spans.find((span) => span.kind === "move");
+    expect(move).toBeTruthy();
+    expect(move!.legId).toBe(leg.id);
+    const last = spans.at(-1)!;
+    expect(last.kind).toBe("at");
+    expect((last as { placeId: string }).placeId).toBe("rivendell");
+  });
+
+  it("生成道路是网：每个地点至少连着一条路，不是一条链", async () => {
+    const { generateMap } = await import("../src/creative/basemap-gen");
+    const map = generateMap({
+      name: "中土", widthKm: 600, heightKm: 400, seed: 11,
+      cities: [{ name: "夏尔", direction: "west" }, { name: "瑞文戴尔", direction: "north" }, { name: "刚铎", direction: "southeast" }],
+    });
+    const roads = (map.layers.roads as { features: { geometry: { coordinates: [number, number][] } }[] }).features;
+    const labels = (map.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: [number, number] } }[] }).features;
+    for (const label of labels) {
+      const [x, y] = label.geometry.coordinates;
+      const touched = roads.some((road) => road.geometry.coordinates.some(([rx, ry]) => Math.hypot(rx - x, ry - y) < 0.01));
+      expect(touched, `${label.properties.name} 没有连到路`).toBe(true);
+    }
+  });
+});
