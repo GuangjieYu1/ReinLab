@@ -166,11 +166,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const ghostMap = ghostId && preview?.proposalId === ghostId && [...advProps, ...(snap?.proposals ?? [])].find(p => p.id === ghostId)?.kind === 'basemap' && preview.basemap?.kind === 'fictional' ? preview.basemap : null;
   const worldFic = snap?.world.basemap.kind === 'fictional' ? snap.world.basemap : null;
   const ficSrc = ghostMap ?? worldFic, ficKey = ficSrc ? `${ghostMap ? 'g' : 'w'}:${JSON.stringify(ficSrc.layers)}:${ficSrc.bounds.join(',')}` : '';
+  const [painting, setPainting] = useState(false), [paintMsg, setPaintMsg] = useState('');
   const [fic, setFic] = useState<FictionalLayers | null>(null);
   useEffect(() => {
     if (!ficSrc) { setFic(null); return; }
     let off = false; const L = ficSrc.layers, get = (id: string | null) => id ? adapter.assetGeo(id).catch(() => null) : Promise.resolve(null);
-    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels), get(L.roads ?? null)]).then(([land, water, relief, labels, roads]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels, roads }); });
+    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels), get(L.roads ?? null)]).then(([land, water, relief, labels, roads]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels, roads, image: ficSrc.layers.image ? (/^[0-9a-f]{32,64}$/.test(ficSrc.layers.image) ? `/backend/v1/creative/assets/files/${ficSrc.layers.image}` : null) : null }); });
     return () => { off = true; };
   }, [adapter, ficKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // 没有真实底图（空白纸面 / 架空）时，路网只能自己画：拉一次导入的路网几何
@@ -356,6 +357,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       <div className="cw-seg" role="group" aria-label="底图">{([['real', '真实地图'], ['blank', '空白纸面']] as const).map(([k, l]) => <button key={k} aria-pressed={(k === 'real') === realMap} disabled={readOnly || busy || snap.world.basemap.kind === 'generated'} onClick={() => setBasemap(k)}>{l}</button>)}</div>
       {snap.world.basemap.kind === 'generated' && <small>架空地图（Azgaar）</small>}
       {worldFic && <div className="cw-fic"><b>{worldFic.name}</b><small>{worldFic.source === 'found' ? '找到的地图' : '原创生成'} · {Math.round(worldFic.bounds[2] - worldFic.bounds[0])}×{Math.round(worldFic.bounds[3] - worldFic.bounds[1])} km{worldFic.scaleKnown ? '' : ' · 比例估算'}</small>
+        {!readOnly && <button className="rh-btn" disabled={painting || busy} onClick={() => { setPainting(true); setPaintMsg('正在画，约一分钟…'); adapter.paintBasemap().then(r => { setPaintMsg(`画好了${r.cost?.known && r.cost.value != null ? `（¥${r.cost.value.toFixed(2)}）` : '（花费未知）'}`); return reload(); }, e => setPaintMsg(`没画成：${(e as Error).message}`)).finally(() => setPainting(false)); }}>{worldFic.layers.image ? '重画手绘风' : '画成手绘风'}</button>}
+        {paintMsg && <small>{paintMsg}</small>}
         {worldFic.credit && <small>来源：{worldFic.credit.url ? <a href={worldFic.credit.url} target="_blank" rel="noreferrer">{worldFic.credit.title}</a> : worldFic.credit.title}{worldFic.credit.license ? ` · ${worldFic.credit.license}` : ''}{worldFic.credit.note ? ` · ${worldFic.credit.note}` : ''}</small>}</div>}
       <p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : s.kind === 'generated' ? '生成道路' : s.kind === 'found' ? '找到的道路' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
       {!readOnly && <><button className="rh-btn" disabled={busy || net?.state === 'importing'} onClick={importOsm}>按当前视野导入 OSM</button>

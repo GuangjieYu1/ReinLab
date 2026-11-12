@@ -32,7 +32,8 @@ const scaleGeo = (d: unknown, k: number): unknown => {
 };
 
 /** 架空底图的四层（GeoJSON，平面 km）；ghost = 提议里的新底图，半透明画。 */
-export type FictionalLayers = { key: string; bounds: [number, number, number, number]; ghost: boolean; land: unknown; water: unknown; relief: unknown; labels: unknown; roads?: unknown };
+export type FictionalLayers = { key: string; bounds: [number, number, number, number]; ghost: boolean; land: unknown; water: unknown; relief: unknown; labels: unknown; roads?: unknown;
+  /** 手绘风整图（出图模型重绘的），铺满 bounds；有它就不画陆地/水/山的平面色块。 */ image?: string | null };
 
 function addLayers(map: MLMap) {
   for (const id of ['cw-fic-land', 'cw-fic-water', 'cw-fic-relief', 'cw-fic-roads', 'cw-fic-labels']) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
@@ -211,6 +212,16 @@ export default function WorldMap(p: Props) {
       set('cw-fic-land', fic ? tag(fic.land) : EMPTY); set('cw-fic-water', fic ? tag(fic.water) : EMPTY);
       set('cw-fic-relief', fic ? tag(fic.relief) : EMPTY); set('cw-fic-labels', fic ? tag(fic.labels) : EMPTY);
       set('cw-fic-roads', fic?.ghost ? tag(fic.roads) : EMPTY);
+      // 手绘整图：image 源铺在最底下，有图就把平面色块藏掉（地名、道路照画）
+      if (map.getLayer('cw-fic-img')) map.removeLayer('cw-fic-img');
+      if (map.getSource('cw-fic-img')) map.removeSource('cw-fic-img');
+      const painted = !!fic?.image && !fic.ghost;
+      for (const id of ['cw-fic-land', 'cw-fic-coast', 'cw-fic-relief', 'cw-fic-lake', 'cw-fic-river']) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', painted ? 'none' : 'visible');
+      if (painted && fic) {
+        const [w, s, e, n] = fic.bounds;
+        map.addSource('cw-fic-img', { type: 'image', url: fic.image!, coordinates: [[w * k, n * k], [e * k, n * k], [e * k, s * k], [w * k, s * k]] });
+        map.addLayer({ id: 'cw-fic-img', type: 'raster', source: 'cw-fic-img', paint: { 'raster-fade-duration': 0 } }, map.getLayer('cw-fic-land') ? 'cw-fic-land' : undefined);
+      }
       if (fic) { const [w, s, e, n] = fic.bounds; map.fitBounds([[w * k, s * k], [e * k, n * k]], { padding: 40, duration: 0 }); }
     }
     // 路网要素多，只在换了数据时才重设

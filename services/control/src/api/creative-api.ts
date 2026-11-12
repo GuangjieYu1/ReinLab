@@ -36,6 +36,7 @@ import { appendEvents } from '../creative/events';
 import type { WorkDocument } from '../creative/work';
 import { readAsset, retryUnsaved, runAssetVersion, selectVersion, startAssetVersion, stopAssetVersion } from '../creative/asset-service';
 import { readImage, saveImage } from '../creative/image/store';
+import { paintBasemap } from '../creative/basemap-paint';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
@@ -257,6 +258,43 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         ...(options.overpass ? { overpass: options.overpass } : {}),
       });
     return response;
+  });
+
+  /** §15：把架空底图画成手绘风（出图模型按草图重绘，结果进 layers.image）。出图约一分钟，不占着事务。 */
+  app.post('/v1/creative/worlds/:dossierId/basemap/paint', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const provider = options.imageProvider;
+    if (!provider?.available()) throw new ApiFailure('IMAGE_UNAVAILABLE', 503, '出图的平台还没配好，画不了。');
+    const body = (await c.req.json().catch(() => ({}))) as { note?: string };
+    const { basemap, layers } = await database.withAccount(account, async (client) => {
+      const world = await loadWorld(client, account, dossier);
+      const map = world.document.basemap;
+      if (map.kind !== 'fictional') throw new ApiFailure('INVALID_INPUT', 400, '只有架空底图能画成手绘风。');
+      const read = async (id: string | null | undefined) => {
+        if (!id) return null;
+        const row = (await client.query<{ content: string }>('select content from creative_asset where id=$1 and account_id=$2 and dossier_id=$3', [id, account, dossier])).rows[0];
+        return row ? JSON.parse(row.content) : null;
+      };
+      const L = map.layers as typeof map.layers & { roads?: string | null };
+      return { basemap: map, layers: { land: await read(L.land), water: await read(L.water), relief: await read(L.relief), roads: await read(L.roads) } };
+    });
+    const output = await paintBasemap(provider, basemap, layers, body.note ? String(body.note).slice(0, 300) : undefined);
+    return database.withAccount(account, async (client) => {
+      const file = await saveImage(client, { account, dossier, bytes: output.bytes, mime: output.mime, width: output.width, height: output.height });
+      await client.query(
+        `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+         values(gen_random_uuid(),$1,$2,null,$3,$4,$5,null,null,null,null,$6,'creative_image','底图手绘风')`,
+        [account, dossier, provider.name, provider.model, Boolean(output.cost?.known), output.cost?.known && output.cost.value !== null ? output.cost.value.toFixed(6) : null],
+      );
+      const current = (await loadWorld(client, account, dossier)).document.basemap;
+      if (current.kind !== 'fictional') throw new ApiFailure('INVALID_INPUT', 400, '底图在出图期间被换掉了。');
+      const result = await applyBatch(client, account, dossier, {
+        ops: [{ op: 'world.set', patch: { basemap: { ...current, layers: { ...current.layers, image: file.fileId } } } }],
+        actor: 'user',
+      });
+      return c.json({ revision: result.revision, fileId: file.fileId, url: file.url, cost: output.cost });
+    });
   });
 
   /** §15：读一份 GeoJSON 资产（架空底图各层）。 */
