@@ -35,14 +35,14 @@ export function ProposalBar({ proposal, preview: pv, previewError, proposals, bu
     <div className="cw-pbar-main">
       <em>{proposal.kind === 'whitebox' || proposal.kind === 'shots' ? '导演提议' : proposal.runId ? '顾问提议' : '提议'}{v > 1 ? ` · 第 ${v} 版` : ''}</em>
       <b>{proposal.title}</b>
-      <span>{pv ? [pv.basemap?.kind === 'fictional' && `换底图：${pv.basemap.name}（${Math.round(pv.basemap.bounds[2] - pv.basemap.bounds[0])}×${Math.round(pv.basemap.bounds[3] - pv.basemap.bounds[1])} km${pv.basemap.scaleKnown ? '' : '，比例估算'}）`, counts].filter(Boolean).join(' · ') || '没有看板上能画的改动' : '看板上画不出来'}</span>
+      <span>{pv ? [proposal.kind === 'basemap' && pv.basemap?.kind === 'fictional' && `换底图：${pv.basemap.name}（${Math.round(pv.basemap.bounds[2] - pv.basemap.bounds[0])}×${Math.round(pv.basemap.bounds[3] - pv.basemap.bounds[1])} km${pv.basemap.scaleKnown ? '' : '，比例估算'}）`, counts].filter(Boolean).join(' · ') || '没有看板上能画的改动' : '看板上画不出来'}</span>
       {pv && <span data-sev={hard ? 'hard' : sus ? 'suspect' : undefined}>{preview.conflictsNew.length ? `新冲突 ${preview.conflictsNew.length}${hard ? `（红 ${hard}）` : ''}` : '没有新冲突'}{preview.conflictsGone.length ? ` · 消掉 ${preview.conflictsGone.length}` : ''}</span>}
     </div>
     {!pv && previewError && <p className="cw-pbar-warn">预览没取到：{previewError.replace(/[。.]+$/, "")}。可以点「改一下…」让顾问重交，或者直接拒绝。</p>}
     {v > 1 && preview.vsPrevious && <p className="cw-pbar-vs">比上一版：{preview.vsPrevious.length ? changeLine(preview.vsPrevious) : '看板上没有变化'}</p>}
     {ruleJudged > 0 && (preview.added.events.length > 0 || preview.changed.some(c => c.kind === 'event')) && <p className="cw-pbar-vs">接受后事件变了，模型判过的 {ruleJudged} 条规则疑似要重判（检查页点「让模型判规则」）。</p>}
     {pv && (() => { const f = [...new Set((preview.legs ?? []).map(l => l.failure?.replace(/[。.]+$/, '')).filter(Boolean))]; return f.length > 0 && <p className="cw-pbar-warn">路线画不出：{f.join('；')}</p>; })()}
-    {pv?.basemap?.kind === 'fictional' && pv.basemap.credit && <p className="cw-pbar-vs">来源：{pv.basemap.credit.title}{pv.basemap.credit.license ? ` · ${pv.basemap.credit.license}` : ''}{pv.basemap.credit.note ? ` · ${pv.basemap.credit.note}` : ''}</p>}
+    {proposal.kind === 'basemap' && pv?.basemap?.kind === 'fictional' && pv.basemap.credit && <p className="cw-pbar-vs">来源：{pv.basemap.credit.title}{pv.basemap.credit.license ? ` · ${pv.basemap.credit.license}` : ''}{pv.basemap.credit.note ? ` · ${pv.basemap.credit.note}` : ''}</p>}
     {pv && !!preview.unmet?.length && <p className="cw-pbar-vs">没满足的摆放要求：{preview.unmet.join('；')}</p>}
     {preview.unresolved.length > 0 && <p className="cw-pbar-warn">{proposal.kind === 'whitebox' || proposal.kind === 'shots' ? '对不上（接受会被拒）' : '对不上的名字'}：{preview.unresolved.join('；')}</p>}
     {sent && <p className="cw-pbar-vs">已经转达，新版交上来会替换这一条。</p>}

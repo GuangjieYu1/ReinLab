@@ -32,10 +32,10 @@ const scaleGeo = (d: unknown, k: number): unknown => {
 };
 
 /** 架空底图的四层（GeoJSON，平面 km）；ghost = 提议里的新底图，半透明画。 */
-export type FictionalLayers = { key: string; bounds: [number, number, number, number]; ghost: boolean; land: unknown; water: unknown; relief: unknown; labels: unknown };
+export type FictionalLayers = { key: string; bounds: [number, number, number, number]; ghost: boolean; land: unknown; water: unknown; relief: unknown; labels: unknown; roads?: unknown };
 
 function addLayers(map: MLMap) {
-  for (const id of ['cw-fic-land', 'cw-fic-water', 'cw-fic-relief', 'cw-fic-labels']) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
+  for (const id of ['cw-fic-land', 'cw-fic-water', 'cw-fic-relief', 'cw-fic-roads', 'cw-fic-labels']) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
   const addFic = (l: maplibregl.AddLayerObject) => { if (!map.getLayer(l.id)) map.addLayer(l); };
   // 架空底图压在最底下：陆地（米色纸）、山脉（淡墨块）、水（灰蓝）、地名（细字）
   addFic({ id: 'cw-fic-land', type: 'fill', source: 'cw-fic-land', paint: { 'fill-color': '#efe6d2', 'fill-opacity': ['case', ['get', 'ghost'], 0.55, 1] } });
@@ -43,6 +43,8 @@ function addLayers(map: MLMap) {
   addFic({ id: 'cw-fic-relief', type: 'fill', source: 'cw-fic-relief', paint: { 'fill-color': ['match', ['get', 'kind'], 'forest', '#9fae86', '#8f8170'], 'fill-opacity': ['case', ['get', 'ghost'], 0.18, 0.32] } });
   addFic({ id: 'cw-fic-lake', type: 'fill', source: 'cw-fic-water', filter: ['==', ['geometry-type'], 'Polygon'], paint: { 'fill-color': '#a9bdc6', 'fill-opacity': ['case', ['get', 'ghost'], 0.45, 0.9] } });
   addFic({ id: 'cw-fic-river', type: 'line', source: 'cw-fic-water', filter: ['==', ['geometry-type'], 'LineString'], layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#7e9aa8', 'line-width': 1.8, 'line-opacity': ['case', ['get', 'ghost'], 0.5, 0.9] } });
+  // 提议里的道路（接受后进路网，由 cw-net 画）
+  addFic({ id: 'cw-fic-road', type: 'line', source: 'cw-fic-roads', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': ORANGE, 'line-width': 1.8, 'line-dasharray': [2, 1.4], 'line-opacity': 0.8 } });
   addFic({ id: 'cw-fic-label', type: 'symbol', source: 'cw-fic-labels', layout: { 'text-field': ['get', 'name'], 'text-font': FONT, 'text-size': ['match', ['get', 'kind'], 'region', 13, 11], 'text-letter-spacing': ['match', ['get', 'kind'], 'region', 0.3, 0.05] },
     paint: { 'text-color': ['case', ['get', 'ghost'], '#c45a12', '#6f6352'], 'text-halo-color': '#efe6d2', 'text-halo-width': 1.6 } });
   for (const id of ['cw-net', 'cw-edits', 'cw-legs', 'cw-trails', 'cw-places', 'cw-events', 'cw-people', 'cw-ghost', 'cw-ai', 'cw-draw']) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
@@ -208,6 +210,7 @@ export default function WorldMap(p: Props) {
         ? { ...(d as object), features: (d as { features: { properties?: object }[] }).features.map(f => ({ ...f, properties: { ...(f.properties ?? {}), ghost: !!fic?.ghost } })) } : EMPTY;
       set('cw-fic-land', fic ? tag(fic.land) : EMPTY); set('cw-fic-water', fic ? tag(fic.water) : EMPTY);
       set('cw-fic-relief', fic ? tag(fic.relief) : EMPTY); set('cw-fic-labels', fic ? tag(fic.labels) : EMPTY);
+      set('cw-fic-roads', fic?.ghost ? tag(fic.roads) : EMPTY);
       if (fic) { const [w, s, e, n] = fic.bounds; map.fitBounds([[w * k, s * k], [e * k, n * k]], { padding: 40, duration: 0 }); }
     }
     // 路网要素多，只在换了数据时才重设

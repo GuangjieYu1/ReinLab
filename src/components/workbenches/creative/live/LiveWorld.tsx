@@ -163,14 +163,14 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const conflicts = snap?.check?.conflicts ?? [];
   const realMap = !!snap && snap.world.basemap.kind !== 'fictional' && (snap.world.basemap.kind === 'real' || snap.world.network.sources.some(s => s.kind === 'osm'));
   // §15 架空底图：世界里的，或正在看的提议里的（提议优先，半透明画）
-  const ghostMap = ghostId && preview?.proposalId === ghostId && preview.basemap?.kind === 'fictional' ? preview.basemap : null;
+  const ghostMap = ghostId && preview?.proposalId === ghostId && [...advProps, ...(snap?.proposals ?? [])].find(p => p.id === ghostId)?.kind === 'basemap' && preview.basemap?.kind === 'fictional' ? preview.basemap : null;
   const worldFic = snap?.world.basemap.kind === 'fictional' ? snap.world.basemap : null;
   const ficSrc = ghostMap ?? worldFic, ficKey = ficSrc ? `${ghostMap ? 'g' : 'w'}:${JSON.stringify(ficSrc.layers)}:${ficSrc.bounds.join(',')}` : '';
   const [fic, setFic] = useState<FictionalLayers | null>(null);
   useEffect(() => {
     if (!ficSrc) { setFic(null); return; }
     let off = false; const L = ficSrc.layers, get = (id: string | null) => id ? adapter.assetGeo(id).catch(() => null) : Promise.resolve(null);
-    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels)]).then(([land, water, relief, labels]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels }); });
+    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels), get(L.roads ?? null)]).then(([land, water, relief, labels, roads]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels, roads }); });
     return () => { off = true; };
   }, [adapter, ficKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // 没有真实底图（空白纸面 / 架空）时，路网只能自己画：拉一次导入的路网几何
@@ -357,7 +357,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       {snap.world.basemap.kind === 'generated' && <small>架空地图（Azgaar）</small>}
       {worldFic && <div className="cw-fic"><b>{worldFic.name}</b><small>{worldFic.source === 'found' ? '找到的地图' : '原创生成'} · {Math.round(worldFic.bounds[2] - worldFic.bounds[0])}×{Math.round(worldFic.bounds[3] - worldFic.bounds[1])} km{worldFic.scaleKnown ? '' : ' · 比例估算'}</small>
         {worldFic.credit && <small>来源：{worldFic.credit.url ? <a href={worldFic.credit.url} target="_blank" rel="noreferrer">{worldFic.credit.title}</a> : worldFic.credit.title}{worldFic.credit.license ? ` · ${worldFic.credit.license}` : ''}{worldFic.credit.note ? ` · ${worldFic.credit.note}` : ''}</small>}</div>}
-      <p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
+      <p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : s.kind === 'generated' ? '生成道路' : s.kind === 'found' ? '找到的道路' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
       {!readOnly && <><button className="rh-btn" disabled={busy || net?.state === 'importing'} onClick={importOsm}>按当前视野导入 OSM</button>
         <label className="rh-btn cw-file">上传 Azgaar 道路 GeoJSON<input type="file" accept=".geojson,.json,application/geo+json" onChange={e => { const f = e.target.files?.[0]; if (f) importAzgaar(f); e.target.value = ''; }} /></label></>}
       {netMsg && <small>{netMsg}</small>}

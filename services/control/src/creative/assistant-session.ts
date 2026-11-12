@@ -1053,7 +1053,7 @@ export async function runTool(
         )).rows[0];
         return hit?.id ?? null;
       };
-      const resolved = { land: await layerId('land'), water: await layerId('water'), relief: await layerId('relief'), labels: await layerId('labels') };
+      const resolved = { land: await layerId('land'), water: await layerId('water'), relief: await layerId('relief'), labels: await layerId('labels'), roads: await layerId('roads') };
       const basemap = {
         kind: 'fictional' as const,
         source: (call.input.source === 'found' ? 'found' : 'generated') as 'found' | 'generated',
@@ -1076,6 +1076,14 @@ export async function runTool(
       };
       const ops: unknown[] = [{ op: 'world.set', patch: { basemap } }];
       for (const place of (call.input.places as Record<string, unknown>[]) ?? []) {
+        const name = String(place.name ?? '地点');
+        const geo = { type: 'Point', coordinates: [Number(place.x ?? 0), Number(place.y ?? 0)] };
+        // 已有同名地点：换底图时只把它挪到新图上的坐标，不重复建
+        const existing = world.entities.find((item) => item.kind === 'place' && (item.name === name || (item.aliases ?? []).includes(name)));
+        if (existing?.place) {
+          ops.push({ op: 'entity.update', id: existing.id, patch: { place: { ...existing.place, geo, geoCertainty: 'exact' } } });
+          continue;
+        }
         ops.push({
           op: 'entity.add',
           entity: {
