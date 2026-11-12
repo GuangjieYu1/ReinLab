@@ -196,7 +196,10 @@ export function runCheck(input: CheckInput): CheckRun {
       entityIds: [leg.entityId],
       eventIds: [leg.fromEventId, leg.toEventId],
       legIds: [leg.id],
-      why: `${entity?.name ?? '这个人'}从「${eventTitle(leg.fromEventId)}」到「${eventTitle(leg.toEventId)}」需要 ${minutesToHuman(needMin)}，中间只有 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`,
+      why:
+        leg.fromEventId === leg.toEventId
+          ? `${entity?.name ?? '这个人'}${(selfTravel && fromEvent.travel?.fromId && fromEvent.travel?.toId) ? `从${document.entities.find((item) => item.id === fromEvent.travel!.fromId)?.name ?? '出发地'}到${document.entities.find((item) => item.id === fromEvent.travel!.toId)?.name ?? '目的地'}` : `「${eventTitle(leg.fromEventId)}」`}需要 ${minutesToHuman(needMin)}，事件只给了 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`
+          : `${entity?.name ?? '这个人'}从「${eventTitle(leg.fromEventId)}」到「${eventTitle(leg.toEventId)}」需要 ${minutesToHuman(needMin)}，中间只有 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`,
       numbers: { needMin, haveMin: Math.max(0, haveMin) },
       fixes,
     });

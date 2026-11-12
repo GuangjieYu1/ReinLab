@@ -10,7 +10,7 @@ type Coord = [number, number];
 type AnyGeometry = { type: string; coordinates?: unknown };
 type AnyFeature = { type: 'Feature'; properties?: Record<string, unknown> | null; geometry: AnyGeometry | null };
 
-export type SourceLayers = { land: object; water: object; relief: object; labels: object };
+export type SourceLayers = { land: object; water: object; relief: object; labels: object; roads: object };
 export type PlanarResult = { bounds: [number, number, number, number]; layers: SourceLayers; projected: boolean };
 
 const looksLngLat = (features: AnyFeature[]): boolean => {
@@ -57,11 +57,13 @@ export function classifyLayers(features: AnyFeature[]): SourceLayers {
   const water: AnyFeature[] = [];
   const relief: AnyFeature[] = [];
   const labels: AnyFeature[] = [];
+  const roads: AnyFeature[] = [];
   for (const feature of features) {
     const geometry = feature.geometry;
     if (!geometry) continue;
     const kind = String((feature.properties as { kind?: string; type?: string; class?: string } | null)?.kind ?? (feature.properties as { type?: string } | null)?.type ?? '').toLowerCase();
     if (geometry.type === 'Point' || geometry.type === 'MultiPoint') labels.push(feature);
+    else if (/road|highway|street|路|道/.test(kind) && (geometry.type === 'LineString' || geometry.type === 'MultiLineString')) roads.push(feature);
     else if (/water|river|lake|sea|ocean|河|湖|海/.test(kind) || geometry.type === 'LineString' || geometry.type === 'MultiLineString') water.push(feature);
     else if (/mountain|forest|hill|山|林/.test(kind)) relief.push(feature);
     else land.push(feature);
@@ -71,6 +73,7 @@ export function classifyLayers(features: AnyFeature[]): SourceLayers {
     water: { type: 'FeatureCollection', features: water },
     relief: { type: 'FeatureCollection', features: relief },
     labels: { type: 'FeatureCollection', features: labels },
+    roads: { type: 'FeatureCollection', features: roads },
   };
 }
 

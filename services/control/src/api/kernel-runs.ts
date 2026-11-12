@@ -50,6 +50,8 @@ export type KernelRunApiDependencies = {
     chat?: import("../creative/assistant-session").ChatDeps;
     /** download_video（契约 §14.7）。 */
     download?: import("../creative/download").DownloadDeps;
+    /** DeepSeek Search / Fetch（§15.4）。 */
+    web?: { baseUrl: string; apiKey: string } | null;
   };
   /** 群研的发起走这一档：建 swarm_run 而不是普通精读运行。 */
   swarm?: import("../swarm/service").SwarmService;
@@ -163,6 +165,7 @@ export function registerKernelRuns(
           ...(dependencies.creative?.writer ? { writer: dependencies.creative.writer } : {}),
           ...(dependencies.creative?.chat ? { chat: dependencies.creative.chat } : {}),
           ...(dependencies.creative?.download ? { download: dependencies.creative.download } : {}),
+          ...(dependencies.creative?.web ? { web: dependencies.creative.web } : {}),
         },
         account,
         created,

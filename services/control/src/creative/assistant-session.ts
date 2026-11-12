@@ -16,7 +16,9 @@ import { advisorOps } from './advisor';
 import { loadWorld } from './service';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
+import { saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
+import { fetchMapSource } from './basemap-fetch';
 import { recordBreakdownUsage } from './vision-usage';
 import { selectedVersions } from './asset-query';
 import { buildShell, solveLayout } from './whitebox-layout';
@@ -111,6 +113,19 @@ const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
 底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。`,
 };
 
+const TOOLS_WEB: ToolDef[] = [
+  {
+    name: 'web_search',
+    description: '联网搜索（查地名、找地图矢量数据/整图）。key 在服务端，不经过你。',
+    input_schema: { type: 'object', properties: { queries: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 4 } }, required: ['queries'], additionalProperties: false },
+  },
+  {
+    name: 'web_fetch',
+    description: '读一个网页/文件的正文（找地图数据时用来确认许可与下载地址）。',
+    input_schema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'], additionalProperties: false },
+  },
+];
+
 const TOOLS_BASEMAP: ToolDef[] = [
   {
     name: 'generate_map',
@@ -150,6 +165,17 @@ const TOOLS_BASEMAP: ToolDef[] = [
     },
   },
   {
+    name: 'fetch_map_source',
+    description:
+      '下载并转换一份地图源（GeoJSON / shapefile zip / 图片），统一成平面 km 分层。找不到比例会标估算。返回层 assetId、bounds、来源；用 propose_basemap 把它交成提议。',
+    input_schema: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'propose_basemap',
     description: '交一条底图提议（看板上半透明预览，作者接受才换）。fictional：给名字、bounds、各层 assetId、来源与版权；可顺带提议地点。',
     input_schema: {
@@ -157,6 +183,8 @@ const TOOLS_BASEMAP: ToolDef[] = [
       properties: {
         name: { type: 'string' },
         title: { type: 'string' },
+        kind: { type: 'string', enum: ['fictional', 'real'], description: 'real = 真实地图（给 bbox）；默认 fictional' },
+        bbox: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: '真实地图范围 [minLng, minLat, maxLng, maxLat]' },
         bounds: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
         land: { type: 'string' },
         water: { type: 'string' },
@@ -185,7 +213,7 @@ const TOOLS_BASEMAP: ToolDef[] = [
           },
         },
       },
-      required: ['name', 'bounds'],
+      required: ['name'],
       additionalProperties: false,
     },
   },
@@ -262,6 +290,7 @@ const TOOLS_READ: ToolDef[] = [
 
 const TOOLS_ADVISOR: ToolDef[] = [
   ...TOOLS_REFERENCE,
+  ...TOOLS_WEB,
   ...TOOLS_BASEMAP,
   ...TOOLS_DOWNLOAD,
   ...TOOLS_READ,
@@ -358,6 +387,7 @@ const TOOLS_ADVISOR: ToolDef[] = [
 
 const TOOLS_DIRECTOR: ToolDef[] = [
   ...TOOLS_DOWNLOAD,
+  ...TOOLS_WEB,
   ...TOOLS_BASEMAP,
   ...TOOLS_REFERENCE,
   ...TOOLS_READ,
@@ -561,6 +591,8 @@ export type SessionRunDeps = {
   db: import('../db/database').Database;
   /** download_video（契约 §14.7）：yt-dlp + 公共素材文件夹。 */
   download?: import('./download').DownloadDeps;
+  /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
+  web?: { baseUrl: string; apiKey: string } | null;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -610,6 +642,8 @@ export type RunToolContext = {
   runId: string;
   /** download_video 的依赖（yt-dlp 路径、素材文件夹）。 */
   download?: import('./download').DownloadDeps;
+  /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
+  web?: { baseUrl: string; apiKey: string } | null;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -634,7 +668,7 @@ export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
 ): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
-  const { client, account, dossier, context, role, download } = defs;
+  const { client, account, dossier, context, role, download, web } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
@@ -1039,6 +1073,60 @@ export async function runTool(
       const cities = ((generated.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: number[] } }[] }).features).map(f => `${f.properties.name}(${f.geometry.coordinates.join(',')})`).join('、');
       return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
     }
+    case 'web_search': {
+      if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };
+      const queries = ((call.input.queries as string[]) ?? []).map(String).slice(0, 4);
+      const parts: string[] = [];
+      for (const query of queries) {
+        try {
+          const response = await fetch(`${web.baseUrl.replace(/\/+$/, '')}/v1/tools/search`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${web.apiKey}` },
+            body: JSON.stringify({ query }),
+            signal: AbortSignal.timeout(90_000),
+          });
+          parts.push((await response.text()).slice(0, 20_000));
+        } catch (error) {
+          parts.push(`搜索失败：${String((error as Error).message).slice(0, 160)}`);
+        }
+      }
+      return { text: parts.join('\n\n'), refs: [] };
+    }
+    case 'web_fetch': {
+      if (!web) return { text: '这台机器没配读网页的 key。', refs: [], ok: false };
+      try {
+        const response = await fetch(`${web.baseUrl.replace(/\/+$/, '')}/v1/tools/fetch`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${web.apiKey}` },
+          body: JSON.stringify({ url: String(call.input.url ?? '') }),
+          signal: AbortSignal.timeout(90_000),
+        });
+        return { text: (await response.text()).slice(0, 20_000), refs: [] };
+      } catch (error) {
+        return { text: `读网页失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false };
+      }
+    }
+    case 'fetch_map_source': {
+      const url = String(call.input.url ?? '');
+      if (!/^https?:\/\//.test(url)) return { text: '要一个 http(s) 链接。', refs: [], ok: false };
+      const source = await fetchMapSource(url);
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(source.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `地图源 · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      if (source.image) {
+        const file = await saveCreativeImage(client, { account, dossier, bytes: source.image.bytes, mime: source.image.mime, width: null, height: null });
+        ids.image = file.fileId;
+      }
+      return {
+        text: `已下载（${source.kind}）：bounds ${JSON.stringify(source.bounds.map((v) => Number(v.toFixed(1))))}，比例${source.scaleKnown ? '已知' : '估算'}；层 ${Object.keys(ids).filter((key) => key !== 'image').join('、')}${ids.image ? '、image' : ''}；原文件 ${source.rawPath}。来源 ${source.creditUrl}。用 propose_basemap 交提议（source:'found'，把 bounds 和这些层 id 带上）。`,
+        refs: [],
+      };
+    }
     case 'propose_basemap': {
       const bounds = (call.input.bounds as number[]) ?? [];
       if (bounds.length !== 4) return { text: 'bounds 要 4 个数：[minX, minY, maxX, maxY]（km）。', refs: [], ok: false };
@@ -1361,6 +1449,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
       '白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。',
       '要视频素材时用 download_video 下载，不要用别的方式。',
+      '要换底图：现实地方交 kind:real + bbox；现成地图先用 web_search 找，再用 fetch_map_source 下载并写来源/版权；找不到就说明原因，用 generate_map 转原创。',
       '下载或拆解失败时先停下来问作者，不要自己按正文往下交白模和镜头表。',
       '白模只给尺寸和关系，坐标由服务端求解器算，不要自己写坐标。',
       `家具的 label 用库里的名字（${FURNITURE_NAMES.map((item) => item.name).join('、')}），尺寸用真实尺寸；可套场景模板：${TEMPLATES.map((item) => item.name).join('、')}。`,
@@ -1385,7 +1474,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         const results: string[] = [];
         for (const call of turn.toolCalls) {
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), db: deps.db, proposals }, call),
+            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), db: deps.db, proposals }, call),
           );
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);

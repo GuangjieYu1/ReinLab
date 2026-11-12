@@ -378,3 +378,45 @@ describe("单条 travel 的轨迹与道路网（§15）", () => {
     }
   });
 });
+
+describe("shapefile 转平面 km（§15）", () => {
+  it("一个 1°×1° 的多边形：解析后投影宽约 94.9 km，位置对", async () => {
+    const { parseShp } = await import("../src/creative/basemap-fetch");
+    const { planify } = await import("../src/creative/basemap-source");
+    // 手工拼一个最小 .shp（Polygon，120–121E，31–32N）
+    const bbox = [120, 31, 121, 32];
+    const ring: [number, number][] = [[120, 31], [121, 31], [121, 32], [120, 32], [120, 31]];
+    const content = Buffer.alloc(44 + 4 + ring.length * 16);
+    content.writeInt32LE(5, 0);
+    bbox.forEach((value, index) => content.writeDoubleLE(value, 4 + index * 8));
+    content.writeInt32LE(1, 36);          // numParts
+    content.writeInt32LE(ring.length, 40); // numPoints
+    content.writeInt32LE(0, 44);           // parts[0]
+    ring.forEach(([x, y], index) => {
+      content.writeDoubleLE(x, 48 + index * 16);
+      content.writeDoubleLE(y, 56 + index * 16);
+    });
+    const header = Buffer.alloc(100);
+    header.writeInt32BE(9994, 0);
+    header.writeInt32BE((100 + 8 + content.length) / 2, 24);
+    header.writeInt32LE(1000, 28);
+    header.writeInt32LE(5, 32);
+    bbox.forEach((value, index) => header.writeDoubleLE(value, 36 + index * 8));
+    const record = Buffer.alloc(8);
+    record.writeInt32BE(1, 0);
+    record.writeInt32BE(content.length / 2, 4);
+    const bytes = new Uint8Array(Buffer.concat([header, record, content]));
+    const shapes = parseShp(bytes);
+    expect(shapes).toHaveLength(1);
+    expect(shapes[0]!.type).toBe(5);
+    const features = shapes.map((shape) => ({
+      type: "Feature",
+      properties: { kind: "land" },
+      geometry: { type: "Polygon", coordinates: shape.rings.map((part) => [...part, part[0]!]) },
+    }));
+    const planar = planify(features as never);
+    expect(planar.projected).toBe(true);
+    expect(planar.bounds[2] - planar.bounds[0]).toBeCloseTo(94.93, 0);
+    expect(planar.bounds[3] - planar.bounds[1]).toBeCloseTo(110.57, 0);
+  });
+});
