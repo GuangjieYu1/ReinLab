@@ -161,7 +161,7 @@ export async function downloadVideo(
       if (meta.url !== input.url) continue;
       if (!sameRange(meta)) continue;
       const breakdown = (meta as { breakdown?: { state: string; done: number; total: number } }).breakdown;
-      if (breakdown && breakdown.state !== 'ready') {
+      if (breakdown && (breakdown.state === 'queued' || breakdown.state === 'analyzing')) {
         return {
           busy: true,
           name: name.replace(/\.json$/, '.mp4'),

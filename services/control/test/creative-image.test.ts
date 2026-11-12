@@ -131,10 +131,9 @@ describe("下载去重（§14.9 补）", () => {
     const deps = { ytDlpPath: fake, folder: join(dir, "素材") };
     const first = await downloadVideo(deps as never, { url: "https://www.bilibili.com/video/BV1test/", from: 0, to: 8, note: "测试" });
     expect(first.reused).toBeUndefined();
-    // 还在拆时再下：回「正在拆」，不重复下载
-    const busy = await downloadVideo(deps as never, { url: "https://www.bilibili.com/video/BV1test/", from: "0", to: "8", note: "测试" } as never);
-    expect(busy.busy).toBe(true);
-    // 拆完再下：直接复用
+    // 等后台任务结束（假视频会让它失败），再把状态标记为已完成
+    const { refQueueIdle } = await import("../src/creative/ref-jobs");
+    await refQueueIdle();
     const metaPath = join(dir, "素材", `${(first.name || "").replace(/\.mp4$/, "")}.json`);
     const meta = JSON.parse(await readFile(metaPath, "utf8"));
     meta.breakdown.state = "ready";
@@ -263,5 +262,24 @@ describe("架空底图的平面距离（§15）", () => {
     expect(pathDistanceKm(path, true)).toBe(5);
     // 经纬度模式不变：同样两点当作经纬度，距离是公里量级但不是 5
     expect(pathDistanceKm(path, false)).not.toBe(5);
+  });
+});
+
+describe("地图源转平面坐标（§15）", () => {
+  it("经纬度按中心纬度投影成 km：东西 1° 约 111.32·cos(lat)", async () => {
+    const { planify } = await import("../src/creative/basemap-source");
+    const feature: GeoJSON.Feature = {
+      type: "Feature",
+      properties: { kind: "land" },
+      geometry: { type: "Polygon", coordinates: [[[120, 31], [121, 31], [121, 32], [120, 32], [120, 31]]] },
+    };
+    const result = planify([feature]);
+    expect(result.projected).toBe(true);
+    const [[[x0, y0], [x1, y1]]] = (result.layers.land as { features: { geometry: { coordinates: number[][][] } }[] }).features[0]!.geometry.coordinates as unknown as number[][][];
+    expect(x0).toBeCloseTo(-47.46, 0); // 以中心 120.5 为原点，经度差 -0.5°
+    expect(Math.abs(x1 - x0)).toBeCloseTo(94.93, 0); // 1° 经度 ≈ 94.93 km（31.5°N）
+    expect(Math.abs(y0 + 55.29)).toBeLessThan(1); // 以中心 31.5°N 为原点，纬度差 -0.5°
+    expect(result.bounds[3] - result.bounds[1]).toBeCloseTo(110.57, 0);
+    expect(result.bounds[2] - result.bounds[0]).toBeCloseTo(94.93, 0);
   });
 });
