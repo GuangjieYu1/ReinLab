@@ -150,7 +150,7 @@ const TOOLS_BASEMAP: ToolDef[] = [
                 properties: {
                   name: { type: 'string' },
                   direction: { type: 'string', enum: ['north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'] },
-                  at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+                  at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: '[x, y] km：x 越大越东，y 越大越北（地图上方是北）。南边的地方 y 小。' },
                   kind: { type: 'string', enum: ['city', 'landmark', 'region'] },
                 },
                 required: ['name'],
@@ -165,22 +165,8 @@ const TOOLS_BASEMAP: ToolDef[] = [
       additionalProperties: false,
     },
   },
-  {
-    name: 'load_basemap_preset',
-    description: '载入内置的简化地图预设（目前有「中土」）。网络取不到大文件时用它，credit 会标明是简化示意。',
-    input_schema: { type: 'object', properties: { preset: { type: 'string' } }, required: ['preset'], additionalProperties: false },
-  },
-  {
-    name: 'fetch_map_source',
-    description:
-      '下载并转换一份地图源（GeoJSON / shapefile zip / 图片），统一成平面 km 分层。找不到比例会标估算。返回层 assetId、bounds、来源；用 propose_basemap 把它交成提议。',
-    input_schema: {
-      type: 'object',
-      properties: { url: { type: 'string' } },
-      required: ['url'],
-      additionalProperties: false,
-    },
-  },
+
+
   {
     name: 'propose_basemap',
     description: '交一条底图提议（看板上半透明预览，作者接受才换）。fictional：给名字、bounds、各层 assetId、来源与版权；可顺带提议地点。',
@@ -1484,7 +1470,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
       '白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。',
       '要视频素材时用 download_video 下载，不要用别的方式。',
-      '要换底图：现实地方交 kind:real + bbox；现成地图先用 web_search 找，再用 fetch_map_source 下载并写来源/版权；找不到就说明原因，用 generate_map 转原创。',
+      '要换底图：现实地方交 kind:real + bbox。虚构世界（已有作品里的）先 web_search / web_fetch 查主要地点的相对方位和距离，再用 generate_map 按这些位置画（cities 带 at 坐标），credit 写参考了哪里、版权归原作；查不到的部分自己编，并在回复里说哪些是编的。原创世界就和作者聊清再 generate_map。',
       '下载或拆解失败时先停下来问作者，不要自己按正文往下交白模和镜头表。',
       '白模只给尺寸和关系，坐标由服务端求解器算，不要自己写坐标。',
       `家具的 label 用库里的名字（${FURNITURE_NAMES.map((item) => item.name).join('、')}），尺寸用真实尺寸；可套场景模板：${TEMPLATES.map((item) => item.name).join('、')}。`,
