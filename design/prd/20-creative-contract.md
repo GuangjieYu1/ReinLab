@@ -1191,3 +1191,70 @@ type RefEvent = { name: string; runId: string | null; state: 'queued' | 'analyzi
 
 - 拆解状态写在来源 `.json` 的 `breakdown`，重启后从断点接着拆；`read_reference` 拆到一半返回已拆好的镜头 +「还在拆 k/N」。
 - 页面（Claude，已做）：导演对话里逐镜一行（§14.9）；收到 `ready` 加一行「拆好了：名字 · N 镜 · 总述」，`failed` 显示原因。`runId` 是发起下载的那个会话；别的会话里贴过同一个视频号，也显示这一行。
+
+## 15. 对话定底图：现实地图 / 已有虚拟世界 / 原创（2026-11-12，用户）
+
+用户：「输入我想要的地图，如果不是现实地图，那顾问可以跟我对话以创作这张地图；如果是一个已存在的虚拟世界，则联网帮我找到这张地图；如果实在找不到，就拿已有信息创作这张地图。」开场 [38](38-creative-basemap-dialog-brief.md)；调研见 BENCHMARKS 2026-11-10（夜）「对话创建架空世界地图」。
+
+### 15.1 三条路（顾问自己判断走哪条，拿不准就问一句）
+
+| 作者说 | 顾问做 | 结果 |
+|---|---|---|
+| 现实地方（「苏州一带」「明代运河沿线」） | 定范围（必要时联网查地名）→ 交底图提议 | `basemap.kind='real'` + bbox；可顺带提议导入 OSM 路网 |
+| 已有虚拟世界（「中土第三纪元」「40K 的泰拉星区」「加勒比海盗」） | 联网找：先找**矢量数据**（GeoJSON / shapefile，如 ME-GIS），其次找**一张整图**（官方或社区地图图片）→ 下载 → 交底图提议 | `kind='fictional'`，`source:'found'` |
+| 找不到可用的，或作者要原创 | 用已知信息（原作描述、作者的话）和作者聊 2–3 轮：大小、海陆形状、山脉河流、主要地区和城镇的相对位置 → 生成 → 交底图提议；之后「把北边的山挪到东边」这类改动照样走提议 | `kind='fictional'`，`source:'generated'` |
+
+找到的东西一律先画成提议（看板上半透明预览），作者接受才换底图。顾问在提议里写清来源和版权提示（「托尔金遗产版权，仅供自用参考」）。
+
+### 15.2 类型（追加）
+
+```ts
+export type CreativeBasemap =
+  | { kind: 'real'; bbox: [number, number, number, number] }
+  | { kind: 'generated'; source: 'azgaar'; scaleKmPerUnit: number | null; assetId: string }   // 1A 旧值，保留
+  | { kind: 'blank'; scaleKmPerUnit: number | null }
+  | {
+      kind: 'fictional';
+      source: 'found' | 'generated';
+      name: string;                         // 「中土 · 第三纪元」
+      /** 平面坐标（不是经纬度）：x 向东、y 向北，单位 = 1 km；前端当成「假经纬度」画。 */
+      bounds: [number, number, number, number];   // [minX, minY, maxX, maxY]（km）
+      scaleKnown: boolean;                  // 比例是查到/作者定的（true），还是估的（false，按估算算耗时，检查里标「比例未定」）
+      layers: {                             // 都是 assetId；没有就 null
+        land: string | null;                // GeoJSON：陆地 / 海岸线面
+        water: string | null;               // 河、湖
+        relief: string | null;              // 山脉、森林等区域面（带 kind 属性）
+        labels: string | null;              // 地名点（name、kind=city/region/landmark）
+        image: string | null;               // 整图位图（找到的只有图片时）；铺满 bounds
+      };
+      credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
+    };
+```
+
+- 道路照旧进 `World.network`（`sources` 加 `kind:'found' | 'generated'`），所以人物轨迹、赶不赶得上的检查不用改。
+- 找到的地名**不自动**变成地点实体；顾问可以另交提议把故事用到的几处加成地点（带 `geo`，坐标在同一平面里）。
+
+### 15.3 提议
+
+`Proposal.kind` 加 `'basemap'`：`ops` 是一条 `world.set { basemap }`，可带 `network.import`（道路）和若干 `entity.add`（地点）。预览接口照旧返回 `ProposalPreview`，另带 `basemap`（前端画半透明预览）。接受前不写进世界观。
+
+### 15.4 顾问工具（追加）
+
+- `web_search` / `web_fetch`：复用路线 agent 那套（DeepSeek Search / Fetch，key 不出宿主）。
+- `fetch_map_source(url)`：下载一份地图源（GeoJSON / shapefile zip / 图片）到 `~/ReinLab素材/地图/`，转成 GeoJSON 层或位图，返回能用的层和建议的 bounds / 比例。shapefile 转换、坐标换算服务端做。
+- `generate_map(spec)`：按顾问整理的规格出一张原创地图（大小、海陆、山脉河流、地区和城镇大致位置、种子）。用 Azgaar（无头浏览器或 mcp-for-Azgaar，DSH 定）或自写生成器都行，交付单写清；输出同 `fetch_map_source` 的层。
+- `propose_basemap({ basemap, roads?, places? })`：交 15.3 的提议。
+
+### 15.5 页面（Claude）
+
+- 地图：`fictional` 时不加载真实底图，用平面坐标画陆地 / 水 / 地形 / 地名 / 位图；比例尺按 km；左栏「底图与路网」显示名字、来源、版权提示，比例是估的就标「比例估算」。
+- 提议：看板上半透明预览新底图，`ProposalBar` 照旧接受 / 拒绝。
+- 顾问对话照旧；建议按钮加「定底图」。
+
+### 15.6 验收
+
+1. 「底图用苏州一带」→ 真实地图提议，接受后显示苏州。
+2. 「中土世界第三纪元」→ 顾问联网找到矢量数据，提议里能看到海岸、河流、夏尔 / 瑞文戴尔等地名，道路进路网；版权提示在。
+3. 一个只能找到图片的世界（如「加勒比海盗」）→ 用图片当底图，比例标「估算」；实在找不到就转原创，并说明原因。
+4. 原创：聊 2–3 轮出一张图；「把北边的山脉挪到东边」→ 新提议、预览看得出变化。
+5. 在已有地图上把人物从一处走到另一处，时间轴能播、耗时按比例算。
