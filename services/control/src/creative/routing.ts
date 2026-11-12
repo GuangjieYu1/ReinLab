@@ -33,11 +33,16 @@ export type RoutedLeg = {
 };
 
 /** 沿折线量距离（公里），用来给手绘与推断路线算耗时。 */
-export function pathDistanceKm(path: GeoJSON.LineString): number {
+export function pathDistanceKm(path: GeoJSON.LineString, planar = false): number {
   let meters = 0;
   for (let index = 1; index < path.coordinates.length; index += 1) {
     const [lng1, lat1] = path.coordinates[index - 1];
     const [lng2, lat2] = path.coordinates[index];
+    // 架空底图是平面坐标（km）：直接欧氏距离，不按经纬度算
+    if (planar) {
+      meters += Math.hypot(lng2 - lng1, lat2 - lat1) * 1000;
+      continue;
+    }
     const metersPerLng = METERS_PER_DEGREE * Math.cos((((lat1 + lat2) / 2) * Math.PI) / 180);
     meters += Math.hypot((lng2 - lng1) * metersPerLng, (lat2 - lat1) * METERS_PER_DEGREE);
   }
@@ -239,7 +244,8 @@ export async function routeOnNetwork(
       failure: `「${request.from.label}」到「${request.to.label}」这一刻在路网里不连通（可能被拆桥、封路或本来就没路）。`,
     };
   const path = assemblePath(edges, request.from.point, request.to.point);
-  const distanceKm = Math.round(pathDistanceKm(path) * 1000) / 1000;
+  const planar = input.document.basemap?.kind === 'fictional';
+  const distanceKm = Math.round(pathDistanceKm(path, planar) * 1000) / 1000;
   return {
     kind: 'network',
     path,
@@ -337,8 +343,9 @@ export async function buildLegs(
       toEventId: plan.toEvent.id,
       modeId: plan.modeId,
     };
+    const planar = input.document.basemap?.kind === 'fictional';
     if (manual) {
-      const distanceKm = Math.round(pathDistanceKm(manual.path) * 1000) / 1000;
+      const distanceKm = Math.round(pathDistanceKm(manual.path, planar) * 1000) / 1000;
       legs.push({
         ...base,
         kind: 'manual',
@@ -351,7 +358,7 @@ export async function buildLegs(
       continue;
     }
     if (inferred) {
-      const distanceKm = Math.round(pathDistanceKm(inferred.path) * 1000) / 1000;
+      const distanceKm = Math.round(pathDistanceKm(inferred.path, planar) * 1000) / 1000;
       legs.push({
         ...base,
         kind: 'inferred',

@@ -62,7 +62,23 @@ export type NetworkStatus = {
 export type CreativeBasemap =
   | { kind: 'real'; bbox: [number, number, number, number] }
   | { kind: 'generated'; source: 'azgaar'; scaleKmPerUnit: number | null; assetId: string }
-  | { kind: 'blank'; scaleKmPerUnit: number | null };
+  | { kind: 'blank'; scaleKmPerUnit: number | null }
+  /** §15：架空世界的平面底图（x 向东、y 向北，单位 km；前端当假经纬度画）。 */
+  | {
+      kind: 'fictional';
+      source: 'found' | 'generated';
+      name: string;
+      bounds: [number, number, number, number];
+      scaleKnown: boolean;
+      layers: {
+        land: string | null;
+        water: string | null;
+        relief: string | null;
+        labels: string | null;
+        image: string | null;
+      };
+      credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
+    };
 
 export type World = {
   id: string;
@@ -312,7 +328,8 @@ export type Proposal = {
     | 'itinerary'
     | 'text_edit'
     | 'whitebox'
-    | 'shots';
+    | 'shots'
+    | 'basemap';
   title: string;
   summary: string;
   /**

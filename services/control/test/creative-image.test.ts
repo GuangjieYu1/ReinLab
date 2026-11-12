@@ -255,3 +255,13 @@ describe("download_video 的回话（§14.10 补）", () => {
     expect(busy).not.toContain("undefined");
   });
 });
+
+describe("架空底图的平面距离（§15）", () => {
+  it("fictional 底图按平面 km 算：3-4-5 三角形 5 公里", async () => {
+    const { pathDistanceKm } = await import("../src/creative/routing");
+    const path = { type: "LineString" as const, coordinates: [[0, 0], [3, 4]] as [number, number][] };
+    expect(pathDistanceKm(path, true)).toBe(5);
+    // 经纬度模式不变：同样两点当作经纬度，距离是公里量级但不是 5
+    expect(pathDistanceKm(path, false)).not.toBe(5);
+  });
+});
