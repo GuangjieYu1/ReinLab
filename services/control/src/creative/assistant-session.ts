@@ -1078,7 +1078,7 @@ export async function runTool(
       // 看板截图：前端把当前看板 PNG 传到 /board/capture，这里交给能看图的模型描述
       const shot = (
         await client.query<{ content: string; at: Date }>(
-          "select content, at from creative_asset where account_id=$1 and dossier_id=$2 and format='board-shot' order by created_at desc limit 1",
+          "select content, created_at as at from creative_asset where account_id=$1 and dossier_id=$2 and format='board-shot' order by created_at desc limit 1",
           [account, dossier],
         )
       ).rows[0];
