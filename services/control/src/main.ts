@@ -441,6 +441,7 @@ const app = await createApp({
   ...(creativeAdvisor ? { creativeAdvisor } : {}),
   ...(creativeImpactScan ? { creativeImpactScan } : {}),
   ...(creativeAssistant ? { creativeAssistant } : {}),
+  creativeVision: localSecrets.ARK_API_KEY ? { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } : null,
   creativeWeb: creativeRouteKey ? { baseUrl: 'https://api.deepseek.com', apiKey: creativeRouteKey } : null,
   creativeDownload: {
     ytDlpPath: process.env.REINLAB_YTDLP ?? '/opt/homebrew/bin/yt-dlp',

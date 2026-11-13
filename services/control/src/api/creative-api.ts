@@ -298,6 +298,27 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   });
 
   /** §15：读一份 GeoJSON 资产（架空底图各层）。 */
+  /** 前端把当前看板截图（PNG/JPEG）传上来，助手 read_board 用视觉模型读它。 */
+  app.post('/v1/creative/worlds/:dossierId/board/capture', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const form = await c.req.parseBody();
+    const image = form.image;
+    if (!(image instanceof File)) throw new ApiFailure('INVALID_INPUT', 400, '要带一张看板截图（字段名 image）。');
+    if (image.size > 20 * 1024 * 1024) throw new ApiFailure('TOO_LARGE', 413, '截图太大了（上限 20 MB）。');
+    const bytes = new Uint8Array(await image.arrayBuffer());
+    const mime = image.type || 'image/png';
+    const result = await database.withAccount(account, async (client) => {
+      const file = await saveImage(client, { account, dossier, bytes, mime, width: null, height: null });
+      const id = randomUUID();
+      await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+        id, account, dossier, '看板截图', 'board-shot', file.fileId,
+      ]);
+      return { fileId: file.fileId, url: file.url };
+    });
+    return c.json(result, 201);
+  });
+
   app.get('/v1/creative/worlds/:dossierId/assets/:assetId', (c) =>
     database.withAccount(c.get('accountId'), async (client) => {
       const assetId = c.req.param('assetId');

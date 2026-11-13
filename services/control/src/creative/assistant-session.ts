@@ -16,7 +16,7 @@ import { advisorOps } from './advisor';
 import { loadWorld } from './service';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
-import { saveImage as saveCreativeImage } from './image/store';
+import { readImage, saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
 import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
@@ -590,6 +590,8 @@ export type SessionRunDeps = {
   download?: import('./download').DownloadDeps;
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（看板截图用）。 */
+  vision?: { apiKey: string; model?: string } | null;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -641,6 +643,8 @@ export type RunToolContext = {
   download?: import('./download').DownloadDeps;
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（看板截图用）。 */
+  vision?: { apiKey: string; model?: string } | null;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -665,7 +669,7 @@ export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
 ): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
-  const { client, account, dossier, context, role, download, web } = defs;
+  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
@@ -1071,23 +1075,20 @@ export async function runTool(
       return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
     }
     case 'read_board': {
-      const state = await loadWorld(client, account, dossier);
-      const pending = ((state.document.proposals ?? []) as { id: string; kind: string; title: string; status: string }[]).filter((item) => item.status === 'pending');
-      const focusRows = (
-        await client.query<{ data: { step?: string; detail?: string; runId?: string } }>(
-          "select data from creative_event where account_id=$1 and dossier_id=$2 and type='creative.focus' order by seq desc limit 3",
+      // 看板截图：前端把当前看板 PNG 传到 /board/capture，这里交给能看图的模型描述
+      const shot = (
+        await client.query<{ content: string; at: Date }>(
+          "select content, at from creative_asset where account_id=$1 and dossier_id=$2 and format='board-shot' order by created_at desc limit 1",
           [account, dossier],
         )
-      ).rows;
-      const check = ((state.document as { check?: { hard?: unknown[]; suspect?: unknown[]; unknown?: unknown[] } }).check) ?? {};
-      const lines = [
-        `修订 ${state.revision}｜待确认 ${pending.length} 条`,
-        ...pending.slice(0, 8).map((item) => `- ${item.kind}：${item.title}（${item.id.slice(0, 12)}）`),
-        pending.length > 8 ? `- …还有 ${pending.length - 8} 条` : '',
-        focusRows.length ? `最近在看：${focusRows.map((row) => row.data.step ?? '').filter(Boolean).join(' → ')}` : '最近没有 AI focus 记录',
-        `冲突：确定 ${Array.isArray(check.hard) ? check.hard.length : 0}｜疑似 ${Array.isArray(check.suspect) ? check.suspect.length : 0}｜未覆盖 ${Array.isArray(check.unknown) ? check.unknown.length : 0}`,
-      ].filter(Boolean);
-      return { text: lines.join('\n'), refs: [] };
+      ).rows[0];
+      if (!shot) return { text: '还没有看板截图：先让作者点一下「让助手看板」（前端截图后我才能看）。', refs: [], ok: false };
+      const ageMin = (Date.now() - new Date(shot.at).getTime()) / 60000;
+      if (!defsVision) return { text: `有一张看板截图（${Math.round(ageMin)} 分钟前），但这台机器没配视觉模型，读不了。`, refs: [] };
+      const image = await readImage(client, { account, fileId: shot.content.trim() });
+      const vision = await import('./board-vision');
+      const text = await vision.describeBoard(defsVision, new Uint8Array(image.bytes), image.mime);
+      return { text: `看板截图（${Math.round(ageMin)} 分钟前）：\n${text}`, refs: [] };
     }
     case 'web_search': {
       if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };
@@ -1519,7 +1520,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         const results: string[] = [];
         for (const call of turn.toolCalls) {
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), db: deps.db, proposals }, call),
+            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
           );
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);
