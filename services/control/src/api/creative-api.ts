@@ -730,9 +730,15 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   app.delete('/v1/creative/asset-library/:kind/:id', async (c) => {
     const kind = c.req.param('kind') === 'text' ? 'text' : 'image';
     const force = c.req.query('force') === '1';
-    const result = await database.withAccount(c.get('accountId'), (client) =>
-      deleteLibraryItem(client, { account: c.get('accountId'), kind, id: c.req.param('id'), force, actor: 'user' }),
-    );
+    let result;
+    try {
+      result = await database.withAccount(c.get('accountId'), (client) =>
+        deleteLibraryItem(client, { account: c.get('accountId'), kind, id: c.req.param('id'), force, actor: 'user' }),
+      );
+    } catch (error) {
+      console.error(JSON.stringify({ code: 'ASSET_DELETE_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }));
+      throw new ApiFailure('ASSET_DELETE_FAILED', 422, String((error as Error)?.message ?? error).slice(0, 200));
+    }
     if (!result.ok) return c.json({ code: 'ASSET_IN_USE', message: result.message, references: result.references }, 409);
     return c.json({ ok: true, removed: result.removed });
   });
