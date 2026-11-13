@@ -107,10 +107,11 @@ export async function deleteLibraryItem(
     if (!row) return { ok: false, references: [], message: '素材库里没有这个文件。' };
     const ext = row.mime === 'image/png' ? 'png' : row.mime === 'image/jpeg' ? 'jpg' : row.mime === 'video/mp4' ? 'mp4' : row.mime === 'video/webm' ? 'webm' : 'bin';
     await unlink(join(assetRoot(), input.account, row.dossier_id, `${input.id}.${ext}`)).catch(() => undefined);
-    await client.query(
-      "insert into creative_asset_log(account_id,dossier_id,asset_kind,asset_id,action,actor,detail) values($1,$2,'image',$3,'delete',$4,$5::jsonb)",
-      [input.account, row.dossier_id, input.id, input.actor, JSON.stringify({ references: refs })],
-    );
+    await client
+      .query("insert into creative_asset_log(account_id,dossier_id,asset_kind,asset_id,action,actor,detail) values($1,$2,'image',$3,'delete',$4,$5::jsonb)", [
+        input.account, row.dossier_id, input.id, input.actor, JSON.stringify({ references: refs }),
+      ])
+      .catch((error) => console.error(JSON.stringify({ code: 'ASSET_LOG_FAILED', message: String((error as Error).message).slice(0, 140) })));
     return { ok: true, removed: input.id };
   }
   const row = (await client.query<{ dossier_id: string }>(
@@ -118,9 +119,10 @@ export async function deleteLibraryItem(
     [input.account, input.id],
   )).rows[0];
   if (!row) return { ok: false, references: [], message: '素材库里没有这份资产。' };
-  await client.query(
-    "insert into creative_asset_log(account_id,dossier_id,asset_kind,asset_id,action,actor,detail) values($1,$2,'text',$3,'delete',$4,$5::jsonb)",
-    [input.account, row.dossier_id, input.id, input.actor, JSON.stringify({ references: refs })],
-  );
+  await client
+    .query("insert into creative_asset_log(account_id,dossier_id,asset_kind,asset_id,action,actor,detail) values($1,$2,'text',$3,'delete',$4,$5::jsonb)", [
+      input.account, row.dossier_id, input.id, input.actor, JSON.stringify({ references: refs }),
+    ])
+    .catch((error) => console.error(JSON.stringify({ code: 'ASSET_LOG_FAILED', message: String((error as Error).message).slice(0, 140) })));
   return { ok: true, removed: input.id };
 }
