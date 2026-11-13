@@ -18,6 +18,7 @@ import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
 import { readImage, saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
+import { deleteLibraryItem, listLibrary, type LibraryItem } from './asset-library';
 import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
@@ -285,7 +286,21 @@ const TOOLS_READ: ToolDef[] = [
   },
 ];
 
+const TOOLS_LIBRARY: ToolDef[] = [
+  {
+    name: 'list_assets',
+    description: '列出素材库里的历史素材（图片/视频/底图图层等），带是否还在被引用。删素材前先用它。',
+    input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['image', 'text'] } }, additionalProperties: false },
+  },
+  {
+    name: 'delete_asset',
+    description: '删一个素材。作者明确说删了才调；被引用时默认拒绝（返回引用清单），作者明确说连引用一起删才带 force。',
+    input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['image', 'text'] }, id: { type: 'string' }, force: { type: 'boolean' } }, required: ['kind', 'id'], additionalProperties: false },
+  },
+];
+
 const TOOLS_ADVISOR: ToolDef[] = [
+  ...TOOLS_LIBRARY,
   ...TOOLS_REFERENCE,
   ...TOOLS_WEB,
   ...TOOLS_BASEMAP,
@@ -1073,6 +1088,19 @@ export async function runTool(
       }
       const cities = ((generated.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: number[] } }[] }).features).map(f => `${f.properties.name}(${f.geometry.coordinates.join(',')})`).join('、');
       return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
+    }
+    case 'list_assets': {
+      const items = await listLibrary(client, account, { ...(context.dossierId ? { dossierId: context.dossierId } : {}), ...(call.input.kind === 'image' || call.input.kind === 'text' ? { kind: call.input.kind } : {}) });
+      const lines = items.slice(0, 40).map((item: LibraryItem) => `${item.kind}:${item.id}｜${item.name}｜${item.format}｜${item.referenced ? `在用（${item.references.join('、')}）` : '没在用'}`);
+      return { text: items.length ? `素材 ${items.length} 项（前 40）：\n${lines.join('\n')}` : '素材库是空的。', refs: [] };
+    }
+    case 'delete_asset': {
+      const result = await deleteLibraryItem(client, {
+        account, kind: call.input.kind === 'text' ? 'text' : 'image', id: String(call.input.id ?? ''), force: Boolean(call.input.force), actor: 'agent',
+      });
+      return result.ok
+        ? { text: `已删除 ${result.removed}，并记了操作记录。`, refs: [] }
+        : { text: result.message, refs: [], ok: false };
     }
     case 'read_board': {
       // 看板截图：前端把当前看板 PNG 传到 /board/capture，这里交给能看图的模型描述

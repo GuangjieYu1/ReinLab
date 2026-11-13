@@ -38,6 +38,7 @@ import { readAsset, retryUnsaved, runAssetVersion, selectVersion, startAssetVers
 import { readImage, saveImage } from '../creative/image/store';
 import { paintBasemap } from '../creative/basemap-paint';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
+import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
@@ -702,6 +703,38 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       return { previewId, url: file.url, posterUrl: posterFile?.url ?? null };
     });
     return c.json(result, 201);
+  });
+
+  // ── 素材库（用户 2026-11-14）：集中列出历史素材、删除前查引用、删除记操作 ──
+  app.get('/v1/creative/asset-library', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const kind = c.req.query('kind');
+      const items = await listLibrary(client, c.get('accountId'), {
+        ...(c.req.query('dossierId') ? { dossierId: c.req.query('dossierId') } : {}),
+        ...(kind === 'image' || kind === 'text' ? { kind } : {}),
+      });
+      return c.json({ items });
+    }),
+  );
+  app.get('/v1/creative/asset-library/log', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const rows = (
+        await client.query(
+          'select asset_kind, asset_id, action, actor, dossier_id, detail, at from creative_asset_log where account_id=$1 order by at desc limit 200',
+          [c.get('accountId')],
+        )
+      ).rows;
+      return c.json({ log: rows });
+    }),
+  );
+  app.delete('/v1/creative/asset-library/:kind/:id', async (c) => {
+    const kind = c.req.param('kind') === 'text' ? 'text' : 'image';
+    const force = c.req.query('force') === '1';
+    const result = await database.withAccount(c.get('accountId'), (client) =>
+      deleteLibraryItem(client, { account: c.get('accountId'), kind, id: c.req.param('id'), force, actor: 'user' }),
+    );
+    if (!result.ok) return c.json({ code: 'ASSET_IN_USE', message: result.message, references: result.references }, 409);
+    return c.json({ ok: true, removed: result.removed });
   });
 
   // ── 素材浏览器（契约 §14.8）──────────────────
