@@ -15,4 +15,3 @@ alter table creative_asset_log enable row level security;
 drop policy if exists tenant_scope on creative_asset_log;
 create policy tenant_scope on creative_asset_log using (account_id = current_setting('app.account_id', true)::uuid);
 
-grant select, insert, update, delete on creative_asset_log to reinlab_app;
