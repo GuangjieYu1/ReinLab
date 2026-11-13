@@ -244,6 +244,11 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 
 const TOOLS_READ: ToolDef[] = [
   {
+    name: 'read_board',
+    description: '读当前看板：修订号、待确认提议（id/种类/标题）、最近一次 AI 在看什么、冲突计数。回答「看板上现在有什么」用它。',
+    input_schema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'world_snapshot',
     description: '读当前世界观（在这部作品里时是它实际用的设定）：人物地点、事件、规则、交通方式。',
     input_schema: { type: 'object', properties: {}, additionalProperties: false },
@@ -1064,6 +1069,25 @@ export async function runTool(
       }
       const cities = ((generated.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: number[] } }[] }).features).map(f => `${f.properties.name}(${f.geometry.coordinates.join(',')})`).join('、');
       return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
+    }
+    case 'read_board': {
+      const state = await loadWorld(client, account, dossier);
+      const pending = ((state.document.proposals ?? []) as { id: string; kind: string; title: string; status: string }[]).filter((item) => item.status === 'pending');
+      const focusRows = (
+        await client.query<{ data: { step?: string; detail?: string; runId?: string } }>(
+          "select data from creative_event where account_id=$1 and dossier_id=$2 and type='creative.focus' order by seq desc limit 3",
+          [account, dossier],
+        )
+      ).rows;
+      const check = ((state.document as { check?: { hard?: unknown[]; suspect?: unknown[]; unknown?: unknown[] } }).check) ?? {};
+      const lines = [
+        `修订 ${state.revision}｜待确认 ${pending.length} 条`,
+        ...pending.slice(0, 8).map((item) => `- ${item.kind}：${item.title}（${item.id.slice(0, 12)}）`),
+        pending.length > 8 ? `- …还有 ${pending.length - 8} 条` : '',
+        focusRows.length ? `最近在看：${focusRows.map((row) => row.data.step ?? '').filter(Boolean).join(' → ')}` : '最近没有 AI focus 记录',
+        `冲突：确定 ${Array.isArray(check.hard) ? check.hard.length : 0}｜疑似 ${Array.isArray(check.suspect) ? check.suspect.length : 0}｜未覆盖 ${Array.isArray(check.unknown) ? check.unknown.length : 0}`,
+      ].filter(Boolean);
+      return { text: lines.join('\n'), refs: [] };
     }
     case 'web_search': {
       if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };

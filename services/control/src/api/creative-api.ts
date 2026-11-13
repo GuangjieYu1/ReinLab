@@ -306,7 +306,17 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
           [c.req.param('assetId'), c.get('accountId'), c.req.param('dossierId')],
         )
       ).rows[0];
-      if (!row) throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
+      if (!row) {
+        // 位图底图：image 层存的是 creative_image_file 的 id，同一个接口直接把图给出去
+        const image = await readImage(client, { account: c.get('accountId'), fileId: c.req.param('assetId') }).catch(() => null);
+        if (image) {
+          return c.body(new Uint8Array(image.bytes), 200, {
+            'content-type': image.mime,
+            'cache-control': 'private, max-age=31536000, immutable',
+          });
+        }
+        throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
+      }
       if (row.format !== 'geojson') throw new ApiFailure('INVALID_INPUT', 400, '这份资产不是 GeoJSON。');
       return c.json(JSON.parse(row.content) as Record<string, unknown>);
     }),
