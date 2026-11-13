@@ -98,8 +98,6 @@ export async function createApp(options: {
   creativeDownload?: import("../creative/download").DownloadDeps;
   /** DeepSeek Search / Fetch（§15.4，和路线 agent 同一把 key）。 */
   creativeWeb?: { baseUrl: string; apiKey: string } | null;
-  /** 能看图的模型（看板截图）。 */
-  creativeVision?: { apiKey: string; model?: string } | null;
   /** 29 号：自然语言规则判定。 */
   creativeRuleJudge?: import("../creative/rule-judge").JudgeDeps;
   /** 创作台路网导入的取数通道；缺省真实 Overpass。 */
@@ -143,7 +141,6 @@ export async function createApp(options: {
     const pathname = new URL(c.req.url).pathname;
     if (isUploadsPath(pathname)) return next();
     if (c.req.method === "POST" && isShotPreviewPath(pathname)) return next();
-    if (c.req.method === "POST" && /\/v1\/creative\/worlds\/[^/]+\/board\/capture$/.test(pathname)) return next();
     if (c.req.method === "POST" && /^\/v1\/explore\/plans\/[^/]+\/(refs|snapshots)$/.test(pathname))
       return imageBody(c, next);
     if (c.req.method === "POST" && isCreativeAssetPath(pathname)) return imageBody(c, next);
@@ -300,7 +297,6 @@ export async function createApp(options: {
               ...(options.creativeAssistant ? { chat: options.creativeAssistant } : {}),
               ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
               ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
-              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
             },
           }
         : {}),

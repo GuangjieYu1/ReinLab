@@ -245,11 +245,6 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 
 const TOOLS_READ: ToolDef[] = [
   {
-    name: 'read_board',
-    description: '读当前看板：修订号、待确认提议（id/种类/标题）、最近一次 AI 在看什么、冲突计数。回答「看板上现在有什么」用它。',
-    input_schema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
     name: 'world_snapshot',
     description: '读当前世界观（在这部作品里时是它实际用的设定）：人物地点、事件、规则、交通方式。',
     input_schema: { type: 'object', properties: {}, additionalProperties: false },
@@ -684,7 +679,7 @@ export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
 ): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
-  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
+  const { client, account, dossier, context, role, download, web } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
@@ -1101,22 +1096,6 @@ export async function runTool(
       return result.ok
         ? { text: `已删除 ${result.removed}，并记了操作记录。`, refs: [] }
         : { text: result.message, refs: [], ok: false };
-    }
-    case 'read_board': {
-      // 看板截图：前端把当前看板 PNG 传到 /board/capture，这里交给能看图的模型描述
-      const shot = (
-        await client.query<{ content: string; at: Date }>(
-          "select content, created_at as at from creative_asset where account_id=$1 and dossier_id=$2 and format='board-shot' order by created_at desc limit 1",
-          [account, dossier],
-        )
-      ).rows[0];
-      if (!shot) return { text: '还没有看板截图：先让作者点一下「让助手看板」（前端截图后我才能看）。', refs: [], ok: false };
-      const ageMin = (Date.now() - new Date(shot.at).getTime()) / 60000;
-      if (!defsVision) return { text: `有一张看板截图（${Math.round(ageMin)} 分钟前），但这台机器没配视觉模型，读不了。`, refs: [] };
-      const image = await readImage(client, { account, fileId: shot.content.trim() });
-      const vision = await import('./board-vision');
-      const text = await vision.describeBoard(defsVision, new Uint8Array(image.bytes), image.mime);
-      return { text: `看板截图（${Math.round(ageMin)} 分钟前）：\n${text}`, refs: [] };
     }
     case 'web_search': {
       if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };
