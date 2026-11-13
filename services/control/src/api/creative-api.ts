@@ -300,21 +300,23 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   /** §15：读一份 GeoJSON 资产（架空底图各层）。 */
   app.get('/v1/creative/worlds/:dossierId/assets/:assetId', (c) =>
     database.withAccount(c.get('accountId'), async (client) => {
-      const row = (
-        await client.query<{ content: string; format: string }>(
-          'select content, format from creative_asset where id=$1 and account_id=$2 and dossier_id=$3',
-          [c.req.param('assetId'), c.get('accountId'), c.req.param('dossierId')],
-        )
-      ).rows[0];
+      const assetId = c.req.param('assetId');
+      // 位图层的 id 是内容哈希（不是 uuid），直接查 uuid 列会 500
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId);
+      const row = isUuid
+        ? (
+            await client.query<{ content: string; format: string }>(
+              'select content, format from creative_asset where id=$1 and account_id=$2 and dossier_id=$3',
+              [assetId, c.get('accountId'), c.req.param('dossierId')],
+            )
+          ).rows[0]
+        : undefined;
       if (!row) {
         // 位图底图：image 层存的是 creative_image_file 的 id，转到文件接口去取图
         const exists = (
-          await client.query('select 1 from creative_image_file where file_id=$1 and account_id=$2', [
-            c.req.param('assetId'),
-            c.get('accountId'),
-          ])
+          await client.query('select 1 from creative_image_file where file_id=$1 and account_id=$2', [assetId, c.get('accountId')])
         ).rows[0];
-        if (exists) return c.redirect(`/v1/creative/assets/files/${c.req.param('assetId')}`, 302);
+        if (exists) return c.redirect(`/v1/creative/assets/files/${assetId}`, 302);
         throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
       }
       if (row.format !== 'geojson') throw new ApiFailure('INVALID_INPUT', 400, '这份资产不是 GeoJSON。');
