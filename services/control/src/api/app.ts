@@ -168,7 +168,9 @@ export async function createApp(options: {
       !/^\/v1\/dossiers\/[^/]+\/artifacts\/[^/]+$/.test(pathname) &&
       !/^\/v1\/profiles\/[^/]+$/.test(pathname) &&
       !/^\/v1\/explore\/plans\/[^/]+\/refs\/[^/]+$/.test(pathname) &&
-      !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname)
+      !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/creative\/asset-library\//.test(pathname) &&
+      !/^\/v1\/creative\/browser\/sites(\/|$)/.test(pathname)
     )
       throw new ApiFailure("SCOPE_DENIED", 403, "危险删除操作不开放。");
     await next();
