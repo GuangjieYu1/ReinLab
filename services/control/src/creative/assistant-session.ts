@@ -1555,7 +1555,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       '要读设定/正文/检查/版本差异用工具；交提议用 propose 工具。回复用 Markdown，简洁。',
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
       '白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。',
-      '你能看作者的看板：作者说到图、地图、页面上的东西时先用 look 看，再对照设定回答。',
+      '你能看作者的看板：作者说到图、地图、页面上的东西，或问你能不能看到，先调 look 看，再对照设定回答。有没有某个工具以本轮给你的工具列表为准；之前对话里说过「看不到」「没有这个工具」是当时工具没接上，现在已经能用，不要沿用。',
       '要视频素材时用 download_video 下载，不要用别的方式。',
       '要换底图：现实地方交 kind:real + bbox。虚构世界（已有作品里的）先 web_search / web_fetch 查主要地点的相对方位和距离，再用 generate_map 按这些位置画（cities 带 at 坐标），credit 写参考了哪里、版权归原作；查不到的部分自己编，并在回复里说哪些是编的。原创世界就和作者聊清再 generate_map。',
       '下载或拆解失败时先停下来问作者，不要自己按正文往下交白模和镜头表。',
@@ -1563,6 +1563,19 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       `家具的 label 用库里的名字（${FURNITURE_NAMES.map((item) => item.name).join('、')}），尺寸用真实尺寸；可套场景模板：${TEMPLATES.map((item) => item.name).join('、')}。`,
     ].join('\n');
     const messages: ChatMessage[] = [...history];
+    // 作者提到看板/图/页面时，服务端先截一张给模型：长对话里模型说过「看不到」会一直沿用，不能只靠它自己调 look
+    if (deps.vision && tools.some((tool) => tool.name === 'look') && /看到|看看|看一下|看下|看板|页面|屏幕|截图|这张图|地图|图上|底图/.test(query)) {
+      const seen = await deps.db
+        .withAccount(account, (client) =>
+          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
+        )
+        .catch((error) => ({ text: `截图失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false }));
+      const last = messages[messages.length - 1];
+      if (last?.role === 'user')
+        last.content += `\n\n（系统已截了作者此刻的看板，交给视觉模型读过，你就是看到了这张图，照它回答，不要说看不到：）\n${seen.text}`;
+      if (seen.ok === false)
+        await deps.db.withAccount(account, (client) => appendEvents(client, { account, dossier }, [{ type: 'creative.tool', data: { name: 'look', ok: false, text: seen.text.slice(0, 300) } }]));
+    }
     const proposals: string[] = [];
     let finalText = '';
     let lastToolText = '';

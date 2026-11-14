@@ -64,8 +64,11 @@ function addLayers(map: MLMap) {
       'line-dasharray': ['match', ['get', 'style'], 'ancient_road', ['literal', [2.5, 1.2]], ['literal', [1, 0]]],
       'line-opacity': ['case', ['==', ['get', 'passOpen'], false], 0.35, 0.9] } });
   add({ id: 'cw-edit-pt', type: 'circle', source: 'cw-edits', filter: ['==', ['geometry-type'], 'Point'], paint: { 'circle-radius': 6, 'circle-color': CARD, 'circle-stroke-color': '#8a6a3e', 'circle-stroke-width': 2 } });
-  add({ id: 'cw-edit-label', type: 'symbol', source: 'cw-edits', layout: { 'text-field': ['coalesce', ['get', 'name'], ['get', 'title']], 'text-font': FONT, 'text-size': 11, 'symbol-placement': ['case', ['==', ['geometry-type'], 'LineString'], 'line', 'point'] as never, 'text-offset': [0, 1] },
-    paint: { 'text-color': '#6b5230', 'text-halo-color': CARD, 'text-halo-width': 2 } });
+  // symbol-placement 不支持按要素取值：线、点分两层
+  for (const [id, line] of [['cw-edit-label-line', true], ['cw-edit-label', false]] as const)
+    add({ id, type: 'symbol', source: 'cw-edits', filter: line ? ['==', ['geometry-type'], 'LineString'] : ['!=', ['geometry-type'], 'LineString'],
+      layout: { 'text-field': ['coalesce', ['get', 'name'], ['get', 'title']], 'text-font': FONT, 'text-size': 11, 'symbol-placement': line ? 'line' : 'point', 'text-offset': line ? [0, 0] : [0, 1] },
+      paint: { 'text-color': '#6b5230', 'text-halo-color': CARD, 'text-halo-width': 2 } });
   // 路线：路网 / 手绘实线，推断虚线；高亮橙色，冲突红黄
   add({ id: 'cw-leg-hi', type: 'line', source: 'cw-legs', filter: ['get', 'hi'], layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: { 'line-color': ['match', ['get', 'flag'], 'hard', RED, 'suspect', AMBER, ORANGE], 'line-width': 8, 'line-opacity': 0.35 } });

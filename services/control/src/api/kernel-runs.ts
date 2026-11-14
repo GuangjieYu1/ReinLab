@@ -497,6 +497,8 @@ export function registerKernelRuns(
         db: dependencies.db,
         ...(dependencies.creative?.chat ? { chat: dependencies.creative.chat } : {}),
         ...(dependencies.creative?.download ? { download: dependencies.creative.download } : {}),
+        ...(dependencies.creative?.web ? { web: dependencies.creative.web } : {}),
+        ...(dependencies.creative?.vision ? { vision: dependencies.creative.vision } : {}),
       },
       account,
       id,
