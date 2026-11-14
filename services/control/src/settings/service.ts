@@ -23,6 +23,8 @@ export type LocalProviderConfig = {
   api: ProviderApi;
   baseURL: string;
   apiKey: string | null;
+  /** 网关（opencodego）要带会话头才路由。 */
+  session?: string | null;
   models: ModelEntry[];
 };
 
@@ -260,7 +262,12 @@ export async function testProvider(
     const target = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
     const response = await fetch(target, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        ...(provider.source === "local_env" && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
+      },
       body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] }),
       signal: AbortSignal.timeout(20_000),
     });

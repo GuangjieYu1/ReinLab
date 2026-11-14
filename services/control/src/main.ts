@@ -455,6 +455,7 @@ const settingsDeps = {
         api: "anthropic-messages" as const,
         baseURL: providerBaseUrl,
         apiKey: providerKey,
+        ...(providerSession ? { session: providerSession } : {}),
         models: settingsModelIds.map((id) => ({
           id,
           name: id,
