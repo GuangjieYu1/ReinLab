@@ -200,6 +200,7 @@ const kernel = new KernelService({
       "file://" + path.resolve("plugins/reinlab-read-plugin/index.js"),
     creativePluginEntry:
       "file://" + path.resolve("plugins/reinlab-creative-plugin/index.js"),
+
     // 群研这一档额外挂的研究工具插件（队员的工具边界也在这里）。
     swarmPluginEntry:
       "file://" + path.resolve("plugins/reinlab-swarm-plugin/index.js"),
@@ -215,6 +216,7 @@ const kernel = new KernelService({
             workspace: "/opt/reinlab-account/dossiers",
             dshModule: "/opt/reinlab/node_modules/@deepseek-ai/dsh/lib/bin.js",
             pluginEntry: "file:///opt/reinlab/plugins/reinlab-read-plugin/index.js",
+            creativePluginEntry: "file:///opt/reinlab/plugins/reinlab-creative-plugin/index.js",
             swarmPluginEntry: "file:///opt/reinlab/plugins/reinlab-swarm-plugin/index.js",
             // 容器模式基础工具全开：只禁自派生 agent 的工具。
             restrictPatch: "/opt/reinlab/plugins/reinlab-read-plugin/container.patch.yml",
