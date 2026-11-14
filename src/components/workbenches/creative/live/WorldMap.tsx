@@ -22,6 +22,8 @@ function blankStyle(glyphs?: string): StyleSpecification {
 
 /** §15 架空底图：平面 km ↔ 地图上的「赤道附近经纬度」（1° ≈ 111.32 km，比例尺照样读 km）。只在这个组件里换算，外面一律 km。 */
 const KM_DEG = 111.32;
+/** 架空底图坐标是 km：万一没被缩放到经纬度，别把 >90 的纬度喂给 maplibre（会白屏）。 */
+const clamped = (b: [[number, number], [number, number]]): [[number, number], [number, number]] => [[b[0][0], Math.max(-85, Math.min(85, b[0][1]))], [b[1][0], Math.max(-85, Math.min(85, b[1][1]))]];
 const scaleCoords = (v: unknown, k: number): unknown => Array.isArray(v) ? (typeof v[0] === 'number' ? [(v[0] as number) * k, (v[1] as number) * k, ...v.slice(2)] : v.map(x => scaleCoords(x, k))) : v;
 const scaleGeo = (d: unknown, k: number): unknown => {
   if (k === 1 || !d || typeof d !== 'object') return d;
@@ -222,7 +224,7 @@ export default function WorldMap(p: Props) {
         map.addSource('cw-fic-img', { type: 'image', url: fic.image!, coordinates: [[w * k, n * k], [e * k, n * k], [e * k, s * k], [w * k, s * k]] });
         map.addLayer({ id: 'cw-fic-img', type: 'raster', source: 'cw-fic-img', paint: { 'raster-fade-duration': 0 } }, map.getLayer('cw-fic-land') ? 'cw-fic-land' : undefined);
       }
-      if (fic) { const [w, s, e, n] = fic.bounds; map.fitBounds([[w * k, s * k], [e * k, n * k]], { padding: 40, duration: 0 }); }
+      if (fic) { const [w, s, e, n] = fic.bounds; map.fitBounds(clamped([[w * k, s * k], [e * k, n * k]]), { padding: 40, duration: 0 }); }
     }
     // 路网要素多，只在换了数据时才重设
     if (netShown.current !== (q.network ?? null)) {
@@ -277,7 +279,7 @@ export default function WorldMap(p: Props) {
     const map = new maplibregl.Map({
       container: box.current!, style: q.real && q.cfg && !q.planar ? rhineStyle(q.cfg, 'vector') : blankStyle(q.cfg?.vector.glyphs),
       ...(q.cfg ? { transformRequest: withKey(q.cfg) } : {}), localIdeographFontFamily: CJK, attributionControl: { compact: true },
-      ...(fit ? { bounds: fit, fitBoundsOptions: { padding: 60, maxZoom: 15 } } : { center: [116.39, 39.9], zoom: 3 }),
+      ...(fit ? { bounds: clamped(fit), fitBoundsOptions: { padding: 60, maxZoom: 15 } } : { center: [116.39, 39.9], zoom: 3 }),
       doubleClickZoom: false,
     });
     mapRef.current = map;
