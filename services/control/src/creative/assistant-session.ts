@@ -910,7 +910,25 @@ export async function runTool(
         };
       }
       const openings = (call.input.openings as Opening[]) ?? [];
-      const items = (call.input.items as LayoutItem[]) ?? [];
+      // 模型常把 items 写成 {label, w/d/h} 的扁平对象：这里补齐成 LayoutItem，别让求解器读到 undefined
+      const rawItems = (call.input.items as Partial<LayoutItem>[]) ?? [];
+      const items: LayoutItem[] = rawItems.map((item, index) => {
+        const box = item as Partial<LayoutItem> & { w?: number; d?: number; h?: number };
+        const size = Array.isArray(item.size)
+          ? item.size
+          : [Number(box.w ?? 1), Number(box.h ?? 1), Number(box.d ?? 1)];
+        return {
+          key: String(item.key ?? `layout:${index}:${String(item.label ?? 'item')}`),
+          label: String(item.label ?? '物件'),
+          kind: item.kind === 'cylinder' ? 'cylinder' : 'box',
+          size: [Number(size[0] ?? 1), Number(size[1] ?? 1), Number(size[2] ?? 1)],
+          ...(item.material ? { material: item.material } : {}),
+          ...(item.color ? { color: item.color } : {}),
+          relations: Array.isArray(item.relations) ? item.relations : [],
+          ...(item.outside ? { outside: true } : {}),
+          ...(item.entityId ? { entityId: item.entityId } : {}),
+        };
+      });
       // 场景模板：服务端先摆出初版，导演再用 items 增删改
       const templateName = call.input.template ? String(call.input.template) : '';
       const template = TEMPLATES.find((item) => item.name === templateName);
