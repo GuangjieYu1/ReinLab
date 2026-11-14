@@ -136,7 +136,10 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
           if (ev.action === 'user/message') { const m = /https?:\/\/[^\s，。]+/.exec(text); if (m) lastUrl.current = m[0]; }
           if (ev.action === 'assistant/message' && /素材浏览器/.test(text) && lastUrl.current) { const url = lastUrl.current; setEvents(xs => xs.some(x => x.id === `browser:${key}`) ? xs : [...xs, { id: `browser:${key}`, kind: 'card' as const,
             body: <span className="cw-row"><button className="rh-btn is-solid" onClick={() => void adapter.browserOpen(url).then(() => setError(''), e => setError(`素材浏览器没打开：${(e as Error).message}`))}>打开素材浏览器</button><small className="cw-muted">在弹出的窗口里自己登录（扫码或输密码），登完关掉窗口，再说「下载这个」。</small></span> }]); }
-          if (ev.action === 'tool/call') setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: `正在调用：${p.name ?? '创作工具'}`, at: '' }]);
+          // 过程可见：中间说的话、调用的工具（运行中 → 完成/失败，结果折进 detail）
+          if (ev.action === 'assistant/progress' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
+          if (ev.action === 'tool/call') { setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
+          if (ev.action === 'tool/result') setEvents(xs => { const i = xs.map(x => x.kind === 'tool' && x.action === p.name && x.state === 'running').lastIndexOf(true); if (i < 0) return xs; const t = xs[i] as Extract<typeof xs[number], { kind: 'tool' }>; const next = [...xs]; next[i] = { ...t, state: p.ok === false ? 'failed' : 'done', detail: String(p.text ?? '') }; return next; });
         }
         if (page.hasMore) continue;
         const status = await adapter.runState(id);

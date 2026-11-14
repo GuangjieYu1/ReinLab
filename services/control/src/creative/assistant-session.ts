@@ -246,6 +246,14 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
   },
 ];
 
+/** 对话里显示的工具名（过程可见用）。 */
+const TOOL_LABEL: Record<string, string> = {
+  look: '看看板', world_snapshot: '读世界观', event_search: '查事件', check_run: '看检查结果', work_scene: '读正文', version_diff: '看版本差异',
+  read_file: '读文件', web_search: '联网搜索', web_fetch: '读网页', generate_map: '生成地图', propose_basemap: '交底图提议', propose_setting: '交设定提议',
+  propose_text_edit: '交改稿', propose_whitebox: '交白模', propose_shots: '交镜头表', download_video: '下载视频', read_reference: '读拆解表',
+  list_assets: '列素材', delete_asset: '删素材',
+};
+
 const TOOLS_READ: ToolDef[] = [
   {
     name: 'look',
@@ -1542,6 +1550,14 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     );
   };
   const keyBase = `turn-${(meta.input as { turn?: number }).turn ?? Date.now()}`;
+  // 过程实时写进运行事件流：中间说的话、每次调用工具、工具结果（作者在对话里能看到它到底做了什么）
+  const trace = async (kind: 'message' | 'tool', action: string, payload: Record<string, unknown>, key: string) => {
+    await deps.db
+      .withAccount(account, (client) =>
+        appendEvent(client, account, { dossierId: dossier, runId, roleId: 'bench-assist', kind, action, risk: 'read', payload: payload as never, dedupeKey: `creative-run:${runId}:${keyBase}-${key}` }),
+      )
+      .catch(() => undefined);
+  };
   await say('user', query, `${keyBase}-user`);
 
   const tools = role === 'advisor' ? TOOLS_ADVISOR : role === 'director' ? TOOLS_DIRECTOR : TOOLS_WRITER;
@@ -1605,8 +1621,10 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       await recordUsage(deps.db, account, dossier, runId, deps.chat, turn.usage);
       if (turn.toolCalls.length) {
         messages.push({ role: 'assistant', content: turn.text || '（调用工具）' });
+        if (turn.text.trim()) await trace('message', 'assistant/progress', { text: turn.text.trim() }, `s${step}-say`);
         const results: string[] = [];
-        for (const call of turn.toolCalls) {
+        for (const [index, call] of turn.toolCalls.entries()) {
+          await trace('tool', 'tool/call', { name: call.name, label: TOOL_LABEL[call.name] ?? call.name, input: JSON.stringify(call.input).slice(0, 400) }, `s${step}-c${index}-call`);
           const outcome = await deps.db.withAccount(account, (client) =>
             runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
           );
@@ -1621,6 +1639,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
             proposalId: outcome.ok === false ? null : defs_proposalId(call, proposals),
             done: false,
           });
+          await trace('tool', 'tool/result', { name: call.name, ok: outcome.ok !== false, text: outcome.text.slice(0, 600) }, `s${step}-c${index}-result`);
           lastToolText = outcome.text;
           // 交提议失败要留一条可查的记录：作者说「没看到你说的提交」时能对上
           if (outcome.ok === false) {
