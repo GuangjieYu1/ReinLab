@@ -643,3 +643,4 @@ export type * from './creative';
 export * from './furniture';
 export * from './figures';
 export * from './explore-poses';
+export * from './settings';

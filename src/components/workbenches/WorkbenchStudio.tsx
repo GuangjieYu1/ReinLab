@@ -1,3 +1,4 @@
+import { SettingsButton } from '../settings/SettingsPanel';
 import type React from 'react';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -155,7 +156,7 @@ export default function WorkbenchStudio() {
       <button className="wb-crumb-file" aria-expanded={menu} aria-haspopup="dialog" onClick={() => setMenu(v => !v)}><em>{dossier ? fileNo(file) : '—'}</em><span>{dossier?.title ?? (status === 'loading' ? '读取中…' : `选择${FILE_NOUN[bench]}`)}</span><b>▾</b></button>
       {menu && <DossierMenu bench={bench} noun={FILE_NOUN[bench]} current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} onOpenArtifact={openArtifact} />}
     </div>{/* 收件箱：每个工作台都能打开（真实模式接 live 适配器）；只在真实模式下进来时自动弹一次 */}
-    <InboxHost autoOpen={liveBackend} adapter={liveBackend ? liveInboxAdapter : undefined} /></>,
+    <InboxHost autoOpen={liveBackend} adapter={liveBackend ? liveInboxAdapter : undefined} />{liveBackend && <SettingsButton />}</>,
   };
   const own = OWN_HEADER.includes(bench);
   return <main className={`wb wb-${bench}`} data-reduced={reduced || undefined} data-own-header={own || undefined}>

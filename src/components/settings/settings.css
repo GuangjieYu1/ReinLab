@@ -1,0 +1,34 @@
+/* 设置 · 模型：沿用收件箱的档案夹外壳（.ibx），内容是三节表单。 */
+.st { grid-template-rows:auto minmax(0,1fr); position:relative; }
+.st-close { margin-left:auto; padding:0 20px; background:none; border:0; color:var(--rh-paper); font:500 12px/1 var(--rh-f-mono); cursor:pointer; }
+.st-body { overflow:auto; padding:20px 24px 32px; display:grid; gap:24px; align-content:start; }
+.st-sec { display:grid; gap:10px; }
+.st-sec h3 { display:flex; align-items:baseline; gap:10px; margin:0; font:700 15px/1.2 var(--rh-f-display); border-bottom:1.5px solid var(--rh-ink); padding-bottom:6px; }
+.st-sec h3 b { font:700 11px/1 var(--rh-f-mono); padding:2px 5px; background:var(--rh-ink); color:var(--rh-paper); }
+.st-sec h3 small { flex:1; font:400 11px/1 var(--rh-f-mono); color:var(--rh-ink-4); }
+.st-select { font:500 12px/1 var(--rh-f-mono); padding:5px 6px; border:1px solid var(--rh-line); background:var(--rh-white); color:var(--rh-ink); min-width:260px; }
+.st-roles, .st-models { border-collapse:collapse; width:100%; font-size:12.5px; }
+.st-roles th { text-align:left; font-weight:500; padding:6px 12px 6px 0; width:200px; }
+.st-roles td { padding:4px 8px 4px 0; }
+.st-roles tr + tr, .st-models tbody tr { border-top:1px solid var(--rh-line-2); }
+.st-models th { text-align:left; font:500 10.5px/1 var(--rh-f-mono); color:var(--rh-ink-4); padding:6px 8px 6px 0; }
+.st-models td { padding:6px 8px 6px 0; vertical-align:middle; }
+.st-models td small { display:block; color:var(--rh-ink-4); font-size:11px; }
+.st-models code, .st-prov code { font:500 11.5px/1 var(--rh-f-mono); }
+.st-prov { border:1px solid var(--rh-line); background:var(--rh-paper); padding:10px 12px; display:grid; gap:8px; }
+.st-prov > header { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+.st-prov > header .rh-micro { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.st-key { font:500 11px/1 var(--rh-f-mono); padding:3px 6px; border:1px solid var(--rh-ink); }
+.st-key[data-state='missing'] { border-color:var(--rh-danger); color:var(--rh-danger); }
+.st-flag { font:normal 400 11px/1.3 var(--rh-f-mono); color:var(--rh-accent); }
+.st-warn, .st-err, .st-note { margin:0; padding:8px 12px; font-size:12.5px; border-left:3px solid var(--rh-accent); background:var(--rh-accent-wash); }
+.st-err { border-color:var(--rh-danger); background:var(--rh-danger-wash); }
+.st-note { border-color:var(--rh-ink); background:var(--rh-paper); }
+.st-form { position:absolute; inset:64px 0 0; overflow:auto; background:var(--rh-white); padding:20px 24px; display:grid; gap:14px; align-content:start; border-top:1.5px solid var(--rh-ink); }
+.st-form h3 { margin:0; font:700 16px/1 var(--rh-f-display); }
+.st-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px 16px; }
+.st-grid label { display:grid; gap:4px; font:500 11px/1 var(--rh-f-mono); color:var(--rh-ink-3); }
+.st-wide { grid-column:1 / -1; }
+.st-form input:not([type='checkbox']), .st-form select { font:400 12.5px/1.2 var(--rh-f-mono); padding:6px 7px; border:1px solid var(--rh-line); background:var(--rh-white); color:var(--rh-ink); width:100%; box-sizing:border-box; }
+.st-edit td { padding:3px 6px 3px 0; }
+.st-form footer { display:flex; gap:8px; } .st-form footer span { flex:1; }
