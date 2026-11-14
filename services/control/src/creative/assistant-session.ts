@@ -249,8 +249,8 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 const TOOLS_READ: ToolDef[] = [
   {
     name: 'look',
-    description: '看一眼作者现在的页面（服务端自己截屏、交给视觉模型读、读完删除）。作者说「你看这张图/现在页面」时用。',
-    input_schema: { type: 'object', properties: { view: { type: 'string', enum: ['world', 'novel', 'video'], description: '看哪个面，默认 world' } }, additionalProperties: false },
+    description: '看作者看板现在的样子（服务端截屏、交给视觉模型读、读完删除）。作者提到「这张图/地图/看板/页面上」或问图上缺什么、对不对时，先调它再回答，不要说看不到。',
+    input_schema: { type: 'object', properties: { view: { type: 'string', enum: ['world', 'novel', 'video'], description: '看哪个面，默认 world' }, question: { type: 'string', description: '要视觉模型重点看什么，例如「地图上标了哪些地名、各在什么方位」' } }, additionalProperties: false },
   },
   {
     name: 'world_snapshot',
@@ -1121,7 +1121,9 @@ export async function runTool(
       if (!defsVision) return { text: '这台机器没配视觉模型，看不了截图；请作者用文字描述或贴报错。', refs: [], ok: false };
       const token = randomBytes(32).toString('base64url');
       const hash = createHash('sha256').update(token).digest('hex');
-      await client.query('select * from reinlab_session_open($1,$2)', [account, hash]);
+      // 本轮在事务里，用外层连接开的登录要等这轮结束才提交，截屏浏览器会看到登录页；单独连接立即提交
+      const sessionDb = async (sql: string, args: unknown[]) => (defs.db ? defs.db.withAccount(account, (c) => c.query(sql, args)) : client.query(sql, args));
+      await sessionDb('select * from reinlab_session_open($1,$2)', [account, hash]);
       const base = process.env.REINLAB_FRONTEND_URL ?? 'http://127.0.0.1:5183';
       const view = String(call.input.view ?? 'world');
       const url = `${base}/?preview=workbench&studio=creative&file=0&from=entry&design=mobius&dossier=${dossier}${view !== 'world' ? `&tab=${view}` : ''}`;
@@ -1142,9 +1144,9 @@ export async function runTool(
         }
         const { describeBoard } = await import('./board-vision');
         const bytes = new Uint8Array(await readFile(shotPath));
-        description = await describeBoard(defsVision, bytes, 'image/png');
+        description = await describeBoard(defsVision, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
       } finally {
-        await client.query('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
+        await sessionDb('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
         await unlink(shotPath).catch(() => undefined);
       }
       return { text: `页面截图（读完已删）：\n${description}`, refs: [] };
@@ -1553,6 +1555,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       '要读设定/正文/检查/版本差异用工具；交提议用 propose 工具。回复用 Markdown，简洁。',
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
       '白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。',
+      '你能看作者的看板：作者说到图、地图、页面上的东西时先用 look 看，再对照设定回答。',
       '要视频素材时用 download_video 下载，不要用别的方式。',
       '要换底图：现实地方交 kind:real + bbox。虚构世界（已有作品里的）先 web_search / web_fetch 查主要地点的相对方位和距离，再用 generate_map 按这些位置画（cities 带 at 坐标），credit 写参考了哪里、版权归原作；查不到的部分自己编，并在回复里说哪些是编的。原创世界就和作者聊清再 generate_map。',
       '下载或拆解失败时先停下来问作者，不要自己按正文往下交白模和镜头表。',
