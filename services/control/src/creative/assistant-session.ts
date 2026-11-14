@@ -601,7 +601,6 @@ export type SessionRunDeps = {
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（看板截图用）。 */
-  vision?: { apiKey: string; model?: string } | null;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -654,7 +653,6 @@ export type RunToolContext = {
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（看板截图用）。 */
-  vision?: { apiKey: string; model?: string } | null;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -1527,7 +1525,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         const results: string[] = [];
         for (const call of turn.toolCalls) {
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
+            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), db: deps.db, proposals }, call),
           );
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);
@@ -1541,6 +1539,14 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
             done: false,
           });
           lastToolText = outcome.text;
+          // 交提议失败要留一条可查的记录：作者说「没看到你说的提交」时能对上
+          if (outcome.ok === false) {
+            await deps.db
+              .withAccount(account, (client) =>
+                appendEvents(client, { account, dossier }, [{ type: 'creative.tool', data: { name: call.name, ok: false, text: outcome.text.slice(0, 300) } }]),
+              )
+              .catch(() => undefined);
+          }
           if (call.name === 'propose_whitebox' && outcome.ok !== false) madeWhitebox = true;
           if (call.name === 'propose_shots' && outcome.ok !== false) madeShots = true;
           // 镜头因为「房间没几何」被退回：直接把原因发给作者、结束这一轮（不许再交白模绕圈）
