@@ -107,6 +107,17 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
   /** 1D：顾问交了提议，回复下挂「在看板上看」，点了在世界观面画虚影。 */ onBoard?: (proposalId: string) => void }) {
   const [mode, setMode] = useState<AssistantMode>(initialMode);
   const [events, setEvents] = useState<DockEvent[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [usage, setUsage] = useState<{ input: number; output: number; cacheRead: number; cost: number | null } | null>(null);
+  // 每个助手角色各自选型号，按账号记住（DSH 运行层）
+  const role = ({ creative_advisor: 'advisor', creative_writer: 'writer', creative_director: 'director' } as const)[mode];
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<NonNullable<CreativeAdapter['models']>>> | null>(null);
+  const [prefs, setPrefs] = useState<Partial<Record<'advisor' | 'writer' | 'director', string>>>({});
+  useEffect(() => {
+    if (!adapter.models) return;
+    void Promise.all([adapter.models(), adapter.modelPrefs?.() ?? { prefs: {} }]).then(([m, p]) => { setCatalog(m); setPrefs(p.prefs); }).catch(() => setCatalog(null));
+  }, [adapter]);
+  const model = prefs[role] ?? catalog?.default;
+  const pickModel = (id: string) => { setPrefs(p => ({ ...p, [role]: id })); void adapter.setModelPref?.(role, id).catch(e => setError(`型号没存上：${(e as Error).message}`)); };
   const epoch = useRef(0), running = useRef(false), update = useRef(onUpdate); update.current = onUpdate;
   const board = useRef(onBoard); board.current = onBoard;
   // 这个会话交过的提议：挂在对话末尾，作者一点就画到看板上
@@ -136,10 +147,13 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
           if (ev.action === 'user/message') { const m = /https?:\/\/[^\s，。]+/.exec(text); if (m) lastUrl.current = m[0]; }
           if (ev.action === 'assistant/message' && /素材浏览器/.test(text) && lastUrl.current) { const url = lastUrl.current; setEvents(xs => xs.some(x => x.id === `browser:${key}`) ? xs : [...xs, { id: `browser:${key}`, kind: 'card' as const,
             body: <span className="cw-row"><button className="rh-btn is-solid" onClick={() => void adapter.browserOpen(url).then(() => setError(''), e => setError(`素材浏览器没打开：${(e as Error).message}`))}>打开素材浏览器</button><small className="cw-muted">在弹出的窗口里自己登录（扫码或输密码），登完关掉窗口，再说「下载这个」。</small></span> }]); }
-          // 过程可见：中间说的话、调用的工具（运行中 → 完成/失败，结果折进 detail）
+          // 过程可见（DSH 事件流）：想法、中间说的话、工具调用/结果、系统提示。默认折叠，点开展开。
           if (ev.action === 'assistant/progress' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
-          if (ev.action === 'tool/call') { setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
-          if (ev.action === 'tool/result') setEvents(xs => { const i = xs.map(x => x.kind === 'tool' && x.action === p.name && x.state === 'running').lastIndexOf(true); if (i < 0) return xs; const t = xs[i] as Extract<typeof xs[number], { kind: 'tool' }>; const next = [...xs]; next[i] = { ...t, state: p.ok === false ? 'failed' : 'done', detail: String(p.text ?? '') }; return next; });
+          if (ev.action === 'assistant/reasoning' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'think', text: String(p.text), at: '' }]);
+          if (ev.action === 'system/message' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
+          if (ev.action === 'tool/call') { const cid = String(p.callId ?? key); setEvents(xs => xs.some(x => x.id === `tool:${cid}`) ? xs : [...xs, { id: `tool:${cid}`, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
+          if (ev.action === 'tool/result') { const cid = String(p.callId ?? ''); setEvents(xs => { const i = cid ? xs.findIndex(x => x.id === `tool:${cid}`) : xs.map(x => x.kind === 'tool' && x.action === p.name && x.state === 'running').lastIndexOf(true); if (i < 0) return xs; const t = xs[i] as Extract<typeof xs[number], { kind: 'tool' }>; const next = [...xs]; next[i] = { ...t, state: p.ok === false ? 'failed' : 'done', detail: String(p.text ?? ''), ms: typeof p.ms === 'number' ? p.ms : t.ms }; return next; }); }
+          if (ev.action === 'usage' && typeof p.inputTokens === 'number') setUsage({ input: Number(p.inputTokens), output: Number(p.outputTokens ?? 0), cacheRead: Number(p.cacheReadTokens ?? 0), cost: typeof p.costCny === 'number' ? p.costCny : null });
         }
         if (page.hasMore) continue;
         const status = await adapter.runState(id);
@@ -154,7 +168,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
     }
   };
   useEffect(() => {
-    const token = ++epoch.current; setEvents([]); setError(''); setBusy(false); running.current = false;
+    const token = ++epoch.current; setEvents([]); setError(''); setBusy(false); setUsage(null); running.current = false;
     adapter.runs().then(({ runs }) => { if (epoch.current !== token) return; const last = runs.find(r => r.mode === mode); runId.current = last?.id ?? null; if (last) void follow(last.id, token); }).catch(e => setError(e.message));
     return () => { epoch.current++; };
   }, [adapter, mode]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -177,7 +191,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
     try {
       const id = runId.current;
       if (id) await adapter.sayAssistant(id, text);
-      const run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId);
+      const run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model);
       runId.current = run.id;
       // 续一句时事件流接着读，已显示的按 key 去重
       const token = ++epoch.current; await follow(run.id, token);
@@ -187,6 +201,8 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={text => void send(text)} footnote="AI 只提议，接受后才入账或落笔" />
+    <AgentDock name={MODE_ZH[mode]} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={text => void send(text)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+      {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
+      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;
 }

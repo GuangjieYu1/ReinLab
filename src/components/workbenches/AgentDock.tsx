@@ -13,6 +13,7 @@ export type DockEvent =
   | { id: string; kind: 'user'; text: string; at: string }
   | { id: string; kind: 'agent'; text: ReactNode; at: string }
   | { id: string; kind: 'tool'; action: string; label: string; detail?: string; state: 'running' | 'done' | 'failed'; ms?: number }
+  | { id: string; kind: 'think'; text: string; at: string }
   | { id: string; kind: 'approval'; action: string; title: string; effects: string[]; risk: Risk; state: 'pending' | 'approved' | 'rejected' | 'expired'; onApprove: () => void; onReject: () => void }
   | { id: string; kind: 'card'; body: ReactNode }
   /** 操作提示：用户在页面上做了什么（改名、删除、移除材料……）。一行灰字，不是聊天，不算「你说」。 */
@@ -40,7 +41,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   /** 循环正在运行时显示莫比乌斯（设计语言 §6.2）。 */
   loop?: { stages: string[]; current: number } | null;
   onSend: (text: string) => void;
-  placeholder?: string; footnote?: string;
+  placeholder?: string; footnote?: React.ReactNode;
   /** 头部右侧的小控件（切换角色、新会话……），和名字同一行。 */
   actions?: ReactNode;
 }) {
@@ -85,7 +86,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
       <form className="ad-input" onSubmit={submit}>
         <textarea ref={input} value={draft} onChange={e => setDraft(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
-        <div><span className="rh-micro">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim()}>发送</button></div>
+        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim()}>发送</button></div>
       </form>
     </aside>
   );
@@ -94,12 +95,15 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
 function Event({ e }: { e: DockEvent }) {
   if (e.kind === 'user') return <div className="ad-msg is-user rh-enter"><span className="ad-who">你</span><p>{e.text}</p><time className="rh-micro">{e.at}</time></div>;
   if (e.kind === 'agent') return <div className="ad-msg is-agent rh-enter"><span className="ad-who">AI</span><div className="ad-rich">{typeof e.text === 'string' ? <RichBlocks text={e.text} /> : e.text}</div><time className="rh-micro">{e.at}</time></div>;
+  if (e.kind === 'think') return (
+    <details className="ad-think rh-enter"><summary><span className="ad-tool-k">▸</span>思考<time className="rh-micro">点开看</time></summary><small>{e.text}</small></details>
+  );
   if (e.kind === 'tool') return (
-    <div className="ad-tool rh-enter" data-state={e.state}>
-      <span className="ad-tool-k">▸</span><code>{e.action}</code><span>{e.label}</span>
-      <em>{e.state === 'running' ? '运行中' : e.state === 'failed' ? '失败' : `${((e.ms ?? 0) / 1000).toFixed(1)}s`}</em>
+    <details className="ad-tool rh-enter" data-state={e.state}>
+      <summary><span className="ad-tool-k">▸</span><code>{e.action}</code><span>{e.label}</span>
+        <em>{e.state === 'running' ? '运行中' : e.state === 'failed' ? '失败' : `${((e.ms ?? 0) / 1000).toFixed(1)}s`}</em></summary>
       {e.detail && <small>{e.detail}</small>}
-    </div>
+    </details>
   );
   if (e.kind === 'approval') return (
     <div className="ad-approval rh-approval rh-enter" data-state={e.state}>

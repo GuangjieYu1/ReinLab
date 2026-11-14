@@ -44,7 +44,11 @@ export interface CreativeAdapter {
   importPreview(workId: string, text: string): Promise<{ chapters: { index: number; title: string; chars: number; paragraphs: number; preview: string }[] }>;
   importJob(id: string, action?: 'pause' | 'resume'): Promise<ImportJob>;
   exportWork(id: string, format: 'md' | 'docx'): Promise<void>;
-  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string): Promise<{ id: string }>;
+  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string, model?: string): Promise<{ id: string }>;
+  /** DSH 运行层的可选型号（分组）；每个助手角色按账号记住自己的型号。 */
+  models?(): Promise<{ default: string; groups: { provider: string; label: string; models: { id: string; label: string; reasoning: boolean; tier: string }[] }[] }>;
+  modelPrefs?(): Promise<{ prefs: Partial<Record<'advisor' | 'writer' | 'director', string>> }>;
+  setModelPref?(role: 'advisor' | 'writer' | 'director', model: string): Promise<unknown>;
   /** 29：在已有会话里续一句（202）。 */
   sayAssistant(runId: string, query: string, about?: { proposalId: string }): Promise<{ id: string; state: string }>;
   /** 1D：提议采纳后看板的样子（只算不落库）。 */

@@ -33,8 +33,11 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a'); a.href = url; a.download = `小说.${format}`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
-    startAssistant: async (query, mode, workId, sceneId, placeId) => {
-      const run = await call<{ id: string }>('POST', '/v1/kernel/runs', { dossierId, query, mode, workId, sceneId, ...(placeId ? { placeId } : {}) });
+    models: () => call('GET', '/v1/kernel/models'),
+    modelPrefs: () => call('GET', '/v1/kernel/model-prefs?bench=creative'),
+    setModelPref: (role, model) => call('PUT', '/v1/kernel/model-prefs', { bench: 'creative', role, model }),
+    startAssistant: async (query, mode, workId, sceneId, placeId, model) => {
+      const run = await call<{ id: string }>('POST', '/v1/kernel/runs', { dossierId, query, mode, workId, sceneId, ...(placeId ? { placeId } : {}), ...(model ? { model } : {}) });
       localStorage.setItem(`creative-assistant:${dossierId}:${mode}`, run.id);
       return run;
     },
