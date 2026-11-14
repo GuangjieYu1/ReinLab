@@ -277,9 +277,14 @@ export class KernelService {
               ? "explore"
               : options.mode === "swarm"
                 ? "swarm"
-                : chosenPaper
-                  ? "read"
-                  : "clarify",
+                : options.mode === "creative"
+                  ? "creative"
+                  : chosenPaper
+                    ? "read"
+                    : "clarify",
+        ...(options.mode === "creative"
+          ? { role: (input.role === "writer" ? "writer" : input.role === "director" ? "director" : "advisor") as "advisor" | "writer" | "director" }
+          : {}),
       };
     });
 
