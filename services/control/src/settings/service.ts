@@ -257,7 +257,8 @@ export async function testProvider(
     if (provider.api !== "anthropic-messages")
       throw new Error(`暂不支持 ${provider.api} 协议的连通测试（内核目前只走 anthropic-messages）。`);
     const base = provider.baseURL.replace(/\/+$/, "");
-    const response = await fetch(`${base}/v1/messages`, {
+    const target = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+    const response = await fetch(target, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
       body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] }),
