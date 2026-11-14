@@ -7,6 +7,7 @@ import { mutate, type ApiEnv } from "./context";
 import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import { runUsage } from "../run/usage";
+import { modelSettings, setRoleModel } from "../settings/service";
 import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
 import { runTurn } from "../creative/assistant-session";
 
@@ -62,6 +63,8 @@ export type KernelRunApiDependencies = {
   /** 内核默认型号与可选型号清单（模型选择器用）。 */
   model?: string;
   models?: string[];
+  /** 设置页 · 模型：有它时 models/prefs 以设置页为准。 */
+  settings?: import("../settings/service").SettingsDeps;
 };
 
 /**
@@ -74,6 +77,10 @@ export function registerKernelRuns(
   dependencies: KernelRunApiDependencies,
 ) {
   const modelIds = () => (dependencies.models?.length ? dependencies.models : [dependencies.model ?? "deepseek-v4-flash"]);
+  const settingsRefs = async (account: string) => {
+    if (!dependencies.settings) return null;
+    return dependencies.db.withAccount(account, (client) => modelSettings(client, account, dependencies.settings!));
+  };
   const defaultModel = dependencies.model ?? modelIds()[0]!;
   const modelInfo = (id: string) => ({
     id,
@@ -83,16 +90,37 @@ export function registerKernelRuns(
   });
   const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
 
-  app.get("/v1/kernel/models", (c) =>
-    c.json({
-      default: defaultModel,
-      groups: [{ provider: "deepseek-official", label: "DeepSeek", models: modelIds().map(modelInfo) }],
-    }),
-  );
+  app.get("/v1/kernel/models", async (c) => {
+    const settings = await settingsRefs(c.get("accountId")).catch(() => null);
+    if (!settings)
+      return c.json({
+        default: defaultModel,
+        groups: [{ provider: "deepseek-official", label: "DeepSeek", models: modelIds().map(modelInfo) }],
+      });
+    return c.json({
+      default: settings.default,
+      groups: settings.providers.map((provider) => ({
+        provider: provider.id,
+        label: provider.label,
+        models: provider.models.map((model) => ({
+          id: `${provider.id}/${model.id}`,
+          label: model.name,
+          reasoning: model.reasoning,
+          tier: model.price && (model.price.input > 4 || model.price.output > 16) ? "expensive" : /pro|reason/i.test(model.id) ? "expensive" : /flash|chat|lite/i.test(model.id) ? "cheap" : "normal",
+        })),
+      })),
+    });
+  });
 
   app.get("/v1/kernel/model-prefs", (c) =>
     dependencies.db.withAccount(c.get("accountId"), async (client) => {
       const bench = c.req.query("bench") ?? "creative";
+      if (dependencies.settings) {
+        const settings = await modelSettings(client, c.get("accountId"), dependencies.settings);
+        const prefs: Record<string, string> = {};
+        for (const role of settings.roles) if (role.bench === bench && role.model) prefs[role.role] = role.model;
+        return c.json({ prefs });
+      }
       const rows = (
         await client.query<{ role: string; model: string }>(
           "select role, model from account_model_pref where account_id=$1 and bench=$2",
@@ -111,6 +139,13 @@ export function registerKernelRuns(
     const model = typeof body.model === "string" ? body.model : "";
     const bench = c.req.query("bench") ?? "creative";
     if (!CREATIVE_ROLES.has(role)) throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director。");
+    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+    if (dependencies.settings) {
+      await dependencies.db.withAccount(c.get("accountId"), (client) =>
+        setRoleModel(client, c.get("accountId"), dependencies.settings!, { bench, role, model }),
+      );
+      return c.json({ ok: true });
+    }
     if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
     await dependencies.db.withAccount(c.get("accountId"), (client) =>
       client.query(
@@ -141,8 +176,17 @@ export function registerKernelRuns(
         )
       ).rows[0];
       if (!dossier) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
-      if (input.model && !modelIds().includes(input.model))
-        throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+      const requestedModel = input.model;
+      if (requestedModel) {
+        let allowed = modelIds().includes(requestedModel);
+        if (!allowed && dependencies.settings && requestedModel.includes("/")) {
+          const settings = await modelSettings(client, account, dependencies.settings);
+          allowed = settings.providers.some((provider) =>
+            provider.models.some((model) => `${provider.id}/${model.id}` === requestedModel),
+          );
+        }
+        if (!allowed) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+      }
       // 创作台的会话：建 run 行，真正回答在事务外跑（页面按 runId 订阅同一条事件流）。
       if (
         input.mode === "creative_advisor" ||

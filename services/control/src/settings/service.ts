@@ -1,0 +1,397 @@
+/**
+ * 设置页 · 模型：供应商（key 加密）、型号、价格、默认与各助手型号。
+ * 契约：packages/contracts/src/settings.ts；brief：design/prd/39-settings-models-brief.md。
+ */
+import { randomBytes } from "node:crypto";
+import type pg from "pg";
+import type {
+  AssistantRole,
+  ModelEntry,
+  ModelRef,
+  ModelSettings,
+  Provider,
+  ProviderApi,
+  ProviderCreate,
+  ProviderTestResult,
+} from "@reinlab/contracts";
+import { ApiFailure } from "../api/errors";
+import { decryptKey, encryptKey } from "./crypto";
+
+export type LocalProviderConfig = {
+  id: string;
+  label: string;
+  api: ProviderApi;
+  baseURL: string;
+  apiKey: string | null;
+  models: ModelEntry[];
+};
+
+export type SettingsDeps = {
+  secretsKey: string | null;
+  local: LocalProviderConfig | null;
+};
+
+export const ROLES: { bench: string; role: string; label: string; needsVision: boolean }[] = [
+  { bench: "research", role: "read", label: "研究精读", needsVision: false },
+  { bench: "research", role: "assist", label: "研究助手", needsVision: false },
+  { bench: "research", role: "swarm", label: "群研", needsVision: false },
+  { bench: "research", role: "clarify", label: "澄清", needsVision: false },
+  { bench: "exploration", role: "plan", label: "旅拍规划", needsVision: false },
+  { bench: "creative", role: "advisor", label: "创作顾问", needsVision: true },
+  { bench: "creative", role: "writer", label: "创作写作", needsVision: false },
+  { bench: "creative", role: "director", label: "创作导演", needsVision: false },
+  { bench: "creative", role: "vision", label: "看板截图", needsVision: true },
+];
+
+const slugify = (label: string) => {
+  const base = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return `${base || "provider"}-${randomBytes(3).toString("hex")}`;
+};
+
+const hintOf = (key: string) => "…" + key.slice(-4);
+
+const sanitizeError = (message: string, key: string | null) =>
+  (key ? message.split(key).join("[redacted]") : message).slice(0, 380);
+
+const priceFor = async (client: pg.PoolClient, account: string, providerId: string, modelId: string): Promise<ModelEntry["price"]> => {
+  const row = (
+    await client.query<{ price: ModelEntry["price"] }>(
+      "select price from settings_model_price where account_id=$1 and provider_id=$2 and model_id=$3",
+      [account, providerId, modelId],
+    )
+  ).rows[0];
+  return row?.price ?? null;
+};
+
+const withPrice = (entry: ModelEntry, price: ModelEntry["price"]): ModelEntry => ({
+  ...entry,
+  price: price ?? entry.price,
+});
+
+export async function listProviders(client: pg.PoolClient, account: string, deps: SettingsDeps): Promise<Provider[]> {
+  const out: Provider[] = [];
+  if (deps.local) {
+    const models = await Promise.all(
+      deps.local.models.map(async (entry) => withPrice(entry, await priceFor(client, account, deps.local!.id, entry.id))),
+    );
+    out.push({
+      id: deps.local.id,
+      label: deps.local.label,
+      api: deps.local.api,
+      baseURL: deps.local.baseURL,
+      source: "local_env",
+      keyState: deps.local.apiKey ? "set" : "missing",
+      keyHint: deps.local.apiKey ? hintOf(deps.local.apiKey) : null,
+      models,
+    });
+  }
+  const rows = (
+    await client.query<{
+      id: string; label: string; api: ProviderApi; base_url: string; api_key_enc: string | null; key_hint: string | null; models: ModelEntry[];
+    }>("select id,label,api,base_url,api_key_enc,key_hint,models from settings_provider where account_id=$1 order by created_at", [account])
+  ).rows;
+  for (const row of rows) {
+    const models = await Promise.all(
+      (row.models ?? []).map(async (entry) => withPrice(entry, await priceFor(client, account, row.id, entry.id))),
+    );
+    out.push({
+      id: row.id,
+      label: row.label,
+      api: row.api,
+      baseURL: row.base_url,
+      source: "account",
+      keyState: row.api_key_enc ? "set" : "missing",
+      keyHint: row.key_hint,
+      models,
+    });
+  }
+  return out;
+}
+
+const findProvider = async (client: pg.PoolClient, account: string, deps: SettingsDeps, id: string) => {
+  const providers = await listProviders(client, account, deps);
+  const provider = providers.find((item) => item.id === id);
+  if (!provider) throw new ApiFailure("PROVIDER_NOT_FOUND", 404, "没有这个供应商。");
+  return provider;
+};
+
+/** 解析 `供应商id/模型id`；裸型号按 local_env 的供应商。 */
+export function parseRef(ref: string, localId: string): { providerId: string; modelId: string } {
+  const slash = ref.indexOf("/");
+  if (slash < 0) return { providerId: localId, modelId: ref };
+  return { providerId: ref.slice(0, slash), modelId: ref.slice(slash + 1) };
+}
+
+export async function modelSettings(client: pg.PoolClient, account: string, deps: SettingsDeps): Promise<ModelSettings> {
+  const providers = await listProviders(client, account, deps);
+  const localId = deps.local?.id ?? "deepseek-official";
+  const def = (
+    await client.query<{ model: string }>("select model from settings_default_model where account_id=$1", [account])
+  ).rows[0]?.model;
+  const roleRows = (
+    await client.query<{ bench: string; role: string; model: string | null }>(
+      "select bench, role, model from settings_role_model where account_id=$1",
+      [account],
+    )
+  ).rows;
+  const roleMap = new Map(roleRows.map((row) => [`${row.bench}:${row.role}`, row.model]));
+  const roles: AssistantRole[] = ROLES.map((role) => ({
+    ...role,
+    model: (roleMap.get(`${role.bench}:${role.role}`) as ModelRef | null | undefined) ?? null,
+  }));
+  const fallback = deps.local?.models[0]?.id ?? "deepseek-v4.1-flash";
+  return {
+    default: (def as ModelRef | undefined) ?? (`${localId}/${fallback}` as ModelRef),
+    providers,
+    roles,
+  };
+}
+
+export async function createProvider(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  input: ProviderCreate,
+): Promise<Provider> {
+  if (!deps.secretsKey) throw new ApiFailure("SECRETS_KEY_MISSING", 503, "没有配置 REINLAB_SECRETS_KEY，暂时不能保存 key。");
+  const id = slugify(input.label);
+  await client.query(
+    "insert into settings_provider(account_id,id,label,api,base_url,api_key_enc,key_hint,models) values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)",
+    [account, id, input.label, input.api, input.baseURL, encryptKey(deps.secretsKey, input.apiKey), hintOf(input.apiKey), JSON.stringify(input.models)],
+  );
+  return findProvider(client, account, deps, id);
+}
+
+export async function patchProvider(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  id: string,
+  input: Partial<ProviderCreate> & { apiKey?: string },
+): Promise<Provider> {
+  const existing = (
+    await client.query("select id from settings_provider where account_id=$1 and id=$2", [account, id])
+  ).rows[0];
+  // local.env 的供应商只读，但允许在页面上填价格：只存价格，不动 key/地址。
+  if (!existing && deps.local?.id === id) {
+    for (const entry of input.models ?? []) {
+      if (entry.price)
+        await client.query(
+          `insert into settings_model_price(account_id,provider_id,model_id,price,updated_at) values($1,$2,$3,$4::jsonb,now())
+           on conflict (account_id,provider_id,model_id) do update set price=excluded.price, updated_at=now()`,
+          [account, id, entry.id, JSON.stringify(entry.price)],
+        );
+      else await client.query("delete from settings_model_price where account_id=$1 and provider_id=$2 and model_id=$3", [account, id, entry.id]);
+    }
+    return findProvider(client, account, deps, id);
+  }
+  if (!existing) throw new ApiFailure("PROVIDER_NOT_FOUND", 404, "没有这个供应商。");
+  if (input.apiKey && !deps.secretsKey) throw new ApiFailure("SECRETS_KEY_MISSING", 503, "没有配置 REINLAB_SECRETS_KEY，暂时不能保存 key。");
+  const sets: string[] = ["updated_at=now()"];
+  const values: unknown[] = [account, id];
+  const add = (column: string, value: unknown) => {
+    values.push(value);
+    sets.push(`${column}=$${values.length}`);
+  };
+  if (input.label !== undefined) add("label", input.label);
+  if (input.api !== undefined) add("api", input.api);
+  if (input.baseURL !== undefined) add("base_url", input.baseURL);
+  if (input.models !== undefined) sets.push(`models=$${values.push(JSON.stringify(input.models))}::jsonb`);
+  if (input.apiKey !== undefined) {
+    sets.push(`api_key_enc=$${values.push(encryptKey(deps.secretsKey!, input.apiKey))}`);
+    sets.push(`key_hint=$${values.push(hintOf(input.apiKey))}`);
+  }
+  await client.query(`update settings_provider set ${sets.join(",")} where account_id=$1 and id=$2`, values);
+  return findProvider(client, account, deps, id);
+}
+
+export async function deleteProvider(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  id: string,
+): Promise<void> {
+  const provider = (await client.query("select id from settings_provider where account_id=$1 and id=$2", [account, id])).rows[0];
+  if (!provider) throw new ApiFailure("PROVIDER_NOT_FOUND", 404, "没有这个供应商。");
+  const usedBy: string[] = [];
+  const defaultRow = (await client.query<{ model: string }>("select model from settings_default_model where account_id=$1", [account])).rows[0];
+  if (defaultRow?.model?.startsWith(`${id}/`)) usedBy.push("默认模型");
+  const roleRows = (
+    await client.query<{ bench: string; role: string }>(
+      "select bench, role from settings_role_model where account_id=$1 and model like $2",
+      [account, `${id}/%`],
+    )
+  ).rows;
+  for (const row of roleRows) {
+    const label = ROLES.find((role) => role.bench === row.bench && role.role === row.role)?.label ?? row.role;
+    usedBy.push(label);
+  }
+  if (usedBy.length)
+    throw new ApiFailure("PROVIDER_IN_USE", 409, `${usedBy.join("、")}正在用它，先把它们换成别的型号再删。`, { usedBy });
+  await client.query("delete from settings_provider where account_id=$1 and id=$2", [account, id]);
+  await client.query("delete from settings_model_price where account_id=$1 and provider_id=$2", [account, id]);
+}
+
+export async function testProvider(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  id: string,
+  modelId: string,
+): Promise<ProviderTestResult> {
+  const provider = await findProvider(client, account, deps, id);
+  let key: string | null = null;
+  if (provider.source === "local_env") key = deps.local?.apiKey ?? null;
+  else {
+    if (!deps.secretsKey) throw new ApiFailure("SECRETS_KEY_MISSING", 503, "没有配置 REINLAB_SECRETS_KEY，解不开 key。");
+    const row = (await client.query<{ api_key_enc: string | null }>(
+      "select api_key_enc from settings_provider where account_id=$1 and id=$2",
+      [account, id],
+    )).rows[0];
+    if (row?.api_key_enc) key = decryptKey(deps.secretsKey, row.api_key_enc);
+  }
+  const started = Date.now();
+  const model = provider.models.find((entry) => entry.id === modelId)?.id ?? modelId;
+  try {
+    if (!key) throw new Error("这个供应商没有 key。");
+    if (provider.api !== "anthropic-messages")
+      throw new Error(`暂不支持 ${provider.api} 协议的连通测试（内核目前只走 anthropic-messages）。`);
+    const base = provider.baseURL.replace(/\/+$/, "");
+    const response = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await response.text();
+    if (!response.ok)
+      return { ok: false, ms: Date.now() - started, model, error: sanitizeError(`上游 ${response.status}：${text}`, key) };
+    return { ok: true, ms: Date.now() - started, model };
+  } catch (error) {
+    return { ok: false, ms: Date.now() - started, model, error: sanitizeError(String((error as Error).message ?? error), key) };
+  }
+}
+
+export async function setDefaultModel(client: pg.PoolClient, account: string, deps: SettingsDeps, ref: string): Promise<void> {
+  const localId = deps.local?.id ?? "deepseek-official";
+  const { providerId, modelId } = parseRef(ref, localId);
+  const provider = await findProvider(client, account, deps, providerId);
+  if (!provider.models.some((entry) => entry.id === modelId))
+    throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在供应商的清单里。");
+  await client.query(
+    "insert into settings_default_model(account_id,model,updated_at) values($1,$2,now()) on conflict (account_id) do update set model=excluded.model, updated_at=now()",
+    [account, ref],
+  );
+}
+
+export async function setRoleModel(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  input: { bench: string; role: string; model: string | null },
+): Promise<void> {
+  if (!ROLES.some((role) => role.bench === input.bench && role.role === input.role))
+    throw new ApiFailure("ROLE_UNKNOWN", 400, "没有这个助手。");
+  if (input.model) {
+    const localId = deps.local?.id ?? "deepseek-official";
+    const { providerId, modelId } = parseRef(input.model, localId);
+    const provider = await findProvider(client, account, deps, providerId);
+    if (!provider.models.some((entry) => entry.id === modelId))
+      throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在供应商的清单里。");
+  }
+  await client.query(
+    `insert into settings_role_model(account_id,bench,role,model,updated_at) values($1,$2,$3,$4,now())
+     on conflict (account_id,bench,role) do update set model=excluded.model, updated_at=now()`,
+    [account, input.bench, input.role, input.model],
+  );
+}
+
+export type ResolvedModel = {
+  ref: string;
+  providerId: string;
+  modelId: string;
+  api: ProviderApi;
+  baseURL: string;
+  apiKey: string | null;
+  price: ModelEntry["price"];
+};
+
+/** 起 run 的型号：请求带的 > 助手选的 > 默认。 */
+export async function resolveRunModel(
+  client: pg.PoolClient,
+  account: string,
+  runId: string,
+  deps: SettingsDeps,
+): Promise<ResolvedModel | null> {
+  const run = (
+    await client.query<{ mode: string; input: Record<string, unknown> }>(
+      "select mode, input from run where account_id=$1 and id=$2",
+      [account, runId],
+    )
+  ).rows[0];
+  if (!run) return null;
+  const localId = deps.local?.id ?? "deepseek-official";
+  let ref = typeof run.input.model === "string" ? run.input.model : "";
+  if (!ref) {
+    const bench = run.mode === "creative" ? "creative" : run.mode === "explore" ? "exploration" : "research";
+    const role = run.mode === "creative" ? String(run.input.role ?? "advisor") : run.mode === "explore" ? "plan" : run.mode;
+    const row = (
+      await client.query<{ model: string | null }>(
+        "select model from settings_role_model where account_id=$1 and bench=$2 and role=$3",
+        [account, bench, role],
+      )
+    ).rows[0];
+    ref = row?.model ?? "";
+  }
+  if (!ref) {
+    const def = (await client.query<{ model: string }>("select model from settings_default_model where account_id=$1", [account])).rows[0];
+    ref = def?.model ?? `${localId}/${deps.local?.models[0]?.id ?? "deepseek-v4.1-flash"}`;
+  }
+  const parsed = parseRef(ref, localId);
+  let providerId = parsed.providerId;
+  const modelId = parsed.modelId;
+  let provider: Provider;
+  try {
+    provider = await findProvider(client, account, deps, providerId);
+  } catch {
+    provider = {
+      id: localId, label: deps.local?.label ?? "local", api: deps.local?.api ?? "anthropic-messages",
+      baseURL: deps.local?.baseURL ?? "", source: "local_env", keyState: "set", keyHint: null,
+      models: deps.local?.models ?? [],
+    };
+    providerId = localId;
+  }
+  let apiKey: string | null = null;
+  if (provider.source === "local_env") apiKey = deps.local?.apiKey ?? null;
+  else if (deps.secretsKey) {
+    const row = (await client.query<{ api_key_enc: string | null }>(
+      "select api_key_enc from settings_provider where account_id=$1 and id=$2",
+      [account, providerId],
+    )).rows[0];
+    if (row?.api_key_enc) apiKey = decryptKey(deps.secretsKey, row.api_key_enc);
+  }
+  const entry = provider.models.find((model) => model.id === modelId);
+  return {
+    ref: `${providerId}/${modelId}`,
+    providerId,
+    modelId,
+    api: provider.api,
+    baseURL: provider.baseURL,
+    apiKey,
+    price: entry?.price ? await priceFor(client, account, providerId, modelId) ?? entry.price : await priceFor(client, account, providerId, modelId),
+  };
+}
+
+/** 用量计价：每百万 token 的人民币价；没价格返回 null（不记 0）。 */
+export const costOf = (
+  price: ModelEntry["price"],
+  usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number },
+): number | null => {
+  if (!price) return null;
+  const input = usage.inputTokens ?? 0;
+  const output = usage.outputTokens ?? 0;
+  const cache = usage.cacheReadTokens ?? 0;
+  const cost =
+    (input * price.input + output * price.output + (price.cacheRead ? cache * price.cacheRead : 0)) / 1_000_000;
+  return Number(cost.toFixed(6));
+};

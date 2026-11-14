@@ -18,6 +18,7 @@ import { createKernelDispatch } from "./kernel/dispatch";
 import { registerWebToolsProxy } from "./model/web-tools-proxy";
 import { registerMessagesProxy } from "./model/messages-proxy";
 import { recordUsage } from "./run/usage";
+import { resolveRunModel } from "./settings/service";
 import { readRuntimeConfiguration } from "./configuration";
 import { mapConfigFrom } from "./explore/map-config";
 import { localExploreStorage } from "./explore/storage";
@@ -438,6 +439,34 @@ const creativeImpactScan = writerModel
   ? { model: writerModel, ...(reviewPricing ? { pricing: reviewPricing } : {}), provider: creativeRoute?.provider }
   : undefined;
 
+const settingsLocalId =
+  localSecrets.REINLAB_SETTINGS_LOCAL_PROVIDER_ID ??
+  (providerBaseUrl.includes("api.deepseek.com") ? "deepseek-official" : "opencodego");
+const settingsModelIds = (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4-flash,deepseek-v4.1-flash")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+const settingsDeps = {
+  secretsKey: localSecrets.REINLAB_SECRETS_KEY ?? null,
+  local: providerKey
+    ? {
+        id: settingsLocalId,
+        label: providerLabel,
+        api: "anthropic-messages" as const,
+        baseURL: providerBaseUrl,
+        apiKey: providerKey,
+        models: settingsModelIds.map((id) => ({
+          id,
+          name: id,
+          contextWindow: null,
+          vision: /v4|vision|seed/i.test(id),
+          reasoning: /reason|think/i.test(id),
+          price: null,
+        })),
+      }
+    : null,
+};
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -454,6 +483,7 @@ const app = await createApp({
   },
   browser: { profileDir: process.env.REINLAB_BROWSER_PROFILE ?? `${process.env.HOME}/.config/reinlab/browser-profile` },
   kernelModel: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  settings: settingsDeps,
   kernelModels: (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4-flash,deepseek-v4.1-flash")
     .split(",")
     .map((item) => item.trim())
@@ -546,6 +576,20 @@ if (realModels && providerKey) {
     now: () => Math.floor(Date.now() / 1000),
     providerBaseUrl,
     providerKey,
+    // 设置页：按 run 选的型号挑供应商、带价格（key 解密只在进程内）。
+    resolve: async ({ account, run }) => {
+      const resolved = await database.withAccount(account, (client) =>
+        resolveRunModel(client, account, run, settingsDeps),
+      ).catch(() => null);
+      if (!resolved) return null;
+      return {
+        api: resolved.api,
+        baseURL: resolved.baseURL,
+        apiKey: resolved.apiKey,
+        modelId: resolved.modelId,
+        price: resolved.price,
+      };
+    },
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
     provider: providerLabel,
     ...(providerSession ? { providerSession } : {}),

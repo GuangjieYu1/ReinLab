@@ -432,9 +432,25 @@ export class KernelService {
             ? (this.creativeEvents.get(runId) ?? createCreativeEventState())
             : null;
           if (state) this.creativeEvents.set(runId, state);
-          const payloads = prepared.mode === "creative"
+          let payloads = prepared.mode === "creative"
             ? normalizeCreativeEvent({ type: event.type, data: event.data }, state!, CREATIVE_TOOL_LABEL)
             : splitInjected(event);
+          // 用量事件带上这一轮的真实花费：有价格的请求才会进 sum，全都未知就是 null。
+          if (prepared.mode === "creative" && event.type === "turn/end") {
+            const sum = (
+              await db.withAccount(account, (client) =>
+                client.query<{ total: string | null }>(
+                  "select sum(cost_cny)::text total from usage_record where account_id=$1 and run_id=$2",
+                  [account, runId],
+                ),
+              )
+            ).rows[0]?.total;
+            payloads = payloads.map((payload) =>
+              payload.type === "usage"
+                ? { ...payload, data: { ...(payload.data as Record<string, unknown>), costCny: sum === null ? null : Number(sum) } }
+                : payload,
+            );
+          }
           for (const payload of payloads)
             await db.withAccount(account, (client) =>
               client.query(
