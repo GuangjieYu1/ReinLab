@@ -256,7 +256,13 @@ try {
   await startControlProcess({
     script: resolve("tooling/local/control.ts"),
     cwd: paths.root,
-    env: { ...cliEnvironment, SHIM_NODE: nodeBin, REINLAB_CONTROL_LOG_DIR: paths.state },
+    env: {
+      ...cliEnvironment,
+      SHIM_NODE: nodeBin,
+      REINLAB_CONTROL_LOG_DIR: paths.state,
+      // 创作台迁移开关：从启动命令原样带给控制面（不写进配置文件）。
+      ...(process.env.REINLAB_CREATIVE_RUNTIME ? { REINLAB_CREATIVE_RUNTIME: process.env.REINLAB_CREATIVE_RUNTIME } : {}),
+    },
     recordFile: paths.process,
     node: nodeBin,
   });
