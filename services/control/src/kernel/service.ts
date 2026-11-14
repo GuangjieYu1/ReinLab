@@ -154,6 +154,7 @@ export class KernelService {
       newSession?: boolean;
       prompt?: string;
       mode?: "assist" | "explore" | "swarm";
+      model?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
@@ -174,6 +175,7 @@ export class KernelService {
       newSession?: boolean;
       prompt?: string;
       mode?: "assist" | "explore" | "swarm";
+      model?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
@@ -279,9 +281,10 @@ export class KernelService {
       controlUrl: this.controlUrl(),
       // 群研可以单独配型号（17 返工）：其余档位仍用内核默认模型。
       model:
-        prepared.mode === "swarm"
+        options.model ??
+        (prepared.mode === "swarm"
           ? (this.dependencies.swarmModel ?? this.dependencies.model)
-          : this.dependencies.model,
+          : this.dependencies.model),
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
       mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm",

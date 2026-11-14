@@ -449,6 +449,11 @@ const app = await createApp({
     ...(localSecrets.ARK_API_KEY ? { vision: { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } } : {}),
   },
   browser: { profileDir: process.env.REINLAB_BROWSER_PROFILE ?? `${process.env.HOME}/.config/reinlab/browser-profile` },
+  kernelModel: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  kernelModels: (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4-flash,deepseek-v4.1-flash,deepseek-reasoner")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean),
   imageProvider,
   video: videoDeps,
   ...(creativeRuleJudge ? { creativeRuleJudge } : {}),

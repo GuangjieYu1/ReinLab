@@ -35,6 +35,8 @@ const Create = z
     sceneId: z.string().min(1).max(64).optional(),
     /** 这一轮随消息带上的参考图（探索台）。 */
     refIds: z.array(z.string().min(1).max(200)).max(20).optional(),
+    /** 这一轮用哪个型号；不在白名单返回 400 MODEL_NOT_ALLOWED。 */
+    model: z.string().min(1).max(120).optional(),
   })
   .strict();
 
@@ -57,6 +59,9 @@ export type KernelRunApiDependencies = {
   };
   /** 群研的发起走这一档：建 swarm_run 而不是普通精读运行。 */
   swarm?: import("../swarm/service").SwarmService;
+  /** 内核默认型号与可选型号清单（模型选择器用）。 */
+  model?: string;
+  models?: string[];
 };
 
 /**
@@ -68,6 +73,55 @@ export function registerKernelRuns(
   app: Hono<ApiEnv>,
   dependencies: KernelRunApiDependencies,
 ) {
+  const modelIds = () => (dependencies.models?.length ? dependencies.models : [dependencies.model ?? "deepseek-v4-flash"]);
+  const defaultModel = dependencies.model ?? modelIds()[0]!;
+  const modelInfo = (id: string) => ({
+    id,
+    label: id,
+    reasoning: /reason|think/i.test(id),
+    tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
+  });
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+
+  app.get("/v1/kernel/models", (c) =>
+    c.json({
+      default: defaultModel,
+      groups: [{ provider: "deepseek-official", label: "DeepSeek", models: modelIds().map(modelInfo) }],
+    }),
+  );
+
+  app.get("/v1/kernel/model-prefs", (c) =>
+    dependencies.db.withAccount(c.get("accountId"), async (client) => {
+      const bench = c.req.query("bench") ?? "creative";
+      const rows = (
+        await client.query<{ role: string; model: string }>(
+          "select role, model from account_model_pref where account_id=$1 and bench=$2",
+          [c.get("accountId"), bench],
+        )
+      ).rows;
+      const prefs: Record<string, string> = {};
+      for (const row of rows) prefs[row.role] = row.model;
+      return c.json({ prefs });
+    }),
+  );
+
+  app.put("/v1/kernel/model-prefs", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { role?: unknown; model?: unknown };
+    const role = typeof body.role === "string" ? body.role : "";
+    const model = typeof body.model === "string" ? body.model : "";
+    const bench = c.req.query("bench") ?? "creative";
+    if (!CREATIVE_ROLES.has(role)) throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director。");
+    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+    await dependencies.db.withAccount(c.get("accountId"), (client) =>
+      client.query(
+        `insert into account_model_pref(account_id,bench,role,model,updated_at) values($1,$2,$3,$4,now())
+         on conflict (account_id,bench,role) do update set model=excluded.model, updated_at=now()`,
+        [c.get("accountId"), bench, role, model],
+      ),
+    );
+    return c.json({ ok: true });
+  });
+
   app.post("/v1/kernel/runs", async (c) => {
     const account = c.get("accountId");
     let created: string | undefined;
@@ -76,6 +130,7 @@ export function registerKernelRuns(
       | {
           newSession?: boolean;
           mode?: "assist" | "explore" | "swarm" | "creative_advisor" | "creative_writer" | "creative_director";
+          model?: string;
         }
       | undefined;
     const response = await mutate(c, dependencies.db, Create, async (client, input) => {
@@ -86,6 +141,8 @@ export function registerKernelRuns(
         )
       ).rows[0];
       if (!dossier) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
+      if (input.model && !modelIds().includes(input.model))
+        throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
       // 创作台的会话：建 run 行，真正回答在事务外跑（页面按 runId 订阅同一条事件流）。
       if (
         input.mode === "creative_advisor" ||
@@ -148,6 +205,7 @@ export function registerKernelRuns(
             query: input.query,
             ...(input.chosenPaperId ? { chosenPaperId: input.chosenPaperId } : {}),
             ...(input.refIds ? { refIds: input.refIds } : {}),
+            ...(input.model ? { model: input.model } : {}),
           }),
         ],
       );
@@ -199,6 +257,7 @@ export function registerKernelRuns(
           ? { mode: "explore" as const }
           : {}),
       newSession: lastInput?.newSession === true,
+      ...(lastInput?.model ? { model: lastInput.model } : {}),
     });
     return c.json({ id: created, sessionId: started.sessionId, resume: started.resume }, 201);
   });

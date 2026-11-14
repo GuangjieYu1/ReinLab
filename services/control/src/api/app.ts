@@ -41,6 +41,9 @@ export async function createApp(options: {
   auth: JwtConfig;
   pricing?: PricingService;
   kernel?: import("../kernel/service").KernelService;
+  /** 内核默认型号与可选型号清单（模型选择器）。 */
+  kernelModel?: string;
+  kernelModels?: string[];
   /** 群研的研究服务；没有就整个群研读写面不挂。 */
   swarm?: import("../swarm/service").SwarmService;
   kernelTools?: {
@@ -285,6 +288,8 @@ export async function createApp(options: {
     registerKernelRuns(app, {
       db: database,
       ...(options.kernel ? { kernel: options.kernel } : {}),
+      ...(options.kernelModel ? { model: options.kernelModel } : {}),
+      ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
       ...(options.swarm ? { swarm: options.swarm } : {}),
       ...(options.creativeWriter || options.creativeAdvisor
         ? {
@@ -309,6 +314,8 @@ export async function createApp(options: {
       db: database,
       swarm: options.swarm,
       ...(options.kernel ? { kernel: options.kernel } : {}),
+      ...(options.kernelModel ? { model: options.kernelModel } : {}),
+      ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
     });
     // 跨台委托（契约 §6）：首个源台是精读。
     registerDelegationApi(app, database, options.swarm);
