@@ -5,7 +5,10 @@
  * 会话存在 event 表里（user/message、assistant/message），续一句就是往同一条 run 追加一轮。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type pg from 'pg';
 import type { CreativeDocument } from './world';
 import type { BoardRef, CreativeOp, LayoutItem, Opening, Proposal, WhiteboxPrim } from '@reinlab/contracts';
@@ -244,6 +247,11 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 ];
 
 const TOOLS_READ: ToolDef[] = [
+  {
+    name: 'look',
+    description: '看一眼作者现在的页面（服务端自己截屏、交给视觉模型读、读完删除）。作者说「你看这张图/现在页面」时用。',
+    input_schema: { type: 'object', properties: { view: { type: 'string', enum: ['world', 'novel', 'video'], description: '看哪个面，默认 world' } }, additionalProperties: false },
+  },
   {
     name: 'world_snapshot',
     description: '读当前世界观（在这部作品里时是它实际用的设定）：人物地点、事件、规则、交通方式。',
@@ -612,7 +620,8 @@ export type SessionRunDeps = {
   download?: import('./download').DownloadDeps;
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
-  /** 能看图的模型（看板截图用）。 */
+  /** 能看图的模型（look 截屏读图）。 */
+  vision?: { apiKey: string; model?: string } | null;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -664,7 +673,8 @@ export type RunToolContext = {
   download?: import('./download').DownloadDeps;
   /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
   web?: { baseUrl: string; apiKey: string } | null;
-  /** 能看图的模型（看板截图用）。 */
+  /** 能看图的模型（look 截屏读图）。 */
+  vision?: { apiKey: string; model?: string } | null;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -689,7 +699,7 @@ export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
 ): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
-  const { client, account, dossier, context, role, download, web } = defs;
+  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
@@ -1106,6 +1116,38 @@ export async function runTool(
       return result.ok
         ? { text: `已删除 ${result.removed}，并记了操作记录。`, refs: [] }
         : { text: result.message, refs: [], ok: false };
+    }
+    case 'look': {
+      if (!defsVision) return { text: '这台机器没配视觉模型，看不了截图；请作者用文字描述或贴报错。', refs: [], ok: false };
+      const token = randomBytes(32).toString('base64url');
+      const hash = createHash('sha256').update(token).digest('hex');
+      await client.query('select * from reinlab_session_open($1,$2)', [account, hash]);
+      const base = process.env.REINLAB_FRONTEND_URL ?? 'http://127.0.0.1:5183';
+      const view = String(call.input.view ?? 'world');
+      const url = `${base}/?preview=workbench&studio=creative&file=0&from=entry&design=mobius&dossier=${dossier}${view !== 'world' ? `&tab=${view}` : ''}`;
+      const shotPath = join(tmpdir(), `rl-look-${randomUUID()}.png`);
+      let description = '';
+      try {
+        const { chromium } = await import('playwright');
+        const browser = await chromium.launch({ headless: true });
+        try {
+          const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+          await context.addCookies([{ name: 'rl_session', value: token, domain: new URL(base).hostname, path: '/' }]);
+          const page = await context.newPage();
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          await page.waitForTimeout(5000);
+          await page.screenshot({ path: shotPath, fullPage: true });
+        } finally {
+          await browser.close();
+        }
+        const { describeBoard } = await import('./board-vision');
+        const bytes = new Uint8Array(await readFile(shotPath));
+        description = await describeBoard(defsVision, bytes, 'image/png');
+      } finally {
+        await client.query('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
+        await unlink(shotPath).catch(() => undefined);
+      }
+      return { text: `页面截图（读完已删）：\n${description}`, refs: [] };
     }
     case 'web_search': {
       if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };
@@ -1537,7 +1579,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         const results: string[] = [];
         for (const call of turn.toolCalls) {
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), db: deps.db, proposals }, call),
+            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
           );
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);

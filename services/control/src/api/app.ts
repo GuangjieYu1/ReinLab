@@ -98,6 +98,8 @@ export async function createApp(options: {
   creativeDownload?: import("../creative/download").DownloadDeps;
   /** DeepSeek Search / Fetch（§15.4，和路线 agent 同一把 key）。 */
   creativeWeb?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look）。 */
+  creativeVision?: { apiKey: string; model?: string } | null;
   /** 29 号：自然语言规则判定。 */
   creativeRuleJudge?: import("../creative/rule-judge").JudgeDeps;
   /** 创作台路网导入的取数通道；缺省真实 Overpass。 */
@@ -297,6 +299,7 @@ export async function createApp(options: {
               ...(options.creativeAssistant ? { chat: options.creativeAssistant } : {}),
               ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
               ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
+              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
             },
           }
         : {}),

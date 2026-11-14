@@ -27,6 +27,8 @@ export type CreativeRunDeps = {
   download?: import('./download').DownloadDeps;
   /** DeepSeek Search / Fetch（§15.4）。 */
   web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look）。 */
+  vision?: { apiKey: string; model?: string } | null;
 };
 
 const ROLE = 'bench-assist';
