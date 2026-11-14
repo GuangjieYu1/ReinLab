@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ApiFailure } from "../../api/errors";
+import { creativeToolManifest } from "../../creative/assistant-session";
 import { containerTokenPath } from "../container";
 
 const uuid = z.string().uuid();
@@ -324,6 +325,12 @@ export async function materializeLaunch(
   await io.mkdir(dirs.cwd);
   await io.mkdir(dirs.sessionDir);
   await io.write(plan.paths.tokenFile, token + "\n", 0o600);
+  if (plan.mode === "creative")
+    await io.write(
+      plan.paths.runDir + "/tools.json",
+      JSON.stringify(creativeToolManifest((plan.role ?? "advisor") as "advisor" | "writer" | "director")),
+      0o600,
+    );
   await io.write(
     plan.paths.credentialsFile,
     "version: 1\nrefs:\n  DEEPSEEK_API_KEY: " + JSON.stringify(token) + "\n",
@@ -340,7 +347,34 @@ export async function materializeLaunch(
       "    personaPrefix: >-",
       ...(plan.mode === "creative" ? CREATIVE_PERSONA[plan.role ?? "advisor"] : PERSONA[plan.mode]).map((line) => "      " + line),
       ...(plan.mode === "creative"
-        ? ["- id: tool-web", "  disabled: true", "- id: tool-web-fetch", "  disabled: true"]
+        ? [
+            "- id: tool-bash",
+            "  disabled: true",
+            "- id: tool-pwsh",
+            "  disabled: true",
+            "- id: tool-fs",
+            "  disabled: true",
+            "- id: tool-fs-search",
+            "  disabled: true",
+            "- id: tool-web",
+            "  disabled: true",
+            "- id: tool-web-fetch",
+            "  disabled: true",
+            "- id: tool-jobs",
+            "  disabled: true",
+            "- id: tool-skill",
+            "  disabled: true",
+            "- id: tool-subagent",
+            "  disabled: true",
+            "- id: tool-workflow",
+            "  disabled: true",
+            "- id: tool-todo",
+            "  disabled: true",
+            "- id: tool-goal",
+            "  disabled: true",
+            "- id: plan-mode",
+            "  disabled: true",
+          ]
         : []),
       // 澄清只能经业务工具请求下载审批，不能从 shell 绕过。
       ...(plan.mode === "clarify"
@@ -416,6 +450,7 @@ export async function materializeLaunch(
               JSON.stringify(plan.container ? containerTokenPath(plan.run) : plan.paths.tokenFile),
             "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
             "        role: " + JSON.stringify(plan.role ?? "advisor"),
+            "        toolsFile: " + JSON.stringify((plan.containerPaths ?? plan.paths).runDir + "/tools.json"),
           ]
         : [
             "    - id: reinlab-read",
@@ -458,6 +493,7 @@ export async function materializeLaunch(
       plan.paths.tokenFile,
       plan.paths.patchFile,
       plan.paths.pidFile,
+      ...(plan.mode === "creative" ? [plan.paths.runDir + "/tools.json"] : []),
     ])
       await io.remove(file).catch(() => {});
   };

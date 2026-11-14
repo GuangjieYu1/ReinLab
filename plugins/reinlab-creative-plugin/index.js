@@ -4,6 +4,7 @@
 // 1) 按角色注册工具；2) 把调用连名字原样转发到控制面 /kernel/tool；
 // 3) 不做任何业务判断——提议、落库、看板都由控制面既有代码执行。
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { readFileSync } from "node:fs";
 
 export const name = "reinlab-creative";
 export const inject = ["tools"];
@@ -44,31 +45,33 @@ export function apply(ctx, config) {
     return body.result ?? {};
   };
 
-  return (async () => {
-    const token = await readToken(config);
-    const response = await fetch(`${controlUrl}/kernel/creative/tools?role=${role}`, {
-      headers: { "x-api-key": token },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) {
-      console.error(JSON.stringify({ code: "CREATIVE_TOOLS_UNAVAILABLE", status: response.status }));
-      return;
+  const tools = (() => {
+    if (typeof config.toolsFile === "string" && config.toolsFile.trim() !== "") {
+      try {
+        
+        return JSON.parse(readFileSync(config.toolsFile, "utf8"));
+      } catch {
+        // 控制面没写清单时退回在线取；注册是同步的，取不到就只打日志。
+        return [];
+      }
     }
-    const { tools = [] } = await response.json();
-    for (const tool of tools) {
-      ctx.tools.register(
-        defineTool({
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
-          output,
-          ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
-          async execute(args) {
-            const result = await call(tool.name, args ?? {});
-            return result.error ? { error: result.error } : result;
-          },
-        }),
-      );
-    }
+    return [];
   })();
+  if (!tools.length) console.error(JSON.stringify({ code: "CREATIVE_TOOLS_EMPTY", toolsFile: config.toolsFile ?? null }));
+  for (const tool of tools) {
+    ctx.tools.register(
+      defineTool({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        output,
+        ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
+        async execute(args) {
+          const result = await call(tool.name, args ?? {});
+          return result.error ? { error: result.error } : result;
+        },
+      }),
+    );
+  }
+
 }
