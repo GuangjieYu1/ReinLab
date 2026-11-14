@@ -166,12 +166,14 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const ghostMap = ghostId && preview?.proposalId === ghostId && [...advProps, ...(snap?.proposals ?? [])].find(p => p.id === ghostId)?.kind === 'basemap' && preview.basemap?.kind === 'fictional' ? preview.basemap : null;
   const worldFic = snap?.world.basemap.kind === 'fictional' ? snap.world.basemap : null;
   const ficSrc = ghostMap ?? worldFic, ficKey = ficSrc ? `${ghostMap ? 'g' : 'w'}:${JSON.stringify(ficSrc.layers)}:${ficSrc.bounds.join(',')}` : '';
+  // 平面 km 坐标：有架空底图，或底图被清成空白但地点坐标明显不是经纬度（防白屏）
+  const planar = !!ficSrc || (!!snap && snap.world.basemap.kind !== 'real' && snap.entities.some(e => { const c = e.place?.geo?.type === 'Point' ? e.place.geo.coordinates as number[] : null; return !!c && (Math.abs(c[0]) > 180 || Math.abs(c[1]) > 90); }));
   const [painting, setPainting] = useState(false), [paintMsg, setPaintMsg] = useState('');
   const [fic, setFic] = useState<FictionalLayers | null>(null);
   useEffect(() => {
     if (!ficSrc) { setFic(null); return; }
     let off = false; const L = ficSrc.layers, get = (id: string | null) => id ? adapter.assetGeo(id).catch(() => null) : Promise.resolve(null);
-    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels), get(L.roads ?? null)]).then(([land, water, relief, labels, roads]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels, roads, image: ficSrc.layers.image ? (/^[0-9a-f]{32,64}$/.test(ficSrc.layers.image) ? `/backend/v1/creative/assets/files/${ficSrc.layers.image}` : null) : null }); });
+    void Promise.all([get(L.land), get(L.water), get(L.relief), get(L.labels), get(L.roads ?? null)]).then(([land, water, relief, labels, roads]) => { if (!off) setFic({ key: ficKey, bounds: ficSrc.bounds, ghost: !!ghostMap, land, water, relief, labels, roads, image: ficSrc.layers.image ? (/^[0-9a-f]{32,64}$/.test(ficSrc.layers.image) ? `/backend/v1/creative/assets/files/${ficSrc.layers.image}` : `/backend/v1/creative/worlds/${snap!.world.dossierId}/assets/${ficSrc.layers.image}`) : null }); });
     return () => { off = true; };
   }, [adapter, ficKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // 没有真实底图（空白纸面 / 架空）时，路网只能自己画：拉一次导入的路网几何
@@ -410,7 +412,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
         {loadErr && !snap ? <div className="cw-blank"><p>世界观没读出来：{loadErr}</p><button className="rh-btn" onClick={() => void reload()}>重试</button></div>
           : !snap ? <div className="cw-blank"><p>载入中…</p></div>
           : <div className="cw-stage">
-            <WorldMap cfg={cfg} real={realMap} network={netGeo} planar={!!ficSrc} fictional={fic}
+            <WorldMap cfg={cfg} real={realMap} network={netGeo} planar={planar} fictional={fic}
               places={places} edits={edits} legs={[...legs.values()]} people={people} moment={moment} events={mapEvents} portraits={portraits} ghost={board?.g ?? null} ai={aiMarks}
               sel={{ entityId: sel?.kind === 'person' ? sel.id : undefined, placeId: sel?.kind === 'place' ? sel.id : undefined, legIds: sel?.kind === 'leg' ? [sel.id] : undefined }}
               flags={{ legs: flags.legs, people: flags.people }} hiLegs={new Set(selConf?.legIds ?? [])} focus={focus} draw={draw}
