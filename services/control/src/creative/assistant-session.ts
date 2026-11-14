@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { unlink } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type pg from 'pg';
@@ -365,6 +365,8 @@ const TOOLS_ADVISOR: ToolDef[] = [
               kind: { type: 'string', enum: ['person', 'place', 'item', 'org'] },
               look: { type: 'string' },
               summary: { type: 'string' },
+              x: { type: 'number', description: '给已有地点补坐标：底图平面 km，x 向东为正，要和 y 一起给' },
+              y: { type: 'number', description: '给已有地点补坐标：底图平面 km，y 向北为正' },
             },
             required: ['name'],
             additionalProperties: false,
@@ -816,6 +818,7 @@ export async function runTool(
           const patch: Record<string, unknown> = {};
           if (typeof update.look === 'string') patch.person = { ...(entity.person ?? {}), look: update.look };
           if (typeof update.summary === 'string') patch.summary = update.summary;
+          if (typeof update.x === 'number' && typeof update.y === 'number') patch.place = { ...(entity.place ?? { level: 'city', parentId: null, connects: [] }), geo: { type: 'Point', coordinates: [update.x, update.y] }, geoCertainty: 'exact' };
           if (!Object.keys(patch).length) return null;
           return { op: 'entity.update', id: entity.id, patch } as unknown as CreativeOp;
         })
@@ -1138,7 +1141,10 @@ export async function runTool(
           const page = await context.newPage();
           await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
           await page.waitForTimeout(5000);
-          await page.screenshot({ path: shotPath, fullPage: true });
+          // page.screenshot 会等字体加载完，有的字体在无头浏览器里一直不结束；直接用 CDP 截，不等字体
+          const cdp = await context.newCDPSession(page);
+          const shot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+          await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
         } finally {
           await browser.close();
         }
@@ -1551,6 +1557,13 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       `当前档案：${dossier}${context.workId ? `｜作品：${context.workId}${context.sceneId ? `｜场景：${context.sceneId}` : ''}` : ''}`,
       context.workId ? '（这部作品用的是它自己实际用的设定，不是世界观草稿）' : '（当前是世界观草稿）',
       `最近检查：确定冲突 ${check.conflicts.filter((item) => item.severity === 'hard').length} 条，疑似 ${check.conflicts.filter((item) => item.severity === 'suspect').length} 条，未覆盖 ${check.uncovered.length} 条。`,
+      (() => {
+        // 对话历史只有文字，模型看不到自己上一轮交过什么：把待确认列出来，免得它说「没提交」或重复交
+        const pending = (worldState.document.proposals ?? []).filter((item) => (item as { status?: string }).status === 'pending');
+        return pending.length
+          ? `待确认里现在有 ${pending.length} 条提议（作者还没处理）：${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join('；')}。说到提交状态以这里为准。`
+          : '待确认里现在没有提议。';
+      })(),
       about ? `作者在看板上要改的是这条提议：${about}（交新版时会被它替代）。` : '',
       '要读设定/正文/检查/版本差异用工具；交提议用 propose 工具。回复用 Markdown，简洁。',
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
@@ -1645,6 +1658,13 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         nudged = true;
         messages.push({ role: 'user', content: '白模提议已经交上了。现在把这一场的镜头表也用 propose_shots 交上（每镜 4–10 秒、至少一个人物），不要等作者确认白模。' });
         madeWhitebox = false;
+        continue;
+      }
+      // 顾问说「已交」却本轮没有任何提议落地：退回让它真的调用提交工具（长对话里模型会只说不做）
+      if (role === 'advisor' && !nudged && proposals.length === 0 && /提交|已交|交上/.test(turn.text)) {
+        nudged = true;
+        messages.push({ role: 'assistant', content: turn.text });
+        messages.push({ role: 'user', content: '系统检查：这一轮你没有调用任何提交工具，库里没有新提议。要交就现在调用 propose_setting / propose_basemap（给已有地点补坐标用 propose_setting 的 updates，带 x、y）；不交就如实告诉作者没有提交。' });
         continue;
       }
       finalText = turn.text;
