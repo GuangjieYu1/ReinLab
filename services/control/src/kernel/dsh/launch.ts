@@ -17,6 +17,8 @@ export type LaunchBundler = {
   pluginEntry: string;
   /** 群研负责人这一档额外挂的研究工具插件（同上，`file://` URL）。 */
   swarmPluginEntry?: string;
+  /** 创作台三助手插件（`file://` URL）。 */
+  creativePluginEntry?: string;
 };
 
 export type LaunchInput = {
@@ -31,7 +33,9 @@ export type LaunchInput = {
   /** Root of the per-account volume inside the account container. */
   home?: string;
   /** Which tool surface this turn gets: clarify only searches/asks, read only reads. */
-  mode?: "clarify" | "read" | "assist" | "explore" | "swarm";
+  mode?: "clarify" | "read" | "assist" | "explore" | "swarm" | "creative";
+  /** 创作台：这一轮是哪个角色（决定工具集与人设）。 */
+  role?: "advisor" | "writer" | "director";
   /**
    * 容器模式：给了这套路径，就让 dsh 跑在账户容器里，plan 里所有交给 dsh 的
    * 路径都换成容器内路径；`paths` 仍是宿主路径，控制面照旧在宿主读写。
@@ -49,6 +53,8 @@ export type LaunchInput = {
     pluginEntry: string;
     /** 容器内群研插件入口。 */
     swarmPluginEntry?: string;
+    /** 容器内创作台插件入口。 */
+    creativePluginEntry?: string;
     /** 容器内 restrict 补丁路径。 */
     restrictPatch: string;
   };
@@ -65,7 +71,7 @@ export type LaunchPaths = {
 
 export type LaunchPlan = {
   bundler: LaunchBundler;
-  mode: "clarify" | "read" | "assist" | "explore" | "swarm";
+  mode: "clarify" | "read" | "assist" | "explore" | "swarm" | "creative";
   account: string;
   dossier: string;
   run: string;
@@ -76,6 +82,7 @@ export type LaunchPlan = {
   /** materialize 在宿主上要建的目录（容器模式下与 options 里的容器路径不同）。 */
   hostDirs: { dshHome: string; cwd: string; sessionDir: string };
   container?: LaunchInput["container"];
+  role?: "advisor" | "writer" | "director";
   options: {
     profile: string;
     dshBin: string;
@@ -178,6 +185,7 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
   };
   return {
     bundler: input.bundler,
+    ...(input.role ? { role: input.role } : {}),
     mode:
       input.mode === "read"
         ? "read"
@@ -187,7 +195,9 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
             ? "explore"
             : input.mode === "swarm"
               ? "swarm"
-              : "clarify",
+              : input.mode === "creative"
+                ? "creative"
+                : "clarify",
     account,
     dossier,
     run,
@@ -237,6 +247,36 @@ const SWARM_PERSONA = [
   "   核实记录与结论 id 放最后一节，正文里不写「已核实 / 候选 / 有争议」这类状态词；引用只写黑板上真实存在的 id；",
 ];
 
+const CREATIVE_ADVISOR_PERSONA = [
+  "你是这部小说的设定顾问。你只交提议，作者在待确认里接受才入账。",
+  "底线：只用给到的设定和原文里已有的东西；缺什么就照实说缺什么，并把它写成「还不确定的」。不要替作者拍板历史事实。",
+  "要读设定/正文/检查/版本差异用工具；交提议用 propose 工具。回复用 Markdown，简洁。",
+  "提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。",
+  "你能看作者的看板：作者说到图、地图、页面上的东西，或问你能不能看到，先调 look 看，再对照设定回答。",
+  "要换底图：现实地方交 kind:real + bbox。虚构世界先 web_search / web_fetch 查主要地点的相对方位和距离，再用 generate_map 按这些位置画（cities 带 at 坐标），credit 写参考了哪里、版权归原作；查不到的部分自己编，并在回复里说哪些是编的。原创世界就和作者聊清再 generate_map。",
+  "删素材前先用 list_assets 说清要删哪几个、等作者确认；作者明确说删再调 delete_asset。",
+];
+
+const CREATIVE_WRITER_PERSONA = [
+  "你是这部小说的写作助手。你只交正文改稿提议，作者接受才落笔。",
+  "底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。",
+  "要读设定/正文/检查/版本差异用工具；交改稿用 propose_text_edit；回复用 Markdown，简洁。",
+];
+
+const CREATIVE_DIRECTOR_PERSONA = [
+  "你是这部小说的分镜导演。你只交提议（白模、镜头表），作者接受才入账；你不能自己出片。",
+  "底线：每镜 4–10 秒；人物站位要在房间轮廓里；机位不要穿墙；回复里不复述镜头明细。",
+  "白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。",
+  "白模只给尺寸和关系，坐标由服务端求解器算，不要自己写坐标。",
+  "要读设定/正文/检查/版本差异用工具；交白模/镜头用 propose 工具；回复用 Markdown，简洁。",
+];
+
+const CREATIVE_PERSONA: Record<"advisor" | "writer" | "director", string[]> = {
+  advisor: CREATIVE_ADVISOR_PERSONA,
+  writer: CREATIVE_WRITER_PERSONA,
+  director: CREATIVE_DIRECTOR_PERSONA,
+};
+
 const PERSONA: Record<LaunchPlan["mode"], string[]> = {
   read: RESEARCH_PERSONA,
   swarm: SWARM_PERSONA,
@@ -246,6 +286,10 @@ const PERSONA: Record<LaunchPlan["mode"], string[]> = {
     "你是 ReinLab 的档案助手，用中文说人话，不要把内部工具名丢给用户。",
     "底线：1) 不编造档案里没有的内容；",
     "2) 删除、归档这类动作要先得到用户同意。",
+  ],
+  creative: [
+    "你是 ReinLab 创作台的助手，用中文说人话，不要把内部工具名丢给用户。",
+    "底线：只交提议（设定/底图/改稿/白模/镜头），作者在接受前什么都不算入账；不要把「已提交」说在工具成功之前。",
   ],
   explore: [
     "你是这位摄影师的旅拍规划搭档：一边聊，一边把计划落到真实地图上。",
@@ -294,7 +338,10 @@ export async function materializeLaunch(
       "- id: system-prompt",
       "  config:",
       "    personaPrefix: >-",
-      ...PERSONA[plan.mode].map((line) => "      " + line),
+      ...(plan.mode === "creative" ? CREATIVE_PERSONA[plan.role ?? "advisor"] : PERSONA[plan.mode]).map((line) => "      " + line),
+      ...(plan.mode === "creative"
+        ? ["- id: tool-web", "  disabled: true", "- id: tool-web-fetch", "  disabled: true"]
+        : []),
       // 澄清只能经业务工具请求下载审批，不能从 shell 绕过。
       ...(plan.mode === "clarify"
         ? ["- id: tool-bash", "  disabled: true", "- id: tool-pwsh", "  disabled: true", "- id: tool-jobs", "  disabled: true"]
@@ -353,17 +400,36 @@ export async function materializeLaunch(
             "        forkProvider: fork",
           ]
         : []),
-      "    - id: reinlab-read",
-      "      name: " +
-        JSON.stringify(plan.container?.pluginEntry ?? plan.bundler.pluginEntry),
-      "      config:",
-      "        runId: " + JSON.stringify(plan.run),
-      "        pidFile: " + JSON.stringify(plan.paths.pidFile),
-      // 插件跑在容器里：令牌路径必须是容器内的那个只读挂载点。
-      "        tokenFile: " +
-        JSON.stringify(plan.container ? containerTokenPath(plan.run) : plan.paths.tokenFile),
-      "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
-      "        mode: " + JSON.stringify(plan.mode),
+      ...(plan.mode === "creative"
+        ? [
+            "    - id: reinlab-creative",
+            "      name: " +
+              JSON.stringify(
+                plan.container?.creativePluginEntry ??
+                  plan.bundler.creativePluginEntry ??
+                  plan.bundler.pluginEntry,
+              ),
+            "      config:",
+            "        runId: " + JSON.stringify(plan.run),
+            "        pidFile: " + JSON.stringify(plan.paths.pidFile),
+            "        tokenFile: " +
+              JSON.stringify(plan.container ? containerTokenPath(plan.run) : plan.paths.tokenFile),
+            "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
+            "        role: " + JSON.stringify(plan.role ?? "advisor"),
+          ]
+        : [
+            "    - id: reinlab-read",
+            "      name: " +
+              JSON.stringify(plan.container?.pluginEntry ?? plan.bundler.pluginEntry),
+            "      config:",
+            "        runId: " + JSON.stringify(plan.run),
+            "        pidFile: " + JSON.stringify(plan.paths.pidFile),
+            // 插件跑在容器里：令牌路径必须是容器内的那个只读挂载点。
+            "        tokenFile: " +
+              JSON.stringify(plan.container ? containerTokenPath(plan.run) : plan.paths.tokenFile),
+            "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
+            "        mode: " + JSON.stringify(plan.mode),
+          ]),
       // 研究工具：负责人交计划、队员受限读写自己的子目录。
       ...(plan.mode === "swarm"
         ? [

@@ -420,3 +420,35 @@ describe("shapefile 转平面 km（§15）", () => {
     expect(planar.bounds[3] - planar.bounds[1]).toBeCloseTo(110.57, 0);
   });
 });
+
+describe("DSH 创作台事件整形（迁移接口）", () => {
+  it("tool/call 带中文 label 与 2KB input；tool/result 带 ok/text/ms；turn/end 发 usage", async () => {
+    const { createCreativeEventState, normalizeCreativeEvent } = await import("../src/creative/dsh-events");
+    const state = createCreativeEventState();
+    const call = normalizeCreativeEvent(
+      { type: "tool/call", data: { name: "generate_map", callId: "c1", arguments: JSON.stringify({ name: "中土" }) } },
+      state,
+      { generate_map: "生成地图" },
+    );
+    expect(call[0]!.type).toBe("tool/call");
+    expect((call[0]!.data as { label: string }).label).toBe("生成地图");
+    expect((call[0]!.data as { input: string }).input).toContain("中土");
+    const result = normalizeCreativeEvent(
+      { type: "tool/result", data: { message: { source: { callId: "c1" }, content: [{ text: "已生成" }] } } },
+      state,
+      {},
+    );
+    expect(result[0]!.type).toBe("tool/result");
+    expect((result[0]!.data as { ok: boolean }).ok).toBe(true);
+    expect((result[0]!.data as { ms: number }).ms).toBeGreaterThanOrEqual(0);
+    normalizeCreativeEvent(
+      { type: "assistant/message", data: { turn: 1, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3 }, message: { content: [{ type: "reasoning", text: "想一想" }, { type: "text", text: "答案" }] } } },
+      state,
+      {},
+    );
+    const usage = normalizeCreativeEvent({ type: "turn/end", data: { turn: 1 } }, state, {});
+    expect(usage[0]!.type).toBe("usage");
+    expect((usage[0]!.data as { inputTokens: number }).inputTokens).toBe(10);
+    expect((usage[0]!.data as { steps: number }).steps).toBe(1);
+  });
+});

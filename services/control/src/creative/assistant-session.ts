@@ -1733,3 +1733,56 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
 }
 
 export { paragraphsOf, wordsOf };
+
+/** DSH 迁移：三个角色的工具集、中文标签、超时与插件参数清单。 */
+export const CREATIVE_ROLE_TOOLS = {
+  advisor: TOOLS_ADVISOR,
+  writer: TOOLS_WRITER,
+  director: TOOLS_DIRECTOR,
+} as const;
+
+export const CREATIVE_TOOL_LABEL = TOOL_LABEL;
+
+export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
+  look: 180_000,
+  generate_map: 300_000,
+  fetch_map_source: 300_000,
+  download_video: 30_000,
+  propose_setting: 90_000,
+  propose_basemap: 90_000,
+  propose_text_edit: 90_000,
+  propose_whitebox: 90_000,
+  propose_shots: 90_000,
+};
+
+export type CreativeToolManifestEntry = {
+  name: string;
+  description: string;
+  label: string;
+  timeoutMs: number;
+  parameters: Record<string, { type: string; description?: string; required?: boolean }>;
+};
+
+/** 把 Anthropic 风格的 input_schema 转成 DSH 插件的扁平参数表。 */
+export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): CreativeToolManifestEntry[] {
+  const tools = CREATIVE_ROLE_TOOLS[role] ?? TOOLS_ADVISOR;
+  return tools.map((tool) => {
+    const schema = tool.input_schema as { properties?: Record<string, { type?: string; description?: string; enum?: unknown[] }>; required?: string[] };
+    const required = new Set(schema.required ?? []);
+    const parameters: CreativeToolManifestEntry['parameters'] = {};
+    for (const [name, field] of Object.entries(schema.properties ?? {})) {
+      parameters[name] = {
+        type: field.type === 'integer' ? 'integer' : field.type === 'number' ? 'number' : field.type === 'boolean' ? 'boolean' : field.type === 'array' ? 'array' : 'string',
+        ...(field.description ? { description: field.description } : {}),
+        ...(required.has(name) ? { required: true } : {}),
+      };
+    }
+    return {
+      name: tool.name,
+      description: tool.description,
+      label: TOOL_LABEL[tool.name] ?? tool.name,
+      timeoutMs: CREATIVE_TOOL_TIMEOUTS[tool.name] ?? 120_000,
+      parameters,
+    };
+  });
+}

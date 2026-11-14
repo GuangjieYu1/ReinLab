@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
 import { splitInjected, withDossierContext } from "../dossier/deliver";
+import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
+import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
 import type { Database } from "../db/database";
 import type { KernelAuth } from "./auth";
 import { launchPlan, materializeLaunch, type LaunchIo } from "./dsh/launch";
@@ -24,6 +26,8 @@ export type KernelLayout = {
   pluginEntry: string;
   /** 群研这一档额外挂的研究工具插件。 */
   swarmPluginEntry?: string;
+  /** 创作台三助手插件。 */
+  creativePluginEntry?: string;
   /** Container transport ("docker") or local ("host"). */
   shimMode: "docker" | "host";
   /** 容器模式下的账户执行环境；宿主模式为空。 */
@@ -41,6 +45,8 @@ export type KernelLayout = {
     pluginEntry: string;
     /** 容器内群研插件入口。 */
     swarmPluginEntry?: string;
+    /** 容器内创作台插件入口。 */
+    creativePluginEntry?: string;
     /** 容器内 restrict 补丁。 */
     restrictPatch: string;
   };
@@ -133,6 +139,8 @@ export class KernelService {
   private readonly starting = new Set<string>();
   /** 控制面自己跑的长会话（创作台助手）：登记成「活着」，别被巡检当成中断。 */
   private readonly externalLive = new Set<string>();
+  /** 创作台三助手的事件整形状态（每个 run 一份）。 */
+  private readonly creativeEvents = new Map<string, CreativeEventState>();
   private readonly sessions = new Map<string, string>();
   private readonly now: () => number;
   private swarm: SwarmHooks | undefined;
@@ -153,7 +161,7 @@ export class KernelService {
     options: {
       newSession?: boolean;
       prompt?: string;
-      mode?: "assist" | "explore" | "swarm";
+      mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
@@ -174,7 +182,7 @@ export class KernelService {
     options: {
       newSession?: boolean;
       prompt?: string;
-      mode?: "assist" | "explore" | "swarm";
+      mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
@@ -206,7 +214,9 @@ export class KernelService {
             ? "explore"
             : options.mode === "swarm"
               ? "swarm"
-              : "read";
+              : options.mode === "creative"
+                ? "creative"
+                : "read";
       // 正式精读开始时，这份档案上还等着的澄清会话已经没有意义：一并收尾，
       // 免得它一直停在 waiting（用户看到的「研究台残留」就是这类）。
       if (wantedMode === "read")
@@ -287,13 +297,15 @@ export class KernelService {
           : this.dependencies.model),
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
-      mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm",
+      mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm" | "creative",
+      ...(prepared.mode === "creative" && "role" in prepared ? { role: prepared.role as "advisor" | "writer" | "director" } : {}),
       bundler: {
         shimModule: layout.shimModule,
         shimContainerModule: layout.shimContainerModule,
         dshModule: layout.dshModule,
         restrictPatch: layout.restrictPatch,
         pluginEntry: layout.pluginEntry,
+        ...(layout.creativePluginEntry ? { creativePluginEntry: layout.creativePluginEntry } : {}),
       },
       ...(layout.shimMode === "docker" && layout.container
         ? {
@@ -303,6 +315,7 @@ export class KernelService {
               workspace: layout.container.workspace,
               dshModule: layout.container.dshModule,
               pluginEntry: layout.container.pluginEntry,
+              ...(layout.container.creativePluginEntry ? { creativePluginEntry: layout.container.creativePluginEntry } : {}),
               ...(layout.container.swarmPluginEntry
                 ? { swarmPluginEntry: layout.container.swarmPluginEntry }
                 : {}),
@@ -410,15 +423,23 @@ export class KernelService {
         onEvent: async (event) => {
           // 「档案变动：…」是系统替这一轮加的上下文：记录和显示上单独成一条，
           // 不和用户自己说的话混在同一个气泡里。
-          for (const payload of splitInjected(event))
+          const state = prepared.mode === "creative"
+            ? (this.creativeEvents.get(runId) ?? createCreativeEventState())
+            : null;
+          if (state) this.creativeEvents.set(runId, state);
+          const payloads = prepared.mode === "creative"
+            ? normalizeCreativeEvent({ type: event.type, data: event.data }, state!, CREATIVE_TOOL_LABEL)
+            : splitInjected(event);
+          for (const payload of payloads)
             await db.withAccount(account, (client) =>
               client.query(
                 `insert into event(account_id,dossier_id,run_id,role_id,kind,action,payload,dedupe_key,session_id)
-                 values($1,$2,$3,'research-read','dsh',$4,$5,$6,$7)`,
+                 values($1,$2,$3,$4,'dsh',$5,$6,$7,$8)`,
                 [
                   account,
                   prepared.dossierId,
                   runId,
+                  prepared.mode === "creative" ? "creative" : "research-read",
                   payload.type,
                   JSON.stringify(payload.data ?? {}),
                   `dsh:${runId}:${randomUUID()}`,
@@ -426,6 +447,8 @@ export class KernelService {
                 ],
               ),
             );
+          if (prepared.mode === "creative" && event.type === "turn/end")
+            this.creativeEvents.delete(runId);
           // 群研：每落一条就折算成研究事件，页面才看得见名册和任务在变。
           if (prepared.mode === "swarm" && this.swarm)
             await this.swarm.onRunEvent(account, runId).catch(() => undefined);

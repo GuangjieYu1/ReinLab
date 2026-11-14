@@ -326,6 +326,16 @@ export async function createApp(options: {
       db: database,
       now: () => Math.floor(Date.now() / 1000),
       dispatch: options.kernelTools.dispatch,
+      ...(options.creativeDownload || options.creativeWeb || options.creativeVision
+        ? {
+            creativeTools: {
+              db: database,
+              ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
+              ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
+              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+            },
+          }
+        : {}),
       // 研究插件在步骤边界来取待送消息：控制面只读，送达由会话里出现消息确认。
       ...(options.swarm
         ? {

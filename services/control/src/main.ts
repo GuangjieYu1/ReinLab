@@ -198,6 +198,8 @@ const kernel = new KernelService({
     restrictPatch: path.resolve("plugins/reinlab-read-plugin/restrict.patch.yml"),
     pluginEntry:
       "file://" + path.resolve("plugins/reinlab-read-plugin/index.js"),
+    creativePluginEntry:
+      "file://" + path.resolve("plugins/reinlab-creative-plugin/index.js"),
     // 群研这一档额外挂的研究工具插件（队员的工具边界也在这里）。
     swarmPluginEntry:
       "file://" + path.resolve("plugins/reinlab-swarm-plugin/index.js"),

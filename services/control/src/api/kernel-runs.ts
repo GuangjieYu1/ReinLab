@@ -149,21 +149,61 @@ export function registerKernelRuns(
         input.mode === "creative_writer" ||
         input.mode === "creative_director"
       ) {
-        if (!dependencies.creative)
-          throw new ApiFailure("CREATIVE_ASSISTANT_UNAVAILABLE", 503, "创作台助手尚未就绪。");
-        const runId = await createCreativeRun(client, account, {
-          dossierId: input.dossierId,
-          mode: input.mode,
-          query: input.query,
-          ...(input.workId ? { workId: input.workId } : {}),
-          ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-          ...(input.placeId ? { placeId: input.placeId } : {}),
-        });
+        const role =
+          input.mode === "creative_writer" ? "writer" : input.mode === "creative_director" ? "director" : "advisor";
+        // DSH 内核路径（默认）；REINLAB_CREATIVE_RUNTIME=legacy 回到控制面旧循环。
+        if (process.env.REINLAB_CREATIVE_RUNTIME === "legacy" || !dependencies.kernel) {
+          if (!dependencies.creative)
+            throw new ApiFailure("CREATIVE_ASSISTANT_UNAVAILABLE", 503, "创作台助手尚未就绪。");
+          const runId = await createCreativeRun(client, account, {
+            dossierId: input.dossierId,
+            mode: input.mode,
+            query: input.query,
+            ...(input.workId ? { workId: input.workId } : {}),
+            ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+            ...(input.placeId ? { placeId: input.placeId } : {}),
+          });
+          created = runId;
+          creativeMode = input.mode;
+          const body = { id: runId, sessionId: null, resume: null } as unknown as JsonValue;
+          return { status: 201 as const, body };
+        }
+        lastInput = input;
+        const runId = randomUUID();
+        // 每轮动态的看板现状（待确认/检查计数）随这一轮送进去；页面把它拆成单独一条。
+        const worldRow = (
+          await client.query<{ document: { proposals?: { id: string; title: string; status?: string }[]; check?: { conflicts?: { severity?: string }[]; uncovered?: unknown[] } } }>(
+            "select document from creative_world where account_id=$1 and dossier_id=$2",
+            [account, input.dossierId],
+          )
+        ).rows[0];
+        const doc = worldRow?.document ?? {};
+        const pending = (doc.proposals ?? []).filter((item) => item.status === "pending");
+        const hard = (doc.check?.conflicts ?? []).filter((item) => item.severity === "hard").length;
+        const suspect = (doc.check?.conflicts ?? []).filter((item) => item.severity === "suspect").length;
+        const board = pending.length
+          ? `看板现状：待确认 ${pending.length} 条（${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join("；")}）；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`
+          : `看板现状：待确认里没有提议；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`;
+        await client.query(
+          `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+           values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
+          [
+            runId,
+            account,
+            input.dossierId,
+            randomUUID(),
+            JSON.stringify({
+              query: `${board}\n\n${input.query}`,
+              role,
+              ...(input.workId ? { workId: input.workId } : {}),
+              ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+              ...(input.placeId ? { placeId: input.placeId } : {}),
+              ...(input.model ? { model: input.model } : {}),
+            }),
+          ],
+        );
         created = runId;
-        creativeMode = input.mode;
-        // 形状和精读/探索那一档一致（sessionId/resume 这里没有：会话跑在控制面，不是内核子进程）
-        const body = { id: runId, sessionId: null, resume: null } as unknown as JsonValue;
-        return { status: 201 as const, body };
+        return { status: 201 as const, body: { id: runId } as unknown as JsonValue };
       }
       // 群研：同一个档案上只留一个没结束的运行，重连/重复点开的还是它。
       if (input.mode === "swarm") {
@@ -237,6 +277,14 @@ export function registerKernelRuns(
       })
         .finally(() => releaseLive?.());
       return response;
+    }
+    if (creativeMode || lastInput?.mode?.startsWith("creative_")) {
+      const started = await dependencies.kernel!.submit(account, created, {
+        mode: "creative" as never,
+        newSession: lastInput?.newSession === true,
+        ...(lastInput?.model ? { model: lastInput.model } : {}),
+      });
+      return c.json({ id: created, sessionId: started.sessionId, resume: started.resume }, 201);
     }
     if (lastInput?.mode === "swarm") {
       // 返回形状和精读那一档一致（`id` 是运行 id），前端不用分叉。
