@@ -572,9 +572,21 @@ export type SessionContext = {
 /** 把世界观摘要成工具输出（给模型读，不是给页面）。 */
 export function digestOf(document: CreativeDocument, draft?: CreativeDocument): string {
   const lines: string[] = [`# 《${document.title}》`];
+  lines.push('## 底图');
+  {
+    const basemap = document.basemap;
+    if (!basemap) lines.push('- 未设置');
+    else if (basemap.kind === 'fictional') {
+      lines.push(`- fictional｜${basemap.name}｜bounds ${JSON.stringify(basemap.bounds)}（x 向东、y 向北，km）｜比例${basemap.scaleKnown ? '已知' : '估算'}｜来源 ${basemap.source}`);
+      for (const [layer, id] of Object.entries(basemap.layers ?? {})) if (id) lines.push(`  - ${layer}=${id}`);
+      if (basemap.credit) lines.push(`  - 版权：${basemap.credit.title}${basemap.credit.license ? `｜${basemap.credit.license}` : ''}`);
+    } else if (basemap.kind === 'real') lines.push(`- real｜bbox ${JSON.stringify(basemap.bbox)}`);
+    else lines.push(`- ${basemap.kind}`);
+  }
+  lines.push(`## 路网\n- ${document.network.state}｜${(document.network.sources ?? []).map((item) => `${item.kind}:${item.edges} 段`).join('、') || '无'}`);
   lines.push('## 人物地点');
   for (const entity of document.entities)
-    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}：${clip(entity.summary, 120)}`);
+    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}${entity.place?.geo?.type === 'Point' ? `｜坐标 (${(entity.place.geo.coordinates as number[]).join(', ')})` : ''}：${clip(entity.summary, 120)}`);
   lines.push('## 事件');
   for (const event of document.events)
     lines.push(
