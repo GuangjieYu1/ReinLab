@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { JsonValue } from "@reinlab/contracts";
 import type { Hono } from "hono";
+import type pg from "pg";
 import { ApiFailure } from "./errors";
 import { mutate, type ApiEnv } from "./context";
 import type { Database } from "../db/database";
@@ -89,6 +90,23 @@ export function registerKernelRuns(
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
   const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+
+  /** 每轮动态的看板现状，随消息送进模型；页面把它拆成单独的 system/message。 */
+  const boardContext = async (client: pg.PoolClient, account: string, dossierId: string) => {
+    const worldRow = (
+      await client.query<{ document: { proposals?: { id: string; title: string; status?: string }[]; check?: { conflicts?: { severity?: string }[]; uncovered?: unknown[] } } }>(
+        "select document from creative_world where account_id=$1 and dossier_id=$2",
+        [account, dossierId],
+      )
+    ).rows[0];
+    const doc = worldRow?.document ?? {};
+    const pending = (doc.proposals ?? []).filter((item) => item.status === "pending");
+    const hard = (doc.check?.conflicts ?? []).filter((item) => item.severity === "hard").length;
+    const suspect = (doc.check?.conflicts ?? []).filter((item) => item.severity === "suspect").length;
+    return pending.length
+      ? `看板现状：待确认 ${pending.length} 条（${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join("；")}）；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`
+      : `看板现状：待确认里没有提议；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`;
+  };
 
   app.get("/v1/kernel/models", async (c) => {
     const settings = await settingsRefs(c.get("accountId")).catch(() => null);
@@ -214,20 +232,7 @@ export function registerKernelRuns(
         }
         lastInput = input;
         const runId = randomUUID();
-        // 每轮动态的看板现状（待确认/检查计数）随这一轮送进去；页面把它拆成单独一条。
-        const worldRow = (
-          await client.query<{ document: { proposals?: { id: string; title: string; status?: string }[]; check?: { conflicts?: { severity?: string }[]; uncovered?: unknown[] } } }>(
-            "select document from creative_world where account_id=$1 and dossier_id=$2",
-            [account, input.dossierId],
-          )
-        ).rows[0];
-        const doc = worldRow?.document ?? {};
-        const pending = (doc.proposals ?? []).filter((item) => item.status === "pending");
-        const hard = (doc.check?.conflicts ?? []).filter((item) => item.severity === "hard").length;
-        const suspect = (doc.check?.conflicts ?? []).filter((item) => item.severity === "suspect").length;
-        const board = pending.length
-          ? `看板现状：待确认 ${pending.length} 条（${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join("；")}）；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`
-          : `看板现状：待确认里没有提议；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`;
+        const board = await boardContext(client, account, input.dossierId);
         await client.query(
           `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
            values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
@@ -643,6 +648,26 @@ export function registerKernelRuns(
     });
     if (!row || row.mode !== "creative")
       throw new ApiFailure("RUN_NOT_FOUND", 404, "这不是创作台会话。");
+    // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
+    if (process.env.REINLAB_CREATIVE_RUNTIME !== "legacy" && dependencies.kernel) {
+      const dossierId = await dependencies.db.withAccount(account, async (client) => {
+        const current = (await client.query<{ dossier_id: string; input: Record<string, unknown> }>(
+          "select dossier_id, input from run where account_id=$1 and id=$2",
+          [account, id],
+        )).rows[0];
+        await client.query("update run set state='running', ended_at=null where account_id=$1 and id=$2", [account, id]);
+        return current;
+      });
+      if (!dossierId) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
+      const prompt = await dependencies.db.withAccount(account, (client) =>
+        boardContext(client, account, dossierId.dossier_id),
+      );
+      await dependencies.kernel.submit(account, id, {
+        prompt: `${prompt}\n\n${parsed.data.query}`,
+        mode: "creative" as never,
+      });
+      return c.json({ id, state: "running" }, 202);
+    }
     void runTurn(
       {
         db: dependencies.db,
