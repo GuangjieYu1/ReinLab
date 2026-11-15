@@ -171,7 +171,7 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
       ? `${inContainer.workspace}/${dossier}`
       : `${home}/accounts/${account}/dossiers/${dossier}`,
     patches: [basePatch, (containerPaths ?? paths).patchFile],
-    provider: "deepseek-official",
+    provider: protocol === "anthropic-messages" ? "deepseek-official" : "reinlab",
     model,
     maxTokens: input.maxTokens,
     env: {
