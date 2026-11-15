@@ -45,6 +45,18 @@ export const ROLES: { bench: string; role: string; label: string; needsVision: b
   { bench: "creative", role: "vision", label: "看板截图", needsVision: true },
 ];
 
+/** 允许页面直接贴完整接口地址：统一去掉 /chat/completions、/responses、/messages 后缀。 */
+export const normalizeProviderBase = (raw: string): string =>
+  raw.trim().replace(/\/+$/, "").replace(/\/(chat\/completions|responses|messages)$/i, "");
+
+/** 页面贴完整接口地址时，按后缀推断协议（比默认的 anthropic-messages 准）。 */
+export const inferProviderApi = (raw: string, fallback: ProviderApi): ProviderApi => {
+  if (/\/chat\/completions$/i.test(raw.trim())) return "openai-chat";
+  if (/\/responses$/i.test(raw.trim())) return "openai-responses";
+  if (/\/messages$/i.test(raw.trim())) return "anthropic-messages";
+  return fallback;
+};
+
 const slugify = (label: string) => {
   const base = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
   return `${base || "provider"}-${randomBytes(3).toString("hex")}`;
@@ -159,7 +171,7 @@ export async function createProvider(
   const id = slugify(input.label);
   await client.query(
     "insert into settings_provider(account_id,id,label,api,base_url,api_key_enc,key_hint,models) values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)",
-    [account, id, input.label, input.api, input.baseURL, encryptKey(deps.secretsKey, input.apiKey), hintOf(input.apiKey), JSON.stringify(input.models)],
+    [account, id, input.label, inferProviderApi(input.baseURL, input.api), normalizeProviderBase(input.baseURL), encryptKey(deps.secretsKey, input.apiKey), hintOf(input.apiKey), JSON.stringify(input.models)],
   );
   return findProvider(client, account, deps, id);
 }
@@ -197,7 +209,7 @@ export async function patchProvider(
   };
   if (input.label !== undefined) add("label", input.label);
   if (input.api !== undefined) add("api", input.api);
-  if (input.baseURL !== undefined) add("base_url", input.baseURL);
+  if (input.baseURL !== undefined) add("base_url", normalizeProviderBase(input.baseURL));
   if (input.models !== undefined) sets.push(`models=$${values.push(JSON.stringify(input.models))}::jsonb`);
   if (input.apiKey !== undefined) {
     sets.push(`api_key_enc=$${values.push(encryptKey(deps.secretsKey!, input.apiKey))}`);
@@ -253,7 +265,7 @@ export async function fetchProviderModels(
     if (row?.api_key_enc) key = decryptKey(deps.secretsKey, row.api_key_enc);
   }
   if (!key) throw new ApiFailure("PROVIDER_KEY_MISSING", 400, "这个供应商没有 key。");
-  const base = provider.baseURL.replace(/\/+$/, "");
+  const base = normalizeProviderBase(provider.baseURL);
   const target = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
   const response = await fetch(target, {
     headers: {
@@ -321,7 +333,7 @@ export async function testProvider(
   const model = provider.models.find((entry) => entry.id === modelId)?.id ?? modelId;
   try {
     if (!key) throw new Error("这个供应商没有 key。");
-    const base = provider.baseURL.replace(/\/+$/, "");
+    const base = normalizeProviderBase(provider.baseURL);
     const isOpenAi = provider.api === "openai-responses" || provider.api === "openai-chat";
     const path = provider.api === "openai-responses" ? "/responses" : provider.api === "openai-chat" ? "/chat/completions" : "/messages";
     const target = base.endsWith("/v1") ? `${base}${path}` : `${base}/v1${path}`;

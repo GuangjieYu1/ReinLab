@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ApiFailure } from "../../api/errors";
 import { creativeToolManifest } from "../../creative/assistant-session";
+import { normalizeProviderBase } from "../../settings/service";
 import { containerTokenPath } from "../container";
 
 const uuid = z.string().uuid();

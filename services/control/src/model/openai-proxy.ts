@@ -5,6 +5,7 @@
  */
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
+import { normalizeProviderBase } from "../settings/service";
 
 export type OpenAiProxyDeps = {
   auth: KernelAuth;
@@ -88,7 +89,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       return c.json({ error: { code: "MODEL_PROTOCOL_UNSUPPORTED", message: `这个供应商是 ${resolved.api}，不能走 OpenAI 代理。` } }, 400);
     if (!resolved.apiKey) return c.json({ error: { code: "PROVIDER_KEY_MISSING", message: "这个供应商没有可用的 key。" } }, 503);
     const body = JSON.stringify({ ...parsed, model: resolved.modelId });
-    const base = resolved.baseURL.replace(/\/+$/, "");
+    const base = normalizeProviderBase(resolved.baseURL);
     const path = resolved.api === "openai-responses" ? "/responses" : "/chat/completions";
     const target = new URL(base.endsWith("/v1") ? base + path : base + "/v1" + path);
     const upstream = new Request(target, {

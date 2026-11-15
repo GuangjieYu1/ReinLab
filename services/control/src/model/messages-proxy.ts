@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
+import { normalizeProviderBase } from "../settings/service";
 
 /** Normalized per-request provider usage; `null` means the provider omitted it. */
 export type NormalizedUsage = {
@@ -219,7 +220,7 @@ export function registerMessagesProxy(
     // opencodego 是 .../v1（只要补 /messages）。按结尾判断，别拼出 /v1/v1。
     const providerBase = resolved?.baseURL ?? dependencies.providerBaseUrl;
     const providerKey = resolved?.apiKey ?? dependencies.providerKey;
-    const base = providerBase.replace(/\/+$/, "");
+    const base = normalizeProviderBase(providerBase);
     const target = new URL(base.endsWith("/v1") ? base + "/messages" : base + "/v1/messages");
     const upstream = new Request(target, {
       method: "POST",
