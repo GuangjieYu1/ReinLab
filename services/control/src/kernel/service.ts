@@ -3,6 +3,7 @@ import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
 import { splitInjected, withDossierContext } from "../dossier/deliver";
 import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
+import { appendEvents } from "../creative/events";
 import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
 import type { Database } from "../db/database";
 import type { KernelAuth } from "./auth";
@@ -485,6 +486,22 @@ export class KernelService {
                 ],
               ),
             );
+          if (prepared.mode === "creative") {
+            const role = (prepared as { role?: string }).role ?? "advisor";
+            const mode =
+              role === "writer" ? "creative_writer" : role === "director" ? "creative_director" : "creative_advisor";
+            const toolName =
+              event.type === "tool/call" ? String((event.data as { name?: unknown })?.name ?? "") : "";
+            const step =
+              event.type === "turn/end" ? "完成" : event.type === "tool/call" ? (CREATIVE_TOOL_LABEL[toolName] ?? "做事") : "在做事";
+            await db
+              .withAccount(account, (client) =>
+                appendEvents(client, { account, dossier: prepared.dossierId }, [
+                  { type: "creative.focus", data: { runId, mode, step, refs: [], done: event.type === "turn/end" } },
+                ]),
+              )
+              .catch(() => undefined);
+          }
           if (prepared.mode === "creative" && event.type === "turn/end")
             this.creativeEvents.delete(runId);
           // 群研：每落一条就折算成研究事件，页面才看得见名册和任务在变。
