@@ -498,7 +498,7 @@ export async function materializeLaunch(
             "      config:",
             "        providers:",
             "          reinlab:",
-            "            api: " + JSON.stringify(plan.protocol === "openai-responses" ? "openai-responses" : "openai-chat"),
+            "            api: " + JSON.stringify(plan.protocol === "openai-responses" ? "openai-responses" : "openai-completions"),
             "            baseURL: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL + "/llm/openai/v1"),
             "            apiKeyEnv: DEEPSEEK_API_KEY",
             "            models:",
