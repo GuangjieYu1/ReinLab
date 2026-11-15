@@ -90,7 +90,16 @@ export function normalizeCreativeEvent(
     state.turns.set(turn, bucket);
     return [
       ...(reasoning.trim() ? [{ type: 'assistant/reasoning', data: { text: clip(reasoning, 32_000) } }] : []),
-      ...(text.trim() ? [{ type: 'assistant/message', data: { text } }] : []),
+      ...(text.trim()
+        ? [{
+            type: 'assistant/message',
+            data: {
+              text,
+              // 页面按 DSH 原生形状读 payload.message.content；只给 text 会渲染不出来。
+              message: { role: 'assistant', content: [{ type: 'text', text }] },
+            },
+          }]
+        : []),
     ];
   }
   if (event.type === 'turn/end') {
