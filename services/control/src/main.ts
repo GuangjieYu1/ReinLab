@@ -189,7 +189,7 @@ const kernel = new KernelService({
   },
   auth: kernelAuth,
   factory: createHarnessFactory(),
-  model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
   resolveLaunchModel: async (account: string, run: string) => {
     if (!settingsDepsRef.current) return null;
     const resolved = await database
@@ -289,7 +289,7 @@ const weatherJudge = providerKey
   ? createWeatherJudge({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_WEATHER_JUDGE_MODEL ?? config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_WEATHER_JUDGE_MODEL ?? config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
       provider: "deepseek-official",
       ...(reviewPricing ? { pricing: reviewPricing } : {}),
     })
@@ -301,7 +301,7 @@ const photoReader = realModels && providerKey
   ? createPhotoReader({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
     })
   : undefined;
 
@@ -310,7 +310,7 @@ const feelReader = providerKey
   ? createFeelReader({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
     })
   : undefined;
 
@@ -454,7 +454,7 @@ const creativeImpactScan = writerModel
 const settingsLocalId =
   localSecrets.REINLAB_SETTINGS_LOCAL_PROVIDER_ID ??
   (providerBaseUrl.includes("api.deepseek.com") ? "deepseek-official" : "opencodego");
-const settingsModelIds = (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4-flash,deepseek-v4.1-flash")
+const settingsModelIds = (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4.1-flash")
   .split(",")
   .map((item) => item.trim())
   .filter(Boolean);
@@ -497,9 +497,9 @@ const app = await createApp({
     ...(localSecrets.ARK_API_KEY ? { vision: { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } } : {}),
   },
   browser: { profileDir: process.env.REINLAB_BROWSER_PROFILE ?? `${process.env.HOME}/.config/reinlab/browser-profile` },
-  kernelModel: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  kernelModel: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
   settings: settingsDeps,
-  kernelModels: (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4-flash,deepseek-v4.1-flash")
+  kernelModels: (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4.1-flash")
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean),
@@ -603,6 +603,7 @@ if (realModels && providerKey) {
         apiKey: resolved.apiKey,
         modelId: resolved.modelId,
         price: resolved.price,
+        session: resolved.session,
       };
     },
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
@@ -623,6 +624,7 @@ if (realModels && providerKey) {
         apiKey: resolved.apiKey,
         modelId: resolved.modelId,
         price: resolved.price,
+        session: resolved.session,
       };
     },
     record: async (usage) => {

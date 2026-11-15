@@ -16,6 +16,7 @@ export type OpenAiProxyDeps = {
     apiKey: string | null;
     modelId: string;
     price: { input: number; output: number; cacheRead: number | null } | null;
+    session?: string | null;
   } | null>;
   record: (input: {
     account: string; dossier: string; run: string; provider: string; model: string;
@@ -99,6 +100,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
         "content-type": "application/json",
         accept: c.req.header("accept") ?? "text/event-stream",
         authorization: `Bearer ${resolved.apiKey}`,
+        ...(resolved.session ? { "x-opencode-session": resolved.session } : {}),
       },
       signal: c.req.raw.signal,
     });

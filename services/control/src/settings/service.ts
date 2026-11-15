@@ -57,6 +57,15 @@ export const inferProviderApi = (raw: string, fallback: ProviderApi): ProviderAp
   return fallback;
 };
 
+const sameGatewaySession = (baseURL: string, deps: SettingsDeps): boolean => {
+  if (!deps.local?.session || !deps.local.baseURL) return false;
+  try {
+    return new URL(normalizeProviderBase(baseURL)).host === new URL(normalizeProviderBase(deps.local.baseURL)).host;
+  } catch {
+    return false;
+  }
+};
+
 const slugify = (label: string) => {
   const base = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
   return `${base || "provider"}-${randomBytes(3).toString("hex")}`;
@@ -271,7 +280,7 @@ export async function fetchProviderModels(
     headers: {
       authorization: `Bearer ${key}`,
       ...(provider.api === "anthropic-messages" ? { "x-api-key": key, "anthropic-version": "2023-06-01" } : {}),
-      ...(provider.source === "local_env" && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
+      ...(sameGatewaySession(provider.baseURL, deps) && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
     },
     signal: AbortSignal.timeout(20_000),
   });
@@ -342,7 +351,7 @@ export async function testProvider(
       headers: {
         "content-type": "application/json",
         ...(isOpenAi ? { authorization: `Bearer ${key}` } : { "x-api-key": key, "anthropic-version": "2023-06-01" }),
-        ...(provider.source === "local_env" && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
+        ...(sameGatewaySession(provider.baseURL, deps) && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
       },
       body: JSON.stringify(
         provider.api === "openai-responses"
@@ -405,6 +414,8 @@ export type ResolvedModel = {
   apiKey: string | null;
   price: ModelEntry["price"];
   vision: boolean;
+  /** 网关会话头（opencodego 需要；同域名才带）。 */
+  session: string | null;
 };
 
 /** 起 run 的型号：请求带的 > 助手选的 > 默认。 */
@@ -471,6 +482,7 @@ export async function resolveRunModel(
     apiKey,
     price: entry?.price ? await priceFor(client, account, providerId, modelId) ?? entry.price : await priceFor(client, account, providerId, modelId),
     vision: Boolean(entry?.vision),
+    session: sameGatewaySession(provider.baseURL, deps) ? (deps.local?.session ?? null) : null,
   };
 }
 

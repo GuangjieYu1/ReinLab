@@ -194,7 +194,7 @@ export function registerMessagesProxy(
         JSON.stringify({ code: "MODEL_BODY_FIELDS_DROPPED", fields: dropped.slice(0, 8) }),
       );
     let model = typeof parsed.model === "string" ? parsed.model : "";
-    let resolved: { api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null } | null = null;
+    let resolved: { api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null; session?: string | null } | null = null;
     if (dependencies.resolve) {
       try {
         resolved = await dependencies.resolve({ account: claims.account, run: claims.run, model });
@@ -230,8 +230,8 @@ export function registerMessagesProxy(
         "accept": c.req.header("accept") ?? "text/event-stream",
         "anthropic-version": c.req.header("anthropic-version") ?? "2023-06-01",
         "x-api-key": providerKey,
-        ...(dependencies.providerSession
-          ? { "x-opencode-session": dependencies.providerSession }
+        ...(resolved?.session ?? dependencies.providerSession
+          ? { "x-opencode-session": resolved?.session ?? dependencies.providerSession ?? "" }
           : {}),
       },
       signal: c.req.raw.signal,
