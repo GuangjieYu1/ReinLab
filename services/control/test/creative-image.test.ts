@@ -452,3 +452,20 @@ describe("DSH 创作台事件整形（迁移接口）", () => {
     expect((usage[0]!.data as { steps: number }).steps).toBe(1);
   });
 });
+
+describe("地点局部地图与概念美术（§16）", () => {
+  it("架空世界按地点坐标派生范围；提示词强调俯视、不要文字", async () => {
+    const { deriveLocalMap, conceptPrompt } = await import("../src/creative/map-art");
+    const { emptyDocument } = await import("../src/creative/world");
+    const document = emptyDocument("诺斯兰德");
+    document.basemap = { kind: "fictional", source: "generated", name: "诺斯兰德", bounds: [0, 0, 1000, 800], scaleKnown: true, layers: { land: null, water: null, relief: null, labels: null, image: null, roads: null }, credit: null };
+    const place = { id: "p1", kind: "place", name: "灰港", aliases: [], place: { level: "city", parentId: null, geo: { type: "Point", coordinates: [200, 300] }, geoCertainty: "exact", connects: [] } } as never;
+    const map = deriveLocalMap(document, place);
+    expect(map.kind).toBe("fictional");
+    expect(map.bounds[0]).toBe(140);
+    expect(map.bounds[2]).toBe(260);
+    const prompt = conceptPrompt({ name: "灰港", description: "雾里的木质码头", style: "水墨", kind: "place" });
+    expect(prompt).toContain("俯视");
+    expect(prompt).toContain("不要画比例尺");
+  });
+});
