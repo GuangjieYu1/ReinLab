@@ -60,7 +60,9 @@ export function ConceptArtPanel({ adapter, dossierId, target, arts, current, rea
 export function PlaceMapPanel({ adapter, snap, place, readOnly, onChanged }: { adapter: CreativeAdapter; snap: WorldSnapshot; place: Entity; readOnly: boolean; onChanged: () => Promise<unknown> | void }) {
   const [map, setMap] = useState<LocalMap | null>(null), [err, setErr] = useState('');
   const load = () => adapter.placeMap(place.id).then(r => { setMap(r.map); setErr(''); }, e => setErr((e as Error).message));
-  useEffect(() => { setMap(null); void load(); }, [place.id, snap.world.revision]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 换地点才清空；同一地点改了版本只就地刷新，不卸下出图面板（否则刚出的图的标记会丢）
+  useEffect(() => { setMap(null); void load(); }, [place.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void load(); }, [snap.world.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   if (err) return <p className="cw-warn">局部地图没读到：{err}</p>;
   if (!map) return <p className="cw-muted">读取局部地图…</p>;
   const frame = worldFrame(snap), [x0, y0, x1, y1] = map.bounds;
