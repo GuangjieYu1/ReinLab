@@ -37,6 +37,8 @@ export type LaunchInput = {
   mode?: "clarify" | "read" | "assist" | "explore" | "swarm" | "creative";
   /** 创作台：这一轮是哪个角色（决定工具集与人设）。 */
   role?: "advisor" | "writer" | "director";
+  /** 这一轮用哪条协议：默认 anthropic-messages；OpenAI 供应商走 openai-responses/openai-chat。 */
+  protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   /**
    * 容器模式：给了这套路径，就让 dsh 跑在账户容器里，plan 里所有交给 dsh 的
    * 路径都换成容器内路径；`paths` 仍是宿主路径，控制面照旧在宿主读写。
@@ -84,6 +86,7 @@ export type LaunchPlan = {
   hostDirs: { dshHome: string; cwd: string; sessionDir: string };
   container?: LaunchInput["container"];
   role?: "advisor" | "writer" | "director";
+  protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   options: {
     profile: string;
     dshBin: string;
@@ -155,6 +158,7 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
         sessionDir: inContainer.dshHome + "/sessions",
       }
     : undefined;
+  const protocol = input.protocol ?? "anthropic-messages";
   const options = {
     profile: "sdk",
     dshBin: input.bundler.shimModule,
@@ -187,6 +191,7 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
   return {
     bundler: input.bundler,
     ...(input.role ? { role: input.role } : {}),
+    ...(input.protocol ? { protocol: input.protocol } : {}),
     mode:
       input.mode === "read"
         ? "read"
@@ -403,6 +408,25 @@ export async function materializeLaunch(
             "        - TIMEOUT",
             "        - TRANSPORT",
             "        - MALFORMED_RESPONSE",
+          ]
+        : []),
+      ...(plan.protocol === "openai-responses" || plan.protocol === "openai-chat"
+        ? [
+            "- id: llm-deepseek",
+            "  disabled: true",
+            "- insert:",
+            "    - id: llm-pi-ai",
+            "      name: '@deepseek-ai/dsh-llm-pi-ai'",
+            "      config:",
+            "        providers:",
+            "          reinlab:",
+            "            api: " + JSON.stringify(plan.protocol === "openai-responses" ? "openai-responses" : "openai-chat"),
+            "            baseURL: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL + "/llm/openai/v1"),
+            "            apiKeyEnv: DEEPSEEK_API_KEY",
+            "            models:",
+            "              - id: " + JSON.stringify(plan.options.model),
+            "                name: " + JSON.stringify(plan.options.model),
+            "                input: [text]",
           ]
         : []),
       "- id: web",

@@ -17,6 +17,7 @@ import { localAccountPort } from "./kernel/local-account";
 import { createKernelDispatch } from "./kernel/dispatch";
 import { registerWebToolsProxy } from "./model/web-tools-proxy";
 import { registerMessagesProxy } from "./model/messages-proxy";
+import { registerOpenAiProxy } from "./model/openai-proxy";
 import { recordUsage } from "./run/usage";
 import { resolveRunModel } from "./settings/service";
 import { readRuntimeConfiguration } from "./configuration";
@@ -102,6 +103,7 @@ const kernelDispatch = createKernelDispatch({
   kernelHome,
   swarm: () => swarmService,
 });
+const settingsDepsRef: { current: import("./settings/service").SettingsDeps | null } = { current: null };
 const kernel = new KernelService({
   db: database,
   // 带图开跑前：服务端读一次图，把观察写成计划上的感觉卡（不依赖模型记不记得调工具）。
@@ -188,6 +190,14 @@ const kernel = new KernelService({
   auth: kernelAuth,
   factory: createHarnessFactory(),
   model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  resolveLaunchModel: async (account: string, run: string) => {
+    if (!settingsDepsRef.current) return null;
+    const resolved = await database
+      .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDepsRef.current!))
+      .catch(() => null);
+    if (!resolved) return null;
+    return { api: resolved.api, modelId: resolved.modelId };
+  },
   ...(config.REINLAB_SWARM_MODEL ? { swarmModel: config.REINLAB_SWARM_MODEL } : {}),
   controlUrl: config.REINLAB_CONTROL_URL ?? "",
   maxTokens: Number(config.REINLAB_KERNEL_MAX_TOKENS ?? 32768),
@@ -468,6 +478,8 @@ const settingsDeps = {
     : null,
 };
 
+settingsDepsRef.current = settingsDeps;
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -594,6 +606,32 @@ if (realModels && providerKey) {
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
     provider: providerLabel,
     ...(providerSession ? { providerSession } : {}),
+  });
+  registerOpenAiProxy(app, {
+    auth: kernelAuth,
+    now: () => Math.floor(Date.now() / 1000),
+    resolve: async ({ account, run, model }) => {
+      const resolved = await database
+        .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDeps))
+        .catch(() => null);
+      if (!resolved) return null;
+      return {
+        api: resolved.api,
+        baseURL: resolved.baseURL,
+        apiKey: resolved.apiKey,
+        modelId: resolved.modelId,
+        price: resolved.price,
+      };
+    },
+    record: async (usage) => {
+      await database.withAccount(usage.account, async (client) => {
+        await recordUsage(client, {
+          ...usage,
+          reasoningTokens: null,
+        });
+        await recordSpend(client, { account: usage.account, dossier: usage.dossier, costCny: usage.costCny }).catch(() => undefined);
+      });
+    },
   });
   // DeepSeek Search / Fetch API：内核的 web_search / web_fetch 走这里，宿主密钥不外发。
   registerWebToolsProxy(app, {

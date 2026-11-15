@@ -85,6 +85,11 @@ export type SwarmHooks = {
 };
 
 export type KernelDependencies = {
+  /** 设置页：起跑前按 run 型号选供应商与协议（OpenAI 供应商走 pi-ai 通道）。 */
+  resolveLaunchModel?: (account: string, run: string) => Promise<{
+    api: "anthropic-messages" | "openai-responses" | "openai-chat";
+    modelId: string;
+  } | null>;
   db: Database;
   /** 把这一轮的参考图读成可发送的图片块；没配就只发文字。 */
   /**
@@ -288,6 +293,7 @@ export class KernelService {
       };
     });
 
+    const launchModel = await this.dependencies.resolveLaunchModel?.(account, runId).catch(() => null);
     const plan = launchPlan({
       account,
       dossier: prepared.dossierId,
@@ -296,10 +302,12 @@ export class KernelService {
       controlUrl: this.controlUrl(),
       // 群研可以单独配型号（17 返工）：其余档位仍用内核默认模型。
       model:
+        launchModel?.modelId ??
         options.model ??
         (prepared.mode === "swarm"
           ? (this.dependencies.swarmModel ?? this.dependencies.model)
           : this.dependencies.model),
+      ...(launchModel && launchModel.api !== "anthropic-messages" ? { protocol: launchModel.api } : {}),
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
       mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm" | "creative",

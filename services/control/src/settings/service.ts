@@ -234,6 +234,43 @@ export async function deleteProvider(
   await client.query("delete from settings_model_price where account_id=$1 and provider_id=$2", [account, id]);
 }
 
+/** 一键获取供应商的可用型号（OpenAI /v1/models；Anthropic /v1/models）。 */
+export async function fetchProviderModels(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  id: string,
+): Promise<{ id: string; name: string }[]> {
+  const provider = await findProvider(client, account, deps, id);
+  let key: string | null = null;
+  if (provider.source === "local_env") key = deps.local?.apiKey ?? null;
+  else {
+    if (!deps.secretsKey) throw new ApiFailure("SECRETS_KEY_MISSING", 503, "没有配置 REINLAB_SECRETS_KEY，解不开 key。");
+    const row = (await client.query<{ api_key_enc: string | null }>(
+      "select api_key_enc from settings_provider where account_id=$1 and id=$2",
+      [account, id],
+    )).rows[0];
+    if (row?.api_key_enc) key = decryptKey(deps.secretsKey, row.api_key_enc);
+  }
+  if (!key) throw new ApiFailure("PROVIDER_KEY_MISSING", 400, "这个供应商没有 key。");
+  const base = provider.baseURL.replace(/\/+$/, "");
+  const target = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+  const response = await fetch(target, {
+    headers: {
+      authorization: `Bearer ${key}`,
+      ...(provider.api === "anthropic-messages" ? { "x-api-key": key, "anthropic-version": "2023-06-01" } : {}),
+      ...(provider.source === "local_env" && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
+    },
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new ApiFailure("PROVIDER_MODELS_FAILED", 503, sanitizeError(`上游 ${response.status}：${text}`, key));
+  const body = JSON.parse(text) as { data?: { id?: string; display_name?: string }[] };
+  return (body.data ?? [])
+    .filter((item): item is { id: string } => typeof item.id === "string")
+    .map((item) => ({ id: item.id, name: (item as { display_name?: string }).display_name ?? item.id }));
+}
+
 export async function testProvider(
   client: pg.PoolClient,
   account: string,
@@ -256,19 +293,24 @@ export async function testProvider(
   const model = provider.models.find((entry) => entry.id === modelId)?.id ?? modelId;
   try {
     if (!key) throw new Error("这个供应商没有 key。");
-    if (provider.api !== "anthropic-messages")
-      throw new Error(`暂不支持 ${provider.api} 协议的连通测试（内核目前只走 anthropic-messages）。`);
     const base = provider.baseURL.replace(/\/+$/, "");
-    const target = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+    const isOpenAi = provider.api === "openai-responses" || provider.api === "openai-chat";
+    const path = provider.api === "openai-responses" ? "/responses" : provider.api === "openai-chat" ? "/chat/completions" : "/messages";
+    const target = base.endsWith("/v1") ? `${base}${path}` : `${base}/v1${path}`;
     const response = await fetch(target, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-api-key": key,
-        "anthropic-version": "2023-06-01",
+        ...(isOpenAi ? { authorization: `Bearer ${key}` } : { "x-api-key": key, "anthropic-version": "2023-06-01" }),
         ...(provider.source === "local_env" && deps.local?.session ? { "x-opencode-session": deps.local.session } : {}),
       },
-      body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] }),
+      body: JSON.stringify(
+        provider.api === "openai-responses"
+          ? { model, input: "ping", max_output_tokens: 16 }
+          : provider.api === "openai-chat"
+            ? { model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] }
+            : { model, max_tokens: 16, messages: [{ role: "user", content: "ping" }] },
+      ),
       signal: AbortSignal.timeout(20_000),
     });
     const text = await response.text();

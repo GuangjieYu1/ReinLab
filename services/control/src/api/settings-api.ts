@@ -14,6 +14,7 @@ import type { Database } from "../db/database";
 import {
   createProvider,
   deleteProvider,
+  fetchProviderModels,
   modelSettings,
   patchProvider,
   setDefaultModel,
@@ -53,6 +54,13 @@ export function registerSettingsApi(
     db.withAccount(c.get("accountId"), async (client) => {
       await deleteProvider(client, c.get("accountId"), settings, c.req.param("id"));
       return c.body(null, 204);
+    }),
+  );
+
+  app.get("/v1/settings/providers/:id/models", (c) =>
+    db.withAccount(c.get("accountId"), async (client) => {
+      const models = await fetchProviderModels(client, c.get("accountId"), settings, c.req.param("id"));
+      return c.json({ models } as unknown as Record<string, unknown>);
     }),
   );
 
