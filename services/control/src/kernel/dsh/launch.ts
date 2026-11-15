@@ -20,6 +20,8 @@ export type LaunchBundler = {
   swarmPluginEntry?: string;
   /** 创作台三助手插件（`file://` URL）。 */
   creativePluginEntry?: string;
+  /** OpenAI 协议适配插件（pi-ai）的入口（`file://` URL）。 */
+  piAiPluginEntry?: string;
 };
 
 export type LaunchInput = {
@@ -58,6 +60,8 @@ export type LaunchInput = {
     swarmPluginEntry?: string;
     /** 容器内创作台插件入口。 */
     creativePluginEntry?: string;
+    /** 容器内 pi-ai 适配插件入口。 */
+    piAiPluginEntry?: string;
     /** 容器内 restrict 补丁路径。 */
     restrictPatch: string;
   };
@@ -494,7 +498,7 @@ export async function materializeLaunch(
       ...(plan.protocol === "openai-responses" || plan.protocol === "openai-chat"
         ? [
             "    - id: llm-pi-ai",
-            "      name: '@deepseek-ai/dsh-llm-pi-ai'",
+            "      name: " + JSON.stringify(plan.container?.piAiPluginEntry ?? plan.bundler.piAiPluginEntry ?? "file:///opt/reinlab/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js"),
             "      config:",
             "        providers:",
             "          reinlab:",

@@ -28,6 +28,8 @@ export type KernelLayout = {
   swarmPluginEntry?: string;
   /** 创作台三助手插件。 */
   creativePluginEntry?: string;
+  /** OpenAI 协议适配插件（pi-ai）入口。 */
+  piAiPluginEntry?: string;
   /** Container transport ("docker") or local ("host"). */
   shimMode: "docker" | "host";
   /** 容器模式下的账户执行环境；宿主模式为空。 */
@@ -47,6 +49,8 @@ export type KernelLayout = {
     swarmPluginEntry?: string;
     /** 容器内创作台插件入口。 */
     creativePluginEntry?: string;
+    /** 容器内 pi-ai 插件入口。 */
+    piAiPluginEntry?: string;
     /** 容器内 restrict 补丁。 */
     restrictPatch: string;
   };
@@ -320,6 +324,7 @@ export class KernelService {
         restrictPatch: layout.restrictPatch,
         pluginEntry: layout.pluginEntry,
         ...(layout.creativePluginEntry ? { creativePluginEntry: layout.creativePluginEntry } : {}),
+        ...(layout.piAiPluginEntry ? { piAiPluginEntry: layout.piAiPluginEntry } : {}),
       },
       ...(layout.shimMode === "docker" && layout.container
         ? {
@@ -330,6 +335,7 @@ export class KernelService {
               dshModule: layout.container.dshModule,
               pluginEntry: layout.container.pluginEntry,
               ...(layout.container.creativePluginEntry ? { creativePluginEntry: layout.container.creativePluginEntry } : {}),
+              ...(layout.container.piAiPluginEntry ? { piAiPluginEntry: layout.container.piAiPluginEntry } : {}),
               ...(layout.container.swarmPluginEntry
                 ? { swarmPluginEntry: layout.container.swarmPluginEntry }
                 : {}),
