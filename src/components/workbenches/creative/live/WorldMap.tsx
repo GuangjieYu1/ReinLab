@@ -346,8 +346,8 @@ export default function WorldMap(p: Props) {
     const m = mapRef.current, f = p.focus; if (!m || !f) return;
     const kk = p.planar ? 1 / KM_DEG : 1, cs = f.coords.map(c => [c[0] * kk, c[1] * kk] as LngLat);
     const b = bboxOf(cs); if (!b) return;
-    if (cs.length === 1) m.easeTo({ center: cs[0], zoom: Math.max(m.getZoom(), p.planar ? 9 : 14), duration: 500 });
-    else m.fitBounds(b, { padding: 80, maxZoom: p.planar ? 11 : 15, duration: 500 });
+    if (cs.length === 1) m.easeTo({ center: cs[0], zoom: Math.max(m.getZoom(), p.planar ? 5.5 : 14), duration: 500 });
+    else m.fitBounds(b, { padding: 80, maxZoom: p.planar ? 7 : 15, duration: 500 });
   }, [p.focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // AI 正在看：一闪一闪

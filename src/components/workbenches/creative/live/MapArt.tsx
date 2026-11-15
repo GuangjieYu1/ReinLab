@@ -65,7 +65,15 @@ export function PlaceMapPanel({ adapter, snap, place, readOnly, onChanged }: { a
   useEffect(() => { void load(); }, [snap.world.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   if (err) return <p className="cw-warn">局部地图没读到：{err}</p>;
   if (!map) return <p className="cw-muted">读取局部地图…</p>;
-  const frame = worldFrame(snap), [x0, y0, x1, y1] = map.bounds;
+  const frame = worldFrame(snap);
+  // 派生范围跟着地点现在的坐标走（后端存的可能是挪坐标之前算的）：父图每边 ±6%，夹在图内
+  const at = place.place?.geo?.type === 'Point' ? place.place.geo.coordinates as number[] : null;
+  const bounds: [number, number, number, number] = map.source === 'derived' && frame && at ? (() => {
+    const [W0, H0, W1, H1] = frame.bounds, dx = (W1 - W0) * 0.06, dy = (H1 - H0) * 0.06;
+    const cx = Math.min(W1 - dx, Math.max(W0 + dx, at[0])), cy = Math.min(H1 - dy, Math.max(H0 + dy, at[1]));
+    return [cx - dx, cy - dy, cx + dx, cy + dy];
+  })() : map.bounds;
+  const [x0, y0, x1, y1] = bounds;
   const kids = snap.entities.filter(e => e.kind === 'place' && (e.id === place.id || e.place?.parentId === place.id) && e.place?.geo?.type === 'Point')
     .map(e => ({ e, c: (e.place!.geo as { coordinates: number[] }).coordinates }))
     .filter(({ c }) => c[0] >= x0 && c[0] <= x1 && c[1] >= y0 && c[1] <= y1);
