@@ -41,6 +41,8 @@ export type LaunchInput = {
   role?: "advisor" | "writer" | "director";
   /** 这一轮用哪条协议：默认 anthropic-messages；OpenAI 供应商走 openai-responses/openai-chat。 */
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
+  /** 这个型号能不能看图（决定是否把截图直接作为图片块发给模型）。 */
+  vision?: boolean;
   /**
    * 容器模式：给了这套路径，就让 dsh 跑在账户容器里，plan 里所有交给 dsh 的
    * 路径都换成容器内路径；`paths` 仍是宿主路径，控制面照旧在宿主读写。
@@ -91,6 +93,7 @@ export type LaunchPlan = {
   container?: LaunchInput["container"];
   role?: "advisor" | "writer" | "director";
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
+  vision?: boolean;
   options: {
     profile: string;
     dshBin: string;
@@ -196,6 +199,7 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
     bundler: input.bundler,
     ...(input.role ? { role: input.role } : {}),
     ...(input.protocol ? { protocol: input.protocol } : {}),
+    ...(input.vision ? { vision: true } : {}),
     mode:
       input.mode === "read"
         ? "read"
@@ -392,14 +396,16 @@ export async function materializeLaunch(
       // 探索台会随消息带参考图：把当前模型在目录里声明成「能收图」。
       // DSH 的模型目录对没声明的模型默认按纯文本处理（会把图片换成一行占位符），
       // 这里只声明这一个模型，不动别的模式。
-      ...(plan.mode === "explore" || plan.mode === "swarm"
+      ...(plan.mode === "explore" || plan.mode === "swarm" || (plan.mode === "creative" && plan.vision && plan.protocol !== "openai-responses" && plan.protocol !== "openai-chat")
         ? [
             "- id: llm-deepseek",
             "  config:",
             "    models:",
             "      - id: " + JSON.stringify(plan.options.model),
             "        name: " + JSON.stringify(plan.options.model),
-            ...(plan.mode === "explore" ? ["        inputModalities: [text, image]"] : []),
+            ...(plan.mode === "explore" || (plan.mode === "creative" && plan.vision)
+              ? ["        inputModalities: [text, image]"]
+              : []),
             // 模型偶尔把工具参数写成非法 JSON（MALFORMED_RESPONSE）。这是运行时可重试的：
             // 由 DSH 自己重发同一条请求，不用我们伪造一句「请重发」冒充用户说话。
             "    retryPolicy:",
@@ -463,6 +469,7 @@ export async function materializeLaunch(
             "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
             "        role: " + JSON.stringify(plan.role ?? "advisor"),
             "        toolsFile: " + JSON.stringify((plan.containerPaths ?? plan.paths).runDir + "/tools.json"),
+            ...(plan.vision ? ["        directImage: true"] : []),
           ]
         : [
             "    - id: reinlab-read",
@@ -508,7 +515,7 @@ export async function materializeLaunch(
             "            models:",
             "              - id: " + JSON.stringify(plan.options.model),
             "                name: " + JSON.stringify(plan.options.model),
-            "                input: [text]",
+            "                input: " + JSON.stringify(plan.vision ? ["text", "image"] : ["text"]),
           ]
         : []),
       "",

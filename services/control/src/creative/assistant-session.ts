@@ -708,7 +708,7 @@ export function downloadReplyOf(file: import('./download').DownloadResult): stri
 export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
-): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
+): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
   const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const selectedVersionIds = new Map(
@@ -1147,7 +1147,8 @@ export async function runTool(
         : { text: result.message, refs: [], ok: false };
     }
     case 'look': {
-      if (!defsVision) return { text: '这台机器没配视觉模型，看不了截图；请作者用文字描述或贴报错。', refs: [], ok: false };
+      const direct = call.input.__directImage === true;
+      if (!defsVision && !direct) return { text: '这台机器没配视觉模型，看不了截图；请作者用文字描述或贴报错。', refs: [], ok: false };
       const token = randomBytes(32).toString('base64url');
       const hash = createHash('sha256').update(token).digest('hex');
       // 本轮在事务里，用外层连接开的登录要等这轮结束才提交，截屏浏览器会看到登录页；单独连接立即提交
@@ -1158,6 +1159,7 @@ export async function runTool(
       const url = `${base}/?preview=workbench&studio=creative&file=0&from=entry&design=mobius&dossier=${dossier}${view !== 'world' ? `&tab=${view}` : ''}`;
       const shotPath = join(tmpdir(), `rl-look-${randomUUID()}.png`);
       let description = '';
+      let imageBase64: string | null = null;
       try {
         const { chromium } = await import('playwright');
         const browser = await chromium.launch({ headless: true });
@@ -1174,13 +1176,17 @@ export async function runTool(
         } finally {
           await browser.close();
         }
-        const { describeBoard } = await import('./board-vision');
         const bytes = new Uint8Array(await readFile(shotPath));
-        description = await describeBoard(defsVision, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
+        if (direct) imageBase64 = Buffer.from(bytes).toString('base64');
+        else {
+          const { describeBoard } = await import('./board-vision');
+          description = await describeBoard(defsVision!, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
+        }
       } finally {
         await sessionDb('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
         await unlink(shotPath).catch(() => undefined);
       }
+      if (imageBase64) return { text: '页面截图见附图。', refs: [], image: { mime: 'image/png', base64: imageBase64 } };
       return { text: `页面截图（读完已删）：\n${description}`, refs: [] };
     }
     case 'web_search': {
@@ -1416,7 +1422,7 @@ async function createProposal(
     doubts: string[];
     supersedes?: string;
   },
-): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
+): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
   const { client, account, dossier } = defs;
   const state = await loadWorld(client, account, dossier, { lock: true });
   // 时间先用同一个解析器过一遍：认不出就不进待确认，把原因回给模型当场改

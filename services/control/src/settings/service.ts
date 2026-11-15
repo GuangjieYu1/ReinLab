@@ -271,6 +271,34 @@ export async function fetchProviderModels(
     .map((item) => ({ id: item.id, name: (item as { display_name?: string }).display_name ?? item.id }));
 }
 
+/** 把一键获取到的型号加进供应商（已有型号跳过）。 */
+export async function addProviderModels(
+  client: pg.PoolClient,
+  account: string,
+  id: string,
+  models: { id: string; name?: string }[],
+): Promise<number> {
+  const row = (
+    await client.query<{ models: ModelEntry[] }>(
+      "select models from settings_provider where account_id=$1 and id=$2",
+      [account, id],
+    )
+  ).rows[0];
+  if (!row) throw new ApiFailure("PROVIDER_NOT_FOUND", 404, "local.env 的供应商只读，不能加型号。");
+  const existing = new Set((row.models ?? []).map((entry) => entry.id));
+  const added = models
+    .filter((model) => model.id && !existing.has(model.id))
+    .map((model) => ({
+      id: model.id, name: model.name ?? model.id, contextWindow: null,
+      vision: /vision|vl|4o|seed|pro/i.test(model.id), reasoning: /reason|think|r1/i.test(model.id), price: null,
+    }));
+  if (!added.length) return 0;
+  await client.query("update settings_provider set models=$3::jsonb, updated_at=now() where account_id=$1 and id=$2", [
+    account, id, JSON.stringify([...(row.models ?? []), ...added]),
+  ]);
+  return added.length;
+}
+
 export async function testProvider(
   client: pg.PoolClient,
   account: string,
@@ -364,6 +392,7 @@ export type ResolvedModel = {
   baseURL: string;
   apiKey: string | null;
   price: ModelEntry["price"];
+  vision: boolean;
 };
 
 /** 起 run 的型号：请求带的 > 助手选的 > 默认。 */
@@ -429,6 +458,7 @@ export async function resolveRunModel(
     baseURL: provider.baseURL,
     apiKey,
     price: entry?.price ? await priceFor(client, account, providerId, modelId) ?? entry.price : await priceFor(client, account, providerId, modelId),
+    vision: Boolean(entry?.vision),
   };
 }
 

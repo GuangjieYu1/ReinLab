@@ -13,6 +13,7 @@ import { ApiFailure } from "./errors";
 import type { Database } from "../db/database";
 import {
   createProvider,
+  addProviderModels,
   deleteProvider,
   fetchProviderModels,
   modelSettings,
@@ -63,6 +64,18 @@ export function registerSettingsApi(
       return c.json({ models } as unknown as Record<string, unknown>);
     }),
   );
+
+  app.post("/v1/settings/providers/:id/models", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { models?: { id?: unknown; name?: unknown }[] };
+    const models = (body.models ?? [])
+      .filter((item): item is { id: string; name?: string } => typeof item?.id === "string" && item.id.length > 0)
+      .map((item) => ({ id: item.id, ...(typeof item.name === "string" ? { name: item.name } : {}) }));
+    if (!models.length) throw new ApiFailure("INVALID_INPUT", 400, "没有要添加的型号。");
+    const added = await db.withAccount(c.get("accountId"), (client) =>
+      addProviderModels(client, c.get("accountId"), c.req.param("id"), models),
+    );
+    return c.json({ added });
+  });
 
   app.post("/v1/settings/providers/:id/test", (c) =>
     mutate(c, db, z.object({ model: z.string().min(1).max(160) }).strict(), async (client, input) => {

@@ -196,7 +196,7 @@ const kernel = new KernelService({
       .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDepsRef.current!))
       .catch(() => null);
     if (!resolved) return null;
-    return { api: resolved.api, modelId: resolved.modelId };
+    return { api: resolved.api, modelId: resolved.modelId, vision: resolved.vision };
   },
   ...(config.REINLAB_SWARM_MODEL ? { swarmModel: config.REINLAB_SWARM_MODEL } : {}),
   controlUrl: config.REINLAB_CONTROL_URL ?? "",
@@ -472,7 +472,7 @@ const settingsDeps = {
           id,
           name: id,
           contextWindow: null,
-          vision: /v4|vision|seed/i.test(id),
+          vision: /vision|vl|seed/i.test(id),
           reasoning: /reason|think/i.test(id),
           price: null,
         })),

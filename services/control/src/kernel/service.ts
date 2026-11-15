@@ -93,6 +93,7 @@ export type KernelDependencies = {
   resolveLaunchModel?: (account: string, run: string) => Promise<{
     api: "anthropic-messages" | "openai-responses" | "openai-chat";
     modelId: string;
+    vision?: boolean;
   } | null>;
   db: Database;
   /** 把这一轮的参考图读成可发送的图片块；没配就只发文字。 */
@@ -313,6 +314,7 @@ export class KernelService {
           ? (this.dependencies.swarmModel ?? this.dependencies.model)
           : this.dependencies.model),
       ...(launchModel && launchModel.api !== "anthropic-messages" ? { protocol: launchModel.api } : {}),
+      ...(launchModel?.vision ? { vision: true } : {}),
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
       mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm" | "creative",

@@ -25,7 +25,10 @@ async function readToken(config) {
 }
 
 const text = (value) => [{ type: "text", text: JSON.stringify(value) }];
-const output = { schema: { type: "object", additionalProperties: true }, render: (_a, v) => text(v) };
+const output = {
+  schema: { type: "object", additionalProperties: true },
+  render: (_a, v) => (Array.isArray(v && v.blocks) ? v.blocks : text(v)),
+};
 
 export function apply(ctx, config) {
   const controlUrl = required(config, "controlUrl").replace(/\/+$/, "");
@@ -67,8 +70,22 @@ export function apply(ctx, config) {
         output,
         ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
         async execute(args) {
-          const result = await call(tool.name, args ?? {});
-          return result.error ? { error: result.error } : result;
+          // 看板截图：控制面把 PNG 一起回来，这里交附件服务换成图片块，模型直接看图。
+          const payload = { ...(args ?? {}), ...(config.directImage && tool.name === "look" ? { __directImage: true } : {}) };
+          const result = await call(tool.name, payload);
+          if (result.error) return { error: result.error };
+          if (result.image && result.image.base64) {
+            const attachments = ctx.get("attachments");
+            if (attachments) {
+              const ref = await attachments.saveImage({
+                data: Buffer.from(result.image.base64, "base64"),
+                mediaType: result.image.mime || "image/png",
+                name: "board.png",
+              });
+              return { text: result.text, blocks: [{ type: "text", text: result.text }, { type: "image", attachment: ref }] };
+            }
+          }
+          return result;
         },
       }),
     );

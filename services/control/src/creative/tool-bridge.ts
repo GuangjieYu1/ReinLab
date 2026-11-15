@@ -19,7 +19,7 @@ export async function runCreativeTool(
   deps: CreativeBridgeDeps,
   claims: { account: string; dossier: string; run: string },
   call: ToolCall,
-): Promise<{ text: string; ok?: boolean; refs: unknown[] }> {
+): Promise<{ text: string; ok?: boolean; refs: unknown[]; image?: { mime: string; base64: string } }> {
   const meta = await deps.db.withAccount(claims.account, async (client) => {
     const row = (
       await client.query<{ mode: string; input: Record<string, unknown> }>(
@@ -55,6 +55,11 @@ export async function runCreativeTool(
       },
       call,
     );
-    return { text: outcome.text, ...(outcome.ok !== undefined ? { ok: outcome.ok } : {}), refs: outcome.refs };
+    return {
+      text: outcome.text,
+      ...(outcome.ok !== undefined ? { ok: outcome.ok } : {}),
+      refs: outcome.refs,
+      ...(outcome.image ? { image: outcome.image } : {}),
+    };
   });
 }
