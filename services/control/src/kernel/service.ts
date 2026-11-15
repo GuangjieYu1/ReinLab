@@ -302,8 +302,9 @@ export class KernelService {
       controlUrl: this.controlUrl(),
       // 群研可以单独配型号（17 返工）：其余档位仍用内核默认模型。
       model:
-        launchModel?.modelId ??
-        options.model ??
+        launchModel
+          ? (launchModel.api === "anthropic-messages" ? launchModel.modelId : `reinlab-${launchModel.modelId}`)
+          : options.model ??
         (prepared.mode === "swarm"
           ? (this.dependencies.swarmModel ?? this.dependencies.model)
           : this.dependencies.model),
