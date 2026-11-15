@@ -410,25 +410,6 @@ export async function materializeLaunch(
             "        - MALFORMED_RESPONSE",
           ]
         : []),
-      ...(plan.protocol === "openai-responses" || plan.protocol === "openai-chat"
-        ? [
-            "- id: llm-deepseek",
-            "  disabled: true",
-            "- insert:",
-            "    - id: llm-pi-ai",
-            "      name: '@deepseek-ai/dsh-llm-pi-ai'",
-            "      config:",
-            "        providers:",
-            "          reinlab:",
-            "            api: " + JSON.stringify(plan.protocol === "openai-responses" ? "openai-responses" : "openai-chat"),
-            "            baseURL: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL + "/llm/openai/v1"),
-            "            apiKeyEnv: DEEPSEEK_API_KEY",
-            "            models:",
-            "              - id: " + JSON.stringify(plan.options.model),
-            "                name: " + JSON.stringify(plan.options.model),
-            "                input: [text]",
-          ]
-        : []),
       "- id: web",
       "  config:",
       "    searchProvider: deepseek-search-api",
@@ -439,6 +420,9 @@ export async function materializeLaunch(
       "- id: credentials",
       "  config:",
       "    path: " + JSON.stringify((plan.containerPaths ?? plan.paths).credentialsFile),
+      ...(plan.protocol === "openai-responses" || plan.protocol === "openai-chat"
+        ? ["- id: llm-deepseek", "  disabled: true"]
+        : []),
       "- insert:",
       // 群研：同版本官方团队插件（0.2.1-rc.4）+ 研究工具插件。
       // maxMembers 用 16：PRD 明说完全沿用 DSH 的累计上限，不另设 8 人的常规上限。
@@ -505,6 +489,22 @@ export async function materializeLaunch(
               JSON.stringify(plan.container ? containerTokenPath(plan.run) : plan.paths.tokenFile),
             "        controlUrl: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL),
             "        workspace: " + JSON.stringify(plan.options.cwd),
+          ]
+        : []),
+      ...(plan.protocol === "openai-responses" || plan.protocol === "openai-chat"
+        ? [
+            "    - id: llm-pi-ai",
+            "      name: '@deepseek-ai/dsh-llm-pi-ai'",
+            "      config:",
+            "        providers:",
+            "          reinlab:",
+            "            api: " + JSON.stringify(plan.protocol === "openai-responses" ? "openai-responses" : "openai-chat"),
+            "            baseURL: " + JSON.stringify(plan.options.env.REINLAB_CONTROL_URL + "/llm/openai/v1"),
+            "            apiKeyEnv: DEEPSEEK_API_KEY",
+            "            models:",
+            "              - id: " + JSON.stringify(plan.options.model),
+            "                name: " + JSON.stringify(plan.options.model),
+            "                input: [text]",
           ]
         : []),
       "",
