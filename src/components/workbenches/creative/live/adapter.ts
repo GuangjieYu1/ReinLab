@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap } from '../../../../../packages/contracts/src/creative';
 import type { MapConfig } from '../../explore/live/adapter';
 
 /** edits/geojson 返回的要素集合（geometry 可能为 null：目标对不上，待确认）。 */
@@ -90,6 +90,12 @@ export interface CreativeAdapter {
   assetGeo(assetId: string): Promise<unknown>;
   /** §15：架空底图画成手绘风（约一分钟，花钱）。 */
   paintBasemap(note?: string): Promise<{ revision: number; fileId: string; url: string; cost: { value: number | null; known: boolean } | null }>;
+  /** §16：地点局部地图（没设过就是派生范围）。 */
+  placeMap(placeId: string): Promise<{ map: LocalMap }>;
+  /** §16：按描述出一张地图概念美术（30–60 秒，¥0.3/张）。target = 'world' 或地点 id。 */
+  conceptArt(target: string, description: string, style?: string): Promise<{ revision: number; art: ConceptArt; url: string; map?: LocalMap; cost: { value: number | null; known: boolean } | null }>;
+  /** §16：选用一张概念美术当底图。 */
+  selectArt(target: string, artId: string): Promise<{ revision: number }>;
   saveVersion(summary: string): Promise<WorldVersion>;
   /** 1C：版本差异、草稿差异、影响清单、扫正文、作品实际设定。 */
   version(n: number): Promise<WorldVersion>;

@@ -197,12 +197,15 @@ type Props = {
   planar?: boolean;
   /** §15：架空底图图层（已读好的 GeoJSON）。 */
   fictional?: FictionalLayers | null;
+  /** §16：真实地图上叠的概念美术（经纬度 bbox 铺满，半透明叠在底图上，不替换）。 */
+  overlay?: { bounds: [number, number, number, number]; image: string } | null;
 };
 
 export default function WorldMap(p: Props) {
   const box = useRef<HTMLDivElement>(null), mapRef = useRef<MLMap | null>(null), ready = useRef(false);
   const latest = useRef(p); latest.current = p;
   const drawPts = useRef<LngLat[]>([]), netShown = useRef<unknown>(undefined), ficShown = useRef<string | null>(null);
+  const overShown = useRef<string | null>(null);
 
   const refresh = () => {
     const map = mapRef.current, q = latest.current; if (!map || !ready.current) return;
@@ -228,6 +231,18 @@ export default function WorldMap(p: Props) {
         map.addLayer({ id: 'cw-fic-img', type: 'raster', source: 'cw-fic-img', paint: { 'raster-fade-duration': 0 } }, map.getLayer('cw-fic-land') ? 'cw-fic-land' : undefined);
       }
       if (fic) { const [w, s, e, n] = fic.bounds; map.fitBounds(clamped([[w * k, s * k], [e * k, n * k]]), { padding: 40, duration: 0 }); }
+    }
+    // 真实地图的概念美术叠图：换了图才重设，压在所有 cw- 图层下面
+    const ov = q.overlay && !q.planar ? q.overlay : null, ovKey = ov ? `${ov.image}|${ov.bounds.join(',')}` : null;
+    if (overShown.current !== ovKey) {
+      overShown.current = ovKey;
+      if (map.getLayer('cw-real-img')) map.removeLayer('cw-real-img');
+      if (map.getSource('cw-real-img')) map.removeSource('cw-real-img');
+      if (ov) {
+        const [w, s0, e, n] = ov.bounds, below = map.getStyle().layers.find(l => l.id.startsWith('cw-'))?.id;
+        map.addSource('cw-real-img', { type: 'image', url: ov.image, coordinates: [[w, n], [e, n], [e, s0], [w, s0]] });
+        map.addLayer({ id: 'cw-real-img', type: 'raster', source: 'cw-real-img', paint: { 'raster-opacity': 0.85, 'raster-fade-duration': 0 } }, below);
+      }
     }
     // 路网要素多，只在换了数据时才重设
     if (netShown.current !== (q.network ?? null)) {
@@ -288,7 +303,7 @@ export default function WorldMap(p: Props) {
     mapRef.current = map;
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
-    map.on('style.load', () => { addLayers(map); ready.current = true; ficShown.current = null; netShown.current = undefined; refresh(); });
+    map.on('style.load', () => { addLayers(map); ready.current = true; ficShown.current = null; netShown.current = undefined; overShown.current = null; refresh(); });
     map.on('styleimagemissing', e => drawIcon(map, e.id, latest.current.portraits));
     const view = () => { const b = map.getBounds(), kk = latest.current.planar ? KM_DEG : 1; latest.current.onView([b.getWest() * kk, b.getSouth() * kk, b.getEast() * kk, b.getNorth() * kk]); };
     map.on('load', view); map.on('moveend', view);
