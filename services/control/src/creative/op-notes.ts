@@ -6,13 +6,24 @@ export type CreativeOpRow = {
   actor: string;
   op: string;
   summary: string;
-  detail: { id?: string; placeId?: string; entity?: { id?: string; name?: string }; event?: { id?: string; title?: string }; patch?: { title?: string; basemap?: unknown } } | null;
+  detail: {
+    id?: string;
+    placeId?: string;
+    note?: string;
+    entity?: { id?: string; name?: string; kind?: string };
+    event?: { id?: string; title?: string };
+    patch?: { title?: string; basemap?: unknown };
+  } | null;
 };
 
 const labelOf = (row: CreativeOpRow, patchPlaceGeo: boolean): string => {
+  if (row.detail?.note) return row.summary;
   if (row.op === 'world.set') return row.detail?.patch?.basemap ? '换了底图' : '改了世界设定';
   if (row.op === 'entity.update') return patchPlaceGeo ? '挪了地点' : '改了设定';
-  if (row.op === 'entity.add') return '加了条目';
+  if (row.op === 'entity.add') {
+    const kind = row.detail?.entity?.kind;
+    return kind === 'person' ? '加了人物' : kind === 'place' ? '加了地点' : kind === 'item' ? '加了物件' : kind === 'org' ? '加了组织' : '加了条目';
+  }
   if (row.op === 'entity.remove') return '删了条目';
   if (row.op.startsWith('event.')) return '改了事件';
   if (row.op === 'place.room.set' || row.op === 'whitebox.prim.add') return '改了白模';

@@ -296,6 +296,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       const result = await applyBatch(client, account, dossier, {
         ops: [{ op: 'world.set', patch: { basemap: { ...current, layers: { ...current.layers, image: file.fileId } } } }],
         actor: 'user',
+        note: `重画手绘风：${current.name} → 新图`,
       });
       return c.json({ revision: result.revision, fileId: file.fileId, url: file.url, cost: output.cost });
     });
@@ -374,7 +375,11 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         map = localMapOf(worldState.document, place);
         ops.push({ op: 'place.map.set', placeId: target, map: { ...map, arts: appendConceptArt(map!.arts, art as never) } });
       }
-      const result = await applyBatch(client, account, dossier, { ops: ops as never, actor: 'user' });
+      const result = await applyBatch(client, account, dossier, {
+        ops: ops as never,
+        actor: 'user',
+        note: `生成概念美术：${loaded.name} → 新图`,
+      });
       return c.json({ revision: result.revision, art, url: file.url, map, cost: output.cost });
     });
   });
@@ -396,7 +401,11 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             : basemap.kind === 'real'
               ? { ...basemap, image: art.image }
               : basemap;
-        const result = await applyBatch(client, account, dossier, { ops: [{ op: 'world.set', patch: { basemap: next } }], actor: 'user' });
+        const result = await applyBatch(client, account, dossier, {
+          ops: [{ op: 'world.set', patch: { basemap: next } }],
+          actor: 'user',
+          note: '选用底图：世界地图',
+        });
         return { status: 200 as const, body: { revision: result.revision } };
       }
       const place = world.document.entities.find((item) => item.id === input.target && item.kind === 'place');
@@ -407,6 +416,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       const result = await applyBatch(client, account, dossier, {
         ops: [{ op: 'place.map.set', placeId: input.target, map: { ...map, layers: { ...map.layers, image: art.image } } }],
         actor: 'user',
+        note: `选用底图：${place.name}`,
       });
       return { status: 200 as const, body: { revision: result.revision } };
     }),

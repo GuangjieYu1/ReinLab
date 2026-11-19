@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { AssetImage, PersonAsset, PersonAssetVersion, PersonView } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
+import { recordCreativeAction } from './action-log';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { saveImage } from './image/store';
@@ -315,6 +316,21 @@ export async function runAssetVersion(
       await recordUsage(deps.db, account, dossier, provider, { value: 0, known: true }, '平台未收费：这一格没出图');
     }
   }
+  await deps.db.withAccount(account, async (client) => {
+    const name = (
+      await client.query<{ name: string }>(
+        "select e->>'name' name from creative_world w, jsonb_array_elements(w.document->'entities') e where w.account_id=$1 and w.dossier_id=$2 and e->>'id'=$3",
+        [account, dossier, entityId],
+      )
+    ).rows[0]?.name;
+    if (name) {
+      await client.query(
+        `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
+         select $1,$2,revision,'user','action',$3,$4::jsonb from creative_world where account_id=$1 and dossier_id=$2`,
+        [account, dossier, `出立绘：${name} → v${version.n}`, JSON.stringify({ entityId, versionId, note: `出立绘：${name} → v${version.n}` })],
+      );
+    }
+  }).catch(() => undefined);
 }
 
 /** 只重试取回：unsaved 的格子重新取一次，不重新付费。 */

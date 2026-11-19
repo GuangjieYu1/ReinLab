@@ -258,6 +258,8 @@ export type ApplyRequest = {
   baseRevision?: number;
   ops: import('@reinlab/contracts').CreativeOp[];
   actor: 'user' | 'agent';
+  /** 按钮流程的一行结果（写进 creative_op.summary，会话投递用）。 */
+  note?: string;
 };
 
 /** 一个批次：原子、revision +1、自动检查、推事件。 */
@@ -295,7 +297,15 @@ export async function applyBatch(
     await client.query(
       `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-      [account, dossier, revision, applied.actor, applied.op, applied.summary, JSON.stringify(applied)],
+      [
+        account,
+        dossier,
+        revision,
+        applied.actor,
+        applied.op,
+        request.note ?? applied.summary,
+        JSON.stringify({ ...applied, ...(request.note ? { note: request.note } : {}) }),
+      ],
     );
 
   const legs = await buildLegs(client, { account, dossier, document: outcome.next });

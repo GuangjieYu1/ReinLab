@@ -488,5 +488,14 @@ describe("creative_op 折成会话投递（§41）", () => {
     const notes = creativeOpNotes(rows as never, document);
     expect(notes[0]).toBe("挪了地点：甲、乙");
     expect(notes[1]).toBe("换了底图");
+    const withAdd = creativeOpNotes(
+      [
+        { seq: 4, actor: "user", op: "entity.add", summary: "加了条目", detail: { entity: { id: "p", name: "王权核", kind: "place" } } },
+        { seq: 5, actor: "user", op: "action", summary: "出立绘：王权核 → v2", detail: { note: "出立绘：王权核 → v2" } },
+      ] as never,
+      document,
+    );
+    expect(withAdd[0]).toBe("加了地点：王权核");
+    expect(withAdd[1]).toBe("出立绘：王权核 → v2");
   });
 });

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { SceneCut, Shot, ShotTake } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
+import { recordCreativeAction } from './action-log';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { readImage, saveImage } from './image/store';
@@ -396,6 +397,7 @@ export async function runTake(
     }
     const cost = videoCost(seedance, result.usage, true);
     await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl, cost });
+    await recordCreativeAction(db, account, dossier, `出片：镜 ${shot.n} → 候选 ${take.n}`, { shotId: shot.id, takeId }).catch(() => undefined);
     await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', cost);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
