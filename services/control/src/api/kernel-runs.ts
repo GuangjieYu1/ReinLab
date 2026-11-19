@@ -150,7 +150,7 @@ export function registerKernelRuns(
             detail.versionList.find((entry) => entry.id === detail.current?.versionId) ??
             detail.versionList.at(-1);
           if (!version) continue;
-          const body = version.body ? `\n${version.body.slice(0, 800)}` : version.summary ? `：${version.summary}` : "";
+          const body = version.body ? `：${version.body.replace(/\s+/g, ' ').slice(0, 600)}` : version.summary ? `：${version.summary}` : "";
           lines.push(`- ${detail.name} v${version.n}（${detail.path}）${body}`);
         } catch {
           lines.push(`- ${item.assetId}（读不到）`);
