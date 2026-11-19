@@ -412,7 +412,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const selName = sel ? look.entities.get(sel.id)?.name : undefined;
   const personNames = [...(sel?.kind === 'person' && selName ? [selName] : []), ...persons.map(p => p.name).filter(n => n !== (sel?.kind === 'person' ? selName : undefined))];
   const artTargets = [...(sel?.kind === 'place' && selName ? [selName] : []), '整张世界地图', ...places.map(p => p.name).filter(n => n !== (sel?.kind === 'place' ? selName : undefined))];
-  const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
+  // 出立绘一次画四张（立绘 + 前 / 侧 / 背），清单里的 ¥0.3 是一张的价，按四张报
+  const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, costCny: c.costCny != null ? Math.round(c.costCny * 4 * 10) / 10 : null, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
     : c.id === 'workflow:concept-art' ? { ...c, params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
     : c).filter(c => c.id !== 'workflow:portrait' || personNames.length > 0);
   const yuan = (x: { value: number | null; known: boolean } | null | undefined) => x?.known && x.value != null ? `¥${x.value.toFixed(2)}` : '花费未知';
@@ -428,7 +429,16 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     } else if (id === 'workflow:portrait') {
       const person = persons.find(p => p.name === args.entityId);
       if (!person) throw new Error('没找到这个人物');
-      const r = await adapter.drawAsset(person.id, {}); line = `出立绘：${person.name} → v${r.version.n}`;
+      // 接口收下就返回，图在后台一张张画：等四张都落定再报结果和实际花费
+      const r = await adapter.drawAsset(person.id, {});
+      let v = r.version;
+      for (let i = 0; i < 60 && Object.values(v.views ?? {}).some(x => x && ['generating', 'pending', 'queued', 'running'].includes((x as { state?: string }).state ?? '')); i++) {
+        await new Promise(res => setTimeout(res, 5000));
+        v = (await adapter.asset(person.id)).versions.find(x => x.id === r.version.id) ?? v;
+      }
+      const views = Object.values(v.views ?? {}) as { state?: string }[];
+      const bad = views.filter(x => x.state === 'failed').length, wait = views.filter(x => x.state && x.state !== 'saved' && x.state !== 'failed').length;
+      line = `出立绘：${person.name} → v${v.n}${bad ? `，${bad} 张没画成` : ''}${wait ? `，${wait} 张还在画` : ''}（${yuan((v as { cost?: { value: number | null; known: boolean } }).cost)}）`;
     } else throw new Error('这条命令前端还不会跑');
     await reload(); reloadAssets();
     return line;
