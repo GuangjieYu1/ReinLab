@@ -408,6 +408,32 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   })() : assetErr ? [{ id: 'err', title: '载入失败', body: <div className="dv-xp-list"><small>{assetErr}</small><button className="rh-btn" onClick={reloadAssets}>重试</button></div> }]
     : [{ id: 'loading', title: '素材库', body: <div className="dv-xp-list"><small>载入中…</small></div> }];
 
+  // 41：/ 菜单里的 workflow。候选项把当前选中的人物 / 地点排第一，表单默认就是它
+  const selName = sel ? look.entities.get(sel.id)?.name : undefined;
+  const personNames = [...(sel?.kind === 'person' && selName ? [selName] : []), ...persons.map(p => p.name).filter(n => n !== (sel?.kind === 'person' ? selName : undefined))];
+  const artTargets = [...(sel?.kind === 'place' && selName ? [selName] : []), '整张世界地图', ...places.map(p => p.name).filter(n => n !== (sel?.kind === 'place' ? selName : undefined))];
+  const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
+    : c.id === 'workflow:concept-art' ? { ...c, params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
+    : c).filter(c => c.id !== 'workflow:portrait' || personNames.length > 0);
+  const yuan = (x: { value: number | null; known: boolean } | null | undefined) => x?.known && x.value != null ? `¥${x.value.toFixed(2)}` : '花费未知';
+  const runWorkflow = async (id: string, args: Record<string, string>): Promise<string> => {
+    if (readOnly) throw new Error('正在只读查看，先回到草稿');
+    let line: string;
+    if (id === 'workflow:paint-basemap') {
+      const r = await adapter.paintBasemap(args.note); line = `重画手绘风：底图已换成新图（${yuan(r.cost)}）`;
+    } else if (id === 'workflow:concept-art') {
+      const place = places.find(p => p.name === args.target);
+      const r = await adapter.conceptArt(place ? place.id : 'world', args.description, args.style);
+      line = `生成概念美术：${place ? place.name : '整张世界地图'} → 新图（${yuan(r.cost)}），在地点卡片「地图」里选用`;
+    } else if (id === 'workflow:portrait') {
+      const person = persons.find(p => p.name === args.entityId);
+      if (!person) throw new Error('没找到这个人物');
+      const r = await adapter.drawAsset(person.id, {}); line = `出立绘：${person.name} → v${r.version.n}`;
+    } else throw new Error('这条命令前端还不会跑');
+    await reload(); reloadAssets();
+    return line;
+  };
+
   // ── 右栏 ──
   const formFor = (f: FormKind) => {
     const done = () => { setForm(null); setTab(sel ? 'detail' : 'check'); };
@@ -497,7 +523,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
             : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
               return { face: 'world' as const, ...(r?.label ? { ref: { kind: r.kind, id: sel!.id, label: r.label.slice(0, 40) } } : {}) }; })()} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }}
               assetOptions={assetTree?.assets.filter(a => a.status === 'active').map(a => ({ id: a.id, versionId: a.current?.versionId ?? '', name: a.name, kind: a.kind }))}
-              commandOptions={commands} /></div>
+              commandOptions={cmdOptions} onWorkflow={runWorkflow} /></div>
             : tab === 'form' && form ? formFor(form)
             : sel ? <>{sel.kind === 'place' && look.entities.get(sel.id) && <nav className="cw-ptabs" role="tablist" aria-label="地点卡片">{([['info', '概况'], ['map', '地图']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={placeTab === k} onClick={() => setPlaceTab(k)}>{l}</button>)}</nav>}
               {sel.kind === 'place' && placeTab === 'map' && look.entities.get(sel.id) ? <div className="cw-pane cw-detail"><h3>{look.entities.get(sel.id)!.name}</h3><PlaceMapPanel adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /></div>

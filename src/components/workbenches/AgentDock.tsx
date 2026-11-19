@@ -41,7 +41,7 @@ if (typeof window !== 'undefined') applyWide(window.localStorage?.getItem(WIDE_K
 
 export type AssetPick = { assetId: string; versionId: string; name: string };
 
-export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, commandOptions }: {
+export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, commandOptions, onCommand }: {
   name: string; target: string;
   plan: { stages: string[]; current: number };
   suggestions: Suggestion[];
@@ -59,6 +59,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
   /** 41 第二批：/ 命令候选列表。 */
   commandOptions?: KernelCommand[];
+  /** 选了一条命令：不缺参数、不花钱的直接调；否则先弹小表单，确认后再调。没给就只把命令写进输入框。 */
+  onCommand?: (cmd: KernelCommand, args: Record<string, string>) => void;
 }) {
   const [draft, setDraft] = useState('');
   const [planOpen, setPlanOpen] = useState(false);
@@ -69,6 +71,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   const [attach, setAttach] = useState<AssetPick[]>([]);
   const [atQuery, setAtQuery] = useState<string | null>(null);     // @ 菜单开着时的过滤词
   const [slashQuery, setSlashQuery] = useState<string | null>(null); // / 菜单开着时的过滤词
+  const [cmdForm, setCmdForm] = useState<{ cmd: KernelCommand; values: Record<string, string> } | null>(null);
   const use = (s: Suggestion) => { if (s.fill !== undefined) { setDraft(s.fill); requestAnimationFrame(() => { const el = input.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }); } else s.onClick?.(); };
   useEffect(() => { const el = list.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); }, [events.length, busy]);
   const submit = (event?: FormEvent) => {
@@ -87,7 +90,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
     setDraft(val);
     // Check if the last typed char triggers @ or /
     const at = val.lastIndexOf('@');
-    const sl = val.lastIndexOf('/');
+    // 「/」只在开头或空白后面才算命令，免得「1/2」也弹菜单
+    const sl = /(^|\s)\/[^\s/]*$/.test(val) ? val.lastIndexOf('/') : -1;
     if (at >= 0 && at > sl && !val.slice(at + 1).includes(' ')) {
       setAtQuery(val.slice(at + 1)); setSlashQuery(null);
     } else if (sl >= 0 && sl > at && !val.slice(sl + 1).includes(' ')) {
@@ -103,10 +107,23 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
     input.current?.focus();
   };
   const pickCommand = (cmd: KernelCommand) => {
-    setDraft(d => d.slice(0, d.lastIndexOf('/')) + `/${cmd.id} `);
     setSlashQuery(null);
-    input.current?.focus();
+    if (!onCommand) { setDraft(d => d.slice(0, d.lastIndexOf('/')) + `/${cmd.id} `); input.current?.focus(); return; }
+    setDraft(d => d.slice(0, d.lastIndexOf('/')).trimEnd());
+    const needsForm = (cmd.params.required?.length ?? 0) > 0 || cmd.costCny != null;
+    if (!needsForm) { onCommand(cmd, {}); return; }
+    // 有候选项的参数默认填第一项（宿主把当前选中的对象排在第一位）
+    const values: Record<string, string> = {};
+    for (const [k, p] of Object.entries(cmd.params.properties)) values[k] = p.enum?.[0] ?? '';
+    setCmdForm({ cmd, values });
   };
+  const runForm = () => {
+    if (!cmdForm || !onCommand) return;
+    const args = Object.fromEntries(Object.entries(cmdForm.values).filter(([, v]) => v.trim()));
+    onCommand(cmdForm.cmd, args);
+    setCmdForm(null);
+  };
+  const missing = cmdForm ? (cmdForm.cmd.params.required ?? []).filter(k => !cmdForm.values[k]?.trim()) : [];
   const filteredAssets = assetOptions?.filter(a => !atQuery || a.name.includes(atQuery)) ?? [];
   const filteredCmds = commandOptions?.filter(c => !slashQuery || c.label.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!))) ?? [];
   return (
@@ -151,6 +168,19 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         {attach.map(a => <span key={a.assetId} className="ad-attach-chip" title={a.name}><b>{a.name}</b>
           <button type="button" aria-label={`去掉 ${a.name}`} onClick={() => setAttach(prev => prev.filter(x => x.assetId !== a.assetId))}>×</button></span>)}
       </div>}
+      {cmdForm && <form className="ad-cmd" onSubmit={e => { e.preventDefault(); if (!missing.length) runForm(); }}>
+        <header><b>{cmdForm.cmd.label}</b><small>{cmdForm.cmd.hint}</small></header>
+        {Object.entries(cmdForm.cmd.params.properties).map(([k, p]) => {
+          const req = cmdForm.cmd.params.required?.includes(k);
+          const set = (v: string) => setCmdForm(f => f && { ...f, values: { ...f.values, [k]: v } });
+          return <label key={k}><span>{p.title ?? p.description ?? k}{req ? ' *' : ''}</span>
+            {p.enum ? <select value={cmdForm.values[k]} onChange={e => set(e.target.value)}>{p.enum.map(o => <option key={o} value={o}>{o}</option>)}</select>
+              : <input type={p.type === 'number' || p.type === 'integer' ? 'number' : 'text'} value={cmdForm.values[k]} onChange={e => set(e.target.value)} placeholder={p.type === 'array' ? '多项用逗号隔开' : req ? '必填' : '可不填'} />}
+          </label>;
+        })}
+        <div><button type="button" className="rh-btn" onClick={() => setCmdForm(null)}>取消</button>
+          <button type="submit" className="rh-btn is-solid" disabled={missing.length > 0}>运行{cmdForm.cmd.costCny != null ? ` · 约¥${cmdForm.cmd.costCny}` : ''}</button></div>
+      </form>}
       <form className="ad-input" onSubmit={submit}>
         <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={handleKey} />

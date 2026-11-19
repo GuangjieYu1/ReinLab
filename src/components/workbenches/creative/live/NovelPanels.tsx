@@ -112,13 +112,14 @@ export function contextPart(text: string): { field: 'items' | 'board' | 'viewing
 
 type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director';
 const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演' };
-export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, commandOptions }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
   /** 41：作者此刻正在看的对象，随每一句一起送给助手。 */ viewing?: CreativeViewing | null; adapter: CreativeAdapter; workId?: string; sceneId?: string; onUpdate: () => void;
   /** §14.9：拆解逐镜的 focus（按到达顺序）。每写完一镜，对话里就多一行，不用等整轮回复。 */ focusLog?: BoardFocus[];
   /** §14.10：后台拆解拆好 / 失败（creative.ref）。 */ refLog?: RefEvent[];
   /** 1D：顾问交了提议，回复下挂「在看板上看」，点了在世界观面画虚影。 */ onBoard?: (proposalId: string) => void;
   /** 41 第二批：@ 下拉候选列表（来自 asset-tree）。 */ assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
-  /** 41 第二批：/ 命令清单。 */ commandOptions?: KernelCommand[] }) {
+  /** 41 第二批：/ 命令清单。 */ commandOptions?: KernelCommand[];
+  /** 41：workflow 类命令由宿主直接调对应接口，返回一行结果。 */ onWorkflow?: (id: string, args: Record<string, string>) => Promise<string> }) {
   const [mode, setMode] = useState<AssistantMode>(initialMode);
   // 「助手会看到」：换了对象就重新默认带上；作者可以对这一句关掉
   const viewKey = viewing ? `${viewing.face}:${viewing.ref?.kind ?? ''}:${viewing.ref?.id ?? ''}` : '';
@@ -233,10 +234,24 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
     }
     catch (e) { running.current = false; setBusy(false); setError((e as Error).message); }
   };
+  // / 命令：workflow 前端直接调接口，结果记成一行工具事件；tool 只有模型能调，交给助手按参数去调
+  const runCommand = async (cmd: KernelCommand, args: Record<string, string>) => {
+    if (cmd.kind === 'workflow' && onWorkflow) {
+      const id = `cmd:${cmd.id}:${Date.now()}`, t0 = performance.now();
+      const argText = Object.values(args).join(' · ');
+      setEvents(xs => [...xs, { id, kind: 'tool', action: cmd.id, label: argText ? `${cmd.label} · ${argText}` : cmd.label, state: 'running' }]);
+      const done = (state: 'done' | 'failed', detail: string) => setEvents(xs => xs.map(x => x.id === id ? { ...x, state, detail, ms: performance.now() - t0 } as DockEvent : x));
+      try { done('done', await onWorkflow(cmd.id, args)); } catch (e) { done('failed', `没成：${(e as Error).message}`); }
+      return;
+    }
+    const name = cmd.id.replace(/^[a-z]+:/, '');
+    const argText = Object.entries(args).map(([k, v]) => `${k}=${v}`).join('，');
+    await send(`请调用「${cmd.label}」（${name}）${argText ? `，参数：${argText}` : ''}。`);
+  };
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} commandOptions={commandOptions} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
       {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
       <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;
