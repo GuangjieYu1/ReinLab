@@ -193,15 +193,21 @@ export async function assetIndexText(
       [input.dossier, input.focusId ?? null],
     )
   ).rows;
+  const LIMIT = 2000;
   const lines = ['素材索引：'];
   let total = lines[0]!.length;
+  let truncated = false;
   for (const row of rows) {
     const line = `${row.folder}/${row.name}（${row.kind}，${row.used === '0' ? '未用' : `被引用${row.used}处`}，${row.summary ? row.summary.slice(0, 36) : '未生成摘要'}）`;
-    if (total + line.length + 1 > 2000) break;
+    if (total + line.length + 1 > LIMIT - 40) {
+      truncated = true;
+      break;
+    }
     lines.push(line);
     total += line.length + 1;
   }
-  if (rows.length > lines.length - 1) lines.push(`…还有 ${rows.length - (lines.length - 1)} 份，按文件夹查看`);
+  if (truncated) lines.push(`…还有 ${rows.length - (lines.length - 1)} 份，按文件夹查看`);
+  while (lines.join('\n').length > LIMIT && lines.length > 1) lines.pop();
   return lines.join('\n');
 }
 
