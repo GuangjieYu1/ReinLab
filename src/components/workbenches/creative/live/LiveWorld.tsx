@@ -392,9 +392,9 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   // 41 第二批：素材视图（左栏 assets 标签）
   const assetSections: ExplorerSection[] = assetTree ? (() => {
     const KIND_ZH_ASSET: Record<string, string> = { text: '文本', image: '图片', model: '模型', video: '视频', geo: '地理', audio: '音频' };
-    const folderSections: ExplorerSection[] = assetTree.folders.map(f => ({
+    const folderSections: ExplorerSection[] = assetTree.folders.filter(f => f.count > 0 || f.depth === 1).map(f => ({
       id: f.id,
-      title: f.label,
+      title: f.path,
       count: f.count,
       folded: f.count === 0,
       body: <div className="dv-xp-list">{assetTree.assets.filter(a => a.folderId === f.id && a.status === 'active').map(a => (
