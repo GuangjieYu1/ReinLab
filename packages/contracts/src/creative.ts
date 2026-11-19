@@ -82,18 +82,6 @@ export type CreativeBasemap =
       credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
     };
 
-/** 41：随消息带上「作者正在看什么」，助手据此对齐上下文。 */
-export type ViewingContext = {
-  face: 'world' | 'novel' | 'video';
-  ref?: {
-    kind: 'place' | 'person' | 'event' | 'scene' | 'shot' | 'asset';
-    id: string;
-    label: string;
-    version?: number;
-  };
-  mapView?: [number, number, number, number];
-};
-
 /** 一张概念美术：描述、风格、图片资产。 */
 export type ConceptArt = {
   id: string;

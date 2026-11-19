@@ -17,7 +17,7 @@ const Viewing = z
     face: z.enum(["world", "novel", "video"]),
     ref: z
       .object({
-        kind: z.enum(["place", "person", "event", "scene", "shot", "asset"]),
+        kind: z.enum(["place", "person", "event", "rule", "scene", "shot", "asset"]),
         id: z.string().min(1).max(120),
         label: z.string().min(1).max(120),
         version: z.number().int().positive().optional(),
@@ -116,7 +116,7 @@ export function registerKernelRuns(
     if (!viewing.ref)
       return `作者正在看：${face}${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
     const kind =
-      viewing.ref.kind === "place" ? "地点" : viewing.ref.kind === "person" ? "人物" : viewing.ref.kind === "event" ? "事件" : viewing.ref.kind === "scene" ? "场景" : viewing.ref.kind === "shot" ? "镜头" : "素材";
+      viewing.ref.kind === "place" ? "地点" : viewing.ref.kind === "person" ? "人物" : viewing.ref.kind === "event" ? "事件" : viewing.ref.kind === "rule" ? "规则" : viewing.ref.kind === "scene" ? "场景" : viewing.ref.kind === "shot" ? "镜头" : "素材";
     const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
     return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
   };
