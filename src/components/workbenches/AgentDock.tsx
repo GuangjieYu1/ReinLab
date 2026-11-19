@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Mobius } from '../rhine/RhineMark';
 import { SignalDot } from '../rhine/primitives';
 import { RichBlocks } from './richText';
+import type { KernelCommand } from '../../../packages/contracts/src/asset';
 import './agent-dock.css';
 
 // Agent 坞 · 所有工作台共用（设计语言 §7）。
@@ -17,7 +18,12 @@ export type DockEvent =
   | { id: string; kind: 'approval'; action: string; title: string; effects: string[]; risk: Risk; state: 'pending' | 'approved' | 'rejected' | 'expired'; onApprove: () => void; onReject: () => void }
   | { id: string; kind: 'card'; body: ReactNode }
   /** 操作提示：用户在页面上做了什么（改名、删除、移除材料……）。一行灰字，不是聊天，不算「你说」。 */
-  | { id: string; kind: 'note'; text: string; at: string };
+  | { id: string; kind: 'note'; text: string; at: string }
+  /** 随这一句一起送给助手的看板变动（「档案变动：…」）和「正在看」：一块小清单，不是聊天。 */
+  | { id: string; kind: 'context'; viewing?: string; board?: string; items: string[] };
+
+/** 输入框上方的「助手会看到」：正在看的对象，可以对这一句关掉。 */
+export type DockContext = { label: string; kind: string; muted: boolean; onToggle: () => void };
 
 /** 新事件（id 可省略，由宿主生成）。对联合类型逐个去掉 id。 */
 export type DockDraft = DockEvent extends infer E ? E extends DockEvent ? Omit<E, 'id'> & { id?: string } : never : never;
@@ -32,7 +38,9 @@ const WIDE_KEY = 'reinlab.ad-wide';
 const applyWide = (on: boolean) => { if (on) document.documentElement.setAttribute('data-ad-wide', ''); else document.documentElement.removeAttribute('data-ad-wide'); };
 if (typeof window !== 'undefined') applyWide(window.localStorage?.getItem(WIDE_KEY) === '1');
 
-export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions }: {
+export type AssetPick = { assetId: string; versionId: string; name: string };
+
+export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, commandOptions }: {
   name: string; target: string;
   plan: { stages: string[]; current: number };
   suggestions: Suggestion[];
@@ -40,10 +48,16 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   busy: boolean;
   /** 循环正在运行时显示莫比乌斯（设计语言 §6.2）。 */
   loop?: { stages: string[]; current: number } | null;
-  onSend: (text: string) => void;
+  onSend: (text: string, attach?: AssetPick[]) => void;
   placeholder?: string; footnote?: React.ReactNode;
   /** 头部右侧的小控件（切换角色、新会话……），和名字同一行。 */
   actions?: ReactNode;
+  /** 41：发这句话时一起带给助手的上下文（正在看什么）。 */
+  context?: DockContext | null;
+  /** 41 第二批：@ 下拉候选列表。 */
+  assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
+  /** 41 第二批：/ 命令候选列表。 */
+  commandOptions?: KernelCommand[];
 }) {
   const [draft, setDraft] = useState('');
   const [planOpen, setPlanOpen] = useState(false);
@@ -51,9 +65,49 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   const toggleWide = () => setWide(v => { const n = !v; applyWide(n); try { window.localStorage.setItem(WIDE_KEY, n ? '1' : '0'); } catch { /* 隐私模式不存 */ } window.dispatchEvent(new window.Event('resize')); return n; });
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const [attach, setAttach] = useState<AssetPick[]>([]);
+  const [atQuery, setAtQuery] = useState<string | null>(null);     // @ 菜单开着时的过滤词
+  const [slashQuery, setSlashQuery] = useState<string | null>(null); // / 菜单开着时的过滤词
   const use = (s: Suggestion) => { if (s.fill !== undefined) { setDraft(s.fill); requestAnimationFrame(() => { const el = input.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }); } else s.onClick?.(); };
   useEffect(() => { const el = list.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); }, [events.length, busy]);
-  const submit = (event?: FormEvent) => { event?.preventDefault(); const text = draft.trim(); if (!text) return; onSend(text); setDraft(''); };
+  const submit = (event?: FormEvent) => {
+    event?.preventDefault();
+    const text = draft.trim();
+    if (!text) return;
+    onSend(text, attach.length ? attach : undefined);
+    setDraft('');
+    setAttach([]);
+  };
+  const handleKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape') { setAtQuery(null); setSlashQuery(null); return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); return; }
+  };
+  const handleChange = (val: string) => {
+    setDraft(val);
+    // Check if the last typed char triggers @ or /
+    const at = val.lastIndexOf('@');
+    const sl = val.lastIndexOf('/');
+    if (at >= 0 && at > sl && !val.slice(at + 1).includes(' ')) {
+      setAtQuery(val.slice(at + 1)); setSlashQuery(null);
+    } else if (sl >= 0 && sl > at && !val.slice(sl + 1).includes(' ')) {
+      setSlashQuery(val.slice(sl + 1)); setAtQuery(null);
+    } else {
+      setAtQuery(null); setSlashQuery(null);
+    }
+  };
+  const pickAsset = (a: { id: string; versionId: string; name: string }) => {
+    setAttach(prev => prev.some(x => x.assetId === a.id) ? prev : [...prev, { assetId: a.id, versionId: a.versionId, name: a.name }]);
+    setDraft(d => d.slice(0, d.lastIndexOf('@')));
+    setAtQuery(null);
+    input.current?.focus();
+  };
+  const pickCommand = (cmd: KernelCommand) => {
+    setDraft(d => d.slice(0, d.lastIndexOf('/')) + `/${cmd.id} `);
+    setSlashQuery(null);
+    input.current?.focus();
+  };
+  const filteredAssets = assetOptions?.filter(a => !atQuery || a.name.includes(atQuery)) ?? [];
+  const filteredCmds = commandOptions?.filter(c => !slashQuery || c.label.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!))) ?? [];
   return (
     <aside className="ad rh-panel" data-wb-panel aria-label={`${name} · Agent 坞`}>
       {/* 一行头部：身份块 + 名字 · 计划进度（点开看阶段）+ 宿主控件 + 状态 + 放大 */}
@@ -83,9 +137,28 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         {suggestions.map(s => <button key={s.id} className="rh-btn is-ghost" onClick={() => use(s)} title={s.hint} disabled={busy && s.fill === undefined}>{s.label}</button>)}
       </div>}
 
+      {context && <div className="ad-ctx" data-muted={context.muted || undefined}>
+        <span className="ad-ctx-k">助手会看到</span>
+        <button type="button" className="ad-ctx-chip" onClick={context.onToggle} aria-pressed={!context.muted}
+          title={context.muted ? '点一下：这句话带上它' : '点一下：这句话不带它'}>
+          <i aria-hidden="true" /><em>{context.kind}</em><b>{context.label}</b><span aria-hidden="true">{context.muted ? '＋' : '×'}</span>
+        </button>
+        <small>{context.muted ? '这句不带' : '你说「这里」「这个」时指它'}</small>
+      </div>}
+      {attach.length > 0 && <div className="ad-attach">
+        <span className="ad-ctx-k">@ 素材</span>
+        {attach.map(a => <span key={a.assetId} className="ad-attach-chip" title={a.name}><b>{a.name}</b>
+          <button type="button" aria-label={`去掉 ${a.name}`} onClick={() => setAttach(prev => prev.filter(x => x.assetId !== a.assetId))}>×</button></span>)}
+      </div>}
       <form className="ad-input" onSubmit={submit}>
-        <textarea ref={input} value={draft} onChange={e => setDraft(e.target.value)} placeholder={placeholder} rows={2}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
+        <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
+          onKeyDown={handleKey} />
+        {atQuery !== null && filteredAssets.length > 0 && <div className="ad-pop" role="listbox" aria-label="点名素材">
+          {filteredAssets.slice(0, 8).map(a => <button key={a.id} type="button" role="option" aria-selected={false} onClick={() => pickAsset(a)}><b>{a.name}</b><small>{a.kind}</small></button>)}
+        </div>}
+        {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop" role="listbox" aria-label="命令菜单">
+          {filteredCmds.slice(0, 10).map(c => <button key={c.id} type="button" role="option" aria-selected={false} onClick={() => pickCommand(c)}><b>{c.label}</b><small>{c.hint}{c.costCny != null ? ` · 约¥${c.costCny}` : ''}</small></button>)}
+        </div>}
         <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim()}>发送</button></div>
       </form>
     </aside>
@@ -116,6 +189,12 @@ function Event({ e }: { e: DockEvent }) {
         : <span className="ad-approval-done">{e.state === 'approved' ? '■ 已批准' : e.state === 'expired' ? '已过期' : '已驳回'}</span>}
     </div>
   );
+  if (e.kind === 'context') return <div className="ad-ctxlog rh-enter" role="note">
+    <span className="ad-ctxlog-k">一并告诉了助手</span>
+    {e.viewing && <p><em>正在看</em>{e.viewing}</p>}
+    {e.items.length > 0 && <ul>{e.items.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+    {e.board && <small className="ad-ctxlog-board">{e.board}</small>}
+  </div>;
   if (e.kind === 'note') return <div className="ad-note rh-enter" role="note"><span>·</span>{e.text}<time className="rh-micro">{e.at}</time></div>;
   return <div className="ad-card rh-enter">{e.body}</div>;
 }

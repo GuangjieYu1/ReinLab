@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BoardFocus, CheckRun, CreativeConflict, CreativeOp, CreativeRouteLeg, Entity, Fix, LngLat, Proposal, ProposalPreview, Track, Work, WorldEvent, WorldSnapshot,
 } from '../../../../../packages/contracts/src/creative';
+import type { AssetSummary, AssetTree, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import BenchFrame from '../../BenchFrame';
 import Explorer, { Tree, type ExplorerSection, type ExplorerView } from '../../engineering/Explorer';
 import type { BenchProps } from '../../WorkbenchStudio';
@@ -54,6 +55,17 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const bbox = useRef<[number, number, number, number] | null>(null);
   const [xpOpen, setXpOpen] = useState(true), [xpView, setXpView] = useState<ExplorerView>('files');
   const [netMsg, setNetMsg] = useState<string | null>(null);
+  // 41 第二批：素材树 + 命令清单
+  const [assetTree, setAssetTree] = useState<AssetTree | null>(null);
+  const [assetErr, setAssetErr] = useState<string | null>(null);
+  const [selAsset, setSelAsset] = useState<AssetSummary | null>(null);
+  void selAsset; // used by asset panel (pending)
+  const [commands, setCommands] = useState<KernelCommand[]>([]);
+  const reloadAssets = useCallback(() => {
+    adapter.assetTree().then(t => { setAssetTree(t); setAssetErr(null); }, e => setAssetErr((e as Error).message));
+  }, [adapter]);
+  useEffect(() => { reloadAssets(); }, [reloadAssets]);
+  useEffect(() => { adapter.commands('advisor').then(r => setCommands(r.commands)).catch(() => {}); }, [adapter]);
   const snapRef = useRef(snap); snapRef.current = snap;
   useEffect(() => { void adapter.proposals({ kind: 'route', status: 'rejected', limit: '20' }).then(r => setVoided(r.proposals.filter(p => p.resolution?.by === 'agent'))).catch(() => {}); }, [adapter, snap?.world.revision]);
   const readOnly = viewing != null || asWork != null;
@@ -377,6 +389,25 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       onView={n => { setAsWork(null); setViewing(n); setSel(null); }} onSave={summary => act(async () => { const v = await adapter.saveVersion(summary); setNotice(`已保存为 v${v.n}（${v.changes} 条改动）。`); await reload(); })} /> },
   ] : [];
 
+  // 41 第二批：素材视图（左栏 assets 标签）
+  const assetSections: ExplorerSection[] = assetTree ? (() => {
+    const KIND_ZH_ASSET: Record<string, string> = { text: '文本', image: '图片', model: '模型', video: '视频', geo: '地理', audio: '音频' };
+    const folderSections: ExplorerSection[] = assetTree.folders.map(f => ({
+      id: f.id,
+      title: f.label,
+      count: f.count,
+      folded: f.count === 0,
+      body: <div className="dv-xp-list">{assetTree.assets.filter(a => a.folderId === f.id && a.status === 'active').map(a => (
+        <button key={a.id} onClick={() => setSelAsset(a)}>
+          <b>{a.name}</b>
+          <small>{KIND_ZH_ASSET[a.kind] ?? a.kind} · v{a.current?.n ?? '—'}{a.usedBy > 0 ? ` · 使用 ${a.usedBy}` : ''}</small>
+        </button>
+      ))}</div>,
+    }));
+    return folderSections;
+  })() : assetErr ? [{ id: 'err', title: '载入失败', body: <div className="dv-xp-list"><small>{assetErr}</small><button className="rh-btn" onClick={reloadAssets}>重试</button></div> }]
+    : [{ id: 'loading', title: '素材库', body: <div className="dv-xp-list"><small>载入中…</small></div> }];
+
   // ── 右栏 ──
   const formFor = (f: FormKind) => {
     const done = () => { setForm(null); setTab(sel ? 'detail' : 'check'); };
@@ -402,7 +433,11 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       <span data-alert={hard > 0 || undefined}>确定冲突 {hard}</span><span>疑似 {sus}</span><span>待确认 {pending}</span>
       <span>花费 {cost ? (cost.known && cost.value != null ? `¥${cost.value.toFixed(2)}` : '未知') : '—'}</span><span>真实数据</span></>}>
     <div className="cr rh cw">
-      <Explorer key={snap ? 'ready' : 'loading'} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/" sections={sections} badges={{ files: hard || undefined }} />
+      <Explorer key={snap ? 'ready' : 'loading'} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
+        sections={xpView === 'assets' ? assetSections : sections}
+        views={[{ id: 'files', label: '资源管理器', icon: <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z" /><path d="M14 3v5h5" /></svg> },
+          { id: 'assets', label: '素材', icon: <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg> }]}
+        badges={{ files: hard || undefined, assets: assetTree?.assets.filter(a => a.status === 'active').length || undefined }} />
       <section className="cr-center cw-center" data-wb-panel>
         <header className="dv-bar cr-bar">
           <div className="dv-bar-id"><b>WORLD</b><small>世界观<br />CANON</small></div>
@@ -459,7 +494,10 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
             : tab === 'impact' ? <ImpactPanel adapter={adapter} snap={snap} works={works} onOpenScene={ref => { setNovelTarget(ref); setFace('novel'); }}
                 onWorksChanged={() => void adapter.works().then(setWorks)}
                 onEditItem={c => { setAsWork(null); setViewing(null); const ent = snap.entities.find(e => e.id === c.itemId); const s: Sel | null = c.kind === 'event' ? { kind: 'event', id: c.itemId } : ent ? { kind: ent.kind === 'place' ? 'place' : 'person', id: c.itemId } : c.kind === 'rule' ? { kind: 'rule', id: c.itemId } : c.kind === 'mode' ? { kind: 'mode', id: c.itemId } : c.kind === 'edit' ? { kind: 'edit', id: c.itemId } : null; if (s) { setSel(s); editSel(s); setNotice('改完存成新版本，影响清单会按新版本重算。'); } }} />
-            : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }} /></div>
+            : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
+              return { face: 'world' as const, ...(r?.label ? { ref: { kind: r.kind, id: sel!.id, label: r.label.slice(0, 40) } } : {}) }; })()} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }}
+              assetOptions={assetTree?.assets.filter(a => a.status === 'active').map(a => ({ id: a.id, versionId: a.current?.versionId ?? '', name: a.name, kind: a.kind }))}
+              commandOptions={commands} /></div>
             : tab === 'form' && form ? formFor(form)
             : sel ? <>{sel.kind === 'place' && look.entities.get(sel.id) && <nav className="cw-ptabs" role="tablist" aria-label="地点卡片">{([['info', '概况'], ['map', '地图']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={placeTab === k} onClick={() => setPlaceTab(k)}>{l}</button>)}</nav>}
               {sel.kind === 'place' && placeTab === 'map' && look.entities.get(sel.id) ? <div className="cw-pane cw-detail"><h3>{look.entities.get(sel.id)!.name}</h3><PlaceMapPanel adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /></div>
