@@ -7,7 +7,7 @@ import pg from 'pg';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { planLegacyAssets } from '../src/creative/asset-backfill';
+import { applyLegacyAssets, mirrorAssets, planLegacyAssets } from '../src/creative/asset-backfill';
 
 const args = process.argv.slice(2);
 const dossier = args[args.indexOf('--dossier') + 1];
@@ -16,8 +16,9 @@ if (!dossier) {
   console.error('用法：--dossier <id> --dry-run');
   process.exit(1);
 }
-if (!dryRun) {
-  console.error('写库回填等 2b 开工；现在只支持 --dry-run。');
+const apply = args.includes('--apply');
+if (!dryRun && !apply) {
+  console.error('用法：--dossier <id> --dry-run 或 --apply');
   process.exit(1);
 }
 
@@ -31,6 +32,26 @@ if (!account) {
   process.exit(1);
 }
 const result = await planLegacyAssets(client, { account, dossier });
+if (apply) {
+  const title = (await client.query<{ title: string }>("select document->>'title' title from creative_world where dossier_id=$1", [dossier])).rows[0]?.title ?? dossier;
+  await client.query('begin');
+  try {
+    const applied = await applyLegacyAssets(client, { account, dossier, title }, result.planned);
+    await client.query('commit');
+    const mirrored = await mirrorAssets(client, { account, dossier, title }, result.planned);
+    console.log('写库完成', JSON.stringify(applied));
+    console.log('镜像', JSON.stringify(mirrored));
+  } catch (error) {
+    await client.query('rollback');
+    console.error('回填失败：', (error as Error).message);
+    process.exit(1);
+  }
+  const counts = await client.query(
+    "select (select count(*) from asset where dossier_id=$1) assets, (select count(*) from asset_version v join asset a on a.id=v.asset_id where a.dossier_id=$1) versions, (select count(*) from asset_folder where dossier_id=$1) folders, (select count(*) from asset_ref r join asset a on a.id=r.asset_id where a.dossier_id=$1) refs",
+    [dossier],
+  );
+  console.log('新表条数', JSON.stringify(counts.rows[0]));
+}
 
 const byKind: Record<string, number> = {};
 for (const item of result.planned) byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
@@ -51,8 +72,9 @@ for (const [label, prefix] of categories) {
   console.log(`\n## ${label}（${items.length} 条样例）`);
   for (const item of items) {
     console.log(`${item.legacyRef}  →  ${item.assetId}  ｜${item.name} ｜${item.folder}`);
-    if (item.previewUrl) allSamples.push(item);
   }
+  const linkSample = items.find((item) => item.previewUrl);
+  if (linkSample) allSamples.push(linkSample);
 }
 
 // 旧预览链接实测（用 B 账号登录态）

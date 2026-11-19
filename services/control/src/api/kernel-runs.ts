@@ -9,6 +9,8 @@ import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
+import { creativeToolManifest } from "../creative/assistant-session";
+import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
 import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
 import { runTurn } from "../creative/assistant-session";
 
@@ -32,6 +34,7 @@ const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
     viewing: Viewing.optional(),
+    attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
     /** 1D：作者在看板虚影上点「改一下」时带上是哪条提议。 */
     about: z.object({ proposalId: z.string().uuid() }).strict().optional(),
   })
@@ -58,6 +61,8 @@ const Create = z
     model: z.string().min(1).max(120).optional(),
     /** 41：作者此刻正在看什么。 */
     viewing: Viewing.optional(),
+    /** 41：@ 点名的素材（最多 8 个）。 */
+    attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
   })
   .strict();
 
@@ -121,6 +126,41 @@ export function registerKernelRuns(
     return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
   };
 
+  const assetContext = async (
+    client: pg.PoolClient,
+    account: string,
+    dossierId: string,
+    viewing?: z.infer<typeof Viewing>,
+    attach?: { assetId: string; versionId: string }[],
+  ): Promise<string[]> => {
+    const parts: string[] = [];
+    try {
+      const focus = viewing?.ref?.kind === "asset" ? viewing.ref.id : null;
+      parts.push(await assetIndexText(client, { dossier: dossierId, focusId: focus }));
+    } catch {
+      // 素材索引失败不影响这一轮
+    }
+    if (attach?.length) {
+      const lines: string[] = ["作者点名素材："];
+      for (const item of attach.slice(0, 8)) {
+        try {
+          const detail = await getAssetDetail(client, { account, dossier: dossierId, assetId: item.assetId });
+          const version =
+            detail.versionList.find((entry) => entry.id === item.versionId) ??
+            detail.versionList.find((entry) => entry.id === detail.current?.versionId) ??
+            detail.versionList.at(-1);
+          if (!version) continue;
+          const body = version.body ? `\n${version.body.slice(0, 800)}` : version.summary ? `：${version.summary}` : "";
+          lines.push(`- ${detail.name} v${version.n}（${detail.path}）${body}`);
+        } catch {
+          lines.push(`- ${item.assetId}（读不到）`);
+        }
+      }
+      if (lines.length > 1) parts.push(lines.join("\n"));
+    }
+    return parts;
+  };
+
   /** 每轮动态的看板现状，随消息送进模型；页面把它拆成单独的 system/message。 */
   const boardContext = async (client: pg.PoolClient, account: string, dossierId: string) => {
     const worldRow = (
@@ -158,6 +198,30 @@ export function registerKernelRuns(
         })),
       })),
     });
+  });
+
+  app.get("/v1/kernel/commands", (c) => {
+    const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
+    const tools = creativeToolManifest(role).map((tool) => {
+      const properties: Record<string, { type: string; title?: string; enum?: string[]; description?: string }> = {};
+      for (const [key, value] of Object.entries(tool.parameters))
+        properties[key] = { type: value.type, ...(value.description ? { description: value.description } : {}) };
+      return {
+        id: `tool:${tool.name}`,
+        kind: "tool" as const,
+        label: tool.label,
+        hint: tool.description.slice(0, 80),
+        keys: [],
+        params: { type: "object" as const, properties, required: Object.entries(tool.parameters).filter(([, value]) => value.required).map(([key]) => key) },
+        costCny: null,
+      };
+    });
+    const workflows = [
+      { id: "workflow:concept-art", label: "生成概念美术", hint: "按描述给当前地图出一张概念图", params: { type: "object", properties: { description: { type: "string", title: "描述" }, style: { type: "string", title: "风格" } }, required: ["description"] }, costCny: 0.3 },
+      { id: "workflow:paint-basemap", label: "重画手绘风", hint: "把当前架空底图重绘成手绘风", params: { type: "object", properties: { note: { type: "string", title: "备注" } } }, costCny: 0.3 },
+      { id: "workflow:portrait", label: "出立绘", hint: "给人物出一版立绘和三视图", params: { type: "object", properties: { entityId: { type: "string", title: "人物" } }, required: ["entityId"] }, costCny: 0.3 },
+    ].map((item) => ({ ...item, kind: "workflow" as const, keys: [] }));
+    return c.json({ commands: [...tools, ...workflows] });
   });
 
   app.get("/v1/kernel/model-prefs", (c) =>
@@ -264,6 +328,7 @@ export function registerKernelRuns(
         const runId = randomUUID();
         const board = await boardContext(client, account, input.dossierId);
         const viewing = viewingLine(input.viewing);
+        const assetParts = await assetContext(client, account, input.dossierId, input.viewing, input.attach);
         await client.query(
           `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
            values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
@@ -273,7 +338,7 @@ export function registerKernelRuns(
             input.dossierId,
             randomUUID(),
             JSON.stringify({
-              query: `${board}${viewing ? `\n\n${viewing}` : ""}\n\n${input.query}`,
+              query: [board, ...assetParts, viewing, input.query].filter(Boolean).join("\n\n"),
               role,
               ...(input.workId ? { workId: input.workId } : {}),
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
@@ -694,8 +759,11 @@ export function registerKernelRuns(
         boardContext(client, account, dossierId.dossier_id),
       );
       const viewing = viewingLine(parsed.data.viewing);
+      const assetParts = await dependencies.db.withAccount(account, (client) =>
+        assetContext(client, account, dossierId.dossier_id, parsed.data.viewing, parsed.data.attach),
+      );
       await dependencies.kernel.submit(account, id, {
-        prompt: `${prompt}${viewing ? `\n\n${viewing}` : ""}\n\n${parsed.data.query}`,
+        prompt: [prompt, ...assetParts, viewing, parsed.data.query].filter(Boolean).join("\n\n"),
         mode: "creative" as never,
       });
       return c.json({ id, state: "running" }, 202);

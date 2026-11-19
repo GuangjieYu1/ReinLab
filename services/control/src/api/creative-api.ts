@@ -40,6 +40,7 @@ import { paintBasemap } from '../creative/basemap-paint';
 import { appendConceptArt, conceptPrompt, deriveLocalMap, localMapOf } from '../creative/map-art';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
 import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
+import { assetDossier, createAssetFolder, getAssetDetail, listAssetTree, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
@@ -807,6 +808,87 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       return { previewId, url: file.url, posterUrl: posterFile?.url ?? null };
     });
     return c.json(result, 201);
+  });
+
+  // ── 41 第二批：素材目录树 / 详情 / 版本 / 文件夹 ──
+  app.get('/v1/creative/worlds/:dossierId/asset-tree', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const status = c.req.query('status') === 'deleted' ? 'deleted' : 'active';
+      const tree = await listAssetTree(client, { account: c.get('accountId'), dossier: c.req.param('dossierId'), status });
+      return c.json(tree as unknown as Record<string, unknown>);
+    }),
+  );
+
+  app.get('/v1/creative/assets/:assetId', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      const detail = await getAssetDetail(client, { account: c.get('accountId'), dossier, assetId: c.req.param('assetId') });
+      return c.json(detail as unknown as Record<string, unknown>);
+    }),
+  );
+
+  app.put('/v1/creative/assets/:assetId/current', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { versionId?: unknown };
+    if (typeof body.versionId !== 'string') throw new ApiFailure('INVALID_INPUT', 400, '要指定版本。');
+    await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      await setCurrentVersion(client, { dossier, assetId: c.req.param('assetId'), versionId: body.versionId as string });
+    });
+    return c.json({ ok: true });
+  });
+
+  app.patch('/v1/creative/assets/:assetId', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: unknown; folderId?: unknown };
+    await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      try {
+        await renameAsset(client, {
+          dossier,
+          assetId: c.req.param('assetId'),
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.folderId === 'string' ? { folderId: body.folderId } : {}),
+        });
+      } catch (error) {
+        throw new ApiFailure((error as { code?: string }).code ?? 'INVALID_INPUT', ((error as { status?: number }).status ?? 400) as never, (error as Error).message);
+      }
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete('/v1/creative/assets/:assetId', async (c) => {
+    const force = c.req.query('force') === '1';
+    const result = await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      const blocked = await softDeleteAsset(client, c.req.param('assetId'), force);
+      return { dossier, blocked };
+    });
+    if (result.blocked) return c.json({ code: 'ASSET_IN_USE', message: '这份素材还在用，先解除引用或带 force=1。', details: { refs: result.blocked.refs } }, 409);
+    return c.body(null, 204);
+  });
+
+  app.post('/v1/creative/assets/:assetId/restore', async (c) => {
+    await database.withAccount(c.get('accountId'), async (client) => {
+      await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      await restoreAsset(client, c.req.param('assetId'));
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/folders', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { parentId?: unknown; label?: unknown };
+    if (typeof body.label !== 'string') throw new ApiFailure('INVALID_INPUT', 400, '文件夹要有名字。');
+    const folder = await database.withAccount(c.get('accountId'), async (client) => {
+      try {
+        return await createAssetFolder(client, {
+          dossier: c.req.param('dossierId'),
+          parentId: typeof body.parentId === 'string' ? body.parentId : null,
+          label: body.label as string,
+        });
+      } catch (error) {
+        throw new ApiFailure((error as { code?: string }).code ?? 'INVALID_INPUT', ((error as { status?: number }).status ?? 400) as never, (error as Error).message);
+      }
+    });
+    return c.json(folder as unknown as Record<string, unknown>, 201);
   });
 
   // ── 素材库（用户 2026-11-14）：集中列出历史素材、删除前查引用、删除记操作 ──

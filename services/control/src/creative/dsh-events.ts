@@ -31,7 +31,7 @@ export function normalizeCreativeEvent(
   if (event.type === 'user/message') {
     const content = (data.content as { type?: string; text?: string }[] | undefined) ?? [];
     const text = content.map((block) => block.text ?? '').join('');
-    const prefixes = ['看板现状：', '档案变动：', '作者正在看：'];
+    const prefixes = ['看板现状：', '素材索引：', '作者点名素材：', '档案变动：', '作者正在看：'];
     let rest = text;
     const out: { type: string; data?: unknown }[] = [];
     for (;;) {

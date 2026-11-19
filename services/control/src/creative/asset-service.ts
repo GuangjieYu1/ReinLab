@@ -11,6 +11,7 @@ import type pg from 'pg';
 import type { AssetImage, PersonAsset, PersonAssetVersion, PersonView } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
+import { syncPersonAssetVersion } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { saveImage } from './image/store';
@@ -329,6 +330,14 @@ export async function runAssetVersion(
          select $1,$2,revision,'user','action',$3,$4::jsonb from creative_world where account_id=$1 and dossier_id=$2`,
         [account, dossier, `出立绘：${name} → v${version.n}`, JSON.stringify({ entityId, versionId, note: `出立绘：${name} → v${version.n}` })],
       );
+      const doc = (
+        await client.query<{ document: { versions?: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> }[] } }>(
+          'select document from creative_person_asset where account_id=$1 and dossier_id=$2 and entity_id=$3',
+          [account, dossier, entityId],
+        )
+      ).rows[0]?.document;
+      const latest = doc?.versions?.find((item) => item.id === versionId);
+      if (latest) await syncPersonAssetVersion(client, { dossier, entityId, version: latest });
     }
   }).catch(() => undefined);
 }

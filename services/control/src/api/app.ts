@@ -175,6 +175,7 @@ export async function createApp(options: {
       !/^\/v1\/explore\/plans\/[^/]+\/refs\/[^/]+$/.test(pathname) &&
       !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname) &&
       !/^\/v1\/creative\/asset-library\//.test(pathname) &&
+      !/^\/v1\/creative\/assets\/[^/]+$/.test(pathname) &&
       !/^\/v1\/settings\/providers\/[^/]+$/.test(pathname) &&
       !/^\/v1\/creative\/browser\/sites(\/|$)/.test(pathname)
     )

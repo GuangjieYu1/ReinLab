@@ -22,6 +22,7 @@ import { downloadVideo, LoginRequiredError } from './download';
 import { readImage, saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
 import { deleteLibraryItem, listLibrary, type LibraryItem } from './asset-library';
+import { assetIndexText, getAssetDetail, listAssetTree } from './asset-library-store';
 import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
@@ -302,6 +303,16 @@ const TOOLS_LIBRARY: ToolDef[] = [
     name: 'list_assets',
     description: '列出素材库里的历史素材（图片/视频/底图图层等），带是否还在被引用。删素材前先用它。',
     input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['image', 'text'] } }, additionalProperties: false },
+  },
+  {
+    name: 'read_asset',
+    description: '读一份素材：文本返回正文；图片交给看图模型描述并缓存摘要；视频给地址。版本不填就读当前版本。',
+    input_schema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, version: { type: 'number' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
   },
   {
     name: 'delete_asset',
@@ -1134,9 +1145,52 @@ export async function runTool(
       return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
     }
     case 'list_assets': {
-      const items = await listLibrary(client, account, { ...(context.dossierId ? { dossierId: context.dossierId } : {}), ...(call.input.kind === 'image' || call.input.kind === 'text' ? { kind: call.input.kind } : {}) });
-      const lines = items.slice(0, 40).map((item: LibraryItem) => `${item.kind}:${item.id}｜${item.name}｜${item.format}｜${item.referenced ? `在用（${item.references.join('、')}）` : '没在用'}`);
-      return { text: items.length ? `素材 ${items.length} 项（前 40）：\n${lines.join('\n')}` : '素材库是空的。', refs: [] };
+      const tree = await listAssetTree(client, { account, dossier });
+      const byFolder = new Map<string, string[]>();
+      const folderPath = new Map(tree.folders.map((folder) => [folder.id, folder.path]));
+      for (const asset of tree.assets) {
+        const path = folderPath.get(asset.folderId) ?? '';
+        const line = `${asset.name}（v${asset.current?.n ?? 0}，${asset.summary ? asset.summary.slice(0, 60) : '未生成摘要'}，${asset.usedBy ? `被引用${asset.usedBy}处` : '未用'}）`;
+        const list = byFolder.get(path) ?? [];
+        list.push(line);
+        byFolder.set(path, list);
+      }
+      const lines = [...byFolder.entries()].map(([path, items]) => `${path || '未分类'}\n  ${items.join('\n  ')}`);
+      return { text: tree.assets.length ? `素材 ${tree.assets.length} 份：\n${lines.join('\n')}` : '素材库是空的。', refs: [] };
+    }
+    case 'read_asset': {
+      const detail = await getAssetDetail(client, { account, dossier, assetId: String(call.input.id ?? '') });
+      const version =
+        (call.input.version !== undefined
+          ? detail.versionList.find((item) => item.n === Number(call.input.version))
+          : undefined) ??
+        detail.versionList.find((item) => item.id === detail.current?.versionId) ??
+        detail.versionList.at(-1);
+      if (!version) return { text: '这份素材没有版本。', refs: [], ok: false };
+      if (version.body) return { text: `《${detail.name}》v${version.n}：\n${version.body}`, refs: [] };
+      if (detail.kind === 'image' && version.url) {
+        if (version.summary) return { text: `《${detail.name}》v${version.n}：${version.summary}`, refs: [] };
+        if (!defsVision) return { text: `《${detail.name}》是一张图片（v${version.n}），但这台机器没配视觉模型，读不了。`, refs: [] };
+        const fileId = version.url.split('/').pop() ?? '';
+        const file = await readImage(client, { account, fileId });
+        const { describeImage } = await import('./board-vision');
+        const summary = await describeImage(
+          defsVision,
+          new Uint8Array(file.bytes),
+          file.mime,
+          '用中文两句话描述这张素材图：画的是什么、构图/风格/关键元素。不要编看不清的细节。',
+          300,
+        );
+        await client.query('update asset_version set summary=$2, summary_model=$3 where id=$1', [version.id, summary, defsVision.model ?? 'doubao-seed-2-1-pro-260915']);
+        await client.query(
+          `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+           values(gen_random_uuid(),$1,$2,null,'volcengine-ark',$3,false,null,null,null,null,null,'creative_image',$4)`,
+          [account, dossier, defsVision.model ?? 'doubao-seed-2-1-pro-260915', `素材摘要：${detail.name}`],
+        ).catch(() => undefined);
+        return { text: `《${detail.name}》v${version.n}（图片，摘要已缓存）：${summary}`, refs: [] };
+      }
+      if (version.url) return { text: `《${detail.name}》v${version.n}：${detail.kind}，地址 ${version.url}`, refs: [] };
+      return { text: `《${detail.name}》v${version.n}：没有可读内容。`, refs: [] };
     }
     case 'delete_asset': {
       const result = await deleteLibraryItem(client, {
