@@ -444,8 +444,9 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         if (exists) return c.redirect(`/v1/creative/assets/files/${assetId}`, 302);
         throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
       }
-      if (row.format !== 'geojson') throw new ApiFailure('INVALID_INPUT', 400, '这份资产不是 GeoJSON。');
-      return c.json(JSON.parse(row.content) as Record<string, unknown>);
+      if (row.format === 'geojson') return c.json(JSON.parse(row.content) as Record<string, unknown>);
+      // 41：旧预览链接要能打开；文本类资产直接给正文（前端按 content-type 判断）。
+      return c.body(row.content, 200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
     }),
   );
 

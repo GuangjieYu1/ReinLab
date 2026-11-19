@@ -45,7 +45,23 @@ export async function planLegacyAssets(
   } | null;
   const refs: PlannedAsset['refs'] = [];
   const planned: PlannedAsset[] = [];
-  const counts: Record<string, number> = { image_files: 0, text_assets: 0, person_versions: 0, downloads: 0 };
+  const counts: Record<string, number> = { image_files: 0, person_image_files: 0, text_assets: 0, person_versions: 0, person_images: 0, downloads: 0 };
+  const personFiles = new Set<string>();
+  for (const clue of ((world?.entities ?? []) as unknown[])) void clue;
+
+  // 人物形象的文件先收集：这些文件会折进人物资产的多视图，不再单独建 asset。
+  const personRows = await client.query<{ entity_id: string; document: any }>(
+    'select entity_id, document from creative_person_asset where account_id=$1 and dossier_id=$2',
+    [input.account, input.dossier],
+  );
+  for (const person of personRows.rows) {
+    for (const version of Array.isArray(person.document?.versions) ? person.document.versions : []) {
+      for (const view of Object.values(version.views ?? {}) as { url?: string | null }[]) {
+        const fileId = view?.url?.split('/').pop();
+        if (fileId) personFiles.add(fileId);
+      }
+    }
+  }
 
   // 1) 图片/视频文件仓
   const files = await client.query<{ file_id: string; mime: string; dossier_id: string }>(
@@ -54,6 +70,10 @@ export async function planLegacyAssets(
   );
   for (const file of files.rows) {
     counts.image_files += 1;
+    if (personFiles.has(file.file_id)) {
+      counts.person_image_files += 1;
+      continue;
+    }
     const layer = world?.basemap?.layers
       ? Object.entries(world.basemap.layers).find(([, value]) => value === file.file_id)?.[0]
       : undefined;
@@ -98,15 +118,13 @@ export async function planLegacyAssets(
   }
 
   // 3) 人物形象（document JSON 里的版本）
-  const persons = await client.query<{ entity_id: string; document: any }>(
-    'select entity_id, document from creative_person_asset where account_id=$1 and dossier_id=$2',
-    [input.account, input.dossier],
-  );
-  for (const person of persons.rows) {
+  for (const person of personRows.rows) {
     const entity = (world?.entities ?? []).find((item) => item.id === person.entity_id) as { name?: string } | undefined;
-    const versions = person.document?.views?.portrait?.versions ?? [];
+    const versions = Array.isArray(person.document?.versions) ? person.document.versions : [];
     counts.person_versions += versions.length;
-    const portrait = [...versions].reverse().find((item) => item.views?.portrait?.url)?.views.portrait;
+    const images = versions.reduce((sum: number, version: { views?: Record<string, { url?: string | null }> }) => sum + Object.values(version.views ?? {}).filter((view) => view?.url).length, 0);
+    counts.person_images += images;
+    const portrait = [...versions].reverse().find((item: { views?: Record<string, { url?: string | null }> }) => item.views?.portrait?.url)?.views.portrait;
     planned.push({
       legacyRef: `creative_person_asset:${person.entity_id}`,
       assetId: stableUuid(`creative_person_asset:${person.entity_id}`),
@@ -114,7 +132,7 @@ export async function planLegacyAssets(
       kind: 'image',
       source: 'ai',
       folder: '原画/人物',
-      versionCount: versions.length,
+      versionCount: images || versions.length,
       refs: [],
       previewUrl: portrait?.url ?? null,
     });
