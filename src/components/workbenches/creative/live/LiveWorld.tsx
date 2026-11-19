@@ -433,7 +433,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       <span data-alert={hard > 0 || undefined}>确定冲突 {hard}</span><span>疑似 {sus}</span><span>待确认 {pending}</span>
       <span>花费 {cost ? (cost.known && cost.value != null ? `¥${cost.value.toFixed(2)}` : '未知') : '—'}</span><span>真实数据</span></>}>
     <div className="cr rh cw">
-      <Explorer key={snap ? 'ready' : 'loading'} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
+      <Explorer key={`${snap ? 'ready' : 'loading'}:${xpView}:${assetTree ? 1 : 0}`} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
         sections={xpView === 'assets' ? assetSections : sections}
         views={[{ id: 'files', label: '资源管理器', icon: <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z" /><path d="M14 3v5h5" /></svg> },
           { id: 'assets', label: '素材', icon: <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg> }]}

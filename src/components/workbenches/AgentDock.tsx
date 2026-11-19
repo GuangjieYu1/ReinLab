@@ -31,6 +31,7 @@ export type DockDraft = DockEvent extends infer E ? E extends DockEvent ? Omit<E
 /** 建议动作：onClick 直接执行；给了 fill 就只把这段文字填进输入框，等你补全后再发。 */
 export type Suggestion = { id: string; label: string; onClick?: () => void; fill?: string; hint?: string };
 
+const KIND_ZH: Record<string, string> = { text: '文本', image: '图片', model: '模型', video: '视频', geo: '地理', audio: '音频' };
 const RISK_LABEL: Record<Risk, string> = { read: '只读', write: '写入 · 需审批', danger: '危险 · 只能你点' };
 
 /** 放大：助手占半屏（所有工作台共用一个开关，存在 html[data-ad-wide] 上，刷新后保留）。 */
@@ -154,7 +155,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={handleKey} />
         {atQuery !== null && filteredAssets.length > 0 && <div className="ad-pop" role="listbox" aria-label="点名素材">
-          {filteredAssets.slice(0, 8).map(a => <button key={a.id} type="button" role="option" aria-selected={false} onClick={() => pickAsset(a)}><b>{a.name}</b><small>{a.kind}</small></button>)}
+          {filteredAssets.slice(0, 8).map(a => <button key={a.id} type="button" role="option" aria-selected={false} onClick={() => pickAsset(a)}><b>{a.name}</b><small>{KIND_ZH[a.kind] ?? a.kind}</small></button>)}
         </div>}
         {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop" role="listbox" aria-label="命令菜单">
           {filteredCmds.slice(0, 10).map(c => <button key={c.id} type="button" role="option" aria-selected={false} onClick={() => pickCommand(c)}><b>{c.label}</b><small>{c.hint}{c.costCny != null ? ` · 约¥${c.costCny}` : ''}</small></button>)}
