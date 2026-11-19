@@ -31,20 +31,18 @@ export function normalizeCreativeEvent(
   if (event.type === 'user/message') {
     const content = (data.content as { type?: string; text?: string }[] | undefined) ?? [];
     const text = content.map((block) => block.text ?? '').join('');
-    const head = '看板现状：';
-    if (!text.startsWith(head)) return [event];
-    const cut = text.indexOf('\n\n');
-    if (cut < 0) return [event];
-    const system = text.slice(0, cut);
-    let rest = text.slice(cut + 2);
-    const out: { type: string; data?: unknown }[] = [{ type: 'system/message', data: { text: system } }];
-    if (rest.startsWith('作者正在看：')) {
-      const next = rest.indexOf('\n\n');
-      if (next >= 0) {
-        out.push({ type: 'system/message', data: { text: rest.slice(0, next) } });
-        rest = rest.slice(next + 2);
-      }
+    const prefixes = ['看板现状：', '档案变动：', '作者正在看：'];
+    let rest = text;
+    const out: { type: string; data?: unknown }[] = [];
+    for (;;) {
+      const prefix = prefixes.find((item) => rest.startsWith(item));
+      if (!prefix) break;
+      const cut = rest.indexOf('\n\n');
+      if (cut < 0) break;
+      out.push({ type: 'system/message', data: { text: rest.slice(0, cut), message: { role: 'system', content: [{ type: 'text', text: rest.slice(0, cut) }] } } });
+      rest = rest.slice(cut + 2);
     }
+    if (!out.length) return [event];
     if (rest.trim()) out.push({ type: 'user/message', data: { ...data, content: [{ type: 'text', text: rest }] } });
     return out;
   }

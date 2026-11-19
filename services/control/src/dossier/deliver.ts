@@ -66,11 +66,14 @@ export async function withDossierContext(
   const nextCreativeCursor = creativeRows.length ? Number(creativeRows[creativeRows.length - 1]!.seq) : creativeCursor;
   if (!lines.length)
     return { prompt: input.prompt, eventCursor: nextEventCursor, creativeCursor: nextCreativeCursor };
-  return {
-    prompt: `${HEAD}${lines.join('；')}。\n\n${input.prompt}`,
-    eventCursor: nextEventCursor,
-    creativeCursor: nextCreativeCursor,
-  };
+  const notesLine = `${HEAD}${lines.join('；')}。`;
+  // 41：看板现状在前、档案变动居中、正在看在后、最后才是作者这一句。
+  let prompt = `${notesLine}\n\n${input.prompt}`;
+  if (input.prompt.startsWith('看板现状：')) {
+    const cut = input.prompt.indexOf('\n\n');
+    if (cut > 0) prompt = `${input.prompt.slice(0, cut)}\n\n${notesLine}${input.prompt.slice(cut)}`;
+  }
+  return { prompt, eventCursor: nextEventCursor, creativeCursor: nextCreativeCursor };
 }
 
 /** 这一轮真的送进内核之后才推进游标（失败时保持原值，重发不会丢、也不会重复）。 */
