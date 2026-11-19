@@ -13,8 +13,12 @@ export async function ensureSession(
   key: SessionKey & { homePath: string; mode?: string },
 ): Promise<void> {
   await client.query(
-    `insert into dsh_session(account_id,dossier_id,session_id,home_path,mode)
-     values($1,$2,$3,$4,$5)
+    `insert into dsh_session(account_id,dossier_id,session_id,home_path,mode,user_op_cursor,creative_op_cursor)
+     values(
+       $1,$2,$3,$4,$5,
+       coalesce((select max(seq) from event where account_id=$1 and dossier_id=$2 and kind='user_op'), 0),
+       coalesce((select max(seq) from creative_op where account_id=$1 and dossier_id=$2 and actor='user'), 0)
+     )
      on conflict (account_id,dossier_id,session_id) do update set updated_at=now()`,
     [key.account, key.dossier, key.sessionId, key.homePath, key.mode ?? "read"],
   );
