@@ -12,9 +12,26 @@ import { modelSettings, setRoleModel } from "../settings/service";
 import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
 import { runTurn } from "../creative/assistant-session";
 
+const Viewing = z
+  .object({
+    face: z.enum(["world", "novel", "video"]),
+    ref: z
+      .object({
+        kind: z.enum(["place", "person", "event", "scene", "shot", "asset"]),
+        id: z.string().min(1).max(120),
+        label: z.string().min(1).max(120),
+        version: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    mapView: z.array(z.number()).length(4).optional(),
+  })
+  .strict();
+
 const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
+    viewing: Viewing.optional(),
     /** 1D：作者在看板虚影上点「改一下」时带上是哪条提议。 */
     about: z.object({ proposalId: z.string().uuid() }).strict().optional(),
   })
@@ -39,6 +56,8 @@ const Create = z
     refIds: z.array(z.string().min(1).max(200)).max(20).optional(),
     /** 这一轮用哪个型号；不在白名单返回 400 MODEL_NOT_ALLOWED。 */
     model: z.string().min(1).max(120).optional(),
+    /** 41：作者此刻正在看什么。 */
+    viewing: Viewing.optional(),
   })
   .strict();
 
@@ -90,6 +109,17 @@ export function registerKernelRuns(
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
   const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+
+  const viewingLine = (viewing?: z.infer<typeof Viewing>): string => {
+    if (!viewing) return "";
+    const face = viewing.face === "novel" ? "小说面" : viewing.face === "video" ? "视频面" : "世界观面";
+    if (!viewing.ref)
+      return `作者正在看：${face}${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+    const kind =
+      viewing.ref.kind === "place" ? "地点" : viewing.ref.kind === "person" ? "人物" : viewing.ref.kind === "event" ? "事件" : viewing.ref.kind === "scene" ? "场景" : viewing.ref.kind === "shot" ? "镜头" : "素材";
+    const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
+    return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+  };
 
   /** 每轮动态的看板现状，随消息送进模型；页面把它拆成单独的 system/message。 */
   const boardContext = async (client: pg.PoolClient, account: string, dossierId: string) => {
@@ -233,6 +263,7 @@ export function registerKernelRuns(
         lastInput = input;
         const runId = randomUUID();
         const board = await boardContext(client, account, input.dossierId);
+        const viewing = viewingLine(input.viewing);
         await client.query(
           `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
            values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
@@ -242,7 +273,7 @@ export function registerKernelRuns(
             input.dossierId,
             randomUUID(),
             JSON.stringify({
-              query: `${board}\n\n${input.query}`,
+              query: `${board}${viewing ? `\n\n${viewing}` : ""}\n\n${input.query}`,
               role,
               ...(input.workId ? { workId: input.workId } : {}),
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
@@ -662,8 +693,9 @@ export function registerKernelRuns(
       const prompt = await dependencies.db.withAccount(account, (client) =>
         boardContext(client, account, dossierId.dossier_id),
       );
+      const viewing = viewingLine(parsed.data.viewing);
       await dependencies.kernel.submit(account, id, {
-        prompt: `${prompt}\n\n${parsed.data.query}`,
+        prompt: `${prompt}${viewing ? `\n\n${viewing}` : ""}\n\n${parsed.data.query}`,
         mode: "creative" as never,
       });
       return c.json({ id, state: "running" }, 202);

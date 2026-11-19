@@ -469,3 +469,24 @@ describe("地点局部地图与概念美术（§16）", () => {
     expect(prompt).toContain("不要画比例尺");
   });
 });
+
+describe("creative_op 折成会话投递（§41）", () => {
+  it("连续同类合并：挪了地点：甲、乙；换底图单独一行", async () => {
+    const { creativeOpNotes } = await import("../src/creative/op-notes");
+    const document = {
+      entities: [
+        { id: "a", name: "甲" },
+        { id: "b", name: "乙" },
+      ],
+      events: [],
+    } as never;
+    const rows = [
+      { seq: 1, actor: "user", op: "entity.update", summary: "改了地点", detail: { id: "a", patch: { place: { geo: { type: "Point", coordinates: [0, 0] } } } } },
+      { seq: 2, actor: "user", op: "entity.update", summary: "改了地点", detail: { id: "b", patch: { place: { geo: { type: "Point", coordinates: [1, 1] } } } } },
+      { seq: 3, actor: "user", op: "world.set", summary: "改了世界设定", detail: { patch: { basemap: { kind: "blank" } } } },
+    ];
+    const notes = creativeOpNotes(rows as never, document);
+    expect(notes[0]).toBe("挪了地点：甲、乙");
+    expect(notes[1]).toBe("换了底图");
+  });
+});

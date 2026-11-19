@@ -2627,3 +2627,34 @@ describe("§15 接受底图提议后道路进路网", () => {
   });
 });
 
+
+describe("§41 档案投递：失败不推进、重发不重复", () => {
+  it("creative_op 进 prompt；没推进游标前重复算仍是同一批；推进后不再出现", async () => {
+    const { withDossierContext, advanceDossierCursor } = await import("../src/dossier/deliver");
+    const sessionId = `ds-test-${randomUUID().slice(0, 8)}`;
+    await admin.query(
+      "insert into dsh_session(account_id,dossier_id,session_id,home_path,mode) values($1,$2,$3,'/tmp','creative')",
+      [A, dossierA, sessionId],
+    );
+    await admin.query(
+      `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
+       values($1,$2,1,'user','entity.update','改了地点',$3::jsonb)`,
+      [A, dossierA, JSON.stringify({ entity: { id: "e1", name: "甲" }, patch: { place: { geo: { type: "Point", coordinates: [1, 2] } } } })],
+    );
+    const client = await admin.connect();
+    try {
+      const first = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(first.prompt).toContain("档案变动：");
+      expect(first.prompt).toContain("挪了地点：甲");
+      const again = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(again.prompt).toBe(first.prompt);
+      await advanceDossierCursor(client, { account: A, sessionId, eventCursor: first.eventCursor, creativeCursor: first.creativeCursor });
+      const after = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(after.prompt).toBe("P");
+    } finally {
+      client.release();
+      await admin.query("delete from creative_op where account_id=$1 and dossier_id=$2 and actor='user'", [A, dossierA]);
+      await admin.query("delete from dsh_session where account_id=$1 and session_id=$2", [A, sessionId]);
+    }
+  });
+});

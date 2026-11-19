@@ -82,6 +82,18 @@ export type CreativeBasemap =
       credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
     };
 
+/** 41：随消息带上「作者正在看什么」，助手据此对齐上下文。 */
+export type ViewingContext = {
+  face: 'world' | 'novel' | 'video';
+  ref?: {
+    kind: 'place' | 'person' | 'event' | 'scene' | 'shot' | 'asset';
+    id: string;
+    label: string;
+    version?: number;
+  };
+  mapView?: [number, number, number, number];
+};
+
 /** 一张概念美术：描述、风格、图片资产。 */
 export type ConceptArt = {
   id: string;
@@ -932,3 +944,10 @@ export type RefEvent = {
 };
 
 export type CreativeEvent = { seq: number; at: CreativeIso; dossierId: string; type: string; data: unknown };
+
+/** 41 第一批：作者发这句话时正在看什么（随 runs / messages 一起送，后端写成一行「作者正在看：…」）。 */
+export type CreativeViewing = {
+  face: 'world' | 'novel' | 'video';
+  ref?: { kind: 'place' | 'person' | 'event' | 'rule' | 'scene' | 'shot' | 'asset'; id: string; label: string; version?: number };
+  mapView?: [number, number, number, number];
+};

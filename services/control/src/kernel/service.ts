@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
-import { splitInjected, withDossierContext } from "../dossier/deliver";
+import { advanceDossierCursor, splitInjected, withDossierContext } from "../dossier/deliver";
 import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
 import { appendEvents } from "../creative/events";
 import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
@@ -279,7 +279,8 @@ export class KernelService {
         refIds: Array.isArray(input.refIds)
           ? input.refIds.filter((id): id is string => typeof id === "string")
           : [],
-        message: prompt,
+        message: prompt.prompt,
+        delivery: { eventCursor: prompt.eventCursor, creativeCursor: prompt.creativeCursor },
         resume: Boolean(existing),
         mode:
           options.mode === "assist"
@@ -657,6 +658,19 @@ export class KernelService {
         ...(images.length ? { images } : {}),
       },
     );
+    // 这一轮真的送进内核了：现在才推进投递游标（失败时不推进，重发不会丢也不会重复）。
+    await db
+      .withAccount(account, (client) =>
+        advanceDossierCursor(client, {
+          account,
+          sessionId: prepared.sessionId,
+          eventCursor: prepared.delivery.eventCursor,
+          creativeCursor: prepared.delivery.creativeCursor,
+        }),
+      )
+      .catch((error) =>
+        console.error(JSON.stringify({ code: "DOSSIER_CURSOR_FAILED", detail: String((error as Error)?.message ?? error).slice(0, 160) })),
+      );
     const live = this.handles.get(runId) ?? new Set<RunHandle>();
     live.add(handle);
     this.handles.set(runId, live);

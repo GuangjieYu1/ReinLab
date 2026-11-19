@@ -35,10 +35,18 @@ export function normalizeCreativeEvent(
     if (!text.startsWith(head)) return [event];
     const cut = text.indexOf('\n\n');
     if (cut < 0) return [event];
-    return [
-      { type: 'system/message', data: { text: text.slice(0, cut) } },
-      { type: 'user/message', data: { ...data, content: [{ type: 'text', text: text.slice(cut + 2) }] } },
-    ];
+    const system = text.slice(0, cut);
+    let rest = text.slice(cut + 2);
+    const out: { type: string; data?: unknown }[] = [{ type: 'system/message', data: { text: system } }];
+    if (rest.startsWith('作者正在看：')) {
+      const next = rest.indexOf('\n\n');
+      if (next >= 0) {
+        out.push({ type: 'system/message', data: { text: rest.slice(0, next) } });
+        rest = rest.slice(next + 2);
+      }
+    }
+    if (rest.trim()) out.push({ type: 'user/message', data: { ...data, content: [{ type: 'text', text: rest }] } });
+    return out;
   }
   if (event.type === 'tool/call') {
     const callId = typeof data.callId === 'string' ? data.callId : '';
