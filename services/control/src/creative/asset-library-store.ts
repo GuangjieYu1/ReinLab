@@ -320,3 +320,49 @@ export async function syncPersonAssetVersion(
   }
   if (last) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [asset.id, last]);
 }
+
+/** 把一份素材的所有文件版本硬链接进镜像目录（失败退回复制）。 */
+export async function mirrorAssetById(
+  client: pg.PoolClient,
+  input: { account: string; dossier: string; assetId: string },
+): Promise<number> {
+  const { mkdir, link, copyFile, unlink, readdir } = await import('node:fs/promises');
+  const { dirname } = await import('node:path');
+  const { assetRoot } = await import('./image/store');
+  const row = (
+    await client.query<{ name: string; title: string; folder: string; kind: string }>(
+      `select a.name, w.document->>'title' title, f.path folder, a.kind
+         from asset a join creative_world w on w.dossier_id=a.dossier_id join asset_folder f on f.id=a.folder_id
+        where a.id=$1 and a.dossier_id=$2`,
+      [input.assetId, input.dossier],
+    )
+  ).rows[0];
+  if (!row) return 0;
+  const versions = (
+    await client.query<{ n: number; view: string | null; mime: string | null; file_id: string | null }>(
+      'select n,view,mime,file_id from asset_version where asset_id=$1 and storage=\'file\' order by n',
+      [input.assetId],
+    )
+  ).rows;
+  const root = join(homedir(), 'ReinLab素材', row.title.replace(/[\/\\:*?"<>|]/g, '_'), row.folder);
+  const safe = (value: string) => value.replace(/[\/\\:*?"<>|]/g, '_').slice(0, 120);
+  const dir = join(assetRoot(), input.account, input.dossier);
+  const names = await readdir(dir).catch(() => []);
+  let linked = 0;
+  for (const version of versions) {
+    if (!version.file_id) continue;
+    const found = names.find((name) => name.startsWith(`${version.file_id}.`));
+    if (!found) continue;
+    const ext = (found.match(/\.[a-z0-9]+$/i)?.[0] ?? '.bin').toLowerCase();
+    const dest = join(root, `${safe(row.name)}.v${version.n}${version.view ? `.${version.view}` : ''}${ext}`);
+    try {
+      await mkdir(dirname(dest), { recursive: true });
+      await unlink(dest).catch(() => undefined);
+      await link(join(dir, found), dest).catch(async () => copyFile(join(dir, found), dest));
+      linked += 1;
+    } catch {
+      // 跳过不可链接的文件
+    }
+  }
+  return linked;
+}

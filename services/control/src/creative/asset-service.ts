@@ -11,7 +11,7 @@ import type pg from 'pg';
 import type { AssetImage, PersonAsset, PersonAssetVersion, PersonView } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
-import { syncPersonAssetVersion } from './asset-library-store';
+import { mirrorAssetById, syncPersonAssetVersion } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { saveImage } from './image/store';
@@ -338,6 +338,8 @@ export async function runAssetVersion(
       ).rows[0]?.document;
       const latest = doc?.versions?.find((item) => item.id === versionId);
       if (latest) await syncPersonAssetVersion(client, { dossier, entityId, version: latest });
+      const migrated = (await client.query<{ id: string }>('select id from asset where dossier_id=$1 and legacy_ref=$2', [dossier, `creative_person_asset:${entityId}`])).rows[0];
+      if (migrated) await mirrorAssetById(client, { account, dossier, assetId: migrated.id }).catch(() => undefined);
     }
   }).catch(() => undefined);
 }
