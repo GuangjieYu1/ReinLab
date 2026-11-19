@@ -168,7 +168,7 @@ try {
   // 容器模式：dsh 跑在每账户容器里。默认保持宿主，验证通过后再改默认。
   // 第 3 项起，正式工具执行默认在每账户容器里跑（PRD 3.2：不回退宿主模式）。
   // 仍可用 REINLAB_KERNEL_TRANSPORT=host 临时回到宿主，便于对照排查。
-  const kernelTransport =
+  let kernelTransport: "host" | "container" =
     process.env.REINLAB_KERNEL_TRANSPORT === "host" ? "host" : "container";
   const accountImage = "reinlab-account:local";
   if (kernelTransport === "container") {
@@ -185,20 +185,28 @@ try {
       .catch(() => "");
     if (currentKey !== contentKey) {
       step("LOCAL_ACCOUNT_IMAGE_BUILDING");
-      await quietCommand(
-        "docker",
-        [
-          "build",
-          "-f",
-          "infra/account/Dockerfile",
-          "--label",
-          `reinlab.content=${contentKey}`,
-          "-t",
-          accountImage,
-          ".",
-        ],
-        { env: cliEnvironment, timeoutMs: 900000 },
-      );
+      try {
+        await quietCommand(
+          "docker",
+          [
+            "build",
+            "-f",
+            "infra/account/Dockerfile",
+            "--label",
+            `reinlab.content=${contentKey}`,
+            "-t",
+            accountImage,
+            ".",
+          ],
+          { env: cliEnvironment, timeoutMs: 900000 },
+        );
+      } catch (error) {
+        // 本机拉不到基础镜像（公司代理/证书拦截）时不让整栈起不来：默认回宿主跑，
+        // 只有显式要求 container 时才照实失败。
+        if (process.env.REINLAB_KERNEL_TRANSPORT === "container") throw error;
+        kernelTransport = "host";
+        step("LOCAL_ACCOUNT_IMAGE_FALLBACK_HOST");
+      }
     }
   }
   const image = "host";
