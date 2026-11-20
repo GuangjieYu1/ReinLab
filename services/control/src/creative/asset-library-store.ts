@@ -45,9 +45,9 @@ export async function listAssetTree(
       version_id: string | null; n: number | null; view: string | null; mime: string | null; summary: string | null;
     }>(
       `select a.id, a.folder_id, a.name, a.kind, a.source, a.status, a.legacy_ref, a.updated_at,
-              (select count(*) from asset_version v where v.asset_id=a.id)::text versions,
+              (select count(distinct coalesce(v2.legacy_version_id, v2.id::text)) from asset_version v2 where v2.asset_id=a.id)::text versions,
               (select count(*) from asset_ref r where r.asset_id=a.id)::text used_by,
-              v.id version_id, v.n, v.view, v.mime, v.summary
+              v.id version_id, (select count(distinct coalesce(v3.legacy_version_id, v3.id::text)) from asset_version v3 where v3.asset_id=a.id and v3.n<=v.n)::int version_n, v.view, v.mime, v.summary
          from asset a
          left join asset_version v on v.id = coalesce(a.current_version_id,
               (select v2.id from asset_version v2 where v2.asset_id=a.id order by v2.n desc limit 1))
@@ -65,7 +65,7 @@ export async function listAssetTree(
     current: row.version_id
       ? {
           versionId: row.version_id,
-          n: Number(row.n ?? 1),
+          n: Number((row as { version_n?: number }).version_n ?? row.n ?? 1),
           view: row.view,
           mime: row.mime,
           url: fileUrl(row.version_id && row.mime ? row.id : null, row.kind) ? null : null,
@@ -121,8 +121,8 @@ export async function getAssetDetail(
     await client.query<{ path: string; label: string }>('select path, label from asset_folder where id=$1', [asset.folder_id])
   ).rows[0];
   const versions = (
-    await client.query<{ id: string; n: number; parent_version_id: string | null; view: string | null; mime: string | null; bytes: string | null; body: string | null; summary: string | null; cost_cny: string | null; cost_known: boolean; actor: string; created_at: string; file_id: string | null }>(
-      'select id,n,parent_version_id,view,mime,bytes,body,summary,cost_cny,cost_known,actor,created_at,file_id from asset_version where asset_id=$1 order by n',
+    await client.query<{ id: string; n: number; parent_version_id: string | null; view: string | null; mime: string | null; bytes: string | null; body: string | null; summary: string | null; cost_cny: string | null; cost_known: boolean; actor: string; created_at: string; file_id: string | null; legacy_version_id: string | null }>(
+      'select id,n,parent_version_id,view,mime,bytes,body,summary,cost_cny,cost_known,actor,created_at,file_id,legacy_version_id from asset_version where asset_id=$1 order by n',
       [asset.id],
     )
   ).rows;
@@ -132,23 +132,49 @@ export async function getAssetDetail(
       [asset.id],
     )
   ).rows;
-  const versionList: AssetVersion[] = versions.map((version) => ({
-    id: version.id,
-    n: version.n,
-    parentVersionId: version.parent_version_id,
-    view: version.view,
-    mime: version.mime,
-    bytes: version.bytes === null ? null : Number(version.bytes),
-    url: fileUrl(version.file_id, asset.kind),
-    thumbUrl: asset.kind === 'image' ? fileUrl(version.file_id, 'image') : null,
-    body: version.body ? version.body.slice(0, 20_000) : null,
-    truncated: Boolean(version.body && version.body.length > 20_000),
-    summary: version.summary,
-    cost: { value: version.cost_cny === null ? null : Number(version.cost_cny), known: version.cost_known },
-    actor: version.actor as AssetVersion['actor'],
-    createdAt: version.created_at,
-  }));
-  const current = versionList.find((version) => version.id === asset.current_version_id) ?? versionList.at(-1) ?? null;
+  // 41：人物一套形象 = 一个素材版本（多视图文件）；单图素材仍是一条。
+  const groups: (typeof versions)[] = [];
+  const byKey = new Map<string, (typeof versions)>();
+  for (const version of versions) {
+    const key = version.legacy_version_id ?? `row:${version.id}`;
+    const group = byKey.get(key);
+    if (group) group.push(version);
+    else {
+      const created = [version];
+      byKey.set(key, created);
+      groups.push(created);
+    }
+  }
+  const versionList: AssetVersion[] = groups.map((group, index) => {
+    const representative = group.find((item) => item.view === '立绘') ?? group[0]!;
+    const known = group.every((item) => item.cost_known);
+    const total = known ? group.reduce((sum, item) => sum + Number(item.cost_cny ?? 0), 0) : null;
+    const files = group.map((item) => ({
+      view: item.view,
+      fileId: item.file_id ?? '',
+      mime: item.mime,
+      url: fileUrl(item.file_id, asset.kind),
+      thumbUrl: asset.kind === 'image' ? fileUrl(item.file_id, 'image') : null,
+    }));
+    return {
+      id: representative.id,
+      n: index + 1,
+      parentVersionId: null,
+      view: representative.view,
+      mime: representative.mime,
+      bytes: representative.bytes === null ? null : Number(representative.bytes),
+      url: fileUrl(representative.file_id, asset.kind),
+      thumbUrl: asset.kind === 'image' ? fileUrl(representative.file_id, 'image') : null,
+      files,
+      body: representative.body ? representative.body.slice(0, 20_000) : null,
+      truncated: Boolean(representative.body && representative.body.length > 20_000),
+      summary: representative.summary,
+      cost: { value: total === null ? null : Number(total.toFixed(6)), known },
+      actor: (group.some((item) => item.actor === 'ai') ? 'ai' : representative.actor) as AssetVersion['actor'],
+      createdAt: representative.created_at,
+    };
+  });
+  const current = versionList.find((version) => version.files?.some((file) => file.fileId === (versions.find((item) => item.id === asset.current_version_id)?.file_id ?? ''))) ?? versionList.at(-1) ?? null;
   const title = (
     await client.query<{ title: string }>("select document->>'title' title from creative_world where dossier_id=$1", [input.dossier])
   ).rows[0]?.title;
@@ -375,8 +401,8 @@ export async function mirrorAssetById(
   ).rows[0];
   if (!row) return 0;
   const versions = (
-    await client.query<{ n: number; view: string | null; mime: string | null; file_id: string | null }>(
-      'select n,view,mime,file_id from asset_version where asset_id=$1 and storage=\'file\' order by n',
+    await client.query<{ n: number; view: string | null; mime: string | null; file_id: string | null; legacy_version_id: string | null }>(
+      'select n,view,mime,file_id,legacy_version_id from asset_version where asset_id=$1 and storage=\'file\' order by n',
       [input.assetId],
     )
   ).rows;
@@ -385,12 +411,17 @@ export async function mirrorAssetById(
   const dir = join(assetRoot(), input.account, input.dossier);
   const names = await readdir(dir).catch(() => []);
   let linked = 0;
+  const setNumbers = new Map<string, number>();
+  let nextSet = 0;
   for (const version of versions) {
     if (!version.file_id) continue;
     const found = names.find((name) => name.startsWith(`${version.file_id}.`));
     if (!found) continue;
     const ext = (found.match(/\.[a-z0-9]+$/i)?.[0] ?? '.bin').toLowerCase();
-    const dest = join(root, `${safe(row.name)}.v${version.n}${version.view ? `.${version.view}` : ''}${ext}`);
+    const setKey = version.legacy_version_id ?? `row:${version.n}`;
+    if (!setNumbers.has(setKey)) setNumbers.set(setKey, ++nextSet);
+    const setN = setNumbers.get(setKey)!;
+    const dest = join(root, `${safe(row.name)}.v${setN}${version.view ? `.${version.view}` : ''}${ext}`);
     try {
       await mkdir(dirname(dest), { recursive: true });
       await unlink(dest).catch(() => undefined);

@@ -42,6 +42,8 @@ export type AssetVersion = {
   bytes: number | null;
   url: string | null;      // 文件类；文本走 body
   thumbUrl: string | null;
+  /** 一套形象（人物）的多个视图文件；单图素材只有一项。 */
+  files?: { view: string | null; fileId: string; mime: string | null; url: string | null; thumbUrl: string | null }[];
   body: string | null;     // inline 文本（截断到 20k 字，超出给 truncated=true）
   truncated: boolean;
   summary: string | null;
