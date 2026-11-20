@@ -677,3 +677,32 @@ export async function syncPersonSelectionToAsset(client: pg.PoolClient, input: {
   ).rows[0];
   if (version) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [asset.id, version.id]);
 }
+
+/** 41：read_asset / 链接可以接受 id、名字或「文件夹/名字」路径。 */
+export async function resolveAssetId(
+  client: pg.PoolClient,
+  input: { account: string; dossier: string; ref: string },
+): Promise<{ id: string } | { error: string; matches?: string[] }> {
+  const ref = input.ref.trim();
+  if (!ref) return { error: '没有给素材 id 或名字。' };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref)) {
+    const row = (
+      await client.query<{ id: string }>('select id from asset where id=$1 and dossier_id=$2', [ref, input.dossier])
+    ).rows[0];
+    return row ? { id: row.id } : { error: `没有这个素材：${ref}` };
+  }
+  const rows = (
+    await client.query<{ id: string; path: string }>(
+      `select a.id, f.path || '/' || a.name path
+         from asset a join asset_folder f on f.id=a.folder_id
+        where a.dossier_id=$1 and a.status='active'
+          and (a.name=$2 or lower(a.name)=lower($2) or f.path || '/' || a.name=$2 or f.path || '/' || a.name ilike $2)
+        order by (a.name=$2) desc, a.updated_at desc
+        limit 10`,
+      [input.dossier, ref],
+    )
+  ).rows;
+  if (!rows.length) return { error: `没有这个素材：${ref}（可以先用 list_assets 看名字和 id）` };
+  if (rows.length > 1) return { error: `名字对上了多份素材，请用 id 或完整路径：${rows.map((row) => row.path).join('、')}`, matches: rows.map((row) => row.path) };
+  return { id: rows[0]!.id };
+}

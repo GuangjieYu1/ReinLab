@@ -846,8 +846,11 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
 
   app.get('/v1/creative/assets/:assetId', (c) =>
     database.withAccount(c.get('accountId'), async (client) => {
-      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
-      const detail = await getAssetDetail(client, { account: c.get('accountId'), dossier, assetId: c.req.param('assetId') });
+      const assetId = c.req.param('assetId');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId))
+        throw new ApiFailure('ASSET_NOT_FOUND', 404, '没有这份素材：id 不对。可以先用素材树按名字找。');
+      const dossier = await assetDossier(client, c.get('accountId'), assetId);
+      const detail = await getAssetDetail(client, { account: c.get('accountId'), dossier, assetId });
       return c.json(detail as unknown as Record<string, unknown>);
     }),
   );

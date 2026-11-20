@@ -22,7 +22,7 @@ import { downloadVideo, LoginRequiredError } from './download';
 import { readImage, saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
 import { deleteLibraryItem, listLibrary, type LibraryItem } from './asset-library';
-import { addAssetFileVersion, assetIndexText, getAssetDetail, listAssetTree, upsertAsset } from './asset-library-store';
+import { addAssetFileVersion, assetIndexText, getAssetDetail, listAssetTree, resolveAssetId, upsertAsset } from './asset-library-store';
 import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
@@ -306,7 +306,7 @@ const TOOLS_LIBRARY: ToolDef[] = [
   },
   {
     name: 'read_asset',
-    description: '读一份素材：文本返回正文；图片交给看图模型描述并缓存摘要；视频给地址。版本不填就读当前版本。',
+    description: '读一份素材：可以给 id、名字或「文件夹/名字」路径；文本返回正文；图片交给看图模型描述并缓存摘要；视频给地址。版本不填就读当前版本。',
     input_schema: {
       type: 'object',
       properties: { id: { type: 'string' }, version: { type: 'number' } },
@@ -376,7 +376,7 @@ const TOOLS_ADVISOR: ToolDef[] = [
         },
         updates: {
           type: 'array',
-          description: '改现有条目的几个字段（比如给已有的人物补外貌），按名字找',
+          description: '改现有条目的几个字段（比如给已有的人物补外貌），按名字找；外貌字段名必须是 look，不是 outfit/description。',
           items: {
             type: 'object',
             properties: {
@@ -615,7 +615,7 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
   lines.push(`## 路网\n- ${document.network.state}｜${(document.network.sources ?? []).map((item) => `${item.kind}:${item.edges} 段`).join('、') || '无'}`);
   lines.push('## 人物地点');
   for (const entity of document.entities)
-    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}${entity.place?.geo?.type === 'Point' ? `｜坐标 (${(entity.place.geo.coordinates as number[]).join(', ')})` : ''}：${clip(entity.summary, 120)}`);
+    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}${entity.place?.geo?.type === 'Point' ? `｜坐标 (${(entity.place.geo.coordinates as number[]).join(', ')})` : ''}${entity.kind === 'person' && entity.person?.look ? `｜外貌：${clip(entity.person.look, 200)}` : ''}：${clip(entity.summary, 120)}`);
   lines.push('## 事件');
   for (const event of document.events)
     lines.push(
@@ -842,11 +842,19 @@ export async function runTool(
           return { op: 'entity.update', id: entity.id, patch } as unknown as CreativeOp;
         })
         .filter((op): op is CreativeOp => op !== null);
+      const allOps = [...ops.ops, ...updateOps];
+      if (!allOps.length)
+        return {
+          ok: false,
+          step: '提议没交成：格式不对',
+          text: '这条提议一个有效改动都没有，没进待确认。格式：新增条目放 entities（name/kind/summary/look…），改现有人物用 updates（name + look），出行用 events。字段名是 look，不是 outfit/description。',
+          refs: [],
+        };
       const proposed = await createProposal(defs, world, {
         kind: 'itinerary',
         title: String(call.input.title ?? '提议'),
         summary: String(call.input.summary ?? ''),
-        ops: [...ops.ops, ...updateOps],
+        ops: allOps,
         doubts: ops.doubts,
         ...(call.input.supersedes ? { supersedes: String(call.input.supersedes) } : defs.about ? { supersedes: defs.about } : {}),
       });
@@ -1150,7 +1158,7 @@ export async function runTool(
       const folderPath = new Map(tree.folders.map((folder) => [folder.id, folder.path]));
       for (const asset of tree.assets) {
         const path = folderPath.get(asset.folderId) ?? '';
-        const line = `${asset.name}（v${asset.current?.n ?? 0}，${asset.summary ? asset.summary.slice(0, 60) : '未生成摘要'}，${asset.usedBy ? `被引用${asset.usedBy}处` : '未用'}）`;
+        const line = `${asset.id}｜${asset.name}（v${asset.current?.n ?? 0}，${asset.summary ? asset.summary.slice(0, 60) : '未生成摘要'}，${asset.usedBy ? `被引用${asset.usedBy}处` : '未用'}）`;
         const list = byFolder.get(path) ?? [];
         list.push(line);
         byFolder.set(path, list);
@@ -1159,7 +1167,9 @@ export async function runTool(
       return { text: tree.assets.length ? `素材 ${tree.assets.length} 份：\n${lines.join('\n')}` : '素材库是空的。', refs: [] };
     }
     case 'read_asset': {
-      const detail = await getAssetDetail(client, { account, dossier, assetId: String(call.input.id ?? '') });
+      const resolved = await resolveAssetId(client, { account, dossier, ref: String(call.input.id ?? '') });
+      if ('error' in resolved) return { text: resolved.error, refs: [], ok: false };
+      const detail = await getAssetDetail(client, { account, dossier, assetId: resolved.id });
       const version =
         (call.input.version !== undefined
           ? detail.versionList.find((item) => item.n === Number(call.input.version))
@@ -1214,32 +1224,45 @@ export async function runTool(
       const shotPath = join(tmpdir(), `rl-look-${randomUUID()}.png`);
       let description = '';
       let imageBase64: string | null = null;
-      try {
+      let timedOut = false;
+      const capture = async (): Promise<void> => {
         const { chromium } = await import('playwright');
         const browser = await chromium.launch({ headless: true });
         try {
           const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
           await context.addCookies([{ name: 'rl_session', value: token, domain: new URL(base).hostname, path: '/' }]);
           const page = await context.newPage();
-          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-          await page.waitForTimeout(5000);
-          // page.screenshot 会等字体加载完，有的字体在无头浏览器里一直不结束；直接用 CDP 截，不等字体
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+          await page.waitForTimeout(3000);
+          // page.screenshot 会等字体加载完；有的字体在无头浏览器里一直不结束，直接用 CDP 截
           const cdp = await context.newCDPSession(page);
           const shot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
           await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
         } finally {
-          await browser.close();
+          await browser.close().catch(() => undefined);
         }
-        const bytes = new Uint8Array(await readFile(shotPath));
-        if (direct) imageBase64 = Buffer.from(bytes).toString('base64');
-        else {
-          const { describeBoard } = await import('./board-vision');
-          description = await describeBoard(defsVision!, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
+      };
+      try {
+        // look 必须在有限时间内给话：截图 30 秒还没完就直说看不了，不让作者等 99 秒。
+        const result = await Promise.race([
+          capture().then(() => 'ok' as const),
+          new Promise<'timeout'>((done) => setTimeout(() => done('timeout'), 30_000)),
+        ]);
+        if (result === 'timeout') {
+          timedOut = true;
+        } else {
+          const bytes = new Uint8Array(await readFile(shotPath));
+          if (direct) imageBase64 = Buffer.from(bytes).toString('base64');
+          else {
+            const { describeBoard } = await import('./board-vision');
+            description = await describeBoard(defsVision!, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
+          }
         }
       } finally {
         await sessionDb('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
         await unlink(shotPath).catch(() => undefined);
       }
+      if (timedOut) return { text: '看看板超时了（30 秒还没截完），这一轮先不看图；可以直接文字问我，或稍后再试。', refs: [], ok: false };
       if (imageBase64) return { text: '页面截图见附图。', refs: [], image: { mime: 'image/png', base64: imageBase64 } };
       return { text: `页面截图（读完已删）：\n${description}`, refs: [] };
     }
