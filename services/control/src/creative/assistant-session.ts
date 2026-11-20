@@ -917,9 +917,22 @@ export async function runTool(
       if (!placeId) return { text: '要指定是哪个地点。', refs: [] };
       const place = world.entities.find((item) => item.id === placeId);
       const existingRoom = place?.place?.room ?? null;
-      const roomInput = call.input.room as { outline?: [number, number][]; height?: number } | undefined;
+      let roomInput = call.input.room as { outline?: [number, number][]; height?: number } | string | undefined;
+      // 模型偶尔还是把对象写成 JSON 字符串：能解析就解析，别让它和 schema 打架。
+      if (typeof roomInput === 'string') {
+        try {
+          roomInput = JSON.parse(roomInput) as { outline?: [number, number][]; height?: number };
+        } catch {
+          roomInput = undefined;
+        }
+      }
+      const templateNameEarly = call.input.template ? String(call.input.template) : '';
+      // 套模板但地点还没有房间：给一个 8×6 米的默认房间，至少让白模能摆出来。
+      const templateRoom = templateNameEarly
+        ? { outline: [[-4, -3], [4, -3], [4, 3], [-4, 3]] as [number, number][], height: 3 }
+        : null;
       // 契约 §13.8：地点已有房间时不许再用提议里的 room 覆盖
-      const room = existingRoom ?? (roomInput?.outline && roomInput.height ? { outline: roomInput.outline, height: roomInput.height } : null);
+      const room = existingRoom ?? (roomInput?.outline && roomInput.height ? { outline: roomInput.outline, height: roomInput.height } : templateRoom);
       if (!room) {
         return {
           text: '这个地点还没有房间几何（place.room）。可以在这次提议里带 room: { outline, height }，或者先让作者定房间。',
@@ -973,7 +986,7 @@ export async function runTool(
       const solved = solveLayout(room, items, fixed, shell);
       const ops: unknown[] = [];
       // 只在原来没有房间时补；用专门的 op，不动 place 的其他字段
-      if (!existingRoom && roomInput?.outline && roomInput.height)
+      if (!existingRoom && room && (roomInput?.outline && roomInput.height || templateRoom))
         ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: place?.place?.room?.origin ?? null, heading: place?.place?.room?.heading ?? 0 } });
       const templateKeys = new Set(templatePrims.map((prim) => prim.label));
       const keptTemplate = fixed.filter((prim) => !prim.key || !templateKeys.has(prim.key));
@@ -1639,7 +1652,7 @@ async function createProposal(
   return {
     ok: true,
     step: '交了提议，画在看板上',
-    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。实际包含：${actual}。${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
+    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。${counts.person || counts.place || counts.item || counts.org || counts.event ? `实际包含：${actual}。` : ''}${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
     refs,
   };
 }
@@ -1907,22 +1920,19 @@ export type CreativeToolManifestEntry = {
   description: string;
   label: string;
   timeoutMs: number;
-  parameters: Record<string, { type: string; description?: string; required?: boolean }>;
+  /** 原样保留嵌套 schema（object 的 properties/required、array 的 items），只补一个 required 标记。 */
+  parameters: Record<string, Record<string, unknown>>;
 };
 
 /** 把 Anthropic 风格的 input_schema 转成 DSH 插件的扁平参数表。 */
 export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): CreativeToolManifestEntry[] {
   const tools = CREATIVE_ROLE_TOOLS[role] ?? TOOLS_ADVISOR;
   return tools.map((tool) => {
-    const schema = tool.input_schema as { properties?: Record<string, { type?: string; description?: string; enum?: unknown[] }>; required?: string[] };
+    const schema = tool.input_schema as { properties?: Record<string, Record<string, unknown>>; required?: string[] };
     const required = new Set(schema.required ?? []);
     const parameters: CreativeToolManifestEntry['parameters'] = {};
     for (const [name, field] of Object.entries(schema.properties ?? {})) {
-      parameters[name] = {
-        type: field.type === 'integer' ? 'integer' : field.type === 'number' ? 'number' : field.type === 'boolean' ? 'boolean' : field.type === 'array' ? 'array' : 'string',
-        ...(field.description ? { description: field.description } : {}),
-        ...(required.has(name) ? { required: true } : {}),
-      };
+      parameters[name] = { ...field, ...(required.has(name) ? { required: true } : {}) };
     }
     return {
       name: tool.name,

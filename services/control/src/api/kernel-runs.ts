@@ -205,7 +205,7 @@ export function registerKernelRuns(
     const tools = creativeToolManifest(role).map((tool) => {
       const properties: Record<string, { type: string; title?: string; enum?: string[]; description?: string }> = {};
       for (const [key, value] of Object.entries(tool.parameters))
-        properties[key] = { type: value.type, ...(value.description ? { description: value.description } : {}) };
+        properties[key] = { type: String(value.type ?? 'string'), ...(typeof value.description === 'string' ? { description: value.description } : {}) };
       return {
         id: `tool:${tool.name}`,
         kind: "tool" as const,
