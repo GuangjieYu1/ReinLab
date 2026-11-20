@@ -329,6 +329,9 @@ export async function syncPersonAssetVersion(
     refs: [{ userType: 'entity', userId: input.entityId, role: '立绘', label: `人物 ${entity?.name ?? ''}` }],
   });
   const label: Record<string, string> = { portrait: '立绘', front: '前', side: '侧', back: '背' };
+  const savedViews = Object.values(input.version.views).filter((cell) => cell?.state === 'saved' && cell.url);
+  const totalCost = (input.version as { cost?: { value: number | null; known: boolean } }).cost;
+  const perViewCost = totalCost?.known && totalCost.value !== null && savedViews.length ? Number((totalCost.value / savedViews.length).toFixed(6)) : null;
   for (const [view, cell] of Object.entries(input.version.views)) {
     if (cell?.state !== 'saved' || !cell.url) continue;
     const fileId = cell.url.split('/').pop();
@@ -340,7 +343,8 @@ export async function syncPersonAssetVersion(
       fileId,
       view: label[view] ?? view,
       legacyVersionId: input.version.id,
-      actor: 'system',
+      actor: 'ai',
+      ...(perViewCost !== null ? { costCny: perViewCost, costKnown: true } : { costKnown: Boolean(totalCost?.known) }),
     });
   }
   // 当前版固定到这一版的立绘，和人物卡片的选中版对齐。
@@ -529,6 +533,8 @@ export async function addAssetFileVersion(
     legacyVersionId?: string | null;
     actor?: string;
     mime?: string | null;
+    costCny?: number | null;
+    costKnown?: boolean;
   },
 ): Promise<{ versionId: string; n: number; mime: string }> {
   const mime = input.mime ?? (await mimeOfFile(client, input.account, input.dossier, input.fileId));
@@ -537,9 +543,9 @@ export async function addAssetFileVersion(
   );
   const row = (
     await client.query<{ id: string }>(
-      `insert into asset_version(asset_id,n,parent_version_id,storage,file_id,mime,view,actor,legacy_version_id)
-       values($1,$2,null,'file',$3,$4,$5,$6,$7) returning id`,
-      [input.assetId, n, input.fileId, mime, input.view ?? null, input.actor ?? 'system', input.legacyVersionId ?? null],
+      `insert into asset_version(asset_id,n,parent_version_id,storage,file_id,mime,view,actor,legacy_version_id,cost_cny,cost_known)
+       values($1,$2,null,'file',$3,$4,$5,$6,$7,$8,$9) returning id`,
+      [input.assetId, n, input.fileId, mime, input.view ?? null, input.actor ?? 'system', input.legacyVersionId ?? null, input.costCny ?? null, Boolean(input.costKnown)],
     )
   ).rows[0]!;
   await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [input.assetId, row.id]);

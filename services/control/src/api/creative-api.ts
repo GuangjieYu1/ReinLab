@@ -40,7 +40,7 @@ import { paintBasemap } from '../creative/basemap-paint';
 import { appendConceptArt, conceptPrompt, deriveLocalMap, localMapOf } from '../creative/map-art';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
 import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
-import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
+import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
@@ -396,7 +396,16 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             : { userType: 'place', userId: target, role: '原画', label: `地点 ${loaded.name}` },
         ],
       });
-      await addAssetFileVersion(client, { account, dossier, assetId, fileId: file.fileId, mime: output.mime, actor: 'ai' });
+      await addAssetFileVersion(client, {
+        account,
+        dossier,
+        assetId,
+        fileId: file.fileId,
+        mime: output.mime,
+        actor: 'ai',
+        ...(output.cost?.known && output.cost.value !== null ? { costCny: output.cost.value, costKnown: true } : { costKnown: Boolean(output.cost?.known) }),
+      });
+      await mirrorAssetById(client, { account, dossier, assetId }).catch(() => undefined);
       return c.json({ revision: result.revision, art, url: file.url, map, cost: output.cost, assetId });
     });
   });

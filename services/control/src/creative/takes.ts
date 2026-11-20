@@ -411,7 +411,16 @@ export async function runTake(
         refs: [{ userType: 'shot', userId: shot.id, role: '出片', label: `镜头 ${shot.n}` }],
       });
       const fileId = file.url.split('/').pop();
-      if (fileId) await addAssetFileVersion(client, { account, dossier, assetId, fileId, mime: 'video/mp4', actor: 'ai' });
+      if (fileId)
+        await addAssetFileVersion(client, {
+          account,
+          dossier,
+          assetId,
+          fileId,
+          mime: 'video/mp4',
+          actor: 'ai',
+          ...(cost?.known && cost.value !== null ? { costCny: cost.value, costKnown: true } : { costKnown: Boolean(cost?.known) }),
+        });
     }).catch(() => undefined);
     await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', cost);
   } catch (error) {
