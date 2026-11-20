@@ -23,7 +23,24 @@ export default function AssetPanel({ adapter, assetId, readOnly, onChanged }: { 
   if (!d) return <div className="cw-pane"><p className="cw-muted">载入中…</p></div>;
 
   const deleted = d.status === 'deleted';
-  const use = (v: AssetVersion) => act(async () => { await adapter.setAssetCurrent(d.id, v.id); return `已改用 v${v.n}，没有产生新版本。`; });
+  // 人物形象自己记着「选中哪一版」，和素材库的当前版是两份数据：切版时顺手把引用它的人物也切到含这张图的那一版
+  const syncPeople = async (v: AssetVersion) => {
+    let missed = 0;
+    for (const r of d.refs.filter(x => x.userType === 'entity' && !x.pinnedVersionId)) {
+      try {
+        const pa = await adapter.asset(r.userId);
+        const hit = pa.versions.find(pv => Object.values(pv.views).some(img => img?.url && img.url === v.url));
+        if (!hit) { missed++; continue; }
+        if (pa.selectedVersionId !== hit.id) await adapter.selectAsset(r.userId, hit.id);
+      } catch { missed++; }
+    }
+    return missed;
+  };
+  const use = (v: AssetVersion) => act(async () => {
+    await adapter.setAssetCurrent(d.id, v.id);
+    const missed = await syncPeople(v);
+    return `已改用 v${v.n}，没有产生新版本。${missed ? `有 ${missed} 处人物卡片没跟着换（找不到含这张图的形象版本）。` : ''}`;
+  });
   const remove = (force: boolean) => act(async () => {
     try { await adapter.deleteAsset(d.id, force); }
     catch (e) {
