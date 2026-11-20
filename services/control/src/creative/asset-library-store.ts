@@ -343,6 +343,14 @@ export async function syncPersonAssetVersion(
       actor: 'system',
     });
   }
+  // 当前版固定到这一版的立绘，和人物卡片的选中版对齐。
+  const portrait = (
+    await client.query<{ id: string }>(
+      "select id from asset_version where asset_id=$1 and legacy_version_id=$2 and view='立绘' order by n desc limit 1",
+      [assetId, input.version.id],
+    )
+  ).rows[0];
+  if (portrait) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [assetId, portrait.id]);
   await mirrorAssetById(client, { account: input.account, dossier: input.dossier, assetId });
 }
 /** 把一份素材的所有文件版本硬链接进镜像目录（失败退回复制）。 */
