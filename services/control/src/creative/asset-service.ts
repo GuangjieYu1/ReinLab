@@ -339,7 +339,7 @@ export async function runAssetVersion(
       const latest = doc?.versions?.find((item) => item.id === versionId);
       // 刚出完的这一版默认就是选用版：不进素材库的人也能在人物卡片上看到形象。
       const personAsset = await readAsset(client, account, dossier, entityId);
-      if (!personAsset.selectedVersionId) await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
+      if (personAsset.selectedVersionId !== versionId) await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
       if (latest) await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest });
     }
   }).catch(() => undefined);
