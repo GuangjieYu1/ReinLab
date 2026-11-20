@@ -410,6 +410,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     const trash: ExplorerSection[] = deletedAssets.length ? [{ id: 'deleted', title: '已删除', count: deletedAssets.length, folded: true,
       body: <div className="dv-xp-list">{deletedAssets.map(a => <button key={a.id} aria-current={selAsset?.id === a.id || undefined} onClick={() => openAsset(a)}>
         <b>{a.name}</b><small>{assetTree.folders.find(f => f.id === a.folderId)?.path ?? ''} · 点开可恢复</small></button>)}</div> }] : [];
+    if (!folderSections.length && !trash.length) return [{ id: 'empty', title: '素材库', body: <div className="dv-xp-list"><small>这个档案的素材库还没建好，出过的立绘和原画暂时不在这里。人物卡片和地点卡片上仍然能看到它们。</small><button className="rh-btn" onClick={reloadAssets}>重新读取</button></div> }];
     return [...folderSections, ...trash];
   })() : assetErr ? [{ id: 'err', title: '载入失败', body: <div className="dv-xp-list"><small>{assetErr}</small><button className="rh-btn" onClick={reloadAssets}>重试</button></div> }]
     : [{ id: 'loading', title: '素材库', body: <div className="dv-xp-list"><small>载入中…</small></div> }];
