@@ -51,17 +51,21 @@ export function apply(ctx, config) {
   const tools = (() => {
     if (typeof config.toolsFile === "string" && config.toolsFile.trim() !== "") {
       try {
-        
-        return JSON.parse(readFileSync(config.toolsFile, "utf8"));
-      } catch {
-        // 控制面没写清单时退回在线取；注册是同步的，取不到就只打日志。
-        return [];
+        const parsed = JSON.parse(readFileSync(config.toolsFile, "utf8"));
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          console.error(JSON.stringify({ code: "CREATIVE_TOOLS_EMPTY_FILE", toolsFile: config.toolsFile }));
+        }
+        return parsed;
+      } catch (error) {
+        console.error(JSON.stringify({ code: "CREATIVE_TOOLS_LOAD_FAILED", toolsFile: config.toolsFile, message: String(error?.message ?? error).slice(0, 200) }));
+        throw error;
       }
     }
     return [];
   })();
   if (!tools.length) console.error(JSON.stringify({ code: "CREATIVE_TOOLS_EMPTY", toolsFile: config.toolsFile ?? null }));
   for (const tool of tools) {
+    try {
     ctx.tools.register(
       defineTool({
         name: tool.name,
@@ -89,6 +93,10 @@ export function apply(ctx, config) {
         },
       }),
     );
+    } catch (error) {
+      console.error(JSON.stringify({ code: "CREATIVE_TOOL_REGISTER_FAILED", tool: tool?.name ?? null, message: String(error?.message ?? error).slice(0, 300) }));
+      throw error;
+    }
   }
 
 }

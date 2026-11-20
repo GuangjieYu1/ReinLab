@@ -1927,7 +1927,31 @@ export type CreativeToolManifestEntry = {
   parameters: Record<string, Record<string, unknown>>;
 };
 
-/** 把 Anthropic 风格的 input_schema 转成 DSH 插件的扁平参数表。 */
+/** Anthropic JSON Schema → DSH 参数 DSL：嵌套 required 数组变成子项 required:true。 */
+function toDshParam(field: Record<string, unknown>, required = false): Record<string, unknown> {
+  const { properties, required: requiredList, items, additionalProperties, oneOf, minItems, maxItems, ...rest } = field;
+  const type = field.type ?? (oneOf ? undefined : 'string');
+  const out: Record<string, unknown> = { ...rest, ...(type ? { type } : {}), ...(required ? { required: true } : {}) };
+  if (oneOf && Array.isArray(oneOf)) {
+    out.oneOf = oneOf.map((branch) => toDshParam(branch as Record<string, unknown>));
+    return out;
+  }
+  if (type === 'object') {
+    const requiredNames = new Set(Array.isArray(requiredList) ? (requiredList as string[]) : []);
+    out.additionalProperties = additionalProperties === true;
+    if (properties && typeof properties === 'object')
+      out.properties = Object.fromEntries(
+        Object.entries(properties as Record<string, Record<string, unknown>>).map(([key, value]) => [
+          key,
+          toDshParam(value, requiredNames.has(key)),
+        ]),
+      );
+  }
+  if (type === 'array' && items && typeof items === 'object') out.items = toDshParam(items as Record<string, unknown>);
+  return out;
+}
+
+/** 把 Anthropic 风格的 input_schema 转成 DSH 插件的参数表（递归，保留对象/数组）。 */
 export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): CreativeToolManifestEntry[] {
   const tools = CREATIVE_ROLE_TOOLS[role] ?? TOOLS_ADVISOR;
   return tools.map((tool) => {
@@ -1935,7 +1959,7 @@ export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): C
     const required = new Set(schema.required ?? []);
     const parameters: CreativeToolManifestEntry['parameters'] = {};
     for (const [name, field] of Object.entries(schema.properties ?? {})) {
-      parameters[name] = { ...field, ...(required.has(name) ? { required: true } : {}) };
+      parameters[name] = toDshParam(field as Record<string, unknown>, required.has(name));
     }
     return {
       name: tool.name,
