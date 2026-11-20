@@ -419,9 +419,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const selName = sel ? look.entities.get(sel.id)?.name : undefined;
   const personNames = [...(sel?.kind === 'person' && selName ? [selName] : []), ...persons.map(p => p.name).filter(n => n !== (sel?.kind === 'person' ? selName : undefined))];
   const artTargets = [...(sel?.kind === 'place' && selName ? [selName] : []), '整张世界地图', ...places.map(p => p.name).filter(n => n !== (sel?.kind === 'place' ? selName : undefined))];
-  // 出立绘一次画四张（立绘 + 前 / 侧 / 背），清单里的 ¥0.3 是一张的价，按四张报
-  const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, costCny: c.costCny != null ? Math.round(c.costCny * 4 * 10) / 10 : null, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
-    : c.id === 'workflow:concept-art' ? { ...c, label: '地点原画', hint: '给地点或整张世界地图画一张概念原画', keys: [...(c.keys ?? []), '原画', '场景', '地点', '概念美术', '画'], params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
+  const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
+    : c.id === 'workflow:concept-art' ? { ...c, params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
     : c).filter(c => c.id !== 'workflow:portrait' || personNames.length > 0);
   const yuan = (x: { value: number | null; known: boolean } | null | undefined) => x?.known && x.value != null ? `¥${x.value.toFixed(2)}` : '花费未知';
   const runWorkflow = async (id: string, args: Record<string, string>): Promise<string> => {
@@ -464,7 +463,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const hard = conflicts.filter(c => c.severity === 'hard').length, sus = conflicts.length - hard;
   const pending = snap?.proposals.length ?? 0;
   const empty = snap && !snap.entities.length && !snap.events.length;
-  const title = dossier?.title ?? snap?.world.title ?? '世界观';
+  const title = snap?.world.title ?? dossier?.title ?? '世界观';
 
   if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
   if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} />;
