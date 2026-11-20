@@ -66,3 +66,70 @@ PUT …/entities/ba6b5889…/asset/selected {"versionId":"v_e5b7e7aa-a9b"}
 - 回填的老素材缺 `legacy_version_id`；视频下载和镜头产出没测（交付说明里已写）。
 
 修完后告诉 Claude，在新档案上重跑第 2–5 步。
+
+---
+
+# 第 2 轮（11-20，DSH 提交 15d812c / cd24132 / 9e99b0b 之后）
+
+复用档案 `1fdfab06`，再出一套林岚立绘（¥1.2，已记账）。
+
+| # | 结果 |
+|---|---|
+| 2 | **部分通过**：新一套出完，人物 `selectedVersionId` 自动指向新一套 ✓；素材库一套 = 1 个版本 ✓；但这一套只有 2 张取回（见问题 A） |
+| 3 | 通过：`地图/概念美术/雾港.v1.jpg` 在镜像里，是 1024×1536 的 JPEG |
+| 4 | 通过：素材库从第 2 套切到第 1 套 → 人物 `selectedVersionId` = `v_e5b7e7aa`，卡片立绘 = 第 1 套立绘（`…eb37a32f1245`） |
+| 5 | 通过：人物选第 2 套（`v_3bafe9ca-2b6`）→ 素材库当前版跳到第 2 套 |
+
+切换逻辑两个方向都对了。剩下的问题都和「取回」有关。
+
+## 要修
+
+### A. 取回失败后，素材库和花费都不完整
+
+第 2 套 `v_3bafe9ca-2b6`（provider volcengine-ark，model doubao-seedream-5-0-pro）出完时：
+
+```
+back saved / front saved / side unsaved / portrait unsaved
+```
+
+side 和 portrait 的 url 还是方舟的临时地址（`ark-acg-cn-beijing.tos-cn-beijing.volces.com/...`），图是出了的。调用 `POST …/asset/versions/v_3bafe9ca-2b6/retry` 之后：
+
+```
+side     saved    …9c3f2cb1626b
+portrait unsaved  failure: 「还是取不回来：图取不回来：fetch failed」
+```
+
+连带问题：
+
+1. **立绘取不回来 → 人物卡片没有形象。** 选中第 2 套时，`person.portrait` 不存在。素材当前版退成了 `背`（`current.view = 背`）。没取回的那张最好不要自动变成选中版，或者卡片退回上一套能用的立绘。
+2. **重试取回后不同步素材库。** 人物这边 side 已经是 saved，但 `GET /assets/bee66c89…` 的 v2 `files` 仍然只有 `['背','前']`，没有侧。`retryUnsaved` 只写了 `creative_person_asset`，没有调用 `syncPersonAssetVersion` 和 `mirrorAssetById`。
+3. **花费按取回张数算，少记了。** 4 张都出了（方舟按出图计费），v2 记的是 `{value:0.6, known:true}`。出了但没取回的图也花了钱，应该记 ¥1.2。
+4. 方舟临时地址有过期时间（`X-Tos-Expires`）。立绘这张一直取不回来的原因要查（`fetch failed`，不是 4xx）。过期以后就只能重新付费出图了。
+
+### B. 镜像目录残留旧口径的文件，而且和新文件撞名
+
+`~/ReinLab素材/验收 · 改名后/原画/人物/`：
+
+```
+inode     文件
+73471432  林岚.v1.侧.jpg
+73471432  林岚.v2.侧.jpg    ← 和 v1.侧 是同一个文件
+73471369  林岚.v1.前.jpg
+73471369  林岚.v3.前.jpg    ← 第 1 轮「一视图一版本」留下的
+73471330  林岚.v1.立绘.jpg
+73471330  林岚.v4.立绘.jpg  ← 同上
+73493245  林岚.v2.前.jpg
+73493330  林岚.v2.背.jpg
+```
+
+聚合成「一套一版本」之后，旧的 `v2.侧`、`v3.前`、`v4.立绘` 没有清掉。其中 `v2.侧` 正好和第 2 套的侧撞名，用户在 Finder 里看到的「第 2 套侧面」其实是第 1 套的。`mirrorAssetById` 要清掉这个素材不再对应的镜像文件。
+
+### C. 聚合后的旧版本花费仍是未知
+
+素材 v1（第 1 套，由第 1 轮的 4 个视图版本聚合）：`cost {value:null, known:false}`，`actor: system`。人物那边同一套记的是 `{value:1.2, known:true}`。聚合时可以用人物版本的 cost。
+
+## 修完后重跑
+
+- 在新档案出一套立绘，确认 4 张都 saved，素材 `files` 4 张，cost ¥1.2。
+- 如果能模拟取回失败（不花钱），验 A.1–A.3：卡片不变空，重试后素材库和镜像补齐，花费按出图张数记。
+- 看镜像目录没有残留和撞名。
