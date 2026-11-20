@@ -7,6 +7,7 @@ import type pg from 'pg';
 import type { SceneCut, Shot, ShotTake } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
+import { addAssetFileVersion, upsertAsset } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { readImage, saveImage } from './image/store';
@@ -398,6 +399,20 @@ export async function runTake(
     const cost = videoCost(seedance, result.usage, true);
     await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl, cost });
     await recordCreativeAction(db, account, dossier, `出片：镜 ${shot.n} → 候选 ${take.n}`, { shotId: shot.id, takeId }).catch(() => undefined);
+    await db.withAccount(account, async (client) => {
+      const assetId = await upsertAsset(client, {
+        account,
+        dossier,
+        legacyRef: `shot_take:${shot.id}`,
+        folder: '视频/出片',
+        name: `镜 ${shot.n}`,
+        kind: 'video',
+        source: 'ai',
+        refs: [{ userType: 'shot', userId: shot.id, role: '出片', label: `镜头 ${shot.n}` }],
+      });
+      const fileId = file.url.split('/').pop();
+      if (fileId) await addAssetFileVersion(client, { account, dossier, assetId, fileId, mime: 'video/mp4', actor: 'ai' });
+    }).catch(() => undefined);
     await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', cost);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

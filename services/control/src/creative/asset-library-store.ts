@@ -14,6 +14,7 @@ export async function listAssetTree(
   client: pg.PoolClient,
   input: { account: string; dossier: string; status?: 'active' | 'deleted' },
 ): Promise<AssetTree> {
+  await ensureDefaultFolders(client, input.dossier);
   const status = input.status ?? 'active';
   const folders = (
     await client.query<AssetFolder & { count: string }>(
@@ -295,38 +296,41 @@ export async function createAssetFolder(
 /** 41：人物出新版后，把新视图同步进已迁移的 asset（旧写入路径也能出现在素材库）。 */
 export async function syncPersonAssetVersion(
   client: pg.PoolClient,
-  input: { dossier: string; entityId: string; version: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> } },
+  input: { account: string; dossier: string; entityId: string; version: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> } },
 ): Promise<void> {
-  const asset = (
-    await client.query<{ id: string; current_version_id: string | null }>(
-      'select id, current_version_id from asset where dossier_id=$1 and legacy_ref=$2',
-      [input.dossier, `creative_person_asset:${input.entityId}`],
+  const entity = (
+    await client.query<{ name: string }>(
+      "select e->>'name' name from creative_world w, jsonb_array_elements(w.document->'entities') e where w.dossier_id=$1 and e->>'id'=$2",
+      [input.dossier, input.entityId],
     )
   ).rows[0];
-  if (!asset) return;
+  const assetId = await upsertAsset(client, {
+    account: input.account,
+    dossier: input.dossier,
+    legacyRef: `creative_person_asset:${input.entityId}`,
+    folder: '原画/人物',
+    name: entity?.name ?? '人物',
+    kind: 'image',
+    source: 'ai',
+    refs: [{ userType: 'entity', userId: input.entityId, role: '立绘', label: `人物 ${entity?.name ?? ''}` }],
+  });
   const label: Record<string, string> = { portrait: '立绘', front: '前', side: '侧', back: '背' };
-  let last = asset.current_version_id;
   for (const [view, cell] of Object.entries(input.version.views)) {
     if (cell?.state !== 'saved' || !cell.url) continue;
     const fileId = cell.url.split('/').pop();
     if (!fileId) continue;
-    const next = Number(
-      (
-        await client.query<{ n: string }>('select coalesce(max(n),0)+1 n from asset_version where asset_id=$1', [asset.id])
-      ).rows[0]?.n ?? 1,
-    );
-    const row = (
-      await client.query<{ id: string }>(
-        `insert into asset_version(asset_id,n,parent_version_id,storage,file_id,mime,view,actor)
-         values($1,$2,$3,'file',$4,'image/png',$5,'system') returning id`,
-        [asset.id, next, last, fileId, label[view] ?? view],
-      )
-    ).rows[0]!;
-    last = row.id;
+    await addAssetFileVersion(client, {
+      account: input.account,
+      dossier: input.dossier,
+      assetId,
+      fileId,
+      view: label[view] ?? view,
+      legacyVersionId: input.version.id,
+      actor: 'system',
+    });
   }
-  if (last) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [asset.id, last]);
+  await mirrorAssetById(client, { account: input.account, dossier: input.dossier, assetId });
 }
-
 /** 把一份素材的所有文件版本硬链接进镜像目录（失败退回复制）。 */
 export async function mirrorAssetById(
   client: pg.PoolClient,
@@ -371,4 +375,171 @@ export async function mirrorAssetById(
     }
   }
   return linked;
+}
+
+export const DEFAULT_FOLDERS: { path: string; accepts: string[] }[] = [
+  { path: '原画', accepts: ['image'] },
+  { path: '地图', accepts: ['geo', 'image'] },
+  { path: '视频', accepts: ['video', 'image'] },
+  { path: '文本', accepts: ['text'] },
+  { path: '导入', accepts: ['image', 'geo', 'text', 'video', 'audio', 'model'] },
+];
+
+/** 新档案/老档案读素材树时都先补好固定第一层（幂等）。 */
+export async function ensureDefaultFolders(client: pg.PoolClient, dossier: string): Promise<void> {
+  for (const folder of DEFAULT_FOLDERS) {
+    await client.query(
+      `insert into asset_folder(dossier_id,bench,path,label,depth,fixed,accepts)
+       values($1,'creative',$2,$2,1,true,$3::text[])
+       on conflict (dossier_id,path) do update set fixed=true, accepts=excluded.accepts`,
+      [dossier, folder.path, folder.accepts],
+    );
+  }
+}
+
+export async function ensureFolderPath(client: pg.PoolClient, dossier: string, path: string): Promise<string> {
+  const segments = path.split('/');
+  let parent: string | null = null;
+  for (let depth = 1; depth <= segments.length; depth += 1) {
+    const current = segments.slice(0, depth).join('/');
+    const label = segments[depth - 1]!;
+    const row = (
+      await client.query<{ id: string }>(
+        `insert into asset_folder(dossier_id,bench,path,label,depth,fixed,accepts)
+         values($1,'creative',$2,$3,$4,false,'{}')
+         on conflict (dossier_id,path) do update set label=excluded.label returning id`,
+        [dossier, current, label, depth],
+      )
+    ).rows[0]!;
+    parent = row.id;
+  }
+  return parent!;
+}
+
+const mimeOfFile = async (client: pg.PoolClient, account: string, dossier: string, fileId: string): Promise<string> => {
+  const row = (
+    await client.query<{ mime: string }>(
+      'select mime from creative_image_file where account_id=$1 and dossier_id=$2 and file_id=$3',
+      [account, dossier, fileId],
+    )
+  ).rows[0];
+  return row?.mime ?? 'application/octet-stream';
+};
+
+/** 生成/导入的出口统一走这里：没有就建，有就加一版。 */
+export async function upsertAsset(
+  client: pg.PoolClient,
+  input: {
+    account: string;
+    dossier: string;
+    legacyRef: string;
+    folder: string;
+    name: string;
+    kind: string;
+    source: 'user' | 'ai' | 'found';
+    refs?: { userType: string; userId: string; role: string; label: string }[];
+  },
+): Promise<string> {
+  await ensureDefaultFolders(client, input.dossier);
+  const folderId = await ensureFolderPath(client, input.dossier, input.folder);
+  let asset = (
+    await client.query<{ id: string }>('select id from asset where dossier_id=$1 and legacy_ref=$2', [input.dossier, input.legacyRef])
+  ).rows[0];
+  if (!asset) {
+    let name = input.name;
+    for (let attempt = 2; ; attempt += 1) {
+      const clash = await client.query('select 1 from asset where dossier_id=$1 and folder_id=$2 and name=$3 and status=$4', [
+        input.dossier,
+        folderId,
+        name,
+        'active',
+      ]);
+      if (!clash.rowCount) break;
+      name = `${input.name} (${attempt})`;
+    }
+    asset = (
+      await client.query<{ id: string }>(
+        `insert into asset(dossier_id,folder_id,name,kind,source,legacy_ref,created_by)
+         values($1,$2,$3,$4,$5,$6,'system') returning id`,
+        [input.dossier, folderId, name, input.kind, input.source, input.legacyRef],
+      )
+    ).rows[0]!;
+  } else {
+    await client.query('update asset set folder_id=$2, updated_at=now() where id=$1', [asset.id, folderId]);
+  }
+  for (const ref of input.refs ?? []) {
+    const exists = await client.query(
+      'select 1 from asset_ref where asset_id=$1 and user_type=$2 and user_id=$3 and role=$4',
+      [asset.id, ref.userType, ref.userId, ref.role],
+    );
+    if (!exists.rowCount)
+      await client.query(
+        'insert into asset_ref(asset_id,version_id,user_type,user_id,role,label) values($1,null,$2,$3,$4,$5)',
+        [asset.id, ref.userType, ref.userId, ref.role, ref.label],
+      );
+  }
+  return asset.id;
+}
+
+export async function addAssetFileVersion(
+  client: pg.PoolClient,
+  input: {
+    account: string;
+    dossier: string;
+    assetId: string;
+    fileId: string;
+    view?: string | null;
+    legacyVersionId?: string | null;
+    actor?: string;
+    mime?: string | null;
+  },
+): Promise<{ versionId: string; n: number; mime: string }> {
+  const mime = input.mime ?? (await mimeOfFile(client, input.account, input.dossier, input.fileId));
+  const n = Number(
+    (await client.query<{ n: string }>('select coalesce(max(n),0)+1 n from asset_version where asset_id=$1', [input.assetId])).rows[0]?.n ?? 1,
+  );
+  const row = (
+    await client.query<{ id: string }>(
+      `insert into asset_version(asset_id,n,parent_version_id,storage,file_id,mime,view,actor,legacy_version_id)
+       values($1,$2,null,'file',$3,$4,$5,$6,$7) returning id`,
+      [input.assetId, n, input.fileId, mime, input.view ?? null, input.actor ?? 'system', input.legacyVersionId ?? null],
+    )
+  ).rows[0]!;
+  await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [input.assetId, row.id]);
+  return { versionId: row.id, n, mime };
+}
+
+/** 素材库切版 → 人物卡片的 selectedVersionId 跟着变。 */
+export async function syncPersonSelectionFromAsset(client: pg.PoolClient, input: { dossier: string; assetId: string; versionId: string }): Promise<void> {
+  const asset = (
+    await client.query<{ legacy_ref: string | null }>('select legacy_ref from asset where id=$1 and dossier_id=$2', [input.assetId, input.dossier])
+  ).rows[0];
+  if (!asset?.legacy_ref?.startsWith('creative_person_asset:')) return;
+  const entityId = asset.legacy_ref.slice('creative_person_asset:'.length);
+  const version = (
+    await client.query<{ legacy_version_id: string | null }>('select legacy_version_id from asset_version where id=$1', [input.versionId])
+  ).rows[0];
+  if (!version?.legacy_version_id) return;
+  await client.query(
+    `update creative_person_asset
+        set document = jsonb_set(document, '{selectedVersionId}', to_jsonb($3::text)), updated_at=now()
+      where account_id=(select account_id from creative_world where dossier_id=$1)
+        and dossier_id=$1 and entity_id=$2`,
+    [input.dossier, entityId, version.legacy_version_id],
+  );
+}
+
+/** 人物卡片选版 → 素材库当前版跟着变。 */
+export async function syncPersonSelectionToAsset(client: pg.PoolClient, input: { dossier: string; entityId: string; versionId: string }): Promise<void> {
+  const asset = (
+    await client.query<{ id: string }>('select id from asset where dossier_id=$1 and legacy_ref=$2', [
+      input.dossier,
+      `creative_person_asset:${input.entityId}`,
+    ])
+  ).rows[0];
+  if (!asset) return;
+  const version = (
+    await client.query<{ id: string }>('select id from asset_version where asset_id=$1 and legacy_version_id=$2', [asset.id, input.versionId])
+  ).rows[0];
+  if (version) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [asset.id, version.id]);
 }

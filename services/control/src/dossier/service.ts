@@ -8,6 +8,9 @@
 import type pg from "pg";
 import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
+import { rename } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 type Client = pg.PoolClient;
 
@@ -472,6 +475,25 @@ export async function updateDossier(
     text: noteText ?? `${who(via)}改了《${row.title}》`,
   });
   const detail = await getDossier(client, account, id);
+  if (row.bench === "creative" && patch.title !== undefined) {
+    // 41 修复：创作台改名后，世界标题和镜像目录跟着变（旧目录不留两份）。
+    const world = (
+      await client.query<{ title: string }>(
+        "select document->>'title' title from creative_world where account_id=$1 and dossier_id=$2",
+        [account, id],
+      )
+    ).rows[0];
+    const nextTitle = String(detail.title);
+    if (world && world.title !== nextTitle) {
+      await client.query(
+        "update creative_world set document=jsonb_set(document,'{title}',to_jsonb($3::text)), revision=revision+1, updated_at=now() where account_id=$1 and dossier_id=$2",
+        [account, id, nextTitle],
+      );
+      const base = join(homedir(), "ReinLab素材");
+      const safe = (value: string) => value.replace(/[\/\\:*?"<>|]/g, "_");
+      await rename(join(base, safe(world.title)), join(base, safe(nextTitle))).catch(() => undefined);
+    }
+  }
   emit(account, row.bench, { type: "dossier.changed", id, version: detail.version, change: "rename" });
   return detail;
 }

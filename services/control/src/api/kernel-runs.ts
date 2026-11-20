@@ -211,16 +211,37 @@ export function registerKernelRuns(
         kind: "tool" as const,
         label: tool.label,
         hint: tool.description.slice(0, 80),
-        keys: [],
+        keys: [tool.label, tool.name],
         params: { type: "object" as const, properties, required: Object.entries(tool.parameters).filter(([, value]) => value.required).map(([key]) => key) },
         costCny: null,
       };
     });
     const workflows = [
-      { id: "workflow:concept-art", label: "生成概念美术", hint: "按描述给当前地图出一张概念图", params: { type: "object", properties: { description: { type: "string", title: "描述" }, style: { type: "string", title: "风格" } }, required: ["description"] }, costCny: 0.3 },
-      { id: "workflow:paint-basemap", label: "重画手绘风", hint: "把当前架空底图重绘成手绘风", params: { type: "object", properties: { note: { type: "string", title: "备注" } } }, costCny: 0.3 },
-      { id: "workflow:portrait", label: "出立绘", hint: "给人物出一版立绘和三视图", params: { type: "object", properties: { entityId: { type: "string", title: "人物" } }, required: ["entityId"] }, costCny: 0.3 },
-    ].map((item) => ({ ...item, kind: "workflow" as const, keys: [] }));
+      {
+        id: "workflow:concept-art",
+        label: "地点原画",
+        hint: "按描述给当前地图/地点出一张原画",
+        keys: ["原画", "场景", "地点", "概念美术", "地图"],
+        params: { type: "object" as const, properties: { description: { type: "string", title: "描述" }, style: { type: "string", title: "风格" } }, required: ["description"] },
+        costCny: 0.3,
+      },
+      {
+        id: "workflow:paint-basemap",
+        label: "重画手绘风",
+        hint: "把当前架空底图重绘成手绘风",
+        keys: ["手绘", "底图", "地图", "重画"],
+        params: { type: "object" as const, properties: { note: { type: "string", title: "备注" } } },
+        costCny: 0.3,
+      },
+      {
+        id: "workflow:portrait",
+        label: "出立绘",
+        hint: "给人物出一版立绘和三视图（一次四张）",
+        keys: ["立绘", "人物", "形象", "原画"],
+        params: { type: "object" as const, properties: { entityId: { type: "string", title: "人物" } }, required: ["entityId"] },
+        costCny: 1.2,
+      },
+    ].map((item) => ({ ...item, kind: "workflow" as const }));
     return c.json({ commands: [...tools, ...workflows] });
   });
 

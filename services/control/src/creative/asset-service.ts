@@ -11,7 +11,7 @@ import type pg from 'pg';
 import type { AssetImage, PersonAsset, PersonAssetVersion, PersonView } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
-import { mirrorAssetById, syncPersonAssetVersion } from './asset-library-store';
+import { syncPersonAssetVersion, syncPersonSelectionToAsset } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { saveImage } from './image/store';
@@ -164,7 +164,7 @@ export async function startAssetVersion(
   const entity = state.document.entities.find((item) => item.id === entityId);
   if (!entity || entity.kind !== 'person') throw new ApiFailure('ENTITY_NOT_FOUND', 404, '没有这个人物。');
   const look = String(entity.person?.look ?? '').trim();
-  if (!look) throw new ApiFailure('LOOK_MISSING', 422, '先写外貌（person.look），再出形象。');
+  if (!look) throw new ApiFailure('LOOK_MISSING', 422, '先给这个人物写外貌（在人物详情或编辑里），再出形象。');
   const required = input.views?.length ? [...new Set(input.views)] : VIEWS;
   if (required.some((view) => !VIEWS.includes(view))) throw new ApiFailure('INVALID_INPUT', 400, '视图只能是 portrait/front/side/back。');
 
@@ -337,9 +337,7 @@ export async function runAssetVersion(
         )
       ).rows[0]?.document;
       const latest = doc?.versions?.find((item) => item.id === versionId);
-      if (latest) await syncPersonAssetVersion(client, { dossier, entityId, version: latest });
-      const migrated = (await client.query<{ id: string }>('select id from asset where dossier_id=$1 and legacy_ref=$2', [dossier, `creative_person_asset:${entityId}`])).rows[0];
-      if (migrated) await mirrorAssetById(client, { account, dossier, assetId: migrated.id }).catch(() => undefined);
+      if (latest) await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest });
     }
   }).catch(() => undefined);
 }
@@ -410,6 +408,7 @@ export async function selectVersion(
   if (versionId && !asset.versions.some((item) => item.id === versionId))
     throw new ApiFailure('VERSION_NOT_FOUND', 404, '这一版不在了。');
   const next: AssetDocument = { ...asset, selectedVersionId: versionId };
+  if (versionId) await syncPersonSelectionToAsset(client, { dossier, entityId, versionId });
   await saveAsset(client, account, dossier, next);
   const version = next.versions.find((item) => item.id === versionId);
   if (version) await emit(client, account, dossier, next, versionId!);

@@ -22,7 +22,7 @@ import { downloadVideo, LoginRequiredError } from './download';
 import { readImage, saveImage as saveCreativeImage } from './image/store';
 import { generateMap } from './basemap-gen';
 import { deleteLibraryItem, listLibrary, type LibraryItem } from './asset-library';
-import { assetIndexText, getAssetDetail, listAssetTree } from './asset-library-store';
+import { addAssetFileVersion, assetIndexText, getAssetDetail, listAssetTree, upsertAsset } from './asset-library-store';
 import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
@@ -1447,6 +1447,32 @@ export async function runTool(
         });
         if (defs.db && file.usage && (file.usage.inputTokens || file.usage.outputTokens))
           await recordBreakdownUsage(defs.db, account, dossier, defs.runId, file.usage);
+        // 41 修复：下载的视频也要进素材库（视频/参考）。
+        if (file.path) {
+          try {
+            const bytes = await readFile(file.path);
+            const saved = await saveCreativeImage(client, {
+              account,
+              dossier,
+              bytes: new Uint8Array(bytes),
+              mime: file.path.endsWith('.webm') ? 'video/webm' : 'video/mp4',
+              width: null,
+              height: null,
+            });
+            const assetId = await upsertAsset(client, {
+              account,
+              dossier,
+              legacyRef: `download:${file.name}`,
+              folder: '视频/参考',
+              name: String(call.input.note ?? file.name),
+              kind: 'video',
+              source: 'found',
+            });
+            await addAssetFileVersion(client, { account, dossier, assetId, fileId: saved.fileId, mime: file.path.endsWith('.webm') ? 'video/webm' : 'video/mp4', actor: 'advisor' });
+          } catch {
+            // 下载成功但登记失败：不挡这一轮
+          }
+        }
         return { text: downloadReplyOf(file), refs: [] };
       } catch (error) {
         if (error instanceof LoginRequiredError)
@@ -1567,10 +1593,30 @@ async function createProposal(
       for (const participant of event.participants ?? []) addRef('entity', participant.entityId || byName(participant.entityName));
     }
   }
+  // 回复里的数量按实际提交的 ops 算，不按模型嘴上说的。
+  const counts = { person: 0, place: 0, item: 0, org: 0, event: 0, other: 0 };
+  for (const op of proposal.ops as unknown as { op?: string; entity?: { kind?: string } }[]) {
+    if (op.op === 'entity.add') {
+      const kind = op.entity?.kind;
+      if (kind === 'person') counts.person += 1;
+      else if (kind === 'place') counts.place += 1;
+      else if (kind === 'item') counts.item += 1;
+      else if (kind === 'org') counts.org += 1;
+      else counts.other += 1;
+    } else if (op.op === 'event.add') counts.event += 1;
+    else counts.other += 1;
+  }
+  const actual = [
+    counts.person ? `${counts.person} 个人物` : '',
+    counts.place ? `${counts.place} 个地点` : '',
+    counts.item ? `${counts.item} 个物件` : '',
+    counts.org ? `${counts.org} 个组织` : '',
+    counts.event ? `${counts.event} 个事件` : '',
+  ].filter(Boolean).join('、') || '没有新增条目';
   return {
     ok: true,
     step: '交了提议，画在看板上',
-    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
+    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。实际包含：${actual}。${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
     refs,
   };
 }

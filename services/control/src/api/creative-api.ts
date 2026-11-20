@@ -40,7 +40,7 @@ import { paintBasemap } from '../creative/basemap-paint';
 import { appendConceptArt, conceptPrompt, deriveLocalMap, localMapOf } from '../creative/map-art';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
 import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
-import { assetDossier, createAssetFolder, getAssetDetail, listAssetTree, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset } from '../creative/asset-library-store';
+import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
@@ -381,7 +381,23 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         actor: 'user',
         note: `生成概念美术：${loaded.name} → 新图`,
       });
-      return c.json({ revision: result.revision, art, url: file.url, map, cost: output.cost });
+      // 41 修复：概念美术也要进素材库（地图/概念美术，引用指向地点或世界）。
+      const assetId = await upsertAsset(client, {
+        account,
+        dossier,
+        legacyRef: `concept_art:${target}`,
+        folder: '地图/概念美术',
+        name: loaded.name,
+        kind: 'image',
+        source: 'ai',
+        refs: [
+          target === 'world'
+            ? { userType: 'world', userId: 'world', role: '原画', label: `世界地图《${loaded.name}》` }
+            : { userType: 'place', userId: target, role: '原画', label: `地点 ${loaded.name}` },
+        ],
+      });
+      await addAssetFileVersion(client, { account, dossier, assetId, fileId: file.fileId, mime: output.mime, actor: 'ai' });
+      return c.json({ revision: result.revision, art, url: file.url, map, cost: output.cost, assetId });
     });
   });
 
@@ -833,6 +849,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     await database.withAccount(c.get('accountId'), async (client) => {
       const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
       await setCurrentVersion(client, { dossier, assetId: c.req.param('assetId'), versionId: body.versionId as string });
+      await syncPersonSelectionFromAsset(client, { dossier, assetId: c.req.param('assetId'), versionId: body.versionId as string });
     });
     return c.json({ ok: true });
   });
