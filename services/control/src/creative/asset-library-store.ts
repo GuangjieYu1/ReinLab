@@ -132,6 +132,17 @@ export async function getAssetDetail(
       [asset.id],
     )
   ).rows;
+  const legacyCosts = new Map<string, { value: number | null; known: boolean }>();
+  if (asset.legacy_ref?.startsWith('creative_person_asset:')) {
+    const entityId = asset.legacy_ref.slice('creative_person_asset:'.length);
+    const doc = (
+      await client.query<{ document: { versions?: { id: string; cost?: { value: number | null; known: boolean } }[] } }>(
+        'select document from creative_person_asset where account_id=$1 and dossier_id=$2 and entity_id=$3',
+        [input.account, input.dossier, entityId],
+      )
+    ).rows[0]?.document;
+    for (const version of doc?.versions ?? []) if (version.cost) legacyCosts.set(version.id, version.cost);
+  }
   // 41：人物一套形象 = 一个素材版本（多视图文件）；单图素材仍是一条。
   const groups: (typeof versions)[] = [];
   const byKey = new Map<string, (typeof versions)>();
@@ -147,8 +158,14 @@ export async function getAssetDetail(
   }
   const versionList: AssetVersion[] = groups.map((group, index) => {
     const representative = group.find((item) => item.view === '立绘') ?? group[0]!;
-    const known = group.every((item) => item.cost_known);
-    const total = known ? group.reduce((sum, item) => sum + Number(item.cost_cny ?? 0), 0) : null;
+    let known = group.every((item) => item.cost_known);
+    let total = known ? group.reduce((sum, item) => sum + Number(item.cost_cny ?? 0), 0) : null;
+    const legacyCost = group[0]?.legacy_version_id ? legacyCosts.get(group[0].legacy_version_id) : undefined;
+    // 人物这套形象的花费以人物版本为准（重试补图不会重复记，也不会按取回张数少记）。
+    if (legacyCost?.known && legacyCost.value !== null) {
+      known = true;
+      total = legacyCost.value;
+    }
     const files = group.map((item) => ({
       view: item.view,
       fileId: item.file_id ?? '',
@@ -174,7 +191,7 @@ export async function getAssetDetail(
       createdAt: representative.created_at,
     };
   });
-  const current = versionList.find((version) => version.files?.some((file) => file.fileId === (versions.find((item) => item.id === asset.current_version_id)?.file_id ?? ''))) ?? versionList.at(-1) ?? null;
+  const current = versionList.find((version) => groups[version.n - 1]?.some((row) => row.id === asset.current_version_id)) ?? versionList.at(-1) ?? null;
   const title = (
     await client.query<{ title: string }>("select document->>'title' title from creative_world where dossier_id=$1", [input.dossier])
   ).rows[0]?.title;
@@ -336,7 +353,7 @@ export async function createAssetFolder(
 /** 41：人物出新版后，把新视图同步进已迁移的 asset（旧写入路径也能出现在素材库）。 */
 export async function syncPersonAssetVersion(
   client: pg.PoolClient,
-  input: { account: string; dossier: string; entityId: string; version: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> } },
+  input: { account: string; dossier: string; entityId: string; version: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }>; cost?: { value: number | null; known: boolean } }; makeCurrent?: boolean },
 ): Promise<void> {
   const entity = (
     await client.query<{ name: string }>(
@@ -355,13 +372,24 @@ export async function syncPersonAssetVersion(
     refs: [{ userType: 'entity', userId: input.entityId, role: '立绘', label: `人物 ${entity?.name ?? ''}` }],
   });
   const label: Record<string, string> = { portrait: '立绘', front: '前', side: '侧', back: '背' };
-  const savedViews = Object.values(input.version.views).filter((cell) => cell?.state === 'saved' && cell.url);
-  const totalCost = (input.version as { cost?: { value: number | null; known: boolean } }).cost;
-  const perViewCost = totalCost?.known && totalCost.value !== null && savedViews.length ? Number((totalCost.value / savedViews.length).toFixed(6)) : null;
-  for (const [view, cell] of Object.entries(input.version.views)) {
-    if (cell?.state !== 'saved' || !cell.url) continue;
-    const fileId = cell.url.split('/').pop();
+  const savedViews = Object.entries(input.version.views).filter(([, cell]) => cell?.state === 'saved' && cell.url);
+  const totalCost = input.version.cost;
+  // 已经写过的视图不重复加；总花费只记一次，重试补图不再重复记。
+  const existing = (
+    await client.query<{ view: string | null; cost_cny: string | null; cost_known: boolean }>(
+      'select view,cost_cny,cost_known from asset_version where asset_id=$1 and legacy_version_id=$2',
+      [assetId, input.version.id],
+    )
+  ).rows;
+  const existingViews = new Set(existing.map((row) => row.view));
+  const costRecorded = existing.some((row) => row.cost_known && Number(row.cost_cny ?? 0) > 0);
+  const newViews = savedViews.filter(([view]) => !existingViews.has(label[view] ?? view));
+  const costRowView = costRecorded ? null : (newViews.find(([view]) => view === 'portrait')?.[0] ?? newViews[0]?.[0] ?? null);
+  for (const [view, cell] of newViews) {
+    const fileId = cell.url!.split('/').pop();
     if (!fileId) continue;
+    const costKnown = Boolean(totalCost?.known);
+    const costCny = costKnown && totalCost?.value !== null && view === costRowView ? totalCost!.value : costKnown ? 0 : null;
     await addAssetFileVersion(client, {
       account: input.account,
       dossier: input.dossier,
@@ -370,7 +398,8 @@ export async function syncPersonAssetVersion(
       view: label[view] ?? view,
       legacyVersionId: input.version.id,
       actor: 'ai',
-      ...(perViewCost !== null ? { costCny: perViewCost, costKnown: true } : { costKnown: Boolean(totalCost?.known) }),
+      makeCurrent: false,
+      ...(costCny !== null ? { costCny, costKnown: true } : { costKnown: false }),
     });
   }
   // 当前版固定到这一版的立绘，和人物卡片的选中版对齐。
@@ -380,7 +409,8 @@ export async function syncPersonAssetVersion(
       [assetId, input.version.id],
     )
   ).rows[0];
-  if (portrait) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [assetId, portrait.id]);
+  if (portrait && input.makeCurrent !== false)
+    await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [assetId, portrait.id]);
   await mirrorAssetById(client, { account: input.account, dossier: input.dossier, assetId });
 }
 /** 把一份素材的所有文件版本硬链接进镜像目录（失败退回复制）。 */
@@ -430,6 +460,33 @@ export async function mirrorAssetById(
     } catch {
       // 跳过不可链接的文件
     }
+  }
+  // 清掉这个素材不再对应的旧镜像文件（旧口径的 v2.侧、v3.前…），避免残留和撞名。
+  const keep = new Set<string>();
+  {
+    let setNo = 0;
+    const seen = new Set<string>();
+    for (const version of versions) {
+      if (!version.file_id) continue;
+      const setKey = version.legacy_version_id ?? `row:${version.n}`;
+      if (!seen.has(setKey)) seen.add(setKey);
+    }
+    // 重新按同一规则算一遍文件名
+    const setNumbers2 = new Map<string, number>();
+    let next2 = 0;
+    for (const version of versions) {
+      if (!version.file_id) continue;
+      const found = names.find((name) => name.startsWith(`${version.file_id}.`));
+      if (!found) continue;
+      const ext = (found.match(/\.[a-z0-9]+$/i)?.[0] ?? '.bin').toLowerCase();
+      const setKey = version.legacy_version_id ?? `row:${version.n}`;
+      if (!setNumbers2.has(setKey)) setNumbers2.set(setKey, ++next2);
+      keep.add(`${safe(row.name)}.v${setNumbers2.get(setKey)}${version.view ? `.${version.view}` : ''}${ext}`);
+    }
+  }
+  const existing = await readdir(root).catch(() => [] as string[]);
+  for (const name of existing) {
+    if (name.startsWith(`${safe(row.name)}.v`) && !keep.has(name)) await unlink(join(root, name)).catch(() => undefined);
   }
   return linked;
 }
@@ -566,6 +623,8 @@ export async function addAssetFileVersion(
     mime?: string | null;
     costCny?: number | null;
     costKnown?: boolean;
+    /** 默认加完就是当前版；人物一套多张时由调用方在立绘可用时再定当前版。 */
+    makeCurrent?: boolean;
   },
 ): Promise<{ versionId: string; n: number; mime: string }> {
   const mime = input.mime ?? (await mimeOfFile(client, input.account, input.dossier, input.fileId));
@@ -579,7 +638,8 @@ export async function addAssetFileVersion(
       [input.assetId, n, input.fileId, mime, input.view ?? null, input.actor ?? 'system', input.legacyVersionId ?? null, input.costCny ?? null, Boolean(input.costKnown)],
     )
   ).rows[0]!;
-  await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [input.assetId, row.id]);
+  if (input.makeCurrent !== false)
+    await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [input.assetId, row.id]);
   return { versionId: row.id, n, mime };
 }
 

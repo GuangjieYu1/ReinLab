@@ -337,10 +337,12 @@ export async function runAssetVersion(
         )
       ).rows[0]?.document;
       const latest = doc?.versions?.find((item) => item.id === versionId);
-      // 刚出完的这一版默认就是选用版：不进素材库的人也能在人物卡片上看到形象。
+      // 只有立绘真的取回来才自动选这一套；取不回来时保留上一套能用的形象。
+      const portraitSaved = latest?.views?.portrait?.state === 'saved' && Boolean(latest?.views?.portrait?.url);
       const personAsset = await readAsset(client, account, dossier, entityId);
-      if (personAsset.selectedVersionId !== versionId) await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
-      if (latest) await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest });
+      if (portraitSaved && personAsset.selectedVersionId !== versionId)
+        await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
+      if (latest) await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest, makeCurrent: portraitSaved });
     }
   }).catch(() => undefined);
 }
@@ -361,8 +363,20 @@ export async function retryUnsaved(
       const cell = version.views[view];
       if (!cell || cell.state !== 'unsaved' || !cell.url) continue;
       try {
-        const image = await fetch(cell.url, { signal: AbortSignal.timeout(120_000) });
-        if (!image.ok) throw new Error(`取不回来（${image.status}）`);
+        let image: Response | null = null;
+        let lastError: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            image = await fetch(cell.url, { signal: AbortSignal.timeout(120_000) });
+            if (!image.ok) throw new Error(`取不回来（${image.status}）`);
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt < 3) await new Promise((done) => setTimeout(done, 1500 * attempt));
+          }
+        }
+        if (!image || lastError) throw lastError ?? new Error('取不回来');
         const bytes = new Uint8Array(await image.arrayBuffer());
         const file = await saveImage(client, { account, dossier, bytes, mime: image.headers.get('content-type') ?? 'image/png', width: null, height: null });
         const next = patchView(asset, versionId, view, { state: 'saved', url: file.url, failure: null });
@@ -375,6 +389,22 @@ export async function retryUnsaved(
         await saveAsset(client, account, dossier, next);
         await emit(client, account, dossier, next, versionId);
       }
+    }
+    // 取回补齐后同步素材库/镜像；首次就取回全的话也把这一套挂上。
+    const doc = (
+      await client.query<{ document: { versions?: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> }[] } }>(
+        'select document from creative_person_asset where account_id=$1 and dossier_id=$2 and entity_id=$3',
+        [account, dossier, entityId],
+      )
+    ).rows[0]?.document;
+    const latest = doc?.versions?.find((item) => item.id === versionId);
+    if (latest) {
+      const portraitSaved = latest.views?.portrait?.state === 'saved' && Boolean(latest.views?.portrait?.url);
+      const personAsset = await readAsset(client, account, dossier, entityId);
+      const selectNow = portraitSaved && (!personAsset.selectedVersionId || personAsset.selectedVersionId === versionId);
+      await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest, makeCurrent: selectNow });
+      if (selectNow && personAsset.selectedVersionId !== versionId)
+        await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
     }
   });
 }
