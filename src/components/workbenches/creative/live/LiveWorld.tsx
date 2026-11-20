@@ -13,6 +13,7 @@ import { bucketOf, positionsAt, trailsAt, type Pos } from './geo';
 import LiveNovel from './LiveNovel';
 import LiveVideo from './LiveVideo';
 import { CreativeAssistant } from './NovelPanels';
+import AssetPanel from './AssetPanel';
 import WorldMap, { type DrawMode, type FictionalLayers, type Ghost, type MapPick } from './WorldMap';
 import { PersonLook, fileUrl, type AssetEvent } from './PersonLook';
 import { ProposalBar, GhostConflicts } from './Board';
@@ -24,7 +25,7 @@ import '../../engineering/dev.css';
 import '../creative.css';
 import './live.css';
 
-type Tab = 'check' | 'props' | 'detail' | 'form' | 'assistant' | 'impact';
+type Tab = 'check' | 'props' | 'detail' | 'form' | 'assistant' | 'impact' | 'asset';
 const EMPTY_FC: EditFeatures = { type: 'FeatureCollection', features: [] };
 
 /** 创作台真实模式 · 世界观面（20-creative-contract.md §4）。小说面接 1B，视频留到 MVP-3。 */
@@ -59,10 +60,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const [assetTree, setAssetTree] = useState<AssetTree | null>(null);
   const [assetErr, setAssetErr] = useState<string | null>(null);
   const [selAsset, setSelAsset] = useState<AssetSummary | null>(null);
-  void selAsset; // used by asset panel (pending)
+  const [deletedAssets, setDeletedAssets] = useState<AssetSummary[]>([]);
+  const openAsset = (a: AssetSummary) => { setSelAsset(a); setTab('asset'); };
   const [commands, setCommands] = useState<KernelCommand[]>([]);
   const reloadAssets = useCallback(() => {
     adapter.assetTree().then(t => { setAssetTree(t); setAssetErr(null); }, e => setAssetErr((e as Error).message));
+    adapter.assetTree('deleted').then(t => setDeletedAssets(t.assets.filter(a => a.status === 'deleted')), () => setDeletedAssets([]));
   }, [adapter]);
   useEffect(() => { reloadAssets(); }, [reloadAssets]);
   useEffect(() => { adapter.commands('advisor').then(r => setCommands(r.commands)).catch(() => {}); }, [adapter]);
@@ -398,13 +401,16 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       count: f.count,
       folded: f.count === 0,
       body: <div className="dv-xp-list">{assetTree.assets.filter(a => a.folderId === f.id && a.status === 'active').map(a => (
-        <button key={a.id} onClick={() => setSelAsset(a)}>
+        <button key={a.id} aria-current={selAsset?.id === a.id || undefined} onClick={() => openAsset(a)}>
           <b>{a.name}</b>
           <small>{KIND_ZH_ASSET[a.kind] ?? a.kind} · v{a.current?.n ?? '—'}{a.usedBy > 0 ? ` · 使用 ${a.usedBy}` : ''}</small>
         </button>
       ))}</div>,
     }));
-    return folderSections;
+    const trash: ExplorerSection[] = deletedAssets.length ? [{ id: 'deleted', title: '已删除', count: deletedAssets.length, folded: true,
+      body: <div className="dv-xp-list">{deletedAssets.map(a => <button key={a.id} aria-current={selAsset?.id === a.id || undefined} onClick={() => openAsset(a)}>
+        <b>{a.name}</b><small>{assetTree.folders.find(f => f.id === a.folderId)?.path ?? ''} · 点开可恢复</small></button>)}</div> }] : [];
+    return [...folderSections, ...trash];
   })() : assetErr ? [{ id: 'err', title: '载入失败', body: <div className="dv-xp-list"><small>{assetErr}</small><button className="rh-btn" onClick={reloadAssets}>重试</button></div> }]
     : [{ id: 'loading', title: '素材库', body: <div className="dv-xp-list"><small>载入中…</small></div> }];
 
@@ -469,7 +475,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       <span data-alert={hard > 0 || undefined}>确定冲突 {hard}</span><span>疑似 {sus}</span><span>待确认 {pending}</span>
       <span>花费 {cost ? (cost.known && cost.value != null ? `¥${cost.value.toFixed(2)}` : '未知') : '—'}</span><span>真实数据</span></>}>
     <div className="cr rh cw">
-      <Explorer key={`${snap ? 'ready' : 'loading'}:${xpView}:${assetTree ? 1 : 0}`} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
+      <Explorer key={`${snap ? 'ready' : 'loading'}:${xpView}:${assetTree ? 1 : 0}:${deletedAssets.length ? 1 : 0}`} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
         sections={xpView === 'assets' ? assetSections : sections}
         views={[{ id: 'files', label: '资源管理器', icon: <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z" /><path d="M14 3v5h5" /></svg> },
           { id: 'assets', label: '素材', icon: <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg> }]}
@@ -518,6 +524,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
           <button role="tab" aria-selected={tab === 'detail'} onClick={() => setTab('detail')} disabled={!sel}>详情</button>
           <button role="tab" aria-selected={tab === 'impact'} onClick={() => setTab('impact')}>影响</button>
           <button role="tab" aria-selected={tab === 'assistant'} onClick={() => setTab('assistant')}>顾问</button>
+          {selAsset && <button role="tab" aria-selected={tab === 'asset'} onClick={() => setTab('asset')}>素材</button>}
           {form && <button role="tab" aria-selected={tab === 'form'} onClick={() => setTab('form')}>编辑</button>}
         </nav>
         <div className="cw-side-body">
@@ -535,6 +542,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
               assetOptions={assetTree?.assets.filter(a => a.status === 'active').map(a => ({ id: a.id, versionId: a.current?.versionId ?? '', name: a.name, kind: a.kind }))}
               commandOptions={cmdOptions} onWorkflow={runWorkflow} /></div>
             : tab === 'form' && form ? formFor(form)
+            : tab === 'asset' && selAsset ? <AssetPanel adapter={adapter} assetId={selAsset.id} readOnly={readOnly} onChanged={() => { reloadAssets(); void reload(); }} />
             : sel ? <>{sel.kind === 'place' && look.entities.get(sel.id) && <nav className="cw-ptabs" role="tablist" aria-label="地点卡片">{([['info', '概况'], ['map', '地图']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={placeTab === k} onClick={() => setPlaceTab(k)}>{l}</button>)}</nav>}
               {sel.kind === 'place' && placeTab === 'map' && look.entities.get(sel.id) ? <div className="cw-pane cw-detail"><h3>{look.entities.get(sel.id)!.name}</h3><PlaceMapPanel adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /></div>
               : <Detail extra={sel.kind === 'person' && look.entities.get(sel.id) ? <PersonLook entity={look.entities.get(sel.id)!} artStyle={snap.world.artStyle} adapter={adapter} readOnly={readOnly} ev={assetEv}

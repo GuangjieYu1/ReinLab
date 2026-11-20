@@ -109,6 +109,10 @@ export interface CreativeAdapter {
   assetTree(status?: 'active' | 'deleted'): Promise<AssetTree>;
   /** 41 第二批：素材详情（GET /v1/creative/assets/:id）。 */
   assetDetail(assetId: string): Promise<AssetDetail>;
+  /** 41：切当前版本（不产生新版本）、软删除（被引用时 409 ASSET_IN_USE，force 强删）、恢复。 */
+  setAssetCurrent(assetId: string, versionId: string): Promise<unknown>;
+  deleteAsset(assetId: string, force?: boolean): Promise<unknown>;
+  restoreAsset(assetId: string): Promise<unknown>;
   /** 41 第二批：命令清单（GET /v1/kernel/commands?bench=creative&role=advisor）。 */
   commands(role?: 'advisor' | 'writer' | 'director'): Promise<{ commands: KernelCommand[] }>;
   /** 从 after 起订阅；seq 跳号或断线由页面重取快照兜底。 */

@@ -110,6 +110,9 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     mapConfig: () => call('GET', '/v1/explore/map-config'),
     assetTree: (status) => call('GET', `${base}/asset-tree${status ? `?status=${status}` : ''}`),
     assetDetail: (assetId) => call('GET', `/v1/creative/assets/${enc(assetId)}`),
+    setAssetCurrent: (assetId, versionId) => call('PUT', `/v1/creative/assets/${enc(assetId)}/current`, { versionId }),
+    deleteAsset: (assetId, force) => call('DELETE', `/v1/creative/assets/${enc(assetId)}${force ? '?force=1' : ''}`),
+    restoreAsset: (assetId) => call('POST', `/v1/creative/assets/${enc(assetId)}/restore`, {}),
     commands: (role = 'advisor') => call('GET', `/v1/kernel/commands?bench=creative&role=${role}`),
     subscribe(after, on, onGap) {
       const ctl = new AbortController();
