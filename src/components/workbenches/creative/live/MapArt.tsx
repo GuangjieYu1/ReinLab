@@ -96,3 +96,19 @@ export function PlaceMapPanel({ adapter, snap, place, readOnly, onChanged }: { a
       hint={`描述「${place.name}」这一带的样子，比如街巷、城墙、地形`} onChanged={async () => { await load(); await onChanged(); }} />
   </div>;
 }
+
+/** 地点卡「概况」里的原画区：看这个地点出过的原画，也能直接出一张。和「地图」页共用同一份数据。 */
+export function PlaceArt({ adapter, snap, place, readOnly, onChanged }: { adapter: CreativeAdapter; snap: WorldSnapshot; place: Entity; readOnly: boolean; onChanged: () => Promise<unknown> | void }) {
+  const [map, setMap] = useState<LocalMap | null>(null), [err, setErr] = useState('');
+  const load = () => adapter.placeMap(place.id).then(r => { setMap(r.map); setErr(''); }, e => setErr((e as Error).message));
+  useEffect(() => { setMap(null); void load(); }, [place.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void load(); }, [snap.world.revision]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <section className="cw-look">
+    <span className="rh-micro">原画{map ? ` · ${map.arts.length}` : ''}</span>
+    {err ? <p className="cw-warn">原画没读到：{err}</p>
+      : !map ? <p className="cw-muted">读取中…</p>
+      : <>{!map.arts.length && <p className="cw-muted">还没有原画。写一句这里的样子，出一张看看；也可以在顾问输入框打「/原画」。</p>}
+        <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target={place.id} arts={map.arts} current={map.layers.image} readOnly={readOnly}
+          hint={`描述「${place.name}」的样子，比如街巷、城墙、地形、天气`} onChanged={async () => { await load(); await onChanged(); }} /></>}
+  </section>;
+}

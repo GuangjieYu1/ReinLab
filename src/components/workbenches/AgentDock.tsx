@@ -125,7 +125,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   };
   const missing = cmdForm ? (cmdForm.cmd.params.required ?? []).filter(k => !cmdForm.values[k]?.trim()) : [];
   const filteredAssets = assetOptions?.filter(a => !atQuery || a.name.includes(atQuery)) ?? [];
-  const filteredCmds = commandOptions?.filter(c => !slashQuery || c.label.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!))) ?? [];
+  const filteredCmds = [...(commandOptions ?? [])].sort((x, y) => (x.kind === 'workflow' ? 0 : 1) - (y.kind === 'workflow' ? 0 : 1)).filter(c => !slashQuery || c.label.includes(slashQuery) || c.hint?.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!)));
   return (
     <aside className="ad rh-panel" data-wb-panel aria-label={`${name} · Agent 坞`}>
       {/* 一行头部：身份块 + 名字 · 计划进度（点开看阶段）+ 宿主控件 + 状态 + 放大 */}

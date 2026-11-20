@@ -1,4 +1,4 @@
-import { ConceptArtPanel, PlaceMapPanel, worldFrame, artUrl } from './MapArt';
+import { ConceptArtPanel, PlaceArt, PlaceMapPanel, worldFrame, artUrl } from './MapArt';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BoardFocus, CheckRun, CreativeConflict, CreativeOp, CreativeRouteLeg, Entity, Fix, LngLat, Proposal, ProposalPreview, Track, Work, WorldEvent, WorldSnapshot,
@@ -420,7 +420,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const artTargets = [...(sel?.kind === 'place' && selName ? [selName] : []), '整张世界地图', ...places.map(p => p.name).filter(n => n !== (sel?.kind === 'place' ? selName : undefined))];
   // 出立绘一次画四张（立绘 + 前 / 侧 / 背），清单里的 ¥0.3 是一张的价，按四张报
   const cmdOptions = commands.map(c => c.id === 'workflow:portrait' ? { ...c, costCny: c.costCny != null ? Math.round(c.costCny * 4 * 10) / 10 : null, params: { ...c.params, properties: { entityId: { ...c.params.properties.entityId, enum: personNames } } } }
-    : c.id === 'workflow:concept-art' ? { ...c, params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
+    : c.id === 'workflow:concept-art' ? { ...c, label: '地点原画', hint: '给地点或整张世界地图画一张概念原画', keys: [...(c.keys ?? []), '原画', '场景', '地点', '概念美术', '画'], params: { ...c.params, properties: { target: { type: 'string', title: '画哪里', enum: artTargets }, ...c.params.properties }, required: ['target', ...(c.params.required ?? [])] } }
     : c).filter(c => c.id !== 'workflow:portrait' || personNames.length > 0);
   const yuan = (x: { value: number | null; known: boolean } | null | undefined) => x?.known && x.value != null ? `¥${x.value.toFixed(2)}` : '花费未知';
   const runWorkflow = async (id: string, args: Record<string, string>): Promise<string> => {
@@ -431,10 +431,11 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     } else if (id === 'workflow:concept-art') {
       const place = places.find(p => p.name === args.target);
       const r = await adapter.conceptArt(place ? place.id : 'world', args.description, args.style);
-      line = `生成概念美术：${place ? place.name : '整张世界地图'} → 新图（${yuan(r.cost)}），在地点卡片「地图」里选用`;
+      line = `地点原画：${place ? place.name : '整张世界地图'} → 新图（${yuan(r.cost)}），在地点卡片「概况」里能看到，「地图」页里可以选用为底图`;
     } else if (id === 'workflow:portrait') {
       const person = persons.find(p => p.name === args.entityId);
       if (!person) throw new Error('没找到这个人物');
+      if (!person.person?.look?.trim()) throw new Error(`「${person.name}」还没写外貌。先在人物「详情」或「编辑」里写外貌，再出立绘。`);
       // 接口收下就返回，图在后台一张张画：等四张都落定再报结果和实际花费
       const r = await adapter.drawAsset(person.id, {});
       let v = r.version;
@@ -462,7 +463,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const hard = conflicts.filter(c => c.severity === 'hard').length, sus = conflicts.length - hard;
   const pending = snap?.proposals.length ?? 0;
   const empty = snap && !snap.entities.length && !snap.events.length;
-  const title = snap?.world.title ?? dossier?.title ?? '世界观';
+  const title = dossier?.title ?? snap?.world.title ?? '世界观';
 
   if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
   if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} />;
@@ -545,7 +546,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
             : tab === 'asset' && selAsset ? <AssetPanel adapter={adapter} assetId={selAsset.id} readOnly={readOnly} onChanged={() => { reloadAssets(); void reload(); }} />
             : sel ? <>{sel.kind === 'place' && look.entities.get(sel.id) && <nav className="cw-ptabs" role="tablist" aria-label="地点卡片">{([['info', '概况'], ['map', '地图']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={placeTab === k} onClick={() => setPlaceTab(k)}>{l}</button>)}</nav>}
               {sel.kind === 'place' && placeTab === 'map' && look.entities.get(sel.id) ? <div className="cw-pane cw-detail"><h3>{look.entities.get(sel.id)!.name}</h3><PlaceMapPanel adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /></div>
-              : <Detail extra={sel.kind === 'person' && look.entities.get(sel.id) ? <PersonLook entity={look.entities.get(sel.id)!} artStyle={snap.world.artStyle} adapter={adapter} readOnly={readOnly} ev={assetEv}
+              : <Detail extra={sel.kind === 'place' && look.entities.get(sel.id) ? <PlaceArt adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /> : sel.kind === 'person' && look.entities.get(sel.id) ? <PersonLook entity={look.entities.get(sel.id)!} artStyle={snap.world.artStyle} adapter={adapter} readOnly={readOnly} ev={assetEv}
               onSaveLook={async v => { const e = look.entities.get(sel.id)!; await send([{ op: 'entity.update', id: e.id, patch: { person: { ...(e.person ?? {}), look: v || null } } }]); }}
               onSaveStyle={v => send([{ op: 'world.set', patch: { artStyle: v || null } }])} /> : null} works={works} onOpenWork={ref => { setNovelTarget(ref); setFace('novel'); }} sel={sel} look={look} legs={legs} edits={snap.edits} modes={snap.modes} conflicts={conflicts} onPick={pick} onEdit={readOnly ? () => {} : editSel} onRemove={readOnly ? () => {} : removeSel} onDraw={drawRoute} onRedraw={id => redraw(id)} />}
 </>

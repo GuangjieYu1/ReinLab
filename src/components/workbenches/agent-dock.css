@@ -199,3 +199,6 @@
 .ad-cmd > div { display:flex; justify-content:flex-end; gap:6px; }
 .ad-cmd .rh-btn { padding:5px 12px; font-size:12px; }
 .ad-cmd .rh-btn:disabled { opacity:.4; cursor:default; }
+/* / 和 @ 菜单：外层有规则把 [role=listbox] 设成横向 flex，十条挤成一行只剩一窄条。这里钉成竖排 */
+.ad .ad-pop { display:flex; flex-direction:column; flex-wrap:nowrap; height:auto; }
+.ad .ad-pop > button { flex:none; width:100%; }
