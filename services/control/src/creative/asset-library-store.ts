@@ -553,7 +553,7 @@ export async function syncPersonSelectionToAsset(client: pg.PoolClient, input: {
   ).rows[0];
   if (!asset) return;
   const version = (
-    await client.query<{ id: string }>('select id from asset_version where asset_id=$1 and legacy_version_id=$2', [asset.id, input.versionId])
+    await client.query<{ id: string }>("select id from asset_version where asset_id=$1 and legacy_version_id=$2 order by (view='立绘') desc, n limit 1", [asset.id, input.versionId])
   ).rows[0];
   if (version) await client.query('update asset set current_version_id=$2, updated_at=now() where id=$1', [asset.id, version.id]);
 }
