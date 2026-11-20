@@ -437,7 +437,22 @@ const mimeOfFile = async (client: pg.PoolClient, account: string, dossier: strin
       [account, dossier, fileId],
     )
   ).rows[0];
-  return row?.mime ?? 'application/octet-stream';
+  if (row?.mime) return row.mime;
+  // 测试/导入的文件可能没有登记行：按磁盘上的真实扩展名兜底。
+  try {
+    const { readdir } = await import('node:fs/promises');
+    const names = await readdir(join(await import('./image/store').then((m) => m.assetRoot()), account, dossier));
+    const found = names.find((name: string) => name.startsWith(`${fileId}.`));
+    const ext = found?.toLowerCase().split('.').pop();
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'mp4') return 'video/mp4';
+    if (ext === 'webm') return 'video/webm';
+  } catch {
+    // 忽略
+  }
+  return 'application/octet-stream';
 };
 
 /** 生成/导入的出口统一走这里：没有就建，有就加一版。 */
