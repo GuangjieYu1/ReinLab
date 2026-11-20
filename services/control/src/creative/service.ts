@@ -105,7 +105,7 @@ export async function loadWorld(
     ).rows[0]?.title ?? '世界观';
     const document = emptyDocument(title);
     await client.query(
-      'insert into creative_world(account_id,dossier_id,revision,document) values($1,$2,1,$3::jsonb)',
+      'insert into creative_world(account_id,dossier_id,revision,document) values($1,$2,1,$3::jsonb) on conflict (account_id,dossier_id) do nothing',
       [account, dossier, JSON.stringify(document)],
     );
     return { revision: 1, document, latestVersion: 0 };

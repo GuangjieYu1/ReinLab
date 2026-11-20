@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type pg from 'pg';
 import type { AssetDetail, AssetFolder, AssetSummary, AssetTree, AssetVersion } from '@reinlab/contracts';
+import { emptyDocument } from './world';
 
 const fileUrl = (fileId: string | null, kind: string) =>
   fileId && (kind === 'image' || kind === 'video' || kind === 'audio') ? `/v1/creative/assets/files/${fileId}` : null;
@@ -14,6 +15,19 @@ export async function listAssetTree(
   client: pg.PoolClient,
   input: { account: string; dossier: string; status?: 'active' | 'deleted' },
 ): Promise<AssetTree> {
+  // 新档案还没有世界行时先建一个空世界：asset_folder 的 RLS 依赖它。
+  const world = (
+    await client.query('select 1 from creative_world where account_id=$1 and dossier_id=$2', [input.account, input.dossier])
+  ).rows[0];
+  if (!world) {
+    const title = (
+      await client.query<{ title: string }>('select title from dossier where account_id=$1 and id=$2', [input.account, input.dossier])
+    ).rows[0]?.title ?? '世界观';
+    await client.query(
+      'insert into creative_world(account_id,dossier_id,revision,document) values($1,$2,1,$3::jsonb) on conflict (account_id,dossier_id) do nothing',
+      [input.account, input.dossier, JSON.stringify(emptyDocument(title))],
+    );
+  }
   await ensureDefaultFolders(client, input.dossier);
   const status = input.status ?? 'active';
   const folders = (
