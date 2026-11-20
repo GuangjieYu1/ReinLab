@@ -36,10 +36,15 @@ export interface ImageProvider {
 export class UnsavedImageError extends Error {
   pendingUrl: string | null;
   taskId: string | null;
-  constructor(message: string, input: { pendingUrl?: string | null; taskId?: string | null } = {}) {
+  cost: { value: number | null; known: boolean } | null;
+  constructor(
+    message: string,
+    input: { pendingUrl?: string | null; taskId?: string | null; cost?: { value: number | null; known: boolean } | null } = {},
+  ) {
     super(message);
     this.pendingUrl = input.pendingUrl ?? null;
     this.taskId = input.taskId ?? null;
+    this.cost = input.cost ?? null;
   }
 }
 

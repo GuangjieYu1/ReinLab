@@ -313,8 +313,29 @@ export async function runAssetVersion(
         ...(pending?.pendingUrl ? { url: pending.pendingUrl } : {}),
         ...(pending?.taskId ? { taskId: pending.taskId } : {}),
       });
-      // 没出图不收钱：记 0 并写明
-      await recordUsage(deps.db, account, dossier, provider, { value: 0, known: true }, '平台未收费：这一格没出图');
+      if (pending) {
+        // 图已经出了、只是没取回：钱要记，版本花费也要算上。
+        const cost = pending.cost ?? { value: null, known: false };
+        if (cost.known) {
+          await deps.db.withAccount(account, async (client) => {
+            const asset = await readAsset(client, account, dossier, entityId);
+            const next = {
+              ...asset,
+              versions: asset.versions.map((item) => {
+                if (item.id !== versionId) return item;
+                const current = item.cost;
+                const total = current?.known && current.value !== null ? current.value + (cost.value ?? 0) : (cost.value ?? null);
+                return { ...item, cost: { value: total === null ? null : Number(total.toFixed(6)), known: true } };
+              }),
+            };
+            await saveAsset(client, account, dossier, next);
+          });
+        }
+        await recordUsage(deps.db, account, dossier, provider, cost, '图已出、未取回：按出图记');
+      } else {
+        // 没出图不收钱：记 0 并写明
+        await recordUsage(deps.db, account, dossier, provider, { value: 0, known: true }, '平台未收费：这一格没出图');
+      }
     }
   }
   await deps.db.withAccount(account, async (client) => {
