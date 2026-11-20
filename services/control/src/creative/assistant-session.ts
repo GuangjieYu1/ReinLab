@@ -457,7 +457,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
             type: 'object',
             properties: {
               kind: { type: 'string', enum: ['door', 'window'] },
-              wall: { type: ['string', 'number'] },
+              wall: { type: 'string', description: '墙：north/south/east/west，或墙序号 0–3（写成字符串）' },
               at: { type: 'number' },
               width: { type: 'number' },
               height: { type: 'number' },
@@ -941,7 +941,10 @@ export async function runTool(
           step: '房间没几何',
         };
       }
-      const openings = (call.input.openings as Opening[]) ?? [];
+      const openings = ((call.input.openings as (Opening & { wall: string | number })[]) ?? []).map((opening) => ({
+        ...opening,
+        wall: typeof opening.wall === 'string' && /^\d+$/.test(opening.wall) ? Number(opening.wall) : opening.wall,
+      })) as Opening[];
       // 模型常把 items 写成 {label, w/d/h} 的扁平对象：这里补齐成 LayoutItem，别让求解器读到 undefined
       const rawItems = (call.input.items as Partial<LayoutItem>[]) ?? [];
       const items: LayoutItem[] = rawItems.map((item, index) => {
