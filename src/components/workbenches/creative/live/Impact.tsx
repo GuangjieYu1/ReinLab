@@ -39,10 +39,12 @@ export function VersionsPanel({ adapter, snap, viewing, onView, onSave, busy, re
     if (!detail[n]) adapter.version(n).then(v => setDetail(d => ({ ...d, [n]: v })), e => setErr((e as Error).message));
   };
   const peek = () => { setErr(''); adapter.draftDiff().then(r => setDraft(r.items), e => setErr((e as Error).message)); };
+  // 设定一改（修订号变了），旧的草稿差异就过期了：收起，下次点再重新读。
+  useEffect(() => { setDraft(null); }, [snap.world.revision]);
   return <div className="ci-versions">
     {!readOnly && (draft ? <div className="ci-draft">
       <span className="rh-micro">草稿上没成版的改动 · {draft.length} 条</span>
-      {draft.length ? draft.map(c => <ChangeRow key={c.itemId} c={c} />) : <p className="cw-muted">草稿和最新版本一样，没有可存的改动。</p>}
+      {draft.length ? draft.map(c => <ChangeRow key={c.itemId} c={c} />) : <><p className="cw-muted">草稿和最新版本一样，没有可存的改动。</p><button className="rh-btn" onClick={() => setDraft(null)}>收起</button></>}
       {draft.length > 0 && <><input value={summary} onChange={e => setSummary(e.target.value)} placeholder="这一版改了什么（一句话）" />
         <div className="cw-row"><button className="rh-btn is-solid" disabled={busy} onClick={() => void onSave(summary.trim() || '手动保存').then(() => { setDraft(null); setSummary(''); })}>保存为 v{(snap.versions.at(-1)?.n ?? 0) + 1}</button><button className="rh-btn" onClick={() => setDraft(null)}>先不存</button></div></>}
     </div> : <button className="rh-btn" disabled={busy} onClick={peek}>保存为版本…{snap.world.version.draftChanges ? `（草稿有 ${snap.world.version.draftChanges} 处改动）` : ''}</button>)}
