@@ -27,7 +27,7 @@ import { fetchMapSource } from './basemap-fetch';
 import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
 import { selectedVersions } from './asset-query';
-import { buildShell, solveLayout } from './whitebox-layout';
+import { buildShell, insideRoom, solveLayout, type Room } from './whitebox-layout';
 import { FURNITURE_NAMES, TEMPLATES } from '@reinlab/contracts';
 import { effectiveWorldOf } from './effective';
 import { diffDocuments } from './items';
@@ -114,7 +114,7 @@ const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
   advisor: `你是这部小说的设定顾问。你只交提议，作者在待确认里接受才入账。
 底线：只用给到的设定和原文里已有的东西；缺什么就照实说缺什么，并把它写成「还不确定的」。不要替作者拍板历史事实。`,
   director: `你是这部小说的分镜导演。你只交提议（白模、镜头表），作者接受才入账；你不能自己出片。
-底线：每镜 4–10 秒；人物站位要在房间轮廓里；机位不要穿墙；回复里不复述镜头明细。`,
+底线：每镜 4–10 秒；人物站位和机位都要在房间轮廓里；坐标统一用房间原始坐标系——outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高），camera.eye/target、cast[].at 都按这套 [x,y,z] 解释，不要把房间左下角当原点；机位不要穿墙；回复里不复述镜头明细。`,
   writer: `你是这部小说的写作助手。你只交正文改稿提议，作者接受才落笔。
 底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。`,
 };
@@ -443,10 +443,10 @@ const TOOLS_DIRECTOR: ToolDef[] = [
         },
         room: {
           type: 'object',
-          description: '房间没有几何时一起交：轮廓（局部 x/z，米，逆时针或顺时针都行）和层高',
+          description: '房间没有几何时一起交：轮廓顶点是地面 [x, z]（米，局部原始坐标，不是屏幕左下角；逆时针或顺时针都行）和层高（y 从 0 到层高）',
           properties: {
-            outline: { type: 'array', items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 } },
-            height: { type: 'number' },
+            outline: { type: 'array', items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }, description: '每个顶点是地面 [x, z]' },
+            height: { type: 'number', description: '层高（米），y 的有效范围是 [0, height]' },
           },
           required: ['outline', 'height'],
           additionalProperties: false,
@@ -515,7 +515,10 @@ const TOOLS_DIRECTOR: ToolDef[] = [
   },
   {
     name: 'propose_shots',
-    description: '交一条镜头表提议（这一场拆成几镜），进待确认。不需要等白模被接受——同一轮里可以先交白模再立刻交镜头。',
+    description:
+      '交一条镜头表提议（这一场拆成几镜），进待确认。不需要等白模被接受——同一轮里可以先交白模再立刻交镜头。' +
+      '坐标用房间原始坐标系：outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高）；camera.eye/target、cast[].at 都是同一套 [x,y,z]，不要把房间左下角当原点。' +
+      '地面投影必须在 outline 多边形内（含边界），高度必须在 [0, height]；越界整表退回，按返回的具体错误改。',
     input_schema: {
       type: 'object',
       properties: {
@@ -535,8 +538,8 @@ const TOOLS_DIRECTOR: ToolDef[] = [
               camera: {
                 type: 'object',
                 properties: {
-                  eye: { type: 'array', items: { type: 'number' } },
-                  target: { type: 'array', items: { type: 'number' } },
+                  eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是地面位置，y 是高度（0 到层高）' },
+                  target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：看向的地面点，x/z 须在 outline 内' },
                   fov: { type: 'number' },
                 },
                 required: ['eye', 'target'],
@@ -548,7 +551,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                   type: 'object',
                   properties: {
                     entityId: { type: 'string' },
-                    at: { type: 'array', items: { type: 'number' } },
+                    at: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是人物脚下位置，y 是高度（0 到层高）' },
                     facing: { type: 'number' },
                     pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
                   },
@@ -625,7 +628,8 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
   lines.push('## 规则');
   for (const rule of document.rules)
     lines.push(`- ${rule.id}｜${rule.text}${rule.machine ? `（程序可判：${rule.machine.kind}）` : '（自然语言，未翻）'}`);
-  lines.push('## 房间（白模按这个轮廓搭）');
+  lines.push('## 房间（白模按这个轮廓搭；坐标是房间原始 [x,y,z]）');
+  lines.push('- 坐标口径：outline 每个顶点是地面 [x, z]；高度 y ∈ [0, height]；camera.eye/target、cast[].at 都用这套原始坐标，不要把左下角当原点。地面投影须在多边形内（含边界）。');
   const roomPlaceList = [...document.entities, ...((draft?.entities ?? []) as typeof document.entities)];
   for (const place of roomPlaceList.filter((item) => item.kind === 'place' && item.place?.room))
     lines.push(
@@ -715,6 +719,57 @@ export function downloadReplyOf(file: import('./download').DownloadResult): stri
     return `下好了：~/ReinLab素材/${file.name}（${file.title ?? ''}），共 ${file.shots ?? 0} 镜，正在后台逐镜拆解，拆完会通知；想先看已拆好的就用 read_reference。`;
   if (file.markdown) return `下好了：~/ReinLab素材/${file.name}（${file.title ?? ''}），拆解表也写好了，用 read_reference 看。同名的 .json 记了来源。`;
   return `下好了：~/ReinLab素材/${file.name}（${file.title ?? ''}）。同名的 .json 记了来源。`;
+}
+
+/** propose_shots 坐标越界：整表退回，交给导演在工具循环里改。 */
+const ROOM_COORD_STEP = '坐标越界';
+
+const finitePointOf = (value: unknown): value is [number, number, number] =>
+  Array.isArray(value) && value.length === 3 && value.every((item) => typeof item === 'number' && Number.isFinite(item));
+
+const rangeText = (values: number[]): string =>
+  values.length ? `[${Math.min(...values).toFixed(2)}, ${Math.max(...values).toFixed(2)}]` : '无有限值';
+
+/** 按真实房间多边形（含凹形/边界）和层高校验镜头坐标；返回给导演看的人话错误。 */
+function shotCoordinateIssues(
+  room: Room,
+  place: { id: string; name: string },
+  shots: Record<string, unknown>[],
+): string[] {
+  const issues: string[] = [];
+  const xs: number[] = [];
+  const zs: number[] = [];
+  const ys: number[] = [];
+  const placeText = `地点：「${place.name || place.id}」(${place.id})`;
+  const roomText = `房间轮廓 ${JSON.stringify(room.outline)}，层高 ${room.height}`;
+  const inspect = (shot: Record<string, unknown>, index: number, field: string, value: unknown) => {
+    const shotText = `第 ${Number(shot.n) || index + 1} 镜 ${field}`;
+    if (!finitePointOf(value)) {
+      issues.push(`${shotText} 不是有限数值 [x,y,z]（收到 ${JSON.stringify(value) ?? String(value)}）；${placeText}，${roomText}。`);
+      return;
+    }
+    const [x, y, z] = value;
+    xs.push(x);
+    ys.push(y);
+    zs.push(z);
+    if (!insideRoom(room.outline, x, z))
+      issues.push(`${shotText} 的地面位置 x=${x}、z=${z} 不在房间轮廓内（含边界）；${placeText}，${roomText}。`);
+    if (y < 0 || y > room.height)
+      issues.push(`${shotText} 的高度 y=${y} 超出 [0, ${room.height}]；${placeText}，${roomText}。`);
+  };
+  for (const [index, shot] of shots.entries()) {
+    const camera = (shot.camera ?? {}) as Record<string, unknown>;
+    inspect(shot, index, 'camera.eye', camera.eye);
+    inspect(shot, index, 'camera.target', camera.target);
+    const cast = Array.isArray(shot.cast) ? (shot.cast as Record<string, unknown>[]) : [];
+    for (const [memberIndex, member] of cast.entries()) inspect(shot, index, `cast[${memberIndex}].at`, member?.at);
+  }
+  if (!issues.length) return [];
+  const actual =
+    xs.length || ys.length || zs.length
+      ? `本次提交的 x 范围 ${rangeText(xs)}，z 范围 ${rangeText(zs)}，y 范围 ${rangeText(ys)}。`
+      : '本次提交的坐标里没有可用的有限数值。';
+  return [`镜头坐标超出房间，整张镜头表没有提交。${placeText}；${roomText}；${actual}`, ...issues];
 }
 
 export async function runTool(
@@ -1010,24 +1065,28 @@ export async function runTool(
     case 'propose_shots': {
       if (!context.workId || !context.sceneId) return { text: '分镜要先打开一场正文（workId + sceneId）。', refs: [] };
       // 内核每次调用都从草稿找同 run 的待确认白模，房间尚未落账时也能交镜头。
-      const pendingRooms = new Set<string>();
+      const pendingRooms = new Map<string, Room>();
       for (const proposal of worldState.document.proposals) {
         if (proposal.kind !== 'whitebox' || proposal.status !== 'pending' || proposal.runId !== defs.runId) continue;
         for (const op of proposal.ops) {
-          if (op.op === 'place.room.set') pendingRooms.add(op.placeId);
+          if (op.op !== 'place.room.set') continue;
+          const pending = op.room;
+          if (Array.isArray(pending.outline) && pending.outline.length >= 3 && Number.isFinite(pending.height))
+            pendingRooms.set(op.placeId, { outline: pending.outline, height: pending.height });
         }
       }
       const boundPlace = draftPlace(context.placeId);
       let targetId = boundPlace?.id ?? call.input.placeId;
       if (targetId === undefined) {
         if (pendingRooms.size > 1) return { text: '有多个待确认白模地点，请让作者选择这一场的地点。', refs: [], ok: false };
-        targetId = pendingRooms.values().next().value ?? context.placeId ?? undefined;
+        targetId = pendingRooms.keys().next().value ?? context.placeId ?? undefined;
         if (targetId === undefined) return { text: '请指定这一场的地点，再交镜头表。', refs: [], ok: false };
       }
       const roomPlace = boundPlace ?? draftPlace(targetId);
       if (!roomPlace) return { text: '地点无效或不存在，请选择当前档案中的地点。', refs: [], ok: false };
       const placeId = roomPlace.id;
-      if (!roomPlace.place?.room && !pendingRooms.has(placeId))
+      const room = roomPlace.place?.room ?? pendingRooms.get(placeId) ?? null;
+      if (!room)
         return {
           text: `这一场所在的房间还没有几何（place.room）。先给「${roomPlace.name}」定轮廓和层高（whitebox 提议里一并写 place.room），再拆镜头。`,
           refs: [],
@@ -1095,6 +1154,9 @@ export async function runTool(
       const byN = new Map(prevShots.map((shot: Record<string, unknown>) => [Number(shot.n), shot]));
       for (const op of ops as { op: string; shot: Record<string, unknown> }[]) byN.set(Number(op.shot.n), op.shot);
       const merged = [...byN.values()].sort((a: Record<string, unknown>, b: Record<string, unknown>) => Number(a.n) - Number(b.n));
+      const coordinateIssues = shotCoordinateIssues(room, { id: placeId, name: roomPlace.name }, merged);
+      if (coordinateIssues.length)
+        return { text: coordinateIssues.join('\n'), refs: [], ok: false, step: ROOM_COORD_STEP };
       const proposed = await createProposal(defs, world, {
         kind: 'shots',
         title: `镜头表：${merged.length} 镜`,
@@ -1820,8 +1882,9 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
           }
           if (call.name === 'propose_whitebox' && outcome.ok !== false) madeWhitebox = true;
           if (call.name === 'propose_shots' && outcome.ok !== false) madeShots = true;
-          // 镜头因为「房间没几何」被退回：直接把原因发给作者、结束这一轮（不许再交白模绕圈）
-          if (call.name === 'propose_shots' && outcome.ok === false) {
+          // 镜头因为「房间没几何」等硬阻塞被退回：直接把原因发给作者、结束这一轮（不许再交白模绕圈）。
+          // 坐标越界不是死局：把具体错误放进工具结果，让导演在同一轮里改完重交。
+          if (call.name === 'propose_shots' && outcome.ok === false && outcome.step !== ROOM_COORD_STEP) {
             blockedByShots = outcome.text;
             break;
           }

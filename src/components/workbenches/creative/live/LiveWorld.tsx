@@ -67,7 +67,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     adapter.assetTree().then(t => { setAssetTree(t); setAssetErr(null); }, e => setAssetErr((e as Error).message));
     adapter.assetTree('deleted').then(t => setDeletedAssets(t.assets.filter(a => a.status === 'deleted')), () => setDeletedAssets([]));
   }, [adapter]);
-  useEffect(() => { reloadAssets(); }, [reloadAssets]);
+  useEffect(() => { if (xpView === 'assets') reloadAssets(); }, [reloadAssets, xpView, snap?.world.revision]);
   useEffect(() => { adapter.commands('advisor').then(r => setCommands(r.commands)).catch(() => {}); }, [adapter]);
   const snapRef = useRef(snap); snapRef.current = snap;
   useEffect(() => { void adapter.proposals({ kind: 'route', status: 'rejected', limit: '20' }).then(r => setVoided(r.proposals.filter(p => p.resolution?.by === 'agent'))).catch(() => {}); }, [adapter, snap?.world.revision]);
