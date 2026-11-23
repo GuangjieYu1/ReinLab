@@ -9,10 +9,10 @@ import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
-import { creativeToolManifest } from "../creative/assistant-session";
+import { creativeToolManifest, runTurn } from "../creative/assistant-session";
 import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
 import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
-import { runTurn } from "../creative/assistant-session";
+import type { CreativeDocument } from "../creative/world";
 
 const Viewing = z
   .object({
@@ -29,6 +29,19 @@ const Viewing = z
     mapView: z.array(z.number()).length(4).optional(),
   })
   .strict();
+
+const viewingPlaceId = (viewing?: z.infer<typeof Viewing>) =>
+  viewing?.ref?.kind === "place" ? viewing.ref.id : undefined;
+
+async function draftPlaces(client: pg.PoolClient, account: string, dossier: string) {
+  const { rows } = await client.query<{ entities: CreativeDocument["entities"] | null }>(
+    "select document->'entities' as entities from creative_world where account_id=$1 and dossier_id=$2",
+    [account, dossier],
+  );
+  return new Set(rows[0]?.entities?.filter((item) => item.kind === "place").map((item) => item.id));
+}
+
+const invalidPlace = () => new ApiFailure("PLACE_INVALID", 400, "地点无效或不存在，请选择当前档案中的地点。");
 
 const MessageBody = z
   .object({
@@ -328,6 +341,10 @@ export function registerKernelRuns(
       ) {
         const role =
           input.mode === "creative_writer" ? "writer" : input.mode === "creative_director" ? "director" : "advisor";
+        const placeId = input.placeId ?? (role === "director" ? viewingPlaceId(input.viewing) : undefined);
+        if (role === "director" && placeId && !(await draftPlaces(client, account, input.dossierId)).has(placeId)) {
+          throw invalidPlace();
+        }
         // DSH 内核路径（默认）；REINLAB_CREATIVE_RUNTIME=legacy 回到控制面旧循环。
         if (process.env.REINLAB_CREATIVE_RUNTIME === "legacy" || !dependencies.kernel) {
           if (!dependencies.creative)
@@ -338,7 +355,7 @@ export function registerKernelRuns(
             query: input.query,
             ...(input.workId ? { workId: input.workId } : {}),
             ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-            ...(input.placeId ? { placeId: input.placeId } : {}),
+            ...(placeId ? { placeId } : {}),
           });
           created = runId;
           creativeMode = input.mode;
@@ -363,7 +380,7 @@ export function registerKernelRuns(
               role,
               ...(input.workId ? { workId: input.workId } : {}),
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-              ...(input.placeId ? { placeId: input.placeId } : {}),
+              ...(placeId ? { placeId } : {}),
               ...(input.model ? { model: input.model } : {}),
             }),
           ],
@@ -748,42 +765,47 @@ export function registerKernelRuns(
     if (!z.string().uuid().safeParse(id).success) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
     const parsed = MessageBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) throw new ApiFailure("INVALID_INPUT", 400, "请求字段不符合要求，请检查输入。");
-    const row = await dependencies.db.withAccount(account, async (client) => {
+    const kernel = process.env.REINLAB_CREATIVE_RUNTIME === "legacy" ? undefined : dependencies.kernel;
+    const dossierId = await dependencies.db.withAccount(account, async (client) => {
       const run = (
-        await client.query<{ mode: string; state: string }>(
-          "select mode, state from run where account_id=$1 and id=$2",
+        await client.query<{ mode: string; dossier_id: string; input: Record<string, unknown> }>(
+          "select mode, dossier_id, input from run where account_id=$1 and id=$2 for update",
           [account, id],
         )
       ).rows[0];
-      if (run && parsed.data.about)
+      if (!run || run.mode !== "creative")
+        throw new ApiFailure("RUN_NOT_FOUND", 404, "这不是创作台会话。");
+      const placeId = viewingPlaceId(parsed.data.viewing);
+      if (placeId && (run.input.role === "director" || run.input.creativeMode === "creative_director")) {
+        const places = await draftPlaces(client, account, run.dossier_id);
+        const bound = run.input.placeId;
+        if (typeof bound !== "string" || !places.has(bound)) {
+          if (!places.has(placeId)) throw invalidPlace();
+          await client.query("update run set input = jsonb_set(input, '{placeId}', to_jsonb($3::text)) where account_id=$1 and id=$2", [
+            account, id, placeId,
+          ]);
+        }
+      }
+      if (parsed.data.about)
         await client.query("update run set input = jsonb_set(input, '{about}', to_jsonb($3::text)) where account_id=$1 and id=$2", [
           account,
           id,
           parsed.data.about.proposalId,
         ]);
-      return run ?? null;
-    });
-    if (!row || row.mode !== "creative")
-      throw new ApiFailure("RUN_NOT_FOUND", 404, "这不是创作台会话。");
-    // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
-    if (process.env.REINLAB_CREATIVE_RUNTIME !== "legacy" && dependencies.kernel) {
-      const dossierId = await dependencies.db.withAccount(account, async (client) => {
-        const current = (await client.query<{ dossier_id: string; input: Record<string, unknown> }>(
-          "select dossier_id, input from run where account_id=$1 and id=$2",
-          [account, id],
-        )).rows[0];
+      if (kernel)
         await client.query("update run set state='running', ended_at=null where account_id=$1 and id=$2", [account, id]);
-        return current;
-      });
-      if (!dossierId) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
+      return run.dossier_id;
+    });
+    // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
+    if (kernel) {
       const prompt = await dependencies.db.withAccount(account, (client) =>
-        boardContext(client, account, dossierId.dossier_id),
+        boardContext(client, account, dossierId),
       );
       const viewing = viewingLine(parsed.data.viewing);
       const assetParts = await dependencies.db.withAccount(account, (client) =>
-        assetContext(client, account, dossierId.dossier_id, parsed.data.viewing, parsed.data.attach),
+        assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
       );
-      await dependencies.kernel.submit(account, id, {
+      await kernel.submit(account, id, {
         prompt: [prompt, ...assetParts, viewing, parsed.data.query].filter(Boolean).join("\n\n"),
         mode: "creative" as never,
       });

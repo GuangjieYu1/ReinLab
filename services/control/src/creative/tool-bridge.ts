@@ -20,6 +20,7 @@ export async function runCreativeTool(
   claims: { account: string; dossier: string; run: string },
   call: ToolCall,
 ): Promise<{ text: string; ok?: boolean; refs: unknown[]; image?: { mime: string; base64: string } }> {
+  // 每次调用重读 run.input，续聊事务补齐的 placeId 当轮就能用。
   const meta = await deps.db.withAccount(claims.account, async (client) => {
     const row = (
       await client.query<{ mode: string; input: Record<string, unknown> }>(

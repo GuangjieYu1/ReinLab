@@ -1,13 +1,17 @@
 // 创作台页面接口：真 Postgres（含 pgRouting）、真事务、真事件流。
 // 覆盖：快照、操作批次与修订、REVISION_STALE、轨迹（真路网算路）、改造层、
 // 检查与修法、版本、OSM / Azgaar 导入、幂等重放、跨账户隔离。
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Entity, Proposal } from "@reinlab/contracts";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { createApp } from "../src/api/app";
+import { Database } from "../src/db/database";
 import { applyMigrations } from "../src/db/migrate";
 import type { OverpassTransport } from "../src/creative/network";
+import { runCreativeTool } from "../src/creative/tool-bridge";
+import type { KernelService } from "../src/kernel/service";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -2493,6 +2497,12 @@ describe("MVP-3 3A：白模与镜头", () => {
     });
     const after = await (await api(`/v1/creative/worlds/${dossier}`)).json();
     placeId = after.entities.find((item: any) => item.name === "悦来客栈").id;
+    const saved = await api(`/v1/creative/worlds/${dossier}/versions`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ summary: "客栈正文使用的设定版" }),
+    });
+    expect(saved.status).toBe(201);
     const work = (await (await api(`/v1/creative/worlds/${dossier}/works`, {
       method: "POST",
       headers: { "Idempotency-Key": randomUUID() },
@@ -2581,6 +2591,185 @@ describe("MVP-3 3A：白模与镜头", () => {
     expect(body.url).toMatch(/^\/v1\/creative\/assets\/files\//);
     const after = await (await api(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json();
     expect(after.shots[0].preview.url).toBe(body.url);
+  });
+
+  describe("第 12 步：导演镜头表的地点绑定", () => {
+    const db = new Database(pool);
+    const started = (runId: string) => ({ runId, sessionId: "director-session", resume: false });
+    const submit = vi.fn<KernelService["submit"]>(async (_account, id) => started(id));
+    let kernelApp: typeof app;
+    let harborId = "";
+    let emptyPlaceId = "";
+    let otherEmptyPlaceId = "";
+    let harborVersion = 0;
+    const worldPath = () => `/v1/creative/worlds/${dossier}`;
+    const viewing = (id: string) => ({ face: "video", ref: { kind: "place", id, label: id } });
+    const post = (target: typeof app, path: string, body: unknown) => target.request(path, {
+      method: "POST",
+      headers: headers(cookieA, randomUUID()),
+      body: JSON.stringify(body),
+    });
+    const create = (fields: Record<string, unknown> = {}, target = kernelApp) => post(target, "/v1/kernel/runs", {
+      dossierId: dossier, workId, sceneId, query: "做镜头表", mode: "creative_director", ...fields,
+    });
+    const start = async (fields?: Record<string, unknown>, target?: typeof app) => {
+      const res = await create(fields, target);
+      expect(res.status).toBe(201);
+      return (await res.json()).id as string;
+    };
+    const inputOf = async (id: string) =>
+      (await admin.query("select input from run where account_id=$1 and id=$2", [A, id])).rows[0].input;
+    const tool = (run: string, name: string, input: Record<string, unknown>) =>
+      runCreativeTool({ db }, { account: A, dossier, run }, { id: randomUUID(), name, input });
+    const whitebox = (run: string, id: string) => tool(run, "propose_whitebox", {
+      placeId: id, items: [], room: { outline: [[-4, -3], [4, -3], [4, 3], [-4, 3]], height: 3 },
+    });
+    const shots = (run: string, id?: string) => tool(run, "propose_shots", {
+      ...(id === undefined ? {} : { placeId: id }),
+      emptyShot: true,
+      shots: [{ action: "窗外潮水上涨", camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0] } }],
+    });
+    const proposals = async (kind: Proposal["kind"], run: string) => {
+      const result = await api(`${worldPath()}/proposals?kind=${kind}&limit=20`);
+      return ((await result.json()).proposals as Proposal[]).filter((item) => item.runId === run);
+    };
+    const expectShots = async (run: string, id: string, version: number) => {
+      expect((await proposals("shots", run))[0]).toMatchObject({
+        status: "pending", ops: [{ op: "shot.add", shot: { placeId: id, whiteboxVersion: version } }],
+      });
+    };
+    const apply = async (ops: unknown[]) => {
+      const before = await (await api(worldPath())).json();
+      const res = await post(app, `${worldPath()}/ops`, { baseRevision: before.world.revision, ops });
+      expect(res.status).toBe(200);
+    };
+
+    beforeAll(async () => {
+      kernelApp = await createApp({
+        pool,
+        auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
+        kernel: { submit } as unknown as KernelService,
+      });
+      await apply([
+        placeOp("潮汐魔导港", [120.6, 31.31], "room"),
+        placeOp("候船厅", [120.61, 31.31], "room"),
+        placeOp("码头仓房", [120.62, 31.31], "room"),
+      ]);
+      const world = await (await api(worldPath())).json();
+      const places = new Map<string, string>(world.entities.map((item: Entity) => [item.name, item.id]));
+      harborId = places.get("潮汐魔导港")!;
+      emptyPlaceId = places.get("候船厅")!;
+      otherEmptyPlaceId = places.get("码头仓房")!;
+      const id = await start();
+      expect(await whitebox(id, harborId)).toMatchObject({ ok: true });
+      const [proposal] = await proposals("whitebox", id);
+      await apply([{ op: "proposal.decide", id: proposal.id, decision: "accepted" }]);
+      const firstBox = await (await api(`${worldPath()}/places/${harborId}/whitebox`)).json();
+      expect(firstBox.version).toBeGreaterThan(0);
+      await apply([{ op: "whitebox.prim.add", placeId: harborId, prim: { kind: "box", c: [0, 0.6, 0], s: [1, 1, 1], label: "系缆桩" } }]);
+      const latestBox = await (await api(`${worldPath()}/places/${harborId}/whitebox`)).json();
+      expect(latestBox.version).toBeGreaterThan(firstBox.version);
+      harborVersion = latestBox.version;
+    });
+
+    it("旧导演会话续聊时补齐地点，当轮工具引用已接受的白模", async () => {
+      const id = await start();
+      const original = await inputOf(id);
+      expect(original.placeId).toBeUndefined();
+      let turnInput: unknown;
+      let toolResult: Awaited<ReturnType<typeof shots>> | undefined;
+      submit.mockImplementationOnce(async (_account, run) => {
+        turnInput = await inputOf(run);
+        toolResult = await shots(run);
+        return started(run);
+      });
+      const res = await post(kernelApp, `/v1/kernel/runs/${id}/messages`, { query: "给这个港口做镜头表", viewing: viewing(harborId) });
+      expect(res.status).toBe(202);
+      expect((await res.json()).id).toBe(id);
+      expect(turnInput).toEqual({ ...original, placeId: harborId });
+      expect(toolResult).toMatchObject({ ok: true });
+      await expectShots(id, harborId, harborVersion);
+    });
+
+    it("新导演会话可从查看地点绑定，内核与 legacy 都优先使用显式地点", async () => {
+      const commands = await (await kernelApp.request("/v1/kernel/commands?role=director", { headers: headers() })).json();
+      const command = commands.commands.find((item: { id: string }) => item.id === "tool:propose_shots");
+      for (const target of [kernelApp, app]) {
+        const fromViewing = await start({ viewing: viewing(harborId) }, target);
+        expect(await inputOf(fromViewing)).toMatchObject({ placeId: harborId });
+        const explicit = await start({ placeId: harborId, viewing: viewing("missing-place") }, target);
+        expect(await inputOf(explicit)).toMatchObject({ placeId: harborId });
+        const invalid = await create({ placeId: "missing-place", viewing: viewing(harborId) }, target);
+        expect(invalid.status).toBe(400);
+        expect((await invalid.json()).message).toMatch(/地点.*无效|地点.*不存在/);
+        if (target === app) {
+          for (const id of [fromViewing, explicit])
+            await expect.poll(async () => (await admin.query("select state from run where id=$1", [id])).rows[0].state).toBe("completed");
+        } else {
+          expect(await shots(fromViewing)).toMatchObject({ ok: true });
+          await expectShots(fromViewing, harborId, harborVersion);
+        }
+      }
+      expect(command.params.properties.placeId).toMatchObject({ type: "string" });
+      expect(command.params.required).not.toContain("placeId");
+    });
+
+    it("从无房间开始，同一 run 的待确认白模可供镜头表使用，白模版本为 0", async () => {
+      const id = await start();
+      expect(await whitebox(id, emptyPlaceId)).toMatchObject({ ok: true });
+      expect((await proposals("whitebox", id))[0]).toMatchObject({
+        status: "pending", ops: expect.arrayContaining([expect.objectContaining({ op: "place.room.set", placeId: emptyPlaceId })]),
+      });
+      expect(await shots(id)).toMatchObject({ ok: true });
+      await expectShots(id, emptyPlaceId, 0);
+      const otherRun = await start({ viewing: viewing(emptyPlaceId) });
+      expect(await shots(otherRun)).toMatchObject({ ok: false, text: expect.stringMatching(/房间.*几何/) });
+      expect(await whitebox(id, otherEmptyPlaceId)).toMatchObject({ ok: true });
+      expect(await shots(id)).toMatchObject({ ok: false, text: expect.stringMatching(/选.*地点/) });
+      expect(await shots(id, otherEmptyPlaceId)).toMatchObject({ ok: true });
+      expect((await proposals("shots", id)).some((item) => item.ops.some((op) =>
+        op.op === "shot.add" && op.shot.placeId === otherEmptyPlaceId && op.shot.whiteboxVersion === 0,
+      ))).toBe(true);
+    });
+
+    it("保留有效绑定；无绑定时区分工具地点缺失、无效和房间缺几何", async () => {
+      const id = await start({ placeId: harborId });
+      const next = await post(kernelApp, `/v1/kernel/runs/${id}/messages`, { query: "继续", viewing: viewing(placeId) });
+      expect(next.status).toBe(202);
+      expect(await inputOf(id)).toMatchObject({ placeId: harborId });
+      expect(await shots(id, placeId)).toMatchObject({ ok: true });
+      await expectShots(id, harborId, harborVersion);
+      expect(await whitebox(id, placeId)).toMatchObject({ ok: true });
+      const [box] = await proposals("whitebox", id);
+      expect(box.ops).not.toContainEqual(expect.objectContaining({ op: "place.room.set" }));
+      expect(box.ops).toEqual(expect.arrayContaining([expect.objectContaining({ op: "whitebox.prim.add", placeId: harborId })]));
+
+      const unbound = await start();
+      expect(await shots(unbound, harborId)).toMatchObject({ ok: true });
+      await expectShots(unbound, harborId, harborVersion);
+      expect(await shots(unbound)).toMatchObject({ ok: false, text: expect.stringMatching(/指定.*地点/) });
+      expect(await shots(unbound, "missing-place")).toMatchObject({ ok: false, text: expect.stringMatching(/地点.*无效|地点.*不存在/) });
+      expect(await whitebox(unbound, "missing-place")).toMatchObject({ ok: false, text: expect.stringMatching(/地点.*无效|地点.*不存在/) });
+      expect(await shots(unbound, emptyPlaceId)).toMatchObject({ ok: false, text: expect.stringMatching(/房间.*几何/) });
+      const invalid = await post(kernelApp, `/v1/kernel/runs/${unbound}/messages`, { query: "继续", viewing: viewing("missing-place") });
+      expect(invalid.status).toBe(400);
+      expect((await inputOf(unbound)).placeId).toBeUndefined();
+
+      const legacy = await start({}, app);
+      await expect.poll(async () => (await admin.query("select state from run where id=$1", [legacy])).rows[0].state).toBe("completed");
+      await admin.query("update run set input=jsonb_set(input, '{placeId}', to_jsonb('deleted-place'::text)) where id=$1", [legacy]);
+      const repaired = await post(app, `/v1/kernel/runs/${legacy}/messages`, { query: "继续", viewing: viewing(emptyPlaceId) });
+      expect(repaired.status).toBe(202);
+      expect(await inputOf(legacy)).toMatchObject({ placeId: emptyPlaceId, creativeMode: "creative_director" });
+      await expect.poll(async () => (await admin.query("select state from run where id=$1", [legacy])).rows[0].state).toBe("completed");
+
+      for (const mode of ["creative_advisor", "creative_writer"]) {
+        const other = await start({ mode, viewing: viewing(harborId) });
+        const next = await post(kernelApp, `/v1/kernel/runs/${other}/messages`, { query: "继续", viewing: viewing("missing-place") });
+        expect(next.status).toBe(202);
+        expect((await inputOf(other)).placeId).toBeUndefined();
+      }
+    });
   });
 });
 

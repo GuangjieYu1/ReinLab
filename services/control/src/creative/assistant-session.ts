@@ -519,6 +519,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
     input_schema: {
       type: 'object',
       properties: {
+        placeId: { type: 'string', description: '会话没有有效地点绑定时，可指定当前档案的地点 ID。' },
         note: { type: 'string' },
         shots: {
           type: 'array',
@@ -722,6 +723,7 @@ export async function runTool(
 ): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
   const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
+  const draftPlace = (id: unknown) => worldState.document.entities.find((item) => item.kind === 'place' && item.id === id);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
   );
@@ -911,12 +913,12 @@ export async function runTool(
       };
     }
     case 'propose_whitebox': {
-      // run 带了 placeId 就以它为准，不让模型自己换地点
-      const forcedPlace = context.placeId ?? null;
-      const placeId = forcedPlace ?? (call.input.placeId ? String(call.input.placeId) : '');
-      if (!placeId) return { text: '要指定是哪个地点。', refs: [] };
-      const place = world.entities.find((item) => item.id === placeId);
-      const existingRoom = place?.place?.room ?? null;
+      const targetId = context.placeId ?? call.input.placeId;
+      if (targetId == null) return { text: '请指定要做白模的地点。', refs: [], ok: false };
+      const place = draftPlace(targetId);
+      if (!place) return { text: '地点无效或不存在，请选择当前档案中的地点。', refs: [], ok: false };
+      const placeId = place.id;
+      const existingRoom = place.place?.room ?? null;
       let roomInput = call.input.room as { outline?: [number, number][]; height?: number } | string | undefined;
       // 模型偶尔还是把对象写成 JSON 字符串：能解析就解析，别让它和 schema 打架。
       if (typeof roomInput === 'string') {
@@ -989,8 +991,8 @@ export async function runTool(
       const solved = solveLayout(room, items, fixed, shell);
       const ops: unknown[] = [];
       // 只在原来没有房间时补；用专门的 op，不动 place 的其他字段
-      if (!existingRoom && room && (roomInput?.outline && roomInput.height || templateRoom))
-        ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: place?.place?.room?.origin ?? null, heading: place?.place?.room?.heading ?? 0 } });
+      if (!existingRoom)
+        ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: null, heading: 0 } });
       const templateKeys = new Set(templatePrims.map((prim) => prim.label));
       const keptTemplate = fixed.filter((prim) => !prim.key || !templateKeys.has(prim.key));
       for (const prim of [...(template ? [] : shell), ...templatePrims.map((prim, index) => ({ ...prim, from: 'layout' as const, key: `template:${index}`, id: `layout:${index}:${prim.label}` })), ...keptTemplate, ...solved.prims])
@@ -1007,6 +1009,33 @@ export async function runTool(
     }
     case 'propose_shots': {
       if (!context.workId || !context.sceneId) return { text: '分镜要先打开一场正文（workId + sceneId）。', refs: [] };
+      // 内核每次调用都从草稿找同 run 的待确认白模，房间尚未落账时也能交镜头。
+      const pendingRooms = new Set<string>();
+      for (const proposal of worldState.document.proposals) {
+        if (proposal.kind !== 'whitebox' || proposal.status !== 'pending' || proposal.runId !== defs.runId) continue;
+        for (const op of proposal.ops) {
+          if (op.op === 'place.room.set') pendingRooms.add(op.placeId);
+        }
+      }
+      const boundPlace = draftPlace(context.placeId);
+      let targetId = boundPlace?.id ?? call.input.placeId;
+      if (targetId === undefined) {
+        if (pendingRooms.size > 1) return { text: '有多个待确认白模地点，请让作者选择这一场的地点。', refs: [], ok: false };
+        targetId = pendingRooms.values().next().value ?? context.placeId ?? undefined;
+        if (targetId === undefined) return { text: '请指定这一场的地点，再交镜头表。', refs: [], ok: false };
+      }
+      const roomPlace = boundPlace ?? draftPlace(targetId);
+      if (!roomPlace) return { text: '地点无效或不存在，请选择当前档案中的地点。', refs: [], ok: false };
+      const placeId = roomPlace.id;
+      if (!roomPlace.place?.room && !pendingRooms.has(placeId))
+        return {
+          text: `这一场所在的房间还没有几何（place.room）。先给「${roomPlace.name}」定轮廓和层高（whitebox 提议里一并写 place.room），再拆镜头。`,
+          refs: [],
+          ok: false,
+          step: '房间没几何，先补房间',
+        };
+      const whiteboxVersion = (worldState.document.whiteboxes ?? [])
+        .reduce((latest, box) => box.placeId === placeId ? Math.max(latest, box.version) : latest, 0);
       const workRow = (
         await client.query<{ document: WorkDocument }>(
           'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
@@ -1014,27 +1043,6 @@ export async function runTool(
         )
       ).rows[0];
       const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === context.sceneId);
-      // 房间几何从世界观草稿里读：作品版本可能是旧的，不包括后来加的房间
-      const roomPlace = worldState.document.entities.find((item) => item.id === context.placeId);
-      // 房间还没落账、但本轮刚交的白模提议里带了房间：允许镜头先引用它（白模接受时会把 v0 的镜头升到新版本）
-      const pendingRoom = !roomPlace?.place?.room
-        ? worldState.document.proposals.find(
-            (item: Proposal) =>
-              item.kind === 'whitebox' &&
-              item.status === 'pending' &&
-              item.runId === defs.runId &&
-              item.ops.some((op) => op.op === 'place.room.set' && (op as { placeId?: string }).placeId === context.placeId),
-          )
-        : undefined;
-      if (!context.placeId || (!roomPlace?.place?.room && !pendingRoom))
-        return {
-          text: `这一场所在的房间还没有几何（place.room）。先给「${roomPlace?.name ?? '这个地点'}」定轮廓和层高（whitebox 提议里一并写 place.room），再拆镜头。`,
-          refs: [],
-          ok: false,
-          step: '房间没几何，先补房间',
-        };
-      const box = (worldState.document.whiteboxes ?? []) as { placeId: string; version: number }[];
-      const currentBox = box.filter((item) => item.placeId === context.placeId).sort((a, b) => a.version - b.version).at(-1);
       const rows = (call.input.shots as Record<string, unknown>[]) ?? [];
       const ops = rows.map((row, index) => {
         const camera = (row.camera ?? {}) as { eye?: number[]; target?: number[]; fov?: number };
@@ -1055,8 +1063,6 @@ export async function runTool(
             sceneId: context.sceneId,
             para: Number(row.para ?? 0),
             durationSec: Math.min(10, Math.max(4, Number(row.durationSec ?? 5))),
-            placeId: context.placeId!,
-            whiteboxVersion: currentBox?.version ?? 0,
             cast,
             camera: {
               eye: (camera.eye as [number, number, number]) ?? [0, 1.6, 3],
@@ -1093,7 +1099,7 @@ export async function runTool(
         kind: 'shots',
         title: `镜头表：${merged.length} 镜`,
         summary: String(call.input.note ?? ''),
-        ops: merged.map((shot) => ({ op: 'shot.add', shot })),
+        ops: merged.map((shot) => ({ op: 'shot.add', shot: { ...shot, placeId, whiteboxVersion } })),
         doubts: [],
         ...(call.input.supersedes ? { supersedes: String(call.input.supersedes) } : defs.about ? { supersedes: defs.about } : {}),
       });
