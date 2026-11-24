@@ -2,17 +2,52 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { JsonValue } from "@reinlab/contracts";
 import type { Hono } from "hono";
+import type pg from "pg";
 import { ApiFailure } from "./errors";
 import { mutate, type ApiEnv } from "./context";
 import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import { runUsage } from "../run/usage";
+import { modelSettings, setRoleModel } from "../settings/service";
+import { creativeToolManifest, runTurn } from "../creative/assistant-session";
+import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
 import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
-import { runTurn } from "../creative/assistant-session";
+import type { CreativeDocument } from "../creative/world";
+
+const Viewing = z
+  .object({
+    face: z.enum(["world", "novel", "video"]),
+    ref: z
+      .object({
+        kind: z.enum(["place", "person", "event", "rule", "scene", "shot", "asset"]),
+        id: z.string().min(1).max(120),
+        label: z.string().min(1).max(120),
+        version: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    mapView: z.array(z.number()).length(4).optional(),
+  })
+  .strict();
+
+const viewingPlaceId = (viewing?: z.infer<typeof Viewing>) =>
+  viewing?.ref?.kind === "place" ? viewing.ref.id : undefined;
+
+async function draftPlaces(client: pg.PoolClient, account: string, dossier: string) {
+  const { rows } = await client.query<{ entities: CreativeDocument["entities"] | null }>(
+    "select document->'entities' as entities from creative_world where account_id=$1 and dossier_id=$2",
+    [account, dossier],
+  );
+  return new Set(rows[0]?.entities?.filter((item) => item.kind === "place").map((item) => item.id));
+}
+
+const invalidPlace = () => new ApiFailure("PLACE_INVALID", 400, "地点无效或不存在，请选择当前档案中的地点。");
 
 const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
+    viewing: Viewing.optional(),
+    attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
     /** 1D：作者在看板虚影上点「改一下」时带上是哪条提议。 */
     about: z.object({ proposalId: z.string().uuid() }).strict().optional(),
   })
@@ -35,6 +70,12 @@ const Create = z
     sceneId: z.string().min(1).max(64).optional(),
     /** 这一轮随消息带上的参考图（探索台）。 */
     refIds: z.array(z.string().min(1).max(200)).max(20).optional(),
+    /** 这一轮用哪个型号；不在白名单返回 400 MODEL_NOT_ALLOWED。 */
+    model: z.string().min(1).max(120).optional(),
+    /** 41：作者此刻正在看什么。 */
+    viewing: Viewing.optional(),
+    /** 41：@ 点名的素材（最多 8 个）。 */
+    attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
   })
   .strict();
 
@@ -50,9 +91,18 @@ export type KernelRunApiDependencies = {
     chat?: import("../creative/assistant-session").ChatDeps;
     /** download_video（契约 §14.7）。 */
     download?: import("../creative/download").DownloadDeps;
+    /** DeepSeek Search / Fetch（§15.4）。 */
+    web?: { baseUrl: string; apiKey: string } | null;
+    /** 能看图的模型。 */
+    vision?: { apiKey: string; model?: string } | null;
   };
   /** 群研的发起走这一档：建 swarm_run 而不是普通精读运行。 */
   swarm?: import("../swarm/service").SwarmService;
+  /** 内核默认型号与可选型号清单（模型选择器用）。 */
+  model?: string;
+  models?: string[];
+  /** 设置页 · 模型：有它时 models/prefs 以设置页为准。 */
+  settings?: import("../settings/service").SettingsDeps;
 };
 
 /**
@@ -64,6 +114,195 @@ export function registerKernelRuns(
   app: Hono<ApiEnv>,
   dependencies: KernelRunApiDependencies,
 ) {
+  const modelIds = () => (dependencies.models?.length ? dependencies.models : [dependencies.model ?? "deepseek-v4-flash"]);
+  const settingsRefs = async (account: string) => {
+    if (!dependencies.settings) return null;
+    return dependencies.db.withAccount(account, (client) => modelSettings(client, account, dependencies.settings!));
+  };
+  const defaultModel = dependencies.model ?? modelIds()[0]!;
+  const modelInfo = (id: string) => ({
+    id,
+    label: id,
+    reasoning: /reason|think/i.test(id),
+    tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
+  });
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+
+  const viewingLine = (viewing?: z.infer<typeof Viewing>): string => {
+    if (!viewing) return "";
+    const face = viewing.face === "novel" ? "小说面" : viewing.face === "video" ? "视频面" : "世界观面";
+    if (!viewing.ref)
+      return `作者正在看：${face}${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+    const kind =
+      viewing.ref.kind === "place" ? "地点" : viewing.ref.kind === "person" ? "人物" : viewing.ref.kind === "event" ? "事件" : viewing.ref.kind === "rule" ? "规则" : viewing.ref.kind === "scene" ? "场景" : viewing.ref.kind === "shot" ? "镜头" : "素材";
+    const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
+    return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+  };
+
+  const assetContext = async (
+    client: pg.PoolClient,
+    account: string,
+    dossierId: string,
+    viewing?: z.infer<typeof Viewing>,
+    attach?: { assetId: string; versionId: string }[],
+  ): Promise<string[]> => {
+    const parts: string[] = [];
+    try {
+      const focus = viewing?.ref?.kind === "asset" ? viewing.ref.id : null;
+      parts.push(await assetIndexText(client, { dossier: dossierId, focusId: focus }));
+    } catch {
+      // 素材索引失败不影响这一轮
+    }
+    if (attach?.length) {
+      const lines: string[] = ["作者点名素材："];
+      for (const item of attach.slice(0, 8)) {
+        try {
+          const detail = await getAssetDetail(client, { account, dossier: dossierId, assetId: item.assetId });
+          const version =
+            detail.versionList.find((entry) => entry.id === item.versionId) ??
+            detail.versionList.find((entry) => entry.id === detail.current?.versionId) ??
+            detail.versionList.at(-1);
+          if (!version) continue;
+          const body = version.body ? `：${version.body.replace(/\s+/g, ' ').slice(0, 600)}` : version.summary ? `：${version.summary}` : "";
+          lines.push(`- ${detail.name} v${version.n}（${detail.path}）${body}`);
+        } catch {
+          lines.push(`- ${item.assetId}（读不到）`);
+        }
+      }
+      if (lines.length > 1) parts.push(lines.join("\n"));
+    }
+    return parts;
+  };
+
+  /** 每轮动态的看板现状，随消息送进模型；页面把它拆成单独的 system/message。 */
+  const boardContext = async (client: pg.PoolClient, account: string, dossierId: string) => {
+    const worldRow = (
+      await client.query<{ document: { proposals?: { id: string; title: string; status?: string }[]; check?: { conflicts?: { severity?: string }[]; uncovered?: unknown[] } } }>(
+        "select document from creative_world where account_id=$1 and dossier_id=$2",
+        [account, dossierId],
+      )
+    ).rows[0];
+    const doc = worldRow?.document ?? {};
+    const pending = (doc.proposals ?? []).filter((item) => item.status === "pending");
+    const hard = (doc.check?.conflicts ?? []).filter((item) => item.severity === "hard").length;
+    const suspect = (doc.check?.conflicts ?? []).filter((item) => item.severity === "suspect").length;
+    return pending.length
+      ? `看板现状：待确认 ${pending.length} 条（${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join("；")}）；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`
+      : `看板现状：待确认里没有提议；最近检查：确定 ${hard} 条、疑似 ${suspect} 条、未覆盖 ${doc.check?.uncovered?.length ?? 0} 条。`;
+  };
+
+  app.get("/v1/kernel/models", async (c) => {
+    const settings = await settingsRefs(c.get("accountId")).catch(() => null);
+    if (!settings)
+      return c.json({
+        default: defaultModel,
+        groups: [{ provider: "deepseek-official", label: "DeepSeek", models: modelIds().map(modelInfo) }],
+      });
+    return c.json({
+      default: settings.default,
+      groups: settings.providers.map((provider) => ({
+        provider: provider.id,
+        label: provider.label,
+        models: provider.models.map((model) => ({
+          id: `${provider.id}/${model.id}`,
+          label: model.name,
+          reasoning: model.reasoning,
+          tier: model.price && (model.price.input > 4 || model.price.output > 16) ? "expensive" : /pro|reason/i.test(model.id) ? "expensive" : /flash|chat|lite/i.test(model.id) ? "cheap" : "normal",
+        })),
+      })),
+    });
+  });
+
+  app.get("/v1/kernel/commands", (c) => {
+    const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
+    const tools = creativeToolManifest(role).map((tool) => {
+      const properties: Record<string, { type: string; title?: string; enum?: string[]; description?: string }> = {};
+      for (const [key, value] of Object.entries(tool.parameters))
+        properties[key] = { type: String(value.type ?? 'string'), ...(typeof value.description === 'string' ? { description: value.description } : {}) };
+      return {
+        id: `tool:${tool.name}`,
+        kind: "tool" as const,
+        label: tool.label,
+        hint: tool.description.slice(0, 80),
+        keys: [tool.label, tool.name],
+        params: { type: "object" as const, properties, required: Object.entries(tool.parameters).filter(([, value]) => value.required).map(([key]) => key) },
+        costCny: null,
+      };
+    });
+    const workflows = [
+      {
+        id: "workflow:concept-art",
+        label: "地点原画",
+        hint: "按描述给当前地图/地点出一张原画",
+        keys: ["原画", "场景", "地点", "概念美术", "地图"],
+        params: { type: "object" as const, properties: { description: { type: "string", title: "描述" }, style: { type: "string", title: "风格" } }, required: ["description"] },
+        costCny: 0.3,
+      },
+      {
+        id: "workflow:paint-basemap",
+        label: "重画手绘风",
+        hint: "把当前架空底图重绘成手绘风",
+        keys: ["手绘", "底图", "地图", "重画"],
+        params: { type: "object" as const, properties: { note: { type: "string", title: "备注" } } },
+        costCny: 0.3,
+      },
+      {
+        id: "workflow:portrait",
+        label: "出立绘",
+        hint: "给人物出一版立绘和三视图（一次四张）",
+        keys: ["立绘", "人物", "形象", "原画"],
+        params: { type: "object" as const, properties: { entityId: { type: "string", title: "人物" } }, required: ["entityId"] },
+        costCny: 1.2,
+      },
+    ].map((item) => ({ ...item, kind: "workflow" as const }));
+    return c.json({ commands: [...tools, ...workflows] });
+  });
+
+  app.get("/v1/kernel/model-prefs", (c) =>
+    dependencies.db.withAccount(c.get("accountId"), async (client) => {
+      const bench = c.req.query("bench") ?? "creative";
+      if (dependencies.settings) {
+        const settings = await modelSettings(client, c.get("accountId"), dependencies.settings);
+        const prefs: Record<string, string> = {};
+        for (const role of settings.roles) if (role.bench === bench && role.model) prefs[role.role] = role.model;
+        return c.json({ prefs });
+      }
+      const rows = (
+        await client.query<{ role: string; model: string }>(
+          "select role, model from account_model_pref where account_id=$1 and bench=$2",
+          [c.get("accountId"), bench],
+        )
+      ).rows;
+      const prefs: Record<string, string> = {};
+      for (const row of rows) prefs[row.role] = row.model;
+      return c.json({ prefs });
+    }),
+  );
+
+  app.put("/v1/kernel/model-prefs", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { role?: unknown; model?: unknown };
+    const role = typeof body.role === "string" ? body.role : "";
+    const model = typeof body.model === "string" ? body.model : "";
+    const bench = c.req.query("bench") ?? "creative";
+    if (!CREATIVE_ROLES.has(role)) throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director。");
+    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+    if (dependencies.settings) {
+      await dependencies.db.withAccount(c.get("accountId"), (client) =>
+        setRoleModel(client, c.get("accountId"), dependencies.settings!, { bench, role, model }),
+      );
+      return c.json({ ok: true });
+    }
+    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+    await dependencies.db.withAccount(c.get("accountId"), (client) =>
+      client.query(
+        `insert into account_model_pref(account_id,bench,role,model,updated_at) values($1,$2,$3,$4,now())
+         on conflict (account_id,bench,role) do update set model=excluded.model, updated_at=now()`,
+        [c.get("accountId"), bench, role, model],
+      ),
+    );
+    return c.json({ ok: true });
+  });
+
   app.post("/v1/kernel/runs", async (c) => {
     const account = c.get("accountId");
     let created: string | undefined;
@@ -72,6 +311,7 @@ export function registerKernelRuns(
       | {
           newSession?: boolean;
           mode?: "assist" | "explore" | "swarm" | "creative_advisor" | "creative_writer" | "creative_director";
+          model?: string;
         }
       | undefined;
     const response = await mutate(c, dependencies.db, Create, async (client, input) => {
@@ -82,27 +322,71 @@ export function registerKernelRuns(
         )
       ).rows[0];
       if (!dossier) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
+      const requestedModel = input.model;
+      if (requestedModel) {
+        let allowed = modelIds().includes(requestedModel);
+        if (!allowed && dependencies.settings && requestedModel.includes("/")) {
+          const settings = await modelSettings(client, account, dependencies.settings);
+          allowed = settings.providers.some((provider) =>
+            provider.models.some((model) => `${provider.id}/${model.id}` === requestedModel),
+          );
+        }
+        if (!allowed) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+      }
       // 创作台的会话：建 run 行，真正回答在事务外跑（页面按 runId 订阅同一条事件流）。
       if (
         input.mode === "creative_advisor" ||
         input.mode === "creative_writer" ||
         input.mode === "creative_director"
       ) {
-        if (!dependencies.creative)
-          throw new ApiFailure("CREATIVE_ASSISTANT_UNAVAILABLE", 503, "创作台助手尚未就绪。");
-        const runId = await createCreativeRun(client, account, {
-          dossierId: input.dossierId,
-          mode: input.mode,
-          query: input.query,
-          ...(input.workId ? { workId: input.workId } : {}),
-          ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-          ...(input.placeId ? { placeId: input.placeId } : {}),
-        });
+        const role =
+          input.mode === "creative_writer" ? "writer" : input.mode === "creative_director" ? "director" : "advisor";
+        const placeId = input.placeId ?? (role === "director" ? viewingPlaceId(input.viewing) : undefined);
+        if (role === "director" && placeId && !(await draftPlaces(client, account, input.dossierId)).has(placeId)) {
+          throw invalidPlace();
+        }
+        // DSH 内核路径（默认）；REINLAB_CREATIVE_RUNTIME=legacy 回到控制面旧循环。
+        if (process.env.REINLAB_CREATIVE_RUNTIME === "legacy" || !dependencies.kernel) {
+          if (!dependencies.creative)
+            throw new ApiFailure("CREATIVE_ASSISTANT_UNAVAILABLE", 503, "创作台助手尚未就绪。");
+          const runId = await createCreativeRun(client, account, {
+            dossierId: input.dossierId,
+            mode: input.mode,
+            query: input.query,
+            ...(input.workId ? { workId: input.workId } : {}),
+            ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+            ...(placeId ? { placeId } : {}),
+          });
+          created = runId;
+          creativeMode = input.mode;
+          const body = { id: runId, sessionId: null, resume: null } as unknown as JsonValue;
+          return { status: 201 as const, body };
+        }
+        lastInput = input;
+        const runId = randomUUID();
+        const board = await boardContext(client, account, input.dossierId);
+        const viewing = viewingLine(input.viewing);
+        const assetParts = await assetContext(client, account, input.dossierId, input.viewing, input.attach);
+        await client.query(
+          `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+           values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
+          [
+            runId,
+            account,
+            input.dossierId,
+            randomUUID(),
+            JSON.stringify({
+              query: [board, ...assetParts, viewing, input.query].filter(Boolean).join("\n\n"),
+              role,
+              ...(input.workId ? { workId: input.workId } : {}),
+              ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+              ...(placeId ? { placeId } : {}),
+              ...(input.model ? { model: input.model } : {}),
+            }),
+          ],
+        );
         created = runId;
-        creativeMode = input.mode;
-        // 形状和精读/探索那一档一致（sessionId/resume 这里没有：会话跑在控制面，不是内核子进程）
-        const body = { id: runId, sessionId: null, resume: null } as unknown as JsonValue;
-        return { status: 201 as const, body };
+        return { status: 201 as const, body: { id: runId } as unknown as JsonValue };
       }
       // 群研：同一个档案上只留一个没结束的运行，重连/重复点开的还是它。
       if (input.mode === "swarm") {
@@ -144,6 +428,7 @@ export function registerKernelRuns(
             query: input.query,
             ...(input.chosenPaperId ? { chosenPaperId: input.chosenPaperId } : {}),
             ...(input.refIds ? { refIds: input.refIds } : {}),
+            ...(input.model ? { model: input.model } : {}),
           }),
         ],
       );
@@ -163,6 +448,8 @@ export function registerKernelRuns(
           ...(dependencies.creative?.writer ? { writer: dependencies.creative.writer } : {}),
           ...(dependencies.creative?.chat ? { chat: dependencies.creative.chat } : {}),
           ...(dependencies.creative?.download ? { download: dependencies.creative.download } : {}),
+          ...(dependencies.creative?.web ? { web: dependencies.creative.web } : {}),
+          ...(dependencies.creative?.vision ? { vision: dependencies.creative.vision } : {}),
         },
         account,
         created,
@@ -173,6 +460,14 @@ export function registerKernelRuns(
       })
         .finally(() => releaseLive?.());
       return response;
+    }
+    if (creativeMode || lastInput?.mode?.startsWith("creative_")) {
+      const started = await dependencies.kernel!.submit(account, created, {
+        mode: "creative" as never,
+        newSession: lastInput?.newSession === true,
+        ...(lastInput?.model ? { model: lastInput.model } : {}),
+      });
+      return c.json({ id: created, sessionId: started.sessionId, resume: started.resume }, 201);
     }
     if (lastInput?.mode === "swarm") {
       // 返回形状和精读那一档一致（`id` 是运行 id），前端不用分叉。
@@ -193,6 +488,7 @@ export function registerKernelRuns(
           ? { mode: "explore" as const }
           : {}),
       newSession: lastInput?.newSession === true,
+      ...(lastInput?.model ? { model: lastInput.model } : {}),
     });
     return c.json({ id: created, sessionId: started.sessionId, resume: started.resume }, 201);
   });
@@ -469,28 +765,59 @@ export function registerKernelRuns(
     if (!z.string().uuid().safeParse(id).success) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
     const parsed = MessageBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) throw new ApiFailure("INVALID_INPUT", 400, "请求字段不符合要求，请检查输入。");
-    const row = await dependencies.db.withAccount(account, async (client) => {
+    const kernel = process.env.REINLAB_CREATIVE_RUNTIME === "legacy" ? undefined : dependencies.kernel;
+    const dossierId = await dependencies.db.withAccount(account, async (client) => {
       const run = (
-        await client.query<{ mode: string; state: string }>(
-          "select mode, state from run where account_id=$1 and id=$2",
+        await client.query<{ mode: string; dossier_id: string; input: Record<string, unknown> }>(
+          "select mode, dossier_id, input from run where account_id=$1 and id=$2 for update",
           [account, id],
         )
       ).rows[0];
-      if (run && parsed.data.about)
+      if (!run || run.mode !== "creative")
+        throw new ApiFailure("RUN_NOT_FOUND", 404, "这不是创作台会话。");
+      const placeId = viewingPlaceId(parsed.data.viewing);
+      if (placeId && (run.input.role === "director" || run.input.creativeMode === "creative_director")) {
+        const places = await draftPlaces(client, account, run.dossier_id);
+        const bound = run.input.placeId;
+        if (typeof bound !== "string" || !places.has(bound)) {
+          if (!places.has(placeId)) throw invalidPlace();
+          await client.query("update run set input = jsonb_set(input, '{placeId}', to_jsonb($3::text)) where account_id=$1 and id=$2", [
+            account, id, placeId,
+          ]);
+        }
+      }
+      if (parsed.data.about)
         await client.query("update run set input = jsonb_set(input, '{about}', to_jsonb($3::text)) where account_id=$1 and id=$2", [
           account,
           id,
           parsed.data.about.proposalId,
         ]);
-      return run ?? null;
+      if (kernel)
+        await client.query("update run set state='running', ended_at=null where account_id=$1 and id=$2", [account, id]);
+      return run.dossier_id;
     });
-    if (!row || row.mode !== "creative")
-      throw new ApiFailure("RUN_NOT_FOUND", 404, "这不是创作台会话。");
+    // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
+    if (kernel) {
+      const prompt = await dependencies.db.withAccount(account, (client) =>
+        boardContext(client, account, dossierId),
+      );
+      const viewing = viewingLine(parsed.data.viewing);
+      const assetParts = await dependencies.db.withAccount(account, (client) =>
+        assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
+      );
+      await kernel.submit(account, id, {
+        prompt: [prompt, ...assetParts, viewing, parsed.data.query].filter(Boolean).join("\n\n"),
+        mode: "creative" as never,
+      });
+      return c.json({ id, state: "running" }, 202);
+    }
     void runTurn(
       {
         db: dependencies.db,
         ...(dependencies.creative?.chat ? { chat: dependencies.creative.chat } : {}),
         ...(dependencies.creative?.download ? { download: dependencies.creative.download } : {}),
+        ...(dependencies.creative?.web ? { web: dependencies.creative.web } : {}),
+        ...(dependencies.creative?.vision ? { vision: dependencies.creative.vision } : {}),
       },
       account,
       id,

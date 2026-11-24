@@ -25,6 +25,10 @@ export type CreativeRunDeps = {
   chat?: import('./assistant-session').ChatDeps;
   /** download_video（契约 §14.7/14.8）。 */
   download?: import('./download').DownloadDeps;
+  /** DeepSeek Search / Fetch（§15.4）。 */
+  web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look）。 */
+  vision?: { apiKey: string; model?: string } | null;
 };
 
 const ROLE = 'bench-assist';
@@ -96,7 +100,7 @@ export async function runCreativeSession(
     ).rows[0];
     return String(row?.input.query ?? '');
   });
-  await runTurn({ db: deps.db, ...(deps.chat ? { chat: deps.chat } : {}), ...(deps.download ? { download: deps.download } : {}) }, account, runId, query);
+  await runTurn({ db: deps.db, ...(deps.chat ? { chat: deps.chat } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}) }, account, runId, query);
 }
 
 async function legacySession(

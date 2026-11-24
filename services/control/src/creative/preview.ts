@@ -289,6 +289,7 @@ export async function previewOf(
       name.includes('（') ? name : `「${name}」还没有入账，接受后需要先建出来`,
     ),
     vsPrevious,
+    ...(applied.basemap ? { basemap: applied.basemap } : {}),
   };
   CACHE.set(key, preview);
   if (CACHE.size > CACHE_LIMIT) CACHE.delete(CACHE.keys().next().value as string);

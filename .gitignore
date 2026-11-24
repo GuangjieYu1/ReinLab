@@ -36,3 +36,6 @@ package-lock.json
 
 # pnpm 在仓库里落下的本地 store（本机工具链产物，不进版本库）。
 .pnpm-store/
+
+# Claude Code 聊天记录导出（7.8MB，给 Agy 读，不入库）
+design/handoff/claude-history/

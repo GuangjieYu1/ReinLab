@@ -32,6 +32,7 @@ import { publishAccountEvent } from "../dossier/service";
 import type { OpsOutcome } from "../explore/service";
 import type { MapConfig } from "../explore/map-config";
 import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
+import { registerSettingsApi } from "./settings-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
 import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
 
@@ -41,6 +42,11 @@ export async function createApp(options: {
   auth: JwtConfig;
   pricing?: PricingService;
   kernel?: import("../kernel/service").KernelService;
+  /** 内核默认型号与可选型号清单（模型选择器）。 */
+  kernelModel?: string;
+  kernelModels?: string[];
+  /** 设置页 · 模型（供应商/key/价格/默认与各助手型号）。 */
+  settings?: import("../settings/service").SettingsDeps;
   /** 群研的研究服务；没有就整个群研读写面不挂。 */
   swarm?: import("../swarm/service").SwarmService;
   kernelTools?: {
@@ -96,6 +102,10 @@ export async function createApp(options: {
   browser?: import("../creative/browser").BrowserDeps;
   /** download_video（契约 §14.7）：yt-dlp + 公共素材文件夹。 */
   creativeDownload?: import("../creative/download").DownloadDeps;
+  /** DeepSeek Search / Fetch（§15.4，和路线 agent 同一把 key）。 */
+  creativeWeb?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look）。 */
+  creativeVision?: { apiKey: string; model?: string } | null;
   /** 29 号：自然语言规则判定。 */
   creativeRuleJudge?: import("../creative/rule-judge").JudgeDeps;
   /** 创作台路网导入的取数通道；缺省真实 Overpass。 */
@@ -163,7 +173,11 @@ export async function createApp(options: {
       !/^\/v1\/dossiers\/[^/]+\/artifacts\/[^/]+$/.test(pathname) &&
       !/^\/v1\/profiles\/[^/]+$/.test(pathname) &&
       !/^\/v1\/explore\/plans\/[^/]+\/refs\/[^/]+$/.test(pathname) &&
-      !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname)
+      !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/creative\/asset-library\//.test(pathname) &&
+      !/^\/v1\/creative\/assets\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/settings\/providers\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/creative\/browser\/sites(\/|$)/.test(pathname)
     )
       throw new ApiFailure("SCOPE_DENIED", 403, "危险删除操作不开放。");
     await next();
@@ -274,11 +288,17 @@ export async function createApp(options: {
     if (card) return card;
     throw denied();
   });
+  if (options.settings)
+    registerSettingsApi(app, { db: database, settings: options.settings });
+
   // 创作台会话（顾问/写作助手）也走这条路由，所以没有内核服务时照样要挂上。
   if (options.kernel || options.creativeWriter || options.creativeAdvisor)
     registerKernelRuns(app, {
       db: database,
       ...(options.kernel ? { kernel: options.kernel } : {}),
+      ...(options.kernelModel ? { model: options.kernelModel } : {}),
+      ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
+      ...(options.settings ? { settings: options.settings } : {}),
       ...(options.swarm ? { swarm: options.swarm } : {}),
       ...(options.creativeWriter || options.creativeAdvisor
         ? {
@@ -292,6 +312,8 @@ export async function createApp(options: {
               ...(options.creativeWriter ? { writer: options.creativeWriter } : {}),
               ...(options.creativeAssistant ? { chat: options.creativeAssistant } : {}),
               ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
+              ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
+              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
             },
           }
         : {}),
@@ -301,6 +323,9 @@ export async function createApp(options: {
       db: database,
       swarm: options.swarm,
       ...(options.kernel ? { kernel: options.kernel } : {}),
+      ...(options.kernelModel ? { model: options.kernelModel } : {}),
+      ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
+      ...(options.settings ? { settings: options.settings } : {}),
     });
     // 跨台委托（契约 §6）：首个源台是精读。
     registerDelegationApi(app, database, options.swarm);
@@ -311,6 +336,16 @@ export async function createApp(options: {
       db: database,
       now: () => Math.floor(Date.now() / 1000),
       dispatch: options.kernelTools.dispatch,
+      ...(options.creativeDownload || options.creativeWeb || options.creativeVision
+        ? {
+            creativeTools: {
+              db: database,
+              ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
+              ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
+              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+            },
+          }
+        : {}),
       // 研究插件在步骤边界来取待送消息：控制面只读，送达由会话里出现消息确认。
       ...(options.swarm
         ? {

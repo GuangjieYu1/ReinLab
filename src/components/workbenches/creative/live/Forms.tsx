@@ -38,11 +38,13 @@ export function EntityForm({ entityKind, init, places, submit, onDone, draw }: {
   const [name, setName] = useState(init?.name ?? ''), [aliases, setAliases] = useState(init?.aliases.join('、') ?? ''), [summary, setSummary] = useState(init?.summary ?? '');
   const [level, setLevel] = useState<PlaceLevel>(init?.place?.level ?? 'site'), [parent, setParent] = useState(init?.place?.parentId ?? '');
   const [geo, setGeo] = useState<Geo | null>((init?.place?.geo as Geo) ?? null);
+  const [lookText, setLookText] = useState(init?.person?.look ?? '');
   const [connects, setConnects] = useState(init?.place?.connects ?? []);
   const indoor = level === 'building' || level === 'floor' || level === 'room';
   const label = { person: '人物', place: '地点', item: '物件', org: '组织' }[entityKind];
   const body = (): Partial<Entity> => ({
     kind: entityKind, name: name.trim(), aliases: aliases.split(/[、,，]/).map(s => s.trim()).filter(Boolean), ...(summary.trim() ? { summary: summary.trim() } : {}),
+    ...(entityKind === 'person' ? { person: { ...(init?.person ?? {}), look: lookText.trim() || null } } : {}),
     ...(entityKind === 'place' ? { place: { level, parentId: parent || null, geo, geoCertainty: geo ? (geo.type === 'Point' ? 'exact' : 'area') : 'unlocated', connects, ...(init?.place?.osm ? { osm: init.place.osm } : {}) } } : {}),
   });
   const save = async () => { await submit([init ? { op: 'entity.update', id: init.id, patch: body() } : { op: 'entity.add', entity: body() as never }]); onDone(); };
@@ -51,6 +53,7 @@ export function EntityForm({ entityKind, init, places, submit, onDone, draw }: {
     <F label="名称"><input value={name} onChange={e => setName(e.target.value)} required autoFocus /></F>
     <F label="别名" note="用顿号分开"><input value={aliases} onChange={e => setAliases(e.target.value)} /></F>
     <F label="简介"><textarea rows={2} value={summary} onChange={e => setSummary(e.target.value)} /></F>
+    {entityKind === 'person' && <F label="外貌" note="出立绘就按这段画：长相、衣着、随身物件"><textarea rows={3} value={lookText} onChange={e => setLookText(e.target.value)} placeholder="比如：二十出头，额角一道浅疤，青灰长袍，木簪束发" /></F>}
     {entityKind === 'place' && <>
       <div className="cw-f2"><F label="层级"><select value={level} onChange={e => setLevel(e.target.value as PlaceLevel)}>{LEVELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></F>
         <F label="属于"><select value={parent} onChange={e => setParent(e.target.value)}><option value="">—</option>{others.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></F></div>

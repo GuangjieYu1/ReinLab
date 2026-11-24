@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { SceneCut, Shot, ShotTake } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
+import { recordCreativeAction } from './action-log';
+import { addAssetFileVersion, mirrorAssetById, upsertAsset } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { readImage, saveImage } from './image/store';
@@ -245,6 +247,61 @@ const patchTake = async (
   });
 };
 
+/**
+ * 视频产物统一入素材库：先登记（同一 fileId 只补镜像，不重复加版本），提交后再镜像。
+ * 登记或镜像失败都不能掩盖已经落盘的 saved 状态。
+ */
+const syncVideoAsset = async (
+  db: import('../db/database').Database,
+  input: {
+    account: string;
+    dossier: string;
+    legacyRef: string;
+    folder: string;
+    name: string;
+    refs: { userType: string; userId: string; role: string; label: string }[];
+    fileId: string;
+    mime: string;
+    cost?: ShotTake['cost'];
+  },
+): Promise<void> => {
+  const assetId = await db
+    .withAccount(input.account, async (client) => {
+      const assetId = await upsertAsset(client, {
+        account: input.account,
+        dossier: input.dossier,
+        legacyRef: input.legacyRef,
+        folder: input.folder,
+        name: input.name,
+        kind: 'video',
+        source: 'ai',
+        refs: input.refs,
+      });
+      const existing = await client.query('select 1 from asset_version where asset_id=$1 and file_id=$2 limit 1', [
+        assetId,
+        input.fileId,
+      ]);
+      if (!existing.rowCount)
+        await addAssetFileVersion(client, {
+          account: input.account,
+          dossier: input.dossier,
+          assetId,
+          fileId: input.fileId,
+          mime: input.mime,
+          actor: 'ai',
+          ...(input.cost?.known && input.cost.value !== null
+            ? { costCny: input.cost.value, costKnown: true }
+            : { costKnown: Boolean(input.cost?.known) }),
+        });
+      return assetId;
+    })
+    .catch(() => null);
+  if (!assetId) return;
+  await db
+    .withAccount(input.account, (client) => mirrorAssetById(client, { account: input.account, dossier: input.dossier, assetId }))
+    .catch(() => undefined);
+};
+
 const recordUsage = async (
   db: import('../db/database').Database,
   account: string,
@@ -383,7 +440,10 @@ export async function runTake(
     if (result.state === 'running') throw new Error('等太久还没出（超过 12 分钟）。');
     // 5) 取回存本机（取不回来就记下平台地址，重试只重新取回、不再付费）
     const videoResponse = await fetch(result.videoUrl, { signal: AbortSignal.timeout(180_000) });
-    if (!videoResponse.ok) throw new Error(`UNSAVED:${result.videoUrl}:片子取不回来（${videoResponse.status}）。`);
+    if (!videoResponse.ok) {
+      const reason = `片子取不回来（${videoResponse.status}）。`;
+      throw new Error(`UNSAVED:${JSON.stringify({ url: result.videoUrl, reason })}`);
+    }
     const bytes = new Uint8Array(await videoResponse.arrayBuffer());
     const file = await db.withAccount(account, (client) => saveImage(client, { account, dossier, bytes, mime: 'video/mp4', width: null, height: null }));
     let posterUrl: string | null = null;
@@ -396,20 +456,39 @@ export async function runTake(
     }
     const cost = videoCost(seedance, result.usage, true);
     await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl, cost });
+    await recordCreativeAction(db, account, dossier, `出片：镜 ${shot.n} → 候选 ${take.n}`, { shotId: shot.id, takeId }).catch(() => undefined);
+    const savedFileId = file.url.split('/').pop();
+    if (savedFileId)
+      await syncVideoAsset(db, {
+        account,
+        dossier,
+        legacyRef: `shot_take:${shot.id}`,
+        folder: '视频/出片',
+        name: `镜 ${shot.n}`,
+        refs: [{ userType: 'shot', userId: shot.id, role: '出片', label: `镜头 ${shot.n}` }],
+        fileId: savedFileId,
+        mime: 'video/mp4',
+        cost,
+      });
     await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', cost);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.startsWith('UNSAVED:')) {
-      const [, pendingUrl, reason] = message.split(':');
-      await patchTake(db, account, dossier, takeId, { state: 'unsaved', failure: reason ?? '片子还没取回来。' });
-      await db.withAccount(account, async (client) => {
-        const current = await loadWorld(client, account, dossier, { lock: true });
-        const takes = takesOf(current.document).map((item) =>
-          item.id === takeId ? { ...item, basis: item.basis } : item,
-        );
-        void takes;
-        await client.query('update creative_world set document=$3::jsonb where account_id=$1 and dossier_id=$2', [account, dossier, JSON.stringify({ ...current.document, pendingUrls: { ...(current.document as { pendingUrls?: Record<string, string> }).pendingUrls, [takeId]: pendingUrl } })]);
-      });
+      let pendingUrl = '';
+      let reason = '片子还没取回来。';
+      try {
+        const detail = JSON.parse(message.slice('UNSAVED:'.length)) as { url?: unknown; reason?: unknown };
+        if (typeof detail.url === 'string') pendingUrl = detail.url;
+        if (typeof detail.reason === 'string') reason = detail.reason;
+      } catch {
+        // 兼容旧格式：整段只当失败原因，不拿 URL 去拼
+      }
+      await patchTake(db, account, dossier, takeId, { state: 'unsaved', failure: reason });
+      if (pendingUrl)
+        await db.withAccount(account, async (client) => {
+          const current = await loadWorld(client, account, dossier, { lock: true });
+          await client.query('update creative_world set document=$3::jsonb where account_id=$1 and dossier_id=$2', [account, dossier, JSON.stringify({ ...current.document, pendingUrls: { ...(current.document as { pendingUrls?: Record<string, string> }).pendingUrls, [takeId]: pendingUrl } })]);
+        });
       return;
     }
     await patchTake(db, account, dossier, takeId, { state: 'failed', failure: message.slice(0, 300) });
@@ -443,7 +522,21 @@ export async function retryTake(
     } catch {
       posterUrl = null;
     }
-    return patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl });
+    const saved = await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl });
+    const shot = shotsOf(state.document).find((item) => item.id === take.shotId);
+    const savedFileId = file.url.split('/').pop();
+    if (savedFileId)
+      await syncVideoAsset(db, {
+        account,
+        dossier,
+        legacyRef: `shot_take:${take.shotId}`,
+        folder: '视频/出片',
+        name: `镜 ${shot?.n ?? take.n}`,
+        refs: [{ userType: 'shot', userId: take.shotId, role: '出片', label: `镜头 ${shot?.n ?? take.n}` }],
+        fileId: savedFileId,
+        mime: 'video/mp4',
+      });
+    return saved;
   } catch (error) {
     return patchTake(db, account, dossier, takeId, { failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
   }
@@ -483,7 +576,18 @@ export async function cutScene(
   sceneId: string,
 ): Promise<SceneCut> {
   const db = deps.db;
-  const state = await db.withAccount(account, (client) => loadWorld(client, account, dossier));
+  const context = await db.withAccount(account, async (client) => {
+    const state = await loadWorld(client, account, dossier);
+    const workRow = (
+      await client.query<{ document: WorkDocument }>(
+        'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
+        [account, dossier, workId],
+      )
+    ).rows[0];
+    const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === sceneId);
+    return { state, sceneTitle: scene?.title?.trim() || '成片' };
+  });
+  const { state, sceneTitle } = context;
   const shots = shotsOf(state.document)
     .filter((shot) => shot.workId === workId && shot.sceneId === sceneId)
     .sort((a, b) => a.n - b.n);
@@ -536,5 +640,17 @@ export async function cutScene(
     ]);
     await appendEvents(client, { account, dossier }, [{ type: 'creative.cut', data: cut }]);
   });
+  const cutFileId = cut.file?.state === 'saved' ? cut.file.url?.split('/').pop() : undefined;
+  if (cutFileId)
+    await syncVideoAsset(db, {
+      account,
+      dossier,
+      legacyRef: `scene_cut:${workId}:${sceneId}`,
+      folder: '视频/成片',
+      name: sceneTitle,
+      refs: [{ userType: 'scene', userId: sceneId, role: '成片', label: sceneTitle }],
+      fileId: cutFileId,
+      mime: 'video/mp4',
+    });
   return cut;
 }

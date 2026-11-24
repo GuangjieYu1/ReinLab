@@ -17,7 +17,9 @@ import { localAccountPort } from "./kernel/local-account";
 import { createKernelDispatch } from "./kernel/dispatch";
 import { registerWebToolsProxy } from "./model/web-tools-proxy";
 import { registerMessagesProxy } from "./model/messages-proxy";
+import { registerOpenAiProxy } from "./model/openai-proxy";
 import { recordUsage } from "./run/usage";
+import { resolveRunModel } from "./settings/service";
 import { readRuntimeConfiguration } from "./configuration";
 import { mapConfigFrom } from "./explore/map-config";
 import { localExploreStorage } from "./explore/storage";
@@ -101,6 +103,7 @@ const kernelDispatch = createKernelDispatch({
   kernelHome,
   swarm: () => swarmService,
 });
+const settingsDepsRef: { current: import("./settings/service").SettingsDeps | null } = { current: null };
 const kernel = new KernelService({
   db: database,
   // 带图开跑前：服务端读一次图，把观察写成计划上的感觉卡（不依赖模型记不记得调工具）。
@@ -186,7 +189,15 @@ const kernel = new KernelService({
   },
   auth: kernelAuth,
   factory: createHarnessFactory(),
-  model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+  model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
+  resolveLaunchModel: async (account: string, run: string) => {
+    if (!settingsDepsRef.current) return null;
+    const resolved = await database
+      .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDepsRef.current!))
+      .catch(() => null);
+    if (!resolved) return null;
+    return { api: resolved.api, modelId: resolved.modelId, vision: resolved.vision };
+  },
   ...(config.REINLAB_SWARM_MODEL ? { swarmModel: config.REINLAB_SWARM_MODEL } : {}),
   controlUrl: config.REINLAB_CONTROL_URL ?? "",
   maxTokens: Number(config.REINLAB_KERNEL_MAX_TOKENS ?? 32768),
@@ -198,6 +209,10 @@ const kernel = new KernelService({
     restrictPatch: path.resolve("plugins/reinlab-read-plugin/restrict.patch.yml"),
     pluginEntry:
       "file://" + path.resolve("plugins/reinlab-read-plugin/index.js"),
+    creativePluginEntry:
+      "file://" + path.resolve("plugins/reinlab-creative-plugin/index.js"),
+    piAiPluginEntry: "file://" + path.resolve("node_modules/@deepseek-ai+dsh-llm-pi-ai"),
+
     // 群研这一档额外挂的研究工具插件（队员的工具边界也在这里）。
     swarmPluginEntry:
       "file://" + path.resolve("plugins/reinlab-swarm-plugin/index.js"),
@@ -213,6 +228,8 @@ const kernel = new KernelService({
             workspace: "/opt/reinlab-account/dossiers",
             dshModule: "/opt/reinlab/node_modules/@deepseek-ai/dsh/lib/bin.js",
             pluginEntry: "file:///opt/reinlab/plugins/reinlab-read-plugin/index.js",
+            creativePluginEntry: "file:///opt/reinlab/plugins/reinlab-creative-plugin/index.js",
+            piAiPluginEntry: "file:///opt/reinlab/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js",
             swarmPluginEntry: "file:///opt/reinlab/plugins/reinlab-swarm-plugin/index.js",
             // 容器模式基础工具全开：只禁自派生 agent 的工具。
             restrictPatch: "/opt/reinlab/plugins/reinlab-read-plugin/container.patch.yml",
@@ -272,7 +289,7 @@ const weatherJudge = providerKey
   ? createWeatherJudge({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_WEATHER_JUDGE_MODEL ?? config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_WEATHER_JUDGE_MODEL ?? config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
       provider: "deepseek-official",
       ...(reviewPricing ? { pricing: reviewPricing } : {}),
     })
@@ -284,7 +301,7 @@ const photoReader = realModels && providerKey
   ? createPhotoReader({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
     })
   : undefined;
 
@@ -293,7 +310,7 @@ const feelReader = providerKey
   ? createFeelReader({
       baseUrl: "https://api.deepseek.com/anthropic",
       apiKey: providerKey,
-      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4-flash",
+      model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
     })
   : undefined;
 
@@ -434,6 +451,37 @@ const creativeImpactScan = writerModel
   ? { model: writerModel, ...(reviewPricing ? { pricing: reviewPricing } : {}), provider: creativeRoute?.provider }
   : undefined;
 
+const settingsLocalId =
+  localSecrets.REINLAB_SETTINGS_LOCAL_PROVIDER_ID ??
+  (providerBaseUrl.includes("api.deepseek.com") ? "deepseek-official" : "opencodego");
+const settingsModelIds = (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4.1-flash")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+const settingsDeps = {
+  secretsKey: localSecrets.REINLAB_SECRETS_KEY ?? null,
+  local: providerKey
+    ? {
+        id: settingsLocalId,
+        label: providerLabel,
+        api: "anthropic-messages" as const,
+        baseURL: providerBaseUrl,
+        apiKey: providerKey,
+        ...(providerSession ? { session: providerSession } : {}),
+        models: settingsModelIds.map((id) => ({
+          id,
+          name: id,
+          contextWindow: null,
+          vision: /vision|vl|seed/i.test(id),
+          reasoning: /reason|think/i.test(id),
+          price: null,
+        })),
+      }
+    : null,
+};
+
+settingsDepsRef.current = settingsDeps;
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -441,12 +489,20 @@ const app = await createApp({
   ...(creativeAdvisor ? { creativeAdvisor } : {}),
   ...(creativeImpactScan ? { creativeImpactScan } : {}),
   ...(creativeAssistant ? { creativeAssistant } : {}),
+  creativeVision: localSecrets.ARK_API_KEY ? { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } : null,
+  creativeWeb: creativeRouteKey ? { baseUrl: 'https://api.deepseek.com', apiKey: creativeRouteKey } : null,
   creativeDownload: {
     ytDlpPath: process.env.REINLAB_YTDLP ?? '/opt/homebrew/bin/yt-dlp',
     browserProfile: process.env.REINLAB_BROWSER_PROFILE ?? `${process.env.HOME}/.config/reinlab/browser-profile`,
     ...(localSecrets.ARK_API_KEY ? { vision: { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } } : {}),
   },
   browser: { profileDir: process.env.REINLAB_BROWSER_PROFILE ?? `${process.env.HOME}/.config/reinlab/browser-profile` },
+  kernelModel: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
+  settings: settingsDeps,
+  kernelModels: (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4.1-flash")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean),
   imageProvider,
   video: videoDeps,
   ...(creativeRuleJudge ? { creativeRuleJudge } : {}),
@@ -535,9 +591,51 @@ if (realModels && providerKey) {
     now: () => Math.floor(Date.now() / 1000),
     providerBaseUrl,
     providerKey,
+    // 设置页：按 run 选的型号挑供应商、带价格（key 解密只在进程内）。
+    resolve: async ({ account, run }) => {
+      const resolved = await database.withAccount(account, (client) =>
+        resolveRunModel(client, account, run, settingsDeps),
+      ).catch(() => null);
+      if (!resolved) return null;
+      return {
+        api: resolved.api,
+        baseURL: resolved.baseURL,
+        apiKey: resolved.apiKey,
+        modelId: resolved.modelId,
+        price: resolved.price,
+        session: resolved.session,
+      };
+    },
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
     provider: providerLabel,
     ...(providerSession ? { providerSession } : {}),
+  });
+  registerOpenAiProxy(app, {
+    auth: kernelAuth,
+    now: () => Math.floor(Date.now() / 1000),
+    resolve: async ({ account, run, model }) => {
+      const resolved = await database
+        .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDeps))
+        .catch(() => null);
+      if (!resolved) return null;
+      return {
+        api: resolved.api,
+        baseURL: resolved.baseURL,
+        apiKey: resolved.apiKey,
+        modelId: resolved.modelId,
+        price: resolved.price,
+        session: resolved.session,
+      };
+    },
+    record: async (usage) => {
+      await database.withAccount(usage.account, async (client) => {
+        await recordUsage(client, {
+          ...usage,
+          reasoningTokens: null,
+        });
+        await recordSpend(client, { account: usage.account, dossier: usage.dossier, costCny: usage.costCny }).catch(() => undefined);
+      });
+    },
   });
   // DeepSeek Search / Fetch API：内核的 web_search / web_fetch 走这里，宿主密钥不外发。
   registerWebToolsProxy(app, {

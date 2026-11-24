@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
+import { normalizeProviderBase } from "../settings/service";
 
 /** Normalized per-request provider usage; `null` means the provider omitted it. */
 export type NormalizedUsage = {
@@ -44,6 +45,10 @@ export type MessagesProxyDependencies = {
   now: () => number;
   providerBaseUrl: string;
   providerKey: string;
+  /** 设置页的供应商解析：按 run 的型号选供应商、解密 key、带价格。 */
+  resolve?: (input: { account: string; run: string; model: string }) => Promise<{
+    api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null;
+  } | null>;
   provider?: string;
   /** 有的网关（opencodego）要求带会话 id 才路由。 */
   providerSession?: string;
@@ -54,6 +59,19 @@ export const tokenOf = (request: Request) => {
   if (key) return key.trim();
   const bearer = request.headers.get("authorization")?.match(/^Bearer (\S+)$/)?.[1];
   return bearer;
+};
+
+const costFrom = (
+  price: { input: number; output: number; cacheRead: number | null } | null,
+  usage: NormalizedUsage | undefined,
+): string | null => {
+  if (!price || !usage) return null;
+  const cost =
+    ((usage.inputTokens ?? 0) * price.input +
+      (usage.outputTokens ?? 0) * price.output +
+      (usage.cacheReadTokens ?? 0) * (price.cacheRead ?? 0)) /
+    1_000_000;
+  return cost.toFixed(6);
 };
 
 type RawUsage = {
@@ -162,7 +180,7 @@ export function registerMessagesProxy(
     const dropped = Object.keys(parsed as Record<string, unknown>).filter(
       (key) => !ALLOWED_FIELDS.has(key),
     );
-    const body = dropped.length
+    let body = dropped.length
       ? JSON.stringify(
           Object.fromEntries(
             Object.entries(parsed as Record<string, unknown>).filter(([key]) =>
@@ -175,13 +193,34 @@ export function registerMessagesProxy(
       console.error(
         JSON.stringify({ code: "MODEL_BODY_FIELDS_DROPPED", fields: dropped.slice(0, 8) }),
       );
-    const model = typeof parsed.model === "string" ? parsed.model : "";
+    let model = typeof parsed.model === "string" ? parsed.model : "";
+    let resolved: { api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null; session?: string | null } | null = null;
+    if (dependencies.resolve) {
+      try {
+        resolved = await dependencies.resolve({ account: claims.account, run: claims.run, model });
+      } catch {
+        resolved = null;
+      }
+    }
+    if (resolved && resolved.api !== "anthropic-messages")
+      return c.json(
+        { error: "MODEL_PROTOCOL_UNSUPPORTED", message: "这个供应商的协议内核还接不了（目前只支持 anthropic-messages）。" },
+        400,
+      );
+    if (resolved) {
+      model = resolved.modelId;
+      parsed.model = resolved.modelId;
+      if (typeof parsed.model === "string") body = JSON.stringify({ ...(JSON.parse(body) as Record<string, unknown>), model: resolved.modelId });
+    }
     // 只把「真正在首次读这几张图」的那一笔算读图：请求里**最后一条消息**带图片内容块才算。
     // 后续步骤会把历史里的图一起回传，那些只是在延续思考，按编排记。
     const purpose = lastMessageHasImage(parsed) ? ("vision" as const) : ("planning" as const);
+
     // 网关的 base 有两种写法：官方 DeepSeek 是 .../anthropic（要补 /v1/messages），
     // opencodego 是 .../v1（只要补 /messages）。按结尾判断，别拼出 /v1/v1。
-    const base = dependencies.providerBaseUrl.replace(/\/+$/, "");
+    const providerBase = resolved?.baseURL ?? dependencies.providerBaseUrl;
+    const providerKey = resolved?.apiKey ?? dependencies.providerKey;
+    const base = normalizeProviderBase(providerBase);
     const target = new URL(base.endsWith("/v1") ? base + "/messages" : base + "/v1/messages");
     const upstream = new Request(target, {
       method: "POST",
@@ -190,9 +229,9 @@ export function registerMessagesProxy(
         "content-type": "application/json",
         "accept": c.req.header("accept") ?? "text/event-stream",
         "anthropic-version": c.req.header("anthropic-version") ?? "2023-06-01",
-        "x-api-key": dependencies.providerKey,
-        ...(dependencies.providerSession
-          ? { "x-opencode-session": dependencies.providerSession }
+        "x-api-key": providerKey,
+        ...(resolved?.session ?? dependencies.providerSession
+          ? { "x-opencode-session": resolved?.session ?? dependencies.providerSession ?? "" }
           : {}),
       },
       signal: c.req.raw.signal,
@@ -260,7 +299,7 @@ export function registerMessagesProxy(
     if (!streamed) {
       const text = await response.text();
       const usage = extractUsage(text);
-      await recordUsage(dependencies, claims, model, usage, purpose);
+      await recordUsage(dependencies, claims, model, usage, purpose, costFrom(resolved?.price ?? null, usage));
       return new Response(text, { status: response.status, headers });
     }
     // Relays frames as they arrive and captures usage from the same bytes.
@@ -279,7 +318,7 @@ export function registerMessagesProxy(
       },
       async flush() {
         captured += decoder.decode();
-        await recordUsage(dependencies, claims, model, extractUsage(captured), purpose);
+        await recordUsage(dependencies, claims, model, extractUsage(captured), purpose, costFrom(resolved?.price ?? null, extractUsage(captured)));
       },
     });
     const relayed = response.body.pipeThrough(transform).pipeThrough(
@@ -363,6 +402,7 @@ async function recordUsage(
   model: string,
   usage: NormalizedUsage | undefined,
   purpose: "planning" | "vision" | null = null,
+  costHint: string | null = null,
 ) {
   await dependencies.record({
     account: claims.account,
@@ -376,6 +416,6 @@ async function recordUsage(
     outputTokens: usage?.outputTokens ?? null,
     cacheReadTokens: usage?.cacheReadTokens ?? null,
     cacheWriteTokens: usage?.cacheWriteTokens ?? null,
-    costCny: null,
+    costCny: costHint,
   });
 }

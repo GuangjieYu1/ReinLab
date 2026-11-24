@@ -1,13 +1,19 @@
 // 创作台页面接口：真 Postgres（含 pgRouting）、真事务、真事件流。
 // 覆盖：快照、操作批次与修订、REVISION_STALE、轨迹（真路网算路）、改造层、
 // 检查与修法、版本、OSM / Azgaar 导入、幂等重放、跨账户隔离。
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Entity, Proposal } from "@reinlab/contracts";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createApp } from "../src/api/app";
+import { Database } from "../src/db/database";
 import { applyMigrations } from "../src/db/migrate";
 import type { OverpassTransport } from "../src/creative/network";
+import { runCreativeTool } from "../src/creative/tool-bridge";
+import type { KernelService } from "../src/kernel/service";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -2493,6 +2499,12 @@ describe("MVP-3 3A：白模与镜头", () => {
     });
     const after = await (await api(`/v1/creative/worlds/${dossier}`)).json();
     placeId = after.entities.find((item: any) => item.name === "悦来客栈").id;
+    const saved = await api(`/v1/creative/worlds/${dossier}/versions`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ summary: "客栈正文使用的设定版" }),
+    });
+    expect(saved.status).toBe(201);
     const work = (await (await api(`/v1/creative/worlds/${dossier}/works`, {
       method: "POST",
       headers: { "Idempotency-Key": randomUUID() },
@@ -2581,5 +2593,691 @@ describe("MVP-3 3A：白模与镜头", () => {
     expect(body.url).toMatch(/^\/v1\/creative\/assets\/files\//);
     const after = await (await api(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json();
     expect(after.shots[0].preview.url).toBe(body.url);
+  });
+
+  describe("第 12 步：导演镜头表的地点绑定", () => {
+    const db = new Database(pool);
+    const started = (runId: string) => ({ runId, sessionId: "director-session", resume: false });
+    const submit = vi.fn<KernelService["submit"]>(async (_account, id) => started(id));
+    let kernelApp: typeof app;
+    let harborId = "";
+    let emptyPlaceId = "";
+    let otherEmptyPlaceId = "";
+    let harborVersion = 0;
+    const worldPath = () => `/v1/creative/worlds/${dossier}`;
+    const viewing = (id: string) => ({ face: "video", ref: { kind: "place", id, label: id } });
+    const post = (target: typeof app, path: string, body: unknown) => target.request(path, {
+      method: "POST",
+      headers: headers(cookieA, randomUUID()),
+      body: JSON.stringify(body),
+    });
+    const create = (fields: Record<string, unknown> = {}, target = kernelApp) => post(target, "/v1/kernel/runs", {
+      dossierId: dossier, workId, sceneId, query: "做镜头表", mode: "creative_director", ...fields,
+    });
+    const start = async (fields?: Record<string, unknown>, target?: typeof app) => {
+      const res = await create(fields, target);
+      expect(res.status).toBe(201);
+      return (await res.json()).id as string;
+    };
+    const inputOf = async (id: string) =>
+      (await admin.query("select input from run where account_id=$1 and id=$2", [A, id])).rows[0].input;
+    const tool = (run: string, name: string, input: Record<string, unknown>) =>
+      runCreativeTool({ db }, { account: A, dossier, run }, { id: randomUUID(), name, input });
+    const whitebox = (run: string, id: string) => tool(run, "propose_whitebox", {
+      placeId: id, items: [], room: { outline: [[-4, -3], [4, -3], [4, 3], [-4, 3]], height: 3 },
+    });
+    const shots = (run: string, id?: string) => tool(run, "propose_shots", {
+      ...(id === undefined ? {} : { placeId: id }),
+      emptyShot: true,
+      shots: [{ action: "窗外潮水上涨", camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0] } }],
+    });
+    const proposals = async (kind: Proposal["kind"], run: string) => {
+      const result = await api(`${worldPath()}/proposals?kind=${kind}&limit=20`);
+      return ((await result.json()).proposals as Proposal[]).filter((item) => item.runId === run);
+    };
+    const expectShots = async (run: string, id: string, version: number) => {
+      expect((await proposals("shots", run))[0]).toMatchObject({
+        status: "pending", ops: [{ op: "shot.add", shot: { placeId: id, whiteboxVersion: version } }],
+      });
+    };
+    const apply = async (ops: unknown[]) => {
+      const before = await (await api(worldPath())).json();
+      const res = await post(app, `${worldPath()}/ops`, { baseRevision: before.world.revision, ops });
+      expect(res.status).toBe(200);
+    };
+
+    beforeAll(async () => {
+      kernelApp = await createApp({
+        pool,
+        auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
+        kernel: { submit } as unknown as KernelService,
+      });
+      await apply([
+        placeOp("潮汐魔导港", [120.6, 31.31], "room"),
+        placeOp("候船厅", [120.61, 31.31], "room"),
+        placeOp("码头仓房", [120.62, 31.31], "room"),
+      ]);
+      const world = await (await api(worldPath())).json();
+      const places = new Map<string, string>(world.entities.map((item: Entity) => [item.name, item.id]));
+      harborId = places.get("潮汐魔导港")!;
+      emptyPlaceId = places.get("候船厅")!;
+      otherEmptyPlaceId = places.get("码头仓房")!;
+      const id = await start();
+      expect(await whitebox(id, harborId)).toMatchObject({ ok: true });
+      const [proposal] = await proposals("whitebox", id);
+      await apply([{ op: "proposal.decide", id: proposal.id, decision: "accepted" }]);
+      const firstBox = await (await api(`${worldPath()}/places/${harborId}/whitebox`)).json();
+      expect(firstBox.version).toBeGreaterThan(0);
+      await apply([{ op: "whitebox.prim.add", placeId: harborId, prim: { kind: "box", c: [0, 0.6, 0], s: [1, 1, 1], label: "系缆桩" } }]);
+      const latestBox = await (await api(`${worldPath()}/places/${harborId}/whitebox`)).json();
+      expect(latestBox.version).toBeGreaterThan(firstBox.version);
+      harborVersion = latestBox.version;
+    });
+
+    it("旧导演会话续聊时补齐地点，当轮工具引用已接受的白模", async () => {
+      const id = await start();
+      const original = await inputOf(id);
+      expect(original.placeId).toBeUndefined();
+      let turnInput: unknown;
+      let toolResult: Awaited<ReturnType<typeof shots>> | undefined;
+      submit.mockImplementationOnce(async (_account, run) => {
+        turnInput = await inputOf(run);
+        toolResult = await shots(run);
+        return started(run);
+      });
+      const res = await post(kernelApp, `/v1/kernel/runs/${id}/messages`, { query: "给这个港口做镜头表", viewing: viewing(harborId) });
+      expect(res.status).toBe(202);
+      expect((await res.json()).id).toBe(id);
+      expect(turnInput).toEqual({ ...original, placeId: harborId });
+      expect(toolResult).toMatchObject({ ok: true });
+      await expectShots(id, harborId, harborVersion);
+    });
+
+    it("新导演会话可从查看地点绑定，内核与 legacy 都优先使用显式地点", async () => {
+      const commands = await (await kernelApp.request("/v1/kernel/commands?role=director", { headers: headers() })).json();
+      const command = commands.commands.find((item: { id: string }) => item.id === "tool:propose_shots");
+      for (const target of [kernelApp, app]) {
+        const fromViewing = await start({ viewing: viewing(harborId) }, target);
+        expect(await inputOf(fromViewing)).toMatchObject({ placeId: harborId });
+        const explicit = await start({ placeId: harborId, viewing: viewing("missing-place") }, target);
+        expect(await inputOf(explicit)).toMatchObject({ placeId: harborId });
+        const invalid = await create({ placeId: "missing-place", viewing: viewing(harborId) }, target);
+        expect(invalid.status).toBe(400);
+        expect((await invalid.json()).message).toMatch(/地点.*无效|地点.*不存在/);
+        if (target === app) {
+          for (const id of [fromViewing, explicit])
+            await expect.poll(async () => (await admin.query("select state from run where id=$1", [id])).rows[0].state).toBe("completed");
+        } else {
+          expect(await shots(fromViewing)).toMatchObject({ ok: true });
+          await expectShots(fromViewing, harborId, harborVersion);
+        }
+      }
+      expect(command.params.properties.placeId).toMatchObject({ type: "string" });
+      expect(command.params.required).not.toContain("placeId");
+    });
+
+    it("从无房间开始，同一 run 的待确认白模可供镜头表使用，白模版本为 0", async () => {
+      const id = await start();
+      expect(await whitebox(id, emptyPlaceId)).toMatchObject({ ok: true });
+      expect((await proposals("whitebox", id))[0]).toMatchObject({
+        status: "pending", ops: expect.arrayContaining([expect.objectContaining({ op: "place.room.set", placeId: emptyPlaceId })]),
+      });
+      expect(await shots(id)).toMatchObject({ ok: true });
+      await expectShots(id, emptyPlaceId, 0);
+      const otherRun = await start({ viewing: viewing(emptyPlaceId) });
+      expect(await shots(otherRun)).toMatchObject({ ok: false, text: expect.stringMatching(/房间.*几何/) });
+      expect(await whitebox(id, otherEmptyPlaceId)).toMatchObject({ ok: true });
+      expect(await shots(id)).toMatchObject({ ok: false, text: expect.stringMatching(/选.*地点/) });
+      expect(await shots(id, otherEmptyPlaceId)).toMatchObject({ ok: true });
+      expect((await proposals("shots", id)).some((item) => item.ops.some((op) =>
+        op.op === "shot.add" && op.shot.placeId === otherEmptyPlaceId && op.shot.whiteboxVersion === 0,
+      ))).toBe(true);
+    });
+
+    it("保留有效绑定；无绑定时区分工具地点缺失、无效和房间缺几何", async () => {
+      const id = await start({ placeId: harborId });
+      const next = await post(kernelApp, `/v1/kernel/runs/${id}/messages`, { query: "继续", viewing: viewing(placeId) });
+      expect(next.status).toBe(202);
+      expect(await inputOf(id)).toMatchObject({ placeId: harborId });
+      expect(await shots(id, placeId)).toMatchObject({ ok: true });
+      await expectShots(id, harborId, harborVersion);
+      expect(await whitebox(id, placeId)).toMatchObject({ ok: true });
+      const [box] = await proposals("whitebox", id);
+      expect(box.ops).not.toContainEqual(expect.objectContaining({ op: "place.room.set" }));
+      expect(box.ops).toEqual(expect.arrayContaining([expect.objectContaining({ op: "whitebox.prim.add", placeId: harborId })]));
+
+      const unbound = await start();
+      expect(await shots(unbound, harborId)).toMatchObject({ ok: true });
+      await expectShots(unbound, harborId, harborVersion);
+      expect(await shots(unbound)).toMatchObject({ ok: false, text: expect.stringMatching(/指定.*地点/) });
+      expect(await shots(unbound, "missing-place")).toMatchObject({ ok: false, text: expect.stringMatching(/地点.*无效|地点.*不存在/) });
+      expect(await whitebox(unbound, "missing-place")).toMatchObject({ ok: false, text: expect.stringMatching(/地点.*无效|地点.*不存在/) });
+      expect(await shots(unbound, emptyPlaceId)).toMatchObject({ ok: false, text: expect.stringMatching(/房间.*几何/) });
+      const invalid = await post(kernelApp, `/v1/kernel/runs/${unbound}/messages`, { query: "继续", viewing: viewing("missing-place") });
+      expect(invalid.status).toBe(400);
+      expect((await inputOf(unbound)).placeId).toBeUndefined();
+
+      const legacy = await start({}, app);
+      await expect.poll(async () => (await admin.query("select state from run where id=$1", [legacy])).rows[0].state).toBe("completed");
+      await admin.query("update run set input=jsonb_set(input, '{placeId}', to_jsonb('deleted-place'::text)) where id=$1", [legacy]);
+      const repaired = await post(app, `/v1/kernel/runs/${legacy}/messages`, { query: "继续", viewing: viewing(emptyPlaceId) });
+      expect(repaired.status).toBe(202);
+      expect(await inputOf(legacy)).toMatchObject({ placeId: emptyPlaceId, creativeMode: "creative_director" });
+      await expect.poll(async () => (await admin.query("select state from run where id=$1", [legacy])).rows[0].state).toBe("completed");
+
+      for (const mode of ["creative_advisor", "creative_writer"]) {
+        const other = await start({ mode, viewing: viewing(harborId) });
+        const next = await post(kernelApp, `/v1/kernel/runs/${other}/messages`, { query: "继续", viewing: viewing("missing-place") });
+        expect(next.status).toBe(202);
+        expect((await inputOf(other)).placeId).toBeUndefined();
+      }
+    });
+
+    it("镜头坐标按原始房间多边形校验：越界/凹形/超高退回，边界与待确认房间可用", async () => {
+      const concaveName = `凹形房-${randomUUID().slice(0, 8)}`;
+      const outline: [number, number][] = [[-6, -4], [6, -4], [6, 4], [2, 4], [2, 0], [-2, 0], [-2, 4], [-6, 4]];
+      await apply([
+        {
+          op: "entity.add",
+          entity: {
+            kind: "place", name: concaveName, aliases: [],
+            place: { level: "room", parentId: null, geo: null, geoCertainty: "unlocated", connects: [], room: { outline, height: 3, origin: null, heading: 0 } },
+          },
+        },
+      ]);
+      const snapshot = await (await api(worldPath())).json();
+      const concaveId = snapshot.entities.find((item: Entity) => item.name === concaveName)?.id;
+      const personId = snapshot.entities.find((item: Entity) => item.name === "沈砚")?.id;
+      expect(concaveId).toBeTruthy();
+      expect(personId).toBeTruthy();
+      const run = await start({ placeId: concaveId });
+      const proposalCount = async () => (await proposals("shots", run)).length;
+
+      const outOfBounds = await tool(run, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "机位越界", camera: { eye: [7, 1.6, 0], target: [0, 1.2, 0] } }],
+      });
+      expect(outOfBounds).toMatchObject({ ok: false, refs: [] });
+      expect(outOfBounds.text).toContain(concaveName);
+      expect(outOfBounds.text).toContain("第 1 镜 camera.eye");
+      expect(outOfBounds.text).toContain("x 范围");
+      expect(outOfBounds.text).toContain("z 范围");
+      expect(outOfBounds.text).toContain("y 范围");
+      expect(outOfBounds.text).toContain(JSON.stringify(outline));
+      expect(await proposalCount()).toBe(0);
+
+      const tooTall = await tool(run, "propose_shots", {
+        shots: [{
+          n: 1, action: "人物超高", camera: { eye: [0, 1.6, 0], target: [0, 1.2, -2] },
+          cast: [{ entityId: personId, at: [0, 4, 0] }],
+        }],
+      });
+      expect(tooTall).toMatchObject({ ok: false, refs: [] });
+      expect(tooTall.text).toContain("cast[0].at");
+      expect(tooTall.text).toContain("y=4");
+      expect(tooTall.text).toContain("[0, 3]");
+      expect(await proposalCount()).toBe(0);
+
+      // 轮廓是凹形：x=0、z=2 落在缺口里，不能按矩形包围盒放过
+      const notch = await tool(run, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "凹口机位", camera: { eye: [0, 1.6, 2], target: [0, 1.2, -2] } }],
+      });
+      expect(notch).toMatchObject({ ok: false, refs: [] });
+      expect(notch.text).toContain("camera.eye");
+      expect(notch.text).toContain("x=0");
+      expect(notch.text).toContain("z=2");
+      expect(await proposalCount()).toBe(0);
+
+      const badTarget = await tool(run, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "目标超高", camera: { eye: [0, 1.6, -2], target: [0, 3.5, 0] } }],
+      });
+      expect(badTarget).toMatchObject({ ok: false, refs: [] });
+      expect(badTarget.text).toContain("camera.target");
+      expect(badTarget.text).toContain("y=3.5");
+      expect(badTarget.text).toContain("[0, 3]");
+      expect(await proposalCount()).toBe(0);
+
+      const notFinite = await tool(run, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "非有限值", camera: { eye: [0, 1.6, Number.NaN], target: [0, 1.2, 0] } }],
+      });
+      expect(notFinite).toMatchObject({ ok: false, refs: [] });
+      expect(notFinite.text).toContain("有限数值");
+      expect(await proposalCount()).toBe(0);
+
+      // 边界点（含 y=0 / y=height）算在轮廓内
+      const boundary = await tool(run, "propose_shots", {
+        shots: [{
+          n: 1, action: "边界点", camera: { eye: [6, 3, -4], target: [-6, 0, 4] },
+          cast: [{ entityId: personId, at: [6, 0, -4] }],
+        }],
+      });
+      expect(boundary).toMatchObject({ ok: true });
+      expect(await proposalCount()).toBe(1);
+      const [boundaryProposal] = await proposals("shots", run);
+      expect(boundaryProposal.ops[0]).toMatchObject({
+        op: "shot.add",
+        shot: { camera: { eye: [6, 3, -4], target: [-6, 0, 4] }, cast: [{ at: [6, 0, -4] }] },
+      });
+
+      // 房间还没落账时，同 run 同地点的 place.room.set 也按同一套坐标校验
+      const pendingName = `待确认凹形房-${randomUUID().slice(0, 8)}`;
+      await apply([placeOp(pendingName, [120.7, 31.31], "room")]);
+      const pendingSnapshot = await (await api(worldPath())).json();
+      const pendingId = pendingSnapshot.entities.find((item: Entity) => item.name === pendingName)?.id;
+      expect(pendingId).toBeTruthy();
+      const pendingRun = await start();
+      expect(await whitebox(pendingRun, pendingId)).toMatchObject({ ok: true });
+      const pendingOut = await tool(pendingRun, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "待确认房间越界", camera: { eye: [5, 1.6, 0], target: [0, 1.2, 0] } }],
+      });
+      expect(pendingOut).toMatchObject({ ok: false, refs: [] });
+      expect(pendingOut.text).toContain(pendingName);
+      expect(pendingOut.text).toContain("x=5");
+      const pendingBoundary = await tool(pendingRun, "propose_shots", {
+        emptyShot: true,
+        shots: [{ n: 1, action: "待确认房间边界", camera: { eye: [4, 3, 3], target: [-4, 0, -3] } }],
+      });
+      expect(pendingBoundary).toMatchObject({ ok: true });
+      expect((await proposals("shots", pendingRun)).length).toBe(1);
+    });
+  });
+});
+
+describe("MVP-3 3B：出片登记、镜像与拼片", () => {
+  const db = new Database(pool);
+  const ffmpeg = "/opt/homebrew/bin/ffmpeg";
+  const hasFfmpeg = existsSync(ffmpeg);
+  const worldTitle = "MVP-3 3B 出片素材测试";
+  const sceneTitle = "潮水上涨";
+  const url1 = "https://cdn.test/take-1.mp4";
+  const url2 = "https://cdn.test/take-2.mp4";
+  const url3 = "https://cdn.test/take-3.mp4";
+  let dossier = "";
+  let workId = "";
+  let placeId = "";
+  let shot1 = "";
+  let shot2 = "";
+  let take1 = "";
+  let take2 = "";
+  let asset1 = "";
+  let asset2 = "";
+  let video1 = new Uint8Array();
+  let video2 = new Uint8Array();
+  const originalHome = process.env.HOME;
+  const originalAssetsRoot = process.env.REINLAB_CREATIVE_ASSETS;
+  const testHome = join(tmpdir(), `reinlab-take-home-${randomUUID()}`);
+
+  const installVideoFetch = (
+    plan: { generationCalls: number; resultUrl: string; failOnce: Set<string> },
+    videos: Map<string, Uint8Array>,
+  ) => {
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (request: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(request);
+      if (url.includes("tos-s3-") || url.includes(".volces.com/")) return new Response("", { status: 200 });
+      if (url.endsWith("/contents/generations/tasks") && init?.method === "POST") {
+        plan.generationCalls += 1;
+        return new Response(JSON.stringify({ id: `task-${plan.generationCalls}` }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/contents/generations/tasks/"))
+        return new Response(
+          JSON.stringify({ status: "succeeded", content: { video_url: plan.resultUrl }, usage: { total_tokens: 1000 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      const bytes = videos.get(url);
+      if (bytes) {
+        if (plan.failOnce.delete(url)) return new Response("bad video", { status: 502 });
+        return new Response(bytes, { status: 200, headers: { "content-type": "video/mp4" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    return () => {
+      globalThis.fetch = real;
+    };
+  };
+
+  const videoDeps = () => ({
+    db,
+    ffmpegPath: ffmpeg,
+    tos: { accessKey: "test", secretKey: "test", bucket: "bucket", region: "test" },
+    seedance: { apiKey: "test", baseUrl: "https://seedance.test/v1", model: "test-seedance" },
+  });
+
+  const startAndRun = async (shotId: string) => {
+    const { startTake, runTake } = await import("../src/creative/takes");
+    const take = await db.withAccount(A, (client) =>
+      startTake(client, A, dossier, shotId, { resolution: "480p", durationSec: 5 }),
+    );
+    await runTake(videoDeps(), A, dossier, take.id);
+    return take.id;
+  };
+
+  const detailOf = async (assetId: string) => {
+    const { getAssetDetail } = await import("../src/creative/asset-library-store");
+    return db.withAccount(A, (client) => getAssetDetail(client, { account: A, dossier, assetId }));
+  };
+
+  const currentState = async () =>
+    (await admin.query("select document from creative_world where account_id=$1 and dossier_id=$2", [A, dossier])).rows[0]
+      ?.document;
+
+  beforeAll(async () => {
+    process.env.HOME = testHome;
+    process.env.REINLAB_CREATIVE_ASSETS = join(testHome, "creative-assets");
+    if (!hasFfmpeg) return;
+    const { mkdtemp, readFile } = await import("node:fs/promises");
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const run = promisify(execFile);
+    const dir = await mkdtemp(join(tmpdir(), "reinlab-take-"));
+    const first = join(dir, "one.mp4");
+    const second = join(dir, "two.mp4");
+    await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc=size=160x96:rate=12:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", first]);
+    await run(ffmpeg, ["-y", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=12:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", second]);
+    video1 = new Uint8Array(await readFile(first));
+    video2 = new Uint8Array(await readFile(second));
+
+    const created = await api("/v1/dossiers", {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ bench: "creative", title: worldTitle }),
+    });
+    dossier = (await created.json()).id;
+    const world = await (await api(`/v1/creative/worlds/${dossier}`)).json();
+    const added = await api(`/v1/creative/worlds/${dossier}/ops`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        baseRevision: world.world.revision,
+        ops: [{
+          op: "entity.add",
+          entity: {
+            kind: "place", name: "出片房", aliases: [],
+            place: {
+              level: "room", parentId: null, geo: null, geoCertainty: "unlocated", connects: [],
+              room: { outline: [[-4, -3], [4, -3], [4, 3], [-4, 3]], height: 3, origin: null, heading: 0 },
+            },
+          },
+        }],
+      }),
+    });
+    expect(added.status).toBe(200);
+    const afterPlace = await (await api(`/v1/creative/worlds/${dossier}`)).json();
+    placeId = afterPlace.entities.find((item: Entity) => item.name === "出片房").id;
+
+    const work = await (await api(`/v1/creative/worlds/${dossier}/works`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ kind: "novel", title: "出片一场" }),
+    })).json();
+    workId = work.id;
+    const outline = await api(`/v1/creative/worlds/${dossier}/works/${workId}/ops`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        baseRevision: 1,
+        ops: [
+          {
+            op: "outline.set",
+            outline: {
+              logline: "潮水上涨", pov: "沈砚", ending: "离岸",
+              chapters: [{ id: "c1", title: "第一章", scenes: [{ id: "s1", title: sceneTitle, goal: "离岸", eventIds: [], targetWords: 200 }] }],
+            },
+          },
+          { op: "outline.confirm" },
+          { op: "text.set", sceneId: "s1", baseTextVersion: 0, text: "潮水漫上石阶。\n\n沈砚提起衣摆。" },
+        ],
+      }),
+    });
+    expect(outline.status).toBe(200);
+
+    const beforeShots = await (await api(`/v1/creative/worlds/${dossier}`)).json();
+    const shotOp = (n: number) => ({
+      op: "shot.add",
+      shot: {
+        n, workId, sceneId: "s1", para: 0, durationSec: 5, placeId, whiteboxVersion: 0, cast: [],
+        camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0], fov: 45 }, action: `第 ${n} 镜`,
+      },
+    });
+    const shotsAdded = await api(`/v1/creative/worlds/${dossier}/ops`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ baseRevision: beforeShots.world.revision, ops: [shotOp(1), shotOp(2)] }),
+    });
+    expect(shotsAdded.status).toBe(200);
+    const shots = await (await api(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/s1/shots`)).json();
+    shot1 = shots.shots.find((item: { n: number }) => item.n === 1).id;
+    shot2 = shots.shots.find((item: { n: number }) => item.n === 2).id;
+
+    const uploadPreview = async (shotId: string, bytes: Uint8Array) => {
+      const form = new FormData();
+      form.set("video", new Blob([bytes], { type: "video/webm" }), "preview.webm");
+      form.set("poster", new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])], { type: "image/png" }), "poster.png");
+      const response = await app.request(`/v1/creative/worlds/${dossier}/shots/${shotId}/preview`, {
+        method: "POST",
+        body: form,
+        headers: { Cookie: cookieA, Origin: "http://localhost", "X-ReinLab-CSRF": "1" },
+      });
+      expect(response.status).toBe(201);
+    };
+    await uploadPreview(shot1, video1);
+    await uploadPreview(shot2, video2);
+  });
+
+  afterAll(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalAssetsRoot === undefined) delete process.env.REINLAB_CREATIVE_ASSETS;
+    else process.env.REINLAB_CREATIVE_ASSETS = originalAssetsRoot;
+  });
+
+  it("runTake 落盘后登记出片素材；retryTake 只取回，不重新生成", async () => {
+    if (!hasFfmpeg) return;
+    const plan = { generationCalls: 0, resultUrl: url1, failOnce: new Set<string>() };
+    const restore = installVideoFetch(plan, new Map([[url1, video1], [url2, video2]]));
+    try {
+      plan.resultUrl = url1;
+      take1 = await startAndRun(shot1);
+      expect(plan.generationCalls).toBe(1);
+
+      plan.resultUrl = url2;
+      plan.failOnce.add(url2);
+      take2 = await startAndRun(shot2);
+      expect(plan.generationCalls).toBe(2);
+
+      let state = await currentState();
+      expect(state.takes.find((item: { id: string }) => item.id === take2)).toMatchObject({ state: "unsaved", cost: null });
+      expect(state.pendingUrls[take2]).toBe(url2);
+
+      const { retryTake } = await import("../src/creative/takes");
+      const saved = await retryTake({ db, ffmpegPath: ffmpeg }, A, dossier, take2);
+      expect(saved).toMatchObject({ state: "saved", cost: null });
+      expect(plan.generationCalls).toBe(2);
+
+      state = await currentState();
+      expect(state.takes.find((item: { id: string }) => item.id === take2).state).toBe("saved");
+      expect(state.takes.find((item: { id: string }) => item.id === take2).cost).toBeNull();
+    } finally {
+      restore();
+    }
+
+    asset1 = (await admin.query("select id from asset where dossier_id=$1 and legacy_ref=$2", [dossier, `shot_take:${shot1}`])).rows[0].id;
+    asset2 = (await admin.query("select id from asset where dossier_id=$1 and legacy_ref=$2", [dossier, `shot_take:${shot2}`])).rows[0].id;
+    expect(asset1).toBeTruthy();
+    expect(asset2).toBeTruthy();
+    const first = await detailOf(asset1);
+    const second = await detailOf(asset2);
+    expect(first).toMatchObject({ name: "镜 1", path: "视频/出片/镜 1", versions: 1 });
+    expect(second).toMatchObject({ name: "镜 2", path: "视频/出片/镜 2", versions: 1 });
+    const { readImage } = await import("../src/creative/image/store");
+    for (const detail of [first, second]) {
+      expect(detail.current?.url).toBeTruthy();
+      expect(detail.mirrorPath).toBeTruthy();
+      const fileId = detail.current!.url!.split("/").pop()!;
+      const source = await db.withAccount(A, (client) => readImage(client, { account: A, fileId }));
+      const mirrored = await (await import("node:fs/promises")).readFile(detail.mirrorPath!);
+      expect(Buffer.from(mirrored).equals(Buffer.from(source.bytes))).toBe(true);
+    }
+  });
+
+  it("同一素材重复镜像不新增版本，镜像 MP4 与源文件字节一致", async () => {
+    if (!hasFfmpeg) return;
+    expect(asset1).toBeTruthy();
+    const before = await detailOf(asset1);
+    const { mirrorAssetById } = await import("../src/creative/asset-library-store");
+    await db.withAccount(A, (client) => mirrorAssetById(client, { account: A, dossier, assetId: asset1 }));
+    await db.withAccount(A, (client) => mirrorAssetById(client, { account: A, dossier, assetId: asset1 }));
+    const after = await detailOf(asset1);
+    expect(after.versions).toBe(before.versions);
+    expect(after.versionList).toHaveLength(before.versionList.length);
+    const { readImage } = await import("../src/creative/image/store");
+    const fileId = after.current!.url!.split("/").pop()!;
+    const source = await db.withAccount(A, (client) => readImage(client, { account: A, fileId }));
+    const mirrored = await (await import("node:fs/promises")).readFile(after.mirrorPath!);
+    expect(Buffer.from(mirrored).equals(Buffer.from(source.bytes))).toBe(true);
+
+    // 同一条片子再同步一次：fileId 相同，只补镜像，不新增版本
+    const plan = { generationCalls: 0, resultUrl: url1, failOnce: new Set<string>() };
+    const restore = installVideoFetch(plan, new Map([[url1, video1]]));
+    try {
+      await startAndRun(shot1);
+    } finally {
+      restore();
+    }
+    expect((await detailOf(asset1)).versions).toBe(before.versions);
+  });
+
+  it("同场换候选重拼：成片 v1/v2 都可读，候选镜像仍在", async () => {
+    if (!hasFfmpeg) return;
+    expect(take1).toBeTruthy();
+    expect(take2).toBeTruthy();
+    const { selectTake, cutScene, startTake, runTake } = await import("../src/creative/takes");
+    await db.withAccount(A, (client) => selectTake(client, A, dossier, shot1, take1));
+    await db.withAccount(A, (client) => selectTake(client, A, dossier, shot2, take2));
+    const cut1 = await cutScene({ db, ffmpegPath: ffmpeg }, A, dossier, workId, "s1");
+    expect(cut1.file).toMatchObject({ state: "saved" });
+    const cutAssetId = (await admin.query("select id from asset where dossier_id=$1 and legacy_ref=$2", [dossier, `scene_cut:${workId}:s1`])).rows[0].id;
+    expect(cutAssetId).toBeTruthy();
+    const cutDetail1 = await detailOf(cutAssetId);
+    expect(cutDetail1).toMatchObject({ name: sceneTitle, path: `视频/成片/${sceneTitle}`, versions: 1 });
+
+    const plan = { generationCalls: 0, resultUrl: url3, failOnce: new Set<string>() };
+    const restore = installVideoFetch(plan, new Map([[url3, video2]]));
+    let take1b = "";
+    try {
+      const take = await db.withAccount(A, (client) =>
+        startTake(client, A, dossier, shot1, { resolution: "480p", durationSec: 5 }),
+      );
+      take1b = take.id;
+      await runTake(videoDeps(), A, dossier, take1b);
+      expect(plan.generationCalls).toBe(1);
+    } finally {
+      restore();
+    }
+    await db.withAccount(A, (client) => selectTake(client, A, dossier, shot1, take1b));
+    const cut2 = await cutScene({ db, ffmpegPath: ffmpeg }, A, dossier, workId, "s1");
+    expect(cut2.file).toMatchObject({ state: "saved" });
+    const cutDetail2 = await detailOf(cutAssetId);
+    expect(cutDetail2.versions).toBe(2);
+
+    const { readImage } = await import("../src/creative/image/store");
+    for (const version of cutDetail2.versionList) {
+      const fileId = version.files[0]?.fileId ?? version.url?.split("/").pop();
+      expect(fileId).toBeTruthy();
+      const file = await db.withAccount(A, (client) => readImage(client, { account: A, fileId: fileId! }));
+      expect(file.bytes.length).toBeGreaterThan(0);
+    }
+
+    const { homedir } = await import("node:os");
+    const mirrorRoot = join(homedir(), "ReinLab素材", worldTitle);
+    for (const version of cutDetail2.versionList)
+      expect(existsSync(join(mirrorRoot, "视频/成片", `${sceneTitle}.v${version.n}.mp4`))).toBe(true);
+    for (const n of [1, 2])
+      expect(existsSync(join(mirrorRoot, "视频/出片", `镜 1.v${n}.mp4`))).toBe(true);
+    expect(existsSync(join(mirrorRoot, "视频/出片", "镜 2.v1.mp4"))).toBe(true);
+    expect((await detailOf(asset1)).versions).toBe(2);
+    expect((await detailOf(asset2)).versions).toBe(1);
+  });
+});
+
+describe("§15 接受底图提议后道路进路网", () => {
+  it("world.set basemap 带 roads 层 → creative_edge 写入 generated 边，network 标 generated", async () => {
+    const assetId = randomUUID();
+    const roads = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { kind: "road" },
+          geometry: { type: "LineString", coordinates: [[10, 10], [50, 50], [90, 20]] },
+        },
+      ],
+    };
+    await admin.query("insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)", [
+      assetId, A, dossierA, "测试道路", "geojson", JSON.stringify(roads),
+    ]);
+    const before = (await (await api(`/v1/creative/worlds/${dossierA}`)).json()).world.revision;
+    const applied = await ops({
+      baseRevision: before,
+      ops: [
+        {
+          op: "world.set",
+          patch: {
+            basemap: {
+              kind: "fictional", source: "generated", name: "测试架空底图", bounds: [0, 0, 100, 100],
+              scaleKnown: true,
+              layers: { land: null, water: null, relief: null, labels: null, image: null, roads: assetId },
+              credit: null,
+            },
+          },
+        },
+      ],
+    });
+    const appliedText = await applied.text();
+    expect(applied.status, appliedText.slice(0, 300)).toBe(200);
+    const edges = await admin.query("select count(*)::int n from creative_edge where account_id=$1 and dossier_id=$2 and kind='generated'", [A, dossierA]);
+    expect(edges.rows[0].n).toBe(2);
+    const snapshot = await (await api(`/v1/creative/worlds/${dossierA}`)).json();
+    expect(snapshot.world.basemap.kind).toBe("fictional");
+    expect(snapshot.world.network.sources.some((source: { kind: string }) => source.kind === "generated")).toBe(true);
+  });
+});
+
+
+describe("§41 档案投递：失败不推进、重发不重复", () => {
+  it("creative_op 进 prompt；没推进游标前重复算仍是同一批；推进后不再出现", async () => {
+    const { withDossierContext, advanceDossierCursor } = await import("../src/dossier/deliver");
+    const sessionId = `ds-test-${randomUUID().slice(0, 8)}`;
+    await admin.query(
+      "insert into dsh_session(account_id,dossier_id,session_id,home_path,mode) values($1,$2,$3,'/tmp','creative')",
+      [A, dossierA, sessionId],
+    );
+    await admin.query(
+      `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
+       values($1,$2,1,'user','entity.update','改了地点',$3::jsonb)`,
+      [A, dossierA, JSON.stringify({ entity: { id: "e1", name: "甲" }, patch: { place: { geo: { type: "Point", coordinates: [1, 2] } } } })],
+    );
+    const client = await admin.connect();
+    try {
+      const first = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(first.prompt).toContain("档案变动：");
+      expect(first.prompt).toContain("挪了地点：甲");
+      const again = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(again.prompt).toBe(first.prompt);
+      await advanceDossierCursor(client, { account: A, sessionId, eventCursor: first.eventCursor, creativeCursor: first.creativeCursor });
+      const after = await withDossierContext(client, { account: A, dossier: dossierA, sessionId, prompt: "P" });
+      expect(after.prompt).toBe("P");
+    } finally {
+      client.release();
+      await admin.query("delete from creative_op where account_id=$1 and dossier_id=$2 and actor='user'", [A, dossierA]);
+      await admin.query("delete from dsh_session where account_id=$1 and session_id=$2", [A, sessionId]);
+    }
   });
 });

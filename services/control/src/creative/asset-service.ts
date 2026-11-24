@@ -10,6 +10,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { AssetImage, PersonAsset, PersonAssetVersion, PersonView } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
+import { recordCreativeAction } from './action-log';
+import { syncPersonAssetVersion, syncPersonSelectionToAsset } from './asset-library-store';
 import { appendEvents } from './events';
 import { loadWorld } from './service';
 import { saveImage } from './image/store';
@@ -162,7 +164,7 @@ export async function startAssetVersion(
   const entity = state.document.entities.find((item) => item.id === entityId);
   if (!entity || entity.kind !== 'person') throw new ApiFailure('ENTITY_NOT_FOUND', 404, '没有这个人物。');
   const look = String(entity.person?.look ?? '').trim();
-  if (!look) throw new ApiFailure('LOOK_MISSING', 422, '先写外貌（person.look），再出形象。');
+  if (!look) throw new ApiFailure('LOOK_MISSING', 422, '先给这个人物写外貌（在人物详情或编辑里），再出形象。');
   const required = input.views?.length ? [...new Set(input.views)] : VIEWS;
   if (required.some((view) => !VIEWS.includes(view))) throw new ApiFailure('INVALID_INPUT', 400, '视图只能是 portrait/front/side/back。');
 
@@ -311,10 +313,59 @@ export async function runAssetVersion(
         ...(pending?.pendingUrl ? { url: pending.pendingUrl } : {}),
         ...(pending?.taskId ? { taskId: pending.taskId } : {}),
       });
-      // 没出图不收钱：记 0 并写明
-      await recordUsage(deps.db, account, dossier, provider, { value: 0, known: true }, '平台未收费：这一格没出图');
+      if (pending) {
+        // 图已经出了、只是没取回：钱要记，版本花费也要算上。
+        const cost = pending.cost ?? { value: null, known: false };
+        if (cost.known) {
+          await deps.db.withAccount(account, async (client) => {
+            const asset = await readAsset(client, account, dossier, entityId);
+            const next = {
+              ...asset,
+              versions: asset.versions.map((item) => {
+                if (item.id !== versionId) return item;
+                const current = item.cost;
+                const total = current?.known && current.value !== null ? current.value + (cost.value ?? 0) : (cost.value ?? null);
+                return { ...item, cost: { value: total === null ? null : Number(total.toFixed(6)), known: true } };
+              }),
+            };
+            await saveAsset(client, account, dossier, next);
+          });
+        }
+        await recordUsage(deps.db, account, dossier, provider, cost, '图已出、未取回：按出图记');
+      } else {
+        // 没出图不收钱：记 0 并写明
+        await recordUsage(deps.db, account, dossier, provider, { value: 0, known: true }, '平台未收费：这一格没出图');
+      }
     }
   }
+  await deps.db.withAccount(account, async (client) => {
+    const name = (
+      await client.query<{ name: string }>(
+        "select e->>'name' name from creative_world w, jsonb_array_elements(w.document->'entities') e where w.account_id=$1 and w.dossier_id=$2 and e->>'id'=$3",
+        [account, dossier, entityId],
+      )
+    ).rows[0]?.name;
+    if (name) {
+      await client.query(
+        `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
+         select $1,$2,revision,'user','action',$3,$4::jsonb from creative_world where account_id=$1 and dossier_id=$2`,
+        [account, dossier, `出立绘：${name} → v${version.n}`, JSON.stringify({ entityId, versionId, note: `出立绘：${name} → v${version.n}` })],
+      );
+      const doc = (
+        await client.query<{ document: { versions?: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> }[] } }>(
+          'select document from creative_person_asset where account_id=$1 and dossier_id=$2 and entity_id=$3',
+          [account, dossier, entityId],
+        )
+      ).rows[0]?.document;
+      const latest = doc?.versions?.find((item) => item.id === versionId);
+      // 只有立绘真的取回来才自动选这一套；取不回来时保留上一套能用的形象。
+      const portraitSaved = latest?.views?.portrait?.state === 'saved' && Boolean(latest?.views?.portrait?.url);
+      const personAsset = await readAsset(client, account, dossier, entityId);
+      if (portraitSaved && personAsset.selectedVersionId !== versionId)
+        await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
+      if (latest) await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest, makeCurrent: portraitSaved });
+    }
+  }).catch(() => undefined);
 }
 
 /** 只重试取回：unsaved 的格子重新取一次，不重新付费。 */
@@ -333,8 +384,20 @@ export async function retryUnsaved(
       const cell = version.views[view];
       if (!cell || cell.state !== 'unsaved' || !cell.url) continue;
       try {
-        const image = await fetch(cell.url, { signal: AbortSignal.timeout(120_000) });
-        if (!image.ok) throw new Error(`取不回来（${image.status}）`);
+        let image: Response | null = null;
+        let lastError: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            image = await fetch(cell.url, { signal: AbortSignal.timeout(120_000) });
+            if (!image.ok) throw new Error(`取不回来（${image.status}）`);
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt < 3) await new Promise((done) => setTimeout(done, 1500 * attempt));
+          }
+        }
+        if (!image || lastError) throw lastError ?? new Error('取不回来');
         const bytes = new Uint8Array(await image.arrayBuffer());
         const file = await saveImage(client, { account, dossier, bytes, mime: image.headers.get('content-type') ?? 'image/png', width: null, height: null });
         const next = patchView(asset, versionId, view, { state: 'saved', url: file.url, failure: null });
@@ -347,6 +410,22 @@ export async function retryUnsaved(
         await saveAsset(client, account, dossier, next);
         await emit(client, account, dossier, next, versionId);
       }
+    }
+    // 取回补齐后同步素材库/镜像；首次就取回全的话也把这一套挂上。
+    const doc = (
+      await client.query<{ document: { versions?: { id: string; n: number; views: Record<string, { url?: string | null; state?: string }> }[] } }>(
+        'select document from creative_person_asset where account_id=$1 and dossier_id=$2 and entity_id=$3',
+        [account, dossier, entityId],
+      )
+    ).rows[0]?.document;
+    const latest = doc?.versions?.find((item) => item.id === versionId);
+    if (latest) {
+      const portraitSaved = latest.views?.portrait?.state === 'saved' && Boolean(latest.views?.portrait?.url);
+      const personAsset = await readAsset(client, account, dossier, entityId);
+      const selectNow = portraitSaved && (!personAsset.selectedVersionId || personAsset.selectedVersionId === versionId);
+      await syncPersonAssetVersion(client, { account, dossier, entityId, version: latest, makeCurrent: selectNow });
+      if (selectNow && personAsset.selectedVersionId !== versionId)
+        await saveAsset(client, account, dossier, { ...personAsset, selectedVersionId: versionId });
     }
   });
 }
@@ -383,6 +462,7 @@ export async function selectVersion(
   if (versionId && !asset.versions.some((item) => item.id === versionId))
     throw new ApiFailure('VERSION_NOT_FOUND', 404, '这一版不在了。');
   const next: AssetDocument = { ...asset, selectedVersionId: versionId };
+  if (versionId) await syncPersonSelectionToAsset(client, { dossier, entityId, versionId });
   await saveAsset(client, account, dossier, next);
   const version = next.versions.find((item) => item.id === versionId);
   if (version) await emit(client, account, dossier, next, versionId!);

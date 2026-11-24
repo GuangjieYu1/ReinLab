@@ -1,5 +1,5 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
-import type { CreativeOp } from '../../packages/contracts/src/creative';
+import type { CreativeOp, CreativeViewing } from '../../packages/contracts/src/creative';
 import { CreativeError, type CreativeAdapter, type CreativeStreamEvent } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
 
@@ -8,6 +8,14 @@ const enc = encodeURIComponent;
 async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   try { return await request(method, path, body) as T; }
   catch (e) { const x = e as { message?: string; code?: string; detail?: unknown }; throw new CreativeError(x.message ?? '没有成功', x.code ?? 'UNKNOWN', x.detail); }
+}
+
+// 41 第一批：后端还没收 viewing 时（严格校验 → 400 INVALID_INPUT，校验在任何副作用之前），去掉它重发一次，之后这页都不再带。
+let viewingAccepted = true;
+async function withViewing<T>(viewing: CreativeViewing | null | undefined, send: (extra: { viewing?: CreativeViewing }) => Promise<T>): Promise<T> {
+  if (!viewing || !viewingAccepted) return send({});
+  try { return await send({ viewing }); }
+  catch (e) { if ((e as CreativeError).code !== 'INVALID_INPUT') throw e; viewingAccepted = false; return send({}); }
 }
 
 export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
@@ -33,12 +41,16 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a'); a.href = url; a.download = `小说.${format}`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
-    startAssistant: async (query, mode, workId, sceneId, placeId) => {
-      const run = await call<{ id: string }>('POST', '/v1/kernel/runs', { dossierId, query, mode, workId, sceneId, ...(placeId ? { placeId } : {}) });
+    models: () => call('GET', '/v1/kernel/models'),
+    modelPrefs: () => call('GET', '/v1/kernel/model-prefs?bench=creative'),
+    setModelPref: (role, model) => call('PUT', '/v1/kernel/model-prefs', { bench: 'creative', role, model }),
+    startAssistant: async (query, mode, workId, sceneId, placeId, model, viewing, attach) => {
+      const body = { dossierId, query, mode, workId, sceneId, ...(placeId ? { placeId } : {}), ...(model ? { model } : {}), ...(attach?.length ? { attach } : {}) };
+      const run = await withViewing(viewing, v => call<{ id: string }>('POST', '/v1/kernel/runs', { ...body, ...v }));
       localStorage.setItem(`creative-assistant:${dossierId}:${mode}`, run.id);
       return run;
     },
-    sayAssistant: (id, query, about) => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}) }),
+    sayAssistant: (id, query, about, viewing, attach) => withViewing(viewing, v => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}), ...(attach?.length ? { attach } : {}), ...v })),
     preview: (pid, workId) => call('GET', `${base}/proposals/${enc(pid)}/preview${workId ? `?workId=${enc(workId)}` : ''}`),
     whitebox: (pid, version) => call('GET', `${base}/places/${enc(pid)}/whitebox${version ? `?version=${version}` : ''}`),
     shots: (wid, sid) => call('GET', `${base}/works/${enc(wid)}/scenes/${enc(sid)}/shots`),
@@ -84,6 +96,11 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     check: () => call('POST', `${base}/check`, {}),
     importNetwork: req => call('POST', `${base}/network/import`, req),
     uploadAsset: (name, content) => call('POST', `${base}/assets`, { name, content, format: 'geojson' }),
+    assetGeo: id => call('GET', `${base}/assets/${enc(id)}`),
+    paintBasemap: note => call('POST', `${base}/basemap/paint`, note ? { note } : {}),
+    placeMap: pid => call('GET', `${base}/places/${enc(pid)}/map`),
+    conceptArt: (target, description, style) => call('POST', `${base}/map/concept-art`, { target, description, ...(style ? { style } : {}) }),
+    selectArt: (target, artId) => call('POST', `${base}/map/select`, { target, artId }),
     saveVersion: summary => call('POST', `${base}/versions`, { summary }),
     version: n => call('GET', `${base}/versions/${n}`),
     draftDiff: () => call('GET', `${base}/versions/draft`),
@@ -91,6 +108,12 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     impactScan: (from, to) => call('POST', `${base}/impact/scan`, { from, to }),
     effective: workId => call('GET', `${base}/works/${enc(workId)}/effective`),
     mapConfig: () => call('GET', '/v1/explore/map-config'),
+    assetTree: (status) => call('GET', `${base}/asset-tree${status ? `?status=${status}` : ''}`),
+    assetDetail: (assetId) => call('GET', `/v1/creative/assets/${enc(assetId)}`),
+    setAssetCurrent: (assetId, versionId) => call('PUT', `/v1/creative/assets/${enc(assetId)}/current`, { versionId }),
+    deleteAsset: (assetId, force) => call('DELETE', `/v1/creative/assets/${enc(assetId)}${force ? '?force=1' : ''}`),
+    restoreAsset: (assetId) => call('POST', `/v1/creative/assets/${enc(assetId)}/restore`, {}),
+    commands: (role = 'advisor') => call('GET', `/v1/kernel/commands?bench=creative&role=${role}`),
     subscribe(after, on, onGap) {
       const ctl = new AbortController();
       let stopped = false, last = after;

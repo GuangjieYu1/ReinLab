@@ -148,8 +148,10 @@ export function runCheck(input: CheckInput): CheckRun {
     const toEvent = document.events.find((item) => item.id === leg.toEventId);
     if (!fromEvent || !toEvent) continue;
     if (leg.kind === 'none' || leg.durationMin === null) continue;
-    const departure = boundsOf(fromEvent.end).end ?? boundsOf(fromEvent.end).start;
-    const arrival = boundsOf(toEvent.start).start;
+    // 出行事件自己成段：出发 = start，到达 = end（不能拿同一个事件的首尾互换）
+    const selfTravel = fromEvent.id === toEvent.id;
+    const departure = selfTravel ? (boundsOf(fromEvent.start).start) : (boundsOf(fromEvent.end).end ?? boundsOf(fromEvent.end).start);
+    const arrival = selfTravel ? (boundsOf(toEvent.end).end) : (boundsOf(toEvent.start).start);
     if (departure === null || arrival === null) continue;
     const haveMin = arrival - departure;
     if (haveMin >= leg.durationMin) continue;
@@ -194,7 +196,10 @@ export function runCheck(input: CheckInput): CheckRun {
       entityIds: [leg.entityId],
       eventIds: [leg.fromEventId, leg.toEventId],
       legIds: [leg.id],
-      why: `${entity?.name ?? '这个人'}从「${eventTitle(leg.fromEventId)}」到「${eventTitle(leg.toEventId)}」需要 ${minutesToHuman(needMin)}，中间只有 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`,
+      why:
+        leg.fromEventId === leg.toEventId
+          ? `${entity?.name ?? '这个人'}${(selfTravel && fromEvent.travel?.fromId && fromEvent.travel?.toId) ? `从${document.entities.find((item) => item.id === fromEvent.travel!.fromId)?.name ?? '出发地'}到${document.entities.find((item) => item.id === fromEvent.travel!.toId)?.name ?? '目的地'}` : `「${eventTitle(leg.fromEventId)}」`}需要 ${minutesToHuman(needMin)}，事件只给了 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`
+          : `${entity?.name ?? '这个人'}从「${eventTitle(leg.fromEventId)}」到「${eventTitle(leg.toEventId)}」需要 ${minutesToHuman(needMin)}，中间只有 ${minutesToHuman(Math.max(0, haveMin))}${leg.kind === 'inferred' ? '（按推断路线估算，还没有确认）' : ''}。`,
       numbers: { needMin, haveMin: Math.max(0, haveMin) },
       fixes,
     });

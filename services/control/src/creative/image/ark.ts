@@ -110,10 +110,17 @@ export function createArkProvider(config: ArkConfig | null): ImageProvider {
           if (!image.ok) throw new Error(`图取不回来（${image.status}）。`);
           bytes = new Uint8Array(await image.arrayBuffer());
         } catch (error) {
-          // 图出了、取不回来：留地址和任务号，上层标 unsaved，retry 只取回
+          // 图出了、取不回来：留地址、任务号和花费，上层标 unsaved，retry 只取回
+          const [width, height] = String(body.size ?? '1024x1536')
+            .split('x')
+            .map((value) => Number(value) || 0);
           throw new UnsavedImageError(
             `图取不回来：${error instanceof Error ? error.message : String(error)}`,
-            { pendingUrl: url, taskId },
+            {
+              pendingUrl: url,
+              taskId,
+              cost: imagePriceOf({ width, height, references: request.reference ? 1 : 0 }, config),
+            },
           );
         }
       } else throw new Error('平台没给图（只有任务号，还没完成）。');

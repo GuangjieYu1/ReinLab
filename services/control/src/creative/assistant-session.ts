@@ -5,7 +5,10 @@
  * 会话存在 event 表里（user/message、assistant/message），续一句就是往同一条 run 追加一轮。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type pg from 'pg';
 import type { CreativeDocument } from './world';
 import type { BoardRef, CreativeOp, LayoutItem, Opening, Proposal, WhiteboxPrim } from '@reinlab/contracts';
@@ -16,9 +19,15 @@ import { advisorOps } from './advisor';
 import { loadWorld } from './service';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
+import { readImage, saveImage as saveCreativeImage } from './image/store';
+import { generateMap } from './basemap-gen';
+import { deleteLibraryItem, listLibrary, type LibraryItem } from './asset-library';
+import { addAssetFileVersion, assetIndexText, getAssetDetail, listAssetTree, resolveAssetId, upsertAsset } from './asset-library-store';
+import { fetchMapSource } from './basemap-fetch';
+import { PRESETS } from './basemap-presets';
 import { recordBreakdownUsage } from './vision-usage';
 import { selectedVersions } from './asset-query';
-import { buildShell, solveLayout } from './whitebox-layout';
+import { buildShell, insideRoom, solveLayout, type Room } from './whitebox-layout';
 import { FURNITURE_NAMES, TEMPLATES } from '@reinlab/contracts';
 import { effectiveWorldOf } from './effective';
 import { diffDocuments } from './items';
@@ -105,10 +114,107 @@ const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
   advisor: `你是这部小说的设定顾问。你只交提议，作者在待确认里接受才入账。
 底线：只用给到的设定和原文里已有的东西；缺什么就照实说缺什么，并把它写成「还不确定的」。不要替作者拍板历史事实。`,
   director: `你是这部小说的分镜导演。你只交提议（白模、镜头表），作者接受才入账；你不能自己出片。
-底线：每镜 4–10 秒；人物站位要在房间轮廓里；机位不要穿墙；回复里不复述镜头明细。`,
+底线：每镜 4–10 秒；人物站位和机位都要在房间轮廓里；坐标统一用房间原始坐标系——outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高），camera.eye/target、cast[].at 都按这套 [x,y,z] 解释，不要把房间左下角当原点；机位不要穿墙；回复里不复述镜头明细。`,
   writer: `你是这部小说的写作助手。你只交正文改稿提议，作者接受才落笔。
 底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。`,
 };
+
+const TOOLS_WEB: ToolDef[] = [
+  {
+    name: 'web_search',
+    description: '联网搜索（查地名、找地图矢量数据/整图）。key 在服务端，不经过你。',
+    input_schema: { type: 'object', properties: { queries: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 4 } }, required: ['queries'], additionalProperties: false },
+  },
+  {
+    name: 'web_fetch',
+    description: '读一个网页/文件的正文（找地图数据时用来确认许可与下载地址）。',
+    input_schema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'], additionalProperties: false },
+  },
+];
+
+const TOOLS_BASEMAP: ToolDef[] = [
+  {
+    name: 'generate_map',
+    description: '生成一张原创架空地图（平面 km），返回各层 assetId 和 bounds，供 propose_basemap 用。作者要原创地图、或找不到现成地图时用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '地图名，如「中土 · 第三纪元」' },
+        widthKm: { type: 'number' },
+        heightKm: { type: 'number' },
+        seed: { type: 'number' },
+        sea: { type: 'number', description: '0–1，越大海越多' },
+        mountains: { description: '数量或方位：把山放在那一侧（north/east/…）' },
+        cities: {
+          type: 'array',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  direction: { type: 'string', enum: ['north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'] },
+                  at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: '[x, y] km：x 越大越东，y 越大越北（地图上方是北）。南边的地方 y 小。' },
+                  kind: { type: 'string', enum: ['city', 'landmark', 'region'] },
+                },
+                required: ['name'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        seaSide: { type: 'string', enum: ['north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'] },
+      },
+      required: ['name', 'widthKm', 'heightKm'],
+      additionalProperties: false,
+    },
+  },
+
+
+  {
+    name: 'propose_basemap',
+    description: '交一条底图提议（看板上半透明预览，作者接受才换）。fictional：给名字、bounds、各层 assetId、来源与版权；可顺带提议地点。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        title: { type: 'string' },
+        kind: { type: 'string', enum: ['fictional', 'real'], description: 'real = 真实地图（给 bbox）；默认 fictional' },
+        bbox: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: '真实地图范围 [minLng, minLat, maxLng, maxLat]' },
+        bounds: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+        land: { type: 'string' },
+        water: { type: 'string' },
+        relief: { type: 'string' },
+        labels: { type: 'string' },
+        image: { type: 'string' },
+        roads: { type: 'string', description: '道路层 assetId（generate_map 返回的 roads 层）' },
+        source: { type: 'string', enum: ['found', 'generated'] },
+        scaleKnown: { type: 'boolean' },
+        creditTitle: { type: 'string' },
+        creditUrl: { type: 'string' },
+        creditLicense: { type: 'string' },
+        creditNote: { type: 'string' },
+        places: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              kind: { type: 'string', enum: ['city', 'town', 'landmark', 'region'] },
+            },
+            required: ['name', 'x', 'y'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+];
 
 const TOOLS_REFERENCE: ToolDef[] = [
   {
@@ -141,7 +247,20 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
   },
 ];
 
+/** 对话里显示的工具名（过程可见用）。 */
+const TOOL_LABEL: Record<string, string> = {
+  look: '看看板', world_snapshot: '读世界观', event_search: '查事件', check_run: '看检查结果', work_scene: '读正文', version_diff: '看版本差异',
+  read_file: '读文件', web_search: '联网搜索', web_fetch: '读网页', generate_map: '生成地图', propose_basemap: '交底图提议', propose_setting: '交设定提议',
+  propose_text_edit: '交改稿', propose_whitebox: '交白模', propose_shots: '交镜头表', download_video: '下载视频', read_reference: '读拆解表',
+  list_assets: '列素材', delete_asset: '删素材',
+};
+
 const TOOLS_READ: ToolDef[] = [
+  {
+    name: 'look',
+    description: '看作者看板现在的样子（服务端截屏、交给视觉模型读、读完删除）。作者提到「这张图/地图/看板/页面上」或问图上缺什么、对不对时，先调它再回答，不要说看不到。',
+    input_schema: { type: 'object', properties: { view: { type: 'string', enum: ['world', 'novel', 'video'], description: '看哪个面，默认 world' }, question: { type: 'string', description: '要视觉模型重点看什么，例如「地图上标了哪些地名、各在什么方位」' } }, additionalProperties: false },
+  },
   {
     name: 'world_snapshot',
     description: '读当前世界观（在这部作品里时是它实际用的设定）：人物地点、事件、规则、交通方式。',
@@ -179,8 +298,34 @@ const TOOLS_READ: ToolDef[] = [
   },
 ];
 
+const TOOLS_LIBRARY: ToolDef[] = [
+  {
+    name: 'list_assets',
+    description: '列出素材库里的历史素材（图片/视频/底图图层等），带是否还在被引用。删素材前先用它。',
+    input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['image', 'text'] } }, additionalProperties: false },
+  },
+  {
+    name: 'read_asset',
+    description: '读一份素材：可以给 id、名字或「文件夹/名字」路径；文本返回正文；图片交给看图模型描述并缓存摘要；视频给地址。版本不填就读当前版本。',
+    input_schema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, version: { type: 'number' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_asset',
+    description: '删一个素材。作者明确说删了才调；被引用时默认拒绝（返回引用清单），作者明确说连引用一起删才带 force。',
+    input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['image', 'text'] }, id: { type: 'string' }, force: { type: 'boolean' } }, required: ['kind', 'id'], additionalProperties: false },
+  },
+];
+
 const TOOLS_ADVISOR: ToolDef[] = [
+  ...TOOLS_LIBRARY,
   ...TOOLS_REFERENCE,
+  ...TOOLS_WEB,
+  ...TOOLS_BASEMAP,
   ...TOOLS_DOWNLOAD,
   ...TOOLS_READ,
   {
@@ -231,7 +376,7 @@ const TOOLS_ADVISOR: ToolDef[] = [
         },
         updates: {
           type: 'array',
-          description: '改现有条目的几个字段（比如给已有的人物补外貌），按名字找',
+          description: '改现有条目的几个字段（比如给已有的人物补外貌），按名字找；外貌字段名必须是 look，不是 outfit/description。',
           items: {
             type: 'object',
             properties: {
@@ -239,6 +384,8 @@ const TOOLS_ADVISOR: ToolDef[] = [
               kind: { type: 'string', enum: ['person', 'place', 'item', 'org'] },
               look: { type: 'string' },
               summary: { type: 'string' },
+              x: { type: 'number', description: '给已有地点补坐标：底图平面 km，x 向东为正，要和 y 一起给' },
+              y: { type: 'number', description: '给已有地点补坐标：底图平面 km，y 向北为正' },
             },
             required: ['name'],
             additionalProperties: false,
@@ -276,6 +423,8 @@ const TOOLS_ADVISOR: ToolDef[] = [
 
 const TOOLS_DIRECTOR: ToolDef[] = [
   ...TOOLS_DOWNLOAD,
+  ...TOOLS_WEB,
+  ...TOOLS_BASEMAP,
   ...TOOLS_REFERENCE,
   ...TOOLS_READ,
   {
@@ -294,10 +443,10 @@ const TOOLS_DIRECTOR: ToolDef[] = [
         },
         room: {
           type: 'object',
-          description: '房间没有几何时一起交：轮廓（局部 x/z，米，逆时针或顺时针都行）和层高',
+          description: '房间没有几何时一起交：轮廓顶点是地面 [x, z]（米，局部原始坐标，不是屏幕左下角；逆时针或顺时针都行）和层高（y 从 0 到层高）',
           properties: {
-            outline: { type: 'array', items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 } },
-            height: { type: 'number' },
+            outline: { type: 'array', items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }, description: '每个顶点是地面 [x, z]' },
+            height: { type: 'number', description: '层高（米），y 的有效范围是 [0, height]' },
           },
           required: ['outline', 'height'],
           additionalProperties: false,
@@ -308,7 +457,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
             type: 'object',
             properties: {
               kind: { type: 'string', enum: ['door', 'window'] },
-              wall: { type: ['string', 'number'] },
+              wall: { type: 'string', description: '墙：north/south/east/west，或墙序号 0–3（写成字符串）' },
               at: { type: 'number' },
               width: { type: 'number' },
               height: { type: 'number' },
@@ -366,10 +515,14 @@ const TOOLS_DIRECTOR: ToolDef[] = [
   },
   {
     name: 'propose_shots',
-    description: '交一条镜头表提议（这一场拆成几镜），进待确认。不需要等白模被接受——同一轮里可以先交白模再立刻交镜头。',
+    description:
+      '交一条镜头表提议（这一场拆成几镜），进待确认。不需要等白模被接受——同一轮里可以先交白模再立刻交镜头。' +
+      '坐标用房间原始坐标系：outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高）；camera.eye/target、cast[].at 都是同一套 [x,y,z]，不要把房间左下角当原点。' +
+      '地面投影必须在 outline 多边形内（含边界），高度必须在 [0, height]；越界整表退回，按返回的具体错误改。',
     input_schema: {
       type: 'object',
       properties: {
+        placeId: { type: 'string', description: '会话没有有效地点绑定时，可指定当前档案的地点 ID。' },
         note: { type: 'string' },
         shots: {
           type: 'array',
@@ -385,8 +538,8 @@ const TOOLS_DIRECTOR: ToolDef[] = [
               camera: {
                 type: 'object',
                 properties: {
-                  eye: { type: 'array', items: { type: 'number' } },
-                  target: { type: 'array', items: { type: 'number' } },
+                  eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是地面位置，y 是高度（0 到层高）' },
+                  target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：看向的地面点，x/z 须在 outline 内' },
                   fov: { type: 'number' },
                 },
                 required: ['eye', 'target'],
@@ -398,7 +551,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                   type: 'object',
                   properties: {
                     entityId: { type: 'string' },
-                    at: { type: 'array', items: { type: 'number' } },
+                    at: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是人物脚下位置，y 是高度（0 到层高）' },
                     facing: { type: 'number' },
                     pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
                   },
@@ -452,9 +605,21 @@ export type SessionContext = {
 /** 把世界观摘要成工具输出（给模型读，不是给页面）。 */
 export function digestOf(document: CreativeDocument, draft?: CreativeDocument): string {
   const lines: string[] = [`# 《${document.title}》`];
+  lines.push('## 底图');
+  {
+    const basemap = document.basemap;
+    if (!basemap) lines.push('- 未设置');
+    else if (basemap.kind === 'fictional') {
+      lines.push(`- fictional｜${basemap.name}｜bounds ${JSON.stringify(basemap.bounds)}（x 向东、y 向北，km）｜比例${basemap.scaleKnown ? '已知' : '估算'}｜来源 ${basemap.source}`);
+      for (const [layer, id] of Object.entries(basemap.layers ?? {})) if (id) lines.push(`  - ${layer}=${id}`);
+      if (basemap.credit) lines.push(`  - 版权：${basemap.credit.title}${basemap.credit.license ? `｜${basemap.credit.license}` : ''}`);
+    } else if (basemap.kind === 'real') lines.push(`- real｜bbox ${JSON.stringify(basemap.bbox)}`);
+    else lines.push(`- ${basemap.kind}`);
+  }
+  lines.push(`## 路网\n- ${document.network.state}｜${(document.network.sources ?? []).map((item) => `${item.kind}:${item.edges} 段`).join('、') || '无'}`);
   lines.push('## 人物地点');
   for (const entity of document.entities)
-    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}：${clip(entity.summary, 120)}`);
+    lines.push(`- ${entity.id}｜${entity.kind === 'place' ? '地点' : entity.kind === 'person' ? '人物' : '物件'}｜${entity.name}${entity.aliases.length ? `（别名：${entity.aliases.join('、')}）` : ''}${entity.place?.geo?.type === 'Point' ? `｜坐标 (${(entity.place.geo.coordinates as number[]).join(', ')})` : ''}${entity.kind === 'person' && entity.person?.look ? `｜外貌：${clip(entity.person.look, 200)}` : ''}：${clip(entity.summary, 120)}`);
   lines.push('## 事件');
   for (const event of document.events)
     lines.push(
@@ -463,7 +628,8 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
   lines.push('## 规则');
   for (const rule of document.rules)
     lines.push(`- ${rule.id}｜${rule.text}${rule.machine ? `（程序可判：${rule.machine.kind}）` : '（自然语言，未翻）'}`);
-  lines.push('## 房间（白模按这个轮廓搭）');
+  lines.push('## 房间（白模按这个轮廓搭；坐标是房间原始 [x,y,z]）');
+  lines.push('- 坐标口径：outline 每个顶点是地面 [x, z]；高度 y ∈ [0, height]；camera.eye/target、cast[].at 都用这套原始坐标，不要把左下角当原点。地面投影须在多边形内（含边界）。');
   const roomPlaceList = [...document.entities, ...((draft?.entities ?? []) as typeof document.entities)];
   for (const place of roomPlaceList.filter((item) => item.kind === 'place' && item.place?.room))
     lines.push(
@@ -478,6 +644,10 @@ export type SessionRunDeps = {
   db: import('../db/database').Database;
   /** download_video（契约 §14.7）：yt-dlp + 公共素材文件夹。 */
   download?: import('./download').DownloadDeps;
+  /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
+  web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look 截屏读图）。 */
+  vision?: { apiKey: string; model?: string } | null;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -527,6 +697,10 @@ export type RunToolContext = {
   runId: string;
   /** download_video 的依赖（yt-dlp 路径、素材文件夹）。 */
   download?: import('./download').DownloadDeps;
+  /** DeepSeek Search / Fetch（和路线 agent 同一把 key，key 不出宿主）。 */
+  web?: { baseUrl: string; apiKey: string } | null;
+  /** 能看图的模型（look 截屏读图）。 */
+  vision?: { apiKey: string; model?: string } | null;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -547,12 +721,64 @@ export function downloadReplyOf(file: import('./download').DownloadResult): stri
   return `下好了：~/ReinLab素材/${file.name}（${file.title ?? ''}）。同名的 .json 记了来源。`;
 }
 
+/** propose_shots 坐标越界：整表退回，交给导演在工具循环里改。 */
+const ROOM_COORD_STEP = '坐标越界';
+
+const finitePointOf = (value: unknown): value is [number, number, number] =>
+  Array.isArray(value) && value.length === 3 && value.every((item) => typeof item === 'number' && Number.isFinite(item));
+
+const rangeText = (values: number[]): string =>
+  values.length ? `[${Math.min(...values).toFixed(2)}, ${Math.max(...values).toFixed(2)}]` : '无有限值';
+
+/** 按真实房间多边形（含凹形/边界）和层高校验镜头坐标；返回给导演看的人话错误。 */
+function shotCoordinateIssues(
+  room: Room,
+  place: { id: string; name: string },
+  shots: Record<string, unknown>[],
+): string[] {
+  const issues: string[] = [];
+  const xs: number[] = [];
+  const zs: number[] = [];
+  const ys: number[] = [];
+  const placeText = `地点：「${place.name || place.id}」(${place.id})`;
+  const roomText = `房间轮廓 ${JSON.stringify(room.outline)}，层高 ${room.height}`;
+  const inspect = (shot: Record<string, unknown>, index: number, field: string, value: unknown) => {
+    const shotText = `第 ${Number(shot.n) || index + 1} 镜 ${field}`;
+    if (!finitePointOf(value)) {
+      issues.push(`${shotText} 不是有限数值 [x,y,z]（收到 ${JSON.stringify(value) ?? String(value)}）；${placeText}，${roomText}。`);
+      return;
+    }
+    const [x, y, z] = value;
+    xs.push(x);
+    ys.push(y);
+    zs.push(z);
+    if (!insideRoom(room.outline, x, z))
+      issues.push(`${shotText} 的地面位置 x=${x}、z=${z} 不在房间轮廓内（含边界）；${placeText}，${roomText}。`);
+    if (y < 0 || y > room.height)
+      issues.push(`${shotText} 的高度 y=${y} 超出 [0, ${room.height}]；${placeText}，${roomText}。`);
+  };
+  for (const [index, shot] of shots.entries()) {
+    const camera = (shot.camera ?? {}) as Record<string, unknown>;
+    inspect(shot, index, 'camera.eye', camera.eye);
+    inspect(shot, index, 'camera.target', camera.target);
+    const cast = Array.isArray(shot.cast) ? (shot.cast as Record<string, unknown>[]) : [];
+    for (const [memberIndex, member] of cast.entries()) inspect(shot, index, `cast[${memberIndex}].at`, member?.at);
+  }
+  if (!issues.length) return [];
+  const actual =
+    xs.length || ys.length || zs.length
+      ? `本次提交的 x 范围 ${rangeText(xs)}，z 范围 ${rangeText(zs)}，y 范围 ${rangeText(ys)}。`
+      : '本次提交的坐标里没有可用的有限数值。';
+  return [`镜头坐标超出房间，整张镜头表没有提交。${placeText}；${roomText}；${actual}`, ...issues];
+}
+
 export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
-): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
-  const { client, account, dossier, context, role, download } = defs;
+): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
+  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
+  const draftPlace = (id: unknown) => worldState.document.entities.find((item) => item.kind === 'place' && item.id === id);
   const selectedVersionIds = new Map(
     [...(await selectedVersions(client, account, dossier)).values()].map((item) => [item.entityId, item.versionId]),
   );
@@ -668,15 +894,24 @@ export async function runTool(
           const patch: Record<string, unknown> = {};
           if (typeof update.look === 'string') patch.person = { ...(entity.person ?? {}), look: update.look };
           if (typeof update.summary === 'string') patch.summary = update.summary;
+          if (typeof update.x === 'number' && typeof update.y === 'number') patch.place = { ...(entity.place ?? { level: 'city', parentId: null, connects: [] }), geo: { type: 'Point', coordinates: [update.x, update.y] }, geoCertainty: 'exact' };
           if (!Object.keys(patch).length) return null;
           return { op: 'entity.update', id: entity.id, patch } as unknown as CreativeOp;
         })
         .filter((op): op is CreativeOp => op !== null);
+      const allOps = [...ops.ops, ...updateOps];
+      if (!allOps.length)
+        return {
+          ok: false,
+          step: '提议没交成：格式不对',
+          text: '这条提议一个有效改动都没有，没进待确认。格式：新增条目放 entities（name/kind/summary/look…），改现有人物用 updates（name + look），出行用 events。字段名是 look，不是 outfit/description。',
+          refs: [],
+        };
       const proposed = await createProposal(defs, world, {
         kind: 'itinerary',
         title: String(call.input.title ?? '提议'),
         summary: String(call.input.summary ?? ''),
-        ops: [...ops.ops, ...updateOps],
+        ops: allOps,
         doubts: ops.doubts,
         ...(call.input.supersedes ? { supersedes: String(call.input.supersedes) } : defs.about ? { supersedes: defs.about } : {}),
       });
@@ -733,15 +968,28 @@ export async function runTool(
       };
     }
     case 'propose_whitebox': {
-      // run 带了 placeId 就以它为准，不让模型自己换地点
-      const forcedPlace = context.placeId ?? null;
-      const placeId = forcedPlace ?? (call.input.placeId ? String(call.input.placeId) : '');
-      if (!placeId) return { text: '要指定是哪个地点。', refs: [] };
-      const place = world.entities.find((item) => item.id === placeId);
-      const existingRoom = place?.place?.room ?? null;
-      const roomInput = call.input.room as { outline?: [number, number][]; height?: number } | undefined;
+      const targetId = context.placeId ?? call.input.placeId;
+      if (targetId == null) return { text: '请指定要做白模的地点。', refs: [], ok: false };
+      const place = draftPlace(targetId);
+      if (!place) return { text: '地点无效或不存在，请选择当前档案中的地点。', refs: [], ok: false };
+      const placeId = place.id;
+      const existingRoom = place.place?.room ?? null;
+      let roomInput = call.input.room as { outline?: [number, number][]; height?: number } | string | undefined;
+      // 模型偶尔还是把对象写成 JSON 字符串：能解析就解析，别让它和 schema 打架。
+      if (typeof roomInput === 'string') {
+        try {
+          roomInput = JSON.parse(roomInput) as { outline?: [number, number][]; height?: number };
+        } catch {
+          roomInput = undefined;
+        }
+      }
+      const templateNameEarly = call.input.template ? String(call.input.template) : '';
+      // 套模板但地点还没有房间：给一个 8×6 米的默认房间，至少让白模能摆出来。
+      const templateRoom = templateNameEarly
+        ? { outline: [[-4, -3], [4, -3], [4, 3], [-4, 3]] as [number, number][], height: 3 }
+        : null;
       // 契约 §13.8：地点已有房间时不许再用提议里的 room 覆盖
-      const room = existingRoom ?? (roomInput?.outline && roomInput.height ? { outline: roomInput.outline, height: roomInput.height } : null);
+      const room = existingRoom ?? (roomInput?.outline && roomInput.height ? { outline: roomInput.outline, height: roomInput.height } : templateRoom);
       if (!room) {
         return {
           text: '这个地点还没有房间几何（place.room）。可以在这次提议里带 room: { outline, height }，或者先让作者定房间。',
@@ -750,8 +998,29 @@ export async function runTool(
           step: '房间没几何',
         };
       }
-      const openings = (call.input.openings as Opening[]) ?? [];
-      const items = (call.input.items as LayoutItem[]) ?? [];
+      const openings = ((call.input.openings as (Opening & { wall: string | number })[]) ?? []).map((opening) => ({
+        ...opening,
+        wall: typeof opening.wall === 'string' && /^\d+$/.test(opening.wall) ? Number(opening.wall) : opening.wall,
+      })) as Opening[];
+      // 模型常把 items 写成 {label, w/d/h} 的扁平对象：这里补齐成 LayoutItem，别让求解器读到 undefined
+      const rawItems = (call.input.items as Partial<LayoutItem>[]) ?? [];
+      const items: LayoutItem[] = rawItems.map((item, index) => {
+        const box = item as Partial<LayoutItem> & { w?: number; d?: number; h?: number };
+        const size = Array.isArray(item.size)
+          ? item.size
+          : [Number(box.w ?? 1), Number(box.h ?? 1), Number(box.d ?? 1)];
+        return {
+          key: String(item.key ?? `layout:${index}:${String(item.label ?? 'item')}`),
+          label: String(item.label ?? '物件'),
+          kind: item.kind === 'cylinder' ? 'cylinder' : 'box',
+          size: [Number(size[0] ?? 1), Number(size[1] ?? 1), Number(size[2] ?? 1)],
+          ...(item.material ? { material: item.material } : {}),
+          ...(item.color ? { color: item.color } : {}),
+          relations: Array.isArray(item.relations) ? item.relations : [],
+          ...(item.outside ? { outside: true } : {}),
+          ...(item.entityId ? { entityId: item.entityId } : {}),
+        };
+      });
       // 场景模板：服务端先摆出初版，导演再用 items 增删改
       const templateName = call.input.template ? String(call.input.template) : '';
       const template = TEMPLATES.find((item) => item.name === templateName);
@@ -777,8 +1046,8 @@ export async function runTool(
       const solved = solveLayout(room, items, fixed, shell);
       const ops: unknown[] = [];
       // 只在原来没有房间时补；用专门的 op，不动 place 的其他字段
-      if (!existingRoom && roomInput?.outline && roomInput.height)
-        ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: place?.place?.room?.origin ?? null, heading: place?.place?.room?.heading ?? 0 } });
+      if (!existingRoom)
+        ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: null, heading: 0 } });
       const templateKeys = new Set(templatePrims.map((prim) => prim.label));
       const keptTemplate = fixed.filter((prim) => !prim.key || !templateKeys.has(prim.key));
       for (const prim of [...(template ? [] : shell), ...templatePrims.map((prim, index) => ({ ...prim, from: 'layout' as const, key: `template:${index}`, id: `layout:${index}:${prim.label}` })), ...keptTemplate, ...solved.prims])
@@ -795,6 +1064,37 @@ export async function runTool(
     }
     case 'propose_shots': {
       if (!context.workId || !context.sceneId) return { text: '分镜要先打开一场正文（workId + sceneId）。', refs: [] };
+      // 内核每次调用都从草稿找同 run 的待确认白模，房间尚未落账时也能交镜头。
+      const pendingRooms = new Map<string, Room>();
+      for (const proposal of worldState.document.proposals) {
+        if (proposal.kind !== 'whitebox' || proposal.status !== 'pending' || proposal.runId !== defs.runId) continue;
+        for (const op of proposal.ops) {
+          if (op.op !== 'place.room.set') continue;
+          const pending = op.room;
+          if (Array.isArray(pending.outline) && pending.outline.length >= 3 && Number.isFinite(pending.height))
+            pendingRooms.set(op.placeId, { outline: pending.outline, height: pending.height });
+        }
+      }
+      const boundPlace = draftPlace(context.placeId);
+      let targetId = boundPlace?.id ?? call.input.placeId;
+      if (targetId === undefined) {
+        if (pendingRooms.size > 1) return { text: '有多个待确认白模地点，请让作者选择这一场的地点。', refs: [], ok: false };
+        targetId = pendingRooms.keys().next().value ?? context.placeId ?? undefined;
+        if (targetId === undefined) return { text: '请指定这一场的地点，再交镜头表。', refs: [], ok: false };
+      }
+      const roomPlace = boundPlace ?? draftPlace(targetId);
+      if (!roomPlace) return { text: '地点无效或不存在，请选择当前档案中的地点。', refs: [], ok: false };
+      const placeId = roomPlace.id;
+      const room = roomPlace.place?.room ?? pendingRooms.get(placeId) ?? null;
+      if (!room)
+        return {
+          text: `这一场所在的房间还没有几何（place.room）。先给「${roomPlace.name}」定轮廓和层高（whitebox 提议里一并写 place.room），再拆镜头。`,
+          refs: [],
+          ok: false,
+          step: '房间没几何，先补房间',
+        };
+      const whiteboxVersion = (worldState.document.whiteboxes ?? [])
+        .reduce((latest, box) => box.placeId === placeId ? Math.max(latest, box.version) : latest, 0);
       const workRow = (
         await client.query<{ document: WorkDocument }>(
           'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
@@ -802,27 +1102,6 @@ export async function runTool(
         )
       ).rows[0];
       const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === context.sceneId);
-      // 房间几何从世界观草稿里读：作品版本可能是旧的，不包括后来加的房间
-      const roomPlace = worldState.document.entities.find((item) => item.id === context.placeId);
-      // 房间还没落账、但本轮刚交的白模提议里带了房间：允许镜头先引用它（白模接受时会把 v0 的镜头升到新版本）
-      const pendingRoom = !roomPlace?.place?.room
-        ? worldState.document.proposals.find(
-            (item: Proposal) =>
-              item.kind === 'whitebox' &&
-              item.status === 'pending' &&
-              item.runId === defs.runId &&
-              item.ops.some((op) => op.op === 'place.room.set' && (op as { placeId?: string }).placeId === context.placeId),
-          )
-        : undefined;
-      if (!context.placeId || (!roomPlace?.place?.room && !pendingRoom))
-        return {
-          text: `这一场所在的房间还没有几何（place.room）。先给「${roomPlace?.name ?? '这个地点'}」定轮廓和层高（whitebox 提议里一并写 place.room），再拆镜头。`,
-          refs: [],
-          ok: false,
-          step: '房间没几何，先补房间',
-        };
-      const box = (worldState.document.whiteboxes ?? []) as { placeId: string; version: number }[];
-      const currentBox = box.filter((item) => item.placeId === context.placeId).sort((a, b) => a.version - b.version).at(-1);
       const rows = (call.input.shots as Record<string, unknown>[]) ?? [];
       const ops = rows.map((row, index) => {
         const camera = (row.camera ?? {}) as { eye?: number[]; target?: number[]; fov?: number };
@@ -843,8 +1122,6 @@ export async function runTool(
             sceneId: context.sceneId,
             para: Number(row.para ?? 0),
             durationSec: Math.min(10, Math.max(4, Number(row.durationSec ?? 5))),
-            placeId: context.placeId!,
-            whiteboxVersion: currentBox?.version ?? 0,
             cast,
             camera: {
               eye: (camera.eye as [number, number, number]) ?? [0, 1.6, 3],
@@ -877,11 +1154,14 @@ export async function runTool(
       const byN = new Map(prevShots.map((shot: Record<string, unknown>) => [Number(shot.n), shot]));
       for (const op of ops as { op: string; shot: Record<string, unknown> }[]) byN.set(Number(op.shot.n), op.shot);
       const merged = [...byN.values()].sort((a: Record<string, unknown>, b: Record<string, unknown>) => Number(a.n) - Number(b.n));
+      const coordinateIssues = shotCoordinateIssues(room, { id: placeId, name: roomPlace.name }, merged);
+      if (coordinateIssues.length)
+        return { text: coordinateIssues.join('\n'), refs: [], ok: false, step: ROOM_COORD_STEP };
       const proposed = await createProposal(defs, world, {
         kind: 'shots',
         title: `镜头表：${merged.length} 镜`,
         summary: String(call.input.note ?? ''),
-        ops: merged.map((shot) => ({ op: 'shot.add', shot })),
+        ops: merged.map((shot) => ({ op: 'shot.add', shot: { ...shot, placeId, whiteboxVersion } })),
         doubts: [],
         ...(call.input.supersedes ? { supersedes: String(call.input.supersedes) } : defs.about ? { supersedes: defs.about } : {}),
       });
@@ -920,6 +1200,309 @@ export async function runTool(
       } catch {
         return { text: '还没下载过参考视频。', refs: [], ok: false };
       }
+    }
+    case 'generate_map': {
+      const generated = generateMap({
+        name: String(call.input.name ?? '原创地图'),
+        widthKm: Number(call.input.widthKm ?? 500),
+        heightKm: Number(call.input.heightKm ?? 400),
+        ...(call.input.seed !== undefined ? { seed: Number(call.input.seed) } : {}),
+        ...(call.input.sea !== undefined ? { sea: Number(call.input.sea) } : {}),
+        ...(call.input.mountains !== undefined ? { mountains: call.input.mountains as never } : {}),
+        ...(call.input.seaSide ? { seaSide: call.input.seaSide as never } : {}),
+        ...(Array.isArray(call.input.cities)
+          ? {
+              cities: (call.input.cities as (string | Record<string, unknown>)[]).map((item) =>
+                typeof item === 'string'
+                  ? item
+                  : {
+                      name: String(item.name ?? '地点'),
+                      ...(item.direction ? { direction: item.direction as never } : {}),
+                      ...(Array.isArray(item.at) ? { at: item.at as [number, number] } : {}),
+                      ...(item.kind ? { kind: item.kind as never } : {}),
+                    },
+              ),
+            }
+          : {}),
+      });
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(generated.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `${generated.name} · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      const cities = ((generated.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: number[] } }[] }).features).map(f => `${f.properties.name}(${f.geometry.coordinates.join(',')})`).join('、');
+      return { text: `已生成《${generated.name}》：bounds ${JSON.stringify(generated.bounds)}（km，x 向东、y 向北：y 越大越靠北）。层 assetId：${Object.entries(ids).map(([k, v]) => `${k}=${v}`).join('，')}。图上地名：${cities}。用 propose_basemap 交提议，land/water/relief/labels 填上面的 assetId；地点坐标同一套 km（北边 = y 大）。`, refs: [] };
+    }
+    case 'list_assets': {
+      const tree = await listAssetTree(client, { account, dossier });
+      const byFolder = new Map<string, string[]>();
+      const folderPath = new Map(tree.folders.map((folder) => [folder.id, folder.path]));
+      for (const asset of tree.assets) {
+        const path = folderPath.get(asset.folderId) ?? '';
+        const line = `${asset.id}｜${asset.name}（v${asset.current?.n ?? 0}，${asset.summary ? asset.summary.slice(0, 60) : '未生成摘要'}，${asset.usedBy ? `被引用${asset.usedBy}处` : '未用'}）`;
+        const list = byFolder.get(path) ?? [];
+        list.push(line);
+        byFolder.set(path, list);
+      }
+      const lines = [...byFolder.entries()].map(([path, items]) => `${path || '未分类'}\n  ${items.join('\n  ')}`);
+      return { text: tree.assets.length ? `素材 ${tree.assets.length} 份：\n${lines.join('\n')}` : '素材库是空的。', refs: [] };
+    }
+    case 'read_asset': {
+      const resolved = await resolveAssetId(client, { account, dossier, ref: String(call.input.id ?? '') });
+      if ('error' in resolved) return { text: resolved.error, refs: [], ok: false };
+      const detail = await getAssetDetail(client, { account, dossier, assetId: resolved.id });
+      const version =
+        (call.input.version !== undefined
+          ? detail.versionList.find((item) => item.n === Number(call.input.version))
+          : undefined) ??
+        detail.versionList.find((item) => item.id === detail.current?.versionId) ??
+        detail.versionList.at(-1);
+      if (!version) return { text: '这份素材没有版本。', refs: [], ok: false };
+      if (version.body) return { text: `《${detail.name}》v${version.n}：\n${version.body}`, refs: [] };
+      if (detail.kind === 'image' && version.url) {
+        if (version.summary) return { text: `《${detail.name}》v${version.n}：${version.summary}`, refs: [] };
+        if (!defsVision) return { text: `《${detail.name}》是一张图片（v${version.n}），但这台机器没配视觉模型，读不了。`, refs: [] };
+        const fileId = version.url.split('/').pop() ?? '';
+        const file = await readImage(client, { account, fileId });
+        const { describeImage } = await import('./board-vision');
+        const summary = await describeImage(
+          defsVision,
+          new Uint8Array(file.bytes),
+          file.mime,
+          '用中文两句话描述这张素材图：画的是什么、构图/风格/关键元素。不要编看不清的细节。',
+          300,
+        );
+        await client.query('update asset_version set summary=$2, summary_model=$3 where id=$1', [version.id, summary, defsVision.model ?? 'doubao-seed-2-1-pro-260915']);
+        await client.query(
+          `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+           values(gen_random_uuid(),$1,$2,null,'volcengine-ark',$3,false,null,null,null,null,null,'creative_image',$4)`,
+          [account, dossier, defsVision.model ?? 'doubao-seed-2-1-pro-260915', `素材摘要：${detail.name}`],
+        ).catch(() => undefined);
+        return { text: `《${detail.name}》v${version.n}（图片，摘要已缓存）：${summary}`, refs: [] };
+      }
+      if (version.url) return { text: `《${detail.name}》v${version.n}：${detail.kind}，地址 ${version.url}`, refs: [] };
+      return { text: `《${detail.name}》v${version.n}：没有可读内容。`, refs: [] };
+    }
+    case 'delete_asset': {
+      const result = await deleteLibraryItem(client, {
+        account, kind: call.input.kind === 'text' ? 'text' : 'image', id: String(call.input.id ?? ''), force: Boolean(call.input.force), actor: 'agent',
+      });
+      return result.ok
+        ? { text: `已删除 ${result.removed}，并记了操作记录。`, refs: [] }
+        : { text: result.message, refs: [], ok: false };
+    }
+    case 'look': {
+      const direct = call.input.__directImage === true;
+      if (!defsVision && !direct) return { text: '这台机器没配视觉模型，看不了截图；请作者用文字描述或贴报错。', refs: [], ok: false };
+      const token = randomBytes(32).toString('base64url');
+      const hash = createHash('sha256').update(token).digest('hex');
+      // 本轮在事务里，用外层连接开的登录要等这轮结束才提交，截屏浏览器会看到登录页；单独连接立即提交
+      const sessionDb = async (sql: string, args: unknown[]) => (defs.db ? defs.db.withAccount(account, (c) => c.query(sql, args)) : client.query(sql, args));
+      await sessionDb('select * from reinlab_session_open($1,$2)', [account, hash]);
+      const base = process.env.REINLAB_FRONTEND_URL ?? 'http://127.0.0.1:5183';
+      const view = String(call.input.view ?? 'world');
+      const url = `${base}/?preview=workbench&studio=creative&file=0&from=entry&design=mobius&dossier=${dossier}${view !== 'world' ? `&tab=${view}` : ''}`;
+      const shotPath = join(tmpdir(), `rl-look-${randomUUID()}.png`);
+      let description = '';
+      let imageBase64: string | null = null;
+      let timedOut = false;
+      const capture = async (): Promise<void> => {
+        const { chromium } = await import('playwright');
+        const browser = await chromium.launch({ headless: true });
+        try {
+          const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+          await context.addCookies([{ name: 'rl_session', value: token, domain: new URL(base).hostname, path: '/' }]);
+          const page = await context.newPage();
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+          await page.waitForTimeout(3000);
+          // page.screenshot 会等字体加载完；有的字体在无头浏览器里一直不结束，直接用 CDP 截
+          const cdp = await context.newCDPSession(page);
+          const shot = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+          await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
+        } finally {
+          await browser.close().catch(() => undefined);
+        }
+      };
+      try {
+        // look 必须在有限时间内给话：截图 30 秒还没完就直说看不了，不让作者等 99 秒。
+        const result = await Promise.race([
+          capture().then(() => 'ok' as const),
+          new Promise<'timeout'>((done) => setTimeout(() => done('timeout'), 30_000)),
+        ]);
+        if (result === 'timeout') {
+          timedOut = true;
+        } else {
+          const bytes = new Uint8Array(await readFile(shotPath));
+          if (direct) imageBase64 = Buffer.from(bytes).toString('base64');
+          else {
+            const { describeBoard } = await import('./board-vision');
+            description = await describeBoard(defsVision!, bytes, 'image/png', typeof call.input.question === 'string' ? call.input.question : undefined);
+          }
+        }
+      } finally {
+        await sessionDb('select reinlab_session_revoke($1)', [hash]).catch(() => undefined);
+        await unlink(shotPath).catch(() => undefined);
+      }
+      if (timedOut) return { text: '看看板超时了（30 秒还没截完），这一轮先不看图；可以直接文字问我，或稍后再试。', refs: [], ok: false };
+      if (imageBase64) return { text: '页面截图见附图。', refs: [], image: { mime: 'image/png', base64: imageBase64 } };
+      return { text: `页面截图（读完已删）：\n${description}`, refs: [] };
+    }
+    case 'web_search': {
+      if (!web) return { text: '这台机器没配搜索 key，查不了资料。', refs: [], ok: false };
+      const queries = ((call.input.queries as string[]) ?? []).map(String).slice(0, 4);
+      const parts: string[] = [];
+      for (const query of queries) {
+        try {
+          const response = await fetch(`${web.baseUrl.replace(/\/+$/, '')}/v1/tools/search`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${web.apiKey}` },
+            body: JSON.stringify({ query }),
+            signal: AbortSignal.timeout(90_000),
+          });
+          parts.push((await response.text()).slice(0, 20_000));
+        } catch (error) {
+          parts.push(`搜索失败：${String((error as Error).message).slice(0, 160)}`);
+        }
+      }
+      return { text: parts.join('\n\n'), refs: [] };
+    }
+    case 'web_fetch': {
+      if (!web) return { text: '这台机器没配读网页的 key。', refs: [], ok: false };
+      try {
+        const response = await fetch(`${web.baseUrl.replace(/\/+$/, '')}/v1/tools/fetch`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${web.apiKey}` },
+          body: JSON.stringify({ url: String(call.input.url ?? '') }),
+          signal: AbortSignal.timeout(90_000),
+        });
+        return { text: (await response.text()).slice(0, 20_000), refs: [] };
+      } catch (error) {
+        return { text: `读网页失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false };
+      }
+    }
+    case 'load_basemap_preset': {
+      const preset = PRESETS[String(call.input.preset ?? '')];
+      if (!preset) return { text: `没有这个预设。可用：${Object.keys(PRESETS).join('、')}。`, refs: [], ok: false };
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(preset.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `${preset.name} · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      return {
+        text: `已载入《${preset.name}》：bounds ${JSON.stringify(preset.bounds)}；层 land=${ids.land} water=${ids.water} relief=${ids.relief} labels=${ids.labels}。credit：${preset.credit.title}，${preset.credit.license ?? ''}。用 propose_basemap 交 found 提议（source:'found'，带上这些 id 和 credit）。`,
+        refs: [],
+      };
+    }
+    case 'fetch_map_source': {
+      const url = String(call.input.url ?? '');
+      if (!/^https?:\/\//.test(url)) return { text: '要一个 http(s) 链接。', refs: [], ok: false };
+      const source = await fetchMapSource(url);
+      const ids: Record<string, string> = {};
+      for (const [layer, data] of Object.entries(source.layers)) {
+        const id = randomUUID();
+        await client.query('insert into creative_asset(id,account_id,dossier_id,name,format,content) values($1,$2,$3,$4,$5,$6)', [
+          id, account, dossier, `地图源 · ${layer}`, 'geojson', JSON.stringify(data),
+        ]);
+        ids[layer] = id;
+      }
+      if (source.image) {
+        const file = await saveCreativeImage(client, { account, dossier, bytes: source.image.bytes, mime: source.image.mime, width: null, height: null });
+        ids.image = file.fileId;
+      }
+      return {
+        text: `已下载（${source.kind}）：bounds ${JSON.stringify(source.bounds.map((v) => Number(v.toFixed(1))))}，比例${source.scaleKnown ? '已知' : '估算'}；层 ${Object.keys(ids).filter((key) => key !== 'image').join('、')}${ids.image ? '、image' : ''}；原文件 ${source.rawPath}。来源 ${source.creditUrl}。用 propose_basemap 交提议（source:'found'，把 bounds 和这些层 id 带上）。`,
+        refs: [],
+      };
+    }
+    case 'propose_basemap': {
+      if (call.input.kind === 'real') {
+        const bbox = (call.input.bbox as number[]) ?? [];
+        if (bbox.length !== 4 || bbox.some((value) => !Number.isFinite(Number(value))))
+          return { text: '现实地图要给 bbox：[minLng, minLat, maxLng, maxLat]。', refs: [], ok: false };
+        return createProposal(defs, world, {
+          kind: 'basemap',
+          title: `底图：真实地图（${bbox.map((v) => Number(v).toFixed(2)).join(', ')}）`,
+          summary: '接受后换成真实地图；可再让我按这个范围导入 OSM 路网',
+          ops: [{ op: 'world.set', patch: { basemap: { kind: 'real', bbox: bbox.map(Number) } } }],
+          doubts: [],
+          ...(defs.about ? { supersedes: defs.about } : {}),
+        });
+      }
+      const bounds = (call.input.bounds as number[]) ?? [];
+      if (bounds.length !== 4) return { text: 'bounds 要 4 个数：[minX, minY, maxX, maxY]（km）。', refs: [], ok: false };
+      // 模型有时把层名（land/water…）当 assetId 传：按名字找本档案最新生成的那层
+      const layerId = async (layer: string) => {
+        const raw = call.input[layer]; if (!raw) return null;
+        const v = String(raw);
+        if (/^[0-9a-f-]{36}$/i.test(v)) return v;
+        const hit = (await client.query<{ id: string }>(
+          "select id from creative_asset where account_id=$1 and dossier_id=$2 and format='geojson' and name like $3 order by created_at desc limit 1",
+          [account, dossier, `% · ${layer}`],
+        )).rows[0];
+        return hit?.id ?? null;
+      };
+      const resolved = { land: await layerId('land'), water: await layerId('water'), relief: await layerId('relief'), labels: await layerId('labels'), roads: await layerId('roads') };
+      const basemap = {
+        kind: 'fictional' as const,
+        source: (call.input.source === 'found' ? 'found' : 'generated') as 'found' | 'generated',
+        name: String(call.input.name ?? '原创地图'),
+        bounds: bounds as [number, number, number, number],
+        scaleKnown: call.input.scaleKnown !== false,
+        layers: {
+          ...resolved,
+          image: call.input.image ? String(call.input.image) : null,
+        },
+        credit:
+          call.input.creditTitle || call.input.creditUrl
+            ? {
+                title: String(call.input.creditTitle ?? '来源不详'),
+                url: call.input.creditUrl ? String(call.input.creditUrl) : null,
+                license: call.input.creditLicense ? String(call.input.creditLicense) : null,
+                note: call.input.creditNote ? String(call.input.creditNote) : null,
+              }
+            : null,
+      };
+      const ops: unknown[] = [{ op: 'world.set', patch: { basemap } }];
+      for (const place of (call.input.places as Record<string, unknown>[]) ?? []) {
+        const name = String(place.name ?? '地点');
+        const geo = { type: 'Point', coordinates: [Number(place.x ?? 0), Number(place.y ?? 0)] };
+        // 已有同名地点：换底图时只把它挪到新图上的坐标，不重复建
+        const existing = world.entities.find((item) => item.kind === 'place' && (item.name === name || (item.aliases ?? []).includes(name)));
+        if (existing?.place) {
+          ops.push({ op: 'entity.update', id: existing.id, patch: { place: { ...existing.place, geo, geoCertainty: 'exact' } } });
+          continue;
+        }
+        ops.push({
+          op: 'entity.add',
+          entity: {
+            kind: 'place',
+            name: String(place.name ?? '地点'),
+            aliases: [],
+            place: {
+              level: String(place.kind ?? 'city') === 'region' ? 'region' : 'city',
+              parentId: null,
+              geo: { type: 'Point', coordinates: [Number(place.x ?? 0), Number(place.y ?? 0)] },
+              geoCertainty: 'exact',
+              connects: [],
+            },
+          },
+        });
+      }
+      const proposed = await createProposal(defs, world, {
+        kind: 'basemap',
+        title: `底图：${basemap.name}`,
+        summary: '看板上预览，接受后换底图',
+        ops,
+        doubts: [],
+        ...(defs.about ? { supersedes: defs.about } : {}),
+      });
+      return proposed;
     }
     case 'download_video': {
       const downloadDeps = download;
@@ -971,6 +1554,32 @@ export async function runTool(
         });
         if (defs.db && file.usage && (file.usage.inputTokens || file.usage.outputTokens))
           await recordBreakdownUsage(defs.db, account, dossier, defs.runId, file.usage);
+        // 41 修复：下载的视频也要进素材库（视频/参考）。
+        if (file.path) {
+          try {
+            const bytes = await readFile(file.path);
+            const saved = await saveCreativeImage(client, {
+              account,
+              dossier,
+              bytes: new Uint8Array(bytes),
+              mime: file.path.endsWith('.webm') ? 'video/webm' : 'video/mp4',
+              width: null,
+              height: null,
+            });
+            const assetId = await upsertAsset(client, {
+              account,
+              dossier,
+              legacyRef: `download:${file.name}`,
+              folder: '视频/参考',
+              name: String(call.input.note ?? file.name),
+              kind: 'video',
+              source: 'found',
+            });
+            await addAssetFileVersion(client, { account, dossier, assetId, fileId: saved.fileId, mime: file.path.endsWith('.webm') ? 'video/webm' : 'video/mp4', actor: 'advisor' });
+          } catch {
+            // 下载成功但登记失败：不挡这一轮
+          }
+        }
         return { text: downloadReplyOf(file), refs: [] };
       } catch (error) {
         if (error instanceof LoginRequiredError)
@@ -1000,7 +1609,7 @@ async function createProposal(
     doubts: string[];
     supersedes?: string;
   },
-): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean }> {
+): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
   const { client, account, dossier } = defs;
   const state = await loadWorld(client, account, dossier, { lock: true });
   // 时间先用同一个解析器过一遍：认不出就不进待确认，把原因回给模型当场改
@@ -1091,10 +1700,30 @@ async function createProposal(
       for (const participant of event.participants ?? []) addRef('entity', participant.entityId || byName(participant.entityName));
     }
   }
+  // 回复里的数量按实际提交的 ops 算，不按模型嘴上说的。
+  const counts = { person: 0, place: 0, item: 0, org: 0, event: 0, other: 0 };
+  for (const op of proposal.ops as unknown as { op?: string; entity?: { kind?: string } }[]) {
+    if (op.op === 'entity.add') {
+      const kind = op.entity?.kind;
+      if (kind === 'person') counts.person += 1;
+      else if (kind === 'place') counts.place += 1;
+      else if (kind === 'item') counts.item += 1;
+      else if (kind === 'org') counts.org += 1;
+      else counts.other += 1;
+    } else if (op.op === 'event.add') counts.event += 1;
+    else counts.other += 1;
+  }
+  const actual = [
+    counts.person ? `${counts.person} 个人物` : '',
+    counts.place ? `${counts.place} 个地点` : '',
+    counts.item ? `${counts.item} 个物件` : '',
+    counts.org ? `${counts.org} 个组织` : '',
+    counts.event ? `${counts.event} 个事件` : '',
+  ].filter(Boolean).join('、') || '没有新增条目';
   return {
     ok: true,
     step: '交了提议，画在看板上',
-    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
+    text: `已交一条设定提议（${proposal.id.slice(0, 8)}）：${proposal.title}。它进了待确认，作者接受才入账。${counts.person || counts.place || counts.item || counts.org || counts.event ? `实际包含：${actual}。` : ''}${superseded ? '上一版已经作废（被新版替代）。' : ''}`,
     refs,
   };
 }
@@ -1152,6 +1781,14 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     );
   };
   const keyBase = `turn-${(meta.input as { turn?: number }).turn ?? Date.now()}`;
+  // 过程实时写进运行事件流：中间说的话、每次调用工具、工具结果（作者在对话里能看到它到底做了什么）
+  const trace = async (kind: 'message' | 'tool', action: string, payload: Record<string, unknown>, key: string) => {
+    await deps.db
+      .withAccount(account, (client) =>
+        appendEvent(client, account, { dossierId: dossier, runId, roleId: 'bench-assist', kind, action, risk: 'read', payload: payload as never, dedupeKey: `creative-run:${runId}:${keyBase}-${key}` }),
+      )
+      .catch(() => undefined);
+  };
   await say('user', query, `${keyBase}-user`);
 
   const tools = role === 'advisor' ? TOOLS_ADVISOR : role === 'director' ? TOOLS_DIRECTOR : TOOLS_WRITER;
@@ -1167,16 +1804,38 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       `当前档案：${dossier}${context.workId ? `｜作品：${context.workId}${context.sceneId ? `｜场景：${context.sceneId}` : ''}` : ''}`,
       context.workId ? '（这部作品用的是它自己实际用的设定，不是世界观草稿）' : '（当前是世界观草稿）',
       `最近检查：确定冲突 ${check.conflicts.filter((item) => item.severity === 'hard').length} 条，疑似 ${check.conflicts.filter((item) => item.severity === 'suspect').length} 条，未覆盖 ${check.uncovered.length} 条。`,
+      (() => {
+        // 对话历史只有文字，模型看不到自己上一轮交过什么：把待确认列出来，免得它说「没提交」或重复交
+        const pending = (worldState.document.proposals ?? []).filter((item) => (item as { status?: string }).status === 'pending');
+        return pending.length
+          ? `待确认里现在有 ${pending.length} 条提议（作者还没处理）：${pending.slice(-8).map((item) => `${item.id.slice(0, 8)}「${item.title}」`).join('；')}。说到提交状态以这里为准。`
+          : '待确认里现在没有提议。';
+      })(),
       about ? `作者在看板上要改的是这条提议：${about}（交新版时会被它替代）。` : '',
       '要读设定/正文/检查/版本差异用工具；交提议用 propose 工具。回复用 Markdown，简洁。',
       '提议的明细作者会在看板上看到，回复里不复述明细，只说一两句要点和拿不准的地方。',
       '白模和镜头可以在同一轮一起交，不要等作者确认白模再交镜头。',
+      '你能看作者的看板：作者说到图、地图、页面上的东西，或问你能不能看到，先调 look 看，再对照设定回答。有没有某个工具以本轮给你的工具列表为准；之前对话里说过「看不到」「没有这个工具」是当时工具没接上，现在已经能用，不要沿用。',
       '要视频素材时用 download_video 下载，不要用别的方式。',
+      '要换底图：现实地方交 kind:real + bbox。虚构世界（已有作品里的）先 web_search / web_fetch 查主要地点的相对方位和距离，再用 generate_map 按这些位置画（cities 带 at 坐标），credit 写参考了哪里、版权归原作；查不到的部分自己编，并在回复里说哪些是编的。原创世界就和作者聊清再 generate_map。',
       '下载或拆解失败时先停下来问作者，不要自己按正文往下交白模和镜头表。',
       '白模只给尺寸和关系，坐标由服务端求解器算，不要自己写坐标。',
       `家具的 label 用库里的名字（${FURNITURE_NAMES.map((item) => item.name).join('、')}），尺寸用真实尺寸；可套场景模板：${TEMPLATES.map((item) => item.name).join('、')}。`,
     ].join('\n');
     const messages: ChatMessage[] = [...history];
+    // 作者提到看板/图/页面时，服务端先截一张给模型：长对话里模型说过「看不到」会一直沿用，不能只靠它自己调 look
+    if (deps.vision && tools.some((tool) => tool.name === 'look') && /看到|看看|看一下|看下|看板|页面|屏幕|截图|这张图|地图|图上|底图/.test(query)) {
+      const seen = await deps.db
+        .withAccount(account, (client) =>
+          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
+        )
+        .catch((error) => ({ text: `截图失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false }));
+      const last = messages[messages.length - 1];
+      if (last?.role === 'user')
+        last.content += `\n\n（系统已截了作者此刻的看板，交给视觉模型读过，你就是看到了这张图，照它回答，不要说看不到：）\n${seen.text}`;
+      if (seen.ok === false)
+        await deps.db.withAccount(account, (client) => appendEvents(client, { account, dossier }, [{ type: 'creative.tool', data: { name: 'look', ok: false, text: seen.text.slice(0, 300) } }]));
+    }
     const proposals: string[] = [];
     let finalText = '';
     let lastToolText = '';
@@ -1193,10 +1852,12 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       await recordUsage(deps.db, account, dossier, runId, deps.chat, turn.usage);
       if (turn.toolCalls.length) {
         messages.push({ role: 'assistant', content: turn.text || '（调用工具）' });
+        if (turn.text.trim()) await trace('message', 'assistant/progress', { text: turn.text.trim() }, `s${step}-say`);
         const results: string[] = [];
-        for (const call of turn.toolCalls) {
+        for (const [index, call] of turn.toolCalls.entries()) {
+          await trace('tool', 'tool/call', { name: call.name, label: TOOL_LABEL[call.name] ?? call.name, input: JSON.stringify(call.input).slice(0, 400) }, `s${step}-c${index}-call`);
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), db: deps.db, proposals }, call),
+            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
           );
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);
@@ -1209,11 +1870,21 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
             proposalId: outcome.ok === false ? null : defs_proposalId(call, proposals),
             done: false,
           });
+          await trace('tool', 'tool/result', { name: call.name, ok: outcome.ok !== false, text: outcome.text.slice(0, 600) }, `s${step}-c${index}-result`);
           lastToolText = outcome.text;
+          // 交提议失败要留一条可查的记录：作者说「没看到你说的提交」时能对上
+          if (outcome.ok === false) {
+            await deps.db
+              .withAccount(account, (client) =>
+                appendEvents(client, { account, dossier }, [{ type: 'creative.tool', data: { name: call.name, ok: false, text: outcome.text.slice(0, 300) } }]),
+              )
+              .catch(() => undefined);
+          }
           if (call.name === 'propose_whitebox' && outcome.ok !== false) madeWhitebox = true;
           if (call.name === 'propose_shots' && outcome.ok !== false) madeShots = true;
-          // 镜头因为「房间没几何」被退回：直接把原因发给作者、结束这一轮（不许再交白模绕圈）
-          if (call.name === 'propose_shots' && outcome.ok === false) {
+          // 镜头因为「房间没几何」等硬阻塞被退回：直接把原因发给作者、结束这一轮（不许再交白模绕圈）。
+          // 坐标越界不是死局：把具体错误放进工具结果，让导演在同一轮里改完重交。
+          if (call.name === 'propose_shots' && outcome.ok === false && outcome.step !== ROOM_COORD_STEP) {
             blockedByShots = outcome.text;
             break;
           }
@@ -1238,6 +1909,13 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         nudged = true;
         messages.push({ role: 'user', content: '白模提议已经交上了。现在把这一场的镜头表也用 propose_shots 交上（每镜 4–10 秒、至少一个人物），不要等作者确认白模。' });
         madeWhitebox = false;
+        continue;
+      }
+      // 顾问说「已交」却本轮没有任何提议落地：退回让它真的调用提交工具（长对话里模型会只说不做）
+      if (role === 'advisor' && !nudged && proposals.length === 0 && /提交|已交|交上/.test(turn.text)) {
+        nudged = true;
+        messages.push({ role: 'assistant', content: turn.text });
+        messages.push({ role: 'user', content: '系统检查：这一轮你没有调用任何提交工具，库里没有新提议。要交就现在调用 propose_setting / propose_basemap（给已有地点补坐标用 propose_setting 的 updates，带 x、y）；不交就如实告诉作者没有提交。' });
         continue;
       }
       finalText = turn.text;
@@ -1287,3 +1965,77 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
 }
 
 export { paragraphsOf, wordsOf };
+
+/** DSH 迁移：三个角色的工具集、中文标签、超时与插件参数清单。 */
+export const CREATIVE_ROLE_TOOLS = {
+  advisor: TOOLS_ADVISOR,
+  writer: TOOLS_WRITER,
+  director: TOOLS_DIRECTOR,
+} as const;
+
+export const CREATIVE_TOOL_LABEL = TOOL_LABEL;
+
+export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
+  look: 180_000,
+  generate_map: 300_000,
+  fetch_map_source: 300_000,
+  download_video: 30_000,
+  propose_setting: 90_000,
+  propose_basemap: 90_000,
+  propose_text_edit: 90_000,
+  propose_whitebox: 90_000,
+  propose_shots: 90_000,
+};
+
+export type CreativeToolManifestEntry = {
+  name: string;
+  description: string;
+  label: string;
+  timeoutMs: number;
+  /** 原样保留嵌套 schema（object 的 properties/required、array 的 items），只补一个 required 标记。 */
+  parameters: Record<string, Record<string, unknown>>;
+};
+
+/** Anthropic JSON Schema → DSH 参数 DSL：嵌套 required 数组变成子项 required:true。 */
+function toDshParam(field: Record<string, unknown>, required = false): Record<string, unknown> {
+  const { properties, required: requiredList, items, additionalProperties, oneOf, minItems, maxItems, ...rest } = field;
+  const type = field.type ?? (oneOf ? undefined : 'string');
+  const out: Record<string, unknown> = { ...rest, ...(type ? { type } : {}), ...(required ? { required: true } : {}) };
+  if (oneOf && Array.isArray(oneOf)) {
+    out.oneOf = oneOf.map((branch) => toDshParam(branch as Record<string, unknown>));
+    return out;
+  }
+  if (type === 'object') {
+    const requiredNames = new Set(Array.isArray(requiredList) ? (requiredList as string[]) : []);
+    out.additionalProperties = additionalProperties === true;
+    if (properties && typeof properties === 'object')
+      out.properties = Object.fromEntries(
+        Object.entries(properties as Record<string, Record<string, unknown>>).map(([key, value]) => [
+          key,
+          toDshParam(value, requiredNames.has(key)),
+        ]),
+      );
+  }
+  if (type === 'array' && items && typeof items === 'object') out.items = toDshParam(items as Record<string, unknown>);
+  return out;
+}
+
+/** 把 Anthropic 风格的 input_schema 转成 DSH 插件的参数表（递归，保留对象/数组）。 */
+export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): CreativeToolManifestEntry[] {
+  const tools = CREATIVE_ROLE_TOOLS[role] ?? TOOLS_ADVISOR;
+  return tools.map((tool) => {
+    const schema = tool.input_schema as { properties?: Record<string, Record<string, unknown>>; required?: string[] };
+    const required = new Set(schema.required ?? []);
+    const parameters: CreativeToolManifestEntry['parameters'] = {};
+    for (const [name, field] of Object.entries(schema.properties ?? {})) {
+      parameters[name] = toDshParam(field as Record<string, unknown>, required.has(name));
+    }
+    return {
+      name: tool.name,
+      description: tool.description,
+      label: TOOL_LABEL[tool.name] ?? tool.name,
+      timeoutMs: CREATIVE_TOOL_TIMEOUTS[tool.name] ?? 120_000,
+      parameters,
+    };
+  });
+}

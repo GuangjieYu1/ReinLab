@@ -52,6 +52,8 @@ export type CreativeDocument = {
   basemap: CreativeBasemap;
   /** MVP-2：画风（同一世界观共用）。 */
   artStyle?: string | null;
+  /** 世界地图的概念美术版本（选用那张在 basemap 的 image 层）。 */
+  conceptArts?: import('@reinlab/contracts').ConceptArt[];
   /** MVP-3：每个地点的白模（历史版本也在，按 version 取）。 */
   whiteboxes?: { placeId: string; version: number; prims: unknown[]; updatedAt: string }[];
   /** MVP-3：镜头（归作品的某一场）。 */
@@ -824,6 +826,19 @@ export function applyOps(
         break;
       }
       // ── MVP-3：白模与镜头 ──
+      case 'place.map.set': {
+        const place = next.entities.find((item) => item.id === op.placeId);
+        if (!place || place.kind !== 'place') throw fail('ENTITY_NOT_FOUND', 404, '没有这个地点。');
+        if (op.map) {
+          const bounds = op.map.bounds;
+          if (!Array.isArray(bounds) || bounds.length !== 4 || bounds.some((value) => !Number.isFinite(Number(value))))
+            throw fail('INVALID_INPUT', 422, '局部地图范围要四个数。');
+          if (bounds[2]! <= bounds[0]! || bounds[3]! <= bounds[1]!) throw fail('INVALID_INPUT', 422, '局部地图范围要对。');
+        }
+        place.place = { ...(place.place ?? { level: 'room', parentId: null, geo: null, geoCertainty: 'unlocated', connects: [] }), localMap: op.map ? clone(op.map) : null };
+        push({ placeId: place.id });
+        break;
+      }
       case 'place.room.set': {
         const place = next.entities.find((item) => item.id === op.placeId);
         if (!place || place.kind !== 'place') throw fail('ENTITY_NOT_FOUND', 404, '没有这个地点。');
@@ -930,6 +945,7 @@ export function applyOps(
         if (op.patch.basemap !== undefined) next.basemap = clone(op.patch.basemap);
         // MVP-2：画风（同一世界观共用）
         if (op.patch.artStyle !== undefined) next.artStyle = op.patch.artStyle ? String(op.patch.artStyle) : null;
+        if (op.patch.conceptArts !== undefined) next.conceptArts = clone(op.patch.conceptArts);
         push({});
         break;
       }
@@ -985,6 +1001,7 @@ export function worldOf(
     timeSpan,
     calendars: document.calendars,
     network: document.network,
+    ...(document.conceptArts?.length ? { conceptArts: document.conceptArts } : {}),
   };
 }
 

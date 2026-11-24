@@ -38,7 +38,7 @@ export type EdgeRow = {
   passable: boolean;
   validFrom: number | null;
   validTo: number | null;
-  kind: 'osm' | 'azgaar' | 'edit' | 'manual' | 'inferred';
+  kind: 'osm' | 'azgaar' | 'edit' | 'manual' | 'inferred' | 'generated' | 'found';
   editId: string | null;
   osmType: string | null;
   osmId: bigint | null;
@@ -305,6 +305,59 @@ export function edgesFromAzgaar(content: string): AzgaarParse {
   return { edges, routes, skipped, kmPerDegLat: 111.32 };
 }
 
+/** 底图 self 带的道路层 → 路网边（平面 km，kind=generated）。幂等：先删上一次导入的 generated 边。 */
+export async function importBasemapRoads(
+  client: pg.PoolClient,
+  input: { account: string; dossier: string; revision: number },
+  document: import('./world').CreativeDocument,
+): Promise<number> {
+  const basemap = document.basemap;
+  if (basemap?.kind !== 'fictional') return 0;
+  const roadsId = (basemap.layers as { roads?: string | null }).roads;
+  if (!roadsId) return 0;
+  const asset = await client.query<{ content: string }>(
+    'select content from creative_asset where id=$1 and account_id=$2 and dossier_id=$3',
+    [roadsId, input.account, input.dossier],
+  );
+  if (!asset.rows[0]) return 0;
+  let collection: { features?: { geometry?: { type?: string; coordinates?: [number, number][] } }[] };
+  try {
+    collection = JSON.parse(asset.rows[0].content);
+  } catch {
+    return 0;
+  }
+  await client.query("delete from creative_edge where account_id=$1 and dossier_id=$2 and kind='generated'", [input.account, input.dossier]);
+  const hash = (point: [number, number]) => {
+    const key = `${point[0].toFixed(3)},${point[1].toFixed(3)}`;
+    let value = 0;
+    for (const char of key) value = (value * 31 + char.charCodeAt(0)) % 2147483647;
+    return value;
+  };
+  const rows: EdgeRow[] = [];
+  for (const feature of collection.features ?? []) {
+    const geometry = feature.geometry;
+    if (!geometry || geometry.type !== 'LineString' || !geometry.coordinates || geometry.coordinates.length < 2) continue;
+    for (let index = 1; index < geometry.coordinates.length; index += 1) {
+      const from = geometry.coordinates[index - 1]!;
+      const to = geometry.coordinates[index]!;
+      rows.push({
+        source: BigInt(hash(from)), target: BigInt(hash(to)), coordinates: [from, to], lengthKm: 0,
+        roadClass: null, name: null, network: 'road', oneway: false, passable: true,
+        validFrom: null, validTo: null, kind: 'generated', editId: null, osmType: null, osmId: null,
+      });
+    }
+  }
+  if (!rows.length) return 0;
+  const inserted = await insertEdges(client, input, rows, true);
+  const now = new Date().toISOString();
+  const sources = (document.network.sources ?? []).filter((item) => item.kind !== 'generated');
+  document.network = {
+    state: 'ready',
+    sources: [...sources, { kind: 'generated', name: basemap.name, edges: inserted, importedAt: now }],
+  } as never;
+  return inserted;
+}
+
 const INSERT_EDGE = `insert into creative_edge(
   account_id,dossier_id,source,target,geom,length_km,road_class,name,network,oneway,passable,
   valid_from,valid_to,kind,edit_id,osm_type,osm_id,version)
@@ -313,13 +366,37 @@ const INSERT_EDGE = `insert into creative_edge(
     ST_Length(ST_SetSRID(ST_MakeLine(ARRAY[ST_MakePoint($5,$6),ST_MakePoint($7,$8)]),4326)::geography)/1000,
     $9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`;
 
+const INSERT_EDGE_PLANAR = `insert into creative_edge(
+  account_id,dossier_id,source,target,geom,length_km,road_class,name,network,oneway,passable,
+  valid_from,valid_to,kind,edit_id,osm_type,osm_id,version)
+  values($1,$2,$3,$4,
+    ST_SetSRID(ST_MakeLine(ARRAY[ST_MakePoint($5,$6),ST_MakePoint($7,$8)]),4326),
+    $9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`;
+
 export async function insertEdges(
   client: pg.PoolClient,
   input: { account: string; dossier: string; revision: number },
   rows: EdgeRow[],
+  planar = false,
 ): Promise<number> {
   let inserted = 0;
   for (const row of rows) {
+    // 架空底图是平面 km：边长用欧氏距离，别按经纬度算
+    const lengthKm = planar
+      ? Math.hypot(row.coordinates[1][0] - row.coordinates[0][0], row.coordinates[1][1] - row.coordinates[0][1])
+      : null;
+    const sql = planar ? INSERT_EDGE_PLANAR : INSERT_EDGE;
+    if (planar) {
+      await client.query(sql, [
+        input.account, input.dossier, row.source.toString(), row.target.toString(),
+        row.coordinates[0][0], row.coordinates[0][1], row.coordinates[1][0], row.coordinates[1][1],
+        lengthKm, row.roadClass, row.name, row.network, row.oneway, row.passable,
+        row.validFrom, row.validTo, row.kind, row.editId, row.osmType,
+        row.osmId === null ? null : row.osmId.toString(), input.revision,
+      ]);
+      inserted += 1;
+      continue;
+    }
     await client.query(INSERT_EDGE, [
       input.account, input.dossier, row.source.toString(), row.target.toString(),
       row.coordinates[0][0], row.coordinates[0][1], row.coordinates[1][0], row.coordinates[1][1],

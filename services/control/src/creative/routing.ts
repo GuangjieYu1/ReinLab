@@ -33,11 +33,16 @@ export type RoutedLeg = {
 };
 
 /** 沿折线量距离（公里），用来给手绘与推断路线算耗时。 */
-export function pathDistanceKm(path: GeoJSON.LineString): number {
+export function pathDistanceKm(path: GeoJSON.LineString, planar = false): number {
   let meters = 0;
   for (let index = 1; index < path.coordinates.length; index += 1) {
     const [lng1, lat1] = path.coordinates[index - 1];
     const [lng2, lat2] = path.coordinates[index];
+    // 架空底图是平面坐标（km）：直接欧氏距离，不按经纬度算
+    if (planar) {
+      meters += Math.hypot(lng2 - lng1, lat2 - lat1) * 1000;
+      continue;
+    }
     const metersPerLng = METERS_PER_DEGREE * Math.cos((((lat1 + lat2) / 2) * Math.PI) / 180);
     meters += Math.hypot((lng2 - lng1) * metersPerLng, (lat2 - lat1) * METERS_PER_DEGREE);
   }
@@ -103,6 +108,7 @@ async function nearestNode(
   input: { account: string; dossier: string },
   point: [number, number],
   filter: EdgeFilter,
+  planar = false,
 ): Promise<{ node: string; meters: number } | null> {
   const result = await client.query<{ node: string; meters: number }>(
     `with valid as (
@@ -114,7 +120,7 @@ async function nearestNode(
        select target node, st_endpoint(geom) geom from valid
      )
      select node::text node,
-            st_distance(geom::geography, st_setsrid(st_makepoint($3,$4),4326)::geography) meters
+            ${planar ? 'st_distance(geom, st_setsrid(st_makepoint($3,$4),4326)) * 1000' : 'st_distance(geom::geography, st_setsrid(st_makepoint($3,$4),4326)::geography)'} meters
        from nodes order by meters asc limit 1`,
     [input.account, input.dossier, point[0], point[1]],
   );
@@ -217,8 +223,9 @@ export async function routeOnNetwork(
     return { kind: 'none', path: null, distanceKm: null, durationMin: null, failure: `「${request.to.label}」没有坐标，接不上路网。` };
 
   const filter: EdgeFilter = { networks, at: request.at, closedOsmIds: closedOsmIdsAt(input.document, request.at) };
-  const start = await nearestNode(client, input, request.from.point, filter);
-  const finish = await nearestNode(client, input, request.to.point, filter);
+  const planar = input.document.basemap?.kind === 'fictional';
+  const start = await nearestNode(client, input, request.from.point, filter, planar);
+  const finish = await nearestNode(client, input, request.to.point, filter, planar);
   if (!start || !finish)
     return { kind: 'none', path: null, distanceKm: null, durationMin: null, failure: '这一刻的路网上没有这类边，先在右栏导入路网或加改造层。' };
   if (start.meters > SNAP_MAX_METERS)
@@ -239,7 +246,7 @@ export async function routeOnNetwork(
       failure: `「${request.from.label}」到「${request.to.label}」这一刻在路网里不连通（可能被拆桥、封路或本来就没路）。`,
     };
   const path = assemblePath(edges, request.from.point, request.to.point);
-  const distanceKm = Math.round(pathDistanceKm(path) * 1000) / 1000;
+  const distanceKm = Math.round(pathDistanceKm(path, planar) * 1000) / 1000;
   return {
     kind: 'network',
     path,
@@ -256,6 +263,10 @@ export type LegPlan = {
   toEvent: WorldEvent;
   legId: string;
   modeId: string | null;
+  /** 出行事件自带起止地点（单条 travel 事件就是一段行程）。 */
+  fromPlaceId?: string | null;
+  toPlaceId?: string | null;
+  departureT?: number | null;
 };
 
 /** 路由相关的部分（事件时间/地点、地点坐标与归属、交通方式、改造层、手绘/推断路线）。
@@ -292,11 +303,27 @@ export function planLegs(document: CreativeDocument): LegPlan[] {
     const events = document.events
       .filter((event) => {
         const participant = event.participants.find((item) => item.entityId === entity.id);
-        return participant && (participant.as === 'actor' || participant.as === 'present');
+        // 角色是自由文本：只把「被提到」的排除掉，其余（actor/present/行路人…）都当参与者
+        return participant && participant.as !== 'mentioned';
       })
       .map((event) => ({ event, t: tOf(event.start) }))
       .filter((item): item is { event: WorldEvent; t: number } => item.t !== null)
       .sort((a, b) => a.t - b.t || tOf(a.event.end)! - tOf(b.event.end)!);
+    // 只有一条出行事件的孤例：它自己就是一段行程（多人多事件仍走相邻两件的老逻辑）
+    const travel = events.length === 1 ? events[0]!.event.travel : null;
+    if (travel?.fromId && travel?.toId) {
+      const event = events[0]!.event;
+      plans.push({
+        entityId: entity.id,
+        fromEvent: event,
+        toEvent: event,
+        legId: legIdFor(entity.id, event.id, event.id),
+        modeId: travel.modeId ?? document.modes[0]?.id ?? null,
+        fromPlaceId: travel.fromId,
+        toPlaceId: travel.toId,
+        departureT: tOf(event.start),
+      });
+    }
     for (let index = 1; index < events.length; index += 1) {
       const fromEvent = events[index - 1].event;
       const toEvent = events[index].event;
@@ -337,8 +364,9 @@ export async function buildLegs(
       toEventId: plan.toEvent.id,
       modeId: plan.modeId,
     };
+    const planar = input.document.basemap?.kind === 'fictional';
     if (manual) {
-      const distanceKm = Math.round(pathDistanceKm(manual.path) * 1000) / 1000;
+      const distanceKm = Math.round(pathDistanceKm(manual.path, planar) * 1000) / 1000;
       legs.push({
         ...base,
         kind: 'manual',
@@ -351,7 +379,7 @@ export async function buildLegs(
       continue;
     }
     if (inferred) {
-      const distanceKm = Math.round(pathDistanceKm(inferred.path) * 1000) / 1000;
+      const distanceKm = Math.round(pathDistanceKm(inferred.path, planar) * 1000) / 1000;
       legs.push({
         ...base,
         kind: 'inferred',
@@ -365,12 +393,14 @@ export async function buildLegs(
       continue;
     }
 
-    const fromEntity = input.document.entities.find((item) => item.id === plan.fromEvent.placeId);
-    const toEntity = input.document.entities.find((item) => item.id === plan.toEvent.placeId);
-    const departure = endT(plan.fromEvent.end) ?? tOf(plan.fromEvent.start) ?? 0;
+    const fromPlaceId = plan.fromPlaceId ?? plan.fromEvent.placeId;
+    const toPlaceId = plan.toPlaceId ?? plan.toEvent.placeId;
+    const fromEntity = input.document.entities.find((item) => item.id === fromPlaceId);
+    const toEntity = input.document.entities.find((item) => item.id === toPlaceId);
+    const departure = plan.departureT ?? endT(plan.fromEvent.end) ?? tOf(plan.fromEvent.start) ?? 0;
     const key = [
-      plan.fromEvent.placeId,
-      plan.toEvent.placeId,
+      fromPlaceId,
+      toPlaceId,
       plan.modeId,
       departure,
       pointOf(fromEntity?.place?.geo)?.join(',') ?? '',
@@ -381,8 +411,8 @@ export async function buildLegs(
     let routed = cache.get(key);
     if (!routed) {
       routed = await routeOnNetwork(client, input, {
-        from: { placeId: plan.fromEvent.placeId ?? '', point: pointOf(fromEntity?.place?.geo), label: fromEntity?.name ?? '上一处' },
-        to: { placeId: plan.toEvent.placeId ?? '', point: pointOf(toEntity?.place?.geo), label: toEntity?.name ?? '下一处' },
+        from: { placeId: fromPlaceId ?? '', point: pointOf(fromEntity?.place?.geo), label: fromEntity?.name ?? '上一处' },
+        to: { placeId: toPlaceId ?? '', point: pointOf(toEntity?.place?.geo), label: toEntity?.name ?? '下一处' },
         modeId: plan.modeId,
         at: departure,
       });

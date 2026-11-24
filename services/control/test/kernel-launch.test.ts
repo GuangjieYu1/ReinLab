@@ -219,3 +219,26 @@ describe("群研运行补丁", () => {
     expect(patch).toContain("research_narrative");
   });
 });
+
+describe("creative launch", () => {
+  it("注入按角色的创作插件、关掉 base web 工具、人设用角色底线", async () => {
+    const writes = new Map<string, string>();
+    const io = { write: async (p: string, b: string) => void writes.set(p, b), remove: async () => {}, mkdir: async () => {} };
+    const plan = launchPlan({
+      ...base,
+      run: "30000000-0000-4000-8000-000000000005",
+      dossier: "20000000-0000-4000-8000-000000000005",
+      sessionId: "ses_e",
+      mode: "creative",
+      role: "advisor",
+      bundler: { ...base.bundler, creativePluginEntry: "file:///opt/reinlab/creative/index.js" },
+    });
+    await materializeLaunch(plan, "tok_live", io);
+    const patch = writes.get(plan.paths.patchFile)!;
+    expect(patch).toContain("reinlab-creative");
+    expect(patch).toContain('role: "advisor"');
+    expect(patch).not.toContain("reinlab-read");
+    expect(patch).toContain("tool-web");
+    expect(patch).toContain("设定顾问");
+  });
+});

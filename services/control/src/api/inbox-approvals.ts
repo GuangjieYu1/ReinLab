@@ -233,6 +233,12 @@ export function registerApprovalInbox(
   db: Database,
   isLive?: (runId: string) => boolean,
 ) {
+  // promotions 表随旧内核退役一起删了；保留空清单，前端轮询不再吃 404。
+  app.get("/v1/promotions", (c) => {
+    const state = c.req.query("state") ?? "pending";
+    return c.json({ items: [], state });
+  });
+
   app.get("/v1/approvals", async (c) => {
     // 有人来看待办时先核对一次：超时没处理的请求、没有执行者的残留都在这收尾，
     // 不靠人工 SQL，也不让一个任务永远停在执行中。

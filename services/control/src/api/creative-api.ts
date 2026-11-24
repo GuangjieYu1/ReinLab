@@ -36,7 +36,11 @@ import { appendEvents } from '../creative/events';
 import type { WorkDocument } from '../creative/work';
 import { readAsset, retryUnsaved, runAssetVersion, selectVersion, startAssetVersion, stopAssetVersion } from '../creative/asset-service';
 import { readImage, saveImage } from '../creative/image/store';
+import { paintBasemap } from '../creative/basemap-paint';
+import { appendConceptArt, conceptPrompt, deriveLocalMap, localMapOf } from '../creative/map-art';
 import { describeFile, describeVideoFile, selectedVersions } from '../creative/asset-query';
+import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
+import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
@@ -101,6 +105,8 @@ export type CreativeApiOptions = {
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
 const inFlight = new Set<string>();
+
+const MapSelectBody = z.object({ target: z.string().min(1).max(64), artId: z.string().min(1).max(80) }).strict();
 
 export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, options: CreativeApiOptions = {}) {
   const scheduleInference = (account: string, dossier: string, outcome: OpsOutcome) => {
@@ -258,6 +264,217 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       });
     return response;
   });
+
+  /** §15：把架空底图画成手绘风（出图模型按草图重绘，结果进 layers.image）。出图约一分钟，不占着事务。 */
+  app.post('/v1/creative/worlds/:dossierId/basemap/paint', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const provider = options.imageProvider;
+    if (!provider?.available()) throw new ApiFailure('IMAGE_UNAVAILABLE', 503, '出图的平台还没配好，画不了。');
+    const body = (await c.req.json().catch(() => ({}))) as { note?: string };
+    const { basemap, layers } = await database.withAccount(account, async (client) => {
+      const world = await loadWorld(client, account, dossier);
+      const map = world.document.basemap;
+      if (map.kind !== 'fictional') throw new ApiFailure('INVALID_INPUT', 400, '只有架空底图能画成手绘风。');
+      const read = async (id: string | null | undefined) => {
+        if (!id) return null;
+        const row = (await client.query<{ content: string }>('select content from creative_asset where id=$1 and account_id=$2 and dossier_id=$3', [id, account, dossier])).rows[0];
+        return row ? JSON.parse(row.content) : null;
+      };
+      const L = map.layers as typeof map.layers & { roads?: string | null };
+      return { basemap: map, layers: { land: await read(L.land), water: await read(L.water), relief: await read(L.relief), roads: await read(L.roads) } };
+    });
+    const output = await paintBasemap(provider, basemap, layers, body.note ? String(body.note).slice(0, 300) : undefined);
+    return database.withAccount(account, async (client) => {
+      const file = await saveImage(client, { account, dossier, bytes: output.bytes, mime: output.mime, width: output.width, height: output.height });
+      await client.query(
+        `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+         values(gen_random_uuid(),$1,$2,null,$3,$4,$5,null,null,null,null,$6,'creative_image','底图手绘风')`,
+        [account, dossier, provider.name, provider.model, Boolean(output.cost?.known), output.cost?.known && output.cost.value !== null ? output.cost.value.toFixed(6) : null],
+      );
+      const current = (await loadWorld(client, account, dossier)).document.basemap;
+      if (current.kind !== 'fictional') throw new ApiFailure('INVALID_INPUT', 400, '底图在出图期间被换掉了。');
+      const result = await applyBatch(client, account, dossier, {
+        ops: [{ op: 'world.set', patch: { basemap: { ...current, layers: { ...current.layers, image: file.fileId } } } }],
+        actor: 'user',
+        note: `重画手绘风：${current.name} → 新图`,
+      });
+      return c.json({ revision: result.revision, fileId: file.fileId, url: file.url, cost: output.cost });
+    });
+  });
+
+  /** 地点局部地图：没设过就按世界底图和坐标派生一个范围。 */
+  app.get('/v1/creative/worlds/:dossierId/places/:placeId/map', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      const world = await loadWorld(client, account, dossier);
+      const place = world.document.entities.find(
+        (item) => item.id === c.req.param('placeId') && item.kind === 'place',
+      );
+      if (!place) throw new ApiFailure('ENTITY_NOT_FOUND', 404, '没有这个地点。');
+      return c.json({ map: localMapOf(world.document, place) });
+    }),
+  );
+
+  /** 地图概念美术：世界图或地点局部图，按描述出一张（出图约一分钟）。 */
+  app.post('/v1/creative/worlds/:dossierId/map/concept-art', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const provider = options.imageProvider;
+    if (!provider?.available()) throw new ApiFailure('IMAGE_UNAVAILABLE', 503, '出图的平台还没配好，画不了。');
+    const body = (await c.req.json().catch(() => ({}))) as { target?: string; description?: string; style?: string };
+    const description = String(body.description ?? '').trim();
+    if (!description) throw new ApiFailure('INVALID_INPUT', 400, '要一段描述，比如「雾里的木质码头和灰色礁石」。');
+    const target = String(body.target ?? 'world');
+    const loaded = await database.withAccount(account, async (client) => {
+      const world = await loadWorld(client, account, dossier);
+      if (target === 'world') {
+        return {
+          document: world.document,
+          place: null,
+          map: null,
+          name: world.document.title,
+        };
+      }
+      const place = world.document.entities.find((item) => item.id === target && item.kind === 'place');
+      if (!place) throw new ApiFailure('ENTITY_NOT_FOUND', 404, '没有这个地点。');
+      return { document: world.document, place, map: localMapOf(world.document, place), name: place.name };
+    });
+    const prompt = conceptPrompt({
+      name: loaded.name,
+      description,
+      style: body.style ? String(body.style).slice(0, 200) : null,
+      worldStyle: loaded.document.artStyle ?? null,
+      kind: target === 'world' ? 'world' : 'place',
+    });
+    const output = await provider.generate({ prompt });
+    return database.withAccount(account, async (client) => {
+      const file = await saveImage(client, { account, dossier, bytes: output.bytes, mime: output.mime, width: output.width, height: output.height });
+      await client.query(
+        `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+         values(gen_random_uuid(),$1,$2,null,$3,$4,$5,null,null,null,null,$6,'creative_image',$7)`,
+        [account, dossier, provider.name, provider.model, Boolean(output.cost?.known), output.cost?.known && output.cost.value !== null ? output.cost.value.toFixed(6) : null, target === 'world' ? '世界地图概念美术' : '地点地图概念美术'],
+      );
+      const worldState = await loadWorld(client, account, dossier);
+      const art = {
+        id: randomUUID(),
+        target,
+        description,
+        style: body.style ? String(body.style) : null,
+        image: file.fileId,
+        createdAt: new Date().toISOString(),
+        cost: output.cost?.known && output.cost.value !== null ? { value: output.cost.value, known: true } : { value: null, known: Boolean(output.cost?.known) },
+      };
+      const ops: unknown[] = [];
+      let map = loaded.map;
+      if (target === 'world') {
+        ops.push({ op: 'world.set', patch: { conceptArts: appendConceptArt(worldState.document.conceptArts ?? [], art as never) } });
+      } else {
+        const place = worldState.document.entities.find((item) => item.id === target && item.kind === 'place');
+        if (!place) throw new ApiFailure('ENTITY_NOT_FOUND', 404, '这个地点在出图期间被删掉了。');
+        map = localMapOf(worldState.document, place);
+        ops.push({ op: 'place.map.set', placeId: target, map: { ...map, arts: appendConceptArt(map!.arts, art as never) } });
+      }
+      const result = await applyBatch(client, account, dossier, {
+        ops: ops as never,
+        actor: 'user',
+        note: `生成概念美术：${loaded.name} → 新图`,
+      });
+      // 41 修复：概念美术也要进素材库（地图/概念美术，引用指向地点或世界）。
+      const assetId = await upsertAsset(client, {
+        account,
+        dossier,
+        legacyRef: `concept_art:${target}`,
+        folder: '地图/概念美术',
+        name: loaded.name,
+        kind: 'image',
+        source: 'ai',
+        refs: [
+          target === 'world'
+            ? { userType: 'world', userId: 'world', role: '原画', label: `世界地图《${loaded.name}》` }
+            : { userType: 'place', userId: target, role: '原画', label: `地点 ${loaded.name}` },
+        ],
+      });
+      await addAssetFileVersion(client, {
+        account,
+        dossier,
+        assetId,
+        fileId: file.fileId,
+        mime: output.mime,
+        actor: 'ai',
+        ...(output.cost?.known && output.cost.value !== null ? { costCny: output.cost.value, costKnown: true } : { costKnown: Boolean(output.cost?.known) }),
+      });
+      await mirrorAssetById(client, { account, dossier, assetId }).catch(() => undefined);
+      return c.json({ revision: result.revision, art, url: file.url, map, cost: output.cost, assetId });
+    });
+  });
+
+  /** 选用某张概念美术当这张地图的底图（虚构图铺在矢量层下；真实图叠在范围上）。 */
+  app.post('/v1/creative/worlds/:dossierId/map/select', (c) =>
+    mutate(c, database, MapSelectBody, async (client, input) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      const world = await loadWorld(client, account, dossier);
+      if (input.target === 'world') {
+        const arts = world.document.conceptArts ?? [];
+        const art = [...arts].reverse().find((item) => item.id === input.artId);
+        if (!art) throw new ApiFailure('ART_NOT_FOUND', 404, '没有这张概念美术。');
+        const basemap = world.document.basemap;
+        const next =
+          basemap.kind === 'fictional'
+            ? { ...basemap, layers: { ...basemap.layers, image: art.image } }
+            : basemap.kind === 'real'
+              ? { ...basemap, image: art.image }
+              : basemap;
+        const result = await applyBatch(client, account, dossier, {
+          ops: [{ op: 'world.set', patch: { basemap: next } }],
+          actor: 'user',
+          note: '选用底图：世界地图',
+        });
+        return { status: 200 as const, body: { revision: result.revision } };
+      }
+      const place = world.document.entities.find((item) => item.id === input.target && item.kind === 'place');
+      if (!place) throw new ApiFailure('ENTITY_NOT_FOUND', 404, '没有这个地点。');
+      const map = localMapOf(world.document, place);
+      const art = [...map.arts].reverse().find((item) => item.id === input.artId);
+      if (!art) throw new ApiFailure('ART_NOT_FOUND', 404, '没有这张概念美术。');
+      const result = await applyBatch(client, account, dossier, {
+        ops: [{ op: 'place.map.set', placeId: input.target, map: { ...map, layers: { ...map.layers, image: art.image } } }],
+        actor: 'user',
+        note: `选用底图：${place.name}`,
+      });
+      return { status: 200 as const, body: { revision: result.revision } };
+    }),
+  );
+
+  /** §15：读一份 GeoJSON 资产（架空底图各层）。 */
+  app.get('/v1/creative/worlds/:dossierId/assets/:assetId', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const assetId = c.req.param('assetId');
+      // 位图层的 id 是内容哈希（不是 uuid），直接查 uuid 列会 500
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId);
+      const row = isUuid
+        ? (
+            await client.query<{ content: string; format: string }>(
+              'select content, format from creative_asset where id=$1 and account_id=$2 and dossier_id=$3',
+              [assetId, c.get('accountId'), c.req.param('dossierId')],
+            )
+          ).rows[0]
+        : undefined;
+      if (!row) {
+        // 位图底图：image 层存的是 creative_image_file 的 id，转到文件接口去取图
+        const exists = (
+          await client.query('select 1 from creative_image_file where file_id=$1 and account_id=$2', [assetId, c.get('accountId')])
+        ).rows[0];
+        if (exists) return c.redirect(`/v1/creative/assets/files/${assetId}`, 302);
+        throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份底图图层。');
+      }
+      if (row.format === 'geojson') return c.json(JSON.parse(row.content) as Record<string, unknown>);
+      // 41：旧预览链接要能打开；文本类资产直接给正文（前端按 content-type 判断）。
+      return c.body(row.content, 200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    }),
+  );
 
   /** 上传 Azgaar 导出的 Routes GeoJSON：拿到 assetId 再导入。 */
   app.post('/v1/creative/worlds/:dossierId/assets', (c) =>
@@ -616,6 +833,129 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       return { previewId, url: file.url, posterUrl: posterFile?.url ?? null };
     });
     return c.json(result, 201);
+  });
+
+  // ── 41 第二批：素材目录树 / 详情 / 版本 / 文件夹 ──
+  app.get('/v1/creative/worlds/:dossierId/asset-tree', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const status = c.req.query('status') === 'deleted' ? 'deleted' : 'active';
+      const tree = await listAssetTree(client, { account: c.get('accountId'), dossier: c.req.param('dossierId'), status });
+      return c.json(tree as unknown as Record<string, unknown>);
+    }),
+  );
+
+  app.get('/v1/creative/assets/:assetId', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const assetId = c.req.param('assetId');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId))
+        throw new ApiFailure('ASSET_NOT_FOUND', 404, '没有这份素材：id 不对。可以先用素材树按名字找。');
+      const dossier = await assetDossier(client, c.get('accountId'), assetId);
+      const detail = await getAssetDetail(client, { account: c.get('accountId'), dossier, assetId });
+      return c.json(detail as unknown as Record<string, unknown>);
+    }),
+  );
+
+  app.put('/v1/creative/assets/:assetId/current', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { versionId?: unknown };
+    if (typeof body.versionId !== 'string') throw new ApiFailure('INVALID_INPUT', 400, '要指定版本。');
+    await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      await setCurrentVersion(client, { dossier, assetId: c.req.param('assetId'), versionId: body.versionId as string });
+      await syncPersonSelectionFromAsset(client, { dossier, assetId: c.req.param('assetId'), versionId: body.versionId as string });
+    });
+    return c.json({ ok: true });
+  });
+
+  app.patch('/v1/creative/assets/:assetId', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: unknown; folderId?: unknown };
+    await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      try {
+        await renameAsset(client, {
+          dossier,
+          assetId: c.req.param('assetId'),
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.folderId === 'string' ? { folderId: body.folderId } : {}),
+        });
+      } catch (error) {
+        throw new ApiFailure((error as { code?: string }).code ?? 'INVALID_INPUT', ((error as { status?: number }).status ?? 400) as never, (error as Error).message);
+      }
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete('/v1/creative/assets/:assetId', async (c) => {
+    const force = c.req.query('force') === '1';
+    const result = await database.withAccount(c.get('accountId'), async (client) => {
+      const dossier = await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      const blocked = await softDeleteAsset(client, c.req.param('assetId'), force);
+      return { dossier, blocked };
+    });
+    if (result.blocked) return c.json({ code: 'ASSET_IN_USE', message: '这份素材还在用，先解除引用或带 force=1。', details: { refs: result.blocked.refs } }, 409);
+    return c.body(null, 204);
+  });
+
+  app.post('/v1/creative/assets/:assetId/restore', async (c) => {
+    await database.withAccount(c.get('accountId'), async (client) => {
+      await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+      await restoreAsset(client, c.req.param('assetId'));
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/folders', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { parentId?: unknown; label?: unknown };
+    if (typeof body.label !== 'string') throw new ApiFailure('INVALID_INPUT', 400, '文件夹要有名字。');
+    const folder = await database.withAccount(c.get('accountId'), async (client) => {
+      try {
+        return await createAssetFolder(client, {
+          dossier: c.req.param('dossierId'),
+          parentId: typeof body.parentId === 'string' ? body.parentId : null,
+          label: body.label as string,
+        });
+      } catch (error) {
+        throw new ApiFailure((error as { code?: string }).code ?? 'INVALID_INPUT', ((error as { status?: number }).status ?? 400) as never, (error as Error).message);
+      }
+    });
+    return c.json(folder as unknown as Record<string, unknown>, 201);
+  });
+
+  // ── 素材库（用户 2026-11-14）：集中列出历史素材、删除前查引用、删除记操作 ──
+  app.get('/v1/creative/asset-library', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const kind = c.req.query('kind');
+      const items = await listLibrary(client, c.get('accountId'), {
+        ...(c.req.query('dossierId') ? { dossierId: c.req.query('dossierId') } : {}),
+        ...(kind === 'image' || kind === 'text' ? { kind } : {}),
+      });
+      return c.json({ items });
+    }),
+  );
+  app.get('/v1/creative/asset-library/log', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const rows = (
+        await client.query(
+          'select asset_kind, asset_id, action, actor, dossier_id, detail, at from creative_asset_log where account_id=$1 order by at desc limit 200',
+          [c.get('accountId')],
+        )
+      ).rows;
+      return c.json({ log: rows });
+    }),
+  );
+  app.delete('/v1/creative/asset-library/:kind/:id', async (c) => {
+    const kind = c.req.param('kind') === 'text' ? 'text' : 'image';
+    const force = c.req.query('force') === '1';
+    let result;
+    try {
+      result = await database.withAccount(c.get('accountId'), (client) =>
+        deleteLibraryItem(client, { account: c.get('accountId'), kind, id: c.req.param('id'), force, actor: 'user' }),
+      );
+    } catch (error) {
+      console.error(JSON.stringify({ code: 'ASSET_DELETE_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }));
+      throw new ApiFailure('ASSET_DELETE_FAILED', 422, String((error as Error)?.message ?? error).slice(0, 200));
+    }
+    if (!result.ok) return c.json({ code: 'ASSET_IN_USE', message: result.message, references: result.references }, 409);
+    return c.json({ ok: true, removed: result.removed });
   });
 
   // ── 素材浏览器（契约 §14.8）──────────────────

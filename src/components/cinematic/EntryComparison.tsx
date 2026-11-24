@@ -81,7 +81,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [slots, setSlots] = useState<(DossierSummary | null)[] | null>(null);
   useEffect(() => {
     if (!entry || !picked) { setSlots(null); return; }
-    let off = false;
+    let off = false; setSlots(null); // 换台先清空，别把上一个台的档案槽叠在新台的列表里
     dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => { if (!off) setSlots([0, 1, 2, 3].map(i => items[i] ?? null)); }, () => { if (!off) setSlots([null, null, null, null]); });
     return () => { off = true; };
   }, [entry, picked?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -646,7 +646,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       {global && <div className="entry-selection-nav fx-step" inert={!!transfer || runningDemo}><button onClick={() => selectGlobal(workbenchIndex - 1)} aria-label="上一份工作台档案"><ChevronLeft size={19} /></button><div><span>ARCHIVE / {String(workbenchIndex + 1).padStart(2,'0')} OF {countLabel}</span><strong>{currentWorkbench.title}</strong></div><button onClick={() => selectGlobal(workbenchIndex + 1)} aria-label="下一份工作台档案"><ChevronRight size={19} /></button></div>}
       {stage === 'module' && <nav className="entry-module-files fx-list" aria-label={`${picked!.title}的 Files`} inert={!!transfer || runningDemo}>
         <span className="fx-list-head"><b>{picked!.fileKind} FILES</b>04</span>
-        {view!.files.map((name,index) => <button key={name} className={fileIndex === index ? 'active' : ''} onClick={() => selectFile(index, fileIndex === index)} title={fileIndex === index ? '再次点击抽取档案' : undefined}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
+        {view!.files.map((name,index) => <button key={index} className={fileIndex === index ? 'active' : ''} onClick={() => selectFile(index, fileIndex === index)} title={fileIndex === index ? '再次点击抽取档案' : undefined}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
         <button className="fx-back" onClick={leaveModule}><ArrowLeft size={14} /><b>{variant === 'workbenches' ? '返回工作台选择' : '返回总 Files'}</b><small>ESC</small></button>
       </nav>}
       {entry && stage === 'module' && <div className="fx-nav" inert={!!transfer || runningDemo || openingFile}>

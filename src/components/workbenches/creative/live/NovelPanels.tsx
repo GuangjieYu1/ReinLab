@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
-import AgentDock, { type DockEvent } from '../../AgentDock';
+import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing } from '../../../../../packages/contracts/src/creative';
+import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
+import AgentDock, { type DockEvent, type AssetPick } from '../../AgentDock';
 import type { CreativeAdapter } from './adapter';
 
 export const money = (c: { value: number | null; known: boolean }) => c.known && c.value != null ? `¥${c.value.toFixed(3)}` : '用量未知';
@@ -99,14 +100,44 @@ export function OutlineEditor({ work, snap, save, busy, onDirty }: { work: Work;
   </div>;
 }
 
+const REF_ZH: Record<NonNullable<CreativeViewing['ref']>['kind'], string> = { place: '地点', person: '人物', event: '事件', rule: '规则', scene: '场景', shot: '镜头', asset: '素材' };
+/** 后端随这一句注入的上下文（41 第一批）：档案变动 / 看板现状 / 作者正在看。返回它属于哪一栏，不是就返回 null。 */
+export function contextPart(text: string): { field: 'items' | 'board' | 'viewing'; value: string[] } | null {
+  const t = text.trim();
+  if (t.startsWith('档案变动：')) return { field: 'items', value: t.slice(5).replace(/。$/, '').split('；').map(x => x.trim()).filter(Boolean) };
+  if (t.startsWith('作者正在看：')) return { field: 'viewing', value: [t.slice(6).trim()] };
+  if (t.startsWith('看板现状：')) return { field: 'board', value: [t.slice(5).trim()] };
+  return null;
+}
+
 type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director';
 const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演' };
-export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'] }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string; adapter: CreativeAdapter; workId?: string; sceneId?: string; onUpdate: () => void;
+export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+  /** 41：作者此刻正在看的对象，随每一句一起送给助手。 */ viewing?: CreativeViewing | null; adapter: CreativeAdapter; workId?: string; sceneId?: string; onUpdate: () => void;
   /** §14.9：拆解逐镜的 focus（按到达顺序）。每写完一镜，对话里就多一行，不用等整轮回复。 */ focusLog?: BoardFocus[];
   /** §14.10：后台拆解拆好 / 失败（creative.ref）。 */ refLog?: RefEvent[];
-  /** 1D：顾问交了提议，回复下挂「在看板上看」，点了在世界观面画虚影。 */ onBoard?: (proposalId: string) => void }) {
+  /** 1D：顾问交了提议，回复下挂「在看板上看」，点了在世界观面画虚影。 */ onBoard?: (proposalId: string) => void;
+  /** 41 第二批：@ 下拉候选列表（来自 asset-tree）。 */ assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
+  /** 41 第二批：/ 命令清单。 */ commandOptions?: KernelCommand[];
+  /** 41：workflow 类命令由宿主直接调对应接口，返回一行结果。 */ onWorkflow?: (id: string, args: Record<string, string>) => Promise<string> }) {
   const [mode, setMode] = useState<AssistantMode>(initialMode);
+  // 「助手会看到」：换了对象就重新默认带上；作者可以对这一句关掉
+  const viewKey = viewing ? `${viewing.face}:${viewing.ref?.kind ?? ''}:${viewing.ref?.id ?? ''}` : '';
+  const [muted, setMuted] = useState(false);
+  useEffect(() => { setMuted(false); }, [viewKey]);
+  const sending = viewing && !muted ? viewing : null;
   const [events, setEvents] = useState<DockEvent[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [usage, setUsage] = useState<{ input: number; output: number; cacheRead: number; cost: number | null } | null>(null);
+  // 每个助手角色各自选型号，按账号记住（DSH 运行层）
+  const role = ({ creative_advisor: 'advisor', creative_writer: 'writer', creative_director: 'director' } as const)[mode];
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<NonNullable<CreativeAdapter['models']>>> | null>(null);
+  const [prefs, setPrefs] = useState<Partial<Record<'advisor' | 'writer' | 'director', string>>>({});
+  useEffect(() => {
+    if (!adapter.models) return;
+    void Promise.all([adapter.models(), adapter.modelPrefs?.() ?? { prefs: {} }]).then(([m, p]) => { setCatalog(m); setPrefs(p.prefs); }).catch(() => setCatalog(null));
+  }, [adapter]);
+  const model = prefs[role] ?? catalog?.default;
+  const pickModel = (id: string) => { setPrefs(p => ({ ...p, [role]: id })); void adapter.setModelPref?.(role, id).catch(e => setError(`型号没存上：${(e as Error).message}`)); };
   const epoch = useRef(0), running = useRef(false), update = useRef(onUpdate); update.current = onUpdate;
   const board = useRef(onBoard); board.current = onBoard;
   // 这个会话交过的提议：挂在对话末尾，作者一点就画到看板上
@@ -120,7 +151,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
   // 29：同一个会话里续着聊；「新会话」才另开一个 run
   const runId = useRef<string | null>(null), lastUrl = useRef<string | null>(null);
   const follow = async (id: string, token: number) => {
-    let after = 0, last = false;
+    let after = 0, last = false, ctxId: string | null = null;
     while (epoch.current === token) {
       try {
         const page = await adapter.runEvents(id, after);
@@ -131,12 +162,33 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
           const p = ev.payload, msg = p.message ?? p;
           const text = Array.isArray(msg.content) ? msg.content.map((b: { text?: string }) => b.text ?? '').join('') : typeof msg.content === 'string' ? msg.content : '';
           const key = `${id}:${ev.seq}`;
-          if (text && (ev.action === 'user/message' || ev.action === 'assistant/message')) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: ev.action === 'user/message' ? 'user' : 'agent', text, at: '' }]);
+          // 41：注入的上下文（可能分成好几条消息到）并进同一块「一并告诉了助手」，挂在作者这句前面
+          const part = (ev.action === 'user/message' || ev.action === 'system/message') ? contextPart(text || String(p.text ?? '')) : null;
+          if (part) {
+            const cid: string = ctxId ?? `ctx:${key}`; ctxId = cid;
+            setEvents(xs => {
+              const i = xs.findIndex(x => x.id === cid);
+              const cur = i >= 0 ? xs[i] as Extract<DockEvent, { kind: 'context' }> : { id: cid, kind: 'context' as const, items: [] as string[] };
+              const next = part.field === 'items' ? { ...cur, items: [...cur.items, ...part.value.filter(v => !cur.items.includes(v))] } : { ...cur, [part.field]: part.value[0] };
+              return i >= 0 ? xs.map((x, k) => k === i ? next : x) : [...xs, next];
+            });
+            continue;
+          }
+          // DSH 每轮自带的运行时快照（工作目录、沙箱策略）是给模型的，不是作者说的话
+          if (ev.action === 'user/message' && text.startsWith('Current runtime context.')) continue;
+          if (text && ev.action === 'user/message') { ctxId = null; setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'user', text, at: '' }]); }
+          if (text && ev.action === 'assistant/message') setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'agent', text, at: '' }]);
           // §14.8：下载要登录时，回复下挂「打开素材浏览器」；网址取作者最近贴的链接
           if (ev.action === 'user/message') { const m = /https?:\/\/[^\s，。]+/.exec(text); if (m) lastUrl.current = m[0]; }
           if (ev.action === 'assistant/message' && /素材浏览器/.test(text) && lastUrl.current) { const url = lastUrl.current; setEvents(xs => xs.some(x => x.id === `browser:${key}`) ? xs : [...xs, { id: `browser:${key}`, kind: 'card' as const,
             body: <span className="cw-row"><button className="rh-btn is-solid" onClick={() => void adapter.browserOpen(url).then(() => setError(''), e => setError(`素材浏览器没打开：${(e as Error).message}`))}>打开素材浏览器</button><small className="cw-muted">在弹出的窗口里自己登录（扫码或输密码），登完关掉窗口，再说「下载这个」。</small></span> }]); }
-          if (ev.action === 'tool/call') setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: `正在调用：${p.name ?? '创作工具'}`, at: '' }]);
+          // 过程可见（DSH 事件流）：想法、中间说的话、工具调用/结果、系统提示。默认折叠，点开展开。
+          if (ev.action === 'assistant/progress' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
+          if (ev.action === 'assistant/reasoning' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'think', text: String(p.text), at: '' }]);
+          if (ev.action === 'system/message' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
+          if (ev.action === 'tool/call') { const cid = String(p.callId ?? key); setEvents(xs => xs.some(x => x.id === `tool:${cid}`) ? xs : [...xs, { id: `tool:${cid}`, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
+          if (ev.action === 'tool/result') { const cid = String(p.callId ?? ''); setEvents(xs => { const i = cid ? xs.findIndex(x => x.id === `tool:${cid}`) : xs.map(x => x.kind === 'tool' && x.action === p.name && x.state === 'running').lastIndexOf(true); if (i < 0) return xs; const t = xs[i] as Extract<typeof xs[number], { kind: 'tool' }>; const next = [...xs]; next[i] = { ...t, state: p.ok === false ? 'failed' : 'done', detail: String(p.text ?? ''), ms: typeof p.ms === 'number' ? p.ms : t.ms }; return next; }); }
+          if (ev.action === 'usage' && typeof p.inputTokens === 'number') setUsage({ input: Number(p.inputTokens), output: Number(p.outputTokens ?? 0), cacheRead: Number(p.cacheReadTokens ?? 0), cost: typeof p.costCny === 'number' ? p.costCny : null });
         }
         if (page.hasMore) continue;
         const status = await adapter.runState(id);
@@ -151,7 +203,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
     }
   };
   useEffect(() => {
-    const token = ++epoch.current; setEvents([]); setError(''); setBusy(false); running.current = false;
+    const token = ++epoch.current; setEvents([]); setError(''); setBusy(false); setUsage(null); running.current = false;
     adapter.runs().then(({ runs }) => { if (epoch.current !== token) return; const last = runs.find(r => r.mode === mode); runId.current = last?.id ?? null; if (last) void follow(last.id, token); }).catch(e => setError(e.message));
     return () => { epoch.current++; };
   }, [adapter, mode]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -168,22 +220,39 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, onUpdate,
       text: r.state === 'ready' ? `拆好了：${r.name} · ${r.total} 镜${r.summary ? ` · ${r.summary}` : ''}` : `拆解没成：${r.failure ?? '原因未知'}（已拆 ${r.done}/${r.total}）`, at: '' }));
     if (add.length) setEvents(xs => { const have = new Set(xs.map(x => x.id)), fresh = add.filter(a => !have.has(a.id)); return fresh.length ? [...xs, ...fresh] : xs; });
   }, [refLog]);
-  const send = async (text: string) => {
+  const send = async (text: string, attach?: AssetPick[]) => {
     if (running.current) { setError('助手仍在工作，请等本轮完成。'); return; }
     running.current = true; setBusy(true); setError('');
+    const attachBody = attach?.map(a => ({ assetId: a.assetId, versionId: a.versionId }));
     try {
       const id = runId.current;
-      if (id) await adapter.sayAssistant(id, text);
-      const run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId);
+      if (id) await adapter.sayAssistant(id, text, undefined, sending, attachBody);
+      const run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model, sending, attachBody);
       runId.current = run.id;
       // 续一句时事件流接着读，已显示的按 key 去重
       const token = ++epoch.current; await follow(run.id, token);
     }
     catch (e) { running.current = false; setBusy(false); setError((e as Error).message); }
   };
+  // / 命令：workflow 前端直接调接口，结果记成一行工具事件；tool 只有模型能调，交给助手按参数去调
+  const runCommand = async (cmd: KernelCommand, args: Record<string, string>) => {
+    if (cmd.kind === 'workflow' && onWorkflow) {
+      const id = `cmd:${cmd.id}:${Date.now()}`, t0 = performance.now();
+      const argText = Object.values(args).join(' · ');
+      setEvents(xs => [...xs, { id, kind: 'tool', action: cmd.id, label: argText ? `${cmd.label} · ${argText}` : cmd.label, state: 'running' }]);
+      const done = (state: 'done' | 'failed', detail: string) => setEvents(xs => xs.map(x => x.id === id ? { ...x, state, detail, ms: performance.now() - t0 } as DockEvent : x));
+      try { done('done', await onWorkflow(cmd.id, args)); } catch (e) { done('failed', `没成：${(e as Error).message}`); }
+      return;
+    }
+    const name = cmd.id.replace(/^[a-z]+:/, '');
+    const argText = Object.entries(args).map(([k, v]) => `${k}=${v}`).join('，');
+    await send(`请调用「${cmd.label}」（${name}）${argText ? `，参数：${argText}` : ''}。`);
+  };
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={text => void send(text)} footnote="AI 只提议，接受后才入账或落笔" />
+    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+      {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
+      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;
 }

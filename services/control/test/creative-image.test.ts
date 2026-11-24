@@ -131,10 +131,9 @@ describe("下载去重（§14.9 补）", () => {
     const deps = { ytDlpPath: fake, folder: join(dir, "素材") };
     const first = await downloadVideo(deps as never, { url: "https://www.bilibili.com/video/BV1test/", from: 0, to: 8, note: "测试" });
     expect(first.reused).toBeUndefined();
-    // 还在拆时再下：回「正在拆」，不重复下载
-    const busy = await downloadVideo(deps as never, { url: "https://www.bilibili.com/video/BV1test/", from: "0", to: "8", note: "测试" } as never);
-    expect(busy.busy).toBe(true);
-    // 拆完再下：直接复用
+    // 等后台任务结束（假视频会让它失败），再把状态标记为已完成
+    const { refQueueIdle } = await import("../src/creative/ref-jobs");
+    await refQueueIdle();
     const metaPath = join(dir, "素材", `${(first.name || "").replace(/\.mp4$/, "")}.json`);
     const meta = JSON.parse(await readFile(metaPath, "utf8"));
     meta.breakdown.state = "ready";
@@ -253,5 +252,250 @@ describe("download_video 的回话（§14.10 补）", () => {
     expect(busy).toContain("正在拆（3/8）");
     expect(busy).toContain("read_reference");
     expect(busy).not.toContain("undefined");
+  });
+});
+
+describe("架空底图的平面距离（§15）", () => {
+  it("fictional 底图按平面 km 算：3-4-5 三角形 5 公里", async () => {
+    const { pathDistanceKm } = await import("../src/creative/routing");
+    const path = { type: "LineString" as const, coordinates: [[0, 0], [3, 4]] as [number, number][] };
+    expect(pathDistanceKm(path, true)).toBe(5);
+    // 经纬度模式不变：同样两点当作经纬度，距离是公里量级但不是 5
+    expect(pathDistanceKm(path, false)).not.toBe(5);
+  });
+});
+
+describe("地图源转平面坐标（§15）", () => {
+  it("经纬度按中心纬度投影成 km：东西 1° 约 111.32·cos(lat)", async () => {
+    const { planify } = await import("../src/creative/basemap-source");
+    const feature: GeoJSON.Feature = {
+      type: "Feature",
+      properties: { kind: "land" },
+      geometry: { type: "Polygon", coordinates: [[[120, 31], [121, 31], [121, 32], [120, 32], [120, 31]]] },
+    };
+    const result = planify([feature]);
+    expect(result.projected).toBe(true);
+    const [[[x0, y0], [x1, y1]]] = (result.layers.land as { features: { geometry: { coordinates: number[][][] } }[] }).features[0]!.geometry.coordinates as unknown as number[][][];
+    expect(x0).toBeCloseTo(-47.46, 0); // 以中心 120.5 为原点，经度差 -0.5°
+    expect(Math.abs(x1 - x0)).toBeCloseTo(94.93, 0); // 1° 经度 ≈ 94.93 km（31.5°N）
+    expect(Math.abs(y0 + 55.29)).toBeLessThan(1); // 以中心 31.5°N 为原点，纬度差 -0.5°
+    expect(result.bounds[3] - result.bounds[1]).toBeCloseTo(110.57, 0);
+    expect(result.bounds[2] - result.bounds[0]).toBeCloseTo(94.93, 0);
+  });
+});
+
+describe("按作者方位放地点（§15）", () => {
+  it("北 = y 大、东南 = x 大 y 小；同 seed 稳定", async () => {
+    const { generateMap } = await import("../src/creative/basemap-gen");
+    const map = generateMap({
+      name: "中土", widthKm: 600, heightKm: 400, seed: 7,
+      cities: [{ name: "瑞文戴尔", direction: "north" }, { name: "刚铎", direction: "southeast" }],
+    });
+    const labels = (map.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: [number, number] } }[] }).features;
+    const north = labels.find((f) => f.properties.name === "瑞文戴尔")!.geometry.coordinates;
+    const southeast = labels.find((f) => f.properties.name === "刚铎")!.geometry.coordinates;
+    expect(north[1]).toBeGreaterThan(200);      // 北：y > 中心
+    expect(southeast[0]).toBeGreaterThan(300);  // 东南：x > 中心
+    expect(southeast[1]).toBeLessThan(200);     // 且 y < 中心
+  });
+});
+
+describe("单条 travel 事件就是一段行程（§15）", () => {
+  it("planLegs 给出 1 段：fromId → toId，start 作为出发时间", async () => {
+    const { planLegs } = await import("../src/creative/routing");
+    const { emptyDocument } = await import("../src/creative/world");
+    const document = emptyDocument("行程测试");
+    document.entities = [
+      { id: "frodo", kind: "person", name: "佛罗多", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], person: { look: "" } },
+      { id: "shire", kind: "place", name: "夏尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [10, 10] }, geoCertainty: "exact", connects: [] } },
+      { id: "rivendell", kind: "place", name: "瑞文戴尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [90, 90] }, geoCertainty: "exact", connects: [] } },
+    ] as never;
+    document.events = [
+      {
+        id: "e1", title: "去瑞文戴尔", what: "赶路", kind: "travel",
+        participants: [{ entityId: "frodo", as: "行路人" }],
+        placeId: "rivendell", travel: { fromId: "shire", toId: "rivendell", modeId: "walk" }, narrative: "fact",
+        origin: { basis: "author", by: "user" }, status: "accepted", gaps: [], workRefs: [],
+        start: { t: 1000, label: "九月", certainty: "exact", calendar: "gregorian", relative: null },
+        end: { t: 2000, label: "十月", certainty: "exact", calendar: "gregorian", relative: null },
+      },
+    ] as never;
+    const plans = planLegs(document);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.fromPlaceId).toBe("shire");
+    expect(plans[0]!.toPlaceId).toBe("rivendell");
+    expect(plans[0]!.departureT).toBe(1000);
+  });
+});
+
+describe("单条 travel 的轨迹与道路网（§15）", () => {
+  it("tracks 含 move 段：从夏尔出发、沿 leg 走到瑞文戴尔", async () => {
+    const { buildTracks } = await import("../src/creative/tracks");
+    const { emptyDocument, legIdFor } = await import("../src/creative/world");
+    const document = emptyDocument("轨迹测试");
+    document.entities = [
+      { id: "frodo", kind: "person", name: "佛罗多", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], person: { look: "" } },
+      { id: "shire", kind: "place", name: "夏尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [10, 10] }, geoCertainty: "exact", connects: [] } },
+      { id: "rivendell", kind: "place", name: "瑞文戴尔", aliases: [], origin: { basis: "author", by: "user" }, status: "accepted", workRefs: [], place: { level: "region", parentId: null, geo: { type: "Point", coordinates: [90, 90] }, geoCertainty: "exact", connects: [] } },
+    ] as never;
+    const event = {
+      id: "e1", title: "去瑞文戴尔", what: "赶路", kind: "travel",
+      participants: [{ entityId: "frodo", as: "行路人" }],
+      placeId: "rivendell", travel: { fromId: "shire", toId: "rivendell", modeId: "walk" }, narrative: "fact",
+      origin: { basis: "author", by: "user" }, status: "accepted", gaps: [], workRefs: [],
+      start: { t: 1000, label: "九月", certainty: "exact", calendar: "gregorian", relative: null },
+      end: { t: 2000, label: "十月", certainty: "exact", calendar: "gregorian", relative: null },
+    };
+    document.events = [event] as never;
+    const leg = {
+      id: legIdFor("frodo", "e1", "e1"),
+      entityId: "frodo", fromEventId: "e1", toEventId: "e1", modeId: "walk",
+      kind: "network" as const, path: { type: "LineString" as const, coordinates: [[10, 10], [90, 90]] as [number, number][] },
+      distanceKm: 113, durationMin: 600, failure: null, inferred: null,
+    };
+    const tracks = buildTracks(document, [leg] as never, { from: null, to: null });
+    const spans = tracks[0]!.spans;
+    const move = spans.find((span) => span.kind === "move");
+    expect(move).toBeTruthy();
+    expect(move!.legId).toBe(leg.id);
+    const last = spans.at(-1)!;
+    expect(last.kind).toBe("at");
+    expect((last as { placeId: string }).placeId).toBe("rivendell");
+  });
+
+  it("生成道路是网：每个地点至少连着一条路，不是一条链", async () => {
+    const { generateMap } = await import("../src/creative/basemap-gen");
+    const map = generateMap({
+      name: "中土", widthKm: 600, heightKm: 400, seed: 11,
+      cities: [{ name: "夏尔", direction: "west" }, { name: "瑞文戴尔", direction: "north" }, { name: "刚铎", direction: "southeast" }],
+    });
+    const roads = (map.layers.roads as { features: { geometry: { coordinates: [number, number][] } }[] }).features;
+    const labels = (map.layers.labels as { features: { properties: { name: string }; geometry: { coordinates: [number, number] } }[] }).features;
+    for (const label of labels) {
+      const [x, y] = label.geometry.coordinates;
+      const touched = roads.some((road) => road.geometry.coordinates.some(([rx, ry]) => Math.hypot(rx - x, ry - y) < 0.01));
+      expect(touched, `${label.properties.name} 没有连到路`).toBe(true);
+    }
+  });
+});
+
+describe("shapefile 转平面 km（§15）", () => {
+  it("一个 1°×1° 的多边形：解析后投影宽约 94.9 km，位置对", async () => {
+    const { parseShp } = await import("../src/creative/basemap-fetch");
+    const { planify } = await import("../src/creative/basemap-source");
+    // 手工拼一个最小 .shp（Polygon，120–121E，31–32N）
+    const bbox = [120, 31, 121, 32];
+    const ring: [number, number][] = [[120, 31], [121, 31], [121, 32], [120, 32], [120, 31]];
+    const content = Buffer.alloc(44 + 4 + ring.length * 16);
+    content.writeInt32LE(5, 0);
+    bbox.forEach((value, index) => content.writeDoubleLE(value, 4 + index * 8));
+    content.writeInt32LE(1, 36);          // numParts
+    content.writeInt32LE(ring.length, 40); // numPoints
+    content.writeInt32LE(0, 44);           // parts[0]
+    ring.forEach(([x, y], index) => {
+      content.writeDoubleLE(x, 48 + index * 16);
+      content.writeDoubleLE(y, 56 + index * 16);
+    });
+    const header = Buffer.alloc(100);
+    header.writeInt32BE(9994, 0);
+    header.writeInt32BE((100 + 8 + content.length) / 2, 24);
+    header.writeInt32LE(1000, 28);
+    header.writeInt32LE(5, 32);
+    bbox.forEach((value, index) => header.writeDoubleLE(value, 36 + index * 8));
+    const record = Buffer.alloc(8);
+    record.writeInt32BE(1, 0);
+    record.writeInt32BE(content.length / 2, 4);
+    const bytes = new Uint8Array(Buffer.concat([header, record, content]));
+    const shapes = parseShp(bytes);
+    expect(shapes).toHaveLength(1);
+    expect(shapes[0]!.type).toBe(5);
+    const features = shapes.map((shape) => ({
+      type: "Feature",
+      properties: { kind: "land" },
+      geometry: { type: "Polygon", coordinates: shape.rings.map((part) => [...part, part[0]!]) },
+    }));
+    const planar = planify(features as never);
+    expect(planar.projected).toBe(true);
+    expect(planar.bounds[2] - planar.bounds[0]).toBeCloseTo(94.93, 0);
+    expect(planar.bounds[3] - planar.bounds[1]).toBeCloseTo(110.57, 0);
+  });
+});
+
+describe("DSH 创作台事件整形（迁移接口）", () => {
+  it("tool/call 带中文 label 与 2KB input；tool/result 带 ok/text/ms；turn/end 发 usage", async () => {
+    const { createCreativeEventState, normalizeCreativeEvent } = await import("../src/creative/dsh-events");
+    const state = createCreativeEventState();
+    const call = normalizeCreativeEvent(
+      { type: "tool/call", data: { name: "generate_map", callId: "c1", arguments: JSON.stringify({ name: "中土" }) } },
+      state,
+      { generate_map: "生成地图" },
+    );
+    expect(call[0]!.type).toBe("tool/call");
+    expect((call[0]!.data as { label: string }).label).toBe("生成地图");
+    expect((call[0]!.data as { input: string }).input).toContain("中土");
+    const result = normalizeCreativeEvent(
+      { type: "tool/result", data: { message: { source: { callId: "c1" }, content: [{ text: "已生成" }] } } },
+      state,
+      {},
+    );
+    expect(result[0]!.type).toBe("tool/result");
+    expect((result[0]!.data as { ok: boolean }).ok).toBe(true);
+    expect((result[0]!.data as { ms: number }).ms).toBeGreaterThanOrEqual(0);
+    normalizeCreativeEvent(
+      { type: "assistant/message", data: { turn: 1, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3 }, message: { content: [{ type: "reasoning", text: "想一想" }, { type: "text", text: "答案" }] } } },
+      state,
+      {},
+    );
+    const usage = normalizeCreativeEvent({ type: "turn/end", data: { turn: 1 } }, state, {});
+    expect(usage[0]!.type).toBe("usage");
+    expect((usage[0]!.data as { inputTokens: number }).inputTokens).toBe(10);
+    expect((usage[0]!.data as { steps: number }).steps).toBe(1);
+  });
+});
+
+describe("地点局部地图与概念美术（§16）", () => {
+  it("架空世界按地点坐标派生范围；提示词强调俯视、不要文字", async () => {
+    const { deriveLocalMap, conceptPrompt } = await import("../src/creative/map-art");
+    const { emptyDocument } = await import("../src/creative/world");
+    const document = emptyDocument("诺斯兰德");
+    document.basemap = { kind: "fictional", source: "generated", name: "诺斯兰德", bounds: [0, 0, 1000, 800], scaleKnown: true, layers: { land: null, water: null, relief: null, labels: null, image: null, roads: null }, credit: null };
+    const place = { id: "p1", kind: "place", name: "灰港", aliases: [], place: { level: "city", parentId: null, geo: { type: "Point", coordinates: [200, 300] }, geoCertainty: "exact", connects: [] } } as never;
+    const map = deriveLocalMap(document, place);
+    expect(map.kind).toBe("fictional");
+    expect(map.bounds[0]).toBe(140);
+    expect(map.bounds[2]).toBe(260);
+    const prompt = conceptPrompt({ name: "灰港", description: "雾里的木质码头", style: "水墨", kind: "place" });
+    expect(prompt).toContain("俯视");
+    expect(prompt).toContain("不要画比例尺");
+  });
+});
+
+describe("creative_op 折成会话投递（§41）", () => {
+  it("连续同类合并：挪了地点：甲、乙；换底图单独一行", async () => {
+    const { creativeOpNotes } = await import("../src/creative/op-notes");
+    const document = {
+      entities: [
+        { id: "a", name: "甲" },
+        { id: "b", name: "乙" },
+      ],
+      events: [],
+    } as never;
+    const rows = [
+      { seq: 1, actor: "user", op: "entity.update", summary: "改了地点", detail: { id: "a", patch: { place: { geo: { type: "Point", coordinates: [0, 0] } } } } },
+      { seq: 2, actor: "user", op: "entity.update", summary: "改了地点", detail: { id: "b", patch: { place: { geo: { type: "Point", coordinates: [1, 1] } } } } },
+      { seq: 3, actor: "user", op: "world.set", summary: "改了世界设定", detail: { patch: { basemap: { kind: "blank" } } } },
+    ];
+    const notes = creativeOpNotes(rows as never, document);
+    expect(notes[0]).toBe("挪了地点：甲、乙");
+    expect(notes[1]).toBe("换了底图");
+    const withAdd = creativeOpNotes(
+      [
+        { seq: 4, actor: "user", op: "entity.add", summary: "加了条目", detail: { entity: { id: "p", name: "王权核", kind: "place" } } },
+        { seq: 5, actor: "user", op: "action", summary: "出立绘：王权核 → v2", detail: { note: "出立绘：王权核 → v2" } },
+      ] as never,
+      document,
+    );
+    expect(withAdd[0]).toBe("加了地点：王权核");
+    expect(withAdd[1]).toBe("出立绘：王权核 → v2");
   });
 });

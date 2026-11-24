@@ -50,7 +50,7 @@ export type Calendar = { id: string; name: string; kind: 'gregorian' | 'chinese_
 export type NetworkStatus = {
   state: 'none' | 'importing' | 'ready' | 'failed';
   sources: {
-    kind: 'osm' | 'azgaar' | 'manual';
+    kind: 'osm' | 'azgaar' | 'manual' | 'found' | 'generated';
     bbox?: [number, number, number, number];
     edges: number;
     importedAt: CreativeIso;
@@ -60,9 +60,59 @@ export type NetworkStatus = {
 
 /** 底图：真实（复用探索台 map-config）/ 生成（Azgaar）/ 空白。 */
 export type CreativeBasemap =
-  | { kind: 'real'; bbox: [number, number, number, number] }
+  | { kind: 'real'; bbox: [number, number, number, number]; /** 真实地图上叠的概念美术（整图铺满 bbox）。 */ image?: string | null }
   | { kind: 'generated'; source: 'azgaar'; scaleKmPerUnit: number | null; assetId: string }
-  | { kind: 'blank'; scaleKmPerUnit: number | null };
+  | { kind: 'blank'; scaleKmPerUnit: number | null }
+  /** §15：架空世界的平面底图（x 向东、y 向北，单位 km；前端当假经纬度画）。 */
+  | {
+      kind: 'fictional';
+      source: 'found' | 'generated';
+      name: string;
+      bounds: [number, number, number, number];
+      scaleKnown: boolean;
+      layers: {
+        land: string | null;
+        water: string | null;
+        relief: string | null;
+        labels: string | null;
+        image: string | null;
+        /** §15：道路（GeoJSON LineString），接受到底图时写进路网。 */
+        roads?: string | null;
+      };
+      credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
+    };
+
+/** 一张概念美术：描述、风格、图片资产。 */
+export type ConceptArt = {
+  id: string;
+  /** 'world' 或地点 id。 */
+  target: string;
+  description: string;
+  style: string | null;
+  image: string;
+  createdAt: string;
+  cost: { value: number | null; known: boolean } | null;
+};
+
+/** 地点自己的局部地图：范围 + 图层 + 概念美术；坐标仍回到世界底图的同一坐标系。 */
+export type LocalMap = {
+  name: string;
+  kind: 'real' | 'fictional';
+  /** real = bbox（经纬度）；fictional = 平面 km [minX,minY,maxX,maxY]。 */
+  bounds: [number, number, number, number];
+  scaleKnown: boolean;
+  source: 'derived' | 'found' | 'generated';
+  layers: {
+    land: string | null;
+    water: string | null;
+    relief: string | null;
+    labels: string | null;
+    roads: string | null;
+    image: string | null;
+  };
+  credit: { title: string; url: string | null; license: string | null; note: string | null } | null;
+  arts: ConceptArt[];
+};
 
 export type World = {
   id: string;
@@ -76,6 +126,8 @@ export type World = {
   timeSpan: { from: StoryTime; to: StoryTime } | null;
   calendars: Calendar[];
   network: NetworkStatus;
+  /** 世界地图的概念美术版本（选用的那张在 basemap.image / fictional.layers.image）。 */
+  conceptArts?: ConceptArt[];
 };
 
 // ── 实体 ──────────────────────────────────────────
@@ -108,6 +160,8 @@ export type Entity = {
     geoCertainty: 'exact' | 'area' | 'unlocated';
     connects: { to: string; passable: boolean; note?: string }[];
     osm?: { type: 'node' | 'way' | 'relation'; id: number; version?: number } | null;
+    /** 地点自己的局部地图；没有就按父图/坐标派生一个范围给前端。 */
+    localMap?: LocalMap | null;
   };
   /** 出生、死亡也是事件：这里存事件 id。 */
   person?: { born?: string | null; died?: string | null;
@@ -312,7 +366,8 @@ export type Proposal = {
     | 'itinerary'
     | 'text_edit'
     | 'whitebox'
-    | 'shots';
+    | 'shots'
+    | 'basemap';
   title: string;
   summary: string;
   /**
@@ -398,7 +453,9 @@ export type CreativeOp =
     }
   /** 删约束是明确的设定决定。 */
   | { op: 'constraint.drop'; eventId: string; field: string; reason: string }
-  | { op: 'world.set'; patch: Partial<Pick<World, 'title' | 'basemap' | 'artStyle'>> }
+  | { op: 'world.set'; patch: Partial<Pick<World, 'title' | 'basemap' | 'artStyle' | 'conceptArts'>> }
+  /** 地点局部地图（范围/图层/概念美术）；null = 回到派生范围。 */
+  | { op: 'place.map.set'; placeId: string; map: LocalMap | null }
   // ── MVP-3：白模与镜头（契约 §13.4）──
   | { op: 'place.room.set'; placeId: string; room: NonNullable<NonNullable<Entity['place']>['room']> }
   | { op: 'whitebox.prim.add'; placeId: string; prim: Omit<WhiteboxPrim, 'id'> & { id?: string } }
@@ -650,7 +707,8 @@ export type ProposalPreview = {
   /** 白模摆放里没满足的要求（人话）。 */
   unmet?: string[];
   /** 这一版替代了旧版时：和旧版比变了什么（条目级）。 */
-  vsPrevious?: ItemChange[] | null;
+  vsPrevious?: ItemChange[] | null;  /** §15：底图提议时，接受后的底图（只读预览）。 */
+  basemap?: CreativeBasemap | null;
 };
 
 /** 看板上的一处东西。 */
@@ -874,3 +932,10 @@ export type RefEvent = {
 };
 
 export type CreativeEvent = { seq: number; at: CreativeIso; dossierId: string; type: string; data: unknown };
+
+/** 41 第一批：作者发这句话时正在看什么（随 runs / messages 一起送，后端写成一行「作者正在看：…」）。 */
+export type CreativeViewing = {
+  face: 'world' | 'novel' | 'video';
+  ref?: { kind: 'place' | 'person' | 'event' | 'rule' | 'scene' | 'shot' | 'asset'; id: string; label: string; version?: number };
+  mapView?: [number, number, number, number];
+};

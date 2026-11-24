@@ -21,7 +21,7 @@ import { runCheck } from './check';
 import { appendEvents, cursorOf } from './events';
 import { buildLegs, routingSignatureOf } from './routing';
 import { buildTracks, type TrackRange } from './tracks';
-import { edgeCount, fetchOsmEdges, importAzgaar, insertEdges, syncEditEdges, type OverpassTransport } from './network';
+import { edgeCount, fetchOsmEdges, importAzgaar, importBasemapRoads, insertEdges, syncEditEdges, type OverpassTransport } from './network';
 import { applyOps, currentWhitebox, emptyDocument, worldOf, type CreativeDocument } from './world';
 import { diffDocuments } from './items';
 import { selectedPortraits } from './asset-query';
@@ -105,7 +105,7 @@ export async function loadWorld(
     ).rows[0]?.title ?? '世界观';
     const document = emptyDocument(title);
     await client.query(
-      'insert into creative_world(account_id,dossier_id,revision,document) values($1,$2,1,$3::jsonb)',
+      'insert into creative_world(account_id,dossier_id,revision,document) values($1,$2,1,$3::jsonb) on conflict (account_id,dossier_id) do nothing',
       [account, dossier, JSON.stringify(document)],
     );
     return { revision: 1, document, latestVersion: 0 };
@@ -258,6 +258,8 @@ export type ApplyRequest = {
   baseRevision?: number;
   ops: import('@reinlab/contracts').CreativeOp[];
   actor: 'user' | 'agent';
+  /** 按钮流程的一行结果（写进 creative_op.summary，会话投递用）。 */
+  note?: string;
 };
 
 /** 一个批次：原子、revision +1、自动检查、推事件。 */
@@ -280,6 +282,10 @@ export async function applyBatch(
   const outcome = applyOps(state.document, request.ops, { actor: request.actor });
   const revision = state.revision + 1;
   const now = new Date().toISOString();
+  // 架空底图自带的道路层：接受到底图时写进路网（平面 km）
+  await importBasemapRoads(client, { account, dossier, revision }, outcome.next).catch((error: unknown) => {
+    console.error(JSON.stringify({ code: 'BASEMAP_ROADS_FAILED', message: String((error as Error)?.message ?? error).slice(0, 160) }));
+  });
 
   await client.query(
     'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',
@@ -291,7 +297,15 @@ export async function applyBatch(
     await client.query(
       `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-      [account, dossier, revision, applied.actor, applied.op, applied.summary, JSON.stringify(applied)],
+      [
+        account,
+        dossier,
+        revision,
+        applied.actor,
+        applied.op,
+        request.note ?? applied.summary,
+        JSON.stringify({ ...applied, ...(request.note ? { note: request.note } : {}) }),
+      ],
     );
 
   const legs = await buildLegs(client, { account, dossier, document: outcome.next });

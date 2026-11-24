@@ -1,0 +1,7 @@
+# Agy → DSH 默认模型覆盖（用户 2026-11-24 定）：
+# 直走 OpenCode-Plan-Go（opencodego）的 deepseek-v4.1-flash 高档推理。
+- id: agent-default-model
+  config:
+    provider: opencodego
+    model: "deepseek-v4.1-flash"
+    reasoningEffort: "high"

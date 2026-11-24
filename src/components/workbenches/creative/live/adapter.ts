@@ -1,6 +1,7 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing } from '../../../../../packages/contracts/src/creative';
+import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { MapConfig } from '../../explore/live/adapter';
 
 /** edits/geojson 返回的要素集合（geometry 可能为 null：目标对不上，待确认）。 */
@@ -44,9 +45,13 @@ export interface CreativeAdapter {
   importPreview(workId: string, text: string): Promise<{ chapters: { index: number; title: string; chars: number; paragraphs: number; preview: string }[] }>;
   importJob(id: string, action?: 'pause' | 'resume'): Promise<ImportJob>;
   exportWork(id: string, format: 'md' | 'docx'): Promise<void>;
-  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string): Promise<{ id: string }>;
+  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string, model?: string, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[]): Promise<{ id: string }>;
+  /** DSH 运行层的可选型号（分组）；每个助手角色按账号记住自己的型号。 */
+  models?(): Promise<{ default: string; groups: { provider: string; label: string; models: { id: string; label: string; reasoning: boolean; tier: string }[] }[] }>;
+  modelPrefs?(): Promise<{ prefs: Partial<Record<'advisor' | 'writer' | 'director', string>> }>;
+  setModelPref?(role: 'advisor' | 'writer' | 'director', model: string): Promise<unknown>;
   /** 29：在已有会话里续一句（202）。 */
-  sayAssistant(runId: string, query: string, about?: { proposalId: string }): Promise<{ id: string; state: string }>;
+  sayAssistant(runId: string, query: string, about?: { proposalId: string }, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[]): Promise<{ id: string; state: string }>;
   /** 1D：提议采纳后看板的样子（只算不落库）。 */
   preview(proposalId: string, workId?: string | null): Promise<ProposalPreview>;
   /** 29：让模型判自然语言规则；结果并进 check（kind rule_model，黄色疑似）。 */
@@ -82,6 +87,16 @@ export interface CreativeAdapter {
   check(): Promise<CheckRun>;
   importNetwork(req: NetworkImport): Promise<{ jobId: string }>;
   uploadAsset(name: string, content: string): Promise<{ assetId: string }>;
+  /** §15：架空底图图层（GeoJSON）。 */
+  assetGeo(assetId: string): Promise<unknown>;
+  /** §15：架空底图画成手绘风（约一分钟，花钱）。 */
+  paintBasemap(note?: string): Promise<{ revision: number; fileId: string; url: string; cost: { value: number | null; known: boolean } | null }>;
+  /** §16：地点局部地图（没设过就是派生范围）。 */
+  placeMap(placeId: string): Promise<{ map: LocalMap }>;
+  /** §16：按描述出一张地图概念美术（30–60 秒，¥0.3/张）。target = 'world' 或地点 id。 */
+  conceptArt(target: string, description: string, style?: string): Promise<{ revision: number; art: ConceptArt; url: string; map?: LocalMap; cost: { value: number | null; known: boolean } | null }>;
+  /** §16：选用一张概念美术当底图。 */
+  selectArt(target: string, artId: string): Promise<{ revision: number }>;
   saveVersion(summary: string): Promise<WorldVersion>;
   /** 1C：版本差异、草稿差异、影响清单、扫正文、作品实际设定。 */
   version(n: number): Promise<WorldVersion>;
@@ -90,6 +105,16 @@ export interface CreativeAdapter {
   impactScan(from: number, to: number): Promise<ImpactReport['maybeScan']>;
   effective(workId: string): Promise<WorldSnapshot>;
   mapConfig(): Promise<MapConfig>;
+  /** 41 第二批：素材树（GET /v1/creative/worlds/:id/asset-tree）。 */
+  assetTree(status?: 'active' | 'deleted'): Promise<AssetTree>;
+  /** 41 第二批：素材详情（GET /v1/creative/assets/:id）。 */
+  assetDetail(assetId: string): Promise<AssetDetail>;
+  /** 41：切当前版本（不产生新版本）、软删除（被引用时 409 ASSET_IN_USE，force 强删）、恢复。 */
+  setAssetCurrent(assetId: string, versionId: string): Promise<unknown>;
+  deleteAsset(assetId: string, force?: boolean): Promise<unknown>;
+  restoreAsset(assetId: string): Promise<unknown>;
+  /** 41 第二批：命令清单（GET /v1/kernel/commands?bench=creative&role=advisor）。 */
+  commands(role?: 'advisor' | 'writer' | 'director'): Promise<{ commands: KernelCommand[] }>;
   /** 从 after 起订阅；seq 跳号或断线由页面重取快照兜底。 */
   subscribe(after: number, on: (e: CreativeStreamEvent) => void, onGap: () => void): () => void;
 }

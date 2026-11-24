@@ -3,6 +3,8 @@ import type pg from "pg";
 import { createHash, randomUUID } from "node:crypto";
 import { canonical } from "../api/context";
 import { ApiFailure } from "../api/errors";
+import { creativeToolManifest } from "../creative/assistant-session";
+import { runCreativeTool } from "../creative/tool-bridge";
 import { paperHandle } from "../mcp/papers";
 import { announceDossierChanged, nameFromPaper, publishAccountEvent } from "../dossier/service";
 import { applyOps, loadPlan, readPlan, stopCenter, weatherView, type OpsOutcome } from "../explore/service";
@@ -251,6 +253,8 @@ export type KernelToolCall = {
 export type KernelToolDependencies = {
   auth: KernelAuth;
   db: Database;
+  /** 创作台三助手的工具桥（creative.* 由控制面既有 runTool 执行）。 */
+  creativeTools?: import("../creative/tool-bridge").CreativeBridgeDeps;
   now: () => number;
   /**
    * 把用户排队的插话送进这一轮：返回要并进工具结果的字段（没有就是 null）。
@@ -329,6 +333,12 @@ export function registerKernelTools(
     return c.json({ messages });
   });
 
+  app.get("/kernel/creative/tools", (c) => {
+    const claims = authenticate(c.req.raw);
+    const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
+    return c.json({ role, tools: creativeToolManifest(role) });
+  });
+
   app.post("/kernel/tool", async (c) => {
     const claims = authenticate(c.req.raw);
     const body = (await c.req.json().catch(() => ({}))) as {
@@ -337,11 +347,27 @@ export function registerKernelTools(
       args?: unknown;
       approvalId?: unknown;
     };
-    if (
-      typeof body.server !== "string" ||
-      typeof body.tool !== "string" ||
-      !KERNEL_TOOLS[body.server]?.includes(body.tool)
-    )
+    if (typeof body.server !== "string" || typeof body.tool !== "string")
+      throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在精读范围。");
+    if (body.server === "creative") {
+      if (!dependencies.creativeTools)
+        throw new ApiFailure("CREATIVE_TOOL_UNAVAILABLE", 503, "创作台工具桥未就绪。");
+      const claims = authenticate(c.req.raw);
+      const roleRow = await dependencies.db.withAccount(claims.account, async (client) =>
+        (await client.query<{ role: string }>("select input->>'role' role from run where account_id=$1 and id=$2", [claims.account, claims.run])).rows[0],
+      );
+      const role = roleRow?.role === "writer" ? "writer" : roleRow?.role === "director" ? "director" : "advisor";
+      const allowed = new Set(creativeToolManifest(role).map((tool) => tool.name));
+      if (!allowed.has(body.tool)) throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在这个角色的范围。");
+      const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
+      const result = await runCreativeTool(dependencies.creativeTools, claims, {
+        id: `call_${randomUUID()}`,
+        name: body.tool,
+        input: args,
+      });
+      return c.json({ result });
+    }
+    if (!KERNEL_TOOLS[body.server]?.includes(body.tool))
       throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在精读范围。");
     const args =
       body.args && typeof body.args === "object" && !Array.isArray(body.args)
