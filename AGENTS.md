@@ -2,6 +2,13 @@
 
 用户的目标只有一个：**尽快在本机跑通真实全链路**。额度有限，凡是不直接推进这个目标的事都不做。
 
+## 上下文（给 Agy，2026-11-23）
+
+- 你接替 Claude Code 做主控。它的历史对话已导出到 `design/handoff/claude-history/index.md`：动手前先读索引，需要细节再读对应会话文件（7.7 MB，不进版本库）。
+- 交接用 MCP 工具 `codex_task`（Codex）/ `dsh_task`（DSH），桥在 `tooling/handoff/mcp-bridge.mjs`，不要手动切换 harness。
+- 默认模型与推理档（用户 2026-11-24 定）：Codex 尽量用 `gpt-6.2-astra` 中档推理（`medium`）；DSH 用 OpenCode Go Plan 的 `deepseek-v4.1-flash` 高档推理（`high`）。
+- 开发范式见 `design/WORKFLOW.md`（v3）：你定功能与验收标准，Codex 做设计，DSH 做实现，你验收。
+
 ## 禁止
 
 - 不写审计类测试文件（`*security-review*.test.ts`、`*independent*.test.ts` 之类），不新增 fixture 来「证明」某件事。

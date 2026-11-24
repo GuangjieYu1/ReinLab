@@ -34,7 +34,8 @@
 - **核心：功能！功能！功能！** 不要搞一堆边缘 case。
 - **Codex = 设计**：和用户 grill 后产出 PRD，不写代码。
 - **DSH（DeepSeek V4.1）= 后端代码**：实现、审核、测试；不改 Claude 负责的前端样式和交互，需要的前端文件按 Claude 给的清单原样同步；工作流 spec → TDD → 实现；每个功能一个分支，每批一个提交；有问题直接问用户。
-- **Claude（CC）= 前端代码 + 规划 + 验收**：定下一个功能和验收标准；按已定的前端效果做真实走查验收，判断问题属于设计还是实现。
+- **Claude（CC）= 前端代码 + 前端设计**（11 月内）：按 Agy 要求的实现效果写前端，回答 Agy 关于现有前端的问题。
+- **Agy（Antigravity / Gemini）= 主控 + 规划 + 验收**：定下一个功能和验收标准，把前端意图转成实现要求，组织 Codex/DSH 交接，按「意思到了」在真实页面上验收。用户 2026-11-23 定。
 
 ## 设计 skill / 提示词
 
@@ -42,8 +43,10 @@
 
 ## 验收
 
-验收由 Claude 亲自在真实页面上做，按「核心功能有没有达成」判断，不在模型上跑固定脚本。DSH 只管把开发做完，交付时说明改了什么、怎么启动即可；不写、不改验收脚本。
+验收由 Agy 在真实页面上做，按「核心功能有没有达成」判断，不在模型上跑固定脚本。DSH 只管把开发做完，交付时说明改了什么、怎么启动即可；不写、不改验收脚本。
 
 ## 交接
 
 先读主仓库 `design/WORKFLOW.md`（纲领）和 `design/DEV_HANDOFF.md`（/Users/guangjieyu/Documents/DeepSeekPlugin/ReinLab/design/DEV_HANDOFF.md）：分工、怎么跑、待办清单。
+
+Agy 的交接不是手动切换：`tooling/handoff/mcp-bridge.mjs` 以 MCP 服务挂在 `~/.gemini/config/mcp_config.json`，提供 `codex_task`（codex exec）和 `dsh_task`（dsh headless）两个工具。
