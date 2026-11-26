@@ -3,13 +3,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, readFile, stat, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { createApp } from "../src/api/app";
 import { applyMigrations } from "../src/db/migrate";
-import type { Decompose, Job, VaultAsset } from "@reinlab/contracts";
+import { LoginRequiredError } from "../src/creative/download";
+import type { Decompose, Job, VaultAsset, VaultSource } from "@reinlab/contracts";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -32,6 +33,29 @@ let mirror = "";
 let meshCache = "";
 let jpeg = Buffer.alloc(0);
 let noisyJpeg = Buffer.alloc(0);
+let downloadDir = "";
+let downloadMode: "ok" | "login" = "ok";
+
+const fakeDownload: typeof import("../src/creative/download").downloadVideo = async (_deps, input) => {
+  if (downloadMode === "login") throw new LoginRequiredError("bilibili");
+  const name = "演示片段__bilibili-BV1test.mp4";
+  const target = join(downloadDir, name);
+  await writeFile(target, Buffer.from("0123456789abcdef"));
+  await writeFile(
+    join(downloadDir, "演示片段__bilibili-BV1test.json"),
+    JSON.stringify({
+      url: input.url,
+      site: "bilibili",
+      videoId: "BV1test",
+      title: "演示片段",
+      fetchedAt: "2026-11-01T00:00:00.000Z",
+      durationSec: 16,
+      from: input.from ?? null,
+      to: input.to ?? null,
+    }),
+  );
+  return { name, path: target, title: "演示片段", site: "bilibili", videoId: "BV1test", durationSec: 16 };
+};
 
 const headers = (cookie = cookieA, key?: string) => ({
   Cookie: cookie,
@@ -258,6 +282,7 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "reinlab-vault-"));
   mirror = await mkdtemp(join(tmpdir(), "reinlab-vault-mirror-"));
   meshCache = await mkdtemp(join(tmpdir(), "reinlab-mesh-"));
+  downloadDir = await mkdtemp(join(tmpdir(), "reinlab-vault-sources-"));
   jpeg = await makeJpeg();
   noisyJpeg = await makeJpeg(480, 480, true);
   const base = {
@@ -273,6 +298,8 @@ beforeAll(async () => {
         lookup: async () => [{ address: "185.199.108.133", family: 4 }],
       },
       polyhaven: { transport: phTransport, lookup: (host: string) => lookupHolder.current(host), cacheTtlMs: 0 },
+      download: { folder: downloadDir },
+      downloadFn: fakeDownload,
     },
   };
   app = await createApp({
@@ -306,6 +333,7 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true });
   await rm(mirror, { recursive: true, force: true });
   await rm(meshCache, { recursive: true, force: true });
+  await rm(downloadDir, { recursive: true, force: true });
 });
 
 describe("公共资产库 CRUD 与跨账号隔离", () => {
@@ -611,6 +639,159 @@ describe("Mesh2Motion 目录、缓存与编排", () => {
     });
     expect(posecode.status).toBe(422);
     expect((await posecode.json()).code).toBe("COMPILE_INVALID");
+  });
+});
+
+describe("素材浏览器下载视频接入公共库", () => {
+  const videoUrlOf = (name: string) => `/v1/creative/vault/sources/${encodeURIComponent(name)}/video`;
+
+  it("列出下载目录里的 mp4 与同名 json，忽略子目录和残留", async () => {
+    const older = "清单-甲.mp4";
+    const newer = "清单-乙.mp4";
+    await writeFile(join(downloadDir, older), Buffer.from("old"));
+    await writeFile(
+      join(downloadDir, "清单-甲.json"),
+      JSON.stringify({
+        url: "https://www.bilibili.com/video/BV1jia",
+        site: "bilibili",
+        videoId: "BV1jia",
+        title: "清单甲",
+        fetchedAt: "2026-01-01T00:00:00.000Z",
+        durationSec: 12,
+        from: "1",
+        to: "5",
+      }),
+    );
+    await writeFile(join(downloadDir, newer), Buffer.from("new"));
+    await writeFile(
+      join(downloadDir, "清单-乙.json"),
+      JSON.stringify({
+        url: "https://www.bilibili.com/video/BV1yi",
+        site: "bilibili",
+        videoId: "BV1yi",
+        title: "清单乙",
+        fetchedAt: "2026-01-02T00:00:00.000Z",
+        durationSec: 30,
+        from: null,
+        to: null,
+      }),
+    );
+    await mkdir(join(downloadDir, "子目录"));
+    await writeFile(join(downloadDir, "子目录", "嵌套.mp4"), Buffer.from("nested"));
+    await writeFile(join(downloadDir, "孤儿.json"), "{}");
+    const oldTime = new Date("2025-01-01T00:00:00.000Z");
+    const newTime = new Date("2025-01-02T00:00:00.000Z");
+    await utimes(join(downloadDir, older), oldTime, oldTime);
+    await utimes(join(downloadDir, newer), newTime, newTime);
+
+    const res = await api("/v1/creative/vault/sources");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { sources: VaultSource[] };
+    const names = body.sources.map((source) => source.name);
+    expect(names).toContain(older);
+    expect(names).toContain(newer);
+    expect(names).not.toContain("嵌套.mp4");
+    expect(names.indexOf(newer)).toBeLessThan(names.indexOf(older));
+    expect(body.sources.find((source) => source.name === older)).toMatchObject({
+      title: "清单甲",
+      site: "bilibili",
+      videoId: "BV1jia",
+      url: "https://www.bilibili.com/video/BV1jia",
+      videoUrl: videoUrlOf(older),
+      durationSec: 12,
+      from: "1",
+      to: "5",
+      fetchedAt: "2026-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("拉取成功返回 VaultSource 与同源 videoUrl", async () => {
+    downloadMode = "ok";
+    const res = await post("/v1/creative/vault/sources/fetch", {
+      url: "https://www.bilibili.com/video/BV1test/",
+      from: "0",
+      to: "8",
+      note: "测试片段",
+    });
+    expect(res.status).toBe(200);
+    const source = (await res.json()) as VaultSource;
+    expect(source).toMatchObject({
+      name: "演示片段__bilibili-BV1test.mp4",
+      title: "演示片段",
+      site: "bilibili",
+      videoId: "BV1test",
+      url: "https://www.bilibili.com/video/BV1test/",
+      durationSec: 16,
+      from: "0",
+      to: "8",
+      fetchedAt: "2026-11-01T00:00:00.000Z",
+    });
+    expect(source.videoUrl).toBe(videoUrlOf(source.name));
+    expect((await stat(join(downloadDir, source.name))).isFile()).toBe(true);
+  });
+
+  it("未登录返回 401 LOGIN_REQUIRED 并给出登录地址", async () => {
+    downloadMode = "login";
+    try {
+      const res = await post("/v1/creative/vault/sources/fetch", {
+        url: "https://www.bilibili.com/video/BV1login/",
+      });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({
+        code: "LOGIN_REQUIRED",
+        message: "需要先在素材浏览器里登录该网站后再拉取。",
+        details: { site: "bilibili", loginUrl: "https://www.bilibili.com" },
+      });
+    } finally {
+      downloadMode = "ok";
+    }
+  });
+
+  it("拉取只收 http/https 且有长度上限", async () => {
+    expect((await post("/v1/creative/vault/sources/fetch", { url: "file:///etc/passwd" })).status).toBe(400);
+    expect(
+      (await post("/v1/creative/vault/sources/fetch", { url: `https://example.com/${"a".repeat(3000)}` })).status,
+    ).toBe(400);
+  });
+
+  it("Range 返回 206 精确切片，无 Range 返回完整文件", async () => {
+    const name = "区间测试.mp4";
+    const bytes = Buffer.from("0123456789abcdef");
+    await writeFile(join(downloadDir, name), bytes);
+    await writeFile(
+      join(downloadDir, "区间测试.json"),
+      JSON.stringify({ url: "https://www.bilibili.com/video/BV1range", site: "bilibili", title: "区间测试" }),
+    );
+
+    const ranged = await api(videoUrlOf(name), { headers: { Range: "bytes=4-7" } });
+    expect(ranged.status).toBe(206);
+    expect(Buffer.from(await ranged.arrayBuffer()).toString()).toBe("4567");
+    expect(ranged.headers.get("content-range")).toBe("bytes 4-7/16");
+    expect(ranged.headers.get("accept-ranges")).toBe("bytes");
+    expect(ranged.headers.get("content-length")).toBe("4");
+    expect(ranged.headers.get("content-type")).toBe("video/mp4");
+    expect(ranged.headers.get("cache-control")).toBe("private, max-age=3600");
+
+    const full = await api(videoUrlOf(name));
+    expect(full.status).toBe(200);
+    expect(Buffer.from(await full.arrayBuffer())).toEqual(bytes);
+    expect(full.headers.get("content-length")).toBe("16");
+    expect(full.headers.get("accept-ranges")).toBe("bytes");
+
+    expect((await api(videoUrlOf(name), { headers: { Range: "bytes=99-100" } })).status).toBe(416);
+  });
+
+  it("拒绝路径穿越、符号链接逃逸与不存在的文件", async () => {
+    expect((await api("/v1/creative/vault/sources/..%2F..%2Fetc%2Fpasswd.mp4/video")).status).toBe(404);
+    expect((await api("/v1/creative/vault/sources/%2e%2e%2fsecret.mp4/video")).status).toBe(404);
+    const link = "逃逸.mp4";
+    await symlink("/etc/hosts", join(downloadDir, link));
+    try {
+      expect((await api(videoUrlOf(link))).status).toBe(404);
+    } finally {
+      await rm(join(downloadDir, link), { force: true });
+    }
+    expect((await api(videoUrlOf("不存在.mp4"))).status).toBe(404);
   });
 });
 

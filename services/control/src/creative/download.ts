@@ -121,6 +121,8 @@ export async function downloadVideo(
     from?: string;
     to?: string;
     note?: string;
+    /** 公共资产库只取可播放的视频文件，不走旧的后台视觉拆解（避免重复花钱）。 */
+    skipBreakdown?: boolean;
     onProgress?: (info: { step: string; done?: number; total?: number; detail?: string }) => void;
     /** 后台拆解的回调与发起会话（契约 §14.10）。 */
     background?: {
@@ -198,7 +200,14 @@ export async function downloadVideo(
     let cookieArgs: string[] = [];
     if (deps.browserProfile) {
       const { exportCookiesFile } = await import('./browser');
-      const exported = await exportCookiesFile({ profileDir: deps.browserProfile }, input.url);
+      let exported: { file: string; count: number };
+      try {
+        exported = await exportCookiesFile({ profileDir: deps.browserProfile }, input.url);
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error);
+        if (input.skipBreakdown && message.includes('还没有这个站点的登录')) throw new LoginRequiredError(site);
+        throw error;
+      }
       cookieFile = exported.file;
       cookieArgs = ['--cookies', exported.file];
     } else if (deps.cookiesFile) cookieArgs = ['--cookies', deps.cookiesFile];
@@ -220,6 +229,7 @@ export async function downloadVideo(
     const range = { ...rangeFromNote(input.note), ...(input.from !== undefined ? { from: input.from } : {}), ...(input.to !== undefined ? { to: input.to } : {}) };
     const section = range.from !== undefined ? `*${range.from}-${range.to ?? ''}` : null;
     const args = ['--no-warnings', '-f', 'bv*[height<=720]+ba/b[height<=720]/b', '-o', join(dir, 'v.%(ext)s'), ...cookieArgs];
+    if (input.skipBreakdown) args.push('--merge-output-format', 'mp4');
     if (section) args.push('--download-sections', section, '--force-keyframes-at-cuts');
     args.push(input.url);
     input.onProgress?.({ step: '下载中' });
@@ -272,6 +282,13 @@ export async function downloadVideo(
         2,
       ),
     );
+    // 公共资产库只把可播放文件交给浏览器，不再触发 03 视频的后台视觉拆解。
+    if (input.skipBreakdown) {
+      return {
+        name, path: target, title, site, videoId, durationSec: clippedDuration ?? durationSec, description,
+        markdown: null, usage: null,
+      };
+    }
     // 下载完只切镜头 + 关键帧（约 10–20 秒）；逐镜视觉拆解进后台队列（契约 §14.10）
     const basePath = target.replace(/\.mp4$/i, '');
     const { prepareRef } = await import('./ref-jobs');

@@ -256,6 +256,7 @@ export async function createApp(options: {
   });
   registerVaultApi(app, database, {
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+    ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
     ...(options.creativeVault ?? {}),
   });
   registerCreativeApi(app, database, {

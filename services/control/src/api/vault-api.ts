@@ -3,16 +3,20 @@
  * 所有读写都走 withAccount；写请求复用 context.ts:mutate 的账号、幂等收据和同源校验。
  */
 
+import { createReadStream } from 'node:fs';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { z } from 'zod';
 import type { Hono } from 'hono';
 import type pg from 'pg';
-import type { JsonValue, VaultAsset, VaultType } from '@reinlab/contracts';
+import type { JsonValue, VaultAsset, VaultSource, VaultType } from '@reinlab/contracts';
 import { ApiFailure } from './errors';
 import { mutate, type ApiEnv } from './context';
 import type { Database } from '../db/database';
 import type { VisionConfig } from '../creative/breakdown-vlm';
+import { downloadVideo, folderOf, LoginRequiredError } from '../creative/download';
+import type { DownloadDeps, DownloadResult } from '../creative/download';
 import {
   createVaultAsset,
   createVaultRef,
@@ -61,7 +65,127 @@ const CompileBody = z
   })
   .strict();
 
+const FetchSourceBody = z
+  .object({
+    url: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2048)
+      .refine((v) => {
+        try {
+          const u = new URL(v);
+          return u.protocol === 'http:' || u.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      }, '视频链接只支持 http/https。'),
+    from: z.string().trim().max(32).optional(),
+    to: z.string().trim().max(32).optional(),
+    note: z.string().trim().max(200).optional(),
+  })
+  .strict();
+
 const VAULT_TYPES: VaultType[] = ['model3d', 'motion', 'performance', 'camera', 'character', 'scene'];
+
+const LOGIN_URL_BY_SITE: Record<string, string> = {
+  bilibili: 'https://www.bilibili.com',
+  youtube: 'https://www.youtube.com',
+  douyin: 'https://www.douyin.com',
+  xiaohongshu: 'https://www.xiaohongshu.com',
+  kuaishou: 'https://www.kuaishou.com',
+};
+
+const sourceVideoUrl = (name: string) => `/v1/creative/vault/sources/${encodeURIComponent(name)}/video`;
+
+const safeSourceName = (raw: string): string | null => {
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('\0')) return null;
+  if (raw === '.' || raw === '..' || raw.includes('..')) return null;
+  if (!raw.toLowerCase().endsWith('.mp4')) return null;
+  return raw;
+};
+
+type SourceMetaFile = {
+  url?: string;
+  site?: string;
+  videoId?: string | null;
+  title?: string;
+  durationSec?: number | null;
+  from?: string | number | null;
+  to?: string | number | null;
+  fetchedAt?: string | null;
+};
+
+const toStrOrNull = (v: unknown): string | null => (v === null || v === undefined || v === '' ? null : String(v));
+
+async function readSourceMeta(folder: string, mp4Name: string): Promise<VaultSource> {
+  const base = mp4Name.replace(/\.mp4$/i, '');
+  let meta: SourceMetaFile = {};
+  try {
+    meta = JSON.parse(await readFile(join(folder, `${base}.json`), 'utf8')) as SourceMetaFile;
+  } catch {
+    // 没写 json 就用文件名兜底
+  }
+  return {
+    name: mp4Name,
+    title: typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : base,
+    site: typeof meta.site === 'string' && meta.site.trim() ? meta.site.trim() : 'local',
+    videoId: toStrOrNull(meta.videoId),
+    url: typeof meta.url === 'string' ? meta.url : '',
+    videoUrl: sourceVideoUrl(mp4Name),
+    durationSec: typeof meta.durationSec === 'number' && Number.isFinite(meta.durationSec) ? meta.durationSec : null,
+    from: toStrOrNull(meta.from),
+    to: toStrOrNull(meta.to),
+    fetchedAt: toStrOrNull(meta.fetchedAt),
+  };
+}
+
+async function openDownloadedSource(folder: string, safeName: string): Promise<{ path: string; size: number }> {
+  const notFound = () => new ApiFailure('SOURCE_NOT_FOUND', 404, '找不到这个视频文件。');
+  let realFolder: string;
+  try {
+    realFolder = await realpath(folder);
+  } catch {
+    throw notFound();
+  }
+  const candidate = join(folder, safeName);
+  let ls: Awaited<ReturnType<typeof lstat>>;
+  try {
+    ls = await lstat(candidate);
+  } catch {
+    throw notFound();
+  }
+  if (ls.isSymbolicLink() || !ls.isFile()) throw notFound();
+  let realFile: string;
+  try {
+    realFile = await realpath(candidate);
+  } catch {
+    throw notFound();
+  }
+  const prefix = realFolder.endsWith(sep) ? realFolder : realFolder + sep;
+  if (!realFile.startsWith(prefix)) throw notFound();
+  const st = await stat(realFile);
+  if (!st.isFile()) throw notFound();
+  return { path: realFile, size: st.size };
+}
+
+function parseByteRange(header: string, size: number): { start: number; end: number } | null {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m || (!m[1] && !m[2]) || size <= 0) return null;
+  let start: number;
+  let end: number;
+  if (!m[1]) {
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] ? Math.min(size - 1, Number(m[2])) : size - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return null;
+  }
+  return { start, end };
+}
 
 export type VaultApiOptions = {
   root?: string;
@@ -69,6 +193,8 @@ export type VaultApiOptions = {
   vision?: VisionConfig | null;
   polyhaven?: PolyHavenDeps;
   mesh2motion?: Omit<Mesh2MotionDeps, 'cacheRoot'> & { cacheRoot?: string };
+  download?: DownloadDeps;
+  downloadFn?: typeof downloadVideo;
   /** 仅真实服务入口启动时跑一次重启恢复，避免单元测试 createApp 干扰连接池计数。 */
   recoverOnStart?: boolean;
 };
@@ -323,6 +449,106 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
   app.get('/v1/creative/vault/decompositions/:id', async (c) => {
     const job = await readDecomposition(database, decomposeDeps, c.get('accountId'), c.req.param('id'));
     return c.json(job);
+  });
+
+  // ── 42 × §14.8：素材浏览器下载的参考视频（~/ReinLab素材/）接入公共库 ──
+  const downloadDeps: DownloadDeps = options.download ?? {};
+  const downloadFolder = folderOf(downloadDeps);
+  const runDownload: typeof downloadVideo = options.downloadFn ?? downloadVideo;
+
+  app.get('/v1/creative/vault/sources', async (c) => {
+    let entries: string[] = [];
+    try {
+      entries = await readdir(downloadFolder);
+    } catch {
+      return c.json({ sources: [] as VaultSource[] });
+    }
+    const items: { mtimeMs: number; source: VaultSource }[] = [];
+    for (const entry of entries) {
+      if (!safeSourceName(entry)) continue;
+      try {
+        const full = join(downloadFolder, entry);
+        const ls = await lstat(full);
+        if (ls.isSymbolicLink() || !ls.isFile()) continue;
+        const st = await stat(full);
+        items.push({ mtimeMs: st.mtimeMs, source: await readSourceMeta(downloadFolder, entry) });
+      } catch {
+        // 单个文件异常跳过
+      }
+    }
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return c.json({ sources: items.map((item) => item.source) });
+  });
+
+  app.post('/v1/creative/vault/sources/fetch', async (c) =>
+    mutate(c, database, FetchSourceBody, async (_client, input) => {
+      let downloaded: DownloadResult;
+      try {
+        downloaded = await runDownload(downloadDeps, {
+          url: input.url,
+          ...(input.from !== undefined ? { from: input.from } : {}),
+          ...(input.to !== undefined ? { to: input.to } : {}),
+          ...(input.note !== undefined ? { note: input.note } : {}),
+          skipBreakdown: true,
+        });
+      } catch (error) {
+        if (error instanceof LoginRequiredError) {
+          const site = error.site || 'web';
+          const loginUrl = LOGIN_URL_BY_SITE[site] ?? input.url;
+          throw new ApiFailure('LOGIN_REQUIRED', 401, '需要先在素材浏览器里登录该网站后再拉取。', { details: { site, loginUrl } });
+        }
+        throw new ApiFailure('UPSTREAM_FAILED', 502, (error as Error)?.message ?? '视频拉取失败。');
+      }
+      const safe = safeSourceName(downloaded.name);
+      if (!safe) throw new ApiFailure('UPSTREAM_FAILED', 502, '下载器返回了异常文件名。');
+      const source = await readSourceMeta(downloadFolder, safe);
+      return {
+        status: 200,
+        body: {
+          ...source,
+          title: downloaded.title || source.title,
+          site: downloaded.site || source.site,
+          videoId: downloaded.videoId ?? source.videoId,
+          url: source.url || input.url,
+          durationSec: downloaded.durationSec ?? source.durationSec,
+          from: source.from ?? input.from ?? null,
+          to: source.to ?? input.to ?? null,
+        } as unknown as JsonValue,
+      };
+    }),
+  );
+
+  app.get('/v1/creative/vault/sources/:name/video', async (c) => {
+    const raw = c.req.param('name');
+    let name: string;
+    try {
+      name = decodeURIComponent(raw);
+    } catch {
+      throw new ApiFailure('SOURCE_NOT_FOUND', 404, '找不到这个视频文件。');
+    }
+    const safe = safeSourceName(name);
+    if (!safe) throw new ApiFailure('SOURCE_NOT_FOUND', 404, '找不到这个视频文件。');
+    const file = await openDownloadedSource(downloadFolder, safe);
+    const baseHeaders = {
+      'content-type': 'video/mp4',
+      'accept-ranges': 'bytes',
+      'cache-control': 'private, max-age=3600',
+    };
+    const rangeHeader = c.req.header('range');
+    if (rangeHeader) {
+      const range = parseByteRange(rangeHeader, file.size);
+      if (!range) return c.body(null, 416, { ...baseHeaders, 'content-range': `bytes */${file.size}` });
+      const stream = createReadStream(file.path, { start: range.start, end: range.end });
+      return c.body(Readable.toWeb(stream) as ReadableStream, 206, {
+        ...baseHeaders,
+        'content-range': `bytes ${range.start}-${range.end}/${file.size}`,
+        'content-length': String(range.end - range.start + 1),
+      });
+    }
+    return c.body(Readable.toWeb(createReadStream(file.path)) as ReadableStream, 200, {
+      ...baseHeaders,
+      'content-length': String(file.size),
+    });
   });
 }
 

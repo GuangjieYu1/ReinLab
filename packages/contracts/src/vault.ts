@@ -89,6 +89,19 @@ export type Decompose = {
   poses?: Pose[];
 };
 export type VaultError = { code: string; message: string; details?: { refs?: VaultRef[] } };
+/** 素材浏览器下载到本机的视频；videoUrl 由服务端给同源 Range 流地址。 */
+export type VaultSource = {
+  name: string;
+  title: string;
+  site: string;
+  videoId: string | null;
+  url: string;
+  videoUrl: string; // /v1/creative/vault/sources/<encodedName>/video
+  durationSec: number | null;
+  from: string | null;
+  to: string | null;
+  fetchedAt: string | null;
+};
 export type Job = {
   id: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed';

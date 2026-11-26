@@ -665,6 +665,7 @@ export type {
   Decompose,
   VaultError,
   Job,
+  VaultSource,
 } from './vault';
 export type { Track as VaultTrack, Pose as VaultPose } from './vault';
 export * from './furniture';
