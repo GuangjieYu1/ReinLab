@@ -33,7 +33,7 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
     shutterLines={f => ['> open vault · account-wide', `> face · ${f.en.toLowerCase()}`, '> ready']}
     status={<><span><i className="en-sq" />公共资产库</span><span>当前档案《{worldTitle}》{canRef ? '' : '（未载入，暂不能引用）'}</span><span>真实数据</span></>}>
     <div className="cr rh cw vt">
-      <VaultDecompose vault={vault} onOpen={setSelId} onDone={bump} />
+      <VaultDecompose vault={vault} browser={adapter} onOpen={setSelId} onDone={bump} />
       <VaultGrid vault={vault} selected={selId} version={version} onOpen={setSelId} onCreated={id => { setSelId(id); bump(); }} />
       <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} />
     </div>

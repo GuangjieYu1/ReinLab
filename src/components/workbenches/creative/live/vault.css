@@ -18,6 +18,24 @@
 .vt-check input { accent-color:var(--rh-ink); }
 .vt-file { position:relative; cursor:pointer; }
 .vt-file input { position:absolute; inset:0; opacity:0; cursor:pointer; }
+.vt-login { display:grid; gap:6px; padding:8px 10px; border:1px solid var(--rh-line); background:var(--rh-paper); }
+.vt-login-sites { display:flex; flex-wrap:wrap; gap:4px; }
+.vt-site { display:inline-flex; align-items:center; gap:4px; font:400 10.5px/1.6 var(--rh-f-mono); padding:0 2px 0 6px; border:1px solid var(--rh-ink); background:var(--rh-white); }
+.vt-site .cw-link { padding:0 3px; line-height:1; }
+.vt-link, .vt-range input { font:400 12.5px/1.4 var(--rh-f-ui); color:var(--rh-ink); background:var(--rh-white); border:1px solid var(--rh-line); padding:5px 7px; min-width:0; }
+.vt-link:focus, .vt-range input:focus { outline:none; border-color:var(--rh-ink); }
+.vt-range { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:6px; align-items:end; }
+.vt-range label { display:grid; gap:2px; font:400 10px var(--rh-f-mono); color:var(--rh-ink-3); }
+.vt-range .rh-btn { white-space:nowrap; }
+.vt-srcs { display:grid; gap:4px; max-height:220px; overflow:auto; }
+.vt-srcs-head { display:flex; justify-content:space-between; align-items:center; }
+.vt-src { display:grid; gap:2px; text-align:left; padding:6px 8px; border:1px solid var(--rh-line); background:var(--rh-white); color:var(--rh-ink); cursor:pointer; }
+.vt-src:hover { border-color:var(--rh-ink); }
+.vt-src[aria-pressed=true] { border-color:var(--rh-ink); box-shadow:inset 3px 0 0 var(--rh-accent); }
+.vt-src b { font:600 12.5px/1.3 var(--rh-f-ui); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vt-src small { font:400 10.5px/1.2 var(--rh-f-mono); color:var(--rh-ink-3); }
+.vt-minor { display:flex; gap:6px; align-items:center; font:400 11px var(--rh-f-ui); color:var(--rh-ink-4); }
+.vt-minor .cw-link { color:var(--rh-ink-3); }
 .vt-video { width:100%; max-height:170px; background:var(--rh-ink); border:1px solid var(--rh-ink); }
 .vt-progress { position:relative; height:26px; border:1px solid var(--rh-ink); background:var(--rh-paper); overflow:hidden; }
 .vt-progress i { position:absolute; inset:0 auto 0 0; background:var(--rh-accent); transition:width .2s linear; }

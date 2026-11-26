@@ -1,7 +1,7 @@
 // 42 左栏 · 五轨视频拆解：视频留在浏览器，只跑所选轨需要的提取器，再把采样交给 control 排队。
-import { useEffect, useRef, useState } from 'react';
-import type { Decompose, Job, Motion, Track } from '../../../../../packages/contracts/src/vault';
-import { CreativeError, type VaultAdapter } from './adapter';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Decompose, Job, Motion, Track, VaultSource } from '../../../../../packages/contracts/src/vault';
+import { CreativeError, type CreativeAdapter, type VaultAdapter } from './adapter';
 import { SAMPLE_VIDEO, sampleCamera, samplePerformance, samplePoses } from './vault-samplers';
 
 const TRACKS: { id: Track; label: string }[] = [
@@ -23,9 +23,17 @@ const STATUS_ZH: Record<Job['status'], string> = { queued: '排队中', running:
 export const yuan = (c: Job['cost'] | null | undefined) => !c ? '—' : c.known ? `¥${c.value.toFixed(2)}` : '未知';
 
 type Budget = { estimatedCny?: number; maxCostCny?: number; availableCny?: number };
+/** 素材浏览器（同 LiveVideo RefsPane）：作者在独立窗口里登录视频网站，下载器读它的登录态。 */
+type Browser = Pick<CreativeAdapter, 'browserOpen' | 'browserSites' | 'browserClear'>;
+type Site = { domain: string; lastUsed?: string | null; lastUsedAt?: string | null };
+const HOME = 'https://www.bilibili.com';
+const clock = (sec: number | null) => sec == null ? '—' : `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 
-export default function VaultDecompose({ vault, onOpen, onDone }: { vault: VaultAdapter; onOpen: (assetId: string) => void; onDone: () => void }) {
-  const [src, setSrc] = useState<{ url: string; name: string; local: boolean } | null>(null);
+export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vault: VaultAdapter; browser: Browser; onOpen: (assetId: string) => void; onDone: () => void }) {
+  const [src, setSrc] = useState<{ url: string; name: string; local: boolean; source?: string } | null>(null);
+  const [sites, setSites] = useState<Site[] | null>(null), [sources, setSources] = useState<VaultSource[] | null>(null);
+  const [link, setLink] = useState(''), [from, setFrom] = useState('0'), [to, setTo] = useState('15');
+  const [fetching, setFetching] = useState(false), [fetchErr, setFetchErr] = useState(''), [login, setLogin] = useState<{ site: string; loginUrl: string } | null>(null);
   const [title, setTitle] = useState('');
   const [tracks, setTracks] = useState<Set<Track>>(() => new Set(TRACKS.map(t => t.id)));
   const [engine, setEngine] = useState<'mesh2motion' | 'kalidokit'>('mesh2motion');
@@ -69,6 +77,30 @@ export default function VaultDecompose({ vault, onOpen, onDone }: { vault: Vault
     void tick();
     return () => { off = true; clearTimeout(timer); };
   }, [vault, jobId]);
+
+  const loadSites = useCallback(() => browser.browserSites().then(r => setSites(r.sites), e => { setSites([]); setFetchErr(`登录站点没读到：${(e as Error).message}`); }), [browser]);
+  const loadSources = useCallback(() => vault.vaultSources().then(r => { setSources(r.sources); return r.sources; }, e => { setSources([]); setFetchErr(`已下载列表没读到：${(e as Error).message}`); return [] as VaultSource[]; }), [vault]);
+  useEffect(() => { void loadSites(); void loadSources(); }, [loadSites, loadSources]);
+
+  const openBrowser = (url = HOME) => browser.browserOpen(url).then(() => setFetchErr(''), e => setFetchErr((e as Error).message));
+  const pickSource = (s: VaultSource) => { setSrc({ url: s.videoUrl, name: s.title, local: false, source: s.name }); setTitle(s.title.slice(0, 80)); };
+  const fetchLink = async () => {
+    const url = link.trim();
+    if (!url) return;
+    setFetching(true); setFetchErr(''); setLogin(null);
+    // 下载器只在有 from 时截取区段：只填了结束秒就从 0 开始。
+    const a = from.trim(), b = to.trim();
+    try {
+      const s = await vault.vaultFetchSource({ url, ...(a || b ? { from: a || '0' } : {}), ...(b ? { to: b } : {}) });
+      await loadSources();
+      pickSource(s); setLink('');
+    } catch (e) {
+      const x = e as CreativeError;
+      if (x.code === 'LOGIN_REQUIRED') { const d = x.detail?.details ?? {}; setLogin({ site: d.site ?? '该网站', loginUrl: d.loginUrl ?? HOME }); }
+      else setFetchErr(x.message);
+    } finally { setFetching(false); }
+  };
+  const rangeBad = [from, to].some(v => v.trim() !== '' && !(Number(v) >= 0)) || (from.trim() !== '' && to.trim() !== '' && Number(to) <= Number(from));
 
   const pickFile = (f: File | undefined) => {
     if (!f) return;
@@ -120,13 +152,46 @@ export default function VaultDecompose({ vault, onOpen, onDone }: { vault: Vault
     <div className="vt-scroll">
       <section className="vt-sec">
         <span className="rh-micro">01 · 视频</span>
-        <div className="cw-row">
-          <label className="rh-btn vt-file">上传本地视频<input type="file" accept="video/*" onChange={e => pickFile(e.target.files?.[0])} /></label>
-          <button className="rh-btn" onClick={() => { setSrc({ url: SAMPLE_VIDEO, name: '示例 · 港口', local: false }); setTitle(t => t || '示例 · 港口'); }}>加载示例视频</button>
+        <div className="vt-login">
+          <div className="vt-login-sites">{sites === null ? <small className="vt-note">读取登录站点…</small> : sites.length
+            ? sites.map(s => <span key={s.domain} className="vt-site" title={s.lastUsed ?? s.lastUsedAt ?? ''}>{s.domain}<button className="cw-link" aria-label={`清掉 ${s.domain} 登录状态`} onClick={() => void browser.browserClear(s.domain).then(loadSites)}>×</button></span>)
+            : <small className="vt-note">还没登录过视频网站</small>}</div>
+          <div className="cw-row">
+            <button className="rh-btn" onClick={() => void openBrowser()}>打开素材浏览器</button>
+            <button className="cw-link" onClick={() => void loadSites()}>刷新</button>
+            {!!sites?.length && <button className="cw-link" onClick={() => { if (window.confirm('清掉全部站点的登录状态？')) void browser.browserClear().then(loadSites); }}>全部清掉</button>}
+          </div>
+        </div>
+        <input className="vt-link" value={link} onChange={e => setLink(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !fetching && !rangeBad) void fetchLink(); }} placeholder="粘贴 Bilibili 等视频链接" />
+        <div className="vt-range">
+          <label>开始 s<input type="number" min="0" step="1" value={from} onChange={e => setFrom(e.target.value)} /></label>
+          <label>结束 s<input type="number" min="0" step="1" value={to} onChange={e => setTo(e.target.value)} placeholder="整段" /></label>
+          <button className="rh-btn is-solid" disabled={!link.trim() || fetching || rangeBad} onClick={() => void fetchLink()}>{fetching ? '拉取中…' : '拉取视频'}</button>
+        </div>
+        {rangeBad && <small className="vt-note">起止秒数要是非负数，结束要大于开始。</small>}
+        {fetching && <small className="vt-note">下载器在拉取，长片可能要一两分钟。</small>}
+        {login && <div className="vt-alert" role="alert">
+          <b>{login.site} 需要先登录</b>
+          <small>在素材浏览器里登好后，回来再点「拉取视频」。</small>
+          <button className="rh-btn is-solid" onClick={() => void openBrowser(login.loginUrl).then(loadSites)}>打开素材浏览器去登录</button>
+        </div>}
+        {fetchErr && <div className="vt-alert" role="alert">{fetchErr}</div>}
+        <div className="vt-srcs">
+          <div className="vt-srcs-head"><span className="rh-micro">已拉取 · ~/ReinLab素材/</span><button className="cw-link" onClick={() => void loadSources()}>刷新</button></div>
+          {sources === null ? <small className="vt-note">读取中…</small> : sources.length
+            ? sources.map(s => <button key={s.name} className="vt-src" aria-pressed={src?.source === s.name} onClick={() => pickSource(s)} title={s.url}>
+              <b>{s.title}</b><small>{s.site} · {clock(s.durationSec)}{s.from != null || s.to != null ? ` · ${s.from ?? 0}–${s.to ?? '末'}s` : ''}</small>
+            </button>)
+            : <small className="vt-note">还没有。贴一条链接拉一段试试。</small>}
         </div>
         {src && <video className="vt-video" src={src.url} controls muted playsInline preload="metadata" />}
         {src && <small className="vt-note">{src.name}</small>}
         <label className="vt-field">标题<input value={title} maxLength={80} onChange={e => setTitle(e.target.value)} placeholder="这次拆解叫什么" /></label>
+        <div className="vt-minor">
+          <button className="cw-link" onClick={() => { setSrc({ url: SAMPLE_VIDEO, name: '示例 · 港口', local: false }); setTitle(t => t || '示例 · 港口'); }}>示例视频</button>
+          <span>·</span>
+          <label className="cw-link vt-file">本地文件<input type="file" accept="video/*" onChange={e => pickFile(e.target.files?.[0])} /></label>
+        </div>
       </section>
       <section className="vt-sec">
         <span className="rh-micro">02 · 轨道</span>

@@ -2,7 +2,7 @@
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
 import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
-import type { Catalog, Compile, Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { Catalog, Compile, Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
 
 /** edits/geojson 返回的要素集合（geometry 可能为 null：目标对不上，待确认）。 */
@@ -146,6 +146,10 @@ export interface VaultAdapter {
   /** 超预算 409 BUDGET_EXCEEDED，detail 带 estimatedCny / maxCostCny / availableCny。 */
   vaultDecompose(body: Decompose): Promise<{ id: string }>;
   vaultDecomposition(id: string): Promise<Job>;
+  /** ~/ReinLab素材/ 里已下好的参考视频；videoUrl 已换成 /backend 代理地址，支持 Range，可直接给 <video>。 */
+  vaultSources(): Promise<{ sources: VaultSource[] }>;
+  /** 贴链接拉取（from/to 为秒数字符串）；站点未登录 401 LOGIN_REQUIRED，detail.details 带 site / loginUrl。 */
+  vaultFetchSource(req: { url: string; from?: string; to?: string; note?: string }): Promise<VaultSource>;
 }
 
 /** 带 code 的错误：页面按 code 分支（REVISION_STALE、TIME_UNPARSED、IN_USE……）。 */

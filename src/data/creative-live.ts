@@ -1,6 +1,6 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
 import type { CreativeOp, CreativeViewing } from '../../packages/contracts/src/creative';
-import type { Catalog, SearchResult, VaultAsset, VaultSummary } from '../../packages/contracts/src/vault';
+import type { Catalog, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
 
@@ -27,6 +27,7 @@ async function write<T>(method: 'POST' | 'PATCH' | 'DELETE', path: string, body:
 const viaBackend = (u: string) => (u.startsWith('/v1/') ? '/backend' + u : u);
 const summaryUrls = (s: VaultSummary): VaultSummary => ({ ...s, thumbUrl: s.thumbUrl ? viaBackend(s.thumbUrl) : null });
 const assetUrls = (a: VaultAsset): VaultAsset => ({ ...a, thumbUrl: a.thumbUrl ? viaBackend(a.thumbUrl) : null, files: a.files.map(f => ({ ...f, url: viaBackend(f.url) })) });
+const sourceUrls = (s: VaultSource): VaultSource => ({ ...s, videoUrl: viaBackend(s.videoUrl) });
 const catalogUrls = (c: Catalog): Catalog => ({ rigs: c.rigs.map(r => ({ ...r, modelUrl: viaBackend(r.modelUrl), clips: r.clips.map(x => ({ ...x, url: viaBackend(x.url) })) })) });
 
 function createVaultAdapter(): VaultAdapter {
@@ -52,6 +53,11 @@ function createVaultAdapter(): VaultAdapter {
     mesh2motionCompile: async body => assetUrls(await write<VaultAsset>('POST', '/v1/creative/mesh2motion/compile', body)),
     vaultDecompose: body => write('POST', '/v1/creative/vault/decompositions', body),
     vaultDecomposition: id => call('GET', `/v1/creative/vault/decompositions/${enc(id)}`),
+    vaultSources: async () => {
+      const r = await call<{ sources: VaultSource[] }>('GET', '/v1/creative/vault/sources');
+      return { sources: r.sources.map(sourceUrls) };
+    },
+    vaultFetchSource: async req => sourceUrls(await write<VaultSource>('POST', '/v1/creative/vault/sources/fetch', req)),
   };
 }
 
