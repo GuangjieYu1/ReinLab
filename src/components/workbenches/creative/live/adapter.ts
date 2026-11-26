@@ -2,6 +2,7 @@
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
 import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
+import type { Catalog, Compile, Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
 
 /** edits/geojson 返回的要素集合（geometry 可能为 null：目标对不上，待确认）。 */
@@ -33,6 +34,10 @@ export type CreativeStreamEvent =
 
 export interface CreativeAdapter {
   kind: 'live';
+  /** 当前档案；42「引用到当前档案」用。 */
+  dossierId: string;
+  /** 42 公共资产库（跨档案共享）。 */
+  vault: VaultAdapter;
   works(): Promise<Work[]>;
   work(id: string): Promise<Work>;
   createWork(title: string, targetWords?: number): Promise<Work>;
@@ -117,6 +122,30 @@ export interface CreativeAdapter {
   commands(role?: 'advisor' | 'writer' | 'director'): Promise<{ commands: KernelCommand[] }>;
   /** 从 after 起订阅；seq 跳号或断线由页面重取快照兜底。 */
   subscribe(after: number, on: (e: CreativeStreamEvent) => void, onGap: () => void): () => void;
+}
+
+/**
+ * 42 公共资产库（design/prd/42-shared-vault-decompose.md）：按账号、不按档案，所以独立于 CreativeAdapter。
+ * 返回里的文件 URL 已换成 /backend 同源代理地址，可直接给 <img> 与 GLTFLoader。
+ */
+export interface VaultAdapter {
+  vaultAssets(q?: { type?: VaultType; status?: 'active' | 'deleted' }): Promise<{ assets: VaultSummary[] }>;
+  vaultAsset(id: string): Promise<VaultAsset>;
+  vaultCreate(body: VaultCreate): Promise<VaultAsset>;
+  vaultPatch(id: string, patch: VaultPatch): Promise<VaultAsset>;
+  /** 占用时 409 ASSET_IN_USE，detail.details.refs 是占用它的档案素材。 */
+  vaultDelete(id: string): Promise<{ ok: true }>;
+  vaultRestore(id: string): Promise<VaultAsset>;
+  /** 引用到档案：建 41 档案素材「公共库引用」，重复点返回原引用。 */
+  vaultRefToDossier(dossierId: string, vaultId: string): Promise<VaultRef>;
+  vaultSearch(body: Search): Promise<SearchResult>;
+  /** 已回收时 409 ASSET_DELETED。 */
+  vaultImportWeb(slug: string): Promise<VaultAsset>;
+  mesh2motionCatalog(): Promise<Catalog>;
+  mesh2motionCompile(body: Compile): Promise<VaultAsset>;
+  /** 超预算 409 BUDGET_EXCEEDED，detail 带 estimatedCny / maxCostCny / availableCny。 */
+  vaultDecompose(body: Decompose): Promise<{ id: string }>;
+  vaultDecomposition(id: string): Promise<Job>;
 }
 
 /** 带 code 的错误：页面按 code 分支（REVISION_STALE、TIME_UNPARSED、IN_USE……）。 */

@@ -1,13 +1,58 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
 import type { CreativeOp, CreativeViewing } from '../../packages/contracts/src/creative';
-import { CreativeError, type CreativeAdapter, type CreativeStreamEvent } from '../components/workbenches/creative/live/adapter';
+import type { Catalog, SearchResult, VaultAsset, VaultSummary } from '../../packages/contracts/src/vault';
+import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
 
 const enc = encodeURIComponent;
 
-async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  try { return await request(method, path, body) as T; }
+async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, body?: unknown, key?: string): Promise<T> {
+  try { return await request(method, path, body, key) as T; }
   catch (e) { const x = e as { message?: string; code?: string; detail?: unknown }; throw new CreativeError(x.message ?? '没有成功', x.code ?? 'UNKNOWN', x.detail); }
+}
+
+// 42：有副作用的写请求重试要复用同一个 Idempotency-Key（同键同载荷回原收据），
+// 所以按「调用点 + 载荷」记住一次键，成功或载荷变了才换新的。
+// 失败保留键供重试复用，成功即丢弃。
+const idemKeys = new Map<string, string>();
+async function write<T>(method: 'POST' | 'PATCH' | 'DELETE', path: string, body: unknown): Promise<T> {
+  const stamp = `${method} ${path}\u0000${JSON.stringify(body)}`;
+  let key = idemKeys.get(stamp);
+  if (!key) { key = crypto.randomUUID(); idemKeys.set(stamp, key); }
+  const value = await call<T>(method, path, body, key);
+  idemKeys.delete(stamp);
+  return value;
+}
+/** 服务端给的 /v1/creative/... 文件 URL 走 /backend 代理，GLTFLoader 与 <img> 同源带登录 Cookie（同 PersonLook.fileUrl）。 */
+const viaBackend = (u: string) => (u.startsWith('/v1/') ? '/backend' + u : u);
+const summaryUrls = (s: VaultSummary): VaultSummary => ({ ...s, thumbUrl: s.thumbUrl ? viaBackend(s.thumbUrl) : null });
+const assetUrls = (a: VaultAsset): VaultAsset => ({ ...a, thumbUrl: a.thumbUrl ? viaBackend(a.thumbUrl) : null, files: a.files.map(f => ({ ...f, url: viaBackend(f.url) })) });
+const catalogUrls = (c: Catalog): Catalog => ({ rigs: c.rigs.map(r => ({ ...r, modelUrl: viaBackend(r.modelUrl), clips: r.clips.map(x => ({ ...x, url: viaBackend(x.url) })) })) });
+
+function createVaultAdapter(): VaultAdapter {
+  return {
+    vaultAssets: async q => {
+      const qs = new URLSearchParams({ ...(q?.type ? { type: q.type } : {}), ...(q?.status ? { status: q.status } : {}) }).toString();
+      const r = await call<{ assets: VaultSummary[] }>('GET', `/v1/creative/vault/assets${qs ? `?${qs}` : ''}`);
+      return { assets: r.assets.map(summaryUrls) };
+    },
+    vaultAsset: async id => assetUrls(await call<VaultAsset>('GET', `/v1/creative/vault/assets/${enc(id)}`)),
+    vaultCreate: async body => assetUrls(await write<VaultAsset>('POST', '/v1/creative/vault/assets', body)),
+    vaultPatch: async (id, patch) => assetUrls(await write<VaultAsset>('PATCH', `/v1/creative/vault/assets/${enc(id)}`, patch)),
+    vaultDelete: id => write('DELETE', `/v1/creative/vault/assets/${enc(id)}`, {}),
+    vaultRestore: async id => assetUrls(await write<VaultAsset>('POST', `/v1/creative/vault/assets/${enc(id)}/restore`, {})),
+    vaultRefToDossier: (dossierId, vaultId) => write('POST', `/v1/creative/worlds/${enc(dossierId)}/vault-refs`, { vaultId }),
+    // 搜索无副作用：服务端不走幂等收据，但仍是非 GET，request 统一带 CSRF 与一次性键。
+    vaultSearch: async body => {
+      const r = await call<SearchResult>('POST', '/v1/creative/vault/search', body);
+      return { ...r, local: r.local.map(x => ({ ...x, asset: summaryUrls(x.asset) })) };
+    },
+    vaultImportWeb: async slug => assetUrls(await write<VaultAsset>('POST', '/v1/creative/vault/import-web', { slug })),
+    mesh2motionCatalog: async () => catalogUrls(await call<Catalog>('GET', '/v1/creative/mesh2motion/catalog')),
+    mesh2motionCompile: async body => assetUrls(await write<VaultAsset>('POST', '/v1/creative/mesh2motion/compile', body)),
+    vaultDecompose: body => write('POST', '/v1/creative/vault/decompositions', body),
+    vaultDecomposition: id => call('GET', `/v1/creative/vault/decompositions/${enc(id)}`),
+  };
 }
 
 // 41 第一批：后端还没收 viewing 时（严格校验 → 400 INVALID_INPUT，校验在任何副作用之前），去掉它重发一次，之后这页都不再带。
@@ -18,10 +63,15 @@ async function withViewing<T>(viewing: CreativeViewing | null | undefined, send:
   catch (e) { if ((e as CreativeError).code !== 'INVALID_INPUT') throw e; viewingAccepted = false; return send({}); }
 }
 
+/** 公共库按账号，不随档案变：整页共用一个。 */
+const vaultAdapter = createVaultAdapter();
+
 export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
   const base = `/v1/creative/worlds/${enc(dossierId)}`;
   return {
     kind: 'live',
+    dossierId,
+    vault: vaultAdapter,
     works: () => call('GET', `${base}/works`),
     work: id => call('GET', `${base}/works/${enc(id)}`),
     createWork: (title, targetWords) => call('POST', `${base}/works`, { kind: 'novel', title, targetWords }),

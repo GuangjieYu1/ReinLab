@@ -149,8 +149,8 @@ export async function api(path: string, body?: unknown, key?: string) {
 }
 
 /** 带方法与错误码的请求：服务端错误统一是 { code, message }（design/prd/03-dossier-contract.md 第 5 节），原样带回给界面。 */
-export async function request(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown) {
-  const r = await send(method, path, body);
+export async function request(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown, key?: string) {
+  const r = await send(method, path, body, key);
   if (r.status === 204) return null;
   const value = await r.json().catch(() => null);
   if (!r.ok)

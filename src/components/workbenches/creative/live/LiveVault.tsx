@@ -1,0 +1,219 @@
+// 42 · 第四面「公共资产库 · 跨项目共享」：左拆解、中公共库、右预览与编辑（design/prd/42-shared-vault-decompose.md）。
+// 公共库按账号、不按档案；世界观没载入或载入失败也能用，只是不能「引用到当前档案」。
+import { useEffect, useMemo, useState } from 'react';
+import type { Beat, Catalog, Rig, Sequence, Step, VaultAsset, VaultRef } from '../../../../../packages/contracts/src/vault';
+import BenchFrame from '../../BenchFrame';
+import type { BenchProps } from '../../WorkbenchStudio';
+import type { CreativeAdapter, CreativeError } from './adapter';
+import VaultDecompose from './VaultDecompose';
+import VaultGrid, { TYPE_ZH } from './VaultGrid';
+import VaultPreview, { type Stage, type StepState } from './VaultPreview';
+import './vault.css';
+
+export type Face = 'world' | 'novel' | 'video' | 'vault';
+/** 切面条：快照没到时小说、视频锁住，世界观与公共库照常可进。 */
+const facesOf = (ready: boolean) => [
+  { id: 'world', label: '世界观', en: 'WORLD' },
+  { id: 'novel', label: '小说', en: 'NOVEL', locked: !ready },
+  { id: 'video', label: '视频', en: 'VIDEO', locked: !ready },
+  { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' },
+];
+
+export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, ...props }: BenchProps & {
+  adapter: CreativeAdapter; canRef: boolean; worldTitle: string; onFace: (f: Face) => void; onReferenced: () => void;
+}) {
+  const vault = adapter.vault;
+  const [selId, setSelId] = useState<string | null>(null), [version, setVersion] = useState(0);
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => { vault.vaultAssets().then(r => setCount(r.assets.length), () => setCount(null)); }, [vault, version]);
+  const bump = () => setVersion(v => v + 1);
+  return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="vault" onFace={f => onFace(f as Face)}
+    faces={facesOf(canRef)}
+    strip={<>公共资产库 <i>·</i> 跨项目共享 <i>·</i> 在用 {count ?? '—'} 件</>}
+    shutterLines={f => ['> open vault · account-wide', `> face · ${f.en.toLowerCase()}`, '> ready']}
+    status={<><span><i className="en-sq" />公共资产库</span><span>当前档案《{worldTitle}》{canRef ? '' : '（未载入，暂不能引用）'}</span><span>真实数据</span></>}>
+    <div className="cr rh cw vt">
+      <VaultDecompose vault={vault} onOpen={setSelId} onDone={bump} />
+      <VaultGrid vault={vault} selected={selId} version={version} onOpen={setSelId} onCreated={id => { setSelId(id); bump(); }} />
+      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} />
+    </div>
+  </BenchFrame>;
+}
+
+let catalogCache: Promise<Catalog> | null = null;
+const catalogOf = (adapter: CreativeAdapter) => (catalogCache ??= adapter.vault.mesh2motionCatalog().catch(e => { catalogCache = null; throw e; }));
+const fileOf = (a: VaultAsset, path: string) => a.files.find(f => f.path === path)?.url ?? null;
+const fmtFrame = (f: number) => `F${f} · ${(f / 24).toFixed(2)}s`;
+const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; onChanged: () => void; onReferenced: () => void }) {
+  const vault = adapter.vault;
+  const [asset, setAsset] = useState<VaultAsset | null>(null), [err, setErr] = useState(''), [note, setNote] = useState('');
+  const [busy, setBusy] = useState(''), [blocked, setBlocked] = useState<VaultRef[] | null>(null);
+  const [name, setName] = useState(''), [tags, setTags] = useState(''), [prompt, setPrompt] = useState('');
+  const [catalog, setCatalog] = useState<Catalog | null>(null), [seq, setSeq] = useState<Sequence | null>(null);
+  const [playing, setPlaying] = useState(true), [step, setStep] = useState<StepState | null>(null);
+  const [beat, setBeat] = useState(0), [schedule, setSchedule] = useState('');
+
+  const adopt = (a: VaultAsset) => {
+    setAsset(a); setName(a.name); setTags(a.tags.join('，')); setPrompt(a.prompt);
+    if (a.content.type === 'motion' && a.content.motion.engine === 'mesh2motion') setSeq(a.content.motion);
+    if (a.content.type === 'performance') setSchedule(a.content.frameSchedule);
+  };
+  useEffect(() => {
+    if (!id) return;
+    let off = false;
+    vault.vaultAsset(id).then(a => { if (!off) adopt(a); }, e => { if (!off) setErr((e as Error).message); });
+    return () => { off = true; };
+  }, [vault, id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const isMesh = asset?.content.type === 'motion' && asset.content.motion.engine === 'mesh2motion';
+  useEffect(() => { if (isMesh) catalogOf(adapter).then(setCatalog, e => setErr(`Mesh2Motion 目录没取到：${(e as Error).message}`)); }, [adapter, isMesh]);
+
+  // 预览内容：编排每次改动都实时重建（预览用编辑中的 seq，保存前也能看效果）
+  const stage = useMemo<Stage | null>(() => {
+    if (!asset) return null;
+    const c = asset.content;
+    if (c.type === 'model3d') { const url = fileOf(asset, c.entryPath); return url ? { kind: 'model', url } : null; }
+    if (c.type === 'camera') return { kind: 'camera', keys: c.keys };
+    if (c.type === 'motion' && c.motion.engine === 'mesh2motion') return seq && catalog && seq.steps.length ? { kind: 'sequence', seq, catalog } : null;
+    if (c.type === 'motion' && 'poses' in c.motion) return { kind: 'poses', poses: c.motion.poses };
+    return null;
+  }, [asset, seq, catalog]);
+
+  const run = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label); setErr(''); setNote('');
+    try { await fn(); } catch (e) { setErr((e as Error).message); } finally { setBusy(''); }
+  };
+  if (!id) return <aside className="ad vt-right"><div className="cw-blank"><p>点中间的卡片看预览和详情。</p></div></aside>;
+  if (!asset) return <aside className="ad vt-right"><div className="cw-blank"><p>{err || '载入中…'}</p></div></aside>;
+
+  const deleted = asset.status === 'deleted';
+  const tagList = [...new Set(tags.split(/[,，\s]+/).map(t => t.trim()).filter(Boolean))].slice(0, 16);
+  const dirty = name.trim() !== asset.name || !sameTags(tagList, asset.tags) || prompt !== asset.prompt;
+  const save = () => run('save', async () => {
+    const patch = { ...(name.trim() !== asset.name ? { name: name.trim() } : {}), ...(!sameTags(tagList, asset.tags) ? { tags: tagList } : {}), ...(prompt !== asset.prompt ? { prompt } : {}) };
+    adopt(await vault.vaultPatch(asset.id, patch)); onChanged(); setNote('已保存。');
+  });
+  const refer = () => run('ref', async () => {
+    const r = await vault.vaultRefToDossier(adapter.dossierId, asset.id);
+    onReferenced(); setNote(`已引用到当前档案（素材 ${r.label}）。在世界观面「素材」里可看当时的版本。`);
+    adopt(await vault.vaultAsset(asset.id));
+  });
+  const remove = () => run('del', async () => {
+    setBlocked(null);
+    try { await vault.vaultDelete(asset.id); }
+    catch (e) {
+      if ((e as CreativeError).code === 'ASSET_IN_USE') { setBlocked(((e as CreativeError).detail?.details?.refs ?? []) as VaultRef[]); return; }
+      throw e;
+    }
+    adopt(await vault.vaultAsset(asset.id)); onChanged(); setNote('已移到回收站，可随时恢复。');
+  });
+  const restore = () => run('restore', async () => { adopt(await vault.vaultRestore(asset.id)); onChanged(); setNote('已恢复。'); });
+  const compile = () => run('compile', async () => {
+    if (!seq) return;
+    try { adopt(await vault.mesh2motionCompile({ assetId: asset.id, input: seq })); onChanged(); setNote('编排已编译保存。'); }
+    catch (e) { if ((e as CreativeError).code === 'COMPILE_INVALID') throw new Error(`编排没通过校验，已保留旧编排：${(e as Error).message}`); throw e; }
+  });
+
+  const c = asset.content;
+  return <aside className="ad vt-right">
+    <header className="vt-head"><b>{asset.name}</b><small>{TYPE_ZH[asset.type]} · {deleted ? '回收站' : '在用'} · 更新 {new Date(asset.updatedAt).toLocaleString()}</small></header>
+    <div className="vt-scroll">
+      {stage && <div className="vt-stage-wrap">
+        <VaultPreview stage={stage} playing={playing} onStep={setStep} onError={setErr} />
+        <div className="vt-stage-bar"><button className="rh-btn" onClick={() => setPlaying(p => !p)}>{playing ? '暂停' : '播放'}</button>
+          {step && seq && <span className="vt-note">第 {step.index + 1} 段 · {seq.steps[step.index]?.label} · {step.t.toFixed(1)}/{step.total.toFixed(1)}s</span>}</div>
+      </div>}
+      {!stage && (c.type === 'character' || c.type === 'scene') && asset.thumbUrl && <img className="vt-hero" src={asset.thumbUrl} alt="" />}
+      {c.type === 'model3d' && !stage && <div className="vt-alert">入口文件 {c.entryPath} 不在资产文件里，没法预览。</div>}
+      {c.type === 'camera' && <small className="vt-note">{c.keys.length} 个关键帧 · {fmtFrame(c.keys[0].frame)} → {fmtFrame(c.keys[c.keys.length - 1].frame)}</small>}
+      {c.type === 'motion' && c.motion.engine === 'kalidokit' && <small className="vt-note">实测骨骼 {c.motion.poses.length} 帧（MediaPipe Heavy + Kalidokit）</small>}
+      {isMesh && seq && <SequenceEditor seq={seq} catalog={catalog} active={step?.index ?? -1} onChange={setSeq} />}
+      {isMesh && seq && <div className="cw-row"><button className="rh-btn is-solid" disabled={deleted || !!busy || !seq.steps.length} onClick={() => void compile()}>{busy === 'compile' ? '编译中…' : '编译并保存'}</button>
+        {c.type === 'motion' && c.motion.engine === 'mesh2motion' && <button className="rh-btn" disabled={!!busy} onClick={() => setSeq(c.motion as Sequence)}>撤回未保存的编排</button>}</div>}
+      {c.type === 'performance' && <Performance asset={asset} beats={c.beats} beat={beat} onBeat={setBeat} schedule={schedule} onSchedule={setSchedule} saved={c.frameSchedule} />}
+
+      <section className="vt-sec">
+        <span className="rh-micro">名称 · 标签 · Prompt</span>
+        <label className="vt-field">名称<input value={name} maxLength={80} disabled={deleted} onChange={e => setName(e.target.value)} /></label>
+        <label className="vt-field">标签（逗号或空格分隔）<input value={tags} disabled={deleted} onChange={e => setTags(e.target.value)} /></label>
+        <label className="vt-field">{c.type === 'performance' ? '完整 Prompt' : 'Prompt'}<textarea rows={c.type === 'performance' ? 8 : 6} value={prompt} maxLength={20000} disabled={deleted} onChange={e => setPrompt(e.target.value)} /></label>
+      </section>
+      {err && <div className="vt-alert" role="alert">{err}</div>}
+      {note && <div className="vt-ok" role="status">{note}</div>}
+      {blocked && <div className="vt-alert" role="alert"><b>还有档案在引用它，删不了</b>
+        <ul className="vt-refs">{blocked.map(r => <li key={`${r.dossierId}:${r.assetId}`}>档案 {r.dossierId.slice(0, 8)} · 素材「{r.label}」</li>)}</ul>
+        <small>先在这些档案的「素材」里回收引用素材，再回来删除。</small></div>}
+      {asset.refs.length > 0 && !blocked && <small className="vt-note">被 {asset.refs.length} 个档案素材引用</small>}
+    </div>
+    <footer className="vt-foot">
+      {deleted ? <button className="rh-btn is-solid" disabled={!!busy} onClick={() => void restore()}>从回收站恢复</button> : <>
+        <button className="rh-btn is-solid" disabled={!!busy || !dirty || !name.trim()} onClick={() => void save()}>{busy === 'save' ? '保存中…' : '保存'}</button>
+        <button className="rh-btn" disabled={!!busy || !canRef} title={canRef ? '' : '当前档案的世界观还没载入'} onClick={() => void refer()}>引用到当前档案</button>
+        <button className="rh-btn vt-danger" disabled={!!busy} onClick={() => void remove()}>删除</button>
+      </>}
+    </footer>
+  </aside>;
+}
+
+/** Mesh2Motion 编排：改段序、增删段、改时长/融合/速度；融合不得超过相邻片段时长（服务端同样校验）。 */
+function SequenceEditor({ seq, catalog, active, onChange }: { seq: Sequence; catalog: Catalog | null; active: number; onChange: (s: Sequence) => void }) {
+  const clips = catalog?.rigs.find(r => r.rig === seq.rig)?.clips ?? [];
+  const [add, setAdd] = useState('');
+  const set = (i: number, patch: Partial<Step>) => onChange({ ...seq, steps: seq.steps.map((s, k) => k === i ? { ...s, ...patch } : s) });
+  const move = (i: number, d: -1 | 1) => { const s = [...seq.steps]; [s[i], s[i + d]] = [s[i + d], s[i]]; onChange({ ...seq, steps: s }); };
+  const num = (v: string, lo: number, hi: number, fallback: number) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback; };
+  const append = () => { const c = clips.find(x => x.slug === add); if (!c) return; onChange({ ...seq, steps: [...seq.steps, { slug: c.slug, durationSec: Math.max(.5, Math.min(60, c.durationSec || 2)), blendSec: .3, speed: 1, label: c.slug }] }); setAdd(''); };
+  return <section className="vt-sec">
+    <span className="rh-micro">Mesh2Motion CC0 编排 · {seq.steps.length} 段</span>
+    <label className="vt-field">骨架<select value={seq.rig} onChange={e => onChange({ ...seq, rig: e.target.value as Rig, steps: [] })}>{(catalog?.rigs ?? [{ rig: seq.rig }]).map(r => <option key={r.rig} value={r.rig}>{r.rig === 'human' ? '人形 human' : '龙形 dragon'}</option>)}</select></label>
+    <div className="vt-steps">
+      {seq.steps.map((s, i) => <div key={i} className="vt-step" data-active={i === active || undefined}>
+        <div className="vt-step-head"><b>{String(i + 1).padStart(2, '0')}</b>
+          <select aria-label="动作" value={s.slug} onChange={e => set(i, { slug: e.target.value })}>{!clips.some(c => c.slug === s.slug) && <option value={s.slug}>{s.slug}（目录里没有）</option>}{clips.map(c => <option key={c.slug} value={c.slug}>{c.slug}</option>)}</select>
+          <button className="rh-btn" disabled={i === 0} onClick={() => move(i, -1)} aria-label="上移">↑</button>
+          <button className="rh-btn" disabled={i === seq.steps.length - 1} onClick={() => move(i, 1)} aria-label="下移">↓</button>
+          <button className="rh-btn" onClick={() => onChange({ ...seq, steps: seq.steps.filter((_, k) => k !== i) })} aria-label="删除这段">×</button></div>
+        <div className="vt-step-nums">
+          <label>标签<input value={s.label} maxLength={80} onChange={e => set(i, { label: e.target.value })} /></label>
+          <label>时长 s<input type="number" min="0.1" max="60" step="0.1" value={s.durationSec} onChange={e => set(i, { durationSec: num(e.target.value, .1, 60, s.durationSec) })} /></label>
+          <label>融合 s<input type="number" min="0" max={s.durationSec} step="0.05" value={s.blendSec} onChange={e => set(i, { blendSec: num(e.target.value, 0, s.durationSec, s.blendSec) })} /></label>
+          <label>速度<input type="number" min="0.1" max="4" step="0.1" value={s.speed} onChange={e => set(i, { speed: num(e.target.value, .1, 4, s.speed) })} /></label>
+        </div>
+      </div>)}
+    </div>
+    <div className="cw-row"><select aria-label="追加动作" value={add} onChange={e => setAdd(e.target.value)}><option value="">追加一段…</option>{clips.map(c => <option key={c.slug} value={c.slug}>{c.slug}{c.loop ? ' · 循环' : ''}</option>)}</select>
+      <button className="rh-btn" disabled={!add || seq.steps.length >= 32} onClick={append}>＋ 追加</button></div>
+    {!catalog && <small className="vt-note">目录载入中…</small>}
+  </section>;
+}
+
+/** 表演：24fps 节拍条，点选切帧图与五维描述；帧表可编辑后复制使用。 */
+function Performance({ asset, beats, beat, onBeat, schedule, onSchedule, saved }: { asset: VaultAsset; beats: Beat[]; beat: number; onBeat: (i: number) => void; schedule: string; onSchedule: (s: string) => void; saved: string }) {
+  const b = beats[Math.min(beat, beats.length - 1)];
+  const end = Math.max(1, ...beats.map(x => x.endFrame + 1));
+  const img = b ? fileOf(asset, b.imagePath) : null;
+  const [copied, setCopied] = useState(false);
+  return <section className="vt-sec">
+    <span className="rh-micro">表演节拍 · 24fps · {beats.length} 拍</span>
+    <div className="vt-beats" role="tablist">{beats.map((x, i) => <button key={i} role="tab" aria-selected={i === beat} style={{ flexGrow: Math.max(1, x.endFrame - x.startFrame + 1) / end * 100 }} onClick={() => onBeat(i)}><b>{i + 1}</b><small>F{x.startFrame}–{x.endFrame}</small></button>)}</div>
+    {b && <>
+      {img ? <img className="vt-hero" src={img} alt={`第 ${beat + 1} 拍帧图`} /> : <div className="vt-alert">这一拍的帧图 {b.imagePath} 不在资产文件里。</div>}
+      <small className="vt-note">{fmtFrame(b.startFrame)} → {fmtFrame(b.endFrame)}</small>
+      <dl className="vt-dl vt-five">
+        <dt>肢体动作</dt><dd>{b.bodyAction || '—'}</dd>
+        <dt>面部肌肉</dt><dd>{b.facialMuscleCue || '—'}</dd>
+        <dt>视线</dt><dd>{b.gaze || '—'}</dd>
+        <dt>环境交互</dt><dd>{b.envInteraction || '—'}</dd>
+        <dt>动机</dt><dd>{b.motivation || '—'}</dd>
+        <dt>本拍 Prompt</dt><dd>{b.beatPrompt || '—'}</dd>
+      </dl>
+    </>}
+    <label className="vt-field">Deforum 帧表（frameSchedule）<textarea className="vt-mono" rows={6} value={schedule} onChange={e => { onSchedule(e.target.value); setCopied(false); }} /></label>
+    <div className="cw-row">
+      <button className="rh-btn" onClick={() => void navigator.clipboard.writeText(schedule).then(() => setCopied(true))}>{copied ? '已复制' : '复制帧表'}</button>
+      {schedule !== saved && <button className="rh-btn" onClick={() => onSchedule(saved)}>还原</button>}
+    </div>
+    <small className="vt-note">帧表随拆解结果保存；这里的修改用于复制到下游工具，不会写回公共库。</small>
+  </section>;
+}
