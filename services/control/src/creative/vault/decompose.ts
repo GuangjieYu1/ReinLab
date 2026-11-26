@@ -318,8 +318,8 @@ const SYSTEM = `你是 ReinLab 的视频拆解与资产入库专家。你会收�
 performance 轨遵循 daVinci-MagiHuman 可执行的动力学写法 + M-ACM 五维（肢体动作、微表情、视线、环境交互、动机），
 禁止「开心/紧张/优雅」这类抽象情绪词；中远景没有近脸细节时必须如实写「中远景未见近脸细节」。
 frameSchedule 用 Deforum 24fps 帧号表：0: "..." , 24: "..."。
-motion 轨如果 requestedMotionEngine 是 mesh2motion，必须从给定真实 slug 里选 1~4 段，字段为
-{"sequence":[{"slug":"...","durationSec":1.5,"blendSec":0.2,"speed":1,"label":"中文短标"}]}。
+motion 轨如果 requestedMotionEngine 是 mesh2motion，必须声明 "rig":"human"|"dragon"（默认 "human"），并严格只从该 rig 对应清单里选 1~4 段，绝不混用另一骨架的 slug，字段为
+{"rig":"human","sequence":[{"slug":"...","durationSec":1.5,"blendSec":0.2,"speed":1,"label":"中文短标"}]}。
 camera 轨的数值以输入采样为准，不要改；只需要给 title/prompt。
 JSON 形状：
 {"character":{"title":"","prompt":""},"scene":{"title":"","prompt":""},
@@ -415,16 +415,43 @@ const validateTrackResults = async (
         const rawSteps = parsed?.motion?.sequence;
         if (!Array.isArray(rawSteps) || !rawSteps.length)
           throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Mesh2Motion 动作轨没有返回可用的 sequence。');
+        const catalog = await meshCatalog(deps.mesh2motion);
+        const byRig = new Map(catalog.rigs.map((r) => [r.rig, new Set(r.clips.map((c) => c.slug))]));
+        const rawSlugs = rawSteps.map((step: any) => String(step?.slug ?? '').trim());
+        const humanSet = byRig.get('human') ?? new Set<string>();
+        const dragonSet = byRig.get('dragon') ?? new Set<string>();
+        const declaredRig = parsed?.motion?.rig === 'dragon' ? 'dragon' : parsed?.motion?.rig === 'human' ? 'human' : null;
+        const rig: 'human' | 'dragon' =
+          declaredRig ??
+          (rawSlugs.every((s) => dragonSet.has(s) && !humanSet.has(s)) ? 'dragon' : 'human');
+        const validSet = byRig.get(rig) ?? humanSet;
+        const fallbackSlug =
+          ['idle', 'walk', 'fly-flap', ...validSet].find((s) => validSet.has(s)) ?? [...validSet][0]!;
+        let prevDur = 60;
+        const normalizedSteps = rawSteps.slice(0, 8).map((step: any, index: number) => {
+          const rawSlug = String(step?.slug ?? '').trim();
+          const slug = validSet.has(rawSlug) ? rawSlug : fallbackSlug;
+          const durRaw = Number(step?.durationSec);
+          const durationSec = Number.isFinite(durRaw) && durRaw > 0 ? Math.min(60, Math.max(0.3, durRaw)) : 1.5;
+          const speedRaw = Number(step?.speed);
+          const speed = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.min(4, Math.max(0.25, speedRaw)) : 1;
+          const blendRaw = Number(step?.blendSec);
+          const maxBlend = index === 0 ? Math.min(durationSec, 1) : Math.min(prevDur, durationSec);
+          const blendSec =
+            Number.isFinite(blendRaw) && blendRaw >= 0 ? Math.min(maxBlend, blendRaw) : Math.min(0.25, maxBlend);
+          prevDur = durationSec;
+          return {
+            slug,
+            durationSec: Number(durationSec.toFixed(2)),
+            blendSec: Number(blendSec.toFixed(2)),
+            speed: Number(speed.toFixed(2)),
+            label: str(step?.label, 80) || slug,
+          };
+        });
         const sequence = await compileMesh2Motion(deps.mesh2motion, {
           engine: 'mesh2motion',
-          rig: 'human',
-          steps: rawSteps.map((step: any) => ({
-            slug: String(step?.slug ?? ''),
-            durationSec: Number(step?.durationSec),
-            blendSec: Number(step?.blendSec ?? 0),
-            speed: Number(step?.speed ?? 1),
-            label: String(step?.label ?? ''),
-          })),
+          rig,
+          steps: normalizedSteps,
         });
         results.push({
           track,

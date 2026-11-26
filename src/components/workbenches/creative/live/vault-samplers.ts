@@ -76,11 +76,19 @@ export async function videoDuration(url: string) {
 }
 
 // ── 同源依赖按需加载（同一页只加载一次，失败允许重试） ──
+// Vite 开发服会拦截指向 public/ 的原生 import() 并弹红框；通过 fetch + Blob URL 绕过开发期转译，开发与生产行为一致。
+async function importPublicEsm(path: string): Promise<any> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const res = await fetch(path);
+  if (!res.ok) throw new Error(`加载同源依赖失败（${res.status}）：${path}`);
+  const blobUrl = URL.createObjectURL(new Blob([await res.text()], { type: 'text/javascript' }));
+  try { return await import(/* @vite-ignore */ blobUrl); } finally { URL.revokeObjectURL(blobUrl); }
+}
+
 type Mp = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 let mpPromise: Promise<{ mp: Mp; vision: unknown }> | null = null;
 function mediapipe() {
   mpPromise ??= (async () => {
-    const mp = await import(/* @vite-ignore */ MP_BUNDLE);
+    const mp = await importPublicEsm(MP_BUNDLE);
     return { mp, vision: await mp.FilesetResolver.forVisionTasks(MP_WASM) };
   })().catch(e => { mpPromise = null; throw e; });
   return mpPromise;
@@ -97,7 +105,7 @@ async function createTask(kind: 'PoseLandmarker' | 'FaceLandmarker', options: Re
 let posePromise: Promise<Mp> | null = null, facePromise: Promise<Mp> | null = null, kalidokitPromise: Promise<Mp> | null = null;
 const poseTask = () => (posePromise ??= createTask('PoseLandmarker', { runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: .4, minPosePresenceConfidence: .4, minTrackingConfidence: .4 }, POSE_MODEL).catch(e => { posePromise = null; throw e; }));
 const faceTask = () => (facePromise ??= createTask('FaceLandmarker', { runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: .35, minFacePresenceConfidence: .35, minTrackingConfidence: .35 }, FACE_MODEL).catch(e => { facePromise = null; throw e; }));
-const kalidokit = () => (kalidokitPromise ??= import(/* @vite-ignore */ KALIDOKIT).catch(e => { kalidokitPromise = null; throw e; }));
+const kalidokit = () => (kalidokitPromise ??= importPublicEsm(KALIDOKIT).catch(e => { kalidokitPromise = null; throw e; }));
 // detectForVideo 要求时间戳在同一个任务上单调递增：每次扫描往后挪一整段。
 let tsCursor = 1000;
 const nextBase = (durationSec: number) => { const base = tsCursor; tsCursor += Math.ceil(durationSec * 1000) + 2000; return base; };
