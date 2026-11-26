@@ -18,13 +18,15 @@ export async function monthlyBudgetSnapshot(client: pg.PoolClient) {
     (select coalesce(sum(greatest(amount_cny,spent_cny)),0)::text from budget_allocation where parent_id is null and period=$1) occupied,
     (select count(*)::int from budget_hold where state='unpriced' and period=$1) unknown,
     (select coalesce(sum(actual_quota),0)::text from budget_hold where period=$1) quota,
-    (select coalesce(sum(actual_gpu_seconds),0)::text from budget_hold where period=$1) gpu
+    (select coalesce(sum(actual_gpu_seconds),0)::text from budget_hold where period=$1) gpu,
+    (select coalesce(sum(reserved_cny),0)::text from vault_decomposition
+      where account_id=nullif(current_setting('app.account_id',true),'')::uuid and reserved_cny>0) vault
     from account where id=nullif(current_setting('app.account_id',true),'')::uuid`,
       [period],
     );
   if (!result.rowCount) throw denied();
   const row = result.rows[0],
-    available = micros(row.cap) - micros(row.occupied);
+    available = micros(row.cap) - micros(row.occupied) - micros(row.vault ?? 0);
   return MonthlyBudget.parse({
     period,
     monthlyLimitCny: cny(row.cap),

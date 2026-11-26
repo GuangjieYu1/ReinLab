@@ -896,10 +896,18 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   });
 
   app.post('/v1/creative/assets/:assetId/restore', async (c) => {
-    await database.withAccount(c.get('accountId'), async (client) => {
-      await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
-      await restoreAsset(client, c.req.param('assetId'));
-    });
+    try {
+      await database.withAccount(c.get('accountId'), async (client) => {
+        await assetDossier(client, c.get('accountId'), c.req.param('assetId'));
+        await restoreAsset(client, c.req.param('assetId'));
+      });
+    } catch (error) {
+      throw new ApiFailure(
+        (error as { code?: string }).code ?? 'INVALID_INPUT',
+        ((error as { status?: number }).status ?? 400) as never,
+        (error as Error).message,
+      );
+    }
     return c.json({ ok: true });
   });
 

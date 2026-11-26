@@ -3,8 +3,9 @@
 // 冲突、路程、故事时间换算、出处状态、版本组合全部由服务端算，前端不推断。
 
 import type { GeoJSON, LngLat } from './explore';
+import type { V3 } from './vault';
 
-export type { GeoJSON, LngLat };
+export type { GeoJSON, LngLat, V3 };
 
 export type CreativeIso = string;
 /** 金额：用量未知 → { value:null, known:false }，不记 0。 */
@@ -772,8 +773,6 @@ export type PersonAsset = {
 };
 
 // ── 白模与镜头（MVP-3，契约 §13.3）──────────────
-export type V3 = [number, number, number];
-
 export type WhiteboxPrim = {
   id: string;
   kind: 'box' | 'cylinder' | 'prism';

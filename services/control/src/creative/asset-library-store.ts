@@ -314,6 +314,15 @@ export async function renameAsset(
 }
 
 export async function softDeleteAsset(client: pg.PoolClient, assetId: string, force: boolean): Promise<{ refs: { label: string; role: string }[] } | null> {
+  // 42：和公共库删除/恢复保持同一把锁顺序——先锁源 vault 行，再改 41 素材。
+  await client.query(
+    `select v.account_id, v.id from vault_asset v
+       join vault_ref r on r.account_id=v.account_id and r.vault_id=v.id
+      where r.local_asset_id=$1
+      order by v.account_id, v.id
+      for update of v`,
+    [assetId],
+  );
   const refs = (
     await client.query<{ label: string; role: string }>('select label, role from asset_ref where asset_id=$1', [assetId])
   ).rows;
@@ -323,6 +332,23 @@ export async function softDeleteAsset(client: pg.PoolClient, assetId: string, fo
 }
 
 export async function restoreAsset(client: pg.PoolClient, assetId: string): Promise<void> {
+  // 42：恢复引用素材前先锁源公共资产；源已回收就提示先恢复公共资产。
+  const sources = (
+    await client.query<{ name: string; status: string }>(
+      `select v.name, v.status from vault_asset v
+         join vault_ref r on r.account_id=v.account_id and r.vault_id=v.id
+        where r.local_asset_id=$1
+        order by v.account_id, v.id
+        for update of v`,
+      [assetId],
+    )
+  ).rows;
+  const deleted = sources.find((source) => source.status === 'deleted');
+  if (deleted)
+    throw Object.assign(new Error(`公共资产「${deleted.name}」已回收，请先恢复公共资产再恢复这条引用。`), {
+      code: 'ASSET_DELETED',
+      status: 409,
+    });
   await client.query("update asset set status='active', updated_at=now() where id=$1", [assetId]);
 }
 

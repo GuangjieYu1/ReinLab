@@ -489,7 +489,22 @@ const app = await createApp({
   ...(creativeAdvisor ? { creativeAdvisor } : {}),
   ...(creativeImpactScan ? { creativeImpactScan } : {}),
   ...(creativeAssistant ? { creativeAssistant } : {}),
-  creativeVision: localSecrets.ARK_API_KEY ? { apiKey: localSecrets.ARK_API_KEY, ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}) } : null,
+  creativeVision: localSecrets.ARK_API_KEY
+    ? {
+        apiKey: localSecrets.ARK_API_KEY,
+        ...(localSecrets.ARK_VISION_MODEL ? { model: localSecrets.ARK_VISION_MODEL } : {}),
+        // 42：拆解预算按峰值费率保守估算；local.env 可覆盖，缺省用方舟视觉的保守上限。
+        pricing: {
+          inputPerMillion: Number.isFinite(Number(localSecrets.ARK_VISION_INPUT_CNY_PER_MILLION))
+            ? Number(localSecrets.ARK_VISION_INPUT_CNY_PER_MILLION)
+            : 3,
+          outputPerMillion: Number.isFinite(Number(localSecrets.ARK_VISION_OUTPUT_CNY_PER_MILLION))
+            ? Number(localSecrets.ARK_VISION_OUTPUT_CNY_PER_MILLION)
+            : 9,
+        },
+      }
+    : null,
+  creativeVault: { recoverOnStart: true },
   creativeWeb: creativeRouteKey ? { baseUrl: 'https://api.deepseek.com', apiKey: creativeRouteKey } : null,
   creativeDownload: {
     ytDlpPath: process.env.REINLAB_YTDLP ?? '/opt/homebrew/bin/yt-dlp',

@@ -26,6 +26,7 @@ import { registerDelegationApi } from "./delegation-api";
 import { registerDossierApi } from "./dossier-api";
 import { publishOps, registerExploreApi } from "./explore-api";
 import { registerCreativeApi } from "./creative-api";
+import { registerVaultApi } from "./vault-api";
 import { createUploads, type Uploads } from "../explore/uploads";
 import { localPhotoStore, type PhotoStore } from "../explore/photo-store";
 import { publishAccountEvent } from "../dossier/service";
@@ -104,8 +105,10 @@ export async function createApp(options: {
   creativeDownload?: import("../creative/download").DownloadDeps;
   /** DeepSeek Search / Fetch（§15.4，和路线 agent 同一把 key）。 */
   creativeWeb?: { baseUrl: string; apiKey: string } | null;
-  /** 能看图的模型（look）。 */
-  creativeVision?: { apiKey: string; model?: string } | null;
+  /** 能看图的模型（look / 42 五轨拆解）。 */
+  creativeVision?: import("../creative/breakdown-vlm").VisionConfig | null;
+  /** 42 公共资产库：文件仓/镜像/上游与 Mesh2Motion 固定清单（测试注入）。 */
+  creativeVault?: import("./vault-api").VaultApiOptions;
   /** 29 号：自然语言规则判定。 */
   creativeRuleJudge?: import("../creative/rule-judge").JudgeDeps;
   /** 创作台路网导入的取数通道；缺省真实 Overpass。 */
@@ -137,6 +140,10 @@ export async function createApp(options: {
   const tooLarge = (c: any) =>
     c.json({ code: "PAYLOAD_TOO_LARGE", message: "请求内容过大。" }, 413);
   const smallBody = bodyLimit({ maxSize: 1024 * 1024, onError: tooLarge });
+  // 42：五轨拆解要一次收下含 base64 的整个 JSON（最多 6×256 KiB 原图 + 遥测），只精确放行这一条。
+  const largeBody = bodyLimit({ maxSize: 16 * 1024 * 1024, onError: tooLarge });
+  const isVaultDecompositionPath = (method: string, pathname: string) =>
+    method === "POST" && pathname === "/v1/creative/vault/decompositions";
   // 照片续传是分块流式接收：tus 自己按 8 MB 分片处理，这里不能再按整包截断。
   const isUploadsPath = (pathname: string) => /^\/v1\/explore\/uploads(\/|$)/.test(pathname);
   // 分镜预演是 multipart（视频 + 首帧），bodyLimit 会吃掉 multipart 流，这里整段跳过、由路由自己限量。
@@ -148,6 +155,7 @@ export async function createApp(options: {
   app.use("/v1/*", (c, next) => {
     const pathname = new URL(c.req.url).pathname;
     if (isUploadsPath(pathname)) return next();
+    if (isVaultDecompositionPath(c.req.method, pathname)) return largeBody(c, next);
     if (c.req.method === "POST" && isShotPreviewPath(pathname)) return next();
     if (c.req.method === "POST" && /^\/v1\/explore\/plans\/[^/]+\/(refs|snapshots)$/.test(pathname))
       return imageBody(c, next);
@@ -176,6 +184,7 @@ export async function createApp(options: {
       !/^\/v1\/explore\/plans\/[^/]+\/photos\/[^/]+$/.test(pathname) &&
       !/^\/v1\/creative\/asset-library\//.test(pathname) &&
       !/^\/v1\/creative\/assets\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/creative\/vault\/assets\/[^/]+$/.test(pathname) &&
       !/^\/v1\/settings\/providers\/[^/]+$/.test(pathname) &&
       !/^\/v1\/creative\/browser\/sites(\/|$)/.test(pathname)
     )
@@ -244,6 +253,10 @@ export async function createApp(options: {
     exploreStorage: options.exploreStorage,
     pdfFontFile: options.pdfFontFile,
     offlineFetch: options.offlineFetch,
+  });
+  registerVaultApi(app, database, {
+    ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+    ...(options.creativeVault ?? {}),
   });
   registerCreativeApi(app, database, {
     ...(options.creativeRouteInference ? { routeInference: options.creativeRouteInference } : {}),

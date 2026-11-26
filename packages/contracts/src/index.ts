@@ -640,6 +640,33 @@ export type * from './dossier';
 export type * from './explore';
 export type * from './swarm';
 export type * from './creative';
+// 42：Track / Pose 与创作台路线、探索台姿态同名；保留既有名字，公共库用 VaultTrack / VaultPose。
+export type {
+  VaultType,
+  Cost,
+  Rig,
+  Step,
+  Sequence,
+  V3,
+  CameraKey,
+  Beat,
+  Motion,
+  VaultContent,
+  VaultSummary,
+  VaultFile,
+  VaultRef,
+  VaultAsset,
+  VaultCreate,
+  VaultPatch,
+  Search,
+  SearchResult,
+  Catalog,
+  Compile,
+  Decompose,
+  VaultError,
+  Job,
+} from './vault';
+export type { Track as VaultTrack, Pose as VaultPose } from './vault';
 export * from './furniture';
 export * from './figures';
 export * from './explore-poses';

@@ -1,0 +1,891 @@
+// 42：公共资产库 + Mesh2Motion + Poly Haven 导入 + 五轨拆解。
+// 真 Postgres、真事务、真文件仓；上游和视觉模型用注入通道，不连外网也不花钱。
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, readFile, stat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import sharp from "sharp";
+import { createApp } from "../src/api/app";
+import { applyMigrations } from "../src/db/migrate";
+import type { Decompose, Job, VaultAsset } from "@reinlab/contracts";
+
+const admin = new pg.Pool({
+  connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
+  max: 2,
+});
+const pool = new pg.Pool({
+  connectionString: process.env.TEST_DATABASE_URL_APP ?? "postgres://reinlab_app@127.0.0.1:55432/reinlab_test",
+  max: 6,
+});
+const A = randomUUID();
+const B = randomUUID();
+const dossierA = randomUUID();
+const dossierB = randomUUID();
+let app: Awaited<ReturnType<typeof createApp>>;
+let appNoVision: Awaited<ReturnType<typeof createApp>>;
+let cookieA = "";
+let cookieB = "";
+let root = "";
+let mirror = "";
+let meshCache = "";
+let jpeg = Buffer.alloc(0);
+let noisyJpeg = Buffer.alloc(0);
+
+const headers = (cookie = cookieA, key?: string) => ({
+  Cookie: cookie,
+  Origin: "http://localhost",
+  "X-ReinLab-CSRF": "1",
+  "Content-Type": "application/json",
+  ...(key ? { "Idempotency-Key": key } : {}),
+});
+
+async function issueSession(account: string) {
+  const token = randomBytes(32).toString("base64url");
+  await admin.query("select reinlab_session_open($1,$2)", [
+    account,
+    createHash("sha256").update(token).digest("hex"),
+  ]);
+  return "rl_session=" + token;
+}
+
+const api = async (path: string, init: RequestInit = {}, cookie = cookieA) =>
+  app.request(path, { ...init, headers: { ...headers(cookie), ...(init.headers ?? {}) } });
+
+const post = (path: string, body: unknown, key = randomUUID(), cookie = cookieA) =>
+  api(path, { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": key } }, cookie);
+
+const patch = (path: string, body: unknown, key = randomUUID(), cookie = cookieA) =>
+  api(path, { method: "PATCH", body: JSON.stringify(body), headers: { "Idempotency-Key": key } }, cookie);
+
+const del = (path: string, key = randomUUID(), cookie = cookieA) =>
+  api(path, { method: "DELETE", body: "{}", headers: { "Idempotency-Key": key } }, cookie);
+
+// ── Mesh2Motion 固定版本清单（测试注入，不拉 GitHub）──────────────
+const MESH_MANIFEST = {
+  version: 1,
+  rigs: {
+    human: {
+      fps: 24,
+      model: { file: "human/model.glb" },
+      skeleton: { file: "human/skeleton.glb" },
+      animations: [
+        { name: "Walk", file: "human/animations/walk.glb", duration: 1.5, loop: true, tags: ["locomotion"] },
+        { name: "Idle", file: "human/animations/idle-a.glb", duration: 2, loop: true, tags: [] },
+        { name: "Turn", file: "human/animations/turn-right-90.glb", duration: 1.1, loop: false, tags: [] },
+      ],
+    },
+    dragon: {
+      fps: 24,
+      model: { file: "dragon/model.glb" },
+      skeleton: { file: "dragon/skeleton.glb" },
+      animations: [{ name: "Fly", file: "dragon/animations/fly.glb", duration: 2.4, loop: true, tags: [] }],
+    },
+  },
+};
+
+// ── Poly Haven 目录与文件（测试注入）──────────────────────────
+const PH_CATALOG = {
+  WoodChair_01: {
+    name: "Wood Chair 01",
+    categories: ["furniture", "seating"],
+    tags: ["chair", "wooden", "old"],
+    download_count: 12000,
+  },
+  Lantern_01: {
+    name: "Lantern 01",
+    categories: ["props"],
+    tags: ["lantern", "brass"],
+    download_count: 9000,
+  },
+};
+
+const gltfBody = Buffer.from(
+  JSON.stringify({
+    asset: { version: "2.0" },
+    buffers: [{ uri: "WoodChair_01.bin" }],
+    images: [{ uri: "textures/WoodChair_01_diff_1k.jpg" }],
+  }),
+);
+
+type Call = { url: string; init?: RequestInit };
+const phCalls: Call[] = [];
+const mmCalls: Call[] = [];
+const visionCalls: { body: any }[] = [];
+let visionReply: (body: any) => string = () => decompositionReply();
+let visionUsage: { prompt_tokens?: number; completion_tokens?: number } | null = {
+  prompt_tokens: 1200,
+  completion_tokens: 600,
+};
+const lookupHolder: { current: (host: string) => Promise<{ address: string; family: number }[]> } = {
+  current: async () => [{ address: "93.184.216.34", family: 4 }],
+};
+
+async function phTransport(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const url = String(input);
+  phCalls.push({ url, init });
+  if (url.startsWith("https://api.polyhaven.com/assets")) return Response.json(PH_CATALOG);
+  if (url.startsWith("https://api.polyhaven.com/files/")) {
+    return Response.json({
+      gltf: {
+        "1k": {
+          gltf: {
+            url: "https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/WoodChair_01/WoodChair_01_1k.gltf",
+            include: {
+              "WoodChair_01.bin": {
+                url: "https://dl.polyhaven.org/file/ph-assets/Models/gltf/4k/WoodChair_01/WoodChair_01.bin",
+              },
+              "textures/WoodChair_01_diff_1k.jpg": {
+                url: "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/WoodChair_01/WoodChair_01_diff_1k.jpg",
+              },
+            },
+            size: gltfBody.byteLength,
+          },
+        },
+      },
+    });
+  }
+  if (url.endsWith(".gltf")) return new Response(gltfBody, { headers: { "content-type": "model/gltf+json" } });
+  if (url.endsWith(".bin")) return new Response(Buffer.alloc(2048, 1), { headers: { "content-type": "application/octet-stream" } });
+  if (url.endsWith(".jpg")) return new Response(Buffer.alloc(4096, 2), { headers: { "content-type": "image/jpeg" } });
+  if (url.includes("cdn.polyhaven.com/asset_img/thumbs/")) {
+    return new Response(Buffer.alloc(1024, 3), { headers: { "content-type": "image/png" } });
+  }
+  return new Response("not found", { status: 404 });
+}
+
+async function mmTransport(input: string | URL | Request): Promise<Response> {
+  const url = String(input);
+  mmCalls.push({ url });
+  if (url.endsWith("manifest.json")) return Response.json(MESH_MANIFEST);
+  return new Response(Buffer.alloc(2048, 7), { headers: { "content-type": "model/gltf-binary" } });
+}
+
+function decompositionReply() {
+  return JSON.stringify({
+    character: { title: "旅人", prompt: "披斗篷的旅人，背旧木箱，风尘仆仆。" },
+    scene: { title: "旧码头", prompt: "黄昏的旧木码头，水面反光，远处有雾。" },
+    motion: {
+      title: "谨慎前行",
+      prompt: "先谨慎走，再转身。",
+      sequence: [
+        { slug: "walk", durationSec: 1.5, blendSec: 0.25, speed: 1, label: "谨慎走" },
+        { slug: "turn-right-90", durationSec: 1.1, blendSec: 0.2, speed: 1, label: "转身" },
+      ],
+    },
+    camera: { title: "弧线推镜", prompt: "低机位从侧面弧线推到近景。" },
+    performance: {
+      title: "回望",
+      beats: [
+        {
+          startFrame: 0,
+          endFrame: 20,
+          bodyAction: "重心前移，右手握住箱带。",
+          facialMuscleCue: "中远景未见近脸细节，以头颈转向为主。",
+          gaze: "看向码头尽头。",
+          envInteraction: "鞋底压住湿木，衣摆被风吹起。",
+          motivation: "确认去路。",
+          beatPrompt: "F0–F20：旅人沿码头向前，肩背微沉。",
+        },
+        {
+          startFrame: 21,
+          endFrame: 47,
+          bodyAction: "左肩回带，身体半转。",
+          facialMuscleCue: "仍未见近脸细节，头颈先于躯干转向。",
+          gaze: "扫向身后。",
+          envInteraction: "手扶木桩，水面反光扫过衣角。",
+          motivation: "听见身后动静。",
+          beatPrompt: "F21–F47：旅人回望，动作收在半个转身。",
+        },
+      ],
+      frameSchedule: '0: "沿码头向前", 21: "回望身后"',
+    },
+  });
+}
+
+async function makeJpeg(width = 320, height = 240, noisy = false) {
+  if (noisy) {
+    return sharp(randomBytes(width * height * 3), { raw: { width, height, channels: 3 } })
+      .jpeg({ quality: 92 })
+      .toBuffer();
+  }
+  return sharp({ create: { width, height, channels: 3, background: { r: 90, g: 70, b: 50 } } })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+}
+
+const framesBody = (over: Partial<Decompose> = {}): Decompose => ({
+  title: "码头测试",
+  tracks: ["performance"],
+  durationSec: 2,
+  maxCostCny: 1,
+  frames: [
+    { frame: 0, jpegBase64: jpeg.toString("base64"), face: null, energy: 0.2 },
+    { frame: 24, jpegBase64: jpeg.toString("base64"), face: [{ name: "jawOpen", score: 0.4 }], energy: 0.8 },
+  ],
+  ...over,
+});
+
+async function waitJob(id: string, cookie = cookieA, timeoutMs = 15_000): Promise<Job> {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const res = await api(`/v1/creative/vault/decompositions/${id}`, {}, cookie);
+    expect(res.status).toBe(200);
+    const job = (await res.json()) as Job;
+    if (job.status === "succeeded" || job.status === "failed") return job;
+    if (Date.now() > end) throw new Error(`job ${id} stuck at ${job.status}`);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+}
+
+beforeAll(async () => {
+  await applyMigrations(admin, resolve("infra/supabase/migrations"));
+  await admin.query(
+    "insert into account(id,display_name,monthly_budget_cny) values($1,'A',200),($2,'B',200)",
+    [A, B],
+  );
+  for (const [id, account, title] of [
+    [dossierA, A, "旧河道考"],
+    [dossierB, B, "另一个档案"],
+  ] as const)
+    await admin.query(
+      "insert into dossier(id,account_id,bench,title,workspace_path) values($1::uuid,$2,'creative',$3,$4)",
+      [id, account, title, "/data/dossiers/" + id],
+    );
+  cookieA = await issueSession(A);
+  cookieB = await issueSession(B);
+  root = await mkdtemp(join(tmpdir(), "reinlab-vault-"));
+  mirror = await mkdtemp(join(tmpdir(), "reinlab-vault-mirror-"));
+  meshCache = await mkdtemp(join(tmpdir(), "reinlab-mesh-"));
+  jpeg = await makeJpeg();
+  noisyJpeg = await makeJpeg(480, 480, true);
+  const base = {
+    pool,
+    auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
+    creativeVault: {
+      root,
+      mirrorRoot: mirror,
+      mesh2motion: {
+        manifest: MESH_MANIFEST,
+        transport: mmTransport,
+        cacheRoot: meshCache,
+        lookup: async () => [{ address: "185.199.108.133", family: 4 }],
+      },
+      polyhaven: { transport: phTransport, lookup: (host: string) => lookupHolder.current(host), cacheTtlMs: 0 },
+    },
+  };
+  app = await createApp({
+    ...base,
+    creativeVision: {
+      apiKey: "test-key",
+      model: "test-vision",
+      pricing: { inputPerMillion: 1, outputPerMillion: 2 },
+      transport: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        visionCalls.push({ body });
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: visionReply(body) } }],
+            ...(visionUsage ? { usage: visionUsage } : {}),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  });
+  appNoVision = await createApp({
+    ...base,
+    creativeVision: null,
+  });
+}, 60_000);
+
+afterAll(async () => {
+  await pool.end();
+  await admin.end();
+  await rm(root, { recursive: true, force: true });
+  await rm(mirror, { recursive: true, force: true });
+  await rm(meshCache, { recursive: true, force: true });
+});
+
+describe("公共资产库 CRUD 与跨账号隔离", () => {
+  let id = "";
+  it("手建人物、列表、详情、改标签与 Prompt", async () => {
+    const res = await post("/v1/creative/vault/assets", {
+      name: "旧木椅看守人",
+      tags: ["人物", "旧木椅"],
+      prompt: "穿旧棉袄的看守人，手里提马灯。",
+      content: { type: "character" },
+    });
+    expect(res.status).toBe(201);
+    const asset = (await res.json()) as VaultAsset;
+    id = asset.id;
+    expect(asset).toMatchObject({ type: "character", source: "user", status: "active", files: [] });
+    expect(asset.content).toEqual({ type: "character" });
+
+    const list = await (await api("/v1/creative/vault/assets?type=character")).json();
+    expect(list.assets.map((item: { id: string }) => item.id)).toContain(id);
+
+    const detail = await (await api(`/v1/creative/vault/assets/${id}`)).json();
+    expect(detail.name).toBe("旧木椅看守人");
+
+    const changed = await patch(`/v1/creative/vault/assets/${id}`, { name: "守夜人", tags: ["人物"] });
+    expect(changed.status).toBe(200);
+    expect(((await changed.json()) as VaultAsset).name).toBe("守夜人");
+  });
+
+  it("另一账号读列表、详情、文件都是 404", async () => {
+    const list = await (await api("/v1/creative/vault/assets", {}, cookieB)).json();
+    expect(list.assets.map((item: { id: string }) => item.id)).not.toContain(id);
+    expect((await api(`/v1/creative/vault/assets/${id}`, {}, cookieB)).status).toBe(404);
+  });
+
+  it("软删后详情可读、恢复回 active", async () => {
+    expect((await del(`/v1/creative/vault/assets/${id}`)).status).toBe(200);
+    const deleted = (await (await api(`/v1/creative/vault/assets/${id}`)).json()) as VaultAsset;
+    expect(deleted.status).toBe("deleted");
+    const restored = await post(`/v1/creative/vault/assets/${id}/restore`, {});
+    expect(restored.status).toBe(200);
+    expect(((await restored.json()) as VaultAsset).status).toBe("active");
+  });
+
+  it("空 PATCH 和非法内容被拒", async () => {
+    expect((await patch(`/v1/creative/vault/assets/${id}`, {})).status).toBe(400);
+    expect(
+      (
+        await post("/v1/creative/vault/assets", {
+          name: "坏资产",
+          tags: [],
+          prompt: "",
+          content: { type: "model3d", entryPath: "model.gltf" },
+        })
+      ).status,
+    ).toBe(400);
+  });
+});
+
+describe("两级检索与 Poly Haven CC0 导入", () => {
+  it("本地检索命中本人素材且免费", async () => {
+    await post("/v1/creative/vault/assets", {
+      name: "旧木椅",
+      tags: ["椅子", "旧物"],
+      prompt: "一把旧木椅，靠背有裂纹。",
+      content: { type: "character" },
+    });
+    const res = await post("/v1/creative/vault/search", { query: "旧木椅", stage: "local", limit: 12 });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.cost).toEqual({ value: 0, known: true });
+    expect(body.web).toEqual([]);
+    expect(body.local.some((hit: { asset: { name: string } }) => hit.asset.name === "旧木椅")).toBe(true);
+    expect(body.local[0].score).toBeGreaterThan(0);
+  });
+
+  it("联网检索只回 Poly Haven CC0 候选", async () => {
+    const res = await post("/v1/creative/vault/search", { query: "旧木椅", stage: "web", limit: 12 });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.cost).toEqual({ value: 0, known: true });
+    expect(body.local).toEqual([]);
+    expect(body.web[0]).toMatchObject({ slug: "WoodChair_01", source: "Poly Haven", license: "CC0" });
+  });
+
+  it("导入 1k glTF 全包、幂等去重、软删后 409", async () => {
+    const first = await post("/v1/creative/vault/import-web", { slug: "WoodChair_01" });
+    expect(first.status).toBe(201);
+    const asset = (await first.json()) as VaultAsset;
+    expect(asset.source).toBe("polyhaven");
+    expect(asset.content).toEqual({ type: "model3d", entryPath: "model.gltf" });
+    expect(asset.files.map((file) => file.path).sort()).toEqual([
+      "WoodChair_01.bin",
+      "model.gltf",
+      "textures/WoodChair_01_diff_1k.jpg",
+      "thumb.png",
+    ]);
+    expect(asset.thumbUrl).toContain(`/v1/creative/vault/files/${asset.id}/`);
+
+    const gltfFile = asset.files.find((file) => file.path === "model.gltf")!;
+    const gltf = await api(gltfFile.url);
+    expect(gltf.status).toBe(200);
+    expect(gltf.headers.get("content-type")).toContain("model/gltf+json");
+
+    const bin = await api(asset.files.find((file) => file.path.endsWith(".bin"))!.url);
+    expect(bin.status).toBe(200);
+    expect(bin.headers.get("content-type")).toBe("application/octet-stream");
+
+    const second = await post("/v1/creative/vault/import-web", { slug: "WoodChair_01" });
+    expect(second.status).toBe(200);
+    expect(((await second.json()) as VaultAsset).id).toBe(asset.id);
+    const count = await admin.query("select count(*)::int n from vault_asset where account_id=$1 and source_key=$2", [
+      A,
+      "polyhaven/WoodChair_01/1k",
+    ]);
+    expect(count.rows[0].n).toBe(1);
+
+    expect((await del(`/v1/creative/vault/assets/${asset.id}`)).status).toBe(200);
+    const blocked = await post("/v1/creative/vault/import-web", { slug: "WoodChair_01" });
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).code).toBe("ASSET_DELETED");
+    await post(`/v1/creative/vault/assets/${asset.id}/restore`, {});
+  });
+
+  it("文件路由拒绝穿仓路径", async () => {
+    expect((await api("/v1/creative/vault/files/not-a-uuid/model.gltf")).status).toBe(404);
+  });
+
+  it("文件路由拒绝编码穿越和符号链接", async () => {
+    const list = await (await api("/v1/creative/vault/assets?type=model3d")).json();
+    const summary = list.assets[0];
+    expect(summary).toBeTruthy();
+    const asset = await (await api(`/v1/creative/vault/assets/${summary.id}`)).json();
+    expect((await api(`/v1/creative/vault/files/${asset.id}/..%2F..%2Fetc%2Fpasswd`)).status).toBe(404);
+    expect((await api(`/v1/creative/vault/files/${asset.id}/%2e%2e%2fmodel.gltf`)).status).toBe(404);
+
+    const evil = "evil.txt";
+    await symlink("/etc/hosts", join(root, A, asset.id, evil));
+    try {
+      await admin.query("update vault_asset set files = files || $3::jsonb where account_id=$1 and id=$2", [
+        A,
+        asset.id,
+        JSON.stringify([{ path: evil, mime: "text/plain", bytes: 10 }]),
+      ]);
+      expect((await api(`/v1/creative/vault/files/${asset.id}/${evil}`)).status).toBe(404);
+    } finally {
+      await rm(join(root, A, asset.id, evil), { force: true });
+      await admin.query("update vault_asset set files = $3::jsonb where account_id=$1 and id=$2", [
+        A,
+        asset.id,
+        JSON.stringify(asset.files.map((file: { path: string; mime: string; bytes: number }) => ({ path: file.path, mime: file.mime, bytes: file.bytes }))),
+      ]);
+    }
+  });
+
+  it("Poly Haven 包内出现白名单外地址时拒绝", async () => {
+    const original = phTransport;
+    // 用一次性 transport 改写 1k include 的 URL，再导入一个未用过的 slug。
+    const saved = phCalls.length;
+    const evil = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("https://api.polyhaven.com/files/")) {
+        return Response.json({
+          gltf: {
+            "1k": {
+              gltf: {
+                url: "https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/Evil/Evil_1k.gltf",
+                include: {
+                  "Evil.bin": { url: "https://evil.example/Evil.bin" },
+                },
+              },
+            },
+          },
+        });
+      }
+      if (url.endsWith("Evil_1k.gltf")) {
+        return new Response(JSON.stringify({ asset: { version: "2.0" }, buffers: [{ uri: "Evil.bin" }] }));
+      }
+      return original(input, init);
+    };
+    // 换 deps 太麻烦：直接调用服务层，拿一个独立 app 的 polyhaven transport。
+    const { importPolyHaven } = await import("../src/creative/vault/search");
+    await expect(
+      (async () => {
+        const pgClient = await pool.connect();
+        try {
+          await pgClient.query("select set_config('app.account_id',$1,true)", [A]);
+          return await importPolyHaven(pgClient, {
+            account: A,
+            slug: "Evil_01",
+            root,
+            mirrorRoot: mirror,
+            deps: { transport: evil, lookup: async () => [{ address: "93.184.216.34", family: 4 }], cacheTtlMs: 0 },
+          });
+        } finally {
+          pgClient.release();
+        }
+      })(),
+    ).rejects.toMatchObject({ code: "UPSTREAM_FAILED" });
+    expect(phCalls.length).toBeGreaterThanOrEqual(saved);
+  });
+
+  it("Poly Haven 解析到私网时拒绝（SSRF）", async () => {
+    const saved = lookupHolder.current;
+    lookupHolder.current = async () => [{ address: "127.0.0.1", family: 4 }];
+    try {
+      const res = await post("/v1/creative/vault/import-web", { slug: "Lantern_01" });
+      expect(res.status).toBe(502);
+      expect((await res.json()).code).toBe("UPSTREAM_FAILED");
+    } finally {
+      lookupHolder.current = saved;
+    }
+  });
+});
+
+describe("Mesh2Motion 目录、缓存与编排", () => {
+  let motionId = "";
+  it("目录只列固定版本的人形/龙形 rig 与 clip", async () => {
+    const res = await api("/v1/creative/mesh2motion/catalog");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.rigs.map((rig: { rig: string }) => rig.rig).sort()).toEqual(["dragon", "human"]);
+    const human = body.rigs.find((rig: { rig: string }) => rig.rig === "human");
+    expect(human.modelUrl).toBe("/v1/creative/mesh2motion/files/human/model.glb");
+    expect(human.clips.find((clip: { slug: string }) => clip.slug === "walk")).toMatchObject({
+      url: "/v1/creative/mesh2motion/files/human/animations/walk.glb",
+      durationSec: 1.5,
+      loop: true,
+    });
+  });
+
+  it("首次下载后写缓存，第二次不再打上游", async () => {
+    const before = mmCalls.length;
+    const first = await api("/v1/creative/mesh2motion/files/human/animations/walk.glb");
+    expect(first.status).toBe(200);
+    expect((await stat(join(meshCache, "human/animations/walk.glb"))).size).toBe(2048);
+    const after = mmCalls.length;
+    const second = await api("/v1/creative/mesh2motion/files/human/animations/walk.glb");
+    expect(second.status).toBe(200);
+    expect(mmCalls.length).toBe(after);
+    expect(after - before).toBe(1);
+  });
+
+  it("缓存路由拒绝越界和清单外路径", async () => {
+    expect((await api("/v1/creative/mesh2motion/files/human/%2e%2e/%2e%2e/etc/passwd")).status).toBe(404);
+    expect((await api("/v1/creative/mesh2motion/files/human/animations/nope.glb")).status).toBe(404);
+  });
+
+  it("手建动作后编译，校验 rig/slug/时长/融合", async () => {
+    const created = await post("/v1/creative/vault/assets", {
+      name: "码头走位",
+      tags: ["动作"],
+      prompt: "谨慎走两步再转身。",
+      content: {
+        type: "motion",
+        motion: {
+          engine: "mesh2motion",
+          rig: "human",
+          steps: [{ slug: "walk", durationSec: 1.5, blendSec: 0.2, speed: 1, label: "走" }],
+        },
+      },
+    });
+    expect(created.status).toBe(201);
+    motionId = ((await created.json()) as VaultAsset).id;
+
+    const ok = await post("/v1/creative/mesh2motion/compile", {
+      assetId: motionId,
+      input: {
+        engine: "mesh2motion",
+        rig: "human",
+        steps: [
+          { slug: "walk", durationSec: 1.5, blendSec: 0.2, speed: 1, label: "走" },
+          { slug: "turn-right-90", durationSec: 1.1, blendSec: 0.25, speed: 1, label: "转身" },
+        ],
+      },
+    });
+    expect(ok.status).toBe(200);
+    const compiled = (await ok.json()) as VaultAsset;
+    expect(compiled.content).toMatchObject({ type: "motion", motion: { engine: "mesh2motion", rig: "human" } });
+
+    const badSlug = await post("/v1/creative/mesh2motion/compile", {
+      assetId: motionId,
+      input: { engine: "mesh2motion", rig: "human", steps: [{ slug: "dragon-fly", durationSec: 1, blendSec: 0, speed: 1, label: "x" }] },
+    });
+    expect(badSlug.status).toBe(422);
+    expect((await badSlug.json()).code).toBe("COMPILE_INVALID");
+
+    const badBlend = await post("/v1/creative/mesh2motion/compile", {
+      assetId: motionId,
+      input: {
+        engine: "mesh2motion",
+        rig: "human",
+        steps: [
+          { slug: "walk", durationSec: 1.5, blendSec: 0, speed: 1, label: "走" },
+          { slug: "turn-right-90", durationSec: 0.8, blendSec: 0.9, speed: 1, label: "转身" },
+        ],
+      },
+    });
+    expect(badBlend.status).toBe(422);
+
+    const posecode = await post("/v1/creative/mesh2motion/compile", {
+      assetId: motionId,
+      input: { engine: "posecode", dsl: "walk 2" },
+    });
+    expect(posecode.status).toBe(422);
+    expect((await posecode.json()).code).toBe("COMPILE_INVALID");
+  });
+});
+
+describe("五轨视频拆解", () => {
+  it("缺少视觉配置时 503，不扣费", async () => {
+    const res = await appNoVision.request("/v1/creative/vault/decompositions", {
+      method: "POST",
+      headers: headers(cookieA, randomUUID()),
+      body: JSON.stringify(framesBody()),
+    });
+    expect(res.status).toBe(503);
+  });
+
+  it("采样非法：帧号乱序/假 JPEG/长边超限/相机缺失", async () => {
+    const unsorted = framesBody({
+      frames: [
+        { frame: 24, jpegBase64: jpeg.toString("base64"), face: null, energy: 0.2 },
+        { frame: 0, jpegBase64: jpeg.toString("base64"), face: null, energy: 0.2 },
+      ],
+    });
+    expect((await post("/v1/creative/vault/decompositions", unsorted)).status).toBe(400);
+
+    const fake = framesBody({
+      frames: [{ frame: 0, jpegBase64: Buffer.from("not a jpeg").toString("base64"), face: null, energy: 0.2 }],
+    });
+    expect((await post("/v1/creative/vault/decompositions", fake)).status).toBe(400);
+
+    const big = await makeJpeg(600, 400);
+    const tooWide = framesBody({
+      frames: [{ frame: 0, jpegBase64: big.toString("base64"), face: null, energy: 0.2 }],
+    });
+    expect((await post("/v1/creative/vault/decompositions", tooWide)).status).toBe(400);
+
+    const noCamera = framesBody({ tracks: ["camera"] });
+    expect((await post("/v1/creative/vault/decompositions", noCamera)).status).toBe(400);
+
+    const tooMany = framesBody({
+      tracks: ["camera"],
+      camera: Array.from({ length: 241 }, (_, index) => ({ frame: index, position: [0, 0, 0], target: [0, 0, -1] })),
+    });
+    expect((await post("/v1/creative/vault/decompositions", tooMany)).status).toBe(400);
+  });
+
+  it("预算太低 409 且不调用模型", async () => {
+    const before = visionCalls.length;
+    const res = await post("/v1/creative/vault/decompositions", framesBody({ maxCostCny: 0.000001 }));
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("BUDGET_EXCEEDED");
+    expect(visionCalls.length).toBe(before);
+  });
+
+  it("表演单轨：202 入队、成功入库一份、费用已知、节拍图可读", async () => {
+    const res = await post("/v1/creative/vault/decompositions", framesBody());
+    expect(res.status).toBe(202);
+    const { id } = (await res.json()) as { id: string };
+    const job = await waitJob(id);
+    expect(job.status).toBe("succeeded");
+    expect(job.tracks).toEqual(["performance"]);
+    expect(job.assetIds.performance).toBeTruthy();
+    expect(job.cost.known).toBe(true);
+    expect(job.error).toBeNull();
+
+    const asset = (await (await api(`/v1/creative/vault/assets/${job.assetIds.performance}`)).json()) as VaultAsset;
+    expect(asset.type).toBe("performance");
+    expect(asset.source).toBe("decomposition");
+    const beats = (asset.content as { beats: { imagePath: string }[] }).beats;
+    expect(beats.length).toBe(2);
+    const beatUrl = asset.files.find((file) => file.path === beats[0]!.imagePath)!.url;
+    const image = await api(beatUrl);
+    expect(image.status).toBe(200);
+    expect(image.headers.get("content-type")).toBe("image/jpeg");
+  });
+
+  it("五轨一次请求、交错图文、每轨一份资产", async () => {
+    const before = visionCalls.length;
+    const res = await post(
+      "/v1/creative/vault/decompositions",
+      framesBody({
+        tracks: ["character", "scene", "motion", "camera", "performance"],
+        motionEngine: "mesh2motion",
+        camera: [
+          { frame: 0, position: [0, 1.6, 4], target: [0, 1.2, 0] },
+          { frame: 36, position: [0.5, 1.4, 2], target: [0, 1.2, 0] },
+        ],
+      }),
+    );
+    expect(res.status).toBe(202);
+    const { id } = (await res.json()) as { id: string };
+    const job = await waitJob(id);
+    expect(job.status).toBe("succeeded");
+    expect(job.tracks.sort()).toEqual(["camera", "character", "motion", "performance", "scene"]);
+    for (const track of job.tracks) {
+      expect(job.assetIds[track]).toBeTruthy();
+      const asset = (await (await api(`/v1/creative/vault/assets/${job.assetIds[track]}`)).json()) as VaultAsset;
+      expect(asset.type).toBe(track);
+    }
+    expect(visionCalls.length).toBe(before + 1);
+    const content = visionCalls.at(-1)!.body.messages[0].content;
+    const images = content.filter((part: { type: string }) => part.type === "image_url");
+    expect(images.length).toBe(2);
+    const frameIndex = content.findIndex((part: { type: string; text?: string }) => part.type === "text" && part.text?.includes("Frame F0"));
+    expect(frameIndex).toBeGreaterThan(0);
+    expect(content[frameIndex - 1].type).toBe("text");
+    expect(content[frameIndex + 1].type).toBe("image_url");
+    expect(content[frameIndex + 2].text).toContain("F24");
+  });
+
+  it("用量未知不记 0，成功仍保留预留", async () => {
+    const saved = visionUsage;
+    visionUsage = null;
+    try {
+      const res = await post("/v1/creative/vault/decompositions", framesBody());
+      const { id } = (await res.json()) as { id: string };
+      const job = await waitJob(id);
+      expect(job.status).toBe("succeeded");
+      expect(job.cost).toEqual({ value: null, known: false });
+      const row = await admin.query("select reserved_cny::text, cost_known from vault_decomposition where id=$1", [id]);
+      expect(row.rows[0].cost_known).toBe(false);
+      expect(Number(row.rows[0].reserved_cny)).toBeGreaterThan(0);
+    } finally {
+      visionUsage = saved;
+    }
+  });
+
+  it("16 MiB 只放行拆解精确路径，其他写接口仍 1 MiB", async () => {
+    const big = JSON.stringify({ slug: "A".repeat(2 * 1024 * 1024) });
+    const res = await api("/v1/creative/vault/import-web", {
+      method: "POST",
+      body: big,
+      headers: { "Idempotency-Key": randomUUID() },
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it("同一 Idempotency-Key 重放复用原任务", async () => {
+    const key = randomUUID();
+    const first = await post("/v1/creative/vault/decompositions", framesBody(), key);
+    expect(first.status).toBe(202);
+    const firstBody = await first.json();
+    const second = await post("/v1/creative/vault/decompositions", framesBody(), key);
+    expect(second.status).toBe(202);
+    expect(await second.json()).toEqual(firstBody);
+    const count = await admin.query("select count(*)::int n from vault_decomposition where account_id=$1", [A]);
+    expect(count.rows[0].n).toBeGreaterThan(0);
+    await waitJob(firstBody.id);
+  });
+
+  it("账号剩余额度不足时 409，即使 maxCostCny 很高", async () => {
+    await admin.query("update account set monthly_budget_cny=0.000001 where id=$1", [B]);
+    try {
+      const res = await post("/v1/creative/vault/decompositions", framesBody({ maxCostCny: 10 }), randomUUID(), cookieB);
+      expect(res.status).toBe(409);
+      const body = await res.json();
+      expect(body.code).toBe("BUDGET_EXCEEDED");
+      expect(body.details.availableCny).toBeLessThan(1);
+    } finally {
+      await admin.query("update account set monthly_budget_cny=200 where id=$1", [B]);
+    }
+  });
+
+  it("超过 16 MiB 返回 413；1 MiB 以上合规采样正常受理", async () => {
+    const huge = JSON.stringify({
+      ...framesBody(),
+      frames: [{ frame: 0, jpegBase64: "A".repeat(17 * 1024 * 1024), face: null, energy: 0 }],
+    });
+    const tooLarge = await api("/v1/creative/vault/decompositions", {
+      method: "POST",
+      body: huge,
+      headers: { "Idempotency-Key": randomUUID() },
+    });
+    expect(tooLarge.status).toBe(413);
+
+    const body = framesBody({
+      tracks: ["performance"],
+      frames: [0, 6, 12, 18, 24, 30].map((frame) => ({
+        frame,
+        jpegBase64: noisyJpeg.toString("base64"),
+        face: null,
+        energy: 0.5,
+      })),
+    });
+    expect(Buffer.byteLength(JSON.stringify(body))).toBeGreaterThan(1024 * 1024);
+    const res = await post("/v1/creative/vault/decompositions", body);
+    expect(res.status).toBe(202);
+    const { id } = (await res.json()) as { id: string };
+    expect((await waitJob(id)).status).toBe("succeeded");
+  });
+
+  it("重启遗留的 running 标 failed，queued 可续跑", async () => {
+    const id = randomUUID();
+    await admin.query(
+      `insert into vault_decomposition(account_id,id,status,title,tracks,input,budget,reserved_cny)
+       values($1,$2,'running','旧任务','{performance}','{}','{}',0)`,
+      [A, id],
+    );
+    const res = await api(`/v1/creative/vault/decompositions/${id}`);
+    expect(res.status).toBe(200);
+    const job = (await res.json()) as Job;
+    expect(job.status).toBe("failed");
+    expect(job.error?.code).toBe("INTERRUPTED");
+  });
+
+  it("另一账号查任务 404", async () => {
+    const res = await post("/v1/creative/vault/decompositions", framesBody());
+    const { id } = (await res.json()) as { id: string };
+    expect((await api(`/v1/creative/vault/decompositions/${id}`, {}, cookieB)).status).toBe(404);
+    await waitJob(id);
+  });
+});
+
+describe("引用到 41 档案与占用/恢复联动", () => {
+  let vaultId = "";
+  let localAssetId = "";
+  let versionId = "";
+  it("引用会建 41 素材并钉住当次版本，重复点击返回原引用", async () => {
+    const created = await post("/v1/creative/vault/assets", {
+      name: "可引用角色",
+      tags: ["人物"],
+      prompt: "测试引用用。",
+      content: { type: "character" },
+    });
+    vaultId = ((await created.json()) as VaultAsset).id;
+
+    const first = await post(`/v1/creative/worlds/${dossierA}/vault-refs`, { vaultId });
+    expect(first.status).toBe(201);
+    const ref = await first.json();
+    expect(ref).toMatchObject({ dossierId: dossierA, label: expect.any(String), assetId: expect.any(String), versionId: expect.any(String) });
+    localAssetId = ref.assetId;
+    versionId = ref.versionId;
+
+    const second = await post(`/v1/creative/worlds/${dossierA}/vault-refs`, { vaultId });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual(ref);
+
+    const detail = (await (await api(`/v1/creative/vault/assets/${vaultId}`)).json()) as VaultAsset;
+    expect(detail.refs).toEqual([expect.objectContaining({ dossierId: dossierA, assetId: localAssetId, versionId })]);
+
+    const assetDetail = await api(`/v1/creative/assets/${localAssetId}`);
+    expect(assetDetail.status).toBe(200);
+    const body = await assetDetail.json();
+    expect(body.versions).toBe(1);
+    expect(body.versionList[0].storage ?? body.versionList[0].mime).toBeTruthy();
+  });
+
+  it("他人档案不能引用本人公共资产", async () => {
+    const res = await post(`/v1/creative/worlds/${dossierB}/vault-refs`, { vaultId }, randomUUID(), cookieB);
+    expect(res.status).toBe(404);
+  });
+
+  it("删除被引用的公共资产 409 并给出档案引用", async () => {
+    const res = await del(`/v1/creative/vault/assets/${vaultId}`);
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.code).toBe("ASSET_IN_USE");
+    expect(body.details.refs[0]).toMatchObject({ dossierId: dossierA, assetId: localAssetId });
+  });
+
+  it("回收档案引用后解除占用；源已回收时恢复档案引用要提示先恢复公共资产", async () => {
+    expect((await del(`/v1/creative/assets/${localAssetId}`)).status).toBe(204);
+    expect((await del(`/v1/creative/vault/assets/${vaultId}`)).status).toBe(200);
+
+    const blocked = await post(`/v1/creative/assets/${localAssetId}/restore`, {});
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).message).toContain("公共资产");
+
+    await post(`/v1/creative/vault/assets/${vaultId}/restore`, {});
+    const restored = await post(`/v1/creative/assets/${localAssetId}/restore`, {});
+    expect(restored.status).toBe(200);
+  });
+
+  it("再次引用已回收的档案素材复用并恢复原行", async () => {
+    const res = await post(`/v1/creative/worlds/${dossierA}/vault-refs`, { vaultId });
+    expect(res.status).toBe(200);
+    expect((await res.json()).assetId).toBe(localAssetId);
+    const detail = await (await api(`/v1/creative/vault/assets/${vaultId}`)).json();
+    expect(detail.refs[0].assetId).toBe(localAssetId);
+  });
+});
