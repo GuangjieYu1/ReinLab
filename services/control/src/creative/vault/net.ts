@@ -51,6 +51,16 @@ export const isPublicAddress = (address: string): boolean => {
   return false;
 };
 
+/**
+ * 本机 TUN 代理（Clash / Mihomo / Surge 等）的 Fake-IP 网段（RFC 2544 198.18.0.0/15）。
+ * safeFetch 已限定硬编码 HTTPS 白名单域名并校验 TLS 证书，放行此网段避免代理开启时上游全部 502。
+ */
+const isFakeIpTunnel = (address: string): boolean => {
+  if (isIP(address) !== 4) return false;
+  const parts = address.split('.').map(Number);
+  return parts[0] === 198 && (parts[1] === 18 || parts[1] === 19);
+};
+
 export class UpstreamFailure extends Error {
   readonly code = 'UPSTREAM_FAILED';
   constructor(message = '上游取数失败。') {
@@ -87,7 +97,8 @@ const assertUrl = (value: string, allowedHosts: readonly string[]): URL => {
 const assertPublicDns = async (hostname: string, lookup: Lookup): Promise<void> => {
   const addresses = await lookup(hostname).catch(() => [] as LookupResult[]);
   if (!addresses.length) throw new UpstreamFailure('上游域名解析不到地址。');
-  if (addresses.some((item) => !isPublicAddress(item.address))) throw new UpstreamFailure('上游域名指向私网地址。');
+  if (addresses.some((item) => !isPublicAddress(item.address) && !isFakeIpTunnel(item.address)))
+    throw new UpstreamFailure('上游域名指向私网地址。');
 };
 
 export async function safeFetch(input: string, options: SafeFetchOptions): Promise<SafeFetchResult> {

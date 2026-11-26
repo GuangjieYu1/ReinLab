@@ -546,6 +546,19 @@ describe("两级检索与 Poly Haven CC0 导入", () => {
       lookupHolder.current = saved;
     }
   });
+
+  it("本机 TUN Fake-IP（198.18.0.0/15）对白名单 HTTPS 上游放行", async () => {
+    const saved = lookupHolder.current;
+    lookupHolder.current = async () => [{ address: "198.18.2.201", family: 4 }];
+    try {
+      const res = await post("/v1/creative/vault/search", { query: "chair", stage: "web" });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.web.length).toBeGreaterThan(0);
+    } finally {
+      lookupHolder.current = saved;
+    }
+  });
 });
 
 describe("Mesh2Motion 目录、缓存与编排", () => {
