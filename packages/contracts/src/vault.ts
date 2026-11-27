@@ -108,12 +108,14 @@ export type VaultSource = {
   to: string | null;
   fetchedAt: string | null;
 };
+export type JobProgress = { ratio: number; stage: string };
 export type Job = {
   id: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed';
   tracks: Track[];
   assetIds: Partial<Record<Track, string>>;
   assets?: VaultJobAsset[];
+  progress?: JobProgress | null;
   cost: Cost;
   error: VaultError | null;
 };

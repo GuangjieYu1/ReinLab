@@ -19,22 +19,38 @@ const facesOf = (ready: boolean) => [
   { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' },
 ];
 
+// 新拆解资产的「新」角标：存 ID 清单，点开一次就去掉，刷新页面也还在。
+const UNREAD = 'vault:unread-new';
+const loadUnread = (): Set<string> => {
+  try { const v = JSON.parse(localStorage.getItem(UNREAD) ?? '[]'); return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []); }
+  catch { return new Set(); }
+};
+const saveUnread = (s: Set<string>) => { try { localStorage.setItem(UNREAD, JSON.stringify([...s])); } catch { /* 隐私模式写不了就算了 */ } };
+
 export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, ...props }: BenchProps & {
   adapter: CreativeAdapter; canRef: boolean; worldTitle: string; onFace: (f: Face) => void; onReferenced: () => void;
 }) {
   const vault = adapter.vault;
   const [selId, setSelId] = useState<string | null>(null), [version, setVersion] = useState(0);
   const [count, setCount] = useState<number | null>(null);
+  const [unreadIds, setUnreadIds] = useState<Set<string>>(loadUnread);
   useEffect(() => { vault.vaultAssets().then(r => setCount(r.assets.length), () => setCount(null)); }, [vault, version]);
   const bump = () => setVersion(v => v + 1);
+  const putUnread = (next: Set<string>) => { saveUnread(next); setUnreadIds(next); };
+  const markNew = (ids: string[]) => { putUnread(new Set([...unreadIds, ...ids])); bump(); };
+  // 打开即已读：选中资产的同时去掉它的角标。
+  const openAsset = (id: string) => {
+    setSelId(id);
+    if (unreadIds.has(id)) { const n = new Set(unreadIds); n.delete(id); putUnread(n); }
+  };
   return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="vault" onFace={f => onFace(f as Face)}
     faces={facesOf(canRef)}
     strip={<>公共资产库 <i>·</i> 跨项目共享 <i>·</i> 在用 {count ?? '—'} 件</>}
     shutterLines={f => ['> open vault · account-wide', `> face · ${f.en.toLowerCase()}`, '> ready']}
     status={<><span><i className="en-sq" />公共资产库</span><span>当前档案《{worldTitle}》{canRef ? '' : '（未载入，暂不能引用）'}</span><span>真实数据</span></>}>
     <div className="cr rh cw vt">
-      <VaultDecompose vault={vault} browser={adapter} onOpen={setSelId} onDone={bump} />
-      <VaultGrid vault={vault} selected={selId} version={version} onOpen={setSelId} onCreated={id => { setSelId(id); bump(); }} />
+      <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
+      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
       <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} />
     </div>
   </BenchFrame>;

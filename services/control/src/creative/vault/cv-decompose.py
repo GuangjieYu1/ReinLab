@@ -775,7 +775,7 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
                 face_info = models.detect_face_in_person(fr, bx)
                 body_emb = body_appearance_signature(fr, bx)
                 body_embs.append(body_emb)
-                if face_info is not None:
+                if face_info is not None and face_info["score"] >= 0.78:
                     face_embs.append(face_info["embedding"])
                 yaw = face_info["yaw_deg"] if face_info is not None else pose_info["yaw_deg"]
                 enriched_obs.append({
@@ -787,6 +787,7 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
                     "yaw_deg": yaw,
                     "face_score": face_info["score"] if face_info else 0.0,
                     "face_bbox": face_info["bbox"] if face_info else None,
+                    "face_emb": face_info["embedding"] if (face_info is not None and face_info["score"] >= 0.78) else None,
                     "area_ratio": round(((bx[2] - bx[0]) * (bx[3] - bx[1])) / float(max(1, width * height)), 4),
                 })
 
@@ -842,6 +843,20 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
             for v in members[rb]:
                 if (min(u, v), max(u, v)) in cannot_link:
                     return False
+        # Never merge two clusters whose detected faces disagree (prevents transitive bridging & same-uniform mixups)
+        faces_a = [tracklets[u]["face_emb"] for u in members[ra] if tracklets[u]["face_emb"] is not None]
+        faces_b = [tracklets[v]["face_emb"] for v in members[rb] if tracklets[v]["face_emb"] is not None]
+        if faces_a and faces_b:
+            ma = np.mean(faces_a, axis=0)
+            ma /= (np.linalg.norm(ma) + 1e-6)
+            mb = np.mean(faces_b, axis=0)
+            mb /= (np.linalg.norm(mb) + 1e-6)
+            if cosine_sim(ma, mb) < 0.40:
+                return False
+            for fa in faces_a:
+                for fb in faces_b:
+                    if cosine_sim(fa, fb) < 0.30:
+                        return False
         return True
 
     def union(a, b):
@@ -850,7 +865,7 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
             parent[rb] = ra
             members[ra] |= members[rb]
 
-    # Stage A: High-confidence Face Re-ID (SFace cosine >= 0.36)
+    # Stage A: High-confidence Face Re-ID (SFace cosine >= 0.40; Call A VLM handles cross-lighting merges)
     face_pairs = []
     for i in range(len(tracklets)):
         if tracklets[i]["face_emb"] is None:
@@ -859,14 +874,15 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
             if tracklets[j]["face_emb"] is None:
                 continue
             sim = cosine_sim(tracklets[i]["face_emb"], tracklets[j]["face_emb"])
-            if sim >= 0.36:
+            if sim >= 0.40:
                 face_pairs.append((sim, i, j))
     face_pairs.sort(reverse=True)
     for sim, i, j in face_pairs:
         if can_merge(i, j):
             union(i, j)
 
-    # Stage B: Body Appearance attachment for faceless / dark / profile foreground tracklets (ignore tiny background passersby)
+    # Stage B: Strict Body Appearance attachment ONLY for faceless tracklets in the SAME scene
+    # Never merge two tracklets that BOTH have detected faces here (identical school uniforms would otherwise collide!)
     body_pairs = []
     for i in range(len(tracklets)):
         if tracklets[i]["body_emb"] is None or tracklets[i]["max_area"] < 0.085:
@@ -874,15 +890,13 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
         for j in range(i + 1, len(tracklets)):
             if tracklets[j]["body_emb"] is None or tracklets[j]["max_area"] < 0.085:
                 continue
-            # If BOTH have faces and didn't match in Stage A, only allow merge if face sim >= 0.25 and body sim very high
             if tracklets[i]["face_emb"] is not None and tracklets[j]["face_emb"] is not None:
-                fsim = cosine_sim(tracklets[i]["face_emb"], tracklets[j]["face_emb"])
-                if fsim < 0.26:
-                    continue
+                continue
+            if tracklets[i]["scene_id"] != tracklets[j]["scene_id"]:
+                continue
             bsim = cosine_sim(tracklets[i]["body_emb"], tracklets[j]["body_emb"])
-            scene_bonus = 0.03 if tracklets[i]["scene_id"] == tracklets[j]["scene_id"] else 0.0
-            if bsim + scene_bonus >= 0.84:
-                body_pairs.append((bsim + scene_bonus, i, j))
+            if bsim >= 0.88:
+                body_pairs.append((bsim, i, j))
     body_pairs.sort(reverse=True)
     for _score, i, j in body_pairs:
         if can_merge(i, j):
@@ -921,6 +935,38 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
             tracklet_to_char[t["tracklet_idx"]] = (char_id, mark_id, c_idx)
 
         all_obs = [o for t in grp for o in t["enriched"]]
+        # Compute cluster consensus face embedding (weighted by face_score^2) so no foreign face ever leaks into ref buckets
+        weighted_faces = [
+            (max(0.1, o["face_score"]) ** 2, o["face_emb"])
+            for o in all_obs
+            if o.get("face_emb") is not None
+        ]
+        cluster_face_mean = None
+        if weighted_faces:
+            w_sum = sum(w for w, _ in weighted_faces)
+            cluster_face_mean = sum(w * emb for w, emb in weighted_faces) / max(1e-6, w_sum)
+            cluster_face_mean /= (np.linalg.norm(cluster_face_mean) + 1e-6)
+
+        verified_tracklets = set()
+        for t in grp:
+            if cluster_face_mean is None or (t["face_emb"] is not None and cosine_sim(t["face_emb"], cluster_face_mean) >= 0.34):
+                verified_tracklets.add(t["tracklet_idx"])
+
+        safe_obs = []
+        for t in grp:
+            t_verified = t["tracklet_idx"] in verified_tracklets
+            for o in t["enriched"]:
+                femb = o.get("face_emb")
+                if cluster_face_mean is not None:
+                    if femb is not None:
+                        if cosine_sim(femb, cluster_face_mean) < 0.38:
+                            continue
+                    elif not t_verified:
+                        # Never let an unverified faceless tracklet (e.g. blurry hallway passerby in similar uniform) pollute ref gallery
+                        continue
+                safe_obs.append(o)
+        obs_pool = safe_obs or all_obs
+
         # Multi-Angle Bucketing (up to 4 complementary reference frames)
         buckets = {}
 
@@ -947,28 +993,42 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
             # Penalize frames where top of face/forehead is cut off by top frame edge
             return 0.55 if fb[1] >= 18 else (-0.8 if fb[1] <= 4 else 0.15)
 
+        def crowd_penalty(o):
+            bx = o["bbox"]
+            crop_b = expand_box(bx, width, height, 0.18, 0.18, 0.12)
+            other_boxes = [ob for ob in o.get("all_boxes", []) if box_iou(ob, bx) < 0.35]
+            if not other_boxes:
+                return 0.65
+            pen = 0.0
+            for ob in other_boxes:
+                if box_iou(ob, crop_b) > 0.03:
+                    pen -= 2.2
+                else:
+                    pen -= 0.4
+            return pen
+
         # Bucket 1: front_closeup (|yaw| <= 28, best face + sharpness + unclipped head)
-        b1_cands = [o for o in all_obs if abs(o["yaw_deg"]) <= 28 and o["facing"] == "front"]
-        b1 = pick_best(b1_cands or all_obs, used, lambda o: o["face_score"] * 2.0 + o["sharpness"] * 1.4 + head_margin_bonus(o) + min(0.4, o["area_ratio"]))
+        b1_cands = [o for o in obs_pool if abs(o["yaw_deg"]) <= 28 and o["facing"] == "front"]
+        b1 = pick_best(b1_cands or obs_pool, used, lambda o: o["face_score"] * 2.0 + o["sharpness"] * 1.4 + head_margin_bonus(o) + crowd_penalty(o) + min(0.4, o["area_ratio"]))
         if b1:
             buckets["front_closeup"] = ("正面近景", b1)
 
         # Bucket 2: front_body (best foreground body completeness / half-to-full framing + unclipped head)
-        b2_cands = [o for o in all_obs if o["framing"] in ("full_body", "half_body") and o["area_ratio"] >= 0.12]
-        b2 = pick_best(b2_cands or all_obs, used, lambda o: o["completeness"] * 1.8 + o["sharpness"] * 1.3 + o["face_score"] * 1.0 + head_margin_bonus(o) + (0.35 if o["framing"] == "full_body" else 0.0))
+        b2_cands = [o for o in obs_pool if o["framing"] in ("full_body", "half_body") and o["area_ratio"] >= 0.12]
+        b2 = pick_best(b2_cands or obs_pool, used, lambda o: o["completeness"] * 1.8 + o["sharpness"] * 1.3 + o["face_score"] * 1.0 + head_margin_bonus(o) + crowd_penalty(o) + (0.35 if o["framing"] == "full_body" else 0.0))
         if b2:
             buckets["front_body"] = ("正面全身/半身" if b2["framing"] == "full_body" else "半身构图", b2)
 
-        # Bucket 3: side_or_three_quarter (25 < |yaw| <= 110)
-        b3_cands = [o for o in all_obs if 24 < abs(o["yaw_deg"]) <= 115 or o["facing"] in ("side", "three_quarter")]
-        b3 = pick_best(b3_cands, used, lambda o: o["sharpness"] * 1.5 + o["completeness"] + (0.3 if abs(o["yaw_deg"]) >= 40 else 0.0))
+        # Bucket 3: side_or_three_quarter (25 < |yaw| <= 110, skip motion-blurred cut transitions)
+        b3_cands = [o for o in obs_pool if (24 < abs(o["yaw_deg"]) <= 115 or o["facing"] in ("side", "three_quarter")) and o["sharpness"] >= 0.08]
+        b3 = pick_best(b3_cands, used, lambda o: o["sharpness"] * 1.5 + o["completeness"] + crowd_penalty(o) + (0.3 if abs(o["yaw_deg"]) >= 40 else 0.0))
         if b3:
             buckets["side_profile"] = ("侧面/3/4侧" if abs(b3["yaw_deg"]) < 65 else "正侧面", b3)
 
         # Bucket 4: extra angle / back view / different scene outfit view
         used_frames = {v[1]["frame_idx"] for v in buckets.values()}
-        b4_cands = [o for o in all_obs if all(abs(o["frame_idx"] - uf) > int(fps * 1.0) for uf in used_frames)]
-        b4 = pick_best(b4_cands or all_obs, used, lambda o: (1.0 if o["facing"] == "back" else 0.0) + o["sharpness"] * 1.3 + o["completeness"])
+        b4_cands = [o for o in obs_pool if all(abs(o["frame_idx"] - uf) > int(fps * 1.0) for uf in used_frames)]
+        b4 = pick_best(b4_cands or obs_pool, used, lambda o: (1.0 if o["facing"] == "back" else 0.0) + o["sharpness"] * 1.3 + o["completeness"] + crowd_penalty(o))
         if b4:
             buckets["extra_angle"] = ("背影/补全视角" if b4["facing"] == "back" else "不同景别补全", b4)
 
@@ -1007,7 +1067,14 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
 
             if bucket_key == "front_closeup" or (len(contact_cells) == c_idx and len(ref_images) == 1):
                 if len(contact_cells) == c_idx:
-                    contact_cells.append((f"{mark_id} ({char_id})", raw_crop))
+                    cell_img = raw_crop
+                    if cutout_rel:
+                        rgba = cv2.imread(str(out_dir / cutout_rel), cv2.IMREAD_UNCHANGED)
+                        if rgba is not None and rgba.ndim == 3 and rgba.shape[2] == 4:
+                            a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+                            bg = np.full((rgba.shape[0], rgba.shape[1], 3), 36, dtype=np.float32)
+                            cell_img = np.clip(rgba[:, :, :3].astype(np.float32) * a + bg * (1.0 - a), 0, 255).astype(np.uint8)
+                    contact_cells.append((f"{mark_id} ({char_id})", cell_img))
 
         # Build appearances timeline
         appearances = []
@@ -1111,9 +1178,21 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
         "scenes": scenes_out,
         "ambiguous_scene_pairs": ambiguous_scene_pairs,
     }
+    cannot_merge_chars = set()
+    for (_sid, _fi), entries in shot_detections_by_frame.items():
+        cids = sorted(set(
+            tracklet_to_char[e["tracklet_idx"]][0]
+            for e in entries
+            if e["tracklet_idx"] in tracklet_to_char
+        ))
+        for i in range(len(cids)):
+            for j in range(i + 1, len(cids)):
+                cannot_merge_chars.add((cids[i], cids[j]))
+
     characters_doc = {
         "contact_sheet": contact_sheet_rel,
         "characters": characters_out,
+        "cannot_merge": [list(pair) for pair in sorted(cannot_merge_chars)],
     }
     som_doc = {
         "frames": som_frames,

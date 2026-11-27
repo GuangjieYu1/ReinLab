@@ -20,6 +20,7 @@ const ENGINES: { id: Exclude<Motion['engine'], 'posecode'>; label: string }[] = 
 const LAST_JOB = 'vault-decompose:last';
 const TERMINAL = new Set<Job['status']>(['succeeded', 'failed']);
 const STATUS_ZH: Record<Job['status'], string> = { queued: '排队中', running: '拆解中', succeeded: '已完成', failed: '失败' };
+const outputCount = (j: Job) => j.assets?.length ?? TRACKS.filter(t => j.assetIds[t.id]).length;
 export const yuan = (c: Job['cost'] | null | undefined) => !c ? '—' : c.known ? `¥${c.value.toFixed(2)}` : '未知';
 
 type Budget = { estimatedCny?: number; maxCostCny?: number; availableCny?: number };
@@ -29,7 +30,7 @@ type Site = { domain: string; lastUsed?: string | null; lastUsedAt?: string | nu
 const HOME = 'https://www.bilibili.com';
 const clock = (sec: number | null) => sec == null ? '—' : `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 
-export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vault: VaultAdapter; browser: Browser; onOpen: (assetId: string) => void; onDone: () => void }) {
+export default function VaultDecompose({ vault, browser, onDone }: { vault: VaultAdapter; browser: Browser; onDone: (newIds: string[]) => void }) {
   const [src, setSrc] = useState<{ url: string; name: string; local: boolean; source?: string } | null>(null);
   const [sites, setSites] = useState<Site[] | null>(null), [sources, setSources] = useState<VaultSource[] | null>(null);
   const [link, setLink] = useState(''), [from, setFrom] = useState('0'), [to, setTo] = useState('15');
@@ -43,13 +44,13 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
   const [job, setJob] = useState<Job | null>(null), [jobId, setJobId] = useState<string | null>(() => localStorage.getItem(LAST_JOB));
   const abort = useRef<AbortController | null>(null);
   const opened = useRef<string | null>(null);
-  const cbs = useRef({ onOpen, onDone }); cbs.current = { onOpen, onDone };
+  const cbs = useRef({ onDone }); cbs.current = { onDone };
 
   // 本地视频用 object URL，换文件或离开时释放
   useEffect(() => () => { if (src?.local) URL.revokeObjectURL(src.url); }, [src]);
   useEffect(() => () => abort.current?.abort(), []);
 
-  // 轮询任务：终态停；刷新页面后按 localStorage 里的任务 ID 找回，成功就打开第一份结果。
+  // 轮询任务：终态停；刷新页面后按 localStorage 里的任务 ID 找回，成功就把本次产出全部标「新」交给中栏。
   useEffect(() => {
     if (!jobId) return;
     let off = false, timer = 0;
@@ -61,18 +62,17 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
         if (TERMINAL.has(j.status)) {
           if (j.status === 'succeeded' && opened.current !== j.id) {
             opened.current = j.id;
-            cbs.current.onDone();
-            const first = j.assets?.[0]?.id ?? TRACKS.map(t => j.assetIds[t.id]).find(Boolean);
-            if (first) cbs.current.onOpen(first);
+            const ids = j.assets?.length ? j.assets.map(a => a.id) : TRACKS.map(t => j.assetIds[t.id]).filter((x): x is string => !!x);
+            cbs.current.onDone(ids);
           }
           return;
         }
       } catch (e) {
         if (off) return;
         if ((e as CreativeError).code === 'JOB_NOT_FOUND') { localStorage.removeItem(LAST_JOB); setJobId(null); setJob(null); return; }
-        setErr(`任务状态没取到：${(e as Error).message}，3 秒后再试。`);
+        setErr(`任务状态没取到：${(e as Error).message}，1.5 秒后再试。`);
       }
-      timer = window.setTimeout(tick, 3000);
+      timer = window.setTimeout(tick, 1500);
     };
     void tick();
     return () => { off = true; clearTimeout(timer); };
@@ -108,6 +108,10 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
     setTitle(t => t || f.name.replace(/\.[^.]+$/, '').slice(0, 80));
   };
   const toggle = (t: Track) => setTracks(s => { const n = new Set(s); if (n.has(t)) n.delete(t); else n.add(t); return n; });
+  const dismiss = () => { localStorage.removeItem(LAST_JOB); setJobId(null); setJob(null); };
+  // 服务端实时回报阶段；没回报时排队给 5%、运行给 15% 兜底，不让条看着像卡住。
+  const running = !!job && (job.status === 'queued' || job.status === 'running');
+  const runPct = Math.round((job?.progress?.ratio ?? (job?.status === 'queued' ? 0.05 : 0.15)) * 100);
   const sampling = progress != null;
   const limit = Number(maxCost);
   const canSubmit = !!src && tracks.size > 0 && title.trim().length > 0 && Number.isFinite(limit) && limit >= 0 && !sampling && !(job && !TERMINAL.has(job.status));
@@ -226,20 +230,20 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
       </div>}
       {jobId && <section className="vt-sec vt-job">
         <span className="rh-micro">最近任务 · {jobId.slice(0, 8)}</span>
-        {!job ? <small className="vt-note">读取中…</small> : <>
-          <div className="vt-jobline"><b data-state={job.status}>{STATUS_ZH[job.status]}</b><span>花费 {yuan(job.cost)}</span></div>
-          {job.error && <div className="vt-alert">{job.error.message}</div>}
-          {job.status === 'succeeded' && (job.assets?.length
-            // V2：按轨分组列全部资产；动作按钮标归属角色
-            ? <div className="vt-groups">{job.tracks.map(t => {
-              const list = job.assets!.filter(a => a.track === t);
-              return <div key={t} className="vt-group"><span className="rh-micro">{TRACK_ZH[t]} · {list.length}</span>
-                {list.length ? <div className="vt-results">{list.map(a => <button key={a.id} className="rh-btn" onClick={() => onOpen(a.id)}>{t === 'motion' && a.subject ? `${a.subject} · 动作` : a.name} →</button>)}</div>
-                  : <span className="vt-note">未产出</span>}</div>;
-            })}</div>
-            : <div className="vt-results">{job.tracks.map(t => job.assetIds[t] ? <button key={t} className="rh-btn" onClick={() => onOpen(job.assetIds[t]!)}>{TRACK_ZH[t]} →</button> : <span key={t} className="vt-note">{TRACK_ZH[t]} 未产出</span>)}</div>)}
-          {TERMINAL.has(job.status) && <button className="rh-btn" onClick={() => { localStorage.removeItem(LAST_JOB); setJobId(null); setJob(null); }}>收起</button>}
-        </>}
+        {!job ? <small className="vt-note">读取中…</small>
+          // 完成后只留一行提示：产出已带「新」标直接出现在中间网格，不再堆一排跳转按钮
+          : job.status === 'succeeded' ? <div className="vt-done" role="status">
+            <span>已完成 · 新增 {outputCount(job)} 项资产 · 花费 {yuan(job.cost)}</span>
+            <button className="cw-link" aria-label="关闭完成提示" onClick={dismiss}>×</button>
+          </div>
+          : <>
+            <div className="vt-jobline"><b data-state={job.status}>{STATUS_ZH[job.status]}</b><span>花费 {yuan(job.cost)}</span></div>
+            {running && <div className="vt-progress" role="status">
+              <i style={{ width: `${runPct}%` }} /><span>{runPct}% · {job.progress?.stage || STATUS_ZH[job.status]}</span>
+            </div>}
+            {job.error && <div className="vt-alert">{job.error.message}</div>}
+            {job.status === 'failed' && <button className="rh-btn" onClick={dismiss}>收起</button>}
+          </>}
       </section>}
     </div>
   </div>;

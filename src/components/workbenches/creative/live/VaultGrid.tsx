@@ -14,9 +14,9 @@ const MANUAL: { type: 'character' | 'scene' | 'motion' | 'camera'; content: Vaul
   { type: 'camera', content: { type: 'camera', keys: [{ frame: 0, position: [0, 1.5, 4], target: [0, 1, 0] }, { frame: 71, position: [2.5, 1.8, 3], target: [0, 1, 0] }] } },
 ];
 
-export default function VaultGrid({ vault, selected, version, onOpen, onCreated }: {
-  vault: VaultAdapter; selected: string | null; version: number;
-  onOpen: (id: string) => void; onCreated: (id: string) => void;
+export default function VaultGrid({ vault, selected, version, unreadIds, onOpen, onCreated, onClearUnread }: {
+  vault: VaultAdapter; selected: string | null; version: number; unreadIds: Set<string>;
+  onOpen: (id: string) => void; onCreated: (id: string) => void; onClearUnread: () => void;
 }) {
   const [type, setType] = useState<VaultType | ''>(''), [status, setStatus] = useState<'active' | 'deleted'>('active');
   const [list, setList] = useState<VaultSummary[] | null>(null), [err, setErr] = useState('');
@@ -85,6 +85,7 @@ export default function VaultGrid({ vault, selected, version, onOpen, onCreated 
           <button aria-pressed={status === 'active'} onClick={() => { setStatus('active'); setHits(null); }}>在用</button>
           <button aria-pressed={status === 'deleted'} onClick={() => { setStatus('deleted'); setHits(null); setWeb(null); }}>回收站</button>
         </div>
+        {unreadIds.size > 0 && <button className="cw-link vt-unread" onClick={onClearUnread}>新拆解 {unreadIds.size} · 全部已读</button>}
       </div>
       {creating && <div className="vt-create">
         <b>新建公共资产</b><small className="vt-note">手建只含名称、标签和 Prompt；3D 模型走联网导入，表演走视频拆解。</small>
@@ -108,7 +109,8 @@ export default function VaultGrid({ vault, selected, version, onOpen, onCreated 
       {!shown ? <div className="cw-blank"><p>载入中…</p></div>
         : !shown.length ? <div className="cw-blank"><p>{status === 'deleted' ? '回收站是空的。' : hits ? '本库没有匹配项。' : '还没有公共资产：从左边拆一段视频，或点「新建」。'}</p></div>
         : <div className="vt-grid">{shown.map(a => <button key={a.id} className="vt-card" aria-pressed={a.id === selected} data-deleted={a.status === 'deleted' || undefined} onClick={() => onOpen(a.id)}>
-          <div className="vt-thumb">{a.thumbUrl ? <img src={a.thumbUrl} alt="" loading="lazy" /> : <span>{TYPE_ZH[a.type]}</span>}</div>
+          <div className="vt-thumb">{a.thumbUrl ? <img src={a.thumbUrl} alt="" loading="lazy" /> : <span>{TYPE_ZH[a.type]}</span>}
+            {unreadIds.has(a.id) && <em className="vt-new">新</em>}</div>
           <b>{a.name}</b>
           <small>{TYPE_ZH[a.type]} · {SOURCE_ZH[a.source]}</small>
           {a.tags.length > 0 && <span className="vt-tags">{a.tags.slice(0, 4).map(t => <i key={t}>{t}</i>)}</span>}

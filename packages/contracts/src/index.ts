@@ -667,6 +667,7 @@ export type {
   Compile,
   Decompose,
   VaultError,
+  JobProgress,
   Job,
   VaultSource,
 } from './vault';

@@ -342,12 +342,12 @@ const mockCvRunner: CvRunner = async ({ videoPath, outDir }) => {
       duration_sec: 4,
       total_frames_24: 96,
       shots: [
-        { shot_id: "shot_01", start_frame: 0, end_frame: 48, scene_id: "scene_01" },
-        { shot_id: "shot_02", start_frame: 48, end_frame: 95, scene_id: "scene_02" },
+        { shot_id: "shot_01", start_frame: 0, end_frame: 48, start_sec: 0, end_sec: 2, scene_id: "scene_01" },
+        { shot_id: "shot_02", start_frame: 48, end_frame: 95, start_sec: 2, end_sec: 4, scene_id: "scene_02" },
       ],
       scenes: [
-        { scene_id: "scene_01", shot_ids: ["shot_01"], rep_frames: ["scenes/scene_01/rep_000.jpg"] },
-        { scene_id: "scene_02", shot_ids: ["shot_02"], rep_frames: ["scenes/scene_02/rep_000.jpg"] },
+        { scene_id: "scene_01", shot_ids: ["shot_01"], time_ranges: [[0, 2]], rep_frames: ["scenes/scene_01/rep_000.jpg"] },
+        { scene_id: "scene_02", shot_ids: ["shot_02"], time_ranges: [[2, 4]], rep_frames: ["scenes/scene_02/rep_000.jpg"] },
       ],
       ambiguous_scene_pairs: [],
     },
@@ -395,6 +395,7 @@ const mockCvRunner: CvRunner = async ({ videoPath, outDir }) => {
           appearances: [],
         },
       ],
+      cannot_merge: [["char_01", "char_02"]] as [string, string][],
     },
     som: {
       frames: [
@@ -1446,6 +1447,50 @@ describe("42-V2 sourceName 本地 CV 与双段 VLM", () => {
     });
     // 预算拒绝不调用；B 失败共两次（A 一次 + B 一次），不重发已计费调用。
     expect(visionCalls.length - visionBefore).toBe(2);
+  });
+
+  it("多镜头运镜按 CV 切镜拆分为独立资产并重新居中起点", async () => {
+    await withV2Vision("none", async () => {
+      const job = await runV2({
+        tracks: ["scene", "camera"],
+        camera: [
+          { frame: 0, position: [0, 1.5, 4], target: [0, 1, 0] },
+          { frame: 24, position: [0.5, 1.5, 3.8], target: [0.5, 1, -0.2] },
+          { frame: 52, position: [3.2, 2.0, 2.5], target: [3.2, 1.5, -1.5] },
+          { frame: 80, position: [3.6, 2.0, 2.2], target: [3.6, 1.5, -1.8] },
+        ],
+      });
+      expect(job.status).toBe("succeeded");
+      const cams = (job.assets ?? []).filter((asset) => asset.track === "camera");
+      expect(cams).toHaveLength(2);
+      expect(cams[0]!.name).toContain("镜头 1");
+      expect(cams[1]!.name).toContain("镜头 2");
+      const second = await assetOf(cams[1]!.id);
+      const keys = (second.content as { type: "camera"; keys: { frame: number; position: number[] }[] }).keys;
+      expect(keys).toHaveLength(2);
+      expect(keys[0]!.position).toEqual([0, 1.5, 4]);
+    });
+  });
+
+  it("同框互斥人物对（cannot_merge）拒绝 Call A 误合并", async () => {
+    const saved = visionReply;
+    visionReply = () =>
+      JSON.stringify({
+        scenes: [{ scene_id: "scene_01", title: "走廊", prompt: "3m×15m×3.2m 走廊", duplicateOf: null }],
+        characters: [
+          { char_id: "char_01", roleName: "甲", title: "甲", prompt: "角色甲", duplicateOf: null },
+          { char_id: "char_02", roleName: "乙", title: "乙", prompt: "角色乙", duplicateOf: "char_01" },
+        ],
+        marks: { C1: "char_01", C2: "char_01" },
+      });
+    try {
+      const job = await runV2({ tracks: ["character"] });
+      expect(job.status).toBe("succeeded");
+      const chars = (job.assets ?? []).filter((asset) => asset.track === "character");
+      expect(chars).toHaveLength(2);
+    } finally {
+      visionReply = saved;
+    }
   });
 });
 

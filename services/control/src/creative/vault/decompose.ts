@@ -3,13 +3,12 @@
  * 再按「帧号/遥测/图」交错发给视觉模型；逐轨结构校验通过后一次事务入库。
  */
 
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import sharp from 'sharp';
@@ -19,8 +18,10 @@ import type {
   Cost,
   Decompose,
   Job,
+  JobProgress,
   Motion,
   Sequence,
+  V3,
   VaultAsset,
   VaultError,
   VaultJobAsset,
@@ -59,7 +60,13 @@ export type CvCharacter = {
   appearances?: unknown[];
 };
 
-export type CvScene = { scene_id: string; shot_ids?: string[]; rep_frames?: string[] };
+export type CvShot = { shot_id: string; scene_id?: string; start_sec?: number; end_sec?: number };
+export type CvScene = {
+  scene_id: string;
+  shot_ids?: string[];
+  time_ranges?: [number, number][];
+  rep_frames?: string[];
+};
 
 export type CvSomFrame = {
   shot_id?: string;
@@ -72,12 +79,16 @@ export type CvSomFrame = {
 
 /** cv-decompose.py 的输出（stdout 最后一行的 JSON）。 */
 export type CvDecomposeResult = {
-  shots_scenes: { video?: string; scenes?: CvScene[]; [key: string]: unknown };
-  characters: { contact_sheet?: string | null; characters?: CvCharacter[] };
+  shots_scenes: { video?: string; shots?: CvShot[]; scenes?: CvScene[]; [key: string]: unknown };
+  characters: { contact_sheet?: string | null; characters?: CvCharacter[]; cannot_merge?: [string, string][] };
   som: { frames?: CvSomFrame[] };
 };
 
-export type CvRunner = (input: { videoPath: string; outDir: string }) => Promise<CvDecomposeResult>;
+export type CvRunner = (input: {
+  videoPath: string;
+  outDir: string;
+  onProgress?: (ratio: number, stage: string) => void;
+}) => Promise<CvDecomposeResult>;
 
 export type DecomposeDeps = {
   root: string;
@@ -93,6 +104,11 @@ export type DecomposeDeps = {
 
 const PROCESS_STARTED_AT = Date.now();
 const RUNNING = new Set<string>();
+const JOB_PROGRESS = new Map<string, JobProgress>();
+
+const setJobProgress = (id: string, ratio: number, stage: string): void => {
+  JOB_PROGRESS.set(id, { ratio: Math.max(0, Math.min(1, ratio)), stage });
+};
 
 const v3 = z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]);
 const cameraKey = z.object({ frame: z.number().int().min(0).max(10_000_000), position: v3, target: v3 }).strict();
@@ -176,15 +192,22 @@ const trackSet = (tracks: Track[]) => new Set(tracks);
 const costOfRow = (row: Row): Cost =>
   row.cost_known && row.cost_cny !== null ? { value: Number(row.cost_cny), known: true } : { value: null, known: false };
 
-export const jobOf = (row: Row): Job => ({
-  id: row.id,
-  status: row.status,
-  tracks: row.tracks,
-  assetIds: row.asset_ids ?? {},
-  ...(row.assets?.length ? { assets: row.assets } : {}),
-  cost: costOfRow(row),
-  error: row.error ?? null,
-});
+export const jobOf = (row: Row): Job => {
+  const active = row.status === 'queued' || row.status === 'running';
+  const progress = active
+    ? (JOB_PROGRESS.get(row.id) ?? (row.status === 'queued' ? { ratio: 0.04, stage: '等待调度…' } : { ratio: 0.1, stage: '拆解执行中…' }))
+    : undefined;
+  return {
+    id: row.id,
+    status: row.status,
+    tracks: row.tracks,
+    assetIds: row.asset_ids ?? {},
+    ...(row.assets?.length ? { assets: row.assets } : {}),
+    ...(progress ? { progress } : {}),
+    cost: costOfRow(row),
+    error: row.error ?? null,
+  };
+};
 
 const pricingOf = (vision: VisionConfig | null): VisionPricing | null => {
   if (!vision) return null;
@@ -265,8 +288,9 @@ export function estimateDecomposition(
   };
 }
 
-const execFileAsync = promisify(execFile);
 const CV_SCRIPT = 'cv-decompose.py';
+const CV_TIMEOUT_MS = 240_000;
+const CV_MAX_STDOUT_BYTES = 25 * 1024 * 1024;
 
 const defaultCvPython = (): string => process.env.VAULT_CV_PYTHON ?? join(homedir(), '.local/share/reinlab/cv-venv/bin/python');
 
@@ -300,17 +324,85 @@ const parseCvStdout = (stdout: string): CvDecomposeResult => {
   return value as CvDecomposeResult;
 };
 
-const createPythonRunner = (python: string, script: string): CvRunner => async ({ videoPath, outDir }) => {
+const parseCvProgressLine = (line: string): JobProgress | null => {
+  if (!line.includes('[cv-v2]')) return null;
+  if (/Video opened|Loading YOLOX|Loading OpenCV/i.test(line)) return { ratio: 0.14, stage: '本地 CV：载入模型与读取视频…' };
+  if (/Step 1\/3/i.test(line)) return { ratio: 0.2, stage: '本地 CV (1/3)：镜头切分与场景聚类…' };
+  if (/Step 1 done/i.test(line)) return { ratio: 0.34, stage: '本地 CV (1/3)：场景聚类完成' };
+  if (/Step 2\/3/i.test(line)) return { ratio: 0.4, stage: '本地 CV (2/3)：人物追踪与人脸特征聚类…' };
+  if (/Initializing rembg/i.test(line)) return { ratio: 0.48, stage: '本地 CV (2/3)：人物单人净抠中…' };
+  if (/Step 2 done/i.test(line)) return { ratio: 0.56, stage: '本地 CV (2/3)：人物拆分与净抠完成' };
+  if (/Step 3\/3/i.test(line)) return { ratio: 0.6, stage: '本地 CV (3/3)：生成角色标注帧…' };
+  if (/Pipeline complete|All done/i.test(line)) return { ratio: 0.64, stage: '本地 CV 完成，准备视觉模型复核…' };
+  return null;
+};
+
+const createPythonRunner = (python: string, script: string): CvRunner => async ({ videoPath, outDir, onProgress }) => {
   await mkdir(outDir, { recursive: true });
-  let stdout: string;
-  try {
-    const result = await execFileAsync(python, [script, videoPath, outDir], { timeout: 240_000, maxBuffer: 25 * 1024 * 1024 });
-    stdout = String(result.stdout ?? '');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') throw new ApiFailure('CV_UNAVAILABLE', 503, '本机 CV 解释器在任务运行时不可用。');
-    throw new ApiFailure('DECOMPOSE_FAILED', 502, `本地 CV 拆解失败：${String((error as Error)?.message ?? error).slice(0, 200)}`);
-  }
+  const stdout = await new Promise<string>((resolve, reject) => {
+    const child = spawn(python, [script, videoPath, outDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrTail = '';
+    let stderrBuf = '';
+    let settled = false;
+
+    const finish = (err: unknown, out?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(out ?? '');
+    };
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new ApiFailure('DECOMPOSE_FAILED', 502, '本地 CV 拆解超时（超过 4 分钟）。'));
+    }, CV_TIMEOUT_MS);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > CV_MAX_STDOUT_BYTES) {
+        child.kill('SIGKILL');
+        finish(new ApiFailure('DECOMPOSE_FAILED', 502, '本地 CV 输出超过上限。'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrTail = (stderrTail + text).slice(-600);
+      stderrBuf += text;
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const hit = parseCvProgressLine(line);
+        if (hit) onProgress?.(hit.ratio, hit.stage);
+      }
+    });
+
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        finish(new ApiFailure('CV_UNAVAILABLE', 503, '本机 CV 解释器在任务运行时不可用。'));
+      } else {
+        finish(new ApiFailure('DECOMPOSE_FAILED', 502, `本地 CV 拆解失败：${String(error.message ?? error).slice(0, 200)}`));
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      if (stderrBuf) {
+        const hit = parseCvProgressLine(stderrBuf);
+        if (hit) onProgress?.(hit.ratio, hit.stage);
+      }
+      if (code === 0) {
+        finish(null, Buffer.concat(chunks).toString('utf8'));
+      } else {
+        const detail = stderrTail.trim().split(/\r?\n/).at(-1) ?? `exit ${code ?? signal ?? 'unknown'}`;
+        finish(new ApiFailure('DECOMPOSE_FAILED', 502, `本地 CV 拆解失败：${detail.slice(0, 200)}`));
+      }
+    });
+  });
   return parseCvStdout(stdout);
 };
 
@@ -783,7 +875,7 @@ const validateTrackResults = async (
 
 /* ── V2：本地 CV + 双段 VLM + 多资产原子发布 ───────────────────── */
 
-type V2Scene = { sceneId: string; title: string; prompt: string; reps: string[] };
+type V2Scene = { sceneId: string; title: string; prompt: string; reps: string[]; timeRanges: [number, number][] };
 type V2Character = { charId: string; markId: string; markIds: string[]; roleName: string; title: string; prompt: string; refs: CvRefImage[] };
 type V2MotionPlan = { subject: string; title: string; prompt: string; framingNote: string; sequence: Sequence };
 type V2Performance = { title: string; prompt: string; beats: Beat[]; files: StagedFile[]; frameSchedule: string; thumbPath: string | null };
@@ -819,12 +911,25 @@ async function shrunkImagePart(bytes: Buffer): Promise<VisionPart | null> {
   }
 }
 
+const parseTimeRanges = (raw: unknown): [number, number][] => {
+  if (!Array.isArray(raw)) return [];
+  const out: [number, number][] = [];
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length < 2) continue;
+    const a = Number(item[0]);
+    const b = Number(item[1]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 0 && b >= a) out.push([a, b]);
+  }
+  return out;
+};
+
 const baseScenes = (result: CvDecomposeResult): V2Scene[] =>
   (result.shots_scenes.scenes ?? []).map((scene, index) => ({
     sceneId: String(scene.scene_id ?? `scene_${index + 1}`),
     title: String(scene.scene_id ?? `场景 ${index + 1}`),
     prompt: '',
     reps: Array.isArray(scene.rep_frames) ? scene.rep_frames.map(String) : [],
+    timeRanges: parseTimeRanges(scene.time_ranges),
   }));
 
 const baseCharacters = (result: CvDecomposeResult): V2Character[] =>
@@ -849,14 +954,24 @@ async function buildCallAContent(result: CvDecomposeResult, cvDir: string): Prom
     {
       type: 'text',
       text: [
-        'CALL_A：复核本地 CV 的多场景聚类与跨镜人物身份。逐场景给场景名与画面 Prompt，逐人物给角色称呼 roleName 与建模 Prompt。',
-        '看不清就写「看不清」，不要编。疑似同一个场景/人物，在 duplicateOf 里填目标 scene_id/char_id。',
+        'CALL_A：复核本地 CV 的多场景聚类与跨镜人物身份。逐场景给场景名与 3D 粗模布局 Prompt，逐人物给角色称呼 roleName 与建模 Prompt。',
+        '【场景 prompt 必须写成可直接搭建 3D 粗模/白模的空间几何规格】：',
+        '1) 空间类型与大致尺寸（宽×长×高，单位米，如「室内狭长教学楼走廊，宽约 3m × 长约 15m × 高约 3.2m」）；',
+        '2) 地面、天花板与纵深延伸走向（如浅灰水磨石地面沿纵深向前延伸，顶面平吊顶带成排长条荧光灯）；',
+        '3) 左/右/前/后四面边界结构（哪侧是整排窗台玻璃、哪侧是教室推拉门与墙裙、尽头是楼梯口还是墙面）；',
+        '4) 前景/中景/远景的核心大型体块与道具方位（课桌排布、栏杆、储物柜、立柱等相对位置）；',
+        '5) 主光源方向与时段（如左侧窗外冷白日光照入、室内顶灯关闭）。少写抽象情绪或虚化形容词，画面未交代的方位明确写「画面未交代」。',
+        '场景 title 用简短具体的空间名（如「教学楼走廊」「教室后排」「雨夜巷口」）。',
+        '人物看不清就写「看不清」，不要编。疑似同一个场景/人物，在 duplicateOf 里填目标 scene_id/char_id。',
         'marks 给出标记（C1/C2…）到最终 char_id 的映射。只输出严格 JSON，不要 Markdown：',
         '{"scenes":[{"scene_id":"","title":"","prompt":"","duplicateOf":null}],',
         ' "characters":[{"char_id":"","roleName":"","title":"","prompt":"","duplicateOf":null}],',
         ' "marks":{"C1":"char_01"}}',
         `场景列表：${JSON.stringify(scenes.map((scene) => ({ scene_id: scene.scene_id, shots: scene.shot_ids ?? [] })))}`,
         `人物列表：${JSON.stringify(characters.map((character) => ({ char_id: character.char_id, mark_id: character.mark_id ?? null })))}`,
+        ...(result.characters.cannot_merge?.length
+          ? [`同框互斥人物对（在同一帧同时出现，绝不能通过 duplicateOf 合并为同一人）：${JSON.stringify(result.characters.cannot_merge)}`]
+          : []),
       ].join('\n'),
     },
   ];
@@ -875,7 +990,7 @@ async function buildCallAContent(result: CvDecomposeResult, cvDir: string): Prom
   await push('人物 contact sheet', result.characters.contact_sheet);
   for (const character of characters.slice(0, 3)) {
     const ref = character.ref_images?.[0];
-    await push(`人物 ${character.mark_id ?? character.char_id} 参考图`, ref?.raw_path ?? ref?.path);
+    await push(`人物 ${character.mark_id ?? character.char_id} 参考图`, ref?.path ?? ref?.raw_path);
   }
   return content;
 }
@@ -885,10 +1000,16 @@ function mergeCallA(
   baseSceneList: V2Scene[],
   baseCharacterList: V2Character[],
   baseMarks: Map<string, string>,
-): { scenes: V2Scene[]; characters: V2Character[]; marks: Map<string, string> } {
-  const scenes = baseSceneList.map((scene) => ({ ...scene, reps: [...scene.reps] }));
+  cannotMergePairs: [string, string][] = [],
+): { scenes: V2Scene[]; characters: V2Character[]; marks: Map<string, string>; sceneIdMap: Map<string, string> } {
+  const scenes = baseSceneList.map((scene) => ({
+    ...scene,
+    reps: [...scene.reps],
+    timeRanges: scene.timeRanges.map(([a, b]): [number, number] => [a, b]),
+  }));
   const characters = baseCharacterList.map((character) => ({ ...character, refs: [...character.refs], markIds: [...character.markIds] }));
   const sceneById = new Map(scenes.map((scene) => [scene.sceneId, scene]));
+  const sceneIdMap = new Map(scenes.map((scene) => [scene.sceneId, scene.sceneId]));
   const removedScenes = new Set<string>();
   for (const raw of Array.isArray(parsed?.scenes) ? parsed.scenes : []) {
     const scene = sceneById.get(String(raw?.scene_id ?? ''));
@@ -901,13 +1022,35 @@ function mergeCallA(
     if (duplicateOf && duplicateOf !== scene.sceneId && sceneById.has(duplicateOf)) {
       const target = sceneById.get(duplicateOf)!;
       target.reps = [...new Set([...target.reps, ...scene.reps])];
+      target.timeRanges = [...target.timeRanges, ...scene.timeRanges].sort((a, b) => a[0] - b[0]);
       if (!target.prompt && scene.prompt) target.prompt = scene.prompt;
       removedScenes.add(scene.sceneId);
+      sceneIdMap.set(scene.sceneId, target.sceneId);
     }
   }
 
   const characterById = new Map(characters.map((character) => [character.charId, character]));
   const removedCharacters = new Set<string>();
+  const charMembers = new Map(characters.map((character) => [character.charId, new Set([character.charId])]));
+  const cannotMerge = new Set<string>();
+  for (const pair of cannotMergePairs) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const a = String(pair[0]);
+    const b = String(pair[1]);
+    if (a && b && a !== b) cannotMerge.add(a < b ? `${a}\0${b}` : `${b}\0${a}`);
+  }
+  const canMergeChars = (srcId: string, dstId: string): boolean => {
+    const srcSet = charMembers.get(srcId);
+    const dstSet = charMembers.get(dstId);
+    if (!srcSet || !dstSet) return false;
+    for (const u of srcSet) {
+      for (const v of dstSet) {
+        const key = u < v ? `${u}\0${v}` : `${v}\0${u}`;
+        if (cannotMerge.has(key)) return false;
+      }
+    }
+    return true;
+  };
   for (const raw of Array.isArray(parsed?.characters) ? parsed.characters : []) {
     const character = characterById.get(String(raw?.char_id ?? ''));
     if (!character) continue;
@@ -918,7 +1061,13 @@ function mergeCallA(
     const prompt = str(raw?.prompt, 20_000);
     if (prompt) character.prompt = prompt;
     const duplicateOf = String(raw?.duplicateOf ?? '');
-    if (duplicateOf && duplicateOf !== character.charId && characterById.has(duplicateOf)) {
+    if (
+      duplicateOf &&
+      duplicateOf !== character.charId &&
+      characterById.has(duplicateOf) &&
+      !removedCharacters.has(duplicateOf) &&
+      canMergeChars(character.charId, duplicateOf)
+    ) {
       const target = characterById.get(duplicateOf)!;
       const seen = new Set(target.refs.map((ref) => String(ref.raw_path ?? ref.path)));
       for (const ref of character.refs) {
@@ -929,6 +1078,7 @@ function mergeCallA(
         }
       }
       target.markIds = [...new Set([...target.markIds, ...character.markIds])];
+      for (const member of charMembers.get(character.charId) ?? []) charMembers.get(target.charId)!.add(member);
       if (!target.prompt && character.prompt) target.prompt = character.prompt;
       removedCharacters.add(character.charId);
     }
@@ -953,6 +1103,7 @@ function mergeCallA(
     scenes: scenes.filter((scene) => !removedScenes.has(scene.sceneId)),
     characters: finalCharacters,
     marks,
+    sceneIdMap,
   };
 }
 
@@ -1133,6 +1284,81 @@ async function normalizeCallB(
   return { motions, performance };
 }
 
+const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/** 把单镜头内的光流关键帧重新居中到起点 [0, 1.5, 4]，避免继承前面镜头切镜累积的漂移。 */
+function recenterCameraSlice(keys: CameraKey[]): CameraKey[] {
+  if (!keys.length) return [];
+  const p0 = keys[0]!.position;
+  const dx = 0 - p0[0];
+  const dy = 1.5 - p0[1];
+  const dz = 4 - p0[2];
+  return keys.map((key) => ({
+    frame: key.frame,
+    position: [round4(key.position[0] + dx), round4(key.position[1] + dy), round4(key.position[2] + dz)] as V3,
+    target: [round4(key.target[0] + dx), round4(key.target[1] + dy), round4(key.target[2] + dz)] as V3,
+  }));
+}
+
+/** 按 CV 切镜区间拆分连续运镜；每个镜头独立一份，最多保留最长的 8 个镜头（按时间排序）。 */
+function splitCameraByShots(
+  keys: CameraKey[],
+  scenes: V2Scene[],
+  cvShots: CvShot[] | undefined,
+  sceneIdMap: Map<string, string>,
+): V2Asset[] {
+  const titleBySceneId = new Map(scenes.map((scene) => [scene.sceneId, scene.title || scene.sceneId]));
+  type Segment = { startSec: number; endSec: number; sceneTitle: string };
+  const rawSegments: Segment[] = [];
+  if (Array.isArray(cvShots) && cvShots.length) {
+    for (const shot of cvShots) {
+      const startSec = Number(shot.start_sec);
+      const endSec = Number(shot.end_sec);
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+      const mapped = sceneIdMap.get(String(shot.scene_id ?? '')) ?? String(shot.scene_id ?? '');
+      rawSegments.push({ startSec, endSec, sceneTitle: titleBySceneId.get(mapped) ?? '未命名场景' });
+    }
+  } else {
+    for (const scene of scenes) {
+      for (const [startSec, endSec] of scene.timeRanges) {
+        if (endSec > startSec) rawSegments.push({ startSec, endSec, sceneTitle: scene.title || scene.sceneId });
+      }
+    }
+  }
+  rawSegments.sort((a, b) => a.startSec - b.startSec);
+
+  const valid = rawSegments
+    .map((segment) => {
+      const lo = Math.max(0, Math.floor(segment.startSec * 24));
+      const hi = Math.ceil(segment.endSec * 24);
+      const slice = keys.filter((key) => key.frame >= lo && key.frame <= hi);
+      return { ...segment, slice };
+    })
+    .filter((item) => item.slice.length >= 2);
+
+  if (valid.length <= 1) return [];
+
+  const picked =
+    valid.length <= 8
+      ? valid
+      : [...valid]
+          .sort((a, b) => b.endSec - b.startSec - (a.endSec - a.startSec))
+          .slice(0, 8)
+          .sort((a, b) => a.startSec - b.startSec);
+
+  return picked.map((item, index) => {
+    const centered = recenterCameraSlice(item.slice);
+    return {
+      track: 'camera' as const,
+      name: `镜头 ${index + 1} · ${item.sceneTitle}`.slice(0, 80),
+      prompt: `镜头 ${index + 1}（${item.startSec.toFixed(1)}–${item.endSec.toFixed(1)}s，场景：${item.sceneTitle}）的连续运镜，共 ${centered.length} 个关键帧。`,
+      content: { type: 'camera' as const, keys: centered },
+      files: [],
+      subject: item.sceneTitle,
+    };
+  });
+}
+
 async function buildV2Assets(
   cvDir: string,
   tracks: Track[],
@@ -1141,6 +1367,8 @@ async function buildV2Assets(
   motions: V2MotionPlan[],
   performance: V2Performance | null,
   input: StoredInput,
+  cvShots?: CvShot[],
+  sceneIdMap: Map<string, string> = new Map(),
 ): Promise<V2Asset[]> {
   const assets: V2Asset[] = [];
   for (const track of tracks) {
@@ -1248,13 +1476,18 @@ async function buildV2Assets(
     }
     if (track === 'camera') {
       if (!input.camera?.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '运镜轨没有可保留的采样。');
-      assets.push({
-        track: 'camera',
-        name: '拆解运镜',
-        prompt: `从视频拆解的运镜，共 ${input.camera.length} 个关键帧。`,
-        content: { type: 'camera', keys: input.camera },
-        files: [],
-      });
+      const perShot = splitCameraByShots(input.camera, scenes, cvShots, sceneIdMap);
+      if (perShot.length) {
+        assets.push(...perShot);
+      } else {
+        assets.push({
+          track: 'camera',
+          name: '拆解运镜',
+          prompt: `从视频拆解的运镜，共 ${input.camera.length} 个关键帧。`,
+          content: { type: 'camera', keys: input.camera },
+          files: [],
+        });
+      }
       continue;
     }
     if (track === 'performance') {
@@ -1356,13 +1589,17 @@ async function executeV1(
   const writtenAssets: string[] = [];
   try {
     const input = claimed.input;
+    setJobProgress(id, 0.15, '整理浏览器采样帧…');
     const content = await buildContent(deps, account, input, claimed.title, claimed.tracks, input.motionEngine);
+    setJobProgress(id, 0.35, '视觉模型分析采样帧与各轨 Prompt…');
     const reply = await describeFrames(deps.vision!, { content, maxTokens: 8192 });
     usage = { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens };
+    setJobProgress(id, 0.78, '校验各轨结构与编译动作…');
     const parsed = extractJson(reply.text);
     if (!parsed || typeof parsed !== 'object') throw new ApiFailure('DECOMPOSE_INVALID', 422, '视觉模型返回的不是 JSON。');
     const tracks = await validateTrackResults(deps, account, input, claimed.tracks, parsed);
     const { known, cost } = costOfUsages([usage], pricing);
+    setJobProgress(id, 0.92, '写入公共资产库与本地镜像…');
 
     const published = await database.withAccount(account, async (client) => {
       const current = (
@@ -1431,11 +1668,17 @@ async function executeV2(
     if (!input.sourceName) throw new ApiFailure('SOURCE_NOT_FOUND', 404, '这个任务没有本地视频来源。');
     if (!deps.downloadDir) throw new ApiFailure('SOURCE_NOT_FOUND', 404, '找不到这个视频文件。');
     // worker 消费前再复核一次下载目录：删了/换成符号链接都不再跑。
+    setJobProgress(id, 0.08, '校验本地视频与 CV 环境…');
     const source = await openDownloadedSource(deps.downloadDir, input.sourceName);
     const cv = await resolveCvRunner(deps);
     await rm(cvDir, { recursive: true, force: true });
     await mkdir(cvDir, { recursive: true });
-    const cvResult = await cv.run({ videoPath: source.path, outDir: cvDir });
+    setJobProgress(id, 0.12, '本地 CV：准备分析视频…');
+    const cvResult = await cv.run({
+      videoPath: source.path,
+      outDir: cvDir,
+      onProgress: (ratio, stage) => setJobProgress(id, ratio, stage),
+    });
 
     const tracks = claimed.tracks;
     const engine = input.motionEngine ?? 'mesh2motion';
@@ -1443,18 +1686,26 @@ async function executeV2(
     let scenes = baseScenes(cvResult);
     let characters = baseCharacters(cvResult);
     let marks = new Map<string, string>();
+    let sceneIdMap = new Map(scenes.map((scene) => [scene.sceneId, scene.sceneId]));
     for (const character of characters) for (const mark of character.markIds) marks.set(mark, character.charId);
 
     const needCallA = tracks.includes('scene') || tracks.includes('character') || (tracks.includes('motion') && engine === 'mesh2motion');
     const needCallB = (tracks.includes('motion') && engine === 'mesh2motion') || tracks.includes('performance');
 
     if (needCallA) {
+      setJobProgress(id, 0.68, '视觉模型 (1/2)：复核场景粗模布局与人物身份…');
       const contentA = await buildCallAContent(cvResult, cvDir);
       const replyA = await describeFrames(deps.vision, { content: contentA, maxTokens: 4096 });
       usages.push({ inputTokens: replyA.inputTokens, outputTokens: replyA.outputTokens });
       const parsedA = extractJson(replyA.text);
       if (!parsedA || typeof parsedA !== 'object') throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Call A 返回的不是 JSON。');
-      ({ scenes, characters, marks } = mergeCallA(parsedA, scenes, characters, marks));
+      ({ scenes, characters, marks, sceneIdMap } = mergeCallA(
+        parsedA,
+        scenes,
+        characters,
+        marks,
+        cvResult.characters.cannot_merge ?? [],
+      ));
     }
 
     const somFrames = (cvResult.som.frames ?? []).slice(0, 6);
@@ -1462,6 +1713,7 @@ async function executeV2(
     let performance: V2Performance | null = null;
     if (needCallB) {
       if (!somFrames.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '本地 CV 没有产出 Set-of-Mark 帧。');
+      setJobProgress(id, 0.82, '视觉模型 (2/2)：按人物编排动作与表演分帧…');
       const contentB = await buildCallBContent(deps, characters, marks, somFrames, cvDir);
       const replyB = await describeFrames(deps.vision, { content: contentB, maxTokens: 6144 });
       usages.push({ inputTokens: replyB.inputTokens, outputTokens: replyB.outputTokens });
@@ -1470,8 +1722,20 @@ async function executeV2(
       ({ motions, performance } = await normalizeCallB(deps, parsedB, characters, marks, somFrames, tracks, maxFrame, cvDir));
     }
 
-    const assets = await buildV2Assets(cvDir, tracks, scenes, characters, motions, performance, input);
+    setJobProgress(id, 0.92, '整理拆解资产与镜头运镜切片…');
+    const assets = await buildV2Assets(
+      cvDir,
+      tracks,
+      scenes,
+      characters,
+      motions,
+      performance,
+      input,
+      cvResult.shots_scenes.shots,
+      sceneIdMap,
+    );
     const { known, cost } = costOfUsages(usages, pricing);
+    setJobProgress(id, 0.96, '写入公共资产库与本地镜像…');
 
     const published = await database.withAccount(account, async (client) => {
       const current = (
@@ -1558,6 +1822,7 @@ export async function runDecomposition(
     else await markFailed(database, deps, account, id, error, [], { inputPerMillion: 0, outputPerMillion: 0 });
   } finally {
     RUNNING.delete(key);
+    JOB_PROGRESS.delete(id);
   }
 }
 
@@ -1614,6 +1879,7 @@ export async function readDecomposition(
 /** 供测试/维护：清进程内的运行标记。 */
 export const resetDecomposeRuntime = (): void => {
   RUNNING.clear();
+  JOB_PROGRESS.clear();
 };
 
 // 保持这些类型在 d.ts 里有名字，避免契约收窄时悄悄漂移。
