@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Decompose, Job, Motion, Track, VaultSource } from '../../../../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type VaultAdapter } from './adapter';
-import { SAMPLE_VIDEO, sampleCamera, samplePerformance, samplePoses } from './vault-samplers';
+import { SAMPLE_VIDEO, sampleCamera, samplePerformance, samplePoses, videoDuration } from './vault-samplers';
 
 const TRACKS: { id: Track; label: string }[] = [
   { id: 'character', label: '人物建模 Prompt' },
@@ -62,7 +62,7 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
           if (j.status === 'succeeded' && opened.current !== j.id) {
             opened.current = j.id;
             cbs.current.onDone();
-            const first = TRACKS.map(t => j.assetIds[t.id]).find(Boolean);
+            const first = j.assets?.[0]?.id ?? TRACKS.map(t => j.assetIds[t.id]).find(Boolean);
             if (first) cbs.current.onOpen(first);
           }
           return;
@@ -120,9 +120,14 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
     const step = (base: number, share: number) => (r: number, note: string) => setProgress({ ratio: base + r * share, note });
     try {
       const wantPoses = tracks.has('motion') && engine === 'kalidokit', wantCamera = tracks.has('camera');
-      const shares = [1, wantCamera ? 1 : 0, wantPoses ? 1.5 : 0], sum = shares.reduce((a, b) => a + b, 0);
+      const shares = [src.source ? 0.1 : 1, wantCamera ? 1 : 0, wantPoses ? 1.5 : 0], sum = shares.reduce((a, b) => a + b, 0);
       let at = 0;
-      const perf = await samplePerformance(src.url, { withFace: tracks.has('performance'), signal: ctl.signal, onProgress: step(at, shares[0] / sum) });
+      // V2：已拉取的下载视频交给服务端本地 CV，浏览器只读时长；示例与本地文件仍抽 frames[]。
+      const v2 = src.source;
+      if (v2) setProgress({ ratio: 0, note: '读取视频时长…' });
+      const perf = v2
+        ? { frames: undefined, durationSec: await videoDuration(src.url) }
+        : await samplePerformance(src.url, { withFace: tracks.has('performance'), signal: ctl.signal, onProgress: step(at, shares[0] / sum) });
       at += shares[0] / sum;
       const camera = wantCamera ? await sampleCamera(src.url, { signal: ctl.signal, onProgress: step(at, shares[1] / sum) }) : undefined;
       at += shares[1] / sum;
@@ -130,11 +135,12 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
       if (wantCamera && !camera?.length) throw new Error('光流没采到运镜关键帧：点「重新采样」，或取消「光流运镜」轨。');
       if (wantPoses && !poses?.length) throw new Error('没采到骨骼动作：点「重新采样」，或改用 Mesh2Motion、取消动作轨。');
       setProgress({ ratio: 1, note: '提交拆解任务…' });
-      const body: Decompose = {
+      const common = {
         title: title.trim().slice(0, 80), tracks: picked, durationSec: Math.min(3600, perf.durationSec), maxCostCny: limit,
         ...(tracks.has('motion') ? { motionEngine: engine } : {}),
-        frames: perf.frames, ...(camera ? { camera } : {}), ...(poses ? { poses } : {}),
+        ...(camera ? { camera } : {}), ...(poses ? { poses } : {}),
       };
+      const body: Decompose = v2 ? { ...common, sourceName: v2 } : { ...common, frames: perf.frames! };
       const { id } = await vault.vaultDecompose(body);
       localStorage.setItem(LAST_JOB, id);
       opened.current = null; setJob(null); setJobId(id);
@@ -142,7 +148,9 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
       const x = e as CreativeError;
       if (x.name === 'AbortError') setErr('采样已取消。');
       else if (x.code === 'BUDGET_EXCEEDED') setBudget((x.detail?.details ?? {}) as Budget);
-      else if (x.code === 'PAYLOAD_TOO_LARGE') setErr('采样数据超过 16 MiB，换一段更短的视频或少选几轨。');
+      else if (x.code === 'CV_UNAVAILABLE') setErr('本机 CV 环境不可用（解释器、依赖或权重缺失），没有发起模型调用。装好 cv-venv 后重试，或改用示例 / 本地文件走浏览器采样。');
+      else if (x.code === 'SOURCE_NOT_FOUND') setErr('~/ReinLab素材/ 里找不到这段视频，点「刷新」后重新选择。');
+      else if (x.code === 'PAYLOAD_TOO_LARGE')setErr('采样数据超过 16 MiB，换一段更短的视频或少选几轨。');
       else setErr(x.message);
     } finally { setProgress(null); abort.current = null; }
   };
@@ -186,6 +194,7 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
         </div>
         {src && <video className="vt-video" src={src.url} controls muted playsInline preload="metadata" />}
         {src && <small className="vt-note">{src.name}</small>}
+        {src && <small className="vt-note">{src.source ? '服务端本地 CV 切镜分场景 + 多角色多角度净抠 + 按人物拆动作。' : '浏览器抽帧采样后提交（V1）。'}</small>}
         <label className="vt-field">标题<input value={title} maxLength={80} onChange={e => setTitle(e.target.value)} placeholder="这次拆解叫什么" /></label>
         <div className="vt-minor">
           <button className="cw-link" onClick={() => { setSrc({ url: SAMPLE_VIDEO, name: '示例 · 港口', local: false }); setTitle(t => t || '示例 · 港口'); }}>示例视频</button>
@@ -220,7 +229,15 @@ export default function VaultDecompose({ vault, browser, onOpen, onDone }: { vau
         {!job ? <small className="vt-note">读取中…</small> : <>
           <div className="vt-jobline"><b data-state={job.status}>{STATUS_ZH[job.status]}</b><span>花费 {yuan(job.cost)}</span></div>
           {job.error && <div className="vt-alert">{job.error.message}</div>}
-          {job.status === 'succeeded' && <div className="vt-results">{job.tracks.map(t => job.assetIds[t] ? <button key={t} className="rh-btn" onClick={() => onOpen(job.assetIds[t]!)}>{TRACK_ZH[t]} →</button> : <span key={t} className="vt-note">{TRACK_ZH[t]} 未产出</span>)}</div>}
+          {job.status === 'succeeded' && (job.assets?.length
+            // V2：按轨分组列全部资产；动作按钮标归属角色
+            ? <div className="vt-groups">{job.tracks.map(t => {
+              const list = job.assets!.filter(a => a.track === t);
+              return <div key={t} className="vt-group"><span className="rh-micro">{TRACK_ZH[t]} · {list.length}</span>
+                {list.length ? <div className="vt-results">{list.map(a => <button key={a.id} className="rh-btn" onClick={() => onOpen(a.id)}>{t === 'motion' && a.subject ? `${a.subject} · 动作` : a.name} →</button>)}</div>
+                  : <span className="vt-note">未产出</span>}</div>;
+            })}</div>
+            : <div className="vt-results">{job.tracks.map(t => job.assetIds[t] ? <button key={t} className="rh-btn" onClick={() => onOpen(job.assetIds[t]!)}>{TRACK_ZH[t]} →</button> : <span key={t} className="vt-note">{TRACK_ZH[t]} 未产出</span>)}</div>)}
           {TERMINAL.has(job.status) && <button className="rh-btn" onClick={() => { localStorage.removeItem(LAST_JOB); setJobId(null); setJob(null); }}>收起</button>}
         </>}
       </section>}

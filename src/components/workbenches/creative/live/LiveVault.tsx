@@ -5,7 +5,7 @@ import type { Beat, Catalog, Rig, Sequence, Step, VaultAsset, VaultRef } from '.
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import type { CreativeAdapter, CreativeError } from './adapter';
-import VaultDecompose from './VaultDecompose';
+import VaultDecompose, { yuan } from './VaultDecompose';
 import VaultGrid, { TYPE_ZH } from './VaultGrid';
 import VaultPreview, { type Stage, type StepState } from './VaultPreview';
 import './vault.css';
@@ -43,7 +43,24 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
 let catalogCache: Promise<Catalog> | null = null;
 const catalogOf = (adapter: CreativeAdapter) => (catalogCache ??= adapter.vault.mesh2motionCatalog().catch(e => { catalogCache = null; throw e; }));
 const fileOf = (a: VaultAsset, path: string) => a.files.find(f => f.path === path)?.url ?? null;
-const fmtFrame = (f: number) => `F${f} · ${(f / 24).toFixed(2)}s`;
+type Shot = { key: string; label: string; url: string; raw: string | null };
+/** 人物 / 场景画廊：三视图列首位，其后按 refs 顺序；路径对不上本资产文件的跳过。 */
+function galleryOf(a: VaultAsset): Shot[] {
+  const c = a.content;
+  if (c.type !== 'character' && c.type !== 'scene') return [];
+  const out: Shot[] = [];
+  const turn = c.turnaroundPath ? fileOf(a, c.turnaroundPath) : null;
+  if (turn) out.push({ key: c.turnaroundPath!, label: '标准三视图', url: turn, raw: null });
+  for (const r of c.refs ?? []) {
+    const url = fileOf(a, r.path);
+    if (!url) continue;
+    const raw = r.rawPath && r.rawPath !== r.path ? fileOf(a, r.rawPath) : null;
+    const label = [r.view, r.yawDeg != null ? `${Math.round(r.yawDeg)}°` : '', r.framing ?? ''].filter(Boolean).join(' · ');
+    out.push({ key: r.path, label, url, raw: raw && raw !== url ? raw : null });
+  }
+  return out;
+}
+const fmtFrame = (f: number) =>`F${f} · ${(f / 24).toFixed(2)}s`;
 const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; onChanged: () => void; onReferenced: () => void }) {
@@ -54,6 +71,7 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
   const [catalog, setCatalog] = useState<Catalog | null>(null), [seq, setSeq] = useState<Sequence | null>(null);
   const [playing, setPlaying] = useState(true), [step, setStep] = useState<StepState | null>(null);
   const [beat, setBeat] = useState(0), [schedule, setSchedule] = useState('');
+  const [view, setView] = useState(0), [turnLimit, setTurnLimit] = useState('0.5');
 
   const adopt = (a: VaultAsset) => {
     setAsset(a); setName(a.name); setTags(a.tags.join('，')); setPrompt(a.prompt);
@@ -116,6 +134,21 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
   });
 
   const c = asset.content;
+  const shots = galleryOf(asset);
+  const turnMax = Number(turnLimit);
+  const canTurn = c.type === 'character' && !deleted && (shots.length > 0 || !!asset.thumbUrl);
+  const turnaround = () => run('turn', async () => {
+    try {
+      const res = await vault.vaultTurnaround(asset.id, turnMax);
+      adopt(res.asset); onChanged(); setView(0);
+      setNote(`标准三视图已生成，本次费用 ${yuan(res.cost)}。`);
+    } catch (e) {
+      const x = e as CreativeError, d = x.detail?.details ?? {};
+      if (x.code === 'BUDGET_EXCEEDED') throw new Error(`超出预算，没有出图：估计最高 ¥${d.estimatedCny?.toFixed(4) ?? '—'}，上限 ¥${d.maxCostCny?.toFixed(2) ?? '—'}，账户剩余 ¥${d.availableCny?.toFixed(4) ?? '—'}。`);
+      if (x.code === 'IMAGE_UNAVAILABLE') throw new Error('出图服务不可用（本机没配 Seedream key），没有发起调用。');
+      throw e;
+    }
+  });
   return <aside className="ad vt-right">
     <header className="vt-head"><b>{asset.name}</b><small>{TYPE_ZH[asset.type]} · {deleted ? '回收站' : '在用'} · 更新 {new Date(asset.updatedAt).toLocaleString()}</small></header>
     <div className="vt-scroll">
@@ -124,7 +157,15 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
         <div className="vt-stage-bar"><button className="rh-btn" onClick={() => setPlaying(p => !p)}>{playing ? '暂停' : '播放'}</button>
           {step && seq && <span className="vt-note">第 {step.index + 1} 段 · {seq.steps[step.index]?.label} · {step.t.toFixed(1)}/{step.total.toFixed(1)}s</span>}</div>
       </div>}
-      {!stage && (c.type === 'character' || c.type === 'scene') && asset.thumbUrl && <img className="vt-hero" src={asset.thumbUrl} alt="" />}
+      {(c.type === 'character' || c.type === 'scene') && (shots.length
+        ? <RefGallery key={shots.map(s => s.key).join('|')} shots={shots} at={Math.min(view, shots.length - 1)} onAt={setView} name={asset.name} />
+        : asset.thumbUrl && <img className="vt-hero" src={asset.thumbUrl} alt="" />)}
+      {canTurn && <div className="vt-turn">
+        <label>预算上限（元）<input type="number" min="0" step="0.1" value={turnLimit} onChange={e => setTurnLimit(e.target.value)} /></label>
+        <button className="rh-btn is-solid" disabled={!!busy || !Number.isFinite(turnMax) || turnMax < 0} onClick={() => void turnaround()}>
+          {busy === 'turn' ? '出图中…' : c.type === 'character' && c.turnaroundPath ? '重新生成三视图' : '生成标准三视图（Seedream）'}</button>
+      </div>}
+      {c.type === 'motion' && (c.subject || c.framingNote) && <small className="vt-note vt-meta">{[c.subject && `归属角色：${c.subject}`, c.framingNote && `景别：${c.framingNote}`].filter(Boolean).join(' · ')}</small>}
       {c.type === 'model3d' && !stage && <div className="vt-alert">入口文件 {c.entryPath} 不在资产文件里，没法预览。</div>}
       {c.type === 'camera' && <small className="vt-note">{c.keys.length} 个关键帧 · {fmtFrame(c.keys[0].frame)} → {fmtFrame(c.keys[c.keys.length - 1].frame)}</small>}
       {c.type === 'motion' && c.motion.engine === 'kalidokit' && <small className="vt-note">实测骨骼 {c.motion.poses.length} 帧（MediaPipe Heavy + Kalidokit）</small>}
@@ -154,6 +195,24 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
       </>}
     </footer>
   </aside>;
+}
+
+/** 参考图画廊：大图（棋盘格底看透明边缘）+ 横向缩略图条；有原裁剪时可切换净抠 / 原图，按当前图单张下载。 */
+function RefGallery({ shots, at, onAt, name }: { shots: Shot[]; at: number; onAt: (i: number) => void; name: string }) {
+  const [raw, setRaw] = useState(false);
+  const s = shots[at];
+  const url = raw && s.raw ? s.raw : s.url;
+  const file = `${name}-${s.label}${raw && s.raw ? '-原图' : ''}`.replace(/[\\/:*?"<>|\s·°]+/g, '_') + (url.split('?')[0].match(/\.\w+$/)?.[0] ?? '.png');
+  return <div className="vt-gallery">
+    <a className="vt-gal-big" href={url} target="_blank" rel="noreferrer"><img src={url} alt={s.label} /></a>
+    <div className="vt-gal-bar">
+      <small className="vt-note">{s.label}{raw && s.raw ? ' · 原图' : ''}</small>
+      {s.raw && <button className="cw-link" onClick={() => setRaw(r => !r)}>{raw ? '切净抠' : '切原图'}</button>}
+      <a className="cw-link" href={url} download={file}>下载当前图</a>
+    </div>
+    {shots.length > 1 && <div className="vt-gal-strip" role="tablist">{shots.map((x, i) => <button key={x.key} role="tab" aria-selected={i === at} onClick={() => { onAt(i); setRaw(false); }}>
+      <img src={x.url} alt="" /><small>{x.label}</small></button>)}</div>}
+  </div>;
 }
 
 /** Mesh2Motion 编排：改段序、增删段、改时长/融合/速度；融合不得超过相邻片段时长（服务端同样校验）。 */

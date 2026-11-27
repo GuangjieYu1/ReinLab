@@ -110,3 +110,45 @@ export type Job = { id: string; status: 'queued'|'running'|'succeeded'|'failed';
 ## 已确认决策（2026-11-26）
 
 - 本批（`codex/creative-4`）交付 **Mesh2Motion CC0（主推）+ MediaPipe Heavy + Kalidokit（实测备选）**；**Posecode DSL** 推迟到后续批次（`packages/contracts/src/vault.ts` 契约类型保留，`POST /v1/creative/mesh2motion/compile` 若收到 `engine: 'posecode'` 可直接返回 `422 COMPILE_INVALID` 说明暂未启用，前端暂隐藏该选项）。
+
+## 42-V2 增量：多场景聚类、多角色多角度净抠参考图、Set-of-Mark 按人物拆动作与三视图
+
+生产落点为 `codex/creative-4` 的「04 公共资产库」。算法取自 `experiment/previz-decompose-v2:experiments/xx-studio/{video-decompose-cv.py,server.mjs,mesh2motion-catalog.mjs}`。51 秒 B 站样片原型实测 CV 38 秒内完成，两次 VLM 合计 ¥0.16，按需三视图 ¥0.30；生产预算按配置的峰值上界预留。
+
+### 公共契约与存储（DSH）
+
+`packages/contracts/src/vault.ts` 增加以下类型，并从 contracts 入口导出：
+
+```ts
+export type VaultJobAsset = { id: string; track: Track; name: string; subject?: string | null }
+export type VaultRefImage = { path: string; rawPath?: string | null; view: string; yawDeg?: number | null; framing?: string | null }
+```
+
+- `Decompose` 增加 `sourceName?: string`。输入类型按两支表达：无 sourceName 时原 `frames` 必填，有 sourceName 时原类型的 `frames` 可省略；两者同传按 sourceName 走 V2。其余字段沿用 V1。
+- `Job` 保留必填的 `assetIds: Partial<Record<Track, string>>`，增加 `assets?: VaultJobAsset[]`。V2 成功时按所选轨、轨内按 CV 场景或角色顺序列全，每轨只把首项 ID 写入 assetIds。动作的 subject 采用同一任务内唯一的角色标记及称呼（如「P1 阿青」），仅选动作轨也可识别。
+- `VaultContent` 的 character、scene 分支均增加 `refs?: VaultRefImage[]`、`turnaroundPath?: string | null`；motion 分支增加 `subject?: string | null`、`framingNote?: string | null`。人物 ref.path 优先指净抠 PNG，净抠未通过人脸完整性校验时指原裁剪；场景指高清代表帧。所有非空 path、rawPath、turnaroundPath 必须匹配本资产 files[].path，预览取对应 files[].url。顶层 VaultAsset.refs 继续表示档案引用。
+- 现有迁移 `202611210001_vault.sql` 将 asset_ids 约束为 JSONB 对象。追加一次迁移，仅为 vault_decomposition 增加可空 `assets jsonb` 列存完整数组；旧行 NULL 时省略 Job.assets，按 assetIds 读取，无需回填。sourceName 复用 input，参考图与归属复用 vault_asset.payload、files。
+
+### 拆解入口与本地 CV（DSH）
+
+- 两个 POST 均走 `/v1/creative`、HttpOnly 登录 Cookie、同源校验、`X-ReinLab-CSRF: 1` 和 `Idempotency-Key`。同账号同键同请求复用收据或进行中的操作，同键异载荷返 409 IDEMPOTENCY_CONFLICT；重放只认领一次付费调用。
+- `POST /v1/creative/vault/decompositions` 接 Decompose → 202 `{id:string}`，原 GET 轮询 Job。frames 模式沿用原采样校验、单次 VLM 与逐轨产物。sourceName 只接受下载列表中同形的 MP4 单文件名，复用 safeSourceName 与 openDownloadedSource 校验 `~/ReinLab素材/` 下普通文件、拒绝符号链接并检查 realpath 边界；worker 使用前复核。非法名返 400，缺失或越界返 404 SOURCE_NOT_FOUND。
+- 将原型脚本收入 `services/control/src/creative/vault/cv-decompose.py` 并随 control 打包。生产 `DecomposeDeps.cvRunner` 使用 `VAULT_CV_PYTHON`（默认展开为 `~/.local/share/reinlab/cv-venv/bin/python`），传已校验 MP4 与任务临时目录，消费结构化结果及目录内文件。入队前检查解释器、依赖和本机权重，缺失返 503 CV_UNAVAILABLE；入队后不可用则 Job.failed 携同码，终止后清理临时产物。
+- PySceneDetect 分镜，遮去人物前景后按背景聚类，跨镜复用同一场景；YOLOX-m 检人、匈牙利跟踪、YuNet/SFace 跨镜归人、RTMPose 26 点估计姿态与景别。每人选最多四个可辨视角的高清裁剪，rembg 后校验人脸完整性，保留原裁剪；OpenCV 在动作采样帧上画稳定的人物标记。CV 依赖与权重逐件保留原型的 MIT / Apache-2.0 / BSD 来源及许可。
+- Call A 读场景代表帧和人物参考图，复核疑似重复身份，输出逐场景、逐人物名称与建模 Prompt，以及标记到最终角色的映射。Call B 按此映射读取带帧号的 Set-of-Mark 帧；每位出镜角色各编一份 Mesh2Motion，整段表演共一份。校验标记归属，半身或特写时在 framingNote 写明遮挡与推断。仅发布所选轨；运镜仍用传入的 camera[]，Kalidokit 仍需实测 poses[]。
+- 给 Call B 的清单按 rig、动作类别列出精确 `slug(duration, loop/1x)`。服务端复核 slug、时长、速度和融合；按原型限制 1x 段的播放时长最多 `min(4.5, max(1.8, 1.4 × 原片秒数))` 秒，单次播放；loop 段最多 6 秒。编排按可见动作结束，不按视频总长补齐。
+- 入队前按两段各自的图数、分辨率、文本输入及硬输出 token 上限计算峰值费用，B 的输入上界含 A 的角色映射和分类清单。两段上界相加，一次检查 maxCostCny 和账号剩余额度，原子预留并登记任务与幂等收据；约束实际请求在各自上界内。无可靠报价返 503，超限返 409 BUDGET_EXCEEDED，均在调用前返回。
+- 终态汇总已调用各段费用，任一段用量未知则返回 `{value:null,known:false}` 并保留相应预留。B 失败仍结算 A，不重发已计费调用。全部所选产物校验后，同卷暂存并原子改名各资产原件；在一个账号事务内写所有资产、manifest、assets、assetIds、费用与 succeeded。回滚清理未发布原件，不暴露半批结果；提交后逐资产硬链原件并导出 meta.json，镜像失败可从主存重建。
+
+### 按需生成三视图（DSH）
+
+- `POST /v1/creative/vault/assets/:id/turnaround`，`{maxCostCny:number}` → 200 `{asset:VaultAsset; cost:Cost}`。仅限本人 active 人物资产；按净抠 PNG → 原图裁剪 → 封面顺序从本资产 manifest 选一张，均无图返 400 INVALID_INPUT。
+- 复用 `services/control/src/creative/image/ark.ts` 的 createArkProvider、imagePriceOf，服务进程仅从本机 local.env 读 key，无 key 返 503 IMAGE_UNAVAILABLE。按一张横版输出（2048×1152）和一张参考图算峰值；发请求前在账号预算锁内校验有限非负的 maxCostCny 与余额，原子登记预留和幂等占用，超限返 409 BUDGET_EXCEEDED。
+- Seedream 5.0 Pro 输出同人、同服饰、同尺度的正面／左侧／背面全身正交 A-Pose，纯白底。取回后校验并转为真实 PNG，暂存后发布到 `refs/turnaround.png`，在资产行锁内更新 files[]、content.turnaroundPath、费用及收据，提交后刷新镜像。已生成但取回失败时复用原任务取图；费用未知保留预留，同键重试不再出图。
+
+### 04 页面增量（Claude Opus 5.5）与真实验收（Agy）
+
+- 左栏选下载视频默认提交 sourceName；勾运镜时仍从同源视频算光流并传 camera[]。示例和浏览器本地文件沿用 frames[]。「最近任务」优先按 Job.assets 分轨展示全部可点击资产，动作按钮标归属；旧任务从 assetIds 每轨显示一项。
+- 右栏人物／场景用 refs 展示可点开大图的高清画廊，有对应原裁剪时可切换净抠／原图，按当前图单张下载。人物卡输入预算上限，点击「生成标准三视图（Seedream）」才提交，成功后就地预览；动作卡展示 subject 与 framingNote。
+- Agy 用 `pnpm dev:control`、`pnpm dev` 打开真实页面，在批准预算内用同一 51 秒样片选择场景、人物、动作、表演四轨。刷新任务能点开 4 场景、2 人物（各 4 视角）、2 份分别归人的动作和 1 份表演；检查透明图人脸、原图切换与下载，回放特写动作确认归属和 1x 时长。另勾运镜检查轨迹，示例／本地文件及旧任务仍可按 V1 打开。
+- 在同一人物卡先给低于报价的上限，确认 409 且无出图；再按批准上限生成一次，刷新后可看白底三视图，镜像可打开同图，同键重放不增加费用。自动化沿用现有 vault 测试入口，注入 mock cvRunner、视觉与出图 provider，不启 Python、不连外网；Agy 验收使用真实 runner 与服务。

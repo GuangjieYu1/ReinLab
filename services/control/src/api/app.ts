@@ -255,6 +255,7 @@ export async function createApp(options: {
     offlineFetch: options.offlineFetch,
   });
   registerVaultApi(app, database, {
+    ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
     ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
     ...(options.creativeVault ?? {}),

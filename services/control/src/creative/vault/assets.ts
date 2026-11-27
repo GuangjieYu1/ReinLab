@@ -10,7 +10,7 @@ import type { Motion, VaultAsset, VaultContent, VaultCreate, VaultPatch, VaultRe
 import { ApiFailure } from '../../api/errors';
 import { emptyDocument } from '../world';
 import { upsertAsset } from '../asset-library-store';
-import { vaultFileUrl } from './files';
+import { safeRelativePath, vaultFileUrl } from './files';
 
 const v3 = z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]);
 const frame = z.number().int().min(0).max(10_000_000);
@@ -42,11 +42,41 @@ const meshMotion = z.object({ engine: z.literal('mesh2motion'), rig: z.enum(['hu
 const kalidokitMotion = z.object({ engine: z.literal('kalidokit'), poses: z.array(pose).min(1).max(240) }).strict();
 const posecodeMotion = z.object({ engine: z.literal('posecode'), dsl: z.string().min(1).max(20_000), poses: z.array(pose).max(240) }).strict();
 
+const relativePath = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((value) => safeRelativePath(value) !== null, '文件路径必须是资产内的非空相对路径。');
+const refImage = z
+  .object({
+    path: relativePath,
+    rawPath: relativePath.nullable().optional(),
+    view: z.string().trim().min(1).max(80),
+    yawDeg: z.number().finite().nullable().optional(),
+    framing: z.string().trim().max(400).nullable().optional(),
+  })
+  .strict();
+const characterOrScene = (type: 'character' | 'scene') =>
+  z
+    .object({
+      type: z.literal(type),
+      refs: z.array(refImage).max(32).optional(),
+      turnaroundPath: relativePath.nullable().optional(),
+    })
+    .strict();
+
 export const VaultContentSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('character') }).strict(),
-  z.object({ type: z.literal('scene') }).strict(),
-  z.object({ type: z.literal('model3d'), entryPath: z.string().min(1).max(512) }).strict(),
-  z.object({ type: z.literal('motion'), motion: z.union([meshMotion, kalidokitMotion, posecodeMotion]) }).strict(),
+  characterOrScene('character'),
+  characterOrScene('scene'),
+  z.object({ type: z.literal('model3d'), entryPath: relativePath }).strict(),
+  z
+    .object({
+      type: z.literal('motion'),
+      motion: z.union([meshMotion, kalidokitMotion, posecodeMotion]),
+      subject: z.string().trim().max(80).nullable().optional(),
+      framingNote: z.string().trim().max(1000).nullable().optional(),
+    })
+    .strict(),
   z.object({ type: z.literal('camera'), keys: z.array(cameraKey).min(1).max(240) }).strict(),
   z
     .object({
@@ -57,7 +87,7 @@ export const VaultContentSchema = z.discriminatedUnion('type', [
             .object({
               startFrame: frame,
               endFrame: frame,
-              imagePath: z.string().min(1).max(512),
+              imagePath: relativePath,
               bodyAction: z.string().max(4000),
               facialMuscleCue: z.string().max(4000),
               gaze: z.string().max(2000),

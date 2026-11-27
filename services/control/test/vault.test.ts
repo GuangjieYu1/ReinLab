@@ -5,12 +5,15 @@ import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import sharp from "sharp";
 import { createApp } from "../src/api/app";
 import { applyMigrations } from "../src/db/migrate";
 import { LoginRequiredError } from "../src/creative/download";
-import type { Decompose, Job, VaultAsset, VaultSource } from "@reinlab/contracts";
+import type { ImageProvider } from "../src/creative/image/provider";
+import { capClipDurationSec, formatMeshCatalogForPrompt } from "../src/creative/vault/mesh2motion";
+import type { CvDecomposeResult, CvRunner } from "../src/creative/vault/decompose";
+import type { Cost, Decompose, Job, VaultAsset, VaultRefImage, VaultSource } from "@reinlab/contracts";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -33,8 +36,30 @@ let mirror = "";
 let meshCache = "";
 let jpeg = Buffer.alloc(0);
 let noisyJpeg = Buffer.alloc(0);
+let generatedPng = Buffer.alloc(0);
+const imageCalls: { prompt: string; size?: string; reference?: { bytes: Uint8Array; mime: string } | null }[] = [];
+const mockImageProvider: ImageProvider = {
+  name: "mock-ark",
+  model: "mock-seedream",
+  available: () => true,
+  async generate(request) {
+    imageCalls.push(request);
+    return {
+      bytes: generatedPng,
+      mime: "image/png",
+      width: 32,
+      height: 18,
+      taskId: "task-turnaround",
+      cost: { value: 0.3, known: true },
+    };
+  },
+};
 let downloadDir = "";
 let downloadMode: "ok" | "login" = "ok";
+let appNoCv: Awaited<ReturnType<typeof createApp>>;
+const cvCalls: { videoPath: string; outDir: string }[] = [];
+let v2Failure: "none" | "call-b" = "none";
+const V2_SOURCE = "测试样片.mp4";
 
 const fakeDownload: typeof import("../src/creative/download").downloadVideo = async (_deps, input) => {
   if (downloadMode === "login") throw new LoginRequiredError("bilibili");
@@ -251,6 +276,19 @@ const framesBody = (over: Partial<Decompose> = {}): Decompose => ({
   ...over,
 });
 
+function v2VisionReply(body: any) {
+  const content = body?.messages?.[0]?.content;
+  const text = Array.isArray(content)
+    ? content
+        .filter((part: any) => part?.type === "text")
+        .map((part: any) => String(part.text ?? ""))
+        .join("\n")
+    : "";
+  if (text.includes("CALL_A")) return v2CallAReply();
+  if (text.includes("CALL_B")) return v2Failure === "call-b" ? "不是 JSON" : v2CallBReply();
+  return decompositionReply();
+}
+
 async function waitJob(id: string, cookie = cookieA, timeoutMs = 15_000): Promise<Job> {
   const end = Date.now() + timeoutMs;
   for (;;) {
@@ -261,6 +299,199 @@ async function waitJob(id: string, cookie = cookieA, timeoutMs = 15_000): Promis
     if (Date.now() > end) throw new Error(`job ${id} stuck at ${job.status}`);
     await new Promise((resolve) => setTimeout(resolve, 60));
   }
+}
+
+async function writeCvJpeg(target: string, width: number, height: number, background: { r: number; g: number; b: number }) {
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(
+    target,
+    await sharp({ create: { width, height, channels: 3, background } }).jpeg({ quality: 88 }).toBuffer(),
+  );
+}
+
+async function writeCvPng(target: string, width: number, height: number) {
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(
+    target,
+    await sharp({ create: { width, height, channels: 4, background: { r: 40, g: 120, b: 220, alpha: 0.4 } } })
+      .png()
+      .toBuffer(),
+  );
+}
+
+/** 不启 Python、不连外网：在任务临时目录写真实小图，模拟 CV 产出的原高清文件。 */
+const mockCvRunner: CvRunner = async ({ videoPath, outDir }) => {
+  cvCalls.push({ videoPath, outDir });
+  expect((await stat(videoPath)).isFile()).toBe(true);
+  expect(videoPath.endsWith(".mp4")).toBe(true);
+  await writeCvJpeg(join(outDir, "scenes/scene_01/rep_000.jpg"), 800, 450, { r: 40, g: 60, b: 80 });
+  await writeCvJpeg(join(outDir, "scenes/scene_02/rep_000.jpg"), 800, 450, { r: 90, g: 50, b: 30 });
+  await writeCvPng(join(outDir, "characters/char_01/refs/front_closeup.png"), 300, 400);
+  await writeCvJpeg(join(outDir, "characters/char_01/refs/front_closeup_raw.jpg"), 600, 800, { r: 120, g: 80, b: 60 });
+  await writeCvPng(join(outDir, "characters/char_02/refs/front_body.png"), 320, 480);
+  await writeCvJpeg(join(outDir, "characters/char_02/refs/front_body_raw.jpg"), 640, 960, { r: 70, g: 90, b: 70 });
+  await writeCvJpeg(join(outDir, "characters/contact_sheet.jpg"), 600, 300, { r: 30, g: 30, b: 30 });
+  await writeCvJpeg(join(outDir, "som/shot_01_F0000.jpg"), 800, 450, { r: 50, g: 70, b: 90 });
+  await writeCvJpeg(join(outDir, "som/shot_02_F0048.jpg"), 800, 450, { r: 60, g: 60, b: 100 });
+  const result = {
+    shots_scenes: {
+      video: V2_SOURCE,
+      width: 1920,
+      height: 1080,
+      fps: 24,
+      duration_sec: 4,
+      total_frames_24: 96,
+      shots: [
+        { shot_id: "shot_01", start_frame: 0, end_frame: 48, scene_id: "scene_01" },
+        { shot_id: "shot_02", start_frame: 48, end_frame: 95, scene_id: "scene_02" },
+      ],
+      scenes: [
+        { scene_id: "scene_01", shot_ids: ["shot_01"], rep_frames: ["scenes/scene_01/rep_000.jpg"] },
+        { scene_id: "scene_02", shot_ids: ["shot_02"], rep_frames: ["scenes/scene_02/rep_000.jpg"] },
+      ],
+      ambiguous_scene_pairs: [],
+    },
+    characters: {
+      contact_sheet: "characters/contact_sheet.jpg",
+      characters: [
+        {
+          char_id: "char_01",
+          mark_id: "C1",
+          color_zh: "红",
+          tracklet_count: 1,
+          dominant_framing: "full_body",
+          ref_images: [
+            {
+              view_bucket: "front_closeup",
+              view_zh: "正面近景",
+              path: "characters/char_01/refs/front_closeup.png",
+              raw_path: "characters/char_01/refs/front_closeup_raw.jpg",
+              cutout_path: "characters/char_01/refs/front_closeup.png",
+              frame24: 0,
+              yaw_deg: 0,
+              framing: "closeup",
+            },
+          ],
+          appearances: [],
+        },
+        {
+          char_id: "char_02",
+          mark_id: "C2",
+          color_zh: "蓝",
+          tracklet_count: 1,
+          dominant_framing: "half_body",
+          ref_images: [
+            {
+              view_bucket: "front_body",
+              view_zh: "半身构图",
+              path: "characters/char_02/refs/front_body.png",
+              raw_path: "characters/char_02/refs/front_body_raw.jpg",
+              cutout_path: "characters/char_02/refs/front_body.png",
+              frame24: 48,
+              yaw_deg: 20,
+              framing: "half_body",
+            },
+          ],
+          appearances: [],
+        },
+      ],
+    },
+    som: {
+      frames: [
+        {
+          shot_id: "shot_01",
+          scene_id: "scene_01",
+          frame24: 0,
+          timestamp: 0,
+          path: "som/shot_01_F0000.jpg",
+          marks: [
+            { char_id: "char_01", mark_id: "C1", color_zh: "红", bbox: [10, 10, 100, 200] },
+            { char_id: "char_02", mark_id: "C2", color_zh: "蓝", bbox: [150, 20, 260, 220] },
+          ],
+        },
+        {
+          shot_id: "shot_02",
+          scene_id: "scene_02",
+          frame24: 48,
+          timestamp: 2,
+          path: "som/shot_02_F0048.jpg",
+          marks: [
+            { char_id: "char_01", mark_id: "C1", color_zh: "红", bbox: [12, 12, 110, 210] },
+            { char_id: "char_02", mark_id: "C2", color_zh: "蓝", bbox: [160, 22, 270, 230] },
+          ],
+        },
+      ],
+    },
+  };
+  return result as CvDecomposeResult;
+};
+
+function v2CallAReply() {
+  return JSON.stringify({
+    scenes: [
+      { scene_id: "scene_01", title: "黄昏码头", prompt: "黄昏的旧码头，水面反光，远处有雾。" },
+      { scene_id: "scene_02", title: "雾中栈桥", prompt: "雾中的木栈桥，板上积水反光。" },
+    ],
+    characters: [
+      { char_id: "char_01", roleName: "双马尾少女", title: "少女", prompt: "蓝裙双马尾少女，白色发带。" },
+      { char_id: "char_02", roleName: "提灯老人", title: "老人", prompt: "提灯老人，粗布外套，背微驼。" },
+    ],
+    marks: { C1: "char_01", C2: "char_02" },
+  });
+}
+
+function v2CallBReply() {
+  return JSON.stringify({
+    motions: [
+      {
+        characterId: "char_01",
+        title: "少女转身",
+        prompt: "先向左转身，再向前走两步。",
+        framingNote: "半身构图，腿部动作按全片走路节奏推断补全。",
+        rig: "human",
+        sequence: [
+          { slug: "turn-right-90", durationSec: 10, blendSec: 0.2, speed: 1, label: "转身" },
+          { slug: "walk", durationSec: 4, blendSec: 0.2, speed: 1, label: "走两步" },
+        ],
+      },
+      {
+        characterId: "char_02",
+        title: "老人提灯前行",
+        prompt: "提灯缓慢前行，肩背微沉。",
+        framingNote: "中景，被少女遮住一部分下肢。",
+        rig: "human",
+        sequence: [{ slug: "walk", durationSec: 3, blendSec: 0.2, speed: 0.8, label: "提灯走" }],
+      },
+    ],
+    performance: {
+      title: "码头回望",
+      beats: [
+        {
+          startFrame: 0,
+          endFrame: 23,
+          somIndex: 0,
+          bodyAction: "重心前移，右手握住箱带。",
+          facialMuscleCue: "中远景未见近脸细节，以头颈转向为主。",
+          gaze: "看向码头尽头。",
+          envInteraction: "鞋底压住湿木，衣摆被风吹起。",
+          motivation: "确认去路。",
+          beatPrompt: "F0–F23：两人沿码头向前。",
+        },
+        {
+          startFrame: 24,
+          endFrame: 47,
+          somIndex: 1,
+          bodyAction: "左肩回带，身体半转。",
+          facialMuscleCue: "仍未见近脸细节，头颈先于躯干转向。",
+          gaze: "扫向身后。",
+          envInteraction: "手扶木桩，水面反光扫过衣角。",
+          motivation: "听见身后动静。",
+          beatPrompt: "F24–F47：回望身后。",
+        },
+      ],
+      frameSchedule: '0: "沿码头向前", 24: "回望身后"',
+    },
+  });
 }
 
 beforeAll(async () => {
@@ -283,8 +514,12 @@ beforeAll(async () => {
   mirror = await mkdtemp(join(tmpdir(), "reinlab-vault-mirror-"));
   meshCache = await mkdtemp(join(tmpdir(), "reinlab-mesh-"));
   downloadDir = await mkdtemp(join(tmpdir(), "reinlab-vault-sources-"));
+  await writeFile(join(downloadDir, V2_SOURCE), Buffer.from("fake-mp4-for-cv-runner"));
   jpeg = await makeJpeg();
   noisyJpeg = await makeJpeg(480, 480, true);
+  generatedPng = await sharp({ create: { width: 32, height: 18, channels: 3, background: { r: 255, g: 255, b: 255 } } })
+    .png()
+    .toBuffer();
   const base = {
     pool,
     auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
@@ -300,10 +535,12 @@ beforeAll(async () => {
       polyhaven: { transport: phTransport, lookup: (host: string) => lookupHolder.current(host), cacheTtlMs: 0 },
       download: { folder: downloadDir },
       downloadFn: fakeDownload,
+      cvRunner: mockCvRunner,
     },
   };
   app = await createApp({
     ...base,
+    creativeVault: { ...base.creativeVault, imageProvider: mockImageProvider },
     creativeVision: {
       apiKey: "test-key",
       model: "test-vision",
@@ -324,6 +561,16 @@ beforeAll(async () => {
   appNoVision = await createApp({
     ...base,
     creativeVision: null,
+  });
+  appNoCv = await createApp({
+    ...base,
+    creativeVault: { ...base.creativeVault, cvRunner: undefined, cvPython: "/nonexistent/cv-python" },
+    creativeVision: {
+      apiKey: "test-key",
+      model: "test-vision",
+      pricing: { inputPerMillion: 1, outputPerMillion: 2 },
+      transport: async () => Response.json({ choices: [{ message: { content: decompositionReply() } }] }),
+    },
   });
 }, 60_000);
 
@@ -1015,6 +1262,193 @@ describe("五轨视频拆解", () => {
   });
 });
 
+describe("42-V2 sourceName 本地 CV 与双段 VLM", () => {
+  const v2Body = (over: Record<string, unknown> = {}) => ({
+    title: "V2 四轨",
+    tracks: ["character", "scene", "motion", "performance"],
+    durationSec: 4,
+    maxCostCny: 1,
+    sourceName: V2_SOURCE,
+    motionEngine: "mesh2motion",
+    ...over,
+  });
+
+  const runV2 = async (over: Record<string, unknown> = {}, key = randomUUID(), cookie = cookieA) => {
+    const res = await post("/v1/creative/vault/decompositions", v2Body(over), key, cookie);
+    expect(res.status).toBe(202);
+    const { id } = (await res.json()) as { id: string };
+    return waitJob(id, cookie);
+  };
+
+  const assetOf = async (id: string) => (await (await api(`/v1/creative/vault/assets/${id}`)).json()) as VaultAsset;
+
+  const withV2Vision = async (failure: "none" | "call-b", run: () => Promise<void>) => {
+    const saved = visionReply;
+    v2Failure = failure;
+    visionReply = v2VisionReply;
+    try {
+      await run();
+    } finally {
+      visionReply = saved;
+      v2Failure = "none";
+    }
+  };
+
+  it("四轨：2 场景 + 2 人物（净抠+原图）+ 2 份按人物动作 + 1 份表演，Job.assets 全量可读", async () => {
+    await withV2Vision("none", async () => {
+      const before = visionCalls.length;
+      const job = await runV2();
+      expect(job.status).toBe("succeeded");
+      expect(job.error).toBeNull();
+      expect(job.cost.known).toBe(true);
+
+      const assets = job.assets ?? [];
+      const countOf = (track: string) => assets.filter((asset) => asset.track === track).length;
+      expect(countOf("scene")).toBe(2);
+      expect(countOf("character")).toBe(2);
+      expect(countOf("motion")).toBe(2);
+      expect(countOf("performance")).toBe(1);
+      for (const track of ["character", "scene", "motion", "performance"] as const) {
+        const first = assets.find((asset) => asset.track === track)!;
+        expect(first).toBeTruthy();
+        expect(job.assetIds[track]).toBe(first.id);
+      }
+
+      // 场景：refs 指向高清代表帧（落盘是 800×450，不是送 VLM 的 ≤480）。
+      for (const entry of assets.filter((asset) => asset.track === "scene")) {
+        const asset = await assetOf(entry.id);
+        const refs = (asset.content as { refs?: VaultRefImage[] }).refs ?? [];
+        expect(refs.length).toBeGreaterThan(0);
+        for (const ref of refs) {
+          const file = asset.files.find((item) => item.path === ref.path);
+          expect(file).toBeTruthy();
+          expect((await api(file!.url)).status).toBe(200);
+        }
+        const bytes = Buffer.from(await (await api(asset.files[0]!.url)).arrayBuffer());
+        const meta = await sharp(bytes).metadata();
+        expect(Math.max(meta.width!, meta.height!)).toBe(800);
+      }
+
+      // 人物：净抠 PNG + rawPath 原图裁剪都在 files 与 content.refs 里，且可读。
+      for (const entry of assets.filter((asset) => asset.track === "character")) {
+        const asset = await assetOf(entry.id);
+        const refs = (asset.content as { refs?: VaultRefImage[] }).refs ?? [];
+        expect(refs.length).toBeGreaterThan(0);
+        for (const ref of refs) {
+          expect(ref.path.endsWith(".png")).toBe(true);
+          expect(ref.rawPath).toBeTruthy();
+          for (const path of [ref.path, ref.rawPath!]) {
+            const file = asset.files.find((item) => item.path === path);
+            expect(file).toBeTruthy();
+            expect((await api(file!.url)).status).toBe(200);
+          }
+        }
+      }
+
+      // 动作：每位出镜人物一份，subject 用标记+称呼，1x 时长被原型上限收紧。
+      const motions = assets.filter((asset) => asset.track === "motion");
+      expect(motions.map((asset) => asset.subject).sort()).toEqual(["C1 双马尾少女", "C2 提灯老人"]);
+      let cappedOneShot = 0;
+      for (const entry of motions) {
+        const asset = await assetOf(entry.id);
+        const content = asset.content as {
+          type: string;
+          subject?: string | null;
+          framingNote?: string | null;
+          motion: { engine: string; steps: { slug: string; durationSec: number }[] };
+        };
+        expect(content.type).toBe("motion");
+        expect(content.subject).toBe(entry.subject);
+        expect(content.framingNote?.length).toBeGreaterThan(0);
+        for (const step of content.motion.steps) {
+          expect(step.durationSec).toBeLessThanOrEqual(6);
+          if (step.slug === "turn-right-90") {
+            expect(step.durationSec).toBeLessThanOrEqual(1.8);
+            cappedOneShot += 1;
+          }
+        }
+      }
+      expect(cappedOneShot).toBe(1);
+
+      // 表演：节拍绑定原高清 SoM 帧，可直接读图。
+      const performance = await assetOf(assets.find((asset) => asset.track === "performance")!.id);
+      const content = performance.content as { beats: { imagePath: string }[] };
+      expect(content.beats).toHaveLength(2);
+      for (const beat of content.beats) {
+        const file = performance.files.find((item) => item.path === beat.imagePath);
+        expect(file).toBeTruthy();
+        const served = await api(file!.url);
+        expect(served.status).toBe(200);
+        const meta = await sharp(Buffer.from(await served.arrayBuffer())).metadata();
+        expect(Math.max(meta.width!, meta.height!)).toBe(800);
+      }
+
+      // 双段各一次，送 VLM 的图都缩到长边 ≤480。
+      const calls = visionCalls.slice(before);
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        const parts = call.body.messages[0].content as { type: string; image_url?: { url: string } }[];
+        const images = parts.filter((part) => part.type === "image_url");
+        expect(images.length).toBeGreaterThan(0);
+        for (const image of images) {
+          const meta = await sharp(Buffer.from(image.image_url!.url.split(",")[1]!, "base64")).metadata();
+          expect(Math.max(meta.width!, meta.height!)).toBeLessThanOrEqual(480);
+        }
+      }
+    });
+  });
+
+  it("sourceName 非法 400、缺失/穿越/符号链接 404，无 CV runner 503", async () => {
+    expect((await post("/v1/creative/vault/decompositions", v2Body({ sourceName: "../secret.mp4" }))).status).toBe(400);
+    const missing = await post("/v1/creative/vault/decompositions", v2Body({ sourceName: "不存在.mp4" }));
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).code).toBe("SOURCE_NOT_FOUND");
+
+    const link = "逃逸V2.mp4";
+    await symlink("/etc/hosts", join(downloadDir, link));
+    try {
+      expect((await post("/v1/creative/vault/decompositions", v2Body({ sourceName: link }))).status).toBe(404);
+    } finally {
+      await rm(join(downloadDir, link), { force: true });
+    }
+
+    const noCv = await appNoCv.request("/v1/creative/vault/decompositions", {
+      method: "POST",
+      headers: headers(cookieA, randomUUID()),
+      body: JSON.stringify(v2Body()),
+    });
+    expect(noCv.status).toBe(503);
+    expect((await noCv.json()).code).toBe("CV_UNAVAILABLE");
+  });
+
+  it("双段预算超限 409 且不跑 CV/VLM；Call B 失败仍结算 Call A", async () => {
+    const cvBefore = cvCalls.length;
+    const visionBefore = visionCalls.length;
+    const blocked = await post("/v1/creative/vault/decompositions", v2Body({ maxCostCny: 0.000001 }));
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).code).toBe("BUDGET_EXCEEDED");
+    expect(cvCalls.length).toBe(cvBefore);
+    expect(visionCalls.length).toBe(visionBefore);
+
+    await withV2Vision("call-b", async () => {
+      const job = await runV2();
+      expect(job.status).toBe("failed");
+      expect(job.error?.code).toBe("DECOMPOSE_INVALID");
+      expect(job.assets).toBeUndefined();
+      // Call A（0.0024）与返回了 usage 但 JSON 非法的 Call B（0.0024）合计 0.0048，失败仍按已发生费用结算。
+      expect(job.cost).toEqual({ value: 0.0048, known: true });
+      const row = await admin.query("select cost_known, cost_cny::text, reserved_cny::text from vault_decomposition where id=$1", [
+        job.id,
+      ]);
+      expect(row.rows[0].cost_known).toBe(true);
+      expect(Number(row.rows[0].cost_cny)).toBeCloseTo(0.0048, 6);
+      expect(Number(row.rows[0].reserved_cny)).toBeCloseTo(0.0048, 6);
+    });
+    // 预算拒绝不调用；B 失败共两次（A 一次 + B 一次），不重发已计费调用。
+    expect(visionCalls.length - visionBefore).toBe(2);
+  });
+});
+
 describe("引用到 41 档案与占用/恢复联动", () => {
   let vaultId = "";
   let localAssetId = "";
@@ -1081,5 +1515,146 @@ describe("引用到 41 档案与占用/恢复联动", () => {
     expect((await res.json()).assetId).toBe(localAssetId);
     const detail = await (await api(`/v1/creative/vault/assets/${vaultId}`)).json();
     expect(detail.refs[0].assetId).toBe(localAssetId);
+  });
+});
+
+
+describe("42-V2 按需生成三视图", () => {
+  const seedTurnaroundAsset = async (input: {
+    refs?: VaultRefImage[];
+    files?: { path: string; mime: string; bytes: Buffer }[];
+    account?: string;
+    cookie?: string;
+  } = {}) => {
+    const account = input.account ?? A;
+    const cookie = input.cookie ?? cookieA;
+    const res = await post(
+      "/v1/creative/vault/assets",
+      {
+        name: "三视图剑客",
+        tags: ["人物"],
+        prompt: "青衫剑客，束发，腰悬长剑。",
+        content: { type: "character", ...(input.refs ? { refs: input.refs } : {}) },
+      },
+      randomUUID(),
+      cookie,
+    );
+    expect(res.status).toBe(201);
+    const asset = (await res.json()) as VaultAsset;
+    if (input.files?.length) {
+      for (const file of input.files) {
+        const target = join(root, account, asset.id, ...file.path.split("/"));
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, file.bytes);
+      }
+      await admin.query("update vault_asset set files=$3::jsonb where account_id=$1 and id=$2", [
+        account,
+        asset.id,
+        JSON.stringify(input.files.map((file) => ({ path: file.path, mime: file.mime, bytes: file.bytes.byteLength }))),
+      ]);
+    }
+    return asset;
+  };
+
+  const turnaround = (id: string, body: unknown = { maxCostCny: 1 }, key = randomUUID(), cookie = cookieA) =>
+    post(`/v1/creative/vault/assets/${id}/turnaround`, body, key, cookie);
+
+  it("按参考图生成 PNG，更新 files[] 与 content.turnaroundPath", async () => {
+    const asset = await seedTurnaroundAsset({
+      refs: [{ path: "refs/front.png", view: "front" }],
+      files: [{ path: "refs/front.png", mime: "image/png", bytes: generatedPng }],
+    });
+    const before = imageCalls.length;
+    const res = await turnaround(asset.id);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { asset: VaultAsset; cost: Cost };
+    expect(body.cost).toEqual({ value: 0.3, known: true });
+    expect(body.asset.content).toMatchObject({ type: "character", turnaroundPath: "refs/turnaround.png" });
+    const file = body.asset.files.find((item) => item.path === "refs/turnaround.png");
+    expect(file).toMatchObject({ path: "refs/turnaround.png", mime: "image/png" });
+    expect(file!.bytes).toBeGreaterThan(0);
+    expect(imageCalls.length).toBe(before + 1);
+    expect(imageCalls.at(-1)).toMatchObject({ size: "2048x1152", reference: { mime: "image/png" } });
+
+    const served = await api(file!.url);
+    expect(served.status).toBe(200);
+    expect(served.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("没有参考图时 400 且不调用 provider", async () => {
+    const asset = await seedTurnaroundAsset();
+    const before = imageCalls.length;
+    const res = await turnaround(asset.id);
+    expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe("INVALID_INPUT");
+    expect(imageCalls.length).toBe(before);
+  });
+
+  it("没有 imageProvider 时 503 IMAGE_UNAVAILABLE", async () => {
+    const asset = await seedTurnaroundAsset({
+      refs: [{ path: "refs/front.png", view: "front" }],
+      files: [{ path: "refs/front.png", mime: "image/png", bytes: generatedPng }],
+    });
+    const res = await appNoVision.request(`/v1/creative/vault/assets/${asset.id}/turnaround`, {
+      method: "POST",
+      headers: { ...headers(), "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ maxCostCny: 1 }),
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("IMAGE_UNAVAILABLE");
+  });
+
+  it("预算低于报价时 409 且不调用 provider", async () => {
+    const asset = await seedTurnaroundAsset({
+      refs: [{ path: "refs/front.png", view: "front" }],
+      files: [{ path: "refs/front.png", mime: "image/png", bytes: generatedPng }],
+    });
+    const before = imageCalls.length;
+    const res = await turnaround(asset.id, { maxCostCny: 0.01 });
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.code).toBe("BUDGET_EXCEEDED");
+    expect(body.details.estimatedCny).toBe(0.3);
+    expect(imageCalls.length).toBe(before);
+  });
+
+  it("跨账号访问他人资产 404", async () => {
+    const asset = await seedTurnaroundAsset({
+      refs: [{ path: "refs/front.png", view: "front" }],
+      files: [{ path: "refs/front.png", mime: "image/png", bytes: generatedPng }],
+    });
+    const before = imageCalls.length;
+    const res = await turnaround(asset.id, { maxCostCny: 1 }, randomUUID(), cookieB);
+    expect(res.status).toBe(404);
+    expect(imageCalls.length).toBe(before);
+  });
+
+  it("同一 Idempotency-Key 重放不重复调用 provider", async () => {
+    const asset = await seedTurnaroundAsset({
+      refs: [{ path: "refs/front.png", view: "front" }],
+      files: [{ path: "refs/front.png", mime: "image/png", bytes: generatedPng }],
+    });
+    const before = imageCalls.length;
+    const key = randomUUID();
+    const first = await turnaround(asset.id, { maxCostCny: 1 }, key);
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    const second = await turnaround(asset.id, { maxCostCny: 1 }, key);
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual(firstBody);
+    expect(imageCalls.length).toBe(before + 1);
+  });
+
+  it("Mesh2Motion 清单按 rig/语义分组，1x 与 loop 时长上限正确", async () => {
+    const prompt = await formatMeshCatalogForPrompt({ manifest: MESH_MANIFEST });
+    expect(prompt).toContain("human");
+    expect(prompt).toContain("locomotion");
+    expect(prompt).toContain("walk(1.5s, loop)");
+    expect(prompt).toContain("turn-right-90(1.1s, 1x)");
+    expect(capClipDurationSec(10, { durationSec: 2, loop: true })).toBe(6);
+    expect(capClipDurationSec(1, { durationSec: 2, loop: true })).toBe(1);
+    expect(capClipDurationSec(10, { durationSec: 1, loop: false })).toBe(1.8);
+    expect(capClipDurationSec(10, { durationSec: 2, loop: false })).toBe(2.8);
+    expect(capClipDurationSec(10, { durationSec: 5, loop: false })).toBe(4.5);
   });
 });

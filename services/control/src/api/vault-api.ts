@@ -4,17 +4,19 @@
  */
 
 import { createReadStream } from 'node:fs';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { join, sep } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
+import sharp from 'sharp';
 import type { Hono } from 'hono';
 import type pg from 'pg';
-import type { JsonValue, VaultAsset, VaultSource, VaultType } from '@reinlab/contracts';
+import type { Cost, JsonValue, VaultAsset, VaultSource, VaultType } from '@reinlab/contracts';
 import { ApiFailure } from './errors';
 import { mutate, type ApiEnv } from './context';
 import type { Database } from '../db/database';
 import type { VisionConfig } from '../creative/breakdown-vlm';
+import { currentPeriod } from '../budget';
 import { downloadVideo, folderOf, LoginRequiredError } from '../creative/download';
 import type { DownloadDeps, DownloadResult } from '../creative/download';
 import {
@@ -23,18 +25,23 @@ import {
   deleteVaultAsset,
   getVaultAsset,
   listVaultAssets,
+  lockVaultRow,
   restoreVaultAsset,
   updateVaultAsset,
   vaultRowsForMirror,
   VaultCreateSchema,
   VaultPatchSchema,
 } from '../creative/vault/assets';
-import { decodeWildcardPath, mirrorAsset, openAssetFile, vaultFileUrl, vaultRootOf, mirrorRootOf } from '../creative/vault/files';
+import { assetDirOf, decodeWildcardPath, mirrorAsset, openAssetFile, safeRelativePath, vaultFileUrl, vaultRootOf, mirrorRootOf } from '../creative/vault/files';
 import { importPolyHaven, searchLocal, searchWeb, type PolyHavenDeps } from '../creative/vault/search';
 import { compileMesh2Motion, meshCatalog, meshFile, type Mesh2MotionDeps } from '../creative/vault/mesh2motion';
-import { DecomposeBody, createDecomposition, readDecomposition, startDecomposition, type DecomposeDeps } from '../creative/vault/decompose';
+import { DecomposeBody, createDecomposition, readDecomposition, startDecomposition, type CvRunner, type DecomposeDeps } from '../creative/vault/decompose';
+import { openDownloadedSource, safeSourceName } from '../creative/vault/source-file';
+import { imagePriceOf } from '../creative/image/ark';
+import type { ImageProvider } from '../creative/image/provider';
 
 const EmptyBody = z.object({}).strict();
+const TurnaroundBody = z.object({ maxCostCny: z.number().finite().nonnegative() }).strict();
 const RefBody = z.object({ vaultId: z.string().uuid() }).strict();
 const ImportBody = z.object({ slug: z.string().trim().min(1).max(80) }).strict();
 const SearchBody = z
@@ -98,13 +105,6 @@ const LOGIN_URL_BY_SITE: Record<string, string> = {
 
 const sourceVideoUrl = (name: string) => `/v1/creative/vault/sources/${encodeURIComponent(name)}/video`;
 
-const safeSourceName = (raw: string): string | null => {
-  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('\0')) return null;
-  if (raw === '.' || raw === '..' || raw.includes('..')) return null;
-  if (!raw.toLowerCase().endsWith('.mp4')) return null;
-  return raw;
-};
-
 type SourceMetaFile = {
   url?: string;
   site?: string;
@@ -140,35 +140,6 @@ async function readSourceMeta(folder: string, mp4Name: string): Promise<VaultSou
   };
 }
 
-async function openDownloadedSource(folder: string, safeName: string): Promise<{ path: string; size: number }> {
-  const notFound = () => new ApiFailure('SOURCE_NOT_FOUND', 404, '找不到这个视频文件。');
-  let realFolder: string;
-  try {
-    realFolder = await realpath(folder);
-  } catch {
-    throw notFound();
-  }
-  const candidate = join(folder, safeName);
-  let ls: Awaited<ReturnType<typeof lstat>>;
-  try {
-    ls = await lstat(candidate);
-  } catch {
-    throw notFound();
-  }
-  if (ls.isSymbolicLink() || !ls.isFile()) throw notFound();
-  let realFile: string;
-  try {
-    realFile = await realpath(candidate);
-  } catch {
-    throw notFound();
-  }
-  const prefix = realFolder.endsWith(sep) ? realFolder : realFolder + sep;
-  if (!realFile.startsWith(prefix)) throw notFound();
-  const st = await stat(realFile);
-  if (!st.isFile()) throw notFound();
-  return { path: realFile, size: st.size };
-}
-
 function parseByteRange(header: string, size: number): { start: number; end: number } | null {
   const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
   if (!m || (!m[1] && !m[2]) || size <= 0) return null;
@@ -195,6 +166,11 @@ export type VaultApiOptions = {
   mesh2motion?: Omit<Mesh2MotionDeps, 'cacheRoot'> & { cacheRoot?: string };
   download?: DownloadDeps;
   downloadFn?: typeof downloadVideo;
+  /** 三视图出图通道；没配或没 key 时路由明确返回 503。 */
+  imageProvider?: ImageProvider | null;
+  /** 本批 V2 本地 CV：测试可注入 mock；生产缺省按 VAULT_CV_PYTHON 解析。 */
+  cvRunner?: CvRunner;
+  cvPython?: string;
   /** 仅真实服务入口启动时跑一次重启恢复，避免单元测试 createApp 干扰连接池计数。 */
   recoverOnStart?: boolean;
 };
@@ -206,11 +182,16 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
     ...options.mesh2motion,
     cacheRoot: options.mesh2motion?.cacheRoot ?? join(mirrorRoot, 'mesh2motion'),
   };
+  const downloadDeps: DownloadDeps = options.download ?? {};
+  const downloadFolder = folderOf(downloadDeps);
   const decomposeDeps: DecomposeDeps = {
     root,
     mirrorRoot,
     vision: options.vision ?? null,
     mesh2motion: meshDeps,
+    downloadDir: downloadFolder,
+    ...(options.cvRunner ? { cvRunner: options.cvRunner } : {}),
+    ...(options.cvPython ? { cvPython: options.cvPython } : {}),
   };
 
   const mirrorById = async (client: pg.PoolClient, account: string, id: string): Promise<void> => {
@@ -296,6 +277,114 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
       const asset = await restoreVaultAsset(client, { account: c.get('accountId'), id: c.req.param('id') });
       await mirrorById(client, c.get('accountId'), asset.id);
       return { status: 200, body: asset as unknown as JsonValue };
+    }),
+  );
+
+  app.post('/v1/creative/vault/assets/:id/turnaround', async (c) =>
+    mutate(c, database, TurnaroundBody, async (client, input) => {
+      const account = c.get('accountId');
+      const row = await lockVaultRow(client, account, c.req.param('id'));
+      if (row.type !== 'character' || row.payload.type !== 'character')
+        throw new ApiFailure('INVALID_INPUT', 400, '只有人物资产能生成三视图。');
+      if (row.status !== 'active') throw new ApiFailure('ASSET_DELETED', 409, '这份公共资产已回收，请先恢复再生成三视图。');
+
+      const files = row.files ?? [];
+      const byPath = new Map(files.map((file) => [file.path, file]));
+      const refs = row.payload.refs ?? [];
+      const candidates = [
+        ...refs.map((ref) => ref.path),
+        ...refs.map((ref) => ref.rawPath).filter((path): path is string => Boolean(path)),
+        ...(row.thumb_path ? [row.thumb_path] : []),
+      ];
+      let reference: { path: string; mime: string; bytes: Buffer } | null = null;
+      for (const candidate of candidates) {
+        const path = safeRelativePath(candidate);
+        if (!path) continue;
+        const file = byPath.get(path);
+        if (!file) continue;
+        try {
+          const bytes = await readFile(join(assetDirOf(root, account, row.id), ...path.split('/')));
+          reference = { path, mime: file.mime || 'image/png', bytes };
+          break;
+        } catch {
+          // 清单里有但磁盘上缺失：继续找下一张可读参考图。
+        }
+      }
+      if (!reference) throw new ApiFailure('INVALID_INPUT', 400, '这份人物资产还没有可用的参考图，先补一张立绘或裁剪图。');
+
+      const provider = options.imageProvider;
+      if (!provider?.available()) throw new ApiFailure('IMAGE_UNAVAILABLE', 503, '出图的平台还没配好（缺 ARK_API_KEY），生成不了三视图。');
+
+      // 按一张 2048×1152 输出 + 一张参考图算峰值价；只在账号预算锁内校验，不越过额度。
+      const quote = imagePriceOf({ width: 2048, height: 1152, references: 1 });
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1,0))", ['ledger:' + account]);
+      const cap = (await client.query<{ cap: string }>('select monthly_budget_cny::text cap from account where id=$1', [account])).rows[0];
+      if (!cap) throw new ApiFailure('ACCOUNT_NOT_READY', 404, '账户尚未完成初始化。');
+      const period = currentPeriod();
+      const occupied = (
+        await client.query<{ amount: string }>(
+          'select coalesce(sum(greatest(amount_cny,spent_cny)),0)::text amount from budget_allocation where parent_id is null and period=$1',
+          [period],
+        )
+      ).rows[0].amount;
+      const reserved = (
+        await client.query<{ amount: string }>(
+          'select coalesce(sum(reserved_cny),0)::text amount from vault_decomposition where account_id=$1 and reserved_cny>0',
+          [account],
+        )
+      ).rows[0].amount;
+      const available = Math.max(0, Number(cap.cap) - Number(occupied) - Number(reserved));
+      if (input.maxCostCny < quote.value || quote.value > available)
+        throw new ApiFailure('BUDGET_EXCEEDED', 409, '三视图的最高费用超过你设定的上限或账户剩余额度。', {
+          details: {
+            estimatedCny: quote.value,
+            maxCostCny: input.maxCostCny,
+            availableCny: Number(available.toFixed(6)),
+          },
+        });
+
+      const prompt = [
+        '角色三视图设定图：同一个角色的正面、左侧、背面三个视角。',
+        '全身、正交 A-Pose、同一个人、同一套服饰、同一尺度，纯白背景，无文字、无边框、无阴影。',
+        `角色：${row.name}`,
+        row.prompt ? `设定：${row.prompt.slice(0, 1200)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      let output: Awaited<ReturnType<ImageProvider['generate']>>;
+      try {
+        output = await provider.generate({ prompt, size: '2048x1152', reference: { bytes: reference.bytes, mime: reference.mime } });
+      } catch (error) {
+        throw new ApiFailure('IMAGE_FAILED', 502, `出图失败：${String((error as Error)?.message ?? error).slice(0, 160)}`);
+      }
+      let png: Buffer;
+      try {
+        png = await sharp(Buffer.from(output.bytes)).png().toBuffer();
+        const metadata = await sharp(png).metadata();
+        if (metadata.format !== 'png' || !metadata.width || !metadata.height) throw new Error('not png');
+      } catch {
+        throw new ApiFailure('IMAGE_FAILED', 502, '出图结果不是有效的图片。');
+      }
+
+      const relative = 'refs/turnaround.png';
+      const dir = assetDirOf(root, account, row.id);
+      await mkdir(join(dir, 'refs'), { recursive: true });
+      const temp = join(dir, 'refs', `.turnaround.${process.pid}.${Date.now()}.tmp`);
+      await writeFile(temp, png, { mode: 0o600 });
+      await rename(temp, join(dir, ...relative.split('/')));
+
+      const nextFiles = files.filter((file) => file.path !== relative).concat({ path: relative, mime: 'image/png', bytes: png.byteLength });
+      const payload = { ...row.payload, turnaroundPath: relative };
+      await client.query('update vault_asset set files=$3::jsonb, payload=$4::jsonb, updated_at=now() where account_id=$1 and id=$2', [
+        account,
+        row.id,
+        JSON.stringify(nextFiles),
+        JSON.stringify(payload),
+      ]);
+      const asset = await getVaultAsset(client, { account, id: row.id });
+      await mirrorById(client, account, row.id);
+      const cost: Cost = output.cost?.known ? output.cost : quote;
+      return { status: 200, body: { asset, cost } as unknown as JsonValue };
     }),
   );
 
@@ -452,8 +541,6 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
   });
 
   // ── 42 × §14.8：素材浏览器下载的参考视频（~/ReinLab素材/）接入公共库 ──
-  const downloadDeps: DownloadDeps = options.download ?? {};
-  const downloadFolder = folderOf(downloadDeps);
   const runDownload: typeof downloadVideo = options.downloadFn ?? downloadVideo;
 
   app.get('/v1/creative/vault/sources', async (c) => {

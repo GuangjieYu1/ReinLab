@@ -2,7 +2,7 @@
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
 import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
-import type { Catalog, Compile, Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { Catalog, Compile, Cost,Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
 
 /** edits/geojson 返回的要素集合（geometry 可能为 null：目标对不上，待确认）。 */
@@ -143,8 +143,10 @@ export interface VaultAdapter {
   vaultImportWeb(slug: string): Promise<VaultAsset>;
   mesh2motionCatalog(): Promise<Catalog>;
   mesh2motionCompile(body: Compile): Promise<VaultAsset>;
-  /** 超预算 409 BUDGET_EXCEEDED，detail 带 estimatedCny / maxCostCny / availableCny。 */
+  /** 超预算 409 BUDGET_EXCEEDED，detail 带 estimatedCny / maxCostCny / availableCny。V2 带 sourceName 时可不传 frames；本地 CV 缺失 503 CV_UNAVAILABLE。 */
   vaultDecompose(body: Decompose): Promise<{ id: string }>;
+  /** 42-V2：人物卡按需出标准三视图（Seedream）；超预算 409 BUDGET_EXCEEDED，无出图 key 503 IMAGE_UNAVAILABLE。 */
+  vaultTurnaround(assetId: string, maxCostCny: number): Promise<{ asset: VaultAsset; cost: Cost }>;
   vaultDecomposition(id: string): Promise<Job>;
   /** ~/ReinLab素材/ 里已下好的参考视频；videoUrl 已换成 /backend 代理地址，支持 Range，可直接给 <video>。 */
   vaultSources(): Promise<{ sources: VaultSource[] }>;

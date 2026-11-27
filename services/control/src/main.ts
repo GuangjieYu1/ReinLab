@@ -504,7 +504,7 @@ const app = await createApp({
         },
       }
     : null,
-  creativeVault: { recoverOnStart: true },
+  creativeVault: { recoverOnStart: true, imageProvider },
   creativeWeb: creativeRouteKey ? { baseUrl: 'https://api.deepseek.com', apiKey: creativeRouteKey } : null,
   creativeDownload: {
     ytDlpPath: process.env.REINLAB_YTDLP ?? '/opt/homebrew/bin/yt-dlp',

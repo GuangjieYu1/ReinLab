@@ -40,8 +40,9 @@ export type Mesh2MotionDeps = {
   upstreamBase?: string;
 };
 
+type LoadedClip = { slug: string; file: string; durationSec: number; loop: boolean; tags: string[] };
 type Loaded = {
-  rigs: Record<Rig, { model: string; skeleton: string | null; animations: { slug: string; file: string; durationSec: number; loop: boolean }[] }>;
+  rigs: Record<Rig, { model: string; skeleton: string | null; animations: LoadedClip[] }>;
   files: Set<string>;
 };
 
@@ -101,7 +102,7 @@ const load = async (deps: Mesh2MotionDeps): Promise<Loaded> => {
     files.add(model);
     const skeleton = source.skeleton?.file && /^(human|dragon)\/skeleton\.glb$/.test(source.skeleton.file) ? source.skeleton.file : null;
     if (skeleton) files.add(skeleton);
-    const animations: { slug: string; file: string; durationSec: number; loop: boolean }[] = [];
+    const animations: LoadedClip[] = [];
     for (const animation of source.animations ?? []) {
       const file = String(animation.file ?? '');
       if (!new RegExp(`^${rig}/animations/[a-zA-Z0-9._-]+\\.glb$`).test(file)) continue;
@@ -116,7 +117,13 @@ const load = async (deps: Mesh2MotionDeps): Promise<Loaded> => {
           : Number.isFinite(frameCount) && frameCount > 0
             ? frameCount / (Number.isFinite(fps) && fps > 0 ? fps : 24)
             : 1.5;
-      animations.push({ slug, file, durationSec: Number(durationSec.toFixed(4)), loop: Boolean(animation.loop) });
+      animations.push({
+        slug,
+        file,
+        durationSec: Number(durationSec.toFixed(4)),
+        loop: Boolean(animation.loop),
+        tags: Array.isArray(animation.tags) ? animation.tags.map((tag) => String(tag).trim()).filter(Boolean) : [],
+      });
       files.add(file);
     }
     animations.sort((a, b) => a.slug.localeCompare(b.slug));
@@ -142,6 +149,43 @@ export async function meshCatalog(deps: Mesh2MotionDeps): Promise<Catalog> {
       })),
     })),
   };
+}
+
+const promptDuration = (value: number): string => `${Number(value.toFixed(2))}s`;
+
+/**
+ * 给 VLM Call B 的 Mesh2Motion 清单：按 rig 分组，再按首个语义 tag 分组。
+ * 每个条目只给精确的 slug、秒数和播放方式（loop / 1x）。
+ */
+export async function formatMeshCatalogForPrompt(deps: Mesh2MotionDeps): Promise<string> {
+  const loaded = await load(deps);
+  const lines: string[] = [];
+  for (const rig of RIGS) {
+    const entry = loaded.rigs[rig];
+    if (!entry?.animations.length) continue;
+    lines.push(rig);
+    const groups = new Map<string, LoadedClip[]>();
+    for (const clip of entry.animations) {
+      const group = clip.tags[0] ?? 'other';
+      const clips = groups.get(group) ?? [];
+      clips.push(clip);
+      groups.set(group, clips);
+    }
+    for (const [group, clips] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      lines.push(`  ${group}`);
+      for (const clip of [...clips].sort((a, b) => a.slug.localeCompare(b.slug)))
+        lines.push(`    ${clip.slug}(${promptDuration(clip.durationSec)}, ${clip.loop ? 'loop' : '1x'})`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** 按 42-V2 原型限制单次播放时长：loop ≤ 6s；非循环 1x ≤ min(4.5, max(1.8, 1.4 × 原片秒数))。 */
+export function capClipDurationSec(durationSec: number, clip: { durationSec: number; loop: boolean }): number {
+  const source = Number.isFinite(clip.durationSec) && clip.durationSec > 0 ? clip.durationSec : 0;
+  const cap = clip.loop ? 6 : Math.min(4.5, Math.max(1.8, 1.4 * source));
+  const requested = Number.isFinite(durationSec) ? Math.max(0, durationSec) : 0;
+  return Math.min(requested, cap);
 }
 
 export async function meshFile(deps: Mesh2MotionDeps, relativePath: string): Promise<{ path: string; bytes: Buffer }> {

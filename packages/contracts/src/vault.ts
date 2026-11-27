@@ -33,10 +33,11 @@ export type Motion =
   | Sequence
   | { engine: 'kalidokit'; poses: Pose[] }
   | { engine: 'posecode'; dsl: string; poses: Pose[] };
+export type VaultRefImage = { path: string; rawPath?: string | null; view: string; yawDeg?: number | null; framing?: string | null };
 export type VaultContent =
-  | { type: 'character' | 'scene' }
+  | { type: 'character' | 'scene'; refs?: VaultRefImage[]; turnaroundPath?: string | null }
   | { type: 'model3d'; entryPath: string }
-  | { type: 'motion'; motion: Motion }
+  | { type: 'motion'; motion: Motion; subject?: string | null; framingNote?: string | null }
   | { type: 'camera'; keys: CameraKey[] }
   | { type: 'performance'; beats: Beat[]; frameSchedule: string };
 export type VaultSummary = {
@@ -73,21 +74,26 @@ export type Catalog = {
   }[];
 };
 export type Compile = { assetId: string; input: Sequence | { engine: 'posecode'; dsl: string } };
-export type Decompose = {
+export type VaultJobAsset = { id: string; track: Track; name: string; subject?: string | null };
+export type DecomposeFrame = {
+  frame: number;
+  jpegBase64: string;
+  face: { name: string; score: number }[] | null;
+  energy: number;
+};
+type DecomposeCommon = {
   title: string;
   tracks: Track[];
   durationSec: number;
   maxCostCny: number;
   motionEngine?: Motion['engine'];
-  frames: {
-    frame: number;
-    jpegBase64: string;
-    face: { name: string; score: number }[] | null;
-    energy: number;
-  }[];
   camera?: CameraKey[];
   poses?: Pose[];
 };
+/** V2 sourceName 模式可省略 frames；V1 采样模式仍必填，两个分支互斥且向后兼容。 */
+export type Decompose =
+  | (DecomposeCommon & { sourceName?: undefined; frames: DecomposeFrame[] })
+  | (DecomposeCommon & { sourceName: string; frames?: DecomposeFrame[] });
 export type VaultError = { code: string; message: string; details?: { refs?: VaultRef[] } };
 /** 素材浏览器下载到本机的视频；videoUrl 由服务端给同源 Range 流地址。 */
 export type VaultSource = {
@@ -107,6 +113,7 @@ export type Job = {
   status: 'queued' | 'running' | 'succeeded' | 'failed';
   tracks: Track[];
   assetIds: Partial<Record<Track, string>>;
+  assets?: VaultJobAsset[];
   cost: Cost;
   error: VaultError | null;
 };

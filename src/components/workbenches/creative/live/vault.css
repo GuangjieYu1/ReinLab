@@ -87,6 +87,23 @@
 .vt-stage canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:grab; }
 .vt-stage-bar { display:flex; gap:10px; align-items:center; padding:5px 8px; border-top:1px solid var(--rh-line); } .vt-stage-bar .rh-btn { padding:3px 10px; }
 .vt-hero { width:100%; border:1px solid var(--rh-ink); display:block; }
+/* 42-V2 参考图画廊：棋盘格底看清净抠边缘 */
+.vt-gallery { display:grid; border:1px solid var(--rh-ink); }
+.vt-gal-big, .vt-gal-strip img { background:#fff repeating-conic-gradient(#e6e6e6 0 25%, #fff 0 50%) 0 0 / 16px 16px; }
+.vt-gal-big { display:grid; place-items:center; height:280px; }
+.vt-gal-big img { max-width:100%; max-height:100%; object-fit:contain; display:block; }
+.vt-gal-bar { display:flex; gap:10px; align-items:center; padding:5px 8px; border-top:1px solid var(--rh-line); }
+.vt-gal-bar > small { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vt-gal-strip { display:flex; gap:6px; overflow-x:auto; padding:6px 8px; border-top:1px solid var(--rh-line); }
+.vt-gal-strip button { flex:0 0 72px; display:grid; gap:3px; padding:0; border:1px solid var(--rh-line); background:var(--rh-white); color:var(--rh-ink); text-align:left; }
+.vt-gal-strip button[aria-selected=true] { border-color:var(--rh-ink); box-shadow:inset 0 -3px 0 var(--rh-accent); }
+.vt-gal-strip img { width:100%; aspect-ratio:1; object-fit:contain; display:block; }
+.vt-gal-strip small { padding:0 4px 4px; font:400 10px/1.2 var(--rh-f-mono); color:var(--rh-ink-3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vt-turn { display:flex; gap:8px; align-items:end; flex-wrap:wrap; }
+.vt-turn label { display:grid; gap:3px; font:400 11px var(--rh-f-ui); color:var(--rh-ink-3); }
+.vt-turn input { width:80px; font:400 12.5px var(--rh-f-mono); border:1px solid var(--rh-line); background:var(--rh-white); padding:4px 6px; }
+.vt-meta { color:var(--rh-ink-2, var(--rh-ink)); }
+.vt-groups { display:grid; gap:8px; } .vt-group { display:grid; gap:4px; }
 .vt-steps { display:grid; gap:6px; }
 .vt-step { display:grid; gap:6px; padding:7px 8px; border:1px solid var(--rh-line); }
 .vt-step[data-active] { border-color:var(--rh-ink); box-shadow:inset 3px 0 0 var(--rh-accent); }
