@@ -792,6 +792,8 @@ export type WhiteboxPrim = {
   from?: 'shell' | 'layout' | 'author';
   /** 对应的 LayoutItem.key（求解器摆的件才有）。 */
   key?: string;
+  /** 公共库 3D 模型；缺键是旧数据，null 是显式解绑。 */
+  vaultModelId?: string | null;
 };
 
 // ── 白模布局（契约 §13.8）────────────────────────
@@ -851,8 +853,17 @@ export type Shot = {
     facing: number;
     pose: 'stand' | 'sit' | 'walk';
     to?: V3 | null;
+    /** 公共库动作；缺键是旧数据，null 是显式解绑。 */
+    motionVaultId?: string | null;
   }[];
-  camera: { eye: V3; target: V3; fov: number; end?: { eye: V3; target: V3 } | null };
+  camera: {
+    eye: V3;
+    target: V3;
+    fov: number;
+    end?: { eye: V3; target: V3 } | null;
+    /** 公共库运镜；缺键是旧数据，null 是显式解绑。 */
+    vaultCameraId?: string | null;
+  };
   action: string;
   dialogue?: string | null;
   light?: string | null;

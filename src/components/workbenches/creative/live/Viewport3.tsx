@@ -1,50 +1,58 @@
-// MVP-3 白模视口（契约 §13.6）：Canvas 2D 软渲染（透视投影 + 背面剔除 + 画家算法），沿用示例视口的做法。
+// MVP-3 白模视口（契约 §13.6 · PRD 43 §2–4）：Three.js WebGL 3D 舞台。
+// 同一套场景装配与 sample(t) 既画屏幕上的视口，也画「录预演」的离屏画面，编辑辅助物（网格、标签、手柄、虚影、剖墙）只在视口里开。
 // 坐标：米；x 向右、y 向上、z 向镜头外。白模部件 c 是底面中心；box 的 s 是长宽高；cylinder / prism 的 s 是 [半径, 高, 0]。
-// 人偶有头、躯干、长袍下摆、双臂双腿，有走位时走过去（摆臂迈腿）再转向（参考 Blockout：灰盒人偶要清楚、会动），高矮按 person.body，衣服颜色取立绘。部件按名字认材质上色。facing：度，0 = 朝 -z，顺时针（从上往下看）。
-// 同一个 drawScene 既画屏幕上的视口，也画「录预演」的离屏画面，保证录到的就是看到的。
+// facing / yaw：度，0 = 朝 -z，顺时针（从上往下看）；Three 里 rotation.y = -yaw。
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import * as THREE from 'three';
 import type { Shot, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
-import { furnitureOf } from './furniture';
+import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
+import { furnitureOf, type Part } from './furniture';
+import { acquireGltf, between, buildRigDoll, cleanCamKeys, fitModel, primBox, releaseGltf, type ResolvedMotion, type RigDoll } from './stage-assets';
 
 export type Doll = { id: string; name: string; at: V3; to?: V3 | null; facing: number; heightM: number; build: 'slim' | 'average' | 'heavy' | null; ghost?: boolean; hi?: boolean; ai?: boolean;
-  /** 衣服颜色（取立绘主色；没有立绘按人分一个固定色）。 */ color?: [number, number, number] };
+  /** 衣服颜色（取立绘主色；没有立绘按人分一个固定色）。 */ color?: [number, number, number];
+  /** 契约里的姿态：没有动作绑定时按它选回退 clip。 */ pose?: 'stand' | 'sit' | 'walk';
+  /** 公共库动作（已解析）；null / 缺省按走位自动选。 */ motion?: ResolvedMotion | null };
 export type Cam = Shot['camera'];
 export type Mark = { ghost?: boolean; hi?: boolean; ai?: boolean };
 type View = { eye: V3; target: V3; fov: number };
+export type Scene3 = {
+  room: { outline: [number, number][]; height: number } | null; prims: (WhiteboxPrim & Mark)[]; dolls: Doll[];
+  /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
+  /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
+  /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
+  /** Mesh2Motion 目录：真骨骼人偶要它取模型与 clips。 */ catalog?: Catalog | null;
+};
 
 const sub = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const add = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const mul = (a: V3, k: number): V3 => [a[0] * k, a[1] * k, a[2] * k];
-const dot = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const norm = (a: V3): V3 => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 export const lerp3 = (a: V3, b: V3, t: number): V3 => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const smooth = (t: number) => { const x = Math.max(0, Math.min(1, t)); return x * x * (3 - 2 * x); };
+const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
+const ACCENT = 0xff7a1a;
+/** 动作的轻量指纹：kalidokit 的 poses 可能上千帧，不进 JSON 比对。 */
+const motionKey = (m?: ResolvedMotion | null) => !m ? '' : m.kind === 'sequence' ? `seq:${m.seq.rig}:${m.seq.steps.map(s => `${s.slug}/${s.durationSec}/${s.blendSec}/${s.speed}`).join(',')}` : `pose:${m.poses.length}:${m.poses[0]?.frame ?? 0}:${m.poses[m.poses.length - 1]?.frame ?? 0}`;
 
-/** 镜头在进度 t（0–1）时的机位：从 camera 平滑运到 end。 */
-export function camAt(c: Cam, t: number): View {
+/**
+ * 镜头在进度 t（0–1）时的机位。
+ * 有公共库运镜：按 frame 升序（同帧取末）映射首末帧区间线性插值，再整条加上 offset = cam.eye − keys[0].position，
+ * 让首帧眼点精准落在当前机位、轨迹位移和观察方向保持原样；单键为固定构图。
+ * 没有运镜：沿用原来的平滑 eye/target → end 插值，没有 end 就固定。
+ */
+export function camAt(c: Cam, t: number, vaultKeys?: CameraKey[] | null): View {
+  const keys = cleanCamKeys(vaultKeys);
+  if (keys) {
+    const off = sub(c.eye, keys[0].position), f0 = keys[0].frame, f1 = keys[keys.length - 1].frame;
+    if (keys.length === 1 || f1 <= f0) return { eye: add(keys[0].position, off), target: add(keys[0].target, off), fov: c.fov };
+    const [a, b, u] = between(keys, f0 + (f1 - f0) * clamp01(t));
+    return { eye: add(lerp3(a.position, b.position, u), off), target: add(lerp3(a.target, b.target, u), off), fov: c.fov };
+  }
   if (!c.end) return { eye: c.eye, target: c.target, fov: c.fov };
   const k = smooth(t); return { eye: lerp3(c.eye, c.end.eye, k), target: lerp3(c.target, c.end.target, k), fov: c.fov };
 }
 
 type RGB = [number, number, number];
-type Face = { pts: V3[]; n: V3; col: RGB; m: Mark; alpha?: number; doll?: boolean; ground?: boolean; sub?: boolean };
-function solid(c: V3, rotY: number, ring: [number, number][], h: number, col: RGB, m: Mark, o: { top?: number; doll?: boolean } = {}): Face[] {
-  const r = (rotY * Math.PI) / 180, cs = Math.cos(r), sn = Math.sin(r), k = o.top ?? 1;
-  const T = (x: number, y: number, z: number): V3 => [c[0] + x * cs + z * sn, c[1] + y, c[2] - x * sn + z * cs];
-  const A = ring.map(([x, z]) => T(x, 0, z)), B = ring.map(([x, z]) => T(x * k, h, z * k));
-  const faces: Face[] = [{ pts: A, n: [0, -1, 0], col, m, doll: o.doll }, { pts: B, n: [0, 1, 0], col, m, doll: o.doll }];
-  const cen = add(c, [0, h / 2, 0]);
-  for (let i = 0; i < A.length; i++) {
-    const j = (i + 1) % A.length, pts = [A[i], A[j], B[j], B[i]];
-    let n = norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])));
-    const fc = mul(pts.reduce((s, v) => add(s, v), [0, 0, 0] as V3), 1 / 4); if (dot(n, sub(fc, cen)) < 0) n = mul(n, -1);
-    faces.push({ pts, n, col, m, doll: o.doll });
-  }
-  return faces;
-}
-const circle = (r: number, n: number): [number, number][] => Array.from({ length: n }, (_, i) => { const a = (i / n) * Math.PI * 2; return [Math.cos(a) * r, Math.sin(a) * r]; });
-
 /** 按部件名认材质上色（契约里还没有材质字段，先按名字里的字认）。 */
 const MATERIALS: [RegExp, RGB][] = [
   [/河|水面|池|井/, [72, 122, 158]],
@@ -66,44 +74,10 @@ export const matOf = (label?: string | null, p?: Pick<WhiteboxPrim, 'material' |
 const isWall = (p: WhiteboxPrim) => !p.outside && ((p.from === 'shell' && p.s[1] > 1.5) || /墙|壁|隔断/.test(p.label ?? '') || p.material === 'plaster' || (p.kind === 'box' && p.s[1] > 2 && Math.min(p.s[0], p.s[2]) < .4));
 const isRoof = (p: WhiteboxPrim) => /顶棚|屋顶|屋面|天花/.test(p.label ?? '') || (p.from === 'shell' && p.s[1] <= .3 && p.c[1] > 1.5);
 const isGround = (p: WhiteboxPrim) => p.s[1] <= .06;
+const col3 = (c: RGB) => new THREE.Color(c[0] / 255, c[1] / 255, c[2] / 255);
+const roughOf = (p: WhiteboxPrim) => p.material === 'water' ? .15 : p.material === 'tile' ? .55 : p.material === 'wood' ? .7 : .9;
 
-/** 大面切成小块再排序：整面墙按一个中心点排先后，会把站在墙前的人盖住（画家算法的老毛病）。 */
-function tess(f: Face, maxLen = .7): Face[] {
-  if (f.pts.length !== 4) return [f];
-  const [a, b, c, d] = f.pts, nu = Math.max(1, Math.ceil(Math.hypot(...sub(b, a)) / maxLen)), nv = Math.max(1, Math.ceil(Math.hypot(...sub(d, a)) / maxLen));
-  if (nu === 1 && nv === 1) return [f];
-  const at = (u: number, v: number) => lerp3(lerp3(a, b, u), lerp3(d, c, u), v), out: Face[] = [];
-  for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) out.push({ ...f, sub: true, pts: [at(i / nu, j / nv), at((i + 1) / nu, j / nv), at((i + 1) / nu, (j + 1) / nv), at(i / nu, (j + 1) / nv)] });
-  return out;
-}
-function primFaces(p: WhiteboxPrim, m: Mark, alpha?: number): Face[] {
-  // 认得出的家具：按参数拆成木板、腿、面（furniture.ts）；房间壳和认不出的照旧画方块
-  const fur = p.from === 'shell' ? null : furnitureOf(p.label);
-  if (fur) {
-    const w = p.kind === 'box' ? p.s[0] : p.s[0] * 2, h = p.s[1], d = p.kind === 'box' ? p.s[2] : p.s[0] * 2, r = ((p.rotY ?? 0) * Math.PI) / 180, cs = Math.cos(r), sn = Math.sin(r);
-    return fur.make(w, h, d).flatMap(q => {
-      const c: V3 = [p.c[0] + q.x * cs + q.z * sn, p.c[1] + q.y, p.c[2] - q.x * sn + q.z * cs];
-      const fs = q.k === 'cyl' ? solid(c, 0, circle(q.w / 2, 12), q.h, q.col, m) : solid(c, p.rotY ?? 0, [[-q.w / 2, -q.d / 2], [q.w / 2, -q.d / 2], [q.w / 2, q.d / 2], [-q.w / 2, q.d / 2]], q.h, q.col, m);
-      return fs.map(f => ({ ...f, alpha }));
-    });
-  }
-  const col = matOf(p.label, p);
-  const fs = p.kind === 'box' ? solid(p.c, p.rotY ?? 0, [[-p.s[0] / 2, -p.s[2] / 2], [p.s[0] / 2, -p.s[2] / 2], [p.s[0] / 2, p.s[2] / 2], [-p.s[0] / 2, p.s[2] / 2]], p.s[1], col, m)
-    : solid(p.c, p.rotY ?? 0, circle(p.s[0], p.kind === 'cylinder' ? 18 : Math.max(3, p.sides ?? 6)), p.s[1], col, m);
-  return fs.flatMap(f => tess({ ...f, alpha, ground: isGround(p) }));
-}
-const RADIUS = { slim: .16, average: .2, heavy: .25 } as const;
-const SKIN: RGB = [226, 192, 162], HAIR: RGB = [42, 38, 36], SHOE: RGB = [40, 36, 34];
-/** 沿任意一段画一根圆柱（四肢用）。 */
-function limb(a: V3, b: V3, r: number, col: RGB, m: Mark, n = 8): Face[] {
-  const ax = norm(sub(b, a)); let u = cross(ax, [0, 1, 0]); if (Math.hypot(...u) < 1e-4) u = [1, 0, 0]; u = norm(u); const v = cross(ax, u);
-  const ring = (c: V3) => Array.from({ length: n }, (_, i) => { const t = (i / n) * Math.PI * 2; return add(c, add(mul(u, Math.cos(t) * r), mul(v, Math.sin(t) * r))); });
-  const A = ring(a), B = ring(b), mid = mul(add(a, b), .5);
-  const fs: Face[] = [{ pts: [...A].reverse(), n: mul(ax, -1), col, m, doll: true }, { pts: B, n: ax, col, m, doll: true }];
-  for (let i = 0; i < n; i++) { const j = (i + 1) % n, pts = [A[i], A[j], B[j], B[i]]; const fc = mul(pts.reduce((s2, x) => add(s2, x), [0, 0, 0] as V3), .25); fs.push({ pts, n: norm(sub(fc, mid)), col, m, doll: true }); }
-  return fs;
-}
-/** 人偶在进度 t（0–1）时的姿态：有走位终点就在前 70% 走过去（摆臂迈腿），然后停下转向 facing。 */
+/** 人偶在进度 t（0–1）时的姿态：有走位终点就在前 70% 走过去，然后停下转向 facing。动作 clip 的水平根位移已在 stage-assets 里归零，不会走两遍。 */
 export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: number; walking: boolean } {
   if (!d.to) return { at: d.at, yaw: d.facing, phase: 0, walking: false };
   const p = smooth(Math.min(1, t / .7)), at = lerp3(d.at, d.to, p), dx = d.to[0] - d.at[0], dz = d.to[2] - d.at[2], dist = Math.hypot(dx, dz);
@@ -111,148 +85,466 @@ export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: numb
   const turn = Math.max(0, Math.min(1, (t - .7) / .15)), diff = ((d.facing - travel + 540) % 360) - 180;
   return { at, yaw: t < .7 ? travel : travel + diff * smooth(turn), phase: p * (dist / 1.3) * Math.PI * 2, walking: t < .7 && dist > .05 };
 }
-/** 人偶：头 + 发髻 + 躯干 + 长袍下摆 + 双臂 + 双腿（走路时摆臂迈腿）。衣服颜色取立绘。 */
-function dollFaces(d: Doll, t: number): Face[] {
-  const H = d.heightM || 1.7, r = RADIUS[d.build ?? 'average'], m: Mark = { ghost: d.ghost, hi: d.hi, ai: d.ai }, cloth = d.color ?? [120, 128, 120];
+// ── 舞台：装配一次，sample(t) 只更新变换 ──
+const RADIUS = { slim: .16, average: .2, heavy: .25 } as const;
+const SKIN: RGB = [226, 192, 162], HAIR: RGB = [42, 38, 36], SHOE: RGB = [40, 36, 34];
+
+/** 分节人偶（首屏立刻能看、目录断开也在）：头、发髻、躯干、长袍下摆、四肢、鼻尖。 */
+function blockDoll(d: Doll, track: Trash): { root: THREE.Group; sample: (t: number, live?: Doll) => void } {
+  const H = d.heightM || 1.7, r = RADIUS[d.build ?? 'average'], cloth = d.color ?? [120, 128, 120] as RGB;
   const dark: RGB = [cloth[0] * .78, cloth[1] * .78, cloth[2] * .78], pants: RGB = [cloth[0] * .5, cloth[1] * .5, cloth[2] * .5];
-  const { at, yaw, phase, walking } = dollPose(d, t), y = (yaw * Math.PI) / 180;
-  const fwd: V3 = [Math.sin(y), 0, -Math.cos(y)], right: V3 = [Math.cos(y), 0, Math.sin(y)], up: V3 = [0, 1, 0];
-  const P = (lat: number, h: number, f = 0): V3 => add(add(add(at, mul(right, lat)), mul(up, h)), mul(fwd, f));
-  const sw = walking ? Math.sin(phase) : 0, leg = H * .47, arm = H * .34;
-  const legEnd = (hip: V3, a: number): V3 => add(hip, add(mul(up, -leg * Math.cos(a)), mul(fwd, leg * Math.sin(a))));
-  const armEnd = (sh: V3, a: number): V3 => add(sh, add(mul(up, -arm * Math.cos(a)), add(mul(fwd, arm * Math.sin(a)), mul(right, 0))));
-  const hipL = P(-r * .5, H * .5), hipR = P(r * .5, H * .5), shL = P(-r * 1.1, H * .79), shR = P(r * 1.1, H * .79);
-  return [
-    ...limb(hipL, legEnd(hipL, .45 * sw), r * .33, pants, m), ...limb(hipR, legEnd(hipR, -.45 * sw), r * .33, pants, m),
-    ...limb(legEnd(hipL, .45 * sw), add(legEnd(hipL, .45 * sw), mul(fwd, .12)), r * .3, SHOE, m), ...limb(legEnd(hipR, -.45 * sw), add(legEnd(hipR, -.45 * sw), mul(fwd, .12)), r * .3, SHOE, m),
-    ...solid(P(0, H * .28), d.facing === yaw ? d.facing : yaw, circle(r * 1.25, 12), H * .24, dark, m, { top: .85, doll: true }),   // 长袍下摆
-    ...solid(P(0, H * .5), yaw, circle(r, 12), H * .31, cloth, m, { top: .92, doll: true }),                                        // 躯干
-    ...limb(shL, armEnd(shL, -.35 * sw), r * .28, cloth, m), ...limb(shR, armEnd(shR, .35 * sw), r * .28, cloth, m),
-    ...limb(armEnd(shL, -.35 * sw), add(armEnd(shL, -.35 * sw), mul(up, -.07)), r * .26, SKIN, m), ...limb(armEnd(shR, .35 * sw), add(armEnd(shR, .35 * sw), mul(up, -.07)), r * .26, SKIN, m),
-    ...solid(P(0, H * .83), yaw, circle(H * .062, 12), H * .12, SKIN, m, { doll: true }),
-    ...solid(P(0, H * .94, -.01), yaw, circle(H * .066, 12), H * .05, HAIR, m, { top: .6, doll: true }),
-    ...limb(P(0, H * .89, H * .055), P(0, H * .89, H * .075), .012, [200, 160, 130], m, 4),                                       // 鼻尖：看得出朝哪边
-  ];
-}
-const dollAt = (d: Doll, t: number): V3 => dollPose(d, t).at;
-
-export type Scene3 = { room: { outline: [number, number][]; height: number } | null; prims: (WhiteboxPrim & Mark)[]; dolls: Doll[] };
-
-/** 画一帧。overlay 只在屏幕上画（机位小部件、标注）；录预演时不画。cutaway：编辑视角把挡视线的墙和顶棚变半透明。 */
-export function drawScene(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, sc: Scene3, o: { labels: boolean; t: number; editCam?: Cam | null; selDoll?: string | null; frame?: boolean; cutaway?: boolean }) {
-  const bg = ctx.createLinearGradient(0, 0, 0, h); bg.addColorStop(0, '#3a3d42'); bg.addColorStop(.55, '#2a2b2e'); bg.addColorStop(1, '#1e1d1c'); ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
-  const f = norm(sub(view.target, view.eye)); let r = cross(f, [0, 1, 0]); if (Math.hypot(...r) < 1e-6) r = [1, 0, 0]; r = norm(r); const u = cross(r, f);
-  const F = (h / 2) / Math.tan((view.fov * Math.PI / 180) / 2), cx = w / 2, cy = h / 2;
-  const toCam = (p: V3): V3 => { const d = sub(p, view.eye); return [dot(d, r), dot(d, u), dot(d, f)]; };
-  const proj = (q: V3) => [cx + q[0] / q[2] * F, cy - q[1] / q[2] * F] as [number, number];
-  const P2 = (p: V3) => { const q = toCam(p); return q[2] > .05 ? proj(q) : null; };
-  const seg = (a: V3, b: V3, style: string, width = 1) => { let A = toCam(a), B = toCam(b); const near = .05; if (A[2] < near && B[2] < near) return; if (A[2] < near) A = lerp3(A, B, (near - A[2]) / (B[2] - A[2])); if (B[2] < near) B = lerp3(B, A, (near - B[2]) / (A[2] - B[2])); const p = proj(A), q = proj(B); ctx.strokeStyle = style; ctx.lineWidth = width; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke(); };
-  // 近平面裁剪后的多边形
-  const clip = (q: V3[]): V3[] => { const near = .05, out: V3[] = []; for (let i = 0; i < q.length; i++) { const A = q[i], B = q[(i + 1) % q.length]; if (A[2] >= near) out.push(A); if ((A[2] >= near) !== (B[2] >= near)) out.push(lerp3(A, B, (near - A[2]) / (B[2] - A[2]))); } return out; };
-  const L = norm([-.45, .85, .4]);
-  const paint = (q: V3[], col: RGB, n: V3, alpha = 1, edge = 'rgba(30,26,22,.35)', lw = 1) => {
-    const c = clip(q); if (c.length < 3) return;
-    const k = .5 + .5 * Math.max(0, dot(n, L)) + (n[1] > .9 ? .08 : 0);
-    ctx.beginPath(); c.forEach((v, i) => { const p = proj(v); if (i) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]); }); ctx.closePath();
-    ctx.globalAlpha = alpha; ctx.fillStyle = `rgb(${Math.min(255, Math.round(col[0] * k))},${Math.min(255, Math.round(col[1] * k))},${Math.min(255, Math.round(col[2] * k))})`; ctx.fill();
-    ctx.globalAlpha = Math.min(1, alpha + .2); ctx.lineWidth = edge ? lw : .6; ctx.strokeStyle = edge || ctx.fillStyle; ctx.stroke(); ctx.globalAlpha = 1;
+  const mat = (c: RGB) => track.mat(new THREE.MeshStandardMaterial({ color: col3(c), roughness: .85 }));
+  const clothM = mat(cloth), darkM = mat(dark), pantsM = mat(pants), skinM = mat(SKIN), hairM = mat(HAIR), shoeM = mat(SHOE);
+  const mesh = (g: THREE.BufferGeometry, m: THREE.Material, y: number, parent: THREE.Object3D) => {
+    track.geo(g); const x = new THREE.Mesh(g, m); x.position.y = y; x.castShadow = true; x.receiveShadow = true; parent.add(x); return x;
   };
-  // 地面网格（淡）
-  for (let i = -12; i <= 12; i++) { const s = i % 5 === 0 ? 'rgba(255,255,255,.08)' : 'rgba(255,255,255,.035)'; seg([i, 0, -12], [i, 0, 12], s); seg([-12, 0, i], [12, 0, i], s); }
-  // 房间地面先铺满（木地板色），再画轮廓
-  if (sc.room) {
-    const ol = sc.room.outline, H = sc.room.height;
-    paint(ol.map(([x, z]) => toCam([x, 0, z])), [150, 118, 84], [0, 1, 0], 1, 'rgba(0,0,0,0)');
-    ol.forEach((a, i) => { const b = ol[(i + 1) % ol.length]; seg([a[0], .005, a[1]], [b[0], .005, b[1]], 'rgba(120,170,220,.8)', 1.5); seg([a[0], H, a[1]], [b[0], H, b[1]], 'rgba(120,170,220,.3)'); });
+  const root = new THREE.Group();
+  const hipL = new THREE.Group(); hipL.position.set(-r * .5, H * .5, 0); root.add(hipL);
+  const hipR = new THREE.Group(); hipR.position.set(r * .5, H * .5, 0); root.add(hipR);
+  const leg = H * .47;
+  for (const hip of [hipL, hipR]) { mesh(new THREE.CapsuleGeometry(r * .33, leg * .8, 3, 8), pantsM, -leg / 2, hip); mesh(new THREE.BoxGeometry(r * .62, r * .3, .24), shoeM, -leg, hip).position.z = -.05; }
+  const shL = new THREE.Group(); shL.position.set(-r * 1.1, H * .79, 0); root.add(shL);
+  const shR = new THREE.Group(); shR.position.set(r * 1.1, H * .79, 0); root.add(shR);
+  const arm = H * .34;
+  for (const sh of [shL, shR]) { mesh(new THREE.CapsuleGeometry(r * .28, arm * .78, 3, 8), clothM, -arm / 2, sh); mesh(new THREE.SphereGeometry(r * .26, 8, 6), skinM, -arm, sh); }
+  mesh(new THREE.CylinderGeometry(r * 1.06, r * 1.25, H * .24, 12), darkM, H * .28 + H * .12, root);  // 长袍下摆
+  mesh(new THREE.CylinderGeometry(r * .92, r, H * .31, 12), clothM, H * .5 + H * .155, root);          // 躯干
+  mesh(new THREE.CylinderGeometry(H * .062, H * .062, H * .12, 12), skinM, H * .83 + H * .06, root);
+  mesh(new THREE.SphereGeometry(H * .066, 12, 8), hairM, H * .96, root).position.z = -.01;
+  mesh(new THREE.ConeGeometry(.018, .05, 6), skinM, H * .89, root).rotation.x = -Math.PI / 2;           // 鼻尖：看得出朝哪边（本地正面是 -z）
+  const sample = (t: number, live?: Doll) => {
+    const { at, yaw, phase, walking } = dollPose(live ?? d, t), sw = walking ? Math.sin(phase) : 0;
+    root.position.set(at[0], 0, at[2]); root.rotation.y = -(yaw * Math.PI) / 180;
+    hipL.rotation.x = .45 * sw; hipR.rotation.x = -.45 * sw; shL.rotation.x = -.35 * sw; shR.rotation.x = .35 * sw;
+  };
+  sample(0);
+  return { root, sample };
+}
+
+/** 本次装配借到的几何、材质、GLTF 引用：卸场时一次还清。 */
+class Trash {
+  private geos = new Set<THREE.BufferGeometry>(); private mats = new Set<THREE.Material>();
+  private urls: string[] = []; private extra: (() => void)[] = [];
+  geo<T extends THREE.BufferGeometry>(g: T) { this.geos.add(g); return g; }
+  mat<T extends THREE.Material>(m: T) { this.mats.add(m); return m; }
+  gltf(url: string) { this.urls.push(url); }
+  also(f: () => void) { this.extra.push(f); }
+  dispose() {
+    for (const f of this.extra) f(); this.extra = [];
+    for (const g of this.geos) g.dispose(); this.geos.clear();
+    for (const m of this.mats) m.dispose(); this.mats.clear();
+    for (const u of this.urls) releaseGltf(u); this.urls = [];
   }
-  // 剖开：编辑视角下，墙心在房间中心靠镜头这一侧的墙、以及顶棚，半透明
-  const ctr: V3 = sc.room ? [sc.room.outline.reduce((s, p) => s + p[0], 0) / sc.room.outline.length, 0, sc.room.outline.reduce((s, p) => s + p[1], 0) / sc.room.outline.length] : [0, 0, 0];
-  const toEye = norm([view.eye[0] - ctr[0], 0, view.eye[2] - ctr[2]]);
-  const see = (p: WhiteboxPrim) => !o.cutaway ? undefined : isRoof(p) ? .12 : isWall(p) && dot([p.c[0] - ctr[0], 0, p.c[2] - ctr[2]], toEye) > .5 ? .18 : undefined;
-  // 贴地的薄片（地面、街面、河面）先画，免得按深度排序时盖住站在上面的东西
-  const ground: Face[] = [], faces: Face[] = [];
-  sc.prims.forEach(p => (isGround(p) ? ground : faces).push(...primFaces(p, { ghost: p.ghost, hi: p.hi, ai: p.ai }, see(p))));
-  sc.dolls.forEach(d => faces.push(...dollFaces(d, o.t)));
-  const draw = (list: Face[], sort: boolean) => {
-    const vis = list.map(fc => { const q = fc.pts.map(toCam); if (q.every(v => v[2] < .05)) return null; const fcen = mul(fc.pts.reduce((s, v) => add(s, v), [0, 0, 0] as V3), 1 / fc.pts.length); if (!fc.m.ghost && dot(fc.n, sub(view.eye, fcen)) <= 0) return null; return { fc, q, z: q.reduce((s, v) => s + v[2], 0) / q.length }; }).filter(Boolean) as { fc: Face; q: V3[]; z: number }[];
-    if (sort) vis.sort((a, b) => b.z - a.z);
-    for (const { fc, q } of vis) {
-      if (fc.m.ghost) { const c = clip(q); if (c.length < 3) continue; ctx.beginPath(); c.forEach((v, i) => { const p = proj(v); if (i) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]); }); ctx.closePath(); ctx.fillStyle = 'rgba(255,122,26,.14)'; ctx.fill(); ctx.setLineDash([5, 4]); ctx.strokeStyle = 'rgba(255,140,60,.9)'; ctx.lineWidth = 1.2; ctx.stroke(); ctx.setLineDash([]); continue; }
-      const mark = fc.m.hi || fc.m.ai;
-      paint(q, fc.col, fc.n, fc.alpha ?? 1, mark ? '#ff7a1a' : fc.doll ? 'rgba(20,18,16,.45)' : fc.sub ? '' : 'rgba(30,26,22,.35)', mark ? 2 : 1);
+}
+
+/** 家具子部件：真实 PBR 木料、铁件、纸面。 */
+const partMesh = (q: Part, track: Trash) => {
+  const geo = track.geo(q.k === 'cyl' ? new THREE.CylinderGeometry(q.w / 2, q.w / 2, q.h, 14) : new THREE.BoxGeometry(q.w, q.h, q.d));
+  const m = new THREE.Mesh(geo, track.mat(new THREE.MeshStandardMaterial({ color: col3(q.col), roughness: .75, metalness: .05 })));
+  m.position.set(q.x, q.y + q.h / 2, q.z); m.castShadow = true; m.receiveShadow = true;
+  return m;
+};
+/** 一件白模：认得出的家具按 furniture.ts 拆成木板、腿、面；其余画 box / cylinder / prism（局部坐标，位置与朝向挂在外层 group 上）。 */
+function primGroup(p: WhiteboxPrim, track: Trash): THREE.Group {
+  const g = new THREE.Group();
+  const fur = p.from === 'shell' ? null : furnitureOf(p.label);
+  if (fur) {
+    const w = p.kind === 'box' ? p.s[0] : p.s[0] * 2, d = p.kind === 'box' ? p.s[2] : p.s[0] * 2;
+    for (const q of fur.make(w, p.s[1], d)) g.add(partMesh(q, track));
+    return g;
+  }
+  const geo = p.kind === 'box'
+    ? new THREE.BoxGeometry(p.s[0], p.s[1], p.s[2])
+    : new THREE.CylinderGeometry(p.s[0], p.s[0], p.s[1], p.kind === 'cylinder' ? 24 : Math.max(3, p.sides ?? 6));
+  track.geo(geo);
+  const m = new THREE.Mesh(geo, track.mat(new THREE.MeshStandardMaterial({ color: col3(matOf(p.label, p)), roughness: roughOf(p), transparent: false })));
+  m.position.y = p.s[1] / 2; m.castShadow = !isGround(p); m.receiveShadow = true;
+  g.add(m);
+  return g;
+}
+/** 橙色描边高亮（hi / ai / selPrim）：给每个子网格挂一层略外扩的线框壳（挂在本地，跟着原变换走）。 */
+function outline(src: THREE.Object3D, track: Trash) {
+  const mat = track.mat(new THREE.MeshBasicMaterial({ color: ACCENT, wireframe: true, transparent: true, opacity: .8, depthWrite: false }));
+  const list: THREE.Mesh[] = [];
+  src.traverse(o => { const m = o as THREE.Mesh; if (m.isMesh) list.push(m); });
+  for (const m of list) { const e = new THREE.Mesh(m.geometry, mat); e.scale.setScalar(1.015); m.add(e); }
+}
+/** 提议虚影：橙色半透明面 + 线框。 */
+function ghostify(src: THREE.Object3D, track: Trash) {
+  const face = track.mat(new THREE.MeshStandardMaterial({ color: ACCENT, transparent: true, opacity: .2, roughness: .6, depthWrite: false }));
+  const wire = track.mat(new THREE.MeshBasicMaterial({ color: ACCENT, wireframe: true, transparent: true, opacity: .55 }));
+  const add2: THREE.Mesh[] = [];
+  src.traverse(o => { const m = o as THREE.Mesh; if (!m.isMesh) return; m.material = face; m.castShadow = false; m.receiveShadow = false; add2.push(m); });
+  for (const m of add2) m.add(new THREE.Mesh(m.geometry, wire));
+}
+export type StageOpts = {
+  /** 编辑辅助物：网格、剖墙、虚影、描边。录制时全关。 */ edit: boolean;
+  /** 高亮的部件 id（selPrim）。 */ selPrim?: string | null;
+  /** 真骨骼人偶、公共库模型就绪后回调一次，让视口重画。 */ onReady?: () => void;
+};
+/** white 是当前实际在画的那一份：白模，或换入后的公共库模型（剖开、投影都按它调）。 */
+type PrimNode = { p: WhiteboxPrim & Mark; group: THREE.Group; white: THREE.Group; /** 换成公共库模型了：材质是共享模板的，剖开不碰它。 */ model?: boolean };
+export type Stage = {
+  scene: THREE.Scene; prims: PrimNode[]; dolls: { d: Doll; root: THREE.Group; sample: (t: number, live?: Doll) => void }[];
+  /** 拾取用：mesh → prim.id。 */ pickable: THREE.Object3D[]; pickOf: Map<THREE.Object3D, string>;
+  /** 按 t 取样；live 传当前这帧的位置（拖人偶、拖家具只走这条路，不重装场景）。 */
+  sample: (t: number, live?: Scene3) => void;
+  cutaway: (eye: V3) => void; ready: Promise<void>; dispose: () => void;
+};
+
+/** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。 */
+function studio(scene: THREE.Scene, track: Trash) {
+  const c = document.createElement('canvas'); c.width = 4; c.height = 256;
+  const g = c.getContext('2d')!, grad = g.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#3a3d42'); grad.addColorStop(.55, '#2a2b2e'); grad.addColorStop(1, '#1e1d1c');
+  g.fillStyle = grad; g.fillRect(0, 0, 4, 256);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  scene.background = tex; track.also(() => tex.dispose());
+  scene.add(new THREE.HemisphereLight(0xdfe4ea, 0x2a2724, 1.1));
+  const key = new THREE.DirectionalLight(0xfff3e2, 2.1);
+  key.position.set(-4.5, 8.5, 4); key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024); key.shadow.camera.near = .5; key.shadow.camera.far = 40;
+  key.shadow.camera.left = -12; key.shadow.camera.right = 12; key.shadow.camera.top = 12; key.shadow.camera.bottom = -12;
+  key.shadow.bias = -.0012; key.shadow.normalBias = .02;
+  scene.add(key); track.also(() => key.shadow.map?.dispose());
+  const fill = new THREE.DirectionalLight(0xc8d4e4, .55); fill.position.set(5, 3.5, -5); scene.add(fill);
+}
+
+/**
+ * 装配舞台：同步先出白模、分节人偶（首屏不黑），异步换入 Mesh2Motion 真骨骼人偶与公共库模型。
+ * ready 等到本次所有异步替换都落地（或各自回退），录制用它判是否可以开录。
+ */
+export function buildStage(sc: Scene3, o: StageOpts): Stage {
+  const track = new Trash(), scene = new THREE.Scene();
+  let alive = true;
+  studio(scene, track);
+  // 接影地面
+  const floorGeo = track.geo(new THREE.PlaneGeometry(80, 80));
+  const floor = new THREE.Mesh(floorGeo, track.mat(new THREE.ShadowMaterial({ opacity: .32 })));
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+  if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(grid); track.also(() => grid.dispose()); }
+  // 房间木地板 + 轮廓线
+  if (sc.room) {
+    const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
+    const fg = track.geo(new THREE.ShapeGeometry(shape));
+    const f = new THREE.Mesh(fg, track.mat(new THREE.MeshStandardMaterial({ color: col3([150, 118, 84]), roughness: .85, side: THREE.DoubleSide })));
+    f.rotation.x = -Math.PI / 2; f.position.y = .004; f.receiveShadow = true; scene.add(f);
+    if (o.edit) {
+      const ring = (y: number, opacity: number) => {
+        const pts = sc.room!.outline.map(([x, z]) => new THREE.Vector3(x, y, z)); pts.push(pts[0].clone());
+        const g = track.geo(new THREE.BufferGeometry().setFromPoints(pts));
+        scene.add(new THREE.Line(g, track.mat(new THREE.LineBasicMaterial({ color: 0x78aadc, transparent: true, opacity }))));
+      };
+      ring(.006, .8); ring(sc.room.height, .3);
+    }
+  }
+  // 白模部件
+  const prims: PrimNode[] = [], pickable: THREE.Object3D[] = [], pickOf = new Map<THREE.Object3D, string>();
+  const pending: Promise<unknown>[] = [];
+  for (const p of sc.prims) {
+    const group = new THREE.Group(), white = primGroup(p, track);
+    group.position.set(p.c[0], p.c[1], p.c[2]); group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
+    group.add(white); scene.add(group);
+    const node: PrimNode = { p, group, white };
+    if (p.ghost) { ghostify(white, track); }
+    else {
+      const draggable = p.from !== 'shell' && p.s[1] > .06;
+      if (draggable) white.traverse(x => { if ((x as THREE.Mesh).isMesh) { pickable.push(x); pickOf.set(x, p.id); } });
+      if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(white, track);
+      // 公共库模型：加载中或失败都留着白模
+      const url = p.vaultModelId ? sc.vaultModels?.[p.vaultModelId] : null;
+      if (url) pending.push(acquireGltf(url).then(g => {
+        if (!alive) { releaseGltf(url); return; }
+        track.gltf(url);
+        // group 已经带着 prim.c 与 rotY（底面中心就是旋转枢轴，架上道具的 c.y 原样保留），这里只要局部对齐
+        const fitted = fitModel(g.scene, primBox(p.kind, p.s), [0, 0, 0], 0);
+        if (!fitted) return; // 零尺寸或没有可见 mesh：回退白模
+        group.remove(white);
+        group.add(fitted);
+        node.white = fitted; node.model = true;
+        if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(fitted, track);
+        if (draggable) { for (const [k, v] of [...pickOf]) if (v === p.id) { pickOf.delete(k); const i = pickable.indexOf(k); if (i >= 0) pickable.splice(i, 1); }
+          fitted.traverse(x => { if ((x as THREE.Mesh).isMesh) { pickable.push(x); pickOf.set(x, p.id); } }); }
+      }, () => { /* 失败：白模照旧 */ }));
+    }
+    prims.push(node);
+  }
+  // 人偶：先分节占位，真骨骼就绪后在当前 t 整体换入
+  const dolls: Stage['dolls'] = [];
+  for (const d of sc.dolls) {
+    const holder = new THREE.Group(); scene.add(holder);
+    const block = blockDoll(d, track);
+    if (d.ghost) ghostify(block.root, track);
+    else if (o.edit && (d.hi || d.ai)) outline(block.root, track);
+    holder.add(block.root);
+    const entry: Stage['dolls'][number] = { d, root: holder, sample: block.sample };
+    dolls.push(entry);
+    if (sc.catalog && !d.ghost) {
+      const dur = sc.durationSec ?? 3;
+      pending.push(buildRigDoll({ catalog: sc.catalog, motion: d.motion ?? null, heightM: d.heightM || 1.7, color: d.color ?? null, durationSec: dur })
+        .then((rig: RigDoll) => {
+          if (!alive) { rig.dispose(); return; }  // 迟到的实例直接丢弃并释放引用
+          track.also(() => rig.dispose());
+          holder.remove(block.root);
+          holder.add(rig.root);
+          entry.sample = (t: number, live?: Doll) => {
+            const { at, yaw, walking } = dollPose(live ?? entry.d, t);
+            rig.root.position.set(at[0], 0, at[2]); rig.root.rotation.y = -(yaw * Math.PI) / 180;
+            rig.sample({ t, walk: walking ? 1 : 0, sitting: (live ?? entry.d).pose === 'sit' && !(live ?? entry.d).to });
+          };
+        }, () => { /* 目录或动作不可用：保留同色分节人偶、走位和朝向 */ }));
+    }
+  }
+  /** 取样：live 是这一帧最新的变换（拖动中逐帧更新，不重装场景）。 */
+  const sample = (t: number, live?: Scene3) => {
+    for (const e of dolls) e.sample(t, live?.dolls.find(x => x.id === e.d.id));
+    if (!live) return;
+    for (const n of prims) {
+      const p = live.prims.find(x => x.id === n.p.id); if (!p) continue;
+      n.group.position.set(p.c[0], p.c[1], p.c[2]); n.group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
     }
   };
-  draw(ground, true); draw(faces, true);
-  if (o.labels) {
-    ctx.font = '500 11px "IBM Plex Mono", "Noto Sans SC", monospace';
-    sc.dolls.forEach(d => { const at = dollAt(d, o.t), p = P2([at[0], (d.heightM || 1.7) + .15, at[2]]);
-      // 地上一道短线：朝向
-      const a = (dollPose(d, o.t).yaw * Math.PI) / 180; seg([at[0], .01, at[2]], [at[0] + Math.sin(a) * .5, .01, at[2] - Math.cos(a) * .5], 'rgba(255,214,150,.9)', 2);
-      if (d.to) { ctx.setLineDash([3, 3]); seg([d.at[0], .02, d.at[2]], [d.to[0], .02, d.to[2]], 'rgba(255,122,26,.8)'); ctx.setLineDash([]); }
-      if (!p) return; ctx.fillStyle = d.id === o.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea'; ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), p[0] + 6, p[1]); });
-    sc.prims.filter(p => p.label).forEach(p => { const q = P2([p.c[0], p.c[1] + p.s[1], p.c[2]]); if (!q) return; ctx.fillStyle = p.ghost ? 'rgba(255,160,90,.85)' : p.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)'; ctx.fillText(p.label!, q[0] + 4, q[1] - 3); });
-  }
-  if (o.editCam) {
-    const e = o.editCam, ff = norm(sub(e.target, e.eye)); let rr = cross(ff, [0, 1, 0]); rr = norm(Math.hypot(...rr) < 1e-6 ? [1, 0, 0] : rr); const uu = cross(rr, ff);
-    const t = Math.tan((e.fov * Math.PI / 180) / 2) * 1.2, dd = 1.2;
-    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => add(add(e.eye, mul(ff, dd)), add(mul(rr, a * t * 16 / 9), mul(uu, b * t))));
-    corners.forEach(cn => seg(e.eye, cn, 'rgba(255,122,26,.8)')); corners.forEach((cn, i) => seg(cn, corners[(i + 1) % 4], 'rgba(255,122,26,.8)'));
-    seg(e.eye, e.target, 'rgba(255,122,26,.3)');
-    ctx.font = '500 11px "IBM Plex Mono", "Noto Sans SC", monospace';
-    const dot2 = (p: V3, label: string, filled: boolean) => { const q = P2(p); if (!q) return; ctx.fillStyle = '#ff7a1a'; ctx.strokeStyle = '#ff7a1a'; ctx.beginPath(); ctx.arc(q[0], q[1], 6, 0, Math.PI * 2); filled ? ctx.fill() : ctx.stroke(); ctx.fillText(label, q[0] + 9, q[1] + 4); };
-    dot2(e.eye, '机位', true); dot2(e.target, '看向', false);
-    if (e.end) { ctx.setLineDash([4, 4]); seg(e.eye, e.end.eye, '#ff7a1a'); seg(e.end.eye, e.end.target, 'rgba(255,122,26,.3)'); ctx.setLineDash([]); dot2(e.end.eye, '终点', false); }
-  }
-  if (o.frame) {
-    const fw = Math.min(w - 24, (h - 24) * 16 / 9), fh = fw * 9 / 16, x0 = (w - fw) / 2, y0 = (h - fh) / 2;
-    ctx.fillStyle = 'rgba(13,11,14,.72)'; ctx.fillRect(0, 0, w, y0); ctx.fillRect(0, y0 + fh, w, h - y0 - fh); ctx.fillRect(0, y0, x0, fh); ctx.fillRect(x0 + fw, y0, w - x0 - fw, fh);
-    ctx.strokeStyle = 'rgba(236,235,231,.55)'; ctx.lineWidth = 1; ctx.strokeRect(x0 + .5, y0 + .5, fw, fh);
-  }
+  sample(0);
+  // 剖开：编辑视角下，墙心在房间中心靠镜头这一侧的墙、以及顶棚半透明；机位和录制始终实体
+  const ctr: V3 = sc.room ? [sc.room.outline.reduce((s, p) => s + p[0], 0) / sc.room.outline.length, 0, sc.room.outline.reduce((s, p) => s + p[1], 0) / sc.room.outline.length] : [0, 0, 0];
+  const cutaway = (eye: V3) => {
+    if (!o.edit) return;
+    const dx = eye[0] - ctr[0], dz = eye[2] - ctr[2], l = Math.hypot(dx, dz) || 1;
+    for (const n of prims) {
+      if (n.p.ghost || n.model) continue; // 公共库模型的材质是共享模板的，不能就地改（会串到 04 预览）
+      const want = isRoof(n.p) ? .12 : isWall(n.p) && ((n.p.c[0] - ctr[0]) * dx + (n.p.c[2] - ctr[2]) * dz) / l > .5 ? .18 : 1;
+      n.white.traverse(x => {
+        const m = x as THREE.Mesh; if (!m.isMesh) return;
+        const mat = m.material as THREE.MeshStandardMaterial; if (!mat || Array.isArray(m.material)) return;
+        mat.transparent = want < 1; mat.opacity = want; mat.depthWrite = want >= 1; m.castShadow = want >= 1 && !isGround(n.p);
+      });
+    }
+  };
+  const ready = Promise.allSettled(pending).then(() => { if (alive) o.onReady?.(); });
+  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
 }
-
-/** 录预演：离屏 1280×720 按镜头机位从起点运到终点，录成和镜头一样长的片段。 */
+/**
+ * 录预演：独立的离屏 1280×720 WebGLRenderer，按 N = max(1, round(durationSec × 24)) 逐帧推进 t = i / max(1, N−1)。
+ * 成片只含地面、实体、人偶和道具：标签、手柄、网格、轨迹、视锥、遮幅、虚影、剖开透明一律关掉。
+ * 资源最多等 10 秒，超时就按分节人偶 / 白模回退继续录，绝不卡死；finally 里把 mixer、GLTF 引用、几何材质、
+ * renderer 和 canvas 全部释放（forceContextLoss），连录十次也不会耗尽 WebGL 上下文，不影响在线视口与 04 预览。
+ */
 export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTick?: (t: number) => void): Promise<{ video: Blob; poster: Blob | null }> {
-  const W = 1280, H = 720, c = document.createElement('canvas'); c.width = W; c.height = H;
-  const ctx = c.getContext('2d')!;
-  const frame = (t: number) => drawScene(ctx, W, H, camAt(cam, t), sc, { labels: false, t });
-  frame(0);
-  const poster = await new Promise<Blob | null>(res => c.toBlob(res, 'image/png'));
-  const stream = c.captureStream(24);
-  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'].find(m => MediaRecorder.isTypeSupported(m)) ?? '';
-  const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2_500_000 } : undefined);
-  const chunks: Blob[] = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-  const done = new Promise<void>(res => { rec.onstop = () => res(); });
-  rec.start(250);
-  const t0 = performance.now(), ms = durationSec * 1000;
-  await new Promise<void>(res => { const tick = () => { const t = Math.min(1, (performance.now() - t0) / ms); frame(t); onTick?.(t); if (t < 1) requestAnimationFrame(tick); else res(); }; requestAnimationFrame(tick); });
-  rec.stop(); await done; stream.getTracks().forEach(tr => tr.stop());
-  return { video: new Blob(chunks, { type: (mime || 'video/webm').split(';')[0] }), poster };
+  const W = 1280, H = 720, FPS = 24;
+  const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true, alpha: false });
+  renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1;
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // 冻结输入：虚影、高亮、选中都不进成片
+  const frozen: Scene3 = { ...sc, prims: sc.prims.filter(p => !p.ghost).map(p => ({ ...p, ghost: false, hi: false, ai: false })), dolls: sc.dolls.filter(d => !d.ghost).map(d => ({ ...d, ghost: false, hi: false, ai: false })) };
+  const stage = buildStage(frozen, { edit: false });
+  const keys = cleanCamKeys(sc.vaultCamKeys);
+  const camera = new THREE.PerspectiveCamera(cam.fov, 16 / 9, .05, 400);
+  let rec: MediaRecorder | null = null, stream: MediaStream | null = null;
+  try {
+    // 等必要资源就绪（真骨骼人偶、公共库模型），超时按回退继续
+    await Promise.race([stage.ready, new Promise(r => window.setTimeout(r, 10_000))]);
+    const frame = (t: number) => {
+      const v = camAt(cam, t, keys);
+      camera.fov = v.fov; camera.position.set(...v.eye); camera.lookAt(v.target[0], v.target[1], v.target[2]); camera.updateProjectionMatrix();
+      stage.sample(t);
+      renderer.render(stage.scene, camera);
+    };
+    frame(0);
+    const poster = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/png'));
+    stream = canvas.captureStream(FPS);
+    const vtrack = stream.getVideoTracks()[0] as MediaStreamTrack & { requestFrame?: () => void };
+    const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) ?? '';
+    rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 6_000_000 } : undefined);
+    const chunks: Blob[] = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    const done = new Promise<void>(res => { rec!.onstop = () => res(); });
+    rec.start(200);
+    const N = Math.max(1, Math.round(durationSec * FPS)), span = 1000 / FPS;
+    for (let i = 0; i < N; i++) {
+      const t = i / Math.max(1, N - 1);
+      frame(t);
+      if (typeof vtrack?.requestFrame === 'function') vtrack.requestFrame(); // 支持手动送帧就按 24fps 精确送
+      onTick?.(t);
+      await new Promise<void>(r => window.setTimeout(r, span));
+    }
+    rec.stop(); await done;
+    const video = new Blob(chunks, { type: (mime || 'video/webm').split(';')[0] });
+    if (!video.size) throw new Error('录出来是空的，请重录预演。');
+    return { video, poster };
+  } finally {
+    try { if (rec && rec.state !== 'inactive') rec.stop(); } catch { /* 已经停了 */ }
+    stream?.getTracks().forEach(tr => tr.stop());
+    stage.dispose();
+    renderer.dispose(); renderer.forceContextLoss(); canvas.remove();
+  }
 }
 
+// ── 在线视口 ──
 export type ViewportHandle = { fit: () => void };
 export const Viewport3 = forwardRef<ViewportHandle, {
   scene: Scene3; cam: Cam | null; mode: 'editor' | 'camera'; t: number; selDoll: string | null; editable: boolean;
   onSelDoll: (id: string | null) => void; onMoveDoll: (id: string, p: V3, which?: 'at' | 'to') => void; onMoveCam: (which: 'eye' | 'target' | 'end', p: V3) => void;
   /** 拖家具（房间壳、虚影不能拖）。 */ onMovePrim?: (id: string, c: V3) => void;
+  /** 点选中的白模道具：右栏按它显示「公共库 3D 模型」绑定控件。 */ selPrim?: string | null;
+  onSelPrim?: (id: string | null) => void;
   /** 松手时：拖过人偶或机位就提交一次。 */ onCommit: () => void;
 }>(function Viewport3(props, ref) {
-  const canvas = useRef<HTMLCanvasElement>(null);
+  const host = useRef<HTMLDivElement>(null), overlay = useRef<HTMLCanvasElement>(null);
   const orbit = useRef({ yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] as V3 });
-  const last = useRef<{ view: View; F: number; cx: number; cy: number } | null>(null);
+  const last = useRef<{ view: View; w: number; h: number } | null>(null);
   const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'cam' | 'prim'; to?: boolean; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
   const P = useRef(props); P.current = props;
+  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null } | null>(null);
+  const helperTrash = useRef<Trash | null>(null);
   const raf = useRef(0);
-  const viewOf = (): View => { const p = P.current, o = orbit.current; return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t) : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: 45 }; };
-  const draw = () => {
-    const c = canvas.current; if (!c) return; const p = P.current, dpr = Math.min(1.5, window.devicePixelRatio || 1), w = c.clientWidth, h = c.clientHeight;
-    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
-    const ctx = c.getContext('2d')!; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const view = viewOf(); last.current = { view, F: (h / 2) / Math.tan((view.fov * Math.PI / 180) / 2), cx: w / 2, cy: h / 2 };
-    drawScene(ctx, w, h, view, p.scene, { labels: true, t: p.t, editCam: p.mode === 'editor' ? p.cam : null, selDoll: p.selDoll, frame: p.mode === 'camera', cutaway: p.mode === 'editor' });
+  const viewOf = (): View => {
+    const p = P.current, o = orbit.current;
+    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys)
+      : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: 45 };
   };
   const request = () => { cancelAnimationFrame(raf.current); raf.current = requestAnimationFrame(draw); };
+  // WebGL：抗锯齿、ACESFilmic、sRGB、PCFSoftShadow
+  useEffect(() => {
+    const el = host.current!;
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.className = 'lv-gl';
+    el.insertBefore(renderer.domElement, el.firstChild);
+    const camera = new THREE.PerspectiveCamera(45, 1, .05, 400);
+    gl.current = { renderer, camera, helpers: new THREE.Group(), stage: null };
+    const ro = new ResizeObserver(request); ro.observe(el);
+    request();
+    return () => {
+      cancelAnimationFrame(raf.current); ro.disconnect();
+      gl.current?.stage?.dispose(); helperTrash.current?.dispose(); helperTrash.current = null;
+      renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); gl.current = null;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // 场景变了（白模、人物、绑定、模式）就重新装配；同一份数据只装一次，拖时间条只刷新 t
+  // 只认影响几何装配的东西：位置、朝向、走位都走 sample 的 live 分支，拖动时不重装（不然会反复重载 GLB）
+  const sceneKey = JSON.stringify([
+    props.mode, props.scene.room, props.scene.durationSec, props.selPrim, !!props.scene.catalog,
+    props.scene.prims.map(p => [p.id, p.kind, p.s, p.sides, p.label, p.material, p.color, p.from, p.vaultModelId ?? null, !!p.ghost, !!p.hi, !!p.ai]),
+    props.scene.dolls.map(d => [d.id, d.name, d.heightM, d.build, d.color, motionKey(d.motion), !!d.ghost, !!d.hi, !!d.ai]),
+    props.scene.vaultModels ?? null,
+  ]);
+  useEffect(() => {
+    const g = gl.current; if (!g) return;
+    g.stage?.dispose();
+    g.stage = buildStage(P.current.scene, { edit: P.current.mode === 'editor', selPrim: P.current.selPrim, onReady: request });
+    g.stage.scene.add(g.helpers);
+    request();
+    return () => { /* 下一次装配前统一 dispose */ };
+  }, [sceneKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** 编辑辅助物：机位视锥、运镜轨迹、随 t 更新的 CameraHelper。每帧重建（都是几十条线，便宜）。 */
+  const editHelpers = () => {
+    const g = gl.current!, p = P.current;
+    helperTrash.current?.dispose(); g.helpers.clear();
+    if (p.mode !== 'editor' || !p.cam) return;
+    const track = new Trash(); helperTrash.current = track;
+    const line = (pts: V3[], color: number, opacity = 1, dashed = false) => {
+      const geo = track.geo(new THREE.BufferGeometry().setFromPoints(pts.map(q => new THREE.Vector3(...q))));
+      const mat = track.mat(dashed ? new THREE.LineDashedMaterial({ color, transparent: true, opacity, dashSize: .18, gapSize: .12 })
+        : new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+      const l = new THREE.Line(geo, mat); if (dashed) l.computeLineDistances();
+      g.helpers.add(l);
+    };
+    const keys = cleanCamKeys(p.scene.vaultCamKeys);
+    if (keys) {
+      // 锚定后的橙色轨迹：整条平移到当前机位
+      const off = sub(p.cam.eye, keys[0].position);
+      line(keys.map(k => add(k.position, off)), ACCENT, .9);
+      const shot = new THREE.PerspectiveCamera(p.cam.fov, 16 / 9, .3, 1.6);
+      const v = camAt(p.cam, p.t, keys);
+      shot.position.set(...v.eye); shot.lookAt(v.target[0], v.target[1], v.target[2]); shot.updateMatrixWorld();
+      const helper = new THREE.CameraHelper(shot); helper.update();
+      (helper.material as THREE.Material & { color?: THREE.Color }).color?.setHex(ACCENT);
+      g.helpers.add(shot, helper); track.also(() => helper.dispose());
+    } else {
+      const v = camAt(p.cam, p.t, null);
+      const shot = new THREE.PerspectiveCamera(p.cam.fov, 16 / 9, .3, 1.6);
+      shot.position.set(...v.eye); shot.lookAt(v.target[0], v.target[1], v.target[2]); shot.updateMatrixWorld();
+      const helper = new THREE.CameraHelper(shot); helper.update();
+      (helper.material as THREE.Material & { color?: THREE.Color }).color?.setHex(ACCENT);
+      g.helpers.add(shot, helper); track.also(() => helper.dispose());
+      line([p.cam.eye, p.cam.target], ACCENT, .3);
+      if (p.cam.end) { line([p.cam.eye, p.cam.end.eye], ACCENT, .8, true); line([p.cam.end.eye, p.cam.end.target], ACCENT, .25, true); }
+    }
+  };
+
+  /** 2D 叠层：人偶 / 家具标签、朝向短线、走位虚线、机位文字手柄、机位视角的 16:9 遮幅。 */
+  const drawOverlay = (w: number, h: number) => {
+    const c = overlay.current!, dpr = Math.min(1.5, window.devicePixelRatio || 1), p = P.current;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    const ctx = c.getContext('2d')!; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    const cam = gl.current!.camera, v3 = new THREE.Vector3();
+    const P2 = (q: V3): [number, number] | null => {
+      v3.set(q[0], q[1], q[2]);
+      const z = v3.clone().sub(cam.position).dot(cam.getWorldDirection(new THREE.Vector3()));
+      if (z < .05) return null;
+      v3.project(cam);
+      return [(v3.x * .5 + .5) * w, (-v3.y * .5 + .5) * h];
+    };
+    const seg = (a: V3, b: V3, style: string, width = 1, dash: number[] = []) => {
+      const A = P2(a), B = P2(b); if (!A || !B) return;
+      ctx.setLineDash(dash); ctx.strokeStyle = style; ctx.lineWidth = width;
+      ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); ctx.setLineDash([]);
+    };
+    if (p.mode === 'editor') {
+      ctx.font = '500 11px "IBM Plex Mono", "Noto Sans SC", monospace';
+      for (const d of p.scene.dolls) {
+        const { at, yaw } = dollPose(d, p.t), a = (yaw * Math.PI) / 180;
+        seg([at[0], .012, at[2]], [at[0] + Math.sin(a) * .5, .012, at[2] - Math.cos(a) * .5], 'rgba(255,214,150,.9)', 2);
+        if (d.to) seg([d.at[0], .02, d.at[2]], [d.to[0], .02, d.to[2]], 'rgba(255,122,26,.85)', 1.5, [4, 4]);
+        const q = P2([at[0], (d.heightM || 1.7) + .15, at[2]]); if (!q) continue;
+        ctx.fillStyle = d.id === p.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea';
+        ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), q[0] + 6, q[1]);
+      }
+      for (const q of p.scene.prims) {
+        if (!q.label) continue;
+        const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
+        ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
+        ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+      }
+      if (p.cam) {
+        const e = p.cam;
+        const dot = (q: V3, label: string, filled: boolean) => {
+          const s = P2(q); if (!s) return;
+          ctx.fillStyle = '#ff7a1a'; ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.arc(s[0], s[1], 6, 0, Math.PI * 2); filled ? ctx.fill() : ctx.stroke();
+          ctx.fillStyle = '#ff7a1a'; ctx.fillText(label, s[0] + 9, s[1] + 4);
+        };
+        dot(e.eye, '机位', true); dot(e.target, '看向', false);
+        if (e.end) dot(e.end.eye, p.scene.vaultCamKeys?.length ? '终点（备用）' : '终点', false);
+      }
+    }
+    if (p.mode === 'camera') {
+      const fw = Math.min(w - 24, (h - 24) * 16 / 9), fh = fw * 9 / 16, x0 = (w - fw) / 2, y0 = (h - fh) / 2;
+      ctx.fillStyle = 'rgba(13,11,14,.72)';
+      ctx.fillRect(0, 0, w, y0); ctx.fillRect(0, y0 + fh, w, h - y0 - fh); ctx.fillRect(0, y0, x0, fh); ctx.fillRect(x0 + fw, y0, w - x0 - fw, fh);
+      ctx.strokeStyle = 'rgba(236,235,231,.55)'; ctx.lineWidth = 1; ctx.strokeRect(x0 + .5, y0 + .5, fw, fh);
+    }
+  };
+
+  function draw() {
+    const g = gl.current, el = host.current; if (!g || !el || !g.stage) return;
+    const w = el.clientWidth, h = el.clientHeight; if (w < 10 || h < 10) return;
+    const p = P.current, view = viewOf();
+    last.current = { view, w, h };
+    g.renderer.setSize(w, h, false);
+    g.camera.fov = view.fov; g.camera.aspect = w / h;
+    g.camera.position.set(...view.eye); g.camera.lookAt(view.target[0], view.target[1], view.target[2]); g.camera.updateProjectionMatrix();
+    g.stage.sample(p.t, p.scene);
+    g.stage.cutaway(view.eye);
+    editHelpers();
+    g.renderer.render(g.stage.scene, g.camera);
+    drawOverlay(w, h);
+  }
   useEffect(request);
-  useEffect(() => { const c = canvas.current!; const ro = new ResizeObserver(request); ro.observe(c); return () => { ro.disconnect(); cancelAnimationFrame(raf.current); }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // 看全部：按房间、部件、人偶的范围摆编辑视角
   useImperativeHandle(ref, () => ({ fit: () => {
     const sc = P.current.scene, pts: V3[] = [...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[]), ...sc.dolls.map(d => d.at)];
@@ -262,30 +554,71 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     orbit.current = { yaw: .55, pitch: .62, dist: size * 1.25, target: [(lo[0] + hi[0]) / 2, Math.min(1.2, (lo[1] + hi[1]) / 2), (lo[2] + hi[2]) / 2] }; request();
   } }));
 
-  const basis = () => { const L = last.current!; const f = norm(sub(L.view.target, L.view.eye)); let r = cross(f, [0, 1, 0]); r = norm(Math.hypot(...r) < 1e-6 ? [1, 0, 0] : r); return { L, f, r, u: cross(r, f) }; };
-  const onPlane = (x: number, y: number, h: number): V3 | null => { const { L, f, r, u } = basis(); const d = norm(add(f, add(mul(r, (x - L.cx) / L.F), mul(u, -(y - L.cy) / L.F)))); if (Math.abs(d[1]) < 1e-4) return null; const t = (h - L.view.eye[1]) / d[1]; return t > 0 ? add(L.view.eye, mul(d, t)) : null; };
-  const screen = (p: V3) => { const { L, f, r, u } = basis(); const d = sub(p, L.view.eye), z = dot(d, f); return z > .05 ? [L.cx + dot(d, r) / z * L.F, L.cy - dot(d, u) / z * L.F] : null; };
+  // ── 拾取与拖动 ──
+  const ndc = (x: number, y: number) => { const L = last.current!; return new THREE.Vector2((x / L.w) * 2 - 1, -(y / L.h) * 2 + 1); };
+  const ray = new THREE.Raycaster();
+  /** 屏幕点打到高度 h 的水平面上。 */
+  const onPlane = (x: number, y: number, h: number): V3 | null => {
+    const g = gl.current!; ray.setFromCamera(ndc(x, y), g.camera);
+    const hit = ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -h), new THREE.Vector3());
+    return hit ? [hit.x, hit.y, hit.z] : null;
+  };
+  const screen = (q: V3): [number, number] | null => {
+    const g = gl.current!, L = last.current!, v = new THREE.Vector3(q[0], q[1], q[2]);
+    if (v.clone().sub(g.camera.position).dot(g.camera.getWorldDirection(new THREE.Vector3())) < .05) return null;
+    v.project(g.camera);
+    return [(v.x * .5 + .5) * L.w, (-v.y * .5 + .5) * L.h];
+  };
   const round = (p: V3): V3 => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100, Math.round(p[2] * 100) / 100];
-  const down = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top; try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有真指针 */ }
-    const p = P.current;
-    if (p.mode === 'editor' && p.editable && p.cam) for (const which of ['end', 'eye', 'target'] as const) { const q = which === 'eye' ? p.cam.eye : which === 'target' ? p.cam.target : p.cam.end?.eye; if (!q) continue; const s = screen(q); if (s && Math.hypot(s[0] - x, s[1] - y) < 12) { drag.current = { kind: 'cam', which, x, y, plane: q[1] }; return; } }
-    if (p.mode === 'editor') { let best: { id: string; d: number } | null = null; for (const d of p.scene.dolls) { if (d.ghost) continue; const s = screen([d.at[0], (d.heightM || 1.7) * .65, d.at[2]]); if (!s) continue; const dd = Math.hypot(s[0] - x, s[1] - y); if (dd < 28 && (!best || dd < best.d)) best = { id: d.id, d: dd }; } if (best) { p.onSelDoll(best.id); drag.current = { kind: 'doll', id: best.id, x, y, to: e.shiftKey }; return; } }
-    // 家具：按顶面中心找最近的一件（房间壳、虚影、贴地薄片不能拖）
-    if (p.mode === 'editor' && p.onMovePrim) { let best: { id: string; d: number; y: number } | null = null; for (const q of p.scene.prims) { if (q.ghost || q.from === 'shell' || q.s[1] <= .06) continue; const s = screen([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue; const dd = Math.hypot(s[0] - x, s[1] - y); if (dd < 24 && (!best || dd < best.d)) best = { id: q.id, d: dd, y: q.c[1] }; } if (best) { drag.current = { kind: 'prim', id: best.id, x, y, plane: best.y }; return; } }
+  const down = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有真指针 */ }
+    const p = P.current, g = gl.current; if (!g || !last.current) return;
+    if (p.mode !== 'editor') return;
+    // 命中次序：机位手柄 → 人物 → 家具
+    if (p.editable && p.cam) for (const which of ['end', 'eye', 'target'] as const) {
+      const q = which === 'eye' ? p.cam.eye : which === 'target' ? p.cam.target : p.cam.end?.eye; if (!q) continue;
+      const s = screen(q); if (s && Math.hypot(s[0] - x, s[1] - y) < 12) { drag.current = { kind: 'cam', which, x, y, plane: q[1] }; return; }
+    }
+    let best: { id: string; d: number } | null = null;
+    for (const d of p.scene.dolls) {
+      if (d.ghost) continue;
+      const s = screen([d.at[0], (d.heightM || 1.7) * .65, d.at[2]]); if (!s) continue;
+      const dd = Math.hypot(s[0] - x, s[1] - y); if (dd < 28 && (!best || dd < best.d)) best = { id: d.id, d: dd };
+    }
+    if (best) { p.onSelDoll(best.id); drag.current = { kind: 'doll', id: best.id, x, y, to: e.shiftKey }; return; }
+    // 家具：Raycaster 只打已登记的实体子网格（不打高亮线框壳），映射到所属 prim.id；点中就同时选中（右栏显示绑定控件）
+    if (g.stage) {
+      ray.setFromCamera(ndc(x, y), g.camera);
+      const hits = ray.intersectObjects(g.stage.pickable, false);
+      const id = hits.length ? g.stage.pickOf.get(hits[0].object) : undefined;
+      if (id) {
+        p.onSelPrim?.(id);
+        const prim = p.scene.prims.find(q => q.id === id);
+        if (p.onMovePrim && prim) { drag.current = { kind: 'prim', id, x, y, plane: prim.c[1] }; return; }
+      } else p.onSelPrim?.(null);
+    }
     drag.current = { kind: e.shiftKey || e.button === 2 ? 'pan' : 'orbit', x, y };
   };
-  const move = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const d = drag.current; if (!d) return; const rect = e.currentTarget.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top, o = orbit.current, p = P.current;
+  const move = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = drag.current; if (!d) return;
+    const rect = e.currentTarget.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top, o = orbit.current, p = P.current;
     if (p.mode !== 'editor') return;
     if (d.kind === 'orbit') { o.yaw -= (x - d.x) * .008; o.pitch = Math.max(.08, Math.min(1.5, o.pitch + (y - d.y) * .006)); request(); }
-    else if (d.kind === 'pan') { const { L, f } = basis(); const r = norm(cross(f, [0, 1, 0])); const k = o.dist / L.F; o.target = add(o.target, add(mul(r, -(x - d.x) * k), [0, (y - d.y) * k, 0])); request(); }
+    else if (d.kind === 'pan') {
+      const L = last.current!, f = new THREE.Vector3(...sub(L.view.target, L.view.eye)).normalize();
+      const r = new THREE.Vector3().crossVectors(f, new THREE.Vector3(0, 1, 0)).normalize();
+      const k = o.dist / (L.h / 2 / Math.tan((L.view.fov * Math.PI / 180) / 2));
+      o.target = add(o.target, add(mul([r.x, r.y, r.z], -(x - d.x) * k), [0, (y - d.y) * k, 0])); request();
+    }
     else if (d.kind === 'doll' && d.id && p.editable) { const q = onPlane(x, y, 0); if (q) { d.moved = true; p.onMoveDoll(d.id, round([q[0], 0, q[2]]), d.to ? 'to' : 'at'); } }
     else if (d.kind === 'prim' && d.id) { const q = onPlane(x, y, d.plane ?? 0); if (q) { d.moved = true; p.onMovePrim?.(d.id, round([q[0], d.plane ?? 0, q[2]])); } }
-    else if (d.kind === 'cam' && d.which) { const q = onPlane(x, y, d.plane ?? 1.5); if (q) { d.moved = true; p.onMoveCam(d.which, round(q)); } }
+    else if (d.kind === 'cam' && d.which) { const q = onPlane(x, y, d.plane ?? 1.5); if (q) { d.moved = true; p.onMoveCam(d.which, round([q[0], d.plane ?? 1.5, q[2]])); } }
     d.x = x; d.y = y;
   };
   const up = () => { const d = drag.current; drag.current = null; if (d?.moved && (d.kind === 'doll' || d.kind === 'cam' || d.kind === 'prim')) P.current.onCommit(); };
   const wheel = (e: React.WheelEvent) => { if (P.current.mode !== 'editor') return; const o = orbit.current; o.dist = Math.max(3, Math.min(40, o.dist * (1 + e.deltaY * .001))); request(); };
-  return <canvas ref={canvas} className="lv-canvas" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口" />;
+  return <div ref={host} className="lv-canvas" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口">
+    <canvas ref={overlay} className="lv-labels" aria-hidden="true" />
+  </div>;
 });

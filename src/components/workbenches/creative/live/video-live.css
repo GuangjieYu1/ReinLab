@@ -17,8 +17,11 @@
 .lv-scrub { width:140px; accent-color:var(--rh-accent); }
 .lv-grow { flex:1; }
 .lv-view { position:relative; min-height:0; background:#0d0b0e; }
-.lv-canvas { width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+/* 43：Three.js WebGL 画布 + 2D 悬浮标签层（标签层不吃指针，拖动仍落在容器上） */
+.lv-canvas { position:relative; width:100%; height:100%; display:block; cursor:grab; touch-action:none; overflow:hidden; }
 .lv-canvas[data-mode="camera"] { cursor:default; }
+.lv-canvas canvas.lv-gl { position:absolute; inset:0; width:100%; height:100%; display:block; }
+.lv-canvas canvas.lv-labels { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }
 .lv-view .cw-ai-step { position:absolute; left:10px; top:10px; }
 .lv-empty { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); color:#cfcac2; font:400 13px var(--rh-f-ui); background:rgba(0,0,0,.5); padding:10px 14px; }
 .lv-shots { list-style:none; margin:0; padding:8px; display:flex; gap:8px; overflow-x:auto; border-top:1px solid var(--rh-line); background:var(--rh-white); }
@@ -66,6 +69,16 @@
 .lv-take figcaption { font:400 11.5px var(--rh-f-ui); display:flex; gap:6px; flex-wrap:wrap; align-items:baseline; padding-top:3px; }
 .lv-take figcaption em { color:var(--rh-accent); font-style:normal; font-weight:600; }
 .lv-takebadge[data-fail] { background:var(--rh-danger, #c0392b); }
+/* 43：右栏「镜头」tab 的公共库绑定控件（墨黑线、米灰纸面、橙色选中） */
+.lv-binds { display:flex; flex-direction:column; gap:6px; border-top:1px solid var(--rh-line); padding-top:8px; }
+.lv-bind { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
+.lv-bind label { display:flex; flex-direction:column; gap:2px; flex:1; min-width:0; font:500 11.5px var(--rh-f-ui); color:var(--rh-ink-3); }
+.lv-bind select { font:400 12px var(--rh-f-ui); max-width:100%; border:1px solid var(--rh-line); background:var(--rh-white); padding:2px 4px; }
+.lv-bind select:focus { outline:none; border-color:var(--rh-accent); }
+.lv-bind select:disabled { color:var(--rh-ink-4); background:var(--rh-paper); }
+.lv-bind-prim { flex-direction:column; align-items:stretch; border:1px solid var(--rh-line); background:var(--rh-paper); padding:6px 8px; }
+.lv-bind-prim b { font:600 11.5px var(--rh-f-ui); color:var(--rh-ink); }
+.lv-bindwarn { flex:0 0 100%; font:400 11px/1.5 var(--rh-f-ui); color:#8a5a00; background:#fff5d6; padding:2px 6px; }
 .lv-refs input { flex:1; min-width:0; font:400 12.5px var(--rh-f-ui); border:1px solid var(--rh-line); padding:4px 6px; }
 /* 长任务进度：步骤 + 进度条 + 刚出来的一段（拆解的最新一镜） */
 .lv-view .lv-ai-step { flex-direction:column; align-items:flex-start; gap:4px; max-width:min(560px, calc(100% - 20px)); }

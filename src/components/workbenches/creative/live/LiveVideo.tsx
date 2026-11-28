@@ -11,17 +11,79 @@ import { innLobbyTemplate } from './furniture';
 import { CreativeAssistant } from './NovelPanels';
 import { fileUrl } from './PersonLook';
 import { recordShot, Viewport3, type Doll, type Mark, type Scene3, type ViewportHandle } from './Viewport3';
+import { catalogOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
+import type { Catalog, CameraKey, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { Face } from './LiveVault';
 import './video-live.css';
 
 const isGhost = (id: string) => id.startsWith('pv:');
+
+/** 一条已解析的公共库绑定：ok 的才进舞台，坏的保留 UUID 并在控件旁提示。 */
+type Bound =
+  | { ok: true; name: string; motion?: ResolvedMotion; keys?: CameraKey[]; url?: string }
+  | { ok: false; why: string };
+
+/**
+ * 公共库绑定：活跃列表按 type 取一次，详情按 UUID 按需取并缓存。
+ * 可用性在读详情时判断：404 / status === 'deleted' / content.type 不符 → 标记不可用，不改世界文档。
+ */
+function useVaultBindings(adapter: CreativeAdapter, ids: { motion: string[]; camera: string[]; model3d: string[] }) {
+  const [lists, setLists] = useState<Record<VaultType, VaultSummary[]>>({} as Record<VaultType, VaultSummary[]>);
+  const [bound, setBound] = useState<Record<string, Bound>>({});
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const seen = useRef(new Set<string>()), [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    let off = false;
+    for (const type of ['motion', 'camera', 'model3d'] as const)
+      void adapter.vault.vaultAssets({ type, status: 'active' }).then(r => { if (!off) setLists(x => ({ ...x, [type]: r.assets })); }, () => { /* 列表取不到就只剩解绑 */ });
+    void catalogOf(() => adapter.vault.mesh2motionCatalog()).then(c => { if (!off) setCatalog(c); }, () => { /* 目录断开：舞台走同色分节人偶 */ });
+    return () => { off = true; };
+  }, [adapter]);
+  const key = `${ids.motion.join(',')}|${ids.camera.join(',')}|${ids.model3d.join(',')}`;
+  useEffect(() => {
+    let off = false;
+    const want: { id: string; type: VaultType }[] = [
+      ...ids.motion.map(id => ({ id, type: 'motion' as const })),
+      ...ids.camera.map(id => ({ id, type: 'camera' as const })),
+      ...ids.model3d.map(id => ({ id, type: 'model3d' as const })),
+    ];
+    for (const { id, type } of want) {
+      if (seen.current.has(id)) continue; // 同一个错误每次加载只提示一次
+      seen.current.add(id);
+      void adapter.vault.vaultAsset(id).then(a => {
+        if (off) return;
+        setBound(x => ({ ...x, [id]: resolveAsset(a, type) }));
+      }, () => { if (!off) setBound(x => ({ ...x, [id]: { ok: false, why: '资产不可用' } })); });
+    }
+    return () => { off = true; };
+  }, [adapter, key, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** 重开镜头 / 从 04 返回：清掉记忆重新核对（恢复的资产可再次生效）。 */
+  const refresh = useCallback(() => { seen.current.clear(); setBound({}); setNonce(n => n + 1); }, []);
+  return { lists, bound, catalog, refresh };
+}
+function resolveAsset(a: VaultAsset, type: VaultType): Bound {
+  if (a.status === 'deleted') return { ok: false, why: '资产已回收' };
+  if (a.content.type !== type) return { ok: false, why: '资产类型不符' };
+  if (a.content.type === 'camera') return a.content.keys?.length ? { ok: true, name: a.name, keys: a.content.keys } : { ok: false, why: '运镜没有关键帧' };
+  if (a.content.type === 'model3d') { const url = modelUrlOf(a); return url ? { ok: true, name: a.name, url } : { ok: false, why: '入口文件缺失' }; }
+  if (a.content.type === 'motion') {
+    const m = a.content.motion;
+    if (m.engine === 'mesh2motion') return m.steps.length ? { ok: true, name: a.name, motion: { kind: 'sequence', seq: m } } : { ok: false, why: '动作没有分段' };
+    if (m.engine === 'kalidokit') return m.poses.length ? { ok: true, name: a.name, motion: { kind: 'poses', poses: m.poses } } : { ok: false, why: '动作没有姿态帧' };
+    return { ok: false, why: '这一批还不支持 posecode 动作' };
+  }
+  return { ok: false, why: '资产类型不符' };
+}
+const bindName = (b?: Bound) => b?.ok ? b.name : null;
+const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
 
 export default function LiveVideo({ adapter, snapshot, onFace, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void }) {
   const [snap, setSnap] = useState(snapshot); const snapRef = useRef(snap); snapRef.current = snap;
   const [works, setWorks] = useState<Work[]>([]), [workId, setWorkId] = useState(''), [work, setWork] = useState<Work | null>(null), [sceneId, setSceneId] = useState('');
   const [takes, setTakes] = useState<ShotTake[]>([]), [cut, setCut] = useState<SceneCut | null>(null);
   const [shots, setShots] = useState<Shot[]>([]), [wb, setWb] = useState<Whitebox | null>(null), [placeId, setPlaceId] = useState('');
-  const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null);
+  const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
+  const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
   const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>('shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
@@ -102,10 +164,23 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
   useEffect(() => { if (shot?.placeId && shot.placeId !== placeId) setPlaceId(shot.placeId); }, [shot?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const person = (id: string) => snap.entities.find(e => e.id === id);
   const cloth = useClothColors(snap.entities.filter(e => e.kind === 'person').map(e => ({ id: e.id, portrait: e.person?.portrait?.url ?? null })));
-  const dolls: Doll[] = (shot?.cast ?? []).map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '未知', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], ghost: isGhost(shot!.id), hi: hiIds.has(shot!.id), ai: aiIds.has(c.entityId) }; });
+  // ── 公共库绑定：当前镜头与当前地点白模引用的 UUID 才解析 ──
+  const bindIds = useMemo(() => ({
+    motion: [...new Set((shot?.cast ?? []).map(c => c.motionVaultId).filter(Boolean) as string[])],
+    camera: [...new Set([shot?.camera.vaultCameraId].filter(Boolean) as string[])],
+    model3d: [...new Set((wb?.prims ?? []).map(p => p.vaultModelId).filter(Boolean) as string[])],
+  }), [shot?.id, shot?.cast, shot?.camera.vaultCameraId, wb?.version, wb?.prims]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { lists, bound, catalog, refresh: refreshBinds } = useVaultBindings(adapter, bindIds);
+  // 切镜或切地点：清掉失效的家具选中态；重开镜头时重新核对绑定状态（回收站里恢复的资产能再次生效）
+  useEffect(() => { setSelPrim(null); setBindDirty(null); refreshBinds(); }, [sel, placeId, refreshBinds]);
+  useEffect(() => { if (selPrim && !(wb?.prims ?? []).some(p => p.id === selPrim)) setSelPrim(null); }, [wb?.prims, selPrim]);
+  const vaultModels = useMemo(() => Object.fromEntries((wb?.prims ?? []).flatMap(p => { const b = p.vaultModelId ? bound[p.vaultModelId] : null; return b?.ok && b.url ? [[p.vaultModelId!, b.url] as [string, string]] : []; })), [wb?.prims, bound]);
+  const camKeys = (() => { const id = shot?.camera.vaultCameraId; const b = id ? bound[id] : null; return b?.ok ? b.keys ?? null : null; })();
+  const motionOf = (id?: string | null): ResolvedMotion | null => { const b = id ? bound[id] : null; return b?.ok ? b.motion ?? null : null; };
+
+  const dolls: Doll[] = (shot?.cast ?? []).map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '未知', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId), ghost: isGhost(shot!.id), hi: hiIds.has(shot!.id), ai: aiIds.has(c.entityId) }; });
   const mark = (p: WhiteboxPrim, m: Mark) => ({ ...p, ...m, hi: m.hi || hiIds.has(p.id), ai: aiIds.has(p.id) });
-  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(p => mark(primMove?.id === p.id ? { ...p, c: primMove.c } : p, {})), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls };
-  const cleanScene: Scene3 = { room: null, prims: (wb?.prims ?? []), dolls: dolls.map(d => ({ ...d, ghost: false, hi: false, ai: false })) };
+  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(p => mark(primMove?.id === p.id ? { ...p, c: primMove.c } : p, {})), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls, vaultModels, vaultCamKeys: camKeys, durationSec: shot?.durationSec ?? 3, catalog };
 
   // 播放预演：机位从起点运到终点
   useEffect(() => {
@@ -136,10 +211,26 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
     const d = draftRef.current; if (!d || isGhost(d.id)) return; void act(async () => { await ops([{ op: 'shot.update', id: d.id, patch: { cast: d.cast, camera: d.camera } }]); await loadShots(); }); };
   const record = (s: Shot) => act(async () => {
     setSel(s.id); setRec({ id: s.id, t: 0 });
-    try { const r = await recordShot(cleanSceneFor(s), s.camera, s.durationSec, x => setRec({ id: s.id, t: x })); await adapter.uploadPreview(s.id, r.video, r.poster); await loadShots(); }
+    try {
+      const frozen = await cleanSceneFor(s); // 冻结目标 shot 的地点白模、衣色和绑定详情
+      const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x }));
+      await adapter.uploadPreview(s.id, r.video, r.poster); await loadShots(); setBindDirty(null);
+    }
     finally { setRec(null); }
   });
-  const cleanSceneFor = (s: Shot): Scene3 => ({ ...cleanScene, dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId] }; }) });
+  /** 逐镜录制按各自 placeId 取景，不借用当前选中镜头的房间。 */
+  const cleanSceneFor = async (s: Shot): Promise<Scene3> => {
+    const place = snapRef.current.entities.find(e => e.id === s.placeId);
+    const w = s.placeId === placeId && wb ? wb : await adapter.whitebox(s.placeId);
+    const models: Record<string, string> = {};
+    for (const p of w.prims) { const b = p.vaultModelId ? bound[p.vaultModelId] : null; if (b?.ok && b.url) models[p.vaultModelId!] = b.url; }
+    const camId = s.camera.vaultCameraId, cb = camId ? bound[camId] : null;
+    return {
+      room: place?.place?.room ?? null, prims: w.prims, vaultModels: models,
+      vaultCamKeys: cb?.ok ? cb.keys ?? null : null, durationSec: s.durationSec, catalog,
+      dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId) }; }),
+    };
+  };
   const decide = (p: Proposal, d: 'accepted' | 'rejected') => act(async () => { await ops([{ op: 'proposal.decide', id: p.id, decision: d }]); setGhostId(null); await Promise.all([loadShots(), loadWb(), loadProps()]); });
   // 场景模板（试做）：按当前房间轮廓摆一套；已有白模就先问要不要清掉
   const applyTemplate = (name: string) => act(async () => {
@@ -179,7 +270,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
           <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
         </header>
         <div className="lv-view">
-          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} onCommit={commit} />
+          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} />
           {stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
           {!wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}去右边「导演」说「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
         </div>
@@ -212,8 +303,55 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
           <h3>{shot.action}</h3>
           {!!shot.stale?.length && <p className="cw-warn">依据旧了：{shot.stale.join('；')}</p>}
           {shot.dialogue && <p>对白：{shot.dialogue}</p>}{shot.light && <p className="cw-muted">光线：{shot.light}</p>}
-          <dl><div><dt>机位</dt><dd>{fmt(shot.camera.eye)} → 看 {fmt(shot.camera.target)} · {shot.camera.fov}°{shot.camera.end ? ` · 运到 ${fmt(shot.camera.end.eye)}` : ' · 固定'}</dd></div>
+          <dl><div><dt>机位</dt><dd>{fmt(shot.camera.eye)} → 看 {fmt(shot.camera.target)} · {shot.camera.fov}°{shot.camera.end ? ` · 运到 ${fmt(shot.camera.end.eye)}` : ' · 固定'}{shot.camera.vaultCameraId && camKeys ? ' · 走公共库运镜（原终点作备用）' : ''}</dd></div>
             {shot.cast.map(c => <div key={c.entityId}><dt>{person(c.entityId)?.name ?? '未知'}</dt><dd>{({ stand: '站', sit: '坐', walk: '走' })[c.pose]} · {fmt(c.at)}{c.to ? ` → ${fmt(c.to)}` : ''} · 朝 {c.facing}° · {person(c.entityId)?.person?.body?.heightM ?? '?'} m{c.assetVersionId ? '' : ' · 没挂形象版本'}</dd></div>)}</dl>
+          {/* 43：公共库绑定。提议镜头只读，录制或提交中锁住。 */}
+          {(() => {
+            const lock = !editable;
+            const bind = (f: () => Promise<unknown>) => void act(async () => { await f(); await loadShots(); if (shot.preview) setBindDirty(shot.id); });
+            const camId = shot.camera.vaultCameraId ?? '', camBind = camId ? bound[camId] : undefined;
+            const setCam = (v: string) => bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...shot.camera, vaultCameraId: v || null } } }]));
+            return <section className="lv-binds">
+              <span className="rh-micro">公共库绑定</span>
+              <div className="lv-bind">
+                <label>公共库运镜<select value={camId} disabled={lock} onChange={e => setCam(e.target.value)}>
+                  <option value="">不绑定（用起止机位）</option>
+                  {(lists.camera ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  {camId && !(lists.camera ?? []).some(a => a.id === camId) && <option value={camId}>{bindName(camBind) ?? '已绑定（不在列表里）'}</option>}
+                </select></label>
+                {camId && <button className="cw-link" disabled={lock} onClick={() => setCam('')}>解绑</button>}
+                {bindWarn(camBind, '起止机位') && <small className="lv-bindwarn">{bindWarn(camBind, '起止机位')}</small>}
+              </div>
+              {shot.cast.map(c => { const id = c.motionVaultId ?? '', b = id ? bound[id] : undefined;
+                const set = (v: string) => bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === c.entityId ? { ...x, motionVaultId: v || null } : x) } }]));
+                return <div className="lv-bind" key={'m' + c.entityId}>
+                  <label>{person(c.entityId)?.name ?? '未知'} · 公共库动作<select value={id} disabled={lock} onChange={e => set(e.target.value)}>
+                    <option value="">不绑定（按走位自动选）</option>
+                    {(lists.motion ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    {id && !(lists.motion ?? []).some(a => a.id === id) && <option value={id}>{bindName(b) ?? '已绑定（不在列表里）'}</option>}
+                  </select></label>
+                  {id && <button className="cw-link" disabled={lock} onClick={() => set('')}>解绑</button>}
+                  {bindWarn(b, '默认动作') && <small className="lv-bindwarn">{bindWarn(b, '默认动作')}</small>}
+                </div>; })}
+              {(() => {
+                const p = (wb?.prims ?? []).find(q => q.id === selPrim); if (!p) return null;
+                const id = p.vaultModelId ?? '', b = id ? bound[id] : undefined;
+                const set = (v: string) => void act(async () => { await ops([{ op: 'whitebox.prim.update', placeId, id: p.id, patch: { vaultModelId: v || null } }]); await loadWb(); if (shot.preview) setBindDirty(shot.id); });
+                return <div className="lv-bind lv-bind-prim">
+                  <b>白模道具：{p.label ?? p.id}（该地点共用）</b>
+                  <label>公共库 3D 模型<select value={id} disabled={busy || !!rec} onChange={e => set(e.target.value)}>
+                    <option value="">不绑定（用白模 / 家具）</option>
+                    {(lists.model3d ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    {id && !(lists.model3d ?? []).some(a => a.id === id) && <option value={id}>{bindName(b) ?? '已绑定（不在列表里）'}</option>}
+                  </select></label>
+                  {id && <button className="cw-link" disabled={busy || !!rec} onClick={() => set('')}>解绑</button>}
+                  {bindWarn(b, '白模') && <small className="lv-bindwarn">{bindWarn(b, '白模')}</small>}
+                </div>;
+              })()}
+              {!selPrim && <small className="cw-muted">在视口里点一件家具，这里会出它的「公共库 3D 模型」。</small>}
+              {bindDirty === shot.id && <small className="lv-bindwarn">绑定已变更，请重录预演以更新 @视频1。</small>}
+            </section>;
+          })()}
           {shot.preview && <><span className="rh-micro">预演片段</span><video className="lv-prev" src={fileUrl(shot.preview.url)} poster={fileUrl(shot.preview.posterUrl)} controls muted playsInline /></>}
           {!isGhost(shot.id) && (() => {
             const mine = takes.filter(t => t.shotId === shot.id).sort((a, b) => b.n - a.n), running = mine.some(t => t.state === 'queued' || t.state === 'generating');

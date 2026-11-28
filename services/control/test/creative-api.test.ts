@@ -2,7 +2,7 @@
 // 覆盖：快照、操作批次与修订、REVISION_STALE、轨迹（真路网算路）、改造层、
 // 检查与修法、版本、OSM / Azgaar 导入、幂等重放、跨账户隔离。
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Entity, Proposal } from "@reinlab/contracts";
+import type { CreativeOp, Entity, Proposal, Shot } from "@reinlab/contracts";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -13,6 +13,8 @@ import { Database } from "../src/db/database";
 import { applyMigrations } from "../src/db/migrate";
 import type { OverpassTransport } from "../src/creative/network";
 import { runCreativeTool } from "../src/creative/tool-bridge";
+import { promptOfTake } from "../src/creative/takes";
+import { applyOps, currentWhitebox, emptyDocument } from "../src/creative/world";
 import type { KernelService } from "../src/kernel/service";
 
 const admin = new pg.Pool({
@@ -2595,6 +2597,317 @@ describe("MVP-3 3A：白模与镜头", () => {
     expect(after.shots[0].preview.url).toBe(body.url);
   });
 
+  describe("公共库绑定字段（PRD 43 Batch 1）", () => {
+    const worldNow = async () => (await api(`/v1/creative/worlds/${dossier}`)).json();
+    const whiteboxNow = async () => (await api(`/v1/creative/worlds/${dossier}/places/${placeId}/whitebox`)).json();
+    const shotsNow = async () => (await api(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json();
+    const postOps = async (list: unknown[]) => {
+      const current = await worldNow();
+      return api(`/v1/creative/worlds/${dossier}/ops`, {
+        method: "POST",
+        headers: { "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({ baseRevision: current.world.revision, ops: list }),
+      });
+    };
+    const findShot = (payload: any, action: string) => payload.shots.find((item: any) => item.action === action);
+
+    it("白模与镜头的绑定字段：缺省、UUID、null 均可读写，且保留其他字段", async () => {
+      const tag = randomUUID().slice(0, 8);
+      const modelA = randomUUID();
+      const modelB = randomUUID();
+      const motionA = randomUUID();
+      const motionB = randomUUID();
+      const cameraA = randomUUID();
+
+      // 老数据：prim 没有 vaultModelId
+      const legacyLabel = `旧家具-${tag}`;
+      let response = await postOps([
+        { op: "whitebox.prim.add", placeId, prim: { kind: "box", c: [1, 0.3, 1], s: [0.4, 0.6, 0.4], rotY: 15, label: legacyLabel } },
+      ]);
+      expect(response.status).toBe(200);
+      let box = await whiteboxNow();
+      const legacy = box.prims.find((item: any) => item.label === legacyLabel);
+      expect(legacy).toBeTruthy();
+      expect(legacy.vaultModelId).toBeUndefined();
+      const versionAfterLegacy = box.version;
+
+      // 显式 null 也能存
+      const nullLabel = `显式解绑家具-${tag}`;
+      response = await postOps([
+        { op: "whitebox.prim.add", placeId, prim: { kind: "box", c: [2, 0.3, 1], s: [0.3, 0.6, 0.3], label: nullLabel, vaultModelId: null } },
+      ]);
+      expect(response.status).toBe(200);
+      box = await whiteboxNow();
+      expect(box.version).toBe(versionAfterLegacy + 1);
+      const nullPrim = box.prims.find((item: any) => item.label === nullLabel);
+      expect(nullPrim.vaultModelId).toBeNull();
+
+      // 合法 UUID 绑定
+      const boundLabel = `公共库家具-${tag}`;
+      response = await postOps([
+        {
+          op: "whitebox.prim.add",
+          placeId,
+          prim: { kind: "box", c: [-1, 0.3, 1], s: [0.5, 0.7, 0.4], rotY: 30, label: boundLabel, material: "wood", vaultModelId: modelA },
+        },
+      ]);
+      expect(response.status).toBe(200);
+      box = await whiteboxNow();
+      expect(box.version).toBe(versionAfterLegacy + 2);
+      let bound = box.prims.find((item: any) => item.label === boundLabel);
+      expect(bound).toMatchObject({ vaultModelId: modelA, c: [-1, 0.3, 1], s: [0.5, 0.7, 0.4], rotY: 30, material: "wood" });
+      expect(box.prims.filter((item: any) => item.label === legacyLabel)).toHaveLength(1);
+
+      // update：只改绑定字段，几何不变，白模正常升一版
+      response = await postOps([{ op: "whitebox.prim.update", placeId, id: bound.id, patch: { vaultModelId: modelB } }]);
+      expect(response.status).toBe(200);
+      box = await whiteboxNow();
+      expect(box.version).toBe(versionAfterLegacy + 3);
+      bound = box.prims.find((item: any) => item.id === bound.id);
+      expect(bound).toMatchObject({ vaultModelId: modelB, c: [-1, 0.3, 1], s: [0.5, 0.7, 0.4], rotY: 30 });
+
+      // update：没传绑定字段时不覆盖旧绑定
+      const renamed = `改名家具-${tag}`;
+      response = await postOps([{ op: "whitebox.prim.update", placeId, id: bound.id, patch: { label: renamed } }]);
+      expect(response.status).toBe(200);
+      box = await whiteboxNow();
+      expect(box.version).toBe(versionAfterLegacy + 4);
+      bound = box.prims.find((item: any) => item.id === bound.id);
+      expect(bound).toMatchObject({ label: renamed, vaultModelId: modelB });
+
+      // null 解绑
+      response = await postOps([{ op: "whitebox.prim.update", placeId, id: bound.id, patch: { vaultModelId: null } }]);
+      expect(response.status).toBe(200);
+      box = await whiteboxNow();
+      expect(box.version).toBe(versionAfterLegacy + 5);
+      bound = box.prims.find((item: any) => item.id === bound.id);
+      expect(bound).toMatchObject({ label: renamed, vaultModelId: null, c: [-1, 0.3, 1] });
+
+      const beforeShots = await shotsNow();
+      const nextN = Math.max(0, ...beforeShots.shots.map((item: any) => item.n)) + 1;
+      const action = `绑定镜头-${tag}`;
+      const cast = [
+        { entityId: randomUUID(), assetVersionId: null, at: [0, 0, -1], facing: 0, pose: "stand" },
+        { entityId: randomUUID(), assetVersionId: null, at: [1, 0, 0], facing: 90, pose: "walk", to: [2, 0, 0] },
+      ];
+      const camera = { eye: [0, 1.6, 2], target: [0, 1.2, 0], fov: 42, end: { eye: [0.4, 1.6, 1.8], target: [0.4, 1.2, 0] } };
+
+      // 老数据：shot.add 不带绑定键
+      response = await postOps([
+        { op: "shot.add", shot: { n: nextN, workId, sceneId, para: 0, durationSec: 5, placeId, whiteboxVersion: box.version, cast, camera, action } },
+      ]);
+      expect(response.status).toBe(200);
+      let shot = findShot(await shotsNow(), action);
+      expect(shot).toBeTruthy();
+      expect(shot.cast[0].motionVaultId).toBeUndefined();
+      expect(shot.cast[1]).toMatchObject({ to: [2, 0, 0], pose: "walk" });
+      expect(shot.camera).toMatchObject({ fov: 42, end: camera.end });
+      expect(shot.camera.vaultCameraId).toBeUndefined();
+
+      // 老镜头只改别的字段：不补绑定键，也不动 cast / camera
+      response = await postOps([{ op: "shot.update", id: shot.id, patch: { durationSec: 6 } }]);
+      expect(response.status).toBe(200);
+      shot = findShot(await shotsNow(), action);
+      expect(shot).toMatchObject({ durationSec: 6, action });
+      expect(shot.cast[0].motionVaultId).toBeUndefined();
+      expect(shot.cast[1]).toMatchObject({ to: [2, 0, 0] });
+      expect(shot.camera).toMatchObject({ fov: 42, end: camera.end });
+      expect(shot.camera.vaultCameraId).toBeUndefined();
+
+      // update：提交完整 cast + 展开 camera，只改绑定
+      response = await postOps([
+        {
+          op: "shot.update",
+          id: shot.id,
+          patch: {
+            cast: shot.cast.map((member: any, index: number) => (index === 0 ? { ...member, motionVaultId: motionA } : member)),
+            camera: { ...shot.camera, vaultCameraId: cameraA },
+          },
+        },
+      ]);
+      expect(response.status).toBe(200);
+      shot = findShot(await shotsNow(), action);
+      expect(shot.cast[0].motionVaultId).toBe(motionA);
+      expect(shot.cast[1]).toMatchObject({ to: [2, 0, 0] });
+      expect(shot.cast[1].motionVaultId).toBeUndefined();
+      expect(shot.camera).toMatchObject({ fov: 42, end: camera.end, vaultCameraId: cameraA });
+      expect(shot.action).toBe(action);
+      expect(shot.durationSec).toBe(6);
+
+      // update：null 解绑一个成员与运镜，另一个成员换成新绑定
+      response = await postOps([
+        {
+          op: "shot.update",
+          id: shot.id,
+          patch: {
+            cast: shot.cast.map((member: any, index: number) => (index === 0 ? { ...member, motionVaultId: null } : { ...member, motionVaultId: motionB })),
+            camera: { ...shot.camera, vaultCameraId: null },
+          },
+        },
+      ]);
+      expect(response.status).toBe(200);
+      shot = findShot(await shotsNow(), action);
+      expect(shot.cast[0].motionVaultId).toBeNull();
+      expect(shot.cast[1]).toMatchObject({ motionVaultId: motionB, to: [2, 0, 0] });
+      expect(shot.camera).toMatchObject({ fov: 42, end: camera.end, vaultCameraId: null });
+      expect(shot.action).toBe(action);
+
+      // shot.add 显式 null 也能存
+      const nullAction = `显式解绑镜头-${tag}`;
+      response = await postOps([
+        {
+          op: "shot.add",
+          shot: {
+            n: nextN + 1, workId, sceneId, para: 0, durationSec: 5, placeId, whiteboxVersion: box.version,
+            cast: [{ ...cast[0], motionVaultId: null }], camera: { ...camera, vaultCameraId: null }, action: nullAction,
+          },
+        },
+      ]);
+      expect(response.status).toBe(200);
+      const nullShot = findShot(await shotsNow(), nullAction);
+      expect(nullShot.cast[0].motionVaultId).toBeNull();
+      expect(nullShot.camera.vaultCameraId).toBeNull();
+    });
+
+    it("非法绑定值返回 400 INVALID_INPUT，且白模版本与镜头数据不变", async () => {
+      const tag = randomUUID().slice(0, 8);
+      const currentBox = await whiteboxNow();
+      const targetPrim = currentBox.prims[0];
+      expect(targetPrim).toBeTruthy();
+
+      const beforeShots = await shotsNow();
+      const nextN = Math.max(0, ...beforeShots.shots.map((item: any) => item.n)) + 1;
+      const baselineAction = `非法绑定基线-${tag}`;
+      const cast = [
+        { entityId: randomUUID(), assetVersionId: null, at: [0, 0, -1], facing: 0, pose: "stand" },
+        { entityId: randomUUID(), assetVersionId: null, at: [1, 0, 0], facing: 90, pose: "walk", to: [2, 0, 0] },
+      ];
+      const camera = { eye: [0, 1.6, 2], target: [0, 1.2, 0], fov: 45, end: { eye: [0.2, 1.6, 1.8], target: [0.2, 1.2, 0] } };
+      const shotDraft = {
+        n: nextN, workId, sceneId, para: 0, durationSec: 5, placeId, whiteboxVersion: currentBox.version, cast, camera, action: baselineAction,
+      };
+      let response = await postOps([{ op: "shot.add", shot: shotDraft }]);
+      expect(response.status).toBe(200);
+      const baselineShot = findShot(await shotsNow(), baselineAction);
+      expect(baselineShot).toBeTruthy();
+
+      const boxSnapshot = JSON.stringify(await whiteboxNow());
+      const shotsSnapshot = JSON.stringify(await shotsNow());
+      const revisionBefore = (await worldNow()).world.revision;
+
+      const invalidCases: { name: string; ops: unknown[]; field: string }[] = [
+        {
+          name: "prim.add 空串",
+          ops: [{ op: "whitebox.prim.add", placeId, prim: { kind: "box", c: [0.2, 0.3, 0.2], s: [0.2, 0.2, 0.2], vaultModelId: "" } }],
+          field: "prim.vaultModelId",
+        },
+        {
+          name: "prim.add 非 UUID",
+          ops: [{ op: "whitebox.prim.add", placeId, prim: { kind: "box", c: [0.2, 0.3, 0.2], s: [0.2, 0.2, 0.2], vaultModelId: "not-a-uuid" } }],
+          field: "prim.vaultModelId",
+        },
+        {
+          name: "prim.add 数字",
+          ops: [{ op: "whitebox.prim.add", placeId, prim: { kind: "box", c: [0.2, 0.3, 0.2], s: [0.2, 0.2, 0.2], vaultModelId: 42 } }],
+          field: "prim.vaultModelId",
+        },
+        {
+          name: "prim.update 空串",
+          ops: [{ op: "whitebox.prim.update", placeId, id: targetPrim.id, patch: { vaultModelId: "" } }],
+          field: "prim.vaultModelId",
+        },
+        {
+          name: "prim.update 非 UUID",
+          ops: [{ op: "whitebox.prim.update", placeId, id: targetPrim.id, patch: { vaultModelId: "urn:uuid:" + randomUUID() } }],
+          field: "prim.vaultModelId",
+        },
+        {
+          name: "shot.add cast 空串",
+          ops: [{ op: "shot.add", shot: { ...shotDraft, n: nextN + 1, action: `${tag}-cast-add`, cast: [{ ...cast[0], motionVaultId: "" }, cast[1]] } }],
+          field: "cast[0].motionVaultId",
+        },
+        {
+          name: "shot.add camera 数字",
+          ops: [{ op: "shot.add", shot: { ...shotDraft, n: nextN + 2, action: `${tag}-camera-add`, camera: { ...camera, vaultCameraId: 42 } } }],
+          field: "camera.vaultCameraId",
+        },
+        {
+          name: "shot.update cast 非 UUID",
+          ops: [{
+            op: "shot.update",
+            id: baselineShot.id,
+            patch: { cast: baselineShot.cast.map((member: any, index: number) => (index === 1 ? { ...member, motionVaultId: "not-a-uuid" } : member)) },
+          }],
+          field: "cast[1].motionVaultId",
+        },
+        {
+          name: "shot.update camera 空串",
+          ops: [{ op: "shot.update", id: baselineShot.id, patch: { camera: { ...baselineShot.camera, vaultCameraId: "" } } }],
+          field: "camera.vaultCameraId",
+        },
+      ];
+
+      for (const invalid of invalidCases) {
+        response = await postOps(invalid.ops);
+        expect(response.status, invalid.name).toBe(400);
+        const body = await response.json();
+        expect(body.code, invalid.name).toBe("INVALID_INPUT");
+        expect(body.message, invalid.name).toContain(invalid.field);
+      }
+
+      expect(JSON.stringify(await whiteboxNow())).toBe(boxSnapshot);
+      expect(JSON.stringify(await shotsNow())).toBe(shotsSnapshot);
+      expect((await worldNow()).world.revision).toBe(revisionBefore);
+    });
+
+    it("绑定字段不进入 promptOfTake，也不改变 shotHash", () => {
+      const base: Shot = {
+        id: "sh_bind_same",
+        n: 1,
+        workId: "w1",
+        sceneId: "s1",
+        durationSec: 5,
+        placeId: "p1",
+        whiteboxVersion: 1,
+        cast: [
+          { entityId: "e1", assetVersionId: null, at: [0, 0, -1], facing: 0, pose: "stand" },
+          { entityId: "e2", assetVersionId: null, at: [1, 0, 0], facing: 90, pose: "walk", to: [2, 0, 0] },
+        ],
+        camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0], fov: 45, end: { eye: [0.2, 1.6, 1.8], target: [0.2, 1.2, 0] } },
+        action: "沈砚推门进来",
+        dialogue: "掌柜的，住店。",
+      };
+      const motionId = randomUUID();
+      const cameraId = randomUUID();
+      const boundCast: Shot["cast"] = base.cast.map((member, index) => ({
+        ...member,
+        motionVaultId: index === 0 ? motionId : null,
+      }));
+      const bound: Shot = {
+        ...base,
+        cast: boundCast,
+        camera: { ...base.camera, vaultCameraId: cameraId },
+      };
+      const common = {
+        prims: [{ label: "桌", c: [0, 0, 0] as [number, number, number] }],
+        cast: [
+          { name: "沈砚", index: 1, color: "红", at: [0, 0, -1] as [number, number, number], to: [2, 0, 0] as [number, number, number], facing: 90 },
+          { name: "顾青", index: 2, color: "蓝", at: [1, 0, 0] as [number, number, number] },
+        ],
+        artStyle: "水墨",
+        doors: ["南墙"],
+        lightText: "黄昏",
+      };
+      const unboundPrompt = promptOfTake({ shot: base, ...common });
+      const boundPrompt = promptOfTake({ shot: bound, ...common });
+      expect(boundPrompt).toBe(unboundPrompt);
+      expect(boundPrompt).not.toContain(motionId);
+      expect(boundPrompt).not.toContain(cameraId);
+      expect(String(bound.id)).toBe(String(base.id));
+      expect(String(bound.id)).toBe("sh_bind_same");
+    });
+  });
+
   describe("第 12 步：导演镜头表的地点绑定", () => {
     const db = new Database(pool);
     const started = (runId: string) => ({ runId, sessionId: "director-session", resume: false });
@@ -3279,5 +3592,241 @@ describe("§41 档案投递：失败不推进、重发不重复", () => {
       await admin.query("delete from creative_op where account_id=$1 and dossier_id=$2 and actor='user'", [A, dossierA]);
       await admin.query("delete from dsh_session where account_id=$1 and session_id=$2", [A, sessionId]);
     }
+  });
+});
+
+describe("§43 公共库绑定字段校验与出片兼容", () => {
+  const apply = (document: ReturnType<typeof emptyDocument>, ops: unknown[], tolerant = false) =>
+    applyOps(document, ops as CreativeOp[], { actor: "user", tolerant });
+
+  const shotDraft = (): Omit<Shot, "id" | "stale" | "preview"> => ({
+    n: 1,
+    workId: "w43",
+    sceneId: "s43",
+    para: 0,
+    durationSec: 5,
+    placeId: "p43",
+    whiteboxVersion: 1,
+    cast: [
+      { entityId: "e43-1", assetVersionId: null, at: [0, 0, -1], facing: 0, pose: "stand" },
+      { entityId: "e43-2", assetVersionId: null, at: [1, 0, 0], facing: 90, pose: "walk", to: [2, 0, 0] },
+    ],
+    camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0], fov: 42, end: { eye: [0.4, 1.6, 1.8], target: [0.4, 1.2, 0] } },
+    action: "沈砚推门进来",
+    dialogue: "掌柜的，住店。",
+  });
+
+  const failureOf = (run: () => unknown): { code?: string; status?: number; message: string } => {
+    try {
+      run();
+    } catch (error) {
+      return error as { code?: string; status?: number; message: string };
+    }
+    throw new Error("预期抛错，但调用成功了。");
+  };
+
+  it("白模与镜头的绑定：缺省、UUID、null 均可写，升版只动绑定", () => {
+    const modelA = randomUUID();
+    const modelB = randomUUID();
+    const motionA = randomUUID();
+    const cameraA = randomUUID();
+
+    let document = emptyDocument("§43");
+    document = apply(document, [{
+      op: "whitebox.prim.add",
+      placeId: "p43",
+      prim: { id: "prim-43", kind: "box", c: [1, 0.5, 2], s: [2, 1, 1], rotY: 30, label: "八仙桌" },
+    }]).next;
+    let box = currentWhitebox(document, "p43")!;
+    expect(box.version).toBe(1);
+    expect(box.prims[0]).toMatchObject({ id: "prim-43", label: "八仙桌", c: [1, 0.5, 2], s: [2, 1, 1], rotY: 30 });
+    expect(box.prims[0].vaultModelId).toBeUndefined();
+
+    // 绑定模型：白模升一版，家具的原变换（c/s/rotY）不动
+    document = apply(document, [
+      { op: "whitebox.prim.update", placeId: "p43", id: "prim-43", patch: { vaultModelId: modelA } },
+    ]).next;
+    box = currentWhitebox(document, "p43")!;
+    expect(box.version).toBe(2);
+    expect(box.prims[0]).toMatchObject({ vaultModelId: modelA, label: "八仙桌", c: [1, 0.5, 2], s: [2, 1, 1], rotY: 30 });
+
+    // null 解绑也升一版
+    document = apply(document, [
+      { op: "whitebox.prim.update", placeId: "p43", id: "prim-43", patch: { vaultModelId: null } },
+    ]).next;
+    box = currentWhitebox(document, "p43")!;
+    expect(box.version).toBe(3);
+    expect(box.prims[0]).toMatchObject({ vaultModelId: null, c: [1, 0.5, 2], s: [2, 1, 1], rotY: 30 });
+
+    // add 也接受合法 UUID
+    document = apply(document, [{
+      op: "whitebox.prim.add",
+      placeId: "p43",
+      prim: { id: "prim-43b", kind: "cylinder", c: [-1, 0.5, 1], s: [0.5, 1, 0], vaultModelId: modelB },
+    }]).next;
+    box = currentWhitebox(document, "p43")!;
+    expect(box.version).toBe(4);
+    expect(box.prims.find((prim) => prim.id === "prim-43b")).toMatchObject({ vaultModelId: modelB, c: [-1, 0.5, 1], s: [0.5, 1, 0] });
+
+    // 镜头老数据没有绑定键
+    document = apply(document, [{ op: "shot.add", shot: { ...shotDraft(), id: "sh-43" } }]).next;
+    let shot = (document.shots as Shot[])[0]!;
+    expect(shot.cast[0].motionVaultId).toBeUndefined();
+    expect(shot.cast[1]).toMatchObject({ to: [2, 0, 0], pose: "walk" });
+    expect(shot.camera).toMatchObject({ fov: 42, end: { eye: [0.4, 1.6, 1.8], target: [0.4, 1.2, 0] } });
+    expect(shot.camera.vaultCameraId).toBeUndefined();
+
+    // 只改绑定：其他 cast 成员、to、fov、end 都保留
+    const baseCast = shot.cast;
+    const baseCamera = shot.camera;
+    document = apply(document, [{
+      op: "shot.update",
+      id: shot.id,
+      patch: {
+        cast: [{ ...baseCast[0], motionVaultId: motionA }, baseCast[1]],
+        camera: { ...baseCamera, vaultCameraId: cameraA },
+      },
+    }]).next;
+    shot = (document.shots as Shot[]).find((item) => item.id === "sh-43")!;
+    expect(String(shot.id)).toBe("sh-43");
+    expect(shot.cast[0].motionVaultId).toBe(motionA);
+    expect(shot.cast[1]).toMatchObject({ entityId: "e43-2", pose: "walk", to: [2, 0, 0] });
+    expect(shot.cast[1].motionVaultId).toBeUndefined();
+    expect(shot.camera).toMatchObject({ fov: 42, end: baseCamera.end, vaultCameraId: cameraA });
+    expect(shot.action).toBe("沈砚推门进来");
+
+    // null 解绑：其他字段仍然保留
+    document = apply(document, [{
+      op: "shot.update",
+      id: shot.id,
+      patch: {
+        cast: [{ ...shot.cast[0], motionVaultId: null }, shot.cast[1]],
+        camera: { ...shot.camera, vaultCameraId: null },
+      },
+    }]).next;
+    shot = (document.shots as Shot[]).find((item) => item.id === "sh-43")!;
+    expect(shot.cast[0].motionVaultId).toBeNull();
+    expect(shot.cast[1].to).toEqual([2, 0, 0]);
+    expect(shot.camera).toMatchObject({ fov: 42, end: baseCamera.end, vaultCameraId: null });
+    expect(shot.action).toBe("沈砚推门进来");
+    expect(String(shot.id)).toBe("sh-43");
+  });
+
+  it("空串、非 UUID、数字一律 400 INVALID_INPUT；tolerant 也在几何容错前拒绝", () => {
+    let primDocument = emptyDocument("§43");
+    primDocument = apply(primDocument, [{
+      op: "whitebox.prim.add",
+      placeId: "p43",
+      prim: { id: "prim-ok", kind: "box", c: [0, 0, 0], s: [1, 1, 1] },
+    }]).next;
+    let shotDocument = emptyDocument("§43");
+    shotDocument = apply(shotDocument, [{ op: "shot.add", shot: { ...shotDraft(), id: "sh-ok" } }]).next;
+    const shotNow = (shotDocument.shots as Shot[])[0]!;
+
+    // 绑定合法时，几何容错照常工作（非法几何被跳过，不新增部件）
+    const tolerated = apply(primDocument, [{
+      op: "whitebox.prim.add",
+      placeId: "p43",
+      prim: { id: "prim-skipped", kind: "box", c: [0, 0, 0], s: [-1, 1, 1], vaultModelId: randomUUID() },
+    }], true);
+    expect(currentWhitebox(tolerated.next, "p43")!.prims).toHaveLength(1);
+
+    const cases: { label: string; field: string; document: ReturnType<typeof emptyDocument>; build: (value: unknown) => unknown[] }[] = [
+      {
+        label: "prim.add",
+        field: "prim.vaultModelId",
+        document: primDocument,
+        build: (value) => [{
+          op: "whitebox.prim.add",
+          placeId: "p43",
+          prim: { id: "prim-bad", kind: "box", c: [0, 0, 0], s: [-1, 1, 1], vaultModelId: value },
+        }],
+      },
+      {
+        label: "prim.update",
+        field: "prim.vaultModelId",
+        document: primDocument,
+        build: (value) => [{ op: "whitebox.prim.update", placeId: "p43", id: "prim-ok", patch: { vaultModelId: value } }],
+      },
+      {
+        label: "shot.add cast",
+        field: "cast[0].motionVaultId",
+        document: shotDocument,
+        build: (value) => [{
+          op: "shot.add",
+          shot: {
+            ...shotDraft(),
+            id: "sh-bad-cast",
+            cast: [{ ...shotDraft().cast[0], motionVaultId: value }, shotDraft().cast[1]],
+          },
+        }],
+      },
+      {
+        label: "shot.update cast",
+        field: "cast[0].motionVaultId",
+        document: shotDocument,
+        build: (value) => [{
+          op: "shot.update",
+          id: shotNow.id,
+          patch: { cast: [{ ...shotNow.cast[0], motionVaultId: value }, shotNow.cast[1]] },
+        }],
+      },
+      {
+        label: "shot.add camera",
+        field: "camera.vaultCameraId",
+        document: shotDocument,
+        build: (value) => [{
+          op: "shot.add",
+          shot: { ...shotDraft(), id: "sh-bad-camera", camera: { ...shotDraft().camera, vaultCameraId: value } },
+        }],
+      },
+      {
+        label: "shot.update camera",
+        field: "camera.vaultCameraId",
+        document: shotDocument,
+        build: (value) => [{
+          op: "shot.update",
+          id: shotNow.id,
+          patch: { camera: { ...shotNow.camera, vaultCameraId: value } },
+        }],
+      },
+    ];
+
+    for (const value of ["", "bad-id", 123]) {
+      for (const item of cases) {
+        const error = failureOf(() => apply(item.document, item.build(value), true));
+        expect(error, `${item.label} ${String(value)}`).toMatchObject({ code: "INVALID_INPUT", status: 400 });
+        expect(error.message, `${item.label} ${String(value)}`).toContain(item.field);
+      }
+    }
+  });
+
+  it("promptOfTake 逐字忽略绑定字段，shot.id 不变", () => {
+    const base: Shot = { ...shotDraft(), id: "sh-prompt" };
+    const motionId = randomUUID();
+    const cameraId = randomUUID();
+    const bound: Shot = {
+      ...base,
+      cast: base.cast.map((member, index) => ({ ...member, motionVaultId: index === 0 ? motionId : null })),
+      camera: { ...base.camera, vaultCameraId: cameraId },
+    };
+    const input = {
+      prims: [{ label: "八仙桌", c: [0, 0, 0] as [number, number, number] }],
+      cast: [
+        { name: "沈砚", index: 1, color: "红", at: [0, 0, -1] as [number, number, number], to: [2, 0, 0] as [number, number, number], facing: 90 },
+        { name: "顾青", index: 2, color: "蓝", at: [1, 0, 0] as [number, number, number] },
+      ],
+      artStyle: "水墨",
+      doors: ["南墙"],
+      lightText: "黄昏",
+    };
+
+    const plain = promptOfTake({ shot: base, ...input });
+    const boundText = promptOfTake({ shot: bound, ...input });
+    expect(boundText).toBe(plain);
+    expect(boundText).not.toContain(motionId);
+    expect(boundText).not.toContain(cameraId);
+    expect(String(bound.id)).toBe(String(base.id));
+    expect(String(bound.id)).toBe("sh-prompt");
   });
 });

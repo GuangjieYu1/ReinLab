@@ -350,6 +350,25 @@ export function voidRouteProposals(
   return voided;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * 公共库绑定字段：缺键是旧数据（跳过），null 是显式解绑，只接受标准 UUID。
+ * 非法值必须整次写入失败，所以调用点放在容错几何处理之前。
+ */
+function validateOptionalUuid(value: unknown, fieldPath: string): void {
+  if (value === undefined || value === null) return;
+  if (typeof value === 'string' && UUID_RE.test(value)) return;
+  throw fail('INVALID_INPUT', 400, `${fieldPath} 必须是合法 UUID 或 null。`);
+}
+
+/** 镜头的公共库动作 / 运镜绑定：只校验本次提交的字段，没传的旧值保持浅合并。 */
+function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera'] }): void {
+  if (Array.isArray(shot.cast))
+    shot.cast.forEach((member, index) => validateOptionalUuid(member?.motionVaultId, `cast[${index}].motionVaultId`));
+  validateOptionalUuid(shot.camera?.vaultCameraId, 'camera.vaultCameraId');
+}
+
 /** 白模部件的几何校验（契约 §13.3：c 是底面中心，cylinder/prism 的 s=[半径,高,0]；不许穿层高、不许出轮廓）。 */
 export function validatePrim(room: { outline: [number, number][]; height: number } | null, prim: WhiteboxPrim, outside: boolean): void {
   if (prim.kind === 'cylinder' || prim.kind === 'prism') {
@@ -861,6 +880,8 @@ export function applyOps(
         const prims: WhiteboxPrim[] = JSON.parse(JSON.stringify(before?.prims ?? []));
         if (op.op === 'whitebox.prim.add') {
           const prim = { ...op.prim, id: (op.prim as { id?: string }).id ?? ids() } as WhiteboxPrim;
+          // 绑定格式先于容错几何：预览也不能把非法 UUID 放过
+          validateOptionalUuid(prim.vaultModelId, 'prim.vaultModelId');
           try {
             validatePrim(place?.place?.room ?? null, prim, Boolean(prim.outside));
           } catch (error) {
@@ -878,6 +899,7 @@ export function applyOps(
         } else if (op.op === 'whitebox.prim.update') {
           const index = prims.findIndex((item) => item.id === op.id);
           if (index < 0) throw fail('PRIM_NOT_FOUND', 404, '白模里没有这个部件。');
+          validateOptionalUuid(op.patch.vaultModelId, 'prim.vaultModelId');
           const touched = Boolean(op.patch.c || op.patch.s || op.patch.rotY);
           const merged = { ...prims[index], ...op.patch, ...(touched && prims[index].from !== 'shell' ? { from: 'author' as const } : {}) };
           // 作者拖动也要过同一套硬约束（出房间、超高、穿模靠不重叠由前端另外提示）
@@ -905,6 +927,7 @@ export function applyOps(
       }
       case 'shot.add': {
         const shot = { ...op.shot, id: (op.shot as { id?: string }).id ?? ids() } as Shot;
+        validateShotVaultBindings(shot);
         next.shots = [...((next.shots ?? []) as Shot[]), shot];
         push({ shot });
         break;
@@ -913,6 +936,7 @@ export function applyOps(
         const list = (next.shots ?? []) as Shot[];
         const index = list.findIndex((item) => item.id === op.id);
         if (index < 0) throw fail('SHOT_NOT_FOUND', 404, '没有这个镜头。');
+        validateShotVaultBindings(op.patch);
         list[index] = { ...list[index], ...op.patch };
         next.shots = list;
         push({ shot: list[index] });

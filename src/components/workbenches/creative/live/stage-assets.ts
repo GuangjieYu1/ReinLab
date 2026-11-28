@@ -1,0 +1,330 @@
+// 43 Batch 2 · 共享 Three.js 资产层（PRD 43 §2）：GLTF 单例加载 + 引用计数、Mesh2Motion / kalidokit 动作采样、model3d 装配。
+// 04 预览台（VaultPreview）、03 在线视口（Viewport3）和离屏录预演共用这一份；所有采样都按 t ∈ [0,1] 确定性求值，
+// 拖到同一个 t 永远是同一个姿态（倒拖、跳播、重录都从段起点重放到目标时刻）。
+import * as THREE from 'three';
+import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import type { CameraKey, Catalog, Rig, Sequence, V3, VaultAsset, VaultPose } from '../../../../../packages/contracts/src/vault';
+
+export type RGB = [number, number, number];
+
+// ── GLTF 缓存与引用计数 ──
+// 文件 URL 由适配器换成 /backend 同源地址；glTF 的外置 buffer / 纹理是相对入口的路径，
+// GLTFLoader 会相对入口 URL 解析，正好落回同一个 files/ 目录（服务端支持相对路径读取）。
+const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+type Held = { p: Promise<GLTF>; n: number };
+const held = new Map<string, Held>();
+
+function disposeTree(root: THREE.Object3D) {
+  const seen = new Set<THREE.Material | THREE.Texture>();
+  root.traverse(o => {
+    const m = o as THREE.Mesh;
+    if (m.geometry) m.geometry.dispose();
+    const list = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+    for (const mat of list) {
+      if (seen.has(mat)) continue; seen.add(mat);
+      for (const v of Object.values(mat as unknown as Record<string, unknown>)) {
+        const tex = v as THREE.Texture;
+        if (tex && (tex as { isTexture?: boolean }).isTexture && !seen.has(tex)) { seen.add(tex); tex.dispose(); }
+      }
+      mat.dispose();
+    }
+  });
+}
+
+/** 取一份模板（同一 URL 的并发请求合并，失败移出缓存可重试）。拿到就要 releaseGltf 还。 */
+export function acquireGltf(url: string): Promise<GLTF> {
+  let e = held.get(url);
+  if (!e) {
+    const p = loader.loadAsync(url);
+    e = { p, n: 0 }; held.set(url, e);
+    p.catch(() => { if (held.get(url) === e) held.delete(url); });
+  }
+  e.n++;
+  return e.p;
+}
+/** 还一份；最后一个使用者还完就逐出并 dispose 几何、材质、纹理。 */
+export function releaseGltf(url: string) {
+  const e = held.get(url); if (!e) return;
+  if (--e.n > 0) return;
+  held.delete(url);
+  e.p.then(g => disposeTree(g.scene), () => { /* 加载本来就失败了 */ });
+}
+/** 现在还活着的模板数（排查泄漏用）。 */
+export const heldGltfCount = () => held.size;
+
+// ── Mesh2Motion 目录 ──
+let catalogP: Promise<Catalog> | null = null;
+/** 目录只取一次；失败清空缓存，允许重试。 */
+export function catalogOf(fetch: () => Promise<Catalog>): Promise<Catalog> {
+  return (catalogP ??= fetch().catch(e => { catalogP = null; throw e as Error; }));
+}
+
+// ── model3d 装配 ──
+/** 详情里的 entryPath 必须命中 files[].path，取同源 URL。 */
+export function modelUrlOf(a: VaultAsset): string | null {
+  if (a.content.type !== 'model3d') return null;
+  const entry = a.content.entryPath;
+  return a.files.find(f => f.path === entry)?.url ?? null;
+}
+/** prim 的目标外框（米）：box 取 s，cylinder / prism 取 [直径, 高, 直径]。 */
+export const primBox = (kind: string, s: V3): V3 => kind === 'box' ? [s[0], s[1], s[2]] : [s[0] * 2, s[1], s[0] * 2];
+
+/**
+ * 把模板等比缩放到目标外框里最大可容纳的尺寸，底面中心落到 c，再绕 Y 轴旋 rotY（度）。
+ * 零尺寸或没有可见 mesh 返回 null（调用方回退白模）。
+ */
+export function fitModel(template: THREE.Object3D, box: V3, c: V3, rotY: number): THREE.Group | null {
+  let meshes = 0;
+  template.traverse(o => { if ((o as THREE.Mesh).isMesh) meshes++; });
+  if (!meshes) return null;
+  const obj = SkeletonUtils.clone(template);
+  const bb = new THREE.Box3().setFromObject(obj);
+  if (bb.isEmpty()) return null;
+  const dim = bb.getSize(new THREE.Vector3());
+  if (Math.max(dim.x, dim.y, dim.z) < 1e-4) return null;
+  const s = Math.min(box[0] / Math.max(1e-4, dim.x), box[1] / Math.max(1e-4, dim.y), box[2] / Math.max(1e-4, dim.z));
+  if (!isFinite(s) || s <= 0) return null;
+  obj.traverse(o => { const m = o as THREE.Mesh; if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; } });
+  // 缩放、对齐都加在外层，模板根节点自带的偏移原样保留（直接改 obj.position 会把它抹掉）
+  const ctr = bb.getCenter(new THREE.Vector3());
+  const fitBox = new THREE.Group();
+  fitBox.add(obj); fitBox.scale.setScalar(s); fitBox.position.set(-ctr.x * s, -bb.min.y * s, -ctr.z * s);
+  const g = new THREE.Group();
+  g.add(fitBox); g.position.set(c[0], c[1], c[2]); g.rotation.y = (rotY * Math.PI) / 180;
+  return g;
+}
+
+// ── 动作：Mesh2Motion Sequence 与 kalidokit VaultPose[] ──
+export type ResolvedMotion = { kind: 'sequence'; seq: Sequence } | { kind: 'poses'; poses: VaultPose[] };
+/** 人偶每帧的驱动量：t 是镜头进度，walk 是走路权重（0 停、1 走），sitting 是坐姿。 */
+export type Drive = { t: number; walk: number; sitting: boolean };
+export type RigDoll = { root: THREE.Group; heightM: number; sample: (d: Drive) => void; dispose: () => void };
+
+/** 骨名映射：vault-samplers.POSE_BONES 的逻辑骨名 → rig 里的实际骨头。 */
+const BONE_ALIASES: Record<string, string[]> = {
+  spine: ['spine', 'spine1', 'spine_01', 'chest', 'torso', 'upperchest'],
+  head: ['head', 'neck'],
+  leftArm: ['leftarm', 'arm_l', 'upperarm_l', 'leftupperarm', 'armleft', 'upperarmleft', 'shoulder_l'],
+  leftForeArm: ['leftforearm', 'forearm_l', 'lowerarm_l', 'leftlowerarm', 'forearmleft'],
+  rightArm: ['rightarm', 'arm_r', 'upperarm_r', 'rightupperarm', 'armright', 'upperarmright', 'shoulder_r'],
+  rightForeArm: ['rightforearm', 'forearm_r', 'lowerarm_r', 'rightlowerarm', 'forearmright'],
+  leftUpLeg: ['leftupleg', 'thigh_l', 'upleg_l', 'leftthigh', 'upperleg_l', 'leftupperleg'],
+  leftLeg: ['leftleg', 'shin_l', 'leg_l', 'leftshin', 'lowerleg_l', 'leftlowerleg'],
+  rightUpLeg: ['rightupleg', 'thigh_r', 'upleg_r', 'rightthigh', 'upperleg_r', 'rightupperleg'],
+  rightLeg: ['rightleg', 'shin_r', 'leg_r', 'rightshin', 'lowerleg_r', 'rightlowerleg'],
+};
+const flat = (s: string) => s.toLowerCase().replace(/mixamorig:?/g, '').replace(/[\s_.:-]/g, '');
+function findBone(root: THREE.Object3D, logical: string): THREE.Object3D | null {
+  const aliases = (BONE_ALIASES[logical] ?? [logical]).map(flat);
+  let exact: THREE.Object3D | null = null, loose: THREE.Object3D | null = null;
+  root.traverse(o => {
+    if (exact || !o.name) return;
+    const n = flat(o.name);
+    if (aliases.includes(n)) exact = o;
+    else if (!loose && aliases.some(a => n.endsWith(a) || n.startsWith(a))) loose = o;
+  });
+  return exact ?? loose;
+}
+
+/** 去掉水平根位移（坐标系无关：按父骨世界旋转算出骨局部的「竖直向上」轴，只保留沿竖直轴的起伏，水平分量钉回首帧，避免 Z-up 骨架被归零沉地）。 */
+function stripRootMotion(clip: THREE.AnimationClip, rigRoot: THREE.Object3D): THREE.AnimationClip {
+  const c = clip.clone();
+  rigRoot.updateMatrixWorld(true);
+  const invRoot = new THREE.Quaternion();
+  rigRoot.getWorldQuaternion(invRoot).invert();
+  const up = new THREE.Vector3(), p0 = new THREE.Vector3(), p = new THREE.Vector3(), pq = new THREE.Quaternion();
+  for (const tr of c.tracks) {
+    if (!tr.name.endsWith('.position')) continue;
+    const rawName = tr.name.slice(0, tr.name.lastIndexOf('.'));
+    const node = flat(rawName);
+    if (!/hips|pelvis|root|armature/.test(node)) continue;
+    const v = tr.values as unknown as Float32Array;
+    if (v.length < 3) continue;
+    // 找该骨的父级世界旋转，把世界 +Y 旋到该骨的局部空间
+    const obj = rigRoot.getObjectByName(rawName);
+    if (obj?.parent) {
+      obj.parent.getWorldQuaternion(pq).premultiply(invRoot).invert();
+      up.set(0, 1, 0).applyQuaternion(pq).normalize();
+    } else {
+      up.set(0, 1, 0);
+    }
+    p0.set(v[0], v[1], v[2]);
+    for (let i = 0; i + 2 < v.length; i += 3) {
+      p.set(v[i] - p0.x, v[i + 1] - p0.y, v[i + 2] - p0.z);
+      const lift = p.dot(up);
+      v[i] = p0.x + up.x * lift;
+      v[i + 1] = p0.y + up.y * lift;
+      v[i + 2] = p0.z + up.z * lift;
+    }
+  }
+  return c;
+}
+
+const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
+/** 按帧号找相邻两帧与比例（帧号已升序去重）。 */
+export function between<T extends { frame: number }>(xs: T[], f: number): [T, T, number] {
+  let k = xs.findIndex(x => x.frame > f);
+  if (k < 0) k = xs.length - 1;
+  const a = xs[Math.max(0, k - 1)], b = xs[k];
+  return [a, b, b.frame === a.frame ? 0 : clamp01((f - a.frame) / (b.frame - a.frame))];
+}
+/** 运镜关键帧：按 frame 升序、同帧取末项；少于一帧返回 null。 */
+export function cleanCamKeys(keys?: CameraKey[] | null): CameraKey[] | null {
+  if (!keys?.length) return null;
+  const by = new Map<number, CameraKey>();
+  for (const k of [...keys].sort((a, b) => a.frame - b.frame)) {
+    if (!Number.isFinite(k.frame) || !k.position || !k.target) continue;
+    by.set(k.frame, k); // 同帧取末
+  }
+  const out = [...by.values()].sort((a, b) => a.frame - b.frame);
+  return out.length ? out : null;
+}
+
+const pickSlug = (clips: { slug: string }[], want: string) =>
+  clips.find(c => c.slug === want)?.slug ?? clips.find(c => new RegExp(want, 'i').test(c.slug))?.slug ?? null;
+
+/**
+ * 真骨骼人偶：按 Sequence.rig 取模型与 clips（human、dragon 各自骨架），没有绑定时用目录里的 walk / idle / sit。
+ * 返回的 sample 按 t 确定性求值：顺播、倒拖、跳播都是从段起点按同一组段界重放到目标时刻。
+ */
+export async function buildRigDoll(o: {
+  catalog: Catalog; motion?: ResolvedMotion | null; rig?: Rig; heightM: number; color?: RGB | null; durationSec: number;
+}): Promise<RigDoll> {
+  const want: Rig = o.motion?.kind === 'sequence' ? o.motion.seq.rig : o.rig ?? 'human';
+  const rigEntry = o.catalog.rigs.find(r => r.rig === want);
+  if (!rigEntry) throw new Error(`目录里没有 ${want} 骨架。`);
+  const seq = o.motion?.kind === 'sequence' ? o.motion.seq : null;
+  if (seq) {
+    const missing = seq.steps.filter(s => !rigEntry.clips.some(c => c.slug === s.slug)).map(s => s.slug);
+    if (missing.length) throw new Error(`目录里找不到动作：${missing.join('、')}`);
+  }
+  const poses = o.motion?.kind === 'poses' ? o.motion.poses : null;
+  if (poses && !poses.length) throw new Error('这条动作没有姿态帧。');
+  // 没有绑定：走位段播 walk、停下播 idle、坐姿播 sit（目录里没有 sit 就回退 idle）
+  const fb = seq || poses ? null : {
+    walk: pickSlug(rigEntry.clips, 'walk'),
+    idle: pickSlug(rigEntry.clips, 'idle') ?? pickSlug(rigEntry.clips, 'stand'),
+    sit: pickSlug(rigEntry.clips, 'sit'),
+  };
+  // 回退动作按 key 逐条列（walk 与 idle 解析到同一个 slug 时两边各持一个 action）
+  const fbList: { key: 'walk' | 'idle' | 'sit'; slug: string }[] = fb
+    ? (['walk', 'idle', 'sit'] as const).flatMap(key => { const slug = fb[key]; return slug ? [{ key, slug }] : []; })
+    : [];
+  const slugs = seq ? seq.steps.map(s => s.slug) : fbList.map(x => x.slug);
+  const urls = [rigEntry.modelUrl, ...slugs.map(s => rigEntry.clips.find(c => c.slug === s)!.url)];
+  const taken: string[] = [];
+  const loaded: GLTF[] = [];
+  try {
+    for (const u of urls) { taken.push(u); loaded.push(await acquireGltf(u)); }
+  } catch (e) {
+    for (const u of taken) releaseGltf(u);
+    throw e as Error;
+  }
+  const [model, ...clipFiles] = loaded;
+  const inner = SkeletonUtils.clone(model.scene);
+  // 静止包围盒高度缩到 heightM，脚底落地
+  const bb = new THREE.Box3().setFromObject(inner), span = Math.max(.05, bb.max.y - bb.min.y);
+  const k = (o.heightM || 1.7) / span;
+  // 同样加在外层：inner 的 position 要留给动作 clip 的根轨道；Mesh2Motion 原生朝 +Z，旋 180° 对齐本舞台 facing=0 → -Z
+  const scaled = new THREE.Group();
+  scaled.add(inner); scaled.scale.setScalar(k); scaled.position.y = -bb.min.y * k; scaled.rotation.y = Math.PI;
+  // 着色前克隆材质：保留红衣 / 蓝衣的辨识度，几何与纹理仍共享
+  const mats: THREE.Material[] = [];
+  if (o.color) {
+    const col = new THREE.Color(o.color[0] / 255, o.color[1] / 255, o.color[2] / 255);
+    inner.traverse(x => {
+      const m = x as THREE.Mesh; if (!m.isMesh) return;
+      const list = Array.isArray(m.material) ? m.material : [m.material];
+      const next = list.map(src => { const c = (src as THREE.Material).clone(); const s = c as THREE.MeshStandardMaterial; if (s.color) s.color.copy(col); mats.push(c); return c; });
+      m.material = Array.isArray(m.material) ? next : next[0];
+    });
+  }
+  inner.traverse(x => { const m = x as THREE.Mesh; if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; } });
+  const root = new THREE.Group(); root.add(scaled);
+
+  const mixer = new THREE.AnimationMixer(inner);
+  const act = (g: GLTF, name: string) => {
+    const raw = g.animations[0]; if (!raw) return null;
+    const clip = stripRootMotion(raw, inner); clip.name = name;
+    const a = mixer.clipAction(clip); a.setLoop(THREE.LoopRepeat, Infinity); a.enabled = true;
+    return a;
+  };
+  // Sequence：同一 slug 的不同 step 各自持有 action
+  const segs = seq ? seq.steps.flatMap((s, i) => { const a = act(clipFiles[i], `${s.slug}#${i}`); return a ? [{ step: s, action: a, dur: Math.max(.1, s.durationSec) }] : []; }) : [];
+  const starts: number[] = []; let total = 0;
+  for (const s of segs) { starts.push(total); total += s.dur; }
+  const fbAct: Partial<Record<'walk' | 'idle' | 'sit', THREE.AnimationAction | null>> = {};
+  fbList.forEach((x, i) => { fbAct[x.key] = act(clipFiles[i], `${x.slug}@${x.key}`); });
+
+  // kalidokit：骨名映射 + 绑定姿态做基准，按真实帧间隔采样
+  const bones = poses ? (Object.keys(BONE_ALIASES).map(name => { const b = findBone(inner, name); return b ? { name, bone: b, rest: b.quaternion.clone() } : null; }).filter(Boolean) as { name: string; bone: THREE.Object3D; rest: THREE.Quaternion }[]) : [];
+  if (poses && !bones.length) {
+    mixer.stopAllAction(); mixer.uncacheRoot(inner);
+    for (const m of mats) m.dispose();
+    for (const u of taken) releaseGltf(u);
+    throw new Error('这条动作的骨名对不上 rig。');
+  }
+  const frames = poses ? [...poses].sort((a, b) => a.frame - b.frame) : [];
+  const qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), ea = new THREE.Euler(), eb = new THREE.Euler();
+
+  /** Sequence：从头按段界确定性推进到 T（含 crossFadeTo）。 */
+  const seekSeq = (T: number) => {
+    for (const s of segs) { s.action.stop(); s.action.reset(); }
+    mixer.setTime(0);
+    const end = Math.max(0, Math.min(total - 1e-4, T));
+    let cur = -1;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i], at = starts[i];
+      s.action.reset(); s.action.setEffectiveTimeScale(s.step.speed || 1); s.action.setEffectiveWeight(1); s.action.play();
+      if (cur >= 0) {
+        const blend = Math.min(Math.max(0, s.step.blendSec), s.dur);
+        if (blend > 0) segs[cur].action.crossFadeTo(s.action, blend, true);
+        else segs[cur].action.stop();
+      }
+      cur = i;
+      const step = Math.min(end, at + s.dur) - at;
+      mixer.update(Math.max(0, step));
+      if (end <= at + s.dur) break;
+    }
+  };
+  const sample = (d: Drive) => {
+    const t = clamp01(d.t);
+    if (segs.length) { seekSeq(t * total); return; }
+    if (frames.length) {
+      const f0 = frames[0].frame, f1 = frames[frames.length - 1].frame;
+      const [a, b, u] = between(frames, f0 + (f1 - f0) * t);
+      for (const { name, bone, rest } of bones) {
+        const va = a.euler[name], vb = b.euler[name] ?? va;
+        if (!va) { bone.quaternion.copy(rest); continue; } // 缺失关节取静止姿态
+        ea.set(va[0], va[1], va[2]); eb.set(vb[0], vb[1], vb[2]);
+        qa.setFromEuler(ea); qb.setFromEuler(eb); qa.slerp(qb, u);
+        bone.quaternion.copy(rest).multiply(qa);
+      }
+      return;
+    }
+    // 回退动作：走路 → 停下用权重平滑衔接（crossFade 的等效做法，但对任意 t 都是同一个结果）。
+    // 三条都一直 play，只改权重；mixer.setTime 会把每个 action 的时间归零再推到 t，拖回同一个 t 姿态一致。
+    const w = clamp01(d.walk);
+    const walk = fbAct.walk ?? null;
+    const still = (d.sitting ? fbAct.sit ?? null : null) ?? fbAct.idle ?? null;
+    for (const key of ['walk', 'idle', 'sit'] as const) {
+      const a = fbAct[key] ?? null; if (!a) continue;
+      if (!a.isRunning()) a.play();
+      a.setEffectiveWeight(a === walk ? (still ? w : 1) : a === still ? (walk ? 1 - w : 1) : 0);
+    }
+    mixer.setTime(Math.max(0, t) * Math.max(.1, o.durationSec));
+  };
+  sample({ t: 0, walk: 0, sitting: false });
+  return {
+    root, heightM: o.heightM,
+    sample,
+    dispose: () => {
+      mixer.stopAllAction(); mixer.uncacheRoot(mixer.getRoot() as THREE.Object3D);
+      root.removeFromParent(); root.clear();
+      for (const m of mats) m.dispose();
+      for (const u of taken) releaseGltf(u);
+    },
+  };
+}

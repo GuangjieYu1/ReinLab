@@ -3,10 +3,10 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CameraKey, Catalog, Sequence, V3, VaultPose } from '../../../../../packages/contracts/src/vault';
+import { acquireGltf, between, releaseGltf } from './stage-assets';
 
 export type Stage =
   | { kind: 'model'; url: string }
@@ -15,23 +15,22 @@ export type Stage =
   | { kind: 'camera'; keys: CameraKey[] };
 export type StepState = { index: number; t: number; total: number };
 
-const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
-const cache = new Map<string, Promise<GLTF>>();
-function load(url: string) {
-  let p = cache.get(url);
-  if (!p) { p = loader.loadAsync(url); p.catch(() => cache.delete(url)); cache.set(url, p); }
-  return p;
-}
-
 type World = {
   camera: THREE.PerspectiveCamera; controls: OrbitControls; content: THREE.Group;
   tick: ((dt: number) => void) | null; mixer: THREE.AnimationMixer | null; trash: { dispose: () => void }[];
+  /** 从 stage-assets 借的 GLTF 模板：清场时逐一还掉（引用计数归零才真 dispose）。 */ urls: string[];
 };
+/** 借一份共享模板（03 视口、录制也用同一个缓存）。 */
+async function load(w: World, url: string): Promise<GLTF> {
+  const g = await acquireGltf(url); w.urls.push(url); return g;
+}
 function clear(w: World) {
   w.mixer?.stopAllAction(); w.mixer = null; w.tick = null;
   w.content.clear();
   for (const x of w.trash) x.dispose();
   w.trash = [];
+  for (const u of w.urls) releaseGltf(u);
+  w.urls = [];
 }
 function frame(w: World, target: THREE.Vector3, dist: number) {
   w.controls.target.copy(target);
@@ -48,16 +47,8 @@ function normalize(obj: THREE.Object3D, size: number) {
 const css = (el: Element, name: string, fallback: string) => getComputedStyle(el).getPropertyValue(name).trim() || fallback;
 const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
 
-/** 按 24fps 帧号插值：返回相邻两帧与比例。 */
-function between<T extends { frame: number }>(xs: T[], f: number): [T, T, number] {
-  let k = xs.findIndex(x => x.frame > f);
-  if (k < 0) k = xs.length - 1;
-  const a = xs[Math.max(0, k - 1)], b = xs[k];
-  return [a, b, b.frame === a.frame ? 0 : Math.min(1, Math.max(0, (f - a.frame) / (b.frame - a.frame)))];
-}
-
 async function buildModel(w: World, url: string, alive: () => boolean) {
-  const gltf = await load(url);
+  const gltf = await load(w, url);
   if (!alive()) return;
   const obj = gltf.scene.clone(true), spin = new THREE.Group();
   const h = normalize(obj, 1.5);
@@ -72,7 +63,7 @@ async function buildSequence(w: World, seq: Sequence, catalog: Catalog, alive: (
   if (!rig) throw new Error(`目录里没有 ${seq.rig} 骨架。`);
   const missing = seq.steps.filter(s => !rig.clips.some(c => c.slug === s.slug)).map(s => s.slug);
   if (missing.length) throw new Error(`目录里找不到动作：${missing.join('、')}`);
-  const [model, ...clips] = await Promise.all([load(rig.modelUrl), ...seq.steps.map(s => load(rig.clips.find(c => c.slug === s.slug)!.url))]);
+  const [model, ...clips] = await Promise.all([load(w, rig.modelUrl), ...seq.steps.map(s => load(w, rig.clips.find(c => c.slug === s.slug)!.url))]);
   if (!alive()) return;
   const root = SkeletonUtils.clone(model.scene);
   const h = normalize(root, 1.8);
@@ -193,7 +184,7 @@ export default function VaultPreview({ stage, playing = true, onStep, onError }:
     const camera = new THREE.PerspectiveCamera(42, 1, .05, 200);
     const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true;
     const content = new THREE.Group(); scene.add(content);
-    world.current = { camera, controls, content, tick: null, mixer: null, trash: [] };
+    world.current = { camera, controls, content, tick: null, mixer: null, trash: [], urls: [] };
     const fit = () => { const w = el.clientWidth, h = el.clientHeight; if (w < 10 || h < 10) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); };
     const ro = new ResizeObserver(fit); ro.observe(el); fit();
     let raf = 0, last = performance.now();
