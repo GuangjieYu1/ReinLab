@@ -34,19 +34,35 @@ const ACCENT = 0xff7a1a;
 /** 动作的轻量指纹：kalidokit 的 poses 可能上千帧，不进 JSON 比对。 */
 const motionKey = (m?: ResolvedMotion | null) => !m ? '' : m.kind === 'sequence' ? `seq:${m.seq.rig}:${m.seq.steps.map(s => `${s.slug}/${s.durationSec}/${s.blendSec}/${s.speed}`).join(',')}` : `pose:${m.poses.length}:${m.poses[0]?.frame ?? 0}:${m.poses[m.poses.length - 1]?.frame ?? 0}`;
 
+/** 绕 Y 轴水平旋转向量（右手系，rad > 0 将 +Z 转往 +X）。 */
+const rotateY = (v: V3, rad: number): V3 => {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+};
+/** 把公共库运镜首帧的水平朝向对齐到当前镜头 eye → target 的水平朝向。 */
+const vaultCamYaw = (c: Cam, k0: CameraKey): number => {
+  const sx = c.target[0] - c.eye[0], sz = c.target[2] - c.eye[2];
+  const kx = k0.target[0] - k0.position[0], kz = k0.target[2] - k0.position[2];
+  if (Math.hypot(sx, sz) < 1e-4 || Math.hypot(kx, kz) < 1e-4) return 0;
+  return Math.atan2(sx, sz) - Math.atan2(kx, kz);
+};
+
 /**
  * 镜头在进度 t（0–1）时的机位。
- * 有公共库运镜：按 frame 升序（同帧取末）映射首末帧区间线性插值，再整条加上 offset = cam.eye − keys[0].position，
- * 让首帧眼点精准落在当前机位、轨迹位移和观察方向保持原样；单键为固定构图。
+ * 有公共库运镜：以当前镜头的 eye / target 为 t=0 锚点，把公共库首末帧间的相对位移绕 Y 轴对齐到当前镜头朝向，
+ * 让首帧精准落在本镜机位与看向点（不会因绝对朝向/绝对距离直接拍到房间墙面），同时保留原运镜的推拉摇移轨迹。
  * 没有运镜：沿用原来的平滑 eye/target → end 插值，没有 end 就固定。
  */
 export function camAt(c: Cam, t: number, vaultKeys?: CameraKey[] | null): View {
   const keys = cleanCamKeys(vaultKeys);
   if (keys) {
-    const off = sub(c.eye, keys[0].position), f0 = keys[0].frame, f1 = keys[keys.length - 1].frame;
-    if (keys.length === 1 || f1 <= f0) return { eye: add(keys[0].position, off), target: add(keys[0].target, off), fov: c.fov };
+    const k0 = keys[0], f0 = k0.frame, f1 = keys[keys.length - 1].frame;
+    if (keys.length === 1 || f1 <= f0) return { eye: c.eye, target: c.target, fov: c.fov };
+    const yaw = vaultCamYaw(c, k0);
     const [a, b, u] = between(keys, f0 + (f1 - f0) * clamp01(t));
-    return { eye: add(lerp3(a.position, b.position, u), off), target: add(lerp3(a.target, b.target, u), off), fov: c.fov };
+    const dEye = rotateY(sub(lerp3(a.position, b.position, u), k0.position), yaw);
+    const dTgt = rotateY(sub(lerp3(a.target, b.target, u), k0.target), yaw);
+    return { eye: add(c.eye, dEye), target: add(c.target, dTgt), fov: c.fov };
   }
   if (!c.end) return { eye: c.eye, target: c.target, fov: c.fov };
   const k = smooth(t); return { eye: lerp3(c.eye, c.end.eye, k), target: lerp3(c.target, c.end.target, k), fov: c.fov };
@@ -455,9 +471,9 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     };
     const keys = cleanCamKeys(p.scene.vaultCamKeys);
     if (keys) {
-      // 锚定后的橙色轨迹：整条平移到当前机位
-      const off = sub(p.cam.eye, keys[0].position);
-      line(keys.map(k => add(k.position, off)), ACCENT, .9);
+      // 锚定并对齐朝向后的橙色轨迹：首帧落在当前机位，方向对齐 eye → target
+      const yaw = vaultCamYaw(p.cam, keys[0]);
+      line(keys.map(k => add(p.cam!.eye, rotateY(sub(k.position, keys[0].position), yaw))), ACCENT, .9);
       const shot = new THREE.PerspectiveCamera(p.cam.fov, 16 / 9, .3, 1.6);
       const v = camAt(p.cam, p.t, keys);
       shot.position.set(...v.eye); shot.lookAt(v.target[0], v.target[1], v.target[2]); shot.updateMatrixWorld();

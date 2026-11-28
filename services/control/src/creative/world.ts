@@ -926,7 +926,10 @@ export function applyOps(
         break;
       }
       case 'shot.add': {
-        const shot = { ...op.shot, id: (op.shot as { id?: string }).id ?? ids() } as Shot;
+        const raw = { ...op.shot, id: (op.shot as { id?: string }).id ?? ids() } as Shot;
+        // 同轮先接受白模、后接受镜头：镜头提议里的 whiteboxVersion=0 自动对齐当前白模版本，不误报「依据旧了」
+        const box = raw.placeId && raw.whiteboxVersion === 0 ? currentWhitebox(next, raw.placeId) : null;
+        const shot = box ? { ...raw, whiteboxVersion: box.version } : raw;
         validateShotVaultBindings(shot);
         next.shots = [...((next.shots ?? []) as Shot[]), shot];
         push({ shot });

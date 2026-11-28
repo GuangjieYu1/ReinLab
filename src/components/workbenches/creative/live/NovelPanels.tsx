@@ -101,12 +101,23 @@ export function OutlineEditor({ work, snap, save, busy, onDirty }: { work: Work;
 }
 
 const REF_ZH: Record<NonNullable<CreativeViewing['ref']>['kind'], string> = { place: '地点', person: '人物', event: '事件', rule: '规则', scene: '场景', shot: '镜头', asset: '素材' };
-/** 后端随这一句注入的上下文（41 第一批）：档案变动 / 看板现状 / 作者正在看。返回它属于哪一栏，不是就返回 null。 */
+/** 后端随这一句注入的上下文（41/44）：档案变动 / 看板现状 / 作者正在看 / 素材索引 / 作者点名素材。归并进折叠上下文条，不把注入正文刷进聊天气泡。 */
 export function contextPart(text: string): { field: 'items' | 'board' | 'viewing'; value: string[] } | null {
   const t = text.trim();
   if (t.startsWith('档案变动：')) return { field: 'items', value: t.slice(5).replace(/。$/, '').split('；').map(x => x.trim()).filter(Boolean) };
   if (t.startsWith('作者正在看：')) return { field: 'viewing', value: [t.slice(6).trim()] };
   if (t.startsWith('看板现状：')) return { field: 'board', value: [t.slice(5).trim()] };
+  if (t.startsWith('素材索引：')) {
+    const n = t.split('\n').slice(1).filter(l => l.trim() && !l.trim().startsWith('…')).length;
+    return { field: 'items', value: [n ? `已附档案素材索引（${n} 份）` : '已附档案素材索引'] };
+  }
+  if (t.startsWith('作者点名素材：')) {
+    const names = t.split('\n').slice(1).map(l => {
+      const m = /^-\s*(?:\[公共库\s+[^\]]+\]\s*)?([^（：\n]+)/.exec(l.trim());
+      return m ? `@ ${m[1].trim()}` : '';
+    }).filter(Boolean);
+    return { field: 'items', value: names.length ? names : ['已附点名素材'] };
+  }
   return null;
 }
 

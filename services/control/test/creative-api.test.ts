@@ -4125,4 +4125,20 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     expect(String(bound.id)).toBe(String(base.id));
     expect(String(bound.id)).toBe("sh-prompt");
   });
+
+  it("同轮先接受白模再接受镜头：whiteboxVersion=0 自动对齐到最新白模版本，不误报旧依据", () => {
+    let document = emptyDocument("§44-wb");
+    document = apply(document, [{
+      op: "whitebox.prim.add",
+      placeId: "p43",
+      prim: { id: "prim-1", kind: "box", c: [0, 0, 0], s: [1, 1, 1], label: "书桌" },
+    }]).next;
+    expect(currentWhitebox(document, "p43")?.version).toBe(1);
+    document = apply(document, [{
+      op: "shot.add",
+      shot: { ...shotDraft(), id: "sh-same-round", whiteboxVersion: 0 },
+    }]).next;
+    const shot = (document.shots as Shot[]).find((item) => item.id === "sh-same-round")!;
+    expect(shot.whiteboxVersion).toBe(1);
+  });
 });

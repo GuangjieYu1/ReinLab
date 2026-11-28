@@ -498,7 +498,11 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const hard = conflicts.filter(c => c.severity === 'hard').length, sus = conflicts.length - hard;
   const pending = snap?.proposals.length ?? 0;
   const empty = snap && !snap.entities.length && !snap.events.length;
-  const title = snap?.world.title ?? dossier?.title ?? '世界观';
+  const title = dossier?.title || snap?.world.title || '世界观';
+  useEffect(() => {
+    if (dossier?.title && snap && snap.world.title !== dossier.title)
+      setSnap(s => s ? { ...s, world: { ...s.world, title: dossier.title } } : s);
+  }, [dossier?.title, snap?.world.title]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 42：公共资产库按账号、不依赖世界观快照，放在快照分支之前；快照没到只禁用「引用到当前档案」。
   const carry = (c: Carry) => {

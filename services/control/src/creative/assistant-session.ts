@@ -560,7 +560,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                   properties: {
                     entityId: { type: 'string' },
                     at: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是人物脚下位置，y 是高度（0 到层高）' },
-                    facing: { type: 'number' },
+                    facing: { type: 'number', description: '人物朝向角度（度，俯视顺时针）：0 = 朝 -Z（北），90 = 朝 +X（东），180 = 朝 +Z（南），270 = 朝 -X（西）' },
                     pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
                     motionVaultId: { type: 'string', description: '用附件行首的公共库 动作 vaultId；每位演员各自归属' },
                   },

@@ -62,21 +62,26 @@ export default function WorkbenchStudio() {
   // 切档案时先清掉旧档案再打开新的：工作台不能带着上一份档案的数据重新挂载（精读适配器按档案 id 建）
   const switchTo = useCallback((id: string) => { setDossier(null); setStatus('loading'); setPlace(p => ({ ...p, dossierId: id, file: demoIndex(id, 0) })); setMenu(false); }, []);
 
-  // 从入口的空槽进来（new=1）：用户点了「继续工作」就是明确要新建，建一份空档案。
+  // 从入口的空槽进来（new=1）：用户点了「继续工作」就是明确要新建，建一份空档案；创建期间阻止 resume 抢跑落回旧档案。
   const wantsNew = useRef(new URLSearchParams(window.location.search).get('new') === '1');
+  const creatingNew = useRef(wantsNew.current);
   useEffect(() => {
     if (!wantsNew.current) return;
     wantsNew.current = false;
+    creatingNew.current = true;
     const url = new URL(window.location.href); url.searchParams.delete('new'); window.history.replaceState(null, '', url.pathname + url.search);
-    void dossiers().create({ bench }).then(d => switchTo(d.id), () => setStatus('none'));
+    void dossiers().create({ bench }).then(
+      d => { creatingNew.current = false; switchTo(d.id); },
+      () => { creatingNew.current = false; setStatus('none'); },
+    );
   }, [bench, switchTo]);
   // 没指定档案：续上次；mock 下退回原来的示例档案；live 下没有就显示空状态，不自动建档。
   useEffect(() => {
-    if (dossierId || wantsNew.current) return;
+    if (dossierId || wantsNew.current || creatingNew.current) return;
     let off = false;
     setStatus('loading');
     dossiers().resume(bench).then(d => {
-      if (off) return;
+      if (off || creatingNew.current) return;
       if (d) setPlace(p => ({ ...p, dossierId: d.id, file: demoIndex(d.id, p.file) }));
       else if (dossiers().kind === 'mock') setPlace(p => ({ ...p, dossierId: `mock-${bench}-${p.file}` }));
       else { setDossier(null); setStatus('none'); }

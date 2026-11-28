@@ -234,7 +234,7 @@
 .wb .en-id .wb-crumb-file em { grid-column:1 / -1; justify-self:start; font:800 11px/1 var(--rh-f-display); font-stretch:125%; padding:3px 5px; background:var(--rh-paper); color:var(--rh-ink); }
 .wb .en-id .wb-crumb-file span { font:600 12.5px/1 var(--rh-f-ui); max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .wb .en-id .wb-crumb-file b { font-size:9px; color:#9a9792; }
-.wb .en-id .wb-crumb-file:hover, .en-id .wb-crumb-file[aria-expanded='true'] { background:#2a2827; box-shadow:none; }
+.wb .en-id .wb-crumb-file:hover, .wb .en-id .wb-crumb-file[aria-expanded='true'] { background:#2a2827; color:var(--rh-paper); box-shadow:none; }
 .wb .en-id .wb-menu { top:calc(100% + 10px); left:0; z-index:60; min-width:260px; padding:6px; background:var(--rh-white); color:var(--rh-ink); box-shadow:var(--rh-shadow), 0 0 0 1px var(--rh-ink); }
 .wb .en-id .wb-menu > span { display:block; padding:6px 8px 8px; font:400 10px/1 var(--rh-f-mono); letter-spacing:.14em; color:var(--rh-ink-4); border-bottom:1px solid var(--rh-line-2); }
 .wb .en-id .wb-menu button { display:flex; align-items:center; gap:10px; width:100%; padding:9px 8px; border:0; background:none; text-align:left; font-size:12.5px; }
