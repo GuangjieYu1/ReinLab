@@ -6,6 +6,7 @@ import type { CreativeOp, Entity, Proposal, Shot } from "@reinlab/contracts";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/api/app";
@@ -3197,6 +3198,301 @@ describe("MVP-3 3A：白模与镜头", () => {
       expect(pendingBoundary).toMatchObject({ ok: true });
       expect((await proposals("shots", pendingRun)).length).toBe(1);
     });
+
+    it("白模提议的 vaultModelId：合法写回、缺省不动、非法不产生部分提议", async () => {
+      const run = await start();
+      const countOf = async () => (await proposals("whitebox", run)).length;
+      const invalid = await tool(run, "propose_whitebox", {
+        placeId: harborId,
+        items: [{ key: "坏模型", label: "坏模型", kind: "box", size: [1, 1, 1], relations: [], vaultModelId: "not-a-uuid" }],
+      });
+      expect(invalid).toMatchObject({ ok: false, refs: [] });
+      expect(invalid.text).toContain("items[0].vaultModelId");
+      expect(await countOf()).toBe(0);
+
+      const modelA = randomUUID();
+      const modelB = randomUUID();
+      const valid = await tool(run, "propose_whitebox", {
+        placeId: harborId,
+        items: [
+          { key: " 模型甲 ", label: "模型甲", kind: "box", size: [1, 1, 1], relations: [], vaultModelId: modelA },
+          { key: "模型乙", label: "模型乙", kind: "cylinder", size: [0.3, 0.8, 0], relations: [], vaultModelId: modelB },
+          { key: "无绑定", label: "无绑定", kind: "box", size: [0.4, 0.4, 0.4], relations: [] },
+        ],
+      });
+      expect(valid).toMatchObject({ ok: true });
+      const pending = (await proposals("whitebox", run)).filter((item) => item.status === "pending");
+      expect(pending).toHaveLength(1);
+      const prims = pending[0]!.ops
+        .filter((op) => op.op === "whitebox.prim.add")
+        .map((op) => (op as unknown as { prim: Record<string, any> }).prim);
+      const byKey = new Map(prims.map((prim) => [prim.key, prim]));
+      expect(byKey.get("模型甲")?.vaultModelId).toBe(modelA);
+      expect(byKey.get("模型乙")?.vaultModelId).toBe(modelB);
+      expect(byKey.get("无绑定")?.vaultModelId).toBeUndefined();
+      expect(prims.filter((prim) => prim.from === "shell").every((prim) => prim.vaultModelId === undefined)).toBe(true);
+    });
+
+    it("白模模板件不继承 vaultModelId", async () => {
+      const name = `宽房-${randomUUID().slice(0, 8)}`;
+      await apply([
+        {
+          op: "entity.add",
+          entity: {
+            kind: "place", name, aliases: [],
+            place: {
+              level: "room", parentId: null, geo: null, geoCertainty: "unlocated", connects: [],
+              room: { outline: [[-15, -15], [15, -15], [15, 15], [-15, 15]], height: 4, origin: null, heading: 0 },
+            },
+          },
+        },
+      ]);
+      const snapshot = await (await api(worldPath())).json();
+      const widePlace = snapshot.entities.find((item: Entity) => item.name === name)?.id;
+      expect(widePlace).toBeTruthy();
+      const run = await start({ placeId: widePlace });
+      const model = randomUUID();
+      const result = await tool(run, "propose_whitebox", {
+        placeId: widePlace,
+        template: "客栈门厅",
+        items: [{ key: "额外模型", label: "额外模型", kind: "box", size: [1, 1, 1], relations: [], vaultModelId: model }],
+      });
+      expect(result).toMatchObject({ ok: true });
+      const [pending] = (await proposals("whitebox", run)).filter((item) => item.status === "pending");
+      const prims = pending!.ops
+        .filter((op) => op.op === "whitebox.prim.add")
+        .map((op) => (op as unknown as { prim: Record<string, any> }).prim);
+      expect(prims.find((prim) => prim.id === "layout:额外模型")?.vaultModelId).toBe(model);
+      expect(prims.filter((prim) => String(prim.key ?? "").startsWith("template:")).every((prim) => prim.vaultModelId === undefined)).toBe(true);
+    });
+
+    it("镜头提议的公共库字段：合法归属、缺省不动、非法整表拒绝", async () => {
+      const run = await start({ placeId: harborId });
+      const countOf = async () => (await proposals("shots", run)).length;
+      const badCamera = await tool(run, "propose_shots", {
+        placeId: harborId,
+        emptyShot: true,
+        shots: [{ n: 1, action: "坏运镜", camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0], vaultCameraId: "not-a-uuid" } }],
+      });
+      expect(badCamera).toMatchObject({ ok: false, refs: [] });
+      expect(badCamera.text).toContain("shots[0].camera.vaultCameraId");
+      expect(await countOf()).toBe(0);
+
+      const badMotion = await tool(run, "propose_shots", {
+        placeId: harborId,
+        shots: [{
+          n: 1, action: "坏动作",
+          cast: [{ entityId: randomUUID(), at: [0, 0, -1], motionVaultId: 42 }],
+          camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0] },
+        }],
+      });
+      expect(badMotion).toMatchObject({ ok: false, refs: [] });
+      expect(badMotion.text).toContain("shots[0].cast[0].motionVaultId");
+      expect(await countOf()).toBe(0);
+
+      const cameraA = randomUUID();
+      const motionA = randomUUID();
+      const motionB = randomUUID();
+      const valid = await tool(run, "propose_shots", {
+        placeId: harborId,
+        shots: [
+          {
+            n: 1, action: "多演员镜头",
+            cast: [
+              { entityId: randomUUID(), at: [0, 0, -1], motionVaultId: motionA },
+              { entityId: randomUUID(), at: [1, 0, 0], motionVaultId: motionB },
+            ],
+            camera: { eye: [1, 1.6, 2], target: [0, 1.2, 0], vaultCameraId: cameraA },
+          },
+          {
+            n: 2, action: "缺省镜头",
+            cast: [{ entityId: randomUUID(), at: [-1, 0, 0] }],
+            camera: { eye: [0, 1.6, 2], target: [0, 1.2, 0] },
+          },
+        ],
+      });
+      expect(valid).toMatchObject({ ok: true });
+      const pending = (await proposals("shots", run)).filter((item) => item.status === "pending");
+      expect(pending).toHaveLength(1);
+      const shots = pending[0]!.ops
+        .filter((op) => op.op === "shot.add")
+        .map((op) => (op as unknown as { shot: Record<string, any> }).shot);
+      const first = shots.find((shot) => shot.n === 1)!;
+      const second = shots.find((shot) => shot.n === 2)!;
+      expect(first.camera.vaultCameraId).toBe(cameraA);
+      expect(first.cast[0].motionVaultId).toBe(motionA);
+      expect(first.cast[1].motionVaultId).toBe(motionB);
+      expect(second.camera.vaultCameraId).toBeUndefined();
+      expect(second.cast[0].motionVaultId).toBeUndefined();
+    });
+  });
+});
+
+describe("公共库跨面引用：附件进入模型上下文", () => {
+  let contextApp: typeof app;
+  let contextDossier = "";
+  let vaultRoot = "";
+  let vaultMirror = "";
+  let lastPrompt = "";
+  const submit = vi.fn<KernelService["submit"]>(async (_account, id, input) => {
+    lastPrompt = input?.prompt ?? "";
+    return { runId: id, sessionId: "context-session", resume: false };
+  });
+  const json = (path: string, body: unknown) =>
+    contextApp.request(path, {
+      method: "POST",
+      headers: headers(cookieA, randomUUID()),
+      body: JSON.stringify(body),
+    });
+
+  beforeAll(async () => {
+    vaultRoot = await mkdtemp(join(tmpdir(), "reinlab-context-vault-"));
+    vaultMirror = await mkdtemp(join(tmpdir(), "reinlab-context-mirror-"));
+    contextDossier = randomUUID();
+    await admin.query(
+      "insert into dossier(id,account_id,bench,title,workspace_path) values($1::uuid,$2,'creative',$3,$4)",
+      [contextDossier, A, "跨面引用上下文", "/data/dossiers/" + contextDossier],
+    );
+    contextApp = await createApp({
+      pool,
+      auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
+      kernel: { submit } as unknown as KernelService,
+      creativeVault: { root: vaultRoot, mirrorRoot: vaultMirror },
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(vaultRoot, { recursive: true, force: true });
+    await rm(vaultMirror, { recursive: true, force: true });
+  });
+
+  const createVault = async (input: { name: string; prompt: string; content: Record<string, unknown> }) => {
+    const res = await json("/v1/creative/vault/assets", { name: input.name, tags: [], prompt: input.prompt, content: input.content });
+    expect(res.status).toBe(201);
+    return (await res.json()) as { id: string; type: string; name: string };
+  };
+  const pin = async (vaultId: string) => {
+    const res = await json(`/v1/creative/worlds/${contextDossier}/vault-refs`, { vaultId });
+    expect(res.status).toBe(201);
+    return (await res.json()) as { assetId: string; versionId: string };
+  };
+  const startRun = async (attach: { assetId: string; versionId: string }[]) => {
+    const res = await json("/v1/kernel/runs", { dossierId: contextDossier, query: "读一下这些附件", mode: "creative_advisor", attach });
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { id: string }).id;
+  };
+  const queryOf = async (id: string) =>
+    (await admin.query<{ query: string }>("select input->>'query' as query from run where id=$1", [id])).rows[0]!.query;
+  const attachLines = (query: string) => {
+    const tail = query.split("作者点名素材：")[1];
+    return tail ? tail.split("\n\n")[0]!.split("\n").filter((line) => line.startsWith("- ")) : [];
+  };
+  const longText = (start: number, length: number) =>
+    Array.from({ length }, (_, index) => String.fromCharCode(start + (index % 1800))).join("");
+
+  it("新引用带类型与 UUID，摘录 2400 字且前缀不占预算；普通附件没有公共库标记", async () => {
+    const tag = randomUUID().slice(0, 8);
+    const asset = await createVault({
+      name: `公共库人物-${tag}`,
+      prompt: longText(0x4e00, 3200),
+      content: { type: "character" },
+    });
+    const ref = await pin(asset.id);
+    const detail = (await (await contextApp.request(`/v1/creative/assets/${ref.assetId}`, { headers: headers() })).json()) as {
+      name: string;
+      path: string;
+      versionList: { id: string; n: number; body: string | null }[];
+    };
+    const folded = detail.versionList[0]!.body!.replace(/\s+/g, " ");
+
+    const normalName = `普通附件-${tag}`;
+    const normalBody = longText(0x3400, 2600);
+    const folder = (
+      await admin.query<{ id: string }>(
+        `insert into asset_folder(dossier_id,bench,path,label,depth,fixed,accepts,sort)
+         values($1,'creative','普通附件','普通附件',1,false,'{}',0)
+         on conflict (dossier_id,path) do update set label=excluded.label
+         returning id`,
+        [contextDossier],
+      )
+    ).rows[0]!.id;
+    const normalId = (
+      await admin.query<{ id: string }>(
+        `insert into asset(dossier_id,folder_id,name,kind,source,status)
+         values($1,$2,$3,'text','user','active') returning id`,
+        [contextDossier, folder, normalName],
+      )
+    ).rows[0]!.id;
+    const normalVersion = randomUUID();
+    await admin.query(
+      `insert into asset_version(id,asset_id,n,storage,body,mime,view,actor,cost_known)
+       values($1,$2,1,'inline',$3,'text/plain','正文','system',false)`,
+      [normalVersion, normalId, normalBody],
+    );
+    await admin.query("update asset set current_version_id=$2 where id=$1", [normalId, normalVersion]);
+
+    const runId = await startRun([
+      { assetId: ref.assetId, versionId: ref.versionId },
+      { assetId: normalId, versionId: normalVersion },
+    ]);
+    const lines = attachLines(await queryOf(runId));
+    expect(lines).toHaveLength(2);
+
+    const publicLine = lines.find((line) => line.includes(`vaultId=${asset.id}`))!;
+    expect(publicLine).toContain(`[公共库 character · vaultId=${asset.id}]`);
+    expect(publicLine).toContain(asset.name);
+    expect(publicLine).toContain("v1");
+    expect(publicLine).toContain(detail.path);
+    expect(publicLine.endsWith(folded.slice(0, 2400))).toBe(true);
+    expect(publicLine).not.toContain(folded.slice(0, 2401));
+    const prefix = publicLine.slice(0, publicLine.length - 2400);
+    expect(prefix.endsWith("：")).toBe(true);
+    expect(prefix).toContain(asset.name);
+    expect(prefix.length).toBeGreaterThan(20);
+
+    const normalLine = lines.find((line) => line.includes(normalName))!;
+    expect(normalLine).not.toContain("[公共库");
+    expect(normalLine.endsWith(normalBody.slice(0, 2400))).toBe(true);
+    expect(normalLine).not.toContain(normalBody.slice(0, 2401));
+
+    // 续聊共用同一段附件上下文。
+    lastPrompt = "";
+    const next = await json(`/v1/kernel/runs/${runId}/messages`, {
+      query: "继续",
+      attach: [{ assetId: ref.assetId, versionId: ref.versionId }],
+    });
+    expect(next.status).toBe(202);
+    expect(lastPrompt).toContain(`[公共库 character · vaultId=${asset.id}]`);
+    expect(lastPrompt).toContain(folded.slice(0, 2400));
+  });
+
+  it("旧引用正文没有 ID 首行也能命中；指定历史版本取档案版本", async () => {
+    const tag = randomUUID().slice(0, 8);
+    const asset = await createVault({
+      name: `公共库场景-${tag}`,
+      prompt: longText(0x5f00, 400),
+      content: { type: "scene" },
+    });
+    const ref = await pin(asset.id);
+    const before = (await (await contextApp.request(`/v1/creative/assets/${ref.assetId}`, { headers: headers() })).json()) as {
+      versionList: { id: string; body: string | null }[];
+    };
+    const withoutId = before.versionList[0]!.body!.split("\n").slice(1).join("\n");
+    await admin.query("update asset_version set body=$2 where id=$1", [ref.versionId, withoutId]);
+    const newer = randomUUID();
+    await admin.query(
+      `insert into asset_version(id,asset_id,n,storage,body,mime,view,actor,cost_known)
+       values($1,$2,2,'inline','新版正文不应被选中','text/plain','公共库引用','system',false)`,
+      [newer, ref.assetId],
+    );
+    await admin.query("update asset set current_version_id=$2 where id=$1", [ref.assetId, newer]);
+
+    const runId = await startRun([{ assetId: ref.assetId, versionId: ref.versionId }]);
+    const [line] = attachLines(await queryOf(runId));
+    expect(line).toContain(`[公共库 scene · vaultId=${asset.id}]`);
+    expect(line).toContain("公共库引用：");
+    expect(line).toContain(withoutId.replace(/\s+/g, " ").slice(0, 2400));
+    expect(line).not.toContain("新版正文不应被选中");
   });
 });
 

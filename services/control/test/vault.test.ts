@@ -1516,7 +1516,10 @@ describe("引用到 41 档案与占用/恢复联动", () => {
 
     const second = await post(`/v1/creative/worlds/${dossierA}/vault-refs`, { vaultId });
     expect(second.status).toBe(200);
-    expect(await second.json()).toEqual(ref);
+    const secondRef = await second.json();
+    expect(secondRef).toEqual(ref);
+    expect(secondRef.assetId).toBe(ref.assetId);
+    expect(secondRef.versionId).toBe(ref.versionId);
 
     const detail = (await (await api(`/v1/creative/vault/assets/${vaultId}`)).json()) as VaultAsset;
     expect(detail.refs).toEqual([expect.objectContaining({ dossierId: dossierA, assetId: localAssetId, versionId })]);
@@ -1526,6 +1529,8 @@ describe("引用到 41 档案与占用/恢复联动", () => {
     const body = await assetDetail.json();
     expect(body.versions).toBe(1);
     expect(body.versionList[0].storage ?? body.versionList[0].mime).toBeTruthy();
+    expect(String(body.versionList[0].body).split("\n")[0]).toBe(`公共库 ID：${vaultId}`);
+    expect(body.versionList[0].body).toContain("公共库引用：可引用角色");
   });
 
   it("他人档案不能引用本人公共资产", async () => {

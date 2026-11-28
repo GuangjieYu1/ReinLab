@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing } from '../../../../../packages/contracts/src/creative';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
-import AgentDock, { type DockEvent, type AssetPick } from '../../AgentDock';
+import AgentDock, { type DockEvent, type AssetPick, type AssetAt, type DockHandoff } from '../../AgentDock';
 import type { CreativeAdapter } from './adapter';
 
 export const money = (c: { value: number | null; known: boolean }) => c.known && c.value != null ? `¥${c.value.toFixed(3)}` : '用量未知';
@@ -110,9 +110,14 @@ export function contextPart(text: string): { field: 'items' | 'board' | 'viewing
   return null;
 }
 
+/** 44：LiveWorld 传给小说、视频面的 @ 候选与一次性交接，原样转给 CreativeAssistant。 */
+export type DockBridge = { assetAt: AssetAt; handoff: DockHandoff | null; onHandoffConsumed: (id: string) => void };
+
 type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director';
 const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演' };
-export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+  /** 44：本地素材 + 公共库的 @ 候选（LiveWorld 统一准备）。 */ assetAt?: AssetAt;
+  /** 44：从公共资产库「带去使用」的一次性交接。 */ handoff?: DockHandoff | null; onHandoffConsumed?: (id: string) => void;
   /** 41：作者此刻正在看的对象，随每一句一起送给助手。 */ viewing?: CreativeViewing | null; adapter: CreativeAdapter; workId?: string; sceneId?: string; onUpdate: () => void;
   /** §14.9：拆解逐镜的 focus（按到达顺序）。每写完一镜，对话里就多一行，不用等整轮回复。 */ focusLog?: BoardFocus[];
   /** §14.10：后台拆解拆好 / 失败（creative.ref）。 */ refLog?: RefEvent[];
@@ -251,7 +256,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} assetAt={assetAt} handoff={handoff} onHandoffConsumed={onHandoffConsumed} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
       {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
       <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;

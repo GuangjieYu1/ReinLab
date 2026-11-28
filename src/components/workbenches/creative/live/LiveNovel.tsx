@@ -4,16 +4,19 @@ import BenchFrame from '../../BenchFrame';
 import Explorer, { type ExplorerView } from '../../engineering/Explorer';
 import type { BenchProps } from '../../WorkbenchStudio';
 import { CreativeError, type CreativeAdapter } from './adapter';
-import { batchable, CreativeAssistant, editOf, EventPicker, kinds, money, OutlineEditor, ProposalCard } from './NovelPanels';
+import { batchable, CreativeAssistant, editOf, EventPicker, kinds, money, OutlineEditor, ProposalCard, type DockBridge } from './NovelPanels';
 import type { Sel } from './Panels';
 import './novel-live.css';
 
 type Target = { workId: string; sceneId?: string; chapterId?: string; para?: number };
-export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault, initial, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onWorld: (s?: Sel) => void; onVideo?: () => void; onVault?: () => void; initial?: Target }) {
+export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault, initial, dock, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onWorld: (s?: Sel) => void; onVideo?: () => void; onVault?: () => void; initial?: Target;
+  /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
   const [entry] = useState<Target | undefined>(() => { if (initial) return initial; try { return JSON.parse(localStorage.getItem(`creative-selection:${snapshot.world.id}`) ?? 'null') ?? undefined; } catch { return undefined; } });
   const [works, setWorks] = useState<Work[]>([]), [work, setWork] = useState<Work | null>(null), [workId, setWorkId] = useState(entry?.workId ?? '');
   const [sceneId, setSceneId] = useState(entry?.sceneId ?? ''), [snap, setSnap] = useState(snapshot);
-  const [panel, setPanel] = useState<'scene' | 'props' | 'assistant'>('scene'), [view, setView] = useState<'text' | 'outline' | 'import' | 'beats'>('text');
+  const [panel, setPanel] = useState<'scene' | 'props' | 'assistant'>(() => dock?.handoff ? 'assistant' : 'scene'), [view, setView] = useState<'text' | 'outline' | 'import' | 'beats'>('text');
+  // 44：交接来了先展开写作助手，展开后才把交接交给输入框
+  useEffect(() => { if (dock?.handoff) setPanel('assistant'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const [xp, setXp] = useState(true), [xpView, setXpView] = useState<ExplorerView>('files');
   const [error, setError] = useState(''), [busy, setBusy] = useState(false), [selected, setSelected] = useState<string[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]), [next, setNext] = useState<string | null>(null), [filters, setFilters] = useState<Record<string, string>>({});
@@ -174,7 +177,8 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
         {panel === 'props' && <><div className="cw-pane cw-form cn-filters"><label>种类<select value={filters.kind ?? ''} onChange={e => setFilters({ ...filters, kind: e.target.value })}><option value="">全部</option>{['entity', 'event', 'merge', 'relation', 'rule', 'map_edit', 'route', 'itinerary', 'text_edit'].map(k => <option key={k} value={k}>{kinds[k]}</option>)}</select></label><label>批次<select value={filters.batchId ?? ''} onChange={e => setFilters({ ...filters, batchId: e.target.value })}><option value="">全部批次</option>{batches.map((b, i) => <option key={b.id} value={b.id}>{b.label ?? `第 ${i + 1} 批`} · {b.n} 条</option>)}</select></label><select aria-label="疑点筛选" value={filters.doubt ?? ''} onChange={e => setFilters({ ...filters, doubt: e.target.value })}><option value="">全部疑点状态</option><option value="true">有疑点</option><option value="false">无疑点</option></select><select aria-label="处理状态" value={filters.status ?? ''} onChange={e => setFilters({ ...filters, status: e.target.value })}><option value="">待处理</option>{['accepted', 'rejected', 'deferred'].map(s => <option key={s} value={s}>{{ accepted: '已接受', rejected: '已拒绝', deferred: '暂缓' }[s]}</option>)}</select>
           <button className="rh-btn" disabled={busy || !proposals.some(batchable)} onClick={() => void act(async () => { const ps = proposals.filter(batchable).slice(0, 40); const s = await adapter.load(); await adapter.ops(s.world.revision, ps.map(p => ({ op: 'proposal.decide' as const, id: p.id, decision: 'accepted' as const }))); await refresh(); })}>接受当前列表明确项（最多 40 条）</button></div>
           {proposals.map(p => <ProposalCard key={p.id} proposal={p} busy={busy} decide={decide} acceptText={acceptText} source={showSource} />)}{!proposals.length && <p className="cw-pane">没有符合条件的提议。</p>}{next && <button className="rh-btn" onClick={() => void loadProposals(next).catch(e => setError(e.message))}>加载更多</button>}</>}
-        <div className="cw-dock" hidden={panel !== 'assistant'}><CreativeAssistant adapter={adapter} viewing={{ face: 'novel', ...(scene ? { ref: { kind: 'scene' as const, id: scene.id, label: scene.title } } : {}) }} workId={workId || undefined} sceneId={sceneId || undefined} onUpdate={() => void refresh().catch(e => setError(e.message))} /></div>
+        <div className="cw-dock" hidden={panel !== 'assistant'}><CreativeAssistant adapter={adapter} viewing={{ face: 'novel', ...(scene ? { ref: { kind: 'scene' as const, id: scene.id, label: scene.title } } : {}) }} workId={workId || undefined} sceneId={sceneId || undefined} onUpdate={() => void refresh().catch(e => setError(e.message))}
+          assetAt={dock?.assetAt} handoff={panel === 'assistant' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed} /></div>
       </div></aside>
     </div>
   </BenchFrame>;

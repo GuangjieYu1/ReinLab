@@ -125,4 +125,10 @@
 .vt-beats button[aria-selected=true] { background:var(--rh-ink); border-color:var(--rh-ink); color:var(--rh-paper); } .vt-beats button[aria-selected=true] small { color:var(--rh-accent); }
 .vt-foot { flex:0 0 auto; display:flex; flex-wrap:wrap; gap:6px; padding:10px 16px; border-top:1px solid var(--rh-ink); background:var(--rh-paper); }
 .vt-foot .vt-danger { margin-left:auto; border-color:var(--rh-danger); color:var(--rh-danger); }
+/* 44：带去使用 · 紧凑动作组，占 footer 第二行 */
+.vt-carry { flex:1 1 100%; display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding-top:6px; border-top:1px dashed var(--rh-line); }
+.vt-carry .rh-micro { margin-right:4px; }
+.vt-carry .rh-btn { padding:3px 8px; font-size:12px; }
+.vt-carry .rh-btn:disabled { opacity:.45; cursor:default; }
+.vt-carry .vt-note { flex:1 1 100%; }
 .vt .rh-btn:disabled { opacity:.4; cursor:not-allowed; }

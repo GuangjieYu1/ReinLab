@@ -8,7 +8,7 @@ import { CreativeError, type CreativeAdapter } from './adapter';
 import { ProposalBar } from './Board';
 import { exportGlb } from './gltf';
 import { innLobbyTemplate } from './furniture';
-import { CreativeAssistant } from './NovelPanels';
+import { CreativeAssistant, type DockBridge } from './NovelPanels';
 import { fileUrl } from './PersonLook';
 import { recordShot, Viewport3, type Doll, type Mark, type Scene3, type ViewportHandle } from './Viewport3';
 import { catalogOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
@@ -77,7 +77,8 @@ function resolveAsset(a: VaultAsset, type: VaultType): Bound {
 const bindName = (b?: Bound) => b?.ok ? b.name : null;
 const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
 
-export default function LiveVideo({ adapter, snapshot, onFace, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void }) {
+export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
+  /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
   const [snap, setSnap] = useState(snapshot); const snapRef = useRef(snap); snapRef.current = snap;
   const [works, setWorks] = useState<Work[]>([]), [workId, setWorkId] = useState(''), [work, setWork] = useState<Work | null>(null), [sceneId, setSceneId] = useState('');
   const [takes, setTakes] = useState<ShotTake[]>([]), [cut, setCut] = useState<SceneCut | null>(null);
@@ -85,8 +86,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
-  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>('shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
+  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
+  // 44：交接来了先展开导演，展开后才把交接交给输入框
+  useEffect(() => { if (dock?.handoff) setTab('director'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const vp = useRef<ViewportHandle>(null);
   const primDraft = useRef<{ id: string; c: V3 } | null>(null), [primMove, setPrimMove] = useState<{ id: string; c: V3 } | null>(null);
   const [refLog, setRefLog] = useState<RefEvent[]>([]); // §14.10：后台拆好 / 失败，导演对话里补一行
@@ -386,7 +389,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, ...props }: Bench
           {editable && <p className="cw-muted">在视口里拖人偶、拖机位（橙点：机位 / 看向 / 终点）、拖家具（点住它的顶面）；按住 Shift 拖人偶 = 设走位终点（录预演时人偶会走过去再转身），松手就存；墙、地面、顶棚是按房间轮廓生成的，不能拖。</p>}
         </div> : <p className="cw-pane cw-muted">点一个镜头看详情。</p>)}
         <div className="cw-dock" hidden={tab !== 'director'}><CreativeAssistant adapter={adapter} viewing={{ face: 'video', ...(shot ? { ref: { kind: 'shot' as const, id: shot.id, label: `镜 ${shot.n}` } } : placeId ? { ref: { kind: 'place' as const, id: placeId, label: snap.entities.find(e => e.id === placeId)?.name ?? '地点' } } : {}) }} focusLog={shotLog} refLog={refLog} workId={workId || undefined} sceneId={sceneId || undefined} placeId={placeId || undefined} initialMode="creative_director" modes={['creative_director']}
-          onUpdate={() => { void loadShots(); void loadWb(); void loadProps(); }} onBoard={id => setGhostId(id)} /></div>
+          onUpdate={() => { void loadShots(); void loadWb(); void loadProps(); }} onBoard={id => setGhostId(id)}
+          assetAt={dock?.assetAt} handoff={tab === 'director' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed} /></div>
         {tab === 'refs' && <RefsPane adapter={adapter} />}
         {tab === 'props' && <div className="cw-pane">{props2.map(p => <button key={p.id} className="lv-prop" data-on={p.id === ghostId || undefined} onClick={() => setGhostId(p.id)}><b>{p.title}</b><small>{p.kind === 'whitebox' ? '白模' : '镜头表'} · {p.ops.length} 项 · {(() => { const id = (p.ops as { placeId?: string; shot?: { placeId?: string } }[]).map(o => o.placeId ?? o.shot?.placeId).find(Boolean); return snap.entities.find(e => e.id === id)?.name ?? '地点未定'; })()}</small></button>)}{!props2.length && <p className="cw-muted">没有待确认的白模或镜头提议。</p>}</div>}
       </div></aside>

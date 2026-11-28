@@ -43,6 +43,8 @@ async function draftPlaces(client: pg.PoolClient, account: string, dossier: stri
 
 const invalidPlace = () => new ApiFailure("PLACE_INVALID", 400, "地点无效或不存在，请选择当前档案中的地点。");
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
@@ -155,7 +157,23 @@ export function registerKernelRuns(
     }
     if (attach?.length) {
       const lines: string[] = ["作者点名素材："];
-      for (const item of attach.slice(0, 8)) {
+      const picked = attach.slice(0, 8);
+      // 本轮附件里能对上档案素材的公共库引用：旧引用（正文没有 ID 首行）也靠这张表识别。
+      const vaultByAsset = new Map<string, { vaultId: string; type: string }>();
+      const ids = [...new Set(picked.map((item) => item.assetId).filter((id) => UUID.test(id)))];
+      if (ids.length) {
+        const rows = (
+          await client.query<{ local_asset_id: string; vault_id: string; type: string }>(
+            `select r.local_asset_id, v.id as vault_id, v.type
+               from vault_ref r
+               join vault_asset v on v.account_id = r.account_id and v.id = r.vault_id
+              where r.account_id = $1 and r.dossier_id = $2 and r.local_asset_id = any($3::uuid[])`,
+            [account, dossierId, ids],
+          )
+        ).rows;
+        for (const row of rows) vaultByAsset.set(row.local_asset_id, { vaultId: row.vault_id, type: row.type });
+      }
+      for (const item of picked) {
         try {
           const detail = await getAssetDetail(client, { account, dossier: dossierId, assetId: item.assetId });
           const version =
@@ -163,8 +181,10 @@ export function registerKernelRuns(
             detail.versionList.find((entry) => entry.id === detail.current?.versionId) ??
             detail.versionList.at(-1);
           if (!version) continue;
-          const body = version.body ? `：${version.body.replace(/\s+/g, ' ').slice(0, 600)}` : version.summary ? `：${version.summary}` : "";
-          lines.push(`- ${detail.name} v${version.n}（${detail.path}）${body}`);
+          const body = version.body ? `：${version.body.replace(/\s+/g, ' ').slice(0, 2400)}` : version.summary ? `：${version.summary}` : "";
+          const vault = vaultByAsset.get(item.assetId);
+          const marker = vault ? `[公共库 ${vault.type} · vaultId=${vault.vaultId}] ` : "";
+          lines.push(`- ${marker}${detail.name} v${version.n}（${detail.path}）${body}`);
         } catch {
           lines.push(`- ${item.assetId}（读不到）`);
         }

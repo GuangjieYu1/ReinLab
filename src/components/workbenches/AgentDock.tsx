@@ -31,7 +31,7 @@ export type DockDraft = DockEvent extends infer E ? E extends DockEvent ? Omit<E
 /** 建议动作：onClick 直接执行；给了 fill 就只把这段文字填进输入框，等你补全后再发。 */
 export type Suggestion = { id: string; label: string; onClick?: () => void; fill?: string; hint?: string };
 
-const KIND_ZH: Record<string, string> = { text: '文本', image: '图片', model: '模型', video: '视频', geo: '地理', audio: '音频' };
+export const KIND_ZH: Record<string, string> = { text: '文本', image: '图片', model: '模型', video: '视频', geo: '地理', audio: '音频' };
 const RISK_LABEL: Record<Risk, string> = { read: '只读', write: '写入 · 需审批', danger: '危险 · 只能你点' };
 
 /** 放大：助手占半屏（所有工作台共用一个开关，存在 html[data-ad-wide] 上，刷新后保留）。 */
@@ -40,8 +40,19 @@ const applyWide = (on: boolean) => { if (on) document.documentElement.setAttribu
 if (typeof window !== 'undefined') applyWide(window.localStorage?.getItem(WIDE_KEY) === '1');
 
 export type AssetPick = { assetId: string; versionId: string; name: string };
+/** 44：@ 候选。本地素材带 pick 直接挂；公共库未钉入的只带 vaultId / vaultType，选中后由宿主先钉入再换成 pick。 */
+export type AtOption = { key: string; name: string; tag: string; pick?: AssetPick; vaultId?: string; vaultType?: string };
+export type AssetAt = { options: AtOption[]; resolve: (o: AtOption) => Promise<AssetPick>; loadError?: string | null; retry?: () => void };
+/** 44：从公共资产库带来的一次性交接：挂一枚芯片、填一句起手草稿，不发送。 */
+export type DockHandoff = { id: string; pick: AssetPick; draft: string };
+const MAX_ATTACH = 8, FULL = '最多附加 8 件素材，请先移除一件';
+/** 去掉触发这次选择的「@查询词」，前后已写的正文不动；位置挪了就按最后一处找。 */
+const dropToken = (d: string, at: number, token: string) => {
+  const i = at >= 0 && d.slice(at, at + token.length) === token ? at : d.lastIndexOf(token);
+  return i >= 0 ? d.slice(0, i) + d.slice(i + token.length) : d;
+};
 
-export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, commandOptions, onCommand }: {
+export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, assetAt, handoff, onHandoffConsumed, commandOptions, onCommand }: {
   name: string; target: string;
   plan: { stages: string[]; current: number };
   suggestions: Suggestion[];
@@ -57,6 +68,11 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   context?: DockContext | null;
   /** 41 第二批：@ 下拉候选列表。 */
   assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
+  /** 44：本地素材 + 公共库的 @ 候选与钉入回调；给了就替代 assetOptions。 */
+  assetAt?: AssetAt;
+  /** 44：一次性交接。按 id 只消费一次，消费后立即回调。 */
+  handoff?: DockHandoff | null;
+  onHandoffConsumed?: (id: string) => void;
   /** 41 第二批：/ 命令候选列表。 */
   commandOptions?: KernelCommand[];
   /** 选了一条命令：不缺参数、不花钱的直接调；否则先弹小表单，确认后再调。没给就只把命令写进输入框。 */
@@ -72,15 +88,32 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   const [atQuery, setAtQuery] = useState<string | null>(null);     // @ 菜单开着时的过滤词
   const [slashQuery, setSlashQuery] = useState<string | null>(null); // / 菜单开着时的过滤词
   const [cmdForm, setCmdForm] = useState<{ cmd: KernelCommand; values: Record<string, string> } | null>(null);
-  const use = (s: Suggestion) => { if (s.fill !== undefined) { setDraft(s.fill); requestAnimationFrame(() => { const el = input.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }); } else s.onClick?.(); };
+  // 44：@ 选公共库时先钉入；钉入中不许再选、不许发送，文本照常能改
+  const [pinning, setPinning] = useState(false), [atNote, setAtNote] = useState('');
+  const atPos = useRef(-1), attachRef = useRef(attach); attachRef.current = attach;
+  const focusEnd = () => requestAnimationFrame(() => { const el = input.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+  const use = (s: Suggestion) => { if (s.fill !== undefined) { setDraft(s.fill); focusEnd(); } else s.onClick?.(); };
   useEffect(() => { const el = list.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); }, [events.length, busy]);
+  // 交接只消费一次：同一个 id 重渲染、再次打开侧栏都不会重复插入
+  const consumed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!handoff || consumed.current === handoff.id) return;
+    consumed.current = handoff.id;
+    const cur = attachRef.current, has = cur.some(x => x.assetId === handoff.pick.assetId);
+    if (!has && cur.length >= MAX_ATTACH) setAtNote(`${FULL}（《${handoff.pick.name}》还没挂上，移除后可用 @ 选它）`);
+    else if (!has) setAttach([...cur, handoff.pick]);
+    setDraft(d => d.trim() ? `${d.replace(/\s+$/, '')}\n${handoff.draft}` : handoff.draft);
+    onHandoffConsumed?.(handoff.id);
+    focusEnd();
+  }, [handoff]); // eslint-disable-line react-hooks/exhaustive-deps
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    if (!text || pinning) return;
     onSend(text, attach.length ? attach : undefined);
     setDraft('');
     setAttach([]);
+    setAtNote('');
   };
   const handleKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') { setAtQuery(null); setSlashQuery(null); return; }
@@ -93,16 +126,32 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
     // 「/」只在开头或空白后面才算命令，免得「1/2」也弹菜单
     const sl = /(^|\s)\/[^\s/]*$/.test(val) ? val.lastIndexOf('/') : -1;
     if (at >= 0 && at > sl && !val.slice(at + 1).includes(' ')) {
-      setAtQuery(val.slice(at + 1)); setSlashQuery(null);
+      atPos.current = at; setAtQuery(val.slice(at + 1)); setSlashQuery(null);
     } else if (sl >= 0 && sl > at && !val.slice(sl + 1).includes(' ')) {
       setSlashQuery(val.slice(sl + 1)); setAtQuery(null);
     } else {
       setAtQuery(null); setSlashQuery(null);
     }
   };
-  const pickAsset = (a: { id: string; versionId: string; name: string }) => {
-    setAttach(prev => prev.some(x => x.assetId === a.id) ? prev : [...prev, { assetId: a.id, versionId: a.versionId, name: a.name }]);
-    setDraft(d => d.slice(0, d.lastIndexOf('@')));
+  const pickAsset = async (o: AtOption) => {
+    if (pinning) return;
+    const token = '@' + (atQuery ?? ''), at = atPos.current;
+    const held = (id: string) => attachRef.current.some(x => x.assetId === id);
+    if (!(o.pick && held(o.pick.assetId)) && attachRef.current.length >= MAX_ATTACH) { setAtNote(FULL); return; }
+    let pick = o.pick;
+    if (!pick) {
+      if (!assetAt) return;
+      setPinning(true); setAtNote('');
+      try { pick = await assetAt.resolve(o); }
+      catch (e) { setAtNote(`没能引用「${o.name}」：${(e as Error).message}。输入和已选素材都还在，可再点一次重试。`); return; }
+      finally { setPinning(false); }
+    }
+    if (!held(pick.assetId)) {
+      if (attachRef.current.length >= MAX_ATTACH) { setAtNote(FULL); return; }
+      const p = pick; setAttach(prev => prev.some(x => x.assetId === p.assetId) ? prev : [...prev, p]);
+    }
+    setAtNote('');
+    setDraft(d => dropToken(d, at, token));
     setAtQuery(null);
     input.current?.focus();
   };
@@ -124,7 +173,9 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
     setCmdForm(null);
   };
   const missing = cmdForm ? (cmdForm.cmd.params.required ?? []).filter(k => !cmdForm.values[k]?.trim()) : [];
-  const filteredAssets = assetOptions?.filter(a => !atQuery || a.name.includes(atQuery)) ?? [];
+  const atOptions: AtOption[] = assetAt?.options ?? (assetOptions ?? []).map(a => ({ key: a.id, name: a.name, tag: KIND_ZH[a.kind] ?? a.kind, pick: { assetId: a.id, versionId: a.versionId, name: a.name } }));
+  const filteredAssets = atOptions.filter(a => !atQuery || a.name.includes(atQuery));
+  const atMenu = atQuery !== null && (filteredAssets.length > 0 || !!assetAt?.loadError || !!atNote);
   const filteredCmds = [...(commandOptions ?? [])].sort((x, y) => (x.kind === 'workflow' ? 0 : 1) - (y.kind === 'workflow' ? 0 : 1)).filter(c => !slashQuery || c.label.includes(slashQuery) || c.hint?.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!)));
   return (
     <aside className="ad rh-panel" data-wb-panel aria-label={`${name} · Agent 坞`}>
@@ -184,13 +235,18 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
       <form className="ad-input" onSubmit={submit}>
         <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={handleKey} />
-        {atQuery !== null && filteredAssets.length > 0 && <div className="ad-pop" role="listbox" aria-label="点名素材">
-          {filteredAssets.slice(0, 8).map(a => <button key={a.id} type="button" role="option" aria-selected={false} onClick={() => pickAsset(a)}><b>{a.name}</b><small>{KIND_ZH[a.kind] ?? a.kind}</small></button>)}
+        {atMenu && <div className="ad-pop" role="listbox" aria-label="点名素材" aria-busy={pinning || undefined}>
+          {filteredAssets.slice(0, 8).map(a => <button key={a.key} type="button" role="option" aria-selected={false} disabled={pinning} onClick={() => void pickAsset(a)}>
+            <b>{a.name}</b><small data-vault={a.vaultId ? true : undefined}>{a.tag}</small></button>)}
+          {pinning && <p className="ad-pop-note" role="status">正在引用到当前档案…</p>}
+          {atNote && !pinning && <p className="ad-pop-note" role="alert">{atNote}</p>}
+          {assetAt?.loadError && <p className="ad-pop-note" role="alert">公共库没读出来：{assetAt.loadError}{assetAt.retry && <button type="button" className="ad-pop-retry" onClick={assetAt.retry}>重试</button>}</p>}
         </div>}
+        {!atMenu && atNote && <p className="ad-pop-note ad-at-note" role="alert">{atNote}</p>}
         {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop" role="listbox" aria-label="命令菜单">
           {filteredCmds.slice(0, 10).map(c => <button key={c.id} type="button" role="option" aria-selected={false} onClick={() => pickCommand(c)}><b>{c.label}</b><small>{c.hint}{c.costCny != null ? ` · 约¥${c.costCny}` : ''}</small></button>)}
         </div>}
-        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim()}>发送</button></div>
+        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim() || pinning} title={pinning ? '正在引用素材，稍等' : undefined}>发送</button></div>
       </form>
     </aside>
   );

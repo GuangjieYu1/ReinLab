@@ -12,7 +12,10 @@ import { CreativeError, type CreativeAdapter, type EditFeatures } from './adapte
 import { bucketOf, positionsAt, trailsAt, type Pos } from './geo';
 import LiveNovel from './LiveNovel';
 import LiveVideo from './LiveVideo';
-import LiveVault, { type Face } from './LiveVault';
+import LiveVault, { type Carry, type CarryFace, type Face } from './LiveVault';
+import { TYPE_ZH } from './VaultGrid';
+import { KIND_ZH as KIND_ZH_DOCK, type AssetAt, type AssetPick, type AtOption } from '../../AgentDock';
+import type { VaultSummary } from '../../../../../packages/contracts/src/vault';
 import { CreativeAssistant } from './NovelPanels';
 import AssetPanel from './AssetPanel';
 import WorldMap, { type DrawMode, type FictionalLayers, type Ghost, type MapPick } from './WorldMap';
@@ -64,11 +67,42 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const [deletedAssets, setDeletedAssets] = useState<AssetSummary[]>([]);
   const openAsset = (a: AssetSummary) => { setSelAsset(a); setTab('asset'); };
   const [commands, setCommands] = useState<KernelCommand[]>([]);
-  const reloadAssets = useCallback(() => {
-    adapter.assetTree().then(t => { setAssetTree(t); setAssetErr(null); }, e => setAssetErr((e as Error).message));
+  // 失败会抛错：04「带去使用」据此停在原面提示重试
+  const loadAssets = useCallback(async () => {
     adapter.assetTree('deleted').then(t => setDeletedAssets(t.assets.filter(a => a.status === 'deleted')), () => setDeletedAssets([]));
+    try { const t = await adapter.assetTree(); setAssetTree(t); setAssetErr(null); return t; }
+    catch (e) { setAssetErr((e as Error).message); throw e; }
   }, [adapter]);
-  useEffect(() => { if (xpView === 'assets') reloadAssets(); }, [reloadAssets, xpView, snap?.world.revision]);
+  const reloadAssets = useCallback(() => { void loadAssets().catch(() => {}); }, [loadAssets]);
+  // 44：@ 候选三面共用，素材树不再只在左栏「素材」页才取
+  useEffect(() => { reloadAssets(); }, [reloadAssets, snap?.world.revision]);
+  // 44：账号公共库的活跃资产（@ 候选的另一半）；取不到时保留本地项，菜单里可重试
+  const [vaultList, setVaultList] = useState<VaultSummary[] | null>(null), [vaultErr, setVaultErr] = useState<string | null>(null);
+  const loadVault = useCallback(() => { adapter.vault.vaultAssets({ status: 'active' }).then(r => { setVaultList(r.assets); setVaultErr(null); }, e => setVaultErr((e as Error).message)); }, [adapter]);
+  useEffect(() => { if (face !== 'vault') loadVault(); }, [loadVault, face]);
+  const atOptions = useMemo<AtOption[]>(() => {
+    const local = (assetTree?.assets ?? []).filter(a => a.status === 'active' && a.current?.versionId);
+    // 钉入的本地素材带 legacyRef = vault_ref:<vaultId>：这些公共项只显示本地那份
+    const pinnedIds = new Set(local.flatMap(a => a.legacyRef?.startsWith('vault_ref:') ? [a.legacyRef.slice('vault_ref:'.length)] : []));
+    return [
+      ...local.map(a => ({ key: a.id, name: a.name, tag: KIND_ZH_DOCK[a.kind] ?? a.kind, pick: { assetId: a.id, versionId: a.current!.versionId, name: a.name } })),
+      ...(vaultList ?? []).filter(v => v.status === 'active' && !pinnedIds.has(v.id)).map(v => ({ key: `vault:${v.id}`, name: v.name, tag: `公共库 · ${TYPE_ZH[v.type] ?? v.type}`, vaultId: v.id, vaultType: v.type })),
+    ];
+  }, [assetTree, vaultList]);
+  const assetAt = useMemo<AssetAt>(() => ({
+    options: atOptions, loadError: vaultErr, retry: loadVault,
+    resolve: async o => {
+      if (!o.vaultId) throw new Error('这个候选没有公共库 ID');
+      const r = await adapter.vault.vaultRefToDossier(adapter.dossierId, o.vaultId);
+      await loadAssets().catch(() => {});
+      return { assetId: r.assetId, versionId: r.versionId, name: o.name };
+    },
+  }), [atOptions, vaultErr, loadVault, adapter, loadAssets]);
+  // 44：04「带去使用」的一次性交接：只给同一档案的目标面，消费即清；换档案就作废
+  const [handoff, setHandoff] = useState<{ id: string; dossierId: string; face: CarryFace; pick: AssetPick; draft: string } | null>(null);
+  useEffect(() => { setHandoff(null); }, [adapter.dossierId]);
+  const handoffFor = (f: CarryFace) => handoff && handoff.dossierId === adapter.dossierId && handoff.face === f ? { id: handoff.id, pick: handoff.pick, draft: handoff.draft } : null;
+  const consumeHandoff = useCallback((id: string) => setHandoff(h => h?.id === id ? null : h), []);
   useEffect(() => { adapter.commands('advisor').then(r => setCommands(r.commands)).catch(() => {}); }, [adapter]);
   const snapRef = useRef(snap); snapRef.current = snap;
   useEffect(() => { void adapter.proposals({ kind: 'route', status: 'rejected', limit: '20' }).then(r => setVoided(r.proposals.filter(p => p.resolution?.by === 'agent'))).catch(() => {}); }, [adapter, snap?.world.revision]);
@@ -467,9 +501,15 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const title = snap?.world.title ?? dossier?.title ?? '世界观';
 
   // 42：公共资产库按账号、不依赖世界观快照，放在快照分支之前；快照没到只禁用「引用到当前档案」。
-  if (face === 'vault') return <LiveVault adapter={adapter} canRef={!!snap} worldTitle={title} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} onReferenced={reloadAssets} />;
-  if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
-  if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} onVault={() => setFace('vault')} />;
+  const carry = (c: Carry) => {
+    setHandoff({ id: crypto.randomUUID(), dossierId: adapter.dossierId, ...c });
+    if (c.face === 'world') { setTab('assistant'); void reload(); }
+    setFace(c.face);
+  };
+  if (face === 'vault') return <LiveVault adapter={adapter} canRef={!!snap} worldTitle={title} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} onReferenced={loadAssets} onCarry={carry} />;
+  const dock = (f: CarryFace) => ({ assetAt, handoff: handoffFor(f), onHandoffConsumed: consumeHandoff });
+  if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('video')} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
+  if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('novel')} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} onVault={() => setFace('vault')} />;
 
   return <BenchFrame code="CRTV" section="004" file={file} reduced={reduced} chrome={chrome} face="world" onFace={f => { if (f === 'novel' || f === 'video' || f === 'vault') setFace(f); }}
     faces={[{ id: 'world', label: '世界观', en: 'WORLD', badge: hard }, { id: 'novel', label: '小说', en: 'NOVEL', locked: !snap }, { id: 'video', label: '视频', en: 'VIDEO', locked: !snap }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' }]}
@@ -543,7 +583,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
                 onEditItem={c => { setAsWork(null); setViewing(null); const ent = snap.entities.find(e => e.id === c.itemId); const s: Sel | null = c.kind === 'event' ? { kind: 'event', id: c.itemId } : ent ? { kind: ent.kind === 'place' ? 'place' : 'person', id: c.itemId } : c.kind === 'rule' ? { kind: 'rule', id: c.itemId } : c.kind === 'mode' ? { kind: 'mode', id: c.itemId } : c.kind === 'edit' ? { kind: 'edit', id: c.itemId } : null; if (s) { setSel(s); editSel(s); setNotice('改完存成新版本，影响清单会按新版本重算。'); } }} />
             : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
               return { face: 'world' as const, ...(r?.label ? { ref: { kind: r.kind, id: sel!.id, label: r.label.slice(0, 40) } } : {}) }; })()} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }}
-              assetOptions={assetTree?.assets.filter(a => a.status === 'active').map(a => ({ id: a.id, versionId: a.current?.versionId ?? '', name: a.name, kind: a.kind }))}
+              {...dock('world')}
               commandOptions={cmdOptions} onWorkflow={runWorkflow} /></div>
             : tab === 'form' && form ? formFor(form)
             : tab === 'asset' && selAsset ? <AssetPanel adapter={adapter} assetId={selAsset.id} readOnly={readOnly} onChanged={() => { reloadAssets(); void reload(); }} />

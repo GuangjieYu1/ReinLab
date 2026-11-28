@@ -1,7 +1,8 @@
 // 42 · 第四面「公共资产库 · 跨项目共享」：左拆解、中公共库、右预览与编辑（design/prd/42-shared-vault-decompose.md）。
 // 公共库按账号、不按档案；世界观没载入或载入失败也能用，只是不能「引用到当前档案」。
-import { useEffect, useMemo, useState } from 'react';
-import type { Beat, Catalog, Rig, Sequence, Step, VaultAsset, VaultRef } from '../../../../../packages/contracts/src/vault';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Beat, Catalog, Rig, Sequence, Step, VaultAsset, VaultRef, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { AssetPick } from '../../AgentDock';
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import type { CreativeAdapter, CreativeError } from './adapter';
@@ -11,6 +12,20 @@ import VaultPreview, { type Stage, type StepState } from './VaultPreview';
 import './vault.css';
 
 export type Face = 'world' | 'novel' | 'video' | 'vault';
+
+// 44 · 「带去使用」：钉入当前档案后切到目标面，挂芯片、填一句可改的起手草稿（design/prd/44-vault-cross-face-handoff.md）
+export type CarryFace = 'world' | 'novel' | 'video';
+export type Carry = { face: CarryFace; pick: AssetPick; draft: string };
+const CARRY_FACES: [CarryFace, string][] = [['world', '世界观'], ['novel', '小说'], ['video', '视频导演']];
+const CARRY_LINE: Record<VaultType, Record<CarryFace, string>> = {
+  character: { world: '补一条与现有事件相符的人物设定。', novel: '把人物外观和举止写进当前场次。', video: '按人物外观设计出场镜头。' },
+  scene: { world: '把场景布局整理成地点设定。', novel: '按场景布局描写人物所见。', video: '根据场景布局安排机位。' },
+  motion: { world: '说明这个动作适合哪位人物及缘由。', novel: '将动作节奏写进当前段落。', video: '让本镜人物使用这个动作。' },
+  camera: { world: '说明沿这条观察路线可见哪些地标。', novel: '按视点移动顺序写一段环境描写。', video: '在当前场次的镜头中使用这段运镜。' },
+  performance: { world: '从表演细节提炼人物关系线索。', novel: '将分帧表里的表情变化写成一段戏。', video: '按分帧表安排表演节拍与切镜。' },
+  model3d: { world: '建议这个物件在地点中的位置和用途。', novel: '描写人物与这个物件的互动。', video: '把这个模型放进当前地点的白模舞台。' },
+};
+const carryDraft = (a: Pick<VaultAsset, 'name' | 'type'>, f: CarryFace) => `请参考《${a.name}》，${CARRY_LINE[a.type][f]}`;
 /** 切面条：快照没到时小说、视频锁住，世界观与公共库照常可进。 */
 const facesOf = (ready: boolean) => [
   { id: 'world', label: '世界观', en: 'WORLD' },
@@ -27,8 +42,10 @@ const loadUnread = (): Set<string> => {
 };
 const saveUnread = (s: Set<string>) => { try { localStorage.setItem(UNREAD, JSON.stringify([...s])); } catch { /* 隐私模式写不了就算了 */ } };
 
-export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, ...props }: BenchProps & {
-  adapter: CreativeAdapter; canRef: boolean; worldTitle: string; onFace: (f: Face) => void; onReferenced: () => void;
+export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, onCarry, ...props }: BenchProps & {
+  adapter: CreativeAdapter; canRef: boolean; worldTitle: string; onFace: (f: Face) => void;
+  /** 刷新当前档案素材树；失败要抛错（带去使用据此停在 04 提示重试）。 */
+  onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void;
 }) {
   const vault = adapter.vault;
   const [selId, setSelId] = useState<string | null>(null), [version, setVersion] = useState(0);
@@ -51,7 +68,7 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
     <div className="cr rh cw vt">
       <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
       <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
-      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} />
+      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />
     </div>
   </BenchFrame>;
 }
@@ -79,8 +96,10 @@ function galleryOf(a: VaultAsset): Shot[] {
 const fmtFrame = (f: number) =>`F${f} · ${(f / 24).toFixed(2)}s`;
 const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; onChanged: () => void; onReferenced: () => void }) {
+function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; onChanged: () => void; onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void }) {
   const vault = adapter.vault;
+  // 带去使用：钉入成功但素材树没刷新出来时记下这次引用，重试只刷新、不重复钉入
+  const [pinned, setPinned] = useState<{ ref: VaultRef; face: CarryFace } | null>(null), carrying = useRef(false);
   const [asset, setAsset] = useState<VaultAsset | null>(null), [err, setErr] = useState(''), [note, setNote] = useState('');
   const [busy, setBusy] = useState(''), [blocked, setBlocked] = useState<VaultRef[] | null>(null);
   const [name, setName] = useState(''), [tags, setTags] = useState(''), [prompt, setPrompt] = useState('');
@@ -130,9 +149,24 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
   });
   const refer = () => run('ref', async () => {
     const r = await vault.vaultRefToDossier(adapter.dossierId, asset.id);
-    onReferenced(); setNote(`已引用到当前档案（素材 ${r.label}）。在世界观面「素材」里可看当时的版本。`);
+    setNote(`已引用到当前档案（素材 ${r.label}）。在世界观面「素材」里可看当时的版本。`);
+    void onReferenced().catch(() => {});
     adopt(await vault.vaultAsset(asset.id));
   });
+  // 带去使用：锁住 → 钉入（失败留在 04）→ 刷新素材树（失败提示重试，复用这次引用）→ 交给 LiveWorld 切面
+  const carry = (face: CarryFace) => {
+    if (carrying.current) return;
+    carrying.current = true;
+    void run(`carry:${face}`, async () => {
+      const ref = pinned?.ref.dossierId === adapter.dossierId ? pinned.ref : await vault.vaultRefToDossier(adapter.dossierId, asset.id);
+      setPinned({ ref, face });
+      try { await onReferenced(); }
+      catch (e) { throw new Error(`已引用，但当前档案的素材没刷新出来：${(e as Error).message}`); }
+      setPinned(null);
+      onCarry({ face, pick: { assetId: ref.assetId, versionId: ref.versionId, name: asset.name }, draft: carryDraft(asset, face) });
+    }).finally(() => { carrying.current = false; });
+  };
+  const carryOff = !canRef ? '当前档案的世界观还没载入' : deleted ? '先恢复公共资产' : '';
   const remove = () => run('del', async () => {
     setBlocked(null);
     try { await vault.vaultDelete(asset.id); }
@@ -209,6 +243,13 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced }: { adapter
         <button className="rh-btn" disabled={!!busy || !canRef} title={canRef ? '' : '当前档案的世界观还没载入'} onClick={() => void refer()}>引用到当前档案</button>
         <button className="rh-btn vt-danger" disabled={!!busy} onClick={() => void remove()}>删除</button>
       </>}
+      <div className="vt-carry" role="group" aria-label="带去使用">
+        <span className="rh-micro">带去使用</span>
+        {pinned && !busy ? <button className="rh-btn is-solid" onClick={() => carry(pinned.face)}>已引用，重试刷新</button>
+          : CARRY_FACES.map(([f, label]) => <button key={f} className="rh-btn" disabled={!!busy || !!carryOff} title={carryOff || `钉入当前档案，到${label}挂上它、填一句起手草稿（不会自动发送）`} onClick={() => carry(f)}>
+            {busy === `carry:${f}` ? '引用中…' : `→ ${label}`}</button>)}
+        {carryOff && <small className="vt-note">{carryOff}</small>}
+      </div>
     </footer>
   </aside>;
 }

@@ -346,6 +346,7 @@ const ensureWorld = async (client: pg.PoolClient, account: string, dossier: stri
 const refBody = (asset: VaultRow): string => {
   const files = (asset.files ?? []).map((file) => `- ${file.path} → ${vaultFileUrl(asset.id, file.path)}`);
   return [
+    `公共库 ID：${asset.id}`,
     `公共库引用：${asset.name}`,
     `类型：${asset.type}`,
     `来源：${asset.source}`,

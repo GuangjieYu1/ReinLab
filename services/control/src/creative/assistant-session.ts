@@ -421,6 +421,10 @@ const TOOLS_ADVISOR: ToolDef[] = [
   },
 ];
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuid = (value: unknown): value is string => typeof value === 'string' && UUID.test(value);
+const normalizeKey = (value: unknown): string => (value === null || value === undefined ? '' : String(value).trim());
+
 const TOOLS_DIRECTOR: ToolDef[] = [
   ...TOOLS_DOWNLOAD,
   ...TOOLS_WEB,
@@ -430,7 +434,8 @@ const TOOLS_DIRECTOR: ToolDef[] = [
   {
     name: 'propose_whitebox',
     description:
-      '交一条白模提议：只给房间开口和「放什么、多大、和谁什么关系」，坐标由服务端求解器算（不要自己写坐标）。墙/地面/顶棚由服务端按 room 生成。',
+      '交一条白模提议：只给房间开口和「放什么、多大、和谁什么关系」，坐标由服务端求解器算（不要自己写坐标）。墙/地面/顶棚由服务端按 room 生成。' +
+      '作者点名公共库素材并要求用于舞台时，从附件行首「[公共库 <type> · vaultId=<uuid>]」取对应类型的 vaultId 填入 items[].vaultModelId（3D 模型）；人物、场景、表演只作内容参考。',
     input_schema: {
       type: 'object',
       properties: {
@@ -486,6 +491,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
               material: { type: 'string', enum: ['plaster', 'wood', 'stone', 'tile', 'water', 'plant', 'cloth', 'brick'] },
               color: { type: 'string' },
               outside: { type: 'boolean' },
+              vaultModelId: { type: 'string', description: '用附件行首的公共库 3D 模型 vaultId；只填到对应物件的 key 上' },
               relations: {
                 type: 'array',
                 items: {
@@ -518,7 +524,8 @@ const TOOLS_DIRECTOR: ToolDef[] = [
     description:
       '交一条镜头表提议（这一场拆成几镜），进待确认。不需要等白模被接受——同一轮里可以先交白模再立刻交镜头。' +
       '坐标用房间原始坐标系：outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高）；camera.eye/target、cast[].at 都是同一套 [x,y,z]，不要把房间左下角当原点。' +
-      '地面投影必须在 outline 多边形内（含边界），高度必须在 [0, height]；越界整表退回，按返回的具体错误改。',
+      '地面投影必须在 outline 多边形内（含边界），高度必须在 [0, height]；越界整表退回，按返回的具体错误改。' +
+      '作者点名公共库素材并要求用于镜头时，从附件行首「[公共库 <type> · vaultId=<uuid>]」取对应类型的 vaultId 填入 camera.vaultCameraId（运镜）与各 cast 成员的 motionVaultId（动作）；人物、场景、表演只作内容参考。',
     input_schema: {
       type: 'object',
       properties: {
@@ -541,6 +548,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                   eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是地面位置，y 是高度（0 到层高）' },
                   target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：看向的地面点，x/z 须在 outline 内' },
                   fov: { type: 'number' },
+                  vaultCameraId: { type: 'string', description: '用附件行首的公共库 运镜 vaultId' },
                 },
                 required: ['eye', 'target'],
                 additionalProperties: false,
@@ -554,6 +562,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                     at: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：x/z 是人物脚下位置，y 是高度（0 到层高）' },
                     facing: { type: 'number' },
                     pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
+                    motionVaultId: { type: 'string', description: '用附件行首的公共库 动作 vaultId；每位演员各自归属' },
                   },
                   required: ['entityId', 'at'],
                   additionalProperties: false,
@@ -968,6 +977,18 @@ export async function runTool(
       };
     }
     case 'propose_whitebox': {
+      type WhiteboxItemInput = Partial<LayoutItem> & { w?: number; d?: number; h?: number; vaultModelId?: unknown };
+      const rawItems = (Array.isArray(call.input.items) ? call.input.items : []) as WhiteboxItemInput[];
+      // 先校验公共库 ID：有一个不合法就整条不交，避免出现半条提议。
+      for (const [index, item] of rawItems.entries()) {
+        if (item?.vaultModelId !== undefined && !isUuid(item.vaultModelId))
+          return {
+            text: `items[${index}].vaultModelId 不是合法 UUID：${String(item.vaultModelId)}。请从附件行首「[公共库 model3d · vaultId=<uuid>]」复制 vaultId；本次没有交提议。`,
+            refs: [],
+            ok: false,
+            step: '公共库 ID 不合法',
+          };
+      }
       const targetId = context.placeId ?? call.input.placeId;
       if (targetId == null) return { text: '请指定要做白模的地点。', refs: [], ok: false };
       const place = draftPlace(targetId);
@@ -1003,14 +1024,13 @@ export async function runTool(
         wall: typeof opening.wall === 'string' && /^\d+$/.test(opening.wall) ? Number(opening.wall) : opening.wall,
       })) as Opening[];
       // 模型常把 items 写成 {label, w/d/h} 的扁平对象：这里补齐成 LayoutItem，别让求解器读到 undefined
-      const rawItems = (call.input.items as Partial<LayoutItem>[]) ?? [];
       const items: LayoutItem[] = rawItems.map((item, index) => {
-        const box = item as Partial<LayoutItem> & { w?: number; d?: number; h?: number };
+        const box = item;
         const size = Array.isArray(item.size)
           ? item.size
           : [Number(box.w ?? 1), Number(box.h ?? 1), Number(box.d ?? 1)];
         return {
-          key: String(item.key ?? `layout:${index}:${String(item.label ?? 'item')}`),
+          key: normalizeKey(item.key) || `layout:${index}:${String(item.label ?? 'item')}`,
           label: String(item.label ?? '物件'),
           kind: item.kind === 'cylinder' ? 'cylinder' : 'box',
           size: [Number(size[0] ?? 1), Number(size[1] ?? 1), Number(size[2] ?? 1)],
@@ -1021,6 +1041,12 @@ export async function runTool(
           ...(item.entityId ? { entityId: item.entityId } : {}),
         };
       });
+      // 按归一化 key 记住模型绑定；只写回求解器摆出的件，壳件和模板件不继承。
+      const modelByKey = new Map<string, string>();
+      for (const [index, item] of rawItems.entries()) {
+        const key = items[index]?.key;
+        if (key && isUuid(item.vaultModelId)) modelByKey.set(key, item.vaultModelId);
+      }
       // 场景模板：服务端先摆出初版，导演再用 items 增删改
       const templateName = call.input.template ? String(call.input.template) : '';
       const template = TEMPLATES.find((item) => item.name === templateName);
@@ -1044,17 +1070,21 @@ export async function runTool(
         .filter((prim) => prim?.key && !changedKeys.has(prim.key));
       const fixed = prevPrims.length ? prevPrims : [];
       const solved = solveLayout(room, items, fixed, shell);
+      const solvedPrims = solved.prims.map((prim) => {
+        const vaultModelId = prim.key ? modelByKey.get(normalizeKey(prim.key)) : undefined;
+        return vaultModelId ? { ...prim, vaultModelId } : prim;
+      });
       const ops: unknown[] = [];
       // 只在原来没有房间时补；用专门的 op，不动 place 的其他字段
       if (!existingRoom)
         ops.push({ op: 'place.room.set', placeId, room: { ...room, origin: null, heading: 0 } });
       const templateKeys = new Set(templatePrims.map((prim) => prim.label));
       const keptTemplate = fixed.filter((prim) => !prim.key || !templateKeys.has(prim.key));
-      for (const prim of [...(template ? [] : shell), ...templatePrims.map((prim, index) => ({ ...prim, from: 'layout' as const, key: `template:${index}`, id: `layout:${index}:${prim.label}` })), ...keptTemplate, ...solved.prims])
+      for (const prim of [...(template ? [] : shell), ...templatePrims.map((prim, index) => ({ ...prim, from: 'layout' as const, key: `template:${index}`, id: `layout:${index}:${prim.label}` })), ...keptTemplate, ...solvedPrims])
         ops.push({ op: 'whitebox.prim.add', placeId, prim });
       const proposed = await createProposal(defs, world, {
         kind: 'whitebox',
-        title: `白模：${shell.length} 个壳件 + ${solved.prims.length + fixed.length} 件摆设`,
+        title: `白模：${shell.length} 个壳件 + ${solvedPrims.length + fixed.length} 件摆设`,
         summary: `${String(call.input.note ?? '')}${existingRoom && roomInput ? '（地点已有房间轮廓，按现有轮廓生成房间壳；提议里的 room 忽略）' : ''}`.trim(),
         ops,
         doubts: solved.unmet,
@@ -1064,6 +1094,28 @@ export async function runTool(
     }
     case 'propose_shots': {
       if (!context.workId || !context.sceneId) return { text: '分镜要先打开一场正文（workId + sceneId）。', refs: [] };
+      const rows = (Array.isArray(call.input.shots) ? call.input.shots : []) as Record<string, unknown>[];
+      // 先校验公共库 ID：有一个不合法就整表不交，避免出现半张镜头表。
+      for (const [index, row] of rows.entries()) {
+        const camera = typeof row.camera === 'object' && row.camera !== null ? (row.camera as Record<string, unknown>) : {};
+        if (camera.vaultCameraId !== undefined && !isUuid(camera.vaultCameraId))
+          return {
+            text: `shots[${index}].camera.vaultCameraId 不是合法 UUID：${String(camera.vaultCameraId)}。请从附件行首「[公共库 camera · vaultId=<uuid>]」复制 vaultId；本次没有交提议。`,
+            refs: [],
+            ok: false,
+            step: '公共库 ID 不合法',
+          };
+        const cast = Array.isArray(row.cast) ? (row.cast as Record<string, unknown>[]) : [];
+        for (const [memberIndex, member] of cast.entries()) {
+          if (member?.motionVaultId !== undefined && !isUuid(member.motionVaultId))
+            return {
+              text: `shots[${index}].cast[${memberIndex}].motionVaultId 不是合法 UUID：${String(member.motionVaultId)}。请从附件行首「[公共库 motion · vaultId=<uuid>]」复制 vaultId；本次没有交提议。`,
+              refs: [],
+              ok: false,
+              step: '公共库 ID 不合法',
+            };
+        }
+      }
       // 内核每次调用都从草稿找同 run 的待确认白模，房间尚未落账时也能交镜头。
       const pendingRooms = new Map<string, Room>();
       for (const proposal of worldState.document.proposals) {
@@ -1102,9 +1154,8 @@ export async function runTool(
         )
       ).rows[0];
       const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === context.sceneId);
-      const rows = (call.input.shots as Record<string, unknown>[]) ?? [];
       const ops = rows.map((row, index) => {
-        const camera = (row.camera ?? {}) as { eye?: number[]; target?: number[]; fov?: number };
+        const camera = (row.camera ?? {}) as { eye?: number[]; target?: number[]; fov?: number; vaultCameraId?: unknown };
         const cast = ((row.cast as Record<string, unknown>[]) ?? []).map((member) => ({
           entityId: String(member.entityId ?? ''),
           assetVersionId: selectedVersionIds.get(String(member.entityId ?? '')) ?? null,
@@ -1112,6 +1163,7 @@ export async function runTool(
           facing: Number(member.facing ?? 0),
           pose: (['stand', 'sit', 'walk'].includes(String(member.pose)) ? String(member.pose) : 'stand') as 'stand',
           to: null,
+          ...(isUuid(member.motionVaultId) ? { motionVaultId: member.motionVaultId } : {}),
         }));
         const paragraph = (scene?.text ?? '').split(/\n\s*\n/)[Number(row.para ?? 0)] ?? '';
         return {
@@ -1127,6 +1179,7 @@ export async function runTool(
               eye: (camera.eye as [number, number, number]) ?? [0, 1.6, 3],
               target: (camera.target as [number, number, number]) ?? [0, 1.2, 0],
               fov: Number(camera.fov ?? 45),
+              ...(isUuid(camera.vaultCameraId) ? { vaultCameraId: camera.vaultCameraId } : {}),
             },
             action: String(row.action ?? ''),
             dialogue: row.dialogue ? String(row.dialogue) : null,
