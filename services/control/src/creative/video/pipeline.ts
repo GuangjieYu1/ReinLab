@@ -61,14 +61,38 @@ export async function uploadAndSign(tos: TosConfig, key: string, bytes: Uint8Arr
   return presignTos(tos, 'GET', key, 7200);
 }
 
-/** 预演 webm → mp4（H.264 / 24fps / yuv420p / 无音轨）。 */
-export async function transcodeToMp4(deps: VideoDeps, input: Uint8Array): Promise<Uint8Array> {
+/** 解析 ffmpeg 实际解码时长（Chrome MediaRecorder 录的 WebM 头里常无 Duration，慢机录制还会拉长墙钟时长）。 */
+async function probeDuration(deps: VideoDeps, file: string): Promise<number | null> {
+  try {
+    const { stderr } = await run(ffmpegPathOf(deps), ['-i', file, '-f', 'null', '-']);
+    const last = [...stderr.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].at(-1);
+    if (!last) return null;
+    const sec = Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]);
+    return Number.isFinite(sec) && sec > 0 ? sec : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 预演 webm → mp4（H.264 / 24fps / yuv420p / 无音轨）；若墙钟录制被拉长超过目标镜头时长，按比例压回目标时长避免 Seedance 拒收或慢放。 */
+export async function transcodeToMp4(deps: VideoDeps, input: Uint8Array, targetDurationSec?: number): Promise<Uint8Array> {
   const dir = await mkdtemp(join(tmpdir(), 'reinlab-video-'));
   try {
     const from = join(dir, 'in.webm');
     const to = join(dir, 'out.mp4');
     await writeFile(from, input);
-    await run(ffmpegPathOf(deps), ['-y', '-i', from, '-an', '-vf', 'fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', to]);
+    const filters: string[] = [];
+    const extra: string[] = [];
+    if (targetDurationSec && targetDurationSec > 0) {
+      const srcDur = await probeDuration(deps, from);
+      if (srcDur && srcDur > targetDurationSec * 1.08) {
+        const ratio = (targetDurationSec / srcDur).toFixed(6);
+        filters.push(`setpts=${ratio}*PTS`);
+        extra.push('-t', String(targetDurationSec));
+      }
+    }
+    filters.push('fps=24', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    await run(ffmpegPathOf(deps), ['-y', '-i', from, '-an', '-vf', filters.join(','), ...extra, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', to]);
     return new Uint8Array(await readFile(to));
   } finally {
     await rm(dir, { recursive: true, force: true });

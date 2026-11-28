@@ -362,7 +362,7 @@ export async function runTake(
     if (!previewUrl) throw new Error('这一镜没有预演片段。');
     const fileId = previewUrl.split('/').pop() ?? '';
     const preview = await db.withAccount(account, (client) => readImage(client, { account, fileId }));
-    const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes));
+    const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes), shot.durationSec);
     // 2) 上传 TOS 拿签名链接
     if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
     const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;

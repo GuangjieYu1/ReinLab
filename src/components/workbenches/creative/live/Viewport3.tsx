@@ -378,11 +378,13 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
     rec.start(200);
     const N = Math.max(1, Math.round(durationSec * FPS)), span = 1000 / FPS;
     for (let i = 0; i < N; i++) {
+      const t0 = performance.now();
       const t = i / Math.max(1, N - 1);
       frame(t);
       if (typeof vtrack?.requestFrame === 'function') vtrack.requestFrame(); // 支持手动送帧就按 24fps 精确送
       onTick?.(t);
-      await new Promise<void>(r => window.setTimeout(r, span));
+      const wait = span - (performance.now() - t0);
+      await new Promise<void>(r => window.setTimeout(r, Math.max(1, wait)));
     }
     rec.stop(); await done;
     const video = new Blob(chunks, { type: (mime || 'video/webm').split(';')[0] });
