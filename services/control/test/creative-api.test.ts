@@ -4141,4 +4141,38 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     const shot = (document.shots as Shot[]).find((item) => item.id === "sh-same-round")!;
     expect(shot.whiteboxVersion).toBe(1);
   });
+
+  it("promptOfTake 与 16:9 视锥：分离画内/画外人物、识别书桌木凳书架、接入公共库多图与场景图、缺省画风给实拍兜底", async () => {
+    const { inViewOf } = await import("../src/creative/takes");
+    const cam = { eye: [1.15, 1.5, 1.15] as [number, number, number], target: [0, 1.2, -0.7] as [number, number, number], fov: 38 };
+    // 富江在画内，镜头后方的男学生在画外
+    expect(inViewOf(cam, [0, 1.1, -0.8])).toBe(true);
+    expect(inViewOf(cam, [0.7, 1.1, 1.3])).toBe(false);
+
+    const shot: Shot = { ...shotDraft(), id: "sh-44-quality", camera: cam };
+    const text = promptOfTake({
+      shot,
+      prims: [
+        { label: "书桌", c: [-0.2, 0, -0.5] },
+        { label: "木凳", c: [0.3, 0, -0.3] },
+        { label: "书架", c: [-2.1, 0, -0.6] },
+        { label: "西墙", c: [-2.5, 0, 0], from: "shell" },
+      ],
+      cast: [
+        { name: "川上富江", index: 1, imageIndexes: [1, 2], color: "橙", at: [0, 0, -0.8], facing: 35, inFrame: true },
+        { name: "男学生", index: null, imageIndexes: [], color: "灰绿", at: [0.7, 0, 1.3], facing: 190, inFrame: false },
+      ],
+      artStyle: null,
+      doors: [],
+      lightText: "台灯暖白",
+      sceneRefIndex: 3,
+    });
+    expect(text).toContain("画面里的家具：书桌、木凳、书架");
+    expect(text).not.toContain("西墙");
+    expect(text).toContain("@图片1、@图片2 是川上富江");
+    expect(text).not.toContain("灰绿人偶是男学生");
+    expect(text).toContain("画外人物：男学生本镜位于镜头画外");
+    expect(text).toContain("场景氛围、真实室内材质与光影质感参考 @图片3");
+    expect(text).toContain("不要出现 3D 渲染、CG 动画或塑料人偶质感");
+  });
 });

@@ -26,9 +26,10 @@ import type { WorkDocument } from './work';
 import { colorName, fallbackClothColor, type RGB } from '@reinlab/contracts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { writeFile, unlink } from 'node:fs/promises';
+import { writeFile, unlink, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { assetDirOf, safeRelativePath, vaultRootOf } from './vault/files';
 const execFileAsync = promisify(execFile);
 
 type TakeList = ShotTake[];
@@ -36,18 +37,47 @@ type TakeList = ShotTake[];
 const takesOf = (document: { takes?: unknown[] }): TakeList => (document.takes ?? []) as TakeList;
 const shotsOf = (document: { shots?: unknown[] }): Shot[] => (document.shots ?? []) as Shot[];
 
-const FURNITURE_LABEL = /八仙桌|长凳|方凳|椅|条案|柜台|货架|碗架|茶炉|屏风|门|窗|灯|坛|匾额/;
+const FURNITURE_LABEL = /桌|凳|椅|案|柜|架|台|炉|屏风|门|窗|灯|坛|匾额|床|沙发|茶几|箱|榻/;
 
-/** 机位能不能看到这个部件（视锥近似：角度 + 距离）。 */
+/** 机位能不能看到这个点（按 16:9 横纵视锥精确判断，避免把画左右两侧家具判丢或把镜头后方人物判进画）。 */
 export function inViewOf(camera: { eye: [number, number, number]; target: [number, number, number]; fov: number }, point: [number, number, number]): boolean {
-  const dir = [camera.target[0] - camera.eye[0], camera.target[1] - camera.eye[1], camera.target[2] - camera.eye[2]];
-  const len = Math.hypot(...dir) || 1;
-  const to = [point[0] - camera.eye[0], point[1] - camera.eye[1], point[2] - camera.eye[2]];
-  const dist = Math.hypot(...to) || 1;
-  const cos = (dir[0] * to[0] + dir[1] * to[1] + dir[2] * to[2]) / (len * dist);
-  const half = ((camera.fov || 45) * Math.PI) / 360;
-  return Math.acos(Math.max(-1, Math.min(1, cos))) <= half + 0.15 && dist < 30;
+  const fx = camera.target[0] - camera.eye[0];
+  const fy = camera.target[1] - camera.eye[1];
+  const fz = camera.target[2] - camera.eye[2];
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  const fwd: [number, number, number] = [fx / fl, fy / fl, fz / fl];
+  // right = normalize(fwd × up)，up = right × fwd
+  const rx0 = -fwd[2], rz0 = fwd[0];
+  const rl = Math.hypot(rx0, rz0) || 1;
+  const right: [number, number, number] = [rx0 / rl, 0, rz0 / rl];
+  const up: [number, number, number] = [
+    right[1] * fwd[2] - right[2] * fwd[1],
+    right[2] * fwd[0] - right[0] * fwd[2],
+    right[0] * fwd[1] - right[1] * fwd[0],
+  ];
+  const vx = point[0] - camera.eye[0];
+  const vy = point[1] - camera.eye[1];
+  const vz = point[2] - camera.eye[2];
+  const z = vx * fwd[0] + vy * fwd[1] + vz * fwd[2];
+  if (z <= 0.15 || z >= 30) return false;
+  const x = vx * right[0] + vy * right[1] + vz * right[2];
+  const y = vx * up[0] + vy * up[1] + vz * up[2];
+  const tanV = Math.tan(((camera.fov || 45) * Math.PI) / 360) * 1.12;
+  const tanH = tanV * (16 / 9);
+  return Math.abs(x) <= z * tanH && Math.abs(y) <= z * tanV;
 }
+
+const primInView = (camera: { eye: [number, number, number]; target: [number, number, number]; fov: number }, c: [number, number, number]): boolean =>
+  inViewOf(camera, c) || inViewOf(camera, [c[0], c[1] + 0.85, c[2]]);
+
+const castInView = (
+  camera: { eye: [number, number, number]; target: [number, number, number]; fov: number },
+  at: [number, number, number],
+  to?: [number, number, number] | null,
+): boolean => {
+  const check = (p: [number, number, number]) => inViewOf(camera, [p[0], p[1] + 1.1, p[2]]) || inViewOf(camera, [p[0], p[1] + 0.4, p[2]]);
+  return check(at) || (to ? check(to) : false);
+};
 
 const facingWord = (facing: number | undefined, at: [number, number, number], camera: { eye: [number, number, number] }): string => {
   if (facing === undefined || Number.isNaN(facing)) return '面向镜头';
@@ -95,40 +125,58 @@ export function lightWordsOf(input: { light?: string | null; sceneText: string; 
   return words.length ? words.join('，') : '屋里光线偏暗';
 }
 
-/** 按 §13.9 第 3 条的结构拼提示词：人偶↔人物对应、走位、时辰天气光线。 */
+/** 按 §13.9 第 3 条的结构拼提示词：人偶↔人物对应、画内/画外分离、场景参考图、默认写实电影质感兜底。 */
 export function promptOfTake(input: {
   shot: Shot;
-  prims: { label?: string; c?: [number, number, number] }[];
-  cast: { name: string; index: number | null; color: string; at: [number, number, number]; to?: [number, number, number] | null; facing?: number }[];
-  visiblePrims?: { label?: string; c?: [number, number, number] }[];
+  prims: { label?: string; c?: [number, number, number]; from?: string }[];
+  cast: { name: string; index: number | null; imageIndexes?: number[]; color: string; at: [number, number, number]; to?: [number, number, number] | null; facing?: number; inFrame?: boolean }[];
+  visiblePrims?: { label?: string; c?: [number, number, number]; from?: string }[];
   artStyle: string | null;
   doors: string[];
   lightText: string;
+  /** 04 公共库场景参考图在 refImages 中的 1-based 编号（用于把白模质感替换成真实场景氛围）。 */
+  sceneRefIndex?: number | null;
   /** 说明和走位矛盾时不附 action。 */
   dropAction?: boolean;
 }): string {
-  const visible = input.visiblePrims ?? input.prims;
+  const visible = (input.visiblePrims ?? input.prims).filter((prim) => prim.from !== 'shell');
   const furniture = [...new Set(visible.map((prim) => prim.label ?? '').filter((label) => FURNITURE_LABEL.test(label)))];
-  const people = input.cast.map((member) => {
-    const portrait = member.index ? `（@图片${member.index} 是${member.name}）` : '';
+  const visibleCast = input.cast.filter((member) => member.inFrame !== false);
+  const offscreenCast = input.cast.filter((member) => member.inFrame === false);
+  const people = visibleCast.map((member) => {
+    const indexes = member.imageIndexes?.length ? member.imageIndexes : member.index ? [member.index] : [];
+    const portrait = indexes.length
+      ? `（${indexes.map((n) => `@图片${n}`).join('、')} 是${member.name}，严格还原其真人五官、发型和服装）`
+      : '';
     const facing = facingWord(member.facing, member.to ?? member.at, input.shot.camera);
     const walk = member.to
       ? `从${positionWord(member.at, input.prims)}走到${positionWord(member.to, input.prims)}，停下${facing}`
       : `站在${positionWord(member.at, input.prims)}，${facing}`;
     return `${member.color}人偶是${member.name}${portrait}，${walk}`;
   });
+  const offscreen = offscreenCast.length
+    ? `画外人物：${offscreenCast.map((m) => m.name).join('、')}本镜位于镜头画外，不要强行画进画面。`
+    : '';
+  const sceneRef = input.sceneRefIndex
+    ? `场景氛围、真实室内材质与光影质感参考 @图片${input.sceneRefIndex}，把 @视频1 中的白模房间与家具渲染为同等真实的实拍质感。`
+    : '';
   const action = !input.dropAction && input.shot.action?.trim() ? `导演写的动作：${input.shot.action.replace(/[。；;]?$/, '')}。` : '';
   const dialogue = input.shot.dialogue ? `对白：「${input.shot.dialogue.replace(/[。；;]?$/, '')}」。` : '';
+  const styleLine = input.artStyle?.trim()
+    ? `画风：${input.artStyle.replace(/[。；;]?$/, '')}。`
+    : '画风：真实电影实拍质感，35mm 胶片摄影、自然皮肤与织物纹理、真实室内暗部光影；仅参考 @视频1 的机位构图与空间关系，将白模与人偶彻底替换为真实演员与实景道具，不要出现 3D 渲染、CG 动画或塑料人偶质感。';
   return [
     `完全参考 @视频1 的机位、构图、镜头推进、家具位置和人物走位：@视频1 是白模预演`,
     furniture.length ? `，木色的是家具（画面里的家具：${furniture.join('、')}）` : '',
     '。',
     people.length ? `${people.join('；')}。` : '',
+    offscreen,
+    sceneRef,
     input.doors.length ? `门在 ${input.doors.join('、')}，画面里的墙上没有门。` : '',
     action,
     dialogue,
     input.lightText ? `${input.lightText.replace(/[。；;]?$/, '')}。` : '',
-    input.artStyle ? `画风：${input.artStyle.replace(/[。；;]?$/, '')}。` : '',
+    styleLine,
     '电影感，镜头稳定，人物五官和服装与参考图一致。',
   ]
     .filter(Boolean)
@@ -349,13 +397,31 @@ export async function runTake(
         [account, dossier, shot.workId],
       )
     ).rows[0];
+    // 44 补强：查当前档案已钉入的公共库人物/场景资产，出片时直接复用其高清参考图，免去重复画立绘。
+    const pinnedVault = (
+      await client.query<{
+        id: string;
+        type: 'character' | 'scene';
+        name: string;
+        payload: { turnaroundPath?: string | null; refs?: { path: string; rawPath?: string | null; view?: string }[] };
+        files: { path: string; mime: string }[];
+      }>(
+        `select v.id, v.type, v.name, v.payload, v.files
+           from vault_ref r
+           join vault_asset v on v.account_id = r.account_id and v.id = r.vault_id
+          where r.account_id = $1 and r.dossier_id = $2
+            and v.status = 'active' and v.type in ('character', 'scene')
+          order by r.created_at desc`,
+        [account, dossier],
+      ).catch(() => ({ rows: [] }))
+    ).rows;
     const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === shot.sceneId);
     const eventTimes = state.document.events
       .filter((event) => (scene?.eventIds ?? []).includes(event.id))
       .map((event) => `${event.start?.label ?? ''} ${event.start?.t ?? ''}`);
-    return { state, take, shot, prims: current?.prims ?? [], portraits, versions, sceneText: scene?.text ?? '', eventTimes };
+    return { state, take, shot, prims: current?.prims ?? [], portraits, versions, pinnedVault, sceneText: scene?.text ?? '', eventTimes };
   });
-  const { state, take, shot, prims, portraits, sceneText, eventTimes } = context;
+  const { state, take, shot, prims, portraits, pinnedVault, sceneText, eventTimes } = context;
   try {
     // 1) 预演 webm → mp4
     const previewUrl = shot.preview?.url;
@@ -367,37 +433,139 @@ export async function runTake(
     if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
     const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
     const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
-    // 3) 参考图：每个出场人物选用形象的立绘
+    // 3) 参考图：画内人物优先用 01 立绘，没画立绘则直连本档案钉入的 04 公共库人物参考图/三视图；再附 1 张 04 公共库场景参考图压实拍质感
+    const readVaultRefImage = async (
+      asset: (typeof pinnedVault)[number],
+      relPath: string | null | undefined,
+    ): Promise<{ mime: string; bytes: Uint8Array } | null> => {
+      const safe = safeRelativePath(relPath ?? '');
+      if (!safe) return null;
+      const manifest = (asset.files ?? []).find((f) => f.path === safe);
+      const mime = manifest?.mime ?? (safe.endsWith('.png') ? 'image/png' : 'image/jpeg');
+      if (!mime.startsWith('image/')) return null;
+      try {
+        const bytes = new Uint8Array(await readFile(join(assetDirOf(vaultRootOf(), account, asset.id), safe)));
+        return bytes.byteLength > 0 ? { mime, bytes } : null;
+      } catch {
+        return null;
+      }
+    };
+    const matchVaultChar = (name: string, aliases: string[]) => {
+      const pool = pinnedVault.filter((v) => v.type === 'character');
+      const names = [name, ...aliases].map((s) => s.trim()).filter(Boolean);
+      return (
+        pool.find((v) => names.includes(v.name.trim())) ??
+        pool.find((v) => names.some((n) => v.name.includes(n) || n.includes(v.name)))
+      );
+    };
+    const matchVaultScene = (placeName: string) => {
+      const pool = pinnedVault.filter((v) => v.type === 'scene');
+      if (!pool.length) return null;
+      const exact = pool.find((v) => v.name === placeName || v.name.includes(placeName) || placeName.includes(v.name));
+      if (exact) return exact;
+      const chars = [...new Set([...placeName].filter((ch) => /[\u4e00-\u9fff]/.test(ch)))];
+      let best: { asset: (typeof pool)[number]; score: number } | null = null;
+      for (const asset of pool) {
+        const score = chars.filter((ch) => asset.name.includes(ch)).length;
+        if (score >= 2 && (!best || score > best.score)) best = { asset, score };
+      }
+      if (best) return best.asset;
+      return pool.length === 1 ? pool[0]! : null;
+    };
+
     const refImages: { mime: string; bytes: Uint8Array }[] = [];
-    const cast: { name: string; index: number | null; color: string; at: [number, number, number]; to?: [number, number, number] | null; facing?: number }[] = [];
+    const castFrames = shot.cast.map((member) =>
+      castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
+    );
+    const anyInFrame = castFrames.some(Boolean);
+    const cast: {
+      name: string;
+      index: number | null;
+      imageIndexes: number[];
+      color: string;
+      at: [number, number, number];
+      to?: [number, number, number] | null;
+      facing?: number;
+      inFrame: boolean;
+    }[] = [];
     let index = 0;
     for (const member of shot.cast) {
       const entity = state.document.entities.find((item) => item.id === member.entityId);
       const name = entity?.name ?? '人物';
+      const inFrame = anyInFrame ? castFrames[index]! : true;
       const portrait = portraits.get(member.entityId);
       let colorRgb: RGB = fallbackClothColor(member.entityId, index);
-      let imageIndex: number | null = null;
-      if (portrait) {
-        const pid = portrait.url.split('/').pop() ?? '';
-        try {
-          const image = await db.withAccount(account, (client) => readImage(client, { account, fileId: pid }));
-          const bytes = new Uint8Array(image.bytes);
-          colorRgb = await clothColorOf(deps, bytes, image.mime, member.entityId, index);
-          refImages.push({ mime: image.mime, bytes });
-          imageIndex = refImages.length;
-        } catch {
-          imageIndex = null;
+      const imageIndexes: number[] = [];
+      if (inFrame) {
+        if (portrait) {
+          const pid = portrait.url.split('/').pop() ?? '';
+          try {
+            const image = await db.withAccount(account, (client) => readImage(client, { account, fileId: pid }));
+            const bytes = new Uint8Array(image.bytes);
+            colorRgb = await clothColorOf(deps, bytes, image.mime, member.entityId, index);
+            if (refImages.length < 9) {
+              refImages.push({ mime: image.mime, bytes });
+              imageIndexes.push(refImages.length);
+            }
+          } catch {
+            // 读图失败回退
+          }
+        } else {
+          // 没画 01 立绘：自动直连 04 公共库同名人物的三视图或前两张主参考图（3D 预演仍用 fallback 色，所以 colorRgb 保持与人偶一致）
+          const vchar = matchVaultChar(name, entity?.aliases ?? []);
+          if (vchar) {
+            const paths: string[] = [];
+            if (vchar.payload?.turnaroundPath) paths.push(vchar.payload.turnaroundPath);
+            for (const ref of vchar.payload?.refs ?? []) {
+              if (paths.length >= 2) break;
+              if (ref.path && !paths.includes(ref.path)) paths.push(ref.path);
+            }
+            for (const rel of paths.slice(0, 2)) {
+              if (refImages.length >= 8) break; // 留 1 槽给场景参考图
+              const img = await readVaultRefImage(vchar, rel);
+              if (img) {
+                refImages.push(img);
+                imageIndexes.push(refImages.length);
+              }
+            }
+          }
         }
       }
-      cast.push({ name, index: imageIndex, color: colorName(colorRgb), at: member.at as [number, number, number], to: (member.to ?? null) as [number, number, number] | null, facing: member.facing });
+      cast.push({
+        name,
+        index: imageIndexes[0] ?? null,
+        imageIndexes,
+        color: colorName(colorRgb),
+        at: member.at as [number, number, number],
+        to: (member.to ?? null) as [number, number, number] | null,
+        facing: member.facing,
+        inFrame,
+      });
       index += 1;
     }
+    // 场景参考图（04 公共库 scene）：把白模房间的材质、光照与真实氛围锚定到实拍图
+    let sceneRefIndex: number | null = null;
+    const placeEntity = state.document.entities.find((item) => item.id === shot.placeId);
+    const vscene = matchVaultScene(placeEntity?.name ?? '');
+    if (vscene && refImages.length < 9) {
+      const scenePath = vscene.payload?.refs?.[0]?.path ?? vscene.files?.[0]?.path;
+      const img = await readVaultRefImage(vscene, scenePath);
+      if (img) {
+        refImages.push(img);
+        sceneRefIndex = refImages.length;
+      }
+    }
+
     const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
     const visiblePrims = prims.filter((prim) => {
+      if ((prim as { from?: string }).from === 'shell') return false;
       const c = (prim as { c?: [number, number, number] }).c;
-      return !c || inViewOf(shot.camera as never, c);
+      return !c || primInView(shot.camera as never, c);
     });
-    const contradictions = contradictionsOf(shot, prims);
+    const contradictions = contradictionsOf(
+      { ...shot, cast: shot.cast.filter((_, i) => !anyInFrame || castFrames[i]) },
+      prims,
+    );
     const prompt = promptOfTake({
       shot,
       prims,
@@ -406,6 +574,7 @@ export async function runTake(
       artStyle: (state.document as { artStyle?: string | null }).artStyle ?? null,
       doors: doors.length ? ['南墙正中（镜头背后）'] : [],
       lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
+      sceneRefIndex,
       dropAction: contradictions.length > 0,
     });
     // 4) 提交 + 轮询
