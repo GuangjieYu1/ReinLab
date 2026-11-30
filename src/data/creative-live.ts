@@ -1,5 +1,5 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
-import type { CreativeOp, CreativeViewing, TakeRefs } from '../../packages/contracts/src/creative';
+import type { CreativeOp, CreativeViewing, TakeRefs, UndoWorldResult } from '../../packages/contracts/src/creative';
 import type { Catalog, Cost, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
@@ -110,13 +110,13 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     models: () => call('GET', '/v1/kernel/models'),
     modelPrefs: () => call('GET', '/v1/kernel/model-prefs?bench=creative'),
     setModelPref: (role, model) => call('PUT', '/v1/kernel/model-prefs', { bench: 'creative', role, model }),
-    startAssistant: async (query, mode, workId, sceneId, placeId, model, viewing, attach) => {
+    startAssistant: async (query, mode, workId, sceneId, placeId, model, viewing, attach, idemKey) => {
       const body = { dossierId, query, mode, workId, sceneId, ...(placeId ? { placeId } : {}), ...(model ? { model } : {}), ...(attach?.length ? { attach } : {}) };
-      const run = await withViewing(viewing, v => call<{ id: string }>('POST', '/v1/kernel/runs', { ...body, ...v }));
+      const run = await withViewing(viewing, v => call<{ id: string }>('POST', '/v1/kernel/runs', { ...body, ...v }, idemKey));
       localStorage.setItem(`creative-assistant:${dossierId}:${mode}`, run.id);
       return run;
     },
-    sayAssistant: (id, query, about, viewing, attach) => withViewing(viewing, v => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}), ...(attach?.length ? { attach } : {}), ...v })),
+    sayAssistant: (id, query, about, viewing, attach, idemKey) => withViewing(viewing, v => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}), ...(attach?.length ? { attach } : {}), ...v }, idemKey)),
     preview: (pid, workId) => call('GET', `${base}/proposals/${enc(pid)}/preview${workId ? `?workId=${enc(workId)}` : ''}`),
     whitebox: (pid, version) => call('GET', `${base}/places/${enc(pid)}/whitebox${version ? `?version=${version}` : ''}`),
     shots: (wid, sid) => call('GET', `${base}/works/${enc(wid)}/scenes/${enc(sid)}/shots`),
@@ -157,6 +157,8 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     runState: id => call('GET', `/v1/kernel/runs/${enc(id)}`),
     load: version => call('GET', base + (version ? `?version=${version}` : '')),
     ops: (baseRevision: number, ops: CreativeOp[]) => call('POST', `${base}/ops`, { baseRevision, ops }),
+    undoWorld: (undoToken: string, baseRevision?: number) =>
+      call<UndoWorldResult>('POST', `${base}/undo`, { undoToken, ...(baseRevision !== undefined ? { baseRevision } : {}) }),
     tracks: (from, to, ids) => call('GET', `${base}/tracks?from=${Math.floor(from)}&to=${Math.ceil(to)}${ids?.length ? `&entityIds=${ids.map(enc).join(',')}` : ''}`),
     networkGeo: bbox => call('GET', `${base}/network/geojson${bbox ? `?bbox=${bbox.join(',')}` : ''}`),
     editsAt: t => call('GET', `${base}/edits/geojson?t=${Math.round(t)}`),

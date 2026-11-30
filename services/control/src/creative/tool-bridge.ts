@@ -1,9 +1,25 @@
 /** DSH 内核工具入口：creative.* 调用回到控制面的既有 runTool，不重写业务。 */
 import type pg from 'pg';
+import type { NextStepAction, WorldSaveReceipt } from '@reinlab/contracts';
 import type { Database } from '../db/database';
 import { loadWorld } from './service';
 import { runTool } from './assistant-session';
 import type { ToolCall } from './assistant-session';
+
+export type CreativeTurnMeta = { worldSave?: WorldSaveReceipt; nextStep?: NextStepAction };
+const pendingTurnMeta = new Map<string, CreativeTurnMeta>();
+
+/** 46：DSH 内核一轮内记下的 worldSave / nextStep，挂到本轮 assistant/message 上后即清。 */
+export function takeCreativeTurnMeta(runId: string): CreativeTurnMeta | null {
+  const found = pendingTurnMeta.get(runId);
+  if (!found) return null;
+  pendingTurnMeta.delete(runId);
+  return found;
+}
+
+export function clearCreativeTurnMeta(runId: string): void {
+  pendingTurnMeta.delete(runId);
+}
 
 export type CreativeBridgeDeps = {
   db: Database;
@@ -23,16 +39,19 @@ export async function runCreativeTool(
   // 每次调用重读 run.input，续聊事务补齐的 placeId 当轮就能用。
   const meta = await deps.db.withAccount(claims.account, async (client) => {
     const row = (
-      await client.query<{ mode: string; input: Record<string, unknown> }>(
-        'select mode, input from run where account_id=$1 and id=$2',
+      await client.query<{ mode: string; input: Record<string, unknown>; turns: string }>(
+        `select r.mode, r.input,
+                (select count(*) from dsh_turn t where t.run_id=r.id)::text as turns
+           from run r where r.account_id=$1 and r.id=$2`,
         [claims.account, claims.run],
       )
     ).rows[0];
-    await loadWorld(client, claims.account, claims.dossier);
-    return row;
+    const world = await loadWorld(client, claims.account, claims.dossier);
+    return { row, baseRevision: world.revision };
   });
-  const input = meta?.input ?? {};
+  const input = meta.row?.input ?? {};
   const role = roleOf(input);
+  const turnNo = Number(meta.row?.turns ?? 0);
   return deps.db.withAccount(claims.account, async (client) => {
     const outcome = await runTool(
       {
@@ -47,6 +66,8 @@ export async function runCreativeTool(
         },
         role,
         runId: claims.run,
+        turn: turnNo,
+        baseRevision: meta.baseRevision,
         ...(typeof input.about === 'string' ? { about: input.about } : {}),
         ...(deps.download ? { download: deps.download } : {}),
         ...(deps.web ? { web: deps.web } : {}),
@@ -56,6 +77,12 @@ export async function runCreativeTool(
       },
       call,
     );
+    if (outcome.worldSave || outcome.nextStep) {
+      const cur = pendingTurnMeta.get(claims.run) ?? {};
+      if (outcome.worldSave) cur.worldSave = outcome.worldSave;
+      if (outcome.nextStep && !cur.nextStep) cur.nextStep = outcome.nextStep;
+      pendingTurnMeta.set(claims.run, cur);
+    }
     return {
       text: outcome.text,
       ...(outcome.ok !== undefined ? { ok: outcome.ok } : {}),

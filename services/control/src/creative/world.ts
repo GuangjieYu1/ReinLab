@@ -36,6 +36,7 @@ import type {
 import { ApiFailure } from '../api/errors';
 import { boundsOf, parseStoryTime, type StoryTimeContext } from './story-time';
 import { insideRoom } from './whitebox-layout';
+import { applyUndoChanges, type WorldRestoreOp } from './undo';
 
 export type RoutePathEntry = { legId: string; path: GeoJSON.LineString };
 
@@ -264,9 +265,13 @@ export type ApplyOptions = {
   /** 预览用：名字解析不到的跳过并记下来，不整批报错（契约 §11 的 unresolved）。 */
   tolerant?: boolean;
   unresolved?: Set<string>;
+  /** 内部恢复（撤销）：只由服务端 undo 接口打开，公开 ops 一律拒绝。 */
+  internal?: boolean;
 };
 
-function summaryOf(op: CreativeOp, document: CreativeDocument): string {
+type AnyCreativeOp = CreativeOp | WorldRestoreOp;
+
+function summaryOf(op: AnyCreativeOp, document: CreativeDocument): string {
   switch (op.op) {
     case 'entity.add':
       return `建了${labelKind(op.entity.kind)}「${op.entity.name}」`;
@@ -431,7 +436,7 @@ function writeWhitebox(
 /** 一个批次的纯计算：要么全成，要么抛错（调用方回滚事务）。 */
 export function applyOps(
   document: CreativeDocument,
-  ops: CreativeOp[],
+  ops: AnyCreativeOp[],
   options: ApplyOptions,
 ): ApplyOutcome {
   const next = clone(document);
@@ -492,7 +497,8 @@ export function applyOps(
           );
         const entity: Entity = {
           ...(op.entity as Entity),
-          id: ids(),
+          // save_world 需要提前知道新实体 id（同批父级/合并都按 id 引用）；公开 entity.add 不传就照旧生成。
+          id: (op.entity as { id?: string }).id ?? ids(),
           origin: { basis: 'author', by: 'user' },
           status: 'accepted',
           workRefs: [],
@@ -601,7 +607,7 @@ export function applyOps(
           ...(input as unknown as WorldEvent),
           participants,
           placeId,
-          id: ids(),
+          id: (input as { id?: string }).id ?? ids(),
           start,
           end,
           origin: { basis: 'author', by: 'user' },
@@ -985,6 +991,13 @@ export function applyOps(
         // MVP-2：画风（同一世界观共用）
         if (op.patch.artStyle !== undefined) next.artStyle = op.patch.artStyle ? String(op.patch.artStyle) : null;
         if (op.patch.conceptArts !== undefined) next.conceptArts = clone(op.patch.conceptArts);
+        push({});
+        break;
+      }
+      case 'world.restore': {
+        // 46：撤销的内部恢复操作。公开 /ops 入口没有这个 op，进来也一律拒绝。
+        if (!options.internal) throw fail('INVALID_INPUT', 400, '这个操作只由服务端的撤销接口使用。');
+        applyUndoChanges(next, op.undo);
         push({});
         break;
       }

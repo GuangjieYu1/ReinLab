@@ -3,6 +3,7 @@ import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
 import { advanceDossierCursor, splitInjected, withDossierContext } from "../dossier/deliver";
 import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
+import { takeCreativeTurnMeta } from "../creative/tool-bridge";
 import { appendEvents } from "../creative/events";
 import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
 import type { Database } from "../db/database";
@@ -470,7 +471,18 @@ export class KernelService {
                 : payload,
             );
           }
-          for (const payload of payloads)
+          for (const payload of payloads) {
+            let data = payload.data ?? {};
+            if (prepared.mode === "creative" && payload.type === "assistant/message") {
+              const meta = takeCreativeTurnMeta(runId);
+              if (meta && typeof data === "object" && data !== null) {
+                data = {
+                  ...(data as Record<string, unknown>),
+                  ...(meta.worldSave ? { worldSave: meta.worldSave } : {}),
+                  ...(meta.nextStep ? { nextStep: meta.nextStep } : {}),
+                };
+              }
+            }
             await db.withAccount(account, (client) =>
               client.query(
                 `insert into event(account_id,dossier_id,run_id,role_id,kind,action,payload,dedupe_key,session_id)
@@ -481,12 +493,40 @@ export class KernelService {
                   runId,
                   prepared.mode === "creative" ? "creative" : "research-read",
                   payload.type,
-                  JSON.stringify(payload.data ?? {}),
+                  JSON.stringify(data),
                   `dsh:${runId}:${randomUUID()}`,
                   event.sessionId ?? null,
                 ],
               ),
             );
+          }
+          if (prepared.mode === "creative" && event.type === "turn/end") {
+            const leftover = takeCreativeTurnMeta(runId);
+            if (leftover && (leftover.worldSave || leftover.nextStep)) {
+              const fallbackText = leftover.worldSave
+                ? `已记入世界观：${leftover.worldSave.summary}。`
+                : `已准备好下一步：${leftover.nextStep!.label}。`;
+              await db.withAccount(account, (client) =>
+                client.query(
+                  `insert into event(account_id,dossier_id,run_id,role_id,kind,action,payload,dedupe_key,session_id)
+                   values($1,$2,$3,'creative','dsh','assistant/message',$4,$5,$6)`,
+                  [
+                    account,
+                    prepared.dossierId,
+                    runId,
+                    JSON.stringify({
+                      text: fallbackText,
+                      message: { id: `${runId}:receipt-${randomUUID().slice(0, 8)}`, role: "assistant", content: [{ type: "text", text: fallbackText }] },
+                      ...(leftover.worldSave ? { worldSave: leftover.worldSave } : {}),
+                      ...(leftover.nextStep ? { nextStep: leftover.nextStep } : {}),
+                    }),
+                    `dsh:${runId}:receipt:${randomUUID()}`,
+                    event.sessionId ?? null,
+                  ],
+                ),
+              );
+            }
+          }
           if (prepared.mode === "creative") {
             const role = (prepared as { role?: string }).role ?? "advisor";
             const mode =

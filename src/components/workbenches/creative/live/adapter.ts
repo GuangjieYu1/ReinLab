@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { Catalog, Compile, Cost,Decompose, Job, Search, SearchResult, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
@@ -50,13 +50,13 @@ export interface CreativeAdapter {
   importPreview(workId: string, text: string): Promise<{ chapters: { index: number; title: string; chars: number; paragraphs: number; preview: string }[] }>;
   importJob(id: string, action?: 'pause' | 'resume'): Promise<ImportJob>;
   exportWork(id: string, format: 'md' | 'docx'): Promise<void>;
-  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string, model?: string, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[]): Promise<{ id: string }>;
+  startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director', workId?: string, sceneId?: string, placeId?: string, model?: string, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[], idemKey?: string): Promise<{ id: string }>;
   /** DSH 运行层的可选型号（分组）；每个助手角色按账号记住自己的型号。 */
   models?(): Promise<{ default: string; groups: { provider: string; label: string; models: { id: string; label: string; reasoning: boolean; tier: string }[] }[] }>;
   modelPrefs?(): Promise<{ prefs: Partial<Record<'advisor' | 'writer' | 'director', string>> }>;
   setModelPref?(role: 'advisor' | 'writer' | 'director', model: string): Promise<unknown>;
   /** 29：在已有会话里续一句（202）。 */
-  sayAssistant(runId: string, query: string, about?: { proposalId: string }, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[]): Promise<{ id: string; state: string }>;
+  sayAssistant(runId: string, query: string, about?: { proposalId: string }, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[], idemKey?: string): Promise<{ id: string; state: string }>;
   /** 1D：提议采纳后看板的样子（只算不落库）。 */
   preview(proposalId: string, workId?: string | null): Promise<ProposalPreview>;
   /** 29：让模型判自然语言规则；结果并进 check（kind rule_model，黄色疑似）。 */
@@ -87,6 +87,8 @@ export interface CreativeAdapter {
 
   load(version?: number): Promise<WorldSnapshot>;
   ops(baseRevision: number, ops: CreativeOp[]): Promise<OpsResult>;
+  /** 46：一键撤销顾问最近一次 save_world 批次。 */
+  undoWorld(undoToken: string, baseRevision?: number): Promise<UndoWorldResult>;
   tracks(from: number, to: number, entityIds?: string[]): Promise<{ tracks: Track[]; legs: CreativeRouteLeg[] }>;
   editsAt(t: number): Promise<EditFeatures>;
   /** 路网几何（只读），架空世界画路用。 */

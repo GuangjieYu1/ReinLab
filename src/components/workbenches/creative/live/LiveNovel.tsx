@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { GenerateJob, ImportJob, Proposal, Scene, TextEdit, Work, WorkOp, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
+import type { GenerateJob, ImportJob, NextStepAction, Proposal, Scene, TextEdit, Work, WorkOp, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
 import BenchFrame from '../../BenchFrame';
 import Explorer, { type ExplorerView } from '../../engineering/Explorer';
 import type { BenchProps } from '../../WorkbenchStudio';
@@ -107,6 +107,12 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
   };
   const navigate = async (target: Target) => { if (!await flush()) return; targetRef.current = target; setRange(null); setSourcePara(target.para); setWorkId(target.workId); setSceneId(target.sceneId ?? ''); if (target.chapterId && target.workId === workId) setSceneId(work?.chapters.find(c => c.id === target.chapterId)?.scenes[0]?.id ?? ''); setView('text'); };
   const goWorld = async (s?: Sel) => { if (await flush()) onWorld(s); };
+  // 46：顾问「下一步」跳离小说面前先存正文；没存上就停在这里报错，不丢字也不跳
+  const hostNext = dock?.onNextStep;
+  const nextStep = hostNext && (async (step: NextStepAction, handoffId: string) => {
+    if (step.targetFace !== 'novel' && !await flush()) { setError('正文还没保存成功，先处理保存问题再去下一步。'); return; }
+    await hostNext(step, handoffId);
+  });
   const decide = (p: Proposal, decision: 'accepted' | 'rejected' | 'deferred', candidate?: number) => void act(async () => {
     // 正文只可走 text.accept；拒绝/暂缓仍是世界观决定。
     const s = await adapter.load(); snapRef.current = s;
@@ -178,7 +184,9 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
           <button className="rh-btn" disabled={busy || !proposals.some(batchable)} onClick={() => void act(async () => { const ps = proposals.filter(batchable).slice(0, 40); const s = await adapter.load(); await adapter.ops(s.world.revision, ps.map(p => ({ op: 'proposal.decide' as const, id: p.id, decision: 'accepted' as const }))); await refresh(); })}>接受当前列表明确项（最多 40 条）</button></div>
           {proposals.map(p => <ProposalCard key={p.id} proposal={p} busy={busy} decide={decide} acceptText={acceptText} source={showSource} />)}{!proposals.length && <p className="cw-pane">没有符合条件的提议。</p>}{next && <button className="rh-btn" onClick={() => void loadProposals(next).catch(e => setError(e.message))}>加载更多</button>}</>}
         <div className="cw-dock" hidden={panel !== 'assistant'}><CreativeAssistant adapter={adapter} viewing={{ face: 'novel', ...(scene ? { ref: { kind: 'scene' as const, id: scene.id, label: scene.title } } : {}) }} workId={workId || undefined} sceneId={sceneId || undefined} onUpdate={() => void refresh().catch(e => setError(e.message))}
-          assetAt={dock?.assetAt} handoff={panel === 'assistant' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed} /></div>
+          assetAt={dock?.assetAt} handoff={panel === 'assistant' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed}
+          onNextStep={nextStep}
+          canAutoRun={!!work && !!sceneId} /></div>
       </div></aside>
     </div>
   </BenchFrame>;

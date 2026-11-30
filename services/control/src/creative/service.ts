@@ -6,6 +6,7 @@
  * 任何一步失败整批回滚，页面看到的还是上一版。
  */
 
+import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type {
   CheckRun,
@@ -13,6 +14,7 @@ import type {
   CreativeRouteLeg,
   ItemChange,
   Proposal,
+  UndoWorldResult,
   WorldSnapshot,
   WorldVersion,
 } from '@reinlab/contracts';
@@ -25,6 +27,8 @@ import { edgeCount, fetchOsmEdges, importAzgaar, importBasemapRoads, insertEdges
 import { applyOps, currentWhitebox, emptyDocument, worldOf, type CreativeDocument } from './world';
 import { diffDocuments } from './items';
 import { selectedPortraits } from './asset-query';
+import { planSaveWorld, type SaveWorldInput } from './save-world';
+import { buildUndoChanges, summarizeUndoChanges, undoMatches, type UndoDocumentChanges, type WorldRestoreOp } from './undo';
 
 export type WorldState = {
   revision: number;
@@ -252,6 +256,10 @@ export type OpsOutcome = {
   document: CreativeDocument;
   redraws: { legId: string; hint?: string }[];
   missingRoutes: CreativeRouteLeg[];
+  /** 46：save_world 的批次摘要（普通 ops 批次不带）。 */
+  summary?: string;
+  /** 46：save_world 的撤销 token；无差异时为 null。 */
+  undoToken?: string | null;
 };
 
 export type ApplyRequest = {
@@ -260,16 +268,42 @@ export type ApplyRequest = {
   actor: 'user' | 'agent';
   /** 按钮流程的一行结果（写进 creative_op.summary，会话投递用）。 */
   note?: string;
+  /** 46：save_world 的本轮幂等键与撤销记录。 */
+  idempotencyKey?: string;
+  undoToken?: string;
+  runId?: string;
+  turn?: number;
+  /** 46：撤销的内部恢复操作；公开 ops 批次不带。 */
+  internal?: boolean;
+  /** 46：撤销成功消费记录，重复点击从同一条日志取回原结果。 */
+  consumeUndo?: { token: string };
 };
 
-/** 一个批次：原子、revision +1、自动检查、推事件。 */
+/** 当前检查结果（没有就现算一次，不落库）；无差异保存也返回它。 */
+async function currentCheck(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  state: WorldState,
+): Promise<{ check: CheckRun; legs: CreativeRouteLeg[] }> {
+  const stored = await checkOf(client, account, dossier);
+  if (stored) return { check: stored, legs: await buildLegs(client, { account, dossier, document: state.document }) };
+  const legs = await buildLegs(client, { account, dossier, document: state.document });
+  return {
+    check: runCheck({ document: state.document, legs, revision: state.revision, now: new Date().toISOString() }),
+    legs,
+  };
+}
+
+/** 一个批次：原子、revision +1、自动检查、推事件。lockedState 只给同一事务里的 save/undo 复用。 */
 export async function applyBatch(
   client: pg.PoolClient,
   account: string,
   dossier: string,
   request: ApplyRequest,
+  lockedState?: WorldState,
 ): Promise<OpsOutcome> {
-  const state = await loadWorld(client, account, dossier, { lock: true });
+  const state = lockedState ?? (await loadWorld(client, account, dossier, { lock: true }));
   if (request.baseRevision !== undefined && request.baseRevision >= 0 && request.baseRevision !== state.revision) {
     const snapshot = await readSnapshot(client, account, dossier);
     throw new ApiFailure(
@@ -279,9 +313,29 @@ export async function applyBatch(
       { revision: state.revision, snapshot },
     );
   }
-  const outcome = applyOps(state.document, request.ops, { actor: request.actor });
+  const outcome = applyOps(state.document, request.ops, { actor: request.actor, internal: request.internal });
+  const undoDoc = request.undoToken ? buildUndoChanges(state.document, outcome.next) : undefined;
+  const undoEmpty = Boolean(undoDoc && !undoDoc.world && undoDoc.changes.length === 0);
+  if (request.undoToken && undoEmpty) {
+    const current = await currentCheck(client, account, dossier, state);
+    return {
+      revision: state.revision,
+      applied: [],
+      check: current.check,
+      legs: current.legs,
+      document: state.document,
+      redraws: [],
+      missingRoutes: [],
+      summary: '没有需要记入的改动',
+      undoToken: null,
+    };
+  }
+  if (request.consumeUndo && outcome.applied.length === 0) {
+    throw new ApiFailure('UNDO_EMPTY', 409, '这次撤销没有可恢复的内容。');
+  }
   const revision = state.revision + 1;
   const now = new Date().toISOString();
+  const summary = undoDoc ? summarizeUndoChanges(undoDoc) : undefined;
   // 架空底图自带的道路层：接受到底图时写进路网（平面 km）
   await importBasemapRoads(client, { account, dossier, revision }, outcome.next).catch((error: unknown) => {
     console.error(JSON.stringify({ code: 'BASEMAP_ROADS_FAILED', message: String((error as Error)?.message ?? error).slice(0, 160) }));
@@ -293,7 +347,38 @@ export async function applyBatch(
   );
   await syncEditEdges(client, { account, dossier, revision }, outcome.next);
 
-  for (const applied of outcome.applied)
+  const legs = await buildLegs(client, { account, dossier, document: outcome.next });
+  // 存下的是这份世界观「当前的」检查结果，必须是全量：只留本批碰过的事件，会把别处还在的冲突冲掉
+  // （runCheck 本来就全算一遍再筛，筛掉不省算力）。
+  const check = runCheck({ document: outcome.next, legs, revision, now });
+  await saveCheck(client, { account, dossier, revision }, check);
+
+  const undoRecord = request.undoToken && undoDoc
+    ? {
+        token: request.undoToken,
+        idempotencyKey: request.idempotencyKey ?? null,
+        runId: request.runId ?? null,
+        turn: request.turn ?? null,
+        revision,
+        summary: summary ?? request.note ?? '记入世界观',
+        at: now,
+        ...undoDoc,
+      }
+    : null;
+  const receipt = request.undoToken && undoRecord
+    ? {
+        summary: undoRecord.summary,
+        revision,
+        undoToken: request.undoToken,
+        runId: request.runId ?? null,
+        turn: request.turn ?? null,
+      }
+    : null;
+  const consume = request.consumeUndo
+    ? { token: request.consumeUndo.token, at: now, result: { revision, check } }
+    : null;
+
+  for (const [index, applied] of outcome.applied.entries())
     await client.query(
       `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
@@ -303,16 +388,16 @@ export async function applyBatch(
         revision,
         applied.actor,
         applied.op,
-        request.note ?? applied.summary,
-        JSON.stringify({ ...applied, ...(request.note ? { note: request.note } : {}) }),
+        request.note ?? summary ?? applied.summary,
+        JSON.stringify({
+          ...applied,
+          ...(request.note ? { note: request.note } : {}),
+          ...(index === 0 && request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
+          ...(index === 0 && undoRecord ? { undo: undoRecord, receipt } : {}),
+          ...(index === 0 && consume ? { undoConsume: consume } : {}),
+        }),
       ],
     );
-
-  const legs = await buildLegs(client, { account, dossier, document: outcome.next });
-  // 存下的是这份世界观「当前的」检查结果，必须是全量：只留本批碰过的事件，会把别处还在的冲突冲掉
-  // （runCheck 本来就全算一遍再筛，筛掉不省算力）。
-  const check = runCheck({ document: outcome.next, legs, revision, now });
-  await saveCheck(client, { account, dossier, revision }, check);
   // 手绘、重画、确认推断路线，都会让某条 leg 换样：按契约 §3 推一条完整的 RouteLeg。
   const touchedLegIds = legsTouchedBy(state.document, outcome.applied);
   const legEvents = legs
@@ -358,7 +443,170 @@ export async function applyBatch(
       routingSignatureOf(state.document) === routingSignatureOf(outcome.next)
         ? []
         : legs.filter((leg) => leg.kind === 'none'),
+    ...(summary ? { summary } : {}),
+    ...(request.undoToken ? { undoToken: request.undoToken } : {}),
   };
+}
+
+export type SaveWorldOutcome = {
+  changed: boolean;
+  revision: number;
+  summary: string;
+  undoToken: string | null;
+  warnings: string[];
+};
+
+/** 46：顾问定稿直接落盘（单事务、幂等、可撤销）。无差异不增版也不发撤销。 */
+export async function saveWorld(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  input: SaveWorldInput,
+  meta: { baseRevision?: number; idempotencyKey?: string; runId?: string; turn?: number } = {},
+): Promise<SaveWorldOutcome> {
+  const state = await loadWorld(client, account, dossier, { lock: true });
+  if (meta.idempotencyKey) {
+    const existing = (
+      await client.query<{ detail: Record<string, unknown> }>(
+        `select detail from creative_op
+          where account_id=$1 and dossier_id=$2 and detail->>'idempotencyKey'=$3
+          order by seq asc limit 1`,
+        [account, dossier, meta.idempotencyKey],
+      )
+    ).rows[0];
+    const receipt = existing?.detail?.receipt as
+      | { summary?: string; revision?: number; undoToken?: string }
+      | undefined;
+    if (receipt?.undoToken && typeof receipt.revision === 'number') {
+      return {
+        changed: true,
+        revision: receipt.revision,
+        summary: String(receipt.summary ?? '已记入世界观'),
+        undoToken: receipt.undoToken,
+        warnings: [],
+      };
+    }
+  }
+  if (meta.baseRevision !== undefined && meta.baseRevision >= 0 && meta.baseRevision !== state.revision) {
+    const snapshot = await readSnapshot(client, account, dossier);
+    throw new ApiFailure('REVISION_STALE', 409, '世界观在别处已经改过了，请先重读最新状态再决定要不要记入。', {
+      revision: state.revision,
+      snapshot,
+    });
+  }
+  const plan = planSaveWorld(state.document, input);
+  if (!plan.ops.length) {
+    return {
+      changed: false,
+      revision: state.revision,
+      summary: '没有需要记入的改动',
+      undoToken: null,
+      warnings: plan.warnings,
+    };
+  }
+  const token = randomUUID();
+  const outcome = await applyBatch(
+    client,
+    account,
+    dossier,
+    {
+      baseRevision: state.revision,
+      ops: plan.ops,
+      actor: 'agent',
+      undoToken: token,
+      ...(meta.idempotencyKey ? { idempotencyKey: meta.idempotencyKey } : {}),
+      ...(meta.runId ? { runId: meta.runId } : {}),
+      ...(meta.turn !== undefined ? { turn: meta.turn } : {}),
+    },
+    state,
+  );
+  return {
+    changed: outcome.applied.length > 0,
+    revision: outcome.revision,
+    summary: outcome.summary ?? '已记入世界观',
+    undoToken: outcome.undoToken ?? null,
+    warnings: plan.warnings,
+  };
+}
+
+/** 46：从本轮保存日志找回回执（模型中断时补发同一条世界保存回执）。 */
+export async function findTurnWorldSave(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  idempotencyKey: string,
+): Promise<{ summary: string; revision: number; undoToken: string } | null> {
+  const row = (
+    await client.query<{ detail: Record<string, unknown> }>(
+      `select detail from creative_op
+        where account_id=$1 and dossier_id=$2 and detail->>'idempotencyKey'=$3
+        order by seq asc limit 1`,
+      [account, dossier, idempotencyKey],
+    )
+  ).rows[0];
+  const receipt = row?.detail?.receipt as { summary?: string; revision?: number; undoToken?: string } | undefined;
+  if (!receipt?.undoToken || typeof receipt.revision !== 'number') return null;
+  return { summary: String(receipt.summary ?? '已记入世界观'), revision: receipt.revision, undoToken: receipt.undoToken };
+}
+
+/** 46：一键撤销最近一次 save_world 批次。重复点击幂等；并发改写回 409；未知/越权回 404。 */
+export async function undoWorld(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  input: { undoToken: string; baseRevision?: number },
+): Promise<UndoWorldResult> {
+  const token = input.undoToken.trim();
+  if (!token) throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  const state = await loadWorld(client, account, dossier, { lock: true });
+  // 同一 token 已经撤销过：直接幂等返回当时的结果
+  const consumed = (
+    await client.query<{ detail: Record<string, unknown> }>(
+      `select detail from creative_op
+        where account_id=$1 and dossier_id=$2 and detail->'undoConsume'->>'token'=$3
+        order by seq desc limit 1`,
+      [account, dossier, token],
+    )
+  ).rows[0];
+  const prevResult = (consumed?.detail?.undoConsume as { result?: UndoWorldResult } | undefined)?.result;
+  if (prevResult && typeof prevResult.revision === 'number' && prevResult.check) return prevResult;
+
+  const found = (
+    await client.query<{ detail: Record<string, unknown> }>(
+      `select detail from creative_op
+        where account_id=$1 and dossier_id=$2 and detail->'undo'->>'token'=$3
+        order by seq asc limit 1`,
+      [account, dossier, token],
+    )
+  ).rows[0];
+  const undo = found?.detail?.undo as (UndoDocumentChanges & { revision: number; summary?: string }) | undefined;
+  if (!undo || typeof undo.revision !== 'number') {
+    throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  }
+  const baseMismatch = input.baseRevision !== undefined && input.baseRevision >= 0 && input.baseRevision !== state.revision;
+  if (baseMismatch || state.revision !== undo.revision || !undoMatches(state.document, undo)) {
+    const snapshot = await readSnapshot(client, account, dossier);
+    throw new ApiFailure('REVISION_STALE', 409, '这条记录之后已有新的修改，不能直接撤销，已为你刷新最新内容。', {
+      revision: state.revision,
+      snapshot,
+    });
+  }
+  const restoreOp: WorldRestoreOp = { op: 'world.restore', undo: { changes: undo.changes, ...(undo.world ? { world: undo.world } : {}) } };
+  const outcome = await applyBatch(
+    client,
+    account,
+    dossier,
+    {
+      baseRevision: state.revision,
+      ops: [restoreOp as unknown as CreativeOp],
+      actor: 'user',
+      internal: true,
+      consumeUndo: { token },
+      note: `撤销：${undo.summary ?? '顾问记入'}`,
+    },
+    state,
+  );
+  return { revision: outcome.revision, check: outcome.check };
 }
 
 /** 这一批里被改到的 leg（手绘、重画、确认 route 提议）。 */

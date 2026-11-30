@@ -56,7 +56,7 @@ export function CheckPanel({ check, look, sel, onSel, onApply, onRecheck, onJudg
   </article>;
   return <div className="cw-pane">
     <div className="cw-check-sum">
-      <span data-sev="hard">红 {hard.length}</span><span data-sev="suspect">黄 {sus.length}</span><span>信息不足 {check.insufficient.length}</span><span>未覆盖 {check.uncovered.length}</span>
+      <span data-sev="hard">红 {hard.length}</span><span data-sev="suspect">黄 {sus.length}</span>
       <button className="rh-btn" onClick={onRecheck} disabled={busy}>全部重查</button>
     </div>
     {onJudge && <div className="cw-judge"><button className="rh-btn" onClick={onJudge} disabled={busy} title="程序判不了的规则，让模型读事件来判；规则和事件没变时不再花钱">让模型判规则</button>
@@ -66,9 +66,13 @@ export function CheckPanel({ check, look, sel, onSel, onApply, onRecheck, onJudg
       {preview?.key === 'all' && <FixPreview fixes={preview.fixes} look={look} busy={busy} onAccept={() => void apply(preview.fixes)} onCancel={() => setPreview(null)} />}
     </div>}
     {hard.map(conflict)}{sus.map(conflict)}
-    {check.insufficient.length > 0 && <section className="cw-sub"><h4>信息不足 · 不算通过</h4>{check.insufficient.map(i => <button key={i.eventId} className="cw-line" onClick={() => onSel({ id: 'gap:' + i.eventId, eventIds: [i.eventId] } as CreativeConflict)}>
-      <b>{look.events.get(i.eventId)?.title ?? '事件'}</b><span>{i.gaps.join('；')}</span></button>)}</section>}
-    {check.uncovered.length > 0 && <section className="cw-sub"><h4>未覆盖 · 程序还判不了</h4>{check.uncovered.map(u => <div key={u.ruleId} className="cw-line"><b>{look.rules.get(u.ruleId)?.text ?? u.ruleId}</b><span>{u.why}</span></div>)}</section>}
+    {/* 46：信息不足 / 未覆盖默认收成一行，展开才看明细；状态在 <details> 自己身上，SSE 重查不会把它合上 */}
+    {(check.insufficient.length > 0 || check.uncovered.length > 0) && <details className="cw-check-quiet">
+      <summary>{[check.insufficient.length ? `信息不足 ${check.insufficient.length}` : '', check.uncovered.length ? `未覆盖 ${check.uncovered.length}` : ''].filter(Boolean).join(' · ')}</summary>
+      {check.insufficient.length > 0 && <section className="cw-sub"><h4>信息不足 · 不算通过</h4>{check.insufficient.map(i => <button key={i.eventId} className="cw-line" onClick={() => onSel({ id: 'gap:' + i.eventId, eventIds: [i.eventId] } as CreativeConflict)}>
+        <b>{look.events.get(i.eventId)?.title ?? '事件'}</b><span>{i.gaps.join('；')}</span></button>)}</section>}
+      {check.uncovered.length > 0 && <section className="cw-sub"><h4>未覆盖 · 程序还判不了</h4>{check.uncovered.map(u => <div key={u.ruleId} className="cw-line"><b>{look.rules.get(u.ruleId)?.text ?? u.ruleId}</b><span>{u.why}</span></div>)}</section>}
+    </details>}
     <p className="cw-clean">本次查过、未发现：{check.clean.length ? check.clean.map(k => KIND_ZH[k]).join('、') : '—'}<small>（不等于没有矛盾）</small></p>
   </div>;
 }

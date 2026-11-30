@@ -70,6 +70,7 @@ import {
   runNetworkImport,
   saveVersion,
   readVersion,
+  undoWorld,
   type OpsOutcome,
 } from '../creative/service';
 import { editsGeoJson } from '../creative/edits';
@@ -176,6 +177,21 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     if (outcome) scheduleInference(account, dossier, outcome);
     return response;
   });
+
+  /** 46：一键撤销顾问最近一次 save_world 批次。 */
+  const UndoBody = z.object({
+    undoToken: z.string().min(1),
+    baseRevision: z.number().int().nonnegative().optional(),
+  });
+  app.post('/v1/creative/worlds/:dossierId/undo', (c) =>
+    mutate(c, database, UndoBody, async (client, input) => {
+      const result = await undoWorld(client, c.get('accountId'), c.req.param('dossierId'), {
+        undoToken: input.undoToken,
+        ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
+      });
+      return { status: 200, body: result as unknown as JsonValue };
+    }),
+  );
 
   /** 轨迹：时间轴范围变化就取；改动以后由事件提示重取。 */
   app.get('/v1/creative/worlds/:dossierId/tracks', (c) => {
