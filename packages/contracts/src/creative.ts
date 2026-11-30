@@ -855,6 +855,8 @@ export type Shot = {
     to?: V3 | null;
     /** 公共库动作；缺键是旧数据，null 是显式解绑。 */
     motionVaultId?: string | null;
+    /** 45：公共库人物参考图覆盖；UUID = 指定 04 人物，'none' = 明确不传，null/缺省 = 自动（01 立绘 → 04 钉入同名人物）。 */
+    vaultCharacterId?: string | null;
   }[];
   camera: {
     eye: V3;
@@ -864,6 +866,8 @@ export type Shot = {
     /** 公共库运镜；缺键是旧数据，null 是显式解绑。 */
     vaultCameraId?: string | null;
   };
+  /** 45：公共库场景参考图覆盖；UUID = 指定 04 场景，'none' = 明确不传，null/缺省 = 自动匹配当前地点。 */
+  vaultSceneId?: string | null;
   action: string;
   dialogue?: string | null;
   light?: string | null;
@@ -902,6 +906,28 @@ export type ShotTake = {
   taskId?: string | null;
   failure?: string | null;
   cost: CreativeCny | null;
+};
+
+export type TakeRefSource = 'portrait' | 'vault' | 'none' | 'unavailable';
+
+/** 45：出片参考图明牌（GET /v1/creative/worlds/:dossierId/shots/:shotId/take-refs），与 runTake 共用同一套解析顺序和编号。 */
+export type TakeRefs = {
+  artStyle: string | null;
+  refs: { index: number; kind: 'character' | 'scene'; entityId: string | null; thumbUrl: string }[];
+  cast: {
+    entityId: string;
+    name: string;
+    inFrame: boolean;
+    source: TakeRefSource;
+    vaultAssetId: string | null;
+    thumbs: { index: number; thumbUrl: string }[];
+  }[];
+  scene: {
+    placeName: string;
+    source: TakeRefSource;
+    vaultAssetId: string | null;
+    thumbUrl: string | null;
+  };
 };
 
 export type SceneCut = {

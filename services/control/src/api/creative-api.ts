@@ -42,7 +42,7 @@ import { describeFile, describeVideoFile, selectedVersions } from '../creative/a
 import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
-import { cutScene, runTake, selectTake, startTake } from '../creative/takes';
+import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -989,6 +989,13 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       draftTakeId: z.string().min(1).max(64).optional(),
     })
     .strict();
+
+  app.get('/v1/creative/worlds/:dossierId/shots/:shotId/take-refs', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const refs = await getShotTakeRefs(client, c.get('accountId'), c.req.param('dossierId'), c.req.param('shotId'));
+      return c.json(refs as unknown as Record<string, unknown>);
+    }),
+  );
 
   app.post('/v1/creative/worlds/:dossierId/shots/:shotId/takes', async (c) => {
     const account = c.get('accountId');

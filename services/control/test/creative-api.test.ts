@@ -4175,4 +4175,195 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     expect(text).toContain("场景氛围、真实室内材质与光影质感参考 @图片3");
     expect(text).toContain("不要出现 3D 渲染、CG 动画或塑料人偶质感");
   });
+
+  it("45 参考图字段校验：vaultSceneId 与 cast[].vaultCharacterId 放行 UUID/'none'/null，旧绑定仍拒绝 'none'", () => {
+    const validId = randomUUID();
+    let doc = emptyDocument("§45-val");
+    doc = apply(doc, [{
+      op: "shot.add",
+      shot: {
+        ...shotDraft(),
+        id: "sh-45",
+        vaultSceneId: "none",
+        cast: [{ ...shotDraft().cast[0], vaultCharacterId: validId }, { ...shotDraft().cast[1], vaultCharacterId: "none" }],
+      },
+    }]).next;
+    const saved = (doc.shots as Shot[]).find((s) => s.id === "sh-45")!;
+    expect(saved.vaultSceneId).toBe("none");
+    expect(saved.cast[0].vaultCharacterId).toBe(validId);
+    expect(saved.cast[1].vaultCharacterId).toBe("none");
+
+    // 合法更新：只传 vaultSceneId 或回 null 自动模式
+    doc = apply(doc, [{ op: "shot.update", id: "sh-45", patch: { vaultSceneId: validId } }]).next;
+    expect((doc.shots as Shot[]).find((s) => s.id === "sh-45")!.vaultSceneId).toBe(validId);
+    doc = apply(doc, [{ op: "shot.update", id: "sh-45", patch: { vaultSceneId: null } }]).next;
+    expect((doc.shots as Shot[]).find((s) => s.id === "sh-45")!.vaultSceneId).toBeNull();
+
+    // 非法值在 tolerant 下仍整批 400 且指出准确字段路径
+    for (const bad of ["", "auto", 42]) {
+      const e1 = failureOf(() => apply(doc, [{ op: "shot.update", id: "sh-45", patch: { vaultSceneId: bad } }], true));
+      expect(e1).toMatchObject({ code: "INVALID_INPUT", status: 400 });
+      expect(e1.message).toContain("vaultSceneId");
+
+      const e2 = failureOf(() =>
+        apply(doc, [{ op: "shot.update", id: "sh-45", patch: { cast: [{ ...saved.cast[0], vaultCharacterId: bad }] } }], true),
+      );
+      expect(e2).toMatchObject({ code: "INVALID_INPUT", status: 400 });
+      expect(e2.message).toContain("cast[0].vaultCharacterId");
+    }
+
+    // 旧动作 / 运镜 / 模型绑定仍然拒绝 'none'
+    const eMotion = failureOf(() =>
+      apply(doc, [{ op: "shot.update", id: "sh-45", patch: { cast: [{ ...saved.cast[0], motionVaultId: "none" }] } }], true),
+    );
+    expect(eMotion).toMatchObject({ code: "INVALID_INPUT", status: 400 });
+    expect(eMotion.message).toContain("cast[0].motionVaultId");
+
+    const eCam = failureOf(() =>
+      apply(doc, [{ op: "shot.update", id: "sh-45", patch: { camera: { ...saved.camera, vaultCameraId: "none" } } }], true),
+    );
+    expect(eCam).toMatchObject({ code: "INVALID_INPUT", status: 400 });
+    expect(eCam.message).toContain("camera.vaultCameraId");
+  });
+
+  it("45 GET /take-refs 单一真源：未钉入 04 显式覆盖、'none'、画内外/全画外兜底、9 图上限场景末位、跨账号隔离", async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+    const { dirname } = await import("node:path");
+    const { assetDirOf } = await import("../src/creative/vault/files");
+    const origVault = process.env.REINLAB_CREATIVE_VAULT;
+    const vaultDir = await mkdtemp(join(tmpdir(), "reinlab-45-vault-"));
+    process.env.REINLAB_CREATIVE_VAULT = vaultDir;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const writeVaultImg = async (acc: string, assetId: string, rel: string) => {
+      const target = join(assetDirOf(vaultDir, acc, assetId), ...rel.split("/"));
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, pngBytes);
+    };
+    try {
+      const created = await api("/v1/dossiers", {
+        method: "POST",
+        headers: { "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({ bench: "creative", title: "45 参考图验收" }),
+      });
+      const dosId = (await created.json()).id as string;
+      const w0 = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+
+      // 建 1 地点 + 5 人物（用于覆盖画内/画外 + 9 图上限）
+      const entityOps: CreativeOp[] = [
+        {
+          op: "entity.add",
+          entity: {
+            kind: "place", name: "夜书房", aliases: [],
+            place: { level: "room", parentId: null, geo: null, geoCertainty: "unlocated", connects: [], room: { outline: [[-3, -3], [3, -3], [3, 3], [-3, 3]], height: 3, origin: null, heading: 0 } },
+          },
+        },
+        ...["甲", "乙", "丙", "丁", "戊"].map((name) => ({
+          op: "entity.add" as const,
+          entity: { kind: "person" as const, name, aliases: [], person: {} },
+        })),
+        { op: "world.set", patch: { artStyle: "胶片实拍" } },
+      ];
+      await api(`/v1/creative/worlds/${dosId}/ops`, {
+        method: "POST", headers: { "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({ baseRevision: w0.world.revision, ops: entityOps }),
+      });
+      const w1 = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+      const placeId = w1.entities.find((e: Entity) => e.name === "夜书房").id as string;
+      const people = ["甲", "乙", "丙", "丁", "戊"].map((name) => w1.entities.find((e: Entity) => e.name === name).id as string);
+
+      // 在账号 A 下建未钉入的 04 人物（各 2 张图）与 04 场景（1 张图），再在账号 B 下建他人资产验隔离
+      const charVaults: string[] = [];
+      for (const label of ["甲", "乙", "丙", "丁", "戊"]) {
+        const vid = randomUUID();
+        charVaults.push(vid);
+        await writeVaultImg(A, vid, "refs/00.png");
+        await writeVaultImg(A, vid, "refs/01.png");
+        await admin.query(
+          `insert into vault_asset(account_id,id,type,name,source,status,payload,files)
+           values($1,$2,'character',$3,'user','active',$4::jsonb,$5::jsonb)`,
+          [A, vid, `04-${label}`, JSON.stringify({ type: "character", refs: [{ path: "refs/00.png", view: "正面" }, { path: "refs/01.png", view: "半身" }] }), JSON.stringify([{ path: "refs/00.png", mime: "image/png", bytes: 12 }, { path: "refs/01.png", mime: "image/png", bytes: 12 }])],
+        );
+      }
+      const sceneVault = randomUUID();
+      await writeVaultImg(A, sceneVault, "refs/scene.jpg");
+      await admin.query(
+        `insert into vault_asset(account_id,id,type,name,source,status,payload,files)
+         values($1,$2,'scene','夜书房实景','user','active',$3::jsonb,$4::jsonb)`,
+        [A, sceneVault, JSON.stringify({ type: "scene", refs: [{ path: "refs/scene.jpg", view: "representative" }] }), JSON.stringify([{ path: "refs/scene.jpg", mime: "image/jpeg", bytes: 12 }])],
+      );
+      const otherAccountScene = randomUUID();
+      await writeVaultImg(B, otherAccountScene, "refs/b.jpg");
+      await admin.query(
+        `insert into vault_asset(account_id,id,type,name,source,status,payload,files)
+         values($1,$2,'scene','他人场景','user','active',$3::jsonb,$4::jsonb)`,
+        [B, otherAccountScene, JSON.stringify({ type: "scene", refs: [{ path: "refs/b.jpg", view: "representative" }] }), JSON.stringify([{ path: "refs/b.jpg", mime: "image/jpeg", bytes: 12 }])],
+      );
+
+      // 镜头 1：5 人都在画内（每人 2 图 = 10 张）+ 场景 1 张 → 场景必须保留在末位 #9，人物最多占前 8 张
+      const shotId = randomUUID();
+      await api(`/v1/creative/worlds/${dosId}/ops`, {
+        method: "POST", headers: { "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({
+          baseRevision: w1.world.revision,
+          ops: [{
+            op: "shot.add",
+            shot: {
+              id: shotId, n: 1, workId: "w45", sceneId: "s45", para: 0, durationSec: 5, placeId, whiteboxVersion: 0,
+              camera: { eye: [0, 1.5, 2.5], target: [0, 1.2, -1], fov: 45 },
+              vaultSceneId: sceneVault,
+              cast: people.map((eid, i) => ({ entityId: eid, assetVersionId: null, at: [(i - 2) * 0.3, 0, -0.8], facing: 180, pose: "stand", vaultCharacterId: charVaults[i] })),
+              action: "五人同框",
+            },
+          }],
+        }),
+      });
+
+      const r1 = await api(`/v1/creative/worlds/${dosId}/shots/${shotId}/take-refs`);
+      expect(r1.status).toBe(200);
+      const body1 = await r1.json();
+      expect(body1.artStyle).toBe("胶片实拍");
+      expect(body1.refs).toHaveLength(9);
+      expect(body1.refs.map((x: { index: number }) => x.index)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(body1.refs[8]).toMatchObject({ index: 9, kind: "scene", entityId: null });
+      expect(body1.refs.every((x: { thumbUrl: string }) => x.thumbUrl.startsWith("/v1/creative/"))).toBe(true);
+      expect(body1.cast[4].thumbs).toEqual([]); // 第 5 人被 9 图上限截住，不抢场景末位
+
+      // 改镜头：乙放到镜头背后（画外）、甲设为 'none'、场景指到账号 B 的资产（必须 unavailable，绝不跨账号）
+      const w2 = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+      await api(`/v1/creative/worlds/${dosId}/ops`, {
+        method: "POST", headers: { "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({
+          baseRevision: w2.world.revision,
+          ops: [{
+            op: "shot.update",
+            id: shotId,
+            patch: {
+              vaultSceneId: otherAccountScene,
+              cast: [
+                { entityId: people[0], assetVersionId: null, at: [0, 0, -0.8], facing: 180, pose: "stand", vaultCharacterId: "none" },
+                { entityId: people[1], assetVersionId: null, at: [0, 0, 2.9], facing: 0, pose: "stand", vaultCharacterId: charVaults[1] },
+                { entityId: people[2], assetVersionId: null, at: [0.2, 0, -0.8], facing: 180, pose: "stand", vaultCharacterId: charVaults[2] },
+              ],
+            },
+          }],
+        }),
+      });
+      const r2 = await api(`/v1/creative/worlds/${dosId}/shots/${shotId}/take-refs`);
+      expect(r2.status).toBe(200);
+      const body2 = await r2.json();
+      expect(body2.cast[0]).toMatchObject({ inFrame: true, source: "none", thumbs: [] });
+      expect(body2.cast[1]).toMatchObject({ inFrame: false, source: "vault", thumbs: [] });
+      expect(body2.cast[2]).toMatchObject({ inFrame: true, source: "vault" });
+      expect(body2.cast[2].thumbs.map((t: { index: number }) => t.index)).toEqual([1, 2]);
+      expect(body2.scene).toMatchObject({ source: "unavailable", thumbUrl: null });
+
+      // 镜头不存在返回 404
+      const missing = await api(`/v1/creative/worlds/${dosId}/shots/${randomUUID()}/take-refs`);
+      expect(missing.status).toBe(404);
+    } finally {
+      if (origVault === undefined) delete process.env.REINLAB_CREATIVE_VAULT;
+      else process.env.REINLAB_CREATIVE_VAULT = origVault;
+      await rm(vaultDir, { recursive: true, force: true });
+    }
+  });
 });

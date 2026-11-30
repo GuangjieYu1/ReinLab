@@ -362,11 +362,23 @@ function validateOptionalUuid(value: unknown, fieldPath: string): void {
   throw fail('INVALID_INPUT', 400, `${fieldPath} 必须是合法 UUID 或 null。`);
 }
 
-/** 镜头的公共库动作 / 运镜绑定：只校验本次提交的字段，没传的旧值保持浅合并。 */
-function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera'] }): void {
+/** 45：参考图选择比动作/运镜多一个明确的「不传」字面值；其余仍只收 UUID / null。 */
+function validateOptionalUuidOrNone(value: unknown, fieldPath: string): void {
+  if (value === 'none') return;
+  if (value === undefined || value === null) return;
+  if (typeof value === 'string' && UUID_RE.test(value)) return;
+  throw fail('INVALID_INPUT', 400, `${fieldPath} 必须是合法 UUID、'none' 或 null。`);
+}
+
+/** 镜头的公共库动作 / 运镜 / 参考图绑定：只校验本次提交的字段，没传的旧值保持浅合并。 */
+function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera']; vaultSceneId?: string | null }): void {
   if (Array.isArray(shot.cast))
-    shot.cast.forEach((member, index) => validateOptionalUuid(member?.motionVaultId, `cast[${index}].motionVaultId`));
+    shot.cast.forEach((member, index) => {
+      validateOptionalUuid(member?.motionVaultId, `cast[${index}].motionVaultId`);
+      validateOptionalUuidOrNone(member?.vaultCharacterId, `cast[${index}].vaultCharacterId`);
+    });
   validateOptionalUuid(shot.camera?.vaultCameraId, 'camera.vaultCameraId');
+  validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
 }
 
 /** 白模部件的几何校验（契约 §13.3：c 是底面中心，cylinder/prism 的 s=[半径,高,0]；不许穿层高、不许出轮廓）。 */

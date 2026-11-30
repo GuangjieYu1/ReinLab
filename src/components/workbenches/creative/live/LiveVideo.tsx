@@ -1,7 +1,7 @@
 // MVP-3 视频面（契约 §13.6）：左正文、中白模视口、下镜头条、右详情 / 导演 / 提议。
 // 取向照 1D：导演交的白模和镜头先是虚影，接受才落账；导演在看什么，正文、视口、镜头条上描一圈。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BoardFocus, RefEvent, Proposal, ProposalPreview, SceneCut, Shot, ShotTake, V3, Whitebox, WhiteboxPrim, Work, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
+import type { BoardFocus, RefEvent, Proposal, ProposalPreview, SceneCut, Shot, ShotTake, TakeRefs, TakeRefSource, V3, Whitebox, WhiteboxPrim, Work, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import { CreativeError, type CreativeAdapter } from './adapter';
@@ -17,6 +17,18 @@ import type { Face } from './LiveVault';
 import './video-live.css';
 
 const isGhost = (id: string) => id.startsWith('pv:');
+const r2 = (x: number) => Math.round(x * 100) / 100;
+/**
+ * 45：家具的一次临时变换（拖动或滑杆进行中）。
+ * c / rotY 直接进 scene3（只走 sample）；s 只在提交时用，拖动中靠 k 驱动 Viewport3 的 live 等比缩放，
+ * 免得每个输入事件都改装配键、重建几何、重载 GLB。
+ */
+type PrimEdit = { id: string; c?: V3; rotY?: number; s?: V3; k?: number };
+/** 视场角的人话：换算到 35mm 等效焦距的粗略分档。 */
+const lensHint = (fov: number) => fov <= 32 ? '偏长焦' : fov >= 58 ? '偏广角' : '标准';
+const POSE: { id: 'stand' | 'sit' | 'walk'; label: string }[] = [{ id: 'stand', label: '站' }, { id: 'sit', label: '坐' }, { id: 'walk', label: '走' }];
+/** 参考图来源的人话。 */
+const SOURCE: Record<TakeRefSource, string> = { portrait: '01 立绘', vault: '04 公共库', none: '不传', unavailable: '没取到图' };
 
 /** 一条已解析的公共库绑定：ok 的才进舞台，坏的保留 UUID 并在控件旁提示。 */
 type Bound =
@@ -34,7 +46,8 @@ function useVaultBindings(adapter: CreativeAdapter, ids: { motion: string[]; cam
   const seen = useRef(new Set<string>()), [nonce, setNonce] = useState(0);
   useEffect(() => {
     let off = false;
-    for (const type of ['motion', 'camera', 'model3d'] as const)
+    // 45：character / scene 只要活跃列表（出片参考图的下拉候选），不按 UUID 解详情
+    for (const type of ['motion', 'camera', 'model3d', 'character', 'scene'] as const)
       void adapter.vault.vaultAssets({ type, status: 'active' }).then(r => { if (!off) setLists(x => ({ ...x, [type]: r.assets })); }, () => { /* 列表取不到就只剩解绑 */ });
     void catalogOf(() => adapter.vault.mesh2motionCatalog()).then(c => { if (!off) setCatalog(c); }, () => { /* 目录断开：舞台走同色分节人偶 */ });
     return () => { off = true; };
@@ -74,6 +87,49 @@ function resolveAsset(a: VaultAsset, type: VaultType): Bound {
   }
   return { ok: false, why: '资产类型不符' };
 }
+/**
+ * 45：连续微调滑杆。每个输入事件（0 ms 防抖）走 onLive 写最新本地值，主视口与 PiP 下一帧就跟上；
+ * 一次操作从按下到松手只在结束时走一次 onDone 提交。键盘调节在 keyup / blur 结束，
+ * dirty 标记保证松手后的 blur 不会重复写。
+ */
+function Tune({ label, value, min, max, step, unit, hint, disabled, onLive, onDone, onStart }: {
+  label: string; value: number; min: number; max: number; step: number; unit?: string; hint?: string; disabled?: boolean;
+  onLive: (v: number) => void; onDone: () => void; onStart?: () => void;
+}) {
+  const dirty = useRef(false);
+  const begin = () => { if (!dirty.current) onStart?.(); };
+  const done = () => { if (!dirty.current) return; dirty.current = false; onDone(); };
+  return <label className="lv-tune">
+    <span>{label}<b>{Math.round(value * 100) / 100}{unit}</b>{hint && <em>{hint}</em>}</span>
+    <input type="range" min={min} max={max} step={step} value={Math.min(max, Math.max(min, value))} disabled={disabled}
+      onPointerDown={begin} onKeyDown={begin}
+      onChange={e => { begin(); dirty.current = true; onLive(+e.target.value); }}
+      onPointerUp={done} onPointerCancel={done} onKeyUp={done} onBlur={done} />
+  </label>;
+}
+
+/**
+ * 45：本次出片参考图（只读 GET）。
+ * 进入已保存镜头与提交成功后刷新；拖动中不发 GET。按档案 / 镜头 / 请求序号丢弃过期响应，快速切镜不串图。
+ */
+function useTakeRefs(adapter: CreativeAdapter, shotId: string | null) {
+  const [state, setState] = useState<{ refs: TakeRefs | null; loading: boolean; err: string }>({ refs: null, loading: false, err: '' });
+  const [nonce, setNonce] = useState(0);
+  const seq = useRef(0), lastKey = useRef('');
+  useEffect(() => {
+    if (!shotId || isGhost(shotId)) { seq.current++; lastKey.current = ''; setState({ refs: null, loading: false, err: '' }); return; }
+    const mine = ++seq.current, key = `${adapter.dossierId}|${shotId}`, same = lastKey.current === key;
+    lastKey.current = key;
+    // 同镜刷新保留已有明牌（不闪空跳滚动条）；切镜或换档案立刻清空，避免串图
+    setState(s => ({ refs: same ? s.refs : null, loading: true, err: '' }));
+    void adapter.takeRefs(shotId).then(
+      r => { if (seq.current === mine && key === `${adapter.dossierId}|${shotId}`) setState({ refs: r, loading: false, err: '' }); },
+      e => { if (seq.current === mine) setState(s => ({ refs: same ? s.refs : null, loading: false, err: (e as Error).message })); },
+    );
+  }, [adapter, shotId, nonce]);
+  return { ...state, reload: useCallback(() => setNonce(n => n + 1), []) };
+}
+
 const bindName = (b?: Bound) => b?.ok ? b.name : null;
 const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
 
@@ -91,7 +147,9 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
   // 44：交接来了先展开导演，展开后才把交接交给输入框
   useEffect(() => { if (dock?.handoff) setTab('director'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const vp = useRef<ViewportHandle>(null);
-  const primDraft = useRef<{ id: string; c: V3 } | null>(null), [primMove, setPrimMove] = useState<{ id: string; c: V3 } | null>(null);
+  const primDraft = useRef<PrimEdit | null>(null), [primMove, setPrimMove] = useState<PrimEdit | null>(null);
+  /** 按下缩放滑杆时冻结的原始尺寸 s₀：倍率从 1× 起算，松手提交 s₀ × 倍率，避免把倍率再乘一次。 */
+  const scaleBase = useRef<{ id: string; s: V3 } | null>(null);
   const [refLog, setRefLog] = useState<RefEvent[]>([]); // §14.10：后台拆好 / 失败，导演对话里补一行
   const [shotLog, setShotLog] = useState<BoardFocus[]>([]); // 拆解逐镜结果，按到达顺序攒着给导演对话（不能只看 ai：最后一镜和下一步常常前后脚到，被合并掉）
   const [ai, setAi] = useState<BoardFocus | null>(null), [pv2, setPv2] = useState<ProposalPreview | null>(null);
@@ -174,6 +232,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
     model3d: [...new Set((wb?.prims ?? []).map(p => p.vaultModelId).filter(Boolean) as string[])],
   }), [shot?.id, shot?.cast, shot?.camera.vaultCameraId, wb?.version, wb?.prims]); // eslint-disable-line react-hooks/exhaustive-deps
   const { lists, bound, catalog, refresh: refreshBinds } = useVaultBindings(adapter, bindIds);
+  // 45：本次出片参考图（只在已保存镜头上取；提议镜头与拖动中不发 GET）
+  const takeRefs = useTakeRefs(adapter, shot && !isGhost(shot.id) ? shot.id : null);
   // 切镜或切地点：清掉失效的家具选中态；重开镜头时重新核对绑定状态（回收站里恢复的资产能再次生效）
   useEffect(() => { setSelPrim(null); setBindDirty(null); refreshBinds(); }, [sel, placeId, refreshBinds]);
   useEffect(() => { if (selPrim && !(wb?.prims ?? []).some(p => p.id === selPrim)) setSelPrim(null); }, [wb?.prims, selPrim]);
@@ -183,7 +243,12 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
 
   const dolls: Doll[] = (shot?.cast ?? []).map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '未知', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId), ghost: isGhost(shot!.id), hi: hiIds.has(shot!.id), ai: aiIds.has(c.entityId) }; });
   const mark = (p: WhiteboxPrim, m: Mark) => ({ ...p, ...m, hi: m.hi || hiIds.has(p.id), ai: aiIds.has(p.id) });
-  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(p => mark(primMove?.id === p.id ? { ...p, c: primMove.c } : p, {})), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls, vaultModels, vaultCamKeys: camKeys, durationSec: shot?.durationSec ?? 3, catalog };
+  // 拖动中的家具：c / rotY 直接覆盖（只走 sample），尺寸不覆盖 p.s（那会进装配键、重装几何重载 GLB），只给 liveK 倍率
+  const livePrim = (p: WhiteboxPrim): WhiteboxPrim & Mark => {
+    const m = primMove?.id === p.id ? primMove : null; if (!m) return mark(p, {});
+    return mark({ ...p, ...(m.c ? { c: m.c } : {}), ...(m.rotY != null ? { rotY: m.rotY } : {}) }, { liveK: m.k });
+  };
+  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls, vaultModels, vaultCamKeys: camKeys, durationSec: shot?.durationSec ?? 3, catalog };
 
   // 播放预演：机位从起点运到终点
   useEffect(() => {
@@ -207,11 +272,37 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
   const edit = (f: (s: Shot) => Shot) => { const base = draftRef.current && draftRef.current.id === shot?.id ? draftRef.current : shot; if (!base) return; const next = f(base); draftRef.current = next; setDraft(next); };
   const moveDoll = (id: string, p: V3, which: 'at' | 'to' = 'at') => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? (which === 'to' ? { ...c, to: p, pose: 'walk' as const } : { ...c, at: p }) : c) }));
   const moveCam = (which: 'eye' | 'target' | 'end', p: V3) => edit(s => { const c = s.camera; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : which === 'target' ? { ...c, target: p } : { ...c, end: c.end ? { ...c.end, eye: p } : null } }; });
-  // 拖家具：放 ref 里，松手提交 whitebox.prim.update；被拒就重取白模（弹回原位）并写原因
-  const movePrim = (id: string, c: V3) => { primDraft.current = { id, c }; setPrimMove({ id, c }); };
+  // 家具：拖动与滑杆都写进同一份临时变换（ref 同步、state 驱动重绘），松手提交一次 whitebox.prim.update，只带改过的字段
+  const editPrim = (id: string, patch: Omit<PrimEdit, 'id'>) => { const base = primDraft.current?.id === id ? primDraft.current : { id }; const next = { ...base, ...patch }; primDraft.current = next; setPrimMove(next); };
+  const movePrim = (id: string, c: V3) => editPrim(id, { c });
+  const dropPrim = () => { primDraft.current = null; scaleBase.current = null; setPrimMove(null); };
+  useEffect(() => { dropPrim(); }, [sel, placeId]);
+  /** 有家具临时变换就提交它并返回 true。被拒（房间边界 / 层高）：回读白模、清掉临时变换，两视图一起回弹，act 显示原错误原因。 */
+  const commitPrim = () => {
+    const pd = primDraft.current; if (!pd) return false;
+    primDraft.current = null; scaleBase.current = null;
+    const patch: Partial<WhiteboxPrim> = { ...(pd.c ? { c: pd.c } : {}), ...(pd.rotY != null ? { rotY: pd.rotY } : {}), ...(pd.s ? { s: pd.s } : {}) };
+    if (!Object.keys(patch).length) { setPrimMove(null); return true; }
+    const s = shot;
+    void act(async () => {
+      try { await ops([{ op: 'whitebox.prim.update', placeId, id: pd.id, patch }]); if (s?.preview && !isGhost(s.id)) setBindDirty(s.id); }
+      finally { await loadWb().catch(() => { /* 保留原错误 */ }); setPrimMove(x => x === pd ? null : x); }
+    });
+    return true;
+  };
+  /** 一次拖动 / 一次滑杆操作结束：只提交一项 op。 */
   const commit = () => {
-    const pd = primDraft.current; if (pd) { primDraft.current = null; void act(async () => { try { await ops([{ op: 'whitebox.prim.update', placeId, id: pd.id, patch: { c: pd.c } }]); } finally { setPrimMove(null); await loadWb(); } }); return; }
-    const d = draftRef.current; if (!d || isGhost(d.id)) return; void act(async () => { await ops([{ op: 'shot.update', id: d.id, patch: { cast: d.cast, camera: d.camera } }]); await loadShots(); }); };
+    if (commitPrim()) return;
+    const d = draftRef.current; if (!d || isGhost(d.id)) return; draftRef.current = null;
+    void act(async () => {
+      try { await ops([{ op: 'shot.update', id: d.id, patch: { cast: d.cast, camera: d.camera } }]); if (d.preview) setBindDirty(d.id); await loadShots(); takeRefs.reload(); }
+      finally { setDraft(x => x === d ? null : x); } // 失败时回到已保存的值
+    });
+  };
+  // 连续微调：每个输入事件同步写 draft，下一帧主视口与 PiP 一起重画
+  const camY = (which: 'eye' | 'target', y: number) => edit(s => { const c = s.camera, v = which === 'eye' ? c.eye : c.target, p: V3 = [v[0], r2(y), v[2]]; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : { ...c, target: p } }; });
+  const camFov = (fov: number) => edit(s => ({ ...s, camera: { ...s.camera, fov: Math.round(fov) } }));
+  const castFacing = (id: string, f: number) => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? { ...c, facing: Math.round(f) % 360 } : c) }));
   const record = (s: Shot) => act(async () => {
     setSel(s.id); setRec({ id: s.id, t: 0 });
     try {
@@ -273,7 +364,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
           <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
         </header>
         <div className="lv-view">
-          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} />
+          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => setMode('camera')} />
           {stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
           {!wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}去右边「导演」说「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
         </div>
@@ -308,6 +399,31 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
           {shot.dialogue && <p>对白：{shot.dialogue}</p>}{shot.light && <p className="cw-muted">光线：{shot.light}</p>}
           <dl><div><dt>机位</dt><dd>{fmt(shot.camera.eye)} → 看 {fmt(shot.camera.target)} · {shot.camera.fov}°{shot.camera.end ? ` · 运到 ${fmt(shot.camera.end.eye)}` : ' · 固定'}{shot.camera.vaultCameraId && camKeys ? ' · 走公共库运镜（原终点作备用）' : ''}</dd></div>
             {shot.cast.map(c => <div key={c.entityId}><dt>{person(c.entityId)?.name ?? '未知'}</dt><dd>{({ stand: '站', sit: '坐', walk: '走' })[c.pose]} · {fmt(c.at)}{c.to ? ` → ${fmt(c.to)}` : ''} · 朝 {c.facing}° · {person(c.entityId)?.person?.body?.heightM ?? '?'} m{c.assetVersionId ? '' : ' · 没挂形象版本'}</dd></div>)}</dl>
+          {/* 45：机位与人物的连续微调。拖动只重绘（主视口 + 右下 PiP），松手提交一次 shot.update；提交/录制中只禁用不卸载，免得右栏跳动。 */}
+          {!isGhost(shot.id) && (() => {
+            const h = room?.height ?? 3, cam = shot.camera, lock = !editable;
+            return <section className="lv-tunes">
+              <span className="rh-micro">机位微调</span>
+              <Tune label="机位高度" value={cam.eye[1]} min={.2} max={Math.max(.5, h - .1)} step={.05} unit=" m" disabled={lock} onLive={v => camY('eye', v)} onDone={commit} />
+              <Tune label="看向高度" value={cam.target[1]} min={0} max={h} step={.05} unit=" m" disabled={lock} onLive={v => camY('target', v)} onDone={commit} />
+              <Tune label="视场角" value={cam.fov} min={20} max={75} step={1} unit="°" hint={lensHint(cam.fov)} disabled={lock} onLive={camFov} onDone={commit} />
+              <span className="rh-micro">人物微调</span>
+              {shot.cast.map(c => {
+                const name = person(c.entityId)?.name ?? '未知';
+                const setPose = (pose: 'stand' | 'sit' | 'walk') => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === c.entityId ? { ...x, pose } : x) } }]); await loadShots(); if (shot.preview) setBindDirty(shot.id); });
+                return <div key={'tune' + c.entityId} className="lv-tunerow" data-on={selDoll === c.entityId || undefined} onClick={() => setSelDoll(c.entityId)}>
+                  <b>{name}</b>
+                  <Tune label="朝向" value={c.facing} min={0} max={359} step={1} unit="°" disabled={lock} onLive={v => castFacing(c.entityId, v)} onDone={commit} />
+                  <div className="lv-poses">
+                    <button className="cw-link" title="左转 45°" disabled={lock} onClick={() => { castFacing(c.entityId, (c.facing + 315) % 360); commit(); }}>↺</button>
+                    <button className="cw-link" title="右转 45°" disabled={lock} onClick={() => { castFacing(c.entityId, (c.facing + 45) % 360); commit(); }}>↻</button>
+                    {POSE.map(p => <button key={p.id} aria-pressed={c.pose === p.id} disabled={lock} onClick={() => setPose(p.id)}>{p.label}</button>)}
+                  </div>
+                </div>;
+              })}
+              {!shot.cast.length && <small className="cw-muted">这一镜还没有人物。</small>}
+            </section>;
+          })()}
           {/* 43：公共库绑定。提议镜头只读，录制或提交中锁住。 */}
           {(() => {
             const lock = !editable;
@@ -349,6 +465,24 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
                   </select></label>
                   {id && <button className="cw-link" disabled={busy || !!rec} onClick={() => set('')}>解绑</button>}
                   {bindWarn(b, '白模') && <small className="lv-bindwarn">{bindWarn(b, '白模')}</small>}
+                  {/* 45：家具微调。rotY / c.y 直接进临时变换，缩放按下时冻结 s₀、拖动只给倍率，松手提交一次 whitebox.prim.update。 */}
+                  {(() => {
+                    const d = primMove?.id === p.id ? primMove : null;
+                    const s0 = scaleBase.current?.id === p.id ? scaleBase.current.s : p.s;
+                    const rotY = d?.rotY ?? p.rotY ?? 0, k = d?.k ?? 1, cy = d?.c?.[1] ?? p.c[1];
+                    const curH = s0[1] * k; // 当前（含临时倍率）的家具高：底面离地的上限按它算
+                    const lock = busy || !!rec;
+                    return <div className="lv-tunes lv-tunes-prim">
+                      <Tune label="水平旋转" value={rotY} min={0} max={359} step={1} unit="°" disabled={lock}
+                        onLive={v => editPrim(p.id, { rotY: Math.round(v) % 360 })} onDone={commit} />
+                      <Tune label="等比缩放" value={k} min={.4} max={2.2} step={.05} unit="×" disabled={lock}
+                        onStart={() => { scaleBase.current = { id: p.id, s: p.s }; }}
+                        onLive={v => editPrim(p.id, { k: v, s: [r2(s0[0] * v), r2(s0[1] * v), p.kind === 'box' ? r2(s0[2] * v) : 0] })}
+                        onDone={commit} />
+                      <Tune label="底面离地" value={cy} min={0} max={Math.max(0, (room?.height ?? 3) - curH)} step={.05} unit=" m" disabled={lock}
+                        onLive={v => editPrim(p.id, { c: [p.c[0], r2(v), p.c[2]] })} onDone={commit} />
+                    </div>;
+                  })()}
                 </div>;
               })()}
               {!selPrim && <small className="cw-muted">在视口里点一件家具，这里会出它的「公共库 3D 模型」。</small>}
@@ -361,6 +495,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
             const money = (t: ShotTake) => t.cost?.known && t.cost.value != null ? `¥${t.cost.value.toFixed(2)}` : t.state === 'failed' ? '平台未收费' : '花费未知';
             const ST: Record<ShotTake['state'], string> = { queued: '排队', generating: '出片中（约 3–4 分钟）', unsaved: '待保存', saved: '', failed: '没出成' };
             return <section className="lv-takes">
+              <RefsBar refs={takeRefs.refs} loading={takeRefs.loading} err={takeRefs.err} shot={shot} lists={lists} artStyle={snap.world.artStyle ?? null} lock={!editable} onReload={takeRefs.reload}
+                onPickCast={(entityId, v) => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === entityId ? { ...x, vaultCharacterId: v } : x) } }]); await loadShots(); takeRefs.reload(); })}
+                onPickScene={v => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { vaultSceneId: v } }]); await loadShots(); takeRefs.reload(); })}
+                onArtStyle={v => { const trimmed = v.trim(); void act(async () => { await ops([{ op: 'world.set', patch: { artStyle: trimmed || null } }]); setSnap(await adapter.load()); takeRefs.reload(); }); }} />
               <span className="rh-micro">出片 · Seedance{mine.length ? ` · ${mine.length} 条` : ''}</span>
               {!shot.preview && <p className="cw-muted">先录预演再出片：预演就是给视频模型的机位和走位参考。</p>}
               <div className="cw-row"><button className="rh-btn is-solid" disabled={busy || running || !shot.preview} onClick={() => void act(async () => { const t = await adapter.drawTake(shot.id, { resolution: '480p' }); setTakes(xs => [...xs, t]); })}>出片（480p 草稿 · 约 ¥{(shot.durationSec * 0.565).toFixed(1)}）</button>
@@ -375,18 +513,18 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
                 </figcaption></figure>)}
             </section>;
           })()}
-          {editable && <div className="cw-row lv-cast">
-            <select aria-label="加人物到这一镜" value="" onChange={e => { const id = e.target.value; if (!id) return; const c = room ? [room.outline.reduce((a, p) => a + p[0], 0) / room.outline.length, 0, room.outline.reduce((a, p) => a + p[1], 0) / room.outline.length] as V3 : [0, 0, 0] as V3;
-              void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: [...shot.cast, { entityId: id, assetVersionId: null, at: c, facing: 0, pose: 'stand', to: null }] } }]); await loadShots(); }); }}>
+          {!isGhost(shot.id) && <div className="cw-row lv-cast">
+            <select aria-label="加人物到这一镜" value="" disabled={!editable} onChange={e => { const id = e.target.value; if (!id) return; const c = room ? [room.outline.reduce((a, p) => a + p[0], 0) / room.outline.length, 0, room.outline.reduce((a, p) => a + p[1], 0) / room.outline.length] as V3 : [0, 0, 0] as V3;
+              void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: [...shot.cast, { entityId: id, assetVersionId: null, at: c, facing: 0, pose: 'stand', to: null }] } }]); await loadShots(); takeRefs.reload(); }); }}>
               <option value="">加人物到这一镜…</option>{snap.entities.filter(e => e.kind === 'person' && !shot.cast.some(c => c.entityId === e.id)).map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select>
-            <button className="cw-link" onClick={() => { const c = shot.camera; const dir = [c.target[0] - c.eye[0], 0, c.target[2] - c.eye[2]] as V3, l = Math.hypot(dir[0], dir[2]) || 1;
+            <button className="cw-link" disabled={!editable} onClick={() => { const c = shot.camera; const dir = [c.target[0] - c.eye[0], 0, c.target[2] - c.eye[2]] as V3, l = Math.hypot(dir[0], dir[2]) || 1;
               const end = c.end ? null : { eye: [c.eye[0] + dir[0] / l * 1.2, c.eye[1], c.eye[2] + dir[2] / l * 1.2] as V3, target: c.target };
-              void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...c, end } } }]); await loadShots(); }); }}>{shot.camera.end ? '去掉运镜' : '加运镜（推近 1.2 米）'}</button>
+              void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...c, end } } }]); await loadShots(); takeRefs.reload(); }); }}>{shot.camera.end ? '去掉运镜' : '加运镜（推近 1.2 米）'}</button>
             {shot.cast.map(c => { const save = (patch: Partial<typeof c>) => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === c.entityId ? { ...x, ...patch } : x) } }]); await loadShots(); });
-              return <span key={'t' + c.entityId} className="lv-turn">{person(c.entityId)?.name}<button className="cw-link" title="左转 45°" onClick={() => save({ facing: (c.facing + 315) % 360 })}>↺</button><button className="cw-link" title="右转 45°" onClick={() => save({ facing: (c.facing + 45) % 360 })}>↻</button>{c.to && <button className="cw-link" onClick={() => save({ to: null, pose: 'stand' })}>去掉走位</button>}</span>; })}
-            {shot.cast.map(c => <button key={c.entityId} className="cw-link" onClick={() => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.filter(x => x.entityId !== c.entityId) } }]); await loadShots(); })}>移出{person(c.entityId)?.name}</button>)}
+              return <span key={'t' + c.entityId} className="lv-turn">{person(c.entityId)?.name}<button className="cw-link" disabled={!editable} title="左转 45°" onClick={() => save({ facing: (c.facing + 315) % 360 })}>↺</button><button className="cw-link" disabled={!editable} title="右转 45°" onClick={() => save({ facing: (c.facing + 45) % 360 })}>↻</button>{c.to && <button className="cw-link" disabled={!editable} onClick={() => save({ to: null, pose: 'stand' })}>去掉走位</button>}</span>; })}
+            {shot.cast.map(c => <button key={c.entityId} className="cw-link" disabled={!editable} onClick={() => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.filter(x => x.entityId !== c.entityId) } }]); await loadShots(); takeRefs.reload(); })}>移出{person(c.entityId)?.name}</button>)}
           </div>}
-          {editable && <p className="cw-muted">在视口里拖人偶、拖机位（橙点：机位 / 看向 / 终点）、拖家具（点住它的顶面）；按住 Shift 拖人偶 = 设走位终点（录预演时人偶会走过去再转身），松手就存；墙、地面、顶棚是按房间轮廓生成的，不能拖。</p>}
+          {!isGhost(shot.id) && <p className="cw-muted">在视口里拖人偶、拖机位（橙点：机位 / 看向 / 终点）、拖家具（点住它的顶面）；按住 Shift 拖人偶 = 设走位终点（录预演时人偶会走过去再转身），松手就存；墙、地面、顶棚是按房间轮廓生成的，不能拖。</p>}
         </div> : <p className="cw-pane cw-muted">点一个镜头看详情。</p>)}
         <div className="cw-dock" hidden={tab !== 'director'}><CreativeAssistant adapter={adapter} viewing={{ face: 'video', ...(shot ? { ref: { kind: 'shot' as const, id: shot.id, label: `镜 ${shot.n}` } } : placeId ? { ref: { kind: 'place' as const, id: placeId, label: snap.entities.find(e => e.id === placeId)?.name ?? '地点' } } : {}) }} focusLog={shotLog} refLog={refLog} workId={workId || undefined} sceneId={sceneId || undefined} placeId={placeId || undefined} initialMode="creative_director" modes={['creative_director']}
           onUpdate={() => { void loadShots(); void loadWb(); void loadProps(); }} onBoard={id => setGhostId(id)}
@@ -422,6 +560,66 @@ function useClothColors(people: { id: string; portrait?: string | null }[]) {
     return () => { off = true; };
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   return cols;
+}
+
+/**
+ * 45：「本次出片参考图」明牌条，就在「出片 · Seedance」上方。
+ * 按 refs 顺序明牌 @图片1 / @图片2 …；每人一行写画内/画外、来源与图号，可改成「自动 / 指定 04 人物 / 不传」；
+ * 场景行同理；同条显示并原地编辑世界画风。每次变更只发一次 op，提交成功后刷新 GET。
+ */
+function RefsBar({ refs, loading, err, shot, lists, artStyle, lock, onReload, onPickCast, onPickScene, onArtStyle }: {
+  refs: TakeRefs | null; loading: boolean; err: string; shot: Shot; lists: Record<VaultType, VaultSummary[]>;
+  artStyle: string | null; lock: boolean; onReload: () => void;
+  onPickCast: (entityId: string, v: string | null) => void; onPickScene: (v: string | null) => void; onArtStyle: (v: string) => void;
+}) {
+  const [editStyle, setEditStyle] = useState<string | null>(null);
+  /** 下拉当前值读 Shot（不读解析结果）：'' = 自动，'none' = 不传，其余是 UUID。 */
+  const pickOf = (v?: string | null) => v == null ? '' : v;
+  const options = (type: 'character' | 'scene', cur: string) => <>
+    <option value="">自动</option>
+    {(lists[type] ?? []).map(a => <option key={a.id} value={a.id}>{`指定 04 ${type === 'character' ? '人物' : '场景'}：${a.name}`}</option>)}
+    {cur && cur !== 'none' && !(lists[type] ?? []).some(a => a.id === cur) && <option value={cur}>已指定（不在列表里）</option>}
+    <option value="none">不传</option>
+  </>;
+  const num = (xs: { index: number }[]) => xs.map(x => `@图片${x.index}`).join('、');
+  return <section className="lv-refsbar">
+    <span className="rh-micro">本次出片参考图{refs ? ` · ${refs.refs.length} 张` : ''}</span>
+    {loading && <p className="cw-muted">解析中…</p>}
+    {err && <p className="cw-warn">{err}<button className="cw-link" onClick={onReload}>重试</button></p>}
+    {refs && <>
+      {refs.refs.length ? <ol className="lv-refthumbs">{refs.refs.map(r => <li key={r.index}>
+        <img src={r.thumbUrl} alt="" loading="lazy" /><b>@图片{r.index}</b><small>{r.kind === 'character' ? '人物' : '场景'}</small>
+      </li>)}</ol> : <p className="cw-muted">这一镜不带参考图，Seedance 只按提示词出。</p>}
+      {refs.cast.map(c => {
+        const cur = pickOf(shot.cast.find(x => x.entityId === c.entityId)?.vaultCharacterId);
+        return <div className="lv-refrow" key={'r' + c.entityId}>
+          <b>{c.name}</b>
+          <em className="lv-inframe" data-off={!c.inFrame || undefined}>{c.inFrame ? '画内' : '画外'}</em>
+          <small>{SOURCE[c.source]}{c.thumbs.length ? ` · ${num(c.thumbs)}` : c.inFrame && c.source !== 'none' ? ' · 没取到图' : ''}</small>
+          <select aria-label={`${c.name}的参考图`} value={cur} disabled={lock} onChange={e => onPickCast(c.entityId, e.target.value || null)}>{options('character', cur)}</select>
+        </div>;
+      })}
+      {(() => {
+        const cur = pickOf(shot.vaultSceneId), s = refs.scene;
+        return <div className="lv-refrow lv-refscene">
+          <b>{s.placeName || '地点'}</b>
+          {s.thumbUrl ? <img src={s.thumbUrl} alt="" loading="lazy" /> : <small className="cw-muted">没有质感图</small>}
+          <small>{SOURCE[s.source]}{s.thumbUrl ? ` · ${num(refs.refs.filter(r => r.kind === 'scene'))}` : ''}</small>
+          <select aria-label="场景参考图" value={cur} disabled={lock} onChange={e => onPickScene(e.target.value || null)}>{options('scene', cur)}</select>
+        </div>;
+      })()}
+    </>}
+    <div className="lv-refrow lv-refstyle">
+      <b>画风</b>
+      {editStyle === null
+        ? <><small>{artStyle?.trim() ? artStyle : '默认 · 实拍电影质感'}</small><button className="cw-link" disabled={lock} onClick={() => setEditStyle(artStyle ?? '')}>改</button></>
+        : <><input value={editStyle} autoFocus placeholder="例：胶片质感、暖色调" onChange={e => setEditStyle(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') { onArtStyle(editStyle); setEditStyle(null); } if (e.key === 'Escape') setEditStyle(null); }} />
+          <button className="cw-link" onClick={() => { onArtStyle(editStyle); setEditStyle(null); }}>保存</button>
+          <button className="cw-link" onClick={() => setEditStyle(null)}>取消</button>
+          {artStyle && <button className="cw-link" onClick={() => { onArtStyle(''); setEditStyle(null); }}>清空恢复默认</button>}</>}
+    </div>
+  </section>;
 }
 
 /** §14.8 素材浏览器：登录过哪些视频网站（只列域名），能清掉；也能手动打开去登录。素材文件在 ~/ReinLab素材/。 */

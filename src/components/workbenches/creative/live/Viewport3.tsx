@@ -2,7 +2,7 @@
 // 同一套场景装配与 sample(t) 既画屏幕上的视口，也画「录预演」的离屏画面，编辑辅助物（网格、标签、手柄、虚影、剖墙）只在视口里开。
 // 坐标：米；x 向右、y 向上、z 向镜头外。白模部件 c 是底面中心；box 的 s 是长宽高；cylinder / prism 的 s 是 [半径, 高, 0]。
 // facing / yaw：度，0 = 朝 -z，顺时针（从上往下看）；Three 里 rotation.y = -yaw。
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { Shot, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
 import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
@@ -14,7 +14,8 @@ export type Doll = { id: string; name: string; at: V3; to?: V3 | null; facing: n
   /** 契约里的姿态：没有动作绑定时按它选回退 clip。 */ pose?: 'stand' | 'sit' | 'walk';
   /** 公共库动作（已解析）；null / 缺省按走位自动选。 */ motion?: ResolvedMotion | null };
 export type Cam = Shot['camera'];
-export type Mark = { ghost?: boolean; hi?: boolean; ai?: boolean };
+/** liveK：拖缩放滑杆时的临时等比倍率（相对已提交的 s），只走 sample，不进装配键。 */
+export type Mark = { ghost?: boolean; hi?: boolean; ai?: boolean; liveK?: number };
 type View = { eye: V3; target: V3; fov: number };
 export type Scene3 = {
   room: { outline: [number, number][]; height: number } | null; prims: (WhiteboxPrim & Mark)[]; dolls: Doll[];
@@ -94,12 +95,13 @@ const col3 = (c: RGB) => new THREE.Color(c[0] / 255, c[1] / 255, c[2] / 255);
 const roughOf = (p: WhiteboxPrim) => p.material === 'water' ? .15 : p.material === 'tile' ? .55 : p.material === 'wood' ? .7 : .9;
 
 /** 人偶在进度 t（0–1）时的姿态：有走位终点就在前 70% 走过去，然后停下转向 facing。动作 clip 的水平根位移已在 stage-assets 里归零，不会走两遍。 */
-export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: number; walking: boolean } {
-  if (!d.to) return { at: d.at, yaw: d.facing, phase: 0, walking: false };
+export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: number; walking: boolean; sitting: boolean } {
+  // 45：没有终点时按 pose 预览：walk = 原地走（约三步），sit = 坐下
+  if (!d.to) { const walk = d.pose === 'walk'; return { at: d.at, yaw: d.facing, phase: walk ? clamp01(t) * Math.PI * 6 : 0, walking: walk, sitting: d.pose === 'sit' }; }
   const p = smooth(Math.min(1, t / .7)), at = lerp3(d.at, d.to, p), dx = d.to[0] - d.at[0], dz = d.to[2] - d.at[2], dist = Math.hypot(dx, dz);
   const travel = (Math.atan2(dx, -dz) * 180) / Math.PI; // 0 = 朝 -z，顺时针
   const turn = Math.max(0, Math.min(1, (t - .7) / .15)), diff = ((d.facing - travel + 540) % 360) - 180;
-  return { at, yaw: t < .7 ? travel : travel + diff * smooth(turn), phase: p * (dist / 1.3) * Math.PI * 2, walking: t < .7 && dist > .05 };
+  return { at, yaw: t < .7 ? travel : travel + diff * smooth(turn), phase: p * (dist / 1.3) * Math.PI * 2, walking: t < .7 && dist > .05, sitting: false };
 }
 // ── 舞台：装配一次，sample(t) 只更新变换 ──
 const RADIUS = { slim: .16, average: .2, heavy: .25 } as const;
@@ -129,9 +131,10 @@ function blockDoll(d: Doll, track: Trash): { root: THREE.Group; sample: (t: numb
   mesh(new THREE.SphereGeometry(H * .066, 12, 8), hairM, H * .96, root).position.z = -.01;
   mesh(new THREE.ConeGeometry(.018, .05, 6), skinM, H * .89, root).rotation.x = -Math.PI / 2;           // 鼻尖：看得出朝哪边（本地正面是 -z）
   const sample = (t: number, live?: Doll) => {
-    const { at, yaw, phase, walking } = dollPose(live ?? d, t), sw = walking ? Math.sin(phase) : 0;
-    root.position.set(at[0], 0, at[2]); root.rotation.y = -(yaw * Math.PI) / 180;
-    hipL.rotation.x = .45 * sw; hipR.rotation.x = -.45 * sw; shL.rotation.x = -.35 * sw; shR.rotation.x = .35 * sw;
+    const { at, yaw, phase, walking, sitting } = dollPose(live ?? d, t), sw = walking ? Math.sin(phase) : 0;
+    // 坐：腿朝正面（本地 -z）抬平，整体下沉到约 0.46 m 的坐高
+    root.position.set(at[0], sitting ? Math.min(0, .46 - H * .5) : 0, at[2]); root.rotation.y = -(yaw * Math.PI) / 180;
+    hipL.rotation.x = sitting ? Math.PI / 2 : .45 * sw; hipR.rotation.x = sitting ? Math.PI / 2 : -.45 * sw; shL.rotation.x = -.35 * sw; shR.rotation.x = .35 * sw;
   };
   sample(0);
   return { root, sample };
@@ -179,14 +182,15 @@ function primGroup(p: WhiteboxPrim, track: Trash): THREE.Group {
   return g;
 }
 /** 橙色描边高亮（hi / ai / selPrim）：给每个子网格挂一层略外扩的线框壳（挂在本地，跟着原变换走）。 */
-function outline(src: THREE.Object3D, track: Trash) {
+function outline(src: THREE.Object3D, track: Trash, editOnly: THREE.Object3D[]) {
   const mat = track.mat(new THREE.MeshBasicMaterial({ color: ACCENT, wireframe: true, transparent: true, opacity: .8, depthWrite: false }));
   const list: THREE.Mesh[] = [];
   src.traverse(o => { const m = o as THREE.Mesh; if (m.isMesh) list.push(m); });
-  for (const m of list) { const e = new THREE.Mesh(m.geometry, mat); e.scale.setScalar(1.015); m.add(e); }
+  for (const m of list) { const e = new THREE.Mesh(m.geometry, mat); e.scale.setScalar(1.015); e.userData.editOnly = true; m.add(e); editOnly.push(e); }
 }
 /** 提议虚影：橙色半透明面 + 线框。 */
-function ghostify(src: THREE.Object3D, track: Trash) {
+function ghostify(src: THREE.Object3D, track: Trash, editOnly: THREE.Object3D[]) {
+  src.userData.editOnly = true; editOnly.push(src); // 虚影整件只在编辑区出现
   const face = track.mat(new THREE.MeshStandardMaterial({ color: ACCENT, transparent: true, opacity: .2, roughness: .6, depthWrite: false }));
   const wire = track.mat(new THREE.MeshBasicMaterial({ color: ACCENT, wireframe: true, transparent: true, opacity: .55 }));
   const add2: THREE.Mesh[] = [];
@@ -205,7 +209,10 @@ export type Stage = {
   /** 拾取用：mesh → prim.id。 */ pickable: THREE.Object3D[]; pickOf: Map<THREE.Object3D, string>;
   /** 按 t 取样；live 传当前这帧的位置（拖人偶、拖家具只走这条路，不重装场景）。 */
   sample: (t: number, live?: Scene3) => void;
-  cutaway: (eye: V3) => void; ready: Promise<void>; dispose: () => void;
+  /** eye = null：撤掉剖墙，墙与顶棚恢复实体（机位监视器那一遍用）。 */
+  cutaway: (eye: V3 | null) => void; ready: Promise<void>; dispose: () => void;
+  /** 45：编辑辅助物（网格、房间轮廓、橙色描边、提议虚影）；机位监视器那一遍临时隐藏。 */
+  editOnly: THREE.Object3D[];
 };
 
 /** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。 */
@@ -231,14 +238,15 @@ function studio(scene: THREE.Scene, track: Trash) {
  * ready 等到本次所有异步替换都落地（或各自回退），录制用它判是否可以开录。
  */
 export function buildStage(sc: Scene3, o: StageOpts): Stage {
-  const track = new Trash(), scene = new THREE.Scene();
+  const track = new Trash(), scene = new THREE.Scene(), editOnly: THREE.Object3D[] = [];
+  const editAid = <T extends THREE.Object3D>(x: T) => { x.userData.editOnly = true; editOnly.push(x); return x; };
   let alive = true;
   studio(scene, track);
   // 接影地面
   const floorGeo = track.geo(new THREE.PlaneGeometry(80, 80));
   const floor = new THREE.Mesh(floorGeo, track.mat(new THREE.ShadowMaterial({ opacity: .32 })));
   floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
-  if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(grid); track.also(() => grid.dispose()); }
+  if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(editAid(grid)); track.also(() => grid.dispose()); }
   // 房间木地板 + 轮廓线
   if (sc.room) {
     const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
@@ -249,7 +257,7 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
       const ring = (y: number, opacity: number) => {
         const pts = sc.room!.outline.map(([x, z]) => new THREE.Vector3(x, y, z)); pts.push(pts[0].clone());
         const g = track.geo(new THREE.BufferGeometry().setFromPoints(pts));
-        scene.add(new THREE.Line(g, track.mat(new THREE.LineBasicMaterial({ color: 0x78aadc, transparent: true, opacity }))));
+        scene.add(editAid(new THREE.Line(g, track.mat(new THREE.LineBasicMaterial({ color: 0x78aadc, transparent: true, opacity })))));
       };
       ring(.006, .8); ring(sc.room.height, .3);
     }
@@ -262,11 +270,11 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     group.position.set(p.c[0], p.c[1], p.c[2]); group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
     group.add(white); scene.add(group);
     const node: PrimNode = { p, group, white };
-    if (p.ghost) { ghostify(white, track); }
+    if (p.ghost) { ghostify(group, track, editOnly); }
     else {
       const draggable = p.from !== 'shell' && p.s[1] > .06;
       if (draggable) white.traverse(x => { if ((x as THREE.Mesh).isMesh) { pickable.push(x); pickOf.set(x, p.id); } });
-      if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(white, track);
+      if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(white, track, editOnly);
       // 公共库模型：加载中或失败都留着白模
       const url = p.vaultModelId ? sc.vaultModels?.[p.vaultModelId] : null;
       if (url) pending.push(acquireGltf(url).then(g => {
@@ -278,7 +286,8 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
         group.remove(white);
         group.add(fitted);
         node.white = fitted; node.model = true;
-        if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(fitted, track);
+        if (o.edit && (p.hi || p.ai || p.id === o.selPrim)) outline(fitted, track, editOnly);
+        o.onReady?.(); // 换入模型后立即重画（主视口与机位监视器）
         if (draggable) { for (const [k, v] of [...pickOf]) if (v === p.id) { pickOf.delete(k); const i = pickable.indexOf(k); if (i >= 0) pickable.splice(i, 1); }
           fitted.traverse(x => { if ((x as THREE.Mesh).isMesh) { pickable.push(x); pickOf.set(x, p.id); } }); }
       }, () => { /* 失败：白模照旧 */ }));
@@ -290,8 +299,8 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   for (const d of sc.dolls) {
     const holder = new THREE.Group(); scene.add(holder);
     const block = blockDoll(d, track);
-    if (d.ghost) ghostify(block.root, track);
-    else if (o.edit && (d.hi || d.ai)) outline(block.root, track);
+    if (d.ghost) ghostify(block.root, track, editOnly);
+    else if (o.edit && (d.hi || d.ai)) outline(block.root, track, editOnly);
     holder.add(block.root);
     const entry: Stage['dolls'][number] = { d, root: holder, sample: block.sample };
     dolls.push(entry);
@@ -304,9 +313,9 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
           holder.remove(block.root);
           holder.add(rig.root);
           entry.sample = (t: number, live?: Doll) => {
-            const { at, yaw, walking } = dollPose(live ?? entry.d, t);
+            const { at, yaw, walking, sitting } = dollPose(live ?? entry.d, t);
             rig.root.position.set(at[0], 0, at[2]); rig.root.rotation.y = -(yaw * Math.PI) / 180;
-            rig.sample({ t, walk: walking ? 1 : 0, sitting: (live ?? entry.d).pose === 'sit' && !(live ?? entry.d).to });
+            rig.sample({ t, walk: walking ? 1 : 0, sitting });
           };
         }, () => { /* 目录或动作不可用：保留同色分节人偶、走位和朝向 */ }));
     }
@@ -318,17 +327,19 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     for (const n of prims) {
       const p = live.prims.find(x => x.id === n.p.id); if (!p) continue;
       n.group.position.set(p.c[0], p.c[1], p.c[2]); n.group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
+      // 等比缩放：外层 group 统一倍率，白模与异步换入的 GLB 一起变，枢轴仍是底面中心
+      n.group.scale.setScalar(p.liveK ?? 1);
     }
   };
   sample(0);
   // 剖开：编辑视角下，墙心在房间中心靠镜头这一侧的墙、以及顶棚半透明；机位和录制始终实体
   const ctr: V3 = sc.room ? [sc.room.outline.reduce((s, p) => s + p[0], 0) / sc.room.outline.length, 0, sc.room.outline.reduce((s, p) => s + p[1], 0) / sc.room.outline.length] : [0, 0, 0];
-  const cutaway = (eye: V3) => {
+  const cutaway = (eye: V3 | null) => {
     if (!o.edit) return;
-    const dx = eye[0] - ctr[0], dz = eye[2] - ctr[2], l = Math.hypot(dx, dz) || 1;
+    const dx = eye ? eye[0] - ctr[0] : 0, dz = eye ? eye[2] - ctr[2] : 0, l = Math.hypot(dx, dz) || 1;
     for (const n of prims) {
       if (n.p.ghost || n.model) continue; // 公共库模型的材质是共享模板的，不能就地改（会串到 04 预览）
-      const want = isRoof(n.p) ? .12 : isWall(n.p) && ((n.p.c[0] - ctr[0]) * dx + (n.p.c[2] - ctr[2]) * dz) / l > .5 ? .18 : 1;
+      const want = !eye ? 1 : isRoof(n.p) ? .12 : isWall(n.p) && ((n.p.c[0] - ctr[0]) * dx + (n.p.c[2] - ctr[2]) * dz) / l > .5 ? .18 : 1;
       n.white.traverse(x => {
         const m = x as THREE.Mesh; if (!m.isMesh) return;
         const mat = m.material as THREE.MeshStandardMaterial; if (!mat || Array.isArray(m.material)) return;
@@ -337,7 +348,7 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     }
   };
   const ready = Promise.allSettled(pending).then(() => { if (alive) o.onReady?.(); });
-  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
+  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, editOnly, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
 }
 /**
  * 录预演：独立的离屏 1280×720 WebGLRenderer，按 N = max(1, round(durationSec × 24)) 逐帧推进 t = i / max(1, N−1)。
@@ -400,6 +411,17 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
 
 // ── 在线视口 ──
 export type ViewportHandle = { fit: () => void };
+/** 画布逻辑像素矩形，左上原点。 */
+type Rect = { x: number; y: number; w: number; h: number };
+/** 机位视角的 16:9 取景框（与录制 1280×720 同比例，宽高比不符时留边）。 */
+const frame16 = (w: number, h: number): Rect => {
+  const fw = Math.round(Math.min(w - 24, (h - 24) * 16 / 9)), fh = Math.round(fw * 9 / 16);
+  return { x: Math.round((w - fw) / 2), y: Math.round((h - fh) / 2), w: fw, h: fh };
+};
+const aim = (c: THREE.PerspectiveCamera, v: View, aspect: number) => {
+  c.fov = v.fov; c.aspect = aspect; c.position.set(...v.eye); c.lookAt(v.target[0], v.target[1], v.target[2]); c.updateProjectionMatrix();
+};
+const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 export const Viewport3 = forwardRef<ViewportHandle, {
   scene: Scene3; cam: Cam | null; mode: 'editor' | 'camera'; t: number; selDoll: string | null; editable: boolean;
   onSelDoll: (id: string | null) => void; onMoveDoll: (id: string, p: V3, which?: 'at' | 'to') => void; onMoveCam: (which: 'eye' | 'target' | 'end', p: V3) => void;
@@ -407,13 +429,17 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   /** 点选中的白模道具：右栏按它显示「公共库 3D 模型」绑定控件。 */ selPrim?: string | null;
   onSelPrim?: (id: string | null) => void;
   /** 松手时：拖过人偶或机位就提交一次。 */ onCommit: () => void;
+  /** 45：机位监视器里的「机位视角」一键切换。 */ onCameraView?: () => void;
 }>(function Viewport3(props, ref) {
-  const host = useRef<HTMLDivElement>(null), overlay = useRef<HTMLCanvasElement>(null);
+  const host = useRef<HTMLDivElement>(null), overlay = useRef<HTMLCanvasElement>(null), pipEl = useRef<HTMLDivElement>(null);
+  const [pipOpen, setPipOpen] = useState(true);
+  /** 监视器矩形直接量 DOM（与 CSS 同一个框，缩放窗口、高 DPR 下都对齐）；折叠或不显示时 null。 */
+  const pipRect = (): Rect | null => { const e = pipEl.current; return e?.dataset.open ? { x: e.offsetLeft, y: e.offsetTop, w: e.offsetWidth, h: e.offsetHeight } : null; };
   const orbit = useRef({ yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] as V3 });
   const last = useRef<{ view: View; w: number; h: number } | null>(null);
   const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'cam' | 'prim'; to?: boolean; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
   const P = useRef(props); P.current = props;
-  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null } | null>(null);
+  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null } | null>(null);
   const helperTrash = useRef<Trash | null>(null);
   const raf = useRef(0);
   const viewOf = (): View => {
@@ -432,7 +458,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     renderer.domElement.className = 'lv-gl';
     el.insertBefore(renderer.domElement, el.firstChild);
     const camera = new THREE.PerspectiveCamera(45, 1, .05, 400);
-    gl.current = { renderer, camera, helpers: new THREE.Group(), stage: null };
+    gl.current = { renderer, camera, pip: new THREE.PerspectiveCamera(45, 16 / 9, .05, 400), helpers: new THREE.Group(), stage: null };
     const ro = new ResizeObserver(request); ro.observe(el);
     request();
     return () => {
@@ -495,7 +521,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   };
 
   /** 2D 叠层：人偶 / 家具标签、朝向短线、走位虚线、机位文字手柄、机位视角的 16:9 遮幅。 */
-  const drawOverlay = (w: number, h: number) => {
+  const drawOverlay = (w: number, h: number, pr: Rect | null) => {
     const c = overlay.current!, dpr = Math.min(1.5, window.devicePixelRatio || 1), p = P.current;
     if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
     const ctx = c.getContext('2d')!; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
@@ -546,21 +572,41 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       ctx.fillRect(0, 0, w, y0); ctx.fillRect(0, y0 + fh, w, h - y0 - fh); ctx.fillRect(0, y0, x0, fh); ctx.fillRect(x0 + fw, y0, w - x0 - fw, fh);
       ctx.strokeStyle = 'rgba(236,235,231,.55)'; ctx.lineWidth = 1; ctx.strokeRect(x0 + .5, y0 + .5, fw, fh);
     }
+    // 机位监视器区域不画编辑标签（成片里没有它们）
+    if (pr) ctx.clearRect(pr.x, pr.y, pr.w, pr.h);
   };
 
   function draw() {
     const g = gl.current, el = host.current; if (!g || !el || !g.stage) return;
     const w = el.clientWidth, h = el.clientHeight; if (w < 10 || h < 10) return;
-    const p = P.current, view = viewOf();
+    const p = P.current, view = viewOf(), r = g.renderer, st = g.stage;
+    // 机位视角按录制的 16:9 取景：只在居中 16:9 框里画，框外清成底色留边；拾取、投影也按这个框
+    const box = p.mode === 'camera' ? frame16(w, h) : { x: 0, y: 0, w, h };
     last.current = { view, w, h };
-    g.renderer.setSize(w, h, false);
-    g.camera.fov = view.fov; g.camera.aspect = w / h;
-    g.camera.position.set(...view.eye); g.camera.lookAt(view.target[0], view.target[1], view.target[2]); g.camera.updateProjectionMatrix();
-    g.stage.sample(p.t, p.scene);
-    g.stage.cutaway(view.eye);
+    r.setSize(w, h, false);
+    aim(g.camera, view, box.w / box.h);
+    st.sample(p.t, p.scene); // 每帧只取样一次，两遍共用
+    st.cutaway(view.eye);
     editHelpers();
-    g.renderer.render(g.stage.scene, g.camera);
-    drawOverlay(w, h);
+    r.setScissorTest(false); r.setViewport(0, 0, w, h); r.clear();
+    if (p.mode === 'camera') { r.setViewport(box.x, h - box.y - box.h, box.w, box.h); r.setScissor(box.x, h - box.y - box.h, box.w, box.h); r.setScissorTest(true); }
+    r.render(st.scene, g.camera);
+    // 第二遍：右下 16:9 机位监视器（同一 renderer / canvas / rAF）；setViewport / setScissor 用逻辑像素，three 内部乘 DPR，原点在左下
+    const pr = p.mode === 'editor' && p.cam ? pipRect() : null;
+    if (pr && pr.w > 8 && pr.h > 8) {
+      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys), pr.w / pr.h);
+      const hidden = [g.helpers, ...st.editOnly].filter(x => x.visible);
+      for (const x of hidden) x.visible = false;
+      st.cutaway(null); // 墙、顶棚恢复实体、深度写入与投影，和 recordShot 看到的一样
+      const y = h - pr.y - pr.h;
+      r.setViewport(pr.x, y, pr.w, pr.h); r.setScissor(pr.x, y, pr.w, pr.h); r.setScissorTest(true);
+      r.clear(true, true, false);
+      r.render(st.scene, g.pip);
+      for (const x of hidden) x.visible = true;
+      st.cutaway(view.eye);
+    }
+    r.setScissorTest(false); r.setViewport(0, 0, w, h);
+    drawOverlay(w, h, pr);
   }
   useEffect(request);
   // 看全部：按房间、部件、人偶的范围摆编辑视角
@@ -638,5 +684,14 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const wheel = (e: React.WheelEvent) => { if (P.current.mode !== 'editor') return; const o = orbit.current; o.dist = Math.max(3, Math.min(40, o.dist * (1 + e.deltaY * .001))); request(); };
   return <div ref={host} className="lv-canvas" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口">
     <canvas ref={overlay} className="lv-labels" aria-hidden="true" />
+    {/* 45：右下 16:9 机位监视器。画面由同一 WebGL 画布第二遍绘制，这个框只量矩形、放按钮、拦截指针（不挪动舞台） */}
+    {props.mode === 'editor' && props.cam && <div ref={pipEl} className="lv-pip" data-open={pipOpen ? '1' : undefined}
+      onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onPointerCancel={stop} onWheel={stop} onTouchStart={stop} onDoubleClick={stop}>
+      {pipOpen ? <div className="lv-pip-bar">
+        <span>机位 · 16:9</span>
+        {props.onCameraView && <button type="button" onClick={props.onCameraView}>机位视角</button>}
+        <button type="button" aria-label="折叠机位监视器" title="折叠" onClick={() => setPipOpen(false)}>—</button>
+      </div> : <button type="button" className="lv-pip-open" onClick={() => setPipOpen(true)}>▣ 机位监视</button>}
+    </div>}
   </div>;
 });
