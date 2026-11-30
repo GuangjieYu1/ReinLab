@@ -1,5 +1,5 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
-import type { CreativeOp, CreativeViewing } from '../../packages/contracts/src/creative';
+import type { CreativeOp, CreativeViewing, TakeRefs } from '../../packages/contracts/src/creative';
 import type { Catalog, Cost, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
@@ -28,6 +28,12 @@ const viaBackend = (u: string) => (u.startsWith('/v1/') ? '/backend' + u : u);
 const summaryUrls = (s: VaultSummary): VaultSummary => ({ ...s, thumbUrl: s.thumbUrl ? viaBackend(s.thumbUrl) : null });
 const assetUrls = (a: VaultAsset): VaultAsset => ({ ...a, thumbUrl: a.thumbUrl ? viaBackend(a.thumbUrl) : null, files: a.files.map(f => ({ ...f, url: viaBackend(f.url) })) });
 const sourceUrls = (s: VaultSource): VaultSource => ({ ...s, videoUrl: viaBackend(s.videoUrl) });
+const takeRefsUrls = (r: TakeRefs): TakeRefs => ({
+  ...r,
+  refs: r.refs.map(x => ({ ...x, thumbUrl: viaBackend(x.thumbUrl) })),
+  cast: r.cast.map(c => ({ ...c, thumbs: c.thumbs.map(t => ({ ...t, thumbUrl: viaBackend(t.thumbUrl) })) })),
+  scene: { ...r.scene, thumbUrl: r.scene.thumbUrl ? viaBackend(r.scene.thumbUrl) : null },
+});
 const catalogUrls = (c: Catalog): Catalog => ({ rigs: c.rigs.map(r => ({ ...r, modelUrl: viaBackend(r.modelUrl), clips: r.clips.map(x => ({ ...x, url: viaBackend(x.url) })) })) });
 
 function createVaultAdapter(): VaultAdapter {
@@ -118,6 +124,7 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     browserSites: () => call('GET', '/v1/creative/browser/sites'),
     browserClear: domain => call('DELETE', `/v1/creative/browser/sites${domain ? '/' + enc(domain) : ''}`),
     drawTake: (shotId, req) => call('POST', `${base}/shots/${enc(shotId)}/takes`, req),
+    takeRefs: async shotId => takeRefsUrls(await call<TakeRefs>('GET', `${base}/shots/${enc(shotId)}/take-refs`)),
     retryTake: takeId => call('POST', `${base}/takes/${enc(takeId)}/retry`, {}),
     selectTake: (shotId, takeId) => call('PUT', `${base}/shots/${enc(shotId)}/selected`, { takeId }),
     cutScene: sceneId => call('POST', `${base}/scenes/${enc(sceneId)}/cut`, {}),

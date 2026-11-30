@@ -4,12 +4,12 @@
 
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import type { SceneCut, Shot, ShotTake } from '@reinlab/contracts';
+import type { SceneCut, Shot, ShotTake, TakeRefSource, TakeRefs } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
 import { addAssetFileVersion, mirrorAssetById, upsertAsset } from './asset-library-store';
 import { appendEvents } from './events';
-import { loadWorld } from './service';
+import { loadWorld, type WorldState } from './service';
 import { readImage, saveImage } from './image/store';
 import { selectedPortraits, selectedVersions } from './asset-query';
 import {
@@ -29,7 +29,7 @@ import { promisify } from 'node:util';
 import { writeFile, unlink, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assetDirOf, safeRelativePath, vaultRootOf } from './vault/files';
+import { assetDirOf, safeRelativePath, vaultFileUrl, vaultRootOf } from './vault/files';
 const execFileAsync = promisify(execFile);
 
 type TakeList = ShotTake[];
@@ -270,6 +270,346 @@ export async function startTake(
   return take;
 }
 
+// ── 45：出片参考图明牌（GET 与 runTake 共用同一套解析顺序和编号）────────────
+
+const TAKE_REF_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type VaultShotRow = {
+  id: string;
+  type: string;
+  name: string;
+  payload: {
+    turnaroundPath?: string | null;
+    refs?: { path?: string | null; rawPath?: string | null }[];
+  } | null;
+  files: { path: string; mime: string }[] | null;
+};
+
+export type TakeRefFile =
+  | { kind: 'creative_file'; fileId: string; mime: string }
+  | { kind: 'vault_file'; assetId: string; relPath: string; mime: string };
+
+type SelectedTakeImage = { file: TakeRefFile; thumbUrl: string };
+
+export type ResolvedTakeRef = {
+  index: number;
+  kind: 'character' | 'scene';
+  entityId: string | null;
+  thumbUrl: string;
+  file: TakeRefFile;
+};
+
+export type ResolvedTakeRefs = {
+  artStyle: string | null;
+  refs: ResolvedTakeRef[];
+  cast: {
+    entityId: string;
+    name: string;
+    inFrame: boolean;
+    source: TakeRefSource;
+    vaultAssetId: string | null;
+    thumbs: { index: number; thumbUrl: string }[];
+  }[];
+  scene: { placeName: string; source: TakeRefSource; vaultAssetId: string | null; thumbUrl: string | null };
+  sceneRefIndex: number | null;
+};
+
+/** 04 资产里按顺序可读的图：人物三视图优先，场景参考图优先；同路径去重。 */
+const vaultImagePathsOf = (asset: VaultShotRow): string[] => {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | null | undefined) => {
+    const safe = safeRelativePath(value ?? '');
+    if (safe && !seen.has(safe)) {
+      seen.add(safe);
+      paths.push(safe);
+    }
+  };
+  if (asset.type === 'character') add(asset.payload?.turnaroundPath);
+  for (const ref of asset.payload?.refs ?? []) add(ref.path);
+  if (asset.type === 'scene') add(asset.payload?.turnaroundPath);
+  if (asset.type === 'scene') for (const file of asset.files ?? []) add(file.path);
+  return paths;
+};
+
+/** 只读本账号文件仓里的图；清单里有但磁盘缺失/空文件/非图片都当没这张。 */
+async function listVaultImages(account: string, asset: VaultShotRow, limit: number): Promise<SelectedTakeImage[]> {
+  const out: SelectedTakeImage[] = [];
+  const manifest = new Map((asset.files ?? []).map((file) => [file.path, file]));
+  for (const relPath of vaultImagePathsOf(asset)) {
+    if (out.length >= limit) break;
+    const file = manifest.get(relPath);
+    const mime = file?.mime || (relPath.endsWith('.png') ? 'image/png' : 'image/jpeg');
+    if (!file || !mime.startsWith('image/')) continue;
+    try {
+      const bytes = await readFile(join(assetDirOf(vaultRootOf(), account, asset.id), ...relPath.split('/')));
+      if (!bytes.byteLength) continue;
+      out.push({ file: { kind: 'vault_file', assetId: asset.id, relPath, mime }, thumbUrl: vaultFileUrl(asset.id, relPath) });
+    } catch {
+      // 清单里有、磁盘上没有：继续找下一张可读图。
+    }
+  }
+  return out;
+}
+
+async function vaultAssetById(client: pg.PoolClient, account: string, id: string): Promise<VaultShotRow | null> {
+  if (!TAKE_REF_UUID.test(id)) return null;
+  const row = (
+    await client.query<VaultShotRow>(
+      `select id, type, name, payload, files from vault_asset
+        where account_id=$1 and id=$2 and status='active'`,
+      [account, id],
+    )
+  ).rows[0];
+  return row ?? null;
+}
+
+async function pinnedVaultRows(client: pg.PoolClient, account: string, dossier: string): Promise<VaultShotRow[]> {
+  return (
+    await client.query<VaultShotRow>(
+      `select v.id, v.type, v.name, v.payload, v.files
+         from vault_ref r
+         join vault_asset v on v.account_id = r.account_id and v.id = r.vault_id
+        where r.account_id = $1 and r.dossier_id = $2
+          and v.status = 'active' and v.type in ('character', 'scene')
+        order by r.created_at desc`,
+      [account, dossier],
+    ).catch(() => ({ rows: [] }))
+  ).rows;
+}
+
+const matchPinnedCharacter = (pool: VaultShotRow[], name: string, aliases: string[]): VaultShotRow | null => {
+  const characters = pool.filter((item) => item.type === 'character');
+  const names = [name, ...aliases].map((value) => value.trim()).filter(Boolean);
+  return (
+    characters.find((item) => names.includes(item.name.trim())) ??
+    characters.find((item) => names.some((word) => item.name.includes(word) || word.includes(item.name))) ??
+    null
+  );
+};
+
+const matchPinnedScene = (pool: VaultShotRow[], placeName: string): VaultShotRow | null => {
+  const scenes = pool.filter((item) => item.type === 'scene');
+  if (!scenes.length) return null;
+  const exact = scenes.find((item) => item.name === placeName || item.name.includes(placeName) || placeName.includes(item.name));
+  if (exact) return exact;
+  const chars = [...new Set([...placeName].filter((ch) => /[\u4e00-\u9fff]/.test(ch)))];
+  let best: { asset: VaultShotRow; score: number } | null = null;
+  for (const asset of scenes) {
+    const score = chars.filter((ch) => asset.name.includes(ch)).length;
+    if (score >= 2 && (!best || score > best.score)) best = { asset, score };
+  }
+  if (best) return best.asset;
+  return scenes.length === 1 ? scenes[0]! : null;
+};
+
+/** 01 选中立绘：从当前档案的文件接口取，账号不对或磁盘缺失都算不可读。 */
+async function readablePortrait(
+  client: pg.PoolClient,
+  account: string,
+  portrait: { url: string },
+): Promise<SelectedTakeImage | null> {
+  const fileId = portrait.url.split('/').pop() ?? '';
+  try {
+    const image = await readImage(client, { account, fileId });
+    if (!image.mime.startsWith('image/') || !image.bytes.byteLength) return null;
+    return { file: { kind: 'creative_file', fileId, mime: image.mime }, thumbUrl: portrait.url };
+  } catch {
+    return null;
+  }
+}
+
+type CharacterSelection = { source: TakeRefSource; vaultAssetId: string | null; images: SelectedTakeImage[] };
+type SceneSelection = { source: TakeRefSource; vaultAssetId: string | null; image: SelectedTakeImage | null };
+
+async function resolveCharacterSelection(
+  input: { client: pg.PoolClient; account: string; portraits: Map<string, { assetId: string; url: string }>; pinned: VaultShotRow[] },
+  member: Shot['cast'][number],
+  name: string,
+  aliases: string[],
+): Promise<CharacterSelection> {
+  const choice = member.vaultCharacterId;
+  if (choice === 'none') return { source: 'none', vaultAssetId: null, images: [] };
+  if (typeof choice === 'string') {
+    const asset = await vaultAssetById(input.client, input.account, choice);
+    if (!asset || asset.type !== 'character') return { source: 'unavailable', vaultAssetId: asset?.id ?? null, images: [] };
+    const images = await listVaultImages(input.account, asset, 2);
+    return images.length
+      ? { source: 'vault', vaultAssetId: asset.id, images }
+      : { source: 'unavailable', vaultAssetId: asset.id, images: [] };
+  }
+  if (choice !== undefined && choice !== null) return { source: 'unavailable', vaultAssetId: null, images: [] };
+  const portrait = input.portraits.get(member.entityId);
+  if (portrait) {
+    const image = await readablePortrait(input.client, input.account, portrait);
+    if (image) return { source: 'portrait', vaultAssetId: null, images: [image] };
+  }
+  const matched = matchPinnedCharacter(input.pinned, name, aliases);
+  if (matched) {
+    const images = await listVaultImages(input.account, matched, 2);
+    return images.length
+      ? { source: 'vault', vaultAssetId: matched.id, images }
+      : { source: 'unavailable', vaultAssetId: matched.id, images: [] };
+  }
+  return { source: 'unavailable', vaultAssetId: null, images: [] };
+}
+
+async function resolveSceneSelection(
+  input: { client: pg.PoolClient; account: string; pinned: VaultShotRow[] },
+  choice: Shot['vaultSceneId'],
+  placeName: string,
+): Promise<SceneSelection> {
+  if (choice === 'none') return { source: 'none', vaultAssetId: null, image: null };
+  if (typeof choice === 'string') {
+    const asset = await vaultAssetById(input.client, input.account, choice);
+    if (!asset || asset.type !== 'scene') return { source: 'unavailable', vaultAssetId: asset?.id ?? null, image: null };
+    const [image] = await listVaultImages(input.account, asset, 1);
+    return image
+      ? { source: 'vault', vaultAssetId: asset.id, image }
+      : { source: 'unavailable', vaultAssetId: asset.id, image: null };
+  }
+  if (choice !== undefined && choice !== null) return { source: 'unavailable', vaultAssetId: null, image: null };
+  const matched = matchPinnedScene(input.pinned, placeName);
+  if (!matched) return { source: 'unavailable', vaultAssetId: null, image: null };
+  const [image] = await listVaultImages(input.account, matched, 1);
+  return image
+    ? { source: 'vault', vaultAssetId: matched.id, image }
+    : { source: 'unavailable', vaultAssetId: matched.id, image: null };
+}
+
+/**
+ * 45：一次解析镜头要发给 Seedance 的参考图。GET 明牌与 runTake 提交共用这份结果：
+ * 画内人物按 cast 顺序取图，场景有图时预留最后一席；只对实际可读且入选的图连续编号。
+ */
+export async function resolveTakeRefs(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  shot: Shot,
+  state: Pick<WorldState, 'document'>,
+): Promise<ResolvedTakeRefs> {
+  const document = state.document;
+  const portraits = await selectedPortraits(client, account, dossier);
+  const pinned = await pinnedVaultRows(client, account, dossier);
+  const place = document.entities.find((item) => item.id === shot.placeId);
+  const placeName = place?.name ?? '';
+
+  const sceneSelection = await resolveSceneSelection({ client, account, pinned }, shot.vaultSceneId, placeName);
+  const characterLimit = sceneSelection.image ? 8 : 9;
+  const frames = shot.cast.map((member) =>
+    castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
+  );
+  const anyInFrame = frames.some(Boolean);
+  const refs: ResolvedTakeRef[] = [];
+  const cast: ResolvedTakeRefs['cast'] = [];
+
+  for (let index = 0; index < shot.cast.length; index += 1) {
+    const member = shot.cast[index]!;
+    const entity = document.entities.find((item) => item.id === member.entityId);
+    const name = entity?.name ?? '人物';
+    const inFrame = anyInFrame ? Boolean(frames[index]) : true;
+    const selection = await resolveCharacterSelection({ client, account, portraits, pinned }, member, name, entity?.aliases ?? []);
+    const thumbs: { index: number; thumbUrl: string }[] = [];
+    if (inFrame)
+      for (const image of selection.images) {
+        if (refs.length >= characterLimit) break;
+        const refIndex = refs.length + 1;
+        refs.push({ index: refIndex, kind: 'character', entityId: member.entityId, thumbUrl: image.thumbUrl, file: image.file });
+        thumbs.push({ index: refIndex, thumbUrl: image.thumbUrl });
+      }
+    cast.push({
+      entityId: member.entityId,
+      name,
+      inFrame,
+      source: selection.source,
+      vaultAssetId: selection.vaultAssetId,
+      thumbs,
+    });
+  }
+
+  let sceneRefIndex: number | null = null;
+  if (sceneSelection.image) {
+    sceneRefIndex = refs.length + 1;
+    refs.push({
+      index: sceneRefIndex,
+      kind: 'scene',
+      entityId: null,
+      thumbUrl: sceneSelection.image.thumbUrl,
+      file: sceneSelection.image.file,
+    });
+  }
+
+  return {
+    artStyle: document.artStyle ?? null,
+    refs,
+    cast,
+    scene: {
+      placeName,
+      source: sceneSelection.source,
+      vaultAssetId: sceneSelection.vaultAssetId,
+      thumbUrl: sceneSelection.image?.thumbUrl ?? null,
+    },
+    sceneRefIndex,
+  };
+}
+
+/** GET 只序列化展示字段，不泄露磁盘路径、字节或文件仓内部标识。 */
+export function publicTakeRefs(resolved: ResolvedTakeRefs): TakeRefs {
+  return {
+    artStyle: resolved.artStyle,
+    refs: resolved.refs.map((ref) => ({ index: ref.index, kind: ref.kind, entityId: ref.entityId, thumbUrl: ref.thumbUrl })),
+    cast: resolved.cast.map((member) => ({
+      entityId: member.entityId,
+      name: member.name,
+      inFrame: member.inFrame,
+      source: member.source,
+      vaultAssetId: member.vaultAssetId,
+      thumbs: member.thumbs.map((thumb) => ({ index: thumb.index, thumbUrl: thumb.thumbUrl })),
+    })),
+    scene: { ...resolved.scene },
+  };
+}
+
+/** GET /take-refs：镜头不存在 404；只读，不建候选、不转码、不调供应商。 */
+export async function getShotTakeRefs(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  shotId: string,
+): Promise<TakeRefs> {
+  const state = await loadWorld(client, account, dossier);
+  const shot = shotsOf(state.document).find((item) => item.id === shotId);
+  if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '没有这个镜头。');
+  return publicTakeRefs(await resolveTakeRefs(client, account, dossier, shot, state));
+}
+
+/** 提交边界：按已编号顺序读字节；任何一张在提交前失效都中断，避免图号错位。 */
+export async function readTakeRefImages(
+  client: pg.PoolClient,
+  account: string,
+  refs: ResolvedTakeRef[],
+): Promise<{ mime: string; bytes: Uint8Array }[]> {
+  const images: { mime: string; bytes: Uint8Array }[] = [];
+  for (const ref of refs) {
+    try {
+      if (ref.file.kind === 'creative_file') {
+        const image = await readImage(client, { account, fileId: ref.file.fileId });
+        if (!image.bytes.byteLength) throw new Error('空文件');
+        images.push({ mime: image.mime, bytes: new Uint8Array(image.bytes) });
+      } else {
+        const bytes = new Uint8Array(
+          await readFile(join(assetDirOf(vaultRootOf(), account, ref.file.assetId), ...ref.file.relPath.split('/'))),
+        );
+        if (!bytes.byteLength) throw new Error('空文件');
+        images.push({ mime: ref.file.mime, bytes });
+      }
+    } catch {
+      throw new ApiFailure('TAKE_REF_UNAVAILABLE', 409, `第 ${ref.index} 张参考图（@图片${ref.index}）的文件已失效，先刷新参考图再出片。`);
+    }
+  }
+  return images;
+}
+
 const patchTake = async (
   db: import('../db/database').Database,
   account: string,
@@ -389,39 +729,21 @@ export async function runTake(
     if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '镜头不在了。');
     const box = (state.document.whiteboxes ?? []) as { placeId: string; version: number; prims: { label?: string }[] }[];
     const current = box.filter((item) => item.placeId === shot.placeId).sort((a, b) => a.version - b.version).at(-1);
-    const portraits = await selectedPortraits(client, account, dossier);
     const versions = await selectedVersions(client, account, dossier);
+    const resolved = await resolveTakeRefs(client, account, dossier, shot, state);
     const workRow = (
       await client.query<{ document: WorkDocument }>(
         'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
         [account, dossier, shot.workId],
       )
     ).rows[0];
-    // 44 补强：查当前档案已钉入的公共库人物/场景资产，出片时直接复用其高清参考图，免去重复画立绘。
-    const pinnedVault = (
-      await client.query<{
-        id: string;
-        type: 'character' | 'scene';
-        name: string;
-        payload: { turnaroundPath?: string | null; refs?: { path: string; rawPath?: string | null; view?: string }[] };
-        files: { path: string; mime: string }[];
-      }>(
-        `select v.id, v.type, v.name, v.payload, v.files
-           from vault_ref r
-           join vault_asset v on v.account_id = r.account_id and v.id = r.vault_id
-          where r.account_id = $1 and r.dossier_id = $2
-            and v.status = 'active' and v.type in ('character', 'scene')
-          order by r.created_at desc`,
-        [account, dossier],
-      ).catch(() => ({ rows: [] }))
-    ).rows;
     const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === shot.sceneId);
     const eventTimes = state.document.events
       .filter((event) => (scene?.eventIds ?? []).includes(event.id))
       .map((event) => `${event.start?.label ?? ''} ${event.start?.t ?? ''}`);
-    return { state, take, shot, prims: current?.prims ?? [], portraits, versions, pinnedVault, sceneText: scene?.text ?? '', eventTimes };
+    return { state, take, shot, prims: current?.prims ?? [], versions, resolved, sceneText: scene?.text ?? '', eventTimes };
   });
-  const { state, take, shot, prims, portraits, pinnedVault, sceneText, eventTimes } = context;
+  const { state, take, shot, prims, versions, resolved, sceneText, eventTimes } = context;
   try {
     // 1) 预演 webm → mp4
     const previewUrl = shot.preview?.url;
@@ -433,51 +755,8 @@ export async function runTake(
     if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
     const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
     const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
-    // 3) 参考图：画内人物优先用 01 立绘，没画立绘则直连本档案钉入的 04 公共库人物参考图/三视图；再附 1 张 04 公共库场景参考图压实拍质感
-    const readVaultRefImage = async (
-      asset: (typeof pinnedVault)[number],
-      relPath: string | null | undefined,
-    ): Promise<{ mime: string; bytes: Uint8Array } | null> => {
-      const safe = safeRelativePath(relPath ?? '');
-      if (!safe) return null;
-      const manifest = (asset.files ?? []).find((f) => f.path === safe);
-      const mime = manifest?.mime ?? (safe.endsWith('.png') ? 'image/png' : 'image/jpeg');
-      if (!mime.startsWith('image/')) return null;
-      try {
-        const bytes = new Uint8Array(await readFile(join(assetDirOf(vaultRootOf(), account, asset.id), safe)));
-        return bytes.byteLength > 0 ? { mime, bytes } : null;
-      } catch {
-        return null;
-      }
-    };
-    const matchVaultChar = (name: string, aliases: string[]) => {
-      const pool = pinnedVault.filter((v) => v.type === 'character');
-      const names = [name, ...aliases].map((s) => s.trim()).filter(Boolean);
-      return (
-        pool.find((v) => names.includes(v.name.trim())) ??
-        pool.find((v) => names.some((n) => v.name.includes(n) || n.includes(v.name)))
-      );
-    };
-    const matchVaultScene = (placeName: string) => {
-      const pool = pinnedVault.filter((v) => v.type === 'scene');
-      if (!pool.length) return null;
-      const exact = pool.find((v) => v.name === placeName || v.name.includes(placeName) || placeName.includes(v.name));
-      if (exact) return exact;
-      const chars = [...new Set([...placeName].filter((ch) => /[\u4e00-\u9fff]/.test(ch)))];
-      let best: { asset: (typeof pool)[number]; score: number } | null = null;
-      for (const asset of pool) {
-        const score = chars.filter((ch) => asset.name.includes(ch)).length;
-        if (score >= 2 && (!best || score > best.score)) best = { asset, score };
-      }
-      if (best) return best.asset;
-      return pool.length === 1 ? pool[0]! : null;
-    };
-
-    const refImages: { mime: string; bytes: Uint8Array }[] = [];
-    const castFrames = shot.cast.map((member) =>
-      castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
-    );
-    const anyInFrame = castFrames.some(Boolean);
+    // 3) 参考图：GET 明牌与提交共用同一次解析；按编号顺序读字节，失效就中断，避免错号发片
+    const refImages = await db.withAccount(account, (client) => readTakeRefImages(client, account, resolved.refs));
     const cast: {
       name: string;
       index: number | null;
@@ -488,72 +767,25 @@ export async function runTake(
       facing?: number;
       inFrame: boolean;
     }[] = [];
-    let index = 0;
-    for (const member of shot.cast) {
-      const entity = state.document.entities.find((item) => item.id === member.entityId);
-      const name = entity?.name ?? '人物';
-      const inFrame = anyInFrame ? castFrames[index]! : true;
-      const portrait = portraits.get(member.entityId);
+    for (let index = 0; index < resolved.cast.length; index += 1) {
+      const member = resolved.cast[index]!;
+      const shotMember = shot.cast[index]!;
+      // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
       let colorRgb: RGB = fallbackClothColor(member.entityId, index);
-      const imageIndexes: number[] = [];
-      if (inFrame) {
-        if (portrait) {
-          const pid = portrait.url.split('/').pop() ?? '';
-          try {
-            const image = await db.withAccount(account, (client) => readImage(client, { account, fileId: pid }));
-            const bytes = new Uint8Array(image.bytes);
-            colorRgb = await clothColorOf(deps, bytes, image.mime, member.entityId, index);
-            if (refImages.length < 9) {
-              refImages.push({ mime: image.mime, bytes });
-              imageIndexes.push(refImages.length);
-            }
-          } catch {
-            // 读图失败回退
-          }
-        } else {
-          // 没画 01 立绘：自动直连 04 公共库同名人物的三视图或前两张主参考图（3D 预演仍用 fallback 色，所以 colorRgb 保持与人偶一致）
-          const vchar = matchVaultChar(name, entity?.aliases ?? []);
-          if (vchar) {
-            const paths: string[] = [];
-            if (vchar.payload?.turnaroundPath) paths.push(vchar.payload.turnaroundPath);
-            for (const ref of vchar.payload?.refs ?? []) {
-              if (paths.length >= 2) break;
-              if (ref.path && !paths.includes(ref.path)) paths.push(ref.path);
-            }
-            for (const rel of paths.slice(0, 2)) {
-              if (refImages.length >= 8) break; // 留 1 槽给场景参考图
-              const img = await readVaultRefImage(vchar, rel);
-              if (img) {
-                refImages.push(img);
-                imageIndexes.push(refImages.length);
-              }
-            }
-          }
-        }
+      if (member.source === 'portrait' && member.thumbs.length) {
+        const image = refImages[member.thumbs[0]!.index - 1];
+        if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
       }
       cast.push({
-        name,
-        index: imageIndexes[0] ?? null,
-        imageIndexes,
+        name: member.name,
+        index: member.thumbs[0]?.index ?? null,
+        imageIndexes: member.thumbs.map((thumb) => thumb.index),
         color: colorName(colorRgb),
-        at: member.at as [number, number, number],
-        to: (member.to ?? null) as [number, number, number] | null,
-        facing: member.facing,
-        inFrame,
+        at: shotMember.at as [number, number, number],
+        to: (shotMember.to ?? null) as [number, number, number] | null,
+        facing: shotMember.facing,
+        inFrame: member.inFrame,
       });
-      index += 1;
-    }
-    // 场景参考图（04 公共库 scene）：把白模房间的材质、光照与真实氛围锚定到实拍图
-    let sceneRefIndex: number | null = null;
-    const placeEntity = state.document.entities.find((item) => item.id === shot.placeId);
-    const vscene = matchVaultScene(placeEntity?.name ?? '');
-    if (vscene && refImages.length < 9) {
-      const scenePath = vscene.payload?.refs?.[0]?.path ?? vscene.files?.[0]?.path;
-      const img = await readVaultRefImage(vscene, scenePath);
-      if (img) {
-        refImages.push(img);
-        sceneRefIndex = refImages.length;
-      }
     }
 
     const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
@@ -563,7 +795,7 @@ export async function runTake(
       return !c || primInView(shot.camera as never, c);
     });
     const contradictions = contradictionsOf(
-      { ...shot, cast: shot.cast.filter((_, i) => !anyInFrame || castFrames[i]) },
+      { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
       prims,
     );
     const prompt = promptOfTake({
@@ -571,16 +803,16 @@ export async function runTake(
       prims,
       cast,
       visiblePrims,
-      artStyle: (state.document as { artStyle?: string | null }).artStyle ?? null,
+      artStyle: resolved.artStyle,
       doors: doors.length ? ['南墙正中（镜头背后）'] : [],
       lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
-      sceneRefIndex,
+      sceneRefIndex: resolved.sceneRefIndex,
       dropAction: contradictions.length > 0,
     });
     // 4) 提交 + 轮询
     const submitted = await submitSeedance(seedance, {
       prompt,
-      refImages: refImages.slice(0, 9),
+      refImages,
       referenceVideoUrl: videoUrl,
       resolution: take.resolution,
       durationSec: take.durationSec,
@@ -592,9 +824,10 @@ export async function runTake(
       taskId: submitted.taskId,
       basis: {
         ...take.basis,
-        refImages: shot.cast
-          .filter((member) => portraits.get(member.entityId))
-          .map((member) => ({ assetVersionId: (context.versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
+        // 旧结构只容纳 01 立绘版本：按实际入选的立绘填；04 图靠 prompt 里的图号表达
+        refImages: resolved.cast
+          .filter((member) => member.source === 'portrait' && member.thumbs.length > 0)
+          .map((member) => ({ assetVersionId: (versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
         prompt,
         mode: 'reference_video',
       },
