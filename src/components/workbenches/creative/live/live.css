@@ -110,6 +110,13 @@
 .cw-fixprev s { color:var(--rh-ink-4); }
 .cw-fixprev ins { text-decoration:none; background:var(--rh-signal); padding:0 2px; }
 .cw-allfix { display:grid; gap:8px; }
+.cw-check-quiet { border-top:1px solid var(--rh-line); padding-top:6px; }
+.cw-check-quiet > summary { cursor:pointer; font:500 12px var(--rh-f-mono); color:var(--rh-ink-3); list-style:none; padding:2px 0; }
+.cw-check-quiet > summary::-webkit-details-marker { display:none; }
+.cw-check-quiet > summary::before { content:'▸'; display:inline-block; width:1em; transition:transform .12s; }
+.cw-check-quiet[open] > summary::before { transform:rotate(90deg); }
+.cw-check-quiet > summary:hover { color:var(--rh-ink-2, var(--rh-ink)); }
+.cw-check-quiet[open] { display:grid; gap:6px; }
 .cw-sub { display:grid; gap:4px; }
 .cw-sub h4 { margin:6px 0 2px; font:600 11px var(--rh-f-mono); letter-spacing:.08em; color:var(--rh-ink-3); }
 .cw-line { display:grid; gap:2px; text-align:left; padding:6px 8px; border:1px dashed var(--rh-line); background:transparent; }
@@ -360,3 +367,24 @@
 .cw-asset-confirm { display:grid; gap:6px; padding:10px; border:1.5px solid var(--rh-ink); background:var(--rh-paper); font-size:12.5px; }
 .cw-asset-confirm p { margin:0; font-weight:600; }
 .cw-asset-confirm > div, .cw-asset-acts { display:flex; gap:6px; }
+
+/* 46：顾问记入世界观的回执条：一行墨线纸条，右侧撤销 */
+.cw-save-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:5px 8px 5px 10px; border:1px solid var(--rh-line); border-left:3px solid #ff7a1a; background:var(--rh-paper); font:400 12.5px/1.4 var(--rh-f-ui); color:var(--rh-ink-2); }
+.cw-save-k { flex:none; font:600 11px var(--rh-f-mono); letter-spacing:.04em; color:#c45a12; }
+.cw-save-sum { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--rh-ink); }
+.cw-save-sum::before { content:'· '; color:var(--rh-ink-3); }
+.cw-save-undo { flex:none; padding:2px 10px; border:1px solid var(--rh-ink); background:var(--rh-white); color:var(--rh-ink); font:500 12px var(--rh-f-ui); cursor:pointer; }
+.cw-save-undo:hover:not(:disabled) { background:var(--rh-ink); color:var(--rh-paper); }
+.cw-save-undo:disabled { opacity:.5; cursor:progress; }
+.cw-save-bar em { flex:none; font:normal 500 11.5px var(--rh-f-ui); color:var(--rh-ink-3); }
+.cw-save-bar[data-state=done], .cw-save-bar[data-state=stale] { border-left-color:var(--rh-ink-4); }
+.cw-save-bar[data-state=done] .cw-save-k, .cw-save-bar[data-state=stale] .cw-save-k { color:var(--rh-ink-3); }
+.cw-save-bar[data-state=done] .cw-save-sum { color:var(--rh-ink-3); text-decoration:line-through; }
+.cw-save-err { flex-basis:100%; color:var(--cw-red, #d6322b); font-size:11.5px; }
+
+/* 46：跨面跳转卡：橙色标题按钮 + 一两行计划 */
+.cw-next-card { display:grid; gap:4px; padding:8px 10px; border:1px solid var(--rh-ink); background:var(--rh-white); box-shadow:3px 3px 0 var(--rh-line); }
+.cw-next-go { justify-self:start; padding:0; border:0; background:none; color:#c45a12; font:700 13px/1.3 var(--rh-f-ui); cursor:pointer; }
+.cw-next-go:hover:not(:disabled) { color:var(--rh-ink); text-decoration:underline; text-underline-offset:3px; }
+.cw-next-go:disabled { opacity:.5; cursor:progress; }
+.cw-next-plan { margin:0; font:400 12.5px/1.5 var(--rh-f-read); color:var(--rh-ink-2); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }

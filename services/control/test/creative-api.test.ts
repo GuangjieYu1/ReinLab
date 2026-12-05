@@ -4366,4 +4366,186 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
       await rm(vaultDir, { recursive: true, force: true });
     }
   });
+
+  it("46 save_world 与 POST /undo：同轮父子、别名更新保 id、规则替换/删、回滚、幂等、撤销与并发 409/跨档案 404", async () => {
+    const { runTool } = await import("../src/creative/assistant-session");
+    const db = new Database(pool);
+    const created = await api("/v1/dossiers", {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ bench: "creative", title: "未命名创作 · 测试" }),
+    });
+    const dosId = (await created.json()).id as string;
+    const other = await api("/v1/dossiers", {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ bench: "creative", title: "另一个档案" }),
+    });
+    const otherDosId = (await other.json()).id as string;
+    const runId = randomUUID();
+
+    const callSave = (input: Record<string, unknown>, turn: number, baseRevision?: number) =>
+      db.withAccount(A, (client) =>
+        runTool(
+          {
+            client,
+            account: A,
+            dossier: dosId,
+            context: { dossierId: dosId, workId: null, sceneId: null },
+            role: "advisor",
+            runId,
+            turn,
+            ...(baseRevision !== undefined ? { baseRevision } : {}),
+            proposals: [],
+          },
+          { id: randomUUID(), name: "save_world", input },
+        ),
+      );
+
+    // 1. 同轮建父子地点 + 独立放映室 + 两个年份事件 + 规则 + 自动世界标题
+    const r1 = await callSave(
+      {
+        worldTitle: "回声",
+        entities: [
+          { kind: "place", name: "老楼", level: "building" },
+          { kind: "place", name: "出租屋", level: "room", parentName: "老楼", room: { widthM: 3, depthM: 5, heightM: 2.8 } },
+          { kind: "place", name: "放映室", level: "room", room: { widthM: 4, depthM: 6, heightM: 3.2 } },
+          { kind: "person", name: "林青", aliases: ["小青"] },
+        ],
+        events: [
+          { title: "初次唤醒", what: "终端亮起", placeName: "出租屋", start: "2016", participants: [{ name: "林青" }] },
+          { title: "百年重逢", what: "再次相遇", placeName: "放映室", start: "百年后", participants: [{ name: "林青" }] },
+        ],
+        rules: [{ text: "全片尽量不用台词" }],
+      },
+      1,
+    );
+    expect(r1.ok).toBe(true);
+    expect(r1.worldSave?.undoToken).toBeTruthy();
+    const rev1 = r1.worldSave!.revision;
+
+    // 幂等重试同一 turn：不增版，返回相同 token
+    const r1Retry = await callSave({ worldTitle: "回声" }, 1, rev1);
+    expect(r1Retry.ok).toBe(true);
+    expect(r1Retry.worldSave).toEqual(r1.worldSave);
+
+    const snap1 = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    expect(snap1.world.title).toBe("回声");
+    expect(snap1.world.revision).toBe(rev1);
+    expect(snap1.check.conflicts.filter((c: { severity: string }) => c.severity === "hard")).toHaveLength(0);
+    const personId = snap1.entities.find((e: { name: string }) => e.name === "林青").id;
+    const ruleId = snap1.rules[0].id;
+
+    // 2. 别名命中更新保 id + 改房间尺寸 + 规则 replaces 原地替换
+    const r2 = await callSave(
+      {
+        entities: [
+          { kind: "person", name: "小青", summary: "穿蓝西装" },
+          { kind: "place", name: "放映室", level: "room", room: { widthM: 5, depthM: 7, heightM: 3.5 } },
+        ],
+        rules: [{ text: "全片零对白，不出现任何语义人声", replaces: "尽量不用台词" }],
+      },
+      2,
+      rev1,
+    );
+    expect(r2.ok).toBe(true);
+    expect(r2.worldSave?.undoToken).toBeTruthy();
+    const rev2 = r2.worldSave!.revision;
+    const snap2 = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    expect(snap2.entities.find((e: { id: string }) => e.id === personId).summary).toBe("穿蓝西装");
+    expect(snap2.rules).toHaveLength(1);
+    expect(snap2.rules[0].id).toBe(ruleId);
+    expect(snap2.rules[0].text).toContain("零对白");
+    expect(snap2.entities.find((e: { name: string }) => e.name === "放映室").place.room.height).toBe(3.5);
+
+    // 3. 显式目标不存在时整批回滚（不增版）
+    const rBad = await callSave({ worldTitle: "不应写入", removeRules: ["完全不存在的规则"] }, 3, rev2);
+    expect(rBad.ok).toBe(false);
+    const snapAfterBad = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    expect(snapAfterBad.world.revision).toBe(rev2);
+    expect(snapAfterBad.world.title).toBe("回声");
+
+    // 4. 跨档案 / 未知 token 撤销回 404
+    const crossUndo = await api(`/v1/creative/worlds/${otherDosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ undoToken: r2.worldSave!.undoToken }),
+    });
+    expect(crossUndo.status).toBe(404);
+
+    // 5. 正常撤销 r2：恢复房间尺寸 3.2 与旧规则，双击幂等返回同一结果
+    const u1 = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ undoToken: r2.worldSave!.undoToken, baseRevision: rev2 }),
+    });
+    expect(u1.status).toBe(200);
+    const u1Body = await u1.json();
+    const u1Double = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ undoToken: r2.worldSave!.undoToken, baseRevision: rev2 }),
+    });
+    expect(u1Double.status).toBe(200);
+    expect((await u1Double.json()).revision).toBe(u1Body.revision);
+
+    const snapUndone = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    expect(snapUndone.entities.find((e: { name: string }) => e.name === "放映室").place.room.height).toBe(3.2);
+    expect(snapUndone.rules[0].text).toBe("全片尽量不用台词");
+
+    // 6. 已有后续修改（rev 已推进），撤销更早的 r1 返回 409 REVISION_STALE 并带最新快照
+    const staleUndo = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ undoToken: r1.worldSave!.undoToken, baseRevision: rev1 }),
+    });
+    expect(staleUndo.status).toBe(409);
+    const staleBody = await staleUndo.json();
+    expect(staleBody.code).toBe("REVISION_STALE");
+    expect(staleBody.snapshot.world.revision).toBe(u1Body.revision);
+
+    // 7. 三角色均可产出 suggest_next_step 跳转卡，非法 targetFace 被拒绝
+    for (const [role, targetFace, label] of [
+      ["advisor", "novel", "去 02 写第一场"],
+      ["writer", "video", "去 03 拆镜头"],
+      ["director", "world", "去 01 补设定"],
+    ] as const) {
+      const next = await db.withAccount(A, (client) =>
+        runTool(
+          {
+            client,
+            account: A,
+            dossier: dosId,
+            context: { dossierId: dosId, workId: null, sceneId: null },
+            role,
+            runId,
+            proposals: [],
+          },
+          { id: randomUUID(), name: "suggest_next_step", input: { targetFace, label, plan: `沿用《回声》执行：${label}`, autoRun: role === "advisor" } },
+        ),
+      );
+      expect(next.ok).toBe(true);
+      expect(next.nextStep).toEqual({
+        targetFace,
+        label,
+        plan: `沿用《回声》执行：${label}`,
+        autoRun: role === "advisor",
+      });
+    }
+    const invalidNext = await db.withAccount(A, (client) =>
+      runTool(
+        {
+          client,
+          account: A,
+          dossier: dosId,
+          context: { dossierId: dosId, workId: null, sceneId: null },
+          role: "advisor",
+          runId,
+          proposals: [],
+        },
+        { id: randomUUID(), name: "suggest_next_step", input: { targetFace: "vault", label: "错", plan: "错" } },
+      ),
+    );
+    expect(invalidNext.ok).toBe(false);
+  });
 });

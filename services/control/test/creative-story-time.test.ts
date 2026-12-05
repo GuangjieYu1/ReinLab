@@ -175,4 +175,28 @@ describe("故事时间换算", () => {
     expect(morning.ok && morning.value.label).toBe("1684-05-03 07:00–08:00");
     expect(parseStoryTime("1684-05-03 十一点", context).ok).toBe(false);
   });
+
+  it("46：纯年份（2016/2016年/约 2022/约2022年）给整年范围，百年后/多年后按 unknown 保留原文", () => {
+    const y1 = parseStoryTime("2016", context);
+    const y2 = parseStoryTime("2016年", context);
+    const y3 = parseStoryTime("约 2022", context);
+    const y4 = parseStoryTime("约2022年", context);
+    expect(y1.ok && y2.ok && y3.ok && y4.ok).toBe(true);
+    if (!y1.ok || !y2.ok || !y3.ok || !y4.ok) return;
+    expect(y1.value).toMatchObject({ certainty: "range", label: "2016年", original: "2016", t: gregorianToT(2016, 1, 1, 0, 0) });
+    expect(y1.value.range).toEqual([gregorianToT(2016, 1, 1, 0, 0), gregorianToT(2016, 12, 31, 23, 59)]);
+    expect(y2.value.label).toBe("2016年");
+    expect(y3.value).toMatchObject({ certainty: "range", label: "约2022年", original: "约 2022" });
+    expect(y4.value).toMatchObject({ certainty: "range", label: "约2022年", original: "约2022年" });
+
+    for (const phrase of ["百年后", "多年后"]) {
+      const fuzzy = parseStoryTime(phrase, context);
+      expect(fuzzy.ok).toBe(true);
+      if (!fuzzy.ok) continue;
+      expect(fuzzy.value).toMatchObject({ certainty: "unknown", t: null, relative: null, label: phrase, original: phrase });
+    }
+    // 带明确参照的相对时间不受影响
+    const anchored = parseStoryTime("出城后三天", context);
+    expect(anchored.ok && anchored.value.certainty === "relative" && anchored.value.relative?.to === "ev-leave").toBe(true);
+  });
 });

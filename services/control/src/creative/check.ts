@@ -455,32 +455,7 @@ export function runCheck(input: CheckInput): CheckRun {
         ],
       });
     }
-    // 房间要有归属：没写上级时，人物进了房间也归不到建筑（PRD §3）。
-    if (level === 'room' && !parent) {
-      const ids = [place.id, 'room-parent'];
-      const building = nearestBuilding(document, place.id);
-      conflicts.push({
-        id: conflictId('place_hierarchy', ids),
-        kind: 'place_hierarchy',
-        severity: 'hard',
-        entityIds: [place.id],
-        eventIds: [],
-        why: `房间「${place.name}」还没写属于哪栋楼，人物进了房间也归不到建筑。`,
-        fixes: building
-          ? [
-              {
-                id: `fx_${hash(ids.join(',') + ':building')}`,
-                label: `把「${building.name}」设为它的上级`,
-                kind: 'other',
-                ops: [
-                  { op: 'entity.update', id: place.id, patch: { place: { ...place.place, parentId: building.id } } },
-                ],
-                preview: [{ field: '上级地点', before: '空', after: building.name }],
-              },
-            ]
-          : [],
-      });
-    }
+    // 46：空 parentId 是独立房间，即使附近有建筑也不报硬冲突；只有显式写坏的归属才管。
   }
 
   // ── 信息不足与未覆盖 ──
@@ -575,14 +550,4 @@ function moveFix(
   };
 }
 
-function nearestBuilding(document: CreativeDocument, placeId: string): Entity | undefined {
-  const chain = placeChain(document, placeId);
-  for (const id of chain.slice(1)) {
-    const found = document.entities.find((item) => item.id === id);
-    if (found?.place?.level === 'building') return found;
-  }
-  // 没写上级时只能给一个候选：世界里有且只有一个建筑才提出这个修法，
-  // 多个建筑就留空（那就是「不知道属于哪栋」，不该乱猜）。
-  const buildings = document.entities.filter((item) => item.kind === 'place' && item.place?.level === 'building');
-  return buildings.length === 1 ? buildings[0] : undefined;
-}
+

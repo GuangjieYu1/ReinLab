@@ -43,16 +43,18 @@ export type AssetPick = { assetId: string; versionId: string; name: string };
 /** 44：@ 候选。本地素材带 pick 直接挂；公共库未钉入的只带 vaultId / vaultType，选中后由宿主先钉入再换成 pick。 */
 export type AtOption = { key: string; name: string; tag: string; pick?: AssetPick; vaultId?: string; vaultType?: string };
 export type AssetAt = { options: AtOption[]; resolve: (o: AtOption) => Promise<AssetPick>; loadError?: string | null; retry?: () => void };
-/** 44：从公共资产库带来的一次性交接：挂一枚芯片、填一句起手草稿，不发送。 */
-export type DockHandoff = { id: string; pick: AssetPick; draft: string };
+/** 44/46：一次性交接。资产库带 pick（挂芯片 + 追加草稿）；跨面跳转带计划草稿，autoRun 时条件齐备就直接发一次。 */
+export type DockHandoff = { id: string; pick?: AssetPick; draft: string; autoRun?: boolean };
 const MAX_ATTACH = 8, FULL = '最多附加 8 件素材，请先移除一件';
+// 46：交接 id 的消费 / 发送中记录放在模块级，助手面重挂载、断线重连后也不会对同一个 id 再发一轮
+const handoffDone = new Set<string>(), handoffInflight = new Set<string>();
 /** 去掉触发这次选择的「@查询词」，前后已写的正文不动；位置挪了就按最后一处找。 */
 const dropToken = (d: string, at: number, token: string) => {
   const i = at >= 0 && d.slice(at, at + token.length) === token ? at : d.lastIndexOf(token);
   return i >= 0 ? d.slice(0, i) + d.slice(i + token.length) : d;
 };
 
-export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, assetAt, handoff, onHandoffConsumed, commandOptions, onCommand }: {
+export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, assetAt, handoff, onHandoffConsumed, canAutoRun = true, commandOptions, onCommand }: {
   name: string; target: string;
   plan: { stages: string[]; current: number };
   suggestions: Suggestion[];
@@ -60,7 +62,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   busy: boolean;
   /** 循环正在运行时显示莫比乌斯（设计语言 §6.2）。 */
   loop?: { stages: string[]; current: number } | null;
-  onSend: (text: string, attach?: AssetPick[]) => void;
+  /** idemKey：交接自动发送 / 重试时带上 handoff.id，宿主透传给后端做幂等。返回 false 表示没发出去。 */
+  onSend: (text: string, attach?: AssetPick[], idemKey?: string) => unknown;
   placeholder?: string; footnote?: React.ReactNode;
   /** 头部右侧的小控件（切换角色、新会话……），和名字同一行。 */
   actions?: ReactNode;
@@ -73,6 +76,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   /** 44：一次性交接。按 id 只消费一次，消费后立即回调。 */
   handoff?: DockHandoff | null;
   onHandoffConsumed?: (id: string) => void;
+  /** 46：宿主上下文是否齐备（作品 / 场景都在）。false 时 autoRun 交接只填草稿，留一键发送。默认 true。 */
+  canAutoRun?: boolean;
   /** 41 第二批：/ 命令候选列表。 */
   commandOptions?: KernelCommand[];
   /** 选了一条命令：不缺参数、不花钱的直接调；否则先弹小表单，确认后再调。没给就只把命令写进输入框。 */
@@ -94,23 +99,52 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   const focusEnd = () => requestAnimationFrame(() => { const el = input.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
   const use = (s: Suggestion) => { if (s.fill !== undefined) { setDraft(s.fill); focusEnd(); } else s.onClick?.(); };
   useEffect(() => { const el = list.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); }, [events.length, busy]);
-  // 交接只消费一次：同一个 id 重渲染、再次打开侧栏都不会重复插入
-  const consumed = useRef<string | null>(null);
+  // 交接只消费一次：同一个 id 重渲染、再次打开侧栏、重挂载都不会重复插入或重复发送
+  const consumed = useRef<string | null>(null), draftRef = useRef(draft); draftRef.current = draft;
+  const [handing, setHanding] = useState(false);                  // 46：自动发送中，锁住发送
+  const [retry, setRetry] = useState<DockHandoff | null>(null);   // 46：自动发送没成，留「重试」（同一个 id）
+  const settle = (id: string) => { handoffDone.add(id); consumed.current = id; onHandoffConsumed?.(id); };
+  const attachPick = (pick: AssetPick) => {
+    const cur = attachRef.current, has = cur.some(x => x.assetId === pick.assetId);
+    if (!has && cur.length >= MAX_ATTACH) setAtNote(`${FULL}（《${pick.name}》还没挂上，移除后可用 @ 选它）`);
+    else if (!has) setAttach([...cur, pick]);
+  };
+  const autoSend = async (h: DockHandoff) => {
+    if (handoffDone.has(h.id) || handoffInflight.has(h.id)) return;
+    handoffInflight.add(h.id); setHanding(true); setRetry(null);
+    let ok = false;
+    try { ok = (await onSend(h.draft, h.pick ? [h.pick] : undefined, h.id)) !== false; } catch { ok = false; }
+    finally { handoffInflight.delete(h.id); setHanding(false); }
+    if (ok) {
+      // 发出去了：输入框里留着的同一份计划（重试场景）一并清掉
+      setDraft(d => d.trim() === h.draft.trim() ? '' : d);
+      if (h.pick) setAttach(prev => prev.filter(x => x.assetId !== h.pick!.assetId));
+      settle(h.id);
+      return;
+    }
+    // 没发出去：计划留在输入框，可点「重试」用同一个 id 再发
+    setDraft(d => d.trim() ? d : h.draft);
+    if (h.pick) attachPick(h.pick);
+    setRetry(h); focusEnd();
+  };
   useEffect(() => {
-    if (!handoff || consumed.current === handoff.id) return;
-    consumed.current = handoff.id;
-    const cur = attachRef.current, has = cur.some(x => x.assetId === handoff.pick.assetId);
-    if (!has && cur.length >= MAX_ATTACH) setAtNote(`${FULL}（《${handoff.pick.name}》还没挂上，移除后可用 @ 选它）`);
-    else if (!has) setAttach([...cur, handoff.pick]);
+    if (!handoff || consumed.current === handoff.id || handoffDone.has(handoff.id) || handoffInflight.has(handoff.id)) return;
+    if (handoff.autoRun && canAutoRun !== false && !busy && !pinning && !draftRef.current.trim()) { void autoSend(handoff); return; }
+    // 只填草稿（资产库交接，或作者已有草稿 / 助手忙 / 上下文未齐）：留作一键发送
+    if (handoff.pick) attachPick(handoff.pick);
     setDraft(d => d.trim() ? `${d.replace(/\s+$/, '')}\n${handoff.draft}` : handoff.draft);
-    onHandoffConsumed?.(handoff.id);
+    settle(handoff.id);
     focusEnd();
   }, [handoff]); // eslint-disable-line react-hooks/exhaustive-deps
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const text = draft.trim();
-    if (!text || pinning) return;
-    onSend(text, attach.length ? attach : undefined);
+    if (!text || pinning || handing) return;
+    // 没改过的失败计划：按重试走，复用同一个幂等键
+    if (retry && text === retry.draft.trim()) { void autoSend(retry); return; }
+    // 作者改写了计划再发：当普通一句，原交接作废（标消费，不再自动发）
+    if (retry) { settle(retry.id); setRetry(null); }
+    void onSend(text, attach.length ? attach : undefined);
     setDraft('');
     setAttach([]);
     setAtNote('');
@@ -243,10 +277,11 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
           {assetAt?.loadError && <p className="ad-pop-note" role="alert">公共库没读出来：{assetAt.loadError}{assetAt.retry && <button type="button" className="ad-pop-retry" onClick={assetAt.retry}>重试</button>}</p>}
         </div>}
         {!atMenu && atNote && <p className="ad-pop-note ad-at-note" role="alert">{atNote}</p>}
+        {retry && !handing && <p className="ad-pop-note ad-at-note" role="alert">计划没发出去，已留在输入框。<button type="button" className="ad-pop-retry" disabled={busy || pinning} onClick={() => void autoSend(retry)}>重试</button></p>}
         {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop" role="listbox" aria-label="命令菜单">
           {filteredCmds.slice(0, 10).map(c => <button key={c.id} type="button" role="option" aria-selected={false} onClick={() => pickCommand(c)}><b>{c.label}</b><small>{c.hint}{c.costCny != null ? ` · 约¥${c.costCny}` : ''}</small></button>)}
         </div>}
-        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim() || pinning} title={pinning ? '正在引用素材，稍等' : undefined}>发送</button></div>
+        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim() || pinning || handing} title={pinning ? '正在引用素材，稍等' : handing ? '正在发送计划' : undefined}>发送</button></div>
       </form>
     </aside>
   );

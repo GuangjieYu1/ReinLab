@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BoardFocus, CheckRun, CreativeConflict, CreativeOp, CreativeRouteLeg, Entity, Fix, LngLat, Proposal, ProposalPreview, Track, Work, WorldEvent, WorldSnapshot,
 } from '../../../../../packages/contracts/src/creative';
+import type { NextStepAction } from '../../../../../packages/contracts/src/creative';
 import type { AssetSummary, AssetTree, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import BenchFrame from '../../BenchFrame';
 import Explorer, { Tree, type ExplorerSection, type ExplorerView } from '../../engineering/Explorer';
@@ -46,7 +47,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const [tracks, setTracks] = useState<Track[]>([]), [trackLegs, setTrackLegs] = useState<CreativeRouteLeg[]>([]);
   const [t, setT] = useState(0), [edits, setEdits] = useState<EditFeatures>(EMPTY_FC);
   const [sel, setSel] = useState<Sel | null>(null), [selConfRaw, setSelConf] = useState<CreativeConflict | null>(null);
-  const [tab, setTab] = useState<Tab>('check'), [form, setForm] = useState<FormKind | null>(null);
+  const [tab, setTab] = useState<Tab>('assistant'), [form, setForm] = useState<FormKind | null>(null);
   const [draw, setDraw] = useState<DrawMode | null>(null);
   // 1D：画在看板上的那条提议、它的预览；AI 正在看什么
   const [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
@@ -98,10 +99,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       return { assetId: r.assetId, versionId: r.versionId, name: o.name };
     },
   }), [atOptions, vaultErr, loadVault, adapter, loadAssets]);
-  // 44：04「带去使用」的一次性交接：只给同一档案的目标面，消费即清；换档案就作废
-  const [handoff, setHandoff] = useState<{ id: string; dossierId: string; face: CarryFace; pick: AssetPick; draft: string } | null>(null);
-  useEffect(() => { setHandoff(null); }, [adapter.dossierId]);
-  const handoffFor = (f: CarryFace) => handoff && handoff.dossierId === adapter.dossierId && handoff.face === f ? { id: handoff.id, pick: handoff.pick, draft: handoff.draft } : null;
+  // 44：04「带去使用」/ 46：顾问「下一步」的一次性交接：只给同一档案的目标面，消费即清；换档案就作废
+  const [handoff, setHandoff] = useState<{ id: string; dossierId: string; face: CarryFace; pick?: AssetPick; draft: string; autoRun?: boolean } | null>(null);
+  // 46：作者手动启用真实地图 / 路网（没有地理地点时默认收起这些入口）；换档案重置
+  const [netOpened, setNetOpened] = useState(false);
+  useEffect(() => { setHandoff(null); setNetOpened(false); }, [adapter.dossierId]);
+  const handoffFor = (f: CarryFace) => handoff && handoff.dossierId === adapter.dossierId && handoff.face === f ? { id: handoff.id, pick: handoff.pick, draft: handoff.draft, autoRun: handoff.autoRun } : null;
   const consumeHandoff = useCallback((id: string) => setHandoff(h => h?.id === id ? null : h), []);
   useEffect(() => { adapter.commands('advisor').then(r => setCommands(r.commands)).catch(() => {}); }, [adapter]);
   const snapRef = useRef(snap); snapRef.current = snap;
@@ -219,6 +222,13 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const ficSrc = ghostMap ?? worldFic, ficKey = ficSrc ? `${ghostMap ? 'g' : 'w'}:${JSON.stringify(ficSrc.layers)}:${ficSrc.bounds.join(',')}` : '';
   // 平面 km 坐标：有架空底图，或底图被清成空白但地点坐标明显不是经纬度（防白屏）
   const planar = !!ficSrc || (!!snap && snap.world.basemap.kind !== 'real' && snap.entities.some(e => { const c = e.place?.geo?.type === 'Point' ? e.place.geo.coordinates as number[] : null; return !!c && (Math.abs(c[0]) > 180 || Math.abs(c[1]) > 90); }));
+  // 46：没有真实地理地点、也没有路网动静时，不推真实地图 / OSM（房间原点、虚构平面坐标、默认视口都不算地理定位）
+  const hasGeoPlace = !planar && places.some(p => !!p.place?.geo);
+  const net0 = snap?.world.network;
+  const hasNetActivity = !!(net0?.sources.length || net0?.state === 'importing' || net0?.state === 'failed');
+  const quietMap = !!snap && !hasGeoPlace && !hasNetActivity && !netOpened;
+  const showReal = realMap && !quietMap;
+  const openReal = () => { setNetOpened(true); if (!realMap) setBasemap('real'); };
   const [painting, setPainting] = useState(false), [paintMsg, setPaintMsg] = useState('');
   // §16：地点卡片在「详情」和「地图」之间切换；换了地点仍停在作者上次看的页签
   const [placeTab, setPlaceTab] = useState<'info' | 'map'>('info');
@@ -408,8 +418,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     { id: 'modes', title: '交通方式', count: snap.modes.length, folded: true, actions: add('新建交通方式', () => openForm({ kind: 'mode' })), body: <div className="dv-xp-list">{snap.modes.map(m => <button key={m.id} onClick={() => pick({ kind: 'mode', id: m.id })}><b>{m.name}</b><small>{m.kmPerHour} km/h</small></button>)}</div> },
     { id: 'rules', title: '规则', count: snap.rules.length, folded: true, actions: add('新建规则', () => openForm({ kind: 'rule' })), body: <div className="dv-xp-list">{snap.rules.map(r => <button key={r.id} onClick={() => pick({ kind: 'rule', id: r.id })}><b>{r.text}</b><small>{r.machine ? '程序能判' : '未覆盖'}</small></button>)}</div> },
     { id: 'edits', title: '改造层', count: snap.edits.length, folded: snap.edits.length > 4, actions: add('新建改造层', () => openForm({ kind: 'edit' })), body: <div className="dv-xp-list">{snap.edits.map(e => <button key={e.id} onClick={() => pick({ kind: 'edit', id: e.id })}><b>{e.title}{e.needsRemap && <i className="cw-dot" data-sev="suspect" />}</b><small>{e.valid.from?.label ?? '一直'} 起</small></button>)}</div> },
-    { id: 'net', title: '底图与路网', folded: !!snap.world.network.sources.length, body: <div className="cw-net">
-      <div className="cw-seg" role="group" aria-label="底图">{([['real', '真实地图'], ['blank', '空白纸面']] as const).map(([k, l]) => <button key={k} aria-pressed={(k === 'real') === realMap} disabled={readOnly || busy || snap.world.basemap.kind === 'generated'} onClick={() => setBasemap(k)}>{l}</button>)}</div>
+    { id: 'net', title: '底图与路网', folded: quietMap || !!snap.world.network.sources.length, body: <div className="cw-net">
+      <div className="cw-seg" role="group" aria-label="底图">{([['real', '真实地图'], ['blank', '空白纸面']] as const).map(([k, l]) => <button key={k} aria-pressed={(k === 'real') === showReal} disabled={readOnly || busy || snap.world.basemap.kind === 'generated'} onClick={() => k === 'real' ? openReal() : setBasemap(k)}>{l}</button>)}</div>
       {snap.world.basemap.kind === 'generated' && <small>架空地图（Azgaar）</small>}
       {worldFic && <div className="cw-fic"><b>{worldFic.name}</b><small>{worldFic.source === 'found' ? '找到的地图' : '原创生成'} · {Math.round(worldFic.bounds[2] - worldFic.bounds[0])}×{Math.round(worldFic.bounds[3] - worldFic.bounds[1])} km{worldFic.scaleKnown ? '' : ' · 比例估算'}</small>
         {!readOnly && <button className="rh-btn" disabled={painting || busy} onClick={() => { setPainting(true); setPaintMsg('正在画，约一分钟…'); adapter.paintBasemap().then(r => { setPaintMsg(`画好了${r.cost?.known && r.cost.value != null ? `（¥${r.cost.value.toFixed(2)}）` : '（花费未知）'}`); return reload(); }, e => setPaintMsg(`没画成：${(e as Error).message}`)).finally(() => setPainting(false)); }}>{worldFic.layers.image ? '重画手绘风' : '画成手绘风'}</button>}
@@ -418,9 +428,9 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
       {(snap.world.basemap.kind === 'fictional' || snap.world.basemap.kind === 'real') && <details className="cw-art-world" open={!!snap.world.conceptArts?.length || undefined}><summary>世界地图 · 概念美术{snap.world.conceptArts?.length ? ` · ${snap.world.conceptArts.length} 张` : ''}</summary>
         <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target="world" arts={snap.world.conceptArts ?? []} current={worldFrame(snap)?.image ?? null} readOnly={readOnly} onChanged={() => reload()}
           hint={snap.world.basemap.kind === 'real' ? '描述想叠在真实地图上的样子（叠加，不替换）' : '描述整张世界地图的样子'} /></details>}
-      <p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : s.kind === 'generated' ? '生成道路' : s.kind === 'found' ? '找到的道路' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
+      {quietMap ? <p>还没有带地理坐标的地点。故事发生在真实的地方时，点「真实地图」再导入路网。</p> : <><p>{net?.state === 'importing' ? '导入中…' : net?.state === 'failed' ? `导入失败：${net.error ?? ''}` : net?.sources.length ? net.sources.map(s => `${s.kind === 'osm' ? 'OSM' : s.kind === 'azgaar' ? 'Azgaar' : s.kind === 'generated' ? '生成道路' : s.kind === 'found' ? '找到的道路' : '手绘'} · ${s.edges.toLocaleString()} 段`).join('；') : '还没有路网：没有路网就只能靠 AI 推断路线'}</p>
       {!readOnly && <><button className="rh-btn" disabled={busy || net?.state === 'importing'} onClick={importOsm}>按当前视野导入 OSM</button>
-        <label className="rh-btn cw-file">上传 Azgaar 道路 GeoJSON<input type="file" accept=".geojson,.json,application/geo+json" onChange={e => { const f = e.target.files?.[0]; if (f) importAzgaar(f); e.target.value = ''; }} /></label></>}
+        <label className="rh-btn cw-file">上传 Azgaar 道路 GeoJSON<input type="file" accept=".geojson,.json,application/geo+json" onChange={e => { const f = e.target.files?.[0]; if (f) importAzgaar(f); e.target.value = ''; }} /></label></>}</>}
       {netMsg && <small>{netMsg}</small>}
     </div> },
     { id: 'versions', title: '版本', count: snap.versions.length, folded: true, body: <VersionsPanel adapter={adapter} snap={snap} viewing={viewing} busy={busy} readOnly={readOnly}
@@ -498,11 +508,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const hard = conflicts.filter(c => c.severity === 'hard').length, sus = conflicts.length - hard;
   const pending = snap?.proposals.length ?? 0;
   const empty = snap && !snap.entities.length && !snap.events.length;
-  const title = dossier?.title || snap?.world.title || '世界观';
-  useEffect(() => {
-    if (dossier?.title && snap && snap.world.title !== dossier.title)
-      setSnap(s => s ? { ...s, world: { ...s.world, title: dossier.title } } : s);
-  }, [dossier?.title, snap?.world.title]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 46：以服务端快照为准，顾问 save_world 改名、撤销、刷新都一致
+  const title = snap?.world.title || dossier?.title || '世界观';
 
   // 42：公共资产库按账号、不依赖世界观快照，放在快照分支之前；快照没到只禁用「引用到当前档案」。
   const carry = (c: Carry) => {
@@ -511,7 +518,13 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     setFace(c.face);
   };
   if (face === 'vault') return <LiveVault adapter={adapter} canRef={!!snap} worldTitle={title} file={file} reduced={reduced} chrome={chrome} dossier={dossier} onFace={f => { setFace(f); if (f === 'world') void reload(); }} onReferenced={loadAssets} onCarry={carry} />;
-  const dock = (f: CarryFace) => ({ assetAt, handoff: handoffFor(f), onHandoffConsumed: consumeHandoff });
+  // 46：顾问回复里的「下一步」：把计划交接到目标面（与 04 carry 同一条一次性交接）
+  const nextStep = (step: NextStepAction, handoffId: string) => {
+    setHandoff({ id: handoffId, dossierId: adapter.dossierId, face: step.targetFace, draft: step.plan, autoRun: step.autoRun });
+    if (step.targetFace === 'world') { setTab('assistant'); void reload(); }
+    setFace(step.targetFace);
+  };
+  const dock = (f: CarryFace) => ({ assetAt, handoff: handoffFor(f), onHandoffConsumed: consumeHandoff, onNextStep: nextStep });
   if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('video')} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
   if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('novel')} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} onVault={() => setFace('vault')} />;
 
@@ -543,7 +556,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
         {loadErr && !snap ? <div className="cw-blank"><p>世界观没读出来：{loadErr}</p><button className="rh-btn" onClick={() => void reload()}>重试</button></div>
           : !snap ? <div className="cw-blank"><p>载入中…</p></div>
           : <div className="cw-stage">
-            <WorldMap cfg={cfg} real={realMap} network={netGeo} planar={planar} fictional={fic} overlay={snap.world.basemap.kind === 'real' && snap.world.basemap.image ? { bounds: snap.world.basemap.bbox, image: artUrl(snap.world.dossierId, snap.world.basemap.image) } : null}
+            <WorldMap cfg={cfg} real={showReal}network={netGeo} planar={planar} fictional={fic} overlay={snap.world.basemap.kind === 'real' && snap.world.basemap.image ? { bounds: snap.world.basemap.bbox, image: artUrl(snap.world.dossierId, snap.world.basemap.image) } : null}
               places={places} edits={edits} legs={[...legs.values()]} people={people} moment={moment} events={mapEvents} portraits={portraits} ghost={board?.g ?? null} ai={aiMarks}
               sel={{ entityId: sel?.kind === 'person' ? sel.id : undefined, placeId: sel?.kind === 'place' ? sel.id : undefined, legIds: sel?.kind === 'leg' ? [sel.id] : undefined }}
               flags={{ legs: flags.legs, people: flags.people }} hiLegs={new Set(selConf?.legIds ?? [])} focus={focus} draw={draw}
@@ -555,10 +568,11 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
             {feed.length > 0 && <ol className="cw-feed" aria-live="polite">{feed.map(f => <li key={f.id} data-now={f.now || undefined} data-kind={f.kind}>
               <time>{f.when}</time><span>{f.text}{f.hearsay && <small>（传闻 / 非实写）</small>}</span></li>)}</ol>}
             {empty && !draw && <div className="cw-guide" data-has-net={!!netGeo || undefined}><b>{netGeo ? '路网已经导入，还没有人物和地点' : '这是一个空世界观'}</b>
-              <p>{netGeo ? '图上的细线就是导入的道路。先建地点和人物，给人物加几条带时间和地点的事件，就能沿这些路走。' : realMap ? '把地图移到故事发生的地方，导入那一块的路网；再建人物、地点，给人物加几条带时间和地点的事件，拖时间轴就能看到人物沿路移动。' : '故事发生在真实的地方，就先换成真实地图；架空世界可以上传 Azgaar 导出的道路，或者就在空白纸面上画。'}</p>
-              <div className="cw-row">{!realMap && <button className="rh-btn is-solid" onClick={() => setBasemap('real')}>用真实地图</button>}
-                <button className={`rh-btn${realMap ? ' is-solid' : ''}`} onClick={() => openForm({ kind: 'entity', entityKind: 'person' })}>建第一个人物</button><button className="rh-btn" onClick={() => openForm({ kind: 'entity', entityKind: 'place' })}>建一个地点</button>
-                {realMap && <button className="rh-btn" onClick={importOsm}>按当前视野导入路网</button>}</div></div>}
+              <p>{netGeo ? '图上的细线就是导入的道路。先建地点和人物，给人物加几条带时间和地点的事件，就能沿这些路走。' : quietMap ? '可以在右边直接跟顾问聊故事灵感，或先建人物与地点。' : realMap ? '把地图移到故事发生的地方，导入那一块的路网；再建人物、地点，给人物加几条带时间和地点的事件，拖时间轴就能看到人物沿路移动。' : '故事发生在真实的地方，就先换成真实地图；架空世界可以上传 Azgaar 导出的道路，或者就在空白纸面上画。'}</p>
+              <div className="cw-row">{!quietMap && !realMap && <button className="rh-btn is-solid" onClick={openReal}>用真实地图</button>}
+                <button className={`rh-btn${quietMap || realMap ? ' is-solid' : ''}`} onClick={() => openForm({ kind: 'entity', entityKind: 'person' })}>建第一个人物</button><button className="rh-btn" onClick={() => openForm({ kind: 'entity', entityKind: 'place' })}>建一个地点</button>
+                {quietMap && !readOnly && <button className="rh-btn" onClick={openReal}>用真实地图</button>}
+                {showReal && <button className="rh-btn" onClick={importOsm}>按当前视野导入路网</button>}</div></div>}
             <StoryTimeline persons={board ? [...persons, ...board.newPersons] : persons} events={board ? [...snap.events, ...board.ghostEvents] : snap.events} span={span} t={t} onT={setT} flags={flags.events}
               selEvent={sel?.kind === 'event' ? sel.id : null} onPickEvent={id => { const ge = board?.ghostEvents.find(e => e.id === id); if (ge) { if (ge.start.t != null) { setT(ge.start.t); setLive(true); } return; } pick({ kind: 'event', id }); }}
               selPerson={sel?.kind === 'person' ? sel.id : null} onPickPerson={id => pick({ kind: 'person', id })} pos={posMap} reduced={reduced} live={live} onLive={setLive}
@@ -587,7 +601,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
                 onEditItem={c => { setAsWork(null); setViewing(null); const ent = snap.entities.find(e => e.id === c.itemId); const s: Sel | null = c.kind === 'event' ? { kind: 'event', id: c.itemId } : ent ? { kind: ent.kind === 'place' ? 'place' : 'person', id: c.itemId } : c.kind === 'rule' ? { kind: 'rule', id: c.itemId } : c.kind === 'mode' ? { kind: 'mode', id: c.itemId } : c.kind === 'edit' ? { kind: 'edit', id: c.itemId } : null; if (s) { setSel(s); editSel(s); setNotice('改完存成新版本，影响清单会按新版本重算。'); } }} />
             : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
               return { face: 'world' as const, ...(r?.label ? { ref: { kind: r.kind, id: sel!.id, label: r.label.slice(0, 40) } } : {}) }; })()} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }}
-              {...dock('world')}
+              {...dock('world')} onNextStep={nextStep}
               commandOptions={cmdOptions} onWorkflow={runWorkflow} /></div>
             : tab === 'form' && form ? formFor(form)
             : tab === 'asset' && selAsset ? <AssetPanel adapter={adapter} assetId={selAsset.id} readOnly={readOnly} onChanged={() => { reloadAssets(); void reload(); }} />

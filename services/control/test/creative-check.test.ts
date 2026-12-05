@@ -249,19 +249,34 @@ describe("五类检查与修法", () => {
     expect(recheck.conflicts.some((item) => item.kind === "presence")).toBe(false);
   });
 
-  it("地点层级与连接：房间没归属、连接指向不存在的地方 → 红色并给修法", () => {
+  it("地点层级与连接：独立房间不报红；无效连接、悬空父级与层级倒置仍报红并给修法", () => {
     const { document, id } = build();
     const check = runCheck({ document, legs: [], revision: 2, now: now() });
     const hierarchy = check.conflicts.filter((item) => item.kind === "place_hierarchy");
-    expect(hierarchy.some((item) => item.why.includes("房间"))).toBe(true);
+    // 46：空 parentId 的独立房间即使附近有建筑也不报硬冲突
+    expect(hierarchy.some((item) => item.why.includes("还没写属于哪栋楼"))).toBe(false);
     expect(hierarchy.some((item) => item.why.includes("不存在的地点"))).toBe(true);
-    const room = hierarchy.find((item) => item.why.includes("房间"))!;
-    expect(room.fixes[0].ops[0].op).toBe("entity.update");
-    const after = applyOps(document, room.fixes[0].ops, { actor: "user", ids }).next;
-    const placed = after.entities.find((item) => item.id === id["客房"])!;
-    expect(placed.place?.parentId).toBe(id["悦来客栈"]);
-    const recheck = runCheck({ document: after, legs: [], revision: 3, now: now() });
-    expect(recheck.conflicts.some((item) => item.why.includes("房间"))).toBe(false);
+
+    // 悬空父级（指向不存在地点）仍报红且有清除修法
+    const withDangling = applyOps(
+      document,
+      [{ op: "entity.update", id: id["客房"], patch: { place: { ...document.entities.find((e) => e.id === id["客房"])!.place!, parentId: "missing-place-id" } } }],
+      { actor: "user", ids },
+    ).next;
+    const danglingCheck = runCheck({ document: withDangling, legs: [], revision: 3, now: now() });
+    const dangling = danglingCheck.conflicts.find((item) => item.kind === "place_hierarchy" && item.why.includes("上级地点不在了"))!;
+    expect(dangling?.severity).toBe("hard");
+    expect(dangling.fixes[0].ops[0].op).toBe("entity.update");
+
+    // 层级倒置（building 挂到 room 下）仍报红
+    const withInverted = applyOps(
+      document,
+      [{ op: "entity.update", id: id["悦来客栈"], patch: { place: { ...document.entities.find((e) => e.id === id["悦来客栈"])!.place!, parentId: id["客房"] } } }],
+      { actor: "user", ids },
+    ).next;
+    const invertedCheck = runCheck({ document: withInverted, legs: [], revision: 4, now: now() });
+    const inverted = invertedCheck.conflicts.find((item) => item.kind === "place_hierarchy" && item.why.includes("层级反了"))!;
+    expect(inverted?.severity).toBe("hard");
   });
 
   it("确认 route 提议：推断路线变正式路线，同一段改按硬冲突算", () => {

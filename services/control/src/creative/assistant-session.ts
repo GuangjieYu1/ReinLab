@@ -11,12 +11,13 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type pg from 'pg';
 import type { CreativeDocument } from './world';
-import type { BoardRef, CreativeOp, LayoutItem, Opening, Proposal, WhiteboxPrim } from '@reinlab/contracts';
+import type { BoardRef, CreativeOp, LayoutItem, NextStepAction, Opening, Proposal, WhiteboxPrim, WorldSaveReceipt } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { appendEvent } from '../ledger';
 import { appendEvents } from './events';
 import { advisorOps } from './advisor';
-import { loadWorld } from './service';
+import { findTurnWorldSave, loadWorld, saveWorld } from './service';
+import type { SaveWorldInput } from './save-world';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
 import { readImage, saveImage as saveCreativeImage } from './image/store';
@@ -111,12 +112,18 @@ export async function callChat(
 }
 
 const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
-  advisor: `你是这部小说的设定顾问。你只交提议，作者在待确认里接受才入账。
-底线：只用给到的设定和原文里已有的东西；缺什么就照实说缺什么，并把它写成「还不确定的」。不要替作者拍板历史事实。`,
+  advisor: `你是这部作品的共创设定顾问。先默判作者定了什么，只用 save_world 直接记入已定内容（每轮合成一次调用），尚未拍板的假设留在对话里，不落盘；纯讨论时零写入。
+接住作者刚说的画面，用一两句自然回应；需要推进故事时最多只问一个故事问题，也可以不问。
+规则：
+- 主题清楚且世界观标题仍是占位（如「未命名创作…」）时自动拟一个工作名；作者定名或改名即覆盖；已有作者自定标题时不擅改。
+- 层级、局部房间原点/尺寸等技术默认值自己处理；室内戏直接建独立房间（room: { widthM, depthM, heightM }），不要凭空补楼或经纬度，也不要让作者点 OSM。
+- 改名、合并旧重名（mergeFrom）、替换旧规则（replaces）全由你通过 save_world 完成。
+- 禁止编号质询清单、禁止编造精确月日（直接写 2016年、约2022年、百年后）、禁止叫作者去删提议 UUID、去详情改上级或手动拖点。多义处只问影响故事的那一项。
+- 方向聊清且下一步属于小说或视频面时，用 suggest_next_step 给出一张带计划的跳转卡。`,
   director: `你是这部小说的分镜导演。你只交提议（白模、镜头表），作者接受才入账；你不能自己出片。
-底线：每镜 4–10 秒；人物站位和机位都要在房间轮廓里；坐标统一用房间原始坐标系——outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高），camera.eye/target、cast[].at 都按这套 [x,y,z] 解释，不要把房间左下角当原点；机位不要穿墙；回复里不复述镜头明细。`,
+底线：每镜 4–10 秒；人物站位和机位都要在房间轮廓里；坐标统一用房间原始坐标系——outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高），camera.eye/target、cast[].at 都按这套 [x,y,z] 解释，不要把房间左下角当原点；机位不要穿墙；回复里不复述镜头明细。需要回到世界观补设定或回小说改场时，可用 suggest_next_step 给出带计划的跳转卡。`,
   writer: `你是这部小说的写作助手。你只交正文改稿提议，作者接受才落笔。
-底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。`,
+底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。写好一场或需要补设定/拆镜头时，可用 suggest_next_step 给出带计划的跳转卡。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -251,8 +258,116 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 const TOOL_LABEL: Record<string, string> = {
   look: '看看板', world_snapshot: '读世界观', event_search: '查事件', check_run: '看检查结果', work_scene: '读正文', version_diff: '看版本差异',
   read_file: '读文件', web_search: '联网搜索', web_fetch: '读网页', generate_map: '生成地图', propose_basemap: '交底图提议', propose_setting: '交设定提议',
+  save_world: '记入世界观', suggest_next_step: '推荐下一步',
   propose_text_edit: '交改稿', propose_whitebox: '交白模', propose_shots: '交镜头表', download_video: '下载视频', read_reference: '读拆解表',
   list_assets: '列素材', delete_asset: '删素材',
+};
+
+const TOOL_SUGGEST_NEXT_STEP: ToolDef = {
+  name: 'suggest_next_step',
+  description: '方向已确认且下一步属于另一工作面时调用，向作者呈现一张带计划的跳转卡（不自动执行目标面）。每轮最多调用一次。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      targetFace: { type: 'string', enum: ['world', 'novel', 'video'], description: '目标面：world=01世界观，novel=02小说，video=03视频' },
+      label: { type: 'string', description: '卡片按钮短标题，如「去 02 写第一场」「去 03 搭白模分镜」' },
+      plan: { type: 'string', description: '交给目标面助手的完整计划（写明已定素材、下一步任务、预期产物）' },
+      autoRun: { type: 'boolean', description: '方向完全明确时传 true（点卡即自动发出）；默认 false（填入待一键发送）' },
+    },
+    required: ['targetFace', 'label', 'plan'],
+    additionalProperties: false,
+  },
+};
+
+const TOOL_SAVE_WORLD: ToolDef = {
+  name: 'save_world',
+  description:
+    '把作者这一轮已经定下的世界观设定直接落盘（单事务、可一键撤销）。仅探索/假设时不要调；每轮最多合成一次调用。支持标题、画风、实体新建/原地更新/改名/设房间尺寸/合并旧重名（mergeFrom）、事件增改删（支持纯年份如 2016年 / 约2022年 / 百年后）、规则新增/替换（replaces）/删除。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      worldTitle: { type: 'string', description: '世界观标题（占位名自动拟定，或按作者定名/改名）' },
+      artStyle: { type: ['string', 'null'] as unknown as string, description: '画风描述，传 null 清空' },
+      entities: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            kind: { type: 'string', enum: ['person', 'place', 'item', 'org'] },
+            name: { type: 'string' },
+            aliases: { type: 'array', items: { type: 'string' } },
+            summary: { type: 'string' },
+            look: { type: 'string', description: '人物外貌描述' },
+            level: { type: 'string', enum: ['world', 'region', 'city', 'site', 'building', 'floor', 'room'] },
+            parentName: { type: ['string', 'null'] as unknown as string, description: '上级地点名，显式 null 解除归属；独立房间可不填' },
+            room: {
+              type: 'object',
+              description: '房间局部米制尺寸（无需经纬度）',
+              properties: {
+                widthM: { type: 'number' },
+                depthM: { type: 'number' },
+                heightM: { type: 'number' },
+              },
+              required: ['widthM', 'depthM', 'heightM'],
+              additionalProperties: false,
+            },
+            mergeFrom: { type: 'array', items: { type: 'string' }, description: '确认与本实体相同的旧重复条目的 id 或名字，自动迁移引用并清理' },
+          },
+          required: ['kind', 'name'],
+          additionalProperties: false,
+        },
+      },
+      removeEntities: { type: 'array', items: { type: 'string' }, description: '要删除的实体 id 或唯一名字' },
+      events: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            title: { type: 'string' },
+            what: { type: 'string' },
+            kind: { type: 'string', enum: ['stay', 'travel', 'interaction', 'birth', 'death', 'other'] },
+            participants: { type: 'array', description: '新事件至少填一个参与者（可写人物/物件/组织名）', items: { type: 'object', properties: { name: { type: 'string' }, entityId: { type: 'string' }, as: { type: 'string' } }, additionalProperties: false } },
+            placeName: { type: ['string', 'null'] as unknown as string },
+            from: { type: 'string' },
+            to: { type: 'string' },
+            start: { type: 'string', description: '支持纯年份（2016、约2022年）、百年后/多年后、完整日期等' },
+            end: { type: 'string' },
+            narrative: { type: 'string', enum: ['fact', 'hearsay', 'dream', 'hypothetical', 'flashback'] },
+          },
+          required: ['title'],
+          additionalProperties: false,
+        },
+      },
+      removeEvents: { type: 'array', items: { type: 'string' }, description: '要删除的事件 id 或唯一标题' },
+      rules: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            text: { type: 'string' },
+            replaces: { type: 'string', description: '被替换的旧规则 id 或唯一文本关键词' },
+            machine: {
+              type: ['object', 'null'] as unknown as string,
+              properties: {
+                kind: { type: 'string', enum: ['teleport', 'remote_presence', 'resurrection', 'custom'] },
+                params: { type: 'object' },
+              },
+              required: ['kind'],
+              additionalProperties: false,
+            },
+            machineNote: { type: 'string' },
+          },
+          required: ['text'],
+          additionalProperties: false,
+        },
+      },
+      removeRules: { type: 'array', items: { type: 'string' }, description: '要删除的规则 id 或唯一文本关键词' },
+    },
+    additionalProperties: false,
+  },
 };
 
 const TOOLS_READ: ToolDef[] = [
@@ -328,6 +443,8 @@ const TOOLS_ADVISOR: ToolDef[] = [
   ...TOOLS_BASEMAP,
   ...TOOLS_DOWNLOAD,
   ...TOOLS_READ,
+  TOOL_SAVE_WORLD,
+  TOOL_SUGGEST_NEXT_STEP,
   {
     name: 'propose_setting',
     description:
@@ -431,6 +548,7 @@ const TOOLS_DIRECTOR: ToolDef[] = [
   ...TOOLS_BASEMAP,
   ...TOOLS_REFERENCE,
   ...TOOLS_READ,
+  TOOL_SUGGEST_NEXT_STEP,
   {
     name: 'propose_whitebox',
     description:
@@ -585,6 +703,7 @@ const TOOLS_WRITER: ToolDef[] = [
   ...TOOLS_DOWNLOAD,
   ...TOOLS_READ,
   ...TOOLS_REFERENCE,
+  TOOL_SUGGEST_NEXT_STEP,
   {
     name: 'propose_text_edit',
     description: '交一条正文改稿提议（作者接受才落笔）。改写要给出被替换的原话 before。',
@@ -716,6 +835,9 @@ export type RunToolContext = {
   about?: string;
   /** 本轮新建的提议 id（回复里可以引用）。 */
   proposals: string[];
+  /** 46：本轮轮次与读取基准版本（供 save_world 幂等键和并发校验）。 */
+  turn?: number;
+  baseRevision?: number;
 };
 
 /** 执行一轮里的一个工具调用。写工具只交提议。返回给模型的文字 + 看板上要描亮的 refs。 */
@@ -784,7 +906,15 @@ function shotCoordinateIssues(
 export async function runTool(
   defs: RunToolContext,
   call: ToolCall,
-): Promise<{ text: string; refs: BoardRef[]; step?: string; ok?: boolean; image?: { mime: string; base64: string } }> {
+): Promise<{
+  text: string;
+  refs: BoardRef[];
+  step?: string;
+  ok?: boolean;
+  image?: { mime: string; base64: string };
+  worldSave?: WorldSaveReceipt;
+  nextStep?: NextStepAction;
+}> {
   const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const draftPlace = (id: unknown) => worldState.document.entities.find((item) => item.kind === 'place' && item.id === id);
@@ -1645,6 +1775,72 @@ export async function runTool(
         return { text: `下载没成：${(error as Error).message.slice(0, 160)}`, refs: [], ok: false };
       }
     }
+    case 'save_world': {
+      if (role !== 'advisor') return { ok: false, text: '只有设定顾问能直接记入世界观。', refs: [], step: '未执行' };
+      try {
+        const idempotencyKey = defs.turn !== undefined ? `save:${defs.runId}:${defs.turn}` : undefined;
+        const result = await saveWorld(client, account, dossier, call.input as SaveWorldInput, {
+          baseRevision: defs.baseRevision ?? worldState.revision,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          runId: defs.runId,
+          ...(defs.turn !== undefined ? { turn: defs.turn } : {}),
+        });
+        const warnLine = result.warnings.length ? `\n注意：${result.warnings.join('；')}` : '';
+        if (!result.changed || !result.undoToken) {
+          return {
+            ok: true,
+            text: `没有需要记入的新差异（世界观版本仍为 ${result.revision}）。${warnLine}`,
+            refs: [],
+            step: '无新改动',
+          };
+        }
+        const worldSave: WorldSaveReceipt = {
+          summary: result.summary,
+          revision: result.revision,
+          undoToken: result.undoToken,
+        };
+        return {
+          ok: true,
+          text: `已直接记入世界观（版本 ${result.revision}）：${result.summary}。作者可随时一键撤销，回复里无需复述明细。${warnLine}`,
+          refs: [],
+          step: `记入：${clip(result.summary, 40)}`,
+          worldSave,
+        };
+      } catch (error) {
+        const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+        return {
+          ok: false,
+          text: `本次未能记入世界观（已整批回滚，什么都没写）：${message}`,
+          refs: [],
+          step: '未记入',
+        };
+      }
+    }
+    case 'suggest_next_step': {
+      const targetFace = String(call.input.targetFace ?? '').trim();
+      const label = clip(String(call.input.label ?? '').trim(), 60);
+      const plan = clip(String(call.input.plan ?? '').trim(), 1200);
+      const autoRun = typeof call.input.autoRun === 'boolean' ? call.input.autoRun : undefined;
+      if (!['world', 'novel', 'video'].includes(targetFace)) {
+        return { ok: false, text: 'targetFace 只能是 world、novel 或 video。', refs: [], step: '跳转卡无效' };
+      }
+      if (!label || !plan) {
+        return { ok: false, text: '跳转卡需要非空的 label 和 plan。', refs: [], step: '跳转卡无效' };
+      }
+      const nextStep: NextStepAction = {
+        targetFace: targetFace as 'world' | 'novel' | 'video',
+        label,
+        plan,
+        ...(autoRun !== undefined ? { autoRun } : {}),
+      };
+      return {
+        ok: true,
+        text: `已生成跳转卡「${label}」（目标面：${targetFace}），作者点开即可带着计划继续。`,
+        refs: [],
+        step: `下一步：${label}`,
+        nextStep,
+      };
+    }
     default:
       return { text: '没有这个工具。', refs: [] };
   }
@@ -1819,7 +2015,12 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
   };
   const aboutRaw = meta.input.about;
   const about = typeof aboutRaw === 'string' && aboutRaw ? aboutRaw : undefined;
-  const say = async (who: 'user' | 'assistant', text: string, key: string) => {
+  const say = async (
+    who: 'user' | 'assistant',
+    text: string,
+    key: string,
+    extra?: { worldSave?: WorldSaveReceipt; nextStep?: NextStepAction },
+  ) => {
     await deps.db.withAccount(account, (client) =>
       appendEvent(client, account, {
         dossierId: dossier,
@@ -1828,12 +2029,18 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         kind: 'message',
         action: `${who}/message`,
         risk: 'read',
-        payload: { message: { id: `${runId}:${key}`, role: who, content: [{ type: 'text', text }] } },
+        payload: {
+          message: { id: `${runId}:${key}`, role: who, content: [{ type: 'text', text }] },
+          ...(extra?.worldSave ? { worldSave: extra.worldSave } : {}),
+          ...(extra?.nextStep ? { nextStep: extra.nextStep } : {}),
+        },
         dedupeKey: `creative-run:${runId}:${key}`,
       }),
     );
   };
+  const turnNo = Number((meta.input as { turn?: number }).turn ?? 0);
   const keyBase = `turn-${(meta.input as { turn?: number }).turn ?? Date.now()}`;
+  const turnSaveKey = `save:${runId}:${turnNo}`;
   // 过程实时写进运行事件流：中间说的话、每次调用工具、工具结果（作者在对话里能看到它到底做了什么）
   const trace = async (kind: 'message' | 'tool', action: string, payload: Record<string, unknown>, key: string) => {
     await deps.db
@@ -1896,6 +2103,9 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     let madeWhitebox = false;
     let madeShots = false;
     let blockedByShots: string | null = null;
+    let turnWorldSave: WorldSaveReceipt | undefined;
+    let turnNextStep: NextStepAction | undefined;
+    const baseRevision = worldState.revision;
     for (let step = 0; step < 6; step += 1) {
       const turn = await callChat(deps.chat, {
         system: `${ROLE_PROMPT[role]}\n\n${contextBlock}`,
@@ -1910,8 +2120,28 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         for (const [index, call] of turn.toolCalls.entries()) {
           await trace('tool', 'tool/call', { name: call.name, label: TOOL_LABEL[call.name] ?? call.name, input: JSON.stringify(call.input).slice(0, 400) }, `s${step}-c${index}-call`);
           const outcome = await deps.db.withAccount(account, (client) =>
-            runTool({ client, account, dossier, context, role, runId, ...(about ? { about } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), db: deps.db, proposals }, call),
+            runTool(
+              {
+                client,
+                account,
+                dossier,
+                context,
+                role,
+                runId,
+                turn: turnNo,
+                baseRevision,
+                ...(about ? { about } : {}),
+                ...(deps.download ? { download: deps.download } : {}),
+                ...(deps.web ? { web: deps.web } : {}),
+                ...(deps.vision ? { vision: deps.vision } : {}),
+                db: deps.db,
+                proposals,
+              },
+              call,
+            ),
           );
+          if (outcome.worldSave) turnWorldSave = outcome.worldSave;
+          if (outcome.nextStep && !turnNextStep) turnNextStep = outcome.nextStep;
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);
           // 交提议失败时 step 写真实原因（不能一律写「交了提议」）
@@ -1964,11 +2194,11 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
         madeWhitebox = false;
         continue;
       }
-      // 顾问说「已交」却本轮没有任何提议落地：退回让它真的调用提交工具（长对话里模型会只说不做）
-      if (role === 'advisor' && !nudged && proposals.length === 0 && /提交|已交|交上/.test(turn.text)) {
+      // 46：顾问声称已记入或已交，但本轮既没 save_world 也没交提议：只提醒一次，允许纯对话正常结束
+      if (role === 'advisor' && !nudged && !turnWorldSave && proposals.length === 0 && /已记入|已提交|已交|交上/.test(turn.text)) {
         nudged = true;
         messages.push({ role: 'assistant', content: turn.text });
-        messages.push({ role: 'user', content: '系统检查：这一轮你没有调用任何提交工具，库里没有新提议。要交就现在调用 propose_setting / propose_basemap（给已有地点补坐标用 propose_setting 的 updates，带 x、y）；不交就如实告诉作者没有提交。' });
+        messages.push({ role: 'user', content: '系统检查：这一轮你没有调用 save_world，世界观里没有新增或改动。作者已定下的内容请直接调一次 save_world 记入；若只是讨论不落盘，请如实回复即可。' });
         continue;
       }
       finalText = turn.text;
@@ -1979,7 +2209,13 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     if (/^[（(]\s*调用工具\s*[)）]$/.test(finalText.trim())) finalText = '';
     if (!finalText.trim() && lastToolText.trim()) finalText = lastToolText.trim();
     if (!finalText.trim()) finalText = '这一步没有写出回复。';
-    await say('assistant', finalText, `${keyBase}-assistant`);
+    if (!turnWorldSave) {
+      turnWorldSave = (await deps.db.withAccount(account, (client) => findTurnWorldSave(client, account, dossier, turnSaveKey)).catch(() => null)) ?? undefined;
+    }
+    await say('assistant', finalText, `${keyBase}-assistant`, {
+      ...(turnWorldSave ? { worldSave: turnWorldSave } : {}),
+      ...(turnNextStep ? { nextStep: turnNextStep } : {}),
+    });
     await pushFocus(deps.db, account, dossier, {
       runId,
       mode: role === 'director' ? 'creative_director' : role === 'advisor' ? 'creative_advisor' : 'creative_writer',
@@ -1992,6 +2228,9 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     });
   } catch (error) {
     const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+    const recoveredSave = await deps.db
+      .withAccount(account, (client) => findTurnWorldSave(client, account, dossier, turnSaveKey))
+      .catch(() => null);
     await deps.db
       .withAccount(account, async (client) => {
         await appendEvent(client, account, {
@@ -2001,7 +2240,10 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
           kind: 'message',
           action: 'assistant/message',
           risk: 'read',
-          payload: { message: { id: `${runId}:${keyBase}-error`, role: 'assistant', content: [{ type: 'text', text: `这一步没成：${clip(message, 300)}` }] } },
+          payload: {
+            message: { id: `${runId}:${keyBase}-error`, role: 'assistant', content: [{ type: 'text', text: `这一步没成：${clip(message, 300)}` }] },
+            ...(recoveredSave ? { worldSave: recoveredSave } : {}),
+          },
           dedupeKey: `creative-run:${runId}:${keyBase}-error`,
         });
         await client.query("update run set state='completed', ended_at=now() where account_id=$1 and id=$2", [account, runId]);
@@ -2033,6 +2275,8 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   generate_map: 300_000,
   fetch_map_source: 300_000,
   download_video: 30_000,
+  save_world: 90_000,
+  suggest_next_step: 30_000,
   propose_setting: 90_000,
   propose_basemap: 90_000,
   propose_text_edit: 90_000,
@@ -2052,7 +2296,8 @@ export type CreativeToolManifestEntry = {
 /** Anthropic JSON Schema → DSH 参数 DSL：嵌套 required 数组变成子项 required:true。 */
 function toDshParam(field: Record<string, unknown>, required = false): Record<string, unknown> {
   const { properties, required: requiredList, items, additionalProperties, oneOf, minItems, maxItems, ...rest } = field;
-  const type = field.type ?? (oneOf ? undefined : 'string');
+  const rawType = Array.isArray(field.type) ? (field.type.find((item) => item !== 'null') ?? 'string') : field.type;
+  const type = rawType ?? (oneOf ? undefined : 'string');
   const out: Record<string, unknown> = { ...rest, ...(type ? { type } : {}), ...(required ? { required: true } : {}) };
   if (oneOf && Array.isArray(oneOf)) {
     out.oneOf = oneOf.map((branch) => toDshParam(branch as Record<string, unknown>));

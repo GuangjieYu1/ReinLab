@@ -104,6 +104,10 @@ const ABSOLUTE = /^(\d{1,6})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})
 /** 自定义纪元日：`第 3 日 08:00` / `D3 08:00` / `D3 8:05`。 */
 const CUSTOM_DAY = /^(?:第\s*(\d{1,6})\s*日|D\s*(\d{1,6}))(?:\s*(\d{1,2}):(\d{1,2}))?$/;
 const UNKNOWN = /^(未定|未知|待定|unknown|\?|—|-)$/i;
+/** 46：只写自然年（`2016年` / `2016` / `约2022年`）。在年号解析前分流。 */
+const NATURAL_YEAR = /^(约\s*)?([0-9]{4})年?$/;
+/** 46：没有参照的「百年后」「多年后」：保留原文，不猜基准事件或偏移量。 */
+const UNANCHORED_RELATIVE = /^(百年后|多年后)$/;
 /** 十二时辰：`1684-05-03 午时`、`1684-05-03 辰时初`、`1684-05-03 午正`。 */
 const SHICHEN = /^(\d{1,6})[-/](\d{1,2})[-/](\d{1,2})\s*(子|丑|寅|卯|辰|巳|午|未|申|酉|戌|亥)\s*时?\s*(初|正)?$/;
 const SHICHEN_START: Record<string, number> = {
@@ -381,6 +385,45 @@ export function parseStoryTime(input: string, context: StoryTimeContext): ParseR
   if (UNKNOWN.test(text)) return { ok: true, value: unknown };
   if (!text)
     return { ok: false, failure: { code: 'TIME_UNPARSED', message: '这个时间还没写：可以写公历（1684-04-21 08:00）、自定义纪元（第 3 日 08:00），或相对参照（出城后三天）。', candidates: [] } };
+
+  // 46：自然年先于年号分流。整串只写四位年份时按公历整年给范围，不硬填到某一天。
+  const naturalYear = NATURAL_YEAR.exec(text);
+  if (naturalYear) {
+    const year = Number(naturalYear[2]);
+    if (year >= 1 && year <= 9999) {
+      const start = gregorianToT(year, 1, 1, 0, 0);
+      const end = gregorianToT(year, 12, 31, 23, 59);
+      const gregorianId = context.calendars.find((item) => item.kind === 'gregorian')?.id ?? 'gregorian';
+      return {
+        ok: true,
+        value: {
+          t: start,
+          range: [start, end],
+          label: `${naturalYear[1] ? '约' : ''}${year}年`,
+          original: text,
+          calendar: gregorianId,
+          relative: null,
+          certainty: 'range',
+        },
+      };
+    }
+  }
+
+  // 46：独立相对语没有参照，不猜基准事件或偏移量；原样保存、原样回读。
+  if (UNANCHORED_RELATIVE.test(text)) {
+    return {
+      ok: true,
+      value: {
+        t: null,
+        range: null,
+        label: text,
+        original: text,
+        calendar: calendarId,
+        relative: null,
+        certainty: 'unknown',
+      },
+    };
+  }
 
   const absolute = (
     raw: string,

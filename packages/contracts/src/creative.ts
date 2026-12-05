@@ -352,6 +352,27 @@ export type CheckRun = {
   clean: ConflictKind[];
 };
 
+/** 46：save_world 成功后的回执，挂在同一轮 assistant/message 上，页面据此显示「已记入 · 撤销」。 */
+export type WorldSaveReceipt = {
+  summary: string;
+  revision: number;
+  undoToken: string;
+};
+
+/** 46：顾问给出的下一步动作；不直接启动目标面，点击后才带计划过去。 */
+export type NextStepAction = {
+  targetFace: 'world' | 'novel' | 'video';
+  label: string;
+  plan: string;
+  autoRun?: boolean;
+};
+
+/** 46：撤销一个世界保存批次的结果。 */
+export type UndoWorldResult = {
+  revision: number;
+  check: CheckRun;
+};
+
 // ── 待确认 ────────────────────────────────────────
 export type Proposal = {
   id: string;

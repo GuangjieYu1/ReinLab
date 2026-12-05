@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing } from '../../../../../packages/contracts/src/creative';
+import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing, NextStepAction, WorldSaveReceipt } from '../../../../../packages/contracts/src/creative';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import AgentDock, { type DockEvent, type AssetPick, type AssetAt, type DockHandoff } from '../../AgentDock';
-import type { CreativeAdapter } from './adapter';
+import { CreativeError, type CreativeAdapter } from './adapter';
 
 export const money = (c: { value: number | null; known: boolean }) => c.known && c.value != null ? `¥${c.value.toFixed(3)}` : '用量未知';
 export const pending = (p: Proposal) => p.status === 'pending' || p.status === 'deferred';
@@ -122,11 +122,47 @@ export function contextPart(text: string): { field: 'items' | 'board' | 'viewing
 }
 
 /** 44：LiveWorld 传给小说、视频面的 @ 候选与一次性交接，原样转给 CreativeAssistant。 */
-export type DockBridge = { assetAt: AssetAt; handoff: DockHandoff | null; onHandoffConsumed: (id: string) => void };
+export type DockBridge = { assetAt: AssetAt; handoff: DockHandoff | null; onHandoffConsumed: (id: string) => void; onNextStep?: (step: NextStepAction, handoffId: string) => void | Promise<void> };
+
+/** 46：顾问直接记入世界观后的回执：一行摘要 + 撤销。状态留在卡片里，按消息 key 只挂一张。 */
+function SaveBar({ save, adapter, onUndone }: { save: WorldSaveReceipt; adapter: CreativeAdapter; onUndone: () => void }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'stale' | 'error'>('idle'), [err, setErr] = useState('');
+  const undo = async () => {
+    if (state === 'busy' || state === 'done' || state === 'stale') return;
+    setState('busy'); setErr('');
+    try { await adapter.undoWorld(save.undoToken); setState('done'); onUndone(); }
+    catch (e) {
+      if ((e as CreativeError).code === 'REVISION_STALE') { setState('stale'); onUndone(); return; }
+      setState('error'); setErr((e as Error).message);
+    }
+  };
+  return <div className="cw-save-bar" data-state={state}>
+    <span className="cw-save-k">已记入</span>
+    <span className="cw-save-sum" title={save.summary}>{save.summary}</span>
+    {state === 'done' ? <em>已撤销</em> : state === 'stale' ? <em>已有后续修改</em>
+      : <button type="button" className="cw-save-undo" disabled={state === 'busy'} onClick={() => void undo()}>{state === 'busy' ? '撤销中…' : state === 'error' ? '重试撤销' : '撤销'}</button>}
+    {state === 'error' && <small className="cw-save-err" role="alert">没撤销成：{err}</small>}
+  </div>;
+}
+
+/** 46：顾问建议的下一步：点了才把计划带到目标面，回放只渲染不触发。 */
+function NextCard({ step, onGo }: { step: NextStepAction; onGo?: () => void | Promise<void> }) {
+  const [going, setGoing] = useState(false);
+  const go = async () => { if (going || !onGo) return; setGoing(true); try { await onGo(); } finally { setGoing(false); } };
+  return <div className="cw-next-card">
+    <button type="button" className="cw-next-go" disabled={going || !onGo} onClick={() => void go()}>{step.label} →</button>
+    {step.plan && <p className="cw-next-plan">{step.plan}</p>}
+  </div>;
+}
+
+/** 46：顾问工具的作者可读名；服务端给了 label 就用服务端的。 */
+const TOOL_ZH: Record<string, string> = { save_world: '记入世界观', suggest_next_step: '建议下一步' };
 
 type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director';
 const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演' };
-export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, onNextStep, canAutoRun = true, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+  /** 46：顾问回复里的「下一步」被点了：宿主把计划交接到目标面。handoffId 稳定（按消息 key）。 */ onNextStep?: (step: NextStepAction, handoffId: string) => void | Promise<void>;
+  /** 46：目标上下文齐备时才允许 autoRun 交接直接发送。默认 true。 */ canAutoRun?: boolean;
   /** 44：本地素材 + 公共库的 @ 候选（LiveWorld 统一准备）。 */ assetAt?: AssetAt;
   /** 44：从公共资产库「带去使用」的一次性交接。 */ handoff?: DockHandoff | null; onHandoffConsumed?: (id: string) => void;
   /** 41：作者此刻正在看的对象，随每一句一起送给助手。 */ viewing?: CreativeViewing | null; adapter: CreativeAdapter; workId?: string; sceneId?: string; onUpdate: () => void;
@@ -137,6 +173,8 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   /** 41 第二批：/ 命令清单。 */ commandOptions?: KernelCommand[];
   /** 41：workflow 类命令由宿主直接调对应接口，返回一行结果。 */ onWorkflow?: (id: string, args: Record<string, string>) => Promise<string> }) {
   const [mode, setMode] = useState<AssistantMode>(initialMode);
+  // 46：交接到达时回到本面的默认角色（小说面 = 写作助手），免得计划发给了作者刚切过去的顾问
+  useEffect(() => { if (handoff) setMode(initialMode); }, [handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // 「助手会看到」：换了对象就重新默认带上；作者可以对这一句关掉
   const viewKey = viewing ? `${viewing.face}:${viewing.ref?.kind ?? ''}:${viewing.ref?.id ?? ''}` : '';
   const [muted, setMuted] = useState(false);
@@ -156,6 +194,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   const pickModel = (id: string) => { setPrefs(p => ({ ...p, [role]: id })); void adapter.setModelPref?.(role, id).catch(e => setError(`型号没存上：${(e as Error).message}`)); };
   const epoch = useRef(0), running = useRef(false), update = useRef(onUpdate); update.current = onUpdate;
   const board = useRef(onBoard); board.current = onBoard;
+  const next = useRef(onNextStep); next.current = onNextStep;
   // 这个会话交过的提议：挂在对话末尾，作者一点就画到看板上
   const chips = async (id: string) => {
     if (!board.current) return;
@@ -194,6 +233,14 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
           if (ev.action === 'user/message' && text.startsWith('Current runtime context.')) continue;
           if (text && ev.action === 'user/message') { ctxId = null; setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'user', text, at: '' }]); }
           if (text && ev.action === 'assistant/message') setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'agent', text, at: '' }]);
+          // 46：结构化字段挂在回复下方；实时与回放走同一条路径，按消息 key 去重。回放只渲染，不自动跳转
+          if (ev.action === 'assistant/message') {
+            const save = (p.worldSave ?? msg.worldSave) as WorldSaveReceipt | undefined, step = (p.nextStep ?? msg.nextStep) as NextStepAction | undefined;
+            if (save?.undoToken) setEvents(xs => xs.some(x => x.id === `save:${key}`) ? xs : [...xs, { id: `save:${key}`, kind: 'card' as const,
+              body: <SaveBar save={save} adapter={adapter} onUndone={() => update.current()} /> }]);
+            if (step?.label) setEvents(xs => xs.some(x => x.id === `next:${key}`) ? xs : [...xs, { id: `next:${key}`, kind: 'card' as const,
+              body: <NextCard step={step} onGo={() => next.current?.(step, `next:${key}`)} /> }]);
+          }
           // §14.8：下载要登录时，回复下挂「打开素材浏览器」；网址取作者最近贴的链接
           if (ev.action === 'user/message') { const m = /https?:\/\/[^\s，。]+/.exec(text); if (m) lastUrl.current = m[0]; }
           if (ev.action === 'assistant/message' && /素材浏览器/.test(text) && lastUrl.current) { const url = lastUrl.current; setEvents(xs => xs.some(x => x.id === `browser:${key}`) ? xs : [...xs, { id: `browser:${key}`, kind: 'card' as const,
@@ -202,7 +249,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
           if (ev.action === 'assistant/progress' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
           if (ev.action === 'assistant/reasoning' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'think', text: String(p.text), at: '' }]);
           if (ev.action === 'system/message' && p.text) setEvents(xs => xs.some(x => x.id === key) ? xs : [...xs, { id: key, kind: 'note', text: String(p.text), at: '' }]);
-          if (ev.action === 'tool/call') { const cid = String(p.callId ?? key); setEvents(xs => xs.some(x => x.id === `tool:${cid}`) ? xs : [...xs, { id: `tool:${cid}`, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
+          if (ev.action === 'tool/call') { const cid = String(p.callId ?? key); setEvents(xs => xs.some(x => x.id === `tool:${cid}`) ? xs : [...xs, { id: `tool:${cid}`, kind: 'tool', action: String(p.name ?? ''), label: String(p.label ?? TOOL_ZH[String(p.name ?? '')] ?? p.name ?? '创作工具'), detail: p.input ? String(p.input) : undefined, state: 'running' }]); }
           if (ev.action === 'tool/result') { const cid = String(p.callId ?? ''); setEvents(xs => { const i = cid ? xs.findIndex(x => x.id === `tool:${cid}`) : xs.map(x => x.kind === 'tool' && x.action === p.name && x.state === 'running').lastIndexOf(true); if (i < 0) return xs; const t = xs[i] as Extract<typeof xs[number], { kind: 'tool' }>; const next = [...xs]; next[i] = { ...t, state: p.ok === false ? 'failed' : 'done', detail: String(p.text ?? ''), ms: typeof p.ms === 'number' ? p.ms : t.ms }; return next; }); }
           if (ev.action === 'usage' && typeof p.inputTokens === 'number') setUsage({ input: Number(p.inputTokens), output: Number(p.outputTokens ?? 0), cacheRead: Number(p.cacheReadTokens ?? 0), cost: typeof p.costCny === 'number' ? p.costCny : null });
         }
@@ -236,19 +283,22 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
       text: r.state === 'ready' ? `拆好了：${r.name} · ${r.total} 镜${r.summary ? ` · ${r.summary}` : ''}` : `拆解没成：${r.failure ?? '原因未知'}（已拆 ${r.done}/${r.total}）`, at: '' }));
     if (add.length) setEvents(xs => { const have = new Set(xs.map(x => x.id)), fresh = add.filter(a => !have.has(a.id)); return fresh.length ? [...xs, ...fresh] : xs; });
   }, [refLog]);
-  const send = async (text: string, attach?: AssetPick[]) => {
-    if (running.current) { setError('助手仍在工作，请等本轮完成。'); return; }
+  /** 返回是否真的发出去了（46：AgentDock 的 autoRun 交接只在 true 时消费）。idemKey 透传给后端，重试复用同一键。 */
+  const send = async (text: string, attach?: AssetPick[], idemKey?: string): Promise<boolean> => {
+    if (running.current) { setError('助手仍在工作，请等本轮完成。'); return false; }
     running.current = true; setBusy(true); setError('');
     const attachBody = attach?.map(a => ({ assetId: a.assetId, versionId: a.versionId }));
+    let run: { id: string };
     try {
       const id = runId.current;
-      if (id) await adapter.sayAssistant(id, text, undefined, sending, attachBody);
-      const run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model, sending, attachBody);
+      if (id) await adapter.sayAssistant(id, text, undefined, sending, attachBody, idemKey);
+      run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model, sending, attachBody, idemKey);
       runId.current = run.id;
-      // 续一句时事件流接着读，已显示的按 key 去重
-      const token = ++epoch.current; await follow(run.id, token);
     }
-    catch (e) { running.current = false; setBusy(false); setError((e as Error).message); }
+    catch (e) { running.current = false; setBusy(false); setError((e as Error).message); return false; }
+    // 已发出：不等这一轮跑完就回报成功；事件流接着读，已显示的按 key 去重
+    const token = ++epoch.current; void follow(run.id, token);
+    return true;
   };
   // / 命令：workflow 前端直接调接口，结果记成一行工具事件；tool 只有模型能调，交给助手按参数去调
   const runCommand = async (cmd: KernelCommand, args: Record<string, string>) => {
@@ -267,8 +317,12 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy} suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }] : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]} onSend={(text, attach) => void send(text, attach)} assetOptions={assetOptions} assetAt={assetAt} handoff={handoff} onHandoffConsumed={onHandoffConsumed} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: mode === 'creative_advisor' ? ['一起聊', '记入世界观', '下一步'] : ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy}
+      suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }]
+        : mode === 'creative_advisor' ? [{ id: 'open', label: '先聊个故事开头', fill: '我想先聊聊这个故事怎么开头：' }, { id: 'sort', label: '帮我理一下人物和地点', fill: '帮我理一下现在有哪些人物和地点，哪些还没定下来。' }]
+        : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]}
+      onSend={(text, attach, idemKey) => send(text, attach, idemKey)} assetOptions={assetOptions} assetAt={assetAt} handoff={handoff} onHandoffConsumed={onHandoffConsumed} canAutoRun={canAutoRun} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
       {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
-      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : 'AI 只提议，接受后才入账或落笔'}</span></>} />
+      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : mode === 'creative_advisor' ? '已定内容会直接记入世界观，随时可一键撤销' : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;
 }

@@ -514,7 +514,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
         </div> : <p className="cw-pane cw-muted">点一个镜头看详情。</p>)}
         <div className="cw-dock" hidden={tab !== 'director'}><CreativeAssistant adapter={adapter} viewing={{ face: 'video', ...(shot ? { ref: { kind: 'shot' as const, id: shot.id, label: `镜 ${shot.n}` } } : placeId ? { ref: { kind: 'place' as const, id: placeId, label: snap.entities.find(e => e.id === placeId)?.name ?? '地点' } } : {}) }} focusLog={shotLog} refLog={refLog} workId={workId || undefined} sceneId={sceneId || undefined} placeId={placeId || undefined} initialMode="creative_director" modes={['creative_director']}
           onUpdate={() => { void loadShots(); void loadWb(); void loadProps(); }} onBoard={id => setGhostId(id)}
-          assetAt={dock?.assetAt} handoff={tab === 'director' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed} /></div>
+          assetAt={dock?.assetAt} handoff={tab === 'director' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed}
+          onNextStep={dock?.onNextStep} canAutoRun={!!placeId || (!!workId && !!sceneId)} /></div>
         {tab === 'refs' && <RefsPane adapter={adapter} />}
         {tab === 'props' && <div className="cw-pane">{props2.map(p => <button key={p.id} className="lv-prop" data-on={p.id === ghostId || undefined} onClick={() => setGhostId(p.id)}><b>{p.title}</b><small>{p.kind === 'whitebox' ? '白模' : '镜头表'} · {p.ops.length} 项 · {(() => { const id = (p.ops as { placeId?: string; shot?: { placeId?: string } }[]).map(o => o.placeId ?? o.shot?.placeId).find(Boolean); return snap.entities.find(e => e.id === id)?.name ?? '地点未定'; })()}</small></button>)}{!props2.length && <p className="cw-muted">没有待确认的白模或镜头提议。</p>}</div>}
       </div></aside>
