@@ -24,10 +24,9 @@ const MANUAL: { type: 'character' | 'scene' | 'motion' | 'camera'; content: Vaul
   { type: 'camera', content: { type: 'camera', keys: [{ frame: 0, position: [0, 1.5, 4], target: [0, 1, 0] }, { frame: 71, position: [2.5, 1.8, 3], target: [0, 1, 0] }] } },
 ];
 
-export default function VaultGrid({ vault, selected, version, unreadIds, onOpen, onCreated, onClearUnread, onSynth, synthOn }: {
+export default function VaultGrid({ vault, selected, version, unreadIds, onOpen, onCreated, onClearUnread }: {
   vault: VaultAdapter; selected: string | null; version: number; unreadIds: Set<string>;
   onOpen: (id: string) => void; onCreated: (id: string) => void; onClearUnread: () => void;
-  /** 47：右栏打开「直接文生动作」。 */ onSynth?: () => void; synthOn?: boolean;
 }) {
   const [type, setType] = useState<VaultType | ''>(''), [status, setStatus] = useState<'active' | 'deleted'>('active');
   const [list, setList] = useState<VaultSummary[] | null>(null), [err, setErr] = useState('');
@@ -97,7 +96,7 @@ export default function VaultGrid({ vault, selected, version, unreadIds, onOpen,
         <button className="rh-btn" disabled={!!busy || !query.trim()} onClick={() => void searchLocal()}>搜本库</button>
         {hits && <button className="rh-btn" disabled={!!busy} onClick={() => void searchWeb()}>{busy === 'web' ? '联网中…' : '联网搜 Poly Haven'}</button>}
       </div>
-      <div className="cw-bar-acts">{onSynth && <button className="rh-btn" aria-pressed={!!synthOn} onClick={onSynth} title="分段写提示词，本机 Kimodo 合成 3D 动作">文生动作</button>}<button className="rh-btn is-solid" onClick={() => setCreating(v => !v)}>＋ 新建</button></div>
+      <div className="cw-bar-acts"><button className="rh-btn is-solid" onClick={() => setCreating(v => !v)}>＋ 新建</button></div>
     </header>
     <div className="vt-grid-wrap">
       <div className="vt-filters">
