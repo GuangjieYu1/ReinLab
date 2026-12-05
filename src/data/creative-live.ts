@@ -1,6 +1,6 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
 import type { CreativeOp, CreativeViewing, TakeRefs, UndoWorldResult } from '../../packages/contracts/src/creative';
-import type { Catalog, Cost, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
+import type { Catalog, Cost, KimodoStatus, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
 
@@ -68,6 +68,9 @@ function createVaultAdapter(): VaultAdapter {
       return { sources: r.sources.map(sourceUrls) };
     },
     vaultFetchSource: async req => sourceUrls(await write<VaultSource>('POST', '/v1/creative/vault/sources/fetch', req)),
+    kimodoStatus: () => call<KimodoStatus>('GET', '/v1/creative/vault/kimodo/status'),
+    synthesizeKimodoMotion: async body => assetUrls(await write<VaultAsset>('POST', '/v1/creative/vault/motion/synthesize', body)),
+    resynthesizeKimodoMotion: async (id, body) => assetUrls(await write<VaultAsset>('POST', `/v1/creative/vault/assets/${enc(id)}/resynthesize`, body)),
   };
 }
 

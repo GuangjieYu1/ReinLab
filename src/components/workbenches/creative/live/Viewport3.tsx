@@ -33,7 +33,13 @@ const smooth = (t: number) => { const x = Math.max(0, Math.min(1, t)); return x 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
 const ACCENT = 0xff7a1a;
 /** 动作的轻量指纹：kalidokit 的 poses 可能上千帧，不进 JSON 比对。 */
-const motionKey = (m?: ResolvedMotion | null) => !m ? '' : m.kind === 'sequence' ? `seq:${m.seq.rig}:${m.seq.steps.map(s => `${s.slug}/${s.durationSec}/${s.blendSec}/${s.speed}`).join(',')}` : `pose:${m.poses.length}:${m.poses[0]?.frame ?? 0}:${m.poses[m.poses.length - 1]?.frame ?? 0}`;
+// 47 Kimodo 把新版文件 URL 写进指纹：04 重算后 03 立刻换成新动画。
+const motionKey = (m?: ResolvedMotion | null) => !m ? ''
+  : m.kind === 'sequence' ? `seq:${m.seq.rig}:${m.seq.steps.map(s => `${s.slug}/${s.durationSec}/${s.blendSec}/${s.speed}`).join(',')}`
+  : m.kind === 'kimodo' ? `kimodo:${m.skeleton}:${m.frames}/${m.fps}:${m.url}`
+  : `pose:${m.poses.length}:${m.poses[0]?.frame ?? 0}:${m.poses[m.poses.length - 1]?.frame ?? 0}`;
+/** 47：绑定 Kimodo 动作的人物自己走（真实根位移），不叠加 at → to 线性平移，避免滑步。 */
+const ownsRootMotion = (d: Doll) => d.motion?.kind === 'kimodo';
 
 /** 绕 Y 轴水平旋转向量（右手系，rad > 0 将 +Z 转往 +X）。 */
 const rotateY = (v: V3, rad: number): V3 => {
@@ -96,6 +102,8 @@ const roughOf = (p: WhiteboxPrim) => p.material === 'water' ? .15 : p.material =
 
 /** 人偶在进度 t（0–1）时的姿态：有走位终点就在前 70% 走过去，然后停下转向 facing。动作 clip 的水平根位移已在 stage-assets 里归零，不会走两遍。 */
 export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: number; walking: boolean; sitting: boolean } {
+  // 47：Kimodo 动作自带真实根位移与转身，起点钉在 at、朝向用 facing；to 只当走位参考点
+  if (ownsRootMotion(d)) return { at: d.at, yaw: d.facing, phase: 0, walking: false, sitting: false };
   // 45：没有终点时按 pose 预览：walk = 原地走（约三步），sit = 坐下
   if (!d.to) { const walk = d.pose === 'walk'; return { at: d.at, yaw: d.facing, phase: walk ? clamp01(t) * Math.PI * 6 : 0, walking: walk, sitting: d.pose === 'sit' }; }
   const p = smooth(Math.min(1, t / .7)), at = lerp3(d.at, d.to, p), dx = d.to[0] - d.at[0], dz = d.to[2] - d.at[2], dist = Math.hypot(dx, dz);
@@ -213,6 +221,8 @@ export type Stage = {
   cutaway: (eye: V3 | null) => void; ready: Promise<void>; dispose: () => void;
   /** 45：编辑辅助物（网格、房间轮廓、橙色描边、提议虚影）；机位监视器那一遍临时隐藏。 */
   editOnly: THREE.Object3D[];
+  /** 47：绑定 Kimodo 动作的人物各自的 GLB 就绪情况；录制前据此报人报因，不录占位人偶。 */
+  kimodoReady: Promise<{ name: string; why: string }[]>;
 };
 
 /** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。 */
@@ -296,6 +306,7 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   }
   // 人偶：先分节占位，真骨骼就绪后在当前 t 整体换入
   const dolls: Stage['dolls'] = [];
+  const kimodoPending: Promise<{ name: string; why: string } | null>[] = [];
   for (const d of sc.dolls) {
     const holder = new THREE.Group(); scene.add(holder);
     const block = blockDoll(d, track);
@@ -304,11 +315,13 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     holder.add(block.root);
     const entry: Stage['dolls'][number] = { d, root: holder, sample: block.sample };
     dolls.push(entry);
-    if (sc.catalog && !d.ghost) {
+    // 47：Kimodo 动作自带骨架 GLB，不需要 Mesh2Motion 目录也能换入真骨骼
+    const kimodo = d.motion?.kind === 'kimodo';
+    if ((sc.catalog || kimodo) && !d.ghost) {
       const dur = sc.durationSec ?? 3;
-      pending.push(buildRigDoll({ catalog: sc.catalog, motion: d.motion ?? null, heightM: d.heightM || 1.7, color: d.color ?? null, durationSec: dur })
+      const job = buildRigDoll({ catalog: sc.catalog ?? { rigs: [] }, motion: d.motion ?? null, heightM: d.heightM || 1.7, color: d.color ?? null, durationSec: dur, mode: 'stage' })
         .then((rig: RigDoll) => {
-          if (!alive) { rig.dispose(); return; }  // 迟到的实例直接丢弃并释放引用
+          if (!alive) { rig.dispose(); return null; }  // 迟到的实例直接丢弃并释放引用
           track.also(() => rig.dispose());
           holder.remove(block.root);
           holder.add(rig.root);
@@ -317,7 +330,10 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
             rig.root.position.set(at[0], 0, at[2]); rig.root.rotation.y = -(yaw * Math.PI) / 180;
             rig.sample({ t, walk: walking ? 1 : 0, sitting });
           };
-        }, () => { /* 目录或动作不可用：保留同色分节人偶、走位和朝向 */ }));
+          return null;
+        }, (e: unknown) => ({ name: d.name || d.id, why: (e as Error).message || '动作没载入' }));
+      pending.push(job.then(() => { /* 目录或动作不可用：保留同色分节人偶、走位和朝向 */ }));
+      if (kimodo) kimodoPending.push(job);
     }
   }
   /** 取样：live 是这一帧最新的变换（拖动中逐帧更新，不重装场景）。 */
@@ -348,7 +364,8 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     }
   };
   const ready = Promise.allSettled(pending).then(() => { if (alive) o.onReady?.(); });
-  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, editOnly, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
+  const kimodoReady = Promise.all(kimodoPending).then(xs => xs.filter((x): x is { name: string; why: string } => !!x));
+  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, kimodoReady, editOnly, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
 }
 /**
  * 录预演：独立的离屏 1280×720 WebGLRenderer，按 N = max(1, round(durationSec × 24)) 逐帧推进 t = i / max(1, N−1)。
@@ -372,6 +389,13 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
   try {
     // 等必要资源就绪（真骨骼人偶、公共库模型），超时按回退继续
     await Promise.race([stage.ready, new Promise(r => window.setTimeout(r, 10_000))]);
+    // 47：绑定了 Kimodo 动作就必须等它的 GLB 真就绪，失败或超时报出具体人物与原因，不录占位人偶
+    if (frozen.dolls.some(d => d.motion?.kind === 'kimodo')) {
+      const TIMEOUT = Symbol('timeout');
+      const r = await Promise.race([stage.kimodoReady, new Promise<typeof TIMEOUT>(res => window.setTimeout(() => res(TIMEOUT), 30_000))]);
+      if (r === TIMEOUT) throw new Error('本机 Kimodo 动作还没加载完（超过 30 秒），没有开录。请稍后重录预演。');
+      if (r.length) throw new Error(`这些人物的 Kimodo 动作没加载成功，没有开录：${r.map(x => `${x.name}（${x.why}）`).join('；')}。修好后重录预演。`);
+    }
     const frame = (t: number) => {
       const v = camAt(cam, t, keys);
       camera.fov = v.fov; camera.position.set(...v.eye); camera.lookAt(v.target[0], v.target[1], v.target[2]); camera.updateProjectionMatrix();

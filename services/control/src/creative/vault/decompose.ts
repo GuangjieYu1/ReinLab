@@ -17,10 +17,14 @@ import type {
   CameraKey,
   Cost,
   Decompose,
+  DecomposeFrame,
   Job,
   JobProgress,
+  KimodoMotion,
   Motion,
+  Segment,
   Sequence,
+  Skeleton,
   V3,
   VaultAsset,
   VaultError,
@@ -38,6 +42,14 @@ import { createVaultAsset } from './assets';
 import { mirrorAsset, removeAssetFiles, safeRelativePath, vaultFileUrl, writeAssetFiles, type StagedFile } from './files';
 import { compileMesh2Motion, meshCatalog, capClipDurationSec, formatMeshCatalogForPrompt, type Mesh2MotionDeps } from './mesh2motion';
 import { openDownloadedSource, safeSourceName } from './source-file';
+import {
+  KIMODO_SKELETONS,
+  kimodoMotionOf,
+  kimodoUnavailableMessage,
+  randomSeed,
+  validateKimodoPlan,
+  type KimodoRunner,
+} from './kimodo';
 
 export type CvRefImage = {
   view_bucket?: string;
@@ -100,6 +112,8 @@ export type DecomposeDeps = {
   /** 测试注入；生产缺省按 VAULT_CV_PYTHON 解析本机 CV。 */
   cvRunner?: CvRunner;
   cvPython?: string;
+  /** 47：本机 Kimodo worker；生产由 HTTP 层注入同一个进程级 runner。 */
+  kimodoRunner?: KimodoRunner;
 };
 
 const PROCESS_STARTED_AT = Date.now();
@@ -125,7 +139,7 @@ export const DecomposeBody = z
       .refine((tracks) => new Set(tracks).size === tracks.length, { message: '轨道重复。' }),
     durationSec: z.number().finite().positive().max(3600),
     maxCostCny: z.number().finite().nonnegative(),
-    motionEngine: z.enum(['mesh2motion', 'kalidokit', 'posecode']).optional(),
+    motionEngine: z.enum(['kimodo', 'mesh2motion', 'kalidokit', 'posecode']).optional(),
     sourceName: z.string().trim().min(1).max(200).optional(),
     frames: z
       .array(
@@ -244,9 +258,9 @@ export function validateTelemetry(input: DecomposeInput, maxFrame = maxFrameOf(i
   }
 }
 
-export async function validateDecompose(input: DecomposeInput): Promise<{ frames: { frame: number; bytes: Buffer; face: Decompose['frames'][number]['face']; energy: number; width: number; height: number }[] }> {
+export async function validateDecompose(input: DecomposeInput): Promise<{ frames: { frame: number; bytes: Buffer; face: DecomposeFrame['face']; energy: number; width: number; height: number }[] }> {
   const maxFrame = maxFrameOf(input.durationSec);
-  const frames: { frame: number; bytes: Buffer; face: Decompose['frames'][number]['face']; energy: number; width: number; height: number }[] = [];
+  const frames: { frame: number; bytes: Buffer; face: DecomposeFrame['face']; energy: number; width: number; height: number }[] = [];
   let previous = -1;
   for (const item of input.frames ?? []) {
     if (item.frame <= previous) throw new ApiFailure('INVALID_INPUT', 400, '采样帧号必须按 24fps 升序且不重复。');
@@ -454,8 +468,11 @@ export function estimateDecompositionV2(
   callB: { used: boolean; inputTokensUpper: number; outputTokensUpper: number };
 } {
   const engine = motionEngine ?? 'mesh2motion';
-  const callAUsed = tracks.includes('scene') || tracks.includes('character') || (tracks.includes('motion') && engine === 'mesh2motion');
-  const callBUsed = (tracks.includes('motion') && engine === 'mesh2motion') || tracks.includes('performance');
+  // 47：V2 只要选了动作轨、且不是本地实测 Kalidokit，就必须先识别人物再按人物编排；
+  // 仅选 motion 也要走 CALL_A + CALL_B，最终引擎以受理时持久化的值为准。
+  const motionNeedsPlanning = tracks.includes('motion') && engine !== 'kalidokit';
+  const callAUsed = tracks.includes('scene') || tracks.includes('character') || motionNeedsPlanning;
+  const callBUsed = motionNeedsPlanning || tracks.includes('performance');
   const aIn = callAUsed ? V2_CALL_A_IMAGES * V2_IMAGE_TOKENS + V2_CALL_A_TEXT_TOKENS : 0;
   const bIn = callBUsed ? V2_CALL_B_IMAGES * V2_IMAGE_TOKENS + V2_CALL_B_TEXT_TOKENS : 0;
   const aOut = callAUsed ? 4096 : 0;
@@ -535,6 +552,22 @@ async function insertDecompositionRow(
   ).rows[0]!;
 }
 
+/** 47：受理时一次性决定有效引擎，之后预估、预留、执行与恢复都读 persisted input.motionEngine。 */
+export async function resolveEffectiveMotionEngine(
+  deps: DecomposeDeps,
+  input: DecomposeInput,
+): Promise<Motion['engine'] | undefined> {
+  if (!input.tracks.includes('motion')) return input.motionEngine;
+  if (input.motionEngine) return input.motionEngine;
+  try {
+    const status = await deps.kimodoRunner?.status();
+    if (status?.availableSkeletons.length) return 'kimodo';
+  } catch {
+    // 探测失败按不可用处理，回退 Mesh2Motion。
+  }
+  return 'mesh2motion';
+}
+
 /** POST /decompositions：校验、估上界、原子预留、落临时帧与任务行。 */
 export async function createDecomposition(
   client: import('pg').PoolClient,
@@ -545,8 +578,10 @@ export async function createDecomposition(
   const pricing = pricingOf(deps.vision);
   if (!pricing || !deps.vision?.apiKey)
     throw new ApiFailure('VISION_UNAVAILABLE', 503, '视觉模型或峰值费率没配好，不能可靠估算费用。');
-  if (input.sourceName) return createV2Decomposition(client, deps, account, input, pricing);
-  return createV1Decomposition(client, deps, account, input, pricing);
+  const engine = await resolveEffectiveMotionEngine(deps, input);
+  const effective: DecomposeInput = engine ? { ...input, motionEngine: engine } : input;
+  if (effective.sourceName) return createV2Decomposition(client, deps, account, effective, pricing);
+  return createV1Decomposition(client, deps, account, effective, pricing);
 }
 
 async function createV1Decomposition(
@@ -673,18 +708,31 @@ const frameLabel = (frame: StagedFrame): string => {
   return `[Frame F${frame.frame} @ ${(frame.frame / 24).toFixed(2)}s | 动作能量=${frame.energy} | 面部AU=${faces}]`;
 };
 
-const SYSTEM = `你是 ReinLab 的视频拆解与资产入库专家。你会收到按真实 24fps 帧号交错排列的采样帧图像和前端遥测。
+const SYSTEM_BASE = `你是 ReinLab 的视频拆解与资产入库专家。你会收到按真实 24fps 帧号交错排列的采样帧图像和前端遥测。
 只针对 requestedTracks 里的轨道输出严格 JSON；不要输出 Markdown。看不清就写「看不清」，不要编。
 performance 轨遵循 daVinci-MagiHuman 可执行的动力学写法 + M-ACM 五维（肢体动作、微表情、视线、环境交互、动机），
 禁止「开心/紧张/优雅」这类抽象情绪词；中远景没有近脸细节时必须如实写「中远景未见近脸细节」。
 frameSchedule 用 Deforum 24fps 帧号表：0: "..." , 24: "..."。
-motion 轨如果 requestedMotionEngine 是 mesh2motion，必须声明 "rig":"human"|"dragon"（默认 "human"），并严格只从该 rig 对应清单里选 1~4 段，绝不混用另一骨架的 slug，字段为
-{"rig":"human","sequence":[{"slug":"...","durationSec":1.5,"blendSec":0.2,"speed":1,"label":"中文短标"}]}。
-camera 轨的数值以输入采样为准，不要改；只需要给 title/prompt。
-JSON 形状：
-{"character":{"title":"","prompt":""},"scene":{"title":"","prompt":""},
-"motion":{"title":"","prompt":"","sequence":[...]},"camera":{"title":"","prompt":""},
-"performance":{"title":"","beats":[{"startFrame":0,"endFrame":23,"bodyAction":"","facialMuscleCue":"","gaze":"","envInteraction":"","motivation":"","beatPrompt":""}],"frameSchedule":""}}`;
+camera 轨的数值以输入采样为准，不要改；只需要给 title/prompt。`;
+
+const KIMODO_RULES = `motion 轨如果 requestedMotionEngine 是 kimodo：按画面可分辨主体分项，每个主体返回一条 motions 项，禁止靠数组顺序盲配。
+人类默认 skeleton "soma"，具身机器人、机甲人形用 "g1"；每人 1~6 段，单段 0.5~6 秒，总计不超过 12 秒。
+promptEn 描述可见肢体、方向和动作时序；labelZh 给编辑用中文短标；遮挡与推断写入 framingNote。
+明确非人形时该主体改为 {"subject":"...","kind":"nonhumanoid","rigHint":"dragon","actionHint":"fly"}，不要编人形动作。
+Kimodo motions 示例：
+{"motions":[{"subject":"C1 双马尾少女","title":"两步回头","prompt":"","framingNote":"下肢短暂遮挡","skeleton":"soma","segments":[{"durationSec":2,"labelZh":"前行两步","promptEn":"Take two steps forward."},{"durationSec":3,"labelZh":"停步回头","promptEn":"Stop and look back over the left shoulder."}]}]}
+V1 的 subject 取画面里可分辨的人物称呼或编号；V2 用 characterId/markId。`;
+
+const MESH_RULES = `motion 轨如果 requestedMotionEngine 是 mesh2motion，必须声明 "rig":"human"|"dragon"（默认 "human"），并严格只从该 rig 对应清单里选 1~4 段，绝不混用另一骨架的 slug。`;
+
+function systemFor(engine: Motion['engine'], meshSlugs: string): string {
+  if (engine === 'kimodo') return `${SYSTEM_BASE}\n${KIMODO_RULES}`;
+  if (engine === 'mesh2motion')
+    return `${SYSTEM_BASE}\n${MESH_RULES}\n${meshSlugs ? `可选 Mesh2Motion 清单：\n${meshSlugs}` : ''}`;
+  if (engine === 'kalidokit')
+    return `${SYSTEM_BASE}\n动作轨使用前端实测 Pose，不需要模型编动作；只给 title/prompt。`;
+  return SYSTEM_BASE;
+}
 
 const buildContent = async (
   deps: DecomposeDeps,
@@ -703,13 +751,23 @@ const buildContent = async (
           .map((rig) => `${rig.rig}: ${rig.clips.map((clip) => clip.slug).join(', ')}`)
           .join('\n')
       : '';
+  const kimodoStatus = tracks.includes('motion') && engine === 'kimodo' ? await deps.kimodoRunner?.status().catch(() => null) : null;
+  const skeletonHint = kimodoStatus?.availableSkeletons.length
+    ? `本机可用骨架：${kimodoStatus.availableSkeletons.join(', ')}。\n`
+    : engine === 'kimodo'
+      ? '本机没有探测到可用骨架；仍按 soma 输出，执行时会明确报不可用。\n'
+      : '';
+  const jsonHint =
+    engine === 'kimodo'
+      ? '"motions":[...]'
+      : '"motion":{"title":"","prompt":"","sequence":[...]}';
   content.push({
     type: 'text',
-    text: `${SYSTEM}\n\n视频标题：${title}\nrequestedTracks：${tracks.join(', ')}\nrequestedMotionEngine：${tracks.includes('motion') ? engine : 'none'}\n${
+    text: `${systemFor(engine, meshSlugs)}\n\n视频标题：${title}\nrequestedTracks：${tracks.join(', ')}\nrequestedMotionEngine：${tracks.includes('motion') ? engine : 'none'}\n${
       meshSlugs ? `可选 Mesh2Motion slug：\n${meshSlugs}\n` : ''
-    }${input.camera ? `运镜采样（CameraKey）：${JSON.stringify(input.camera)}\n` : ''}${
+    }${skeletonHint}${input.camera ? `运镜采样（CameraKey）：${JSON.stringify(input.camera)}\n` : ''}${
       input.poses ? `骨骼采样（Pose）共 ${input.poses.length} 个时间点，已由服务端保留，不需要你重写数值。\n` : ''
-    }`,
+    }JSON 形状：{"character":{"title":"","prompt":""},"scene":{"title":"","prompt":""},${jsonHint},"camera":{"title":"","prompt":""},"performance":{"title":"","beats":[{"startFrame":0,"endFrame":23,"bodyAction":"","facialMuscleCue":"","gaze":"","envInteraction":"","motivation":"","beatPrompt":""}],"frameSchedule":""}}`,
   });
   for (const frame of input.frames) {
     content.push({ type: 'text', text: frameLabel(frame) });
@@ -728,7 +786,101 @@ type TrackResult = {
   content: VaultAsset['content'];
   files?: { path: string; bytes: Uint8Array; mime: string }[];
   thumbPath?: string | null;
+  subject?: string | null;
 };
+
+const planError = (subject: string, error: unknown): ApiFailure => {
+  if (error instanceof ApiFailure)
+    return new ApiFailure('DECOMPOSE_INVALID', 422, `${subject} 的动作分段无效：${error.message}`);
+  return new ApiFailure('DECOMPOSE_INVALID', 422, `${subject} 的动作分段无效。`);
+};
+
+/** V1/V2 共用：从 VLM 的 motions 项生成一份 KimodoMotion（entryPath 在入库时固定）。 */
+function kimodoMotionFromEntry(raw: any, subject: string): KimodoMotion {
+  const skeletonText = String(raw?.skeleton ?? '').trim().toLowerCase();
+  if (skeletonText && skeletonText !== 'soma' && skeletonText !== 'g1')
+    throw new ApiFailure('DECOMPOSE_INVALID', 422, `${subject} 的骨架只能是 soma 或 g1。`);
+  const skeleton: Skeleton = skeletonText === 'g1' ? 'g1' : 'soma';
+  let plan;
+  try {
+    plan = validateKimodoPlan(raw?.segments, raw?.transitionFrames);
+  } catch (error) {
+    throw planError(subject, error);
+  }
+  const rawSeed = Number(raw?.seed);
+  const seed = Number.isSafeInteger(rawSeed) && rawSeed >= 0 ? rawSeed : randomSeed();
+  return kimodoMotionOf(plan, skeleton, seed, 'animation.glb');
+}
+
+const segmentPromptOf = (segments: Segment[]): string =>
+  segments.map((segment) => `${segment.labelZh}：${segment.promptEn}`).join('\n');
+
+type MeshFallback = { sequence: Sequence; detail: string; label: string };
+
+/** 明确非人形：只为这个主体加载 Mesh2Motion 目录，按 rigHint/actionHint 找 rig/clip 再走现有 compile。 */
+async function meshFallbackFromEntry(deps: DecomposeDeps, raw: any, subject: string): Promise<MeshFallback> {
+  const rigHint = str(raw?.rigHint, 80);
+  const actionHint = str(raw?.actionHint, 200);
+  const hint = `${rigHint} ${actionHint}`.toLowerCase();
+  const catalog = await meshCatalog(deps.mesh2motion);
+  const clipsOf = (rig: 'human' | 'dragon') => catalog.rigs.find((item) => item.rig === rig)?.clips ?? [];
+  const matchClip = (rig: 'human' | 'dragon') =>
+    clipsOf(rig).find((clip) => hint.includes(clip.slug.toLowerCase()));
+  let rig: 'human' | 'dragon' | null = /dragon|龙|翼|飞龙/.test(hint)
+    ? 'dragon'
+    : /human|人形|人类|双足|g1|robot|机甲/.test(hint)
+      ? 'human'
+      : null;
+  if (!rig) {
+    for (const candidate of ['human', 'dragon'] as const) {
+      if (matchClip(candidate)) {
+        rig = candidate;
+        break;
+      }
+    }
+  }
+  if (!rig)
+    throw new ApiFailure(
+      'DECOMPOSE_INVALID',
+      422,
+      `${subject} 是非人形，但 rigHint「${rigHint || '空'}」对不上 Mesh2Motion 的 human/dragon 骨架。`,
+    );
+  const clips = clipsOf(rig);
+  if (!clips.length)
+    throw new ApiFailure('DECOMPOSE_INVALID', 422, `${subject} 是非人形，但 Mesh2Motion 的 ${rig} 清单为空。`);
+  let clip = matchClip(rig);
+  if (!clip) {
+    const keyword = /飞|fly|flap/.test(hint)
+      ? 'fly-flap'
+      : /走|walk|run|跑/.test(hint)
+        ? 'walk'
+        : /站|待机|idle|wait/.test(hint)
+          ? 'idle'
+          : null;
+    if (keyword) clip = clips.find((item) => item.slug.toLowerCase().includes(keyword));
+  }
+  if (!clip) clip = clips.find((item) => item.slug === (rig === 'dragon' ? 'fly-flap' : 'idle')) ?? clips[0];
+  if (!clip)
+    throw new ApiFailure(
+      'DECOMPOSE_INVALID',
+      422,
+      `${subject} 是非人形，但 Mesh2Motion 的 ${rig} 清单没有匹配 actionHint「${actionHint || '空'}」的动作。`,
+    );
+  const label = str(actionHint, 80) || clip.slug;
+  const durationSec = Number(
+    Math.max(0.3, Math.min(clip.loop ? 6 : 4.5, clip.durationSec > 0 ? clip.durationSec : 1.5)).toFixed(2),
+  );
+  const sequence = await compileMesh2Motion(deps.mesh2motion, {
+    engine: 'mesh2motion',
+    rig,
+    steps: [{ slug: clip.slug, durationSec, blendSec: 0, speed: 1, label }],
+  });
+  return {
+    sequence,
+    label,
+    detail: `非人形降级 Mesh2Motion（${rig}/${clip.slug}）：${actionHint || '按骨架匹配'}`,
+  };
+}
 
 const validateTrackResults = async (
   deps: DecomposeDeps,
@@ -771,6 +923,50 @@ const validateTrackResults = async (
           prompt: str(parsed?.motion?.prompt, 20_000) || `从视频提取的骨骼动作，共 ${input.poses.length} 个时间点。`,
           content: { type: 'motion', motion: { engine: 'kalidokit', poses: input.poses } },
         });
+      } else if (engine === 'kimodo') {
+        const rawMotions = Array.isArray(parsed?.motions) ? parsed.motions : [];
+        if (!rawMotions.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Kimodo 动作轨没有返回 motions。');
+        if (rawMotions.length > 12) throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Kimodo 动作轨返回的人物过多。');
+        const seen = new Set<string>();
+        for (const raw of rawMotions) {
+          const subject = str(raw?.subject ?? raw?.characterId ?? raw?.markId, 80);
+          if (!subject) throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Kimodo 动作项缺少 subject，无法归属人物。');
+          if (seen.has(subject)) throw new ApiFailure('DECOMPOSE_INVALID', 422, `人物 ${subject} 的动作重复归属。`);
+          seen.add(subject);
+          const title = str(raw?.title, 80) || 'Kimodo 动作';
+          const framingNote = str(raw?.framingNote, 1000);
+          if (String(raw?.kind ?? '').trim() === 'nonhumanoid') {
+            const fallback = await meshFallbackFromEntry(deps, raw, subject);
+            results.push({
+              track,
+              name: `${subject} · ${title}`.slice(0, 80),
+              prompt: str(raw?.prompt, 20_000) || `${fallback.detail}；${fallback.label}`,
+              content: {
+                type: 'motion',
+                motion: fallback.sequence,
+                subject,
+                framingNote: [fallback.detail, framingNote].filter(Boolean).join('；').slice(0, 1000),
+              },
+              files: [],
+              subject,
+            });
+            continue;
+          }
+          const motion = kimodoMotionFromEntry(raw, subject);
+          results.push({
+            track,
+            name: `${subject} · ${title}`.slice(0, 80),
+            prompt: str(raw?.prompt, 20_000) || segmentPromptOf(motion.segments),
+            content: {
+              type: 'motion',
+              motion,
+              subject,
+              ...(framingNote ? { framingNote } : {}),
+            },
+            files: [],
+            subject,
+          });
+        }
       } else {
         const rawSteps = parsed?.motion?.sequence;
         if (!Array.isArray(rawSteps) || !rawSteps.length)
@@ -876,8 +1072,15 @@ const validateTrackResults = async (
 /* ── V2：本地 CV + 双段 VLM + 多资产原子发布 ───────────────────── */
 
 type V2Scene = { sceneId: string; title: string; prompt: string; reps: string[]; timeRanges: [number, number][] };
-type V2Character = { charId: string; markId: string; markIds: string[]; roleName: string; title: string; prompt: string; refs: CvRefImage[] };
-type V2MotionPlan = { subject: string; title: string; prompt: string; framingNote: string; sequence: Sequence };
+type V2Character = { charId: string; markId: string; markIds: string[]; roleName: string; title: string; prompt: string; refs: CvRefImage[]; framing?: string };
+type V2MotionPlan = {
+  subject: string;
+  title: string;
+  prompt: string;
+  framingNote: string;
+  motion: Motion;
+  files: StagedFile[];
+};
 type V2Performance = { title: string; prompt: string; beats: Beat[]; files: StagedFile[]; frameSchedule: string; thumbPath: string | null };
 type V2Asset = {
   track: Track;
@@ -944,6 +1147,7 @@ const baseCharacters = (result: CvDecomposeResult): V2Character[] =>
       title: charId,
       prompt: '',
       refs: Array.isArray(character.ref_images) ? character.ref_images : [],
+      framing: String(character.dominant_framing ?? ''),
     };
   });
 
@@ -1113,35 +1317,69 @@ async function buildCallBContent(
   marks: Map<string, string>,
   som: CvSomFrame[],
   cvDir: string,
+  engine: Motion['engine'],
 ): Promise<VisionPart[]> {
-  const catalogText = await formatMeshCatalogForPrompt(deps.mesh2motion);
-  const content: VisionPart[] = [
-    {
-      type: 'text',
-      text: [
-        'CALL_B：按 Set-of-Mark 帧为每位出镜人物各编 1 份 Mesh2Motion，并为整段表演写节拍。',
-        '每个 C1/C2 标记对应一位人物，先核对标记归属再拆动作；半身/特写时在 framingNote 写明遮挡与推断。',
-        '只能使用清单里的 slug；1x 段单次播放，loop 段最多 6 秒，服务端会再次按原型上限收紧。',
-        `人物映射：${JSON.stringify(characters.map((character) => ({ charId: character.charId, markId: character.markId, marks: character.markIds, name: character.roleName })))}`,
-        `Mesh2Motion 分类清单：\n${catalogText}`,
-        `SoM 帧：${JSON.stringify(
-          som.map((frame, index) => ({
-            somIndex: index,
-            frame24: frame.frame24 ?? null,
-            marks: (frame.marks ?? []).map((mark) => ({
-              mark: mark.mark_id ?? null,
-              charId: marks.get(String(mark.mark_id ?? '')) ?? mark.char_id,
-            })),
-          })),
-        )}`,
-        '只输出严格 JSON，不要 Markdown：',
-        '{"motions":[{"characterId":"char_01","title":"","prompt":"","framingNote":"",',
-        ' "rig":"human","sequence":[{"slug":"walk","durationSec":2,"blendSec":0.2,"speed":1,"label":"中文短标"}]}],',
-        ' "performance":{"title":"","beats":[{"startFrame":0,"endFrame":23,"somIndex":0,"bodyAction":"",',
-        ' "facialMuscleCue":"","gaze":"","envInteraction":"","motivation":"","beatPrompt":""}],"frameSchedule":""}}',
-      ].join('\n'),
-    },
-  ];
+  const mapping = JSON.stringify(
+    characters.map((character) => ({
+      charId: character.charId,
+      markId: character.markId,
+      marks: character.markIds,
+      name: character.roleName,
+      framing: character.framing ?? null,
+    })),
+  );
+  const somText = JSON.stringify(
+    som.map((frame, index) => ({
+      somIndex: index,
+      frame24: frame.frame24 ?? null,
+      marks: (frame.marks ?? []).map((mark) => ({
+        mark: mark.mark_id ?? null,
+        charId: marks.get(String(mark.mark_id ?? '')) ?? mark.char_id,
+      })),
+    })),
+  );
+  const header: string[] = [];
+  const shape: string[] = [];
+  if (engine === 'kimodo') {
+    const status = await deps.kimodoRunner?.status().catch(() => null);
+    const available = status?.availableSkeletons ?? [];
+    header.push(
+      'CALL_B：按 Set-of-Mark 帧为每位出镜人物各编 1 份本机 Kimodo 3D 动作，并为整段表演写节拍。',
+      '每个 C1/C2 标记对应一位人物，先核对标记归属再拆动作；禁止按 motions 数组顺序盲配。',
+      '人类默认 skeleton "soma"，具身机器人、机甲人形用 "g1"；每人 1~6 段，单段 0.5~6 秒，总计不超过 12 秒。',
+      'promptEn 描述可见肢体、方向和动作时序；labelZh 给编辑用中文短标；半身/特写时在 framingNote 写明遮挡与推断。',
+      `可用本机骨架：${available.length ? available.join(', ') : '（未探测到；先按 soma 输出）'}`,
+      '明确非人形时该人物改用 nonhumanoid 项，并给出 rigHint/actionHint，服务端会降级到 Mesh2Motion。',
+      `人物映射：${mapping}`,
+      `SoM 帧：${somText}`,
+      '只输出严格 JSON，不要 Markdown：',
+    );
+    shape.push(
+      '{"motions":[{"characterId":"char_01","title":"两步回头","prompt":"","framingNote":"下肢短暂遮挡","skeleton":"soma",',
+      ' "segments":[{"durationSec":2,"labelZh":"前行两步","promptEn":"Take two steps forward."},{"durationSec":3,"labelZh":"停步回头","promptEn":"Stop and look back over the left shoulder."}]},',
+      ' {"characterId":"char_02","kind":"nonhumanoid","rigHint":"dragon","actionHint":"fly"}],',
+      ' "performance":{"title":"","beats":[{"startFrame":0,"endFrame":23,"somIndex":0,"bodyAction":"",',
+      ' "facialMuscleCue":"","gaze":"","envInteraction":"","motivation":"","beatPrompt":""}],"frameSchedule":""}}',
+    );
+  } else {
+    const catalogText = await formatMeshCatalogForPrompt(deps.mesh2motion);
+    header.push(
+      'CALL_B：按 Set-of-Mark 帧为每位出镜人物各编 1 份 Mesh2Motion，并为整段表演写节拍。',
+      '每个 C1/C2 标记对应一位人物，先核对标记归属再拆动作；半身/特写时在 framingNote 写明遮挡与推断。',
+      '只能使用清单里的 slug；1x 段单次播放，loop 段最多 6 秒，服务端会再次按原型上限收紧。',
+      `人物映射：${mapping}`,
+      `Mesh2Motion 分类清单：\n${catalogText}`,
+      `SoM 帧：${somText}`,
+      '只输出严格 JSON，不要 Markdown：',
+    );
+    shape.push(
+      '{"motions":[{"characterId":"char_01","title":"","prompt":"","framingNote":"",',
+      ' "rig":"human","sequence":[{"slug":"walk","durationSec":2,"blendSec":0.2,"speed":1,"label":"中文短标"}]}],',
+      ' "performance":{"title":"","beats":[{"startFrame":0,"endFrame":23,"somIndex":0,"bodyAction":"",',
+      ' "facialMuscleCue":"","gaze":"","envInteraction":"","motivation":"","beatPrompt":""}],"frameSchedule":""}}',
+    );
+  }
+  const content: VisionPart[] = [{ type: 'text', text: [...header, ...shape].join('\n') }];
   for (const [index, frame] of som.slice(0, 6).entries()) {
     const bytes = await readCvFile(cvDir, frame.path);
     if (!bytes) continue;
@@ -1162,12 +1400,8 @@ async function normalizeCallB(
   tracks: Track[],
   maxFrame: number,
   cvDir: string,
+  engine: Motion['engine'],
 ): Promise<{ motions: V2MotionPlan[]; performance: V2Performance | null }> {
-  const catalog = await meshCatalog(deps.mesh2motion);
-  type Clip = { slug: string; durationSec: number; loop: boolean };
-  const byRig = new Map<'human' | 'dragon', Map<string, Clip>>();
-  for (const rig of catalog.rigs) byRig.set(rig.rig, new Map(rig.clips.map((clip) => [clip.slug, clip])));
-
   const onCamera = characters.filter((character) =>
     som.some((frame) => (frame.marks ?? []).some((mark) => (marks.get(String(mark.mark_id ?? '')) ?? String(mark.char_id)) === character.charId)),
   );
@@ -1175,50 +1409,107 @@ async function normalizeCallB(
   const rawMotions = Array.isArray(parsed?.motions) ? parsed.motions : [];
   const motions: V2MotionPlan[] = [];
 
-  if (tracks.includes('motion')) {
+  if (tracks.includes('motion') && engine !== 'kalidokit') {
     if (!targets.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Call B 没有可归属的出镜人物。');
-    for (const [index, character] of targets.entries()) {
-      const entry =
-        rawMotions.find((item: any) => String(item?.characterId ?? item?.charId ?? '') === character.charId) ??
-        rawMotions.find((item: any) => String(item?.markId ?? '') === character.markId) ??
-        rawMotions[index];
-      if (!entry) throw new ApiFailure('DECOMPOSE_INVALID', 422, `缺少 ${character.markId} 的动作编排。`);
-      const rig: 'human' | 'dragon' = entry?.rig === 'dragon' && byRig.has('dragon') ? 'dragon' : 'human';
-      const clips = byRig.get(rig) ?? byRig.get('human')!;
-      const fallbackSlug = ['idle', 'walk', 'fly-flap', ...clips.keys()].find((slug) => clips.has(slug)) ?? [...clips.keys()][0];
-      if (!fallbackSlug) throw new ApiFailure('UPSTREAM_FAILED', 502, 'Mesh2Motion 清单为空，编不出动作。');
-      const rawSteps = Array.isArray(entry?.sequence) ? entry.sequence : [];
-      if (!rawSteps.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, `${character.markId} 没有动作 sequence。`);
-      let previous = 60;
-      const steps = rawSteps.slice(0, 8).map((step: any, stepIndex: number) => {
-        const clip = clips.get(String(step?.slug ?? '').trim()) ?? clips.get(fallbackSlug)!;
-        const requested = Number(step?.durationSec);
-        const base = Number.isFinite(requested) && requested > 0 ? requested : clip.durationSec;
-        // 原型限制：1x 单次播放 ≤ min(4.5, max(1.8, 1.4×clip))；loop ≤ 6s。
-        const durationSec = Math.max(0.3, capClipDurationSec(base, { durationSec: clip.durationSec, loop: clip.loop }));
-        const speedRaw = Number(step?.speed);
-        const speed = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.min(4, Math.max(0.25, speedRaw)) : 1;
-        const maxBlend = stepIndex === 0 ? Math.min(durationSec, 1) : Math.min(previous, durationSec);
-        const blendRaw = Number(step?.blendSec);
-        const blendSec = Number.isFinite(blendRaw) && blendRaw >= 0 ? Math.min(maxBlend, blendRaw) : Math.min(0.25, maxBlend);
-        previous = durationSec;
-        return {
-          slug: clip.slug,
-          durationSec: Number(durationSec.toFixed(2)),
-          blendSec: Number(blendSec.toFixed(2)),
-          speed: Number(speed.toFixed(2)),
-          label: str(step?.label, 80) || clip.slug,
-        };
-      });
-      const sequence = await compileMesh2Motion(deps.mesh2motion, { engine: 'mesh2motion', rig, steps });
-      const subject = `${character.markId} ${character.roleName}`.trim();
-      motions.push({
-        subject,
-        title: str(entry?.title, 80) || 'Mesh2Motion 动作',
-        prompt: str(entry?.prompt, 20_000) || `按人物拆分的动作：${sequence.steps.map((step) => step.slug).join(' → ')}`,
-        framingNote: str(entry?.framingNote, 2000),
-        sequence,
-      });
+    if (engine === 'kimodo') {
+      // 只按 characterId / 唯一 mark 归属；数组下标只用于错误信息，不做盲配。
+      const byChar = new Map<string, any>();
+      for (const raw of rawMotions) {
+        const rawCharId = str(raw?.characterId ?? raw?.charId, 80);
+        const markId = str(raw?.markId ?? raw?.mark, 80);
+        const byMark = markId ? marks.get(markId) : undefined;
+        if (rawCharId && byMark && byMark !== rawCharId)
+          throw new ApiFailure('DECOMPOSE_INVALID', 422, `人物 ${markId} 的标记归属与 characterId ${rawCharId} 冲突。`);
+        const charId = rawCharId || byMark || '';
+        if (!charId) throw new ApiFailure('DECOMPOSE_INVALID', 422, '动作编排缺少 characterId 或唯一 mark，无法归属人物。');
+        const known = characters.find((character) => character.charId === charId);
+        if (!known) throw new ApiFailure('DECOMPOSE_INVALID', 422, `动作编排引用了不属于本任务人物的角色 ${charId}。`);
+        if (byChar.has(charId))
+          throw new ApiFailure('DECOMPOSE_INVALID', 422, `人物 ${known.markId} ${known.roleName} 的动作重复归属。`);
+        byChar.set(charId, raw);
+      }
+      for (const character of targets) {
+        const subject = `${character.markId} ${character.roleName}`.trim();
+        const entry = byChar.get(character.charId);
+        if (!entry) throw new ApiFailure('DECOMPOSE_INVALID', 422, `缺少 ${subject} 的动作编排。`);
+        const title = str(entry?.title, 80);
+        const framingNote = str(entry?.framingNote, 1000);
+        if (String(entry?.kind ?? '').trim() === 'nonhumanoid') {
+          const fallback = await meshFallbackFromEntry(deps, entry, subject);
+          motions.push({
+            subject,
+            title: title || `${subject} 非人形编排`,
+            prompt: str(entry?.prompt, 20_000) || `${fallback.detail}；${fallback.label}`,
+            framingNote: [fallback.detail, framingNote].filter(Boolean).join('；').slice(0, 1000),
+            motion: fallback.sequence,
+            files: [],
+          });
+          continue;
+        }
+        const motion = kimodoMotionFromEntry(entry, subject);
+        motions.push({
+          subject,
+          title: title || 'Kimodo 动作',
+          prompt: str(entry?.prompt, 20_000) || segmentPromptOf(motion.segments),
+          framingNote,
+          motion,
+          files: [],
+        });
+      }
+    } else {
+      const catalog = await meshCatalog(deps.mesh2motion);
+      type Clip = { slug: string; durationSec: number; loop: boolean };
+      const byRig = new Map<'human' | 'dragon', Map<string, Clip>>();
+      for (const rig of catalog.rigs) byRig.set(rig.rig, new Map(rig.clips.map((clip) => [clip.slug, clip])));
+      for (const character of targets) {
+        const subject = `${character.markId} ${character.roleName}`.trim();
+        const matches = rawMotions.filter((item: any) => {
+          const charId = String(item?.characterId ?? item?.charId ?? '').trim();
+          if (charId) return charId === character.charId;
+          const markId = String(item?.markId ?? item?.mark ?? '').trim();
+          return Boolean(markId) && marks.get(markId) === character.charId;
+        });
+        if (matches.length > 1)
+          throw new ApiFailure('DECOMPOSE_INVALID', 422, `人物 ${subject} 的动作重复归属。`);
+        const entry = matches[0];
+        if (!entry) throw new ApiFailure('DECOMPOSE_INVALID', 422, `缺少 ${subject} 的动作编排。`);
+        const rig: 'human' | 'dragon' = entry?.rig === 'dragon' && byRig.has('dragon') ? 'dragon' : 'human';
+        const clips = byRig.get(rig) ?? byRig.get('human')!;
+        const fallbackSlug = ['idle', 'walk', 'fly-flap', ...clips.keys()].find((slug) => clips.has(slug)) ?? [...clips.keys()][0];
+        if (!fallbackSlug) throw new ApiFailure('UPSTREAM_FAILED', 502, 'Mesh2Motion 清单为空，编不出动作。');
+        const rawSteps = Array.isArray(entry?.sequence) ? entry.sequence : [];
+        if (!rawSteps.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, `${subject} 没有动作 sequence。`);
+        let previous = 60;
+        const steps = rawSteps.slice(0, 8).map((step: any, stepIndex: number) => {
+          const clip = clips.get(String(step?.slug ?? '').trim()) ?? clips.get(fallbackSlug)!;
+          const requested = Number(step?.durationSec);
+          const base = Number.isFinite(requested) && requested > 0 ? requested : clip.durationSec;
+          // 原型限制：1x 单次播放 ≤ min(4.5, max(1.8, 1.4×clip))；loop ≤ 6s。
+          const durationSec = Math.max(0.3, capClipDurationSec(base, { durationSec: clip.durationSec, loop: clip.loop }));
+          const speedRaw = Number(step?.speed);
+          const speed = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.min(4, Math.max(0.25, speedRaw)) : 1;
+          const maxBlend = stepIndex === 0 ? Math.min(durationSec, 1) : Math.min(previous, durationSec);
+          const blendRaw = Number(step?.blendSec);
+          const blendSec = Number.isFinite(blendRaw) && blendRaw >= 0 ? Math.min(maxBlend, blendRaw) : Math.min(0.25, maxBlend);
+          previous = durationSec;
+          return {
+            slug: clip.slug,
+            durationSec: Number(durationSec.toFixed(2)),
+            blendSec: Number(blendSec.toFixed(2)),
+            speed: Number(speed.toFixed(2)),
+            label: str(step?.label, 80) || clip.slug,
+          };
+        });
+        const sequence = await compileMesh2Motion(deps.mesh2motion, { engine: 'mesh2motion', rig, steps });
+        motions.push({
+          subject,
+          title: str(entry?.title, 80) || 'Mesh2Motion 动作',
+          prompt: str(entry?.prompt, 20_000) || `按人物拆分的动作：${sequence.steps.map((step) => step.slug).join(' → ')}`,
+          framingNote: str(entry?.framingNote, 1000),
+          motion: sequence,
+          files: [],
+        });
+      }
     }
   }
 
@@ -1460,14 +1751,14 @@ async function buildV2Assets(
           files: [],
         });
       } else {
-        if (!motions.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '没有可发布的 Mesh2Motion 动作。');
+        if (!motions.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '没有可发布的人物动作。');
         for (const motion of motions) {
           assets.push({
             track: 'motion',
             name: `${motion.subject} · ${motion.title}`.slice(0, 80),
             prompt: motion.prompt,
-            content: { type: 'motion', motion: motion.sequence, subject: motion.subject, framingNote: motion.framingNote || null },
-            files: [],
+            content: { type: 'motion', motion: motion.motion, subject: motion.subject, framingNote: motion.framingNote || null },
+            files: motion.files,
             subject: motion.subject,
           });
         }
@@ -1503,6 +1794,63 @@ async function buildV2Assets(
     }
   }
   return assets;
+}
+
+/** 逐人串行调用本机 runner；返回带 StagedFile 的 motion，后面统一走 writeAssetFiles。 */
+async function synthesizeKimodoMotion(
+  deps: DecomposeDeps,
+  account: string,
+  jobId: string,
+  motion: KimodoMotion,
+): Promise<{ motion: KimodoMotion; file: StagedFile }> {
+  const runner = deps.kimodoRunner;
+  if (!runner)
+    throw new ApiFailure('KIMODO_UNAVAILABLE', 503, kimodoUnavailableMessage(motion.skeleton, '本机 Kimodo worker 未配置'));
+  const status = await runner.status().catch(() => null);
+  if (!status || !status.availableSkeletons.includes(motion.skeleton))
+    throw new ApiFailure(
+      'KIMODO_UNAVAILABLE',
+      503,
+      kimodoUnavailableMessage(motion.skeleton, status?.reasons[motion.skeleton]),
+    );
+  const outputDir = join(deps.root, account, '_decompositions', jobId, 'kimodo', randomUUID());
+  const started = Date.now();
+  let result;
+  try {
+    result = await runner.synthesize({
+      skeleton: motion.skeleton,
+      segments: motion.segments,
+      transitionFrames: motion.transitionFrames,
+      steps: motion.steps,
+      seed: motion.seed,
+      outputDir,
+    });
+  } catch (error) {
+    if (error instanceof ApiFailure) throw error;
+    throw new ApiFailure('KIMODO_FAILED', 502, `Kimodo 合成失败：${String((error as Error)?.message ?? error).slice(0, 200)}`);
+  } finally {
+    await rm(outputDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  const expectedJoints = KIMODO_SKELETONS[motion.skeleton].parents.length;
+  if (result.frames !== motion.frames || result.joints !== expectedJoints)
+    throw new ApiFailure(
+      'KIMODO_FAILED',
+      502,
+      `Kimodo 合成失败：输出 ${result.frames} 帧 / ${result.joints} 关节，与计划 ${motion.frames} 帧 / ${expectedJoints} 关节不符。`,
+    );
+  console.log(
+    JSON.stringify({
+      code: 'KIMODO_SYNTHESIZED',
+      jobId,
+      skeleton: motion.skeleton,
+      frames: result.frames,
+      ms: Date.now() - started,
+    }),
+  );
+  return {
+    motion: { ...motion, frames: result.frames },
+    file: { path: motion.entryPath, bytes: result.bytes, mime: 'model/gltf-binary' },
+  };
 }
 
 const costOfUsages = (usages: (VisionUsage | null)[], pricing: VisionPricing): { known: boolean; cost: number | null } => {
@@ -1598,8 +1946,22 @@ async function executeV1(
     const parsed = extractJson(reply.text);
     if (!parsed || typeof parsed !== 'object') throw new ApiFailure('DECOMPOSE_INVALID', 422, '视觉模型返回的不是 JSON。');
     const tracks = await validateTrackResults(deps, account, input, claimed.tracks, parsed);
+    const kimodoResults = tracks.filter(
+      (track) => track.content.type === 'motion' && track.content.motion.engine === 'kimodo',
+    );
+    for (const [index, track] of kimodoResults.entries()) {
+      setJobProgress(
+        id,
+        0.8 + (0.1 * (index + 1)) / kimodoResults.length,
+        `本机合成（人物 ${index + 1}/${kimodoResults.length}，含排队或换骨架）…`,
+      );
+      const content = track.content as Extract<VaultAsset['content'], { type: 'motion' }>;
+      const synthesized = await synthesizeKimodoMotion(deps, account, id, content.motion as KimodoMotion);
+      track.content = { ...content, motion: synthesized.motion };
+      track.files = [synthesized.file];
+    }
     const { known, cost } = costOfUsages([usage], pricing);
-    setJobProgress(id, 0.92, '写入公共资产库与本地镜像…');
+    setJobProgress(id, 0.93, '写入公共资产库与本地镜像…');
 
     const published = await database.withAccount(account, async (client) => {
       const current = (
@@ -1607,6 +1969,7 @@ async function executeV1(
       ).rows[0];
       if (!current || current.status !== 'running') return [] as VaultAsset[];
       const assetIds: Partial<Record<Track, string>> = {};
+      const jobAssets: VaultJobAsset[] = [];
       const out: VaultAsset[] = [];
       for (const track of tracks) {
         const assetId = randomUUID();
@@ -1629,16 +1992,17 @@ async function executeV1(
             content: track.content,
           },
         });
-        assetIds[track.track] = asset.id;
+        if (!assetIds[track.track]) assetIds[track.track] = asset.id;
+        jobAssets.push({ id: asset.id, track: track.track, name: asset.name, ...(track.subject ? { subject: track.subject } : {}) });
         out.push(asset);
       }
       await client.query(
         `update vault_decomposition
-            set status='succeeded', asset_ids=$3::jsonb, cost_known=$4, cost_cny=$5,
-                reserved_cny=case when $4 then $5 else reserved_cny end,
+            set status='succeeded', asset_ids=$3::jsonb, assets=$4::jsonb, cost_known=$5, cost_cny=$6,
+                reserved_cny=case when $5 then $6 else reserved_cny end,
                 finished_at=now(), updated_at=now(), error=null
           where account_id=$1 and id=$2`,
-        [account, id, JSON.stringify(assetIds), Boolean(known), cost],
+        [account, id, JSON.stringify(assetIds), JSON.stringify(jobAssets), Boolean(known), cost],
       );
       return out;
     });
@@ -1689,8 +2053,9 @@ async function executeV2(
     let sceneIdMap = new Map(scenes.map((scene) => [scene.sceneId, scene.sceneId]));
     for (const character of characters) for (const mark of character.markIds) marks.set(mark, character.charId);
 
-    const needCallA = tracks.includes('scene') || tracks.includes('character') || (tracks.includes('motion') && engine === 'mesh2motion');
-    const needCallB = (tracks.includes('motion') && engine === 'mesh2motion') || tracks.includes('performance');
+    const motionNeedsPlanning = tracks.includes('motion') && engine !== 'kalidokit';
+    const needCallA = tracks.includes('scene') || tracks.includes('character') || motionNeedsPlanning;
+    const needCallB = motionNeedsPlanning || tracks.includes('performance');
 
     if (needCallA) {
       setJobProgress(id, 0.68, '视觉模型 (1/2)：复核场景粗模布局与人物身份…');
@@ -1714,15 +2079,37 @@ async function executeV2(
     if (needCallB) {
       if (!somFrames.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '本地 CV 没有产出 Set-of-Mark 帧。');
       setJobProgress(id, 0.82, '视觉模型 (2/2)：按人物编排动作与表演分帧…');
-      const contentB = await buildCallBContent(deps, characters, marks, somFrames, cvDir);
+      const contentB = await buildCallBContent(deps, characters, marks, somFrames, cvDir, engine);
       const replyB = await describeFrames(deps.vision, { content: contentB, maxTokens: 6144 });
       usages.push({ inputTokens: replyB.inputTokens, outputTokens: replyB.outputTokens });
       const parsedB = extractJson(replyB.text);
       if (!parsedB || typeof parsedB !== 'object') throw new ApiFailure('DECOMPOSE_INVALID', 422, 'Call B 返回的不是 JSON。');
-      ({ motions, performance } = await normalizeCallB(deps, parsedB, characters, marks, somFrames, tracks, maxFrame, cvDir));
+      ({ motions, performance } = await normalizeCallB(
+        deps,
+        parsedB,
+        characters,
+        marks,
+        somFrames,
+        tracks,
+        maxFrame,
+        cvDir,
+        engine,
+      ));
     }
 
-    setJobProgress(id, 0.92, '整理拆解资产与镜头运镜切片…');
+    const kimodoMotions = motions.filter((motion) => motion.motion.engine === 'kimodo');
+    for (const [index, plan] of kimodoMotions.entries()) {
+      setJobProgress(
+        id,
+        0.84 + (0.1 * (index + 1)) / kimodoMotions.length,
+        `本机合成（人物 ${index + 1}/${kimodoMotions.length}，含排队或换骨架）…`,
+      );
+      const synthesized = await synthesizeKimodoMotion(deps, account, id, plan.motion as KimodoMotion);
+      plan.motion = synthesized.motion;
+      plan.files = [synthesized.file];
+    }
+
+    setJobProgress(id, 0.95, '整理拆解资产与镜头运镜切片…');
     const assets = await buildV2Assets(
       cvDir,
       tracks,

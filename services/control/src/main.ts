@@ -41,6 +41,7 @@ import { costOf, recordSpend } from "./budget/spend";
 import { publishAccountEvent } from "./dossier/service";
 import { createArkProvider } from './creative/image/ark';
 import { createPlaceholderProvider } from './creative/image/dev-placeholder';
+import { createKimodoRunner } from './creative/vault/kimodo';
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -482,6 +483,9 @@ const settingsDeps = {
 
 settingsDepsRef.current = settingsDeps;
 
+// 47：本机 Kimodo 常驻 worker；API 与拆解共用，退出时由 shutdown 回收。
+const kimodoRunner = createKimodoRunner();
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -504,7 +508,7 @@ const app = await createApp({
         },
       }
     : null,
-  creativeVault: { recoverOnStart: true, imageProvider },
+  creativeVault: { recoverOnStart: true, imageProvider, kimodoRunner },
   creativeWeb: creativeRouteKey ? { baseUrl: 'https://api.deepseek.com', apiKey: creativeRouteKey } : null,
   creativeDownload: {
     ytDlpPath: process.env.REINLAB_YTDLP ?? '/opt/homebrew/bin/yt-dlp',
@@ -825,6 +829,7 @@ const shutdown = () => {
     } finally {
       clearTimeout(force);
       weatherScheduler?.stop();
+      await kimodoRunner.close?.();
       await pool.end();
     }
   })().catch(() => {

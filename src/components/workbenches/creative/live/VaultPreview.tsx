@@ -5,19 +5,22 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import type { CameraKey, Catalog, Sequence, V3, VaultPose } from '../../../../../packages/contracts/src/vault';
-import { acquireGltf, between, releaseGltf } from './stage-assets';
+import type { CameraKey, Catalog, Segment, Sequence, V3, VaultPose } from '../../../../../packages/contracts/src/vault';
+import { acquireGltf, between, buildKimodoDoll, releaseGltf, type ResolvedMotion } from './stage-assets';
 
 export type Stage =
   | { kind: 'model'; url: string }
   | { kind: 'sequence'; seq: Sequence; catalog: Catalog }
   | { kind: 'poses'; poses: VaultPose[] }
-  | { kind: 'camera'; keys: CameraKey[] };
+  | { kind: 'camera'; keys: CameraKey[] }
+  /** 47 本机 Kimodo：GLB 骨架 + 分段（进度条按段界标当前段）。 */
+  | { kind: 'kimodo'; motion: Extract<ResolvedMotion, { kind: 'kimodo' }>; segments: Segment[] };
 export type StepState = { index: number; t: number; total: number };
 
 type World = {
   camera: THREE.PerspectiveCamera; controls: OrbitControls; content: THREE.Group;
   tick: ((dt: number) => void) | null; mixer: THREE.AnimationMixer | null; trash: { dispose: () => void }[];
+  /** 47：按归一化 t 跳到某一时刻（进度条拖动）；不支持的内容为 null。 */ seek: ((u: number) => void) | null;
   /** 从 stage-assets 借的 GLTF 模板：清场时逐一还掉（引用计数归零才真 dispose）。 */ urls: string[];
 };
 /** 借一份共享模板（03 视口、录制也用同一个缓存）。 */
@@ -25,7 +28,7 @@ async function load(w: World, url: string): Promise<GLTF> {
   const g = await acquireGltf(url); w.urls.push(url); return g;
 }
 function clear(w: World) {
-  w.mixer?.stopAllAction(); w.mixer = null; w.tick = null;
+  w.mixer?.stopAllAction(); w.mixer = null; w.tick = null; w.seek = null;
   w.content.clear();
   for (const x of w.trash) x.dispose();
   w.trash = [];
@@ -165,8 +168,32 @@ function buildCamera(w: World, keys: CameraKey[], ink: string, accent: string) {
   w.tick(0);
 }
 
+const hexRgb = (c: string): [number, number, number] => { const k = new THREE.Color(c); return [Math.round(k.r * 255), Math.round(k.g * 255), Math.round(k.b * 255)]; };
+
+/**
+ * 47 · Kimodo：共享 stage-assets 的骨架人偶（vault 模式保留完整根轨迹），镜头覆盖整段运动范围。
+ * 播放按真实时长推进、末帧停住片刻后从头再播；seek 按 t 确定性采样（反向拖动一致）。
+ */
+async function buildKimodo(w: World, motion: Extract<ResolvedMotion, { kind: 'kimodo' }>, segments: Segment[], color: [number, number, number], alive: () => boolean, onStep?: (s: StepState) => void) {
+  const doll = await buildKimodoDoll({ motion, heightM: 1.7, color, mode: 'vault' });
+  if (!alive()) { doll.dispose(); return; }
+  w.content.add(doll.root); w.trash.push(doll);
+  const r = doll.range, c = r.getCenter(new THREE.Vector3()), size = r.getSize(new THREE.Vector3());
+  frame(w, new THREE.Vector3(c.x, Math.max(.8, c.y), c.z), Math.max(3.2, Math.hypot(size.x, size.z) * 1.35 + 1.6));
+  const total = Math.max(.033, (Math.max(2, motion.frames) - 1) / (motion.fps || 30));
+  const ends: number[] = []; let acc = 0;
+  for (const g of segments) { acc += g.durationSec; ends.push(acc); }
+  const report = (sec: number) => { let k = ends.findIndex(e => sec < e - 1e-6); if (k < 0) k = Math.max(0, ends.length - 1); onStep?.({ index: k, t: sec, total }); };
+  const HOLD = .6;
+  let t = 0;
+  const show = (sec: number) => { const at = Math.min(total, Math.max(0, sec)); doll.sample({ t: at / total, walk: 0, sitting: false }); report(at); };
+  w.tick = dt => { t += dt; if (t > total + HOLD) t = 0; show(t); };
+  w.seek = u => { t = Math.min(1, Math.max(0, u)) * total; show(t); };
+  show(0);
+}
+
 /** 预览台：stage 变了就重建内容；playing=false 时停在当前帧，转台仍可拖拽。 */
-export default function VaultPreview({ stage, playing = true, onStep, onError }: { stage: Stage | null; playing?: boolean; onStep?: (s: StepState) => void; onError?: (msg: string) => void }) {
+export default function VaultPreview({ stage, playing = true, seekTo = null, onStep, onError }: { stage: Stage | null; playing?: boolean; /** 47：暂停时拖进度条（0–1）。 */ seekTo?: number | null; onStep?: (s: StepState) => void; onError?: (msg: string) => void }) {
   const host = useRef<HTMLDivElement>(null), world = useRef<World | null>(null);
   const play = useRef(playing); play.current = playing;
   const stepCb = useRef(onStep); stepCb.current = onStep;
@@ -184,7 +211,7 @@ export default function VaultPreview({ stage, playing = true, onStep, onError }:
     const camera = new THREE.PerspectiveCamera(42, 1, .05, 200);
     const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true;
     const content = new THREE.Group(); scene.add(content);
-    world.current = { camera, controls, content, tick: null, mixer: null, trash: [], urls: [] };
+    world.current = { camera, controls, content, tick: null, mixer: null, trash: [], urls: [], seek: null };
     const fit = () => { const w = el.clientWidth, h = el.clientHeight; if (w < 10 || h < 10) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); };
     const ro = new ResizeObserver(fit); ro.observe(el); fit();
     let raf = 0, last = performance.now();
@@ -208,10 +235,12 @@ export default function VaultPreview({ stage, playing = true, onStep, onError }:
       if (stage.kind === 'model') await buildModel(w, stage.url, alive);
       else if (stage.kind === 'sequence') await buildSequence(w, stage.seq, stage.catalog, alive, s => stepCb.current?.(s));
       else if (stage.kind === 'poses') buildPuppet(w, stage.poses, ink, accent);
+      else if (stage.kind === 'kimodo') await buildKimodo(w, stage.motion, stage.segments, hexRgb(accent), alive, s => stepCb.current?.(s));
       else if (stage.keys.length) buildCamera(w, stage.keys, ink, accent);
     };
     run().catch(e => { if (!off) errCb.current?.(`预览没载入：${(e as Error).message}`); });
     return () => { off = true; };
   }, [stage]);
+  useEffect(() => { if (seekTo != null) world.current?.seek?.(seekTo); }, [seekTo]);
   return <div className="vt-stage" ref={host} />;
 }

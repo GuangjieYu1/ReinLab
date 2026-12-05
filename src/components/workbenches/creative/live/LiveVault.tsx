@@ -1,7 +1,7 @@
 // 42 · 第四面「公共资产库 · 跨项目共享」：左拆解、中公共库、右预览与编辑（design/prd/42-shared-vault-decompose.md）。
 // 公共库按账号、不按档案；世界观没载入或载入失败也能用，只是不能「引用到当前档案」。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Beat, Catalog, Rig, Sequence, Step, VaultAsset, VaultRef, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { Beat, Catalog, KimodoMotion, KimodoStatus, Rig, Sequence, Step, VaultAsset, VaultRef, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { AssetPick } from '../../AgentDock';
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
@@ -9,6 +9,8 @@ import type { CreativeAdapter, CreativeError } from './adapter';
 import VaultDecompose, { yuan } from './VaultDecompose';
 import VaultGrid, { TYPE_ZH } from './VaultGrid';
 import VaultPreview, { type Stage, type StepState } from './VaultPreview';
+import KimodoEditor, { checkDraft, draftBody, SAMPLE_SEGMENTS, type KimodoDraft } from './KimodoEditor';
+import { kimodoMotionOf } from './stage-assets';
 import './vault.css';
 
 export type Face = 'world' | 'novel' | 'video' | 'vault';
@@ -51,13 +53,18 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
   const [selId, setSelId] = useState<string | null>(null), [version, setVersion] = useState(0);
   const [count, setCount] = useState<number | null>(null);
   const [unreadIds, setUnreadIds] = useState<Set<string>>(loadUnread);
+  // 47：本机 Kimodo 状态（查看不加载模型）；「直接文生动作」时右栏换成生成面板
+  const [kimodo, setKimodo] = useState<KimodoStatus | null>(null), [kimodoErr, setKimodoErr] = useState('');
+  const [synth, setSynth] = useState(false);
+  const loadKimodo = () => vault.kimodoStatus().then(st => { setKimodo(st); setKimodoErr(''); }, e => setKimodoErr((e as Error).message));
+  useEffect(() => { void loadKimodo(); }, [vault]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { vault.vaultAssets().then(r => setCount(r.assets.length), () => setCount(null)); }, [vault, version]);
   const bump = () => setVersion(v => v + 1);
   const putUnread = (next: Set<string>) => { saveUnread(next); setUnreadIds(next); };
   const markNew = (ids: string[]) => { putUnread(new Set([...unreadIds, ...ids])); bump(); };
   // 打开即已读：选中资产的同时去掉它的角标。
   const openAsset = (id: string) => {
-    setSelId(id);
+    setSelId(id); setSynth(false);
     if (unreadIds.has(id)) { const n = new Set(unreadIds); n.delete(id); putUnread(n); }
   };
   return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="vault" onFace={f => onFace(f as Face)}
@@ -67,8 +74,10 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
     status={<><span><i className="en-sq" />公共资产库</span><span>当前档案《{worldTitle}》{canRef ? '' : '（未载入，暂不能引用）'}</span><span>真实数据</span></>}>
     <div className="cr rh cw vt">
       <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
-      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
-      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />
+      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); setSynth(false); bump(); }}
+        onSynth={() => { setSynth(true); void loadKimodo(); }} synthOn={synth} />
+      {synth ? <KimodoCreate vault={vault} status={kimodo} statusErr={kimodoErr} onCancel={() => setSynth(false)} onCreated={id => { setSynth(false); setSelId(id); bump(); void loadKimodo(); }} />
+        : <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} kimodo={kimodo} kimodoErr={kimodoErr} onKimodo={loadKimodo} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />}
     </div>
   </BenchFrame>;
 }
@@ -96,7 +105,50 @@ function galleryOf(a: VaultAsset): Shot[] {
 const fmtFrame = (f: number) =>`F${f} · ${(f / 24).toFixed(2)}s`;
 const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; onChanged: () => void; onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void }) {
+/** 47：Kimodo 合成错误的人话（503 本地能力不可用 / 502 合成失败 / 409 过期 / 422 参数）。 */
+function kimodoError(e: unknown): Error {
+  const x = e as CreativeError;
+  if (x.code === 'KIMODO_UNAVAILABLE' || x.code === 'HTTP_503') return new Error(`本机 Kimodo 不可用：${x.message}。输入已保留，修好模型配置后可重试。`);
+  if (x.code === 'HTTP_409' || x.code === 'REVISION_STALE' || x.code === 'CONFLICT') return new Error(`${x.message}。这条动作刚被别处重算过，重新打开它再改。`);
+  return new Error(`${x.message}${/保留|重试/.test(x.message) ? '' : '。输入已保留，可直接重试。'}`);
+}
+const draftOf = (m: KimodoMotion): KimodoDraft => ({ segments: m.segments.map(s => ({ ...s })), skeleton: m.skeleton, seed: String(m.seed), transition: m.segments.length > 1 ? String(m.transitionFrames) : '' });
+const sameDraft = (a: KimodoDraft, m: KimodoMotion) => JSON.stringify(draftBody(a)) === JSON.stringify(draftBody(draftOf(m)));
+const kimodoLine = (m: KimodoMotion) => `${m.frames} 帧 · ${(m.frames / (m.fps || 30)).toFixed(2)}s · seed ${m.seed} · 过渡 ${m.transitionFrames} 帧 · 步数 ${m.steps}`;
+
+/** 47 · 直接文生动作：同一分段编辑器 + 名称，成功后直接打开新资产。 */
+function KimodoCreate({ vault, status, statusErr, onCancel, onCreated }: { vault: CreativeAdapter['vault']; status: KimodoStatus | null; statusErr: string; onCancel: () => void; onCreated: (id: string) => void }) {
+  const [name, setName] = useState('');
+  const [draft, setDraft] = useState<KimodoDraft>(() => ({ segments: SAMPLE_SEGMENTS.map(s => ({ ...s })), skeleton: status?.availableSkeletons.includes('soma') === false && status.availableSkeletons.includes('g1') ? 'g1' : 'soma', seed: '', transition: '' }));
+  const [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  const started = useRef(0), [sec, setSec] = useState(0);
+  useEffect(() => { if (!busy) return; const t = window.setInterval(() => setSec((performance.now() - started.current) / 1000), 200); return () => clearInterval(t); }, [busy]);
+  const problem = checkDraft(draft) || (!name.trim() ? '给这条动作起个名字。' : '') || (status && !status.availableSkeletons.includes(draft.skeleton) ? '所选骨架本机不可用。' : '');
+  const go = async () => {
+    if (busy || problem) return;
+    setBusy(true); setErr(''); started.current = performance.now(); setSec(0);
+    try { const a = await vault.synthesizeKimodoMotion({ name: name.trim(), ...draftBody(draft) }); onCreated(a.id); }
+    catch (e) { setErr(kimodoError(e).message); }
+    finally { setBusy(false); }
+  };
+  return <aside className="ad vt-right">
+    <header className="vt-head"><b>直接文生动作</b><small>KIMODO · 本机 M5 · 不计 API 费</small></header>
+    <div className="vt-scroll">
+      <label className="vt-field">名称<input value={name} maxLength={80} disabled={busy} onChange={e => setName(e.target.value)} placeholder="如「两步回头」" /></label>
+      <KimodoEditor draft={draft} status={status} statusErr={statusErr} disabled={busy} onChange={setDraft} />
+      <small className="vt-note">参考：常驻热机时 5 秒双段约 6.4 秒；冷启动、排队、换骨架另计。</small>
+      {problem && !busy && <small className="vt-note">{problem}</small>}
+      {busy && <div className="vt-progress" role="status"><i className="vt-indef" /><span>本机合成中 · {sec.toFixed(1)}s</span></div>}
+      {err && <div className="vt-alert" role="alert">{err}</div>}
+    </div>
+    <footer className="vt-foot">
+      <button className="rh-btn is-solid" disabled={busy || !!problem} onClick={() => void go()}>{busy ? '本机合成中…' : '生成动作'}</button>
+      <button className="rh-btn" disabled={busy} onClick={onCancel}>取消</button>
+    </footer>
+  </aside>;
+}
+
+function VaultDetail({ adapter, id, canRef, kimodo, kimodoErr, onKimodo, onChanged, onReferenced, onCarry }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; kimodo: KimodoStatus | null; kimodoErr: string; onKimodo: () => void; onChanged: () => void; onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void }) {
   const vault = adapter.vault;
   // 带去使用：钉入成功但素材树没刷新出来时记下这次引用，重试只刷新、不重复钉入
   const [pinned, setPinned] = useState<{ ref: VaultRef; face: CarryFace } | null>(null), carrying = useRef(false);
@@ -107,10 +159,13 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: 
   const [playing, setPlaying] = useState(true), [step, setStep] = useState<StepState | null>(null);
   const [beat, setBeat] = useState(0), [schedule, setSchedule] = useState('');
   const [view, setView] = useState(0), [turnLimit, setTurnLimit] = useState('0.5');
+  const [kDraft, setKDraft] = useState<KimodoDraft | null>(null), [seekTo, setSeekTo] = useState<number | null>(null);
+  const synthStart = useRef(0), [synthSec, setSynthSec] = useState(0);
 
   const adopt = (a: VaultAsset) => {
     setAsset(a); setName(a.name); setTags(a.tags.join('，')); setPrompt(a.prompt);
     if (a.content.type === 'motion' && a.content.motion.engine === 'mesh2motion') setSeq(a.content.motion);
+    if (a.content.type === 'motion' && a.content.motion.engine === 'kimodo') setKDraft(draftOf(a.content.motion));
     if (a.content.type === 'performance') setSchedule(a.content.frameSchedule);
   };
   useEffect(() => {
@@ -129,6 +184,8 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: 
     if (c.type === 'model3d') { const url = fileOf(asset, c.entryPath); return url ? { kind: 'model', url } : null; }
     if (c.type === 'camera') return { kind: 'camera', keys: c.keys };
     if (c.type === 'motion' && c.motion.engine === 'mesh2motion') return seq && catalog && seq.steps.length ? { kind: 'sequence', seq, catalog } : null;
+    // 47：Kimodo 预览用已保存的 GLB（URL 带修订目录，重算后换新文件）
+    if (c.type === 'motion' && c.motion.engine === 'kimodo') { const m = kimodoMotionOf(asset); return m ? { kind: 'kimodo', motion: m, segments: c.motion.segments } : null; }
     if (c.type === 'motion' && 'poses' in c.motion) return { kind: 'poses', poses: c.motion.poses };
     return null;
   }, [asset, seq, catalog]);
@@ -183,6 +240,23 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: 
     catch (e) { if ((e as CreativeError).code === 'COMPILE_INVALID') throw new Error(`编排没通过校验，已保留旧编排：${(e as Error).message}`); throw e; }
   });
 
+  const kim = asset.content.type === 'motion' && asset.content.motion.engine === 'kimodo' ? asset.content.motion : null;
+  const kProblem = kDraft ? checkDraft(kDraft) || (kimodo && !kimodo.availableSkeletons.includes(kDraft.skeleton) ? '所选骨架本机不可用。' : '') : '';
+  const resynth = () => {
+    if (!kim || !kDraft || busy) return;
+    synthStart.current = performance.now(); setSynthSec(0);
+    const tick = window.setInterval(() => setSynthSec((performance.now() - synthStart.current) / 1000), 200);
+    void run('resynth', async () => {
+      try {
+        const a = await vault.resynthesizeKimodoMotion(asset.id, draftBody(kDraft));
+        adopt(a); setSeekTo(null); setPlaying(true); onChanged();
+        const m = a.content.type === 'motion' && a.content.motion.engine === 'kimodo' ? a.content.motion : null;
+        setNote(`已重新合成${m ? ` · ${kimodoLine(m)}` : ''} · 本机用时 ${((performance.now() - synthStart.current) / 1000).toFixed(1)}s。`);
+      } catch (e) { throw kimodoError(e); }
+      finally { clearInterval(tick); onKimodo(); }
+    });
+  };
+
   const c = asset.content;
   const shots = galleryOf(asset);
   const turnMax = Number(turnLimit);
@@ -203,9 +277,12 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: 
     <header className="vt-head"><b>{asset.name}</b><small>{TYPE_ZH[asset.type]} · {deleted ? '回收站' : '在用'} · 更新 {new Date(asset.updatedAt).toLocaleString()}</small></header>
     <div className="vt-scroll">
       {stage && <div className="vt-stage-wrap">
-        <VaultPreview stage={stage} playing={playing} onStep={setStep} onError={setErr} />
-        <div className="vt-stage-bar"><button className="rh-btn" onClick={() => setPlaying(p => !p)}>{playing ? '暂停' : '播放'}</button>
-          {step && seq && <span className="vt-note">第 {step.index + 1} 段 · {seq.steps[step.index]?.label} · {step.t.toFixed(1)}/{step.total.toFixed(1)}s</span>}</div>
+        <VaultPreview stage={stage} playing={playing} seekTo={seekTo} onStep={setStep} onError={setErr} />
+        <div className="vt-stage-bar"><button className="rh-btn" onClick={() => { setPlaying(p => !p); setSeekTo(null); }}>{playing ? '暂停' : '播放'}</button>
+          {step && seq && !kim && <span className="vt-note">第 {step.index + 1} 段 · {seq.steps[step.index]?.label} · {step.t.toFixed(1)}/{step.total.toFixed(1)}s</span>}
+          {kim && <input className="vt-scrub" type="range" min="0" max="1" step="0.001" aria-label="动作进度" value={step ? Math.min(1, step.t / Math.max(.001, step.total)) : 0}
+            onChange={e => { setPlaying(false); setSeekTo(Number(e.target.value)); }} />}
+          {kim && step && <span className="vt-note vt-mono">{kim.segments[step.index]?.labelZh ?? ''} · {step.t.toFixed(2)}/{step.total.toFixed(2)}s</span>}</div>
       </div>}
       {(c.type === 'character' || c.type === 'scene') && (shots.length
         ? <RefGallery key={shots.map(s => s.key).join('|')} shots={shots} at={Math.min(view, shots.length - 1)} onAt={setView} name={asset.name} />
@@ -219,6 +296,14 @@ function VaultDetail({ adapter, id, canRef, onChanged, onReferenced, onCarry }: 
       {c.type === 'model3d' && !stage && <div className="vt-alert">入口文件 {c.entryPath} 不在资产文件里，没法预览。</div>}
       {c.type === 'camera' && <small className="vt-note">{c.keys.length} 个关键帧 · {fmtFrame(c.keys[0].frame)} → {fmtFrame(c.keys[c.keys.length - 1].frame)}</small>}
       {c.type === 'motion' && c.motion.engine === 'kalidokit' && <small className="vt-note">实测骨骼 {c.motion.poses.length} 帧（MediaPipe Heavy + Kalidokit）</small>}
+      {kim && !stage && <div className="vt-alert">动作文件 {kim.entryPath} 不在资产文件里，没法预览。重新合成可补回。</div>}
+      {kim && <small className="vt-note vt-mono">Kimodo · {kim.skeleton === 'g1' ? 'Unitree G1' : 'SOMA'} · {kimodoLine(kim)}</small>}
+      {kim && kDraft && <KimodoEditor draft={kDraft} status={kimodo} statusErr={kimodoErr} active={step?.index ?? -1} disabled={deleted || busy === 'resynth'} onChange={setKDraft} />}
+      {kim && kDraft && <div className="cw-row">
+        <button className="rh-btn is-solid" disabled={deleted || !!busy || !!kProblem} title={kProblem} onClick={resynth}>{busy === 'resynth' ? `本机合成中… ${synthSec.toFixed(1)}s` : '重新合成'}</button>
+        <button className="rh-btn" disabled={!!busy || sameDraft(kDraft, kim)} onClick={() => setKDraft(draftOf(kim))}>撤回未合成的修改</button>
+        {kProblem && busy !== 'resynth' && <small className="vt-note">{kProblem}</small>}
+      </div>}
       {isMesh && seq && <SequenceEditor seq={seq} catalog={catalog} active={step?.index ?? -1} onChange={setSeq} />}
       {isMesh && seq && <div className="cw-row"><button className="rh-btn is-solid" disabled={deleted || !!busy || !seq.steps.length} onClick={() => void compile()}>{busy === 'compile' ? '编译中…' : '编译并保存'}</button>
         {c.type === 'motion' && c.motion.engine === 'mesh2motion' && <button className="rh-btn" disabled={!!busy} onClick={() => setSeq(c.motion as Sequence)}>撤回未保存的编排</button>}</div>}

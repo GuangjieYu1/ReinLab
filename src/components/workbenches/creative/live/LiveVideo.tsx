@@ -11,7 +11,7 @@ import { innLobbyTemplate } from './furniture';
 import { CreativeAssistant, type DockBridge } from './NovelPanels';
 import { fileUrl } from './PersonLook';
 import { recordShot, Viewport3, type Doll, type Mark, type Scene3, type ViewportHandle } from './Viewport3';
-import { catalogOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
+import { catalogOf, kimodoMotionOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
 import type { Catalog, CameraKey, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { Face } from './LiveVault';
 import './video-live.css';
@@ -83,6 +83,8 @@ function resolveAsset(a: VaultAsset, type: VaultType): Bound {
     const m = a.content.motion;
     if (m.engine === 'mesh2motion') return m.steps.length ? { ok: true, name: a.name, motion: { kind: 'sequence', seq: m } } : { ok: false, why: '动作没有分段' };
     if (m.engine === 'kalidokit') return m.poses.length ? { ok: true, name: a.name, motion: { kind: 'poses', poses: m.poses } } : { ok: false, why: '动作没有姿态帧' };
+    // 47：Kimodo 的 GLB 在本资产 manifest 里；URL 带修订目录，重算后指纹与缓存键自然换新
+    if (m.engine === 'kimodo') { const k = kimodoMotionOf(a); return k ? { ok: true, name: a.name, motion: k } : { ok: false, why: '动作文件缺失' }; }
     return { ok: false, why: '这一批还不支持 posecode 动作' };
   }
   return { ok: false, why: '资产类型不符' };
@@ -319,10 +321,27 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
     const models: Record<string, string> = {};
     for (const p of w.prims) { const b = p.vaultModelId ? bound[p.vaultModelId] : null; if (b?.ok && b.url) models[p.vaultModelId!] = b.url; }
     const camId = s.camera.vaultCameraId, cb = camId ? bound[camId] : null;
+    // 47：切镜后绑定详情可能尚在路上；录制前把未解析的动作绑定补取到位，免得跳过等待把占位人偶录进成片
+    const resolvedMotions = new Map<string, ResolvedMotion | null>();
+    for (const c of s.cast) {
+      if (!c.motionVaultId || resolvedMotions.has(c.motionVaultId)) continue;
+      const existing = bound[c.motionVaultId];
+      if (existing) {
+        if (!existing.ok) throw new Error(`${person(c.entityId)?.name ?? c.entityId} 的动作不可用：${existing.why}`);
+        resolvedMotions.set(c.motionVaultId, existing.motion ?? null);
+        continue;
+      }
+      const asset = await adapter.vault.vaultAsset(c.motionVaultId).catch((e: unknown) => {
+        throw new Error(`${person(c.entityId)?.name ?? c.entityId} 的动作还没取到：${(e as Error).message}`);
+      });
+      const res = resolveAsset(asset, 'motion');
+      if (!res.ok) throw new Error(`${person(c.entityId)?.name ?? c.entityId} 的动作不可用：${res.why}`);
+      resolvedMotions.set(c.motionVaultId, res.motion ?? null);
+    }
     return {
       room: place?.place?.room ?? null, prims: w.prims, vaultModels: models,
       vaultCamKeys: cb?.ok ? cb.keys ?? null : null, durationSec: s.durationSec, catalog,
-      dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId) }; }),
+      dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: c.motionVaultId ? (resolvedMotions.get(c.motionVaultId) ?? null) : null }; }),
     };
   };
   const decide = (p: Proposal, d: 'accepted' | 'rejected') => act(async () => { await ops([{ op: 'proposal.decide', id: p.id, decision: d }]); setGhostId(null); await Promise.all([loadShots(), loadWb(), loadProps()]); });

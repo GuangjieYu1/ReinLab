@@ -12,8 +12,27 @@ import { applyMigrations } from "../src/db/migrate";
 import { LoginRequiredError } from "../src/creative/download";
 import type { ImageProvider } from "../src/creative/image/provider";
 import { capClipDurationSec, formatMeshCatalogForPrompt } from "../src/creative/vault/mesh2motion";
-import type { CvDecomposeResult, CvRunner } from "../src/creative/vault/decompose";
-import type { Cost, Decompose, Job, VaultAsset, VaultRefImage, VaultSource } from "@reinlab/contracts";
+import { estimateDecompositionV2, type CvDecomposeResult, type CvRunner } from "../src/creative/vault/decompose";
+import {
+  KIMODO_SKELETONS,
+  createKimodoRunner,
+  validateKimodoPlan,
+  writeSkeletonGlb,
+  type KimodoRunner,
+} from "../src/creative/vault/kimodo";
+import { ApiFailure } from "../src/api/errors";
+import type {
+  Cost,
+  Decompose,
+  Job,
+  KimodoMotion,
+  KimodoStatus,
+  Segment,
+  Skeleton,
+  VaultAsset,
+  VaultRefImage,
+  VaultSource,
+} from "@reinlab/contracts";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -29,6 +48,7 @@ const dossierA = randomUUID();
 const dossierB = randomUUID();
 let app: Awaited<ReturnType<typeof createApp>>;
 let appNoVision: Awaited<ReturnType<typeof createApp>>;
+let appKimodo: Awaited<ReturnType<typeof createApp>>;
 let cookieA = "";
 let cookieB = "";
 let root = "";
@@ -60,6 +80,96 @@ let appNoCv: Awaited<ReturnType<typeof createApp>>;
 const cvCalls: { videoPath: string; outDir: string }[] = [];
 let v2Failure: "none" | "call-b" = "none";
 const V2_SOURCE = "测试样片.mp4";
+
+type KimodoCall = {
+  skeleton: Skeleton;
+  segments: Segment[];
+  transitionFrames: number;
+  steps: number;
+  seed: number;
+  outputDir: string;
+  frames: number;
+};
+const kimodoCalls: KimodoCall[] = [];
+let kimodoAvailable: Skeleton[] = ["soma", "g1"];
+let kimodoFail: string | null = null;
+let kimodoRunning = 0;
+let kimodoMaxConcurrent = 0;
+type KimodoGate = { started: Promise<void>; wait: Promise<void>; markStarted: () => void; release: () => void };
+const makeKimodoGate = (): KimodoGate => {
+  let markStarted!: () => void;
+  const started = new Promise<void>((done) => (markStarted = done));
+  let release!: () => void;
+  const wait = new Promise<void>((done) => (release = done));
+  return { started, wait, markStarted, release };
+};
+let kimodoGate: KimodoGate | null = null;
+
+const mockKimodoRunner: KimodoRunner = {
+  async status(): Promise<KimodoStatus> {
+    const reasons: Partial<Record<Skeleton, string>> = {};
+    for (const skeleton of ["soma", "g1"] as const)
+      if (!kimodoAvailable.includes(skeleton)) reasons[skeleton] = "测试里没有这套权重";
+    return {
+      availableSkeletons: [...kimodoAvailable],
+      worker: kimodoRunning > 0 ? "busy" : "stopped",
+      activeSkeleton: null,
+      reasons,
+    };
+  },
+  async synthesize(input) {
+    const plan = validateKimodoPlan(input.segments, input.transitionFrames);
+    kimodoCalls.push({
+      skeleton: input.skeleton,
+      segments: plan.segments,
+      transitionFrames: plan.transitionFrames,
+      steps: input.steps ?? 10,
+      seed: input.seed,
+      outputDir: input.outputDir,
+      frames: plan.frames,
+    });
+    kimodoRunning += 1;
+    kimodoMaxConcurrent = Math.max(kimodoMaxConcurrent, kimodoRunning);
+    try {
+      if (kimodoGate) {
+        kimodoGate.markStarted();
+        await kimodoGate.wait;
+      }
+      if (kimodoFail) throw new ApiFailure("KIMODO_FAILED", 502, `Kimodo 合成失败：${kimodoFail}`);
+      const frames = plan.frames;
+      const joints = KIMODO_SKELETONS[input.skeleton].parents.length;
+      const roots = new Float32Array(frames * 3);
+      for (let frame = 0; frame < frames; frame += 1) {
+        roots[frame * 3] = frame * 0.001;
+        roots[frame * 3 + 1] = 1.6;
+        roots[frame * 3 + 2] = frame * 0.002;
+      }
+      const rotations = new Float32Array(frames * joints * 4);
+      for (let index = 0; index < frames * joints; index += 1) rotations[index * 4 + 3] = 1;
+      return {
+        bytes: writeSkeletonGlb(input.skeleton, roots, rotations, 30),
+        frames,
+        joints,
+        skeleton: input.skeleton,
+        transitionFrames: plan.transitionFrames,
+        steps: input.steps ?? 10,
+        seed: input.seed,
+      };
+    } finally {
+      kimodoRunning -= 1;
+    }
+  },
+  async close() {},
+};
+
+const resetKimodoMock = (): void => {
+  kimodoCalls.length = 0;
+  kimodoAvailable = ["soma", "g1"];
+  kimodoFail = null;
+  kimodoRunning = 0;
+  kimodoMaxConcurrent = 0;
+  kimodoGate = null;
+};
 
 const fakeDownload: typeof import("../src/creative/download").downloadVideo = async (_deps, input) => {
   if (downloadMode === "login") throw new LoginRequiredError("bilibili");
@@ -495,6 +605,130 @@ function v2CallBReply() {
   });
 }
 
+function v2KimodoCallBReply(over: { nonhumanoid?: boolean; missingSecond?: boolean } = {}) {
+  const motions: Record<string, unknown>[] = [
+    {
+      characterId: "char_01",
+      title: "少女转身",
+      prompt: "先向左转身，再前行两步。",
+      framingNote: "半身构图，腿部动作按全片走路节奏推断补全。",
+      skeleton: "soma",
+      segments: [
+        { durationSec: 2, labelZh: "左转", promptEn: "Turn left while shifting weight." },
+        { durationSec: 3, labelZh: "前行两步", promptEn: "Take two steps forward." },
+      ],
+    },
+  ];
+  if (!over.missingSecond) {
+    motions.push(
+      over.nonhumanoid
+        ? { characterId: "char_02", kind: "nonhumanoid", rigHint: "dragon", actionHint: "fly forward" }
+        : {
+            characterId: "char_02",
+            title: "老人提灯前行",
+            prompt: "提灯缓慢前行。",
+            framingNote: "中景，被少女遮住一部分下肢。",
+            skeleton: "g1",
+            segments: [{ durationSec: 2, labelZh: "提灯走", promptEn: "Walk slowly with the lantern." }],
+          },
+    );
+  }
+  return JSON.stringify({
+    motions,
+    performance: {
+      title: "码头回望",
+      beats: [
+        {
+          startFrame: 0,
+          endFrame: 23,
+          somIndex: 0,
+          bodyAction: "重心前移。",
+          facialMuscleCue: "未见近脸细节。",
+          gaze: "看向码头尽头。",
+          envInteraction: "鞋底压住湿木。",
+          motivation: "确认去路。",
+          beatPrompt: "F0–F23：两人沿码头向前。",
+        },
+      ],
+      frameSchedule: '0: "沿码头向前"',
+    },
+  });
+}
+
+function v1KimodoReply() {
+  return JSON.stringify({
+    motions: [
+      {
+        subject: "红围巾旅人",
+        title: "两步回头",
+        prompt: "先前行两步，再回头。",
+        framingNote: "下肢短暂遮挡。",
+        skeleton: "soma",
+        segments: [
+          { durationSec: 2, labelZh: "前行两步", promptEn: "Take two steps forward." },
+          { durationSec: 3, labelZh: "停步回头", promptEn: "Stop and look back over the left shoulder." },
+        ],
+      },
+      {
+        subject: "提灯老人",
+        title: "提灯走",
+        prompt: "提灯缓慢前行。",
+        skeleton: "g1",
+        segments: [{ durationSec: 2, labelZh: "提灯走", promptEn: "Walk slowly with the lantern." }],
+      },
+    ],
+  });
+}
+
+type ParsedGlb = {
+  buffer: Buffer;
+  json: {
+    asset: { version: string };
+    scenes: { nodes: number[] }[];
+    nodes: { name: string; translation?: number[]; children?: number[] }[];
+    accessors: { bufferView: number; componentType: number; count: number; type: string; min?: number[]; max?: number[] }[];
+    bufferViews: { byteOffset?: number; byteLength: number }[];
+    animations: {
+      name: string;
+      samplers: { input: number; output: number; interpolation: string }[];
+      channels: { sampler: number; target: { node: number; path: string } }[];
+    }[];
+    buffers: { byteLength: number }[];
+  };
+  bin: Buffer;
+  binStart: number;
+  jsonLength: number;
+  binLength: number;
+};
+
+function parseGlb(bytes: Uint8Array): ParsedGlb {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(buffer.readUInt32LE(0)).toBe(0x46546c67);
+  expect(buffer.readUInt32LE(4)).toBe(2);
+  expect(buffer.readUInt32LE(8)).toBe(buffer.byteLength);
+  const jsonLength = buffer.readUInt32LE(12);
+  expect(buffer.readUInt32LE(16)).toBe(0x4e4f534a);
+  expect(jsonLength % 4).toBe(0);
+  const json = JSON.parse(buffer.subarray(20, 20 + jsonLength).toString("utf8").trim()) as ParsedGlb["json"];
+  const binLength = buffer.readUInt32LE(20 + jsonLength);
+  expect(binLength % 4).toBe(0);
+  expect(buffer.readUInt32LE(24 + jsonLength)).toBe(0x004e4942);
+  const binStart = 28 + jsonLength;
+  const bin = buffer.subarray(binStart, binStart + binLength);
+  return { buffer, json, bin, binStart, jsonLength, binLength };
+}
+
+function accessorFloats(glb: ParsedGlb, index: number): number[] {
+  const accessor = glb.json.accessors[index]!;
+  const view = glb.json.bufferViews[accessor.bufferView]!;
+  const components = accessor.type === "SCALAR" ? 1 : accessor.type === "VEC3" ? 3 : 4;
+  const total = accessor.count * components;
+  const values: number[] = [];
+  const start = glb.binStart + (view.byteOffset ?? 0);
+  for (let item = 0; item < total; item += 1) values.push(glb.buffer.readFloatLE(start + item * 4));
+  return values;
+}
+
 beforeAll(async () => {
   await applyMigrations(admin, resolve("infra/supabase/migrations"));
   await admin.query(
@@ -539,25 +773,31 @@ beforeAll(async () => {
       cvRunner: mockCvRunner,
     },
   };
+  const testVision = {
+    apiKey: "test-key",
+    model: "test-vision",
+    pricing: { inputPerMillion: 1, outputPerMillion: 2 },
+    transport: async (_input: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      visionCalls.push({ body });
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: visionReply(body) } }],
+          ...(visionUsage ? { usage: visionUsage } : {}),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  };
   app = await createApp({
     ...base,
     creativeVault: { ...base.creativeVault, imageProvider: mockImageProvider },
-    creativeVision: {
-      apiKey: "test-key",
-      model: "test-vision",
-      pricing: { inputPerMillion: 1, outputPerMillion: 2 },
-      transport: async (_input, init) => {
-        const body = JSON.parse(String(init?.body ?? "{}"));
-        visionCalls.push({ body });
-        return new Response(
-          JSON.stringify({
-            choices: [{ message: { content: visionReply(body) } }],
-            ...(visionUsage ? { usage: visionUsage } : {}),
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      },
-    },
+    creativeVision: testVision,
+  });
+  appKimodo = await createApp({
+    ...base,
+    creativeVault: { ...base.creativeVault, kimodoRunner: mockKimodoRunner },
+    creativeVision: testVision,
   });
   appNoVision = await createApp({
     ...base,
@@ -1706,5 +1946,684 @@ describe("42-V2 按需生成三视图", () => {
     expect(capClipDurationSec(10, { durationSec: 1, loop: false })).toBe(1.8);
     expect(capClipDurationSec(10, { durationSec: 2, loop: false })).toBe(2.8);
     expect(capClipDurationSec(10, { durationSec: 5, loop: false })).toBe(4.5);
+  });
+});
+
+describe("47 Kimodo GLB、分段与预算", () => {
+  const segment = (durationSec: number, labelZh = "段"): Segment => ({
+    promptEn: `Motion ${labelZh}.`,
+    labelZh,
+    durationSec,
+  });
+
+  it("soma 30 关节 / g1 34 关节：节点、通道、时间 accessor、四字节对齐与小端 FLOAT", () => {
+    const frames = 2;
+    const somaRoots: number[] = [];
+    for (let frame = 0; frame < frames; frame += 1) somaRoots.push(frame * 0.01, 1.6, frame * 0.02);
+    const somaRotations = new Array(frames * 30 * 4).fill(0);
+    for (let joint = 0; joint < frames * 30; joint += 1) somaRotations[joint * 4 + 3] = 1;
+    const soma = parseGlb(writeSkeletonGlb("soma", somaRoots, somaRotations, 30));
+    expect(soma.json.asset.version).toBe("2.0");
+    expect(soma.json.nodes).toHaveLength(30);
+    expect(soma.json.nodes.map((node) => node.name)).toEqual([...KIMODO_SKELETONS.soma.names]);
+    expect(soma.json.nodes[0]!.translation).toBeUndefined();
+    expect(soma.json.nodes[1]!.translation).toEqual([...KIMODO_SKELETONS.soma.offsets[1]!]);
+    expect(soma.json.nodes[0]!.children).toEqual([1, 22, 26]);
+    expect(soma.json.buffers[0]!.byteLength).toBe(soma.binLength);
+    expect(soma.json.animations).toHaveLength(1);
+    expect(soma.json.animations[0]!.name).toBe("KimodoMotion");
+    expect(soma.json.animations[0]!.channels).toHaveLength(31);
+    expect(soma.json.animations[0]!.channels[0]!.target).toEqual({ node: 0, path: "translation" });
+    expect(soma.json.animations[0]!.channels[1]!.target).toEqual({ node: 0, path: "rotation" });
+    for (const sampler of soma.json.animations[0]!.samplers) expect(sampler.interpolation).toBe("LINEAR");
+    const time = soma.json.accessors[0]!;
+    expect(time).toMatchObject({ count: 2, type: "SCALAR", componentType: 5126 });
+    expect(time.min).toEqual([0]);
+    expect(time.max).toEqual([1 / 30]);
+    expect(accessorFloats(soma, 0)).toEqual([0, Math.fround(1 / 30)]);
+    expect(accessorFloats(soma, 1)).toEqual(somaRoots.map((value) => Math.fround(value)));
+    expect(accessorFloats(soma, 2)).toEqual([0, 0, 0, 1, 0, 0, 0, 1]);
+
+    const g1 = parseGlb(writeSkeletonGlb("g1", [0, 1, 2], new Array(34 * 4).fill(0).map((_, index) => (index % 4 === 3 ? 1 : 0)), 30));
+    expect(g1.json.nodes).toHaveLength(34);
+    expect(g1.json.nodes.map((node) => node.name)).toEqual([...KIMODO_SKELETONS.g1.names]);
+    expect(g1.json.animations[0]!.channels).toHaveLength(35);
+    expect(g1.json.animations[0]!.channels[34]!.target).toEqual({ node: 33, path: "rotation" });
+    expect(g1.json.accessors[0]!.max).toEqual([0]);
+    expect(g1.binLength % 4).toBe(0);
+  });
+
+  it("累计秒数取整、总帧数、单段 transition=1、过渡上限与非法 422", () => {
+    const multi = validateKimodoPlan([segment(2, "前行"), segment(3, "回头")]);
+    expect(multi.segmentFrames).toEqual([60, 90]);
+    expect(multi.frames).toBe(150);
+    expect(multi.transitionFrames).toBe(15);
+    expect(validateKimodoPlan([segment(2), segment(3)], 60).transitionFrames).toBe(60);
+    expect(validateKimodoPlan([segment(0.51), segment(0.5)]).segmentFrames).toEqual([15, 15]);
+
+    const tiny = validateKimodoPlan([segment(0.5), segment(0.5)]);
+    expect(tiny.segmentFrames).toEqual([15, 15]);
+    expect(tiny.transitionFrames).toBe(14);
+    const single = validateKimodoPlan([segment(0.5)], 60);
+    expect(single).toMatchObject({ frames: 15, transitionFrames: 1 });
+    expect(validateKimodoPlan([segment(6), segment(6)]).frames).toBe(360);
+
+    const statusOf = (run: () => unknown): number | null => {
+      try {
+        run();
+        return null;
+      } catch (error) {
+        expect(error).toBeInstanceOf(ApiFailure);
+        return (error as ApiFailure).status;
+      }
+    };
+    expect(statusOf(() => validateKimodoPlan([segment(2), segment(3)], 61))).toBe(422);
+    expect(statusOf(() => validateKimodoPlan([segment(0.5), segment(0.5)], 15))).toBe(422);
+    expect(statusOf(() => validateKimodoPlan([segment(0.4)]))).toBe(422);
+    expect(statusOf(() => validateKimodoPlan([segment(6), segment(6), segment(0.5)]))).toBe(422);
+    expect(statusOf(() => validateKimodoPlan([]))).toBe(422);
+    expect(statusOf(() => validateKimodoPlan([{ ...segment(2), promptEn: "   " }]))).toBe(422);
+  });
+
+  it("estimateDecompositionV2：仅动作轨也预留 CALL_A + CALL_B", () => {
+    const pricing = { inputPerMillion: 1, outputPerMillion: 2 };
+    expect(estimateDecompositionV2(["motion"], "kimodo", pricing)).toMatchObject({
+      callA: { used: true },
+      callB: { used: true },
+    });
+    expect(estimateDecompositionV2(["motion"], "mesh2motion", pricing)).toMatchObject({
+      callA: { used: true },
+      callB: { used: true },
+    });
+    expect(estimateDecompositionV2(["motion"], "kalidokit", pricing)).toMatchObject({
+      callA: { used: false },
+      callB: { used: false },
+    });
+    expect(estimateDecompositionV2(["performance"], undefined, pricing)).toMatchObject({
+      callA: { used: false },
+      callB: { used: true },
+    });
+  });
+});
+
+describe("47 本机 Kimodo worker 协议与换骨架", () => {
+  const setupFakeKimodo = async (mode: "ok" | "err" | "bad" | "hang" = "ok") => {
+    const dir = await mkdtemp(join(tmpdir(), "reinlab-kimodo-"));
+    await mkdir(join(dir, "models"), { recursive: true });
+    await mkdir(join(dir, "build/release"), { recursive: true });
+    await writeFile(join(dir, "Llama-3-Kimodo-Q4_K.gguf"), "text");
+    await writeFile(join(dir, "tokenizer.gguf"), "tokenizer");
+    await writeFile(join(dir, "models/kimodo-soma-rp-v1.1-f32.gguf"), "soma");
+    await writeFile(join(dir, "models/kimodo-g1-rp-v1-f32.gguf"), "g1");
+    const log = join(dir, "protocol.log");
+    const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const log = process.env.KIMODO_TEST_LOG;
+const mode = process.env.KIMODO_TEST_MODE || 'ok';
+const append = (line) => fs.appendFileSync(log, line + '\\n');
+const args = process.argv.slice(2);
+const motion = args[1] || '';
+const joints = motion.includes('g1') ? 34 : 30;
+append('START ' + process.pid + ' ' + path.basename(motion));
+let buffer = '';
+function handle(line) {
+  const fields = line.split('\\t');
+  let frames = 0;
+  for (let index = 4; index < fields.length; index += 2) frames += Number(fields[index]);
+  append('REQ ' + process.pid + ' ' + JSON.stringify(fields));
+  const dir = fields[3];
+  fs.mkdirSync(dir, { recursive: true });
+  for (let index = 4; index < fields.length; index += 2) {
+    append('PROMPT ' + (index + 1) + ' ' + fs.readFileSync(fields[index + 1], 'utf8'));
+  }
+  const roots = Buffer.alloc(frames * 3 * 4);
+  for (let frame = 0; frame < frames; frame += 1) {
+    roots.writeFloatLE(frame * 0.01, frame * 12);
+    roots.writeFloatLE(1.5, frame * 12 + 4);
+  }
+  fs.writeFileSync(path.join(dir, 'root_positions.f32'), roots);
+  const rotations = Buffer.alloc(frames * joints * 4 * 4);
+  for (let index = 0; index < frames * joints; index += 1) rotations.writeFloatLE(1, index * 16 + 12);
+  fs.writeFileSync(path.join(dir, 'local_rotations_xyzw.f32'), rotations);
+  if (mode === 'err') { process.stdout.write('ERR\\t模拟失败\\n'); return; }
+  if (mode === 'bad') { process.stdout.write('OK\\t' + (frames + 1) + '\\t' + joints + '\\n'); return; }
+  if (mode === 'hang') return;
+  process.stdout.write('OK\\t' + frames + '\\t' + joints + '\\n');
+}
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf('\\n')) >= 0) {
+    const line = buffer.slice(0, index).replace(/\\r$/, '');
+    buffer = buffer.slice(index + 1);
+    handle(line);
+  }
+});
+process.stdin.on('end', () => { if (mode === 'hang') { setInterval(() => {}, 1000); return; } append('EXIT ' + process.pid); process.exit(0); });
+`;
+    await writeFile(join(dir, "build/release/kmd-generate"), script, { mode: 0o755 });
+    const runner = createKimodoRunner({
+      dir,
+      timeoutMs: 2_000,
+      switchTimeoutMs: 500,
+      killTimeoutMs: 500,
+      env: { KIMODO_TEST_LOG: log, KIMODO_TEST_MODE: mode },
+    });
+    return { dir, log, runner };
+  };
+
+  it("协议字段、临时目录清理、同骨架复用与换骨架旧进程先退出", async () => {
+    const fixture = await setupFakeKimodo("ok");
+    const outA = await mkdtemp(join(tmpdir(), "kimodo-out-a-"));
+    const outB = await mkdtemp(join(tmpdir(), "kimodo-out-b-"));
+    try {
+      const initial = await fixture.runner.status?.();
+      expect(initial).toMatchObject({ worker: "stopped", activeSkeleton: null, availableSkeletons: ["soma", "g1"] });
+
+      const first = await fixture.runner.synthesize({
+        skeleton: "soma",
+        segments: [segmentPlan(2, "前行"), segmentPlan(3, "回头")],
+        transitionFrames: 15,
+        steps: 10,
+        seed: 7,
+        outputDir: outA,
+      });
+      expect(first).toMatchObject({ frames: 150, joints: 30, skeleton: "soma", transitionFrames: 15, steps: 10, seed: 7 });
+      const firstGlb = parseGlb(first.bytes);
+      expect(firstGlb.json.nodes).toHaveLength(30);
+      expect(firstGlb.json.animations[0]!.channels).toHaveLength(31);
+      await expect(stat(outA)).rejects.toThrow();
+
+      const second = await fixture.runner.synthesize({
+        skeleton: "g1",
+        segments: [segmentPlan(0.5, "站定")],
+        seed: 8,
+        outputDir: outB,
+      });
+      expect(second).toMatchObject({ frames: 15, joints: 34, skeleton: "g1", transitionFrames: 1 });
+      expect(parseGlb(second.bytes).json.nodes).toHaveLength(34);
+
+      const log = (await readFile(fixture.log, "utf8")).trim().split("\n");
+      const requests = log.filter((line) => line.startsWith("REQ ")).map((line) => JSON.parse(line.replace(/^REQ \d+ /, "")));
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.slice(0, 3)).toEqual(["15", "10", "7"]);
+      expect(requests[0]!.slice(4, 8)).toEqual(["60", expect.stringContaining("prompt-1.txt"), "90", expect.stringContaining("prompt-2.txt")]);
+      expect(requests[1]!.slice(0, 2)).toEqual(["1", "10"]);
+      expect(requests[1]!.slice(4, 6)).toEqual(["15", expect.stringContaining("prompt-1.txt")]);
+      expect(log.filter((line) => line.startsWith("PROMPT 5")).map((line) => line.slice(9))).toEqual(["Motion 前行.", "Motion 站定."]);
+
+      const exits = log.filter((line) => line.startsWith("EXIT ")).map((line) => line.split(" ")[1]);
+      const starts = log.filter((line) => line.startsWith("START ")).map((line) => line.split(" ")[1]);
+      expect(starts).toHaveLength(2);
+      expect(starts[0]).not.toBe(starts[1]);
+      expect(exits).toContain(starts[0]);
+      const firstExit = log.findIndex((line) => line.startsWith(`EXIT ${starts[0]}`));
+      const secondStart = log.findIndex((line) => line.startsWith(`START ${starts[1]}`));
+      expect(firstExit).toBeGreaterThan(-1);
+      expect(firstExit).toBeLessThan(secondStart);
+
+      const idle = await fixture.runner.status?.();
+      expect(idle).toMatchObject({ worker: "idle", activeSkeleton: "g1" });
+      await fixture.runner.close?.();
+      const closed = await fixture.runner.status?.();
+      expect(closed).toMatchObject({ worker: "stopped", activeSkeleton: null });
+    } finally {
+      await fixture.runner.close?.();
+      await rm(fixture.dir, { recursive: true, force: true });
+      await rm(outA, { recursive: true, force: true });
+      await rm(outB, { recursive: true, force: true });
+    }
+  });
+
+  it("ERR 与坏输出都以 502 结束，坏输出会回收 worker", async () => {
+    const errFixture = await setupFakeKimodo("err");
+    try {
+      const out = await mkdtemp(join(tmpdir(), "kimodo-err-"));
+      try {
+        await expect(
+          errFixture.runner.synthesize({
+            skeleton: "soma",
+            segments: [segmentPlan(1, "出错")],
+            seed: 1,
+            outputDir: out,
+          }),
+        ).rejects.toMatchObject({ code: "KIMODO_FAILED", status: 502 });
+      } finally {
+        await rm(out, { recursive: true, force: true });
+      }
+    } finally {
+      await errFixture.runner.close?.();
+      await rm(errFixture.dir, { recursive: true, force: true });
+    }
+
+    const badFixture = await setupFakeKimodo("bad");
+    try {
+      const out = await mkdtemp(join(tmpdir(), "kimodo-bad-"));
+      try {
+        await expect(
+          badFixture.runner.synthesize({
+            skeleton: "soma",
+            segments: [segmentPlan(1, "坏帧")],
+            seed: 1,
+            outputDir: out,
+          }),
+        ).rejects.toMatchObject({ code: "KIMODO_FAILED", status: 502 });
+      } finally {
+        await rm(out, { recursive: true, force: true });
+      }
+      expect(await badFixture.runner.status?.()).toMatchObject({ worker: "stopped" });
+    } finally {
+      await badFixture.runner.close?.();
+      await rm(badFixture.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("等待输出超时会 SIGKILL 回收 worker", async () => {
+    const fixture = await setupFakeKimodo("hang");
+    const out = await mkdtemp(join(tmpdir(), "kimodo-hang-"));
+    try {
+      await expect(
+        fixture.runner.synthesize({
+          skeleton: "soma",
+          segments: [segmentPlan(1, "卡住")],
+          seed: 1,
+          outputDir: out,
+        }),
+      ).rejects.toMatchObject({ code: "KIMODO_FAILED", status: 502 });
+      expect(await fixture.runner.status?.()).toMatchObject({ worker: "stopped" });
+      const log = await readFile(fixture.log, "utf8");
+      const pid = Number(/START (\d+)/.exec(log)![1]);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      await fixture.runner.close?.();
+      await rm(fixture.dir, { recursive: true, force: true });
+      await rm(out, { recursive: true, force: true });
+    }
+  });
+});
+
+const segmentPlan = (durationSec: number, labelZh: string): Segment => ({
+  promptEn: `Motion ${labelZh}.`,
+  labelZh,
+  durationSec,
+});
+
+describe("47 HTTP 本机合成、重算与 V2/V1 拆解", () => {
+  const kApi = (path: string, init: RequestInit = {}, cookie = cookieA) =>
+    appKimodo.request(path, { ...init, headers: { ...headers(cookie), ...(init.headers ?? {}) } });
+  const kPost = (path: string, body: unknown, key = randomUUID(), cookie = cookieA) =>
+    kApi(path, { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": key } }, cookie);
+  const assetOf = async (id: string) => (await (await kApi(`/v1/creative/vault/assets/${id}`)).json()) as VaultAsset;
+  const waitJobOn = async (id: string, timeoutMs = 15_000): Promise<Job> => {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const res = await kApi(`/v1/creative/vault/decompositions/${id}`);
+      expect(res.status).toBe(200);
+      const job = (await res.json()) as Job;
+      if (job.status === "succeeded" || job.status === "failed") return job;
+      if (Date.now() > end) throw new Error(`job ${id} stuck at ${job.status}`);
+      await new Promise((done) => setTimeout(done, 60));
+    }
+  };
+  const visionText = (body: any): string => {
+    const content = body?.messages?.[0]?.content;
+    return Array.isArray(content)
+      ? content
+          .filter((part: any) => part?.type === "text")
+          .map((part: any) => String(part.text ?? ""))
+          .join("\n")
+      : "";
+  };
+  const motionOf = (asset: VaultAsset): KimodoMotion => {
+    expect(asset.content.type).toBe("motion");
+    const content = asset.content as { motion: KimodoMotion };
+    return content.motion;
+  };
+
+  it("status 不加载模型；直接合成 201、单段 transition=1、幂等重放只跑一次", async () => {
+    resetKimodoMock();
+    const status = await kApi("/v1/creative/vault/kimodo/status");
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      availableSkeletons: ["soma", "g1"],
+      worker: "stopped",
+      activeSkeleton: null,
+    });
+
+    const key = randomUUID();
+    const body = {
+      name: "两步回头",
+      segments: [
+        { durationSec: 2, labelZh: "前行两步", promptEn: "Take two steps forward." },
+        { durationSec: 3, labelZh: "停步回头", promptEn: "Stop and look back over the left shoulder." },
+      ],
+      seed: 12345,
+    };
+    const first = await kPost("/v1/creative/vault/motion/synthesize", body, key);
+    expect(first.status).toBe(201);
+    const asset = (await first.json()) as VaultAsset;
+    expect(asset).toMatchObject({ type: "motion", source: "user", status: "active", tags: expect.arrayContaining(["motion", "kimodo"]) });
+    const motion = motionOf(asset);
+    expect(motion).toMatchObject({
+      engine: "kimodo",
+      skeleton: "soma",
+      fps: 30,
+      entryPath: "v1/animation.glb",
+      transitionFrames: 15,
+      steps: 10,
+      seed: 12345,
+      frames: 150,
+    });
+    expect(asset.files).toHaveLength(1);
+    expect(asset.files[0]).toMatchObject({ path: "v1/animation.glb", mime: "model/gltf-binary" });
+    expect(asset.files[0]!.bytes).toBeGreaterThan(0);
+    expect(asset.prompt).toContain("前行两步：Take two steps forward.");
+    const file = await kApi(asset.files[0]!.url);
+    expect(file.status).toBe(200);
+    const glb = parseGlb(new Uint8Array(await file.arrayBuffer()));
+    expect(glb.json.nodes).toHaveLength(30);
+    expect(glb.json.animations[0]!.channels).toHaveLength(31);
+
+    const again = await kPost("/v1/creative/vault/motion/synthesize", body, key);
+    expect(again.status).toBe(201);
+    expect(((await again.json()) as VaultAsset).id).toBe(asset.id);
+    expect(kimodoCalls).toHaveLength(1);
+    expect(kimodoCalls[0]).toMatchObject({ transitionFrames: 15, steps: 10, seed: 12345, frames: 150 });
+
+    const single = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "G1 单段",
+      skeleton: "g1",
+      segments: [{ durationSec: 0.5, labelZh: "站定", promptEn: "Stand still." }],
+      transitionFrames: 60,
+    });
+    expect(single.status).toBe(201);
+    const singleAsset = (await single.json()) as VaultAsset;
+    expect(motionOf(singleAsset)).toMatchObject({ skeleton: "g1", frames: 15, transitionFrames: 1 });
+    expect(kimodoCalls.at(-1)).toMatchObject({ transitionFrames: 1, frames: 15 });
+    expect(parseGlb(new Uint8Array(await (await kApi(singleAsset.files[0]!.url)).arrayBuffer())).json.nodes).toHaveLength(34);
+  });
+
+  it("非法分段/过渡 422、缺骨架 503、通用入口拒绝无文件 Kimodo", async () => {
+    resetKimodoMock();
+    const badDuration = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "太短",
+      segments: [{ durationSec: 0.4, labelZh: "短", promptEn: "Too short." }],
+    });
+    expect(badDuration.status).toBe(422);
+    expect((await badDuration.json()).code).toBe("INVALID_INPUT");
+
+    const badTransition = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "坏过渡",
+      segments: [
+        { durationSec: 0.5, labelZh: "一", promptEn: "One." },
+        { durationSec: 0.5, labelZh: "二", promptEn: "Two." },
+      ],
+      transitionFrames: 15,
+    });
+    expect(badTransition.status).toBe(422);
+
+    kimodoAvailable = ["soma"];
+    const unavailable = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "缺 G1",
+      skeleton: "g1",
+      segments: [{ durationSec: 1, labelZh: "一", promptEn: "One." }],
+    });
+    expect(unavailable.status).toBe(503);
+    const message = (await unavailable.json()).message as string;
+    expect(message).toContain("本机 Kimodo（g1）不可用");
+    expect(message).toContain("请检查模型配置，或改用 Mesh2Motion");
+    expect(kimodoCalls).toHaveLength(0);
+
+    const generic = await kPost("/v1/creative/vault/assets", {
+      name: "手拼 Kimodo",
+      tags: [],
+      prompt: "",
+      content: {
+        type: "motion",
+        motion: {
+          engine: "kimodo",
+          skeleton: "soma",
+          fps: 30,
+          entryPath: "v1/animation.glb",
+          segments: [{ durationSec: 1, labelZh: "一", promptEn: "One." }],
+          transitionFrames: 1,
+          steps: 10,
+          seed: 1,
+          frames: 30,
+        },
+      },
+    });
+    expect(generic.status).toBe(422);
+  });
+
+  it("重算写新版本相对路径、保留 ID 与 subject，失败不破坏旧文件", async () => {
+    resetKimodoMock();
+    const created = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "待重算",
+      segments: [
+        { durationSec: 2, labelZh: "前行", promptEn: "Walk forward." },
+        { durationSec: 3, labelZh: "回头", promptEn: "Look back." },
+      ],
+      seed: 21,
+    });
+    expect(created.status).toBe(201);
+    const original = (await created.json()) as VaultAsset;
+    const oldUrl = original.files[0]!.url;
+    expect((await kApi(oldUrl)).status).toBe(200);
+
+    const resynth = await kPost(`/v1/creative/vault/assets/${original.id}/resynthesize`, {
+      segments: [{ durationSec: 3, labelZh: "站定", promptEn: "Stand still with both feet." }],
+      skeleton: "g1",
+      seed: 42,
+    });
+    expect(resynth.status).toBe(200);
+    const updated = (await resynth.json()) as VaultAsset;
+    expect(updated.id).toBe(original.id);
+    expect(motionOf(updated)).toMatchObject({
+      skeleton: "g1",
+      entryPath: "v2/animation.glb",
+      frames: 90,
+      transitionFrames: 1,
+      seed: 42,
+    });
+    expect(updated.files.map((file) => file.path)).toEqual(["v2/animation.glb"]);
+    expect((await kApi(updated.files[0]!.url)).status).toBe(200);
+    expect((await kApi(oldUrl)).status).toBe(404);
+
+    kimodoFail = "模拟重算失败";
+    const failed = await kPost(`/v1/creative/vault/assets/${original.id}/resynthesize`, { seed: 43 });
+    expect(failed.status).toBe(502);
+    expect((await failed.json()).message).toContain("Kimodo 合成失败：模拟重算失败");
+    kimodoFail = null;
+    const still = await assetOf(original.id);
+    expect(motionOf(still)).toMatchObject({ entryPath: "v2/animation.glb", seed: 42 });
+    expect((await kApi(still.files[0]!.url)).status).toBe(200);
+
+    const retried = await kPost(`/v1/creative/vault/assets/${original.id}/resynthesize`, { seed: 44 });
+    expect(retried.status).toBe(200);
+    const retriedAsset = (await retried.json()) as VaultAsset;
+    expect(motionOf(retriedAsset)).toMatchObject({ entryPath: "v3/animation.glb", seed: 44 });
+    expect((await kApi(retriedAsset.files[0]!.url)).status).toBe(200);
+  });
+
+  it("并发重算被资产级锁挡住返回 409", async () => {
+    resetKimodoMock();
+    const created = await kPost("/v1/creative/vault/motion/synthesize", {
+      name: "并发",
+      segments: [{ durationSec: 1, labelZh: "一", promptEn: "One." }],
+      seed: 1,
+    });
+    const asset = (await created.json()) as VaultAsset;
+    const blocker = await admin.connect();
+    try {
+      await blocker.query("begin");
+      await blocker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        `vault-resynthesize:${A}:${asset.id}`,
+      ]);
+      const blocked = await kPost(`/v1/creative/vault/assets/${asset.id}/resynthesize`, { seed: 2 });
+      expect(blocked.status).toBe(409);
+      expect((await blocked.json()).code).toBe("RESYNTHESIZE_CONFLICT");
+    } finally {
+      await blocker.query("rollback").catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  it("V2 仅选动作轨：默认 Kimodo、CALL_A + CALL_B、按 characterId 逐人串行出 GLB", async () => {
+    resetKimodoMock();
+    const saved = visionReply;
+    visionReply = (body) => {
+      const text = visionText(body);
+      if (text.includes("CALL_A")) return v2CallAReply();
+      if (text.includes("CALL_B")) return v2KimodoCallBReply();
+      return decompositionReply();
+    };
+    try {
+      const before = visionCalls.length;
+      const res = await kPost("/v1/creative/vault/decompositions", {
+        title: "V2 本机动作",
+        tracks: ["motion"],
+        durationSec: 4,
+        maxCostCny: 1,
+        sourceName: V2_SOURCE,
+      });
+      expect(res.status).toBe(202);
+      const { id } = (await res.json()) as { id: string };
+      const job = await waitJobOn(id);
+      expect(job.status).toBe("succeeded");
+      expect(job.error).toBeNull();
+      expect(job.assets).toHaveLength(2);
+      expect(job.assets!.every((asset) => asset.track === "motion")).toBe(true);
+      expect(job.assetIds.motion).toBe(job.assets![0]!.id);
+
+      const assets = [await assetOf(job.assets![0]!.id), await assetOf(job.assets![1]!.id)];
+      const motions = assets.map((asset) => motionOf(asset));
+      expect(motions.map((motion) => motion.skeleton).sort()).toEqual(["g1", "soma"]);
+      expect(motions.map((motion) => motion.frames).sort((a, b) => a - b)).toEqual([60, 150]);
+      expect(assets.map((asset) => (asset.content as { subject?: string }).subject).sort()).toEqual([
+        "C1 双马尾少女",
+        "C2 提灯老人",
+      ]);
+      for (const asset of assets) {
+        expect(asset.source).toBe("decomposition");
+        expect(asset.files).toHaveLength(1);
+        expect(asset.files[0]!.path).toBe(motionOf(asset).entryPath);
+        expect(asset.files[0]!.mime).toBe("model/gltf-binary");
+        expect((await kApi(asset.files[0]!.url)).status).toBe(200);
+      }
+      expect(kimodoCalls).toHaveLength(2);
+      expect(kimodoMaxConcurrent).toBe(1);
+
+      const calls = visionCalls.slice(before);
+      expect(calls).toHaveLength(2);
+      expect(visionText(calls[0]!.body)).toContain("CALL_A");
+      const callB = visionText(calls[1]!.body);
+      expect(callB).toContain("CALL_B");
+      expect(callB).not.toContain("Mesh2Motion 分类清单");
+      expect(callB).toContain("Set-of-Mark");
+    } finally {
+      visionReply = saved;
+    }
+  });
+
+  it("V2 缺人报出主体且不发布替代动作；非人形按 rigHint 降级 Mesh2Motion", async () => {
+    resetKimodoMock();
+    const saved = visionReply;
+    try {
+      visionReply = (body) => {
+        const text = visionText(body);
+        if (text.includes("CALL_A")) return v2CallAReply();
+        if (text.includes("CALL_B")) return v2KimodoCallBReply({ missingSecond: true });
+        return decompositionReply();
+      };
+      const missing = await kPost("/v1/creative/vault/decompositions", {
+        title: "V2 缺人",
+        tracks: ["motion"],
+        durationSec: 4,
+        maxCostCny: 1,
+        sourceName: V2_SOURCE,
+      });
+      const { id } = (await missing.json()) as { id: string };
+      const failed = await waitJobOn(id);
+      expect(failed.status).toBe("failed");
+      expect(failed.error?.code).toBe("DECOMPOSE_INVALID");
+      expect(failed.error?.message).toContain("C2 提灯老人");
+      expect(failed.assets ?? []).toHaveLength(0);
+      expect(kimodoCalls).toHaveLength(0);
+
+      resetKimodoMock();
+      visionReply = (body) => {
+        const text = visionText(body);
+        if (text.includes("CALL_A")) return v2CallAReply();
+        if (text.includes("CALL_B")) return v2KimodoCallBReply({ nonhumanoid: true });
+        return decompositionReply();
+      };
+      const fallback = await kPost("/v1/creative/vault/decompositions", {
+        title: "V2 非人形",
+        tracks: ["motion"],
+        durationSec: 4,
+        maxCostCny: 1,
+        sourceName: V2_SOURCE,
+      });
+      const fallbackId = ((await fallback.json()) as { id: string }).id;
+      const fallbackJob = await waitJobOn(fallbackId);
+      expect(fallbackJob.status).toBe("succeeded");
+      expect(fallbackJob.assets).toHaveLength(2);
+      const fallbackAssets = await Promise.all(fallbackJob.assets!.map((asset) => assetOf(asset.id)));
+      const mesh = fallbackAssets.find((asset) => (asset.content as { motion: { engine: string } }).motion.engine === "mesh2motion");
+      const kimodo = fallbackAssets.find((asset) => (asset.content as { motion: { engine: string } }).motion.engine === "kimodo");
+      expect(mesh).toBeTruthy();
+      expect((mesh!.content as { motion: { rig: string; steps: { slug: string }[] } }).motion).toMatchObject({
+        engine: "mesh2motion",
+        rig: "dragon",
+      });
+      expect((mesh!.content as { framingNote?: string }).framingNote).toContain("非人形降级 Mesh2Motion");
+      expect(kimodo).toBeTruthy();
+      expect(kimodoCalls).toHaveLength(1);
+    } finally {
+      visionReply = saved;
+    }
+  });
+
+  it("V1 采样帧同样按人物返回 Kimodo GLB；显式缺少骨架时任务失败且不发布替代动作", async () => {
+    resetKimodoMock();
+    const saved = visionReply;
+    visionReply = () => v1KimodoReply();
+    try {
+      const res = await kPost(
+        "/v1/creative/vault/decompositions",
+        framesBody({ tracks: ["motion"], motionEngine: "kimodo", durationSec: 2 }),
+      );
+      expect(res.status).toBe(202);
+      const { id } = (await res.json()) as { id: string };
+      const job = await waitJobOn(id);
+      expect(job.status).toBe("succeeded");
+      expect(job.assets).toHaveLength(2);
+      expect(kimodoCalls).toHaveLength(2);
+      for (const entry of job.assets!) {
+        const asset = await assetOf(entry.id);
+        const motion = motionOf(asset);
+        expect(motion.engine).toBe("kimodo");
+        expect(asset.files[0]!.path).toBe(motion.entryPath);
+        expect((await kApi(asset.files[0]!.url)).status).toBe(200);
+      }
+
+      resetKimodoMock();
+      kimodoAvailable = [];
+      const unavailable = await kPost(
+        "/v1/creative/vault/decompositions",
+        framesBody({ tracks: ["motion"], motionEngine: "kimodo", durationSec: 2 }),
+      );
+      const failedId = ((await unavailable.json()) as { id: string }).id;
+      const failed = await waitJobOn(failedId);
+      expect(failed.status).toBe("failed");
+      expect(failed.error?.code).toBe("KIMODO_UNAVAILABLE");
+      expect(failed.error?.message).toContain("本机 Kimodo（soma）不可用");
+      expect(failed.assets ?? []).toHaveLength(0);
+    } finally {
+      visionReply = saved;
+    }
   });
 });
