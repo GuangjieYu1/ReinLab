@@ -34,6 +34,7 @@ import type { OpsOutcome } from "../explore/service";
 import type { MapConfig } from "../explore/map-config";
 import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
 import { registerSettingsApi } from "./settings-api";
+import { registerCurriculumApi } from "./curriculum-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
 import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
 
@@ -114,6 +115,8 @@ export async function createApp(options: {
   /** 创作台路网导入的取数通道；缺省真实 Overpass。 */
   creativeOverpass?: import("../creative/network").OverpassTransport;
   realModelsEnabled?: boolean;
+  /** 课程台（CURR）服务；没注入就不挂载 /v1/curriculum/*。 */
+  curriculum?: import("./curriculum-api").CurriculumApiOptions;
   testOnlyRuntimeModelTransport?: (body: Buffer) => Promise<Response>;
   testOnlyClarifyModelTransport?: (body: Buffer) => Promise<Response>;
 }) {
@@ -140,6 +143,14 @@ export async function createApp(options: {
   const tooLarge = (c: any) =>
     c.json({ code: "PAYLOAD_TOO_LARGE", message: "请求内容过大。" }, 413);
   const smallBody = bodyLimit({ maxSize: 1024 * 1024, onError: tooLarge });
+  // 课程台材料上传单独放宽到 45 MiB（含 base64 PDF）；只精确放行这一条 POST。
+  const curriculumUploadBody = bodyLimit({
+    maxSize: 45 * 1024 * 1024,
+    onError: tooLarge,
+  });
+  const isCurriculumUploadPath = (method: string, pathname: string) =>
+    method === "POST" &&
+    /^\/v1\/curriculum\/dossiers\/[^/]+\/materials\/upload$/.test(pathname);
   // 42：五轨拆解要一次收下含 base64 的整个 JSON（最多 6×256 KiB 原图 + 遥测），只精确放行这一条。
   const largeBody = bodyLimit({ maxSize: 16 * 1024 * 1024, onError: tooLarge });
   const isVaultDecompositionPath = (method: string, pathname: string) =>
@@ -160,6 +171,8 @@ export async function createApp(options: {
     if (c.req.method === "POST" && /^\/v1\/explore\/plans\/[^/]+\/(refs|snapshots)$/.test(pathname))
       return imageBody(c, next);
     if (c.req.method === "POST" && isCreativeAssetPath(pathname)) return imageBody(c, next);
+    if (isCurriculumUploadPath(c.req.method, pathname))
+      return curriculumUploadBody(c, next);
     return smallBody(c, next);
   });
   app.use("/v1/*", async (c, next) => {
@@ -223,6 +236,8 @@ export async function createApp(options: {
   registerApprovalInbox(app, database, options.kernel ? (id) => options.kernel!.isLive(id) : undefined);
   registerReports(app, database);
   registerDossierApi(app, database);
+  if (options.curriculum)
+    registerCurriculumApi(app, database, options.curriculum);
   // 照片目录：默认由宿主给根目录，测试可以直接注入一个临时目录。
   const photoStore = options.photoStore ?? (options.photoRoot ? localPhotoStore(options.photoRoot) : undefined);
   let uploads: Uploads | null = null;

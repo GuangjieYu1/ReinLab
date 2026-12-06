@@ -10,9 +10,9 @@ import './engineering/motion.css';
 
 export type FrameFace = { id: string; label: string; en: string; badge?: number; locked?: boolean };
 
-export default function BenchFrame({ code, section, faces, face, onFace, chrome, reduced, file, strip, tools, status, shutterLines, children }: {
+export default function BenchFrame({ code, section, faces, face, onFace, chrome, reduced, file, strip, tools, status, shutterLines, keepMounted, children }: {
   code: string; section: string; faces: FrameFace[]; face: string; onFace: (id: string) => void; chrome: BenchChrome; reduced: boolean; file: number;
-  strip?: ReactNode; tools?: ReactNode; status: ReactNode; shutterLines?: (face: FrameFace) => string[]; children: ReactNode;
+  strip?: ReactNode; tools?: ReactNode; status: ReactNode; shutterLines?: (face: FrameFace) => string[]; keepMounted?: boolean; children: ReactNode;
 }) {
   const current = faces.find(f => f.id === face)!;
   const demo = isDemoBench(code);
@@ -43,7 +43,7 @@ export default function BenchFrame({ code, section, faces, face, onFace, chrome,
     </div>
     <div className="en-stage">
       {shutter > 0 && <Shutter key={shutter} code={code} section={section} index={faces.indexOf(current)} face={current} lines={shutterLines?.(current)} />}
-      <div className="en-face" key={face} data-shuttered={shutter > 0 || undefined}>{children}</div>
+      <div className="en-face" key={keepMounted ? undefined : face} data-shuttered={shutter > 0 || undefined}>{children}</div>
     </div>
     <footer className="en-statusbar">{demo && <span className="en-demo-s">演示数据 · 未接真实后端，结果不代表真实执行</span>}{status}<Pulse /><b>POWERED BY RHINE LAB</b></footer>
   </div>;

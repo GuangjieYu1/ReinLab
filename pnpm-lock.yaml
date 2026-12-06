@@ -109,6 +109,12 @@ importers:
         specifier: 3.25.76
         version: 3.25.76
 
+  plugins/reinlab-creative-plugin:
+    dependencies:
+      '@deepseek-ai/dsh-tools':
+        specifier: 0.2.1-rc.4
+        version: 0.2.1-rc.4(cc529effceda4a9130f684509f68fe87)
+
   plugins/reinlab-read-plugin:
     dependencies:
       '@deepseek-ai/dsh-tools':
@@ -152,6 +158,9 @@ importers:
       jose:
         specifier: 6.2.12
         version: 6.2.12
+      katex:
+        specifier: 0.16.47
+        version: 0.16.47
       pdf-lib:
         specifier: 1.17.1
         version: 1.17.1

@@ -12,7 +12,7 @@ import CreativeBench from '../../data/CreativeStudioData';
 import AutomationBench from './automation/AutomationStudio';
 import DataBench from './data/DataStudio';
 import ExplorationBench from '../../data/ExploreStudioData';
-import CourseStudio from './course/CourseStudio';
+import CurriculumBench from '../../data/CurriculumStudioData';
 import './workbench-shell.css';
 import InboxHost, { INBOX_REFRESH } from '../inbox/InboxHost';
 import { liveBackend } from '../../data/research-live';
@@ -151,7 +151,7 @@ export default function WorkbenchStudio() {
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
   }, [menu]);
 
-  const Bench = { curriculum: CourseStudio, research: ResearchBench, engineering: EngineeringBench, creative: CreativeBench, automation: AutomationBench, data: DataBench, exploration: ExplorationBench }[bench];
+  const Bench = { curriculum: CurriculumBench, research: ResearchBench, engineering: EngineeringBench, creative: CreativeBench, automation: AutomationBench, data: DataBench, exploration: ExplorationBench }[bench];
 
   // 工作台之间的切换在入口的「选择工作台」里完成，这里不再放台签；外壳只留返回、标识、档案切换。
   const chrome: BenchChrome = {

@@ -158,6 +158,20 @@ export async function request(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE
   return value;
 }
 
+/** 二进制响应请求（如 TTS 音频）：沿用同一会话 Cookie、CSRF 头与 401 处理。 */
+export async function requestBinary(method: "GET" | "POST", path: string, body?: unknown, key?: string) {
+  const r = await send(method, path, body, key);
+  if (!r.ok) {
+    const value = await r.json().catch(() => null);
+    throw Object.assign(Error(value?.message ?? "请求未完成，请稍后重试。"), {
+      status: r.status,
+      code: value?.code ?? "HTTP_" + r.status,
+      detail: value,
+    });
+  }
+  return { blob: await r.blob(), headers: r.headers };
+}
+
 /** 上传文件（multipart）：带 Cookie 和防伪造头，不设 content-type（浏览器自己带 boundary）。错误同 request。 */
 export async function upload(path: string, form: FormData) {
   if (state !== "active") throw Error("请先登录。");

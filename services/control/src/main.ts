@@ -38,10 +38,16 @@ import { publishOps } from "./api/explore-api";
 import { createWeatherScheduler } from "./explore/schedule";
 import { runWeatherCheck } from "./explore/weather-check";
 import { costOf, recordSpend } from "./budget/spend";
-import { publishAccountEvent } from "./dossier/service";
+import { getDossier, publishAccountEvent } from "./dossier/service";
 import { createArkProvider } from './creative/image/ark';
 import { createPlaceholderProvider } from './creative/image/dev-placeholder';
 import { createKimodoRunner } from './creative/vault/kimodo';
+import { createCurriculumStore } from "./curriculum/store";
+import { createModelService } from "./curriculum/models";
+import { createCurriculumMedia } from "./curriculum/media";
+import { createOpenmaicService } from "./curriculum/openmaic";
+import { createCurriculumSwarm } from "./curriculum/swarm";
+import { createCurriculumLearning } from "./curriculum/learning";
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -486,6 +492,51 @@ settingsDepsRef.current = settingsDeps;
 // 47：本机 Kimodo 常驻 worker；API 与拆解共用，退出时由 shutdown 回收。
 const kimodoRunner = createKimodoRunner();
 
+// 48：课程台。正文/转录在 kernelHome 下，模型、预算、预览、TTS、OpenMAIC 和
+// 群研都复用同一批进程内服务；createApp 只负责路由映射。
+const curriculumStore = createCurriculumStore(kernelHome);
+const curriculumModels = createModelService({
+  kernelHome,
+  secrets: localSecrets,
+  ...(reviewPricing
+    ? {
+        pricing: {
+          inputPerM: reviewPricing.inputPerMillion,
+          outputPerM: reviewPricing.outputPerMillion,
+        },
+      }
+    : {}),
+});
+const curriculumMediaFactory = createCurriculumMedia();
+const curriculumPreview = curriculumMediaFactory.createPreviewService();
+const curriculumTts = curriculumMediaFactory.createTtsService({
+  kernelHome,
+  budget: curriculumModels,
+});
+const curriculumOpenmaic = createOpenmaicService({ store: curriculumStore });
+const curriculumSwarm = createCurriculumSwarm({
+  db: database,
+  swarm: swarmService,
+  kernel,
+  models: curriculumModels,
+  store: curriculumStore,
+});
+const curriculumLearning = createCurriculumLearning({
+  store: curriculumStore,
+  models: curriculumModels,
+});
+/** 启动恢复：只接回本账户、bench=curriculum、未删除的档案。 */
+const curriculumOwned = async (accountId: string, dossierId: string) => {
+  try {
+    return await database.withAccount(accountId, async (client) => {
+      const dossier = await getDossier(client, accountId, dossierId);
+      return dossier.bench === "curriculum" && dossier.deletion === "none";
+    });
+  } catch {
+    return false;
+  }
+};
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -537,6 +588,18 @@ const app = await createApp({
   mapConfig: () => mapConfigFrom(config),
   kernel,
   swarm: swarmService,
+  curriculum: {
+    store: curriculumStore,
+    models: curriculumModels,
+    media: {
+      loadKatexAsset: curriculumMediaFactory.loadKatexAsset,
+      preview: curriculumPreview,
+      tts: curriculumTts,
+    },
+    openmaic: curriculumOpenmaic,
+    swarm: curriculumSwarm,
+    learning: curriculumLearning,
+  },
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },
   weatherJudge,
@@ -728,6 +791,40 @@ const server = serve(
     console.log(JSON.stringify({ code: "CONTROL_READY", port: info.port }));
     const marker = process.argv.indexOf("--instance"),
       instance = marker < 0 ? undefined : process.argv[marker + 1];
+    // 课程台：重启后只为归属正确的 queued/running 课节接回唯一 poller；
+    // 同时接回 running/normalizing 的群研观察，不新建 run、不重投 OpenMAIC。
+    void curriculumOpenmaic
+      .recoverPollers(curriculumOwned)
+      .then((count) => {
+        if (count)
+          console.log(
+            JSON.stringify({ code: "CURRICULUM_POLLERS_RESUMED", count }),
+          );
+      })
+      .catch((error) =>
+        console.error(
+          JSON.stringify({
+            code: "CURRICULUM_POLLERS_RESUME_FAILED",
+            message: String((error as Error)?.message ?? error).slice(0, 160),
+          }),
+        ),
+      );
+    void curriculumSwarm
+      .recoverScouts(curriculumOwned)
+      .then((count) => {
+        if (count)
+          console.log(
+            JSON.stringify({ code: "CURRICULUM_SCOUTS_RESUMED", count }),
+          );
+      })
+      .catch((error) =>
+        console.error(
+          JSON.stringify({
+            code: "CURRICULUM_SCOUTS_RESUME_FAILED",
+            message: String((error as Error)?.message ?? error).slice(0, 160),
+          }),
+        ),
+      );
     // 后台拆解：重启后从断点接着拆（契约 §14.10）
     void (async () => {
       const { resumeRefJobs } = await import("./creative/ref-jobs");
@@ -829,6 +926,8 @@ const shutdown = () => {
     } finally {
       clearTimeout(force);
       weatherScheduler?.stop();
+      curriculumOpenmaic.stop();
+      curriculumSwarm.stop();
       await kimodoRunner.close?.();
       await pool.end();
     }
