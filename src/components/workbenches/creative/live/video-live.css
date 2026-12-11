@@ -1,5 +1,10 @@
 /* MVP-3 视频面 */
 .cr.cw.lv { display:grid; grid-template-columns:minmax(220px,22%) minmax(0,1fr) var(--ad-w); height:100%; min-height:0; }
+/* 50：嵌入统一外壳时保留 3 栏，收窄左右辅助栏把最大宽度留给中间 3D 舞台（压过 ≤1279px 的两栏规则） */
+.cr.cw.lv[data-embedded] { grid-template-columns:minmax(150px, 185px) minmax(240px, 1fr) minmax(230px, 275px); }
+@media (max-width:1279px) {
+  .cr.cw.lv[data-embedded] { grid-template-columns:minmax(118px, 145px) minmax(240px, 1fr) minmax(210px, 240px); }
+}
 .lv-text { border-right:1px solid var(--rh-line); display:flex; flex-direction:column; min-height:0; background:var(--rh-white); }
 .lv-pick { padding:8px; gap:6px; flex-wrap:wrap; border-bottom:1px solid var(--rh-line); }
 .lv-pick select { font:400 12.5px var(--rh-f-ui); max-width:100%; }

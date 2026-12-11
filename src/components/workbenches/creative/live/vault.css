@@ -1,9 +1,14 @@
 /* 42 · 公共资产库面。左边拆解、中网格、右预览编辑；墨黑线、米灰纸面，橙只给选中与当前段。 */
-/* 50：三栏按需出现——拆解可收起、未选资产时不出右栏，网格拿到全部宽度 */
-.cw.vt { grid-template-columns:minmax(0,1fr); }
-.cw.vt[data-decompose] { grid-template-columns:minmax(240px, 280px) minmax(0,1fr); }
-.cw.vt[data-detail] { grid-template-columns:minmax(0,1fr) minmax(300px, 380px); }
-.cw.vt[data-decompose][data-detail] { grid-template-columns:minmax(240px, 280px) minmax(0,1fr) minmax(300px, 360px); }
+/* 50：三栏按需出现——拆解可收起、未选资产时不出右栏，网格拿到全部宽度；高于 .cr 窄屏规则，详情抽屉绝不被隐藏 */
+.cr.cw.vt { grid-template-columns:minmax(0,1fr); }
+.cr.cw.vt[data-decompose] { grid-template-columns:minmax(220px, 260px) minmax(0,1fr); }
+.cr.cw.vt[data-detail] { grid-template-columns:minmax(0,1fr) minmax(280px, 360px); }
+.cr.cw.vt[data-decompose][data-detail] { grid-template-columns:minmax(210px, 250px) minmax(0,1fr) minmax(270px, 340px); }
+.cr.cw.vt > .ad.vt-right { display:flex; }
+@media (max-width:1279px) {
+  .cr.cw.vt[data-detail] { grid-template-columns:minmax(0,1fr) minmax(250px, 310px); }
+  .cr.cw.vt[data-decompose][data-detail] { grid-template-columns:minmax(180px, 210px) minmax(0,1fr) minmax(240px, 280px); }
+}
 .vt-col, .vt-right { min-height:0; display:flex; flex-direction:column; background:var(--rh-white); }
 .vt-left { border-right:1px solid var(--rh-ink); }
 .vt-head { flex:0 0 56px; position:relative; display:grid; align-content:center; gap:4px; padding:0 16px; border-bottom:1px solid var(--rh-ink); }

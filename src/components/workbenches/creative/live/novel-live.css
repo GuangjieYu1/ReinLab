@@ -84,6 +84,10 @@
 .cn .dv-bar.cr-bar > .cr-work { flex:1 1 auto; min-width:0; overflow:hidden; }
 .cn .dv-bar.cr-bar > .cr-work strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .cn .dv-bar.cr-bar > .cw-row.cn-modes { flex:0 0 auto; flex-wrap:nowrap; gap:6px; padding:0 12px; }
+.cn[data-embedded] .cw-center > .dv-bar.cr-bar { flex:0 0 auto; min-height:52px; height:auto; flex-wrap:wrap; row-gap:4px; align-items:center; }
+.cn[data-embedded] .dv-bar.cr-bar > .dv-bar-id { flex:0 0 auto; min-height:48px; align-self:stretch; }
+.cn[data-embedded] .dv-bar.cr-bar > .cr-work { flex:1 1 180px; min-width:140px; padding:4px 12px; }
+.cn[data-embedded] .dv-bar.cr-bar > .cw-row.cn-modes { flex:0 1 auto; flex-wrap:wrap; gap:6px; padding:4px 12px; }
 .cn-modes .rh-btn { flex:0 0 auto; white-space:nowrap; padding:4px 10px; }
 .cn-side-toggle { white-space:nowrap; }
 .cn-side-toggle[aria-pressed='true'] { background:var(--rh-ink); border-color:var(--rh-ink); color:var(--rh-paper); }

@@ -81,9 +81,16 @@
 .cw-side-toggle em[data-sev=suspect] { color:#a87800; }
 .cw .cw-tabs button.cw-side-close { flex:0 0 30px; padding:0; font-size:16px; color:var(--rh-ink-3); border-right:0; }
 .cw .cw-tabs button.cw-side-close:hover { color:var(--rh-ink); }
-/* 50：嵌入外壳时第 3 栏按需出现，中间世界视图拿到全部宽度 */
-.cw[data-embedded]:not(.vt) { grid-template-columns:auto minmax(0,1fr); }
-.cw[data-embedded][data-side]:not(.vt) { grid-template-columns:auto minmax(0,1fr) var(--ad-w); }
+/* 50：嵌入外壳时第 3 栏按需出现，中间世界视图拿到全部宽度（03 分镜和 04 素材各有独立网格） */
+.cw[data-embedded]:not(.vt):not(.lv) { grid-template-columns:auto minmax(0,1fr); }
+.cw[data-embedded][data-side]:not(.vt):not(.lv) { grid-template-columns:auto minmax(0,1fr) var(--ad-w); }
+/* 50：窄左画布（含 1000–1280px 窗口）顶栏自适应换行，标题与右侧按钮不再互挤裁切 */
+.cw[data-embedded] .cw-center > .dv-bar.cr-bar { flex:0 0 auto; min-height:52px; height:auto; flex-wrap:wrap; row-gap:4px; align-items:center; }
+.cw[data-embedded] .dv-bar.cr-bar > .dv-bar-id { flex:0 0 auto; min-height:48px; align-self:stretch; }
+.cw[data-embedded] .dv-bar.cr-bar > .cr-work { flex:1 1 180px; min-width:140px; padding:4px 12px; }
+.cw[data-embedded] .dv-bar.cr-bar > .cw-bar-acts { flex:0 1 auto; flex-wrap:wrap; gap:6px; padding:4px 12px; border-left:0; }
+.cw[data-embedded] .dv-bar.cr-bar .cw-aswork { max-width:168px; text-overflow:ellipsis; }
+.cw[data-embedded] .cw-tl-bar { flex-wrap:wrap; row-gap:4px; }
 
 /* 右栏 */
 .cw-side { min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; border-left:1px solid var(--rh-ink); background:var(--rh-white); }

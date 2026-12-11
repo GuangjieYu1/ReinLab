@@ -136,8 +136,8 @@ function useTakeRefs(adapter: CreativeAdapter, shotId: string | null) {
 const bindName = (b?: Bound) => b?.ok ? b.name : null;
 const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
 /**
- * 50：候选失败的原始字符串（常见是 Seedance 返回的 JSON）解析成一句人话。
- * 认不出 JSON 就原样返回；错误体里没有人的话就退回 HTTP 状态或截断原文。
+ * 50：候选失败的原始字符串（常见是「出片平台拒绝（400）：{"error":...」或被截断的 JSON）解析成一句人话。
+ * 绝不把生硬 JSON 花括号直接暴露在界面上。
  */
 export function humanError(raw: string | null | undefined, limit = 160): string {
   const s = (raw ?? '').trim();
@@ -149,12 +149,31 @@ export function humanError(raw: string | null | undefined, limit = 160): string 
     for (const v of [inner?.message, x.message, x.detail, x.failure, x.reason, x.error]) if (typeof v === 'string' && v.trim()) return v.trim();
     return '';
   };
-  if (s.startsWith('{') || s.startsWith('[')) {
+  const translate = (msg: string, prefix: string): string => {
+    const m = msg.toLowerCase();
+    let zh = '';
+    if (m.includes('video duration') || (m.includes('duration') && m.includes('invalid'))) zh = '视频时长超出出片平台支持的范围，请调整镜头时长或参考视频后重试。';
+    else if (m.includes('rate limit') || m.includes('too many requests') || m.includes('quota')) zh = '出片平台限流或额度不足，稍等片刻再试。';
+    else if (m.includes('sensitive') || m.includes('content') && (m.includes('policy') || m.includes('safety') || m.includes('audit'))) zh = '画面描述或参考图触发了出片平台的内容审核，请微调描述后再试。';
+    else if (m.includes('invalidparameter') || m.includes('not valid')) zh = '提交的镜头参数不符合出片平台要求，请检查时长与参考图后重试。';
+    const out = zh ? (prefix ? `${prefix}：${zh}` : zh) : (prefix ? `${prefix}：${msg}` : msg);
+    return out.length > limit ? `${out.slice(0, limit)}…` : out;
+  };
+  const brace = s.indexOf('{');
+  if (brace >= 0) {
+    const prefix = s.slice(0, brace).replace(/[：:\s]+$/, '');
+    const jsonPart = s.slice(brace);
     try {
-      const msg = pick(JSON.parse(s));
-      if (msg) return msg.length > limit ? `${msg.slice(0, limit)}…` : msg;
-      return '模型返回了错误信息（细节没法读）。可以重试一次，还不行就换个机位再出。';
-    } catch { /* 不是合法 JSON：往下按原文处理 */ }
+      const msg = pick(JSON.parse(jsonPart));
+      if (msg) return translate(msg, prefix);
+    } catch {
+      // 后端落库时可能已把长 JSON 截断（带 …）：从残片里提取 message / code
+      const mMsg = jsonPart.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/);
+      if (mMsg?.[1]) return translate(mMsg[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/…+$/, '').trim(), prefix);
+      const mCode = jsonPart.match(/"code"\s*:\s*"([^"]+)"/);
+      if (mCode?.[1]) return translate(mCode[1], prefix);
+    }
+    return prefix ? `${prefix}，请检查镜头时长与参考图后重试。` : '出片平台返回了错误，请检查镜头参数后重试。';
   }
   return s.length > limit ? `${s.slice(0, limit)}…` : s;
 }
