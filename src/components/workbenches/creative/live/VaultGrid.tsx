@@ -1,10 +1,20 @@
 // 42 中栏 · 公共库网格：六类筛选、活跃/回收站、两级搜索（本地 → 联网 Poly Haven）、手建纯文本资产。
 import { useCallback, useEffect, useState } from 'react';
-import type { SearchResult, VaultContent, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { SearchResult, VaultAsset, VaultContent, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { CreativeError, VaultAdapter } from './adapter';
 
 export const TYPE_ZH: Record<VaultType, string> = { model3d: '3D 模型', motion: '动作', performance: '表演', camera: '运镜', character: '人物', scene: '场景' };
 const TYPES = Object.keys(TYPE_ZH) as VaultType[];
+/** 47：动作卡片摘要（如「Kimodo · SOMA · 2段 · 5.0s」）；摘要列表不带 content，按 id+updatedAt 取一次详情缓存。 */
+export function motionSummary(a: VaultAsset): string {
+  if (a.content.type !== 'motion') return '';
+  const m = a.content.motion;
+  if (m.engine === 'kimodo') return `Kimodo · ${m.skeleton === 'g1' ? 'G1' : 'SOMA'} · ${m.segments.length}段 · ${(m.segments.reduce((x, s) => x + s.durationSec, 0)).toFixed(1)}s`;
+  if (m.engine === 'mesh2motion') return `Mesh2Motion · ${m.rig} · ${m.steps.length}段`;
+  if (m.engine === 'kalidokit') return `Kalidokit · ${m.poses.length}帧`;
+  return 'Posecode';
+}
+const motionCache = new Map<string, Promise<string>>();
 const SOURCE_ZH: Record<VaultSummary['source'], string> = { user: '手建', decomposition: '拆解', polyhaven: 'Poly Haven · CC0' };
 // 手建只支持不需要文件的类型；动作/运镜给一个可编辑的起步内容。
 const MANUAL: { type: 'character' | 'scene' | 'motion' | 'camera'; content: VaultContent }[] = [
@@ -24,6 +34,19 @@ export default function VaultGrid({ vault, selected, version, unreadIds, onOpen,
   const [busy, setBusy] = useState(''), [creating, setCreating] = useState(false);
   const [form, setForm] = useState<{ type: typeof MANUAL[number]['type']; name: string; tags: string; prompt: string }>({ type: 'character', name: '', tags: '', prompt: '' });
 
+  const [lines, setLines] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let off = false;
+    for (const a of list ?? []) {
+      if (a.type !== 'motion') continue;
+      const k = `${a.id}@${a.updatedAt}`;
+      let p = motionCache.get(k);
+      if (!p) { p = vault.vaultAsset(a.id).then(motionSummary, () => { motionCache.delete(k); return ''; }); motionCache.set(k, p); }
+      void p.then(line => { if (!off && line) setLines(x => x[a.id] === line ? x : { ...x, [a.id]: line }); });
+    }
+    return () => { off = true; };
+  }, [vault, list]);
+  const motionLine = (id: string) => lines[id] ?? '';
   const reload = useCallback(() => {
     setErr('');
     vault.vaultAssets({ ...(type ? { type } : {}), status }).then(r => setList(r.assets), e => { setList([]); setErr((e as Error).message); });
@@ -113,6 +136,7 @@ export default function VaultGrid({ vault, selected, version, unreadIds, onOpen,
             {unreadIds.has(a.id) && <em className="vt-new">新</em>}</div>
           <b>{a.name}</b>
           <small>{TYPE_ZH[a.type]} · {SOURCE_ZH[a.source]}</small>
+          {motionLine(a.id) && <small className="vt-mono">{motionLine(a.id)}</small>}
           {a.tags.length > 0 && <span className="vt-tags">{a.tags.slice(0, 4).map(t => <i key={t}>{t}</i>)}</span>}
         </button>)}</div>}
     </div>

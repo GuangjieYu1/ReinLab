@@ -1,6 +1,6 @@
 // 42 左栏 · 五轨视频拆解：视频留在浏览器，只跑所选轨需要的提取器，再把采样交给 control 排队。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Decompose, Job, Motion, Track, VaultSource } from '../../../../../packages/contracts/src/vault';
+import type { Decompose, Job, KimodoStatus, Motion, Track, VaultSource } from '../../../../../packages/contracts/src/vault';
 import { CreativeError, type CreativeAdapter, type VaultAdapter } from './adapter';
 import { SAMPLE_VIDEO, sampleCamera, samplePerformance, samplePoses, videoDuration } from './vault-samplers';
 
@@ -12,11 +12,14 @@ const TRACKS: { id: Track; label: string }[] = [
   { id: 'performance', label: '表演 · 表情 · 交互分帧 Prompt' },
 ];
 export const TRACK_ZH: Record<Track, string> = { character: '人物', scene: '场景', motion: '动作', camera: '运镜', performance: '表演' };
-// 本批只交付这两种；Posecode DSL 推迟（PRD 42 已确认决策）。
-const ENGINES: { id: Exclude<Motion['engine'], 'posecode'>; label: string }[] = [
-  { id: 'mesh2motion', label: 'Mesh2Motion CC0（主推）' },
+// 47：本机 Kimodo 可用时默认；Mesh2Motion / Kalidokit 显式保留，Posecode DSL 推迟（PRD 42 已确认决策）。
+type Engine = Exclude<Motion['engine'], 'posecode'>;
+const ENGINES: { id: Engine; label: string }[] = [
+  { id: 'kimodo', label: 'Kimodo 3D 动作（本机 M5）' },
+  { id: 'mesh2motion', label: 'Mesh2Motion CC0' },
   { id: 'kalidokit', label: 'MediaPipe Heavy + Kalidokit（实测）' },
 ];
+export const SKELETON_ZH = { soma: 'SOMA 人形', g1: 'Unitree G1 机器人' } as const;
 const LAST_JOB = 'vault-decompose:last';
 const TERMINAL = new Set<Job['status']>(['succeeded', 'failed']);
 const STATUS_ZH: Record<Job['status'], string> = { queued: '排队中', running: '拆解中', succeeded: '已完成', failed: '失败' };
@@ -37,7 +40,9 @@ export default function VaultDecompose({ vault, browser, onDone }: { vault: Vaul
   const [fetching, setFetching] = useState(false), [fetchErr, setFetchErr] = useState(''), [login, setLogin] = useState<{ site: string; loginUrl: string } | null>(null);
   const [title, setTitle] = useState('');
   const [tracks, setTracks] = useState<Set<Track>>(() => new Set(TRACKS.map(t => t.id)));
-  const [engine, setEngine] = useState<'mesh2motion' | 'kalidokit'>('mesh2motion');
+  const [engine, setEngine] = useState<Engine>('mesh2motion');
+  const [kimodo, setKimodo] = useState<KimodoStatus | null>(null), [kimodoErr, setKimodoErr] = useState('');
+  const picked = useRef(false); // 作者手动选过引擎就不再被状态探测覆盖
   const [maxCost, setMaxCost] = useState('0.5');
   const [progress, setProgress] = useState<{ ratio: number; note: string } | null>(null);
   const [err, setErr] = useState(''), [budget, setBudget] = useState<Budget | null>(null);
@@ -81,6 +86,18 @@ export default function VaultDecompose({ vault, browser, onDone }: { vault: Vaul
   const loadSites = useCallback(() => browser.browserSites().then(r => setSites(r.sites), e => { setSites([]); setFetchErr(`登录站点没读到：${(e as Error).message}`); }), [browser]);
   const loadSources = useCallback(() => vault.vaultSources().then(r => { setSources(r.sources); return r.sources; }, e => { setSources([]); setFetchErr(`已下载列表没读到：${(e as Error).message}`); return [] as VaultSource[]; }), [vault]);
   useEffect(() => { void loadSites(); void loadSources(); }, [loadSites, loadSources]);
+  // 47：挂载时探测本机 Kimodo（不加载模型）；有可用骨架就默认选它
+  useEffect(() => {
+    let off = false;
+    vault.kimodoStatus().then(st => {
+      if (off) return;
+      setKimodo(st); setKimodoErr('');
+      if (!picked.current) setEngine(st.availableSkeletons.length ? 'kimodo' : 'mesh2motion');
+    }, e => { if (!off) { setKimodo(null); setKimodoErr((e as Error).message); } });
+    return () => { off = true; };
+  }, [vault]);
+  const kimodoOk = !!kimodo?.availableSkeletons.length;
+  const kimodoWhy = (Object.entries(kimodo?.reasons ?? {}) as [keyof typeof SKELETON_ZH, string][]).filter(([, v]) => !!v);
 
   const openBrowser = (url = HOME) => browser.browserOpen(url).then(() => setFetchErr(''), e => setFetchErr((e as Error).message));
   const pickSource = (s: VaultSource) => { setSrc({ url: s.videoUrl, name: s.title, local: false, source: s.name }); setTitle(s.title.slice(0, 80)); };
@@ -209,7 +226,12 @@ export default function VaultDecompose({ vault, browser, onDone }: { vault: Vaul
       <section className="vt-sec">
         <span className="rh-micro">02 · 轨道</span>
         {TRACKS.map(t => <label key={t.id} className="vt-check"><input type="checkbox" checked={tracks.has(t.id)} onChange={() => toggle(t.id)} />{t.label}</label>)}
-        {tracks.has('motion') && <label className="vt-field">动作引擎<select value={engine} onChange={e => setEngine(e.target.value as typeof engine)}>{ENGINES.map(x => <option key={x.id} value={x.id}>{x.label}</option>)}</select></label>}
+        {tracks.has('motion') && <label className="vt-field">动作引擎<select value={engine} onChange={e => { picked.current = true; setEngine(e.target.value as Engine); }}>{ENGINES.map(x => <option key={x.id} value={x.id} disabled={x.id === 'kimodo' && !kimodoOk && engine !== 'kimodo'}>{x.label}{x.id === 'kimodo' && !kimodoOk ? '（不可用）' : ''}</option>)}</select></label>}
+        {tracks.has('motion') && engine === 'kimodo' && kimodoOk && <small className="vt-note">每位出镜人物各出一条可编辑的 3D 动作；本机合成不计 API 费。可用骨架：{kimodo!.availableSkeletons.map(k => SKELETON_ZH[k]).join('、')}。</small>}
+        {tracks.has('motion') && (kimodoWhy.length > 0 || kimodoErr) && <div className="vt-kimodo-why">
+          {kimodoErr ? <small className="vt-note">本机 Kimodo 状态没取到：{kimodoErr}</small>
+            : kimodoWhy.map(([k, why]) => <small key={k} className="vt-note">{SKELETON_ZH[k]} 不可用：{why}</small>)}
+        </div>}
         {tracks.has('motion') && engine === 'kalidokit' && <small className="vt-note">首次会从同源加载约 30 MB 的 Heavy 模型。</small>}
       </section>
       <section className="vt-sec">

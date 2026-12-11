@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import type { CameraKey, Catalog, Rig, Sequence, V3, VaultAsset, VaultPose } from '../../../../../packages/contracts/src/vault';
+import type { CameraKey, Catalog, KimodoMotion, Rig, Sequence, Skeleton, V3, VaultAsset, VaultPose } from '../../../../../packages/contracts/src/vault';
 
 export type RGB = [number, number, number];
 
@@ -96,8 +96,20 @@ export function fitModel(template: THREE.Object3D, box: V3, c: V3, rotY: number)
   return g;
 }
 
-// ── 动作：Mesh2Motion Sequence 与 kalidokit VaultPose[] ──
-export type ResolvedMotion = { kind: 'sequence'; seq: Sequence } | { kind: 'poses'; poses: VaultPose[] };
+// ── 动作：Mesh2Motion Sequence、kalidokit VaultPose[]、47 本机 Kimodo 骨架 GLB ──
+export type ResolvedMotion =
+  | { kind: 'sequence'; seq: Sequence }
+  | { kind: 'poses'; poses: VaultPose[] }
+  | { kind: 'kimodo'; skeleton: Skeleton; url: string; frames: number; fps: number };
+/** 47 · 按 entryPath 从本资产 files 里取同源 GLB URL（不依赖 Mesh2Motion catalog）。 */
+export function kimodoMotionOf(a: VaultAsset): { kind: 'kimodo'; skeleton: Skeleton; url: string; frames: number; fps: number } | null {
+  if (a.content.type !== 'motion') return null;
+  const m = a.content.motion as KimodoMotion;
+  if (m.engine !== 'kimodo') return null;
+  const url = a.files.find(f => f.path === m.entryPath)?.url;
+  if (!url) return null;
+  return { kind: 'kimodo', skeleton: m.skeleton, url, frames: m.frames, fps: m.fps || 30 };
+}
 /** 人偶每帧的驱动量：t 是镜头进度，walk 是走路权重（0 停、1 走），sitting 是坐姿。 */
 export type Drive = { t: number; walk: number; sitting: boolean };
 export type RigDoll = { root: THREE.Group; heightM: number; sample: (d: Drive) => void; dispose: () => void };
@@ -163,6 +175,153 @@ function stripRootMotion(clip: THREE.AnimationClip, rigRoot: THREE.Object3D): TH
 }
 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
+
+// ── 47 · Kimodo 骨架人偶 ──
+/** Kimodo GLB 只有节点层级（SOMA 30 / G1 34 关节）；这里沿父子边挂连杆，按骨架表加头与躯干辨识体。 */
+export type KimodoDoll = RigDoll & { /** 全程根轨迹覆盖的范围（root 本地空间，04 取景用） */ range: THREE.Box3 };
+const HEAD_RE = /^(head|head_link|neck)$/i, NECK_RE = /neck/i;
+const TORSO_RE = /^(chest|spine|spine1|spine2|torso|torso_link|waist|waist_pitch_skel|waist_roll_skel|waist_yaw_skel|pelvis_link|pelvis_skel)$/i;
+
+/**
+ * 本机 Kimodo 动作人偶：克隆节点层级、独立 mixer，按归一化 t 确定性采样（末帧停住，反向拖动一致）。
+ * mode='stage' 时内部相对首帧根位置做水平归零（保留首帧之后的真实迈步与转身，不经过 stripRootMotion）；
+ * mode='vault' 保留完整根轨迹，range 给镜头覆盖整段运动范围。
+ */
+export async function buildKimodoDoll(o: {
+  motion: { kind: 'kimodo'; skeleton: Skeleton; url: string; frames: number; fps: number };
+  heightM: number; color?: RGB | null; mode?: 'stage' | 'vault';
+}): Promise<KimodoDoll> {
+  const gltf = await acquireGltf(o.motion.url);
+  const url = o.motion.url;
+  const geos: THREE.BufferGeometry[] = [], mats: THREE.Material[] = [];
+  let mixer: THREE.AnimationMixer | null = null;
+  try {
+    const clip = gltf.animations[0];
+    if (!clip) throw new Error('这个动作文件里没有动画轨。');
+    const inner = SkeletonUtils.clone(gltf.scene);
+    // 关节节点：根节点及其全部后代（GLB 里没有 mesh）
+    const joints: THREE.Object3D[] = [];
+    inner.traverse(n => { if (n !== inner) joints.push(n); });
+    if (!joints.length) throw new Error('这个动作文件里没有骨架节点。');
+    // 1) 先在未采样的中立绑定姿态量身形与「上」轴，避免首帧下蹲/俯卧把人偶错误放大或误判 Z-up
+    inner.updateMatrixWorld(true);
+    const restPts = joints.map(j => j.getWorldPosition(new THREE.Vector3()));
+    const boxRest = new THREE.Box3().setFromPoints(restPts), sizeRest = boxRest.getSize(new THREE.Vector3());
+    const upAxis = sizeRest.z > sizeRest.y * 1.2 ? 'z' : 'y';
+    const upFix = new THREE.Quaternion();
+    if (upAxis === 'z') upFix.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2); // Z-up → Y-up
+    const span = Math.max(0.05, upAxis === 'z' ? sizeRest.z : sizeRest.y);
+
+    // 2) 中立姿态下挂几何：连杆挂在父关节上，随姿势一起动
+    const body = new THREE.MeshStandardMaterial({ color: o.color ? new THREE.Color(o.color[0] / 255, o.color[1] / 255, o.color[2] / 255) : 0x2a2826, roughness: .8 });
+    const joint = new THREE.MeshStandardMaterial({ color: body.color.clone().multiplyScalar(.72), roughness: .55 });
+    mats.push(body, joint);
+    const jr = span * .022;
+    const jg = new THREE.SphereGeometry(jr, 10, 8); geos.push(jg);
+    const dir = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0), q = new THREE.Quaternion();
+    for (const j of joints) {
+      j.add(new THREE.Mesh(jg, joint));
+      const p = j.parent;
+      if (!p || p === inner) continue; // 根节点下的第一段没有可画的父子边
+      const len = j.position.length();
+      if (len < 1e-4) continue; // 零长度边略去
+      const g = new THREE.CapsuleGeometry(Math.min(len * .34, span * .028), Math.max(.004, len - jr), 3, 8); geos.push(g);
+      const m = new THREE.Mesh(g, body);
+      dir.copy(j.position).normalize();
+      m.quaternion.copy(q.setFromUnitVectors(up, dir));
+      m.position.copy(dir).multiplyScalar(len / 2);
+      p.add(m);
+    }
+    // 头与躯干辨识体（中立姿态下把「竖直向上」换到该关节局部空间；无独立 Head 的 G1 挂在躯干上方）
+    const byName = (re: RegExp) => joints.find(j => re.test(j.name)) ?? null;
+    const headNode = byName(HEAD_RE) ?? joints.filter(j => NECK_RE.test(j.parent?.name ?? '')).at(-1) ?? null;
+    const torsoNode = byName(TORSO_RE);
+    const upIn = (n: THREE.Object3D) => {
+      const wq = n.getWorldQuaternion(new THREE.Quaternion()).invert();
+      return new THREE.Vector3(0, 1, 0).applyQuaternion(upFix.clone().invert()).applyQuaternion(wq).normalize();
+    };
+    if (torsoNode) {
+      const g = new THREE.CapsuleGeometry(span * .072, span * .14, 4, 10); geos.push(g);
+      const m = new THREE.Mesh(g, body), u = upIn(torsoNode);
+      m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), u); m.position.copy(u.multiplyScalar(span * .07));
+      torsoNode.add(m);
+    }
+    if (headNode) {
+      const g = new THREE.SphereGeometry(span * .062, 14, 12); geos.push(g);
+      const m = new THREE.Mesh(g, body); m.position.copy(upIn(headNode).multiplyScalar(span * .045)); headNode.add(m);
+    } else if (torsoNode) {
+      const g = new THREE.SphereGeometry(span * .062, 14, 12); geos.push(g);
+      const m = new THREE.Mesh(g, body); m.position.copy(upIn(torsoNode).multiplyScalar(span * .24)); torsoNode.add(m);
+    }
+    inner.traverse(x => { const m = x as THREE.Mesh; if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; } });
+
+    // 3) 绑定 AnimationMixer：每次采样先解除 clampWhenFinished 置上的 paused，确保任意帧数可来回拖动
+    mixer = new THREE.AnimationMixer(inner);
+    const action = mixer.clipAction(clip);
+    action.setLoop(THREE.LoopOnce, 1); action.clampWhenFinished = true; action.enabled = true; action.play();
+    const dur = clip.duration > 0 ? clip.duration : Math.max(0.033, (Math.max(2, o.motion.frames) - 1) / (o.motion.fps || 30));
+    const setT = (t: number) => { action.paused = false; mixer!.setTime(clamp01(t) * dur); };
+    setT(0);
+    inner.updateMatrixWorld(true);
+
+    // 4) 首帧定朝向（左右关节均值校准到 facing=0 → -Z，右手系里「左」= -X）
+    const pts = joints.map(j => j.getWorldPosition(new THREE.Vector3()));
+    const side = (re: RegExp) => {
+      const v = new THREE.Vector3(); let n = 0;
+      joints.forEach((j, i) => { if (re.test(j.name)) { v.add(pts[i]); n++; } });
+      return n ? v.multiplyScalar(1 / n) : null;
+    };
+    const left = side(/(^|[_.\s])l($|[_.\s0-9])|left/i), right = side(/(^|[_.\s])r($|[_.\s0-9])|right/i);
+    const yaw = new THREE.Quaternion();
+    if (left && right) {
+      const lat = left.clone().sub(right).applyQuaternion(upFix);
+      if (Math.hypot(lat.x, lat.z) > 1e-4) yaw.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(lat.z, lat.x) - Math.PI);
+    }
+
+    // 层级：root（03 放到 cast.at）→ align（朝向、缩放、一次性地面基准）→ shift（舞台模式归零首帧根位移）→ inner
+    const shift = new THREE.Group(); shift.add(inner);
+    const align = new THREE.Group(); align.add(shift);
+    const root = new THREE.Group(); root.add(align);
+    align.quaternion.copy(yaw).multiply(upFix);
+    if ((o.mode ?? 'stage') === 'stage') {
+      const rootNode = joints[0]?.parent === inner ? joints[0] : null;
+      if (rootNode) {
+        const p0 = rootNode.position.clone();
+        if (upAxis === 'z') shift.position.set(-p0.x, -p0.y, 0); else shift.position.set(-p0.x, 0, -p0.z);
+      }
+    }
+    // 统一按中立身形 span 缩放到 heightM，再按首帧最低点设一次地面基准（保留跳跃与下蹲起伏）
+    align.scale.setScalar((o.heightM || 1.7) / span);
+    root.updateMatrixWorld(true);
+    align.position.y = -new THREE.Box3().setFromPoints(joints.map(j => j.getWorldPosition(new THREE.Vector3()))).min.y;
+
+    // 全程覆盖范围：04 预览据此取景（含完整根轨迹）
+    const range = new THREE.Box3();
+    for (let i = 0; i <= 24; i++) {
+      setT(i / 24); root.updateMatrixWorld(true);
+      for (const j of joints) range.expandByPoint(j.getWorldPosition(new THREE.Vector3()));
+    }
+    const sample = (d: Drive) => { setT(d.t); };
+    sample({ t: 0, walk: 0, sitting: false });
+    return {
+      root, heightM: o.heightM, range, sample,
+      dispose: () => {
+        mixer!.stopAllAction(); mixer!.uncacheRoot(inner);
+        root.removeFromParent(); root.clear();
+        for (const g of geos) g.dispose();
+        for (const m of mats) m.dispose();
+        releaseGltf(url);
+      },
+    };
+  } catch (e) {
+    mixer?.stopAllAction();
+    for (const g of geos) g.dispose();
+    for (const m of mats) m.dispose();
+    releaseGltf(url);
+    throw e as Error;
+  }
+}
+
 /** 按帧号找相邻两帧与比例（帧号已升序去重）。 */
 export function between<T extends { frame: number }>(xs: T[], f: number): [T, T, number] {
   let k = xs.findIndex(x => x.frame > f);
@@ -191,7 +350,10 @@ const pickSlug = (clips: { slug: string }[], want: string) =>
  */
 export async function buildRigDoll(o: {
   catalog: Catalog; motion?: ResolvedMotion | null; rig?: Rig; heightM: number; color?: RGB | null; durationSec: number;
+  /** 47 Kimodo：'stage' 归零首帧根位移（03），'vault' 保留完整根轨迹（04）。 */ mode?: 'stage' | 'vault';
 }): Promise<RigDoll> {
+  // 47：本机 Kimodo 动作自带骨架 GLB，不走 Mesh2Motion 目录与 stripRootMotion
+  if (o.motion?.kind === 'kimodo') return buildKimodoDoll({ motion: o.motion, heightM: o.heightM, color: o.color, mode: o.mode });
   const want: Rig = o.motion?.kind === 'sequence' ? o.motion.seq.rig : o.rig ?? 'human';
   const rigEntry = o.catalog.rigs.find(r => r.rig === want);
   if (!rigEntry) throw new Error(`目录里没有 ${want} 骨架。`);

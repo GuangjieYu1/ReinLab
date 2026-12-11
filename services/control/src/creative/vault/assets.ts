@@ -11,6 +11,7 @@ import { ApiFailure } from '../../api/errors';
 import { emptyDocument } from '../world';
 import { upsertAsset } from '../asset-library-store';
 import { safeRelativePath, vaultFileUrl } from './files';
+import { validateKimodoPlan } from './kimodo';
 
 const v3 = z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]);
 const frame = z.number().int().min(0).max(10_000_000);
@@ -47,6 +48,31 @@ const relativePath = z
   .min(1)
   .max(512)
   .refine((value) => safeRelativePath(value) !== null, '文件路径必须是资产内的非空相对路径。');
+const kimodoSegment = z
+  .object({
+    promptEn: z.string().max(4000),
+    labelZh: z.string().max(80),
+    durationSec: z.number().finite(),
+  })
+  .strict();
+const kimodoMotion = z
+  .object({
+    engine: z.literal('kimodo'),
+    skeleton: z.enum(['soma', 'g1']),
+    fps: z.literal(30),
+    entryPath: relativePath,
+    segments: z.array(kimodoSegment).min(1).max(6),
+    transitionFrames: z.number().int().min(1).max(60),
+    steps: z.number().int().min(1).max(100),
+    seed: z.number().int().nonnegative().safe(),
+    frames: z.number().int().min(1).max(360),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const total = value.segments.reduce((sum, segment) => sum + segment.durationSec, 0);
+    if (total > 12 + 1e-9)
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Kimodo 动作总时长不能超过 12 秒。' });
+  });
 const refImage = z
   .object({
     path: relativePath,
@@ -72,7 +98,7 @@ export const VaultContentSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('motion'),
-      motion: z.union([meshMotion, kalidokitMotion, posecodeMotion]),
+      motion: z.union([meshMotion, kimodoMotion, kalidokitMotion, posecodeMotion]),
       subject: z.string().trim().max(80).nullable().optional(),
       framingNote: z.string().trim().max(1000).nullable().optional(),
     })
@@ -217,6 +243,28 @@ const rejectDeferred = (content: VaultContent): void => {
   if (content.type === 'performance') throw new ApiFailure('INVALID_INPUT', 400, '表演分帧请走视频拆解。');
 };
 
+/**
+ * Kimodo 的 GLB、路径、帧数只能由服务端合成产生：
+ * entryPath 必须命中本次 manifest，分段/过渡必须能重算出同一帧数。
+ */
+export function assertKimodoContent(content: VaultContent, files: { path: string }[] = []): void {
+  if (content.type !== 'motion' || content.motion.engine !== 'kimodo') return;
+  const motion = content.motion;
+  if (!files.some((file) => file.path === motion.entryPath))
+    throw new ApiFailure('INVALID_INPUT', 422, 'Kimodo 动作必须带本资产 manifest 内的 GLB 文件，不能从通用创建入口直接新建。');
+  let plan;
+  try {
+    plan = validateKimodoPlan(motion.segments, motion.transitionFrames);
+  } catch (error) {
+    if (error instanceof ApiFailure) throw new ApiFailure('INVALID_INPUT', 422, error.message);
+    throw error;
+  }
+  if (plan.frames !== motion.frames)
+    throw new ApiFailure('INVALID_INPUT', 422, `Kimodo 帧数不符：按分段应为 ${plan.frames} 帧。`);
+  if (plan.transitionFrames !== motion.transitionFrames)
+    throw new ApiFailure('INVALID_INPUT', 422, `Kimodo 过渡帧不符：应为 ${plan.transitionFrames}。`);
+}
+
 export async function createVaultAsset(
   client: pg.PoolClient,
   input: {
@@ -230,6 +278,7 @@ export async function createVaultAsset(
   },
 ): Promise<VaultAsset> {
   const source = input.source ?? 'user';
+  assertKimodoContent(input.data.content, input.files ?? []);
   if (source === 'user') rejectDeferred(input.data.content);
   const id = input.id ?? randomUUID();
   const params = [

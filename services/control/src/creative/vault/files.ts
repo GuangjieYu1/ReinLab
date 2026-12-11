@@ -11,7 +11,7 @@
 import { createReadStream, type ReadStream } from 'node:fs';
 import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { VaultFile } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
@@ -96,6 +96,43 @@ export async function writeAssetFiles(root: string, account: string, assetId: st
 
 export async function removeAssetFiles(root: string, account: string, assetId: string): Promise<void> {
   await rm(assetDirOf(root, account, assetId), { recursive: true, force: true }).catch(() => undefined);
+}
+
+/**
+ * 往已经存在的资产目录写新版本文件（重算用）：每个文件先写同目录临时名再 rename，
+ * 不整目录替换，旧版本文件与旧 manifest 在事务提交前完全不受影响。
+ */
+export async function writeVersionedAssetFiles(
+  root: string,
+  account: string,
+  assetId: string,
+  files: StagedFile[],
+): Promise<VaultFile[]> {
+  if (files.length > 256) throw new ApiFailure('INVALID_INPUT', 400, '文件数量超过上限。');
+  const seen = new Set<string>();
+  const manifest: VaultFile[] = [];
+  const base = assetDirOf(root, account, assetId);
+  for (const file of files) {
+    const path = safeRelativePath(file.path);
+    if (!path || seen.has(path)) throw new ApiFailure('INVALID_INPUT', 400, '文件路径重复或越界。');
+    seen.add(path);
+    manifest.push({ path, url: vaultFileUrl(assetId, path), mime: file.mime, bytes: file.bytes.byteLength });
+  }
+  for (const file of files) {
+    const path = safeRelativePath(file.path)!;
+    const target = join(base, ...path.split('/'));
+    const folder = dirname(target);
+    await mkdir(folder, { recursive: true });
+    const temp = join(folder, `.${basename(target)}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, file.bytes, { mode: 0o600 });
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+  return manifest;
 }
 
 /** 按 manifest 精确匹配后返回可读流；任何越界/符号链接/清单外路径都是 404。 */

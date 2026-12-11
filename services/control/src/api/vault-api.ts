@@ -4,14 +4,15 @@
  */
 
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import sharp from 'sharp';
 import type { Hono } from 'hono';
 import type pg from 'pg';
-import type { Cost, JsonValue, VaultAsset, VaultSource, VaultType } from '@reinlab/contracts';
+import type { Cost, JsonValue, KimodoMotion, Segment, Skeleton, VaultAsset, VaultContent, VaultSource, VaultType } from '@reinlab/contracts';
 import { ApiFailure } from './errors';
 import { mutate, type ApiEnv } from './context';
 import type { Database } from '../db/database';
@@ -20,6 +21,7 @@ import { currentPeriod } from '../budget';
 import { downloadVideo, folderOf, LoginRequiredError } from '../creative/download';
 import type { DownloadDeps, DownloadResult } from '../creative/download';
 import {
+  assertKimodoContent,
   createVaultAsset,
   createVaultRef,
   deleteVaultAsset,
@@ -32,10 +34,31 @@ import {
   VaultCreateSchema,
   VaultPatchSchema,
 } from '../creative/vault/assets';
-import { assetDirOf, decodeWildcardPath, mirrorAsset, openAssetFile, safeRelativePath, vaultFileUrl, vaultRootOf, mirrorRootOf } from '../creative/vault/files';
+import {
+  assetDirOf,
+  decodeWildcardPath,
+  mirrorAsset,
+  openAssetFile,
+  removeAssetFiles,
+  safeRelativePath,
+  vaultFileUrl,
+  vaultRootOf,
+  mirrorRootOf,
+  writeAssetFiles,
+  writeVersionedAssetFiles,
+} from '../creative/vault/files';
 import { importPolyHaven, searchLocal, searchWeb, type PolyHavenDeps } from '../creative/vault/search';
 import { compileMesh2Motion, meshCatalog, meshFile, type Mesh2MotionDeps } from '../creative/vault/mesh2motion';
 import { DecomposeBody, createDecomposition, readDecomposition, startDecomposition, type CvRunner, type DecomposeDeps } from '../creative/vault/decompose';
+import {
+  KIMODO_SKELETONS,
+  kimodoMotionOf,
+  kimodoUnavailableMessage,
+  randomSeed,
+  sharedKimodoRunner,
+  validateKimodoPlan,
+  type KimodoRunner,
+} from '../creative/vault/kimodo';
 import { openDownloadedSource, safeSourceName } from '../creative/vault/source-file';
 import { imagePriceOf } from '../creative/image/ark';
 import type { ImageProvider } from '../creative/image/provider';
@@ -92,6 +115,33 @@ const FetchSourceBody = z
     note: z.string().trim().max(200).optional(),
   })
   .strict();
+
+const KimodoSegmentBody = z
+  .object({
+    promptEn: z.string().max(4000),
+    labelZh: z.string().max(80),
+    durationSec: z.number().finite(),
+  })
+  .strict();
+const KimodoSegmentsBody = z.array(KimodoSegmentBody);
+const KimodoSynthesizeBody = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    segments: KimodoSegmentsBody,
+    skeleton: z.enum(['soma', 'g1']).optional(),
+    seed: z.number().optional(),
+    transitionFrames: z.number().optional(),
+  })
+  .strict();
+const KimodoResynthesizeBody = z
+  .object({
+    segments: KimodoSegmentsBody.optional(),
+    skeleton: z.enum(['soma', 'g1']).optional(),
+    seed: z.number().optional(),
+    transitionFrames: z.number().optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, { message: '没有要改的字段。' });
 
 const VAULT_TYPES: VaultType[] = ['model3d', 'motion', 'performance', 'camera', 'character', 'scene'];
 
@@ -158,6 +208,23 @@ function parseByteRange(header: string, size: number): { start: number; end: num
   return { start, end };
 }
 
+const kimodoPromptOf = (segments: Segment[]): string =>
+  segments.map((segment) => `${segment.labelZh}：${segment.promptEn}`).join('\n').slice(0, 20_000);
+
+const nextMotionRevision = (files: { path: string }[]): string => {
+  let max = 0;
+  for (const file of files) {
+    const hit = /^v(\d+)\/animation\.glb$/.exec(file.path);
+    if (hit) max = Math.max(max, Number(hit[1]));
+  }
+  return `v${max + 1}`;
+};
+
+const kimodoFailure = (error: unknown): ApiFailure => {
+  if (error instanceof ApiFailure) return error;
+  return new ApiFailure('KIMODO_FAILED', 502, `Kimodo 合成失败：${String((error as Error)?.message ?? error).slice(0, 200)}`);
+};
+
 export type VaultApiOptions = {
   root?: string;
   mirrorRoot?: string;
@@ -171,6 +238,10 @@ export type VaultApiOptions = {
   /** 本批 V2 本地 CV：测试可注入 mock；生产缺省按 VAULT_CV_PYTHON 解析。 */
   cvRunner?: CvRunner;
   cvPython?: string;
+  /** 47：API 与拆解共用的本机 Kimodo runner；Vitest 注入假 runner，不启动 5GB 模型。 */
+  kimodoRunner?: KimodoRunner;
+  /** 服务退出钩子；缺省关闭 runner。测试可注入观察清理。 */
+  kimodoShutdown?: () => Promise<void>;
   /** 仅真实服务入口启动时跑一次重启恢复，避免单元测试 createApp 干扰连接池计数。 */
   recoverOnStart?: boolean;
 };
@@ -184,6 +255,7 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
   };
   const downloadDeps: DownloadDeps = options.download ?? {};
   const downloadFolder = folderOf(downloadDeps);
+  const kimodoRunner = options.kimodoRunner ?? sharedKimodoRunner();
   const decomposeDeps: DecomposeDeps = {
     root,
     mirrorRoot,
@@ -192,6 +264,7 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
     downloadDir: downloadFolder,
     ...(options.cvRunner ? { cvRunner: options.cvRunner } : {}),
     ...(options.cvPython ? { cvPython: options.cvPython } : {}),
+    kimodoRunner,
   };
 
   const mirrorById = async (client: pg.PoolClient, account: string, id: string): Promise<void> => {
@@ -276,6 +349,157 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
     mutate(c, database, EmptyBody, async (client) => {
       const asset = await restoreVaultAsset(client, { account: c.get('accountId'), id: c.req.param('id') });
       await mirrorById(client, c.get('accountId'), asset.id);
+      return { status: 200, body: asset as unknown as JsonValue };
+    }),
+  );
+
+  // ── 47：本机 Kimodo 状态、直接文生动作与重算 ──
+  app.get('/v1/creative/vault/kimodo/status', async (c) => c.json(await kimodoRunner.status()));
+
+  app.post('/v1/creative/vault/motion/synthesize', async (c) =>
+    mutate(c, database, KimodoSynthesizeBody, async (client, input) => {
+      const account = c.get('accountId');
+      const skeleton: Skeleton = input.skeleton ?? 'soma';
+      const plan = validateKimodoPlan(input.segments, input.transitionFrames);
+      const status = await kimodoRunner.status();
+      if (!status.availableSkeletons.includes(skeleton))
+        throw new ApiFailure('KIMODO_UNAVAILABLE', 503, kimodoUnavailableMessage(skeleton, status.reasons[skeleton]));
+      if (input.seed !== undefined && (!Number.isSafeInteger(input.seed) || input.seed < 0))
+        throw new ApiFailure('INVALID_INPUT', 422, 'seed 必须是非负安全整数。');
+      const seed = input.seed ?? randomSeed();
+      const assetId = randomUUID();
+      const tempDir = join(root, account, '_kimodo', randomUUID());
+      let clip;
+      try {
+        clip = await kimodoRunner.synthesize({
+          skeleton,
+          segments: plan.segments,
+          transitionFrames: plan.transitionFrames,
+          steps: 10,
+          seed,
+          outputDir: tempDir,
+        });
+      } catch (error) {
+        throw kimodoFailure(error);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (clip.frames !== plan.frames || clip.joints !== KIMODO_SKELETONS[skeleton].parents.length)
+        throw new ApiFailure(
+          'KIMODO_FAILED',
+          502,
+          `Kimodo 合成失败：输出 ${clip.frames} 帧 / ${clip.joints} 关节与计划 ${plan.frames} 帧 / ${KIMODO_SKELETONS[skeleton].parents.length} 关节不符。`,
+        );
+      const relative = 'v1/animation.glb';
+      const motion: KimodoMotion = kimodoMotionOf(plan, skeleton, seed, relative);
+      const manifest = await writeAssetFiles(root, account, assetId, [
+        { path: relative, bytes: clip.bytes, mime: 'model/gltf-binary' },
+      ]);
+      try {
+        const asset = await createVaultAsset(client, {
+          account,
+          id: assetId,
+          files: manifest.map((file) => ({ path: file.path, mime: file.mime, bytes: file.bytes })),
+          data: {
+            name: input.name,
+            tags: ['motion', 'kimodo'].slice(0, 16),
+            prompt: kimodoPromptOf(plan.segments),
+            content: { type: 'motion', motion },
+          },
+        });
+        await mirrorById(client, account, asset.id);
+        return { status: 201, body: asset as unknown as JsonValue };
+      } catch (error) {
+        await removeAssetFiles(root, account, assetId);
+        throw error;
+      }
+    }),
+  );
+
+  app.post('/v1/creative/vault/assets/:id/resynthesize', async (c) =>
+    mutate(c, database, KimodoResynthesizeBody, async (client, input) => {
+      const account = c.get('accountId');
+      const id = c.req.param('id');
+      if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiFailure('ASSET_NOT_FOUND', 404, '找不到这份公共资产。');
+      // 同一资产重算串行；抢不到锁说明另一个请求正在跑，明确 409 而不是排队后覆盖。
+      const lock = await client.query<{ locked: boolean }>(
+        'select pg_try_advisory_xact_lock(hashtextextended($1,0)) locked',
+        [`vault-resynthesize:${account}:${id}`],
+      );
+      if (!lock.rows[0]?.locked)
+        throw new ApiFailure('RESYNTHESIZE_CONFLICT', 409, '这个动作正在重新合成，请等上一次完成后再试。');
+      const row = await lockVaultRow(client, account, id);
+      if (row.status !== 'active') throw new ApiFailure('ASSET_DELETED', 409, '这份公共资产已回收，请先恢复再重算。');
+      const old = row.payload;
+      if (row.type !== 'motion' || old.type !== 'motion' || old.motion.engine !== 'kimodo')
+        throw new ApiFailure('INVALID_INPUT', 422, '只有本机 Kimodo 动作资产能重新合成。');
+      const oldMotion = old.motion;
+      const requestedTransition =
+        input.transitionFrames !== undefined
+          ? input.transitionFrames
+          : input.segments !== undefined
+            ? undefined
+            : oldMotion.transitionFrames;
+      const plan = validateKimodoPlan(input.segments ?? oldMotion.segments, requestedTransition);
+      const skeleton: Skeleton = input.skeleton ?? oldMotion.skeleton;
+      if (input.seed !== undefined && (!Number.isSafeInteger(input.seed) || input.seed < 0))
+        throw new ApiFailure('INVALID_INPUT', 422, 'seed 必须是非负安全整数。');
+      const seed = input.seed ?? oldMotion.seed;
+      const status = await kimodoRunner.status();
+      if (!status.availableSkeletons.includes(skeleton))
+        throw new ApiFailure('KIMODO_UNAVAILABLE', 503, kimodoUnavailableMessage(skeleton, status.reasons[skeleton]));
+      const revision = nextMotionRevision(row.files ?? []);
+      const relative = `${revision}/animation.glb`;
+      const tempDir = join(root, account, '_kimodo', randomUUID());
+      let clip;
+      try {
+        clip = await kimodoRunner.synthesize({
+          skeleton,
+          segments: plan.segments,
+          transitionFrames: plan.transitionFrames,
+          steps: 10,
+          seed,
+          outputDir: tempDir,
+        });
+      } catch (error) {
+        throw kimodoFailure(error);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (clip.frames !== plan.frames || clip.joints !== KIMODO_SKELETONS[skeleton].parents.length)
+        throw new ApiFailure(
+          'KIMODO_FAILED',
+          502,
+          `Kimodo 合成失败：输出 ${clip.frames} 帧 / ${clip.joints} 关节与计划 ${plan.frames} 帧 / ${KIMODO_SKELETONS[skeleton].parents.length} 关节不符。`,
+        );
+      const manifest = await writeVersionedAssetFiles(root, account, id, [
+        { path: relative, bytes: clip.bytes, mime: 'model/gltf-binary' },
+      ]);
+      const motion: KimodoMotion = kimodoMotionOf(plan, skeleton, seed, relative);
+      const content: VaultContent = {
+        type: 'motion',
+        motion,
+        ...(old.subject !== undefined ? { subject: old.subject } : {}),
+        ...(old.framingNote !== undefined ? { framingNote: old.framingNote } : {}),
+      };
+      assertKimodoContent(content, manifest);
+      try {
+        await client.query(
+          'update vault_asset set payload=$3::jsonb, files=$4::jsonb, prompt=$5, updated_at=now() where account_id=$1 and id=$2',
+          [
+            account,
+            id,
+            JSON.stringify(content),
+            JSON.stringify(manifest.map((file) => ({ path: file.path, mime: file.mime, bytes: file.bytes }))),
+            kimodoPromptOf(plan.segments),
+          ],
+        );
+      } catch (error) {
+        await rm(join(assetDirOf(root, account, id), revision), { recursive: true, force: true }).catch(() => undefined);
+        throw error;
+      }
+      const asset = await getVaultAsset(client, { account, id });
+      await mirrorById(client, account, id);
       return { status: 200, body: asset as unknown as JsonValue };
     }),
   );
@@ -383,7 +607,10 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
       ]);
       const asset = await getVaultAsset(client, { account, id: row.id });
       await mirrorById(client, account, row.id);
-      const cost: Cost = output.cost?.known ? output.cost : quote;
+      const cost: Cost =
+        output.cost?.known && typeof output.cost.value === 'number'
+          ? { value: output.cost.value, known: true }
+          : quote;
       return { status: 200, body: { asset, cost } as unknown as JsonValue };
     }),
   );
@@ -637,6 +864,11 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
       'content-length': String(file.size),
     });
   });
+
+  return {
+    kimodoRunner,
+    closeKimodo: options.kimodoShutdown ?? (() => kimodoRunner.close?.() ?? Promise.resolve()),
+  };
 }
 
 /** 供类型检查确认路由返回的形状没漂。 */

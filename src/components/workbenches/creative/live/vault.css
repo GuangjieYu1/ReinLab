@@ -132,3 +132,22 @@
 .vt-carry .rh-btn:disabled { opacity:.45; cursor:default; }
 .vt-carry .vt-note { flex:1 1 100%; }
 .vt .rh-btn:disabled { opacity:.4; cursor:not-allowed; }
+/* 47 · 本机 Kimodo：分段编辑器、骨架切换、进度条拖动 */
+.vt-kimodo-why { display:grid; gap:2px; padding:6px 8px; border-left:2px solid var(--rh-line); }
+.vt-kimodo-skel button:disabled { opacity:.4; cursor:not-allowed; }
+.vt-seg-head { display:grid; grid-template-columns:auto minmax(0,1fr) 64px auto auto auto; gap:5px; align-items:center; }
+.vt-seg-head b { font:700 11px var(--rh-f-mono); color:var(--rh-ink-3); }
+.vt-seg-head .rh-btn { padding:2px 7px; }
+.vt-seg-dur { display:flex; gap:3px; align-items:center; font:400 10px var(--rh-f-mono); color:var(--rh-ink-3); }
+.vt-seg-dur input { width:100%; }
+.vt-step textarea { font:400 11.5px/1.45 var(--rh-f-mono); color:var(--rh-ink); background:var(--rh-white); border:1px solid var(--rh-line); padding:5px 7px; resize:vertical; min-width:0; }
+.vt-step textarea:focus, .vt-step input:focus { outline:none; border-color:var(--rh-ink); }
+.vt-kimodo-nums { display:flex; gap:8px; align-items:end; flex-wrap:wrap; }
+.vt-kimodo-nums label { display:grid; gap:2px; font:400 10px var(--rh-f-mono); color:var(--rh-ink-3); }
+.vt-kimodo-nums input { width:84px; font:400 12px var(--rh-f-mono); border:1px solid var(--rh-line); background:var(--rh-white); padding:4px 6px; }
+.vt-kimodo-nums input:disabled { opacity:.5; }
+.vt-scrub { flex:1; min-width:80px; accent-color:var(--rh-accent); }
+.vt-stage-bar .vt-mono { white-space:nowrap; font-size:10.5px; }
+.vt-card .vt-mono { font:400 10px/1.3 var(--rh-f-mono); color:var(--rh-ink-3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vt-progress .vt-indef { width:30% !important; animation:vt-indef 1.2s ease-in-out infinite alternate; }
+@keyframes vt-indef { from { margin-left:0; } to { margin-left:70%; } }

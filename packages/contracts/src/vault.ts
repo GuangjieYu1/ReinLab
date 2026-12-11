@@ -11,6 +11,21 @@ export type Cost = { value: number; known: true } | { value: null; known: false 
 export type Rig = 'human' | 'dragon';
 export type Step = { slug: string; durationSec: number; blendSec: number; speed: number; label: string };
 export type Sequence = { engine: 'mesh2motion'; rig: Rig; steps: Step[] };
+/** 47 · 本机 Kimodo 的两套骨架：SOMA 人形与 Unitree G1 机器人。 */
+export type Skeleton = 'soma' | 'g1';
+export type Segment = { promptEn: string; labelZh: string; durationSec: number };
+/** 本机合成的动作：GLB 在自己资产 manifest 内，帧数/过渡/seed 都由服务端确认。 */
+export type KimodoMotion = {
+  engine: 'kimodo';
+  skeleton: Skeleton;
+  fps: 30;
+  entryPath: string;
+  segments: Segment[];
+  transitionFrames: number;
+  steps: number;
+  seed: number;
+  frames: number;
+};
 export type V3 = [number, number, number];
 /** rig 骨名，局部 XYZ 弧度。 */
 export type Pose = { frame: number; euler: Record<string, V3> };
@@ -31,6 +46,7 @@ export type Beat = {
 };
 export type Motion =
   | Sequence
+  | KimodoMotion
   | { engine: 'kalidokit'; poses: Pose[] }
   | { engine: 'posecode'; dsl: string; poses: Pose[] };
 export type VaultRefImage = { path: string; rawPath?: string | null; view: string; yawDeg?: number | null; framing?: string | null };
@@ -95,6 +111,13 @@ export type Decompose =
   | (DecomposeCommon & { sourceName?: undefined; frames: DecomposeFrame[] })
   | (DecomposeCommon & { sourceName: string; frames?: DecomposeFrame[] });
 export type VaultError = { code: string; message: string; details?: { refs?: VaultRef[] } };
+/** 47 · 本机 Kimodo 能力探测；查看状态不加载模型。 */
+export type KimodoStatus = {
+  availableSkeletons: Skeleton[];
+  worker: 'stopped' | 'idle' | 'busy' | 'switching';
+  activeSkeleton: Skeleton | null;
+  reasons: Partial<Record<Skeleton, string>>;
+};
 /** 素材浏览器下载到本机的视频；videoUrl 由服务端给同源 Range 流地址。 */
 export type VaultSource = {
   name: string;
