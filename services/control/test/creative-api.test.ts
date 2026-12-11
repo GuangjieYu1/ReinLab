@@ -4548,4 +4548,150 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     );
     expect(invalidNext.ok).toBe(false);
   });
+
+  it("48 解语花 companion：工具清单、focus_canvas、save_novel / save_stage 直存与统一 undo", async () => {
+    const { creativeToolManifest, runTool } = await import("../src/creative/assistant-session");
+    const db = new Database(pool);
+
+    // 1. companion 工具清单：包含零费直存 + focus_canvas，不暴露 propose_* 审批工具
+    const names = creativeToolManifest("companion").map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(["world_snapshot", "save_world", "save_novel", "save_stage", "focus_canvas"]));
+    expect(names.some((n) => n.startsWith("propose_"))).toBe(false);
+
+    const created = await api("/v1/dossiers", {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ bench: "creative", title: "解语花测试档案" }),
+    });
+    const dosId = (await created.json()).id as string;
+    const runId = randomUUID();
+
+    const callTool = (name: string, input: Record<string, unknown>, turn = 1, extraCtx: Record<string, unknown> = {}) =>
+      db.withAccount(A, (client) =>
+        runTool(
+          {
+            client,
+            account: A,
+            dossier: dosId,
+            context: { dossierId: dosId, workId: null, sceneId: null, ...extraCtx },
+            role: "companion",
+            runId,
+            turn,
+            proposals: [],
+          },
+          { id: randomUUID(), name, input },
+        ),
+      );
+
+    // 2. save_world 建人物与房间
+    const wRes = await callTool(
+      "save_world",
+      {
+        worldTitle: "夜雨试验",
+        entities: [
+          { kind: "person", name: "阿青", summary: "穿深蓝外套" },
+          { kind: "place", name: "暗室", level: "room", room: { widthM: 5, depthM: 6, heightM: 3 } },
+        ],
+      },
+      1,
+    );
+    expect(wRes.ok).toBe(true);
+    const snap = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    const placeId = snap.entities.find((e: { name: string }) => e.name === "暗室").id as string;
+
+    // 3. save_novel 自动建作品/章/场并写正文 + patch 改写 + undo 回滚
+    const n1 = await callTool(
+      "save_novel",
+      {
+        workTitle: "夜雨第一卷",
+        chapterTitle: "第一章",
+        sceneTitle: "雨夜开场",
+        placeName: "暗室",
+        mode: "replace",
+        text: "窗外下着冷雨，阿青坐在桌前沉默良久。",
+      },
+      2,
+    );
+    expect(n1.ok).toBe(true);
+    expect(n1.worldSave?.opIds?.length).toBeGreaterThan(0);
+
+    const worksAfter1 = await (await api(`/v1/creative/worlds/${dosId}/works`)).json();
+    expect(worksAfter1).toHaveLength(1);
+    const workId = worksAfter1[0].id as string;
+    const workFull1 = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    const sceneId = workFull1.chapters[0].scenes[0].id as string;
+    expect(workFull1.chapters[0].scenes[0].text).toContain("阿青坐在桌前");
+
+    const n2 = await callTool(
+      "save_novel",
+      { workId, sceneId, mode: "patch", find: "沉默良久", replace: "缓缓抬起头" },
+      3,
+    );
+    expect(n2.ok).toBe(true);
+    const workFull2 = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    expect(workFull2.chapters[0].scenes[0].text).toContain("缓缓抬起头");
+
+    const undoNovel = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ opIds: n2.worldSave!.opIds }),
+    });
+    expect(undoNovel.status).toBe(200);
+    const workUndone = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    expect(workUndone.chapters[0].scenes[0].text).toContain("沉默良久");
+
+    // 4. save_stage 直改白模与直建镜头 + undo 回滚
+    const s1 = await callTool(
+      "save_stage",
+      {
+        placeName: "暗室",
+        workId,
+        sceneId,
+        whitebox: {
+          add: [{ kind: "box", label: "木桌", c: [0, 0, -1], s: [1.4, 0.75, 0.8] }],
+        },
+        shots: [
+          {
+            n: 1,
+            durationSec: 4,
+            action: "阿青坐在木桌前缓缓抬头",
+            camera: { eye: [0, 1.5, 1.8], target: [0, 1.0, -1], fov: 45 },
+            cast: [{ name: "阿青", at: [0, -0.5], to: [0, -0.5], facing: 0, pose: "sit" }],
+          },
+        ],
+      },
+      4,
+    );
+    expect(s1.ok).toBe(true);
+    expect(s1.worldSave?.opIds?.length).toBeGreaterThan(0);
+
+    const wbAfter = await (await api(`/v1/creative/worlds/${dosId}/places/${placeId}/whitebox`)).json();
+    expect(wbAfter.prims.some((p: { label: string }) => p.label === "木桌")).toBe(true);
+    const shotsAfter = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}/scenes/${sceneId}/shots`)).json();
+    expect(shotsAfter.shots).toHaveLength(1);
+    expect(shotsAfter.shots[0].cast[0].pose).toBe("sit");
+
+    const undoStage = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ opIds: s1.worldSave!.opIds }),
+    });
+    expect(undoStage.status).toBe(200);
+    const wbUndone = await (await api(`/v1/creative/worlds/${dosId}/places/${placeId}/whitebox`)).json();
+    expect(wbUndone.prims).toHaveLength(0);
+    const shotsUndone = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}/scenes/${sceneId}/shots`)).json();
+    expect(shotsUndone.shots).toHaveLength(0);
+
+    // 5. focus_canvas 广播 creative.canvas 事件，非法 face 拒绝
+    const fcBad = await callTool("focus_canvas", { face: "invalid" }, 5);
+    expect(fcBad.ok).toBe(false);
+    const fcOk = await callTool("focus_canvas", { face: "video", workId, sceneId, placeId, reason: "看刚摆好的镜头" }, 5);
+    expect(fcOk.ok).toBe(true);
+    const evRows = await admin.query(
+      "select type, data from creative_event where dossier_id=$1 and type='creative.canvas' order by seq desc limit 1",
+      [dosId],
+    );
+    expect(evRows.rows[0]).toBeTruthy();
+    expect(evRows.rows[0].data).toMatchObject({ face: "video", workId, sceneId, placeId, runId });
+  });
 });

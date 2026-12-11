@@ -3,6 +3,7 @@ import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
 import { advanceDossierCursor, splitInjected, withDossierContext } from "../dossier/deliver";
 import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
+import type { CreativeRole } from "@reinlab/contracts";
 import { takeCreativeTurnMeta } from "../creative/tool-bridge";
 import { appendEvents } from "../creative/events";
 import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
@@ -128,6 +129,19 @@ export type KernelDependencies = {
 };
 
 const ACTIVE_SESSION_STATE = new Set(["queued", "running", "waiting"]);
+
+/** 48：创作台四个角色（旧三个 + 常驻解语花）。 */
+const creativeRoleOf = (value: unknown): CreativeRole =>
+  value === "companion" ? "companion" : value === "writer" ? "writer" : value === "director" ? "director" : "advisor";
+
+const creativeFocusModeOf = (role: CreativeRole) =>
+  role === "companion"
+    ? "creative_companion"
+    : role === "writer"
+      ? "creative_writer"
+      : role === "director"
+        ? "creative_director"
+        : "creative_advisor";
 
 /**
  * DB-backed run service: one kernel child per run, one writer per session.
@@ -295,9 +309,7 @@ export class KernelService {
                   : chosenPaper
                     ? "read"
                     : "clarify",
-        ...(options.mode === "creative"
-          ? { role: (input.role === "writer" ? "writer" : input.role === "director" ? "director" : "advisor") as "advisor" | "writer" | "director" }
-          : {}),
+        ...(options.mode === "creative" ? { role: creativeRoleOf(input.role) } : {}),
       };
     });
 
@@ -321,7 +333,7 @@ export class KernelService {
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
       mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm" | "creative",
-      ...(prepared.mode === "creative" && "role" in prepared ? { role: prepared.role as "advisor" | "writer" | "director" } : {}),
+      ...(prepared.mode === "creative" && "role" in prepared ? { role: prepared.role as CreativeRole } : {}),
       bundler: {
         shimModule: layout.shimModule,
         shimContainerModule: layout.shimContainerModule,
@@ -528,9 +540,8 @@ export class KernelService {
             }
           }
           if (prepared.mode === "creative") {
-            const role = (prepared as { role?: string }).role ?? "advisor";
-            const mode =
-              role === "writer" ? "creative_writer" : role === "director" ? "creative_director" : "creative_advisor";
+            const role = creativeRoleOf((prepared as { role?: string }).role);
+            const mode = creativeFocusModeOf(role);
             const toolName =
               event.type === "tool/call" ? String((event.data as { name?: unknown })?.name ?? "") : "";
             const step =

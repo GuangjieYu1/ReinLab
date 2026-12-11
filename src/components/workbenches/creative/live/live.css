@@ -388,3 +388,20 @@
 .cw-next-go:hover:not(:disabled) { color:var(--rh-ink); text-decoration:underline; text-underline-offset:3px; }
 .cw-next-go:disabled { opacity:.5; cursor:progress; }
 .cw-next-plan { margin:0; font:400 12.5px/1.5 var(--rh-f-read); color:var(--rh-ink-2); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+
+/* 48 · 统一外壳：左活画布 + 右常驻解语花。墨线分栏，橙只给顶条提示的左边线。 */
+.cr-shell { height:100%; min-height:0; display:flex; background:var(--rh-white); }
+.cr-shell-canvas { position:relative; flex:1; min-width:0; min-height:0; overflow:hidden; }
+/* 面内的辅助栏（详情 / 镜头精修 / 资产详情）收窄一档，给画布让位 */
+.cr-shell-canvas { --ad-w:clamp(260px, 21vw, 340px); }
+.cr-shell-face { height:100%; min-height:0; }
+.cr-shell-face[hidden] { display:none; }
+.cr-shell-face > .cr { height:100%; }
+.cr-shell-face > .cw.vt { grid-template-columns:minmax(220px, 260px) minmax(0,1fr) var(--ad-w); }
+.cr-shell-dock { width:clamp(320px, 33vw, 440px); flex-shrink:0; min-height:0; display:flex; flex-direction:column; border-left:1px solid var(--rh-ink); background:var(--rh-white); }
+.cr-shell-dock > .cw-ad-err { margin:0; padding:6px 12px; border-bottom:1px solid var(--rh-line); }
+.cr-shell-dock > .ad { flex:1; min-height:0; width:100%; border:0; }
+.cr-shell-mode { display:inline-flex; align-items:center; height:24px; padding:0 8px; border:1px solid var(--rh-line); font:400 11px/1 var(--rh-f-ui); color:var(--rh-ink-3); white-space:nowrap; cursor:default; }
+.cr-shell-toast { position:absolute; z-index:60; top:12px; left:50%; transform:translateX(-50%); max-width:min(80%, 520px); padding:7px 14px; border:1px solid var(--rh-ink); border-left:3px solid var(--rh-accent); background:var(--rh-white); font:500 12.5px/1.3 var(--rh-f-ui); color:var(--rh-ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; animation:cr-shell-toast 2.6s var(--rh-ease-move, ease) both; }
+@keyframes cr-shell-toast { 0% { opacity:0; transform:translate(-50%, -6px); } 8%, 82% { opacity:1; transform:translate(-50%, 0); } 100% { opacity:0; transform:translate(-50%, -4px); } }
+[data-motion='reduce'] .cr-shell-toast { animation:none; }

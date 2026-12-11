@@ -11,6 +11,7 @@ import VaultGrid, { TYPE_ZH } from './VaultGrid';
 import VaultPreview, { type Stage, type StepState } from './VaultPreview';
 import KimodoEditor, { checkDraft, draftBody, type KimodoDraft } from './KimodoEditor';
 import { kimodoMotionOf } from './stage-assets';
+import type { EmbedProps } from './embed';
 import './vault.css';
 
 export type Face = 'world' | 'novel' | 'video' | 'vault';
@@ -44,7 +45,7 @@ const loadUnread = (): Set<string> => {
 };
 const saveUnread = (s: Set<string>) => { try { localStorage.setItem(UNREAD, JSON.stringify([...s])); } catch { /* 隐私模式写不了就算了 */ } };
 
-export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, onCarry, ...props }: BenchProps & {
+export default function LiveVault({ adapter, canRef, worldTitle, onFace, onReferenced, onCarry, embedded, canvasTarget, onFocusChange, refresh: refreshTick, ...props }: BenchProps & EmbedProps & {
   adapter: CreativeAdapter; canRef: boolean; worldTitle: string; onFace: (f: Face) => void;
   /** 刷新当前档案素材树；失败要抛错（带去使用据此停在 04 提示重试）。 */
   onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void;
@@ -63,19 +64,24 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
   const markNew = (ids: string[]) => { putUnread(new Set([...unreadIds, ...ids])); bump(); };
   // 打开即已读：选中资产的同时去掉它的角标。
   const openAsset = (id: string) => {
-    setSelId(id);
+    setSelId(id); onFocusChange?.({ assetId: id, label: null });
     if (unreadIds.has(id)) { const n = new Set(unreadIds); n.delete(id); putUnread(n); }
   };
+  // 48：解语花 focus_canvas 到某件资产：选中并重取网格（可能是刚拆出来的）
+  useEffect(() => { if (canvasTarget?.face === 'vault') { if (canvasTarget.assetId) openAsset(canvasTarget.assetId); bump(); } }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (refreshTick) bump(); }, [refreshTick]);
+  const body = <div className="cr rh cw vt" data-embedded={embedded || undefined}>
+      <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
+      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
+      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} kimodo={kimodo} kimodoErr={kimodoErr} onKimodo={loadKimodo} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />
+    </div>;
+  if (embedded) return body;
   return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="vault" onFace={f => onFace(f as Face)}
     faces={facesOf(canRef)}
     strip={<>公共资产库 <i>·</i> 跨项目共享 <i>·</i> 在用 {count ?? '—'} 件</>}
     shutterLines={f => ['> open vault · account-wide', `> face · ${f.en.toLowerCase()}`, '> ready']}
     status={<><span><i className="en-sq" />公共资产库</span><span>当前档案《{worldTitle}》{canRef ? '' : '（未载入，暂不能引用）'}</span><span>真实数据</span></>}>
-    <div className="cr rh cw vt">
-      <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
-      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
-      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} kimodo={kimodo} kimodoErr={kimodoErr} onKimodo={loadKimodo} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />
-    </div>
+    {body}
   </BenchFrame>;
 }
 

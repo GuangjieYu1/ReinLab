@@ -1,10 +1,11 @@
 /** DSH 内核工具入口：creative.* 调用回到控制面的既有 runTool，不重写业务。 */
 import type pg from 'pg';
-import type { NextStepAction, WorldSaveReceipt } from '@reinlab/contracts';
+import type { CreativeRole, NextStepAction, WorldSaveReceipt } from '@reinlab/contracts';
 import type { Database } from '../db/database';
 import { loadWorld } from './service';
 import { runTool } from './assistant-session';
 import type { ToolCall } from './assistant-session';
+import { mergeWorldSave } from './save-companion';
 
 export type CreativeTurnMeta = { worldSave?: WorldSaveReceipt; nextStep?: NextStepAction };
 const pendingTurnMeta = new Map<string, CreativeTurnMeta>();
@@ -28,8 +29,14 @@ export type CreativeBridgeDeps = {
   vision?: { apiKey: string; model?: string } | null;
 };
 
-const roleOf = (input: Record<string, unknown>): 'advisor' | 'writer' | 'director' =>
-  input.role === 'writer' ? 'writer' : input.role === 'director' ? 'director' : 'advisor';
+const roleOf = (input: Record<string, unknown>): CreativeRole =>
+  input.role === 'companion'
+    ? 'companion'
+    : input.role === 'writer'
+      ? 'writer'
+      : input.role === 'director'
+        ? 'director'
+        : 'advisor';
 
 export async function runCreativeTool(
   deps: CreativeBridgeDeps,
@@ -63,6 +70,11 @@ export async function runCreativeTool(
           workId: typeof input.workId === 'string' ? input.workId : null,
           sceneId: typeof input.sceneId === 'string' ? input.sceneId : null,
           placeId: typeof input.placeId === 'string' ? input.placeId : null,
+          ...(typeof input.face === 'string' ? { face: input.face as import('@reinlab/contracts').CreativeFace } : {}),
+          ...(typeof input.shotId === 'string' ? { shotId: input.shotId } : {}),
+          ...(typeof input.entityId === 'string' ? { entityId: input.entityId } : {}),
+          ...(typeof input.assetId === 'string' ? { assetId: input.assetId } : {}),
+          autonomyMode: input.autonomyMode === 'auto' ? 'auto' : 'ask',
         },
         role,
         runId: claims.run,
@@ -79,7 +91,7 @@ export async function runCreativeTool(
     );
     if (outcome.worldSave || outcome.nextStep) {
       const cur = pendingTurnMeta.get(claims.run) ?? {};
-      if (outcome.worldSave) cur.worldSave = outcome.worldSave;
+      if (outcome.worldSave) cur.worldSave = mergeWorldSave(cur.worldSave, outcome.worldSave);
       if (outcome.nextStep && !cur.nextStep) cur.nextStep = outcome.nextStep;
       pendingTurnMeta.set(claims.run, cur);
     }

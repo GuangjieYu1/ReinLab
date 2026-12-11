@@ -29,12 +29,19 @@ import { EditForm, EntityForm, EventForm, ModeForm, RuleForm, type DrawReq, type
 import '../../engineering/dev.css';
 import '../creative.css';
 import './live.css';
+import type { EmbedProps } from './embed';
+import CreativeCompanionShell from './CreativeCompanionShell';
 
 type Tab = 'check' | 'props' | 'detail' | 'form' | 'assistant' | 'impact' | 'asset';
 const EMPTY_FC: EditFeatures = { type: 'FeatureCollection', features: [] };
 
 /** 创作台真实模式 · 世界观面（20-creative-contract.md §4）。小说面接 1B，视频留到 MVP-3。 */
-export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: BenchProps & { adapter: CreativeAdapter }) {
+/** 48：创作台入口：统一外壳（左活画布 + 右常驻解语花）。 */
+export function LiveCreative(props: BenchProps & { adapter: CreativeAdapter }) {
+  return <CreativeCompanionShell {...props} />;
+}
+
+export default function LiveWorld({ adapter, file, reduced, chrome, dossier, embedded, canvasTarget, onFocusChange, onNavigate, refresh: refreshTick }: BenchProps & EmbedProps & { adapter: CreativeAdapter }) {
   const [works, setWorks] = useState<Work[]>([]);
   useEffect(() => { void adapter.works().then(setWorks).catch(() => {}); }, [adapter]);
   const [voided, setVoided] = useState<Proposal[]>([]);
@@ -47,7 +54,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   const [tracks, setTracks] = useState<Track[]>([]), [trackLegs, setTrackLegs] = useState<CreativeRouteLeg[]>([]);
   const [t, setT] = useState(0), [edits, setEdits] = useState<EditFeatures>(EMPTY_FC);
   const [sel, setSel] = useState<Sel | null>(null), [selConfRaw, setSelConf] = useState<CreativeConflict | null>(null);
-  const [tab, setTab] = useState<Tab>('assistant'), [form, setForm] = useState<FormKind | null>(null);
+  const [tab, setTab] = useState<Tab>(embedded ? 'check' : 'assistant'), [form, setForm] = useState<FormKind | null>(null);
   const [draw, setDraw] = useState<DrawMode | null>(null);
   // 1D：画在看板上的那条提议、它的预览；AI 正在看什么
   const [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
@@ -359,6 +366,32 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
     else if (s.kind === 'leg') fly((legs.get(s.id)?.path?.coordinates ?? []) as LngLat[]);
     else if (s.kind === 'person') { const p = posMap.get(s.id); if (p?.at) fly([p.at]); }
   };
+  // 48：解语花 focus_canvas 到人物 / 地点 / 事件：重取快照，等它出现在快照里再选中
+  const wantSel = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canvasTarget || canvasTarget.face !== 'world') return;
+    wantSel.current = canvasTarget.entityId ?? canvasTarget.placeId ?? null;
+    void reload();
+  }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const id = wantSel.current; if (!id) return;
+    const ent = look.entities.get(id);
+    if (ent) { wantSel.current = null; pick({ kind: ent.kind === 'place' ? 'place' : 'person', id } as Sel); }
+    else if (look.events.get(id)) { wantSel.current = null; pick({ kind: 'event', id }); }
+  }, [look]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (refreshTick) { void reload(); reloadAssets(); } }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 48：作者点中的对象同步给右栏解语花
+  const focusCb = useRef(onFocusChange); focusCb.current = onFocusChange;
+  const selLabel = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? look.entities.get(sel.id)?.name ?? null : sel.kind === 'event' ? look.events.get(sel.id)?.title ?? null : null;
+  useEffect(() => {
+    const on = sel && (sel.kind === 'place' || sel.kind === 'person' || sel.kind === 'event');
+    focusCb.current?.({ entityId: on ? sel!.id : null, placeId: sel?.kind === 'place' ? sel.id : null, label: on ? selLabel : null });
+  }, [sel?.kind, sel?.id, selLabel]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** 48：嵌入外壳时，跳到别的面交给外壳（外壳切面并聚焦）。 */
+  const toNovel = (ref?: { workId: string; chapterId?: string; sceneId?: string }) => {
+    if (embedded) { onNavigate?.({ face: 'novel', workId: ref?.workId ?? null, sceneId: ref?.sceneId ?? null }); return; }
+    if (ref) setNovelTarget(ref); setFace('novel');
+  };
   const onMapPick = (m: MapPick) => pick({ kind: m.kind, id: m.id } as Sel);
   const pickConflict = (c: CreativeConflict | null) => {
     setSelConf(c); if (!c) return;
@@ -528,14 +561,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
   if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('video')} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
   if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('novel')} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} onVault={() => setFace('vault')} />;
 
-  return <BenchFrame code="CRTV" section="004" file={file} reduced={reduced} chrome={chrome} face="world" onFace={f => { if (f === 'novel' || f === 'video' || f === 'vault') setFace(f); }}
-    faces={[{ id: 'world', label: '世界观', en: 'WORLD', badge: hard }, { id: 'novel', label: '小说', en: 'NOVEL', locked: !snap }, { id: 'video', label: '视频', en: 'VIDEO', locked: !snap }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' }]}
-    strip={<>《{title}》 <i>·</i> 人物 {persons.length} <i>·</i> 事件 {snap?.events.length ?? 0} <i>·</i> 红 {hard} · 黄 {sus}</>}
-    shutterLines={f => [`> open world · ${title}`, `> face · ${f.en.toLowerCase()}`, '> ready']}
-    status={<><span><i className="en-sq" />《{title}》</span><span>修订 {snap?.world.revision ?? '—'} · v{snap?.world.version.latest ?? 0}{snap?.world.version.draftChanges ? ` ＋${snap.world.version.draftChanges} 处未成版` : ''}</span>
-      <span data-alert={hard > 0 || undefined}>确定冲突 {hard}</span><span>疑似 {sus}</span><span>待确认 {pending}</span>
-      <span>花费 {cost ? (cost.known && cost.value != null ? `¥${cost.value.toFixed(2)}` : '未知') : '—'}</span><span>真实数据</span></>}>
-    <div className="cr rh cw">
+  const body = <div className="cr rh cw" data-embedded={embedded || undefined}>
       <Explorer key={`${snap ? 'ready' : 'loading'}:${xpView}:${assetTree ? 1 : 0}:${deletedAssets.length ? 1 : 0}`} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
         sections={xpView === 'assets' ? assetSections : sections}
         views={[{ id: 'files', label: '资源管理器', icon: <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z" /><path d="M14 3v5h5" /></svg> },
@@ -568,7 +594,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
             {feed.length > 0 && <ol className="cw-feed" aria-live="polite">{feed.map(f => <li key={f.id} data-now={f.now || undefined} data-kind={f.kind}>
               <time>{f.when}</time><span>{f.text}{f.hearsay && <small>（传闻 / 非实写）</small>}</span></li>)}</ol>}
             {empty && !draw && <div className="cw-guide" data-has-net={!!netGeo || undefined}><b>{netGeo ? '路网已经导入，还没有人物和地点' : '这是一个空世界观'}</b>
-              <p>{netGeo ? '图上的细线就是导入的道路。先建地点和人物，给人物加几条带时间和地点的事件，就能沿这些路走。' : quietMap ? '可以在右边直接跟顾问聊故事灵感，或先建人物与地点。' : realMap ? '把地图移到故事发生的地方，导入那一块的路网；再建人物、地点，给人物加几条带时间和地点的事件，拖时间轴就能看到人物沿路移动。' : '故事发生在真实的地方，就先换成真实地图；架空世界可以上传 Azgaar 导出的道路，或者就在空白纸面上画。'}</p>
+              <p>{netGeo ? '图上的细线就是导入的道路。先建地点和人物，给人物加几条带时间和地点的事件，就能沿这些路走。' : quietMap ? `可以在右边直接跟${embedded ? '解语花' : '顾问'}聊故事灵感，或先建人物与地点。` : realMap ? '把地图移到故事发生的地方，导入那一块的路网；再建人物、地点，给人物加几条带时间和地点的事件，拖时间轴就能看到人物沿路移动。' : '故事发生在真实的地方，就先换成真实地图；架空世界可以上传 Azgaar 导出的道路，或者就在空白纸面上画。'}</p>
               <div className="cw-row">{!quietMap && !realMap && <button className="rh-btn is-solid" onClick={openReal}>用真实地图</button>}
                 <button className={`rh-btn${quietMap || realMap ? ' is-solid' : ''}`} onClick={() => openForm({ kind: 'entity', entityKind: 'person' })}>建第一个人物</button><button className="rh-btn" onClick={() => openForm({ kind: 'entity', entityKind: 'place' })}>建一个地点</button>
                 {quietMap && !readOnly && <button className="rh-btn" onClick={openReal}>用真实地图</button>}
@@ -585,7 +611,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
           <button role="tab" aria-selected={tab === 'props'} onClick={() => setTab('props')}>待确认<em>{pending || ''}</em></button>
           <button role="tab" aria-selected={tab === 'detail'} onClick={() => setTab('detail')} disabled={!sel}>详情</button>
           <button role="tab" aria-selected={tab === 'impact'} onClick={() => setTab('impact')}>影响</button>
-          <button role="tab" aria-selected={tab === 'assistant'} onClick={() => setTab('assistant')}>顾问</button>
+          {!embedded && <button role="tab" aria-selected={tab === 'assistant'} onClick={() => setTab('assistant')}>顾问</button>}
           {selAsset && <button role="tab" aria-selected={tab === 'asset'} onClick={() => setTab('asset')}>素材</button>}
           {form && <button role="tab" aria-selected={tab === 'form'} onClick={() => setTab('form')}>编辑</button>}
         </nav>
@@ -593,13 +619,13 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
           {!snap ? null
             : tab === 'check' && preview && ghostProp && !allConf ? <GhostConflicts title={ghostProp.title} preview={preview} look={look} onAll={() => setAllConf(true)} />
             : tab === 'check' ? <CheckPanel check={snap.check} look={look} sel={selConf?.id ?? null} onSel={pickConflict} onApply={applyFixes} onRecheck={recheck} onJudge={readOnly ? undefined : judge} judgeNote={judgeNote} busy={busy || readOnly} />
-            : tab === 'props' ? <><button className="rh-btn" onClick={() => setFace('novel')}>小说提议、候选与正文改稿 →</button>
+            : tab === 'props' ? <><button className="rh-btn" onClick={() => toNovel()}>小说提议、候选与正文改稿 →</button>
               {(() => { const adv = advProps; return adv.length > 0 && <div className="cw-pane cw-advlist"><span className="rh-micro">设定提议 · {adv.length} · 点一条画在看板上</span>
                 {adv.slice(0, 30).map(p => <button key={p.id} aria-current={ghostId === p.id || undefined} onClick={() => { setAllConf(false); setGhostId(p.id); }}><b>{p.title}</b><small>{p.runId ? '顾问' : '导入 / 其他'} · {p.ops.length} 项</small></button>)}</div>; })()}<ProposalList voided={voided} proposals={snap.proposals.filter(p => p.kind === 'route')} legs={legs} look={look} onDecide={decide} onRedraw={redraw} onDraw={drawRoute} onFocusLeg={id => fly((legs.get(id)?.path?.coordinates ?? []) as LngLat[])} busy={busy || readOnly} /></>
-            : tab === 'impact' ? <ImpactPanel adapter={adapter} snap={snap} works={works} onOpenScene={ref => { setNovelTarget(ref); setFace('novel'); }}
+            : tab === 'impact' ? <ImpactPanel adapter={adapter} snap={snap} works={works} onOpenScene={ref => toNovel(ref)}
                 onWorksChanged={() => void adapter.works().then(setWorks)}
                 onEditItem={c => { setAsWork(null); setViewing(null); const ent = snap.entities.find(e => e.id === c.itemId); const s: Sel | null = c.kind === 'event' ? { kind: 'event', id: c.itemId } : ent ? { kind: ent.kind === 'place' ? 'place' : 'person', id: c.itemId } : c.kind === 'rule' ? { kind: 'rule', id: c.itemId } : c.kind === 'mode' ? { kind: 'mode', id: c.itemId } : c.kind === 'edit' ? { kind: 'edit', id: c.itemId } : null; if (s) { setSel(s); editSel(s); setNotice('改完存成新版本，影响清单会按新版本重算。'); } }} />
-            : tab === 'assistant' ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
+            : tab === 'assistant' && !embedded ? <div className="cw-dock"><CreativeAssistant adapter={adapter} viewing={(() => { const r = !sel ? null : sel.kind === 'place' || sel.kind === 'person' ? { kind: sel.kind, label: look.entities.get(sel.id)?.name } : sel.kind === 'event' ? { kind: 'event' as const, label: look.events.get(sel.id)?.title } : sel.kind === 'rule' ? { kind: 'rule' as const, label: look.rules.get(sel.id)?.text } : null;
               return { face: 'world' as const, ...(r?.label ? { ref: { kind: r.kind, id: sel!.id, label: r.label.slice(0, 40) } } : {}) }; })()} onUpdate={() => void reload()} initialMode="creative_advisor" onBoard={id => { setAllConf(false); setGhostId(id); }}
               {...dock('world')} onNextStep={nextStep}
               commandOptions={cmdOptions} onWorkflow={runWorkflow} /></div>
@@ -609,13 +635,22 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier }: B
               {sel.kind === 'place' && placeTab === 'map' && look.entities.get(sel.id) ? <div className="cw-pane cw-detail"><h3>{look.entities.get(sel.id)!.name}</h3><PlaceMapPanel adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /></div>
               : <Detail extra={sel.kind === 'place' && look.entities.get(sel.id) ? <PlaceArt adapter={adapter} snap={snap} place={look.entities.get(sel.id)!} readOnly={readOnly} onChanged={() => reload()} /> : sel.kind === 'person' && look.entities.get(sel.id) ? <PersonLook entity={look.entities.get(sel.id)!} artStyle={snap.world.artStyle} adapter={adapter} readOnly={readOnly} ev={assetEv}
               onSaveLook={async v => { const e = look.entities.get(sel.id)!; await send([{ op: 'entity.update', id: e.id, patch: { person: { ...(e.person ?? {}), look: v || null } } }]); }}
-              onSaveStyle={v => send([{ op: 'world.set', patch: { artStyle: v || null } }])} /> : null} works={works} onOpenWork={ref => { setNovelTarget(ref); setFace('novel'); }} sel={sel} look={look} legs={legs} edits={snap.edits} modes={snap.modes} conflicts={conflicts} onPick={pick} onEdit={readOnly ? () => {} : editSel} onRemove={readOnly ? () => {} : removeSel} onDraw={drawRoute} onRedraw={id => redraw(id)} />}
+              onSaveStyle={v => send([{ op: 'world.set', patch: { artStyle: v || null } }])} /> : null} works={works} onOpenWork={ref => toNovel(ref)} sel={sel} look={look} legs={legs} edits={snap.edits} modes={snap.modes} conflicts={conflicts} onPick={pick} onEdit={readOnly ? () => {} : editSel} onRemove={readOnly ? () => {} : removeSel} onDraw={drawRoute} onRedraw={id => redraw(id)} />}
 </>
             : <p className="cw-muted cw-pane">在地图、时间轴或左栏里点一个东西看详情。</p>}
         </div>
         {selConf && tab !== 'check' && <button className="cw-confbar" data-sev={selConf.severity} onClick={() => setTab('check')}>{selConf.severity === 'hard' ? '确定冲突' : '疑似'} · {KIND_ZH[selConf.kind] ?? ''} · 回到检查</button>}
       </aside>
-    </div>
+    </div>;
+  if (embedded) return body;
+  return <BenchFrame code="CRTV" section="004" file={file} reduced={reduced} chrome={chrome} face="world" onFace={f => { if (f === 'novel' || f === 'video' || f === 'vault') setFace(f); }}
+    faces={[{ id: 'world', label: '世界观', en: 'WORLD', badge: hard }, { id: 'novel', label: '小说', en: 'NOVEL', locked: !snap }, { id: 'video', label: '视频', en: 'VIDEO', locked: !snap }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' }]}
+    strip={<>《{title}》 <i>·</i> 人物 {persons.length} <i>·</i> 事件 {snap?.events.length ?? 0} <i>·</i> 红 {hard} · 黄 {sus}</>}
+    shutterLines={f => [`> open world · ${title}`, `> face · ${f.en.toLowerCase()}`, '> ready']}
+    status={<><span><i className="en-sq" />《{title}》</span><span>修订 {snap?.world.revision ?? '—'} · v{snap?.world.version.latest ?? 0}{snap?.world.version.draftChanges ? ` ＋${snap.world.version.draftChanges} 处未成版` : ''}</span>
+      <span data-alert={hard > 0 || undefined}>确定冲突 {hard}</span><span>疑似 {sus}</span><span>待确认 {pending}</span>
+      <span>花费 {cost ? (cost.known && cost.value != null ? `¥${cost.value.toFixed(2)}` : '未知') : '—'}</span><span>真实数据</span></>}>
+    {body}
   </BenchFrame>;
 }
 

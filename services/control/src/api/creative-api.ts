@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import type { JsonValue, CreativeOp, WorkOp } from '@reinlab/contracts';
+import type { JsonValue, CreativeOp, WorkOp, CreativeRole } from '@reinlab/contracts';
 import { ApiFailure } from './errors';
 import { mutate, type ApiEnv } from './context';
 import type { Database } from '../db/database';
@@ -48,6 +48,8 @@ import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
 import { generateJobOf, readGenerateJob, runGenerate, startGenerate, stopGenerate } from '../creative/writer';
 import { advise } from '../creative/advisor';
+import { canvasPatchOf, ensureAssistantRun, type CanvasContextInput } from '../creative/assistant-run';
+import { runTurn } from '../creative/assistant-session';
 import { importJobOf, previewImport, readImportJob, runImport, setImportState, startImport } from '../creative/import-job';
 import {
   applyWorkBatch,
@@ -102,6 +104,10 @@ export type CreativeApiOptions = {
   routeInference?: RouteInferenceDeps;
   /** Overpass 取数通道（测试注入）。 */
   overpass?: OverpassTransport;
+  /** 48：解语花的控制面会话模型通道（没有内核时用）。 */
+  assistant?: import('../creative/assistant-session').ChatDeps;
+  /** 48：生产默认走 DSH 内核；有它时 assistant/turns 交给内核续跑。 */
+  kernel?: import('../kernel/service').KernelService;
 };
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
@@ -178,20 +184,97 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     return response;
   });
 
-  /** 46：一键撤销顾问最近一次 save_world 批次。 */
-  const UndoBody = z.object({
-    undoToken: z.string().min(1),
-    baseRevision: z.number().int().nonnegative().optional(),
-  });
+  /** 46/48：一键撤销顾问的 save_world 批次，或解语花按 opIds 回滚整轮落盘。 */
+  const UndoBody = z
+    .object({
+      undoToken: z.string().min(1).optional(),
+      opIds: z.array(z.string().min(1).max(80)).min(1).max(200).optional(),
+      baseRevision: z.number().int().nonnegative().optional(),
+    })
+    .strict()
+    .refine((value) => Boolean(value.undoToken) || Boolean(value.opIds?.length), '要给 undoToken 或 opIds。');
   app.post('/v1/creative/worlds/:dossierId/undo', (c) =>
     mutate(c, database, UndoBody, async (client, input) => {
       const result = await undoWorld(client, c.get('accountId'), c.req.param('dossierId'), {
-        undoToken: input.undoToken,
+        ...(input.undoToken ? { undoToken: input.undoToken } : {}),
+        ...(input.opIds?.length ? { opIds: input.opIds } : {}),
         ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
       });
       return { status: 200, body: result as unknown as JsonValue };
     }),
   );
+
+  /** 48：解语花的启动 / 续聊。一个档案复用同一条 companion 会话，每条消息同步左画布上下文。 */
+  const CanvasBody = z
+    .object({
+      face: z.enum(['world', 'novel', 'video', 'vault']).optional(),
+      workId: z.string().min(1).max(80).nullable().optional(),
+      sceneId: z.string().min(1).max(80).nullable().optional(),
+      placeId: z.string().min(1).max(80).nullable().optional(),
+      shotId: z.string().min(1).max(80).nullable().optional(),
+      entityId: z.string().min(1).max(80).nullable().optional(),
+      assetId: z.string().min(1).max(80).nullable().optional(),
+      autonomyMode: z.enum(['ask', 'auto']).optional(),
+    })
+    .strict();
+  const AssistantTurnBody = z
+    .object({
+      query: z.string().min(1).max(4000),
+      role: z.enum(['advisor', 'writer', 'director', 'companion']).optional(),
+      canvas: CanvasBody.optional(),
+      workId: z.string().min(1).max(80).optional(),
+      sceneId: z.string().min(1).max(80).optional(),
+      placeId: z.string().min(1).max(80).optional(),
+      newSession: z.boolean().optional(),
+    })
+    .strict();
+  app.post('/v1/creative/worlds/:dossierId/assistant/turns', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const useKernel = Boolean(options.kernel) && process.env.REINLAB_CREATIVE_RUNTIME !== 'legacy';
+    if (!useKernel && !options.assistant)
+      throw new ApiFailure('ASSISTANT_UNAVAILABLE', 503, '本机没配置助手模型通道，解语花开不了。');
+    let runId: string | null = null;
+    let role: CreativeRole = 'companion';
+    let query = '';
+    const response = await mutate(c, database, AssistantTurnBody, async (client, input) => {
+      role = (input.role ?? 'companion') as CreativeRole;
+      query = input.query;
+      const canvas = (input.canvas ?? null) as CanvasContextInput | null;
+      const patch = canvasPatchOf(canvas);
+      const result = await ensureAssistantRun(client, account, {
+        dossierId: dossier,
+        role,
+        query,
+        ...(canvas ? { canvas } : {}),
+        ...(input.workId ? { workId: input.workId } : patch.workId ? { workId: String(patch.workId) } : {}),
+        ...(input.sceneId ? { sceneId: input.sceneId } : patch.sceneId ? { sceneId: String(patch.sceneId) } : {}),
+        ...(input.placeId ? { placeId: input.placeId } : patch.placeId ? { placeId: String(patch.placeId) } : {}),
+        ...(input.newSession ? { newSession: true } : {}),
+      });
+      runId = result.runId;
+      return { status: 202 as const, body: { id: result.runId, role, reused: result.reused } as unknown as JsonValue };
+    });
+    if (runId) {
+      const id = runId;
+      if (useKernel) {
+        void options
+          .kernel!.submit(account, id, { mode: 'creative', prompt: query })
+          .catch((error) => {
+            console.error(
+              JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
+            );
+          });
+      } else {
+        void runTurn({ db: database, chat: options.assistant! }, account, id, query).catch((error) => {
+          console.error(
+            JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
+          );
+        });
+      }
+    }
+    return response;
+  });
 
   /** 轨迹：时间轴范围变化就取；改动以后由事件提示重取。 */
   app.get('/v1/creative/worlds/:dossierId/tracks', (c) => {

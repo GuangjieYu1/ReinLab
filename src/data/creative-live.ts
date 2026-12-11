@@ -1,7 +1,7 @@
 // 创作台 live 适配器：控制面 /v1/creative/worlds/*（design/prd/20-creative-contract.md §2）。
 import type { CreativeOp, CreativeViewing, TakeRefs, UndoWorldResult } from '../../packages/contracts/src/creative';
 import type { Catalog, Cost, KimodoStatus, SearchResult, VaultAsset, VaultSource, VaultSummary } from '../../packages/contracts/src/vault';
-import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
+import { CreativeError, type CreativeAdapter, type CreativeStreamEvent, type UndoRequest, type VaultAdapter } from '../components/workbenches/creative/live/adapter';
 import { readEventStream, request } from './research-live';
 
 const enc = encodeURIComponent;
@@ -119,6 +119,14 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
       localStorage.setItem(`creative-assistant:${dossierId}:${mode}`, run.id);
       return run;
     },
+    // 48：解语花。记下 runId，刷新后 runs() 按 creative_companion 恢复同一条会话。
+    companionTurn: async (body, idemKey) => {
+      const req = { ...body, role: 'companion' as const };
+      const run = idemKey ? await call<{ id: string; role: 'companion'; reused: boolean }>('POST', `${base}/assistant/turns`, req, idemKey)
+        : await write<{ id: string; role: 'companion'; reused: boolean }>('POST', `${base}/assistant/turns`, req);
+      localStorage.setItem(`creative-assistant:${dossierId}:creative_companion`, run.id);
+      return run;
+    },
     sayAssistant: (id, query, about, viewing, attach, idemKey) => withViewing(viewing, v => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}), ...(attach?.length ? { attach } : {}), ...v }, idemKey)),
     preview: (pid, workId) => call('GET', `${base}/proposals/${enc(pid)}/preview${workId ? `?workId=${enc(workId)}` : ''}`),
     whitebox: (pid, version) => call('GET', `${base}/places/${enc(pid)}/whitebox${version ? `?version=${version}` : ''}`),
@@ -148,7 +156,7 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     runs: async () => {
       const page = await call<{ runs: { id: string; mode?: string; state: string }[] }>('GET', `/v1/kernel/dossiers/${enc(dossierId)}/runs`);
       // 内核列表的 mode 是 creative；本机记录启动时选择的具体角色，用于断线恢复。
-      for (const mode of ['creative_advisor', 'creative_writer', 'creative_director']) {
+      for (const mode of ['creative_advisor', 'creative_writer', 'creative_director', 'creative_companion']) {
         const id = localStorage.getItem(`creative-assistant:${dossierId}:${mode}`);
         const row = page.runs.find(r => r.id === id);
         if (row) row.mode = mode;
@@ -160,8 +168,11 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     runState: id => call('GET', `/v1/kernel/runs/${enc(id)}`),
     load: version => call('GET', base + (version ? `?version=${version}` : '')),
     ops: (baseRevision: number, ops: CreativeOp[]) => call('POST', `${base}/ops`, { baseRevision, ops }),
-    undoWorld: (undoToken: string, baseRevision?: number) =>
-      call<UndoWorldResult>('POST', `${base}/undo`, { undoToken, ...(baseRevision !== undefined ? { baseRevision } : {}) }),
+    undoWorld: (req: string | UndoRequest, baseRevision?: number) => {
+      const r: UndoRequest = typeof req === 'string' ? { undoToken: req } : req;
+      const rev = r.baseRevision ?? baseRevision;
+      return call<UndoWorldResult>('POST', `${base}/undo`, { ...(r.undoToken ? { undoToken: r.undoToken } : {}), ...(r.opIds?.length ? { opIds: r.opIds } : {}), ...(rev !== undefined ? { baseRevision: rev } : {}) });
+    },
     tracks: (from, to, ids) => call('GET', `${base}/tracks?from=${Math.floor(from)}&to=${Math.ceil(to)}${ids?.length ? `&entityIds=${ids.map(enc).join(',')}` : ''}`),
     networkGeo: bbox => call('GET', `${base}/network/geojson${bbox ? `?bbox=${bbox.join(',')}` : ''}`),
     editsAt: t => call('GET', `${base}/edits/geojson?t=${Math.round(t)}`),

@@ -640,6 +640,14 @@ export type * from './dossier';
 export type * from './explore';
 export type * from './swarm';
 export type * from './creative';
+// 48：解语花外壳的角色 / 画布类型显式导出（Star export 也带，但调用方按名字导入更清楚）。
+export type {
+  CreativeRole,
+  CreativeFace,
+  CanvasFocus,
+  CompanionAutonomyMode,
+  CreativeCanvasEvent,
+} from './creative';
 // 42：Track / Pose 与创作台路线、探索台姿态同名；保留既有名字，公共库用 VaultTrack / VaultPose。
 export type {
   VaultType,

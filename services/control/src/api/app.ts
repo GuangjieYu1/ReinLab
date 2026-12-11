@@ -271,6 +271,8 @@ export async function createApp(options: {
     ...(options.video ? { video: options.video } : {}),
     ...(options.browser ? { browser: options.browser } : {}),
     ...(options.creativeOverpass ? { overpass: options.creativeOverpass } : {}),
+    ...(options.creativeAssistant ? { assistant: options.creativeAssistant } : {}),
+    ...(options.kernel ? { kernel: options.kernel } : {}),
   });
   app.post("/v1/approvals/:id/decide", async (c) => {
     // 群研的四张卡由群研服务自己处理：它要改运行状态，并在事务外把负责人续起来。

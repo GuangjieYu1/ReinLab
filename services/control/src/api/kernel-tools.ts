@@ -335,7 +335,9 @@ export function registerKernelTools(
 
   app.get("/kernel/creative/tools", (c) => {
     const claims = authenticate(c.req.raw);
-    const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
+    const wantedRole = c.req.query("role");
+    const role =
+      wantedRole === "companion" ? "companion" : wantedRole === "writer" ? "writer" : wantedRole === "director" ? "director" : "advisor";
     return c.json({ role, tools: creativeToolManifest(role) });
   });
 
@@ -356,7 +358,14 @@ export function registerKernelTools(
       const roleRow = await dependencies.db.withAccount(claims.account, async (client) =>
         (await client.query<{ role: string }>("select input->>'role' role from run where account_id=$1 and id=$2", [claims.account, claims.run])).rows[0],
       );
-      const role = roleRow?.role === "writer" ? "writer" : roleRow?.role === "director" ? "director" : "advisor";
+      const role =
+        roleRow?.role === "companion"
+          ? "companion"
+          : roleRow?.role === "writer"
+            ? "writer"
+            : roleRow?.role === "director"
+              ? "director"
+              : "advisor";
       const allowed = new Set(creativeToolManifest(role).map((tool) => tool.name));
       if (!allowed.has(body.tool)) throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在这个角色的范围。");
       const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};

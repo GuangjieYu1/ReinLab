@@ -8,6 +8,31 @@ import type { V3 } from './vault';
 export type { GeoJSON, LngLat, V3 };
 
 export type CreativeIso = string;
+
+/** 48：创作台统一的助手角色。旧三个助手保留兼容，`companion` 是常驻的「解语花」。 */
+export type CreativeRole = 'advisor' | 'writer' | 'director' | 'companion';
+
+/** 48：左侧画布有哪几面（世界 / 正文 / 分镜 / 素材）。 */
+export type CreativeFace = 'world' | 'novel' | 'video' | 'vault';
+
+/** 48：`focus_canvas` 的目标；世界流事件 `creative.canvas` 的载荷就是它（外加 runId）。 */
+export type CanvasFocus = {
+  face: CreativeFace;
+  entityId?: string | null;
+  workId?: string | null;
+  sceneId?: string | null;
+  placeId?: string | null;
+  shotId?: string | null;
+  assetId?: string | null;
+  reason?: string | null;
+};
+
+/** 48：解语花的自主动作档；本期只透传，默认 `ask`（49 号接花钱闸门）。 */
+export type CompanionAutonomyMode = 'ask' | 'auto';
+
+/** 48：世界流事件 `creative.canvas`：把左侧画布切到某一面并聚焦到目标对象。 */
+export type CreativeCanvasEvent = CanvasFocus & { runId: string };
+
 /** 金额：用量未知 → { value:null, known:false }，不记 0。 */
 export type CreativeCny = { value: number | null; known: boolean };
 /** 处理状态。出处性质和它分开：basis 说依据，status 说作者是否确认。 */
@@ -357,6 +382,10 @@ export type WorldSaveReceipt = {
   summary: string;
   revision: number;
   undoToken: string;
+  /** 48：本轮落盘对应的 creative_op 记录，统一 undo 按它逆序回滚（世界/小说/白模/镜头）。 */
+  opIds?: string[];
+  /** 48：撤销成功后置 true（回放在同一轮时用）。 */
+  undone?: boolean;
 };
 
 /** 46：顾问给出的下一步动作；不直接启动目标面，点击后才带计划过去。 */
@@ -554,6 +583,8 @@ export type Scene = {
   id: string;
   title: string;
   goal: string;
+  /** 48：这一场绑定的地点（save_novel 的 placeName 落在这里）；旧数据没有这个键。 */
+  placeId?: string | null;
   /** 本场引用的事件（双向：事件的 workRefs 也会带上它）。 */
   eventIds: string[];
   /** 正文，段落用空行分隔。 */
@@ -741,7 +772,7 @@ export type BoardRef =
 /** AI 正在看 / 正在做什么（事件流 creative.focus）。 */
 export type BoardFocus = {
   runId: string;
-  mode: 'creative_advisor' | 'creative_writer' | 'creative_director';
+  mode: 'creative_advisor' | 'creative_writer' | 'creative_director' | 'creative_companion';
   /** 人话，20 字以内。 */
   step: string;
   refs: BoardRef[];
