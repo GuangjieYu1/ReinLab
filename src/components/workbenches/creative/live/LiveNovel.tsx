@@ -45,18 +45,38 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
   }, [adapter, filters]);
   const loadWork = useCallback(async (id = idRef.current) => {
     if (!id) return;
-    const token = ++detailToken.current, w = await adapter.work(id);
-    if (id !== idRef.current || token !== detailToken.current) return;
-    if (workRef.current?.id === w.id && workRef.current.revision > w.revision) return;
-    setWork(w); workRef.current = w;
-    setSceneId(old => w.chapters.some(c => c.scenes.some(s => s.id === old)) ? old : w.chapters.find(c => c.id === targetRef.current?.chapterId)?.scenes[0]?.id ?? w.chapters[0]?.scenes[0]?.id ?? '');
-  }, [adapter]);
+    const token = ++detailToken.current;
+    try {
+      const w = await adapter.work(id);
+      if (id !== idRef.current || token !== detailToken.current) return;
+      if (workRef.current?.id === w.id && workRef.current.revision > w.revision) return;
+      setWork(w); workRef.current = w; setError('');
+      setSceneId(old => w.chapters.some(c => c.scenes.some(s => s.id === old)) ? old : w.chapters.find(c => c.id === targetRef.current?.chapterId)?.scenes[0]?.id ?? w.chapters[0]?.scenes[0]?.id ?? '');
+    } catch (e) {
+      if (id !== idRef.current || token !== detailToken.current) return;
+      const code = (e as CreativeError).code;
+      if (code === 'HTTP_404' || code === 'WORK_NOT_FOUND' || code === 'NOT_FOUND') {
+        try { localStorage.removeItem(`creative-selection:${snapshot.world.id}`); } catch { /* ignore */ }
+        idRef.current = ''; setWorkId(''); setWork(null); workRef.current = null; setSceneId(''); setError('');
+        return;
+      }
+      throw e;
+    }
+  }, [adapter, snapshot.world.id]);
   const refresh = useCallback(async () => {
     const [ws, ss] = await Promise.all([adapter.works(), adapter.load()]);
     setWorks(ws); setSnap(ss); snapRef.current = ss;
-    if (!idRef.current && ws.length) setWorkId(ws[0].id);
-    await Promise.all([loadWork(), loadProposals()]);
-  }, [adapter, loadWork, loadProposals]);
+    const cur = idRef.current;
+    if (cur && !ws.some(w => w.id === cur)) {
+      const fallback = ws[0]?.id ?? '';
+      try { if (fallback) localStorage.setItem(`creative-selection:${snapshot.world.id}`, JSON.stringify({ workId: fallback })); else localStorage.removeItem(`creative-selection:${snapshot.world.id}`); } catch { /* ignore */ }
+      idRef.current = fallback; setWorkId(fallback); setWork(null); workRef.current = null; setSceneId(''); setError('');
+      await Promise.all([fallback ? loadWork(fallback) : Promise.resolve(), loadProposals()]);
+      return;
+    }
+    if (!cur && ws.length) { idRef.current = ws[0].id; setWorkId(ws[0].id); }
+    await Promise.all([loadWork(idRef.current), loadProposals()]);
+  }, [adapter, loadWork, loadProposals, snapshot.world.id]);
   useEffect(() => { void refresh().catch(e => setError(e.message)); }, [refresh]);
   useEffect(() => { setWork(null); setSelected([]); setRange(null); void loadWork(workId).catch(e => setError(e.message)); }, [workId, loadWork]);
   useEffect(() => {

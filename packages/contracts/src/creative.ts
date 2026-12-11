@@ -27,8 +27,51 @@ export type CanvasFocus = {
   reason?: string | null;
 };
 
-/** 48：解语花的自主动作档；本期只透传，默认 `ask`（49 号接花钱闸门）。 */
+/** 48：解语花的自主动作档；默认 `ask`（模式 B），`auto` 是 49 号的托管模式（模式 A）。 */
 export type CompanionAutonomyMode = 'ask' | 'auto';
+
+/**
+ * 49：解语花的托管额度（存在 run.input.autonomy，零 DB 迁移）。
+ * `spentCny` 含未知用量的峰值保守预留；`remainingCny = max(0, budgetCny - spentCny)`。
+ */
+export type AutonomyState = {
+  mode: CompanionAutonomyMode;
+  /** 托管单次额度上限，默认 5.0；接口上限 50。 */
+  budgetCny: number;
+  /** 本轮托管已消耗（未知用量按峰值预留，绝不记 0）。 */
+  spentCny: number;
+  remainingCny: number;
+  /** 最近一次切入 auto 的时间戳。 */
+  enabledAt: string | null;
+};
+
+/** 49：花钱确认卡（存在 run.input.paidApprovals）。 */
+export type PaidApproval = {
+  id: string;
+  runId: string;
+  /** 'vault_decompose_video' | 'generate_portrait' | 'vault_turnaround' | 'generate_take'。 */
+  tool: string;
+  /** 简短人话，如「拆解视频《初见》的骨骼动作与场景」。 */
+  title: string;
+  /** 关键参数摘要。 */
+  detail: string;
+  /** 保守峰值估算上限（元）。 */
+  estimatedMaxCny: number;
+  args: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'failed';
+  cost?: CreativeCny | null;
+  resultSummary?: string | null;
+  error?: string | null;
+  createdAt: string;
+};
+
+/** 49：世界流事件 `creative.approval`：新的或状态更新的花钱确认卡 + 最新托管余额。 */
+export type CreativeApprovalEvent = {
+  runId: string;
+  autonomy: AutonomyState;
+  /** 切换模式时没有具体确认卡，为 null。 */
+  approval: PaidApproval | null;
+};
 
 /** 48：世界流事件 `creative.canvas`：把左侧画布切到某一面并聚焦到目标对象。 */
 export type CreativeCanvasEvent = CanvasFocus & { runId: string };

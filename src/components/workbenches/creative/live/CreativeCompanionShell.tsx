@@ -1,7 +1,7 @@
 // 48 · 创作台统一外壳：左活画布（世界 / 正文 / 分镜 / 素材）+ 右常驻解语花（design/prd/48-creative-companion-shell.md §4）。
 // 一个 BenchFrame；去过的面保活（切面不丢正文、不断舞台），右栏对话始终是同一个组件实例。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CanvasFocus, CreativeFace, Entity, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
+import type { CanvasFocus, CreativeFace, Entity, WorldSnapshot, AutonomyState, PaidApproval } from '../../../../../packages/contracts/src/creative';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { VaultSummary } from '../../../../../packages/contracts/src/vault';
 import BenchFrame from '../../BenchFrame';
@@ -93,11 +93,61 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
     return (Object.keys(next) as (keyof FocusPatch)[]).every(k => cur[k] === next[k]) ? m : { ...m, [id]: next };
   })])) as Record<CreativeFace, (p: FocusPatch) => void>, []);
   const here = focus[face] ?? {};
+  // ── 49：托管额度与花钱确认卡 ──
+  const [autonomy, setAutonomy] = useState<AutonomyState | null>(null);
+  const [approvals, setApprovals] = useState<PaidApproval[]>([]);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoErr, setAutoErr] = useState('');
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
+  const [approvalErr, setApprovalErr] = useState('');
+  const autoRunId = useRef<string | null>(null);
+  const refreshAutonomy = useCallback((runId?: string | null) => adapter.assistantAutonomy(runId ?? undefined).then(r => {
+    autoRunId.current = r.runId; setAutonomy(r.autonomy); setApprovals(r.approvals);
+  }, () => { /* 读不到就保持默认「花钱先问」，不打断对话 */ }), [adapter]);
+  useEffect(() => { void refreshAutonomy(); }, [refreshAutonomy]);
+  // 世界流：新的 / 状态更新的确认卡 + 最新余额。已执行的顺手刷新左画布与素材候选。
+  // 从快照游标起订（不要 0：那会让服务端把整条事件日志重放一遍）；历史卡由上面的 GET 补齐。
+  // 不按首次见到的 runId 过滤：「新会话」会另开一条 run，过滤了就把新会话的卡全丢了。
+  useEffect(() => {
+    if (cursor == null) return;
+    return adapter.subscribe(cursor, ev => {
+      if (ev.type !== 'creative.approval') return;
+      const d = ev.data;
+      autoRunId.current = d.runId;
+      setAutonomy(d.autonomy);
+      if (!d.approval) return;
+      const a = d.approval;
+      setApprovals(xs => xs.some(x => x.id === a.id) ? xs.map(x => x.id === a.id ? a : x) : [...xs, a]);
+      if (a.status === 'executed') bump();
+    }, () => void refreshAutonomy());
+  }, [adapter, cursor != null, bump, refreshAutonomy]); // eslint-disable-line react-hooks/exhaustive-deps
+  const setMode = useCallback(async (mode: 'ask' | 'auto') => {
+    if (autoBusy || autonomy?.mode === mode) return;
+    setAutoBusy(true); setAutoErr('');
+    try {
+      const r = await adapter.setAssistantAutonomy({ runId: autoRunId.current ?? undefined, mode });
+      autoRunId.current = r.runId; setAutonomy(r.autonomy); setApprovals(r.approvals);
+    } catch (e) { setAutoErr(`权限没切过来：${(e as Error).message}`); }
+    finally { setAutoBusy(false); }
+  }, [adapter, autoBusy, autonomy?.mode]);
+  const decide = useCallback(async (a: PaidApproval, decision: 'approve' | 'reject') => {
+    const runId = a.runId || autoRunId.current;
+    if (!runId || approvalBusyId) return;
+    setApprovalBusyId(a.id); setApprovalErr('');
+    try {
+      const r = await adapter.decidePaidApproval(a.id, { runId, decision });
+      setAutonomy(r.autonomy);
+      setApprovals(xs => xs.some(x => x.id === r.approval.id) ? xs.map(x => x.id === r.approval.id ? r.approval : x) : [...xs, r.approval]);
+      if (r.approval.status === 'executed') bump();
+      if (r.approval.status === 'failed') setApprovalErr(r.approval.error || '这次没做成。');
+    } catch (e) { setApprovalErr(`没点成：${(e as Error).message}`); }
+    finally { setApprovalBusyId(null); }
+  }, [adapter, approvalBusyId, bump]);
   const canvas = useMemo<CompanionCanvas>(() => {
-    const c: CompanionCanvas = { face, autonomyMode: 'ask' };
+    const c: CompanionCanvas = { face, autonomyMode: autonomy?.mode ?? 'ask' };
     for (const k of ['entityId', 'workId', 'sceneId', 'placeId', 'shotId', 'assetId'] as const) if (here[k]) c[k] = here[k];
     return c;
-  }, [face, here]);
+  }, [face, here, autonomy?.mode]);
   const ctxLabel = here.label ? { kind: FACE_ZH[face], label: here.label } : here.assetId ? { kind: FACE_ZH[face], label: '选中的资产' } : null;
 
   // ── 右栏：@ 候选（档案素材 + 公共库）与「带去使用」交接 ──
@@ -148,8 +198,11 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
         {toast && <button type="button" className="cr-shell-toast" role="status" onClick={() => setToast(null)} title="点一下关掉">{toast.text}</button>}
       </div>
       <aside className="cr-shell-dock" aria-label="解语花">
+        {autoErr && <p className="cw-ad-err" role="alert">{autoErr}</p>}
         <CreativeAssistant adapter={adapter} modes={['creative_companion']} initialMode="creative_companion" onUpdate={bump}
-          companion={{ canvas, label: ctxLabel, slot: <span className="cr-shell-mode" title="花钱的动作（出图、出片、视频拆解）先问你；PRD 49 接上托管开关">花钱先问</span> }}
+          companion={{ canvas, label: ctxLabel,
+            autonomy, autonomyBusy: autoBusy, onAutonomyMode: m => void setMode(m),
+            approvals, approvalError: approvalErr, approvalBusyId, onDecide: (a, d) => void decide(a, d) }}
           assetAt={assetAt} handoff={handoff} onHandoffConsumed={consume} commandOptions={commands} />
       </aside>
     </div>

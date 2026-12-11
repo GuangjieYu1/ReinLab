@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeRole } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { Catalog, Compile, Cost,Decompose, Job, KimodoStatus, Search, SearchResult, Segment, Skeleton, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
@@ -32,7 +32,9 @@ export type CreativeStreamEvent =
   | { seq: number; type: 'creative.asset'; data: { entityId: string; assetId: string; version: PersonAssetVersion } }
   | { seq: number; type: 'creative.usage'; data: { cost: { value: number | null; known: boolean } } }
   /** 48：解语花 focus_canvas：把左侧画布切到某一面并聚焦。 */
-  | { seq: number; type: 'creative.canvas'; data: CreativeCanvasEvent };
+  | { seq: number; type: 'creative.canvas'; data: CreativeCanvasEvent }
+  /** 49：花钱确认卡新增 / 状态更新 + 最新托管余额（切档时 approval 为 null）。 */
+  | { seq: number; type: 'creative.approval'; data: CreativeApprovalEvent };
 
 /** 48：解语花每句随附的左画布上下文（服务端严格校验，不收 reason）。 */
 export type CompanionCanvas = Omit<CanvasFocus, 'reason' | 'face'> & { face?: CanvasFocus['face']; autonomyMode?: CompanionAutonomyMode };
@@ -64,6 +66,12 @@ export interface CreativeAdapter {
   setModelPref?(role: CreativeRole, model: string): Promise<unknown>;
   /** 48：解语花启动 / 续聊（202）。一个档案复用同一条 companion 会话；idemKey 透传，重试复用同一键。 */
   companionTurn(body: CompanionTurn, idemKey?: string): Promise<{ id: string; role: CreativeRole; reused: boolean }>;
+  /** 49：托管额度 + 花钱确认卡历史；不传 runId 取该档案最近一条 companion 会话（还没聊过 → runId null）。 */
+  assistantAutonomy(runId?: string): Promise<{ runId: string | null; autonomy: AutonomyState; approvals: PaidApproval[] }>;
+  /** 49：切「花钱先问 / 托管 · ¥5」。切到 auto 时服务端重置本轮已花额度。 */
+  setAssistantAutonomy(body: { runId?: string; mode: CompanionAutonomyMode; budgetCny?: number }): Promise<{ runId: string; autonomy: AutonomyState; approvals: PaidApproval[] }>;
+  /** 49：确认卡上点「允许执行 / 跳过」。approve 会真实执行并结算。 */
+  decidePaidApproval(approvalId: string, body: { runId: string; decision: 'approve' | 'reject' }): Promise<{ runId: string; autonomy: AutonomyState; approval: PaidApproval }>;
   /** 29：在已有会话里续一句（202）。 */
   sayAssistant(runId: string, query: string, about?: { proposalId: string }, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[], idemKey?: string): Promise<{ id: string; state: string }>;
   /** 1D：提议采纳后看板的样子（只算不落库）。 */

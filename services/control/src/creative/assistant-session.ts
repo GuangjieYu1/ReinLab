@@ -61,6 +61,7 @@ import { clip } from './text';
 import { paragraphsOf, sceneOf, wordsOf, type WorkDocument } from './work';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { runCompanionVaultTool, type CompanionVaultDeps } from './companion-vault-tools';
 
 export type ChatDeps = {
   baseUrl: string;
@@ -151,6 +152,7 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 落盘后立刻用 focus_canvas 把左侧画布切到刚成型的成果（世界 / 正文 / 分镜 / 素材）并聚焦到对象；一次说清「已经把什么放到了左边」，不报工具名。
 - 还没定、只是猜的，留在对话里问一句；不要为了凑动作编设定、编日子。
 - 一轮里可以连续落盘几次；回复自然、简短，像并肩坐着的人，不要把保存明细和修订号念给作者听。
+- 全程只用自然中文回复，不要夹杂英文开场白（不要说 "Sure"、"Here you go" 之类）。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
 };
 
@@ -290,6 +292,9 @@ const TOOL_LABEL: Record<string, string> = {
   load_basemap_preset: '载入底图预设', fetch_map_source: '下载地图源',
   propose_text_edit: '交改稿', propose_whitebox: '交白模', propose_shots: '交镜头表', download_video: '下载视频', read_reference: '读拆解表',
   list_assets: '列素材', delete_asset: '删素材',
+  vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
+  vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
+  vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
 
 const TOOL_SUGGEST_NEXT_STEP: ToolDef = {
@@ -913,6 +918,163 @@ const TOOL_FOCUS_CANVAS: ToolDef = {
   },
 };
 
+const TOOLS_COMPANION_VAULT: ToolDef[] = [
+  {
+    name: 'vault_browse',
+    description:
+      '查 04 公共素材库：本地公共库（模型/动作/人物/场景/运镜/表演）、~/ReinLab素材/ 里已拉取的参考视频，可选搜 Poly Haven 的 CC0 3D 模型。零费，直接用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '中文或英文关键词（如「木桶」「灯笼」「crate」）' },
+        type: { type: 'string', enum: ['model3d', 'motion', 'performance', 'camera', 'character', 'scene'] },
+        source: { type: 'string', enum: ['local', 'web', 'all'], description: '默认 all；只查本地或只查 Poly Haven' },
+        includeWeb: { type: 'boolean', description: '同时搜 Poly Haven CC0 模型' },
+        includeVideos: { type: 'boolean', description: '列出 ~/ReinLab素材/ 已拉取的视频，默认 true' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_import_model',
+    description: '从 Poly Haven 导入一个 CC0 3D 模型进公共库（会下载 1k glTF 包，零 API 费）。slug 从 vault_browse 的网页候选里拿。',
+    input_schema: {
+      type: 'object',
+      properties: { slug: { type: 'string', description: 'Poly Haven 的 slug，如 barrel_01' } },
+      required: ['slug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_pull_video',
+    description: '把参考视频片段拉到 ~/ReinLab素材/（yt-dlp，零 API 费）。拉完可用 vault_decompose_video 拆解。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '视频链接（B 站、YouTube 等）' },
+        startSec: { type: 'number', description: '从第几秒开始' },
+        endSec: { type: 'number', description: '到第几秒结束' },
+        title: { type: 'string', description: '一句话说明这段是什么（文件名用）' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_quote_and_bind',
+    description:
+      '一键把公共库资产引用到当前档案，并绑到 03 的角色动作 / 镜头运镜 / 白模家具 / 镜头参考图。零费，直接用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        vaultAssetId: { type: 'string', description: '公共库资产 vaultId（UUID）' },
+        target: { type: 'string', enum: ['dossier', 'shot_cast_motion', 'shot_camera', 'whitebox_prim', 'shot_ref'] },
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotId: { type: 'string' },
+        entityName: { type: 'string', description: '镜头里有多个演员时指定绑谁' },
+        placeId: { type: 'string', description: '白模部件所在地点' },
+        primId: { type: 'string', description: '白模部件 id' },
+      },
+      required: ['vaultAssetId', 'target'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'kimodo_synthesize',
+    description:
+      '直接调本机 Kimodo 合成或重算 SOMA / Unitree G1 动作 GLB 入库（零 API 费）。拆出来的多段动作可改词、切骨架后重算。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        assetId: { type: 'string', description: '要重算的现有动作 vaultId；新合成不填' },
+        name: { type: 'string', description: '新动作名字；重算不填' },
+        skeleton: { type: 'string', enum: ['soma', 'g1'] },
+        segments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            type: 'object',
+            properties: {
+              labelZh: { type: 'string' },
+              promptEn: { type: 'string' },
+              durationSec: { type: 'number', description: '0.5–6 秒；总长不超过 12 秒' },
+            },
+            required: ['labelZh', 'promptEn', 'durationSec'],
+            additionalProperties: false,
+          },
+        },
+        seed: { type: 'number' },
+        transitionFrames: { type: 'number' },
+      },
+      required: ['segments'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_decompose_video',
+    description:
+      '花钱：按 V2 拆解一段已拉到本机的视频（默认本机 Kimodo 出动作）。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        sourceName: { type: 'string', description: '~/ReinLab素材/ 里的 mp4 文件名' },
+        title: { type: 'string' },
+        tracks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string', enum: ['character', 'scene', 'motion', 'camera', 'performance'] },
+        },
+        motionEngine: { type: 'string', enum: ['kimodo', 'mesh2motion'] },
+      },
+      required: ['sourceName', 'tracks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_portrait',
+    description:
+      '花钱：为世界观人物生成立绘并选用。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        entityName: { type: 'string', description: '世界观人物名字' },
+        styleNote: { type: 'string', description: '这次出图的补充要求' },
+      },
+      required: ['entityName'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_turnaround',
+    description: '花钱：为公共库人物资产生成标准三视图（Seedream）。模式 B 先出确认卡，模式 A 额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: { vaultAssetId: { type: 'string', description: '公共库人物资产 vaultId' } },
+      required: ['vaultAssetId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_take',
+    description:
+      '花钱：为镜头生成一条 Seedance 视频候选。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotId: { type: 'string' },
+        model: { type: 'string', description: '可选的出片模型名' },
+      },
+      required: ['shotId'],
+      additionalProperties: false,
+    },
+  },
+];
+
 const TOOLS_COMPANION_MAP: ToolDef[] = [
   ...TOOLS_BASEMAP.filter((tool) => tool.name === 'generate_map'),
   TOOL_LOAD_BASEMAP_PRESET,
@@ -926,6 +1088,7 @@ const TOOLS_COMPANION: ToolDef[] = [
   ...TOOLS_WEB,
   ...TOOLS_COMPANION_MAP,
   ...TOOLS_LIBRARY.filter((tool) => tool.name !== 'delete_asset'),
+  ...TOOLS_COMPANION_VAULT,
   TOOL_SAVE_WORLD,
   TOOL_SAVE_NOVEL,
   TOOL_SAVE_STAGE,
@@ -992,6 +1155,8 @@ export type SessionRunDeps = {
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（look 截屏读图）。 */
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: CompanionVaultDeps;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -1045,6 +1210,8 @@ export type RunToolContext = {
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（look 截屏读图）。 */
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: CompanionVaultDeps;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -1131,7 +1298,7 @@ export async function runTool(
   worldSave?: WorldSaveReceipt;
   nextStep?: NextStepAction;
 }> {
-  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
+  const { client, account, dossier, context, role, download, web, vision: defsVision, vault } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const draftPlace = (id: unknown) => worldState.document.entities.find((item) => item.kind === 'place' && item.id === id);
   const selectedVersionIds = new Map(
@@ -2132,6 +2299,38 @@ export async function runTool(
         step: `切画布：${faceLabel}`,
       };
     }
+    case 'vault_browse':
+    case 'vault_import_model':
+    case 'vault_pull_video':
+    case 'vault_quote_and_bind':
+    case 'kimodo_synthesize':
+    case 'vault_decompose_video':
+    case 'generate_portrait':
+    case 'vault_turnaround':
+    case 'generate_take': {
+      if (role !== 'companion')
+        return { ok: false, text: '只有解语花能直接操作 04 公共素材与出图/出片。', refs: [], step: '未执行' };
+      if (!vault)
+        return {
+          ok: false,
+          text: '本机的 04 素材 / 出图 / 出片通道没接上，这一步目前做不了；可以照实告诉作者。',
+          refs: [],
+          step: '未接上',
+        };
+      const outcome = await runCompanionVaultTool(
+        {
+          client,
+          ...(defs.db ? { db: defs.db } : {}),
+          account,
+          dossier,
+          runId: defs.runId,
+          context,
+          vault,
+        },
+        call,
+      );
+      return outcome;
+    }
     case 'suggest_next_step': {
       const targetFace = String(call.input.targetFace ?? '').trim();
       const label = clip(String(call.input.label ?? '').trim(), 60);
@@ -2441,7 +2640,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     if (deps.vision && tools.some((tool) => tool.name === 'look') && /看到|看看|看一下|看下|看板|页面|屏幕|截图|这张图|地图|图上|底图/.test(query)) {
       const seen = await deps.db
         .withAccount(account, (client) =>
-          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
+          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, ...(deps.vault ? { vault: deps.vault } : {}), db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
         )
         .catch((error) => ({ text: `截图失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false }));
       const last = messages[messages.length - 1];
@@ -2488,6 +2687,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
                 ...(deps.download ? { download: deps.download } : {}),
                 ...(deps.web ? { web: deps.web } : {}),
                 ...(deps.vision ? { vision: deps.vision } : {}),
+                ...(deps.vault ? { vault: deps.vault } : {}),
                 db: deps.db,
                 proposals,
               },
@@ -2640,6 +2840,15 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   propose_text_edit: 90_000,
   propose_whitebox: 90_000,
   propose_shots: 90_000,
+  vault_browse: 60_000,
+  vault_import_model: 300_000,
+  vault_pull_video: 600_000,
+  vault_quote_and_bind: 90_000,
+  kimodo_synthesize: 600_000,
+  vault_decompose_video: 1_200_000,
+  generate_portrait: 600_000,
+  vault_turnaround: 300_000,
+  generate_take: 1_200_000,
 };
 
 export type CreativeToolManifestEntry = {

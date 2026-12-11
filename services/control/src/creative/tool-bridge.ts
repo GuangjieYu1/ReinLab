@@ -27,6 +27,8 @@ export type CreativeBridgeDeps = {
   download?: import('./download').DownloadDeps;
   web?: { baseUrl: string; apiKey: string } | null;
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: import('./companion-vault-tools').CompanionVaultDeps;
 };
 
 const roleOf = (input: Record<string, unknown>): CreativeRole =>
@@ -84,6 +86,7 @@ export async function runCreativeTool(
         ...(deps.download ? { download: deps.download } : {}),
         ...(deps.web ? { web: deps.web } : {}),
         ...(deps.vision ? { vision: deps.vision } : {}),
+        ...(deps.vault ? { vault: deps.vault } : {}),
         db: deps.db,
         proposals: [],
       },

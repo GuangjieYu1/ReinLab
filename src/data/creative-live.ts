@@ -128,6 +128,10 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
       return run;
     },
     sayAssistant: (id, query, about, viewing, attach, idemKey) => withViewing(viewing, v => call('POST', `/v1/kernel/runs/${enc(id)}/messages`, { query, ...(about ? { about } : {}), ...(attach?.length ? { attach } : {}), ...v }, idemKey)),
+    // 49：托管额度。不带 runId 时服务端按档案找最近一条 companion 会话，切「新会话」后也不会写错 run。
+    assistantAutonomy: runId => call('GET', `${base}/assistant/autonomy${runId ? `?runId=${enc(runId)}` : ''}`),
+    setAssistantAutonomy: body => write('POST', `${base}/assistant/autonomy`, body),
+    decidePaidApproval: (approvalId, body) => write('POST', `${base}/assistant/approvals/${enc(approvalId)}/decide`, body),
     preview: (pid, workId) => call('GET', `${base}/proposals/${enc(pid)}/preview${workId ? `?workId=${enc(workId)}` : ''}`),
     whitebox: (pid, version) => call('GET', `${base}/places/${enc(pid)}/whitebox${version ? `?version=${version}` : ''}`),
     shots: (wid, sid) => call('GET', `${base}/works/${enc(wid)}/scenes/${enc(sid)}/shots`),

@@ -1,0 +1,819 @@
+/**
+ * PRD 49：解语花补齐 04 公共素材与出图/出片全工具。
+ *
+ * 零费 / 本机工具直接执行；花钱工具统一交给 autonomy.paidGate：
+ * 模式 B 出 pending 确认卡，模式 A（¥5 托管）额度内自动执行，
+ * 确认卡的 approve 与模式 A 自动放行走同一套 executePaidTool。
+ */
+
+import { randomUUID } from 'node:crypto';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, rename as renameFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type pg from 'pg';
+import sharp from 'sharp';
+import type { BoardRef, CreativeCny, NextStepAction, VaultAsset, VaultType, WorldSaveReceipt } from '@reinlab/contracts';
+import { ApiFailure } from '../api/errors';
+import type { Database } from '../db/database';
+import { paidGate, type PaidGateSpec } from './autonomy';
+import type { ImageProvider } from './image/provider';
+import { imagePriceOf } from './image/ark';
+import { downloadVideo, folderOf, LoginRequiredError, type DownloadDeps, type DownloadResult } from './download';
+import { createVaultRef, getVaultAsset, lockVaultRow, vaultRowsForMirror, type VaultRow } from './vault/assets';
+import { assertKimodoContent, createVaultAsset } from './vault/assets';
+import { assetDirOf, mirrorAsset, vaultFileUrl, writeAssetFiles, writeVersionedAssetFiles } from './vault/files';
+import { importPolyHaven, searchLocal, searchWeb, type PolyHavenDeps } from './vault/search';
+import { createDecomposition, estimateDecompositionV2, readDecomposition, startDecomposition, type DecomposeDeps } from './vault/decompose';
+import { KIMODO_SKELETONS, kimodoMotionOf, kimodoUnavailableMessage, randomSeed, validateKimodoPlan, type KimodoRunner } from './vault/kimodo';
+import type { VisionConfig } from './breakdown-vlm';
+import type { VideoDeps } from './video/pipeline';
+import { applyBatch, loadWorld } from './service';
+import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
+import { startTake, runTake } from './takes';
+import type { Shot } from '@reinlab/contracts';
+
+export type CompanionVaultDeps = {
+  root: string;
+  mirrorRoot: string;
+  /** download_video（~/ReinLab素材/）。 */
+  download?: DownloadDeps;
+  /** 测试可注入，不真的调 yt-dlp。 */
+  downloadFn?: typeof downloadVideo;
+  /** 视觉模型（V2 拆解 / 峰值费率）。 */
+  vision?: VisionConfig | null;
+  polyhaven?: PolyHavenDeps;
+  /** 出图平台（立绘 / 三视图）。 */
+  imageProvider?: ImageProvider | null;
+  /** 出片平台（Seedance + TOS + ffmpeg）。 */
+  video?: VideoDeps;
+  /** 本机 Kimodo runner。 */
+  kimodoRunner?: KimodoRunner;
+};
+
+export type CompanionToolContext = {
+  client: pg.PoolClient;
+  db?: Database;
+  account: string;
+  dossier: string;
+  runId: string;
+  context: {
+    workId?: string | null;
+    sceneId?: string | null;
+    placeId?: string | null;
+    shotId?: string | null;
+    entityId?: string | null;
+    assetId?: string | null;
+    autonomyMode?: 'ask' | 'auto';
+  };
+  vault: CompanionVaultDeps;
+};
+
+export type CompanionToolResult = {
+  ok?: boolean;
+  text: string;
+  refs: BoardRef[];
+  step?: string;
+  worldSave?: WorldSaveReceipt;
+  nextStep?: NextStepAction;
+};
+
+const ZERO_FEE = new Set(['vault_browse', 'vault_import_model', 'vault_pull_video', 'vault_quote_and_bind', 'kimodo_synthesize']);
+const PAID = new Set(['vault_decompose_video', 'generate_portrait', 'vault_turnaround', 'generate_take']);
+
+export const isCompanionVaultTool = (name: string): boolean => ZERO_FEE.has(name) || PAID.has(name);
+
+const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+const uid = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
+
+const refOf = (asset: { id: string; name: string; type: string }): string => `${asset.name}（${asset.type} · vaultId=${asset.id}）`;
+
+const mirrorById = async (deps: CompanionVaultDeps, client: pg.PoolClient, account: string, id: string): Promise<void> => {
+  const row = await vaultRowsForMirror(client, account, id);
+  if (!row) return;
+  await mirrorAsset({
+    mirrorRoot: deps.mirrorRoot,
+    root: deps.root,
+    account,
+    id: row.id,
+    type: row.type,
+    name: row.name,
+    files: (row.files ?? []).map((file) => ({ ...file, url: vaultFileUrl(row.id, file.path) })),
+    meta: {
+      id: row.id,
+      type: row.type,
+      name: row.name,
+      tags: row.tags,
+      prompt: row.prompt,
+      content: row.payload,
+      source: row.source,
+      sourceKey: row.source_key,
+      status: row.status,
+      updatedAt: row.updated_at,
+    },
+  });
+};
+
+const personOf = async (
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  name: string,
+): Promise<{ id: string; name: string; look: string }> => {
+  const world = await loadWorld(client, account, dossier);
+  const found = world.document.entities.find((item) => item.kind === 'person' && item.name === name);
+  if (!found) throw new ApiFailure('ENTITY_NOT_FOUND', 404, `世界观里没有叫「${name}」的人物。`);
+  return { id: found.id, name: found.name, look: String(found.person?.look ?? '') };
+};
+
+const shotsOfDocument = (document: { shots?: unknown[] }): Shot[] => (document.shots ?? []) as Shot[];
+
+const findShot = (document: { shots?: unknown[] }, shotId: string, scope: { workId?: string; sceneId?: string }): Shot => {
+  const shot = shotsOfDocument(document).find((item) => item.id === shotId);
+  if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这个世界观里没有这一镜。');
+  if (scope.workId && shot.workId !== scope.workId) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定作品。');
+  if (scope.sceneId && shot.sceneId !== scope.sceneId) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定场景。');
+  return shot;
+};
+
+const latestPrim = (
+  document: { whiteboxes?: unknown[] },
+  placeId: string,
+  primId: string,
+): { box: { placeId: string; version: number; prims: { id?: string; label?: string }[] }; index: number } => {
+  const boxes = (document.whiteboxes ?? []) as { placeId: string; version: number; prims: { id?: string; label?: string }[] }[];
+  const box = boxes.filter((item) => item.placeId === placeId).sort((a, b) => b.version - a.version)[0];
+  if (!box) throw new ApiFailure('WHITEBOX_NOT_FOUND', 404, '这个地点还没有白模。');
+  const index = (box.prims ?? []).findIndex((item) => item.id === primId);
+  if (index < 0) throw new ApiFailure('PRIM_NOT_FOUND', 404, '白模里没有这个部件。');
+  return { box, index };
+};
+
+// ── 零费工具 ─────────────────────────────────────
+
+async function browse(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const query = str(input.query);
+  const type = str(input.type) as VaultType | '';
+  const source = str(input.source) || (input.includeWeb === true ? 'all' : 'local');
+  const includeWeb = input.includeWeb === true || source === 'web' || (source === 'all' && Boolean(query));
+  const includeVideos = input.includeVideos !== false;
+  const lines: string[] = [];
+
+  if (source !== 'web') {
+    const found = await searchLocal(ctx.client, {
+      account: ctx.account,
+      query,
+      ...(type ? { type } : {}),
+      limit: 20,
+    });
+    lines.push(`本地公共库（${found.local.length}）：`);
+    if (!found.local.length) lines.push('- 没有匹配的资产。');
+    for (const hit of found.local)
+      lines.push(`- ${refOf(hit.asset)}｜标签 ${hit.asset.tags.slice(0, 6).join('、') || '无'}｜更新 ${hit.asset.updatedAt.slice(0, 10)}`);
+  }
+
+  if (includeVideos) {
+    const folder = folderOf(ctx.vault.download ?? {});
+    let names: string[] = [];
+    try {
+      names = (await readdir(folder)).filter((name) => /\.mp4$/i.test(name)).slice(0, 30);
+    } catch {
+      names = [];
+    }
+    lines.push(`已拉取视频（${folder}，${names.length}）：`);
+    if (!names.length) lines.push('- 还没有拉取过视频。');
+    for (const name of names) {
+      try {
+        const info = await stat(join(folder, name));
+        lines.push(`- ~/ReinLab素材/${name}（${(info.size / 1024 / 1024).toFixed(1)} MB）`);
+      } catch {
+        lines.push(`- ~/ReinLab素材/${name}`);
+      }
+    }
+  }
+
+  if (includeWeb) {
+    if (!query) lines.push('Poly Haven：给一个中文或英文关键词（如「木桶」「crate」）才好搜 CC0 模型。');
+    else {
+      try {
+        const web = await searchWeb({ query, type: type || 'model3d', limit: 12 }, ctx.vault.polyhaven ?? {});
+        lines.push(`Poly Haven CC0 模型（${web.length}）：`);
+        if (!web.length) lines.push('- 没搜到匹配的模型。');
+        for (const item of web) lines.push(`- ${item.name}（slug=${item.slug}，CC0，${item.pageUrl}）`);
+      } catch (error) {
+        lines.push(`Poly Haven 这次没连上：${String((error as Error)?.message ?? error).slice(0, 120)}`);
+      }
+    }
+  }
+  return { ok: true, text: lines.join('\n'), refs: [], step: '查公共素材' };
+}
+
+async function importModel(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const slug = str(input.slug);
+  if (!slug) return { ok: false, text: '要给 Poly Haven 模型的 slug（例如 barrel_01）。', refs: [] };
+  try {
+    const result = await importPolyHaven(ctx.client, {
+      account: ctx.account,
+      slug,
+      root: ctx.vault.root,
+      mirrorRoot: ctx.vault.mirrorRoot,
+      ...(ctx.vault.polyhaven ? { deps: ctx.vault.polyhaven } : {}),
+    });
+    return {
+      ok: true,
+      text: `${result.created ? '已导入' : '库里已经有'} Poly Haven CC0 模型「${result.asset.name}」（vaultId=${result.asset.id}）。`,
+      refs: [],
+      step: `导入模型：${result.asset.name}`,
+    };
+  } catch (error) {
+    const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+    return { ok: false, text: `模型没导进来：${message.slice(0, 200)}`, refs: [] };
+  }
+}
+
+async function pullVideo(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const url = str(input.url);
+  if (!url) return { ok: false, text: '要给视频链接。', refs: [] };
+  if (!ctx.vault.download)
+    return { ok: false, text: '本机还没配置下载器（yt-dlp），拉不了视频；可以先让对方把文件放进 ~/ReinLab素材/。', refs: [] };
+  const from = input.startSec !== undefined && Number.isFinite(Number(input.startSec)) ? String(input.startSec) : undefined;
+  const to = input.endSec !== undefined && Number.isFinite(Number(input.endSec)) ? String(input.endSec) : undefined;
+  try {
+    const result: DownloadResult = await (ctx.vault.downloadFn ?? downloadVideo)(ctx.vault.download, {
+      url,
+      ...(from ? { from } : {}),
+      ...(to ? { to } : {}),
+      ...(str(input.title) ? { note: str(input.title) } : {}),
+      skipBreakdown: true,
+    });
+    return {
+      ok: true,
+      text: `已拉到 ~/ReinLab素材/${result.name}${result.title ? `（${result.title}）` : ''}，之后可用 vault_decompose_video 按 sourceName=${result.name} 拆解。`,
+      refs: [],
+      step: '拉参考视频',
+    };
+  } catch (error) {
+    if (error instanceof LoginRequiredError)
+      return { ok: false, text: `${error.site} 要登录：先在页面上的素材浏览器登录，再让我拉。`, refs: [] };
+    return { ok: false, text: `视频没拉成：${String((error as Error)?.message ?? error).slice(0, 200)}`, refs: [] };
+  }
+}
+
+async function quoteAndBind(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const vaultId = str(input.vaultAssetId);
+  const target = str(input.target);
+  if (!vaultId) return { ok: false, text: '要给公共库资产的 vaultId。', refs: [] };
+  if (!['dossier', 'shot_cast_motion', 'shot_camera', 'whitebox_prim', 'shot_ref'].includes(target))
+    return { ok: false, text: 'target 只能是 dossier / shot_cast_motion / shot_camera / whitebox_prim / shot_ref。', refs: [] };
+
+  const ref = await createVaultRef(ctx.client, { account: ctx.account, dossier: ctx.dossier, vaultId });
+  const asset = await getVaultAsset(ctx.client, { account: ctx.account, id: vaultId });
+  if (target === 'dossier')
+    return { ok: true, text: `已把「${asset.name}」引用到当前档案（本地素材 ${ref.assetId}）。`, refs: [], step: '引用公共素材' };
+
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const workId = str(input.workId) || ctx.context.workId || '';
+  const sceneId = str(input.sceneId) || ctx.context.sceneId || '';
+  const shotId = str(input.shotId) || ctx.context.shotId || '';
+
+  if (target === 'whitebox_prim') {
+    if (asset.type !== 'model3d') return { ok: false, text: `「${asset.name}」不是 3D 模型，不能绑到白模部件。`, refs: [] };
+    const placeId = str(input.placeId) || ctx.context.placeId || '';
+    const primId = str(input.primId);
+    if (!placeId || !primId) return { ok: false, text: '绑白模部件要给 placeId 和 primId。', refs: [] };
+    latestPrim(world.document, placeId, primId);
+    await applyBatch(ctx.client, ctx.account, ctx.dossier, {
+      baseRevision: world.revision,
+      actor: 'agent',
+      note: `解语花：把「${asset.name}」绑到白模部件`,
+      ops: [{ op: 'whitebox.prim.update', placeId, id: primId, patch: { vaultModelId: vaultId } }],
+    });
+    return { ok: true, text: `已把「${asset.name}」引到档案，并绑到白模部件（${primId}）。`, refs: [{ kind: 'entity', id: placeId }], step: '引用并绑白模' };
+  }
+
+  if (!shotId) return { ok: false, text: '绑镜头要给 shotId（或让作者先选中某一镜）。', refs: [] };
+  const shot = findShot(world.document, shotId, { ...(workId ? { workId } : {}), ...(sceneId ? { sceneId } : {}) });
+  let patch: Partial<Shot>;
+  let label: string;
+  if (target === 'shot_camera') {
+    if (asset.type !== 'camera') return { ok: false, text: `「${asset.name}」不是运镜资产，不能绑到机位。`, refs: [] };
+    patch = { camera: { ...shot.camera, vaultCameraId: vaultId } };
+    label = '机位运镜';
+  } else if (target === 'shot_cast_motion') {
+    if (asset.type !== 'motion') return { ok: false, text: `「${asset.name}」不是动作资产，不能绑到角色动作。`, refs: [] };
+    const entityName = str(input.entityName);
+    const index = entityName
+      ? shot.cast.findIndex((member) => {
+          const entity = world.document.entities.find((item) => item.id === member.entityId);
+          return entity?.name === entityName || member.entityId === entityName;
+        })
+      : shot.cast.length === 1
+        ? 0
+        : -1;
+    if (index < 0)
+      return { ok: false, text: entityName ? `这一镜里没有「${entityName}」。` : '这一镜有多个演员，要指定 entityName。', refs: [] };
+    patch = { cast: shot.cast.map((member, at) => (at === index ? { ...member, motionVaultId: vaultId } : member)) };
+    label = `角色动作（${entityName || '唯一演员'}）`;
+  } else {
+    if (asset.type === 'scene') {
+      patch = { vaultSceneId: vaultId };
+      label = '场景参考图';
+    } else if (asset.type === 'character') {
+      const entityName = str(input.entityName);
+      const index = entityName
+        ? shot.cast.findIndex((member) => {
+            const entity = world.document.entities.find((item) => item.id === member.entityId);
+            return entity?.name === entityName || member.entityId === entityName;
+          })
+        : shot.cast.length === 1
+          ? 0
+          : -1;
+      if (index < 0)
+        return { ok: false, text: entityName ? `这一镜里没有「${entityName}」。` : '这一镜有多个演员，要指定 entityName。', refs: [] };
+      patch = { cast: shot.cast.map((member, at) => (at === index ? { ...member, vaultCharacterId: vaultId } : member)) };
+      label = `人物参考图（${entityName || '唯一演员'}）`;
+    } else {
+      return { ok: false, text: '镜头参考图只能绑人物（character）或场景（scene）资产。', refs: [] };
+    }
+  }
+  await applyBatch(ctx.client, ctx.account, ctx.dossier, {
+    baseRevision: world.revision,
+    actor: 'agent',
+    note: `解语花：把「${asset.name}」绑到镜头 ${shot.n} 的${label}`,
+    ops: [{ op: 'shot.update', id: shot.id, patch }],
+  });
+  return {
+    ok: true,
+    text: `已把「${asset.name}」引到档案，并绑到第 ${shot.n} 镜的${label}。`,
+    refs: [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }],
+    step: `引用并绑${label}`,
+  };
+}
+
+const kimodoPromptOf = (segments: { labelZh: string; promptEn: string }[]): string =>
+  segments.map((segment) => `${segment.labelZh}：${segment.promptEn}`).join('\n').slice(0, 20_000);
+
+const nextMotionRevision = (files: { path: string }[]): string => {
+  let max = 0;
+  for (const file of files) {
+    const hit = /^v(\d+)\/animation\.glb$/.exec(file.path);
+    if (hit) max = Math.max(max, Number(hit[1]));
+  }
+  return `v${max + 1}`;
+};
+
+async function synthesizeKimodo(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const runner = ctx.vault.kimodoRunner;
+  if (!runner) return { ok: false, text: '本机 Kimodo runner 没接上，动作合成不了（这一步不花钱）。', refs: [] };
+  const plan = validateKimodoPlan(input.segments, input.transitionFrames);
+  const status = await runner.status();
+  const oldId = str(input.assetId);
+  let skeleton = (str(input.skeleton) || 'soma') as 'soma' | 'g1';
+  let seed = input.seed !== undefined ? Number(input.seed) : randomSeed();
+  let oldMotion: { segments: unknown; transitionFrames: number; skeleton: 'soma' | 'g1'; seed: number } | null = null;
+  let row: VaultRow | null = null;
+  if (oldId) {
+    row = await lockVaultRow(ctx.client, ctx.account, oldId);
+    if (row.status !== 'active') return { ok: false, text: '这份动作已回收，先恢复再重算。', refs: [] };
+    if (row.type !== 'motion' || row.payload.type !== 'motion' || row.payload.motion.engine !== 'kimodo')
+      return { ok: false, text: '只有本机 Kimodo 动作资产能修改分段或切骨架重算。', refs: [] };
+    oldMotion = row.payload.motion;
+    if (input.skeleton === undefined) skeleton = oldMotion.skeleton;
+    if (input.seed === undefined) seed = oldMotion.seed;
+  }
+  if (!Number.isSafeInteger(seed) || seed < 0) return { ok: false, text: 'seed 必须是非负整数。', refs: [] };
+  if (!status.availableSkeletons.includes(skeleton))
+    return { ok: false, text: kimodoUnavailableMessage(skeleton, status.reasons[skeleton]), refs: [] };
+
+  const tempDir = join(ctx.vault.root, ctx.account, '_kimodo', randomUUID());
+  let clip;
+  try {
+    clip = await runner.synthesize({
+      skeleton,
+      segments: plan.segments,
+      transitionFrames: plan.transitionFrames,
+      steps: 10,
+      seed,
+      outputDir: tempDir,
+    });
+  } catch (error) {
+    return { ok: false, text: `Kimodo 合成失败：${String((error as Error)?.message ?? error).slice(0, 200)}`, refs: [] };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  if (clip.frames !== plan.frames || clip.joints !== KIMODO_SKELETONS[skeleton].parents.length)
+    return {
+      ok: false,
+      text: `Kimodo 输出 ${clip.frames} 帧 / ${clip.joints} 关节，和计划 ${plan.frames} 帧 / ${KIMODO_SKELETONS[skeleton].parents.length} 关节对不上。`,
+      refs: [],
+    };
+
+  const prompt = kimodoPromptOf(plan.segments);
+  if (oldId && row && oldMotion) {
+    const revision = nextMotionRevision(row.files ?? []);
+    const relative = `${revision}/animation.glb`;
+    const manifest = await writeVersionedAssetFiles(ctx.vault.root, ctx.account, oldId, [
+      { path: relative, bytes: clip.bytes, mime: 'model/gltf-binary' },
+    ]);
+    const motion = kimodoMotionOf(plan, skeleton, seed, relative);
+    const oldContent = row.payload;
+    const content = {
+      type: 'motion' as const,
+      motion,
+      ...(oldContent.type === 'motion' && oldContent.subject !== undefined ? { subject: oldContent.subject } : {}),
+      ...(oldContent.type === 'motion' && oldContent.framingNote !== undefined ? { framingNote: oldContent.framingNote } : {}),
+    };
+    assertKimodoContent(content, manifest);
+    try {
+      await ctx.client.query(
+        'update vault_asset set payload=$3::jsonb, files=$4::jsonb, prompt=$5, updated_at=now() where account_id=$1 and id=$2',
+        [
+          ctx.account,
+          oldId,
+          JSON.stringify(content),
+          JSON.stringify(manifest.map((file) => ({ path: file.path, mime: file.mime, bytes: file.bytes }))),
+          prompt,
+        ],
+      );
+    } catch (error) {
+      await rm(join(assetDirOf(ctx.vault.root, ctx.account, oldId), revision), { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+    await mirrorById(ctx.vault, ctx.client, ctx.account, oldId);
+    return {
+      ok: true,
+      text: `已用本机 Kimodo 重算「${row.name}」：${skeleton.toUpperCase()} · ${plan.frames} 帧（v${revision.slice(1)}），零 API 费。`,
+      refs: [],
+      step: '重算动作',
+    };
+  }
+
+  const name = str(input.name);
+  if (!name) return { ok: false, text: '新动作要给一个名字（name）。', refs: [] };
+  const assetId = randomUUID();
+  const relative = 'v1/animation.glb';
+  const manifest = await writeAssetFiles(ctx.vault.root, ctx.account, assetId, [
+    { path: relative, bytes: clip.bytes, mime: 'model/gltf-binary' },
+  ]);
+  try {
+    const asset = await createVaultAsset(ctx.client, {
+      account: ctx.account,
+      id: assetId,
+      files: manifest.map((file) => ({ path: file.path, mime: file.mime, bytes: file.bytes })),
+      data: {
+        name,
+        tags: ['motion', 'kimodo'],
+        prompt,
+        content: { type: 'motion', motion: kimodoMotionOf(plan, skeleton, seed, relative) },
+      },
+    });
+    await mirrorById(ctx.vault, ctx.client, ctx.account, asset.id);
+    return {
+      ok: true,
+      text: `已用本机 Kimodo 合成「${asset.name}」（${skeleton.toUpperCase()} · ${plan.frames} 帧，vaultId=${asset.id}），零 API 费。`,
+      refs: [],
+      step: '合成动作',
+    };
+  } catch (error) {
+    await rm(assetDirOf(ctx.vault.root, ctx.account, assetId), { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+// ── 花钱工具的峰值估算与执行 ─────────────────────
+
+const visionPricingOf = (vision: VisionConfig | null | undefined): { inputPerMillion: number; outputPerMillion: number } => {
+  const direct = vision?.pricing;
+  if (direct && Number.isFinite(direct.inputPerMillion) && Number.isFinite(direct.outputPerMillion)) return direct;
+  if (vision && Number.isFinite(vision.pricePerMillionInput) && Number.isFinite(vision.pricePerMillionOutput))
+    return { inputPerMillion: vision.pricePerMillionInput!, outputPerMillion: vision.pricePerMillionOutput! };
+  throw new ApiFailure('VISION_UNAVAILABLE', 503, '视觉模型的峰值费率没配好，估不出这次拆解的最高费用，先不自动花钱。');
+};
+
+/** Seedance 峰值：按 720p / 24fps / 视频 token 计费，取带参考视频的 ¥28 每百万 token（绝不低估）。 */
+export function estimateTakeCny(durationSec: number, pricePerMillion = 28): number {
+  const tokens = Math.ceil((1280 * 720 * 24 * Math.max(0, durationSec)) / 1024);
+  return Math.ceil(((tokens / 1_000_000) * pricePerMillion) * 1_000_000) / 1_000_000;
+}
+
+const sourceDurationSec = async (folder: string, sourceName: string): Promise<number> => {
+  try {
+    const base = sourceName.replace(/\.mp4$/i, '');
+    const meta = JSON.parse(await readFile(join(folder, `${base}.json`), 'utf8')) as { durationSec?: unknown };
+    const value = Number(meta.durationSec);
+    if (Number.isFinite(value) && value > 0) return Math.min(3600, value);
+  } catch {
+    // 没元数据就按 60 秒保守估。
+  }
+  return 60;
+};
+
+const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record<string, unknown>): Promise<PaidGateSpec> => {
+  if (tool === 'vault_decompose_video') {
+    const sourceName = str(input.sourceName);
+    if (!sourceName) throw new ApiFailure('INVALID_INPUT', 400, '要指定 sourceName（~/ReinLab素材/ 里的 mp4 文件名）。');
+    const tracks = Array.isArray(input.tracks) ? (input.tracks.map(String) as ('character' | 'scene' | 'motion' | 'camera' | 'performance')[]) : [];
+    if (!tracks.length) throw new ApiFailure('INVALID_INPUT', 400, '要选至少一条拆解轨（character/scene/motion/camera/performance）。');
+    const engine = str(input.motionEngine) === 'mesh2motion' ? 'mesh2motion' : 'kimodo';
+    const estimate = estimateDecompositionV2(tracks, engine, visionPricingOf(ctx.vault.vision));
+    return {
+      tool,
+      title: `拆解视频《${str(input.title) || sourceName.replace(/\.mp4$/i, '')}》`,
+      detail: `视频 ${sourceName}；轨道 ${tracks.join('、')}；动作引擎 ${engine}；预计最高 ¥${estimate.costCny.toFixed(2)}`,
+      estimatedMaxCny: estimate.costCny,
+      args: { ...input, tracks, motionEngine: engine },
+    };
+  }
+  if (tool === 'generate_portrait') {
+    const name = str(input.entityName);
+    if (!name) throw new ApiFailure('INVALID_INPUT', 400, '要指定人物名字（entityName）。');
+    const person = await personOf(ctx.client, ctx.account, ctx.dossier, name);
+    if (!person.look) throw new ApiFailure('LOOK_MISSING', 422, `「${person.name}」还没写外貌，先补一句外貌再出立绘。`);
+    const estimate = imagePriceOf({ width: 2048, height: 2048, references: 0 });
+    return {
+      tool,
+      title: `给「${person.name}」生成立绘`,
+      detail: `人物 ${person.name}；风格备注 ${str(input.styleNote) || '无'}；预计最高 ¥${estimate.value.toFixed(2)}`,
+      estimatedMaxCny: estimate.value,
+      args: input,
+    };
+  }
+  if (tool === 'vault_turnaround') {
+    const id = str(input.vaultAssetId);
+    if (!id) throw new ApiFailure('INVALID_INPUT', 400, '要指定公共库人物资产的 vaultAssetId。');
+    const asset = await getVaultAsset(ctx.client, { account: ctx.account, id });
+    if (asset.type !== 'character') throw new ApiFailure('INVALID_INPUT', 400, '只有人物资产能生成三视图。');
+    const estimate = imagePriceOf({ width: 2048, height: 1152, references: 1 });
+    return {
+      tool,
+      title: `给「${asset.name}」生成标准三视图`,
+      detail: `公共库人物 ${asset.name}（vaultId=${id}）；预计最高 ¥${estimate.value.toFixed(2)}`,
+      estimatedMaxCny: estimate.value,
+      args: input,
+    };
+  }
+  if (tool === 'generate_take') {
+    const seedance = ctx.vault.video?.seedance;
+    if (!seedance) throw new ApiFailure('VIDEO_UNAVAILABLE', 503, '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。');
+    const shotId = str(input.shotId) || ctx.context.shotId || '';
+    if (!shotId) throw new ApiFailure('INVALID_INPUT', 400, '要指定 shotId（或先在左侧选中一镜）。');
+    const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+    const shot = findShot(world.document, shotId, {
+      ...(str(input.workId) ? { workId: str(input.workId) } : {}),
+      ...(str(input.sceneId) ? { sceneId: str(input.sceneId) } : {}),
+    });
+    if (!shot.preview?.url) throw new ApiFailure('PREVIEW_MISSING', 422, '这一镜还没有预演片段，先录一段预演再出片。');
+    const estimate = estimateTakeCny(shot.durationSec, seedance.priceWithVideo ?? 28);
+    return {
+      tool,
+      title: `为第 ${shot.n} 镜生成 Seedance 视频`,
+      detail: `镜头 ${shot.id}（${shot.durationSec} 秒）；模型 ${str(input.model) || seedance.model || '默认'}；按 720p 峰值估最高 ¥${estimate.toFixed(2)}`,
+      estimatedMaxCny: estimate,
+      args: { ...input, shotId: shot.id, workId: shot.workId, sceneId: shot.sceneId },
+    };
+  }
+  throw new ApiFailure('INVALID_INPUT', 400, '这个工具不走花钱闸门。');
+};
+
+async function executePaid(ctx: CompanionToolContext, tool: string, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  if (tool === 'generate_portrait') return executePortrait(ctx, input);
+  if (tool === 'vault_turnaround') return executeTurnaround(ctx, input);
+  if (tool === 'vault_decompose_video') return executeDecompose(ctx, input);
+  if (tool === 'generate_take') return executeTake(ctx, input);
+  return { ok: false, text: '没有这个花钱工具。', refs: [] };
+}
+
+async function executePortrait(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  const provider = ctx.vault.imageProvider;
+  if (!provider?.available()) return { ok: false, text: '出图的平台还没配好（缺 ARK_API_KEY），立绘出不了。', refs: [] };
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，出不了图。', refs: [] };
+  const name = str(input.entityName);
+  const person = await personOf(ctx.client, ctx.account, ctx.dossier, name);
+  const started = await ctx.db.withAccount(ctx.account, (client) =>
+    startAssetVersion(client, ctx.account, ctx.dossier, person.id, {
+      views: ['portrait'],
+      ...(str(input.styleNote) ? { note: str(input.styleNote) } : {}),
+    }),
+  );
+  await runAssetVersion({ db: ctx.db!, provider }, ctx.account, ctx.dossier, person.id, started.version.id, { views: ['portrait'] });
+  const after = await ctx.db.withAccount(ctx.account, (client) => readAsset(client, ctx.account, ctx.dossier, person.id));
+  const version = after.versions.find((item) => item.id === started.version.id);
+  const saved = version?.views.portrait?.state === 'saved' && Boolean(version?.views.portrait?.url);
+  if (!saved)
+    return {
+      ok: false,
+      text: `「${person.name}」的立绘没出成：${version?.views.portrait?.failure ?? '出图平台没返回图片。'}`,
+      refs: [{ kind: 'entity', id: person.id }],
+    };
+  return {
+    ok: true,
+    text: `已给「${person.name}」生成一版立绘（v${version!.n}），并选为当前形象。`,
+    refs: [{ kind: 'entity', id: person.id }],
+    resultSummary: `立绘 v${version!.n}：${person.name}`,
+    cost: version!.cost ?? null,
+    step: `出立绘：${person.name}`,
+  };
+}
+
+async function executeTurnaround(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  const provider = ctx.vault.imageProvider;
+  if (!provider?.available()) return { ok: false, text: '出图的平台还没配好（缺 ARK_API_KEY），三视图生成不了。', refs: [] };
+  const id = str(input.vaultAssetId);
+  const row = await lockVaultRow(ctx.client, ctx.account, id);
+  if (row.type !== 'character' || row.payload.type !== 'character')
+    return { ok: false, text: '只有人物资产能生成三视图。', refs: [] };
+  if (row.status !== 'active') return { ok: false, text: '这份公共资产已回收，先恢复再生成三视图。', refs: [] };
+  const files = row.files ?? [];
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const candidates = [
+    ...(row.payload.refs ?? []).map((ref) => ref.path),
+    ...(row.payload.refs ?? []).map((ref) => ref.rawPath).filter((path): path is string => Boolean(path)),
+    ...(row.thumb_path ? [row.thumb_path] : []),
+  ];
+  let reference: { mime: string; bytes: Buffer } | null = null;
+  for (const candidate of candidates) {
+    const path = candidate.replace(/^\.\//, '');
+    const file = byPath.get(path);
+    if (!file) continue;
+    try {
+      reference = { mime: file.mime || 'image/png', bytes: await readFile(join(assetDirOf(ctx.vault.root, ctx.account, id), ...path.split('/'))) };
+      break;
+    } catch {
+      // 继续找下一张可读参考图。
+    }
+  }
+  if (!reference) return { ok: false, text: '这份人物资产还没有可用的参考图，先补一张立绘或裁剪图。', refs: [] };
+
+  const quote = imagePriceOf({ width: 2048, height: 1152, references: 1 });
+  const prompt = [
+    '角色三视图设定图：同一个角色的正面、左侧、背面三个视角。',
+    '全身、正交 A-Pose、同一个人、同一套服饰、同一尺度，纯白背景，无文字、无边框、无阴影。',
+    `角色：${row.name}`,
+    row.prompt ? `设定：${row.prompt.slice(0, 1200)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  let output;
+  try {
+    output = await provider.generate({ prompt, size: '2048x1152', reference });
+  } catch (error) {
+    return { ok: false, text: `三视图出图失败：${String((error as Error)?.message ?? error).slice(0, 160)}`, refs: [] };
+  }
+  let png: Buffer;
+  try {
+    png = await sharp(Buffer.from(output.bytes)).png().toBuffer();
+    const metadata = await sharp(png).metadata();
+    if (metadata.format !== 'png' || !metadata.width || !metadata.height) throw new Error('not png');
+  } catch {
+    return { ok: false, text: '三视图出图结果不是有效图片。', refs: [] };
+  }
+  const relative = 'refs/turnaround.png';
+  const dir = assetDirOf(ctx.vault.root, ctx.account, id);
+  await mkdir(join(dir, 'refs'), { recursive: true });
+  const temp = join(dir, 'refs', `.turnaround.${process.pid}.${Date.now()}.tmp`);
+  await writeFile(temp, png, { mode: 0o600 });
+  await renameFile(temp, join(dir, ...relative.split('/')));
+  const nextFiles = files.filter((file) => file.path !== relative).concat({ path: relative, mime: 'image/png', bytes: png.byteLength });
+  await ctx.client.query('update vault_asset set files=$3::jsonb, payload=$4::jsonb, updated_at=now() where account_id=$1 and id=$2', [
+    ctx.account,
+    id,
+    JSON.stringify(nextFiles),
+    JSON.stringify({ ...row.payload, turnaroundPath: relative }),
+  ]);
+  await mirrorById(ctx.vault, ctx.client, ctx.account, id);
+  const cost: CreativeCny =
+    output.cost?.known && typeof output.cost.value === 'number' ? { value: output.cost.value, known: true } : quote;
+  return {
+    ok: true,
+    text: `已给「${row.name}」生成标准三视图（已写回公共库）。`,
+    refs: [],
+    resultSummary: `三视图：${row.name}`,
+    cost,
+    step: `出三视图：${row.name}`,
+  };
+}
+
+async function executeDecompose(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  const db = ctx.db;
+  if (!db) return { ok: false, text: '控制面数据库连接没接上，拆解跑不起来。', refs: [] };
+  if (!ctx.vault.vision) return { ok: false, text: '本机没配置视觉模型，V2 拆解跑不了。', refs: [] };
+  const sourceName = str(input.sourceName);
+  const tracks = Array.isArray(input.tracks) ? (input.tracks.map(String) as ('character' | 'scene' | 'motion' | 'camera' | 'performance')[]) : [];
+  const engine = str(input.motionEngine) === 'mesh2motion' ? 'mesh2motion' : 'kimodo';
+  const pricing = visionPricingOf(ctx.vault.vision);
+  const estimate = estimateDecompositionV2(tracks, engine, pricing);
+  const decomposeDeps: DecomposeDeps = {
+    root: ctx.vault.root,
+    mirrorRoot: ctx.vault.mirrorRoot,
+    vision: ctx.vault.vision,
+    mesh2motion: { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') },
+    downloadDir: folderOf(ctx.vault.download ?? {}),
+    ...(ctx.vault.kimodoRunner ? { kimodoRunner: ctx.vault.kimodoRunner } : {}),
+  };
+  const durationSec = await sourceDurationSec(decomposeDeps.downloadDir!, sourceName);
+  let jobId = '';
+  try {
+    const created = await db.withAccount(ctx.account, (client) =>
+      createDecomposition(client, decomposeDeps, ctx.account, {
+        title: str(input.title) || sourceName.replace(/\.mp4$/i, ''),
+        tracks,
+        durationSec,
+        maxCostCny: estimate.costCny,
+        motionEngine: engine,
+        sourceName,
+      }),
+    );
+    jobId = created.id;
+  } catch (error) {
+    const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+    return { ok: false, text: `拆解没开始：${message.slice(0, 240)}`, refs: [] };
+  }
+  startDecomposition(db, decomposeDeps, ctx.account, jobId);
+  const started = Date.now();
+  let job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
+  while (job.status === 'queued' || job.status === 'running') {
+    if (Date.now() - started > 15 * 60 * 1000)
+      return { ok: false, text: `拆解还在跑（${job.progress?.stage ?? '处理中'}），超过 15 分钟先不等了；稍后可以用任务 ${jobId} 查。`, refs: [] };
+    await new Promise((done) => setTimeout(done, 1200));
+    job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
+  }
+  if (job.status !== 'succeeded')
+    return {
+      ok: false,
+      text: `拆解没成：${job.error?.message ?? '未知原因'}`,
+      refs: [],
+      // 拆解中途可能已经调过视觉模型：费用未知就保留峰值预留，不按 0 退。
+      cost: job.cost.known ? job.cost : { value: null, known: false },
+    };
+  const ids = Object.values(job.assetIds).filter((id): id is string => Boolean(id));
+  return {
+    ok: true,
+    text: `拆解完成（任务 ${jobId}），产出 ${ids.length} 份公共库资产：${ids.map((id) => `vaultId=${id}`).join('、') || '没有新资产'}。`,
+    refs: [],
+    resultSummary: `拆解 ${sourceName} → ${ids.length} 份资产`,
+    cost: job.cost,
+    step: '拆解视频',
+  };
+}
+
+async function executeTake(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  const video = ctx.vault.video;
+  if (!video?.seedance) return { ok: false, text: '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。', refs: [] };
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，出不了片。', refs: [] };
+  const shotId = str(input.shotId) || ctx.context.shotId || '';
+  const take = await ctx.db.withAccount(ctx.account, (client) => startTake(client, ctx.account, ctx.dossier, shotId, {}));
+  await runTake({ db: ctx.db!, ...video }, ctx.account, ctx.dossier, take.id);
+  const state = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+  const final = ((state.document.takes ?? []) as typeof take[]).find((item) => item.id === take.id);
+  if (!final || final.state !== 'saved')
+    return { ok: false, text: `这一镜没出成：${final?.failure ?? '出片平台没返回成片。'}`, refs: [] };
+  const shot = ((state.document.shots ?? []) as { id: string; n: number; workId: string; sceneId: string }[]).find((item) => item.id === take.shotId);
+  return {
+    ok: true,
+    text: `第 ${shot?.n ?? '?'} 镜的 Seedance 视频出好了（候选 ${final.n}），已存进本机。`,
+    refs: shot ? [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }] : [],
+    resultSummary: `出片：镜 ${shot?.n ?? take.shotId} → 候选 ${final.n}`,
+    cost: final.cost ?? null,
+    step: '镜头出片',
+  };
+}
+
+/** 确认卡 approve 与模式 A 自动放行共用这一套真实执行函数。 */
+export function executePaidTool(
+  ctx: CompanionToolContext,
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  return executePaid(ctx, tool, args);
+}
+
+// ── 统一入口 ─────────────────────────────────────
+
+export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
+  const input = call.input ?? {};
+  try {
+    if (call.name === 'vault_browse') return await browse(ctx, input);
+    if (call.name === 'vault_import_model') return await importModel(ctx, input);
+    if (call.name === 'vault_pull_video') return await pullVideo(ctx, input);
+    if (call.name === 'vault_quote_and_bind') return await quoteAndBind(ctx, input);
+    if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
+
+    if (isCompanionVaultTool(call.name)) {
+      const spec = await paidSpecOf(ctx, call.name, input);
+      const outcome = await paidGate(
+        { client: ctx.client, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+        spec,
+        () => executePaid(ctx, call.name, input),
+      );
+      return {
+        ok: outcome.ok,
+        text: outcome.text,
+        refs: outcome.refs,
+        ...(outcome.step ? { step: outcome.step } : {}),
+      };
+    }
+    return { ok: false, text: '没有这个工具。', refs: [] };
+  } catch (error) {
+    const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+    return { ok: false, text: `这一步没成：${message.slice(0, 240)}`, refs: [] };
+  }
+}

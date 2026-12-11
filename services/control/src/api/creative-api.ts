@@ -50,6 +50,20 @@ import { generateJobOf, readGenerateJob, runGenerate, startGenerate, stopGenerat
 import { advise } from '../creative/advisor';
 import { canvasPatchOf, ensureAssistantRun, type CanvasContextInput } from '../creative/assistant-run';
 import { runTurn } from '../creative/assistant-session';
+import {
+  accountAvailableCny,
+  claimApproval,
+  defaultAutonomy,
+  latestCompanionRunId,
+  normalizeAutonomy,
+  patchApproval,
+  readAutonomyState,
+  writeAutonomy,
+  broadcastApproval,
+  DEFAULT_AUTONOMY_BUDGET_CNY,
+  MAX_AUTONOMY_BUDGET_CNY,
+} from '../creative/autonomy';
+import { executePaidTool, type CompanionVaultDeps } from '../creative/companion-vault-tools';
 import { importJobOf, previewImport, readImportJob, runImport, setImportState, startImport } from '../creative/import-job';
 import {
   applyWorkBatch,
@@ -108,6 +122,8 @@ export type CreativeApiOptions = {
   assistant?: import('../creative/assistant-session').ChatDeps;
   /** 48：生产默认走 DSH 内核；有它时 assistant/turns 交给内核续跑。 */
   kernel?: import('../kernel/service').KernelService;
+  /** 49：04 素材与出图/出片依赖；没配某项时工具明确说不可用，不崩溃。 */
+  vault?: CompanionVaultDeps;
 };
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
@@ -266,7 +282,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             );
           });
       } else {
-        void runTurn({ db: database, chat: options.assistant! }, account, id, query).catch((error) => {
+        void runTurn({ db: database, chat: options.assistant!, ...(options.vault ? { vault: options.vault } : {}) }, account, id, query).catch((error) => {
           console.error(
             JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
           );
@@ -275,6 +291,175 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     }
     return response;
   });
+
+  // ── 49：托管模式（模式 A ¥5）与花钱确认卡 ─────────────────────
+  const assertCreativeDossier = async (client: pg.PoolClient, account: string, dossier: string) => {
+    const row = (await client.query<{ bench: string }>('select bench from dossier where id=$1 and account_id=$2', [dossier, account])).rows[0];
+    if (!row) throw new ApiFailure('DOSSIER_NOT_FOUND', 404, '档案不存在。');
+    if (row.bench !== 'creative') throw new ApiFailure('BENCH_UNSUPPORTED', 400, '只有创作台档案能开解语花。');
+  };
+
+  const AutonomyBody = z
+    .object({
+      runId: z.string().uuid().optional(),
+      mode: z.enum(['ask', 'auto']),
+      budgetCny: z.number().finite().positive().max(MAX_AUTONOMY_BUDGET_CNY).optional(),
+    })
+    .strict();
+  const DecideBody = z
+    .object({ runId: z.string().uuid(), decision: z.enum(['approve', 'reject']) })
+    .strict();
+
+  app.get('/v1/creative/worlds/:dossierId/assistant/autonomy', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      await assertCreativeDossier(client, account, dossier);
+      const explicit = c.req.query('runId');
+      const runId = explicit || (await latestCompanionRunId(client, account, dossier));
+      if (!runId) return c.json({ runId: null, autonomy: defaultAutonomy(), approvals: [] });
+      const state = await readAutonomyState(client, { account, runId, dossier });
+      return c.json(state);
+    }),
+  );
+
+  app.post('/v1/creative/worlds/:dossierId/assistant/autonomy', (c) =>
+    mutate(c, database, AutonomyBody, async (client, input) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      await assertCreativeDossier(client, account, dossier);
+      let runId = input.runId ?? (await latestCompanionRunId(client, account, dossier));
+      if (!runId) {
+        // 还没聊过也能先切档：建一条占位的 companion 会话，第一条消息会复用它。
+        runId = randomUUID();
+        await client.query(
+          `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+           values($1,$2,$3,'creative','creative',$4,'completed',1,$5)`,
+          [runId, account, dossier, randomUUID(), JSON.stringify({ role: 'companion', creativeMode: 'creative_companion' })],
+        );
+      }
+      const current = await readAutonomyState(client, { account, runId, dossier });
+      const now = new Date().toISOString();
+      const next =
+        input.mode === 'auto'
+          ? normalizeAutonomy({
+              mode: 'auto',
+              budgetCny: input.budgetCny ?? DEFAULT_AUTONOMY_BUDGET_CNY,
+              spentCny: 0,
+              remainingCny: input.budgetCny ?? DEFAULT_AUTONOMY_BUDGET_CNY,
+              enabledAt: now,
+            })
+          : normalizeAutonomy({
+              ...current.autonomy,
+              mode: 'ask',
+              ...(input.budgetCny !== undefined ? { budgetCny: input.budgetCny } : {}),
+            });
+      const autonomy = await writeAutonomy(client, account, runId, next);
+      await broadcastApproval(client, { account, dossier, runId, autonomy, approval: null });
+      return { status: 200 as const, body: { runId, autonomy, approvals: current.approvals } as unknown as JsonValue };
+    }),
+  );
+
+  app.post('/v1/creative/worlds/:dossierId/assistant/approvals/:approvalId/decide', (c) =>
+    mutate(c, database, DecideBody, async (client, input) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      await assertCreativeDossier(client, account, dossier);
+      await readAutonomyState(client, { account, runId: input.runId, dossier });
+      const claim = await claimApproval(client, { account, runId: input.runId, approvalId: c.req.param('approvalId') });
+      if (!claim.claimed)
+        return { status: 200 as const, body: { runId: input.runId, autonomy: claim.autonomy, approval: claim.approval, idempotent: true } as unknown as JsonValue };
+
+      if (input.decision === 'reject') {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: { status: 'rejected', resultSummary: '创作者跳过了这张卡', cost: null },
+        });
+        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+      }
+
+      if (!options.vault) {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: { status: 'failed', error: '本机的 04 素材 / 出图 / 出片通道没接上。' },
+        });
+        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+      }
+
+      // 确认卡只走账号原有预算上限，不占托管额度；额度不够就不发上游。
+      const available = await accountAvailableCny(client, account);
+      if (available < claim.approval.estimatedMaxCny) {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: {
+            status: 'failed',
+            error: `账户本月可用额度不足（剩 ¥${available.toFixed(2)}，本次预计最高 ¥${claim.approval.estimatedMaxCny.toFixed(2)}）。`,
+          },
+        });
+        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+      }
+
+      let result;
+      try {
+        result = await executePaidTool(
+          {
+            client,
+            db: database,
+            account,
+            dossier,
+            runId: input.runId,
+            context: {},
+            vault: options.vault,
+          },
+          claim.approval.tool,
+          claim.approval.args ?? {},
+        );
+      } catch (error) {
+        const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: { status: 'failed', error: message.slice(0, 300) },
+        });
+        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+      }
+      const patched = await patchApproval(client, {
+        account,
+        dossier,
+        runId: input.runId,
+        approvalId: claim.approval.id,
+        autonomy: claim.autonomy,
+        patch:
+          result.ok === false
+            ? {
+                status: 'failed',
+                error: result.text.slice(0, 300),
+                ...(result.cost ? { cost: result.cost } : {}),
+              }
+            : {
+                status: 'executed',
+                resultSummary: result.resultSummary ?? result.text.slice(0, 300),
+                cost: result.cost ?? { value: null, known: false },
+              },
+      });
+      return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+    }),
+  );
 
   /** 轨迹：时间轴范围变化就取；改动以后由事件提示重取。 */
   app.get('/v1/creative/worlds/:dossierId/tracks', (c) => {

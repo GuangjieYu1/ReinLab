@@ -36,6 +36,9 @@ import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
 import { registerSettingsApi } from "./settings-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
 import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
+import { mirrorRootOf, vaultRootOf } from "../creative/vault/files";
+import { sharedKimodoRunner } from "../creative/vault/kimodo";
+import type { CompanionVaultDeps } from "../creative/companion-vault-tools";
 
 export async function createApp(options: {
   pool: pg.Pool;
@@ -254,11 +257,26 @@ export async function createApp(options: {
     pdfFontFile: options.pdfFontFile,
     offlineFetch: options.offlineFetch,
   });
+  // 49：04 素材 / 出图 / 出片共用同一套依赖；没配某项时工具自己说人话不可用。
+  const kimodoRunner = options.creativeVault?.kimodoRunner ?? sharedKimodoRunner();
+  const companionVault: CompanionVaultDeps = {
+    root: vaultRootOf(options.creativeVault?.root),
+    mirrorRoot: mirrorRootOf(options.creativeVault?.mirrorRoot),
+    ...(options.creativeVault?.vision ? { vision: options.creativeVault.vision } : {}),
+    ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+    ...(options.creativeVault?.polyhaven ? { polyhaven: options.creativeVault.polyhaven } : {}),
+    ...(options.creativeVault?.download ? { download: options.creativeVault.download } : {}),
+    ...(options.creativeVault?.downloadFn ? { downloadFn: options.creativeVault.downloadFn } : {}),
+    ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),
+    ...(options.video ? { video: options.video } : {}),
+    ...(kimodoRunner ? { kimodoRunner } : {}),
+  };
   registerVaultApi(app, database, {
     ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
     ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
     ...(options.creativeVault ?? {}),
+    kimodoRunner,
   });
   registerCreativeApi(app, database, {
     ...(options.creativeRouteInference ? { routeInference: options.creativeRouteInference } : {}),
@@ -273,6 +291,7 @@ export async function createApp(options: {
     ...(options.creativeOverpass ? { overpass: options.creativeOverpass } : {}),
     ...(options.creativeAssistant ? { assistant: options.creativeAssistant } : {}),
     ...(options.kernel ? { kernel: options.kernel } : {}),
+    vault: companionVault,
   });
   app.post("/v1/approvals/:id/decide", async (c) => {
     // 群研的四张卡由群研服务自己处理：它要改运行状态，并在事务外把负责人续起来。
@@ -331,6 +350,7 @@ export async function createApp(options: {
               ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
               ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
               ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+              vault: companionVault,
             },
           }
         : {}),
@@ -353,16 +373,14 @@ export async function createApp(options: {
       db: database,
       now: () => Math.floor(Date.now() / 1000),
       dispatch: options.kernelTools.dispatch,
-      ...(options.creativeDownload || options.creativeWeb || options.creativeVision
-        ? {
-            creativeTools: {
-              db: database,
-              ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
-              ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
-              ...(options.creativeVision ? { vision: options.creativeVision } : {}),
-            },
-          }
-        : {}),
+      // 49：即使没配下载/联网/视觉，也把 04 素材与出图/出片依赖接上；缺项由工具自己说不可用。
+      creativeTools: {
+        db: database,
+        ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
+        ...(options.creativeWeb ? { web: options.creativeWeb } : {}),
+        ...(options.creativeVision ? { vision: options.creativeVision } : {}),
+        vault: companionVault,
+      },
       // 研究插件在步骤边界来取待送消息：控制面只读，送达由会话里出现消息确认。
       ...(options.swarm
         ? {
