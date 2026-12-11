@@ -13,7 +13,7 @@ import type { EmbedProps } from './embed';
 import { fileUrl } from './PersonLook';
 import { recordShot, Viewport3, type Doll, type Mark, type Scene3, type ViewportHandle } from './Viewport3';
 import { catalogOf, kimodoMotionOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
-import type { Catalog, CameraKey, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { Catalog, CameraKey, Motion, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { Face } from './LiveVault';
 import './video-live.css';
 
@@ -135,6 +135,55 @@ function useTakeRefs(adapter: CreativeAdapter, shotId: string | null) {
 
 const bindName = (b?: Bound) => b?.ok ? b.name : null;
 const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
+/**
+ * 50：候选失败的原始字符串（常见是 Seedance 返回的 JSON）解析成一句人话。
+ * 认不出 JSON 就原样返回；错误体里没有人的话就退回 HTTP 状态或截断原文。
+ */
+export function humanError(raw: string | null | undefined, limit = 160): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const pick = (o: unknown): string => {
+    if (!o || typeof o !== 'object') return '';
+    const x = o as Record<string, unknown>;
+    const inner = x.error && typeof x.error === 'object' ? (x.error as Record<string, unknown>) : null;
+    for (const v of [inner?.message, x.message, x.detail, x.failure, x.reason, x.error]) if (typeof v === 'string' && v.trim()) return v.trim();
+    return '';
+  };
+  if (s.startsWith('{') || s.startsWith('[')) {
+    try {
+      const msg = pick(JSON.parse(s));
+      if (msg) return msg.length > limit ? `${msg.slice(0, limit)}…` : msg;
+      return '模型返回了错误信息（细节没法读）。可以重试一次，还不行就换个机位再出。';
+    } catch { /* 不是合法 JSON：往下按原文处理 */ }
+  }
+  return s.length > limit ? `${s.slice(0, limit)}…` : s;
+}
+
+/** 50：动作候选的简短区分后缀（引擎 + 时长 / 段数），消除同名动作分不清。 */
+function motionTag(m: Motion): string {
+  if (m.engine === 'kimodo') return `Kimodo · ${(m.segments.reduce((s, x) => s + x.durationSec, 0)).toFixed(1)}s`;
+  if (m.engine === 'mesh2motion') return `Mesh2Motion · ${m.steps.length} 段`;
+  if (m.engine === 'kalidokit') return `Kalidokit · ${(m.poses.length / 24).toFixed(1)}s`;
+  return 'Posecode';
+}
+/** 动作下拉候选的详情缓存：摘要列表不带 content，按 id 取一次详情做后缀，取不到就不加。 */
+function useMotionTags(adapter: CreativeAdapter, assets: VaultSummary[]) {
+  const [tags, setTags] = useState<Record<string, string>>({});
+  const key = assets.map(a => a.id).join(',');
+  useEffect(() => {
+    let off = false;
+    const missing = assets.filter(a => a.type === 'motion');
+    for (const a of missing) {
+      void adapter.vault.vaultAsset(a.id).then(x => {
+        if (off || x.content.type !== 'motion') return;
+        const tag = motionTag(x.content.motion);
+        setTags(t => t[a.id] === tag ? t : { ...t, [a.id]: tag });
+      }, () => { /* 详情取不到：下拉只显示名字 */ });
+    }
+    return () => { off = true; };
+  }, [adapter, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return tags;
+}
 
 export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, canvasTarget, onFocusChange, refresh: refreshTick, ...props }: BenchProps & EmbedProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
   /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
@@ -255,6 +304,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     model3d: [...new Set((wb?.prims ?? []).map(p => p.vaultModelId).filter(Boolean) as string[])],
   }), [shot?.id, shot?.cast, shot?.camera.vaultCameraId, wb?.version, wb?.prims]); // eslint-disable-line react-hooks/exhaustive-deps
   const { lists, bound, catalog, refresh: refreshBinds } = useVaultBindings(adapter, bindIds);
+  // 50：人物动作下拉的区分后缀（引擎 + 时长 / 段数）
+  const motionTags = useMotionTags(adapter, lists.motion ?? []);
   // 45：本次出片参考图（只在已保存镜头上取；提议镜头与拖动中不发 GET）
   const takeRefs = useTakeRefs(adapter, shot && !isGhost(shot.id) ? shot.id : null);
   // 切镜或切地点：清掉失效的家具选中态；重开镜头时重新核对绑定状态（回收站里恢复的资产能再次生效）
@@ -289,6 +340,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     catch (e) { const x = e as CreativeError; if (x.code === 'REVISION_STALE') { const s = await adapter.load(); setSnap(s); snapRef.current = s; const r = await adapter.ops(s.world.revision, list); setSnap(v => ({ ...v, world: { ...v.world, revision: r.revision } })); } else throw e; }
   };
   const editable = !!shot && !isGhost(shot.id) && !busy && !rec;
+  // 50：预演进度非 0 时微调滑杆锁住（在非起点拖动会错位），提示一条可点的「回到 0s 编辑」
+  const atStart = t <= 1e-4;
+  const resetT = () => { setPlaying(false); setT(0); };
+  const lockTune = (busyNow: boolean) => busyNow || !atStart;
   // 拖动中的镜头：放 ref 里同步更新（pointermove 不会立刻重渲染，松手时要拿到最新的）
   const draftRef = useRef<Shot | null>(null);
   useEffect(() => { draftRef.current = null; }, [sel]);
@@ -437,7 +492,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
             {shot.cast.map(c => <div key={c.entityId}><dt>{person(c.entityId)?.name ?? '未知'}</dt><dd>{({ stand: '站', sit: '坐', walk: '走' })[c.pose]} · {fmt(c.at)}{c.to ? ` → ${fmt(c.to)}` : ''} · 朝 {c.facing}° · {person(c.entityId)?.person?.body?.heightM ?? '?'} m{c.assetVersionId ? '' : ' · 没挂形象版本'}</dd></div>)}</dl>}
           {/* 45：机位与人物的连续微调 + 就地的公共库绑定。拖动只重绘（主视口 + 右下 PiP），松手提交一次 shot.update；提交/录制中只禁用不卸载，免得右栏跳动。 */}
           {!isGhost(shot.id) && (() => {
-            const h = room?.height ?? 3, cam = shot.camera, lock = !editable;
+            const h = room?.height ?? 3, cam = shot.camera, lock = lockTune(!editable);
             const bind = (f: () => Promise<unknown>) => void act(async () => { await f(); await loadShots(); if (shot.preview) setBindDirty(shot.id); });
             const castOp = (cast: Shot['cast'], reload = true) => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast } }]); await loadShots(); if (reload) takeRefs.reload(); });
             const camId = cam.vaultCameraId ?? '', camBind = camId ? bound[camId] : undefined, camWarn = bindWarn(camBind, '起止机位');
@@ -449,6 +504,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
               castOp([...shot.cast, { entityId: id, assetVersionId: null, at: c, facing: 0, pose: 'stand', to: null }]); };
             const free = snap.entities.filter(e => e.kind === 'person' && !shot.cast.some(c => c.entityId === e.id));
             return <section className="lv-tunes">
+              {/* 50：预演进度非 0 时滑杆锁住，给一条可点的解锁提示 */}
+              {!atStart && <div className="lv-lockhint" role="status">
+                <span>预览进度非 0s，滑块已锁定</span>
+                <button type="button" className="cw-link" disabled={!!rec} onClick={resetT}>回到 0s 编辑</button>
+              </div>}
               <div className="lv-tunes-head"><span className="rh-micro">机位</span></div>
               <Tune label="机位高度" value={cam.eye[1]} min={.2} max={Math.max(.5, h - .1)} step={.05} unit=" m" disabled={lock} onLive={v => camY('eye', v)} onDone={commit} />
               <Tune label="看向高度" value={cam.target[1]} min={0} max={h} step={.05} unit=" m" disabled={lock} onLive={v => camY('target', v)} onDone={commit} />
@@ -479,7 +539,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                   </div>
                   <label className="lv-inline"><span>动作</span><select className="lv-inline-sel" value={mid} disabled={lock} onChange={e => setMotion(e.target.value)}>
                     <option value="">自动（按走位）</option>
-                    {(lists.motion ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    {(lists.motion ?? []).map(a => <option key={a.id} value={a.id}>{a.name}{motionTags[a.id] ? ` · ${motionTags[a.id]}` : ''}</option>)}
                     {mid && !(lists.motion ?? []).some(a => a.id === mid) && <option value={mid}>{bindName(mb) ?? '已绑定（不在列表里）'}</option>}
                   </select></label>
                   {mWarn && <small className="lv-bindwarn">{mWarn}</small>}
@@ -507,7 +567,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 const s0 = scaleBase.current?.id === p.id ? scaleBase.current.s : p.s;
                 const rotY = d?.rotY ?? p.rotY ?? 0, k = d?.k ?? 1, cy = d?.c?.[1] ?? p.c[1];
                 const curH = s0[1] * k; // 当前（含临时倍率）的家具高：底面离地的上限按它算
-                const lock = busy || !!rec;
+                const lock = lockTune(busy || !!rec);
                 return <div className="lv-tunes lv-tunes-prim">
                   <Tune label="水平旋转" value={rotY} min={0} max={359} step={1} unit="°" disabled={lock}
                     onLive={v => editPrim(p.id, { rotY: Math.round(v) % 360 })} onDone={commit} />
@@ -537,7 +597,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
               <div className="cw-row"><button className="rh-btn is-solid" disabled={busy || running || !shot.preview} onClick={() => void act(async () => { const t = await adapter.drawTake(shot.id, { resolution: '480p' }); setTakes(xs => [...xs, t]); })}>出片（480p 草稿 · 约 ¥{(shot.durationSec * 0.565).toFixed(1)}）</button>
                 {!!shot.stale?.length && <small className="cw-warn">依据旧了，出片会按新的来</small>}</div>
               {mine.map(t => <figure key={t.id} className="lv-take" data-sel={shot.selectedTakeId === t.id || undefined} data-state={t.state}>
-                {t.state === 'saved' && t.url ? <video src={fileUrl(t.url)} poster={fileUrl(t.posterUrl)} controls playsInline /> : <div className="lv-takeph">{(t.state === 'queued' || t.state === 'generating') && <i className="pl-spin" />}<b>{ST[t.state]}</b>{t.failure && <small>{t.failure}</small>}</div>}
+                {t.state === 'saved' && t.url ? <video src={fileUrl(t.url)} poster={fileUrl(t.posterUrl)} controls playsInline /> : <div className="lv-takeph">{(t.state === 'queued' || t.state === 'generating') && <i className="pl-spin" />}<b>{ST[t.state]}</b>{t.failure && <small title={t.failure}>{humanError(t.failure)}</small>}</div>}
                 <figcaption><b>候选 {t.n}</b> · {t.resolution}{t.basis.draftTakeId ? ' 定稿' : ' 草稿'} · {money(t)}
                   {t.state === 'saved' && (shot.selectedTakeId === t.id ? <em> 已选用</em> : <button className="cw-link" disabled={busy} onClick={() => void act(async () => { await adapter.selectTake(shot.id, t.id); await loadShots(); })}>用这一条</button>)}
                   {t.state === 'saved' && shot.selectedTakeId === t.id && t.resolution === '480p' && <button className="cw-link" disabled={busy || running} onClick={() => void act(async () => { const n = await adapter.drawTake(shot.id, { resolution: '720p', draftTakeId: t.id }); setTakes(xs => [...xs, n]); })}>出定稿 720p（约 ¥{(shot.durationSec * 1.2).toFixed(1)}）</button>}

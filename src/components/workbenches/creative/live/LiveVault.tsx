@@ -52,6 +52,8 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
 }) {
   const vault = adapter.vault;
   const [selId, setSelId] = useState<string | null>(null), [version, setVersion] = useState(0);
+  // 50：嵌入 1000px 左画布时右侧拆解默认收起，顶栏一个「视频拆解」开关按需展开
+  const [decomposeOpen, setDecomposeOpen] = useState(!embedded);
   const [count, setCount] = useState<number | null>(null);
   const [unreadIds, setUnreadIds] = useState<Set<string>>(loadUnread);
   // 47：本机 Kimodo 状态（查看不加载模型），供右侧拆解动作微调与重新合成使用
@@ -70,10 +72,13 @@ export default function LiveVault({ adapter, canRef, worldTitle, onFace, onRefer
   // 48：解语花 focus_canvas 到某件资产：选中并重取网格（可能是刚拆出来的）
   useEffect(() => { if (canvasTarget?.face === 'vault') { if (canvasTarget.assetId) openAsset(canvasTarget.assetId); bump(); } }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (refreshTick) bump(); }, [refreshTick]);
-  const body = <div className="cr rh cw vt" data-embedded={embedded || undefined}>
-      <VaultDecompose vault={vault} browser={adapter} onDone={markNew} />
-      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }} />
-      <VaultDetail key={selId ?? 'none'} adapter={adapter} id={selId} canRef={canRef} kimodo={kimodo} kimodoErr={kimodoErr} onKimodo={loadKimodo} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} />
+  const body = <div className="cr rh cw vt" data-embedded={embedded || undefined} data-decompose={decomposeOpen || undefined} data-detail={!!selId || undefined}>
+      {/* 50：拆解栏可收起（嵌入时默认收起），不占网格宽度 */}
+      {decomposeOpen && <VaultDecompose vault={vault} browser={adapter} onDone={markNew} onCollapse={() => setDecomposeOpen(false)} />}
+      <VaultGrid vault={vault} selected={selId} version={version} unreadIds={unreadIds} onClearUnread={() => putUnread(new Set())} onOpen={openAsset} onCreated={id => { setSelId(id); bump(); }}
+        decompose={decomposeOpen} onToggleDecompose={() => setDecomposeOpen(v => !v)} />
+      {/* 50：没有选中资产就不占右栏，网格与搜索条舒展开 */}
+      {selId && <VaultDetail key={selId} adapter={adapter} id={selId} canRef={canRef} kimodo={kimodo} kimodoErr={kimodoErr} onKimodo={loadKimodo} onChanged={bump} onReferenced={onReferenced} onCarry={onCarry} onClose={() => { setSelId(null); onFocusChange?.({ assetId: null, label: null }); }} />}
     </div>;
   if (embedded) return body;
   return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="vault" onFace={f => onFace(f as Face)}
@@ -119,7 +124,7 @@ const draftOf = (m: KimodoMotion): KimodoDraft => ({ segments: m.segments.map(s 
 const sameDraft = (a: KimodoDraft, m: KimodoMotion) => JSON.stringify(draftBody(a)) === JSON.stringify(draftBody(draftOf(m)));
 const kimodoLine = (m: KimodoMotion) => `${m.frames} 帧 · ${(m.frames / (m.fps || 30)).toFixed(2)}s · seed ${m.seed} · 过渡 ${m.transitionFrames} 帧 · 步数 ${m.steps}`;
 
-function VaultDetail({ adapter, id, canRef, kimodo, kimodoErr, onKimodo, onChanged, onReferenced, onCarry }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; kimodo: KimodoStatus | null; kimodoErr: string; onKimodo: () => void; onChanged: () => void; onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void }) {
+function VaultDetail({ adapter, id, canRef, kimodo, kimodoErr, onKimodo, onChanged, onReferenced, onCarry, onClose }: { adapter: CreativeAdapter; id: string | null; canRef: boolean; kimodo: KimodoStatus | null; kimodoErr: string; onKimodo: () => void; onChanged: () => void; onReferenced: () => Promise<unknown>; onCarry: (c: Carry) => void; onClose: () => void }) {
   const vault = adapter.vault;
   // 带去使用：钉入成功但素材树没刷新出来时记下这次引用，重试只刷新、不重复钉入
   const [pinned, setPinned] = useState<{ ref: VaultRef; face: CarryFace } | null>(null), carrying = useRef(false);
@@ -166,7 +171,7 @@ function VaultDetail({ adapter, id, canRef, kimodo, kimodoErr, onKimodo, onChang
     try { await fn(); } catch (e) { setErr((e as Error).message); } finally { setBusy(''); }
   };
   if (!id) return <aside className="ad vt-right"><div className="cw-blank"><p>点中间的卡片看预览和详情。</p></div></aside>;
-  if (!asset) return <aside className="ad vt-right"><div className="cw-blank"><p>{err || '载入中…'}</p></div></aside>;
+  if (!asset) return <aside className="ad vt-right"><div className="cw-blank"><p>{err || '载入中…'}</p><button className="rh-btn" onClick={onClose}>关闭</button></div></aside>;
 
   const deleted = asset.status === 'deleted';
   const tagList = [...new Set(tags.split(/[,，\s]+/).map(t => t.trim()).filter(Boolean))].slice(0, 16);
@@ -245,13 +250,15 @@ function VaultDetail({ adapter, id, canRef, kimodo, kimodoErr, onKimodo, onChang
     }
   });
   return <aside className="ad vt-right">
-    <header className="vt-head"><b>{asset.name}</b><small>{TYPE_ZH[asset.type]} · {deleted ? '回收站' : '在用'} · 更新 {new Date(asset.updatedAt).toLocaleString()}</small></header>
+    <header className="vt-head"><b>{asset.name}</b><small>{TYPE_ZH[asset.type]} · {deleted ? '回收站' : '在用'} · 更新 {new Date(asset.updatedAt).toLocaleString()}</small>
+      <button type="button" className="vt-close" aria-label="关闭详情" title="关闭详情，回到网格" onClick={onClose}>×</button></header>
     <div className="vt-scroll">
       {stage && <div className="vt-stage-wrap">
         <VaultPreview stage={stage} playing={playing} seekTo={seekTo} onStep={setStep} onError={setErr} />
         <div className="vt-stage-bar"><button className="rh-btn" onClick={() => { setPlaying(p => !p); setSeekTo(null); }}>{playing ? '暂停' : '播放'}</button>
           {step && seq && !kim && <span className="vt-note">第 {step.index + 1} 段 · {seq.steps[step.index]?.label} · {step.t.toFixed(1)}/{step.total.toFixed(1)}s</span>}
-          {kim && <input className="vt-scrub" type="range" min="0" max="1" step="0.001" aria-label="动作进度" value={step ? Math.min(1, step.t / Math.max(.001, step.total)) : 0}
+          {/* 50：Mesh2Motion 与 Kimodo 一致，可拖到任意时刻 */}
+          {(kim || (step && seq && !kim)) && <input className="vt-scrub" type="range" min="0" max="1" step="0.001" aria-label="动作进度" value={step ? Math.min(1, step.t / Math.max(.001, step.total)) : 0}
             onChange={e => { setPlaying(false); setSeekTo(Number(e.target.value)); }} />}
           {kim && step && <span className="vt-note vt-mono">{kim.segments[step.index]?.labelZh ?? ''} · {step.t.toFixed(2)}/{step.total.toFixed(2)}s</span>}</div>
       </div>}

@@ -67,11 +67,21 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   // ── 画布联动 ──
   const [target, setTarget] = useState<CanvasTarget | null>(null);
   const nonce = useRef(0);
+  // 50：程序化切面（解语花 focus_canvas）不放橙条快门幕布，免得幕布盖住右侧解语花；一次性标记，用完即清
+  const skipShutter = useRef(false);
+  const faceRef = useRef(face); faceRef.current = face;
+  // 50：从 02 正文点实体跳到 01 世界时记下来源，给一枚「← 回到正文」的返回胶囊
+  const [returnTo, setReturnTo] = useState<{ workId: string | null; sceneId: string | null; label: string } | null>(null);
   const [toast, setToast] = useState<{ text: string; n: number } | null>(null);
   useEffect(() => { if (!toast) return; const t = window.setTimeout(() => setToast(x => x?.n === toast.n ? null : x), 2600); return () => window.clearTimeout(t); }, [toast]);
   const [tick, setTick] = useState(0);
   const bump = useCallback(() => setTick(n => n + 1), []);
-  const go = useCallback((f: CanvasFocus) => { setFace(f.face); setTarget({ ...f, nonce: ++nonce.current }); }, [setFace]);
+  const go = useCallback((f: CanvasFocus, programmaticSwitch = false) => {
+    // 只有真的换面才会触发快门；同面重复聚焦不能把标记留给下一次手动切面
+    skipShutter.current = programmaticSwitch && f.face !== faceRef.current;
+    setFace(f.face); setTarget({ ...f, nonce: ++nonce.current });
+  }, [setFace]);
+  const shutterPolicy = useCallback(() => { const skip = skipShutter.current; skipShutter.current = false; return !skip; }, []);
   const cursor = snap?.cursor;
   useEffect(() => {
     if (cursor == null) return;
@@ -79,7 +89,7 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
       if (ev.type !== 'creative.canvas') return;
       const d = ev.data;
       if (!FACES.some(x => x.id === d.face)) return;
-      go(d);
+      go(d, true);
       const name = (id?: string | null) => id ? snapRef.current?.entities.find((e: Entity) => e.id === id)?.name : undefined;
       const what = d.reason || name(d.entityId) || name(d.placeId) || '';
       setToast({ text: `解语花刚切到${FACE_ZH[d.face]}${what ? ` · ${what}` : ''}`, n: ev.seq });
@@ -104,7 +114,8 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   const refreshAutonomy = useCallback((runId?: string | null) => adapter.assistantAutonomy(runId ?? undefined).then(r => {
     autoRunId.current = r.runId; setAutonomy(r.autonomy); setApprovals(r.approvals);
   }, () => { /* 读不到就保持默认「花钱先问」，不打断对话 */ }), [adapter]);
-  useEffect(() => { void refreshAutonomy(); }, [refreshAutonomy]);
+  // 50：等快照（登录态已恢复）到了再拉 vault / 托管额度，避免整页刷新恢复登录瞬间抢发请求拿到 500
+  useEffect(() => { if (snap) void refreshAutonomy(); }, [snap != null, refreshAutonomy]); // eslint-disable-line react-hooks/exhaustive-deps
   // 世界流：新的 / 状态更新的确认卡 + 最新余额。已执行的顺手刷新左画布与素材候选。
   // 从快照游标起订（不要 0：那会让服务端把整条事件日志重放一遍）；历史卡由上面的 GET 补齐。
   // 不按首次见到的 runId 过滤：「新会话」会另开一条 run，过滤了就把新会话的卡全丢了。
@@ -155,7 +166,8 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   const loadTree = useCallback(async () => { const t = await adapter.assetTree(); setTree(t); return t; }, [adapter]);
   const [vaultList, setVaultList] = useState<VaultSummary[] | null>(null), [vaultErr, setVaultErr] = useState<string | null>(null);
   const loadVault = useCallback(() => { adapter.vault.vaultAssets({ status: 'active' }).then(r => { setVaultList(r.assets); setVaultErr(null); }, e => setVaultErr((e as Error).message)); }, [adapter]);
-  useEffect(() => { void loadTree().catch(() => {}); loadVault(); }, [loadTree, loadVault, tick]);
+  // 50：等快照到了（登录态已恢复）再拉素材树与公共库，整页刷新时不再抢发拿到瞬时 500
+  useEffect(() => { if (!snap) return; void loadTree().catch(() => {}); loadVault(); }, [loadTree, loadVault, tick, snap != null]); // eslint-disable-line react-hooks/exhaustive-deps
   const assetAt = useMemo<AssetAt>(() => {
     const local = (tree?.assets ?? []).filter(a => a.status === 'active' && a.current?.versionId);
     const pinned = new Set(local.flatMap(a => a.legacyRef?.startsWith('vault_ref:') ? [a.legacyRef.slice('vault_ref:'.length)] : []));
@@ -184,10 +196,18 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   const body = (f: CreativeFace) => f === 'world' ? <LiveWorld adapter={adapter} {...props} {...embed('world')} />
     : f === 'vault' ? <LiveVault adapter={adapter} canRef={!!snap} worldTitle={title} {...props} {...embed('vault')} onFace={f2 => go({ face: f2 })} onReferenced={async () => { await loadTree(); bump(); }} onCarry={carry} />
     : !snap ? noSnap
-    : f === 'novel' ? <LiveNovel adapter={adapter} snapshot={snap} {...props} {...embed('novel')} onWorld={s => go({ face: 'world', ...(s && s.kind !== 'leg' && s.kind !== 'rule' && s.kind !== 'mode' && s.kind !== 'edit' ? { entityId: s.id } : {}) })} onVideo={() => go({ face: 'video' })} onVault={() => go({ face: 'vault' })} />
+    : f === 'novel' ? <LiveNovel adapter={adapter} snapshot={snap} {...props} {...embed('novel')} onWorld={s => {
+        // 50：从正文点实体跳去 01 世界时记下这一场，给一枚「← 回到正文」胶囊
+        const n = focus.novel ?? {};
+        if (n.workId) setReturnTo({ workId: n.workId, sceneId: n.sceneId ?? null, label: n.label ?? '刚才的场次' });
+        go({ face: 'world', ...(s && s.kind !== 'leg' && s.kind !== 'rule' && s.kind !== 'mode' && s.kind !== 'edit' ? { entityId: s.id } : {}) });
+      }} onVideo={() => go({ face: 'video' })} onVault={() => go({ face: 'vault' })} />
     : <LiveVideo adapter={adapter} snapshot={snap} {...props} {...embed('video')} onFace={f2 => go({ face: f2 })} />;
+  // 50：返回胶囊只在「正文 → 世界」这条路上出现；作者自己切回正文就收起来
+  useEffect(() => { if (face === 'novel' || face === 'vault' || face === 'video') setReturnTo(null); }, [face]);
 
   return <BenchFrame code="CRTV" section="004" file={file} reduced={reduced} chrome={chrome} face={face} keepMounted onFace={f => setFace(f as CreativeFace)}
+    shutterPolicy={shutterPolicy}
     faces={FACES}
     strip={<>《{title}》</>}
     shutterLines={f => [`> canvas · ${f.en.toLowerCase()}`, '> companion · attached', '> ready']}
@@ -196,6 +216,8 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
       <div className="cr-shell-canvas">
         {FACES.filter(x => seen.has(x.id)).map(x => <div key={x.id} className="cr-shell-face" hidden={x.id !== face}>{body(x.id)}</div>)}
         {toast && <button type="button" className="cr-shell-toast" role="status" onClick={() => setToast(null)} title="点一下关掉">{toast.text}</button>}
+        {returnTo && face === 'world' && <button type="button" className="cr-shell-back" onClick={() => go({ face: 'novel', workId: returnTo.workId, sceneId: returnTo.sceneId })}
+          title={`回到正文《${returnTo.label}》`}>← 回到正文{returnTo.label ? ` · ${returnTo.label}` : ''}</button>}
       </div>
       <aside className="cr-shell-dock" aria-label="解语花">
         {autoErr && <p className="cw-ad-err" role="alert">{autoErr}</p>}

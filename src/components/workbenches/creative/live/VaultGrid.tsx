@@ -24,9 +24,11 @@ const MANUAL: { type: 'character' | 'scene' | 'motion' | 'camera'; content: Vaul
   { type: 'camera', content: { type: 'camera', keys: [{ frame: 0, position: [0, 1.5, 4], target: [0, 1, 0] }, { frame: 71, position: [2.5, 1.8, 3], target: [0, 1, 0] }] } },
 ];
 
-export default function VaultGrid({ vault, selected, version, unreadIds, onOpen, onCreated, onClearUnread }: {
+export default function VaultGrid({ vault, selected, version, unreadIds, onOpen, onCreated, onClearUnread, decompose, onToggleDecompose }: {
   vault: VaultAdapter; selected: string | null; version: number; unreadIds: Set<string>;
   onOpen: (id: string) => void; onCreated: (id: string) => void; onClearUnread: () => void;
+  /** 50：左拆解栏状态，顶栏一个开关（嵌入小画布时默认收起）。 */
+  decompose: boolean; onToggleDecompose: () => void;
 }) {
   const [type, setType] = useState<VaultType | ''>(''), [status, setStatus] = useState<'active' | 'deleted'>('active');
   const [list, setList] = useState<VaultSummary[] | null>(null), [err, setErr] = useState('');
@@ -49,6 +51,7 @@ export default function VaultGrid({ vault, selected, version, unreadIds, onOpen,
   const motionLine = (id: string) => lines[id] ?? '';
   const reload = useCallback(() => {
     setErr('');
+    // 50：重取期间保留上一份列表（切分类 / 回收站不闪「还没有公共资产」）；只有首次 list === null 才显示读取中
     vault.vaultAssets({ ...(type ? { type } : {}), status }).then(r => setList(r.assets), e => { setList([]); setErr((e as Error).message); });
   }, [vault, type, status]);
   useEffect(() => { reload(); }, [reload, version]);
@@ -96,7 +99,12 @@ export default function VaultGrid({ vault, selected, version, unreadIds, onOpen,
         <button className="rh-btn" disabled={!!busy || !query.trim()} onClick={() => void searchLocal()}>搜本库</button>
         {hits && <button className="rh-btn" disabled={!!busy} onClick={() => void searchWeb()}>{busy === 'web' ? '联网中…' : '联网搜 Poly Haven'}</button>}
       </div>
-      <div className="cw-bar-acts"><button className="rh-btn is-solid" onClick={() => setCreating(v => !v)}>＋ 新建</button></div>
+      <div className="cw-bar-acts">
+        <button className="rh-btn vt-decomp-toggle" aria-pressed={decompose} onClick={onToggleDecompose} title={decompose ? '收起左侧视频拆解，把宽度还给网格' : '展开左侧视频拆解（拉视频、选轨道、拆成分轨资产）'}>
+          {decompose ? '收起拆解' : '视频拆解'}
+        </button>
+        <button className="rh-btn is-solid" onClick={() => setCreating(v => !v)}>＋ 新建</button>
+      </div>
     </header>
     <div className="vt-grid-wrap">
       <div className="vt-filters">

@@ -10,9 +10,11 @@ import './engineering/motion.css';
 
 export type FrameFace = { id: string; label: string; en: string; badge?: number; locked?: boolean };
 
-export default function BenchFrame({ code, section, faces, face, onFace, chrome, reduced, file, strip, tools, status, shutterLines, keepMounted, children }: {
+export default function BenchFrame({ code, section, faces, face, onFace, chrome, reduced, file, strip, tools, status, shutterLines, keepMounted, shutterPolicy, children }: {
   code: string; section: string; faces: FrameFace[]; face: string; onFace: (id: string) => void; chrome: BenchChrome; reduced: boolean; file: number;
   /** 48：内容自己管切面（创作台统一外壳）：切面只放快门，不重挂内容，右栏对话不断。 */ keepMounted?: boolean;
+  /** 50：切面要不要放快门。程序化切面（解语花 focus_canvas）返回 false，免得幕布盖住右栏对话。默认放。 */
+  shutterPolicy?: (nextFace: string) => boolean;
   strip?: ReactNode; tools?: ReactNode; status: ReactNode; shutterLines?: (face: FrameFace) => string[]; children: ReactNode;
 }) {
   const current = faces.find(f => f.id === face)!;
@@ -20,7 +22,8 @@ export default function BenchFrame({ code, section, faces, face, onFace, chrome,
   // 切面快门：face 每变一次挂一块新的快门（首次进入不放，进入工作台的转场已经覆盖）。
   const [shutter, setShutter] = useState(0);
   const first = useRef(face);
-  useEffect(() => { if (face !== first.current) { first.current = face; setShutter(n => n + 1); } }, [face]);
+  const policy = useRef(shutterPolicy); policy.current = shutterPolicy;
+  useEffect(() => { if (face !== first.current) { first.current = face; if (policy.current?.(face) !== false) setShutter(n => n + 1); } }, [face]);
   // 面签下的指示条：滑到当前面。
   const tabs = useRef<HTMLDivElement>(null), bar = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {

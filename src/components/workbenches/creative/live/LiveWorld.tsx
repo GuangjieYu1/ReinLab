@@ -55,6 +55,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
   const [t, setT] = useState(0), [edits, setEdits] = useState<EditFeatures>(EMPTY_FC);
   const [sel, setSel] = useState<Sel | null>(null), [selConfRaw, setSelConf] = useState<CreativeConflict | null>(null);
   const [tab, setTab] = useState<Tab>(embedded ? 'check' : 'assistant'), [form, setForm] = useState<FormKind | null>(null);
+  // 50：嵌入 1000px 左画布时第 3 栏（检查 / 待确认）默认收起，顶栏一个低调按钮按需展开；点实体时自动展开
+  const [sideOpen, setSideOpen] = useState(!embedded);
   const [draw, setDraw] = useState<DrawMode | null>(null);
   // 1D：画在看板上的那条提议、它的预览；AI 正在看什么
   const [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
@@ -361,6 +363,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
 
   const pick = (s: Sel) => {
     setSel(s); setTab('detail'); setForm(null);
+    if (embedded) setSideOpen(true); // 50：点实体时把收起的细节栏优雅展开
     if (s.kind === 'event') { const e = look.events.get(s.id); fly(placeAt(e?.placeId)); if (e?.start.t != null) setT(e.start.t); }
     else if (s.kind === 'place') fly(placeAt(s.id));
     else if (s.kind === 'leg') fly((legs.get(s.id)?.path?.coordinates ?? []) as LngLat[]);
@@ -395,11 +398,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
   const onMapPick = (m: MapPick) => pick({ kind: m.kind, id: m.id } as Sel);
   const pickConflict = (c: CreativeConflict | null) => {
     setSelConf(c); if (!c) return;
+    if (embedded) setSideOpen(true);
     const coords = [...c.eventIds.flatMap(id => placeAt(look.events.get(id)?.placeId)), ...(c.legIds ?? []).flatMap(id => (legs.get(id)?.path?.coordinates ?? []) as LngLat[])];
     fly(coords);
     const first = c.eventIds.map(id => look.events.get(id)?.start.t).find(x => x != null); if (first != null) setT(first);
   };
-  const openForm = (f: FormKind) => { setForm(f); setTab('form'); };
+  const openForm = (f: FormKind) => { setForm(f); setTab('form'); if (embedded) setSideOpen(true); };
   const editSel = (s: Sel) => openForm(s.kind === 'event' ? { kind: 'event', id: s.id } : s.kind === 'person' ? { kind: 'entity', entityKind: 'person', id: s.id } : s.kind === 'place' ? { kind: 'entity', entityKind: 'place', id: s.id }
     : s.kind === 'mode' ? { kind: 'mode', id: s.id } : s.kind === 'rule' ? { kind: 'rule', id: s.id } : { kind: 'edit', id: s.id });
   const removeSel = (s: Sel) => {
@@ -444,12 +448,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
   const net = snap?.world.network;
   const add = (label: string, f: () => void) => !readOnly && <button className="cw-xp-add" onClick={f} title={label}>＋</button>;
   const sections: ExplorerSection[] = snap ? [
-    { id: 'people', title: '人物', count: persons.length, actions: add('新建人物', () => openForm({ kind: 'entity', entityKind: 'person' })), body: <div className="dv-xp-list">{persons.map(p => <button key={p.id} aria-current={sel?.id === p.id || undefined} onClick={() => pick({ kind: 'person', id: p.id })}>
+    { id: 'people', title: '人物', count: persons.length, actions: add('新建人物', () => openForm({ kind: 'entity', entityKind: 'person' })), body: <div className="dv-xp-list">{persons.map(p => <button key={p.id} aria-current={sel?.id === p.id || undefined} title={p.name} onClick={() => pick({ kind: 'person', id: p.id })}>
       <b>{p.name}{flags.people.has(p.id) && <i className="cw-dot" data-sev={flags.people.get(p.id)} />}</b><small>{(() => { const s = posMap.get(p.id); return s?.state === 'unknown' ? '位置未定' : s?.state === 'dead' ? '已故' : s?.state === 'move' ? '在路上' : s?.state === 'at' ? look.entities.get(look.events.get(s.eventId!)?.placeId ?? '')?.name ?? '在场' : '—'; })()}</small></button>)}</div> },
     { id: 'places', title: '地点', count: places.length, grow: true, actions: add('新建地点', () => openForm({ kind: 'entity', entityKind: 'place' })),
       body: <Tree nodes={[...placeTree(null), ...orphan.map(p => ({ name: p.name, path: p.id, ext: '地' }))]} active={sel?.kind === 'place' ? sel.id : undefined} onOpen={id => { if (look.entities.has(id)) pick({ kind: 'place', id }); }} /> },
     { id: 'modes', title: '交通方式', count: snap.modes.length, folded: true, actions: add('新建交通方式', () => openForm({ kind: 'mode' })), body: <div className="dv-xp-list">{snap.modes.map(m => <button key={m.id} onClick={() => pick({ kind: 'mode', id: m.id })}><b>{m.name}</b><small>{m.kmPerHour} km/h</small></button>)}</div> },
-    { id: 'rules', title: '规则', count: snap.rules.length, folded: true, actions: add('新建规则', () => openForm({ kind: 'rule' })), body: <div className="dv-xp-list">{snap.rules.map(r => <button key={r.id} onClick={() => pick({ kind: 'rule', id: r.id })}><b>{r.text}</b><small>{r.machine ? '程序能判' : '未覆盖'}</small></button>)}</div> },
+    { id: 'rules', title: '规则', count: snap.rules.length, folded: true, actions: add('新建规则', () => openForm({ kind: 'rule' })), body: <div className="dv-xp-list">{snap.rules.map(r => <button key={r.id} onClick={() => pick({ kind: 'rule', id: r.id })}><b title={r.text}><span className="cw-ell">{r.text}</span></b><small>{r.machine ? '程序能判' : '未覆盖'}</small></button>)}</div> },
     { id: 'edits', title: '改造层', count: snap.edits.length, folded: snap.edits.length > 4, actions: add('新建改造层', () => openForm({ kind: 'edit' })), body: <div className="dv-xp-list">{snap.edits.map(e => <button key={e.id} onClick={() => pick({ kind: 'edit', id: e.id })}><b>{e.title}{e.needsRemap && <i className="cw-dot" data-sev="suspect" />}</b><small>{e.valid.from?.label ?? '一直'} 起</small></button>)}</div> },
     { id: 'net', title: '底图与路网', folded: quietMap || !!snap.world.network.sources.length, body: <div className="cw-net">
       <div className="cw-seg" role="group" aria-label="底图">{([['real', '真实地图'], ['blank', '空白纸面']] as const).map(([k, l]) => <button key={k} aria-pressed={(k === 'real') === showReal} disabled={readOnly || busy || snap.world.basemap.kind === 'generated'} onClick={() => k === 'real' ? openReal() : setBasemap(k)}>{l}</button>)}</div>
@@ -561,7 +565,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
   if (face === 'video' && snap) return <LiveVideo adapter={adapter} snapshot={snap} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('video')} onFace={f => { setFace(f); if (f === 'world') void reload(); }} />;
   if (face === 'novel' && snap) return <LiveNovel adapter={adapter} snapshot={snap} initial={novelTarget} file={file} reduced={reduced} chrome={chrome} dossier={dossier} dock={dock('novel')} onWorld={s => { setFace('world'); if (s) pick(s); void reload(); }} onVideo={() => setFace('video')} onVault={() => setFace('vault')} />;
 
-  const body = <div className="cr rh cw" data-embedded={embedded || undefined}>
+  const body = <div className="cr rh cw" data-embedded={embedded || undefined} data-side={sideOpen || undefined}>
       <Explorer key={`${snap ? 'ready' : 'loading'}:${xpView}:${assetTree ? 1 : 0}:${deletedAssets.length ? 1 : 0}`} code="CRTV" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} title="world/"
         sections={xpView === 'assets' ? assetSections : sections}
         views={[{ id: 'files', label: '资源管理器', icon: <svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z" /><path d="M14 3v5h5" /></svg> },
@@ -573,6 +577,11 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
           <div className="cr-work"><small>WORLD · 以地图为主</small><strong>《{title}》</strong><span>{snap ? `${places.length} 个地点 · ${snap.events.length} 条事件 · ${snap.legs.length} 段行程` : '载入中…'}</span></div>
           {snap && <div className="cw-bar-acts">
             {works.length > 0 && <select className="cw-aswork" aria-label="按作品看" value={asWork ?? ''} onChange={e => { setViewing(null); setAsWork(e.target.value || null); setSel(null); }}><option value="">看草稿（共享世界观）</option>{works.map(w => <option key={w.id} value={w.id}>按《{w.title}》看</option>)}</select>}
+            {/* 50：嵌入时右栏默认收起，这个低调开关按需展开（检查 / 待确认 / 细节） */}
+            {embedded && <button className="rh-btn cw-side-toggle" aria-pressed={sideOpen} onClick={() => setSideOpen(v => !v)}
+              title={sideOpen ? '收起检查与细节，把宽度还给世界视图' : '展开检查、待确认与实体细节'}>
+              检查 / 细节{hard + sus > 0 && <em data-sev={hard ? 'hard' : 'suspect'}>{hard + sus}</em>}
+            </button>}
             {!readOnly && <button className="rh-btn" onClick={() => openForm({ kind: 'event', personId: sel?.kind === 'person' ? sel.id : undefined })}>＋ 事件</button>}</div>}
         </header>
         {viewing != null && <div className="cw-banner">正在只读查看 v{viewing}（历史版本不做检查）<button className="rh-btn" onClick={() => setViewing(null)}>回到草稿</button></div>}
@@ -605,7 +614,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
               marks={board || aiMarks ? { ...(board?.marks ?? { ghost: new Set(), old: new Set(), hi: new Set() }), ai: aiMarks?.evIds ?? new Set() } : undefined} />
           </div>}
       </section>
-      <aside className="cw-side" aria-label="检查与待确认">
+      {sideOpen && <aside className="cw-side" aria-label="检查与待确认">
         <nav className="cw-tabs" role="tablist">
           <button role="tab" aria-selected={tab === 'check'} onClick={() => setTab('check')}>检查<em data-sev={hard ? 'hard' : sus ? 'suspect' : undefined}>{hard + sus || ''}</em></button>
           <button role="tab" aria-selected={tab === 'props'} onClick={() => setTab('props')}>待确认<em>{pending || ''}</em></button>
@@ -614,6 +623,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
           {!embedded && <button role="tab" aria-selected={tab === 'assistant'} onClick={() => setTab('assistant')}>顾问</button>}
           {selAsset && <button role="tab" aria-selected={tab === 'asset'} onClick={() => setTab('asset')}>素材</button>}
           {form && <button role="tab" aria-selected={tab === 'form'} onClick={() => setTab('form')}>编辑</button>}
+          {embedded && <button role="tab" className="cw-side-close" aria-label="收起细节栏" title="收起，把宽度还给世界视图" onClick={() => setSideOpen(false)}>×</button>}
         </nav>
         <div className="cw-side-body">
           {!snap ? null
@@ -640,7 +650,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
             : <p className="cw-muted cw-pane">在地图、时间轴或左栏里点一个东西看详情。</p>}
         </div>
         {selConf && tab !== 'check' && <button className="cw-confbar" data-sev={selConf.severity} onClick={() => setTab('check')}>{selConf.severity === 'hard' ? '确定冲突' : '疑似'} · {KIND_ZH[selConf.kind] ?? ''} · 回到检查</button>}
-      </aside>
+      </aside>}
     </div>;
   if (embedded) return body;
   return <BenchFrame code="CRTV" section="004" file={file} reduced={reduced} chrome={chrome} face="world" onFace={f => { if (f === 'novel' || f === 'video' || f === 'vault') setFace(f); }}
