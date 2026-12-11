@@ -104,7 +104,8 @@ const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「目标澄清」研究员�
 - materialTypes 只能从 syllabus、textbook、video、github、corpus 中选。
 - queries 给 4–8 条英文为主的检索式（可含中文），面向课程大纲、讲义、经典教材、课程视频、实战仓库；不要带 site: 前缀。
 - 当目标、基础、约束都已明确时 ready=true，reply 里请用户确认或编辑契约后交给群研。
-只输出 JSON：{"reply":"给用户的中文回复","contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"ready":false}`;
+- subject 给出简短凝练的中文课程名（2–18 字，如「数论」「古苏美尔语」「测度论概率与数理统计」）；若尚不明确可留空。
+只输出 JSON：{"subject":"","reply":"给用户的中文回复","contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"ready":false}`;
 
 const MAP_SYSTEM = `你是 ReinLab 课程总设计师。基于用户已确认的名校大纲、保留材料池和用户基础，聚合生成一张「专属技能地图」。
 要求：
@@ -153,6 +154,33 @@ export interface CurriculumLearningOptions {
   store: CurriculumStore;
   models: ModelService;
   now?: () => Date;
+  /** 当新课程从空标题推断出明确学科名时，同步回写 ReinLab 档案标题（仅覆盖占位标题）。 */
+  onSubjectResolved?: (
+    accountId: string,
+    dossierId: string,
+    subject: string,
+  ) => Promise<void>;
+}
+
+const isPlaceholderSubject = (value: string): boolean =>
+  !value.trim() || /^未命名(?:学习|课程|档案)/.test(value.trim());
+
+function inferSubjectFromText(
+  candidate: unknown,
+  userText: string,
+  goal: string,
+): string {
+  const fromModel = text(candidate, 40).replace(/[「」《》""'']/g, "").trim();
+  if (fromModel && !isPlaceholderSubject(fromModel)) return fromModel;
+  const src = `${userText}\n${goal}`;
+  const m = src.match(
+    /(?:想(?:系统)?学(?:习)?|系统学习|学习主题[：:])\s*[「《"']?([^，。,.!！?？\n」》"']{2,22})/,
+  );
+  if (m && m[1]) {
+    const cleaned = m[1].replace(/^(?:一下|一门|关于)/, "").trim();
+    if (cleaned.length >= 2) return cleaned;
+  }
+  return "";
 }
 
 export interface ClarifyResult {
@@ -538,6 +566,7 @@ export function extractPdfText(buffer: Buffer): {
 export class CurriculumLearningService {
   private readonly store: CurriculumStore;
   private readonly models: ModelService;
+  private readonly onSubjectResolved?: CurriculumLearningOptions["onSubjectResolved"];
 
   constructor(options: CurriculumLearningOptions) {
     if (!options?.store || !options?.models)
@@ -548,6 +577,7 @@ export class CurriculumLearningService {
       );
     this.store = options.store;
     this.models = options.models;
+    this.onSubjectResolved = options.onSubjectResolved;
   }
 
   private view(project: CurriculumProject): CurriculumPublicView {
@@ -610,6 +640,7 @@ export class CurriculumLearningService {
       });
       const content = result.content;
       const reply = text(content.reply, 4_000) || "（模型未给出回复文本）";
+      let resolvedSubject = "";
       const project = await this.store.mutate(accountId, dossierId, (current) => {
         if (current.revision !== base.revision)
           throw new ApiFailure(
@@ -636,9 +667,23 @@ export class CurriculumLearningService {
           );
           current.searchContract = contract;
         }
+        if (isPlaceholderSubject(current.subject)) {
+          const inferred = inferSubjectFromText(
+            content.subject,
+            userText,
+            current.searchContract.goal,
+          );
+          if (inferred) {
+            current.subject = inferred;
+            resolvedSubject = inferred;
+          }
+        }
         current.clarify.ready = !!content.ready;
         current.updatedAt = nowIso();
       });
+      if (resolvedSubject && this.onSubjectResolved) {
+        await this.onSubjectResolved(accountId, dossierId, resolvedSubject).catch(() => {});
+      }
       return {
         reply,
         searchContract: project.searchContract,
@@ -656,6 +701,7 @@ export class CurriculumLearningService {
     idempotencyKey?: string,
   ): Promise<{ project: CurriculumPublicView }> {
     return this.idempotent(accountId, dossierId, "contract", idempotencyKey, async () => {
+      let resolvedSubject = "";
       const project = await this.store.mutate(accountId, dossierId, (current) => {
         const raw = isRecord(input.contract) ? input.contract : input;
         const contract = normalizeSearchContract(raw);
@@ -663,6 +709,17 @@ export class CurriculumLearningService {
           MATERIAL_TYPES.includes(type),
         );
         current.searchContract = contract;
+        if (isPlaceholderSubject(current.subject)) {
+          const inferred = inferSubjectFromText(
+            isRecord(raw) ? raw.subject : "",
+            current.clarify.messages.find((m) => m.role === "user")?.content ?? "",
+            contract.goal,
+          );
+          if (inferred) {
+            current.subject = inferred;
+            resolvedSubject = inferred;
+          }
+        }
         const profile = ensureLearnerProfile(current);
         if (contract.background) profile.priorSummary = text(contract.background, 400);
         const inferred = inferDepthAndDifficulty({ searchContract: contract });
@@ -682,6 +739,9 @@ export class CurriculumLearningService {
           current.step = Math.max(current.step, 2) as CurriculumProject["step"];
         }
       });
+      if (resolvedSubject && this.onSubjectResolved) {
+        await this.onSubjectResolved(accountId, dossierId, resolvedSubject).catch(() => {});
+      }
       return { project: this.view(project) };
     });
   }

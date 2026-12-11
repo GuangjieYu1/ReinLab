@@ -410,9 +410,13 @@
 .curr-host .curr-slide-el.curr-el-text p,.curr-host .curr-slide-el.curr-el-text ul,.curr-host .curr-slide-el.curr-el-text ol{margin:0;line-height:1.3}
 .curr-host .curr-slide-el.curr-el-shape{pointer-events:none}
 /* Quiz 覆盖层 */
-.curr-host .curr-quiz-layer{position:absolute;inset:0;overflow:auto;background:var(--rh-white);display:grid;align-content:start;gap:14px;padding:24px 28px}
+.curr-host .curr-quiz-layer{position:absolute;inset:0;overflow:auto;background:var(--rh-white);display:grid;align-content:start;gap:14px;padding:22px 26px 40px}
 .curr-host .curr-quiz-layer h3{margin:0;font:800 17px/1.3 var(--rh-f-display);font-stretch:112%}
 .curr-host .curr-quiz-q{display:grid;gap:10px}
+.curr-host .curr-quiz-prompt{display:flex;align-items:baseline;gap:6px;font:600 14px/1.65 var(--rh-f-ui);color:var(--rh-ink)}
+.curr-host .curr-quiz-num{flex:none;font:700 13px/1.65 var(--rh-f-mono);color:var(--rh-accent)}
+.curr-host .curr-quiz-qbody{min-width:0;flex:1}
+.curr-host .curr-quiz-qbody p{margin:0;font:600 14px/1.65 var(--rh-f-ui);color:var(--rh-ink)}
 .curr-host .curr-quiz-q p{margin:0;font:600 14px/1.65 var(--rh-f-ui);color:var(--rh-ink)}
 .curr-host .curr-quiz-opts{display:grid;gap:6px}
 .curr-host .curr-quiz-opt{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border:1.5px solid var(--rh-line);background:var(--rh-white);text-align:left;cursor:pointer;font:400 13.5px/1.65 var(--rh-f-ui);color:var(--rh-ink);transition:border-color 120ms}
@@ -428,7 +432,7 @@
 .curr-host .curr-quiz-submit:disabled{opacity:.38;cursor:default}
 
 /* Interactive html frame */
-.curr-host .curr-interact-frame{width:100%;height:100%;border:0}
+.curr-host .curr-interact-frame{flex:1 1 0;width:100%;height:100%;min-height:0;border:1px solid var(--rh-line);background:#ffffff;display:block}
 
 /* 幻灯片进度轨 */
 .curr-host .curr-stage-trail{padding:8px 14px;border-top:1px solid var(--rh-line);background:var(--rh-paper);display:flex;gap:4px;align-items:center}
@@ -2438,7 +2442,7 @@
 .curr-host .curr-stage>.curr-stage-nav,.curr-host .curr-stage>.curr-stage-foot,.curr-host .curr-stage>.curr-stage-genbar,.curr-host .curr-stage>.curr-vbar{flex:none}
 .curr-host .curr-stage>.curr-gen-empty{flex:1 1 0;min-height:0}
 .curr-host .curr-proj{position:relative;flex:1 1 0;min-height:0;display:flex;background:var(--rh-paper-2)}
-.curr-host .curr-proj>.curr-slide-wrap{flex:1 1 0;min-width:0;height:auto}
+.curr-host .curr-proj>.curr-slide-wrap{flex:1 1 0;min-width:0;min-height:0;height:100%;align-self:stretch}
 .curr-host .curr-proj[data-has="1"]{padding:12px;background:radial-gradient(ellipse at 50% 45%,var(--rh-paper) 0,var(--rh-paper-2) 70%)}
 .curr-host .curr-proj[data-has="1"]>.curr-slide-wrap{background:transparent}
 .curr-host .curr-proj-c{position:absolute;z-index:2;width:16px;height:16px;pointer-events:none;opacity:.65}
@@ -3334,3 +3338,77 @@
 .curr-host .curr-shell {
   grid-template-columns: minmax(0, 1fr);
 }
+
+/* ── 幻灯片扩展元素：LaTeX 公式、表格、线段、聚焦高亮（Spotlight / Laser） ── */
+.curr-host .curr-slide-el.curr-el-latex{
+  pointer-events:auto;user-select:text;-webkit-user-select:text;
+  display:flex;align-items:center;justify-content:center;overflow:visible;
+}
+.curr-host .curr-slide-el.curr-el-latex[data-align="left"]{justify-content:flex-start}
+.curr-host .curr-slide-el.curr-el-latex[data-align="right"]{justify-content:flex-end}
+.curr-host .curr-slide-el.curr-el-latex .katex-display{margin:0 !important}
+.curr-host .curr-slide-el.curr-el-table{
+  pointer-events:auto;user-select:text;-webkit-user-select:text;overflow:hidden;
+}
+.curr-host .curr-slide-table{
+  width:100%;height:100%;border-collapse:collapse;table-layout:fixed;
+  font:400 13px/1.45 var(--rh-f-ui);background:#ffffff;
+}
+.curr-host .curr-slide-table td{
+  border:1px solid #cbd5e1;padding:6px 8px;vertical-align:middle;word-break:break-word;
+}
+.curr-host .curr-slide-els[data-dimmed="1"] > .curr-slide-el:not([data-focus]){
+  opacity:.26;filter:saturate(.35);transition:opacity 240ms ease,filter 240ms ease;
+}
+.curr-host .curr-slide-el[data-focus]{
+  opacity:1 !important;z-index:25;transition:all 240ms var(--rh-ease-enter);
+}
+.curr-host .curr-slide-el[data-focus="spotlight"]{
+  outline:2.5px solid var(--rh-accent);outline-offset:6px;
+  box-shadow:0 0 0 6px rgba(255,122,26,.18),0 10px 28px rgba(20,18,19,.16);
+}
+.curr-host .curr-slide-el[data-focus="laser"]{
+  outline:2px dashed #e2402a;outline-offset:5px;
+  box-shadow:0 0 0 5px rgba(226,64,42,.15);
+}
+.curr-host .curr-slide-el[data-focus="laser"]::after{
+  content:"";position:absolute;left:-14px;top:50%;width:10px;height:10px;margin-top:-5px;
+  border-radius:50%;background:#e2402a;box-shadow:0 0 12px 3px rgba(226,64,42,.75);
+  animation:curr-xt-lamp 1.1s infinite;
+}
+
+/* ── 随堂小测：简答题输入 + 评分要点 + 一键导师点评 ── */
+.curr-host .curr-quiz-prompt{font:600 14.5px/1.65 var(--rh-f-ui);color:var(--rh-ink);margin:0 0 10px}
+.curr-host .curr-quiz-prompt p{display:inline;margin:0}
+.curr-host .curr-quiz-ta{
+  width:100%;min-height:96px;padding:10px 12px;border:1.5px solid var(--rh-line);
+  background:var(--rh-white);color:var(--rh-ink);font:400 13.5px/1.7 var(--rh-f-ui);resize:vertical;
+}
+.curr-host .curr-quiz-ta:focus{outline:none;border-color:var(--rh-ink)}
+.curr-host .curr-quiz-ta:disabled{background:var(--rh-paper);color:var(--rh-ink-2)}
+.curr-host .curr-quiz-md{margin-top:6px;line-height:1.7}
+.curr-host .curr-quiz-rubric{
+  margin-top:10px;padding:8px 10px;border:1px dashed var(--rh-line);background:var(--rh-white);
+  font-size:12px;line-height:1.65;color:var(--rh-ink-2);
+}
+.curr-host .curr-quiz-rubric small{
+  display:block;font:600 10px/1 var(--rh-f-mono);letter-spacing:.08em;color:var(--rh-ink-3);margin-bottom:4px;
+}
+.curr-host .curr-quiz-ask-btn{
+  margin-top:10px;padding:6px 12px;border:1.5px solid var(--rh-ink);background:var(--rh-ink);
+  color:var(--rh-paper);font:600 11.5px/1 var(--rh-f-ui);cursor:pointer;
+}
+.curr-host .curr-quiz-ask-btn:hover{background:var(--rh-accent);border-color:var(--rh-accent);color:var(--rh-ink)}
+
+/* ── 1280 宽笔记本适配 & 剧场暗房左脊条 & 密档夹标签防裁切 ── */
+.en[data-bench="CURR"] .en-tabs button > span{white-space:nowrap}
+@media (max-width:1380px){
+  .en[data-bench="CURR"] .en-tabs button{padding:0 12px 0 11px;gap:7px}
+  .en[data-bench="CURR"] .en-tabs button > b{font-size:18px}
+  .en[data-bench="CURR"] .en-tabs button > span{font-size:12px}
+  .en[data-bench="CURR"] .curr-frame-model select{max-width:140px}
+}
+.curr-host .curr-v04[data-theater="1"] .curr-spine{background:#141413}
+.curr-host .curr-v04[data-theater="1"] .curr-spine-item{background:#1d1b1c;color:#c9c6c0;border-bottom-color:#2b2928}
+.curr-host .curr-v04[data-theater="1"] .curr-spine-item[aria-current="true"]{background:var(--rh-accent);color:var(--rh-ink)}
+.curr-host .curr-folder-tab{max-width:calc(100% - 26px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

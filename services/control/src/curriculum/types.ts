@@ -470,10 +470,20 @@ export function inferDepthAndDifficulty(input: {
   else if (/进阶|熟练|多年|研究/.test(background)) priorLevel = "advanced";
   else if (/入门|一定基础|学过/.test(background)) priorLevel = "intermediate";
 
+  const hasFoundationalGap =
+    /尚未|未写过|未系统|缺.{0,8}训练|需补课|不熟|基础较弱|没接触|薄弱/.test(
+      background,
+    );
+
   let calibratedDifficulty: Difficulty = "L2";
   if (priorLevel === "zero" || targetDepth === "通识欣赏")
     calibratedDifficulty = "L1";
-  else if (priorLevel === "advanced" || targetDepth === "独立研究")
+  else if (
+    priorLevel === "advanced" ||
+    (targetDepth === "独立研究" &&
+      priorLevel === "intermediate" &&
+      !hasFoundationalGap)
+  )
     calibratedDifficulty = "L3";
 
   return { targetDepth, priorLevel, calibratedDifficulty };

@@ -3661,7 +3661,9 @@ function renderV04Stage() {
   const TYPE_TAG = { quiz: 'QUIZ', interactive: 'LAB' };
   const pad2 = (x) => String(x).padStart(2, '0');
   VOICE.viewKey = `${p.id}/${n.id}/${lesson.no}/${S.lessonPage}`;
-  VOICE.viewLines = curScene ? sceneLines(curScene) : [];
+  const lineEntries = curScene ? sceneLineEntries(curScene) : [];
+  VOICE.viewLines = lineEntries.map(x => x.text);
+  VOICE.viewMeta = lineEntries;
   if (VOICE.key !== VOICE.viewKey) VOICE.scriptOpen = false;
   const noteN = notesLoad().length;
 
@@ -3814,6 +3816,7 @@ function renderScene(scene, pg, lesson) {
   const elsBox = el('div', 'curr-slide-els');
   for (const e of (canvas.elements || [])) {
     const d = el('div', `curr-slide-el curr-el-${e.type}`);
+    if (e.id) d.dataset.elId = String(e.id);
     d.style.left = `${e.left}px`;
     d.style.top = `${e.top}px`;
     d.style.width = `${e.width}px`;
@@ -3826,6 +3829,48 @@ function renderScene(scene, pg, lesson) {
       const [vbW, vbH] = (e.viewBox && e.viewBox.length === 2) ? e.viewBox : [1, 1];
       d.innerHTML = `<svg width="${e.width}" height="${e.height}" viewBox="0 0 ${vbW} ${vbH}" preserveAspectRatio="none" style="display:block">
         <path d="${esc(e.path || `M 0 0 L ${vbW} 0 L ${vbW} ${vbH} L 0 ${vbH} Z`)}" fill="${esc(e.fill || '#e8e6e1')}"/></svg>`;
+    } else if (e.type === 'latex') {
+      if (e.color) d.style.color = e.color;
+      d.dataset.align = e.align || 'center';
+      const rendered = e.latex ? katexHtml(e.latex, true) : '';
+      d.innerHTML = rendered || (e.html ? sanitizeHtml(e.html) : `<code>${esc(e.latex || '')}</code>`);
+    } else if (e.type === 'table' && Array.isArray(e.data)) {
+      const cols = Array.isArray(e.colWidths) ? e.colWidths : [];
+      const colgroup = cols.length
+        ? `<colgroup>${cols.map(w => `<col style="width:${(Number(w) * 100).toFixed(2)}%">`).join('')}</colgroup>`
+        : '';
+      const rowsHtml = e.data.map(row => `<tr>${(row || []).map(cell => {
+        if (!cell) return '';
+        const st = cell.style || {};
+        const css = [
+          st.bold ? 'font-weight:700' : '',
+          st.color ? `color:${st.color}` : '',
+          st.backcolor ? `background:${st.backcolor}` : '',
+          st.fontsize ? `font-size:${Number(st.fontsize)}px` : '',
+          st.align ? `text-align:${st.align}` : '',
+        ].filter(Boolean).join(';');
+        const cs = cell.colspan > 1 ? ` colspan="${cell.colspan}"` : '';
+        const rs = cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : '';
+        const txt = String(cell.text ?? '');
+        const body = /\$|\\\(|\\\[/.test(txt) ? renderRichMd(txt) : esc(txt).replace(/\n/g, '<br>');
+        return `<td${cs}${rs}${css ? ` style="${esc(css)}"` : ''}>${body}</td>`;
+      }).join('')}</tr>`).join('');
+      d.innerHTML = `<table class="curr-slide-table">${colgroup}<tbody>${rowsHtml}</tbody></table>`;
+    } else if (e.type === 'line') {
+      const [sx, sy] = Array.isArray(e.start) ? e.start : [0, 0];
+      const [ex, ey] = Array.isArray(e.end) ? e.end : [Number(e.width) || 100, 0];
+      const w = Math.max(4, Math.abs(ex - sx) + 12, Number(e.width) || 0);
+      const h = Math.max(4, Math.abs(ey - sy) + 12, Number(e.height) || 0);
+      const sw = Math.max(1, Number(e.width) > 12 ? 2 : Number(e.width) || 2);
+      const stroke = esc(e.color || '#64748b');
+      const dash = e.style === 'dashed' ? ' stroke-dasharray="6 4"' : '';
+      d.style.width = `${w}px`;
+      d.style.height = `${h}px`;
+      d.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible">
+        <line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="${stroke}" stroke-width="${sw}"${dash}/></svg>`;
+    } else if (e.type === 'image' && e.src) {
+      const src = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(String(e.src)) ? String(e.src) : safeHttp(e.src);
+      if (src) d.innerHTML = `<img src="${esc(src)}" alt="" style="width:100%;height:100%;object-fit:contain;display:block">`;
     }
     elsBox.appendChild(d);
   }
@@ -3833,6 +3878,7 @@ function renderScene(scene, pg, lesson) {
   wrap.innerHTML = '';
   wrap.appendChild(frame);
   fitSlideFrame();
+  applySlideFocus(null, null);
 }
 
 function fitSlideFrame() {
@@ -3866,20 +3912,26 @@ function observeSlideWrap() {
   mo.observe(rootEl, { childList: true, subtree: true }); cleanups.push(() => mo.disconnect());
 }
 
-// quiz 场景：可交互答题
+// quiz 场景：支持选择题 + 简答题（含 KaTeX 与伴学导师一键点评）
 function renderQuizScene(wrap, content, scene) {
   const qs = content.questions || [];
+  const isShort = (q) => q.type === 'short_answer' || !(q.options || []).length;
   wrap.innerHTML = `
     <div class="curr-quiz-layer">
       <h3>${esc(scene.title || '随堂小测')}</h3>
-      ${qs.map((q, qi) => `
+      ${qs.map((q, qi) => isShort(q) ? `
+        <div class="curr-quiz-q curr-quiz-sa" data-qi="${qi}">
+          <div class="curr-quiz-prompt"><span class="curr-quiz-num">${qi + 1}.</span><div class="curr-quiz-qbody">${renderRichMd(q.question || '')}</div></div>
+          <textarea class="curr-quiz-ta" data-qi="${qi}" rows="4" placeholder="写下你的完整解答思路…（提交后对照参考解答，也可一键请伴学导师点评）"></textarea>
+          <div class="curr-quiz-result" data-qi="${qi}" hidden></div>
+        </div>` : `
         <div class="curr-quiz-q" data-qi="${qi}">
-          <p>${qi + 1}. ${esc(q.question)}</p>
+          <div class="curr-quiz-prompt"><span class="curr-quiz-num">${qi + 1}.</span><div class="curr-quiz-qbody">${renderRichMd(q.question || '')}</div></div>
           <div class="curr-quiz-opts">
             ${(q.options || []).map((o, oi) => `
               <button class="curr-quiz-opt" data-qi="${qi}" data-oi="${oi}" data-val="${esc(o.value)}">
                 <span class="curr-quiz-opt-key">${esc(o.value)}</span>
-                <span>${esc(o.label)}</span>
+                <span>${renderRichMd(o.label || '')}</span>
               </button>`).join('')}
           </div>
           <div class="curr-quiz-result" data-qi="${qi}" hidden></div>
@@ -3887,48 +3939,104 @@ function renderQuizScene(wrap, content, scene) {
       <button class="curr-quiz-submit" id="curr-quiz-submit" disabled>提交小测</button>
     </div>`;
   const answers = {};
+  const syncReady = () => {
+    const allAnswered = qs.every((q, qi) => {
+      const v = answers[String(qi)];
+      return isShort(q) ? String(v || '').trim().length >= 2 : !!v;
+    });
+    const btn = $('#curr-quiz-submit', wrap);
+    if (btn) btn.disabled = !allAnswered;
+  };
   $$('.curr-quiz-opt', wrap).forEach(b => {
     b.addEventListener('click', () => {
       const qi = b.dataset.qi;
       answers[qi] = b.dataset.val;
       $$(`.curr-quiz-opt[data-qi="${qi}"]`, wrap).forEach(x => x.setAttribute('aria-pressed', x === b ? 'true' : 'false'));
-      const allAnswered = qs.length === Object.keys(answers).length;
-      $('#curr-quiz-submit', wrap).disabled = !allAnswered;
+      syncReady();
+    });
+  });
+  $$('.curr-quiz-ta', wrap).forEach(ta => {
+    ta.addEventListener('input', () => {
+      answers[ta.dataset.qi] = ta.value;
+      syncReady();
     });
   });
   $('#curr-quiz-submit', wrap)?.addEventListener('click', () => {
-    let allOk = true;
+    let objTotal = 0, objOk = 0;
     for (const [qi, q] of qs.entries()) {
-      const correct = (q.answer || []).includes(answers[qi]);
-      if (!correct) allOk = false;
+      const res = $(`.curr-quiz-result[data-qi="${qi}"]`, wrap);
+      if (isShort(q)) {
+        const ta = $(`.curr-quiz-ta[data-qi="${qi}"]`, wrap);
+        if (ta) ta.disabled = true;
+        if (res) {
+          res.hidden = false;
+          res.innerHTML = `<div class="curr-quiz-analysis">
+            <strong>参考解答与评分要点</strong>
+            ${q.analysis ? `<div class="curr-quiz-md">${renderRichMd(q.analysis)}</div>` : ''}
+            ${q.commentPrompt ? `<div class="curr-quiz-rubric"><small>评分口径</small>${renderRichMd(q.commentPrompt)}</div>` : ''}
+            <button type="button" class="curr-quiz-ask-btn" data-qask="${qi}">让伴学导师点评我的作答 ↗</button>
+          </div>`;
+        }
+        continue;
+      }
+      objTotal++;
+      const correct = (q.answer || []).includes(answers[String(qi)]);
+      if (correct) objOk++;
       $$(`.curr-quiz-opt[data-qi="${qi}"]`, wrap).forEach(b => {
         b.disabled = true;
         const isRight = (q.answer || []).includes(b.dataset.val);
-        const isPicked = answers[qi] === b.dataset.val;
+        const isPicked = answers[String(qi)] === b.dataset.val;
         if (isRight) b.dataset.result = 'correct';
         else if (isPicked) b.dataset.result = 'wrong';
       });
-      const res = $(`.curr-quiz-result[data-qi="${qi}"]`, wrap);
       if (res) {
         res.hidden = false;
         res.innerHTML = `<div class="curr-quiz-analysis">
-          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${(q.answer || []).join('、')}</strong><br>
-          ${esc(q.analysis || '')}
+          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${esc((q.answer || []).join('、'))}</strong>
+          <div class="curr-quiz-md">${renderRichMd(q.analysis || '')}</div>
         </div>`;
       }
     }
+    $$('[data-qask]', wrap).forEach(btn => btn.addEventListener('click', () => {
+      const qi = Number(btn.dataset.qask);
+      const q = qs[qi];
+      const myAns = String(answers[String(qi)] || '').trim();
+      const prompt = `请帮我点评这道随堂小测简答题的作答：\n题目：${q.question}\n我的作答：${myAns}\n请指出对错、漏掉的边界或关键步骤，并给 1 个点拨。`;
+      askTutor('practice', prompt, `随堂小测第 ${qi + 1} 题`);
+    }));
     $('#curr-quiz-submit', wrap).disabled = true;
-    toast(allOk ? '随堂小测全对！' : '小测已提交，查看解析', allOk ? 'ok' : '');
+    const allOk = objTotal > 0 && objOk === objTotal;
+    toast(allOk ? '客观题全对！简答题可对照解析或让导师点评' : '小测已提交，请查看解析', allOk ? 'ok' : '');
   });
 }
 
-// interactive 场景：iframe 沙盒
+// interactive 场景：iframe 沙盒（解除外链 CDN 阻塞，确保无外网/慢 CDN 时也能秒开实验台）
+function unblockInteractiveHtml(rawHtml) {
+  let html = String(rawHtml || '');
+  const deferredScripts = [];
+  // 1) 外链样式（如 cdn.jsdelivr.net/katex.min.css）改为异步应用，不阻塞首次绘制
+  html = html.replace(
+    /<link\b([^>]*\brel=["']stylesheet["'][^>]*\bhref=["']https?:\/\/[^"']+["'][^>]*)>/gi,
+    (m, attrs) => /\bmedia=/i.test(attrs) ? m : `<link${attrs} media="print" onload="this.media='all'">`,
+  );
+  // 2) 外链 KaTeX 脚本改为 DOMContentLoaded 后按序异步加载，避免阻塞 <body> 解析导致白屏
+  html = html.replace(
+    /<script\b[^>]*\bsrc=["'](https?:\/\/[^"']*katex[^"']*)["'][^>]*>\s*<\/script>/gi,
+    (_m, src) => { deferredScripts.push(src); return ''; },
+  );
+  if (deferredScripts.length) {
+    const loader = `<script>(function(){var urls=${JSON.stringify(deferredScripts)};function load(i){if(i>=urls.length){if(typeof renderMathInElement==='function'){try{renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'\\\\[',right:'\\\\]',display:true},{left:'\\\\(',right:'\\\\)',display:false},{left:'$',right:'$',display:false}],throwOnError:false});}catch(e){}}return;}var s=document.createElement('script');s.src=urls[i];s.async=false;s.onload=function(){load(i+1);};s.onerror=function(){load(i+1);};document.head.appendChild(s);}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',function(){load(0);});}else{load(0);}})();</script>`;
+    html = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => `${loader}\n</head>`) : `${loader}\n${html}`;
+  }
+  return html;
+}
+
 function renderInteractiveScene(wrap, content, scene) {
   const frame = el('iframe', 'curr-interact-frame');
   frame.setAttribute('sandbox', 'allow-scripts');
   wrap.innerHTML = '';
   wrap.appendChild(frame);
-  frame.srcdoc = content.html || '';
+  frame.srcdoc = unblockInteractiveHtml(content.html || '');
 }
 
 async function saveLessonProgress(p, n, lesson) {
@@ -3981,7 +4089,7 @@ const VOICE = (() => {
   try { pref = JSON.parse(localStorage.getItem(VOICE_PREF_KEY) || '{}') || {}; } catch { pref = {}; }
   return {
     audio: null, key: '', lines: [], idx: 0, playing: false, paused: false, token: 0,
-    engine: 'tts', ttsBroken: false, handoff: false, scriptOpen: false, viewKey: '', viewLines: [],
+    engine: 'tts', ttsBroken: false, handoff: false, scriptOpen: false, viewKey: '', viewLines: [], viewMeta: [],
     voice: VOICE_OPTS.some(v => v[0] === pref.voice) ? pref.voice : '冰糖', // 旧 Tingting/Meijia/Reed 等值自动迁移
     rate: RATE_OPTS.includes(pref.rate) ? pref.rate : 1,
     auto: !!pref.auto, sfx: pref.sfx !== false,
@@ -3997,19 +4105,48 @@ function stripHtml(h) {
   d.innerHTML = sanitizeHtml(String(h || ''));
   return (d.textContent || '').replace(/\s+/g, ' ').trim();
 }
-// 本页真实教师口播稿；无 speech 时兜底朗读标题 + 文字要点
-function sceneLines(scene) {
-  const lines = (scene.actions || []).filter(a => a.type === 'speech' && a.text).map(a => a.text.trim()).filter(Boolean);
-  if (lines.length) return lines;
+// 本页真实教师口播稿 + 对应的 spotlight/laser 聚焦目标；无 speech 时兜底朗读标题 + 文字要点
+function sceneLineEntries(scene) {
   const out = [];
-  if (scene.title) out.push(scene.title);
+  let pendingEl = null, pendingFx = null;
+  for (const a of (scene.actions || [])) {
+    if ((a.type === 'spotlight' || a.type === 'laser') && a.elementId) {
+      pendingEl = String(a.elementId);
+      pendingFx = a.type;
+    } else if (a.type === 'speech' && a.text) {
+      const t = String(a.text).trim();
+      if (t) out.push({ text: t, elId: pendingEl, fx: pendingFx });
+    }
+  }
+  if (out.length) return out;
+  const fallback = [];
+  if (scene.title) fallback.push({ text: scene.title, elId: null, fx: null });
   for (const e of scene.content?.canvas?.elements || []) {
     if (e.type !== 'text') continue;
     const t = stripHtml(e.content);
-    if (t && t !== scene.title) out.push(t);
+    if (t && t !== scene.title) fallback.push({ text: t.slice(0, 500), elId: e.id || null, fx: 'spotlight' });
   }
-  for (const q of scene.content?.questions || []) if (q.question) out.push(q.question);
-  return out.map(t => t.slice(0, 500));
+  for (const q of scene.content?.questions || []) if (q.question) fallback.push({ text: q.question.slice(0, 500), elId: null, fx: null });
+  return fallback;
+}
+function sceneLines(scene) {
+  return sceneLineEntries(scene).map(x => x.text);
+}
+function applySlideFocus(elId, fx) {
+  const elsBox = $('#curr-slide-wrap .curr-slide-els');
+  if (!elsBox) return;
+  $$('[data-focus]', elsBox).forEach(n => n.removeAttribute('data-focus'));
+  if (!elId) {
+    elsBox.removeAttribute('data-dimmed');
+    return;
+  }
+  const target = $(`[data-el-id="${CSS.escape(String(elId))}"]`, elsBox);
+  if (!target) {
+    elsBox.removeAttribute('data-dimmed');
+    return;
+  }
+  elsBox.dataset.dimmed = '1';
+  target.dataset.focus = fx === 'laser' ? 'laser' : 'spotlight';
 }
 const ttsUrl = (line) => `/api/tts?voice=${encodeURIComponent(VOICE.voice)}&text=${encodeURIComponent(line)}`;
 
@@ -4050,7 +4187,18 @@ function bindVoiceBar(root) {
     e.currentTarget.setAttribute('aria-pressed', VOICE.sfx ? 'true' : 'false');
     if (VOICE.sfx) sfx('shutter');
   });
-  $$('#curr-vscript [data-li]', root).forEach(b => b.addEventListener('click', () => voicePlay(Number(b.dataset.li))));
+  $$('#curr-vscript [data-li]', root).forEach(b => {
+    b.addEventListener('click', () => voicePlay(Number(b.dataset.li)));
+    b.addEventListener('mouseenter', () => {
+      if (VOICE.playing && VOICE.key === VOICE.viewKey) return;
+      const meta = VOICE.viewMeta?.[Number(b.dataset.li)];
+      if (meta?.elId) applySlideFocus(meta.elId, meta.fx);
+    });
+    b.addEventListener('mouseleave', () => {
+      if (VOICE.playing && VOICE.key === VOICE.viewKey) return;
+      applySlideFocus(null, null);
+    });
+  });
   $$('select, input, button', $('#curr-vbar', root) || document.createElement('div')).forEach(x => x.addEventListener('keydown', (e) => {
     if (e.key === ' ' && x.tagName !== 'BUTTON') e.stopPropagation();
   }));
@@ -4079,6 +4227,12 @@ function voiceUi() {
     sc.hidden = !VOICE.scriptOpen;
     $$('[data-li]', sc).forEach(b => b.setAttribute('aria-current', on && Number(b.dataset.li) === idx ? 'true' : 'false'));
     if (VOICE.scriptOpen && on) $(`[data-li="${idx}"]`, sc)?.scrollIntoView({ block: 'nearest' });
+  }
+  if (on && !VOICE.paused && idx >= 0) {
+    const meta = VOICE.viewMeta?.[idx];
+    applySlideFocus(meta?.elId || null, meta?.fx || null);
+  } else {
+    applySlideFocus(null, null);
   }
 }
 

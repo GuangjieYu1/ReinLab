@@ -524,6 +524,25 @@ const curriculumSwarm = createCurriculumSwarm({
 const curriculumLearning = createCurriculumLearning({
   store: curriculumStore,
   models: curriculumModels,
+  onSubjectResolved: async (accountId, dossierId, subject) => {
+    await database.withAccount(accountId, async (client) => {
+      const updated = await client.query(
+        `update dossier
+            set title = $3, name_source = 'auto', version = version + 1, updated_at = now()
+          where account_id = $1 and id = $2 and bench = 'curriculum' and deletion = 'none' and name_source = 'placeholder'
+          returning version`,
+        [accountId, dossierId, subject.slice(0, 200)],
+      );
+      if (updated.rowCount) {
+        publishAccountEvent(accountId, "curriculum", {
+          type: "dossier.changed",
+          id: dossierId,
+          version: updated.rows[0].version,
+          change: "subject",
+        });
+      }
+    });
+  },
 });
 /** 启动恢复：只接回本账户、bench=curriculum、未删除的档案。 */
 const curriculumOwned = async (accountId: string, dossierId: string) => {
