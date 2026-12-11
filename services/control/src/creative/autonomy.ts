@@ -12,6 +12,7 @@ import type pg from 'pg';
 import type { AutonomyState, BoardRef, CreativeCny, PaidApproval } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { currentPeriod } from '../budget';
+import type { Database } from '../db/database';
 import { appendEvents } from './events';
 
 export const DEFAULT_AUTONOMY_BUDGET_CNY = 5;
@@ -345,6 +346,8 @@ export type PaidGateOutcome = {
 
 export type PaidGateContext = {
   client: pg.PoolClient;
+  /** 给了 db 时把预留与结算拆成各自独立短事务，避免调花钱上游期间长持 run 行锁。 */
+  db?: Database;
   account: string;
   dossier: string;
   runId: string;
@@ -385,36 +388,43 @@ export async function paidGate(
   executeFn: () => Promise<PaidExecutionResult>,
 ): Promise<PaidGateOutcome> {
   const estimate = round6(Math.max(0, Number.isFinite(spec.estimatedMaxCny) ? spec.estimatedMaxCny : 0));
-  const state = await readAutonomyState(ctx.client, { account: ctx.account, runId: ctx.runId, dossier: ctx.dossier });
+  const withShort = <T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> =>
+    ctx.db ? ctx.db.withAccount(ctx.account, fn) : fn(ctx.client);
 
-  let mode: 'ask' | 'auto' = state.autonomy.mode;
-  let reserved: AutonomyState | null = null;
-  let accountShort = false;
-  if (mode === 'auto') {
-    const available = await accountAvailableCny(ctx.client, ctx.account);
-    if (estimate <= available) {
-      reserved = await reserveAutoBudget(ctx.client, ctx.account, ctx.runId, estimate);
-      // 预留失败可能是并发把模式切回 ask / 余额被别的动作占满：按当前状态重新走确认卡。
-      if (!reserved) mode = (await readAutonomyState(ctx.client, { account: ctx.account, runId: ctx.runId })).autonomy.mode;
-    } else {
-      accountShort = true;
+  const pre = await withShort(async (client) => {
+    const state = await readAutonomyState(client, { account: ctx.account, runId: ctx.runId, dossier: ctx.dossier });
+    let mode: 'ask' | 'auto' = state.autonomy.mode;
+    let reserved: AutonomyState | null = null;
+    let accountShort = false;
+    if (mode === 'auto') {
+      const available = await accountAvailableCny(client, ctx.account);
+      if (estimate <= available) {
+        reserved = await reserveAutoBudget(client, ctx.account, ctx.runId, estimate);
+        if (!reserved) mode = (await readAutonomyState(client, { account: ctx.account, runId: ctx.runId })).autonomy.mode;
+      } else {
+        accountShort = true;
+      }
     }
-  }
+    return { mode, reserved, accountShort };
+  });
 
-  if (mode === 'auto' && reserved) {
+  if (pre.mode === 'auto' && pre.reserved) {
     let result: PaidExecutionResult;
     try {
       result = await executeFn();
     } catch (error) {
       const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
-      const autonomy = await settleAutoBudget(ctx.client, ctx.account, ctx.runId, estimate);
       const approval: PaidApproval = {
         ...newApproval({ runId: ctx.runId, spec, estimate }),
         status: 'failed',
         cost: { value: null, known: false },
         error: message.slice(0, 300),
       };
-      await appendApproval(ctx.client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy });
+      const autonomy = await withShort(async (client) => {
+        const next = await settleAutoBudget(client, ctx.account, ctx.runId, estimate);
+        await appendApproval(client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy: next });
+        return next;
+      });
       return {
         ok: false,
         text: `这次没做成（托管额度已退回）：${message.slice(0, 300)}`,
@@ -426,12 +436,9 @@ export async function paidGate(
     }
 
     if (result.ok === false) {
-      // 失败也可能是「已经调过上游、只是没拿到成片」：给了费用就按它结算；
-      // 明确未知就保留峰值预留；完全没给才当作未扣费，回退全部预留。
       const failedKnown = result.cost?.known === true && result.cost.value !== null;
       const failedActual = failedKnown ? Number(result.cost!.value) : null;
       const retainPeak = Boolean(result.cost) && !failedKnown;
-      const autonomy = await settleAutoBudget(ctx.client, ctx.account, ctx.runId, failedKnown ? estimate - failedActual! : retainPeak ? 0 : estimate);
       const approval: PaidApproval = {
         ...newApproval({ runId: ctx.runId, spec, estimate }),
         status: 'failed',
@@ -439,7 +446,11 @@ export async function paidGate(
         resultSummary: result.resultSummary ?? null,
         error: result.text.slice(0, 300),
       };
-      await appendApproval(ctx.client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy });
+      const autonomy = await withShort(async (client) => {
+        const next = await settleAutoBudget(client, ctx.account, ctx.runId, failedKnown ? estimate - failedActual! : retainPeak ? 0 : estimate);
+        await appendApproval(client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy: next });
+        return next;
+      });
       return {
         ok: false,
         text: `这次没做成${retainPeak ? '（未知用量按峰值暂留）' : '（托管额度已退回）'}：${result.text}`,
@@ -453,14 +464,17 @@ export async function paidGate(
 
     const known = result.cost?.known === true && result.cost.value !== null;
     const actual = known ? Number(result.cost!.value) : null;
-    const autonomy = await settleAutoBudget(ctx.client, ctx.account, ctx.runId, actual === null ? 0 : estimate - actual);
     const approval: PaidApproval = {
       ...newApproval({ runId: ctx.runId, spec, estimate }),
       status: 'executed',
       cost: known ? { value: actual, known: true } : { value: null, known: false },
       resultSummary: result.resultSummary ?? result.text.slice(0, 300),
     };
-    await appendApproval(ctx.client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy });
+    const autonomy = await withShort(async (client) => {
+      const next = await settleAutoBudget(client, ctx.account, ctx.runId, actual === null ? 0 : estimate - actual);
+      await appendApproval(client, { account: ctx.account, dossier: ctx.dossier, runId: ctx.runId, approval, autonomy: next });
+      return next;
+    });
     return {
       ok: true,
       text: `${result.text}${/[。！？]$/.test(result.text.trim()) ? '' : '。'}${costLine(approval.cost, estimate, autonomy)}`,
@@ -473,16 +487,21 @@ export async function paidGate(
     };
   }
 
+  const mode = pre.mode;
+  const accountShort = pre.accountShort;
+
   // 模式 B / 模式 A 熔断：只落确认卡，绝不调花钱上游。
-  const latest = await readAutonomyState(ctx.client, { account: ctx.account, runId: ctx.runId, dossier: ctx.dossier });
-  const autonomy = latest.autonomy;
   const approval = newApproval({ runId: ctx.runId, spec, estimate });
-  const after = await appendApproval(ctx.client, {
-    account: ctx.account,
-    dossier: ctx.dossier,
-    runId: ctx.runId,
-    approval,
-    autonomy,
+  const { autonomy, after } = await withShort(async (client) => {
+    const latest = await readAutonomyState(client, { account: ctx.account, runId: ctx.runId, dossier: ctx.dossier });
+    const next = await appendApproval(client, {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      runId: ctx.runId,
+      approval,
+      autonomy: latest.autonomy,
+    });
+    return { autonomy: latest.autonomy, after: next };
   });
   const overBudget = autonomy.mode === 'auto' && autonomy.spentCny + estimate > autonomy.budgetCny;
   const meltdown = overBudget

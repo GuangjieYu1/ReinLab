@@ -224,7 +224,11 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
         <CreativeAssistant adapter={adapter} modes={['creative_companion']} initialMode="creative_companion" onUpdate={bump}
           companion={{ canvas, label: ctxLabel,
             autonomy, autonomyBusy: autoBusy, onAutonomyMode: m => void setMode(m),
-            approvals, approvalError: approvalErr, approvalBusyId, onDecide: (a, d) => void decide(a, d) }}
+            approvals, approvalError: approvalErr, approvalBusyId, onDecide: (a, d) => void decide(a, d),
+            onRunChange: id => {
+              if (!id) { autoRunId.current = null; setAutonomy(null); setApprovals([]); setAutoErr(''); setApprovalErr(''); }
+              else if (id !== autoRunId.current) { autoRunId.current = id; void refreshAutonomy(id); }
+            } }}
           assetAt={assetAt} handoff={handoff} onHandoffConsumed={consume} commandOptions={commands} />
       </aside>
     </div>

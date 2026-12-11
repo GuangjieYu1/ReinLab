@@ -2658,7 +2658,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     let blockedByShots: string | null = null;
     let turnWorldSave: WorldSaveReceipt | undefined;
     let turnNextStep: NextStepAction | undefined;
-    const baseRevision = worldState.revision;
+    let baseRevision = worldState.revision;
     for (let step = 0; step < 6; step += 1) {
       const turn = await callChat(deps.chat, {
         system: `${ROLE_PROMPT[role]}\n\n${contextBlock}`,
@@ -2694,7 +2694,11 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
               call,
             ),
           );
-          if (outcome.worldSave) turnWorldSave = mergeWorldSave(turnWorldSave, outcome.worldSave);
+          if (outcome.worldSave) {
+            turnWorldSave = mergeWorldSave(turnWorldSave, outcome.worldSave);
+            if (typeof outcome.worldSave.revision === 'number' && outcome.worldSave.revision > baseRevision)
+              baseRevision = outcome.worldSave.revision;
+          }
           if (outcome.nextStep && !turnNextStep) turnNextStep = outcome.nextStep;
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);

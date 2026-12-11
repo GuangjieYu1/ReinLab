@@ -360,15 +360,23 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     }),
   );
 
-  app.post('/v1/creative/worlds/:dossierId/assistant/approvals/:approvalId/decide', (c) =>
-    mutate(c, database, DecideBody, async (client, input) => {
-      const account = c.get('accountId');
-      const dossier = c.req.param('dossierId');
+  app.post('/v1/creative/worlds/:dossierId/assistant/approvals/:approvalId/decide', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const approvalId = c.req.param('approvalId');
+    const raw = await c.req.json().catch(() => null);
+    const parsed = DecideBody.safeParse(raw);
+    if (!parsed.success)
+      throw new ApiFailure('INVALID_INPUT', 400, parsed.error.issues[0]?.message ?? '请求参数无效。');
+    const input = parsed.data;
+
+    // 短事务 1：原子认领确认卡与校验余额，立刻释放 run 行锁，绝不在调花钱上游期间锁死会话。
+    const step1 = await database.withAccount(account, async (client) => {
       await assertCreativeDossier(client, account, dossier);
       await readAutonomyState(client, { account, runId: input.runId, dossier });
-      const claim = await claimApproval(client, { account, runId: input.runId, approvalId: c.req.param('approvalId') });
+      const claim = await claimApproval(client, { account, runId: input.runId, approvalId });
       if (!claim.claimed)
-        return { status: 200 as const, body: { runId: input.runId, autonomy: claim.autonomy, approval: claim.approval, idempotent: true } as unknown as JsonValue };
+        return { done: true as const, body: { runId: input.runId, autonomy: claim.autonomy, approval: claim.approval, idempotent: true } };
 
       if (input.decision === 'reject') {
         const patched = await patchApproval(client, {
@@ -379,7 +387,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
           autonomy: claim.autonomy,
           patch: { status: 'rejected', resultSummary: '创作者跳过了这张卡', cost: null },
         });
-        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
       }
 
       if (!options.vault) {
@@ -391,10 +399,9 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
           autonomy: claim.autonomy,
           patch: { status: 'failed', error: '本机的 04 素材 / 出图 / 出片通道没接上。' },
         });
-        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
       }
 
-      // 确认卡只走账号原有预算上限，不占托管额度；额度不够就不发上游。
       const available = await accountAvailableCny(client, account);
       if (available < claim.approval.estimatedMaxCny) {
         const patched = await patchApproval(client, {
@@ -408,12 +415,20 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             error: `账户本月可用额度不足（剩 ¥${available.toFixed(2)}，本次预计最高 ¥${claim.approval.estimatedMaxCny.toFixed(2)}）。`,
           },
         });
-        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
       }
 
-      let result;
-      try {
-        result = await executePaidTool(
+      return { done: false as const, claim };
+    });
+
+    if (step1.done) return c.json(step1.body, 200);
+
+    // 事务外执行花钱上游（不再占用 run 行锁）
+    let result: Awaited<ReturnType<typeof executePaidTool>> | null = null;
+    let execError: string | null = null;
+    try {
+      result = await database.withAccount(account, (client) =>
+        executePaidTool(
           {
             client,
             db: database,
@@ -421,45 +436,43 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             dossier,
             runId: input.runId,
             context: {},
-            vault: options.vault,
+            vault: options.vault!,
           },
-          claim.approval.tool,
-          claim.approval.args ?? {},
-        );
-      } catch (error) {
-        const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
-        const patched = await patchApproval(client, {
-          account,
-          dossier,
-          runId: input.runId,
-          approvalId: claim.approval.id,
-          autonomy: claim.autonomy,
-          patch: { status: 'failed', error: message.slice(0, 300) },
-        });
-        return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
-      }
+          step1.claim.approval.tool,
+          step1.claim.approval.args ?? {},
+        ),
+      );
+    } catch (error) {
+      execError = (error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error)).slice(0, 300);
+    }
+
+    // 短事务 2：落最终卡状态并广播事件。
+    const finalBody = await database.withAccount(account, async (client) => {
+      const latest = await readAutonomyState(client, { account, runId: input.runId, dossier });
       const patched = await patchApproval(client, {
         account,
         dossier,
         runId: input.runId,
-        approvalId: claim.approval.id,
-        autonomy: claim.autonomy,
-        patch:
-          result.ok === false
+        approvalId: step1.claim.approval.id,
+        autonomy: latest.autonomy,
+        patch: execError
+          ? { status: 'failed', error: execError, cost: { value: null, known: false } }
+          : result!.ok === false
             ? {
                 status: 'failed',
-                error: result.text.slice(0, 300),
-                ...(result.cost ? { cost: result.cost } : {}),
+                error: result!.text.slice(0, 300),
+                ...(result!.cost ? { cost: result!.cost } : {}),
               }
             : {
                 status: 'executed',
-                resultSummary: result.resultSummary ?? result.text.slice(0, 300),
-                cost: result.cost ?? { value: null, known: false },
+                resultSummary: result!.resultSummary ?? result!.text.slice(0, 300),
+                cost: result!.cost ?? { value: null, known: false },
               },
       });
-      return { status: 200 as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } as unknown as JsonValue };
-    }),
-  );
+      return { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval };
+    });
+    return c.json(finalBody, 200);
+  });
 
   /** 轨迹：时间轴范围变化就取；改动以后由事件提示重取。 */
   app.get('/v1/creative/worlds/:dossierId/tracks', (c) => {

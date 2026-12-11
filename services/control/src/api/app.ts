@@ -265,6 +265,7 @@ export async function createApp(options: {
     ...(options.creativeVault?.vision ? { vision: options.creativeVault.vision } : {}),
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
     ...(options.creativeVault?.polyhaven ? { polyhaven: options.creativeVault.polyhaven } : {}),
+    ...(options.creativeDownload ? { download: options.creativeDownload } : {}),
     ...(options.creativeVault?.download ? { download: options.creativeVault.download } : {}),
     ...(options.creativeVault?.downloadFn ? { downloadFn: options.creativeVault.downloadFn } : {}),
     ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),

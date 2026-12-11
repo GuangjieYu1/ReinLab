@@ -645,16 +645,16 @@ export async function undoWorld(
     opIds?: string[];
     undoKind?: 'world' | 'novel' | 'stage';
   };
-  const seen = new Set<string>();
+  const seen = new Set<number>();
   const records: { seq: number; record: UndoRecord }[] = [];
   for (const row of rows) {
     const undo = row.detail?.undo as UndoRecord | undefined;
     if (!undo || typeof undo.revision !== 'number') continue;
-    const key = String(undo.token ?? undo.turnToken ?? row.seq);
-    const kind = undo.undoKind ?? 'world';
-    if (seen.has(`${kind}:${key}`)) continue;
-    seen.add(`${kind}:${key}`);
-    records.push({ seq: Number(row.seq), record: undo });
+    const seq = Number(row.seq);
+    // 每批仅首条 op 挂 detail.undo：按 seq 去重，同轮多次同类 save_* 不会互相吞掉。
+    if (seen.has(seq)) continue;
+    seen.add(seq);
+    records.push({ seq, record: undo });
   }
   if (!records.length) throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
   const multi = records.length > 1 || opIds.length > 0;

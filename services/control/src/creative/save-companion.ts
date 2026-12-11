@@ -151,7 +151,8 @@ async function resolveNovelWork(
   input: { workId?: string; workTitle?: string },
   context: CompanionSaveContext,
 ): Promise<{ row: WorkRow; created: boolean }> {
-  const wanted = text(input.workId) || text(context.workId);
+  // 显式给了 workTitle 且没给 workId 时按标题找/建，不被旧画布的 context.workId 劫持。
+  const wanted = text(input.workId) || (!text(input.workTitle) ? text(context.workId) : '');
   if (wanted) {
     const row = await readWork(client, account, dossier, wanted, { lock: true });
     if (!row) throw new ApiFailure('WORK_NOT_FOUND', 404, '找不到这部作品。');
@@ -249,12 +250,13 @@ export async function saveNovel(
   raw: SaveNovelInput,
   meta: CompanionSaveMeta,
 ): Promise<CompanionSaveResult> {
+  const explicitScope = Boolean(text(raw.sceneTitle) || text(raw.chapterId) || text(raw.chapterTitle) || text(raw.workTitle));
   const input = {
     workId: text(raw.workId),
     workTitle: text(raw.workTitle),
     chapterId: text(raw.chapterId),
     chapterTitle: text(raw.chapterTitle),
-    sceneId: text(raw.sceneId) || text(meta.context?.sceneId),
+    sceneId: text(raw.sceneId) || (!explicitScope ? text(meta.context?.sceneId) : ''),
     sceneTitle: text(raw.sceneTitle),
     placeName: text(raw.placeName),
     mode: text(raw.mode),
@@ -272,12 +274,25 @@ export async function saveNovel(
   );
   const document = clone(row.document);
 
+  // 先按 sceneId 定位已有章场，避免已选场次且未传 chapterId 时白建幽灵空章。
   let chapter: ChapterRow | undefined;
-  if (input.chapterId) {
-    chapter = findChapter(document, input.chapterId);
-    if (!chapter) throw new ApiFailure('CHAPTER_NOT_FOUND', 404, '这一章已经不在了。');
-  } else if (input.chapterTitle) {
-    chapter = document.chapters.find((item) => item.title.trim() === input.chapterTitle);
+  let scene: Scene | undefined;
+  if (input.sceneId) {
+    const found = findScene(document, input.sceneId);
+    if (!found) {
+      if (text(raw.sceneId)) throw new ApiFailure('SCENE_NOT_FOUND', 404, '这一场已经不在了。');
+    } else {
+      chapter = found.chapter;
+      scene = found.scene;
+    }
+  }
+  if (!chapter) {
+    if (input.chapterId) {
+      chapter = findChapter(document, input.chapterId);
+      if (!chapter) throw new ApiFailure('CHAPTER_NOT_FOUND', 404, '这一章已经不在了。');
+    } else if (input.chapterTitle) {
+      chapter = document.chapters.find((item) => item.title.trim() === input.chapterTitle);
+    }
   }
   const chapterIndex = chapter ? document.chapters.indexOf(chapter) : document.chapters.length;
   if (!chapter) {
@@ -290,14 +305,7 @@ export async function saveNovel(
     };
     document.chapters.push(chapter);
   }
-
-  let scene: Scene | undefined;
-  if (input.sceneId) {
-    const found = findScene(document, input.sceneId);
-    if (!found) throw new ApiFailure('SCENE_NOT_FOUND', 404, '这一场已经不在了。');
-    chapter = found.chapter;
-    scene = found.scene;
-  } else if (input.sceneTitle) {
+  if (!scene && input.sceneTitle) {
     scene = chapter.scenes.find((item) => item.title.trim() === input.sceneTitle);
   }
   const sceneIndex = scene ? chapter.scenes.indexOf(scene) : chapter.scenes.length;
@@ -578,11 +586,12 @@ export async function saveStage(
   const context = meta.context ?? {};
   const state = await loadWorld(client, account, dossier, { lock: true });
   const document = state.document;
-  const wantedPlace = text(raw.placeId) || text(context.placeId);
+  const explicitPlaceName = text(raw.placeName);
+  const wantedPlace = text(raw.placeId) || (!explicitPlaceName ? text(context.placeId) : '');
   const place = wantedPlace
     ? document.entities.find((entity) => entity.kind === 'place' && entity.id === wantedPlace)
-    : raw.placeName
-      ? placeOf(document, text(raw.placeName))
+    : explicitPlaceName
+      ? placeOf(document, explicitPlaceName)
       : undefined;
   if (!place || place.kind !== 'place')
     throw new ApiFailure('PLACE_NOT_FOUND', 404, '要做白模/镜头的地点不存在（给 placeId 或 placeName）。');

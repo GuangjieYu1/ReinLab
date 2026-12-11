@@ -603,6 +603,7 @@ async function executePortrait(ctx: CompanionToolContext, input: Record<string, 
       ok: false,
       text: `「${person.name}」的立绘没出成：${version?.views.portrait?.failure ?? '出图平台没返回图片。'}`,
       refs: [{ kind: 'entity', id: person.id }],
+      cost: version?.cost ?? { value: null, known: false },
     };
   return {
     ok: true,
@@ -732,7 +733,12 @@ async function executeDecompose(ctx: CompanionToolContext, input: Record<string,
   let job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
   while (job.status === 'queued' || job.status === 'running') {
     if (Date.now() - started > 15 * 60 * 1000)
-      return { ok: false, text: `拆解还在跑（${job.progress?.stage ?? '处理中'}），超过 15 分钟先不等了；稍后可以用任务 ${jobId} 查。`, refs: [] };
+      return {
+        ok: false,
+        text: `拆解还在跑（${job.progress?.stage ?? '处理中'}），超过 15 分钟先不等了；稍后可以用任务 ${jobId} 查。`,
+        refs: [],
+        cost: job.cost?.known ? job.cost : { value: null, known: false },
+      };
     await new Promise((done) => setTimeout(done, 1200));
     job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
   }
@@ -765,7 +771,12 @@ async function executeTake(ctx: CompanionToolContext, input: Record<string, unkn
   const state = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
   const final = ((state.document.takes ?? []) as typeof take[]).find((item) => item.id === take.id);
   if (!final || final.state !== 'saved')
-    return { ok: false, text: `这一镜没出成：${final?.failure ?? '出片平台没返回成片。'}`, refs: [] };
+    return {
+      ok: false,
+      text: `这一镜没出成：${final?.failure ?? '出片平台没返回成片。'}`,
+      refs: [],
+      cost: final?.cost ?? { value: null, known: false },
+    };
   const shot = ((state.document.shots ?? []) as { id: string; n: number; workId: string; sceneId: string }[]).find((item) => item.id === take.shotId);
   return {
     ok: true,
@@ -800,7 +811,7 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (isCompanionVaultTool(call.name)) {
       const spec = await paidSpecOf(ctx, call.name, input);
       const outcome = await paidGate(
-        { client: ctx.client, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+        { client: ctx.client, ...(ctx.db ? { db: ctx.db } : {}), account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
         spec,
         () => executePaid(ctx, call.name, input),
       );

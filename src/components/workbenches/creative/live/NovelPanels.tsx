@@ -239,7 +239,9 @@ const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手'
 export type CompanionBridge = { canvas: CompanionCanvas; label: { kind: string; label: string } | null; slot?: ReactNode;
   /** 49：托管状态与花钱确认卡（外壳拉取并订阅，这里只渲染）。 */
   autonomy?: AutonomyState | null; autonomyBusy?: boolean; onAutonomyMode?: (m: 'ask' | 'auto') => void;
-  approvals?: PaidApproval[]; approvalError?: string; approvalBusyId?: string | null; onDecide?: (a: PaidApproval, d: 'approve' | 'reject') => void };
+  approvals?: PaidApproval[]; approvalError?: string; approvalBusyId?: string | null; onDecide?: (a: PaidApproval, d: 'approve' | 'reject') => void;
+  /** 50：点「新会话」或创建新 run 时同步外壳的 autoRunId / 托管态。 */
+  onRunChange?: (runId: string | null) => void };
 export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, onNextStep, canAutoRun = true, commandOptions, onWorkflow, companion }: { initialMode?: AssistantMode;
   /** 48：给了就以解语花身份运行：走 assistant/turns，带左画布上下文，不挂跳面卡。 */ companion?: CompanionBridge; modes?: AssistantMode[]; placeId?: string;
   /** 46：顾问回复里的「下一步」被点了：宿主把计划交接到目标面。handoffId 稳定（按消息 key）。 */ onNextStep?: (step: NextStepAction, handoffId: string) => void | Promise<void>;
@@ -383,6 +385,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
         const r = await adapter.companionTurn({ query: names ? `${text}\n\n参考素材：${names}` : text, canvas, ...(fresh.current || !id ? { newSession: fresh.current } : {}) }, idemKey);
         fresh.current = false; run = { id: r.id };
         if (id && r.id !== id) setEvents([]);
+        comp.current.onRunChange?.(r.id);
       } else {
       if (id) await adapter.sayAssistant(id, text, undefined, sending, attachBody, idemKey);
       run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model, sending, attachBody, idemKey);
@@ -410,7 +413,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   };
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
     {companion?.slot}
-    <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; fresh.current = isCompanion; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
+    <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; fresh.current = isCompanion; setEvents([]); setError(''); comp.current?.onRunChange?.(null); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
   // 49：权限档在输入框旁常驻；花钱确认卡贴在输入框上方（对话流之外，不随回复滚走）
   const aboveInput = isCompanion && companion && (companion.autonomy !== undefined || companion.approvals?.length)
     ? <div className="cr-pay-tray-wrap">

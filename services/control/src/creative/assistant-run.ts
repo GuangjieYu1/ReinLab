@@ -173,7 +173,11 @@ export async function ensureAssistantRun(
     ).rows[0];
     if (existing) {
       await client.query(
-        "update run set input = input || $3::jsonb, state='running', ended_at=null where account_id=$1 and id=$2",
+        `update run
+            set input = (input || $3::jsonb) || jsonb_build_object('turn', coalesce((input->>'turn')::int, 0) + 1),
+                state='running',
+                ended_at=null
+          where account_id=$1 and id=$2`,
         [account, existing.id, JSON.stringify(merged)],
       );
       return { runId: existing.id, reused: true };
@@ -183,7 +187,7 @@ export async function ensureAssistantRun(
   await client.query(
     `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
      values($1,$2,$3,$4,'creative',$5,'queued',1,$6)`,
-    [runId, account, input.dossierId, input.role === 'companion' ? 'creative' : 'bench-assist', randomUUID(), JSON.stringify(merged)],
+    [runId, account, input.dossierId, input.role === 'companion' ? 'creative' : 'bench-assist', randomUUID(), JSON.stringify({ ...merged, turn: 1 })],
   );
   return { runId, reused: false };
 }
