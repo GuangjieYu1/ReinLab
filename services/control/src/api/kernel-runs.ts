@@ -11,7 +11,7 @@ import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
 import { creativeToolManifest, runTurn } from "../creative/assistant-session";
 import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
-import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
+import { canvasPatchOf, createCreativeRun, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
 import type { CreativeDocument } from "../creative/world";
 
 const Viewing = z
@@ -45,9 +45,24 @@ const invalidPlace = () => new ApiFailure("PLACE_INVALID", 400, "地点无效或
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const CanvasBody = z
+  .object({
+    face: z.enum(["world", "novel", "video", "vault"]).optional(),
+    workId: z.string().min(1).max(80).nullable().optional(),
+    sceneId: z.string().min(1).max(80).nullable().optional(),
+    placeId: z.string().min(1).max(80).nullable().optional(),
+    shotId: z.string().min(1).max(80).nullable().optional(),
+    entityId: z.string().min(1).max(80).nullable().optional(),
+    assetId: z.string().min(1).max(80).nullable().optional(),
+    autonomyMode: z.enum(["ask", "auto"]).optional(),
+  })
+  .strict();
+
 const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
+    /** 48：解语花续聊时同步当前左画布。 */
+    canvas: CanvasBody.optional(),
     viewing: Viewing.optional(),
     attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
     /** 1D：作者在看板虚影上点「改一下」时带上是哪条提议。 */
@@ -64,7 +79,19 @@ const Create = z
     // assist = 非研究台的最小侧边会话；explore = 探索台的旅拍规划会话；
     // swarm = 研究台群研的负责人会话（澄清阶段）。
     // creative_advisor / creative_writer：创作台的设定顾问与写作助手（1B 契约 §5.2）。
-    mode: z.enum(["assist", "explore", "swarm", "creative_advisor", "creative_writer", "creative_director"]).optional(),
+    mode: z
+      .enum([
+        "assist",
+        "explore",
+        "swarm",
+        "creative_advisor",
+        "creative_writer",
+        "creative_director",
+        "creative_companion",
+      ])
+      .optional(),
+    /** 48：解语花当前左画布（face / workId / sceneId / placeId / shotId / entityId / assetId / autonomyMode）。 */
+    canvas: CanvasBody.optional(),
     /** 写作助手要指定作品与场景。 */
     workId: z.string().uuid().optional(),
     /** 分镜导演用：这一场所在的房间。 */
@@ -128,7 +155,7 @@ export function registerKernelRuns(
     reasoning: /reason|think/i.test(id),
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
-  const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion"]);
 
   const viewingLine = (viewing?: z.infer<typeof Viewing>): string => {
     if (!viewing) return "";
@@ -304,7 +331,8 @@ export function registerKernelRuns(
     const role = typeof body.role === "string" ? body.role : "";
     const model = typeof body.model === "string" ? body.model : "";
     const bench = c.req.query("bench") ?? "creative";
-    if (!CREATIVE_ROLES.has(role)) throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director。");
+    if (!CREATIVE_ROLES.has(role))
+      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion。");
     if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
     if (dependencies.settings) {
       await dependencies.db.withAccount(c.get("accountId"), (client) =>
@@ -326,11 +354,18 @@ export function registerKernelRuns(
   app.post("/v1/kernel/runs", async (c) => {
     const account = c.get("accountId");
     let created: string | undefined;
-    let creativeMode: "creative_advisor" | "creative_writer" | "creative_director" | undefined;
+    let creativeMode: "creative_advisor" | "creative_writer" | "creative_director" | "creative_companion" | undefined;
     let lastInput:
       | {
           newSession?: boolean;
-          mode?: "assist" | "explore" | "swarm" | "creative_advisor" | "creative_writer" | "creative_director";
+          mode?:
+            | "assist"
+            | "explore"
+            | "swarm"
+            | "creative_advisor"
+            | "creative_writer"
+            | "creative_director"
+            | "creative_companion";
           model?: string;
         }
       | undefined;
@@ -357,10 +392,17 @@ export function registerKernelRuns(
       if (
         input.mode === "creative_advisor" ||
         input.mode === "creative_writer" ||
-        input.mode === "creative_director"
+        input.mode === "creative_director" ||
+        input.mode === "creative_companion"
       ) {
         const role =
-          input.mode === "creative_writer" ? "writer" : input.mode === "creative_director" ? "director" : "advisor";
+          input.mode === "creative_companion"
+            ? "companion"
+            : input.mode === "creative_writer"
+              ? "writer"
+              : input.mode === "creative_director"
+                ? "director"
+                : "advisor";
         const placeId = input.placeId ?? (role === "director" ? viewingPlaceId(input.viewing) : undefined);
         if (role === "director" && placeId && !(await draftPlaces(client, account, input.dossierId)).has(placeId)) {
           throw invalidPlace();
@@ -376,6 +418,8 @@ export function registerKernelRuns(
             ...(input.workId ? { workId: input.workId } : {}),
             ...(input.sceneId ? { sceneId: input.sceneId } : {}),
             ...(placeId ? { placeId } : {}),
+            role,
+            ...(input.canvas ? { canvas: input.canvas as CanvasContextInput } : {}),
           });
           created = runId;
           creativeMode = input.mode;
@@ -402,6 +446,7 @@ export function registerKernelRuns(
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
               ...(placeId ? { placeId } : {}),
               ...(input.model ? { model: input.model } : {}),
+              ...canvasPatchOf(input.canvas as CanvasContextInput | undefined),
             }),
           ],
         );
@@ -811,6 +856,12 @@ export function registerKernelRuns(
           account,
           id,
           parsed.data.about.proposalId,
+        ]);
+      if (parsed.data.canvas)
+        await client.query("update run set input = input || $3::jsonb where account_id=$1 and id=$2", [
+          account,
+          id,
+          JSON.stringify(canvasPatchOf(parsed.data.canvas as CanvasContextInput)),
         ]);
       if (kernel)
         await client.query("update run set state='running', ended_at=null where account_id=$1 and id=$2", [account, id]);

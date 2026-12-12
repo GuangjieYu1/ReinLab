@@ -28,7 +28,19 @@ import { applyOps, currentWhitebox, emptyDocument, worldOf, type CreativeDocumen
 import { diffDocuments } from './items';
 import { selectedPortraits } from './asset-query';
 import { planSaveWorld, type SaveWorldInput } from './save-world';
-import { buildUndoChanges, summarizeUndoChanges, undoMatches, type UndoDocumentChanges, type WorldRestoreOp } from './undo';
+import {
+  applyNovelUndo,
+  applyStageUndo,
+  buildUndoChanges,
+  novelUndoMatches,
+  stageUndoMatches,
+  summarizeUndoChanges,
+  undoMatches,
+  type NovelUndoSnapshot,
+  type StageUndoSnapshot,
+  type UndoDocumentChanges,
+  type WorldRestoreOp,
+} from './undo';
 
 export type WorldState = {
   revision: number;
@@ -271,6 +283,8 @@ export type ApplyRequest = {
   /** 46：save_world 的本轮幂等键与撤销记录。 */
   idempotencyKey?: string;
   undoToken?: string;
+  /** 48：解语花一轮共用的撤销 token；撤销接口可按它一次倒回整轮。 */
+  turnToken?: string;
   runId?: string;
   turn?: number;
   /** 46：撤销的内部恢复操作；公开 ops 批次不带。 */
@@ -353,9 +367,13 @@ export async function applyBatch(
   const check = runCheck({ document: outcome.next, legs, revision, now });
   await saveCheck(client, { account, dossier, revision }, check);
 
+  const batchOpIds = outcome.applied.map((item) => item.opId);
   const undoRecord = request.undoToken && undoDoc
     ? {
+        undoKind: 'world' as const,
         token: request.undoToken,
+        turnToken: request.turnToken ?? null,
+        opIds: batchOpIds,
         idempotencyKey: request.idempotencyKey ?? null,
         runId: request.runId ?? null,
         turn: request.turn ?? null,
@@ -370,6 +388,7 @@ export async function applyBatch(
         summary: undoRecord.summary,
         revision,
         undoToken: request.undoToken,
+        opIds: batchOpIds,
         runId: request.runId ?? null,
         turn: request.turn ?? null,
       }
@@ -454,6 +473,8 @@ export type SaveWorldOutcome = {
   summary: string;
   undoToken: string | null;
   warnings: string[];
+  /** 48：本批 applied 的 opId，统一 undo 按它回滚。 */
+  opIds: string[];
 };
 
 /** 46：顾问定稿直接落盘（单事务、幂等、可撤销）。无差异不增版也不发撤销。 */
@@ -462,7 +483,14 @@ export async function saveWorld(
   account: string,
   dossier: string,
   input: SaveWorldInput,
-  meta: { baseRevision?: number; idempotencyKey?: string; runId?: string; turn?: number } = {},
+  meta: {
+    baseRevision?: number;
+    idempotencyKey?: string;
+    runId?: string;
+    turn?: number;
+    /** 48：解语花一轮共用一个撤销 token（多批落盘一起撤）。 */
+    undoToken?: string;
+  } = {},
 ): Promise<SaveWorldOutcome> {
   const state = await loadWorld(client, account, dossier, { lock: true });
   if (meta.idempotencyKey) {
@@ -475,7 +503,7 @@ export async function saveWorld(
       )
     ).rows[0];
     const receipt = existing?.detail?.receipt as
-      | { summary?: string; revision?: number; undoToken?: string }
+      | { summary?: string; revision?: number; undoToken?: string; opIds?: string[] }
       | undefined;
     if (receipt?.undoToken && typeof receipt.revision === 'number') {
       return {
@@ -484,6 +512,7 @@ export async function saveWorld(
         summary: String(receipt.summary ?? '已记入世界观'),
         undoToken: receipt.undoToken,
         warnings: [],
+        opIds: Array.isArray(receipt.opIds) ? receipt.opIds.map(String) : [],
       };
     }
   }
@@ -502,9 +531,10 @@ export async function saveWorld(
       summary: '没有需要记入的改动',
       undoToken: null,
       warnings: plan.warnings,
+      opIds: [],
     };
   }
-  const token = randomUUID();
+  const token = meta.undoToken ?? randomUUID();
   const outcome = await applyBatch(
     client,
     account,
@@ -514,6 +544,7 @@ export async function saveWorld(
       ops: plan.ops,
       actor: 'agent',
       undoToken: token,
+      ...(meta.undoToken ? { turnToken: meta.undoToken } : {}),
       ...(meta.idempotencyKey ? { idempotencyKey: meta.idempotencyKey } : {}),
       ...(meta.runId ? { runId: meta.runId } : {}),
       ...(meta.turn !== undefined ? { turn: meta.turn } : {}),
@@ -526,6 +557,7 @@ export async function saveWorld(
     summary: outcome.summary ?? '已记入世界观',
     undoToken: outcome.undoToken ?? null,
     warnings: plan.warnings,
+    opIds: outcome.applied.map((item) => item.opId),
   };
 }
 
@@ -535,78 +567,256 @@ export async function findTurnWorldSave(
   account: string,
   dossier: string,
   idempotencyKey: string,
-): Promise<{ summary: string; revision: number; undoToken: string } | null> {
+): Promise<{ summary: string; revision: number; undoToken: string; opIds?: string[] } | null> {
   const row = (
     await client.query<{ detail: Record<string, unknown> }>(
       `select detail from creative_op
-        where account_id=$1 and dossier_id=$2 and detail->>'idempotencyKey'=$3
+        where account_id=$1 and dossier_id=$2
+          and (detail->>'idempotencyKey'=$3 or detail->'undo'->>'turnToken'=$3)
         order by seq asc limit 1`,
       [account, dossier, idempotencyKey],
     )
   ).rows[0];
-  const receipt = row?.detail?.receipt as { summary?: string; revision?: number; undoToken?: string } | undefined;
+  const receipt = row?.detail?.receipt as
+    | { summary?: string; revision?: number; undoToken?: string; opIds?: string[] }
+    | undefined;
   if (!receipt?.undoToken || typeof receipt.revision !== 'number') return null;
-  return { summary: String(receipt.summary ?? '已记入世界观'), revision: receipt.revision, undoToken: receipt.undoToken };
+  return {
+    summary: String(receipt.summary ?? '已记入世界观'),
+    revision: receipt.revision,
+    undoToken: receipt.undoToken,
+    ...(Array.isArray(receipt.opIds) ? { opIds: receipt.opIds.map(String) } : {}),
+  };
 }
 
-/** 46：一键撤销最近一次 save_world 批次。重复点击幂等；并发改写回 409；未知/越权回 404。 */
+/**
+ * 46/48：一键撤销。46 的 `undoToken` 仍只撤那一批 save_world；48 起支持：
+ * - `undoToken` 是解语花的一轮 token（或某一次 novel/stage 保存的 token）→ 按逆序整轮撤回；
+ * - `opIds` → 按 creative_op 记录逆序回滚（世界 / 小说 / 白模镜头三种 undoKind）。
+ * 重复点击幂等；有后续改动（脏冲突）回 409；未知/越权回 404。
+ */
 export async function undoWorld(
   client: pg.PoolClient,
   account: string,
   dossier: string,
-  input: { undoToken: string; baseRevision?: number },
+  input: { undoToken?: string; opIds?: string[]; baseRevision?: number },
 ): Promise<UndoWorldResult> {
-  const token = input.undoToken.trim();
-  if (!token) throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  const token = input.undoToken?.trim() ?? '';
+  const opIds = [...new Set((input.opIds ?? []).map((item) => String(item).trim()).filter(Boolean))];
+  if (!token && !opIds.length) throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  const consumeKey = token || `ops:${opIds[0]}:${opIds.length}`;
   const state = await loadWorld(client, account, dossier, { lock: true });
-  // 同一 token 已经撤销过：直接幂等返回当时的结果
+  // 同一个 token / 同一组 opIds 已经撤销过：直接幂等返回当时的结果
   const consumed = (
     await client.query<{ detail: Record<string, unknown> }>(
       `select detail from creative_op
         where account_id=$1 and dossier_id=$2 and detail->'undoConsume'->>'token'=$3
         order by seq desc limit 1`,
-      [account, dossier, token],
+      [account, dossier, consumeKey],
     )
   ).rows[0];
   const prevResult = (consumed?.detail?.undoConsume as { result?: UndoWorldResult } | undefined)?.result;
   if (prevResult && typeof prevResult.revision === 'number' && prevResult.check) return prevResult;
 
-  const found = (
-    await client.query<{ detail: Record<string, unknown> }>(
-      `select detail from creative_op
-        where account_id=$1 and dossier_id=$2 and detail->'undo'->>'token'=$3
-        order by seq asc limit 1`,
-      [account, dossier, token],
+  const rows = opIds.length
+    ? (
+        await client.query<{ seq: string; revision: number; detail: Record<string, unknown> }>(
+          `select seq::text seq, revision, detail from creative_op
+            where account_id=$1 and dossier_id=$2
+              and (detail->>'opId' = any($3::text[]) or detail->'undo'->'opIds' ?| $3::text[])
+            order by seq asc`,
+          [account, dossier, opIds],
+        )
+      ).rows
+    : (
+        await client.query<{ seq: string; revision: number; detail: Record<string, unknown> }>(
+          `select seq::text seq, revision, detail from creative_op
+            where account_id=$1 and dossier_id=$2
+              and (detail->'undo'->>'token'=$3 or detail->'undo'->>'turnToken'=$3)
+            order by seq asc`,
+          [account, dossier, token],
+        )
+      ).rows;
+  type UndoRecord = (UndoDocumentChanges | NovelUndoSnapshot | StageUndoSnapshot) & {
+    revision: number;
+    summary?: string;
+    token?: string;
+    turnToken?: string | null;
+    opIds?: string[];
+    undoKind?: 'world' | 'novel' | 'stage';
+  };
+  const seen = new Set<number>();
+  const records: { seq: number; record: UndoRecord }[] = [];
+  for (const row of rows) {
+    const undo = row.detail?.undo as UndoRecord | undefined;
+    if (!undo || typeof undo.revision !== 'number') continue;
+    const seq = Number(row.seq);
+    // 每批仅首条 op 挂 detail.undo：按 seq 去重，同轮多次同类 save_* 不会互相吞掉。
+    if (seen.has(seq)) continue;
+    seen.add(seq);
+    records.push({ seq, record: undo });
+  }
+  if (!records.length) throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  const multi = records.length > 1 || opIds.length > 0;
+  if (input.baseRevision !== undefined && input.baseRevision >= 0 && input.baseRevision !== state.revision)
+    throw await staleUndo(client, account, dossier, '这条记录之后已有新的修改，不能直接撤销，已为你刷新最新内容。');
+
+  // 单批撤销保留 46 的严格修订对比；多批（同一轮）按每条记录的内容快照判断，逆序回滚。
+  if (!multi) {
+    const record = records[0]!.record;
+    if ((record.undoKind ?? 'world') === 'world' && state.revision !== record.revision)
+      throw await staleUndo(client, account, dossier, '这条记录之后已有新的修改，不能直接撤销，已为你刷新最新内容。');
+  }
+
+  let current = state;
+  let check: CheckRun | null = null;
+  for (const { record } of [...records].reverse()) {
+    if ((record.undoKind ?? 'world') === 'novel') current = await restoreNovelUndo(client, account, dossier, record as NovelUndoSnapshot, current);
+    else if (record.undoKind === 'stage') current = await restoreStageUndo(client, account, dossier, record as StageUndoSnapshot, current);
+    else {
+      const undo = record as UndoDocumentChanges & { revision: number };
+      if (!undoMatches(current.document, undo))
+        throw await staleUndo(client, account, dossier, '这条记录之后已有新的修改，不能直接撤销，已为你刷新最新内容。');
+      const restoreOp: WorldRestoreOp = {
+        op: 'world.restore',
+        undo: { changes: undo.changes, ...(undo.world ? { world: undo.world } : {}) },
+      };
+      const outcome = await applyBatch(
+        client,
+        account,
+        dossier,
+        {
+          baseRevision: current.revision,
+          ops: [restoreOp as unknown as CreativeOp],
+          actor: 'user',
+          internal: true,
+          note: `撤销：${undo.summary ?? '顾问记入'}`,
+        },
+        current,
+      );
+      current = { revision: outcome.revision, document: outcome.document, latestVersion: current.latestVersion };
+      check = outcome.check;
+    }
+  }
+  check ??= (await currentCheck(client, account, dossier, current)).check;
+  const result: UndoWorldResult = { revision: current.revision, check };
+  await client.query(
+    `insert into creative_op(account_id,dossier_id,revision,actor,op,summary,detail)
+     values($1,$2,$3,'user','undo',$4,$5::jsonb)`,
+    [
+      account,
+      dossier,
+      current.revision,
+      `撤销：${records.map((item) => item.record.summary ?? '').filter(Boolean).join('、').slice(0, 200) || '这一轮落盘'}`,
+      JSON.stringify({ undoConsume: { token: consumeKey, at: new Date().toISOString(), result } }),
+    ],
+  );
+  return result;
+}
+
+const staleUndo = async (
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  message: string,
+): Promise<ApiFailure> => {
+  const snapshot = await readSnapshot(client, account, dossier);
+  return new ApiFailure('REVISION_STALE', 409, message, {
+    revision: snapshot.world.revision,
+    snapshot,
+  });
+};
+
+/** 小说批次的撤销：恢复正文/场次；新建的作品/章/场按前像移除。 */
+async function restoreNovelUndo(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  undo: NovelUndoSnapshot,
+  state: WorldState,
+): Promise<WorldState> {
+  const row = (
+    await client.query<{ revision: number; document: import('./work').WorkDocument }>(
+      `select revision, document from creative_work
+        where account_id=$1 and dossier_id=$2 and work_id=$3 for update`,
+      [account, dossier, undo.workId],
     )
   ).rows[0];
-  const undo = found?.detail?.undo as (UndoDocumentChanges & { revision: number; summary?: string }) | undefined;
-  if (!undo || typeof undo.revision !== 'number') {
-    throw new ApiFailure('UNDO_NOT_FOUND', 404, '找不到这条可撤销记录。');
+  if (!row) throw await staleUndo(client, account, dossier, '这部作品已经不在了，撤销失败。');
+  const revision = Number(row.revision);
+  if (!novelUndoMatches(row.document, revision, undo))
+    throw await staleUndo(client, account, dossier, '作品在那之后又被改过，不能直接撤销这一批落盘。');
+  if (!undo.workExisted) {
+    await client.query('delete from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3', [
+      account,
+      dossier,
+      undo.workId,
+    ]);
+    await appendEvents(client, { account, dossier }, [
+      { type: 'creative.work', data: { workId: undo.workId, revision: 0, removed: true } },
+      { type: 'creative.op', data: { revision: state.revision, applied: [] } },
+    ]);
+    return state;
   }
-  const baseMismatch = input.baseRevision !== undefined && input.baseRevision >= 0 && input.baseRevision !== state.revision;
-  if (baseMismatch || state.revision !== undo.revision || !undoMatches(state.document, undo)) {
-    const snapshot = await readSnapshot(client, account, dossier);
-    throw new ApiFailure('REVISION_STALE', 409, '这条记录之后已有新的修改，不能直接撤销，已为你刷新最新内容。', {
-      revision: state.revision,
-      snapshot,
-    });
-  }
-  const restoreOp: WorldRestoreOp = { op: 'world.restore', undo: { changes: undo.changes, ...(undo.world ? { world: undo.world } : {}) } };
-  const outcome = await applyBatch(
-    client,
-    account,
-    dossier,
-    {
-      baseRevision: state.revision,
-      ops: [restoreOp as unknown as CreativeOp],
-      actor: 'user',
-      internal: true,
-      consumeUndo: { token },
-      note: `撤销：${undo.summary ?? '顾问记入'}`,
-    },
-    state,
+  const next = applyNovelUndo(row.document, undo);
+  const nextRevision = revision + 1;
+  await client.query(
+    `update creative_work set revision=$4, document=$5::jsonb, updated_at=now()
+      where account_id=$1 and dossier_id=$2 and work_id=$3`,
+    [account, dossier, undo.workId, nextRevision, JSON.stringify(next)],
   );
-  return { revision: outcome.revision, check: outcome.check };
+  await appendEvents(client, { account, dossier }, [
+    { type: 'creative.work', data: { workId: undo.workId, revision: nextRevision } },
+    {
+      type: 'creative.text',
+      data: {
+        workId: undo.workId,
+        sceneId: undo.sceneId,
+        state: undo.before?.state ?? 'empty',
+        textVersion: undo.before?.textVersion ?? 0,
+      },
+    },
+    { type: 'creative.op', data: { revision: state.revision, applied: [] } },
+  ]);
+  return state;
+}
+
+/** 白模/镜头批次的撤销：恢复前像，版本继续 +1，并发 whitebox/shot 事件。 */
+async function restoreStageUndo(
+  client: pg.PoolClient,
+  account: string,
+  dossier: string,
+  undo: StageUndoSnapshot,
+  state: WorldState,
+): Promise<WorldState> {
+  if (!stageUndoMatches(state.document, undo))
+    throw await staleUndo(client, account, dossier, '白模或镜头在那之后又被改过，不能直接撤销这一批落盘。');
+  const now = new Date().toISOString();
+  const next = applyStageUndo(state.document, undo, now);
+  const revision = state.revision + 1;
+  await client.query(
+    'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',
+    [account, dossier, revision, JSON.stringify(next)],
+  );
+  const legs = await buildLegs(client, { account, dossier, document: next as CreativeDocument });
+  const check = runCheck({ document: next, legs, revision, now });
+  await saveCheck(client, { account, dossier, revision }, check);
+  const events: { type: string; data: unknown }[] = [
+    { type: 'creative.op', data: { revision, applied: [] } },
+  ];
+  if (undo.whiteboxTouched && undo.placeId) {
+    const box = currentWhitebox(next, undo.placeId);
+    if (box) events.push({ type: 'creative.whitebox', data: box });
+  }
+  if (undo.workId && undo.sceneId) {
+    const shots = ((next.shots ?? []) as { workId?: string; sceneId?: string }[]).filter(
+      (shot) => shot.sceneId === undo.sceneId && shot.workId === undo.workId,
+    );
+    if (shots.length) events.push({ type: 'creative.shot', data: { workId: undo.workId, sceneId: undo.sceneId, shots } });
+  }
+  events.push({ type: 'creative.check', data: check });
+  await appendEvents(client, { account, dossier }, events);
+  return { revision, document: next, latestVersion: state.latestVersion };
 }
 
 /** 这一批里被改到的 leg（手绘、重画、确认 route 提议）。 */

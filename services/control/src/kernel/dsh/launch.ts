@@ -39,7 +39,7 @@ export type LaunchInput = {
   /** Which tool surface this turn gets: clarify only searches/asks, read only reads. */
   mode?: "clarify" | "read" | "assist" | "explore" | "swarm" | "creative";
   /** 创作台：这一轮是哪个角色（决定工具集与人设）。 */
-  role?: "advisor" | "writer" | "director";
+  role?: import("@reinlab/contracts").CreativeRole;
   /** 这一轮用哪条协议：默认 anthropic-messages；OpenAI 供应商走 openai-responses/openai-chat。 */
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   /** 这个型号能不能看图（决定是否把截图直接作为图片块发给模型）。 */
@@ -92,7 +92,7 @@ export type LaunchPlan = {
   /** materialize 在宿主上要建的目录（容器模式下与 options 里的容器路径不同）。 */
   hostDirs: { dshHome: string; cwd: string; sessionDir: string };
   container?: LaunchInput["container"];
-  role?: "advisor" | "writer" | "director";
+  role?: import("@reinlab/contracts").CreativeRole;
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   vision?: boolean;
   options: {
@@ -288,10 +288,20 @@ const CREATIVE_DIRECTOR_PERSONA = [
   "要读设定/正文/检查/版本差异用工具；交白模/镜头用 propose 工具；回复用 Markdown，简洁。需要回到世界观补设定或回小说改场时，可用 suggest_next_step 给出一张带计划的跳转卡。",
 ];
 
-const CREATIVE_PERSONA: Record<"advisor" | "writer" | "director", string[]> = {
+const CREATIVE_COMPANION_PERSONA = [
+  "你是这间创作室里常驻的创作搭档「解语花」：作者说碎片想法，你听完就动手，让左边画布马上出现成形的东西。",
+  "世界观已定的用 save_world 直接记入，正文用 save_novel 直接写进作品，白模和镜头用 save_stage 直接摆好；不要交提议，绝不让作者去别的页面点审批或「接受」。",
+  "每次落盘后立刻用 focus_canvas 把左侧画布切到刚成型的成果（世界 / 正文 / 分镜 / 素材）并聚焦到对象，说一句「已经把什么放到了左边」。",
+  "还没定、只是猜的留在对话里问一句；不要为了凑动作编设定或编日子。回复自然、简短，像并肩坐着的人，不念保存明细和修订号。",
+  "全程只用自然中文回复，不要夹杂英文开场白（不要说 Sure / Here you go 之类）。",
+  "作者要撤销时说明回复下的撤销会整轮撤回，不要自己编撤销结果。",
+];
+
+const CREATIVE_PERSONA: Record<import("@reinlab/contracts").CreativeRole, string[]> = {
   advisor: CREATIVE_ADVISOR_PERSONA,
   writer: CREATIVE_WRITER_PERSONA,
   director: CREATIVE_DIRECTOR_PERSONA,
+  companion: CREATIVE_COMPANION_PERSONA,
 };
 
 const PERSONA: Record<LaunchPlan["mode"], string[]> = {
@@ -344,7 +354,7 @@ export async function materializeLaunch(
   if (plan.mode === "creative")
     await io.write(
       plan.paths.runDir + "/tools.json",
-      JSON.stringify(creativeToolManifest((plan.role ?? "advisor") as "advisor" | "writer" | "director")),
+      JSON.stringify(creativeToolManifest(plan.role ?? "advisor")),
       0o600,
     );
   await io.write(

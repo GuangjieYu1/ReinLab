@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing, NextStepAction, WorldSaveReceipt } from '../../../../../packages/contracts/src/creative';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import type { BoardFocus, RefEvent, Outline, Proposal, TextEdit, Work, WorldSnapshot, CreativeViewing, NextStepAction, WorldSaveReceipt, PaidApproval, AutonomyState } from '../../../../../packages/contracts/src/creative';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import AgentDock, { type DockEvent, type AssetPick, type AssetAt, type DockHandoff } from '../../AgentDock';
-import { CreativeError, type CreativeAdapter } from './adapter';
+import { CreativeError, type CompanionCanvas, type CreativeAdapter } from './adapter';
 
 export const money = (c: { value: number | null; known: boolean }) => c.known && c.value != null ? `¥${c.value.toFixed(3)}` : '用量未知';
 export const pending = (p: Proposal) => p.status === 'pending' || p.status === 'deferred';
@@ -106,6 +106,7 @@ export function contextPart(text: string): { field: 'items' | 'board' | 'viewing
   const t = text.trim();
   if (t.startsWith('档案变动：')) return { field: 'items', value: t.slice(5).replace(/。$/, '').split('；').map(x => x.trim()).filter(Boolean) };
   if (t.startsWith('作者正在看：')) return { field: 'viewing', value: [t.slice(6).trim()] };
+  if (t.startsWith('作者左侧画布：')) return { field: 'viewing', value: [t.slice(7).split('；')[0].trim()] };
   if (t.startsWith('看板现状：')) return { field: 'board', value: [t.slice(5).trim()] };
   if (t.startsWith('素材索引：')) {
     const n = t.split('\n').slice(1).filter(l => l.trim() && !l.trim().startsWith('…')).length;
@@ -124,20 +125,31 @@ export function contextPart(text: string): { field: 'items' | 'board' | 'viewing
 /** 44：LiveWorld 传给小说、视频面的 @ 候选与一次性交接，原样转给 CreativeAssistant。 */
 export type DockBridge = { assetAt: AssetAt; handoff: DockHandoff | null; onHandoffConsumed: (id: string) => void; onNextStep?: (step: NextStepAction, handoffId: string) => void | Promise<void> };
 
+/** 46/48：撤销状态按 dossier + token 记在本地，刷新回放不再露出已失效的「撤销」按钮。 */
+const undoKeyOf = (dossierId: string, save: WorldSaveReceipt) => `creative-undone:${dossierId}:${save.undoToken || (save.opIds ?? []).join(',')}`;
+const isLocallyUndone = (dossierId: string, save: WorldSaveReceipt): boolean => {
+  if (save.undone) return true;
+  try { return localStorage.getItem(undoKeyOf(dossierId, save)) === '1'; } catch { return false; }
+};
+const markLocallyUndone = (dossierId: string, save: WorldSaveReceipt) => {
+  try { localStorage.setItem(undoKeyOf(dossierId, save), '1'); } catch { /* ignore */ }
+};
+
 /** 46：顾问直接记入世界观后的回执：一行摘要 + 撤销。状态留在卡片里，按消息 key 只挂一张。 */
-function SaveBar({ save, adapter, onUndone }: { save: WorldSaveReceipt; adapter: CreativeAdapter; onUndone: () => void }) {
-  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'stale' | 'error'>('idle'), [err, setErr] = useState('');
+function SaveBar({ save, adapter, onUndone, label = '已记入' }: { save: WorldSaveReceipt; adapter: CreativeAdapter; onUndone: () => void; label?: string }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'stale' | 'error'>(() => isLocallyUndone(adapter.dossierId, save) ? 'done' : 'idle'), [err, setErr] = useState('');
   const undo = async () => {
     if (state === 'busy' || state === 'done' || state === 'stale') return;
     setState('busy'); setErr('');
-    try { await adapter.undoWorld(save.undoToken); setState('done'); onUndone(); }
+    // 48：有 opIds 时一并带上，服务端按逆序撤回本轮世界 / 正文 / 白模 / 镜头
+    try { await adapter.undoWorld({ ...(save.undoToken ? { undoToken: save.undoToken } : {}), ...(save.opIds?.length ? { opIds: save.opIds } : {}) }); markLocallyUndone(adapter.dossierId, save); setState('done'); onUndone(); }
     catch (e) {
       if ((e as CreativeError).code === 'REVISION_STALE') { setState('stale'); onUndone(); return; }
       setState('error'); setErr((e as Error).message);
     }
   };
   return <div className="cw-save-bar" data-state={state}>
-    <span className="cw-save-k">已记入</span>
+    <span className="cw-save-k">{label}</span>
     <span className="cw-save-sum" title={save.summary}>{save.summary}</span>
     {state === 'done' ? <em>已撤销</em> : state === 'stale' ? <em>已有后续修改</em>
       : <button type="button" className="cw-save-undo" disabled={state === 'busy'} onClick={() => void undo()}>{state === 'busy' ? '撤销中…' : state === 'error' ? '重试撤销' : '撤销'}</button>}
@@ -156,11 +168,82 @@ function NextCard({ step, onGo }: { step: NextStepAction; onGo?: () => void | Pr
 }
 
 /** 46：顾问工具的作者可读名；服务端给了 label 就用服务端的。 */
-const TOOL_ZH: Record<string, string> = { save_world: '记入世界观', suggest_next_step: '建议下一步' };
+const TOOL_ZH: Record<string, string> = { save_world: '记入世界观', save_novel: '写进正文', save_stage: '摆白模镜头', focus_canvas: '切画布', suggest_next_step: '建议下一步' };
 
-type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director';
-const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演' };
-export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, onNextStep, canAutoRun = true, commandOptions, onWorkflow }: { initialMode?: AssistantMode; modes?: AssistantMode[]; placeId?: string;
+/** 49：花钱确认卡。未决的是唯一带按钮的一张；执行 / 跳过 / 失败都收敛成一行，不堆成一堵墙。 */
+export function PaidApprovalCard({ approval: a, busy, onDecide }: {
+  approval: PaidApproval; busy: boolean; onDecide: (a: PaidApproval, d: 'approve' | 'reject') => void;
+}) {
+  const inflight = a.status === 'approved';
+  if (a.status === 'pending' || inflight) return <div className="cr-pay-card" data-state={inflight ? 'busy' : 'pending'} role="group" aria-label="花钱确认">
+    <span className="rh-micro">先问你 · 最高 ¥{a.estimatedMaxCny.toFixed(2)}</span>
+    <strong>{a.title}</strong>
+    <p>{a.detail}</p>
+    <div className="cr-pay-act">
+      <button type="button" className="rh-btn is-solid" disabled={busy || inflight} onClick={() => onDecide(a, 'approve')}>{busy || inflight ? '执行中…' : '允许执行'}</button>
+      <button type="button" className="rh-btn" disabled={busy || inflight} onClick={() => onDecide(a, 'reject')}>跳过</button>
+      <small>按峰值保守估算，实际以扣费为准</small>
+    </div>
+  </div>;
+  if (a.status === 'executed') {
+    const paid = a.cost?.known && a.cost.value != null ? `¥${a.cost.value.toFixed(2)}` : '用量未知';
+    return <div className="cr-pay-line" data-state="done">
+      <span className="cr-pay-k">已执行</span>
+      <span className="cr-pay-t" title={a.title}>{a.title}</span>
+      <span className="cr-pay-cost">{paid}</span>
+      {a.resultSummary && <small title={a.resultSummary}>{a.resultSummary}</small>}
+    </div>;
+  }
+  if (a.status === 'rejected') return <div className="cr-pay-line" data-state="off">
+    <span className="cr-pay-k">已跳过</span><span className="cr-pay-t" title={a.title}>{a.title}</span>
+  </div>;
+  return <div className="cr-pay-line" data-state="fail" role="alert">
+    <span className="cr-pay-k">没做成</span><span className="cr-pay-t" title={a.title}>{a.title}</span>
+    <small>{a.error || '原因未知'}</small>
+  </div>;
+}
+
+/** 49：输入框上方的常驻确认区：未决置前，已决最多展开最近 3 条。 */
+export function PaidApprovalTray({ approvals, error, busyId, onDecide }: {
+  approvals: PaidApproval[]; error?: string; busyId: string | null; onDecide: (a: PaidApproval, d: 'approve' | 'reject') => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const open_ = approvals.filter(a => a.status === 'pending' || a.status === 'approved');
+  const decided = approvals.filter(a => a.status !== 'pending' && a.status !== 'approved');
+  const shown = open ? decided : decided.slice(-3);
+  if (!open_.length && !decided.length && !error) return null;
+  return <section className="cr-pay" aria-label="花钱确认">
+    {error && <p className="cr-pay-err" role="alert">{error}</p>}
+    {open_.map(a => <PaidApprovalCard key={a.id} approval={a} busy={busyId === a.id} onDecide={onDecide} />)}
+    {shown.map(a => <PaidApprovalCard key={a.id} approval={a} busy={false} onDecide={onDecide} />)}
+    {decided.length > 3 && <button type="button" className="cr-pay-more" onClick={() => setOpen(o => !o)}>{open ? '收起早先的' : `更早 ${decided.length - 3} 条`}</button>}
+  </section>;
+}
+
+/** 49：两档权限开关（输入框旁常驻）。托管开着时显示实时余量，点一下就能切回先问。 */
+export function AutonomySwitch({ autonomy, busy, onMode }: {
+  autonomy: AutonomyState | null; busy: boolean; onMode: (m: 'ask' | 'auto') => void;
+}) {
+  const mode = autonomy?.mode ?? 'ask';
+  return <div className="cr-auto" role="group" aria-label="花钱权限">
+    <button type="button" aria-pressed={mode === 'ask'} disabled={busy} title="花钱的动作（出图、出片、视频拆解）先出一张确认卡" onClick={() => onMode('ask')}>花钱先问</button>
+    <button type="button" aria-pressed={mode === 'auto'} disabled={busy} title="累计花费 ≤ ¥5 的动作由解语花直接执行；超了自动回到先问" onClick={() => onMode('auto')}>
+      {mode === 'auto' && autonomy ? `托管 · 剩 ¥${autonomy.remainingCny.toFixed(2)}` : '托管 · ¥5'}
+    </button>
+  </div>;
+}
+
+type AssistantMode = 'creative_writer' | 'creative_advisor' | 'creative_director' | 'creative_companion';
+const MODE_ZH: Record<AssistantMode, string> = { creative_writer: '写作助手', creative_advisor: '设定顾问', creative_director: '分镜导演', creative_companion: '解语花' };
+/** 48：解语花（统一外壳右栏）。canvas 随每句送出；label 是上下文条上显示的人话；slot 放在输入框上方的工具位（权限档）。 */
+export type CompanionBridge = { canvas: CompanionCanvas; label: { kind: string; label: string } | null; slot?: ReactNode;
+  /** 49：托管状态与花钱确认卡（外壳拉取并订阅，这里只渲染）。 */
+  autonomy?: AutonomyState | null; autonomyBusy?: boolean; onAutonomyMode?: (m: 'ask' | 'auto') => void;
+  approvals?: PaidApproval[]; approvalError?: string; approvalBusyId?: string | null; onDecide?: (a: PaidApproval, d: 'approve' | 'reject') => void;
+  /** 50：点「新会话」或创建新 run 时同步外壳的 autoRunId / 托管态。 */
+  onRunChange?: (runId: string | null) => void };
+export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, onUpdate, onBoard, focusLog, refLog, initialMode = 'creative_writer', modes = ['creative_writer', 'creative_advisor'], assetOptions, assetAt, handoff, onHandoffConsumed, onNextStep, canAutoRun = true, commandOptions, onWorkflow, companion }: { initialMode?: AssistantMode;
+  /** 48：给了就以解语花身份运行：走 assistant/turns，带左画布上下文，不挂跳面卡。 */ companion?: CompanionBridge; modes?: AssistantMode[]; placeId?: string;
   /** 46：顾问回复里的「下一步」被点了：宿主把计划交接到目标面。handoffId 稳定（按消息 key）。 */ onNextStep?: (step: NextStepAction, handoffId: string) => void | Promise<void>;
   /** 46：目标上下文齐备时才允许 autoRun 交接直接发送。默认 true。 */ canAutoRun?: boolean;
   /** 44：本地素材 + 公共库的 @ 候选（LiveWorld 统一准备）。 */ assetAt?: AssetAt;
@@ -172,20 +255,23 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
   /** 41 第二批：@ 下拉候选列表（来自 asset-tree）。 */ assetOptions?: { id: string; versionId: string; name: string; kind: string }[];
   /** 41 第二批：/ 命令清单。 */ commandOptions?: KernelCommand[];
   /** 41：workflow 类命令由宿主直接调对应接口，返回一行结果。 */ onWorkflow?: (id: string, args: Record<string, string>) => Promise<string> }) {
-  const [mode, setMode] = useState<AssistantMode>(initialMode);
+  const [mode, setMode] = useState<AssistantMode>(companion ? 'creative_companion' : initialMode);
+  const isCompanion = mode === 'creative_companion';
+  const comp = useRef(companion); comp.current = companion;
+  const fresh = useRef(false); // 「新会话」后下一句让服务端另开一条 companion 会话
   // 46：交接到达时回到本面的默认角色（小说面 = 写作助手），免得计划发给了作者刚切过去的顾问
-  useEffect(() => { if (handoff) setMode(initialMode); }, [handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (handoff && !companion) setMode(initialMode); }, [handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // 「助手会看到」：换了对象就重新默认带上；作者可以对这一句关掉
-  const viewKey = viewing ? `${viewing.face}:${viewing.ref?.kind ?? ''}:${viewing.ref?.id ?? ''}` : '';
+  const viewKey = companion ? `${companion.canvas.face ?? ''}:${companion.label?.kind ?? ''}:${companion.label?.label ?? ''}` : viewing ? `${viewing.face}:${viewing.ref?.kind ?? ''}:${viewing.ref?.id ?? ''}` : '';
   const [muted, setMuted] = useState(false);
   useEffect(() => { setMuted(false); }, [viewKey]);
   const sending = viewing && !muted ? viewing : null;
   const [events, setEvents] = useState<DockEvent[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [usage, setUsage] = useState<{ input: number; output: number; cacheRead: number; cost: number | null } | null>(null);
   // 每个助手角色各自选型号，按账号记住（DSH 运行层）
-  const role = ({ creative_advisor: 'advisor', creative_writer: 'writer', creative_director: 'director' } as const)[mode];
+  const role = ({ creative_advisor: 'advisor', creative_writer: 'writer', creative_director: 'director', creative_companion: 'companion' } as const)[mode];
   const [catalog, setCatalog] = useState<Awaited<ReturnType<NonNullable<CreativeAdapter['models']>>> | null>(null);
-  const [prefs, setPrefs] = useState<Partial<Record<'advisor' | 'writer' | 'director', string>>>({});
+  const [prefs, setPrefs] = useState<Partial<Record<'advisor' | 'writer' | 'director' | 'companion', string>>>({});
   useEffect(() => {
     if (!adapter.models) return;
     void Promise.all([adapter.models(), adapter.modelPrefs?.() ?? { prefs: {} }]).then(([m, p]) => { setCatalog(m); setPrefs(p.prefs); }).catch(() => setCatalog(null));
@@ -236,9 +322,10 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
           // 46：结构化字段挂在回复下方；实时与回放走同一条路径，按消息 key 去重。回放只渲染，不自动跳转
           if (ev.action === 'assistant/message') {
             const save = (p.worldSave ?? msg.worldSave) as WorldSaveReceipt | undefined, step = (p.nextStep ?? msg.nextStep) as NextStepAction | undefined;
-            if (save?.undoToken) setEvents(xs => xs.some(x => x.id === `save:${key}`) ? xs : [...xs, { id: `save:${key}`, kind: 'card' as const,
-              body: <SaveBar save={save} adapter={adapter} onUndone={() => update.current()} /> }]);
-            if (step?.label) setEvents(xs => xs.some(x => x.id === `next:${key}`) ? xs : [...xs, { id: `next:${key}`, kind: 'card' as const,
+            if (save?.undoToken || save?.opIds?.length) setEvents(xs => xs.some(x => x.id === `save:${key}`) ? xs : [...xs, { id: `save:${key}`, kind: 'card' as const,
+              body: <SaveBar save={save} adapter={adapter} label={isCompanion ? '已落盘' : '已记入'} onUndone={() => update.current()} /> }]);
+            // 48：解语花自己用 focus_canvas 把画布带过去，不再挂逼人点的跳面卡
+            if (step?.label && !isCompanion) setEvents(xs => xs.some(x => x.id === `next:${key}`) ? xs : [...xs, { id: `next:${key}`, kind: 'card' as const,
               body: <NextCard step={step} onGo={() => next.current?.(step, `next:${key}`)} /> }]);
           }
           // §14.8：下载要登录时，回复下挂「打开素材浏览器」；网址取作者最近贴的链接
@@ -291,8 +378,18 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
     let run: { id: string };
     try {
       const id = runId.current;
+      if (isCompanion && comp.current) {
+        // 48：assistant/turns 不收 attach：点名素材写进这一句，第一件同时作为画布上的素材焦点
+        const c = comp.current.canvas, names = attach?.map(a => `《${a.name}》（${a.assetId}）`).join('、');
+        const canvas: CompanionCanvas = muted ? { face: c.face, autonomyMode: c.autonomyMode } : { ...c, ...(attach?.[0] ? { assetId: attach[0].assetId } : {}) };
+        const r = await adapter.companionTurn({ query: names ? `${text}\n\n参考素材：${names}` : text, canvas, ...(fresh.current || !id ? { newSession: fresh.current } : {}) }, idemKey);
+        fresh.current = false; run = { id: r.id };
+        if (id && r.id !== id) setEvents([]);
+        comp.current.onRunChange?.(r.id);
+      } else {
       if (id) await adapter.sayAssistant(id, text, undefined, sending, attachBody, idemKey);
       run = id ? { id } : await adapter.startAssistant(text, mode, workId, sceneId, placeId, model, sending, attachBody, idemKey);
+      }
       runId.current = run.id;
     }
     catch (e) { running.current = false; setBusy(false); setError((e as Error).message); return false; }
@@ -315,14 +412,22 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
     await send(`请调用「${cmd.label}」（${name}）${argText ? `，参数：${argText}` : ''}。`);
   };
   const controls = <>{modes.length > 1 && <select aria-label="助手角色" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>{modes.map(m => <option key={m} value={m}>{MODE_ZH[m]}</option>)}</select>}
-    <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; setEvents([]); setError(''); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
+    {companion?.slot}
+    <button className="rh-btn" disabled={busy || !events.length} onClick={() => { epoch.current++; runId.current = null; fresh.current = isCompanion; setEvents([]); setError(''); comp.current?.onRunChange?.(null); }} title="清掉这段对话，下一句另开一个会话">新会话</button></>;
+  // 49：权限档在输入框旁常驻；花钱确认卡贴在输入框上方（对话流之外，不随回复滚走）
+  const aboveInput = isCompanion && companion && (companion.autonomy !== undefined || companion.approvals?.length)
+    ? <div className="cr-pay-tray-wrap">
+      {companion.onAutonomyMode && <AutonomySwitch autonomy={companion.autonomy ?? null} busy={!!companion.autonomyBusy} onMode={companion.onAutonomyMode} />}
+      {companion.onDecide && <PaidApprovalTray approvals={companion.approvals ?? []} error={companion.approvalError} busyId={companion.approvalBusyId ?? null} onDecide={companion.onDecide} />}
+    </div> : undefined;
   return <>{error && <p className="cw-ad-err" role="alert">{error}</p>}
-    <AgentDock name={MODE_ZH[mode]} context={viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target="当前世界观 · 真实会话" actions={controls} plan={{ stages: mode === 'creative_advisor' ? ['一起聊', '记入世界观', '下一步'] : ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy}
-      suggestions={mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }]
+    <AgentDock name={MODE_ZH[mode]} context={isCompanion ? (companion?.label ? { kind: companion.label.kind, label: companion.label.label, muted, onToggle: () => setMuted(m => !m) } : null) : viewing?.ref ? { kind: REF_ZH[viewing.ref.kind], label: viewing.ref.label + (viewing.ref.version ? ` · v${viewing.ref.version}` : ''), muted, onToggle: () => setMuted(m => !m) } : null} target={isCompanion ? '当前档案 · 常驻会话' : '当前世界观 · 真实会话'} actions={controls} plan={{ stages: isCompanion ? ['听想法', '直接落盘', '带到画布'] : mode === 'creative_advisor' ? ['一起聊', '记入世界观', '下一步'] : ['阅读资料', '提出建议', '作者确认'], current: 0 }} events={events} busy={busy}
+      suggestions={isCompanion ? [{ id: 'idea', label: '说个故事碎片', fill: '我有个想法：' }, { id: 'write', label: '接着写这一场', fill: '接着写这一场。' }, { id: 'stage', label: '把这场摆成分镜', fill: '把这一场摆成白模舞台和镜头。' }]
+        : mode === 'creative_director' ? [{ id: 'cut', label: '拆镜头', fill: '把这一场拆成镜头。' }]
         : mode === 'creative_advisor' ? [{ id: 'open', label: '先聊个故事开头', fill: '我想先聊聊这个故事怎么开头：' }, { id: 'sort', label: '帮我理一下人物和地点', fill: '帮我理一下现在有哪些人物和地点，哪些还没定下来。' }]
         : [{ id: 'add', label: '加人物', fill: '加一个人物：请提出与现有事件、路线接得上的经历，先做硬检查再提交提议。' }]}
-      onSend={(text, attach, idemKey) => send(text, attach, idemKey)} assetOptions={assetOptions} assetAt={assetAt} handoff={handoff} onHandoffConsumed={onHandoffConsumed} canAutoRun={canAutoRun} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
+      onSend={(text, attach, idemKey) => send(text, attach, idemKey)} assetOptions={assetOptions} assetAt={assetAt} handoff={handoff} onHandoffConsumed={onHandoffConsumed} canAutoRun={canAutoRun} commandOptions={commandOptions} onCommand={(cmd, args) => void runCommand(cmd, args)} aboveInput={aboveInput} footnote={<>{catalog && <select className="ad-model" aria-label="模型" title={runId.current ? '换型号从下一个新会话起生效' : '这个助手用的模型'} disabled={busy} value={model} onChange={e => pickModel(e.target.value)}>
       {catalog.groups.map(g => <optgroup key={g.provider} label={g.label}>{g.models.map(m => <option key={m.id} value={m.id}>{m.label}{m.reasoning ? ' · 思考' : ''}</option>)}</optgroup>)}</select>}
-      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : mode === 'creative_advisor' ? '已定内容会直接记入世界观，随时可一键撤销' : 'AI 只提议，接受后才入账或落笔'}</span></>} />
+      <span>{usage ? `用量 ${(usage.input + usage.output).toLocaleString()} tok${usage.cacheRead ? `（缓存 ${usage.cacheRead.toLocaleString()}）` : ''} · ${usage.cost === null ? '花费未知' : `¥${usage.cost.toFixed(4)}`}` : isCompanion ? '解语花直接落盘，每轮都能一键撤销' : mode === 'creative_advisor' ? '已定内容会直接记入世界观，随时可一键撤销' : 'AI 只提议，接受后才入账或落笔'}</span></>} />
   </>;
 }

@@ -32,7 +32,14 @@ const output = {
 
 export function apply(ctx, config) {
   const controlUrl = required(config, "controlUrl").replace(/\/+$/, "");
-  const role = config.role === "writer" ? "writer" : config.role === "director" ? "director" : "advisor";
+  const role =
+    config.role === "companion"
+      ? "companion"
+      : config.role === "writer"
+        ? "writer"
+        : config.role === "director"
+          ? "director"
+          : "advisor";
   const call = async (tool, args) => {
     const token = await readToken(config);
     const response = await fetch(`${controlUrl}/kernel/tool`, {

@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import type { CompanionAutonomyMode, CreativeFace, CreativeRole } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { appendEvent } from '../ledger';
 import { advise, type AdvisorDeps } from './advisor';
@@ -16,7 +17,41 @@ import { loadWorld } from './service';
 import { runGenerate, startGenerate, type WriterDeps } from './writer';
 import { runTurn } from './assistant-session';
 
-export type CreativeMode = 'creative_advisor' | 'creative_writer' | 'creative_director';
+export type CreativeMode = 'creative_advisor' | 'creative_writer' | 'creative_director' | 'creative_companion';
+
+const creativeModeOf = (role: CreativeRole): CreativeMode =>
+  role === 'companion'
+    ? 'creative_companion'
+    : role === 'writer'
+      ? 'creative_writer'
+      : role === 'director'
+        ? 'creative_director'
+        : 'creative_advisor';
+
+/** 48：左画布上下文，随每条消息一起进 run.input，工具默认对着它动手。 */
+export type CanvasContextInput = {
+  face?: CreativeFace;
+  workId?: string | null;
+  sceneId?: string | null;
+  placeId?: string | null;
+  shotId?: string | null;
+  entityId?: string | null;
+  assetId?: string | null;
+  autonomyMode?: CompanionAutonomyMode;
+};
+
+/** 只收已知字段，null 表示「作者明确没选」，undefined 表示这次没带。 */
+export function canvasPatchOf(canvas?: CanvasContextInput | null): Record<string, unknown> {
+  if (!canvas) return {};
+  const patch: Record<string, unknown> = {};
+  if (canvas.face !== undefined) patch.face = canvas.face;
+  for (const key of ['workId', 'sceneId', 'placeId', 'shotId', 'entityId', 'assetId'] as const) {
+    const value = canvas[key];
+    if (value !== undefined) patch[key] = value;
+  }
+  patch.autonomyMode = canvas.autonomyMode ?? 'ask';
+  return patch;
+}
 
 export type CreativeRunDeps = {
   db: import('../db/database').Database;
@@ -29,6 +64,8 @@ export type CreativeRunDeps = {
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（look）。 */
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: import('./companion-vault-tools').CompanionVaultDeps;
 };
 
 const ROLE = 'bench-assist';
@@ -37,7 +74,17 @@ const ROLE = 'bench-assist';
 export async function createCreativeRun(
   client: pg.PoolClient,
   account: string,
-  input: { dossierId: string; mode: CreativeMode; query: string; workId?: string; sceneId?: string; placeId?: string },
+  input: {
+    dossierId: string;
+    mode: CreativeMode;
+    query: string;
+    workId?: string;
+    sceneId?: string;
+    placeId?: string;
+    role?: CreativeRole;
+    canvas?: CanvasContextInput;
+    autonomyMode?: CompanionAutonomyMode;
+  },
 ): Promise<string> {
   const dossier = (
     await client.query('select bench from dossier where id=$1 and account_id=$2', [input.dossierId, account])
@@ -58,13 +105,91 @@ export async function createCreativeRun(
       JSON.stringify({
         query: input.query,
         creativeMode: input.mode,
+        role:
+          input.mode === 'creative_companion'
+            ? 'companion'
+            : input.mode === 'creative_writer'
+              ? 'writer'
+              : input.mode === 'creative_director'
+                ? 'director'
+                : 'advisor',
         ...(input.workId ? { workId: input.workId } : {}),
         ...(input.sceneId ? { sceneId: input.sceneId } : {}),
         ...(input.placeId ? { placeId: input.placeId } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        ...canvasPatchOf(input.canvas ? { ...input.canvas, ...(input.autonomyMode ? { autonomyMode: input.autonomyMode } : {}) } : null),
       }),
     ],
   );
   return runId;
+}
+
+/**
+ * 48：解语花的常驻会话。一个档案按 `dossierId + role='companion'` 复用最近一条 run；
+ * 每条消息把当前左画布写进 run.input（工具从那里读默认 workId/sceneId/placeId）。
+ */
+export async function ensureAssistantRun(
+  client: pg.PoolClient,
+  account: string,
+  input: {
+    dossierId: string;
+    role: CreativeRole;
+    query: string;
+    canvas?: CanvasContextInput | null;
+    workId?: string;
+    sceneId?: string;
+    placeId?: string;
+    newSession?: boolean;
+  },
+): Promise<{ runId: string; reused: boolean }> {
+  const dossier = (
+    await client.query<{ bench: string }>('select bench from dossier where id=$1 and account_id=$2', [
+      input.dossierId,
+      account,
+    ])
+  ).rows[0];
+  if (!dossier) throw new ApiFailure('DOSSIER_NOT_FOUND', 404, '档案不存在。');
+  if (dossier.bench !== 'creative')
+    throw new ApiFailure('BENCH_UNSUPPORTED', 400, '只有创作台档案能开创作助手。');
+  const canvas = canvasPatchOf(input.canvas ?? null);
+  const merged = {
+    query: input.query,
+    role: input.role,
+    creativeMode: creativeModeOf(input.role),
+    ...canvas,
+    ...(input.workId ? { workId: input.workId } : {}),
+    ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+    ...(input.placeId ? { placeId: input.placeId } : {}),
+  };
+  if (!input.newSession) {
+    const existing = (
+      await client.query<{ id: string }>(
+        `select id from run
+          where account_id=$1 and dossier_id=$2 and mode='creative'
+            and input->>'role'=$3 and state <> 'cancelled'
+          order by created_at desc limit 1`,
+        [account, input.dossierId, input.role],
+      )
+    ).rows[0];
+    if (existing) {
+      await client.query(
+        `update run
+            set input = (input || $3::jsonb) || jsonb_build_object('turn', coalesce((input->>'turn')::int, 0) + 1),
+                state='running',
+                ended_at=null
+          where account_id=$1 and id=$2`,
+        [account, existing.id, JSON.stringify(merged)],
+      );
+      return { runId: existing.id, reused: true };
+    }
+  }
+  const runId = randomUUID();
+  await client.query(
+    `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+     values($1,$2,$3,$4,'creative',$5,'queued',1,$6)`,
+    [runId, account, input.dossierId, input.role === 'companion' ? 'creative' : 'bench-assist', randomUUID(), JSON.stringify({ ...merged, turn: 1 })],
+  );
+  return { runId, reused: false };
 }
 
 const say = async (
@@ -100,7 +225,7 @@ export async function runCreativeSession(
     ).rows[0];
     return String(row?.input.query ?? '');
   });
-  await runTurn({ db: deps.db, ...(deps.chat ? { chat: deps.chat } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}) }, account, runId, query);
+  await runTurn({ db: deps.db, ...(deps.chat ? { chat: deps.chat } : {}), ...(deps.download ? { download: deps.download } : {}), ...(deps.web ? { web: deps.web } : {}), ...(deps.vision ? { vision: deps.vision } : {}), ...(deps.vault ? { vault: deps.vault } : {}) }, account, runId, query);
 }
 
 async function legacySession(

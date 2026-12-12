@@ -9,10 +9,11 @@ import { ProposalBar } from './Board';
 import { exportGlb } from './gltf';
 import { innLobbyTemplate } from './furniture';
 import { CreativeAssistant, type DockBridge } from './NovelPanels';
+import type { EmbedProps } from './embed';
 import { fileUrl } from './PersonLook';
 import { recordShot, Viewport3, type Doll, type Mark, type Scene3, type ViewportHandle } from './Viewport3';
 import { catalogOf, kimodoMotionOf, modelUrlOf, type ResolvedMotion } from './stage-assets';
-import type { Catalog, CameraKey, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
+import type { Catalog, CameraKey, Motion, VaultAsset, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { Face } from './LiveVault';
 import './video-live.css';
 
@@ -134,8 +135,76 @@ function useTakeRefs(adapter: CreativeAdapter, shotId: string | null) {
 
 const bindName = (b?: Bound) => b?.ok ? b.name : null;
 const bindWarn = (b: Bound | undefined, what: string) => b && !b.ok ? `资产不可用（${b.why}），已使用${what}` : null;
+/**
+ * 50：候选失败的原始字符串（常见是「出片平台拒绝（400）：{"error":...」或被截断的 JSON）解析成一句人话。
+ * 绝不把生硬 JSON 花括号直接暴露在界面上。
+ */
+export function humanError(raw: string | null | undefined, limit = 160): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const pick = (o: unknown): string => {
+    if (!o || typeof o !== 'object') return '';
+    const x = o as Record<string, unknown>;
+    const inner = x.error && typeof x.error === 'object' ? (x.error as Record<string, unknown>) : null;
+    for (const v of [inner?.message, x.message, x.detail, x.failure, x.reason, x.error]) if (typeof v === 'string' && v.trim()) return v.trim();
+    return '';
+  };
+  const translate = (msg: string, prefix: string): string => {
+    const m = msg.toLowerCase();
+    let zh = '';
+    if (m.includes('video duration') || (m.includes('duration') && m.includes('invalid'))) zh = '视频时长超出出片平台支持的范围，请调整镜头时长或参考视频后重试。';
+    else if (m.includes('rate limit') || m.includes('too many requests') || m.includes('quota')) zh = '出片平台限流或额度不足，稍等片刻再试。';
+    else if (m.includes('sensitive') || m.includes('content') && (m.includes('policy') || m.includes('safety') || m.includes('audit'))) zh = '画面描述或参考图触发了出片平台的内容审核，请微调描述后再试。';
+    else if (m.includes('invalidparameter') || m.includes('not valid')) zh = '提交的镜头参数不符合出片平台要求，请检查时长与参考图后重试。';
+    const out = zh ? (prefix ? `${prefix}：${zh}` : zh) : (prefix ? `${prefix}：${msg}` : msg);
+    return out.length > limit ? `${out.slice(0, limit)}…` : out;
+  };
+  const brace = s.indexOf('{');
+  if (brace >= 0) {
+    const prefix = s.slice(0, brace).replace(/[：:\s]+$/, '');
+    const jsonPart = s.slice(brace);
+    try {
+      const msg = pick(JSON.parse(jsonPart));
+      if (msg) return translate(msg, prefix);
+    } catch {
+      // 后端落库时可能已把长 JSON 截断（带 …）：从残片里提取 message / code
+      const mMsg = jsonPart.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/);
+      if (mMsg?.[1]) return translate(mMsg[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/…+$/, '').trim(), prefix);
+      const mCode = jsonPart.match(/"code"\s*:\s*"([^"]+)"/);
+      if (mCode?.[1]) return translate(mCode[1], prefix);
+    }
+    return prefix ? `${prefix}，请检查镜头时长与参考图后重试。` : '出片平台返回了错误，请检查镜头参数后重试。';
+  }
+  return s.length > limit ? `${s.slice(0, limit)}…` : s;
+}
 
-export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
+/** 50：动作候选的简短区分后缀（引擎 + 时长 / 段数），消除同名动作分不清。 */
+function motionTag(m: Motion): string {
+  if (m.engine === 'kimodo') return `Kimodo · ${(m.segments.reduce((s, x) => s + x.durationSec, 0)).toFixed(1)}s`;
+  if (m.engine === 'mesh2motion') return `Mesh2Motion · ${m.steps.length} 段`;
+  if (m.engine === 'kalidokit') return `Kalidokit · ${(m.poses.length / 24).toFixed(1)}s`;
+  return 'Posecode';
+}
+/** 动作下拉候选的详情缓存：摘要列表不带 content，按 id 取一次详情做后缀，取不到就不加。 */
+function useMotionTags(adapter: CreativeAdapter, assets: VaultSummary[]) {
+  const [tags, setTags] = useState<Record<string, string>>({});
+  const key = assets.map(a => a.id).join(',');
+  useEffect(() => {
+    let off = false;
+    const missing = assets.filter(a => a.type === 'motion');
+    for (const a of missing) {
+      void adapter.vault.vaultAsset(a.id).then(x => {
+        if (off || x.content.type !== 'motion') return;
+        const tag = motionTag(x.content.motion);
+        setTags(t => t[a.id] === tag ? t : { ...t, [a.id]: tag });
+      }, () => { /* 详情取不到：下拉只显示名字 */ });
+    }
+    return () => { off = true; };
+  }, [adapter, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  return tags;
+}
+
+export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, canvasTarget, onFocusChange, refresh: refreshTick, ...props }: BenchProps & EmbedProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
   /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
   const [snap, setSnap] = useState(snapshot); const snapRef = useRef(snap); snapRef.current = snap;
   const [works, setWorks] = useState<Work[]>([]), [workId, setWorkId] = useState(''), [work, setWork] = useState<Work | null>(null), [sceneId, setSceneId] = useState('');
@@ -144,10 +213,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
-  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
+  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
   // 44：交接来了先展开导演，展开后才把交接交给输入框
-  useEffect(() => { if (dock?.handoff) setTab('director'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (dock?.handoff && !embedded) setTab('director'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const vp = useRef<ViewportHandle>(null);
   const primDraft = useRef<PrimEdit | null>(null), [primMove, setPrimMove] = useState<PrimEdit | null>(null);
   /** 按下缩放滑杆时冻结的原始尺寸 s₀：倍率从 1× 起算，松手提交 s₀ × 倍率，避免把倍率再乘一次。 */
@@ -172,6 +241,21 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
   useEffect(() => { void loadWb().catch(e => setErr(e.message)); }, [loadWb]);
   const loadProps = useCallback(async () => { const r = await adapter.proposals({ status: 'pending', limit: '60' }); setProps2(r.proposals.filter(p => p.kind === 'whitebox' || p.kind === 'shots')); }, [adapter]);
   useEffect(() => { void loadProps().catch(() => {}); }, [loadProps]);
+  // 48：解语花 focus_canvas 到某一场 / 房间 / 镜头。镜头要等这场的镜头表到了再选中
+  const wantShot = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canvasTarget || canvasTarget.face !== 'video') return;
+    const c = canvasTarget;
+    if (c.workId && c.workId !== workId) { setWorkId(c.workId); if (!c.sceneId) setSceneId(''); }
+    if (c.sceneId) setSceneId(c.sceneId);
+    if (c.placeId) setPlaceId(c.placeId);
+    wantShot.current = c.shotId ?? null;
+    if (c.shotId) setTab('shot');
+    void loadShots().catch(() => {}); void loadWb().catch(() => {}); void loadProps().catch(() => {});
+  }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const id = wantShot.current; if (id && shots.some(x => x.id === id)) { wantShot.current = null; setSel(id); } }, [shots]);
+  // 48：外壳要求重取（撤销 / 一轮对话结束）
+  useEffect(() => { if (refreshTick) { void adapter.load().then(setSnap).catch(() => {}); void loadShots().catch(() => {}); void loadWb().catch(() => {}); void loadProps().catch(() => {}); } }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
   // 事件流：只订一次，游标跟着走（换场、换房间不重订，免得从头重放旧事件）
   const cur = useRef({ placeId, sceneId, workId, loadShots, loadWb, loadProps }); cur.current = { placeId, sceneId, workId, loadShots, loadWb, loadProps };
   const cursor = useRef(snapshot.cursor);
@@ -222,6 +306,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
   const allShots = [...shots, ...ghostShots].sort((a, b) => a.n - b.n || (isGhost(a.id) ? 1 : -1));
   const shot = (draft && draft.id === sel ? draft : allShots.find(s => s.id === sel)) ?? null;
   useEffect(() => { setDraft(null); setT(0); setPlaying(false); }, [sel]);
+  // 48：作者点中的镜头 / 房间 / 场同步给右栏解语花（虚影镜头不算）
+  const focusCb = useRef(onFocusChange); focusCb.current = onFocusChange;
+  const focusShot = sel && !isGhost(sel) ? shots.find(x => x.id === sel) ?? null : null;
+  const placeName = snap.entities.find(e => e.id === placeId)?.name ?? null;
+  useEffect(() => { focusCb.current?.({ workId: workId || null, sceneId: sceneId || null, placeId: placeId || null, shotId: focusShot?.id ?? null, label: focusShot ? `镜 ${focusShot.n}` : scene?.title ?? placeName }); }, [workId, sceneId, placeId, focusShot?.id, focusShot?.n, scene?.title, placeName]);
   // 白模提议归哪个地点、选中的镜头在哪个房间：视口跟过去
   useEffect(() => { const op = ghostProp?.ops.find(o => 'placeId' in o && o.op.startsWith('whitebox')) as { placeId?: string } | undefined; if (op?.placeId) setPlaceId(op.placeId); }, [ghostProp?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (shot?.placeId && shot.placeId !== placeId) setPlaceId(shot.placeId); }, [shot?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -234,6 +323,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
     model3d: [...new Set((wb?.prims ?? []).map(p => p.vaultModelId).filter(Boolean) as string[])],
   }), [shot?.id, shot?.cast, shot?.camera.vaultCameraId, wb?.version, wb?.prims]); // eslint-disable-line react-hooks/exhaustive-deps
   const { lists, bound, catalog, refresh: refreshBinds } = useVaultBindings(adapter, bindIds);
+  // 50：人物动作下拉的区分后缀（引擎 + 时长 / 段数）
+  const motionTags = useMotionTags(adapter, lists.motion ?? []);
   // 45：本次出片参考图（只在已保存镜头上取；提议镜头与拖动中不发 GET）
   const takeRefs = useTakeRefs(adapter, shot && !isGhost(shot.id) ? shot.id : null);
   // 切镜或切地点：清掉失效的家具选中态；重开镜头时重新核对绑定状态（回收站里恢复的资产能再次生效）
@@ -268,6 +359,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
     catch (e) { const x = e as CreativeError; if (x.code === 'REVISION_STALE') { const s = await adapter.load(); setSnap(s); snapRef.current = s; const r = await adapter.ops(s.world.revision, list); setSnap(v => ({ ...v, world: { ...v.world, revision: r.revision } })); } else throw e; }
   };
   const editable = !!shot && !isGhost(shot.id) && !busy && !rec;
+  // 50：预演进度非 0 时微调滑杆锁住（在非起点拖动会错位），提示一条可点的「回到 0s 编辑」
+  const atStart = t <= 1e-4;
+  const resetT = () => { setPlaying(false); setT(0); };
+  const lockTune = (busyNow: boolean) => busyNow || !atStart;
   // 拖动中的镜头：放 ref 里同步更新（pointermove 不会立刻重渲染，松手时要拿到最新的）
   const draftRef = useRef<Shot | null>(null);
   useEffect(() => { draftRef.current = null; }, [sel]);
@@ -359,11 +454,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
 
   const stepLabel = ai ? `导演 · ${ai.step}${ai.progress?.total ? ` · ${ai.progress.done}/${ai.progress.total}` : ''}` : null;
   const recorded = shots.filter(s => s.preview).length;
-  return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="video" onFace={f => onFace(f as Face)}
-    faces={[{ id: 'world', label: '世界观', en: 'WORLD' }, { id: 'novel', label: '小说', en: 'NOVEL' }, { id: 'video', label: '视频', en: 'VIDEO', badge: shots.length }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' }]}
-    strip={<>《{snap.world.title}》 · {work?.title ?? '作品'} · {scene?.title ?? '场'}</>}
-    status={<><span>真实数据</span><span>{shots.length} 镜</span><span>预演 {recorded}/{shots.length}</span><span>白模 v{wb?.version ?? 0} · {wb?.prims.length ?? 0} 部件</span></>}>
-    <div className="cr rh cw lv">
+  const body = <div className="cr rh cw lv" data-embedded={embedded || undefined}>
       <aside className="lv-text">
         <div className="cw-row lv-pick">
           <select aria-label="作品" value={workId} onChange={e => { setWorkId(e.target.value); setSceneId(''); }}>{works.map(w => <option key={w.id} value={w.id}>{w.title}</option>)}</select>
@@ -385,7 +476,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
         <div className="lv-view">
           <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => setMode('camera')} />
           {stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
-          {!wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}去右边「导演」说「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
+          {!wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}{embedded ? '跟右边解语花说' : '去右边「导演」说'}「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
         </div>
         {ghostProp && (pv || pvErr) && <ProposalBar proposal={ghostProp} preview={pv} previewError={pvErr} proposals={props2} busy={busy}
           onDecide={d => void decide(ghostProp, d)} onClose={() => setGhostId(null)}
@@ -409,7 +500,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
           {cut?.file?.state === 'failed' && <span className="cw-warn">{cut.file.failure}</span>}
         </div>}
       </section>
-      <aside className="cw-side lv-side"><nav className="cw-tabs">{(['shot', 'director', 'props', 'refs'] as const).map((p, i) => <button key={p} aria-selected={tab === p} onClick={() => setTab(p)}>{['镜头', '导演', `提议${props2.length ? ` ${props2.length}` : ''}`, '素材'][i]}</button>)}</nav><div className="cw-side-body">
+      <aside className="cw-side lv-side"><nav className="cw-tabs">{(['shot', 'director', 'props', 'refs'] as const).map((p, i) => embedded && p === 'director' ? null : <button key={p} aria-selected={tab === p} onClick={() => setTab(p)}>{['镜头', '导演', `提议${props2.length ? ` ${props2.length}` : ''}`, '素材'][i]}</button>)}</nav><div className="cw-side-body">
         {err && <p className="cw-warn" role="alert">{err}</p>}
         {tab === 'shot' && (shot ? <div className="cw-pane lv-detail">
           <span className="rh-micro">镜 {shot.n} · {shot.durationSec} 秒{isGhost(shot.id) ? ' · 提议（未接受）' : ''}</span>
@@ -420,7 +511,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
             {shot.cast.map(c => <div key={c.entityId}><dt>{person(c.entityId)?.name ?? '未知'}</dt><dd>{({ stand: '站', sit: '坐', walk: '走' })[c.pose]} · {fmt(c.at)}{c.to ? ` → ${fmt(c.to)}` : ''} · 朝 {c.facing}° · {person(c.entityId)?.person?.body?.heightM ?? '?'} m{c.assetVersionId ? '' : ' · 没挂形象版本'}</dd></div>)}</dl>}
           {/* 45：机位与人物的连续微调 + 就地的公共库绑定。拖动只重绘（主视口 + 右下 PiP），松手提交一次 shot.update；提交/录制中只禁用不卸载，免得右栏跳动。 */}
           {!isGhost(shot.id) && (() => {
-            const h = room?.height ?? 3, cam = shot.camera, lock = !editable;
+            const h = room?.height ?? 3, cam = shot.camera, lock = lockTune(!editable);
             const bind = (f: () => Promise<unknown>) => void act(async () => { await f(); await loadShots(); if (shot.preview) setBindDirty(shot.id); });
             const castOp = (cast: Shot['cast'], reload = true) => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast } }]); await loadShots(); if (reload) takeRefs.reload(); });
             const camId = cam.vaultCameraId ?? '', camBind = camId ? bound[camId] : undefined, camWarn = bindWarn(camBind, '起止机位');
@@ -432,6 +523,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
               castOp([...shot.cast, { entityId: id, assetVersionId: null, at: c, facing: 0, pose: 'stand', to: null }]); };
             const free = snap.entities.filter(e => e.kind === 'person' && !shot.cast.some(c => c.entityId === e.id));
             return <section className="lv-tunes">
+              {/* 50：预演进度非 0 时滑杆锁住，给一条可点的解锁提示 */}
+              {!atStart && <div className="lv-lockhint" role="status">
+                <span>预览进度非 0s，滑块已锁定</span>
+                <button type="button" className="cw-link" disabled={!!rec} onClick={resetT}>回到 0s 编辑</button>
+              </div>}
               <div className="lv-tunes-head"><span className="rh-micro">机位</span></div>
               <Tune label="机位高度" value={cam.eye[1]} min={.2} max={Math.max(.5, h - .1)} step={.05} unit=" m" disabled={lock} onLive={v => camY('eye', v)} onDone={commit} />
               <Tune label="看向高度" value={cam.target[1]} min={0} max={h} step={.05} unit=" m" disabled={lock} onLive={v => camY('target', v)} onDone={commit} />
@@ -462,7 +558,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
                   </div>
                   <label className="lv-inline"><span>动作</span><select className="lv-inline-sel" value={mid} disabled={lock} onChange={e => setMotion(e.target.value)}>
                     <option value="">自动（按走位）</option>
-                    {(lists.motion ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    {(lists.motion ?? []).map(a => <option key={a.id} value={a.id}>{a.name}{motionTags[a.id] ? ` · ${motionTags[a.id]}` : ''}</option>)}
                     {mid && !(lists.motion ?? []).some(a => a.id === mid) && <option value={mid}>{bindName(mb) ?? '已绑定（不在列表里）'}</option>}
                   </select></label>
                   {mWarn && <small className="lv-bindwarn">{mWarn}</small>}
@@ -490,7 +586,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
                 const s0 = scaleBase.current?.id === p.id ? scaleBase.current.s : p.s;
                 const rotY = d?.rotY ?? p.rotY ?? 0, k = d?.k ?? 1, cy = d?.c?.[1] ?? p.c[1];
                 const curH = s0[1] * k; // 当前（含临时倍率）的家具高：底面离地的上限按它算
-                const lock = busy || !!rec;
+                const lock = lockTune(busy || !!rec);
                 return <div className="lv-tunes lv-tunes-prim">
                   <Tune label="水平旋转" value={rotY} min={0} max={359} step={1} unit="°" disabled={lock}
                     onLive={v => editPrim(p.id, { rotY: Math.round(v) % 360 })} onDone={commit} />
@@ -520,7 +616,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
               <div className="cw-row"><button className="rh-btn is-solid" disabled={busy || running || !shot.preview} onClick={() => void act(async () => { const t = await adapter.drawTake(shot.id, { resolution: '480p' }); setTakes(xs => [...xs, t]); })}>出片（480p 草稿 · 约 ¥{(shot.durationSec * 0.565).toFixed(1)}）</button>
                 {!!shot.stale?.length && <small className="cw-warn">依据旧了，出片会按新的来</small>}</div>
               {mine.map(t => <figure key={t.id} className="lv-take" data-sel={shot.selectedTakeId === t.id || undefined} data-state={t.state}>
-                {t.state === 'saved' && t.url ? <video src={fileUrl(t.url)} poster={fileUrl(t.posterUrl)} controls playsInline /> : <div className="lv-takeph">{(t.state === 'queued' || t.state === 'generating') && <i className="pl-spin" />}<b>{ST[t.state]}</b>{t.failure && <small>{t.failure}</small>}</div>}
+                {t.state === 'saved' && t.url ? <video src={fileUrl(t.url)} poster={fileUrl(t.posterUrl)} controls playsInline /> : <div className="lv-takeph">{(t.state === 'queued' || t.state === 'generating') && <i className="pl-spin" />}<b>{ST[t.state]}</b>{t.failure && <small title={t.failure}>{humanError(t.failure)}</small>}</div>}
                 <figcaption><b>候选 {t.n}</b> · {t.resolution}{t.basis.draftTakeId ? ' 定稿' : ' 草稿'} · {money(t)}
                   {t.state === 'saved' && (shot.selectedTakeId === t.id ? <em> 已选用</em> : <button className="cw-link" disabled={busy} onClick={() => void act(async () => { await adapter.selectTake(shot.id, t.id); await loadShots(); })}>用这一条</button>)}
                   {t.state === 'saved' && shot.selectedTakeId === t.id && t.resolution === '480p' && <button className="cw-link" disabled={busy || running} onClick={() => void act(async () => { const n = await adapter.drawTake(shot.id, { resolution: '720p', draftTakeId: t.id }); setTakes(xs => [...xs, n]); })}>出定稿 720p（约 ¥{(shot.durationSec * 1.2).toFixed(1)}）</button>}
@@ -531,14 +627,20 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, ...props }:
           })()}
           {!isGhost(shot.id) && <p className="cw-muted lv-hint">视口里可拖人偶、机位橙点、家具顶面，Shift 拖人偶设走位终点，松手即存；墙地顶棚随房间轮廓，不能拖。</p>}
         </div> : <p className="cw-pane cw-muted">点一个镜头看详情。</p>)}
-        <div className="cw-dock" hidden={tab !== 'director'}><CreativeAssistant adapter={adapter} viewing={{ face: 'video', ...(shot ? { ref: { kind: 'shot' as const, id: shot.id, label: `镜 ${shot.n}` } } : placeId ? { ref: { kind: 'place' as const, id: placeId, label: snap.entities.find(e => e.id === placeId)?.name ?? '地点' } } : {}) }} focusLog={shotLog} refLog={refLog} workId={workId || undefined} sceneId={sceneId || undefined} placeId={placeId || undefined} initialMode="creative_director" modes={['creative_director']}
+        {!embedded && <div className="cw-dock" hidden={tab !== 'director'}><CreativeAssistant adapter={adapter} viewing={{ face: 'video', ...(shot ? { ref: { kind: 'shot' as const, id: shot.id, label: `镜 ${shot.n}` } } : placeId ? { ref: { kind: 'place' as const, id: placeId, label: snap.entities.find(e => e.id === placeId)?.name ?? '地点' } } : {}) }} focusLog={shotLog} refLog={refLog} workId={workId || undefined} sceneId={sceneId || undefined} placeId={placeId || undefined} initialMode="creative_director" modes={['creative_director']}
           onUpdate={() => { void loadShots(); void loadWb(); void loadProps(); }} onBoard={id => setGhostId(id)}
           assetAt={dock?.assetAt} handoff={tab === 'director' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed}
-          onNextStep={dock?.onNextStep} canAutoRun={!!placeId || (!!workId && !!sceneId)} /></div>
+          onNextStep={dock?.onNextStep} canAutoRun={!!placeId || (!!workId && !!sceneId)} /></div>}
         {tab === 'refs' && <RefsPane adapter={adapter} />}
         {tab === 'props' && <div className="cw-pane">{props2.map(p => <button key={p.id} className="lv-prop" data-on={p.id === ghostId || undefined} onClick={() => setGhostId(p.id)}><b>{p.title}</b><small>{p.kind === 'whitebox' ? '白模' : '镜头表'} · {p.ops.length} 项 · {(() => { const id = (p.ops as { placeId?: string; shot?: { placeId?: string } }[]).map(o => o.placeId ?? o.shot?.placeId).find(Boolean); return snap.entities.find(e => e.id === id)?.name ?? '地点未定'; })()}</small></button>)}{!props2.length && <p className="cw-muted">没有待确认的白模或镜头提议。</p>}</div>}
       </div></aside>
-    </div>
+    </div>;
+  if (embedded) return body;
+  return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="video" onFace={f => onFace(f as Face)}
+    faces={[{ id: 'world', label: '世界观', en: 'WORLD' }, { id: 'novel', label: '小说', en: 'NOVEL' }, { id: 'video', label: '视频', en: 'VIDEO', badge: shots.length }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享' }]}
+    strip={<>《{snap.world.title}》 · {work?.title ?? '作品'} · {scene?.title ?? '场'}</>}
+    status={<><span>真实数据</span><span>{shots.length} 镜</span><span>预演 {recorded}/{shots.length}</span><span>白模 v{wb?.version ?? 0} · {wb?.prims.length ?? 0} 部件</span></>}>
+    {body}
   </BenchFrame>;
 }
 const fmt = (v: V3) => `(${v.map(x => Math.round(x * 10) / 10).join(', ')})`;

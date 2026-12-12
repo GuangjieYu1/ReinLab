@@ -7,9 +7,10 @@
  */
 
 import { isDeepStrictEqual } from 'node:util';
-import type { ItemChange, ItemKind } from '@reinlab/contracts';
+import type { ItemChange, ItemKind, Shot, Whitebox } from '@reinlab/contracts';
 import { diffDocuments } from './items';
 import type { CreativeDocument } from './world';
+import type { WorkDocument } from './work';
 
 export type UndoItem = ItemChange & {
   /** 删除项恢复时插回原来的位置；更新项也按变动前的位置回填。 */
@@ -194,3 +195,190 @@ export function applyUndoChanges(document: CreativeDocument, undo: UndoDocumentC
 
 /** 内部恢复操作：只由服务端撤销接口使用，公开的 ops 入口不认它。 */
 export type WorldRestoreOp = { op: 'world.restore'; undo: UndoDocumentChanges };
+
+// ── 48：解语花直存（小说 / 白模镜头）的撤销快照 ─────────────────
+//
+// 世界观的撤销记录挂在 creative_op.detail.undo 上（46 号结构）。这里补两种同挂载的
+// undoKind：novel 存一场正文的前后像，stage 存白模与镜头的前后像。两者都只做纯计算，
+// 读写库由 service.ts 在同一个事务里完成。
+
+export type NovelSceneSnapshot = {
+  title: string;
+  goal: string;
+  eventIds: string[];
+  text: string;
+  textVersion: number;
+  words: number;
+  state: 'empty' | 'generating' | 'draft' | 'written';
+  targetWords: number | null;
+  placeId?: string | null;
+};
+
+export type NovelUndoSnapshot = {
+  undoKind: 'novel';
+  token: string;
+  turnToken?: string;
+  /** 保存时的世界修订（只用于回执/排查，不参与脏判定）。 */
+  revision: number;
+  /** 保存后的作品修订：任何后续正文改动都会推进它。 */
+  workRevision: number;
+  summary: string;
+  at: string;
+  opIds: string[];
+  runId?: string | null;
+  turn?: number | null;
+  workId: string;
+  workExisted: boolean;
+  workTitle: string;
+  chapterId: string;
+  chapterExisted: boolean;
+  chapterIndex: number;
+  chapterTitle: string;
+  sceneId: string;
+  sceneExisted: boolean;
+  sceneIndex: number;
+  before: NovelSceneSnapshot | null;
+  after: { text: string; textVersion: number; words: number };
+};
+
+export type StageUndoSnapshot = {
+  undoKind: 'stage';
+  token: string;
+  turnToken?: string;
+  /** 保存后的世界修订（用于单批撤销的严格对比；多批合撤用内容对比）。 */
+  revision: number;
+  summary: string;
+  at: string;
+  opIds: string[];
+  runId?: string | null;
+  turn?: number | null;
+  placeId: string | null;
+  workId: string | null;
+  sceneId: string | null;
+  whiteboxTouched: boolean;
+  beforeWhitebox: Whitebox | null;
+  afterWhitebox: Whitebox | null;
+  beforeShots: Shot[];
+  afterShots: Shot[];
+};
+
+export type CompanionUndoSnapshot = NovelUndoSnapshot | StageUndoSnapshot;
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+const sceneOfDocument = (document: WorkDocument, sceneId: string) => {
+  for (const chapter of document.chapters) {
+    const index = chapter.scenes.findIndex((scene) => scene.id === sceneId);
+    if (index >= 0) return { chapter, scene: chapter.scenes[index]!, index };
+  }
+  return null;
+};
+
+/**
+ * 小说快照还能不能倒回去：按内容判断（同一轮多批撤销时作品修订会变，不能只比修订号）。
+ * 新建作品的那批还要确认作品里只有这一场，避免把后来单独加进来的场一起删掉。
+ */
+export function novelUndoMatches(document: WorkDocument, revision: number, undo: NovelUndoSnapshot): boolean {
+  const found = sceneOfDocument(document, undo.sceneId);
+  if (!found) return false;
+  if (found.scene.text !== undo.after.text || found.scene.textVersion !== undo.after.textVersion) return false;
+  if (undo.workExisted) return true;
+  const onlyThis =
+    document.chapters.length === 1 &&
+    document.chapters[0]!.scenes.length === 1 &&
+    document.chapters[0]!.scenes[0]!.id === undo.sceneId;
+  return onlyThis || revision === undo.workRevision;
+}
+
+/** 把小说快照倒回文档：新建的场/章移除，改过的场恢复前像。 */
+export function applyNovelUndo(document: WorkDocument, undo: NovelUndoSnapshot): WorkDocument {
+  const next = clone(document);
+  const chapter = next.chapters.find((item) => item.id === undo.chapterId);
+  if (!chapter) return next;
+  if (!undo.sceneExisted) {
+    chapter.scenes = chapter.scenes.filter((scene) => scene.id !== undo.sceneId);
+    if (!undo.chapterExisted && chapter.scenes.length === 0)
+      next.chapters = next.chapters.filter((item) => item.id !== undo.chapterId);
+    return next;
+  }
+  const index = chapter.scenes.findIndex((scene) => scene.id === undo.sceneId);
+  if (index < 0) return next;
+  const before = undo.before!;
+  chapter.scenes[index] = {
+    ...chapter.scenes[index]!,
+    title: before.title,
+    goal: before.goal,
+    eventIds: [...before.eventIds],
+    text: before.text,
+    textVersion: before.textVersion,
+    words: before.words,
+    state: before.state,
+    targetWords: before.targetWords,
+    marks: [],
+    ...(before.placeId === undefined ? {} : { placeId: before.placeId }),
+  };
+  return next;
+}
+
+const shotsOf = (document: CreativeDocument): Shot[] => (document.shots ?? []) as Shot[];
+
+/** 白模/镜头快照还能不能倒回去：那一次保存之后没人再动过这些件。 */
+export function stageUndoMatches(document: CreativeDocument, undo: StageUndoSnapshot): boolean {
+  if (undo.whiteboxTouched) {
+    const box = ((document.whiteboxes ?? []) as Whitebox[])
+      .filter((item) => item.placeId === undo.placeId)
+      .sort((a, b) => a.version - b.version)
+      .at(-1);
+    if (undo.afterWhitebox) {
+      if (!box || !isDeepStrictEqual(box.prims, undo.afterWhitebox.prims)) return false;
+    } else if (box) return false;
+  }
+  const current = new Map(shotsOf(document).map((shot) => [shot.id, shot]));
+  for (const shot of undo.afterShots) {
+    const now = current.get(shot.id);
+    if (!now || !isDeepStrictEqual(now, shot)) return false;
+  }
+  return true;
+}
+
+/**
+ * 把白模/镜头快照倒回文档：白模恢复成前像（版本继续 +1，客户端才会重取），
+ * 新建的镜头移除、改过的镜头换回前像。
+ */
+export function applyStageUndo(document: CreativeDocument, undo: StageUndoSnapshot, at: string): CreativeDocument {
+  const next = clone(document);
+  if (undo.whiteboxTouched && undo.placeId) {
+    const boxes = (next.whiteboxes ?? []) as Whitebox[];
+    const currentVersion = boxes
+      .filter((box) => box.placeId === undo.placeId)
+      .reduce((latest, box) => Math.max(latest, box.version), 0);
+    const kept = boxes.filter((box) => box.placeId !== undo.placeId);
+    if (undo.beforeWhitebox) {
+      kept.push({
+        ...clone(undo.beforeWhitebox),
+        version: currentVersion + 1,
+        updatedAt: at,
+      });
+    }
+    next.whiteboxes = kept;
+    const restoredVersion = undo.beforeWhitebox ? currentVersion + 1 : currentVersion;
+    next.shots = shotsOf(next).map((shot) =>
+      shot.placeId === undo.placeId && restoredVersion > 0 ? { ...shot, whiteboxVersion: restoredVersion } : shot,
+    );
+  }
+  const before = new Map(undo.beforeShots.map((shot) => [shot.id, shot]));
+  const afterIds = new Set(undo.afterShots.map((shot) => shot.id));
+  const list: Shot[] = [];
+  for (const shot of shotsOf(next)) {
+    if (!afterIds.has(shot.id)) {
+      list.push(shot);
+      continue;
+    }
+    const previous = before.get(shot.id);
+    if (previous) list.push(clone(previous));
+  }
+  for (const shot of undo.beforeShots)
+    if (!list.some((item) => item.id === shot.id)) list.push(clone(shot));
+  next.shots = list;
+  return next;
+}

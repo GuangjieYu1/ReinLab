@@ -33,7 +33,7 @@ type Site = { domain: string; lastUsed?: string | null; lastUsedAt?: string | nu
 const HOME = 'https://www.bilibili.com';
 const clock = (sec: number | null) => sec == null ? '—' : `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 
-export default function VaultDecompose({ vault, browser, onDone }: { vault: VaultAdapter; browser: Browser; onDone: (newIds: string[]) => void }) {
+export default function VaultDecompose({ vault, browser, onDone, onCollapse }: { vault: VaultAdapter; browser: Browser; onDone: (newIds: string[]) => void; /** 50：嵌入小画布时收起拆解栏。 */ onCollapse?: () => void }) {
   const [src, setSrc] = useState<{ url: string; name: string; local: boolean; source?: string } | null>(null);
   const [sites, setSites] = useState<Site[] | null>(null), [sources, setSources] = useState<VaultSource[] | null>(null);
   const [link, setLink] = useState(''), [from, setFrom] = useState('0'), [to, setTo] = useState('15');
@@ -177,7 +177,8 @@ export default function VaultDecompose({ vault, browser, onDone }: { vault: Vaul
   };
 
   return <div className="vt-col vt-left">
-    <header className="vt-head"><b>拆解</b><small>DECOMPOSE · 视频不离开浏览器</small></header>
+    <header className="vt-head"><b>拆解</b><small>DECOMPOSE · 视频不离开浏览器</small>
+      {onCollapse && <button type="button" className="vt-close" aria-label="收起拆解" title="收起拆解，把宽度还给网格" onClick={onCollapse}>×</button>}</header>
     <div className="vt-scroll">
       <section className="vt-sec">
         <span className="rh-micro">01 · 视频</span>
