@@ -4993,6 +4993,8 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
     expect(stage.ok).toBe(true);
     const shots = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json()) as any;
     const shotId = shots.shots[0].id as string;
+    // save_stage 回传新建镜头的 shotId，后续绑定与出片无需再查表
+    expect(stage.text).toContain(`shotId=${shotId}`);
 
     const camera = await tapi("/v1/creative/vault/assets", {
       method: "POST",
@@ -5011,16 +5013,23 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
     expect(browse.ok).toBe(true);
     expect(browse.text).toContain(cameraId);
 
-    const bind = await call(runId, "vault_quote_and_bind", {
+    // 支持按「镜 01」这类序号直接绑定，不强制传 UUID
+    const bindByNum = await call(runId, "vault_quote_and_bind", {
       vaultAssetId: cameraId,
       target: "shot_camera",
-      workId,
-      sceneId,
-      shotId,
+      shotId: "镜 01",
     });
-    expect(bind.ok).toBe(true);
+    expect(bindByNum.ok).toBe(true);
     const afterBind = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json()) as any;
     expect(afterBind.shots[0].camera.vaultCameraId).toBe(cameraId);
+
+    // 运镜轨需在前端浏览器算光流采样：前置拒绝，不生成注定失败的 ¥0.00 审批卡
+    const camDecompose = await call(runId, "vault_decompose_video", {
+      sourceName: "sample.mp4",
+      tracks: ["camera"],
+    });
+    expect(camDecompose.ok).toBe(false);
+    expect(camDecompose.text).toContain("光流采样");
 
     const kimodo = await call(runId, "kimodo_synthesize", {
       name: "两步回头",

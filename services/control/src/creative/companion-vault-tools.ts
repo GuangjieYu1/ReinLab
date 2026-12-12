@@ -127,12 +127,55 @@ const personOf = async (
 
 const shotsOfDocument = (document: { shots?: unknown[] }): Shot[] => (document.shots ?? []) as Shot[];
 
-const findShot = (document: { shots?: unknown[] }, shotId: string, scope: { workId?: string; sceneId?: string }): Shot => {
-  const shot = shotsOfDocument(document).find((item) => item.id === shotId);
-  if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这个世界观里没有这一镜。');
-  if (scope.workId && shot.workId !== scope.workId) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定作品。');
-  if (scope.sceneId && shot.sceneId !== scope.sceneId) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定场景。');
-  return shot;
+const parseShotNumber = (raw: string): number | null => {
+  const m = /^(?:(?:第\s*)?(?:镜\s*)?0*(\d+)(?:\s*镜)?|shot\s*#?\s*0*(\d+))$/i.exec(raw.trim());
+  if (!m) return null;
+  const n = Number(m[1] ?? m[2]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+};
+
+/**
+ * 解析镜头：优先精确 shotId（UUID），其次支持「镜 1 / 第 1 镜 / 01 / 1 / shot 1」按当前场或全档案唯一序号匹配。
+ * explicitScope 表示调用方显式指定了 workId/sceneId；只来自画布 context 的软范围不会误拒显式 UUID。
+ */
+const findShot = (
+  document: { shots?: unknown[] },
+  rawShot: string,
+  scope: { workId?: string; sceneId?: string; explicitScope?: boolean },
+): Shot => {
+  const all = shotsOfDocument(document);
+  const exact = all.find((item) => item.id === rawShot);
+  if (exact) {
+    if (scope.explicitScope && scope.workId && exact.workId !== scope.workId)
+      throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定作品。');
+    if (scope.explicitScope && scope.sceneId && exact.sceneId !== scope.sceneId)
+      throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一镜不属于指定场景。');
+    return exact;
+  }
+  const num = parseShotNumber(rawShot);
+  if (num !== null) {
+    const scoped = all.filter(
+      (item) =>
+        item.n === num &&
+        (!scope.workId || item.workId === scope.workId) &&
+        (!scope.sceneId || item.sceneId === scope.sceneId),
+    );
+    if (scoped.length === 1) return scoped[0]!;
+    const global = scoped.length > 1 ? scoped : all.filter((item) => item.n === num);
+    if (global.length === 1) return global[0]!;
+    if (global.length > 1)
+      throw new ApiFailure(
+        'SHOT_AMBIGUOUS',
+        422,
+        `档案里有 ${global.length} 场都有第 ${num} 镜，请指定 shotId：${global.map((item) => item.id).join(' / ')}。`,
+      );
+  }
+  const hints = all.slice(0, 6).map((item) => `镜 ${item.n}（shotId=${item.id}）`).join('、');
+  throw new ApiFailure(
+    'SHOT_NOT_FOUND',
+    404,
+    hints ? `这个世界观里没有「${rawShot}」。当前已有镜头：${hints}。` : '这个世界观里还没有镜头。',
+  );
 };
 
 const latestPrim = (
@@ -290,8 +333,12 @@ async function quoteAndBind(ctx: CompanionToolContext, input: Record<string, unk
     return { ok: true, text: `已把「${asset.name}」引到档案，并绑到白模部件（${primId}）。`, refs: [{ kind: 'entity', id: placeId }], step: '引用并绑白模' };
   }
 
-  if (!shotId) return { ok: false, text: '绑镜头要给 shotId（或让作者先选中某一镜）。', refs: [] };
-  const shot = findShot(world.document, shotId, { ...(workId ? { workId } : {}), ...(sceneId ? { sceneId } : {}) });
+  if (!shotId) return { ok: false, text: '绑镜头要给 shotId 或镜头序号（如「镜 1」），或先在左侧选中某一镜。', refs: [] };
+  const shot = findShot(world.document, shotId, {
+    ...(workId ? { workId } : {}),
+    ...(sceneId ? { sceneId } : {}),
+    explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
+  });
   let patch: Partial<Shot>;
   let label: string;
   if (target === 'shot_camera') {
@@ -513,6 +560,12 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
     if (!sourceName) throw new ApiFailure('INVALID_INPUT', 400, '要指定 sourceName（~/ReinLab素材/ 里的 mp4 文件名）。');
     const tracks = Array.isArray(input.tracks) ? (input.tracks.map(String) as ('character' | 'scene' | 'motion' | 'camera' | 'performance')[]) : [];
     if (!tracks.length) throw new ApiFailure('INVALID_INPUT', 400, '要选至少一条拆解轨（character/scene/motion/camera/performance）。');
+    if (tracks.includes('camera'))
+      throw new ApiFailure(
+        'CAMERA_SAMPLING_REQUIRED',
+        422,
+        '运镜轨（camera）需要先在左侧「04 素材 → 视频拆解」里用浏览器算一次光流采样再点「采样并提交」，后端没法直接算光流；其它轨道（character / scene / motion / performance）可以直接拆。',
+      );
     const engine = str(input.motionEngine) === 'mesh2motion' ? 'mesh2motion' : 'kimodo';
     const estimate = estimateDecompositionV2(tracks, engine, visionPricingOf(ctx.vault.vision));
     return {
@@ -555,11 +608,12 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
     const seedance = ctx.vault.video?.seedance;
     if (!seedance) throw new ApiFailure('VIDEO_UNAVAILABLE', 503, '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。');
     const shotId = str(input.shotId) || ctx.context.shotId || '';
-    if (!shotId) throw new ApiFailure('INVALID_INPUT', 400, '要指定 shotId（或先在左侧选中一镜）。');
+    if (!shotId) throw new ApiFailure('INVALID_INPUT', 400, '要指定 shotId 或镜头序号（如「镜 1」），或先在左侧选中一镜。');
     const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
     const shot = findShot(world.document, shotId, {
-      ...(str(input.workId) ? { workId: str(input.workId) } : {}),
-      ...(str(input.sceneId) ? { sceneId: str(input.sceneId) } : {}),
+      ...(str(input.workId) || ctx.context.workId ? { workId: str(input.workId) || ctx.context.workId || undefined } : {}),
+      ...(str(input.sceneId) || ctx.context.sceneId ? { sceneId: str(input.sceneId) || ctx.context.sceneId || undefined } : {}),
+      explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
     });
     if (!shot.preview?.url) throw new ApiFailure('PREVIEW_MISSING', 422, '这一镜还没有预演片段，先录一段预演再出片。');
     const estimate = estimateTakeCny(shot.durationSec, seedance.priceWithVideo ?? 28);
@@ -765,8 +819,16 @@ async function executeTake(ctx: CompanionToolContext, input: Record<string, unkn
   const video = ctx.vault.video;
   if (!video?.seedance) return { ok: false, text: '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。', refs: [] };
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，出不了片。', refs: [] };
-  const shotId = str(input.shotId) || ctx.context.shotId || '';
-  const take = await ctx.db.withAccount(ctx.account, (client) => startTake(client, ctx.account, ctx.dossier, shotId, {}));
+  const rawShot = str(input.shotId) || ctx.context.shotId || '';
+  const take = await ctx.db.withAccount(ctx.account, async (client) => {
+    const world = await loadWorld(client, ctx.account, ctx.dossier);
+    const shot = findShot(world.document, rawShot, {
+      ...(str(input.workId) || ctx.context.workId ? { workId: str(input.workId) || ctx.context.workId || undefined } : {}),
+      ...(str(input.sceneId) || ctx.context.sceneId ? { sceneId: str(input.sceneId) || ctx.context.sceneId || undefined } : {}),
+      explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
+    });
+    return startTake(client, ctx.account, ctx.dossier, shot.id, {});
+  });
   await runTake({ db: ctx.db!, ...video }, ctx.account, ctx.dossier, take.id);
   const state = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
   const final = ((state.document.takes ?? []) as typeof take[]).find((item) => item.id === take.id);

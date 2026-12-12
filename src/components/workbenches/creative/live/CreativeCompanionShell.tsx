@@ -132,6 +132,24 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
       if (a.status === 'executed') bump();
     }, () => void refreshAutonomy());
   }, [adapter, cursor != null, bump, refreshAutonomy]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 50：存在执行中（approved / approvalBusyId）的花钱卡片时做 3 秒轻量轮询兜底，避免长耗时拆解/出片错漏 SSE 导致卡片停在「执行中…」
+  const hasInflightApproval = Boolean(approvalBusyId) || approvals.some(a => a.status === 'approved');
+  useEffect(() => {
+    if (!hasInflightApproval) return;
+    const t = window.setInterval(() => {
+      void refreshAutonomy(autoRunId.current);
+    }, 3000);
+    return () => window.clearInterval(t);
+  }, [hasInflightApproval, refreshAutonomy]);
+  // 卡片落定后如果 approvalBusyId 仍挂着，立即解锁并刷新画布
+  useEffect(() => {
+    if (!approvalBusyId) return;
+    const hit = approvals.find(a => a.id === approvalBusyId);
+    if (hit && hit.status !== 'pending' && hit.status !== 'approved') {
+      setApprovalBusyId(null);
+      if (hit.status === 'executed') bump();
+    }
+  }, [approvals, approvalBusyId, bump]);
   const setMode = useCallback(async (mode: 'ask' | 'auto') => {
     if (autoBusy || autonomy?.mode === mode) return;
     setAutoBusy(true); setAutoErr('');
@@ -210,14 +228,14 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
     shutterPolicy={shutterPolicy}
     faces={FACES}
     strip={<>《{title}》</>}
+    tools={returnTo && face === 'world' ? <button type="button" className="cr-shell-back-inline" onClick={() => go({ face: 'novel', workId: returnTo.workId, sceneId: returnTo.sceneId })}
+      title={`回到正文《${returnTo.label}》`}>← 回到正文{returnTo.label ? ` · ${returnTo.label}` : ''}</button> : undefined}
     shutterLines={f => [`> canvas · ${f.en.toLowerCase()}`, '> companion · attached', '> ready']}
     status={<><span><i className="en-sq" />《{title}》</span><span>解语花常驻</span><span>真实数据</span></>}>
     <div className="cr-shell">
       <div className="cr-shell-canvas">
         {FACES.filter(x => seen.has(x.id)).map(x => <div key={x.id} className="cr-shell-face" hidden={x.id !== face}>{body(x.id)}</div>)}
         {toast && <button type="button" className="cr-shell-toast" role="status" onClick={() => setToast(null)} title="点一下关掉">{toast.text}</button>}
-        {returnTo && face === 'world' && <button type="button" className="cr-shell-back" onClick={() => go({ face: 'novel', workId: returnTo.workId, sceneId: returnTo.sceneId })}
-          title={`回到正文《${returnTo.label}》`}>← 回到正文{returnTo.label ? ` · ${returnTo.label}` : ''}</button>}
       </div>
       <aside className="cr-shell-dock" aria-label="解语花">
         {autoErr && <p className="cw-ad-err" role="alert">{autoErr}</p>}

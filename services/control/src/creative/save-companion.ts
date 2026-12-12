@@ -830,11 +830,16 @@ export async function saveStage(
   const refs: BoardRef[] = [];
   if (whiteboxTouched) refs.push({ kind: 'entity', id: place.id });
   if (workId && sceneId) refs.push({ kind: 'scene', workId, sceneId });
+  const shotList = afterShots
+    .slice()
+    .sort((a, b) => a.n - b.n)
+    .map((shot) => `镜 ${shot.n}（shotId=${shot.id}）`)
+    .join('、');
   return {
     receipt,
     text: [
       whiteboxTouched ? `白模已经摆进「${place.name}」（v${whiteboxVersion}）` : '',
-      shotInputs.length ? `镜头已经写进这一场（${shotInputs.length} 镜）` : '',
+      shotInputs.length ? `镜头已经写进这一场（${shotInputs.length} 镜${shotList ? `：${shotList}` : ''}）` : '',
     ]
       .filter(Boolean)
       .join('；')

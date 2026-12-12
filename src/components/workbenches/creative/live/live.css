@@ -435,9 +435,9 @@
 .cr-shell-toast { position:absolute; z-index:60; top:12px; left:50%; transform:translateX(-50%); max-width:min(80%, 520px); padding:7px 14px; border:1px solid var(--rh-ink); border-left:3px solid var(--rh-accent); background:var(--rh-white); font:500 12.5px/1.3 var(--rh-f-ui); color:var(--rh-ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; animation:cr-shell-toast 2.6s var(--rh-ease-move, ease) both; }
 @keyframes cr-shell-toast { 0% { opacity:0; transform:translate(-50%, -6px); } 8%, 82% { opacity:1; transform:translate(-50%, 0); } 100% { opacity:0; transform:translate(-50%, -4px); } }
 [data-motion='reduce'] .cr-shell-toast { animation:none; }
-/* 50：正文 → 世界的返回胶囊：一条低调的浅色小条，点一下回刚才那一场 */
-.cr-shell-back { position:absolute; z-index:59; left:12px; top:12px; max-width:min(60%, 420px); padding:5px 11px; border:1px solid var(--rh-line-2); border-left:3px solid var(--rh-accent); background:color-mix(in srgb, var(--rh-white) 94%, transparent); font:500 12px/1.3 var(--rh-f-ui); color:var(--rh-ink-2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
-.cr-shell-back:hover { border-color:var(--rh-ink); color:var(--rh-ink); }
+/* 50：正文 → 世界的返回胶囊：放在顶栏 tools 位，窄屏不隐藏且与左侧资源管理器、地图图例零遮挡 */
+.cr-shell-back-inline { margin:0 12px 0 auto; max-width:240px; padding:4px 10px; border:1px solid var(--rh-line-2); border-left:3px solid var(--rh-accent); background:var(--rh-white); font:500 12px/1.3 var(--rh-f-ui); color:var(--rh-ink-2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+.cr-shell-back-inline:hover { border-color:var(--rh-ink); color:var(--rh-ink); }
 /* 50：花钱权限开关在按下 / 聚焦时也要是深底浅字（不出现黑底黑字） */
 .cr-auto button[aria-pressed='true'], .cr-auto button[aria-pressed='true']:focus, .cr-auto button[aria-pressed='true']:focus-visible { background:var(--rh-ink); color:var(--rh-paper); }
 .cr-auto button[aria-pressed='true']:hover:not(:disabled) { background:var(--rh-ink-2, #2a2827); color:var(--rh-paper); }
