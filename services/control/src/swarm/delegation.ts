@@ -187,7 +187,7 @@ export async function confirmDelegation(
   createDossier: (
     client: pg.PoolClient,
     account: string,
-    input: { bench: string; title: string; intent: string },
+    input: { bench: string; kind?: string; title: string; intent: string },
   ) => Promise<{ id: string }>,
 ): Promise<{ researchDossierId: string; runId: string }> {
   const prepared = await db.withAccount(account, async (client) => {
@@ -209,6 +209,7 @@ export async function confirmDelegation(
     };
     const dossier = await createDossier(client, account, {
       bench: "research",
+      kind: "topic",
       title: `委托：${String(request.question ?? "研究问题").slice(0, 40)}`,
       intent: String(request.question ?? ""),
     });

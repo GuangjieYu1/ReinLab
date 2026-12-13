@@ -83,7 +83,8 @@ export function registerDelegationApi(
       planVersion > 0 &&
       planVersion > st.confirmedPlanVersion &&
       snapshot.plan?.version === planVersion &&
-      latestAction === "turn/end"
+      latestAction === "turn/end" &&
+      (!kernel || !kernel.isLive(runId))
     ) {
       const lockKey = `${account}:${runId}:${planVersion}`;
       if (!confirming.has(lockKey)) {
@@ -147,7 +148,8 @@ export function registerDelegationApi(
       st.wakeCount < 1 &&
       snapshot.members.length <= 1 &&
       snapshot.tasks.length === 0 &&
-      latestAction === "turn/end"
+      latestAction === "turn/end" &&
+      (!kernel || !kernel.isLive(runId))
     ) {
       if (Number.isFinite(startedMs) && Date.now() - startedMs > 30_000) {
         try {
@@ -313,6 +315,18 @@ export function registerDelegationApi(
     const view = await getDelegation(db, account, id.data);
     if (!view.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
     await swarm.createIntervention(account, view.runId, { kind: "finish", text: EXPLORE_FINISH_TEXT });
+    return c.json({ ok: true, id: view.id, runId: view.runId });
+  });
+
+  /** 恢复暂停中的群研。 */
+  app.post("/v1/delegations/:id/resume", async (c) => {
+    const account = c.get("accountId");
+    const id = z.string().uuid().safeParse(c.req.param("id"));
+    if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
+    const view = await getDelegation(db, account, id.data);
+    if (!view.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
+    await swarm.createIntervention(account, view.runId, { kind: "resume" });
+    if (view.fromBench === "exploration") ensurePoller(account, view.id);
     return c.json({ ok: true, id: view.id, runId: view.runId });
   });
 

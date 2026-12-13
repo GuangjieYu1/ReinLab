@@ -67,6 +67,7 @@ export type DelegationApi = {
   list: () => Promise<DelegationSummary[]>;
   adopt: (id: string, resultVersion?: number) => Promise<{ state: string; adopted: boolean }>;
   finish?: (id: string) => Promise<{ ok: boolean }>;
+  resume?: (id: string) => Promise<{ ok: boolean }>;
   href: (researchDossierId: string) => string;
 };
 
@@ -544,6 +545,10 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
               {active && delegationApi.finish && (sw?.state === 'running' || sw?.state === 'near_limit') && <button type="button" className="rh-btn" disabled={finishingId === item.id} onClick={() => void finishSwarm(item)}>
                 {finishingId === item.id ? '收尾中…' : '提前收尾'}
               </button>}
+              {delegationApi.resume && sw?.state === 'paused' && <button type="button" className="rh-btn" disabled={finishingId === item.id} onClick={() => {
+                setFinishingId(item.id); setErr(null);
+                void delegationApi.resume!(item.id).then(() => { x.setNotice('已继续群研'); refreshDelegations(true); }, e => setErr(e instanceof Error ? e.message : '没能继续群研')).finally(() => setFinishingId(null));
+              }}>继续群研</button>}
               {hasClaims && <button type="button" className="rh-btn is-solid" disabled={busy || adoptingId === item.id} onClick={() => void applyDelegationToMap(item)}>
                 {adoptingId === item.id ? '正在带回…' : item.adopted ? '再让搭档落图' : '采纳并落图'}
               </button>}

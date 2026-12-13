@@ -63,4 +63,8 @@ export async function finishDelegation(id: string): Promise<{ ok: boolean }> {
   return request('POST', `/v1/delegations/${encodeURIComponent(id)}/finish`, {}) as Promise<{ ok: boolean }>;
 }
 
+export async function resumeDelegation(id: string): Promise<{ ok: boolean }> {
+  return request('POST', `/v1/delegations/${encodeURIComponent(id)}/resume`, {}) as Promise<{ ok: boolean }>;
+}
+
 export const researchHref = (dossierId: string) => `/?preview=workbench&studio=research&file=1&dossier=${encodeURIComponent(dossierId)}`;
