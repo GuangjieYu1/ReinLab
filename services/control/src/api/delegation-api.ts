@@ -115,15 +115,13 @@ export function registerDelegationApi(
         const row = (
           await client.query(
             `select string_agg(elem->>'text', E'\n') as txt
-               from (
-                 select seq, payload
-                   from event
-                  where account_id=$1 and run_id=$2 and action='assistant/message'
-                  order by length(payload::text) desc
-                  limit 1
-               ) top_msg,
-               jsonb_array_elements(coalesce(top_msg.payload->'message'->'content', '[]'::jsonb)) as elem
-              where elem->>'type' = 'text'`,
+               from event e,
+                    jsonb_array_elements(coalesce(e.payload->'message'->'content', '[]'::jsonb)) as elem
+              where e.account_id=$1 and e.run_id=$2 and e.action='assistant/message'
+                and elem->>'type' = 'text'
+              group by e.seq
+              order by sum(length(elem->>'text')) desc
+              limit 1`,
             [account, runId],
           )
         ).rows[0];
