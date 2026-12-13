@@ -573,9 +573,168 @@ def draw_som_frame(frame_bgr: np.ndarray, marks: list[dict], out_path: Path) -> 
     return save_resized_jpeg(vis, out_path, max_edge=800, quality=88)
 
 
+def _r4(v: float) -> float:
+    return round(float(v) * 1e4) / 1e4
+
+
+def sample_camera_keys(video_path: str, fps_target: float = 8.0, max_keys: int = 240) -> list[dict]:
+    """
+    Pure-OpenCV optical-flow camera estimator matching frontend vault-samplers.ts:
+    Three.js right-handed Y-up, start=(0,1.5,4) looking at (0,1,0), 60deg horizontal FOV.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        vw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
+        vh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 360)
+        duration = total / max(1.0, src_fps) if total > 0 else 0.0
+        if duration <= 0.0 or total < 1:
+            return []
+
+        count = min(max_keys, max(2, int(round(duration * max(2.0, min(12.0, fps_target))))))
+        times = [duration * (i / float(max(1, count - 1))) for i in range(count)]
+
+        edge = 192
+        if vw >= vh:
+            w = edge
+            h = max(48, int(round((vh / max(1.0, float(vw))) * edge)))
+        else:
+            h = edge
+            w = max(48, int(round((vw / max(1.0, float(vh))) * edge)))
+
+        hfov = math.pi / 3.0
+        vfov = 2.0 * math.atan(math.tan(hfov / 2.0) * h / float(w))
+        start = (0.0, 1.5, 4.0)
+        look = (0.0, 1.0, 0.0)
+        d0 = math.sqrt((look[0] - start[0]) ** 2 + (look[1] - start[1]) ** 2 + (look[2] - start[2]) ** 2)
+        yaw0 = math.atan2(look[0] - start[0], -(look[2] - start[2]))
+        pitch0 = math.asin((look[1] - start[1]) / d0)
+
+        prev_gray = None
+        cx, cy, zoom = 0.0, 0.0, 1.0
+        max_t = max(w, h) * 0.6
+        min_dist = max(4, min(w, h) // 18)
+        max_frame_24 = max(0, int(math.ceil(duration * 24.0)) - 1)
+        keys: list[dict] = []
+        last_frame = -1
+
+        for t in times:
+            fi = min(max(0, total - 1), max(0, int(round(t * src_fps))))
+            fr = read_frame_at(cap, fi)
+            if fr is None:
+                continue
+            small = cv2.resize(fr, (w, h), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            if prev_gray is not None:
+                pts = cv2.goodFeaturesToTrack(
+                    prev_gray,
+                    maxCorners=150,
+                    qualityLevel=0.01,
+                    minDistance=min_dist,
+                    blockSize=5,
+                )
+                if pts is not None and len(pts) >= 4:
+                    nxt, st, _ = cv2.calcOpticalFlowPyrLK(
+                        prev_gray,
+                        gray,
+                        pts,
+                        None,
+                        winSize=(21, 21),
+                        maxLevel=3,
+                    )
+                    if nxt is not None and st is not None:
+                        mask = st.reshape(-1) == 1
+                        p0 = pts.reshape(-1, 2)[mask]
+                        p1 = nxt.reshape(-1, 2)[mask]
+                        if len(p0) >= 4:
+                            mat, _ = cv2.estimateAffinePartial2D(
+                                p0,
+                                p1,
+                                method=cv2.RANSAC,
+                                ransacReprojThreshold=1.6,
+                                maxIters=220,
+                            )
+                            if mat is not None:
+                                tx = max(-max_t, min(max_t, float(mat[0, 2])))
+                                ty = max(-max_t, min(max_t, float(mat[1, 2])))
+                                sc = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
+                                sc = max(0.8, min(1.25, sc if sc > 1e-4 else 1.0))
+                                cx += tx
+                                cy += ty
+                                zoom *= sc
+            prev_gray = gray
+
+            frame24 = min(max_frame_24, max(0, int(round(t * 24.0))))
+            if frame24 <= last_frame:
+                continue
+            last_frame = frame24
+
+            yaw = yaw0 - (cx / float(w)) * hfov
+            pitch = max(-1.4, min(1.4, pitch0 + (cy / float(h)) * vfov))
+            dx = math.sin(yaw) * math.cos(pitch)
+            dy = math.sin(pitch)
+            dz = -math.cos(yaw) * math.cos(pitch)
+            push = d0 - d0 / max(0.25, min(4.0, zoom))
+            px = start[0] + dx * push
+            py = start[1] + dy * push
+            pz = start[2] + dz * push
+            keys.append({
+                "frame": frame24,
+                "position": [_r4(px), _r4(py), _r4(pz)],
+                "target": [_r4(px + dx * d0), _r4(py + dy * d0), _r4(pz + dz * d0)],
+            })
+        return keys
+    finally:
+        cap.release()
+
+
+def assess_clip_quality(sample_frames: list[np.ndarray], characters_count: int) -> dict:
+    """Fast (<50ms) zero-cost sanity check for white studio backdrop or split-screen collage clips."""
+    white_ratios: list[float] = []
+    split_hits = 0
+    for fr in sample_frames[:6]:
+        if fr is None or fr.size == 0:
+            continue
+        h, w = fr.shape[:2]
+        if w < 64 or h < 64:
+            continue
+        small = cv2.resize(fr, (256, max(64, int(round(256.0 * h / float(w))))), interpolation=cv2.INTER_AREA)
+        # White studio backdrop ratio (all channels > 232)
+        white_mask = (small[:, :, 0] > 232) & (small[:, :, 1] > 232) & (small[:, :, 2] > 232)
+        white_ratios.append(float(np.count_nonzero(white_mask)) / float(max(1, white_mask.size)))
+        # Midline vertical split-screen check: sharp vertical seam at exact center
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        col_diff = np.mean(np.abs(gray[:, 1:] - gray[:, :-1]), axis=0)
+        mid = col_diff.shape[0] // 2
+        inner = col_diff[int(col_diff.shape[0] * 0.25):int(col_diff.shape[0] * 0.75)]
+        med = float(np.median(inner)) if inner.size else 1.0
+        center_peak = float(np.max(col_diff[max(0, mid - 2):min(col_diff.shape[0], mid + 3)]))
+        if center_peak > max(18.0, med * 4.5):
+            split_hits += 1
+
+    white_ratio = round(sum(white_ratios) / max(1, len(white_ratios)), 3) if white_ratios else 0.0
+    split_suspected = len(sample_frames) > 0 and split_hits >= max(1, len(sample_frames[:6]) // 2)
+    warnings: list[str] = []
+    if white_ratio > 0.65:
+        warnings.append("画面大面积为纯白棚拍底")
+    if split_suspected:
+        warnings.append("画面疑似左右分屏拼贴")
+    if characters_count == 0:
+        warnings.append("未检出稳定单机位出镜人物")
+    return {
+        "characters_found": int(characters_count),
+        "white_backdrop_ratio": white_ratio,
+        "split_screen_suspected": bool(split_suspected),
+        "warnings": warnings,
+    }
+
+
 # ── Main Orchestrator ─────────────────────────────────────────────────────────
 
-def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> dict:
+def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True, include_camera_keys: bool = False) -> dict:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(video_path)
@@ -1167,6 +1326,15 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
 
     cap.release()
 
+    camera_keys = None
+    if include_camera_keys:
+        log("Step 3b: Sampling camera optical flow...")
+        camera_keys = sample_camera_keys(video_path)
+        log(f"Step 3b done: {len(camera_keys)} camera keys sampled")
+
+    quality_samples = [fr for _fi, fr in shot_rep_cache.values() if fr is not None][:6]
+    quality = assess_clip_quality(quality_samples, len(characters_out))
+
     shots_scenes = {
         "video": str(Path(video_path).name),
         "width": width,
@@ -1211,6 +1379,8 @@ def run_pipeline(video_path: str, out_dir: Path, enable_cutout: bool = True) -> 
         "shots_scenes": shots_scenes,
         "characters": characters_doc,
         "som": som_doc,
+        "quality": quality,
+        **({"camera_keys": camera_keys} if camera_keys is not None else {}),
     }
 
 
@@ -1219,11 +1389,17 @@ def main():
     parser.add_argument("video", help="Path to local video file (.mp4)")
     parser.add_argument("out_dir", help="Output job workspace directory")
     parser.add_argument("--no-cutout", action="store_true", help="Skip rembg single-person transparent cutout")
+    parser.add_argument("--camera-keys", action="store_true", help="Sample optical-flow CameraKey trajectory")
     args = parser.parse_args()
     real_stdout = sys.stdout
     sys.stdout = sys.stderr
     try:
-        result = run_pipeline(args.video, Path(args.out_dir), enable_cutout=not args.no_cutout)
+        result = run_pipeline(
+            args.video,
+            Path(args.out_dir),
+            enable_cutout=not args.no_cutout,
+            include_camera_keys=bool(args.camera_keys),
+        )
     finally:
         sys.stdout = real_stdout
     print(json.dumps(result, ensure_ascii=False))

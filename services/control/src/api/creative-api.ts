@@ -53,11 +53,13 @@ import { runTurn } from '../creative/assistant-session';
 import {
   accountAvailableCny,
   claimApproval,
+  clearApprovalProgress,
   defaultAutonomy,
   latestCompanionRunId,
   normalizeAutonomy,
   patchApproval,
   readAutonomyState,
+  reportApprovalProgress,
   writeAutonomy,
   broadcastApproval,
   DEFAULT_AUTONOMY_BUDGET_CNY,
@@ -418,12 +420,46 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
       }
 
+      await broadcastApproval(client, {
+        account,
+        dossier,
+        runId: input.runId,
+        autonomy: claim.autonomy,
+        approval: claim.approval,
+      });
+
       return { done: false as const, claim };
     });
 
     if (step1.done) return c.json(step1.body, 200);
 
-    // 事务外执行花钱上游（不再占用 run 行锁）
+    // 事务外执行花钱上游（不再占用 run 行锁），期间透出细粒度进度给审批卡
+    const startedAt = step1.claim.approval.progress?.startedAt ?? new Date().toISOString();
+    let lastStage = '';
+    let lastPush = 0;
+    let closed = false;
+    let pendingPush: Promise<void> = Promise.resolve();
+    const onProgress = (stage: string, ratio?: number | null) => {
+      if (closed) return;
+      const now = Date.now();
+      if (stage === lastStage && now - lastPush < 2500) return;
+      lastStage = stage;
+      lastPush = now;
+      pendingPush = pendingPush.then(() =>
+        closed
+          ? undefined
+          : reportApprovalProgress(database, {
+              account,
+              dossier,
+              runId: input.runId,
+              approval: step1.claim.approval,
+              autonomy: step1.claim.autonomy,
+              stage,
+              ratio: ratio ?? null,
+              startedAt,
+            }),
+      );
+    };
     let result: Awaited<ReturnType<typeof executePaidTool>> | null = null;
     let execError: string | null = null;
     try {
@@ -437,6 +473,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
             runId: input.runId,
             context: {},
             vault: options.vault!,
+            onProgress,
           },
           step1.claim.approval.tool,
           step1.claim.approval.args ?? {},
@@ -444,6 +481,10 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       );
     } catch (error) {
       execError = (error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error)).slice(0, 300);
+    } finally {
+      closed = true;
+      await pendingPush;
+      clearApprovalProgress(step1.claim.approval.id);
     }
 
     // 短事务 2：落最终卡状态并广播事件。

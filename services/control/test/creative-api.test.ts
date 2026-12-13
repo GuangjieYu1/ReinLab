@@ -4557,7 +4557,17 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
 
     // 1. companion 工具清单：包含零费直存 + focus_canvas，不暴露 propose_* 审批工具
     const names = creativeToolManifest("companion").map((t) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["world_snapshot", "save_world", "save_novel", "save_stage", "focus_canvas"]));
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "world_snapshot",
+        "save_world",
+        "save_novel",
+        "save_stage",
+        "focus_canvas",
+        "record_scene_previews",
+        "cut_scene",
+      ]),
+    );
     expect(names.some((n) => n.startsWith("propose_"))).toBe(false);
 
     const created = await api("/v1/dossiers", {
@@ -4695,7 +4705,7 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     );
     expect(evRows.rows[0]).toBeTruthy();
     expect(evRows.rows[0].data).toMatchObject({ face: "video", workId, sceneId, placeId, runId });
-  });
+  }, 15_000);
 });
 
 
@@ -4793,6 +4803,7 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
       mirrorRoot: vaultMirror,
       vision,
       imageProvider,
+      video: { seedance: { apiKey: "test-key", model: "test-seedance", baseUrl: "http://127.0.0.1" } } as never,
       kimodoRunner: fakeKimodo,
       download: { folder: assetRoot },
       downloadFn: async (_deps, input) => ({ name: "片段__bilibili-BV1.mp4", title: input.note ?? "片段", site: "bilibili", durationSec: 12 }),
@@ -5023,13 +5034,18 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
     const afterBind = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json()) as any;
     expect(afterBind.shots[0].camera.vaultCameraId).toBe(cameraId);
 
-    // 运镜轨需在前端浏览器算光流采样：前置拒绝，不生成注定失败的 ¥0.00 审批卡
+    // 后端 OpenCV 支持运镜轨后，camera 拆解不再前置报错；在模式 B 正常落一张确认卡
     const camDecompose = await call(runId, "vault_decompose_video", {
       sourceName: "sample.mp4",
       tracks: ["camera"],
     });
-    expect(camDecompose.ok).toBe(false);
-    expect(camDecompose.text).toContain("光流采样");
+    expect(camDecompose.ok).toBe(true);
+    expect(camDecompose.text).toContain("花钱确认卡");
+
+    // 批量出片前置检查缺少预演时引导先调 record_scene_previews
+    const batchMissing = await call(runId, "generate_take", { allShots: true });
+    expect(batchMissing.ok).toBe(false);
+    expect(batchMissing.text).toContain("record_scene_previews");
 
     const kimodo = await call(runId, "kimodo_synthesize", {
       name: "两步回头",
@@ -5044,6 +5060,7 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
     expect(kimodoCalls).toBe(1);
 
     const state = await autonomyOf(runId);
-    expect(state.approvals).toHaveLength(0);
+    expect(state.approvals).toHaveLength(1);
+    expect(state.approvals[0]).toMatchObject({ tool: "vault_decompose_video", status: "pending" });
   });
 });

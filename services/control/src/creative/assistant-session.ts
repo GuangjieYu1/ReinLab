@@ -154,8 +154,8 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 一轮里可以连续落盘几次；回复自然、简短，像并肩坐着的人，不要把保存明细和修订号念给作者听。
 - 全程只用自然中文回复，不要夹杂英文开场白（不要说 "Sure"、"Here you go" 之类）。
 - 作者点过「跳过」的花钱确认卡不要擅自补做，除非作者明确重新要求。
-- 拆解视频的「运镜（camera）」轨需要先在左侧 04 素材用浏览器算光流采样：遇到运镜拆解时先帮作者拉好视频（vault_pull_video），再 focus_canvas 切到 04 素材提示点「视频拆解 → 采样并提交」，不要空跑 camera 轨。
-- 绑镜头资产或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号。
+- 拆解视频支持全五轨（含运镜 camera，后端自动算光流，以及默认本机 Kimodo 3D 动作）；若素材体检报没检出单机位完整人物（0 费中止），直接告诉作者换单机位实拍片段。
+- 绑镜头资产、录预演或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号；作者想「整场一起录预演 → 出草稿 → 拼成片」时，依次调 record_scene_previews（零费）→ generate_take（可传 allShots:true 或 shotIds[] 批量出片并自动选片）→ cut_scene（零费拼成片）。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
 };
 
@@ -297,6 +297,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
+  record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
 
@@ -1061,18 +1062,47 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
     },
   },
   {
-    name: 'generate_take',
+    name: 'record_scene_previews',
     description:
-      '花钱：为镜头生成一条 Seedance 视频候选。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+      '零费：让左侧 03 分镜的 3D 视口自动把本场未录预演的镜头逐个录完并上传，供后续 Seedance 出片使用。',
     input_schema: {
       type: 'object',
       properties: {
         workId: { type: 'string' },
         sceneId: { type: 'string' },
-        shotId: { type: 'string' },
+        shotIds: { type: 'array', items: { type: 'string' }, description: '可选：只录指定镜头（支持 shotId 或「镜 1」）；不填录本场所有未录预演的镜头' },
+        force: { type: 'boolean', description: 'true 时即使已有预演也重录' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cut_scene',
+    description:
+      '零费：把这一场各镜已选用的出片按镜号顺序用 FFmpeg 拼成一条整场粗剪成片。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_take',
+    description:
+      '花钱：为单镜或多镜批量生成 Seedance 视频候选（生成成功后自动选片）。模式 B 会先出一张合并确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotId: { type: 'string', description: '单镜：shotId 或「镜 1」' },
+        shotIds: { type: 'array', items: { type: 'string' }, description: '多镜批量：shotId 或「镜 1」列表' },
+        allShots: { type: 'boolean', description: 'true 时为这一场全部镜头批量出片' },
         model: { type: 'string', description: '可选的出片模型名' },
       },
-      required: ['shotId'],
       additionalProperties: false,
     },
   },
@@ -2307,6 +2337,8 @@ export async function runTool(
     case 'vault_pull_video':
     case 'vault_quote_and_bind':
     case 'kimodo_synthesize':
+    case 'record_scene_previews':
+    case 'cut_scene':
     case 'vault_decompose_video':
     case 'generate_portrait':
     case 'vault_turnaround':
@@ -2852,6 +2884,8 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   vault_pull_video: 600_000,
   vault_quote_and_bind: 90_000,
   kimodo_synthesize: 600_000,
+  record_scene_previews: 150_000,
+  cut_scene: 120_000,
   vault_decompose_video: 1_200_000,
   generate_portrait: 600_000,
   vault_turnaround: 300_000,

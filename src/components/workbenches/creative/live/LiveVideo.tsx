@@ -1,7 +1,7 @@
 // MVP-3 视频面（契约 §13.6）：左正文、中白模视口、下镜头条、右详情 / 导演 / 提议。
 // 取向照 1D：导演交的白模和镜头先是虚影，接受才落账；导演在看什么，正文、视口、镜头条上描一圈。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BoardFocus, RefEvent, Proposal, ProposalPreview, SceneCut, Shot, ShotTake, TakeRefs, TakeRefSource, V3, Whitebox, WhiteboxPrim, Work, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
+import type { BoardFocus, CreativeDirectorCommandEvent, RefEvent, Proposal, ProposalPreview, SceneCut, Shot, ShotTake, TakeRefs, TakeRefSource, V3, Whitebox, WhiteboxPrim, Work, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import { CreativeError, type CreativeAdapter } from './adapter';
@@ -204,8 +204,9 @@ function useMotionTags(adapter: CreativeAdapter, assets: VaultSummary[]) {
   return tags;
 }
 
-export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, canvasTarget, onFocusChange, refresh: refreshTick, ...props }: BenchProps & EmbedProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
-  /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
+export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, canvasTarget, onFocusChange, refresh: refreshTick, directorCmd, onDirectorCmdDone, ...props }: BenchProps & EmbedProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onFace: (f: Face) => void;
+  /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge;
+  /** 50：解语花发起的批量 3D 预演录制指令。 */ directorCmd?: CreativeDirectorCommandEvent | null; onDirectorCmdDone?: (commandId: string) => void }) {
   const [snap, setSnap] = useState(snapshot); const snapRef = useRef(snap); snapRef.current = snap;
   const [works, setWorks] = useState<Work[]>([]), [workId, setWorkId] = useState(''), [work, setWork] = useState<Work | null>(null), [sceneId, setSceneId] = useState('');
   const [takes, setTakes] = useState<ShotTake[]>([]), [cut, setCut] = useState<SceneCut | null>(null);
@@ -213,7 +214,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
-  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number } | null>(null);
+  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number; batch?: string } | null>(null);
+  const doneCmds = useRef(new Set<string>()), retriedCmds = useRef(new Set<string>());
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
   // 44：交接来了先展开导演，展开后才把交接交给输入框
   useEffect(() => { if (dock?.handoff && !embedded) setTab('director'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -409,13 +411,62 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     }
     finally { setRec(null); }
   });
-  /** 逐镜录制按各自 placeId 取景，不借用当前选中镜头的房间。 */
+  /** 50：顺序录制本场多镜 3D 预演（顶栏按钮与解语花 record_scene_previews 共用）。 */
+  const recordBatch = (targets: Shot[]) => act(async () => {
+    const list = targets.filter(s => !isGhost(s.id)).sort((a, b) => a.n - b.n);
+    if (!list.length) return;
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i]!;
+        const batch = `${i + 1}/${list.length}`;
+        setSel(s.id); setRec({ id: s.id, t: 0, batch });
+        const frozen = await cleanSceneFor(s);
+        const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, batch }));
+        await adapter.uploadPreview(s.id, r.video, r.poster);
+      }
+      await loadShots(); setBindDirty(null);
+    } finally { setRec(null); }
+  });
+  const recordBatchRef = useRef(recordBatch); recordBatchRef.current = recordBatch;
+  useEffect(() => {
+    if (!directorCmd || directorCmd.action !== 'record_previews') return;
+    if (doneCmds.current.has(directorCmd.commandId)) return;
+    if (directorCmd.workId && directorCmd.workId !== workId) { setWorkId(directorCmd.workId); return; }
+    if (directorCmd.sceneId && directorCmd.sceneId !== sceneId) { setSceneId(directorCmd.sceneId); return; }
+    const wanted = new Set(directorCmd.shotIds);
+    const list = shots.filter(s => wanted.has(s.id));
+    if (list.length < wanted.size) {
+      if (!retriedCmds.current.has(directorCmd.commandId)) {
+        retriedCmds.current.add(directorCmd.commandId);
+        void loadShots().catch(() => {});
+      }
+      return;
+    }
+    doneCmds.current.add(directorCmd.commandId);
+    void recordBatchRef.current(list).finally(() => onDirectorCmdDone?.(directorCmd.commandId));
+  }, [directorCmd, workId, sceneId, shots, loadShots, onDirectorCmdDone]);
+  /** 逐镜录制按各自 placeId 取景，不借用当前选中镜头的房间；未缓存的模型 / 运镜 / 动作按需补取。 */
   const cleanSceneFor = async (s: Shot): Promise<Scene3> => {
     const place = snapRef.current.entities.find(e => e.id === s.placeId);
     const w = s.placeId === placeId && wb ? wb : await adapter.whitebox(s.placeId);
     const models: Record<string, string> = {};
-    for (const p of w.prims) { const b = p.vaultModelId ? bound[p.vaultModelId] : null; if (b?.ok && b.url) models[p.vaultModelId!] = b.url; }
-    const camId = s.camera.vaultCameraId, cb = camId ? bound[camId] : null;
+    for (const p of w.prims) {
+      if (!p.vaultModelId || models[p.vaultModelId]) continue;
+      const existing = bound[p.vaultModelId];
+      if (existing) { if (existing.ok && existing.url) models[p.vaultModelId] = existing.url; continue; }
+      const asset = await adapter.vault.vaultAsset(p.vaultModelId).catch(() => null);
+      if (asset) { const res = resolveAsset(asset, 'model3d'); if (res.ok && res.url) models[p.vaultModelId] = res.url; }
+    }
+    const camId = s.camera.vaultCameraId;
+    let camKeys: CameraKey[] | null = null;
+    if (camId) {
+      const existing = bound[camId];
+      if (existing) { camKeys = existing.ok ? existing.keys ?? null : null; }
+      else {
+        const asset = await adapter.vault.vaultAsset(camId).catch(() => null);
+        if (asset) { const res = resolveAsset(asset, 'camera'); if (res.ok && res.keys) camKeys = res.keys; }
+      }
+    }
     // 47：切镜后绑定详情可能尚在路上；录制前把未解析的动作绑定补取到位，免得跳过等待把占位人偶录进成片
     const resolvedMotions = new Map<string, ResolvedMotion | null>();
     for (const c of s.cast) {
@@ -435,7 +486,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     }
     return {
       room: place?.place?.room ?? null, prims: w.prims, vaultModels: models,
-      vaultCamKeys: cb?.ok ? cb.keys ?? null : null, durationSec: s.durationSec, catalog,
+      vaultCamKeys: camKeys, durationSec: s.durationSec, catalog,
       dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: c.motionVaultId ? (resolvedMotions.get(c.motionVaultId) ?? null) : null }; }),
     };
   };
@@ -454,6 +505,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
 
   const stepLabel = ai ? `导演 · ${ai.step}${ai.progress?.total ? ` · ${ai.progress.done}/${ai.progress.total}` : ''}` : null;
   const recorded = shots.filter(s => s.preview).length;
+  const unrecorded = shots.filter(s => !s.preview);
   const body = <div className="cr rh cw lv" data-embedded={embedded || undefined}>
       <aside className="lv-text">
         <div className="cw-row lv-pick">
@@ -470,7 +522,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           {shot && <><button className="rh-btn" disabled={!!rec} onClick={() => { if (t >= 1) setT(0); setMode('camera'); setPlaying(p => !p); }}>{playing ? '暂停' : '▶ 预演'}</button>
             <input className="lv-scrub" type="range" min={0} max={1} step={.01} value={t} onChange={e => { setPlaying(false); setT(+e.target.value); }} aria-label="预演进度" /></>}
           <button className="rh-btn" onClick={() => vp.current?.fit()}>看全部</button><span className="lv-grow" />
-          {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `录制中 ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
+          {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `录制中${rec.batch ? ` (${rec.batch})` : ''} ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
+          {unrecorded.length > 1 && <button className="rh-btn" disabled={busy || !!rec} title="顺序录制这一场所有还没录预演的镜头" onClick={() => void recordBatch(unrecorded)}>{rec?.batch ? `批量录制 ${rec.batch} · ${Math.round(rec.t * 100)}%` : `录未录预演 (${unrecorded.length})`}</button>}
           <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
         </header>
         <div className="lv-view">

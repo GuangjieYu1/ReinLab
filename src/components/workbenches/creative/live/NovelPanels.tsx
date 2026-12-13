@@ -174,17 +174,33 @@ const TOOL_ZH: Record<string, string> = { save_world: '记入世界观', save_no
 export function PaidApprovalCard({ approval: a, busy, onDecide }: {
   approval: PaidApproval; busy: boolean; onDecide: (a: PaidApproval, d: 'approve' | 'reject') => void;
 }) {
-  const inflight = a.status === 'approved';
-  if (a.status === 'pending' || inflight) return <div className="cr-pay-card" data-state={inflight ? 'busy' : 'pending'} role="group" aria-label="花钱确认">
-    <span className="rh-micro">先问你 · 最高 ¥{a.estimatedMaxCny.toFixed(2)}</span>
-    <strong>{a.title}</strong>
-    <p>{a.detail}</p>
-    <div className="cr-pay-act">
-      <button type="button" className="rh-btn is-solid" disabled={busy || inflight} onClick={() => onDecide(a, 'approve')}>{busy || inflight ? '执行中…' : '允许执行'}</button>
-      <button type="button" className="rh-btn" disabled={busy || inflight} onClick={() => onDecide(a, 'reject')}>跳过</button>
-      <small>按峰值保守估算，实际以扣费为准</small>
-    </div>
-  </div>;
+  const inflight = a.status === 'approved' || busy;
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!inflight) { setElapsed(0); return; }
+    const base = a.progress?.startedAt ? Date.parse(a.progress.startedAt) : Date.now();
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - (Number.isFinite(base) ? base : Date.now())) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [inflight, a.progress?.startedAt]);
+  if (a.status === 'pending' || a.status === 'approved') {
+    const pct = a.progress?.ratio != null ? Math.max(6, Math.min(99, Math.round(a.progress.ratio * 100))) : null;
+    return <div className="cr-pay-card" data-state={inflight ? 'busy' : 'pending'} role="group" aria-label="花钱确认">
+      <span className="rh-micro">{inflight ? '执行中' : '先问你'} · 最高 ¥{a.estimatedMaxCny.toFixed(2)}{inflight && elapsed > 0 ? ` · 已用 ${elapsed}s` : ''}</span>
+      <strong>{a.title}</strong>
+      <p>{a.detail}</p>
+      {inflight && <div className="cr-pay-prog" role="status" aria-live="polite">
+        <div className="cr-pay-bar"><i style={{ width: `${pct ?? 18}%` }} data-indet={pct == null || undefined} /></div>
+        <small>{a.progress?.stage || '正在执行，请稍候…'}{pct != null ? ` (${pct}%)` : ''}</small>
+      </div>}
+      <div className="cr-pay-act">
+        <button type="button" className="rh-btn is-solid" disabled={inflight} onClick={() => onDecide(a, 'approve')}>{inflight ? '执行中…' : '允许执行'}</button>
+        <button type="button" className="rh-btn" disabled={inflight} onClick={() => onDecide(a, 'reject')}>跳过</button>
+        <small>按峰值保守估算，实际以扣费为准</small>
+      </div>
+    </div>;
+  }
   if (a.status === 'executed') {
     const paid = a.cost?.known && a.cost.value != null ? `¥${a.cost.value.toFixed(2)}` : '用量未知';
     return <div className="cr-pay-line" data-state="done">
