@@ -80,7 +80,7 @@ const BRIEF_SYSTEM = `你是 ReinLab 探索台的「旅拍总导演 & 终稿综�
    - photoUrls 列出 0–3 个来自「证据 URL 白名单」中含该机位实拍图或实景大图的链接（严禁编造或改写 URL！）。
 5. unknowns（2–6 条）：诚实列出这次群研「未查到官方明文」的项目（如商拍/三脚架规定、当日实时闭园公告等）。
 
-只输出合法 JSON 对象：
+只输出紧凑合法的 JSON 对象（不要冗长复述，每条文字控制在 40–100 字，快速直出）：
 {"takeaways":[],"weatherAndRoute":"","shootingTips":[],"spots":[{"name":"","area":"","searchQuery":"","coordinates":[121.7,38.88],"window":{"startHHMM":"09:00","endHHMM":"10:30"},"facing":120,"focal":[85,35],"settings":{"focalMm":85,"aperture":2.8,"shutterS":0.002,"iso":200},"reason":"","composition":"","guidance":[],"outfitNotes":"","rules":[{"text":"","sourceName":"","sourceUrl":""}],"fallback":"","photoUrls":[{"url":"","title":"","platform":""}]}],"unknowns":[]}`;
 
 const str = (v: unknown, max = 400): string =>
@@ -257,14 +257,19 @@ export async function normalizeExploreSwarmBrief(input: {
         .join("\n")
     : "（群研尚在收尾中，以下基于已产出的全部结论与证据综合）";
 
+  // 去掉末尾审计任务 ID 等冗余段落，减少推理模型无谓耗时
+  const trimmedTranscript = transcript
+    .replace(/\n##\s*十、[\s\S]*$/m, "")
+    .slice(0, 11_000);
+
   const userPrompt = [
     `【委托问题】\n${input.question}`,
     `【当前探索计划与器材背景】\n${input.planSummary}`,
     `【群研报告摘要】\n${reportBlock}`,
-    ...(transcript ? [`【群研主控多路综合成稿（完整事实与出处）】\n${transcript.slice(0, 18_000)}`] : []),
+    ...(trimmedTranscript ? [`【群研主控多路综合成稿（完整事实与出处）】\n${trimmedTranscript}`] : []),
     `【全量群研结论（共 ${snapshot.claims.length} 条）】\n${claimsBlock || "（暂无）"}`,
     `【证据来源 URL 白名单（共 ${whitelist.size} 条，photoUrls 与 sourceUrl 只能逐字取自这里或上文成稿里真实出现的 URL）】\n${
-      evidenceBlock || [...whitelist].slice(0, 40).map((u, i) => `${i + 1}. URL: ${u}`).join("\n") || "（暂无）"
+      evidenceBlock || [...whitelist].slice(0, 30).map((u, i) => `${i + 1}. URL: ${u}`).join("\n") || "（暂无）"
     }`,
   ].join("\n\n");
 
@@ -272,8 +277,9 @@ export async function normalizeExploreSwarmBrief(input: {
     system: BRIEF_SYSTEM,
     json: true,
     temperature: 0.2,
-    maxTokens: 12_000,
+    maxTokens: 6_000,
     purpose: "explore-swarm-brief",
+    signal: AbortSignal.timeout(300_000),
     messages: [{ role: "user", content: userPrompt }],
   });
 
