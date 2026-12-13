@@ -71,7 +71,7 @@ export type DelegationApi = {
   href: (researchDossierId: string) => string;
 };
 
-const SWARM_ACTIVE_STATES = new Set(['starting', 'clarifying', 'awaiting_confirm', 'running', 'waiting_user', 'paused', 'near_limit', 'finishing', 'awaiting_review']);
+const SWARM_ACTIVE_STATES = new Set(['starting', 'clarifying', 'awaiting_confirm', 'running', 'waiting_user', 'near_limit', 'finishing', 'awaiting_review']);
 const SWARM_TERMINAL_STATES = new Set(['done', 'partial', 'unresolved', 'failed', 'cancelled']);
 const isDelegationActive = (item: DelegationSummary) => {
   const st = item.swarm?.state ?? item.swarmState ?? '';
@@ -87,24 +87,43 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [delegLoading, setDelegLoading] = useState(false);
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const [finishingId, setFinishingId] = useState<string | null>(null);
+  const delegInFlight = useRef(false);
+  const delegMounted = useRef(true);
+  useEffect(() => { delegMounted.current = true; return () => { delegMounted.current = false; }; }, []);
   const refreshDelegations = (silent = false) => {
-    if (!delegationApi) return;
+    if (!delegationApi || delegInFlight.current) return Promise.resolve();
+    delegInFlight.current = true;
     if (!silent) setDelegLoading(true);
-    void delegationApi.list().then(setDelegations, () => {}).finally(() => { if (!silent) setDelegLoading(false); });
+    return delegationApi.list()
+      .then(list => { if (delegMounted.current) setDelegations(list); }, () => {})
+      .finally(() => {
+        delegInFlight.current = false;
+        if (!silent && delegMounted.current) setDelegLoading(false);
+      });
   };
   useEffect(() => {
     if (!delegationApi) return;
-    refreshDelegations();
-    const onFocus = () => refreshDelegations(true);
+    void refreshDelegations();
+    const onFocus = () => { if (!document.hidden) void refreshDelegations(true); };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [delegationApi]); // eslint-disable-line react-hooks/exhaustive-deps
-  // 参照课程台：只要有进行中的群研委托，自动每 5 秒轮询快照（同时驱动后端自动确认计划 / 补催 / 唤醒）。
+  // 参照课程台：有进行中的群研委托时，串行延迟 8 秒轮询（等上一次返回后再排下一次，绝不堆积占满浏览器 6 连接上限）。
   const hasActiveDelegation = delegations.some(isDelegationActive);
   useEffect(() => {
     if (!delegationApi || !hasActiveDelegation) return;
-    const timer = window.setInterval(() => refreshDelegations(true), 5000);
-    return () => window.clearInterval(timer);
+    let dead = false;
+    let timer = 0;
+    const loop = () => {
+      timer = window.setTimeout(() => {
+        if (dead) return;
+        const done = () => { if (!dead) loop(); };
+        if (document.hidden) { done(); return; }
+        void refreshDelegations(true).finally(done);
+      }, 8000);
+    };
+    loop();
+    return () => { dead = true; window.clearTimeout(timer); };
   }, [delegationApi, hasActiveDelegation]); // eslint-disable-line react-hooks/exhaustive-deps
   const x = useExplore(adapter);
   const [face, setFace] = useState<Face>('plan');

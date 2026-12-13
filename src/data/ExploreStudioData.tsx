@@ -24,19 +24,27 @@ export default function ExploreStudioData(props: BenchProps) {
   // 手机：工作台三栏放不下，直接进全屏现场（09-explore-v2.md：手机 / iPad 各一套）
   if (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches && props.dossier)
     return <FieldPage adapter={adapter} title={props.dossier.title} dossierId={props.dossier.id} accountId={currentAccountId() ?? ""} />;
-  const onDelegate = liveBackend && dossierId
-    ? (question: string, background: string, opts?: { expected?: string; constraints?: string }) =>
-        delegateToSwarm({ fromBench: "exploration", fromDossierId: dossierId, question, background, ...opts })
-          .then(r => ({ delegationId: r.delegationId, researchDossierId: r.researchDossierId, href: researchHref(r.researchDossierId) }))
-    : undefined;
-  const delegationApi = liveBackend && dossierId
-    ? {
-        list: () => listDelegations(dossierId),
-        adopt: (id: string, resultVersion?: number) => decideDelegation(id, "adopt", resultVersion),
-        finish: (id: string) => finishDelegation(id),
-        resume: (id: string) => resumeDelegation(id),
-        href: researchHref,
-      }
-    : undefined;
+  const onDelegate = useMemo(
+    () =>
+      liveBackend && dossierId
+        ? (question: string, background: string, opts?: { expected?: string; constraints?: string }) =>
+            delegateToSwarm({ fromBench: "exploration", fromDossierId: dossierId, question, background, ...opts })
+              .then(r => ({ delegationId: r.delegationId, researchDossierId: r.researchDossierId, href: researchHref(r.researchDossierId) }))
+        : undefined,
+    [dossierId],
+  );
+  const delegationApi = useMemo(
+    () =>
+      liveBackend && dossierId
+        ? {
+            list: () => listDelegations(dossierId),
+            adopt: (id: string, resultVersion?: number) => decideDelegation(id, "adopt", resultVersion),
+            finish: (id: string) => finishDelegation(id),
+            resume: (id: string) => resumeDelegation(id),
+            href: researchHref,
+          }
+        : undefined,
+    [dossierId],
+  );
   return <LiveExplore key={dossierId ?? "memory"} {...props} adapter={adapter} onDelegate={onDelegate} delegationApi={delegationApi} />;
 }

@@ -24,9 +24,9 @@ const EXPLORE_FINISH_TEXT =
 const CLARIFY_NUDGE_LIMIT = 2;
 const CLARIFY_NUDGE_AFTER_MS = 25_000;
 const CLARIFY_NUDGE_GAP_MS = 50_000;
-const POLLER_INTERVAL_MS = 5_000;
+const POLLER_INTERVAL_MS = 8_000;
 const POLLER_MAX_MS = 20 * 60_000;
-const SWARM_TERMINAL_STATES = new Set(["done", "partial", "unresolved", "failed", "cancelled"]);
+const SWARM_TERMINAL_STATES = new Set(["done", "partial", "unresolved", "failed", "cancelled", "paused"]);
 
 /** 参照课程台 curriculum/swarm.ts：探索台委托的自动放行 / 有限补催 / 唤醒状态（按 runId 进程内追踪）。 */
 type AutoDriveState = {
@@ -45,7 +45,7 @@ export function registerDelegationApi(
 ) {
   const driveState = new Map<string, AutoDriveState>();
   const confirming = new Set<string>();
-  const pollers = new Map<string, { timer: NodeJS.Timeout; startedAt: number }>();
+  const pollers = new Map<string, { timer: NodeJS.Timeout; startedAt: number; busy: boolean }>();
   const getDrive = (runId: string): AutoDriveState => {
     let st = driveState.get(runId);
     if (!st) {
@@ -174,27 +174,34 @@ export function registerDelegationApi(
     const key = `${account}:${delegationId}`;
     if (pollers.has(key)) return;
     const startedAt = Date.now();
-    const timer = setInterval(() => {
+    const entry = { timer: null as unknown as NodeJS.Timeout, startedAt, busy: false };
+    entry.timer = setInterval(() => {
+      if (entry.busy) return;
+      entry.busy = true;
       void (async () => {
-        if (Date.now() - startedAt > POLLER_MAX_MS) {
-          clearPoller(key);
-          return;
+        try {
+          if (Date.now() - startedAt > POLLER_MAX_MS) {
+            clearPoller(key);
+            return;
+          }
+          const item = await getDelegation(db, account, delegationId).catch(() => null);
+          if (!item?.runId || item.fromBench !== "exploration") {
+            clearPoller(key);
+            return;
+          }
+          const snap = await swarm.snapshot(account, item.runId).catch(() => null);
+          if (!snap) return;
+          await driveExploreRun(account, item.runId, snap, item.createdAt);
+          await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
+          const after = await swarm.snapshot(account, item.runId).catch(() => snap);
+          if (SWARM_TERMINAL_STATES.has(after.run.state)) clearPoller(key);
+        } finally {
+          entry.busy = false;
         }
-        const item = await getDelegation(db, account, delegationId).catch(() => null);
-        if (!item?.runId || item.fromBench !== "exploration") {
-          clearPoller(key);
-          return;
-        }
-        const snap = await swarm.snapshot(account, item.runId).catch(() => null);
-        if (!snap) return;
-        await driveExploreRun(account, item.runId, snap, item.createdAt);
-        await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
-        const after = await swarm.snapshot(account, item.runId).catch(() => snap);
-        if (SWARM_TERMINAL_STATES.has(after.run.state)) clearPoller(key);
       })();
     }, POLLER_INTERVAL_MS);
-    timer.unref?.();
-    pollers.set(key, { timer, startedAt });
+    entry.timer.unref?.();
+    pollers.set(key, entry);
   };
   const Create = z
     .object({
@@ -262,48 +269,47 @@ export function registerDelegationApi(
     const from = z.string().uuid().safeParse(c.req.query("fromDossierId"));
     if (!from.success) throw new ApiFailure("INVALID_INPUT", 400, "缺少有效的 fromDossierId。");
     const rows = await listDelegations(db, account, from.data);
-    const items = await Promise.all(
-      rows.map(async (item) => {
-        if (!item.runId) return item;
-        let snap = await swarm.snapshot(account, item.runId).catch(() => null);
-        if (snap && item.fromBench === "exploration") {
-          await driveExploreRun(account, item.runId, snap, item.createdAt);
-          if (!SWARM_TERMINAL_STATES.has(snap.run.state)) ensurePoller(account, item.id);
-          snap = await swarm.snapshot(account, item.runId).catch(() => snap);
-        }
-        await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
-        const fresh = await getDelegation(db, account, item.id).catch(() => item);
-        const snapClaims = snap?.claims?.slice(0, 10).map((cl) => ({ id: cl.id, text: cl.text.slice(0, 220), status: cl.status })) ?? [];
-        const snapEvidence = snap?.evidence?.slice(0, 10).map((ev) => ({
-          id: ev.id,
-          title: ev.source?.title ?? "",
-          locator: ev.locator?.section ?? ev.locator?.quote?.slice(0, 80) ?? "",
-        })) ?? [];
-        return {
-          ...fresh,
-          swarmState: snap?.run.state ?? null,
-          swarm: snap
-            ? {
-                state: snap.run.state,
-                phase: snap.run.phase,
-                round: snap.run.round,
-                membersCount: snap.members.length,
-                claimsCount: snap.claims.length,
-                evidenceCount: snap.evidence.length,
-                reportState: snap.report?.state ?? "",
-              }
-            : null,
-          claims: Array.isArray((fresh.result as { claims?: unknown } | null)?.claims) &&
-            (fresh.result as { claims: unknown[] }).claims.length > 0
-            ? (fresh.result as { claims: { id: string; text: string; status: string }[] }).claims
-            : snapClaims,
-          evidence: Array.isArray((fresh.result as { evidence?: unknown } | null)?.evidence) &&
-            (fresh.result as { evidence: unknown[] }).evidence.length > 0
-            ? (fresh.result as { evidence: { id: string; title: string; locator: string }[] }).evidence
-            : snapEvidence,
-        };
-      }),
-    );
+    // 读列表接口保持轻快：单次快照投影，驱动与刷卡交由后台 ensurePoller 异步串行执行，不拖慢 HTTP 请求。
+    const items = [];
+    for (const item of rows) {
+      if (!item.runId) {
+        items.push(item);
+        continue;
+      }
+      const snap = await swarm.snapshot(account, item.runId).catch(() => null);
+      if (snap && item.fromBench === "exploration" && !SWARM_TERMINAL_STATES.has(snap.run.state)) {
+        ensurePoller(account, item.id);
+      }
+      const snapClaims = snap?.claims?.slice(0, 10).map((cl) => ({ id: cl.id, text: cl.text.slice(0, 220), status: cl.status })) ?? [];
+      const snapEvidence = snap?.evidence?.slice(0, 10).map((ev) => ({
+        id: ev.id,
+        title: ev.source?.title ?? "",
+        locator: ev.locator?.section ?? ev.locator?.quote?.slice(0, 80) ?? "",
+      })) ?? [];
+      items.push({
+        ...item,
+        swarmState: snap?.run.state ?? null,
+        swarm: snap
+          ? {
+              state: snap.run.state,
+              phase: snap.run.phase,
+              round: snap.run.round,
+              membersCount: snap.members.length,
+              claimsCount: snap.claims.length,
+              evidenceCount: snap.evidence.length,
+              reportState: snap.report?.state ?? "",
+            }
+          : null,
+        claims: Array.isArray((item.result as { claims?: unknown } | null)?.claims) &&
+          (item.result as { claims: unknown[] }).claims.length > 0
+          ? (item.result as { claims: { id: string; text: string; status: string }[] }).claims
+          : snapClaims,
+        evidence: Array.isArray((item.result as { evidence?: unknown } | null)?.evidence) &&
+          (item.result as { evidence: unknown[] }).evidence.length > 0
+          ? (item.result as { evidence: { id: string; title: string; locator: string }[] }).evidence
+          : snapEvidence,
+      });
+    }
     return c.json({ items });
   });
 
