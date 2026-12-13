@@ -76,6 +76,7 @@ export type DelegationItem = {
   claims?: { id: string; text: string; status: string }[];
   evidence?: { id: string; title: string; locator: string }[];
   brief?: ExploreSwarmBrief | null;
+  hasTranscript?: boolean;
   createdAt: string;
 };
 

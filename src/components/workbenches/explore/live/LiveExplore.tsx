@@ -63,6 +63,7 @@ export type DelegationSummary = {
   claims?: { id: string; text: string; status: string }[];
   evidence?: { id: string; title: string; locator: string }[];
   brief?: ExploreSwarmBrief | null;
+  hasTranscript?: boolean;
   createdAt: string;
 };
 export type DelegationApi = {
@@ -568,7 +569,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       const r = item.swarm?.round ?? 0;
       return r > 0 ? `群研中 · 第 ${r} 轮` : '群研检索中…';
     }
-    if (st === 'waiting_user' || st === 'paused') return '待处理';
+    if (st === 'waiting_user' || st === 'paused') return (item.brief || item.hasTranscript) ? '已有成稿' : '待处理';
     if (claims > 0) return `已有 ${claims} 条结论`;
     return item.state === 'running' ? '启动中…' : '待确认';
   };
@@ -594,11 +595,12 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         ? <p className="dm-empty">需要深挖小众机位、拍摄规定或光线实测时，交给研究台群研自动放行多路核实，结论可一键带回地图。</p>
         : <ul className="exl-swarm-list">{delegations.map(item => {
           const hasClaims = (item.claims?.length ?? 0) > 0;
+          const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
           const active = isDelegationActive(item);
           const sw = item.swarm;
-          return <li key={item.id} className="exl-swarm-item" data-state={item.adopted ? 'adopted' : hasClaims ? 'ready' : active ? 'running' : 'idle'}>
+          return <li key={item.id} className="exl-swarm-item" data-state={item.adopted ? 'adopted' : canBrief ? 'ready' : active ? 'running' : 'idle'}>
             <header><b>{item.request?.question ?? '群研调研'}</b><em>{swarmStateLabel(item)}</em></header>
-            {sw && <small className="exl-swarm-stats">队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}</small>}
+            {sw && <small className="exl-swarm-stats">队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}{item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}</small>}
             {hasClaims && <ul className="exl-swarm-claims">{item.claims!.slice(0, 3).map(c => <li key={c.id}>{c.text}</li>)}</ul>}
             <div className="exl-swarm-acts">
               {item.researchDossierId && <a className="dm-link" href={delegationApi.href(item.researchDossierId)} target="_blank" rel="noreferrer">去群研看 ↗</a>}
@@ -609,10 +611,10 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
                 setFinishingId(item.id); setErr(null);
                 void delegationApi.resume!(item.id).then(() => { x.setNotice('已继续群研'); refreshDelegations(true); }, e => setErr(e instanceof Error ? e.message : '没能继续群研')).finally(() => setFinishingId(null));
               }}>继续群研</button>}
-              {hasClaims && delegationApi.brief && <button type="button" className="rh-btn" disabled={adoptingId === item.id} onClick={() => void openBriefModal(item)}>
+              {canBrief && delegationApi.brief && <button type="button" className="rh-btn" disabled={adoptingId === item.id} onClick={() => void openBriefModal(item)}>
                 {item.brief ? '看导演简报' : '生成简报'}
               </button>}
-              {(hasClaims || item.brief) && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, plan.stops.length > 0)}>
+              {canBrief && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, plan.stops.length > 0)}>
                 {adoptingId === item.id ? '落图抓图中…' : plan.stops.length > 0 ? '替换并落图' : '采纳并落图'}
               </button>}
             </div>

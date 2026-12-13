@@ -215,16 +215,24 @@ function sanitizeBrief(
   };
 }
 
-/** 把群研全量 claims + evidence + report 综合为探索台导演级简报。 */
+/** 把群研全量 claims + evidence + report（以及可选的主控综合成稿）综合为探索台导演级简报。 */
 export async function normalizeExploreSwarmBrief(input: {
   models: ModelService;
   accountId: string;
   snapshot: SwarmSnapshot;
   question: string;
   planSummary: string;
+  transcriptText?: string;
 }): Promise<ExploreSwarmBrief> {
   const { snapshot } = input;
   const whitelist = allowedEvidenceUrls(snapshot);
+  const transcript = typeof input.transcriptText === "string" ? input.transcriptText.trim() : "";
+  if (transcript) {
+    for (const m of transcript.matchAll(/https?:\/\/[^\s"'<>)\]}，。；]+/gi)) {
+      const cleaned = m[0].replace(/[.,;:!?]+$/, "");
+      if (cleaned.length <= 800) whitelist.add(cleaned);
+    }
+  }
   const claimsBlock = snapshot.claims
     .slice(0, 80)
     .map((c, i) => `${i + 1}. [${c.status}] ${c.text.slice(0, 420)}`)
@@ -253,8 +261,11 @@ export async function normalizeExploreSwarmBrief(input: {
     `【委托问题】\n${input.question}`,
     `【当前探索计划与器材背景】\n${input.planSummary}`,
     `【群研报告摘要】\n${reportBlock}`,
+    ...(transcript ? [`【群研主控多路综合成稿（完整事实与出处）】\n${transcript.slice(0, 18_000)}`] : []),
     `【全量群研结论（共 ${snapshot.claims.length} 条）】\n${claimsBlock || "（暂无）"}`,
-    `【证据来源 URL 白名单（共 ${snapshot.evidence.length} 条，photoUrls 与 sourceUrl 只能逐字取自这里）】\n${evidenceBlock || "（暂无）"}`,
+    `【证据来源 URL 白名单（共 ${whitelist.size} 条，photoUrls 与 sourceUrl 只能逐字取自这里或上文成稿里真实出现的 URL）】\n${
+      evidenceBlock || [...whitelist].slice(0, 40).map((u, i) => `${i + 1}. URL: ${u}`).join("\n") || "（暂无）"
+    }`,
   ].join("\n\n");
 
   const result = await input.models.callLLM<Record<string, unknown>>(input.accountId, {

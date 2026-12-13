@@ -109,6 +109,31 @@ export function registerDelegationApi(
       return "";
     }
   };
+  const latestSwarmTranscript = async (account: string, runId: string): Promise<string> => {
+    try {
+      return await db.withAccountSnapshot(account, async (client) => {
+        const row = (
+          await client.query(
+            `select string_agg(elem->>'text', E'\n') as txt
+               from (
+                 select seq, payload
+                   from event
+                  where account_id=$1 and run_id=$2 and action='assistant/message'
+                  order by length(payload::text) desc
+                  limit 1
+               ) top_msg,
+               jsonb_array_elements(coalesce(top_msg.payload->'message'->'content', '[]'::jsonb)) as elem
+              where elem->>'type' = 'text'`,
+            [account, runId],
+          )
+        ).rows[0];
+        const txt = typeof row?.txt === "string" ? row.txt.trim() : "";
+        return txt.length >= 600 ? txt : "";
+      });
+    } catch {
+      return "";
+    }
+  };
   const ensureExploreBrief = async (
     account: string,
     delegationId: string,
@@ -133,17 +158,23 @@ export function registerDelegationApi(
       ) {
         return cached;
       }
-      if (snap.claims.length === 0 && !snap.report?.body) {
-        throw new ApiFailure("BRIEF_NOT_READY", 409, "群研还在收集首轮结论，稍等出现核实条目后再生成导演简报。");
+      const transcriptText =
+        snap.claims.length < 5 ? await latestSwarmTranscript(account, item.runId) : "";
+      if (snap.claims.length === 0 && !snap.report && !transcriptText) {
+        throw new ApiFailure("BRIEF_NOT_READY", 409, "群研还在收集首轮结论，稍等出现核实条目或成稿后再生成导演简报。");
+      }
+      if (!extras?.models) {
+        throw new ApiFailure("MODELS_UNAVAILABLE", 503, "未配置综合简报模型通道。");
       }
       const planSummary = await buildPlanSummary(account, item.fromDossierId);
       const question = String((item.request as { question?: unknown })?.question ?? "");
       const brief = await normalizeExploreSwarmBrief({
-        models: extras?.models,
+        models: extras.models,
         accountId: account,
         snapshot: snap,
         question,
         planSummary,
+        ...(transcriptText ? { transcriptText } : {}),
       });
       await db.withAccount(account, async (client) => {
         const row = (
@@ -180,15 +211,19 @@ export function registerDelegationApi(
       if (briefLocks.get(lockKey) === job) briefLocks.delete(lockKey);
     }
   };
-  const latestKernelAction = async (account: string, runId: string): Promise<string> => {
+  const latestKernelEvent = async (account: string, runId: string): Promise<{ action: string; ageMs: number }> => {
     return db.withAccountSnapshot(account, async (client) => {
       const row = (
         await client.query(
-          `select action from event where account_id=$1 and run_id=$2 order by seq desc limit 1`,
+          `select action, extract(epoch from (now() - at)) * 1000 as age_ms
+             from event where account_id=$1 and run_id=$2 order by seq desc limit 1`,
           [account, runId],
         )
       ).rows[0];
-      return typeof row?.action === "string" ? row.action : "";
+      return {
+        action: typeof row?.action === "string" ? row.action : "",
+        ageMs: Number.isFinite(Number(row?.age_ms)) ? Number(row.age_ms) : 0,
+      };
     });
   };
   /** 参照课程台 pollScout：探索台委托在轮询快照时自动确认计划、有限补催、唤醒首轮检索。 */
@@ -200,7 +235,10 @@ export function registerDelegationApi(
   ) => {
     const st = getDrive(runId);
     const planVersion = snapshot.plan?.version ?? snapshot.run.planVersion;
-    const latestAction = await latestKernelAction(account, runId).catch(() => "");
+    const latest = await latestKernelEvent(account, runId).catch(() => ({ action: "", ageMs: 0 }));
+    const latestAction = latest.action;
+    // turn/end 后留 6 秒给容器落盘释放 session 锁，避免 1.7s 立刻 resumeSession 触发 KERNEL_SESSION_RESTORE_FAILED。
+    const turnSettled = latestAction === "turn/end" && latest.ageMs >= 6_000;
     // clarifying 阶段 swarm_run.started_at 为空，必须回退到委托创建时间（与课程台一致）。
     const startedMs = Date.parse(snapshot.run.startedAt ?? createdAt);
 
@@ -209,7 +247,7 @@ export function registerDelegationApi(
       planVersion > 0 &&
       planVersion > st.confirmedPlanVersion &&
       snapshot.plan?.version === planVersion &&
-      latestAction === "turn/end" &&
+      turnSettled &&
       (!kernel || !kernel.isLive(runId))
     ) {
       const lockKey = `${account}:${runId}:${planVersion}`;
@@ -235,7 +273,7 @@ export function registerDelegationApi(
       snapshot.run.state === "clarifying" &&
       planVersion === 0 &&
       st.clarifyNudges < CLARIFY_NUDGE_LIMIT &&
-      latestAction === "turn/end" &&
+      turnSettled &&
       kernel &&
       !kernel.isLive(runId)
     ) {
@@ -441,6 +479,11 @@ export function registerDelegationApi(
         title: ev.source?.title ?? "",
         locator: ev.locator?.section ?? ev.locator?.quote?.slice(0, 80) ?? "",
       })) ?? [];
+      const existingBrief = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null;
+      const hasTranscript =
+        snapClaims.length === 0 && !existingBrief && item.runId
+          ? Boolean(await latestSwarmTranscript(account, item.runId))
+          : false;
       items.push({
         ...item,
         swarmState: snap?.run.state ?? null,
@@ -463,7 +506,8 @@ export function registerDelegationApi(
           (item.result as { evidence: unknown[] }).evidence.length > 0
           ? (item.result as { evidence: { id: string; title: string; locator: string }[] }).evidence
           : snapEvidence,
-        brief: (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null,
+        brief: existingBrief,
+        hasTranscript,
       });
     }
     return c.json({ items });
