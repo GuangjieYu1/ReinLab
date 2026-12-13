@@ -14,26 +14,44 @@ import {
 import { createDossier, noteToDossier } from "../dossier/service";
 import { MIN_MINUTES, MIN_ROUNDS, type SwarmService } from "../swarm/service";
 import type { KernelService } from "../kernel/service";
+import type { ModelService } from "../curriculum/models";
+import type { ExploreStorage } from "../explore/refs";
+import { readPlan, type OpsOutcome } from "../explore/service";
+import {
+  applyBriefToExplorePlan,
+  normalizeExploreSwarmBrief,
+  type ExploreSwarmBrief,
+} from "../explore/swarm-brief";
 
 const EXPLORE_NUDGE_PROMPT =
   "需求已在探索台全部确认完毕，请不要再追问，现在立刻调用计划工具提交结构化研究计划，我们马上确认放行开始多路检索。";
 const EXPLORE_WAKE_TEXT =
-  "@lead 计划已确认放行，请立刻派出研究员队员开始第 1 轮并行检索并收集具体拍摄机位与真实来源。";
+  "@lead 计划已确认放行，请立刻派出最多 3 路研究员并行检索（官方规则与国内气象 / 实拍机位与可抓取实景图 / 坐标与光影几何），目标 6–10 分钟收尾。";
 const EXPLORE_FINISH_TEXT =
-  "已收集足够的拍摄机位与核实信息，请立刻收尾并产出最终报告。";
+  "已收集足够的拍摄机位、国内气象核验与来源链接，请立刻收尾并产出最终报告，未查到的项目直接写入未查到清单。";
 const CLARIFY_NUDGE_LIMIT = 2;
 const CLARIFY_NUDGE_AFTER_MS = 25_000;
 const CLARIFY_NUDGE_GAP_MS = 50_000;
+const EXPLORE_AUTO_FINISH_FAST_MS = 6 * 60_000;
+const EXPLORE_AUTO_FINISH_FALLBACK_MS = 10 * 60_000;
 const POLLER_INTERVAL_MS = 8_000;
 const POLLER_MAX_MS = 20 * 60_000;
 const SWARM_TERMINAL_STATES = new Set(["done", "partial", "unresolved", "failed", "cancelled", "paused"]);
 
-/** 参照课程台 curriculum/swarm.ts：探索台委托的自动放行 / 有限补催 / 唤醒状态（按 runId 进程内追踪）。 */
+/** 参照课程台 curriculum/swarm.ts：探索台委托的自动放行 / 有限补催 / 唤醒 / 自动收尾 / 导演简报状态（按 runId 进程内追踪）。 */
 type AutoDriveState = {
   confirmedPlanVersion: number;
   clarifyNudges: number;
   lastNudgeAtMs: number;
   wakeCount: number;
+  finishRequested: boolean;
+  briefRequested: boolean;
+};
+
+export type DelegationApiExtras = {
+  models?: ModelService;
+  exploreStorage?: ExploreStorage;
+  publishExplore?: (account: string, outcome: OpsOutcome) => void;
 };
 
 /** 跨台委托（契约 §6）。首个源台：探索台（exploration）。 */
@@ -42,17 +60,125 @@ export function registerDelegationApi(
   db: Database,
   swarm: SwarmService,
   kernel?: KernelService,
+  extras?: DelegationApiExtras,
 ) {
   const driveState = new Map<string, AutoDriveState>();
   const confirming = new Set<string>();
+  const briefLocks = new Map<string, Promise<ExploreSwarmBrief>>();
   const pollers = new Map<string, { timer: NodeJS.Timeout; startedAt: number; busy: boolean }>();
   const getDrive = (runId: string): AutoDriveState => {
     let st = driveState.get(runId);
     if (!st) {
-      st = { confirmedPlanVersion: 0, clarifyNudges: 0, lastNudgeAtMs: 0, wakeCount: 0 };
+      st = {
+        confirmedPlanVersion: 0,
+        clarifyNudges: 0,
+        lastNudgeAtMs: 0,
+        wakeCount: 0,
+        finishRequested: false,
+        briefRequested: false,
+      };
       driveState.set(runId, st);
     }
     return st;
+  };
+  const buildPlanSummary = async (account: string, dossierId: string): Promise<string> => {
+    try {
+      const bundle = await db.withAccountSnapshot(account, (client) => readPlan(client, account, dossierId));
+      const p = bundle.plan;
+      const lines: string[] = [];
+      if (p.destination?.name) lines.push(`目的地：${p.destination.name}`);
+      if (p.days?.length) lines.push(`拍摄日期：${p.days.join("、")}`);
+      const subject = p.subjects?.[0];
+      if (subject) {
+        const meta = [subject.name, subject.heightCm ? `${subject.heightCm}cm` : "", subject.styleNotes ?? ""]
+          .filter(Boolean)
+          .join(" / ");
+        if (meta) lines.push(`模特：${meta}`);
+      }
+      const gear = p.gear;
+      if (gear) {
+        const bodies = (gear.bodies ?? []).map((b) => b.name).join("、");
+        const lenses = (gear.lenses ?? []).map((l) => l.name).join("、");
+        if (bodies || lenses) lines.push(`器材：${[bodies, lenses].filter(Boolean).join(" + ")}`);
+      }
+      if (p.stops.length) {
+        lines.push(`当前已有停留点（避免重复）：${p.stops.map((s) => s.name).join("、")}`);
+      }
+      return lines.join("\n");
+    } catch {
+      return "";
+    }
+  };
+  const ensureExploreBrief = async (
+    account: string,
+    delegationId: string,
+    force = false,
+  ): Promise<ExploreSwarmBrief> => {
+    const lockKey = `${account}:${delegationId}`;
+    const inFlight = briefLocks.get(lockKey);
+    if (inFlight && !force) return inFlight;
+
+    const job = (async () => {
+      const item = await getDelegation(db, account, delegationId);
+      if (!item.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
+      const snap = await swarm.snapshot(account, item.runId);
+      const cached = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief;
+      if (
+        !force &&
+        cached &&
+        Array.isArray(cached.spots) &&
+        cached.spots.length > 0 &&
+        (SWARM_TERMINAL_STATES.has(snap.run.state) ||
+          (cached.claimsTotal === snap.claims.length && cached.evidenceTotal === snap.evidence.length))
+      ) {
+        return cached;
+      }
+      if (snap.claims.length === 0 && !snap.report?.body) {
+        throw new ApiFailure("BRIEF_NOT_READY", 409, "群研还在收集首轮结论，稍等出现核实条目后再生成导演简报。");
+      }
+      const planSummary = await buildPlanSummary(account, item.fromDossierId);
+      const question = String((item.request as { question?: unknown })?.question ?? "");
+      const brief = await normalizeExploreSwarmBrief({
+        models: extras?.models,
+        accountId: account,
+        snapshot: snap,
+        question,
+        planSummary,
+      });
+      await db.withAccount(account, async (client) => {
+        const row = (
+          await client.query("select result_ref from delegation where account_id=$1 and id=$2 for update", [
+            account,
+            delegationId,
+          ])
+        ).rows[0];
+        let existing: Record<string, unknown> = {};
+        if (row?.result_ref) {
+          if (typeof row.result_ref === "object") existing = row.result_ref as Record<string, unknown>;
+          else {
+            try {
+              existing = JSON.parse(String(row.result_ref)) as Record<string, unknown>;
+            } catch {
+              existing = {};
+            }
+          }
+        }
+        const merged = { ...existing, brief };
+        await client.query("update delegation set result_ref=$3 where account_id=$1 and id=$2", [
+          account,
+          delegationId,
+          JSON.stringify(merged),
+        ]);
+      });
+      return brief;
+    })();
+
+    briefLocks.set(lockKey, job);
+    try {
+      return await job;
+    } finally {
+      if (briefLocks.get(lockKey) === job) briefLocks.delete(lockKey);
+    }
   };
   const latestKernelAction = async (account: string, runId: string): Promise<string> => {
     return db.withAccountSnapshot(account, async (client) => {
@@ -160,6 +286,28 @@ export function registerDelegationApi(
         }
       }
     }
+
+    // 轻量探索群研自动收尾：跑满 6 分钟且已有 ≥10 结论+≥10 证据，或跑满 10 分钟且已有 ≥5 结论，或临近上限时自动触发 finish。
+    if (
+      (snapshot.run.state === "running" || snapshot.run.state === "near_limit") &&
+      !st.finishRequested
+    ) {
+      const elapsedMs = Number.isFinite(startedMs) ? Date.now() - startedMs : 0;
+      const shouldAutoFinish =
+        snapshot.run.state === "near_limit" ||
+        (elapsedMs >= EXPLORE_AUTO_FINISH_FAST_MS &&
+          snapshot.claims.length >= 10 &&
+          snapshot.evidence.length >= 10) ||
+        (elapsedMs >= EXPLORE_AUTO_FINISH_FALLBACK_MS && snapshot.claims.length >= 5);
+      if (shouldAutoFinish) {
+        try {
+          await swarm.createIntervention(account, runId, { kind: "finish", text: EXPLORE_FINISH_TEXT });
+          st.finishRequested = true;
+        } catch {
+          // 收尾干预失败时下一拍再试
+        }
+      }
+    }
   };
 
   /** 参照课程台 ensurePoller：探索台委托启动后在后台持续推进自动放行与结果卡刷新，不依赖页面常驻。 */
@@ -194,7 +342,14 @@ export function registerDelegationApi(
           await driveExploreRun(account, item.runId, snap, item.createdAt);
           await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
           const after = await swarm.snapshot(account, item.runId).catch(() => snap);
-          if (SWARM_TERMINAL_STATES.has(after.run.state)) clearPoller(key);
+          if (SWARM_TERMINAL_STATES.has(after.run.state)) {
+            const st = getDrive(item.runId);
+            if (!st.briefRequested && (after.claims.length > 0 || after.report?.body)) {
+              st.briefRequested = true;
+              await ensureExploreBrief(account, item.id, false).catch(() => undefined);
+            }
+            clearPoller(key);
+          }
         } finally {
           entry.busy = false;
         }
@@ -308,9 +463,65 @@ export function registerDelegationApi(
           (item.result as { evidence: unknown[] }).evidence.length > 0
           ? (item.result as { evidence: { id: string; title: string; locator: string }[] }).evidence
           : snapEvidence,
+        brief: (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null,
       });
     }
     return c.json({ items });
+  });
+
+  /** 综合全部群研结论 + 证据为探索台导演简报（参照课程台 normalizeScout）。 */
+  app.post("/v1/delegations/:id/brief", async (c) => {
+    const account = c.get("accountId");
+    const id = z.string().uuid().safeParse(c.req.param("id"));
+    if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
+    const body = (await c.req.json().catch(() => ({}))) as { force?: unknown };
+    const brief = await ensureExploreBrief(account, id.data, Boolean(body?.force));
+    return c.json({ brief });
+  });
+
+  /** 一键把群研导演简报落图（支持替换现有停留点或追加），并自动抓实拍图挂到每个机位。 */
+  app.post("/v1/delegations/:id/apply-to-plan", async (c) => {
+    const account = c.get("accountId");
+    const id = z.string().uuid().safeParse(c.req.param("id"));
+    if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
+    const body = (await c.req.json().catch(() => ({}))) as {
+      replaceExisting?: unknown;
+      forceBrief?: unknown;
+    };
+    const item = await getDelegation(db, account, id.data);
+    if (item.fromBench !== "exploration") {
+      throw new ApiFailure("DELEGATION_BENCH_MISMATCH", 400, "只有探索台委托支持一键落图。");
+    }
+    const brief = await ensureExploreBrief(account, id.data, Boolean(body?.forceBrief));
+    if (!brief.spots.length) {
+      throw new ApiFailure("BRIEF_EMPTY", 409, "导演简报里还没有可落图的机位。");
+    }
+    await decideDelegation(
+      db,
+      account,
+      id.data,
+      { decision: "adopt" },
+      async (client, acct, dossier, text) => {
+        await noteToDossier(client, acct, dossier, text);
+      },
+    ).catch(() => undefined);
+
+    const applied = await applyBriefToExplorePlan({
+      db,
+      storage: extras?.exploreStorage,
+      account,
+      dossierId: item.fromDossierId,
+      brief,
+      replaceExisting: Boolean(body?.replaceExisting),
+    });
+    extras?.publishExplore?.(account, applied.outcome);
+    return c.json({
+      brief,
+      addedSpots: applied.addedSpots,
+      photosSaved: applied.photosSaved,
+      sourceOnlyRefs: applied.sourceOnlyRefs,
+      revision: applied.outcome.revision,
+    });
   });
 
   /** 提前收尾群研（参照课程台 finishScout）。 */
@@ -405,15 +616,32 @@ export async function refreshResultCard(
       limits: snapshot.report.limits,
       gaps: snapshot.report.gaps,
     });
-    // 结果没变就不出新版本：查看只读，不能因为被点开一次就升版（B17①）。
-    const fingerprint = JSON.stringify({ ...(result as Record<string, unknown>), version: 0 });
-    const previous = row.result_ref
-      ? JSON.stringify({ ...(JSON.parse(String(row.result_ref)) as Record<string, unknown>), version: 0 })
-      : "";
-    if (!options.force && previous && previous === fingerprint)
-      return JSON.parse(String(row.result_ref));
+    // 结果没变就不出新版本：查看只读，不能因为被点开一次就升版（B17①）；同时保留已生成的导演简报 brief。
+    const prevParsed = row.result_ref
+      ? (typeof row.result_ref === "object"
+          ? (row.result_ref as Record<string, unknown>)
+          : (() => {
+              try {
+                return JSON.parse(String(row.result_ref)) as Record<string, unknown>;
+              } catch {
+                return null;
+              }
+            })())
+      : null;
+    const preservedBrief = prevParsed?.brief;
+    const stripMeta = (obj: Record<string, unknown>) => {
+      const { version: _v, brief: _b, ...rest } = obj;
+      return JSON.stringify(rest);
+    };
+    const fingerprint = stripMeta(result as Record<string, unknown>);
+    const previous = prevParsed ? stripMeta(prevParsed) : "";
+    if (!options.force && previous && previous === fingerprint) return prevParsed;
     const nextVersion = previous === fingerprint ? Number(row.result_version ?? 0) : Number(row.result_version ?? 0) + 1;
-    const card = { ...(result as Record<string, unknown>), version: nextVersion };
+    const card = {
+      ...(result as Record<string, unknown>),
+      version: nextVersion,
+      ...(preservedBrief ? { brief: preservedBrief } : {}),
+    };
     await client.query(
       "update delegation set result_version=$3, result_ref=$4 where account_id=$1 and id=$2",
       [account, delegationId, nextVersion, JSON.stringify(card)],

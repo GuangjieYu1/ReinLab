@@ -40,9 +40,13 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
   plan: ExplorePlan; stop: Stop; day: string; tz: string; minutes: number; weather: WeatherView | null; refs: RefImage[];
   onKeep: () => void; onDrop: () => void; onOpen: () => void;
 }) {
+  const [zoom, setZoom] = useState<RefImage | null>(null);
   const l = lightAt(stop, day, tz, minutes), label = stopLabels(plan)[stop.id];
   const w = weather?.byStop.find(g => g.stopId === stop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, day, tz) - minutes) < 31);
-  const ref = refs.find(r => stop.refs.includes(r.id) && r.image);
+  const spotRefs = refs
+    .filter(r => stop.refs.includes(r.id) && r.image)
+    .sort((a, b) => (a.kind === 'same-spot' ? -1 : 1) - (b.kind === 'same-spot' ? -1 : 1))
+    .slice(0, 3);
   return <aside className="ex-card exl-aside">
     <header><b>{label}</b><div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div></header>
     <dl className="ex-kv">
@@ -54,11 +58,35 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
       {w && <div><dt>天气</dt><dd data-warn={(w.precipProb ?? 0) >= 40 || undefined}>云 {w.cloud ?? '—'}% · 降水 {w.precipProb ?? '—'}% · 风 {w.wind ?? '—'} m/s</dd></div>}
     </dl>
     {stop.reason && <p className="ex-comp">{stop.reason}</p>}
-    {ref?.image && <figure className="exl-aside-ref"><img src={ref.image.src} alt="" /><figcaption>{ref.kind === 'same-spot' ? '该机位实拍' : '风格参考'} · {ref.author ?? ref.platform ?? '来源见详情'}</figcaption></figure>}
+    {spotRefs.length > 0 && <div className="exl-aside-gallery" data-count={spotRefs.length}>
+      {spotRefs.map((ref, idx) => (
+        <figure key={ref.id} className={idx === 0 ? 'exl-aside-ref is-main' : 'exl-aside-ref is-thumb'}>
+          <button type="button" className="exl-aside-imgbtn" onClick={() => setZoom(ref)} title="点击查看大图">
+            <img src={ref.image!.src} alt={ref.page?.title ?? stop.name} loading="lazy" />
+          </button>
+          {idx === 0 && <figcaption>
+            {ref.kind === 'same-spot' ? '该机位实拍' : '风格参考'} · {ref.platform ?? ref.author ?? '来源见详情'}
+            {spotRefs.length > 1 ? `（共 ${spotRefs.length} 张）` : ''}
+          </figcaption>}
+        </figure>
+      ))}
+    </div>}
     <div className="exl-stop-act">
       {stop.state === 'candidate' ? <><button className="rh-btn is-solid" onClick={onKeep}>留下</button><button className="rh-btn" onClick={onDrop}>不要</button></> : <button className="rh-btn" onClick={onDrop}>删除</button>}
       <button className="ex-open" onClick={onOpen}>打开 →</button>
     </div>
+    {zoom?.image && <div className="exl-lightbox" role="dialog" aria-label="实拍参考大图" onClick={() => setZoom(null)}>
+      <div className="exl-lightbox-body" onClick={e => e.stopPropagation()}>
+        <img src={zoom.image.src} alt={zoom.page?.title ?? stop.name} />
+        <footer>
+          <span><b>{zoom.kind === 'same-spot' ? '该机位实拍' : '风格参考'}</b> · {[zoom.page?.title, zoom.author, zoom.platform].filter(Boolean).join(' · ')}</span>
+          <div>
+            {zoom.page?.url && <a className="dm-link" href={zoom.page.url} target="_blank" rel="noreferrer">看原网页 ↗</a>}
+            <button type="button" className="rh-btn" onClick={() => setZoom(null)}>关闭</button>
+          </div>
+        </footer>
+      </div>
+    </div>}
   </aside>;
 }
 

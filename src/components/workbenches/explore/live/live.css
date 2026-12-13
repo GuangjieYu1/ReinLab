@@ -297,3 +297,44 @@ html[data-ad-wide] .exl-usage-btn { margin:0 6px; padding:0 8px; }
 .exl-swarm-presets { display:flex; flex-wrap:wrap; gap:6px; }
 .exl-swarm-presets .rh-btn { height:26px; padding:0 9px; font-size:11px; }
 .exl-modal > div { width: min(520px, 94%); }
+
+/* ── 地图浮卡多张实拍参考图 & 大图灯箱 ────────────────────────────────── */
+.exl-aside-gallery { display:grid; gap:4px; grid-template-columns:1fr 1fr; }
+.exl-aside-gallery[data-count='1'] { grid-template-columns:1fr; }
+.exl-aside-gallery .exl-aside-ref { margin:0; }
+.exl-aside-gallery .exl-aside-ref.is-main { grid-column:1 / -1; }
+.exl-aside-imgbtn { display:block; width:100%; padding:0; border:0; background:none; cursor:zoom-in; }
+.exl-aside-gallery .is-main img { width:100%; height:118px; object-fit:cover; display:block; border:1px solid #14121322; }
+.exl-aside-gallery .is-thumb img { width:100%; height:64px; object-fit:cover; display:block; border:1px solid #14121322; }
+.exl-lightbox { position:fixed; inset:0; z-index:60; background:#141213cc; display:grid; place-items:center; padding:20px; }
+.exl-lightbox-body { max-width:min(920px, 92vw); max-height:90vh; display:grid; gap:8px; padding:12px; background:#fbfbf9; border:1.5px solid #141213; }
+.exl-lightbox-body img { max-width:100%; max-height:74vh; object-fit:contain; display:block; margin:0 auto; background:#141213; }
+.exl-lightbox-body footer { display:flex; align-items:center; justify-content:space-between; gap:12px; font:500 11.5px/1.4 var(--rh-f-ui); color:#4f4c49; }
+.exl-lightbox-body footer > div { display:flex; align-items:center; gap:8px; flex:none; }
+
+/* ── 探索台群研导演简报弹窗 ──────────────────────────────────────────── */
+.exl-brief-modal > div { width:min(780px, 94vw); max-height:88vh; display:grid; grid-template-rows:auto minmax(0, 1fr) auto; gap:0; padding:0; }
+.exl-brief-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:14px 18px 12px; border-bottom:1.5px solid #141213; background:#f0eeea; }
+.exl-brief-head b { display:block; font:800 16px/1.2 var(--rh-f-display); letter-spacing:.03em; }
+.exl-brief-head small { display:block; margin-top:4px; font:500 11px/1.4 var(--rh-f-mono); color:#6b6865; }
+.exl-brief-body { overflow:auto; padding:14px 18px; display:grid; gap:14px; align-content:start; }
+.exl-brief-loading { margin:12px 0; font:500 13px/1.6 var(--rh-f-ui); color:#4f4c49; }
+.exl-brief-sec { display:grid; gap:6px; }
+.exl-brief-sec h4 { margin:0; font:700 12px/1.2 var(--rh-f-mono); letter-spacing:.08em; color:#141213; border-left:3px solid #141213; padding-left:8px; }
+.exl-brief-sec.is-hot h4 { border-left-color:#ff7a1a; }
+.exl-brief-sec.is-hot ol { margin:0; padding:10px 14px 10px 28px; background:#fff6ee; border:1px solid #ff7a1a66; display:grid; gap:6px; font:500 12.5px/1.55 var(--rh-f-ui); }
+.exl-brief-sec p { margin:0; font:400 12.5px/1.6 var(--rh-f-ui); color:#2a2827; white-space:pre-wrap; }
+.exl-brief-sec ul { margin:0; padding-left:18px; display:grid; gap:4px; font:400 12px/1.55 var(--rh-f-ui); color:#2a2827; }
+.exl-brief-sec.is-unk ul { color:#6b6865; }
+.exl-brief-spots { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px; }
+.exl-brief-spot { display:grid; gap:6px; padding:10px 12px; border:1px solid #1412132e; background:#fbfbf9; align-content:start; }
+.exl-brief-spot header { display:grid; grid-template-columns:26px minmax(0,1fr); gap:8px; align-items:start; }
+.exl-brief-spot header em { display:grid; place-items:center; width:24px; height:24px; background:#141213; color:#fbfbf9; font:700 10.5px/1 var(--rh-f-mono); font-style:normal; }
+.exl-brief-spot header strong { display:block; font:700 13px/1.3 var(--rh-f-ui); }
+.exl-brief-spot header small { display:block; margin-top:2px; font:500 10.5px/1.35 var(--rh-f-mono); color:#6b6865; }
+.exl-brief-spot p { font-size:12px; line-height:1.5; }
+.exl-brief-sub { color:#4f4c49; }
+.exl-brief-rules { padding-left:16px; font-size:11.5px; color:#4f4c49; }
+.exl-brief-fb { font:500 11px/1.4 var(--rh-f-mono); color:#6b6865; border-top:1px dashed #14121322; padding-top:5px; }
+.exl-brief-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; border-top:1.5px solid #141213; background:#f0eeea; }
+.exl-brief-foot > div { display:flex; gap:8px; flex-wrap:wrap; }

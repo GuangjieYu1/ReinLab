@@ -7,7 +7,16 @@ import { liveBackend } from "./research-live";
 import { createLiveExploreAdapter } from "./explore-live";
 import FieldPage from "../components/workbenches/explore/live/field/FieldPage";
 import { currentAccountId } from "./research-live";
-import { decideDelegation, delegateToSwarm, finishDelegation, listDelegations, researchHref, resumeDelegation } from "./delegation-live";
+import {
+  applyDelegationToPlan,
+  decideDelegation,
+  delegateToSwarm,
+  finishDelegation,
+  generateDelegationBrief,
+  listDelegations,
+  researchHref,
+  resumeDelegation,
+} from "./delegation-live";
 
 /**
  * 探索台：真实模式接控制面（每份档案一个适配器）；演示模式仍是京都示例。
@@ -41,6 +50,9 @@ export default function ExploreStudioData(props: BenchProps) {
             adopt: (id: string, resultVersion?: number) => decideDelegation(id, "adopt", resultVersion),
             finish: (id: string) => finishDelegation(id),
             resume: (id: string) => resumeDelegation(id),
+            brief: (id: string, force?: boolean) => generateDelegationBrief(id, force),
+            applyToPlan: (id: string, opts?: { replaceExisting?: boolean; forceBrief?: boolean }) =>
+              applyDelegationToPlan(id, opts),
             href: researchHref,
           }
         : undefined,

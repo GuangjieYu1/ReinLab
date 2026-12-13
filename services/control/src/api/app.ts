@@ -117,6 +117,8 @@ export async function createApp(options: {
   realModelsEnabled?: boolean;
   /** 课程台（CURR）服务；没注入就不挂载 /v1/curriculum/*。 */
   curriculum?: import("./curriculum-api").CurriculumApiOptions;
+  /** 探索台群研导演简报综合模型（复用课程台 ModelService）。 */
+  delegationModels?: import("../curriculum/models").ModelService;
   testOnlyRuntimeModelTransport?: (body: Buffer) => Promise<Response>;
   testOnlyClarifyModelTransport?: (body: Buffer) => Promise<Response>;
 }) {
@@ -357,8 +359,12 @@ export async function createApp(options: {
       ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
       ...(options.settings ? { settings: options.settings } : {}),
     });
-    // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催，需传 kernel。
-    registerDelegationApi(app, database, options.swarm, options.kernel);
+    // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催 / 导演简报综合 / 一键落图。
+    registerDelegationApi(app, database, options.swarm, options.kernel, {
+      ...(options.delegationModels ? { models: options.delegationModels } : {}),
+      ...(options.exploreStorage ? { exploreStorage: options.exploreStorage } : {}),
+      publishExplore: (account, outcome) => publishOps(account, outcome),
+    });
   }
   if (options.kernelTools)
     registerKernelTools(app, {

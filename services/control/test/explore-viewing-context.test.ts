@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { registerKernelRuns, viewingLine, composeExplorePrompt, summarizeUserOps, explorationCommands, EXPLORE_QUERY_MARKER } from "../src/api/kernel-runs";
 import { composeDelegationPrompt } from "../src/swarm/delegation";
+import { extractHtmlImageCandidates } from "../src/explore/refs";
 import type { ApiEnv } from "../src/api/context";
 
 const ACCOUNT = "00000000-0000-4000-8000-000000000001";
@@ -99,6 +100,25 @@ describe("探索台命令与正在看上下文", () => {
     expect(text).toContain("【来源背景】\n目的地：大连");
     expect(text).toContain("【期望产出】\n输出 5 个具体地点");
     expect(text).toContain("【约束】\n避开闭馆景区");
-    expect(text).toContain("请不要再向用户追问澄清，直接提交结构化研究计划供放行");
+    expect(text).toContain("轻量 3 路群研");
+    expect(text).toContain("中央气象台");
+    expect(text).toContain("Wikimedia Commons");
+  });
+
+  it("extractHtmlImageCandidates 支持属性顺序反转的 og:image 与正文 img 兜底并跳过小图标", () => {
+    const html = `
+      <html><head>
+        <meta content="/hero/donggang.jpg" property="og:image" />
+        <meta name="twitter:image" content="https://cdn.example.com/spot2.webp" />
+      </head><body>
+        <img src="/assets/logo.svg" width="40" />
+        <img data-src="https://img.example.com/bangchuidao.jpg" width="1200" />
+      </body></html>`;
+    const urls = extractHtmlImageCandidates(html, "https://travel.example.com/dalian/1");
+    expect(urls).toEqual([
+      "https://travel.example.com/hero/donggang.jpg",
+      "https://cdn.example.com/spot2.webp",
+      "https://img.example.com/bangchuidao.jpg",
+    ]);
   });
 });

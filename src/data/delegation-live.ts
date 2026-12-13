@@ -14,6 +14,55 @@ export type DelegationSwarmStats = {
   reportState?: string;
 };
 
+export type BriefPhotoCandidate = {
+  url: string;
+  title?: string;
+  platform?: string;
+};
+
+export type BriefSpot = {
+  name: string;
+  area?: string;
+  searchQuery?: string;
+  coordinates: [number, number] | null;
+  window: { startHHMM: string; endHHMM: string } | null;
+  facing: number | null;
+  focal: number[];
+  settings: {
+    focalMm: number | null;
+    aperture: number | null;
+    shutterS: number | null;
+    iso: number | null;
+  } | null;
+  reason: string;
+  composition?: string;
+  guidance: string[];
+  outfitNotes?: string;
+  rules: { text: string; sourceName?: string; sourceUrl?: string }[];
+  fallback?: string;
+  photoUrls: BriefPhotoCandidate[];
+};
+
+export type ExploreSwarmBrief = {
+  generatedAt: string;
+  runId: string;
+  claimsTotal: number;
+  evidenceTotal: number;
+  takeaways: string[];
+  weatherAndRoute: string;
+  shootingTips: string[];
+  spots: BriefSpot[];
+  unknowns: string[];
+};
+
+export type ApplyDelegationResult = {
+  brief: ExploreSwarmBrief;
+  addedSpots: number;
+  photosSaved: number;
+  sourceOnlyRefs: number;
+  revision: number;
+};
+
 export type DelegationItem = {
   id: string;
   state: 'awaiting_confirm' | 'running' | 'done';
@@ -26,6 +75,7 @@ export type DelegationItem = {
   request: { question?: string; background?: string | null; expected?: string | null; constraints?: string | null };
   claims?: { id: string; text: string; status: string }[];
   evidence?: { id: string; title: string; locator: string }[];
+  brief?: ExploreSwarmBrief | null;
   createdAt: string;
 };
 
@@ -65,6 +115,20 @@ export async function finishDelegation(id: string): Promise<{ ok: boolean }> {
 
 export async function resumeDelegation(id: string): Promise<{ ok: boolean }> {
   return request('POST', `/v1/delegations/${encodeURIComponent(id)}/resume`, {}) as Promise<{ ok: boolean }>;
+}
+
+export async function generateDelegationBrief(id: string, force = false): Promise<{ brief: ExploreSwarmBrief }> {
+  return request('POST', `/v1/delegations/${encodeURIComponent(id)}/brief`, force ? { force: true } : {}) as Promise<{ brief: ExploreSwarmBrief }>;
+}
+
+export async function applyDelegationToPlan(
+  id: string,
+  opts?: { replaceExisting?: boolean; forceBrief?: boolean },
+): Promise<ApplyDelegationResult> {
+  return request('POST', `/v1/delegations/${encodeURIComponent(id)}/apply-to-plan`, {
+    ...(opts?.replaceExisting ? { replaceExisting: true } : {}),
+    ...(opts?.forceBrief ? { forceBrief: true } : {}),
+  }) as Promise<ApplyDelegationResult>;
 }
 
 export const researchHref = (dossierId: string) => `/?preview=workbench&studio=research&file=1&dossier=${encodeURIComponent(dossierId)}`;

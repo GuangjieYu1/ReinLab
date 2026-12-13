@@ -11,6 +11,7 @@ import type { Basemap, LngLat, PendingChange, PlanUsage, Profile, Stop, Viewport
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreViewing, type MapConfig, type Place } from './adapter';
 import { api, currentAccountId } from '../../../../data/research-live';
+import type { ApplyDelegationResult, ExploreSwarmBrief } from '../../../../data/delegation-live';
 import { planHasLocation, useExplore } from './state';
 import { buildViewing, viewingKind, viewingLabel } from './viewing';
 import LiveMap from './LiveMap';
@@ -61,6 +62,7 @@ export type DelegationSummary = {
   request: { question?: string; background?: string | null; expected?: string | null; constraints?: string | null };
   claims?: { id: string; text: string; status: string }[];
   evidence?: { id: string; title: string; locator: string }[];
+  brief?: ExploreSwarmBrief | null;
   createdAt: string;
 };
 export type DelegationApi = {
@@ -68,6 +70,8 @@ export type DelegationApi = {
   adopt: (id: string, resultVersion?: number) => Promise<{ state: string; adopted: boolean }>;
   finish?: (id: string) => Promise<{ ok: boolean }>;
   resume?: (id: string) => Promise<{ ok: boolean }>;
+  brief?: (id: string, force?: boolean) => Promise<{ brief: ExploreSwarmBrief }>;
+  applyToPlan?: (id: string, opts?: { replaceExisting?: boolean; forceBrief?: boolean }) => Promise<ApplyDelegationResult>;
   href: (researchDossierId: string) => string;
 };
 
@@ -79,10 +83,17 @@ const isDelegationActive = (item: DelegationSummary) => {
   return item.state === 'running';
 };
 
-const SWARM_SPOT_EXPECTED = '输出 4–6 个具体可落图的拍摄地点，每个包含：准确地名与所属区域、最佳光线与拍摄时段、适合焦段与构图特点、门票/预约/拍摄限制，并附来源出处。';
+const SWARM_SPOT_EXPECTED = '输出 4–5 个互补高出片机位：含精确地名与坐标（标明 WGS84/GCJ-02）、国内官方气象台（中央气象台/中国天气网）交叉核验、最佳光线与避风时段、适配手头焦段的参数与构图防穿帮要点、开放门票/三脚架/商拍限制（区分官方与经验，未查到直说），以及公开可抓取的实景参考图链接。';
 
 export default function LiveExplore({ file, reduced, chrome, dossier, adapter, onDelegate, delegationApi }: BenchProps & { adapter: ExploreAdapter; onDelegate?: DelegateFn; delegationApi?: DelegationApi }) {
   const [deleg, setDeleg] = useState<{ q: string; bg: string; expected: string; busy?: boolean; done?: string; err?: string } | null>(null);
+  const [briefModal, setBriefModal] = useState<{
+    item: DelegationSummary;
+    brief: ExploreSwarmBrief | null;
+    loading?: boolean;
+    applying?: 'replace' | 'append' | null;
+    err?: string;
+  } | null>(null);
   const [delegations, setDelegations] = useState<DelegationSummary[]>([]);
   const [delegLoading, setDelegLoading] = useState(false);
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
@@ -479,11 +490,39 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     setDeleg({ q: defaultQ, bg: buildSwarmContext(), expected: SWARM_SPOT_EXPECTED });
   };
 
-  const applyDelegationToMap = async (item: DelegationSummary) => {
+  const openBriefModal = async (item: DelegationSummary, force = false) => {
+    if (!delegationApi?.brief) return;
+    if (item.brief && !force) {
+      setBriefModal({ item, brief: item.brief, loading: false });
+      return;
+    }
+    setBriefModal({ item, brief: item.brief ?? null, loading: true });
+    try {
+      const res = await delegationApi.brief(item.id, force);
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, brief: res.brief, loading: false, err: undefined } : cur));
+      void refreshDelegations(true);
+    } catch (e) {
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, loading: false, err: e instanceof Error ? e.message : '导演简报生成失败' } : cur));
+    }
+  };
+
+  const applyDelegationToMap = async (item: DelegationSummary, replaceExisting = false) => {
     if (!delegationApi) return;
     setAdoptingId(item.id);
+    setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, applying: replaceExisting ? 'replace' : 'append', err: undefined } : cur));
     setErr(null);
     try {
+      if (delegationApi.applyToPlan) {
+        const res = await delegationApi.applyToPlan(item.id, { replaceExisting });
+        await x.reload();
+        setBriefModal(null);
+        x.setNotice(
+          `已${replaceExisting ? '替换并落图' : '追加落图'} ${res.addedSpots} 个机位 · 自动带回 ${res.photosSaved} 张实拍参考图` +
+          (res.sourceOnlyRefs > 0 ? `（另有 ${res.sourceOnlyRefs} 条仅来源链接）` : ''),
+        );
+        void refreshDelegations(true);
+        return;
+      }
       if (!item.adopted && item.resultVersion > 0) await delegationApi.adopt(item.id, item.resultVersion).catch(() => {});
       const claims = (item.claims ?? []).slice(0, 6).map((c, i) => `${i + 1}. ${c.text}`).join('\n');
       const sources = (item.evidence ?? []).slice(0, 4).map(e => `- ${e.title}${e.locator ? `（${e.locator}）` : ''}`).join('\n');
@@ -493,7 +532,9 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       );
       refreshDelegations();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '没能把群研结果带回地图');
+      const msg = e instanceof Error ? e.message : '没能把群研结果带回地图';
+      setErr(msg);
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, applying: null, err: msg } : cur));
     } finally {
       setAdoptingId(null);
     }
@@ -568,8 +609,11 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
                 setFinishingId(item.id); setErr(null);
                 void delegationApi.resume!(item.id).then(() => { x.setNotice('已继续群研'); refreshDelegations(true); }, e => setErr(e instanceof Error ? e.message : '没能继续群研')).finally(() => setFinishingId(null));
               }}>继续群研</button>}
-              {hasClaims && <button type="button" className="rh-btn is-solid" disabled={busy || adoptingId === item.id} onClick={() => void applyDelegationToMap(item)}>
-                {adoptingId === item.id ? '正在带回…' : item.adopted ? '再让搭档落图' : '采纳并落图'}
+              {hasClaims && delegationApi.brief && <button type="button" className="rh-btn" disabled={adoptingId === item.id} onClick={() => void openBriefModal(item)}>
+                {item.brief ? '看导演简报' : '生成简报'}
+              </button>}
+              {(hasClaims || item.brief) && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, plan.stops.length > 0)}>
+                {adoptingId === item.id ? '落图抓图中…' : plan.stops.length > 0 ? '替换并落图' : '采纳并落图'}
               </button>}
             </div>
           </li>;
@@ -747,6 +791,91 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
             onDelegate!(d.q.trim(), d.bg.trim(), { expected: d.expected.trim() || undefined }).then(r => { setDeleg({ ...d, busy: false, done: r.href }); refreshDelegations(); }, e => setDeleg({ ...d, busy: false, err: e instanceof Error ? e.message : '没交过去，请重试' })); }}>{deleg.busy ? '正在交给群研……' : '交给群研'}</button>
             <button className="rh-btn" onClick={() => setDeleg(null)}>取消</button></div></>}
       </div></div>}
+      {briefModal && <div className="exl-modal exl-brief-modal" role="dialog" aria-label="群研导演简报" onClick={() => setBriefModal(null)}>
+        <div onClick={e => e.stopPropagation()}>
+          <header className="exl-brief-head">
+            <div>
+              <b>群研导演简报</b>
+              <small>
+                {briefModal.brief
+                  ? `已综合全量 ${briefModal.brief.claimsTotal} 条结论 · ${briefModal.brief.evidenceTotal} 条证据 · ${briefModal.brief.spots.length} 个推荐机位`
+                  : (briefModal.item.request?.question ?? '正在综合全量群研结论…')}
+              </small>
+            </div>
+            <button type="button" className="rh-btn" onClick={() => setBriefModal(null)}>关闭</button>
+          </header>
+          <div className="exl-brief-body">
+            {briefModal.loading && <p className="exl-brief-loading">正在综合群研全量结论、国内官方气象与来源链接，生成导演级实拍简报…</p>}
+            {briefModal.err && <p className="dm-msg exl-err" role="alert">{briefModal.err}</p>}
+            {briefModal.brief && <>
+              {briefModal.brief.takeaways.length > 0 && <section className="exl-brief-sec is-hot">
+                <h4>先看这几条决定成败的结论</h4>
+                <ol>{briefModal.brief.takeaways.map((t, i) => <li key={i}>{t}</li>)}</ol>
+              </section>}
+              {briefModal.brief.weatherAndRoute && <section className="exl-brief-sec">
+                <h4>国内气象核验与一日顺光避风动线</h4>
+                <p>{briefModal.brief.weatherAndRoute}</p>
+              </section>}
+              {briefModal.brief.shootingTips.length > 0 && <section className="exl-brief-sec">
+                <h4>器材 · 穿搭 · 防穿帮实拍要点</h4>
+                <ul>{briefModal.brief.shootingTips.map((t, i) => <li key={i}>{t}</li>)}</ul>
+              </section>}
+              <section className="exl-brief-sec">
+                <h4>可一键落图的机位（{briefModal.brief.spots.length}）</h4>
+                <div className="exl-brief-spots">
+                  {briefModal.brief.spots.map((s, idx) => (
+                    <article key={idx} className="exl-brief-spot">
+                      <header>
+                        <em>0{idx + 1}</em>
+                        <div>
+                          <strong>{s.name}</strong>
+                          <small>
+                            {[
+                              s.area,
+                              s.window ? `${s.window.startHHMM}–${s.window.endHHMM}` : '时段待定',
+                              s.focal.length ? s.focal.map(f => `${f}mm`).join('/') : '',
+                              s.facing !== null ? `朝向 ${Math.round(s.facing)}°` : '',
+                            ].filter(Boolean).join(' · ')}
+                          </small>
+                        </div>
+                      </header>
+                      <p>{s.reason}</p>
+                      {s.composition && <p className="exl-brief-sub"><b>构图：</b>{s.composition}</p>}
+                      {s.outfitNotes && <p className="exl-brief-sub"><b>穿搭：</b>{s.outfitNotes}</p>}
+                      {s.rules.length > 0 && <ul className="exl-brief-rules">
+                        {s.rules.slice(0, 3).map((r, ri) => (
+                          <li key={ri}>
+                            {r.text}
+                            {r.sourceName && (r.sourceUrl
+                              ? <> · <a href={r.sourceUrl} target="_blank" rel="noreferrer">{r.sourceName} ↗</a></>
+                              : <> · {r.sourceName}</>)}
+                          </li>
+                        ))}
+                      </ul>}
+                      {s.fallback && <small className="exl-brief-fb">备选：{s.fallback}</small>}
+                    </article>
+                  ))}
+                </div>
+              </section>
+              {briefModal.brief.unknowns.length > 0 && <section className="exl-brief-sec is-unk">
+                <h4>明说「未查到官方明文」的项目</h4>
+                <ul>{briefModal.brief.unknowns.map((u, i) => <li key={i}>{u}</li>)}</ul>
+              </section>}
+            </>}
+          </div>
+          <footer className="exl-brief-foot">
+            <button type="button" className="dm-link" disabled={briefModal.loading || !!briefModal.applying} onClick={() => void openBriefModal(briefModal.item, true)}>重新综合简报</button>
+            <div>
+              <button type="button" className="rh-btn" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, false)}>
+                {briefModal.applying === 'append' ? '正在追加并抓图…' : '追加到地图'}
+              </button>
+              <button type="button" className="rh-btn is-solid" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, true)}>
+                {briefModal.applying === 'replace' ? '正在替换并抓实拍图…' : '替换现有停留点并落图'}
+              </button>
+            </div>
+          </footer>
+        </div>
+      </div>}
       {tzAsk !== null && <div className="exl-modal" role="dialog" aria-label="确认整份计划"><div>
         <b>确认整份计划</b>
         <p>确认后所有候选都变成已确认，计划进入待执行，后台每天按你所在时区的 08:00 / 16:00 / 23:00 检查天气。</p>

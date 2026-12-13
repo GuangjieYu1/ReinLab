@@ -607,6 +607,7 @@ const app = await createApp({
   mapConfig: () => mapConfigFrom(config),
   kernel,
   swarm: swarmService,
+  delegationModels: curriculumModels,
   curriculum: {
     store: curriculumStore,
     models: curriculumModels,
