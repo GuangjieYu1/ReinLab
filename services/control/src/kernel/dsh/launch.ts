@@ -104,6 +104,7 @@ export type LaunchPlan = {
     provider: string;
     model: string;
     maxTokens: number;
+    initializeTimeoutMs?: number;
     env: Record<string, string>;
   };
   release: () => Promise<void>;
@@ -178,6 +179,8 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
     provider: protocol === "anthropic-messages" ? "deepseek-official" : "reinlab",
     model,
     maxTokens: input.maxTokens,
+    // 容器模式下 Colima/Docker 高负载时 docker exec + dsh 初始化可能超过默认 10s，放宽到 45s。
+    ...(inContainer ? { initializeTimeoutMs: 45_000 } : {}),
     env: {
       PATH: "/usr/local/bin:/usr/bin:/bin",
       HOME: `${home}/accounts/${account}`,
