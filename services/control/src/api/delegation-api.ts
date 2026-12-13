@@ -24,6 +24,9 @@ const EXPLORE_FINISH_TEXT =
 const CLARIFY_NUDGE_LIMIT = 2;
 const CLARIFY_NUDGE_AFTER_MS = 25_000;
 const CLARIFY_NUDGE_GAP_MS = 50_000;
+const POLLER_INTERVAL_MS = 5_000;
+const POLLER_MAX_MS = 20 * 60_000;
+const SWARM_TERMINAL_STATES = new Set(["done", "partial", "unresolved", "failed", "cancelled"]);
 
 /** 参照课程台 curriculum/swarm.ts：探索台委托的自动放行 / 有限补催 / 唤醒状态（按 runId 进程内追踪）。 */
 type AutoDriveState = {
@@ -42,6 +45,7 @@ export function registerDelegationApi(
 ) {
   const driveState = new Map<string, AutoDriveState>();
   const confirming = new Set<string>();
+  const pollers = new Map<string, { timer: NodeJS.Timeout; startedAt: number }>();
   const getDrive = (runId: string): AutoDriveState => {
     let st = driveState.get(runId);
     if (!st) {
@@ -66,10 +70,13 @@ export function registerDelegationApi(
     account: string,
     runId: string,
     snapshot: Awaited<ReturnType<SwarmService["snapshot"]>>,
+    createdAt: string,
   ) => {
     const st = getDrive(runId);
     const planVersion = snapshot.plan?.version ?? snapshot.run.planVersion;
     const latestAction = await latestKernelAction(account, runId).catch(() => "");
+    // clarifying 阶段 swarm_run.started_at 为空，必须回退到委托创建时间（与课程台一致）。
+    const startedMs = Date.parse(snapshot.run.startedAt ?? createdAt);
 
     if (
       snapshot.run.state === "awaiting_confirm" &&
@@ -105,7 +112,6 @@ export function registerDelegationApi(
       kernel &&
       !kernel.isLive(runId)
     ) {
-      const startedMs = Date.parse(snapshot.run.startedAt ?? "");
       const now = Date.now();
       const sinceNudge = st.lastNudgeAtMs ? now - st.lastNudgeAtMs : Number.POSITIVE_INFINITY;
       if (
@@ -114,6 +120,18 @@ export function registerDelegationApi(
         sinceNudge > CLARIFY_NUDGE_GAP_MS
       ) {
         try {
+          // 若旧澄清会话久等被标成 interrupted，先恢复为 waiting 再补催提交计划，并关闭冗余提问卡。
+          await db.withAccount(account, async (client) => {
+            await client.query(
+              `update run set state='waiting' where account_id=$1 and id=$2 and state='interrupted'`,
+              [account, runId],
+            );
+            await client.query(
+              `update approval set state='approved', decided_at=coalesce(decided_at, now()), decided_scope='once'
+                where account_id=$1 and run_id=$2 and kind='question' and state='pending'`,
+              [account, runId],
+            );
+          });
           await kernel.submit(account, runId, { mode: "swarm", prompt: EXPLORE_NUDGE_PROMPT });
           st.clarifyNudges += 1;
           st.lastNudgeAtMs = now;
@@ -131,7 +149,6 @@ export function registerDelegationApi(
       snapshot.tasks.length === 0 &&
       latestAction === "turn/end"
     ) {
-      const startedMs = Date.parse(snapshot.run.startedAt ?? "");
       if (Number.isFinite(startedMs) && Date.now() - startedMs > 30_000) {
         try {
           await swarm.createPost(account, runId, { col: "question", text: EXPLORE_WAKE_TEXT });
@@ -141,6 +158,41 @@ export function registerDelegationApi(
         }
       }
     }
+  };
+
+  /** 参照课程台 ensurePoller：探索台委托启动后在后台持续推进自动放行与结果卡刷新，不依赖页面常驻。 */
+  const clearPoller = (key: string) => {
+    const cur = pollers.get(key);
+    if (cur) {
+      clearInterval(cur.timer);
+      pollers.delete(key);
+    }
+  };
+  const ensurePoller = (account: string, delegationId: string) => {
+    const key = `${account}:${delegationId}`;
+    if (pollers.has(key)) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      void (async () => {
+        if (Date.now() - startedAt > POLLER_MAX_MS) {
+          clearPoller(key);
+          return;
+        }
+        const item = await getDelegation(db, account, delegationId).catch(() => null);
+        if (!item?.runId || item.fromBench !== "exploration") {
+          clearPoller(key);
+          return;
+        }
+        const snap = await swarm.snapshot(account, item.runId).catch(() => null);
+        if (!snap) return;
+        await driveExploreRun(account, item.runId, snap, item.createdAt);
+        await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
+        const after = await swarm.snapshot(account, item.runId).catch(() => snap);
+        if (SWARM_TERMINAL_STATES.has(after.run.state)) clearPoller(key);
+      })();
+    }, POLLER_INTERVAL_MS);
+    timer.unref?.();
+    pollers.set(key, { timer, startedAt });
   };
   const Create = z
     .object({
@@ -198,6 +250,8 @@ export function registerDelegationApi(
         return { id: String(dossier.id) };
       },
     );
+    const view = await getDelegation(db, account, id.data).catch(() => null);
+    if (view?.fromBench === "exploration") ensurePoller(account, id.data);
     return c.json(outcome);
   });
 
@@ -211,7 +265,8 @@ export function registerDelegationApi(
         if (!item.runId) return item;
         let snap = await swarm.snapshot(account, item.runId).catch(() => null);
         if (snap && item.fromBench === "exploration") {
-          await driveExploreRun(account, item.runId, snap);
+          await driveExploreRun(account, item.runId, snap, item.createdAt);
+          if (!SWARM_TERMINAL_STATES.has(snap.run.state)) ensurePoller(account, item.id);
           snap = await swarm.snapshot(account, item.runId).catch(() => snap);
         }
         await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
