@@ -4,13 +4,63 @@ import { request } from './research-live';
 
 export type DelegationStart = { delegationId: string; researchDossierId: string; runId: string };
 
-export async function delegateToSwarm(input: { fromBench: string; fromDossierId: string; question: string; background?: string }): Promise<DelegationStart> {
+export type DelegationSwarmStats = {
+  state: string;
+  phase?: string;
+  round: number;
+  membersCount: number;
+  claimsCount: number;
+  evidenceCount: number;
+  reportState?: string;
+};
+
+export type DelegationItem = {
+  id: string;
+  state: 'awaiting_confirm' | 'running' | 'done';
+  swarmState?: string | null;
+  swarm?: DelegationSwarmStats | null;
+  researchDossierId: string | null;
+  runId: string | null;
+  resultVersion: number;
+  adopted: boolean;
+  request: { question?: string; background?: string | null; expected?: string | null; constraints?: string | null };
+  claims?: { id: string; text: string; status: string }[];
+  evidence?: { id: string; title: string; locator: string }[];
+  createdAt: string;
+};
+
+export async function delegateToSwarm(input: {
+  fromBench: string;
+  fromDossierId: string;
+  question: string;
+  background?: string;
+  expected?: string;
+  constraints?: string;
+}): Promise<DelegationStart> {
   const made = await request('POST', '/v1/delegations', {
     fromBench: input.fromBench, fromDossierId: input.fromDossierId, question: input.question,
     ...(input.background ? { background: input.background } : {}),
+    ...(input.expected ? { expected: input.expected } : {}),
+    ...(input.constraints ? { constraints: input.constraints } : {}),
   }) as { id: string };
   const started = await request('POST', `/v1/delegations/${made.id}/confirm`, {}) as { researchDossierId: string; runId: string };
   return { delegationId: made.id, ...started };
+}
+
+export async function listDelegations(fromDossierId: string): Promise<DelegationItem[]> {
+  const data = await request('GET', `/v1/delegations?fromDossierId=${encodeURIComponent(fromDossierId)}`) as { items?: DelegationItem[] };
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+export async function decideDelegation(id: string, decision: 'adopt' | 'dismiss', resultVersion?: number): Promise<{ state: string; adopted: boolean }> {
+  return request('POST', `/v1/delegations/${encodeURIComponent(id)}/decide`, {
+    decision,
+    ...(resultVersion ? { resultVersion } : {}),
+  }) as Promise<{ state: string; adopted: boolean }>;
+}
+
+export async function finishDelegation(id: string): Promise<{ ok: boolean }> {
+  return request('POST', `/v1/delegations/${encodeURIComponent(id)}/finish`, {}) as Promise<{ ok: boolean }>;
 }
 
 export const researchHref = (dossierId: string) => `/?preview=workbench&studio=research&file=1&dossier=${encodeURIComponent(dossierId)}`;

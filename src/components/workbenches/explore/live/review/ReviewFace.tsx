@@ -14,8 +14,10 @@ import './review.css';
 
 export type ReviewFocus = { part: 'comparison' | 'travelogue' | 'photos'; photoIds?: string[]; n: number } | null;
 
-export default function ReviewFace({ adapter, plan, day, tz, dossierId, focus }: {
+export default function ReviewFace({ adapter, plan, day, tz, dossierId, focus, onAsk, busy }: {
   adapter: ExploreAdapter; plan: ExplorePlan; day: string; tz: string; dossierId: string; focus: ReviewFocus;
+  /** 区块头一键发起：让助手挑片 / 对照 / 写游记 / 总结经验。 */
+  onAsk: (text: string) => void; busy: boolean;
 }) {
   const api = adapter.review;
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -79,19 +81,20 @@ export default function ReviewFace({ adapter, plan, day, tz, dossierId, focus }:
       <span>{photos.length} 张照片{pending ? ` · ${pending} 张处理中` : ''}</span>
       {needClock > 0 && <span className="exr-chip" data-status="needs_anchor">{needClock} 台相机还没对上时间</span>}
       {storage && <span>占用 {(storage.dossierBytes / 1e9).toFixed(2)} GB · 剩 {(storage.freeBytes / 1e9).toFixed(1)} GB</span>}
+      <button className="rh-btn exr-ask" disabled={busy} onClick={() => onAsk('请从这次照片和现场记录里总结可复用的地点经验或模特配合经验，整理好供我确认存进资料。')}>总结拍摄经验</button>
       <span className="exr-hint">挑片、对照、写游记、记经验：在右边对话里说</span>
     </header>
     {err && <p className="exr-warn">{err}</p>}
     <div className="exr-body" ref={body}>
       <section><h3>上传原图</h3><Upload api={api} dossierId={dossierId} onUploaded={() => { void loadPhotos().catch(() => {}); void loadClock(); void loadActual(); api.storage().then(setStorage, () => {}); }} /></section>
       <section><h3>对时</h3><Clock api={api} groups={groups} photos={photos} events={events} tz={tz} onChanged={changed} /></section>
-      <section ref={refs.photos} className="is-wide"><h3>照片{photoFocus && <button className="dm-link" onClick={() => setPhotoFocus(null)}>看全部</button>}</h3>
+      <section ref={refs.photos} className="is-wide"><h3>照片<span className="exr-h3-act"><button className="rh-btn" disabled={busy || photos.length === 0} onClick={() => onAsk('请帮我挑一下这次上传的照片，按机位推荐几张并说明理由。')}>让助手挑片</button>{photoFocus && <button className="dm-link" onClick={() => setPhotoFocus(null)}>看全部</button>}</span></h3>
         <Photos api={api} plan={plan} photos={photos} focus={photoFocus} onChanged={changed} /></section>
       <section className="is-wide"><h3>实际时间线</h3><ActualTrack plan={plan} items={actual} day={day} tz={tz} /></section>
-      <section ref={refs.comparison} className="is-wide"><h3>计划 vs 实际</h3>
+      <section ref={refs.comparison} className="is-wide"><h3>计划 vs 实际<span className="exr-h3-act"><button className="rh-btn" disabled={busy} onClick={() => onAsk('请生成本次拍摄的「计划 vs 实际」对照，看哪些点拍了、时间与光线和原计划有什么偏差。')}>生成计划对照</button></span></h3>
         {review.comparison ? <ComparisonView c={review.comparison} plan={plan} day={day} tz={tz} onPhotos={ids => { setPhotoFocus(ids); goTo(refs.photos.current); }} />
           : <p className="exr-hint">还没有对照。在对话里说"对照一下计划和实际"。</p>}</section>
-      <section ref={refs.travelogue} className="is-wide"><h3>游记</h3>
+      <section ref={refs.travelogue} className="is-wide"><h3>游记<span className="exr-h3-act"><button className="rh-btn" disabled={busy} onClick={() => onAsk('请根据现场记录和照片帮我写一篇这次旅拍的游记。')}>写一篇游记</button></span></h3>
         {review.travelogue ? <TravelogueEditor t={review.travelogue} adapter={adapter} photos={photos} onSaved={t => setReview(r => ({ ...r, travelogue: t }))} onReload={loadReview} />
           : <p className="exr-hint">还没有游记。在对话里说"帮我写游记"，写好会出现在这里，可以改、可以导出。</p>}</section>
     </div>

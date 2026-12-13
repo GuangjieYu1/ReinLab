@@ -94,7 +94,7 @@
 .mb-node[aria-pressed="true"] i { background:var(--gold); border-color:var(--gold); }
 .mb-node[aria-pressed="true"] :is(b,span) { visibility:hidden; }
 .mb-node:not([aria-pressed="true"]):hover b { background:var(--gold); }
-.mb-card { position:absolute; left:1190px; top:330px; width:270px; height:330px; }
+.mb-card { position:absolute; left:1470px; top:310px; width:270px; height:330px; }
 .mb-card-in { position:absolute; inset:0; overflow:hidden; background:linear-gradient(160deg,#fbf9f3,#ece7db); box-shadow:0 30px 70px #1d211a2e, inset 0 0 0 1px #fffdf6; animation:mb-card-in .7s cubic-bezier(.2,.9,.25,1) both; transition:transform 1.1s cubic-bezier(.6,0,.3,1); }
 @keyframes mb-card-in { 0% { opacity:0; transform:translateX(40px) skewX(-6deg); filter:blur(8px); } }
 .mb-card-head { position:absolute; left:0; right:0; top:0; height:46px; display:flex; align-items:center; gap:10px; padding:0 14px; background:#1d211a; color:#f4f1e8; }
@@ -439,3 +439,9 @@
 /* The ribbon opening runs longer, so the reading layer waits for it. */
 .ceremony.ceremony-editorial.ceremony-mobius[data-phase="intro"] :is(.ed-caption,.ed-index,.ed-readout,.ed-line,.ed-ghost) { animation-delay:3s; }
 @media(max-width:700px) { .mb-card { left:825px; top:150px; } }
+
+/* 7 个节点（含 CURR 01/07）始终压在预览浮卡之上：投影会随镜头移动，不能保证节点不落到
+   卡片位置；被浮卡盖住就既看不见也点不到。 */
+.mb-stage .mb-card { z-index: 1; }
+.mb-stage .mb-node { z-index: 2; }
+.mb-stage .mb-links { z-index: 0; }

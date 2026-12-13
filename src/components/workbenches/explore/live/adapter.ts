@@ -6,6 +6,15 @@ import type {
   AppliedOp, Basemap, CanvasObject, ExplorePlan, LngLat, Op, PendingChange, PlanUsage, Profile,
   RefImage, Source, Viewport, WeatherSuggestion, WeatherView,
 } from '../../../../../packages/contracts/src/explore';
+import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
+
+/** 探索台的“我正在看什么”（随消息发给内核，注入到这一轮上下文）。 */
+export type ExploreViewing = {
+  face: 'plan' | 'spot' | 'field' | 'review';
+  ref?: { kind: 'stop' | 'day' | 'book'; id: string; label: string; version?: number };
+  mapView?: [number, number, number, number];
+  timeLabel?: string;
+};
 
 export type ExploreSnapshot = {
   plan: ExplorePlan; canvas: CanvasObject[]; refs: RefImage[];
@@ -57,7 +66,8 @@ export type ChatItem =
 
 export type ChatSession = {
   load(): Promise<void>;
-  send(text: string, refIds?: string[]): Promise<void>;
+  /** viewing：这一句随带的“正在看”；用户可在输入框上方关掉。 */
+  send(text: string, refIds?: string[], viewing?: ExploreViewing): Promise<void>;
   stop(): void;
 };
 
@@ -102,6 +112,8 @@ export interface ExploreAdapter {
   /** ReinLab 服务可不可达（离线判断用，和互联网分开）。 */
   ping(): Promise<boolean>;
   chat(on: (items: ChatItem[], busy: boolean) => void): ChatSession;
+  /** / 命令清单（探索台）；没有这个能力的适配器（内存预览）不提供。 */
+  commands?(): Promise<KernelCommand[]>;
 }
 
 // ── 第二版回顾 ──

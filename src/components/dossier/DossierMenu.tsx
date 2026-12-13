@@ -52,10 +52,10 @@ export default function DossierMenu({ bench, noun, current, onSwitch, onConfirm,
       <span className="rh-micro">当前档案 · {LIFE[current.lifecycle]}{WORK[current.work.state] && ` · ${WORK[current.work.state]}`}</span>
       {editing === 'title'
         ? <form onSubmit={e => { e.preventDefault(); void save(); }}><input ref={input} value={draft} onChange={e => setDraft(e.target.value)} aria-label="档案标题" /><button className="rh-btn is-solid">保存</button><button type="button" className="rh-btn" onClick={() => setEditing(null)}>取消</button></form>
-        : <h3>{current.title}<button className="dm-link" onClick={() => { setDraft(current.title); setEditing('title'); }}>改名</button></h3>}
+        : <h3>{current.title}<button className="rh-btn dm-edit" onClick={() => { setDraft(current.title); setEditing('title'); }}>改名</button></h3>}
       {editing === 'intent'
         ? <form onSubmit={e => { e.preventDefault(); void save(); }}><input ref={input} value={draft} onChange={e => setDraft(e.target.value)} aria-label="目标 / 简介" placeholder="这份档案要做什么" /><button className="rh-btn is-solid">保存</button><button type="button" className="rh-btn" onClick={() => setEditing(null)}>取消</button></form>
-        : <p className="dm-intent">{current.intent ?? <em>还没写目标</em>}<button className="dm-link" onClick={() => { setDraft(current.intent ?? ''); setEditing('intent'); }}>{current.intent ? '修改目标' : '写目标'}</button></p>}
+        : <p className="dm-intent">{current.intent ?? <em>还没写目标</em>}<button className="rh-btn dm-edit" onClick={() => { setDraft(current.intent ?? ''); setEditing('intent'); }}>{current.intent ? '修改目标' : '写目标'}</button></p>}
       {current.progress && <small className="dm-progress">{current.progress}</small>}
       <div className="dm-acts">
         {current.lifecycle !== 'archived' && <button className="rh-btn" onClick={() => void run(() => dossiers().update(current.id, { baseVersion: current.version, lifecycle: current.lifecycle === 'completed' ? 'active' : 'completed' }))}>{current.lifecycle === 'completed' ? '恢复进行中' : '标为完成'}</button>}

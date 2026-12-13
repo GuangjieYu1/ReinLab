@@ -217,12 +217,12 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
       </div>}
     </div>
     <input className="exw-time" type="range" min={300} max={1260} step={5} value={minutes} onChange={e => onMinutes(Number(e.target.value))} aria-label="时间" />
-    <p className="exw-note">
+    <div className="exw-note">
       {hm(minutes)} · {scene.buildings.length} 栋楼（{estimated} 栋按层数估算高度，{unknown} 栋高度未知只画轮廓）· 范围 {scene.radiusM} m · {scene.source}
       {scene.coverage.status === 'empty' && <b> · 这一带没取到建筑数据（不代表没有楼）</b>}
       {scene.coverage.status === 'failed' && <b> · 建筑数据没取到{scene.coverage.note ? `：${scene.coverage.note}` : ''}</b>}
       {scene.coverage.status === 'partial' && <details className="exw-cov"><summary>数据不全，点开看缺什么</summary>{scene.coverage.note}</details>}
       <br />点楼看高度来源。阴影只是示意；见光状态以上面的受光提示为准，橙色的是此刻挡光的楼。
-    </p>
+    </div>
   </div>;
 }

@@ -9,16 +9,139 @@ import {
   createDelegation,
   decideDelegation,
   getDelegation,
+  listDelegations,
 } from "../swarm/delegation";
 import { createDossier, noteToDossier } from "../dossier/service";
-import type { SwarmService } from "../swarm/service";
+import { MIN_MINUTES, MIN_ROUNDS, type SwarmService } from "../swarm/service";
+import type { KernelService } from "../kernel/service";
+
+const EXPLORE_NUDGE_PROMPT =
+  "需求已在探索台全部确认完毕，请不要再追问，现在立刻调用计划工具提交结构化研究计划，我们马上确认放行开始多路检索。";
+const EXPLORE_WAKE_TEXT =
+  "@lead 计划已确认放行，请立刻派出研究员队员开始第 1 轮并行检索并收集具体拍摄机位与真实来源。";
+const EXPLORE_FINISH_TEXT =
+  "已收集足够的拍摄机位与核实信息，请立刻收尾并产出最终报告。";
+const CLARIFY_NUDGE_LIMIT = 2;
+const CLARIFY_NUDGE_AFTER_MS = 25_000;
+const CLARIFY_NUDGE_GAP_MS = 50_000;
+
+/** 参照课程台 curriculum/swarm.ts：探索台委托的自动放行 / 有限补催 / 唤醒状态（按 runId 进程内追踪）。 */
+type AutoDriveState = {
+  confirmedPlanVersion: number;
+  clarifyNudges: number;
+  lastNudgeAtMs: number;
+  wakeCount: number;
+};
 
 /** 跨台委托（契约 §6）。首个源台：探索台（exploration）。 */
 export function registerDelegationApi(
   app: Hono<ApiEnv>,
   db: Database,
   swarm: SwarmService,
+  kernel?: KernelService,
 ) {
+  const driveState = new Map<string, AutoDriveState>();
+  const confirming = new Set<string>();
+  const getDrive = (runId: string): AutoDriveState => {
+    let st = driveState.get(runId);
+    if (!st) {
+      st = { confirmedPlanVersion: 0, clarifyNudges: 0, lastNudgeAtMs: 0, wakeCount: 0 };
+      driveState.set(runId, st);
+    }
+    return st;
+  };
+  const latestKernelAction = async (account: string, runId: string): Promise<string> => {
+    return db.withAccountSnapshot(account, async (client) => {
+      const row = (
+        await client.query(
+          `select action from event where account_id=$1 and run_id=$2 order by seq desc limit 1`,
+          [account, runId],
+        )
+      ).rows[0];
+      return typeof row?.action === "string" ? row.action : "";
+    });
+  };
+  /** 参照课程台 pollScout：探索台委托在轮询快照时自动确认计划、有限补催、唤醒首轮检索。 */
+  const driveExploreRun = async (
+    account: string,
+    runId: string,
+    snapshot: Awaited<ReturnType<SwarmService["snapshot"]>>,
+  ) => {
+    const st = getDrive(runId);
+    const planVersion = snapshot.plan?.version ?? snapshot.run.planVersion;
+    const latestAction = await latestKernelAction(account, runId).catch(() => "");
+
+    if (
+      snapshot.run.state === "awaiting_confirm" &&
+      planVersion > 0 &&
+      planVersion > st.confirmedPlanVersion &&
+      snapshot.plan?.version === planVersion &&
+      latestAction === "turn/end"
+    ) {
+      const lockKey = `${account}:${runId}:${planVersion}`;
+      if (!confirming.has(lockKey)) {
+        confirming.add(lockKey);
+        try {
+          if (st.confirmedPlanVersion < planVersion) {
+            await swarm.confirmPlan(account, runId, {
+              planVersion,
+              limits: { rounds: MIN_ROUNDS, minutes: MIN_MINUTES },
+            });
+            st.confirmedPlanVersion = planVersion;
+          }
+        } catch {
+          // 已被确认或版本更新时不阻断轮询
+        } finally {
+          confirming.delete(lockKey);
+        }
+      }
+    }
+
+    if (
+      snapshot.run.state === "clarifying" &&
+      planVersion === 0 &&
+      st.clarifyNudges < CLARIFY_NUDGE_LIMIT &&
+      latestAction === "turn/end" &&
+      kernel &&
+      !kernel.isLive(runId)
+    ) {
+      const startedMs = Date.parse(snapshot.run.startedAt ?? "");
+      const now = Date.now();
+      const sinceNudge = st.lastNudgeAtMs ? now - st.lastNudgeAtMs : Number.POSITIVE_INFINITY;
+      if (
+        Number.isFinite(startedMs) &&
+        now - startedMs > CLARIFY_NUDGE_AFTER_MS &&
+        sinceNudge > CLARIFY_NUDGE_GAP_MS
+      ) {
+        try {
+          await kernel.submit(account, runId, { mode: "swarm", prompt: EXPLORE_NUDGE_PROMPT });
+          st.clarifyNudges += 1;
+          st.lastNudgeAtMs = now;
+        } catch {
+          // 忽略偶发补催冲突
+        }
+      }
+    }
+
+    if (
+      snapshot.run.state === "running" &&
+      st.confirmedPlanVersion > 0 &&
+      st.wakeCount < 1 &&
+      snapshot.members.length <= 1 &&
+      snapshot.tasks.length === 0 &&
+      latestAction === "turn/end"
+    ) {
+      const startedMs = Date.parse(snapshot.run.startedAt ?? "");
+      if (Number.isFinite(startedMs) && Date.now() - startedMs > 30_000) {
+        try {
+          await swarm.createPost(account, runId, { col: "question", text: EXPLORE_WAKE_TEXT });
+          st.wakeCount += 1;
+        } catch {
+          // 留言失败不影响快照投影
+        }
+      }
+    }
+  };
   const Create = z
     .object({
       fromBench: z.enum(["exploration", "creative", "research"]),
@@ -76,6 +199,66 @@ export function registerDelegationApi(
       },
     );
     return c.json(outcome);
+  });
+
+  app.get("/v1/delegations", async (c) => {
+    const account = c.get("accountId");
+    const from = z.string().uuid().safeParse(c.req.query("fromDossierId"));
+    if (!from.success) throw new ApiFailure("INVALID_INPUT", 400, "缺少有效的 fromDossierId。");
+    const rows = await listDelegations(db, account, from.data);
+    const items = await Promise.all(
+      rows.map(async (item) => {
+        if (!item.runId) return item;
+        let snap = await swarm.snapshot(account, item.runId).catch(() => null);
+        if (snap && item.fromBench === "exploration") {
+          await driveExploreRun(account, item.runId, snap);
+          snap = await swarm.snapshot(account, item.runId).catch(() => snap);
+        }
+        await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
+        const fresh = await getDelegation(db, account, item.id).catch(() => item);
+        const snapClaims = snap?.claims?.slice(0, 10).map((cl) => ({ id: cl.id, text: cl.text.slice(0, 220), status: cl.status })) ?? [];
+        const snapEvidence = snap?.evidence?.slice(0, 10).map((ev) => ({
+          id: ev.id,
+          title: ev.source?.title ?? "",
+          locator: ev.locator?.section ?? ev.locator?.quote?.slice(0, 80) ?? "",
+        })) ?? [];
+        return {
+          ...fresh,
+          swarmState: snap?.run.state ?? null,
+          swarm: snap
+            ? {
+                state: snap.run.state,
+                phase: snap.run.phase,
+                round: snap.run.round,
+                membersCount: snap.members.length,
+                claimsCount: snap.claims.length,
+                evidenceCount: snap.evidence.length,
+                reportState: snap.report?.state ?? "",
+              }
+            : null,
+          claims: Array.isArray((fresh.result as { claims?: unknown } | null)?.claims) &&
+            (fresh.result as { claims: unknown[] }).claims.length > 0
+            ? (fresh.result as { claims: { id: string; text: string; status: string }[] }).claims
+            : snapClaims,
+          evidence: Array.isArray((fresh.result as { evidence?: unknown } | null)?.evidence) &&
+            (fresh.result as { evidence: unknown[] }).evidence.length > 0
+            ? (fresh.result as { evidence: { id: string; title: string; locator: string }[] }).evidence
+            : snapEvidence,
+        };
+      }),
+    );
+    return c.json({ items });
+  });
+
+  /** 提前收尾群研（参照课程台 finishScout）。 */
+  app.post("/v1/delegations/:id/finish", async (c) => {
+    const account = c.get("accountId");
+    const id = z.string().uuid().safeParse(c.req.param("id"));
+    if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
+    const view = await getDelegation(db, account, id.data);
+    if (!view.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
+    await swarm.createIntervention(account, view.runId, { kind: "finish", text: EXPLORE_FINISH_TEXT });
+    return c.json({ ok: true, id: view.id, runId: view.runId });
   });
 
   app.get("/v1/delegations/:id", async (c) => {

@@ -206,7 +206,7 @@ const kernel = new KernelService({
     return { api: resolved.api, modelId: resolved.modelId, vision: resolved.vision };
   },
   ...(config.REINLAB_SWARM_MODEL ? { swarmModel: config.REINLAB_SWARM_MODEL } : {}),
-  controlUrl: config.REINLAB_CONTROL_URL ?? "",
+  controlUrl: process.env.REINLAB_WORKTREE_CONTROL_URL || config.REINLAB_CONTROL_URL || "",
   maxTokens: Number(config.REINLAB_KERNEL_MAX_TOKENS ?? 32768),
   layout: {
     home: kernelHome,
@@ -803,7 +803,7 @@ if (realModels && providerKey) {
 const server = serve(
   {
     fetch: app.fetch,
-    port: Number(config.PORT ?? 3001),
+    port: Number(process.env.REINLAB_WORKTREE_PORT ?? config.PORT ?? 3001),
     hostname: "0.0.0.0",
   },
   (info) => {

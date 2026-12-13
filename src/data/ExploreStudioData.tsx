@@ -7,7 +7,7 @@ import { liveBackend } from "./research-live";
 import { createLiveExploreAdapter } from "./explore-live";
 import FieldPage from "../components/workbenches/explore/live/field/FieldPage";
 import { currentAccountId } from "./research-live";
-import { delegateToSwarm, researchHref } from "./delegation-live";
+import { decideDelegation, delegateToSwarm, finishDelegation, listDelegations, researchHref } from "./delegation-live";
 
 /**
  * 探索台：真实模式接控制面（每份档案一个适配器）；演示模式仍是京都示例。
@@ -25,7 +25,17 @@ export default function ExploreStudioData(props: BenchProps) {
   if (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches && props.dossier)
     return <FieldPage adapter={adapter} title={props.dossier.title} dossierId={props.dossier.id} accountId={currentAccountId() ?? ""} />;
   const onDelegate = liveBackend && dossierId
-    ? (question: string, background: string) => delegateToSwarm({ fromBench: "exploration", fromDossierId: dossierId, question, background }).then(r => ({ researchDossierId: r.researchDossierId, href: researchHref(r.researchDossierId) }))
+    ? (question: string, background: string, opts?: { expected?: string; constraints?: string }) =>
+        delegateToSwarm({ fromBench: "exploration", fromDossierId: dossierId, question, background, ...opts })
+          .then(r => ({ delegationId: r.delegationId, researchDossierId: r.researchDossierId, href: researchHref(r.researchDossierId) }))
     : undefined;
-  return <LiveExplore key={dossierId ?? "memory"} {...props} adapter={adapter} onDelegate={onDelegate} />;
+  const delegationApi = liveBackend && dossierId
+    ? {
+        list: () => listDelegations(dossierId),
+        adopt: (id: string, resultVersion?: number) => decideDelegation(id, "adopt", resultVersion),
+        finish: (id: string) => finishDelegation(id),
+        href: researchHref,
+      }
+    : undefined;
+  return <LiveExplore key={dossierId ?? "memory"} {...props} adapter={adapter} onDelegate={onDelegate} delegationApi={delegationApi} />;
 }

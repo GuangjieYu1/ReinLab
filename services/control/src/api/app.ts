@@ -357,8 +357,8 @@ export async function createApp(options: {
       ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
       ...(options.settings ? { settings: options.settings } : {}),
     });
-    // 跨台委托（契约 §6）：首个源台是精读。
-    registerDelegationApi(app, database, options.swarm);
+    // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催，需传 kernel。
+    registerDelegationApi(app, database, options.swarm, options.kernel);
   }
   if (options.kernelTools)
     registerKernelTools(app, {

@@ -72,9 +72,10 @@ type Props = {
   basemap: Basemap; selected: string | null; onSelect: (id: string) => void;
   day: string; tz: string; minutes: number; horizonAlt: (stopId: string, az: number) => number | null;
   initialView: Viewport | null; camera: { viewport: Viewport; basemap?: Basemap; n: number } | null;
-  focus?: { at: LngLat; n: number } | null;   // 页面要求飞到某处（搜索结果）：飞完在那里弹出操作
+  focus?: { at: LngLat; n: number; place?: { name: string; address?: string; source?: string } } | null;   // 页面要求飞到某处（搜索结果）：飞完在那里弹出操作
   following: boolean; onFollow: (v: boolean) => void; onBasemap: (b: Basemap) => void;
-  onView: (v: Viewport) => void; onMapClick: (at: LngLat, screen: { x: number; y: number }) => void;
+  onView: (v: Viewport) => void;
+  onMapClick: (at: LngLat, screen: { x: number; y: number }, place?: { name: string; address?: string; source?: string }) => void;
   me?: { at: LngLat; accuracyM: number } | null;
 };
 
@@ -171,11 +172,11 @@ export default function LiveMap(p: Props) {
     wasFollowing.current = p.following;
   }, [p.following]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 搜索结果：飞过去，到了在那个位置弹出「问助手 / 加笔记」
+  // 搜索结果：飞过去，到了在那个位置弹出「设为目的地 / 加候选点 / 加笔记」，并带上 POI 名称与地址
   useEffect(() => {
     const map = mapRef.current, f = p.focus; if (!map || !f) return;
     map.flyTo({ center: f.at, zoom: Math.max(map.getZoom(), 15.5), duration: 900 });
-    map.once('moveend', () => { const pt = map.project(f.at); latest.current.onMapClick(f.at, { x: pt.x, y: pt.y }); });
+    map.once('moveend', () => { const pt = map.project(f.at); latest.current.onMapClick(f.at, { x: pt.x, y: pt.y }, f.place); });
   }, [p.focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return <div className="exl-map" ref={box} />;

@@ -34,11 +34,43 @@ export type DelegationView = {
   runId: string | null;
   resultVersion: number;
   adopted: boolean;
+  result?: Record<string, unknown> | null;
   request: Record<string, unknown>;
   createdAt: string;
 };
 
-const view = (row: DelegationRow): DelegationView => ({
+const parseResult = (raw: unknown): Record<string, unknown> | null => {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw as Record<string, unknown>;
+  try { return JSON.parse(String(raw)) as Record<string, unknown>; } catch { return null; }
+};
+
+/** 把委托里的 question / background / expected / constraints 合成发给群研负责人的完整任务。 */
+export function composeDelegationPrompt(
+  request: {
+    question?: unknown;
+    background?: unknown;
+    expected?: unknown;
+    constraints?: unknown;
+  },
+  fromBench?: string,
+): string {
+  const parts = [String(request.question ?? "").trim()];
+  const bg = typeof request.background === "string" ? request.background.trim() : "";
+  const exp = typeof request.expected === "string" ? request.expected.trim() : "";
+  const con = typeof request.constraints === "string" ? request.constraints.trim() : "";
+  if (bg) parts.push(`【来源背景】\n${bg}`);
+  if (exp) parts.push(`【期望产出】\n${exp}`);
+  if (con) parts.push(`【约束】\n${con}`);
+  if (fromBench === "exploration") {
+    parts.push(
+      "重要：拍摄需求与背景已在探索台确认完毕，请不要再向用户追问澄清，直接提交结构化研究计划供放行，并展开多路真实检索；每条推荐机位与拍摄限制都必须附可靠来源，不得编造。",
+    );
+  }
+  return parts.filter(Boolean).join("\n\n");
+}
+
+const view = (row: DelegationRow & { result_ref?: unknown }): DelegationView => ({
   id: String(row.id),
   state:
     row.state === "awaiting_confirm"
@@ -53,6 +85,7 @@ const view = (row: DelegationRow): DelegationView => ({
   runId: row.to_run ? String(row.to_run) : null,
   resultVersion: Number(row.result_version ?? 0),
   adopted: Boolean(row.adopted),
+  result: parseResult((row as { result_ref?: unknown }).result_ref),
   request: (row.request ?? {}) as Record<string, unknown>,
   createdAt: new Date(row.created_at).toISOString(),
 });
@@ -116,6 +149,22 @@ export async function createDelegation(
   });
 }
 
+export async function listDelegations(
+  db: Database,
+  account: string,
+  fromDossierId: string,
+): Promise<DelegationView[]> {
+  return db.withAccount(account, async (client) => {
+    const { rows } = await client.query(
+      `select * from delegation
+        where account_id=$1 and from_dossier=$2
+        order by created_at desc limit 20`,
+      [account, fromDossierId],
+    );
+    return (rows as (DelegationRow & { result_ref?: unknown })[]).map(view);
+  });
+}
+
 export async function getDelegation(
   db: Database,
   account: string,
@@ -152,7 +201,12 @@ export async function confirmDelegation(
     // 已经确认过：返回同一份档案与运行（幂等）。
     if (row.to_dossier && row.to_run)
       return { researchDossierId: String(row.to_dossier), runId: String(row.to_run) };
-    const request = (row.request ?? {}) as { question?: string; background?: string };
+    const request = (row.request ?? {}) as {
+      question?: string;
+      background?: string;
+      expected?: string;
+      constraints?: string;
+    };
     const dossier = await createDossier(client, account, {
       bench: "research",
       title: `委托：${String(request.question ?? "研究问题").slice(0, 40)}`,
@@ -162,10 +216,14 @@ export async function confirmDelegation(
       "update delegation set to_dossier=$3, state='running' where account_id=$1 and id=$2",
       [account, id, dossier.id],
     );
-    return { researchDossierId: dossier.id, runId: "", question: String(request.question ?? "") };
+    return {
+      researchDossierId: dossier.id,
+      runId: "",
+      prompt: composeDelegationPrompt(request, String(row.from_bench)),
+    };
   });
   if (prepared.runId) return prepared;
-  const started = await start(prepared.researchDossierId, prepared.question as string);
+  const started = await start(prepared.researchDossierId, prepared.prompt as string);
   await db.withAccount(account, (client) =>
     client.query(
       "update delegation set to_run=$3, state='running' where account_id=$1 and id=$2",

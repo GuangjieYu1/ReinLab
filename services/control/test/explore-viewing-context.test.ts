@@ -1,0 +1,104 @@
+import { describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { registerKernelRuns, viewingLine, composeExplorePrompt, summarizeUserOps, explorationCommands, EXPLORE_QUERY_MARKER } from "../src/api/kernel-runs";
+import { composeDelegationPrompt } from "../src/swarm/delegation";
+import type { ApiEnv } from "../src/api/context";
+
+const ACCOUNT = "00000000-0000-4000-8000-000000000001";
+const DOSSIER = "00000000-0000-4000-8000-000000000002";
+
+function fakeRuns() {
+  const inserted: Record<string, unknown>[] = [];
+  const client = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql.includes("from dossier")) return { rows: [{ id: DOSSIER, bench: "exploration" }] };
+      if (sql.includes("max(created_at)")) return { rows: [{ at: null }] };
+      if (sql.includes("from explore_op")) return { rows: [{ summary: '加入候选停留点「景山」' }, { summary: '修改停留点「故宫博物院」：时段' }, { summary: '修改停留点「故宫博物院」：时段' }] };
+      if (sql.startsWith("insert into run")) { inserted.push(JSON.parse(String(params[6])) as Record<string, unknown>); return { rows: [] }; }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  return { db: { withAccount: async (_account: string, work: (c: typeof client) => Promise<unknown>) => work(client) }, inserted };
+}
+
+describe("探索台命令与正在看上下文", () => {
+  it("GET /v1/kernel/commands?bench=exploration 返回 10 条探索命令（含群研找机位）", async () => {
+    const app = new Hono<ApiEnv>();
+    app.use("*", async (c, next) => { c.set("accountId", ACCOUNT); await next(); });
+    registerKernelRuns(app, { db: {} as never });
+    const res = await app.request("/v1/kernel/commands?bench=exploration");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { commands: { id: string; label: string; keys: string[] }[] };
+    expect(body.commands).toHaveLength(10);
+    expect(body.commands.map((cmd) => cmd.id)).toContain("explore:weather");
+    expect(body.commands.map((cmd) => cmd.id)).toContain("explore:swarm");
+    expect(body.commands.find((cmd) => cmd.id === "explore:travelogue")?.keys).toContain("游记");
+    // 不带 bench 时仍是创作台清单（原有行为）。
+    const creative = (await (await app.request("/v1/kernel/commands")).json()) as { commands: { id: string }[] };
+    expect(creative.commands.some((cmd) => cmd.id === "tool:generate_map")).toBe(true);
+    expect(explorationCommands().every((cmd) => cmd.costCny === null)).toBe(true);
+  });
+
+  it("viewingLine 支持探索 4 个面、stop/day/book 引用与 timeLabel", () => {
+    expect(viewingLine({ face: "plan", ref: { kind: "stop", id: "s1", label: "故宫博物院" }, timeLabel: "16:30", mapView: [116.397, 39.9181, 15.5, 0] }))
+      .toBe("用户正在看：计划面 · 停留点「故宫博物院」· 时间线 16:30；地图视野 116.3970,39.9181,z15.5");
+    expect(viewingLine({ face: "review", ref: { kind: "book", id: "b1", label: "计划书" } })).toBe("用户正在看：回顾面 · 计划书");
+    expect(viewingLine({ face: "field", ref: { kind: "day", id: "2026-12-15", label: "2026-12-15" } })).toBe("用户正在看：现场面 · 日期「2026-12-15」");
+    // 创作台继续用原来的说法。
+    expect(viewingLine({ face: "novel", ref: { kind: "person", id: "p1", label: "林" } })).toBe("作者正在看：林（人物）");
+  });
+
+  it("页面直操作连续同类合并，最多 10 行；原始消息用标记隔开", () => {
+    expect(summarizeUserOps(["改「A」", "改「A」", "加「B」"])).toBe("你本轮之前在页面上直接做的操作（按时间顺序）：\n- 改「A」 ×2\n- 加「B」");
+    expect(summarizeUserOps([])).toBe("");
+    const prompt = composeExplorePrompt({ recentUserOps: "页面操作", viewing: "用户正在看：计划面", query: "几点拍最好？" });
+    expect(prompt).toBe(`页面操作\n\n用户正在看：计划面${EXPLORE_QUERY_MARKER}几点拍最好？`);
+    expect(composeExplorePrompt({ query: "原句" })).toBe("原句");
+  });
+
+  it("POST /v1/kernel/runs 接受探索 viewing 并拼进 run.input.query（displayQuery 保留原句）", async () => {
+    const f = fakeRuns();
+    const submitted: unknown[] = [];
+    const app = new Hono<ApiEnv>();
+    app.use("*", async (c, next) => { c.set("accountId", ACCOUNT); await next(); });
+    registerKernelRuns(app, {
+      db: f.db as never,
+      kernel: { submit: async (...args: unknown[]) => { submitted.push(args); return { sessionId: "s", resume: null }; } } as never,
+    });
+    const res = await app.request("/v1/kernel/runs", {
+      method: "POST",
+      headers: { "Idempotency-Key": "explore-viewing-1", "content-type": "application/json" },
+      body: JSON.stringify({
+        dossierId: DOSSIER,
+        query: "这里几点拍最好？",
+        mode: "explore",
+        viewing: { face: "spot", ref: { kind: "stop", id: "s1", label: "故宫博物院" }, timeLabel: "16:30" },
+      }),
+    });
+    expect(res.status).toBe(201);
+    expect(submitted).toHaveLength(1);
+    const input = f.inserted.at(-1)!;
+    expect(input.displayQuery).toBe("这里几点拍最好？");
+    expect(String(input.query)).toContain("你本轮之前在页面上直接做的操作");
+    expect(String(input.query)).toContain("修改停留点「故宫博物院」：时段 ×2");
+    expect(String(input.query)).toContain("用户正在看：机位面 · 停留点「故宫博物院」· 时间线 16:30");
+    expect(String(input.query).endsWith(`${EXPLORE_QUERY_MARKER}这里几点拍最好？`)).toBe(true);
+  });
+
+  it("composeDelegationPrompt 把背景、期望产出、约束与探索台直通指令完整带给群研", () => {
+    const text = composeDelegationPrompt(
+      {
+        question: "请调研大连冬季高出片机位",
+        background: "目的地：大连 · 模特：小鹿 · 器材：Sony A7C2 + 85mm",
+        expected: "输出 5 个具体地点与最佳光线",
+        constraints: "避开闭馆景区",
+      },
+      "exploration",
+    );
+    expect(text).toContain("请调研大连冬季高出片机位");
+    expect(text).toContain("【来源背景】\n目的地：大连");
+    expect(text).toContain("【期望产出】\n输出 5 个具体地点");
+    expect(text).toContain("【约束】\n避开闭馆景区");
+    expect(text).toContain("请不要再向用户追问澄清，直接提交结构化研究计划供放行");
+  });
+});

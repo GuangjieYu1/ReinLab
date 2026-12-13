@@ -1,0 +1,47 @@
+import { describe, expect, it } from 'vitest';
+import { buildViewing, viewingKind, viewingLabel } from './components/workbenches/explore/live/viewing';
+import { planHasLocation } from './components/workbenches/explore/live/state';
+import { visibleUserText } from './data/explore-live';
+import type { ExplorePlan, Stop } from '../packages/contracts/src/explore';
+
+const stop = {
+  id: 's1', kind: 'spot', state: 'candidate', name: '故宫博物院',
+  geometry: { type: 'Point', coordinates: [116.397, 39.918] }, day: '2026-12-15', window: null, refs: [],
+} as unknown as Stop;
+
+const plan = { destination: { name: '故宫', center: [116.397, 39.918], timezone: 'Asia/Shanghai' }, stops: [stop] } as unknown as ExplorePlan;
+
+describe('explore viewing', () => {
+  it('选中停留点时带 stop 引用、时间线和地图视野', () => {
+    const viewing = buildViewing({ face: 'plan', view: 'map', stop, day: '2026-12-15', minutes: 16 * 60 + 30, dossierId: 'd1', viewport: { center: [116.397, 39.918], zoom: 15.5, bearing: 0, pitch: 0 } });
+    expect(viewing).toEqual({
+      face: 'plan',
+      ref: { kind: 'stop', id: 's1', label: '故宫博物院' },
+      timeLabel: '16:30',
+      mapView: [116.397, 39.918, 15.5, 0],
+    });
+    expect(viewingLabel(viewing)).toBe('停留点「故宫博物院」· 16:30');
+    expect(viewingKind(viewing)).toBe('计划');
+  });
+
+  it('计划书面用 book 引用；回顾面不塞时间线', () => {
+    expect(buildViewing({ face: 'plan', view: 'doc', day: '2026-12-15', minutes: 720, dossierId: 'd1' })).toMatchObject({ ref: { kind: 'book', id: 'd1:book' }, timeLabel: '12:00' });
+    const review = buildViewing({ face: 'review', view: 'doc', day: '2026-12-15', minutes: 720 });
+    expect(review.ref).toEqual({ kind: 'day', id: '2026-12-15', label: '2026-12-15' });
+    expect(review.timeLabel).toBeUndefined();
+    expect(viewingKind(review)).toBe('回顾');
+  });
+
+  it('空计划不请求天气：没目的地也没停留点', () => {
+    expect(planHasLocation(null)).toBe(false);
+    expect(planHasLocation({ destination: null, stops: [] })).toBe(false);
+    expect(planHasLocation({ destination: plan.destination, stops: [] })).toBe(true);
+    expect(planHasLocation({ destination: null, stops: [stop] })).toBe(true);
+  });
+
+  it('用户气泡只显示标记后的原文，不把注入的页面操作刷成用户消息', () => {
+    const injected = '你本轮之前在页面上直接做的操作：\n- 改「A」\n\n用户正在看：计划面\n\n[[ReinLab:用户消息]]\n这里几点拍最好？';
+    expect(visibleUserText(injected)).toBe('这里几点拍最好？');
+    expect(visibleUserText('原句')).toBe('原句');
+  });
+});
