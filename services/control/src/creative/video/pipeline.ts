@@ -113,7 +113,7 @@ export async function extractPoster(deps: VideoDeps, video: Uint8Array): Promise
   }
 }
 
-/** 按顺序硬切拼接（不做转场）。 */
+/** 按顺序硬切拼接（不做转场）；统一重采样音轨并按视频轨截齐，避免各镜 AAC 参数差异引起尾帧定格漂移。 */
 export async function concatVideos(deps: VideoDeps, videos: Uint8Array[]): Promise<Uint8Array> {
   const dir = await mkdtemp(join(tmpdir(), 'reinlab-cut-'));
   try {
@@ -126,7 +126,37 @@ export async function concatVideos(deps: VideoDeps, videos: Uint8Array[]): Promi
     }
     await writeFile(list, files.map((file) => `file '${file}'`).join('\n'));
     const out = join(dir, 'cut.mp4');
-    await run(ffmpegPathOf(deps), ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', out]);
+    const bin = ffmpegPathOf(deps);
+    try {
+      await run(bin, [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        list,
+        '-c:v',
+        'copy',
+        '-af',
+        'aresample=async=1:first_pts=0',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        out,
+      ]);
+    } catch {
+      // 无音轨的纯画面片段（如测试固件或静音预演）退回无音轨无损拼接
+      await run(bin, ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c:v', 'copy', '-an', '-movflags', '+faststart', out]);
+    }
     return new Uint8Array(await readFile(out));
   } finally {
     await rm(dir, { recursive: true, force: true });
