@@ -108,13 +108,48 @@ def build_mannequin(scene, name, height_m, rgb, pose="stand"):
     return root, limbs
 
 
-def build_kimodo_rig(scene, name, glb_path, height_m, rgb):
+def rescale_new_actions(before_actions, total_frames):
+    """将新导入的 30fps Kimodo/GLB 动画关键帧按比例映射到镜头 1..total_frames（24fps），避免速度错位或截断。"""
+    new_actions = [a for a in bpy.data.actions if a not in before_actions]
+    if not new_actions or total_frames <= 1:
+        return
+    min_x, max_x = float("inf"), float("-inf")
+    fcurves_all = []
+    for act in new_actions:
+        fcs = getattr(act, "fcurves", None)
+        if fcs is None and hasattr(act, "layers"):
+            # Blender 5.x slotted Action API 兼容
+            fcs = []
+            for layer in act.layers:
+                for strip in getattr(layer, "strips", []):
+                    for bag in getattr(strip, "channelbags", []):
+                        fcs.extend(getattr(bag, "fcurves", []))
+        for fc in fcs or []:
+            fcurves_all.append(fc)
+            for kp in fc.keyframe_points:
+                if kp.co.x < min_x: min_x = kp.co.x
+                if kp.co.x > max_x: max_x = kp.co.x
+    span = max_x - min_x
+    if not math.isfinite(span) or span <= 1e-4:
+        return
+    scale = float(total_frames - 1) / span
+    for fc in fcurves_all:
+        for kp in fc.keyframe_points:
+            kp.co.x = 1.0 + (kp.co.x - min_x) * scale
+            kp.handle_left.x = 1.0 + (kp.handle_left.x - min_x) * scale
+            kp.handle_right.x = 1.0 + (kp.handle_right.x - min_x) * scale
+        fc.update()
+
+
+def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     """
     PRD 51 §3：导入 Kimodo SOMA/G1 GLB（节点父子树动画，无 mesh/skin），
-    自动校正高度、扣首帧水平根位移并落地 Z=0，给所有关节与骨段生成可见躯干/肢体网格。
+    自动校正高度、扣首帧水平根位移并落地 Z=0，按镜头时长重映射关键帧，给所有关节与骨段生成可见躯干/肢体网格。
     """
     before = set(scene.objects)
+    before_actions = set(bpy.data.actions)
     bpy.ops.import_scene.gltf(filepath=glb_path)
+    rescale_new_actions(before_actions, total_frames)
     imported = [o for o in scene.objects if o not in before]
     if not imported:
         return None
@@ -308,7 +343,7 @@ def main():
         limbs = None
         if motion.get("kind") == "kimodo" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):
             try:
-                root = build_kimodo_rig(scene, name, motion["glbPath"], height_m, rgb)
+                root = build_kimodo_rig(scene, name, motion["glbPath"], height_m, rgb, total_frames)
             except Exception:
                 root = None
         elif motion.get("kind") == "glb" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):

@@ -1146,6 +1146,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       {
         db: database,
         ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(options.vault?.mesh2motion ? { mesh2motion: options.vault.mesh2motion } : {}),
         ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
       },
       {
@@ -1177,6 +1178,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       {
         db: database,
         ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(options.vault?.mesh2motion ? { mesh2motion: options.vault.mesh2motion } : {}),
         ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
       },
       {

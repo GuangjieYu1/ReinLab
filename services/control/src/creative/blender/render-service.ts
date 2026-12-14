@@ -19,6 +19,7 @@ import { readImage, saveImage } from '../image/store';
 import { loadWorld } from '../service';
 import { getVaultAsset } from '../vault/assets';
 import { assetDirOf } from '../vault/files';
+import { meshCatalog, meshFile, type Mesh2MotionDeps } from '../vault/mesh2motion';
 import { sampleDollFrames, sampleShotCameraFrames, type VaultCamKeyLike } from './coords';
 import { probeBlender } from './probe';
 import { enqueueBlenderJob, execBlenderPython } from './runner';
@@ -33,6 +34,7 @@ export const MAX_RENDER_MP4_BYTES = 64 * 1024 * 1024;
 export type BlenderRenderDeps = {
   db: Database;
   vaultRoot?: string;
+  mesh2motion?: Mesh2MotionDeps;
   ffmpegPath?: string;
 };
 
@@ -149,6 +151,7 @@ export async function renderShotWithBlender(
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
       kimodoGlbSrc?: string;
+      meshGlbBytes?: Uint8Array;
     }[] = [];
 
     for (let idx = 0; idx < shot.cast.length; idx += 1) {
@@ -160,12 +163,24 @@ export async function renderShotWithBlender(
 
       let ownsRootMotion = false;
       let kimodoGlbSrc: string | undefined;
+      let meshGlbBytes: Uint8Array | undefined;
       if (member.motionVaultId && deps.vaultRoot) {
         const mAsset = await getVaultAsset(client, { account: input.account, id: member.motionVaultId }).catch(() => null);
-        if (mAsset && mAsset.content.type === 'motion' && mAsset.content.motion.engine === 'kimodo') {
-          const glbPath = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
-          ownsRootMotion = true;
-          kimodoGlbSrc = glbPath;
+        if (mAsset && mAsset.content.type === 'motion') {
+          if (mAsset.content.motion.engine === 'kimodo') {
+            const glbPath = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
+            ownsRootMotion = true;
+            kimodoGlbSrc = glbPath;
+          } else if (mAsset.content.motion.engine === 'mesh2motion' && deps.mesh2motion) {
+            const rigName = mAsset.content.motion.rig;
+            const cat = await meshCatalog(deps.mesh2motion).catch(() => null);
+            const rigInfo = cat?.rigs.find((r) => r.rig === rigName);
+            const rel = rigInfo?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+            if (rel) {
+              const mf = await meshFile(deps.mesh2motion, rel).catch(() => null);
+              if (mf?.bytes) meshGlbBytes = new Uint8Array(mf.bytes);
+            }
+          }
         }
       }
 
@@ -180,6 +195,7 @@ export async function renderShotWithBlender(
         pose: member.pose ?? 'stand',
         ownsRootMotion,
         ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
+        ...(meshGlbBytes ? { meshGlbBytes } : {}),
       });
     }
 
@@ -222,6 +238,10 @@ export async function renderShotWithBlender(
           } catch {
             motion = { kind: 'mannequin' };
           }
+        } else if (c.meshGlbBytes) {
+          const localGlb = join(workDir, `mesh_${i}.glb`);
+          await writeFile(localGlb, c.meshGlbBytes);
+          motion = { kind: 'glb', glbPath: localGlb };
         }
         specCast.push({
           name: c.name,
@@ -365,6 +385,17 @@ export async function renderShotWithBlender(
     const shots = (state.document.shots ?? []) as Shot[];
     const shot = shots.find((s) => s.id === input.shotId);
     if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '渲染期间镜头已被删除。');
+    const latestPlace = state.document.entities.find((e) => e.id === shot.placeId && e.kind === 'place');
+    const latestSceneVer = latestPlace?.place?.blenderScene?.version ?? 0;
+    const sameInputs =
+      latestSceneVer === frozen.sceneVersion &&
+      shot.durationSec === frozen.shot.durationSec &&
+      (shot.preview?.previewId ?? null) === frozen.prevPreviewId &&
+      JSON.stringify(shot.camera) === JSON.stringify(frozen.shot.camera) &&
+      JSON.stringify(shot.cast) === JSON.stringify(frozen.shot.cast);
+    if (!sameInputs) {
+      throw new ApiFailure('BLENDER_RENDER_STALE', 409, '渲染期间镜头机位、人物或场景已被修改，本次过期结果未覆盖新编辑。');
+    }
     const preview = {
       previewId: `pv_${videoFile.fileId.slice(0, 12)}`,
       url: videoFile.url,

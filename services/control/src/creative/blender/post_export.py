@@ -331,6 +331,8 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
         "export_cameras": False,
         "export_lights": False,
         "export_animations": False,
+        "use_visible": True,
+        "use_renderable": True,
     }
     # 过滤掉不同 Blender 版本不支持的参数键
     valid_props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())

@@ -95,6 +95,8 @@ export interface CreativeAdapter {
   selectTake(shotId: string, takeId: string | null): Promise<unknown>;
   cutScene(sceneId: string): Promise<SceneCut>;
   uploadPreview(shotId: string, video: Blob, poster: Blob | null): Promise<{ previewId: string; url: string; posterUrl: string | null }>;
+  /** PRD 51：用本机无头 Blender 从全精度 .blend 渲染该镜预演并写入 shot.preview。 */
+  blenderRenderShot?(shotId: string, opts?: { engine?: 'eevee' | 'cycles'; output?: 'video' | 'still'; force?: boolean }): Promise<{ shotId: string; engine: string; preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string }; stillUrl?: string }>;
   /** MVP-2 人物形象（契约 §12.3）。 */
   asset(entityId: string): Promise<PersonAsset>;
   drawAsset(entityId: string, req: { views?: PersonView[]; note?: string; from?: string }): Promise<{ asset: PersonAsset; version: PersonAssetVersion }>;

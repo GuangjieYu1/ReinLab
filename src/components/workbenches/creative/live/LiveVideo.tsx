@@ -343,7 +343,19 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     const m = primMove?.id === p.id ? primMove : null; if (!m) return mark(p, {});
     return mark({ ...p, ...(m.c ? { c: m.c } : {}), ...(m.rotY != null ? { rotY: m.rotY } : {}) }, { liveK: m.k });
   };
-  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls, vaultModels, vaultCamKeys: camKeys, durationSec: shot?.durationSec ?? 3, catalog };
+  const blenderScene = snap.entities.find(e => e.id === placeId)?.place?.blenderScene ?? null;
+  const blenderProxyUrl = blenderScene?.previewGlbUrl ? fileUrl(blenderScene.previewGlbUrl) : null;
+  const scene3: Scene3 = {
+    room,
+    blenderProxyUrl,
+    blenderVersion: blenderScene?.version ?? 0,
+    prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
+    dolls,
+    vaultModels,
+    vaultCamKeys: camKeys,
+    durationSec: shot?.durationSec ?? 3,
+    catalog,
+  };
 
   // 播放预演：机位从起点运到终点
   useEffect(() => {
@@ -352,7 +364,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     raf = requestAnimationFrame(tick); return () => cancelAnimationFrame(raf);
   }, [playing]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fitKey = `${placeId}|${wb?.version ?? 0}|${ghostId ?? ''}|${pv ? 1 : 0}|${pv2 ? 1 : 0}`;
+  const fitKey = `${placeId}|${wb?.version ?? 0}|b${blenderScene?.version ?? 0}|${ghostId ?? ''}|${pv ? 1 : 0}|${pv2 ? 1 : 0}`;
   useEffect(() => { const h = window.setTimeout(() => vp.current?.fit(), 50); return () => window.clearTimeout(h); }, [fitKey]);
   // ── 写 ──
   const act = async (f: () => Promise<unknown>) => { setBusy(true); setErr(''); try { await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
@@ -402,16 +414,27 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const camY = (which: 'eye' | 'target', y: number) => edit(s => { const c = s.camera, v = which === 'eye' ? c.eye : c.target, p: V3 = [v[0], r2(y), v[2]]; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : { ...c, target: p } }; });
   const camFov = (fov: number) => edit(s => ({ ...s, camera: { ...s.camera, fov: Math.round(fov) } }));
   const castFacing = (id: string, f: number) => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? { ...c, facing: Math.round(f) % 360 } : c) }));
+  const recordOneShot = async (s: Shot, batch?: string) => {
+    const targetPlace = snapRef.current.entities.find(e => e.id === s.placeId);
+    if (targetPlace?.place?.blenderScene && adapter.blenderRenderShot) {
+      setRec({ id: s.id, t: 0.25, ...(batch ? { batch } : {}) });
+      await adapter.blenderRenderShot(s.id, { force: true });
+      setRec({ id: s.id, t: 1, ...(batch ? { batch } : {}) });
+      return;
+    }
+    const frozen = await cleanSceneFor(s); // 冻结目标 shot 的地点白模、衣色和绑定详情
+    const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, ...(batch ? { batch } : {}) }));
+    await adapter.uploadPreview(s.id, r.video, r.poster);
+  };
   const record = (s: Shot) => act(async () => {
     setSel(s.id); setRec({ id: s.id, t: 0 });
     try {
-      const frozen = await cleanSceneFor(s); // 冻结目标 shot 的地点白模、衣色和绑定详情
-      const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x }));
-      await adapter.uploadPreview(s.id, r.video, r.poster); await loadShots(); setBindDirty(null);
+      await recordOneShot(s);
+      await loadShots(); setBindDirty(null);
     }
     finally { setRec(null); }
   });
-  /** 50：顺序录制本场多镜 3D 预演（顶栏按钮与解语花 record_scene_previews 共用）。 */
+  /** 50：顺序录制本场多镜 3D 预演（顶栏按钮与解语花 record_scene_previews 共用；有 Blender 原件的镜头走本机 EEVEE 全精度渲染）。 */
   const recordBatch = (targets: Shot[]) => act(async () => {
     const list = targets.filter(s => !isGhost(s.id)).sort((a, b) => a.n - b.n);
     if (!list.length) return;
@@ -420,9 +443,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
         const s = list[i]!;
         const batch = `${i + 1}/${list.length}`;
         setSel(s.id); setRec({ id: s.id, t: 0, batch });
-        const frozen = await cleanSceneFor(s);
-        const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, batch }));
-        await adapter.uploadPreview(s.id, r.video, r.poster);
+        await recordOneShot(s, batch);
       }
       await loadShots(); setBindDirty(null);
     } finally { setRec(null); }
@@ -524,6 +545,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           <button className="rh-btn" onClick={() => vp.current?.fit()}>看全部</button><span className="lv-grow" />
           {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `录制中${rec.batch ? ` (${rec.batch})` : ''} ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
           {unrecorded.length > 1 && <button className="rh-btn" disabled={busy || !!rec} title="顺序录制这一场所有还没录预演的镜头" onClick={() => void recordBatch(unrecorded)}>{rec?.batch ? `批量录制 ${rec.batch} · ${Math.round(rec.t * 100)}%` : `录未录预演 (${unrecorded.length})`}</button>}
+          {blenderScene && <span className="cw-muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }} title={`原件 ${blenderScene.sourcePolyCount.toLocaleString()} 三角形 · 网页代理 ${blenderScene.previewPolyCount.toLocaleString()} 三角形 (${Math.round(blenderScene.previewBytes / 1024)} KB)`}>Blender v{blenderScene.version} · 低模预览（原件全精度）</span>}
+          {blenderScene?.blendDownloadUrl && <a className="rh-btn" href={fileUrl(blenderScene.blendDownloadUrl)} download="scene.blend">下载 .blend</a>}
           <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
         </header>
         <div className="lv-view">

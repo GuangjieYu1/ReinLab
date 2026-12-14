@@ -25,6 +25,7 @@ FORBIDDEN_BUILTINS = {
 FORBIDDEN_BPY_OPS_SUBMODULES = {
     "wm", "script", "preferences", "file", "render", "import_scene", "export_scene",
     "import_mesh", "export_mesh", "import_anim", "export_anim", "outliner",
+    "image", "text", "sound", "movieclip", "sequencer", "clip", "cachefile",
 }
 
 FORBIDDEN_ATTRS = {
