@@ -1,0 +1,551 @@
+/**
+ * PRD 53 §2 & PRD 52 §4：01 世界默认「资产定妆墙」（场景空间墙 + 角色与设定墙）
+ * 集成「派群研采景」「拖入照片/视频自动归类」「待认领图集与改派/移除」「去 03 拍戏」。
+ */
+import { useEffect, useRef, useState } from 'react';
+import type { Entity, PlaceRefMedia, ScoutJobState, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
+import type { CreativeAdapter } from './adapter';
+import { fileUrl } from './PersonLook';
+import { artUrl } from './MapArt';
+
+type Props = {
+  adapter: CreativeAdapter;
+  snap: WorldSnapshot;
+  portraits: Map<string, string>;
+  readOnly: boolean;
+  hasWork: boolean;
+  onPickPlace: (placeId: string) => void;
+  onPickPerson: (personId: string) => void;
+  onPickEvent: (eventId: string) => void;
+  onPickRule: (ruleId: string) => void;
+  onCreateEntity: (kind: 'place' | 'person') => void;
+  onGoVideo: (placeId: string) => void;
+  onReload: () => Promise<unknown> | void;
+};
+
+const PALETTE = ['#5e788a', '#925c4a', '#687c5c', '#80688c', '#968054', '#566c74'];
+const swatchOf = (id: string) => PALETTE[[...id].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length]!;
+
+function placeSizeLabel(e: Entity): string {
+  const b = e.place?.blenderScene?.bounds;
+  if (b) {
+    const dx = Math.abs(b.max[0] - b.min[0]);
+    const dy = Math.abs(b.max[1] - b.min[1]);
+    const dz = Math.abs(b.max[2] - b.min[2]);
+    if (dx > 0.1 || dz > 0.1) return `${dx.toFixed(1)}×${dz.toFixed(1)}×${dy.toFixed(1)} m`;
+  }
+  const r = e.place?.room;
+  if (r?.outline?.length) {
+    const xs = r.outline.map(([x]) => x), zs = r.outline.map(([, z]) => z);
+    const w = Math.max(...xs) - Math.min(...xs), d = Math.max(...zs) - Math.min(...zs);
+    return `${w.toFixed(1)}×${d.toFixed(1)}×${r.height.toFixed(1)} m`;
+  }
+  return '尺寸待定';
+}
+
+function heroCandidatesOf(e: Entity, dossierId: string): string[] {
+  const urls: string[] = [];
+  if (e.place?.blenderScene?.checkUrl) urls.push(fileUrl(e.place.blenderScene.checkUrl));
+  for (const r of e.place?.refs ?? []) {
+    if (r.url) urls.push(fileUrl(r.url));
+    else if (r.fileId) urls.push(fileUrl(`/v1/creative/assets/files/${r.fileId}`));
+  }
+  const lm = e.place?.localMap;
+  if (lm?.layers?.image) urls.push(artUrl(dossierId, lm.layers.image));
+  else if (lm?.arts?.length) {
+    const picked = lm.arts[lm.arts.length - 1];
+    if (picked?.image) urls.push(artUrl(dossierId, picked.image));
+  }
+  return urls;
+}
+
+function HeroThumb({ urls, name }: { urls: string[]; name: string }) {
+  const [idx, setIdx] = useState(0);
+  const key = urls.join('|');
+  useEffect(() => { setIdx(0); }, [key]);
+  const src = urls[idx];
+  if (!src) return <div className="cw-wall-ph"><span>{name}</span><small>暂无画面 · 可采景或建 3D</small></div>;
+  return <img src={src} alt={name} loading="lazy" onError={() => setIdx(i => i + 1)} />;
+}
+
+const PHASE_ZH: Record<string, string> = {
+  queued: '排队', searching: '搜图', downloading: '拉取', extracting: '抽帧', classifying: '归类', done: '完成', failed: '失败',
+};
+
+export default function WorldBibleWall({
+  adapter, snap, portraits, readOnly, hasWork,
+  onPickPlace, onPickPerson, onPickEvent, onPickRule, onCreateEntity, onGoVideo, onReload,
+}: Props) {
+  const places = snap.entities.filter(e => e.kind === 'place');
+  const persons = snap.entities.filter(e => e.kind === 'person');
+  const unmatched = snap.unmatched ?? [];
+
+  // ── 采景 / 上传面板状态 ──
+  const [scoutOpen, setScoutOpen] = useState(false);
+  const [scoutTargetPlace, setScoutTargetPlace] = useState<string>(''); // '' = 全部 / 自动归类
+  const [scoutQuery, setScoutQuery] = useState(snap.world.title || '');
+  const [scoutSelectedIds, setScoutSelectedIds] = useState<string[]>([]);
+  const [scoutIncludeVideo, setScoutIncludeVideo] = useState(false);
+  const [scoutVideoUrls, setScoutVideoUrls] = useState('');
+  const [scoutMaxImages, setScoutMaxImages] = useState(6);
+  const [scoutBudget, setScoutBudget] = useState('0.5');
+  const [job, setJob] = useState<ScoutJobState | null>(null);
+  const [scoutErr, setScoutErr] = useState('');
+  const [dragOver, setDragOver] = useState<string | null>(null); // 'global' | placeId
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const uploadTargetRef = useRef<string | null>(null);
+
+  // ── 实景图集查看 / 改派 / 移除 ──
+  const [galleryTarget, setGalleryTarget] = useState<'unmatched' | string | null>(null);
+  const [lightbox, setLightbox] = useState<PlaceRefMedia | null>(null);
+  const [refBusy, setRefBusy] = useState<string | null>(null);
+  const [rulesExpanded, setRulesExpanded] = useState(false);
+
+  // 轮询后台采景/上传任务进度（每 2 秒，终态停轮询并刷新世界）
+  useEffect(() => {
+    if (!job || !adapter.scoutGetJob) return;
+    if (job.status === 'done' || job.status === 'partial' || job.status === 'failed') return;
+    let alive = true;
+    const h = window.setInterval(() => {
+      void adapter.scoutGetJob!(job.jobId).then(next => {
+        if (!alive) return;
+        setJob(next);
+        if (next.status === 'done' || next.status === 'partial' || next.status === 'failed') {
+          void onReload();
+        }
+      }, () => {
+        if (alive) setScoutErr('采景任务进度连接中断，请刷新世界查看已入库参考图。');
+      });
+    }, 2000);
+    return () => { alive = false; window.clearInterval(h); };
+  }, [job?.jobId, job?.status, adapter, onReload]);
+
+  const openScoutFor = (placeId?: string) => {
+    setScoutErr('');
+    setScoutOpen(true);
+    if (placeId) {
+      setScoutTargetPlace(placeId);
+      setScoutSelectedIds([placeId]);
+    } else {
+      setScoutTargetPlace('');
+      setScoutSelectedIds(places.map(p => p.id));
+    }
+  };
+
+  const triggerFilePick = (targetPlaceId: string | null) => {
+    uploadTargetRef.current = targetPlaceId;
+    fileInput.current?.click();
+  };
+
+  const doUploadFiles = async (fileList: FileList | File[], targetPlaceId: string | null) => {
+    const arr = Array.from(fileList);
+    if (!arr.length || !adapter.scoutUpload) return;
+    setScoutErr('');
+    setScoutOpen(true);
+    try {
+      const budgetNum = Number(scoutBudget);
+      const started = await adapter.scoutUpload(arr, {
+        targetPlaceId: targetPlaceId || null,
+        maxCostCny: Number.isFinite(budgetNum) && budgetNum >= 0 ? budgetNum : 0.5,
+      });
+      setJob(started.job);
+    } catch (e) {
+      setScoutErr((e as Error).message);
+    }
+  };
+
+  const startWebScout = async () => {
+    if (!adapter.scoutStartJob) return;
+    setScoutErr('');
+    try {
+      const budgetNum = Number(scoutBudget);
+      const urls = scoutVideoUrls.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const started = await adapter.scoutStartJob({
+        query: scoutQuery.trim() || undefined,
+        placeIds: scoutSelectedIds.length ? scoutSelectedIds : undefined,
+        includeVideo: scoutIncludeVideo,
+        videoUrls: urls.length ? urls : undefined,
+        maxImagesPerPlace: scoutMaxImages,
+        maxCostCny: Number.isFinite(budgetNum) && budgetNum >= 0 ? budgetNum : 0.5,
+      });
+      setJob(started.job);
+    } catch (e) {
+      setScoutErr((e as Error).message);
+    }
+  };
+
+  const handleReassign = async (refId: string, nextPlaceId: string | null) => {
+    if (!adapter.scoutReassignRef) return;
+    setRefBusy(refId);
+    try {
+      await adapter.scoutReassignRef(refId, nextPlaceId);
+      await onReload();
+    } catch (e) {
+      setScoutErr((e as Error).message);
+    } finally {
+      setRefBusy(null);
+    }
+  };
+
+  const handleDeleteRef = async (refId: string) => {
+    if (!adapter.scoutDeleteRef) return;
+    setRefBusy(refId);
+    try {
+      await adapter.scoutDeleteRef(refId);
+      if (lightbox?.id === refId) setLightbox(null);
+      await onReload();
+    } catch (e) {
+      setScoutErr((e as Error).message);
+    } finally {
+      setRefBusy(null);
+    }
+  };
+
+  const galleryPlace = galleryTarget && galleryTarget !== 'unmatched' ? places.find(p => p.id === galleryTarget) ?? null : null;
+  const galleryRefs: PlaceRefMedia[] = galleryTarget === 'unmatched'
+    ? unmatched
+    : (galleryPlace?.place?.refs ?? []);
+
+  return (
+    <div className="cw-wall">
+      <input
+        ref={fileInput}
+        type="file"
+        multiple
+        accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm"
+        style={{ display: 'none' }}
+        onChange={e => {
+          if (e.target.files?.length) void doUploadFiles(e.target.files, uploadTargetRef.current);
+          e.target.value = '';
+        }}
+      />
+
+      {/* ── 1. 场景空间墙 ── */}
+      <section className="cw-wall-sec" aria-label="场景空间墙">
+        <header className="cw-wall-head">
+          <div className="cw-wall-title">
+            <span className="rh-micro">PLACES</span>
+            <h3>场景空间墙 <em>{places.length}</em></h3>
+          </div>
+          {!readOnly && (
+            <div className="cw-wall-acts">
+              <button className="rh-btn is-solid" onClick={() => openScoutFor()}>派群研采景</button>
+              <button
+                className={`rh-btn cw-wall-drop${dragOver === 'global' ? ' is-over' : ''}`}
+                onClick={() => triggerFilePick(null)}
+                onDragOver={e => { e.preventDefault(); setDragOver('global'); }}
+                onDragLeave={() => setDragOver(v => v === 'global' ? null : v)}
+                onDrop={e => { e.preventDefault(); setDragOver(null); if (e.dataTransfer.files?.length) void doUploadFiles(e.dataTransfer.files, null); }}
+                title="点击或拖入照片/自拍视频，自动抽帧并归类到对应地点"
+              >
+                拖入照片/视频自动归类
+              </button>
+              {unmatched.length > 0 && (
+                <button className="rh-btn" onClick={() => setGalleryTarget('unmatched')}>
+                  待认领 ({unmatched.length})
+                </button>
+              )}
+              <button className="rh-btn" onClick={() => onCreateEntity('place')}>＋ 地点</button>
+            </div>
+          )}
+        </header>
+
+        {/* 群研采景 / 实时进度面板 */}
+        {scoutOpen && (
+          <div className="cw-scout-panel" role="region" aria-label="实景采集面板">
+            <div className="cw-scout-top">
+              <b>真实地点采景与上传归类</b>
+              <button className="cw-link" onClick={() => setScoutOpen(false)}>收起</button>
+            </div>
+            <div className="cw-scout-form">
+              <label>
+                <span>检索词</span>
+                <input value={scoutQuery} onChange={e => setScoutQuery(e.target.value)} placeholder="如：天津国家海洋博物馆" />
+              </label>
+              <label>
+                <span>每地最多张数</span>
+                <input type="number" min={1} max={20} value={scoutMaxImages} onChange={e => setScoutMaxImages(Math.max(1, Math.min(20, Number(e.target.value) || 6)))} />
+              </label>
+              <label>
+                <span>视觉归类预算（元，0=免费降级）</span>
+                <input type="number" min={0} max={20} step={0.1} value={scoutBudget} onChange={e => setScoutBudget(e.target.value)} />
+              </label>
+              <label className="cw-scout-check">
+                <input type="checkbox" checked={scoutIncludeVideo} onChange={e => setScoutIncludeVideo(e.target.checked)} />
+                <span>同时搜索 B站公开视频并抽帧</span>
+              </label>
+            </div>
+            {places.length > 0 && (
+              <div className="cw-scout-places">
+                <span className="rh-micro">采集地点：</span>
+                {places.map(p => {
+                  const on = scoutSelectedIds.includes(p.id);
+                  return (
+                    <label key={p.id} className="cw-scout-chip" data-on={on || undefined}>
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        onChange={() => setScoutSelectedIds(cur => on ? cur.filter(x => x !== p.id) : [...cur, p.id])}
+                      />
+                      {p.name}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            <label className="cw-scout-urls">
+              <span>可选：粘贴公开视频链接（每行一条，自动抽关键帧并归类）</span>
+              <textarea rows={2} value={scoutVideoUrls} onChange={e => setScoutVideoUrls(e.target.value)} placeholder="https://www.bilibili.com/video/BV..." />
+            </label>
+            <div className="cw-row">
+              <button className="rh-btn is-solid" disabled={job?.status === 'running'} onClick={() => void startWebScout()}>
+                {job?.status === 'running' ? '采景进行中…' : '开始派群研采景'}
+              </button>
+              <button className="rh-btn" disabled={job?.status === 'running'} onClick={() => triggerFilePick(scoutTargetPlace || null)}>
+                选择本地照片 / 视频{scoutTargetPlace ? ` → ${places.find(p => p.id === scoutTargetPlace)?.name ?? ''}` : '（自动归类）'}
+              </button>
+              {scoutTargetPlace && (
+                <button className="cw-link" onClick={() => setScoutTargetPlace('')}>改为自动归类</button>
+              )}
+            </div>
+            {scoutErr && <p className="cw-warn" role="alert">{scoutErr}</p>}
+            {job && (
+              <div className="cw-scout-prog">
+                <div className="cw-scout-prog-head">
+                  <b>任务状态：{job.status}</b>
+                  <small>
+                    视觉费用：{job.costCny.known && job.costCny.value != null ? `¥${job.costCny.value.toFixed(3)}` : '未知'}
+                  </small>
+                </div>
+                <ul>
+                  {job.workers.map((w, i) => (
+                    <li key={i} data-phase={w.phase}>
+                      <b>{w.name}</b>
+                      <em>{PHASE_ZH[w.phase] ?? w.phase}</em>
+                      <span>收 {w.collected} · 归入 {w.matched} · 待认领 {w.unmatched}{w.duplicates ? ` · 重复 ${w.duplicates}` : ''}</span>
+                      {w.error && <small className="cw-warn">{w.error}</small>}
+                    </li>
+                  ))}
+                </ul>
+                {job.warnings.length > 0 && (
+                  <p className="cw-warn">{job.warnings.join('；')}</p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 实景参考图集 / 待认领面板 */}
+        {galleryTarget && (
+          <div className="cw-scout-gallery" role="region" aria-label="实景图集">
+            <div className="cw-scout-top">
+              <b>{galleryTarget === 'unmatched' ? `待认领实景（${unmatched.length} 张）` : `「${galleryPlace?.name ?? ''}」实景参考（${galleryRefs.length} 张）`}</b>
+              <button className="cw-link" onClick={() => setGalleryTarget(null)}>关闭图集</button>
+            </div>
+            {!galleryRefs.length ? (
+              <p className="cw-muted">当前没有实景图，可点击「派群研采景」或拖入照片/视频。</p>
+            ) : (
+              <div className="cw-ref-grid">
+                {galleryRefs.map(r => {
+                  const src = fileUrl(r.url || `/v1/creative/assets/files/${r.fileId}`);
+                  const curPlaceId = galleryTarget === 'unmatched' ? '' : galleryTarget;
+                  return (
+                    <figure key={r.id} className="cw-ref-card">
+                      <img src={src} alt={r.caption} loading="lazy" onClick={() => setLightbox(r)} />
+                      <figcaption>
+                        <b>{r.caption}</b>
+                        <small>
+                          {r.kind === 'video_frame' ? '视频抽帧' : '照片'}
+                          {r.angle ? ` · ${r.angle}` : ''}
+                          {r.lighting ? ` · ${r.lighting}` : ''}
+                        </small>
+                        {r.architectureNotes && <p>{r.architectureNotes}</p>}
+                        {r.sourceUrl && <a href={r.sourceUrl} target="_blank" rel="noreferrer" className="cw-link">公开来源</a>}
+                        {!readOnly && (
+                          <div className="cw-ref-acts">
+                            <select
+                              aria-label="改派地点"
+                              disabled={refBusy === r.id}
+                              value={curPlaceId}
+                              onChange={e => void handleReassign(r.id, e.target.value || null)}
+                            >
+                              <option value="">待认领</option>
+                              {places.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                            </select>
+                            <button className="cw-link" disabled={refBusy === r.id} onClick={() => void handleDeleteRef(r.id)}>移除</button>
+                          </div>
+                        )}
+                      </figcaption>
+                    </figure>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 地点卡片网格 */}
+        {!places.length ? (
+          <div className="cw-wall-empty">
+            <p className="cw-muted">还没有地点。先建一个地点，或在右侧跟解语花聊你的故事场景。</p>
+            {!readOnly && <button className="rh-btn is-solid" onClick={() => onCreateEntity('place')}>建第一个地点</button>}
+          </div>
+        ) : (
+          <div className="cw-wall-grid">
+            {places.map(place => {
+              const bs = place.place?.blenderScene;
+              const refsCount = place.place?.refs?.length ?? 0;
+              const urls = heroCandidatesOf(place, snap.world.dossierId);
+              return (
+                <article
+                  key={place.id}
+                  className={`cw-wall-card${dragOver === place.id ? ' is-over' : ''}`}
+                  onDragOver={e => { e.preventDefault(); setDragOver(place.id); }}
+                  onDragLeave={() => setDragOver(v => v === place.id ? null : v)}
+                  onDrop={e => {
+                    e.preventDefault();
+                    setDragOver(null);
+                    if (!readOnly && e.dataTransfer.files?.length) void doUploadFiles(e.dataTransfer.files, place.id);
+                  }}
+                >
+                  <button className="cw-wall-hero" onClick={() => onPickPlace(place.id)} title="点开查看与编辑地点详情">
+                    <HeroThumb urls={urls} name={place.name} />
+                  </button>
+                  <div className="cw-wall-body">
+                    <div className="cw-wall-name">
+                      <b onClick={() => onPickPlace(place.id)}>{place.name}</b>
+                      <small>{placeSizeLabel(place)}</small>
+                    </div>
+                    <div className="cw-wall-badges">
+                      {bs && <em className="is-blender" title={`原件 ${bs.sourcePolyCount.toLocaleString()} 面`}>Blender v{bs.version}</em>}
+                      <button
+                        className="cw-wall-refbtn"
+                        onClick={e => { e.stopPropagation(); if (refsCount > 0) setGalleryTarget(place.id); else openScoutFor(place.id); }}
+                      >
+                        实景参考 {refsCount} 张
+                      </button>
+                    </div>
+                    {place.summary && <p className="cw-wall-sum">{place.summary}</p>}
+                    <div className="cw-wall-card-acts">
+                      <button
+                        className="rh-btn"
+                        title={hasWork ? '切到 03 分镜定位该地点' : '请先在 02 正文建一部作品'}
+                        onClick={e => { e.stopPropagation(); onGoVideo(place.id); }}
+                      >
+                        去 03 拍戏
+                      </button>
+                      {!readOnly && (
+                        <button className="rh-btn" onClick={e => { e.stopPropagation(); openScoutFor(place.id); }}>
+                          采景 / 上传
+                        </button>
+                      )}
+                      {bs?.blendDownloadUrl && (
+                        <a
+                          className="rh-btn"
+                          href={fileUrl(bs.blendDownloadUrl)}
+                          download={`${place.name}.blend`}
+                          onClick={e => e.stopPropagation()}
+                        >
+                          下载 .blend
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* ── 2. 角色与设定墙 ── */}
+      <section className="cw-wall-sec" aria-label="角色与设定墙">
+        <header className="cw-wall-head">
+          <div className="cw-wall-title">
+            <span className="rh-micro">CHARACTERS</span>
+            <h3>角色定妆墙 <em>{persons.length}</em></h3>
+          </div>
+          {!readOnly && <button className="rh-btn" onClick={() => onCreateEntity('person')}>＋ 人物</button>}
+        </header>
+        {!persons.length ? (
+          <p className="cw-muted">还没有人物设定。</p>
+        ) : (
+          <div className="cw-wall-grid cw-wall-persons">
+            {persons.map(person => {
+              const img = portraits.get(person.id) ?? (person.person?.portrait?.url ? fileUrl(person.person.portrait.url) : '');
+              const h = person.person?.body?.heightM;
+              return (
+                <article key={person.id} className="cw-wall-card cw-person-card" onClick={() => onPickPerson(person.id)}>
+                  <div className="cw-person-pic">
+                    {img ? <img src={img} alt={person.name} loading="lazy" /> : <div className="cw-wall-ph"><b>{person.name.slice(0, 1)}</b><small>未绘立绘</small></div>}
+                  </div>
+                  <div className="cw-wall-body">
+                    <div className="cw-wall-name">
+                      <b>{person.name}</b>
+                      <span className="cw-person-meta">
+                        <i className="cw-swatch" style={{ background: swatchOf(person.id) }} />
+                        {h ? `${h} m` : ''}
+                      </span>
+                    </div>
+                    <p className="cw-wall-sum">{person.person?.look || person.summary || '尚未补充外貌与简介'}</p>
+                    <div className="cw-wall-card-acts">
+                      <button className="rh-btn" onClick={e => { e.stopPropagation(); onPickPerson(person.id); }}>
+                        {img ? '查看定妆' : '绘制立绘'}
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {/* 规则与事件紧凑条 */}
+        {(snap.rules.length > 0 || snap.events.length > 0) && (
+          <div className="cw-wall-strip">
+            <div className="cw-wall-strip-row">
+              <span className="rh-micro">规则 ({snap.rules.length})</span>
+              <div className="cw-wall-chips">
+                {(rulesExpanded ? snap.rules : snap.rules.slice(0, 5)).map(r => (
+                  <button key={r.id} className="cw-chip-btn" onClick={() => onPickRule(r.id)}>{r.text.slice(0, 32)}</button>
+                ))}
+                {snap.rules.length > 5 && (
+                  <button className="cw-link" onClick={() => setRulesExpanded(v => !v)}>
+                    {rulesExpanded ? '收起' : `展开全部 ${snap.rules.length} 条`}
+                  </button>
+                )}
+              </div>
+            </div>
+            {snap.events.length > 0 && (
+              <div className="cw-wall-strip-row">
+                <span className="rh-micro">事件 ({snap.events.length})</span>
+                <div className="cw-wall-chips">
+                  {snap.events.slice(0, 6).map(ev => (
+                    <button key={ev.id} className="cw-chip-btn" onClick={() => onPickEvent(ev.id)}>
+                      {ev.start?.label ? `${ev.start.label} · ` : ''}{ev.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 大图灯箱 */}
+      {lightbox && (
+        <div className="pl-big" role="dialog" aria-label="实景原图预览" onClick={() => setLightbox(null)}>
+          <div className="cw-lightbox-inner" onClick={e => e.stopPropagation()}>
+            <img src={fileUrl(lightbox.url || `/v1/creative/assets/files/${lightbox.fileId}`)} alt={lightbox.caption} />
+            <div className="cw-lightbox-meta">
+              <b>{lightbox.caption}</b>
+              <span>{[lightbox.angle, lightbox.lighting, lightbox.architectureNotes].filter(Boolean).join(' · ')}</span>
+              {lightbox.sourceUrl && <a href={lightbox.sourceUrl} target="_blank" rel="noreferrer" className="cw-link">来源链接</a>}
+              <button className="rh-btn" onClick={() => setLightbox(null)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
