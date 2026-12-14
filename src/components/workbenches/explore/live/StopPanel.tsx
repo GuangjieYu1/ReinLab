@@ -133,8 +133,13 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api }: {
       e => setErr((e as { code?: string })?.code === 'NOT_FOUND' ? '建筑数据还没接上' : e instanceof Error ? e.message : '取不到建筑数据'))
       .finally(() => { if (refreshRemote) setRefreshing(false); });
   };
-  useEffect(() => { setScene(sceneCache.get(key) ?? null); setErr(null); setPick(null); }, [key]);
-  useEffect(() => { if (open && !scene && !err) load(); }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const cached = sceneCache.get(key) ?? null;
+    setScene(cached);
+    setErr(null);
+    setPick(null);
+    if (open && !cached) load(true);
+  }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!open || scene || err) return; const t = window.setInterval(() => setWaited(w => w + 1), 1000); return () => window.clearInterval(t); }, [open, scene, err]);
   useEffect(() => api.onScene(id => { if (id === stop.id && open) { sceneCache.delete(key); load(true); } }), [api, stop.id, open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   const recompute = async () => { setBusy(true); try { await api.recompute(stop.id); sceneCache.delete(key); load(true); } catch (e) { setErr(e instanceof Error ? e.message : '重算没成功'); } finally { setBusy(false); } };
