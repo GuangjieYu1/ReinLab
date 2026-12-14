@@ -31,8 +31,9 @@ FORBIDDEN_BPY_OPS_SUBMODULES = {
 FORBIDDEN_ATTRS = {
     "__subclasses__", "__bases__", "__mro__", "__globals__", "__builtins__",
     "__code__", "__closure__", "__dict__", "__class__", "__import__", "__loader__",
-    "__spec__", "system", "popen", "spawn", "execv", "execve", "fork",
+    "__spec__", "popen", "spawn", "execv", "execve", "fork",
     "save_as_mainfile", "open_mainfile", "filepath", "pack_all",
+    "save", "save_as", "open", "load_image", "load_image_as_plane",
     # 文件/脚本/网络逃逸（含 bpy.data.libraries/texts、image.load、Path.open 等）
     "load", "libraries", "texts", "movies", "sounds", "volumes",
     "read_text", "read_bytes", "write_text", "write_bytes",
@@ -47,7 +48,10 @@ except SyntaxError as e:
     print(json.dumps({"ok": False, "error": f"Python 语法错误（第 {e.lineno} 行）：{e.msg}"}))
     sys.exit(0)
 
-def full_attr(node):
+# 第一遍：收集 import 与简单赋值别名，拦截 import bpy as b / from bpy import ops 等别名绕过
+alias_map = {}
+
+def raw_attr(node):
     parts = []
     cur = node
     while isinstance(cur, ast.Attribute):
@@ -58,19 +62,71 @@ def full_attr(node):
     parts.reverse()
     return parts
 
+def resolve_parts(parts):
+    out = list(parts)
+    for _ in range(8):
+        if not out or out[0] not in alias_map:
+            break
+        prefix = list(alias_map[out[0]])
+        if prefix == out[:1]:
+            break
+        out = prefix + out[1:]
+    return out
+
+def check_bpy_path(parts):
+    if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "ops" and parts[2] in FORBIDDEN_BPY_OPS_SUBMODULES:
+        return f"不允许直接调用 bpy.ops.{parts[2]}（由可信宿主驱动统一负责导入/保存/导出/渲染）"
+    if len(parts) >= 2 and parts[0] == "bpy" and parts[1] in {"app", "path"}:
+        return f"不允许访问 bpy.{parts[1]}"
+    if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "data" and parts[2] in {"libraries", "texts", "movies", "sounds", "volumes"}:
+        return f"不允许访问 bpy.data.{parts[2]}（文件/脚本资源由可信宿主管理）"
+    if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "context" and parts[2] in {"preferences", "window_manager"}:
+        return f"不允许访问 bpy.context.{parts[2]}"
+    return None
+
 for node in ast.walk(tree):
     if isinstance(node, ast.Import):
         for alias in node.names:
-            root = alias.name.split(".")[0]
+            mod_parts = alias.name.split(".")
+            root = mod_parts[0]
             if root not in ALLOWED_MODULES:
                 print(json.dumps({"ok": False, "error": f"不允许导入模块「{alias.name}」（仅允许建模库：{', '.join(sorted(ALLOWED_MODULES))}）"}))
                 sys.exit(0)
+            err = check_bpy_path(mod_parts)
+            if err:
+                print(json.dumps({"ok": False, "error": err}))
+                sys.exit(0)
+            bound = alias.asname or root
+            alias_map[bound] = tuple(mod_parts if alias.asname else [root])
     elif isinstance(node, ast.ImportFrom):
-        mod = (node.module or "").split(".")[0]
-        if node.level > 0 or mod not in ALLOWED_MODULES:
+        mod_str = node.module or ""
+        mod_parts = [p for p in mod_str.split(".") if p]
+        root = mod_parts[0] if mod_parts else ""
+        if node.level > 0 or root not in ALLOWED_MODULES:
             print(json.dumps({"ok": False, "error": f"不允许 from 导入模块「{node.module}」"}))
             sys.exit(0)
-    elif isinstance(node, ast.Call):
+        for alias in node.names:
+            if alias.name == "*":
+                print(json.dumps({"ok": False, "error": f"不允许通配符导入「from {mod_str} import *」"}))
+                sys.exit(0)
+            full = mod_parts + [alias.name]
+            err = check_bpy_path(full)
+            if err:
+                print(json.dumps({"ok": False, "error": err}))
+                sys.exit(0)
+            bound = alias.asname or alias.name
+            alias_map[bound] = tuple(full)
+
+for node in ast.walk(tree):
+    if isinstance(node, ast.Assign):
+        rhs = resolve_parts(raw_attr(node.value))
+        if rhs and rhs[0] == "bpy":
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    alias_map[tgt.id] = tuple(rhs)
+
+for node in ast.walk(tree):
+    if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_BUILTINS:
             print(json.dumps({"ok": False, "error": f"不允许调用危险内置函数「{node.func.id}」"}))
             sys.exit(0)
@@ -78,22 +134,17 @@ for node in ast.walk(tree):
         if node.id in FORBIDDEN_BUILTINS:
             print(json.dumps({"ok": False, "error": f"不允许引用危险内置标识「{node.id}」"}))
             sys.exit(0)
+        if node.id.startswith("__") and node.id.endswith("__") and node.id not in {"__name__"}:
+            print(json.dumps({"ok": False, "error": f"不允许引用双下划线标识「{node.id}」"}))
+            sys.exit(0)
     elif isinstance(node, ast.Attribute):
         if node.attr in FORBIDDEN_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in {"__name__"}):
             print(json.dumps({"ok": False, "error": f"不允许访问受限属性「{node.attr}」"}))
             sys.exit(0)
-        parts = full_attr(node)
-        if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "ops" and parts[2] in FORBIDDEN_BPY_OPS_SUBMODULES:
-            print(json.dumps({"ok": False, "error": f"不允许直接调用 bpy.ops.{parts[2]}（由可信宿主驱动统一负责导入/保存/导出/渲染）"}))
-            sys.exit(0)
-        if len(parts) >= 2 and parts[0] == "bpy" and parts[1] in {"app", "path"}:
-            print(json.dumps({"ok": False, "error": f"不允许访问 bpy.{parts[1]}"}))
-            sys.exit(0)
-        if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "data" and parts[2] in {"libraries", "texts", "movies", "sounds", "volumes"}:
-            print(json.dumps({"ok": False, "error": f"不允许访问 bpy.data.{parts[2]}（文件/脚本资源由可信宿主管理）"}))
-            sys.exit(0)
-        if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "context" and parts[2] in {"preferences", "window_manager"}:
-            print(json.dumps({"ok": False, "error": f"不允许访问 bpy.context.{parts[2]}"}))
+        parts = resolve_parts(raw_attr(node))
+        err = check_bpy_path(parts)
+        if err:
+            print(json.dumps({"ok": False, "error": err}))
             sys.exit(0)
 
 print(json.dumps({"ok": True}))

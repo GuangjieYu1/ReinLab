@@ -5,6 +5,7 @@
  * 判定、路程、时间换算、修法全在 creative/ 里算，这里不推断。
  */
 
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
@@ -1142,11 +1143,12 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   app.post('/v1/creative/worlds/:dossierId/shots/:shotId/blender/render', async (c) => {
     const parsed = BlenderShotRenderBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 镜头渲染参数不符合要求。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
     const result = await renderShotWithBlender(
       {
         db: database,
         ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
-        ...(options.vault?.mesh2motion ? { mesh2motion: options.vault.mesh2motion } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
         ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
       },
       {
@@ -1174,11 +1176,12 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   app.post('/v1/creative/worlds/:dossierId/scenes/:sceneId/blender/render', async (c) => {
     const parsed = BlenderSceneRenderBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '整场 Blender 渲染参数需提供 workId。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
     const started = await startSceneBlenderRenderJob(
       {
         db: database,
         ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
-        ...(options.vault?.mesh2motion ? { mesh2motion: options.vault.mesh2motion } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
         ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
       },
       {

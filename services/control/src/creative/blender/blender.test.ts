@@ -23,7 +23,7 @@ import { buildPlaceBlenderScene } from './service';
 import { ApiFailure } from '../../api/errors';
 import { Database } from '../../db/database';
 import { applyMigrations } from '../../db/migrate';
-import { emptyDocument } from '../world';
+import { applyOps, emptyDocument } from '../world';
 import type { CreativeDocument } from '../world';
 import pg from 'pg';
 
@@ -50,11 +50,90 @@ describe('PRD 51 Batch 1 · Blender coords, guard & real build', () => {
     expect(topDown.lensMm).toBeGreaterThan(15);
   });
 
+  it('save_world / save_stage 局部改地点时不丢已有 place.blenderScene', () => {
+    const document = emptyDocument('测试');
+    const placeId = 'place-blender';
+    const scene = {
+      blendFileId: 'a'.repeat(40),
+      previewGlbFileId: 'b'.repeat(40),
+      scriptFileId: 'c'.repeat(40),
+      checkFileId: 'd'.repeat(40),
+      version: 3,
+      baseVersion: 2,
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      sourcePolyCount: 999,
+      previewPolyCount: 500,
+      bounds: { min: [0, 0, 0] as [number, number, number], max: [2, 3, 4] as [number, number, number] },
+      previewMaxBytes: 16 * 1024 * 1024,
+      previewBytes: 1234,
+    };
+    document.entities.push({
+      id: placeId,
+      kind: 'place',
+      name: '带原件的房间',
+      aliases: [],
+      origin: { basis: 'author', by: 'user' },
+      status: 'accepted',
+      workRefs: [],
+      place: {
+        level: 'room',
+        parentId: null,
+        geo: null,
+        geoCertainty: 'unlocated',
+        connects: [],
+        room: { outline: [[-2, -2], [2, -2], [2, 2], [-2, 2]], height: 3, origin: null, heading: 0 },
+        blenderScene: scene,
+      },
+    });
+
+    const partial = applyOps(
+      document,
+      [
+        {
+          op: 'entity.update',
+          id: placeId,
+          // save_world 只带局部 place，不带 blenderScene
+          patch: {
+            place: {
+              level: 'room',
+              parentId: null,
+              geo: null,
+              geoCertainty: 'unlocated',
+              connects: [],
+              room: { outline: [[-3, -3], [3, -3], [3, 3], [-3, 3]], height: 3.2, origin: null, heading: 0 },
+            },
+          },
+        },
+      ],
+      { actor: 'user' },
+    ).next;
+    expect(partial.entities[0]?.place?.blenderScene).toEqual(scene);
+
+    const staged = applyOps(
+      partial,
+      [
+        {
+          op: 'place.room.set',
+          placeId,
+          room: { outline: [[-4, -4], [4, -4], [4, 4], [-4, 4]], height: 2.8, origin: null, heading: 0 },
+        },
+      ],
+      { actor: 'user' },
+    ).next;
+    expect(staged.entities[0]?.place?.blenderScene).toEqual(scene);
+  });
+
   it('allows clean bpy/bmesh scripts and blocks forbidden modules/builtins/bpy.ops', async () => {
     await expect(
       validateBlenderScript(`
-import bpy, math
+import bpy, bmesh, math
+bpy.context.scene.unit_settings.system = 'METRIC'
 bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 1))
+mesh = bpy.data.meshes.new("Extra")
+obj = bpy.data.objects.new("Extra", mesh)
+bpy.context.scene.collection.objects.link(obj)
+values = []
+values.append(1)
 `),
     ).resolves.toBeUndefined();
 
@@ -62,10 +141,14 @@ bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 1))
     await expect(validateBlenderScript(`import os\nos.system('ls')`)).rejects.toThrow(/不允许导入模块/);
     await expect(validateBlenderScript(`open('/etc/passwd').read()`)).rejects.toThrow(/危险内置/);
     await expect(validateBlenderScript(`import bpy\nbpy.ops.wm.save_as_mainfile(filepath='/tmp/x.blend')`)).rejects.toThrow(/不允许/);
+    await expect(validateBlenderScript(`import bpy as b\nb.ops.wm.quit_blender()`)).rejects.toThrow(/不允许/);
+    await expect(validateBlenderScript(`from bpy import ops\nops.wm.quit_blender()`)).rejects.toThrow(/不允许/);
+    await expect(validateBlenderScript(`import bpy\no = bpy.ops\no.render.render()`)).rejects.toThrow(/不允许/);
     await expect(validateBlenderScript(`import bpy\nbpy.ops.image.open(filepath='/tmp/x.png')`)).rejects.toThrow(/不允许/);
     await expect(validateBlenderScript(`import bpy\nbpy.data.libraries.load('/tmp/x.blend')`)).rejects.toThrow(/受限属性|不允许/);
     await expect(validateBlenderScript(`import bpy\nprint(bpy.context.preferences.filepaths)`)).rejects.toThrow(/不允许/);
     await expect(validateBlenderScript(`x = ().__class__.__bases__[0].__subclasses__()`)).rejects.toThrow(/受限属性/);
+    await expect(validateBlenderScript(`x = __builtins__['__import__']('os')`)).rejects.toThrow(/双下划线|危险/);
   });
 
   it(

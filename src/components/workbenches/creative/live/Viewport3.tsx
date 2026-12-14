@@ -22,6 +22,7 @@ export type Scene3 = {
   /** PRD 51：地点的 Blender 低模代理 GLB（由全精度 .blend 自动减面导出）；存在时代替旧积木白模显示。 */
   blenderProxyUrl?: string | null;
   blenderVersion?: number;
+  blenderBounds?: { min: V3; max: V3 } | null;
   /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
   /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
   /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
@@ -592,11 +593,13 @@ export const Viewport3 = forwardRef<ViewportHandle, {
         ctx.fillStyle = d.id === p.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea';
         ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), q[0] + 6, q[1]);
       }
-      for (const q of p.scene.prims) {
-        if (!q.label) continue;
-        const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
-        ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
-        ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+      if (!p.scene.blenderProxyUrl) {
+        for (const q of p.scene.prims) {
+          if (!q.label) continue;
+          const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
+          ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
+          ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+        }
       }
       if (p.cam) {
         const e = p.cam;
@@ -655,7 +658,9 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   useEffect(request);
   // 看全部：按房间、部件、人偶的范围摆编辑视角
   useImperativeHandle(ref, () => ({ fit: () => {
-    const sc = P.current.scene, pts: V3[] = [...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[]), ...sc.dolls.map(d => d.at)];
+    const sc = P.current.scene;
+    const bPts: V3[] = sc.blenderProxyUrl && sc.blenderBounds ? [sc.blenderBounds.min, sc.blenderBounds.max] : [];
+    const pts: V3[] = [...bPts, ...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...(sc.blenderProxyUrl ? [] : sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[])), ...sc.dolls.map(d => d.at)];
     if (!pts.length) { orbit.current = { yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] }; request(); return; }
     const lo = [0, 1, 2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0, 1, 2].map(i => Math.max(...pts.map(p => p[i])));
     const size = Math.max(hi[0] - lo[0], hi[2] - lo[2], 4);

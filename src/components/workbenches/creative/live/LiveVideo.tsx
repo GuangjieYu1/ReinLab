@@ -349,6 +349,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     room,
     blenderProxyUrl,
     blenderVersion: blenderScene?.version ?? 0,
+    blenderBounds: blenderScene?.bounds ?? null,
     prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
     dolls,
     vaultModels,

@@ -6,6 +6,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -76,6 +77,14 @@ export function getSceneBlenderJob(account: string, dossier: string, jobId: stri
   return job;
 }
 
+function resolveFfmpegBin(preferred?: string): string {
+  if (preferred) return preferred;
+  for (const cand of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']) {
+    if (existsSync(cand)) return cand;
+  }
+  return 'ffmpeg';
+}
+
 function parseResultJson(stdout: string): Record<string, unknown> | null {
   const lines = stdout.split(/\r?\n/).reverse();
   for (const line of lines) {
@@ -128,6 +137,20 @@ export async function renderShotWithBlender(
     if (!place || !bs) {
       throw new ApiFailure('BLENDER_SCENE_NOT_FOUND', 409, '该镜头所在地点还没有 Blender 场景原件（可改走网页白模录预演）。');
     }
+    // 已有视频预演且显式 force=false 时直接返回现有预演，避免重复渲染
+    if (outputMode === 'video' && input.force === false && shot.preview?.url) {
+      return {
+        shortCircuit: {
+          shotId: shot.id,
+          shotN: shot.n,
+          engine: status.preferredEevee ?? 'BLENDER_EEVEE',
+          output: 'video' as const,
+          preview: shot.preview,
+          costCny: 0 as const,
+        },
+      };
+    }
+
     const blendFile = await readImage(client, { account: input.account, fileId: bs.blendFileId });
 
     // 解析公共库运镜关键帧
@@ -139,7 +162,7 @@ export async function renderShotWithBlender(
       }
     }
 
-    // 解析本镜所有人物的身高、衣色与动作资产（支持 Kimodo GLB）
+    // 事务内仅冻结元数据，外网/磁盘 Mesh2Motion 拉取移到事务外执行
     const castEntries: {
       entityId: string;
       name: string;
@@ -151,7 +174,7 @@ export async function renderShotWithBlender(
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
       kimodoGlbSrc?: string;
-      meshGlbBytes?: Uint8Array;
+      mesh2motionPlan?: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] };
     }[] = [];
 
     for (let idx = 0; idx < shot.cast.length; idx += 1) {
@@ -163,7 +186,7 @@ export async function renderShotWithBlender(
 
       let ownsRootMotion = false;
       let kimodoGlbSrc: string | undefined;
-      let meshGlbBytes: Uint8Array | undefined;
+      let mesh2motionPlan: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] } | undefined;
       if (member.motionVaultId && deps.vaultRoot) {
         const mAsset = await getVaultAsset(client, { account: input.account, id: member.motionVaultId }).catch(() => null);
         if (mAsset && mAsset.content.type === 'motion') {
@@ -171,15 +194,15 @@ export async function renderShotWithBlender(
             const glbPath = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
             ownsRootMotion = true;
             kimodoGlbSrc = glbPath;
-          } else if (mAsset.content.motion.engine === 'mesh2motion' && deps.mesh2motion) {
-            const rigName = mAsset.content.motion.rig;
-            const cat = await meshCatalog(deps.mesh2motion).catch(() => null);
-            const rigInfo = cat?.rigs.find((r) => r.rig === rigName);
-            const rel = rigInfo?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
-            if (rel) {
-              const mf = await meshFile(deps.mesh2motion, rel).catch(() => null);
-              if (mf?.bytes) meshGlbBytes = new Uint8Array(mf.bytes);
-            }
+          } else if (mAsset.content.motion.engine === 'mesh2motion') {
+            mesh2motionPlan = {
+              rig: mAsset.content.motion.rig,
+              steps: mAsset.content.motion.steps.map((s) => ({
+                slug: s.slug,
+                durationSec: s.durationSec,
+                speed: s.speed,
+              })),
+            };
           }
         }
       }
@@ -195,11 +218,12 @@ export async function renderShotWithBlender(
         pose: member.pose ?? 'stand',
         ownsRootMotion,
         ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
-        ...(meshGlbBytes ? { meshGlbBytes } : {}),
+        ...(mesh2motionPlan ? { mesh2motionPlan } : {}),
       });
     }
 
     return {
+      shortCircuit: null,
       shot,
       sceneVersion: bs.version,
       blendBytes: new Uint8Array(blendFile.bytes),
@@ -208,6 +232,42 @@ export async function renderShotWithBlender(
       prevPreviewId: shot.preview?.previewId ?? null,
     };
   });
+
+  if (frozen.shortCircuit) return frozen.shortCircuit;
+
+  // 1.5) 在数据库事务外拉取 Mesh2Motion 模型与动作段 GLB（命中本机缓存或按需拉取）
+  const resolvedMeshByActor = new Map<
+    number,
+    { modelBytes: Uint8Array; animSteps: { bytes: Uint8Array; durationSec: number; speed: number }[] }
+  >();
+  if (deps.mesh2motion && frozen.castEntries.some((c) => c.mesh2motionPlan)) {
+    const cat = await meshCatalog(deps.mesh2motion).catch(() => null);
+    if (cat) {
+      for (let i = 0; i < frozen.castEntries.length; i += 1) {
+        const plan = frozen.castEntries[i]?.mesh2motionPlan;
+        if (!plan) continue;
+        const rigInfo = cat.rigs.find((r) => r.rig === plan.rig);
+        const modelRel = rigInfo?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+        if (!rigInfo || !modelRel) continue;
+        const mf = await meshFile(deps.mesh2motion, modelRel).catch(() => null);
+        if (!mf?.bytes) continue;
+        const animSteps: { bytes: Uint8Array; durationSec: number; speed: number }[] = [];
+        for (const st of plan.steps) {
+          const clipInfo = rigInfo.clips.find((a) => a.slug === st.slug);
+          const clipRel = clipInfo?.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          if (!clipRel) continue;
+          const af = await meshFile(deps.mesh2motion, clipRel).catch(() => null);
+          if (af?.bytes) {
+            animSteps.push({ bytes: new Uint8Array(af.bytes), durationSec: st.durationSec, speed: st.speed });
+          }
+        }
+        // 仅在至少拿到一段真实动作轨时启用蒙皮 GLB，否则回退人偶避免 T-pose 滑行
+        if (animSteps.length > 0) {
+          resolvedMeshByActor.set(i, { modelBytes: new Uint8Array(mf.bytes), animSteps });
+        }
+      }
+    }
+  }
 
   // 2) 串行执行无头 Blender 渲染 + FFmpeg 压制 MP4
   const rendered = await enqueueBlenderJob(async () => {
@@ -238,10 +298,18 @@ export async function renderShotWithBlender(
           } catch {
             motion = { kind: 'mannequin' };
           }
-        } else if (c.meshGlbBytes) {
+        } else if (resolvedMeshByActor.has(i)) {
+          const rm = resolvedMeshByActor.get(i)!;
           const localGlb = join(workDir, `mesh_${i}.glb`);
-          await writeFile(localGlb, c.meshGlbBytes);
-          motion = { kind: 'glb', glbPath: localGlb };
+          await writeFile(localGlb, rm.modelBytes);
+          const animSteps = [];
+          for (let j = 0; j < rm.animSteps.length; j += 1) {
+            const st = rm.animSteps[j]!;
+            const animPath = join(workDir, `mesh_${i}_anim_${j}.glb`);
+            await writeFile(animPath, st.bytes);
+            animSteps.push({ glbPath: animPath, durationSec: st.durationSec, speed: st.speed });
+          }
+          motion = { kind: 'glb', glbPath: localGlb, animSteps };
         }
         specCast.push({
           name: c.name,
@@ -299,7 +367,7 @@ export async function renderShotWithBlender(
       // FFmpeg 将帧序列编码为兼容 Seedance 的 H.264/yuv420p MP4
       const mp4Path = join(outDir, 'previz.mp4');
       const framesPattern = join(outDir, 'frames', 'f_%04d.jpg');
-      const ffmpegBin = deps.ffmpegPath || 'ffmpeg';
+      const ffmpegBin = resolveFfmpegBin(deps.ffmpegPath);
       await execFileAsync(
         ffmpegBin,
         [

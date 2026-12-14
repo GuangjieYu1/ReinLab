@@ -33,10 +33,12 @@ import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
 import { buildPlaceBlenderScene, renderShotWithBlender } from './blender';
 import type { Shot } from '@reinlab/contracts';
+import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
 export type CompanionVaultDeps = {
   root: string;
   mirrorRoot: string;
+  mesh2motion?: Mesh2MotionDeps;
   /** download_video（~/ReinLab素材/）。 */
   download?: DownloadDeps;
   /** 测试可注入，不真的调 yt-dlp。 */
@@ -87,6 +89,8 @@ const ZERO_FEE = new Set([
   'vault_pull_video',
   'vault_quote_and_bind',
   'kimodo_synthesize',
+  'blender_build_scene',
+  'blender_render_preview',
   'record_scene_previews',
   'cut_scene',
 ]);
@@ -1040,13 +1044,21 @@ async function recordScenePreviews(ctx: CompanionToolContext, input: Record<stri
   const blenderShots = toRecord.filter((shot) => blenderPlaceIds.has(shot.placeId));
   const webglShots = toRecord.filter((shot) => !blenderPlaceIds.has(shot.placeId));
 
+  const blenderEngine: 'eevee' | 'cycles' = input.engine === 'cycles' ? 'cycles' : 'eevee';
+  const blenderOutput: 'video' | 'still' = input.output === 'still' ? 'still' : 'video';
+  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
   const blenderDone: string[] = [];
   const blenderFailed: string[] = [];
   for (const shot of blenderShots) {
     try {
       await renderShotWithBlender(
-        { db: ctx.db, vaultRoot: ctx.vault.root, ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}) },
-        { account: ctx.account, dossier: ctx.dossier, shotId: shot.id, output: 'video', force },
+        {
+          db: ctx.db,
+          vaultRoot: ctx.vault.root,
+          mesh2motion,
+          ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+        },
+        { account: ctx.account, dossier: ctx.dossier, shotId: shot.id, engine: blenderEngine, output: blenderOutput, force },
       );
       blenderDone.push(`镜 ${shot.n}`);
     } catch (err) {
@@ -1182,11 +1194,17 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
   const output = input.output === 'still' ? 'still' : 'video';
   const force = input.force === true;
 
+  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
   if (input.shotId) {
     const targets = resolveTargetShots(world.document, { shotId: input.shotId, workId: input.workId, sceneId: input.sceneId }, ctx.context);
     const shot = targets[0]!;
     const res = await renderShotWithBlender(
-      { db: ctx.db, vaultRoot: ctx.vault.root, ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}) },
+      {
+        db: ctx.db,
+        vaultRoot: ctx.vault.root,
+        mesh2motion,
+        ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+      },
       { account: ctx.account, dossier: ctx.dossier, shotId: shot.id, engine, output, force },
     );
     return {
@@ -1199,7 +1217,7 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
       step: `Blender 渲染镜 ${res.shotN}`,
     };
   }
-  return await recordScenePreviews(ctx, { ...input, force });
+  return await recordScenePreviews(ctx, { ...input, engine, output, force });
 }
 
 // ── 统一入口 ─────────────────────────────────────

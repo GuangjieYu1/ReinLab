@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import traceback
 
@@ -158,7 +159,7 @@ def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     imp_set = set(imported)
     top_nodes = [o for o in imported if o.parent not in imp_set]
 
-    # 在第 1 帧评估静止/首帧关节世界坐标，计算高度与最低脚底 Z
+    # 在第 1 帧评估静止/首帧关节世界坐标，计算高度、最低脚底 Z 与左右关节朝向校准
     scene.frame_set(1)
     bpy.context.view_layer.update()
     pts = [o.matrix_world.translation.copy() for o in imported]
@@ -171,17 +172,38 @@ def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     cx0 = sum(xs) / len(xs) if xs else 0.0
     cy0 = sum(ys) / len(ys) if ys else 0.0
 
-    # 创建两层根：outer_root 放世界 at/facing；norm_root 校尺与扣首帧偏移
+    # 校准首帧水平朝向到 Blender +Y（对应 Three.js facing=0 朝 -Z；右手系左侧应朝 -X 即角度 pi）
+    l_re = re.compile(r"(^|[_.\s])l($|[_.\s0-9])|left", re.I)
+    r_re = re.compile(r"(^|[_.\s])r($|[_.\s0-9])|right", re.I)
+    l_pts = [o.matrix_world.translation.copy() for o in imported if l_re.search(o.name)]
+    r_pts = [o.matrix_world.translation.copy() for o in imported if r_re.search(o.name)]
+    yaw_fix = 0.0
+    if l_pts and r_pts:
+        l_avg = sum(l_pts, Vector((0.0, 0.0, 0.0))) / len(l_pts)
+        r_avg = sum(r_pts, Vector((0.0, 0.0, 0.0))) / len(r_pts)
+        lat = l_avg - r_avg
+        if math.hypot(lat.x, lat.y) > 1e-4:
+            yaw_fix = math.pi - math.atan2(lat.y, lat.x)
+
+    # 先按世界高度找出最高关节（近似头部）
+    highest = max(imported, key=lambda o: o.matrix_world.translation.z)
+
+    # 三层根（与前端 stage-assets.ts root -> align -> shift -> inner 同构）：
+    # outer_root 放世界 at/facing；norm_root 负责朝向校准与缩放；shift_root 扣首帧偏移与贴地 Z=0
     outer_root = bpy.data.objects.new(f"__RL_KIMODO_OUTER_{name}", None)
     scene.collection.objects.link(outer_root)
     norm_root = bpy.data.objects.new(f"__RL_KIMODO_NORM_{name}", None)
     norm_root.parent = outer_root
+    norm_root.rotation_euler = (0.0, 0.0, yaw_fix)
     norm_root.scale = (scale_k, scale_k, scale_k)
-    norm_root.location = (-cx0 * scale_k, -cy0 * scale_k, -min_z * scale_k)
     scene.collection.objects.link(norm_root)
+    shift_root = bpy.data.objects.new(f"__RL_KIMODO_SHIFT_{name}", None)
+    shift_root.parent = norm_root
+    shift_root.location = (-cx0, -cy0, -min_z)
+    scene.collection.objects.link(shift_root)
 
     for top in top_nodes:
-        top.parent = norm_root
+        top.parent = shift_root
 
     # 为每个关节节点和父子连杆生成可见几何体（衣服主色 + 头部高光）
     cloth_mat = make_material(f"__RL_KCLOTH_{name}", rgb, 0.45)
@@ -189,8 +211,6 @@ def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     joint_r = 0.045 / max(0.2, scale_k)
     limb_r = 0.036 / max(0.2, scale_k)
 
-    # 找最高关节近似当头部
-    highest = max(imported, key=lambda o: o.matrix_world.translation.z)
     for node in imported:
         if node.type == "MESH":
             continue
@@ -226,13 +246,60 @@ def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     return outer_root
 
 
-def build_skinned_glb_rig(scene, name, glb_path, height_m, rgb):
-    """导入 Mesh2Motion 等带蒙皮 GLB 人物，校正高度与脚底 Z=0 并挂在 outer_root 下。"""
+def build_skinned_glb_rig(scene, name, glb_path, height_m, rgb, total_frames, fps, anim_steps=None):
+    """导入 Mesh2Motion 等带蒙皮 GLB 人物及动作轨，校正高度与脚底 Z=0 并挂在 outer_root 下。"""
     before = set(scene.objects)
     bpy.ops.import_scene.gltf(filepath=glb_path)
     imported = [o for o in scene.objects if o not in before]
     if not imported:
         return None
+
+    target_arm = next((o for o in imported if o.type == "ARMATURE"), None)
+    loaded_steps = []
+    if target_arm and anim_steps:
+        before_all_actions = set(bpy.data.actions)
+        for st in anim_steps:
+            apath = st.get("glbPath")
+            if not apath or not os.path.exists(apath):
+                continue
+            b_objs = set(scene.objects)
+            b_acts = set(bpy.data.actions)
+            try:
+                bpy.ops.import_scene.gltf(filepath=apath)
+            except Exception:
+                continue
+            new_acts = [a for a in bpy.data.actions if a not in b_acts]
+            for tmp_o in [o for o in scene.objects if o not in b_objs]:
+                bpy.data.objects.remove(tmp_o, do_unlink=True)
+            if new_acts:
+                loaded_steps.append((new_acts[0], st))
+        if loaded_steps:
+            ad = target_arm.animation_data_create()
+            if len(loaded_steps) == 1:
+                act = loaded_steps[0][0]
+                ad.action = act
+                if hasattr(ad, "action_slot") and getattr(act, "slots", None):
+                    ad.action_slot = act.slots[0]
+                rescale_new_actions(before_all_actions, total_frames)
+            else:
+                track = ad.nla_tracks.new()
+                track.name = f"__RL_M2M_{name}"
+                cursor = 1.0
+                for act, st in loaded_steps:
+                    span_f = max(2.0, float(st.get("durationSec", 1.5)) * float(fps))
+                    strip = track.strips.new(act.name, int(round(cursor)), act)
+                    if hasattr(strip, "action_slot") and getattr(act, "slots", None):
+                        strip.action_slot = act.slots[0]
+                    orig_len = max(1.0, strip.action_frame_end - strip.action_frame_start)
+                    spd = max(0.1, float(st.get("speed", 1.0)))
+                    strip.scale = max(0.05, (span_f / orig_len) / spd)
+                    strip.frame_end = cursor + span_f
+                    cursor += span_f
+        else:
+            # 指定了动作段但无有效动作轨：清理模型并回退到人偶避免静态 T-pose 滑行
+            for o in imported:
+                bpy.data.objects.remove(o, do_unlink=True)
+            return None
 
     imp_set = set(imported)
     top_nodes = [o for o in imported if o.parent not in imp_set]
@@ -348,7 +415,16 @@ def main():
                 root = None
         elif motion.get("kind") == "glb" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):
             try:
-                root = build_skinned_glb_rig(scene, name, motion["glbPath"], height_m, rgb)
+                root = build_skinned_glb_rig(
+                    scene,
+                    name,
+                    motion["glbPath"],
+                    height_m,
+                    rgb,
+                    total_frames,
+                    fps,
+                    anim_steps=motion.get("animSteps"),
+                )
             except Exception:
                 root = None
 
@@ -362,13 +438,20 @@ def main():
             root.rotation_euler = (0.0, 0.0, float(df["rotZ"]))
             root.keyframe_insert(data_path="location", frame=frame_no)
             root.keyframe_insert(data_path="rotation_euler", frame=frame_no)
-            if limbs and df.get("walking"):
-                phase = (i / float(fps)) * 2.0 * math.pi * 1.4
-                swing = math.radians(24.0) * math.sin(phase)
-                limbs["leg_L"].rotation_euler = (swing, 0, 0)
-                limbs["leg_R"].rotation_euler = (-swing, 0, 0)
-                limbs["arm_L"].rotation_euler = (-swing * 0.7, 0, 0)
-                limbs["arm_R"].rotation_euler = (swing * 0.7, 0, 0)
+            if limbs:
+                if df.get("walking"):
+                    phase = (i / float(fps)) * 2.0 * math.pi * 1.4
+                    swing = math.radians(24.0) * math.sin(phase)
+                    limbs["leg_L"].rotation_euler = (swing, 0, 0)
+                    limbs["leg_R"].rotation_euler = (-swing, 0, 0)
+                    limbs["arm_L"].rotation_euler = (-swing * 0.7, 0, 0)
+                    limbs["arm_R"].rotation_euler = (swing * 0.7, 0, 0)
+                else:
+                    leg_rest = math.radians(82) if pose == "sit" else 0.0
+                    limbs["leg_L"].rotation_euler = (leg_rest, 0, 0)
+                    limbs["leg_R"].rotation_euler = (leg_rest, 0, 0)
+                    limbs["arm_L"].rotation_euler = (0, 0, 0)
+                    limbs["arm_R"].rotation_euler = (0, 0, 0)
                 for lb in limbs.values():
                     lb.keyframe_insert(data_path="rotation_euler", frame=frame_no)
 
