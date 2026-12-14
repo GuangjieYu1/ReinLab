@@ -157,6 +157,39 @@ export async function addWebRef(
   return refImageOf(created);
 }
 
+export async function updateRefBinding(
+  client: Client,
+  input: {
+    account: string;
+    dossier: string;
+    id: string;
+    kind?: "same-spot" | "style";
+    stopId?: string | null;
+  },
+): Promise<RefImage> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.id))
+    throw new ApiFailure("REF_NOT_FOUND", 404, "找不到这张参考图。");
+  const row = (
+    await client.query(
+      `update explore_ref
+          set kind = coalesce($4, kind),
+              stop_id = case when $5::boolean then $6 else stop_id end
+        where account_id=$1 and dossier_id=$2 and id=$3 and removed_at is null
+        returning id,dossier_id,origin,kind,image_path,page_url,page_title,author,platform,taken_at,stop_id`,
+      [
+        input.account,
+        input.dossier,
+        input.id,
+        input.kind ?? null,
+        input.stopId !== undefined,
+        input.stopId ?? null,
+      ],
+    )
+  ).rows[0];
+  if (!row) throw new ApiFailure("REF_NOT_FOUND", 404, "找不到这张参考图。");
+  return refImageOf(row);
+}
+
 export async function removeRef(
   client: Client,
   storage: ExploreStorage | undefined,

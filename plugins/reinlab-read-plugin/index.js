@@ -323,16 +323,55 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_route",
         description:
-          "两个停留点（或两组坐标）之间的真实步行路线与用时。给 fromStopId/toStopId 用计划里的点；也可以直接给 from/to 的 [经度, 纬度]。拿不到就返回 unavailable 和原因，别拿直线距离当步行路线。",
+          "用高德真实路网估算两点或多点串联的真实距离、耗时和打车参考费。支持三种方式：" +
+          "1) 多点串联（最多 18 个点，高德原生 waypoints 一次算全程 + 逐段明细）：传 stopIds 或 points:[{name, at:[经度,纬度]}]；" +
+          "2) 带途经点的起终点：传 from/to + waypoints:[[经度,纬度],...]；" +
+          "3) 两点之间：传 fromStopId/toStopId 或 from/to。" +
+          "mode 支持 auto（默认：≤2km 步行，>2km 打车/驾车）、walking、driving、transit（公交/地铁，建议带 city）。拿不到会返回 unavailable 和原因，别拿直线距离硬猜耗时。",
         parameters: {
-          fromStopId: { type: "string", description: "起点停留点 id。" },
-          toStopId: { type: "string", description: "终点停留点 id。" },
-          from: { type: "array", items: { type: "number" }, description: "起点 [经度, 纬度]（不用停留点时）。" },
-          to: { type: "array", items: { type: "number" }, description: "终点 [经度, 纬度]。" },
+          mode: { type: "string", description: "auto（默认）| walking | driving | transit。" },
+          stopIds: {
+            type: "array",
+            items: { type: "string" },
+            description: "多点串联：按顺路次序排列的停留点 id 列表（2–18 个）。",
+          },
+          points: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+            description: "多点串联（还未入计划的候选点）：[{name, at:[经度,纬度]}]，最多 18 个。",
+          },
+          waypoints: {
+            type: "array",
+            items: { type: "array", items: { type: "number" } },
+            description: "可选途经点坐标 [[经度,纬度], ...]（最多 16 个），与 from/to 搭配。",
+          },
+          city: { type: "string", description: "可选城市名（transit 公交/地铁模式用，如「大连」）。" },
+          fromStopId: { type: "string", description: "两点模式：起点停留点 id。" },
+          toStopId: { type: "string", description: "两点模式：终点停留点 id。" },
+          from: { type: "array", items: { type: "number" }, description: "两点模式：起点 [经度, 纬度]。" },
+          to: { type: "array", items: { type: "number" }, description: "两点模式：终点 [经度, 纬度]。" },
         },
         output,
         async execute(args) {
           return unwrap(await call("explore", "route", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_read_link",
+        description:
+          "读取用户贴来的小红书 / B站 / 马蜂窝 / 携程等攻略原文与配图，并自动把抓到的实拍参考图存进本档案（返回 savedRefs 的 id，可直接绑到 stop.refs）。B站走公开接口；小红书等页面复用用户本机已登录的素材浏览器配置。若遇到登录墙或人机验证会如实返回 needsLogin/captchaBlocked，绝不绕过——此时直接告知用户在本地素材浏览器登录一次或把截图拖进输入框即可。",
+        parameters: {
+          url: { type: "string", required: true, description: "用户提供的攻略或视频链接（http/https）。" },
+          saveImages: { type: "boolean", description: "是否自动把帖子里的实拍图存成档案参考图（默认 true）。" },
+          maxImages: { type: "number", description: "最多保存几张实拍图（默认 3，上限 6）。" },
+          stopId: { type: "string", description: "可选：若已知对应停留点 id，直接绑上去。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "read_link", args));
         },
       }),
     );
@@ -383,9 +422,10 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_ref_add",
         description:
-          "把网上找到的参考图收进这份档案：服务端抄一份副本（页面和计划书都能稳定显示），同时保留原网页、作者、平台和出处时间。可以直接给图片地址，也可以给带图的网页（会读页面的分享图）。拿不到图时只记来源并告诉你原因，这时照实跟用户说「只有链接」，不要拿别的图顶替。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
+          "把网上找到的参考图收进这份档案，或把用户刚上传/拖进来的参考图（传 refId）改标为同机位实拍并绑到停留点。服务端抄一份副本（页面和计划书都能稳定显示），同时保留原网页、作者、平台和出处时间。拿不到图时只记来源并告诉你原因，这时照实跟用户说「只有链接」，不要拿别的图顶替。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
         parameters: {
-          url: { type: "string", required: true, description: "图片地址或带图的网页地址（http/https）。" },
+          url: { type: "string", description: "图片地址或带图的网页地址（http/https）；改已有参考图时可不传，改传 refId。" },
+          refId: { type: "string", description: "可选：用户已上传/拖进来的参考图 id（用来把它改标为 same-spot 并绑到 stopId）。" },
           kind: { type: "string", description: "same-spot | style。" },
           stopId: { type: "string", description: "关联到哪个停留点（可选）。" },
           author: { type: "string", description: "作者，知道才填。" },

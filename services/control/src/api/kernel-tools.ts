@@ -9,12 +9,13 @@ import { paperHandle } from "../mcp/papers";
 import { announceDossierChanged, nameFromPaper, publishAccountEvent } from "../dossier/service";
 import { applyOps, loadPlan, readPlan, stopCenter, weatherView, type OpsOutcome } from "../explore/service";
 import { createProfile, deleteProfile, listProfiles, updateProfile } from "../explore/profiles";
-import { addWebRef, fetchWebRef, listRefs, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
+import { addWebRef, fetchWebRef, listRefs, updateRefBinding, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
+import { readExploreLink } from "../explore/link-reader";
 import { reviewTool, REVIEW_TOOLS } from "../explore/review-tools";
 import { cameraPointOf, computeStopLight2For, loadScene } from "../explore/light-job";
 import type { PhotoStore } from "../explore/photo-store";
 import type { PhotoReader } from "../explore/photo-reader";
-import { searchPlaces, stopPoint, walkingRoute } from "../explore/providers";
+import { drivingRoute, multiStopRoute, searchPlaces, stopPoint, transitRoute, walkingRoute } from "../explore/providers";
 import { computeStopLight } from "../explore/terrain";
 import { planUsage } from "../explore/usage";
 import { prepareBook, type BookPlan } from "../explore/book-job";
@@ -188,6 +189,7 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "usage",
     "book",
     "ref_add",
+    "read_link",
     "places",
     "route",
     "light",
@@ -1108,40 +1110,183 @@ async function exploreTool(
   }
   if (input.tool === "route") {
     const current = await readPlan(client, input.account, input.dossier);
+    const tz = current.plan.destination?.timezone ?? null;
+    const rawMode = typeof args.mode === "string" ? args.mode : "auto";
+    const mode: "auto" | "walking" | "driving" | "transit" =
+      rawMode === "walking" || rawMode === "driving" || rawMode === "transit" ? rawMode : "auto";
+    const city = typeof args.city === "string" ? args.city : current.plan.destination?.name;
     const stopOf = (id: unknown) =>
       current.plan.stops.find((stop) => stop.id === String(id ?? "")) ?? null;
+
+    // 1) 多点串联路径（stopIds / points / waypoints）：交给高德原生多途经点估算总车程与逐段明细
+    const multiPoints: { name: string; at: [number, number] }[] = [];
+    if (Array.isArray(args.stopIds) && args.stopIds.length >= 2) {
+      for (const sid of args.stopIds) {
+        const st = stopOf(sid);
+        const pt = st ? stopPoint(st) : null;
+        if (st && pt) multiPoints.push({ name: st.name, at: pt });
+      }
+    } else if (Array.isArray(args.points) && args.points.length >= 2) {
+      args.points.forEach((raw: any, i: number) => {
+        const at = Array.isArray(raw?.at) ? raw.at : Array.isArray(raw) ? raw : null;
+        if (at && at.length >= 2 && Number.isFinite(Number(at[0])) && Number.isFinite(Number(at[1]))) {
+          multiPoints.push({
+            name: typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : `点${i + 1}`,
+            at: [Number(at[0]), Number(at[1])],
+          });
+        }
+      });
+    } else if (Array.isArray(args.waypoints) && args.waypoints.length > 0) {
+      const fromStop = stopOf(args.fromStopId);
+      const toStop = stopOf(args.toStopId);
+      const from = fromStop ? stopPoint(fromStop) : (args.from as [number, number] | undefined);
+      const to = toStop ? stopPoint(toStop) : (args.to as [number, number] | undefined);
+      if (from && to && Array.isArray(from) && Array.isArray(to)) {
+        multiPoints.push({ name: fromStop?.name ?? "起点", at: from });
+        args.waypoints.forEach((wp: any, i: number) => {
+          if (Array.isArray(wp) && wp.length >= 2 && Number.isFinite(Number(wp[0])) && Number.isFinite(Number(wp[1]))) {
+            multiPoints.push({ name: `途经${i + 1}`, at: [Number(wp[0]), Number(wp[1])] });
+          }
+        });
+        multiPoints.push({ name: toStop?.name ?? "终点", at: to });
+      }
+    }
+
+    if (multiPoints.length >= 2) {
+      const summary = await multiStopRoute({
+        points: multiPoints,
+        mode,
+        city,
+        timezone: tz,
+      });
+      return { status: 200, body: { result: summary } };
+    }
+
+    // 2) 两点路线（兼容旧调用；默认 mode="auto" 在跨区 > 2 km 时自动切高德打车/驾车）
     const fromStop = stopOf(args.fromStopId);
     const toStop = stopOf(args.toStopId);
     const from = fromStop ? stopPoint(fromStop) : (args.from as [number, number] | undefined);
     const to = toStop ? stopPoint(toStop) : (args.to as [number, number] | undefined);
     if (!from || !to || !Array.isArray(from) || !Array.isArray(to))
-      throw new ApiFailure("INVALID_INPUT", 400, "要给两个停留点，或两组 [经度, 纬度]。");
-    const walk = await walkingRoute({
-      from,
-      to,
-      timezone: current.plan.destination?.timezone ?? null,
-    });
+      throw new ApiFailure("INVALID_INPUT", 400, "要给至少两个停留点（stopIds / points），或两组 [经度, 纬度]。");
+
+    const effectiveMode: "walking" | "driving" | "transit" =
+      mode === "auto"
+        ? Math.hypot((from[0] - to[0]) * 85000, (from[1] - to[1]) * 111000) <= 2000
+          ? "walking"
+          : "driving"
+        : mode;
+    const leg =
+      effectiveMode === "walking"
+        ? await walkingRoute({ from, to, timezone: tz })
+        : effectiveMode === "transit"
+          ? await transitRoute({ from, to, city, timezone: tz })
+          : await drivingRoute({ from, to, timezone: tz });
     return {
       status: 200,
       body: {
         result:
-          walk.state === "ok"
+          leg.state === "ok"
             ? {
                 state: "ok",
-                distanceM: walk.distanceM,
-                durationS: walk.durationS,
-                minutes: Math.round(walk.durationS / 60),
-                source: walk.source,
-                geometry: { type: "LineString", coordinates: walk.geometry },
+                mode: leg.mode ?? effectiveMode,
+                distanceM: leg.distanceM,
+                durationS: leg.durationS,
+                minutes: Math.round(leg.durationS / 60),
+                ...(leg.taxiCostCny != null ? { taxiCostCny: leg.taxiCostCny } : {}),
+                source: leg.source,
+                geometry: { type: "LineString", coordinates: leg.geometry },
               }
-            : { state: "unavailable", reason: walk.reason },
+            : { state: "unavailable", mode: effectiveMode, reason: leg.reason },
+      },
+    };
+  }
+  if (input.tool === "read_link") {
+    const target = String(args.url ?? "").trim();
+    if (!target) throw new ApiFailure("LINK_URL_REQUIRED", 400, "需要一个 http / https 攻略或帖子链接。");
+    const saveImages = args.saveImages !== false;
+    const maxImages = Math.max(0, Math.min(6, Number(args.maxImages ?? 3) || 3));
+    const stopId = typeof args.stopId === "string" && args.stopId ? args.stopId : null;
+    const read = await readExploreLink({ url: target, saveImages, maxImages });
+    if (!read.ok) {
+      return {
+        status: 200,
+        body: {
+          result: {
+            ok: false,
+            url: read.url,
+            platform: read.platform,
+            ...(read.needsLogin ? { needsLogin: true } : {}),
+            ...(read.captchaBlocked ? { captchaBlocked: true } : {}),
+            message: read.message,
+          },
+        },
+      };
+    }
+    const savedRefs: Array<{ id: string; hasImage: boolean; pageTitle?: string; platform?: string }> = [];
+    if (saveImages && read.downloadedImages.length > 0) {
+      for (const img of read.downloadedImages) {
+        const ref = await addWebRef(client, deps.storage, {
+          account: input.account,
+          dossier: input.dossier,
+          kind: "same-spot",
+          stopId,
+          pageUrl: read.finalUrl,
+          pageTitle: read.title || null,
+          author: read.author,
+          platform: read.platform,
+          image: { bytes: img.bytes, mime: img.mime },
+        });
+        savedRefs.push({
+          id: ref.id,
+          hasImage: Boolean(ref.image),
+          ...(ref.page?.title ? { pageTitle: ref.page.title } : {}),
+          ...(ref.platform ? { platform: ref.platform } : {}),
+        });
+      }
+    }
+    return {
+      status: 200,
+      body: {
+        result: {
+          ok: true,
+          url: read.finalUrl,
+          platform: read.platform,
+          title: read.title,
+          author: read.author,
+          text: read.text,
+          imageCount: read.imageUrls.length,
+          savedRefs,
+          sourceNote: read.sourceNote,
+        },
       },
     };
   }
   if (input.tool === "ref_add") {
-    // 网上找到的参考图：抄一份副本进档案，同时保留原网页与作者/平台。
+    // 1) 给用户已经拖进来的参考图改标记（style → same-spot）或绑定到某个停留点，免重复下载
+    const existingRefId = typeof args.refId === "string" ? args.refId.trim() : "";
+    if (existingRefId) {
+      const ref = await updateRefBinding(client, {
+        account: input.account,
+        dossier: input.dossier,
+        id: existingRefId,
+        ...(args.kind === "same-spot" || args.kind === "style" ? { kind: args.kind } : {}),
+        ...(typeof args.stopId === "string" ? { stopId: args.stopId || null } : {}),
+      });
+      return {
+        status: 200,
+        body: {
+          result: {
+            ref,
+            updated: true,
+            ...(ref.stopId ? { stopIds: [ref.stopId] } : {}),
+          },
+        },
+      };
+    }
+    // 2) 网上找到的参考图：抄一份副本进档案，同时保留原网页与作者/平台。
     const target = String(args.url ?? args.pageUrl ?? "").trim();
-    if (!target) throw new ApiFailure("REF_URL_REQUIRED", 400, "需要一个图片或网页链接。");
+    if (!target) throw new ApiFailure("REF_URL_REQUIRED", 400, "需要一个图片或网页链接，或已有参考图 refId。");
     const material = await fetchWebRef(target, { transport: deps.refTransport });
     const ref = await addWebRef(client, deps.storage, {
       account: input.account,

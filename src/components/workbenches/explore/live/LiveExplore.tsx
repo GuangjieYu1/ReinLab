@@ -761,6 +761,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
           context={{ label: viewingLabel(viewing), kind: viewingKind(viewing), muted: ctxMuted, onToggle: () => setCtxMuted(v => !v) }}
           commandOptions={commands} onCommand={runCommand}
           suggestions={[
+            { id: 'guide', label: '贴攻略/链接排路线', fill: '这是我找的攻略链接/机位清单和参考图，请帮我核对真实路程与耗时，判断能不能全拍完，给出顺路顺序或取舍建议，并把参考图绑到对应机位：\n' },
             { id: 'feel', label: '我贴几张参考图', fill: '这是我想要的感觉：' },
             ...(stop ? [{ id: 'when', label: `「${stop.name}」几点拍最好`, onClick: () => send(`「${stop.name}」几点拍最好？`) }] : []),
             { id: 'weather', label: '天气会影响哪些点', onClick: () => send('现在的预报会影响哪些停留点？') },

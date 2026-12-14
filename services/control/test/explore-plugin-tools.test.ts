@@ -22,6 +22,7 @@ const EXPECTED_EXPLORE_TOOLS = [
   "explore_profile_write",
   "explore_refs",
   "explore_ref_add",
+  "explore_read_link",
   "explore_usage",
   "explore_book",
   "explore_places",

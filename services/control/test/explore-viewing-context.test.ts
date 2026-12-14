@@ -4,6 +4,8 @@ import { registerKernelRuns, viewingLine, composeExplorePrompt, summarizeUserOps
 import { composeDelegationPrompt } from "../src/swarm/delegation";
 import { extractHtmlImageCandidates } from "../src/explore/refs";
 import { enrichBuildingsWithGba, gbaTileName } from "../src/explore/gba";
+import { detectPlatform, readExploreLink } from "../src/explore/link-reader";
+import { configureGeoProviders, drivingRoute, multiStopRoute } from "../src/explore/providers";
 import type { ApiEnv } from "../src/api/context";
 
 const ACCOUNT = "00000000-0000-4000-8000-000000000001";
@@ -179,5 +181,77 @@ describe("探索台命令与正在看上下文", () => {
     expect(res.buildings[0].basis).toContain("GlobalBuildingAtlas LoD1");
     expect(res.buildings[1]).toMatchObject({ heightM: 32, heightSource: "tag" });
     expect(res.buildings[2]).toMatchObject({ id: "gba/extra-1", heightM: 48.5, heightSource: "gba" });
+  });
+
+  it("multiStopRoute 调高德原生 waypoints 驾车并按距离自动切步行/打车，detectPlatform 识别平台且拦截内网链接", async () => {
+    const seenUrls: string[] = [];
+    configureGeoProviders({
+      amapKey: "test-key",
+      orsKey: null,
+      transport: async (url) => {
+        seenUrls.push(url);
+        if (url.includes("/v3/direction/driving")) {
+          const hasWaypoints = url.includes("waypoints=");
+          return new Response(
+            JSON.stringify({
+              status: "1",
+              route: {
+                taxi_cost: hasWaypoints ? "48" : "22",
+                paths: [{ distance: hasWaypoints ? "16500" : "8200", duration: hasWaypoints ? "1800" : "900", steps: [] }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: "1",
+            route: {
+              paths: [
+                {
+                  distance: "850",
+                  duration: "660",
+                  steps: [{ polyline: "121.698,38.888;121.701,38.892" }],
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    try {
+      const single = await drivingRoute({
+        from: [121.588, 38.882],
+        to: [121.688, 38.921],
+        waypoints: [[121.668, 38.890]],
+      });
+      expect(single.state).toBe("ok");
+      if (single.state === "ok") {
+        expect(single.taxiCostCny).toBe(48);
+        expect(single.distanceM).toBe(16500);
+      }
+      expect(seenUrls.some((u) => u.includes("/v3/direction/driving") && u.includes("waypoints="))).toBe(true);
+
+      const multi = await multiStopRoute({
+        points: [
+          { name: "星海广场", at: [121.588, 38.882] },
+          { name: "棒棰岛", at: [121.698, 38.888] },
+          { name: "棒棰岛北滩", at: [121.701, 38.892] },
+        ],
+        mode: "auto",
+      });
+      expect(multi.amapWaypointsSummary).toEqual({ distanceM: 16500, durationMin: 30, taxiCostCny: 48 });
+      expect(multi.legs).toHaveLength(2);
+      expect(multi.legs[0].mode).toBe("driving");
+      expect(multi.legs[1].mode).toBe("walking");
+    } finally {
+      configureGeoProviders({ amapKey: null, orsKey: null });
+    }
+
+    expect(detectPlatform("https://www.xiaohongshu.com/explore/abc")).toBe("小红书");
+    expect(detectPlatform("https://b23.tv/xyz")).toBe("B站");
+    expect(detectPlatform("https://www.mafengwo.cn/i/123.html")).toBe("马蜂窝");
+    await expect(readExploreLink({ url: "http://127.0.0.1:3005/secret" })).rejects.toThrow(/本机或内网/);
   });
 });
