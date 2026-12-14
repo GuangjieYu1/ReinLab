@@ -745,98 +745,102 @@ export async function runTake(
   });
   const { state, take, shot, prims, versions, resolved, sceneText, eventTimes } = context;
   try {
-    // 1) 预演 webm → mp4
-    const previewUrl = shot.preview?.url;
-    if (!previewUrl) throw new Error('这一镜没有预演片段。');
-    const fileId = previewUrl.split('/').pop() ?? '';
-    const preview = await db.withAccount(account, (client) => readImage(client, { account, fileId }));
-    const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes), shot.durationSec);
-    // 2) 上传 TOS 拿签名链接
-    if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
-    const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
-    const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
-    // 3) 参考图：GET 明牌与提交共用同一次解析；按编号顺序读字节，失效就中断，避免错号发片
-    const refImages = await db.withAccount(account, (client) => readTakeRefImages(client, account, resolved.refs));
-    const cast: {
-      name: string;
-      index: number | null;
-      imageIndexes: number[];
-      color: string;
-      at: [number, number, number];
-      to?: [number, number, number] | null;
-      facing?: number;
-      inFrame: boolean;
-    }[] = [];
-    for (let index = 0; index < resolved.cast.length; index += 1) {
-      const member = resolved.cast[index]!;
-      const shotMember = shot.cast[index]!;
-      // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
-      let colorRgb: RGB = fallbackClothColor(member.entityId, index);
-      if (member.source === 'portrait' && member.thumbs.length) {
-        const image = refImages[member.thumbs[0]!.index - 1];
-        if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
+    let taskId = take.state === 'generating' && take.taskId ? take.taskId : '';
+    if (!taskId) {
+      // 1) 预演 webm → mp4
+      const previewUrl = shot.preview?.url;
+      if (!previewUrl) throw new Error('这一镜没有预演片段。');
+      const fileId = previewUrl.split('/').pop() ?? '';
+      const preview = await db.withAccount(account, (client) => readImage(client, { account, fileId }));
+      const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes), shot.durationSec);
+      // 2) 上传 TOS 拿签名链接
+      if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
+      const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
+      const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
+      // 3) 参考图：GET 明牌与提交共用同一次解析；按编号顺序读字节，失效就中断，避免错号发片
+      const refImages = await db.withAccount(account, (client) => readTakeRefImages(client, account, resolved.refs));
+      const cast: {
+        name: string;
+        index: number | null;
+        imageIndexes: number[];
+        color: string;
+        at: [number, number, number];
+        to?: [number, number, number] | null;
+        facing?: number;
+        inFrame: boolean;
+      }[] = [];
+      for (let index = 0; index < resolved.cast.length; index += 1) {
+        const member = resolved.cast[index]!;
+        const shotMember = shot.cast[index]!;
+        // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
+        let colorRgb: RGB = fallbackClothColor(member.entityId, index);
+        if (member.source === 'portrait' && member.thumbs.length) {
+          const image = refImages[member.thumbs[0]!.index - 1];
+          if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
+        }
+        cast.push({
+          name: member.name,
+          index: member.thumbs[0]?.index ?? null,
+          imageIndexes: member.thumbs.map((thumb) => thumb.index),
+          color: colorName(colorRgb),
+          at: shotMember.at as [number, number, number],
+          to: (shotMember.to ?? null) as [number, number, number] | null,
+          facing: shotMember.facing,
+          inFrame: member.inFrame,
+        });
       }
-      cast.push({
-        name: member.name,
-        index: member.thumbs[0]?.index ?? null,
-        imageIndexes: member.thumbs.map((thumb) => thumb.index),
-        color: colorName(colorRgb),
-        at: shotMember.at as [number, number, number],
-        to: (shotMember.to ?? null) as [number, number, number] | null,
-        facing: shotMember.facing,
-        inFrame: member.inFrame,
+
+      const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
+      const visiblePrims = prims.filter((prim) => {
+        if ((prim as { from?: string }).from === 'shell') return false;
+        const c = (prim as { c?: [number, number, number] }).c;
+        return !c || primInView(shot.camera as never, c);
+      });
+      const contradictions = contradictionsOf(
+        { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
+        prims,
+      );
+      const prompt = promptOfTake({
+        shot,
+        prims,
+        cast,
+        visiblePrims,
+        artStyle: resolved.artStyle,
+        doors: doors.length ? ['南墙正中（镜头背后）'] : [],
+        lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
+        sceneRefIndex: resolved.sceneRefIndex,
+        dropAction: contradictions.length > 0,
+      });
+      // 4) 提交 + 轮询
+      const submitted = await submitSeedance(seedance, {
+        prompt,
+        refImages,
+        referenceVideoUrl: videoUrl,
+        resolution: take.resolution,
+        durationSec: take.durationSec,
+      });
+      taskId = submitted.taskId;
+      await patchTake(db, account, dossier, takeId, {
+        state: 'generating',
+        provider: 'volcengine-ark',
+        model: seedance.model ?? 'doubao-seedance-2-0-260128',
+        taskId,
+        basis: {
+          ...take.basis,
+          // 旧结构只容纳 01 立绘版本：按实际入选的立绘填；04 图靠 prompt 里的图号表达
+          refImages: resolved.cast
+            .filter((member) => member.source === 'portrait' && member.thumbs.length > 0)
+            .map((member) => ({ assetVersionId: (versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
+          prompt,
+          mode: 'reference_video',
+        },
       });
     }
-
-    const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
-    const visiblePrims = prims.filter((prim) => {
-      if ((prim as { from?: string }).from === 'shell') return false;
-      const c = (prim as { c?: [number, number, number] }).c;
-      return !c || primInView(shot.camera as never, c);
-    });
-    const contradictions = contradictionsOf(
-      { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
-      prims,
-    );
-    const prompt = promptOfTake({
-      shot,
-      prims,
-      cast,
-      visiblePrims,
-      artStyle: resolved.artStyle,
-      doors: doors.length ? ['南墙正中（镜头背后）'] : [],
-      lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
-      sceneRefIndex: resolved.sceneRefIndex,
-      dropAction: contradictions.length > 0,
-    });
-    // 4) 提交 + 轮询
-    const submitted = await submitSeedance(seedance, {
-      prompt,
-      refImages,
-      referenceVideoUrl: videoUrl,
-      resolution: take.resolution,
-      durationSec: take.durationSec,
-    });
-    await patchTake(db, account, dossier, takeId, {
-      state: 'generating',
-      provider: 'volcengine-ark',
-      model: seedance.model ?? 'doubao-seedance-2-0-260128',
-      taskId: submitted.taskId,
-      basis: {
-        ...take.basis,
-        // 旧结构只容纳 01 立绘版本：按实际入选的立绘填；04 图靠 prompt 里的图号表达
-        refImages: resolved.cast
-          .filter((member) => member.source === 'portrait' && member.thumbs.length > 0)
-          .map((member) => ({ assetVersionId: (versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
-        prompt,
-        mode: 'reference_video',
-      },
-    });
-    let result = await pollSeedance(seedance, submitted.taskId);
+    let result = await pollSeedance(seedance, taskId);
     const started = Date.now();
     while (result.state === 'running' && Date.now() - started < 12 * 60 * 1000) {
       await new Promise((done) => setTimeout(done, 8000));
-      result = await pollSeedance(seedance, submitted.taskId);
+      result = await pollSeedance(seedance, taskId);
     }
     if (result.state === 'failed') throw new Error(result.error);
     if (result.state === 'running') throw new Error('等太久还没出（超过 12 分钟）。');

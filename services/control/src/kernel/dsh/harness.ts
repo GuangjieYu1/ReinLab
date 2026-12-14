@@ -22,5 +22,6 @@ export const SHIM_MODULE = resolve(dirname(new URL(import.meta.url).pathname), "
 
 /** The real SDK client, narrowed to the driver's interface. */
 export function createHarnessFactory(): HarnessFactory {
-  return (options) => new DeepSeekHarness(options as never) as unknown as HarnessLike;
+  return (options) =>
+    new DeepSeekHarness({ initializeTimeoutMs: 60_000, ...options } as never) as unknown as HarnessLike;
 }

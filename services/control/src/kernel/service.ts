@@ -273,7 +273,14 @@ export class KernelService {
       const leased = await leaseSession(client, { account, dossier: dossierId, sessionId, run: runId });
       if (!leased)
         throw new ApiFailure("SESSION_BUSY", 409, "这段会话还在被上一次运行占用，请稍后再试。");
-      await client.query("update run set state='running' where id=$1 and account_id=$2", [runId, account]);
+      await client.query(
+        `update run
+            set state='running',
+                ended_at=null,
+                input=coalesce(input, '{}'::jsonb) || jsonb_build_object('_ownerPid', $3::int, '_runStartedAt', now())
+          where id=$1 and account_id=$2`,
+        [runId, account, process.pid],
+      );
       await client.query(
         "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state) values($1,$2,$3,$4,'running')",
         [account, dossierId, runId, sessionId],

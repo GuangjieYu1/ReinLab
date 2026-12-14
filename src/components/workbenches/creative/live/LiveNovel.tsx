@@ -80,7 +80,11 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
     await Promise.all([loadWork(idRef.current), loadProposals()]);
   }, [adapter, loadWork, loadProposals, snapshot.world.id]);
   useEffect(() => { void refresh().catch(e => setError(e.message)); }, [refresh]);
-  useEffect(() => { setWork(null); setSelected([]); setRange(null); void loadWork(workId).catch(e => setError(e.message)); }, [workId, loadWork]);
+  useEffect(() => {
+    if (workRef.current?.id !== workId) setWork(null);
+    setSelected([]); setRange(null);
+    void loadWork(workId).catch(e => setError(e.message));
+  }, [workId, loadWork]);
   useEffect(() => {
     let timer: number | undefined;
     const stop = adapter.subscribe(snapshot.cursor, ev => {
