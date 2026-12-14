@@ -153,12 +153,31 @@ describe("探索台命令与正在看上下文", () => {
       [
         { minLng: 121.6879, minLat: 38.9199, maxLng: 121.6883, maxLat: 38.9202, heightM: 24.4, variance: 4 },
         { minLng: 121.6884, minLat: 38.9199, maxLng: 121.6888, maxLat: 38.9202, heightM: 99, variance: 1 },
+        {
+          id: "extra-1",
+          minLng: 121.691,
+          minLat: 38.921,
+          maxLng: 121.6915,
+          maxLat: 38.9214,
+          heightM: 48.5,
+          variance: 9,
+          ring: [
+            [121.691, 38.921],
+            [121.6915, 38.921],
+            [121.6915, 38.9214],
+            [121.691, 38.9214],
+            [121.691, 38.921],
+          ],
+        },
       ],
     );
     expect(res.filled).toBe(1);
+    expect(res.added).toBe(1);
     expect(res.remainingUnknown).toBe(0);
+    expect(res.buildings).toHaveLength(3);
     expect(res.buildings[0]).toMatchObject({ heightM: 24.4, heightSource: "gba" });
     expect(res.buildings[0].basis).toContain("GlobalBuildingAtlas LoD1");
     expect(res.buildings[1]).toMatchObject({ heightM: 32, heightSource: "tag" });
+    expect(res.buildings[2]).toMatchObject({ id: "gba/extra-1", heightM: 48.5, heightSource: "gba" });
   });
 });

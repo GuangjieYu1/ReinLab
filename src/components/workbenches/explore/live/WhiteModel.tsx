@@ -140,7 +140,8 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
     fig.castShadow = true; sc.add(fig);
 
     const orbitCam = new THREE.PerspectiveCamera(45, w / h, 1, 5000);
-    orbitCam.position.set(camAt[0] - 160, 180, -camAt[1] + 200);
+    // 初始视角拉到可同时看清机位与周边 300–500 m 楼群，避免怼在单栋屋顶上看不到一片建筑。
+    orbitCam.position.set(camAt[0] - 280, 260, -camAt[1] + 340);
     const controls = new OrbitControls(orbitCam, renderer.domElement);
     controls.target.set(camAt[0], 0, -camAt[1]); controls.maxPolarAngle = Math.PI / 2 - 0.02; controls.update();
     const viewCam = new THREE.PerspectiveCamera(vfov, aspect, 0.3, 3000);

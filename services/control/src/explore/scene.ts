@@ -463,19 +463,27 @@ export async function sceneFor(input: {
   let coverage = parsed.coverage;
   let source = "© OpenStreetMap contributors（Overpass API）· building / building:part 原始几何与标签";
 
-  // OSM 存在高度未知建筑时，用 GlobalBuildingAtlas LoD1（TUM 3m 卫星反演）补齐空缺楼高；
+  // 用 GlobalBuildingAtlas LoD1（TUM 3m 卫星反演）同时做两件事：
+  // 1) 给 OSM 已有但缺高度的楼补高；2) 把 OSM 漏画的真实建筑轮廓 + 高度直接补进白模。
   // 测试环境下默认跳过外网请求，除非显式注入 gbaLookup。
   const gbaFn = input.gbaLookup ?? (process.env.NODE_ENV === "test" ? null : fetchGbaHeights);
-  if (parsed.stats.unknownHeight > 0 && gbaFn) {
+  if (gbaFn) {
     const gbaBoxes = await gbaFn(input.origin, radiusM).catch(() => []);
     if (gbaBoxes.length > 0) {
-      const enriched = enrichBuildingsWithGba(buildings, input.origin, gbaBoxes);
-      if (enriched.filled > 0) {
+      const enriched = enrichBuildingsWithGba(buildings, input.origin, gbaBoxes, {
+        addMissingFootprints: true,
+        maxBuildings: MAX_BUILDINGS,
+      });
+      if (enriched.filled > 0 || enriched.added > 0) {
         buildings = enriched.buildings;
-        source = `${source} + GlobalBuildingAtlas LoD1（TUM 卫星反演补全 ${enriched.filled} 栋）`;
+        const summaryParts = [
+          enriched.filled ? `补高 ${enriched.filled} 栋` : "",
+          enriched.added ? `补全 OSM 漏画楼栋 ${enriched.added} 栋` : "",
+        ].filter(Boolean);
+        source = `${source} + GlobalBuildingAtlas LoD1（TUM 卫星反演：${summaryParts.join("、")}）`;
         coverage = {
           status: enriched.remainingUnknown > 0 || coverage.status === "partial" ? "partial" : "ok",
-          note: `${coverage.note}；GlobalBuildingAtlas LoD1 补全了 ${enriched.filled} 栋楼高，仍有 ${enriched.remainingUnknown} 栋高度未知`,
+          note: `${coverage.note}；GlobalBuildingAtlas LoD1 ${summaryParts.join("、")}，仍有 ${enriched.remainingUnknown} 栋高度未知`,
         };
       }
     }
