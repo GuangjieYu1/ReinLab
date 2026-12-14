@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   blenderLensMmToThreeFov,
   blenderToThree,
+  sampleDollFrames,
+  sampleShotCameraFrames,
   threeCameraToBlender,
   threeFacingToBlenderRotZ,
   threeFovToBlenderLensMm,
@@ -9,7 +17,10 @@ import {
 } from './coords';
 import { validateBlenderScript } from './guard';
 import { probeBlender } from './probe';
-import { runBlenderBuild } from './runner';
+import { execBlenderPython, runBlenderBuild } from './runner';
+
+const execFileAsync = promisify(execFile);
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 describe('PRD 51 Batch 1 · Blender coords, guard & real build', () => {
   it('converts Three.js Y-up <-> Blender Z-up coordinates, facing & FOV accurately', () => {
@@ -118,7 +129,83 @@ whale.scale = (3.8, 1.0, 0.85)
           previewMaxBytes: 1024, // 刻意压低到 1 KiB 触发超限
         }),
       ).rejects.toThrow(/超过上限|PREVIEW_TOO_LARGE/);
+
+      // 4) Batch 2 真实渲染测试：用刚生成的全精度 .blend + 走位人偶 + 运镜关键帧渲染 1s 24fps 视频与单帧校验图
+      const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-test-render-'));
+      try {
+        const blendPath = join(workDir, 'scene.blend');
+        const specPath = join(workDir, 'spec.json');
+        const outDir = join(workDir, 'out');
+        await writeFile(blendPath, edited.blendBytes);
+
+        const camFrames = sampleShotCameraFrames(
+          { eye: [-4.5, 1.7, 4.5], target: [0, 2.2, 0], fov: 48, end: { eye: [-2.0, 2.1, 3.5], target: [0, 2.8, 0] } },
+          1, // 1 秒 = 24 帧，快速真实验证
+          null,
+          24,
+          16 / 9,
+        );
+        const dollFrames = sampleDollFrames({ at: [-1.5, 0, 2.0], to: [0.5, 0, 0.5], facing: 15, ownsRootMotion: false }, 1, 24);
+        expect(camFrames).toHaveLength(24);
+        expect(dollFrames).toHaveLength(24);
+
+        await writeFile(
+          specPath,
+          JSON.stringify({
+            engine: 'eevee',
+            output: 'video',
+            fps: 24,
+            width: 640,
+            height: 360,
+            samples: 4,
+            cameraFrames: camFrames,
+            cast: [
+              {
+                name: 'LinXi',
+                heightM: 1.68,
+                color: [0.12, 0.25, 0.42],
+                pose: 'walk',
+                motion: { kind: 'mannequin' },
+                frames: dollFrames,
+              },
+            ],
+          }),
+          'utf8',
+        );
+
+        const { bin } = await probeBlender();
+        const r = await execBlenderPython({
+          bin: bin!,
+          driverScript: join(HERE, 'render_shot.py'),
+          driverArgs: ['--blend', blendPath, '--spec', specPath, '--out-dir', outDir],
+          workDir,
+          timeoutMs: 90_000,
+        });
+        expect(r.exitCode).toBe(0);
+        const poster = await stat(join(outDir, 'frames', 'f_0001.jpg'));
+        const last = await stat(join(outDir, 'frames', 'f_0024.jpg'));
+        expect(poster.size).toBeGreaterThan(2_000);
+        expect(last.size).toBeGreaterThan(2_000);
+
+        const mp4Path = join(outDir, 'previz.mp4');
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-framerate',
+          '24',
+          '-i',
+          join(outDir, 'frames', 'f_%04d.jpg'),
+          '-c:v',
+          'libx264',
+          '-pix_fmt',
+          'yuv420p',
+          mp4Path,
+        ]);
+        const mp4Stat = await stat(mp4Path);
+        expect(mp4Stat.size).toBeGreaterThan(5_000);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
     },
-    90_000,
+    120_000,
   );
 });

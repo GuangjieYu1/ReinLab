@@ -70,7 +70,9 @@ def evaluated_mesh_stats(scene):
         if obj.name.startswith("__REINLAB_"):
             continue
         try:
-            mesh = obj.to_mesh()
+            # 求值后的对象才带修改器/几何节点结果；instances 逐个按实例累计。
+            evaluated = obj.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh()
         except Exception:
             continue
         if mesh is None:
@@ -89,7 +91,7 @@ def evaluated_mesh_stats(scene):
                 if w.y > max_b[1]: max_b[1] = w.y
                 if w.z > max_b[2]: max_b[2] = w.z
         finally:
-            obj.to_mesh_clear()
+            evaluated.to_mesh_clear()
 
     if not has_geo:
         min_b = [-1.0, -1.0, 0.0]
@@ -163,11 +165,20 @@ def render_check_image(scene, min_b, max_b, out_jpg):
                 bg.inputs[1].default_value = 0.8
             scene.world = w
             temp_world = True
+        else:
+            # 已有世界但环境光过暗时补到可见亮度，避免空暗图。
+            try:
+                bg = scene.world.node_tree.nodes.get("Background") if scene.world.use_nodes else None
+                if bg and float(bg.inputs[1].default_value) < 0.35:
+                    bg.inputs[1].default_value = 0.5
+            except Exception:
+                pass
 
         engine = pick_eevee_engine()
         scene.render.engine = engine
         scene.render.resolution_x = 960
         scene.render.resolution_y = 540
+        scene.render.film_transparent = False
         scene.render.resolution_percentage = 100
         scene.render.image_settings.file_format = "JPEG"
         scene.render.image_settings.quality = 88
@@ -184,6 +195,86 @@ def render_check_image(scene, min_b, max_b, out_jpg):
             w = scene.world
             scene.world = None
             bpy.data.worlds.remove(w)
+
+
+def glb_preview_tris(glb_path):
+    """按最终 GLB 的 primitive / node 实例重新计数三角形。"""
+    try:
+        with open(glb_path, "rb") as f:
+            data = f.read()
+        if len(data) < 20 or data[:4] != b"glTF":
+            return 0
+        offset = 12
+        doc = None
+        while offset + 8 <= len(data):
+            chunk_len = int.from_bytes(data[offset : offset + 4], "little")
+            chunk_type = data[offset + 4 : offset + 8]
+            offset += 8
+            chunk = data[offset : offset + chunk_len]
+            offset += chunk_len
+            if chunk_type == b"JSON":
+                doc = json.loads(chunk.decode("utf-8"))
+                break
+        if not doc:
+            return 0
+        accessors = doc.get("accessors") or []
+        meshes = doc.get("meshes") or []
+        mesh_tris = []
+        for mesh in meshes:
+            tris = 0
+            for prim in mesh.get("primitives") or []:
+                mode = int(prim.get("mode", 4))
+                if mode != 4:
+                    continue
+                count = 0
+                if "indices" in prim:
+                    idx = int(prim["indices"])
+                    if 0 <= idx < len(accessors):
+                        count = int(accessors[idx].get("count", 0))
+                else:
+                    attrs = prim.get("attributes") or {}
+                    pos = attrs.get("POSITION")
+                    if pos is not None:
+                        idx = int(pos)
+                        if 0 <= idx < len(accessors):
+                            count = int(accessors[idx].get("count", 0))
+                tris += count // 3
+            mesh_tris.append(tris)
+        scenes = doc.get("scenes") or []
+        nodes = doc.get("nodes") or []
+        if not scenes or not nodes:
+            return int(sum(mesh_tris))
+
+        def walk(node_index):
+            if node_index < 0 or node_index >= len(nodes):
+                return 0
+            node = nodes[node_index]
+            total = 0
+            if "mesh" in node:
+                mi = int(node["mesh"])
+                if 0 <= mi < len(mesh_tris):
+                    total += mesh_tris[mi]
+            for child in node.get("children") or []:
+                total += walk(int(child))
+            return total
+
+        scene_index = int(doc.get("scene", 0))
+        if scene_index < 0 or scene_index >= len(scenes):
+            scene_index = 0
+        roots = scenes[scene_index].get("nodes") or []
+        return int(sum(walk(int(root)) for root in roots))
+    except Exception:
+        return 0
+
+
+def add_decimate(scene, ratio):
+    ratio = max(0.02, min(0.95, float(ratio)))
+    for obj in list(scene.objects):
+        if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < 1:
+            continue
+        mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = ratio
 
 
 def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
@@ -219,17 +310,15 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
                 pass
             obj.select_set(False)
 
-    # 统计当前面数，超 max_tris 按比例分配 Decimate
+    # 按面数分配 Decimate 预算；多轮收敛，避免小物件被跳过而超预算。
     cur_tris, _, _ = evaluated_mesh_stats(scene)
     if cur_tris > max_tris and cur_tris > 0:
-        ratio = max(0.05, min(0.95, float(max_tris) / float(cur_tris)))
-        for obj in list(scene.objects):
-            if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < 64:
-                continue
-            mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
-            mod.ratio = ratio
-
-    preview_tris, _, _ = evaluated_mesh_stats(scene)
+        add_decimate(scene, float(max_tris) / float(cur_tris))
+    for _ in range(4):
+        preview_tris, _, _ = evaluated_mesh_stats(scene)
+        if preview_tris <= max_tris or preview_tris <= 0:
+            break
+        add_decimate(scene, max(0.02, float(max_tris) / float(preview_tris) * 0.98))
 
     export_kwargs = {
         "filepath": glb_path,
@@ -249,7 +338,10 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
     bpy.ops.export_scene.gltf(**filtered)
 
     size_bytes = os.path.getsize(glb_path) if os.path.exists(glb_path) else 0
-    return preview_tris, size_bytes
+    final_tris = glb_preview_tris(glb_path)
+    if final_tris <= 0:
+        final_tris, _, _ = evaluated_mesh_stats(scene)
+    return final_tris, size_bytes
 
 
 def main():
@@ -287,6 +379,20 @@ def main():
         bpy.ops.file.pack_all()
     except Exception:
         pass
+    # 打包后检查外链：仍没有 packed_file 的 FILE 图像会离开本机就读不到。
+    missing = []
+    for img in bpy.data.images:
+        try:
+            if img.source == "FILE" and img.packed_file is None and (img.filepath or "").strip():
+                missing.append(img.filepath)
+        except Exception:
+            continue
+    if missing:
+        fail(
+            "MISSING_EXTERNAL_DEPENDENCY",
+            "场景里有未能打包的外部贴图，请把贴图改成纯色/程序纹理或先打包进 .blend。",
+            {"missing": missing[:8]},
+        )
     bpy.ops.wm.save_as_mainfile(filepath=blend_path, compress=True)
 
     source_tris, min_b, max_b = evaluated_mesh_stats(scene)
@@ -297,7 +403,7 @@ def main():
 
     # 在副本上降精度导出 preview.glb；若超字节上限自动二次降档
     preview_tris, preview_bytes = build_proxy_glb(blend_path, glb_path, args.max_tris, args.max_tex)
-    if preview_bytes > args.max_bytes:
+    if preview_bytes > args.max_bytes or preview_tris > args.max_tris:
         preview_tris, preview_bytes = build_proxy_glb(
             blend_path, glb_path, max(10_000, args.max_tris // 3), min(512, args.max_tex // 2)
         )
@@ -305,6 +411,12 @@ def main():
         fail(
             "PREVIEW_TOO_LARGE",
             f"网页代理 GLB 降精度后仍超过上限（{preview_bytes} > {args.max_bytes} 字节，{preview_tris} 三角形）。",
+            {"previewBytes": preview_bytes, "previewPolyCount": preview_tris},
+        )
+    if preview_tris > args.max_tris:
+        fail(
+            "PREVIEW_TRIANGLES_OVER_BUDGET",
+            f"网页代理降精度后仍超过面数预算（{preview_tris} > {args.max_tris} 三角形）。",
             {"previewBytes": preview_bytes, "previewPolyCount": preview_tris},
         )
     if preview_bytes <= 0 or not os.path.exists(blend_path) or not os.path.exists(check_path):

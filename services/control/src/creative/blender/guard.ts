@@ -5,10 +5,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { ApiFailure } from '../../api/errors';
-
-const execFileAsync = promisify(execFile);
 
 export const MAX_BLENDER_SCRIPT_BYTES = 256 * 1024;
 
@@ -35,6 +32,11 @@ FORBIDDEN_ATTRS = {
     "__code__", "__closure__", "__dict__", "__class__", "__import__", "__loader__",
     "__spec__", "system", "popen", "spawn", "execv", "execve", "fork",
     "save_as_mainfile", "open_mainfile", "filepath", "pack_all",
+    # 文件/脚本/网络逃逸（含 bpy.data.libraries/texts、image.load、Path.open 等）
+    "load", "libraries", "texts", "movies", "sounds", "volumes",
+    "read_text", "read_bytes", "write_text", "write_bytes",
+    "unlink", "rmtree", "scandir", "chdir", "getcwd", "abspath", "relpath",
+    "open_url", "urlopen", "environ", "getenv",
 }
 
 code = sys.stdin.read()
@@ -86,6 +88,12 @@ for node in ast.walk(tree):
         if len(parts) >= 2 and parts[0] == "bpy" and parts[1] in {"app", "path"}:
             print(json.dumps({"ok": False, "error": f"不允许访问 bpy.{parts[1]}"}))
             sys.exit(0)
+        if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "data" and parts[2] in {"libraries", "texts", "movies", "sounds", "volumes"}:
+            print(json.dumps({"ok": False, "error": f"不允许访问 bpy.data.{parts[2]}（文件/脚本资源由可信宿主管理）"}))
+            sys.exit(0)
+        if len(parts) >= 3 and parts[0] == "bpy" and parts[1] == "context" and parts[2] in {"preferences", "window_manager"}:
+            print(json.dumps({"ok": False, "error": f"不允许访问 bpy.context.{parts[2]}"}))
+            sys.exit(0)
 
 print(json.dumps({"ok": True}))
 `;
@@ -98,13 +106,19 @@ export async function validateBlenderScript(script: string): Promise<void> {
   if (bytes > MAX_BLENDER_SCRIPT_BYTES) {
     throw new ApiFailure('BLENDER_SCRIPT_TOO_LARGE', 413, `建景脚本超过上限（${bytes} > ${MAX_BLENDER_SCRIPT_BYTES} 字节）。`);
   }
+  if (script.includes('\0')) throw new ApiFailure('BLENDER_SCRIPT_FORBIDDEN', 422, '建景脚本不能包含 NUL 字节。');
   const { stdout } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     const child = execFile(
       'python3',
       ['-c', AST_VALIDATOR_PY],
-      { timeout: 10_000, maxBuffer: 1024 * 1024 },
+      {
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024,
+        // 校验器只读 stdin，不需要宿主环境；和 Blender 一样从空表构造。
+        env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' },
+      },
       (err, out, errOut) => {
-        if (err) reject(err);
+        if (err) reject(new ApiFailure('BLENDER_GUARD_FAILED', 503, `建景脚本安全校验器不可用：${(errOut || err.message).slice(0, 160)}`));
         else resolve({ stdout: out, stderr: errOut });
       },
     );

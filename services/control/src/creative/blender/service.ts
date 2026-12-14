@@ -6,9 +6,8 @@
 import type { BlenderSceneMeta } from '@reinlab/contracts';
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
-import { appendEvents } from '../events';
 import { readImage, saveImage } from '../image/store';
-import { loadWorld } from '../service';
+import { applyBatch, loadWorld } from '../service';
 import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
 
 export type BlenderBuildDeps = {
@@ -50,8 +49,15 @@ export async function buildPlaceBlenderScene(
     }
     const current = place.place.blenderScene ?? null;
     const curVer = current?.version ?? 0;
-    if (input.mode === 'create' && curVer > 0 && input.expectedVersion === 0) {
-      throw new ApiFailure('BLENDER_VERSION_CONFLICT', 409, `该地点已有 Blender 场景（v${curVer}），改景请使用 edit 模式并传入 expectedVersion=${curVer}。`);
+    // create 只允许从零建景；已有场景必须 edit（即使调用方把 expectedVersion 写成当前版本也不能覆盖）。
+    if (input.mode === 'create' && (curVer > 0 || input.expectedVersion !== 0)) {
+      throw new ApiFailure(
+        'BLENDER_VERSION_CONFLICT',
+        409,
+        curVer > 0
+          ? `该地点已有 Blender 场景（v${curVer}），改景请使用 edit 模式并传入 expectedVersion=${curVer}。`
+          : 'create 只能从版本 0 开始建景。',
+      );
     }
     if (input.expectedVersion !== curVer) {
       throw new ApiFailure('BLENDER_VERSION_CONFLICT', 409, `Blender 场景版本已变更（期望 v${input.expectedVersion}，当前 v${curVer}）。`);
@@ -111,17 +117,27 @@ export async function buildPlaceBlenderScene(
       previewBytes: built.previewBytes,
     };
 
-    place.place = { ...place.place, blenderScene: stored };
-    const revision = state.revision + 1;
-    await client.query(
-      'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',
-      [input.account, input.dossier, revision, JSON.stringify(state.document)],
-    );
     const dto = decorateBlenderScene(input.dossier, input.placeId, stored);
-    await appendEvents(client, { account: input.account, dossier: input.dossier }, [
-      { type: 'creative.op', data: { revision, note: `Blender 建景：${place.name} v${stored.version}` } },
-    ]);
-    return { revision, blenderScene: dto, checkUrl: dto.checkUrl!, costCny: 0 };
+    // 走既有 applyBatch：同一事务里写 revision、检查结果、creative_op 与刷新事件；
+    // 传入已加锁的 state，避免再次 loadWorld 或释放锁。
+    const outcome = await applyBatch(
+      client,
+      input.account,
+      input.dossier,
+      {
+        ops: [
+          {
+            op: 'entity.update',
+            id: input.placeId,
+            patch: { place: { ...place.place, blenderScene: stored } },
+          },
+        ],
+        actor: 'agent',
+        note: `Blender 建景：${place.name} v${stored.version}`,
+      },
+      state,
+    );
+    return { revision: outcome.revision, blenderScene: dto, checkUrl: dto.checkUrl!, costCny: 0 };
   });
 }
 

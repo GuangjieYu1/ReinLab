@@ -7,9 +7,9 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BlenderSceneBounds } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
@@ -71,6 +71,8 @@ export async function execBlenderPython(input: {
     '--background',
     '--factory-startup',
     '--disable-autoexec',
+    '--python-exit-code',
+    '1',
     '--python',
     input.driverScript,
     '--',
@@ -203,7 +205,23 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
       const glbPath = join(outDir, 'preview.glb');
       const checkPath = join(outDir, 'check.jpg');
 
-      const [blendStat, glbStat, checkStat] = await Promise.all([stat(blendPath), stat(glbPath), stat(checkPath)]);
+      // 严格路径边界：固定文件名、普通文件（拒绝符号链接）、解析后仍在任务 out/ 内。
+      const outRoot = await realpath(outDir);
+      const safeStat = async (path: string, label: string) => {
+        const info = await lstat(path).catch(() => null);
+        if (!info || !info.isFile() || info.isSymbolicLink())
+          throw new ApiFailure('BLENDER_OUTPUT_INVALID', 500, `Blender 产物 ${label} 不是任务目录内的普通文件。`);
+        const resolved = await realpath(path);
+        const rel = relative(outRoot, resolved);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel))
+          throw new ApiFailure('BLENDER_OUTPUT_ESCAPE', 500, `Blender 产物 ${label} 越出了任务目录。`);
+        return info;
+      };
+      const [blendStat, glbStat, checkStat] = await Promise.all([
+        safeStat(blendPath, 'scene.blend'),
+        safeStat(glbPath, 'preview.glb'),
+        safeStat(checkPath, 'check.jpg'),
+      ]);
       if (blendStat.size > MAX_BLEND_BYTES) {
         throw new ApiFailure('BLEND_TOO_LARGE', 422, `全精度 .blend 超过上限（${blendStat.size} > ${MAX_BLEND_BYTES} 字节）。`);
       }
@@ -220,7 +238,12 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
         readFile(checkPath),
       ]);
 
-      // 格式魔数校验：GLB = 'glTF'，JPEG = 0xFF 0xD8
+      // 格式魔数校验：BLEND（未压缩）或 zstd 压缩头 / GLB = 'glTF' / JPEG = 0xFF 0xD8
+      const blendMagic = blendBytes.subarray(0, 7).toString('ascii');
+      const zstdMagic = blendBytes[0] === 0x28 && blendBytes[1] === 0xb5 && blendBytes[2] === 0x2f && blendBytes[3] === 0xfd;
+      if (blendBytes.byteLength < 12 || (blendMagic !== 'BLENDER' && !zstdMagic)) {
+        throw new ApiFailure('BLEND_INVALID', 500, '导出的 scene.blend 不是有效的 Blender 文件。');
+      }
       if (previewGlbBytes.byteLength < 12 || previewGlbBytes.subarray(0, 4).toString('ascii') !== 'glTF') {
         throw new ApiFailure('PREVIEW_GLB_INVALID', 500, '导出的 preview.glb 不是有效的 glTF 二进制文件。');
       }

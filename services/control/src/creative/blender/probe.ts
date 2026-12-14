@@ -98,7 +98,8 @@ export async function probeBlender(force = false): Promise<{ bin: string | null;
       "engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items]",
       "has_exp = hasattr(bpy.ops.export_scene, 'gltf')",
       "has_imp = hasattr(bpy.ops.import_scene, 'gltf')",
-      "print('__REINLAB_PROBE__' + json.dumps({'engines': engines, 'gltfExport': has_exp, 'gltfImport': has_imp}))",
+      "gpu_backend = str(getattr(bpy.context.preferences.system, 'gpu_backend', '') or '')",
+      "print('__REINLAB_PROBE__' + json.dumps({'engines': engines, 'gltfExport': has_exp, 'gltfImport': has_imp, 'gpuBackend': gpu_backend}))",
     ].join('; ');
     const { stdout: capOut } = await execFileAsync(
       bin,
@@ -113,15 +114,25 @@ export async function probeBlender(force = false): Promise<{ bin: string | null;
           engines: string[];
           gltfExport: boolean;
           gltfImport: boolean;
+          gpuBackend?: string;
         })
-      : { engines: [], gltfExport: false, gltfImport: false };
+      : { engines: [], gltfExport: false, gltfImport: false, gpuBackend: '' };
 
     const preferredEevee =
       caps.engines.find((e) => e === 'BLENDER_EEVEE_NEXT') ??
       caps.engines.find((e) => e === 'BLENDER_EEVEE') ??
       null;
+    const reportedBackend = (caps.gpuBackend ?? '').toLowerCase();
     const backend: BlenderStatus['backend'] =
-      platform() === 'darwin' && arch() === 'arm64' ? 'metal' : platform() === 'darwin' ? 'opengl' : 'cpu';
+      reportedBackend.includes('metal')
+        ? 'metal'
+        : reportedBackend.includes('opengl') || reportedBackend.includes('gl')
+          ? 'opengl'
+          : platform() === 'darwin' && arch() === 'arm64'
+            ? 'metal'
+            : platform() === 'darwin'
+              ? 'opengl'
+              : 'cpu';
 
     const canBuild = Boolean(caps.gltfExport);
     const canRender = Boolean(preferredEevee);

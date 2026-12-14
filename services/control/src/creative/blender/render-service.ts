@@ -1,0 +1,484 @@
+/**
+ * PRD 51 §3 & §4：Blender 镜头预演渲染服务（单镜同步 / 整场异步 202 批任务 + 混合场分流）。
+ * 自动解析人物 Kimodo GLB / Mesh2Motion 动作、立绘衣色与公共库运镜关键帧，
+ * 用全精度 .blend 渲染 EEVEE/Cycles 帧序列并经 FFmpeg 编码 H.264 MP4 写入 shot.preview。
+ */
+
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { fallbackClothColor, type Shot } from '@reinlab/contracts';
+import type { Database } from '../../db/database';
+import { ApiFailure } from '../../api/errors';
+import { appendEvents } from '../events';
+import { readImage, saveImage } from '../image/store';
+import { loadWorld } from '../service';
+import { getVaultAsset } from '../vault/assets';
+import { assetDirOf } from '../vault/files';
+import { sampleDollFrames, sampleShotCameraFrames, type VaultCamKeyLike } from './coords';
+import { probeBlender } from './probe';
+import { enqueueBlenderJob, execBlenderPython } from './runner';
+
+const execFileAsync = promisify(execFile);
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RENDER_SHOT_PY = join(HERE, 'render_shot.py');
+
+export const RENDER_TIMEOUT_MS = 180_000;
+export const MAX_RENDER_MP4_BYTES = 64 * 1024 * 1024;
+
+export type BlenderRenderDeps = {
+  db: Database;
+  vaultRoot?: string;
+  ffmpegPath?: string;
+};
+
+export type BlenderShotRenderResult = {
+  shotId: string;
+  shotN: number;
+  engine: string;
+  output: 'video' | 'still';
+  preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string };
+  stillUrl?: string;
+  costCny: 0;
+};
+
+export type SceneBlenderJobItem = {
+  shotId: string;
+  shotN: number;
+  status: 'pending' | 'running' | 'rendered' | 'skipped' | 'needsWebGL' | 'failed';
+  preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string };
+  reason?: string;
+};
+
+export type SceneBlenderJob = {
+  jobId: string;
+  account: string;
+  dossier: string;
+  workId: string;
+  sceneId: string;
+  state: 'running' | 'completed' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+  items: SceneBlenderJobItem[];
+};
+
+const SCENE_JOBS = new Map<string, SceneBlenderJob>();
+
+export function getSceneBlenderJob(account: string, dossier: string, jobId: string): SceneBlenderJob | null {
+  const job = SCENE_JOBS.get(jobId);
+  if (!job || job.account !== account || job.dossier !== dossier) return null;
+  return job;
+}
+
+function parseResultJson(stdout: string): Record<string, unknown> | null {
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const idx = line.indexOf('__REINLAB_RESULT__');
+    if (idx >= 0) {
+      try {
+        return JSON.parse(line.slice(idx + '__REINLAB_RESULT__'.length)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export async function renderShotWithBlender(
+  deps: BlenderRenderDeps,
+  input: {
+    account: string;
+    dossier: string;
+    shotId: string;
+    engine?: 'eevee' | 'cycles';
+    output?: 'video' | 'still';
+    stillFrame?: number;
+    width?: number;
+    height?: number;
+    fps?: number;
+    samples?: number;
+    force?: boolean;
+  },
+): Promise<BlenderShotRenderResult> {
+  const { bin, status } = await probeBlender();
+  if (!bin || !status.available || !status.canRender) {
+    throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender 渲染环境。');
+  }
+
+  const outputMode = input.output ?? 'video';
+  const fps = Math.max(12, Math.min(30, input.fps ?? 24));
+  const width = Math.max(320, Math.min(1920, input.width ?? 1280));
+  const height = Math.max(180, Math.min(1080, input.height ?? 720));
+
+  // 1) 短事务冻结本镜输入快照（地点原件、人物动作、运镜关键帧）
+  const frozen = await deps.db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier);
+    const shots = (state.document.shots ?? []) as Shot[];
+    const shot = shots.find((s) => s.id === input.shotId);
+    if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '镜头不存在。');
+    const place = state.document.entities.find((e) => e.id === shot.placeId && e.kind === 'place');
+    const bs = place?.place?.blenderScene ?? null;
+    if (!place || !bs) {
+      throw new ApiFailure('BLENDER_SCENE_NOT_FOUND', 409, '该镜头所在地点还没有 Blender 场景原件（可改走网页白模录预演）。');
+    }
+    const blendFile = await readImage(client, { account: input.account, fileId: bs.blendFileId });
+
+    // 解析公共库运镜关键帧
+    let vaultCamKeys: VaultCamKeyLike[] | null = null;
+    if (shot.camera.vaultCameraId && deps.vaultRoot) {
+      const camAsset = await getVaultAsset(client, { account: input.account, id: shot.camera.vaultCameraId }).catch(() => null);
+      if (camAsset && camAsset.content.type === 'camera' && Array.isArray(camAsset.content.keys)) {
+        vaultCamKeys = camAsset.content.keys as VaultCamKeyLike[];
+      }
+    }
+
+    // 解析本镜所有人物的身高、衣色与动作资产（支持 Kimodo GLB）
+    const castEntries: {
+      entityId: string;
+      name: string;
+      heightM: number;
+      color: [number, number, number];
+      at: [number, number, number];
+      to: [number, number, number] | null;
+      facing: number;
+      pose: 'stand' | 'sit' | 'walk';
+      ownsRootMotion: boolean;
+      kimodoGlbSrc?: string;
+    }[] = [];
+
+    for (let idx = 0; idx < shot.cast.length; idx += 1) {
+      const member = shot.cast[idx]!;
+      const person = state.document.entities.find((e) => e.id === member.entityId);
+      const heightM = person?.person?.body?.heightM ?? 1.68;
+      const rgb = fallbackClothColor(member.entityId, idx);
+      const normColor: [number, number, number] = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255];
+
+      let ownsRootMotion = false;
+      let kimodoGlbSrc: string | undefined;
+      if (member.motionVaultId && deps.vaultRoot) {
+        const mAsset = await getVaultAsset(client, { account: input.account, id: member.motionVaultId }).catch(() => null);
+        if (mAsset && mAsset.content.type === 'motion' && mAsset.content.motion.engine === 'kimodo') {
+          const glbPath = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
+          ownsRootMotion = true;
+          kimodoGlbSrc = glbPath;
+        }
+      }
+
+      castEntries.push({
+        entityId: member.entityId,
+        name: person?.name ?? `Actor_${idx + 1}`,
+        heightM,
+        color: normColor,
+        at: member.at,
+        to: member.to ?? null,
+        facing: member.facing,
+        pose: member.pose ?? 'stand',
+        ownsRootMotion,
+        ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
+      });
+    }
+
+    return {
+      shot,
+      sceneVersion: bs.version,
+      blendBytes: new Uint8Array(blendFile.bytes),
+      vaultCamKeys,
+      castEntries,
+      prevPreviewId: shot.preview?.previewId ?? null,
+    };
+  });
+
+  // 2) 串行执行无头 Blender 渲染 + FFmpeg 压制 MP4
+  const rendered = await enqueueBlenderJob(async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-render-'));
+    try {
+      const blendPath = join(workDir, 'scene.blend');
+      const specPath = join(workDir, 'spec.json');
+      const outDir = join(workDir, 'out');
+      await writeFile(blendPath, frozen.blendBytes);
+
+      const cameraFrames = sampleShotCameraFrames(
+        frozen.shot.camera,
+        frozen.shot.durationSec,
+        frozen.vaultCamKeys,
+        fps,
+        width / height,
+      );
+
+      const specCast = [];
+      for (let i = 0; i < frozen.castEntries.length; i += 1) {
+        const c = frozen.castEntries[i]!;
+        let motion: Record<string, unknown> = { kind: 'mannequin' };
+        if (c.kimodoGlbSrc) {
+          const localGlb = join(workDir, `kimodo_${i}.glb`);
+          try {
+            await copyFile(c.kimodoGlbSrc, localGlb);
+            motion = { kind: 'kimodo', glbPath: localGlb };
+          } catch {
+            motion = { kind: 'mannequin' };
+          }
+        }
+        specCast.push({
+          name: c.name,
+          heightM: c.heightM,
+          color: c.color,
+          pose: c.pose,
+          motion,
+          frames: sampleDollFrames(
+            { at: c.at, to: c.to, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
+            frozen.shot.durationSec,
+            fps,
+          ),
+        });
+      }
+
+      const spec = {
+        engine: input.engine ?? 'eevee',
+        output: outputMode,
+        stillFrame: input.stillFrame ?? 1,
+        fps,
+        width,
+        height,
+        samples: input.samples ?? (input.engine === 'cycles' ? 24 : 12),
+        cameraFrames,
+        cast: specCast,
+      };
+      await writeFile(specPath, JSON.stringify(spec), 'utf8');
+
+      const execRes = await execBlenderPython({
+        bin,
+        driverScript: RENDER_SHOT_PY,
+        driverArgs: ['--blend', blendPath, '--spec', specPath, '--out-dir', outDir],
+        workDir,
+        timeoutMs: RENDER_TIMEOUT_MS,
+      });
+
+      if (execRes.timedOut) {
+        throw new ApiFailure('BLENDER_RENDER_TIMEOUT', 504, 'Blender 镜头渲染超过 180 秒超时，已终止。');
+      }
+      const parsed = parseResultJson(execRes.stdout);
+      if (execRes.exitCode !== 0 || !parsed || parsed.ok !== true) {
+        const msg =
+          typeof parsed?.message === 'string'
+            ? parsed.message
+            : `Blender 渲染失败（退出码 ${execRes.exitCode}）：${(execRes.stderr || execRes.stdout).slice(-300)}`;
+        throw new ApiFailure('BLENDER_RENDER_FAILED', 500, msg);
+      }
+
+      const engine = typeof parsed.engine === 'string' ? parsed.engine : 'BLENDER_EEVEE';
+      if (outputMode === 'still') {
+        const stillBytes = new Uint8Array(await readFile(join(outDir, 'still.jpg')));
+        return { output: 'still' as const, engine, stillBytes };
+      }
+
+      // FFmpeg 将帧序列编码为兼容 Seedance 的 H.264/yuv420p MP4
+      const mp4Path = join(outDir, 'previz.mp4');
+      const framesPattern = join(outDir, 'frames', 'f_%04d.jpg');
+      const ffmpegBin = deps.ffmpegPath || 'ffmpeg';
+      await execFileAsync(
+        ffmpegBin,
+        [
+          '-y',
+          '-framerate',
+          String(fps),
+          '-i',
+          framesPattern,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          mp4Path,
+        ],
+        { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 },
+      );
+
+      const [mp4Bytes, posterBytes] = await Promise.all([
+        readFile(mp4Path),
+        readFile(join(outDir, 'frames', 'f_0001.jpg')),
+      ]);
+      if (mp4Bytes.byteLength > MAX_RENDER_MP4_BYTES) {
+        throw new ApiFailure('BLENDER_MP4_TOO_LARGE', 422, `渲染预演视频超过 64 MiB 上限。`);
+      }
+      return {
+        output: 'video' as const,
+        engine,
+        mp4Bytes: new Uint8Array(mp4Bytes),
+        posterBytes: new Uint8Array(posterBytes),
+      };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  // 3) 短事务保存产物并写入 shot.preview（单帧模式不覆盖视频预演）
+  return deps.db.withAccount(input.account, async (client) => {
+    if (rendered.output === 'still') {
+      const file = await saveImage(client, {
+        account: input.account,
+        dossier: input.dossier,
+        bytes: rendered.stillBytes,
+        mime: 'image/jpeg',
+        width,
+        height,
+      });
+      return {
+        shotId: frozen.shot.id,
+        shotN: frozen.shot.n,
+        engine: rendered.engine,
+        output: 'still',
+        stillUrl: file.url,
+        costCny: 0,
+      };
+    }
+
+    const [videoFile, posterFile] = await Promise.all([
+      saveImage(client, {
+        account: input.account,
+        dossier: input.dossier,
+        bytes: rendered.mp4Bytes,
+        mime: 'video/mp4',
+        width,
+        height,
+      }),
+      saveImage(client, {
+        account: input.account,
+        dossier: input.dossier,
+        bytes: rendered.posterBytes,
+        mime: 'image/jpeg',
+        width,
+        height,
+      }),
+    ]);
+
+    const state = await loadWorld(client, input.account, input.dossier, { lock: true });
+    const shots = (state.document.shots ?? []) as Shot[];
+    const shot = shots.find((s) => s.id === input.shotId);
+    if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '渲染期间镜头已被删除。');
+    const preview = {
+      previewId: `pv_${videoFile.fileId.slice(0, 12)}`,
+      url: videoFile.url,
+      posterUrl: posterFile.url,
+      at: new Date().toISOString(),
+      mime: 'video/mp4',
+    };
+    shot.preview = preview;
+    const revision = state.revision + 1;
+    await client.query(
+      'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',
+      [input.account, input.dossier, revision, JSON.stringify(state.document)],
+    );
+    const sceneShots = shots
+      .filter((s) => s.workId === shot.workId && s.sceneId === shot.sceneId)
+      .sort((a, b) => a.n - b.n);
+    await appendEvents(client, { account: input.account, dossier: input.dossier }, [
+      { type: 'creative.shot', data: { workId: shot.workId, sceneId: shot.sceneId, shots: sceneShots } },
+    ]);
+
+    return {
+      shotId: shot.id,
+      shotN: shot.n,
+      engine: rendered.engine,
+      output: 'video',
+      preview,
+      costCny: 0,
+    };
+  });
+}
+
+/** 整场异步批量渲染（202 + jobId/statusUrl）：混合场自动把无 Blender 原件的镜标为 needsWebGL。 */
+export async function startSceneBlenderRenderJob(
+  deps: BlenderRenderDeps,
+  input: {
+    account: string;
+    dossier: string;
+    workId: string;
+    sceneId: string;
+    shotIds?: string[];
+    force?: boolean;
+    engine?: 'eevee' | 'cycles';
+  },
+): Promise<{ jobId: string; statusUrl: string; job: SceneBlenderJob }> {
+  const world = await deps.db.withAccount(input.account, (client) => loadWorld(client, input.account, input.dossier));
+  const allShots = ((world.document.shots ?? []) as Shot[])
+    .filter((s) => s.workId === input.workId && s.sceneId === input.sceneId)
+    .sort((a, b) => a.n - b.n);
+  const selected = input.shotIds?.length ? allShots.filter((s) => input.shotIds!.includes(s.id)) : allShots;
+  if (!selected.length) throw new ApiFailure('SHOTS_EMPTY', 404, '这一场还没有可渲染的镜头。');
+
+  const placeHasBlender = new Set(
+    world.document.entities
+      .filter((e) => e.kind === 'place' && Boolean(e.place?.blenderScene))
+      .map((e) => e.id),
+  );
+
+  const items: SceneBlenderJobItem[] = selected.map((s) => {
+    if (!placeHasBlender.has(s.placeId)) {
+      return { shotId: s.id, shotN: s.n, status: 'needsWebGL', reason: '该地点无 Blender 原件，请走网页白模录预演。' };
+    }
+    if (!input.force && s.preview?.url) {
+      return { shotId: s.id, shotN: s.n, status: 'skipped', preview: s.preview, reason: '已有预演片段' };
+    }
+    return { shotId: s.id, shotN: s.n, status: 'pending' };
+  });
+
+  const jobId = randomUUID();
+  const now = new Date().toISOString();
+  const job: SceneBlenderJob = {
+    jobId,
+    account: input.account,
+    dossier: input.dossier,
+    workId: input.workId,
+    sceneId: input.sceneId,
+    state: items.some((x) => x.status === 'pending') ? 'running' : 'completed',
+    createdAt: now,
+    updatedAt: now,
+    items,
+  };
+  SCENE_JOBS.set(jobId, job);
+
+  // 后台串行渲染所有 pending 镜头，单镜失败不中断其他镜头
+  if (job.state === 'running') {
+    void (async () => {
+      for (const item of job.items) {
+        if (item.status !== 'pending') continue;
+        item.status = 'running';
+        job.updatedAt = new Date().toISOString();
+        try {
+          const res = await renderShotWithBlender(deps, {
+            account: input.account,
+            dossier: input.dossier,
+            shotId: item.shotId,
+            ...(input.engine ? { engine: input.engine } : {}),
+            output: 'video',
+            force: input.force,
+          });
+          item.status = 'rendered';
+          if (res.preview) item.preview = res.preview;
+        } catch (err) {
+          item.status = 'failed';
+          item.reason = String((err as Error)?.message ?? err).slice(0, 200);
+        }
+        job.updatedAt = new Date().toISOString();
+      }
+      job.state = 'completed';
+      job.updatedAt = new Date().toISOString();
+    })();
+  }
+
+  return {
+    jobId,
+    statusUrl: `/v1/creative/worlds/${input.dossier}/blender/jobs/${jobId}`,
+    job,
+  };
+}

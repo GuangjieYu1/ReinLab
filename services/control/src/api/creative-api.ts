@@ -43,7 +43,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
-import { buildPlaceBlenderScene, downloadPlaceBlend, probeBlender } from '../creative/blender';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getSceneBlenderJob, probeBlender, renderShotWithBlender, startSceneBlenderRenderJob } from '../creative/blender';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -1128,6 +1128,74 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         'cache-control': 'private, no-store',
       },
     });
+  });
+
+  const BlenderShotRenderBody = z
+    .object({
+      engine: z.enum(['eevee', 'cycles']).optional(),
+      output: z.enum(['video', 'still']).optional(),
+      stillFrame: z.number().int().min(1).optional(),
+      force: z.boolean().optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/shots/:shotId/blender/render', async (c) => {
+    const parsed = BlenderShotRenderBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 镜头渲染参数不符合要求。');
+    const result = await renderShotWithBlender(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        shotId: c.req.param('shotId'),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+        ...(parsed.data.output ? { output: parsed.data.output } : {}),
+        ...(parsed.data.stillFrame ? { stillFrame: parsed.data.stillFrame } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderSceneRenderBody = z
+    .object({
+      workId: z.string().min(1).max(80),
+      shotIds: z.array(z.string().min(1).max(80)).optional(),
+      force: z.boolean().optional(),
+      engine: z.enum(['eevee', 'cycles']).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/scenes/:sceneId/blender/render', async (c) => {
+    const parsed = BlenderSceneRenderBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '整场 Blender 渲染参数需提供 workId。');
+    const started = await startSceneBlenderRenderJob(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        workId: parsed.data.workId,
+        sceneId: c.req.param('sceneId'),
+        ...(parsed.data.shotIds ? { shotIds: parsed.data.shotIds } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/blender/jobs/:jobId', (c) => {
+    const job = getSceneBlenderJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条 Blender 批渲染任务不存在或已清理。');
+    return c.json(job as unknown as Record<string, unknown>);
   });
 
   // ── MVP-3：白模与镜头（契约 §13.4）──────────────────

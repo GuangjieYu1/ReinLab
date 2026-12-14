@@ -85,3 +85,142 @@ export function threeCameraToBlender(eye: V3, target: V3, fovDeg: number, aspect
     lensMm: threeFovToBlenderLensMm(fovDeg, aspect),
   };
 }
+
+export type VaultCamKeyLike = { frame: number; position: V3; target: V3 };
+
+const lerp3 = (a: V3, b: V3, t: number): V3 => [
+  a[0] + (b[0] - a[0]) * t,
+  a[1] + (b[1] - a[1]) * t,
+  a[2] + (b[2] - a[2]) * t,
+];
+const smoothstep = (t: number): number => {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * (3 - 2 * x);
+};
+const rotateYThree = (v: V3, rad: number): V3 => {
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+};
+
+/** 清洗公共库运镜关键帧：按 frame 升序，同帧取最后一条（与 Viewport3/stage-assets 一致）。 */
+export function cleanVaultCamKeys(keys?: VaultCamKeyLike[] | null): VaultCamKeyLike[] {
+  if (!keys?.length) return [];
+  const sorted = [...keys]
+    .filter((k) => Number.isFinite(k.frame) && Array.isArray(k.position) && Array.isArray(k.target))
+    .sort((a, b) => a.frame - b.frame);
+  const dedup: VaultCamKeyLike[] = [];
+  for (const k of sorted) {
+    if (dedup.length && dedup[dedup.length - 1]!.frame === k.frame) dedup[dedup.length - 1] = k;
+    else dedup.push(k);
+  }
+  return dedup;
+}
+
+/**
+ * PRD 51 §2.4：逐帧采样 Blender 相机轨（24 fps），与前端 Viewport3.tsx `camAt` 完全同源。
+ */
+export function sampleShotCameraFrames(
+  camera: { eye: V3; target: V3; fov: number; end?: { eye: V3; target: V3 } | null },
+  durationSec: number,
+  vaultCamKeys?: VaultCamKeyLike[] | null,
+  fps = 24,
+  aspect = 16 / 9,
+): BlenderCameraFrame[] {
+  const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
+  const keys = cleanVaultCamKeys(vaultCamKeys);
+  const out: BlenderCameraFrame[] = [];
+
+  let yawAlpha = 0;
+  if (keys.length >= 2) {
+    const k0 = keys[0]!;
+    const sx = camera.target[0] - camera.eye[0];
+    const sz = camera.target[2] - camera.eye[2];
+    const kx = k0.target[0] - k0.position[0];
+    const kz = k0.target[2] - k0.position[2];
+    if (Math.hypot(sx, sz) >= 1e-4 && Math.hypot(kx, kz) >= 1e-4) {
+      yawAlpha = Math.atan2(sx, sz) - Math.atan2(kx, kz);
+    }
+  }
+
+  for (let i = 0; i < n; i += 1) {
+    const t = n > 1 ? i / (n - 1) : 0;
+    let eye: V3 = camera.eye;
+    let target: V3 = camera.target;
+    if (keys.length >= 2) {
+      const k0 = keys[0]!;
+      const kLast = keys[keys.length - 1]!;
+      const f = k0.frame + t * (kLast.frame - k0.frame);
+      let seg = 0;
+      while (seg < keys.length - 2 && keys[seg + 1]!.frame < f) seg += 1;
+      const a = keys[seg]!;
+      const b = keys[seg + 1]!;
+      const span = b.frame - a.frame;
+      const u = span > 1e-6 ? Math.max(0, Math.min(1, (f - a.frame) / span)) : 0;
+      const p = lerp3(a.position, b.position, u);
+      const q = lerp3(a.target, b.target, u);
+      const dp = rotateYThree(sub(p, k0.position), yawAlpha);
+      const dq = rotateYThree(sub(q, k0.target), yawAlpha);
+      eye = [camera.eye[0] + dp[0], camera.eye[1] + dp[1], camera.eye[2] + dp[2]];
+      target = [camera.target[0] + dq[0], camera.target[1] + dq[1], camera.target[2] + dq[2]];
+    } else if (keys.length === 0 && camera.end) {
+      const s = smoothstep(t);
+      eye = lerp3(camera.eye, camera.end.eye, s);
+      target = lerp3(camera.target, camera.end.target, s);
+    }
+    out.push(threeCameraToBlender(eye, target, camera.fov || 45, aspect));
+  }
+  return out;
+}
+
+export type DollFrame = {
+  location: V3;
+  rotZ: number;
+  walking: boolean;
+};
+
+/**
+ * PRD 51 §3：人物走位采样（与前端 dollPose 同源）：
+ * - ownsRootMotion=true（Kimodo）：固定在起点 at & facing，不叠加 at->to 平移避免滑步。
+ * - 否则：前 70% 平滑从 at 走到 to，随后 15% 平滑转向最终 facing。
+ */
+export function sampleDollFrames(
+  input: { at: V3; to?: V3 | null; facing: number; ownsRootMotion: boolean },
+  durationSec: number,
+  fps = 24,
+): DollFrame[] {
+  const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
+  const atGround: V3 = [input.at[0], 0, input.at[2]];
+  const startLoc = threeToBlender(atGround);
+  const endRotZ = threeFacingToBlenderRotZ(input.facing);
+  const to = !input.ownsRootMotion && input.to ? ([input.to[0], 0, input.to[2]] as V3) : null;
+  const dist = to ? Math.hypot(to[0] - atGround[0], to[2] - atGround[2]) : 0;
+  const moveYawDeg = dist > 0.05 && to ? (Math.atan2(to[0] - atGround[0], -(to[2] - atGround[2])) * 180) / Math.PI : input.facing;
+  const walkRotZ = threeFacingToBlenderRotZ(moveYawDeg);
+
+  const lerpAngle = (a: number, b: number, u: number): number => {
+    let diff = ((b - a + Math.PI) % (2 * Math.PI)) - Math.PI;
+    if (diff < -Math.PI) diff += 2 * Math.PI;
+    return a + diff * u;
+  };
+
+  const out: DollFrame[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const t = n > 1 ? i / (n - 1) : 0;
+    if (!to || dist <= 0.05) {
+      out.push({ location: startLoc, rotZ: endRotZ, walking: false });
+      continue;
+    }
+    if (t <= 0.7) {
+      const u = smoothstep(t / 0.7);
+      const pThree = lerp3(atGround, to, u);
+      out.push({ location: threeToBlender(pThree), rotZ: walkRotZ, walking: true });
+    } else if (t <= 0.85) {
+      const u = smoothstep((t - 0.7) / 0.15);
+      out.push({ location: threeToBlender(to), rotZ: lerpAngle(walkRotZ, endRotZ, u), walking: false });
+    } else {
+      out.push({ location: threeToBlender(to), rotZ: endRotZ, walking: false });
+    }
+  }
+  return out;
+}
