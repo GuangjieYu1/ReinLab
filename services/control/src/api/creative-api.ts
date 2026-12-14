@@ -45,6 +45,7 @@ import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, l
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
 import { buildPlaceBlenderScene, downloadPlaceBlend, getSceneBlenderJob, probeBlender, renderShotWithBlender, startSceneBlenderRenderJob } from '../creative/blender';
+import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -1201,6 +1202,105 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     const job = getSceneBlenderJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
     if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条 Blender 批渲染任务不存在或已清理。');
     return c.json(job as unknown as Record<string, unknown>);
+  });
+
+  // ── PRD 52：真实地点群研实景采集、本地素材上传与人工归类 ──────────────────
+  const ScoutJobBody = z
+    .object({
+      query: z.string().max(200).optional(),
+      placeIds: z.array(z.string().min(1).max(80)).max(30).optional(),
+      includeVideo: z.boolean().optional(),
+      videoUrls: z.array(z.string().url().max(2048)).max(10).optional(),
+      maxImagesPerPlace: z.number().int().min(1).max(20).optional(),
+      maxCostCny: z.number().min(0).max(50).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/scout/upload', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const form = await c.req.formData().catch(() => null);
+    if (!form) throw new ApiFailure('INVALID_INPUT', 400, '请使用 multipart/form-data 上传照片或视频（字段名 files）。');
+    const rawFiles = form.getAll('files');
+    const uploaded: { name: string; bytes: Uint8Array }[] = [];
+    for (const entry of rawFiles) {
+      if (entry && typeof entry === 'object' && 'arrayBuffer' in entry) {
+        const fileObj = entry as File;
+        uploaded.push({ name: fileObj.name || 'upload', bytes: new Uint8Array(await fileObj.arrayBuffer()) });
+      }
+    }
+    const targetRaw = form.get('targetPlaceId');
+    const targetPlaceId = typeof targetRaw === 'string' && targetRaw.trim() ? targetRaw.trim() : null;
+    const costRaw = form.get('maxCostCny');
+    const parsedCost = typeof costRaw === 'string' && costRaw.trim() !== '' ? Number(costRaw) : undefined;
+    const started = await startScoutUploadJob(
+      {
+        db: database,
+        vision: options.vault?.vision ?? null,
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account,
+        dossier,
+        files: uploaded,
+        targetPlaceId,
+        ...(parsedCost !== undefined && Number.isFinite(parsedCost) ? { maxCostCny: parsedCost } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/scout/jobs', async (c) => {
+    const parsed = ScoutJobBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '群研采景参数不符合要求。');
+    const started = await startScoutWebJob(
+      {
+        db: database,
+        vision: options.vault?.vision ?? null,
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+        ...(options.vault?.download ? { download: options.vault.download } : {}),
+        ...(options.vault?.downloadFn ? { downloadFn: options.vault.downloadFn } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        ...(parsed.data.query !== undefined ? { query: parsed.data.query } : {}),
+        ...(parsed.data.placeIds !== undefined ? { placeIds: parsed.data.placeIds } : {}),
+        ...(parsed.data.includeVideo !== undefined ? { includeVideo: parsed.data.includeVideo } : {}),
+        ...(parsed.data.videoUrls !== undefined ? { videoUrls: parsed.data.videoUrls } : {}),
+        ...(parsed.data.maxImagesPerPlace !== undefined ? { maxImagesPerPlace: parsed.data.maxImagesPerPlace } : {}),
+        ...(parsed.data.maxCostCny !== undefined ? { maxCostCny: parsed.data.maxCostCny } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/scout/jobs/:jobId', (c) => {
+    const job = getScoutJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条采景任务不存在或进程重启后已清理，请刷新世界查看已入库参考图。');
+    return c.json(job as unknown as Record<string, unknown>);
+  });
+
+  const ScoutReassignBody = z.object({ placeId: z.string().min(1).max(80).nullable() }).strict();
+  app.patch('/v1/creative/worlds/:dossierId/scout/refs/:refId', async (c) => {
+    const parsed = ScoutReassignBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '改派参考图需传 placeId（地点 ID 或 null 表示待认领）。');
+    const result = await reassignScoutRef(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      refId: c.req.param('refId'),
+      placeId: parsed.data.placeId,
+    });
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  app.delete('/v1/creative/worlds/:dossierId/scout/refs/:refId', async (c) => {
+    const result = await deleteScoutRef(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      refId: c.req.param('refId'),
+    });
+    return c.json(result as unknown as Record<string, unknown>);
   });
 
   // ── MVP-3：白模与镜头（契约 §13.4）──────────────────

@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeDirectorCommandEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeDirectorCommandEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent, PlaceRefMedia, ScoutJobState } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { Catalog, Compile, Cost,Decompose, Job, KimodoStatus, Search, SearchResult, Segment, Skeleton, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
@@ -100,6 +100,12 @@ export interface CreativeAdapter {
   /** PRD 51：异步启动 Blender 渲染任务并轮询实时逐帧进度。 */
   blenderStartSceneRender?(sceneId: string, body: { workId: string; shotIds?: string[]; force?: boolean; engine?: 'eevee' | 'cycles' }): Promise<{ jobId: string; statusUrl: string; job: BlenderSceneJob }>;
   blenderGetJob?(jobId: string): Promise<BlenderSceneJob>;
+  /** PRD 52：真实地点群研采景、本地上传照片/视频与人工改派/移除。 */
+  scoutUpload?(files: File[], opts?: { targetPlaceId?: string | null; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;
+  scoutStartJob?(body: { query?: string; placeIds?: string[]; includeVideo?: boolean; videoUrls?: string[]; maxImagesPerPlace?: number; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;
+  scoutGetJob?(jobId: string): Promise<ScoutJobState>;
+  scoutReassignRef?(refId: string, placeId: string | null): Promise<{ ref: PlaceRefMedia; placeId: string | null; revision: number }>;
+  scoutDeleteRef?(refId: string): Promise<{ ok: true; revision: number }>;
   /** MVP-2 人物形象（契约 §12.3）。 */
   asset(entityId: string): Promise<PersonAsset>;
   drawAsset(entityId: string, req: { views?: PersonView[]; note?: string; from?: string }): Promise<{ asset: PersonAsset; version: PersonAssetVersion }>;

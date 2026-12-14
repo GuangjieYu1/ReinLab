@@ -32,7 +32,11 @@ const takeRefsUrls = (r: TakeRefs): TakeRefs => ({
   ...r,
   refs: r.refs.map(x => ({ ...x, thumbUrl: viaBackend(x.thumbUrl) })),
   cast: r.cast.map(c => ({ ...c, thumbs: c.thumbs.map(t => ({ ...t, thumbUrl: viaBackend(t.thumbUrl) })) })),
-  scene: { ...r.scene, thumbUrl: r.scene.thumbUrl ? viaBackend(r.scene.thumbUrl) : null },
+  scene: {
+    ...r.scene,
+    thumbUrl: r.scene.thumbUrl ? viaBackend(r.scene.thumbUrl) : null,
+    ...(r.scene.sceneCandidates ? { sceneCandidates: r.scene.sceneCandidates.map(x => ({ ...x, thumbUrl: viaBackend(x.thumbUrl) })) } : {}),
+  },
 });
 const catalogUrls = (c: Catalog): Catalog => ({ rigs: c.rigs.map(r => ({ ...r, modelUrl: viaBackend(r.modelUrl), clips: r.clips.map(x => ({ ...x, url: viaBackend(x.url) })) })) });
 
@@ -155,6 +159,25 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     blenderRenderShot: (shotId, opts = {}) => call('POST', `${base}/shots/${enc(shotId)}/blender/render`, opts),
     blenderStartSceneRender: (sceneId, body) => call('POST', `${base}/scenes/${enc(sceneId)}/blender/render`, body),
     blenderGetJob: jobId => call('GET', `${base}/blender/jobs/${enc(jobId)}`),
+    scoutUpload: async (files, opts = {}) => {
+      const form = new FormData();
+      for (const f of files) form.append('files', f, f.name);
+      if (opts.targetPlaceId) form.append('targetPlaceId', opts.targetPlaceId);
+      if (typeof opts.maxCostCny === 'number') form.append('maxCostCny', String(opts.maxCostCny));
+      const res = await fetch(`/backend${base}/scout/upload`, {
+        method: 'POST',
+        body: form,
+        credentials: 'same-origin',
+        headers: { 'X-ReinLab-CSRF': '1', 'Idempotency-Key': crypto.randomUUID() },
+      });
+      const value = await res.json().catch(() => null);
+      if (!res.ok) throw new CreativeError(value?.message ?? '上传实景素材失败', value?.code ?? `HTTP_${res.status}`, value);
+      return value;
+    },
+    scoutStartJob: body => call('POST', `${base}/scout/jobs`, body),
+    scoutGetJob: jobId => call('GET', `${base}/scout/jobs/${enc(jobId)}`),
+    scoutReassignRef: (refId, placeId) => call('PATCH', `${base}/scout/refs/${enc(refId)}`, { placeId }),
+    scoutDeleteRef: refId => call('DELETE', `${base}/scout/refs/${enc(refId)}`),
     asset: eid => call('GET', `${base}/entities/${enc(eid)}/asset`),
     drawAsset: (eid, req) => call('POST', `${base}/entities/${enc(eid)}/asset/versions`, req),
     assetVersion: (eid, vid, action) => call('POST', `${base}/entities/${enc(eid)}/asset/versions/${enc(vid)}/${action}`, {}),

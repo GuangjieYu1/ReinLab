@@ -32,6 +32,7 @@ import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
 import { buildPlaceBlenderScene, renderShotWithBlender } from './blender';
+import { startScoutWebJob } from './scout';
 import type { Shot } from '@reinlab/contracts';
 import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
@@ -91,6 +92,7 @@ const ZERO_FEE = new Set([
   'kimodo_synthesize',
   'blender_build_scene',
   'blender_render_preview',
+  'scout_real_location',
   'record_scene_previews',
   'cut_scene',
 ]);
@@ -1220,6 +1222,45 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
   return await recordScenePreviews(ctx, { ...input, engine, output, force });
 }
 
+async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
+  const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+  const placeIds = Array.isArray(input.placeIds)
+    ? input.placeIds.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const includeVideo = input.includeVideo === true;
+  const videoUrls = Array.isArray(input.videoUrls)
+    ? input.videoUrls.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const maxImagesPerPlace = typeof input.maxImagesPerPlace === 'number' ? input.maxImagesPerPlace : undefined;
+  const maxCostCny = typeof input.maxCostCny === 'number' ? input.maxCostCny : 0;
+  const started = await startScoutWebJob(
+    {
+      db: ctx.db,
+      vision: maxCostCny > 0 ? (ctx.vault.vision ?? null) : null,
+      ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+      ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
+      ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
+    },
+    {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      ...(query ? { query } : {}),
+      ...(placeIds?.length ? { placeIds } : {}),
+      includeVideo,
+      ...(videoUrls?.length ? { videoUrls } : {}),
+      ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+      maxCostCny,
+    },
+  );
+  return {
+    ok: true,
+    text: `已派出 ${started.job.workers.length} 个群研采景 worker（jobId=${started.jobId}），正在后台搜集公开实景图${includeVideo || videoUrls?.length ? '与视频抽帧' : ''}并自动归类到对应地点（可在 01 定妆墙实时查看各 worker 进度与待认领图）。`,
+    refs: [],
+    step: `群研采景（${started.job.workers.length} 组）`,
+  };
+}
+
 // ── 统一入口 ─────────────────────────────────────
 
 export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
@@ -1232,6 +1273,7 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
     if (call.name === 'blender_build_scene') return await blenderBuildSceneTool(ctx, input);
     if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
+    if (call.name === 'scout_real_location') return await scoutRealLocationTool(ctx, input);
     if (call.name === 'record_scene_previews') return await recordScenePreviews(ctx, input);
     if (call.name === 'cut_scene') return await cutSceneTool(ctx, input);
 

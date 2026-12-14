@@ -226,21 +226,39 @@ export async function readSnapshot(
         if (portrait) entity.person = { ...(entity.person ?? {}), portrait };
       }
   }
-  // PRD 51：派生 Blender 场景代理/校验图/原件下载 URL（前端不自己拼路径）
+  // PRD 51 & 52：派生 Blender 场景 URL 与地点实景参考图 URL（前端不自己拼路径）
   for (const entity of document.entities) {
-    const bs = entity.place?.blenderScene;
-    if (bs && entity.place) {
+    if (!entity.place) continue;
+    const bs = entity.place.blenderScene;
+    const refs = entity.place.refs;
+    if (bs || refs?.length) {
       entity.place = {
         ...entity.place,
-        blenderScene: {
-          ...bs,
-          previewGlbUrl: `/v1/creative/assets/files/${bs.previewGlbFileId}`,
-          checkUrl: `/v1/creative/assets/files/${bs.checkFileId}`,
-          blendDownloadUrl: `/v1/creative/worlds/${dossier}/places/${entity.id}/blender/download`,
-        },
+        ...(bs
+          ? {
+              blenderScene: {
+                ...bs,
+                previewGlbUrl: `/v1/creative/assets/files/${bs.previewGlbFileId}`,
+                checkUrl: `/v1/creative/assets/files/${bs.checkFileId}`,
+                blendDownloadUrl: `/v1/creative/worlds/${dossier}/places/${entity.id}/blender/download`,
+              },
+            }
+          : {}),
+        ...(refs?.length
+          ? {
+              refs: refs.map((ref) => ({
+                ...ref,
+                url: `/v1/creative/assets/files/${ref.fileId}`,
+              })),
+            }
+          : {}),
       };
     }
   }
+  const unmatched = (document.unmatched ?? []).map((ref) => ({
+    ...ref,
+    url: `/v1/creative/assets/files/${ref.fileId}`,
+  }));
   // 1C：哪些作品改写了这些条目（世界观面显示「被《X》改写」）；历史版本不挂当前作品的改写。
   const overriddenBy = typeof version === 'number' ? new Map() : await overridesOfWorks(client, account, dossier);
   const items = [
@@ -268,6 +286,7 @@ export async function readSnapshot(
     rules: document.rules,
     edits: document.edits,
     legs,
+    unmatched,
     proposals: document.proposals.filter((item) => item.status === 'pending' || item.status === 'deferred'),
     check,
     versions,

@@ -297,7 +297,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
-  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -1096,6 +1096,23 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
     },
   },
   {
+    name: 'scout_real_location',
+    description:
+      'PRD 52：派群研按地点并行搜索真实建筑/展厅的公开实拍图片（可选 Bilibili 公开视频或粘贴视频链接抽帧），并按地点自动归类落入 01 实景参考墙供 Blender 建景和 Seedance 出片参照。默认 maxCostCny=0（免费搜图+按地名归类），需要 VLM 视觉精分时传 maxCostCny>0。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选：补充检索关键词（如「天津国家海洋博物馆」）' },
+        placeIds: { type: 'array', items: { type: 'string' }, description: '可选：只采集指定地点 ID；不填则采全世界地点' },
+        includeVideo: { type: 'boolean', description: '可选：是否同时搜索公开视频并抽帧，默认 false' },
+        videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
+        maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，最多 20）' },
+        maxCostCny: { type: 'number', description: 'VLM 视觉归类预算上限（元），默认 0 表示免费降级归类' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'record_scene_previews',
     description:
       '零费：让左侧 03 分镜的 3D 视口自动把本场未录预演的镜头逐个录完并上传，供后续 Seedance 出片使用。',
@@ -1209,6 +1226,17 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
     lines.push(
       `- ${place.id}｜${place.name}｜轮廓 ${JSON.stringify(place.place!.room!.outline)}｜层高 ${place.place!.room!.height}｜ø${place.place!.room!.heading}°`,
     );
+  const refPlaces = document.entities.filter((item) => item.kind === 'place' && item.place?.refs?.length);
+  if (refPlaces.length) {
+    lines.push('## 实景参考图（Blender 建景与拍片优先按可见门窗、轮廓、材质与光向参照，遮挡处不猜尺寸）');
+    for (const place of refPlaces) {
+      lines.push(`- ${place.id}｜${place.name}（${place.place!.refs!.length} 张实景）：`);
+      for (const r of place.place!.refs!.slice(0, 6)) {
+        const meta = [r.angle, r.lighting, r.architectureNotes].filter(Boolean).join('；');
+        lines.push(`  - [${r.id}] ${r.caption}${meta ? `｜${clip(meta, 180)}` : ''}｜/v1/creative/assets/files/${r.fileId}`);
+      }
+    }
+  }
   lines.push('## 交通方式');
   for (const mode of document.modes) lines.push(`- ${mode.id}｜${mode.name}｜${mode.kmPerHour} km/h｜${mode.network}`);
   return lines.join('\n');
@@ -2373,6 +2401,7 @@ export async function runTool(
     case 'kimodo_synthesize':
     case 'blender_build_scene':
     case 'blender_render_preview':
+    case 'scout_real_location':
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':
@@ -2922,6 +2951,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   kimodo_synthesize: 600_000,
   blender_build_scene: 180_000,
   blender_render_preview: 360_000,
+  scout_real_location: 60_000,
   record_scene_previews: 360_000,
   cut_scene: 120_000,
   vault_decompose_video: 1_200_000,

@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import type { SceneCut, Shot, ShotTake, TakeRefSource, TakeRefs } from '@reinlab/contracts';
+import type { PlaceRefMedia, SceneCut, Shot, ShotTake, TakeRefSource, TakeRefs } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
 import { addAssetFileVersion, mirrorAssetById, upsertAsset } from './asset-library-store';
@@ -310,7 +310,14 @@ export type ResolvedTakeRefs = {
     vaultAssetId: string | null;
     thumbs: { index: number; thumbUrl: string }[];
   }[];
-  scene: { placeName: string; source: TakeRefSource; vaultAssetId: string | null; thumbUrl: string | null };
+  scene: {
+    placeName: string;
+    source: TakeRefSource;
+    vaultAssetId: string | null;
+    sceneRefId?: string | null;
+    thumbUrl: string | null;
+    sceneCandidates?: { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[];
+  };
   sceneRefIndex: number | null;
 };
 
@@ -454,11 +461,45 @@ async function resolveCharacterSelection(
   return { source: 'unavailable', vaultAssetId: null, images: [] };
 }
 
+/** PRD 52：只取当前 shot.placeId 下的实景参考，最多 2 张；建筑说明完整者优先，再按像素面积降序，同分保留原序。 */
+function pickSceneCandidates(refs: PlaceRefMedia[] | undefined): { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[] {
+  if (!refs?.length) return [];
+  const indexed = refs.map((ref, order) => ({
+    ref,
+    order,
+    hasArch: ref.architectureNotes && ref.architectureNotes.trim().length > 0 ? 1 : 0,
+    area: (ref.width ?? 0) * (ref.height ?? 0),
+  }));
+  indexed.sort((a, b) => b.hasArch - a.hasArch || b.area - a.area || a.order - b.order);
+  return indexed.slice(0, 2).map(({ ref }) => ({
+    refId: ref.id,
+    thumbUrl: `/v1/creative/assets/files/${ref.fileId}`,
+    caption: ref.caption,
+    architectureNotes: ref.architectureNotes ?? null,
+  }));
+}
+
 async function resolveSceneSelection(
   input: { client: pg.PoolClient; account: string; pinned: VaultShotRow[] },
   choice: Shot['vaultSceneId'],
+  sceneRefId: Shot['sceneRefId'],
+  placeRefs: PlaceRefMedia[] | undefined,
   placeName: string,
-): Promise<SceneSelection> {
+): Promise<SceneSelection & { sceneRefId?: string | null }> {
+  // PRD 52：显式选中地点实景参考 refId 时，严格只在当前 shot.placeId 的 refs 中查找（跨地点或移除后视为失效要求重选）
+  if (typeof sceneRefId === 'string' && sceneRefId.trim()) {
+    const ref = (placeRefs ?? []).find((r) => r.id === sceneRefId.trim());
+    if (!ref) return { source: 'unavailable', vaultAssetId: null, sceneRefId: sceneRefId.trim(), image: null };
+    return {
+      source: 'place_ref',
+      vaultAssetId: null,
+      sceneRefId: ref.id,
+      image: {
+        file: { kind: 'creative_file', fileId: ref.fileId, mime: 'image/jpeg' },
+        thumbUrl: `/v1/creative/assets/files/${ref.fileId}`,
+      },
+    };
+  }
   if (choice === 'none') return { source: 'none', vaultAssetId: null, image: null };
   if (typeof choice === 'string') {
     const asset = await vaultAssetById(input.client, input.account, choice);
@@ -493,8 +534,15 @@ export async function resolveTakeRefs(
   const pinned = await pinnedVaultRows(client, account, dossier);
   const place = document.entities.find((item) => item.id === shot.placeId);
   const placeName = place?.name ?? '';
+  const sceneCandidates = pickSceneCandidates(place?.place?.refs);
 
-  const sceneSelection = await resolveSceneSelection({ client, account, pinned }, shot.vaultSceneId, placeName);
+  const sceneSelection = await resolveSceneSelection(
+    { client, account, pinned },
+    shot.vaultSceneId,
+    shot.sceneRefId,
+    place?.place?.refs,
+    placeName,
+  );
   const characterLimit = sceneSelection.image ? 8 : 9;
   const frames = shot.cast.map((member) =>
     castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
@@ -547,7 +595,9 @@ export async function resolveTakeRefs(
       placeName,
       source: sceneSelection.source,
       vaultAssetId: sceneSelection.vaultAssetId,
+      sceneRefId: sceneSelection.sceneRefId ?? null,
       thumbUrl: sceneSelection.image?.thumbUrl ?? null,
+      sceneCandidates,
     },
     sceneRefIndex,
   };

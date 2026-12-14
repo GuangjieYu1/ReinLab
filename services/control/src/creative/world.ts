@@ -55,6 +55,8 @@ export type CreativeDocument = {
   artStyle?: string | null;
   /** 世界地图的概念美术版本（选用那张在 basemap 的 image 层）。 */
   conceptArts?: import('@reinlab/contracts').ConceptArt[];
+  /** PRD 52：待人工认领的实景参考图。 */
+  unmatched?: import('@reinlab/contracts').PlaceRefMedia[];
   /** MVP-3：每个地点的白模（历史版本也在，按 version 取）。 */
   whiteboxes?: { placeId: string; version: number; prims: unknown[]; updatedAt: string }[];
   /** MVP-3：镜头（归作品的某一场）。 */
@@ -535,6 +537,9 @@ export function applyOps(
         const patch = clone(op.patch ?? {}) as Partial<Entity> & Record<string, unknown>;
         if (patch.place && prev.place?.blenderScene !== undefined && !('blenderScene' in patch.place)) {
           patch.place = { ...patch.place, blenderScene: clone(prev.place.blenderScene) };
+        }
+        if (patch.place && prev.place?.refs !== undefined && !('refs' in patch.place)) {
+          patch.place = { ...patch.place, refs: clone(prev.place.refs) };
         }
         next.entities[index] = {
           ...prev,
