@@ -54,19 +54,45 @@ function resolvePythonBin(): string {
 }
 
 const PY_RANGE_QUERY = `
-import io, json, sys, urllib.request
+import concurrent.futures, io, json, sys, urllib.request
 import pyarrow.parquet as pq
 
 url = sys.argv[1]
 minx, miny, maxx, maxy = map(float, sys.argv[2:6])
 
-class HttpRangeFile(io.RawIOBase):
+def http_get(u, start, end):
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(u, headers={"Range": f"bytes={start}-{end}", "User-Agent": "ReinLab/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.read()
+        except Exception:
+            if attempt == 2:
+                raise
+
+class CoalescedHttpFile(io.RawIOBase):
     def __init__(self, u):
         self.url = u
         req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": "ReinLab/1.0"})
         with urllib.request.urlopen(req, timeout=12) as r:
             self.size = int(r.headers["Content-Length"])
         self.pos = 0
+        self.spans = []
+    def prefetch(self, ranges):
+        if not ranges:
+            return
+        ranges = sorted(ranges)
+        merged = [list(ranges[0])]
+        for s, e in ranges[1:]:
+            if s <= merged[-1][1] + 256 * 1024:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [(s, ex.submit(http_get, self.url, s, e)) for s, e in merged]
+            for s, f in futs:
+                data = f.result()
+                self.spans.append((s, s + len(data) - 1, data))
     def readable(self): return True
     def seekable(self): return True
     def tell(self): return self.pos
@@ -78,9 +104,13 @@ class HttpRangeFile(io.RawIOBase):
     def read(self, n=-1):
         if n == 0 or self.pos >= self.size: return b""
         end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "ReinLab/1.0", "Connection": "close"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = r.read()
+        for s, e, buf in self.spans:
+            if s <= self.pos and end <= e:
+                out = buf[self.pos - s : end - s + 1]
+                self.pos += len(out)
+                return out
+        data = http_get(self.url, self.pos, end)
+        self.spans.append((self.pos, self.pos + len(data) - 1, data))
         self.pos += len(data)
         return data
     def readinto(self, b):
@@ -88,8 +118,9 @@ class HttpRangeFile(io.RawIOBase):
         b[:len(data)] = data
         return len(data)
 
-hf = HttpRangeFile(url)
-pf = pq.ParquetFile(io.BufferedReader(hf, buffer_size=256 * 1024))
+hf = CoalescedHttpFile(url)
+hf.prefetch([(max(0, hf.size - 384 * 1024), hf.size - 1)])
+pf = pq.ParquetFile(hf)
 matched = []
 for i in range(pf.num_row_groups):
     rg = pf.metadata.row_group(i)
@@ -104,6 +135,16 @@ for i in range(pf.num_row_groups):
 
 out = []
 if matched:
+    want_paths = {"height", "var", "bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"}
+    ranges = []
+    for i in matched[:4]:
+        rg = pf.metadata.row_group(i)
+        for c in range(rg.num_columns):
+            col = rg.column(c)
+            if col.path_in_schema in want_paths:
+                off = min(x for x in [col.data_page_offset, col.dictionary_page_offset] if x is not None and x > 0)
+                ranges.append((off, off + col.total_compressed_size - 1))
+    hf.prefetch(ranges)
     cols = ["height", "bbox"]
     if "var" in pf.schema_arrow.names:
         cols.append("var")
@@ -146,7 +187,7 @@ export async function fetchGbaHeights(origin: LngLat, radiusM: number): Promise<
         String(lng + dLng),
         String(lat + dLat),
       ],
-      { timeout: 40_000, maxBuffer: 8 * 1024 * 1024 },
+      { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
     );
     const rows = JSON.parse(stdout.trim() || "[]") as [
       number,
