@@ -11,8 +11,14 @@
 import type { LngLat, Op, ShotSettings, SwarmSnapshot } from "@reinlab/contracts";
 import type { Database } from "../db/database";
 import type { ModelService } from "../curriculum/models";
-import { searchPlaces } from "./providers";
-import { addWebRef, fetchWebRef, searchWikimediaSpotPhotos, type ExploreStorage } from "./refs";
+import { searchAmapSpotPhotos, searchPlaces } from "./providers";
+import {
+  addWebRef,
+  fetchWebRef,
+  searchFlickrSpotPhotos,
+  searchWikimediaSpotPhotos,
+  type ExploreStorage,
+} from "./refs";
 import { applyOps, readPlan, type OpsOutcome } from "./service";
 
 export type BriefPhotoCandidate = {
@@ -68,7 +74,7 @@ const BRIEF_SYSTEM = `你是 ReinLab 探索台的「旅拍总导演 & 终稿综�
 4. spots（4–5 个最互补、差异化最强的机位）：
    - name 写具体准确地名；searchQuery 写适合高德搜索的完整地名（含城市）；
    - coordinates 若证据里明确给出了精确 WGS84 [lng, lat] 就原样填，不编造，不确定就填 null；
-   - window 按北京时间 24 小时制写 {"startHHMM":"09:00","endHHMM":"10:30"}，遵循顺光/避风动线且不互相打架；
+   - window 必须结合成稿里的当日时间轴或顺光避风动线，按北京时间 24 小时制为每个机位填上明确时段 {"startHHMM":"09:00","endHHMM":"10:30"}（不要留 null）；
    - facing 写相机朝向角度（0–359，正北=0 顺时针），不确定填 null；
    - focal 只从用户已有焦段里选（数字数组如 [85, 35]）；
    - settings 给出实用起点 {"focalMm":85,"aperture":2.8,"shutterS":0.002,"iso":200}（shutterS 用秒，如 1/500s = 0.002）；
@@ -402,11 +408,14 @@ export async function applyBriefToExplorePlan(input: {
         platform?: string;
         image: { bytes: Buffer; mime: string } | null;
       }[] = [];
+      const seenImg = new Set<string>();
+      const imgCount = () => fetchedRefs.filter((r) => r.image).length;
 
-      // 1) 优先抓群研白名单里的实拍图/网页
+      // 1) 优先抓群研白名单里的公开攻略页 / 实拍图（马蜂窝、携程、图虫、知乎、文旅官网等）
       for (const cand of spot.photoUrls.slice(0, 2)) {
         const mat = await fetchWebRef(cand.url, { timeoutMs: 8_000 }).catch(() => null);
         if (mat?.image) {
+          seenImg.add(cand.url);
           fetchedRefs.push({
             pageUrl: mat.page?.url ?? cand.url,
             pageTitle: mat.page?.title ?? cand.title ?? spot.name,
@@ -421,17 +430,64 @@ export async function applyBriefToExplorePlan(input: {
             image: null,
           });
         }
-        if (fetchedRefs.filter((r) => r.image).length >= 2) break;
+        if (imgCount() >= 2) break;
       }
 
-      // 2) 若还没拿到真实本地图片副本，用公开 CC 协议的 Wikimedia Commons 补齐实景地标图
-      if (fetchedRefs.filter((r) => r.image).length < 1) {
+      // 2) 国内机位优先补齐「高德地图 POI 实景图」（复用已有 AMAP_KEY，解决最后一公里实景命中）
+      if (imgCount() < 2) {
+        for (const q of cleanPhotoQuery(cityHint, spot.name, spot.searchQuery)) {
+          const amapPhotos = await searchAmapSpotPhotos({ q, near: coords, limit: 2 }).catch(() => []);
+          for (const item of amapPhotos) {
+            if (seenImg.has(item.imageUrl)) continue;
+            const mat = await fetchWebRef(item.imageUrl, { timeoutMs: 8_000 }).catch(() => null);
+            if (mat?.image) {
+              seenImg.add(item.imageUrl);
+              fetchedRefs.push({
+                pageUrl: item.pageUrl,
+                pageTitle: item.title || spot.name,
+                platform: item.platform,
+                image: mat.image,
+              });
+            }
+            if (imgCount() >= 2) break;
+          }
+          if (imgCount() >= 2) break;
+        }
+      }
+
+      // 3) 补充 Flickr 公开摄影师实拍视角（比百科照更有构图感）
+      if (imgCount() < 2) {
+        const flickrHits = await searchFlickrSpotPhotos(
+          cleanPhotoQuery(cityHint, spot.name, spot.searchQuery)[0] ?? spot.name,
+          2,
+        ).catch(() => []);
+        for (const item of flickrHits) {
+          if (seenImg.has(item.imageUrl)) continue;
+          const mat = await fetchWebRef(item.imageUrl, { timeoutMs: 8_000 }).catch(() => null);
+          if (mat?.image) {
+            seenImg.add(item.imageUrl);
+            fetchedRefs.push({
+              pageUrl: item.pageUrl,
+              pageTitle: item.title || spot.name,
+              author: item.author,
+              platform: item.platform,
+              image: mat.image,
+            });
+          }
+          if (imgCount() >= 2) break;
+        }
+      }
+
+      // 4) 最后兜底 Wikimedia Commons 公开 CC 协议实景地标图
+      if (imgCount() < 1) {
         for (const q of cleanPhotoQuery(cityHint, spot.name, spot.searchQuery)) {
           const wiki = await searchWikimediaSpotPhotos(q, 2);
           if (!wiki.length) continue;
           for (const item of wiki) {
+            if (seenImg.has(item.imageUrl)) continue;
             const mat = await fetchWebRef(item.imageUrl, { timeoutMs: 8_000 }).catch(() => null);
             if (mat?.image) {
+              seenImg.add(item.imageUrl);
               fetchedRefs.push({
                 pageUrl: item.pageUrl,
                 pageTitle: item.title || spot.name,
@@ -440,9 +496,9 @@ export async function applyBriefToExplorePlan(input: {
                 image: mat.image,
               });
             }
-            if (fetchedRefs.filter((r) => r.image).length >= 2) break;
+            if (imgCount() >= 2) break;
           }
-          if (fetchedRefs.filter((r) => r.image).length >= 1) break;
+          if (imgCount() >= 1) break;
         }
       }
 

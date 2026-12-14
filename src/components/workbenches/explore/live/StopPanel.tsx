@@ -92,9 +92,10 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
 
 const WhiteModel = lazy(() => import('./WhiteModel'));
 
-/** 机位面里白模要用的后端能力（取场景、重算受光、听场景事件、改停留点）。 */
+/** 机位面里白模要用的后端能力（取场景、手动补填楼高、重算受光、听场景事件、改停留点）。 */
 export type SceneApi = {
-  scene: (stopId: string) => Promise<BuildingScene>;
+  scene: (stopId: string, refresh?: boolean) => Promise<BuildingScene>;
+  setBuildingHeight?: (stopId: string, buildingId: string, input: { heightM?: number | null; levels?: number | null }) => Promise<BuildingScene>;
   recompute: (stopId: string) => Promise<void>;
   onScene: (f: (stopId: string) => void) => () => void;
   patch: (p: Partial<Stop>) => void;
@@ -123,17 +124,27 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api }: {
   const [waited, setWaited] = useState(0);
   const [pick, setPick] = useState<'subject' | 'area' | null>(null);
   const [busy, setBusy] = useState(false);
-  const load = (force = false) => {
-    if (!force && sceneCache.has(key)) { setScene(sceneCache.get(key)!); return; }
+  const [refreshing, setRefreshing] = useState(false);
+  const load = (force = false, refreshRemote = false) => {
+    if (!force && !refreshRemote && sceneCache.has(key)) { setScene(sceneCache.get(key)!); return; }
     setErr(null); setWaited(0);
-    api.scene(stop.id).then(sc => { sceneCache.set(key, sc); setScene(sc); },
-      e => setErr((e as { code?: string })?.code === 'NOT_FOUND' ? '建筑数据还没接上' : e instanceof Error ? e.message : '取不到建筑数据'));
+    if (refreshRemote) setRefreshing(true);
+    api.scene(stop.id, refreshRemote).then(sc => { sceneCache.set(key, sc); setScene(sc); },
+      e => setErr((e as { code?: string })?.code === 'NOT_FOUND' ? '建筑数据还没接上' : e instanceof Error ? e.message : '取不到建筑数据'))
+      .finally(() => { if (refreshRemote) setRefreshing(false); });
   };
   useEffect(() => { setScene(sceneCache.get(key) ?? null); setErr(null); setPick(null); }, [key]);
   useEffect(() => { if (open && !scene && !err) load(); }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!open || scene || err) return; const t = window.setInterval(() => setWaited(w => w + 1), 1000); return () => window.clearInterval(t); }, [open, scene, err]);
   useEffect(() => api.onScene(id => { if (id === stop.id && open) { sceneCache.delete(key); load(true); } }), [api, stop.id, open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   const recompute = async () => { setBusy(true); try { await api.recompute(stop.id); sceneCache.delete(key); load(true); } catch (e) { setErr(e instanceof Error ? e.message : '重算没成功'); } finally { setBusy(false); } };
+  const saveBuildingHeight = api.setBuildingHeight
+    ? async (buildingId: string, input: { heightM?: number | null; levels?: number | null }) => {
+        const updated = await api.setBuildingHeight!(stop.id, buildingId, input);
+        sceneCache.set(key, updated);
+        setScene(updated);
+      }
+    : undefined;
 
   const body = plan.gear.map(g => g.data).find((g): g is Extract<typeof g, { type: 'gear' }> => g.type === 'gear' && g.kind === 'body');
   const focals = [...new Set([...(stop.detail?.settings?.focalMm ? [stop.detail.settings.focalMm] : []), ...(stop.focal ?? [])])];
@@ -158,10 +169,13 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api }: {
             focals={focals.length ? focals : [35]} sensor={body?.sensor ?? null} orientation={stop.detail?.frame?.orientation ?? 'landscape'}
             cameraHeightM={stop.cameraHeightM ?? 1.5} subjectHeightM={stop.subjectHeightM ?? 1.5}
             highlight={blockingAt(stop, at)} pick={pick}
-            onPick={p => { api.patch(pick === 'area' ? { areaRef: p } : { subjectPoint: p }); setPick(null); }} />
+            onPick={p => { api.patch(pick === 'area' ? { areaRef: p } : { subjectPoint: p }); setPick(null); }}
+            onHeightChange={saveBuildingHeight} />
           <p className="exw-note">
             {stop.light2 ? `受光第 ${stop.light2.version} 版 · ${new Date(stop.light2.computedAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })} 算 · ` : '受光还在算（算完会自动刷新）· '}
-            <button className="dm-link" disabled={busy} onClick={() => void recompute()}>{busy ? '正在重算…' : '重算受光'}</button>
+            <button className="dm-link" disabled={busy || refreshing} onClick={() => void recompute()}>{busy ? '正在重算…' : '重算受光'}</button>
+            {' · '}
+            <button className="dm-link" disabled={busy || refreshing} onClick={() => load(true, true)}>{refreshing ? '正在拉取卫星楼高…' : '补全卫星楼高 / 刷新白模'}</button>
           </p>
         </Suspense></SafeBox>}
   </section>;

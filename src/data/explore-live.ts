@@ -156,7 +156,9 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
     postFieldEvents: events => call('POST', `${base}/field-events`, { events }),
     fieldEvents: async () => (await call<{ items: never[] }>('GET', `${base}/field-events`)).items,
     revision: rev => call('GET', `${base}/revisions/${rev}`),
-    scene: stopId => call('GET', `${base}/scene?stopId=${enc(stopId)}`),
+    scene: (stopId, refresh) => call('GET', `${base}/scene?stopId=${enc(stopId)}${refresh ? '&refresh=1' : ''}`),
+    setBuildingHeight: (stopId, buildingId, input) =>
+      call('POST', `${base}/scene/building-height`, { stopId, buildingId, ...input }),
     review: liveReview(base),
     async recomputeLight(stopId) { await call('POST', `${base}/light/recompute`, { stopId }); },
     async commands() { return (await call<{ commands: KernelCommand[] }>('GET', '/v1/kernel/commands?bench=exploration')).commands; },

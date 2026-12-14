@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { registerKernelRuns, viewingLine, composeExplorePrompt, summarizeUserOps, explorationCommands, EXPLORE_QUERY_MARKER } from "../src/api/kernel-runs";
 import { composeDelegationPrompt } from "../src/swarm/delegation";
 import { extractHtmlImageCandidates } from "../src/explore/refs";
+import { enrichBuildingsWithGba, gbaTileName } from "../src/explore/gba";
 import type { ApiEnv } from "../src/api/context";
 
 const ACCOUNT = "00000000-0000-4000-8000-000000000001";
@@ -120,5 +121,44 @@ describe("探索台命令与正在看上下文", () => {
       "https://cdn.example.com/spot2.webp",
       "https://img.example.com/bangchuidao.jpg",
     ]);
+  });
+
+  it("gbaTileName 与 enrichBuildingsWithGba 按 5° 瓦片补全未知楼高且不覆盖已有 OSM 高度", () => {
+    expect(gbaTileName([121.688, 38.92])).toBe("e120_n40_e125_n35.parquet");
+    const origin: [number, number] = [121.688, 38.92];
+    const res = enrichBuildingsWithGba(
+      [
+        {
+          id: "way/1",
+          osm: "way/1",
+          footprint: [[0, 0], [20, 0], [20, 20], [0, 20], [0, 0]],
+          baseM: 0,
+          heightM: null,
+          minHeightM: 0,
+          heightSource: "unknown",
+          basis: "未知",
+        },
+        {
+          id: "way/2",
+          osm: "way/2",
+          footprint: [[40, 0], [60, 0], [60, 20], [40, 20], [40, 0]],
+          baseM: 0,
+          heightM: 32,
+          minHeightM: 0,
+          heightSource: "tag",
+          basis: "height=32",
+        },
+      ],
+      origin,
+      [
+        { minLng: 121.6879, minLat: 38.9199, maxLng: 121.6883, maxLat: 38.9202, heightM: 24.4, variance: 4 },
+        { minLng: 121.6884, minLat: 38.9199, maxLng: 121.6888, maxLat: 38.9202, heightM: 99, variance: 1 },
+      ],
+    );
+    expect(res.filled).toBe(1);
+    expect(res.remainingUnknown).toBe(0);
+    expect(res.buildings[0]).toMatchObject({ heightM: 24.4, heightSource: "gba" });
+    expect(res.buildings[0].basis).toContain("GlobalBuildingAtlas LoD1");
+    expect(res.buildings[1]).toMatchObject({ heightM: 32, heightSource: "tag" });
   });
 });

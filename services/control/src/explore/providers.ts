@@ -33,6 +33,32 @@ export function configureGeoProviders(providers: GeoProviders) {
   current = providers;
 }
 
+export async function searchAmapSpotPhotos(input: {
+  q: string;
+  near?: LngLat | null;
+  limit?: number;
+}): Promise<{ imageUrl: string; pageUrl: string; title: string; platform: string }[]> {
+  if (!current.amapKey) return [];
+  const limit = Math.min(Math.max(input.limit ?? 3, 1), 6);
+  const hits = await searchPlaces({ q: input.q, near: input.near, provider: "amap", limit: 5 }).catch(() => []);
+  const out: { imageUrl: string; pageUrl: string; title: string; platform: string }[] = [];
+  const seen = new Set<string>();
+  for (const hit of hits) {
+    for (const p of hit.photos ?? []) {
+      if (seen.has(p.url)) continue;
+      seen.add(p.url);
+      out.push({
+        imageUrl: p.url,
+        pageUrl: `https://ditu.amap.com/search?query=${encodeURIComponent(hit.name)}`,
+        title: p.title ? `${hit.name} · ${p.title}` : hit.name,
+        platform: "高德地图实景",
+      });
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
 export function geoProviderStatus() {
   return { amap: Boolean(current.amapKey), ors: Boolean(current.orsKey) };
 }
@@ -59,7 +85,8 @@ const amapPoint = (value: unknown): LngLat | null => {
   return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : null;
 };
 
-export type PlaceHit = { name: string; address?: string; at: LngLat; source: Source };
+export type PlacePhoto = { url: string; title?: string };
+export type PlaceHit = { name: string; address?: string; at: LngLat; source: Source; photos?: PlacePhoto[] };
 
 /** 查地点。缺配置时抛 PLACES_NOT_CONFIGURED，页面照实显示「没配置」。 */
 export async function searchPlaces(input: {
@@ -91,7 +118,13 @@ export async function searchPlaces(input: {
         // 页面据此显示「没配置」而不是报错弹窗；助手据此照实转述。
         { provider: "amap", missing: ["AMAP_KEY"] },
       );
-    const params = new URLSearchParams({ key: current.amapKey, keywords: q, offset: String(limit), page: "1" });
+    const params = new URLSearchParams({
+      key: current.amapKey,
+      keywords: q,
+      offset: String(limit),
+      page: "1",
+      extensions: "all",
+    });
     if (input.near) {
       const [lng, lat] = wgs84ToGcj02(input.near);
       params.set("location", `${lng},${lat}`);
@@ -105,6 +138,17 @@ export async function searchPlaces(input: {
     return pois.flatMap((poi: any) => {
       const gcj = amapPoint(poi?.location);
       if (!gcj) return [];
+      const photos: PlacePhoto[] = Array.isArray(poi?.photos)
+        ? poi.photos
+            .map((p: any) => {
+              const url = typeof p?.url === "string" ? p.url.trim() : "";
+              if (!/^https?:\/\//i.test(url)) return null;
+              const title = typeof p?.title === "string" && p.title.trim() ? p.title.trim().slice(0, 100) : undefined;
+              return { url, ...(title ? { title } : {}) };
+            })
+            .filter((x: PlacePhoto | null): x is PlacePhoto => !!x)
+            .slice(0, 6)
+        : [];
       return [
         {
           name: String(poi?.name ?? "未命名地点").slice(0, 120),
@@ -112,6 +156,7 @@ export async function searchPlaces(input: {
           // 高德给的是 GCJ-02：进业务层立刻转回 WGS84，之后不再重复偏移。
           at: gcj02ToWgs84(gcj),
           source: amapSource(),
+          ...(photos.length ? { photos } : {}),
         },
       ];
     });

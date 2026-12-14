@@ -230,7 +230,7 @@ export type Building = {
   holes?: [number, number][][];
   baseM: number | null;                          // 基底海拔（相对 origin 地面），未知 null
   heightM: number | null; minHeightM: number;    // 未知高度 null：只画轮廓 + 未知标记
-  heightSource: 'tag' | 'levels' | 'unknown'; basis: string;   // 如 "building:levels=6 × 3 m"
+  heightSource: 'tag' | 'levels' | 'gba' | 'manual' | 'unknown'; basis: string;   // 如 "building:levels=6 × 3 m"
 };
 export type BuildingScene = {
   id: string; version: number; origin: LngLat; radiusM: number; fetchedAt: string; source: string;

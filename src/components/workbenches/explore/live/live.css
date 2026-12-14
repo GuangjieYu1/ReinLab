@@ -338,3 +338,11 @@ html[data-ad-wide] .exl-usage-btn { margin:0 6px; padding:0 8px; }
 .exl-brief-fb { font:500 11px/1.4 var(--rh-f-mono); color:#6b6865; border-top:1px dashed #14121322; padding-top:5px; }
 .exl-brief-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; border-top:1.5px solid #141213; background:#f0eeea; }
 .exl-brief-foot > div { display:flex; gap:8px; flex-wrap:wrap; }
+
+/* ── 白模单栋楼高手动补填条 ─────────────────────────────────────────── */
+.exw-info-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.exw-info-top .dm-link { margin-left:auto; }
+.exw-height-edit { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:4px; padding-top:6px; border-top:1px dashed #14121328; font:500 11px/1.2 var(--rh-f-mono); }
+.exw-height-edit label { display:inline-flex; align-items:center; gap:4px; }
+.exw-height-edit input { width:58px; padding:3px 5px; border:1px solid #141213; background:#fff; font:600 11.5px/1.2 var(--rh-f-mono); }
+.exw-height-edit .rh-btn { height:24px; padding:0 8px; font-size:11px; }

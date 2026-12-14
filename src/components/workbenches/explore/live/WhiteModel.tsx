@@ -10,7 +10,7 @@ import { hm, localToDate, sunPos } from './sunlive';
 // 点地面可以放模特站位 / 片区参考点（写回计划，服务端重算受光）；点楼看它的高度来源。
 
 const FULL_FRAME = { wMm: 36, hMm: 24 };
-const SKY = 0xfbfbf9, GROUND = 0xd9d5cc, BLOCK = 0xe8e6e1, EDGE = 0x141213, ORANGE = 0xff7a1a, HIT = 0xffb27a;
+const SKY = 0xfbfbf9, GROUND = 0xd9d5cc, BLOCK = 0xe8e6e1, GBA_BLOCK = 0xe1ddd0, MANUAL_BLOCK = 0xd7e3ec, EDGE = 0x141213, ORANGE = 0xff7a1a, HIT = 0xffb27a;
 const K = Math.PI / 180, R = 6371008.8;
 
 /** 经纬度 ↔ 以 origin 为原点的米（东、北）。场景尺度（1 km）够用。 */
@@ -26,9 +26,15 @@ function unknownTag() {
   sp.scale.set(0.16, 0.04, 1); sp.renderOrder = 2; return sp;
 }
 
-const SOURCE: Record<Building['heightSource'], string> = { tag: '标注高度', levels: '按层数估算', unknown: '高度未知' };
+const SOURCE: Record<Building['heightSource'], string> = {
+  tag: 'OSM 标注高度',
+  levels: 'OSM 按层数估算',
+  gba: '卫星反演 (GBA LoD1)',
+  manual: '手动补填',
+  unknown: '高度未知',
+};
 
-export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, focals, sensor, orientation, cameraHeightM, subjectHeightM, highlight, pick, onPick }: {
+export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, focals, sensor, orientation, cameraHeightM, subjectHeightM, highlight, pick, onPick, onHeightChange }: {
   scene: BuildingScene; stop: Stop; day: string; tz: string; minutes: number; onMinutes: (m: number) => void;
   focals: number[]; sensor: { wMm: number; hMm: number } | null; orientation: 'portrait' | 'landscape';
   cameraHeightM: number; subjectHeightM: number;
@@ -36,12 +42,27 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
   highlight: string[];
   /** 点地面放什么：模特站位 / 片区参考点；null = 点楼看信息 */
   pick: 'subject' | 'area' | null; onPick: (at: LngLat) => void;
+  onHeightChange?: (buildingId: string, input: { heightM?: number | null; levels?: number | null }) => Promise<void>;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<'orbit' | 'camera'>('orbit');
   const [focal, setFocal] = useState(focals[0] ?? 35);
   const [orient, setOrient] = useState(orientation);
   const [info, setInfo] = useState<Building | null>(null);
+  const [editLevels, setEditLevels] = useState('');
+  const [editMeters, setEditMeters] = useState('');
+  const [savingHeight, setSavingHeight] = useState(false);
+  const [heightErr, setHeightErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (!info) return;
+    const latest = scene.buildings.find(b => b.id === info.id);
+    if (latest) setInfo(latest);
+  }, [scene.version, scene.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setEditLevels('');
+    setEditMeters(info?.heightM != null ? String(info.heightM) : '');
+    setHeightErr(null);
+  }, [info?.id]);
   const [tilt, setTilt] = useState(0);   // 机位视角的俯仰（度，正为仰拍）；只是看，不写回计划
   const [turn, setTurn] = useState<number | null>(null);   // 机位视角里临时转头看（度）；不写回计划
   useEffect(() => { if (focals.length && !focals.includes(focal)) setFocal(focals[0]); }, [focals.join()]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -82,6 +103,8 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
     const edgeMat = new THREE.LineBasicMaterial({ color: EDGE, transparent: true, opacity: 0.55 });
     const unknownMat = new THREE.LineDashedMaterial({ color: ORANGE, dashSize: 3, gapSize: 2 });
     const blockMat = new THREE.MeshLambertMaterial({ color: BLOCK });
+    const gbaMat = new THREE.MeshLambertMaterial({ color: GBA_BLOCK });
+    const manualMat = new THREE.MeshLambertMaterial({ color: MANUAL_BLOCK });
     const meshes = new Map<string, THREE.Mesh>();
     // "高度未知"牌子只挂离机位最近的 12 栋（其余靠橙色轮廓），楼多时不糊成一片
     const near = new Set(scene.buildings.filter(b => b.heightM === null)
@@ -104,7 +127,8 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
       const height = Math.max(0.5, b.heightM - b.minHeightM);
       const geo = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false });
       geo.rotateX(-Math.PI / 2);   // 挤出方向朝上；shape 的 y（北）变成 -z
-      const mesh = new THREE.Mesh(geo, blockMat);
+      const mat = b.heightSource === 'manual' ? manualMat : b.heightSource === 'gba' ? gbaMat : blockMat;
+      const mesh = new THREE.Mesh(geo, mat);
       mesh.position.y = (b.baseM ?? 0) + b.minHeightM; mesh.castShadow = mesh.receiveShadow = true; mesh.userData.b = b; sc.add(mesh); meshes.set(b.id, mesh);
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30), edgeMat); edges.position.copy(mesh.position); sc.add(edges);
     }
@@ -195,6 +219,29 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
 
   const unknown = scene.buildings.filter(b => b.heightM === null).length;
   const estimated = scene.buildings.filter(b => b.heightSource === 'levels').length;
+  const gbaCount = scene.buildings.filter(b => b.heightSource === 'gba').length;
+  const manualCount = scene.buildings.filter(b => b.heightSource === 'manual').length;
+  const submitHeight = async (modeType: 'save' | 'clear') => {
+    if (!info || !onHeightChange) return;
+    setSavingHeight(true); setHeightErr(null);
+    try {
+      if (modeType === 'clear') {
+        await onHeightChange(info.id, { heightM: null, levels: null });
+      } else {
+        const lv = editLevels.trim() ? Number(editLevels) : null;
+        const hmVal = editMeters.trim() ? Number(editMeters) : null;
+        if ((lv === null || !Number.isFinite(lv) || lv <= 0) && (hmVal === null || !Number.isFinite(hmVal) || hmVal <= 0)) {
+          setHeightErr('请填大于 0 的层数或米数');
+          return;
+        }
+        await onHeightChange(info.id, lv && lv > 0 ? { levels: lv } : { heightM: hmVal });
+      }
+    } catch (e) {
+      setHeightErr(e instanceof Error ? e.message : '保存失败');
+    } finally {
+      setSavingHeight(false);
+    }
+  };
   const allFocals = [...new Set([...focals, focal])].sort((a, b) => a - b);
   return <div className="exw">
     <div className="exw-tools">
@@ -210,15 +257,25 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
       {mode === 'camera' && <div className="exw-frame"><i className="v1" /><i className="v2" /><i className="h1" /><i className="h2" /></div>}
       {pick && mode === 'orbit' && <div className="exw-pickhint">在地面上点一下，放{pick === 'subject' ? '模特站位' : '片区参考点'}</div>}
       {info && !pick && mode === 'orbit' && <div className="exw-info">
-        <b>{info.osm}</b>
-        <span>{info.heightM === null ? '高度未知（只画轮廓）' : `${info.heightM.toFixed(1)} m · ${SOURCE[info.heightSource]}`}{info.minHeightM ? ` · 离地 ${info.minHeightM} m 起` : ''}</span>
+        <div className="exw-info-top">
+          <b>{info.osm}</b>
+          <span>{info.heightM === null ? '高度未知（只画轮廓）' : `${info.heightM.toFixed(1)} m · ${SOURCE[info.heightSource]}`}{info.minHeightM ? ` · 离地 ${info.minHeightM} m 起` : ''}</span>
+          <button className="dm-link" onClick={() => setInfo(null)}>关</button>
+        </div>
         <small>{info.basis}</small>
-        <button className="dm-link" onClick={() => setInfo(null)}>关</button>
+        {onHeightChange && <form className="exw-height-edit" onSubmit={e => { e.preventDefault(); void submitHeight('save'); }}>
+          <label>层数 <input type="number" min={1} max={250} step={1} placeholder="如 25" value={editLevels} onChange={e => { setEditLevels(e.target.value); if (e.target.value) setEditMeters(''); }} /> 层</label>
+          <span>或</span>
+          <label>高度 <input type="number" min={1} max={1500} step={0.5} placeholder="如 75" value={editMeters} onChange={e => { setEditMeters(e.target.value); if (e.target.value) setEditLevels(''); }} /> m</label>
+          <button type="submit" className="rh-btn is-solid" disabled={savingHeight}>{savingHeight ? '保存中…' : '补填并重算受光'}</button>
+          {info.heightSource === 'manual' && <button type="button" className="dm-link" disabled={savingHeight} onClick={() => void submitHeight('clear')}>恢复未知</button>}
+          {heightErr && <em className="exw-warn">{heightErr}</em>}
+        </form>}
       </div>}
     </div>
     <input className="exw-time" type="range" min={300} max={1260} step={5} value={minutes} onChange={e => onMinutes(Number(e.target.value))} aria-label="时间" />
     <div className="exw-note">
-      {hm(minutes)} · {scene.buildings.length} 栋楼（{estimated} 栋按层数估算高度，{unknown} 栋高度未知只画轮廓）· 范围 {scene.radiusM} m · {scene.source}
+      {hm(minutes)} · {scene.buildings.length} 栋楼（{[gbaCount ? `卫星反演 ${gbaCount} 栋` : '', estimated ? `层数估算 ${estimated} 栋` : '', manualCount ? `手动补填 ${manualCount} 栋` : '', `高度未知 ${unknown} 栋`].filter(Boolean).join(' · ')}）· 范围 {scene.radiusM} m · {scene.source}
       {scene.coverage.status === 'empty' && <b> · 这一带没取到建筑数据（不代表没有楼）</b>}
       {scene.coverage.status === 'failed' && <b> · 建筑数据没取到{scene.coverage.note ? `：${scene.coverage.note}` : ''}</b>}
       {scene.coverage.status === 'partial' && <details className="exw-cov"><summary>数据不全，点开看缺什么</summary>{scene.coverage.note}</details>}

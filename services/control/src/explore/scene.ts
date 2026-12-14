@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Building, BuildingScene, LngLat } from "@reinlab/contracts";
+import { enrichBuildingsWithGba, fetchGbaHeights, type GbaLookup } from "./gba";
 
 export const SCENE_RADIUS_M = 1000;
 /** 楼很少变：缓存一周，过期再取。 */
@@ -407,6 +408,7 @@ export async function sceneFor(input: {
   radiusM?: number;
   store?: SceneStore;
   transport?: OverpassTransport;
+  gbaLookup?: GbaLookup;
   now?: Date;
   /** 强制重新取（缓存过期之外的手动刷新）。 */
   refresh?: boolean;
@@ -457,16 +459,85 @@ export async function sceneFor(input: {
     return { scene, cached: false };
   }
   const parsed = buildingsFromOverpass(payload, input.origin);
+  let buildings = parsed.buildings;
+  let coverage = parsed.coverage;
+  let source = "© OpenStreetMap contributors（Overpass API）· building / building:part 原始几何与标签";
+
+  // OSM 存在高度未知建筑时，用 GlobalBuildingAtlas LoD1（TUM 3m 卫星反演）补齐空缺楼高；
+  // 测试环境下默认跳过外网请求，除非显式注入 gbaLookup。
+  const gbaFn = input.gbaLookup ?? (process.env.NODE_ENV === "test" ? null : fetchGbaHeights);
+  if (parsed.stats.unknownHeight > 0 && gbaFn) {
+    const gbaBoxes = await gbaFn(input.origin, radiusM).catch(() => []);
+    if (gbaBoxes.length > 0) {
+      const enriched = enrichBuildingsWithGba(buildings, input.origin, gbaBoxes);
+      if (enriched.filled > 0) {
+        buildings = enriched.buildings;
+        source = `${source} + GlobalBuildingAtlas LoD1（TUM 卫星反演补全 ${enriched.filled} 栋）`;
+        coverage = {
+          status: enriched.remainingUnknown > 0 || coverage.status === "partial" ? "partial" : "ok",
+          note: `${coverage.note}；GlobalBuildingAtlas LoD1 补全了 ${enriched.filled} 栋楼高，仍有 ${enriched.remainingUnknown} 栋高度未知`,
+        };
+      }
+    }
+  }
+
   const scene: BuildingScene = {
     id: key,
     version: (cached?.version ?? 0) + 1,
     origin: input.origin,
     radiusM,
     fetchedAt: now.toISOString(),
-    source: "© OpenStreetMap contributors（Overpass API）· building / building:part 原始几何与标签",
-    buildings: parsed.buildings,
-    coverage: parsed.coverage,
+    source,
+    buildings,
+    coverage,
   };
   await input.store?.write(key, scene).catch(() => undefined);
   return { scene, cached: false };
+}
+
+/** 手动补填或清空单栋楼高（写回场景缓存并递增 version，供白模与受光重算使用）。 */
+export async function overrideBuildingHeight(input: {
+  store: SceneStore;
+  origin: LngLat;
+  radiusM?: number;
+  buildingId: string;
+  heightM?: number | null;
+  levels?: number | null;
+}): Promise<BuildingScene | null> {
+  const radiusM = input.radiusM ?? SCENE_RADIUS_M;
+  const key = sceneKey(input.origin, radiusM);
+  const current = await input.store.read(key).catch(() => null);
+  if (!current) return null;
+  const idx = current.buildings.findIndex((b) => b.id === input.buildingId);
+  if (idx < 0) return null;
+
+  let nextHeight: number | null = null;
+  let nextSource: Building["heightSource"] = "unknown";
+  let nextBasis = "手动清空（恢复楼高未知）";
+  if (typeof input.levels === "number" && Number.isFinite(input.levels) && input.levels > 0 && input.levels <= 250) {
+    nextHeight = Math.round(input.levels * 3 * 10) / 10;
+    nextSource = "manual";
+    nextBasis = `手动补填 ${input.levels} 层 × 3 m = ${nextHeight} m`;
+  } else if (typeof input.heightM === "number" && Number.isFinite(input.heightM) && input.heightM > 0 && input.heightM < 2000) {
+    nextHeight = Math.round(input.heightM * 10) / 10;
+    nextSource = "manual";
+    nextBasis = `手动补填 ${nextHeight} m`;
+  }
+
+  const buildings = current.buildings.map((b, i) =>
+    i === idx ? { ...b, heightM: nextHeight, heightSource: nextSource, basis: nextBasis } : b,
+  );
+  const unknown = buildings.filter((b) => b.heightM === null).length;
+  const manual = buildings.filter((b) => b.heightSource === "manual").length;
+  const updated: BuildingScene = {
+    ...current,
+    version: current.version + 1,
+    buildings,
+    coverage: {
+      status: unknown > 0 ? "partial" : "ok",
+      note: `${current.coverage.note.replace(/；手动补填.*$/, "")}；手动补填 ${manual} 栋，仍有 ${unknown} 栋高度未知`,
+    },
+  };
+  await input.store.write(key, updated);
+  return updated;
 }

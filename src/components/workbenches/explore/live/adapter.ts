@@ -105,7 +105,8 @@ export interface ExploreAdapter {
   fieldEvents(): Promise<FieldEventRecord[]>;
   revision(rev: number): Promise<ExploreSnapshot>;   // 和 load() 同形状
   // ── 第二版：白模与楼影（第 2.6 节）──
-  scene(stopId: string): Promise<BuildingScene>;
+  scene(stopId: string, refresh?: boolean): Promise<BuildingScene>;
+  setBuildingHeight?(stopId: string, buildingId: string, input: { heightM?: number | null; levels?: number | null }): Promise<BuildingScene>;
   recomputeLight(stopId: string): Promise<void>;
   // ── 第二版：照片与回顾（第 2.3–2.5 节）──
   review: ReviewApi;

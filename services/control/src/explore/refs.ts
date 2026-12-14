@@ -469,6 +469,70 @@ export async function searchWikimediaSpotPhotos(
   }
 }
 
+/**
+ * 通过 Flickr 公开 JSON Feed（免 Key、无反爬）按地点标签检索摄影师实拍作品。
+ * 优先使用 tagmode=all 保证相关性；将 _m.jpg 缩略图升级为 _b.jpg（1024px 高清）。
+ */
+export async function searchFlickrSpotPhotos(
+  query: string,
+  limit = 2,
+): Promise<PublicSpotPhoto[]> {
+  const tokens = query
+    .replace(/[（(][^）)]*[）)]/g, " ")
+    .replace(/[·•\-—/,，]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 3);
+  if (!tokens.length) return [];
+  try {
+    const endpoint =
+      "https://www.flickr.com/services/feeds/photos_public.gne?" +
+      new URLSearchParams({
+        format: "json",
+        nojsoncallback: "1",
+        tagmode: "all",
+        tags: tokens.join(","),
+      }).toString();
+    const res = await fetch(endpoint, {
+      headers: {
+        "user-agent": "ReinLab/1.0 (local travel-plan tool)",
+        connection: "close",
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      items?: {
+        title?: string;
+        link?: string;
+        author?: string;
+        media?: { m?: string };
+      }[];
+    };
+    const out: PublicSpotPhoto[] = [];
+    for (const item of data.items ?? []) {
+      const m = item.media?.m?.trim();
+      const link = item.link?.trim();
+      if (!m || !link) continue;
+      // Flickr _m.jpg (240px) -> _b.jpg (1024px)
+      const imageUrl = m.replace(/_m\.jpg$/i, "_b.jpg");
+      const authorMatch = /\("([^"]+)"\)/.exec(item.author ?? "");
+      out.push({
+        imageUrl,
+        pageUrl: link,
+        title: (item.title ?? "").trim() || query,
+        ...(authorMatch?.[1] ? { author: authorMatch[1] } : {}),
+        platform: "Flickr",
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /** fetch 的最小形状：测试可以注入，不依赖 Node 的类型。 */
 export type WeatherLikeTransport = (url: string) => Promise<{
   ok: boolean;

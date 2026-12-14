@@ -322,7 +322,10 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   };
   // —— 页面动作（点击即授权）——
   const sceneApiFor = (st: Stop): SceneApi => ({
-    scene: id => adapter.scene(id),
+    scene: (id, refresh) => adapter.scene(id, refresh),
+    ...(adapter.setBuildingHeight
+      ? { setBuildingHeight: (id, buildingId, input) => adapter.setBuildingHeight!(id, buildingId, input) }
+      : {}),
     recompute: id => adapter.recomputeLight(id),
     onScene: f => { sceneSubs.current.add(f); return () => { sceneSubs.current.delete(f); }; },
     patch: p => void x.run([{ op: 'stop.update', id: st.id, patch: p }], sn => sn.plan.stops.some(s2 => s2.id === st.id)),
