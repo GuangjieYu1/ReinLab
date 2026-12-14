@@ -64,6 +64,7 @@ export async function execBlenderPython(input: {
   driverArgs: string[];
   workDir: string;
   timeoutMs: number;
+  onStdoutLine?: (line: string) => void;
 }): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean }> {
   await mkdir(join(input.workDir, 'config'), { recursive: true });
   await mkdir(join(input.workDir, 'data'), { recursive: true });
@@ -87,10 +88,22 @@ export async function execBlenderPython(input: {
     });
     let stdout = '';
     let stderr = '';
+    let lineBuf = '';
     let timedOut = false;
     const cap = 512 * 1024;
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdout.length < cap) stdout += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (stdout.length < cap) stdout += text;
+      if (input.onStdoutLine) {
+        lineBuf += text;
+        let nl = lineBuf.indexOf('\n');
+        while (nl >= 0) {
+          const line = lineBuf.slice(0, nl).replace(/\r$/, '');
+          lineBuf = lineBuf.slice(nl + 1);
+          try { input.onStdoutLine(line); } catch { /* ignore */ }
+          nl = lineBuf.indexOf('\n');
+        }
+      }
     });
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderr.length < cap) stderr += chunk.toString('utf8');

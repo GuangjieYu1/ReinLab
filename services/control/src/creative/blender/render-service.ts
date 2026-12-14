@@ -53,6 +53,9 @@ export type SceneBlenderJobItem = {
   shotId: string;
   shotN: number;
   status: 'pending' | 'running' | 'rendered' | 'skipped' | 'needsWebGL' | 'failed';
+  stage?: 'queued' | 'rendering' | 'encoding';
+  doneFrames?: number;
+  totalFrames?: number;
   preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string };
   reason?: string;
 };
@@ -114,6 +117,7 @@ export async function renderShotWithBlender(
     fps?: number;
     samples?: number;
     force?: boolean;
+    onProgress?: (p: { doneFrames: number; totalFrames: number; stage: 'rendering' | 'encoding' }) => void;
   },
 ): Promise<BlenderShotRenderResult> {
   const { bin, status } = await probeBlender();
@@ -122,9 +126,10 @@ export async function renderShotWithBlender(
   }
 
   const outputMode = input.output ?? 'video';
-  const fps = Math.max(12, Math.min(30, input.fps ?? 24));
-  const width = Math.max(320, Math.min(1920, input.width ?? 1280));
-  const height = Math.max(180, Math.min(1080, input.height ?? 720));
+  // 视频预演对齐 WebGL 预演档位（960x540 · 16fps · 4 samples，约 15–25s/镜）；单帧校验图保留 1280x720 · 16 samples
+  const fps = Math.max(12, Math.min(30, input.fps ?? (outputMode === 'video' ? 16 : 24)));
+  const width = Math.max(320, Math.min(1920, input.width ?? (outputMode === 'video' ? 960 : 1280)));
+  const height = Math.max(180, Math.min(1080, input.height ?? (outputMode === 'video' ? 540 : 720)));
 
   // 1) 短事务冻结本镜输入快照（地点原件、人物动作、运镜关键帧）
   const frozen = await deps.db.withAccount(input.account, async (client) => {
@@ -332,11 +337,14 @@ export async function renderShotWithBlender(
         fps,
         width,
         height,
-        samples: input.samples ?? (input.engine === 'cycles' ? 24 : 12),
+        samples: input.samples ?? (input.engine === 'cycles' ? 16 : outputMode === 'video' ? 4 : 16),
         cameraFrames,
         cast: specCast,
       };
       await writeFile(specPath, JSON.stringify(spec), 'utf8');
+
+      const totalFrames = Math.max(1, cameraFrames.length);
+      input.onProgress?.({ doneFrames: 0, totalFrames, stage: 'rendering' });
 
       const execRes = await execBlenderPython({
         bin,
@@ -344,6 +352,16 @@ export async function renderShotWithBlender(
         driverArgs: ['--blend', blendPath, '--spec', specPath, '--out-dir', outDir],
         workDir,
         timeoutMs: RENDER_TIMEOUT_MS,
+        onStdoutLine: (line) => {
+          const idx = line.indexOf('__REINLAB_PROGRESS__');
+          if (idx < 0) return;
+          try {
+            const p = JSON.parse(line.slice(idx + '__REINLAB_PROGRESS__'.length)) as { done?: number; total?: number };
+            if (typeof p.done === 'number' && typeof p.total === 'number') {
+              input.onProgress?.({ doneFrames: p.done, totalFrames: Math.max(1, p.total), stage: 'rendering' });
+            }
+          } catch { /* ignore */ }
+        },
       });
 
       if (execRes.timedOut) {
@@ -365,6 +383,7 @@ export async function renderShotWithBlender(
       }
 
       // FFmpeg 将帧序列编码为兼容 Seedance 的 H.264/yuv420p MP4
+      input.onProgress?.({ doneFrames: totalFrames, totalFrames, stage: 'encoding' });
       const mp4Path = join(outDir, 'previz.mp4');
       const framesPattern = join(outDir, 'frames', 'f_%04d.jpg');
       const ffmpegBin = resolveFfmpegBin(deps.ffmpegPath);
@@ -552,6 +571,8 @@ export async function startSceneBlenderRenderJob(
       for (const item of job.items) {
         if (item.status !== 'pending') continue;
         item.status = 'running';
+        item.stage = 'rendering';
+        item.doneFrames = 0;
         job.updatedAt = new Date().toISOString();
         try {
           const res = await renderShotWithBlender(deps, {
@@ -561,6 +582,12 @@ export async function startSceneBlenderRenderJob(
             ...(input.engine ? { engine: input.engine } : {}),
             output: 'video',
             force: input.force,
+            onProgress: (p) => {
+              item.stage = p.stage;
+              item.doneFrames = p.doneFrames;
+              item.totalFrames = p.totalFrames;
+              job.updatedAt = new Date().toISOString();
+            },
           });
           item.status = 'rendered';
           if (res.preview) item.preview = res.preview;

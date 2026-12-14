@@ -458,10 +458,14 @@ def main():
     # 3) 配置渲染引擎并输出
     engine = pick_engine(spec.get("engine", "eevee"))
     scene.render.engine = engine
-    if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
-        scene.eevee.taa_render_samples = int(spec.get("samples", 12))
+    if hasattr(scene, "eevee"):
+        if hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = int(spec.get("samples", 4 if output_mode == "video" else 16))
+        # 视频预演关闭屏幕空间光追以换取 3x 渲染速度，单帧校验图保留完整效果
+        if output_mode == "video" and hasattr(scene.eevee, "use_raytracing"):
+            scene.eevee.use_raytracing = False
     if engine == "CYCLES":
-        scene.cycles.samples = int(spec.get("samples", 24))
+        scene.cycles.samples = int(spec.get("samples", 16))
         scene.cycles.use_denoising = True
 
     if output_mode == "still":
@@ -472,15 +476,27 @@ def main():
         scene.render.image_settings.quality = 90
         scene.render.filepath = still_path
         bpy.ops.render.render(write_still=True)
-        print("__REINLAB_RESULT__" + json.dumps({"ok": True, "engine": engine, "output": "still", "frames": 1, "stillPath": still_path}))
+        print("__REINLAB_RESULT__" + json.dumps({"ok": True, "engine": engine, "output": "still", "frames": 1, "stillPath": still_path}), flush=True)
         return
 
     frames_dir = os.path.join(args.out_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
     scene.render.image_settings.file_format = "JPEG"
-    scene.render.image_settings.quality = 88
+    scene.render.image_settings.quality = 86
     scene.render.filepath = os.path.join(frames_dir, "f_")
-    bpy.ops.render.render(animation=True)
+
+    rendered_count = [0]
+    def on_frame_done(_scene, _depsgraph=None):
+        rendered_count[0] += 1
+        print("__REINLAB_PROGRESS__" + json.dumps({"done": rendered_count[0], "total": total_frames}), flush=True)
+
+    bpy.app.handlers.render_post.append(on_frame_done)
+    print("__REINLAB_PROGRESS__" + json.dumps({"done": 0, "total": total_frames}), flush=True)
+    try:
+        bpy.ops.render.render(animation=True)
+    finally:
+        if on_frame_done in bpy.app.handlers.render_post:
+            bpy.app.handlers.render_post.remove(on_frame_done)
 
     # 验证首帧存在并复制成 poster.jpg
     first_frame = os.path.join(frames_dir, "f_0001.jpg")
