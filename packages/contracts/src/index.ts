@@ -648,8 +648,10 @@ export type {
   CompanionAutonomyMode,
   AutonomyState,
   PaidApproval,
+  PaidApprovalProgress,
   CreativeApprovalEvent,
   CreativeCanvasEvent,
+  CreativeDirectorCommandEvent,
 } from './creative';
 // 42：Track / Pose 与创作台路线、探索台姿态同名；保留既有名字，公共库用 VaultTrack / VaultPose。
 export type {

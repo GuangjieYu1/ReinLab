@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeDirectorCommandEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { Catalog, Compile, Cost,Decompose, Job, KimodoStatus, Search, SearchResult, Segment, Skeleton, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
@@ -34,7 +34,9 @@ export type CreativeStreamEvent =
   /** 48：解语花 focus_canvas：把左侧画布切到某一面并聚焦。 */
   | { seq: number; type: 'creative.canvas'; data: CreativeCanvasEvent }
   /** 49：花钱确认卡新增 / 状态更新 + 最新托管余额（切档时 approval 为 null）。 */
-  | { seq: number; type: 'creative.approval'; data: CreativeApprovalEvent };
+  | { seq: number; type: 'creative.approval'; data: CreativeApprovalEvent }
+  /** 50：解语花让前端 03 分镜页自动执行批量 3D 预演录制。 */
+  | { seq: number; type: 'creative.director_cmd'; data: CreativeDirectorCommandEvent };
 
 /** 48：解语花每句随附的左画布上下文（服务端严格校验，不收 reason）。 */
 export type CompanionCanvas = Omit<CanvasFocus, 'reason' | 'face'> & { face?: CanvasFocus['face']; autonomyMode?: CompanionAutonomyMode };

@@ -429,8 +429,9 @@ async function writeCvPng(target: string, width: number, height: number) {
   );
 }
 
+let cvOverride: ((base: CvDecomposeResult, input: { needCameraKeys?: boolean }) => CvDecomposeResult) | null = null;
 /** 不启 Python、不连外网：在任务临时目录写真实小图，模拟 CV 产出的原高清文件。 */
-const mockCvRunner: CvRunner = async ({ videoPath, outDir }) => {
+const mockCvRunner: CvRunner = async ({ videoPath, outDir, needCameraKeys }) => {
   cvCalls.push({ videoPath, outDir });
   expect((await stat(videoPath)).isFile()).toBe(true);
   expect(videoPath.endsWith(".mp4")).toBe(true);
@@ -534,7 +535,8 @@ const mockCvRunner: CvRunner = async ({ videoPath, outDir }) => {
       ],
     },
   };
-  return result as CvDecomposeResult;
+  const out = result as CvDecomposeResult;
+  return cvOverride ? cvOverride(out, { needCameraKeys }) : out;
 };
 
 function v2CallAReply() {
@@ -2624,6 +2626,70 @@ describe("47 HTTP 本机合成、重算与 V2/V1 拆解", () => {
       expect(failed.assets ?? []).toHaveLength(0);
     } finally {
       visionReply = saved;
+    }
+  });
+
+  it("50 后端光流运镜零 VLM 入库 + 拆前 0 费体检短路分屏无人物视频", async () => {
+    resetKimodoMock();
+    try {
+      // 1) V2 sourceName 仅选 camera 轨且不传浏览器 camera：后端 CV 算 camera_keys，0 次 VLM，费用已知为 ¥0
+      let sawCameraFlag = false;
+      cvOverride = (base, opts) => {
+        sawCameraFlag = Boolean(opts.needCameraKeys);
+        return {
+          ...base,
+          camera_keys: [
+            { frame: 0, position: [0, 1.5, 4], target: [0, 1, 0] },
+            { frame: 24, position: [0.4, 1.5, 3.6], target: [0.2, 1, -0.2] },
+            { frame: 48, position: [0.8, 1.5, 3.2], target: [0.4, 1, -0.4] },
+          ],
+        };
+      };
+      const beforeCam = visionCalls.length;
+      const camRes = await kPost("/v1/creative/vault/decompositions", {
+        title: "后端光流测试",
+        tracks: ["camera"],
+        durationSec: 4,
+        maxCostCny: 0.5,
+        sourceName: V2_SOURCE,
+      });
+      expect(camRes.status).toBe(202);
+      const camJob = await waitJobOn(((await camRes.json()) as { id: string }).id);
+      expect(sawCameraFlag).toBe(true);
+      expect(camJob.status).toBe("succeeded");
+      expect(visionCalls.length).toBe(beforeCam);
+      expect(camJob.cost).toEqual({ known: true, value: 0 });
+      expect(camJob.assets?.some((a) => a.track === "camera")).toBe(true);
+
+      // 2) 拆动作轨但 CV 没检出人物 + 白底分屏：调 VLM 前 0 费短路，释放全额预留
+      cvOverride = (base) => ({
+        ...base,
+        characters: { contact_sheet: null, characters: [], cannot_merge: [] },
+        quality: {
+          characters_found: 0,
+          white_backdrop_ratio: 0.85,
+          split_screen_suspected: true,
+          warnings: ["画面大面积为纯白棚拍底", "画面疑似左右分屏拼贴"],
+        },
+      });
+      const beforePrecheck = visionCalls.length;
+      const badRes = await kPost("/v1/creative/vault/decompositions", {
+        title: "分屏白底测试",
+        tracks: ["motion"],
+        durationSec: 4,
+        maxCostCny: 1,
+        sourceName: V2_SOURCE,
+      });
+      expect(badRes.status).toBe(202);
+      const badJob = await waitJobOn(((await badRes.json()) as { id: string }).id);
+      expect(badJob.status).toBe("failed");
+      expect(badJob.error?.code).toBe("NO_CHARACTER_DETECTED");
+      expect(badJob.error?.message).toContain("未调用视觉模型（本次 ¥0）");
+      expect(badJob.error?.message).toContain("分屏");
+      expect(visionCalls.length).toBe(beforePrecheck);
+      expect(badJob.cost).toEqual({ known: true, value: 0 });
+    } finally {
+      cvOverride = null;
     }
   });
 });

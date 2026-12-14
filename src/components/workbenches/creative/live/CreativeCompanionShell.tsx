@@ -1,7 +1,7 @@
 // 48 · 创作台统一外壳：左活画布（世界 / 正文 / 分镜 / 素材）+ 右常驻解语花（design/prd/48-creative-companion-shell.md §4）。
 // 一个 BenchFrame；去过的面保活（切面不丢正文、不断舞台），右栏对话始终是同一个组件实例。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CanvasFocus, CreativeFace, Entity, WorldSnapshot, AutonomyState, PaidApproval } from '../../../../../packages/contracts/src/creative';
+import type { CanvasFocus, CreativeDirectorCommandEvent, CreativeFace, Entity, WorldSnapshot, AutonomyState, PaidApproval } from '../../../../../packages/contracts/src/creative';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { VaultSummary } from '../../../../../packages/contracts/src/vault';
 import BenchFrame from '../../BenchFrame';
@@ -66,6 +66,8 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
 
   // ── 画布联动 ──
   const [target, setTarget] = useState<CanvasTarget | null>(null);
+  // 50：解语花发起批量 3D 预演录制时，由外壳缓存并切到 03 分镜交给 LiveVideo 执行（哪怕 03 尚未挂载也不会丢指令）
+  const [dirCmd, setDirCmd] = useState<CreativeDirectorCommandEvent | null>(null);
   const nonce = useRef(0);
   // 50：程序化切面（解语花 focus_canvas）不放橙条快门幕布，免得幕布盖住右侧解语花；一次性标记，用完即清
   const skipShutter = useRef(false);
@@ -86,6 +88,13 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   useEffect(() => {
     if (cursor == null) return;
     return adapter.subscribe(cursor, ev => {
+      if (ev.type === 'creative.director_cmd') {
+        const cmd = ev.data;
+        setDirCmd(cmd);
+        go({ face: 'video', workId: cmd.workId, sceneId: cmd.sceneId, shotId: cmd.shotIds[0] ?? null }, true);
+        setToast({ text: `解语花正在自动录制本场 ${cmd.shotIds.length} 镜 3D 预演…`, n: ev.seq });
+        return;
+      }
       if (ev.type !== 'creative.canvas') return;
       const d = ev.data;
       if (!FACES.some(x => x.id === d.face)) return;
@@ -125,10 +134,19 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
       if (ev.type !== 'creative.approval') return;
       const d = ev.data;
       autoRunId.current = d.runId;
-      setAutonomy(d.autonomy);
-      if (!d.approval) return;
+      if (!d.approval) { setAutonomy(d.autonomy); return; }
       const a = d.approval;
-      setApprovals(xs => xs.some(x => x.id === a.id) ? xs.map(x => x.id === a.id ? a : x) : [...xs, a]);
+      let staleProgress = false;
+      setApprovals(xs => {
+        const cur = xs.find(x => x.id === a.id);
+        // 绝不让晚到的 approved 进度广播把已落定（executed / failed / rejected）的卡回退成「执行中」
+        if (cur && cur.status !== 'pending' && cur.status !== 'approved' && (a.status === 'pending' || a.status === 'approved')) {
+          staleProgress = true;
+          return xs;
+        }
+        return cur ? xs.map(x => x.id === a.id ? a : x) : [...xs, a];
+      });
+      if (!staleProgress) setAutonomy(d.autonomy);
       if (a.status === 'executed') bump();
     }, () => void refreshAutonomy());
   }, [adapter, cursor != null, bump, refreshAutonomy]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -220,7 +238,8 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
         if (n.workId) setReturnTo({ workId: n.workId, sceneId: n.sceneId ?? null, label: n.label ?? '刚才的场次' });
         go({ face: 'world', ...(s && s.kind !== 'leg' && s.kind !== 'rule' && s.kind !== 'mode' && s.kind !== 'edit' ? { entityId: s.id } : {}) });
       }} onVideo={() => go({ face: 'video' })} onVault={() => go({ face: 'vault' })} />
-    : <LiveVideo adapter={adapter} snapshot={snap} {...props} {...embed('video')} onFace={f2 => go({ face: f2 })} />;
+    : <LiveVideo adapter={adapter} snapshot={snap} {...props} {...embed('video')} onFace={f2 => go({ face: f2 })}
+        directorCmd={dirCmd} onDirectorCmdDone={id => setDirCmd(c => c?.commandId === id ? null : c)} />;
   // 50：返回胶囊只在「正文 → 世界」这条路上出现；作者自己切回正文就收起来
   useEffect(() => { if (face === 'novel' || face === 'vault' || face === 'video') setReturnTo(null); }, [face]);
 

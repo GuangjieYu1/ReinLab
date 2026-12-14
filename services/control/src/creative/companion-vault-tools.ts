@@ -12,10 +12,11 @@ import { mkdir, rename as renameFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type pg from 'pg';
 import sharp from 'sharp';
-import type { BoardRef, CreativeCny, NextStepAction, VaultAsset, VaultType, WorldSaveReceipt } from '@reinlab/contracts';
+import type { BoardRef, CreativeCny, CreativeDirectorCommandEvent, NextStepAction, VaultAsset, VaultType, WorldSaveReceipt } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import type { Database } from '../db/database';
-import { paidGate, type PaidGateSpec } from './autonomy';
+import { paidGate, type PaidGateSpec, type ProgressReporter } from './autonomy';
+import { appendEvents } from './events';
 import type { ImageProvider } from './image/provider';
 import { imagePriceOf } from './image/ark';
 import { downloadVideo, folderOf, LoginRequiredError, type DownloadDeps, type DownloadResult } from './download';
@@ -29,7 +30,7 @@ import type { VisionConfig } from './breakdown-vlm';
 import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
-import { startTake, runTake } from './takes';
+import { cutScene, runTake, selectTake, startTake } from './takes';
 import type { Shot } from '@reinlab/contracts';
 
 export type CompanionVaultDeps = {
@@ -66,6 +67,8 @@ export type CompanionToolContext = {
     autonomyMode?: 'ask' | 'auto';
   };
   vault: CompanionVaultDeps;
+  /** 50：长耗时花钱工具透出实时阶段进度给审批卡。 */
+  onProgress?: ProgressReporter;
 };
 
 export type CompanionToolResult = {
@@ -77,7 +80,15 @@ export type CompanionToolResult = {
   nextStep?: NextStepAction;
 };
 
-const ZERO_FEE = new Set(['vault_browse', 'vault_import_model', 'vault_pull_video', 'vault_quote_and_bind', 'kimodo_synthesize']);
+const ZERO_FEE = new Set([
+  'vault_browse',
+  'vault_import_model',
+  'vault_pull_video',
+  'vault_quote_and_bind',
+  'kimodo_synthesize',
+  'record_scene_previews',
+  'cut_scene',
+]);
 const PAID = new Set(['vault_decompose_video', 'generate_portrait', 'vault_turnaround', 'generate_take']);
 
 export const isCompanionVaultTool = (name: string): boolean => ZERO_FEE.has(name) || PAID.has(name);
@@ -176,6 +187,80 @@ const findShot = (
     404,
     hints ? `这个世界观里没有「${rawShot}」。当前已有镜头：${hints}。` : '这个世界观里还没有镜头。',
   );
+};
+
+/** 推断本轮要操作的作品与场次：优先入参 → 画布 context → 全档案唯一有镜头的场次。 */
+const resolveSceneScope = (
+  document: { shots?: unknown[] },
+  input: Record<string, unknown>,
+  context: CompanionToolContext['context'],
+): { workId: string; sceneId: string; shots: Shot[] } => {
+  const all = shotsOfDocument(document);
+  const workId = str(input.workId) || context.workId || '';
+  const sceneId = str(input.sceneId) || context.sceneId || '';
+  if (workId && sceneId) {
+    const shots = all.filter((s) => s.workId === workId && s.sceneId === sceneId).sort((a, b) => a.n - b.n);
+    return { workId, sceneId, shots };
+  }
+  const byScene = new Map<string, Shot[]>();
+  for (const shot of all) {
+    if (workId && shot.workId !== workId) continue;
+    if (sceneId && shot.sceneId !== sceneId) continue;
+    const key = `${shot.workId}|${shot.sceneId}`;
+    const list = byScene.get(key) ?? [];
+    list.push(shot);
+    byScene.set(key, list);
+  }
+  if (byScene.size === 1) {
+    const [[key, shots]] = [...byScene.entries()];
+    const [w, s] = key.split('|');
+    return { workId: w!, sceneId: s!, shots: shots.sort((a, b) => a.n - b.n) };
+  }
+  if (byScene.size === 0) throw new ApiFailure('SHOT_NOT_FOUND', 404, '当前还没有可操作的分镜，请先用 save_stage 拆出镜头。');
+  throw new ApiFailure('SCENE_AMBIGUOUS', 422, `档案里有 ${byScene.size} 场都有镜头，请指明 workId 和 sceneId（或先在 03 分镜打开那一场）。`);
+};
+
+/** 50：支持单镜（shotId）或多镜批量（shotIds[] / allShots:true）。 */
+const resolveTargetShots = (
+  document: { shots?: unknown[] },
+  input: Record<string, unknown>,
+  context: CompanionToolContext['context'],
+): Shot[] => {
+  if (input.allShots === true) {
+    const scope = resolveSceneScope(document, input, context);
+    if (!scope.shots.length) throw new ApiFailure('SHOT_NOT_FOUND', 404, '这一场还没有镜头。');
+    return scope.shots;
+  }
+  if (Array.isArray(input.shotIds) && input.shotIds.length) {
+    const explicitScope = Boolean(str(input.workId) || str(input.sceneId));
+    const scope = {
+      ...(str(input.workId) || context.workId ? { workId: str(input.workId) || context.workId || undefined } : {}),
+      ...(str(input.sceneId) || context.sceneId ? { sceneId: str(input.sceneId) || context.sceneId || undefined } : {}),
+      explicitScope,
+    };
+    const seen = new Set<string>();
+    const out: Shot[] = [];
+    for (const raw of input.shotIds) {
+      const id = str(raw);
+      if (!id) continue;
+      const shot = findShot(document, id, scope);
+      if (!seen.has(shot.id)) {
+        seen.add(shot.id);
+        out.push(shot);
+      }
+    }
+    if (!out.length) throw new ApiFailure('INVALID_INPUT', 400, 'shotIds 里没有有效的镜头编号。');
+    return out.sort((a, b) => a.n - b.n);
+  }
+  const shotId = str(input.shotId) || context.shotId || '';
+  if (!shotId) throw new ApiFailure('INVALID_INPUT', 400, '要指定 shotId / shotIds / allShots（或先在左侧选中一镜）。');
+  return [
+    findShot(document, shotId, {
+      ...(str(input.workId) || context.workId ? { workId: str(input.workId) || context.workId || undefined } : {}),
+      ...(str(input.sceneId) || context.sceneId ? { sceneId: str(input.sceneId) || context.sceneId || undefined } : {}),
+      explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
+    }),
+  ];
 };
 
 const latestPrim = (
@@ -560,12 +645,6 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
     if (!sourceName) throw new ApiFailure('INVALID_INPUT', 400, '要指定 sourceName（~/ReinLab素材/ 里的 mp4 文件名）。');
     const tracks = Array.isArray(input.tracks) ? (input.tracks.map(String) as ('character' | 'scene' | 'motion' | 'camera' | 'performance')[]) : [];
     if (!tracks.length) throw new ApiFailure('INVALID_INPUT', 400, '要选至少一条拆解轨（character/scene/motion/camera/performance）。');
-    if (tracks.includes('camera'))
-      throw new ApiFailure(
-        'CAMERA_SAMPLING_REQUIRED',
-        422,
-        '运镜轨（camera）需要先在左侧「04 素材 → 视频拆解」里用浏览器算一次光流采样再点「采样并提交」，后端没法直接算光流；其它轨道（character / scene / motion / performance）可以直接拆。',
-      );
     const engine = str(input.motionEngine) === 'mesh2motion' ? 'mesh2motion' : 'kimodo';
     const estimate = estimateDecompositionV2(tracks, engine, visionPricingOf(ctx.vault.vision));
     return {
@@ -607,22 +686,33 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
   if (tool === 'generate_take') {
     const seedance = ctx.vault.video?.seedance;
     if (!seedance) throw new ApiFailure('VIDEO_UNAVAILABLE', 503, '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。');
-    const shotId = str(input.shotId) || ctx.context.shotId || '';
-    if (!shotId) throw new ApiFailure('INVALID_INPUT', 400, '要指定 shotId 或镜头序号（如「镜 1」），或先在左侧选中一镜。');
     const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
-    const shot = findShot(world.document, shotId, {
-      ...(str(input.workId) || ctx.context.workId ? { workId: str(input.workId) || ctx.context.workId || undefined } : {}),
-      ...(str(input.sceneId) || ctx.context.sceneId ? { sceneId: str(input.sceneId) || ctx.context.sceneId || undefined } : {}),
-      explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
-    });
-    if (!shot.preview?.url) throw new ApiFailure('PREVIEW_MISSING', 422, '这一镜还没有预演片段，先录一段预演再出片。');
-    const estimate = estimateTakeCny(shot.durationSec, seedance.priceWithVideo ?? 28);
+    const shots = resolveTargetShots(world.document, input, ctx.context);
+    const missingPreview = shots.filter((shot) => !shot.preview?.url);
+    if (missingPreview.length)
+      throw new ApiFailure(
+        'PREVIEW_MISSING',
+        422,
+        `${missingPreview.map((s) => `镜 ${s.n}`).join('、')}还没有 3D 预演片段，请先调 record_scene_previews 录好预演再出片。`,
+      );
+    const unitPrice = seedance.priceWithVideo ?? 28;
+    const estimate = shots.reduce((sum, shot) => sum + estimateTakeCny(shot.durationSec, unitPrice), 0);
+    const totalSec = shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+    const label = shots.length === 1 ? `为第 ${shots[0]!.n} 镜生成 Seedance 视频` : `批量为 ${shots.length} 镜（${shots.map((s) => `镜 ${s.n}`).join('、')}）生成 Seedance 视频`;
+    const sameScene = shots.every((s) => s.workId === shots[0]!.workId && s.sceneId === shots[0]!.sceneId);
+    const { allShots: _dropAll, workId: _dropWork, sceneId: _dropScene, ...restInput } = input;
     return {
       tool,
-      title: `为第 ${shot.n} 镜生成 Seedance 视频`,
-      detail: `镜头 ${shot.id}（${shot.durationSec} 秒）；模型 ${str(input.model) || seedance.model || '默认'}；按 720p 峰值估最高 ¥${estimate.toFixed(2)}`,
+      title: label,
+      detail: `${shots.length} 镜合计 ${totalSec} 秒；模型 ${str(input.model) || seedance.model || '默认'}；按 720p 峰值估最高 ¥${estimate.toFixed(2)}`,
       estimatedMaxCny: estimate,
-      args: { ...input, shotId: shot.id, workId: shot.workId, sceneId: shot.sceneId },
+      args: {
+        ...restInput,
+        allShots: false,
+        shotId: shots[0]!.id,
+        shotIds: shots.map((s) => s.id),
+        ...(sameScene ? { workId: shots[0]!.workId, sceneId: shots[0]!.sceneId } : {}),
+      },
     };
   }
   throw new ApiFailure('INVALID_INPUT', 400, '这个工具不走花钱闸门。');
@@ -642,6 +732,7 @@ async function executePortrait(ctx: CompanionToolContext, input: Record<string, 
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，出不了图。', refs: [] };
   const name = str(input.entityName);
   const person = await personOf(ctx.client, ctx.account, ctx.dossier, name);
+  ctx.onProgress?.(`正在给「${person.name}」生成立绘…`, 0.25);
   const started = await ctx.db.withAccount(ctx.account, (client) =>
     startAssetVersion(client, ctx.account, ctx.dossier, person.id, {
       views: ['portrait'],
@@ -649,6 +740,7 @@ async function executePortrait(ctx: CompanionToolContext, input: Record<string, 
     }),
   );
   await runAssetVersion({ db: ctx.db!, provider }, ctx.account, ctx.dossier, person.id, started.version.id, { views: ['portrait'] });
+  ctx.onProgress?.(`立绘已返回，正在写入资产库…`, 0.9);
   const after = await ctx.db.withAccount(ctx.account, (client) => readAsset(client, ctx.account, ctx.dossier, person.id));
   const version = after.versions.find((item) => item.id === started.version.id);
   const saved = version?.views.portrait?.state === 'saved' && Boolean(version?.views.portrait?.url);
@@ -708,6 +800,7 @@ async function executeTurnaround(ctx: CompanionToolContext, input: Record<string
     .filter(Boolean)
     .join('\n');
   let output;
+  ctx.onProgress?.(`正在给「${row.name}」生成标准三视图…`, 0.3);
   try {
     output = await provider.generate({ prompt, size: '2048x1152', reference });
   } catch (error) {
@@ -785,6 +878,7 @@ async function executeDecompose(ctx: CompanionToolContext, input: Record<string,
   startDecomposition(db, decomposeDeps, ctx.account, jobId);
   const started = Date.now();
   let job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
+  if (job.progress?.stage) ctx.onProgress?.(job.progress.stage, job.progress.ratio);
   while (job.status === 'queued' || job.status === 'running') {
     if (Date.now() - started > 15 * 60 * 1000)
       return {
@@ -795,6 +889,7 @@ async function executeDecompose(ctx: CompanionToolContext, input: Record<string,
       };
     await new Promise((done) => setTimeout(done, 1200));
     job = await readDecomposition(db, decomposeDeps, ctx.account, jobId);
+    if (job.progress?.stage) ctx.onProgress?.(job.progress.stage, job.progress.ratio);
   }
   if (job.status !== 'succeeded')
     return {
@@ -819,34 +914,191 @@ async function executeTake(ctx: CompanionToolContext, input: Record<string, unkn
   const video = ctx.vault.video;
   if (!video?.seedance) return { ok: false, text: '本机没配置出片平台（缺 ARK_API_KEY），这一镜现在出不了。', refs: [] };
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，出不了片。', refs: [] };
-  const rawShot = str(input.shotId) || ctx.context.shotId || '';
-  const take = await ctx.db.withAccount(ctx.account, async (client) => {
+  const targetShots = await ctx.db.withAccount(ctx.account, async (client) => {
     const world = await loadWorld(client, ctx.account, ctx.dossier);
-    const shot = findShot(world.document, rawShot, {
-      ...(str(input.workId) || ctx.context.workId ? { workId: str(input.workId) || ctx.context.workId || undefined } : {}),
-      ...(str(input.sceneId) || ctx.context.sceneId ? { sceneId: str(input.sceneId) || ctx.context.sceneId || undefined } : {}),
-      explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
-    });
-    return startTake(client, ctx.account, ctx.dossier, shot.id, {});
+    return resolveTargetShots(world.document, input, ctx.context);
   });
-  await runTake({ db: ctx.db!, ...video }, ctx.account, ctx.dossier, take.id);
-  const state = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
-  const final = ((state.document.takes ?? []) as typeof take[]).find((item) => item.id === take.id);
-  if (!final || final.state !== 'saved')
+
+  const savedLabels: string[] = [];
+  const failedLabels: string[] = [];
+  let costKnown = true;
+  let totalCost = 0;
+  let ranAny = false;
+
+  for (const [index, shot] of targetShots.entries()) {
+    ctx.onProgress?.(
+      targetShots.length > 1
+        ? `Seedance 批量出片（${index + 1}/${targetShots.length} · 镜 ${shot.n}）…`
+        : `Seedance 正在生成第 ${shot.n} 镜…`,
+      (index + 0.15) / targetShots.length,
+    );
+    try {
+      const take = await ctx.db.withAccount(ctx.account, (client) => startTake(client, ctx.account, ctx.dossier, shot.id, {}));
+      ranAny = true;
+      await runTake({ db: ctx.db!, ...video }, ctx.account, ctx.dossier, take.id);
+      const state = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+      const final = ((state.document.takes ?? []) as typeof take[]).find((item) => item.id === take.id);
+      if (final?.cost?.known && final.cost.value !== null) {
+        totalCost += Number(final.cost.value);
+      } else {
+        costKnown = false;
+      }
+      if (!final || final.state !== 'saved') {
+        failedLabels.push(`镜 ${shot.n}（${final?.failure ?? '出片平台没返回成片'}）`);
+        continue;
+      }
+      // 50：刚出好的候选自动选为该镜当前片，紧接着就能直接拼成片
+      await ctx.db
+        .withAccount(ctx.account, (client) => selectTake(client, ctx.account, ctx.dossier, shot.id, final.id))
+        .catch(() => undefined);
+      savedLabels.push(`镜 ${shot.n}（候选 ${final.n}）`);
+      ctx.onProgress?.(
+        targetShots.length > 1
+          ? `已完成 ${index + 1}/${targetShots.length} 镜（镜 ${shot.n} 已自动选片）`
+          : `第 ${shot.n} 镜已完成并自动选片`,
+        (index + 0.95) / targetShots.length,
+      );
+    } catch (error) {
+      costKnown = false;
+      const msg = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+      failedLabels.push(`镜 ${shot.n}（${msg.slice(0, 140)}）`);
+    }
+  }
+
+  const finalCost: CreativeCny = ranAny && costKnown ? { value: Math.round(totalCost * 1_000_000) / 1_000_000, known: true } : { value: null, known: false };
+  const first = targetShots[0];
+  const refs: BoardRef[] = first ? [{ kind: 'scene', workId: first.workId, sceneId: first.sceneId }] : [];
+  if (!savedLabels.length)
     return {
       ok: false,
-      text: `这一镜没出成：${final?.failure ?? '出片平台没返回成片。'}`,
-      refs: [],
-      cost: final?.cost ?? { value: null, known: false },
+      text: `出片没成：${failedLabels.join('；')}`,
+      refs,
+      cost: finalCost,
     };
-  const shot = ((state.document.shots ?? []) as { id: string; n: number; workId: string; sceneId: string }[]).find((item) => item.id === take.shotId);
+  if (failedLabels.length)
+    return {
+      ok: true,
+      text: `已出好并自动选片：${savedLabels.join('、')}；以下未成：${failedLabels.join('；')}。`,
+      refs,
+      resultSummary: `出片：${savedLabels.join('、')}（${failedLabels.length} 镜失败）`,
+      cost: finalCost,
+      step: '批量镜头出片',
+    };
   return {
     ok: true,
-    text: `第 ${shot?.n ?? '?'} 镜的 Seedance 视频出好了（候选 ${final.n}），已存进本机。`,
-    refs: shot ? [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }] : [],
-    resultSummary: `出片：镜 ${shot?.n ?? take.shotId} → 候选 ${final.n}`,
-    cost: final.cost ?? null,
-    step: '镜头出片',
+    text:
+      savedLabels.length === 1
+        ? `第 ${first!.n} 镜的 Seedance 视频出好了（已自动选片），可以播放或直接拼成片。`
+        : `批量出片完成并已自动选片（${savedLabels.join('、')}），可以调 cut_scene 拼成整场粗剪。`,
+    refs,
+    resultSummary: `出片：${savedLabels.join('、')}`,
+    cost: finalCost,
+    step: savedLabels.length === 1 ? '镜头出片' : '批量镜头出片',
+  };
+}
+
+// ── 50：多镜批量 3D 预演录制 + 零费拼成片 ───────────────
+
+async function recordScenePreviews(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，录不了预演。', refs: [] };
+  const world = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+  const force = input.force === true;
+  let scopeWorkId: string;
+  let scopeSceneId: string;
+  let wanted: Shot[];
+  if (Array.isArray(input.shotIds) && input.shotIds.length) {
+    wanted = resolveTargetShots(world.document, input, ctx.context);
+    const scenes = new Set(wanted.map((s) => `${s.workId}|${s.sceneId}`));
+    if (scenes.size > 1)
+      return { ok: false, text: '一次批量录预演只能录同一场的镜头，请分场调用 record_scene_previews。', refs: [] };
+    scopeWorkId = wanted[0]!.workId;
+    scopeSceneId = wanted[0]!.sceneId;
+  } else {
+    const scope = resolveSceneScope(world.document, input, ctx.context);
+    if (!scope.shots.length) return { ok: false, text: '这一场还没有镜头，先用 save_stage 拆出镜头。', refs: [] };
+    scopeWorkId = scope.workId;
+    scopeSceneId = scope.sceneId;
+    wanted = scope.shots;
+  }
+  const toRecord = force ? wanted : wanted.filter((shot) => !shot.preview?.url);
+  if (!toRecord.length) {
+    return {
+      ok: true,
+      text: `这一场的 ${wanted.map((s) => `镜 ${s.n}`).join('、')} 都已经有 3D 预演片段了，可以直接出片。`,
+      refs: [{ kind: 'scene', workId: scopeWorkId, sceneId: scopeSceneId }],
+      step: '预演已就位',
+    };
+  }
+
+  const beforeUrls = new Map(toRecord.map((shot) => [shot.id, shot.preview?.url ?? null]));
+  const beforeAt = new Map(toRecord.map((shot) => [shot.id, shot.preview?.at ?? null]));
+  const commandId = randomUUID();
+  const cmd: CreativeDirectorCommandEvent = {
+    runId: ctx.runId,
+    commandId,
+    action: 'record_previews',
+    workId: scopeWorkId,
+    sceneId: scopeSceneId,
+    shotIds: toRecord.map((shot) => shot.id),
+  };
+  await ctx.db.withAccount(ctx.account, (client) =>
+    appendEvents(client, { account: ctx.account, dossier: ctx.dossier }, [
+      { type: 'creative.canvas', data: { face: 'video', workId: scopeWorkId, sceneId: scopeSceneId, shotId: toRecord[0]!.id, reason: '自动录制本场 3D 预演', runId: ctx.runId } },
+      { type: 'creative.director_cmd', data: cmd },
+    ]),
+  );
+
+  // 等待前端浏览器里的 03 分镜 3D 视口逐镜录完并上传（最多 110 秒）
+  const deadline = Date.now() + 110_000;
+  let pending = toRecord;
+  while (Date.now() < deadline) {
+    await new Promise((done) => setTimeout(done, 1500));
+    const latest = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+    const byId = new Map(shotsOfDocument(latest.document).map((shot) => [shot.id, shot]));
+    pending = toRecord.filter((shot) => {
+      const cur = byId.get(shot.id);
+      const url = cur?.preview?.url ?? null;
+      if (!url) return true;
+      if (!force) return false;
+      const at = cur?.preview?.at ?? null;
+      return url === beforeUrls.get(shot.id) && at === beforeAt.get(shot.id);
+    });
+    if (!pending.length) {
+      return {
+        ok: true,
+        text: `已自动录完 ${toRecord.length} 镜的 3D 预演片段（${toRecord.map((s) => `镜 ${s.n}`).join('、')}），现在可以直接批量出片。`,
+        refs: [{ kind: 'scene', workId: scopeWorkId, sceneId: scopeSceneId }],
+        step: `已录 ${toRecord.length} 镜预演`,
+      };
+    }
+  }
+  const doneCount = toRecord.length - pending.length;
+  return {
+    ok: false,
+    text: `浏览器端 3D 录制超时（已录 ${doneCount}/${toRecord.length} 镜，还差 ${pending.map((s) => `镜 ${s.n}`).join('、')}）；请确认 03 分镜页保持在前台，或手动点顶栏「录未录预演」。`,
+    refs: [{ kind: 'scene', workId: scopeWorkId, sceneId: scopeSceneId }],
+  };
+}
+
+async function cutSceneTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，拼不了成片。', refs: [] };
+  if (!ctx.vault.video) return { ok: false, text: '本机没配置视频合成通道（ffmpeg），拼不了成片。', refs: [] };
+  const world = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+  const scope = resolveSceneScope(world.document, input, ctx.context);
+  const cut = await cutScene({ db: ctx.db, ...ctx.vault.video }, ctx.account, ctx.dossier, scope.workId, scope.sceneId);
+  if (cut.file?.state !== 'saved' || !cut.file.url) {
+    return {
+      ok: false,
+      text: `拼成片没成：${cut.file?.failure ?? '未知原因'}`,
+      refs: [{ kind: 'scene', workId: scope.workId, sceneId: scope.sceneId }],
+    };
+  }
+  const sec = cut.file.durationSec ? `（共 ${cut.file.durationSec.toFixed(1)} 秒）` : '';
+  return {
+    ok: true,
+    text: `整场粗剪成片已拼好${sec}，包含 ${cut.shots.length} 个镜头，可在 03 分镜底部直接播放或下载。`,
+    refs: [{ kind: 'scene', workId: scope.workId, sceneId: scope.sceneId }],
+    step: '已拼成片',
   };
 }
 
@@ -869,13 +1121,15 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'vault_pull_video') return await pullVideo(ctx, input);
     if (call.name === 'vault_quote_and_bind') return await quoteAndBind(ctx, input);
     if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
+    if (call.name === 'record_scene_previews') return await recordScenePreviews(ctx, input);
+    if (call.name === 'cut_scene') return await cutSceneTool(ctx, input);
 
     if (isCompanionVaultTool(call.name)) {
       const spec = await paidSpecOf(ctx, call.name, input);
       const outcome = await paidGate(
         { client: ctx.client, ...(ctx.db ? { db: ctx.db } : {}), account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
         spec,
-        () => executePaid(ctx, call.name, input),
+        (report) => executePaid(report ? { ...ctx, onProgress: report } : ctx, call.name, input),
       );
       return {
         ok: outcome.ok,

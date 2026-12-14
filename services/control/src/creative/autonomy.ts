@@ -9,7 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import type { AutonomyState, BoardRef, CreativeCny, PaidApproval } from '@reinlab/contracts';
+import type { AutonomyState, BoardRef, CreativeCny, PaidApproval, PaidApprovalProgress } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { currentPeriod } from '../budget';
 import type { Database } from '../db/database';
@@ -58,6 +58,33 @@ export function normalizeAutonomy(raw: unknown): AutonomyState {
 
 const approvalsOf = (raw: unknown): PaidApproval[] => (Array.isArray(raw) ? (raw.filter((item) => item && typeof item === 'object') as PaidApproval[]) : []);
 
+/** 50：执行中的花钱确认卡实时阶段进度（内存态，不写 DB；完成或失败时自动清理）。 */
+const APPROVAL_PROGRESS = new Map<string, PaidApprovalProgress>();
+/** 50：模式 A 执行中尚未落库的瞬态审批卡（让 3s 轮询与刷新也能持续看到进度条，不闪消失）。 */
+const ACTIVE_AUTO_APPROVALS = new Map<string, PaidApproval>();
+
+export function setApprovalProgress(approvalId: string, progress: PaidApprovalProgress): void {
+  const prev = APPROVAL_PROGRESS.get(approvalId);
+  const next: PaidApprovalProgress = {
+    ...progress,
+    startedAt: progress.startedAt ?? prev?.startedAt ?? new Date().toISOString(),
+  };
+  APPROVAL_PROGRESS.set(approvalId, next);
+  const active = ACTIVE_AUTO_APPROVALS.get(approvalId);
+  if (active) ACTIVE_AUTO_APPROVALS.set(approvalId, { ...active, progress: next });
+}
+
+export function clearApprovalProgress(approvalId: string): void {
+  APPROVAL_PROGRESS.delete(approvalId);
+  ACTIVE_AUTO_APPROVALS.delete(approvalId);
+}
+
+const attachProgress = (approval: PaidApproval): PaidApproval => {
+  if (approval.status !== 'approved') return approval;
+  const progress = APPROVAL_PROGRESS.get(approval.id);
+  return progress ? { ...approval, progress } : approval;
+};
+
 type InputRow = { input: Record<string, unknown> | null; dossier_id?: string };
 
 const rowOf = async (client: pg.PoolClient, account: string, runId: string): Promise<InputRow> => {
@@ -96,10 +123,15 @@ export async function readAutonomyState(
   if (input.dossier && row.dossier_id && row.dossier_id !== input.dossier)
     throw new ApiFailure('RUN_NOT_FOUND', 404, '这条会话不属于当前档案。');
   const data = inputOf(row);
+  const persisted = approvalsOf(data.paidApprovals).map(attachProgress);
+  const persistedIds = new Set(persisted.map((item) => item.id));
+  const transient = [...ACTIVE_AUTO_APPROVALS.values()].filter(
+    (item) => item.runId === input.runId && !persistedIds.has(item.id),
+  );
   return {
     runId: input.runId,
     autonomy: normalizeAutonomy(data.autonomy),
-    approvals: approvalsOf(data.paidApprovals),
+    approvals: [...persisted, ...transient],
   };
 }
 
@@ -257,6 +289,7 @@ export async function patchApproval(
   const index = approvals.findIndex((item) => item.id === input.approvalId);
   if (index < 0) throw new ApiFailure('APPROVAL_NOT_FOUND', 404, '找不到这张花钱确认卡。');
   const approval: PaidApproval = { ...approvals[index]!, ...input.patch };
+  if (approval.status !== 'approved') clearApprovalProgress(approval.id);
   approvals[index] = approval;
   const updated = (
     await client.query<InputRow>(
@@ -377,15 +410,17 @@ const costLine = (cost: CreativeCny | null | undefined, estimate: number, autono
   return `本次用量未知，按峰值 ${cny(estimate)} 预留，托管剩余 ${cny(autonomy.remainingCny)}。`;
 };
 
+export type ProgressReporter = (stage: string, ratio?: number | null) => void;
+
 /**
  * 所有花钱工具的唯一入口。
- * 模式 A 额度内：原子预留 → 执行 → 已知费用退差额 / 未知保留峰值 → 记 executed。
+ * 模式 A 额度内：原子预留 → 执行（期间透出实时进度） → 已知费用退差额 / 未知保留峰值 → 记 executed。
  * 模式 B 或模式 A 熔断：落 pending 确认卡，绝不调花钱上游。
  */
 export async function paidGate(
   ctx: PaidGateContext,
   spec: PaidGateSpec,
-  executeFn: () => Promise<PaidExecutionResult>,
+  executeFn: (report?: ProgressReporter) => Promise<PaidExecutionResult>,
 ): Promise<PaidGateOutcome> {
   const estimate = round6(Math.max(0, Number.isFinite(spec.estimatedMaxCny) ? spec.estimatedMaxCny : 0));
   const withShort = <T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> =>
@@ -409,13 +444,52 @@ export async function paidGate(
   });
 
   if (pre.mode === 'auto' && pre.reserved) {
+    const baseApproval = newApproval({ runId: ctx.runId, spec, estimate });
+    const startedAt = new Date().toISOString();
+    let lastStage = '';
+    let lastPush = 0;
+    let closed = false;
+    let pendingPush: Promise<void> = Promise.resolve();
+    ACTIVE_AUTO_APPROVALS.set(baseApproval.id, {
+      ...baseApproval,
+      status: 'approved',
+      progress: { stage: '托管已放行，正在执行…', ratio: 0.06, startedAt },
+    });
+    const report: ProgressReporter = (stage, ratio) => {
+      if (closed) return;
+      const now = Date.now();
+      const prog: PaidApprovalProgress = { stage, ratio: ratio ?? null, startedAt };
+      setApprovalProgress(baseApproval.id, prog);
+      if (!ctx.db || (stage === lastStage && now - lastPush < 2500)) return;
+      lastStage = stage;
+      lastPush = now;
+      pendingPush = pendingPush.then(() =>
+        closed
+          ? undefined
+          : ctx.db!
+              .withAccount(ctx.account, (client) =>
+                broadcastApproval(client, {
+                  account: ctx.account,
+                  dossier: ctx.dossier,
+                  runId: ctx.runId,
+                  autonomy: pre.reserved!,
+                  approval: { ...baseApproval, status: 'approved', progress: prog },
+                }),
+              )
+              .catch(() => undefined),
+      );
+    };
+    report('托管已放行，正在执行…', 0.06);
     let result: PaidExecutionResult;
     try {
-      result = await executeFn();
+      result = await executeFn(report);
     } catch (error) {
+      closed = true;
+      await pendingPush;
+      clearApprovalProgress(baseApproval.id);
       const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
       const approval: PaidApproval = {
-        ...newApproval({ runId: ctx.runId, spec, estimate }),
+        ...baseApproval,
         status: 'failed',
         cost: { value: null, known: false },
         error: message.slice(0, 300),
@@ -433,6 +507,10 @@ export async function paidGate(
         autonomy,
         executed: false,
       };
+    } finally {
+      closed = true;
+      await pendingPush;
+      clearApprovalProgress(baseApproval.id);
     }
 
     if (result.ok === false) {
@@ -440,7 +518,7 @@ export async function paidGate(
       const failedActual = failedKnown ? Number(result.cost!.value) : null;
       const retainPeak = Boolean(result.cost) && !failedKnown;
       const approval: PaidApproval = {
-        ...newApproval({ runId: ctx.runId, spec, estimate }),
+        ...baseApproval,
         status: 'failed',
         cost: failedKnown ? { value: failedActual, known: true } : retainPeak ? { value: null, known: false } : { value: 0, known: true },
         resultSummary: result.resultSummary ?? null,
@@ -465,7 +543,7 @@ export async function paidGate(
     const known = result.cost?.known === true && result.cost.value !== null;
     const actual = known ? Number(result.cost!.value) : null;
     const approval: PaidApproval = {
-      ...newApproval({ runId: ctx.runId, spec, estimate }),
+      ...baseApproval,
       status: 'executed',
       cost: known ? { value: actual, known: true } : { value: null, known: false },
       resultSummary: result.resultSummary ?? result.text.slice(0, 300),
@@ -551,7 +629,42 @@ export async function claimApproval(
     )
   ).rows[0];
   if (!updated) throw new ApiFailure('RUN_NOT_FOUND', 404, '这条会话不在了。');
-  return { approval, autonomy: normalizeAutonomy(inputOf(updated).autonomy), claimed: true };
+  const progress: PaidApprovalProgress = { ratio: 0.05, stage: '已开始执行…', startedAt: new Date().toISOString() };
+  setApprovalProgress(approval.id, progress);
+  return { approval: { ...approval, progress }, autonomy: normalizeAutonomy(inputOf(updated).autonomy), claimed: true };
+}
+
+/** 50：广播执行中的实时进度事件（不写 run.input，只更新内存态与推 SSE）。 */
+export async function reportApprovalProgress(
+  database: Database,
+  input: {
+    account: string;
+    dossier: string;
+    runId: string;
+    approval: PaidApproval;
+    autonomy: AutonomyState;
+    stage: string;
+    ratio?: number | null;
+    startedAt?: string;
+  },
+): Promise<void> {
+  const progress: PaidApprovalProgress = {
+    stage: input.stage,
+    ratio: input.ratio ?? null,
+    startedAt: input.startedAt ?? input.approval.progress?.startedAt ?? new Date().toISOString(),
+  };
+  setApprovalProgress(input.approval.id, progress);
+  await database
+    .withAccount(input.account, (client) =>
+      broadcastApproval(client, {
+        account: input.account,
+        dossier: input.dossier,
+        runId: input.runId,
+        autonomy: input.autonomy,
+        approval: { ...input.approval, status: 'approved', progress },
+      }),
+    )
+    .catch(() => undefined);
 }
 
 /** 结算入口给「确认卡 approve」复用：已知费用精确扣（不占托管额度），未知照实留空。 */

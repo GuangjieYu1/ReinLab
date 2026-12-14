@@ -45,6 +45,13 @@ export type AutonomyState = {
   enabledAt: string | null;
 };
 
+/** 50：花钱确认卡执行中的细粒度进度（内存态，不写 DB）。 */
+export type PaidApprovalProgress = {
+  ratio?: number | null;
+  stage: string;
+  startedAt?: string;
+};
+
 /** 49：花钱确认卡（存在 run.input.paidApprovals）。 */
 export type PaidApproval = {
   id: string;
@@ -62,6 +69,8 @@ export type PaidApproval = {
   cost?: CreativeCny | null;
   resultSummary?: string | null;
   error?: string | null;
+  /** 50：执行中的实时阶段提示与进度（仅 approved 态存在）。 */
+  progress?: PaidApprovalProgress | null;
   createdAt: string;
 };
 
@@ -75,6 +84,16 @@ export type CreativeApprovalEvent = {
 
 /** 48：世界流事件 `creative.canvas`：把左侧画布切到某一面并聚焦到目标对象。 */
 export type CreativeCanvasEvent = CanvasFocus & { runId: string };
+
+/** 50：世界流事件 `creative.director_cmd`：解语花让前端 03 分镜页自动执行浏览器端 3D 预演批量录制。 */
+export type CreativeDirectorCommandEvent = {
+  runId: string;
+  commandId: string;
+  action: 'record_previews';
+  workId: string;
+  sceneId: string;
+  shotIds: string[];
+};
 
 /** 金额：用量未知 → { value:null, known:false }，不记 0。 */
 export type CreativeCny = { value: number | null; known: boolean };
