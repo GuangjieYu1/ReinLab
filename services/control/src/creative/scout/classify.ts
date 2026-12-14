@@ -2,6 +2,7 @@
  * PRD 52 §3：实景参考图 VLM 自动归类与降级规则（每批最多 4 张，峰值费率共享预算，未知用量不记 0）。
  */
 
+import sharp from 'sharp';
 import type { CreativeCny } from '@reinlab/contracts';
 import { visionChat, type VisionConfig, type VisionPart } from '../breakdown-vlm';
 
@@ -185,16 +186,22 @@ export async function classifyBatch(
   ];
   for (const item of items) {
     const clue = [item.title, item.originMediaName].filter(Boolean).join(' / ');
+    // 仅给 VLM 送 512px 缩略图（入库仍保留 1280px 原图），大幅提速并省 token
+    const thumbBuf = await sharp(Buffer.from(item.jpeg))
+      .resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 78 })
+      .toBuffer()
+      .catch(() => Buffer.from(item.jpeg));
     content.push({ type: 'text', text: `图片 #${item.index}${clue ? `（线索：${clue.slice(0, 80)}）` : ''}：` });
     content.push({
       type: 'image_url',
-      image_url: { url: `data:image/jpeg;base64,${Buffer.from(item.jpeg).toString('base64')}` },
+      image_url: { url: `data:image/jpeg;base64,${thumbBuf.toString('base64')}` },
     });
   }
 
   let replyText = '';
   try {
-    const res = await visionChat(options.vision, { content, maxTokens: 1000, temperature: 0.2, timeoutMs: 90_000 });
+    const res = await visionChat(options.vision, { content, maxTokens: 900, temperature: 0.2, timeoutMs: 60_000, noThink: true });
     replyText = res.text;
     options.budget.settle(est, actualBatchCostCny(options.vision, res));
   } catch (err) {

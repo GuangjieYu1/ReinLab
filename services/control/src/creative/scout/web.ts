@@ -19,7 +19,8 @@ export type ScoutWebDeps = {
 };
 
 const USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ReinLabScout/1.0 Chrome/128.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const WIKI_USER_AGENT = 'ReinLabScout/1.0 (https://reinlab.local; contact@reinlab.local)';
 
 const isFakeIpTunnel = (address: string): boolean => {
   if (isIP(address) !== 4) return false;
@@ -66,13 +67,14 @@ export async function scoutSafeFetch(
     maxBytes?: number;
     maxRedirects?: number;
     accept?: string;
+    userAgent?: string;
   } = {},
 ): Promise<{ bytes: Buffer; mime: string; finalUrl: string }> {
   const transport = options.transport ?? fetch;
   const lookup = options.lookup ?? defaultLookup;
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxBytes = options.maxBytes ?? 20 * 1024 * 1024;
-  const maxRedirects = options.maxRedirects ?? 4;
+  const maxRedirects = options.maxRedirects ?? 6;
 
   let current = await assertPublicHttpUrl(input, lookup);
   for (let hop = 0; ; hop += 1) {
@@ -80,7 +82,7 @@ export async function scoutSafeFetch(
       method: 'GET',
       redirect: 'manual',
       headers: {
-        'user-agent': USER_AGENT,
+        'user-agent': options.userAgent ?? USER_AGENT,
         accept: options.accept ?? '*/*',
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
       },
@@ -135,6 +137,7 @@ export async function searchWikimediaImages(
     timeoutMs: 12_000,
     maxBytes: 2 * 1024 * 1024,
     accept: 'application/json',
+    userAgent: WIKI_USER_AGENT,
   });
   const data = JSON.parse(res.bytes.toString('utf8')) as {
     query?: {
