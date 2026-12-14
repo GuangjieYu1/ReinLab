@@ -250,6 +250,8 @@ export type Entity = {
     osm?: { type: 'node' | 'way' | 'relation'; id: number; version?: number } | null;
     /** 地点自己的局部地图；没有就按父图/坐标派生一个范围给前端。 */
     localMap?: LocalMap | null;
+    /** PRD 51：地点的 Blender 全精度原件（.blend）与网页低模代理（preview.glb）；缺键时继续走旧积木白模。 */
+    blenderScene?: BlenderSceneMeta | null;
   };
   /** 出生、死亡也是事件：这里存事件 id。 */
   person?: { born?: string | null; died?: string | null;
@@ -950,6 +952,43 @@ export type LayoutItem = {
 };
 
 export type Whitebox = { placeId: string; version: number; prims: WhiteboxPrim[]; updatedAt: string };
+
+/** PRD 51：地点的 Blender 双轨资产（全精度 .blend + 浏览器低模 preview.glb）。 */
+export type BlenderSceneBounds = {
+  min: V3;
+  max: V3;
+};
+
+export type BlenderSceneMeta = {
+  blendFileId: string;
+  previewGlbFileId: string;
+  scriptFileId: string;
+  checkFileId: string;
+  version: number;
+  baseVersion: number;
+  updatedAt: string;
+  sourcePolyCount: number;
+  previewPolyCount: number;
+  bounds: BlenderSceneBounds;
+  previewMaxBytes: number;
+  previewBytes: number;
+  /** 读取 DTO 由服务端派生，供前端直接加载或下载。 */
+  previewGlbUrl?: string;
+  checkUrl?: string;
+  blendDownloadUrl?: string;
+};
+
+export type BlenderStatus = {
+  available: boolean;
+  version: string | null;
+  binPath?: string | null;
+  backend: 'metal' | 'opengl' | 'cpu' | 'unknown';
+  engines: string[];
+  preferredEevee: string | null;
+  canBuild: boolean;
+  canRender: boolean;
+  reason?: string | null;
+};
 
 export type Shot = {
   id: string;

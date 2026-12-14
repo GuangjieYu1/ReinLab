@@ -1,0 +1,254 @@
+/**
+ * PRD 51 §3：无头 Blender 受控子进程执行器。
+ * - 干净环境变量（绝不透传密钥/DB URL）
+ * - 无 shell spawn + 独立进程组，超时整组终止并清理临时目录
+ * - 本机重任务串行队列
+ * - 产物格式魔数与字节上限校验
+ */
+
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { BlenderSceneBounds } from '@reinlab/contracts';
+import { ApiFailure } from '../../api/errors';
+import { validateBlenderScript } from './guard';
+import { cleanBlenderEnv, probeBlender } from './probe';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const POST_EXPORT_PY = join(HERE, 'post_export.py');
+
+export const DEFAULT_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_PREVIEW_MAX_TRIS = 100_000;
+export const DEFAULT_PREVIEW_MAX_TEX = 1024;
+export const MAX_BLEND_BYTES = 256 * 1024 * 1024;
+export const MAX_CHECK_JPEG_BYTES = 4 * 1024 * 1024;
+export const BUILD_TIMEOUT_MS = 120_000;
+
+/** 本机 Blender 重任务串行队列，避免多任务抢占 GPU / 内存。 */
+let queueTail: Promise<unknown> = Promise.resolve();
+export function enqueueBlenderJob<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queueTail.then(fn, fn);
+  queueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export type RunBlenderBuildInput = {
+  mode: 'create' | 'edit';
+  script: string;
+  baseBlendBytes?: Uint8Array | null;
+  previewMaxBytes?: number;
+  previewMaxTris?: number;
+  previewMaxTex?: number;
+  timeoutMs?: number;
+};
+
+export type RunBlenderBuildResult = {
+  blendBytes: Uint8Array;
+  previewGlbBytes: Uint8Array;
+  checkJpgBytes: Uint8Array;
+  sourcePolyCount: number;
+  previewPolyCount: number;
+  previewBytes: number;
+  bounds: BlenderSceneBounds;
+  engine: string;
+};
+
+export async function execBlenderPython(input: {
+  bin: string;
+  driverScript: string;
+  driverArgs: string[];
+  workDir: string;
+  timeoutMs: number;
+}): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean }> {
+  await mkdir(join(input.workDir, 'config'), { recursive: true });
+  await mkdir(join(input.workDir, 'data'), { recursive: true });
+  const args = [
+    '--background',
+    '--factory-startup',
+    '--disable-autoexec',
+    '--python',
+    input.driverScript,
+    '--',
+    ...input.driverArgs,
+  ];
+  return new Promise((resolve, reject) => {
+    const child = spawn(input.bin, args, {
+      cwd: input.workDir,
+      env: cleanBlenderEnv(input.workDir),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const cap = 512 * 1024;
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < cap) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < cap) stderr += chunk.toString('utf8');
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }, input.timeoutMs);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ stdout, stderr, exitCode: code, timedOut });
+    });
+  });
+}
+
+function parseDriverResult(stdout: string): Record<string, unknown> | null {
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const idx = line.indexOf('__REINLAB_RESULT__');
+    if (idx >= 0) {
+      try {
+        return JSON.parse(line.slice(idx + '__REINLAB_RESULT__'.length)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunBlenderBuildResult> {
+  await validateBlenderScript(input.script);
+  const { bin, status } = await probeBlender();
+  if (!bin || !status.available || !status.canBuild) {
+    throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender。');
+  }
+  if (input.mode === 'edit' && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
+    throw new ApiFailure('BASE_BLEND_MISSING', 409, '编辑模式需要先有已发布的 Blender 原件。');
+  }
+
+  const maxBytes = Math.max(1024, Math.min(64 * 1024 * 1024, input.previewMaxBytes ?? DEFAULT_PREVIEW_MAX_BYTES));
+  const maxTris = Math.max(500, Math.min(500_000, input.previewMaxTris ?? DEFAULT_PREVIEW_MAX_TRIS));
+  const maxTex = Math.max(128, Math.min(2048, input.previewMaxTex ?? DEFAULT_PREVIEW_MAX_TEX));
+  const timeoutMs = input.timeoutMs ?? BUILD_TIMEOUT_MS;
+
+  return enqueueBlenderJob(async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-build-'));
+    try {
+      const scriptPath = join(workDir, 'user_scene.py');
+      const outDir = join(workDir, 'out');
+      await writeFile(scriptPath, input.script, 'utf8');
+      let basePath = '';
+      if (input.mode === 'edit' && input.baseBlendBytes) {
+        basePath = join(workDir, 'base.blend');
+        await writeFile(basePath, input.baseBlendBytes);
+      }
+
+      const execRes = await execBlenderPython({
+        bin,
+        driverScript: POST_EXPORT_PY,
+        driverArgs: [
+          '--mode',
+          input.mode,
+          '--base-blend',
+          basePath,
+          '--script',
+          scriptPath,
+          '--out-dir',
+          outDir,
+          '--max-bytes',
+          String(maxBytes),
+          '--max-tris',
+          String(maxTris),
+          '--max-tex',
+          String(maxTex),
+        ],
+        workDir,
+        timeoutMs,
+      });
+
+      if (execRes.timedOut) {
+        throw new ApiFailure('BLENDER_TIMEOUT', 504, `Blender 建景超过 ${Math.round(timeoutMs / 1000)} 秒超时，已终止。`);
+      }
+
+      const parsed = parseDriverResult(execRes.stdout);
+      if (execRes.exitCode !== 0 || !parsed || parsed.ok !== true) {
+        const code = typeof parsed?.code === 'string' ? parsed.code : 'BLENDER_BUILD_FAILED';
+        const msg =
+          typeof parsed?.message === 'string'
+            ? parsed.message
+            : `Blender 建景失败（退出码 ${execRes.exitCode}）：${(execRes.stderr || execRes.stdout).slice(-300)}`;
+        const httpStatus = code === 'PREVIEW_TOO_LARGE' || code === 'BLENDER_SCRIPT_RUNTIME_ERROR' ? 422 : 500;
+        throw new ApiFailure(code, httpStatus, msg);
+      }
+
+      const blendPath = join(outDir, 'scene.blend');
+      const glbPath = join(outDir, 'preview.glb');
+      const checkPath = join(outDir, 'check.jpg');
+
+      const [blendStat, glbStat, checkStat] = await Promise.all([stat(blendPath), stat(glbPath), stat(checkPath)]);
+      if (blendStat.size > MAX_BLEND_BYTES) {
+        throw new ApiFailure('BLEND_TOO_LARGE', 422, `全精度 .blend 超过上限（${blendStat.size} > ${MAX_BLEND_BYTES} 字节）。`);
+      }
+      if (glbStat.size > maxBytes) {
+        throw new ApiFailure('PREVIEW_TOO_LARGE', 422, `网页代理 preview.glb 超过上限（${glbStat.size} > ${maxBytes} 字节）。`);
+      }
+      if (checkStat.size > MAX_CHECK_JPEG_BYTES) {
+        throw new ApiFailure('CHECK_IMAGE_TOO_LARGE', 422, `校验图超过上限（${checkStat.size} > ${MAX_CHECK_JPEG_BYTES} 字节）。`);
+      }
+
+      const [blendBytes, previewGlbBytes, checkJpgBytes] = await Promise.all([
+        readFile(blendPath),
+        readFile(glbPath),
+        readFile(checkPath),
+      ]);
+
+      // 格式魔数校验：GLB = 'glTF'，JPEG = 0xFF 0xD8
+      if (previewGlbBytes.byteLength < 12 || previewGlbBytes.subarray(0, 4).toString('ascii') !== 'glTF') {
+        throw new ApiFailure('PREVIEW_GLB_INVALID', 500, '导出的 preview.glb 不是有效的 glTF 二进制文件。');
+      }
+      if (checkJpgBytes.byteLength < 4 || checkJpgBytes[0] !== 0xff || checkJpgBytes[1] !== 0xd8) {
+        throw new ApiFailure('CHECK_IMAGE_INVALID', 500, '渲染的 check.jpg 不是有效的 JPEG 文件。');
+      }
+
+      const rawBounds = parsed.bounds as { min?: unknown; max?: unknown } | undefined;
+      const toV3 = (v: unknown, fallback: [number, number, number]): [number, number, number] =>
+        Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))
+          ? [v[0] as number, v[1] as number, v[2] as number]
+          : fallback;
+
+      return {
+        blendBytes: new Uint8Array(blendBytes),
+        previewGlbBytes: new Uint8Array(previewGlbBytes),
+        checkJpgBytes: new Uint8Array(checkJpgBytes),
+        sourcePolyCount: Number(parsed.sourcePolyCount) || 0,
+        previewPolyCount: Number(parsed.previewPolyCount) || 0,
+        previewBytes: previewGlbBytes.byteLength,
+        bounds: {
+          min: toV3(rawBounds?.min, [-1, 0, -1]),
+          max: toV3(rawBounds?.max, [1, 2, 1]),
+        },
+        engine: typeof parsed.engine === 'string' ? parsed.engine : status.preferredEevee || 'BLENDER_EEVEE',
+      };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+}

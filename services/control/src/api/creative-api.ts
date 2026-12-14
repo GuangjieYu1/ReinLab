@@ -43,6 +43,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
+import { buildPlaceBlenderScene, downloadPlaceBlend, probeBlender } from '../creative/blender';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -1077,6 +1078,56 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         );
       });
     return response;
+  });
+
+  // ── PRD 51：Blender 舞台（探测 / 双轨建景 / 下载原件）──────────────────
+  app.get('/v1/creative/blender/status', async (c) => {
+    const force = c.req.query('refresh') === '1';
+    const { status } = await probeBlender(force);
+    return c.json(status as unknown as Record<string, unknown>);
+  });
+
+  const BlenderBuildBody = z
+    .object({
+      mode: z.enum(['create', 'edit']),
+      expectedVersion: z.number().int().min(0),
+      script: z.string().min(1),
+      previewMaxBytes: z.number().int().min(1024).max(64 * 1024 * 1024).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/build', async (c) => {
+    const parsed = BlenderBuildBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '建景参数不符合要求（需 mode、expectedVersion、script）。');
+    const result = await buildPlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        mode: parsed.data.mode,
+        expectedVersion: parsed.data.expectedVersion,
+        script: parsed.data.script,
+        ...(parsed.data.previewMaxBytes !== undefined ? { previewMaxBytes: parsed.data.previewMaxBytes } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/places/:placeId/blender/download', async (c) => {
+    const file = await downloadPlaceBlend(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      placeId: c.req.param('placeId'),
+    });
+    return new Response(new Uint8Array(file.bytes), {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${file.filename}"`,
+        'cache-control': 'private, no-store',
+      },
+    });
   });
 
   // ── MVP-3：白模与镜头（契约 §13.4）──────────────────

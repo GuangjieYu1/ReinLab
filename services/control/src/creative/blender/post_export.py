@@ -1,0 +1,327 @@
+"""
+PRD 51 §3：可信 Blender 无头后处理驱动（build / edit -> 全精度 scene.blend + 网页低模 preview.glb + check.jpg）。
+绝不由用户脚本直接保存/导出文件，统一由本驱动在受控目录完成打包、减面、校验与渲染。
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import traceback
+
+import bpy
+from mathutils import Vector
+
+
+def parse_args():
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1 :]
+    else:
+        argv = []
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["create", "edit"], required=True)
+    p.add_argument("--base-blend", default="")
+    p.add_argument("--script", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
+    p.add_argument("--max-tris", type=int, default=100_000)
+    p.add_argument("--max-tex", type=int, default=1024)
+    return p.parse_args(argv)
+
+
+def fail(code, message, extra=None):
+    payload = {"ok": False, "code": code, "message": str(message)}
+    if extra:
+        payload.update(extra)
+    print("__REINLAB_RESULT__" + json.dumps(payload, ensure_ascii=False))
+    sys.exit(1)
+
+
+def pick_eevee_engine():
+    engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+    for name in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+        if name in engines:
+            return name
+    return engines[0] if engines else "BLENDER_EEVEE"
+
+
+def clear_default_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.scale_length = 1.0
+
+
+def evaluated_mesh_stats(scene):
+    """统计场景内可见静态网格的求值后三角形数与世界 AABB（Blender Z-up）。"""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    total_tris = 0
+    min_b = [float("inf"), float("inf"), float("inf")]
+    max_b = [float("-inf"), float("-inf"), float("-inf")]
+    has_geo = False
+
+    for inst in depsgraph.object_instances:
+        obj = inst.object
+        if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            continue
+        if obj.hide_viewport or obj.hide_render:
+            continue
+        if obj.name.startswith("__REINLAB_"):
+            continue
+        try:
+            mesh = obj.to_mesh()
+        except Exception:
+            continue
+        if mesh is None:
+            continue
+        try:
+            mesh.calc_loop_triangles()
+            total_tris += len(mesh.loop_triangles)
+            mat = inst.matrix_world
+            for v in mesh.vertices:
+                w = mat @ v.co
+                has_geo = True
+                if w.x < min_b[0]: min_b[0] = w.x
+                if w.y < min_b[1]: min_b[1] = w.y
+                if w.z < min_b[2]: min_b[2] = w.z
+                if w.x > max_b[0]: max_b[0] = w.x
+                if w.y > max_b[1]: max_b[1] = w.y
+                if w.z > max_b[2]: max_b[2] = w.z
+        finally:
+            obj.to_mesh_clear()
+
+    if not has_geo:
+        min_b = [-1.0, -1.0, 0.0]
+        max_b = [1.0, 1.0, 2.0]
+    return total_tris, min_b, max_b
+
+
+def blender_to_three(v):
+    # C^-1(X, Y, Z) = (X, Z, -Y)
+    return [round(float(v[0]), 4), round(float(v[2]), 4), round(float(-v[1]), 4)]
+
+
+def bounds_to_three(min_b, max_b):
+    corners = [
+        blender_to_three((x, y, z))
+        for x in (min_b[0], max_b[0])
+        for y in (min_b[1], max_b[1])
+        for z in (min_b[2], max_b[2])
+    ]
+    return {
+        "min": [min(c[i] for c in corners) for i in range(3)],
+        "max": [max(c[i] for c in corners) for i in range(3)],
+    }
+
+
+def render_check_image(scene, min_b, max_b, out_jpg):
+    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；仅当场景无任何灯光时补临时照明。"""
+    temp_objs = []
+    temp_world = False
+    try:
+        cx = 0.5 * (min_b[0] + max_b[0])
+        cy = 0.5 * (min_b[1] + max_b[1])
+        cz = 0.5 * (min_b[2] + max_b[2])
+        dx = max(1.0, max_b[0] - min_b[0])
+        dy = max(1.0, max_b[1] - min_b[1])
+        dz = max(1.0, max_b[2] - min_b[2])
+        radius = max(1.5, 0.5 * math.sqrt(dx * dx + dy * dy + dz * dz))
+
+        # 若无相机则建临时广角俯斜机位
+        cam_data = bpy.data.cameras.new("__REINLAB_CHECK_CAM")
+        cam_data.lens = 28.0
+        cam_data.clip_start = 0.05
+        cam_data.clip_end = 500.0
+        cam_obj = bpy.data.objects.new("__REINLAB_CHECK_CAM", cam_data)
+        scene.collection.objects.link(cam_obj)
+        temp_objs.append(cam_obj)
+
+        eye = Vector((cx + radius * 1.45, cy - radius * 1.65, cz + radius * 0.95))
+        target = Vector((cx, cy, cz))
+        direction = (target - eye).normalized()
+        cam_obj.location = eye
+        cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        prev_cam = scene.camera
+        scene.camera = cam_obj
+
+        # 无灯光时补柔和默认日光+环境，避免纯黑图
+        has_lights = any(o.type == "LIGHT" and not o.hide_render for o in scene.objects)
+        if not has_lights:
+            sun_data = bpy.data.lights.new("__REINLAB_CHECK_SUN", type="SUN")
+            sun_data.energy = 3.0
+            sun_obj = bpy.data.objects.new("__REINLAB_CHECK_SUN", sun_data)
+            sun_obj.rotation_euler = (math.radians(55), 0.0, math.radians(35))
+            scene.collection.objects.link(sun_obj)
+            temp_objs.append(sun_obj)
+        if scene.world is None:
+            w = bpy.data.worlds.new("__REINLAB_CHECK_WORLD")
+            w.use_nodes = True
+            bg = w.node_tree.nodes.get("Background")
+            if bg:
+                bg.inputs[0].default_value = (0.18, 0.22, 0.28, 1.0)
+                bg.inputs[1].default_value = 0.8
+            scene.world = w
+            temp_world = True
+
+        engine = pick_eevee_engine()
+        scene.render.engine = engine
+        scene.render.resolution_x = 960
+        scene.render.resolution_y = 540
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = "JPEG"
+        scene.render.image_settings.quality = 88
+        scene.render.filepath = out_jpg
+        if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = 16
+        bpy.ops.render.render(write_still=True)
+        scene.camera = prev_cam
+        return engine
+    finally:
+        for obj in temp_objs:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        if temp_world and scene.world and scene.world.name == "__REINLAB_CHECK_WORLD":
+            w = scene.world
+            scene.world = None
+            bpy.data.worlds.remove(w)
+
+
+def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
+    """在独立重载的原件副本上减面、缩图并导出自包含 preview.glb（export_yup=True）。"""
+    bpy.ops.wm.open_mainfile(filepath=blend_path)
+    scene = bpy.context.scene
+
+    # 移除非静态几何（相机/灯光/空辅助），仅导出静态可见网格
+    for obj in list(scene.objects):
+        if obj.type in {"CAMERA", "LIGHT", "SPEAKER", "LIGHT_PROBE"} or obj.hide_viewport or obj.hide_render:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    # 降采样打包贴图
+    for img in list(bpy.data.images):
+        try:
+            w, h = img.size[0], img.size[1]
+            if w > 0 and h > 0 and max(w, h) > max_tex:
+                scale = max_tex / float(max(w, h))
+                img.scale(max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+                img.pack()
+        except Exception:
+            pass
+
+    # 把非 MESH 可渲染几何转成 MESH 便于统一计数与减面
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in list(scene.objects):
+        if obj.type in {"CURVE", "SURFACE", "FONT", "META"}:
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
+            try:
+                bpy.ops.object.convert(target="MESH")
+            except Exception:
+                pass
+            obj.select_set(False)
+
+    # 统计当前面数，超 max_tris 按比例分配 Decimate
+    cur_tris, _, _ = evaluated_mesh_stats(scene)
+    if cur_tris > max_tris and cur_tris > 0:
+        ratio = max(0.05, min(0.95, float(max_tris) / float(cur_tris)))
+        for obj in list(scene.objects):
+            if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < 64:
+                continue
+            mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
+            mod.ratio = ratio
+
+    preview_tris, _, _ = evaluated_mesh_stats(scene)
+
+    export_kwargs = {
+        "filepath": glb_path,
+        "export_format": "GLB",
+        "export_yup": True,
+        "export_apply": True,
+        "export_texcoords": True,
+        "export_normals": True,
+        "export_materials": "EXPORT",
+        "export_cameras": False,
+        "export_lights": False,
+        "export_animations": False,
+    }
+    # 过滤掉不同 Blender 版本不支持的参数键
+    valid_props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())
+    filtered = {k: v for k, v in export_kwargs.items() if k in valid_props}
+    bpy.ops.export_scene.gltf(**filtered)
+
+    size_bytes = os.path.getsize(glb_path) if os.path.exists(glb_path) else 0
+    return preview_tris, size_bytes
+
+
+def main():
+    args = parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+    blend_path = os.path.join(args.out_dir, "scene.blend")
+    glb_path = os.path.join(args.out_dir, "preview.glb")
+    check_path = os.path.join(args.out_dir, "check.jpg")
+
+    if args.mode == "create":
+        clear_default_scene()
+    else:
+        if not args.base_blend or not os.path.exists(args.base_blend):
+            fail("BASE_BLEND_MISSING", "编辑模式缺少上一版 .blend 文件。")
+        bpy.ops.wm.open_mainfile(filepath=args.base_blend)
+        bpy.context.scene.unit_settings.system = "METRIC"
+        bpy.context.scene.unit_settings.scale_length = 1.0
+
+    with open(args.script, "r", encoding="utf-8") as f:
+        user_code = f.read()
+
+    # 在受控命名空间执行用户脚本
+    safe_globals = {"__name__": "__main__", "bpy": bpy}
+    try:
+        exec(compile(user_code, "user_scene.py", "exec"), safe_globals)
+    except Exception as exc:
+        fail("BLENDER_SCRIPT_RUNTIME_ERROR", f"建景脚本执行出错：{exc}", {"traceback": traceback.format_exc()[-1000:]})
+
+    scene = bpy.context.scene
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.scale_length = 1.0
+
+    # 打包外部资源并保存全精度 .blend 原件
+    try:
+        bpy.ops.file.pack_all()
+    except Exception:
+        pass
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path, compress=True)
+
+    source_tris, min_b, max_b = evaluated_mesh_stats(scene)
+    bounds_three = bounds_to_three(min_b, max_b)
+
+    # 先从全精度原件渲染 check.jpg
+    engine = render_check_image(scene, min_b, max_b, check_path)
+
+    # 在副本上降精度导出 preview.glb；若超字节上限自动二次降档
+    preview_tris, preview_bytes = build_proxy_glb(blend_path, glb_path, args.max_tris, args.max_tex)
+    if preview_bytes > args.max_bytes:
+        preview_tris, preview_bytes = build_proxy_glb(
+            blend_path, glb_path, max(10_000, args.max_tris // 3), min(512, args.max_tex // 2)
+        )
+    if preview_bytes > args.max_bytes:
+        fail(
+            "PREVIEW_TOO_LARGE",
+            f"网页代理 GLB 降精度后仍超过上限（{preview_bytes} > {args.max_bytes} 字节，{preview_tris} 三角形）。",
+            {"previewBytes": preview_bytes, "previewPolyCount": preview_tris},
+        )
+    if preview_bytes <= 0 or not os.path.exists(blend_path) or not os.path.exists(check_path):
+        fail("EXPORT_INCOMPLETE", "Blender 建景产物不完整。")
+
+    report = {
+        "ok": True,
+        "engine": engine,
+        "sourcePolyCount": int(source_tris),
+        "previewPolyCount": int(preview_tris),
+        "previewBytes": int(preview_bytes),
+        "blendBytes": int(os.path.getsize(blend_path)),
+        "checkBytes": int(os.path.getsize(check_path)),
+        "bounds": bounds_three,
+    }
+    print("__REINLAB_RESULT__" + json.dumps(report, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
