@@ -114,7 +114,11 @@ export default function WorldBibleWall({
           void onReload();
         }
       }, () => {
-        if (alive) setScoutErr('采景任务进度连接中断，请刷新世界查看已入库参考图。');
+        if (alive) {
+          setScoutErr('采景任务进度连接中断，请刷新世界查看已入库参考图。');
+          setJob(cur => cur ? { ...cur, status: 'failed' } : null);
+          window.clearInterval(h);
+        }
       });
     }, 2000);
     return () => { alive = false; window.clearInterval(h); };

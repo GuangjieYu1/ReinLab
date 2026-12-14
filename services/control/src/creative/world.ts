@@ -378,7 +378,7 @@ function validateOptionalUuidOrNone(value: unknown, fieldPath: string): void {
 }
 
 /** 镜头的公共库动作 / 运镜 / 参考图绑定：只校验本次提交的字段，没传的旧值保持浅合并。 */
-function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera']; vaultSceneId?: string | null }): void {
+function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera']; vaultSceneId?: string | null; sceneRefId?: string | null }): void {
   if (Array.isArray(shot.cast))
     shot.cast.forEach((member, index) => {
       validateOptionalUuid(member?.motionVaultId, `cast[${index}].motionVaultId`);
@@ -386,6 +386,11 @@ function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['c
     });
   validateOptionalUuid(shot.camera?.vaultCameraId, 'camera.vaultCameraId');
   validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
+  if (shot.sceneRefId !== undefined && shot.sceneRefId !== null) {
+    if (typeof shot.sceneRefId !== 'string' || !/^ref_[a-zA-Z0-9_-]{1,64}$/.test(shot.sceneRefId.trim())) {
+      throw fail('INVALID_INPUT', 400, 'sceneRefId 格式不对。');
+    }
+  }
 }
 
 /** 白模部件的几何校验（契约 §13.3：c 是底面中心，cylinder/prism 的 s=[半径,高,0]；不许穿层高、不许出轮廓）。 */

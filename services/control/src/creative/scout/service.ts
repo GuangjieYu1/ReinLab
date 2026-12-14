@@ -370,10 +370,11 @@ export async function startScoutWebJob(
     .filter((e) => e.kind === 'place' && e.place)
     .map((e) => ({ id: e.id, name: e.name, aliases: e.aliases ?? [], summary: e.summary ?? '' }));
 
-  const targetPlaces = input.placeIds?.length
-    ? allPlaces.filter((p) => input.placeIds!.includes(p.id))
+  const uniquePlaceIds = input.placeIds?.length ? [...new Set(input.placeIds)] : null;
+  const targetPlaces = uniquePlaceIds
+    ? allPlaces.filter((p) => uniquePlaceIds.includes(p.id))
     : allPlaces;
-  if (input.placeIds?.length && targetPlaces.length !== input.placeIds.length) {
+  if (uniquePlaceIds && targetPlaces.length !== uniquePlaceIds.length) {
     throw new ApiFailure('INVALID_INPUT', 400, 'placeIds 中包含不存在于当前档案的地点 ID。');
   }
   const explicitVideos = [...new Set((input.videoUrls ?? []).map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))];

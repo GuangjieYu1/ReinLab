@@ -212,6 +212,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const [takes, setTakes] = useState<ShotTake[]>([]), [cut, setCut] = useState<SceneCut | null>(null);
   const [shots, setShots] = useState<Shot[]>([]), [wb, setWb] = useState<Whitebox | null>(null), [placeId, setPlaceId] = useState('');
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
+  const selRef = useRef(sel); selRef.current = sel;
+  const rootEl = useRef<HTMLDivElement | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
   // PRD 53：嵌入解语花时剧本/精调参数默认收起（互斥抽屉），把宽度还给主舞台；支持三态主画面与 ⋯ 溢出菜单
@@ -262,7 +264,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
       if (!c.shotId) {
         const hit = shots.find(x => x.placeId === c.placeId);
         if (hit) setSel(hit.id);
-        else wantPlace.current = c.placeId;
+        else { setSel(null); wantPlace.current = c.placeId; }
       }
     }
     wantShot.current = c.shotId ?? null;
@@ -496,13 +498,22 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, ...(batch ? { batch } : {}) }));
     await adapter.uploadPreview(s.id, r.video, r.poster);
   };
+  const switchStageMode = (next: '3d' | 'preview' | 'take') => {
+    if (next !== '3d') {
+      setPlaying(false);
+      rootEl.current?.querySelectorAll('video').forEach(v => { if (v !== stageVidRef.current) v.pause(); });
+    } else if (stageVidRef.current) {
+      stageVidRef.current.pause();
+    }
+    setStageMode(next);
+  };
   const record = (s: Shot) => act(async () => {
-    setStageMode('3d');
+    switchStageMode('3d');
     setSel(s.id); setRec({ id: s.id, t: 0 });
     try {
       await recordOneShot(s);
       await loadShots(); setBindDirty(null);
-      setStageMode('preview');
+      if (selRef.current === s.id) switchStageMode('preview');
     }
     finally { setRec(null); }
   });
@@ -611,7 +622,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const unrecorded = shots.filter(s => !s.preview);
   const showScript = !embedded || drawer === 'script';
   const showInspector = !embedded || drawer === 'inspector';
-  const body = <div className="cr rh cw lv" data-embedded={embedded || undefined} data-drawer={embedded ? (drawer ?? 'none') : 'both'}>
+  const body = <div ref={rootEl} className="cr rh cw lv" data-embedded={embedded || undefined} data-drawer={embedded ? (drawer ?? 'none') : 'both'}>
       <aside className="lv-text" hidden={!showScript} aria-hidden={!showScript || undefined}>
         <div className="cw-row lv-pick">
           <select aria-label="作品" value={workId} onChange={e => { setWorkId(e.target.value); setSceneId(''); }}>{works.map(w => <option key={w.id} value={w.id}>{w.title}</option>)}</select>
@@ -652,9 +663,9 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           {/* PRD 53 §3：舞台内上沿三态切换（3D 舞台 | 预演视频 | 已选成片），不增第二排工具栏 */}
           {shot && !isGhost(shot.id) && (
             <div className="lv-stage-modes" role="group" aria-label="主画面模式">
-              <button aria-pressed={stageMode === '3d'} onClick={() => setStageMode('3d')}>3D 舞台</button>
-              <button aria-pressed={stageMode === 'preview'} disabled={!shot.preview?.url} title={shot.preview?.url ? '在大画幅播放本镜预演视频' : '请先点「录预演」'} onClick={() => setStageMode('preview')}>预演视频</button>
-              <button aria-pressed={stageMode === 'take'} disabled={!selectedTake?.url} title={selectedTake?.url ? '在大画幅播放本镜已选成片' : '请到「精调参数」选用一条已出成片'} onClick={() => setStageMode('take')}>已选成片</button>
+              <button aria-pressed={stageMode === '3d'} onClick={() => switchStageMode('3d')}>3D 舞台</button>
+              <button aria-pressed={stageMode === 'preview'} disabled={!shot.preview?.url} title={shot.preview?.url ? '在大画幅播放本镜预演视频' : '请先点「录预演」'} onClick={() => switchStageMode('preview')}>预演视频</button>
+              <button aria-pressed={stageMode === 'take'} disabled={!selectedTake?.url} title={selectedTake?.url ? '在大画幅播放本镜已选成片' : '请到「精调参数」选用一条已出成片'} onClick={() => switchStageMode('take')}>已选成片</button>
             </div>
           )}
           {stageMode !== '3d' && (
@@ -919,7 +930,9 @@ function RefsBar({ refs, loading, err, shot, lists, artStyle, lock, onReload, on
             {cands.length > 0 && <optgroup label="本场地点实景">{cands.map(c => <option key={c.refId} value={`ref:${c.refId}`}>实景 · {c.caption}</option>)}</optgroup>}
             {(lists.scene ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
             {cur && cur !== 'none' && !cur.startsWith('ref:') && !(lists.scene ?? []).some(a => a.id === cur) && <option value={cur}>已指定（不在列表里）</option>}
-            {cur.startsWith('ref:') && !cands.some(c => `ref:${c.refId}` === cur) && <option value={cur}>实景已失效（请重选）</option>}
+            {cur.startsWith('ref:') && !cands.some(c => `ref:${c.refId}` === cur) && (
+              <option value={cur}>{s.source === 'unavailable' ? '实景已失效（请重选）' : '已选地点实景'}</option>
+            )}
             <option value="none">不传</option>
           </select>
         </div>;

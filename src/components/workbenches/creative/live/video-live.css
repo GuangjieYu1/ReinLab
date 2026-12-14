@@ -186,3 +186,9 @@
   .cr.cw.lv[data-embedded][data-drawer="inspector"] { grid-template-columns:minmax(0,1fr) minmax(220px, 260px); }
   .lv-place-sel { max-width:120px; }
 }
+
+.lv-bar { flex-wrap:wrap; row-gap:4px; }
+.lv-scrub { width:92px; flex:0 1 92px; }
+@media (max-width:1279px) {
+  .lv-blender-tag { display:none; }
+}

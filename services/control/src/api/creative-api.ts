@@ -1232,7 +1232,14 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     const targetRaw = form.get('targetPlaceId');
     const targetPlaceId = typeof targetRaw === 'string' && targetRaw.trim() ? targetRaw.trim() : null;
     const costRaw = form.get('maxCostCny');
-    const parsedCost = typeof costRaw === 'string' && costRaw.trim() !== '' ? Number(costRaw) : undefined;
+    let parsedCost: number | undefined;
+    if (typeof costRaw === 'string' && costRaw.trim() !== '') {
+      const n = Number(costRaw);
+      if (!Number.isFinite(n) || n < 0 || n > 50) {
+        throw new ApiFailure('INVALID_INPUT', 400, 'maxCostCny 必须是 0 到 50 之间的数字。');
+      }
+      parsedCost = n;
+    }
     const started = await startScoutUploadJob(
       {
         db: database,
@@ -1244,7 +1251,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         dossier,
         files: uploaded,
         targetPlaceId,
-        ...(parsedCost !== undefined && Number.isFinite(parsedCost) ? { maxCostCny: parsedCost } : {}),
+        ...(parsedCost !== undefined ? { maxCostCny: parsedCost } : {}),
       },
     );
     return c.json(started as unknown as Record<string, unknown>, 202);

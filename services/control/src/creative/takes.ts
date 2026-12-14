@@ -234,6 +234,13 @@ export async function startTake(
   const shot = shotsOf(state.document).find((item) => item.id === shotId);
   if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '没有这个镜头。');
   if (!shot.preview?.url) throw new ApiFailure('PREVIEW_MISSING', 422, '先在视口里录一段预演，再出片。');
+  if (typeof shot.sceneRefId === 'string' && shot.sceneRefId.trim()) {
+    const place = state.document.entities.find((e) => e.id === shot.placeId && e.kind === 'place');
+    const exists = (place?.place?.refs ?? []).some((r) => r.id === shot.sceneRefId!.trim());
+    if (!exists) {
+      throw new ApiFailure('TAKE_REF_UNAVAILABLE', 409, '本镜选中的地点实景参考图已失效或已改派到其他地点，请重新选择场景参考图后再出片。');
+    }
+  }
   const box = (state.document.whiteboxes ?? []) as { placeId: string; version: number; prims: { label?: string }[] }[];
   const current = box.filter((item) => item.placeId === shot.placeId).sort((a, b) => a.version - b.version).at(-1);
   const takes = takesOf(state.document);
@@ -781,6 +788,9 @@ export async function runTake(
     const current = box.filter((item) => item.placeId === shot.placeId).sort((a, b) => a.version - b.version).at(-1);
     const versions = await selectedVersions(client, account, dossier);
     const resolved = await resolveTakeRefs(client, account, dossier, shot, state);
+    if (typeof shot.sceneRefId === 'string' && shot.sceneRefId.trim() && resolved.scene.source === 'unavailable') {
+      throw new ApiFailure('TAKE_REF_UNAVAILABLE', 409, '本镜选中的地点实景参考图已失效，请重新选择后再出片。');
+    }
     const workRow = (
       await client.query<{ document: WorkDocument }>(
         'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',

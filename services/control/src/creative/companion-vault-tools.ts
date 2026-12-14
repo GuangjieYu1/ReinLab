@@ -1226,39 +1226,59 @@ async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<st
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
   const query = typeof input.query === 'string' ? input.query.trim() : undefined;
   const placeIds = Array.isArray(input.placeIds)
-    ? input.placeIds.map((x) => String(x).trim()).filter(Boolean)
+    ? [...new Set(input.placeIds.map((x) => String(x).trim()).filter(Boolean))]
     : undefined;
   const includeVideo = input.includeVideo === true;
   const videoUrls = Array.isArray(input.videoUrls)
     ? input.videoUrls.map((x) => String(x).trim()).filter(Boolean)
     : undefined;
   const maxImagesPerPlace = typeof input.maxImagesPerPlace === 'number' ? input.maxImagesPerPlace : undefined;
-  const maxCostCny = typeof input.maxCostCny === 'number' ? input.maxCostCny : 0;
-  const started = await startScoutWebJob(
-    {
-      db: ctx.db,
-      vision: maxCostCny > 0 ? (ctx.vault.vision ?? null) : null,
-      ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
-      ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
-      ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
-    },
-    {
-      account: ctx.account,
-      dossier: ctx.dossier,
-      ...(query ? { query } : {}),
-      ...(placeIds?.length ? { placeIds } : {}),
-      includeVideo,
-      ...(videoUrls?.length ? { videoUrls } : {}),
-      ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
-      maxCostCny,
-    },
-  );
-  return {
-    ok: true,
-    text: `已派出 ${started.job.workers.length} 个群研采景 worker（jobId=${started.jobId}），正在后台搜集公开实景图${includeVideo || videoUrls?.length ? '与视频抽帧' : ''}并自动归类到对应地点（可在 01 定妆墙实时查看各 worker 进度与待认领图）。`,
-    refs: [],
-    step: `群研采景（${started.job.workers.length} 组）`,
+  const requestedCost = typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0 ? Math.min(50, input.maxCostCny) : 0;
+
+  const launch = async (approvedBudget: number) => {
+    const started = await startScoutWebJob(
+      {
+        db: ctx.db!,
+        vision: approvedBudget > 0 ? (ctx.vault.vision ?? null) : null,
+        ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+        ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
+        ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
+      },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        ...(query ? { query } : {}),
+        ...(placeIds?.length ? { placeIds } : {}),
+        includeVideo,
+        ...(videoUrls?.length ? { videoUrls } : {}),
+        ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+        maxCostCny: approvedBudget,
+      },
+    );
+    return {
+      ok: true,
+      text: `已派出 ${started.job.workers.length} 个群研采景 worker（jobId=${started.jobId}），正在后台搜集公开实景图${includeVideo || videoUrls?.length ? '与视频抽帧' : ''}并自动归类到对应地点（${approvedBudget > 0 ? `VLM 视觉归类上限 ¥${approvedBudget.toFixed(2)}` : '免费检索与按地名降级归类'}）。`,
+      refs: [],
+      step: `群研采景（${started.job.workers.length} 组）`,
+    };
   };
+
+  // 付费视觉归类必须过 paidGate；未批准或超限时退回免费检索（不绕过预算门）
+  if (requestedCost > 0) {
+    const outcome = await paidGate(
+      { client: ctx.client, db: ctx.db, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+      {
+        tool: 'scout_real_location',
+        title: `群研实景采集与视觉归类（上限 ¥${requestedCost.toFixed(2)}）`,
+        summary: `搜集${query ? `「${query}」` : '当前世界地点'}公开实拍图并用视觉模型归类`,
+        estimatedCny: requestedCost,
+        args: { ...input, maxCostCny: requestedCost },
+      },
+      async () => launch(requestedCost),
+    );
+    return { ok: outcome.ok, text: outcome.text, refs: outcome.refs, ...(outcome.step ? { step: outcome.step } : {}) };
+  }
+  return launch(0);
 }
 
 // ── 统一入口 ─────────────────────────────────────
