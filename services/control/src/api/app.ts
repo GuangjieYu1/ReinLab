@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { secureHeaders } from "hono/secure-headers";
 import type pg from "pg";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   DossierCreate,
@@ -259,9 +260,11 @@ export async function createApp(options: {
   });
   // 49：04 素材 / 出图 / 出片共用同一套依赖；没配某项时工具自己说人话不可用。
   const kimodoRunner = options.creativeVault?.kimodoRunner ?? sharedKimodoRunner();
+  const vaultMirrorRoot = mirrorRootOf(options.creativeVault?.mirrorRoot);
   const companionVault: CompanionVaultDeps = {
     root: vaultRootOf(options.creativeVault?.root),
-    mirrorRoot: mirrorRootOf(options.creativeVault?.mirrorRoot),
+    mirrorRoot: vaultMirrorRoot,
+    mesh2motion: options.creativeVault?.mesh2motion ?? { cacheRoot: join(vaultMirrorRoot, "mesh2motion") },
     ...(options.creativeVault?.vision ? { vision: options.creativeVault.vision } : {}),
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
     ...(options.creativeVault?.polyhaven ? { polyhaven: options.creativeVault.polyhaven } : {}),

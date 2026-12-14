@@ -95,6 +95,11 @@ export interface CreativeAdapter {
   selectTake(shotId: string, takeId: string | null): Promise<unknown>;
   cutScene(sceneId: string): Promise<SceneCut>;
   uploadPreview(shotId: string, video: Blob, poster: Blob | null): Promise<{ previewId: string; url: string; posterUrl: string | null }>;
+  /** PRD 51：用本机无头 Blender 从全精度 .blend 渲染该镜预演并写入 shot.preview。 */
+  blenderRenderShot?(shotId: string, opts?: { engine?: 'eevee' | 'cycles'; output?: 'video' | 'still'; force?: boolean }): Promise<{ shotId: string; engine: string; preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string }; stillUrl?: string }>;
+  /** PRD 51：异步启动 Blender 渲染任务并轮询实时逐帧进度。 */
+  blenderStartSceneRender?(sceneId: string, body: { workId: string; shotIds?: string[]; force?: boolean; engine?: 'eevee' | 'cycles' }): Promise<{ jobId: string; statusUrl: string; job: BlenderSceneJob }>;
+  blenderGetJob?(jobId: string): Promise<BlenderSceneJob>;
   /** MVP-2 人物形象（契约 §12.3）。 */
   asset(entityId: string): Promise<PersonAsset>;
   drawAsset(entityId: string, req: { views?: PersonView[]; note?: string; from?: string }): Promise<{ asset: PersonAsset; version: PersonAssetVersion }>;
@@ -185,6 +190,22 @@ export interface VaultAdapter {
 
 export type KimodoSynthesize = { name: string; segments: Segment[]; skeleton?: Skeleton; seed?: number; transitionFrames?: number };
 export type KimodoResynthesize = { segments?: Segment[]; skeleton?: Skeleton; seed?: number; transitionFrames?: number };
+
+export type BlenderSceneJobItem = {
+  shotId: string;
+  shotN: number;
+  status: 'pending' | 'running' | 'rendered' | 'skipped' | 'needsWebGL' | 'failed';
+  stage?: 'queued' | 'rendering' | 'encoding';
+  doneFrames?: number;
+  totalFrames?: number;
+  preview?: { previewId: string; url: string; posterUrl: string | null; at: string; mime: string };
+  reason?: string;
+};
+export type BlenderSceneJob = {
+  jobId: string;
+  state: 'running' | 'completed' | 'failed';
+  items: BlenderSceneJobItem[];
+};
 
 /** 带 code 的错误：页面按 code 分支（REVISION_STALE、TIME_UNPARSED、IN_USE……）。 */
 export class CreativeError extends Error {

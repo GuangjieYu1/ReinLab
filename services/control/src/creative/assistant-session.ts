@@ -297,6 +297,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -1058,6 +1059,39 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
       type: 'object',
       properties: { vaultAssetId: { type: 'string', description: '公共库人物资产 vaultId' } },
       required: ['vaultAssetId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blender_build_scene',
+    description:
+      '零费：用本机无头 Blender 执行 bpy Python 脚本，为指定地点构建或增量修改高精度 3D 场景（全精度保存在 scene.blend，同时自动减面导出轻量 preview.glb 给网页 60fps 展示并拍一张校验图 check.jpg）。脚本只能用 bpy/bmesh/math/mathutils/random，不要写保存或导出命令。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '地点 id 或地点名' },
+        mode: { type: 'string', enum: ['create', 'edit'], description: 'create 从空场景新建；edit 在上一版 .blend 上增量修改（默认按已有版本自动决定）' },
+        expectedVersion: { type: 'number', description: '可选：乐观锁期望版本号' },
+        script: { type: 'string', description: '纯 bpy/bmesh 建模、材质、灯光 Python 脚本（米制、Blender Z-up，与 Three.js 的换算 C(x,y,z)=(x,-z,y)）' },
+      },
+      required: ['placeId', 'script'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blender_render_preview',
+    description:
+      '零费：用本机无头 Blender（EEVEE / Cycles）从地点全精度 .blend 渲染指定镜头或整场的预演视频（自动导入 Kimodo/Mesh2Motion 人物动作与精确机位运镜），直接写入 shot.preview 供 Seedance 出片。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string', description: '单镜渲染：shotId 或「镜 1」' },
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        engine: { type: 'string', enum: ['eevee', 'cycles'], description: '默认 eevee（快）；cycles 用于高写实单帧或纯 3D 镜头' },
+        output: { type: 'string', enum: ['video', 'still'], description: '默认 video（写入预演）；still 只出单帧校验图' },
+        force: { type: 'boolean', description: 'true 时即使已有预演也重录' },
+      },
       additionalProperties: false,
     },
   },
@@ -2337,6 +2371,8 @@ export async function runTool(
     case 'vault_pull_video':
     case 'vault_quote_and_bind':
     case 'kimodo_synthesize':
+    case 'blender_build_scene':
+    case 'blender_render_preview':
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':
@@ -2884,7 +2920,9 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   vault_pull_video: 600_000,
   vault_quote_and_bind: 90_000,
   kimodo_synthesize: 600_000,
-  record_scene_previews: 150_000,
+  blender_build_scene: 180_000,
+  blender_render_preview: 360_000,
+  record_scene_previews: 360_000,
   cut_scene: 120_000,
   vault_decompose_video: 1_200_000,
   generate_portrait: 600_000,

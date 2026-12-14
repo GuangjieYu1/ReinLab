@@ -5,6 +5,7 @@
  * 判定、路程、时间换算、修法全在 creative/ 里算，这里不推断。
  */
 
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
@@ -43,6 +44,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getSceneBlenderJob, probeBlender, renderShotWithBlender, startSceneBlenderRenderJob } from '../creative/blender';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -1077,6 +1079,128 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         );
       });
     return response;
+  });
+
+  // ── PRD 51：Blender 舞台（探测 / 双轨建景 / 下载原件）──────────────────
+  app.get('/v1/creative/blender/status', async (c) => {
+    const force = c.req.query('refresh') === '1';
+    const { status } = await probeBlender(force);
+    return c.json(status as unknown as Record<string, unknown>);
+  });
+
+  const BlenderBuildBody = z
+    .object({
+      mode: z.enum(['create', 'edit']),
+      expectedVersion: z.number().int().min(0),
+      script: z.string().min(1),
+      previewMaxBytes: z.number().int().min(1024).max(64 * 1024 * 1024).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/build', async (c) => {
+    const parsed = BlenderBuildBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '建景参数不符合要求（需 mode、expectedVersion、script）。');
+    const result = await buildPlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        mode: parsed.data.mode,
+        expectedVersion: parsed.data.expectedVersion,
+        script: parsed.data.script,
+        ...(parsed.data.previewMaxBytes !== undefined ? { previewMaxBytes: parsed.data.previewMaxBytes } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/places/:placeId/blender/download', async (c) => {
+    const file = await downloadPlaceBlend(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      placeId: c.req.param('placeId'),
+    });
+    return new Response(new Uint8Array(file.bytes), {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${file.filename}"`,
+        'cache-control': 'private, no-store',
+      },
+    });
+  });
+
+  const BlenderShotRenderBody = z
+    .object({
+      engine: z.enum(['eevee', 'cycles']).optional(),
+      output: z.enum(['video', 'still']).optional(),
+      stillFrame: z.number().int().min(1).optional(),
+      force: z.boolean().optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/shots/:shotId/blender/render', async (c) => {
+    const parsed = BlenderShotRenderBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 镜头渲染参数不符合要求。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const result = await renderShotWithBlender(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        shotId: c.req.param('shotId'),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+        ...(parsed.data.output ? { output: parsed.data.output } : {}),
+        ...(parsed.data.stillFrame ? { stillFrame: parsed.data.stillFrame } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderSceneRenderBody = z
+    .object({
+      workId: z.string().min(1).max(80),
+      shotIds: z.array(z.string().min(1).max(80)).optional(),
+      force: z.boolean().optional(),
+      engine: z.enum(['eevee', 'cycles']).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/scenes/:sceneId/blender/render', async (c) => {
+    const parsed = BlenderSceneRenderBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '整场 Blender 渲染参数需提供 workId。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const started = await startSceneBlenderRenderJob(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        workId: parsed.data.workId,
+        sceneId: c.req.param('sceneId'),
+        ...(parsed.data.shotIds ? { shotIds: parsed.data.shotIds } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/blender/jobs/:jobId', (c) => {
+    const job = getSceneBlenderJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条 Blender 批渲染任务不存在或已清理。');
+    return c.json(job as unknown as Record<string, unknown>);
   });
 
   // ── MVP-3：白模与镜头（契约 §13.4）──────────────────

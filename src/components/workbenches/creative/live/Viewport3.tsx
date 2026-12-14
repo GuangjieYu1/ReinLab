@@ -19,6 +19,10 @@ export type Mark = { ghost?: boolean; hi?: boolean; ai?: boolean; liveK?: number
 type View = { eye: V3; target: V3; fov: number };
 export type Scene3 = {
   room: { outline: [number, number][]; height: number } | null; prims: (WhiteboxPrim & Mark)[]; dolls: Doll[];
+  /** PRD 51：地点的 Blender 低模代理 GLB（由全精度 .blend 自动减面导出）；存在时代替旧积木白模显示。 */
+  blenderProxyUrl?: string | null;
+  blenderVersion?: number;
+  blenderBounds?: { min: V3; max: V3 } | null;
   /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
   /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
   /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
@@ -257,12 +261,14 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   const floor = new THREE.Mesh(floorGeo, track.mat(new THREE.ShadowMaterial({ opacity: .32 })));
   floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
   if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(editAid(grid)); track.also(() => grid.dispose()); }
-  // 房间木地板 + 轮廓线
+  // 房间木地板 + 轮廓线（使用 Blender 低模代理时不铺木地板，仅保留编辑轮廓线辅助对齐）
   if (sc.room) {
-    const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
-    const fg = track.geo(new THREE.ShapeGeometry(shape));
-    const f = new THREE.Mesh(fg, track.mat(new THREE.MeshStandardMaterial({ color: col3([150, 118, 84]), roughness: .85, side: THREE.DoubleSide })));
-    f.rotation.x = -Math.PI / 2; f.position.y = .004; f.receiveShadow = true; scene.add(f);
+    if (!sc.blenderProxyUrl) {
+      const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
+      const fg = track.geo(new THREE.ShapeGeometry(shape));
+      const f = new THREE.Mesh(fg, track.mat(new THREE.MeshStandardMaterial({ color: col3([150, 118, 84]), roughness: .85, side: THREE.DoubleSide })));
+      f.rotation.x = -Math.PI / 2; f.position.y = .004; f.receiveShadow = true; scene.add(f);
+    }
     if (o.edit) {
       const ring = (y: number, opacity: number) => {
         const pts = sc.room!.outline.map(([x, z]) => new THREE.Vector3(x, y, z)); pts.push(pts[0].clone());
@@ -272,10 +278,24 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
       ring(.006, .8); ring(sc.room.height, .3);
     }
   }
-  // 白模部件
+  // 白模部件 / PRD 51 Blender 低模代理
   const prims: PrimNode[] = [], pickable: THREE.Object3D[] = [], pickOf = new Map<THREE.Object3D, string>();
   const pending: Promise<unknown>[] = [];
-  for (const p of sc.prims) {
+  if (sc.blenderProxyUrl) {
+    const proxyUrl = sc.blenderProxyUrl;
+    pending.push(acquireGltf(proxyUrl).then(g => {
+      if (!alive) { releaseGltf(proxyUrl); return; }
+      track.gltf(proxyUrl);
+      const clone = g.scene.clone(true);
+      clone.traverse(x => {
+        const m = x as THREE.Mesh;
+        if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; }
+      });
+      scene.add(clone);
+      o.onReady?.();
+    }, () => { /* 加载失败时不阻塞人物与机位交互 */ }));
+  }
+  for (const p of sc.blenderProxyUrl ? [] : sc.prims) {
     const group = new THREE.Group(), white = primGroup(p, track);
     group.position.set(p.c[0], p.c[1], p.c[2]); group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
     group.add(white); scene.add(group);
@@ -495,6 +515,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   // 只认影响几何装配的东西：位置、朝向、走位都走 sample 的 live 分支，拖动时不重装（不然会反复重载 GLB）
   const sceneKey = JSON.stringify([
     props.mode, props.scene.room, props.scene.durationSec, props.selPrim, !!props.scene.catalog,
+    props.scene.blenderProxyUrl ?? null, props.scene.blenderVersion ?? 0,
     props.scene.prims.map(p => [p.id, p.kind, p.s, p.sides, p.label, p.material, p.color, p.from, p.vaultModelId ?? null, !!p.ghost, !!p.hi, !!p.ai]),
     props.scene.dolls.map(d => [d.id, d.name, d.heightM, d.build, d.color, motionKey(d.motion), !!d.ghost, !!d.hi, !!d.ai]),
     props.scene.vaultModels ?? null,
@@ -572,11 +593,13 @@ export const Viewport3 = forwardRef<ViewportHandle, {
         ctx.fillStyle = d.id === p.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea';
         ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), q[0] + 6, q[1]);
       }
-      for (const q of p.scene.prims) {
-        if (!q.label) continue;
-        const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
-        ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
-        ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+      if (!p.scene.blenderProxyUrl) {
+        for (const q of p.scene.prims) {
+          if (!q.label) continue;
+          const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
+          ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
+          ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+        }
       }
       if (p.cam) {
         const e = p.cam;
@@ -635,7 +658,9 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   useEffect(request);
   // 看全部：按房间、部件、人偶的范围摆编辑视角
   useImperativeHandle(ref, () => ({ fit: () => {
-    const sc = P.current.scene, pts: V3[] = [...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[]), ...sc.dolls.map(d => d.at)];
+    const sc = P.current.scene;
+    const bPts: V3[] = sc.blenderProxyUrl && sc.blenderBounds ? [sc.blenderBounds.min, sc.blenderBounds.max] : [];
+    const pts: V3[] = [...bPts, ...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...(sc.blenderProxyUrl ? [] : sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[])), ...sc.dolls.map(d => d.at)];
     if (!pts.length) { orbit.current = { yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] }; request(); return; }
     const lo = [0, 1, 2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0, 1, 2].map(i => Math.max(...pts.map(p => p[i])));
     const size = Math.max(hi[0] - lo[0], hi[2] - lo[2], 4);

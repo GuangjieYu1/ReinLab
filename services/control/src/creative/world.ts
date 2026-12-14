@@ -531,13 +531,17 @@ export function applyOps(
       case 'entity.update': {
         const index = next.entities.findIndex((item) => item.id === op.id);
         if (index < 0) throw fail('ENTITY_NOT_FOUND', 404, '这个人物或地点已经不在了。');
+        const prev = next.entities[index]!;
         const patch = clone(op.patch ?? {}) as Partial<Entity> & Record<string, unknown>;
+        if (patch.place && prev.place?.blenderScene !== undefined && !('blenderScene' in patch.place)) {
+          patch.place = { ...patch.place, blenderScene: clone(prev.place.blenderScene) };
+        }
         next.entities[index] = {
-          ...next.entities[index],
+          ...prev,
           ...patch,
-          id: next.entities[index].id,
-          origin: next.entities[index].origin,
-          status: patch.status ?? next.entities[index].status,
+          id: prev.id,
+          origin: prev.origin,
+          status: patch.status ?? prev.status,
         };
         push({ entity: next.entities[index] });
         break;

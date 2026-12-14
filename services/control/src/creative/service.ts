@@ -226,6 +226,21 @@ export async function readSnapshot(
         if (portrait) entity.person = { ...(entity.person ?? {}), portrait };
       }
   }
+  // PRD 51：派生 Blender 场景代理/校验图/原件下载 URL（前端不自己拼路径）
+  for (const entity of document.entities) {
+    const bs = entity.place?.blenderScene;
+    if (bs && entity.place) {
+      entity.place = {
+        ...entity.place,
+        blenderScene: {
+          ...bs,
+          previewGlbUrl: `/v1/creative/assets/files/${bs.previewGlbFileId}`,
+          checkUrl: `/v1/creative/assets/files/${bs.checkFileId}`,
+          blendDownloadUrl: `/v1/creative/worlds/${dossier}/places/${entity.id}/blender/download`,
+        },
+      };
+    }
+  }
   // 1C：哪些作品改写了这些条目（世界观面显示「被《X》改写」）；历史版本不挂当前作品的改写。
   const overriddenBy = typeof version === 'number' ? new Map() : await overridesOfWorks(client, account, dossier);
   const items = [

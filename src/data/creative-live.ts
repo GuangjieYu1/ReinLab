@@ -152,6 +152,9 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
       if (!res.ok) throw new CreativeError(value?.message ?? '预演片段没传上去', value?.code ?? `HTTP_${res.status}`, value);
       return value;
     },
+    blenderRenderShot: (shotId, opts = {}) => call('POST', `${base}/shots/${enc(shotId)}/blender/render`, opts),
+    blenderStartSceneRender: (sceneId, body) => call('POST', `${base}/scenes/${enc(sceneId)}/blender/render`, body),
+    blenderGetJob: jobId => call('GET', `${base}/blender/jobs/${enc(jobId)}`),
     asset: eid => call('GET', `${base}/entities/${enc(eid)}/asset`),
     drawAsset: (eid, req) => call('POST', `${base}/entities/${enc(eid)}/asset/versions`, req),
     assetVersion: (eid, vid, action) => call('POST', `${base}/entities/${enc(eid)}/asset/versions/${enc(vid)}/${action}`, {}),

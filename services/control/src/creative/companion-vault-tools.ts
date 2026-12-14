@@ -31,11 +31,14 @@ import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
+import { buildPlaceBlenderScene, renderShotWithBlender } from './blender';
 import type { Shot } from '@reinlab/contracts';
+import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
 export type CompanionVaultDeps = {
   root: string;
   mirrorRoot: string;
+  mesh2motion?: Mesh2MotionDeps;
   /** download_video（~/ReinLab素材/）。 */
   download?: DownloadDeps;
   /** 测试可注入，不真的调 yt-dlp。 */
@@ -86,6 +89,8 @@ const ZERO_FEE = new Set([
   'vault_pull_video',
   'vault_quote_and_bind',
   'kimodo_synthesize',
+  'blender_build_scene',
+  'blender_render_preview',
   'record_scene_previews',
   'cut_scene',
 ]);
@@ -1030,8 +1035,52 @@ async function recordScenePreviews(ctx: CompanionToolContext, input: Record<stri
     };
   }
 
-  const beforeUrls = new Map(toRecord.map((shot) => [shot.id, shot.preview?.url ?? null]));
-  const beforeAt = new Map(toRecord.map((shot) => [shot.id, shot.preview?.at ?? null]));
+  // PRD 51：按每镜所属地点分流——有 Blender 原件的镜头直接后台 EEVEE 全精度渲染（无需开 03 前台），旧白模镜头再交浏览器录屏
+  const blenderPlaceIds = new Set(
+    world.document.entities
+      .filter((e) => e.kind === 'place' && Boolean(e.place?.blenderScene))
+      .map((e) => e.id),
+  );
+  const blenderShots = toRecord.filter((shot) => blenderPlaceIds.has(shot.placeId));
+  const webglShots = toRecord.filter((shot) => !blenderPlaceIds.has(shot.placeId));
+
+  const blenderEngine: 'eevee' | 'cycles' = input.engine === 'cycles' ? 'cycles' : 'eevee';
+  const blenderOutput: 'video' | 'still' = input.output === 'still' ? 'still' : 'video';
+  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
+  const blenderDone: string[] = [];
+  const blenderFailed: string[] = [];
+  for (const shot of blenderShots) {
+    try {
+      await renderShotWithBlender(
+        {
+          db: ctx.db,
+          vaultRoot: ctx.vault.root,
+          mesh2motion,
+          ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+        },
+        { account: ctx.account, dossier: ctx.dossier, shotId: shot.id, engine: blenderEngine, output: blenderOutput, force },
+      );
+      blenderDone.push(`镜 ${shot.n}`);
+    } catch (err) {
+      blenderFailed.push(`镜 ${shot.n}（${String((err as Error)?.message ?? err).slice(0, 60)}）`);
+    }
+  }
+
+  if (!webglShots.length) {
+    const ok = blenderFailed.length === 0;
+    const parts = [];
+    if (blenderDone.length) parts.push(`Blender 全精度预演已完成：${blenderDone.join('、')}`);
+    if (blenderFailed.length) parts.push(`失败：${blenderFailed.join('、')}`);
+    return {
+      ok,
+      text: `${parts.join('；')}。`,
+      refs: [{ kind: 'scene', workId: scopeWorkId, sceneId: scopeSceneId }],
+      step: ok ? `Blender 预演 ${blenderDone.length} 镜` : '部分 Blender 预演失败',
+    };
+  }
+
+  const beforeUrls = new Map(webglShots.map((shot) => [shot.id, shot.preview?.url ?? null]));
+  const beforeAt = new Map(webglShots.map((shot) => [shot.id, shot.preview?.at ?? null]));
   const commandId = randomUUID();
   const cmd: CreativeDirectorCommandEvent = {
     runId: ctx.runId,
@@ -1039,23 +1088,23 @@ async function recordScenePreviews(ctx: CompanionToolContext, input: Record<stri
     action: 'record_previews',
     workId: scopeWorkId,
     sceneId: scopeSceneId,
-    shotIds: toRecord.map((shot) => shot.id),
+    shotIds: webglShots.map((shot) => shot.id),
   };
   await ctx.db.withAccount(ctx.account, (client) =>
     appendEvents(client, { account: ctx.account, dossier: ctx.dossier }, [
-      { type: 'creative.canvas', data: { face: 'video', workId: scopeWorkId, sceneId: scopeSceneId, shotId: toRecord[0]!.id, reason: '自动录制本场 3D 预演', runId: ctx.runId } },
+      { type: 'creative.canvas', data: { face: 'video', workId: scopeWorkId, sceneId: scopeSceneId, shotId: webglShots[0]!.id, reason: '自动录制本场 3D 预演', runId: ctx.runId } },
       { type: 'creative.director_cmd', data: cmd },
     ]),
   );
 
   // 等待前端浏览器里的 03 分镜 3D 视口逐镜录完并上传（最多 110 秒）
   const deadline = Date.now() + 110_000;
-  let pending = toRecord;
+  let pending = webglShots;
   while (Date.now() < deadline) {
     await new Promise((done) => setTimeout(done, 1500));
     const latest = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
     const byId = new Map(shotsOfDocument(latest.document).map((shot) => [shot.id, shot]));
-    pending = toRecord.filter((shot) => {
+    pending = webglShots.filter((shot) => {
       const cur = byId.get(shot.id);
       const url = cur?.preview?.url ?? null;
       if (!url) return true;
@@ -1064,15 +1113,17 @@ async function recordScenePreviews(ctx: CompanionToolContext, input: Record<stri
       return url === beforeUrls.get(shot.id) && at === beforeAt.get(shot.id);
     });
     if (!pending.length) {
+      const allLabels = [...blenderDone, ...webglShots.map((s) => `镜 ${s.n}`)];
+      const suffix = blenderFailed.length ? `；另有 Blender 失败：${blenderFailed.join('、')}` : '';
       return {
-        ok: true,
-        text: `已自动录完 ${toRecord.length} 镜的 3D 预演片段（${toRecord.map((s) => `镜 ${s.n}`).join('、')}），现在可以直接批量出片。`,
+        ok: blenderFailed.length === 0,
+        text: `已自动录完 ${allLabels.length} 镜的 3D 预演片段（${allLabels.join('、')}）${suffix}，现在可以直接批量出片。`,
         refs: [{ kind: 'scene', workId: scopeWorkId, sceneId: scopeSceneId }],
-        step: `已录 ${toRecord.length} 镜预演`,
+        step: `已录 ${allLabels.length} 镜预演`,
       };
     }
   }
-  const doneCount = toRecord.length - pending.length;
+  const doneCount = webglShots.length - pending.length + blenderDone.length;
   return {
     ok: false,
     text: `浏览器端 3D 录制超时（已录 ${doneCount}/${toRecord.length} 镜，还差 ${pending.map((s) => `镜 ${s.n}`).join('、')}）；请确认 03 分镜页保持在前台，或手动点顶栏「录未录预演」。`,
@@ -1111,6 +1162,64 @@ export function executePaidTool(
   return executePaid(ctx, tool, args);
 }
 
+async function blenderBuildSceneTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法建 Blender 场景。', refs: [] };
+  const world = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+  const rawPlace = String(input.placeId ?? input.placeName ?? ctx.context.placeId ?? '').trim();
+  const place = world.document.entities.find(
+    (e) => e.kind === 'place' && (e.id === rawPlace || e.name === rawPlace || e.aliases.includes(rawPlace)),
+  );
+  if (!place || !place.place) return { ok: false, text: `找不到地点「${rawPlace || '未指定'}」，请先在世界观里建好该地点。`, refs: [] };
+  const curVer = place.place.blenderScene?.version ?? 0;
+  const mode: 'create' | 'edit' = input.mode === 'edit' ? 'edit' : input.mode === 'create' ? 'create' : curVer > 0 ? 'edit' : 'create';
+  const expectedVersion = typeof input.expectedVersion === 'number' ? input.expectedVersion : mode === 'create' ? 0 : curVer;
+  const script = String(input.script ?? '');
+  const built = await buildPlaceBlenderScene(
+    { db: ctx.db },
+    { account: ctx.account, dossier: ctx.dossier, placeId: place.id, mode, expectedVersion, script },
+  );
+  const s = built.blenderScene;
+  return {
+    ok: true,
+    text: `已用本机 Blender 构建「${place.name}」高精度 3D 场景 v${s.version}（原件 ${s.sourcePolyCount} 面，网页低模代理 ${s.previewPolyCount} 面 / ${(s.previewBytes / 1024).toFixed(0)} KB，零费用）。校验图：${built.checkUrl}，原件可随时下载。`,
+    refs: [{ kind: 'entity', id: place.id }],
+    step: `Blender 建景 v${s.version}`,
+  };
+}
+
+async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法渲染预演。', refs: [] };
+  const world = await ctx.db.withAccount(ctx.account, (client) => loadWorld(client, ctx.account, ctx.dossier));
+  const engine = input.engine === 'cycles' ? 'cycles' : 'eevee';
+  const output = input.output === 'still' ? 'still' : 'video';
+  const force = input.force === true;
+
+  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
+  if (input.shotId) {
+    const targets = resolveTargetShots(world.document, { shotId: input.shotId, workId: input.workId, sceneId: input.sceneId }, ctx.context);
+    const shot = targets[0]!;
+    const res = await renderShotWithBlender(
+      {
+        db: ctx.db,
+        vaultRoot: ctx.vault.root,
+        mesh2motion,
+        ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+      },
+      { account: ctx.account, dossier: ctx.dossier, shotId: shot.id, engine, output, force },
+    );
+    return {
+      ok: true,
+      text:
+        output === 'still'
+          ? `已用 Blender（${res.engine}）渲染第 ${res.shotN} 镜单帧校验图：${res.stillUrl}（¥0）。`
+          : `已用 Blender（${res.engine}）从全精度原件渲染第 ${res.shotN} 镜预演视频并写入 03 分镜（¥0），可直接用于 Seedance 出片。`,
+      refs: [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }],
+      step: `Blender 渲染镜 ${res.shotN}`,
+    };
+  }
+  return await recordScenePreviews(ctx, { ...input, engine, output, force });
+}
+
 // ── 统一入口 ─────────────────────────────────────
 
 export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
@@ -1121,6 +1230,8 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'vault_pull_video') return await pullVideo(ctx, input);
     if (call.name === 'vault_quote_and_bind') return await quoteAndBind(ctx, input);
     if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
+    if (call.name === 'blender_build_scene') return await blenderBuildSceneTool(ctx, input);
+    if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
     if (call.name === 'record_scene_previews') return await recordScenePreviews(ctx, input);
     if (call.name === 'cut_scene') return await cutSceneTool(ctx, input);
 

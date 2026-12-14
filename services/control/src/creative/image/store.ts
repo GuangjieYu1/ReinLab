@@ -22,6 +22,8 @@ const extOf = (mime: string): string =>
   : mime === 'image/webp' ? 'webp'
   : mime === 'video/mp4' ? 'mp4'
   : mime === 'video/webm' ? 'webm'
+  : mime === 'model/gltf-binary' ? 'glb'
+  : mime === 'text/x-python' ? 'py'
   : 'bin';
 
 export async function saveImage(

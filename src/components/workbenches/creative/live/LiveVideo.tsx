@@ -214,7 +214,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
-  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [rec, setRec] = useState<{ id: string; t: number; batch?: string } | null>(null);
+  const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [notice, setNotice] = useState(''), [rec, setRec] = useState<{ id: string; t: number; batch?: string; label?: string } | null>(null);
   const doneCmds = useRef(new Set<string>()), retriedCmds = useRef(new Set<string>());
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
   // 44：交接来了先展开导演，展开后才把交接交给输入框
@@ -343,7 +343,20 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     const m = primMove?.id === p.id ? primMove : null; if (!m) return mark(p, {});
     return mark({ ...p, ...(m.c ? { c: m.c } : {}), ...(m.rotY != null ? { rotY: m.rotY } : {}) }, { liveK: m.k });
   };
-  const scene3: Scene3 = { room, prims: [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))], dolls, vaultModels, vaultCamKeys: camKeys, durationSec: shot?.durationSec ?? 3, catalog };
+  const blenderScene = snap.entities.find(e => e.id === placeId)?.place?.blenderScene ?? null;
+  const blenderProxyUrl = blenderScene?.previewGlbUrl ? fileUrl(blenderScene.previewGlbUrl) : null;
+  const scene3: Scene3 = {
+    room,
+    blenderProxyUrl,
+    blenderVersion: blenderScene?.version ?? 0,
+    blenderBounds: blenderScene?.bounds ?? null,
+    prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
+    dolls,
+    vaultModels,
+    vaultCamKeys: camKeys,
+    durationSec: shot?.durationSec ?? 3,
+    catalog,
+  };
 
   // 播放预演：机位从起点运到终点
   useEffect(() => {
@@ -352,7 +365,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     raf = requestAnimationFrame(tick); return () => cancelAnimationFrame(raf);
   }, [playing]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fitKey = `${placeId}|${wb?.version ?? 0}|${ghostId ?? ''}|${pv ? 1 : 0}|${pv2 ? 1 : 0}`;
+  const fitKey = `${placeId}|${wb?.version ?? 0}|b${blenderScene?.version ?? 0}|${ghostId ?? ''}|${pv ? 1 : 0}|${pv2 ? 1 : 0}`;
   useEffect(() => { const h = window.setTimeout(() => vp.current?.fit(), 50); return () => window.clearTimeout(h); }, [fitKey]);
   // ── 写 ──
   const act = async (f: () => Promise<unknown>) => { setBusy(true); setErr(''); try { await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
@@ -402,16 +415,55 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const camY = (which: 'eye' | 'target', y: number) => edit(s => { const c = s.camera, v = which === 'eye' ? c.eye : c.target, p: V3 = [v[0], r2(y), v[2]]; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : { ...c, target: p } }; });
   const camFov = (fov: number) => edit(s => ({ ...s, camera: { ...s.camera, fov: Math.round(fov) } }));
   const castFacing = (id: string, f: number) => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? { ...c, facing: Math.round(f) % 360 } : c) }));
+  const recordOneShot = async (s: Shot, batch?: string) => {
+    const targetPlace = snapRef.current.entities.find(e => e.id === s.placeId);
+    if (targetPlace?.place?.blenderScene && adapter.blenderStartSceneRender && adapter.blenderGetJob && s.workId && s.sceneId) {
+      setRec({ id: s.id, t: 0.02, ...(batch ? { batch } : {}), label: `Blender 启动镜 ${s.n}…` });
+      const started = await adapter.blenderStartSceneRender(s.sceneId, { workId: s.workId, shotIds: [s.id], force: true });
+      const deadline = Date.now() + 240_000;
+      while (Date.now() < deadline) {
+        const job = await adapter.blenderGetJob(started.jobId);
+        const item = job.items.find(x => x.shotId === s.id);
+        if (!item) break;
+        if (item.status === 'rendered' || item.status === 'skipped') {
+          setRec({ id: s.id, t: 1, ...(batch ? { batch } : {}), label: `镜 ${s.n} 预演已完成` });
+          setNotice(`镜 ${s.n} 已用 Blender EEVEE 重新渲染预演（960×540 · 16fps），右侧「预演片段」已更新。`);
+          window.setTimeout(() => setNotice(cur => cur.includes(`镜 ${s.n}`) ? '' : cur), 8000);
+          return;
+        }
+        if (item.status === 'failed') {
+          throw new Error(item.reason || `镜 ${s.n} Blender 渲染失败`);
+        }
+        const total = Math.max(1, item.totalFrames ?? Math.round(s.durationSec * 16));
+        const done = Math.min(total, item.doneFrames ?? 0);
+        const frac = item.stage === 'encoding' ? 0.95 : Math.min(0.92, Math.max(0.04, (done / total) * 0.92));
+        const label = item.stage === 'encoding'
+          ? `FFmpeg 压制镜 ${s.n} MP4…`
+          : `Blender 渲染镜 ${s.n} · ${done}/${total} 帧`;
+        setRec({ id: s.id, t: frac, ...(batch ? { batch } : {}), label });
+        await new Promise(r => window.setTimeout(r, 650));
+      }
+      throw new Error(`镜 ${s.n} Blender 渲染等待超时`);
+    }
+    if (targetPlace?.place?.blenderScene && adapter.blenderRenderShot) {
+      setRec({ id: s.id, t: 0.25, ...(batch ? { batch } : {}), label: `Blender 渲染镜 ${s.n}…` });
+      await adapter.blenderRenderShot(s.id, { force: true });
+      setRec({ id: s.id, t: 1, ...(batch ? { batch } : {}) });
+      return;
+    }
+    const frozen = await cleanSceneFor(s); // 冻结目标 shot 的地点白模、衣色和绑定详情
+    const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, ...(batch ? { batch } : {}) }));
+    await adapter.uploadPreview(s.id, r.video, r.poster);
+  };
   const record = (s: Shot) => act(async () => {
     setSel(s.id); setRec({ id: s.id, t: 0 });
     try {
-      const frozen = await cleanSceneFor(s); // 冻结目标 shot 的地点白模、衣色和绑定详情
-      const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x }));
-      await adapter.uploadPreview(s.id, r.video, r.poster); await loadShots(); setBindDirty(null);
+      await recordOneShot(s);
+      await loadShots(); setBindDirty(null);
     }
     finally { setRec(null); }
   });
-  /** 50：顺序录制本场多镜 3D 预演（顶栏按钮与解语花 record_scene_previews 共用）。 */
+  /** 50：顺序录制本场多镜 3D 预演（顶栏按钮与解语花 record_scene_previews 共用；有 Blender 原件的镜头走本机 EEVEE 全精度渲染）。 */
   const recordBatch = (targets: Shot[]) => act(async () => {
     const list = targets.filter(s => !isGhost(s.id)).sort((a, b) => a.n - b.n);
     if (!list.length) return;
@@ -420,9 +472,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
         const s = list[i]!;
         const batch = `${i + 1}/${list.length}`;
         setSel(s.id); setRec({ id: s.id, t: 0, batch });
-        const frozen = await cleanSceneFor(s);
-        const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, batch }));
-        await adapter.uploadPreview(s.id, r.video, r.poster);
+        await recordOneShot(s, batch);
       }
       await loadShots(); setBindDirty(null);
     } finally { setRec(null); }
@@ -522,14 +572,19 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           {shot && <><button className="rh-btn" disabled={!!rec} onClick={() => { if (t >= 1) setT(0); setMode('camera'); setPlaying(p => !p); }}>{playing ? '暂停' : '▶ 预演'}</button>
             <input className="lv-scrub" type="range" min={0} max={1} step={.01} value={t} onChange={e => { setPlaying(false); setT(+e.target.value); }} aria-label="预演进度" /></>}
           <button className="rh-btn" onClick={() => vp.current?.fit()}>看全部</button><span className="lv-grow" />
-          {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `录制中${rec.batch ? ` (${rec.batch})` : ''} ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
+          {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `${rec.label ?? '录制中'}${rec.batch ? ` (${rec.batch})` : ''} ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
           {unrecorded.length > 1 && <button className="rh-btn" disabled={busy || !!rec} title="顺序录制这一场所有还没录预演的镜头" onClick={() => void recordBatch(unrecorded)}>{rec?.batch ? `批量录制 ${rec.batch} · ${Math.round(rec.t * 100)}%` : `录未录预演 (${unrecorded.length})`}</button>}
+          {blenderScene && <span className="cw-muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }} title={`原件 ${blenderScene.sourcePolyCount.toLocaleString()} 三角形 · 网页代理 ${blenderScene.previewPolyCount.toLocaleString()} 三角形 (${Math.round(blenderScene.previewBytes / 1024)} KB)`}>Blender v{blenderScene.version} · 低模预览（原件全精度）</span>}
+          {blenderScene?.blendDownloadUrl && <a className="rh-btn" href={fileUrl(blenderScene.blendDownloadUrl)} download="scene.blend">下载 .blend</a>}
           <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
         </header>
         <div className="lv-view">
           <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => setMode('camera')} />
-          {stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
-          {!wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}{embedded ? '跟右边解语花说' : '去右边「导演」说'}「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
+          {rec && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{rec.label ?? `正在录制预演`}{rec.batch ? ` (${rec.batch})` : ''}</span><meter min={0} max={1} value={rec.t} /><small>{Math.round(rec.t * 100)}%</small></div>}
+          {!rec && notice && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{notice}</span></div>}
+          {!rec && !notice && err && <div className="cw-ai-step lv-ai-step" role="alert"><span style={{ color: '#e24c3b' }}>{err}</span></div>}
+          {!rec && !notice && !err && stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
+          {!blenderScene && !wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}{embedded ? '跟右边解语花说' : '去右边「导演」说'}「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
         </div>
         {ghostProp && (pv || pvErr) && <ProposalBar proposal={ghostProp} preview={pv} previewError={pvErr} proposals={props2} busy={busy}
           onDecide={d => void decide(ghostProp, d)} onClose={() => setGhostId(null)}
