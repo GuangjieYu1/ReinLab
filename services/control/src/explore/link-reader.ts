@@ -280,6 +280,16 @@ export async function detectLinkReaderStatus(): Promise<LinkReaderStatus> {
   };
 }
 
+function sniffImageMime(bytes: Buffer, fallbackExt: string): string | null {
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 6 && bytes.subarray(0, 4).toString("ascii") === "GIF8") return "image/gif";
+  return EXT_TO_MIME[fallbackExt] ?? null;
+}
+
 /** 扫描临时目录里下载下来的实拍图并转成 Buffer 列表。 */
 async function readDownloadedImagesFromDir(dir: string, maxImages: number, sourceUrl: string): Promise<ReadLinkImage[]> {
   const out: ReadLinkImage[] = [];
@@ -293,12 +303,12 @@ async function readDownloadedImagesFromDir(dir: string, maxImages: number, sourc
         await walk(full);
         continue;
       }
-      const mime = EXT_TO_MIME[extname(ent.name).toLowerCase()];
-      if (!mime) continue;
+      const ext = extname(ent.name).toLowerCase();
+      if (!EXT_TO_MIME[ext]) continue;
       const bytes = await readFile(full).catch(() => null);
-      if (bytes && bytes.length > 0 && bytes.length <= REF_IMAGE_MAX_BYTES) {
-        out.push({ url: sourceUrl, bytes, mime });
-      }
+      if (!bytes || !bytes.length || bytes.length > REF_IMAGE_MAX_BYTES) continue;
+      const mime = sniffImageMime(bytes, ext);
+      if (mime) out.push({ url: sourceUrl, bytes, mime });
     }
   };
   await walk(dir);

@@ -1285,21 +1285,29 @@ async function exploreTool(
         },
       };
     }
-    const savedRefs: Array<{ id: string; hasImage: boolean; pageTitle?: string; platform?: string }> = [];
+    const savedRefs: Array<{ index: number; id: string; hasImage: boolean; pageTitle?: string; platform?: string }> = [];
     if (saveImages && read.downloadedImages.length > 0) {
-      for (const img of read.downloadedImages) {
+      for (let i = 0; i < read.downloadedImages.length; i += 1) {
+        const img = read.downloadedImages[i];
+        const idx = i + 1;
+        const numberedTitle = read.title
+          ? read.downloadedImages.length > 1
+            ? `${read.title} · 图 ${idx}`
+            : read.title
+          : null;
         const ref = await addWebRef(client, deps.storage, {
           account: input.account,
           dossier: input.dossier,
           kind: "same-spot",
           stopId,
           pageUrl: read.finalUrl,
-          pageTitle: read.title || null,
+          pageTitle: numberedTitle,
           author: read.author,
           platform: read.platform,
           image: { bytes: img.bytes, mime: img.mime },
         });
         savedRefs.push({
+          index: idx,
           id: ref.id,
           hasImage: Boolean(ref.image),
           ...(ref.page?.title ? { pageTitle: ref.page.title } : {}),
