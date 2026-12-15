@@ -284,7 +284,8 @@ export async function detectLinkReaderStatus(): Promise<LinkReaderStatus> {
 async function readDownloadedImagesFromDir(dir: string, maxImages: number, sourceUrl: string): Promise<ReadLinkImage[]> {
   const out: ReadLinkImage[] = [];
   const walk = async (cur: string) => {
-    const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
+    const entries = (await readdir(cur, { withFileTypes: true }).catch(() => []))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     for (const ent of entries) {
       if (out.length >= maxImages) return;
       const full = join(cur, ent.name);
@@ -357,10 +358,10 @@ async function tryReadWithOpenCli(
       if (saveImages && maxImages > 0) {
         const tmp = await mkdtemp(join(tmpdir(), "reinlab-xhs-"));
         try {
-          await execFileAsync(bin, ["xiaohongshu", "download", url, "--path", tmp, "-f", "json"], {
-            timeout: 25_000,
+          await execFileAsync(bin, ["xiaohongshu", "download", url, "--output", tmp, "-f", "json"], {
+            timeout: 45_000,
             env: execEnv(),
-            maxBuffer: 1024 * 1024,
+            maxBuffer: 2 * 1024 * 1024,
           }).catch(() => undefined);
           downloadedImages = await readDownloadedImagesFromDir(tmp, maxImages, url);
         } finally {
