@@ -154,4 +154,56 @@ describe('PRD 52 · real scout media, SSRF, classifier & world preservation', ()
     ).next;
     expect(updated.entities[0]?.place?.refs).toEqual([ref]);
   });
+
+  it('formatCanvasContextLine resolves focused place & normalizeCreativeEvent splits it cleanly', async () => {
+    const { formatCanvasContextLine } = await import('../assistant-run');
+    const { normalizeCreativeEvent } = await import('../dsh-events');
+    const fakeDoc = emptyDocument('海博馆');
+    fakeDoc.entities.push({
+      id: 'place-outer',
+      kind: 'place',
+      name: '室外亲海广场与四翼外观',
+      aliases: [],
+      summary: '',
+      props: {},
+      workRefs: [],
+      place: {
+        level: 'building',
+        parentId: null,
+        geo: null,
+        geoCertainty: 'unlocated',
+        connects: [],
+        refs: [{
+          id: 'ref-1',
+          fileId: 'a'.repeat(40),
+          kind: 'photo',
+          source: 'scout',
+          caption: '四翼悬挑航拍',
+          width: 1200,
+          height: 800,
+          createdAt: '2026-12-15T00:00:00Z',
+        }],
+      },
+    });
+    const fakeClient = {
+      query: async (sql: string) => {
+        if (sql.includes('creative_world')) return { rows: [{ document: fakeDoc }] };
+        return { rows: [] };
+      },
+    } as never;
+    const line = await formatCanvasContextLine(fakeClient, 'acc-1', 'dos-1', {
+      face: 'world',
+      placeId: 'place-outer',
+      entityId: 'place-outer',
+    });
+    expect(line).toContain('作者正在看：页面 01 世界｜当前选中地点「室外亲海广场与四翼外观」（placeId=place-outer，实景参考 1 张');
+    expect(line).toContain('inspect_place_refs');
+    const evs = normalizeCreativeEvent(
+      { type: 'user/message', data: { content: [{ type: 'text', text: `${line}\n\n这里的3D模型重新搭一套` }] } } as never,
+      { calls: new Map() },
+    );
+    expect(evs).toHaveLength(2);
+    expect(evs[0]?.type).toBe('system/message');
+    expect(evs[1]?.type).toBe('user/message');
+  });
 });

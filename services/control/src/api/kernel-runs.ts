@@ -11,7 +11,7 @@ import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
 import { creativeToolManifest, runTurn } from "../creative/assistant-session";
 import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
-import { canvasPatchOf, createCreativeRun, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
+import { canvasPatchOf, createCreativeRun, formatCanvasContextLine, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
 import type { CreativeDocument } from "../creative/world";
 
 const Viewing = z
@@ -168,89 +168,12 @@ export function registerKernelRuns(
     return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
   };
 
-  /** 48/53：把统一外壳传来的左画布焦点（canvas）翻译成模型可读上下文，避免 DSH 误沿用前几轮讨论的对象。 */
-  const canvasContextLine = async (
+  const canvasContextLine = (
     client: pg.PoolClient,
     account: string,
     dossierId: string,
     canvas?: z.infer<typeof CanvasBody>,
-  ): Promise<string> => {
-    if (!canvas) return "";
-    const faceMap = { world: "01 世界", novel: "02 正文", video: "03 分镜", vault: "04 素材" } as const;
-    const parts: string[] = [];
-    if (canvas.face) parts.push(`页面 ${faceMap[canvas.face]}`);
-    const needWorld = Boolean(canvas.placeId || canvas.entityId || canvas.workId || canvas.sceneId || canvas.shotId);
-    let doc: CreativeDocument | null = null;
-    if (needWorld) {
-      const row = (
-        await client.query<{ document: CreativeDocument }>(
-          "select document from creative_world where account_id=$1 and dossier_id=$2",
-          [account, dossierId],
-        )
-      ).rows[0];
-      doc = row?.document ?? null;
-    }
-    const targetEntityId = canvas.placeId ?? canvas.entityId ?? null;
-    let focusedTarget = false;
-    if (targetEntityId && doc) {
-      const ent = (doc.entities ?? []).find((e) => e.id === targetEntityId);
-      if (ent && ent.kind === "place") {
-        focusedTarget = true;
-        const refs = ent.place?.refs ?? [];
-        const refSample = refs
-          .slice(0, 2)
-          .map((r) => (r.caption || r.title || "").trim())
-          .filter(Boolean)
-          .join("；");
-        const refText = refs.length
-          ? `实景参考 ${refs.length} 张${refSample ? `（${refSample.slice(0, 60)}）` : ""}，可调 inspect_place_refs 直接看图`
-          : "实景参考 0 张";
-        const bs = ent.place?.blenderScene;
-        const blendText = bs ? `Blender v${bs.version}` : "暂无 Blender 3D 场景";
-        parts.push(`当前选中地点「${ent.name}」（placeId=${ent.id}，${refText}，${blendText}）`);
-      } else if (ent) {
-        focusedTarget = true;
-        parts.push(`当前选中${ent.kind === "person" ? "人物" : "对象"}「${ent.name}」（entityId=${ent.id}）`);
-      } else {
-        const ev = (doc.events ?? []).find((e) => e.id === targetEntityId);
-        if (ev) {
-          focusedTarget = true;
-          parts.push(`当前选中事件「${ev.title}」（eventId=${ev.id}）`);
-        }
-      }
-    }
-    if (canvas.workId && UUID.test(canvas.workId)) {
-      const workRow = (
-        await client.query<{ title: string; document: { chapters?: { scenes?: { id?: string; title?: string }[] }[] } }>(
-          "select title, document from creative_work where account_id=$1 and dossier_id=$2 and id=$3",
-          [account, dossierId, canvas.workId],
-        )
-      ).rows[0];
-      if (workRow) {
-        parts.push(`作品《${workRow.title}》`);
-        if (canvas.sceneId) {
-          const scene = (workRow.document?.chapters ?? [])
-            .flatMap((ch) => ch.scenes ?? [])
-            .find((sc) => sc.id === canvas.sceneId);
-          if (scene?.title) parts.push(`场次「${scene.title}」`);
-        }
-      }
-    }
-    if (canvas.shotId && doc) {
-      const shots = (doc.shots ?? []) as { id?: string; n?: number }[];
-      const shot = shots.find((s) => s.id === canvas.shotId);
-      if (shot?.id) {
-        focusedTarget = true;
-        parts.push(`当前选中镜头「镜 ${shot.n ?? "?"}」（shotId=${shot.id}）`);
-      }
-    }
-    if (canvas.assetId) parts.push(`素材 ${canvas.assetId}`);
-    if (!parts.length) return "";
-    const anchor = focusedTarget
-      ? "。作者说「这里 / 这个场景 / 这里的实景参考 / 当前这个」时，默认就是指上面当前选中的对象，不要沿用前几轮讨论过的其他地点。"
-      : "。";
-    return `作者正在看：${parts.join("｜")}${anchor}`;
-  };
+  ): Promise<string> => formatCanvasContextLine(client, account, dossierId, canvas as CanvasContextInput | undefined);
 
   const assetContext = async (
     client: pg.PoolClient,

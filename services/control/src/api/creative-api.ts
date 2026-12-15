@@ -51,7 +51,7 @@ import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
 import { generateJobOf, readGenerateJob, runGenerate, startGenerate, stopGenerate } from '../creative/writer';
 import { advise } from '../creative/advisor';
-import { canvasPatchOf, ensureAssistantRun, type CanvasContextInput } from '../creative/assistant-run';
+import { canvasPatchOf, ensureAssistantRun, formatCanvasContextLine, type CanvasContextInput } from '../creative/assistant-run';
 import { runTurn } from '../creative/assistant-session';
 import {
   accountAvailableCny,
@@ -258,11 +258,25 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     let runId: string | null = null;
     let role: CreativeRole = 'companion';
     let query = '';
+    let kernelPrompt = '';
+    let newSession = false;
     const response = await mutate(c, database, AssistantTurnBody, async (client, input) => {
       role = (input.role ?? 'companion') as CreativeRole;
       query = input.query;
+      newSession = input.newSession === true;
       const canvas = (input.canvas ?? null) as CanvasContextInput | null;
       const patch = canvasPatchOf(canvas);
+      const effectiveCanvas: CanvasContextInput | null =
+        canvas || input.workId || input.sceneId || input.placeId
+          ? {
+              ...(canvas ?? {}),
+              ...(input.workId ? { workId: input.workId } : {}),
+              ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+              ...(input.placeId ? { placeId: input.placeId } : {}),
+            }
+          : null;
+      const canvasLine = await formatCanvasContextLine(client, account, dossier, effectiveCanvas);
+      kernelPrompt = [canvasLine, query].filter(Boolean).join('\n\n');
       const result = await ensureAssistantRun(client, account, {
         dossierId: dossier,
         role,
@@ -280,7 +294,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       const id = runId;
       if (useKernel) {
         void options
-          .kernel!.submit(account, id, { mode: 'creative', prompt: query })
+          .kernel!.submit(account, id, { mode: 'creative', prompt: kernelPrompt || query, ...(newSession ? { newSession: true } : {}) })
           .catch((error) => {
             console.error(
               JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
