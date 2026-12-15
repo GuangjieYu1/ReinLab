@@ -1466,7 +1466,7 @@ async function exploreTool(
           items: images.map((img) => {
             const obs = viewed.observations.find((o) => o.photoId === img.photoId);
             const meta = metaById.get(img.photoId);
-            const text = obs?.notes ?? viewed.summary ?? "";
+            const text = obs?.note ?? viewed.summary ?? "";
             return {
               refId: img.photoId,
               stopId: meta?.stopId ?? null,

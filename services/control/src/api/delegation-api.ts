@@ -687,14 +687,11 @@ export function registerDelegationApi(
         delegationId: created.id,
         researchDossierId: confirmed.researchDossierId,
         runId: confirmed.runId,
-        state: confirmed.state,
+        state: "running",
       };
     },
     status: async (input) => {
-      const all = await listDelegations(db, input.account, {
-        fromDossierId: input.dossierId,
-        limit: 10,
-      });
+      const all = await listDelegations(db, input.account, input.dossierId);
       const picked = input.delegationId ? all.filter((x) => x.id === input.delegationId) : all.slice(0, 5);
       const items = await Promise.all(
         picked.map(async (item) => {
@@ -708,7 +705,8 @@ export function registerDelegationApi(
               claimsCount = snap.claims.length;
               evidenceCount = snap.evidence.length;
               runState = snap.run.state;
-              if (snap.report?.body) reportExcerpt = snap.report.body.slice(0, 1200);
+              const repText = (snap.report as { text?: string; body?: string } | null)?.text ?? (snap.report as { body?: string } | null)?.body;
+              if (repText) reportExcerpt = repText.slice(0, 1200);
             }
           }
           const brief = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null;
