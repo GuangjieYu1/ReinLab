@@ -44,7 +44,7 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
   const l = lightAt(stop, day, tz, minutes), label = stopLabels(plan)[stop.id];
   const w = weather?.byStop.find(g => g.stopId === stop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, day, tz) - minutes) < 31);
   const spotRefs = refs
-    .filter(r => stop.refs.includes(r.id) && r.image)
+    .filter(r => (stop.refs.includes(r.id) || r.stopId === stop.id) && r.image)
     .sort((a, b) => (a.kind === 'same-spot' ? -1 : 1) - (b.kind === 'same-spot' ? -1 : 1))
     .slice(0, 3);
   return <aside className="ex-card exl-aside">
@@ -192,7 +192,7 @@ export function StopDetail({ plan, stop, day, tz, minutes, refs, hasPeople, onFr
   onFrame?: (f: Frame) => void; onMinutes?: (m: number) => void; sceneApi?: SceneApi;
 }) {
   const label = stopLabels(plan)[stop.id], c = center(stop), dl = dayLight(day, tz, c[0], c[1]), l = lightAt(stop, day, tz, minutes);
-  const mine = refs.filter(r => stop.refs.includes(r.id));
+  const mine = refs.filter(r => stop.refs.includes(r.id) || r.stopId === stop.id);
   const d = stop.detail ?? {};
   return <div className="ex-center exl-detail">
     <header className="ex-head"><span className="ex-id">{label}</span><div className="ex-title"><strong>{stop.name}</strong><span>{KIND_TEXT[stop.kind]} <i>·</i> {stop.state === 'candidate' ? '候选' : '已确认'} <i>·</i> {win(stop, day, tz)}</span></div></header>

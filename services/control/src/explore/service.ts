@@ -124,10 +124,33 @@ export async function loadPlan(
 
 export async function readPlan(client: Client, account: string, dossier: string): Promise<PlanBundle> {
   const { plan } = await loadPlan(client, account, dossier);
+  const refs = await listRefs(client, account, dossier);
+  const base = planOf(dossier, plan);
+  // 把 explore_ref.stop_id 的绑定同步并入 stop.refs（去重），避免 ref_add/read_link 与 stop.refs 两处分叉。
+  const byStop = new Map<string, string[]>();
+  for (const r of refs) {
+    if (!r.stopId) continue;
+    const list = byStop.get(r.stopId) ?? [];
+    list.push(r.id);
+    byStop.set(r.stopId, list);
+  }
+  const mergedPlan =
+    byStop.size > 0
+      ? {
+          ...base,
+          stops: base.stops.map((stop) => {
+            const extra = byStop.get(stop.id);
+            if (!extra?.length) return stop;
+            const merged = [...stop.refs];
+            for (const id of extra) if (!merged.includes(id)) merged.push(id);
+            return merged.length === stop.refs.length ? stop : { ...stop, refs: merged };
+          }),
+        }
+      : base;
   return {
-    plan: planOf(dossier, plan),
+    plan: mergedPlan,
     canvas: plan.document.canvas,
-    refs: await listRefs(client, account, dossier),
+    refs,
     lastViewport: plan.document.lastViewport,
     basemap: plan.document.basemap,
   };

@@ -601,7 +601,7 @@ async function extractFromPage(
       if (w < 240 || h < 180) continue;
       if (/(?:avatar|logo|icon|qrcode|emoji|badge)/i.test(src)) continue;
       if (!imgs.includes(src)) imgs.push(src);
-      if (imgs.length >= 8) break;
+      if (imgs.length >= 20) break;
     }
     return {
       title: title.trim().slice(0, 180),
@@ -664,7 +664,7 @@ async function extractFromPage(
     title: extracted.title || platform,
     author: extracted.author || null,
     text: extracted.bodyText,
-    imageUrls: extracted.imgs.slice(0, 6),
+    imageUrls: extracted.imgs.slice(0, 18),
     downloadedImages,
     sourceNote: `已通过${sourceLabel}读取 ${platform} 渲染原文${downloadedImages.length ? `并保存 ${downloadedImages.length} 张原帖实拍图` : ""}。`,
   };
@@ -759,7 +759,7 @@ export async function readExploreLink(input: {
   const url = await resolveShortUrl(parsed.href);
   const platform = detectPlatform(url);
   const saveImages = input.saveImages !== false;
-  const maxImages = Math.min(Math.max(input.maxImages ?? 3, 0), 6);
+  const maxImages = Math.min(Math.max(input.maxImages ?? 6, 0), 18);
   const profileDir =
     input.browserProfileDir ??
     process.env.REINLAB_BROWSER_PROFILE ??
@@ -817,7 +817,7 @@ export async function readExploreLink(input: {
           title: title || platform,
           author: null,
           text,
-          imageUrls: imgs.slice(0, 6),
+          imageUrls: imgs.slice(0, 18),
           downloadedImages,
           sourceNote: `已读取 ${platform} 公开页面原文${downloadedImages.length ? `并保存 ${downloadedImages.length} 张实拍图` : ""}。`,
         };

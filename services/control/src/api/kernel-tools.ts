@@ -1267,7 +1267,7 @@ async function exploreTool(
     const target = String(args.url ?? "").trim();
     if (!target) throw new ApiFailure("LINK_URL_REQUIRED", 400, "需要一个 http / https 攻略或帖子链接。");
     const saveImages = args.saveImages !== false;
-    const maxImages = Math.max(0, Math.min(6, Number(args.maxImages ?? 3) || 3));
+    const maxImages = Math.max(0, Math.min(18, Number(args.maxImages ?? 6) || 6));
     const stopId = typeof args.stopId === "string" && args.stopId ? args.stopId : null;
     const read = await readExploreLink({ url: target, saveImages, maxImages });
     if (!read.ok) {
@@ -1307,6 +1307,12 @@ async function exploreTool(
         });
       }
     }
+    if (savedRefs.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
+    }
     return {
       status: 200,
       body: {
@@ -1343,6 +1349,10 @@ async function exploreTool(
         ...(args.kind === "same-spot" || args.kind === "style" ? { kind: args.kind } : {}),
         ...(typeof args.stopId === "string" ? { stopId: args.stopId || null } : {}),
       });
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
       return {
         status: 200,
         body: {
@@ -1369,6 +1379,10 @@ async function exploreTool(
       platform: typeof args.platform === "string" ? args.platform : null,
       takenAt: typeof args.takenAt === "string" ? args.takenAt : null,
       image: material.image,
+    });
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.refs",
+      dossierId: input.dossier,
     });
     return {
       status: 200,

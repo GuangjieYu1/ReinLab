@@ -366,7 +366,7 @@ export function apply(ctx, config) {
         parameters: {
           url: { type: "string", required: true, description: "用户提供的攻略、帖子或视频链接（http/https）。" },
           saveImages: { type: "boolean", description: "是否自动把帖子里的实拍图存成档案参考图（默认 true）。" },
-          maxImages: { type: "number", description: "最多保存几张实拍图（默认 3，上限 6）。" },
+          maxImages: { type: "number", description: "最多保存几张实拍图（默认 6，上限 18）。" },
           stopId: { type: "string", description: "可选：若已知对应停留点 id，直接绑上去。" },
         },
         output,

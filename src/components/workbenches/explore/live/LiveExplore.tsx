@@ -232,6 +232,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       if (ev.type === 'explore.weather') { void loadWeather(); adapter.suggestions().then(setSugs, () => {}); }
       if (ev.type === 'explore.book') setPdf(p => ({ variant: p?.variant ?? 'brief', state: ev.state, text: ev.state === 'done' ? '已生成，在档案菜单「成果」里打开' : `没生成：${ev.message ?? '原因未知'}` }));
       if (ev.type === 'explore.light') void x.reload();   // light2 是服务端异步算的：算完再取计划
+      if (ev.type === 'explore.refs') void x.reload();    // 参考图新增或绑到停留点后立刻刷新计划与图库
       if (ev.type === 'explore.scene') sceneSubs.current.forEach(f => f(ev.stopId));
       if (ev.type === 'explore.snapshots_needed' && cfg && x.snap && ev.revision === x.snap.plan.revision) void uploadSnapshots(ev.keys, ev.revision);
       if (ev.type === 'explore.probe') {

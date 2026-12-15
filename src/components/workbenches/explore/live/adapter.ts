@@ -69,6 +69,7 @@ export type ExploreEvent =
   | { type: 'explore.clock'; dossierId: string; groupId: string; status: CameraGroup['status'] }
   | { type: 'explore.review'; dossierId: string; part: 'comparison' | 'travelogue' | 'picks' }
   | { type: 'explore.light'; dossierId: string; stopId: string; version: number }
+  | { type: 'explore.refs'; dossierId: string }
   | { type: 'explore.scene'; dossierId: string; stopId: string; sceneId: string; status: string }
   | {
       type: 'explore.probe';
