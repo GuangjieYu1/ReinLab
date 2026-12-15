@@ -155,7 +155,7 @@ export function registerKernelRuns(
     reasoning: /reason|think/i.test(id),
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
-  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion"]);
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion", "blender"]);
 
   const viewingLine = (viewing?: z.infer<typeof Viewing>): string => {
     if (!viewing) return "";
@@ -339,8 +339,7 @@ export function registerKernelRuns(
     const model = typeof body.model === "string" ? body.model : "";
     const bench = c.req.query("bench") ?? "creative";
     if (!CREATIVE_ROLES.has(role))
-      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion。");
-    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion / blender。");
     if (dependencies.settings) {
       await dependencies.db.withAccount(c.get("accountId"), (client) =>
         setRoleModel(client, c.get("accountId"), dependencies.settings!, { bench, role, model }),

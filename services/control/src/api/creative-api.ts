@@ -44,7 +44,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
-import { buildPlaceBlenderScene, downloadPlaceBlend, getSceneBlenderJob, probeBlender, renderShotWithBlender, startSceneBlenderRenderJob } from '../creative/blender';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
 import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
@@ -129,6 +129,8 @@ export type CreativeApiOptions = {
   kernel?: import('../kernel/service').KernelService;
   /** 49：04 素材与出图/出片依赖；没配某项时工具明确说不可用，不崩溃。 */
   vault?: CompanionVaultDeps;
+  /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
+  settings?: import('../settings/service').SettingsDeps;
 };
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
@@ -246,6 +248,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       workId: z.string().min(1).max(80).optional(),
       sceneId: z.string().min(1).max(80).optional(),
       placeId: z.string().min(1).max(80).optional(),
+      model: z.string().min(1).max(160).optional(),
       newSession: z.boolean().optional(),
     })
     .strict();
@@ -260,10 +263,12 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     let query = '';
     let kernelPrompt = '';
     let newSession = false;
+    let requestedModel: string | undefined;
     const response = await mutate(c, database, AssistantTurnBody, async (client, input) => {
       role = (input.role ?? 'companion') as CreativeRole;
       query = input.query;
       newSession = input.newSession === true;
+      requestedModel = input.model;
       const canvas = (input.canvas ?? null) as CanvasContextInput | null;
       const patch = canvasPatchOf(canvas);
       const effectiveCanvas: CanvasContextInput | null =
@@ -294,7 +299,12 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       const id = runId;
       if (useKernel) {
         void options
-          .kernel!.submit(account, id, { mode: 'creative', prompt: kernelPrompt || query, ...(newSession ? { newSession: true } : {}) })
+          .kernel!.submit(account, id, {
+            mode: 'creative',
+            prompt: kernelPrompt || query,
+            ...(newSession ? { newSession: true } : {}),
+            ...(requestedModel ? { model: requestedModel } : {}),
+          })
           .catch((error) => {
             console.error(
               JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
@@ -1128,6 +1138,41 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       },
     );
     return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderGenerateBody = z
+    .object({
+      preset: z.enum(['normal', 'strong']).optional(),
+      model: z.string().min(1).max(160).optional(),
+      instructions: z.string().max(4000).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/generate', async (c) => {
+    const parsed = BlenderGenerateBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 自动建景参数不符合要求。');
+    const started = await startBlenderGenerateJob(
+      {
+        db: database,
+        settings: options.settings ?? options.vault?.settings ?? null,
+        vision: options.vault?.vision ?? null,
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        ...(parsed.data.preset ? { preset: parsed.data.preset } : {}),
+        ...(parsed.data.model ? { model: parsed.data.model } : {}),
+        ...(parsed.data.instructions ? { instructions: parsed.data.instructions } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/blender/generate-jobs/:jobId', (c) => {
+    const job = getBlenderGenerateJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, 'Blender 自动建景任务不存在或已过期。');
+    return c.json(job as unknown as Record<string, unknown>);
   });
 
   app.get('/v1/creative/worlds/:dossierId/places/:placeId/blender/download', async (c) => {

@@ -805,7 +805,7 @@ export async function runTake(
   });
   const { state, take, shot, prims, versions, resolved, sceneText, eventTimes } = context;
   try {
-    let taskId = take.state === 'generating' && take.taskId ? take.taskId : '';
+    let taskId = (take.state === 'generating' || take.state === 'failed') && take.taskId ? take.taskId : '';
     if (!taskId) {
       // 1) 预演 webm → mp4
       const previewUrl = shot.preview?.url;
@@ -896,21 +896,52 @@ export async function runTake(
         },
       });
     }
-    let result = await pollSeedance(seedance, taskId);
+    const isTransientNetError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+      return /fetch failed|timeout|aborted|econnreset|etimedout|enotfound|socket|network|502|503|504/i.test(msg);
+    };
+    const pollWithRetry = async (id: string): Promise<Awaited<ReturnType<typeof pollSeedance>>> => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          return await pollSeedance(seedance, id);
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientNetError(err) || attempt === 5) throw err;
+          await new Promise((done) => setTimeout(done, Math.min(20_000, 3000 * (attempt + 1))));
+        }
+      }
+      throw lastErr;
+    };
+    let result = await pollWithRetry(taskId);
     const started = Date.now();
     while (result.state === 'running' && Date.now() - started < 12 * 60 * 1000) {
       await new Promise((done) => setTimeout(done, 8000));
-      result = await pollSeedance(seedance, taskId);
+      result = await pollWithRetry(taskId);
     }
     if (result.state === 'failed') throw new Error(result.error);
     if (result.state === 'running') throw new Error('等太久还没出（超过 12 分钟）。');
     // 5) 取回存本机（取不回来就记下平台地址，重试只重新取回、不再付费）
-    const videoResponse = await fetch(result.videoUrl, { signal: AbortSignal.timeout(180_000) });
-    if (!videoResponse.ok) {
-      const reason = `片子取不回来（${videoResponse.status}）。`;
-      throw new Error(`UNSAVED:${JSON.stringify({ url: result.videoUrl, reason })}`);
+    let bytes: Uint8Array | null = null;
+    let downloadErr = '';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const videoResponse = await fetch(result.videoUrl, { signal: AbortSignal.timeout(180_000) });
+        if (!videoResponse.ok) {
+          downloadErr = `片子取不回来（${videoResponse.status}）。`;
+          if (videoResponse.status >= 400 && videoResponse.status < 500) break;
+        } else {
+          bytes = new Uint8Array(await videoResponse.arrayBuffer());
+          break;
+        }
+      } catch (err) {
+        downloadErr = `片子下载中断（${err instanceof Error ? err.message : String(err)}）。`;
+      }
+      if (attempt < 2) await new Promise((done) => setTimeout(done, 3000 * (attempt + 1)));
     }
-    const bytes = new Uint8Array(await videoResponse.arrayBuffer());
+    if (!bytes) {
+      throw new Error(`UNSAVED:${JSON.stringify({ url: result.videoUrl, reason: downloadErr || '片子取不回来。' })}`);
+    }
     const file = await db.withAccount(account, (client) => saveImage(client, { account, dossier, bytes, mime: 'video/mp4', width: null, height: null }));
     let posterUrl: string | null = null;
     try {
@@ -958,11 +989,22 @@ export async function runTake(
       return;
     }
     await patchTake(db, account, dossier, takeId, { state: 'failed', failure: message.slice(0, 300) });
-    await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', { value: 0, known: true }, '平台未收费：这一镜没出成');
+    const latestAfterFail = await db.withAccount(account, (client) => loadWorld(client, account, dossier)).catch(() => null);
+    const failedTake = latestAfterFail ? takesOf(latestAfterFail.document).find((item) => item.id === takeId) : null;
+    const submittedTaskId = failedTake?.taskId ?? take.taskId ?? null;
+    await recordUsage(
+      db,
+      account,
+      dossier,
+      'volcengine-ark',
+      seedance.model ?? 'doubao-seedance-2-0-260128',
+      submittedTaskId ? { value: null, known: false } : { value: 0, known: true },
+      submittedTaskId ? `任务 ${submittedTaskId} 轮询中断（费用未知，可点重试免费查回）` : '平台未收费：这一镜没出成',
+    );
   }
 }
 
-/** 重试：只重新取回 unsaved 的片子，不重新出片。 */
+/** 重试：重新取回 unsaved 的片子，或对已拿到 taskId 的 failed/generating 候选免费查回结果（不重新付费提交）。 */
 export async function retryTake(
   deps: VideoDeps & { db: import('../db/database').Database },
   account: string,
@@ -972,8 +1014,27 @@ export async function retryTake(
   const db = deps.db;
   const state = await db.withAccount(account, (client) => loadWorld(client, account, dossier));
   const take = takesOf(state.document).find((item) => item.id === takeId);
-  if (!take || take.state !== 'unsaved') return take ?? null;
-  const pendingUrl = (state.document as { pendingUrls?: Record<string, string> }).pendingUrls?.[takeId];
+  if (!take) return null;
+  let pendingUrl = (state.document as { pendingUrls?: Record<string, string> }).pendingUrls?.[takeId] ?? null;
+  let rescuedCost: ShotTake['cost'] = take.cost ?? null;
+  if (!pendingUrl && take.taskId && (take.state === 'failed' || take.state === 'generating' || take.state === 'unsaved')) {
+    if (!deps.seedance) return take;
+    try {
+      const polled = await pollSeedance(deps.seedance, take.taskId);
+      if (polled.state === 'running') {
+        const patched = await patchTake(db, account, dossier, takeId, { state: 'generating', failure: null });
+        void runTake(deps, account, dossier, takeId).catch(() => undefined);
+        return patched;
+      }
+      if (polled.state === 'failed') {
+        return patchTake(db, account, dossier, takeId, { state: 'failed', failure: polled.error.slice(0, 300) });
+      }
+      pendingUrl = polled.videoUrl;
+      rescuedCost = videoCost(deps.seedance, polled.usage, true);
+    } catch (error) {
+      return patchTake(db, account, dossier, takeId, { failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    }
+  }
   if (!pendingUrl) return take;
   try {
     const response = await fetch(pendingUrl, { signal: AbortSignal.timeout(180_000) });
@@ -988,7 +1049,13 @@ export async function retryTake(
     } catch {
       posterUrl = null;
     }
-    const saved = await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl });
+    const saved = await patchTake(db, account, dossier, takeId, {
+      state: 'saved',
+      url: file.url,
+      posterUrl,
+      failure: null,
+      ...(rescuedCost ? { cost: rescuedCost } : {}),
+    });
     const shot = shotsOf(state.document).find((item) => item.id === take.shotId);
     const savedFileId = file.url.split('/').pop();
     if (savedFileId)
@@ -1001,10 +1068,14 @@ export async function retryTake(
         refs: [{ userType: 'shot', userId: take.shotId, role: '出片', label: `镜头 ${shot?.n ?? take.n}` }],
         fileId: savedFileId,
         mime: 'video/mp4',
+        ...(rescuedCost ? { cost: rescuedCost } : {}),
       });
+    if (rescuedCost && deps.seedance) {
+      await recordUsage(db, account, dossier, 'volcengine-ark', deps.seedance.model ?? 'doubao-seedance-2-0-260128', rescuedCost, `重试免费取回：${take.taskId ?? takeId}`);
+    }
     return saved;
   } catch (error) {
-    return patchTake(db, account, dossier, takeId, { failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    return patchTake(db, account, dossier, takeId, { state: 'unsaved', failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
   }
 }
 

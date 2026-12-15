@@ -4,7 +4,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { Entity, PlaceRefMedia, ScoutJobState, WorldSnapshot } from '../../../../../packages/contracts/src/creative';
-import type { CreativeAdapter } from './adapter';
+import type { BlenderGenerateJob, CreativeAdapter } from './adapter';
 import { fileUrl } from './PersonLook';
 import { artUrl } from './MapArt';
 
@@ -46,7 +46,7 @@ function placeSizeLabel(e: Entity): string {
 
 function heroCandidatesOf(e: Entity, dossierId: string): string[] {
   const urls: string[] = [];
-  if (e.place?.blenderScene?.checkUrl) urls.push(fileUrl(e.place.blenderScene.checkUrl));
+  // 封面永远优先显示实景参考图，不再用 Blender 3D 校验图顶替原始参考图
   for (const r of e.place?.refs ?? []) {
     if (r.url) urls.push(fileUrl(r.url));
     else if (r.fileId) urls.push(fileUrl(`/v1/creative/assets/files/${r.fileId}`));
@@ -101,6 +101,75 @@ export default function WorldBibleWall({
   const [lightbox, setLightbox] = useState<PlaceRefMedia | null>(null);
   const [refBusy, setRefBusy] = useState<string | null>(null);
   const [rulesExpanded, setRulesExpanded] = useState(false);
+
+  // ── Blender 建景模型选择（普通模式 / 强模型模式 / Magpie 全量模型）与一键建景任务 ──
+  const [modelGroups, setModelGroups] = useState<{ provider: string; label: string; models: { id: string; label: string }[] }[]>([]);
+  const [blenderPreset, setBlenderPreset] = useState<'normal' | 'strong' | 'custom'>('strong');
+  const [blenderModel, setBlenderModel] = useState<string>('');
+  const [genJob, setGenJob] = useState<BlenderGenerateJob | null>(null);
+  const [genErr, setGenErr] = useState('');
+
+  useEffect(() => {
+    if (!adapter.models) return;
+    let alive = true;
+    void Promise.all([adapter.models(), adapter.modelPrefs?.().catch(() => ({ prefs: {} })) ?? Promise.resolve({ prefs: {} })]).then(
+      ([cat, prefRes]) => {
+        if (!alive) return;
+        setModelGroups(cat.groups.map(g => ({ provider: g.provider, label: g.label, models: g.models.map(m => ({ id: m.id, label: m.label })) })));
+        const saved = (prefRes as { prefs?: Record<string, string> }).prefs?.blender;
+        if (saved) {
+          setBlenderModel(saved);
+          setBlenderPreset('custom');
+        }
+      },
+      () => {},
+    );
+    return () => { alive = false; };
+  }, [adapter]);
+
+  useEffect(() => {
+    if (!genJob || !adapter.blenderGetGenerateJob) return;
+    if (genJob.phase === 'done' || genJob.phase === 'failed') return;
+    let alive = true;
+    const h = window.setInterval(() => {
+      void adapter.blenderGetGenerateJob!(genJob.jobId).then(next => {
+        if (!alive) return;
+        setGenJob(next);
+        if (next.phase === 'done') void onReload();
+        if (next.phase === 'failed' && next.error) setGenErr(next.error);
+      }, () => {
+        if (alive) {
+          setGenErr('Blender 建景进度连接中断，请刷新查看结果。');
+          setGenJob(cur => cur ? { ...cur, phase: 'failed' } : null);
+          window.clearInterval(h);
+        }
+      });
+    }, 2000);
+    return () => { alive = false; window.clearInterval(h); };
+  }, [genJob?.jobId, genJob?.phase, adapter, onReload]);
+
+  const pickBlenderModel = (ref: string) => {
+    setBlenderModel(ref);
+    if (ref) {
+      setBlenderPreset('custom');
+      void adapter.setModelPref?.('blender', ref).catch(() => {});
+    }
+  };
+
+  const triggerBuild3D = async (placeId: string) => {
+    if (!adapter.blenderGeneratePlace) return;
+    setGenErr('');
+    onFocusPlace?.(placeId);
+    try {
+      const body = blenderPreset === 'custom' && blenderModel
+        ? { model: blenderModel }
+        : { preset: blenderPreset === 'strong' ? ('strong' as const) : ('normal' as const) };
+      const started = await adapter.blenderGeneratePlace(placeId, body);
+      setGenJob(started.job);
+    } catch (e) {
+      setGenErr((e as Error).message);
+    }
+  };
 
   // 轮询后台采景/上传任务进度（每 2 秒，终态停轮询并刷新世界）
   useEffect(() => {
@@ -234,6 +303,30 @@ export default function WorldBibleWall({
           </div>
           {!readOnly && (
             <div className="cw-wall-acts">
+              <div className="cw-seg" role="group" aria-label="Blender 建景档位" title="选择一键建 3D 或解语花建景使用的模型档位">
+                <button aria-pressed={blenderPreset === 'normal'} onClick={() => setBlenderPreset('normal')}>普通模式</button>
+                <button aria-pressed={blenderPreset === 'strong'} onClick={() => setBlenderPreset('strong')}>强模型</button>
+              </div>
+              {modelGroups.length > 0 && (
+                <select
+                  className="cw-aswork"
+                  aria-label="Blender 建景模型"
+                  value={blenderPreset === 'custom' ? blenderModel : ''}
+                  onChange={e => {
+                    const v = e.target.value;
+                    if (!v) setBlenderPreset('strong');
+                    else pickBlenderModel(v);
+                  }}
+                  title="可从 Magpie 与设置页已配置的全部模型中指定 Blender 建景大模型"
+                >
+                  <option value="">{blenderPreset === 'strong' ? '自动选强模型（Astra/Pro）' : '自动选普通模型（DeepSeek）'}</option>
+                  {modelGroups.map(g => (
+                    <optgroup key={g.provider} label={g.label}>
+                      {g.models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+                    </optgroup>
+                  ))}
+                </select>
+              )}
               <button className="rh-btn is-solid" onClick={() => openScoutFor()}>派群研采景</button>
               <button
                 className={`rh-btn cw-wall-drop${dragOver === 'global' ? ' is-over' : ''}`}
@@ -254,6 +347,18 @@ export default function WorldBibleWall({
             </div>
           )}
         </header>
+
+        {/* Blender 自动建景实时进度条 */}
+        {(genJob || genErr) && (
+          <div className="cw-scout-panel" role="status" aria-label="Blender 建景进度" style={{ padding: '8px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+            <span>
+              <strong>Blender 建景</strong>
+              {genJob ? ` · ${genJob.placeName}（${genJob.modelRef.split('/').pop()}）：${genJob.message}` : ''}
+              {genErr && (!genJob || genJob.phase !== 'failed') ? ` · ${genErr}` : ''}
+            </span>
+            <button className="cw-link" onClick={() => { setGenJob(null); setGenErr(''); }}>关闭</button>
+          </div>
+        )}
 
         {/* 群研采景 / 实时进度面板 */}
         {scoutOpen && (
@@ -439,6 +544,18 @@ export default function WorldBibleWall({
                       >
                         去 03 拍戏
                       </button>
+                      {!readOnly && adapter.blenderGeneratePlace && (
+                        <button
+                          className="rh-btn"
+                          disabled={Boolean(genJob && genJob.phase !== 'done' && genJob.phase !== 'failed')}
+                          onClick={e => { e.stopPropagation(); void triggerBuild3D(place.id); }}
+                          title="按地点信息与实景参考自动调用选定建景模型生成/重建 3D 场景"
+                        >
+                          {genJob && genJob.placeId === place.id && genJob.phase !== 'done' && genJob.phase !== 'failed'
+                            ? '建景中…'
+                            : bs ? '重建 3D' : '建 3D'}
+                        </button>
+                      )}
                       {!readOnly && (
                         <button className="rh-btn" onClick={e => { e.stopPropagation(); onFocusPlace?.(place.id); openScoutFor(place.id); }}>
                           采景 / 上传

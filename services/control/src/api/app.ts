@@ -275,6 +275,7 @@ export async function createApp(options: {
     ...(options.creativeVault?.downloadFn ? { downloadFn: options.creativeVault.downloadFn } : {}),
     ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),
     ...(options.video ? { video: options.video } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
     ...(kimodoRunner ? { kimodoRunner } : {}),
   };
   registerVaultApi(app, database, {
@@ -297,6 +298,7 @@ export async function createApp(options: {
     ...(options.creativeOverpass ? { overpass: options.creativeOverpass } : {}),
     ...(options.creativeAssistant ? { assistant: options.creativeAssistant } : {}),
     ...(options.kernel ? { kernel: options.kernel } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
     vault: companionVault,
   });
   app.post("/v1/approvals/:id/decide", async (c) => {

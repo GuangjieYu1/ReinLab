@@ -159,6 +159,8 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     blenderRenderShot: (shotId, opts = {}) => call('POST', `${base}/shots/${enc(shotId)}/blender/render`, opts),
     blenderStartSceneRender: (sceneId, body) => call('POST', `${base}/scenes/${enc(sceneId)}/blender/render`, body),
     blenderGetJob: jobId => call('GET', `${base}/blender/jobs/${enc(jobId)}`),
+    blenderGeneratePlace: (placeId, body) => call('POST', `${base}/places/${enc(placeId)}/blender/generate`, body),
+    blenderGetGenerateJob: jobId => call('GET', `${base}/blender/generate-jobs/${enc(jobId)}`),
     scoutUpload: async (files, opts = {}) => {
       const form = new FormData();
       for (const f of files) form.append('files', f, f.name);

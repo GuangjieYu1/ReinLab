@@ -1067,16 +1067,18 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
   {
     name: 'blender_build_scene',
     description:
-      '零费：用本机无头 Blender 执行 bpy Python 脚本，为指定地点构建或增量修改高精度 3D 场景（全精度保存在 scene.blend，同时自动减面导出轻量 preview.glb 给网页 60fps 展示并拍一张校验图 check.jpg）。脚本只能用 bpy/bmesh/math/mathutils/random，不要写保存或导出命令。',
+      '为指定地点用本机无头 Blender 构建高精度 3D 场景（全精度 .blend + 轻量 preview.glb + check.jpg）。推荐不写 script，直接传 placeId + instructions（可选 preset:"normal"|"strong" 或 model），后端会自动结合该地点的实景参考图拆解与房间尺寸，调用用户选定的 Blender 建景大模型生成脚本并自动纠错；若你已有现成 bpy 脚本也可直接传 script。',
     input_schema: {
       type: 'object',
       properties: {
-        placeId: { type: 'string', description: '地点 id 或地点名' },
-        mode: { type: 'string', enum: ['create', 'edit'], description: 'create 从空场景新建；edit 在上一版 .blend 上增量修改（默认按已有版本自动决定）' },
+        placeId: { type: 'string', description: '地点 id 或地点名（不填默认当前左画布选中地点）' },
+        instructions: { type: 'string', description: '可选：补充给建景大模型的具体构图/材质/改造要求' },
+        preset: { type: 'string', enum: ['normal', 'strong'], description: '可选：普通模式（快速经济）或强模型模式（高精度建景）；不填则按用户当前选好的 Blender 建景模型' },
+        model: { type: 'string', description: '可选：显式指定建景模型 ref（如 magpie/codex/gpt-6.2-astra）' },
+        mode: { type: 'string', enum: ['create', 'edit'], description: '手写 script 时有效：create 新建；edit 增量修改' },
         expectedVersion: { type: 'number', description: '可选：乐观锁期望版本号' },
-        script: { type: 'string', description: '纯 bpy/bmesh 建模、材质、灯光 Python 脚本（米制、Blender Z-up，与 Three.js 的换算 C(x,y,z)=(x,-z,y)）' },
+        script: { type: 'string', description: '可选：直接提供的纯 bpy/bmesh Python 脚本；不填则自动委托专用建景大模型生成' },
       },
-      required: ['placeId', 'script'],
       additionalProperties: false,
     },
   },
@@ -2968,7 +2970,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   vault_pull_video: 600_000,
   vault_quote_and_bind: 90_000,
   kimodo_synthesize: 600_000,
-  blender_build_scene: 180_000,
+  blender_build_scene: 360_000,
   blender_render_preview: 360_000,
   scout_real_location: 60_000,
   inspect_place_refs: 90_000,

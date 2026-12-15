@@ -32,7 +32,7 @@ import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
-import { buildPlaceBlenderScene, renderShotWithBlender } from './blender';
+import { buildPlaceBlenderScene, generatePlaceBlenderScene, renderShotWithBlender, type BlenderModelPreset } from './blender';
 import { getScoutJob, startScoutWebJob } from './scout';
 import type { Shot } from '@reinlab/contracts';
 import type { Mesh2MotionDeps } from './vault/mesh2motion';
@@ -54,6 +54,8 @@ export type CompanionVaultDeps = {
   video?: VideoDeps;
   /** 本机 Kimodo runner。 */
   kimodoRunner?: KimodoRunner;
+  /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
+  settings?: import('../settings/service').SettingsDeps | null;
 };
 
 export type CompanionToolContext = {
@@ -1175,10 +1177,36 @@ async function blenderBuildSceneTool(ctx: CompanionToolContext, input: Record<st
     (e) => e.kind === 'place' && (e.id === rawPlace || e.name === rawPlace || e.aliases.includes(rawPlace)),
   );
   if (!place || !place.place) return { ok: false, text: `找不到地点「${rawPlace || '未指定'}」，请先在世界观里建好该地点。`, refs: [] };
+  const script = typeof input.script === 'string' ? input.script.trim() : '';
+  const preset = input.preset === 'strong' ? ('strong' as BlenderModelPreset) : input.preset === 'normal' ? ('normal' as BlenderModelPreset) : undefined;
+  const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+  const instructions = typeof input.instructions === 'string' && input.instructions.trim() ? input.instructions.trim() : undefined;
+  if (!script || input.useBlenderModel === true || preset || model) {
+    if (!ctx.vault.settings) {
+      return { ok: false, text: '本机模型设置未就绪，无法委托专用建景大模型，请直接传入 script。', refs: [] };
+    }
+    const generated = await generatePlaceBlenderScene(
+      { db: ctx.db, settings: ctx.vault.settings, vision: ctx.vault.vision ?? null },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        placeId: place.id,
+        ...(preset ? { preset } : {}),
+        ...(model ? { model } : {}),
+        ...(instructions ? { instructions } : {}),
+      },
+    );
+    const s = generated.blenderScene;
+    return {
+      ok: true,
+      text: `已用建景模型 ${generated.modelRef}（结合地点信息与实景参考）+ 本机 Blender 构建「${place.name}」高精度 3D 场景 v${s.version}（原件 ${s.sourcePolyCount} 面，网页低模代理 ${s.previewPolyCount} 面 / ${(s.previewBytes / 1024).toFixed(0)} KB）。校验图：${generated.checkUrl}，原件可随时下载。`,
+      refs: [{ kind: 'entity', id: place.id }],
+      step: `Blender 建景 v${s.version}（${generated.modelRef.split('/').pop()}）`,
+    };
+  }
   const curVer = place.place.blenderScene?.version ?? 0;
   const mode: 'create' | 'edit' = input.mode === 'edit' ? 'edit' : input.mode === 'create' ? 'create' : curVer > 0 ? 'edit' : 'create';
   const expectedVersion = typeof input.expectedVersion === 'number' ? input.expectedVersion : mode === 'create' ? 0 : curVer;
-  const script = String(input.script ?? '');
   const built = await buildPlaceBlenderScene(
     { db: ctx.db },
     { account: ctx.account, dossier: ctx.dossier, placeId: place.id, mode, expectedVersion, script },
