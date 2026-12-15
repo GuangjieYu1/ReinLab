@@ -51,6 +51,7 @@ export function createFeelReader(options: {
   baseUrl: string;
   apiKey: string;
   model: string;
+  session?: string;
   transport?: typeof fetch;
 }): FeelReader {
   const transport = options.transport ?? fetch;
@@ -70,12 +71,15 @@ export function createFeelReader(options: {
         source: { type: "base64", media_type: image.mimeType, data: image.data },
       });
     });
-    const response = await transport(`${options.baseUrl.replace(/\/+$/, "")}/v1/messages`, {
+    const cleanBase = options.baseUrl.replace(/\/+$/, "");
+    const endpoint = cleanBase.endsWith("/v1") ? `${cleanBase}/messages` : `${cleanBase}/v1/messages`;
+    const response = await transport(endpoint, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-api-key": options.apiKey,
         "anthropic-version": "2023-06-01",
+        ...(options.session ? { "x-opencode-session": options.session } : {}),
       },
       body: JSON.stringify({
         model: options.model,

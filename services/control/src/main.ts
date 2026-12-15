@@ -306,18 +306,20 @@ const weatherJudge = providerKey
 // 只有显式用 --real-models 起栈时才接上看图通道：没授权就不该悄悄花钱。
 const photoReader = realModels && providerKey
   ? createPhotoReader({
-      baseUrl: "https://api.deepseek.com/anthropic",
+      baseUrl: providerBaseUrl,
       apiKey: providerKey,
       model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
+      ...(providerSession ? { session: providerSession } : {}),
     })
   : undefined;
 
 // 读图 → 想要的感觉：带图开跑前由服务端读一次，写成计划上的感觉卡。
 const feelReader = providerKey
   ? createFeelReader({
-      baseUrl: "https://api.deepseek.com/anthropic",
+      baseUrl: providerBaseUrl,
       apiKey: providerKey,
       model: config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash",
+      ...(providerSession ? { session: providerSession } : {}),
     })
   : undefined;
 
