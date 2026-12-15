@@ -161,6 +161,7 @@ async function invokeBlenderLlm(
     images?: { mime: string; base64: string; caption: string }[];
     reasoningEffort?: 'low' | 'medium' | 'high';
     timeoutMs?: number;
+    onProgress?: (chars: number) => void;
   },
 ): Promise<LlmCallResult> {
   const base = normalizeProviderBase(model.baseURL);
@@ -262,7 +263,7 @@ async function invokeBlenderLlm(
         { role: 'system', content: input.system },
         { role: 'user', content: userContent },
       ],
-      max_tokens: 32_000,
+      max_tokens: 18_000,
       stream: true,
       stream_options: { include_usage: true },
       ...(input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4/i.test(model.modelId)
@@ -271,7 +272,7 @@ async function invokeBlenderLlm(
           ? { thinking: { type: 'disabled' }, temperature: 0.25 }
           : { temperature: 0.25 }),
     }),
-    signal: AbortSignal.timeout(Math.max(timeoutMs, 360_000)),
+    signal: AbortSignal.timeout(Math.max(timeoutMs, 480_000)),
   });
   if (!res.ok) {
     const raw = await res.text();
@@ -296,7 +297,9 @@ async function invokeBlenderLlm(
   let text = '';
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
-  while (true) {
+  let streamDone = false;
+  let lastProgressChars = 0;
+  while (!streamDone) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
@@ -306,14 +309,24 @@ async function invokeBlenderLlm(
       buf = buf.slice(nl + 1);
       if (!line.startsWith('data:')) continue;
       const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
+      if (!payload) continue;
+      if (payload === '[DONE]') {
+        streamDone = true;
+        break;
+      }
       try {
         const chunk = JSON.parse(payload) as {
-          choices?: { delta?: { content?: string } }[];
+          choices?: { delta?: { content?: string }; finish_reason?: string | null }[];
           usage?: { prompt_tokens?: number; completion_tokens?: number };
         };
         const piece = chunk.choices?.[0]?.delta?.content;
-        if (typeof piece === 'string') text += piece;
+        if (typeof piece === 'string') {
+          text += piece;
+          if (input.onProgress && text.length - lastProgressChars >= 2000) {
+            lastProgressChars = text.length;
+            input.onProgress(text.length);
+          }
+        }
         if (typeof chunk.usage?.prompt_tokens === 'number') inputTokens = chunk.usage.prompt_tokens;
         if (typeof chunk.usage?.completion_tokens === 'number') outputTokens = chunk.usage.completion_tokens;
       } catch {
@@ -321,6 +334,7 @@ async function invokeBlenderLlm(
       }
     }
   }
+  await reader.cancel().catch(() => undefined);
   return { text, inputTokens, outputTokens };
 }
 
@@ -340,7 +354,8 @@ const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑与场景�
    - 端面与侧立面玻璃幕墙用深浅错色玻璃格 + 金属窗梃 + 厚实内凹收边框（如古铜/深灰斜切内框）；
    - 广场与步道用 ShaderNodeTexBrick / Noise 铺装，水面用深蓝绿渐变 ColorRamp + Noise Bump 低粗糙度反射，草地/花坛用有机色带与微地形；
    - 设置有方向感的主太阳光（Sun，能量 3.5–4.5，温暖侧逆光）+ 清透自然天光 World，确保体块阴影立体。
-5. **稳健几何与防穿插**：优先用 bmesh / mesh.from_pydata 按材质分批建网格，不要调 bpy.ops.object.mode_set；bm.free() 前把坐标拷贝成 tuple；相邻地坪、步道、花坛、水岸之间留 >=0.04m 高度差杜绝共面 Z-fighting 黑斑。`;
+5. **稳健几何与防穿插**：优先用 bmesh / mesh.from_pydata 按材质分批建网格，不要调 bpy.ops.object.mode_set；bm.free() 前把坐标拷贝成 tuple；相邻地坪、步道、花坛、水岸之间留 >=0.04m 高度差杜绝共面 Z-fighting 黑斑。
+6. **代码精炼高效**：用紧凑的模块化辅助函数把完整场景控制在约 320–480 行内完成（避免冗长注释与重复样板），保证高几何精度同时快速生成。`;
 
 export async function generatePlaceBlenderScene(
   deps: BlenderGenerateDeps,
@@ -483,6 +498,9 @@ export async function generatePlaceBlenderScene(
     userText: userPrompt,
     ...(directImageFirst ? { images: loadedImgs } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
+    onProgress: (chars) => {
+      input.onPhase?.('generating_script', `正在调用 ${resolved.modelId} 编写第 1 轮脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`);
+    },
   });
   await recordLlmUsage(llmRes, `Blender 建景脚本：${place.name}`);
 
@@ -543,6 +561,9 @@ export async function generatePlaceBlenderScene(
         userText: critiquePrompt,
         images: critiqueImages,
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        onProgress: (chars) => {
+          input.onPhase?.('polishing', `正在视觉自检精修脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`);
+        },
       });
       await recordLlmUsage(polishRes, `Blender 视觉自检精修：${place.name}`);
       const polishedScript = extractPythonScript(polishRes.text);
