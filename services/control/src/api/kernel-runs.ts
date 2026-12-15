@@ -678,10 +678,13 @@ export function registerKernelRuns(
         let lastStateSent = "";
         const startedAt = Date.now();
         const MAX_MS = 30 * 60_000;
-        const tick = setInterval(() => {
+        let polling = false;
+        const pollOnce = () => {
+          if (closed || polling) return;
+          polling = true;
           void (async () => {
-            if (closed) return;
             try {
+              const live = dependencies.kernel?.isLive(runId) ?? false;
               const { events, current } = await dependencies.db.withAccountSnapshot(account, async (client) => {
                 const rows = (
                   await client.query(
@@ -700,12 +703,14 @@ export function registerKernelRuns(
                 cursor = Number(row.seq);
                 push({ seq: cursor, action: row.action, payload: row.payload });
               }
-              if (current && current !== lastStateSent) {
-                lastStateSent = current;
-                state = current;
-                push({ state: current });
+              // 本进程里 dsh 还在跑时，不让共享库里的外部误标 interrupted 提前掐断 SSE 流。
+              const effectiveState = live && current === "interrupted" ? "running" : current;
+              if (effectiveState && effectiveState !== lastStateSent) {
+                lastStateSent = effectiveState;
+                state = effectiveState;
+                push({ state: effectiveState });
               }
-              const done = ["completed", "failed", "cancelled", "interrupted", "missing"].includes(state);
+              const done = !live && ["completed", "failed", "cancelled", "interrupted", "missing"].includes(state);
               if (done && !events.length) {
                 push({ done: true, state });
                 finish();
@@ -718,9 +723,13 @@ export function registerKernelRuns(
               }
             } catch {
               /* 下一拍再试 */
+            } finally {
+              polling = false;
             }
           })();
-        }, 300);
+        };
+        const tick = setInterval(pollOnce, 300);
+        pollOnce();
         const beat = setInterval(() => {
           if (closed) return;
           try {
@@ -736,6 +745,7 @@ export function registerKernelRuns(
       headers: {
         "content-type": "text/event-stream",
         "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no",
         connection: "keep-alive",
       },
     });

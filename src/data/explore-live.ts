@@ -223,12 +223,14 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
         active?.abort();
         const ctl = new AbortController();
         active = ctl;
-        const stopIt = () => ctl.abort();
+        let completed = false;
+        const stopIt = () => { if (!completed) ctl.abort(); };
         try {
           while (!stopped && my === gen) {   // 换代了（又 load 了一次，或发了新消息）就让路
             let response: Response;
             try {
               response = await readEventStream(`/v1/kernel/runs/${runId}/stream?after=${after}`, ctl.signal, after);
+              if (!response.ok || !response.body) throw Error(`HTTP ${response.status}`);
             } catch (e) {
               if (stopped || history) return;   // 回放旧轮次失败就跳过，不卡住
               // 断线要说出来（以前 load 静默吞掉，看起来像"没反应"）。
@@ -238,7 +240,7 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
               continue;
             }
             items = items.filter(x => x.id !== "err:follow");
-            const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
             let buf = '';
             for (;;) {
               // 回放旧轮次：过去的事件会一口气推过来；2 秒没有新数据就算读完。
@@ -247,7 +249,7 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
               const { value, done } = history
                 ? await Promise.race([next, new Promise<{ value: string; done: true }>(r => setTimeout(() => r({ value: '', done: true }), 2000))])
                 : await next;
-              if (done) { if (history) { void reader.cancel().catch(() => {}); return; } break; }
+              if (done) { if (history) { completed = true; void reader.cancel().catch(() => {}); return; } break; }
               buf += value;
               let cut: number;
               while ((cut = buf.indexOf('\n\n')) >= 0) {
@@ -261,7 +263,12 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
                   push(mapExploreEvent({ seq: frame.seq, action: String(frame.action ?? ''), payload: frame.payload ?? {} }).map(x => ({ ...x, id: tag + x.id })));
                 }
                 if (frame.state && !history) on(items, !['completed', 'failed', 'cancelled', 'interrupted', 'waiting'].includes(frame.state));   // waiting = 等你批准 / 回答：不算「正在想」
-                if (frame.done) { if (!history) stopped = true; return; }
+                if (frame.done) {
+                  completed = true;
+                  void reader.cancel().catch(() => {});
+                  if (!history) stopped = true;
+                  return;
+                }
               }
             }
             if (stopped || history || my !== gen) return;

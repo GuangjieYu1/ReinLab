@@ -254,4 +254,48 @@ describe("探索台命令与正在看上下文", () => {
     expect(detectPlatform("https://www.mafengwo.cn/i/123.html")).toBe("马蜂窝");
     await expect(readExploreLink({ url: "http://127.0.0.1:3005/secret" })).rejects.toThrow(/本机或内网/);
   });
+
+  it("SSE /v1/kernel/runs/:id/stream 在 kernel.isLive 为真时不因外部误标 interrupted 提前断流", async () => {
+    const RUN = "00000000-0000-4000-8000-000000000099";
+    let tick = 0;
+    const client = {
+      query: async (sql: string) => {
+        if (sql.includes("from event")) {
+          if (tick === 1) return { rows: [{ seq: 1, action: "tool/call", payload: { name: "explore_route" } }] };
+          if (tick === 2) return { rows: [{ seq: 2, action: "turn/end", payload: { turn: 1 } }] };
+          return { rows: [] };
+        }
+        if (sql.includes("select state from run")) {
+          // 前两拍模拟外部共享库误标 interrupted，但本进程 kernel.isLive 仍为 true；第 3 拍真实完成。
+          return { rows: [{ state: tick < 3 ? "interrupted" : "completed" }] };
+        }
+        return { rows: [] };
+      },
+    };
+    const db = {
+      withAccount: async (_a: string, fn: (c: typeof client) => Promise<unknown>) => fn(client),
+      withAccountSnapshot: async (_a: string, fn: (c: typeof client) => Promise<unknown>) => {
+        tick += 1;
+        return fn(client);
+      },
+    };
+    const app = new Hono<ApiEnv>();
+    app.use("*", async (c, next) => { c.set("accountId", ACCOUNT); await next(); });
+    registerKernelRuns(app, {
+      db: db as never,
+      kernel: { isLive: () => tick < 2 } as never,
+    });
+    const res = await app.request(`/v1/kernel/runs/${RUN}/stream?after=0`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-accel-buffering")).toBe("no");
+    const text = await res.text();
+    const frames = text
+      .split("\n\n")
+      .map((b) => b.replace(/^data:\s*/, "").trim())
+      .filter((b) => b.startsWith("{"))
+      .map((b) => JSON.parse(b));
+    expect(frames.some((f) => f.state === "running")).toBe(true);
+    expect(frames.some((f) => f.seq === 2 && f.action === "turn/end")).toBe(true);
+    expect(frames.at(-1)).toEqual({ done: true, state: "completed" });
+  });
 });
