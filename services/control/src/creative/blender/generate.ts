@@ -242,7 +242,7 @@ async function invokeBlenderLlm(
     };
   }
 
-  // openai-chat（Magpie / OpenCodeGo / OpenAI 兼容统一走这里）
+  // openai-chat（Magpie / OpenCodeGo / OpenAI 兼容统一走 SSE 流式，避免长推理模型非流式静默超时）
   const userContent: unknown = imgs.length
     ? [
         { type: 'text', text: input.userText },
@@ -262,23 +262,63 @@ async function invokeBlenderLlm(
         { role: 'user', content: userContent },
       ],
       max_tokens: 32_000,
+      stream: true,
+      stream_options: { include_usage: true },
       ...(input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4/i.test(model.modelId)
         ? { reasoning_effort: input.reasoningEffort }
         : { temperature: 0.25 }),
     }),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(Math.max(timeoutMs, 360_000)),
   });
-  const raw = await res.text();
-  if (!res.ok) throw new ApiFailure('LLM_ERROR', 502, `建景模型 ${model.ref} 返回 ${res.status}：${raw.slice(0, 220)}`);
-  const json = JSON.parse(raw) as {
-    choices?: { message?: { content?: string } }[];
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
-  return {
-    text: json.choices?.[0]?.message?.content ?? '',
-    inputTokens: typeof json.usage?.prompt_tokens === 'number' ? json.usage.prompt_tokens : null,
-    outputTokens: typeof json.usage?.completion_tokens === 'number' ? json.usage.completion_tokens : null,
-  };
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new ApiFailure('LLM_ERROR', 502, `建景模型 ${model.ref} 返回 ${res.status}：${raw.slice(0, 220)}`);
+  }
+  const ctype = res.headers.get('content-type') ?? '';
+  if (!ctype.includes('text/event-stream') || !res.body) {
+    const raw = await res.text();
+    const json = JSON.parse(raw) as {
+      choices?: { message?: { content?: string } }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    return {
+      text: json.choices?.[0]?.message?.content ?? '',
+      inputTokens: typeof json.usage?.prompt_tokens === 'number' ? json.usage.prompt_tokens : null,
+      outputTokens: typeof json.usage?.completion_tokens === 'number' ? json.usage.completion_tokens : null,
+    };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let text = '';
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        const chunk = JSON.parse(payload) as {
+          choices?: { delta?: { content?: string } }[];
+          usage?: { prompt_tokens?: number; completion_tokens?: number };
+        };
+        const piece = chunk.choices?.[0]?.delta?.content;
+        if (typeof piece === 'string') text += piece;
+        if (typeof chunk.usage?.prompt_tokens === 'number') inputTokens = chunk.usage.prompt_tokens;
+        if (typeof chunk.usage?.completion_tokens === 'number') outputTokens = chunk.usage.completion_tokens;
+      } catch {
+        // 忽略非 JSON 心跳帧
+      }
+    }
+  }
+  return { text, inputTokens, outputTokens };
 }
 
 export function extractPythonScript(raw: string): string {
