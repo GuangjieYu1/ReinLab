@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type pg from "pg";
+import sharp from "sharp";
 import { createHash, randomUUID } from "node:crypto";
 import { canonical } from "../api/context";
 import { ApiFailure } from "../api/errors";
@@ -9,8 +10,9 @@ import { paperHandle } from "../mcp/papers";
 import { announceDossierChanged, nameFromPaper, publishAccountEvent } from "../dossier/service";
 import { applyOps, loadPlan, readPlan, stopCenter, weatherView, type OpsOutcome } from "../explore/service";
 import { createProfile, deleteProfile, listProfiles, updateProfile } from "../explore/profiles";
-import { addWebRef, fetchWebRef, listRefs, updateRefBinding, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
-import { readExploreLink, searchSocialPosts } from "../explore/link-reader";
+import { addWebRef, fetchWebRef, listRefs, readRefImage, removeRef, updateRefBinding, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
+import { detectLinkReaderStatus, readExploreLink, searchSocialPosts } from "../explore/link-reader";
+import type { ExploreSwarmBridge } from "./delegation-api";
 import { reviewTool, REVIEW_TOOLS } from "../explore/review-tools";
 import { cameraPointOf, computeStopLight2For, loadScene } from "../explore/light-job";
 import type { PhotoStore } from "../explore/photo-store";
@@ -189,8 +191,12 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "usage",
     "book",
     "ref_add",
+    "ref_view",
+    "ref_remove",
     "read_link",
     "social_search",
+    "link_status",
+    "swarm_delegate",
     "places",
     "route",
     "light",
@@ -281,6 +287,8 @@ export type KernelToolDependencies = {
   photoReader?: PhotoReader;
   /** 看图计价的峰值费率。 */
   reviewPricing?: { inputPerMillion: number; outputPerMillion: number };
+  /** 探索台跨台委托群研桥（启动与查询，同页面「+ 群研找机位」一致）。 */
+  exploreSwarm?: ExploreSwarmBridge;
   /** 建筑场景 + 双位置受光（B4）的取数通道与缓存。 */
   lightOptions?: import("../explore/light-job").LightJobOptions;
   /** 抓取通道：缺省用真实 fetch。 */
@@ -511,6 +519,7 @@ export function registerKernelTools(
               ...(dependencies.photoStore ? { photoStore: dependencies.photoStore } : {}),
               ...(dependencies.photoReader ? { photoReader: dependencies.photoReader } : {}),
               ...(dependencies.reviewPricing ? { reviewPricing: dependencies.reviewPricing } : {}),
+              ...(dependencies.exploreSwarm ? { exploreSwarm: dependencies.exploreSwarm } : {}),
               ...(dependencies.lightOptions ? { lightOptions: dependencies.lightOptions } : {}),
             },
           );
@@ -962,6 +971,7 @@ async function exploreTool(
     photoStore?: PhotoStore;
     photoReader?: PhotoReader;
     reviewPricing?: { inputPerMillion: number; outputPerMillion: number };
+    exploreSwarm?: ExploreSwarmBridge;
     /** 建筑场景 + 双位置受光（B4）：取数通道与缓存。 */
     lightOptions?: import("../explore/light-job").LightJobOptions;
   } = {},
@@ -1033,10 +1043,22 @@ async function exploreTool(
     if (!stop) throw new ApiFailure("STOP_NOT_FOUND", 404, "计划里还没有停留点，先加一个机位再来取建筑。");
     if (!deps.lightOptions)
       throw new ApiFailure("SCENE_UNAVAILABLE", 503, "建筑数据通道没配置，这次取不到场景。");
-    const loaded = await loadScene(deps.lightOptions, { at: cameraPointOf(stop) });
+    const refresh = Boolean(args.refresh);
+    const loaded = await loadScene(deps.lightOptions, { at: cameraPointOf(stop), ...(refresh ? { refresh: true } : {}) });
     const scene = loaded.scene;
-    const heights = { tag: 0, levels: 0, unknown: 0 };
-    for (const building of scene.buildings) heights[building.heightSource] += 1;
+    if (refresh) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.scene",
+        dossierId: input.dossier,
+        stopId: stop.id,
+        sceneId: scene.id,
+        status: scene.coverage.status,
+      });
+    }
+    const heights: Record<string, number> = { tag: 0, levels: 0, gba: 0, manual: 0, unknown: 0 };
+    for (const building of scene.buildings) {
+      heights[building.heightSource] = (heights[building.heightSource] ?? 0) + 1;
+    }
     return {
       status: 200,
       body: {
@@ -1053,10 +1075,11 @@ async function exploreTool(
           buildings: scene.buildings.length,
           heightSources: heights,
           cached: loaded.cached,
+          refreshed: refresh,
           note:
             scene.coverage.status === "empty"
               ? "这一圈没有建筑几何；空查询不代表现场没有楼。"
-              : "高度来源：tag 用 height 标签、levels 是层数 ×3 m、unknown 只画轮廓不参与遮挡判断。",
+              : "高度来源：tag 用 height 标签、gba 为 GlobalBuildingAtlas LoD1 卫星反演、levels 是层数 ×3 m、manual 为手动补高、unknown 只画轮廓不参与遮挡判断。",
         },
       },
     };
@@ -1346,7 +1369,182 @@ async function exploreTool(
     const res = await searchSocialPosts({ platform, query, limit });
     return { status: 200, body: { result: res } };
   }
+  if (input.tool === "link_status") {
+    const status = await detectLinkReaderStatus();
+    return { status: 200, body: { result: status } };
+  }
+  if (input.tool === "swarm_delegate") {
+    if (!deps.exploreSwarm)
+      throw new ApiFailure("SWARM_UNAVAILABLE", 503, "当前服务未启用群研通道。");
+    const action = args.action === "status" ? "status" : "start";
+    if (action === "status") {
+      const delegationId = typeof args.delegationId === "string" && args.delegationId.trim() ? args.delegationId.trim() : undefined;
+      const out = await deps.exploreSwarm.status({
+        account: input.account,
+        dossierId: input.dossier,
+        ...(delegationId ? { delegationId } : {}),
+      });
+      return { status: 200, body: { result: out } };
+    }
+    const question = String(args.question ?? "").trim();
+    if (question.length < 2) throw new ApiFailure("INVALID_INPUT", 400, "启动群研必须给出具体调研问题（question）。");
+    const started = await deps.exploreSwarm.start({
+      account: input.account,
+      dossierId: input.dossier,
+      question,
+      ...(typeof args.background === "string" && args.background.trim() ? { background: args.background.trim() } : {}),
+      ...(typeof args.expected === "string" && args.expected.trim() ? { expected: args.expected.trim() } : {}),
+      ...(typeof args.constraints === "string" && args.constraints.trim() ? { constraints: args.constraints.trim() } : {}),
+      idempotencyKey: `agent:${input.run}:${question.slice(0, 48)}`,
+    });
+    return {
+      status: 200,
+      body: {
+        result: {
+          ok: true,
+          ...started,
+          note: "轻量 3 路群研已启动并在后台自动推进，页面左侧「群研调研」可实时查看；稍后可调用 explore_swarm_delegate(action='status') 读取核实结论与导演简报。",
+        },
+      },
+    };
+  }
+  if (input.tool === "ref_view") {
+    if (!deps.storage) throw new ApiFailure("STORAGE_UNAVAILABLE", 503, "参考图存储还没准备好。");
+    if (!deps.photoReader)
+      throw new ApiFailure("REF_VISION_UNAVAILABLE", 503, "当前未配置视觉读图模型，无法看参考图内容。");
+    const allRefs = await listRefs(client, input.account, input.dossier);
+    const wantedIds = Array.isArray(args.refIds)
+      ? args.refIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 6)
+      : typeof args.refId === "string" && args.refId.trim()
+        ? [args.refId.trim()]
+        : [];
+    const stopFilter = typeof args.stopId === "string" && args.stopId.trim() ? args.stopId.trim() : null;
+    const picked = wantedIds.length
+      ? wantedIds.map((id) => allRefs.find((r) => r.id === id)).filter((r): r is NonNullable<typeof r> => Boolean(r))
+      : stopFilter
+        ? allRefs.filter((r) => r.stopId === stopFilter).slice(0, 6)
+        : allRefs.slice(-6);
+    if (!picked.length) throw new ApiFailure("REF_NOT_FOUND", 404, "没找到可查看的参考图。");
+    const images: Array<{ photoId: string; data: string; mimeType: string; label: string }> = [];
+    const metaById = new Map<string, (typeof picked)[number]>();
+    for (const ref of picked) {
+      if (!ref.image) continue;
+      const loaded = await readRefImage(client, deps.storage, {
+        account: input.account,
+        dossier: input.dossier,
+        id: ref.id,
+      }).catch(() => null);
+      if (!loaded) continue;
+      const thumb = await sharp(loaded.bytes)
+        .resize(768, 768, { fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 78 })
+        .toBuffer()
+        .catch(() => loaded.bytes);
+      images.push({
+        photoId: ref.id,
+        data: thumb.toString("base64"),
+        mimeType: "image/jpeg",
+        label: `${ref.page?.title ?? ref.platform ?? "参考图"}${ref.stopId ? ` (已绑 stopId=${ref.stopId})` : ""}`,
+      });
+      metaById.set(ref.id, ref);
+    }
+    if (!images.length) throw new ApiFailure("REF_NOT_FOUND", 404, "这些参考图都没有本地图片副本可看。");
+    const ask =
+      typeof args.ask === "string" && args.ask.trim()
+        ? args.ask.trim()
+        : "逐张简要描述每张参考图实际拍到了什么地点/建筑/景物/人物构图；如果某张图明显是无关杂图（漫画、微信聊天截图、纯广告、UI 截图、二维码等），请务必在描述开头写明「【疑似杂图】」，便于我决定删掉还是绑定到对应机位。";
+    const viewed = await deps.photoReader({
+      images,
+      photoIds: images.map((i) => i.photoId),
+      ask,
+    });
+    return {
+      status: 200,
+      body: {
+        result: {
+          refIds: images.map((i) => i.photoId),
+          items: images.map((img) => {
+            const obs = viewed.observations.find((o) => o.photoId === img.photoId);
+            const meta = metaById.get(img.photoId);
+            const text = obs?.notes ?? viewed.summary ?? "";
+            return {
+              refId: img.photoId,
+              stopId: meta?.stopId ?? null,
+              pageTitle: meta?.page?.title ?? null,
+              platform: meta?.platform ?? null,
+              observation: obs ?? null,
+              looksIrrelevant: /(疑似杂图|漫画|聊天截图|微信|广告|无关)/i.test(text),
+            };
+          }),
+          summary: viewed.summary,
+        },
+      },
+    };
+  }
+  if (input.tool === "ref_remove") {
+    const ids = Array.isArray(args.refIds)
+      ? args.refIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 30)
+      : typeof args.refId === "string" && args.refId.trim()
+        ? [args.refId.trim()]
+        : [];
+    if (!ids.length) throw new ApiFailure("INVALID_INPUT", 400, "请给出要删除的参考图 refIds（数组）或 refId。");
+    const removed: string[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      try {
+        await removeRef(client, deps.storage, { account: input.account, dossier: input.dossier, id });
+        removed.push(id);
+      } catch {
+        missing.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
+    }
+    return { status: 200, body: { result: { removed, missing } } };
+  }
   if (input.tool === "ref_add") {
+    // 0) 批量绑定已有参考图到对应机位（18 张图一次调用完成，避免循环 18 轮）
+    if (Array.isArray(args.bindings) && args.bindings.length > 0) {
+      const updatedRefs: Array<{ id: string; stopId: string | null; kind: string }> = [];
+      const failed: Array<{ refId: string; reason: string }> = [];
+      for (const raw of args.bindings.slice(0, 30)) {
+        const rid = typeof raw?.refId === "string" ? raw.refId.trim() : "";
+        if (!rid) continue;
+        try {
+          const ref = await updateRefBinding(client, {
+            account: input.account,
+            dossier: input.dossier,
+            id: rid,
+            ...(raw.kind === "same-spot" || raw.kind === "style" ? { kind: raw.kind } : { kind: "same-spot" }),
+            ...(raw.stopId !== undefined ? { stopId: typeof raw.stopId === "string" && raw.stopId ? raw.stopId : null } : {}),
+          });
+          updatedRefs.push({ id: ref.id, stopId: ref.stopId ?? null, kind: ref.kind });
+        } catch (err) {
+          failed.push({ refId: rid, reason: String((err as Error)?.message ?? err).slice(0, 80) });
+        }
+      }
+      if (updatedRefs.length > 0) {
+        publishAccountEvent(input.account, "exploration", {
+          type: "explore.refs",
+          dossierId: input.dossier,
+        });
+      }
+      return {
+        status: 200,
+        body: {
+          result: {
+            updatedCount: updatedRefs.length,
+            updatedRefs,
+            ...(failed.length ? { failed } : {}),
+            stopIds: [...new Set(updatedRefs.map((r) => r.stopId).filter((s): s is string => Boolean(s)))],
+          },
+        },
+      };
+    }
     // 1) 给用户已经拖进来的参考图改标记（style → same-spot）或绑定到某个停留点，免重复下载
     const existingRefId = typeof args.refId === "string" ? args.refId.trim() : "";
     if (existingRefId) {
@@ -1711,6 +1909,7 @@ async function exploreTool(
       }),
     ),
   ];
+  const conflicts = outcome.plan.conflicts ?? [];
   return {
     status: 200,
     body: {
@@ -1720,6 +1919,12 @@ async function exploreTool(
         applied: outcome.applied,
         pending: null,
         stopIds,
+        conflicts,
+        ...(conflicts.length > 0
+          ? {
+              conflictNote: `当前计划存在 ${conflicts.length} 条转场/时段冲突，建议顺手微调对应停留点窗口消掉红字提示。`,
+            }
+          : {}),
       },
     },
     publish: outcome.applied.length ? { kind: "ops", outcome } : undefined,

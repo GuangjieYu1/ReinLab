@@ -277,9 +277,10 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_scene",
         description:
-          "取停留点周围 1 km 的真实建筑场景（OpenStreetMap building / building:part）：楼块轮廓、高度来源（tag=height 标签、levels=层数×3 m、unknown 只画轮廓不参与遮挡）、覆盖状态 ok/partial/empty/failed。空查询不代表现场没有楼；楼高缺失时不能当成没遮挡。只给统计，不给整份几何（几何由页面白模用）。",
+          "取停留点周围 1 km 的真实建筑场景（OpenStreetMap + GlobalBuildingAtlas LoD1 卫星反演楼高）：楼块轮廓、高度来源（tag=height 标签、gba=卫星反演、levels=层数×3 m、manual=手动补高、unknown 只画轮廓不参与遮挡）、覆盖状态 ok/partial/empty/failed。传 refresh: true 可强制重拉并补全卫星楼高、同时通知页面刷新白模。空查询不代表现场没有楼；楼高缺失时不能当成没遮挡。",
         parameters: {
           stopId: { type: "string", description: "哪个停留点；不传就用第一个已确认的点。" },
+          refresh: { type: "boolean", description: "是否强制跳过缓存重新拉取并补全卫星楼高（默认 false）。" },
         },
         output,
         async execute(args) {
@@ -441,12 +442,84 @@ export function apply(ctx, config) {
 
     register(
       defineTool({
+        name: "explore_link_status",
+        description:
+          "自检本机多平台社媒/外链读取通道的健康状态：OpenCLI（Chrome Browser Bridge 扩展是否连通）、真实 Chrome CDP（9222/远程调试是否开启）、gallery-dl、yt-dlp 以及本地素材浏览器已登录域名。遇到读链接失败或用户询问通道状态时用它一眼定位断点。",
+        parameters: {},
+        output,
+        async execute() {
+          return unwrap(await call("explore", "link_status", {}));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_swarm_delegate",
+        description:
+          "直接从对话启动或查询「群研调研」（轻量 3 路并行调研：官方规则与国内气象 / 实拍机位与可抓取实景图 / 坐标与光影几何，和页面左侧「+ 群研找机位」按钮走同一条链路）。当用户明确要求「交给群研查/核实有没有关门、收费、差评或深度找机位」时传 action:'start' 与 question；要查看进度、结论或导演简报时传 action:'status'。",
+        parameters: {
+          action: { type: "string", description: "start（启动群研，默认）| status（查询当前档案群研进度与结论）。" },
+          question: { type: "string", description: "action='start' 时必填：要群研核实或深度调研的问题。" },
+          background: { type: "string", description: "可选补充背景（服务端会自动附带当前目的地、日期、模特、器材与已有停留点）。" },
+          expected: { type: "string", description: "可选期望产出，例如「逐点核实冬季是否关门、收费、最近差评与备选」。" },
+          constraints: { type: "string", description: "可选约束条件。" },
+          delegationId: { type: "string", description: "action='status' 时可选：只查某一条委托。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "swarm_delegate", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_ref_view",
+        description:
+          "用视觉模型实际看一眼档案里的参考图（每次最多 6 张），核对画面内容到底是什么地标/景物、有没有抓进无关杂图（漫画、聊天截图、广告等），避免盲绑错图。传 refIds 数组（或 stopId 查看某机位已绑的图）。",
+        parameters: {
+          refIds: { type: "array", items: { type: "string" }, description: "要查看的参考图 id 列表（最多 6 张）。" },
+          refId: { type: "string", description: "单张参考图 id（可选）。" },
+          stopId: { type: "string", description: "可选：看某个停留点已绑定的参考图。" },
+          ask: { type: "string", description: "可选：想让视觉模型重点核对什么。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "ref_view", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_ref_remove",
+        description:
+          "从这份档案中删除抓错、重复或无关的参考图（会同时通知页面立刻刷新）。清理杂图或替换旧图时使用。",
+        parameters: {
+          refIds: { type: "array", items: { type: "string" }, description: "要删除的参考图 id 列表（最多 30 张）。" },
+          refId: { type: "string", description: "单张参考图 id（可选）。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "ref_remove", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
         name: "explore_ref_add",
         description:
-          "把网上找到的参考图收进这份档案，或把用户刚上传/拖进来的参考图（传 refId）改标为同机位实拍并绑到停留点。服务端抄一份副本（页面和计划书都能稳定显示），同时保留原网页、作者、平台和出处时间。拿不到图时只记来源并告诉你原因，这时照实跟用户说「只有链接」，不要拿别的图顶替。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
+          "把网上找到的参考图收进这份档案，或把已有参考图绑定到停留点（支持单张 refId，也支持 bindings 数组一次批量绑定最多 30 张）。服务端抄一份副本并实时刷新页面。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
         parameters: {
-          url: { type: "string", description: "图片地址或带图的网页地址（http/https）；改已有参考图时可不传，改传 refId。" },
-          refId: { type: "string", description: "可选：用户已上传/拖进来的参考图 id（用来把它改标为 same-spot 并绑到 stopId）。" },
+          url: { type: "string", description: "图片地址或带图的网页地址（http/https）；改/绑已有参考图时可不传，改传 refId 或 bindings。" },
+          refId: { type: "string", description: "可选：单张已有参考图 id（用来把它改标为 same-spot 并绑到 stopId）。" },
+          bindings: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+            description: '可选：批量绑定数组，例如 [{"refId":"...","stopId":"...","kind":"same-spot"}]（一次最多 30 张）。',
+          },
           kind: { type: "string", description: "same-spot | style。" },
           stopId: { type: "string", description: "关联到哪个停留点（可选）。" },
           author: { type: "string", description: "作者，知道才填。" },

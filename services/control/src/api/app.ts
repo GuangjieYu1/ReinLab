@@ -350,6 +350,7 @@ export async function createApp(options: {
           }
         : {}),
     });
+  let exploreSwarm: import("./delegation-api").ExploreSwarmBridge | undefined;
   if (options.swarm) {
     registerSwarmApi(app, {
       db: database,
@@ -360,7 +361,7 @@ export async function createApp(options: {
       ...(options.settings ? { settings: options.settings } : {}),
     });
     // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催 / 导演简报综合 / 一键落图。
-    registerDelegationApi(app, database, options.swarm, options.kernel, {
+    exploreSwarm = registerDelegationApi(app, database, options.swarm, options.kernel, {
       ...(options.delegationModels ? { models: options.delegationModels } : {}),
       ...(options.exploreStorage ? { exploreStorage: options.exploreStorage } : {}),
       publishExplore: (account, outcome) => publishOps(account, outcome),
@@ -398,6 +399,7 @@ export async function createApp(options: {
       ...(options.photoReader ? { photoReader: options.photoReader } : {}),
       ...(photoStore ? { photoStore } : {}),
       ...(options.reviewPricing ? { reviewPricing: options.reviewPricing } : {}),
+      ...(exploreSwarm ? { exploreSwarm } : {}),
       // 白模 / 楼影工具：同一份场景缓存与取数通道。
       lightOptions: {
         db: database,

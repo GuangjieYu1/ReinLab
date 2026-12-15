@@ -54,6 +54,33 @@ export type DelegationApiExtras = {
   publishExplore?: (account: string, outcome: OpsOutcome) => void;
 };
 
+export type ExploreSwarmBridge = {
+  start: (input: {
+    account: string;
+    dossierId: string;
+    question: string;
+    background?: string;
+    expected?: string;
+    constraints?: string;
+    idempotencyKey?: string;
+  }) => Promise<{ delegationId: string; researchDossierId: string; runId: string; state: string }>;
+  status: (input: { account: string; dossierId: string; delegationId?: string }) => Promise<{
+    items: Array<{
+      id: string;
+      state: string;
+      question: string;
+      runId: string | null;
+      researchDossierId: string | null;
+      createdAt: string;
+      claimsCount?: number;
+      evidenceCount?: number;
+      runState?: string | null;
+      brief?: ExploreSwarmBrief | null;
+      reportExcerpt?: string | null;
+    }>;
+  }>;
+};
+
 /** 跨台委托（契约 §6）。首个源台：探索台（exploration）。 */
 export function registerDelegationApi(
   app: Hono<ApiEnv>,
@@ -61,7 +88,7 @@ export function registerDelegationApi(
   swarm: SwarmService,
   kernel?: KernelService,
   extras?: DelegationApiExtras,
-) {
+): ExploreSwarmBridge {
   const driveState = new Map<string, AutoDriveState>();
   const confirming = new Set<string>();
   const briefLocks = new Map<string, Promise<ExploreSwarmBrief>>();
@@ -622,6 +649,87 @@ export function registerDelegationApi(
       return { status: 200 as const, body: outcome };
     });
   });
+
+  // 给探索台旅拍搭档（kernel-tools）直接复用：与页面「+ 群研找机位」按钮走同一套创建、自动放行、轮询与简报链路。
+  return {
+    start: async (input) => {
+      const planSummary = await buildPlanSummary(input.account, input.dossierId);
+      const mergedBg = [planSummary, input.background?.trim()].filter(Boolean).join("\n\n");
+      const created = await createDelegation(
+        db,
+        input.account,
+        {
+          fromBench: "exploration",
+          fromDossierId: input.dossierId,
+          question: input.question,
+          ...(mergedBg ? { background: mergedBg } : {}),
+          materials: [],
+          ...(input.expected ? { expected: input.expected } : {}),
+          ...(input.constraints ? { constraints: input.constraints } : {}),
+        },
+        input.idempotencyKey || `agent:${input.dossierId}:${Date.now()}`,
+      );
+      const confirmed = await confirmDelegation(
+        db,
+        input.account,
+        created.id,
+        async (researchDossierId, question) => {
+          const started = await swarm.start(input.account, researchDossierId, question);
+          return { runId: started.runId };
+        },
+        async (client, acct, dossierInput) => {
+          const dossier = await createDossier(client, acct, dossierInput, "agent");
+          return { id: String(dossier.id) };
+        },
+      );
+      ensurePoller(input.account, created.id);
+      return {
+        delegationId: created.id,
+        researchDossierId: confirmed.researchDossierId,
+        runId: confirmed.runId,
+        state: confirmed.state,
+      };
+    },
+    status: async (input) => {
+      const all = await listDelegations(db, input.account, {
+        fromDossierId: input.dossierId,
+        limit: 10,
+      });
+      const picked = input.delegationId ? all.filter((x) => x.id === input.delegationId) : all.slice(0, 5);
+      const items = await Promise.all(
+        picked.map(async (item) => {
+          let claimsCount: number | undefined;
+          let evidenceCount: number | undefined;
+          let runState: string | null = null;
+          let reportExcerpt: string | null = null;
+          if (item.runId) {
+            const snap = await swarm.snapshot(input.account, item.runId).catch(() => null);
+            if (snap) {
+              claimsCount = snap.claims.length;
+              evidenceCount = snap.evidence.length;
+              runState = snap.run.state;
+              if (snap.report?.body) reportExcerpt = snap.report.body.slice(0, 1200);
+            }
+          }
+          const brief = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null;
+          return {
+            id: item.id,
+            state: item.state,
+            question: String((item.request as { question?: unknown })?.question ?? ""),
+            runId: item.runId,
+            researchDossierId: item.researchDossierId,
+            createdAt: item.createdAt,
+            ...(claimsCount !== undefined ? { claimsCount } : {}),
+            ...(evidenceCount !== undefined ? { evidenceCount } : {}),
+            ...(runState ? { runState } : {}),
+            ...(brief ? { brief } : {}),
+            ...(reportExcerpt ? { reportExcerpt } : {}),
+          };
+        }),
+      );
+      return { items };
+    },
+  };
 }
 
 /** 把群研的结果写成源档案里的结果卡（同一 id 重复回调只更新版本）。 */
