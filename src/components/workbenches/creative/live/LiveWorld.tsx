@@ -620,6 +620,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
                 readOnly={readOnly}
                 hasWork={works.length > 0}
                 onPickPlace={id => pick({ kind: 'place', id })}
+                onFocusPlace={id => setSel({ kind: 'place', id })}
                 onPickPerson={id => pick({ kind: 'person', id })}
                 onPickEvent={id => pick({ kind: 'event', id })}
                 onPickRule={id => pick({ kind: 'rule', id })}

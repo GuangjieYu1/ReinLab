@@ -15,6 +15,7 @@ type Props = {
   readOnly: boolean;
   hasWork: boolean;
   onPickPlace: (placeId: string) => void;
+  onFocusPlace?: (placeId: string) => void;
   onPickPerson: (personId: string) => void;
   onPickEvent: (eventId: string) => void;
   onPickRule: (ruleId: string) => void;
@@ -74,7 +75,7 @@ const PHASE_ZH: Record<string, string> = {
 
 export default function WorldBibleWall({
   adapter, snap, portraits, readOnly, hasWork,
-  onPickPlace, onPickPerson, onPickEvent, onPickRule, onCreateEntity, onGoVideo, onReload,
+  onPickPlace, onFocusPlace, onPickPerson, onPickEvent, onPickRule, onCreateEntity, onGoVideo, onReload,
 }: Props) {
   const places = snap.entities.filter(e => e.kind === 'place');
   const persons = snap.entities.filter(e => e.kind === 'person');
@@ -424,7 +425,7 @@ export default function WorldBibleWall({
                       {bs && <em className="is-blender" title={`原件 ${bs.sourcePolyCount.toLocaleString()} 面`}>Blender v{bs.version}</em>}
                       <button
                         className="cw-wall-refbtn"
-                        onClick={e => { e.stopPropagation(); if (refsCount > 0) setGalleryTarget(place.id); else openScoutFor(place.id); }}
+                        onClick={e => { e.stopPropagation(); onFocusPlace?.(place.id); if (refsCount > 0) setGalleryTarget(place.id); else openScoutFor(place.id); }}
                       >
                         实景参考 {refsCount} 张
                       </button>
@@ -434,12 +435,12 @@ export default function WorldBibleWall({
                       <button
                         className="rh-btn"
                         title={hasWork ? '切到 03 分镜定位该地点' : '请先在 02 正文建一部作品'}
-                        onClick={e => { e.stopPropagation(); onGoVideo(place.id); }}
+                        onClick={e => { e.stopPropagation(); onFocusPlace?.(place.id); onGoVideo(place.id); }}
                       >
                         去 03 拍戏
                       </button>
                       {!readOnly && (
-                        <button className="rh-btn" onClick={e => { e.stopPropagation(); openScoutFor(place.id); }}>
+                        <button className="rh-btn" onClick={e => { e.stopPropagation(); onFocusPlace?.(place.id); openScoutFor(place.id); }}>
                           采景 / 上传
                         </button>
                       )}

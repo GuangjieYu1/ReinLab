@@ -156,6 +156,8 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 作者点过「跳过」的花钱确认卡不要擅自补做，除非作者明确重新要求。
 - 拆解视频支持全五轨（含运镜 camera，后端自动算光流，以及默认本机 Kimodo 3D 动作）；若素材体检报没检出单机位完整人物（0 费中止），直接告诉作者换单机位实拍片段。
 - 绑镜头资产、录预演或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号；作者想「整场一起录预演 → 出草稿 → 拼成片」时，依次调 record_scene_previews（零费）→ generate_take（可传 allShots:true 或 shotIds[] 批量出片并自动选片）→ cut_scene（零费拼成片）。
+- 作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。
+- 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
 };
 
@@ -297,7 +299,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
-  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', inspect_place_refs: '看实景参考',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -1108,6 +1110,22 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
         maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，最多 20）' },
         maxCostCny: { type: 'number', description: 'VLM 视觉归类预算上限（元），默认 0 表示免费降级归类' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_place_refs',
+    description:
+      '直读指定地点（不填则默认当前左画布选中地点）已入库的实景参考图（place.refs），直接读取原图并提炼 3D 建模所需的建筑形态/材质/比例/布局拆解（几秒返回，远快于全页 look）；也可顺带传 jobId 查询群研采景实时进度。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '可选：地点 id 或地点名；不填默认取当前左画布选中地点' },
+        question: { type: 'string', description: '可选：想重点从实景参考图里确认的建筑/布局/材质问题' },
+        maxImages: { type: 'number', description: '可选：最多分析几张参考图（默认 3，最多 4）' },
+        jobId: { type: 'string', description: '可选：查询刚派出的 scout_real_location 采景任务进度' },
+        includeVisual: { type: 'boolean', description: '可选：是否调用视觉模型读图拆解，默认 true' },
       },
       additionalProperties: false,
     },
@@ -2402,6 +2420,7 @@ export async function runTool(
     case 'blender_build_scene':
     case 'blender_render_preview':
     case 'scout_real_location':
+    case 'inspect_place_refs':
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':
@@ -2952,6 +2971,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   blender_build_scene: 180_000,
   blender_render_preview: 360_000,
   scout_real_location: 60_000,
+  inspect_place_refs: 90_000,
   record_scene_previews: 360_000,
   cut_scene: 120_000,
   vault_decompose_video: 1_200_000,

@@ -42,7 +42,7 @@ export function apply(ctx, config) {
           : "advisor";
   const call = async (tool, args) => {
     const token = await readToken(config);
-    const idempotent = tool === "focus_canvas" || tool === "vault_browse" || tool === "read_world" || tool === "read_novel" || tool === "read_stage";
+    const idempotent = tool === "focus_canvas" || tool === "vault_browse" || tool === "read_world" || tool === "read_novel" || tool === "read_stage" || tool === "inspect_place_refs";
     let response;
     for (let attempt = 0; attempt < (idempotent ? 2 : 1); attempt += 1) {
       try {
@@ -95,8 +95,8 @@ export function apply(ctx, config) {
         output,
         ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
         async execute(args) {
-          // 看板截图：控制面把 PNG 一起回来，这里交附件服务换成图片块，模型直接看图。
-          const payload = { ...(args ?? {}), ...(config.directImage && tool.name === "look" ? { __directImage: true } : {}) };
+          // 看板截图 / 实景参考图：控制面把图片一起回来，这里交附件服务换成图片块，模型直接看图。
+          const payload = { ...(args ?? {}), ...(config.directImage && (tool.name === "look" || tool.name === "inspect_place_refs") ? { __directImage: true } : {}) };
           const result = await call(tool.name, payload);
           if (result.error) return { error: result.error };
           if (result.image && result.image.base64) {
