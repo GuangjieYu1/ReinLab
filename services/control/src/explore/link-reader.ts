@@ -578,30 +578,83 @@ async function extractFromPage(
 
   const finalUrl = page.url();
   const extracted = await page.evaluate(() => {
+    const isXhs = location.hostname.toLowerCase().includes("xiaohongshu.com");
+    const imgs: string[] = [];
+    const pushImg = (raw: string) => {
+      const normalized = raw.startsWith("//") ? `https:${raw}` : raw.replace(/^http:\/\//i, "https://");
+      if (!/^https?:\/\//i.test(normalized)) return;
+      if (/(?:avatar|logo|icon|qrcode|emoji|badge)/i.test(normalized)) return;
+      if (!imgs.includes(normalized)) imgs.push(normalized);
+    };
+
+    let xhsTitle = "";
+    let xhsAuthor = "";
+    let xhsDesc = "";
+    if (isXhs) {
+      try {
+        const state: any = (window as any).__INITIAL_STATE__;
+        const detailMap = state?.note?.noteDetailMap;
+        if (detailMap && typeof detailMap === "object") {
+          const noteId = /\/(?:explore|discovery\/item)\/([a-f0-9]+)/i.exec(location.pathname)?.[1] ?? "";
+          const entry = (noteId && detailMap[noteId]) || Object.values(detailMap).find((v: any) => v?.note?.imageList?.length);
+          const note = (entry as any)?.note;
+          if (note) {
+            xhsTitle = String(note.title ?? "").trim();
+            xhsDesc = String(note.desc ?? "").trim();
+            xhsAuthor = String(note.user?.nickname ?? "").trim();
+            if (Array.isArray(note.imageList)) {
+              for (const item of note.imageList) {
+                const candidate =
+                  item?.urlDefault ||
+                  item?.urlPre ||
+                  (Array.isArray(item?.infoList) ? (item.infoList.find((x: any) => x?.imageScene === "WB_DFT")?.url || item.infoList[0]?.url) : "");
+                if (typeof candidate === "string" && candidate) pushImg(candidate);
+                if (imgs.length >= 20) break;
+              }
+            }
+          }
+        }
+      } catch {
+        // fallback to scoped DOM below
+      }
+    }
+
     const title =
+      xhsTitle ||
       document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
-      document.querySelector("h1, #detail-title, .title")?.textContent ||
+      document.querySelector("#detail-title, h1, .title")?.textContent ||
       document.title ||
       "";
     const author =
-      document.querySelector(".author-wrapper .username, .user-name, [class*='author'] a, meta[name='author']")?.textContent ||
+      xhsAuthor ||
+      document.querySelector("#noteContainer .author-wrapper .username, .author-wrapper .username, .user-name, [class*='author'] a, meta[name='author']")?.textContent ||
       document.querySelector("meta[name='author']")?.getAttribute("content") ||
       "";
     const noteEl =
       document.querySelector("#detail-desc, .note-content, .desc, article, main") ?? document.body;
-    const bodyText = (noteEl?.textContent || document.body?.innerText || "").replace(/\s+\n/g, "\n").trim();
+    const bodyText = xhsDesc || (noteEl?.textContent || document.body?.innerText || "").replace(/\s+\n/g, "\n").trim();
     const fullVisible = (document.body?.innerText || "").slice(0, 2000);
-    const imgs: string[] = [];
-    for (const img of Array.from(document.querySelectorAll("img"))) {
-      const src = img.currentSrc || img.getAttribute("src") || img.getAttribute("data-src") || "";
-      if (!/^https?:\/\//i.test(src)) continue;
-      const rect = img.getBoundingClientRect();
-      const w = Math.max(img.naturalWidth || 0, rect.width || 0);
-      const h = Math.max(img.naturalHeight || 0, rect.height || 0);
-      if (w < 240 || h < 180) continue;
-      if (/(?:avatar|logo|icon|qrcode|emoji|badge)/i.test(src)) continue;
-      if (!imgs.includes(src)) imgs.push(src);
-      if (imgs.length >= 20) break;
+
+    // 若 __INITIAL_STATE__ 没拿到原帖图：严格限定在主帖容器内抓图，绝不抓背景推荐流/侧边栏无关图片
+    if (imgs.length === 0) {
+      const scopedNodes = isXhs
+        ? Array.from(
+            document.querySelectorAll(
+              "#noteContainer .swiper-slide:not(.swiper-slide-duplicate) img, .media-container .swiper-slide:not(.swiper-slide-duplicate) img, .note-slider-img, #noteContainer .img-container img",
+            ),
+          )
+        : Array.from(document.querySelectorAll("article img, main img"));
+      const pool = scopedNodes.length > 0 ? scopedNodes : isXhs ? [] : Array.from(document.querySelectorAll("img"));
+      for (const img of pool) {
+        const src = (img as HTMLImageElement).currentSrc || img.getAttribute("src") || img.getAttribute("data-src") || "";
+        if (!/^https?:\/\//i.test(src)) continue;
+        const rect = img.getBoundingClientRect();
+        const w = Math.max((img as HTMLImageElement).naturalWidth || 0, rect.width || 0);
+        const h = Math.max((img as HTMLImageElement).naturalHeight || 0, rect.height || 0);
+        if (w < 240 || h < 180) continue;
+        pushImg(src);
+        if (imgs.length >= 20) break;
+      }
     }
     return {
       title: title.trim().slice(0, 180),
