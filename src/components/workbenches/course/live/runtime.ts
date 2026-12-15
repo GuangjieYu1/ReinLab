@@ -6,6 +6,37 @@
 import type { LiveCurriculumAdapter } from "../../../../data/curriculum-live";
 import type { ResumePoint } from "../../../dossier/adapter";
 
+export interface TutorWhiteboardNode {
+  id: string;
+  shape: 'rect' | 'ellipse' | 'diamond' | 'note' | 'text';
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: 'ink' | 'accent' | 'green' | 'blue' | 'red' | 'amber';
+  dashed?: boolean;
+}
+
+export interface TutorWhiteboardEdge {
+  from: string;
+  to: string;
+  label?: string;
+  color?: 'ink' | 'accent' | 'green' | 'blue' | 'red' | 'amber';
+  dashed?: boolean;
+}
+
+export interface TutorWhiteboardSpec {
+  id: string;
+  title: string;
+  reason: string;
+  caption?: string;
+  nodes: TutorWhiteboardNode[];
+  edges: TutorWhiteboardEdge[];
+  drawioXml?: string;
+  updatedAt: string;
+}
+
 export interface CurriculumUiState {
   step: number;
   reach: Record<1 | 2 | 3 | 4, boolean>;
@@ -18,6 +49,7 @@ export interface CurriculumUiState {
 export interface CurriculumRuntimeHandle {
   goStep: (step: number) => void;
   switchModel: (id: string) => void;
+  askFromWhiteboard: (prompt: string, boardContext?: string) => void;
   destroy: () => void;
 }
 
@@ -29,6 +61,10 @@ export interface CurriculumMountOptions {
   onPosition?: (p: ResumePoint) => void;
   onOpenResearch: (researchDossierId?: string) => void;
   onUiState?: (state: CurriculumUiState) => void;
+  onOpenWhiteboard?: (
+    spec: TutorWhiteboardSpec | null,
+    meta?: { streaming?: boolean },
+  ) => void;
   onLoaded?: () => void;
   onError?: (msg: string) => void;
 }
@@ -44,6 +80,10 @@ export function mountCurriculumRuntime(rootEl: HTMLElement, opts: CurriculumMoun
     window.addEventListener(type, fn, options);
     cleanups.push(() => window.removeEventListener(type, fn, options));
   };
+  onWin('reinlab:katex-ready', () => {
+    if (destroyed || !S.project) return;
+    if (S.step === 4) { renderV04Stage(); renderTutorBody(); }
+  });
 
 
 // ── 全局状态 ──────────────────────────────────────────────────────────────────
@@ -3336,7 +3376,14 @@ function renderV04() {
   if (S.tutorNode !== n.id) {
     tutorSpeakStop();
     S.tutorNode = n.id;
-    S.tutorHistory = (p.tutor?.[n.id] || []).slice(-20).map(m => ({ role: m.role === 'user' ? 'user' : 'ai', text: m.content, lessonNo: m.lessonNo, slidePage: m.slidePage }));
+    S.tutorHistory = (p.tutor?.[n.id] || []).slice(-20).map(m => ({
+      role: m.role === 'user' ? 'user' : 'ai',
+      text: m.content,
+      lessonNo: m.lessonNo,
+      slidePage: m.slidePage,
+      whiteboard: m.whiteboard || null,
+    }));
+    opts.onOpenWhiteboard?.(null);
   }
   v.dataset.theater = S.theater ? '1' : '0';
   v.innerHTML = `
@@ -3383,6 +3430,13 @@ function renderV04() {
   $$('.curr-mt-persona button', v).forEach(b => b.addEventListener('click', () => setTutorPersona(b.dataset.persona)));
   $('#curr-tutor-send', v)?.addEventListener('click', () => sendTutor());
   $('#curr-tutor-panel', v)?.addEventListener('click', (e) => {
+    const wbBtn = e.target.closest('.curr-wb-open');
+    if (wbBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(wbBtn.dataset.ti)];
+      if (item?.whiteboard) opts.onOpenWhiteboard?.(item.whiteboard);
+      return;
+    }
     const sp = e.target.closest('.curr-tspeak');
     if (sp) { e.preventDefault(); tutorSpeakToggle(Number(sp.dataset.ti)); return; }
     const cpb = e.target.closest('.curr-tcp');
@@ -3639,39 +3693,42 @@ function renderV04Stage() {
   if (!p || !n) return;
   hideSelTool();
   syncShellFlags();
-  if (S.examOpen) { voiceStop(); renderExam(stage, p, n); return; }
+  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); renderExam(stage, p, n); return; }
   const lesson = curLesson(n);
-  const vkey = lesson ? `${p.id}/${n.id}/${lesson.no}/${S.lessonPage}` : '';
-  if (VOICE.key && VOICE.key !== vkey && !VOICE.handoff) voiceStop();
   if (!lesson) {
     stage.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box">
       <b>${esc(n.id)}</b><p>暂无微课。请在左侧选择课节或先规划微课目录。</p></div></div>`;
     return;
   }
-  const gs = lesson.gen?.status || 'idle';
+
   const scenes = lesson.classroom?.scenes || [];
-  const hasClassroom = scenes.length > 0;
-  const pg = Math.max(0, Math.min(scenes.length - 1, S.lessonPage));
-  S.lessonPage = Math.max(0, pg);
-  const curScene = scenes[pg] || null;
+  const hasSlides = scenes.length > 0;
+  const pg = Math.max(0, Math.min(Math.max(0, scenes.length - 1), S.lessonPage));
+  S.lessonPage = pg;
+  const curScene = hasSlides ? (scenes[pg] || null) : null;
+
+  const vkey = `${p.id}/${n.id}/${lesson.no}/${pg}`;
+  if (VOICE.key && VOICE.key !== vkey && !VOICE.handoff) voiceStop();
+  VOICE.viewKey = vkey;
+  const lineEntries = curScene ? sceneLineEntries(curScene) : [];
+  VOICE.viewLines = lineEntries.map(x => x.text);
+  VOICE.viewMeta = lineEntries;
+  if (VOICE.key !== VOICE.viewKey) VOICE.scriptOpen = false;
+
+  const gs = lesson.gen?.status || 'idle';
   const classroomUrl = lesson.classroom?.url || '';
   const seenSet = new Set((lesson.progress?.seen || []).map(Number));
   const genRunning = gs === 'queued' || gs === 'running';
   const TYPE_LABEL = { slide: '讲解', quiz: '小测', interactive: '互动' };
   const TYPE_TAG = { quiz: 'QUIZ', interactive: 'LAB' };
   const pad2 = (x) => String(x).padStart(2, '0');
-  VOICE.viewKey = `${p.id}/${n.id}/${lesson.no}/${S.lessonPage}`;
-  const lineEntries = curScene ? sceneLineEntries(curScene) : [];
-  VOICE.viewLines = lineEntries.map(x => x.text);
-  VOICE.viewMeta = lineEntries;
-  if (VOICE.key !== VOICE.viewKey) VOICE.scriptOpen = false;
   const noteN = notesLoad().length;
 
   stage.innerHTML = `
     <div class="curr-stage-nav">
       <span class="curr-stage-no">${esc(lesson.no)}</span>
       <h3 title="${esc(lesson.title)}">${esc(lesson.title)}</h3>
-      ${hasClassroom ? `
+      ${hasSlides ? `
         <div class="curr-stage-pager">
           <button id="curr-prev-page" ${pg === 0 ? 'disabled' : ''} aria-label="上一页">‹</button>
           <span class="curr-slide-count">SLIDE <b>${pad2(pg + 1)}</b> / ${pad2(scenes.length)}</span>
@@ -3681,15 +3738,13 @@ function renderV04Stage() {
       <button class="curr-theater-btn" id="curr-theater" aria-pressed="${S.theater ? 'true' : 'false'}" title="剧场模式（快捷键 F）"><i></i>剧场模式<kbd>F</kbd></button>
       ${classroomUrl ? `<a class="curr-stage-openlink" href="${esc(classroomUrl)}" target="_blank" rel="noopener">OpenMAIC ↗</a>` : ''}
     </div>
-    ${hasClassroom ? voiceBarHtml() : ''}
-    <div class="curr-proj" id="curr-proj" data-has="${hasClassroom ? 1 : 0}">
-      ${hasClassroom ? '<span class="curr-proj-c" data-c="tl"></span><span class="curr-proj-c" data-c="tr"></span><span class="curr-proj-c" data-c="bl"></span><span class="curr-proj-c" data-c="br"></span>' : ''}
-      <div class="curr-slide-wrap" id="curr-slide-wrap">
-        ${!hasClassroom ? renderSlideEmpty(lesson) : ''}
-      </div>
+    ${hasSlides ? voiceBarHtml() : ''}
+    <div class="curr-proj" id="curr-proj" data-has="${hasSlides ? 1 : 0}">
+      ${hasSlides ? '<span class="curr-proj-c" data-c="tl"></span><span class="curr-proj-c" data-c="tr"></span><span class="curr-proj-c" data-c="bl"></span><span class="curr-proj-c" data-c="br"></span>' : ''}
+      <div class="curr-slide-wrap" id="curr-slide-wrap">${hasSlides ? '' : renderSlideEmpty(lesson)}</div>
     </div>
     <div class="curr-stage-foot">
-      ${hasClassroom ? `
+      ${hasSlides ? `
       <div class="curr-stage-trail curr-filmstrip" aria-label="页面进度">
         ${scenes.map((s, i) => `
           <button class="curr-trail-dot" data-pg="${i}" data-cur="${i === pg ? 1 : 0}" data-seen="${seenSet.has(i) ? 1 : 0}" data-type="${esc(s.type)}"
@@ -3713,8 +3768,8 @@ function renderV04Stage() {
     </div>` : ''}
     <aside class="curr-notes" id="curr-notes" hidden></aside>`;
 
-  if (hasClassroom && curScene) renderScene(curScene, pg, lesson);
-  if (hasClassroom && !seenSet.has(pg)) saveLessonProgress(p, n, lesson);
+  if (hasSlides && curScene) renderScene(curScene, pg, lesson);
+  if (hasSlides && !seenSet.has(pg)) saveLessonProgress(p, n, lesson);
 
   $$('.curr-trail-dot', stage).forEach(d => {
     d.addEventListener('click', () => { hideTip(); goPage(Number(d.dataset.pg)); });
@@ -3729,9 +3784,11 @@ function renderV04Stage() {
     askTutor('breakdown', `请结合本节的材料锚点「${lesson.anchor}」，精讲第 ${lesson.no} 节《${lesson.title}》的核心内容：先指出该锚点在材料中讲了什么，再串起本节要点。`);
   });
   $('#curr-notes-btn', stage)?.addEventListener('click', () => { NOTES.open = !NOTES.open; renderNotes(); });
-  bindVoiceBar(stage);
+  if (hasSlides) {
+    bindVoiceBar(stage);
+    voiceUi();
+  }
   renderNotes();
-  voiceUi();
   bindSlideSelection();
 }
 
@@ -3796,7 +3853,7 @@ function renderScene(scene, pg, lesson) {
   if (!wrap) return;
   const content = scene.content || {};
   if (content.type === 'quiz' || scene.type === 'quiz') { renderQuizScene(wrap, content, scene); return; }
-  if ((content.type === 'interactive' || scene.type === 'interactive') && content.html) { renderInteractiveScene(wrap, content, scene); return; }
+  if ((content.type === 'interactive' || scene.type === 'interactive') && (content.html || scene.html)) { renderInteractiveScene(wrap, { ...content, html: content.html || scene.html }, scene); return; }
   const canvas = content.canvas;
   if (!canvas) {
     wrap.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box"><b>${esc(scene.title || '')}</b><p>此页无画布数据。</p></div></div>`;
@@ -3914,7 +3971,8 @@ function observeSlideWrap() {
 
 // quiz 场景：支持选择题 + 简答题（含 KaTeX 与伴学导师一键点评）
 function renderQuizScene(wrap, content, scene) {
-  const qs = content.questions || [];
+  const qs = content.questions || scene.questions || [];
+  const ansOf = (q) => Array.isArray(q.answer) ? q.answer : (q.answer ? [String(q.answer)] : []);
   const isShort = (q) => q.type === 'short_answer' || !(q.options || []).length;
   wrap.innerHTML = `
     <div class="curr-quiz-layer">
@@ -3980,11 +4038,12 @@ function renderQuizScene(wrap, content, scene) {
         continue;
       }
       objTotal++;
-      const correct = (q.answer || []).includes(answers[String(qi)]);
+      const ansArr = ansOf(q);
+      const correct = ansArr.includes(answers[String(qi)]);
       if (correct) objOk++;
       $$(`.curr-quiz-opt[data-qi="${qi}"]`, wrap).forEach(b => {
         b.disabled = true;
-        const isRight = (q.answer || []).includes(b.dataset.val);
+        const isRight = ansArr.includes(b.dataset.val);
         const isPicked = answers[String(qi)] === b.dataset.val;
         if (isRight) b.dataset.result = 'correct';
         else if (isPicked) b.dataset.result = 'wrong';
@@ -3992,7 +4051,7 @@ function renderQuizScene(wrap, content, scene) {
       if (res) {
         res.hidden = false;
         res.innerHTML = `<div class="curr-quiz-analysis">
-          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${esc((q.answer || []).join('、'))}</strong>
+          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${esc(ansArr.join('、'))}</strong>
           <div class="curr-quiz-md">${renderRichMd(q.analysis || '')}</div>
         </div>`;
       }
@@ -4566,11 +4625,23 @@ function renderTutorBody() {
       <div class="curr-mt-q"><b aria-hidden="true">Q</b>
         <div>${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>${m.meta ? `<small>${esc(m.meta)}</small>` : ''}` : `<p>${esc(String(m.text).replace(/\s*（当前正在看第[^）]*）\s*$/, ''))}</p>`}</div>
       </div>` : `
-      <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}">
-        <header><span>导师批注</span><span class="curr-mt-acts">${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button></span></header>
-        <div class="curr-tutor-text">${renderRichMd(m.text)}</div>
+      <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}" data-streaming="${m.streaming ? 1 : 0}">
+        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : '导师批注'}</span><span class="curr-mt-acts">${m.streaming ? '' : `${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
+        <div class="curr-tutor-text">${m.text ? renderRichMd(m.text) : '<div class="curr-chat-typing"><i></i><i></i><i></i></div>'}</div>
+        ${m.whiteboard ? `
+          <div class="curr-wb-card">
+            <div class="curr-wb-card-top">
+              <span class="curr-wb-card-badge">AI 白板</span>
+              <b title="${esc(m.whiteboard.title || '导师白板')}">${esc(m.whiteboard.title || '导师白板')}</b>
+            </div>
+            ${m.whiteboard.reason ? `<p class="curr-wb-card-why">${esc(m.whiteboard.reason)}</p>` : ''}
+            <div class="curr-wb-card-foot">
+              <span>${m.whiteboard.nodes?.length || 0} 节点 · ${m.whiteboard.edges?.length || 0} 连线</span>
+              <button type="button" class="curr-wb-open" data-ti="${i}">重放 Excalidraw 板书 ↗</button>
+            </div>
+          </div>` : ''}
       </article>`).join('')) +
-    `<div id="curr-tutor-typing" ${S.tutorBusy ? '' : 'hidden'}>
+    `<div id="curr-tutor-typing" ${S.tutorBusy && !S.tutorHistory[S.tutorHistory.length - 1]?.streaming ? '' : 'hidden'}>
       <article class="curr-mt-a"><header><span>导师正在批注…</span></header>
       <div class="curr-chat-typing"><i></i><i></i><i></i></div></article></div>`;
   body.scrollTop = body.scrollHeight;
@@ -4645,7 +4716,7 @@ function tutorSpeakToggle(i) {
 }
 
 
-async function sendTutor(preset, quote) {
+async function sendTutor(preset, quote, boardContext) {
   if (S.tutorBusy) { toast('导师正在回答上一问'); return; }
   const ta = $('#curr-tutor-ta');
   const text = (preset ?? ta?.value ?? '').trim();
@@ -4660,22 +4731,95 @@ async function sendTutor(preset, quote) {
   const persona = curPersona();
   const slidePage = scene ? S.lessonPage : null;
   S.tutorHistory.push({ role: 'user', text, quote, meta: `${TUTOR_MODE_LABEL[mode]} · ${TUTOR_PERSONAS.find(x => x[0] === persona)?.[1] || ''} · 第 ${S.lessonPage + 1} 页` });
+  const liveAi = { role: 'ai', text: '', lessonNo: S.lessonIdx, slidePage, whiteboard: null, streaming: true, drawingBoard: false };
+  S.tutorHistory.push(liveAi);
   if (!preset && ta) ta.value = '';
   S.tutorBusy = true;
   const send = $('#curr-tutor-send');
   if (send) send.disabled = true;
   renderTutorBody();
+
+  let lastRenderAt = 0;
+  let rafPending = false;
+  const scheduleTutorRender = () => {
+    if (S.nodeId !== n.id) return;
+    const now = performance.now();
+    if (now - lastRenderAt >= 80) {
+      lastRenderAt = now;
+      renderTutorBody();
+      return;
+    }
+    if (!rafPending) {
+      rafPending = true;
+      window.setTimeout(() => {
+        rafPending = false;
+        lastRenderAt = performance.now();
+        if (S.nodeId === n.id) renderTutorBody();
+      }, 80);
+    }
+  };
+
+  let draftBoardId = `wb-draft-${Date.now().toString(36)}`;
+  let streamedBoardOpened = false;
   try {
-    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor`, {
-      message: `${text}\n${pageNote}`.trim(), mode: TUTOR_MODE_API[mode] || 'read', persona,
-      lessonNo: S.lessonIdx, slidePage, selectedQuote: quote || undefined,
-    });
+    const payload = {
+      message: `${text}\n${pageNote}`.trim(),
+      mode: TUTOR_MODE_API[mode] || 'read',
+      persona,
+      lessonNo: S.lessonIdx,
+      slidePage,
+      selectedQuote: quote || undefined,
+      boardContext: boardContext || undefined,
+    };
+    const r = typeof opts.adapter.tutorStream === 'function'
+      ? await opts.adapter.tutorStream(n.id, payload, {
+          onProse: (proseText) => {
+            liveAi.text = proseText;
+            scheduleTutorRender();
+          },
+          onWbStart: (info) => {
+            liveAi.drawingBoard = true;
+            scheduleTutorRender();
+            if (!streamedBoardOpened) {
+              streamedBoardOpened = true;
+              opts.onOpenWhiteboard?.({
+                id: draftBoardId,
+                title: info.title || '导师正在绘制白板…',
+                reason: info.reason || '边讲边画梳理当前概念结构',
+                nodes: [],
+                edges: [],
+                updatedAt: new Date().toISOString(),
+              }, { streaming: true });
+            }
+          },
+          onWbPatch: (wb) => {
+            if (wb?.id) draftBoardId = wb.id;
+            liveAi.drawingBoard = true;
+            liveAi.whiteboard = wb;
+            streamedBoardOpened = true;
+            opts.onOpenWhiteboard?.(wb, { streaming: true });
+          },
+        })
+      : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor`, payload);
+
     if (r.project && S.project?.id === r.project.id) { S.project = r.project; syncProfileBadges(); }
-    S.tutorHistory.push({ role: 'ai', text: r.reply || '（模型未回复）', lessonNo: S.lessonIdx, slidePage });
+    const wb = r.whiteboard || null;
+    liveAi.text = r.reply || '（模型未回复）';
+    liveAi.whiteboard = wb;
+    liveAi.streaming = false;
+    liveAi.drawingBoard = false;
     if (r.autoCheckpoint) S.tutorHistory.push({ role: 'sys', text: '' });
+    if (wb) {
+      opts.onOpenWhiteboard?.(wb, { streaming: false });
+    } else if (streamedBoardOpened) {
+      opts.onOpenWhiteboard?.(null);
+    }
     refreshHealth();
   } catch (e) {
-    S.tutorHistory.push({ role: 'ai', text: `❌ ${e.message}` });
+    liveAi.text = liveAi.text ? `${liveAi.text}\n\n❌ ${e.message}` : `❌ ${e.message}`;
+    liveAi.streaming = false;
+    liveAi.drawingBoard = false;
+    if (streamedBoardOpened) opts.onOpenWhiteboard?.(null);
   } finally {
     S.tutorBusy = false;
     const s2 = $('#curr-tutor-send');
@@ -5592,6 +5736,7 @@ function goStep(step) {
     toast('此阶段尚未解锁');
     return;
   }
+  if (step !== 4) opts.onOpenWhiteboard?.(null);
   S.step = step;
   if (step === 4 && !S.nodeId && p.nodes?.length) S.nodeId = (p.nodes.find(n => n.status !== 'locked') || p.nodes[0]).id;
   renderAll();
@@ -5628,6 +5773,12 @@ void init();
 return {
   goStep,
   switchModel: (id: string) => { void switchModel(id).then(emitUiState); },
+  askFromWhiteboard: (prompt: string, boardContext?: string) => {
+    if (destroyed) return;
+    if (S.theater) setTheater(false);
+    setTutorCollapsed(false);
+    void sendTutor(prompt, undefined, boardContext);
+  },
   destroy() {
   destroyed = true;
   clearTimeout(posTimer);

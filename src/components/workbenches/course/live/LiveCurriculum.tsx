@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import BenchFrame, { type FrameFace } from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import type { LiveCurriculumAdapter } from '../../../../data/curriculum-live';
@@ -7,9 +7,12 @@ import {
   mountCurriculumRuntime,
   type CurriculumRuntimeHandle,
   type CurriculumUiState,
+  type TutorWhiteboardSpec,
 } from './runtime';
 import '../../engineering/explorer.css';
 import './live-curriculum.css';
+
+const TutorWhiteboardPanel = lazy(() => import('./TutorWhiteboardPanel'));
 
 let katexLoadPromise: Promise<void> | null = null;
 
@@ -37,7 +40,10 @@ function ensureKatexLoaded(adapter: LiveCurriculumAdapter): Promise<void> {
     script.id = jsId;
     script.defer = true;
     script.src = adapter.katexAssetUrl('katex.min.js');
-    script.onload = () => resolve();
+    script.onload = () => {
+      window.dispatchEvent(new Event('reinlab:katex-ready'));
+      resolve();
+    };
     script.onerror = () => {
       katexLoadPromise = null;
       resolve();
@@ -104,6 +110,10 @@ export default function LiveCurriculum({
   const handleRef = useRef<CurriculumRuntimeHandle | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeWhiteboard, setActiveWhiteboard] = useState<{
+    spec: TutorWhiteboardSpec;
+    streaming: boolean;
+  } | null>(null);
   const [ui, setUi] = useState<CurriculumUiState>({
     step: 1,
     reach: { 1: true, 2: false, 3: false, 4: false },
@@ -139,6 +149,8 @@ export default function LiveCurriculum({
       onPosition: (p) => onPositionRef.current?.(p),
       onOpenResearch: openResearch,
       onUiState: (next) => setUi(next),
+      onOpenWhiteboard: (spec, meta) =>
+        setActiveWhiteboard(spec ? { spec, streaming: !!meta?.streaming } : null),
       onLoaded: () => setLoading(false),
       onError: (msg) => {
         setLoading(false);
@@ -146,8 +158,9 @@ export default function LiveCurriculum({
       },
     });
     handleRef.current = handle;
-    return () => {
+      return () => {
       handleRef.current = null;
+      setActiveWhiteboard(null);
       handle.destroy();
     };
   }, [adapter, dossier?.id, dossier?.title, openResearch]);
@@ -315,6 +328,18 @@ export default function LiveCurriculum({
               <div id="curr-v04" className="curr-v04" style={{ height: '100%' }} hidden />
             </main>
           </div>
+          {activeWhiteboard && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开互动白板…</div></div>}>
+              <TutorWhiteboardPanel
+                spec={activeWhiteboard.spec}
+                streaming={activeWhiteboard.streaming}
+                onClose={() => setActiveWhiteboard(null)}
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
         </div>
       </div>
     </BenchFrame>

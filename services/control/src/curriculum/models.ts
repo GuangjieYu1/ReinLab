@@ -134,6 +134,7 @@ export interface ModelTransportResponse {
   ok: boolean;
   status: number;
   text: () => Promise<string>;
+  body?: ReadableStream<Uint8Array> | null;
 }
 
 export type ModelTransport = (
@@ -150,6 +151,10 @@ export interface CallLLMOptions {
   purpose?: string;
   reserveCny?: number;
   sessionId?: string;
+  /** 优先走强推理/高文笔模型（仅在当前所选为 flash 轻模型且网关有可用 Pro 模型时自动升级）。 */
+  preferStrong?: boolean;
+  /** 可选增量流回调；传入且非 json 模式时自动启用 SSE 真流式输出。 */
+  onDelta?: (delta: string) => void;
   transport?: ModelTransport;
   signal?: AbortSignal;
 }
@@ -888,7 +893,28 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     if (!messages.length)
       throw new ApiFailure("MODEL_MESSAGES_EMPTY", 400, "缺少要发送给模型的消息。");
 
-    const { entry } = await selectedModel(accountId, sessionId);
+    const { entry: baseEntry } = await selectedModel(accountId, sessionId);
+    let entry = baseEntry;
+    if (callOptions.preferStrong && entry && /flash/i.test(entry.model)) {
+      const strongOrder = [
+        "codex/gpt-6.2-sol",
+        "opencode-go/kimi-k3.1-pro",
+        "xiaomi/mimo-v2.6-pro",
+        "codex/gpt-6.2-astra",
+      ];
+      const all = catalog();
+      for (const wanted of strongOrder) {
+        const hit = all.find(
+          (item) =>
+            available(item) &&
+            (item.apiModel === wanted || item.id === `magpie:${wanted}` || item.model === wanted),
+        );
+        if (hit) {
+          entry = hit;
+          break;
+        }
+      }
+    }
     if (!entry)
       throw new ApiFailure(
         "MODEL_NOT_CONFIGURED",
@@ -910,6 +936,7 @@ export function createModelService(options: ModelServiceOptions): ModelService {
       ? Math.max(requestedMax, 24_576)
       : requestedMax;
     const wantJson = !!callOptions.json;
+    const wantStream = typeof callOptions.onDelta === "function" && !wantJson;
     const reservation = await reserveForCall(
       accountId,
       sessionId,
@@ -936,7 +963,7 @@ export function createModelService(options: ModelServiceOptions): ModelService {
             ? callOptions.temperature
             : 0.4,
         max_tokens: effectiveMax,
-        stream: false,
+        stream: wantStream,
         messages: [
           ...(system ? [{ role: "system", content: system }] : []),
           ...messages,
@@ -949,11 +976,81 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     const transportCall =
       callOptions.transport ?? transport;
 
+    const readSseResponse = async (
+      response: ModelTransportResponse,
+    ): Promise<{ content: string; usageRaw: Record<string, unknown> | null }> => {
+      const stream = response.body;
+      if (!stream || typeof stream.getReader !== "function") {
+        const raw = await response.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          const obj = JSON.parse(raw);
+          parsed = isRecord(obj) ? obj : null;
+        } catch {
+          parsed = null;
+        }
+        const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
+        const content =
+          isRecord(choice) && isRecord(choice.message) && typeof choice.message.content === "string"
+            ? choice.message.content
+            : "";
+        if (content) callOptions.onDelta?.(content);
+        return {
+          content,
+          usageRaw: isRecord(parsed?.usage) ? parsed.usage : null,
+        };
+      }
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let content = "";
+      let usageRaw: Record<string, unknown> | null = null;
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        let chunk: unknown;
+        try {
+          chunk = JSON.parse(payload);
+        } catch {
+          return;
+        }
+        if (!isRecord(chunk)) return;
+        if (isRecord(chunk.usage)) usageRaw = chunk.usage;
+        const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+        const first = choices[0];
+        if (isRecord(first) && isRecord(first.delta) && typeof first.delta.content === "string") {
+          const piece = first.delta.content;
+          if (piece) {
+            content += piece;
+            callOptions.onDelta?.(piece);
+          }
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buf += decoder.decode(value, { stream: !done });
+          let idx = buf.indexOf("\n");
+          while (idx !== -1) {
+            processLine(buf.slice(0, idx));
+            buf = buf.slice(idx + 1);
+            idx = buf.indexOf("\n");
+          }
+        }
+        if (done) break;
+      }
+      if (buf.trim()) processLine(buf);
+      return { content, usageRaw };
+    };
+
     const doFetch = async (
       withJsonFormat: boolean,
     ): Promise<{
       response: ModelTransportResponse;
       raw: string;
+      streamed?: { content: string; usageRaw: Record<string, unknown> | null };
       body: Record<string, unknown>;
     }> => {
       const body = bodyFor(withJsonFormat);
@@ -967,6 +1064,10 @@ export function createModelService(options: ModelServiceOptions): ModelService {
             body: JSON.stringify(body),
             signal,
           });
+          if (wantStream && response.ok) {
+            const streamed = await readSseResponse(response);
+            return { response, raw: "", streamed, body };
+          }
           return { response, raw: await response.text(), body };
         } catch (error) {
           lastError = error;
@@ -1029,14 +1130,20 @@ export function createModelService(options: ModelServiceOptions): ModelService {
       }
 
       let data: Record<string, unknown> | null = null;
-      try {
-        const parsed = JSON.parse(fetched.raw);
-        data = isRecord(parsed) ? parsed : null;
-      } catch {
-        data = null;
+      if (!fetched.streamed) {
+        try {
+          const parsed = JSON.parse(fetched.raw);
+          data = isRecord(parsed) ? parsed : null;
+        } catch {
+          data = null;
+        }
       }
 
-      const usageRaw = isRecord(data?.usage) ? data?.usage : null;
+      const usageRaw = fetched.streamed
+        ? fetched.streamed.usageRaw
+        : isRecord(data?.usage)
+          ? data.usage
+          : null;
       const promptTokens = Number(usageRaw?.prompt_tokens);
       const completionTokens = Number(usageRaw?.completion_tokens);
       const usageKnown =
@@ -1071,6 +1178,19 @@ export function createModelService(options: ModelServiceOptions): ModelService {
           fetched.response.status === 401 ? 503 : 502,
           `${entry.providerLabel}（${entry.model}）返回 ${fetched.response.status}${message ? `：${message}` : ""}`,
         );
+      }
+      if (fetched.streamed) {
+        const usage: ModelUsage = usageKnown
+          ? { prompt: promptTokens, completion: completionTokens }
+          : "unknown";
+        return {
+          content: fetched.streamed.content as T,
+          usage,
+          model: entry.id,
+          provider: entry.provider,
+          costCny,
+          usageKnown,
+        };
       }
       if (!data)
         throw new ApiFailure(

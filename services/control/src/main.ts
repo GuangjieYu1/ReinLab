@@ -48,6 +48,7 @@ import { createCurriculumMedia } from "./curriculum/media";
 import { createOpenmaicService } from "./curriculum/openmaic";
 import { createCurriculumSwarm } from "./curriculum/swarm";
 import { createCurriculumLearning } from "./curriculum/learning";
+import { createAnchorService } from "./curriculum/anchors";
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -513,7 +514,11 @@ const curriculumTts = curriculumMediaFactory.createTtsService({
   kernelHome,
   budget: curriculumModels,
 });
-const curriculumOpenmaic = createOpenmaicService({ store: curriculumStore });
+const curriculumAnchors = createAnchorService({ store: curriculumStore });
+const curriculumOpenmaic = createOpenmaicService({
+  store: curriculumStore,
+  anchors: curriculumAnchors,
+});
 const curriculumSwarm = createCurriculumSwarm({
   db: database,
   swarm: swarmService,
@@ -618,6 +623,7 @@ const app = await createApp({
     openmaic: curriculumOpenmaic,
     swarm: curriculumSwarm,
     learning: curriculumLearning,
+    anchors: curriculumAnchors,
   },
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },

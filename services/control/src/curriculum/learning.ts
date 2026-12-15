@@ -43,7 +43,14 @@ import {
   type SyllabusEntry,
   type TranscriptEntry,
   type TutorTurn,
+  type TutorWhiteboardSpec,
 } from "./types";
+import {
+  TUTOR_WHITEBOARD_PROMPT,
+  extractStreamingWhiteboard,
+  extractTutorWhiteboard,
+  normalizeWhiteboardSpec,
+} from "./whiteboard";
 
 const DIFF_LABELS: Record<Difficulty, string> = {
   L1: "L1 · 概念直觉与工具入门（严禁超纲证明）",
@@ -221,14 +228,23 @@ export interface TutorInput {
   lessonNo?: unknown;
   slidePage?: unknown;
   selectedQuote?: unknown;
+  /** 当前已打开的白板摘要（用户点「按当前白板追问」时传入）。 */
+  boardContext?: unknown;
   opId?: unknown;
 }
+
+export type TutorStreamEvent =
+  | { type: "prose"; text: string }
+  | { type: "wb_start"; title: string; reason: string }
+  | { type: "wb_patch"; whiteboard: TutorWhiteboardSpec };
 
 export interface TutorResult {
   reply: string;
   mode: string;
   persona: PreferredStyle;
   citedMaterials: string[];
+  /** 导师自主决定拉起的实时白板（简单问答为 null）。 */
+  whiteboard?: TutorWhiteboardSpec | null;
   autoCheckpoint: Checkpoint | null;
   usage: ModelUsage;
   replayed?: boolean;
@@ -1196,6 +1212,7 @@ export class CurriculumLearningService {
     dossierId: string,
     nodeId: string,
     input: TutorInput,
+    options?: { onStream?: (event: TutorStreamEvent) => void; signal?: AbortSignal },
   ): Promise<TutorResult> {
     const opId = text(input.opId, 120);
     return this.idempotent(
@@ -1234,6 +1251,7 @@ export class CurriculumLearningService {
             ? Number(input.slidePage)
             : null;
         const selectedQuote = text(input.selectedQuote, 400);
+        const boardContext = text(input.boardContext, 1_200);
         const lesson = lessonNo
           ? (node.lessons ?? []).find((item) => item.no === lessonNo) ?? null
           : null;
@@ -1258,6 +1276,7 @@ ${
       }，要点：${lesson.points.join("；")}；锚点：${lesson.anchor}`
     : ""
 }
+${boardContext ? `当前屏幕白板状态（可在此基础上更新重画，也可仅用文字回答）：\n${boardContext}` : ""}
 本轮辅助模式：${TUTOR_MODES[mode]}
 材料（只能据此和公认学科知识讲解；引用时直接写 \`[M01]\` 这类真实材料编号；未覆盖处明说「通用学科补充」）：
 ${bound.map((material) => materialBrief(material, 3_000)).join("\n") || "（单元未绑定材料）"}
@@ -1273,19 +1292,60 @@ ${
 - 数学公式务必使用标准 LaTeX：行内用 \`$...$\`，独立公式用 \`$$...$$\`；
 - 代码使用带语言标记的围栏代码块（如 \`\`\`python）；
 - 对比信息可用标准 Markdown 表格；小众文字/古文字/音标保持原样 Unicode；
-- 不要泄露考核题，也不要替用户完成验收。`;
+- 不要泄露考核题，也不要替用户完成验收。
+${TUTOR_WHITEBOARD_PROMPT}`;
         const history = (base.tutor[node.id] ?? [])
           .slice(-10)
           .map((turn) => ({ role: turn.role, content: turn.content }));
+        const streamBoardId = `wb-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+        const onStream = options?.onStream;
+        let streamedRaw = "";
+        let lastProse = "";
+        let emittedWbStart = false;
+        let lastWbSig = "";
+        const handleDelta = onStream
+          ? (delta: string) => {
+              streamedRaw += delta;
+              const snap = extractStreamingWhiteboard(streamedRaw, streamBoardId);
+              if (snap.prose !== lastProse) {
+                lastProse = snap.prose;
+                onStream({ type: "prose", text: snap.prose });
+              }
+              if (snap.boardStarted && !emittedWbStart) {
+                emittedWbStart = true;
+                onStream({
+                  type: "wb_start",
+                  title: snap.spec?.title || "导师正在绘制白板…",
+                  reason: snap.spec?.reason || "边讲边画梳理当前概念结构",
+                });
+              }
+              if (snap.spec) {
+                const sig = `${snap.spec.title}|${snap.spec.nodes.length}|${snap.spec.edges.length}`;
+                if (sig !== lastWbSig) {
+                  lastWbSig = sig;
+                  onStream({ type: "wb_patch", whiteboard: snap.spec });
+                }
+              }
+            }
+          : undefined;
         const result = await this.models.callLLM<unknown>(accountId, {
           system,
           messages: [...history, { role: "user", content: message }],
           temperature: 0.45,
-          maxTokens: 1_200,
+          maxTokens: 1_800,
+          preferStrong: true,
+          ...(handleDelta ? { onDelta: handleDelta } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
           purpose: `tutor:${node.id}:${personaKey}:${mode}`,
         });
-        const reply =
+        const rawReply =
           typeof result.content === "string" ? result.content : String(result.content ?? "");
+        const at = nowIso();
+        const extracted = extractTutorWhiteboard(rawReply, at);
+        const reply = extracted.reply;
+        const whiteboard = extracted.whiteboard
+          ? { ...extracted.whiteboard, id: streamBoardId }
+          : null;
         const citedMaterials = [
           ...new Set(
             (reply.match(/\b[MU]\d{2}\b/g) ?? []).filter((id) =>
@@ -1293,7 +1353,6 @@ ${
             ),
           ),
         ];
-        const at = nowIso();
         const entry: TranscriptEntry = {
           ...(opId ? { opId } : {}),
           ts: at,
@@ -1307,6 +1366,7 @@ ${
           userMsg: message,
           aiReply: reply,
           citedMaterials,
+          ...(whiteboard ? { whiteboard } : {}),
           usage: result.usage,
         };
         // 先落 JSONL：即使随后项目正文回写失败，同一 opId 重试也能据此补齐，不再重复计费。
@@ -1336,6 +1396,7 @@ ${
               lessonNo,
               slidePage,
               citedMaterials,
+              ...(whiteboard ? { whiteboard } : {}),
               at,
               usage: result.usage,
             } satisfies TutorTurn);
@@ -1366,6 +1427,7 @@ ${
           mode,
           persona: personaKey,
           citedMaterials,
+          whiteboard,
           autoCheckpoint: applied.result.autoCheckpoint,
           usage: result.usage,
           project: this.view(applied.project),
@@ -1388,6 +1450,9 @@ ${
       : "platonic";
     const mode = typeof entry.mode === "string" ? entry.mode : "read";
     const at = typeof entry.ts === "string" ? entry.ts : nowIso();
+    const whiteboard = entry.whiteboard
+      ? normalizeWhiteboardSpec(entry.whiteboard, at)
+      : null;
     const project = await this.store.mutate(accountId, dossierId, (current) => {
       const target = findNode(current, nodeId);
       const log = (current.tutor[nodeId] ??= []);
@@ -1414,6 +1479,7 @@ ${
           citedMaterials: Array.isArray(entry.citedMaterials)
             ? entry.citedMaterials.map(String)
             : [],
+          ...(whiteboard ? { whiteboard } : {}),
           at,
           usage: (entry.usage as ModelUsage | null) ?? "unknown",
         } satisfies TutorTurn);
@@ -1431,6 +1497,7 @@ ${
       citedMaterials: Array.isArray(entry.citedMaterials)
         ? entry.citedMaterials.map(String)
         : [],
+      whiteboard,
       autoCheckpoint: null,
       usage: (entry.usage as ModelUsage | null) ?? "unknown",
       replayed: true,

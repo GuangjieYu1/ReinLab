@@ -138,6 +138,8 @@ function corrupt(dossierId: string): ApiFailure {
  * 回读和错误后的重读，避免任何入口把全文或标准答案带出去。
  */
 export function toPublicView(project: CurriculumProject): CurriculumPublicView {
+  // anchors、lesson.variants 与 lesson.classroom 都是公开渲染所需字段：整档
+  // 深拷贝原样保留，只裁剪材料全文与试卷标准答案；四态切换不互相覆盖。
   const clone = JSON.parse(JSON.stringify(project)) as CurriculumProject;
   const profile = ensureLearnerProfile(clone);
   const materials: PublicMaterialItem[] = clone.materials.map((material) => {

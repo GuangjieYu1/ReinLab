@@ -22,6 +22,7 @@ import type {
   LessonGeneration,
   NodeLesson,
 } from "../curriculum/types";
+import type { AnchorService } from "../curriculum/anchors";
 import type { CurriculumLearningService } from "../curriculum/learning";
 
 /** API 只依赖这些能力；测试可以注入更小的实现。 */
@@ -60,6 +61,8 @@ export interface CurriculumApiOptions {
   openmaic: CurriculumOpenmaicPort;
   swarm: CurriculumSwarmPort;
   learning: CurriculumLearningService;
+  /** 真实材料锚点抽取服务（PDF 章节 / GitHub 源码 / YouTube 字幕）。 */
+  anchors?: AnchorService;
   /** 真实服务注入；缺省用 `!!swarm`。 */
   swarmReady?: () => boolean | Promise<boolean>;
 }
@@ -113,6 +116,7 @@ function findLesson(node: CurriculumNode, index: number): NodeLesson {
     );
   return lesson;
 }
+
 
 export function registerCurriculumApi(
   app: Hono<ApiEnv>,
@@ -373,6 +377,33 @@ export function registerCurriculumApi(
     },
   );
 
+  // ── 真实材料锚点抽取 ───────────────────────────────────────────────────
+  if (options.anchors) {
+    const anchorsService = options.anchors;
+
+    app.post(
+      "/v1/curriculum/dossiers/:id/nodes/:nodeId/anchors",
+      async (c) => {
+        const accountId = c.get("accountId");
+        const dossierId = uuid(c.req.param("id"));
+        await owned(accountId, dossierId);
+        const body = await c.req.json().catch(() => ({}));
+        const force =
+          typeof body === "object" && body !== null && !Array.isArray(body)
+            ? (body as Record<string, unknown>).force === true
+            : false;
+        const anchors = await anchorsService.extractNodeAnchors(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          { force },
+        );
+        const project = await store.read(accountId, dossierId);
+        return c.json({ anchors, project: toPublicView(project) });
+      },
+    );
+  }
+
   // ── 04 伴学、侧写与监考 ───────────────────────────────────────────────
   app.post(
     "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor",
@@ -387,6 +418,85 @@ export function registerCurriculumApi(
           ...(body.opId ? {} : { opId: idempotency(c) }),
         }),
       );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor/stream",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const nodeId = c.req.param("nodeId");
+      const opId = body.opId ? body.opId : idempotency(c);
+      const encoder = new TextEncoder();
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          let closed = false;
+          const send = (event: string, data: unknown) => {
+            if (closed) return;
+            try {
+              controller.enqueue(
+                encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+              );
+            } catch {
+              closed = true;
+            }
+          };
+          const heartbeat = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closed = true;
+            }
+          }, 8_000);
+          try {
+            const result = await learning.tutor(
+              accountId,
+              dossierId,
+              nodeId,
+              { ...body, ...(opId ? { opId } : {}) },
+              {
+                onStream: (ev) => {
+                  send(ev.type, ev);
+                },
+              },
+            );
+            send("done", result);
+          } catch (error) {
+            const message =
+              error instanceof ApiFailure
+                ? error.message
+                : error instanceof Error
+                  ? error.message
+                  : "伴学请求失败，请稍后重试。";
+            send("error", { message });
+          } finally {
+            clearInterval(heartbeat);
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
     },
   );
 
