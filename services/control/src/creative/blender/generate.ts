@@ -264,9 +264,11 @@ async function invokeBlenderLlm(
       max_tokens: 32_000,
       stream: true,
       stream_options: { include_usage: true },
-      ...(input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4/i.test(model.modelId)
+      ...(input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4|deepseek/i.test(model.modelId)
         ? { reasoning_effort: input.reasoningEffort }
-        : { temperature: 0.25 }),
+        : /deepseek/i.test(model.modelId)
+          ? { reasoning_effort: 'low', temperature: 0.25 }
+          : { temperature: 0.25 }),
     }),
     signal: AbortSignal.timeout(Math.max(timeoutMs, 360_000)),
   });
