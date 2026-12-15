@@ -23,6 +23,9 @@ import type {
   NodeLesson,
 } from "../curriculum/types";
 import type { AnchorService } from "../curriculum/anchors";
+import type { AnatomyService } from "../curriculum/anatomy";
+import type { BackgroundProfiler } from "../curriculum/profiler";
+import { lensSpecOf } from "../curriculum/profiler";
 import type { CurriculumLearningService } from "../curriculum/learning";
 
 /** API 只依赖这些能力；测试可以注入更小的实现。 */
@@ -63,6 +66,10 @@ export interface CurriculumApiOptions {
   learning: CurriculumLearningService;
   /** 真实材料锚点抽取服务（PDF 章节 / GitHub 源码 / YouTube 字幕）。 */
   anchors?: AnchorService;
+  /** Hermes 式后台静默侧写器。 */
+  profiler?: BackgroundProfiler;
+  /** Anatomy 等距互动原理剖面机生成器。 */
+  anatomy?: AnatomyService;
   /** 真实服务注入；缺省用 `!!swarm`。 */
   swarmReady?: () => boolean | Promise<boolean>;
 }
@@ -150,7 +157,23 @@ export function registerCurriculumApi(
   const viewOf = async (
     accountId: string,
     dossierId: string,
-  ): Promise<CurriculumPublicView> => toPublicView(await ownedProject(accountId, dossierId));
+  ): Promise<CurriculumPublicView> => {
+    const project = await ownedProject(accountId, dossierId);
+    const out = toPublicView(project);
+    if (!out.learnerProfile.disciplineLens) {
+      const lens = lensSpecOf(project);
+      out.learnerProfile = {
+        ...out.learnerProfile,
+        disciplineLens: {
+          id: lens.id,
+          label: lens.label,
+          shortBadge: lens.shortBadge,
+          focus: lens.focus,
+        },
+      };
+    }
+    return out;
+  };
 
   const idempotency = (c: any): string | undefined =>
     c.req.header("Idempotency-Key");
@@ -513,6 +536,39 @@ export function registerCurriculumApi(
       ),
     );
   });
+
+  if (options.profiler) {
+    const profiler = options.profiler;
+    app.post("/v1/curriculum/dossiers/:id/profile/distill", async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await c.req.json().catch(() => ({}));
+      const force =
+        typeof body === "object" && body !== null && !Array.isArray(body)
+          ? (body as Record<string, unknown>).force !== false
+          : true;
+      return c.json(await profiler.distillNow(accountId, dossierId, { force }));
+    });
+  }
+
+  if (options.anatomy) {
+    const anatomy = options.anatomy;
+    app.post("/v1/curriculum/dossiers/:id/nodes/:nodeId/anatomy", async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await anatomy.generate(accountId, dossierId, c.req.param("nodeId"), {
+          concept: typeof body.concept === "string" ? body.concept : "",
+          contextText: typeof body.contextText === "string" ? body.contextText : undefined,
+          turnAt: typeof body.turnAt === "string" ? body.turnAt : undefined,
+          force: body.force === true,
+        }),
+      );
+    });
+  }
 
   app.post("/v1/curriculum/dossiers/:id/checkpoints", async (c) => {
     const accountId = c.get("accountId");

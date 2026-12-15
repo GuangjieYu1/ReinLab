@@ -3533,3 +3533,61 @@
 }
 .curr-host .curr-wb-ask button:hover:not(:disabled){background:#ff5500;border-color:#ff5500;color:#fff}
 .curr-host .curr-wb-ask button:disabled{opacity:.38;cursor:default}
+
+/* ── 学科教授魂徽章 · Hermes 后台侧写区 · Anatomy 互动原理剖面机 ── */
+.curr-host .curr-lens-pill{
+  flex:none;padding:2px 6px;border:1px solid #1a1917;background:#1a1917;color:#ff5a1f;
+  font:700 9.5px/1.2 var(--rh-f-mono);letter-spacing:.04em;white-space:nowrap;
+}
+.curr-host .curr-mt .curr-tanat{
+  height:20px;padding:0 6px !important;margin-right:2px;border:1px solid var(--mt-line) !important;
+  background:#fdfcf8 !important;color:var(--mt-ink-2) !important;
+  font:600 10px/1 var(--rh-f-mono) !important;white-space:nowrap;transition:all 120ms;
+}
+.curr-host .curr-mt .curr-tanat:hover{border-color:#1a1917 !important;background:#1a1917 !important;color:#ff5a1f !important}
+.curr-host .curr-an-card{border-left-color:#18181b;background:#f7f5ee}
+.curr-host .curr-an-badge{background:#ff5500;color:#fff}
+.curr-host .curr-an-open{
+  padding:4px 8px !important;border:1px solid #1a1917 !important;background:#fff !important;
+  color:#1a1917 !important;font:600 10.5px/1.2 var(--rh-f-mono) !important;cursor:pointer;
+}
+.curr-host .curr-an-open:hover{background:#1a1917 !important;color:#fff !important}
+.curr-host .curr-an-stage{display:flex;background:#faf9f5}
+.curr-host .curr-an-frame{width:100%;height:100%;border:0;background:#faf9f5}
+.curr-host .curr-an-loading{
+  margin:auto;max-width:440px;padding:28px 32px;border:1.5px solid #18181b;background:#fffdf8;
+  display:grid;gap:10px;justify-items:center;text-align:center;box-shadow:5px 5px 0 rgba(24,24,27,.1);
+}
+.curr-host .curr-an-gear{
+  font-size:32px;line-height:1;color:#ff5500;
+  animation:curr-an-spin 2.4s linear infinite;
+}
+@keyframes curr-an-spin{to{transform:rotate(360deg)}}
+.curr-host .curr-an-loading b{font:800 14px/1.3 var(--rh-f-ui);color:#18181b}
+.curr-host .curr-an-loading p{margin:0;font:400 12px/1.6 var(--rh-f-ui);color:#5a564c}
+
+.curr-host .curr-lpm-hermes{
+  margin:12px 0;padding:12px 14px;border:1.5px solid #1a1917;border-left:4px solid #ff5a1f;
+  background:#fdfcf8;display:grid;gap:8px;
+}
+.curr-host .curr-lpm-hermes-hd{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.curr-host .curr-lpm-hermes-hd b{display:block;font:800 12.5px/1.2 var(--rh-f-ui);color:#1a1917}
+.curr-host .curr-lpm-hermes-hd small{font:500 10px/1.2 var(--rh-f-mono);color:#8a857a}
+.curr-host .curr-lpm-distill{
+  padding:5px 10px;border:1.5px solid #1a1917;background:#1a1917;color:#f7f4ec;
+  font:600 11px/1.2 var(--rh-f-mono);cursor:pointer;white-space:nowrap;
+}
+.curr-host .curr-lpm-distill:hover:not(:disabled){background:#ff5a1f;border-color:#ff5a1f;color:#fff}
+.curr-host .curr-lpm-distill:disabled{opacity:.5;cursor:wait}
+.curr-host .curr-lpm-hermes-note{margin:0;font:500 12.5px/1.6 var(--rh-f-ui);color:#2c2a26}
+.curr-host .curr-lpm-hermes-row{display:grid;gap:4px}
+.curr-host .curr-lpm-hermes-row>small{font:700 10px/1.2 var(--rh-f-mono);color:#8a857a;letter-spacing:.06em}
+.curr-host .curr-lpm-chips[data-k="style"] span{background:#fff1eb;border-color:rgba(255,90,31,.4);color:#9a3412}
+.curr-host .curr-lpm-chips[data-k="style"] button{margin-left:4px;border:0;background:none;color:#c2410c;font-weight:700;cursor:pointer}
+.curr-host .curr-lpm-insights{margin:0;padding:0;list-style:none;display:grid;gap:5px}
+.curr-host .curr-lpm-insights li{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:8px;
+  padding:5px 8px;background:#f4f0e6;border-left:2px solid #1a1917;font:400 11.5px/1.5 var(--rh-f-ui);color:#2c2a26;
+}
+.curr-host .curr-lpm-insights button{border:0;background:none;color:#8a857a;cursor:pointer;font-weight:700}
+.curr-host .curr-lpm-insights button:hover{color:#dc2626}

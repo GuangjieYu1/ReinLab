@@ -3,8 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createAnchorService } from "../src/curriculum/anchors";
+import { createAnatomyService, sanitizeAnatomyHtml } from "../src/curriculum/anatomy";
 import { createCurriculumLearning } from "../src/curriculum/learning";
 import { createOpenmaicService } from "../src/curriculum/openmaic";
+import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
 import { createCurriculumStore } from "../src/curriculum/store";
 import {
   buildDrawioXml,
@@ -15,6 +17,7 @@ import {
 import type { ModelService } from "../src/curriculum/models";
 import {
   createInitialProject,
+  ensureLearnerProfile,
   type CurriculumProject,
 } from "../src/curriculum/types";
 
@@ -318,6 +321,102 @@ describe("curriculum whiteboard + anchor grounding", () => {
       const pdfContent = postedBody?.pdfContent as { text?: string } | undefined;
       expect(pdfContent?.text).toContain("Book of Proof");
       expect(pdfContent?.text).toContain("Theorem 2.1");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("inferDisciplineLens 自动匹配 5 类学科魂，Hermes 后台侧写正确提炼并合并画像", async () => {
+    expect(inferDisciplineLens("数理统计与概率论").id).toBe("math_formal");
+    expect(inferDisciplineLens("分布式系统与 Raft 共识").id).toBe("cs_systems");
+    expect(inferDisciplineLens("分子细胞生物学与基因调控").id).toBe("life_natural");
+    expect(inferDisciplineLens("古苏美尔语").id).toBe("humanities_lang");
+    expect(inferDisciplineLens("宏观经济学与货币政策传导").id).toBe("social_econ");
+
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-hermes-prof-"));
+    try {
+      const { store } = await seedProject(dir);
+      await store.appendTranscript(ACCOUNT_ID, DOSSIER_ID, {
+        ts: "2026-12-15T00:00:00Z",
+        nodeId: "U1",
+        userMsg: "用图画一下 ∀ε∃N 为什么不能换顺序",
+        aiReply: "互换量词会改变变量依赖方向。",
+      });
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        ensureLearnerProfile(p).recurringBlindSpots = ["量词交换"];
+      });
+      const models = {
+        callLLM: async () => ({
+          content: {
+            cognitiveStyleAdd: ["偏爱图示优先", "喜欢边界反例"],
+            masteredAdd: ["量词顺序依赖"],
+            blindSpotAdd: ["存在量词作用域"],
+            blindSpotResolved: ["量词交换"],
+            recentInsight: "通过依赖箭头彻底分清 ∀ε∃N 与 ∃N∀ε",
+            profilerNote: "图示驱动型学习者，适合直接上反例与结构图。",
+          },
+          model: "opencode-go/deepseek-v4.1-flash",
+          provider: "opencode-go",
+          usage: "unknown" as const,
+        }),
+      } as unknown as ModelService;
+
+      const profiler = createBackgroundProfiler({ store, models });
+      const res = await profiler.distillNow(ACCOUNT_ID, DOSSIER_ID, { force: true });
+      expect(res.updated).toBe(true);
+      expect(res.learnerProfile.disciplineLens?.id).toBe("math_formal");
+      expect(res.learnerProfile.cognitiveStyle).toContain("偏爱图示优先");
+      expect(res.learnerProfile.recurringBlindSpots).not.toContain("量词交换");
+      expect(res.learnerProfile.recurringBlindSpots).toContain("存在量词作用域");
+      expect(res.learnerProfile.recentInsights?.[0]).toContain("依赖箭头");
+      expect(res.learnerProfile.profilerNote).toContain("图示驱动");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Anatomy 原理剖面机净化外链、隔离全局作用域并持久化到单元与对应伴学轮次", async () => {
+    const cleaned = sanitizeAnatomyHtml(
+      '<!doctype html><html><head><script src="https://cdn.example.com/bad.js"></script></head><body><svg></svg><script>const top=1;</script></body></html>',
+    );
+    expect(cleaned).not.toContain("cdn.example.com");
+    expect(cleaned).toContain("(() => {");
+    expect(cleaned).toContain("const top=1;");
+
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-anatomy-"));
+    try {
+      const { store } = await seedProject(dir);
+      const turnAt = "2026-12-15T01:00:00Z";
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.tutor.U1 = [
+          { role: "assistant", content: "测试批注", at: turnAt },
+        ];
+      });
+      const models = {
+        callLLM: async () => ({
+          content: {
+            title: "量词依赖机械联杆台",
+            metaphor: "双滑轨依赖联杆仪",
+            controlsHint: "拖动 ε 滑块观察 N 指针如何随动",
+            html: '<!doctype html><html><body><svg viewBox="0 0 600 400"><rect x="10" y="10" width="120" height="80"/></svg><script>console.log("ok")</script></body></html>',
+          },
+          model: "codex/gpt-6.2-sol",
+          provider: "magpie",
+          usage: "unknown" as const,
+        }),
+      } as unknown as ModelService;
+
+      const anatomy = createAnatomyService({ store, models });
+      const res = await anatomy.generate(ACCOUNT_ID, DOSSIER_ID, "U1", {
+        concept: "量词顺序依赖",
+        turnAt,
+      });
+      expect(res.artifact.title).toBe("量词依赖机械联杆台");
+      expect(res.artifact.html).toContain("<svg");
+
+      const saved = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(saved.anatomies?.U1).toHaveLength(1);
+      expect(saved.tutor.U1?.[0]?.anatomy?.id).toBe(res.artifact.id);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -554,6 +554,32 @@ export interface TutorWhiteboardSpec {
   updatedAt: string;
 }
 
+export type DisciplineLensId =
+  | "math_formal"
+  | "cs_systems"
+  | "life_natural"
+  | "humanities_lang"
+  | "social_econ"
+  | "general";
+
+export interface DisciplineLens {
+  id: DisciplineLensId;
+  label: string;
+  shortBadge: string;
+  focus: string;
+}
+
+export interface TutorAnatomyArtifact {
+  id: string;
+  title: string;
+  metaphor: string;
+  concept: string;
+  controlsHint: string;
+  html: string;
+  model: string;
+  createdAt: string;
+}
+
 export interface TutorTurn {
   role: "user" | "assistant";
   content: string;
@@ -564,6 +590,8 @@ export interface TutorTurn {
   citedMaterials?: string[];
   /** 伴学导师自主决定拉起的实时白板蓝图（可选，简单问答为 null/undefined）。 */
   whiteboard?: TutorWhiteboardSpec | null;
+  /** 按需生成的 Anatomy 等距互动原理剖面机（可选）。 */
+  anatomy?: TutorAnatomyArtifact | null;
   at: string;
   usage?: ModelUsage;
 }
@@ -579,6 +607,18 @@ export interface LearnerProfile {
   manualNote: string;
   difficultyLocked: boolean;
   updatedAt: string;
+  /** 按学科自动识别的教授思维魂（随课程主题自动适配，零下拉框负担）。 */
+  disciplineLens?: DisciplineLens;
+  /** Hermes 风格后台静默侧写：学习者偏好的直觉与讲解风格标签（最多 8 条）。 */
+  cognitiveStyle?: string[];
+  /** Hermes 风格近期认知突破/持久记忆摘要（最多 8 条）。 */
+  recentInsights?: string[];
+  /** Hermes 风格后台侧写器一句话动态总评。 */
+  profilerNote?: string;
+  /** 最近一次后台静默蒸馏的时间戳。 */
+  lastDistilledAt?: string | null;
+  /** 最近一次蒸馏处理到的 transcript 条数，避免重复蒸馏。 */
+  distilledTurnCount?: number;
   /** 按 nodeId/概念 key 记录 [0.05, 0.99] 掌握度，默认 0.35。 */
   bktMastery?: Record<string, number>;
   /** 最多 16 条高频错因标签。 */
@@ -616,6 +656,8 @@ export interface CurriculumProject {
   map: CurriculumMap | null;
   nodes: CurriculumNode[];
   tutor: Record<string, TutorTurn[]>;
+  /** 按单元保存的 Anatomy 互动原理剖面机，刷新不丢。 */
+  anatomies?: Record<string, TutorAnatomyArtifact[]>;
   exams: Record<string, CurriculumExamRecord>;
   learnerProfile: LearnerProfile | null;
   checkpoints: Checkpoint[];

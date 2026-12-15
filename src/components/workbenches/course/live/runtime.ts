@@ -37,6 +37,17 @@ export interface TutorWhiteboardSpec {
   updatedAt: string;
 }
 
+export interface TutorAnatomyArtifact {
+  id: string;
+  title: string;
+  metaphor: string;
+  concept: string;
+  controlsHint: string;
+  html: string;
+  model: string;
+  createdAt: string;
+}
+
 export interface CurriculumUiState {
   step: number;
   reach: Record<1 | 2 | 3 | 4, boolean>;
@@ -50,6 +61,7 @@ export interface CurriculumRuntimeHandle {
   goStep: (step: number) => void;
   switchModel: (id: string) => void;
   askFromWhiteboard: (prompt: string, boardContext?: string) => void;
+  buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => void;
   destroy: () => void;
 }
 
@@ -64,6 +76,15 @@ export interface CurriculumMountOptions {
   onOpenWhiteboard?: (
     spec: TutorWhiteboardSpec | null,
     meta?: { streaming?: boolean },
+  ) => void;
+  onOpenAnatomy?: (
+    state: {
+      artifact: TutorAnatomyArtifact | null;
+      loading: boolean;
+      concept: string;
+      contextText?: string;
+      turnAt?: string;
+    } | null,
   ) => void;
   onLoaded?: () => void;
   onError?: (msg: string) => void;
@@ -3382,9 +3403,13 @@ function renderV04() {
       lessonNo: m.lessonNo,
       slidePage: m.slidePage,
       whiteboard: m.whiteboard || null,
+      anatomy: m.anatomy || null,
+      at: m.at || '',
     }));
     opts.onOpenWhiteboard?.(null);
+    opts.onOpenAnatomy?.(null);
   }
+  const lpLens = lpOf(p)?.disciplineLens || null;
   v.dataset.theater = S.theater ? '1' : '0';
   v.innerHTML = `
     <div class="curr-lessons-panel" id="curr-lessons-panel"></div>
@@ -3393,7 +3418,8 @@ function renderV04() {
       <button class="curr-mt-rail" id="curr-mt-rail" title="展开伴学">${MT_ICON.expand}<span>伴学</span></button>
       <header class="curr-mt-head">
         <div class="curr-mt-title"><b>伴学批注</b><small>TUTOR</small>
-          <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
+          ${lpLens ? `<span class="curr-lens-pill" title="学科自动教授魂：${esc(lpLens.label)}（${esc(lpLens.focus)}）">${esc(lpLens.shortBadge)}</span>` : ''}
+          <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写、Hermes 后台画像与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
           <button class="curr-mt-tog" id="curr-tutor-tog" title="收起伴学" aria-label="收起伴学">${MT_ICON.collapse}</button></div>
         <div class="curr-mt-tabrow">
           <nav class="curr-mt-tabs" role="tablist">
@@ -3435,6 +3461,31 @@ function renderV04() {
       e.preventDefault();
       const item = S.tutorHistory[Number(wbBtn.dataset.ti)];
       if (item?.whiteboard) opts.onOpenWhiteboard?.(item.whiteboard);
+      return;
+    }
+    const anatOpen = e.target.closest('.curr-an-open');
+    if (anatOpen) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(anatOpen.dataset.ti)];
+      if (item?.anatomy) {
+        opts.onOpenAnatomy?.({
+          artifact: item.anatomy,
+          loading: false,
+          concept: item.anatomy.concept,
+          contextText: item.text,
+          turnAt: item.at || undefined,
+        });
+      }
+      return;
+    }
+    const anatGen = e.target.closest('.curr-tanat');
+    if (anatGen) {
+      e.preventDefault();
+      const idx = Number(anatGen.dataset.ti);
+      const item = S.tutorHistory[idx];
+      const prevUser = idx > 0 && S.tutorHistory[idx - 1]?.role === 'user' ? S.tutorHistory[idx - 1].text : '';
+      const concept = item?.whiteboard?.title || prevUser || firstSentence(item?.text || '');
+      if (concept) void buildAnatomy(concept, item?.text || '', item?.at || undefined, false, idx);
       return;
     }
     const sp = e.target.closest('.curr-tspeak');
@@ -3693,7 +3744,7 @@ function renderV04Stage() {
   if (!p || !n) return;
   hideSelTool();
   syncShellFlags();
-  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); renderExam(stage, p, n); return; }
+  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); renderExam(stage, p, n); return; }
   const lesson = curLesson(n);
   if (!lesson) {
     stage.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box">
@@ -4626,7 +4677,7 @@ function renderTutorBody() {
         <div>${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>${m.meta ? `<small>${esc(m.meta)}</small>` : ''}` : `<p>${esc(String(m.text).replace(/\s*（当前正在看第[^）]*）\s*$/, ''))}</p>`}</div>
       </div>` : `
       <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}" data-streaming="${m.streaming ? 1 : 0}">
-        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : '导师批注'}</span><span class="curr-mt-acts">${m.streaming ? '' : `${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
+        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : '导师批注'}</span><span class="curr-mt-acts">${m.streaming ? '' : `<button class="curr-tanat" data-ti="${i}" title="按 wheresryan22/anatomy 规范把这条讲解做成可拨动的等距原理剖面机">⚙ 原理机</button>${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
         <div class="curr-tutor-text">${m.text ? renderRichMd(m.text) : '<div class="curr-chat-typing"><i></i><i></i><i></i></div>'}</div>
         ${m.whiteboard ? `
           <div class="curr-wb-card">
@@ -4638,6 +4689,18 @@ function renderTutorBody() {
             <div class="curr-wb-card-foot">
               <span>${m.whiteboard.nodes?.length || 0} 节点 · ${m.whiteboard.edges?.length || 0} 连线</span>
               <button type="button" class="curr-wb-open" data-ti="${i}">重放 Excalidraw 板书 ↗</button>
+            </div>
+          </div>` : ''}
+        ${m.anatomy ? `
+          <div class="curr-wb-card curr-an-card">
+            <div class="curr-wb-card-top">
+              <span class="curr-wb-card-badge curr-an-badge">ANATOMY</span>
+              <b title="${esc(m.anatomy.title)}">${esc(m.anatomy.title)}</b>
+            </div>
+            ${m.anatomy.metaphor ? `<p class="curr-wb-card-why">装置隐喻：${esc(m.anatomy.metaphor)}</p>` : ''}
+            <div class="curr-wb-card-foot">
+              <span>等距互动原理剖面机</span>
+              <button type="button" class="curr-an-open" data-ti="${i}">打开互动原理机 ↗</button>
             </div>
           </div>` : ''}
       </article>`).join('')) +
@@ -4804,8 +4867,11 @@ async function sendTutor(preset, quote, boardContext) {
 
     if (r.project && S.project?.id === r.project.id) { S.project = r.project; syncProfileBadges(); }
     const wb = r.whiteboard || null;
+    const savedTurns = r.project?.tutor?.[n.id] || [];
+    const lastSavedAi = [...savedTurns].reverse().find((t) => t.role === 'assistant');
     liveAi.text = r.reply || '（模型未回复）';
     liveAi.whiteboard = wb;
+    liveAi.at = lastSavedAi?.at || new Date().toISOString();
     liveAi.streaming = false;
     liveAi.drawingBoard = false;
     if (r.autoCheckpoint) S.tutorHistory.push({ role: 'sys', text: '' });
@@ -4980,6 +5046,9 @@ function renderProfileModal() {
   const d = lpDiff(p);
   const mastered = lp.masteredConcepts || [];
   const blind = lp.recurringBlindSpots || [];
+  const cogStyle = lp.cognitiveStyle || [];
+  const insights = lp.recentInsights || [];
+  const lens = lp.disciplineLens || null;
   const cps = (p.checkpoints || []).slice().reverse();
   let host = $('#curr-lp-modal');
   const fresh = !host;
@@ -4992,7 +5061,24 @@ function renderProfileModal() {
       <dl class="curr-lpm-dl">
         <div><dt>推断基础</dt><dd>${esc(lp.priorSummary || '未填写基础说明')}</dd></div>
         <div><dt>深度目标</dt><dd>${esc(lp.targetDepth || '—')}${lp.difficultyLocked ? '<em>难度已手动锁定</em>' : '<em>随考场成绩自动微调</em>'}</dd></div>
+        ${lens ? `<div><dt>学科教授魂</dt><dd><b>${esc(lens.label)}</b> <em>${esc(lens.focus)}</em></dd></div>` : ''}
       </dl>
+      <div class="curr-lpm-hermes">
+        <div class="curr-lpm-hermes-hd">
+          <div><b>Hermes 后台静默侧写</b><small>${lp.lastDistilledAt ? `最近蒸馏 ${fmtDate(lp.lastDistilledAt).slice(5)} ${fmtTime(lp.lastDistilledAt)}` : '随伴学与交卷自动后台提炼'}</small></div>
+          <button type="button" class="curr-lpm-distill" data-distill-profile ${LPM.busy ? 'disabled' : ''}>${LPM.busy ? '蒸馏中…' : '↻ 立即蒸馏侧写'}</button>
+        </div>
+        <p class="curr-lpm-hermes-note">${esc(lp.profilerNote || '尚未完成首次后台侧写；多聊两轮伴学或点右上角立即蒸馏，即可提炼你的认知偏好与思维盲区。')}</p>
+        <div class="curr-lpm-hermes-row">
+          <small>认知偏好</small>
+          <p class="curr-lpm-chips" data-k="style">${cogStyle.length ? cogStyle.map(x => `<span>${esc(x)}<button data-rm-style="${esc(x)}" title="移除此偏好" ${LPM.busy ? 'disabled' : ''}>×</button></span>`).join('') : '<em>持续观察中…</em>'}</p>
+        </div>
+        ${insights.length ? `
+        <div class="curr-lpm-hermes-row">
+          <small>近期关键突破</small>
+          <ul class="curr-lpm-insights">${insights.slice().reverse().map(x => `<li><span>${esc(x)}</span><button data-rm-insight="${esc(x)}" title="移除" ${LPM.busy ? 'disabled' : ''}>×</button></li>`).join('')}</ul>
+        </div>` : ''}
+      </div>
       <h4 class="curr-lpm-h"><b>校准难度</b><small>考官出卷与导师讲解都按此档位</small></h4>
       <div class="curr-lpm-dial" role="radiogroup" aria-label="校准难度">
         ${DIFF_OPTS.map(([k, l, sub]) => `<button role="radio" data-diff="${k}" aria-checked="${d === k ? 'true' : 'false'}" ${LPM.busy ? 'disabled' : ''}><span>${k}</span><b>${l}</b><small>${sub}</small></button>`).join('')}
@@ -5074,6 +5160,12 @@ function renderProfileModal() {
       }
       const ms = e.target.closest('[data-master]');
       if (ms && !ms.disabled) { saveProfile({ markMastered: ms.dataset.master }, '已移入已掌握概念'); return; }
+      const rs = e.target.closest('[data-rm-style]');
+      if (rs && !rs.disabled) { saveProfile({ removeCognitiveStyle: rs.dataset.rmStyle }, '已移除认知偏好'); return; }
+      const ri = e.target.closest('[data-rm-insight]');
+      if (ri && !ri.disabled) { saveProfile({ removeInsight: ri.dataset.rmInsight }, '已移除记忆条目'); return; }
+      const dp = e.target.closest('[data-distill-profile]');
+      if (dp && !dp.disabled) { void distillProfileNow(); return; }
       const ex = e.target.closest('[data-export]');
       if (ex && !ex.disabled) exportTranscript(ex.dataset.export);
     });
@@ -5727,6 +5819,61 @@ function emitUiState() {
   });
 }
 
+async function distillProfileNow() {
+  const p = S.project;
+  if (!p || LPM.busy) return;
+  LPM.busy = true;
+  renderProfileModal();
+  try {
+    const r = await api('POST', `/api/projects/${p.id}/profile/distill`, { force: true });
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    syncProfileBadges();
+    toast('Hermes 侧写蒸馏已完成', 'ok');
+    refreshHealth();
+  } catch (e) {
+    toast(`侧写蒸馏失败：${e.message}`, 'error');
+  } finally {
+    LPM.busy = false;
+    renderProfileModal();
+  }
+}
+
+async function buildAnatomy(concept, contextText, turnAt, force, turnIdx) {
+  const p = S.project;
+  const n = curNode();
+  if (!p || !n || !concept) return;
+  opts.onOpenAnatomy?.({
+    artifact: null,
+    loading: true,
+    concept,
+    contextText,
+    turnAt,
+  });
+  try {
+    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anatomy`, {
+      concept,
+      contextText: contextText || undefined,
+      turnAt: turnAt || undefined,
+      force: !!force,
+    });
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    const artifact = r.artifact || null;
+    if (artifact && Number.isInteger(turnIdx) && S.tutorHistory[turnIdx]) {
+      S.tutorHistory[turnIdx].anatomy = artifact;
+      if (S.nodeId === n.id) renderTutorBody();
+    }
+    opts.onOpenAnatomy?.(
+      artifact
+        ? { artifact, loading: false, concept: artifact.concept, contextText, turnAt }
+        : null,
+    );
+    refreshHealth();
+  } catch (e) {
+    opts.onOpenAnatomy?.(null);
+    toast(`原理剖面机生成失败：${e.message}`, 'error');
+  }
+}
+
 function goStep(step) {
   if (destroyed) return;
   const p = S.project;
@@ -5736,7 +5883,7 @@ function goStep(step) {
     toast('此阶段尚未解锁');
     return;
   }
-  if (step !== 4) opts.onOpenWhiteboard?.(null);
+  if (step !== 4) { opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); }
   S.step = step;
   if (step === 4 && !S.nodeId && p.nodes?.length) S.nodeId = (p.nodes.find(n => n.status !== 'locked') || p.nodes[0]).id;
   renderAll();
@@ -5778,6 +5925,10 @@ return {
     if (S.theater) setTheater(false);
     setTutorCollapsed(false);
     void sendTutor(prompt, undefined, boardContext);
+  },
+  buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => {
+    if (destroyed) return;
+    void buildAnatomy(concept, contextText, turnAt, force);
   },
   destroy() {
   destroyed = true;

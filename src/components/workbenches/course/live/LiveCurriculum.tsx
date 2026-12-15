@@ -7,12 +7,14 @@ import {
   mountCurriculumRuntime,
   type CurriculumRuntimeHandle,
   type CurriculumUiState,
+  type TutorAnatomyArtifact,
   type TutorWhiteboardSpec,
 } from './runtime';
 import '../../engineering/explorer.css';
 import './live-curriculum.css';
 
 const TutorWhiteboardPanel = lazy(() => import('./TutorWhiteboardPanel'));
+const TutorAnatomyPanel = lazy(() => import('./TutorAnatomyPanel'));
 
 let katexLoadPromise: Promise<void> | null = null;
 
@@ -114,6 +116,13 @@ export default function LiveCurriculum({
     spec: TutorWhiteboardSpec;
     streaming: boolean;
   } | null>(null);
+  const [activeAnatomy, setActiveAnatomy] = useState<{
+    artifact: TutorAnatomyArtifact | null;
+    loading: boolean;
+    concept: string;
+    contextText?: string;
+    turnAt?: string;
+  } | null>(null);
   const [ui, setUi] = useState<CurriculumUiState>({
     step: 1,
     reach: { 1: true, 2: false, 3: false, 4: false },
@@ -149,8 +158,14 @@ export default function LiveCurriculum({
       onPosition: (p) => onPositionRef.current?.(p),
       onOpenResearch: openResearch,
       onUiState: (next) => setUi(next),
-      onOpenWhiteboard: (spec, meta) =>
-        setActiveWhiteboard(spec ? { spec, streaming: !!meta?.streaming } : null),
+      onOpenWhiteboard: (spec, meta) => {
+        if (spec) setActiveAnatomy(null);
+        setActiveWhiteboard(spec ? { spec, streaming: !!meta?.streaming } : null);
+      },
+      onOpenAnatomy: (state) => {
+        if (state) setActiveWhiteboard(null);
+        setActiveAnatomy(state);
+      },
       onLoaded: () => setLoading(false),
       onError: (msg) => {
         setLoading(false);
@@ -161,6 +176,7 @@ export default function LiveCurriculum({
       return () => {
       handleRef.current = null;
       setActiveWhiteboard(null);
+      setActiveAnatomy(null);
       handle.destroy();
     };
   }, [adapter, dossier?.id, dossier?.title, openResearch]);
@@ -334,6 +350,33 @@ export default function LiveCurriculum({
                 spec={activeWhiteboard.spec}
                 streaming={activeWhiteboard.streaming}
                 onClose={() => setActiveWhiteboard(null)}
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+                onBuildAnatomy={(concept, boardContext) => {
+                  handleRef.current?.buildAnatomy(concept, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
+          {activeAnatomy && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开原理剖面机…</div></div>}>
+              <TutorAnatomyPanel
+                artifact={activeAnatomy.artifact}
+                loading={activeAnatomy.loading}
+                concept={activeAnatomy.concept}
+                onClose={() => setActiveAnatomy(null)}
+                onRegenerate={
+                  activeAnatomy.concept
+                    ? () =>
+                        handleRef.current?.buildAnatomy(
+                          activeAnatomy.concept,
+                          activeAnatomy.contextText,
+                          activeAnatomy.turnAt,
+                          true,
+                        )
+                    : undefined
+                }
                 onAskFollowUp={(prompt, boardContext) => {
                   handleRef.current?.askFromWhiteboard(prompt, boardContext);
                 }}

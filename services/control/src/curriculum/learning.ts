@@ -51,6 +51,7 @@ import {
   extractTutorWhiteboard,
   normalizeWhiteboardSpec,
 } from "./whiteboard";
+import { lensSpecOf, type BackgroundProfiler } from "./profiler";
 
 const DIFF_LABELS: Record<Difficulty, string> = {
   L1: "L1 · 概念直觉与工具入门（严禁超纲证明）",
@@ -160,6 +161,8 @@ const GRADE_SYSTEM = `你是 ReinLab 独立验收考官（Critic），按透明 
 export interface CurriculumLearningOptions {
   store: CurriculumStore;
   models: ModelService;
+  /** 可选：Hermes 式后台静默侧写器；在伴学与考卷提交后异步提炼认知侧写。 */
+  profiler?: BackgroundProfiler;
   now?: () => Date;
   /** 当新课程从空标题推断出明确学科名时，同步回写 ReinLab 档案标题（仅覆盖占位标题）。 */
   onSubjectResolved?: (
@@ -262,6 +265,8 @@ export interface ProfileInput {
   removeMastered?: unknown;
   addBlindSpot?: unknown;
   removeBlindSpot?: unknown;
+  removeCognitiveStyle?: unknown;
+  removeInsight?: unknown;
 }
 
 export interface CheckpointInput {
@@ -582,6 +587,7 @@ export function extractPdfText(buffer: Buffer): {
 export class CurriculumLearningService {
   private readonly store: CurriculumStore;
   private readonly models: ModelService;
+  private readonly profiler?: BackgroundProfiler;
   private readonly onSubjectResolved?: CurriculumLearningOptions["onSubjectResolved"];
 
   constructor(options: CurriculumLearningOptions) {
@@ -593,11 +599,25 @@ export class CurriculumLearningService {
       );
     this.store = options.store;
     this.models = options.models;
+    this.profiler = options.profiler;
     this.onSubjectResolved = options.onSubjectResolved;
   }
 
   private view(project: CurriculumProject): CurriculumPublicView {
-    return toPublicView(project);
+    const out = toPublicView(project);
+    if (!out.learnerProfile.disciplineLens) {
+      const lens = lensSpecOf(project);
+      out.learnerProfile = {
+        ...out.learnerProfile,
+        disciplineLens: {
+          id: lens.id,
+          label: lens.label,
+          shortBadge: lens.shortBadge,
+          focus: lens.focus,
+        },
+      };
+    }
+    return out;
   }
 
   private async idempotent<T>(
@@ -1255,16 +1275,21 @@ export class CurriculumLearningService {
         const lesson = lessonNo
           ? (node.lessons ?? []).find((item) => item.no === lessonNo) ?? null
           : null;
+        const lens = lensSpecOf(base);
         const system = `你是 ReinLab 的 DeepTutor 伴学导师，陪学习者学习「${base.subject}」单元 ${node.id}《${node.title}》。
+${lens.professorRule}
 ${persona.rule}
 
-当前学习者侧写（务必据此校准深浅，绝不讲超纲废话）：
+当前学习者动态侧写（Hermes 后台持续提炼，务必据此校准深浅与直觉通道，绝不讲超纲废话）：
 - 基础：${profile.priorSummary || base.searchContract.background || "未说明"}
 - 深度目标：${profile.targetDepth} · 当前校准难度：${
           DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty
         }
+- 认知偏好：${(profile.cognitiveStyle ?? []).join("、") || "（持续观察中）"}
 - 已掌握概念：${profile.masteredConcepts.slice(-8).join("、") || "（暂无）"}
 - 近期卡点：${profile.recurringBlindSpots.slice(-6).join("、") || "（暂无）"}
+${(profile.recentInsights ?? []).length ? `- 近期关键突破：${profile.recentInsights!.slice(-3).join("；")}` : ""}
+${profile.profilerNote ? `- 后台侧写建议：${profile.profilerNote}` : ""}
 
 单元目标：\n${node.objectives
           .map((objective, index) => `${index + 1}. ${objective}`)
@@ -1402,6 +1427,12 @@ ${TUTOR_WHITEBOARD_PROMPT}`;
             } satisfies TutorTurn);
             if (log.length > 80) log.splice(0, log.length - 80);
             currentProfile.preferredStyle = personaKey;
+            currentProfile.disciplineLens = {
+              id: lens.id,
+              label: lens.label,
+              shortBadge: lens.shortBadge,
+              focus: lens.focus,
+            };
             currentProfile.updatedAt = nowIso();
             const userTurns = log.filter((turn) => turn.role === "user").length;
             let autoCheckpoint: Checkpoint | null = null;
@@ -1422,6 +1453,8 @@ ${TUTOR_WHITEBOARD_PROMPT}`;
             return { autoCheckpoint };
           },
         );
+        // 异步触发 Hermes 式后台静默侧写（不阻塞当前伴学返回）
+        this.profiler?.scheduleDistill(accountId, dossierId);
         return {
           reply,
           mode,
@@ -1562,6 +1595,14 @@ ${TUTOR_WHITEBOARD_PROMPT}`;
           if (typeof input.removeBlindSpot === "string")
             profile.recurringBlindSpots = profile.recurringBlindSpots.filter(
               (item) => item !== input.removeBlindSpot,
+            );
+          if (typeof input.removeCognitiveStyle === "string")
+            profile.cognitiveStyle = (profile.cognitiveStyle ?? []).filter(
+              (item) => item !== input.removeCognitiveStyle,
+            );
+          if (typeof input.removeInsight === "string")
+            profile.recentInsights = (profile.recentInsights ?? []).filter(
+              (item) => item !== input.removeInsight,
             );
           profile.updatedAt = nowIso();
         });
@@ -1943,6 +1984,8 @@ ${TUTOR_WHITEBOARD_PROMPT}`;
             } satisfies Omit<ExamSubmitResult, "project">;
           },
         );
+        // 考卷交卷后强制触发一次 Hermes 后台侧写，同步考场薄弱点与认知建议
+        this.profiler?.scheduleDistill(accountId, dossierId, { force: true });
         return {
           result: { ...applied.result, project: this.view(applied.project) },
           project: this.view(applied.project),

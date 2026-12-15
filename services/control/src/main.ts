@@ -49,6 +49,8 @@ import { createOpenmaicService } from "./curriculum/openmaic";
 import { createCurriculumSwarm } from "./curriculum/swarm";
 import { createCurriculumLearning } from "./curriculum/learning";
 import { createAnchorService } from "./curriculum/anchors";
+import { createBackgroundProfiler } from "./curriculum/profiler";
+import { createAnatomyService } from "./curriculum/anatomy";
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -526,9 +528,18 @@ const curriculumSwarm = createCurriculumSwarm({
   models: curriculumModels,
   store: curriculumStore,
 });
+const curriculumProfiler = createBackgroundProfiler({
+  store: curriculumStore,
+  models: curriculumModels,
+});
+const curriculumAnatomy = createAnatomyService({
+  store: curriculumStore,
+  models: curriculumModels,
+});
 const curriculumLearning = createCurriculumLearning({
   store: curriculumStore,
   models: curriculumModels,
+  profiler: curriculumProfiler,
   onSubjectResolved: async (accountId, dossierId, subject) => {
     await database.withAccount(accountId, async (client) => {
       const updated = await client.query(
@@ -624,6 +635,8 @@ const app = await createApp({
     swarm: curriculumSwarm,
     learning: curriculumLearning,
     anchors: curriculumAnchors,
+    profiler: curriculumProfiler,
+    anatomy: curriculumAnatomy,
   },
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },

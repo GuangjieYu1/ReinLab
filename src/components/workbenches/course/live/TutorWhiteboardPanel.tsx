@@ -10,6 +10,7 @@ interface TutorWhiteboardPanelProps {
   streaming?: boolean;
   onClose: () => void;
   onAskFollowUp: (prompt: string, boardContext: string) => void;
+  onBuildAnatomy?: (concept: string, boardContext: string) => void;
 }
 
 const EXCALIDRAW_PALETTE: Record<string, { stroke: string; bg: string }> = {
@@ -288,6 +289,7 @@ export default function TutorWhiteboardPanel({
   streaming = false,
   onClose,
   onAskFollowUp,
+  onBuildAnatomy,
 }: TutorWhiteboardPanelProps) {
   const [mod, setMod] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -583,6 +585,16 @@ export default function TutorWhiteboardPanel({
               title="重新播放一笔一画板书动画"
             >
               ▶ 重放板书
+            </button>
+          )}
+          {!streaming && onBuildAnatomy && (
+            <button
+              type="button"
+              className="curr-wb-btn"
+              onClick={() => onBuildAnatomy(spec.title, buildBoardSummary(spec))}
+              title="按 wheresryan22/anatomy 规范把当前概念做成可拨动的等距机械剖面机"
+            >
+              ⚙ 原理剖面机
             </button>
           )}
           {spec.drawioXml && !streaming && (
