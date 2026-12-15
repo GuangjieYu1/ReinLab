@@ -366,6 +366,15 @@ export async function transitRoute(input: {
   }
 }
 
+function downsampleLine(coords: LngLat[], maxPoints = 64): LngLat[] {
+  if (coords.length <= maxPoints) return coords;
+  const out: LngLat[] = [];
+  const step = (coords.length - 1) / (maxPoints - 1);
+  for (let i = 0; i < maxPoints - 1; i += 1) out.push(coords[Math.round(i * step)]);
+  out.push(coords[coords.length - 1]);
+  return out;
+}
+
 export type MultiRouteLegSummary = {
   fromName: string;
   toName: string;
@@ -392,6 +401,7 @@ export async function multiStopRoute(input: {
   totalTaxiCostCny: number | null;
   amapWaypointsSummary?: { distanceM: number; durationMin: number; taxiCostCny: number | null } | null;
   legs: MultiRouteLegSummary[];
+  legGeometries: (LngLat[] | null)[];
   source: Source;
 }> {
   const mode = input.mode ?? "auto";
@@ -407,8 +417,8 @@ export async function multiStopRoute(input: {
       : null;
 
   // 2) 并行算每相邻两点明细（auto 模式下直线 ≤ 2 km 走步行，> 2 km 走打车/驾车）
-  const legs = await Promise.all(
-    pts.slice(0, -1).map(async (from, i): Promise<MultiRouteLegSummary> => {
+  const legPairs = await Promise.all(
+    pts.slice(0, -1).map(async (from, i): Promise<{ leg: MultiRouteLegSummary; geometry: LngLat[] | null }> => {
       const to = pts[i + 1];
       const straight = haversineM(from.at, to.at);
       const legMode =
@@ -421,24 +431,32 @@ export async function multiStopRoute(input: {
             : await drivingRoute({ from: from.at, to: to.at, timezone: input.timezone });
       if (res.state === "ok") {
         return {
-          fromName: from.name,
-          toName: to.name,
-          mode: res.mode ?? legMode,
-          distanceM: res.distanceM,
-          durationMin: Math.max(1, Math.round(res.durationS / 60)),
-          ...(res.taxiCostCny ? { taxiCostCny: res.taxiCostCny } : {}),
+          leg: {
+            fromName: from.name,
+            toName: to.name,
+            mode: res.mode ?? legMode,
+            distanceM: res.distanceM,
+            durationMin: Math.max(1, Math.round(res.durationS / 60)),
+            ...(res.taxiCostCny ? { taxiCostCny: res.taxiCostCny } : {}),
+          },
+          geometry: res.geometry.length >= 2 ? downsampleLine(res.geometry, 64) : [from.at, to.at],
         };
       }
       return {
-        fromName: from.name,
-        toName: to.name,
-        mode: "unavailable",
-        distanceM: null,
-        durationMin: null,
-        reason: res.reason,
+        leg: {
+          fromName: from.name,
+          toName: to.name,
+          mode: "unavailable",
+          distanceM: null,
+          durationMin: null,
+          reason: res.reason,
+        },
+        geometry: null,
       };
     }),
   );
+  const legs = legPairs.map((p) => p.leg);
+  const legGeometries = legPairs.map((p) => p.geometry);
 
   const totalDistanceM = legs.reduce((s, l) => s + (l.distanceM ?? 0), 0);
   const totalDurationMin = legs.reduce((s, l) => s + (l.durationMin ?? 0), 0);
@@ -469,6 +487,7 @@ export async function multiStopRoute(input: {
           }
         : null,
     legs,
+    legGeometries,
     source: amapSource(),
   };
 }

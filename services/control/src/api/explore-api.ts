@@ -55,6 +55,7 @@ import {
 } from "../explore/profiles";
 import { planUsage } from "../explore/usage";
 import { searchPlaces } from "../explore/providers";
+import { detectLinkReaderStatus } from "../explore/link-reader";
 import {
   defaultFontFile,
   generateBook,
@@ -150,6 +151,8 @@ export function publishCamera(
 }
 
 export function registerExploreApi(app: Hono<ApiEnv>, database: Database, options: ExploreApiOptions = {}) {
+  app.get("/v1/explore/link-reader/status", async (c) => c.json(await detectLinkReaderStatus()));
+
   app.get("/v1/explore/plans/:dossierId", (c) =>
     database.withAccount(c.get("accountId"), async (client) =>
       c.json(await readPlan(client, c.get("accountId"), c.req.param("dossierId"))),

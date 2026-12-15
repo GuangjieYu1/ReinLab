@@ -10,7 +10,7 @@ import { announceDossierChanged, nameFromPaper, publishAccountEvent } from "../d
 import { applyOps, loadPlan, readPlan, stopCenter, weatherView, type OpsOutcome } from "../explore/service";
 import { createProfile, deleteProfile, listProfiles, updateProfile } from "../explore/profiles";
 import { addWebRef, fetchWebRef, listRefs, updateRefBinding, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
-import { readExploreLink } from "../explore/link-reader";
+import { readExploreLink, searchSocialPosts } from "../explore/link-reader";
 import { reviewTool, REVIEW_TOOLS } from "../explore/review-tools";
 import { cameraPointOf, computeStopLight2For, loadScene } from "../explore/light-job";
 import type { PhotoStore } from "../explore/photo-store";
@@ -190,6 +190,7 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "book",
     "ref_add",
     "read_link",
+    "social_search",
     "places",
     "route",
     "light",
@@ -1106,6 +1107,20 @@ async function exploreTool(
       timezone,
       ...(typeof args.provider === "string" ? { provider: args.provider } : {}),
     });
+    if (items.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "place",
+        query: String(args.q ?? ""),
+        place: {
+          name: items[0].name,
+          at: items[0].at,
+          ...(items[0].address ? { address: items[0].address } : {}),
+        },
+      });
+    }
     return { status: 200, body: { result: { items } } };
   }
   if (input.tool === "route") {
@@ -1159,7 +1174,26 @@ async function exploreTool(
         city,
         timezone: tz,
       });
-      return { status: 200, body: { result: summary } };
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "route",
+        mode: summary.mode,
+        points: multiPoints,
+        legs: summary.legs.map((l, i) => ({
+          fromName: l.fromName,
+          toName: l.toName,
+          mode: l.mode,
+          distanceM: l.distanceM,
+          durationMin: l.durationMin,
+          geometry: summary.legGeometries[i] ?? null,
+        })),
+        totalDistanceM: summary.totalDistanceM,
+        totalDurationMin: summary.totalDurationMin,
+      });
+      const { legGeometries: _omit, ...forModel } = summary;
+      return { status: 200, body: { result: forModel } };
     }
 
     // 2) 两点路线（兼容旧调用；默认 mode="auto" 在跨区 > 2 km 时自动切高德打车/驾车）
@@ -1182,6 +1216,34 @@ async function exploreTool(
         : effectiveMode === "transit"
           ? await transitRoute({ from, to, city, timezone: tz })
           : await drivingRoute({ from, to, timezone: tz });
+    if (leg.state === "ok") {
+      const fromName = fromStop?.name ?? "起点";
+      const toName = toStop?.name ?? "终点";
+      const minutes = Math.max(1, Math.round(leg.durationS / 60));
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "route",
+        mode: leg.mode ?? effectiveMode,
+        points: [
+          { name: fromName, at: from },
+          { name: toName, at: to },
+        ],
+        legs: [
+          {
+            fromName,
+            toName,
+            mode: leg.mode ?? effectiveMode,
+            distanceM: leg.distanceM,
+            durationMin: minutes,
+            geometry: leg.geometry,
+          },
+        ],
+        totalDistanceM: leg.distanceM,
+        totalDurationMin: minutes,
+      });
+    }
     return {
       status: 200,
       body: {
@@ -1261,6 +1323,14 @@ async function exploreTool(
         },
       },
     };
+  }
+  if (input.tool === "social_search") {
+    const platform = String(args.platform ?? "xiaohongshu").trim();
+    const query = String(args.query ?? "").trim();
+    if (!query) throw new ApiFailure("SOCIAL_QUERY_REQUIRED", 400, "需要搜索关键词。");
+    const limit = Math.max(1, Math.min(15, Number(args.limit ?? 8) || 8));
+    const res = await searchSocialPosts({ platform, query, limit });
+    return { status: 200, body: { result: res } };
   }
   if (input.tool === "ref_add") {
     // 1) 给用户已经拖进来的参考图改标记（style → same-spot）或绑定到某个停留点，免重复下载

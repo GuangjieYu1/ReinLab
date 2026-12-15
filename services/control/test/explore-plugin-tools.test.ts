@@ -23,6 +23,7 @@ const EXPECTED_EXPLORE_TOOLS = [
   "explore_refs",
   "explore_ref_add",
   "explore_read_link",
+  "explore_social_search",
   "explore_usage",
   "explore_book",
   "explore_places",

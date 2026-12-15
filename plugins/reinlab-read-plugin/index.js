@@ -362,9 +362,9 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_read_link",
         description:
-          "读取用户贴来的小红书 / B站 / 马蜂窝 / 携程等攻略原文与配图，并自动把抓到的实拍参考图存进本档案（返回 savedRefs 的 id，可直接绑到 stop.refs）。B站走公开接口；小红书等页面复用用户本机已登录的素材浏览器配置。若遇到登录墙或人机验证会如实返回 needsLogin/captchaBlocked，绝不绕过——此时直接告知用户在本地素材浏览器登录一次或把截图拖进输入框即可。",
+          "读取用户贴来的小红书 / B站 / Instagram / Flickr / 500px / 知乎 / 马蜂窝 / 携程等攻略原文与配图，并自动把抓到的实拍参考图存进本档案（返回 savedRefs 的 id，可直接绑到 stop.refs）。自动按 4 档路由：OpenCLI（Chrome 扩展桥）→ B站公开接口 / gallery-dl 图集快路径 → 本机真实 Chrome CDP（复用用户已登录态）→ 公开静态页/素材浏览器兜底。若遇到登录墙、安全限制（如小红书 300012）或人机验证会如实返回 ok:false 与原因，绝不绕过。",
         parameters: {
-          url: { type: "string", required: true, description: "用户提供的攻略或视频链接（http/https）。" },
+          url: { type: "string", required: true, description: "用户提供的攻略、帖子或视频链接（http/https）。" },
           saveImages: { type: "boolean", description: "是否自动把帖子里的实拍图存成档案参考图（默认 true）。" },
           maxImages: { type: "number", description: "最多保存几张实拍图（默认 3，上限 6）。" },
           stopId: { type: "string", description: "可选：若已知对应停留点 id，直接绑上去。" },
@@ -372,6 +372,27 @@ export function apply(ctx, config) {
         output,
         async execute(args) {
           return unwrap(await call("explore", "read_link", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_social_search",
+        description:
+          "在小红书 / B站 / 知乎 / 携程 / Instagram / X / Reddit 上直接按关键词搜真实机位攻略帖（走本机 OpenCLI + 用户已登录的 Chrome Browser Bridge）。拿到帖子标题、作者、点赞和链接后，看中哪条再调 explore_read_link 读原文并把实拍图落盘。如果 Browser Bridge 尚未连接，会如实提示，切勿编造搜索结果。",
+        parameters: {
+          platform: {
+            type: "string",
+            required: true,
+            description: "平台名：xiaohongshu | bilibili | zhihu | ctrip | instagram | twitter | reddit。",
+          },
+          query: { type: "string", required: true, description: "搜索关键词，例如「大连 冬季 人像 机位」。" },
+          limit: { type: "number", description: "返回条数（默认 8，上限 15）。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "social_search", args));
         },
       }),
     );

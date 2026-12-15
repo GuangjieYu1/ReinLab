@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import maplibregl, { type Map as MLMap, type GeoJSONSource } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Basemap, CanvasObject, ExplorePlan, LngLat, Viewport } from '../../../../../packages/contracts/src/explore';
-import type { MapConfig } from './adapter';
+import type { MapConfig, ProbeOverlay } from './adapter';
 import { CARD, FONT, FONT_BOLD, INK, MUTED, ORANGE, rhineStyle, withKey } from './mapStyle';
 import { boundsOf, canvasFeatures, center, routeFeatures, stopFeatures, sunFeatures } from './overlays';
 import { localToDate, sunPos } from './sunlive';
@@ -20,7 +20,10 @@ function arrowImage() {
 /** 计划图层：停留点、街区、路线、画布、太阳线。换底图后要重新挂。 */
 export function addOverlays(map: MLMap) {
   if (!map.hasImage('rh-arrow')) map.addImage('rh-arrow', arrowImage(), { sdf: true });
-  for (const id of ['areas', 'routes', 'cv-fills', 'cv-lines', 'cv-heads', 'cv-notes', 'sun', 'stops', 'me']) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
+  for (const id of [
+    'areas', 'routes', 'cv-fills', 'cv-lines', 'cv-heads', 'cv-notes', 'sun', 'stops', 'me',
+    'probe-route-base', 'probe-route-active', 'probe-comet', 'probe-leg-mid', 'probe-rings', 'probe-pts',
+  ]) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
   const add = (l: maplibregl.AddLayerObject) => { if (!map.getLayer(l.id)) map.addLayer(l); };
   add({ id: 'area-fill', type: 'fill', source: 'areas', paint: { 'fill-color': ['case', ['==', ['get', 'state'], 'candidate'], ORANGE, INK], 'fill-opacity': ['case', ['get', 'sel'], 0.14, 0.06] } });
   add({ id: 'area-line-c', type: 'line', source: 'areas', filter: ['==', ['get', 'state'], 'candidate'], paint: { 'line-color': ORANGE, 'line-width': 1.6, 'line-dasharray': [3, 2] } });
@@ -49,6 +52,27 @@ export function addOverlays(map: MLMap) {
   add({ id: 'me-dot', type: 'circle', source: 'me', paint: { 'circle-radius': 6, 'circle-color': '#2f7bff', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2 } });
   add({ id: 'stop-name', type: 'symbol', source: 'stops', layout: { 'text-field': ['get', 'name'], 'text-font': FONT_BOLD, 'text-size': 12, 'text-anchor': 'left', 'text-offset': [1.5, 0], 'text-max-width': 10 },
     paint: { 'text-color': INK, 'text-halo-color': CARD, 'text-halo-width': 3 } });
+  // 智能推演层：助手实时拆点、画线、算路时的丝滑动态叠加
+  add({ id: 'probe-base-line', type: 'line', source: 'probe-route-base', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': INK, 'line-width': 1.6, 'line-opacity': 0.22, 'line-dasharray': [2, 3] } });
+  add({ id: 'probe-active-glow', type: 'line', source: 'probe-route-active', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': ['match', ['get', 'mode'], 'walking', '#0d9488', ORANGE], 'line-width': 10, 'line-opacity': 0.22, 'line-blur': 4 } });
+  add({ id: 'probe-active-line', type: 'line', source: 'probe-route-active', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': ['match', ['get', 'mode'], 'walking', '#0d9488', ORANGE], 'line-width': 3.4, 'line-opacity': 0.95 } });
+  add({ id: 'probe-comet-glow', type: 'circle', source: 'probe-comet',
+    paint: { 'circle-radius': 11, 'circle-color': ORANGE, 'circle-opacity': 0.28, 'circle-blur': 0.6 } });
+  add({ id: 'probe-comet-dot', type: 'circle', source: 'probe-comet',
+    paint: { 'circle-radius': 4.8, 'circle-color': '#ffffff', 'circle-stroke-color': ORANGE, 'circle-stroke-width': 2.5 } });
+  add({ id: 'probe-ring-layer', type: 'circle', source: 'probe-rings',
+    paint: { 'circle-radius': ['get', 'r'], 'circle-color': ORANGE, 'circle-opacity': ['*', ['get', 'op'], 0.14], 'circle-stroke-color': ORANGE, 'circle-stroke-width': 1.8, 'circle-stroke-opacity': ['get', 'op'] } });
+  add({ id: 'probe-pt-dot', type: 'circle', source: 'probe-pts',
+    paint: { 'circle-radius': 10.5, 'circle-color': INK, 'circle-stroke-color': ORANGE, 'circle-stroke-width': 2.2 } });
+  add({ id: 'probe-pt-idx', type: 'symbol', source: 'probe-pts', layout: { 'text-field': ['get', 'idx'], 'text-font': FONT_BOLD, 'text-size': 10.5, 'text-allow-overlap': true },
+    paint: { 'text-color': '#ffffff' } });
+  add({ id: 'probe-pt-name', type: 'symbol', source: 'probe-pts', layout: { 'text-field': ['get', 'name'], 'text-font': FONT_BOLD, 'text-size': 11.5, 'text-anchor': 'left', 'text-offset': [1.35, 0], 'text-max-width': 11, 'text-allow-overlap': false },
+    paint: { 'text-color': INK, 'text-halo-color': CARD, 'text-halo-width': 3 } });
+  add({ id: 'probe-leg-badge', type: 'symbol', source: 'probe-leg-mid', layout: { 'text-field': ['get', 'label'], 'text-font': FONT_BOLD, 'text-size': 10.5, 'text-allow-overlap': false },
+    paint: { 'text-color': '#b84d00', 'text-halo-color': '#fbfbf9ee', 'text-halo-width': 3.5 } });
 }
 
 /** 把计划数据灌进图层。 */
@@ -77,7 +101,49 @@ type Props = {
   onView: (v: Viewport) => void;
   onMapClick: (at: LngLat, screen: { x: number; y: number }, place?: { name: string; address?: string; source?: string }) => void;
   me?: { at: LngLat; accuracyM: number } | null;
+  probe?: ProbeOverlay | null;
+  probeBusy?: boolean;
+  onClearProbe?: () => void;
 };
+
+/** 沿一条折线按比例 0..1 截取已绘制的前缀段与当前前端光点位置。 */
+function slicePolyline(coords: LngLat[], progress: number): { line: LngLat[]; head: LngLat } {
+  if (coords.length < 2) return { line: coords, head: coords[0] ?? [0, 0] };
+  if (progress <= 0) return { line: [coords[0], coords[0]], head: coords[0] };
+  if (progress >= 1) return { line: coords, head: coords[coords.length - 1] };
+  const segs: number[] = [];
+  let total = 0;
+  for (let i = 0; i < coords.length - 1; i += 1) {
+    const d = Math.hypot(coords[i + 1][0] - coords[i][0], coords[i + 1][1] - coords[i][1]);
+    segs.push(d);
+    total += d;
+  }
+  if (total <= 0) return { line: [coords[0], coords[coords.length - 1]], head: coords[coords.length - 1] };
+  const target = total * progress;
+  let acc = 0;
+  const out: LngLat[] = [coords[0]];
+  for (let i = 0; i < segs.length; i += 1) {
+    if (acc + segs[i] >= target) {
+      const f = segs[i] > 0 ? (target - acc) / segs[i] : 0;
+      const head: LngLat = [
+        coords[i][0] + (coords[i + 1][0] - coords[i][0]) * f,
+        coords[i][1] + (coords[i + 1][1] - coords[i][1]) * f,
+      ];
+      out.push(head);
+      return { line: out, head };
+    }
+    acc += segs[i];
+    out.push(coords[i + 1]);
+  }
+  return { line: coords, head: coords[coords.length - 1] };
+}
+
+function fmtLegBadge(mode: string, distanceM: number | null, durationMin: number | null): string {
+  const m = mode === 'walking' ? '步行' : mode === 'transit' ? '公交' : '驾车';
+  const d = distanceM != null ? (distanceM >= 1000 ? `${(distanceM / 1000).toFixed(1)}km` : `${distanceM}m`) : '';
+  const t = durationMin != null ? `${durationMin}分` : '';
+  return [m, d, t].filter(Boolean).join(' ');
+}
 
 export default function LiveMap(p: Props) {
   const box = useRef<HTMLDivElement>(null), mapRef = useRef<MLMap | null>(null), ready = useRef(false);
@@ -179,5 +245,182 @@ export default function LiveMap(p: Props) {
     map.once('moveend', () => { const pt = map.project(f.at); latest.current.onMapClick(f.at, { x: pt.x, y: pt.y }, f.place); });
   }, [p.focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return <div className="exl-map" ref={box} />;
+  // 智能推演动态层：画点脉冲 + 真实高德道路逐段绘制 + 流动光点 + 丝滑聚焦镜头
+  const lastFitSig = useRef('');
+  useEffect(() => {
+    const map = mapRef.current;
+    const probe = p.probe;
+    const clearSources = () => {
+      if (!map || !ready.current) return;
+      for (const id of ['probe-route-base', 'probe-route-active', 'probe-comet', 'probe-leg-mid', 'probe-rings', 'probe-pts']) {
+        (map.getSource(id) as GeoJSONSource | undefined)?.setData(EMPTY as never);
+      }
+    };
+    if (!probe || (!probe.places.length && !probe.route)) {
+      clearSources();
+      lastFitSig.current = '';
+      return;
+    }
+
+    const displayPts = probe.route?.points?.length
+      ? probe.route.points.map((pt, i) => ({ name: pt.name, at: pt.at, addedAt: probe.route!.startedAt + i * 90 }))
+      : probe.places.map((pt, i) => ({ name: pt.name, at: pt.at, addedAt: pt.addedAt ?? (Date.now() - (probe.places.length - i) * 120) }));
+
+    // 丝滑镜头：新点落位或路线算出时自动框住整条路线
+    const fitCoords: LngLat[] = displayPts.map(pt => pt.at);
+    if (probe.route) {
+      for (const l of probe.route.legs) if (l.geometry?.length) fitCoords.push(...l.geometry);
+    }
+    const sig = `${probe.runId}:${displayPts.length}:${probe.route?.startedAt ?? 0}`;
+    if (map && ready.current && p.following && fitCoords.length >= 2 && sig !== lastFitSig.current) {
+      lastFitSig.current = sig;
+      const b = boundsOf(fitCoords);
+      if (b) map.fitBounds(b, { padding: { top: 86, bottom: 56, left: 48, right: 64 }, maxZoom: 14.8, duration: 850 });
+    } else if (map && ready.current && p.following && fitCoords.length === 1 && sig !== lastFitSig.current) {
+      lastFitSig.current = sig;
+      map.easeTo({ center: fitCoords[0], zoom: Math.max(map.getZoom(), 13.5), duration: 750 });
+    }
+
+    const legsWithGeom = (probe.route?.legs ?? []).map((leg, i) => {
+      const fromPt = probe.route?.points?.[i]?.at;
+      const toPt = probe.route?.points?.[i + 1]?.at;
+      const coords = leg.geometry && leg.geometry.length >= 2
+        ? leg.geometry
+        : fromPt && toPt ? [fromPt, toPt] : [];
+      return { ...leg, coords };
+    }).filter(l => l.coords.length >= 2);
+
+    const flatRoute: LngLat[] = [];
+    for (const l of legsWithGeom) {
+      for (let i = 0; i < l.coords.length; i += 1) {
+        if (flatRoute.length && i === 0) continue;
+        flatRoute.push(l.coords[i]);
+      }
+    }
+
+    let raf = 0;
+    const renderFrame = (now: number) => {
+      if (!map || !ready.current) { raf = requestAnimationFrame(renderFrame); return; }
+      const set = (id: string, data: unknown) => (map.getSource(id) as GeoJSONSource | undefined)?.setData(data as never);
+
+      // 1) 点位 + 雷达扩散波纹
+      set('probe-pts', {
+        type: 'FeatureCollection',
+        features: displayPts.map((pt, i) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: pt.at },
+          properties: { idx: String(i + 1), name: pt.name },
+        })),
+      });
+      const rings: unknown[] = [];
+      displayPts.forEach((pt, i) => {
+        const age = Math.max(0, Date.now() - pt.addedAt);
+        if (age < 1500) {
+          const k = age / 1500;
+          rings.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: pt.at },
+            properties: { r: 10 + k * 28, op: Math.max(0, (1 - k) * 0.9) },
+          });
+        }
+        // 最新点在计算期间持续发微弱雷达波
+        if (p.probeBusy && i === displayPts.length - 1) {
+          const cyc = (now % 1400) / 1400;
+          rings.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: pt.at },
+            properties: { r: 11 + cyc * 26, op: (1 - cyc) * 0.65 },
+          });
+        }
+      });
+      set('probe-rings', { type: 'FeatureCollection', features: rings });
+
+      // 2) 真实高德道路逐段绘制 + 流动光点
+      if (legsWithGeom.length > 0 && probe.route) {
+        set('probe-route-base', {
+          type: 'FeatureCollection',
+          features: legsWithGeom.map(l => ({
+            type: 'Feature',
+            geometry: { type: 'LineString', coordinates: l.coords },
+            properties: { mode: l.mode },
+          })),
+        });
+        const elapsed = Math.max(0, Date.now() - probe.route.startedAt);
+        const totalDrawMs = Math.min(2600, Math.max(1200, legsWithGeom.length * 360));
+        const rawProgress = Math.min(1, elapsed / totalDrawMs);
+        const eased = 1 - Math.pow(1 - rawProgress, 3);
+        const legSpan = 1 / legsWithGeom.length;
+
+        const activeFeats: unknown[] = [];
+        const midFeats: unknown[] = [];
+        let cometPt: LngLat | null = null;
+
+        legsWithGeom.forEach((l, i) => {
+          const localP = Math.max(0, Math.min(1, (eased - i * legSpan) / legSpan));
+          if (localP <= 0) return;
+          const sliced = slicePolyline(l.coords, localP);
+          activeFeats.push({
+            type: 'Feature',
+            geometry: { type: 'LineString', coordinates: sliced.line },
+            properties: { mode: l.mode },
+          });
+          if (localP < 1 || i === legsWithGeom.length - 1) cometPt = sliced.head;
+          if (localP >= 0.85) {
+            const mid = l.coords[Math.floor(l.coords.length / 2)];
+            midFeats.push({
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: mid },
+              properties: { label: fmtLegBadge(l.mode, l.distanceM, l.durationMin) },
+            });
+          }
+        });
+
+        // 绘制完成后，光点每 3.6 秒沿整条真实路线巡航一遍
+        if (rawProgress >= 1 && flatRoute.length >= 2) {
+          const glide = (now % 3600) / 3600;
+          cometPt = slicePolyline(flatRoute, glide).head;
+        }
+
+        set('probe-route-active', { type: 'FeatureCollection', features: activeFeats });
+        set('probe-leg-mid', { type: 'FeatureCollection', features: midFeats });
+        set('probe-comet', cometPt
+          ? { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: cometPt }, properties: {} }] }
+          : EMPTY);
+      } else {
+        set('probe-route-base', EMPTY);
+        set('probe-route-active', EMPTY);
+        set('probe-leg-mid', EMPTY);
+        set('probe-comet', EMPTY);
+      }
+
+      raf = requestAnimationFrame(renderFrame);
+    };
+
+    raf = requestAnimationFrame(renderFrame);
+    return () => cancelAnimationFrame(raf);
+  }, [p.probe, p.probeBusy, p.following]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const probe = p.probe;
+  return <div className="exl-map" ref={box}>
+    {probe && (probe.places.length > 0 || probe.route) && (
+      <div className="exl-probe-hud" data-busy={p.probeBusy || undefined} role="status" aria-live="polite">
+        <i className="exl-probe-dot" aria-hidden="true" />
+        <div className="exl-probe-body">
+          <b>
+            {probe.route
+              ? `高德实测串联 · ${probe.route.points.length} 点 · ${(probe.route.totalDistanceM / 1000).toFixed(1)} km / ${probe.route.totalDurationMin} 分`
+              : `正在拆点定位 · ${probe.places.length} 处`}
+          </b>
+          <span>
+            {p.probeBusy
+              ? (probe.lastLabel ?? '计算最优顺序与转场耗时…')
+              : (probe.route
+                  ? probe.route.legs.map(l => `${l.fromName.slice(0, 5)}→${l.toName.slice(0, 5)} ${l.durationMin ?? '—'}分`).slice(0, 3).join(' · ')
+                  : probe.places.map(x => x.name).slice(-3).join(' · '))}
+          </span>
+        </div>
+        {p.onClearProbe && <button type="button" className="exl-probe-clear" title="清除推演轨迹" onClick={p.onClearProbe}>×</button>}
+      </div>
+    )}
+  </div>;
 }

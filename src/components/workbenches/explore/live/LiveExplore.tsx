@@ -9,7 +9,7 @@ import ChatPhotos from './review/ChatPhotos';
 import type { BenchProps } from '../../WorkbenchStudio';
 import type { Basemap, LngLat, PendingChange, PlanUsage, Profile, Stop, Viewport, WeatherSuggestion, WeatherView } from '../../../../../packages/contracts/src/explore';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
-import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreViewing, type MapConfig, type Place } from './adapter';
+import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreViewing, type MapConfig, type Place, type ProbeOverlay } from './adapter';
 import { api, currentAccountId } from '../../../../data/research-live';
 import type { ApplyDelegationResult, ExploreSwarmBrief } from '../../../../data/delegation-live';
 import { planHasLocation, useExplore } from './state';
@@ -167,6 +167,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   useEffect(() => { if (!busySince) return; const t = window.setInterval(() => tick(n => n + 1), 1000); return () => window.clearInterval(t); }, [busySince]);
   const [attach, setAttach] = useState<{ id: string; src: string }[]>([]);
   const [pop, setPop] = useState<{ at: LngLat; x: number; y: number; place?: { name: string; address?: string; source?: string } } | null>(null);
+  const [probe, setProbe] = useState<ProbeOverlay | null>(null);
   const [popNote, setPopNote] = useState<{ open: boolean; text: string }>({ open: false, text: '' });
   const [dockOpen, setDockOpen] = useState(true);
   const [ctxMuted, setCtxMuted] = useState(false);
@@ -233,6 +234,34 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       if (ev.type === 'explore.light') void x.reload();   // light2 是服务端异步算的：算完再取计划
       if (ev.type === 'explore.scene') sceneSubs.current.forEach(f => f(ev.stopId));
       if (ev.type === 'explore.snapshots_needed' && cfg && x.snap && ev.revision === x.snap.plan.revision) void uploadSnapshots(ev.keys, ev.revision);
+      if (ev.type === 'explore.probe') {
+        setProbe(prev => {
+          const base: ProbeOverlay = prev && prev.runId === ev.runId
+            ? prev
+            : { runId: ev.runId, places: [], route: null };
+          if (ev.phase === 'place' && ev.place) {
+            const pt = ev.place;
+            const dup = base.places.some(old => Math.hypot(old.at[0] - pt.at[0], old.at[1] - pt.at[1]) < 0.0004);
+            const places = dup ? base.places : [...base.places, { ...pt, addedAt: Date.now() }];
+            return { ...base, places, lastLabel: `定位机位：${pt.name}` };
+          }
+          if (ev.phase === 'route' && ev.points && ev.legs) {
+            return {
+              ...base,
+              route: {
+                mode: ev.mode ?? 'auto',
+                points: ev.points,
+                legs: ev.legs,
+                totalDistanceM: ev.totalDistanceM ?? 0,
+                totalDurationMin: ev.totalDurationMin ?? 0,
+                startedAt: Date.now(),
+              },
+              lastLabel: `高德实测 ${ev.points.length} 点 · ${((ev.totalDistanceM ?? 0) / 1000).toFixed(1)} km / ${ev.totalDurationMin ?? 0} 分钟`,
+            };
+          }
+          return base;
+        });
+      }
     }
     handled.current = x.events.length;
   }, [x.events]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -658,7 +687,8 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     <LiveMap cfg={cfg} plan={plan} canvas={x.snap.canvas} basemap={basemap} selected={sel} onSelect={id => { setSel(id); setPop(null); }}
       day={day} tz={tz} minutes={t} horizonAlt={(id, az) => horizonAt(plan.stops.find(s => s.id === id)?.light?.horizon, az)} initialView={x.snap.lastViewport} camera={x.camera}
       following={following} onFollow={setFollowing} onBasemap={b => { if (b === 'vector' || cfg.satellite) setBasemap(b); }}
-      focus={focus} onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
+      focus={focus} probe={probe} probeBusy={busy} onClearProbe={() => setProbe(null)}
+      onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
     <div className="exl-maptools">
       {cfg.satellite && cfg.basemaps?.satellite !== false && <div className="ex-seg"><button aria-pressed={basemap === 'vector'} onClick={() => setBasemap('vector')}>矢量</button><button aria-pressed={basemap === 'satellite'} title="历史影像，不是实时" onClick={() => setBasemap('satellite')}>卫星</button></div>}
       <form className="exl-search" onSubmit={e => { e.preventDefault(); void search(); }}>

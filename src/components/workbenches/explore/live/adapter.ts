@@ -33,6 +33,29 @@ export type MapConfig = {
   outOfScope?: string[];                                      // 第一版不做的（卫星、等高线）：页面直接不显示
 };
 
+export type ProbePlace = { name: string; at: LngLat; address?: string; addedAt?: number };
+export type ProbeLeg = {
+  fromName: string;
+  toName: string;
+  mode: string;
+  distanceM: number | null;
+  durationMin: number | null;
+  geometry?: LngLat[] | null;
+};
+export type ProbeOverlay = {
+  runId: string;
+  places: ProbePlace[];
+  route: {
+    mode: string;
+    points: { name: string; at: LngLat }[];
+    legs: ProbeLeg[];
+    totalDistanceM: number;
+    totalDurationMin: number;
+    startedAt: number;
+  } | null;
+  lastLabel?: string;
+};
+
 /** 服务端推来的探索事件（契约第 4 节）。 */
 export type ExploreEvent =
   | { type: 'explore.op'; dossierId: string; revision: number; applied: AppliedOp[] }
@@ -46,7 +69,20 @@ export type ExploreEvent =
   | { type: 'explore.clock'; dossierId: string; groupId: string; status: CameraGroup['status'] }
   | { type: 'explore.review'; dossierId: string; part: 'comparison' | 'travelogue' | 'picks' }
   | { type: 'explore.light'; dossierId: string; stopId: string; version: number }
-  | { type: 'explore.scene'; dossierId: string; stopId: string; sceneId: string; status: string };
+  | { type: 'explore.scene'; dossierId: string; stopId: string; sceneId: string; status: string }
+  | {
+      type: 'explore.probe';
+      dossierId: string;
+      runId: string;
+      phase: 'place' | 'route';
+      query?: string;
+      place?: ProbePlace;
+      mode?: string;
+      points?: { name: string; at: LngLat }[];
+      legs?: ProbeLeg[];
+      totalDistanceM?: number;
+      totalDurationMin?: number;
+    };
 
 /** 右侧对话里的一条。卡片按 id 引用计划里的对象，不在消息里复制一份。 */
 export type ChatItem =
