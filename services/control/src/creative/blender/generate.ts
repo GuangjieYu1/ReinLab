@@ -252,23 +252,20 @@ async function invokeBlenderLlm(
         ]),
       ]
     : input.userText;
-  const body: Record<string, unknown> = {
-    model: model.modelId,
-    messages: [
-      { role: 'system', content: input.system },
-      { role: 'user', content: userContent },
-    ],
-    max_tokens: 16_000,
-  };
-  if (input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4/i.test(model.modelId)) {
-    body.reasoning_effort = input.reasoningEffort;
-  } else {
-    body.temperature = 0.25;
-  }
   const res = await fetch(`${base}/chat/completions`, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      model: model.modelId,
+      messages: [
+        { role: 'system', content: input.system },
+        { role: 'user', content: userContent },
+      ],
+      max_tokens: 32_000,
+      ...(input.reasoningEffort && /gpt-6|gpt-5|astra|sol|o3|o4/i.test(model.modelId)
+        ? { reasoning_effort: input.reasoningEffort }
+        : { temperature: 0.25 }),
+    }),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const raw = await res.text();
