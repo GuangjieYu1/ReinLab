@@ -21,6 +21,7 @@ import {
 import { visionChat, type VisionConfig, type VisionPart } from '../breakdown-vlm';
 import { readImage } from '../image/store';
 import { loadWorld } from '../service';
+import { runBlenderBuild, type RunBlenderBuildResult } from './runner';
 import { buildPlaceBlenderScene } from './service';
 
 type BuildPlaceSceneResult = Awaited<ReturnType<typeof buildPlaceBlenderScene>>;
@@ -33,7 +34,7 @@ export type BlenderGenerateJobState = {
   placeName: string;
   preset: BlenderModelPreset | 'custom';
   modelRef: string;
-  phase: 'queued' | 'analyzing_refs' | 'generating_script' | 'building_blender' | 'repairing' | 'done' | 'failed';
+  phase: 'queued' | 'analyzing_refs' | 'generating_script' | 'building_blender' | 'polishing' | 'repairing' | 'done' | 'failed';
   message: string;
   version?: number;
   sourcePolyCount?: number;
@@ -329,14 +330,17 @@ export function extractPythonScript(raw: string): string {
   return raw.trim();
 }
 
-const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x 场景程序化建模师。只输出一段可直接执行的纯 Python bpy/bmesh 脚本（用 \`\`\`python ... \`\`\` 包裹，不要写任何解释文字）。
+const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑与场景程序化建模师。只输出一段可直接执行的纯 Python bpy/bmesh 脚本（用 \`\`\`python ... \`\`\` 包裹，不要写任何解释文字）。
 硬性规范：
-1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、statistics、colorsys、dataclasses；严禁 import os/sys/subprocess/pathlib/socket/requests，严禁 open/exec/eval，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*（保存与 GLB 导出由宿主自动完成）。
-2. 先清理场景里的所有现有物体与孤立网格，再从零构建完整高精度 3D 场景。
-3. 坐标系：米制、Blender Z-up（与 Three.js 的换算为 C(x,y,z)=(x,-z,y)，即地面在 Z=0，房间 outline [x,z] 对应 Blender X=x, Y=-z）。
-4. 材质与光照：为每个主要材质创建节点 Principled BSDF（Metallic / Roughness / Emission 等），设置合理的 World 环境光与 3-6 盏主光/补光/轮廓光，严禁白模塑料感或死黑。
-5. 几何质量：建筑体量、屋顶/曲面轮廓、幕墙分格、栏杆/展柜/绿化/水面/栈道等核心元素必须有真实的层次与细节，避免用几个光秃秃的大立方体敷衍；同时控制总三角面在 8,000–55,000 之间以保证导出流畅。
-6. 严防常见 bmesh 报错：在调用 bm.free() 之前就把后续需要的顶点坐标拷贝成普通 tuple/Vector 列表；创建物体后用 bpy.context.collection.objects.link(obj)；不要调用 bpy.ops.object.mode_set 等依赖 UI 上下文的算子，尽量用 bmesh 纯数据建模。`;
+1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*（保存与 GLB 导出由宿主自动完成）。
+2. 先清空场景里的所有现有物体与孤立网格，再从零构建完整高精度 3D 场景；米制、Blender Z-up（地面/水面在 Z=0，与 Three.js 换算 C(x,y,z)=(x,-z,y)）。
+3. **忠实实景参考图第一**：如果提供了实景参考图，一切主建筑拓扑、翼体/体块数量与走向、长宽厚比例、悬挑关系、栈桥/道路/花坛/水岸数量与位置都必须严格以参考图为准，绝不把参考图里的真实体量篡改成套路对称形。
+4. **电影级程序化材质与光照（拒绝纯色白模感）**：
+   - 外墙金属板/铝板/石材用 4–5 种明暗微差材质分块或 ShaderNodeTexNoise + ColorRamp 做出真实板块拼缝与斑驳反光；
+   - 端面与侧立面玻璃幕墙用深浅错色玻璃格 + 金属窗梃 + 厚实内凹收边框（如古铜/深灰斜切内框）；
+   - 广场与步道用 ShaderNodeTexBrick / Noise 铺装，水面用深蓝绿渐变 ColorRamp + Noise Bump 低粗糙度反射，草地/花坛用有机色带与微地形；
+   - 设置有方向感的主太阳光（Sun，能量 3.5–4.5，温暖侧逆光）+ 清透自然天光 World，确保体块阴影立体。
+5. **稳健几何与防穿插**：优先用 bmesh / mesh.from_pydata 按材质分批建网格，不要调 bpy.ops.object.mode_set；bm.free() 前把坐标拷贝成 tuple；相邻地坪、步道、花坛、水岸之间留 >=0.04m 高度差杜绝共面 Z-fighting 黑斑。`;
 
 export async function generatePlaceBlenderScene(
   deps: BlenderGenerateDeps,
@@ -347,9 +351,11 @@ export async function generatePlaceBlenderScene(
     preset?: BlenderModelPreset;
     model?: string;
     instructions?: string;
+    /** 可选：强模型视觉自检精修轮数（默认强模型多模态开启 1 轮，传 0 可关闭）。 */
+    refineRounds?: number;
     onPhase?: (phase: BlenderGenerateJobState['phase'], message: string) => void;
   },
-): Promise<BuildPlaceSceneResult & { modelRef: string; preset: BlenderModelPreset | 'custom'; placeName: string; script: string }> {
+): Promise<BuildPlaceSceneResult & { modelRef: string; preset: BlenderModelPreset | 'custom'; placeName: string; script: string; refined: boolean }> {
   if (!deps.settings) throw new ApiFailure('SETTINGS_UNAVAILABLE', 503, '本机模型设置未就绪，无法自动生成 Blender 场景。');
 
   const prep = await deps.db.withAccount(input.account, async (client) => {
@@ -370,7 +376,7 @@ export async function generatePlaceBlenderScene(
         const raw = await readImage(client, { account: input.account, fileId: ref.fileId });
         const thumb = await sharp(raw.bytes, { failOn: 'none' })
           .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: 82 })
+          .jpeg({ quality: 84 })
           .toBuffer();
         loadedImgs.push({ mime: 'image/jpeg', base64: thumb.toString('base64'), caption: ref.caption || ref.title || `参考图 ${i + 1}` });
       } catch {
@@ -384,7 +390,7 @@ export async function generatePlaceBlenderScene(
   const refs = place.place!.refs ?? [];
   let visualNotes = '';
 
-  // 非视觉模型（如 DeepSeek）或需要结构文字摘要时，用本机 VLM 快速拆解实景参考图
+  // 非视觉模型（如 DeepSeek）用本机 VLM 快速拆解实景参考图；多模态强模型直接看原图，避免文字转译失真
   if (loadedImgs.length > 0 && deps.vision && !resolved.vision) {
     input.onPhase?.('analyzing_refs', `正在用视觉模型拆解 ${loadedImgs.length} 张实景参考图…`);
     const parts: VisionPart[] = [
@@ -412,37 +418,49 @@ export async function generatePlaceBlenderScene(
         const zs = room.outline.map(([, z]) => z);
         const w = (Math.max(...xs) - Math.min(...xs)).toFixed(1);
         const d = (Math.max(...zs) - Math.min(...zs)).toFixed(1);
-        return `空间参考尺度：宽 ${w}m × 深 ${d}m × 高 ${room.height.toFixed(1)}m（outline=${JSON.stringify(room.outline)}）`;
+        return `空间参考尺度：宽 ${w}m × 深 ${d}m × 高 ${room.height.toFixed(1)}m（若室外真实建筑尺度更大，请按真实建筑比例建模并保持居中）`;
       })()
-    : '空间参考尺度：按真实建筑/展厅合理比例（如室外约 40×30×14m，室内约 24×18×9m）';
+    : '空间参考尺度：按真实建筑/展厅合理比例居中建模';
 
+  // 有实景图直传多模态模型时，精简文字描述、优先信任原图事实，防止文案里的比喻带偏建筑拓扑
+  const directImageFirst = resolved.vision && loadedImgs.length > 0;
   const refMetaText = refs.length
     ? refs
-        .map((r, i) => `${i + 1}. ${r.caption || r.title || '实景图'}${r.angle ? `（视角:${r.angle}）` : ''}${r.lighting ? `（光线:${r.lighting}）` : ''}${r.architectureNotes ? `｜建筑笔记：${r.architectureNotes}` : ''}`)
+        .map((r, i) => `${i + 1}. ${r.caption || r.title || '实景图'}${r.angle ? `（视角:${r.angle}）` : ''}${r.lighting ? `（光线:${r.lighting}）` : ''}${!directImageFirst && r.architectureNotes ? `｜建筑笔记：${r.architectureNotes}` : ''}`)
         .join('\n')
     : '暂无已入库实景参考图。';
 
-  const userPrompt = [
-    `项目世界观：《${world.title}》`,
-    `目标地点：「${place.name}」`,
-    place.summary ? `地点设定摘要：${place.summary}` : '',
-    roomLine,
-    `已入库实景参考说明（共 ${refs.length} 张）：\n${refMetaText}`,
-    visualNotes ? `实景参考图视觉拆解：\n${visualNotes}` : '',
-    input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
-    '请直接输出完整可运行的 Blender 4.x Python 建景脚本（```python ... ```）。',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const userPrompt = directImageFirst
+    ? [
+        `目标真实地点：《${world.title}》—「${place.name}」`,
+        roomLine,
+        `已附 ${loadedImgs.length} 张真实实景参考图（请以照片中的真实建筑形态、翼体/体块排布、材质颜色、栈桥/花坛/水岸数量与比例为唯一视觉准绳，不要臆造对称或额外翼体）。`,
+        input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
+        '请直接输出完整可运行的 Blender Python 建景脚本（```python ... ```）。',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : [
+        `项目世界观：《${world.title}》`,
+        `目标地点：「${place.name}」`,
+        place.summary ? `地点设定摘要：${place.summary}` : '',
+        roomLine,
+        `已入库实景参考说明（共 ${refs.length} 张）：\n${refMetaText}`,
+        visualNotes ? `实景参考图视觉拆解：\n${visualNotes}` : '',
+        input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
+        '请直接输出完整可运行的 Blender Python 建景脚本（```python ... ```）。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
-  const reasoningEffort = preset === 'strong' ? 'medium' : undefined;
-  input.onPhase?.('generating_script', `正在调用 ${resolved.modelId} 编写 Blender 建模脚本…`);
-  const llmRes = await invokeBlenderLlm(resolved, {
-    system: BLENDER_SYSTEM_PROMPT,
-    userText: userPrompt,
-    ...(resolved.vision && loadedImgs.length ? { images: loadedImgs } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {}),
-  });
+  const isStrongModel = preset === 'strong' || /gpt-6|gpt-5|astra|sol|claude.*opus|claude.*sonnet/i.test(resolved.modelId);
+  const reasoningEffort = isStrongModel ? 'medium' : undefined;
+  const maxRefine =
+    typeof input.refineRounds === 'number'
+      ? Math.max(0, Math.min(2, input.refineRounds))
+      : resolved.vision && isStrongModel
+        ? 1
+        : 0;
 
   const recordLlmUsage = async (res: LlmCallResult, note: string) => {
     const known = res.inputTokens !== null && res.outputTokens !== null;
@@ -457,6 +475,15 @@ export async function generatePlaceBlenderScene(
       )
       .catch(() => undefined);
   };
+
+  // 第 1 轮：生成初版建景脚本
+  input.onPhase?.('generating_script', `正在调用 ${resolved.modelId} 编写 Blender 建模脚本…`);
+  const llmRes = await invokeBlenderLlm(resolved, {
+    system: BLENDER_SYSTEM_PROMPT,
+    userText: userPrompt,
+    ...(directImageFirst ? { images: loadedImgs } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  });
   await recordLlmUsage(llmRes, `Blender 建景脚本：${place.name}`);
 
   let script = extractPythonScript(llmRes.text);
@@ -466,8 +493,105 @@ export async function generatePlaceBlenderScene(
 
   const curVer = place.place?.blenderScene?.version ?? 0;
   const mode: 'create' | 'edit' = curVer > 0 ? 'edit' : 'create';
-  input.onPhase?.('building_blender', `正在本机 Blender 执行脚本构建「${place.name}」…`);
 
+  // 若开启强模型视觉自检闭环：先无副作用试跑第 1 轮拿到 check.jpg，再喂回多模态模型对照原图精修 1 轮，最后原子落盘
+  let refined = false;
+  if (maxRefine > 0) {
+    input.onPhase?.('building_blender', `正在本机 Blender 执行第 1 轮构建并拍摄校验图…`);
+    let draftBuilt: RunBlenderBuildResult;
+    try {
+      draftBuilt = await runBlenderBuild({ mode: 'create', script });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      input.onPhase?.('repairing', `第 1 轮脚本报错，正在让 ${resolved.modelId} 自动修复…`);
+      const repairRes = await invokeBlenderLlm(resolved, {
+        system: BLENDER_SYSTEM_PROMPT,
+        userText: `下面这段为「${place.name}」生成的 Blender Python 脚本在本机执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      });
+      await recordLlmUsage(repairRes, `Blender 建景修复：${place.name}`);
+      const fixedScript = extractPythonScript(repairRes.text);
+      if (!fixedScript || fixedScript.length < 40) throw err;
+      script = fixedScript;
+      draftBuilt = await runBlenderBuild({ mode: 'create', script });
+    }
+
+    const draftScript = script;
+    try {
+      input.onPhase?.('polishing', `正在让 ${resolved.modelId} 对照实景图与第 1 轮渲染图做视觉自检精修…`);
+      const checkThumb = await sharp(Buffer.from(draftBuilt.checkJpgBytes), { failOn: 'none' })
+        .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 86 })
+        .toBuffer();
+      const critiqueImages = [
+        ...loadedImgs.map((img, i) => ({ ...img, caption: `【实景参考原图 ${i + 1}】${img.caption}` })),
+        { mime: 'image/jpeg', base64: checkThumb.toString('base64'), caption: '【第 1 轮 Blender 渲染校验图】' },
+      ];
+      const critiquePrompt = [
+        `你刚为「${place.name}」写出了第 1 轮 Blender 脚本并渲染出校验图（总三角面 ${draftBuilt.sourcePolyCount.toLocaleString()}）。`,
+        '请仔细对照【实景参考原图】和【第 1 轮 Blender 渲染校验图】，重点找出并修正所有视觉差距：',
+        '1. **体量与拓扑还原**：主建筑长宽厚比例是否压得过扁或拉得过长？各翼体数量、错位角度、紧凑度、翼端斜切/古铜内凹深度是否贴近原图？',
+        '2. **配景忠实度**：栈桥数量（如原图 2 条就只画 2 条）、广场花坛轮廓与黄绿迷彩色带、亲水台阶、入口雨棚、树阵是否与原图吻合？',
+        '3. **材质真实度与光照层次**：如果外墙像纯色塑料，请改为 4–5 色微差金属铝板分块或噪声纹理；增强玻璃幕墙分格反光、深蓝绿渐变海水、花岗岩砖缝铺装、更有对比度的太阳主光与阴影。',
+        '4. **消除瑕疵**：修复任何共面黑斑（Z-fighting）、悬空构件、错位遮挡或空洞单调的远景。',
+        `第 1 轮原脚本：\n\`\`\`python\n${draftScript}\n\`\`\``,
+        '请直接输出精修后的完整可执行 Blender Python 脚本（```python ... ```）。',
+      ].join('\n\n');
+
+      const polishRes = await invokeBlenderLlm(resolved, {
+        system: BLENDER_SYSTEM_PROMPT,
+        userText: critiquePrompt,
+        images: critiqueImages,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      });
+      await recordLlmUsage(polishRes, `Blender 视觉自检精修：${place.name}`);
+      const polishedScript = extractPythonScript(polishRes.text);
+      if (polishedScript && polishedScript.length >= 40) {
+        input.onPhase?.('building_blender', `正在本机 Blender 执行精修版脚本并落盘「${place.name}」…`);
+        try {
+          const built = await buildPlaceBlenderScene(
+            { db: deps.db },
+            { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: polishedScript },
+          );
+          return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script: polishedScript, refined: true };
+        } catch (polishErr) {
+          // 精修脚本若有小语法错，再修 1 次；仍失败则安全回落第 1 轮已验证通过的脚本
+          const errMsg = polishErr instanceof Error ? polishErr.message : String(polishErr);
+          input.onPhase?.('repairing', `精修脚本执行报错，正在自动修复…`);
+          const fixRes = await invokeBlenderLlm(resolved, {
+            system: BLENDER_SYSTEM_PROMPT,
+            userText: `精修脚本执行报错：\n${errMsg}\n\n脚本：\n\`\`\`python\n${polishedScript}\n\`\`\`\n请修复并输出完整 \`\`\`python ... \`\`\` 脚本。`,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+          });
+          await recordLlmUsage(fixRes, `Blender 精修报错修复：${place.name}`);
+          const fixedPolished = extractPythonScript(fixRes.text);
+          if (fixedPolished && fixedPolished.length >= 40) {
+            try {
+              const built = await buildPlaceBlenderScene(
+                { db: deps.db },
+                { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: fixedPolished },
+              );
+              return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script: fixedPolished, refined: true };
+            } catch {
+              // 回落第 1 轮已通过的脚本
+            }
+          }
+        }
+      }
+    } catch {
+      // 自检精修异常时安全回落第 1 轮已通过的脚本
+    }
+
+    input.onPhase?.('building_blender', `正在将第 1 轮已验证脚本落盘「${place.name}」…`);
+    const fallbackBuilt = await buildPlaceBlenderScene(
+      { db: deps.db },
+      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: draftScript },
+    );
+    return { ...fallbackBuilt, modelRef: resolved.ref, preset, placeName: place.name, script: draftScript, refined };
+  }
+
+  // 普通单轮路径（带 1 次报错自动修复）
+  input.onPhase?.('building_blender', `正在本机 Blender 执行脚本构建「${place.name}」…`);
   let built: BuildPlaceSceneResult;
   try {
     built = await buildPlaceBlenderScene(
@@ -476,11 +600,10 @@ export async function generatePlaceBlenderScene(
     );
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    // 1 次自动纠错重试（如 BMesh 顶点已释放或 API 兼容性报错）
     input.onPhase?.('repairing', `Blender 执行报错，正在让 ${resolved.modelId} 自动修复脚本…`);
     const repairRes = await invokeBlenderLlm(resolved, {
       system: BLENDER_SYSTEM_PROMPT,
-      userText: `下面这段为「${place.name}」生成的 Blender 4.x Python 脚本在本机执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
+      userText: `下面这段为「${place.name}」生成的 Blender Python 脚本在本机执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
       ...(reasoningEffort ? { reasoningEffort } : {}),
     });
     await recordLlmUsage(repairRes, `Blender 建景修复：${place.name}`);
@@ -494,7 +617,7 @@ export async function generatePlaceBlenderScene(
     );
   }
 
-  return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script };
+  return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script, refined: false };
 }
 
 /** 异步启动地点 Blender 自动建景任务，前端轮询实时阶段，避免长耗时 HTTP 超时。 */

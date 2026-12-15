@@ -117,30 +117,59 @@ def bounds_to_three(min_b, max_b):
     }
 
 
+def hero_focus_bounds(scene, fallback_min, fallback_max):
+    """过滤超大背景海面/远景地坪（跨度 >240m）以精确框住主体建筑；若全是大对象则回退全场景 AABB。"""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    cmin = [float("inf"), float("inf"), float("inf")]
+    cmax = [float("-inf"), float("-inf"), float("-inf")]
+    found = False
+    for inst in depsgraph.object_instances:
+        obj = inst.object
+        if obj.type not in {"MESH", "CURVE", "SURFACE"}:
+            continue
+        if obj.hide_viewport or obj.hide_render or obj.name.startswith("__REINLAB_"):
+            continue
+        pts = [inst.matrix_world @ Vector(c) for c in obj.bound_box]
+        xs = [p.x for p in pts]
+        ys = [p.y for p in pts]
+        if max(max(xs) - min(xs), max(ys) - min(ys)) > 240.0:
+            continue
+        for p in pts:
+            found = True
+            if p.x < cmin[0]: cmin[0] = p.x
+            if p.y < cmin[1]: cmin[1] = p.y
+            if p.z < cmin[2]: cmin[2] = p.z
+            if p.x > cmax[0]: cmax[0] = p.x
+            if p.y > cmax[1]: cmax[1] = p.y
+            if p.z > cmax[2]: cmax[2] = p.z
+    return (cmin, cmax) if found else (fallback_min, fallback_max)
+
+
 def render_check_image(scene, min_b, max_b, out_jpg):
     """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；仅当场景无任何灯光时补临时照明。"""
     temp_objs = []
     temp_world = False
     try:
-        cx = 0.5 * (min_b[0] + max_b[0])
-        cy = 0.5 * (min_b[1] + max_b[1])
-        cz = 0.5 * (min_b[2] + max_b[2])
-        dx = max(1.0, max_b[0] - min_b[0])
-        dy = max(1.0, max_b[1] - min_b[1])
-        dz = max(1.0, max_b[2] - min_b[2])
+        fmin, fmax = hero_focus_bounds(scene, min_b, max_b)
+        cx = 0.5 * (fmin[0] + fmax[0])
+        cy = 0.5 * (fmin[1] + fmax[1])
+        cz = 0.5 * (fmin[2] + fmax[2])
+        dx = max(1.0, fmax[0] - fmin[0])
+        dy = max(1.0, fmax[1] - fmin[1])
+        dz = max(1.0, fmax[2] - fmin[2])
         radius = max(1.5, 0.5 * math.sqrt(dx * dx + dy * dy + dz * dz))
 
         # 若无相机则建临时广角俯斜机位
         cam_data = bpy.data.cameras.new("__REINLAB_CHECK_CAM")
-        cam_data.lens = 28.0
+        cam_data.lens = 30.0
         cam_data.clip_start = 0.05
-        cam_data.clip_end = 500.0
+        cam_data.clip_end = 5000.0
         cam_obj = bpy.data.objects.new("__REINLAB_CHECK_CAM", cam_data)
         scene.collection.objects.link(cam_obj)
         temp_objs.append(cam_obj)
 
-        eye = Vector((cx + radius * 1.45, cy - radius * 1.65, cz + radius * 0.95))
-        target = Vector((cx, cy, cz))
+        eye = Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90))
+        target = Vector((cx, cy, cz * 0.5))
         direction = (target - eye).normalized()
         cam_obj.location = eye
         cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()

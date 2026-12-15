@@ -47,7 +47,7 @@ export type BlenderGenerateJob = {
   placeName: string;
   preset: 'normal' | 'strong' | 'custom';
   modelRef: string;
-  phase: 'queued' | 'analyzing_refs' | 'generating_script' | 'building_blender' | 'repairing' | 'done' | 'failed';
+  phase: 'queued' | 'analyzing_refs' | 'generating_script' | 'building_blender' | 'polishing' | 'repairing' | 'done' | 'failed';
   message: string;
   version?: number;
   sourcePolyCount?: number;
