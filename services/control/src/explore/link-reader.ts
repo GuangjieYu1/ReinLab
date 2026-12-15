@@ -924,16 +924,21 @@ export async function searchSocialPosts(input: {
       sourceNote: `已通过 OpenCLI（Chrome Browser Bridge）在 ${cfg.label} 检索到 ${items.length} 条结果。`,
     };
   } catch (error) {
-    const msg = String((error as any)?.stderr || (error as Error)?.message || error);
-    const needsBridge = /bridge|extension|not connected|daemon/i.test(msg);
+    const stdoutMsg = String((error as any)?.stdout ?? "");
+    const stderrMsg = String((error as any)?.stderr ?? "");
+    const rawMsg = `${stdoutMsg} ${stderrMsg} ${String((error as Error)?.message ?? error)}`;
+    const needsAuth = /AUTH_REQUIRED|cookie missing|not logged in|请先登录|log in/i.test(rawMsg);
+    const needsBridge = /bridge|extension|not connected|daemon/i.test(rawMsg);
     return {
       ok: false,
       platform: cfg.label,
       query: input.query,
       needsBridge,
-      message: needsBridge
-        ? `OpenCLI 还没连上你的 Chrome 浏览器扩展（Browser Bridge）。请先在 Chrome 加载 OpenCLI Browser Bridge 扩展后再让我搜 ${cfg.label}。`
-        : `搜索 ${cfg.label} 失败：${msg.slice(0, 140)}`,
+      message: needsAuth
+        ? `当前 Google Chrome 里尚未登录 ${cfg.label}，请先在 Chrome 打开 ${cfg.label} 登录一次后再让我搜。`
+        : needsBridge
+          ? `OpenCLI 还没连上你的 Chrome 浏览器扩展（Browser Bridge）。请先在 Chrome 加载 OpenCLI Browser Bridge 扩展后再让我搜 ${cfg.label}。`
+          : `搜索 ${cfg.label} 失败：${(stderrMsg || stdoutMsg || rawMsg).slice(0, 160)}`,
     };
   }
 }
