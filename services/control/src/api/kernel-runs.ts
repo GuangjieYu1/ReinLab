@@ -11,7 +11,7 @@ import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
 import { creativeToolManifest, runTurn } from "../creative/assistant-session";
 import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
-import { canvasPatchOf, createCreativeRun, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
+import { canvasPatchOf, createCreativeRun, formatCanvasContextLine, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
 import type { CreativeDocument } from "../creative/world";
 
 const Viewing = z
@@ -255,8 +255,14 @@ export function registerKernelRuns(
     reasoning: /reason|think/i.test(id),
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
-  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion"]);
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion", "blender"]);
 
+  const canvasContextLine = (
+    client: pg.PoolClient,
+    account: string,
+    dossierId: string,
+    canvas?: z.infer<typeof CanvasBody>,
+  ): Promise<string> => formatCanvasContextLine(client, account, dossierId, canvas as CanvasContextInput | undefined);
   const assetContext = async (
     client: pg.PoolClient,
     account: string,
@@ -423,8 +429,7 @@ export function registerKernelRuns(
     const model = typeof body.model === "string" ? body.model : "";
     const bench = c.req.query("bench") ?? "creative";
     if (!CREATIVE_ROLES.has(role))
-      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion。");
-    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion / blender。");
     if (dependencies.settings) {
       await dependencies.db.withAccount(c.get("accountId"), (client) =>
         setRoleModel(client, c.get("accountId"), dependencies.settings!, { bench, role, model }),
@@ -520,6 +525,7 @@ export function registerKernelRuns(
         lastInput = input;
         const runId = randomUUID();
         const board = await boardContext(client, account, input.dossierId);
+        const canvasLine = await canvasContextLine(client, account, input.dossierId, input.canvas);
         const viewing = viewingLine(input.viewing);
         const assetParts = await assetContext(client, account, input.dossierId, input.viewing, input.attach);
         await client.query(
@@ -531,7 +537,7 @@ export function registerKernelRuns(
             input.dossierId,
             randomUUID(),
             JSON.stringify({
-              query: [board, ...assetParts, viewing, input.query].filter(Boolean).join("\n\n"),
+              query: [board, ...assetParts, canvasLine || viewing, input.query].filter(Boolean).join("\n\n"),
               role,
               ...(input.workId ? { workId: input.workId } : {}),
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
@@ -976,15 +982,14 @@ export function registerKernelRuns(
     });
     // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
     if (kernel) {
-      const prompt = await dependencies.db.withAccount(account, (client) =>
-        boardContext(client, account, dossierId),
-      );
+      const [prompt, canvasLine, assetParts] = await dependencies.db.withAccount(account, async (client) => [
+        await boardContext(client, account, dossierId),
+        await canvasContextLine(client, account, dossierId, parsed.data.canvas),
+        await assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
+      ] as const);
       const viewing = viewingLine(parsed.data.viewing);
-      const assetParts = await dependencies.db.withAccount(account, (client) =>
-        assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
-      );
       await kernel.submit(account, id, {
-        prompt: [prompt, ...assetParts, viewing, parsed.data.query].filter(Boolean).join("\n\n"),
+        prompt: [prompt, ...assetParts, canvasLine || viewing, parsed.data.query].filter(Boolean).join("\n\n"),
         mode: "creative" as never,
       });
       return c.json({ id, state: "running" }, 202);

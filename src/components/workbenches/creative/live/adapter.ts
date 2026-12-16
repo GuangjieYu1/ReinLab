@@ -1,6 +1,6 @@
 // 创作台真实模式的数据边界（design/prd/20-creative-contract.md §2、22-creative-1a-frontend-brief.md）。
 // 页面只认这个接口；冲突、路程、故事时间换算都由服务端算，前端不推断。
-import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeDirectorCommandEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent } from '../../../../../packages/contracts/src/creative';
+import type { CheckRun, CreativeAppliedOp, CreativeOp, CreativeRouteLeg, GenerateJob, GeoJSON, ImpactReport, ImportJob, ItemChange, NetworkStatus, Proposal, TextEdit, Track, Work, WorkOp, WorldSnapshot, WorldVersion, BoardFocus, RefEvent, ProposalPreview, PersonAsset, PersonAssetVersion, PersonView, Whitebox, Shot, SceneCut, ShotTake, ConceptArt, LocalMap, CreativeViewing, TakeRefs, UndoWorldResult, CanvasFocus, CompanionAutonomyMode, CreativeCanvasEvent, CreativeDirectorCommandEvent, CreativeRole, AutonomyState, PaidApproval, CreativeApprovalEvent, PlaceRefMedia, ScoutJobState } from '../../../../../packages/contracts/src/creative';
 import type { AssetTree, AssetDetail, KernelCommand } from '../../../../../packages/contracts/src/asset';
 import type { Catalog, Compile, Cost,Decompose, Job, KimodoStatus, Search, SearchResult, Segment, Skeleton, VaultAsset, VaultCreate, VaultPatch, VaultRef, VaultSource, VaultSummary, VaultType } from '../../../../../packages/contracts/src/vault';
 import type { MapConfig } from '../../explore/live/adapter';
@@ -40,7 +40,22 @@ export type CreativeStreamEvent =
 
 /** 48：解语花每句随附的左画布上下文（服务端严格校验，不收 reason）。 */
 export type CompanionCanvas = Omit<CanvasFocus, 'reason' | 'face'> & { face?: CanvasFocus['face']; autonomyMode?: CompanionAutonomyMode };
-export type CompanionTurn = { query: string; canvas?: CompanionCanvas; newSession?: boolean };
+export type CompanionTurn = { query: string; canvas?: CompanionCanvas; model?: string; newSession?: boolean };
+export type BlenderGenerateJob = {
+  jobId: string;
+  placeId: string;
+  placeName: string;
+  preset: 'normal' | 'strong' | 'custom';
+  modelRef: string;
+  phase: 'queued' | 'analyzing_refs' | 'generating_script' | 'building_blender' | 'polishing' | 'repairing' | 'done' | 'failed';
+  message: string;
+  version?: number;
+  sourcePolyCount?: number;
+  previewPolyCount?: number;
+  previewBytes?: number;
+  checkUrl?: string;
+  error?: string;
+};
 export type UndoRequest = { undoToken?: string; opIds?: string[]; baseRevision?: number };
 
 export interface CreativeAdapter {
@@ -64,8 +79,8 @@ export interface CreativeAdapter {
   startAssistant(query: string, mode: 'creative_advisor' | 'creative_writer' | 'creative_director' | 'creative_companion', workId?: string, sceneId?: string, placeId?: string, model?: string, viewing?: CreativeViewing | null, attach?: { assetId: string; versionId: string }[], idemKey?: string): Promise<{ id: string }>;
   /** DSH 运行层的可选型号（分组）；每个助手角色按账号记住自己的型号。 */
   models?(): Promise<{ default: string; groups: { provider: string; label: string; models: { id: string; label: string; reasoning: boolean; tier: string }[] }[] }>;
-  modelPrefs?(): Promise<{ prefs: Partial<Record<CreativeRole, string>> }>;
-  setModelPref?(role: CreativeRole, model: string): Promise<unknown>;
+  modelPrefs?(): Promise<{ prefs: Partial<Record<CreativeRole | 'blender', string>> }>;
+  setModelPref?(role: CreativeRole | 'blender', model: string): Promise<unknown>;
   /** 48：解语花启动 / 续聊（202）。一个档案复用同一条 companion 会话；idemKey 透传，重试复用同一键。 */
   companionTurn(body: CompanionTurn, idemKey?: string): Promise<{ id: string; role: CreativeRole; reused: boolean }>;
   /** 49：托管额度 + 花钱确认卡历史；不传 runId 取该档案最近一条 companion 会话（还没聊过 → runId null）。 */
@@ -100,6 +115,15 @@ export interface CreativeAdapter {
   /** PRD 51：异步启动 Blender 渲染任务并轮询实时逐帧进度。 */
   blenderStartSceneRender?(sceneId: string, body: { workId: string; shotIds?: string[]; force?: boolean; engine?: 'eevee' | 'cycles' }): Promise<{ jobId: string; statusUrl: string; job: BlenderSceneJob }>;
   blenderGetJob?(jobId: string): Promise<BlenderSceneJob>;
+  /** Blender 自动建景（普通模式 / 强模型模式 / 自选 Magpie 与设置页模型）。 */
+  blenderGeneratePlace?(placeId: string, body: { preset?: 'normal' | 'strong'; model?: string; instructions?: string }): Promise<{ jobId: string; job: BlenderGenerateJob }>;
+  blenderGetGenerateJob?(jobId: string): Promise<BlenderGenerateJob>;
+  /** PRD 52：真实地点群研采景、本地上传照片/视频与人工改派/移除。 */
+  scoutUpload?(files: File[], opts?: { targetPlaceId?: string | null; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;
+  scoutStartJob?(body: { query?: string; placeIds?: string[]; includeVideo?: boolean; videoUrls?: string[]; maxImagesPerPlace?: number; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;
+  scoutGetJob?(jobId: string): Promise<ScoutJobState>;
+  scoutReassignRef?(refId: string, placeId: string | null): Promise<{ ref: PlaceRefMedia; placeId: string | null; revision: number }>;
+  scoutDeleteRef?(refId: string): Promise<{ ok: true; revision: number }>;
   /** MVP-2 人物形象（契约 §12.3）。 */
   asset(entityId: string): Promise<PersonAsset>;
   drawAsset(entityId: string, req: { views?: PersonView[]; note?: string; from?: string }): Promise<{ asset: PersonAsset; version: PersonAssetVersion }>;

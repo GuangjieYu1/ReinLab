@@ -252,6 +252,8 @@ export type Entity = {
     localMap?: LocalMap | null;
     /** PRD 51：地点的 Blender 全精度原件（.blend）与网页低模代理（preview.glb）；缺键时继续走旧积木白模。 */
     blenderScene?: BlenderSceneMeta | null;
+    /** PRD 52：已归类到该地点的真实实景参考图 / 视频抽帧（供 Blender 建景与 Seedance 出片选用）。 */
+    refs?: PlaceRefMedia[];
   };
   /** 出生、死亡也是事件：这里存事件 id。 */
   person?: { born?: string | null; died?: string | null;
@@ -990,6 +992,44 @@ export type BlenderStatus = {
   reason?: string | null;
 };
 
+/** PRD 52：真实地点群研采集 / 本地上传并自动归类的实景参考图。 */
+export type PlaceRefMedia = {
+  id: string;
+  fileId: string;
+  url?: string;
+  kind: 'photo' | 'video_frame';
+  source: 'scout' | 'upload' | 'video_url';
+  sourceUrl?: string;
+  title?: string;
+  caption: string;
+  angle?: string;
+  lighting?: string;
+  architectureNotes?: string;
+  width?: number;
+  height?: number;
+  createdAt: string;
+  originMediaName?: string;
+};
+
+export type ScoutWorkerProgress = {
+  placeId?: string;
+  name: string;
+  phase: 'queued' | 'searching' | 'downloading' | 'extracting' | 'classifying' | 'done' | 'failed';
+  collected: number;
+  matched: number;
+  unmatched: number;
+  duplicates: number;
+  error?: string;
+};
+
+export type ScoutJobState = {
+  jobId: string;
+  status: 'queued' | 'running' | 'done' | 'partial' | 'failed';
+  workers: ScoutWorkerProgress[];
+  costCny: CreativeCny;
+  warnings: string[];
+};
+
 export type Shot = {
   id: string;
   n: number;
@@ -1028,6 +1068,8 @@ export type Shot = {
   basisText?: string | null;
   /** 选用的候选（3B）。 */
   selectedTakeId?: string | null;
+  /** PRD 52：选用的地点实景参考图 refId（跨地点或失效时要求重选）。 */
+  sceneRefId?: string | null;
   /** 预演片段（前端录，后端只存）：预览 id、视频地址、首帧地址。 */
   preview?: { previewId: string; url: string; posterUrl: string | null; at: CreativeIso; mime: string } | null;
   /** 依据旧了：白模/立绘出新版、正文改过。 */
@@ -1061,7 +1103,7 @@ export type ShotTake = {
   cost: CreativeCny | null;
 };
 
-export type TakeRefSource = 'portrait' | 'vault' | 'none' | 'unavailable';
+export type TakeRefSource = 'portrait' | 'vault' | 'place_ref' | 'none' | 'unavailable';
 
 /** 45：出片参考图明牌（GET /v1/creative/worlds/:dossierId/shots/:shotId/take-refs），与 runTake 共用同一套解析顺序和编号。 */
 export type TakeRefs = {
@@ -1079,7 +1121,9 @@ export type TakeRefs = {
     placeName: string;
     source: TakeRefSource;
     vaultAssetId: string | null;
+    sceneRefId?: string | null;
     thumbUrl: string | null;
+    sceneCandidates?: { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[];
   };
 };
 
@@ -1100,6 +1144,8 @@ export type WorldSnapshot = {
   rules: WorldRule[];
   edits: MapEdit[];
   legs: CreativeRouteLeg[];
+  /** PRD 52：采集后待人工认领的实景参考图。 */
+  unmatched?: PlaceRefMedia[];
   /** 只含 pending / deferred。 */
   proposals: Proposal[];
   check: CheckRun | null;

@@ -3,6 +3,9 @@
  * 契约：packages/contracts/src/settings.ts；brief：design/prd/39-settings-models-brief.md。
  */
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type pg from "pg";
 import type {
   AssistantRole,
@@ -42,6 +45,8 @@ export const ROLES: { bench: string; role: string; label: string; needsVision: b
   { bench: "creative", role: "advisor", label: "创作顾问", needsVision: true },
   { bench: "creative", role: "writer", label: "创作写作", needsVision: false },
   { bench: "creative", role: "director", label: "创作导演", needsVision: false },
+  { bench: "creative", role: "companion", label: "创作解语花", needsVision: false },
+  { bench: "creative", role: "blender", label: "Blender 建景", needsVision: true },
   { bench: "creative", role: "vision", label: "看板截图", needsVision: true },
 ];
 
@@ -91,6 +96,59 @@ const withPrice = (entry: ModelEntry, price: ModelEntry["price"]): ModelEntry =>
   price: price ?? entry.price,
 });
 
+let magpieCache: { at: number; provider: Provider | null } | null = null;
+
+/** 动态探测本机 Magpie 网关（只读 loopback 地址与 /v1/models 清单，不读任何凭据）。 */
+export async function discoverMagpieProvider(): Promise<Provider | null> {
+  if (process.env.REINLAB_DISABLE_MAGPIE === "1") return null;
+  if (magpieCache && Date.now() - magpieCache.at < 15_000) return magpieCache.provider;
+  try {
+    const raw = await readFile(join(homedir(), ".config/magpie/gateway.json"), "utf8");
+    const parsed = JSON.parse(raw) as { addr?: unknown };
+    const addr = typeof parsed.addr === "string" ? parsed.addr.trim() : "";
+    if (!/^(127\.0\.0\.1|localhost):\d{2,5}$/.test(addr)) {
+      magpieCache = { at: Date.now(), provider: null };
+      return null;
+    }
+    const baseURL = `http://${addr}/v1`;
+    const res = await fetch(`${baseURL}/models`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) {
+      magpieCache = { at: Date.now(), provider: null };
+      return null;
+    }
+    const json = (await res.json()) as { data?: { id?: unknown }[] };
+    const ids = (json.data ?? [])
+      .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
+      .filter(Boolean);
+    if (!ids.length) {
+      magpieCache = { at: Date.now(), provider: null };
+      return null;
+    }
+    const provider: Provider = {
+      id: "magpie",
+      label: "Magpie（本机网关）",
+      api: "openai-chat",
+      baseURL,
+      source: "local_env",
+      keyState: "set",
+      keyHint: "local",
+      models: ids.map((id) => ({
+        id,
+        name: id,
+        contextWindow: null,
+        vision: /gpt-6|gpt-5|gpt-4o|claude|gemini|kimi|mimo|vision|vl|seed/i.test(id) && !/asr/i.test(id),
+        reasoning: /gpt-6|gpt-5|astra|sol|reason|think|pro|opus|sonnet/i.test(id),
+        price: null,
+      })),
+    };
+    magpieCache = { at: Date.now(), provider };
+    return provider;
+  } catch {
+    magpieCache = { at: Date.now(), provider: null };
+    return null;
+  }
+}
+
 export async function listProviders(client: pg.PoolClient, account: string, deps: SettingsDeps): Promise<Provider[]> {
   const out: Provider[] = [];
   if (deps.local) {
@@ -107,6 +165,13 @@ export async function listProviders(client: pg.PoolClient, account: string, deps
       keyHint: deps.local.apiKey ? hintOf(deps.local.apiKey) : null,
       models,
     });
+  }
+  const magpie = await discoverMagpieProvider();
+  if (magpie) {
+    const models = await Promise.all(
+      magpie.models.map(async (entry) => withPrice(entry, await priceFor(client, account, magpie.id, entry.id))),
+    );
+    out.push({ ...magpie, models });
   }
   const rows = (
     await client.query<{
@@ -418,6 +483,40 @@ export type ResolvedModel = {
   session: string | null;
 };
 
+/** 解析任意 `providerId/modelId` 到可执行通道（支持账号供应商、本机 local_env 与动态 Magpie 网关）。 */
+export async function resolveModelRef(
+  client: pg.PoolClient,
+  account: string,
+  deps: SettingsDeps,
+  ref: string,
+): Promise<ResolvedModel> {
+  const localId = deps.local?.id ?? "deepseek-official";
+  const parsed = parseRef(ref, localId);
+  const provider = await findProvider(client, account, deps, parsed.providerId);
+  let apiKey: string | null = null;
+  if (provider.id === "magpie") apiKey = null;
+  else if (provider.source === "local_env") apiKey = deps.local?.apiKey ?? null;
+  else if (deps.secretsKey) {
+    const row = (await client.query<{ api_key_enc: string | null }>(
+      "select api_key_enc from settings_provider where account_id=$1 and id=$2",
+      [account, provider.id],
+    )).rows[0];
+    if (row?.api_key_enc) apiKey = decryptKey(deps.secretsKey, row.api_key_enc);
+  }
+  const entry = provider.models.find((model) => model.id === parsed.modelId);
+  return {
+    ref: `${provider.id}/${parsed.modelId}`,
+    providerId: provider.id,
+    modelId: parsed.modelId,
+    api: provider.api,
+    baseURL: provider.baseURL,
+    apiKey,
+    price: entry?.price ? (await priceFor(client, account, provider.id, parsed.modelId)) ?? entry.price : await priceFor(client, account, provider.id, parsed.modelId),
+    vision: Boolean(entry?.vision),
+    session: sameGatewaySession(provider.baseURL, deps) ? (deps.local?.session ?? null) : null,
+  };
+}
+
 /** 起 run 的型号：请求带的 > 助手选的 > 默认。 */
 export async function resolveRunModel(
   client: pg.PoolClient,
@@ -464,7 +563,8 @@ export async function resolveRunModel(
     providerId = localId;
   }
   let apiKey: string | null = null;
-  if (provider.source === "local_env") apiKey = deps.local?.apiKey ?? null;
+  if (provider.id === "magpie") apiKey = null;
+  else if (provider.source === "local_env") apiKey = deps.local?.apiKey ?? null;
   else if (deps.secretsKey) {
     const row = (await client.query<{ api_key_enc: string | null }>(
       "select api_key_enc from settings_provider where account_id=$1 and id=$2",

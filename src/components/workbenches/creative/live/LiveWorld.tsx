@@ -20,6 +20,7 @@ import type { VaultSummary } from '../../../../../packages/contracts/src/vault';
 import { CreativeAssistant } from './NovelPanels';
 import AssetPanel from './AssetPanel';
 import WorldMap, { type DrawMode, type FictionalLayers, type Ghost, type MapPick } from './WorldMap';
+import WorldBibleWall from './WorldBibleWall';
 import { PersonLook, fileUrl, type AssetEvent } from './PersonLook';
 import { ProposalBar, GhostConflicts } from './Board';
 import StoryTimeline from './StoryTimeline';
@@ -55,6 +56,8 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
   const [t, setT] = useState(0), [edits, setEdits] = useState<EditFeatures>(EMPTY_FC);
   const [sel, setSel] = useState<Sel | null>(null), [selConfRaw, setSelConf] = useState<CreativeConflict | null>(null);
   const [tab, setTab] = useState<Tab>(embedded ? 'check' : 'assistant'), [form, setForm] = useState<FormKind | null>(null);
+  // PRD 53：01 世界默认展示「定妆墙」，地图退为分段视图「地理地图」保留全部原能力
+  const [worldView, setWorldView] = useState<'wall' | 'map'>('wall');
   // 50：嵌入 1000px 左画布时第 3 栏（检查 / 待确认）默认收起，顶栏一个低调按钮按需展开；点实体时自动展开
   const [sideOpen, setSideOpen] = useState(!embedded);
   const [draw, setDraw] = useState<DrawMode | null>(null);
@@ -212,7 +215,10 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
     setBusy(true); setNotice(null);
     try { await f(); } catch (e) { setNotice((e as Error).message); } finally { setBusy(false); }
   };
-  const requestDraw: DrawReq = (kind, hint) => new Promise(resolve => setDraw({ kind, hint, onDone: g => { setDraw(null); resolve(g); }, onCancel: () => { setDraw(null); resolve(null); } }));
+  const requestDraw: DrawReq = (kind, hint) => {
+    setWorldView('map');
+    return new Promise(resolve => setDraw({ kind, hint, onDone: g => { setDraw(null); resolve(g); }, onCancel: () => { setDraw(null); resolve(null); } }));
+  };
 
   // ── 派生（只是查表，不推断） ──
   const look = useMemo(() => ({
@@ -359,7 +365,18 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
     return items.sort((x, y) => y.at - x.at).slice(0, 3);
   }, [live, snap, t, look]);
   const placeAt = (id: string | null | undefined): LngLat[] => { const g = id ? look.entities.get(id)?.place?.geo : null; return g?.type === 'Point' ? [g.coordinates as LngLat] : g?.type === 'Polygon' ? (g.coordinates[0] as LngLat[]) : []; };
-  const fly = (coords: LngLat[]) => { if (coords.length) setFocus({ coords, n: Date.now() }); };
+  const fly = (coords: LngLat[], switchToMap = false) => {
+    if (switchToMap) setWorldView('map');
+    if (coords.length) setFocus({ coords, n: Date.now() });
+  };
+  // PRD 53：地图重新可见时按容器重排；打开设定提议虚影时自动切到地理地图让 ProposalBar 与虚影可见
+  useEffect(() => {
+    if (worldView === 'map') {
+      const id = requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+      return () => cancelAnimationFrame(id);
+    }
+  }, [worldView]);
+  useEffect(() => { if (ghostId) setWorldView('map'); }, [ghostId]);
 
   const pick = (s: Sel) => {
     setSel(s); setTab('detail'); setForm(null);
@@ -574,8 +591,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
       <section className="cr-center cw-center" data-wb-panel>
         <header className="dv-bar cr-bar">
           <div className="dv-bar-id"><b>WORLD</b><small>世界观<br />CANON</small></div>
-          <div className="cr-work"><small>WORLD · 以地图为主</small><strong>《{title}》</strong><span>{snap ? `${places.length} 个地点 · ${snap.events.length} 条事件 · ${snap.legs.length} 段行程` : '载入中…'}</span></div>
+          <div className="cr-work"><small>{worldView === 'wall' ? 'WORLD · 资产定妆墙' : 'WORLD · 地理地图'}</small><strong>《{title}》</strong><span>{snap ? `${places.length} 个地点 · ${persons.length} 位人物 · ${snap.events.length} 条事件` : '载入中…'}</span></div>
           {snap && <div className="cw-bar-acts">
+            <div className="cw-view-seg" role="group" aria-label="世界观视图">
+              <button aria-pressed={worldView === 'wall'} onClick={() => setWorldView('wall')}>定妆墙</button>
+              <button aria-pressed={worldView === 'map'} onClick={() => { setWorldView('map'); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>地理地图</button>
+            </div>
             {works.length > 0 && <select className="cw-aswork" aria-label="按作品看" value={asWork ?? ''} onChange={e => { setViewing(null); setAsWork(e.target.value || null); setSel(null); }}><option value="">看草稿（共享世界观）</option>{works.map(w => <option key={w.id} value={w.id}>按《{w.title}》看</option>)}</select>}
             {/* 50：嵌入时右栏默认收起，这个低调开关按需展开（检查 / 待确认 / 细节） */}
             {embedded && <button className="rh-btn cw-side-toggle" aria-pressed={sideOpen} onClick={() => setSideOpen(v => !v)}
@@ -590,7 +611,29 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
         {net?.state === 'failed' && <div className="cw-banner" role="alert">路网导入失败：{net.error || '原因未知'}。{realMap ? '把地图移到故事发生的地方，再按当前视野重新导入。' : '可以重新上传道路文件。'}</div>}
         {loadErr && !snap ? <div className="cw-blank"><p>世界观没读出来：{loadErr}</p><button className="rh-btn" onClick={() => void reload()}>重试</button></div>
           : !snap ? <div className="cw-blank"><p>载入中…</p></div>
-          : <div className="cw-stage">
+          : <>
+            <div className="cw-wall-host" hidden={worldView !== 'wall'}>
+              <WorldBibleWall
+                adapter={adapter}
+                snap={snap}
+                portraits={portraits}
+                readOnly={readOnly}
+                hasWork={works.length > 0}
+                onPickPlace={id => pick({ kind: 'place', id })}
+                onFocusPlace={id => setSel({ kind: 'place', id })}
+                onPickPerson={id => pick({ kind: 'person', id })}
+                onPickEvent={id => pick({ kind: 'event', id })}
+                onPickRule={id => pick({ kind: 'rule', id })}
+                onCreateEntity={entityKind => openForm({ kind: 'entity', entityKind })}
+                onGoVideo={pid => {
+                  if (!works.length) { setNotice('还没有作品，先在「02 正文」建一部作品再去 03 拍戏。'); return; }
+                  if (onNavigate) onNavigate({ face: 'video', placeId: pid });
+                  else setFace('video');
+                }}
+                onReload={() => reload()}
+              />
+            </div>
+            <div className="cw-stage" hidden={worldView !== 'map'}>
             <WorldMap cfg={cfg} real={showReal}network={netGeo} planar={planar} fictional={fic} overlay={snap.world.basemap.kind === 'real' && snap.world.basemap.image ? { bounds: snap.world.basemap.bbox, image: artUrl(snap.world.dossierId, snap.world.basemap.image) } : null}
               places={places} edits={edits} legs={[...legs.values()]} people={people} moment={moment} events={mapEvents} portraits={portraits} ghost={board?.g ?? null} ai={aiMarks}
               sel={{ entityId: sel?.kind === 'person' ? sel.id : undefined, placeId: sel?.kind === 'place' ? sel.id : undefined, legIds: sel?.kind === 'leg' ? [sel.id] : undefined }}
@@ -612,7 +655,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
               selEvent={sel?.kind === 'event' ? sel.id : null} onPickEvent={id => { const ge = board?.ghostEvents.find(e => e.id === id); if (ge) { if (ge.start.t != null) { setT(ge.start.t); setLive(true); } return; } pick({ kind: 'event', id }); }}
               selPerson={sel?.kind === 'person' ? sel.id : null} onPickPerson={id => pick({ kind: 'person', id })} pos={posMap} reduced={reduced} live={live} onLive={setLive}
               marks={board || aiMarks ? { ...(board?.marks ?? { ghost: new Set(), old: new Set(), hi: new Set() }), ai: aiMarks?.evIds ?? new Set() } : undefined} />
-          </div>}
+          </div></>}
       </section>
       {sideOpen && <aside className="cw-side" aria-label="检查与待确认">
         <nav className="cw-tabs" role="tablist">
@@ -631,7 +674,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
             : tab === 'check' ? <CheckPanel check={snap.check} look={look} sel={selConf?.id ?? null} onSel={pickConflict} onApply={applyFixes} onRecheck={recheck} onJudge={readOnly ? undefined : judge} judgeNote={judgeNote} busy={busy || readOnly} />
             : tab === 'props' ? <><button className="rh-btn" onClick={() => toNovel()}>小说提议、候选与正文改稿 →</button>
               {(() => { const adv = advProps; return adv.length > 0 && <div className="cw-pane cw-advlist"><span className="rh-micro">设定提议 · {adv.length} · 点一条画在看板上</span>
-                {adv.slice(0, 30).map(p => <button key={p.id} aria-current={ghostId === p.id || undefined} onClick={() => { setAllConf(false); setGhostId(p.id); }}><b>{p.title}</b><small>{p.runId ? '顾问' : '导入 / 其他'} · {p.ops.length} 项</small></button>)}</div>; })()}<ProposalList voided={voided} proposals={snap.proposals.filter(p => p.kind === 'route')} legs={legs} look={look} onDecide={decide} onRedraw={redraw} onDraw={drawRoute} onFocusLeg={id => fly((legs.get(id)?.path?.coordinates ?? []) as LngLat[])} busy={busy || readOnly} /></>
+                {adv.slice(0, 30).map(p => <button key={p.id} aria-current={ghostId === p.id || undefined} onClick={() => { setAllConf(false); setGhostId(p.id); }}><b>{p.title}</b><small>{p.runId ? '顾问' : '导入 / 其他'} · {p.ops.length} 项</small></button>)}</div>; })()}<ProposalList voided={voided} proposals={snap.proposals.filter(p => p.kind === 'route')} legs={legs} look={look} onDecide={decide} onRedraw={redraw} onDraw={drawRoute} onFocusLeg={id => fly((legs.get(id)?.path?.coordinates ?? []) as LngLat[], true)} busy={busy || readOnly} /></>
             : tab === 'impact' ? <ImpactPanel adapter={adapter} snap={snap} works={works} onOpenScene={ref => toNovel(ref)}
                 onWorksChanged={() => void adapter.works().then(setWorks)}
                 onEditItem={c => { setAsWork(null); setViewing(null); const ent = snap.entities.find(e => e.id === c.itemId); const s: Sel | null = c.kind === 'event' ? { kind: 'event', id: c.itemId } : ent ? { kind: ent.kind === 'place' ? 'place' : 'person', id: c.itemId } : c.kind === 'rule' ? { kind: 'rule', id: c.itemId } : c.kind === 'mode' ? { kind: 'mode', id: c.itemId } : c.kind === 'edit' ? { kind: 'edit', id: c.itemId } : null; if (s) { setSel(s); editSel(s); setNotice('改完存成新版本，影响清单会按新版本重算。'); } }} />

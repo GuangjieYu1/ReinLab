@@ -29,7 +29,7 @@ type PrimEdit = { id: string; c?: V3; rotY?: number; s?: V3; k?: number };
 const lensHint = (fov: number) => fov <= 32 ? '偏长焦' : fov >= 58 ? '偏广角' : '标准';
 const POSE: { id: 'stand' | 'sit' | 'walk'; label: string }[] = [{ id: 'stand', label: '站' }, { id: 'sit', label: '坐' }, { id: 'walk', label: '走' }];
 /** 参考图来源的人话。 */
-const SOURCE: Record<TakeRefSource, string> = { portrait: '01 立绘', vault: '04 公共库', none: '不传', unavailable: '没取到图' };
+const SOURCE: Record<TakeRefSource, string> = { portrait: '01 立绘', vault: '04 公共库', place_ref: '01 地点实景', none: '不传', unavailable: '没取到图' };
 
 /** 一条已解析的公共库绑定：ok 的才进舞台，坏的保留 UUID 并在控件旁提示。 */
 type Bound =
@@ -212,8 +212,16 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const [takes, setTakes] = useState<ShotTake[]>([]), [cut, setCut] = useState<SceneCut | null>(null);
   const [shots, setShots] = useState<Shot[]>([]), [wb, setWb] = useState<Whitebox | null>(null), [placeId, setPlaceId] = useState('');
   const [sel, setSel] = useState<string | null>(null), [draft, setDraft] = useState<Shot | null>(null), [selDoll, setSelDoll] = useState<string | null>(null), [selPrim, setSelPrim] = useState<string | null>(null);
+  const selRef = useRef(sel); selRef.current = sel;
+  const rootEl = useRef<HTMLDivElement | null>(null);
   const [bindDirty, setBindDirty] = useState<string | null>(null); // 改过绑定、这一镜已有 preview：提示重录
   const [mode, setMode] = useState<'editor' | 'camera'>('editor'), [t, setT] = useState(0), [playing, setPlaying] = useState(false);
+  // PRD 53：嵌入解语花时剧本/精调参数默认收起（互斥抽屉），把宽度还给主舞台；支持三态主画面与 ⋯ 溢出菜单
+  const [drawer, setDrawer] = useState<'script' | 'inspector' | null>(null);
+  const [stageMode, setStageMode] = useState<'3d' | 'preview' | 'take'>('3d');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  const stageVidRef = useRef<HTMLVideoElement | null>(null);
   const [tab, setTab] = useState<'shot' | 'director' | 'props' | 'refs'>(() => dock?.handoff && !embedded ? 'director' : 'shot'), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [notice, setNotice] = useState(''), [rec, setRec] = useState<{ id: string; t: number; batch?: string; label?: string } | null>(null);
   const doneCmds = useRef(new Set<string>()), retriedCmds = useRef(new Set<string>());
   const [props2, setProps2] = useState<Proposal[]>([]), [ghostId, setGhostId] = useState<string | null>(null), [preview, setPreview] = useState<ProposalPreview | null>(null), [pvErr, setPvErr] = useState('');
@@ -243,19 +251,54 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   useEffect(() => { void loadWb().catch(e => setErr(e.message)); }, [loadWb]);
   const loadProps = useCallback(async () => { const r = await adapter.proposals({ status: 'pending', limit: '60' }); setProps2(r.proposals.filter(p => p.kind === 'whitebox' || p.kind === 'shots')); }, [adapter]);
   useEffect(() => { void loadProps().catch(() => {}); }, [loadProps]);
-  // 48：解语花 focus_canvas 到某一场 / 房间 / 镜头。镜头要等这场的镜头表到了再选中
+  // 48：解语花 focus_canvas 或 01「去 03 拍戏」到某一场 / 房间 / 镜头。镜头要等这场的镜头表到了再选中
   const wantShot = useRef<string | null>(null);
+  const wantPlace = useRef<string | null>(null);
   useEffect(() => {
     if (!canvasTarget || canvasTarget.face !== 'video') return;
     const c = canvasTarget;
     if (c.workId && c.workId !== workId) { setWorkId(c.workId); if (!c.sceneId) setSceneId(''); }
     if (c.sceneId) setSceneId(c.sceneId);
-    if (c.placeId) setPlaceId(c.placeId);
+    if (c.placeId) {
+      setPlaceId(c.placeId);
+      if (!c.shotId) {
+        const hit = shots.find(x => x.placeId === c.placeId);
+        if (hit) setSel(hit.id);
+        else { setSel(null); wantPlace.current = c.placeId; }
+      }
+    }
     wantShot.current = c.shotId ?? null;
     if (c.shotId) setTab('shot');
     void loadShots().catch(() => {}); void loadWb().catch(() => {}); void loadProps().catch(() => {});
   }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { const id = wantShot.current; if (id && shots.some(x => x.id === id)) { wantShot.current = null; setSel(id); } }, [shots]);
+  useEffect(() => {
+    const id = wantShot.current;
+    if (id && shots.some(x => x.id === id)) { wantShot.current = null; setSel(id); return; }
+    const pid = wantPlace.current;
+    if (pid && shots.length) {
+      wantPlace.current = null;
+      const hit = shots.find(x => x.placeId === pid);
+      if (hit) setSel(hit.id);
+    }
+  }, [shots]);
+  // PRD 53：抽屉变化后通知 Viewport3 重算画布尺寸；Esc 关闭抽屉或更多菜单；点外部关闭 ⋯
+  useEffect(() => {
+    const id = requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+    return () => cancelAnimationFrame(id);
+  }, [drawer]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (moreOpen) setMoreOpen(false);
+      else if (embedded && drawer) setDrawer(null);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (moreOpen && moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onClick);
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('pointerdown', onClick); };
+  }, [moreOpen, embedded, drawer]);
   // 48：外壳要求重取（撤销 / 一轮对话结束）
   useEffect(() => { if (refreshTick) { void adapter.load().then(setSnap).catch(() => {}); void loadShots().catch(() => {}); void loadWb().catch(() => {}); void loadProps().catch(() => {}); } }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
   // 事件流：只订一次，游标跟着走（换场、换房间不重订，免得从头重放旧事件）
@@ -455,11 +498,22 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     const r = await recordShot(frozen, s.camera, s.durationSec, x => setRec({ id: s.id, t: x, ...(batch ? { batch } : {}) }));
     await adapter.uploadPreview(s.id, r.video, r.poster);
   };
+  const switchStageMode = (next: '3d' | 'preview' | 'take') => {
+    if (next !== '3d') {
+      setPlaying(false);
+      rootEl.current?.querySelectorAll('video').forEach(v => { if (v !== stageVidRef.current) v.pause(); });
+    } else if (stageVidRef.current) {
+      stageVidRef.current.pause();
+    }
+    setStageMode(next);
+  };
   const record = (s: Shot) => act(async () => {
+    switchStageMode('3d');
     setSel(s.id); setRec({ id: s.id, t: 0 });
     try {
       await recordOneShot(s);
       await loadShots(); setBindDirty(null);
+      if (selRef.current === s.id) switchStageMode('preview');
     }
     finally { setRec(null); }
   });
@@ -553,38 +607,83 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   });
   const glb = () => act(async () => { const place = snap.entities.find(e => e.id === placeId); await exportGlb(`${place?.name ?? '白模'}-白模-v${wb?.version ?? 0}`, placeId, room, wb?.prims ?? [], dolls.filter(d => !d.ghost)); });
 
+  const selectedTake = shot && shot.selectedTakeId ? takes.find(x => x.id === shot.selectedTakeId && x.shotId === shot.id && x.state === 'saved' && x.url) ?? null : null;
+  // 换镜时先停播旧片；若新镜缺少对应视频自动回 3D 舞台
+  useEffect(() => {
+    if (stageVidRef.current) { stageVidRef.current.pause(); }
+    setStageMode(cur => {
+      if (cur === 'preview' && !shot?.preview?.url) return '3d';
+      if (cur === 'take' && !selectedTake?.url) return '3d';
+      return cur;
+    });
+  }, [shot?.id, shot?.preview?.url, selectedTake?.url]);
   const stepLabel = ai ? `导演 · ${ai.step}${ai.progress?.total ? ` · ${ai.progress.done}/${ai.progress.total}` : ''}` : null;
   const recorded = shots.filter(s => s.preview).length;
   const unrecorded = shots.filter(s => !s.preview);
-  const body = <div className="cr rh cw lv" data-embedded={embedded || undefined}>
-      <aside className="lv-text">
+  const showScript = !embedded || drawer === 'script';
+  const showInspector = !embedded || drawer === 'inspector';
+  const body = <div ref={rootEl} className="cr rh cw lv" data-embedded={embedded || undefined} data-drawer={embedded ? (drawer ?? 'none') : 'both'}>
+      <aside className="lv-text" hidden={!showScript} aria-hidden={!showScript || undefined}>
         <div className="cw-row lv-pick">
           <select aria-label="作品" value={workId} onChange={e => { setWorkId(e.target.value); setSceneId(''); }}>{works.map(w => <option key={w.id} value={w.id}>{w.title}</option>)}</select>
           <select aria-label="场" value={sceneId} onChange={e => setSceneId(e.target.value)}>{work?.chapters.flatMap(c => c.scenes.map(s => <option key={s.id} value={s.id}>{c.title} · {s.title}</option>))}</select>
+          {embedded && <button className="cw-link lv-drawer-close" onClick={() => setDrawer(null)}>收起</button>}
         </div>
         <div className="lv-paras" data-ai={aiScene || undefined}>{paras.length ? paras.map((p, i) => { const n = i + 1, hit = allShots.filter(s => s.para === n);
           return <p key={i} data-on={shot?.para === n || undefined} data-ai={aiParas.has(n) || undefined} onClick={() => hit[0] && setSel(hit[0].id)}><small>{n}{hit.length ? ` · 镜 ${hit.map(s => s.n).join('、')}` : ''}</small>{p}</p>; }) : <p className="cw-muted">这一场还没有正文。</p>}</div>
       </aside>
       <section className="lv-stage">
         <header className="lv-bar">
-          <select aria-label="房间" value={placeId} onChange={e => setPlaceId(e.target.value)}>{rooms.map(r => <option key={r.id} value={r.id}>{r.name}{r.place?.room ? ` · ${Math.round(r.place.room.height * 10) / 10} m 高` : ''}</option>)}{bare.length > 0 && <optgroup label="没有房间几何">{bare.map(r => <option key={r.id} value={r.id}>{r.name} · 没有房间几何</option>)}</optgroup>}{!rooms.length && !bare.length && <option value="">还没有地点</option>}</select>
-          <div className="lv-seg">{(['editor', 'camera'] as const).map(m => <button key={m} aria-pressed={mode === m} disabled={m === 'camera' && !shot} onClick={() => setMode(m)}>{m === 'editor' ? '编辑视角' : '机位视角'}</button>)}</div>
-          {shot && <><button className="rh-btn" disabled={!!rec} onClick={() => { if (t >= 1) setT(0); setMode('camera'); setPlaying(p => !p); }}>{playing ? '暂停' : '▶ 预演'}</button>
-            <input className="lv-scrub" type="range" min={0} max={1} step={.01} value={t} onChange={e => { setPlaying(false); setT(+e.target.value); }} aria-label="预演进度" /></>}
-          <button className="rh-btn" onClick={() => vp.current?.fit()}>看全部</button><span className="lv-grow" />
+          <select className="lv-place-sel" aria-label="房间" title={placeName ?? ''} value={placeId} onChange={e => setPlaceId(e.target.value)}>{rooms.map(r => <option key={r.id} value={r.id}>{r.name}{r.place?.room ? ` · ${Math.round(r.place.room.height * 10) / 10}m` : ''}</option>)}{bare.length > 0 && <optgroup label="没有房间几何">{bare.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</optgroup>}{!rooms.length && !bare.length && <option value="">还没有地点</option>}</select>
+          <div className="lv-seg">{(['editor', 'camera'] as const).map(m => <button key={m} aria-pressed={mode === m && stageMode === '3d'} disabled={m === 'camera' && !shot} onClick={() => { setStageMode('3d'); setMode(m); }}>{m === 'editor' ? '编辑视角' : '机位视角'}</button>)}</div>
+          {shot && <button className="rh-btn" disabled={!!rec} onClick={() => { setStageMode('3d'); if (t >= 1) setT(0); setMode('camera'); setPlaying(p => !p); }}>{playing ? '暂停' : '▶ 预演'}</button>}
+          {shot && (playing || t > 0) && <input className="lv-scrub" type="range" min={0} max={1} step={.01} value={t} onChange={e => { setStageMode('3d'); setPlaying(false); setT(+e.target.value); }} aria-label="预演进度" />}
+          <span className="lv-grow" />
           {shot && !isGhost(shot.id) && <button className="rh-btn" disabled={busy || !!rec} onClick={() => void record(shot)}>{rec?.id === shot.id ? `${rec.label ?? '录制中'}${rec.batch ? ` (${rec.batch})` : ''} ${Math.round(rec.t * 100)}%` : shot.preview ? '重录预演' : '录预演'}</button>}
-          {unrecorded.length > 1 && <button className="rh-btn" disabled={busy || !!rec} title="顺序录制这一场所有还没录预演的镜头" onClick={() => void recordBatch(unrecorded)}>{rec?.batch ? `批量录制 ${rec.batch} · ${Math.round(rec.t * 100)}%` : `录未录预演 (${unrecorded.length})`}</button>}
-          {blenderScene && <span className="cw-muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }} title={`原件 ${blenderScene.sourcePolyCount.toLocaleString()} 三角形 · 网页代理 ${blenderScene.previewPolyCount.toLocaleString()} 三角形 (${Math.round(blenderScene.previewBytes / 1024)} KB)`}>Blender v{blenderScene.version} · 低模预览（原件全精度）</span>}
-          {blenderScene?.blendDownloadUrl && <a className="rh-btn" href={fileUrl(blenderScene.blendDownloadUrl)} download="scene.blend">下载 .blend</a>}
-          <select aria-label="套用场景模板" value="" disabled={busy || !room} onChange={e => { const v = e.target.value; if (v) void applyTemplate(v); }}><option value="">套用场景模板…</option><option value="客栈门厅">客栈门厅</option></select><button className="rh-btn" disabled={busy || !wb} onClick={() => void glb()}>导出 glTF</button>
+          {blenderScene && <span className="lv-blender-tag" title={`低模预览 · 原文件全精度（${blenderScene.sourcePolyCount.toLocaleString()} 面 / 代理 ${Math.round(blenderScene.previewBytes / 1024)} KB）`}>Blender v{blenderScene.version}</span>}
+          {embedded && <>
+            <button className="rh-btn lv-pill" aria-pressed={drawer === 'script'} onClick={() => setDrawer(d => d === 'script' ? null : 'script')}>剧本</button>
+            <button className="rh-btn lv-pill" aria-pressed={drawer === 'inspector'} onClick={() => setDrawer(d => d === 'inspector' ? null : 'inspector')}>精调参数{props2.length > 0 ? ` (${props2.length})` : ''}</button>
+          </>}
+          <div className="lv-more" ref={moreRef}>
+            <button className="rh-btn" aria-label="更多操作" aria-expanded={moreOpen} onClick={() => setMoreOpen(v => !v)}>⋯</button>
+            {moreOpen && (
+              <div className="lv-more-menu" role="menu">
+                <button role="menuitem" onClick={() => { setMoreOpen(false); setStageMode('3d'); vp.current?.fit(); }}>看全部</button>
+                {unrecorded.length > 1 && <button role="menuitem" disabled={busy || !!rec} onClick={() => { setMoreOpen(false); void recordBatch(unrecorded); }}>录未录预演 ({unrecorded.length})</button>}
+                {blenderScene?.blendDownloadUrl && <a role="menuitem" href={fileUrl(blenderScene.blendDownloadUrl)} download="scene.blend" onClick={() => setMoreOpen(false)}>下载 .blend 原件</a>}
+                <button role="menuitem" disabled={busy || !wb} onClick={() => { setMoreOpen(false); void glb(); }}>导出 glTF</button>
+                {!blenderScene && room && <button role="menuitem" disabled={busy} onClick={() => { setMoreOpen(false); void applyTemplate('客栈门厅'); }}>套用场景模板：客栈门厅</button>}
+              </div>
+            )}
+          </div>
         </header>
         <div className="lv-view">
-          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => setMode('camera')} />
+          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable && stageMode === '3d'} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec || stageMode !== '3d' ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => { setStageMode('3d'); setMode('camera'); }} />
+          {/* PRD 53 §3：舞台内上沿三态切换（3D 舞台 | 预演视频 | 已选成片），不增第二排工具栏 */}
+          {shot && !isGhost(shot.id) && (
+            <div className="lv-stage-modes" role="group" aria-label="主画面模式">
+              <button aria-pressed={stageMode === '3d'} onClick={() => switchStageMode('3d')}>3D 舞台</button>
+              <button aria-pressed={stageMode === 'preview'} disabled={!shot.preview?.url} title={shot.preview?.url ? '在大画幅播放本镜预演视频' : '请先点「录预演」'} onClick={() => switchStageMode('preview')}>预演视频</button>
+              <button aria-pressed={stageMode === 'take'} disabled={!selectedTake?.url} title={selectedTake?.url ? '在大画幅播放本镜已选成片' : '请到「精调参数」选用一条已出成片'} onClick={() => switchStageMode('take')}>已选成片</button>
+            </div>
+          )}
+          {stageMode !== '3d' && (
+            <div className="lv-vid-overlay">
+              {stageMode === 'preview' && shot?.preview?.url ? (
+                <video ref={stageVidRef} key={`pv:${shot.id}:${shot.preview.url}`} src={fileUrl(shot.preview.url)} poster={fileUrl(shot.preview.posterUrl)} controls playsInline />
+              ) : stageMode === 'take' && selectedTake?.url ? (
+                <video ref={stageVidRef} key={`tk:${selectedTake.id}:${selectedTake.url}`} src={fileUrl(selectedTake.url)} poster={fileUrl(selectedTake.posterUrl)} controls playsInline />
+              ) : (
+                <div className="lv-empty">当前镜头还没有可播放的画面。<button className="cw-link" onClick={() => setStageMode('3d')}>回到 3D 舞台</button></div>
+              )}
+            </div>
+          )}
           {rec && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{rec.label ?? `正在录制预演`}{rec.batch ? ` (${rec.batch})` : ''}</span><meter min={0} max={1} value={rec.t} /><small>{Math.round(rec.t * 100)}%</small></div>}
           {!rec && notice && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{notice}</span></div>}
           {!rec && !notice && err && <div className="cw-ai-step lv-ai-step" role="alert"><span style={{ color: '#e24c3b' }}>{err}</span></div>}
           {!rec && !notice && !err && stepLabel && <div className="cw-ai-step lv-ai-step" role="status"><span><i />{stepLabel}</span>{ai?.progress?.total ? <meter min={0} max={ai.progress.total} value={ai.progress.done} /> : null}{ai?.detail && <small>{ai.detail}</small>}</div>}
-          {!blenderScene && !wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}{embedded ? '跟右边解语花说' : '去右边「导演」说'}「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
+          {stageMode === '3d' && !blenderScene && !wb?.prims.length && !ghostPrims.length && <div className="lv-empty">{room ? '这个房间还没有白模。' : '这个地点还没有房间几何。'}{embedded ? '跟右边解语花说' : '去右边「导演」说'}「把这一场拆成镜头」{room ? '' : '，导演会一并提议房间尺寸'}。</div>}
         </div>
         {ghostProp && (pv || pvErr) && <ProposalBar proposal={ghostProp} preview={pv} previewError={pvErr} proposals={props2} busy={busy}
           onDecide={d => void decide(ghostProp, d)} onClose={() => setGhostId(null)}
@@ -598,7 +697,9 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
               <b>镜 {String(s.n).padStart(2, '0')}</b><small>{s.durationSec} 秒{s.para ? ` · 第 ${s.para} 段` : ''}</small>
               <span className="lv-act">{s.action}</span>
               {!!s.stale?.length && <em className="lv-stale" title={s.stale.join('；')}>依据旧了</em>}
-            </button></li>)}
+            </button>
+            {embedded && !isGhost(s.id) && <button className="lv-shot-tune" title="打开本镜精调参数" onClick={e => { e.stopPropagation(); setSel(s.id); setTab('shot'); setDrawer('inspector'); }}>微调</button>}
+          </li>)}
           {!allShots.length && <li className="lv-none">这一场还没有镜头。</li>}
         </ol>
         {shots.length > 0 && <div className="lv-cut">
@@ -608,7 +709,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           {cut?.file?.state === 'failed' && <span className="cw-warn">{cut.file.failure}</span>}
         </div>}
       </section>
-      <aside className="cw-side lv-side"><nav className="cw-tabs">{(['shot', 'director', 'props', 'refs'] as const).map((p, i) => embedded && p === 'director' ? null : <button key={p} aria-selected={tab === p} onClick={() => setTab(p)}>{['镜头', '导演', `提议${props2.length ? ` ${props2.length}` : ''}`, '素材'][i]}</button>)}</nav><div className="cw-side-body">
+      <aside className="cw-side lv-side" hidden={!showInspector} aria-hidden={!showInspector || undefined}><nav className="cw-tabs">{(['shot', 'director', 'props', 'refs'] as const).map((p, i) => embedded && p === 'director' ? null : <button key={p} aria-selected={tab === p} onClick={() => setTab(p)}>{['镜头', '导演', `提议${props2.length ? ` ${props2.length}` : ''}`, '素材'][i]}</button>)}{embedded && <button className="cw-side-close" aria-label="收起精调参数" onClick={() => setDrawer(null)}>×</button>}</nav><div className="cw-side-body">
         {err && <p className="cw-warn" role="alert">{err}</p>}
         {tab === 'shot' && (shot ? <div className="cw-pane lv-detail">
           <span className="rh-micro">镜 {shot.n} · {shot.durationSec} 秒{isGhost(shot.id) ? ' · 提议（未接受）' : ''}</span>
@@ -709,7 +810,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
             </section>;
           })()}
           {bindDirty === shot.id && <small className="lv-bindwarn">画面已改，请点上方「重录预演」更新</small>}
-          {shot.preview && <><span className="rh-micro">预演片段</span><video className="lv-prev" src={fileUrl(shot.preview.url)} poster={fileUrl(shot.preview.posterUrl)} controls muted playsInline /></>}
+          {shot.preview && <div className="cw-row"><span className="rh-micro">预演片段</span><button className="cw-link" onClick={() => setStageMode('preview')}>在主舞台播放</button></div>}
           {!isGhost(shot.id) && (() => {
             const mine = takes.filter(t => t.shotId === shot.id).sort((a, b) => b.n - a.n), running = mine.some(t => t.state === 'queued' || t.state === 'generating');
             const money = (t: ShotTake) => t.cost?.known && t.cost.value != null ? `¥${t.cost.value.toFixed(2)}` : t.state === 'failed' ? '平台未收费' : '花费未知';
@@ -717,7 +818,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
             return <section className="lv-takes">
               <RefsBar refs={takeRefs.refs} loading={takeRefs.loading} err={takeRefs.err} shot={shot} lists={lists} artStyle={snap.world.artStyle ?? null} lock={!editable} onReload={takeRefs.reload}
                 onPickCast={(entityId, v) => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === entityId ? { ...x, vaultCharacterId: v } : x) } }]); await loadShots(); takeRefs.reload(); })}
-                onPickScene={v => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { vaultSceneId: v } }]); await loadShots(); takeRefs.reload(); })}
+                onPickScene={v => void act(async () => {
+                  const patch = v && v.startsWith('ref:') ? { sceneRefId: v.slice(4), vaultSceneId: null } : { sceneRefId: null, vaultSceneId: v };
+                  await ops([{ op: 'shot.update', id: shot.id, patch }]);
+                  await loadShots(); takeRefs.reload();
+                })}
                 onArtStyle={v => { const trimmed = v.trim(); void act(async () => { await ops([{ op: 'world.set', patch: { artStyle: trimmed || null } }]); setSnap(await adapter.load()); takeRefs.reload(); }); }} />
               <span className="rh-micro">出片 · Seedance{mine.length ? ` · ${mine.length} 条` : ''}</span>
               {!shot.preview && <p className="cw-muted">先录预演再出片：预演就是给视频模型的机位和走位参考。</p>}
@@ -814,11 +919,22 @@ function RefsBar({ refs, loading, err, shot, lists, artStyle, lock, onReload, on
         </div>;
       })}
       {(() => {
-        const cur = pickOf(shot.vaultSceneId), s = refs.scene;
+        const s = refs.scene;
+        const cur = shot.sceneRefId ? `ref:${shot.sceneRefId}` : pickOf(shot.vaultSceneId);
+        const cands = s.sceneCandidates ?? [];
         return <div className="lv-refline">
           <span className="lv-thumb" data-empty={!s.thumbUrl || undefined} title={SOURCE[s.source]}>{s.thumbUrl && <img src={s.thumbUrl} alt="" loading="lazy" />}</span>
-          <span className="lv-refname"><b>{s.placeName || '场景'}</b><small>场景</small></span>
-          <select className="lv-inline-sel" aria-label="场景参考图" value={cur} disabled={lock} onChange={e => onPickScene(e.target.value || null)}>{options('scene', cur)}</select>
+          <span className="lv-refname"><b>{s.placeName || '场景'}</b><small>{s.source === 'place_ref' ? '实景' : '场景'}</small></span>
+          <select className="lv-inline-sel" aria-label="场景参考图" value={cur} disabled={lock} onChange={e => onPickScene(e.target.value || null)}>
+            <option value="">自动</option>
+            {cands.length > 0 && <optgroup label="本场地点实景">{cands.map(c => <option key={c.refId} value={`ref:${c.refId}`}>实景 · {c.caption}</option>)}</optgroup>}
+            {(lists.scene ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+            {cur && cur !== 'none' && !cur.startsWith('ref:') && !(lists.scene ?? []).some(a => a.id === cur) && <option value={cur}>已指定（不在列表里）</option>}
+            {cur.startsWith('ref:') && !cands.some(c => `ref:${c.refId}` === cur) && (
+              <option value={cur}>{s.source === 'unavailable' ? '实景已失效（请重选）' : '已选地点实景'}</option>
+            )}
+            <option value="none">不传</option>
+          </select>
         </div>;
       })()}
     </>}

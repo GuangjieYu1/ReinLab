@@ -55,6 +55,8 @@ export type CreativeDocument = {
   artStyle?: string | null;
   /** 世界地图的概念美术版本（选用那张在 basemap 的 image 层）。 */
   conceptArts?: import('@reinlab/contracts').ConceptArt[];
+  /** PRD 52：待人工认领的实景参考图。 */
+  unmatched?: import('@reinlab/contracts').PlaceRefMedia[];
   /** MVP-3：每个地点的白模（历史版本也在，按 version 取）。 */
   whiteboxes?: { placeId: string; version: number; prims: unknown[]; updatedAt: string }[];
   /** MVP-3：镜头（归作品的某一场）。 */
@@ -376,7 +378,7 @@ function validateOptionalUuidOrNone(value: unknown, fieldPath: string): void {
 }
 
 /** 镜头的公共库动作 / 运镜 / 参考图绑定：只校验本次提交的字段，没传的旧值保持浅合并。 */
-function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera']; vaultSceneId?: string | null }): void {
+function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['camera']; vaultSceneId?: string | null; sceneRefId?: string | null }): void {
   if (Array.isArray(shot.cast))
     shot.cast.forEach((member, index) => {
       validateOptionalUuid(member?.motionVaultId, `cast[${index}].motionVaultId`);
@@ -384,6 +386,11 @@ function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['c
     });
   validateOptionalUuid(shot.camera?.vaultCameraId, 'camera.vaultCameraId');
   validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
+  if (shot.sceneRefId !== undefined && shot.sceneRefId !== null) {
+    if (typeof shot.sceneRefId !== 'string' || !/^ref_[a-zA-Z0-9_-]{1,64}$/.test(shot.sceneRefId.trim())) {
+      throw fail('INVALID_INPUT', 400, 'sceneRefId 格式不对。');
+    }
+  }
 }
 
 /** 白模部件的几何校验（契约 §13.3：c 是底面中心，cylinder/prism 的 s=[半径,高,0]；不许穿层高、不许出轮廓）。 */
@@ -535,6 +542,9 @@ export function applyOps(
         const patch = clone(op.patch ?? {}) as Partial<Entity> & Record<string, unknown>;
         if (patch.place && prev.place?.blenderScene !== undefined && !('blenderScene' in patch.place)) {
           patch.place = { ...patch.place, blenderScene: clone(prev.place.blenderScene) };
+        }
+        if (patch.place && prev.place?.refs !== undefined && !('refs' in patch.place)) {
+          patch.place = { ...patch.place, refs: clone(prev.place.refs) };
         }
         next.entities[index] = {
           ...prev,
