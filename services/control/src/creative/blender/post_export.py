@@ -179,9 +179,26 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type
             cam_obj.location = eye_vec
             cam_obj.rotation_euler = (tgt_vec - eye_vec).normalized().to_track_quat("-Z", "Y").to_euler()
 
+        def aim_indoor_clear(eye_vec, tgt_vec, lens=22.0):
+            """室内相机防穿墙/隔断遮挡：若前向 1.6m 内直接撞墙，沿视线朝展厅中心推进最多 3 步。"""
+            deps = bpy.context.evaluated_depsgraph_get()
+            cur = eye_vec.copy()
+            for _ in range(3):
+                vec = tgt_vec - cur
+                dist = vec.length
+                if dist < 2.2:
+                    break
+                hit, loc, _norm, _idx, _obj, _mat = scene.ray_cast(deps, cur, vec.normalized(), distance=min(1.6, dist * 0.45))
+                if not hit:
+                    break
+                # 越过近处隔断/门洞墙面向目标推进
+                step = max((loc - cur).length + 0.55, dist * 0.22)
+                cur = cur + vec.normalized() * min(step, dist * 0.45)
+            aim(cur, tgt_vec, lens=lens)
+
         if space_type == "indoor":
             eye_z = fmin[2] + max(1.7, min(3.4, dz * 0.28))
-            aim(
+            aim_indoor_clear(
                 Vector((cx + dx * 0.34, cy - dy * 0.34, eye_z)),
                 Vector((cx - dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.38)),
                 lens=22.0,
@@ -284,7 +301,7 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type
 
                 # 2. 室内主对角人视广角（22mm，核查核心展岛、吊顶肋梁与墙面灯箱）
                 eye_low = fmin[2] + max(1.65, min(2.4, dz * 0.22))
-                aim(
+                aim_indoor_clear(
                     Vector((cx + dx * 0.35, cy - dy * 0.35, eye_low)),
                     Vector((cx - dx * 0.08, cy + dy * 0.08, fmin[2] + dz * 0.38)),
                     lens=22.0,
@@ -293,7 +310,7 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type
                 bpy.ops.render.render(write_still=True)
 
                 # 3. 室内反向对角人视广角（22mm，确保入口/背面展墙与展柜无空白穿帮）
-                aim(
+                aim_indoor_clear(
                     Vector((cx - dx * 0.35, cy + dy * 0.35, eye_low)),
                     Vector((cx + dx * 0.08, cy - dy * 0.08, fmin[2] + dz * 0.38)),
                     lens=22.0,
@@ -302,7 +319,7 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type
                 bpy.ops.render.render(write_still=True)
 
                 # 4. 室内挑空夹层俯拍视角（24mm，俯瞰骨架展台、化石墙、展柜与地坪反光）
-                aim(
+                aim_indoor_clear(
                     Vector((cx - dx * 0.34, cy - dy * 0.34, fmin[2] + dz * 0.55)),
                     Vector((cx + dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.24)),
                     lens=24.0,
@@ -671,7 +688,8 @@ def main():
     bpy.ops.wm.save_as_mainfile(filepath=blend_path, compress=True)
 
     source_tris, min_b, max_b = evaluated_mesh_stats(scene)
-    bounds_three = bounds_to_three(min_b, max_b)
+    hero_min, hero_max = hero_focus_bounds(scene, min_b, max_b)
+    bounds_three = bounds_to_three(hero_min, hero_max)
 
     # 先从全精度原件渲染 check.jpg（开启 --render-quad 时顺带拍 4 视角供多角度视觉自检）
     quad_paths = (

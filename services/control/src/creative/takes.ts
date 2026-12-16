@@ -470,8 +470,9 @@ async function resolveCharacterSelection(
 
 /** PRD 52：只取当前 shot.placeId 下的实景参考，最多 2 张；建筑说明完整者优先，再按像素面积降序，同分保留原序。 */
 function pickSceneCandidates(refs: PlaceRefMedia[] | undefined): { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[] {
-  if (!refs?.length) return [];
-  const indexed = refs.map((ref, order) => ({
+  const imageRefs = (refs ?? []).filter((r) => r.kind !== 'video');
+  if (!imageRefs.length) return [];
+  const indexed = imageRefs.map((ref, order) => ({
     ref,
     order,
     hasArch: ref.architectureNotes && ref.architectureNotes.trim().length > 0 ? 1 : 0,
@@ -497,13 +498,15 @@ async function resolveSceneSelection(
   if (typeof sceneRefId === 'string' && sceneRefId.trim()) {
     const ref = (placeRefs ?? []).find((r) => r.id === sceneRefId.trim());
     if (!ref) return { source: 'unavailable', vaultAssetId: null, sceneRefId: sceneRefId.trim(), image: null };
+    const imgFileId = ref.kind === 'video' ? (ref.posterFileId ?? null) : ref.fileId;
+    if (!imgFileId) return { source: 'unavailable', vaultAssetId: null, sceneRefId: ref.id, image: null };
     return {
       source: 'place_ref',
       vaultAssetId: null,
       sceneRefId: ref.id,
       image: {
-        file: { kind: 'creative_file', fileId: ref.fileId, mime: 'image/jpeg' },
-        thumbUrl: `/v1/creative/assets/files/${ref.fileId}`,
+        file: { kind: 'creative_file', fileId: imgFileId, mime: 'image/jpeg' },
+        thumbUrl: `/v1/creative/assets/files/${imgFileId}`,
       },
     };
   }

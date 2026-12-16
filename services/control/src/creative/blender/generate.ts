@@ -4,9 +4,16 @@
  * （支持普通模式 / 强模型模式 / 任意设置页与 Magpie 网关模型），提取 bpy 脚本并驱动本机无头 Blender 落盘。
  */
 
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import type pg from 'pg';
 import sharp from 'sharp';
+
+const execFileAsync = promisify(execFile);
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import {
@@ -382,6 +389,202 @@ async function composeQuadCritiqueSheet(quadBytes: Uint8Array[], spaceType: Reso
   return sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 88 }).toBuffer();
 }
 
+function fmtSec(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+/** 探测视频时长（秒）；失败时回退 30s。 */
+async function probeVideoDurationSec(videoPath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', videoPath],
+      { timeout: 15_000 },
+    );
+    const val = Number.parseFloat(stdout.trim());
+    return Number.isFinite(val) && val > 0.5 ? val : 30;
+  } catch {
+    return 30;
+  }
+}
+
+/**
+ * 完整实拍视频双轨预处理：
+ * 1) 轨道 B：等距抽取覆盖 0%→100% 全程的 16 帧时序画面，带时间戳编号拼成 1440×860 4×4 全程动线故事板，直传建景视觉模型（如 6.3 Astra）；
+ * 2) 轨道 A：转码紧凑 480p@1.2fps 完整 MP4（<4.5MB），供支持原生 video_url 的多模态模型（如 Magpie xiaomi/mimo-v2.6-pro）观看整段视频提取连续 3D 游览动线与邻接拓扑。
+ */
+async function prepareFullVideoReference(
+  videoBytes: Buffer,
+  title: string,
+): Promise<{ durationSec: number; storyboardJpeg: Buffer | null; compactMp4Base64: string | null }> {
+  const dir = await mkdtemp(join(tmpdir(), 'reinlab-blender-vid-'));
+  try {
+    const inPath = join(dir, 'input.mp4');
+    await writeFile(inPath, videoBytes);
+    const durationSec = await probeVideoDurationSec(inPath);
+
+    // 轨道 B：16 帧全程等距时序抽帧并拼 4×4 带时间戳故事板
+    const tileCount = 16;
+    const framePaths: { idx: number; sec: number; path: string }[] = [];
+    for (let k = 0; k < tileCount; k += 1) {
+      const sec = Math.max(0.1, Math.min(Math.max(0.2, durationSec - 0.15), ((k + 0.5) / tileCount) * durationSec));
+      framePaths.push({ idx: k, sec, path: join(dir, `f_${String(k).padStart(2, '0')}.jpg`) });
+    }
+    // 4 路并发快速抽帧（-ss 放 -i 前毫秒级定位）
+    for (let i = 0; i < framePaths.length; i += 4) {
+      await Promise.all(
+        framePaths.slice(i, i + 4).map((f) =>
+          execFileAsync(
+            'ffmpeg',
+            ['-y', '-ss', f.sec.toFixed(2), '-i', inPath, '-frames:v', '1', '-q:v', '4', '-vf', 'scale=360:-2', f.path],
+            { timeout: 15_000 },
+          ).catch(() => undefined),
+        ),
+      );
+    }
+
+    let storyboardJpeg: Buffer | null = null;
+    const validFrames: { idx: number; sec: number; buf: Buffer }[] = [];
+    for (const f of framePaths) {
+      try {
+        const buf = await readFile(f.path);
+        if (buf.byteLength > 500) validFrames.push({ idx: f.idx, sec: f.sec, buf });
+      } catch {
+        // 跳过未解码帧
+      }
+    }
+    if (validFrames.length >= 4) {
+      const cols = 4;
+      const rows = Math.ceil(validFrames.length / cols);
+      const W = 344;
+      const H = 192;
+      const PAD = 10;
+      const LH = 20;
+      const HEADER = 28;
+      const totalW = PAD + cols * (W + PAD);
+      const totalH = HEADER + PAD + rows * (LH + H + PAD);
+      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      let svg = `<svg width="${totalW}" height="${totalH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0f141a"/>`;
+      svg += `<text x="${PAD + 2}" y="20" fill="#f8fafc" font-family="PingFang SC, Helvetica, sans-serif" font-size="14" font-weight="700">${esc(`完整实拍视频全程动线（${title} · 共 ${Math.round(durationSec)}s · #01→#${String(validFrames.length).padStart(2, '0')} 按时间顺序）`)}</text>`;
+      const comps: sharp.OverlayOptions[] = [];
+      for (let i = 0; i < validFrames.length; i += 1) {
+        const item = validFrames[i]!;
+        const r = Math.floor(i / cols);
+        const c = i % cols;
+        const x = PAD + c * (W + PAD);
+        const y = HEADER + PAD + r * (LH + H + PAD);
+        svg += `<text x="${x + 2}" y="${y + 14}" fill="#93c5fd" font-family="PingFang SC, Helvetica, sans-serif" font-size="12" font-weight="600">#${String(i + 1).padStart(2, '0')} · ${fmtSec(item.sec)}</text>`;
+        const tile = await sharp(item.buf, { failOn: 'none' }).resize(W, H, { fit: 'cover' }).jpeg({ quality: 84 }).toBuffer();
+        comps.push({ input: tile, left: x, top: y + LH });
+      }
+      svg += '</svg>';
+      storyboardJpeg = await sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 85 }).toBuffer();
+    }
+
+    // 轨道 A：整段视频转码紧凑 480p@1.2fps MP4 供原生视频模型观看
+    let compactMp4Base64: string | null = null;
+    try {
+      const compactPath = join(dir, 'compact.mp4');
+      const fps = durationSec > 90 ? '0.8' : durationSec > 50 ? '1.1' : '1.4';
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          inPath,
+          '-vf',
+          `scale='min(480,iw)':-2,fps=${fps}`,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '31',
+          '-pix_fmt',
+          'yuv420p',
+          '-an',
+          '-movflags',
+          '+faststart',
+          compactPath,
+        ],
+        { timeout: 45_000 },
+      );
+      const compactBuf = await readFile(compactPath);
+      if (compactBuf.byteLength > 1000 && compactBuf.byteLength <= 4.8 * 1024 * 1024) {
+        compactMp4Base64 = compactBuf.toString('base64');
+      }
+    } catch {
+      compactMp4Base64 = null;
+    }
+
+    return { durationSec, storyboardJpeg, compactMp4Base64 };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/** 轨道 A：把整段实拍 MP4 原生发给支持 video_url 的多模态模型（如 Magpie xiaomi/mimo-v2.6-pro / kimi-k3.1-pro）提取连续 3D 空间动线蓝图。 */
+async function analyzeFullVideoWalkthrough(input: {
+  compactMp4Base64: string;
+  title: string;
+  durationSec: number;
+  placeName: string;
+  worldTitle: string;
+  isIndoor: boolean;
+  candidates: ResolvedModel[];
+}): Promise<{ text: string; modelRef: string } | null> {
+  if (!input.candidates.length) return null;
+  const prompt = input.isIndoor
+    ? `你在为 Blender 1:1 室内 3D 展厅重建分析一段完整实拍漫游视频（地点：《${input.worldTitle}》—「${input.placeName}」，视频《${input.title}》，时长约 ${Math.round(input.durationSec)} 秒）。
+请完整观看整段视频（0s 至结束），输出一份可直接指导 3D 建模的【连续空间动线与邻接拓扑蓝图】，重点写清：
+1. **拍摄动线与时间轴序列（起点→中段→终点）**：镜头从哪里进入、朝哪个方向推进、在哪里转弯或环扫、每个时间段左侧/正前方/右侧/头顶分别出现什么展区与展品；
+2. **精确空间邻接与体量比例**：各展区（如序厅入口装置、中央骨架岛台、壁画灯箱墙、化石浮雕墙、玻璃展柜、生态复原沙盘、悬吊生物等）彼此的相对左右/前后位置、通道宽度、地台高度与挑空高度；
+3. **建筑结构、材质与灯光氛围**：天花吊顶形状与弧形主肋拱梁排布、墙面发光图案色彩、地坪反光质感、射灯与底槽灯带颜色。
+要求：只写视频里真实看到的连续空间事实，不编造、不写废话，控制在 450–650 字。`
+    : `你在为 Blender 1:1 真实室外建筑重建分析一段完整实拍视频（地点：《${input.worldTitle}》—「${input.placeName}」，视频《${input.title}》，时长约 ${Math.round(input.durationSec)} 秒）。
+请完整观看整段视频，输出一份可直接指导 3D 建模的【连续空间拓扑与多角度建筑蓝图】：镜头移动轨迹、各翼体/建筑立面衔接关系、入口与广场/水岸/栈桥的真实位置与比例、材质与光影。只写视频真实内容，控制在 400–600 字。`;
+
+  for (const model of input.candidates) {
+    try {
+      const base = normalizeProviderBase(model.baseURL);
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (model.apiKey) headers.authorization = `Bearer ${model.apiKey}`;
+      if (model.session) headers['x-session-id'] = model.session;
+      const res = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: model.modelId,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'video_url', video_url: { url: `data:video/mp4;base64,${input.compactMp4Base64}` } },
+              ],
+            },
+          ],
+          max_tokens: 1800,
+          temperature: 0.2,
+        }),
+        signal: AbortSignal.timeout(110_000),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+      const text = json.choices?.[0]?.message?.content?.trim();
+      if (text && text.length >= 60) {
+        return { text, modelRef: model.ref };
+      }
+    } catch {
+      // 当前原生视频模型不可用时尝试下一候选
+    }
+  }
+  return null;
+}
+
 /** 按显式指定或地点语义/尺度自动判别室内或室外空间类型。 */
 export function inferSpaceType(
   place: { name: string; summary?: string; place?: { room?: { outline?: [number, number][]; height?: number } } },
@@ -483,12 +686,20 @@ export async function generatePlaceBlenderScene(
     });
     const resolvedSpaceType = inferSpaceType(place, input.spaceType);
     const refs = place.place.refs ?? [];
-    // 室内多分区展厅可直传最多 8 张多角度图/视频关键帧，室外保持 4 张；超过上限时均匀抽样覆盖全部区域
+    const videoRefs = refs.filter((r) => r.kind === 'video').slice(0, 2);
+    const imageRefs = refs.filter((r) => r.kind !== 'video');
+    // 室内多分区展厅可直传最多 8 张视觉附件（若有完整视频，为每段视频预留 1 张 16 帧全时序故事板槽位，其余槽位均匀覆盖照片）
     const maxRefs = resolvedSpaceType === 'indoor' ? 8 : 4;
+    const imgBudget = Math.max(2, maxRefs - videoRefs.length);
+    // 优先高分实拍照片，再补视频抽帧，均匀抽样覆盖全部区域
+    const sortedImageRefs = [
+      ...imageRefs.filter((r) => r.kind === 'photo'),
+      ...imageRefs.filter((r) => r.kind !== 'photo'),
+    ];
     const pickedRefs =
-      refs.length <= maxRefs
-        ? refs
-        : Array.from({ length: maxRefs }, (_, k) => refs[Math.floor((k * (refs.length - 1)) / (maxRefs - 1))]!);
+      sortedImageRefs.length <= imgBudget
+        ? sortedImageRefs
+        : Array.from({ length: imgBudget }, (_, k) => sortedImageRefs[Math.floor((k * (sortedImageRefs.length - 1)) / (imgBudget - 1))]!);
     const loadedImgs: { mime: string; base64: string; caption: string }[] = [];
     const imgLimit = maxRefs > 4 ? 768 : 896;
     for (let i = 0; i < pickedRefs.length; i++) {
@@ -505,13 +716,75 @@ export async function generatePlaceBlenderScene(
         // 忽略缺盘图片
       }
     }
-    return { world: world.document, place, resolved, preset, loadedImgs, resolvedSpaceType };
+    const rawVideos: { title: string; bytes: Buffer }[] = [];
+    for (let i = 0; i < videoRefs.length; i++) {
+      const vref = videoRefs[i]!;
+      try {
+        const raw = await readImage(client, { account: input.account, fileId: vref.fileId });
+        rawVideos.push({ title: vref.title || vref.caption || `实拍视频 ${i + 1}`, bytes: raw.bytes });
+      } catch {
+        // 忽略缺盘视频
+      }
+    }
+    // 解析支持原生 video_url 的多模态模型候选（优先 Magpie 上的 MiMo-Pro / Kimi-K3-Pro）
+    const videoAnalyzerCandidates: ResolvedModel[] = [];
+    if (rawVideos.length > 0) {
+      try {
+        const providers = await listProviders(client, input.account, deps.settings!);
+        const allRefs = providers.flatMap((p) => p.models.map((m) => ({ ref: `${p.id}/${m.id}`, modelId: m.id, providerId: p.id })));
+        for (const pat of [/mimo-v2\.6-pro/i, /kimi-k3\.1-pro/i, /kimi-k3/i, /mimo.*pro(?!.*asr)/i]) {
+          const hit = allRefs.find((item) => pat.test(item.modelId) || pat.test(item.ref));
+          if (hit && !videoAnalyzerCandidates.some((c) => c.ref === hit.ref)) {
+            const m = await resolveModelRef(client, input.account, deps.settings!, hit.ref).catch(() => null);
+            if (m && m.api === 'openai-chat') videoAnalyzerCandidates.push(m);
+          }
+        }
+      } catch {
+        // 无可用原生视频模型时仅保留 16 帧全时序故事板直传
+      }
+    }
+    return { world: world.document, place, resolved, preset, loadedImgs, rawVideos, videoAnalyzerCandidates, resolvedSpaceType };
   });
 
-  const { world, place, resolved, preset, loadedImgs, resolvedSpaceType } = prep;
+  const { world, place, resolved, preset, loadedImgs, rawVideos, videoAnalyzerCandidates, resolvedSpaceType } = prep;
   const isIndoor = resolvedSpaceType === 'indoor';
   const refs = place.place!.refs ?? [];
   let visualNotes = '';
+  const videoWalkthroughBlocks: string[] = [];
+
+  // 若地点附带完整实拍视频（kind='video'），执行双轨全视频解析：
+  // 轨道 A（原生完整 MP4 动线蓝图）+ 轨道 B（16 帧 0%→100% 时序故事板直传建景视觉模型）
+  if (rawVideos.length > 0) {
+    input.onPhase?.('analyzing_refs', `正在解析 ${rawVideos.length} 段完整实拍视频（全程 16 帧动线故事板 + 原生视频空间拓扑）…`);
+    for (let i = 0; i < rawVideos.length; i += 1) {
+      const vid = rawVideos[i]!;
+      const prepVid = await prepareFullVideoReference(vid.bytes, vid.title);
+      if (prepVid.storyboardJpeg) {
+        loadedImgs.unshift({
+          mime: 'image/jpeg',
+          base64: prepVid.storyboardJpeg.toString('base64'),
+          caption: `【完整实拍视频 ${i + 1} · 16 帧全程动线故事板】${vid.title}（共 ${Math.round(prepVid.durationSec)}s，#01→#16 按拍摄时间顺序完整覆盖整段游览路径）`,
+        });
+      }
+      if (prepVid.compactMp4Base64 && videoAnalyzerCandidates.length > 0) {
+        const walked = await analyzeFullVideoWalkthrough({
+          compactMp4Base64: prepVid.compactMp4Base64,
+          title: vid.title,
+          durationSec: prepVid.durationSec,
+          placeName: place.name,
+          worldTitle: world.title,
+          isIndoor,
+          candidates: videoAnalyzerCandidates,
+        });
+        if (walked) {
+          videoWalkthroughBlocks.push(
+            `### 完整实拍视频 ${i + 1}《${vid.title}》（${Math.round(prepVid.durationSec)}s，原生视频空间解析 · ${walked.modelRef}）\n${walked.text}`,
+          );
+        }
+      }
+    }
+  }
+  const videoWalkthroughNotes = videoWalkthroughBlocks.join('\n\n');
 
   // 非视觉模型（如 DeepSeek）用本机 VLM 快速拆解实景参考图；多模态强模型直接看原图，避免文字转译失真
   if (loadedImgs.length > 0 && deps.vision && !resolved.vision) {
@@ -557,7 +830,10 @@ export async function generatePlaceBlenderScene(
     ? [
         `目标真实地点：《${world.title}》—「${place.name}」`,
         roomLine,
-        `已附 ${loadedImgs.length} 张真实实景参考图（请以照片中的真实建筑形态、翼体/体块排布、材质颜色、栈桥/花坛/水岸数量与比例为唯一视觉准绳，不要臆造对称或额外翼体）。`,
+        rawVideos.length > 0
+          ? `已附 ${loadedImgs.length} 张真实实景视觉资料（包含 ${rawVideos.length} 段完整实拍视频的 16 帧全程时序动线故事板 + 精选实景高清单图）。请严格按照视频全程漫游动线（#01→#16 的左右/前后空间邻接关系）与照片真实形态 1:1 复原空间拓扑、展陈排布、建筑结构与灯光氛围。`
+          : `已附 ${loadedImgs.length} 张真实实景参考图（请以照片中的真实建筑形态、翼体/体块排布、材质颜色、栈桥/花坛/水岸数量与比例为唯一视觉准绳，不要臆造对称或额外翼体）。`,
+        videoWalkthroughNotes ? `【完整实拍视频原生空间动线与邻接拓扑蓝图（必须严格遵循其左右/前后空间串联关系）】：\n${videoWalkthroughNotes}` : '',
         input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
         '请直接输出完整可运行的 Blender Python 建景脚本（```python ... ```）。',
       ]
@@ -568,7 +844,8 @@ export async function generatePlaceBlenderScene(
         `目标地点：「${place.name}」`,
         place.summary ? `地点设定摘要：${place.summary}` : '',
         roomLine,
-        `已入库实景参考说明（共 ${refs.length} 张）：\n${refMetaText}`,
+        `已入库实景参考说明（共 ${refs.length} 项）：\n${refMetaText}`,
+        videoWalkthroughNotes ? `【完整实拍视频原生空间动线与邻接拓扑蓝图】：\n${videoWalkthroughNotes}` : '',
         visualNotes ? `实景参考图视觉拆解：\n${visualNotes}` : '',
         input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
         '请直接输出完整可运行的 Blender Python 建景脚本（```python ... ```）。',
@@ -722,6 +999,7 @@ export async function generatePlaceBlenderScene(
       const critiquePrompt = isIndoor
         ? [
             `你已完成「${place.name}」的阶段 1 室内灰模骨架（${draftBuilt.sourcePolyCount.toLocaleString()} 面）。现在进入【阶段 2 · 室内空间纠偏 + 博物馆电影级 Lookdev 精雕定稿】。`,
+            videoWalkthroughNotes ? `【完整实拍视频空间动线与邻接拓扑蓝图（务必核对所有展区串联顺序与左右位置）】：\n${videoWalkthroughNotes}` : '',
             vlmGrayboxCritique ? `视觉审核员对照实景原图与 2×2 室内灰模拼图发现的核心差距：\n${vlmGrayboxCritique}` : '',
             '请逐象限严格对照【实景参考原图】与【阶段 1 室内灰模 2×2 四视图拼图】，先修准全部空间与展陈偏差，再全面升级建筑细部、骨架展品与戏剧灯光：',
             '1. **对照「1. 切顶俯视总平面」**：核查展厅分区动线——序厅入口、中央核心骨架岛台、鱼龙化石墙、恐龙巢穴复原沙盘、四周嵌入式展柜是否比例得当、通道宽敞不穿模。',

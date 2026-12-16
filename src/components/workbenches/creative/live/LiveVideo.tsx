@@ -386,13 +386,28 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     const m = primMove?.id === p.id ? primMove : null; if (!m) return mark(p, {});
     return mark({ ...p, ...(m.c ? { c: m.c } : {}), ...(m.rotY != null ? { rotY: m.rotY } : {}) }, { liveK: m.k });
   };
-  const blenderScene = snap.entities.find(e => e.id === placeId)?.place?.blenderScene ?? null;
+  const placeEntity = snap.entities.find(e => e.id === placeId) ?? null;
+  const blenderScene = placeEntity?.place?.blenderScene ?? null;
   const blenderProxyUrl = blenderScene?.previewGlbUrl ? fileUrl(blenderScene.previewGlbUrl) : null;
+  const blenderSpaceType: 'indoor' | 'outdoor' = (() => {
+    const text = `${placeEntity?.name ?? ''} ${placeEntity?.summary ?? ''}`;
+    if (/展厅|大厅|馆内|室内|序厅|走廊|教室|书房|卧室|客厅|餐厅|咖啡|实验室|剧场|影厅|殿堂|龙的时代|远古海洋|今日海洋|海洋文明|天文/.test(text) && !/室外|外观|广场|街道|码头|港湾|海边|公园|栈道/.test(text)) {
+      return 'indoor';
+    }
+    if (/室外|外观|广场|街道|码头|港湾|海边|公园|栈道|四翼/.test(text)) return 'outdoor';
+    const b = blenderScene?.bounds;
+    if (b) {
+      const span = Math.max(b.max[0] - b.min[0], b.max[2] - b.min[2]);
+      if (span > 0 && span <= 70) return 'indoor';
+    }
+    return 'outdoor';
+  })();
   const scene3: Scene3 = {
     room,
     blenderProxyUrl,
     blenderVersion: blenderScene?.version ?? 0,
     blenderBounds: blenderScene?.bounds ?? null,
+    blenderSpaceType,
     prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
     dolls,
     vaultModels,
