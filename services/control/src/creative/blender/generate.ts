@@ -21,7 +21,7 @@ import {
 import { visionChat, type VisionConfig, type VisionPart } from '../breakdown-vlm';
 import { readImage } from '../image/store';
 import { loadWorld } from '../service';
-import { runBlenderBuild, type RunBlenderBuildResult } from './runner';
+import { runBlenderBuild, type BlenderLookdevPreset, type RunBlenderBuildResult } from './runner';
 import { buildPlaceBlenderScene } from './service';
 
 type BuildPlaceSceneResult = Awaited<ReturnType<typeof buildPlaceBlenderScene>>;
@@ -272,7 +272,7 @@ async function invokeBlenderLlm(
           ? { thinking: { type: 'disabled' }, temperature: 0.25 }
           : { temperature: 0.25 }),
     }),
-    signal: AbortSignal.timeout(Math.max(timeoutMs, 480_000)),
+    signal: AbortSignal.timeout(Math.max(timeoutMs, 600_000)),
   });
   if (!res.ok) {
     const raw = await res.text();
@@ -369,20 +369,28 @@ async function composeQuadCritiqueSheet(quadBytes: Uint8Array[]): Promise<Buffer
   return sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 88 }).toBuffer();
 }
 
-const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑与场景程序化建模师。只输出一段可直接执行的纯 Python bpy/bmesh 脚本（用 \`\`\`python ... \`\`\` 包裹，不要写任何解释文字）。
+const GRAYBOX_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑总图灰模师（阶段 1 · 结构闸门）。只输出一段精炼可执行的纯 Python bpy/bmesh 灰模脚本（用 \`\`\`python ... \`\`\` 包裹，不要解释文字）。
+阶段 1 目标——**只把 360° 几何骨架与总图拓扑做对，绝不浪费篇幅在复杂材质与树人细部上**：
+1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*。
+2. 先清空场景；米制、Blender Z-up（水面/地坪基准 Z=0）。
+3. **总图拓扑与真实体量绝对优先**：
+   - 仔细核对全部多角度参考图（尤其是 90° 顶视总图、海面正面与陆侧背面），精确还原翼体总数、对称/错位排布（如 2+2 对称四翼 + 中央序厅或对应真实布局）、翼体走向与紧凑间距、主檐口真实高度（大型场馆约 28–38m，严禁压扁）；
+   - **两端贯通开口**：凡是实景海侧与陆侧皆有大开口巨口的建筑，灰模阶段就必须把前后两端斜切洞口、中央序厅、陆侧大引桥、海岸线、精确数量与夹角的栈桥、广场水池/花坛分区全部落位，严禁背面封死成实心白盒；
+   - 只用 5–6 个简明纯色/半透占位材质区分「主壳体、开口玻璃、古铜内框、深灰屋顶/序厅、广场/花坛、水面/栈桥」；严禁在这个阶段画精细树叶、小人、路灯或 50 个复杂节点材质。
+4. 保持灰模脚本极其精炼（约 **140–220 行**），不调 bpy.ops.object.mode_set，无共面 Z-fighting。`;
+
+const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑与场景程序化建模与 Lookdev 大师（阶段 2 · 精雕定稿）。只输出一段可直接执行的纯 Python bpy/bmesh 脚本（用 \`\`\`python ... \`\`\` 包裹，不要写任何解释文字）。
 硬性规范：
-1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*（保存与 GLB 导出由宿主自动完成）。
+1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*（保存与 GLB 导出由宿主自动完成，宿主还会自动挂载 AgX High Contrast 色彩管理与柔和 Fog Glow 眩光）。
 2. 先清空场景里的所有现有物体与孤立网格，再从零构建完整高精度 3D 场景；米制、Blender Z-up（地面/水面在 Z=0，与 Three.js 换算 C(x,y,z)=(x,-z,y)）。
-3. **忠实实景参考图 + 360° 全方位建筑一致性第一**：
-   - 若提供了多张不同角度的实景参考图（如 90° 顶视总图、斜向航拍、海面/正面平视、陆侧背面主入口），必须综合全部视角严格还原真实的平面拓扑（翼体数量、对称/错位排布、中央序厅、栈桥/道路/水岸/花坛数量与夹角）与真实建筑高度（大型公共场馆主檐口通常 28–38m，严禁压扁成低矮平房）；
-   - **严禁「只建正面、背面封死成实心白盒」**：每条翼体的前后两端开口、立面幕墙、架空底盘与周边衔接都必须 360° 完整贯通建模，确保从任何角度绕飞都不穿帮；建筑群各翼保持真实紧凑度，不要把单翼甩太远留出空洞水泥坪。
-4. **电影级程序化材质与光照（拒绝纯色白模感）**：
-   - 外墙金属板/铝板/石材用 4–5 种明暗微差材质分块或 ShaderNodeTexNoise + ColorRamp 做出真实板块拼缝与斑驳反光；
-   - 端面与侧立面玻璃幕墙用深浅错色玻璃格 + 金属窗梃 + 厚实内凹收边框（如古铜/深灰斜切内框）；
-   - 广场与步道用 ShaderNodeTexBrick / Noise 铺装，水面用深蓝绿渐变 ColorRamp + Noise Bump 低粗糙度反射，草地/花坛用有机色带与微地形；
-   - 设置有方向感的主太阳光（Sun，能量 3.5–4.5，温暖侧逆光）+ 清透自然天光 World，确保体块阴影立体。
-5. **稳健几何与防穿插**：优先用 bmesh / mesh.from_pydata 按材质分批建网格，不要调 bpy.ops.object.mode_set；bm.free() 前把坐标拷贝成 tuple；相邻地坪、步道、花坛、水岸之间留 >=0.04m 高度差杜绝共面 Z-fighting 黑斑。
-6. **代码精炼高效**：用紧凑的模块化辅助函数把完整场景控制在约 320–480 行内完成（避免冗长注释与重复样板），保证高几何精度同时快速生成。`;
+3. **忠实多角度实景 + 360° 无穿帮建筑拓扑**：
+   - 综合 90° 顶视总图、斜向航拍、正面低视与背面主入口全部信息，严格保证翼体数量、对称/错位总图拓扑、中央序厅天窗、前后双端贯通巨口、陆侧引桥、栈桥数量与夹角、迷彩水池/花坛与真实高度（28–38m）完全一致；严禁背面封死、严禁单翼脱节拉散。
+4. **电影级 Lookdev 三铁律（彻底脱离建筑方案图塑料感）**：
+   - **表皮微细节与 PBR 变化**：外墙铝板/菱形幕墙用真实几何分缝或 4–5 色明暗微差板块 + ShaderNodeTexNoise 驱动 Roughness 变化（0.25–0.55）与墙角微脏迹；翼端深邃暖木色/古铜斜切厚内框与横向遮阳百叶肋板；
+   - **玻璃幕墙微扰动 + 室内暖光内透（核心！）**：每面幕墙玻璃必须带微法线扰动（Noise → Bump, strength 0.012–0.02）+ **在幕墙内侧建真实楼层板/梁柱与 3000K–3500K 暖色自发光/Area 内透光**，让玻璃通透有景深，绝不画成一面死蓝平板锡纸；
+   - **光影与尺度锚点**：用低太阳高度角（仰角 22°–32° 温暖侧逆光 Sun 能量 3.5–4.8）+ 自然层次天光 World，水面做深蓝绿 ColorRamp + 细腻微浪 Bump，广场花岗岩砖缝铺装 + 低面数尺度锚点（适量访客、成簇绿化树、栈桥栏杆与灯柱）。
+5. **稳健几何与面数预算**：优先用 bmesh / mesh.from_pydata 按材质分批合并网格或复用数据块（不要对树叶/幕墙滥用高阶 Subsurf），总面数控制在 15 万–120 万面之间兼顾精雕与网页降模速度；不要调 bpy.ops.object.mode_set；bm.free() 前把坐标拷贝成 tuple；相邻地坪/水池/步道留 >=0.04m 高度差杜绝 Z-fighting。
+6. **代码精炼高效**：用紧凑模块化辅助函数控制在约 380–560 行内完成全部建筑、内透结构、表皮分格、配景与光照。`;
 
 export async function generatePlaceBlenderScene(
   deps: BlenderGenerateDeps,
@@ -393,7 +401,11 @@ export async function generatePlaceBlenderScene(
     preset?: BlenderModelPreset;
     model?: string;
     instructions?: string;
-    /** 可选：强模型视觉自检精修轮数（默认强模型多模态开启 1 轮，传 0 可关闭）。 */
+    /** 可选：显式推理档位（强模型默认 medium，可传 high 做极限精雕）。 */
+    reasoningEffort?: 'low' | 'medium' | 'high';
+    /** 可选：固化 Lookdev 氛围预设（默认 auto：保留场景主光并挂载 AgX + Fog Glow）。 */
+    lookdev?: BlenderLookdevPreset;
+    /** 可选：灰模闸门 + 视觉自检精修轮数（默认强模型或有 VLM 时开启 1 轮，传 0 可退回单轮直出）。 */
     refineRounds?: number;
     onPhase?: (phase: BlenderGenerateJobState['phase'], message: string) => void;
   },
@@ -496,11 +508,15 @@ export async function generatePlaceBlenderScene(
         .join('\n\n');
 
   const isStrongModel = preset === 'strong' || /gpt-6|gpt-5|astra|sol|claude.*opus|claude.*sonnet/i.test(resolved.modelId);
-  const reasoningEffort = isStrongModel ? 'medium' : undefined;
+  const finalReasoningEffort = input.reasoningEffort ?? (isStrongModel ? 'medium' : undefined);
+  // 阶段 1 灰模用较低推理档快速落拓扑骨架，把高推理额度留给阶段 2 精雕 Lookdev
+  const grayboxReasoningEffort: 'low' | 'medium' | 'high' | undefined =
+    finalReasoningEffort === 'high' ? 'medium' : finalReasoningEffort;
+  const lookdevPreset: BlenderLookdevPreset = input.lookdev ?? 'auto';
   const maxRefine =
     typeof input.refineRounds === 'number'
       ? Math.max(0, Math.min(2, input.refineRounds))
-      : resolved.vision && isStrongModel
+      : (resolved.vision && isStrongModel) || Boolean(deps.vision && loadedImgs.length > 0)
         ? 1
         : 0;
 
@@ -518,18 +534,35 @@ export async function generatePlaceBlenderScene(
       .catch(() => undefined);
   };
 
-  // 第 1 轮：生成初版建景脚本
-  input.onPhase?.('generating_script', `正在调用 ${resolved.modelId} 编写 Blender 建模脚本…`);
+  // 第 1 轮：若开启自检闭环则先跑轻量「灰模闸门」（140-220行，专攻 360° 拓扑与体量），否则单轮直出完整场景
+  const useGrayboxGate = maxRefine > 0;
+  const round1System = useGrayboxGate ? GRAYBOX_SYSTEM_PROMPT : BLENDER_SYSTEM_PROMPT;
+  const round1UserPrompt = useGrayboxGate
+    ? `${userPrompt}\n\n【本轮为阶段 1 · 灰模闸门】请只输出 140–220 行的结构灰模脚本：先把 90° 顶视总图拓扑、翼体数量与对称/错位排布、中央序厅、前后双端开口、真实建筑高度（28–38m）、引桥、栈桥数量与夹角、广场与花坛分区精准落位，只用 5–6 个简明占位材质，不要在灰模阶段写复杂树木/访客/精细贴图。`
+    : userPrompt;
+  input.onPhase?.(
+    'generating_script',
+    useGrayboxGate
+      ? `阶段 1/2：正在调用 ${resolved.modelId} 搭建建筑总图灰模骨架…`
+      : `正在调用 ${resolved.modelId} 编写 Blender 建模脚本…`,
+  );
   const llmRes = await invokeBlenderLlm(resolved, {
-    system: BLENDER_SYSTEM_PROMPT,
-    userText: userPrompt,
+    system: round1System,
+    userText: round1UserPrompt,
     ...(directImageFirst ? { images: loadedImgs } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(useGrayboxGate
+      ? grayboxReasoningEffort ? { reasoningEffort: grayboxReasoningEffort } : {}
+      : finalReasoningEffort ? { reasoningEffort: finalReasoningEffort } : {}),
     onProgress: (chars) => {
-      input.onPhase?.('generating_script', `正在调用 ${resolved.modelId} 编写第 1 轮脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`);
+      input.onPhase?.(
+        'generating_script',
+        useGrayboxGate
+          ? `阶段 1/2：正在编写结构灰模脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`
+          : `正在调用 ${resolved.modelId} 编写第 1 轮脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`,
+      );
     },
   });
-  await recordLlmUsage(llmRes, `Blender 建景脚本：${place.name}`);
+  await recordLlmUsage(llmRes, `Blender ${useGrayboxGate ? '灰模骨架' : '建景脚本'}：${place.name}`);
 
   let script = extractPythonScript(llmRes.text);
   if (!script || script.length < 40) {
@@ -539,31 +572,31 @@ export async function generatePlaceBlenderScene(
   const curVer = place.place?.blenderScene?.version ?? 0;
   const mode: 'create' | 'edit' = curVer > 0 ? 'edit' : 'create';
 
-  // 若开启强模型视觉自检闭环：先无副作用试跑第 1 轮拿到 check.jpg，再喂回多模态模型对照原图精修 1 轮，最后原子落盘
+  // 阶段 1 灰模闸门 → 2×2 四视图自检 → 阶段 2 拓扑纠偏 + 精雕 Lookdev 定稿
   let refined = false;
   if (maxRefine > 0) {
-    input.onPhase?.('building_blender', `正在本机 Blender 执行第 1 轮构建并拍摄 4 视角自检图…`);
+    input.onPhase?.('building_blender', `阶段 1/2：正在本机 Blender 构建灰模并拍摄 2×2 四视图诊断图…`);
     let draftBuilt: RunBlenderBuildResult;
     try {
-      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true });
+      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true, lookdev: 'none' });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      input.onPhase?.('repairing', `第 1 轮脚本报错，正在让 ${resolved.modelId} 自动修复…`);
+      input.onPhase?.('repairing', `灰模脚本报错，正在让 ${resolved.modelId} 自动修复…`);
       const repairRes = await invokeBlenderLlm(resolved, {
-        system: BLENDER_SYSTEM_PROMPT,
-        userText: `下面这段为「${place.name}」生成的 Blender Python 脚本在本机执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
-        ...(reasoningEffort ? { reasoningEffort } : {}),
+        system: GRAYBOX_SYSTEM_PROMPT,
+        userText: `下面这段为「${place.name}」生成的 Blender 灰模脚本执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
+        ...(grayboxReasoningEffort ? { reasoningEffort: grayboxReasoningEffort } : {}),
       });
-      await recordLlmUsage(repairRes, `Blender 建景修复：${place.name}`);
+      await recordLlmUsage(repairRes, `Blender 灰模修复：${place.name}`);
       const fixedScript = extractPythonScript(repairRes.text);
       if (!fixedScript || fixedScript.length < 40) throw err;
       script = fixedScript;
-      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true });
+      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true, lookdev: 'none' });
     }
 
     const draftScript = script;
     try {
-      input.onPhase?.('polishing', `正在让 ${resolved.modelId} 对照实景图与 2×2 四视图渲染做全角度视觉自检精修…`);
+      input.onPhase?.('polishing', `阶段 2/2：正在对照实景图与 2×2 灰模四视图做拓扑纠偏与 Lookdev 精雕…`);
       const checkSheetBuf =
         draftBuilt.quadJpgBytes?.length === 4
           ? await composeQuadCritiqueSheet(draftBuilt.quadJpgBytes)
@@ -571,60 +604,96 @@ export async function generatePlaceBlenderScene(
               .resize({ width: 896, height: 896, fit: 'inside', withoutEnlargement: true })
               .jpeg({ quality: 86 })
               .toBuffer();
-      const critiqueImages = [
-        ...loadedImgs.map((img, i) => ({ ...img, caption: `【实景参考原图 ${i + 1}】${img.caption}` })),
-        {
-          mime: 'image/jpeg',
-          base64: checkSheetBuf.toString('base64'),
-          caption: draftBuilt.quadJpgBytes?.length === 4 ? '【第 1 轮 Blender 2×2 四视图自检拼图（1斜向航拍/2顶视平面/3正面低视/4背面低视）】' : '【第 1 轮 Blender 渲染校验图】',
-        },
-      ];
+
+      // 非视觉模型（如 DeepSeek）由本机 VLM 对比实景原图与 2×2 灰模拼图，输出精准结构纠偏清单
+      let vlmGrayboxCritique = '';
+      if (!resolved.vision && deps.vision) {
+        try {
+          const vlmParts: VisionPart[] = [
+            {
+              type: 'text',
+              text: `你是严格建筑审核员。前 ${loadedImgs.length} 张是「${place.name}」的真实实景参考图，最后 1 张是 Blender 第 1 轮灰模的 2×2 四视图诊断拼图（1斜向航拍/2顶视总图/3正面低视/4背面低视）。请简明列出 Top 5 必须修正的几何与拓扑差距（翼体总数与对称排布、中央序厅/引桥、背面是否封死、建筑高度是否压扁、栈桥与花坛位置），供下一轮精雕脚本直接修正。`,
+            },
+            ...loadedImgs.flatMap((img, i) => [
+              { type: 'text' as const, text: `实景图 ${i + 1}（${img.caption}）：` },
+              { type: 'image_url' as const, image_url: { url: `data:image/jpeg;base64,${img.base64}` } },
+            ]),
+            { type: 'text', text: '第 1 轮灰模 2×2 四视图拼图：' },
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${checkSheetBuf.toString('base64')}` } },
+          ];
+          const vRes = await visionChat(deps.vision, { content: vlmParts, maxTokens: 700, temperature: 0.2, timeoutMs: 45_000, noThink: true });
+          vlmGrayboxCritique = vRes.text.trim();
+        } catch {
+          vlmGrayboxCritique = '';
+        }
+      }
+
+      const critiqueImages = resolved.vision
+        ? [
+            ...loadedImgs.map((img, i) => ({ ...img, caption: `【实景参考原图 ${i + 1}】${img.caption}` })),
+            {
+              mime: 'image/jpeg',
+              base64: checkSheetBuf.toString('base64'),
+              caption:
+                draftBuilt.quadJpgBytes?.length === 4
+                  ? '【阶段 1 灰模 2×2 四视图诊断拼图（1斜向航拍/2顶视总平面/3正面低视/4背面低视）】'
+                  : '【阶段 1 灰模渲染校验图】',
+            },
+          ]
+        : undefined;
+
       const critiquePrompt = [
-        `你刚为「${place.name}」写出了第 1 轮 Blender 脚本并渲染出 2×2 四视图自检拼图（总三角面 ${draftBuilt.sourcePolyCount.toLocaleString()}）。`,
-        '请逐象限严格对照【实景参考原图】与【第 1 轮 2×2 四视图自检拼图】，把发现的每一个全方位还原短板彻底修掉：',
-        '1. **对照「2. 90° 顶视总平面」**：核查翼体总数、对称/错位拓扑、中央序厅玻璃天窗、各翼之间的紧凑度（严禁把单翼甩太远留出空坪）、栈桥数量与夹角、浅水池/花坛排布是否与顶视实拍完全吻合！',
-        '2. **对照「3. 正面低视」与「4. 背面/对向低视」**：检查建筑垂直高度是否饱满（不要压扁成矮盒）；**重点核查背面是否封成了实心白盒**——如果实景陆侧/背面同样有大开口巨口、百叶遮阳与入口台阶，必须在背面完整贯通建出，做到 360° 无穿帮！',
-        '3. **对照「1. 斜向航拍」与材质质感**：外墙铝板做出肉眼可见的 4–5 色明暗微差金属分块（不要光滑纯白塑料感）；端面深古铜/木纹斜切厚内框 + 蓝绿错色玻璃幕墙 + 屋顶黑灰设备带 + 深蓝绿渐变海面与真实光影。',
-        '4. **消除几何瑕疵**：消除共面黑斑（Z-fighting）、悬空细柱阵或穿模，保持脚本精炼在 350–520 行内。',
-        `第 1 轮原脚本：\n\`\`\`python\n${draftScript}\n\`\`\``,
-        '请直接输出精修后的完整可执行 Blender Python 脚本（```python ... ```）。',
-      ].join('\n\n');
+        `你已完成「${place.name}」的阶段 1 灰模骨架（${draftBuilt.sourcePolyCount.toLocaleString()} 面）。现在进入【阶段 2 · 拓扑纠偏 + 电影级 Lookdev 精雕定稿】。`,
+        vlmGrayboxCritique ? `视觉审核员对照实景原图与 2×2 灰模拼图发现的核心差距：\n${vlmGrayboxCritique}` : '',
+        '请先对照【实景参考原图】与【阶段 1 灰模 2×2 四视图拼图】把所有结构与拓扑偏差一次修准，再全面升级表皮、内透与配景：',
+        '1. **90° 顶视总平面硬对齐**：核查翼体总数、对称/错位总图拓扑（如 2+2 对称四翼 + 中央弧顶百叶序厅 + 陆侧大引桥 + 短岔翼）、各翼紧凑间距、栈桥精确数量与夹角、前景迷彩浅水池/花坛与翼间黑灰屋顶设备井。',
+        '2. **360° 贯通与饱满高度**：核查正面与背面低视角——确保主檐口高度达到真实尺度（约 30–38m 不压扁），**背面陆侧主入口绝不封死成白墙**，完整做出大开口巨口、遮阳百叶、中央序厅入口与大台阶引桥。',
+        '3. **电影级 Lookdev 三铁律**：',
+        '   - **实体/高精度表皮分格**：外墙铝板做出清晰菱形斜格或板块分缝 + 4–5 色明暗微差 + Noise Roughness 变化；',
+        '   - **玻璃幕墙微扰动 + 室内暖光内透**：玻璃加微法线扰动（Noise → Bump 0.015），并在幕墙内侧建真实楼层板/梁柱与 **3000K–3500K 暖色内透面光/发光层**，彻底告别死蓝锡纸；',
+        '   - **厚实古铜/暖木斜切深内框 + 真实配景与低角度侧逆光**：补齐花岗岩广场砖缝、海面微浪渐变反射、适量访客/绿化树阵/栈桥栏杆，低太阳高度角（22°–32° 温暖侧逆光），宿主会自动叠加 AgX High Contrast 与柔和 Glare。',
+        '4. **稳健收敛**：不调 bpy.ops.object.mode_set，控制总面数在 20 万–120 万面内，代码紧凑在 380–560 行。',
+        `阶段 1 灰模脚本参考：\n\`\`\`python\n${draftScript}\n\`\`\``,
+        '请直接输出阶段 2 精雕定稿的完整可执行 Blender Python 脚本（```python ... ```）。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
       const polishRes = await invokeBlenderLlm(resolved, {
         system: BLENDER_SYSTEM_PROMPT,
         userText: critiquePrompt,
-        images: critiqueImages,
-        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(critiqueImages ? { images: critiqueImages } : {}),
+        ...(finalReasoningEffort ? { reasoningEffort: finalReasoningEffort } : {}),
         onProgress: (chars) => {
-          input.onPhase?.('polishing', `正在视觉自检精修脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`);
+          input.onPhase?.('polishing', `阶段 2/2：正在编写精雕 Lookdev 脚本（已接收 ${(chars / 1024).toFixed(1)} KB）…`);
         },
       });
-      await recordLlmUsage(polishRes, `Blender 视觉自检精修：${place.name}`);
+      await recordLlmUsage(polishRes, `Blender 精雕 Lookdev：${place.name}`);
       const polishedScript = extractPythonScript(polishRes.text);
       if (polishedScript && polishedScript.length >= 40) {
-        input.onPhase?.('building_blender', `正在本机 Blender 执行精修版脚本并落盘「${place.name}」…`);
+        input.onPhase?.('building_blender', `阶段 2/2：正在本机 Blender 执行精雕脚本并落盘「${place.name}」…`);
         try {
           const built = await buildPlaceBlenderScene(
             { db: deps.db },
-            { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: polishedScript },
+            { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: polishedScript, lookdev: lookdevPreset },
           );
           return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script: polishedScript, refined: true };
         } catch (polishErr) {
           // 精修脚本若有小语法错，再修 1 次；仍失败则安全回落第 1 轮已验证通过的脚本
           const errMsg = polishErr instanceof Error ? polishErr.message : String(polishErr);
-          input.onPhase?.('repairing', `精修脚本执行报错，正在自动修复…`);
+          input.onPhase?.('repairing', `精雕脚本执行报错，正在自动修复…`);
           const fixRes = await invokeBlenderLlm(resolved, {
             system: BLENDER_SYSTEM_PROMPT,
-            userText: `精修脚本执行报错：\n${errMsg}\n\n脚本：\n\`\`\`python\n${polishedScript}\n\`\`\`\n请修复并输出完整 \`\`\`python ... \`\`\` 脚本。`,
-            ...(reasoningEffort ? { reasoningEffort } : {}),
+            userText: `精雕脚本执行报错：\n${errMsg}\n\n脚本：\n\`\`\`python\n${polishedScript}\n\`\`\`\n请修复并输出完整 \`\`\`python ... \`\`\` 脚本。`,
+            ...(grayboxReasoningEffort ? { reasoningEffort: grayboxReasoningEffort } : {}),
           });
-          await recordLlmUsage(fixRes, `Blender 精修报错修复：${place.name}`);
+          await recordLlmUsage(fixRes, `Blender 精雕报错修复：${place.name}`);
           const fixedPolished = extractPythonScript(fixRes.text);
           if (fixedPolished && fixedPolished.length >= 40) {
             try {
               const built = await buildPlaceBlenderScene(
                 { db: deps.db },
-                { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: fixedPolished },
+                { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: fixedPolished, lookdev: lookdevPreset },
               );
               return { ...built, modelRef: resolved.ref, preset, placeName: place.name, script: fixedPolished, refined: true };
             } catch {
@@ -640,7 +709,7 @@ export async function generatePlaceBlenderScene(
     input.onPhase?.('building_blender', `正在将第 1 轮已验证脚本落盘「${place.name}」…`);
     const fallbackBuilt = await buildPlaceBlenderScene(
       { db: deps.db },
-      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: draftScript },
+      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script: draftScript, lookdev: lookdevPreset },
     );
     return { ...fallbackBuilt, modelRef: resolved.ref, preset, placeName: place.name, script: draftScript, refined };
   }
@@ -651,7 +720,7 @@ export async function generatePlaceBlenderScene(
   try {
     built = await buildPlaceBlenderScene(
       { db: deps.db },
-      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script },
+      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script, lookdev: lookdevPreset },
     );
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -659,7 +728,7 @@ export async function generatePlaceBlenderScene(
     const repairRes = await invokeBlenderLlm(resolved, {
       system: BLENDER_SYSTEM_PROMPT,
       userText: `下面这段为「${place.name}」生成的 Blender Python 脚本在本机执行失败：\n错误信息：${errMsg}\n\n原脚本：\n\`\`\`python\n${script}\n\`\`\`\n\n请修复错误并重新输出完整可执行的 \`\`\`python ... \`\`\` 脚本。`,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(finalReasoningEffort ? { reasoningEffort: finalReasoningEffort } : {}),
     });
     await recordLlmUsage(repairRes, `Blender 建景修复：${place.name}`);
     const fixedScript = extractPythonScript(repairRes.text);
@@ -668,7 +737,7 @@ export async function generatePlaceBlenderScene(
     input.onPhase?.('building_blender', `正在用修复后的脚本重新构建「${place.name}」…`);
     built = await buildPlaceBlenderScene(
       { db: deps.db },
-      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script },
+      { account: input.account, dossier: input.dossier, placeId: place.id, mode, expectedVersion: curVer, script, lookdev: lookdevPreset },
     );
   }
 
@@ -685,6 +754,8 @@ export async function startBlenderGenerateJob(
     preset?: BlenderModelPreset;
     model?: string;
     instructions?: string;
+    reasoningEffort?: 'low' | 'medium' | 'high';
+    lookdev?: BlenderLookdevPreset;
   },
 ): Promise<{ jobId: string; job: BlenderGenerateJobState }> {
   cleanupOldGenJobs();

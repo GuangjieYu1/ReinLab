@@ -116,8 +116,10 @@ export interface CreativeAdapter {
   blenderStartSceneRender?(sceneId: string, body: { workId: string; shotIds?: string[]; force?: boolean; engine?: 'eevee' | 'cycles' }): Promise<{ jobId: string; statusUrl: string; job: BlenderSceneJob }>;
   blenderGetJob?(jobId: string): Promise<BlenderSceneJob>;
   /** Blender 自动建景（普通模式 / 强模型模式 / 自选 Magpie 与设置页模型）。 */
-  blenderGeneratePlace?(placeId: string, body: { preset?: 'normal' | 'strong'; model?: string; instructions?: string }): Promise<{ jobId: string; job: BlenderGenerateJob }>;
+  blenderGeneratePlace?(placeId: string, body: { preset?: 'normal' | 'strong'; model?: string; instructions?: string; reasoningEffort?: 'low' | 'medium' | 'high'; lookdev?: 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' }): Promise<{ jobId: string; job: BlenderGenerateJob }>;
   blenderGetGenerateJob?(jobId: string): Promise<BlenderGenerateJob>;
+  /** 导入外部精雕 .blend 工程并自动走无头双轨减面入库。 */
+  blenderImportPlace?(placeId: string, file: File, expectedVersion?: number): Promise<{ revision: number; checkUrl: string }>;
   /** PRD 52：真实地点群研采景、本地上传照片/视频与人工改派/移除。 */
   scoutUpload?(files: File[], opts?: { targetPlaceId?: string | null; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;
   scoutStartJob?(body: { query?: string; placeIds?: string[]; includeVideo?: boolean; videoUrls?: string[]; maxImagesPerPlace?: number; maxCostCny?: number }): Promise<{ jobId: string; job: ScoutJobState }>;

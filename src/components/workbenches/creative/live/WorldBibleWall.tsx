@@ -108,6 +108,9 @@ export default function WorldBibleWall({
   const [blenderModel, setBlenderModel] = useState<string>('');
   const [genJob, setGenJob] = useState<BlenderGenerateJob | null>(null);
   const [genErr, setGenErr] = useState('');
+  const [importingPlaceId, setImportingPlaceId] = useState<string | null>(null);
+  const blendInput = useRef<HTMLInputElement | null>(null);
+  const importTargetRef = useRef<{ placeId: string; expectedVersion?: number } | null>(null);
 
   useEffect(() => {
     if (!adapter.models) return;
@@ -168,6 +171,28 @@ export default function WorldBibleWall({
       setGenJob(started.job);
     } catch (e) {
       setGenErr((e as Error).message);
+    }
+  };
+
+  const openImportBlendFor = (placeId: string, expectedVersion?: number) => {
+    importTargetRef.current = { placeId, expectedVersion };
+    onFocusPlace?.(placeId);
+    blendInput.current?.click();
+  };
+
+  const handleImportBlendFile = async (file: File | null) => {
+    const target = importTargetRef.current;
+    if (!file || !target || !adapter.blenderImportPlace) return;
+    setGenErr('');
+    setImportingPlaceId(target.placeId);
+    try {
+      await adapter.blenderImportPlace(target.placeId, file, target.expectedVersion);
+      await onReload();
+    } catch (e) {
+      setGenErr((e as Error).message);
+    } finally {
+      setImportingPlaceId(null);
+      if (blendInput.current) blendInput.current.value = '';
     }
   };
 
@@ -292,6 +317,13 @@ export default function WorldBibleWall({
           if (e.target.files?.length) void doUploadFiles(e.target.files, uploadTargetRef.current);
           e.target.value = '';
         }}
+      />
+      <input
+        ref={blendInput}
+        type="file"
+        accept=".blend"
+        style={{ display: 'none' }}
+        onChange={e => { void handleImportBlendFile(e.target.files?.[0] ?? null); }}
       />
 
       {/* ── 1. 场景空间墙 ── */}
@@ -554,6 +586,16 @@ export default function WorldBibleWall({
                           {genJob && genJob.placeId === place.id && genJob.phase !== 'done' && genJob.phase !== 'failed'
                             ? '建景中…'
                             : bs ? '重建 3D' : '建 3D'}
+                        </button>
+                      )}
+                      {!readOnly && adapter.blenderImportPlace && (
+                        <button
+                          className="rh-btn"
+                          disabled={Boolean(importingPlaceId)}
+                          onClick={e => { e.stopPropagation(); openImportBlendFor(place.id, bs?.version); }}
+                          title="导入外部 .blend 工程，自动在无头 Blender 中减面生成网页预览并留存原件"
+                        >
+                          {importingPlaceId === place.id ? '导入中…' : '导入 .blend'}
                         </button>
                       )}
                       {!readOnly && (
