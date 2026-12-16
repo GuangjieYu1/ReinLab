@@ -54,6 +54,7 @@ export type ProbeOverlay = {
     startedAt: number;
   } | null;
   lastLabel?: string;
+  statusHead?: string;
 };
 
 /** 服务端推来的探索事件（契约第 4 节）。 */
@@ -75,8 +76,10 @@ export type ExploreEvent =
       type: 'explore.probe';
       dossierId: string;
       runId: string;
-      phase: 'place' | 'route';
+      phase: 'place' | 'route' | 'status';
       query?: string;
+      label?: string;
+      detail?: string;
       place?: ProbePlace;
       mode?: string;
       points?: { name: string; at: LngLat }[];

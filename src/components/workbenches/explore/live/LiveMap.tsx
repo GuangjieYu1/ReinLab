@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl, { type Map as MLMap, type GeoJSONSource } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { Basemap, CanvasObject, ExplorePlan, LngLat, RefImage, Viewport, WeatherView } from '../../../../../packages/contracts/src/explore';
+import type { Basemap, CanvasObject, ExplorePlan, LngLat, RefImage, Stop, Viewport, WeatherView } from '../../../../../packages/contracts/src/explore';
 import type { MapConfig, ProbeOverlay } from './adapter';
 import { CARD, FONT, FONT_BOLD, INK, MUTED, ORANGE, rhineStyle, withKey } from './mapStyle';
-import { boundsOf, canvasFeatures, center, routeFeatures, stopFeatures, stopLabels, sunFeatures } from './overlays';
+import { boundsOf, canvasFeatures, center, routeFeatures, routeMidFeatures, stopFeatures, stopLabels, sunFeatures } from './overlays';
 import { dateToLocal, hm, localToDate, sunPos } from './sunlive';
 import { KIND_TEXT, lightAt } from './StopPanel';
 import {
@@ -26,7 +26,7 @@ function arrowImage() {
 export function addOverlays(map: MLMap) {
   if (!map.hasImage('rh-arrow')) map.addImage('rh-arrow', arrowImage(), { sdf: true });
   for (const id of [
-    'areas', 'routes', 'cv-fills', 'cv-lines', 'cv-heads', 'cv-notes', 'sun', 'stops', 'me',
+    'areas', 'routes', 'route-mid', 'cv-fills', 'cv-lines', 'cv-heads', 'cv-notes', 'sun', 'stops', 'me',
     'rehearse-track', 'rehearse-done',
     'probe-route-base', 'probe-route-active', 'probe-comet', 'probe-leg-mid', 'probe-rings', 'probe-pts',
   ]) if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: EMPTY });
@@ -71,6 +71,10 @@ export function addOverlays(map: MLMap) {
   add({ id: 'me-dot', type: 'circle', source: 'me', paint: { 'circle-radius': 6, 'circle-color': '#2f7bff', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2 } });
   add({ id: 'stop-name', type: 'symbol', source: 'stops', layout: { 'text-field': ['get', 'name'], 'text-font': FONT_BOLD, 'text-size': 12, 'text-anchor': 'left', 'text-offset': [1.5, 0], 'text-max-width': 10 },
     paint: { 'text-color': INK, 'text-halo-color': CARD, 'text-halo-width': 3 } });
+  // 相邻两站连线中点的交通方式与耗时胶囊（点击可就地切换步行/打车/公交）
+  add({ id: 'route-mid-badge', type: 'symbol', source: 'route-mid',
+    layout: { 'text-field': ['get', 'label'], 'text-font': FONT_BOLD, 'text-size': 10.5, 'text-allow-overlap': false, 'text-padding': 4 },
+    paint: { 'text-color': '#fbfbf9', 'text-halo-color': '#141213', 'text-halo-width': 4.2 } });
   // 智能推演层：助手实时拆点、画线、算路时的丝滑动态叠加
   add({ id: 'probe-base-line', type: 'line', source: 'probe-route-base', layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: { 'line-color': INK, 'line-width': 1.6, 'line-opacity': 0.22, 'line-dasharray': [2, 3] } });
@@ -95,10 +99,11 @@ export function addOverlays(map: MLMap) {
 }
 
 /** 把计划数据灌进图层。 */
-export function fillOverlays(map: MLMap, plan: ExplorePlan, canvas: CanvasObject[], selected: string | null, sun: ReturnType<typeof sunFeatures> | null) {
+export function fillOverlays(map: MLMap, plan: ExplorePlan, canvas: CanvasObject[], selected: string | null, sun: ReturnType<typeof sunFeatures> | null, showLegBadges = true) {
   const set = (id: string, data: unknown) => (map.getSource(id) as GeoJSONSource | undefined)?.setData(data as never);
   const s = stopFeatures(plan, selected), cv = canvasFeatures(canvas);
   set('stops', s.points); set('areas', s.areas); set('routes', routeFeatures(plan));
+  set('route-mid', showLegBadges ? routeMidFeatures(plan) : EMPTY);
   set('cv-lines', cv.lines); set('cv-fills', cv.fills); set('cv-notes', cv.notes); set('cv-heads', cv.heads);
   set('sun', sun ?? EMPTY);
 }
@@ -131,6 +136,8 @@ type Props = {
   onOpenStop?: (stopId: string) => void;
   onKeepStop?: (stopId: string) => void;
   onDropStop?: (stopId: string) => void;
+  onFindRef?: (stop: Stop) => void;
+  onLegMode?: (toStopId: string, mode: 'walking' | 'driving' | 'transit') => void;
 };
 
 /** 沿一条折线按比例 0..1 截取已绘制的前缀段与当前前端光点位置。 */
@@ -203,6 +210,7 @@ export default function LiveMap(p: Props) {
   const travelerRef = useRef<{ marker: maplibregl.Marker; el: HTMLDivElement } | null>(null);
   const latest = useRef(p); latest.current = p;
   const [styleGen, setStyleGen] = useState(0);
+  const [legPop, setLegPop] = useState<{ to: string; toName: string; mode: 'walking' | 'driving' | 'transit'; dist: string; min: number; x: number; y: number } | null>(null);
   const [rState, setRState] = useState<RehearseState>({ phase: 'overview', index: 0, paused: false, speed: 1, runTick: 0 });
   const rStateRef = useRef(rState); rStateRef.current = rState;
 
@@ -232,7 +240,7 @@ export default function LiveMap(p: Props) {
       const c = center(stop), az = sunPos(localToDate(q.day, q.minutes, q.tz), c[0], c[1]).az;
       sun = sunFeatures(stop, q.day, q.tz, q.minutes, map.getZoom(), q.horizonAlt(stop.id, az));
     }
-    fillOverlays(map, q.plan, q.canvas, focusId, sun);
+    fillOverlays(map, q.plan, q.canvas, focusId, sun, !q.rehearsing);
     (map.getSource('me') as GeoJSONSource | undefined)?.setData((q.me ? { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: q.me.at }, properties: { acc: q.me.accuracyM } }] } : EMPTY) as never);
   };
 
@@ -279,10 +287,26 @@ export default function LiveMap(p: Props) {
         }
         return;
       }
+      const legHit = map.queryRenderedFeatures(e.point, { layers: ['route-mid-badge'] })[0];
+      if (legHit?.properties?.to && latest.current.onLegMode) {
+        const pr = legHit.properties;
+        const m = pr.mode === 'driving' || pr.mode === 'transit' ? pr.mode : 'walking';
+        setLegPop({
+          to: String(pr.to),
+          toName: String(pr.toName ?? ''),
+          mode: m,
+          dist: String(pr.dist ?? ''),
+          min: Number(pr.min ?? -1),
+          x: e.point.x,
+          y: e.point.y,
+        });
+        return;
+      }
+      setLegPop(null);
       if (hit?.properties?.id) latest.current.onSelect(String(hit.properties.id));
       else latest.current.onMapClick([e.lngLat.lng, e.lngLat.lat], { x: e.point.x, y: e.point.y });
     });
-    for (const l of ['stop-pt', 'area-fill']) { map.on('mouseenter', l, () => { map.getCanvas().style.cursor = 'pointer'; }); map.on('mouseleave', l, () => { map.getCanvas().style.cursor = ''; }); }
+    for (const l of ['stop-pt', 'area-fill', 'route-mid-badge']) { map.on('mouseenter', l, () => { map.getCanvas().style.cursor = 'pointer'; }); map.on('mouseleave', l, () => { map.getCanvas().style.cursor = ''; }); }
     return () => { ready.current = false; travelerRef.current?.marker.remove(); travelerRef.current = null; map.remove(); mapRef.current = null; };
   }, [p.cfg]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -864,24 +888,50 @@ export default function LiveMap(p: Props) {
   const hudCoord = hudStop ? center(hudStop) : null;
 
   return <div className="exl-map" ref={box}>
-    {probe && (probe.places.length > 0 || probe.route) && !p.rehearsing && (
+    {probe && (probe.places.length > 0 || probe.route || probe.statusHead) && !p.rehearsing && (
       <div className="exl-probe-hud" data-busy={p.probeBusy || undefined} role="status" aria-live="polite">
         <i className="exl-probe-dot" aria-hidden="true" />
         <div className="exl-probe-body">
           <b>
             {probe.route
               ? `高德实测串联 · ${probe.route.points.length} 点 · ${(probe.route.totalDistanceM / 1000).toFixed(1)} km / ${probe.route.totalDurationMin} 分`
-              : `正在拆点定位 · ${probe.places.length} 处`}
+              : probe.places.length > 0
+                ? `正在拆点定位 · ${probe.places.length} 处`
+                : (probe.statusHead ?? '正在处理…')}
           </b>
           <span>
             {p.probeBusy
               ? (probe.lastLabel ?? '计算最优顺序与转场耗时…')
               : (probe.route
                   ? probe.route.legs.map(l => `${l.fromName.slice(0, 5)}→${l.toName.slice(0, 5)} ${l.durationMin ?? '—'}分`).slice(0, 3).join(' · ')
-                  : probe.places.map(x => x.name).slice(-3).join(' · '))}
+                  : probe.places.length > 0
+                    ? probe.places.map(x => x.name).slice(-3).join(' · ')
+                    : (probe.lastLabel ?? ''))}
           </span>
         </div>
         {p.onClearProbe && <button type="button" className="exl-probe-clear" title="清除推演轨迹" onClick={p.onClearProbe}>×</button>}
+      </div>
+    )}
+    {legPop && !p.rehearsing && p.onLegMode && (
+      <div className="exl-leg-pop" style={{ left: legPop.x, top: legPop.y }} onPointerDown={e => e.stopPropagation()} role="dialog" aria-label="切换本段交通方式">
+        <header>
+          <b>前往「{legPop.toName || '下一站'}」</b>
+          <small>{[legPop.dist, legPop.min > 0 ? `${legPop.min} 分钟` : ''].filter(Boolean).join(' · ') || '只重算本段路线与耗时'}</small>
+          <button type="button" className="exl-leg-x" aria-label="关闭" onClick={() => setLegPop(null)}>×</button>
+        </header>
+        <div className="exl-leg-modes">
+          {([['walking', '步行'], ['driving', '打车'], ['transit', '公交']] as const).map(([m, label]) => (
+            <button
+              key={m}
+              type="button"
+              className={legPop.mode === m ? 'rh-btn is-solid' : 'rh-btn'}
+              onClick={() => {
+                p.onLegMode?.(legPop.to, m);
+                setLegPop(null);
+              }}
+            >{label}</button>
+          ))}
+        </div>
       </div>
     )}
     {showMiCard && hudStop && (
@@ -891,7 +941,27 @@ export default function LiveMap(p: Props) {
           <div className="exl-mi-code">
             <em>{labels[hudStop.id] ?? String(rState.index + 1)}</em>
             <span>TARGET {String(rState.index + 1).padStart(2, '0')}/{String(tourStops.length).padStart(2, '0')}</span>
-            <i className="exl-mi-stamp">{hudStop.state === 'confirmed' ? 'CONFIRMED · 已确认' : 'CANDIDATE · 待确认'}</i>
+            <div className="exl-mi-nav" aria-label="预演节奏控制">
+              <button
+                type="button"
+                title="上一站（←）"
+                disabled={rState.index <= 0}
+                onClick={() => setRState(s => ({ ...s, phase: 'traveling', index: Math.max(0, s.index - 1), paused: false, runTick: s.runTick + 1 }))}
+              >‹</button>
+              <button
+                type="button"
+                title={rState.paused ? '继续预演（空格）' : '暂停细看（空格）'}
+                aria-pressed={rState.paused}
+                onClick={() => setRState(s => ({ ...s, paused: !s.paused }))}
+              >{rState.paused ? '▶' : '⏸'}</button>
+              <button
+                type="button"
+                title="下一站（→）"
+                disabled={rState.index >= tourStops.length - 1}
+                onClick={() => setRState(s => ({ ...s, phase: 'traveling', index: Math.min(tourStops.length - 1, s.index + 1), paused: false, runTick: s.runTick + 1 }))}
+              >›</button>
+            </div>
+            <i className="exl-mi-stamp">{hudStop.state === 'confirmed' ? '已确认' : '待确认'}</i>
           </div>
           <h4>{hudStop.name}</h4>
           <small>
@@ -899,11 +969,16 @@ export default function LiveMap(p: Props) {
             {hudCoord ? ` · ${hudCoord[1].toFixed(4)}°N ${hudCoord[0].toFixed(4)}°E` : ''}
           </small>
         </header>
-        {hudRef?.image?.src && (
+        {hudRef?.image?.src ? (
           <figure className="exl-mi-photo">
             <img src={hudRef.image.src} alt={hudStop.name} />
             <figcaption>{hudRef.kind === 'same-spot' ? '实拍参考' : '风格参考'} · {hudRef.platform ?? hudRef.author ?? '参考图'}</figcaption>
           </figure>
+        ) : (
+          <div className="exl-mi-nophoto">
+            <span>暂无该机位实拍图</span>
+            {p.onFindRef && <button type="button" className="exl-mi-btn" onClick={() => p.onFindRef?.(hudStop)}>让助手找图</button>}
+          </div>
         )}
         <dl className="exl-mi-kv">
           <div><dt>拍摄时段</dt><dd>{hudWin ?? '时段未定'}</dd></div>

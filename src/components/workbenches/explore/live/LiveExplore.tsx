@@ -99,6 +99,19 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [delegLoading, setDelegLoading] = useState(false);
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const [finishingId, setFinishingId] = useState<string | null>(null);
+  const dismissKey = dossier?.id ? `reinlab:explore:dismissed-delegs:${dossier.id}` : null;
+  const [dismissedDelegs, setDismissedDelegs] = useState<Set<string>>(() => {
+    if (!dismissKey) return new Set();
+    try { return new Set(JSON.parse(localStorage.getItem(dismissKey) || '[]')); } catch { return new Set(); }
+  });
+  const dismissDelegIds = (ids: string[]) => {
+    setDismissedDelegs(prev => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      if (dismissKey) { try { localStorage.setItem(dismissKey, JSON.stringify([...next])); } catch {} }
+      return next;
+    });
+  };
   const delegInFlight = useRef(false);
   const delegMounted = useRef(true);
   useEffect(() => { delegMounted.current = true; return () => { delegMounted.current = false; }; }, []);
@@ -169,7 +182,17 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [pop, setPop] = useState<{ at: LngLat; x: number; y: number; place?: { name: string; address?: string; source?: string } } | null>(null);
   const [probe, setProbe] = useState<ProbeOverlay | null>(null);
   const [rehearsing, setRehearsing] = useState(false);
+  const prevDockBeforeRehearse = useRef<boolean | null>(null);
   useEffect(() => { if (face !== 'plan' || view !== 'map') setRehearsing(false); }, [face, view]);
+  useEffect(() => {
+    if (rehearsing) {
+      if (prevDockBeforeRehearse.current === null) prevDockBeforeRehearse.current = dockOpen;
+      if (dockOpen) setDockOpen(false);
+    } else if (prevDockBeforeRehearse.current !== null) {
+      setDockOpen(prevDockBeforeRehearse.current);
+      prevDockBeforeRehearse.current = null;
+    }
+  }, [rehearsing]); // eslint-disable-line react-hooks/exhaustive-deps
   const [popNote, setPopNote] = useState<{ open: boolean; text: string }>({ open: false, text: '' });
   const [dockOpen, setDockOpen] = useState(true);
   const [ctxMuted, setCtxMuted] = useState(false);
@@ -242,6 +265,13 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
           const base: ProbeOverlay = prev && prev.runId === ev.runId
             ? prev
             : { runId: ev.runId, places: [], route: null };
+          if (ev.phase === 'status') {
+            return {
+              ...base,
+              statusHead: ev.label ?? base.statusHead,
+              lastLabel: ev.detail ?? ev.label ?? base.lastLabel,
+            };
+          }
           if (ev.phase === 'place' && ev.place) {
             const pt = ev.place;
             const dup = base.places.some(old => Math.hypot(old.at[0] - pt.at[0], old.at[1] - pt.at[1]) < 0.0004);
@@ -331,12 +361,12 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     }
   };
 
-  // 收起 / 展开 Dock：等 CSS 宽度过渡后让 MapLibre 与 Three.js 重算尺寸。
+  // 收起 / 展开 Dock 或切回 01 计划保活面：等布局就位后让 MapLibre 重算尺寸。
   useEffect(() => {
     const soon = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
     const settled = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 380);
     return () => { window.clearTimeout(soon); window.clearTimeout(settled); };
-  }, [dockOpen]);
+  }, [dockOpen, face]);
   // 起手条：有计划停留点后自动收起；日期默认计划里的第一天 / 今天。
   useEffect(() => { if (plan && plan.stops.length > 0) setOnboardOff(true); }, [plan?.stops.length]);
   useEffect(() => { setOnboardDay(plan?.days[0] ?? new Date().toISOString().slice(0, 10)); }, [plan?.days[0]]);
@@ -364,6 +394,9 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   });
   const keep = (id: string) => void x.run([{ op: 'stop.confirm', ids: [id] }], s => s.plan.stops.some(st => st.id === id && st.state === 'candidate'));
   const drop = (id: string) => void x.run([{ op: 'stop.remove', id }], s => s.plan.stops.some(st => st.id === id));
+  const removeRef = (id: string) => {
+    void adapter.removeRef(id).then(() => { x.setNotice('已删除参考图'); void x.reload(); }, e => setErr(e instanceof Error ? e.message : '没能删除参考图'));
+  };
   // 地图弹窗直操作：设为目的地 / 加候选停留点 / 内联笔记
   const popDestination = () => {
     if (!pop) return;
@@ -609,6 +642,25 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     return item.state === 'running' ? '启动中…' : '待确认';
   };
 
+  const visibleDelegations = delegations.filter(d => !dismissedDelegs.has(d.id));
+  const isStaleEmptyDeleg = (item: DelegationSummary) => {
+    const hasClaims = (item.claims?.length ?? 0) > 0;
+    const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
+    return !isDelegationActive(item) && !canBrief && !item.adopted;
+  };
+  const staleDelegIds = visibleDelegations.filter(isStaleEmptyDeleg).map(d => d.id);
+  const displayTitle = (() => {
+    const raw = dossier?.title?.trim() ?? '';
+    if (raw && !raw.startsWith('未命名')) return raw;
+    const dest = plan.destination?.name?.trim();
+    const firstDay = plan.days[0];
+    if (dest) {
+      const m = firstDay && /^\d{4}-(\d{2})-(\d{2})$/.exec(firstDay);
+      return m ? `${dest} · ${Number(m[1])}月${Number(m[2])}日` : `${dest}探索`;
+    }
+    return raw || '探索计划';
+  })();
+
   const sections: ExplorerSection[] = xpView === 'profiles' ? [
     { id: 'm', title: '模特', count: profiles.filter(p => p.type === 'model').length, body: <ProfilesPanel type="model" items={profiles.filter(p => p.type === 'model')} plan={plan} {...profileHandlers('people')} /> },
     { id: 'g', title: '器材', count: profiles.filter(p => p.type === 'gear').length, grow: true, body: <ProfilesPanel type="gear" items={profiles.filter(p => p.type === 'gear')} plan={plan} {...profileHandlers('gear')} /> },
@@ -621,21 +673,31 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       {candidates.map(s => <button key={s.id} data-cand aria-current={s.id === sel || undefined} onClick={() => setSel(s.id)}><em>{labels[s.id]}</em><span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · 候选</small></span></button>)}
       {plan.stops.length === 0 && <p className="dm-empty">还没有停留点。在右边和助手说说想去哪拍、什么时候、想要什么感觉。</p>}
     </div> },
-    ...(onDelegate && delegationApi ? [{ id: 'swarm', title: '群研调研', count: delegations.length, body: <div className="exl-swarm-box">
+    ...(onDelegate && delegationApi ? [{ id: 'swarm', title: '群研调研', count: visibleDelegations.length, folded: !hasActiveDelegation, body: <div className="exl-swarm-box">
       <div className="exl-swarm-bar">
         <button type="button" className="rh-btn" onClick={() => openSwarmModal()}>＋ 群研找机位</button>
+        {staleDelegIds.length > 0 && <button type="button" className="dm-link" onClick={() => dismissDelegIds(staleDelegIds)}>清废记录 ({staleDelegIds.length})</button>}
         <button type="button" className="dm-link" disabled={delegLoading} onClick={() => refreshDelegations()}>{delegLoading ? '刷新中…' : hasActiveDelegation ? '实时同步中' : '刷新'}</button>
       </div>
-      {delegations.length === 0
+      {visibleDelegations.length === 0
         ? <p className="dm-empty">需要深挖小众机位、拍摄规定或光线实测时，交给研究台群研自动放行多路核实，结论可一键带回地图。</p>
-        : <ul className="exl-swarm-list">{delegations.map(item => {
+        : <ul className="exl-swarm-list">{visibleDelegations.map(item => {
           const hasClaims = (item.claims?.length ?? 0) > 0;
           const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
           const active = isDelegationActive(item);
+          const stale = isStaleEmptyDeleg(item);
           const sw = item.swarm;
           return <li key={item.id} className="exl-swarm-item" data-state={item.adopted ? 'adopted' : canBrief ? 'ready' : active ? 'running' : 'idle'}>
-            <header><b>{item.request?.question ?? '群研调研'}</b><em>{swarmStateLabel(item)}</em></header>
-            {sw && <small className="exl-swarm-stats">队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}{item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}</small>}
+            <header>
+              <b>{item.request?.question ?? '群研调研'}</b>
+              <em>{swarmStateLabel(item)}</em>
+              {stale && <button type="button" className="exl-swarm-del" title="隐藏这条无效记录" aria-label="隐藏记录" onClick={() => dismissDelegIds([item.id])}>×</button>}
+            </header>
+            {sw && <small className="exl-swarm-stats">
+              {active && sw.round > 0 ? `第 ${sw.round} 轮 · ` : ''}
+              队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}
+              {item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}
+            </small>}
             {hasClaims && <ul className="exl-swarm-claims">{item.claims!.slice(0, 3).map(c => <li key={c.id}>{c.text}</li>)}</ul>}
             <div className="exl-swarm-acts">
               {item.researchDossierId && <a className="dm-link" href={delegationApi.href(item.researchDossierId)} target="_blank" rel="noreferrer">去群研看 ↗</a>}
@@ -656,9 +718,9 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
           </li>;
         })}</ul>}
     </div> }] : []),
-    { id: 'feel', title: '想要的感觉', body: plan.feel ? <ul className="exl-feel">{plan.feel.observations.map((o, i) => <li key={i}>{o.text}</li>)}{plan.feel.guesses.map((g, i) => <li key={`g${i}`}>{g.text} <em className="exl-unk">推测</em></li>)}</ul>
+    { id: 'feel', title: '想要的感觉', folded: true, body: plan.feel ? <ul className="exl-feel">{plan.feel.observations.map((o, i) => <li key={i}>{o.text}</li>)}{plan.feel.guesses.map((g, i) => <li key={`g${i}`}>{g.text} <em className="exl-unk">推测</em></li>)}</ul>
       : <p className="dm-empty">把参考图拖进右边对话框，助手读完会整理在这里。</p> },
-    { id: 'refs', title: '参考', count: x.snap.refs.length, body: <div className="exl-refs is-xp">{x.snap.refs.map(r => <RefTile key={r.id} r={r} />)}</div> },
+    { id: 'refs', title: '参考', count: x.snap.refs.length, folded: true, body: <div className="exl-refs is-xp">{x.snap.refs.map(r => <RefTile key={r.id} r={r} onRemove={removeRef} />)}</div> },
   ];
   function profileHandlers(slot: 'people' | 'gear') {
     const ids = (slot === 'people' ? plan!.people : plan!.gear).map(s => s.profileId);
@@ -672,7 +734,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
 
   const head = <header className="ex-head">
     <span className="ex-id">EXPL</span>
-    <div className="ex-title"><strong>{dossier?.title ?? '探索计划'}</strong>
+    <div className="ex-title"><strong>{displayTitle}</strong>
       <span>{plan.destination?.name ?? '目的地未定'} <i>·</i> {plan.days.length > 1 ? <select className="exl-day" value={dayIdx} onChange={e => setDayIdx(Number(e.target.value))}>{plan.days.map((d, i) => <option key={d} value={i}>{d}</option>)}</select> : (plan.days[0] ?? '日期未定')} <i>·</i> {stateText} <i>·</i> 第 {plan.revision} 版</span></div>
     <ul className="ex-facts">
       <li><small>傍晚金色时刻</small><b>{dl?.goldPm ? `${hm(dl.goldPm[0])}–${hm(dl.goldPm[1])}` : '—'}</b></li>
@@ -694,6 +756,13 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       rehearsing={rehearsing} refs={x.snap.refs} weather={weather} onRehearseMinutes={setT} onExitRehearse={() => setRehearsing(false)}
       onOpenStop={id => { setRehearsing(false); setSel(id); setFace('spot'); }}
       onKeepStop={keep} onDropStop={drop}
+      onFindRef={st => { setRehearsing(false); ask(`请帮我找「${st.name}」的 1-2 张真实实拍机位参考图并绑定到这个停留点。`); }}
+      onLegMode={(toStopId, mode) => {
+        const name = plan.stops.find(s => s.id === toStopId)?.name ?? '该站';
+        const label = mode === 'driving' ? '打车' : mode === 'transit' ? '公交' : '步行';
+        x.setNotice(`正在按「${label}」重算前往「${name}」的路线与耗时…`);
+        void x.run([{ op: 'stop.update', id: toStopId, patch: { travelMode: mode } }], s => s.plan.stops.some(st => st.id === toStopId));
+      }}
       onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
     <div className="exl-maptools">
       {cfg.satellite && cfg.basemaps?.satellite !== false && <div className="ex-seg"><button aria-pressed={basemap === 'vector'} onClick={() => setBasemap('vector')}>矢量</button><button aria-pressed={basemap === 'satellite'} title="历史影像，不是实时" onClick={() => setBasemap('satellite')}>卫星</button></div>}
@@ -751,17 +820,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     {x.notice && <p className="dm-msg exl-notice" role="status">{x.notice}<button className="dm-link" onClick={() => x.setNotice(null)}>知道了</button></p>}
   </div>;
 
-  return <BenchFrame code="EXPL" section="006" file={file} reduced={reduced} chrome={chrome} face={face} onFace={id => { if (id === 'plan' || id === 'spot' || id === 'field' || id === 'review') setFace(id); }}
-    faces={[{ id: 'plan', label: '计划', en: 'PLAN' }, { id: 'spot', label: '机位', en: 'SPOT', badge: confirmed.length || undefined }, { id: 'field', label: '现场', en: 'FIELD' }, { id: 'review', label: '回顾', en: 'REVIEW' }]}
-    strip={<>{plan.destination?.name ?? '目的地未定'} <i>·</i> {day} <i>·</i> {dl?.sunrise != null ? `日出 ${hm(dl.sunrise)}` : ''} <i>·</i> {dl?.sunset != null ? `日落 ${hm(dl.sunset)}` : ''} <i>·</i> {confirmed.length} 个已确认 · {candidates.length} 个候选</>}
-    shutterLines={f => [`> open plan · ${plan.destination?.name ?? 'new'}`, `> ${f.en.toLowerCase()} · rev ${plan.revision}`, '> ready']}
-    status={<><span><i className="en-sq" />{dossier?.title ?? '探索计划'}</span><span>{stateText}</span><span>已确认 {confirmed.length}</span><span>候选 {candidates.length}</span><span>太阳为真实计算 · 天气 {weather?.source.name ?? '—'}</span></>}>
-    <PhotoRef.Provider value={photoSrc}>
-    <div className="ex" data-face={face} data-dock-closed={!dockOpen || undefined} data-xp-view={xpView}>
-      <Explorer code="EXPL" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} views={VIEWS} key={xpView} title="plan/" sections={sections} />
-      {face === 'review' ? <ReviewFace adapter={adapter} plan={plan} day={day} tz={tz} dossierId={dossier?.id ?? ''} focus={reviewFocus} onAsk={ask} busy={busy} />
-      : face === 'field' ? <div className="ex-center exl-fieldwrap"><LiveField plan={plan} title={dossier?.title ?? '探索计划'} weather={weather} adapter={adapter} accountId={currentAccountId() ?? ''} dossierId={dossier?.id ?? ''} mapCfg={cfg} offlinePack={null} serverRevision={plan.revision} onSituation={send} /></div>
-      : face === 'plan' ? <div className="ex-center ex-plan exl-plan" data-view={view} data-usage={showUsage || undefined}>
+  const planCenter = <div className="ex-center ex-plan exl-plan" data-view={view} data-usage={showUsage || undefined} style={face === 'plan' ? undefined : { display: 'none' }}>
         {head}
         {banners}
         {showUsage && <div className="exl-usage" role="dialog" aria-label="本计划用量"><b>本计划用量</b>
@@ -774,10 +833,24 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
           {usage && usage.tools.length > 0 && <p>{usage.tools.map(u => `${u.name} ${u.calls} 次${u.costCny != null ? ` · ¥${u.costCny}` : ''}`).join('；')}</p>}
           {usage && usage.unknownCalls > 0 && <p className="exl-unk">另有 {usage.unknownCalls} 次调用用量未知</p>}
           <button className="rh-btn" onClick={() => setShowUsage(false)}>关闭</button></div>}
-        {view === 'map' ? mapArea : <BookView plan={plan} title={dossier?.title ?? '探索计划'} refs={x.snap.refs} weather={weather} variant={variant} onVariant={setVariant} onPdf={v => void makePdf(v)} pdfState={pdf} />}
-        <LiveDayLine plan={plan} day={day} tz={tz} selected={sel} onSelect={setSel} t={t} onT={setT} weather={weather} />
-      </div>
-      : stop ? <StopDetail plan={plan} stop={stop} day={day} tz={tz} minutes={t} refs={x.snap.refs} hasPeople={hasPeople} onMinutes={setT} sceneApi={sceneApiFor(stop)}
+        {view === 'map' ? mapArea : <BookView plan={plan} title={displayTitle} refs={x.snap.refs} weather={weather} variant={variant} onVariant={setVariant} onPdf={v => void makePdf(v)} pdfState={pdf} />}
+        <LiveDayLine plan={plan} day={day} tz={tz} selected={sel} onSelect={setSel} t={t} onT={setT} weather={weather}
+          onUpdateWindow={(id, start, end) => void x.run([{ op: 'stop.update', id, patch: { window: { start, end } } }], s => s.plan.stops.some(st => st.id === id))} />
+      </div>;
+
+  return <BenchFrame code="EXPL" section="006" file={file} reduced={reduced} chrome={chrome} face={face} keepMounted onFace={id => { if (id === 'plan' || id === 'spot' || id === 'field' || id === 'review') setFace(id); }}
+    faces={[{ id: 'plan', label: '计划', en: 'PLAN' }, { id: 'spot', label: '机位', en: 'SPOT', badge: confirmed.length || undefined }, { id: 'field', label: '现场', en: 'FIELD' }, { id: 'review', label: '回顾', en: 'REVIEW' }]}
+    strip={<>{plan.destination?.name ?? '目的地未定'} <i>·</i> {day} <i>·</i> {dl?.sunrise != null ? `日出 ${hm(dl.sunrise)}` : ''} <i>·</i> {dl?.sunset != null ? `日落 ${hm(dl.sunset)}` : ''} <i>·</i> {confirmed.length} 个已确认 · {candidates.length} 个候选</>}
+    shutterLines={f => [`> open plan · ${plan.destination?.name ?? 'new'}`, `> ${f.en.toLowerCase()} · rev ${plan.revision}`, '> ready']}
+    status={<><span><i className="en-sq" />{displayTitle}</span><span>{stateText}</span><span>已确认 {confirmed.length}</span><span>候选 {candidates.length}</span><span>太阳为真实计算 · 天气 {weather?.source.name ?? '—'}</span></>}>
+    <PhotoRef.Provider value={photoSrc}>
+    <div className="ex" data-face={face} data-dock-closed={!dockOpen || undefined} data-xp-view={xpView}>
+      <Explorer code="EXPL" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} views={VIEWS} key={xpView} title="plan/" sections={sections} />
+      {(face === 'plan' || face === 'spot') && planCenter}
+      {face === 'review' ? <ReviewFace adapter={adapter} plan={plan} day={day} tz={tz} dossierId={dossier?.id ?? ''} focus={reviewFocus} onAsk={ask} busy={busy} />
+      : face === 'field' ? <div className="ex-center exl-fieldwrap"><LiveField plan={plan} title={displayTitle} weather={weather} adapter={adapter} accountId={currentAccountId() ?? ''} dossierId={dossier?.id ?? ''} mapCfg={cfg} offlinePack={null} serverRevision={plan.revision} onSituation={send} /></div>
+      : face === 'plan' ? null
+      : stop ? <StopDetail plan={plan} stop={stop} day={day} tz={tz} minutes={t} refs={x.snap.refs} hasPeople={hasPeople} onMinutes={setT} sceneApi={sceneApiFor(stop)} onRemoveRef={removeRef} mapCfg={cfg}
           onFrame={f => void x.run([{ op: 'stop.update', id: stop.id, patch: { detail: { ...(stop.detail ?? {}), frame: f } } }], s => s.plan.stops.some(st => st.id === stop.id))} />
       : <div className="ex-center exl-spotpick">
         <header><b>机位</b><span>选一个停留点，看构图、光线和白模</span></header>

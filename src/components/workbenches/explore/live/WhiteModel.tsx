@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Building, BuildingScene, LngLat, Stop } from '../../../../../packages/contracts/src/explore';
+import type { MapConfig } from './adapter';
 import { center } from './overlays';
+import { renderGroundTile } from './snapshots';
 import { hm, localToDate, sunPos } from './sunlive';
 
 // 机位白模（09-explore-v2.md 第 7.4 节）：真实轮廓与高度立楼块；未知高度只画地面轮廓 + 标记，不补默认楼块；
@@ -34,7 +36,7 @@ const SOURCE: Record<Building['heightSource'], string> = {
   unknown: '高度未知',
 };
 
-export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, focals, sensor, orientation, cameraHeightM, subjectHeightM, highlight, pick, onPick, onHeightChange }: {
+export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, focals, sensor, orientation, cameraHeightM, subjectHeightM, highlight, pick, onPick, onHeightChange, mapCfg }: {
   scene: BuildingScene; stop: Stop; day: string; tz: string; minutes: number; onMinutes: (m: number) => void;
   focals: number[]; sensor: { wMm: number; hMm: number } | null; orientation: 'portrait' | 'landscape';
   cameraHeightM: number; subjectHeightM: number;
@@ -43,6 +45,7 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
   /** 点地面放什么：模特站位 / 片区参考点；null = 点楼看信息 */
   pick: 'subject' | 'area' | null; onPick: (at: LngLat) => void;
   onHeightChange?: (buildingId: string, input: { heightM?: number | null; levels?: number | null }) => Promise<void>;
+  mapCfg?: MapConfig | null;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<'orbit' | 'camera'>('orbit');
@@ -97,8 +100,25 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
     sun.shadow.mapSize.set(2048, 2048); Object.assign(sun.shadow.camera, { left: -400, right: 400, top: 400, bottom: -400, near: 1, far: 3000 });
     sc.add(sun, sun.target);
 
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(scene.radiusM * 2.4, scene.radiusM * 2.4), new THREE.MeshLambertMaterial({ color: GROUND }));
+    const groundSpan = scene.radiusM * 2.4;
+    const groundMat = new THREE.MeshLambertMaterial({ color: GROUND });
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(groundSpan, groundSpan), groundMat);
     ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; sc.add(ground);
+
+    let groundTex: THREE.CanvasTexture | null = null;
+    let alive = true;
+    if (mapCfg) {
+      void renderGroundTile(mapCfg, scene.origin, groundSpan).then(canvas => {
+        if (!alive) return;
+        groundTex = new THREE.CanvasTexture(canvas);
+        groundTex.colorSpace = THREE.SRGBColorSpace;
+        groundTex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        groundMat.map = groundTex;
+        groundMat.color.setHex(0xffffff);
+        groundMat.needsUpdate = true;
+        three.current?.dirty();
+      }).catch(() => {});
+    }
 
     const edgeMat = new THREE.LineBasicMaterial({ color: EDGE, transparent: true, opacity: 0.55 });
     const unknownMat = new THREE.LineDashedMaterial({ color: ORANGE, dashSize: 3, gapSize: 2 });
@@ -176,6 +196,7 @@ export default function WhiteModel({ scene, stop, day, tz, minutes, onMinutes, f
     ro.observe(el);
     dirty();
     return () => {
+      alive = false; groundTex?.dispose();
       if (raf) cancelAnimationFrame(raf); ro.disconnect(); controls.dispose();
       renderer.domElement.removeEventListener('pointerdown', onDown); renderer.domElement.removeEventListener('pointerup', onUp);
       renderer.dispose(); el.removeChild(renderer.domElement); three.current = null;

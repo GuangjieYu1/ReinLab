@@ -57,8 +57,8 @@ export function RichBlocks({ text }: { text: string }) {
       const head = cells(l); i += 2;
       const rows: string[][] = [];
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
-      out.push(<table key={k++} className="rt-table"><thead><tr>{head.map((h, j) => <th key={j}><RichText text={h} /></th>)}</tr></thead>
-        <tbody>{rows.map((r, j) => <tr key={j}>{r.map((c, n) => <td key={n}><RichText text={c} /></td>)}</tr>)}</tbody></table>);
+      out.push(<div key={k++} className="rt-table-wrap"><table className="rt-table"><thead><tr>{head.map((h, j) => <th key={j}><RichText text={h} /></th>)}</tr></thead>
+        <tbody>{rows.map((r, j) => <tr key={j}>{r.map((c, n) => <td key={n}><RichText text={c} /></td>)}</tr>)}</tbody></table></div>);
       continue;
     }
     const h = /^(#{1,4})\s+(.*)$/.exec(l);

@@ -5,6 +5,8 @@ import { visibleUserText } from './data/explore-live';
 import {
   buildPathSampler, chaseZoomAt, legCoordinates, lerpBearing, orderedStops, stopMidMinutes, targetCameraForStop,
 } from './components/workbenches/explore/live/rehearse';
+import { localToIso } from './components/workbenches/explore/live/sunlive';
+import { routeMidFeatures } from './components/workbenches/explore/live/overlays';
 import type { ExplorePlan, Stop } from '../packages/contracts/src/explore';
 
 const stop = {
@@ -78,5 +80,17 @@ describe('explore viewing', () => {
     expect(mid.prefix.length).toBeGreaterThan(2);
     expect(chaseZoomAt(0.5, sampler.totalMeters)).toBeLessThan(chaseZoomAt(1, sampler.totalMeters));
     expect(lerpBearing(170, -170, 0.5)).toBe(-180);
+
+    expect(localToIso('2026-12-16', 8 * 60 + 15, 'Asia/Shanghai')).toBe('2026-12-16T08:15:00+08:00');
+    const mids = routeMidFeatures({
+      ...tourPlan,
+      routes: [{
+        from: 's1', to: 's2', mode: 'driving',
+        geometry: { type: 'LineString', coordinates: [[121.57, 38.88], [121.62, 38.90], [121.68, 38.92]] },
+        distanceM: 6400, durationS: 1080, source: { name: '高德驾车' },
+      }],
+    });
+    expect(mids.features).toHaveLength(1);
+    expect(mids.features[0].properties.label).toBe('打车 18分');
   });
 });
