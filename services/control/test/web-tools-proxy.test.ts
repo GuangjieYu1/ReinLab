@@ -352,11 +352,13 @@ describe("web-tools-proxy：v2 软水位与费用预留", () => {
       );
       expect(v2.status).toBe(200);
       const hold = await f.admin.query(
-        "select reserved_cny, state from swarm_spend_hold where account_id=$1 and run_id=$2",
+        "select reserved_cny, actual_cny, state from swarm_spend_hold where account_id=$1 and run_id=$2",
         [f.account, runId],
       );
       expect(Number(hold.rows[0]?.reserved_cny ?? 0)).toBeGreaterThan(0);
-      expect(hold.rows[0]?.state).toBe("unknown");
+      expect(hold.rows[0]?.state).toBe("settled");
+      expect(Number(hold.rows[0]?.actual_cny ?? 0)).toBeGreaterThan(0);
+      expect(Number(hold.rows[0]?.actual_cny ?? 0)).toBeLessThan(Number(hold.rows[0]?.reserved_cny ?? 0));
 
       for (const key of keys) delete process.env[key];
       const deniedForward = vi.fn(async () =>

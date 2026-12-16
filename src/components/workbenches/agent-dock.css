@@ -59,7 +59,7 @@
 .ad-approval[data-state='approved'], .ad-approval[data-state='rejected'] { background:var(--rh-white); border-left-color:var(--rh-line); }
 .ad-approval-done { font:500 11px/1 var(--rh-f-mono); color:var(--rh-ink-3); }
 
-.ad-card { border:1px solid var(--rh-line); background:var(--rh-white); padding:10px 12px; font-size:12px; }
+.ad-card { border:1px solid var(--rh-line); background:var(--rh-white); padding:10px 12px; font-size:12px; min-width:0; max-width:100%; overflow-wrap:anywhere; }
 
 .ad-typing { display:flex; gap:4px; padding:4px 0 4px 36px; }
 .ad-typing i { width:5px; height:5px; background:var(--rh-ink-4); animation:ad-blink 1s infinite; }
@@ -137,9 +137,9 @@
 .ad-plan { padding:8px 12px; gap:8px; }
 .ad-target { display:block; text-transform:none; letter-spacing:.04em; font-size:11px; }
 .ad-stream { padding:14px 16px; gap:14px; }
-.ad-msg { grid-template-columns:28px 1fr; column-gap:12px; }
+.ad-msg { grid-template-columns:28px minmax(0,1fr); column-gap:12px; }
 .ad-who { width:28px; height:28px; font-size:11px; }
-.ad-msg p, .ad-msg > div { font-size:14.5px; line-height:1.7; }
+.ad-msg p, .ad-msg > div { font-size:14.5px; line-height:1.7; min-width:0; overflow-wrap:anywhere; }
 .ad-note { font-size:13px; line-height:1.6; padding:2px 0 2px 40px; color:var(--rh-ink-3); }
 .ad-tool { font-size:13px; }
 .ad-card { font-size:13.5px; }

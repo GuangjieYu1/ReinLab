@@ -21,7 +21,7 @@ const log = (l: ReadEvent[], e: ReadEvent) => {
 };
 
 function reduce(s: ReadState, a: Action): ReadState {
-  if (a.t === 'load') return { ...a.s, layers: sortLayers(a.s.layers), log: a.s.history };
+  if (a.t === 'load') return { ...a.s, layers: sortLayers(a.s.layers), log: a.s.history.reduce(log, [] as ReadEvent[]) };
   if (a.t === 'reset' || !s) return s;
   const e = a.e;
   switch (e.type) {

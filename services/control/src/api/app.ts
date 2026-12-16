@@ -501,6 +501,7 @@ export function createSwarmSpendGuard(
   options: {
     inputPerMillion?: number;
     outputPerMillion?: number;
+    cacheReadPerMillion?: number;
   } = {},
 ) {
   const nonNegativeRate = (value: unknown): number | undefined => {
@@ -509,7 +510,7 @@ export function createSwarmSpendGuard(
     return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined;
   };
   /** 未配价模型的峰值费率兜底：先看注入配置，再看环境变量（REINLAB_ / 普通两套名字）。 */
-  const fallbackRates = (): { input: number; output: number } | null => {
+  const fallbackRates = (): { input: number; output: number; cacheRead: number } | null => {
     const input =
       nonNegativeRate(options.inputPerMillion) ??
       nonNegativeRate(process.env.REINLAB_MODEL_INPUT_CNY_PER_MILLION) ??
@@ -518,8 +519,13 @@ export function createSwarmSpendGuard(
       nonNegativeRate(options.outputPerMillion) ??
       nonNegativeRate(process.env.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION) ??
       nonNegativeRate(process.env.MODEL_OUTPUT_CNY_PER_MILLION);
+    const cacheRead =
+      nonNegativeRate(options.cacheReadPerMillion) ??
+      nonNegativeRate(process.env.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION) ??
+      nonNegativeRate(process.env.MODEL_CACHE_READ_CNY_PER_MILLION) ??
+      0.02;
     if (input === undefined || output === undefined) return null;
-    return { input, output };
+    return { input, output, cacheRead };
   };
   const runInfo = async (
     client: pg.PoolClient,
@@ -601,23 +607,47 @@ export function createSwarmSpendGuard(
       requestKey: string;
       known: boolean;
       actualCny: number | null;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
       reservation?: unknown;
     }) =>
       database.withAccount(input.account, async (client) => {
         const info = await runInfo(client, input.account, input.run);
         if (!info) return { skipped: true } as const;
-        const known =
+        let resolvedActual: number | null =
           input.known &&
           input.actualCny !== null &&
           input.actualCny !== undefined &&
-          Number.isFinite(Number(input.actualCny));
+          Number.isFinite(Number(input.actualCny))
+            ? Number(input.actualCny)
+            : null;
+        // 网关未配置单模型 price 但响应报回了真实 token 用量时，用同一份峰值费率兜底结算，
+        // 避免所有真实调用都卡成 unknown 永久占着保守预留额。
+        if (
+          resolvedActual === null &&
+          input.usage &&
+          typeof input.usage.inputTokens === "number" &&
+          typeof input.usage.outputTokens === "number"
+        ) {
+          const rates = fallbackRates();
+          if (rates) {
+            const computed =
+              (input.usage.inputTokens * rates.input +
+                input.usage.outputTokens * rates.output +
+                (input.usage.cacheReadTokens ?? 0) * rates.cacheRead) /
+              1_000_000;
+            if (Number.isFinite(computed) && computed >= 0) {
+              resolvedActual = Number(computed.toFixed(6));
+            }
+          }
+        }
+        const known = resolvedActual !== null;
         try {
           const hold = await settleSpend(client, {
             account: input.account,
             runId: input.run,
             requestKey: input.requestKey,
             known,
-            ...(known ? { actualCny: Number(input.actualCny) } : {}),
+            ...(known ? { actualCny: resolvedActual! } : {}),
           });
           return { hold } as const;
         } catch (error) {

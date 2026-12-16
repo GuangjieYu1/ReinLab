@@ -599,6 +599,13 @@ const swarmSpendGuard = createSwarmSpendGuard(database, {
       localSecrets.MODEL_OUTPUT_CNY_PER_MILLION ??
       Number.NaN,
   ),
+  cacheReadPerMillion: Number(
+    config.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION ??
+      config.MODEL_CACHE_READ_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION ??
+      localSecrets.MODEL_CACHE_READ_CNY_PER_MILLION ??
+      0.02,
+  ),
 });
 const swarmWebToolsPolicy = createSwarmWebToolsPolicy(database);
 

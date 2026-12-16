@@ -1695,22 +1695,31 @@ export class SwarmService {
     counts: { pending: Claim[]; verifiedCount: number; disputed: number },
   ): {
     state: SwarmRunState;
-    endReason: SwarmRun["endReason"];
+    endReason: SwarmRun["endReason"] | null;
     reason: string;
     createDivergenceCard: boolean;
   } {
     const pendingCount = counts.pending.length;
-    const reason =
+    const needReview = counts.disputed > 0 && !this.isAutonomous(row);
+    const base =
       counts.verifiedCount > 0
-        ? `你结束了这次群研：已核实 ${counts.verifiedCount} 条，另有 ${pendingCount} 条候选/有争议；已交付的产出保留。`
+        ? `你结束了这次群研：已核实 ${counts.verifiedCount} 条，另有 ${pendingCount} 条候选/有争议`
         : pendingCount > 0
-          ? `你结束了这次群研：${pendingCount} 条结论没有通过核实，仍是候选；已交付的产出保留。`
-          : "你结束了这次群研；已交付的产出保留。";
+          ? `你结束了这次群研：${pendingCount} 条结论没有通过核实，仍是候选`
+          : "你结束了这次群研";
+    if (needReview) {
+      return {
+        state: "awaiting_review",
+        endReason: null,
+        reason: `${base}；报告前还有分歧，先看你决定按「有争议」写入还是再查一轮。`,
+        createDivergenceCard: true,
+      };
+    }
     return {
       state: "partial",
       endReason: "user_finished",
-      reason,
-      createDivergenceCard: counts.disputed > 0 && !this.isAutonomous(row),
+      reason: `${base}；已交付的产出保留。`,
+      createDivergenceCard: false,
     };
   }
 
@@ -2728,6 +2737,31 @@ export class SwarmService {
             await this.settleTiming(client, account, row);
             await cancelPendingActions(client, account, runId);
             const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+            const maxCny = Number(row.contract?.budget.maxCny ?? 0);
+            const spent = quota && maxCny > 0 ? await this.spentCny(client, account, row.run_id) : 0;
+            const contractBudgetHit =
+              quota &&
+              (maxCny > 0 && (spent >= maxCny * 0.8 || /BUDGET_EXCEEDED/i.test(detail ?? "")));
+            if (contractBudgetHit) {
+              const reason = `本次群研已达到预算上限（约 ¥${spent.toFixed(2)} / ¥${maxCny}），已停止新增调用并保留已有结论和证据。`;
+              await this.finalizeRunState(client, account, row, {
+                state: "partial",
+                endReason: "limit",
+                reason,
+              });
+              await this.emitSimple(client, account, runId, "bus", {
+                seq: 0,
+                at: new Date().toISOString(),
+                type: "system",
+                from: "system",
+                to: "user",
+                text: `（${reason}）`,
+                refs: {},
+              } satisfies BusEntry);
+              await this.emitReport(client, account, runId, row.plan_version, reason);
+              await this.emitRun(client, account, runId);
+              return;
+            }
             const reason = quota
               ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
               : "运行遇到不可重试的致命错误；已得材料保留。";
@@ -3826,12 +3860,18 @@ export class SwarmService {
         if (fatal) {
           await this.settleTiming(client, account, row);
           await cancelPendingActions(client, account, runId);
-          const reason = quota
-            ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
-            : "运行遇到不可重试的致命错误；已得材料保留。";
+          const maxCny = Number(row.contract?.budget.maxCny ?? 0);
+          const spent = quota && maxCny > 0 ? await this.spentCny(client, account, row.run_id) : 0;
+          const contractBudgetHit =
+            quota && maxCny > 0 && (spent >= maxCny * 0.8 || /BUDGET_EXCEEDED/i.test(detail ?? ""));
+          const reason = contractBudgetHit
+            ? `本次群研已达到预算上限（约 ¥${spent.toFixed(2)} / ¥${maxCny}），已停止新增调用并保留已有结论和证据。`
+            : quota
+              ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
+              : "运行遇到不可重试的致命错误；已得材料保留。";
           await this.finalizeRunState(client, account, row, {
-            state: "failed",
-            endReason: "error",
+            state: contractBudgetHit ? "partial" : "failed",
+            endReason: contractBudgetHit ? "limit" : "error",
             reason,
           });
           await this.emitSimple(client, account, runId, "bus", {

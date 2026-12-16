@@ -26,6 +26,7 @@ export type OpenAiSpendGuard = {
     requestKey: string;
     known: boolean;
     actualCny: number | null;
+    usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
     reservation?: unknown;
   }) => Promise<unknown>;
   release: (input: {
@@ -165,6 +166,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
           ...guardBase(),
           known,
           actualCny: known ? Number(costHint) : null,
+          ...(usage !== undefined ? { usage } : {}),
         });
       } catch {
         // 结算失败不影响已返回的响应。

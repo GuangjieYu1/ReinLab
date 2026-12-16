@@ -2320,6 +2320,21 @@ it("第二批签核：Critic 提出反例时按 conflicting 保留冲突双方�
       expect(item.locator?.section).toBeTruthy();
       expect(item.locator?.quote).toBeTruthy();
     }
+
+    // 短前缀（8 位 hex）查结论和证据不再报 Postgres uuid 语法 500；非法格式返回 400。
+    const byShortClaim = await swarm.queryResearch(f.account, runId, {
+      member: "lead",
+      claimId: claimId.slice(0, 8),
+      mode: "full",
+    });
+    expect(byShortClaim.claims[0]?.id).toBe(claimId);
+    await expect(
+      swarm.queryResearch(f.account, runId, {
+        member: "lead",
+        claimId: "not-a-uuid!",
+        mode: "full",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "INVALID_INPUT" });
   } finally {
     await rm(home, { recursive: true, force: true });
     await f.close();

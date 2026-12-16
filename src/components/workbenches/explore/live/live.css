@@ -293,6 +293,9 @@ html[data-ad-wide] .ex .ex-go { padding:0 10px; gap:6px; font-size:12px; }
 html[data-ad-wide] .exl-usage-btn { margin:0 6px; padding:0 8px; }
 
 /* ── 探索台 ↔ 研究台群研双向联动 ─────────────────────────────────────── */
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-swarm-box) { flex:0 1 auto; min-height:165px; max-height:46%; }
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-feel) { max-height:22%; }
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-refs) { max-height:28%; }
 .exl-swarm-box { display:grid; gap:6px; padding:6px 8px 8px; }
 .exl-swarm-bar { display:flex; align-items:center; justify-content:space-between; gap:6px; }
 .exl-swarm-bar .rh-btn { height:24px; padding:0 8px; font-size:11px; }

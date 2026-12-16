@@ -65,8 +65,15 @@ import {
 } from "./preflight";
 
 export const DEFAULT_DOMAIN_READ_LIMIT = 8;
+export const STRUCTURED_API_DOMAIN_READ_LIMIT = 32;
 export const VERIFIER_RESERVED_READS = 4;
 export const SOURCED_DEEP_LINK_RESERVED_READS = 1;
+const STRUCTURED_API_DOMAINS = new Set([
+  "restapi.amap.com",
+  "api.openrouteservice.org",
+  "nominatim.openstreetmap.org",
+  "api.open-meteo.com",
+]);
 
 export type GuardReasonCode =
   | "duplicate_query"
@@ -628,15 +635,23 @@ export class SensingBus {
     return gained;
   }
 
+  private limitFor(domain: string | null): number {
+    if (this.deps.domainReadLimit !== undefined) return this.deps.domainReadLimit;
+    if (domain && STRUCTURED_API_DOMAINS.has(domain.toLowerCase()))
+      return STRUCTURED_API_DOMAIN_READ_LIMIT;
+    return DEFAULT_DOMAIN_READ_LIMIT;
+  }
+
   private reserveDomain(
     domain: string,
     provenance: boolean,
   ): { allowed: boolean; guard: GuardReport } {
     const state = this.domainState(domain);
+    const baseLimit = this.limitFor(domain);
     const isVerifier = this.context.role === "verifier";
     let allowed = false;
     let via: "base" | "verifier" | "deep" | null = null;
-    if (state.base < this.baseLimit) {
+    if (state.base < baseLimit) {
       state.base += 1;
       allowed = true;
       via = "base";
@@ -652,7 +667,7 @@ export class SensingBus {
     if (allowed) this.routeState().hits += 1;
     const total = state.base + state.verifier + state.deepLink;
     const effectiveLimit =
-      this.baseLimit + (isVerifier ? this.verifierReserve : 0) + (via === "deep" ? this.deepLinkReserve : 0);
+      baseLimit + (isVerifier ? this.verifierReserve : 0) + (via === "deep" ? this.deepLinkReserve : 0);
     const route = this.routeState();
     const guard: GuardReport = {
       hits: this.independent ? route.hits : total,
@@ -660,7 +675,7 @@ export class SensingBus {
       duplicate: false,
       zeroGainStreak: route.zeroGainStreak,
       remaining: this.independent
-        ? Math.max(0, this.baseLimit - route.hits)
+        ? Math.max(0, baseLimit - route.hits)
         : Math.max(0, effectiveLimit - total),
       reasonCode: allowed ? null : "domain_limit",
     };
@@ -671,8 +686,9 @@ export class SensingBus {
     domain: string | null,
     options: { duplicate?: boolean; reasonCode?: GuardReasonCode } = {},
   ): GuardReport {
+    const baseLimit = this.limitFor(domain);
     const isVerifier = this.context.role === "verifier";
-    const effectiveLimit = this.baseLimit + (isVerifier ? this.verifierReserve : 0);
+    const effectiveLimit = baseLimit + (isVerifier ? this.verifierReserve : 0);
     const route = this.routeState();
     const state = domain ? this.domainState(domain) : null;
     const total = state ? state.base + state.verifier + state.deepLink : 0;
@@ -682,7 +698,7 @@ export class SensingBus {
       duplicate: Boolean(options.duplicate),
       zeroGainStreak: route.zeroGainStreak,
       remaining: this.independent
-        ? Math.max(0, this.baseLimit - route.hits)
+        ? Math.max(0, baseLimit - route.hits)
         : Math.max(0, effectiveLimit - total),
       reasonCode:
         options.reasonCode !== undefined

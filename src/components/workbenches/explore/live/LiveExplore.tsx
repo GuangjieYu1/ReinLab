@@ -169,7 +169,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [pop, setPop] = useState<{ at: LngLat; x: number; y: number; place?: { name: string; address?: string; source?: string } } | null>(null);
   const [probe, setProbe] = useState<ProbeOverlay | null>(null);
   const [rehearsing, setRehearsing] = useState(false);
-  useEffect(() => { if (face !== 'plan' || view !== 'map') setRehearsing(false); }, [face, view]);
+  useEffect(() => { if (face !== 'plan' || view !== 'map') setRehearsing(false); setShowUsage(false); }, [face, view]);
   const [popNote, setPopNote] = useState<{ open: boolean; text: string }>({ open: false, text: '' });
   const [dockOpen, setDockOpen] = useState(true);
   const [ctxMuted, setCtxMuted] = useState(false);
@@ -771,7 +771,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
               {usage.byPurpose.length > 0 && <table><thead><tr><th>用途</th><th>调用</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byPurpose.map(u => <tr key={u.purpose}><td>{{ planning: '计划编排', vision: '看图', weather_judge: '天气判断', weather_adjust: '天气调整' }[u.purpose]}</td><td>{u.calls}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>}
               {usage.byModel.length > 0 && <table><thead><tr><th>模型</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byModel.map(u => <tr key={u.model}><td>{u.model}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>}
             </>}
-          {usage && usage.tools.length > 0 && <p>{usage.tools.map(u => `${u.name} ${u.calls} 次${u.costCny != null ? ` · ¥${u.costCny}` : ''}`).join('；')}</p>}
+          {usage && usage.tools.length > 0 && <p>{usage.tools.map(u => `${u.name} ${u.calls} 次${u.costCny != null ? ` · ¥${Number(u.costCny).toFixed(4).replace(/\.?0+$/, '')}` : ''}`).join('；')}</p>}
           {usage && usage.unknownCalls > 0 && <p className="exl-unk">另有 {usage.unknownCalls} 次调用用量未知</p>}
           <button className="rh-btn" onClick={() => setShowUsage(false)}>关闭</button></div>}
         {view === 'map' ? mapArea : <BookView plan={plan} title={dossier?.title ?? '探索计划'} refs={x.snap.refs} weather={weather} variant={variant} onVariant={setVariant} onPdf={v => void makePdf(v)} pdfState={pdf} />}

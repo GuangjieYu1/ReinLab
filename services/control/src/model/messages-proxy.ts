@@ -55,6 +55,7 @@ export type ModelSpendGuard = {
     requestKey: string;
     known: boolean;
     actualCny: number | null;
+    usage?: NormalizedUsage;
     reservation?: unknown;
   }) => Promise<unknown>;
   release: (input: {
@@ -290,6 +291,7 @@ export function registerMessagesProxy(
           ...guardBase(),
           known,
           actualCny: known ? Number(costHint) : null,
+          ...(usage !== undefined ? { usage } : {}),
         });
       } catch {
         // 结算失败不把已经返回给内核的模型响应变成失败；留待对账。

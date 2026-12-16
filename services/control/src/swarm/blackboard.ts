@@ -583,7 +583,36 @@ export async function putClaim(
   };
 }
 
-/** 读一条结论的指定版本（默认最新版）。 */
+const UUID_PREFIX_RE = /^[0-9a-f]{6,31}$/i;
+
+async function resolveUuidId(
+  client: Client,
+  table: "swarm_claim" | "swarm_evidence",
+  account: string,
+  runId: string,
+  rawId: string,
+  notFoundCode: string,
+  notFoundMsg: string,
+): Promise<string> {
+  const id = rawId.trim();
+  if (UUID_RE.test(id)) return id;
+  if (!UUID_PREFIX_RE.test(id))
+    throw new ApiFailure("INVALID_INPUT", 400, "编号格式不对，请传完整 UUID 或至少 6 位十六进制前缀。");
+  const rows = (
+    await client.query(
+      `select distinct id from ${table}
+        where account_id=$1 and run_id=$2 and id::text ilike $3 || '%'
+        limit 2`,
+      [account, runId, id],
+    )
+  ).rows;
+  if (rows.length === 0) throw new ApiFailure(notFoundCode, 404, notFoundMsg);
+  if (rows.length > 1)
+    throw new ApiFailure("INVALID_INPUT", 400, `编号前缀「${id}」匹配到多条记录，请传完整 UUID。`);
+  return String(rows[0].id);
+}
+
+/** 读一条结论的指定版本（默认最新版），兼容 6–31 位十六进制短前缀。 */
 export async function loadClaim(
   client: Client,
   account: string,
@@ -591,18 +620,27 @@ export async function loadClaim(
   claimId: string,
   version?: number,
 ): Promise<Claim> {
+  const resolvedId = await resolveUuidId(
+    client,
+    "swarm_claim",
+    account,
+    runId,
+    claimId,
+    "CLAIM_NOT_FOUND",
+    "这条结论不存在。",
+  );
   const row = (
     await client.query(
       `select * from swarm_claim
         where account_id=$1 and run_id=$2 and id=$3
           and ($4::int is null or version=$4)
         order by version desc limit 1`,
-      [account, runId, claimId, version ?? null],
+      [account, runId, resolvedId, version ?? null],
     )
   ).rows[0];
   if (!row) throw new ApiFailure("CLAIM_NOT_FOUND", 404, "这条结论不存在。");
-  const meta = await loadClaimMeta(client, account, runId, [claimId]);
-  return mergeClaimMeta(claimRow(row), meta.get(claimId));
+  const meta = await loadClaimMeta(client, account, runId, [resolvedId]);
+  return mergeClaimMeta(claimRow(row), meta.get(resolvedId));
 }
 
 /** 一条结论当前的核实绑定（门禁只认版本相等的）。 */
@@ -799,12 +837,37 @@ export async function loadEvidence(
   ids?: string[],
 ): Promise<Evidence[]> {
   if (ids !== undefined && ids.length === 0) return [];
+  let resolvedIds: string[] | null = null;
+  if (ids !== undefined) {
+    resolvedIds = [];
+    for (const raw of ids) {
+      const id = raw.trim();
+      if (UUID_RE.test(id)) {
+        resolvedIds.push(id);
+      } else if (UUID_PREFIX_RE.test(id)) {
+        const matches = (
+          await client.query(
+            `select id from swarm_evidence
+              where account_id=$1 and run_id=$2 and id::text ilike $3 || '%'
+              limit 2`,
+            [account, runId, id],
+          )
+        ).rows;
+        if (matches.length === 1) resolvedIds.push(String(matches[0].id));
+        else if (matches.length > 1)
+          throw new ApiFailure("INVALID_INPUT", 400, `证据编号前缀「${id}」匹配到多条记录，请传完整 UUID。`);
+      } else {
+        throw new ApiFailure("INVALID_INPUT", 400, "证据编号格式不对，请传完整 UUID 或至少 6 位十六进制前缀。");
+      }
+    }
+    if (resolvedIds.length === 0) return [];
+  }
   const rows = (
     await client.query(
       `select * from swarm_evidence
         where account_id=$1 and run_id=$2 and ($3::uuid[] is null or id = any($3::uuid[]))
         order by created_at`,
-      [account, runId, ids ?? null],
+      [account, runId, resolvedIds],
     )
   ).rows;
   return rows.map(evidenceRow);

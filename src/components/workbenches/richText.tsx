@@ -2,7 +2,7 @@ import { createContext, useContext, type ReactNode } from 'react';
 
 // 助手消息里的轻量 Markdown：只认链接 [文字](http…)、加粗 **…**、照片引用 ![说明](photo:<id>)，其余原样显示。
 // 不用 innerHTML，链接只放行 http/https，新窗口打开；照片只认本档案的照片 id，由宿主给出图片地址。
-const TOKEN = /!\[([^\]]*)\]\(photo:([\w-]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*/g;
+const TOKEN = /!\[([^\]]*)\]\(photo:([\w-]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)<>\u3000-\u303f\uff00-\uffef]+)\)|\*\*([^*]+)\*\*/g;
 
 /** 照片 id → 图片地址。没有宿主时照片引用显示成文字。 */
 export const PhotoRef = createContext<((id: string) => string) | null>(null);
