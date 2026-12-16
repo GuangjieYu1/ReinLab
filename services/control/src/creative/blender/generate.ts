@@ -344,11 +344,38 @@ export function extractPythonScript(raw: string): string {
   return raw.trim();
 }
 
+/** 将 4 视角渲染图（斜向航拍/90°顶视/正面低视/背面低视）合成一张带标签的 1280x720 2x2 自检拼图。 */
+async function composeQuadCritiqueSheet(quadBytes: Uint8Array[]): Promise<Buffer> {
+  const W = 620;
+  const H = 340;
+  const PAD = 12;
+  const LH = 24;
+  const totalW = PAD + 2 * (W + PAD);
+  const totalH = PAD + 2 * (LH + H + PAD);
+  const labels = ['1. 斜向航拍 3/4', '2. 90° 顶视总平面（核查拓扑/翼数/栈桥）', '3. 正面低视角（核查高度与前立面巨口）', '4. 背面/对向低视角（严查背面是否封死）'];
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  let svg = `<svg width="${totalW}" height="${totalH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#11161d"/>`;
+  const comps: sharp.OverlayOptions[] = [];
+  for (let i = 0; i < 4; i++) {
+    const r = Math.floor(i / 2);
+    const c = i % 2;
+    const x = PAD + c * (W + PAD);
+    const y = PAD + r * (LH + H + PAD);
+    svg += `<text x="${x + 4}" y="${y + 17}" fill="#e2e8f0" font-family="PingFang SC, Helvetica, sans-serif" font-size="13" font-weight="600">${esc(labels[i]!)}</text>`;
+    const tile = await sharp(Buffer.from(quadBytes[i]!), { failOn: 'none' }).resize(W, H, { fit: 'cover' }).jpeg({ quality: 88 }).toBuffer();
+    comps.push({ input: tile, left: x, top: y + LH });
+  }
+  svg += '</svg>';
+  return sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 88 }).toBuffer();
+}
+
 const BLENDER_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 建筑与场景程序化建模师。只输出一段可直接执行的纯 Python bpy/bmesh 脚本（用 \`\`\`python ... \`\`\` 包裹，不要写任何解释文字）。
 硬性规范：
 1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*（保存与 GLB 导出由宿主自动完成）。
 2. 先清空场景里的所有现有物体与孤立网格，再从零构建完整高精度 3D 场景；米制、Blender Z-up（地面/水面在 Z=0，与 Three.js 换算 C(x,y,z)=(x,-z,y)）。
-3. **忠实实景参考图第一**：如果提供了实景参考图，一切主建筑拓扑、翼体/体块数量与走向、长宽厚比例、悬挑关系、栈桥/道路/花坛/水岸数量与位置都必须严格以参考图为准，绝不把参考图里的真实体量篡改成套路对称形。
+3. **忠实实景参考图 + 360° 全方位建筑一致性第一**：
+   - 若提供了多张不同角度的实景参考图（如 90° 顶视总图、斜向航拍、海面/正面平视、陆侧背面主入口），必须综合全部视角严格还原真实的平面拓扑（翼体数量、对称/错位排布、中央序厅、栈桥/道路/水岸/花坛数量与夹角）与真实建筑高度（大型公共场馆主檐口通常 28–38m，严禁压扁成低矮平房）；
+   - **严禁「只建正面、背面封死成实心白盒」**：每条翼体的前后两端开口、立面幕墙、架空底盘与周边衔接都必须 360° 完整贯通建模，确保从任何角度绕飞都不穿帮；建筑群各翼保持真实紧凑度，不要把单翼甩太远留出空洞水泥坪。
 4. **电影级程序化材质与光照（拒绝纯色白模感）**：
    - 外墙金属板/铝板/石材用 4–5 种明暗微差材质分块或 ShaderNodeTexNoise + ColorRamp 做出真实板块拼缝与斑驳反光；
    - 端面与侧立面玻璃幕墙用深浅错色玻璃格 + 金属窗梃 + 厚实内凹收边框（如古铜/深灰斜切内框）；
@@ -385,13 +412,13 @@ export async function generatePlaceBlenderScene(
     });
     const refs = place.place.refs ?? [];
     const loadedImgs: { mime: string; base64: string; caption: string }[] = [];
-    for (let i = 0; i < Math.min(refs.length, 3); i++) {
+    for (let i = 0; i < Math.min(refs.length, 4); i++) {
       const ref = refs[i]!;
       try {
         const raw = await readImage(client, { account: input.account, fileId: ref.fileId });
         const thumb = await sharp(raw.bytes, { failOn: 'none' })
-          .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: 84 })
+          .resize({ width: 896, height: 896, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 85 })
           .toBuffer();
         loadedImgs.push({ mime: 'image/jpeg', base64: thumb.toString('base64'), caption: ref.caption || ref.title || `参考图 ${i + 1}` });
       } catch {
@@ -515,10 +542,10 @@ export async function generatePlaceBlenderScene(
   // 若开启强模型视觉自检闭环：先无副作用试跑第 1 轮拿到 check.jpg，再喂回多模态模型对照原图精修 1 轮，最后原子落盘
   let refined = false;
   if (maxRefine > 0) {
-    input.onPhase?.('building_blender', `正在本机 Blender 执行第 1 轮构建并拍摄校验图…`);
+    input.onPhase?.('building_blender', `正在本机 Blender 执行第 1 轮构建并拍摄 4 视角自检图…`);
     let draftBuilt: RunBlenderBuildResult;
     try {
-      draftBuilt = await runBlenderBuild({ mode: 'create', script });
+      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       input.onPhase?.('repairing', `第 1 轮脚本报错，正在让 ${resolved.modelId} 自动修复…`);
@@ -531,27 +558,34 @@ export async function generatePlaceBlenderScene(
       const fixedScript = extractPythonScript(repairRes.text);
       if (!fixedScript || fixedScript.length < 40) throw err;
       script = fixedScript;
-      draftBuilt = await runBlenderBuild({ mode: 'create', script });
+      draftBuilt = await runBlenderBuild({ mode: 'create', script, renderQuad: true });
     }
 
     const draftScript = script;
     try {
-      input.onPhase?.('polishing', `正在让 ${resolved.modelId} 对照实景图与第 1 轮渲染图做视觉自检精修…`);
-      const checkThumb = await sharp(Buffer.from(draftBuilt.checkJpgBytes), { failOn: 'none' })
-        .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 86 })
-        .toBuffer();
+      input.onPhase?.('polishing', `正在让 ${resolved.modelId} 对照实景图与 2×2 四视图渲染做全角度视觉自检精修…`);
+      const checkSheetBuf =
+        draftBuilt.quadJpgBytes?.length === 4
+          ? await composeQuadCritiqueSheet(draftBuilt.quadJpgBytes)
+          : await sharp(Buffer.from(draftBuilt.checkJpgBytes), { failOn: 'none' })
+              .resize({ width: 896, height: 896, fit: 'inside', withoutEnlargement: true })
+              .jpeg({ quality: 86 })
+              .toBuffer();
       const critiqueImages = [
         ...loadedImgs.map((img, i) => ({ ...img, caption: `【实景参考原图 ${i + 1}】${img.caption}` })),
-        { mime: 'image/jpeg', base64: checkThumb.toString('base64'), caption: '【第 1 轮 Blender 渲染校验图】' },
+        {
+          mime: 'image/jpeg',
+          base64: checkSheetBuf.toString('base64'),
+          caption: draftBuilt.quadJpgBytes?.length === 4 ? '【第 1 轮 Blender 2×2 四视图自检拼图（1斜向航拍/2顶视平面/3正面低视/4背面低视）】' : '【第 1 轮 Blender 渲染校验图】',
+        },
       ];
       const critiquePrompt = [
-        `你刚为「${place.name}」写出了第 1 轮 Blender 脚本并渲染出校验图（总三角面 ${draftBuilt.sourcePolyCount.toLocaleString()}）。`,
-        '请仔细对照【实景参考原图】和【第 1 轮 Blender 渲染校验图】，重点找出并修正所有视觉差距：',
-        '1. **体量与拓扑还原**：主建筑长宽厚比例是否压得过扁或拉得过长？各翼体数量、错位角度、紧凑度、翼端斜切/古铜内凹深度是否贴近原图？',
-        '2. **配景忠实度**：栈桥数量（如原图 2 条就只画 2 条）、广场花坛轮廓与黄绿迷彩色带、亲水台阶、入口雨棚、树阵是否与原图吻合？',
-        '3. **材质真实度与光照层次**：如果外墙像纯色塑料，请改为 4–5 色微差金属铝板分块或噪声纹理；增强玻璃幕墙分格反光、深蓝绿渐变海水、花岗岩砖缝铺装、更有对比度的太阳主光与阴影。',
-        '4. **消除瑕疵**：修复任何共面黑斑（Z-fighting）、悬空构件、错位遮挡或空洞单调的远景。',
+        `你刚为「${place.name}」写出了第 1 轮 Blender 脚本并渲染出 2×2 四视图自检拼图（总三角面 ${draftBuilt.sourcePolyCount.toLocaleString()}）。`,
+        '请逐象限严格对照【实景参考原图】与【第 1 轮 2×2 四视图自检拼图】，把发现的每一个全方位还原短板彻底修掉：',
+        '1. **对照「2. 90° 顶视总平面」**：核查翼体总数、对称/错位拓扑、中央序厅玻璃天窗、各翼之间的紧凑度（严禁把单翼甩太远留出空坪）、栈桥数量与夹角、浅水池/花坛排布是否与顶视实拍完全吻合！',
+        '2. **对照「3. 正面低视」与「4. 背面/对向低视」**：检查建筑垂直高度是否饱满（不要压扁成矮盒）；**重点核查背面是否封成了实心白盒**——如果实景陆侧/背面同样有大开口巨口、百叶遮阳与入口台阶，必须在背面完整贯通建出，做到 360° 无穿帮！',
+        '3. **对照「1. 斜向航拍」与材质质感**：外墙铝板做出肉眼可见的 4–5 色明暗微差金属分块（不要光滑纯白塑料感）；端面深古铜/木纹斜切厚内框 + 蓝绿错色玻璃幕墙 + 屋顶黑灰设备带 + 深蓝绿渐变海面与真实光影。',
+        '4. **消除几何瑕疵**：消除共面黑斑（Z-fighting）、悬空细柱阵或穿模，保持脚本精炼在 350–520 行内。',
         `第 1 轮原脚本：\n\`\`\`python\n${draftScript}\n\`\`\``,
         '请直接输出精修后的完整可执行 Blender Python 脚本（```python ... ```）。',
       ].join('\n\n');

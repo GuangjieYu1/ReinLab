@@ -45,12 +45,15 @@ export type RunBlenderBuildInput = {
   previewMaxTris?: number;
   previewMaxTex?: number;
   timeoutMs?: number;
+  /** 可选：额外渲染 4 视角（航拍/顶视/正面/背面）用于强模型视觉自检拼图。 */
+  renderQuad?: boolean;
 };
 
 export type RunBlenderBuildResult = {
   blendBytes: Uint8Array;
   previewGlbBytes: Uint8Array;
   checkJpgBytes: Uint8Array;
+  quadJpgBytes?: Uint8Array[];
   sourcePolyCount: number;
   previewPolyCount: number;
   previewBytes: number;
@@ -194,6 +197,7 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           String(maxTris),
           '--max-tex',
           String(maxTex),
+          ...(input.renderQuad ? ['--render-quad'] : []),
         ],
         workDir,
         timeoutMs,
@@ -264,6 +268,21 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
         throw new ApiFailure('CHECK_IMAGE_INVALID', 500, '渲染的 check.jpg 不是有效的 JPEG 文件。');
       }
 
+      let quadJpgBytes: Uint8Array[] | undefined;
+      if (input.renderQuad) {
+        const quadNames = ['quad_1_hero.jpg', 'quad_2_top.jpg', 'quad_3_front.jpg', 'quad_4_rear.jpg'];
+        const loadedQuads: Uint8Array[] = [];
+        for (const name of quadNames) {
+          const qp = join(outDir, name);
+          const qStat = await safeStat(qp, name).catch(() => null);
+          if (!qStat || qStat.size > MAX_CHECK_JPEG_BYTES) break;
+          const qBytes = await readFile(qp);
+          if (qBytes.byteLength < 4 || qBytes[0] !== 0xff || qBytes[1] !== 0xd8) break;
+          loadedQuads.push(new Uint8Array(qBytes));
+        }
+        if (loadedQuads.length === 4) quadJpgBytes = loadedQuads;
+      }
+
       const rawBounds = parsed.bounds as { min?: unknown; max?: unknown } | undefined;
       const toV3 = (v: unknown, fallback: [number, number, number]): [number, number, number] =>
         Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))
@@ -274,6 +293,7 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
         blendBytes: new Uint8Array(blendBytes),
         previewGlbBytes: new Uint8Array(previewGlbBytes),
         checkJpgBytes: new Uint8Array(checkJpgBytes),
+        ...(quadJpgBytes ? { quadJpgBytes } : {}),
         sourcePolyCount: Number(parsed.sourcePolyCount) || 0,
         previewPolyCount: Number(parsed.previewPolyCount) || 0,
         previewBytes: previewGlbBytes.byteLength,

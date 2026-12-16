@@ -27,6 +27,7 @@ def parse_args():
     p.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
     p.add_argument("--max-tris", type=int, default=100_000)
     p.add_argument("--max-tex", type=int, default=1024)
+    p.add_argument("--render-quad", action="store_true")
     return p.parse_args(argv)
 
 
@@ -145,8 +146,8 @@ def hero_focus_bounds(scene, fallback_min, fallback_max):
     return (cmin, cmax) if found else (fallback_min, fallback_max)
 
 
-def render_check_image(scene, min_b, max_b, out_jpg):
-    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；仅当场景无任何灯光时补临时照明。"""
+def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
+    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角（斜向航拍/90°顶视/正面低视/背面低视）供视觉自检。"""
     temp_objs = []
     temp_world = False
     try:
@@ -168,11 +169,17 @@ def render_check_image(scene, min_b, max_b, out_jpg):
         scene.collection.objects.link(cam_obj)
         temp_objs.append(cam_obj)
 
-        eye = Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90))
-        target = Vector((cx, cy, cz * 0.5))
-        direction = (target - eye).normalized()
-        cam_obj.location = eye
-        cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        def aim(eye_vec, tgt_vec, lens=32.0):
+            cam_data.type = "PERSP"
+            cam_data.lens = lens
+            cam_obj.location = eye_vec
+            cam_obj.rotation_euler = (tgt_vec - eye_vec).normalized().to_track_quat("-Z", "Y").to_euler()
+
+        aim(
+            Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90)),
+            Vector((cx, cy, cz * 0.5)),
+            lens=30.0,
+        )
         prev_cam = scene.camera
         scene.camera = cam_obj
 
@@ -215,6 +222,40 @@ def render_check_image(scene, min_b, max_b, out_jpg):
         if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
             scene.eevee.taa_render_samples = 16
         bpy.ops.render.render(write_still=True)
+
+        if quad_paths and len(quad_paths) == 4:
+            scene.render.resolution_x = 640
+            scene.render.resolution_y = 360
+            scene.render.image_settings.quality = 86
+            tgt = Vector((cx, cy, fmin[2] + dz * 0.42))
+            # 1. 斜向航拍 3/4
+            aim(Vector((cx + radius * 1.45, cy - radius * 1.55, cz + radius * 0.85)), tgt, lens=32.0)
+            scene.render.filepath = quad_paths[0]
+            bpy.ops.render.render(write_still=True)
+            # 2. 90° 顶视总平面（正交投影，直接核查翼体拓扑、间距与栈桥）
+            cam_data.type = "ORTHO"
+            cam_data.ortho_scale = max(dx, dy) * 1.32
+            cam_obj.location = Vector((cx, cy, fmax[2] + max(120.0, radius * 2.2)))
+            cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+            scene.render.filepath = quad_paths[1]
+            bpy.ops.render.render(write_still=True)
+            # 3. 正面低视角平视（核查建筑高度比例与前/海侧巨口）
+            aim(
+                Vector((cx - radius * 0.45, cy - radius * 1.85, max(fmin[2] + 6.0, fmin[2] + dz * 0.55))),
+                tgt,
+                lens=34.0,
+            )
+            scene.render.filepath = quad_paths[2]
+            bpy.ops.render.render(write_still=True)
+            # 4. 背面/对向低视角（专门核查是否把背面封死成实心白盒）
+            aim(
+                Vector((cx + radius * 0.65, cy + radius * 1.85, max(fmin[2] + 8.0, fmin[2] + dz * 0.72))),
+                tgt,
+                lens=34.0,
+            )
+            scene.render.filepath = quad_paths[3]
+            bpy.ops.render.render(write_still=True)
+
         scene.camera = prev_cam
         return engine
     finally:
@@ -429,8 +470,18 @@ def main():
     source_tris, min_b, max_b = evaluated_mesh_stats(scene)
     bounds_three = bounds_to_three(min_b, max_b)
 
-    # 先从全精度原件渲染 check.jpg
-    engine = render_check_image(scene, min_b, max_b, check_path)
+    # 先从全精度原件渲染 check.jpg（开启 --render-quad 时顺带拍 4 视角供多角度视觉自检）
+    quad_paths = (
+        [
+            os.path.join(args.out_dir, "quad_1_hero.jpg"),
+            os.path.join(args.out_dir, "quad_2_top.jpg"),
+            os.path.join(args.out_dir, "quad_3_front.jpg"),
+            os.path.join(args.out_dir, "quad_4_rear.jpg"),
+        ]
+        if args.render_quad
+        else None
+    )
+    engine = render_check_image(scene, min_b, max_b, check_path, quad_paths=quad_paths)
 
     # 在副本上降精度导出 preview.glb；若超字节上限自动二次降档
     preview_tris, preview_bytes = build_proxy_glb(blend_path, glb_path, args.max_tris, args.max_tex)
