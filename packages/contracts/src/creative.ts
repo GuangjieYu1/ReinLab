@@ -992,14 +992,18 @@ export type BlenderStatus = {
   reason?: string | null;
 };
 
-/** PRD 52：真实地点群研采集 / 本地上传并自动归类的实景参考图。 */
+/** PRD 52：真实地点群研采集 / 本地上传并自动归类的实景参考图与完整实拍视频。 */
 export type PlaceRefMedia = {
   id: string;
   fileId: string;
   url?: string;
-  kind: 'photo' | 'video_frame';
+  kind: 'photo' | 'video_frame' | 'video';
   source: 'scout' | 'upload' | 'video_url';
   sourceUrl?: string;
+  /** 完整视频（kind='video'）可选缩略图 fileId/url 与时长（秒）。 */
+  posterFileId?: string;
+  posterUrl?: string;
+  durationSec?: number;
   title?: string;
   caption: string;
   angle?: string;

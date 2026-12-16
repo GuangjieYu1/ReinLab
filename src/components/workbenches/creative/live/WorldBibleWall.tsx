@@ -48,6 +48,11 @@ function heroCandidatesOf(e: Entity, dossierId: string): string[] {
   const urls: string[] = [];
   // 封面永远优先显示实景参考图，不再用 Blender 3D 校验图顶替原始参考图
   for (const r of e.place?.refs ?? []) {
+    if (r.kind === 'video') {
+      if (r.posterUrl) urls.push(fileUrl(r.posterUrl));
+      else if (r.posterFileId) urls.push(fileUrl(`/v1/creative/assets/files/${r.posterFileId}`));
+      continue;
+    }
     if (r.url) urls.push(fileUrl(r.url));
     else if (r.fileId) urls.push(fileUrl(`/v1/creative/assets/files/${r.fileId}`));
   }
@@ -106,6 +111,7 @@ export default function WorldBibleWall({
   const [modelGroups, setModelGroups] = useState<{ provider: string; label: string; models: { id: string; label: string }[] }[]>([]);
   const [blenderPreset, setBlenderPreset] = useState<'normal' | 'strong' | 'custom'>('strong');
   const [blenderModel, setBlenderModel] = useState<string>('');
+  const [blenderSpaceType, setBlenderSpaceType] = useState<'auto' | 'indoor' | 'outdoor'>('auto');
   const [genJob, setGenJob] = useState<BlenderGenerateJob | null>(null);
   const [genErr, setGenErr] = useState('');
   const [importingPlaceId, setImportingPlaceId] = useState<string | null>(null);
@@ -165,8 +171,8 @@ export default function WorldBibleWall({
     onFocusPlace?.(placeId);
     try {
       const body = blenderPreset === 'custom' && blenderModel
-        ? { model: blenderModel }
-        : { preset: blenderPreset === 'strong' ? ('strong' as const) : ('normal' as const) };
+        ? { model: blenderModel, spaceType: blenderSpaceType }
+        : { preset: blenderPreset === 'strong' ? ('strong' as const) : ('normal' as const), spaceType: blenderSpaceType };
       const started = await adapter.blenderGeneratePlace(placeId, body);
       setGenJob(started.job);
     } catch (e) {
@@ -359,6 +365,17 @@ export default function WorldBibleWall({
                   ))}
                 </select>
               )}
+              <select
+                className="cw-aswork"
+                aria-label="空间类型"
+                value={blenderSpaceType}
+                onChange={e => setBlenderSpaceType(e.target.value as 'auto' | 'indoor' | 'outdoor')}
+                title="自动按地点名与尺度判别室内/室外，也可显式强制室内（切顶内部四视图自检）或室外"
+              >
+                <option value="auto">空间：自动判别</option>
+                <option value="indoor">空间：室内展厅</option>
+                <option value="outdoor">空间：室外建筑</option>
+              </select>
               <button className="rh-btn is-solid" onClick={() => openScoutFor()}>派群研采景</button>
               <button
                 className={`rh-btn cw-wall-drop${dragOver === 'global' ? ' is-over' : ''}`}
@@ -489,15 +506,23 @@ export default function WorldBibleWall({
             ) : (
               <div className="cw-ref-grid">
                 {galleryRefs.map(r => {
+                  const isVideo = r.kind === 'video';
                   const src = fileUrl(r.url || `/v1/creative/assets/files/${r.fileId}`);
+                  const poster = isVideo
+                    ? (r.posterUrl ? fileUrl(r.posterUrl) : r.posterFileId ? fileUrl(`/v1/creative/assets/files/${r.posterFileId}`) : '')
+                    : src;
                   const curPlaceId = galleryTarget === 'unmatched' ? '' : galleryTarget;
                   return (
                     <figure key={r.id} className="cw-ref-card">
-                      <img src={src} alt={r.caption} loading="lazy" onClick={() => setLightbox(r)} />
+                      {isVideo && !poster ? (
+                        <video src={src} preload="metadata" muted playsInline onClick={() => setLightbox(r)} style={{ width: '100%', height: 110, objectFit: 'cover', cursor: 'pointer' }} />
+                      ) : (
+                        <img src={poster} alt={r.caption} loading="lazy" onClick={() => setLightbox(r)} />
+                      )}
                       <figcaption>
                         <b>{r.caption}</b>
                         <small>
-                          {r.kind === 'video_frame' ? '视频抽帧' : '照片'}
+                          {isVideo ? `完整视频${r.durationSec ? ` · ${Math.round(r.durationSec)}s` : ''}` : r.kind === 'video_frame' ? '视频抽帧' : '照片'}
                           {r.angle ? ` · ${r.angle}` : ''}
                           {r.lighting ? ` · ${r.lighting}` : ''}
                         </small>
@@ -700,7 +725,17 @@ export default function WorldBibleWall({
       {lightbox && (
         <div className="pl-big" role="dialog" aria-label="实景原图预览" onClick={() => setLightbox(null)}>
           <div className="cw-lightbox-inner" onClick={e => e.stopPropagation()}>
-            <img src={fileUrl(lightbox.url || `/v1/creative/assets/files/${lightbox.fileId}`)} alt={lightbox.caption} />
+            {lightbox.kind === 'video' ? (
+              <video
+                src={fileUrl(lightbox.url || `/v1/creative/assets/files/${lightbox.fileId}`)}
+                poster={lightbox.posterUrl ? fileUrl(lightbox.posterUrl) : lightbox.posterFileId ? fileUrl(`/v1/creative/assets/files/${lightbox.posterFileId}`) : undefined}
+                controls
+                autoPlay
+                style={{ maxWidth: '88vw', maxHeight: '72vh', background: '#000' }}
+              />
+            ) : (
+              <img src={fileUrl(lightbox.url || `/v1/creative/assets/files/${lightbox.fileId}`)} alt={lightbox.caption} />
+            )}
             <div className="cw-lightbox-meta">
               <b>{lightbox.caption}</b>
               <span>{[lightbox.angle, lightbox.lighting, lightbox.architectureNotes].filter(Boolean).join(' · ')}</span>

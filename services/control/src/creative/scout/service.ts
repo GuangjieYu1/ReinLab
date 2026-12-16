@@ -196,9 +196,10 @@ async function classifyAndCommit(
     forcedPlaceId?: string;
     hintPlaceId?: string;
   }[],
-): Promise<void> {
-  if (!frames.length) return;
+): Promise<string | null> {
+  if (!frames.length) return null;
   worker.phase = 'classifying';
+  const placeVotes = new Map<string, number>();
   for (let i = 0; i < frames.length; i += 4) {
     const slice = frames.slice(i, i + 4);
     const input: ClassifyInputItem[] = slice.map((entry, idx) => ({
@@ -218,6 +219,7 @@ async function classifyAndCommit(
 
     const toCommit: PendingCommit[] = slice.map((entry, idx) => {
       const cls = results[idx]!;
+      if (cls.placeId) placeVotes.set(cls.placeId, (placeVotes.get(cls.placeId) ?? 0) + 1);
       return {
         jpeg: entry.frame.jpeg,
         width: entry.frame.width,
@@ -240,6 +242,15 @@ async function classifyAndCommit(
     worker.unmatched += stats.unmatched;
     worker.duplicates += stats.duplicates;
   }
+  let topPlaceId: string | null = null;
+  let topVotes = 0;
+  for (const [pid, count] of placeVotes) {
+    if (count > topVotes) {
+      topVotes = count;
+      topPlaceId = pid;
+    }
+  }
+  return topPlaceId;
 }
 
 export type UploadedScoutFile = {
@@ -324,7 +335,7 @@ export async function startScoutUploadJob(
           addWarning(job, worker.error);
           continue;
         }
-        await classifyAndCommit(
+        const dominantPlaceId = await classifyAndCommit(
           deps,
           job,
           worker,
@@ -336,6 +347,72 @@ export async function startScoutUploadJob(
             ...(forcedPlaceId ? { forcedPlaceId } : {}),
           })),
         );
+        // 上传的是视频时，同时把原始完整 MP4 落库为 kind='video' 挂到对应地点，供 3D 建景全视频解析使用
+        const videoPlaceId = forcedPlaceId ?? dominantPlaceId;
+        if (item.detected.mediaKind === 'video' && item.bytes.byteLength <= 80 * 1024 * 1024) {
+          try {
+            const poster = frames[0]!;
+            const videoMime = item.detected.ext === '.webm' ? 'video/webm' : 'video/mp4';
+            await deps.db.withAccount(job.account, async (client) => {
+              const savedVid = await saveImage(client, {
+                account: job.account,
+                dossier: job.dossier,
+                bytes: item.bytes,
+                mime: videoMime,
+                width: poster.width,
+                height: poster.height,
+              });
+              const savedPoster = await saveImage(client, {
+                account: job.account,
+                dossier: job.dossier,
+                bytes: poster.jpeg,
+                mime: 'image/jpeg',
+                width: poster.width,
+                height: poster.height,
+              });
+              const state = await loadWorldForUpdate(client, job.account, job.dossier);
+              const existing = new Set<string>();
+              for (const e of state.document.entities) {
+                for (const r of e.place?.refs ?? []) existing.add(r.fileId);
+              }
+              for (const r of state.document.unmatched ?? []) existing.add(r.fileId);
+              if (existing.has(savedVid.fileId)) return;
+              const vidRef: PlaceRefMedia = {
+                id: `ref_${randomUUID().slice(0, 12)}`,
+                fileId: savedVid.fileId,
+                url: savedVid.url,
+                kind: 'video',
+                source: 'upload',
+                posterFileId: savedPoster.fileId,
+                posterUrl: savedPoster.url,
+                title: item.name.replace(/\.[^.]+$/, ''),
+                caption: `实拍完整视频：${item.name.replace(/\.[^.]+$/, '')}`,
+                width: poster.width,
+                height: poster.height,
+                createdAt: new Date().toISOString(),
+                originMediaName: item.name,
+              };
+              const target = videoPlaceId
+                ? state.document.entities.find((e) => e.id === videoPlaceId && e.kind === 'place' && e.place)
+                : undefined;
+              if (target && target.place) {
+                target.place.refs = [...(target.place.refs ?? []), vidRef];
+              } else {
+                state.document.unmatched = [...(state.document.unmatched ?? []), vidRef];
+              }
+              const revision = state.revision + 1;
+              await client.query(
+                'update creative_world set revision=$3, document=$4::jsonb, updated_at=now() where account_id=$1 and dossier_id=$2',
+                [job.account, job.dossier, revision, JSON.stringify(state.document)],
+              );
+              await appendEvents(client, { account: job.account, dossier: job.dossier }, [
+                { type: 'creative.world', data: { revision, reason: 'scout_video_ref_added', matched: target ? 1 : 0, unmatched: target ? 0 : 1 } },
+              ]);
+            });
+          } catch {
+            // 原始视频附加失败不影响已入库的关键帧
+          }
+        }
         worker.phase = 'done';
       } catch (err) {
         worker.phase = 'failed';

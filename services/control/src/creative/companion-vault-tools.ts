@@ -1368,7 +1368,7 @@ async function inspectPlaceRefsTool(ctx: CompanionToolContext, input: Record<str
 
   refs.forEach((r, idx) => {
     const meta = [
-      r.kind === 'video_frame' ? '视频抽帧' : '照片',
+      r.kind === 'video' ? `完整实拍视频${r.durationSec ? `(${Math.round(r.durationSec)}s)` : ''}` : r.kind === 'video_frame' ? '视频抽帧' : '照片',
       r.angle ? `视角:${r.angle}` : '',
       r.lighting ? `光线:${r.lighting}` : '',
       r.width && r.height ? `${r.width}×${r.height}` : '',
@@ -1386,8 +1386,10 @@ async function inspectPlaceRefsTool(ctx: CompanionToolContext, input: Record<str
     const loaded: { idx: number; caption: string; buf: Buffer }[] = [];
     for (let i = 0; i < Math.min(refs.length, maxImages); i++) {
       const ref = refs[i]!;
+      const imgFileId = ref.kind === 'video' ? ref.posterFileId : ref.fileId;
+      if (!imgFileId) continue;
       try {
-        const raw = await readImage(ctx.client, { account: ctx.account, fileId: ref.fileId });
+        const raw = await readImage(ctx.client, { account: ctx.account, fileId: imgFileId });
         const thumb = await sharp(raw.bytes, { failOn: 'none' })
           .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
           .jpeg({ quality: 82 })

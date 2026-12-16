@@ -97,18 +97,84 @@ export function PlaceMapPanel({ adapter, snap, place, readOnly, onChanged }: { a
   </div>;
 }
 
-/** 地点卡「概况」里的原画区：看这个地点出过的原画，也能直接出一张。和「地图」页共用同一份数据。 */
+/** 地点卡「概况」里的美术区：已有实景参考图时直接展示实景参考画廊（概念美术退居次选）；无实景图时再提示生成概念美术。 */
 export function PlaceArt({ adapter, snap, place, readOnly, onChanged }: { adapter: CreativeAdapter; snap: WorldSnapshot; place: Entity; readOnly: boolean; onChanged: () => Promise<unknown> | void }) {
   const [map, setMap] = useState<LocalMap | null>(null), [err, setErr] = useState('');
+  const [showConceptGen, setShowConceptGen] = useState(false);
+  const refs = place.place?.refs ?? [];
+  const hasRealRefs = refs.length > 0;
   const load = () => adapter.placeMap(place.id).then(r => { setMap(r.map); setErr(''); }, e => setErr((e as Error).message));
-  useEffect(() => { setMap(null); void load(); }, [place.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setMap(null); setShowConceptGen(false); void load(); }, [place.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { void load(); }, [snap.world.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   return <section className="cw-look">
-    <span className="rh-micro">原画{map ? ` · ${map.arts.length}` : ''}</span>
-    {err ? <p className="cw-warn">原画没读到：{err}</p>
-      : !map ? <p className="cw-muted">读取中…</p>
-      : <>{!map.arts.length && <p className="cw-muted">还没有原画。写一句这里的样子，出一张看看；也可以在顾问输入框打「/原画」。</p>}
-        <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target={place.id} arts={map.arts} current={map.layers.image} readOnly={readOnly}
-          hint={`描述「${place.name}」的样子，比如街巷、城墙、地形、天气`} onChanged={async () => { await load(); await onChanged(); }} /></>}
+    {hasRealRefs ? (
+      <>
+        <div className="cw-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <span className="rh-micro">实景参考美术 · {refs.length}</span>
+          {!readOnly && (
+            <button type="button" className="cw-link" onClick={() => setShowConceptGen(v => !v)}>
+              {showConceptGen ? '收起概念美术' : '+ 额外生成概念美术'}
+            </button>
+          )}
+        </div>
+        <div className="cw-art-list">
+          {refs.map(r => {
+            const isVideo = r.kind === 'video';
+            const fullSrc = r.url
+              ? (r.url.startsWith('/v1/') ? `/backend${r.url}` : r.url)
+              : artUrl(snap.world.dossierId, r.fileId);
+            const posterSrc = r.posterUrl
+              ? (r.posterUrl.startsWith('/v1/') ? `/backend${r.posterUrl}` : r.posterUrl)
+              : r.posterFileId
+                ? artUrl(snap.world.dossierId, r.posterFileId)
+                : (!isVideo ? fullSrc : '');
+            const tag = isVideo
+              ? `完整视频${r.durationSec ? ` · ${Math.round(r.durationSec)}s` : ''}`
+              : r.kind === 'video_frame'
+                ? '视频抽帧'
+                : '实景参考';
+            return (
+              <figure key={r.id}>
+                {isVideo ? (
+                  <a href={fullSrc} target="_blank" rel="noreferrer" title={r.caption || r.title || '打开完整视频'}>
+                    {posterSrc
+                      ? <img src={posterSrc} alt={r.title || r.caption || place.name} loading="lazy" />
+                      : <video src={fullSrc} preload="metadata" muted playsInline style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+                  </a>
+                ) : (
+                  <a href={fullSrc} target="_blank" rel="noreferrer" title={r.caption || r.title || '查看原图'}>
+                    <img src={posterSrc} alt={r.title || r.caption || place.name} loading="lazy" />
+                  </a>
+                )}
+                <figcaption>
+                  <span>{r.title || r.caption || (isVideo ? '实拍视频' : '实景参考')}</span>
+                  <em>{tag}</em>
+                </figcaption>
+              </figure>
+            );
+          })}
+        </div>
+        {map && map.arts.length > 0 && (
+          <>
+            <span className="rh-micro" style={{ marginTop: 8, display: 'inline-block' }}>概念美术 · {map.arts.length}</span>
+            <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target={place.id} arts={map.arts} current={map.layers.image} readOnly={readOnly || !showConceptGen}
+              hint={`描述「${place.name}」的样子，比如街巷、城墙、地形、天气`} onChanged={async () => { await load(); await onChanged(); }} />
+          </>
+        )}
+        {showConceptGen && (!map || map.arts.length === 0) && map && (
+          <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target={place.id} arts={map.arts} current={map.layers.image} readOnly={readOnly}
+            hint={`描述「${place.name}」的样子，比如街巷、城墙、地形、天气`} onChanged={async () => { await load(); await onChanged(); }} />
+        )}
+      </>
+    ) : (
+      <>
+        <span className="rh-micro">原画{map ? ` · ${map.arts.length}` : ''}</span>
+        {err ? <p className="cw-warn">原画没读到：{err}</p>
+          : !map ? <p className="cw-muted">读取中…</p>
+          : <>{!map.arts.length && <p className="cw-muted">还没有原画。写一句这里的样子，出一张看看；也可以在顾问输入框打「/原画」。</p>}
+            <ConceptArtPanel adapter={adapter} dossierId={snap.world.dossierId} target={place.id} arts={map.arts} current={map.layers.image} readOnly={readOnly}
+              hint={`描述「${place.name}」的样子，比如街巷、城墙、地形、天气`} onChanged={async () => { await load(); await onChanged(); }} /></>}
+      </>
+    )}
   </section>;
 }

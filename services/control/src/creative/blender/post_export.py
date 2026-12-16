@@ -29,6 +29,7 @@ def parse_args():
     p.add_argument("--max-tex", type=int, default=1024)
     p.add_argument("--render-quad", action="store_true")
     p.add_argument("--lookdev", choices=["auto", "daylight", "golden", "blue_hour", "interior", "none"], default="auto")
+    p.add_argument("--space-type", choices=["outdoor", "indoor"], default="outdoor")
     return p.parse_args(argv)
 
 
@@ -148,10 +149,11 @@ def hero_focus_bounds(scene, fallback_min, fallback_max):
     return (cmin, cmax) if found else (fallback_min, fallback_max)
 
 
-def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
-    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角（斜向航拍/90°顶视/正面低视/背面低视）供视觉自检。"""
+def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type="outdoor"):
+    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角供视觉自检（支持室外绕飞与室内切顶内部广角）。"""
     temp_objs = []
     temp_world = False
+    hidden_ceil = []
     try:
         fmin, fmax = hero_focus_bounds(scene, min_b, max_b)
         cx = 0.5 * (fmin[0] + fmax[0])
@@ -162,9 +164,9 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
         dz = max(1.0, fmax[2] - fmin[2])
         radius = max(1.5, 0.5 * math.sqrt(dx * dx + dy * dy + dz * dz))
 
-        # 若无相机则建临时广角俯斜机位
+        # 若无相机则建临时机位
         cam_data = bpy.data.cameras.new("__REINLAB_CHECK_CAM")
-        cam_data.lens = 30.0
+        cam_data.lens = 22.0 if space_type == "indoor" else 30.0
         cam_data.clip_start = 0.05
         cam_data.clip_end = 5000.0
         cam_obj = bpy.data.objects.new("__REINLAB_CHECK_CAM", cam_data)
@@ -177,34 +179,72 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
             cam_obj.location = eye_vec
             cam_obj.rotation_euler = (tgt_vec - eye_vec).normalized().to_track_quat("-Z", "Y").to_euler()
 
-        aim(
-            Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90)),
-            Vector((cx, cy, cz * 0.5)),
-            lens=30.0,
-        )
+        def aim_indoor_clear(eye_vec, tgt_vec, lens=22.0):
+            """室内相机防穿墙/隔断遮挡：若前向 1.6m 内直接撞墙，沿视线朝展厅中心推进最多 3 步。"""
+            deps = bpy.context.evaluated_depsgraph_get()
+            cur = eye_vec.copy()
+            for _ in range(3):
+                vec = tgt_vec - cur
+                dist = vec.length
+                if dist < 2.2:
+                    break
+                hit, loc, _norm, _idx, _obj, _mat = scene.ray_cast(deps, cur, vec.normalized(), distance=min(1.6, dist * 0.45))
+                if not hit:
+                    break
+                # 越过近处隔断/门洞墙面向目标推进
+                step = max((loc - cur).length + 0.55, dist * 0.22)
+                cur = cur + vec.normalized() * min(step, dist * 0.45)
+            aim(cur, tgt_vec, lens=lens)
+
+        if space_type == "indoor":
+            eye_z = fmin[2] + max(1.7, min(3.4, dz * 0.28))
+            aim_indoor_clear(
+                Vector((cx + dx * 0.34, cy - dy * 0.34, eye_z)),
+                Vector((cx - dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.38)),
+                lens=22.0,
+            )
+        else:
+            aim(
+                Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90)),
+                Vector((cx, cy, cz * 0.5)),
+                lens=30.0,
+            )
         prev_cam = scene.camera
         scene.camera = cam_obj
 
-        # 无灯光时补柔和默认日光+环境，避免纯黑图
+        # 无灯光时补默认照明：室外补日光，室内补顶棚柔光面灯避免黑图或强日光穿墙
         has_lights = any(o.type == "LIGHT" and not o.hide_render for o in scene.objects)
         if not has_lights:
-            sun_data = bpy.data.lights.new("__REINLAB_CHECK_SUN", type="SUN")
-            sun_data.energy = 3.0
-            sun_obj = bpy.data.objects.new("__REINLAB_CHECK_SUN", sun_data)
-            sun_obj.rotation_euler = (math.radians(55), 0.0, math.radians(35))
-            scene.collection.objects.link(sun_obj)
-            temp_objs.append(sun_obj)
+            if space_type == "indoor":
+                area_data = bpy.data.lights.new("__REINLAB_CHECK_AREA", type="AREA")
+                area_data.energy = max(600.0, dx * dy * 4.0)
+                area_data.size = max(2.0, min(dx, dy) * 0.55)
+                area_obj = bpy.data.objects.new("__REINLAB_CHECK_AREA", area_data)
+                area_obj.location = (cx, cy, fmax[2] - max(0.3, dz * 0.08))
+                scene.collection.objects.link(area_obj)
+                temp_objs.append(area_obj)
+            else:
+                sun_data = bpy.data.lights.new("__REINLAB_CHECK_SUN", type="SUN")
+                sun_data.energy = 3.0
+                sun_obj = bpy.data.objects.new("__REINLAB_CHECK_SUN", sun_data)
+                sun_obj.rotation_euler = (math.radians(55), 0.0, math.radians(35))
+                scene.collection.objects.link(sun_obj)
+                temp_objs.append(sun_obj)
         if scene.world is None:
             w = bpy.data.worlds.new("__REINLAB_CHECK_WORLD")
             w.use_nodes = True
             bg = w.node_tree.nodes.get("Background")
             if bg:
-                bg.inputs[0].default_value = (0.18, 0.22, 0.28, 1.0)
-                bg.inputs[1].default_value = 0.8
+                if space_type == "indoor":
+                    bg.inputs[0].default_value = (0.04, 0.05, 0.08, 1.0)
+                    bg.inputs[1].default_value = 0.25
+                else:
+                    bg.inputs[0].default_value = (0.18, 0.22, 0.28, 1.0)
+                    bg.inputs[1].default_value = 0.8
             scene.world = w
             temp_world = True
-        else:
-            # 已有世界但环境光过暗时补到可见亮度，避免空暗图。
+        elif space_type != "indoor":
+            # 室外已有世界但环境光过暗时补到可见亮度，避免空暗图；室内允许暗场博物馆氛围。
             try:
                 bg = scene.world.node_tree.nodes.get("Background") if scene.world.use_nodes else None
                 if bg and float(bg.inputs[1].default_value) < 0.35:
@@ -229,38 +269,101 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
             scene.render.resolution_x = 640
             scene.render.resolution_y = 360
             scene.render.image_settings.quality = 86
-            tgt = Vector((cx, cy, fmin[2] + dz * 0.42))
-            # 1. 斜向航拍 3/4
-            aim(Vector((cx + radius * 1.45, cy - radius * 1.55, cz + radius * 0.85)), tgt, lens=32.0)
-            scene.render.filepath = quad_paths[0]
-            bpy.ops.render.render(write_still=True)
-            # 2. 90° 顶视总平面（正交投影，直接核查翼体拓扑、间距与栈桥）
-            cam_data.type = "ORTHO"
-            cam_data.ortho_scale = max(dx, dy) * 1.32
-            cam_obj.location = Vector((cx, cy, fmax[2] + max(120.0, radius * 2.2)))
-            cam_obj.rotation_euler = (0.0, 0.0, 0.0)
-            scene.render.filepath = quad_paths[1]
-            bpy.ops.render.render(write_still=True)
-            # 3. 正面低视角平视（核查建筑高度比例与前/海侧巨口）
-            aim(
-                Vector((cx - radius * 0.45, cy - radius * 1.85, max(fmin[2] + 6.0, fmin[2] + dz * 0.55))),
-                tgt,
-                lens=34.0,
-            )
-            scene.render.filepath = quad_paths[2]
-            bpy.ops.render.render(write_still=True)
-            # 4. 背面/对向低视角（专门核查是否把背面封死成实心白盒）
-            aim(
-                Vector((cx + radius * 0.65, cy + radius * 1.85, max(fmin[2] + 8.0, fmin[2] + dz * 0.72))),
-                tgt,
-                lens=34.0,
-            )
-            scene.render.filepath = quad_paths[3]
-            bpy.ops.render.render(write_still=True)
+            if space_type == "indoor":
+                # 1. 室内切顶俯视总平面（临时隐藏屋顶/天花封盖，保留悬吊展品，核查展陈动线与平面布局）
+                ceil_cut = fmin[2] + dz * 0.72
+                keep_tokens = ("ptero", "dino", "trex", "fossil", "skeleton", "exhibit", "wing", "翼龙", "恐龙", "骨架", "化石", "展品")
+                ceil_tokens = ("ceil", "roof", "canopy", "soffit", "顶", "天花", "屋面", "穹顶", "肋梁")
+                for o in scene.objects:
+                    if o.type != "MESH" or o.hide_render or o.name.startswith("__REINLAB_"):
+                        continue
+                    low = o.name.lower()
+                    if any(k in low for k in keep_tokens):
+                        continue
+                    pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+                    oz_min = min(p.z for p in pts)
+                    oz_max = max(p.z for p in pts)
+                    ox_span = max(p.x for p in pts) - min(p.x for p in pts)
+                    oy_span = max(p.y for p in pts) - min(p.y for p in pts)
+                    is_top_shell = oz_min >= ceil_cut or (any(k in low for k in ceil_tokens) and oz_max >= ceil_cut and max(ox_span, oy_span) > min(dx, dy) * 0.35)
+                    if is_top_shell:
+                        o.hide_render = True
+                        hidden_ceil.append(o)
+                cam_data.type = "ORTHO"
+                cam_data.ortho_scale = max(dx, dy) * 1.12
+                cam_obj.location = Vector((cx, cy, fmax[2] + max(40.0, dz * 2.5)))
+                cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+                scene.render.filepath = quad_paths[0]
+                bpy.ops.render.render(write_still=True)
+                for o in hidden_ceil:
+                    o.hide_render = False
+                hidden_ceil.clear()
+
+                # 2. 室内主对角人视广角（22mm，核查核心展岛、吊顶肋梁与墙面灯箱）
+                eye_low = fmin[2] + max(1.65, min(2.4, dz * 0.22))
+                aim_indoor_clear(
+                    Vector((cx + dx * 0.35, cy - dy * 0.35, eye_low)),
+                    Vector((cx - dx * 0.08, cy + dy * 0.08, fmin[2] + dz * 0.38)),
+                    lens=22.0,
+                )
+                scene.render.filepath = quad_paths[1]
+                bpy.ops.render.render(write_still=True)
+
+                # 3. 室内反向对角人视广角（22mm，确保入口/背面展墙与展柜无空白穿帮）
+                aim_indoor_clear(
+                    Vector((cx - dx * 0.35, cy + dy * 0.35, eye_low)),
+                    Vector((cx + dx * 0.08, cy - dy * 0.08, fmin[2] + dz * 0.38)),
+                    lens=22.0,
+                )
+                scene.render.filepath = quad_paths[2]
+                bpy.ops.render.render(write_still=True)
+
+                # 4. 室内挑空夹层俯拍视角（24mm，俯瞰骨架展台、化石墙、展柜与地坪反光）
+                aim_indoor_clear(
+                    Vector((cx - dx * 0.34, cy - dy * 0.34, fmin[2] + dz * 0.55)),
+                    Vector((cx + dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.24)),
+                    lens=24.0,
+                )
+                scene.render.filepath = quad_paths[3]
+                bpy.ops.render.render(write_still=True)
+            else:
+                tgt = Vector((cx, cy, fmin[2] + dz * 0.42))
+                # 1. 斜向航拍 3/4
+                aim(Vector((cx + radius * 1.45, cy - radius * 1.55, cz + radius * 0.85)), tgt, lens=32.0)
+                scene.render.filepath = quad_paths[0]
+                bpy.ops.render.render(write_still=True)
+                # 2. 90° 顶视总平面（正交投影，直接核查翼体拓扑、间距与栈桥）
+                cam_data.type = "ORTHO"
+                cam_data.ortho_scale = max(dx, dy) * 1.32
+                cam_obj.location = Vector((cx, cy, fmax[2] + max(120.0, radius * 2.2)))
+                cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+                scene.render.filepath = quad_paths[1]
+                bpy.ops.render.render(write_still=True)
+                # 3. 正面低视角平视（核查建筑高度比例与前/海侧巨口）
+                aim(
+                    Vector((cx - radius * 0.45, cy - radius * 1.85, max(fmin[2] + 6.0, fmin[2] + dz * 0.55))),
+                    tgt,
+                    lens=34.0,
+                )
+                scene.render.filepath = quad_paths[2]
+                bpy.ops.render.render(write_still=True)
+                # 4. 背面/对向低视角（专门核查是否把背面封死成实心白盒）
+                aim(
+                    Vector((cx + radius * 0.65, cy + radius * 1.85, max(fmin[2] + 8.0, fmin[2] + dz * 0.72))),
+                    tgt,
+                    lens=34.0,
+                )
+                scene.render.filepath = quad_paths[3]
+                bpy.ops.render.render(write_still=True)
 
         scene.camera = prev_cam
         return engine
     finally:
+        for o in hidden_ceil:
+            try:
+                o.hide_render = False
+            except Exception:
+                pass
         for obj in temp_objs:
             bpy.data.objects.remove(obj, do_unlink=True)
         if temp_world and scene.world and scene.world.name == "__REINLAB_CHECK_WORLD":
@@ -362,6 +465,8 @@ def apply_lookdev_preset(scene, preset):
             vs.exposure = 0.05
         elif preset == "blue_hour":
             vs.exposure = 0.15
+        elif preset == "interior":
+            vs.exposure = 0.10
     except Exception:
         pass
 
@@ -417,14 +522,85 @@ def apply_lookdev_preset(scene, preset):
         pass
 
 
+def set_decimate(obj, ratio):
+    """在对象上设置/更新单一 Decimate 修改器，绝不叠加多个 Decimate 造成指数级删面破洞。"""
+    ratio = max(0.002, min(0.98, float(ratio)))
+    mod = obj.modifiers.get("__REINLAB_DECIMATE")
+    if mod is None:
+        mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+    mod.ratio = ratio
+
+
+def is_disconnected_tile_mesh(obj):
+    """检测网格是否由大量互不共顶点的独立面板/瓦片构成（verts/polys >= 2.8）。对这类网格直接 Collapse 会直接删掉整块面板形成透明破洞。"""
+    if obj.type != "MESH" or not obj.data:
+        return False
+    p = len(obj.data.polygons)
+    if p < 60:
+        return False
+    v = len(obj.data.vertices)
+    return (float(v) / float(p)) >= 2.8
+
+
+def weld_sibling_tile_shells(scene):
+    """
+    在代理副本上，把同前缀的互不共顶点分格面板（如 `10 北内翼 菱格铝壳 · 氟碳珍珠铝 00..04`）按前缀合并并焊接缝隙，
+    变成连续水密曲面后再减面，彻底根治分格幕墙被 Collapse 删成 2% 透明洞的问题。
+    """
+    import bmesh
+
+    # 识别同建筑壳体前缀（按 ' · ' 左侧分组，如 '10 北内翼 菱格铝壳'）
+    groups = {}
+    for obj in list(scene.objects):
+        if obj.type != "MESH" or not obj.data or not is_disconnected_tile_mesh(obj):
+            continue
+        low = obj.name.lower()
+        # 跳过纯散点树木/访客/暗色阴缝，它们不该焊成整壳
+        if any(tok in low for tok in ("树", "绿化", "灌木", "访客", "人", "阴缝", "拼缝", "tree", "foliage", "canopy", "crowd", "visitor", "seam", "groove")):
+            continue
+        prefix = obj.name.split("·")[0].strip() if "·" in obj.name else obj.name
+        groups.setdefault(prefix, []).append(obj)
+
+    for prefix, objs in groups.items():
+        if not objs:
+            continue
+        # 仅当同组总面数 >= 200 时焊接（把多色交错面板合为连续表皮再焊接微小缝隙）
+        total_polys = sum(len(o.data.polygons) for o in objs)
+        if total_polys < 200:
+            continue
+        if len(objs) > 1:
+            bpy.ops.object.select_all(action="DESELECT")
+            for o in objs:
+                o.select_set(True)
+            bpy.context.view_layer.objects.active = objs[0]
+            try:
+                bpy.ops.object.join()
+            except Exception:
+                continue
+            target = bpy.context.view_layer.objects.active
+        else:
+            target = objs[0]
+        if not target or target.type != "MESH" or not target.data:
+            continue
+        try:
+            bm = bmesh.new()
+            bm.from_mesh(target.data)
+            # 焊接面板之间 <= 0.45m 的装饰缝隙，使其成为连续水密曲壳，后续减面只降细分不删面板
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.45)
+            bm.to_mesh(target.data)
+            bm.free()
+            target.data.update()
+        except Exception:
+            pass
+
+
 def add_decimate(scene, ratio, min_polys=12):
     ratio = max(0.002, min(0.95, float(ratio)))
     for obj in list(scene.objects):
         if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < min_polys:
             continue
-        mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
-        mod.decimate_type = "COLLAPSE"
-        mod.ratio = ratio
+        set_decimate(obj, ratio)
 
 
 def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
@@ -465,18 +641,76 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
                 pass
             obj.select_set(False)
 
-    # 按面数分配 Decimate 预算；对超高面数场景（如 2,400 万面外部 .blend）允许更低比例快速收敛。
+    # 优先焊接分格曲壳 + 分级非叠加减面：保住主建筑实心曲壳零破洞，优先压掉超高面数的阴缝背板与树冠散件
     cur_tris, _, _ = evaluated_mesh_stats(scene)
     if cur_tris > max_tris and cur_tris > 0:
-        target = float(max_tris) * (0.78 if cur_tris > max_tris * 10 else 0.92)
-        ratio = max(0.001, target / float(cur_tris))
-        min_polys = 64 if cur_tris > max_tris * 15 else 12
-        add_decimate(scene, ratio, min_polys=min_polys)
-    for _ in range(3):
-        preview_tris, _, _ = evaluated_mesh_stats(scene)
-        if preview_tris <= max_tris or preview_tris <= 0:
-            break
-        add_decimate(scene, max(0.001, float(max_tris) * 0.85 / float(preview_tris)), min_polys=4)
+        # 阶段 0：把同前缀交错分格面板（如 菱格铝壳 00..04）合为连续水密曲壳，避免 Collapse 删面板形成透明破洞
+        weld_sibling_tile_shells(scene)
+
+        # 阶段 1：优先处理高面数阴缝背板（表皮后面装饰缝，代理中可直接剔除超大纯阴缝）与重型树冠/人群散件
+        seam_tokens = ("阴缝", "拼缝", "seam", "groove")
+        foliage_tokens = ("树", "绿化", "灌木", "草", "花", "访客", "人群", "tree", "foliage", "canopy", "bush", "grass", "leaf", "crowd", "visitor")
+        for obj in list(scene.objects):
+            if obj.type != "MESH" or not obj.data:
+                continue
+            polys = len(obj.data.polygons)
+            low = obj.name.lower()
+            if polys >= 8000 and any(tok in low for tok in seam_tokens):
+                # 8,000+ 面的纯暗色背板阴缝在轻量化代理中毫无必要，剔除以释放海量预算给主建筑实心表皮
+                bpy.data.objects.remove(obj, do_unlink=True)
+                continue
+            if polys >= 2000 and any(tok in low for tok in foliage_tokens):
+                set_decimate(obj, max(0.03, min(0.18, 900.0 / float(polys))))
+
+        # 阶段 2：按实际评估面数做非叠加平滑收敛（只调整未标记保护的网格比例，绝不二次叠加 Decimate）
+        for step in range(4):
+            preview_tris, _, _ = evaluated_mesh_stats(scene)
+            if preview_tris <= max_tris or preview_tris <= 0:
+                break
+            min_polys = (1800, 400, 64, 12)[step]
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            adj_objs = []
+            adj_eval_tris = 0
+            for obj in scene.objects:
+                if obj.type != "MESH" or not obj.data:
+                    continue
+                if len(obj.data.polygons) < min_polys:
+                    continue
+                eval_obj = obj.evaluated_get(depsgraph)
+                em = eval_obj.to_mesh()
+                try:
+                    t = sum(max(0, len(p.vertices) - 2) for p in em.polygons) if em else 0
+                finally:
+                    eval_obj.to_mesh_clear()
+                if t > 0:
+                    adj_objs.append((obj, t))
+                    adj_eval_tris += t
+            if adj_eval_tris <= 0:
+                continue
+            fixed_tris = max(0, preview_tris - adj_eval_tris)
+            target_total = float(max_tris) * (0.82 if preview_tris > max_tris * 8 else 0.92)
+            # 若固定部分已接近目标，则退到下一档放开 min_polys；否则按精确比例缩放每个可调网格的当前单一 Decimate 系数
+            if target_total <= fixed_tris + 2000 and step < 3:
+                continue
+            scale = max(0.02, min(0.95, max(1000.0, target_total - fixed_tris) / float(adj_eval_tris)))
+            for obj, _t in adj_objs:
+                existing = obj.modifiers.get("__REINLAB_DECIMATE")
+                cur_r = float(existing.ratio) if existing else 1.0
+                # 保护焊接后的大壳体网格（低倍率下限 0.18），避免把主建筑屋面压散
+                floor_r = 0.18 if (step < 2 and not any(tok in obj.name.lower() for tok in foliage_tokens)) else 0.004
+                set_decimate(obj, max(floor_r, cur_r * scale))
+
+    # 强制所有导出材质关闭背面剔除，且把不透明材质设为 OPAQUE（避免 glTF 导出 alphaMode=MASK/BLEND 引起透视异常）
+    for mat in list(bpy.data.materials):
+        try:
+            mat.use_backface_culling = False
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat.use_nodes and mat.node_tree else None
+            alpha_val = float(bsdf.inputs["Alpha"].default_value) if (bsdf and "Alpha" in bsdf.inputs and not bsdf.inputs["Alpha"].is_linked) else 1.0
+            trans_val = float(bsdf.inputs["Transmission Weight"].default_value) if (bsdf and "Transmission Weight" in bsdf.inputs and not bsdf.inputs["Transmission Weight"].is_linked) else 0.0
+            if alpha_val >= 0.98 and trans_val <= 0.05 and hasattr(mat, "blend_method"):
+                mat.blend_method = "OPAQUE"
+        except Exception:
+            pass
 
     # 若外部超大场景含上千个零碎散落件（如 1,600+ 棵独立小灌木/石子）导致减面下限仍略超预算，
     # 仅在代理副本上按体积从小到大裁剪超出前 400 大主体的微小配景（<3m），保住 100% 主建筑并落入网页预算。
@@ -583,7 +817,8 @@ def main():
     bpy.ops.wm.save_as_mainfile(filepath=blend_path, compress=True)
 
     source_tris, min_b, max_b = evaluated_mesh_stats(scene)
-    bounds_three = bounds_to_three(min_b, max_b)
+    hero_min, hero_max = hero_focus_bounds(scene, min_b, max_b)
+    bounds_three = bounds_to_three(hero_min, hero_max)
 
     # 先从全精度原件渲染 check.jpg（开启 --render-quad 时顺带拍 4 视角供多角度视觉自检）
     quad_paths = (
@@ -596,7 +831,7 @@ def main():
         if args.render_quad
         else None
     )
-    engine = render_check_image(scene, min_b, max_b, check_path, quad_paths=quad_paths)
+    engine = render_check_image(scene, min_b, max_b, check_path, quad_paths=quad_paths, space_type=args.space_type)
 
     # 在副本上降精度导出 preview.glb；若超字节上限自动二次降档
     preview_tris, preview_bytes = build_proxy_glb(blend_path, glb_path, args.max_tris, args.max_tex)

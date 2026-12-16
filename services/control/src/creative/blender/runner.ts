@@ -38,6 +38,8 @@ export function enqueueBlenderJob<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export type BlenderLookdevPreset = 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' | 'none';
+export type BlenderSpaceType = 'auto' | 'indoor' | 'outdoor';
+export type ResolvedSpaceType = 'indoor' | 'outdoor';
 
 export type RunBlenderBuildInput = {
   mode: 'create' | 'edit' | 'import';
@@ -47,10 +49,12 @@ export type RunBlenderBuildInput = {
   previewMaxTris?: number;
   previewMaxTex?: number;
   timeoutMs?: number;
-  /** 可选：额外渲染 4 视角（航拍/顶视/正面/背面）用于强模型视觉自检拼图。 */
+  /** 可选：额外渲染 4 视角（室外绕飞 / 室内切顶+内部广角）用于强模型视觉自检拼图。 */
   renderQuad?: boolean;
   /** 可选：固化 AgX 色彩管理与 Compositor Fog Glow 氛围预设（默认 auto）。 */
   lookdev?: BlenderLookdevPreset;
+  /** 可选：空间类型（indoor 将校验与自检相机置于室内并启用切顶俯视）。 */
+  spaceType?: ResolvedSpaceType;
 };
 
 export type RunBlenderBuildResult = {
@@ -223,6 +227,8 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           String(maxTex),
           '--lookdev',
           input.lookdev ?? (input.mode === 'import' ? 'none' : 'auto'),
+          '--space-type',
+          input.spaceType ?? 'outdoor',
           ...(input.renderQuad ? ['--render-quad'] : []),
         ],
         workDir,
