@@ -68,6 +68,8 @@ export type SwarmApiDependencies = {
   swarm: SwarmService;
   /** 精读关联要开一轮精读：只用到内核的 submit。 */
   kernel?: import("../kernel/service").KernelService;
+  /** 持久驱动：确认计划或干预入队后立刻唤醒一拍，读接口不触碰它。 */
+  driver?: import("../swarm/driver").SwarmDriver;
 };
 
 /**
@@ -77,7 +79,10 @@ export type SwarmApiDependencies = {
  * 事件流按 seq 递增给出，前端按 seq 去重；断线重连带最后一条 seq 回来即可。
  */
 export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDependencies) {
-  const { db, swarm, kernel } = dependencies;
+  const { db, swarm, kernel, driver } = dependencies;
+  const wakeDriver = async () => {
+    await driver?.tick?.().catch(() => undefined);
+  };
 
   const runIdOf = (c: { req: { param: (key: string) => string } }) => {
     const runId = c.req.param("id");
@@ -95,8 +100,8 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
   app.get("/v1/swarm/runs/:id", async (c) => {
     const account = c.get("accountId");
     const runId = runIdOf(c);
-    // 快照：打开、刷新、重连都先取它，cursor 之后从 stream 补。
-    return c.json(await swarm.snapshot(account, runId));
+    // 快照只读：不折算事件、不结算回执、不推进运行/动作。
+    return c.json(await swarm.snapshot(account, runId, { readOnly: true }));
   });
 
   app.post("/v1/swarm/runs/:id/plan/confirm", async (c) => {
@@ -106,6 +111,7 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
       const outcome = await swarm.confirmPlan(account, runId, input);
       return { status: 200 as const, body: JSON.parse(JSON.stringify(outcome)) };
     });
+    await wakeDriver();
     return response;
   });
 
@@ -213,7 +219,7 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
   app.get("/v1/swarm/runs/:id/report", async (c) => {
     const account = c.get("accountId");
     const runId = runIdOf(c);
-    return c.json(await swarm.report(account, runId));
+    return c.json(await swarm.report(account, runId, { readOnly: true }));
   });
 
   app.get("/v1/swarm/runs/:id/members/:memberId/log", async (c) => {
@@ -242,11 +248,13 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
   app.post("/v1/swarm/runs/:id/interventions", async (c) => {
     const account = c.get("accountId");
     const runId = runIdOf(c);
-    return mutate(c, db, Intervene, async (_client, input) => {
+    const response = await mutate(c, db, Intervene, async (_client, input) => {
       // 契约 §2：干预返回一个 Intervention；立即是 received，后续状态走事件。
       const outcome = await swarm.createIntervention(account, runId, input);
       return { status: 201 as const, body: JSON.parse(JSON.stringify(outcome.intervention)) };
     });
+    await wakeDriver();
+    return response;
   });
 
   /**
@@ -293,7 +301,9 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
               // 一次一拍可能装不下（回放时常见）：一拍里一直取到取完，
               // 这样从头回放与分页时间线的条数才一致（验收里 47 对 26）。
               for (let round = 0; round < 20; round += 1) {
-                const batch = await swarm.events(account, runId, cursor, 500);
+                const batch = await swarm.events(account, runId, cursor, 500, {
+                  readOnly: true,
+                });
                 events = events.concat(batch);
                 if (batch.length < 500) break;
                 cursor = batch[batch.length - 1].seq;

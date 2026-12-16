@@ -8,6 +8,106 @@ export type Iso = string;
 /** 人民币估算。`known:false` 表示用量未知，`value` 必须为 null，不是 0。 */
 export type Cny = { value: number | null; known: boolean };
 
+// ── Swarm v2 契约与交付（54-swarm-v2-core §2）────────────
+export type SwarmJson = null | boolean | number | string | SwarmJson[] | { [key: string]: SwarmJson };
+/** 本地 JSON Schema 对象：只支持有限深度的 object/array/scalar，拒绝远程引用与可执行扩展。 */
+export type JsonSchema = { [key: string]: SwarmJson };
+export type SwarmAssetKind =
+  | "direct_pdf"
+  | "git_repo"
+  | "captioned_video"
+  | "high_res_image"
+  | "geo_point";
+export type SwarmContract = {
+  version: 2;
+  question: string;
+  context?: SwarmJson;
+  materials?: { ref: string; version?: string }[];
+  mode: "discovery" | "audit" | "supplement";
+  interactionPolicy?: "autonomous" | "confirm_plan";
+  targets?: {
+    targetId: string;
+    label: string;
+    context?: SwarmJson;
+    requiredDimensions?: string[];
+  }[];
+  coverageDimensions: { id: string; label: string; minVerified: number }[];
+  assetRequirements: {
+    id: string;
+    kind: SwarmAssetKind;
+    minCount: number;
+    dimensionId: string;
+    minWidth?: number;
+    minHeight?: number;
+    language?: string;
+  }[];
+  budget: { rounds: number; minutes: number; maxConcurrent: number; maxCny: number };
+  deliverySchema: JsonSchema;
+};
+export type FindingStatus = "verified" | "conflicting" | "insufficient_evidence";
+export type DocHandle = {
+  id: string;
+  title: string;
+  finalUrl: string;
+  fetchedAt: Iso;
+  pageType: "primary_asset" | "article" | "hub_index" | "aggregator" | "paywall" | "code_repo";
+  hash: string;
+  toc: { id: string; title: string }[];
+  candidates: { id: string; kind: string; url: string }[];
+  more: boolean;
+};
+export type Cell = {
+  targetId: string | null;
+  dimensionId: string;
+  required: number;
+  verified: number;
+  assets: { requirementId: string; passed: number; required: number }[];
+  state: "open" | "met" | "conflicting" | "exhausted_not_found";
+  reasons: string[];
+};
+export type GapMatrix = {
+  round: number;
+  seq: number;
+  cells: Cell[];
+  targetsExamined: number;
+  targetsMet: number;
+  targetsTotal: number;
+  primarySources: number;
+  classifiedSources: number;
+  unknownSources: number;
+  newEvidence: number;
+  failedProbes: Record<string, number>;
+};
+export type Lane = {
+  id: string;
+  targetId: string | null;
+  routeIds: string[];
+  taskIds: string[];
+  round: number;
+  state: "queued" | "working" | "checking" | "met" | "blocked" | "exhausted";
+  met: number;
+  total: number;
+  latestReason?: string;
+};
+export type ContractResult = {
+  runId: string;
+  version: number;
+  reportRef: string;
+  evidencePackRef: string;
+  data: SwarmJson | null;
+  gaps: Cell[];
+  schemaErrors: string[];
+  bindings: {
+    pointer: string;
+    targetId: string | null;
+    claimId?: string;
+    claimVersion?: number;
+    status: FindingStatus;
+    evidenceIds: string[];
+    probeIds: string[];
+  }[];
+};
+
 export type Bench =
   | "curriculum"
   | "engineering"
@@ -42,7 +142,8 @@ export type SwarmEndReason =
   | "user_finished"
   | "limit"
   | "cancelled"
-  | "error";
+  | "error"
+  | "user_wrote_disputes";
 
 export type SwarmRun = {
   id: string;
@@ -69,6 +170,12 @@ export type SwarmRun = {
   delegation?: { id: string; fromBench: Bench; fromDossierId: string } | null;
   startedAt: Iso | null;
   endedAt: Iso | null;
+  /** v2 持久驱动元数据（旧 run 没有）。 */
+  driverVersion?: number;
+  contractRevision?: number;
+  barrierCrossedAt?: Iso | null;
+  finishReason?: string | null;
+  finishDeadline?: Iso | null;
 };
 
 // ── 计划（开跑前确认 / 改方向时出新版本）────────────
@@ -77,6 +184,7 @@ export type SwarmRoutePlan = {
   title: string;
   idea: string;
   differsBy: string;
+  targetId?: string | null;
 };
 
 export type SwarmRosterEntry = {
@@ -147,6 +255,9 @@ export type SwarmTask = {
   round: number;
   planVersion: number;
   contractVersion: number | null;
+  /** v2 按目标分工的研究元数据（旧记录可缺）。 */
+  targetId?: string | null;
+  dimensionIds?: string[];
   /** 成员 id。 */
   owner: string | null;
   /** DSH 原生状态，原样。 */
@@ -171,6 +282,8 @@ export type SwarmRoute = {
   approachFamily: string;
   tags: string[];
   state: SwarmRouteState;
+  /** v2 按目标分工时绑定的目标。 */
+  targetId?: string | null;
   /** 当前缺口。 */
   gap?: string;
   blockedReason?: string;
@@ -188,6 +301,14 @@ export type ClaimStatus =
   | "disputed"
   | "falsified"
   | "insufficient";
+
+export type ValidWindow = {
+  from?: Iso;
+  to?: Iso;
+  asOf?: Iso;
+  open?: boolean;
+  reason?: string;
+};
 
 export type Claim = {
   id: string;
@@ -210,6 +331,11 @@ export type Claim = {
   visibility: "lead_reviewers" | "route" | "all";
   /** 负结果 */
   negative?: { searched: string; scope: string; notFound: string } | null;
+  /** v2 研究元数据（旧记录可缺）。 */
+  targetId?: string | null;
+  dimensionIds?: string[];
+  scope?: string | null;
+  validWindow?: ValidWindow | null;
 };
 
 /** 证据是怎么找到的：搜出来的 / 早就知道的网址 / 顺着别的资料里的引用找过去的。 */
@@ -233,6 +359,12 @@ export type Evidence = {
   how: string;
   /** 能跳精读的页码锚点（/v1/... 由前端补前缀）。 */
   readHref?: string;
+  /** v2 凭证与来源判据（旧记录可缺）。 */
+  docId?: string | null;
+  probeId?: string | null;
+  sourceLevel?: string | null;
+  sourceCriterion?: string | null;
+  observedAt?: Iso | null;
 };
 
 export type Review = {
@@ -248,6 +380,10 @@ export type Review = {
   taskId: string;
   /** 核实者自报读没读全原文（17 返工）。否定式结论判 verified 必须是 full。旧记录没有。 */
   readCompleteness?: "full" | "partial" | null;
+  /** v2：本人成员读取回执、结果与冲突双方引用。 */
+  readReceipt?: string | null;
+  outcome?: string | null;
+  conflictRefs?: string[];
 };
 
 // ── 留言板四栏 ────────────────────────────────────
@@ -414,6 +550,11 @@ export type SwarmSnapshot = {
   pendingApprovals: string[];
   /** 快照对应的最后事件 seq。 */
   cursor: number;
+  /** v2 契约与投影（旧 run 可缺）。 */
+  contract?: SwarmContract | null;
+  gapMatrix?: GapMatrix | null;
+  lanes?: Lane[];
+  contractResult?: ContractResult | null;
 };
 
 /** 队员工作记录的一条（`GET /v1/swarm/runs/:id/members/:memberId/log`）。 */

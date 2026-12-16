@@ -113,6 +113,10 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
           kind?: unknown;
           refId?: unknown;
           data?: unknown;
+          targetId?: unknown;
+          dimensionIds?: unknown;
+          scope?: unknown;
+          validWindow?: unknown;
         };
         if (
           (input?.kind !== "task" && input?.kind !== "member") ||
@@ -121,14 +125,45 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
           typeof input.data !== "object"
         )
           throw new ApiFailure("INVALID_INPUT", 400, "登记内容不完整。");
+        const data = input.data as Record<string, unknown>;
+        const field = (key: "targetId" | "dimensionIds" | "scope" | "validWindow") =>
+          input[key] !== undefined ? input[key] : data[key];
+        const targetId = field("targetId");
+        const dimensionIds = field("dimensionIds");
+        const scope = field("scope");
+        const validWindow = field("validWindow");
         return swarm.registerMeta(call.account, call.run, {
           kind: input.kind,
           refId: input.refId,
-          data: input.data as Record<string, unknown>,
+          data,
+          ...(targetId !== undefined ? { targetId } : {}),
+          ...(dimensionIds !== undefined ? { dimensionIds } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(validWindow !== undefined ? { validWindow } : {}),
         });
       }
-      if (call.tool === "submit")
-        return swarm.submitResearch(call.account, call.run, call.args as never);
+      if (call.tool === "submit") {
+        const args = (call.args ?? {}) as Record<string, unknown>;
+        const claim = args.claim && typeof args.claim === "object" ? (args.claim as Record<string, unknown>) : {};
+        const field = (key: "targetId" | "dimensionIds" | "scope" | "validWindow") =>
+          args[key] !== undefined ? args[key] : claim[key];
+        const targetId = field("targetId");
+        const dimensionIds = field("dimensionIds");
+        const scope = field("scope");
+        const validWindow = field("validWindow");
+        return swarm.submitResearch(call.account, call.run, {
+          ...args,
+          ...(targetId !== undefined ? { targetId } : {}),
+          ...(dimensionIds !== undefined ? { dimensionIds } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(validWindow !== undefined ? { validWindow } : {}),
+        } as never);
+      }
+      // v2 契约的资产探针与结构化交付：本批能力尚未接入，显式返回 501。
+      if (call.tool === "probe")
+        return swarm.probeAsset(call.account, call.run, call.args);
+      if (call.tool === "deliver")
+        return swarm.deliverContractResult(call.account, call.run, call.args);
       if (call.tool === "coverage") return swarm.coverage(call.account, call.run);
       if (call.tool === "narrative")
         return swarm.writeNarrative(call.account, call.run, call.args as never);

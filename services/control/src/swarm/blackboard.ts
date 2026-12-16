@@ -8,6 +8,7 @@ import type {
   Review,
   SwarmReport,
   SwarmRoute,
+  ValidWindow,
 } from "@reinlab/contracts";
 
 /** 结论依据（契约里是 Claim["basis"]）。 */
@@ -101,8 +102,18 @@ export function readEvidence(value: unknown): EvidenceInput {
   };
 }
 
-/** 结论的可见范围：前 2 轮独立探索，只对负责人和审查者开放。 */
-export function visibilityFor(round: number): Claim["visibility"] {
+/**
+ * 结论的可见范围：discovery 前 2 轮独立探索只对负责人和审查者开放；
+ * 跨过独立/交叉屏障后、或 audit/supplement 模式下对全队开放。
+ * 旧单参调用保持原语义（前 2 轮 lead_reviewers，之后 all）。
+ */
+export function visibilityFor(
+  round: number,
+  barrierCrossedAt?: string | Date | null,
+  contractMode?: "discovery" | "audit" | "supplement" | string | null,
+): Claim["visibility"] {
+  if (contractMode === "audit" || contractMode === "supplement") return "all";
+  if (barrierCrossedAt) return "all";
   return round <= 2 ? "lead_reviewers" : "all";
 }
 
@@ -284,6 +295,87 @@ export type ClaimInput = {
   basis: Basis;
   claimId?: string | null;
   negative?: Claim["negative"];
+  targetId?: string | null;
+  dimensionIds?: string[];
+  scope?: string | null;
+  validWindow?: ValidWindow | null;
+};
+
+export type ClaimMeta = {
+  targetId?: string | null;
+  dimensionIds?: string[];
+  scope?: string | null;
+  validWindow?: ValidWindow | null;
+};
+
+const readStringList = (value: unknown, limit = 64): string[] => {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const entry of value) {
+    const item = str(entry);
+    if (item && !out.includes(item)) out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+};
+
+const readValidWindow = (value: unknown): ValidWindow | null => {
+  if (value === null || value === undefined) return null;
+  const raw = obj(value);
+  const window: ValidWindow = {};
+  for (const key of ["from", "to", "asOf", "reason"] as const) {
+    const text = str(raw[key]);
+    if (text) window[key] = text.slice(0, 300);
+  }
+  if (typeof raw.open === "boolean") window.open = raw.open;
+  return Object.keys(window).length ? window : null;
+};
+
+const metaFromClaimInput = (claim: ClaimInput): ClaimMeta => {
+  const meta: ClaimMeta = {};
+  if (claim.targetId !== undefined) meta.targetId = claim.targetId;
+  if (claim.dimensionIds !== undefined) meta.dimensionIds = claim.dimensionIds;
+  if (claim.scope !== undefined) meta.scope = claim.scope;
+  if (claim.validWindow !== undefined) meta.validWindow = claim.validWindow;
+  return meta;
+};
+
+const mergeClaimMeta = (claim: Claim, meta: ClaimMeta | undefined): Claim => {
+  if (!meta) return claim;
+  const merged: Claim = { ...claim };
+  if (meta.targetId !== undefined) merged.targetId = meta.targetId;
+  if (meta.dimensionIds !== undefined) merged.dimensionIds = meta.dimensionIds;
+  if (meta.scope !== undefined) merged.scope = meta.scope;
+  if (meta.validWindow !== undefined) merged.validWindow = meta.validWindow;
+  return merged;
+};
+
+const loadClaimMeta = async (
+  client: Client,
+  account: string,
+  runId: string,
+  claimIds?: string[],
+): Promise<Map<string, ClaimMeta>> => {
+  if (claimIds !== undefined && claimIds.length === 0) return new Map();
+  const rows = (
+    await client.query(
+      `select ref_id, data from swarm_meta
+        where account_id=$1 and run_id=$2 and kind='claim'
+          and ($3::text[] is null or ref_id = any($3::text[]))`,
+      [account, runId, claimIds ?? null],
+    )
+  ).rows;
+  const out = new Map<string, ClaimMeta>();
+  for (const row of rows) {
+    const data = obj(row.data);
+    const meta: ClaimMeta = {};
+    if ("targetId" in data) meta.targetId = str(data.targetId);
+    if (Array.isArray(data.dimensionIds)) meta.dimensionIds = readStringList(data.dimensionIds);
+    if ("scope" in data) meta.scope = str(data.scope);
+    if ("validWindow" in data) meta.validWindow = readValidWindow(data.validWindow);
+    out.set(String(row.ref_id), meta);
+  }
+  return out;
 };
 
 export function readClaim(value: unknown): ClaimInput {
@@ -310,6 +402,12 @@ export function readClaim(value: unknown): ClaimInput {
     basis: basis as Basis,
     claimId: str(input.claimId),
     negative,
+    ...(input.targetId !== undefined ? { targetId: str(input.targetId) } : {}),
+    ...(input.dimensionIds !== undefined
+      ? { dimensionIds: readStringList(input.dimensionIds) }
+      : {}),
+    ...(input.scope !== undefined ? { scope: str(input.scope) } : {}),
+    ...(input.validWindow !== undefined ? { validWindow: readValidWindow(input.validWindow) } : {}),
   };
 }
 
@@ -326,6 +424,9 @@ export async function putClaim(
     round: number;
     claim: ClaimInput;
     evidenceIds: string[];
+    /** v2：跨屏障后/非 discovery 结论对全队可见。旧调用不传保持原语义。 */
+    barrierCrossedAt?: string | Date | null;
+    contractMode?: "discovery" | "audit" | "supplement" | string | null;
   },
 ): Promise<{ claim: Claim; created: boolean }> {
   // 结论要么引用至少一条证据，要么明确是负结果（PRD §5：空泛进度不能充当交付）。
@@ -335,7 +436,11 @@ export async function putClaim(
       400,
       "结论要引用至少一条证据（把 evidence 一起交上来），或者写成负结果（找过什么、没找到什么）。",
     );
-  const visibility = visibilityFor(input.round);
+  const visibility = visibilityFor(
+    input.round,
+    input.barrierCrossedAt ?? null,
+    input.contractMode ?? null,
+  );
   let id = input.claim.claimId ?? randomUUID();
   let version = 1;
   if (input.claim.claimId) {
@@ -377,26 +482,38 @@ export async function putClaim(
        values($1,$2,$3,$4,$5)`,
       [input.account, input.runId, id, version, evidenceId],
     );
+  const meta = metaFromClaimInput(input.claim);
+  if (Object.keys(meta).length) {
+    await client.query(
+      `insert into swarm_meta(account_id,run_id,kind,ref_id,data) values($1,$2,'claim',$3,$4)
+       on conflict (account_id,run_id,kind,ref_id)
+       do update set data=swarm_meta.data || excluded.data`,
+      [input.account, input.runId, id, JSON.stringify(meta)],
+    );
+  }
   return {
     created: true,
-    claim: {
-      id,
-      version,
-      text: input.claim.text,
-      conditions: input.claim.conditions,
-      basis: input.claim.basis,
-      status: "candidate",
-      evidenceIds: input.evidenceIds,
-      author: input.member,
-      taskId: input.taskId ?? "",
-      routeId: input.routeId,
-      submissionId: input.submissionId,
-      round: input.round,
-      reviews: [],
-      refuteRounds: 0,
-      visibility,
-      negative: input.claim.negative ?? null,
-    },
+    claim: mergeClaimMeta(
+      {
+        id,
+        version,
+        text: input.claim.text,
+        conditions: input.claim.conditions,
+        basis: input.claim.basis,
+        status: "candidate",
+        evidenceIds: input.evidenceIds,
+        author: input.member,
+        taskId: input.taskId ?? "",
+        routeId: input.routeId,
+        submissionId: input.submissionId,
+        round: input.round,
+        reviews: [],
+        refuteRounds: 0,
+        visibility,
+        negative: input.claim.negative ?? null,
+      },
+      meta,
+    ),
   };
 }
 
@@ -418,7 +535,8 @@ export async function loadClaim(
     )
   ).rows[0];
   if (!row) throw new ApiFailure("CLAIM_NOT_FOUND", 404, "这条结论不存在。");
-  return claimRow(row);
+  const meta = await loadClaimMeta(client, account, runId, [claimId]);
+  return mergeClaimMeta(claimRow(row), meta.get(claimId));
 }
 
 /** 一条结论当前的核实绑定（门禁只认版本相等的）。 */
@@ -538,8 +656,14 @@ export async function latestClaims(
     const key = String(review.claim_id);
     reviewsByClaim.set(key, [...(reviewsByClaim.get(key) ?? []), String(review.id)]);
   }
+  const claimMeta = await loadClaimMeta(
+    client,
+    account,
+    runId,
+    rows.map((row) => String(row.id)),
+  );
   const claims = rows.map((claim) => ({
-    ...claim,
+    ...mergeClaimMeta(claim, claimMeta.get(claim.id)),
     evidenceIds: byKey.get(`${claim.id}:${claim.version}`) ?? [],
     reviews: reviewsByClaim.get(claim.id) ?? [],
   }));

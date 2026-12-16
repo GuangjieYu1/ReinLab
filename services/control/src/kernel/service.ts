@@ -189,6 +189,7 @@ export class KernelService {
       prompt?: string;
       mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
+      dispatchKey?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
@@ -210,9 +211,14 @@ export class KernelService {
       prompt?: string;
       mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
+      dispatchKey?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
+    const dispatchKey =
+      typeof options.dispatchKey === "string" && options.dispatchKey.trim() !== ""
+        ? options.dispatchKey.trim()
+        : undefined;
     const prepared = await db.withAccount(account, async (client) => {
       const run = (
         await client.query(
@@ -221,6 +227,21 @@ export class KernelService {
         )
       ).rows[0];
       if (!run) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
+      // 外部稳定派发键：同一键重入（重复派发或崩溃恢复）直接返回已有 turn，绝不重复起内核进程。
+      if (dispatchKey) {
+        const existingTurn = (
+          await client.query(
+            "select session_id from dsh_turn where account_id=$1 and run_id=$2 and dispatch_key=$3 limit 1",
+            [account, runId, dispatchKey],
+          )
+        ).rows[0];
+        if (existingTurn)
+          return {
+            duplicate: true as const,
+            dossierId: String(run.dossier_id),
+            sessionId: String(existingTurn.session_id),
+          };
+      }
       if (!ACTIVE_SESSION_STATE.has(run.state))
         throw new ApiFailure("RUN_NOT_STARTABLE", 409, "该运行已结束，无法重新开始。");
       const dossierId = run.dossier_id as string;
@@ -282,8 +303,8 @@ export class KernelService {
         [runId, account, process.pid],
       );
       await client.query(
-        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state) values($1,$2,$3,$4,'running')",
-        [account, dossierId, runId, sessionId],
+        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state,dispatch_key) values($1,$2,$3,$4,'running',$5)",
+        [account, dossierId, runId, sessionId, dispatchKey ?? null],
       );
       const chosenPaper =
         typeof input.chosenPaperId === "string" && input.chosenPaperId !== "";
@@ -295,6 +316,7 @@ export class KernelService {
         prompt: typeof options.prompt === "string" && options.prompt ? options.prompt : message,
       });
       return {
+        duplicate: false as const,
         dossierId,
         sessionId,
         // 这一轮随消息带来的参考图：只在第一轮带（追补那轮不重复烧图）。
@@ -318,7 +340,27 @@ export class KernelService {
                     : "clarify",
         ...(options.mode === "creative" ? { role: creativeRoleOf(input.role) } : {}),
       };
+    }).catch(async (error: unknown) => {
+      // 并发派发时由唯一索引兜底：只有确实是同一 dispatchKey 的已有 turn 才幂等返回。
+      if (!dispatchKey || (error as { code?: unknown } | null)?.code !== "23505") throw error;
+      const existingTurn = await db
+        .withAccount(account, async (client) =>
+          (
+            await client.query(
+              "select session_id from dsh_turn where account_id=$1 and run_id=$2 and dispatch_key=$3 limit 1",
+              [account, runId, dispatchKey],
+            )
+          ).rows[0],
+        )
+        .catch(() => undefined);
+      if (!existingTurn) throw error;
+      return {
+        duplicate: true as const,
+        dossierId: "",
+        sessionId: String(existingTurn.session_id),
+      };
     });
+    if (prepared.duplicate) return { runId, sessionId: prepared.sessionId, resume: true };
 
     const launchModel = await this.dependencies.resolveLaunchModel?.(account, runId).catch(() => null);
     const plan = launchPlan({
@@ -461,10 +503,24 @@ export class KernelService {
       })
       : null;
 
+    let lastFailureDetail: string | undefined;
     const handle = executeRun(
       {
         factory: this.dependencies.factory,
         onEvent: async (event) => {
+          // 从 turn/end 的失败原因里留一份实际错误详情（402 / QUOTA / restore / max-tokens），
+          // 万一 pipeline 只给到简短 code，轮次回调也能把真实原因交给群研分类。
+          if (prepared.mode === "swarm" && event.type === "turn/end") {
+            const reason = (event.data as { reason?: Record<string, unknown> } | undefined)?.reason;
+            if (reason && typeof reason === "object" && reason.kind && reason.kind !== "completed") {
+              const failure = (reason.error ?? {}) as Record<string, unknown>;
+              const detail = [failure.code, failure.message, failure.status]
+                .filter((part) => part !== undefined && part !== null && String(part).trim() !== "")
+                .map(String)
+                .join("：");
+              if (detail) lastFailureDetail = detail;
+            }
+          }
           // 「档案变动：…」是系统替这一轮加的上下文：记录和显示上单独成一条，
           // 不和用户自己说的话混在同一个气泡里。
           const state = prepared.mode === "creative"
@@ -600,10 +656,15 @@ export class KernelService {
           prepared.sessionId = sessionId;
         },
         onState: async (state, detail) => {
+          const eventDetail = state === "failed" ? lastFailureDetail : undefined;
+          const actualDetail =
+            detail && eventDetail && !detail.includes(eventDetail) && !eventDetail.includes(detail)
+              ? `${detail}：${eventDetail}`
+              : detail ?? eventDetail;
           await db.withAccount(account, async (client) => {
             await client.query(
               "update dsh_turn set state=$2, error_code=$3, ended_at=now() where run_id=$1 and state='running'",
-              [runId, state, detail ?? null],
+              [runId, state, actualDetail ?? null],
             );
             // 这一轮结束了，但还有等用户处理的请求时任务没结束：记成 waiting，
             // 把执行段让出去，等人回答后再按同一会话续上。
@@ -688,11 +749,11 @@ export class KernelService {
             // 别让页面一直显示「运行中」。正常结束才走 onTurnEnd 的续跑判断。
             if (state !== "completed")
               void this.swarm
-                .onLeadTurnFailed(account, runId, state, detail)
+                .onLeadTurnFailed(account, runId, state, actualDetail)
                 .catch(() => undefined);
             setTimeout(() => {
               void this.swarm
-                ?.onTurnEnd(account, runId, state, detail)
+                ?.onTurnEnd(account, runId, state, actualDetail)
                 .catch(() => undefined);
             }, 1200);
           }

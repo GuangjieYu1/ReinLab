@@ -8,9 +8,12 @@ import {
   confirmDelegation,
   createDelegation,
   decideDelegation,
+  dispatchDelegation,
   getDelegation,
   listDelegations,
 } from "../swarm/delegation";
+import { validateSwarmContract } from "../swarm/contract";
+import type { SwarmDriver } from "../swarm/driver";
 import { createDossier, noteToDossier } from "../dossier/service";
 import { MIN_MINUTES, MIN_ROUNDS, type SwarmService } from "../swarm/service";
 import type { KernelService } from "../kernel/service";
@@ -52,6 +55,7 @@ export type DelegationApiExtras = {
   models?: ModelService;
   exploreStorage?: ExploreStorage;
   publishExplore?: (account: string, outcome: OpsOutcome) => void;
+  driver?: SwarmDriver;
 };
 
 export type ExploreSwarmBridge = {
@@ -258,6 +262,8 @@ export function registerDelegationApi(
     snapshot: Awaited<ReturnType<SwarmService["snapshot"]>>,
     createdAt: string,
   ) => {
+    // v2 运行由 SwarmDriver 唯一驱动：旧探索自动放行/补催/唤醒/收尾绝不插手。
+    if ((snapshot.run.driverVersion ?? 0) >= 2) return;
     const st = getDrive(runId);
     const planVersion = snapshot.plan?.version ?? snapshot.run.planVersion;
     const latest = await latestKernelEvent(account, runId).catch(() => ({ action: "", ageMs: 0 }));
@@ -400,14 +406,22 @@ export function registerDelegationApi(
             clearPoller(key);
             return;
           }
+          if ((item.driverVersion ?? 0) >= 2) {
+            clearPoller(key);
+            return;
+          }
           const snap = await swarm.snapshot(account, item.runId).catch(() => null);
           if (!snap) return;
+          if ((snap.run.driverVersion ?? 0) >= 2) {
+            clearPoller(key);
+            return;
+          }
           await driveExploreRun(account, item.runId, snap, item.createdAt);
           await refreshResultCard(db, swarm, account, item.id).catch(() => undefined);
           const after = await swarm.snapshot(account, item.runId).catch(() => snap);
           if (SWARM_TERMINAL_STATES.has(after.run.state)) {
             const st = getDrive(item.runId);
-            if (!st.briefRequested && (after.claims.length > 0 || after.report?.body)) {
+            if (!st.briefRequested && (after.claims.length > 0 || after.report?.narrative)) {
               st.briefRequested = true;
               await ensureExploreBrief(account, item.id, false).catch(() => undefined);
             }
@@ -427,7 +441,7 @@ export function registerDelegationApi(
       fromDossierId: z.string().uuid(),
       toBench: z.literal("research").default("research"),
       mode: z.literal("swarm").default("swarm"),
-      question: z.string().min(2).max(2000),
+      question: z.string().min(2).max(2000).optional(),
       background: z.string().max(8000).optional(),
       materials: z
         .array(z.object({ ref: z.string().min(1), version: z.string().optional() }).strict())
@@ -435,26 +449,97 @@ export function registerDelegationApi(
         .optional(),
       expected: z.string().max(2000).optional(),
       constraints: z.string().max(2000).optional(),
+      contract: z.unknown().optional(),
     })
     .strict();
 
   app.post("/v1/delegations", async (c) => {
     const key = c.req.header("idempotency-key") ?? c.req.header("Idempotency-Key") ?? "";
     const account = c.get("accountId");
+    // 预读一份用于识别 v2 契约：自主契约在单事务 dispatchDelegation 里直接接单并唤醒驱动。
+    const rawBody = await c.req.raw
+      .clone()
+      .json()
+      .catch(() => undefined);
+    const shape = Create.safeParse(rawBody);
+    const maybeContract =
+      shape.success && shape.data.contract !== undefined
+        ? validateSwarmContract(shape.data.contract)
+        : undefined;
+    if (maybeContract && (maybeContract.interactionPolicy ?? "autonomous") !== "confirm_plan") {
+      if (!key || !/^[-A-Za-z0-9_.:]{1,200}$/.test(key))
+        throw new ApiFailure("IDEMPOTENCY_KEY_REQUIRED", 400, "写入请求需要有效的 Idempotency-Key。");
+      if (!shape.success) throw new ApiFailure("INVALID_INPUT", 400, "请求字段不符合要求，请检查输入。");
+      const input = shape.data;
+      const dispatched = await dispatchDelegation(
+        db,
+        account,
+        {
+          fromBench: input.fromBench,
+          fromDossierId: input.fromDossierId,
+          question: input.question ?? maybeContract.question,
+          background: input.background,
+          materials: input.materials,
+          expected: input.expected,
+          constraints: input.constraints,
+          contract: maybeContract,
+          idempotencyKey: key,
+        },
+        {
+          createDossier: async (client, acct, dossierInput) => {
+            const dossier = await createDossier(client, acct, dossierInput, "page");
+            return { id: String(dossier.id) };
+          },
+          createRun: async (client, acct, runInput) => {
+            const created = await swarm.createRun(
+              client,
+              acct,
+              runInput.dossierId,
+              runInput.question,
+              {
+                contract: runInput.contract ?? maybeContract,
+                autoPlan: true,
+                enqueueStart: false,
+              },
+            );
+            return { runId: created.runId };
+          },
+        },
+      );
+      await extras?.driver?.tick?.().catch(() => undefined);
+      const view = await getDelegation(db, account, dispatched.delegationId);
+      return c.json(
+        {
+          ...view,
+          id: view.id,
+          delegationId: view.id,
+          researchDossierId: dispatched.researchDossierId,
+          runId: dispatched.runId,
+          runState: view.runState ?? "running",
+          driverVersion: view.driverVersion ?? 2,
+        },
+        201,
+      );
+    }
+    if (shape.success && shape.data.contract === undefined && !shape.data.question)
+      throw new ApiFailure("INVALID_INPUT", 400, "请求需要 question 或 contract。");
     return mutate(c, db, Create, async (_client, input) => {
+      if (input.contract === undefined && !input.question)
+        throw new ApiFailure("INVALID_INPUT", 400, "请求需要 question 或 contract。");
       const created = await createDelegation(
         db,
         account,
         {
           fromBench: input.fromBench,
           fromDossierId: input.fromDossierId,
-          question: input.question,
+          ...(input.question !== undefined ? { question: input.question } : {}),
           background: input.background,
           materials: input.materials ?? [],
           expected: input.expected,
           constraints: input.constraints,
+          ...(input.contract !== undefined ? { contract: input.contract } : {}),
         },
-        key || input.question.slice(0, 60),
+        key || (input.question ?? "contract").slice(0, 60),
       );
       return { status: 201 as const, body: JSON.parse(JSON.stringify(created)) };
     });
@@ -464,12 +549,50 @@ export function registerDelegationApi(
     const account = c.get("accountId");
     const id = z.string().uuid().safeParse(c.req.param("id"));
     if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
+    const before = await getDelegation(db, account, id.data).catch(() => null);
+    const rawContract = (before?.request as { contract?: unknown } | null)?.contract;
+    if (rawContract !== undefined && rawContract !== null) {
+      const contract = validateSwarmContract(rawContract);
+      const autonomous = (contract.interactionPolicy ?? "autonomous") !== "confirm_plan";
+      const dispatched = await dispatchDelegation(db, account, id.data, {
+        createDossier: async (client, acct, input) => {
+          const dossier = await createDossier(client, acct, input, "page");
+          return { id: String(dossier.id) };
+        },
+        createRun: async (client, acct, runInput) => {
+          const created = await swarm.createRun(
+            client,
+            acct,
+            runInput.dossierId,
+            runInput.question,
+            {
+              contract: runInput.contract ?? contract,
+              autoPlan: autonomous,
+              enqueueStart: false,
+            },
+          );
+          return { runId: created.runId };
+        },
+      });
+      await extras?.driver?.tick?.().catch(() => undefined);
+      const view = await getDelegation(db, account, id.data).catch(() => null);
+      return c.json({
+        delegationId: dispatched.delegationId,
+        researchDossierId: dispatched.researchDossierId,
+        runId: dispatched.runId,
+        ...(view ? { state: view.state, runState: view.runState ?? null } : {}),
+      });
+    }
     const outcome = await confirmDelegation(
       db,
       account,
       id.data,
-      async (researchDossierId, question) => {
-        const started = await swarm.start(account, researchDossierId, question);
+      async (researchDossierId, prompt, info, firstStart) => {
+        if (info?.runId) {
+          const started = await swarm.begin(account, info.runId, prompt, !firstStart);
+          return { runId: started.runId };
+        }
+        const started = await swarm.start(account, researchDossierId, prompt);
         return { runId: started.runId };
       },
       async (client, acct, input) => {
@@ -478,7 +601,8 @@ export function registerDelegationApi(
       },
     );
     const view = await getDelegation(db, account, id.data).catch(() => null);
-    if (view?.fromBench === "exploration") ensurePoller(account, id.data);
+    if (view?.fromBench === "exploration" && (view.driverVersion ?? 0) < 2)
+      ensurePoller(account, id.data);
     return c.json(outcome);
   });
 
@@ -494,10 +618,8 @@ export function registerDelegationApi(
         items.push(item);
         continue;
       }
-      const snap = await swarm.snapshot(account, item.runId).catch(() => null);
-      if (snap && item.fromBench === "exploration" && !SWARM_TERMINAL_STATES.has(snap.run.state)) {
-        ensurePoller(account, item.id);
-      }
+      // 读接口只做只读快照，不启动任何驱动/poller，也不折算/推进运行。
+      const snap = await swarm.snapshot(account, item.runId, { readOnly: true }).catch(() => null);
       const snapClaims = snap?.claims?.slice(0, 10).map((cl) => ({ id: cl.id, text: cl.text.slice(0, 220), status: cl.status })) ?? [];
       const snapEvidence = snap?.evidence?.slice(0, 10).map((ev) => ({
         id: ev.id,
@@ -511,7 +633,8 @@ export function registerDelegationApi(
           : false;
       items.push({
         ...item,
-        swarmState: snap?.run.state ?? null,
+        runState: snap?.run.state ?? item.runState ?? null,
+        swarmState: snap?.run.state ?? item.runState ?? null,
         swarm: snap
           ? {
               state: snap.run.state,
@@ -620,9 +743,7 @@ export function registerDelegationApi(
     const account = c.get("accountId");
     const id = z.string().uuid().safeParse(c.req.param("id"));
     if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
-    const view = await getDelegation(db, account, id.data);
-    // 有结果就核一次结果卡：内容没变不动版本，变了才更新同一张卡（B17①②）。
-    if (view.runId) await refreshResultCard(db, swarm, account, id.data).catch(() => undefined);
+    // 查看严格只读：不刷新结果卡、不升版本、不驱动运行。
     return c.json(await getDelegation(db, account, id.data));
   });
 
@@ -673,8 +794,12 @@ export function registerDelegationApi(
         db,
         input.account,
         created.id,
-        async (researchDossierId, question) => {
-          const started = await swarm.start(input.account, researchDossierId, question);
+        async (researchDossierId, prompt, info, firstStart) => {
+          if (info?.runId) {
+            const started = await swarm.begin(input.account, info.runId, prompt, !firstStart);
+            return { runId: started.runId };
+          }
+          const started = await swarm.start(input.account, researchDossierId, prompt);
           return { runId: started.runId };
         },
         async (client, acct, dossierInput) => {
@@ -705,7 +830,8 @@ export function registerDelegationApi(
               claimsCount = snap.claims.length;
               evidenceCount = snap.evidence.length;
               runState = snap.run.state;
-              const repText = (snap.report as { text?: string; body?: string } | null)?.text ?? (snap.report as { body?: string } | null)?.body;
+              const rep = snap.report;
+              const repText = rep?.narrative ?? rep?.answer;
               if (repText) reportExcerpt = repText.slice(0, 1200);
             }
           }

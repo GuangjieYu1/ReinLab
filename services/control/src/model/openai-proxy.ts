@@ -3,9 +3,59 @@
  * 由控制面按 run 解析供应商、解密 key、转发并记用量。
  * key 不出宿主；路由只接受 run token。
  */
+import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
 import { normalizeProviderBase } from "../settings/service";
+
+export type OpenAiSpendGuard = {
+  reserve: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    /** 已知峰值费率算出的预留；未知价格时为 null/省略，由 spendGuard 决定是否兜底或拒绝。 */
+    reservedCny?: number | null;
+    inputTokensUpper: number;
+    outputTokensUpper: number;
+  }) => Promise<unknown>;
+  settle: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    known: boolean;
+    actualCny: number | null;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+  release: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+};
+
+const MAX_OUTPUT_TOKENS_FALLBACK = 4096;
+
+function estimateOpenAiReservation(
+  price: { input: number; output: number; cacheRead: number | null } | null,
+  body: string,
+  outputTokensUpper: number,
+): { reservedCny: number | null; inputTokensUpper: number; outputTokensUpper: number } {
+  const inputTokensUpper = Math.ceil(body.length / 3) + 1500;
+  const outputTokens =
+    Number.isSafeInteger(outputTokensUpper) && outputTokensUpper > 0
+      ? outputTokensUpper
+      : MAX_OUTPUT_TOKENS_FALLBACK;
+  if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.output))
+    return { reservedCny: null, inputTokensUpper, outputTokensUpper: outputTokens };
+  const reservedCny = (inputTokensUpper * price.input + outputTokens * price.output) / 1_000_000;
+  if (!Number.isFinite(reservedCny) || reservedCny < 0)
+    return { reservedCny: null, inputTokensUpper, outputTokensUpper: outputTokens };
+  return { reservedCny: Number(reservedCny.toFixed(6)), inputTokensUpper, outputTokensUpper: outputTokens };
+}
 
 export type OpenAiProxyDeps = {
   auth: KernelAuth;
@@ -24,6 +74,8 @@ export type OpenAiProxyDeps = {
     cacheReadTokens: number | null; cacheWriteTokens: number | null; costCny: string | null;
     purpose: "planning" | "vision" | null;
   }) => Promise<void>;
+  /** 费用预留/结算钩子：不传时完全保持旧行为。 */
+  spendGuard?: OpenAiSpendGuard;
 };
 
 const tokenOf = (request: Request) => {
@@ -90,6 +142,83 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       return c.json({ error: { code: "MODEL_PROTOCOL_UNSUPPORTED", message: `这个供应商是 ${resolved.api}，不能走 OpenAI 代理。` } }, 400);
     if (!resolved.apiKey) return c.json({ error: { code: "PROVIDER_KEY_MISSING", message: "这个供应商没有可用的 key。" } }, 503);
     const body = JSON.stringify({ ...parsed, model: resolved.modelId });
+    const guard = deps.spendGuard;
+    const requestKey = guard ? `model:${randomUUID()}` : "";
+    let reservation: unknown;
+    let guardSettled = false;
+    const guardBase = () => ({
+      account: claims.account,
+      dossier: claims.dossier,
+      run: claims.run,
+      requestKey,
+      ...(reservation !== undefined ? { reservation } : {}),
+    });
+    const settleGuard = async (
+      usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number } | undefined,
+      costHint: string | null,
+    ) => {
+      if (!guard || guardSettled) return;
+      guardSettled = true;
+      const known = usage !== undefined && costHint !== null;
+      try {
+        await guard.settle({
+          ...guardBase(),
+          known,
+          actualCny: known ? Number(costHint) : null,
+        });
+      } catch {
+        // 结算失败不影响已返回的响应。
+      }
+    };
+    const releaseGuard = async () => {
+      if (!guard || guardSettled) return;
+      guardSettled = true;
+      try {
+        await guard.release(guardBase());
+      } catch {
+        // 释放失败不影响响应。
+      }
+    };
+    if (guard) {
+      const declaredMax = [
+        parsed.max_output_tokens,
+        parsed.max_tokens,
+        parsed.max_completion_tokens,
+      ]
+        .filter(
+          (value): value is number =>
+            typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+        )
+        .reduce((max, value) => Math.max(max, value), MAX_OUTPUT_TOKENS_FALLBACK);
+      const estimate = estimateOpenAiReservation(resolved.price, body, declaredMax);
+      try {
+        const result = await guard.reserve({
+          account: claims.account,
+          dossier: claims.dossier,
+          run: claims.run,
+          requestKey,
+          reservedCny: estimate.reservedCny,
+          inputTokensUpper: estimate.inputTokensUpper,
+          outputTokensUpper: estimate.outputTokensUpper,
+        });
+        const denied =
+          result === false ||
+          (result !== null &&
+            typeof result === "object" &&
+            ((result as { allowed?: unknown }).allowed === false ||
+              (result as { code?: unknown }).code === "BUDGET_EXCEEDED"));
+        if (denied)
+          throw Object.assign(new Error("本次群研预算不足，无法预留这次模型调用的费用。"), {
+            code: "BUDGET_EXCEEDED",
+          });
+        reservation = result;
+      } catch (error) {
+        const message =
+          String((error as Error)?.message ?? error).trim() ||
+          "本次群研预算不足，无法预留这次模型调用的费用。";
+        return c.json({ error: { code: "BUDGET_EXCEEDED", message }, code: "BUDGET_EXCEEDED", message }, 402);
+      }
+    }
     const base = normalizeProviderBase(resolved.baseURL);
     const path = resolved.api === "openai-responses" ? "/responses" : "/chat/completions";
     const target = new URL(base.endsWith("/v1") ? base + path : base + "/v1" + path);
@@ -108,24 +237,33 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
     try {
       response = await fetch(upstream.clone());
     } catch (error) {
+      await releaseGuard();
       return c.json({ error: { code: "MODEL_UPSTREAM_UNAVAILABLE", message: String((error as Error).message).slice(0, 200) } }, 503);
     }
+    if (!response.ok) await releaseGuard();
     const headers = new Headers();
     headers.set("content-type", response.headers.get("content-type") ?? "application/json");
     headers.set("cache-control", "no-store");
-    if (!response.body) return new Response(null, { status: response.status, headers });
+    if (!response.body) {
+      if (response.ok) await settleGuard(undefined, null);
+      else await releaseGuard();
+      return new Response(null, { status: response.status, headers });
+    }
     const streamed = (response.headers.get("content-type") ?? "").includes("event-stream") || parsed.stream === true;
     if (!streamed) {
       const text = await response.text();
       const usage = extractOpenAiUsage(text);
+      const cost = usage ? costOf(resolved.price, usage) : null;
       await deps.record({
         account: claims.account, dossier: claims.dossier, run: claims.run,
         provider: resolved.api === "openai-responses" ? "openai-responses" : "openai-chat",
         model: resolved.modelId, known: Boolean(usage),
         inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
         cacheReadTokens: usage?.cacheReadTokens ?? null, cacheWriteTokens: null,
-        costCny: costOf(resolved.price, usage ?? {}), purpose: kind === "chat" ? "planning" : "planning",
+        costCny: cost, purpose: kind === "chat" ? "planning" : "planning",
       });
+      if (response.ok) await settleGuard(usage, cost);
+      else await releaseGuard();
       return new Response(text, { status: response.status, headers });
     }
     const decoder = new TextDecoder();
@@ -138,14 +276,17 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       async flush() {
         captured += decoder.decode();
         const usage = extractOpenAiUsage(captured);
+        const cost = usage ? costOf(resolved.price, usage) : null;
         await deps.record({
           account: claims.account, dossier: claims.dossier, run: claims.run,
           provider: resolved.api === "openai-responses" ? "openai-responses" : "openai-chat",
           model: resolved.modelId, known: Boolean(usage),
           inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
           cacheReadTokens: usage?.cacheReadTokens ?? null, cacheWriteTokens: null,
-          costCny: costOf(resolved.price, usage ?? {}), purpose: kind === "chat" ? "planning" : "planning",
+          costCny: cost, purpose: kind === "chat" ? "planning" : "planning",
         });
+        if (response.ok) await settleGuard(usage, cost);
+        else await releaseGuard();
       },
     });
     return new Response(response.body.pipeThrough(transform), { status: response.status, headers });

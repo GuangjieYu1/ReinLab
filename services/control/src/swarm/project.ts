@@ -43,7 +43,13 @@ export type FoldContext = {
 };
 
 /** 插件在建任务时登记的研究语义（不靠负责人在描述里写对）。 */
-export type TaskMeta = { routeId?: string | null; parentId?: string | null; kind?: string | null };
+export type TaskMeta = {
+  routeId?: string | null;
+  parentId?: string | null;
+  kind?: string | null;
+  targetId?: string | null;
+  dimensionIds?: string[];
+};
 /** 插件在建成员时登记的角色与显示名。 */
 export type MemberMeta = { role?: string | null; label?: string | null; routeId?: string | null };
 
@@ -492,6 +498,10 @@ export async function projectEvents(
           "synthesis",
           "other",
         ]);
+        const metaTarget = str(meta?.targetId);
+        const metaDimensions = arr(meta?.dimensionIds)
+          .map((entry) => str(entry))
+          .filter((entry): entry is string => Boolean(entry));
         const board = (str(task.status) ?? "pending") as SwarmTask["board"];
         const dependsOn = arr(task.blockedBy).map(String);
         const blockedBy = dependsOn.filter((dep) => state.tasks.get(dep)?.board !== "completed");
@@ -517,6 +527,14 @@ export async function projectEvents(
           round: prior?.round ?? context.round,
           planVersion: prior?.planVersion ?? context.planVersion,
           contractVersion: hints.contractVersion ?? prior?.contractVersion ?? null,
+          ...(metaTarget !== null || prior?.targetId !== undefined
+            ? { targetId: metaTarget ?? prior?.targetId ?? null }
+            : {}),
+          ...(meta?.dimensionIds !== undefined
+            ? { dimensionIds: metaDimensions }
+            : prior?.dimensionIds !== undefined
+              ? { dimensionIds: prior.dimensionIds }
+              : {}),
           owner: ownerName,
           board,
           state: taskState(board, blockedBy.length > 0),

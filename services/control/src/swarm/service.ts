@@ -19,10 +19,20 @@ import type {
   SwarmTask,
   BoardPost,
   Cny,
+  SwarmContract,
 } from "@reinlab/contracts";
 import { ApiFailure } from "../api/errors";
 import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
+import { planFromContract } from "./contract";
+import {
+  cancelPendingActions,
+  classifyError,
+  enqueueAction,
+  evaluateSoftWatermark,
+  MAX_ACTION_RETRIES,
+  type SwarmAction,
+} from "./driver";
 import { buildCoverage, coverageGaps } from "./coverage";
 import { labelOf, loadFold, projectEvents } from "./project";
 import {
@@ -89,24 +99,66 @@ const TERMINAL = new Set<SwarmRunState>([
   "failed",
 ]);
 
+type SwarmKernel = {
+  submit(
+    account: string,
+    runId: string,
+    options?: {
+      newSession?: boolean;
+      prompt?: string;
+      mode?: "assist" | "explore" | "swarm" | "creative";
+      model?: string;
+      dispatchKey?: string;
+    },
+  ): Promise<{ runId: string; sessionId: string; resume: boolean }>;
+  isLive(runId: string): boolean;
+  queuePrompt: KernelService["queuePrompt"];
+  cancel: KernelService["cancel"];
+};
+
 export type SwarmDeps = {
   db: Database;
-  kernel: KernelService;
+  kernel: SwarmKernel;
   /** 内核用的模型名：名册要显示真实模型，而不是页面猜的。 */
   model: string;
   /** 控制面进程的启动时刻：用来认出「这次运行是上一个进程留下的」。 */
   processStartedAt?: number;
 };
 
+type PlanBounds = {
+  minRounds?: number;
+  minMinutes?: number;
+  defaultRounds?: number;
+  defaultMinutes?: number;
+  maxRounds?: number;
+  maxMinutes?: number;
+};
+
 /** 计划里路线最少要有的样子；负责人给的不合乎契约就拒绝，不替它编。 */
-function readPlan(value: unknown): SwarmPlan {
+function readPlan(value: unknown, bounds: PlanBounds = {}): SwarmPlan {
   const plan = (value ?? {}) as Partial<SwarmPlan>;
   const routes = Array.isArray(plan.routes) ? plan.routes : [];
   const roster = Array.isArray(plan.roster) ? plan.roster : [];
   if (!plan.question || typeof plan.question !== "string") throw new ApiFailure("SWARM_PLAN_INVALID", 400, "计划缺少研究问题。");
   if (!routes.length) throw new ApiFailure("SWARM_PLAN_INVALID", 400, "计划里至少要有一条路线。");
-  const rounds = Number(plan.limits?.rounds ?? MIN_ROUNDS);
-  const minutes = Number(plan.limits?.minutes ?? MIN_MINUTES);
+  const minRounds = bounds.minRounds ?? MIN_ROUNDS;
+  const minMinutes = bounds.minMinutes ?? MIN_MINUTES;
+  const rawRounds = Number(plan.limits?.rounds ?? bounds.defaultRounds ?? minRounds);
+  const rawMinutes = Number(plan.limits?.minutes ?? bounds.defaultMinutes ?? minMinutes);
+  const rounds = Number.isSafeInteger(rawRounds) && rawRounds >= minRounds ? rawRounds : minRounds;
+  const minutes = Number.isSafeInteger(rawMinutes) && rawMinutes >= minMinutes ? rawMinutes : minMinutes;
+  if (bounds.maxRounds !== undefined && rounds > bounds.maxRounds)
+    throw new ApiFailure(
+      "SWARM_PLAN_INVALID",
+      400,
+      `计划的轮数不能超过契约上限 ${bounds.maxRounds} 轮。`,
+    );
+  if (bounds.maxMinutes !== undefined && minutes > bounds.maxMinutes)
+    throw new ApiFailure(
+      "SWARM_PLAN_INVALID",
+      400,
+      `计划的时长不能超过契约上限 ${bounds.maxMinutes} 分钟。`,
+    );
   return {
     version: 0,
     question: plan.question,
@@ -126,10 +178,7 @@ function readPlan(value: unknown): SwarmPlan {
           ...(Array.isArray(entry?.routeIds) ? { routeIds: entry.routeIds.map(String) } : {}),
         }))
       : defaultRoster(),
-    limits: {
-      rounds: Number.isSafeInteger(rounds) && rounds >= MIN_ROUNDS ? rounds : MIN_ROUNDS,
-      minutes: Number.isSafeInteger(minutes) && minutes >= MIN_MINUTES ? minutes : MIN_MINUTES,
-    },
+    limits: { rounds, minutes },
     needsConfirm: true,
   };
 }
@@ -170,6 +219,13 @@ type RunRow = {
   narrative?: string | null;
   /** 上次「覆盖提醒」时的「提到但没查」数量（D2 去重水位）。 */
   coverage_mentioned?: number | null;
+  /** v2 契约与持久驱动元数据（旧 run 默认 0 / null）。 */
+  contract?: SwarmContract | null;
+  contract_revision?: number;
+  driver_version?: number;
+  barrier_crossed_at?: Date | string | null;
+  finish_reason?: string | null;
+  finish_deadline?: Date | string | null;
 };
 
 /** 一条运行的研究投影：所有接口都从这里算，页面不自己推断。 */
@@ -190,6 +246,13 @@ export class SwarmService {
     account: string,
     dossierId: string,
     question: string,
+    options?: {
+      contract?: SwarmContract;
+      driverVersion?: number;
+      autoPlan?: boolean;
+      /** 自动开跑时是否在这里入队 start:v1；委托接单会自己入队统一的 start 动作。 */
+      enqueueStart?: boolean;
+    },
   ): Promise<{ runId: string; existing: boolean }> {
     const row = (
       await client.query(
@@ -201,22 +264,122 @@ export class SwarmService {
     ).rows[0];
     if (row) return { runId: String(row.run_id), existing: true };
     const runId = randomUUID();
+    const contract = options?.contract;
+    const driverVersion = options?.driverVersion ?? (contract ? 2 : 0);
+    const autonomous = contract
+      ? (contract.interactionPolicy ?? "autonomous") !== "confirm_plan"
+      : false;
+    // 契约自动接单只用于 autonomous；confirm_plan 保留澄清/确认流程（autoPlan 可显式预生成计划）。
+    const autoPlan = contract ? autonomous || options?.autoPlan === true : false;
+    const budgetCny = contract ? contract.budget.maxCny : 1;
     await client.query(
       `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
-       values($1,$2,$3,'bench-swarm','swarm',$4,'queued',1,$5)`,
-      [runId, account, dossierId, randomUUID(), JSON.stringify({ query: question })],
+       values($1,$2,$3,'bench-swarm','swarm',$4,'queued',$5,$6)`,
+      [
+        runId,
+        account,
+        dossierId,
+        randomUUID(),
+        budgetCny,
+        JSON.stringify({ query: question }),
+      ],
     );
-    await client.query(
-      `insert into swarm_run(account_id,run_id,dossier_id,question,state)
-       values($1,$2,$3,$4,'clarifying')`,
-      [account, runId, dossierId, question],
-    );
+    if (contract) {
+      const rounds = contract.budget.rounds;
+      const minutes = contract.budget.minutes;
+      const startRunning = autonomous;
+      const crossImmediately =
+        startRunning && (contract.mode === "audit" || contract.mode === "supplement");
+      const state = startRunning ? "running" : autoPlan ? "awaiting_confirm" : "clarifying";
+      const planVersion = autoPlan ? 1 : 0;
+      const now = new Date();
+      await client.query(
+        `insert into swarm_run(account_id,run_id,dossier_id,question,state,phase,round,plan_version,
+           limit_rounds,limit_minutes,state_reason,contract,contract_revision,driver_version,
+           barrier_crossed_at,started_at,active_since)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,$14,$15,$16)`,
+        [
+          account,
+          runId,
+          dossierId,
+          question,
+          state,
+          crossImmediately ? "cross" : "independent",
+          startRunning ? 1 : 0,
+          planVersion,
+          rounds,
+          minutes,
+          autoPlan && !autonomous ? "等你确认计划" : null,
+          JSON.stringify(contract),
+          driverVersion,
+          crossImmediately ? now : null,
+          startRunning ? now : null,
+          startRunning ? now : null,
+        ],
+      );
+      if (autoPlan) {
+        const generated = planFromContract(contract);
+        const document: SwarmPlan = {
+          ...generated,
+          version: 1,
+          roster: generated.roster.map((entry) => ({
+            ...entry,
+            model: entry.model || this.dependencies.model,
+          })),
+          needsConfirm: !autonomous,
+        };
+        await client.query(
+          `insert into swarm_plan(account_id,run_id,version,document,needs_confirm,confirmed_at)
+           values($1,$2,1,$3,$4,case when $4 then null else now() end)`,
+          [account, runId, JSON.stringify(document), !autonomous],
+        );
+        for (const route of document.routes)
+          await this.insertApproach(client, account, runId, route);
+        if (autonomous && options?.enqueueStart !== false)
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: "start:v1",
+            kind: "start",
+            payload: { planVersion: 1 },
+          });
+      }
+    } else {
+      await client.query(
+        `insert into swarm_run(account_id,run_id,dossier_id,question,state)
+         values($1,$2,$3,$4,'clarifying')`,
+        [account, runId, dossierId, question],
+      );
+    }
     await client.query(
       `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
        values($1,$2,$3,'run',$4,'control')`,
       [account, runId, dossierId, JSON.stringify(await this.runOf(client, account, runId))],
     );
     return { runId, existing: false };
+  }
+
+  /** 建一条路线登记；v2 契约路线把 targetId 记在 tags 里，快照按计划路线也带出 targetId。 */
+  private async insertApproach(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    route: SwarmPlan["routes"][number],
+  ): Promise<void> {
+    await client.query(
+      `insert into swarm_approach(account_id,run_id,route_id,title,idea,approach_family,tags,state)
+       values($1,$2,$3,$4,$5,$6,$7,'active')
+       on conflict (account_id,run_id,route_id) do nothing`,
+      [
+        account,
+        runId,
+        route.id,
+        route.title,
+        route.idea,
+        route.idea.slice(0, 40),
+        JSON.stringify(route.targetId ? [route.targetId] : []),
+      ],
+    );
   }
 
   /** 起负责人会话进入澄清；同一档案已有未结束的群研时返回它，不新开。 */
@@ -283,7 +446,8 @@ export class SwarmService {
       await client.query(
         `select run_id,dossier_id,question,state,phase,round,plan_version,limit_rounds,limit_minutes,
                 active_ms,active_since,members_used,kickoff_at,lead_session,projected_seq,
-                state_reason,end_reason,delegation,started_at,ended_at,redirect_pending,narrative,coverage_mentioned
+                state_reason,end_reason,delegation,started_at,ended_at,redirect_pending,narrative,coverage_mentioned,
+                contract,contract_revision,driver_version,barrier_crossed_at,finish_reason,finish_deadline
            from swarm_run where account_id=$1 and run_id=$2`,
         [account, runId],
       )
@@ -351,6 +515,15 @@ export class SwarmService {
       delegation: row.delegation ?? null,
       startedAt: row.started_at ? row.started_at.toISOString() : null,
       endedAt: row.ended_at ? row.ended_at.toISOString() : null,
+      driverVersion: Number(row.driver_version ?? 0),
+      contractRevision: Number(row.contract_revision ?? 0),
+      barrierCrossedAt: row.barrier_crossed_at
+        ? new Date(row.barrier_crossed_at).toISOString()
+        : null,
+      finishReason: row.finish_reason ?? null,
+      finishDeadline: row.finish_deadline
+        ? new Date(row.finish_deadline).toISOString()
+        : null,
     };
   }
 
@@ -365,8 +538,9 @@ export class SwarmService {
     const runs = await this.dependencies.db.withAccountSnapshot(account, async (client) => {
       const rows = (
         await client.query(
-          `select s.run_id,s.question,s.state,s.round,s.plan_version,s.limit_rounds,s.limit_minutes,
+          `select s.run_id,s.question,s.state,s.phase,s.round,s.plan_version,s.limit_rounds,s.limit_minutes,
                   s.active_ms,s.active_since,s.members_used,s.state_reason,s.end_reason,s.started_at,s.ended_at,
+                  s.driver_version,s.contract_revision,s.barrier_crossed_at,s.finish_reason,s.finish_deadline,
                   coalesce(u.unknown_requests,0)::int unknown_requests,
                   coalesce(u.requests,0)::int requests,
                   u.known_cny::text known_cny,
@@ -398,7 +572,10 @@ export class SwarmService {
           dossierId,
           question: String(row.question),
           state: row.state as SwarmRunState,
-          phase: Number(row.round) >= 3 ? ("cross" as const) : ("independent" as const),
+          phase:
+            row.phase === "cross" || Number(row.round) >= 3
+              ? ("cross" as const)
+              : ("independent" as const),
           round: Number(row.round),
           planVersion: Number(row.plan_version),
           limits: { rounds: Number(row.limit_rounds), minutes: Number(row.limit_minutes) },
@@ -416,6 +593,15 @@ export class SwarmService {
           ...(row.end_reason ? { endReason: row.end_reason as SwarmRun["endReason"] } : {}),
           startedAt: row.started_at ? new Date(row.started_at).toISOString() : null,
           endedAt: row.ended_at ? new Date(row.ended_at).toISOString() : null,
+          driverVersion: Number(row.driver_version ?? 0),
+          contractRevision: Number(row.contract_revision ?? 0),
+          barrierCrossedAt: row.barrier_crossed_at
+            ? new Date(row.barrier_crossed_at).toISOString()
+            : null,
+          finishReason: row.finish_reason ?? null,
+          finishDeadline: row.finish_deadline
+            ? new Date(row.finish_deadline).toISOString()
+            : null,
         } satisfies SwarmRun;
       });
     });
@@ -486,10 +672,23 @@ export class SwarmService {
     runId: string,
     input: unknown,
   ): Promise<{ version: number }> {
-    const plan = readPlan(input);
     return this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId);
       if (TERMINAL.has(row.state)) throw new ApiFailure("RUN_ENDED", 409, "这次群研已经结束。");
+      const driverManaged = Number(row.driver_version ?? 0) >= 2 && !!row.contract;
+      const plan = readPlan(
+        input,
+        driverManaged
+          ? {
+              minRounds: 1,
+              minMinutes: 1,
+              defaultRounds: row.contract!.budget.rounds,
+              defaultMinutes: row.contract!.budget.minutes,
+              maxRounds: row.contract!.budget.rounds,
+              maxMinutes: row.contract!.budget.minutes,
+            }
+          : {},
+      );
       const version = row.plan_version + 1;
       // 改方向之后给前端比差异用：上一版和新版各改了什么（契约 §1 diffFrom）。
       const previous = (
@@ -558,6 +757,7 @@ export class SwarmService {
     runId: string,
     input: { planVersion: number; limits?: { rounds?: number; minutes?: number } },
   ): Promise<{ run: SwarmRun }> {
+    let driverStartEnqueued = false;
     const outcome = await this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId);
       if (row.plan_version !== input.planVersion) {
@@ -569,21 +769,45 @@ export class SwarmService {
       }
       if (row.state !== "awaiting_confirm")
         throw new ApiFailure("PLAN_NOT_PENDING", 409, "这次群研现在不在等确认计划。");
+      const driverManaged = Number(row.driver_version ?? 0) >= 2 && !!row.contract;
       const rounds = Number(input.limits?.rounds ?? row.limit_rounds);
       const minutes = Number(input.limits?.minutes ?? row.limit_minutes);
-      if (!Number.isSafeInteger(rounds) || rounds < MIN_ROUNDS)
-        throw new ApiFailure("LIMIT_TOO_LOW", 400, `轮数不能低于 ${MIN_ROUNDS} 轮。`);
-      if (!Number.isSafeInteger(minutes) || minutes < MIN_MINUTES)
-        throw new ApiFailure("LIMIT_TOO_LOW", 400, `时长不能低于 ${MIN_MINUTES} 分钟。`);
+      const minRounds = driverManaged ? 1 : MIN_ROUNDS;
+      const minMinutes = driverManaged ? 1 : MIN_MINUTES;
+      if (!Number.isSafeInteger(rounds) || rounds < minRounds)
+        throw new ApiFailure("LIMIT_TOO_LOW", 400, `轮数不能低于 ${minRounds} 轮。`);
+      if (!Number.isSafeInteger(minutes) || minutes < minMinutes)
+        throw new ApiFailure("LIMIT_TOO_LOW", 400, `时长不能低于 ${minMinutes} 分钟。`);
+      if (driverManaged) {
+        const contract = row.contract!;
+        if (rounds > contract.budget.rounds)
+          throw new ApiFailure(
+            "LIMIT_ABOVE_CONTRACT",
+            400,
+            `轮数不能超过契约上限 ${contract.budget.rounds} 轮。`,
+          );
+        if (minutes > contract.budget.minutes)
+          throw new ApiFailure(
+            "LIMIT_ABOVE_CONTRACT",
+            400,
+            `时长不能超过契约上限 ${contract.budget.minutes} 分钟。`,
+          );
+      }
       await client.query(
         `update swarm_plan set confirmed_at=now() where account_id=$1 and run_id=$2 and version=$3`,
         [account, runId, row.plan_version],
       );
+      const crossNow =
+        driverManaged &&
+        !row.barrier_crossed_at &&
+        (row.contract!.mode === "audit" || row.contract!.mode === "supplement");
       await client.query(
         `update swarm_run set state='running', round=1, limit_rounds=$3, limit_minutes=$4,
+           phase=case when $5 then 'cross' else phase end,
+           barrier_crossed_at=case when $5 then now() else barrier_crossed_at end,
            started_at=coalesce(started_at, now()), active_since=now(), state_reason=null, updated_at=now()
          where account_id=$1 and run_id=$2`,
-        [account, runId, rounds, minutes],
+        [account, runId, rounds, minutes, crossNow],
       );
       // 用户点确认时负责人可能刚说完「还在待确认」：那句在当时不算错，但用户读到就过期了。
       // 确认落库之后立刻补一条系统说明，别让人以为卡住了（E8）。
@@ -622,21 +846,28 @@ export class SwarmService {
           )
         ).rowCount;
         if (!existing)
-          await client.query(
-            `insert into swarm_approach(account_id,run_id,route_id,title,idea,approach_family,tags,state)
-             values($1,$2,$3,$4,$5,$6,'[]','active')`,
-            [account, runId, route.id, route.title, route.idea, route.idea.slice(0, 40)],
-          );
+          await this.insertApproach(client, account, runId, route);
         await this.emitSimple(client, account, runId, "route", {
           id: route.id,
           title: route.title,
           idea: route.idea,
           approachFamily: route.idea.slice(0, 40),
-          tags: [],
+          tags: route.targetId ? [route.targetId] : [],
           state: "active",
+          ...(route.targetId ? { targetId: route.targetId } : {}),
           taskIds: [],
           memberIds: [],
         } satisfies SwarmRoute);
+      }
+      if (driverManaged) {
+        await enqueueAction(client, {
+          account,
+          runId,
+          key: `start:v${row.plan_version}`,
+          kind: "start",
+          payload: { planVersion: row.plan_version },
+        });
+        driverStartEnqueued = true;
       }
       return { plan };
     });
@@ -647,6 +878,7 @@ export class SwarmService {
     // 开跑指令只发一次：真实验收里确认与「继续」并发，同一句「用户已确认计划」
     // 进了两遍（时间线 seq 5806、5807），一个运行同时跑两回合，后一条把前一条的
     // handle 顶掉，于是「结束」停不住团队。
+    if (driverStartEnqueued) return { run: await this.run(account, runId) };
     const kickoff = kickoffPrompt(outcome.plan);
     let started = false;
     for (let attempt = 0; attempt < 8 && !started; attempt += 1) {
@@ -686,6 +918,8 @@ export class SwarmService {
     account: string,
     row: RunRow,
   ): Promise<RunRow> {
+    // v2 由 SwarmDriver 接管恢复，快照读取绝不能把在途运行误标成 paused。
+    if (Number(row.driver_version ?? 0) >= 2) return row;
     if (this.recovered.has(row.run_id)) return row;
     this.recovered.add(row.run_id);
     const startedAt = this.dependencies.processStartedAt;
@@ -707,7 +941,8 @@ export class SwarmService {
          where account_id=$1 and run_id=$2
          returning run_id,dossier_id,question,state,phase,round,plan_version,limit_rounds,limit_minutes,
            active_ms,active_since,members_used,projected_seq,state_reason,end_reason,delegation,
-           started_at,ended_at`,
+           started_at,ended_at,contract,contract_revision,driver_version,barrier_crossed_at,
+           finish_reason,finish_deadline`,
         [account, row.run_id],
       )
     ).rows[0] as RunRow;
@@ -798,6 +1033,12 @@ export class SwarmService {
   async project(account: string, runId: string): Promise<number> {
     const { db } = this.dependencies;
     return db.withAccount(account, async (client) => {
+      // 同一运行可能同时被内核回调与页面快照触发折算：先锁运行行，
+      // 后到的请求会看到已推进的 projected_seq，避免同一批 DSH 事件重复投影。
+      await client.query(
+        "select run_id from swarm_run where account_id=$1 and run_id=$2 for update",
+        [account, runId],
+      );
       let row = await this.row(client, account, runId);
       row = await this.recoverIfInterrupted(client, account, row);
       // 快到额度：一回合可能跑很久（负责人一次派完所有任务），不能等他这一轮结束
@@ -812,7 +1053,9 @@ export class SwarmService {
                where account_id=$1 and run_id=$2 and state='running'
                returning run_id,dossier_id,question,state,phase,round,plan_version,limit_rounds,limit_minutes,
                  active_ms,active_since,members_used,kickoff_at,lead_session,projected_seq,
-                 state_reason,end_reason,delegation,started_at,ended_at`,
+                 state_reason,end_reason,delegation,started_at,ended_at,
+                 redirect_pending,narrative,coverage_mentioned,contract,contract_revision,driver_version,
+                 barrier_crossed_at,finish_reason,finish_deadline`,
               [
                 account,
                 runId,
@@ -882,12 +1125,18 @@ export class SwarmService {
 
   // ── 快照 / 时间线 / 事件 ───────────────────────────
 
-  async snapshot(account: string, runId: string): Promise<SwarmSnapshot> {
-    await this.project(account, runId);
-    // 加人卡批准之后：真的多出队员才算「已执行」（B12：回执按实际写）。
-    await this.settleAddMembers(account, runId).catch(() => undefined);
-    // 送达确认：对方会话里真的出现了这条消息，才把「已排队」改成「已送到」。
-    await this.settleDeliveries(account, runId).catch(() => undefined);
+  async snapshot(
+    account: string,
+    runId: string,
+    options: { readOnly?: boolean } = {},
+  ): Promise<SwarmSnapshot> {
+    if (!options.readOnly) {
+      await this.project(account, runId);
+      // 加人卡批准之后：真的多出队员才算「已执行」（B12：回执按实际写）。
+      await this.settleAddMembers(account, runId).catch(() => undefined);
+      // 送达确认：对方会话里真的出现了这条消息，才把「已排队」改成「已送到」。
+      await this.settleDeliveries(account, runId).catch(() => undefined);
+    }
     return this.dependencies.db.withAccountSnapshot(account, async (client) => {
       const row = await this.row(client, account, runId);
       const run = await this.runOf(client, account, runId);
@@ -927,7 +1176,18 @@ export class SwarmService {
       const now = Date.now();
       const members = [...fold.members.values()];
       // 开跑前也要有负责人这一行（E5）：DSH 不给负责人成员事件，按负责人会话补上。
-      if (!members.some((member) => member.id === "lead") && row.lead_session)
+      const leadSession =
+        row.lead_session ??
+        (
+          await client.query(
+            `select session_id from dsh_session
+              where account_id=$1 and dossier_id=$2 and mode='swarm'
+              order by created_at desc limit 1`,
+            [account, row.dossier_id],
+          )
+        ).rows[0]?.session_id ??
+        null;
+      if (!members.some((member) => member.id === "lead") && leadSession)
         members.unshift({
           id: "lead",
           role: "lead",
@@ -936,7 +1196,7 @@ export class SwarmService {
           model: this.dependencies.model,
           context: "fresh",
           state: live ? "running" : "idle",
-          sessionId: String(row.lead_session),
+          sessionId: String(leadSession),
         });
       for (const member of members) {
         if (member.state === "failed" || member.state === "creating") continue;
@@ -998,6 +1258,7 @@ export class SwarmService {
           ...(approach?.reopenReason ?? settled?.reopenReason
             ? { reopenReason: approach?.reopenReason ?? settled?.reopenReason }
             : {}),
+          ...(route.targetId ? { targetId: route.targetId } : {}),
           taskIds: tasksOf(route.id),
           memberIds: membersOf(route.id),
         };
@@ -1027,6 +1288,7 @@ export class SwarmService {
         coverage: report?.coverage ?? null,
         pendingApprovals: approvals,
         cursor,
+        contract: row.contract ?? null,
       } satisfies SwarmSnapshot;
     });
   }
@@ -1059,8 +1321,9 @@ export class SwarmService {
     runId: string,
     after: number,
     limit = 200,
+    options: { readOnly?: boolean } = {},
   ): Promise<{ seq: number; at: string; runId: string; dossierId: string; type: string; data: unknown }[]> {
-    await this.project(account, runId);
+    if (!options.readOnly) await this.project(account, runId);
     const rows = await this.dependencies.db.withAccountSnapshot(account, async (client) => {
       const run = await this.row(client, account, runId);
       const events = await client.query(
@@ -1203,6 +1466,289 @@ export class SwarmService {
     }));
   }
 
+  // ── v2 结算辅助 ───────────────────────────────────
+
+  /** 契约交互策略：只有显式 confirm_plan 才挂起等用户；旧无契约 run 也按非 autonomous 处理。 */
+  private isAutonomous(row: RunRow): boolean {
+    const contract = row.contract;
+    return !!contract && (contract.interactionPolicy ?? "autonomous") !== "confirm_plan";
+  }
+
+  /** 已花费用：取 usage_record 与费用预留两者较大值，避免同一笔双重计数。 */
+  private async spentCny(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+  ): Promise<number> {
+    const usage = (
+      await client.query(
+        "select coalesce(sum(cost_cny),0)::text known_cny from usage_record where run_id=$1",
+        [runId],
+      )
+    ).rows[0] as { known_cny?: string | number } | undefined;
+    const holds = (
+      await client.query(
+        `select coalesce(sum(
+                  case
+                    when state='settled' then coalesce(actual_cny, reserved_cny)
+                    when state in ('reserved','unknown') then reserved_cny
+                    else 0
+                  end
+                ), 0)::text committed_cny
+           from swarm_spend_hold where account_id=$1 and run_id=$2`,
+        [account, runId],
+      )
+    ).rows[0] as { committed_cny?: string | number } | undefined;
+    return Math.max(Number(usage?.known_cny ?? 0), Number(holds?.committed_cny ?? 0));
+  }
+
+  private async claimSettlementCounts(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+  ): Promise<{
+    claims: Claim[];
+    pending: Claim[];
+    verifiedCount: number;
+    disputed: number;
+  }> {
+    const claims = await latestClaims(client, account, runId, { limit: 200 });
+    const pending = claims.filter(
+      (claim) =>
+        claim.status === "candidate" ||
+        claim.status === "awaiting_refute" ||
+        claim.status === "awaiting_verify" ||
+        claim.status === "disputed" ||
+        claim.status === "insufficient",
+    );
+    const verifiedCount = Number(
+      (
+        await client.query(
+          `select count(*)::int n from swarm_claim c
+            where c.account_id=$1 and c.run_id=$2
+              and c.verified_version = c.version and c.status='verified'
+              and c.version = (select max(c2.version) from swarm_claim c2
+                                where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)`,
+          [account, runId],
+        )
+      ).rows[0]?.n ?? 0,
+    );
+    const disputed = Number(
+      (
+        await client.query(
+          `select count(*)::int n from swarm_claim
+            where account_id=$1 and run_id=$2 and version=(
+              select max(version) from swarm_claim c2
+               where c2.account_id=$1 and c2.run_id=$2 and c2.id=swarm_claim.id
+            ) and status in ('disputed','falsified')`,
+          [account, runId],
+        )
+      ).rows[0]?.n ?? 0,
+    );
+    return { claims, pending, verifiedCount, disputed };
+  }
+
+  private async createDivergenceCard(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+  ): Promise<void> {
+    const claims = (await latestClaims(client, account, row.run_id, { limit: 50 }))
+      .filter((claim) => claim.status === "disputed" || claim.status === "falsified")
+      .slice(0, 8);
+    if (!claims.length) return;
+    await createSwarmCard(client, {
+      account,
+      runId: row.run_id,
+      dossierId: row.dossier_id,
+      kind: "swarm_divergence",
+      title: "报告前还有分歧",
+      payload: {
+        claims: claims.map((claim) => ({
+          id: claim.id,
+          text: claim.text.slice(0, 200),
+          sides: [
+            `主张：${claim.text.slice(0, 160)}`,
+            `反驳：${(claim.statusReason ?? "这一版还有未解决的反驳").slice(0, 160)}`,
+          ],
+        })),
+      },
+    });
+  }
+
+  /** 统一结算入口：写状态/原因/结束时间，终态时收尾名册任务路线，必要时建分歧卡。 */
+  private async finalizeRunState(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+    decision: {
+      state: SwarmRunState;
+      endReason?: SwarmRun["endReason"] | null;
+      reason: string;
+      createDivergenceCard?: boolean;
+      finishReason?: string | null;
+    },
+  ): Promise<RunRow> {
+    const terminal = TERMINAL.has(decision.state);
+    await client.query(
+      `update swarm_run set state=$3, state_reason=$4, end_reason=$5,
+         active_since=null,
+         finish_reason=coalesce($7, finish_reason),
+         ended_at=case when $6 then coalesce(ended_at, now()) else ended_at end,
+         updated_at=now()
+       where account_id=$1 and run_id=$2`,
+      [
+        account,
+        row.run_id,
+        decision.state,
+        decision.reason,
+        decision.endReason ?? null,
+        terminal,
+        decision.finishReason ?? null,
+      ],
+    );
+    if (terminal) await this.settleTerminal(client, account, row.run_id, decision.reason);
+    if (decision.createDivergenceCard)
+      await this.createDivergenceCard(client, account, row);
+    return this.row(client, account, row.run_id);
+  }
+
+  /** 按本轮实际产出决定收尾状态：answered 且无分歧 → done/answered；autonomous 有分歧 → partial。 */
+  private buildSettlement(
+    row: RunRow,
+    counts: { claims: Claim[]; pending: Claim[]; verifiedCount: number; disputed: number },
+    flags: {
+      answered: boolean;
+      allBlocked: boolean;
+      outOfTime?: boolean;
+      outOfRounds?: boolean;
+      hardLimit?: boolean;
+    },
+  ): {
+    state: SwarmRunState;
+    endReason: SwarmRun["endReason"];
+    reason: string;
+    createDivergenceCard: boolean;
+  } {
+    const autonomous = this.isAutonomous(row);
+    const disputed = counts.disputed > 0;
+    const head =
+      counts.verifiedCount > 0
+        ? `已核实 ${counts.verifiedCount} 条，还有 ${counts.pending.length} 条候选/待核实`
+        : counts.pending.length > 0
+          ? `没有通过核实的结论，${counts.pending.length} 条仍是候选或待核实`
+          : "这一轮没有交出可核实的结论";
+    const reason = disputed
+      ? autonomous
+        ? `${head}；有 ${counts.disputed} 条实证分歧，按部分完成交付（冲突双方保留在报告中）`
+        : `${head}；报告前还有分歧，先看你决定按「有争议」写入还是再查一轮`
+      : flags.answered
+        ? `问题已回答并通过核实（${counts.verifiedCount} 条）`
+        : flags.allBlocked
+          ? `${head}；剩余路线全部阻塞，没有实质新机制`
+          : flags.outOfTime
+            ? `到达 ${row.limit_minutes} 分钟：${head}`
+            : flags.outOfRounds
+              ? `${head}；到达 ${row.limit_rounds} 轮`
+              : flags.hardLimit
+                ? `${head}；到达预算上限`
+                : head;
+    if (flags.answered && !disputed)
+      return { state: "done", endReason: "answered", reason, createDivergenceCard: false };
+    if (disputed) {
+      const endReason: SwarmRun["endReason"] = flags.answered
+        ? "answered"
+        : flags.allBlocked
+          ? "all_blocked"
+          : "limit";
+      if (autonomous)
+        return { state: "partial", endReason, reason, createDivergenceCard: false };
+      return {
+        state: "awaiting_review",
+        endReason,
+        reason,
+        createDivergenceCard: true,
+      };
+    }
+    const endReason: SwarmRun["endReason"] = flags.allBlocked
+      ? "all_blocked"
+      : "limit";
+    const unresolved =
+      Number(row.driver_version ?? 0) >= 2 &&
+      flags.allBlocked &&
+      counts.verifiedCount === 0 &&
+      counts.claims.length === 0;
+    return {
+      state: unresolved ? "unresolved" : "partial",
+      endReason: Number(row.driver_version ?? 0) >= 2 ? endReason : flags.allBlocked ? "limit" : "limit",
+      reason,
+      createDivergenceCard: false,
+    };
+  }
+
+  private userFinishDecision(
+    row: RunRow,
+    counts: { pending: Claim[]; verifiedCount: number; disputed: number },
+  ): {
+    state: SwarmRunState;
+    endReason: SwarmRun["endReason"];
+    reason: string;
+    createDivergenceCard: boolean;
+  } {
+    const pendingCount = counts.pending.length;
+    const reason =
+      counts.verifiedCount > 0
+        ? `你结束了这次群研：已核实 ${counts.verifiedCount} 条，另有 ${pendingCount} 条候选/有争议；已交付的产出保留。`
+        : pendingCount > 0
+          ? `你结束了这次群研：${pendingCount} 条结论没有通过核实，仍是候选；已交付的产出保留。`
+          : "你结束了这次群研；已交付的产出保留。";
+    return {
+      state: "partial",
+      endReason: "user_finished",
+      reason,
+      createDivergenceCard: counts.disputed > 0 && !this.isAutonomous(row),
+    };
+  }
+
+  /** finishing 状态下本地结算（回合结束或收尾超时）：不再推进下一轮。 */
+  private async settleFinishing(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+  ): Promise<RunRow> {
+    if (TERMINAL.has(row.state)) return row;
+    await this.settleTiming(client, account, row);
+    const counts = await this.claimSettlementCounts(client, account, row.run_id);
+    const finishReason = row.finish_reason ?? "user_finished";
+    const auto =
+      finishReason === "answered" ||
+      finishReason === "all_blocked" ||
+      finishReason === "limit";
+    const active = Number(
+      (
+        await client.query(
+          "select active_ms from swarm_run where account_id=$1 and run_id=$2",
+          [account, row.run_id],
+        )
+      ).rows[0]?.active_ms ?? 0,
+    );
+    const outOfTime = active >= Number(row.limit_minutes) * 60_000;
+    const outOfRounds = Number(row.round) >= Number(row.limit_rounds);
+    const decision = auto
+      ? this.buildSettlement(row, counts, {
+          answered: finishReason === "answered",
+          allBlocked: finishReason === "all_blocked",
+          outOfTime: finishReason === "limit" && outOfTime,
+          outOfRounds: finishReason === "limit" && outOfRounds,
+          hardLimit: finishReason === "limit" && !outOfTime && !outOfRounds,
+        })
+      : this.userFinishDecision(row, counts);
+    const updated = await this.finalizeRunState(client, account, row, decision);
+    await this.emitReport(client, account, row.run_id, row.plan_version, decision.reason);
+    await this.emitRun(client, account, row.run_id);
+    return updated;
+  }
+
   async createIntervention(
     account: string,
     runId: string,
@@ -1218,6 +1764,7 @@ export class SwarmService {
       throw new ApiFailure("INTERVENTION_UNSUPPORTED", 409, "这种干预还没接通（靠后阶段）。");
     if ((input.kind === "mention" || input.kind === "redirect") && !input.text?.trim())
       throw new ApiFailure("INTERVENTION_TEXT_REQUIRED", 400, "这句话要先写出来。");
+    let finishOutcome: { cancelKernel?: boolean; finishing?: boolean } = {};
     const intervention = await this.dependencies.db.withAccount(account, async (client) => {
       const current = await this.row(client, account, runId);
       const id = randomUUID();
@@ -1234,7 +1781,8 @@ export class SwarmService {
           input.target ? JSON.stringify(input.target) : null,
         ],
       );
-      await this.transition(client, account, current, input);
+      const outcome = await this.transition(client, account, current, input);
+      if (outcome) finishOutcome = outcome;
       const intervention = (await this.interventions(client, account, runId)).find(
         (entry) => entry.id === id,
       )!;
@@ -1374,21 +1922,34 @@ export class SwarmService {
     }
 
     // 暂停 / 结束要真的把这一轮停下来；继续要把同一段会话接着跑起来。
+    // v2 finish 只进 finishing 并入队收尾动作，入口绝不 kernel.cancel() 硬杀。
     if (input.kind === "pause" || input.kind === "finish") {
-      await this.dependencies.kernel.cancel(account, runId).catch(() => "cancel_unconfirmed" as const);
+      if (input.kind === "pause" || finishOutcome.cancelKernel)
+        await this.dependencies.kernel
+          .cancel(account, runId)
+          .catch(() => "cancel_unconfirmed" as const);
       await this.dependencies.db.withAccount(account, async (client) => {
         const current = await this.row(client, account, runId);
+        const result =
+          input.kind === "pause"
+            ? "已停止派发并中断当前这一轮；产出保留。"
+            : current.state === "finishing"
+              ? "已停止新增工作，正在让负责人收尾并保存已有结论和未完成项。"
+              : "已停止新增工作，保存已有结论和未完成项。";
         await client.query(
           `update swarm_intervention set state='applied', result=$3, updated_at=now()
              where account_id=$1 and id=$2`,
-          [account, intervention.id, input.kind === "pause" ? "已停止派发并中断当前这一轮；产出保留。" : "已停止新增工作，保存已有结论和未完成项。"],
+          [account, intervention.id, result],
         );
-        if (current.active_since) await this.settleTiming(client, account, current);
+        if (current.active_since && current.state !== "finishing")
+          await this.settleTiming(client, account, current);
         const applied = (await this.interventions(client, account, runId)).find(
           (entry) => entry.id === intervention.id,
         )!;
         await this.emitSimple(client, account, runId, "intervention", applied);
         await this.emitInterventionBus(client, account, runId, applied);
+        if (input.kind === "finish" && current.state === "finishing")
+          await this.emitReport(client, account, runId, current.plan_version, current.state_reason);
         await this.emitRun(client, account, runId);
       });
     } else if (input.kind === "resume") {
@@ -1446,7 +2007,10 @@ export class SwarmService {
         await this.emitRun(client, account, runId);
       });
     }
-    return { intervention, run: await this.run(account, runId) };
+    return {
+      intervention: await this.intervention(account, runId, intervention.id),
+      run: await this.run(account, runId),
+    };
   }
 
   /** 干预之后的新状态：计时与结束原因一起落库。 */
@@ -1455,7 +2019,7 @@ export class SwarmService {
     account: string,
     row: RunRow,
     input: { kind: InterventionKind; text?: string; target?: { routeId?: string } },
-  ) {
+  ): Promise<{ cancelKernel?: boolean; finishing?: boolean } | void> {
     const now = new Date();
     if (input.kind === "pause") {
       if (row.state === "paused") return;
@@ -1476,69 +2040,69 @@ export class SwarmService {
       return;
     }
     if (input.kind === "finish") {
-      // 用户结束：不伪装成功，但说明要按实际情况写——有已核实的就别写成「没有经过核实」。
-      await this.settleTiming(client, account, row, now);
-      const counts = (
+      if (TERMINAL.has(row.state)) return { cancelKernel: false, finishing: false };
+      if (row.state === "finishing") return { cancelKernel: false, finishing: true };
+      const reasonText = input.text?.trim() ? input.text.trim().slice(0, 500) : "user_finished";
+      if (Number(row.driver_version ?? 0) >= 2) {
+        const active = this.accumulate(row, now);
+        const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
+        const spent = await this.spentCny(client, account, row.run_id);
+        const maxCny = Number(row.contract?.budget.maxCny ?? 0);
+        const budgetGone = maxCny > 0 && spent >= maxCny - 1e-9;
+        if (remainingMs <= 0 || budgetGone) {
+          await this.settleTiming(client, account, row, now);
+          const counts = await this.claimSettlementCounts(client, account, row.run_id);
+          const decision = this.userFinishDecision(row, counts);
+          await this.finalizeRunState(client, account, row, {
+            ...decision,
+            finishReason: reasonText,
+          });
+          return { cancelKernel: false, finishing: false };
+        }
+        const deadline = new Date(now.getTime() + Math.min(60_000, remainingMs));
         await client.query(
-          `select
-             count(*) filter (
-               where c.verified_version = c.version and c.status='verified'
-                 and c.version = (select max(c2.version) from swarm_claim c2
-                                   where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)
-             )::int verified,
-             count(*) filter (
-               where c.version = (select max(c2.version) from swarm_claim c2
-                                   where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)
-                 and c.status in ('candidate','awaiting_refute','awaiting_verify','disputed','insufficient')
-             )::int pending,
-             count(*) filter (
-               where c.version = (select max(c2.version) from swarm_claim c2
-                                   where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)
-                 and c.status in ('disputed','falsified')
-             )::int disputed
-           from swarm_claim c where c.account_id=$1 and c.run_id=$2`,
-          [account, row.run_id],
-        )
-      ).rows[0];
-      const verifiedCount = Number(counts?.verified ?? 0);
-      const pendingCount = Number(counts?.pending ?? 0);
-      const reason =
-        verifiedCount > 0
-          ? `你结束了这次群研：已核实 ${verifiedCount} 条，另有 ${pendingCount} 条候选/有争议；已交付的产出保留。`
-          : pendingCount > 0
-            ? `你结束了这次群研：${pendingCount} 条结论没有通过核实，仍是候选；已交付的产出保留。`
-            : "你结束了这次群研；已交付的产出保留。";
-      await client.query(
-        `update swarm_run set state='partial', end_reason='user_finished',
-           state_reason=$3, active_since=null, ended_at=coalesce(ended_at, now()), updated_at=now()
-         where account_id=$1 and run_id=$2`,
-        [account, row.run_id, reason],
-      );
-      await this.settleTerminal(client, account, row.run_id, reason);
-      // 用户结束时还有分歧：也给出分歧卡，让他选「按有争议写入」还是「再查一轮」。
-      const disputedCount = Number(counts?.disputed ?? 0);
-      if (disputedCount > 0)
-        await createSwarmCard(client, {
+          `update swarm_run set state='finishing', finish_reason=$3, finish_deadline=$4,
+             state_reason=$5, active_since=coalesce(active_since, now()), updated_at=now()
+           where account_id=$1 and run_id=$2
+             and state not in ('done','partial','unresolved','cancelled','failed')`,
+          [
+            account,
+            row.run_id,
+            reasonText,
+            deadline,
+            "已停止新增工作，正在让负责人收尾并保存已有结论和未完成项",
+          ],
+        );
+        await enqueueAction(client, {
           account,
           runId: row.run_id,
-          dossierId: row.dossier_id,
-          kind: "swarm_divergence",
-          title: "报告前还有分歧",
+          key: `finish:v${row.plan_version}:r${row.round}`,
+          kind: "finish",
           payload: {
-            claims: (await latestClaims(client, account, row.run_id, { limit: 50 }))
-              .filter((claim) => claim.status === "disputed" || claim.status === "falsified")
-              .slice(0, 8)
-              .map((claim) => ({
-                id: claim.id,
-                text: claim.text.slice(0, 200),
-                sides: [
-                  `主张：${claim.text.slice(0, 160)}`,
-                  `反驳：${(claim.statusReason ?? "这一版还有未解决的反驳").slice(0, 160)}`,
-                ],
-              })),
+            planVersion: row.plan_version,
+            round: row.round,
+            finishReason: reasonText,
           },
         });
-      return;
+        await enqueueAction(client, {
+          account,
+          runId: row.run_id,
+          key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+          kind: "finish",
+          payload: { timeout: true },
+          nextAt: deadline,
+        });
+        return { cancelKernel: false, finishing: true };
+      }
+      // 旧 run：保持原行为（保存已有结论、按实际说明写入 partial）。
+      await this.settleTiming(client, account, row, now);
+      const counts = await this.claimSettlementCounts(client, account, row.run_id);
+      const decision = this.userFinishDecision(row, counts);
+      await this.finalizeRunState(client, account, row, {
+        ...decision,
+        finishReason: reasonText,
+      });
+      return { cancelKernel: Number(row.driver_version ?? 0) === 0, finishing: false };
     }
     // stop_route：只记录决定，任务归属由负责人显式处理（DSH 中断不释放归属）。
     const routeId = input.target?.routeId ?? null;
@@ -1551,6 +2115,375 @@ export class SwarmService {
     await client.query(
       `update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2`,
       [account, row.run_id, `已停止路线 ${routeName ?? "（未指定）"}：需要新机制才能重开`],
+    );
+  }
+
+  /** 显式取消运行：停止队列并终态结算；只有这里的显式取消（及收尾逾期/旧 run）才硬取消内核回合。 */
+  async cancelRun(
+    account: string,
+    runId: string,
+    reason = "用户取消了这次群研",
+  ): Promise<{ run: SwarmRun }> {
+    await this.dependencies.kernel.cancel(account, runId).catch(() => undefined);
+    await this.dependencies.db.withAccount(account, async (client) => {
+      const row = await this.row(client, account, runId);
+      if (TERMINAL.has(row.state)) return;
+      await this.settleTiming(client, account, row);
+      await cancelPendingActions(client, account, runId);
+      const text = reason.slice(0, 500);
+      await this.finalizeRunState(client, account, row, {
+        state: "cancelled",
+        endReason: "cancelled",
+        reason: text,
+        finishReason: text,
+      });
+      await this.emitSimple(client, account, runId, "bus", {
+        seq: 0,
+        at: new Date().toISOString(),
+        type: "system",
+        from: "system",
+        to: "user",
+        text: `（${text}）`,
+        refs: {},
+      } satisfies BusEntry);
+      await this.emitReport(client, account, runId, row.plan_version, text);
+      await this.emitRun(client, account, runId);
+    });
+    return { run: await this.run(account, runId) };
+  }
+
+  /**
+   * 在即将派发外部动作前，把被上一轮失败/进程重启标成 failed/interrupted 的 run 行
+   * 原子重开为 waiting；仅当 swarm_run 仍非终态时才重开，避免已收尾运行被误拉回。
+   */
+  private async reopenRunForDispatch(account: string, runId: string): Promise<void> {
+    await this.dependencies.db.withAccount(account, async (client) => {
+      await client.query(
+        `update run set state='waiting', ended_at=null
+          where account_id=$1 and id=$2 and state in ('failed','interrupted')
+            and exists (
+              select 1 from swarm_run s
+               where s.account_id=$1 and s.run_id=$2
+                 and s.state not in ('done','partial','unresolved','cancelled','failed')
+            )`,
+        [account, runId],
+      );
+    });
+  }
+
+  /** 确保收尾截止时间有一枚 finish timeout 兜底动作（幂等；已有则不重复入队）。 */
+  private async ensureFinishTimeout(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+  ): Promise<void> {
+    const deadline = row.finish_deadline
+      ? new Date(row.finish_deadline)
+      : new Date(Date.now() + 60_000);
+    await enqueueAction(client, {
+      account,
+      runId: row.run_id,
+      key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+      kind: "finish",
+      payload: { timeout: true },
+      nextAt: deadline,
+    });
+  }
+
+  /** 把 finish 动作延后重排（收件箱投递撞上竞态/暂无会话时用，避免把收尾直接判死）。 */
+  private async deferFinishAction(
+    account: string,
+    row: RunRow,
+    payload: Record<string, unknown>,
+    delayMs = 1500,
+  ): Promise<void> {
+    await this.dependencies.db.withAccount(account, async (client) => {
+      await enqueueAction(client, {
+        account,
+        runId: row.run_id,
+        key: `finish-defer:v${row.plan_version}:r${row.round}:${Date.now()}`,
+        kind: "finish",
+        payload,
+        nextAt: new Date(Date.now() + delayMs),
+      });
+      await this.ensureFinishTimeout(client, account, row);
+    });
+  }
+
+  /**
+   * SwarmDriver 回调执行持久动作：start / advance / retry_member / finish / publish。
+   * 所有外部内核提交都带稳定 dispatchKey = action.key，事务外执行；不在这里直接推进状态机。
+   */
+  async executeDriverAction(action: SwarmAction): Promise<unknown> {
+    const { account, runId, key: dispatchKey } = action;
+    const payload = obj(action.payload);
+    if (action.kind === "publish")
+      return this.deliverContractResult(account, runId, payload);
+    if (action.kind === "finish") {
+      const row = await this.dependencies.db.withAccount(account, (client) =>
+        this.row(client, account, runId),
+      );
+      if (TERMINAL.has(row.state)) return { skipped: true };
+      const deadlineMs = row.finish_deadline
+        ? new Date(row.finish_deadline).getTime()
+        : 0;
+      const timedOut =
+        payload.timeout === true || (deadlineMs > 0 && Date.now() >= deadlineMs);
+      if (timedOut) {
+        // 收尾逾期：先终止残余执行，再本地结算。
+        await this.dependencies.kernel.cancel(account, runId).catch(() => undefined);
+        await this.dependencies.db.withAccount(account, async (client) => {
+          const current = await this.row(client, account, runId).catch(() => null);
+          if (!current || TERMINAL.has(current.state)) return;
+          await cancelPendingActions(client, account, runId);
+          await this.settleFinishing(client, account, current);
+        });
+        return { timeout: true };
+      }
+      // 优雅收尾：要求负责人立即落黑板并交 narrative，不再新增任务/检索。
+      const prompt = finishPrompt(row);
+      if (this.dependencies.kernel.isLive(runId)) {
+        // 负责人正在跑回合：不能 submit（会撞 SESSION_BUSY 409 而永远收不到指令）。
+        // 走收件箱排队，运行时会在最近步骤边界让负责人看到并开始收尾。
+        const delivered = await this.deliverToInbox(account, runId, {
+          target: "lead",
+          kind: "instruction",
+          text: prompt,
+          deliveryText: prompt,
+        });
+        if (!delivered.ok) {
+          await this.deferFinishAction(account, row, payload, 1500);
+          return { finishing: true, queued: false, deferred: true };
+        }
+        await this.dependencies.db.withAccount(account, (client) =>
+          this.ensureFinishTimeout(client, account, row),
+        );
+        return { finishing: true, queued: true };
+      }
+      await this.reopenRunForDispatch(account, runId);
+      try {
+        await this.dependencies.kernel.submit(account, runId, {
+          mode: "swarm",
+          prompt,
+          dispatchKey,
+        });
+      } catch (error) {
+        // 竞态下会话租约可能刚让出/还没让出：确保收尾 deadline 兜底后交给驱动延后重排。
+        await this.dependencies.db.withAccount(account, async (client) => {
+          const current = await this.row(client, account, runId).catch(() => null);
+          if (current && !TERMINAL.has(current.state))
+            await this.ensureFinishTimeout(client, account, current);
+        });
+        throw error;
+      }
+      await this.dependencies.db.withAccount(account, async (client) => {
+        const current = await this.row(client, account, runId).catch(() => null);
+        if (current && !TERMINAL.has(current.state))
+          await this.ensureFinishTimeout(client, account, current);
+      });
+      return { finishing: true, queued: false };
+    }
+    if (action.kind === "start") {
+      const prepared = await this.dependencies.db.withAccount(account, async (client) => {
+        const row = await this.row(client, account, runId);
+        if (
+          TERMINAL.has(row.state) ||
+          row.state === "paused" ||
+          row.state === "finishing"
+        )
+          return { skip: true as const };
+        if (
+          row.state === "clarifying" &&
+          !(Number(row.driver_version ?? 0) >= 1 && row.contract)
+        )
+          return { skip: true as const };
+        if (row.state === "awaiting_confirm" || row.state === "awaiting_review")
+          return { skip: true as const };
+        let prompt =
+          typeof payload.prompt === "string" && payload.prompt.trim()
+            ? payload.prompt.trim()
+            : "";
+        if (!prompt) {
+          const plan = await this.planOf(client, account, runId);
+          prompt = kickoffPrompt(plan);
+        }
+        return { skip: false as const, prompt, row };
+      });
+      if (prepared.skip) return { skipped: true };
+      await this.reopenRunForDispatch(account, runId);
+      await this.dependencies.kernel.submit(account, runId, {
+        mode: "swarm",
+        prompt: prepared.prompt,
+        dispatchKey,
+      });
+      await this.dependencies.db.withAccount(account, async (client) => {
+        const current = await this.row(client, account, runId).catch(() => null);
+        if (!current || TERMINAL.has(current.state)) return;
+        // 只登记开跑时刻：autonomous 在 createRun 里已经是 running；
+        // confirm_plan 的委托确认还要保持 clarifying，等负责人交计划并再次确认。
+        await client.query(
+          `update swarm_run
+              set kickoff_at=coalesce(kickoff_at, now()),
+                  updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, runId],
+        );
+        await this.emitRun(client, account, runId);
+      });
+      return { started: true };
+    }
+    if (action.kind === "advance") {
+      const prepared = await this.dependencies.db.withAccount(account, async (client) => {
+        const row = await this.row(client, account, runId);
+        if (
+          TERMINAL.has(row.state) ||
+          row.state === "paused" ||
+          row.state === "finishing" ||
+          row.state === "awaiting_confirm" ||
+          row.state === "awaiting_review"
+        )
+          return { skip: true as const };
+        const round = Number(payload.round ?? row.round);
+        const rawGaps = Array.isArray(payload.gaps) ? payload.gaps : [];
+        const gaps = rawGaps
+          .map((entry) => obj(entry))
+          .filter((entry) => typeof entry.id === "string")
+          .map((entry) => ({
+            id: String(entry.id),
+            status: String(entry.status ?? "candidate"),
+            text: String(entry.text ?? ""),
+          }));
+        const gapLines = gaps.length
+          ? [
+              "这些结论还没有通过独立核实，是这一批要补的缺口（补齐后才算交付）：",
+              ...gaps.map(
+                (gap, index) =>
+                  `${index + 1}. [${gap.status}] ${gap.text}（${gap.id}）`,
+              ),
+              "已经核实的不必重做；也不要重复已经交付过的结果。",
+            ].join("\n")
+          : "";
+        const packet =
+          round >= 3 && payload.retry !== true
+            ? await contextPacket(client, { account, runId })
+            : "";
+        const base =
+          payload.retry === true
+            ? "上一轮因瞬时错误中断了。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合；不要重复已经交付过的结果。"
+            : "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。";
+        const prompt = [base, gapLines, packet].filter(Boolean).join("\n\n");
+        const retry = payload.retry === true;
+        await client.query(
+          `update swarm_run set active_since=coalesce(active_since, now()),
+             state_reason=case when $3 then null else state_reason end,
+             updated_at=now()
+           where account_id=$1 and run_id=$2 and state in ('running','near_limit')`,
+          [account, runId, retry],
+        );
+        return { skip: false as const, prompt };
+      });
+      if (prepared.skip) return { skipped: true };
+      await this.reopenRunForDispatch(account, runId);
+      await this.dependencies.kernel.submit(account, runId, {
+        mode: "swarm",
+        prompt: prepared.prompt,
+        dispatchKey,
+      });
+      return { advanced: true };
+    }
+    if (action.kind === "retry_member") {
+      const memberId =
+        typeof payload.memberId === "string"
+          ? payload.memberId
+          : typeof payload.member === "string"
+            ? payload.member
+            : "";
+      const prompt =
+        typeof payload.prompt === "string" && payload.prompt.trim()
+          ? payload.prompt.trim()
+          : `队员${memberId ? " " + memberId : ""} 的执行中断了。先核对任务板与名册：把它名下未完成的任务改派给可用队员或重新安排（不要复建整队），已交付的保留；收齐后继续综合。`;
+      await this.reopenRunForDispatch(account, runId);
+      await this.dependencies.kernel.submit(account, runId, {
+        mode: "swarm",
+        prompt,
+        dispatchKey,
+      });
+      return { retried_member: memberId || null };
+    }
+    throw new ApiFailure("INVALID_INPUT", 400, `不支持的驱动动作类型：${String(action.kind)}。`);
+  }
+
+  /**
+   * SwarmDriver 动作致命失败或重试耗尽后的收口：核心动作不留僵尸 running，
+   * 原子结算到终态并写清原因；close/stale 动作按代次忽略。
+   */
+  async onDriverActionFailed(
+    action: SwarmAction,
+    error: unknown,
+    kind: "fatal" | "exhausted",
+  ): Promise<void> {
+    if (action.kind !== "start" && action.kind !== "advance" && action.kind !== "finish")
+      return;
+    const detail =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : typeof error === "object" && error && "message" in error
+            ? String((error as { message?: unknown }).message ?? "")
+            : String(error ?? "");
+    const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail);
+    await this.dependencies.db.withAccount(action.account, async (client) => {
+      const row = await this.row(client, action.account, action.runId).catch(() => null);
+      if (!row || TERMINAL.has(row.state)) return;
+      await this.settleTiming(client, action.account, row);
+      await cancelPendingActions(client, action.account, action.runId);
+      const reason =
+        kind === "fatal"
+          ? quota
+            ? "模型账户额度不足（QUOTA）；驱动动作无法继续，已得材料保留。"
+            : "驱动动作遇到不可重试的致命错误；已得材料保留。"
+          : "驱动动作连续重试仍失败；已得材料保留。";
+      const withDetail = detail.trim() ? `${reason}（${detail.trim().slice(0, 200)}）` : reason;
+      await this.finalizeRunState(client, action.account, row, {
+        state: "failed",
+        endReason: "error",
+        reason: withDetail,
+      });
+      await this.emitSimple(client, action.account, action.runId, "bus", {
+        seq: 0,
+        at: new Date().toISOString(),
+        type: "system",
+        from: "system",
+        to: "user",
+        text: `（${withDetail}）`,
+        refs: {},
+      } satisfies BusEntry);
+      await this.emitReport(client, action.account, action.runId, row.plan_version, withDetail);
+      await this.emitRun(client, action.account, action.runId);
+    });
+  }
+
+  /** 资产探针与结构化契约交付：本批显式返回能力不可用，后续批次接入。 */
+  async probeAsset(_account: string, _runId: string, _input?: unknown): Promise<never> {
+    throw new ApiFailure(
+      "CAPABILITY_UNAVAILABLE",
+      501,
+      "资产探针能力尚未在本批实现。",
+      { capability: "probeAsset" },
+    );
+  }
+
+  async deliverContractResult(
+    _account: string,
+    _runId: string,
+    _input?: unknown,
+  ): Promise<never> {
+    throw new ApiFailure(
+      "CAPABILITY_UNAVAILABLE",
+      501,
+      "结构化契约交付能力尚未在本批实现。",
+      { capability: "deliverContractResult" },
     );
   }
 
@@ -1633,6 +2566,64 @@ export class SwarmService {
 
   // ── 回执 ──────────────────────────────────────────
 
+  /** 瞬时失败重试动作：同一轮有在途重试就不重复入队；最多 MAX_ACTION_RETRIES 次退避。 */
+  private async scheduleTransientRetry(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+    detail?: string,
+  ): Promise<
+    | { status: "pending" }
+    | { status: "scheduled"; attempt: number; reason: string }
+    | { status: "exhausted" }
+  > {
+    const round = Number(row.round);
+    const planVersion = Number(row.plan_version);
+    const prefix = `retry:v${planVersion}:r${round}:`;
+    const pending = (
+      await client.query(
+        `select key from swarm_action
+          where account_id=$1 and run_id=$2 and state in ('pending','leased')
+            and key like $3
+          limit 1`,
+        [account, row.run_id, `${prefix}%`],
+      )
+    ).rows[0];
+    if (pending) return { status: "pending" };
+    const used = Number(
+      (
+        await client.query(
+          `select count(*)::int n from swarm_action
+            where account_id=$1 and run_id=$2 and key like $3`,
+          [account, row.run_id, `${prefix}%`],
+        )
+      ).rows[0]?.n ?? 0,
+    );
+    if (used >= MAX_ACTION_RETRIES) return { status: "exhausted" };
+    const attempt = used + 1;
+    const delay = (attempt === 1 ? 2000 : 4000) + Math.floor(Math.random() * 500);
+    await enqueueAction(client, {
+      account,
+      runId: row.run_id,
+      key: `${prefix}a${attempt}`,
+      kind: "advance",
+      payload: {
+        planVersion,
+        round,
+        phase: row.phase,
+        gaps: [],
+        retry: true,
+        reason: (detail ?? "").slice(0, 300),
+      },
+      nextAt: new Date(Date.now() + delay),
+    });
+    return {
+      status: "scheduled",
+      attempt,
+      reason: `模型服务暂时连不上，已安排退避重试（第 ${attempt} 次）`,
+    };
+  }
+
   /**
    * 一轮结束：结算计时、按额度决定是继续下一轮还是收尾。
    * 返回是否已经安排了下一轮。
@@ -1647,11 +2638,114 @@ export class SwarmService {
     // 验收里确认与「继续」并发跑了两个回合，后一个把前一个的 handle 顶掉，
     // 「结束」就停不住团队了。谁来接下一轮，只认最后一个回合的结束。
     if (this.dependencies.kernel.isLive(runId)) return { continued: false };
-    const decision = await this.dependencies.db.withAccount(account, async (client) => {
+    type TurnDecision = {
+      driver?: boolean;
+      kickoff?: boolean;
+      round?: number;
+      phase?: "independent" | "cross";
+      gaps?: { id: string; status: string; text: string }[];
+    };
+    const turnOutcome: { decision: TurnDecision | null } = { decision: null };
+    await this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId).catch(() => null);
-      if (!row) return null;
+      if (!row) return;
+      if (TERMINAL.has(row.state)) return;
+      const driverManaged = Number(row.driver_version ?? 0) >= 2;
+
+      // 已进入 finishing：回合结束直接本地结算（不再推进下一轮）。
+      if (row.state === "finishing") {
+        if (driverManaged && state === "failed" && classifyError(detail ?? "") === "fatal") {
+          await this.settleTiming(client, account, row);
+          await cancelPendingActions(client, account, runId);
+          const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+          const reason = quota
+            ? "模型账户额度不足（QUOTA），收尾阶段直接停止：已得材料保留。"
+            : "运行遇到不可重试的致命错误，已停止：已得材料保留。";
+          await this.finalizeRunState(client, account, row, {
+            state: "failed",
+            endReason: "error",
+            reason,
+            finishReason: row.finish_reason ?? null,
+          });
+          await this.emitSimple(client, account, runId, "bus", {
+            seq: 0,
+            at: new Date().toISOString(),
+            type: "system",
+            from: "system",
+            to: "user",
+            text: `（${reason}）`,
+            refs: {},
+          } satisfies BusEntry);
+          await this.emitReport(client, account, runId, row.plan_version, reason);
+          await this.emitRun(client, account, runId);
+          return;
+        }
+        await this.settleFinishing(client, account, row);
+        return;
+      }
+
       // 任何阶段这一轮真要失败，就照实标出来：不能让崩溃悄悄挂着。
       if (state === "failed") {
+        if (driverManaged) {
+          // 402 / QUOTA / 权限等致命错：绝不重试，也绝不发起付费收尾，直接结算停止。
+          if (classifyError(detail ?? "") === "fatal") {
+            await this.settleTiming(client, account, row);
+            await cancelPendingActions(client, account, runId);
+            const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+            const reason = quota
+              ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
+              : "运行遇到不可重试的致命错误；已得材料保留。";
+            await this.finalizeRunState(client, account, row, {
+              state: "failed",
+              endReason: "error",
+              reason,
+            });
+            await this.emitSimple(client, account, runId, "bus", {
+              seq: 0,
+              at: new Date().toISOString(),
+              type: "system",
+              from: "system",
+              to: "user",
+              text: `（${reason}）`,
+              refs: {},
+            } satisfies BusEntry);
+            await this.emitReport(client, account, runId, row.plan_version, reason);
+            await this.emitRun(client, account, runId);
+            return;
+          }
+          if (row.state !== "running" && row.state !== "near_limit") return;
+          await this.settleTiming(client, account, row);
+          const retry = await this.scheduleTransientRetry(client, account, row, detail);
+          if (retry.status === "pending") return;
+          if (retry.status === "exhausted") {
+            const reason = "模型服务连续重试仍失败；已得材料保留。";
+            await this.finalizeRunState(client, account, row, {
+              state: "failed",
+              endReason: "error",
+              reason,
+            });
+            await this.emitSimple(client, account, runId, "bus", {
+              seq: 0,
+              at: new Date().toISOString(),
+              type: "system",
+              from: "system",
+              to: "user",
+              text: `（${reason}）`,
+              refs: {},
+            } satisfies BusEntry);
+            await this.emitReport(client, account, runId, row.plan_version, reason);
+            await this.emitRun(client, account, runId);
+            return;
+          }
+          await client.query(
+            `update swarm_run set state_reason=$3, active_since=null, updated_at=now()
+              where account_id=$1 and run_id=$2`,
+            [account, runId, retry.reason],
+          );
+          await this.emitReport(client, account, runId, row.plan_version, retry.reason);
+          await this.emitRun(client, account, runId);
+          return;
+        }
         // 会话读不回来不能当成「研究失败」：队伍和产出还在，标成暂停由用户决定。
         const restoreFailed = /KERNEL_SESSION_RESTORE_FAILED/.test(detail ?? "");
         const nextState = restoreFailed ? "paused" : "failed";
@@ -1664,7 +2758,7 @@ export class SwarmService {
           );
         // 结算这一段的活动时长：失败也要如实记上，不能清零。
         await this.settleTiming(client, account, row);
-        const state = restoreFailed || transient ? "paused" : "failed";
+        const stateNow = restoreFailed || transient ? "paused" : "failed";
         const reason = restoreFailed
           ? "这一段会话读不回来，为避免重复建队没有继续；产出和名册都还在，可以稍后再试"
           : quota
@@ -1676,140 +2770,234 @@ export class SwarmService {
           `update swarm_run set state=$3, end_reason=$4, state_reason=$5, active_since=null,
              ended_at=case when $3='failed' then now() else ended_at end, updated_at=now()
            where account_id=$1 and run_id=$2`,
-          [account, runId, state, state === "failed" ? "error" : null, reason],
+          [account, runId, stateNow, stateNow === "failed" ? "error" : null, reason],
         );
-        if (state === "failed") await this.settleTerminal(client, account, runId, reason);
+        if (stateNow === "failed")
+          await this.settleTerminal(client, account, runId, reason);
         await this.emitRun(client, account, runId);
-        return null;
+        return;
       }
+
       // 澄清和等确认这两段不算研究轮次：澄清没出计划就停在那里等用户；
       // 暂停 / 已结束 / 收尾中的运行不再自动续跑。
-      if (row.state !== "running" && row.state !== "near_limit") return null;
-      if (state === "cancelled" || state === "cancel_unconfirmed") return null;
-      const fold = await loadFold(client, account, runId);
-      const tasks = [...fold.tasks.values()];
-      const delivered = tasks.filter((task) => task.state === "delivered").length;
-      const open = tasks.length - delivered - tasks.filter((task) => task.state === "stopped").length;
+      if (row.state !== "running" && row.state !== "near_limit") return;
+      if (state === "cancelled" || state === "cancel_unconfirmed") return;
       await this.settleTiming(client, account, row);
       const active = Number(
-        (await client.query("select active_ms from swarm_run where account_id=$1 and run_id=$2", [account, runId]))
-          .rows[0]?.active_ms ?? 0,
-      );
-      const outOfTime = active >= row.limit_minutes * 60_000;
-      const outOfRounds = row.round >= row.limit_rounds;
-      // 结论的核实情况决定「能不能收尾」：负责人交完一批（哪怕发了最终答复）但还有
-      // 候选 / 待核实 / 待反驳的结论时，按 PRD §3 不满足提前收尾，由服务端推进下一轮，
-      // 把这些未核实的结论当缺口交回去（用户 2026-11-03 定）。
-      const claims = await latestClaims(client, account, runId, { limit: 200 });
-      const pending = claims.filter(
-        (claim) =>
-          claim.status === "candidate" ||
-          claim.status === "awaiting_refute" ||
-          claim.status === "awaiting_verify" ||
-          claim.status === "disputed" ||
-          claim.status === "insufficient",
-      );
-      const verifiedCount = Number(
         (
           await client.query(
-            `select count(*)::int n from swarm_claim c
-              where c.account_id=$1 and c.run_id=$2
-                and c.verified_version = c.version and c.status='verified'
-                and c.version = (select max(c2.version) from swarm_claim c2
-                                  where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)`,
+            "select active_ms from swarm_run where account_id=$1 and run_id=$2",
             [account, runId],
           )
-        ).rows[0]?.n ?? 0,
+        ).rows[0]?.active_ms ?? 0,
       );
-      const routes = await loadApproaches(client, account, runId);
-      // PRD §3 的三种提前收尾：问题已回答且通过核实；剩余路线全阻塞且没有新机制；用户要求结束（另一条路径）。
+      const outOfTime = active >= Number(row.limit_minutes) * 60_000;
+      const outOfRounds = Number(row.round) >= Number(row.limit_rounds);
+      const counts = await this.claimSettlementCounts(client, account, runId);
+      const { claims, pending, verifiedCount } = counts;
       const answered = pending.length === 0 && (verifiedCount > 0 || claims.length > 0);
+      const routes = await loadApproaches(client, account, runId);
       const allBlocked =
         routes.length > 0 &&
         routes.every((route) => ["blocked", "stopped", "merged"].includes(route.state));
-      if (answered || allBlocked || outOfTime || outOfRounds) {
-        // 报告前还有分歧就进 awaiting_review（等人看分歧），不硬写成完成或部分完成。
-        const disputed = Number(
-          (
-            await client.query(
-              `select count(*)::int n from swarm_claim
-                where account_id=$1 and run_id=$2 and version=(
-                  select max(version) from swarm_claim c2
-                   where c2.account_id=$1 and c2.run_id=$2 and c2.id=swarm_claim.id
-                ) and status in ('disputed','falsified')`,
-              [account, runId],
-            )
-          ).rows[0]?.n ?? 0,
-        );
-        // 结束说明按实际情况写：有已核实的就不能说「没有经过核实的结论」。
-        const head =
-          verifiedCount > 0
-            ? `已核实 ${verifiedCount} 条，还有 ${pending.length} 条候选/待核实`
-            : pending.length > 0
-              ? `没有通过核实的结论，${pending.length} 条仍是候选或待核实`
-              : "这一轮没有交出可核实的结论";
-        const reason = disputed
-          ? `${head}；报告前还有分歧，先看你决定按「有争议」写入还是再查一轮`
-          : answered
-            ? `问题已回答并通过核实（${verifiedCount} 条）`
-            : allBlocked
-              ? `${head}；剩余路线全部阻塞，没有实质新机制`
-              : outOfTime
-                ? `到达 ${row.limit_minutes} 分钟：${head}`
-                : `${head}；到达 ${row.limit_rounds} 轮`;
-        await client.query(
-          `update swarm_run set state=$3, state_reason=$4, end_reason=$5, active_since=null,
-             ended_at=case when $3='awaiting_review' then ended_at else now() end, updated_at=now()
-           where account_id=$1 and run_id=$2`,
-          [account, runId, disputed ? "awaiting_review" : "partial", reason, answered ? "answered" : "limit"],
-        );
-        if (!disputed) await this.settleTerminal(client, account, runId, reason);
-        if (disputed)
-          await createSwarmCard(client, {
+
+      if (driverManaged) {
+        // 推进前先更新屏障：discovery 第 2 轮独立交付后（短约最后一轮独立交付后）跨屏障；
+        // audit/supplement 首轮即跨屏障。
+        const contractMode = row.contract?.mode ?? null;
+        const shouldCross =
+          contractMode === "audit" || contractMode === "supplement"
+            ? Number(row.round) >= 1
+            : contractMode === "discovery"
+              ? Number(row.round) >= 2 ||
+                (Number(row.limit_rounds) <= 2 && Number(row.round) >= Number(row.limit_rounds))
+              : false;
+        let barrier = row.barrier_crossed_at ?? null;
+        let phase: "independent" | "cross" = row.phase;
+        if (shouldCross && !barrier) {
+          barrier = new Date();
+          phase = "cross";
+          await client.query(
+            `update swarm_run
+                set barrier_crossed_at=coalesce(barrier_crossed_at, now()),
+                    phase='cross', updated_at=now()
+              where account_id=$1 and run_id=$2`,
+            [account, runId],
+          );
+        }
+        const spent = await this.spentCny(client, account, runId);
+        const maxCny = Number(row.contract?.budget.maxCny ?? 0);
+        const soft = evaluateSoftWatermark({
+          usedRounds: Number(row.round),
+          limitRounds: Number(row.limit_rounds),
+          activeMs: active,
+          limitMinutes: Number(row.limit_minutes),
+          spentCny: spent,
+          maxCny: maxCny > 0 ? maxCny : 0,
+        });
+        const hardBudget = maxCny > 0 && spent >= maxCny - 1e-9;
+        const reached =
+          answered || allBlocked || outOfTime || outOfRounds || hardBudget;
+        if (reached) {
+          const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
+          if (remainingMs <= 0 || hardBudget) {
+            const settlement = this.buildSettlement(row, counts, {
+              answered,
+              allBlocked,
+              outOfTime,
+              outOfRounds,
+              hardLimit: hardBudget,
+            });
+            await this.finalizeRunState(client, account, row, {
+              ...settlement,
+              finishReason: answered ? "answered" : allBlocked ? "all_blocked" : "limit",
+            });
+            await this.emitReport(client, account, runId, row.plan_version, settlement.reason);
+            await this.emitRun(client, account, runId);
+            return;
+          }
+          const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+          const finishReason = answered ? "answered" : allBlocked ? "all_blocked" : "limit";
+          await client.query(
+            `update swarm_run set state='finishing', phase=$6, finish_reason=$3,
+               finish_deadline=$4, state_reason=$5,
+               active_since=coalesce(active_since, now()), updated_at=now()
+             where account_id=$1 and run_id=$2`,
+            [
+              account,
+              runId,
+              finishReason,
+              deadline,
+              "达标或到限：停止新增任务，正在让负责人收尾并提交成稿",
+              phase,
+            ],
+          );
+          await enqueueAction(client, {
             account,
             runId,
-            dossierId: row.dossier_id,
-            kind: "swarm_divergence",
-            title: "报告前还有分歧",
+            key: `finish:v${row.plan_version}:r${row.round}`,
+            kind: "finish",
             payload: {
-              claims: (
-                await latestClaims(client, account, runId, { limit: 50 })
-              )
-                .filter((claim) => claim.status === "disputed" || claim.status === "falsified")
-                .slice(0, 8)
-                .map((claim) => ({
-                  id: claim.id,
-                  text: claim.text.slice(0, 200),
-                  // 双方各自的说法：主张方是结论正文，反驳方是那条成立的的反驳理由。
-                  sides: [
-                    `主张：${claim.text.slice(0, 160)}`,
-                    `反驳：${
-                      (claim.statusReason ?? "这一版还有未解决的反驳").slice(0, 160)
-                    }`,
-                  ],
-                })),
+              planVersion: row.plan_version,
+              round: row.round,
+              finishReason,
             },
           });
-        await this.emitReport(client, account, runId, row.plan_version, reason);
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+            kind: "finish",
+            payload: { timeout: true },
+            nextAt: deadline,
+          });
+          await this.emitReport(
+            client,
+            account,
+            runId,
+            row.plan_version,
+            "达标或到限：进入收尾",
+          );
+          await this.emitRun(client, account, runId);
+          return;
+        }
+        // 第 1 轮还没开跑（如确认计划后负责人上一轮还没让出会话）：补开跑动作，不推进到第 2 轮。
+        if (Number(row.round) <= 1 && !row.kickoff_at) {
+          await client.query(
+            `update swarm_run set kickoff_at=coalesce(kickoff_at, now()), state='running',
+               state_reason=null, active_since=coalesce(active_since, now()), updated_at=now()
+             where account_id=$1 and run_id=$2`,
+            [account, runId],
+          );
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `start:v${row.plan_version}`,
+            kind: "start",
+            payload: { planVersion: row.plan_version },
+          });
+          await this.emitRun(client, account, runId);
+          turnOutcome.decision = { driver: true };
+          return;
+        }
+        const nextRound = Number(row.round) + 1;
+        const nextPhase: "independent" | "cross" =
+          barrier || nextRound >= 3 ? "cross" : "independent";
+        const near = soft.reached;
+        const nearReason = soft.reached
+          ? soft.reason === "rounds"
+            ? `快到额度了（轮次 ${row.round} / ${row.limit_rounds}）`
+            : soft.reason === "time"
+              ? `快到额度了（已用 ${Math.round(active / 60_000)} 分钟 / ${row.limit_minutes} 分钟）`
+              : soft.reason === "cost"
+                ? "快到额度了（费用接近预算上限）"
+                : "快到额度了"
+          : null;
+        const gaps = pending.slice(0, 12).map((claim) => ({
+          id: claim.id,
+          status: claim.status,
+          text: claim.text.slice(0, 120),
+        }));
+        await client.query(
+          `update swarm_run set round=$3, phase=$4, state=$5, state_reason=$6,
+             active_since=now(), updated_at=now()
+           where account_id=$1 and run_id=$2`,
+          [
+            account,
+            runId,
+            nextRound,
+            nextPhase,
+            near ? "near_limit" : "running",
+            nearReason,
+          ],
+        );
+        await enqueueAction(client, {
+          account,
+          runId,
+          key: `advance:v${row.plan_version}:r${nextRound}`,
+          kind: "advance",
+          payload: {
+            planVersion: row.plan_version,
+            round: nextRound,
+            phase: nextPhase,
+            gaps,
+          },
+        });
+        await this.emitReport(client, account, runId, row.plan_version, nearReason);
         await this.emitRun(client, account, runId);
-        return null;
+        turnOutcome.decision = { driver: true };
+        return;
+      }
+
+      // 旧 run（driver_version < 2）：原有推进语义完全保留。
+      if (answered || allBlocked || outOfTime || outOfRounds) {
+        const settlement = this.buildSettlement(row, counts, {
+          answered,
+          allBlocked,
+          outOfTime,
+          outOfRounds,
+        });
+        await this.finalizeRunState(client, account, row, settlement);
+        await this.emitReport(client, account, runId, row.plan_version, settlement.reason);
+        await this.emitRun(client, account, runId);
+        return;
       }
       // 第 1 轮还没开跑（承诺过只有一次）：先补开跑指令，不要当第二轮推进。
-      if (row.round <= 1 && !row.kickoff_at) {
+      if (Number(row.round) <= 1 && !row.kickoff_at) {
         await client.query(
           "update swarm_run set kickoff_at=now(), state='running', state_reason=null, active_since=coalesce(active_since, now()), updated_at=now() where account_id=$1 and run_id=$2",
           [account, runId],
         );
         await this.emitRun(client, account, runId);
-        return { round: 1, kickoff: true };
+        turnOutcome.decision = { round: 1, kickoff: true };
+        return;
       }
       // 轮次和阶段由服务端推进：前 2 轮独立，第 3 轮起交叉。
-      const nextRound = row.round + 1;
-      const phase = nextRound >= 3 ? "cross" : "independent";
-      // 临近额度：时长到 80%，或者下一轮就是最后一轮，都算「快到额度」。
-      // 进 near_limit 后仍在跑，报告里给追加建议（PRD §3）。
+      const nextRound = Number(row.round) + 1;
+      const phase: "independent" | "cross" = nextRound >= 3 ? "cross" : "independent";
       const near =
-        active >= row.limit_minutes * 60_000 * 0.8 || nextRound >= row.limit_rounds;
+        active >= Number(row.limit_minutes) * 60_000 * 0.8 ||
+        nextRound >= Number(row.limit_rounds);
       await client.query(
         `update swarm_run set round=$3, phase=$4, state=$5, state_reason=$6,
            active_since=now(), updated_at=now()
@@ -1820,16 +3008,17 @@ export class SwarmService {
           nextRound,
           phase,
           near ? "near_limit" : "running",
-          near ? `快到额度了（已用 ${Math.round(active / 60_000)} 分钟 / ${row.limit_minutes} 分钟）` : null,
+          near
+            ? `快到额度了（已用 ${Math.round(active / 60_000)} 分钟 / ${row.limit_minutes} 分钟）`
+            : null,
         ],
       );
       await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
       await this.emitRun(client, account, runId);
-      return {
+      turnOutcome.decision = {
         round: nextRound,
         kickoff: false,
         phase,
-        // 未核实的结论当缺口交给负责人：只给 id、一句话和状态，不教它怎么分轮。
         gaps: pending.slice(0, 12).map((claim) => ({
           id: claim.id,
           status: claim.status,
@@ -1837,12 +3026,14 @@ export class SwarmService {
         })),
       };
     });
+    const decision = turnOutcome.decision as TurnDecision | null;
     if (!decision) return { continued: false };
+    if (decision.driver) return { continued: true };
     // 第 1 轮是开跑（要带上计划与编制）；第 3 轮起附精简的 Context Packet。
     const packet = decision.kickoff
       ? ""
       : await this.dependencies.db.withAccount(account, (client) =>
-          decision.round >= 3 ? contextPacket(client, { account, runId }) : Promise.resolve(""),
+          decision.round! >= 3 ? contextPacket(client, { account, runId }) : Promise.resolve(""),
         );
     const gapLines =
       decision.gaps && decision.gaps.length
@@ -1861,7 +3052,11 @@ export class SwarmService {
             this.planOf(client, account, runId),
           ),
         )
-      : ["继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。", gapLines, packet]
+      : [
+          "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。",
+          gapLines,
+          packet,
+        ]
           .filter(Boolean)
           .join("\n\n");
     await this.dependencies.kernel
@@ -2577,6 +3772,7 @@ export class SwarmService {
   /**
    * 负责人的那一轮挂了（B11）：群研不能还显示「运行中」。
    * 队员可能还在各自会话里跑，但没人汇总了，所以转成「已暂停」并写清原因。
+   * v2 驱动接管后：瞬错不标永久 paused，按退避重排动作；402/致命错直接结算停止。
    */
   async onLeadTurnFailed(
     account: string,
@@ -2584,22 +3780,95 @@ export class SwarmService {
     state: string,
     detail?: string,
   ): Promise<void> {
-    const quota = /QUOTA|Insufficient Balance|402/i.test(detail ?? "");
-    const network = /MODEL_UPSTREAM_UNAVAILABLE|fetch failed|ECONNRESET|ETIMEDOUT|5\d\d/i.test(
-      detail ?? "",
-    );
-    // 只写人话：原始报错留给日志，页面上的说明得让人看得懂。
-    const code = (detail ?? "").match(/KERNEL_[A-Z_]+|MODEL_UPSTREAM_UNAVAILABLE/)?.[0] ?? "";
-    const reason = quota
-      ? "负责人那一轮因为账户额度不足停下了：已交的结论和证据都在，充值后点继续。"
-      : network
-        ? "负责人那一轮撞上网络抖动停下了：已交的结论和证据都在，恢复后点继续就能接着跑。"
-        : code === "KERNEL_MAX_TOKENS"
-          ? "负责人那一轮的回答太长被截断了：已交的结论和证据都在，点继续就能接着做。"
-          : "负责人的运行时意外退出了：已交的结论和证据都在，点继续就能接着做。";
+    const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
     await this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId).catch(() => null);
       if (!row) return;
+      if (Number(row.driver_version ?? 0) >= 2) {
+        if (TERMINAL.has(row.state) || row.state === "paused") return;
+        const fatal = classifyError(detail ?? "") === "fatal" || quota;
+        if (fatal) {
+          await this.settleTiming(client, account, row);
+          await cancelPendingActions(client, account, runId);
+          const reason = quota
+            ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
+            : "运行遇到不可重试的致命错误；已得材料保留。";
+          await this.finalizeRunState(client, account, row, {
+            state: "failed",
+            endReason: "error",
+            reason,
+          });
+          await this.emitSimple(client, account, runId, "bus", {
+            seq: 0,
+            at: new Date().toISOString(),
+            type: "system",
+            from: "system",
+            to: "user",
+            text: `（${reason}）`,
+            refs: {},
+          } satisfies BusEntry);
+          await this.emitReport(client, account, runId, row.plan_version, reason);
+          await this.emitRun(client, account, runId);
+          return;
+        }
+        // 正在收尾：不推进动作，由收尾回合结束或超时动作本地结算。
+        if (row.state === "finishing") return;
+        if (row.state !== "running" && row.state !== "near_limit") return;
+        const retry = await this.scheduleTransientRetry(client, account, row, detail);
+        if (retry.status === "pending") return;
+        if (retry.status === "exhausted") {
+          await this.settleTiming(client, account, row);
+          await cancelPendingActions(client, account, runId);
+          const reason = "模型服务连续重试仍失败；已得材料保留。";
+          await this.finalizeRunState(client, account, row, {
+            state: "failed",
+            endReason: "error",
+            reason,
+          });
+          await this.emitSimple(client, account, runId, "bus", {
+            seq: 0,
+            at: new Date().toISOString(),
+            type: "system",
+            from: "system",
+            to: "user",
+            text: `（${reason}）`,
+            refs: {},
+          } satisfies BusEntry);
+          await this.emitReport(client, account, runId, row.plan_version, reason);
+          await this.emitRun(client, account, runId);
+          return;
+        }
+        // 瞬错：不标 paused，保持 running/near_limit，等退避后的重试动作。
+        await client.query(
+          `update swarm_run set state_reason=$3, updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, runId, retry.reason],
+        );
+        await this.emitSimple(client, account, runId, "bus", {
+          seq: 0,
+          at: new Date().toISOString(),
+          type: "system",
+          from: "system",
+          to: "user",
+          text: `（${retry.reason}）`,
+          refs: {},
+        } satisfies BusEntry);
+        await this.emitReport(client, account, runId, row.plan_version, retry.reason);
+        await this.emitRun(client, account, runId);
+        return;
+      }
+      // 旧 run：原有行为完全保留（暂停并写清原因）。
+      const network = /MODEL_UPSTREAM_UNAVAILABLE|fetch failed|ECONNRESET|ETIMEDOUT|5\d\d/i.test(
+        detail ?? "",
+      );
+      const code = (detail ?? "").match(/KERNEL_[A-Z_]+|MODEL_UPSTREAM_UNAVAILABLE/)?.[0] ?? "";
+      const reason = quota
+        ? "负责人那一轮因为账户额度不足停下了：已交的结论和证据都在，充值后点继续。"
+        : network
+          ? "负责人那一轮撞上网络抖动停下了：已交的结论和证据都在，恢复后点继续就能接着跑。"
+          : code === "KERNEL_MAX_TOKENS"
+            ? "负责人那一轮的回答太长被截断了：已交的结论和证据都在，点继续就能接着做。"
+            : "负责人的运行时意外退出了：已交的结论和证据都在，点继续就能接着做。";
       if (TERMINAL.has(row.state) || row.state === "paused") return;
       await this.settleTiming(client, account, row);
       await client.query(
@@ -2797,10 +4066,21 @@ export class SwarmService {
   async registerMeta(
     account: string,
     runId: string,
-    input: { kind: "task" | "member"; refId: string; data: Record<string, unknown> },
+    input: {
+      kind: "task" | "member";
+      refId: string;
+      data: Record<string, unknown>;
+      targetId?: unknown;
+      dimensionIds?: unknown;
+      scope?: unknown;
+      validWindow?: unknown;
+    },
   ): Promise<{ ok: true }> {
     if (input.kind !== "task" && input.kind !== "member")
       throw new ApiFailure("INVALID_INPUT", 400, "只能登记任务或成员。");
+    const metaData: Record<string, unknown> = { ...input.data };
+    for (const field of ["targetId", "dimensionIds", "scope", "validWindow"] as const)
+      if (input[field] !== undefined) metaData[field] = input[field];
     return this.dependencies.db.withAccount(account, async (client) => {
       const metaRow = await this.row(client, account, runId);
       // D3：到限（或已经在收尾/结束）之后不再新增任务。PRD §3 要求到限就停止开新活。
@@ -2817,7 +4097,7 @@ export class SwarmService {
       await client.query(
         `insert into swarm_meta(account_id,run_id,kind,ref_id,data) values($1,$2,$3,$4,$5)
          on conflict (account_id,run_id,kind,ref_id) do update set data=swarm_meta.data || excluded.data`,
-        [account, runId, input.kind, input.refId, JSON.stringify(input.data)],
+        [account, runId, input.kind, input.refId, JSON.stringify(metaData)],
       );
       const fold = await loadFold(client, account, runId);
       if (input.kind === "member") {
@@ -2914,6 +4194,10 @@ export class SwarmService {
       evidence?: unknown;
       post?: unknown;
       answerTo?: unknown;
+      targetId?: unknown;
+      dimensionIds?: unknown;
+      scope?: unknown;
+      validWindow?: unknown;
     },
   ): Promise<SubmissionResult> {
     const kind = typeof input.kind === "string" ? input.kind : "";
@@ -2976,18 +4260,22 @@ export class SwarmService {
 
       // 2) 结论（或负结果）：要么引用证据，要么是负结果。
       if (kind === "claim" || kind === "negative") {
+        const rawClaim: Record<string, unknown> = input.claim ? obj(input.claim) : {};
+        const claimWithMeta: Record<string, unknown> = { ...rawClaim };
+        for (const field of ["targetId", "dimensionIds", "scope", "validWindow"] as const)
+          if (claimWithMeta[field] === undefined && input[field] !== undefined)
+            claimWithMeta[field] = input[field];
         const claimInput =
           kind === "negative"
             ? readClaim({
-                ...(input.claim as Record<string, unknown> | undefined),
+                ...claimWithMeta,
                 text:
-                  (input.claim as Record<string, unknown> | undefined)?.text ??
+                  claimWithMeta.text ??
                   input.text ??
                   "负结果：这一路没有找到能支撑结论的证据",
-                negative:
-                  (input.claim as Record<string, unknown> | undefined)?.negative ?? input.negative,
+                negative: claimWithMeta.negative ?? input.negative,
               })
-            : readClaim(input.claim);
+            : readClaim(claimWithMeta);
         if (claimInput.negative && !result.evidenceIds.length) claimInput.negative = claimInput.negative;
         const stored = await putClaim(client, {
           account,
@@ -2999,6 +4287,8 @@ export class SwarmService {
           round: row.round,
           claim: claimInput,
           evidenceIds: result.evidenceIds,
+          barrierCrossedAt: row.barrier_crossed_at ?? null,
+          contractMode: row.contract?.mode ?? null,
         });
         result.claimIds.push(stored.claim.id);
         await this.emitSimple(client, account, runId, "claim", stored.claim);
@@ -3221,7 +4511,13 @@ export class SwarmService {
           ? input.member.trim()
           : "lead";
       const member = await this.memberOf(client, account, runId, memberName);
-      const phase: "independent" | "cross" = row.round <= 2 ? "independent" : "cross";
+      const contractMode = row.contract?.mode ?? null;
+      const barrierCrossed =
+        Boolean(row.barrier_crossed_at) ||
+        contractMode === "audit" ||
+        contractMode === "supplement";
+      const phase: "independent" | "cross" =
+        barrierCrossed || Number(row.round) >= 3 ? "cross" : "independent";
       const mode = input.include === "full" ? "full" : "summary";
 
       // 按 id 取全文：AI 要细看某条时走这条，不用把整块黑板读回来。
@@ -3695,8 +4991,12 @@ export class SwarmService {
   }
 
   /** 阶段结果（汇总面）：核实没接通，所以 verified 为空、候选全放 unverified。 */
-  async report(account: string, runId: string): Promise<SwarmReport> {
-    await this.project(account, runId);
+  async report(
+    account: string,
+    runId: string,
+    options: { readOnly?: boolean } = {},
+  ): Promise<SwarmReport> {
+    if (!options.readOnly) await this.project(account, runId);
     return this.dependencies.db.withAccountSnapshot(account, async (client) => {
       const row = await this.row(client, account, runId);
       const run = await this.runOf(client, account, runId);
@@ -3790,4 +5090,17 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/** 收尾动作给负责人的提示：立即保存已有结论并交成稿，不再开新任务。 */
+function finishPrompt(row: RunRow): string {
+  const deadline = row.finish_deadline
+    ? new Date(row.finish_deadline).toISOString()
+    : "";
+  return [
+    "现在进入收尾阶段：不要再新增任务、检索或派发新研究。",
+    `收尾原因：${row.finish_reason ?? "到达额度或用户要求结束"}。${deadline ? `收尾截止：${deadline}。` : ""}`,
+    "请立刻把已核实的结论、证据与适用条件写进黑板（research_submit / research_review_claim），并调用 research_narrative 提交完整成稿（narrative）。",
+    "还没核实的结论照实标成候选或缺口，不要伪装成已核实；写完就结束这一轮。",
+  ].join("\n");
 }

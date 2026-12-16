@@ -5,13 +5,14 @@ import path from "node:path";
 import { serve } from "@hono/node-server";
 import pg from "pg";
 import nodeProcess from "node:process";
-import { createApp } from "./api/app";
+import { createApp, createSwarmSpendGuard, createSwarmWebToolsPolicy } from "./api/app";
 import { Database } from "./db/database";
 import { readLocalLoginAlias } from "./local-login";
 import { mkdir, rm, statfs, writeFile } from "node:fs/promises";
 import { ensureKernelAuth } from "./kernel/auth";
 import { KernelService } from "./kernel/service";
 import { SwarmService } from "./swarm/service";
+import { SwarmDriver } from "./swarm/driver";
 import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
 import { createKernelDispatch } from "./kernel/dispatch";
@@ -558,6 +559,39 @@ const curriculumOwned = async (accountId: string, dossierId: string) => {
   }
 };
 
+const swarmDriver = new SwarmDriver({
+  db: database,
+  // 跨账户枚举到期动作/未终态 v2 运行的归属账户（definer 函数只回账户 id）。
+  listAccounts: async () => {
+    const rows = await database.withSystem(async (client) =>
+      (await client.query("select account_id from reinlab_swarm_active_accounts()")).rows,
+    );
+    return rows.map((row) => String(row.account_id));
+  },
+  onExecuteAction: (action) => swarmService.executeDriverAction(action),
+  isLive: (runId) => kernel.isLive(runId),
+  onActionFailed: (action, error, kind) =>
+    swarmService.onDriverActionFailed(action, error, kind),
+});
+// 模型/检索/抓取共用同一份费用预留与软水位守卫；未配价模型用配置里的峰值费率兜底。
+const swarmSpendGuard = createSwarmSpendGuard(database, {
+  inputPerMillion: Number(
+    config.REINLAB_MODEL_INPUT_CNY_PER_MILLION ??
+      config.MODEL_INPUT_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_INPUT_CNY_PER_MILLION ??
+      localSecrets.MODEL_INPUT_CNY_PER_MILLION ??
+      Number.NaN,
+  ),
+  outputPerMillion: Number(
+    config.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION ??
+      config.MODEL_OUTPUT_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION ??
+      localSecrets.MODEL_OUTPUT_CNY_PER_MILLION ??
+      Number.NaN,
+  ),
+});
+const swarmWebToolsPolicy = createSwarmWebToolsPolicy(database);
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -609,6 +643,7 @@ const app = await createApp({
   mapConfig: () => mapConfigFrom(config),
   kernel,
   swarm: swarmService,
+  swarmDriver,
   delegationModels: curriculumModels,
   curriculum: {
     store: curriculumStore,
@@ -713,6 +748,7 @@ if (realModels && providerKey) {
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
     provider: providerLabel,
     ...(providerSession ? { providerSession } : {}),
+    spendGuard: swarmSpendGuard,
   });
   registerOpenAiProxy(app, {
     auth: kernelAuth,
@@ -740,6 +776,7 @@ if (realModels && providerKey) {
         await recordSpend(client, { account: usage.account, dossier: usage.dossier, costCny: usage.costCny }).catch(() => undefined);
       });
     },
+    spendGuard: swarmSpendGuard,
   });
   // DeepSeek Search / Fetch API：内核的 web_search / web_fetch 走这里，宿主密钥不外发。
   registerWebToolsProxy(app, {
@@ -751,6 +788,8 @@ if (realModels && providerKey) {
     providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey,
     feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
     forward: (request: Request) => fetch(request, { redirect: "error" }),
+    checkPolicy: swarmWebToolsPolicy,
+    spendGuard: swarmSpendGuard,
     // 来路线索：搜索命中的 URL、已抓页面里的外链，记进 swarm_source_hit。
     noteSources: async ({ account, run, urls, kind }) => {
       const rows = urls
@@ -803,6 +842,15 @@ if (realModels && providerKey) {
   });
 }
 
+// 启动即扫描本机到期动作与未终态 v2 运行，随后按租约/重试时间持续驱动。
+void swarmDriver.start().catch((error) =>
+  console.error(
+    JSON.stringify({
+      code: "SWARM_DRIVER_START_FAILED",
+      message: String((error as Error)?.message ?? error).slice(0, 160),
+    }),
+  ),
+);
 const server = serve(
   {
     fetch: app.fetch,
@@ -947,6 +995,7 @@ const shutdown = () => {
       await closed;
     } finally {
       clearTimeout(force);
+      swarmDriver.stop();
       weatherScheduler?.stop();
       curriculumOpenmaic.stop();
       curriculumSwarm.stop();

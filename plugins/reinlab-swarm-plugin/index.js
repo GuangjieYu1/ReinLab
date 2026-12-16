@@ -208,6 +208,7 @@ export function apply(ctx, config) {
         parameters: {
           question: { type: "string", required: true, description: "一句话说清要研究的问题。" },
           scope: { type: "string", description: "边界：包含什么、不包含什么。" },
+          target_id: { type: "string", description: "这份计划针对的目标 id（可选）。" },
           quality_criteria: {
             type: "array",
             items: { type: "string" },
@@ -252,6 +253,7 @@ export function apply(ctx, config) {
           const outcome = await call("swarm", "plan", {
             question: args.question,
             scope: args.scope ?? "",
+            ...(args.target_id ? { targetId: args.target_id } : {}),
             qualityCriteria: args.quality_criteria ?? [],
             routes: (args.routes ?? []).map((route) => ({
               id: route.id,
@@ -292,6 +294,7 @@ export function apply(ctx, config) {
             enum: ["researcher", "critic", "verifier"],
           },
           route_id: { type: "string", description: "跟的路线 id（研究员必填；反驳/核实可留空）。" },
+          target_id: { type: "string", description: "这名队员负责的目标 id（可选）。" },
           label: { type: "string", description: "页面上显示的名字，如「研究员 01」。可留空。" },
           description: { type: "string", required: true, description: "这名队员负责什么，一句话。" },
           prompt: { type: "string", required: true, description: "交给他的完整任务（合同）。" },
@@ -315,10 +318,12 @@ export function apply(ctx, config) {
           await call("swarm", "meta", {
             kind: "member",
             refId: args.name,
+            ...(args.target_id ? { targetId: args.target_id } : {}),
             data: {
               role: args.role,
               label: args.label ?? null,
               routeId: args.route_id ?? null,
+              ...(args.target_id ? { targetId: args.target_id } : {}),
               ...(args.add_card ? { cardId: String(args.add_card) } : {}),
             },
           }).catch(() => undefined);
@@ -340,6 +345,12 @@ export function apply(ctx, config) {
             enum: ["root", "route", "research", "review", "verify", "synthesis", "other"],
           },
           route_id: { type: "string", description: "路线 id；根任务和汇总任务可以不填。" },
+          target_id: { type: "string", description: "这条任务针对的目标 id（可选）。" },
+          dimension_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "这条任务覆盖的维度 id（可选）。",
+          },
           parent_id: { type: "string", description: "父任务 id，如 task-1。" },
           blocked_by: { type: "array", items: { type: "string" }, description: "必须先完成的任务 id。" },
           write_scopes: { type: "array", items: { type: "string" }, description: "预计改动的目录。" },
@@ -355,10 +366,14 @@ export function apply(ctx, config) {
           await call("swarm", "meta", {
             kind: "task",
             refId: task.id,
+            ...(args.target_id ? { targetId: args.target_id } : {}),
+            ...(Array.isArray(args.dimension_ids) ? { dimensionIds: args.dimension_ids } : {}),
             data: {
               kind: args.kind,
               routeId: args.route_id ?? null,
               parentId: args.parent_id ?? null,
+              ...(args.target_id ? { targetId: args.target_id } : {}),
+              ...(Array.isArray(args.dimension_ids) ? { dimensionIds: args.dimension_ids } : {}),
             },
           }).catch(() => undefined);
           return task;
@@ -606,6 +621,12 @@ function researchTools(ctx, call, memberName, agent) {
         },
         task_id: { type: "string", description: "这条产出属于哪个任务（task-2 之类）。" },
         route_id: { type: "string", description: "属于哪条路线；不填就用你自己的路线。" },
+        target_id: { type: "string", description: "这条产出针对的目标 id（可选）。" },
+        dimension_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "这条产出覆盖的维度 id（可选）。",
+        },
         claim: {
           type: "object",
           description: "kind=claim/negative 时用。",
@@ -617,6 +638,18 @@ function researchTools(ctx, call, memberName, agent) {
               description: "依据类型：核对过的事实 / 来源自己的说法 / 我们的推断 / 实测观察。",
             },
             conditions: { type: "array", items: { type: "string" }, description: "适用条件。" },
+            scope: { type: "string", description: "结论适用范围/边界（可选）。" },
+            valid_window: {
+              type: "object",
+              description: "结论的时效窗口（可选）：起止时间、截至时间、是否开放边界及理由。",
+              properties: {
+                from: { type: "string" },
+                to: { type: "string" },
+                as_of: { type: "string" },
+                open: { type: "boolean" },
+                reason: { type: "string" },
+              },
+            },
             claim_id: { type: "string", description: "改自己之前交的结论时填原 claim id。" },
             negative: {
               type: "object",
@@ -685,12 +718,32 @@ function researchTools(ctx, call, memberName, agent) {
           member: memberName,
           ...(args.task_id ? { taskId: args.task_id } : {}),
           ...(args.route_id ? { routeId: args.route_id } : {}),
+          ...(args.target_id ? { targetId: args.target_id } : {}),
+          ...(Array.isArray(args.dimension_ids) ? { dimensionIds: args.dimension_ids } : {}),
           ...(args.claim
             ? {
                 claim: {
                   text: args.claim.text,
                   basis: args.claim.basis,
                   conditions: args.claim.conditions,
+                  ...(args.claim.scope !== undefined ? { scope: args.claim.scope } : {}),
+                  ...(args.claim.valid_window && typeof args.claim.valid_window === "object"
+                    ? {
+                        validWindow: {
+                          ...(args.claim.valid_window.from !== undefined ? { from: args.claim.valid_window.from } : {}),
+                          ...(args.claim.valid_window.to !== undefined ? { to: args.claim.valid_window.to } : {}),
+                          ...(args.claim.valid_window.as_of !== undefined
+                            ? { asOf: args.claim.valid_window.as_of }
+                            : {}),
+                          ...(args.claim.valid_window.open !== undefined ? { open: args.claim.valid_window.open } : {}),
+                          ...(args.claim.valid_window.reason !== undefined
+                            ? { reason: args.claim.valid_window.reason }
+                            : {}),
+                        },
+                      }
+                    : args.claim.valid_window === null
+                      ? { validWindow: null }
+                      : {}),
                   claimId: args.claim.claim_id,
                   ...(args.claim.negative
                     ? {

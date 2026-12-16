@@ -282,3 +282,178 @@ describe("研究插件：成稿工具（B1）", () => {
     expect(teammateTools).not.toContain("research_narrative");
   });
 });
+
+
+describe("研究插件：v2 研究语义透传与工具清单", () => {
+  it("research_task / research_submit 透传 target_id、dimension_ids、scope、valid_window，工具清单不变", async () => {
+    const plugin = await loadPlugin();
+    const tools = new Map<string, any>();
+    const calls: { url: string; body: any }[] = [];
+    const createdTasks: any[] = [];
+    let created: ((payload: any) => unknown) | undefined;
+    const agent: any = {
+      id: "agent-v2-tools",
+      ctx: {
+        tools: {
+          register: (definition: any) => {
+            tools.set(definition.name, definition);
+          },
+          get: (name: string) => tools.get(name),
+          restrict: () => undefined,
+        },
+        on: () => () => undefined,
+        effect: (fn: () => unknown) => fn(),
+      },
+    };
+    const ctx = {
+      tools: { register: () => undefined, restrict: () => undefined, get: () => undefined },
+      agents: { list: () => [] as any[], get: () => agent },
+      agentTeams: {
+        tryMembership: () => ({ role: "lead", name: "lead" }),
+        membership: () => ({ role: "lead", name: "lead" }),
+        getTask: () => null,
+        updateTask: async () => undefined,
+        spawnTeammate: async () => ({ id: "x" }),
+        createTask: async (_agent: any, input: any) => {
+          createdTasks.push(input);
+          return { id: "task-7", revision: 1, ...input };
+        },
+      },
+      systemPrompt: { append: () => undefined },
+      on: (name: string, handler: (payload: any) => unknown) => {
+        if (name === "agent/created") created = handler;
+        return () => undefined;
+      },
+      effect: (fn: () => unknown) => fn(),
+    };
+    const fetchImpl = async (url: string, init: any) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, body });
+      if (url.endsWith("/kernel/tool")) {
+        return { ok: true, json: async () => ({ result: { ok: true } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    plugin.apply(ctx, {
+      controlUrl: "http://control:3001",
+      token: "run-token",
+      workspace: "/tmp/reinlab-ws-v2-tools",
+      fetch: fetchImpl,
+    });
+    await created!({ agent });
+
+    // 工具清单静态不变：只在这 11 个既有工具里补字段，不新增工具名。
+    expect([...tools.keys()].sort()).toEqual([
+      "research_coverage",
+      "research_files",
+      "research_narrative",
+      "research_plan",
+      "research_query",
+      "research_register_approach",
+      "research_review_claim",
+      "research_spawn",
+      "research_status",
+      "research_submit",
+      "research_task",
+    ]);
+    const taskTool = tools.get("research_task");
+    expect(taskTool.parameters.properties.target_id).toBeTruthy();
+    expect(taskTool.parameters.properties.dimension_ids).toBeTruthy();
+    const submitTool = tools.get("research_submit");
+    expect(submitTool.parameters.properties.target_id).toBeTruthy();
+    expect(submitTool.parameters.properties.dimension_ids).toBeTruthy();
+    expect(submitTool.parameters.properties.claim.properties.scope).toBeTruthy();
+    expect(submitTool.parameters.properties.claim.properties.valid_window).toBeTruthy();
+
+    const task = await taskTool.execute(
+      {
+        subject: "核查讲义 A 原件",
+        description: "找到可读 PDF 并记录来源",
+        kind: "research",
+        route_id: "r1",
+        target_id: "M17",
+        dimension_ids: ["original", "pdf"],
+      },
+      {},
+    );
+    expect(task.id).toBe("task-7");
+    expect(createdTasks).toHaveLength(1);
+    const metaCall = calls.find(
+      (call) =>
+        call.url.endsWith("/kernel/tool") &&
+        call.body.tool === "meta" &&
+        call.body.args?.refId === "task-7",
+    );
+    expect(metaCall?.body).toMatchObject({
+      server: "swarm",
+      tool: "meta",
+      args: {
+        kind: "task",
+        refId: "task-7",
+        targetId: "M17",
+        dimensionIds: ["original", "pdf"],
+        data: {
+          kind: "research",
+          routeId: "r1",
+          targetId: "M17",
+          dimensionIds: ["original", "pdf"],
+        },
+      },
+    });
+
+    await submitTool.execute(
+      {
+        kind: "claim",
+        submission_id: "sub-v2-1",
+        task_id: "task-9",
+        route_id: "r1",
+        target_id: "M29",
+        dimension_ids: ["original"],
+        claim: {
+          text: "讲义 B 有直接 PDF 原件",
+          basis: "checked_fact",
+          scope: "仅 2026 春季学期",
+          valid_window: {
+            from: "2026-01-01",
+            to: "2026-06-30",
+            as_of: "2026-03-01",
+            open: false,
+            reason: "学期内有效",
+          },
+        },
+      },
+      {},
+    );
+    const submitCall = calls.find(
+      (call) =>
+        call.url.endsWith("/kernel/tool") &&
+        call.body.tool === "submit" &&
+        call.body.args?.submissionId === "sub-v2-1",
+    );
+    expect(submitCall?.body).toMatchObject({
+      server: "swarm",
+      tool: "submit",
+      args: {
+        kind: "claim",
+        submissionId: "sub-v2-1",
+        member: "lead",
+        taskId: "task-9",
+        routeId: "r1",
+        targetId: "M29",
+        dimensionIds: ["original"],
+        claim: {
+          text: "讲义 B 有直接 PDF 原件",
+          basis: "checked_fact",
+          scope: "仅 2026 春季学期",
+          validWindow: {
+            from: "2026-01-01",
+            to: "2026-06-30",
+            asOf: "2026-03-01",
+            open: false,
+            reason: "学期内有效",
+          },
+        },
+      },
+    });
+  });
+});

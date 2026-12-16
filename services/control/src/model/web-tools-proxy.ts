@@ -1,6 +1,48 @@
+import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
 import { tokenOf, type RecordedUsage } from "./messages-proxy";
+
+export const SOFT_WATERMARK_ALLOWED_OPS = [
+  "research_query",
+  "research_submit",
+  "research_review_claim",
+  "research_narrative",
+];
+
+export type WebToolsPolicyDecision = {
+  allowed: boolean;
+  code?: string;
+  message?: string;
+  remaining?: Record<string, unknown>;
+  allowedOps?: string[];
+};
+
+export type WebToolsSpendGuard = {
+  reserve: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    reservedCny: number;
+  }) => Promise<unknown>;
+  settle: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    known: boolean;
+    actualCny: number | null;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+  release: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+};
 
 export type WebToolsProxyDependencies = {
   auth: KernelAuth;
@@ -23,6 +65,15 @@ export type WebToolsProxyDependencies = {
     urls: string[];
     kind: "search" | "citation";
   }) => Promise<void>;
+  /** 软水位/预算策略：拒绝时直接回 409，不转发上游。 */
+  checkPolicy?: (input: {
+    account: string;
+    run: string;
+    operation: "search" | "fetch";
+    url?: string;
+  }) => Promise<WebToolsPolicyDecision>;
+  /** 费用预留/结算钩子：不传时完全保持旧行为。 */
+  spendGuard?: WebToolsSpendGuard;
 };
 
 type Operation = "search" | "fetch";
@@ -83,9 +134,50 @@ export function registerWebToolsProxy(
     } catch {
       return c.json({ error: { code: "WEB_BODY_INVALID", message: "请求体不是 JSON。" } }, 400);
     }
-    const target = new URL(
-      dependencies.providerBaseUrl.replace(/\/+$/, "") + "/v1/tools/" + operation,
-    );
+    const url =
+      typeof (parsed as { url?: unknown })?.url === "string" &&
+      (parsed as { url: string }).url.trim() !== ""
+        ? (parsed as { url: string }).url
+        : undefined;
+    if (dependencies.checkPolicy) {
+      let decision: WebToolsPolicyDecision;
+      try {
+        decision = await dependencies.checkPolicy({
+          account: claims.account,
+          run: claims.run,
+          operation,
+          ...(url !== undefined ? { url } : {}),
+        });
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            code: "WEB_POLICY_UNAVAILABLE",
+            message: String((error as Error)?.message ?? error).slice(0, 200),
+          }),
+        );
+        return c.json(
+          { error: { code: "WEB_POLICY_UNAVAILABLE", message: "策略检查暂不可用，这次请求没有转发。" } },
+          503,
+        );
+      }
+      if (!decision.allowed) {
+        const code = decision.code ?? "SOFT_WATERMARK_BLOCKED";
+        const message =
+          decision.message ?? "已进入收尾预算水位：不再新开检索或抓取，请用已有材料完成收尾。";
+        const remaining = decision.remaining ?? {};
+        const allowedOps = decision.allowedOps ?? [...SOFT_WATERMARK_ALLOWED_OPS];
+        return c.json(
+          {
+            code,
+            message,
+            remaining,
+            allowedOps,
+            error: { code, message, remaining, allowedOps },
+          },
+          409,
+        );
+      }
+    }
     // 一次搜多个 query：上游是单 query 接口，这里并行发、合并去重，结果自然更多。
     const queries: string[] = (() => {
       if (operation !== "search") return [];
@@ -97,6 +189,71 @@ export function registerWebToolsProxy(
         .slice(0, 5);
       return items;
     })();
+    const requestCount = queries.length > 1 ? queries.length : 1;
+    const target = new URL(
+      dependencies.providerBaseUrl.replace(/\/+$/, "") + "/v1/tools/" + operation,
+    );
+    const feeNumber = Number(dependencies.feeCny);
+    const feeCny = Number.isFinite(feeNumber) && feeNumber >= 0 ? feeNumber : 0;
+    const reservedCny = Number((feeCny * requestCount).toFixed(6));
+    const requestKey = dependencies.spendGuard ? `web:${operation}:${randomUUID()}` : "";
+    let reservation: unknown;
+    let guardSettled = false;
+    const finishGuard = async (succeededCount: number) => {
+      if (!dependencies.spendGuard || guardSettled) return;
+      guardSettled = true;
+      const base = {
+        account: claims.account,
+        dossier: claims.dossier,
+        run: claims.run,
+        requestKey,
+        ...(reservation !== undefined ? { reservation } : {}),
+      };
+      try {
+        if (succeededCount > 0)
+          await dependencies.spendGuard.settle({
+            ...base,
+            known: true,
+            actualCny: Number((feeCny * succeededCount).toFixed(6)),
+          });
+        else await dependencies.spendGuard.release(base);
+      } catch {
+        // 费用钩子自身出错不能把已经拿到结果请求改成失败；交给对账。
+      }
+    };
+    if (dependencies.spendGuard) {
+      try {
+        const result = await dependencies.spendGuard.reserve({
+          account: claims.account,
+          dossier: claims.dossier,
+          run: claims.run,
+          requestKey,
+          reservedCny,
+        });
+        const denied =
+          result === false ||
+          (result !== null &&
+            typeof result === "object" &&
+            ((result as { allowed?: unknown }).allowed === false ||
+              (result as { code?: unknown }).code === "BUDGET_EXCEEDED"));
+        if (denied)
+          throw Object.assign(new Error("本次群研预算不足，无法预留这次调用的费用。"), {
+            code: "BUDGET_EXCEEDED",
+          });
+        reservation = result;
+      } catch (error) {
+        const message =
+          String((error as Error)?.message ?? error).trim() || "本次群研预算不足，无法预留这次调用的费用。";
+        return c.json(
+          {
+            code: "BUDGET_EXCEEDED",
+            message,
+            error: { code: "BUDGET_EXCEEDED", message },
+          },
+          402,
+        );
+      }
+    }
     const send = async (payloadBody: string) =>
       dependencies.forward(
         new Request(target, {
@@ -111,6 +268,7 @@ export function registerWebToolsProxy(
       );
     let response: Response;
     let merged: unknown = null;
+    let batchSucceeded = 0;
     try {
       if (queries.length > 1) {
         // 多个 query：每个单独发（上游只吃单 query），合并去重。
@@ -122,14 +280,22 @@ export function registerWebToolsProxy(
         });
         const responses = await Promise.all(bodies.map((item) => send(item)));
         const parts = await Promise.all(responses.map((item) => item.text()));
-        const okParts = parts
-          .map((part) => {
-            try {
-              return JSON.parse(part) as { results?: Array<{ url?: string }> };
-            } catch {
-              return null;
-            }
-          })
+        const rawParsed = parts.map((part) => {
+          try {
+            return JSON.parse(part) as { results?: Array<{ url?: string }> } | null;
+          } catch {
+            return null;
+          }
+        });
+        batchSucceeded = responses.filter(
+          (item, index) =>
+            item.ok &&
+            rawParsed[index] !== null &&
+            Array.isArray(rawParsed[index]?.results) &&
+            (rawParsed[index]?.results?.length ?? 0) > 0,
+        ).length;
+        const okParts = rawParsed
+          .map((parsed, index) => (responses[index]?.ok ? parsed : null))
           .filter(Boolean) as Array<{ results?: Array<{ url?: string }> }>;
         if (!okParts.length) response = responses[0];
         else {
@@ -150,6 +316,7 @@ export function registerWebToolsProxy(
         response = await send(body);
       }
     } catch (error) {
+      await finishGuard(0);
       return c.json(
         {
           error: {
@@ -162,6 +329,7 @@ export function registerWebToolsProxy(
     }
     const text = await response.text();
     if (!response.ok) {
+      await finishGuard(0);
       const detail = (() => {
         try {
           const parsedBody = JSON.parse(text) as any;
@@ -186,12 +354,19 @@ export function registerWebToolsProxy(
     try {
       payload = JSON.parse(text);
     } catch {
+      await finishGuard(0);
       return c.json(
         { error: { code: "WEB_PROVIDER_ERROR", message: "DeepSeek 返回的不是 JSON。" } },
         502,
       );
     }
-    if (succeeded(operation, payload))
+    const succeededCount =
+      queries.length > 1
+        ? batchSucceeded
+        : succeeded(operation, payload)
+          ? 1
+          : 0;
+    if (succeededCount > 0) {
       await dependencies
         .record({
           account: claims.account,
@@ -205,9 +380,14 @@ export function registerWebToolsProxy(
           outputTokens: 0,
           cacheReadTokens: null,
           cacheWriteTokens: null,
-          costCny: dependencies.feeCny,
+          costCny:
+            succeededCount === 1
+              ? dependencies.feeCny
+              : Number((feeCny * succeededCount).toFixed(6)).toFixed(6),
         })
         .catch(() => {});
+    }
+    await finishGuard(succeededCount);
     // 来路：搜索记结果 URL；抓取记页面里的外链（citation），并给「同域名反复抓」的提示。
     if (operation === "search") {
       const urls = (Array.isArray(payload?.results) ? payload.results : [])

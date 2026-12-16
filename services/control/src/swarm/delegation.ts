@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { ApiFailure } from "../api/errors";
 import type { Database } from "../db/database";
+import { contractRequestHash, planFromContract, validateSwarmContract } from "./contract";
+import { enqueueAction } from "./driver";
+
+type SwarmContract = ReturnType<typeof validateSwarmContract>;
 
 /**
  * 跨台委托（契约 §6）。首个源台选**探索台**（`exploration`）：
@@ -22,6 +26,14 @@ export type DelegationRow = {
   adopted: boolean;
   decided_at: Date | null;
   created_at: Date;
+  request_key?: string | null;
+  request_hash?: string | null;
+};
+
+type DelegationJoinedRow = DelegationRow & {
+  result_ref?: unknown;
+  run_state?: unknown;
+  driver_version?: unknown;
 };
 
 export type DelegationView = {
@@ -37,6 +49,10 @@ export type DelegationView = {
   result?: Record<string, unknown> | null;
   request: Record<string, unknown>;
   createdAt: string;
+  /** 真实运行状态（部分/失败/取消不折叠成 done）。 */
+  runState?: string;
+  /** 驱动版本（旧 run 为 0）。 */
+  driverVersion?: number;
 };
 
 const parseResult = (raw: unknown): Record<string, unknown> | null => {
@@ -77,82 +93,253 @@ export function composeDelegationPrompt(
   return parts.filter(Boolean).join("\n\n");
 }
 
-const view = (row: DelegationRow & { result_ref?: unknown }): DelegationView => ({
-  id: String(row.id),
-  state:
-    row.state === "awaiting_confirm"
-      ? "awaiting_confirm"
-      : row.result_version > 0
-        ? "done"
-        : "running",
-  fromBench: String(row.from_bench),
-  fromDossierId: String(row.from_dossier),
-  toBench: String(row.to_bench),
-  researchDossierId: row.to_dossier ? String(row.to_dossier) : null,
-  runId: row.to_run ? String(row.to_run) : null,
-  resultVersion: Number(row.result_version ?? 0),
-  adopted: Boolean(row.adopted),
-  result: parseResult((row as { result_ref?: unknown }).result_ref),
-  request: (row.request ?? {}) as Record<string, unknown>,
-  createdAt: new Date(row.created_at).toISOString(),
-});
+const TERMINAL_RUN_STATES = new Set(["done", "partial", "unresolved", "cancelled", "failed"]);
+const TERMINAL_DELEGATION_STATES = new Set(["done", "failed", "cancelled"]);
+
+const view = (row: DelegationJoinedRow): DelegationView => {
+  const runState =
+    row.run_state === null || row.run_state === undefined ? null : String(row.run_state);
+  const runTerminal = runState !== null && TERMINAL_RUN_STATES.has(runState);
+  const resultVersion = Number(row.result_version ?? 0);
+  let state: DelegationView["state"];
+  if (row.state === "awaiting_confirm") state = "awaiting_confirm";
+  else if (row.state === "running") state = runTerminal ? "done" : "running";
+  else if (TERMINAL_DELEGATION_STATES.has(String(row.state))) state = "done";
+  else state = resultVersion > 0 && (!row.to_run || runTerminal) ? "done" : "running";
+  const rawDriverVersion = row.driver_version;
+  const driverVersion =
+    rawDriverVersion === null ||
+    rawDriverVersion === undefined ||
+    !Number.isFinite(Number(rawDriverVersion))
+      ? undefined
+      : Number(rawDriverVersion);
+  return {
+    id: String(row.id),
+    state,
+    fromBench: String(row.from_bench),
+    fromDossierId: String(row.from_dossier),
+    toBench: String(row.to_bench),
+    researchDossierId: row.to_dossier ? String(row.to_dossier) : null,
+    runId: row.to_run ? String(row.to_run) : null,
+    resultVersion,
+    adopted: Boolean(row.adopted),
+    result: parseResult(row.result_ref),
+    request: (row.request ?? {}) as Record<string, unknown>,
+    createdAt: new Date(row.created_at).toISOString(),
+    ...(runState !== null ? { runState } : {}),
+    ...(driverVersion !== undefined ? { driverVersion } : {}),
+  };
+};
+
+export type CreateDelegationInput = {
+  fromBench: string;
+  fromDossierId: string;
+  question?: string;
+  background?: string;
+  materials?: { ref: string; version?: string }[];
+  expected?: string;
+  constraints?: string;
+  /** v2 契约（可选）；给了就按契约校验、幂等哈希和真实授权预算写入。 */
+  contract?: unknown;
+};
+
+type PreparedDelegation = {
+  contract?: SwarmContract;
+  request: Record<string, unknown>;
+  requestKey: string;
+  requestHash: string;
+  budgetCny: number;
+  question: string;
+};
+
+const prepareDelegationInput = (
+  input: CreateDelegationInput,
+  idempotencyKey: string,
+): PreparedDelegation => {
+  const requestKey = String(idempotencyKey ?? "");
+  let contract: SwarmContract | undefined;
+  if (input.contract !== undefined) contract = validateSwarmContract(input.contract);
+  const question = String(contract ? contract.question : (input.question ?? ""));
+  const request: Record<string, unknown> = contract
+    ? {
+        question: contract.question,
+        background: input.background ?? null,
+        materials: contract.materials ?? input.materials ?? [],
+        expected: input.expected ?? null,
+        constraints: input.constraints ?? null,
+        mode: "swarm",
+        idempotencyKey: requestKey,
+        contractVersion: 2,
+        contract,
+      }
+    : {
+        question: input.question ?? null,
+        background: input.background ?? null,
+        materials: input.materials ?? [],
+        expected: input.expected ?? null,
+        constraints: input.constraints ?? null,
+        mode: "swarm",
+        idempotencyKey: requestKey,
+      };
+  let hashPayload: unknown;
+  if (contract) hashPayload = contract;
+  else {
+    const { idempotencyKey: _key, ...payload } = request;
+    hashPayload = payload;
+  }
+  return {
+    ...(contract ? { contract } : {}),
+    request,
+    requestKey,
+    requestHash: contractRequestHash(hashPayload),
+    budgetCny: contract ? contract.budget.maxCny : 8,
+    question,
+  };
+};
+
+const DELEGATION_JOIN_SELECT = `select d.*, r.state as run_state, r.driver_version as driver_version
+  from delegation d
+  left join swarm_run r on r.account_id=d.account_id and r.run_id=d.to_run`;
+
+const findExistingDelegation = async (
+  client: pg.PoolClient,
+  account: string,
+  fromDossierId: string,
+  requestKey: string,
+): Promise<DelegationJoinedRow | undefined> => {
+  const modern = (
+    await client.query(
+      `${DELEGATION_JOIN_SELECT}
+        where d.account_id=$1 and d.from_dossier=$2 and d.request_key=$3
+        order by d.created_at desc limit 1`,
+      [account, fromDossierId, requestKey],
+    )
+  ).rows[0] as DelegationJoinedRow | undefined;
+  if (modern) return modern;
+  // 迁移前旧行没有 request_key，继续按旧键读取（避免重复建档）。
+  return (
+    await client.query(
+      `${DELEGATION_JOIN_SELECT}
+        where d.account_id=$1 and d.from_dossier=$2 and d.request_key is null
+          and d.request->>'idempotencyKey'=$3
+        order by d.created_at desc limit 1`,
+      [account, fromDossierId, requestKey],
+    )
+  ).rows[0] as DelegationJoinedRow | undefined;
+};
+
+const assertRequestHash = (existing: DelegationJoinedRow, requestHash: string) => {
+  if (existing.request_hash && existing.request_hash !== requestHash)
+    throw new ApiFailure(
+      "IDEMPOTENCY_CONFLICT",
+      409,
+      "同一个 Idempotency-Key 已经用于不同的委托内容，请换一个新键。",
+    );
+};
+
+const ensureDelegationRow = async (
+  client: pg.PoolClient,
+  account: string,
+  input: CreateDelegationInput,
+  prepared: PreparedDelegation,
+): Promise<DelegationJoinedRow> => {
+  // Idempotency-Key 在账户内唯一：不同源档案复用同一个键也是冲突，直接 409。
+  if (prepared.requestKey) {
+    const other = (
+      await client.query(
+        `${DELEGATION_JOIN_SELECT}
+          where d.account_id=$1 and d.request_key=$2
+          order by d.created_at desc limit 1`,
+        [account, prepared.requestKey],
+      )
+    ).rows[0] as DelegationJoinedRow | undefined;
+    if (other) {
+      if (String(other.from_dossier) !== String(input.fromDossierId))
+        throw new ApiFailure(
+          "IDEMPOTENCY_CONFLICT",
+          409,
+          "同一个 Idempotency-Key 已经用于另一份源档案上的委托，请换一个新键。",
+        );
+      assertRequestHash(other, prepared.requestHash);
+      return other;
+    }
+  }
+  const existing = await findExistingDelegation(
+    client,
+    account,
+    input.fromDossierId,
+    prepared.requestKey,
+  );
+  if (existing) {
+    assertRequestHash(existing, prepared.requestHash);
+    return existing;
+  }
+  const source = (
+    await client.query(
+      "select id, bench from dossier where account_id=$1 and id=$2",
+      [account, input.fromDossierId],
+    )
+  ).rows[0];
+  if (!source) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份源档案。");
+  if (String(source.bench) !== input.fromBench)
+    throw new ApiFailure("DELEGATION_BENCH_MISMATCH", 400, "源档案和源台对不上。");
+  const id = randomUUID();
+  const inserted = (
+    await client.query(
+      `insert into delegation(id,account_id,from_dossier,from_bench,to_bench,request,budget_cny,state,request_key,request_hash)
+       values($1,$2,$3,$4,'research',$5,$6,'awaiting_confirm',$7,$8)
+       on conflict (account_id, from_dossier, request_key) where request_key is not null do nothing
+       returning id`,
+      [
+        id,
+        account,
+        input.fromDossierId,
+        input.fromBench,
+        JSON.stringify(prepared.request),
+        prepared.budgetCny,
+        prepared.requestKey,
+        prepared.requestHash,
+      ],
+    )
+  ).rows[0] as { id?: string } | undefined;
+  if (!inserted?.id) {
+    const raced = await findExistingDelegation(
+      client,
+      account,
+      input.fromDossierId,
+      prepared.requestKey,
+    );
+    if (!raced) {
+      throw new ApiFailure(
+        "IDEMPOTENCY_CONFLICT",
+        409,
+        "同一个 Idempotency-Key 的委托正在并发创建，请重试。",
+      );
+    }
+    assertRequestHash(raced, prepared.requestHash);
+    return raced;
+  }
+  const row = (
+    await client.query(`${DELEGATION_JOIN_SELECT} where d.account_id=$1 and d.id=$2`, [
+      account,
+      inserted.id,
+    ])
+  ).rows[0] as DelegationJoinedRow | undefined;
+  if (!row) throw new ApiFailure("DELEGATION_NOT_FOUND", 404, "找不到这份委托。");
+  return row;
+};
 
 export async function createDelegation(
   db: Database,
   account: string,
-  input: {
-    fromBench: string;
-    fromDossierId: string;
-    question: string;
-    background?: string;
-    materials?: { ref: string; version?: string }[];
-    expected?: string;
-    constraints?: string;
-  },
+  input: CreateDelegationInput,
   idempotencyKey: string,
 ): Promise<DelegationView> {
+  // 契约在事务外先校验：非法直接 422，不碰库。
+  const prepared = prepareDelegationInput(input, idempotencyKey);
   return db.withAccount(account, async (client) => {
-    // 按 Idempotency-Key 幂等：同一份委托重复提交返回同一个 id。
-    const existing = (
-      await client.query(
-        `select * from delegation
-          where account_id=$1 and request->>'idempotencyKey'=$2 limit 1`,
-        [account, idempotencyKey],
-      )
-    ).rows[0] as DelegationRow | undefined;
-    if (existing) return view(existing);
-    const source = (
-      await client.query(
-        "select id, bench from dossier where account_id=$1 and id=$2",
-        [account, input.fromDossierId],
-      )
-    ).rows[0];
-    if (!source) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份源档案。");
-    if (String(source.bench) !== input.fromBench)
-      throw new ApiFailure("DELEGATION_BENCH_MISMATCH", 400, "源档案和源台对不上。");
-    const id = randomUUID();
-    const request = {
-      question: input.question,
-      background: input.background ?? null,
-      materials: input.materials ?? [],
-      expected: input.expected ?? null,
-      constraints: input.constraints ?? null,
-      mode: "swarm",
-      idempotencyKey,
-    };
-    await client.query(
-      `insert into delegation(id,account_id,from_dossier,from_bench,to_bench,request,budget_cny,state)
-       values($1,$2,$3,$4,'research',$5,8,'awaiting_confirm')`,
-      [id, account, input.fromDossierId, input.fromBench, JSON.stringify(request)],
-    );
-    return view(
-      (
-        await client.query("select * from delegation where account_id=$1 and id=$2", [
-          account,
-          id,
-        ])
-      ).rows[0] as DelegationRow,
-    );
+    const row = await ensureDelegationRow(client, account, input, prepared);
+    return view(row);
   });
 }
 
@@ -163,12 +350,12 @@ export async function listDelegations(
 ): Promise<DelegationView[]> {
   return db.withAccount(account, async (client) => {
     const { rows } = await client.query(
-      `select * from delegation
-        where account_id=$1 and from_dossier=$2
-        order by created_at desc limit 20`,
+      `${DELEGATION_JOIN_SELECT}
+        where d.account_id=$1 and d.from_dossier=$2
+        order by d.created_at desc limit 20`,
       [account, fromDossierId],
     );
-    return (rows as (DelegationRow & { result_ref?: unknown })[]).map(view);
+    return (rows as DelegationJoinedRow[]).map(view);
   });
 }
 
@@ -179,66 +366,436 @@ export async function getDelegation(
 ): Promise<DelegationView> {
   return db.withAccount(account, async (client) => {
     const row = (
-      await client.query("select * from delegation where account_id=$1 and id=$2", [account, id])
-    ).rows[0] as DelegationRow | undefined;
+      await client.query(`${DELEGATION_JOIN_SELECT} where d.account_id=$1 and d.id=$2`, [
+        account,
+        id,
+      ])
+    ).rows[0] as DelegationJoinedRow | undefined;
     if (!row) throw new ApiFailure("DELEGATION_NOT_FOUND", 404, "找不到这份委托。");
     return view(row);
   });
+}
+
+export type DispatchRunInput = {
+  dossierId: string;
+  question: string;
+  prompt: string;
+  delegationId: string;
+  fromBench: string;
+  fromDossierId: string;
+  budgetCny: number;
+  request: Record<string, unknown>;
+  contract?: SwarmContract;
+};
+
+export type DispatchDelegationResult = {
+  delegationId: string;
+  researchDossierId: string;
+  runId: string;
+  state: "running";
+  question: string;
+  prompt: string;
+  request: Record<string, unknown>;
+  contract?: SwarmContract;
+  reused: boolean;
+};
+
+export type DispatchDelegationCallbacks = {
+  createDossier?: (
+    client: pg.PoolClient,
+    account: string,
+    input: { bench: string; kind?: string; title: string; intent: string },
+  ) => Promise<{ id: string }>;
+  createRun?: (
+    client: pg.PoolClient,
+    account: string,
+    input: DispatchRunInput,
+  ) => Promise<{ runId?: string; id?: string } | string>;
+  /** 事务提交后的外部启动（沿用旧 confirmDelegation 的位置参数约定）。 */
+  start?: (
+    researchDossierId: string,
+    question: string,
+    info: DispatchDelegationResult,
+  ) => Promise<unknown>;
+  /** 事务提交后的唤醒（驱动/后台任务）。 */
+  wake?: (info: DispatchDelegationResult) => Promise<unknown>;
+  onCommitted?: (info: DispatchDelegationResult) => Promise<unknown>;
+};
+
+export type DispatchDelegationInput = CreateDelegationInput & {
+  id?: string;
+  delegationId?: string;
+  idempotencyKey?: string;
+  requestKey?: string;
+  key?: string;
+};
+
+const normalizeCreatedId = (value: unknown, preferredKey: string): string => {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    for (const key of [preferredKey, "id", "runId"]) {
+      if (typeof rec[key] === "string" && rec[key]) return rec[key] as string;
+    }
+  }
+  return "";
+};
+
+/** 兜底建 run + swarm_run + 初始 run 事件（没有单独注入 createRun 回调时使用）。 */
+const insertRunRowInTx = async (
+  client: pg.PoolClient,
+  account: string,
+  input: DispatchRunInput,
+): Promise<string> => {
+  const runId = randomUUID();
+  const contract = input.contract;
+  const autonomous =
+    !!contract && (contract.interactionPolicy ?? "autonomous") !== "confirm_plan";
+  const budgetCny =
+    contract?.budget.maxCny ??
+    (Number(input.budgetCny) > 0 ? Number(input.budgetCny) : 8);
+  const delegationRef = {
+    id: input.delegationId,
+    fromBench: input.fromBench,
+    fromDossierId: input.fromDossierId,
+  };
+  await client.query(
+    `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+     values($1,$2,$3,'bench-swarm','swarm',$4,'queued',$5,$6)`,
+    [
+      runId,
+      account,
+      input.dossierId,
+      randomUUID(),
+      budgetCny,
+      JSON.stringify({ query: input.question }),
+    ],
+  );
+  const rounds = contract?.budget.rounds ?? 4;
+  const minutes = contract?.budget.minutes ?? 30;
+  if (contract) {
+    const crossNow =
+      autonomous && (contract.mode === "audit" || contract.mode === "supplement");
+    const state = autonomous ? "running" : "clarifying";
+    const planVersion = autonomous ? 1 : 0;
+    const now = new Date();
+    await client.query(
+      `insert into swarm_run(account_id,run_id,dossier_id,question,state,phase,round,plan_version,
+         limit_rounds,limit_minutes,state_reason,contract,contract_revision,driver_version,
+         barrier_crossed_at,started_at,active_since)
+       values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,2,$13,$14,$15)`,
+      [
+        account,
+        runId,
+        input.dossierId,
+        input.question,
+        state,
+        crossNow ? "cross" : "independent",
+        autonomous ? 1 : 0,
+        planVersion,
+        rounds,
+        minutes,
+        autonomous ? null : "等你确认计划",
+        JSON.stringify(contract),
+        crossNow ? now : null,
+        autonomous ? now : null,
+        autonomous ? now : null,
+      ],
+    );
+    if (autonomous) {
+      const generated = planFromContract(contract);
+      const document = {
+        ...generated,
+        version: 1,
+        needsConfirm: false,
+      };
+      await client.query(
+        `insert into swarm_plan(account_id,run_id,version,document,needs_confirm,confirmed_at)
+         values($1,$2,1,$3,false,now())`,
+        [account, runId, JSON.stringify(document)],
+      );
+      for (const route of document.routes)
+        await client.query(
+          `insert into swarm_approach(account_id,run_id,route_id,title,idea,approach_family,tags,state)
+           values($1,$2,$3,$4,$5,$6,$7,'active')
+           on conflict (account_id,run_id,route_id) do nothing`,
+          [
+            account,
+            runId,
+            route.id,
+            route.title,
+            route.idea,
+            route.idea.slice(0, 40),
+            JSON.stringify(route.targetId ? [route.targetId] : []),
+          ],
+        );
+    }
+  } else {
+    await client.query(
+      `insert into swarm_run(account_id,run_id,dossier_id,question,state,limit_rounds,limit_minutes,delegation)
+       values($1,$2,$3,$4,'clarifying',$5,$6,$7)`,
+      [
+        account,
+        runId,
+        input.dossierId,
+        input.question,
+        rounds,
+        minutes,
+        JSON.stringify(delegationRef),
+      ],
+    );
+  }
+  const eventData = {
+    id: runId,
+    dossierId: input.dossierId,
+    question: input.question,
+    state: contract ? (autonomous ? "running" : "clarifying") : "clarifying",
+    phase: "independent",
+    round: contract && autonomous ? 1 : 0,
+    planVersion: contract && autonomous ? 1 : 0,
+    limits: { rounds, minutes },
+    used: {
+      rounds: 0,
+      activeMs: 0,
+      cost: { value: null, known: false },
+      tokens: null,
+    },
+    members: { used: 0, max: 16 },
+    delegation: delegationRef,
+    startedAt: contract && autonomous ? new Date().toISOString() : null,
+    endedAt: null,
+  };
+  await client.query(
+    `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
+     values($1,$2,$3,'run',$4,'control')`,
+    [account, runId, input.dossierId, JSON.stringify(eventData)],
+  );
+  return runId;
+};
+
+/**
+ * 单事务接单：锁 delegation 行，幂等复用或创建目标档案与 swarm_run，
+ * 回写 to_dossier/to_run 并入队启动动作；提交后才回调外部启动/唤醒。
+ * `idOrInput` 可传已有委托 id，也可传创建输入（同一事务内先建委托再接单）。
+ */
+export async function dispatchDelegation(
+  db: Database,
+  account: string,
+  idOrInput: string | DispatchDelegationInput,
+  callbacks: DispatchDelegationCallbacks,
+): Promise<DispatchDelegationResult> {
+  const inputObject = typeof idOrInput === "string" ? null : idOrInput;
+  const explicitId =
+    typeof idOrInput === "string" ? idOrInput : (inputObject?.id ?? inputObject?.delegationId);
+  const createInput = inputObject && !explicitId ? inputObject : null;
+  const createKey = createInput
+    ? String(
+        createInput.idempotencyKey ??
+          createInput.requestKey ??
+          createInput.key ??
+          `dispatch:${randomUUID()}`,
+      )
+    : "";
+  const prepared = createInput ? prepareDelegationInput(createInput, createKey) : null;
+
+  const outcome = await db.withAccount(account, async (client) => {
+    let locked: DelegationRow | undefined;
+    if (createInput && prepared) {
+      const saved = await ensureDelegationRow(client, account, createInput, prepared);
+      locked = (
+        await client.query(
+          "select * from delegation where account_id=$1 and id=$2 for update",
+          [account, saved.id],
+        )
+      ).rows[0] as DelegationRow | undefined;
+    } else {
+      locked = (
+        await client.query(
+          "select * from delegation where account_id=$1 and id=$2 for update",
+          [account, explicitId],
+        )
+      ).rows[0] as DelegationRow | undefined;
+    }
+    if (!locked) throw new ApiFailure("DELEGATION_NOT_FOUND", 404, "找不到这份委托。");
+    const delegationId = String(locked.id);
+    const request = (locked.request ?? {}) as Record<string, unknown>;
+    let contract: SwarmContract | undefined = prepared?.contract;
+    if (contract === undefined) {
+      const rawContract = (request as { contract?: unknown }).contract;
+      if (rawContract !== undefined && rawContract !== null)
+        contract = validateSwarmContract(rawContract);
+    }
+    const question = String(contract?.question ?? request.question ?? "");
+    const fromBench = String(locked.from_bench);
+    const fromDossierId = String(locked.from_dossier);
+    const prompt = composeDelegationPrompt(request, fromBench);
+    const alreadyBound = Boolean(locked.to_dossier && locked.to_run);
+
+    let researchDossierId = locked.to_dossier ? String(locked.to_dossier) : "";
+    if (!researchDossierId) {
+      if (!callbacks.createDossier)
+        throw new ApiFailure("INVALID_INPUT", 500, "缺少 createDossier 回调，无法创建目标研究档案。");
+      const dossier = await callbacks.createDossier(client, account, {
+        bench: "research",
+        kind: "topic",
+        title: `委托：${question.slice(0, 40) || "研究问题"}`,
+        intent: question,
+      });
+      researchDossierId = normalizeCreatedId(dossier, "id");
+      if (!researchDossierId) throw new Error("createDossier 未返回档案 id。");
+    }
+
+    let runId = locked.to_run ? String(locked.to_run) : "";
+    if (!runId) {
+      const openRun = (
+        await client.query(
+          `select run_id from swarm_run
+            where account_id=$1 and dossier_id=$2
+              and state not in ('done','partial','unresolved','cancelled','failed')
+            order by created_at desc limit 1`,
+          [account, researchDossierId],
+        )
+      ).rows[0] as { run_id?: unknown } | undefined;
+      if (openRun?.run_id) {
+        runId = String(openRun.run_id);
+      } else {
+        const rawBudget = (locked as DelegationRow & { budget_cny?: unknown }).budget_cny;
+        const numericBudget = Number(rawBudget ?? prepared?.budgetCny ?? 8);
+        const runInput: DispatchRunInput = {
+          dossierId: researchDossierId,
+          question,
+          prompt,
+          delegationId,
+          fromBench,
+          fromDossierId,
+          budgetCny:
+            Number.isFinite(numericBudget) && numericBudget > 0
+              ? numericBudget
+              : (contract?.budget.maxCny ?? 8),
+          request,
+          ...(contract ? { contract } : {}),
+        };
+        if (callbacks.createRun) {
+          const created = await callbacks.createRun(client, account, runInput);
+          runId = normalizeCreatedId(created, "runId");
+          if (!runId) throw new Error("createRun 未返回 runId。");
+        } else {
+          runId = await insertRunRowInTx(client, account, runInput);
+        }
+      }
+    }
+
+    if (!alreadyBound) {
+      await client.query(
+        `update delegation
+            set to_dossier=coalesce(to_dossier,$3),
+                to_run=coalesce(to_run,$4),
+                state=case when state in ('done','failed','cancelled') then state else 'running' end
+          where account_id=$1 and id=$2`,
+        [account, delegationId, researchDossierId, runId],
+      );
+    }
+
+    // 旧 run（driver_version=0）走同步 start 回调，不入队无用的驱动动作。
+    const driverRow = (
+      await client.query(
+        "select driver_version from swarm_run where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0] as { driver_version?: unknown } | undefined;
+    if (Number(driverRow?.driver_version ?? 0) >= 2) {
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: "start",
+        kind: "start",
+        payload: {
+          delegationId,
+          researchDossierId,
+          question,
+          // autonomous v2 由驱动按已登记计划生成开跑指令；其余保留合成任务正文。
+          ...(contract && (contract.interactionPolicy ?? "autonomous") !== "confirm_plan"
+            ? {}
+            : { prompt }),
+          fromBench,
+          ...(contract ? { contract } : {}),
+        },
+      });
+    }
+
+    const info: DispatchDelegationResult = {
+      delegationId,
+      researchDossierId,
+      runId,
+      state: "running",
+      question,
+      prompt,
+      request,
+      ...(contract ? { contract } : {}),
+      reused: alreadyBound,
+    };
+    return { info, alreadyBound };
+  });
+
+  if (!outcome.alreadyBound) {
+    if (callbacks.start)
+      await callbacks.start(outcome.info.researchDossierId, outcome.info.question, outcome.info);
+    if (callbacks.wake) await callbacks.wake(outcome.info);
+    if (callbacks.onCommitted) await callbacks.onCommitted(outcome.info);
+  }
+  return outcome.info;
 }
 
 export async function confirmDelegation(
   db: Database,
   account: string,
   id: string,
-  start: (researchDossierId: string, question: string) => Promise<{ runId: string }>,
+  start: (
+    researchDossierId: string,
+    question: string,
+    info?: DispatchDelegationResult,
+    firstStart?: boolean,
+  ) => Promise<{ runId: string }>,
   createDossier: (
     client: pg.PoolClient,
     account: string,
     input: { bench: string; kind?: string; title: string; intent: string },
   ) => Promise<{ id: string }>,
 ): Promise<{ researchDossierId: string; runId: string }> {
-  const prepared = await db.withAccount(account, async (client) => {
-    const row = (
-      await client.query("select * from delegation where account_id=$1 and id=$2 for update", [
-        account,
-        id,
-      ])
-    ).rows[0] as DelegationRow | undefined;
-    if (!row) throw new ApiFailure("DELEGATION_NOT_FOUND", 404, "找不到这份委托。");
-    // 已经确认过：返回同一份档案与运行（幂等）。
-    if (row.to_dossier && row.to_run)
-      return { researchDossierId: String(row.to_dossier), runId: String(row.to_run) };
-    const request = (row.request ?? {}) as {
-      question?: string;
-      background?: string;
-      expected?: string;
-      constraints?: string;
-    };
-    const dossier = await createDossier(client, account, {
-      bench: "research",
-      kind: "topic",
-      title: `委托：${String(request.question ?? "研究问题").slice(0, 40)}`,
-      intent: String(request.question ?? ""),
-    });
-    await client.query(
-      "update delegation set to_dossier=$3, state='running' where account_id=$1 and id=$2",
-      [account, id, dossier.id],
-    );
-    return {
-      researchDossierId: dossier.id,
-      runId: "",
-      prompt: composeDelegationPrompt(request, String(row.from_bench)),
-    };
+  const dispatched = await dispatchDelegation(db, account, id, {
+    createDossier,
+    start: async (researchDossierId, question, info) => {
+      // 传给 start 的是变成群研任务正文的完整提示（背景/材料/约束），不是裸问题。
+      const prompt = info?.prompt ?? question;
+      let firstStart = true;
+      if (info?.runId) {
+        firstStart = await db.withAccount(account, async (client) => {
+          const row = (
+            await client.query(
+              `select r.state, r.kickoff_at,
+                      exists(
+                        select 1 from dsh_turn t
+                         where t.account_id=r.account_id and t.run_id=r.run_id
+                      ) as has_turn
+                 from swarm_run r
+                where r.account_id=$1 and r.run_id=$2`,
+              [account, info.runId],
+            )
+          ).rows[0] as
+            | { state?: string; kickoff_at?: Date | string | null; has_turn?: boolean }
+            | undefined;
+          if (!row) return true;
+          return (
+            !row.has_turn &&
+            !row.kickoff_at &&
+            (row.state ?? "clarifying") === "clarifying"
+          );
+        });
+      }
+      await start(researchDossierId, prompt, info, firstStart);
+    },
   });
-  if (prepared.runId) return prepared;
-  const started = await start(prepared.researchDossierId, prepared.prompt as string);
-  await db.withAccount(account, (client) =>
-    client.query(
-      "update delegation set to_run=$3, state='running' where account_id=$1 and id=$2",
-      [account, id, started.runId],
-    ),
-  );
-  return { researchDossierId: prepared.researchDossierId, runId: started.runId };
+  return { researchDossierId: dispatched.researchDossierId, runId: dispatched.runId };
 }
 
 /** 采用/不采用：只记一笔、挂引用，不改源档案内容。 */
