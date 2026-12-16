@@ -161,8 +161,10 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api, mapCfg }: 
   // 白模建筑已经拉齐、但顶部受光还是早先失败的「全天 unknown」残留时，自动补算一次受光让上下保持一致
   useEffect(() => {
     if (!scene || scene.buildings.length === 0) return;
-    const segs = stop.light2?.camera?.segments ?? [];
-    const staleUnknown = !stop.light2 || (segs.length > 0 && segs.every(s => s.state === 'unknown' || s.state === 'night'));
+    const cam = stop.light2?.camera;
+    const staleUnknown = !cam
+      || cam.missing.some(m => /建筑数据/.test(m))
+      || cam.segments.some(s => s.state === 'unknown' && /建筑数据/.test(s.cause?.note ?? ''));
     if (!staleUnknown) return;
     const sig = `${key}:${scene.version}`;
     if (autoRecomputed.has(sig)) return;
