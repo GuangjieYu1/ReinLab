@@ -37,9 +37,11 @@ export function enqueueBlenderJob<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+export type BlenderLookdevPreset = 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' | 'none';
+
 export type RunBlenderBuildInput = {
-  mode: 'create' | 'edit';
-  script: string;
+  mode: 'create' | 'edit' | 'import';
+  script?: string;
   baseBlendBytes?: Uint8Array | null;
   previewMaxBytes?: number;
   previewMaxTris?: number;
@@ -47,6 +49,8 @@ export type RunBlenderBuildInput = {
   timeoutMs?: number;
   /** 可选：额外渲染 4 视角（航拍/顶视/正面/背面）用于强模型视觉自检拼图。 */
   renderQuad?: boolean;
+  /** 可选：固化 AgX 色彩管理与 Compositor Fog Glow 氛围预设（默认 auto）。 */
+  lookdev?: BlenderLookdevPreset;
 };
 
 export type RunBlenderBuildResult = {
@@ -153,28 +157,48 @@ function parseDriverResult(stdout: string): Record<string, unknown> | null {
 }
 
 export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunBlenderBuildResult> {
-  await validateBlenderScript(input.script);
+  if (input.mode !== 'import') {
+    await validateBlenderScript(input.script ?? '');
+  }
   const { bin, status } = await probeBlender();
   if (!bin || !status.available || !status.canBuild) {
     throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender。');
   }
-  if (input.mode === 'edit' && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
-    throw new ApiFailure('BASE_BLEND_MISSING', 409, '编辑模式需要先有已发布的 Blender 原件。');
+  if ((input.mode === 'edit' || input.mode === 'import') && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
+    throw new ApiFailure('BASE_BLEND_MISSING', 409, input.mode === 'import' ? '请上传有效的 .blend 原件。' : '编辑模式需要先有已发布的 Blender 原件。');
+  }
+  if (input.mode === 'import' && input.baseBlendBytes) {
+    if (input.baseBlendBytes.byteLength > MAX_BLEND_BYTES) {
+      throw new ApiFailure('BLEND_TOO_LARGE', 413, `上传的 .blend 超过上限（${Math.round(MAX_BLEND_BYTES / (1024 * 1024))} MB）。`);
+    }
+    const magic = Buffer.from(input.baseBlendBytes.subarray(0, 7)).toString('ascii');
+    const zstd =
+      input.baseBlendBytes[0] === 0x28 &&
+      input.baseBlendBytes[1] === 0xb5 &&
+      input.baseBlendBytes[2] === 0x2f &&
+      input.baseBlendBytes[3] === 0xfd;
+    const gzip = input.baseBlendBytes[0] === 0x1f && input.baseBlendBytes[1] === 0x8b;
+    if (input.baseBlendBytes.byteLength < 12 || (magic !== 'BLENDER' && !zstd && !gzip)) {
+      throw new ApiFailure('BLEND_INVALID', 415, '上传的文件不是有效的 Blender (.blend) 工程文件。');
+    }
   }
 
   const maxBytes = Math.max(1024, Math.min(64 * 1024 * 1024, input.previewMaxBytes ?? DEFAULT_PREVIEW_MAX_BYTES));
   const maxTris = Math.max(500, Math.min(500_000, input.previewMaxTris ?? DEFAULT_PREVIEW_MAX_TRIS));
   const maxTex = Math.max(128, Math.min(2048, input.previewMaxTex ?? DEFAULT_PREVIEW_MAX_TEX));
-  const timeoutMs = input.timeoutMs ?? BUILD_TIMEOUT_MS;
+  const timeoutMs = input.timeoutMs ?? (input.mode === 'import' ? 240_000 : BUILD_TIMEOUT_MS);
 
   return enqueueBlenderJob(async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-build-'));
     try {
-      const scriptPath = join(workDir, 'user_scene.py');
+      let scriptPath = '';
       const outDir = join(workDir, 'out');
-      await writeFile(scriptPath, input.script, 'utf8');
+      if (input.mode !== 'import') {
+        scriptPath = join(workDir, 'user_scene.py');
+        await writeFile(scriptPath, input.script ?? '', 'utf8');
+      }
       let basePath = '';
-      if (input.mode === 'edit' && input.baseBlendBytes) {
+      if ((input.mode === 'edit' || input.mode === 'import') && input.baseBlendBytes) {
         basePath = join(workDir, 'base.blend');
         await writeFile(basePath, input.baseBlendBytes);
       }
@@ -197,6 +221,8 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           String(maxTris),
           '--max-tex',
           String(maxTex),
+          '--lookdev',
+          input.lookdev ?? (input.mode === 'import' ? 'none' : 'auto'),
           ...(input.renderQuad ? ['--render-quad'] : []),
         ],
         workDir,

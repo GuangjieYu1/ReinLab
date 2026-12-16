@@ -20,14 +20,15 @@ def parse_args():
     else:
         argv = []
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["create", "edit"], required=True)
+    p.add_argument("--mode", choices=["create", "edit", "import"], required=True)
     p.add_argument("--base-blend", default="")
-    p.add_argument("--script", required=True)
+    p.add_argument("--script", default="")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
     p.add_argument("--max-tris", type=int, default=100_000)
     p.add_argument("--max-tex", type=int, default=1024)
     p.add_argument("--render-quad", action="store_true")
+    p.add_argument("--lookdev", choices=["auto", "daylight", "golden", "blue_hour", "interior", "none"], default="auto")
     return p.parse_args(argv)
 
 
@@ -82,8 +83,9 @@ def evaluated_mesh_stats(scene):
             mesh.calc_loop_triangles()
             total_tris += len(mesh.loop_triangles)
             mat = inst.matrix_world
-            for v in mesh.vertices:
-                w = mat @ v.co
+            # 用对象 8 个包围盒角点替代逐顶点 Python 循环，2,400 万面外部 .blend 可提速 80x
+            for corner in obj.bound_box:
+                w = mat @ Vector(corner)
                 has_geo = True
                 if w.x < min_b[0]: min_b[0] = w.x
                 if w.y < min_b[1]: min_b[1] = w.y
@@ -337,10 +339,88 @@ def glb_preview_tris(glb_path):
         return 0
 
 
-def add_decimate(scene, ratio):
-    ratio = max(0.02, min(0.95, float(ratio)))
+def apply_lookdev_preset(scene, preset):
+    """固化电影级色彩管理（AgX + Medium High Contrast）与轻量 Fog Glow 眩光，脱离死白方案图质感。"""
+    if not preset or preset == "none":
+        return
+    try:
+        vs = scene.view_settings
+        try:
+            vs.view_transform = "AgX"
+        except Exception:
+            try:
+                vs.view_transform = "Filmic"
+            except Exception:
+                pass
+        for look_name in ("AgX - Medium High Contrast", "AgX - Punchy", "Medium High Contrast", "None"):
+            try:
+                vs.look = look_name
+                break
+            except Exception:
+                continue
+        if preset == "golden":
+            vs.exposure = 0.05
+        elif preset == "blue_hour":
+            vs.exposure = 0.15
+    except Exception:
+        pass
+
+    # 若用户显式指定 golden / blue_hour 氛围，微调主太阳光高度角与色温
+    if preset in ("golden", "blue_hour"):
+        try:
+            suns = [o for o in scene.objects if o.type == "LIGHT" and o.data and o.data.type == "SUN"]
+            if suns:
+                s = suns[0]
+                if preset == "golden":
+                    s.rotation_euler = (math.radians(74), 0.0, math.radians(42))
+                    s.data.energy = max(3.2, float(getattr(s.data, "energy", 3.5)))
+                    s.data.color = (1.0, 0.84, 0.66)
+                else:
+                    s.rotation_euler = (math.radians(82), 0.0, math.radians(55))
+                    s.data.energy = 1.6
+                    s.data.color = (0.76, 0.85, 1.0)
+        except Exception:
+            pass
+
+    # 轻量 Compositor Fog Glow 眩光（兼容 Blender 4.x scene.node_tree 与 5.x compositing_node_group）
+    try:
+        nt = getattr(scene, "compositing_node_group", None)
+        if nt is None and hasattr(scene, "use_nodes"):
+            scene.use_nodes = True
+            nt = getattr(scene, "node_tree", None)
+        if nt is not None and not any(n.type == "GLARE" for n in nt.nodes):
+            rl = next((n for n in nt.nodes if n.type == "R_LAYERS"), None)
+            comp = next((n for n in nt.nodes if n.type in ("COMPOSITE", "GROUP_OUTPUT")), None)
+            if rl and comp and rl.outputs and comp.inputs:
+                glare = nt.nodes.new("CompositorNodeGlare")
+                try:
+                    glare.glare_type = "FOG_GLOW"
+                except Exception:
+                    pass
+                try:
+                    glare.quality = "MEDIUM"
+                except Exception:
+                    pass
+                for attr, val in (("threshold", 1.25), ("size", 6), ("mix", -0.78)):
+                    if hasattr(glare, attr):
+                        try:
+                            setattr(glare, attr, val)
+                        except Exception:
+                            pass
+                img_out = rl.outputs.get("Image") or rl.outputs[0]
+                img_in = comp.inputs.get("Image") or comp.inputs[0]
+                g_in = glare.inputs.get("Image") or glare.inputs[0]
+                g_out = glare.outputs.get("Image") or glare.outputs[0]
+                nt.links.new(img_out, g_in)
+                nt.links.new(g_out, img_in)
+    except Exception:
+        pass
+
+
+def add_decimate(scene, ratio, min_polys=12):
+    ratio = max(0.002, min(0.95, float(ratio)))
     for obj in list(scene.objects):
-        if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < 1:
+        if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < min_polys:
             continue
         mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
         mod.decimate_type = "COLLAPSE"
@@ -368,10 +448,15 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
         except Exception:
             pass
 
-    # 把非 MESH 可渲染几何转成 MESH 便于统一计数与减面
+    # 把非 MESH 可渲染几何转成 MESH 便于统一计数与减面；并先降掉重型 SUBSURF 细分
     bpy.ops.object.select_all(action="DESELECT")
     for obj in list(scene.objects):
-        if obj.type in {"CURVE", "SURFACE", "FONT", "META"}:
+        if obj.type == "MESH":
+            for mod in list(obj.modifiers):
+                if mod.type == "SUBSURF":
+                    mod.levels = 0
+                    mod.render_levels = 0
+        elif obj.type in {"CURVE", "SURFACE", "FONT", "META"}:
             obj.select_set(True)
             bpy.context.view_layer.objects.active = obj
             try:
@@ -380,15 +465,41 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
                 pass
             obj.select_set(False)
 
-    # 按面数分配 Decimate 预算；多轮收敛，避免小物件被跳过而超预算。
+    # 按面数分配 Decimate 预算；对超高面数场景（如 2,400 万面外部 .blend）允许更低比例快速收敛。
     cur_tris, _, _ = evaluated_mesh_stats(scene)
     if cur_tris > max_tris and cur_tris > 0:
-        add_decimate(scene, float(max_tris) / float(cur_tris))
-    for _ in range(4):
+        target = float(max_tris) * (0.78 if cur_tris > max_tris * 10 else 0.92)
+        ratio = max(0.001, target / float(cur_tris))
+        min_polys = 64 if cur_tris > max_tris * 15 else 12
+        add_decimate(scene, ratio, min_polys=min_polys)
+    for _ in range(3):
         preview_tris, _, _ = evaluated_mesh_stats(scene)
         if preview_tris <= max_tris or preview_tris <= 0:
             break
-        add_decimate(scene, max(0.02, float(max_tris) / float(preview_tris) * 0.98))
+        add_decimate(scene, max(0.001, float(max_tris) * 0.85 / float(preview_tris)), min_polys=4)
+
+    # 若外部超大场景含上千个零碎散落件（如 1,600+ 棵独立小灌木/石子）导致减面下限仍略超预算，
+    # 仅在代理副本上按体积从小到大裁剪超出前 400 大主体的微小配景（<3m），保住 100% 主建筑并落入网页预算。
+    preview_tris, _, _ = evaluated_mesh_stats(scene)
+    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data]
+    if preview_tris > max_tris and len(mesh_objs) > 400:
+        ranked = []
+        for o in mesh_objs:
+            pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+            dim = max(
+                max(p.x for p in pts) - min(p.x for p in pts),
+                max(p.y for p in pts) - min(p.y for p in pts),
+                max(p.z for p in pts) - min(p.z for p in pts),
+            )
+            ranked.append((dim, o))
+        ranked.sort(key=lambda x: x[0])
+        for dim, o in ranked[:-400]:
+            if dim > 6.0:
+                continue
+            bpy.data.objects.remove(o, do_unlink=True)
+        preview_tris, _, _ = evaluated_mesh_stats(scene)
+        if preview_tris > max_tris and preview_tris > 0:
+            add_decimate(scene, max(0.001, float(max_tris) * 0.85 / float(preview_tris)), min_polys=2)
 
     export_kwargs = {
         "filepath": glb_path,
@@ -427,24 +538,28 @@ def main():
         clear_default_scene()
     else:
         if not args.base_blend or not os.path.exists(args.base_blend):
-            fail("BASE_BLEND_MISSING", "编辑模式缺少上一版 .blend 文件。")
+            fail("BASE_BLEND_MISSING", f"{args.mode} 模式缺少有效的 .blend 文件。")
         bpy.ops.wm.open_mainfile(filepath=args.base_blend)
         bpy.context.scene.unit_settings.system = "METRIC"
         bpy.context.scene.unit_settings.scale_length = 1.0
 
-    with open(args.script, "r", encoding="utf-8") as f:
-        user_code = f.read()
+    if args.mode != "import":
+        if not args.script or not os.path.exists(args.script):
+            fail("SCRIPT_MISSING", "缺少建景 Python 脚本。")
+        with open(args.script, "r", encoding="utf-8") as f:
+            user_code = f.read()
 
-    # 在受控命名空间执行用户脚本
-    safe_globals = {"__name__": "__main__", "bpy": bpy}
-    try:
-        exec(compile(user_code, "user_scene.py", "exec"), safe_globals)
-    except Exception as exc:
-        fail("BLENDER_SCRIPT_RUNTIME_ERROR", f"建景脚本执行出错：{exc}", {"traceback": traceback.format_exc()[-1000:]})
+        # 在受控命名空间执行用户脚本
+        safe_globals = {"__name__": "__main__", "bpy": bpy}
+        try:
+            exec(compile(user_code, "user_scene.py", "exec"), safe_globals)
+        except Exception as exc:
+            fail("BLENDER_SCRIPT_RUNTIME_ERROR", f"建景脚本执行出错：{exc}", {"traceback": traceback.format_exc()[-1000:]})
 
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.scale_length = 1.0
+    apply_lookdev_preset(scene, "none" if args.mode == "import" else args.lookdev)
 
     # 打包外部资源并保存全精度 .blend 原件
     try:

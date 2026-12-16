@@ -44,7 +44,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
-import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, importPlaceBlenderScene, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
 import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
@@ -1145,6 +1145,8 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       preset: z.enum(['normal', 'strong']).optional(),
       model: z.string().min(1).max(160).optional(),
       instructions: z.string().max(4000).optional(),
+      reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+      lookdev: z.enum(['auto', 'daylight', 'golden', 'blue_hour', 'interior']).optional(),
     })
     .strict();
 
@@ -1164,9 +1166,37 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         ...(parsed.data.preset ? { preset: parsed.data.preset } : {}),
         ...(parsed.data.model ? { model: parsed.data.model } : {}),
         ...(parsed.data.instructions ? { instructions: parsed.data.instructions } : {}),
+        ...(parsed.data.reasoningEffort ? { reasoningEffort: parsed.data.reasoningEffort } : {}),
+        ...(parsed.data.lookdev ? { lookdev: parsed.data.lookdev } : {}),
       },
     );
     return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/import', async (c) => {
+    const form = await c.req.formData().catch(() => null);
+    const file = form?.get('file');
+    if (!(file instanceof File) || file.size <= 0) {
+      throw new ApiFailure('INVALID_INPUT', 400, '请通过 file 字段上传 .blend 工程文件。');
+    }
+    if (file.size > 256 * 1024 * 1024) {
+      throw new ApiFailure('BLEND_TOO_LARGE', 413, '上传的 .blend 文件超过 256 MB 上限。');
+    }
+    const rawVer = form?.get('expectedVersion');
+    const expectedVersion = typeof rawVer === 'string' && /^\d+$/.test(rawVer.trim()) ? Number(rawVer.trim()) : undefined;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const result = await importPlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        blendBytes: bytes,
+        filename: file.name || 'external.blend',
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
   });
 
   app.get('/v1/creative/worlds/:dossierId/blender/generate-jobs/:jobId', (c) => {

@@ -8,7 +8,7 @@ import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { readImage, saveImage } from '../image/store';
 import { applyBatch, loadWorld } from '../service';
-import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
+import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type BlenderLookdevPreset, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
 
 export type BlenderBuildDeps = {
   db: Database;
@@ -35,6 +35,7 @@ export async function buildPlaceBlenderScene(
     expectedVersion: number;
     script: string;
     previewMaxBytes?: number;
+    lookdev?: BlenderLookdevPreset;
   },
 ): Promise<{ revision: number; blenderScene: BlenderSceneMeta; checkUrl: string; costCny: 0 }> {
   const { db } = deps;
@@ -80,6 +81,7 @@ export async function buildPlaceBlenderScene(
     script: input.script,
     baseBlendBytes: precheck.baseBlendBytes,
     previewMaxBytes,
+    ...(input.lookdev ? { lookdev: input.lookdev } : {}),
   });
 
   // 3) 短事务落盘文件 + 再次校验 expectedVersion + 原子替换地点 blenderScene 指针
@@ -134,6 +136,100 @@ export async function buildPlaceBlenderScene(
         ],
         actor: 'agent',
         note: `Blender 建景：${place.name} v${stored.version}`,
+      },
+      state,
+    );
+    return { revision: outcome.revision, blenderScene: dto, checkUrl: dto.checkUrl!, costCny: 0 };
+  });
+}
+
+export async function importPlaceBlenderScene(
+  deps: BlenderBuildDeps,
+  input: {
+    account: string;
+    dossier: string;
+    placeId: string;
+    blendBytes: Uint8Array;
+    filename?: string;
+    expectedVersion?: number;
+    previewMaxBytes?: number;
+  },
+): Promise<{ revision: number; blenderScene: BlenderSceneMeta; checkUrl: string; costCny: 0 }> {
+  const { db } = deps;
+  const previewMaxBytes = input.previewMaxBytes ?? DEFAULT_PREVIEW_MAX_BYTES;
+
+  const precheck = await db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier);
+    const place = state.document.entities.find((e) => e.id === input.placeId && e.kind === 'place');
+    if (!place || !place.place) {
+      throw new ApiFailure('PLACE_NOT_FOUND', 404, '这个地点不存在，无法导入 Blender 工程。');
+    }
+    const curVer = place.place.blenderScene?.version ?? 0;
+    if (typeof input.expectedVersion === 'number' && input.expectedVersion !== curVer) {
+      throw new ApiFailure('BLENDER_VERSION_CONFLICT', 409, `Blender 场景版本已变更（期望 v${input.expectedVersion}，当前 v${curVer}）。`);
+    }
+    return { curVer, placeName: place.name };
+  });
+
+  const executor = deps.runBuild ?? runBlenderBuild;
+  const built = await executor({
+    mode: 'import',
+    baseBlendBytes: input.blendBytes,
+    previewMaxBytes,
+    lookdev: 'none',
+  });
+
+  const label = (input.filename || 'external.blend').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80);
+  const scriptStub = new Uint8Array(Buffer.from(`# Imported external Blender scene: ${label}\n`, 'utf8'));
+
+  return db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier, { lock: true });
+    const place = state.document.entities.find((e) => e.id === input.placeId && e.kind === 'place');
+    if (!place || !place.place) {
+      throw new ApiFailure('PLACE_NOT_FOUND', 404, '这个地点在导入期间被删掉了。');
+    }
+    const curVer = place.place.blenderScene?.version ?? 0;
+    if (curVer !== precheck.curVer) {
+      throw new ApiFailure('BLENDER_VERSION_CONFLICT', 409, `导入期间该地点已被其他操作更新到 v${curVer}，本次结果未覆盖。`);
+    }
+
+    const [blendFile, glbFile, scriptFile, checkFile] = await Promise.all([
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.blendBytes, mime: 'application/octet-stream', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.previewGlbBytes, mime: 'model/gltf-binary', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: scriptStub, mime: 'text/x-python', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.checkJpgBytes, mime: 'image/jpeg', width: null, height: null }),
+    ]);
+
+    const stored: BlenderSceneMeta = {
+      blendFileId: blendFile.fileId,
+      previewGlbFileId: glbFile.fileId,
+      scriptFileId: scriptFile.fileId,
+      checkFileId: checkFile.fileId,
+      version: curVer + 1,
+      baseVersion: curVer,
+      updatedAt: new Date().toISOString(),
+      sourcePolyCount: built.sourcePolyCount,
+      previewPolyCount: built.previewPolyCount,
+      bounds: built.bounds,
+      previewMaxBytes,
+      previewBytes: built.previewBytes,
+    };
+
+    const dto = decorateBlenderScene(input.dossier, input.placeId, stored);
+    const outcome = await applyBatch(
+      client,
+      input.account,
+      input.dossier,
+      {
+        ops: [
+          {
+            op: 'entity.update',
+            id: input.placeId,
+            patch: { place: { ...place.place, blenderScene: stored } },
+          },
+        ],
+        actor: 'user',
+        note: `导入外部 .blend：${place.name} v${stored.version}（${label}）`,
       },
       state,
     );

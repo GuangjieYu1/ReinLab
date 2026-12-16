@@ -161,6 +161,20 @@ export function createLiveCreativeAdapter(dossierId: string): CreativeAdapter {
     blenderGetJob: jobId => call('GET', `${base}/blender/jobs/${enc(jobId)}`),
     blenderGeneratePlace: (placeId, body) => call('POST', `${base}/places/${enc(placeId)}/blender/generate`, body),
     blenderGetGenerateJob: jobId => call('GET', `${base}/blender/generate-jobs/${enc(jobId)}`),
+    blenderImportPlace: async (placeId, file, expectedVersion) => {
+      const form = new FormData();
+      form.append('file', file, file.name || 'scene.blend');
+      if (typeof expectedVersion === 'number') form.append('expectedVersion', String(expectedVersion));
+      const res = await fetch(`/backend${base}/places/${enc(placeId)}/blender/import`, {
+        method: 'POST',
+        body: form,
+        credentials: 'same-origin',
+        headers: { 'X-ReinLab-CSRF': '1', 'Idempotency-Key': crypto.randomUUID() },
+      });
+      const value = await res.json().catch(() => null);
+      if (!res.ok) throw new CreativeError(value?.message ?? '导入 .blend 工程失败', value?.code ?? `HTTP_${res.status}`, value);
+      return value;
+    },
     scoutUpload: async (files, opts = {}) => {
       const form = new FormData();
       for (const f of files) form.append('files', f, f.name);
