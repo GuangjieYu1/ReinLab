@@ -412,53 +412,66 @@ async function probeVideoDurationSec(videoPath: string): Promise<number> {
 }
 
 /**
- * 完整实拍视频双轨预处理：
- * 1) 轨道 B：等距抽取覆盖 0%→100% 全程的 16 帧时序画面，带时间戳编号拼成 1440×860 4×4 全程动线故事板，直传建景视觉模型（如 6.3 Astra）；
- * 2) 轨道 A：转码紧凑 480p@1.2fps 完整 MP4（<4.5MB），供支持原生 video_url 的多模态模型（如 Magpie xiaomi/mimo-v2.6-pro）观看整段视频提取连续 3D 游览动线与邻接拓扑。
+ * 完整实拍视频预处理：
+ * - 视觉大模型直看模式（如 6.3 Astra）：直接抽取高清单帧时序序列（640px 逐帧直传），跳过任何第三方中转转述，让模型亲眼按人体/护栏/漫游时长还原真实空间尺度与大小比例；
+ * - 非视觉模型兜底模式（如 DeepSeek）：额外生成紧凑 480p MP4 供原生视频模型提取文字动线蓝图。
  */
 async function prepareFullVideoReference(
   videoBytes: Buffer,
   title: string,
-): Promise<{ durationSec: number; storyboardJpeg: Buffer | null; compactMp4Base64: string | null }> {
+  opts: { directFrameCount: number; needCompactMp4: boolean },
+): Promise<{
+  durationSec: number;
+  directFrames: { sec: number; base64: string }[];
+  storyboardJpeg: Buffer | null;
+  compactMp4Base64: string | null;
+}> {
   const dir = await mkdtemp(join(tmpdir(), 'reinlab-blender-vid-'));
   try {
     const inPath = join(dir, 'input.mp4');
     await writeFile(inPath, videoBytes);
     const durationSec = await probeVideoDurationSec(inPath);
 
-    // 轨道 B：16 帧全程等距时序抽帧并拼 4×4 带时间戳故事板
-    const tileCount = 16;
+    // 抽高清单帧时序序列（覆盖 0%→100% 全程，自动过滤纯黑转场帧）
+    const count = Math.max(6, Math.min(24, opts.directFrameCount));
     const framePaths: { idx: number; sec: number; path: string }[] = [];
-    for (let k = 0; k < tileCount; k += 1) {
-      const sec = Math.max(0.1, Math.min(Math.max(0.2, durationSec - 0.15), ((k + 0.5) / tileCount) * durationSec));
+    for (let k = 0; k < count; k += 1) {
+      const sec = Math.max(0.15, Math.min(Math.max(0.25, durationSec - 0.15), ((k + 0.5) / count) * durationSec));
       framePaths.push({ idx: k, sec, path: join(dir, `f_${String(k).padStart(2, '0')}.jpg`) });
     }
-    // 4 路并发快速抽帧（-ss 放 -i 前毫秒级定位）
     for (let i = 0; i < framePaths.length; i += 4) {
       await Promise.all(
         framePaths.slice(i, i + 4).map((f) =>
           execFileAsync(
             'ffmpeg',
-            ['-y', '-ss', f.sec.toFixed(2), '-i', inPath, '-frames:v', '1', '-q:v', '4', '-vf', 'scale=360:-2', f.path],
+            ['-y', '-ss', f.sec.toFixed(2), '-i', inPath, '-frames:v', '1', '-q:v', '4', '-vf', 'scale=640:-2', f.path],
             { timeout: 15_000 },
           ).catch(() => undefined),
         ),
       );
     }
 
-    let storyboardJpeg: Buffer | null = null;
-    const validFrames: { idx: number; sec: number; buf: Buffer }[] = [];
+    const directFrames: { sec: number; base64: string }[] = [];
+    const validRaw: { sec: number; buf: Buffer }[] = [];
     for (const f of framePaths) {
       try {
         const buf = await readFile(f.path);
-        if (buf.byteLength > 500) validFrames.push({ idx: f.idx, sec: f.sec, buf });
+        // 跳过纯黑/严重遮挡极小帧
+        if (buf.byteLength > 2800) {
+          validRaw.push({ sec: f.sec, buf });
+          directFrames.push({ sec: f.sec, base64: buf.toString('base64') });
+        }
       } catch {
         // 跳过未解码帧
       }
     }
-    if (validFrames.length >= 4) {
+
+    // 仅在需要紧凑拼图（非视觉模型兜底）时合成 4×4 故事板
+    let storyboardJpeg: Buffer | null = null;
+    if (opts.needCompactMp4 && validRaw.length >= 4) {
+      const pick = validRaw.slice(0, 16);
       const cols = 4;
-      const rows = Math.ceil(validFrames.length / cols);
+      const rows = Math.ceil(pick.length / cols);
       const W = 344;
       const H = 192;
       const PAD = 10;
@@ -468,10 +481,10 @@ async function prepareFullVideoReference(
       const totalH = HEADER + PAD + rows * (LH + H + PAD);
       const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       let svg = `<svg width="${totalW}" height="${totalH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0f141a"/>`;
-      svg += `<text x="${PAD + 2}" y="20" fill="#f8fafc" font-family="PingFang SC, Helvetica, sans-serif" font-size="14" font-weight="700">${esc(`完整实拍视频全程动线（${title} · 共 ${Math.round(durationSec)}s · #01→#${String(validFrames.length).padStart(2, '0')} 按时间顺序）`)}</text>`;
+      svg += `<text x="${PAD + 2}" y="20" fill="#f8fafc" font-family="PingFang SC, Helvetica, sans-serif" font-size="14" font-weight="700">${esc(`完整实拍视频全程动线（${title} · 共 ${Math.round(durationSec)}s）`)}</text>`;
       const comps: sharp.OverlayOptions[] = [];
-      for (let i = 0; i < validFrames.length; i += 1) {
-        const item = validFrames[i]!;
+      for (let i = 0; i < pick.length; i += 1) {
+        const item = pick[i]!;
         const r = Math.floor(i / cols);
         const c = i % cols;
         const x = PAD + c * (W + PAD);
@@ -484,43 +497,31 @@ async function prepareFullVideoReference(
       storyboardJpeg = await sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 85 }).toBuffer();
     }
 
-    // 轨道 A：整段视频转码紧凑 480p@1.2fps MP4 供原生视频模型观看
     let compactMp4Base64: string | null = null;
-    try {
-      const compactPath = join(dir, 'compact.mp4');
-      const fps = durationSec > 90 ? '0.8' : durationSec > 50 ? '1.1' : '1.4';
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          inPath,
-          '-vf',
-          `scale='min(480,iw)':-2,fps=${fps}`,
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-crf',
-          '31',
-          '-pix_fmt',
-          'yuv420p',
-          '-an',
-          '-movflags',
-          '+faststart',
-          compactPath,
-        ],
-        { timeout: 45_000 },
-      );
-      const compactBuf = await readFile(compactPath);
-      if (compactBuf.byteLength > 1000 && compactBuf.byteLength <= 4.8 * 1024 * 1024) {
-        compactMp4Base64 = compactBuf.toString('base64');
+    if (opts.needCompactMp4) {
+      try {
+        const compactPath = join(dir, 'compact.mp4');
+        const fps = durationSec > 90 ? '0.8' : durationSec > 50 ? '1.1' : '1.4';
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y', '-i', inPath,
+            '-vf', `scale='min(480,iw)':-2,fps=${fps}`,
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '31', '-pix_fmt', 'yuv420p', '-an', '-movflags', '+faststart',
+            compactPath,
+          ],
+          { timeout: 45_000 },
+        );
+        const compactBuf = await readFile(compactPath);
+        if (compactBuf.byteLength > 1000 && compactBuf.byteLength <= 4.8 * 1024 * 1024) {
+          compactMp4Base64 = compactBuf.toString('base64');
+        }
+      } catch {
+        compactMp4Base64 = null;
       }
-    } catch {
-      compactMp4Base64 = null;
     }
 
-    return { durationSec, storyboardJpeg, compactMp4Base64 };
+    return { durationSec, directFrames, storyboardJpeg, compactMp4Base64 };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -609,10 +610,10 @@ export function inferSpaceType(
 const INDOOR_GRAYBOX_SYSTEM_PROMPT = `你是电影级 Blender 4.x/5.x 室内展厅与建筑空间总图灰模师（阶段 1 · 室内结构闸门）。只输出一段精炼可执行的纯 Python bpy/bmesh 灰模脚本（用 \`\`\`python ... \`\`\` 包裹，不要解释文字）。
 阶段 1 目标——**只把室内空间围合、挑空屋顶结构、展陈分区与核心大展品体量做对**：
 1. 只允许导入 bpy、bmesh、math、mathutils、random、itertools、functools、collections、colorsys、dataclasses、typing、enum；严禁 import os/sys/subprocess/pathlib/socket/requests/statistics，严禁 open/exec/eval/getattr/setattr，严禁 bpy.ops.wm.save_* / bpy.ops.export_scene.*。
-2. 先清空场景；米制、Blender Z-up（室内地面基准 Z=0，场景居中于原点附近，室内长宽约 24–42m、挑空净高按实景 8–14m）。
+2. 先清空场景；米制、Blender Z-up（室内地面基准 Z=0，场景居中于原点附近；严禁被小房间默认框带偏——大型博物馆主展厅必须按实拍视频中人体身高 1.7m、护栏 1.1m 与漫游时长还原真实大尺度，通常长 **32–46m × 宽 20–28m × 挑空净高 10–14m**）。
 3. **室内切顶命名规范（极其重要！）**：所有屋顶封盖与吊顶板物体名称必须以 \`Ceiling_\` 开头（如 \`Ceiling_Deck\`），方便宿主在切顶俯视自检时自动隐藏屋顶；核心展品/悬吊展品物体名称带 \`Exhibit_\` 或 \`Skeleton_\`（如 \`Exhibit_TRex\`、\`Exhibit_Pterosaur\`），切顶俯视时仍保留可见。
-4. **忠实实景空间分区**：
-   - 完整建出四面封闭展墙、地面、挑空弧形主肋拱梁与倾斜木顶（若实景如此）、入口序厅/转角墙、中央核心展台（带高低台阶）、核心大型展品占位体量（如高大恐龙骨架轮廓、卧姿海爬骨架、屋顶悬挂翼龙）、四周展柜/壁画灯箱墙/复原沙盘区与宽敞观众通行通道；
+4. **忠实实景空间尺度与展品占厅比例（防骨架夸张放大！）**：
+   - **严禁把单一大型展品（如霸王龙骨架）塞满大半个展厅！** 按真实比例，霸王龙骨架全长约 11–12m、高约 4.2m，在大展厅中**仅占地板面积约 5%–10%**，必须给四周留出 4–8m 宽敞观众漫游动线，并如实建出视频全程经过的各个独立展区（如序厅入口墙、化石浮雕墙、演化互动展墙、古鱼/海爬展区、恐龙防御繁殖展区、生态复原沙盘与核心骨架岛台）；
    - **禁止室外太阳光穿墙**！用室内主顶灯/聚光灯照亮核心展台与四面展墙，避免纯黑死暗；
    - 只用 6–8 个简明占位材质区分地坪、展墙、发光蓝壁画/灯箱、吊顶暖木、白色主肋梁、展台底座与核心展品；约 **160–240 行**，不调 bpy.ops.object.mode_set。`;
 
@@ -751,40 +752,73 @@ export async function generatePlaceBlenderScene(
   const refs = place.place!.refs ?? [];
   let visualNotes = '';
   const videoWalkthroughBlocks: string[] = [];
+  const directVideoFrameImgs: { mime: string; base64: string; caption: string }[] = [];
+  const videoMetaLines: string[] = [];
 
-  // 若地点附带完整实拍视频（kind='video'），执行双轨全视频解析：
-  // 轨道 A（原生完整 MP4 动线蓝图）+ 轨道 B（16 帧 0%→100% 时序故事板直传建景视觉模型）
+  // 若地点附带完整实拍视频（kind='video'）：
+  // - 当选定的建景模型支持视觉（如 codex/gpt-6.3-astra）：直接把整段视频按时序抽成 30 帧 640px 高清单帧流（零中转失真！）直传给建景模型亲眼测量人体/护栏/步行尺度与展区大小关系；
+  // - 当选定模型不支持视觉（如 DeepSeek）：由原生视频模型看完整 MP4 提取连续动线蓝图兜底。
   if (rawVideos.length > 0) {
-    input.onPhase?.('analyzing_refs', `正在解析 ${rawVideos.length} 段完整实拍视频（全程 16 帧动线故事板 + 原生视频空间拓扑）…`);
+    input.onPhase?.(
+      'analyzing_refs',
+      resolved.vision
+        ? `正在将 ${rawVideos.length} 段完整实拍视频拆为高清单帧时序流直传 ${resolved.modelId}…`
+        : `正在解析 ${rawVideos.length} 段完整实拍视频（原生视频空间拓扑）…`,
+    );
+    const totalFrameBudget = rawVideos.length === 1 ? 24 : 30;
+    const perVideoFrames = Math.max(10, Math.floor(totalFrameBudget / rawVideos.length));
     for (let i = 0; i < rawVideos.length; i += 1) {
       const vid = rawVideos[i]!;
-      const prepVid = await prepareFullVideoReference(vid.bytes, vid.title);
-      if (prepVid.storyboardJpeg) {
-        loadedImgs.unshift({
-          mime: 'image/jpeg',
-          base64: prepVid.storyboardJpeg.toString('base64'),
-          caption: `【完整实拍视频 ${i + 1} · 16 帧全程动线故事板】${vid.title}（共 ${Math.round(prepVid.durationSec)}s，#01→#16 按拍摄时间顺序完整覆盖整段游览路径）`,
+      const prepVid = await prepareFullVideoReference(vid.bytes, vid.title, {
+        directFrameCount: perVideoFrames,
+        needCompactMp4: !resolved.vision,
+      });
+      videoMetaLines.push(
+        `- 完整实拍视频 ${i + 1}《${vid.title}》：时长 ${Math.round(prepVid.durationSec)} 秒，已按时间顺序直传 ${prepVid.directFrames.length} 帧高清单帧（覆盖 00:00→${fmtSec(prepVid.durationSec)} 全程）`,
+      );
+      if (resolved.vision) {
+        prepVid.directFrames.forEach((f, idx) => {
+          directVideoFrameImgs.push({
+            mime: 'image/jpeg',
+            base64: f.base64,
+            caption: `【完整视频 ${i + 1}《${vid.title}》· 帧 ${idx + 1}/${prepVid.directFrames.length} · t=${fmtSec(f.sec)}】`,
+          });
         });
-      }
-      if (prepVid.compactMp4Base64 && videoAnalyzerCandidates.length > 0) {
-        const walked = await analyzeFullVideoWalkthrough({
-          compactMp4Base64: prepVid.compactMp4Base64,
-          title: vid.title,
-          durationSec: prepVid.durationSec,
-          placeName: place.name,
-          worldTitle: world.title,
-          isIndoor,
-          candidates: videoAnalyzerCandidates,
-        });
-        if (walked) {
-          videoWalkthroughBlocks.push(
-            `### 完整实拍视频 ${i + 1}《${vid.title}》（${Math.round(prepVid.durationSec)}s，原生视频空间解析 · ${walked.modelRef}）\n${walked.text}`,
-          );
+      } else {
+        if (prepVid.storyboardJpeg) {
+          loadedImgs.unshift({
+            mime: 'image/jpeg',
+            base64: prepVid.storyboardJpeg.toString('base64'),
+            caption: `【完整实拍视频 ${i + 1} 全程动线故事板】${vid.title}（${Math.round(prepVid.durationSec)}s）`,
+          });
+        }
+        if (prepVid.compactMp4Base64 && videoAnalyzerCandidates.length > 0) {
+          const walked = await analyzeFullVideoWalkthrough({
+            compactMp4Base64: prepVid.compactMp4Base64,
+            title: vid.title,
+            durationSec: prepVid.durationSec,
+            placeName: place.name,
+            worldTitle: world.title,
+            isIndoor,
+            candidates: videoAnalyzerCandidates,
+          });
+          if (walked) {
+            videoWalkthroughBlocks.push(
+              `### 完整实拍视频 ${i + 1}《${vid.title}》（${Math.round(prepVid.durationSec)}s，原生视频空间解析 · ${walked.modelRef}）\n${walked.text}`,
+            );
+          }
         }
       }
     }
   }
   const videoWalkthroughNotes = videoWalkthroughBlocks.join('\n\n');
+  // 阶段 1 直传视觉附件：完整视频高清单帧时序流 + 精选高清照片；阶段 2 精雕用精选视频关键帧（最多 14 帧）+ 高清照片 + 2×2 灰模诊断图
+  const stage1VisionImgs = [...directVideoFrameImgs, ...loadedImgs];
+  const stage2VideoSample =
+    directVideoFrameImgs.length <= 14
+      ? directVideoFrameImgs
+      : Array.from({ length: 14 }, (_, k) => directVideoFrameImgs[Math.floor((k * (directVideoFrameImgs.length - 1)) / 13)]!);
+  const stage2VisionImgs = [...stage2VideoSample, ...loadedImgs];
 
   // 非视觉模型（如 DeepSeek）用本机 VLM 快速拆解实景参考图；多模态强模型直接看原图，避免文字转译失真
   if (loadedImgs.length > 0 && deps.vision && !resolved.vision) {
@@ -808,18 +842,23 @@ export async function generatePlaceBlenderScene(
   }
 
   const room = place.place?.room;
-  const roomLine = room?.outline?.length
-    ? (() => {
-        const xs = room.outline.map(([x]) => x);
-        const zs = room.outline.map(([, z]) => z);
-        const w = (Math.max(...xs) - Math.min(...xs)).toFixed(1);
-        const d = (Math.max(...zs) - Math.min(...zs)).toFixed(1);
-        return `空间参考尺度：宽 ${w}m × 深 ${d}m × 高 ${room.height.toFixed(1)}m（若室外真实建筑尺度更大，请按真实建筑比例建模并保持居中）`;
-      })()
-    : '空间参考尺度：按真实建筑/展厅合理比例居中建模';
+  const roomLine = (() => {
+    if (room?.outline?.length) {
+      const xs = room.outline.map(([x]) => x);
+      const zs = room.outline.map(([, z]) => z);
+      const wNum = Math.max(...xs) - Math.min(...xs);
+      const dNum = Math.max(...zs) - Math.min(...zs);
+      // 带有真实完整漫游视频或大型博物馆展厅时，不要被 16×12×6.5m 占位白模框误导缩成小房间！
+      if (rawVideos.length > 0 && isIndoor && (Math.max(wNum, dNum) <= 22 || room.height <= 7.5)) {
+        return '空间真实尺度（极其重要）：数据库里的初始占位框仅供参考，**严禁按小房间压缩！** 请直接依据下方完整实拍视频连续帧里的真实访客身高（1.70m）、栏杆高度（1.10m）、门洞高度（2.4m）与连续漫游步行距离，反推真实展厅体量（大型博物馆主展厅通常长 34–46m × 宽 20–28m × 挑空高 10–13m），并严格保住核心恐龙骨架只占展厅面积约 5%–10% 的真实大小比例！';
+      }
+      return `空间参考尺度：宽 ${wNum.toFixed(1)}m × 深 ${dNum.toFixed(1)}m × 高 ${room.height.toFixed(1)}m（若实景建筑/展厅尺度更大，请严格以实拍画面中的人体与建筑比例为准）`;
+    }
+    return '空间参考尺度：严格依据实拍视频/照片中的人体与建筑比例居中建模';
+  })();
 
-  // 有实景图直传多模态模型时，精简文字描述、优先信任原图事实，防止文案里的比喻带偏建筑拓扑
-  const directImageFirst = resolved.vision && loadedImgs.length > 0;
+  // 有实景图/视频单帧流直传多模态模型时，优先信任原图与视频连续帧事实，防止文案带偏比例与拓扑
+  const directImageFirst = resolved.vision && stage1VisionImgs.length > 0;
   const refMetaText = refs.length
     ? refs
         .map((r, i) => `${i + 1}. ${r.caption || r.title || '实景图'}${r.angle ? `（视角:${r.angle}）` : ''}${r.lighting ? `（光线:${r.lighting}）` : ''}${!directImageFirst && r.architectureNotes ? `｜建筑笔记：${r.architectureNotes}` : ''}`)
@@ -830,10 +869,17 @@ export async function generatePlaceBlenderScene(
     ? [
         `目标真实地点：《${world.title}》—「${place.name}」`,
         roomLine,
-        rawVideos.length > 0
-          ? `已附 ${loadedImgs.length} 张真实实景视觉资料（包含 ${rawVideos.length} 段完整实拍视频的 16 帧全程时序动线故事板 + 精选实景高清单图）。请严格按照视频全程漫游动线（#01→#16 的左右/前后空间邻接关系）与照片真实形态 1:1 复原空间拓扑、展陈排布、建筑结构与灯光氛围。`
+        directVideoFrameImgs.length > 0
+          ? [
+              `已为你直接传入 ${rawVideos.length} 段完整实拍漫游视频的高清单帧连续序列（共 ${directVideoFrameImgs.length} 帧独立高清画面，按拍摄时间 t=00:00→结尾逐帧排列）+ ${loadedImgs.length} 张精选高清实景照片：`,
+              ...videoMetaLines,
+              '【亲眼看视频还原真实比例铁律】：',
+              '1. 请亲自沿着连续视频帧的时间轴（t=00:00 → 结束）追踪镜头行走路径，完整复原沿途经过的每一个真实展区与左右/前后空间关系；',
+              '2. 严格以帧内真实游客（1.7m）、展台护栏（1.1m）、通道宽度（4–8m）与步行时长校准整个展厅长宽高（约 34–46m × 20–28m × 10–13m）；',
+              '3. **核心展品大小比例绝不夸大**：霸王龙骨架实景只是宏大展厅中的一小块独立展岛（骨架长约 11–12m、高约 4.2m，含展台仅占全厅面积约 6%–12%），绝不能做成占满全厅半壁江山的巨无霸！其余展区（序厅入口、化石浮雕墙、古鱼/三叠纪海爬展区、互动屏幕墙、恐龙防御繁殖展区、生态复原沙盘）必须拥有各自真实独立的展墙与宽敞观众广场。',
+            ].join('\n')
           : `已附 ${loadedImgs.length} 张真实实景参考图（请以照片中的真实建筑形态、翼体/体块排布、材质颜色、栈桥/花坛/水岸数量与比例为唯一视觉准绳，不要臆造对称或额外翼体）。`,
-        videoWalkthroughNotes ? `【完整实拍视频原生空间动线与邻接拓扑蓝图（必须严格遵循其左右/前后空间串联关系）】：\n${videoWalkthroughNotes}` : '',
+        videoWalkthroughNotes ? `【完整实拍视频原生空间动线与邻接拓扑蓝图】：\n${videoWalkthroughNotes}` : '',
         input.instructions?.trim() ? `导演补充要求：${input.instructions.trim()}` : '',
         '请直接输出完整可运行的 Blender Python 建景脚本（```python ... ```）。',
       ]
@@ -899,7 +945,7 @@ export async function generatePlaceBlenderScene(
   const llmRes = await invokeBlenderLlm(resolved, {
     system: round1System,
     userText: round1UserPrompt,
-    ...(directImageFirst ? { images: loadedImgs } : {}),
+    ...(directImageFirst ? { images: stage1VisionImgs } : {}),
     ...(useGrayboxGate
       ? grayboxReasoningEffort ? { reasoningEffort: grayboxReasoningEffort } : {}
       : finalReasoningEffort ? { reasoningEffort: finalReasoningEffort } : {}),
@@ -982,7 +1028,7 @@ export async function generatePlaceBlenderScene(
 
       const critiqueImages = resolved.vision
         ? [
-            ...loadedImgs.map((img, i) => ({ ...img, caption: `【实景参考原图 ${i + 1}】${img.caption}` })),
+            ...stage2VisionImgs.map((img, i) => ({ ...img, caption: img.caption.startsWith('【') ? img.caption : `【实景参考原图 ${i + 1}】${img.caption}` })),
             {
               mime: 'image/jpeg',
               base64: checkSheetBuf.toString('base64'),
@@ -998,11 +1044,11 @@ export async function generatePlaceBlenderScene(
 
       const critiquePrompt = isIndoor
         ? [
-            `你已完成「${place.name}」的阶段 1 室内灰模骨架（${draftBuilt.sourcePolyCount.toLocaleString()} 面）。现在进入【阶段 2 · 室内空间纠偏 + 博物馆电影级 Lookdev 精雕定稿】。`,
+            `你已完成「${place.name}」的阶段 1 室内灰模骨架（${draftBuilt.sourcePolyCount.toLocaleString()} 面）。现在进入【阶段 2 · 室内空间尺度纠偏 + 博物馆电影级 Lookdev 精雕定稿】。`,
             videoWalkthroughNotes ? `【完整实拍视频空间动线与邻接拓扑蓝图（务必核对所有展区串联顺序与左右位置）】：\n${videoWalkthroughNotes}` : '',
             vlmGrayboxCritique ? `视觉审核员对照实景原图与 2×2 室内灰模拼图发现的核心差距：\n${vlmGrayboxCritique}` : '',
-            '请逐象限严格对照【实景参考原图】与【阶段 1 室内灰模 2×2 四视图拼图】，先修准全部空间与展陈偏差，再全面升级建筑细部、骨架展品与戏剧灯光：',
-            '1. **对照「1. 切顶俯视总平面」**：核查展厅分区动线——序厅入口、中央核心骨架岛台、鱼龙化石墙、恐龙巢穴复原沙盘、四周嵌入式展柜是否比例得当、通道宽敞不穿模。',
+            '请逐象限严格对照上方实拍视频连续帧、实景照片与【阶段 1 室内灰模 2×2 四视图拼图】，**首要核查空间尺度与展品占比**，再全面升级建筑细部、骨架展品与戏剧灯光：',
+            '1. **对照「1. 切顶俯视总平面」严查尺度与大小比例**：确认整个展厅长宽达到实拍宏大尺度（如 34–46m × 20–28m × 高 10–13m），**核心恐龙骨架展台只占全厅面积约 6%–12%**（绝不塞满全厅！），周围有宽敞的 4–8m 漫游通道及沿视频动线依次展开的各个独立展区（序厅入口、鱼龙化石墙、古鱼与三叠纪海爬区、演化互动展墙、恐龙防御繁殖展区、恐龙巢穴复原沙盘）。',
             '2. **对照「2/3/4 室内广角与夹层俯拍」**：核查**巨型白色弧形钢结构主肋拱梁 + 深红棕暖木斜顶**气势是否到位；**环绕高位电光蓝恐龙剪影灯箱墙**、端墙巨幅史前海洋绘景/发光大屏、序厅霸王龙头与发光圆形主题标牌是否完整覆盖四面展墙（严禁出现空白灰墙或相机穿墙遮挡）。',
             '3. **核心展品雕塑性与博物馆级 Lookdev**：',
             '   - 仔细雕琢中央霸王龙完整骨架与卧姿海生爬行动物骨架（清晰头骨、脊柱、肋骨笼阵列、四肢骨、尾椎与支架）、高空钢索悬吊的 3 只展翅翼龙、端墙浮雕鱼龙化石与沙盘棕榈苏铁恐龙蛋；',

@@ -522,14 +522,85 @@ def apply_lookdev_preset(scene, preset):
         pass
 
 
+def set_decimate(obj, ratio):
+    """在对象上设置/更新单一 Decimate 修改器，绝不叠加多个 Decimate 造成指数级删面破洞。"""
+    ratio = max(0.002, min(0.98, float(ratio)))
+    mod = obj.modifiers.get("__REINLAB_DECIMATE")
+    if mod is None:
+        mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+    mod.ratio = ratio
+
+
+def is_disconnected_tile_mesh(obj):
+    """检测网格是否由大量互不共顶点的独立面板/瓦片构成（verts/polys >= 2.8）。对这类网格直接 Collapse 会直接删掉整块面板形成透明破洞。"""
+    if obj.type != "MESH" or not obj.data:
+        return False
+    p = len(obj.data.polygons)
+    if p < 60:
+        return False
+    v = len(obj.data.vertices)
+    return (float(v) / float(p)) >= 2.8
+
+
+def weld_sibling_tile_shells(scene):
+    """
+    在代理副本上，把同前缀的互不共顶点分格面板（如 `10 北内翼 菱格铝壳 · 氟碳珍珠铝 00..04`）按前缀合并并焊接缝隙，
+    变成连续水密曲面后再减面，彻底根治分格幕墙被 Collapse 删成 2% 透明洞的问题。
+    """
+    import bmesh
+
+    # 识别同建筑壳体前缀（按 ' · ' 左侧分组，如 '10 北内翼 菱格铝壳'）
+    groups = {}
+    for obj in list(scene.objects):
+        if obj.type != "MESH" or not obj.data or not is_disconnected_tile_mesh(obj):
+            continue
+        low = obj.name.lower()
+        # 跳过纯散点树木/访客/暗色阴缝，它们不该焊成整壳
+        if any(tok in low for tok in ("树", "绿化", "灌木", "访客", "人", "阴缝", "拼缝", "tree", "foliage", "canopy", "crowd", "visitor", "seam", "groove")):
+            continue
+        prefix = obj.name.split("·")[0].strip() if "·" in obj.name else obj.name
+        groups.setdefault(prefix, []).append(obj)
+
+    for prefix, objs in groups.items():
+        if not objs:
+            continue
+        # 仅当同组总面数 >= 200 时焊接（把多色交错面板合为连续表皮再焊接微小缝隙）
+        total_polys = sum(len(o.data.polygons) for o in objs)
+        if total_polys < 200:
+            continue
+        if len(objs) > 1:
+            bpy.ops.object.select_all(action="DESELECT")
+            for o in objs:
+                o.select_set(True)
+            bpy.context.view_layer.objects.active = objs[0]
+            try:
+                bpy.ops.object.join()
+            except Exception:
+                continue
+            target = bpy.context.view_layer.objects.active
+        else:
+            target = objs[0]
+        if not target or target.type != "MESH" or not target.data:
+            continue
+        try:
+            bm = bmesh.new()
+            bm.from_mesh(target.data)
+            # 焊接面板之间 <= 0.45m 的装饰缝隙，使其成为连续水密曲壳，后续减面只降细分不删面板
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.45)
+            bm.to_mesh(target.data)
+            bm.free()
+            target.data.update()
+        except Exception:
+            pass
+
+
 def add_decimate(scene, ratio, min_polys=12):
     ratio = max(0.002, min(0.95, float(ratio)))
     for obj in list(scene.objects):
         if obj.type != "MESH" or not obj.data or len(obj.data.polygons) < min_polys:
             continue
-        mod = obj.modifiers.new(name="__REINLAB_DECIMATE", type="DECIMATE")
-        mod.decimate_type = "COLLAPSE"
-        mod.ratio = ratio
+        set_decimate(obj, ratio)
 
 
 def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
@@ -570,48 +641,74 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
                 pass
             obj.select_set(False)
 
-    # 优先对零碎配景/树冠/暗色阴缝做分级减面，最大限度保住主建筑曲壳与分格面板（如 <4000 面的菱格白铝板）完整不破洞
+    # 优先焊接分格曲壳 + 分级非叠加减面：保住主建筑实心曲壳零破洞，优先压掉超高面数的阴缝背板与树冠散件
     cur_tris, _, _ = evaluated_mesh_stats(scene)
     if cur_tris > max_tris and cur_tris > 0:
-        scatter_tokens = (
-            "树", "绿化", "灌木", "草", "花", "访客", "人", "阴缝", "拼缝",
-            "tree", "foliage", "canopy", "bush", "grass", "leaf", "crowd", "visitor", "person", "seam", "groove",
-        )
-        # 阶段 1：先压重型配景/树冠/背板阴缝（保留轮廓但释放大量预算给主建筑壳体）
+        # 阶段 0：把同前缀交错分格面板（如 菱格铝壳 00..04）合为连续水密曲壳，避免 Collapse 删面板形成透明破洞
+        weld_sibling_tile_shells(scene)
+
+        # 阶段 1：优先处理高面数阴缝背板（表皮后面装饰缝，代理中可直接剔除超大纯阴缝）与重型树冠/人群散件
+        seam_tokens = ("阴缝", "拼缝", "seam", "groove")
+        foliage_tokens = ("树", "绿化", "灌木", "草", "花", "访客", "人群", "tree", "foliage", "canopy", "bush", "grass", "leaf", "crowd", "visitor")
         for obj in list(scene.objects):
             if obj.type != "MESH" or not obj.data:
                 continue
             polys = len(obj.data.polygons)
-            if polys < 2200:
-                continue
             low = obj.name.lower()
-            if any(tok in low for tok in scatter_tokens):
-                target_polys = 1400.0 if polys > 25000 else 900.0
-                mod = obj.modifiers.new(name="__REINLAB_DECIMATE_SCATTER", type="DECIMATE")
-                mod.decimate_type = "COLLAPSE"
-                mod.ratio = max(0.02, min(0.22, target_polys / float(polys)))
+            if polys >= 8000 and any(tok in low for tok in seam_tokens):
+                # 8,000+ 面的纯暗色背板阴缝在轻量化代理中毫无必要，剔除以释放海量预算给主建筑实心表皮
+                bpy.data.objects.remove(obj, do_unlink=True)
+                continue
+            if polys >= 2000 and any(tok in low for tok in foliage_tokens):
+                set_decimate(obj, max(0.03, min(0.18, 900.0 / float(polys))))
 
-        # 阶段 2：优先只对重型大网格（>=4000 面，再逐步降阈到 1200 -> 64 -> 12）做减面，保护分片幕墙面板不消失
-        for min_polys in (4000, 1200, 64, 12, 4):
+        # 阶段 2：按实际评估面数做非叠加平滑收敛（只调整未标记保护的网格比例，绝不二次叠加 Decimate）
+        for step in range(4):
             preview_tris, _, _ = evaluated_mesh_stats(scene)
             if preview_tris <= max_tris or preview_tris <= 0:
                 break
-            heavy_tris = 0
+            min_polys = (1800, 400, 64, 12)[step]
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            adj_objs = []
+            adj_eval_tris = 0
             for obj in scene.objects:
-                if obj.type == "MESH" and obj.data and len(obj.data.polygons) >= min_polys:
-                    heavy_tris += sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
-            protected_tris = max(0, preview_tris - heavy_tris)
-            target_total = float(max_tris) * (0.80 if preview_tris > max_tris * 10 else 0.92)
-            if heavy_tris > 0 and target_total > protected_tris + 1000:
-                ratio = max(0.002, (target_total - protected_tris) / float(heavy_tris))
-                add_decimate(scene, ratio, min_polys=min_polys)
-            elif min_polys <= 64:
-                add_decimate(scene, max(0.001, target_total / float(preview_tris)), min_polys=min_polys)
+                if obj.type != "MESH" or not obj.data:
+                    continue
+                if len(obj.data.polygons) < min_polys:
+                    continue
+                eval_obj = obj.evaluated_get(depsgraph)
+                em = eval_obj.to_mesh()
+                try:
+                    t = sum(max(0, len(p.vertices) - 2) for p in em.polygons) if em else 0
+                finally:
+                    eval_obj.to_mesh_clear()
+                if t > 0:
+                    adj_objs.append((obj, t))
+                    adj_eval_tris += t
+            if adj_eval_tris <= 0:
+                continue
+            fixed_tris = max(0, preview_tris - adj_eval_tris)
+            target_total = float(max_tris) * (0.82 if preview_tris > max_tris * 8 else 0.92)
+            # 若固定部分已接近目标，则退到下一档放开 min_polys；否则按精确比例缩放每个可调网格的当前单一 Decimate 系数
+            if target_total <= fixed_tris + 2000 and step < 3:
+                continue
+            scale = max(0.02, min(0.95, max(1000.0, target_total - fixed_tris) / float(adj_eval_tris)))
+            for obj, _t in adj_objs:
+                existing = obj.modifiers.get("__REINLAB_DECIMATE")
+                cur_r = float(existing.ratio) if existing else 1.0
+                # 保护焊接后的大壳体网格（低倍率下限 0.18），避免把主建筑屋面压散
+                floor_r = 0.18 if (step < 2 and not any(tok in obj.name.lower() for tok in foliage_tokens)) else 0.004
+                set_decimate(obj, max(floor_r, cur_r * scale))
 
-    # 强制所有导出材质关闭背面剔除（Blender Cycles 默认双面渲染，避免 Three.js 中薄曲壳背面消失）
+    # 强制所有导出材质关闭背面剔除，且把不透明材质设为 OPAQUE（避免 glTF 导出 alphaMode=MASK/BLEND 引起透视异常）
     for mat in list(bpy.data.materials):
         try:
             mat.use_backface_culling = False
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat.use_nodes and mat.node_tree else None
+            alpha_val = float(bsdf.inputs["Alpha"].default_value) if (bsdf and "Alpha" in bsdf.inputs and not bsdf.inputs["Alpha"].is_linked) else 1.0
+            trans_val = float(bsdf.inputs["Transmission Weight"].default_value) if (bsdf and "Transmission Weight" in bsdf.inputs and not bsdf.inputs["Transmission Weight"].is_linked) else 0.0
+            if alpha_val >= 0.98 and trans_val <= 0.05 and hasattr(mat, "blend_method"):
+                mat.blend_method = "OPAQUE"
         except Exception:
             pass
 
