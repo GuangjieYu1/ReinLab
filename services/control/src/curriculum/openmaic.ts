@@ -13,6 +13,7 @@ import { ApiFailure } from "../api/errors";
 import type { AnchorService } from "./anchors";
 import type { CurriculumStore } from "./store";
 import {
+  ensureLearnerProfile,
   isRecord,
   nowIso,
   text,
@@ -24,6 +25,7 @@ import {
   type MaterialItem,
   type NodeLesson,
 } from "./types";
+import { intakeBrief } from "./learning";
 
 export const OPENMAIC_BASE_URL = "http://127.0.0.1:3000";
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
@@ -299,8 +301,19 @@ export class OpenmaicService {
       target.lesson.classroom = null;
     });
 
+    const profile = ensureLearnerProfile(project);
+    const learnerNote = [
+      `校准难度档：${profile.calibratedDifficulty}（目标深度：${profile.targetDepth}）`,
+      profile.priorSummary ? `基础：${profile.priorSummary}` : "",
+      profile.recurringBlindSpots.length
+        ? `近期卡点（讲解时重点拆慢并给反例）：${profile.recurringBlindSpots.slice(-5).join("、")}`
+        : "",
+      project.intake ? `开课画像：${intakeBrief(project.intake).replace(/\n/g, "；")}` : "",
+    ]
+      .filter(Boolean)
+      .join("；");
     const payload: Record<string, unknown> = {
-      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}）`,
+      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）`,
       enableTTS: false,
       enableImageGeneration: false,
       enableVideoGeneration: false,

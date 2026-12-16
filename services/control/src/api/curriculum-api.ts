@@ -242,6 +242,7 @@ export function registerCurriculumApi(
         dossierId,
         body.message,
         idempotency(c),
+        body.entryMode,
       ),
     );
   });
@@ -743,6 +744,29 @@ export function registerCurriculumApi(
       });
     });
   }
+
+  app.post("/v1/curriculum/dossiers/:id/signals", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await rawJson(c);
+    return c.json(await learning.recordSignals(accountId, dossierId, body.events));
+  });
+
+  app.post("/v1/curriculum/dossiers/:id/nodes/:nodeId/nudge", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await rawJson(c);
+    return c.json(
+      await learning.nudge(accountId, dossierId, c.req.param("nodeId"), {
+        lessonNo: body.lessonNo,
+        page: body.page,
+        dwellSec: body.dwellSec,
+        pageTitle: body.pageTitle,
+      }),
+    );
+  });
 
   app.post("/v1/curriculum/dossiers/:id/checkpoints", async (c) => {
     const accountId = c.get("accountId");

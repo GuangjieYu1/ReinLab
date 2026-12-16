@@ -420,6 +420,87 @@ export interface ClarifyMessage {
   content: string;
   at: string;
   usage?: ModelUsage;
+  /** 顾问给出的可点选快捷回答（2–4 条）。 */
+  options?: string[];
+}
+
+export type IntakeMode = "explore" | "direct";
+export type ProbeVerdict = "solid" | "shaky" | "missing";
+
+export interface IntakeProbe {
+  q: string;
+  a: string;
+  verdict: ProbeVerdict;
+}
+
+/** 01 立项阶段由教育心理顾问沉淀的学习者画像。 */
+export interface LearnerIntake {
+  mode: IntakeMode | null;
+  /** 为什么学、在什么场景用。 */
+  motivation: string;
+  /** 现在能做到什么（具体可观察）。 */
+  currentLevel: string;
+  /** 学完希望能做到什么（具体可观察）。 */
+  targetLevel: string;
+  /** 主题式学习时涉及的子学科/子领域（按优先级）。 */
+  themeScope: string[];
+  timeBudget: string;
+  /** 先修摸底小问及判读。 */
+  probes: IntakeProbe[];
+  updatedAt: string;
+}
+
+/** 教学导演给每条导师回复的教法记录（用户可见）。 */
+export interface TeachingNote {
+  persona: PreferredStyle;
+  mode: string;
+  hintLevel: number;
+  tone: "encourage" | "steady" | "challenge";
+  whiteboard: "force" | "encourage" | "neutral" | "avoid";
+  rationale: string;
+  override: boolean;
+  suggest: { tool: "anatomy" | "game"; reason: string; concept: string } | null;
+  signals: string[];
+}
+
+export type BehaviorTool = "whiteboard" | "anatomy" | "game";
+
+export interface BehaviorEvent {
+  kind:
+    | "dwell"
+    | "replay"
+    | "game_result"
+    | "tool_offer"
+    | "tool_accept"
+    | "tool_decline"
+    | "nudge_shown"
+    | "nudge_replied"
+    | "nudge_dismissed";
+  nodeId: string;
+  lessonNo?: string;
+  page?: number | null;
+  sec?: number;
+  tool?: BehaviorTool;
+  status?: "win" | "lose";
+  score?: number;
+  maxScore?: number;
+  detail?: string;
+  at: string;
+}
+
+/** 学习行为汇总（只记行为，不推断性格）。 */
+export interface LearningBehavior {
+  confusionStreak: number;
+  takeUpStreak: number;
+  giveUpCount: number;
+  recentUserChars: number[];
+  dwellHotspots: Array<{ nodeId: string; lessonNo: string; page: number; sec: number }>;
+  games: { win: number; lose: number; lastViolation: string };
+  tools: Record<BehaviorTool, { offered: number; accepted: number; declined: number; helped: number }>;
+  nudges: { shown: number; replied: number; dismissed: number; lastAt: string; mutedUntil: string };
+  /** 上一轮导师用过的工具，用来判断工具是否帮上忙。 */
+  lastTool: BehaviorTool | "";
+  updatedAt: string;
 }
 
 export interface ClarifyState {
@@ -618,6 +699,10 @@ export interface TutorTurn {
   whiteboard?: TutorWhiteboardSpec | null;
   /** 按需生成的 Anatomy 等距互动原理剖面机（可选）。 */
   anatomy?: TutorAnatomyArtifact | null;
+  /** 教学导演本轮采用的教法与理由（仅导师回复）。 */
+  teaching?: TeachingNote | null;
+  /** 主动开口（停留过久）产生的导师轮次。 */
+  proactive?: boolean;
   at: string;
   usage?: ModelUsage;
 }
@@ -650,6 +735,10 @@ export interface LearnerProfile {
   /** 最多 16 条高频错因标签。 */
   misconceptionTags?: string[];
   pedagogicalMode?: PedagogicalMode;
+  /** 按单元记录当前提示级别（CoMeT H1–H4）。 */
+  hintLevelByNode?: Record<string, number>;
+  /** 学习行为汇总（教学导演的感知输入）。 */
+  behavior?: LearningBehavior;
 }
 
 export interface Checkpoint {
@@ -686,6 +775,10 @@ export interface CurriculumProject {
   anatomies?: Record<string, TutorAnatomyArtifact[]>;
   /** 按单元保存的 Game-Anything 实战闯关微游戏，刷新不丢。 */
   games?: Record<string, TutorGameArtifact[]>;
+  /** 01 教育心理顾问沉淀的学习者画像。 */
+  intake?: LearnerIntake;
+  /** 学习行为事件流（环形，最多 300 条）。 */
+  behaviorLog?: BehaviorEvent[];
   exams: Record<string, CurriculumExamRecord>;
   learnerProfile: LearnerProfile | null;
   checkpoints: Checkpoint[];
@@ -1088,7 +1181,59 @@ export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
   }
   if (!isPedagogicalMode(profile.pedagogicalMode) && profile.pedagogicalMode !== undefined)
     delete profile.pedagogicalMode;
+  if (isRecord(profile.hintLevelByNode)) {
+    const levels: Record<string, number> = {};
+    for (const [key, value] of Object.entries(profile.hintLevelByNode).slice(0, 64)) {
+      const n = Math.round(Number(value));
+      if (key && n >= 1 && n <= 4) levels[text(key, 80)] = n;
+    }
+    profile.hintLevelByNode = levels;
+  } else if (profile.hintLevelByNode !== undefined) {
+    delete profile.hintLevelByNode;
+  }
+  if (profile.behavior !== undefined && !isRecord(profile.behavior)) delete profile.behavior;
   return profile;
+}
+
+export function emptyIntake(): LearnerIntake {
+  return {
+    mode: null,
+    motivation: "",
+    currentLevel: "",
+    targetLevel: "",
+    themeScope: [],
+    timeBudget: "",
+    probes: [],
+    updatedAt: nowIso(),
+  };
+}
+
+export function normalizeIntake(raw: unknown): LearnerIntake {
+  const r = isRecord(raw) ? raw : {};
+  const mode = r.mode === "explore" || r.mode === "direct" ? r.mode : null;
+  const probes = Array.isArray(r.probes)
+    ? r.probes
+        .filter(isRecord)
+        .map((p) => ({
+          q: text(p.q, 240),
+          a: text(p.a, 400),
+          verdict: (["solid", "shaky", "missing"].includes(String(p.verdict))
+            ? p.verdict
+            : "shaky") as ProbeVerdict,
+        }))
+        .filter((p) => p.q)
+        .slice(-6)
+    : [];
+  return {
+    mode,
+    motivation: text(r.motivation, 400),
+    currentLevel: text(r.currentLevel, 400),
+    targetLevel: text(r.targetLevel, 400),
+    themeScope: stringList(r.themeScope, 12, 60),
+    timeBudget: text(r.timeBudget, 160),
+    probes,
+    updatedAt: text(r.updatedAt, 40) || nowIso(),
+  };
 }
 
 
@@ -1427,6 +1572,9 @@ export function normalizeProject(
               message.usage === "unknown" || isRecord(message.usage)
                 ? (message.usage as ModelUsage)
                 : undefined,
+            ...(Array.isArray(message.options)
+              ? { options: stringList(message.options, 4, 80) }
+              : {}),
           }))
         : [],
       ready: !!clarifyRaw.ready,
@@ -1464,6 +1612,12 @@ export function normalizeProject(
       : {}),
     ...(isRecord(record.games)
       ? { games: record.games as Record<string, TutorGameArtifact[]> }
+      : {}),
+    ...(isRecord(record.intake)
+      ? { intake: normalizeIntake(record.intake) }
+      : {}),
+    ...(Array.isArray(record.behaviorLog)
+      ? { behaviorLog: (record.behaviorLog.filter(isRecord) as unknown as BehaviorEvent[]).slice(-300) }
       : {}),
     exams,
     learnerProfile: isRecord(record.learnerProfile)

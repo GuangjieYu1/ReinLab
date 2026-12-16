@@ -36,6 +36,7 @@ import {
   type ScoutSwarmState,
   type SearchContract,
 } from "./types";
+import { intakeBrief } from "./learning";
 
 const NORMALIZE_MAX_TOKENS = 24_576;
 const CLARIFY_NUDGE_LIMIT = 2;
@@ -139,6 +140,7 @@ function swarmQuery(project: CurriculumProject): string {
     "2) 经典教材（作者/出版社，若有合法公开全文给出链接）；3) 高质量课程视频/播放列表；4) 相关 GitHub 仓库或公开语料。",
     `学习目标：${contract.goal}`,
     contract.background && `学习者基础：${contract.background}`,
+    project.intake && `开课学习者画像（检索难度与范围必须对齐；摸底为「不会」的先修要补充入门材料）：\n${intakeBrief(project.intake)}`,
     contract.constraints && `约束：${contract.constraints}`,
     contract.queries.length &&
       `参考检索式：\n- ${contract.queries.join("\n- ")}`,

@@ -5,7 +5,7 @@ import path from "node:path";
 import { createAnchorService } from "../src/curriculum/anchors";
 import { createAnatomyService, sanitizeAnatomyHtml } from "../src/curriculum/anatomy";
 import { createGameService, verifyGameHtml } from "../src/curriculum/game";
-import { createCurriculumLearning } from "../src/curriculum/learning";
+import { createCurriculumLearning, extractTutorAction, stripStreamingActionBlock } from "../src/curriculum/learning";
 import { createOpenmaicService } from "../src/curriculum/openmaic";
 import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
 import { createCurriculumStore } from "../src/curriculum/store";
@@ -497,6 +497,133 @@ describe("curriculum whiteboard + anchor grounding", () => {
 
       const saved = await store.read(ACCOUNT_ID, DOSSIER_ID);
       expect(saved.games?.U1).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+import {
+  applyBehaviorEvent,
+  classifyUserTurn,
+  observeTurn,
+  planNudge,
+  planTeaching,
+} from "../src/curriculum/director";
+
+describe("teaching director", () => {
+  const baseProfile = () =>
+    ensureLearnerProfile(createInitialProject(DOSSIER_ID, "Raft"));
+
+  it("连续两次没懂：提示升级、换直给讲法并倾向白板；接住后退回 H1；高掌握连续接住推荐闯关", () => {
+    const profile = baseProfile();
+    const ask = "你觉得多数派为什么是 3？";
+    let sig = classifyUserTurn("还是不懂", ask);
+    expect(sig.confusion).toBe(true);
+    let obs = observeTurn(profile, "U1", sig, "2026-12-16T00:00:00Z");
+    profile.behavior = obs.behavior;
+    profile.hintLevelByNode = { U1: obs.hintLevel };
+    sig = classifyUserTurn("没看懂啥意思", ask);
+    obs = observeTurn(profile, "U1", sig, "2026-12-16T00:01:00Z");
+    const stuck = planTeaching({
+      sig, hintLevel: obs.hintLevel, mastery: obs.mastery, priorLevel: "beginner",
+      behavior: obs.behavior, override: {}, hasHistory: true, anatomyCount: 0, gameCount: 0, concept: "多数派",
+    });
+    expect(obs.hintLevel).toBe(3);
+    expect(stuck.persona).toBe("direct");
+    expect(stuck.whiteboard).toBe("encourage");
+    expect(stuck.tone).toBe("encourage");
+
+    profile.behavior = obs.behavior;
+    profile.hintLevelByNode = { U1: obs.hintLevel };
+    profile.bktMastery = { U1: 0.8 };
+    sig = classifyUserTurn("因为 5 个节点里过半就是 3 个，两个多数派一定相交", ask);
+    expect(sig.takeUp).toBe(true);
+    obs = observeTurn(profile, "U1", sig, "2026-12-16T00:02:00Z");
+    expect(obs.hintLevel).toBe(1);
+    profile.behavior = obs.behavior;
+    sig = classifyUserTurn("任期更大的那方会让旧 Leader 退回 Follower", "那分区恢复后会怎样？");
+    obs = observeTurn(profile, "U1", sig, "2026-12-16T00:03:00Z");
+    const strong = planTeaching({
+      sig, hintLevel: obs.hintLevel, mastery: obs.mastery, priorLevel: "beginner",
+      behavior: obs.behavior, override: {}, hasHistory: true, anatomyCount: 0, gameCount: 0, concept: "多数派",
+    });
+    expect(strong.persona).toBe("drill");
+    expect(strong.suggest?.tool).toBe("game");
+
+    const forced = planTeaching({
+      sig, hintLevel: 1, mastery: 0.5, priorLevel: "beginner",
+      behavior: obs.behavior, override: { persona: "platonic", forceWhiteboard: true },
+      hasHistory: true, anatomyCount: 0, gameCount: 0, concept: "",
+    });
+    expect(forced.persona).toBe("platonic");
+    expect(forced.whiteboard).toBe("force");
+    expect(forced.override).toBe(true);
+  });
+
+  it("主动询问：停留够久才开口，两次关掉后静音", () => {
+    const profile = baseProfile();
+    const now = new Date("2026-12-16T01:00:00Z");
+    const short = planNudge({ behavior: { ...(profile.behavior as any) } as any, dwellSec: 60, now, pageTitle: "", points: [] });
+    expect(short.speak).toBe(false);
+    applyBehaviorEvent(profile, { kind: "nudge_shown", nodeId: "U1", at: "2026-12-16T00:50:00Z" });
+    applyBehaviorEvent(profile, { kind: "nudge_dismissed", nodeId: "U1", at: "2026-12-16T00:51:00Z" });
+    applyBehaviorEvent(profile, { kind: "nudge_dismissed", nodeId: "U1", at: "2026-12-16T00:52:00Z" });
+    const muted = planNudge({ behavior: profile.behavior!, dwellSec: 400, now, pageTitle: "选举", points: ["任期"] });
+    expect(muted.speak).toBe(false);
+    const later = planNudge({ behavior: profile.behavior!, dwellSec: 400, now: new Date("2026-12-16T02:00:00Z"), pageTitle: "选举", points: ["任期"] });
+    expect(later.speak).toBe(true);
+    expect(later.options.at(-1)).toBe("没卡，在慢慢看");
+  });
+
+  it("伴学导师 TOOL_ACTION_JSON 流式剥离与实机动作解析（open_anatomy / goto_page）", () => {
+    const partial = '我带你跳回第 3 页看定义。\n```TOOL_ACTION_JSON\n{"type":"goto_page"';
+    expect(stripStreamingActionBlock(partial)).toBe("我带你跳回第 3 页看定义。");
+    const full = '我带你跳回第 3 页看定义。\n```TOOL_ACTION_JSON\n{"type":"goto_page","page":3,"reason":"核对公理定义"}\n```';
+    const parsed = extractTutorAction(full);
+    expect(parsed.reply).toBe("我带你跳回第 3 页看定义。");
+    expect(parsed.action).toEqual({ type: "goto_page", page: 3, reason: "核对公理定义" });
+  });
+
+  it("01 澄清若模型首次返回空 reply 自动静默重试 1 次且不清空已有契约字段", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-clarify-retry-"));
+    try {
+      const { store } = await seedProject(dir);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.searchContract.goal = "系统学习经济金融";
+      });
+      let calls = 0;
+      const models = {
+        callLLM: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              content: { reply: "", contract: { goal: "" }, ready: false },
+              model: "deepseek-v4.1-flash",
+              provider: "opencode-go",
+              usage: "unknown" as const,
+            };
+          }
+          return {
+            content: {
+              reply: "收到，我们聚焦公司财务与量化数据分析。你平时写过 Python 吗？",
+              options: ["经常写", "写过一点", "没写过"],
+              contract: { goal: "", baseline: "" },
+              intake: { themeScope: ["公司财务与估值", "量化与数据分析"] },
+              ready: false,
+            },
+            model: "deepseek-v4.1-flash",
+            provider: "opencode-go",
+            usage: "unknown" as const,
+          };
+        },
+      } as unknown as ModelService;
+      const learning = createCurriculumLearning({ store, models });
+      const res = await learning.clarify(ACCOUNT_ID, DOSSIER_ID, "④⑤偏数据和量化");
+      expect(calls).toBe(2);
+      expect(res.reply).toContain("Python");
+      expect(res.searchContract.goal).toBe("系统学习经济金融");
+      expect(res.project.clarify.messages.some((m) => m.content.includes("未给出回复文本"))).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

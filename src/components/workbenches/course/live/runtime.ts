@@ -177,6 +177,8 @@ const S = {
   mapPreview: false,     // 03：纯 UI「预览 U1 通关态」（仅内存派生，不写数据）
   mapPreviewPid: null,   // 03：预览归属项目（换项目自动复位）
   mapRendered: null,     // 03：已入场动画过的项目（避免重复闪入）
+  slash: {},             // 04：/ 召唤的一次性指令 { mode, persona, whiteboard }
+  clarifyEntry: null,    // 01：explore | direct
 };
 
 // 伴学 UI 模式 → server TUTOR_MODES
@@ -835,6 +837,7 @@ function renderV01() {
         ${dialHtml('path', DIALS.path)}
       </div>
       <div class="curr-bp-scroll" id="curr-bp-scroll">
+        ${intakeRowHtml(p)}
         ${dosRow('goal', 'SEC-01', '学习目标', 'OBJ', `<textarea id="bp-goal" class="curr-dos-ruled" rows="3" spellcheck="false">${esc(c.goal || '')}</textarea>`)}
         ${dosAnnot('VERIFICATION ROUTING', 'SWARM-CORE', 4)}
         ${dosRow('baseline', 'SEC-02', '现有基础', 'BASE', `<textarea id="bp-baseline" class="curr-dos-ruled" rows="2" spellcheck="false">${esc(c.baseline || '')}</textarea>`)}
@@ -865,21 +868,22 @@ function renderV01() {
     </div>
     <div class="curr-chat-wrap">
       <div class="curr-chat-scroll" id="curr-chat-scroll">
-        ${msgs.length === 0 ? '<div class="curr-wel-noproject">尚无对话——在下方发起第一句澄清。</div>' : ''}
-        ${msgs.map(m => `
+        ${msgs.length === 0 ? intakeEntryHtml() : ''}
+        ${msgs.map((m, mi) => `
           <div class="curr-chat-msg ${m.role === 'user' ? 'curr-user' : 'curr-ai'}">
-            <span class="curr-chat-who">${m.role === 'user' ? '我' : 'AI'}</span>
+            <span class="curr-chat-who">${m.role === 'user' ? '我' : '顾问'}</span>
             <div class="curr-chat-body">
               ${mdToHtml(m.content)}
               <div class="curr-chat-time">${m.at ? `${fmtDate(m.at)} ${fmtTime(m.at)}` : ''}${m.usage ? ` · ${m.usage.prompt}/${m.usage.completion} tok` : ''}</div>
+              ${m.role !== 'user' && mi === msgs.length - 1 && !issued && (m.options || []).length ? `<div class="curr-chat-opts">${m.options.map(o => `<button type="button" class="curr-chat-opt" data-opt="${esc(o)}">${esc(o)}</button>`).join('')}</div>` : ''}
             </div>
           </div>`).join('')}
         <div class="curr-chat-typing" id="curr-chat-typing" hidden><i></i><i></i><i></i></div>
       </div>
       <div class="curr-chat-input">
-        <textarea id="curr-chat-ta" placeholder="回答澄清问题，或补充你的目标 / 基础 / 约束…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <textarea id="curr-chat-ta" placeholder="${msgs.length === 0 && S.clarifyEntry === 'direct' ? '要学什么 · 现在什么程度 · 想学到什么程度（Enter 发送）' : '回答顾问的问题，或直接点上面的选项…（Enter 发送，Shift+Enter 换行）'}"></textarea>
         <div class="curr-chat-input-row">
-          <span class="curr-chat-hint">每轮模型最多追问 2 个关键问题 · 契约随对话自动更新</span>
+          <span class="curr-chat-hint">学习顾问每轮只问一个问题 · 契约与画像随对话自动更新</span>
           <button class="curr-send" id="curr-chat-send">发送 →</button>
         </div>
       </div>
@@ -894,8 +898,26 @@ function renderV01() {
   const send = $('#curr-chat-send');
   send.addEventListener('click', () => sendClarify());
   ta.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendClarify(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendClarify(); }
   });
+  $$('.curr-intake-card', v).forEach(b => b.addEventListener('click', () => {
+    const mode = b.dataset.entry;
+    S.clarifyEntry = mode;
+    if (mode === 'explore') {
+      void sendClarify('我还不太确定具体想学什么，想请你帮我理一理。', 'explore');
+    } else {
+      renderV01();
+      $('#curr-chat-ta')?.focus();
+    }
+  }));
+  $$('.curr-chat-opt', v).forEach(b => b.addEventListener('click', () => {
+    const opt = b.dataset.opt || '';
+    if (S.project?.clarify?.ready && !S.project?.contractConfirmed && /^(?:就这样|确认并?签发|直接签发|签发立项)/.test(opt)) {
+      $('#bp-confirm')?.click();
+      return;
+    }
+    void sendClarify(opt);
+  }));
 
   const bp = $('.curr-charter', v);
   const markDirty = () => {
@@ -1039,17 +1061,49 @@ async function saveContract(confirm) {
   } catch (e) { toast(`保存失败：${e.message}`, 'error'); }
 }
 
-async function sendClarify() {
+function intakeEntryHtml() {
+  if (S.clarifyEntry === 'direct') {
+    return `<div class="curr-intake-entry" data-mode="direct">
+      <p class="curr-intake-lead">好，少废话。在下面写一句：<b>要学什么 · 现在到什么程度 · 想学到什么程度</b>。</p>
+      <p class="curr-intake-eg">例：「我要学 Transformer，会 Python 和一点线代，想能自己复现一个小 GPT」</p>
+    </div>`;
+  }
+  return `<div class="curr-intake-entry">
+    <p class="curr-intake-lead">开课前，学习顾问想先认识一下你——这决定后面每一节课的起点和坡度。</p>
+    <button type="button" class="curr-intake-card" data-entry="explore"><b>还不太确定想学什么</b><small>陪我理一理：为什么学、学哪些、从哪起步</small></button>
+    <button type="button" class="curr-intake-card" data-entry="direct"><b>我很清楚要学什么</b><small>少废话：两三句定下起点和目标</small></button>
+  </div>`;
+}
+
+function intakeRowHtml(p) {
+  const it = p.intake;
+  if (!it || !(it.motivation || it.currentLevel || it.targetLevel || (it.themeScope || []).length || (it.probes || []).length)) return '';
+  const V = { solid: '能说清', shaky: '大概知道', missing: '不会' };
+  const line = (k, val) => val ? `<div class="curr-intake-line"><b>${k}</b><span>${esc(val)}</span></div>` : '';
+  return `<div class="curr-bpfield curr-dos-row curr-intake-row" data-f="intake">
+    <label class="curr-dos-rowlab"><b>SEC-00</b><span>学习者画像</span><small>PROFILE</small></label>
+    <div class="curr-dos-rowbody curr-intake-body">
+      ${line('动机', it.motivation)}${line('现在', it.currentLevel)}${line('目标', it.targetLevel)}
+      ${(it.themeScope || []).length ? `<div class="curr-intake-line"><b>版图</b><span class="curr-intake-scope">${it.themeScope.map(s => `<i>${esc(s)}</i>`).join('')}</span></div>` : ''}
+      ${line('时间', it.timeBudget)}
+      ${(it.probes || []).length ? `<div class="curr-intake-line"><b>摸底</b><span class="curr-intake-probes">${it.probes.map(pr => `<em data-v="${esc(pr.verdict)}" title="${esc(pr.a || '')}">${esc(String(pr.q).slice(0, 28))} · ${V[pr.verdict] || esc(pr.verdict)}</em>`).join('')}</span></div>` : ''}
+    </div>
+  </div>`;
+}
+
+async function sendClarify(preset, entryMode) {
   const ta = $('#curr-chat-ta');
-  const text = (ta?.value || '').trim();
+  const text = (typeof preset === 'string' ? preset : (ta?.value || '')).trim();
   if (!text) return;
   const send = $('#curr-chat-send');
   const typing = $('#curr-chat-typing');
-  send.disabled = true; ta.disabled = true;
+  if (send) send.disabled = true;
+  if (ta) ta.disabled = true;
   if (typing) typing.hidden = false;
   const before = contractSnapshot(S.project.searchContract);
+  const mode = entryMode || (S.project?.intake?.mode ? undefined : (S.clarifyEntry || undefined));
   try {
-    const r = await api('POST', `/api/projects/${S.project.id}/clarify`, { message: text });
+    const r = await api('POST', `/api/projects/${S.project.id}/clarify`, { message: text, ...(mode ? { entryMode: mode } : {}) });
     S.project = r.project;
     const after = contractSnapshot(S.project.searchContract);
     S.bpChanged = new Set(BP_FIELDS.filter(f => before[f] !== after[f]));
@@ -1057,9 +1111,10 @@ async function sendClarify() {
     if (S.bpChanged.size) toast(`契约本轮更新 ${S.bpChanged.size} 项`, 'ok');
   } catch (e) {
     toast(`澄清失败：${e.message}`, 'error');
-    send.disabled = false; ta.disabled = false;
+    if (send) send.disabled = false;
+    if (ta) ta.disabled = false;
     if (typing) typing.hidden = true;
-    ta.focus();
+    ta?.focus();
     return;
   }
   $('#curr-chat-ta')?.focus();
@@ -3441,6 +3496,7 @@ function renderV04() {
       slidePage: m.slidePage,
       whiteboard: m.whiteboard || null,
       anatomy: m.anatomy || null,
+      teaching: m.role === 'assistant' ? (m.teaching || null) : null,
       at: m.at || '',
     }));
     opts.onOpenWhiteboard?.(null);
@@ -3458,15 +3514,6 @@ function renderV04() {
           ${lpLens ? `<span class="curr-lens-pill" title="学科自动教授魂：${esc(lpLens.label)}（${esc(lpLens.focus)}）">${esc(lpLens.shortBadge)}</span>` : ''}
           <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写、Hermes 后台画像与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
           <button class="curr-mt-tog" id="curr-tutor-tog" title="收起伴学" aria-label="收起伴学">${MT_ICON.collapse}</button></div>
-        <div class="curr-mt-tabrow">
-          <nav class="curr-mt-tabs" role="tablist">
-            ${Object.entries(TUTOR_MODE_LABEL).map(([k, l]) =>
-              `<button class="curr-mt-tab" role="tab" data-mode="${k}" aria-pressed="${S.tutorMode === k ? 'true' : 'false'}">${l}</button>`).join('')}
-          </nav>
-          <div class="curr-mt-persona" role="group" aria-label="导师人格">
-            ${TUTOR_PERSONAS.map(([k, l, tip]) => `<button data-persona="${k}" aria-pressed="${curPersona() === k ? 'true' : 'false'}" title="${esc(tip)}">${l}</button>`).join('')}
-          </div>
-        </div>
         <div class="curr-mt-refs" id="curr-tutor-mounts">${tutorMountsHtml(p, n)}</div>
       </header>
       <div class="curr-mt-body" id="curr-tutor-body"></div>
@@ -3475,8 +3522,10 @@ function renderV04() {
           ${MT_CHIPS.map(q => `<button data-q="${esc(q)}">${esc(q.replace(/？$/, ''))}</button>`).join('<i aria-hidden="true">·</i>')}
         </div>
         <div class="curr-mt-box">
-          <textarea id="curr-tutor-ta" placeholder="在页边写下你的疑问…" rows="2"></textarea>
+          <div class="curr-slash-pop" id="curr-slash-pop" role="listbox" aria-label="召唤指令" hidden></div>
+          <textarea id="curr-tutor-ta" placeholder="在页边写下你的疑问…（输入 / 召唤 精讲·练习·白板·原理机·闯关）" rows="2"></textarea>
           <div class="curr-mt-box-row">
+            <span class="curr-slash-chips" id="curr-slash-chips">${slashChipsHtml()}</span>
             <span class="curr-mt-hint" id="curr-tutor-hint">${esc(tutorHintText())}</span>
             <button class="curr-mt-send" id="curr-tutor-send" title="发送" aria-label="发送">${MT_ICON.send}</button>
           </div>
@@ -3489,10 +3538,36 @@ function renderV04() {
 
   $('#curr-tutor-tog', v)?.addEventListener('click', () => setTutorCollapsed(true));
   $('#curr-mt-rail', v)?.addEventListener('click', () => setTutorCollapsed(false));
-  $$('.curr-mt-tab', v).forEach(b => b.addEventListener('click', () => setTutorMode(b.dataset.mode)));
-  $$('.curr-mt-persona button', v).forEach(b => b.addEventListener('click', () => setTutorPersona(b.dataset.persona)));
   $('#curr-tutor-send', v)?.addEventListener('click', () => sendTutor());
   $('#curr-tutor-panel', v)?.addEventListener('click', (e) => {
+    const sgBtn = e.target.closest('.curr-sg-yes, .curr-sg-no');
+    if (sgBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(sgBtn.dataset.ti)];
+      const sg = item?.teaching?.suggest;
+      if (!sg) return;
+      item.suggestDone = true;
+      const yes = sgBtn.classList.contains('curr-sg-yes');
+      signal({ kind: yes ? 'tool_accept' : 'tool_decline', tool: sg.tool });
+      renderTutorBody();
+      if (yes) runSlashTool(sg.tool, sg.concept || '', item.text || '');
+      return;
+    }
+    const ndBtn = e.target.closest('.curr-nudge-opt');
+    if (ndBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(ndBtn.dataset.ti)];
+      const oi = Number(ndBtn.dataset.oi);
+      const opt = item?.nudge?.options?.[oi];
+      if (!item || !opt) return;
+      item.nudgeDone = true;
+      const dismiss = oi === item.nudge.options.length - 1;
+      signal({ kind: dismiss ? 'nudge_dismissed' : 'nudge_replied' });
+      renderTutorBody();
+      if (!dismiss) sendTutor(opt);
+      return;
+    }
+    if (e.target.closest('.curr-mt-game-btn')) { e.preventDefault(); runSlashTool('game', '', ''); return; }
     const wbBtn = e.target.closest('.curr-wb-open');
     if (wbBtn) {
       e.preventDefault();
@@ -3579,7 +3654,7 @@ function renderV04() {
     voicePause();
     openEvidence(b.dataset.mid);
   });
-  $('#curr-tutor-ta', v)?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTutor(); } });
+  bindSlash(v);
 
   renderV04Stage();
   syncShellFlags();
@@ -3650,10 +3725,6 @@ function renderLessonsPanel() {
       ${cur && curGs !== 'succeeded'
         ? `<button class="curr-btn curr-solid" id="curr-gen-lesson" ${['queued', 'running'].includes(curGs) || !maicOk ? 'disabled' : ''} title="${maicOk ? '' : 'OpenMAIC 未在线'}">
             ${['queued', 'running'].includes(curGs) ? '生成中…' : curGs === 'failed' ? '重试生成当前节' : '生成当前节微课'}</button>` : ''}
-      ${n.status !== 'locked' ? (() => {
-        const gCount = Array.isArray(p.games?.[n.id]) ? p.games[n.id].length : 0;
-        return `<button class="curr-btn curr-game-entry" id="curr-open-game"><span>▶ 实战沙盒关卡${gCount ? ` (${gCount})` : ''}</span><small>GAME-ANYTHING · 考前闯关</small></button>`;
-      })() : ''}
       ${n.status !== 'locked' ? `<button class="curr-btn curr-exam-entry curr-exam-gate" id="curr-open-exam"><span>严格验收 →</span><small>EXAM GATE · 伴学隔离</small></button>` : ''}
     </div>`;
 
@@ -3778,22 +3849,19 @@ function setTutorCollapsed(c) {
 }
 function setTutorMode(mode) {
   if (!TUTOR_MODE_LABEL[mode]) return;
-  S.tutorMode = mode;
-  $$('.curr-mt-tab').forEach(x => x.setAttribute('aria-pressed', x.dataset.mode === mode ? 'true' : 'false'));
-  const h = $('#curr-tutor-hint');
-  if (h) h.textContent = tutorHintText();
+  S.slash = { ...(S.slash || {}), mode };
+  renderSlashChips();
 }
 
 function setTutorPersona(k) {
   if (!TUTOR_PERSONAS.some(x => x[0] === k)) return;
-  S.tutorPersona = k;
-  $$('.curr-mt-persona button').forEach(x => x.setAttribute('aria-pressed', x.dataset.persona === k ? 'true' : 'false'));
-  const h = $('#curr-tutor-hint');
-  if (h) h.textContent = tutorHintText();
+  S.slash = { ...(S.slash || {}), persona: k };
+  renderSlashChips();
 }
 function tutorHintText() {
-  const pl = TUTOR_PERSONAS.find(x => x[0] === curPersona())?.[1] || '';
-  return `${TUTOR_MODE_LABEL[S.tutorMode] || S.tutorMode} · ${pl} · Enter 发送`;
+  const s = S.slash || {};
+  if (s.pendingTool) return '输入概念后 Enter 立即生成 · 留空 Enter 用本节主题';
+  return s.mode || s.persona || s.whiteboard ? '指令只对本问生效 · Enter 发送' : '教学导演自动选教法 · / 召唤 · Enter 发送';
 }
 function syncProfileBadges() {
   const d = lpDiff();
@@ -3958,6 +4026,7 @@ function goPage(i) {
   const next = Math.max(0, Math.min(total - 1, i));
   if (next === S.lessonPage) return false;
   S.lessonPage = next;
+  DWELL.lastInteract = Date.now();
   saveLessonProgress(S.project, n, lesson);
   sfx('shutter');
   renderV04Stage();
@@ -4671,10 +4740,12 @@ function tutorMountsHtml(p, n) {
   const ids = new Set((p.materials || []).map(m => m.id));
   const bound = [...new Set(n.boundMaterials || [])].filter(id => ids.has(id)).sort();
   const anats = Array.isArray(p.anatomies?.[n.id]) ? p.anatomies[n.id] : [];
+  const games = Array.isArray(p.games?.[n.id]) ? p.games[n.id] : [];
+  const gameHtml = games.length ? `<button type="button" class="curr-mt-game-btn" title="打开本单元最近的实战关卡">▶ 关卡 (${games.length})</button>` : '';
   const matsHtml = bound.length
     ? `<span class="curr-mt-refs-k">依据</span>${bound.map(id => `<button class="curr-mref curr-mt-ref" data-mid="${esc(id)}" title="打开 ${esc(id)} 实物预览">${esc(id)}</button>`).join('')}`
     : '<span class="curr-mt-refs-k">依据</span><em>本单元未挂载材料</em>';
-  if (!anats.length) return matsHtml;
+  if (!anats.length) return gameHtml ? `${matsHtml}<span class="curr-mt-anat-wrap">${gameHtml}</span>` : matsHtml;
   const anatTip = anats.length === 1
     ? `直接打开已保存的互动原理机：${anats[0].title}`
     : `查看本单元已保存的 ${anats.length} 台互动原理剖面机`;
@@ -4688,7 +4759,7 @@ function tutorMountsHtml(p, n) {
           </button>`).join('')}
       </div>`
     : '';
-  return `${matsHtml}<span class="curr-mt-anat-wrap"><button type="button" class="curr-mt-anat-btn" aria-expanded="false" title="${esc(anatTip)}">⚙ 原理机 (${anats.length})</button>${listHtml}</span>`;
+  return `${matsHtml}<span class="curr-mt-anat-wrap">${gameHtml}<button type="button" class="curr-mt-anat-btn" aria-expanded="false" title="${esc(anatTip)}">⚙ 原理机 (${anats.length})</button>${listHtml}</span>`;
 }
 
 let anchorFetchBusy = false;
@@ -4948,8 +5019,10 @@ function renderTutorBody() {
         <div>${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>${m.meta ? `<small>${esc(m.meta)}</small>` : ''}` : `<p>${esc(String(m.text).replace(/\s*（当前正在看第[^）]*）\s*$/, ''))}</p>`}</div>
       </div>` : `
       <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}" data-streaming="${m.streaming ? 1 : 0}">
-        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : '导师批注'}</span><span class="curr-mt-acts">${m.streaming ? '' : `<button class="curr-tanat" data-ti="${i}" title="按 wheresryan22/anatomy 规范把这条讲解做成可拨动的等距原理剖面机">⚙ 原理机</button>${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
+        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : (m.nudge ? '导师主动来问' : '导师批注')}</span><span class="curr-mt-acts">${m.streaming ? '' : `${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
+        ${tutorWhyHtml(m)}
         <div class="curr-tutor-text">${m.text ? renderRichMd(m.text) : '<div class="curr-chat-typing"><i></i><i></i><i></i></div>'}</div>
+        ${tutorNudgeHtml(m, i)}${tutorSuggestHtml(m, i)}
         ${m.whiteboard ? `
           <div class="curr-wb-card">
             <div class="curr-wb-card-top">
@@ -5050,10 +5123,264 @@ function tutorSpeakToggle(i) {
 }
 
 
+// ── 教学导演：教法说明 / 工具推荐 / 主动询问 ──
+function tutorWhyHtml(m) {
+  const t = m.teaching;
+  if (!t || !t.rationale || m.streaming) return '';
+  return `<div class="curr-mt-why" title="${esc((t.signals || []).join(' · '))}"><b>教法</b><span>${esc(t.rationale)}</span></div>`;
+}
+function lastAiIndex() {
+  for (let i = S.tutorHistory.length - 1; i >= 0; i--) if (S.tutorHistory[i].role === 'ai') return i;
+  return -1;
+}
+function tutorSuggestHtml(m, i) {
+  const sg = m.teaching?.suggest;
+  if (!sg || m.suggestDone || m.streaming || i !== lastAiIndex()) return '';
+  const icon = sg.tool === 'anatomy' ? '⚙' : '▶';
+  const yes = sg.tool === 'anatomy' ? '做一台' : '去闯关';
+  return `<div class="curr-mt-suggest"><span>${icon} ${esc(sg.reason)}</span><button type="button" class="curr-sg-yes" data-ti="${i}">${yes}</button><button type="button" class="curr-sg-no" data-ti="${i}">不用</button></div>`;
+}
+function tutorNudgeHtml(m, i) {
+  if (!m.nudge || m.nudgeDone) return '';
+  return `<div class="curr-mt-nudge">${(m.nudge.options || []).map((o, oi) => `<button type="button" class="curr-nudge-opt" data-ti="${i}" data-oi="${oi}">${esc(o)}</button>`).join('')}</div>`;
+}
+function runSlashTool(tool, concept, contextText) {
+  const n = curNode();
+  if (!n) return;
+  if (tool === 'anatomy') {
+    const lesson = curLesson(n);
+    const c = String(concept || lesson?.title || n.title || '').trim();
+    if (c) void buildAnatomy(c, contextText || '', undefined, false);
+  } else if (tool === 'game') {
+    const saved = Array.isArray(S.project?.games?.[n.id]) ? S.project.games[n.id] : [];
+    if (saved.length) {
+      const latest = saved[saved.length - 1];
+      opts.onOpenGame?.({ artifact: latest, loading: false, unitTitle: `${n.id} · ${n.title}`, focusConcept: latest.focusConcept, progress: null });
+    } else {
+      void buildGame(concept || '', false);
+    }
+  }
+}
+
+// ── / 召唤：模式、口吻、白板、原理机、闯关（不选就交给教学导演）
+const SLASH_CMDS = [
+  { k: 'mode', v: 'breakdown', label: '精讲', alias: ['jj', 'concept'], tip: '把概念拆开讲透' },
+  { k: 'mode', v: 'practice', label: '练习', alias: ['lx', 'practice'], tip: '出一道紧扣卡点的小题' },
+  { k: 'mode', v: 'hint', label: '提示', alias: ['ts', 'hint'], tip: '只给下一步方向，不给答案' },
+  { k: 'mode', v: 'qa', label: '问答', alias: ['wd', 'qa'], tip: '围绕问题直接答疑' },
+  { k: 'persona', v: 'platonic', label: '柏拉图', alias: ['blt', 'platonic'], tip: '言简意赅、反问引导' },
+  { k: 'persona', v: 'direct', label: '直给', alias: ['zg', 'direct'], tip: '零铺垫直接给结论' },
+  { k: 'persona', v: 'drill', label: '压测', alias: ['yc', 'drill'], tip: '反手出微题逼出边界' },
+  { k: 'tool', v: 'whiteboard', label: '白板', alias: ['bb', 'wb', 'board'], tip: '这一问一定画白板' },
+  { k: 'tool', v: 'anatomy', label: '原理机', alias: ['ylj', 'anatomy'], tip: '把概念做成可拨动的原理机' },
+  { k: 'tool', v: 'game', label: '闯关', alias: ['cg', 'game'], tip: '打开/生成本单元实战关卡' },
+];
+const SLASH = { items: [], idx: 0 };
+function slashQuery(ta) {
+  const before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
+  const m = before.match(/(?:^|\s)\/([^\s/]{0,8})$/);
+  return m ? m[1] : null;
+}
+function renderSlashPop(ta) {
+  const pop = $('#curr-slash-pop');
+  if (!pop) return;
+  const q = slashQuery(ta);
+  if (q === null) { pop.hidden = true; SLASH.items = []; return; }
+  const ql = q.toLowerCase();
+  SLASH.items = SLASH_CMDS.filter(c => !ql || c.label.includes(q) || c.alias.some(a => a.startsWith(ql)));
+  if (!SLASH.items.length) { pop.hidden = true; return; }
+  SLASH.idx = Math.min(SLASH.idx, SLASH.items.length - 1);
+  const GROUP = { mode: '教法', persona: '口吻', tool: '工具' };
+  pop.innerHTML = SLASH.items.map((c, i) => `<button type="button" role="option" class="curr-slash-item" data-si="${i}" aria-selected="${i === SLASH.idx ? 'true' : 'false'}"><em>${GROUP[c.k]}</em><b>/${esc(c.label)}</b><small>${esc(c.tip)}</small></button>`).join('');
+  pop.hidden = false;
+}
+function slashChipsHtml() {
+  const s = S.slash || {};
+  const chips = [];
+  if (s.mode) chips.push(['mode', TUTOR_MODE_LABEL[s.mode]]);
+  if (s.persona) chips.push(['persona', TUTOR_PERSONAS.find(x => x[0] === s.persona)?.[1] || s.persona]);
+  if (s.whiteboard) chips.push(['whiteboard', '白板']);
+  if (s.pendingTool) chips.push(['pendingTool', s.pendingTool === 'anatomy' ? '原理机' : '闯关']);
+  return chips.map(([k, l]) => `<button type="button" class="curr-slash-chip" data-sk="${k}" title="点击取消">/${esc(l)} ×</button>`).join('');
+}
+function renderSlashChips() {
+  const box = $('#curr-slash-chips');
+  if (box) box.innerHTML = slashChipsHtml();
+  const h = $('#curr-tutor-hint');
+  if (h) h.textContent = tutorHintText();
+  const ta = $('#curr-tutor-ta');
+  if (ta) {
+    ta.placeholder = S.slash?.pendingTool === 'anatomy'
+      ? '输入想做成原理机的概念（直接按 Enter 默认用本节主题）…'
+      : S.slash?.pendingTool === 'game'
+        ? '可选输入闯关聚焦点（直接按 Enter 立即启动本单元关卡）…'
+        : '在页边写下你的疑问…（输入 / 召唤 精讲·练习·白板·原理机·闯关）';
+  }
+}
+function parseInlineSlashes(rawText, baseSlash) {
+  let rest = String(rawText || '').trim();
+  const next = { ...(baseSlash || {}) };
+  let directTool = next.pendingTool || null;
+  delete next.pendingTool;
+  while (rest.startsWith('/')) {
+    const m = rest.match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+    if (!m) break;
+    const tok = m[1];
+    const tl = tok.toLowerCase();
+    const cmd = SLASH_CMDS.find(c => c.label === tok || c.alias.includes(tl));
+    if (!cmd) break;
+    rest = (m[2] || '').trim();
+    if (cmd.k === 'mode') next.mode = cmd.v;
+    else if (cmd.k === 'persona') next.persona = cmd.v;
+    else if (cmd.k === 'tool' && cmd.v === 'whiteboard') next.whiteboard = true;
+    else if (cmd.k === 'tool') directTool = cmd.v;
+  }
+  return { text: rest, slash: next, directTool };
+}
+function applySlash(ta, cmd) {
+  if (!cmd) return;
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos).replace(/(^|\s)\/[^\s/]{0,8}$/, '$1');
+  ta.value = before + ta.value.slice(pos);
+  const pop = $('#curr-slash-pop');
+  if (pop) pop.hidden = true;
+  if (cmd.k === 'tool' && cmd.v !== 'whiteboard') {
+    const rest = ta.value.trim();
+    if (rest || cmd.v === 'game') {
+      ta.value = '';
+      signal({ kind: 'tool_accept', tool: cmd.v });
+      runSlashTool(cmd.v, rest, rest);
+      return;
+    }
+    S.slash = { ...(S.slash || {}), pendingTool: cmd.v };
+    renderSlashChips();
+    ta.focus();
+    return;
+  }
+  if (cmd.k === 'mode') S.slash = { ...(S.slash || {}), mode: cmd.v };
+  if (cmd.k === 'persona') S.slash = { ...(S.slash || {}), persona: cmd.v };
+  if (cmd.k === 'tool') S.slash = { ...(S.slash || {}), whiteboard: true };
+  renderSlashChips();
+  ta.focus();
+}
+function bindSlash(v) {
+  const ta = $('#curr-tutor-ta', v);
+  if (!ta) return;
+  ta.addEventListener('input', () => { SLASH.idx = 0; renderSlashPop(ta); });
+  ta.addEventListener('keydown', (e) => {
+    const pop = $('#curr-slash-pop');
+    const open = !!pop && !pop.hidden && SLASH.items.length > 0;
+    if (open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      SLASH.idx = (SLASH.idx + (e.key === 'ArrowDown' ? 1 : -1) + SLASH.items.length) % SLASH.items.length;
+      renderSlashPop(ta);
+      return;
+    }
+    if (open && (e.key === 'Enter' || e.key === 'Tab')) { e.preventDefault(); applySlash(ta, SLASH.items[SLASH.idx]); return; }
+    if (open && e.key === 'Escape') { e.preventDefault(); pop.hidden = true; return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTutor(); }
+  });
+  ta.addEventListener('blur', () => setTimeout(() => { const pop = $('#curr-slash-pop'); if (pop) pop.hidden = true; }, 150));
+  $('#curr-slash-pop', v)?.addEventListener('mousedown', (e) => {
+    const b = e.target.closest('.curr-slash-item');
+    if (!b) return;
+    e.preventDefault();
+    applySlash(ta, SLASH.items[Number(b.dataset.si)]);
+  });
+  $('#curr-slash-chips', v)?.addEventListener('click', (e) => {
+    const b = e.target.closest('.curr-slash-chip');
+    if (!b) return;
+    const s = { ...(S.slash || {}) };
+    delete s[b.dataset.sk];
+    S.slash = s;
+    renderSlashChips();
+  });
+}
+
+// ── 学习行为信号（只记行为，批量上报）
+const SIG = { queue: [], timer: null };
+function signal(ev) {
+  const nodeId = ev.nodeId || curNode()?.id;
+  if (!S.project || !nodeId) return;
+  SIG.queue.push({ ...ev, nodeId });
+  clearTimeout(SIG.timer);
+  SIG.timer = setTimeout(() => { void flushSignals(); }, 1200);
+}
+async function flushSignals() {
+  clearTimeout(SIG.timer);
+  SIG.timer = null;
+  const events = SIG.queue.splice(0);
+  if (!events.length || !S.project || destroyed) return;
+  try {
+    const r = await api('POST', `/api/projects/${S.project.id}/signals`, { events });
+    if (r?.behavior && S.project?.learnerProfile) S.project.learnerProfile.behavior = r.behavior;
+  } catch { /* 行为信号失败不影响学习 */ }
+}
+
+// ── 页面停留 + 主动开口（停留 ≥150s 且 2 分钟内没互动）
+const DWELL = { key: '', activeMs: 0, lastTick: 0, lastInteract: 0, nudged: new Set(), busy: false };
+function dwellKey() {
+  return S.step === 4 && !S.examOpen && S.nodeId && S.lessonIdx ? `${S.nodeId}|${S.lessonIdx}|${S.lessonPage}` : '';
+}
+function flushDwell() {
+  if (!DWELL.key) return;
+  const sec = Math.round(DWELL.activeMs / 1000);
+  if (sec >= 20) {
+    const [nodeId, lessonNo, page] = DWELL.key.split('|');
+    signal({ kind: 'dwell', nodeId, lessonNo, page: Number(page), sec });
+  }
+}
+function dwellTick() {
+  if (destroyed) return;
+  const now = Date.now();
+  const delta = DWELL.lastTick ? Math.min(10_000, now - DWELL.lastTick) : 0;
+  DWELL.lastTick = now;
+  const key = dwellKey();
+  if (key !== DWELL.key) { flushDwell(); DWELL.key = key; DWELL.activeMs = 0; return; }
+  if (!key || document.hidden) return;
+  DWELL.activeMs += delta;
+  const quietMs = now - (DWELL.lastInteract || 0);
+  const narrating = VOICE.playing && VOICE.key === VOICE.viewKey;
+  const overlayOpen = !!rootEl.querySelector('.curr-wb-panel');
+  if (overlayOpen) return;
+  if (DWELL.activeMs >= 150_000 && quietMs >= 120_000 && !DWELL.nudged.has(key) && !DWELL.busy && !S.tutorBusy && !S.theater && !narrating) {
+    void maybeNudge(key);
+  }
+}
+async function maybeNudge(key) {
+  DWELL.nudged.add(key);
+  DWELL.busy = true;
+  try {
+    const [nodeId, lessonNo, pageStr] = key.split('|');
+    const page = Number(pageStr);
+    const lesson = curLesson(curNode());
+    const scene = lesson?.classroom?.scenes?.[page];
+    const r = await api('POST', `/api/projects/${S.project.id}/nodes/${nodeId}/nudge`, {
+      lessonNo, page, dwellSec: Math.round(DWELL.activeMs / 1000), pageTitle: scene?.title || '',
+    });
+    if (!r?.speak || destroyed || dwellKey() !== key) return;
+    setTutorCollapsed(false);
+    S.tutorHistory.push({ role: 'ai', text: r.text, nudge: { options: r.options || [] }, at: new Date().toISOString() });
+    renderTutorBody();
+  } catch { /* 主动询问失败就不打扰 */ } finally {
+    DWELL.busy = false;
+  }
+}
+
 async function sendTutor(preset, quote, boardContext) {
   if (S.tutorBusy) { toast('导师正在回答上一问'); return; }
   const ta = $('#curr-tutor-ta');
-  const text = (preset ?? ta?.value ?? '').trim();
+  const rawInput = (preset ?? ta?.value ?? '').trim();
+  const parsed = parseInlineSlashes(rawInput, S.slash);
+  if (parsed.directTool) {
+    S.slash = {};
+    renderSlashChips();
+    if (!preset && ta) ta.value = '';
+    signal({ kind: 'tool_accept', tool: parsed.directTool });
+    runSlashTool(parsed.directTool, parsed.text, parsed.text);
+    return;
+  }
+  const text = parsed.text;
   if (!text) return;
   const p = S.project;
   const n = curNode();
@@ -5061,10 +5388,17 @@ async function sendTutor(preset, quote, boardContext) {
   const lesson = curLesson(n);
   const scene = lesson?.classroom?.scenes?.[S.lessonPage];
   const pageNote = scene ? `（当前正在看第 ${lesson.no} 节第 ${S.lessonPage + 1} 页幻灯片：${scene.title || ''}）` : '';
-  const mode = S.tutorMode;
-  const persona = curPersona();
+  const slash = parsed.slash;
+  S.slash = {};
+  renderSlashChips();
+  DWELL.lastInteract = Date.now();
   const slidePage = scene ? S.lessonPage : null;
-  S.tutorHistory.push({ role: 'user', text, quote, meta: `${TUTOR_MODE_LABEL[mode]} · ${TUTOR_PERSONAS.find(x => x[0] === persona)?.[1] || ''} · 第 ${S.lessonPage + 1} 页` });
+  const metaBits = [
+    slash.mode && `/${TUTOR_MODE_LABEL[slash.mode]}`,
+    slash.persona && `/${TUTOR_PERSONAS.find(x => x[0] === slash.persona)?.[1] || ''}`,
+    slash.whiteboard && '/白板',
+  ].filter(Boolean);
+  S.tutorHistory.push({ role: 'user', text, quote, meta: `${metaBits.length ? metaBits.join(' ') : '导演自动'} · 第 ${S.lessonPage + 1} 页` });
   const liveAi = { role: 'ai', text: '', lessonNo: S.lessonIdx, slidePage, whiteboard: null, streaming: true, drawingBoard: false };
   S.tutorHistory.push(liveAi);
   if (!preset && ta) ta.value = '';
@@ -5098,8 +5432,9 @@ async function sendTutor(preset, quote, boardContext) {
   try {
     const payload = {
       message: `${text}\n${pageNote}`.trim(),
-      mode: TUTOR_MODE_API[mode] || 'read',
-      persona,
+      ...(slash.mode ? { mode: TUTOR_MODE_API[slash.mode] || 'read' } : {}),
+      ...(slash.persona ? { persona: slash.persona } : {}),
+      ...(slash.whiteboard ? { forceWhiteboard: true } : {}),
       lessonNo: S.lessonIdx,
       slidePage,
       selectedQuote: quote || undefined,
@@ -5142,6 +5477,7 @@ async function sendTutor(preset, quote, boardContext) {
     const lastSavedAi = [...savedTurns].reverse().find((t) => t.role === 'assistant');
     liveAi.text = r.reply || '（模型未回复）';
     liveAi.whiteboard = wb;
+    liveAi.teaching = r.teaching || null;
     liveAi.at = lastSavedAi?.at || new Date().toISOString();
     liveAi.streaming = false;
     liveAi.drawingBoard = false;
@@ -5150,6 +5486,18 @@ async function sendTutor(preset, quote, boardContext) {
       opts.onOpenWhiteboard?.(wb, { streaming: false });
     } else if (streamedBoardOpened) {
       opts.onOpenWhiteboard?.(null);
+    }
+    if (r.action && S.nodeId === n.id) {
+      if (r.action.type === 'open_anatomy') {
+        signal({ kind: 'tool_accept', tool: 'anatomy' });
+        runSlashTool('anatomy', r.action.concept || '', liveAi.text || '');
+      } else if (r.action.type === 'open_game') {
+        signal({ kind: 'tool_accept', tool: 'game' });
+        runSlashTool('game', r.action.concept || '', '');
+      } else if (r.action.type === 'goto_page' && Number.isFinite(Number(r.action.page))) {
+        const moved = goPage(Number(r.action.page) - 1);
+        if (moved) toast(`导师已为你翻到第 ${Number(r.action.page)} 页`, 'ok');
+      }
     }
     refreshHealth();
   } catch (e) {
@@ -5310,6 +5658,29 @@ function exportTranscript(kind) {
   downloadText(`${p.id}-notes-${stamp}.md`, md, 'text/markdown;charset=utf-8');
 }
 
+function behaviorPaneHtml(p) {
+  const lp = lpOf(p);
+  const b = lp.behavior || null;
+  const n = curNode();
+  const mastery = n && lp.bktMastery?.[n.id] != null ? Math.round(lp.bktMastery[n.id] * 100) : null;
+  const hint = n ? lp.hintLevelByNode?.[n.id] : null;
+  const lastTeach = [...(p.tutor?.[n?.id] || [])].reverse().filter(t => t.role === 'assistant' && t.teaching?.rationale).slice(0, 3);
+  const tools = b?.tools || {};
+  const tl = (k, l) => tools[k] && (tools[k].offered || tools[k].accepted || tools[k].declined) ? `<span>${l} 推荐 ${tools[k].offered || 0} · 接受 ${tools[k].accepted || 0} · 跳过 ${tools[k].declined || 0}${tools[k].helped ? ` · 帮上忙 ${tools[k].helped}` : ''}</span>` : '';
+  return `<div class="curr-lpm-behavior">
+    <div class="curr-lpm-hermes-hd"><div><b>学习行为 · 教学导演的依据</b><small>只记行为，不推断性格</small></div></div>
+    <dl class="curr-lpm-bdl">
+      <div><dt>本单元掌握度</dt><dd>${mastery != null ? `${mastery}%` : '—'}</dd></div>
+      <div><dt>当前提示级别</dt><dd>H${hint || 1}</dd></div>
+      <div><dt>连续卡住</dt><dd>${b?.confusionStreak || 0} 轮</dd></div>
+      <div><dt>闯关</dt><dd>${b ? `${b.games?.win || 0} 胜 ${b.games?.lose || 0} 负` : '—'}</dd></div>
+    </dl>
+    <p class="curr-lpm-chips">${tl('whiteboard', '白板')}${tl('anatomy', '原理机')}${tl('game', '闯关')}${b?.nudges?.shown ? `<span>主动询问 ${b.nudges.shown} 次 · 回应 ${b.nudges.replied || 0} · 关掉 ${b.nudges.dismissed || 0}</span>` : ''}</p>
+    ${(b?.dwellHotspots || []).length ? `<p class="curr-lpm-bhot"><small>停留最久</small>${b.dwellHotspots.slice(0, 3).map(h => `<span>${esc(h.nodeId)} 第 ${esc(h.lessonNo)} 节第 ${Number(h.page) + 1} 页 · ${Math.max(1, Math.round(h.sec / 60))} 分钟</span>`).join('')}</p>` : ''}
+    ${lastTeach.length ? `<h5 class="curr-lpm-why-h">我为什么这样教你</h5><ul class="curr-lpm-why">${lastTeach.map(t => `<li>${esc(t.teaching.rationale)}</li>`).join('')}</ul>` : '<p class="curr-lpm-hermes-note">和导师多聊几轮，这里会出现「我为什么这样教你」。</p>'}
+  </div>`;
+}
+
 function renderProfileModal() {
   const p = S.project;
   if (!p || !LPM.open) { $('#curr-lp-modal')?.remove(); return; }
@@ -5350,6 +5721,7 @@ function renderProfileModal() {
           <ul class="curr-lpm-insights">${insights.slice().reverse().map(x => `<li><span>${esc(x)}</span><button data-rm-insight="${esc(x)}" title="移除" ${LPM.busy ? 'disabled' : ''}>×</button></li>`).join('')}</ul>
         </div>` : ''}
       </div>
+      ${behaviorPaneHtml(p)}
       <h4 class="curr-lpm-h"><b>校准难度</b><small>考官出卷与导师讲解都按此档位</small></h4>
       <div class="curr-lpm-dial" role="radiogroup" aria-label="校准难度">
         ${DIFF_OPTS.map(([k, l, sub]) => `<button role="radio" data-diff="${k}" aria-checked="${d === k ? 'true' : 'false'}" ${LPM.busy ? 'disabled' : ''}><span>${k}</span><b>${l}</b><small>${sub}</small></button>`).join('')}
@@ -6239,7 +6611,11 @@ async function buildGame(focusConcept, force) {
     if (destroyed) return;
     if (r.project && S.project?.id === r.project.id) S.project = r.project;
     const artifact = r.artifact || null;
-    if (S.step === 4 && S.nodeId === n.id) renderLessonsPanel();
+    if (S.step === 4 && S.nodeId === n.id) {
+      renderLessonsPanel();
+      const mt = $('#curr-tutor-mounts');
+      if (mt && S.project) mt.innerHTML = tutorMountsHtml(S.project, curNode() || n);
+    }
     opts.onOpenGame?.(
       artifact
         ? { artifact, loading: false, unitTitle, focusConcept: artifact.focusConcept, progress: null }
@@ -6294,6 +6670,32 @@ async function init() {
 }
 
 void init();
+
+{
+  const dwellTimer = setInterval(dwellTick, 5000);
+  const onGameMsg = (ev) => {
+    const d = ev?.data;
+    if (!d || typeof d !== 'object' || d.type !== 'reinlab:game-result') return;
+    signal({
+      kind: 'game_result',
+      status: d.status === 'win' ? 'win' : 'lose',
+      score: d.score,
+      maxScore: d.maxScore,
+      detail: String(d.ruleViolated || d.mistakeSummary || '').slice(0, 160),
+    });
+  };
+  window.addEventListener('message', onGameMsg);
+  cleanups.push(() => {
+    clearInterval(dwellTimer);
+    window.removeEventListener('message', onGameMsg);
+    flushDwell();
+    clearTimeout(SIG.timer);
+    const events = SIG.queue.splice(0);
+    if (events.length && S.project) {
+      opts.adapter.rawApi('POST', `/api/projects/${S.project.id}/signals`, { events }).catch(() => {});
+    }
+  });
+}
 
 return {
   goStep,

@@ -84,7 +84,7 @@ const modelTransport: ModelTransport = async (_url, init) => {
   };
   const system = String(body.messages?.[0]?.content ?? "");
   let content = "伴学回答";
-  if (system.includes("目标澄清")) {
+  if (system.includes("学习顾问")) {
     clarifyCalls += 1;
     content = JSON.stringify({
       reply: "请确认目标与检索式。",

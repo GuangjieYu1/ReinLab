@@ -22,6 +22,7 @@ import {
   type DisciplineLensId,
   type LearnerProfile,
 } from "./types";
+import { intakeBrief } from "./learning";
 
 export interface DisciplineLensSpec extends DisciplineLens {
   professorRule: string;
@@ -237,14 +238,30 @@ export function createBackgroundProfiler(deps: {
       }
     }
 
+    const b = currentProfile.behavior;
+    const behaviorLines = b
+      ? [
+          `- 连续卡住：${b.confusionStreak} 轮 · 连续接住：${b.takeUpStreak} 轮 · 要直接答案：${b.giveUpCount} 次`,
+          `- 实战闯关：${b.games.win} 胜 ${b.games.lose} 负${b.games.lastViolation ? `（最近违例：${b.games.lastViolation}）` : ""}`,
+          `- 工具偏好：白板(推${b.tools.whiteboard.offered}/用${b.tools.whiteboard.accepted}/帮上忙${b.tools.whiteboard.helped})、原理机(推${b.tools.anatomy.offered}/用${b.tools.anatomy.accepted}/跳${b.tools.anatomy.declined})、闯关(推${b.tools.game.offered}/用${b.tools.game.accepted}/跳${b.tools.game.declined})`,
+          b.dwellHotspots.length
+            ? `- 停留最久页面：${b.dwellHotspots.slice(0, 3).map((h) => `${h.nodeId}第${h.lessonNo}节P${h.page + 1}(${Math.round(h.sec / 60)}m)`).join("、")}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "";
+
     const userPrompt = `学科：${base.subject}（学科教授魂：${lens.label}）
 现有侧写：
 - 难度档：${currentProfile.calibratedDifficulty} · 目标：${currentProfile.targetDepth}
 - 基础：${currentProfile.priorSummary || "未填"}
+${base.intake ? `- 开课访谈画像：${intakeBrief(base.intake).replace(/\n/g, "；")}` : ""}
 - 已有认知偏好：${(currentProfile.cognitiveStyle ?? []).join("、") || "（暂无）"}
 - 已有已掌握：${currentProfile.masteredConcepts.slice(-10).join("、") || "（暂无）"}
 - 已有盲区：${currentProfile.recurringBlindSpots.slice(-10).join("、") || "（暂无）"}
 - 近期考试薄弱点：${[...new Set(examWeak)].slice(0, 8).join("、") || "（暂无）"}
+${behaviorLines ? `\n学习行为数据：\n${behaviorLines}` : ""}
 
 最近 ${recentTurns.length} 轮伴学记录：
 ${
