@@ -168,6 +168,8 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [attach, setAttach] = useState<{ id: string; src: string }[]>([]);
   const [pop, setPop] = useState<{ at: LngLat; x: number; y: number; place?: { name: string; address?: string; source?: string } } | null>(null);
   const [probe, setProbe] = useState<ProbeOverlay | null>(null);
+  const [rehearsing, setRehearsing] = useState(false);
+  useEffect(() => { if (face !== 'plan' || view !== 'map') setRehearsing(false); }, [face, view]);
   const [popNote, setPopNote] = useState<{ open: boolean; text: string }>({ open: false, text: '' });
   const [dockOpen, setDockOpen] = useState(true);
   const [ctxMuted, setCtxMuted] = useState(false);
@@ -689,6 +691,8 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       day={day} tz={tz} minutes={t} horizonAlt={(id, az) => horizonAt(plan.stops.find(s => s.id === id)?.light?.horizon, az)} initialView={x.snap.lastViewport} camera={x.camera}
       following={following} onFollow={setFollowing} onBasemap={b => { if (b === 'vector' || cfg.satellite) setBasemap(b); }}
       focus={focus} probe={probe} probeBusy={busy} onClearProbe={() => setProbe(null)}
+      rehearsing={rehearsing} refs={x.snap.refs} onRehearseMinutes={setT} onExitRehearse={() => setRehearsing(false)}
+      onOpenStop={id => { setRehearsing(false); setSel(id); setFace('spot'); }}
       onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
     <div className="exl-maptools">
       {cfg.satellite && cfg.basemaps?.satellite !== false && <div className="ex-seg"><button aria-pressed={basemap === 'vector'} onClick={() => setBasemap('vector')}>矢量</button><button aria-pressed={basemap === 'satellite'} title="历史影像，不是实时" onClick={() => setBasemap('satellite')}>卫星</button></div>}
@@ -696,13 +700,14 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         <input value={q} onChange={e => { setQ(e.target.value); if (!e.target.value) setFound(null); }} placeholder="搜地点（回车搜索）" aria-label="搜地点" />
         {q && <button type="button" className="exl-search-clear" aria-label="清空搜索" title="清空" onClick={() => { setQ(''); setFound(null); }}>×</button>}
         <button type="submit" className="exl-search-go" disabled={!q.trim()}>搜索</button>
-        {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.map((f, i) => <li key={i}><button type="button" onClick={() => { setPop(null); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); setFound(null); }}><b>{f.name}</b><small>{f.address ?? ''} · {f.source.name}</small></button></li>)}</ul>}
+        {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.map((f, i) => <li key={i}><button type="button" onClick={() => { setRehearsing(false); setPop(null); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); setFound(null); }}><b>{f.name}</b><small>{f.address ?? ''} · {f.source.name}</small></button></li>)}</ul>}
       </form>
-      {!following && <button className="rh-btn is-solid" onClick={() => setFollowing(true)}>跟随助手</button>}
-      {x.snap.canvas.length > 0 && <button className="rh-btn" title="撤回最近一笔画布改动（包括助手画的）" onClick={() => void x.run([{ op: 'canvas.undo' }])}>撤回草图</button>}
+      {plan.stops.length > 0 && <button type="button" className={rehearsing ? 'rh-btn is-solid exl-rehearse-trigger is-on' : 'rh-btn exl-rehearse-trigger'} title={rehearsing ? '停止地图预演（Esc）' : '在地图上顺次聚焦、缩放与环绕运镜遍历全部停留点'} onClick={() => { if (!rehearsing) { setSel(null); setPop(null); setFollowing(false); setFound(null); } setRehearsing(v => !v); }}>{rehearsing ? '■ 停止预演' : '▶ 预演'}</button>}
+      {!following && !rehearsing && <button className="rh-btn is-solid" onClick={() => setFollowing(true)}>跟随助手</button>}
+      {x.snap.canvas.length > 0 && !rehearsing && <button className="rh-btn" title="撤回最近一笔画布改动（包括助手画的）" onClick={() => void x.run([{ op: 'canvas.undo' }])}>撤回草图</button>}
     </div>
     {basemap === 'satellite' && <span className="exl-satnote">卫星图为历史影像</span>}
-    {pop && <div className="exl-pop" data-up={pop.y > 240 || undefined} style={{ left: pop.x, top: pop.y }} onPointerDown={e => e.stopPropagation()}>
+    {pop && !rehearsing && <div className="exl-pop" data-up={pop.y > 240 || undefined} style={{ left: pop.x, top: pop.y }} onPointerDown={e => e.stopPropagation()}>
       {pop.place ? <div className="exl-pop-place"><b>{pop.place.name}</b>{pop.place.address && <small>{pop.place.address}</small>}</div>
         : <small className="exl-pop-coord">{pop.at[1].toFixed(5)}, {pop.at[0].toFixed(5)}</small>}
       {pop.place && <small className="exl-pop-coord">{pop.at[1].toFixed(5)}, {pop.at[0].toFixed(5)}{pop.place.source ? ` · ${pop.place.source}` : ''}</small>}
@@ -719,7 +724,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         : <button className="rh-btn" onClick={() => setPopNote({ open: true, text: '' })}>在这里加笔记</button>}
       <button className="dm-link" onClick={() => setPop(null)}>关闭</button>
     </div>}
-    {stop && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} onClose={() => setSel(null)} />}
+    {stop && !rehearsing && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} onClose={() => setSel(null)} />}
     {onboard && <OnboardBar
       q={onboardQ} found={onboardFound}
       onQ={setOnboardQ} onPick={f => { setOnboardQ(''); setOnboardFound(null); void x.run([{ op: 'plan.set', patch: { destination: { name: f.name, center: f.at, timezone: tz } } }]); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); }}

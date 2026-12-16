@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildViewing, viewingKind, viewingLabel } from './components/workbenches/explore/live/viewing';
 import { planHasLocation } from './components/workbenches/explore/live/state';
 import { visibleUserText } from './data/explore-live';
+import { legCoordinates, orderedStops, stopMidMinutes, targetCameraForStop } from './components/workbenches/explore/live/rehearse';
 import type { ExplorePlan, Stop } from '../packages/contracts/src/explore';
 
 const stop = {
@@ -43,5 +44,29 @@ describe('explore viewing', () => {
     const injected = '你本轮之前在页面上直接做的操作：\n- 改「A」\n\n用户正在看：计划面\n\n[[ReinLab:用户消息]]\n这里几点拍最好？';
     expect(visibleUserText(injected)).toBe('这里几点拍最好？');
     expect(visibleUserText('原句')).toBe('原句');
+  });
+
+  it('预演按开拍时间排好停留点，算中点时间、平滑弧线和落地镜头', () => {
+    const sLate = {
+      id: 's2', kind: 'spot', state: 'confirmed', name: '东港', facing: 30,
+      geometry: { type: 'Point', coordinates: [121.68, 38.92] }, day: '2026-12-16',
+      window: { start: '2026-12-16T15:00:00+08:00', end: '2026-12-16T16:00:00+08:00' }, refs: [],
+    } as unknown as Stop;
+    const sEarly = {
+      id: 's1', kind: 'spot', state: 'confirmed', name: '星海公园',
+      geometry: { type: 'Point', coordinates: [121.57, 38.88] }, day: '2026-12-16',
+      window: { start: '2026-12-16T07:00:00+08:00', end: '2026-12-16T08:00:00+08:00' }, refs: [],
+    } as unknown as Stop;
+    const sCand = { ...stop, id: 's3', state: 'candidate' } as unknown as Stop;
+    const tourPlan = { destination: plan.destination, stops: [sCand, sLate, sEarly], routes: [] } as unknown as ExplorePlan;
+    expect(orderedStops(tourPlan).map(s => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(stopMidMinutes(sEarly, '2026-12-16', 'Asia/Shanghai')).toBe(7 * 60 + 30);
+    const leg = legCoordinates(tourPlan, sEarly, sLate);
+    expect(leg.coords.length).toBeGreaterThan(2);
+    expect(leg.coords[0]).toEqual([121.57, 38.88]);
+    expect(leg.coords[leg.coords.length - 1]).toEqual([121.68, 38.92]);
+    const cam = targetCameraForStop(sLate, 1, [121.57, 38.88]);
+    expect(cam.pitch).toBeGreaterThan(40);
+    expect(cam.bearing).toBe(18);
   });
 });
