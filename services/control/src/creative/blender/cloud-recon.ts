@@ -15,7 +15,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
-import { resolveBlenderBinary, type ResolvedSpaceType } from './runner';
+import { resolveBlenderBin } from './probe';
+import type { ResolvedSpaceType } from './runner';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -212,7 +213,7 @@ export async function reconstructCloud3DBlueprints(input: {
 
   if (!glbBuf) return null;
 
-  const blenderBin = resolveBlenderBinary();
+  const blenderBin = await resolveBlenderBin();
   if (!blenderBin) return null;
 
   const dir = await mkdtemp(join(tmpdir(), 'reinlab-cloud3d-'));
