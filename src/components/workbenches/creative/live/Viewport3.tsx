@@ -4,6 +4,7 @@
 // facing / yaw：度，0 = 朝 -z，顺时针（从上往下看）；Three 里 rotation.y = -yaw。
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Shot, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
 import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
 import { furnitureOf, type Part } from './furniture';
@@ -325,8 +326,20 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
           lights.key.intensity = 1.25;
           lights.hemi.intensity = 1.45;
           lights.fill.intensity = 0.85;
+        } else if (span > 60) {
+          // 超大室外建筑（>60m）在 WebGL 预演中关闭单层双面薄壳自投影，彻底根治广场与屋面上的斜向斑马阴影条纹
+          lights.key.castShadow = false;
+          lights.key.position.set(c.x - span * 0.75, c.y + span * 1.05, c.z + span * 0.65);
+          lights.key.target.position.copy(c);
+          lights.key.target.updateMatrixWorld();
+          lights.key.intensity = 2.0;
+          lights.hemi.intensity = 1.35;
+          lights.fill.intensity = 0.75;
+          clone.traverse(x => {
+            const m = x as THREE.Mesh;
+            if (m.isMesh) { m.castShadow = false; m.receiveShadow = false; }
+          });
         } else {
-          // 室外大建筑动态扩充阴影盒与光源位置，根治固定 24m 阴影盒在 300m 建筑上拉出的黑白条纹
           const r = Math.max(24, span * 0.72);
           lights.key.position.set(c.x - r * 0.75, c.y + r * 1.15, c.z + r * 0.65);
           lights.key.target.position.copy(c);
@@ -542,7 +555,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const last = useRef<{ view: View; w: number; h: number } | null>(null);
   const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'cam' | 'prim'; to?: boolean; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
   const P = useRef(props); P.current = props;
-  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null } | null>(null);
+  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null; envRT: THREE.WebGLRenderTarget } | null>(null);
   const helperTrash = useRef<Trash | null>(null);
   const raf = useRef(0);
   const viewOf = (): View => {
@@ -561,13 +574,17 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.className = 'lv-gl';
     el.insertBefore(renderer.domElement, el.firstChild);
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    pmrem.dispose();
     const camera = new THREE.PerspectiveCamera(45, 1, .08, 8000);
-    gl.current = { renderer, camera, pip: new THREE.PerspectiveCamera(45, 16 / 9, .08, 8000), helpers: new THREE.Group(), stage: null };
+    gl.current = { renderer, camera, pip: new THREE.PerspectiveCamera(45, 16 / 9, .08, 8000), helpers: new THREE.Group(), stage: null, envRT };
     const ro = new ResizeObserver(request); ro.observe(el);
     request();
     return () => {
       cancelAnimationFrame(raf.current); ro.disconnect();
       gl.current?.stage?.dispose(); helperTrash.current?.dispose(); helperTrash.current = null;
+      envRT.dispose();
       renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); gl.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -636,6 +653,9 @@ export const Viewport3 = forwardRef<ViewportHandle, {
         request();
       },
     });
+    // 挂载轻量 RoomEnvironment IBL，让金属铝板、玻璃幕墙与海面正常反射环境光而非发黑
+    g.stage.scene.environment = g.envRT.texture;
+    g.stage.scene.environmentIntensity = 0.85;
     g.stage.scene.add(g.helpers);
     request();
     return () => { /* 下一次装配前统一 dispose */ };
