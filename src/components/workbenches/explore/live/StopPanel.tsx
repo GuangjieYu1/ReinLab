@@ -36,15 +36,33 @@ export function StopCard({ plan, stop, tz, onKeep, onDrop, onOpen, compact }: {
 }
 
 /** 地图右侧的选中停留点摘要（沿用原 .ex-card）。 */
-export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep, onDrop, onOpen }: {
+export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep, onDrop, onOpen, onClose }: {
   plan: ExplorePlan; stop: Stop; day: string; tz: string; minutes: number; weather: WeatherView | null; refs: RefImage[];
-  onKeep: () => void; onDrop: () => void; onOpen: () => void;
+  onKeep: () => void; onDrop: () => void; onOpen: () => void; onClose?: () => void;
 }) {
+  const [zoom, setZoom] = useState<RefImage | null>(null);
+  useEffect(() => {
+    if (!onClose) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (zoom) setZoom(null);
+      else onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, zoom]);
   const l = lightAt(stop, day, tz, minutes), label = stopLabels(plan)[stop.id];
   const w = weather?.byStop.find(g => g.stopId === stop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, day, tz) - minutes) < 31);
-  const ref = refs.find(r => stop.refs.includes(r.id) && r.image);
+  const spotRefs = refs
+    .filter(r => (stop.refs.includes(r.id) || r.stopId === stop.id) && r.image)
+    .sort((a, b) => (a.kind === 'same-spot' ? -1 : 1) - (b.kind === 'same-spot' ? -1 : 1))
+    .slice(0, 3);
   return <aside className="ex-card exl-aside">
-    <header><b>{label}</b><div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div></header>
+    <header>
+      <b>{label}</b>
+      <div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div>
+      {onClose && <button type="button" className="exl-aside-close" aria-label="关闭机位摘要" title="关闭（Esc）" onClick={onClose}>×</button>}
+    </header>
     <dl className="ex-kv">
       <div><dt>时段</dt><dd>{win(stop, day, tz)}</dd></div>
       {stop.focal?.length ? <div><dt>焦段</dt><dd>{stop.focal.map(f => `${f}mm`).join(' · ')}</dd></div> : null}
@@ -54,19 +72,44 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
       {w && <div><dt>天气</dt><dd data-warn={(w.precipProb ?? 0) >= 40 || undefined}>云 {w.cloud ?? '—'}% · 降水 {w.precipProb ?? '—'}% · 风 {w.wind ?? '—'} m/s</dd></div>}
     </dl>
     {stop.reason && <p className="ex-comp">{stop.reason}</p>}
-    {ref?.image && <figure className="exl-aside-ref"><img src={ref.image.src} alt="" /><figcaption>{ref.kind === 'same-spot' ? '该机位实拍' : '风格参考'} · {ref.author ?? ref.platform ?? '来源见详情'}</figcaption></figure>}
+    {spotRefs.length > 0 && <div className="exl-aside-gallery" data-count={spotRefs.length}>
+      {spotRefs.map((ref, idx) => (
+        <figure key={ref.id} className={idx === 0 ? 'exl-aside-ref is-main' : 'exl-aside-ref is-thumb'}>
+          <button type="button" className="exl-aside-imgbtn" onClick={() => setZoom(ref)} title="点击查看大图">
+            <img src={ref.image!.src} alt={ref.page?.title ?? stop.name} loading="lazy" />
+          </button>
+          {idx === 0 && <figcaption>
+            {ref.kind === 'same-spot' ? '该机位实拍' : '风格参考'} · {ref.platform ?? ref.author ?? '来源见详情'}
+            {spotRefs.length > 1 ? `（共 ${spotRefs.length} 张）` : ''}
+          </figcaption>}
+        </figure>
+      ))}
+    </div>}
     <div className="exl-stop-act">
       {stop.state === 'candidate' ? <><button className="rh-btn is-solid" onClick={onKeep}>留下</button><button className="rh-btn" onClick={onDrop}>不要</button></> : <button className="rh-btn" onClick={onDrop}>删除</button>}
       <button className="ex-open" onClick={onOpen}>打开 →</button>
     </div>
+    {zoom?.image && <div className="exl-lightbox" role="dialog" aria-label="实拍参考大图" onClick={() => setZoom(null)}>
+      <div className="exl-lightbox-body" onClick={e => e.stopPropagation()}>
+        <img src={zoom.image.src} alt={zoom.page?.title ?? stop.name} />
+        <footer>
+          <span><b>{zoom.kind === 'same-spot' ? '该机位实拍' : '风格参考'}</b> · {[zoom.page?.title, zoom.author, zoom.platform].filter(Boolean).join(' · ')}</span>
+          <div>
+            {zoom.page?.url && <a className="dm-link" href={zoom.page.url} target="_blank" rel="noreferrer">看原网页 ↗</a>}
+            <button type="button" className="rh-btn" onClick={() => setZoom(null)}>关闭</button>
+          </div>
+        </footer>
+      </div>
+    </div>}
   </aside>;
 }
 
 const WhiteModel = lazy(() => import('./WhiteModel'));
 
-/** 机位面里白模要用的后端能力（取场景、重算受光、听场景事件、改停留点）。 */
+/** 机位面里白模要用的后端能力（取场景、手动补填楼高、重算受光、听场景事件、改停留点）。 */
 export type SceneApi = {
-  scene: (stopId: string) => Promise<BuildingScene>;
+  scene: (stopId: string, refresh?: boolean) => Promise<BuildingScene>;
+  setBuildingHeight?: (stopId: string, buildingId: string, input: { heightM?: number | null; levels?: number | null }) => Promise<BuildingScene>;
   recompute: (stopId: string) => Promise<void>;
   onScene: (f: (stopId: string) => void) => () => void;
   patch: (p: Partial<Stop>) => void;
@@ -95,17 +138,32 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api }: {
   const [waited, setWaited] = useState(0);
   const [pick, setPick] = useState<'subject' | 'area' | null>(null);
   const [busy, setBusy] = useState(false);
-  const load = (force = false) => {
-    if (!force && sceneCache.has(key)) { setScene(sceneCache.get(key)!); return; }
+  const [refreshing, setRefreshing] = useState(false);
+  const load = (force = false, refreshRemote = false) => {
+    if (!force && !refreshRemote && sceneCache.has(key)) { setScene(sceneCache.get(key)!); return; }
     setErr(null); setWaited(0);
-    api.scene(stop.id).then(sc => { sceneCache.set(key, sc); setScene(sc); },
-      e => setErr((e as { code?: string })?.code === 'NOT_FOUND' ? '建筑数据还没接上' : e instanceof Error ? e.message : '取不到建筑数据'));
+    if (refreshRemote) setRefreshing(true);
+    api.scene(stop.id, refreshRemote).then(sc => { sceneCache.set(key, sc); setScene(sc); },
+      e => setErr((e as { code?: string })?.code === 'NOT_FOUND' ? '建筑数据还没接上' : e instanceof Error ? e.message : '取不到建筑数据'))
+      .finally(() => { if (refreshRemote) setRefreshing(false); });
   };
-  useEffect(() => { setScene(sceneCache.get(key) ?? null); setErr(null); setPick(null); }, [key]);
-  useEffect(() => { if (open && !scene && !err) load(); }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const cached = sceneCache.get(key) ?? null;
+    setScene(cached);
+    setErr(null);
+    setPick(null);
+    if (open && !cached) load(true);
+  }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!open || scene || err) return; const t = window.setInterval(() => setWaited(w => w + 1), 1000); return () => window.clearInterval(t); }, [open, scene, err]);
   useEffect(() => api.onScene(id => { if (id === stop.id && open) { sceneCache.delete(key); load(true); } }), [api, stop.id, open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   const recompute = async () => { setBusy(true); try { await api.recompute(stop.id); sceneCache.delete(key); load(true); } catch (e) { setErr(e instanceof Error ? e.message : '重算没成功'); } finally { setBusy(false); } };
+  const saveBuildingHeight = api.setBuildingHeight
+    ? async (buildingId: string, input: { heightM?: number | null; levels?: number | null }) => {
+        const updated = await api.setBuildingHeight!(stop.id, buildingId, input);
+        sceneCache.set(key, updated);
+        setScene(updated);
+      }
+    : undefined;
 
   const body = plan.gear.map(g => g.data).find((g): g is Extract<typeof g, { type: 'gear' }> => g.type === 'gear' && g.kind === 'body');
   const focals = [...new Set([...(stop.detail?.settings?.focalMm ? [stop.detail.settings.focalMm] : []), ...(stop.focal ?? [])])];
@@ -130,10 +188,13 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api }: {
             focals={focals.length ? focals : [35]} sensor={body?.sensor ?? null} orientation={stop.detail?.frame?.orientation ?? 'landscape'}
             cameraHeightM={stop.cameraHeightM ?? 1.5} subjectHeightM={stop.subjectHeightM ?? 1.5}
             highlight={blockingAt(stop, at)} pick={pick}
-            onPick={p => { api.patch(pick === 'area' ? { areaRef: p } : { subjectPoint: p }); setPick(null); }} />
+            onPick={p => { api.patch(pick === 'area' ? { areaRef: p } : { subjectPoint: p }); setPick(null); }}
+            onHeightChange={saveBuildingHeight} />
           <p className="exw-note">
             {stop.light2 ? `受光第 ${stop.light2.version} 版 · ${new Date(stop.light2.computedAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })} 算 · ` : '受光还在算（算完会自动刷新）· '}
-            <button className="dm-link" disabled={busy} onClick={() => void recompute()}>{busy ? '正在重算…' : '重算受光'}</button>
+            <button className="dm-link" disabled={busy || refreshing} onClick={() => void recompute()}>{busy ? '正在重算…' : '重算受光'}</button>
+            {' · '}
+            <button className="dm-link" disabled={busy || refreshing} onClick={() => load(true, true)}>{refreshing ? '正在拉取卫星楼高…' : '补全卫星楼高 / 刷新白模'}</button>
           </p>
         </Suspense></SafeBox>}
   </section>;
@@ -145,7 +206,7 @@ export function StopDetail({ plan, stop, day, tz, minutes, refs, hasPeople, onFr
   onFrame?: (f: Frame) => void; onMinutes?: (m: number) => void; sceneApi?: SceneApi;
 }) {
   const label = stopLabels(plan)[stop.id], c = center(stop), dl = dayLight(day, tz, c[0], c[1]), l = lightAt(stop, day, tz, minutes);
-  const mine = refs.filter(r => stop.refs.includes(r.id));
+  const mine = refs.filter(r => stop.refs.includes(r.id) || r.stopId === stop.id);
   const d = stop.detail ?? {};
   return <div className="ex-center exl-detail">
     <header className="ex-head"><span className="ex-id">{label}</span><div className="ex-title"><strong>{stop.name}</strong><span>{KIND_TEXT[stop.kind]} <i>·</i> {stop.state === 'candidate' ? '候选' : '已确认'} <i>·</i> {win(stop, day, tz)}</span></div></header>

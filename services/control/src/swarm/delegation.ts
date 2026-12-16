@@ -34,11 +34,50 @@ export type DelegationView = {
   runId: string | null;
   resultVersion: number;
   adopted: boolean;
+  result?: Record<string, unknown> | null;
   request: Record<string, unknown>;
   createdAt: string;
 };
 
-const view = (row: DelegationRow): DelegationView => ({
+const parseResult = (raw: unknown): Record<string, unknown> | null => {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw as Record<string, unknown>;
+  try { return JSON.parse(String(raw)) as Record<string, unknown>; } catch { return null; }
+};
+
+/** 把委托里的 question / background / expected / constraints 合成发给群研负责人的完整任务。 */
+export function composeDelegationPrompt(
+  request: {
+    question?: unknown;
+    background?: unknown;
+    expected?: unknown;
+    constraints?: unknown;
+  },
+  fromBench?: string,
+): string {
+  const parts = [String(request.question ?? "").trim()];
+  const bg = typeof request.background === "string" ? request.background.trim() : "";
+  const exp = typeof request.expected === "string" ? request.expected.trim() : "";
+  const con = typeof request.constraints === "string" ? request.constraints.trim() : "";
+  if (bg) parts.push(`【来源背景】\n${bg}`);
+  if (exp) parts.push(`【期望产出】\n${exp}`);
+  if (con) parts.push(`【约束】\n${con}`);
+  if (fromBench === "exploration") {
+    parts.push(
+      [
+        "【探索台轻量 3 路群研工作要求（目标 6–10 分钟收尾）】",
+        "1. 拍摄需求、日期、模特与器材已在探索台确认完毕，严禁再向用户追问澄清，请立刻提交结构化研究计划并启动最多 3 路并行检索（不要铺成 5–6 人重型团队）：",
+        "   - 路 A（官方规则与国内气象）：查目标地点的最新官方门票/淡旺季调价/游客入口变化/公交停运/喷泉停演与灯光秀时刻/三脚架与商拍规定，并交叉核验国内官方气象台（中央气象台 nmc.cn 或中国天气网 weather.com.cn）在目标拍摄日是否存在降雪、大风、降温预警（不要只看海外模式）。",
+        "   - 路 B（小红书线索 + Agent 友好平台实拍图）：参考小红书/攻略摘要挖掘高出片机位、站位诀窍与季节防穿帮点（围绕已有模特身材风格与现有机身镜头，焦段不够时给裁切或前移站位方案），并为每个机位优先从对 Agent 友好的公开站（马蜂窝、携程攻略、图虫、知乎、Flickr、文旅官网、Wikimedia Commons）附带可直抓的实景图或攻略原页链接；小红书等需登录/反爬页面只吸收机位经验不硬抓图，绝不编造 URL（落图时后端还会自动补齐高德 POI 实景图与 Flickr 摄影图）。",
+        "   - 路 C（地理坐标与光影几何）：核实每个机位的精确坐标（标明 WGS84 或 GCJ-02）、相机朝向、拍摄当日太阳方位角/高度角、山体/建筑遮挡与迎风背风分析。",
+        "2. 节奏控制：1–2 轮内集齐关键事实即可收尾出稿；每条结论区分【官方来源】【平台公示】【网友经验】，未查到的规定（如商拍/三脚架明文、当日临时闭园）如实写进「未查到」清单，绝不编造。",
+      ].join("\n"),
+    );
+  }
+  return parts.filter(Boolean).join("\n\n");
+}
+
+const view = (row: DelegationRow & { result_ref?: unknown }): DelegationView => ({
   id: String(row.id),
   state:
     row.state === "awaiting_confirm"
@@ -53,6 +92,7 @@ const view = (row: DelegationRow): DelegationView => ({
   runId: row.to_run ? String(row.to_run) : null,
   resultVersion: Number(row.result_version ?? 0),
   adopted: Boolean(row.adopted),
+  result: parseResult((row as { result_ref?: unknown }).result_ref),
   request: (row.request ?? {}) as Record<string, unknown>,
   createdAt: new Date(row.created_at).toISOString(),
 });
@@ -116,6 +156,22 @@ export async function createDelegation(
   });
 }
 
+export async function listDelegations(
+  db: Database,
+  account: string,
+  fromDossierId: string,
+): Promise<DelegationView[]> {
+  return db.withAccount(account, async (client) => {
+    const { rows } = await client.query(
+      `select * from delegation
+        where account_id=$1 and from_dossier=$2
+        order by created_at desc limit 20`,
+      [account, fromDossierId],
+    );
+    return (rows as (DelegationRow & { result_ref?: unknown })[]).map(view);
+  });
+}
+
 export async function getDelegation(
   db: Database,
   account: string,
@@ -138,7 +194,7 @@ export async function confirmDelegation(
   createDossier: (
     client: pg.PoolClient,
     account: string,
-    input: { bench: string; title: string; intent: string },
+    input: { bench: string; kind?: string; title: string; intent: string },
   ) => Promise<{ id: string }>,
 ): Promise<{ researchDossierId: string; runId: string }> {
   const prepared = await db.withAccount(account, async (client) => {
@@ -152,9 +208,15 @@ export async function confirmDelegation(
     // 已经确认过：返回同一份档案与运行（幂等）。
     if (row.to_dossier && row.to_run)
       return { researchDossierId: String(row.to_dossier), runId: String(row.to_run) };
-    const request = (row.request ?? {}) as { question?: string; background?: string };
+    const request = (row.request ?? {}) as {
+      question?: string;
+      background?: string;
+      expected?: string;
+      constraints?: string;
+    };
     const dossier = await createDossier(client, account, {
       bench: "research",
+      kind: "topic",
       title: `委托：${String(request.question ?? "研究问题").slice(0, 40)}`,
       intent: String(request.question ?? ""),
     });
@@ -162,10 +224,14 @@ export async function confirmDelegation(
       "update delegation set to_dossier=$3, state='running' where account_id=$1 and id=$2",
       [account, id, dossier.id],
     );
-    return { researchDossierId: dossier.id, runId: "", question: String(request.question ?? "") };
+    return {
+      researchDossierId: dossier.id,
+      runId: "",
+      prompt: composeDelegationPrompt(request, String(row.from_bench)),
+    };
   });
   if (prepared.runId) return prepared;
-  const started = await start(prepared.researchDossierId, prepared.question as string);
+  const started = await start(prepared.researchDossierId, prepared.prompt as string);
   await db.withAccount(account, (client) =>
     client.query(
       "update delegation set to_run=$3, state='running' where account_id=$1 and id=$2",

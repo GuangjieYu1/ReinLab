@@ -1,0 +1,1137 @@
+/**
+ * 课程台的模型目录、模型选择和单会话预算。
+ *
+ * 凭据只在构造时从 ~/.config/reinlab/local.env 读进进程内存（或由测试直接注入
+ * secrets），绝不写 process.env / argv / 日志 / 错误消息 / 响应。模型目录优先
+ * 探测本机 Magpie :3425，DeepSeek 官方只作兜底。预算按账户 + 服务端会话隔离，
+ * 落盘在 <kernelHome>/curriculum/_budget/，重启不重置；并发调用先按峰值费率
+ * 预留最坏成本，完成后按真实 token 结算，用量未知则保留保守占额并记 unknownCalls。
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { readRuntimeConfiguration } from "../configuration";
+import { ApiFailure } from "../api/errors";
+import {
+  CURRICULUM_BUDGET_CNY,
+  isRecord,
+  text,
+  type ModelUsage,
+} from "./types";
+
+export const MAGPIE_BASE_URL = "http://127.0.0.1:3425";
+export const DEEPSEEK_CHAT_URL = "https://api.deepseek.com/v1/chat/completions";
+export const DEFAULT_SESSION_BUDGET_CNY = CURRICULUM_BUDGET_CNY;
+export const DEFAULT_MODEL_PRICING = Object.freeze({
+  inputPerM: 2,
+  outputPerM: 3,
+  currency: "CNY",
+});
+
+export interface ModelPricing {
+  inputPerM: number;
+  outputPerM: number;
+  currency: "CNY";
+}
+
+/** Magpie 的 OpenCode Go 目录；/v1/models 返回的条目会继续并进来。 */
+export const MAGPIE_FALLBACK_MODELS = [
+  "deepseek-v4.1-flash",
+  "kimi-k2.5",
+  "glm-5",
+  "minimax-m2.7",
+  "gemini-4-argon-contributor",
+  "claude-haiku-5-5",
+  "kimi-k3.1-pro",
+] as const;
+
+export interface ModelCatalogItem {
+  id: string;
+  provider: string;
+  providerLabel: string;
+  model: string;
+  available: boolean;
+}
+
+export interface PublicModelCatalogItem {
+  id: string;
+  provider: string;
+  providerLabel: string;
+  model: string;
+  selected: boolean;
+}
+
+export interface ModelHealth {
+  ok: boolean;
+  deepseekReady: boolean;
+  deepseekConfigured: boolean;
+  magpieReady: boolean;
+  openmaicReady?: boolean;
+  model: string;
+  modelId: string;
+  provider: string;
+  providerLabel: string;
+  models: PublicModelCatalogItem[];
+  pricing: ModelPricing;
+  budgetCny: number;
+  spentCny: number;
+  reservedCny: number;
+  remainingCny: number;
+  estUnknownCny: number;
+  usageKnown: boolean;
+  unknownCalls: number;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  exhausted: boolean;
+}
+
+export interface BudgetView {
+  budgetCny: number;
+  spentCny: number;
+  reservedCny: number;
+  remainingCny: number;
+  estUnknownCny: number;
+  usageKnown: boolean;
+  unknownCalls: number;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  exhausted: boolean;
+}
+
+export interface BudgetReservation {
+  id: string;
+  accountId: string;
+  sessionId: string;
+  cny: number;
+  purpose?: string;
+}
+
+export interface BudgetReservationOptions {
+  cny: number;
+  sessionId?: string;
+  purpose?: string;
+}
+
+export interface BudgetSettlement {
+  /** 已知真实成本；不传代表用量未知，保留预留额作为保守占额。 */
+  costCny?: number | null;
+  usageKnown?: boolean;
+  promptTokens?: number;
+  completionTokens?: number;
+  /** 默认一次结算算一次调用；TTS 等也走这里。 */
+  calls?: number;
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface ModelTransportResponse {
+  ok: boolean;
+  status: number;
+  text: () => Promise<string>;
+}
+
+export type ModelTransport = (
+  url: string,
+  init: RequestInit,
+) => Promise<ModelTransportResponse>;
+
+export interface CallLLMOptions {
+  system?: string;
+  messages: ChatMessage[];
+  json?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  purpose?: string;
+  reserveCny?: number;
+  sessionId?: string;
+  transport?: ModelTransport;
+  signal?: AbortSignal;
+}
+
+export interface CallLLMResult<T = unknown> {
+  content: T;
+  usage: ModelUsage;
+  model: string;
+  provider: string;
+  costCny: number | null;
+  usageKnown: boolean;
+}
+
+export interface ModelService {
+  getHealth: (accountId: string, sessionId?: string) => Promise<ModelHealth>;
+  selectModel: (
+    accountId: string,
+    modelId: string,
+    sessionId?: string,
+  ) => Promise<{
+    ok: true;
+    modelId: string;
+    model: string;
+    provider: string;
+    providerLabel: string;
+    models: PublicModelCatalogItem[];
+  }>;
+  callLLM: <T = unknown>(
+    accountId: string,
+    options: CallLLMOptions,
+  ) => Promise<CallLLMResult<T>>;
+  getBudget: (accountId: string, sessionId?: string) => Promise<BudgetView>;
+  reserveBudget: (
+    accountId: string,
+    options: BudgetReservationOptions,
+  ) => Promise<BudgetReservation>;
+  settleBudget: (
+    reservation: BudgetReservation,
+    settlement?: BudgetSettlement,
+  ) => Promise<void>;
+  releaseBudget: (reservation: BudgetReservation) => Promise<void>;
+  /** 测试可注入的 Magpie 探测；生产不需要调用。 */
+  probeMagpie: () => Promise<boolean>;
+}
+
+export interface ModelServiceOptions {
+  kernelHome: string;
+  envFile?: string;
+  /** 测试直接用内存凭据，避免碰用户主目录。 */
+  secrets?: Readonly<Record<string, string>>;
+  transport?: ModelTransport;
+  pricing?: Partial<ModelPricing>;
+  budgetCny?: number;
+  now?: () => Date;
+  /** false 时 getHealth/selectModel 不探测网关（单元测试用）。 */
+  probe?: boolean;
+}
+
+interface InternalModel {
+  id: string;
+  provider: string;
+  providerLabel: string;
+  model: string;
+  apiModel: string;
+  url: string;
+  key: string;
+  session: string;
+  isLocalGateway: boolean;
+}
+
+interface LedgerReservation {
+  cny: number;
+  at: string;
+  purpose?: string;
+}
+
+interface Ledger {
+  schemaVersion: 1;
+  accountId: string;
+  sessionId: string;
+  modelId?: string;
+  spentCny: number;
+  estUnknownCny: number;
+  calls: number;
+  unknownCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  reservations: Record<string, LedgerReservation>;
+  updatedAt: string;
+}
+
+const ACCOUNT_RE = /^[0-9a-f-]{36}$/;
+const SESSION_MAX = 200;
+const STALE_RESERVATION_MS = 30 * 60 * 1000;
+const DEFAULT_SESSION = "default";
+const USER_AGENT = "ReinLab-CURR-Control/1.0";
+
+function assertAccount(accountId: string): string {
+  if (typeof accountId !== "string" || !ACCOUNT_RE.test(accountId))
+    throw new ApiFailure("ACCOUNT_ID_INVALID", 400, "账户标识格式不正确。");
+  return accountId;
+}
+
+function normalizeSession(sessionId?: string): string {
+  const value = text(sessionId, SESSION_MAX) || DEFAULT_SESSION;
+  if (value.length > SESSION_MAX || value.includes("\u0000"))
+    throw new ApiFailure("SESSION_ID_INVALID", 400, "会话标识格式不正确。");
+  return value;
+}
+
+function nonNegative(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const roundCny = (value: number): number =>
+  Math.round((Number.isFinite(value) ? value : 0) * 1_000_000) / 1_000_000;
+
+function sumReserved(ledger: Ledger): number {
+  return Object.values(ledger.reservations).reduce(
+    (total, reservation) => total + nonNegative(reservation.cny),
+    0,
+  );
+}
+
+function ledgerView(ledger: Ledger, budgetCny: number): BudgetView {
+  const reserved = sumReserved(ledger);
+  const spent = nonNegative(ledger.spentCny);
+  const unknown = nonNegative(ledger.estUnknownCny);
+  const remaining = Math.max(0, budgetCny - spent - unknown - reserved);
+  return {
+    budgetCny,
+    spentCny: roundCny(spent),
+    reservedCny: roundCny(reserved),
+    remainingCny: roundCny(remaining),
+    estUnknownCny: roundCny(unknown),
+    usageKnown: ledger.unknownCalls === 0,
+    unknownCalls: ledger.unknownCalls,
+    calls: ledger.calls,
+    promptTokens: ledger.promptTokens,
+    completionTokens: ledger.completionTokens,
+    exhausted: spent + unknown + reserved >= budgetCny - 1e-9,
+  };
+}
+
+function parseJsonLoose(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    const match = value.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    try {
+      return JSON.parse(match[0]);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError")
+  );
+}
+
+export function createModelService(options: ModelServiceOptions): ModelService {
+  if (!path.isAbsolute(options.kernelHome))
+    throw new ApiFailure(
+      "CURRICULUM_STORAGE_INVALID",
+      503,
+      "课程存储目录必须使用绝对路径。",
+    );
+
+  const now = options.now ?? (() => new Date());
+  const pricing: ModelPricing = {
+    inputPerM: options.pricing?.inputPerM ?? DEFAULT_MODEL_PRICING.inputPerM,
+    outputPerM: options.pricing?.outputPerM ?? DEFAULT_MODEL_PRICING.outputPerM,
+    currency: "CNY",
+  };
+  const budgetCny =
+    options.budgetCny && options.budgetCny > 0
+      ? options.budgetCny
+      : DEFAULT_SESSION_BUDGET_CNY;
+  const transport: ModelTransport =
+    options.transport ??
+    ((url, init) => fetch(url, init) as unknown as Promise<ModelTransportResponse>);
+  const probeEnabled = options.probe !== false;
+
+  const secrets: Readonly<Record<string, string>> = (() => {
+    if (options.secrets) return Object.freeze({ ...options.secrets });
+    const file =
+      options.envFile ?? path.join(homedir(), ".config", "reinlab", "local.env");
+    try {
+      return Object.freeze({ ...readRuntimeConfiguration(file) });
+    } catch {
+      return Object.freeze({});
+    }
+  })();
+
+  const secretValues = new Set(
+    [
+      secrets.DEEPSEEK_API_KEY,
+      secrets.MAGPIE_API_KEY,
+      secrets.REINLAB_MODEL_SESSION,
+    ].filter((value): value is string => !!value),
+  );
+  const scrub = (value: unknown): string => {
+    let result = String(value ?? "");
+    for (const secret of secretValues)
+      result = result.split(secret).join("[redacted]");
+    return result
+      .replace(/sk-[A-Za-z0-9*_-]{6,}/g, "[redacted]")
+      .replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
+  };
+
+  const magpieKey = secrets.MAGPIE_API_KEY ?? "";
+  const deepseekKey = secrets.DEEPSEEK_API_KEY ?? "";
+  const gatewaySession = secrets.REINLAB_MODEL_SESSION ?? "";
+
+  let magpieReady = false;
+  let magpieCheckedAt = 0;
+  let magpieProbe: Promise<boolean> | null = null;
+  let discovered: InternalModel[] = [];
+
+  const magpieEntry = (model: string): InternalModel => ({
+    id: `opencode-go/${model}`,
+    provider: "opencode-go",
+    providerLabel: "OpenCode Go (Magpie :3425)",
+    model,
+    apiModel: `opencode-go/${model}`,
+    url: `${MAGPIE_BASE_URL}/v1/chat/completions`,
+    key: magpieKey,
+    session: gatewaySession,
+    isLocalGateway: true,
+  });
+
+  const officialEntries = (): InternalModel[] => {
+    if (!deepseekKey) return [];
+    return [
+      {
+        id: "deepseek-official/deepseek-chat",
+        provider: "deepseek-official",
+        providerLabel: "DeepSeek 官方",
+        model: "deepseek-chat",
+        apiModel: "deepseek-chat",
+        url: DEEPSEEK_CHAT_URL,
+        key: deepseekKey,
+        session: "",
+        isLocalGateway: false,
+      },
+      {
+        id: "deepseek-official/deepseek-reasoner",
+        provider: "deepseek-official",
+        providerLabel: "DeepSeek 官方",
+        model: "deepseek-reasoner",
+        apiModel: "deepseek-reasoner",
+        url: DEEPSEEK_CHAT_URL,
+        key: deepseekKey,
+        session: "",
+        isLocalGateway: false,
+      },
+    ];
+  };
+
+  const catalog = (): InternalModel[] => {
+    const entries: InternalModel[] = MAGPIE_FALLBACK_MODELS.map(magpieEntry);
+    const seen = new Set(entries.map((entry) => entry.id));
+    for (const entry of discovered) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      entries.push(entry);
+    }
+    for (const entry of officialEntries()) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      entries.push(entry);
+    }
+    return entries;
+  };
+
+  const available = (entry: InternalModel): boolean =>
+    entry.isLocalGateway ? magpieReady : !!entry.key;
+
+  const publicModels = (selectedId: string): PublicModelCatalogItem[] =>
+    catalog().map((entry) => ({
+      id: entry.id,
+      provider: entry.provider,
+      providerLabel: entry.providerLabel,
+      model: entry.model,
+      selected: entry.id === selectedId,
+    }));
+
+  const probeMagpie = async (force = false): Promise<boolean> => {
+    if (!probeEnabled) return magpieReady;
+    if (!force && Date.now() - magpieCheckedAt < 5_000) return magpieReady;
+    if (magpieProbe) return magpieProbe;
+    magpieProbe = (async () => {
+      try {
+        const response = await transport(`${MAGPIE_BASE_URL}/v1/models`, {
+          method: "GET",
+          headers: { accept: "application/json", "user-agent": USER_AGENT },
+          signal: AbortSignal.timeout(2_500),
+        });
+        if (!response.ok) {
+          magpieReady = false;
+          return false;
+        }
+        magpieReady = true;
+        const raw = await response.text();
+        let data: unknown = null;
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          return true;
+        }
+        const list = isRecord(data) && Array.isArray(data.data) ? data.data : [];
+        const next: InternalModel[] = [];
+        const seen = new Set<string>();
+        for (const item of list.slice(0, 200)) {
+          if (!isRecord(item)) continue;
+          const rawId = text(item.id, 200);
+          if (!rawId || !/^[A-Za-z0-9._/-]+$/.test(rawId)) continue;
+          const id = rawId.includes("/") ? rawId : `opencode-go/${rawId}`;
+          if (seen.has(id) || MAGPIE_FALLBACK_MODELS.some((m) => `opencode-go/${m}` === id))
+            continue;
+          seen.add(id);
+          const provider =
+            text(item.owned_by, 80) ||
+            (rawId.includes("/") ? rawId.split("/")[0] : "opencode-go");
+          const model = rawId.includes("/")
+            ? rawId.slice(rawId.indexOf("/") + 1)
+            : rawId;
+          next.push({
+            id,
+            provider,
+            providerLabel:
+              provider === "opencode-go"
+                ? "OpenCode Go (Magpie :3425)"
+                : `Magpie · ${provider}`,
+            model,
+            apiModel: id,
+            url: `${MAGPIE_BASE_URL}/v1/chat/completions`,
+            key: magpieKey,
+            session: gatewaySession,
+            isLocalGateway: true,
+          });
+        }
+        discovered = next;
+        return true;
+      } catch {
+        magpieReady = false;
+        return false;
+      } finally {
+        magpieCheckedAt = Date.now();
+        magpieProbe = null;
+      }
+    })();
+    return magpieProbe;
+  };
+
+  const budgetRoot = path.join(options.kernelHome, "curriculum", "_budget");
+  const ledgerLocks = new Map<string, Promise<void>>();
+
+  const ledgerPath = (accountId: string, sessionId: string): string => {
+    const digest = createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
+    return path.join(budgetRoot, `${accountId}-${digest}.json`);
+  };
+
+  const withLedgerLock = async <T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const previous = ledgerLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.catch(() => {}).then(() => gate);
+    ledgerLocks.set(key, tail);
+    await previous.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (ledgerLocks.get(key) === tail) ledgerLocks.delete(key);
+    }
+  };
+
+  const freshLedger = (accountId: string, sessionId: string): Ledger => ({
+    schemaVersion: 1,
+    accountId,
+    sessionId,
+    spentCny: 0,
+    estUnknownCny: 0,
+    calls: 0,
+    unknownCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    reservations: {},
+    updatedAt: now().toISOString(),
+  });
+
+  const loadLedger = async (
+    accountId: string,
+    sessionId: string,
+  ): Promise<Ledger> => {
+    const file = ledgerPath(accountId, sessionId);
+    const raw = await readFile(file, "utf8").catch((error: unknown) => {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      )
+        return null;
+      throw error;
+    });
+    if (raw === null) return freshLedger(accountId, sessionId);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new ApiFailure(
+        "BUDGET_LEDGER_CORRUPT",
+        500,
+        "预算账本损坏，已停止调用模型以保护上限；请修复账本后再继续。",
+      );
+    }
+    if (!isRecord(parsed))
+      throw new ApiFailure(
+        "BUDGET_LEDGER_CORRUPT",
+        500,
+        "预算账本损坏，已停止调用模型以保护上限；请修复账本后再继续。",
+      );
+    const reservations: Record<string, LedgerReservation> = {};
+    if (isRecord(parsed.reservations)) {
+      for (const [id, rawReservation] of Object.entries(parsed.reservations)) {
+        if (!isRecord(rawReservation) || !rawReservation.at) continue;
+        const cny = nonNegative(rawReservation.cny);
+        if (cny <= 0) continue;
+        reservations[id] = {
+          cny,
+          at: text(rawReservation.at, 40),
+          purpose: rawReservation.purpose
+            ? text(rawReservation.purpose, 120)
+            : undefined,
+        };
+      }
+    }
+    const ledger: Ledger = {
+      schemaVersion: 1,
+      accountId,
+      sessionId,
+      modelId: parsed.modelId ? text(parsed.modelId, 200) : undefined,
+      spentCny: nonNegative(parsed.spentCny),
+      estUnknownCny: nonNegative(parsed.estUnknownCny),
+      calls: Math.max(0, Math.floor(nonNegative(parsed.calls))),
+      unknownCalls: Math.max(0, Math.floor(nonNegative(parsed.unknownCalls))),
+      promptTokens: Math.max(0, Math.floor(nonNegative(parsed.promptTokens))),
+      completionTokens: Math.max(
+        0,
+        Math.floor(nonNegative(parsed.completionTokens)),
+      ),
+      reservations,
+      updatedAt: text(parsed.updatedAt, 40) || now().toISOString(),
+    };
+    // 进程崩溃留下的在途预留不能悄悄消失；超过 30 分钟按未知用量保守吃掉。
+    const cutoff = now().getTime() - STALE_RESERVATION_MS;
+    for (const [id, reservation] of Object.entries(ledger.reservations)) {
+      const at = Date.parse(reservation.at);
+      if (!Number.isFinite(at) || at < cutoff) {
+        ledger.estUnknownCny += reservation.cny;
+        ledger.unknownCalls += 1;
+        delete ledger.reservations[id];
+      }
+    }
+    return ledger;
+  };
+
+  const saveLedger = async (ledger: Ledger): Promise<void> => {
+    const file = ledgerPath(ledger.accountId, ledger.sessionId);
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = path.join(
+      path.dirname(file),
+      `.${path.basename(file)}.${randomUUID()}.tmp`,
+    );
+    ledger.updatedAt = now().toISOString();
+    const handle = await open(temporary, "w", 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(ledger, null, 2)}\n`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, file).catch(async (error) => {
+      await rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    });
+  };
+
+  const withLedger = async <T>(
+    accountId: string,
+    sessionId: string,
+    fn: (ledger: Ledger) => T | Promise<T>,
+  ): Promise<T> => {
+    const file = ledgerPath(accountId, sessionId);
+    return withLedgerLock(file, async () => {
+      const ledger = await loadLedger(accountId, sessionId);
+      const result = await fn(ledger);
+      await saveLedger(ledger);
+      return result;
+    });
+  };
+
+  const selectedModel = async (
+    accountId: string,
+    sessionId: string,
+  ): Promise<{
+    entry: InternalModel | null;
+    ledger: Ledger;
+  }> => {
+    const ledger = await loadLedger(accountId, sessionId);
+    const entries = catalog();
+    const selected =
+      entries.find((entry) => entry.id === ledger.modelId) ?? entries[0] ?? null;
+    return { entry: selected, ledger };
+  };
+
+  const getBudget = async (
+    accountId: string,
+    sessionId = DEFAULT_SESSION,
+  ): Promise<BudgetView> => {
+    assertAccount(accountId);
+    const session = normalizeSession(sessionId);
+    const ledger = await loadLedger(accountId, session);
+    return ledgerView(ledger, budgetCny);
+  };
+
+  const reserveBudget = async (
+    accountId: string,
+    reservationOptions: BudgetReservationOptions,
+  ): Promise<BudgetReservation> => {
+    assertAccount(accountId);
+    const sessionId = normalizeSession(reservationOptions.sessionId);
+    const requested = nonNegative(reservationOptions.cny);
+    if (!Number.isFinite(requested) || requested < 0)
+      throw new ApiFailure("BUDGET_INVALID", 400, "预留金额不合法。");
+    return withLedger(accountId, sessionId, (ledger) => {
+      const view = ledgerView(ledger, budgetCny);
+      if (
+        view.exhausted ||
+        view.spentCny + view.estUnknownCny + view.reservedCny + requested >
+          budgetCny + 1e-9
+      )
+        throw new ApiFailure(
+          "BUDGET_EXCEEDED",
+          402,
+          `本会话模型费用已达硬上限 ¥${budgetCny.toFixed(1)}，拒绝继续调用。`,
+        );
+      const id = randomUUID();
+      ledger.reservations[id] = {
+        cny: roundCny(requested),
+        at: now().toISOString(),
+        purpose: reservationOptions.purpose
+          ? text(reservationOptions.purpose, 120)
+          : undefined,
+      };
+      return {
+        id,
+        accountId,
+        sessionId,
+        cny: roundCny(requested),
+        purpose: reservationOptions.purpose,
+      };
+    });
+  };
+
+  const settleBudget = async (
+    reservation: BudgetReservation,
+    settlement: BudgetSettlement = {},
+  ): Promise<void> => {
+    return withLedger(reservation.accountId, reservation.sessionId, (ledger) => {
+      const held = ledger.reservations[reservation.id];
+      if (!held) return;
+      delete ledger.reservations[reservation.id];
+      const cost = settlement.costCny;
+      const known =
+        settlement.usageKnown !== false &&
+        typeof cost === "number" &&
+        Number.isFinite(cost) &&
+        cost >= 0;
+      if (known) ledger.spentCny += cost;
+      else {
+        ledger.estUnknownCny += held.cny;
+        ledger.unknownCalls += 1;
+      }
+      ledger.calls += Math.max(0, Math.floor(settlement.calls ?? 1));
+      if (Number.isFinite(settlement.promptTokens))
+        ledger.promptTokens += Math.max(0, Math.floor(Number(settlement.promptTokens)));
+      if (Number.isFinite(settlement.completionTokens))
+        ledger.completionTokens += Math.max(
+          0,
+          Math.floor(Number(settlement.completionTokens)),
+        );
+    });
+  };
+
+  const releaseBudget = async (
+    reservation: BudgetReservation,
+  ): Promise<void> => {
+    return withLedger(reservation.accountId, reservation.sessionId, (ledger) => {
+      delete ledger.reservations[reservation.id];
+    });
+  };
+
+  const getHealth = async (
+    accountId: string,
+    sessionId = DEFAULT_SESSION,
+  ): Promise<ModelHealth> => {
+    assertAccount(accountId);
+    const session = normalizeSession(sessionId);
+    await probeMagpie();
+    const { entry, ledger } = await selectedModel(accountId, session);
+    const view = ledgerView(ledger, budgetCny);
+    const selectedId = entry?.id ?? "";
+    const configured = entry ? available(entry) : false;
+    const ready = configured && !view.exhausted;
+    return {
+      ok: ready,
+      deepseekReady: ready,
+      deepseekConfigured: configured,
+      magpieReady,
+      model: entry?.model ?? "deepseek-chat",
+      modelId: selectedId,
+      provider: entry?.provider ?? "deepseek-official",
+      providerLabel: entry?.providerLabel ?? "DeepSeek 官方",
+      models: publicModels(selectedId),
+      pricing,
+      budgetCny,
+      spentCny: view.spentCny,
+      reservedCny: view.reservedCny,
+      remainingCny: view.remainingCny,
+      estUnknownCny: view.estUnknownCny,
+      usageKnown: view.usageKnown,
+      unknownCalls: view.unknownCalls,
+      calls: view.calls,
+      promptTokens: view.promptTokens,
+      completionTokens: view.completionTokens,
+      exhausted: view.exhausted,
+    };
+  };
+
+  const selectModel = async (
+    accountId: string,
+    modelId: string,
+    sessionId = DEFAULT_SESSION,
+  ): Promise<{
+    ok: true;
+    modelId: string;
+    model: string;
+    provider: string;
+    providerLabel: string;
+    models: PublicModelCatalogItem[];
+  }> => {
+    assertAccount(accountId);
+    const session = normalizeSession(sessionId);
+    await probeMagpie();
+    const id = text(modelId, 200);
+    const entries = catalog();
+    const found = entries.find((entry) => entry.id === id);
+    if (!found)
+      throw new ApiFailure("MODEL_NOT_FOUND", 400, `未找到模型：${id}`);
+    await withLedger(accountId, session, (ledger) => {
+      ledger.modelId = found.id;
+    });
+    return {
+      ok: true,
+      modelId: found.id,
+      model: found.model,
+      provider: found.provider,
+      providerLabel: found.providerLabel,
+      models: publicModels(found.id),
+    };
+  };
+
+  const reserveForCall = async (
+    accountId: string,
+    sessionId: string,
+    system: string,
+    messages: ChatMessage[],
+    outputTokens: number,
+    json: boolean,
+    explicitReserve?: number,
+  ): Promise<BudgetReservation> => {
+    const promptBytes = Buffer.byteLength(
+      `${system}\n${JSON.stringify(messages)}`,
+      "utf8",
+    );
+    const promptTokens = Math.max(1, Math.ceil(promptBytes / 2));
+    const computed =
+      (promptTokens * pricing.inputPerM + outputTokens * pricing.outputPerM) /
+      1_000_000;
+    // json 模式可能因上游不支持 response_format 再发一次；预留两次最坏成本。
+    const requested = Math.max(
+      nonNegative(explicitReserve),
+      computed * (json ? 2 : 1),
+    );
+    return reserveBudget(accountId, {
+      cny: requested,
+      sessionId,
+      purpose: "chat",
+    });
+  };
+
+  const callLLM = async <T = unknown>(
+    accountId: string,
+    callOptions: CallLLMOptions,
+  ): Promise<CallLLMResult<T>> => {
+    assertAccount(accountId);
+    const sessionId = normalizeSession(callOptions.sessionId);
+    const system = text(callOptions.system, 20_000);
+    const messages = Array.isArray(callOptions.messages)
+      ? callOptions.messages
+          .filter(
+            (message): message is ChatMessage =>
+              isRecord(message) &&
+              ["system", "user", "assistant"].includes(text(message.role, 20)) &&
+              typeof message.content === "string",
+          )
+          .slice(-40)
+          .map((message) => ({
+            role: message.role,
+            content: message.content.slice(0, 40_000),
+          }))
+      : [];
+    if (!messages.length)
+      throw new ApiFailure("MODEL_MESSAGES_EMPTY", 400, "缺少要发送给模型的消息。");
+
+    const { entry } = await selectedModel(accountId, sessionId);
+    if (!entry)
+      throw new ApiFailure(
+        "MODEL_NOT_CONFIGURED",
+        503,
+        "未找到可用的 Magpie 网关或 DeepSeek 密钥，无法调用真实模型。",
+      );
+    if (!entry.isLocalGateway && !entry.key)
+      throw new ApiFailure(
+        "MODEL_NOT_CONFIGURED",
+        503,
+        "DeepSeek 官方密钥未配置。",
+      );
+
+    const requestedMax = Math.max(
+      1,
+      Math.min(65_536, Math.floor(callOptions.maxTokens ?? 2_400)),
+    );
+    const effectiveMax = entry.isLocalGateway
+      ? Math.max(requestedMax, 24_576)
+      : requestedMax;
+    const wantJson = !!callOptions.json;
+    const reservation = await reserveForCall(
+      accountId,
+      sessionId,
+      system,
+      messages,
+      effectiveMax,
+      wantJson,
+      callOptions.reserveCny,
+    );
+
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      connection: "close",
+      "user-agent": USER_AGENT,
+    };
+    if (entry.key) headers.authorization = `Bearer ${entry.key}`;
+    if (entry.session) headers["x-opencode-session"] = entry.session;
+
+    const bodyFor = (withJsonFormat: boolean): Record<string, unknown> => {
+      const body: Record<string, unknown> = {
+        model: entry.apiModel || entry.model,
+        temperature:
+          typeof callOptions.temperature === "number"
+            ? callOptions.temperature
+            : 0.4,
+        max_tokens: effectiveMax,
+        stream: false,
+        messages: [
+          ...(system ? [{ role: "system", content: system }] : []),
+          ...messages,
+        ],
+      };
+      if (withJsonFormat) body.response_format = { type: "json_object" };
+      return body;
+    };
+
+    const transportCall =
+      callOptions.transport ?? transport;
+
+    const doFetch = async (
+      withJsonFormat: boolean,
+    ): Promise<{
+      response: ModelTransportResponse;
+      raw: string;
+      body: Record<string, unknown>;
+    }> => {
+      const body = bodyFor(withJsonFormat);
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const signal = callOptions.signal ?? AbortSignal.timeout(180_000);
+          const response = await transportCall(entry.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal,
+          });
+          return { response, raw: await response.text(), body };
+        } catch (error) {
+          lastError = error;
+          if (attempt === 0 && !isAbortError(error)) {
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            continue;
+          }
+          break;
+        }
+      }
+      throw lastError ?? new Error("model transport failed");
+    };
+
+    let settled = false;
+    const settleUnknown = async () => {
+      if (settled) return;
+      settled = true;
+      await settleBudget(reservation, { usageKnown: false });
+    };
+    const release = async () => {
+      if (settled) return;
+      settled = true;
+      await releaseBudget(reservation);
+    };
+
+    try {
+      let fetched: Awaited<ReturnType<typeof doFetch>>;
+      try {
+        fetched = await doFetch(wantJson);
+      } catch (error) {
+        await settleUnknown().catch(() => {});
+        const reason = isAbortError(error)
+          ? "超时"
+          : scrub(
+              (error as { cause?: { code?: unknown } })?.cause?.code ??
+                (error as Error)?.message ??
+                error,
+            );
+        throw new ApiFailure(
+          "MODEL_UNREACHABLE",
+          502,
+          `${entry.providerLabel}（${entry.model}）不可达（${reason || "网络错误"}）。`,
+        );
+      }
+
+      // 部分 OpenCode Go 模型不支持 response_format=json_object，400 时退回纯提示。
+      if (!fetched.response.ok && fetched.response.status === 400 && wantJson) {
+        try {
+          fetched = await doFetch(false);
+        } catch (error) {
+          await settleUnknown().catch(() => {});
+          throw new ApiFailure(
+            "MODEL_UNREACHABLE",
+            502,
+            `${entry.providerLabel}（${entry.model}）不可达（${scrub(
+              (error as Error)?.message ?? error,
+            )}）。`,
+          );
+        }
+      }
+
+      let data: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(fetched.raw);
+        data = isRecord(parsed) ? parsed : null;
+      } catch {
+        data = null;
+      }
+
+      const usageRaw = isRecord(data?.usage) ? data?.usage : null;
+      const promptTokens = Number(usageRaw?.prompt_tokens);
+      const completionTokens = Number(usageRaw?.completion_tokens);
+      const usageKnown =
+        Number.isFinite(promptTokens) && Number.isFinite(completionTokens);
+      let costCny: number | null = null;
+      if (usageKnown) {
+        costCny =
+          (promptTokens * pricing.inputPerM +
+            completionTokens * pricing.outputPerM) /
+          1_000_000;
+        settled = true;
+        await settleBudget(reservation, {
+          costCny,
+          usageKnown: true,
+          promptTokens,
+          completionTokens,
+        });
+      } else if (fetched.response.ok || fetched.response.status >= 500) {
+        await settleUnknown();
+      } else {
+        await release();
+      }
+
+      if (!fetched.response.ok) {
+        const message = scrub(
+          (isRecord(data?.error) ? data.error.message : undefined) ??
+            data?.message ??
+            fetched.raw.slice(0, 200),
+        );
+        throw new ApiFailure(
+          "MODEL_ERROR",
+          fetched.response.status === 401 ? 503 : 502,
+          `${entry.providerLabel}（${entry.model}）返回 ${fetched.response.status}${message ? `：${message}` : ""}`,
+        );
+      }
+      if (!data)
+        throw new ApiFailure(
+          "MODEL_BAD_RESPONSE",
+          502,
+          `${entry.providerLabel}（${entry.model}）没有返回合法 JSON。`,
+        );
+
+      const choice = Array.isArray(data.choices) ? data.choices[0] : null;
+      const content = isRecord(choice) && isRecord(choice.message)
+        ? choice.message.content
+        : "";
+      if (typeof content !== "string")
+        throw new ApiFailure(
+          "MODEL_BAD_RESPONSE",
+          502,
+          `${entry.providerLabel}（${entry.model}）没有返回文本。`,
+        );
+
+      const usage: ModelUsage = usageKnown
+        ? { prompt: promptTokens, completion: completionTokens }
+        : "unknown";
+
+      if (!wantJson) {
+        return {
+          content: content as T,
+          usage,
+          model: entry.id,
+          provider: entry.provider,
+          costCny,
+          usageKnown,
+        };
+      }
+      const parsedJson = parseJsonLoose(content);
+      if (parsedJson === null)
+        throw new ApiFailure(
+          "MODEL_BAD_JSON",
+          502,
+          `模型（${entry.model} · ${text(callOptions.purpose, 80) || "chat"}）没有返回可解析的 JSON，请重试。`,
+        );
+      return {
+        content: parsedJson as T,
+        usage,
+        model: entry.id,
+        provider: entry.provider,
+        costCny,
+        usageKnown,
+      };
+    } finally {
+      if (!settled) await release().catch(() => {});
+    }
+  };
+
+  return {
+    getHealth,
+    selectModel,
+    callLLM,
+    getBudget,
+    reserveBudget,
+    settleBudget,
+    releaseBudget,
+    probeMagpie: () => probeMagpie(true),
+  };
+}

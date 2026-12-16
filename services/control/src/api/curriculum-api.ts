@@ -1,0 +1,511 @@
+/**
+ * 课程台浏览器接口（PRD 48 §2）。
+ *
+ * 这里只做入参、会话、归属校验和响应映射；课程状态与外部服务都在
+ * `curriculum/`。每次 `/dossiers/:id` 读写先验证 UUID，再在
+ * `database.withAccount` 内用 getDossier 核对账户、工作台和删除状态：
+ * 跨账户 / 错台 404，已删除 410。写请求的 `Idempotency-Key` 交给课程服务
+ * 的进程内去重。
+ */
+import { Hono } from "hono";
+import type { Database } from "../db/database";
+import { ApiFailure } from "./errors";
+import type { ApiEnv } from "./context";
+import { getDossier } from "../dossier/service";
+import { toPublicView, type CurriculumStore } from "../curriculum/store";
+import type { ModelService } from "../curriculum/models";
+import type { PreviewService, TtsService, KatexAsset } from "../curriculum/media";
+import type {
+  CurriculumNode,
+  CurriculumProject,
+  CurriculumPublicView,
+  LessonGeneration,
+  NodeLesson,
+} from "../curriculum/types";
+import type { CurriculumLearningService } from "../curriculum/learning";
+
+/** API 只依赖这些能力；测试可以注入更小的实现。 */
+export interface CurriculumMediaPort {
+  loadKatexAsset: (relativePath: string) => Promise<KatexAsset>;
+  preview: Pick<PreviewService, "previewVideo" | "previewGithub">;
+  tts: Pick<TtsService, "synthesize">;
+}
+
+export interface CurriculumSwarmPort {
+  startScout: (
+    accountId: string,
+    dossierId: string,
+    input?: { force?: boolean },
+  ) => Promise<CurriculumPublicView>;
+  finishScout: (
+    accountId: string,
+    dossierId: string,
+  ) => Promise<CurriculumPublicView>;
+}
+
+export interface CurriculumOpenmaicPort {
+  health: () => Promise<boolean>;
+  start: (
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    lessonIdx: number,
+  ) => Promise<LessonGeneration>;
+}
+
+export interface CurriculumApiOptions {
+  store: CurriculumStore;
+  models: ModelService;
+  media: CurriculumMediaPort;
+  openmaic: CurriculumOpenmaicPort;
+  swarm: CurriculumSwarmPort;
+  learning: CurriculumLearningService;
+  /** 真实服务注入；缺省用 `!!swarm`。 */
+  swarmReady?: () => boolean | Promise<boolean>;
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const LESSON_INDEX = /^\d{1,2}$/;
+
+function uuid(value: string, label = "档案标识"): string {
+  if (!UUID_RE.test(String(value ?? "")))
+    throw new ApiFailure("CURRICULUM_ID_INVALID", 400, `${label}格式不正确。`);
+  return value;
+}
+
+async function rawJson(c: any): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    throw new ApiFailure("INVALID_INPUT", 400, "请求不是有效的 JSON。");
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    throw new ApiFailure("INVALID_INPUT", 400, "请求体必须是对象。");
+  return body as Record<string, unknown>;
+}
+
+function lessonIndexOf(value: string): number {
+  if (!LESSON_INDEX.test(value))
+    throw new ApiFailure("LESSON_NOT_FOUND", 404, "课节序号不正确。");
+  const index = Number(value);
+  if (index < 1 || index > 99)
+    throw new ApiFailure("LESSON_NOT_FOUND", 404, "课节序号不正确。");
+  return index;
+}
+
+function findNode(project: CurriculumProject, nodeId: string): CurriculumNode {
+  const node = project.nodes.find((item) => item.id === nodeId);
+  if (!node) throw new ApiFailure("NODE_NOT_FOUND", 404, "单元节点不存在。");
+  return node;
+}
+
+function findLesson(node: CurriculumNode, index: number): NodeLesson {
+  const no = String(index).padStart(2, "0");
+  const lesson = node.lessons.find((item) => item.no === no);
+  if (!lesson)
+    throw new ApiFailure(
+      "LESSON_NOT_FOUND",
+      404,
+      `第 ${no} 节不存在，请先规划 12 节微课。`,
+    );
+  return lesson;
+}
+
+export function registerCurriculumApi(
+  app: Hono<ApiEnv>,
+  database: Database,
+  options: CurriculumApiOptions,
+) {
+  const { store, models, learning, openmaic } = options;
+
+  /** 账户内可见、未删除且 bench=curriculum 的档案才算存在。 */
+  const owned = async (
+    accountId: string,
+    dossierId: string,
+  ): Promise<{ title: string }> => {
+    const id = uuid(dossierId);
+    return database.withAccount(accountId, async (client) => {
+      const dossier = await getDossier(client, accountId, id);
+      if (dossier.bench !== "curriculum" || dossier.deletion !== "none")
+        throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份课程档案。");
+      return { title: dossier.title };
+    });
+  };
+
+  const ownedProject = async (
+    accountId: string,
+    dossierId: string,
+  ): Promise<CurriculumProject> => {
+    const { title } = await owned(accountId, dossierId);
+    return store.read(accountId, dossierId, title);
+  };
+
+  const viewOf = async (
+    accountId: string,
+    dossierId: string,
+  ): Promise<CurriculumPublicView> => toPublicView(await ownedProject(accountId, dossierId));
+
+  const idempotency = (c: any): string | undefined =>
+    c.req.header("Idempotency-Key");
+
+  // ── 健康与模型 ────────────────────────────────────────────────────────
+  app.get("/v1/curriculum/health", async (c) => {
+    const accountId = c.get("accountId");
+    const health = await models.getHealth(accountId);
+    const [openmaicReady, swarmReady] = await Promise.all([
+      openmaic.health().catch(() => false),
+      options.swarmReady
+        ? Promise.resolve(options.swarmReady()).catch(() => false)
+        : !!options.swarm,
+    ]);
+    return c.json({
+      models: health.models,
+      modelId: health.modelId,
+      model: health.model,
+      provider: health.provider,
+      providerLabel: health.providerLabel,
+      pricing: health.pricing,
+      deepseekReady: health.deepseekReady,
+      deepseekConfigured: health.deepseekConfigured,
+      magpieReady: health.magpieReady,
+      swarmReady,
+      openmaicReady,
+      spentCny: health.spentCny,
+      budgetCny: health.budgetCny,
+      reservedCny: health.reservedCny,
+      remainingCny: health.remainingCny,
+      usageKnown: health.usageKnown,
+      unknownCalls: health.unknownCalls,
+      estUnknownCny: health.estUnknownCny,
+      calls: health.calls,
+      promptTokens: health.promptTokens,
+      completionTokens: health.completionTokens,
+      exhausted: health.exhausted,
+    });
+  });
+
+  app.put("/v1/curriculum/model", async (c) => {
+    const body = await rawJson(c);
+    const id = typeof body.id === "string" ? body.id : "";
+    if (!id) throw new ApiFailure("INVALID_INPUT", 400, "需要指定模型 id。");
+    return c.json(await models.selectModel(c.get("accountId"), id));
+  });
+
+  // ── 01 立项 ───────────────────────────────────────────────────────────
+  app.get("/v1/curriculum/dossiers/:id", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    return c.json({ project: await viewOf(accountId, dossierId) });
+  });
+
+  app.post("/v1/curriculum/dossiers/:id/clarify", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await rawJson(c);
+    return c.json(
+      await learning.clarify(
+        accountId,
+        dossierId,
+        body.message,
+        idempotency(c),
+      ),
+    );
+  });
+
+  app.put("/v1/curriculum/dossiers/:id/contract", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await rawJson(c);
+    return c.json(
+      await learning.saveContract(accountId, dossierId, body, idempotency(c)),
+    );
+  });
+
+  // ── 02 取证 ───────────────────────────────────────────────────────────
+  app.post("/v1/curriculum/dossiers/:id/scout", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await c.req.json().catch(() => ({}));
+    const force =
+      typeof body === "object" && body !== null && !Array.isArray(body)
+        ? !!(body as Record<string, unknown>).force
+        : false;
+    return c.json({
+      ok: true,
+      project: await options.swarm.startScout(accountId, dossierId, { force }),
+    });
+  });
+
+  app.post("/v1/curriculum/dossiers/:id/scout/finish", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    return c.json({
+      ok: true,
+      project: await options.swarm.finishScout(accountId, dossierId),
+    });
+  });
+
+  app.patch(
+    "/v1/curriculum/dossiers/:id/materials/:matId",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await learning.patchMaterial(
+          accountId,
+          dossierId,
+          c.req.param("matId"),
+          body.status,
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/materials/upload",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await learning.uploadMaterial(
+          accountId,
+          dossierId,
+          body,
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  // ── 03 制图与微课 ─────────────────────────────────────────────────────
+  app.post("/v1/curriculum/dossiers/:id/map", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    const body = await c.req.json().catch(() => ({}));
+    const confirmReset =
+      typeof body === "object" &&
+      body !== null &&
+      !Array.isArray(body) &&
+      !!(body as Record<string, unknown>).confirmReset;
+    return c.json(
+      await learning.buildMap(
+        accountId,
+        dossierId,
+        { confirmReset },
+        idempotency(c),
+      ),
+    );
+  });
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/plan-lessons",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      return c.json(
+        await learning.planLessons(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/lessons/:idx/generate",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      const nodeId = c.req.param("nodeId");
+      const index = lessonIndexOf(c.req.param("idx"));
+      await owned(accountId, dossierId);
+      const gen = await openmaic.start(accountId, dossierId, nodeId, index);
+      const project = await store.read(accountId, dossierId);
+      return c.json({ gen, project: toPublicView(project) });
+    },
+  );
+
+  app.get(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/lessons/:idx",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      const index = lessonIndexOf(c.req.param("idx"));
+      const project = await ownedProject(accountId, dossierId);
+      const node = findNode(project, c.req.param("nodeId"));
+      return c.json({ lesson: findLesson(node, index) });
+    },
+  );
+
+  app.put(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/lessons/:idx/progress",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      const index = lessonIndexOf(c.req.param("idx"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const result = await learning.saveLessonProgress(
+        accountId,
+        dossierId,
+        c.req.param("nodeId"),
+        index,
+        { page: body.page, seen: body.seen },
+        idempotency(c),
+      );
+      return c.json({ progress: result.progress });
+    },
+  );
+
+  // ── 04 伴学、侧写与监考 ───────────────────────────────────────────────
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await learning.tutor(accountId, dossierId, c.req.param("nodeId"), {
+          ...body,
+          ...(body.opId ? {} : { opId: idempotency(c) }),
+        }),
+      );
+    },
+  );
+
+  app.put("/v1/curriculum/dossiers/:id/profile", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    return c.json(
+      await learning.updateProfile(
+        accountId,
+        dossierId,
+        await rawJson(c),
+        idempotency(c),
+      ),
+    );
+  });
+
+  app.post("/v1/curriculum/dossiers/:id/checkpoints", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    return c.json(
+      await learning.saveCheckpoint(
+        accountId,
+        dossierId,
+        await rawJson(c),
+        idempotency(c),
+      ),
+    );
+  });
+
+  app.get("/v1/curriculum/dossiers/:id/transcript", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    return c.json(await learning.getTranscript(accountId, dossierId));
+  });
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/exam/generate",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      return c.json(
+        await learning.generateExam(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/exam/submit",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await learning.submitExam(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          body.answers as Record<string, unknown>,
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  // ── 预览、TTS 与 KaTeX ────────────────────────────────────────────────
+  app.get("/v1/curriculum/preview/video", async (c) =>
+    c.json({ preview: await options.media.preview.previewVideo(c.req.query("url") ?? "") }),
+  );
+
+  app.get("/v1/curriculum/preview/github", async (c) =>
+    c.json({
+      preview: await options.media.preview.previewGithub(c.req.query("url") ?? ""),
+    }),
+  );
+
+  app.post("/v1/curriculum/tts", async (c) => {
+    const body = await rawJson(c);
+    const result = await options.media.tts.synthesize(
+      typeof body.text === "string" ? body.text : "",
+      typeof body.voice === "string" ? body.voice : undefined,
+      { accountId: c.get("accountId") },
+    );
+    return c.body(result.bytes as unknown as Uint8Array, 200, {
+      "Content-Type": result.contentType,
+      "Content-Length": String(result.bytes.length),
+      "Cache-Control": "private, max-age=3600",
+      "X-TTS-Engine": result.engine,
+    });
+  });
+
+  app.on(["GET", "HEAD"], "/v1/curriculum/katex/*", async (c) => {
+    const prefix = "/v1/curriculum/katex/";
+    const pathname = new URL(c.req.url).pathname;
+    let relative = pathname.slice(prefix.length);
+    try {
+      relative = decodeURIComponent(relative);
+    } catch {
+      throw new ApiFailure("KATEX_NOT_FOUND", 404, "找不到该 KaTeX 资源。");
+    }
+    const asset = await options.media.loadKatexAsset(relative);
+    const headers = {
+      "Content-Type": asset.contentType,
+      "Cache-Control": asset.cacheControl,
+      "X-Content-Type-Options": "nosniff",
+    };
+    return c.req.method === "HEAD"
+      ? c.body(null, 200, headers)
+      : c.body(asset.bytes as unknown as Uint8Array, 200, headers);
+  });
+
+  return app;
+}

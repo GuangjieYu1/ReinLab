@@ -40,8 +40,9 @@ export default function LiveField(p: FieldProps) {
   useEffect(() => { const t = window.setInterval(() => setNow(Date.now()), 15000); return () => window.clearInterval(t); }, []);
   const minutes = dateToLocal(new Date(now), day, tz);
 
-  // 连通性：ReinLab 能不能连上 / 互联网有没有，分开显示
-  const [reachable, setReachable] = useState(false);
+  // 连通性：ReinLab 能不能连上 / 互联网有没有，分开显示。
+  // checking 是初态：刚切进来还没探完，不要先闪一行红字「连不上」。
+  const [reachable, setReachable] = useState<'checking' | boolean>('checking');
   const [internet, setInternet] = useState(navigator.onLine);
   useEffect(() => {
     // 网络一恢复 / 切回这个页面就马上探，再补两次（Wi-Fi 重连有时要几秒），不用等 20 秒一轮
@@ -51,12 +52,13 @@ export default function LiveField(p: FieldProps) {
     window.addEventListener('online', on); window.addEventListener('offline', on); document.addEventListener('visibilitychange', vis);
     // 离线页没有 adapter，也探一下：连上了就提示回到在线现场同步
     const probe = () => fetch('/backend/v1/explore/map-config', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4000) }).then(r => r.status < 500, () => false);
-    const ping = () => (p.adapter ? p.adapter.ping() : probe()).then(setReachable);
+    const ping = () => (p.adapter ? p.adapter.ping() : probe()).then(v => setReachable(!!v));
     void ping(); const t = window.setInterval(() => void ping(), 20000);
     return () => { window.removeEventListener('online', on); window.removeEventListener('offline', on); document.removeEventListener('visibilitychange', vis); window.clearInterval(t); soon.forEach(window.clearTimeout); };
   }, [p.adapter]);
 
-  const log = useFieldLog({ adapter: reachable ? p.adapter : null, accountId: p.accountId, dossierId: p.dossierId, planRevision: plan.revision, reachable });
+  const online = reachable === true;
+  const log = useFieldLog({ adapter: online ? p.adapter : null, accountId: p.accountId, dossierId: p.dossierId, planRevision: plan.revision, reachable: online });
 
   // 行程：已确认停留点按开拍时间；当前点 = 定位到达 / 手动选 / 按时间
   // 计划还没确认时按候选点显示（现场照样能用）
@@ -106,7 +108,7 @@ export default function LiveField(p: FieldProps) {
   const situation = async (key: typeof SITUATIONS[number]['key'] | 'other', label: string) => {
     const text = sitText.trim();
     await log.add({ kind: 'situation', situation: key, stopId: current?.id ?? null, stopName: current?.name ?? null, text: [label, text].filter(Boolean).join('：') });
-    if (reachable && p.onSituation) {
+    if (online && p.onSituation) {
       p.onSituation(`【现场 · ${label}】当前在 ${current ? `${labels[current.id]} 号 ${current.name}` : '行程外'} · ${hm(minutes)}${text ? ` · 补充：${text}` : ''}`);
       setMsg('已交给助手，前后对照出来后点"应用"才会改计划');
     } else setMsg('现在连不上 ReinLab，助手暂时不能重排。已记成现场笔记，回去后你再决定要不要让它调整。');
@@ -119,11 +121,11 @@ export default function LiveField(p: FieldProps) {
 
   return <div className="exf">
     <header className="exf-status">
-      <span data-ok={reachable || undefined}>ReinLab {reachable ? '可连接' : '连不上'}</span>
+      <span data-ok={online || undefined} data-checking={reachable === 'checking' || undefined}>ReinLab {reachable === 'checking' ? '检测中…' : online ? '可连接' : '连不上'}</span>
       <span data-ok={internet || undefined}>互联网 {internet ? '有' : '无'}</span>
       <span data-warn={log.pending > 0 || undefined}>{log.syncing ? '同步中…' : log.pending ? `待同步 ${log.pending} 条` : '已同步'}</span>
       {onlyCandidates && plan.stops.length > 0 && <span data-warn>计划还没确认 · 按候选点显示</span>}
-      {!p.adapter && reachable && <a className="exf-back" href={`/?preview=workbench&studio=exploration&file=0&dossier=${encodeURIComponent(p.dossierId)}`}>ReinLab 连上了 · 点这里回在线现场，把记录同步上去 →</a>}
+      {!p.adapter && online && <a className="exf-back" href={`/?preview=workbench&studio=exploration&file=0&dossier=${encodeURIComponent(p.dossierId)}`}>ReinLab 连上了 · 点这里回在线现场，把记录同步上去 →</a>}
       {p.offlinePack && <span>离线包 · 第 {p.offlinePack.planRevision} 版计划 · {new Date(p.offlinePack.preparedAt).toLocaleDateString('zh-CN')} 准备</span>}
       {stale && <span data-warn>计划有新版本（第 {p.serverRevision} 版），联网时更新离线包</span>}
       {p.weather?.fetchedAt && <span>天气快照 · {new Date(p.weather.fetchedAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>}
@@ -137,9 +139,11 @@ export default function LiveField(p: FieldProps) {
         <p className="exf-leave" data-warn={leave.warn || undefined}>{next ? `下一个：${labels[next.id]} 号 ${next.name} · ` : ''}{leave.text}</p>
       </> : <h2>今天还没有停留点</h2>}
       <div className="exf-pick">
-        <select value={current?.id ?? ''} onChange={e => setManual(e.target.value || null)} aria-label="手动切换停留点">
-          {stops.map(s => <option key={s.id} value={s.id}>{labels[s.id]} · {s.name}{shotIds.has(s.id) ? ' ✓' : ''}</option>)}
-        </select>
+        {stops.length > 0
+          ? <select value={current?.id ?? ''} onChange={e => setManual(e.target.value || null)} aria-label="手动切换停留点">
+            {stops.map(s => <option key={s.id} value={s.id}>{labels[s.id]} · {s.name}{shotIds.has(s.id) ? ' ✓' : ''}</option>)}
+          </select>
+          : <select disabled value="" aria-label="暂无停留点"><option value="">暂无停留点</option></select>}
         <button className="rh-btn" data-on={locOn || undefined} onClick={() => setLocOn(v => !v)}>{locOn ? '关闭定位' : '开启定位'}</button>
       </div>
       {loc.error && <p className="exf-hint">{loc.error}</p>}
@@ -201,7 +205,7 @@ export default function LiveField(p: FieldProps) {
           <option value="">重新关联到…</option>{stops.map(s => <option key={s.id} value={s.id}>{labels[s.id]} {s.name}</option>)}</select>}
       </li>)}</ul>
       {log.error && <p className="exf-hint">{log.error}</p>}
-      {p.adapter && reachable && <OfflinePrep adapter={p.adapter} accountId={p.accountId} dossierId={p.dossierId} title={p.title} days={plan.days} />}
+      {p.adapter && online && <OfflinePrep adapter={p.adapter} accountId={p.accountId} dossierId={p.dossierId} title={p.title} days={plan.days} />}
     </section>
   </div>;
 }

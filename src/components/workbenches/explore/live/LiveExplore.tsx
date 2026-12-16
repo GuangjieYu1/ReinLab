@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import BenchFrame from '../../BenchFrame';
 import AgentDock, { type DockEvent } from '../../AgentDock';
 import Explorer, { type ExplorerSection, type ExplorerViewDef } from '../../engineering/Explorer';
@@ -8,9 +8,12 @@ import ReviewFace, { type ReviewFocus } from './review/ReviewFace';
 import ChatPhotos from './review/ChatPhotos';
 import type { BenchProps } from '../../WorkbenchStudio';
 import type { Basemap, LngLat, PendingChange, PlanUsage, Profile, Stop, Viewport, WeatherSuggestion, WeatherView } from '../../../../../packages/contracts/src/explore';
-import { ExploreError, type ChatItem, type ExploreAdapter, type MapConfig, type Place } from './adapter';
+import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
+import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreViewing, type MapConfig, type Place, type ProbeOverlay } from './adapter';
 import { api, currentAccountId } from '../../../../data/research-live';
-import { useExplore } from './state';
+import type { ApplyDelegationResult, ExploreSwarmBrief } from '../../../../data/delegation-live';
+import { planHasLocation, useExplore } from './state';
+import { buildViewing, viewingKind, viewingLabel } from './viewing';
 import LiveMap from './LiveMap';
 import LiveDayLine from './LiveDayLine';
 import { StopAside, StopCard, StopDetail, KIND_TEXT, RefTile, type SceneApi } from './StopPanel';
@@ -36,11 +39,104 @@ const VIEWS: ExplorerViewDef[] = [
 const browserTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const FIELD: Record<string, string> = { name: '名称', kind: '类型', geometry: '位置', day: '日期', window: '时段', reason: '理由', facing: '朝向', focal: '焦段', detail: '细节', refs: '参考', subjectPoint: '模特站位', cameraHeightM: '相机离地高度', subjectHeightM: '模特受光高度', areaRef: '片区参考点' };
 
-/** 交给群研：问题 + 背景 → 研究档案（研究台群研）。只有真实模式才传。 */
-export type DelegateFn = (question: string, background: string) => Promise<{ researchDossierId: string; href: string }>;
+/** 交给群研：问题 + 背景 + 期望产出 → 研究档案（研究台群研）。只有真实模式才传。 */
+export type DelegateFn = (question: string, background: string, opts?: { expected?: string; constraints?: string }) => Promise<{ delegationId?: string; researchDossierId: string; href: string }>;
+export type DelegationSwarmStats = {
+  state: string;
+  phase?: string;
+  round: number;
+  membersCount: number;
+  claimsCount: number;
+  evidenceCount: number;
+  reportState?: string;
+};
+export type DelegationSummary = {
+  id: string;
+  state: 'awaiting_confirm' | 'running' | 'done';
+  swarmState?: string | null;
+  swarm?: DelegationSwarmStats | null;
+  researchDossierId: string | null;
+  runId: string | null;
+  resultVersion: number;
+  adopted: boolean;
+  request: { question?: string; background?: string | null; expected?: string | null; constraints?: string | null };
+  claims?: { id: string; text: string; status: string }[];
+  evidence?: { id: string; title: string; locator: string }[];
+  brief?: ExploreSwarmBrief | null;
+  hasTranscript?: boolean;
+  createdAt: string;
+};
+export type DelegationApi = {
+  list: () => Promise<DelegationSummary[]>;
+  adopt: (id: string, resultVersion?: number) => Promise<{ state: string; adopted: boolean }>;
+  finish?: (id: string) => Promise<{ ok: boolean }>;
+  resume?: (id: string) => Promise<{ ok: boolean }>;
+  brief?: (id: string, force?: boolean) => Promise<{ brief: ExploreSwarmBrief }>;
+  applyToPlan?: (id: string, opts?: { replaceExisting?: boolean; forceBrief?: boolean }) => Promise<ApplyDelegationResult>;
+  href: (researchDossierId: string) => string;
+};
 
-export default function LiveExplore({ file, reduced, chrome, dossier, adapter, onDelegate }: BenchProps & { adapter: ExploreAdapter; onDelegate?: DelegateFn }) {
-  const [deleg, setDeleg] = useState<{ q: string; bg: string; busy?: boolean; done?: string; err?: string } | null>(null);
+const SWARM_ACTIVE_STATES = new Set(['starting', 'clarifying', 'awaiting_confirm', 'running', 'waiting_user', 'near_limit', 'finishing', 'awaiting_review']);
+const SWARM_TERMINAL_STATES = new Set(['done', 'partial', 'unresolved', 'failed', 'cancelled']);
+const isDelegationActive = (item: DelegationSummary) => {
+  const st = item.swarm?.state ?? item.swarmState ?? '';
+  if (st) return SWARM_ACTIVE_STATES.has(st);
+  return item.state === 'running';
+};
+
+const SWARM_SPOT_EXPECTED = '输出 4–5 个互补高出片机位：含精确地名与坐标（标明 WGS84/GCJ-02）、国内官方气象台（中央气象台/中国天气网）交叉核验、最佳光线与避风时段、适配手头焦段的参数与构图防穿帮要点、开放门票/三脚架/商拍限制（区分官方与经验，未查到直说），以及公开可抓取的实景参考图链接。';
+
+export default function LiveExplore({ file, reduced, chrome, dossier, adapter, onDelegate, delegationApi }: BenchProps & { adapter: ExploreAdapter; onDelegate?: DelegateFn; delegationApi?: DelegationApi }) {
+  const [deleg, setDeleg] = useState<{ q: string; bg: string; expected: string; busy?: boolean; done?: string; err?: string } | null>(null);
+  const [briefModal, setBriefModal] = useState<{
+    item: DelegationSummary;
+    brief: ExploreSwarmBrief | null;
+    loading?: boolean;
+    applying?: 'replace' | 'append' | null;
+    err?: string;
+  } | null>(null);
+  const [delegations, setDelegations] = useState<DelegationSummary[]>([]);
+  const [delegLoading, setDelegLoading] = useState(false);
+  const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const [finishingId, setFinishingId] = useState<string | null>(null);
+  const delegInFlight = useRef(false);
+  const delegMounted = useRef(true);
+  useEffect(() => { delegMounted.current = true; return () => { delegMounted.current = false; }; }, []);
+  const refreshDelegations = (silent = false) => {
+    if (!delegationApi || delegInFlight.current) return Promise.resolve();
+    delegInFlight.current = true;
+    if (!silent) setDelegLoading(true);
+    return delegationApi.list()
+      .then(list => { if (delegMounted.current) setDelegations(list); }, () => {})
+      .finally(() => {
+        delegInFlight.current = false;
+        if (!silent && delegMounted.current) setDelegLoading(false);
+      });
+  };
+  useEffect(() => {
+    if (!delegationApi) return;
+    void refreshDelegations();
+    const onFocus = () => { if (!document.hidden) void refreshDelegations(true); };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [delegationApi]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 参照课程台：有进行中的群研委托时，串行延迟 8 秒轮询（等上一次返回后再排下一次，绝不堆积占满浏览器 6 连接上限）。
+  const hasActiveDelegation = delegations.some(isDelegationActive);
+  useEffect(() => {
+    if (!delegationApi || !hasActiveDelegation) return;
+    let dead = false;
+    let timer = 0;
+    const loop = () => {
+      timer = window.setTimeout(() => {
+        if (dead) return;
+        const done = () => { if (!dead) loop(); };
+        if (document.hidden) { done(); return; }
+        void refreshDelegations(true).finally(done);
+      }, 8000);
+    };
+    loop();
+    return () => { dead = true; window.clearTimeout(timer); };
+  }, [delegationApi, hasActiveDelegation]); // eslint-disable-line react-hooks/exhaustive-deps
   const x = useExplore(adapter);
   const [face, setFace] = useState<Face>('plan');
   const [reviewFocus, setReviewFocus] = useState<ReviewFocus>(null);
@@ -70,14 +166,28 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   useEffect(() => { setBusySince(b => busy ? (b ?? Date.now()) : null); }, [busy]);
   useEffect(() => { if (!busySince) return; const t = window.setInterval(() => tick(n => n + 1), 1000); return () => window.clearInterval(t); }, [busySince]);
   const [attach, setAttach] = useState<{ id: string; src: string }[]>([]);
-  const [pop, setPop] = useState<{ at: LngLat; x: number; y: number } | null>(null);
+  const [pop, setPop] = useState<{ at: LngLat; x: number; y: number; place?: { name: string; address?: string; source?: string } } | null>(null);
+  const [probe, setProbe] = useState<ProbeOverlay | null>(null);
+  const [rehearsing, setRehearsing] = useState(false);
+  useEffect(() => { if (face !== 'plan' || view !== 'map') setRehearsing(false); }, [face, view]);
+  const [popNote, setPopNote] = useState<{ open: boolean; text: string }>({ open: false, text: '' });
+  const [dockOpen, setDockOpen] = useState(true);
+  const [ctxMuted, setCtxMuted] = useState(false);
+  const [mapViewport, setMapViewport] = useState<Viewport | null>(null);
+  const [commands, setCommands] = useState<KernelCommand[]>([]);
+  // 冷启动起手条：目的地 / 日期 / 参考图 / 一键交给旅拍搭档
+  const [onboardOff, setOnboardOff] = useState(false);
+  const [onboardQ, setOnboardQ] = useState('');
+  const [onboardFound, setOnboardFound] = useState<Place[] | null>(null);
+  const [onboardDay, setOnboardDay] = useState('');
+  const onboardFile = useRef<HTMLInputElement>(null);
   const [pdf, setPdf] = useState<{ variant: 'brief' | 'full'; state: 'working' | 'done' | 'failed'; text: string } | null>(null);
   const [tzAsk, setTzAsk] = useState<string | null>(null);
   const [xpOpen, setXpOpen] = useState(true), [xpView, setXpView] = useState('plan');
   const [err, setErr] = useState<string | null>(null);
   const [q, setQ] = useState('');
   const [found, setFound] = useState<Place[] | null>(null);
-  const [focus, setFocus] = useState<{ at: LngLat; n: number } | null>(null);
+  const [focus, setFocus] = useState<{ at: LngLat; n: number; place?: { name: string; address?: string; source?: string } } | null>(null);
   const lastView = useRef<Viewport | null>(null);
   // 对话里的审批卡：还在待批的才显示按钮；处理过的按本页记下的结果显示（重开页面时统一算已处理）
   const [openApprovals, setOpenApprovals] = useState<Set<string> | null>(null);
@@ -89,10 +199,23 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const day = plan?.days[dayIdx] ?? plan?.days[0] ?? new Date().toISOString().slice(0, 10);
   const stop = plan?.stops.find(s => s.id === sel);
 
-  // 初始化：地图配置、天气、资料、建议、用量；首次进来按上次视野 / 底图
+  // 「我正在看」：随这一句发给内核；输入框上方也显示同一行，可单独关掉。
+  const viewing = useMemo<ExploreViewing>(() => buildViewing({
+    face, view, stop, day, minutes: t, viewport: mapViewport, dossierId: dossier?.id,
+  }), [face, view, stop?.id, stop?.name, day, t, mapViewport, dossier?.id]);
+  const viewingRef = useRef(viewing); viewingRef.current = viewing;
+  const ctxMutedRef = useRef(ctxMuted); ctxMutedRef.current = ctxMuted;
+
+  // 初始化：地图配置、资料、建议；天气只在有计划内容时才取（空计划会 409）
   useEffect(() => { adapter.mapConfig().then(setCfg, e => setCfgErr(e instanceof Error ? e.message : '地图配置读取失败')); }, [adapter]);
   const loadWeather = () => adapter.weather().then(setWeather, () => setWeather(w => w ?? { state: 'failed', byStop: [], destination: null, fetchedAt: null, source: { name: '—' }, nextCheckAt: null }));
-  useEffect(() => { void loadWeather(); adapter.profiles().then(setProfiles, () => {}); adapter.suggestions().then(setSugs, () => {}); }, [adapter]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { adapter.profiles().then(setProfiles, () => {}); adapter.suggestions().then(setSugs, () => {}); }, [adapter]);
+  const planReady = planHasLocation(plan);
+  useEffect(() => {
+    if (!planReady) { setWeather(null); return; }
+    void loadWeather();
+  }, [adapter, planReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!adapter.commands) return; adapter.commands().then(setCommands, () => setCommands([])); }, [adapter]);
   const seeded = useRef(false);
   // 上次存的底图是卫星、但这一版没有卫星：退回矢量
   useEffect(() => { if (x.snap && cfg && !seeded.current) { seeded.current = true; setBasemap(x.snap.basemap === 'satellite' && !cfg.satellite ? 'vector' : x.snap.basemap); } }, [x.snap, cfg]);
@@ -102,7 +225,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   // 目的地、日期、停留点（含候选）变了都重取：一开始没目的地时取到的是失败
   const stopKey = `${plan?.state}|${plan?.destination?.name ?? ''}|${plan?.days.join() ?? ''}|${plan?.stops.map(s => s.id + s.state + s.day).join() ?? ''}`;
   // 防抖：助手连着写停留点时只在停下来后取一次（频繁取会和服务端写快照撞锁）
-  useEffect(() => { if (!plan) return; const t = window.setTimeout(() => void loadWeather(), 1500); return () => window.clearTimeout(t); }, [stopKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!planReady) { setWeather(null); return; } const t = window.setTimeout(() => void loadWeather(), 1500); return () => window.clearTimeout(t); }, [stopKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 天气 / 计划书 / 快照请求事件
   const handled = useRef(0);
@@ -111,8 +234,37 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       if (ev.type === 'explore.weather') { void loadWeather(); adapter.suggestions().then(setSugs, () => {}); }
       if (ev.type === 'explore.book') setPdf(p => ({ variant: p?.variant ?? 'brief', state: ev.state, text: ev.state === 'done' ? '已生成，在档案菜单「成果」里打开' : `没生成：${ev.message ?? '原因未知'}` }));
       if (ev.type === 'explore.light') void x.reload();   // light2 是服务端异步算的：算完再取计划
+      if (ev.type === 'explore.refs') void x.reload();    // 参考图新增或绑到停留点后立刻刷新计划与图库
       if (ev.type === 'explore.scene') sceneSubs.current.forEach(f => f(ev.stopId));
       if (ev.type === 'explore.snapshots_needed' && cfg && x.snap && ev.revision === x.snap.plan.revision) void uploadSnapshots(ev.keys, ev.revision);
+      if (ev.type === 'explore.probe') {
+        setProbe(prev => {
+          const base: ProbeOverlay = prev && prev.runId === ev.runId
+            ? prev
+            : { runId: ev.runId, places: [], route: null };
+          if (ev.phase === 'place' && ev.place) {
+            const pt = ev.place;
+            const dup = base.places.some(old => Math.hypot(old.at[0] - pt.at[0], old.at[1] - pt.at[1]) < 0.0004);
+            const places = dup ? base.places : [...base.places, { ...pt, addedAt: Date.now() }];
+            return { ...base, places, lastLabel: `定位机位：${pt.name}` };
+          }
+          if (ev.phase === 'route' && ev.points && ev.legs) {
+            return {
+              ...base,
+              route: {
+                mode: ev.mode ?? 'auto',
+                points: ev.points,
+                legs: ev.legs,
+                totalDistanceM: ev.totalDistanceM ?? 0,
+                totalDurationMin: ev.totalDurationMin ?? 0,
+                startedAt: Date.now(),
+              },
+              lastLabel: `高德实测 ${ev.points.length} 点 · ${((ev.totalDistanceM ?? 0) / 1000).toFixed(1)} km / ${ev.totalDurationMin ?? 0} 分钟`,
+            };
+          }
+          return base;
+        });
+      }
     }
     handled.current = x.events.length;
   }, [x.events]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -142,7 +294,33 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       return;
     }
     const refIds = attach.map(a => a.id); setAttach([]);
-    void session.send(text, refIds).catch(e => { setBusy(false); setErr(e instanceof Error ? e.message : '没有发出去'); });
+    void session.send(text, refIds, ctxMutedRef.current ? undefined : viewingRef.current).catch(e => { setBusy(false); setErr(e instanceof Error ? e.message : '没有发出去'); });
+  };
+  /** 从回顾 / 命令里发起：收起时先展开 Dock，让用户看到助手执行。 */
+  const ask = (text: string) => { setDockOpen(true); send(text); };
+  const runCommand = (cmd: KernelCommand) => {
+    setErr(null);
+    const noDest = !plan?.destination;
+    if (cmd.id === 'explore:weather') {
+      if (noDest) { setErr('先定目的地，才能查天气。'); return; }
+      void loadWeather(); adapter.suggestions().then(setSugs, () => {});
+    } else if (cmd.id === 'explore:book-brief' || cmd.id === 'explore:book-full') {
+      if (!plan?.stops.length) { setErr('先在地图上加一个停留点，再生成计划书。'); return; }
+      const v = cmd.id === 'explore:book-brief' ? 'brief' : 'full';
+      setView('doc'); setVariant(v); void makePdf(v);
+    } else if (cmd.id === 'explore:light') {
+      if (!stop) { setErr('先在计划或时间线上选一个停留点，再重算受光。'); return; }
+      void adapter.recomputeLight(stop.id).then(() => x.reload(), e => setErr(e instanceof Error ? e.message : '重算失败'));
+    } else if (cmd.id === 'explore:confirm') {
+      if (plan?.state !== 'draft') { setErr('这份计划已经确认过了。'); return; }
+      void confirmAll();
+    } else if (cmd.id === 'explore:swarm') {
+      if (!onDelegate) { setErr('当前演示模式暂不支持交给群研。'); return; }
+      openSwarmModal();
+    } else if (cmd.id === 'explore:pick') { setFace('review'); ask('请帮我挑一下这次上传的照片，按机位推荐几张并说明理由。'); }
+    else if (cmd.id === 'explore:compare') { setFace('review'); ask('请生成本次拍摄的「计划 vs 实际」对照，看哪些点拍了、时间与光线和原计划有什么偏差。'); }
+    else if (cmd.id === 'explore:travelogue') { setFace('review'); ask('请根据现场记录和照片帮我写一篇这次旅拍的游记。'); }
+    else if (cmd.id === 'explore:experience') { setFace('review'); ask('请从这次照片和现场记录里总结可复用的地点经验或模特配合经验，整理好供我确认存进资料。'); }
   };
 
   // 参考图：粘贴 / 拖进对话区就上传，随下一句发出
@@ -153,22 +331,59 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     }
   };
 
+  // 收起 / 展开 Dock：等 CSS 宽度过渡后让 MapLibre 与 Three.js 重算尺寸。
+  useEffect(() => {
+    const soon = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
+    const settled = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 380);
+    return () => { window.clearTimeout(soon); window.clearTimeout(settled); };
+  }, [dockOpen]);
+  // 起手条：有计划停留点后自动收起；日期默认计划里的第一天 / 今天。
+  useEffect(() => { if (plan && plan.stops.length > 0) setOnboardOff(true); }, [plan?.stops.length]);
+  useEffect(() => { setOnboardDay(plan?.days[0] ?? new Date().toISOString().slice(0, 10)); }, [plan?.days[0]]);
+  useEffect(() => { if (!onboardQ.trim()) { setOnboardFound(null); return; } const t = window.setTimeout(() => {
+    void adapter.places(onboardQ.trim(), plan?.destination?.center ?? lastView.current?.center ?? undefined).then(setOnboardFound, () => setOnboardFound([]));
+  }, 350); return () => window.clearTimeout(t); }, [onboardQ]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 地点搜索：带上地图中心（服务端要按附近找；国内走高德）
   const search = async () => {
     if (!q.trim()) return;
     const near = lastView.current?.center ?? plan?.destination?.center;
+    setPop(null);
     try { setFound(await adapter.places(q.trim(), near)); }
     catch (e) { setFound(null); setErr(e instanceof Error ? e.message : '没搜到'); }
   };
   // —— 页面动作（点击即授权）——
   const sceneApiFor = (st: Stop): SceneApi => ({
-    scene: id => adapter.scene(id),
+    scene: (id, refresh) => adapter.scene(id, refresh),
+    ...(adapter.setBuildingHeight
+      ? { setBuildingHeight: (id, buildingId, input) => adapter.setBuildingHeight!(id, buildingId, input) }
+      : {}),
     recompute: id => adapter.recomputeLight(id),
     onScene: f => { sceneSubs.current.add(f); return () => { sceneSubs.current.delete(f); }; },
     patch: p => void x.run([{ op: 'stop.update', id: st.id, patch: p }], sn => sn.plan.stops.some(s2 => s2.id === st.id)),
   });
   const keep = (id: string) => void x.run([{ op: 'stop.confirm', ids: [id] }], s => s.plan.stops.some(st => st.id === id && st.state === 'candidate'));
   const drop = (id: string) => void x.run([{ op: 'stop.remove', id }], s => s.plan.stops.some(st => st.id === id));
+  // 地图弹窗直操作：设为目的地 / 加候选停留点 / 内联笔记
+  const popDestination = () => {
+    if (!pop) return;
+    const name = pop.place?.name ?? '自选地点';
+    void x.run([{ op: 'plan.set', patch: { destination: { name, center: pop.at, timezone: tz } } }]);
+    setPop(null); x.setNotice(`已把「${name}」设为目的地`);
+  };
+  const popStop = () => {
+    if (!pop) return;
+    const name = pop.place?.name ?? '地图选点';
+    void x.run([{ op: 'stop.add', stop: { name, kind: 'spot', geometry: { type: 'Point', coordinates: pop.at }, day, window: null, reason: pop.place?.address || '从地图加入', refs: [] } }]);
+    setPop(null); x.setNotice(`已把「${name}」加入候选停留点`);
+  };
+  const popNoteSave = () => {
+    if (!pop || !popNote.text.trim()) return;
+    const text = popNote.text.trim();
+    void x.run([{ op: 'canvas.add', object: { kind: 'note', geometry: { type: 'Point', coordinates: pop.at }, text } }]);
+    setPopNote({ open: false, text: '' });
+    x.setNotice(`已贴上地图笔记「${text.slice(0, 20)}」`);
+  };
   const confirmAll = async () => {
     const cur = await adapter.timezone().catch(() => null);
     if (!cur) { setTzAsk(browserTz()); return; }
@@ -287,6 +502,113 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const pendingSug = sugs.filter(s => s.state === 'pending');
   const stateText = { draft: '草拟', ready: '待执行', finished: '已结束', cancelled: '已取消' }[plan.state];
 
+  const buildSwarmContext = () => {
+    const dest = plan?.destination?.name ?? '目的地待定';
+    const daysText = plan?.days.length ? plan.days.join('、') : (onboardDay || '日期待定');
+    const peopleText = plan?.people.length ? plan.people.map(p => p.data.name).join('、') : '未指定';
+    const gearText = plan?.gear.length ? plan.gear.map(g => g.data.name).join('、') : '未指定';
+    const stopsText = plan?.stops.length ? plan.stops.map(s => s.name).join('、') : '暂无';
+    const feelText = plan?.feel ? [...plan.feel.observations, ...plan.feel.guesses].slice(0, 4).map(x => x.text).join('；') : '';
+    return [
+      `探索计划：《${dossier?.title ?? '探索计划'}》`,
+      `目的地：${dest} · 拍摄日期：${daysText}`,
+      `模特：${peopleText} · 器材：${gearText}`,
+      `已有停留点：${stopsText}`,
+      ...(feelText ? [`想要的感觉：${feelText}`] : []),
+    ].join('\n');
+  };
+
+  const openSwarmModal = (presetQ?: string) => {
+    const dest = plan?.destination?.name ?? '目的地';
+    const defaultQ = presetQ ?? (plan?.destination
+      ? `请深度调研「${dest}」适合近期人像与风景拍摄的 5 个高出片机位，给出准确地名/区域、最佳光线时段、机位优势与拍摄限制（附来源）。`
+      : '');
+    setDeleg({ q: defaultQ, bg: buildSwarmContext(), expected: SWARM_SPOT_EXPECTED });
+  };
+
+  const openBriefModal = async (item: DelegationSummary, force = false) => {
+    if (!delegationApi?.brief) return;
+    if (item.brief && !force) {
+      setBriefModal({ item, brief: item.brief, loading: false });
+      return;
+    }
+    setBriefModal({ item, brief: item.brief ?? null, loading: true });
+    try {
+      const res = await delegationApi.brief(item.id, force);
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, brief: res.brief, loading: false, err: undefined } : cur));
+      void refreshDelegations(true);
+    } catch (e) {
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, loading: false, err: e instanceof Error ? e.message : '导演简报生成失败' } : cur));
+    }
+  };
+
+  const applyDelegationToMap = async (item: DelegationSummary, replaceExisting = false) => {
+    if (!delegationApi) return;
+    setAdoptingId(item.id);
+    setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, applying: replaceExisting ? 'replace' : 'append', err: undefined } : cur));
+    setErr(null);
+    try {
+      if (delegationApi.applyToPlan) {
+        const res = await delegationApi.applyToPlan(item.id, { replaceExisting });
+        await x.reload();
+        setBriefModal(null);
+        x.setNotice(
+          `已${replaceExisting ? '替换并落图' : '追加落图'} ${res.addedSpots} 个机位 · 自动带回 ${res.photosSaved} 张实拍参考图` +
+          (res.sourceOnlyRefs > 0 ? `（另有 ${res.sourceOnlyRefs} 条仅来源链接）` : ''),
+        );
+        void refreshDelegations(true);
+        return;
+      }
+      if (!item.adopted && item.resultVersion > 0) await delegationApi.adopt(item.id, item.resultVersion).catch(() => {});
+      const claims = (item.claims ?? []).slice(0, 6).map((c, i) => `${i + 1}. ${c.text}`).join('\n');
+      const sources = (item.evidence ?? []).slice(0, 4).map(e => `- ${e.title}${e.locator ? `（${e.locator}）` : ''}`).join('\n');
+      const q = item.request?.question ?? '拍摄地点调研';
+      ask(
+        `我刚采纳了研究台群研关于「${q}」的调研结果，请结合当前计划和已选器材，用地点搜索核对坐标并把最值得拍的 3–5 个具体机位加入候选停留点（标明推荐时段与理由）：\n${claims || '（请参考该群研档案结论）'}${sources ? `\n参考来源：\n${sources}` : ''}`,
+      );
+      refreshDelegations();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '没能把群研结果带回地图';
+      setErr(msg);
+      setBriefModal(cur => (cur && cur.item.id === item.id ? { ...cur, applying: null, err: msg } : cur));
+    } finally {
+      setAdoptingId(null);
+    }
+  };
+
+  const finishSwarm = async (item: DelegationSummary) => {
+    if (!delegationApi?.finish) return;
+    setFinishingId(item.id);
+    setErr(null);
+    try {
+      await delegationApi.finish(item.id);
+      x.setNotice('已通知群研提前收尾并产出报告');
+      refreshDelegations(true);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '提前收尾请求未发出');
+    } finally {
+      setFinishingId(null);
+    }
+  };
+
+  const swarmStateLabel = (item: DelegationSummary) => {
+    const st = item.swarm?.state ?? item.swarmState ?? '';
+    const claims = item.claims?.length ?? item.swarm?.claimsCount ?? 0;
+    if (item.adopted) return '已采纳';
+    if (st === 'failed' || st === 'cancelled') return '已中止';
+    if (SWARM_TERMINAL_STATES.has(st)) return claims > 0 ? '群研完成' : '已结束（无结论）';
+    if (st === 'awaiting_confirm') return '自动放行中…';
+    if (st === 'clarifying') return '立项规划中…';
+    if (st === 'finishing' || st === 'awaiting_review') return '正在收尾…';
+    if (st === 'running' || st === 'near_limit') {
+      const r = item.swarm?.round ?? 0;
+      return r > 0 ? `群研中 · 第 ${r} 轮` : '群研检索中…';
+    }
+    if (st === 'waiting_user' || st === 'paused') return (item.brief || item.hasTranscript) ? '已有成稿' : '待处理';
+    if (claims > 0) return `已有 ${claims} 条结论`;
+    return item.state === 'running' ? '启动中…' : '待确认';
+  };
+
   const sections: ExplorerSection[] = xpView === 'profiles' ? [
     { id: 'm', title: '模特', count: profiles.filter(p => p.type === 'model').length, body: <ProfilesPanel type="model" items={profiles.filter(p => p.type === 'model')} plan={plan} {...profileHandlers('people')} /> },
     { id: 'g', title: '器材', count: profiles.filter(p => p.type === 'gear').length, grow: true, body: <ProfilesPanel type="gear" items={profiles.filter(p => p.type === 'gear')} plan={plan} {...profileHandlers('gear')} /> },
@@ -299,6 +621,41 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       {candidates.map(s => <button key={s.id} data-cand aria-current={s.id === sel || undefined} onClick={() => setSel(s.id)}><em>{labels[s.id]}</em><span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · 候选</small></span></button>)}
       {plan.stops.length === 0 && <p className="dm-empty">还没有停留点。在右边和助手说说想去哪拍、什么时候、想要什么感觉。</p>}
     </div> },
+    ...(onDelegate && delegationApi ? [{ id: 'swarm', title: '群研调研', count: delegations.length, body: <div className="exl-swarm-box">
+      <div className="exl-swarm-bar">
+        <button type="button" className="rh-btn" onClick={() => openSwarmModal()}>＋ 群研找机位</button>
+        <button type="button" className="dm-link" disabled={delegLoading} onClick={() => refreshDelegations()}>{delegLoading ? '刷新中…' : hasActiveDelegation ? '实时同步中' : '刷新'}</button>
+      </div>
+      {delegations.length === 0
+        ? <p className="dm-empty">需要深挖小众机位、拍摄规定或光线实测时，交给研究台群研自动放行多路核实，结论可一键带回地图。</p>
+        : <ul className="exl-swarm-list">{delegations.map(item => {
+          const hasClaims = (item.claims?.length ?? 0) > 0;
+          const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
+          const active = isDelegationActive(item);
+          const sw = item.swarm;
+          return <li key={item.id} className="exl-swarm-item" data-state={item.adopted ? 'adopted' : canBrief ? 'ready' : active ? 'running' : 'idle'}>
+            <header><b>{item.request?.question ?? '群研调研'}</b><em>{swarmStateLabel(item)}</em></header>
+            {sw && <small className="exl-swarm-stats">队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}{item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}</small>}
+            {hasClaims && <ul className="exl-swarm-claims">{item.claims!.slice(0, 3).map(c => <li key={c.id}>{c.text}</li>)}</ul>}
+            <div className="exl-swarm-acts">
+              {item.researchDossierId && <a className="dm-link" href={delegationApi.href(item.researchDossierId)} target="_blank" rel="noreferrer">去群研看 ↗</a>}
+              {active && delegationApi.finish && (sw?.state === 'running' || sw?.state === 'near_limit') && <button type="button" className="rh-btn" disabled={finishingId === item.id} onClick={() => void finishSwarm(item)}>
+                {finishingId === item.id ? '收尾中…' : '提前收尾'}
+              </button>}
+              {delegationApi.resume && sw?.state === 'paused' && <button type="button" className="rh-btn" disabled={finishingId === item.id} onClick={() => {
+                setFinishingId(item.id); setErr(null);
+                void delegationApi.resume!(item.id).then(() => { x.setNotice('已继续群研'); refreshDelegations(true); }, e => setErr(e instanceof Error ? e.message : '没能继续群研')).finally(() => setFinishingId(null));
+              }}>继续群研</button>}
+              {canBrief && delegationApi.brief && <button type="button" className="rh-btn" disabled={adoptingId === item.id} onClick={() => void openBriefModal(item)}>
+                {item.brief ? '看导演简报' : '生成简报'}
+              </button>}
+              {canBrief && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, plan.stops.length > 0)}>
+                {adoptingId === item.id ? '落图抓图中…' : plan.stops.length > 0 ? '替换并落图' : '采纳并落图'}
+              </button>}
+            </div>
+          </li>;
+        })}</ul>}
+    </div> }] : []),
     { id: 'feel', title: '想要的感觉', body: plan.feel ? <ul className="exl-feel">{plan.feel.observations.map((o, i) => <li key={i}>{o.text}</li>)}{plan.feel.guesses.map((g, i) => <li key={`g${i}`}>{g.text} <em className="exl-unk">推测</em></li>)}</ul>
       : <p className="dm-empty">把参考图拖进右边对话框，助手读完会整理在这里。</p> },
     { id: 'refs', title: '参考', count: x.snap.refs.length, body: <div className="exl-refs is-xp">{x.snap.refs.map(r => <RefTile key={r.id} r={r} />)}</div> },
@@ -319,36 +676,70 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       <span>{plan.destination?.name ?? '目的地未定'} <i>·</i> {plan.days.length > 1 ? <select className="exl-day" value={dayIdx} onChange={e => setDayIdx(Number(e.target.value))}>{plan.days.map((d, i) => <option key={d} value={i}>{d}</option>)}</select> : (plan.days[0] ?? '日期未定')} <i>·</i> {stateText} <i>·</i> 第 {plan.revision} 版</span></div>
     <ul className="ex-facts">
       <li><small>傍晚金色时刻</small><b>{dl?.goldPm ? `${hm(dl.goldPm[0])}–${hm(dl.goldPm[1])}` : '—'}</b></li>
-      <li data-alert={rainy.length > 0 || undefined}><small>降水风险</small><b>{weather?.state === 'out_of_range' ? '未进入预报' : rainy.length ? `${hm(dateToLocal(rainy[0].at, day, tz))} ${rainy[0].precipProb}%` : weather?.state === 'ok' ? '低' : '未知'}</b></li>
-      <li><small>下次天气检查</small><b>{plan.state === 'ready' && weather?.nextCheckAt ? new Date(weather.nextCheckAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'}</b></li>
+      <li data-alert={rainy.length > 0 || undefined} title={plan.state === 'ready' && weather?.nextCheckAt ? `下次天气检查：${new Date(weather.nextCheckAt).toLocaleString('zh-CN', { hour12: false })}` : undefined}>
+        <small>降水风险</small><b>{weather?.state === 'out_of_range' ? '未进入预报' : rainy.length ? `${hm(dateToLocal(rainy[0].at, day, tz))} ${rainy[0].precipProb}%` : weather?.state === 'ok' ? '低' : '未知'}</b></li>
     </ul>
     <div className="ex-seg"><button aria-pressed={view === 'map'} onClick={() => setView('map')}>地图</button><button aria-pressed={view === 'doc'} onClick={() => setView('doc')}>计划书</button></div>
     {plan.state === 'draft' && <button className="ex-go" disabled={plan.stops.length === 0} onClick={() => void confirmAll()}><i />确认整份计划</button>}
     <button className="rh-btn exl-usage-btn" onClick={() => { setShowUsage(v => !v); adapter.usage().then(setUsage, () => setUsage(null)); }}>用量</button>
   </header>;
 
+  const onboard = face === 'plan' && view === 'map' && plan.stops.length === 0 && !onboardOff;
+
   const mapArea = cfg ? <div className="ex-mapwrap exl-mapwrap">
     <LiveMap cfg={cfg} plan={plan} canvas={x.snap.canvas} basemap={basemap} selected={sel} onSelect={id => { setSel(id); setPop(null); }}
       day={day} tz={tz} minutes={t} horizonAlt={(id, az) => horizonAt(plan.stops.find(s => s.id === id)?.light?.horizon, az)} initialView={x.snap.lastViewport} camera={x.camera}
       following={following} onFollow={setFollowing} onBasemap={b => { if (b === 'vector' || cfg.satellite) setBasemap(b); }}
-      focus={focus} onView={(v: Viewport) => { lastView.current = v; adapter.saveView(v, basemap); }} onMapClick={(at, s) => setPop({ at, x: s.x, y: s.y })} />
+      focus={focus} probe={probe} probeBusy={busy} onClearProbe={() => setProbe(null)}
+      rehearsing={rehearsing} refs={x.snap.refs} weather={weather} onRehearseMinutes={setT} onExitRehearse={() => setRehearsing(false)}
+      onOpenStop={id => { setRehearsing(false); setSel(id); setFace('spot'); }}
+      onKeepStop={keep} onDropStop={drop}
+      onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
     <div className="exl-maptools">
       {cfg.satellite && cfg.basemaps?.satellite !== false && <div className="ex-seg"><button aria-pressed={basemap === 'vector'} onClick={() => setBasemap('vector')}>矢量</button><button aria-pressed={basemap === 'satellite'} title="历史影像，不是实时" onClick={() => setBasemap('satellite')}>卫星</button></div>}
       <form className="exl-search" onSubmit={e => { e.preventDefault(); void search(); }}>
-        <input value={q} onChange={e => { setQ(e.target.value); if (!e.target.value) setFound(null); }} placeholder="搜地点" aria-label="搜地点" />
-        {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.map((f, i) => <li key={i}><button type="button" onClick={() => { setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1 })); setFound(null); }}><b>{f.name}</b><small>{f.address ?? ''} · {f.source.name}</small></button></li>)}</ul>}
+        <input value={q} onChange={e => { setQ(e.target.value); if (!e.target.value) setFound(null); }} placeholder="搜地点（回车搜索）" aria-label="搜地点" />
+        {q && <button type="button" className="exl-search-clear" aria-label="清空搜索" title="清空" onClick={() => { setQ(''); setFound(null); }}>×</button>}
+        <button type="submit" className="exl-search-go" disabled={!q.trim()}>搜索</button>
+        {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.map((f, i) => <li key={i}><button type="button" onClick={() => { setRehearsing(false); setPop(null); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); setFound(null); }}><b>{f.name}</b><small>{f.address ?? ''} · {f.source.name}</small></button></li>)}</ul>}
       </form>
-      {!following && <button className="rh-btn is-solid" onClick={() => setFollowing(true)}>跟随助手</button>}
-      {x.snap.canvas.length > 0 && <button className="rh-btn" title="撤回最近一笔画布改动（包括助手画的）" onClick={() => void x.run([{ op: 'canvas.undo' }])}>撤回草图</button>}
+      {plan.stops.length > 0 && <button type="button" className={rehearsing ? 'rh-btn is-solid exl-rehearse-trigger is-on' : 'rh-btn exl-rehearse-trigger'} title={rehearsing ? '停止地图预演（Esc）' : '在地图上顺次聚焦、缩放与环绕运镜遍历全部停留点'} onClick={() => { if (!rehearsing) { setSel(null); setPop(null); setFollowing(false); setFound(null); } setRehearsing(v => !v); }}>{rehearsing ? '■ 停止预演' : '▶ 预演'}</button>}
+      {!following && !rehearsing && <button className="rh-btn is-solid" onClick={() => setFollowing(true)}>跟随助手</button>}
+      {x.snap.canvas.length > 0 && !rehearsing && <button className="rh-btn" title="撤回最近一笔画布改动（包括助手画的）" onClick={() => void x.run([{ op: 'canvas.undo' }])}>撤回草图</button>}
     </div>
     {basemap === 'satellite' && <span className="exl-satnote">卫星图为历史影像</span>}
-    {pop && <div className="exl-pop" data-up={pop.y > 240 || undefined} style={{ left: pop.x, top: pop.y }} onPointerDown={e => e.stopPropagation()}>
-      <small>{pop.at[1].toFixed(5)}, {pop.at[0].toFixed(5)}</small>
-      <button className="rh-btn is-solid" onClick={() => { send(`这里（${pop.at[1].toFixed(5)}, ${pop.at[0].toFixed(5)}）几点拍最好？`); setPop(null); }}>问助手：这里几点拍最好</button>
-      <button className="rh-btn" onClick={() => { const text = window.prompt('笔记内容'); if (text) void x.run([{ op: 'canvas.add', object: { kind: 'note', geometry: { type: 'Point', coordinates: pop.at }, text } }]); setPop(null); }}>在这里加笔记</button>
+    {pop && !rehearsing && <div className="exl-pop" data-up={pop.y > 240 || undefined} style={{ left: pop.x, top: pop.y }} onPointerDown={e => e.stopPropagation()}>
+      {pop.place ? <div className="exl-pop-place"><b>{pop.place.name}</b>{pop.place.address && <small>{pop.place.address}</small>}</div>
+        : <small className="exl-pop-coord">{pop.at[1].toFixed(5)}, {pop.at[0].toFixed(5)}</small>}
+      {pop.place && <small className="exl-pop-coord">{pop.at[1].toFixed(5)}, {pop.at[0].toFixed(5)}{pop.place.source ? ` · ${pop.place.source}` : ''}</small>}
+      <div className="exl-pop-acts">
+        <button className="rh-btn is-solid" onClick={popDestination}>设为目的地</button>
+        <button className="rh-btn" onClick={popStop}>加入候选停留点</button>
+        <button className="rh-btn" onClick={() => { send(pop.place ? `「${pop.place.name}」（${pop.at[1].toFixed(5)}, ${pop.at[0].toFixed(5)}）几点拍最好？` : `这里（${pop.at[1].toFixed(5)}, ${pop.at[0].toFixed(5)}）几点拍最好？`); setPop(null); }}>问助手：这里几点拍最好</button>
+      </div>
+      {popNote.open
+        ? <form className="exl-pop-note" onSubmit={e => { e.preventDefault(); popNoteSave(); }}>
+          <input autoFocus value={popNote.text} onChange={e => setPopNote({ open: true, text: e.target.value })} placeholder="笔记内容" aria-label="笔记内容" />
+          <div><button className="rh-btn is-solid" disabled={!popNote.text.trim()}>保存</button><button type="button" className="rh-btn" onClick={() => setPopNote({ open: false, text: '' })}>取消</button></div>
+        </form>
+        : <button className="rh-btn" onClick={() => setPopNote({ open: true, text: '' })}>在这里加笔记</button>}
       <button className="dm-link" onClick={() => setPop(null)}>关闭</button>
     </div>}
-    {stop && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} />}
+    {stop && !rehearsing && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} onClose={() => setSel(null)} />}
+    {onboard && <OnboardBar
+      q={onboardQ} found={onboardFound}
+      onQ={setOnboardQ} onPick={f => { setOnboardQ(''); setOnboardFound(null); void x.run([{ op: 'plan.set', patch: { destination: { name: f.name, center: f.at, timezone: tz } } }]); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); }}
+      dayValue={onboardDay} onDay={d => { setOnboardDay(d); if (d) void x.run([{ op: 'plan.set', patch: { days: [d] } }]); }}
+      onPickFiles={() => onboardFile.current?.click()}
+      fileRef={onboardFile} onFiles={files => void addFiles(files)}
+      onAsk={() => {
+        const dest = plan.destination?.name;
+        const when = plan.days[0] ?? onboardDay;
+        ask(`我想去${dest ?? '这个地方'}拍${when ? `，日期 ${when}` : ''}，请帮我排一版候选停留点和拍摄时段。`);
+      }}
+      onSwarm={onDelegate ? () => openSwarmModal() : undefined}
+      canAsk={!!plan.destination}
+      onClose={() => setOnboardOff(true)} />}
   </div> : <div className="ex-mapwrap exl-mapwrap"><div className="de"><p>{cfgErr ?? '地图读取中…'}</p></div></div>;
 
   const banners: ReactNode = <div className="exl-banners">
@@ -358,7 +749,6 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       <div><button className="rh-btn is-solid" onClick={() => void decide(s.id, true)}>应用</button><button className="rh-btn" onClick={() => void decide(s.id, false)}>不用</button></div>
     </div>)}
     {x.notice && <p className="dm-msg exl-notice" role="status">{x.notice}<button className="dm-link" onClick={() => x.setNotice(null)}>知道了</button></p>}
-    {plan.conflicts.length > 0 && <ul className="dm-msg exl-notice exl-conflicts">{plan.conflicts.map(c => <li key={c.stopId}>{c.text}</li>)}</ul>}
   </div>;
 
   return <BenchFrame code="EXPL" section="006" file={file} reduced={reduced} chrome={chrome} face={face} onFace={id => { if (id === 'plan' || id === 'spot' || id === 'field' || id === 'review') setFace(id); }}
@@ -367,28 +757,51 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     shutterLines={f => [`> open plan · ${plan.destination?.name ?? 'new'}`, `> ${f.en.toLowerCase()} · rev ${plan.revision}`, '> ready']}
     status={<><span><i className="en-sq" />{dossier?.title ?? '探索计划'}</span><span>{stateText}</span><span>已确认 {confirmed.length}</span><span>候选 {candidates.length}</span><span>太阳为真实计算 · 天气 {weather?.source.name ?? '—'}</span></>}>
     <PhotoRef.Provider value={photoSrc}>
-    <div className="ex" data-face={face}>
+    <div className="ex" data-face={face} data-dock-closed={!dockOpen || undefined} data-xp-view={xpView}>
       <Explorer code="EXPL" open={xpOpen} view={xpView} onView={setXpView} onToggle={() => setXpOpen(v => !v)} views={VIEWS} key={xpView} title="plan/" sections={sections} />
-      {face === 'review' ? <ReviewFace adapter={adapter} plan={plan} day={day} tz={tz} dossierId={dossier?.id ?? ''} focus={reviewFocus} />
+      {face === 'review' ? <ReviewFace adapter={adapter} plan={plan} day={day} tz={tz} dossierId={dossier?.id ?? ''} focus={reviewFocus} onAsk={ask} busy={busy} />
       : face === 'field' ? <div className="ex-center exl-fieldwrap"><LiveField plan={plan} title={dossier?.title ?? '探索计划'} weather={weather} adapter={adapter} accountId={currentAccountId() ?? ''} dossierId={dossier?.id ?? ''} mapCfg={cfg} offlinePack={null} serverRevision={plan.revision} onSituation={send} /></div>
-      : face === 'plan' ? <div className="ex-center ex-plan exl-plan" data-view={view}>
+      : face === 'plan' ? <div className="ex-center ex-plan exl-plan" data-view={view} data-usage={showUsage || undefined}>
         {head}
         {banners}
+        {showUsage && <div className="exl-usage" role="dialog" aria-label="本计划用量"><b>本计划用量</b>
+          {!usage ? <p>读取中…</p> : usage.byPurpose.length === 0 && usage.byModel.length === 0
+            ? <p className="exl-usage-empty">本计划还没有产生模型调用或搜索用量。</p>
+            : <>
+              {usage.byPurpose.length > 0 && <table><thead><tr><th>用途</th><th>调用</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byPurpose.map(u => <tr key={u.purpose}><td>{{ planning: '计划编排', vision: '看图', weather_judge: '天气判断', weather_adjust: '天气调整' }[u.purpose]}</td><td>{u.calls}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>}
+              {usage.byModel.length > 0 && <table><thead><tr><th>模型</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byModel.map(u => <tr key={u.model}><td>{u.model}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>}
+            </>}
+          {usage && usage.tools.length > 0 && <p>{usage.tools.map(u => `${u.name} ${u.calls} 次${u.costCny != null ? ` · ¥${u.costCny}` : ''}`).join('；')}</p>}
+          {usage && usage.unknownCalls > 0 && <p className="exl-unk">另有 {usage.unknownCalls} 次调用用量未知</p>}
+          <button className="rh-btn" onClick={() => setShowUsage(false)}>关闭</button></div>}
         {view === 'map' ? mapArea : <BookView plan={plan} title={dossier?.title ?? '探索计划'} refs={x.snap.refs} weather={weather} variant={variant} onVariant={setVariant} onPdf={v => void makePdf(v)} pdfState={pdf} />}
         <LiveDayLine plan={plan} day={day} tz={tz} selected={sel} onSelect={setSel} t={t} onT={setT} weather={weather} />
       </div>
       : stop ? <StopDetail plan={plan} stop={stop} day={day} tz={tz} minutes={t} refs={x.snap.refs} hasPeople={hasPeople} onMinutes={setT} sceneApi={sceneApiFor(stop)}
           onFrame={f => void x.run([{ op: 'stop.update', id: stop.id, patch: { detail: { ...(stop.detail ?? {}), frame: f } } }], s => s.plan.stops.some(st => st.id === stop.id))} />
-      : <div className="ex-center"><div className="de"><p>先在计划面的地图或左边列表里选一个停留点。</p></div></div>}
-      <div className="exl-dock" onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); void addFiles(e.clipboardData.files); } }}
+      : <div className="ex-center exl-spotpick">
+        <header><b>机位</b><span>选一个停留点，看构图、光线和白模</span></header>
+        {plan.stops.length > 0
+          ? <div className="exl-spotcards">{plan.stops.map(s => <button key={s.id} onClick={() => setSel(s.id)}>
+            <em>{labels[s.id]}</em>
+            <span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · {s.state === 'candidate' ? '候选' : '已确认'} · {s.window ? hm(dateToLocal(s.window.start, s.day, tz)) : '时段未定'}</small></span>
+            <i aria-hidden="true">→</i>
+          </button>)}</div>
+          : <div className="de"><p>这份计划还没有停留点。</p><button className="rh-btn is-solid" onClick={() => { setFace('plan'); setView('map'); }}>回到 01 计划地图搜地点</button></div>}
+      </div>}
+      {dockOpen ? <div className="exl-dock" onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); void addFiles(e.clipboardData.files); } }}
         onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void addFiles(e.dataTransfer.files); } }}>
         <AgentDock name="旅拍搭档" target={plan.destination?.name ?? (dossier?.title ?? '新计划')}
           plan={{ stages: ['说需求', '排停留点', '确认', '计划书'], current: plan.state !== 'draft' ? 3 : confirmed.length ? 2 : plan.stops.length ? 1 : 0 }}
+          actions={<button className="rh-btn exl-dock-fold" title="收起助手，把空间还给地图" onClick={() => setDockOpen(false)}>收起 »</button>}
+          context={{ label: viewingLabel(viewing), kind: viewingKind(viewing), muted: ctxMuted, onToggle: () => setCtxMuted(v => !v) }}
+          commandOptions={commands} onCommand={runCommand}
           suggestions={[
+            { id: 'guide', label: '贴攻略/链接排路线', fill: '这是我找的攻略链接/机位清单和参考图，请帮我核对真实路程与耗时，判断能不能全拍完，给出顺路顺序或取舍建议，并把参考图绑到对应机位：\n' },
             { id: 'feel', label: '我贴几张参考图', fill: '这是我想要的感觉：' },
             ...(stop ? [{ id: 'when', label: `「${stop.name}」几点拍最好`, onClick: () => send(`「${stop.name}」几点拍最好？`) }] : []),
             { id: 'weather', label: '天气会影响哪些点', onClick: () => send('现在的预报会影响哪些停留点？') },
-            ...(onDelegate ? [{ id: 'swarm', label: '有个问题交给群研查清楚', onClick: () => setDeleg({ q: '', bg: `在探索台《${dossier?.title ?? '探索计划'}》里冒出来的问题。` }) }] : []),
+            ...(onDelegate ? [{ id: 'swarm', label: '交给群研深度找机位', onClick: () => openSwarmModal() }] : []),
           ]}
           events={events} busy={busy && !question} onSend={send}
           placeholder="说说想去哪、哪天、拍什么；图片可以直接粘贴或拖进来"
@@ -396,34 +809,148 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         {attach.length > 0 && <div className="exl-attach">{attach.map(a => <span key={a.id}><img src={a.src} alt="" /><button aria-label="移除" onClick={() => setAttach(l => l.filter(y => y.id !== a.id))}>×</button></span>)}<small>{attach.length} 张参考图，随下一句发给助手</small></div>}
         {err && <p className="dm-msg exl-err" role="alert">{err}</p>}
       </div>
+      : <aside className="exl-dock-rail" aria-label="旅拍搭档已收起">
+        <button className="exl-rail-open" title="展开旅拍搭档" aria-label="展开旅拍搭档" onClick={() => setDockOpen(true)}>«</button>
+        {busy && <i className="exl-rail-busy" aria-label="助手正在工作" />}
+        <span className="exl-rail-name">旅拍搭档</span>
+        <small>收起</small>
+      </aside>}
       {deleg && <div className="exl-modal" role="dialog" aria-label="交给群研"><div>
-        <b>交给研究台 · 群研</b>
-        {deleg.done ? <><p>已经交过去了：新建了一个研究档案，负责人会先和你澄清、出计划，<b>你确认计划后才建队开跑</b>。结果出来会进收件箱，采不采用由你在这里决定。</p>
-          <div><a className="rh-btn is-solid" href={deleg.done}>去研究档案看 ↗</a><button className="rh-btn" onClick={() => setDeleg(null)}>关闭</button></div></>
-        : <><p>适合「要查清楚」的问题：会有几名研究员分头找证据、互相反驳和核实，最后给有出处的结论和剩余缺口。</p>
-          <label>要查清楚的问题<textarea rows={3} value={deleg.q} onChange={e => setDeleg({ ...deleg, q: e.target.value })} placeholder="例如：多 Agent 数量增加是否一定提高研究质量？" autoFocus /></label>
-          <label>背景（可改）<textarea rows={2} value={deleg.bg} onChange={e => setDeleg({ ...deleg, bg: e.target.value })} /></label>
+        <b>交给研究台 · 群研找机位</b>
+        {deleg.done ? <><p>已派出群研：带入了当前计划的目的地、日期、模特与器材。<b>系统会自动放行群研计划并实时同步进度</b>，不需要手动切去研究台确认；结论出来后直接在左栏「群研调研」点「采纳并落图」即可。</p>
+          <div><a className="rh-btn is-solid" href={deleg.done} target="_blank" rel="noreferrer">去研究档案看 ↗</a><button className="rh-btn" onClick={() => setDeleg(null)}>关闭</button></div></>
+        : <><p>适合让多名研究员分头搜攻略、核对拍摄规定和光线实测，最后带回有出处的具体拍摄地点清单。</p>
+          <div className="exl-swarm-presets">
+            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请深度调研「${plan.destination?.name ?? '大连'}」适合冬季人像与海景/建筑的 5 个高出片机位，给出精确地名与区域、最佳光线时段、适合焦段与避坑限制（附来源）。` })}>找高出片机位</button>
+            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请核实「${plan.destination?.name ?? '大连'}」热门拍摄地点的最新开放时间、门票预约、三脚架/商拍/无人机限制及冬季关闭情况（附官方或可靠来源）。` })}>查规定与开放</button>
+            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请为「${plan.destination?.name ?? '大连'}」找 4 个适合大风或雨雪天的室内/半室内高出片备选机位，说明交通、光线条件和拍摄要求。` })}>雨雪/大风备选</button>
+          </div>
+          <label>要群研查清楚的问题<textarea rows={3} value={deleg.q} onChange={e => setDeleg({ ...deleg, q: e.target.value })} placeholder="例如：请深度调研大连冬季适合人像与海景的 5 个高出片机位，给出精确地名、最佳光线时段和限制" autoFocus /></label>
+          <label>自动带入的计划背景（可改）<textarea rows={4} value={deleg.bg} onChange={e => setDeleg({ ...deleg, bg: e.target.value })} /></label>
+          <label>期望产出格式（可改）<textarea rows={2} value={deleg.expected} onChange={e => setDeleg({ ...deleg, expected: e.target.value })} /></label>
           {deleg.err && <p className="dm-msg exl-err" role="alert">{deleg.err}</p>}
           <div><button className="rh-btn is-solid" disabled={deleg.busy || !deleg.q.trim()} onClick={() => { const d = deleg; setDeleg({ ...d, busy: true, err: undefined });
-            onDelegate!(d.q.trim(), d.bg.trim()).then(r => setDeleg({ ...d, busy: false, done: r.href }), e => setDeleg({ ...d, busy: false, err: e instanceof Error ? e.message : '没交过去，请重试' })); }}>{deleg.busy ? '正在交给群研……' : '交给群研'}</button>
+            onDelegate!(d.q.trim(), d.bg.trim(), { expected: d.expected.trim() || undefined }).then(r => { setDeleg({ ...d, busy: false, done: r.href }); refreshDelegations(); }, e => setDeleg({ ...d, busy: false, err: e instanceof Error ? e.message : '没交过去，请重试' })); }}>{deleg.busy ? '正在交给群研……' : '交给群研'}</button>
             <button className="rh-btn" onClick={() => setDeleg(null)}>取消</button></div></>}
       </div></div>}
+      {briefModal && <div className="exl-modal exl-brief-modal" role="dialog" aria-label="群研导演简报" onClick={() => setBriefModal(null)}>
+        <div onClick={e => e.stopPropagation()}>
+          <header className="exl-brief-head">
+            <div>
+              <b>群研导演简报</b>
+              <small>
+                {briefModal.brief
+                  ? `已综合全量 ${briefModal.brief.claimsTotal} 条结论 · ${briefModal.brief.evidenceTotal} 条证据 · ${briefModal.brief.spots.length} 个推荐机位`
+                  : (briefModal.item.request?.question ?? '正在综合全量群研结论…')}
+              </small>
+            </div>
+            <button type="button" className="rh-btn" onClick={() => setBriefModal(null)}>关闭</button>
+          </header>
+          <div className="exl-brief-body">
+            {briefModal.loading && <p className="exl-brief-loading">正在综合群研全量结论、国内官方气象与来源链接，生成导演级实拍简报…</p>}
+            {briefModal.err && <p className="dm-msg exl-err" role="alert">{briefModal.err}</p>}
+            {briefModal.brief && <>
+              {briefModal.brief.takeaways.length > 0 && <section className="exl-brief-sec is-hot">
+                <h4>先看这几条决定成败的结论</h4>
+                <ol>{briefModal.brief.takeaways.map((t, i) => <li key={i}>{t}</li>)}</ol>
+              </section>}
+              {briefModal.brief.weatherAndRoute && <section className="exl-brief-sec">
+                <h4>国内气象核验与一日顺光避风动线</h4>
+                <p>{briefModal.brief.weatherAndRoute}</p>
+              </section>}
+              {briefModal.brief.shootingTips.length > 0 && <section className="exl-brief-sec">
+                <h4>器材 · 穿搭 · 防穿帮实拍要点</h4>
+                <ul>{briefModal.brief.shootingTips.map((t, i) => <li key={i}>{t}</li>)}</ul>
+              </section>}
+              <section className="exl-brief-sec">
+                <h4>可一键落图的机位（{briefModal.brief.spots.length}）</h4>
+                <div className="exl-brief-spots">
+                  {briefModal.brief.spots.map((s, idx) => (
+                    <article key={idx} className="exl-brief-spot">
+                      <header>
+                        <em>0{idx + 1}</em>
+                        <div>
+                          <strong>{s.name}</strong>
+                          <small>
+                            {[
+                              s.area,
+                              s.window ? `${s.window.startHHMM}–${s.window.endHHMM}` : '时段待定',
+                              s.focal.length ? s.focal.map(f => `${f}mm`).join('/') : '',
+                              s.facing !== null ? `朝向 ${Math.round(s.facing)}°` : '',
+                            ].filter(Boolean).join(' · ')}
+                          </small>
+                        </div>
+                      </header>
+                      <p>{s.reason}</p>
+                      {s.composition && <p className="exl-brief-sub"><b>构图：</b>{s.composition}</p>}
+                      {s.outfitNotes && <p className="exl-brief-sub"><b>穿搭：</b>{s.outfitNotes}</p>}
+                      {s.rules.length > 0 && <ul className="exl-brief-rules">
+                        {s.rules.slice(0, 3).map((r, ri) => (
+                          <li key={ri}>
+                            {r.text}
+                            {r.sourceName && (r.sourceUrl
+                              ? <> · <a href={r.sourceUrl} target="_blank" rel="noreferrer">{r.sourceName} ↗</a></>
+                              : <> · {r.sourceName}</>)}
+                          </li>
+                        ))}
+                      </ul>}
+                      {s.fallback && <small className="exl-brief-fb">备选：{s.fallback}</small>}
+                    </article>
+                  ))}
+                </div>
+              </section>
+              {briefModal.brief.unknowns.length > 0 && <section className="exl-brief-sec is-unk">
+                <h4>明说「未查到官方明文」的项目</h4>
+                <ul>{briefModal.brief.unknowns.map((u, i) => <li key={i}>{u}</li>)}</ul>
+              </section>}
+            </>}
+          </div>
+          <footer className="exl-brief-foot">
+            <button type="button" className="dm-link" disabled={briefModal.loading || !!briefModal.applying} onClick={() => void openBriefModal(briefModal.item, true)}>重新综合简报</button>
+            <div>
+              <button type="button" className="rh-btn" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, false)}>
+                {briefModal.applying === 'append' ? '正在追加并抓图…' : '追加到地图'}
+              </button>
+              <button type="button" className="rh-btn is-solid" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, true)}>
+                {briefModal.applying === 'replace' ? '正在替换并抓实拍图…' : '替换现有停留点并落图'}
+              </button>
+            </div>
+          </footer>
+        </div>
+      </div>}
       {tzAsk !== null && <div className="exl-modal" role="dialog" aria-label="确认整份计划"><div>
         <b>确认整份计划</b>
         <p>确认后所有候选都变成已确认，计划进入待执行，后台每天按你所在时区的 08:00 / 16:00 / 23:00 检查天气。</p>
         <label>你所在的时区<input value={tzAsk} onChange={e => setTzAsk(e.target.value)} /></label>
         <div><button className="rh-btn is-solid" onClick={() => { const z = tzAsk; setTzAsk(null); void adapter.setTimezone(z).then(() => x.run([{ op: 'plan.confirm' }], s => s.plan.state === 'draft'), e => setErr(e instanceof Error ? e.message : '时区没保存')); }}>确认</button><button className="rh-btn" onClick={() => setTzAsk(null)}>取消</button></div>
       </div></div>}
-      {showUsage && <div className="exl-usage" role="dialog" aria-label="本计划用量"><b>本计划用量</b>
-        {!usage ? <p>读取中…</p> : <>
-          <table><thead><tr><th>用途</th><th>调用</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byPurpose.map(u => <tr key={u.purpose}><td>{{ planning: '计划编排', vision: '看图', weather_judge: '天气判断', weather_adjust: '天气调整' }[u.purpose]}</td><td>{u.calls}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>
-          <table><thead><tr><th>模型</th><th>输入</th><th>输出</th></tr></thead><tbody>{usage.byModel.map(u => <tr key={u.model}><td>{u.model}</td><td>{u.input ?? '未知'}</td><td>{u.output ?? '未知'}</td></tr>)}</tbody></table>
-          {usage.tools.length > 0 && <p>{usage.tools.map(u => `${u.name} ${u.calls} 次${u.costCny != null ? ` · ¥${u.costCny}` : ''}`).join('；')}</p>}
-          {usage.unknownCalls > 0 && <p className="exl-unk">另有 {usage.unknownCalls} 次调用用量未知</p>}
-        </>}
-        <button className="rh-btn" onClick={() => setShowUsage(false)}>关闭</button></div>}
     </div>
     </PhotoRef.Provider>
   </BenchFrame>;
+}
+
+/** 新建空白探索的轻量起手条：去哪 / 哪天 / 贴参考图 / 一键交给旅拍搭档。 */
+function OnboardBar({ q, found, onQ, onPick, dayValue, onDay, onPickFiles, fileRef, onFiles, onAsk, onSwarm, canAsk, onClose }: {
+  q: string; found: Place[] | null; onQ: (v: string) => void; onPick: (p: Place) => void;
+  dayValue: string; onDay: (v: string) => void;
+  onPickFiles: () => void; fileRef: RefObject<HTMLInputElement | null>; onFiles: (files: FileList) => void;
+  onAsk: () => void; onSwarm?: () => void; canAsk: boolean; onClose: () => void;
+}) {
+  return <section className="exl-onboard" aria-label="开始一份探索">
+    <header><b>开始一份探索</b><span>三步，剩下的交给旅拍搭档或研究台群研</span><button className="exl-onboard-x" aria-label="暂时关掉起手条" onClick={onClose}>×</button></header>
+    <div className="exl-onboard-grid">
+      <div className="exl-ob-dest">
+        <label><span><b>01</b>去哪</span><input value={q} onChange={e => onQ(e.target.value)} placeholder="搜地点，例如：大连、沈阳" aria-label="目的地" /></label>
+        {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.slice(0, 5).map((f, i) => <li key={i}><button type="button" onClick={() => onPick(f)}><b>{f.name}</b><small>{f.address ?? ''}</small></button></li>)}</ul>}
+      </div>
+      <label><span><b>02</b>哪天</span><input type="date" value={dayValue} onChange={e => onDay(e.target.value)} aria-label="拍摄日期" /></label>
+      <div className="exl-ob-file"><span><b>03</b>参考图</span><button type="button" className="rh-btn" onClick={onPickFiles}>贴参考图</button><input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => { if (e.target.files?.length) onFiles(e.target.files); e.target.value = ''; }} /></div>
+    </div>
+    <div className="exl-onboard-foot">
+      <small>{canAsk ? '选好目的地后，可直接排点，或先让群研深挖高出片机位。' : '先在 01 选一个目的地。'}</small>
+      {onSwarm && <button className="rh-btn" disabled={!canAsk} onClick={onSwarm}>先让群研深度找机位</button>}
+      <button className="rh-btn is-solid" disabled={!canAsk} onClick={onAsk}>让旅拍搭档排一版候选点 →</button>
+    </div>
+  </section>;
 }
 

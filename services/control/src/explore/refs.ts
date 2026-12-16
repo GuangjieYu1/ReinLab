@@ -157,6 +157,39 @@ export async function addWebRef(
   return refImageOf(created);
 }
 
+export async function updateRefBinding(
+  client: Client,
+  input: {
+    account: string;
+    dossier: string;
+    id: string;
+    kind?: "same-spot" | "style";
+    stopId?: string | null;
+  },
+): Promise<RefImage> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.id))
+    throw new ApiFailure("REF_NOT_FOUND", 404, "找不到这张参考图。");
+  const row = (
+    await client.query(
+      `update explore_ref
+          set kind = coalesce($4, kind),
+              stop_id = case when $5::boolean then $6 else stop_id end
+        where account_id=$1 and dossier_id=$2 and id=$3 and removed_at is null
+        returning id,dossier_id,origin,kind,image_path,page_url,page_title,author,platform,taken_at,stop_id`,
+      [
+        input.account,
+        input.dossier,
+        input.id,
+        input.kind ?? null,
+        input.stopId !== undefined,
+        input.stopId ?? null,
+      ],
+    )
+  ).rows[0];
+  if (!row) throw new ApiFailure("REF_NOT_FOUND", 404, "找不到这张参考图。");
+  return refImageOf(row);
+}
+
 export async function removeRef(
   client: Client,
   storage: ExploreStorage | undefined,
@@ -229,12 +262,19 @@ export function assertFetchableUrl(raw: string): URL {
  * 自己跳转、每一跳都验一遍地址：不让一次 302 把服务端带到内网去。
  * 最多 3 跳，每跳各自有时限。
  */
-async function fetchFollowingRedirects(input: string, timeoutMs: number): Promise<any> {
+async function fetchFollowingRedirects(
+  input: string,
+  timeoutMs: number,
+  extraHeaders: Record<string, string> = {},
+): Promise<any> {
   let current = assertFetchableUrl(input).href;
   for (let hop = 0; hop < 4; hop += 1) {
     const response = await fetch(current, {
       // 不少站点（维基、图床）会拒绝没有 UA 的请求；照实说明自己是谁。
-      headers: { "user-agent": "ReinLab/1.0 (local travel-plan tool)" },
+      headers: {
+        "user-agent": "ReinLab/1.0 (local travel-plan tool)",
+        ...extraHeaders,
+      },
       signal: AbortSignal.timeout(timeoutMs),
       redirect: "manual",
     });
@@ -270,9 +310,38 @@ const metaContent = (html: string, patterns: RegExp[]): string | null => {
   return null;
 };
 
+const SKIP_IMG = /(?:logo|icon|avatar|favicon|sprite|qrcode|qr[-_]?code|badge|button|emoji|blank|1x1|\.svg(?:\?|$)|data:)/i;
+
+/** 从 HTML 中提取候选取图链接：先 og:image / twitter:image（兼容属性前后顺序），再找正文大图 <img>。 */
+export function extractHtmlImageCandidates(html: string, baseUrl: string): string[] {
+  const found: string[] = [];
+  const push = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const cleaned = raw.replace(/&amp;/g, "&").trim();
+    if (!cleaned || SKIP_IMG.test(cleaned)) return;
+    const abs = absoluteUrl(cleaned, baseUrl);
+    if (abs && !found.includes(abs)) found.push(abs);
+  };
+  const metaPatterns = [
+    /<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/gi,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image(?::secure_url)?["']/gi,
+    /<meta[^>]+name=["']twitter:image(?::src)?["'][^>]+content=["']([^"']+)["']/gi,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image(?::src)?["']/gi,
+  ];
+  for (const pat of metaPatterns) {
+    for (const m of html.matchAll(pat)) push(m[1]);
+  }
+  // 兜底：正文中的 <img>（优先 data-src / src，跳过明显的小图标/矢量）
+  for (const m of html.matchAll(/<img[^>]+(?:data-original|data-src|src)=["']([^"']+)["'][^>]*>/gi)) {
+    push(m[1]);
+    if (found.length >= 6) break;
+  }
+  return found.slice(0, 6);
+}
+
 /**
- * 取一张网图：直接是图片就存；是网页就找 og:image 再取一次。
- * 一律不跟随到内网、不无限读：超限、非图片、连不上都如实返回「没拿到图」。
+ * 取一张网图：直接是图片就存；是网页就找 og:image 或正文大图依次尝试（带网页 Referer）。
+ * 一律不跟随到内网、不无限读：超限、非图片、防盗链/登录墙都如实返回「没拿到图」。
  */
 export async function fetchWebRef(
   target: string,
@@ -282,13 +351,15 @@ export async function fetchWebRef(
   } = {},
 ): Promise<WebRefMaterial> {
   const url = assertFetchableUrl(target);
-  const transport: WeatherLikeTransport =
-    options.transport ??
-    ((input) => fetchFollowingRedirects(input, options.timeoutMs ?? 12_000));
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const transport = (href: string, referer?: string) =>
+    options.transport
+      ? options.transport(href)
+      : fetchFollowingRedirects(href, timeoutMs, referer ? { referer } : {});
 
-  const read = async (href: string, maxBytes: number) => {
+  const read = async (href: string, maxBytes: number, referer?: string) => {
     assertFetchableUrl(href);
-    const response = await transport(href);
+    const response = await transport(href, referer);
     if (!response.ok) throw new Error(`返回 ${response.status}`);
     const declared = Number(response.headers?.get?.("content-length") ?? 0);
     if (declared && declared > maxBytes) throw new Error("文件太大");
@@ -304,49 +375,194 @@ export async function fetchWebRef(
       if (!ext) return { image: null, page: null, warning: `这种图片类型（${first.mime}）存不了，只记了来源。` };
       return { image: { bytes: first.bytes, mime: first.mime }, page: null };
     }
-    // 不是图片：当网页读，找 og:image / twitter:image。
+    // 不是图片：当网页读，依次尝试 og:image / twitter:image / 正文大图。
     const html = first.bytes.subarray(0, WEB_PAGE_MAX_BYTES).toString("utf8");
     const title =
-      metaContent(html, [/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i]) ??
+      metaContent(html, [
+        /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
+      ]) ??
       metaContent(html, [/<title[^>]*>([^<]+)<\/title>/i]) ??
       undefined;
-    const imageHref = metaContent(html, [
-      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
-    ]);
-    const absolute = imageHref ? absoluteUrl(imageHref, url.href) : null;
-    if (!absolute)
+    const candidates = extractHtmlImageCandidates(html, url.href);
+    if (candidates.length === 0)
       return {
         image: null,
         page: { url: url.href, ...(title ? { title } : {}) },
         warning: "这个页面上没找到可取的图片，只记了来源。",
       };
-    try {
-      const picture = await read(absolute, WEB_IMAGE_MAX_BYTES);
-      const ext = REF_IMAGE_TYPES[picture.mime];
-      if (!picture.mime.startsWith("image/") || !ext)
+    let lastErr = "页面上那张图没取到";
+    for (const candidate of candidates) {
+      try {
+        const picture = await read(candidate, WEB_IMAGE_MAX_BYTES, url.href);
+        const ext = REF_IMAGE_TYPES[picture.mime];
+        if (!picture.mime.startsWith("image/") || !ext) {
+          lastErr = "页面里指向的不是能存的图片";
+          continue;
+        }
+        // 跳过极小的追踪像素或导航小图（< 8KB）
+        if (picture.bytes.length < 8 * 1024 && candidates.length > 1) continue;
         return {
-          image: null,
+          image: { bytes: picture.bytes, mime: picture.mime },
           page: { url: url.href, ...(title ? { title } : {}) },
-          warning: "页面里指向的不是能存的图片，只记了来源。",
         };
-      return {
-        image: { bytes: picture.bytes, mime: picture.mime },
-        page: { url: url.href, ...(title ? { title } : {}) },
-      };
-    } catch (error) {
-      return {
-        image: null,
-        page: { url: url.href, ...(title ? { title } : {}) },
-        warning: `页面上那张图没取到（${String((error as Error)?.message ?? error).slice(0, 80)}），只记了来源。`,
-      };
+      } catch (error) {
+        lastErr = `页面上那张图没取到（${String((error as Error)?.message ?? error).slice(0, 80)}）`;
+      }
     }
+    return {
+      image: null,
+      page: { url: url.href, ...(title ? { title } : {}) },
+      warning: `${lastErr}，只记了来源。`,
+    };
   } catch (error) {
     return {
       image: null,
       page: { url: url.href },
       warning: `没取到图（${String((error as Error)?.message ?? error).slice(0, 100)}），只记了来源。`,
     };
+  }
+}
+
+export type PublicSpotPhoto = {
+  imageUrl: string;
+  pageUrl: string;
+  title: string;
+  author?: string;
+  platform: string;
+};
+
+/** 公开 CC 实景地标图源兜底（Wikimedia Commons API）：无反爬/登录墙，用于补齐机位实景参考图。 */
+export async function searchWikimediaSpotPhotos(
+  query: string,
+  limit = 2,
+): Promise<PublicSpotPhoto[]> {
+  const q = query.trim();
+  if (!q) return [];
+  try {
+    const endpoint =
+      "https://commons.wikimedia.org/w/api.php?" +
+      new URLSearchParams({
+        action: "query",
+        format: "json",
+        generator: "search",
+        gsrnamespace: "6",
+        gsrlimit: String(Math.min(8, Math.max(limit * 3, 4))),
+        gsrsearch: `${q} filetype:bitmap`,
+        prop: "imageinfo",
+        iiprop: "url|mime|user|size",
+        iiurlwidth: "1200",
+      }).toString();
+    const res = await fetch(endpoint, {
+      headers: { "user-agent": "ReinLab/1.0 (local travel-plan tool)" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            title?: string;
+            imageinfo?: {
+              url?: string;
+              thumburl?: string;
+              descriptionurl?: string;
+              mime?: string;
+              user?: string;
+              width?: number;
+              height?: number;
+            }[];
+          }
+        >;
+      };
+    };
+    const pages = Object.values(data.query?.pages ?? {});
+    const out: PublicSpotPhoto[] = [];
+    for (const p of pages) {
+      const info = p.imageinfo?.[0];
+      if (!info) continue;
+      if (!info.mime || !REF_IMAGE_TYPES[info.mime]) continue;
+      if (info.width && info.width < 400) continue;
+      const imageUrl = info.thumburl || info.url;
+      const pageUrl = info.descriptionurl || info.url;
+      if (!imageUrl || !pageUrl) continue;
+      out.push({
+        imageUrl,
+        pageUrl,
+        title: String(p.title ?? "").replace(/^File:/i, "").replace(/\.[^.]+$/, ""),
+        ...(info.user ? { author: info.user } : {}),
+        platform: "Wikimedia Commons",
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 通过 Flickr 公开 JSON Feed（免 Key、无反爬）按地点标签检索摄影师实拍作品。
+ * 优先使用 tagmode=all 保证相关性；将 _m.jpg 缩略图升级为 _b.jpg（1024px 高清）。
+ */
+export async function searchFlickrSpotPhotos(
+  query: string,
+  limit = 2,
+): Promise<PublicSpotPhoto[]> {
+  const tokens = query
+    .replace(/[（(][^）)]*[）)]/g, " ")
+    .replace(/[·•\-—/,，]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 3);
+  if (!tokens.length) return [];
+  try {
+    const endpoint =
+      "https://www.flickr.com/services/feeds/photos_public.gne?" +
+      new URLSearchParams({
+        format: "json",
+        nojsoncallback: "1",
+        tagmode: "all",
+        tags: tokens.join(","),
+      }).toString();
+    const res = await fetch(endpoint, {
+      headers: {
+        "user-agent": "ReinLab/1.0 (local travel-plan tool)",
+        connection: "close",
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      items?: {
+        title?: string;
+        link?: string;
+        author?: string;
+        media?: { m?: string };
+      }[];
+    };
+    const out: PublicSpotPhoto[] = [];
+    for (const item of data.items ?? []) {
+      const m = item.media?.m?.trim();
+      const link = item.link?.trim();
+      if (!m || !link) continue;
+      // Flickr _m.jpg (240px) -> _b.jpg (1024px)
+      const imageUrl = m.replace(/_m\.jpg$/i, "_b.jpg");
+      const authorMatch = /\("([^"]+)"\)/.exec(item.author ?? "");
+      out.push({
+        imageUrl,
+        pageUrl: link,
+        title: (item.title ?? "").trim() || query,
+        ...(authorMatch?.[1] ? { author: authorMatch[1] } : {}),
+        platform: "Flickr",
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 

@@ -625,7 +625,7 @@ export class KernelService {
             await client.query(
               `update run set state=$2,
                  ended_at = case when $2 in ('completed','failed','cancelled','interrupted') then now() else null end
-               where id=$1 and state not in ('completed','failed','cancelled','interrupted')`,
+               where id=$1 and state not in ('completed','failed','cancelled')`,
               [runId, next],
             );
             // 如果这张卡在轮次收尾前就已经被批准了（用户点得快），没人接着跑：

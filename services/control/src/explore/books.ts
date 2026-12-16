@@ -605,7 +605,7 @@ export async function buildBookPdf(
           { size: 9.5 },
         );
 
-      const refs = input.refs.filter((ref) => stop.refs.includes(ref.id)).slice(0, 3);
+      const refs = input.refs.filter((ref) => stop.refs.includes(ref.id) || ref.stopId === stop.id).slice(0, 3);
       if (refs.length) {
         flow( "参考图", { size: 11, gap: 1 });
         for (const ref of refs) {

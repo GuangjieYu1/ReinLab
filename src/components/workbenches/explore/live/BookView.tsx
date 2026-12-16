@@ -79,7 +79,7 @@ export default function BookView({ plan, title, refs, weather, variant, onVarian
             <div><dt>规定</dt><dd>{s.detail?.rules?.length ? s.detail.rules.map(r => r.text).join('；') : unknown}</dd></div>
             <div><dt>雨天备选</dt><dd>{s.detail?.fallback ?? unknown}</dd></div>
           </dl>
-          {refs.some(r => s.refs.includes(r.id)) && <div className="exl-refs">{refs.filter(r => s.refs.includes(r.id)).slice(0, 3).map(r => <RefTile key={r.id} r={r} />)}</div>}
+          {refs.some(r => s.refs.includes(r.id) || r.stopId === s.id) && <div className="exl-refs">{refs.filter(r => s.refs.includes(r.id) || r.stopId === s.id).slice(0, 3).map(r => <RefTile key={r.id} r={r} />)}</div>}
         </section>)}
         <section data-n="99"><h2>参考来源</h2><ul className="exl-sources">{refs.filter(r => r.page).map(r => <li key={r.id}>{[r.author, r.platform].filter(Boolean).join(' · ')} — <a href={r.page!.url} target="_blank" rel="noreferrer">{r.page!.title ?? r.page!.url}</a></li>)}</ul>
           {fetched && <p className="ex-foot">天气取自 {weather?.source.name}，获取于 {fetched}（当地时间）。</p>}</section>

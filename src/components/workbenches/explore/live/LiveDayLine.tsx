@@ -81,7 +81,7 @@ export default function LiveDayLine({ plan, day, tz, selected, onSelect, t, onT,
           return <button key={s.id} className="dl-spot" data-kind={s.kind === 'spot' ? 'portrait' : 'street'} data-cand={s.state === 'candidate' || undefined} aria-pressed={s.id === selected}
             style={{ left: X(a), width: W(Math.max(10, b - a)), top: `calc(${lane} * 100% / ${laneCount} + 2px)`, bottom: 'auto', height: `calc(100% / ${laneCount} - 4px)` }} onClick={() => { onSelect(s.id); onT(Math.round((a + b) / 2)); }} title={`${labels[s.id]} ${s.name} · ${hm(a)}–${hm(b)}`}>
             <b>{labels[s.id]}</b><span>{s.name}</span></button>; })}
-        {plan.conflicts.map(c => { const s = plan.stops.find(x => x.id === c.stopId); if (!s?.window) return null; return <em key={c.stopId} className="dl-change exl-conflict" style={{ left: X(dateToLocal(s.window.start, day, tz)) }} title={c.text}>!</em>; })}
+        {plan.state === 'draft' && plan.conflicts.map(c => { const s = plan.stops.find(x => x.id === c.stopId); if (!s?.window) return null; return <em key={c.stopId} className="dl-change exl-conflict" style={{ left: X(dateToLocal(s.window.start, day, tz)) }} title={c.text}>!</em>; })}
       </div>
       <div className="dl-head" style={{ left: X(t) }}><b>{hm(t)}</b></div>
     </div>

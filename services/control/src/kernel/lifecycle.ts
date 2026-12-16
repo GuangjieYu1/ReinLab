@@ -25,6 +25,8 @@ export async function reconcileAccount(
     isLive?: (runId: string) => boolean;
     /** 起跑宽限期（毫秒）：刚建的运行还没登记进内存，先别判成残留。 */
     graceMs?: number;
+    /** 最近事件活跃保护窗口（毫秒）：多实例共库时，近期还在落事件的运行不能误杀。 */
+    staleEventMs?: number;
   } = {},
 ): Promise<{ expiredRequests: number; interruptedRuns: number }> {
   const ttlMs = options.ttlMs ?? DEFAULT_ANSWER_TTL_MS;
@@ -116,8 +118,10 @@ export async function reconcileAccount(
 
     // 2) 进程已经不在、状态还停在执行中的任务
     // 刚起跑几十毫秒的运行还没登记进内存，不能当成残留：给一段宽限期再判；
-    // 复用型会话（如解语花）看最近一次起跑时间 _runStartedAt，且属于本机仍在运行的另一控制面实例（跨 worktree 共享 DB）时不误杀。
+    // 复用型会话（如解语花）看最近一次起跑时间 _runStartedAt，且属于本机仍在运行的另一控制面实例（跨 worktree 共享 DB）
+    // 或近期还在持续落事件（默认 3 分钟内）时不误杀。
     const graceMs = options.graceMs ?? 45_000;
+    const staleEventMs = options.staleEventMs ?? (graceMs === 0 ? 0 : 3 * 60_000);
     const isPidAlive = (pid: number): boolean => {
       if (!Number.isInteger(pid) || pid <= 0) return false;
       try {
@@ -132,8 +136,13 @@ export async function reconcileAccount(
           await client.query<{ id: string; dossier_id: string; owner_pid: string | null }>(
             `select id, dossier_id, input->>'_ownerPid' as owner_pid from run
               where account_id=$1 and state in ('queued','running') and ended_at is null
-                and coalesce((input->>'_runStartedAt')::timestamptz, created_at) < now() - ($2 || ' milliseconds')::interval`,
-            [account, String(graceMs)],
+                and coalesce((input->>'_runStartedAt')::timestamptz, created_at) < now() - ($2 || ' milliseconds')::interval
+                and ($3::bigint = 0 or not exists (
+                  select 1 from event e
+                   where e.account_id=$1 and e.run_id=run.id
+                     and e.at > now() - ($3 || ' milliseconds')::interval
+                ))`,
+            [account, String(graceMs), String(staleEventMs)],
           )
         ).rows.filter((row) => {
           if (options.isLive!(row.id)) return false;

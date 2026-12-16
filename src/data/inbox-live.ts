@@ -6,8 +6,9 @@ type Ports = { api: typeof api; decide: typeof decide; inbox: typeof inbox; gene
 const unavailable = () => Error('收件箱来源或会话已变化，请刷新。');
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 function items(value: unknown): PromotionItem[] {
-  if (!Array.isArray(value) || value.length === 0 || value.some(v => !object(v) || typeof v.key !== 'string' || !('value' in v) || !Array.isArray(v.evidence) || v.evidence.some((e: unknown) => typeof e !== 'string'))) throw unavailable();
-  return value;
+  // 旧条目格式异常只跳过这一条，不拖垮整箱：一条坏数据不该让收件箱永远停在「正在读取」。
+  if (!Array.isArray(value)) return [];
+  return value.filter(v => object(v) && typeof v.key === 'string' && 'value' in v && Array.isArray(v.evidence) && v.evidence.every((e: unknown) => typeof e === 'string')) as PromotionItem[];
 }
 function effects(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(effects);
@@ -68,11 +69,15 @@ export function createLiveInboxAdapter(ports: Ports = { api, decide, inbox, gene
       const expected = ports.generation();
       const data = await ports.inbox();
       if (expected !== ports.generation()) throw unavailable();
-      const mapped = data.promotions.map(p => ({ ...p, items: items(p.items) }));
+      const mapped = (Array.isArray(data.promotions) ? data.promotions : [])
+        .filter(p => object(p) && typeof p.id === 'string')
+        .map(p => ({ ...p, items: items(p.items) }))
+        .filter(p => p.items.length > 0);
+      const rawApprovals = (Array.isArray(data.approvals) ? data.approvals : []).filter(a => object(a) && typeof a.id === 'string');
       promotions = new Map(mapped.map(p => [p.id, p]));
-      approvals = new Map(data.approvals.map(a => [a.id, a]));
+      approvals = new Map(rawApprovals.map(a => [a.id, a]));
       generation = expected;
-      return { promotions: mapped, approvals: data.approvals.map(a => isInboxSwarmCard(a.kind)
+      return { promotions: mapped, approvals: rawApprovals.map(a => isInboxSwarmCard(a.kind)
         // 群研卡：卡面字段原样交给 SwarmCard；effects 只留服务端给的人话（lines）
         ? { ...a, state: a.sent ? 'indeterminate' as const : a.state, effects: effects((a as { lines?: unknown }).lines), swarm: { kind: a.kind, data: (Array.isArray(a.effects) && object(a.effects[0]) ? a.effects[0] : {}) as Record<string, any> } }
         : ({ ...a, state: a.sent ? 'indeterminate' as const : a.state, effects: effects(a.effects), ...(a.kind === 'question' ? (() => { const questions = nativeQuestions(a.effects); return questions ? { questions } : { ask: askOf((a as { question?: unknown }).question) ?? { multi: false, candidates: [] } }; })() : {}) })) };
