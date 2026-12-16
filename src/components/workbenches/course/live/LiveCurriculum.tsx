@@ -1,13 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import BenchFrame, { type FrameFace } from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
-import type { LiveCurriculumAdapter } from '../../../../data/curriculum-live';
+import type { AnatomyProgressInfo, GameProgressInfo, LiveCurriculumAdapter } from '../../../../data/curriculum-live';
 import { navigate } from '../../../../nav';
 import {
   mountCurriculumRuntime,
   type CurriculumRuntimeHandle,
   type CurriculumUiState,
   type TutorAnatomyArtifact,
+  type TutorGameArtifact,
   type TutorWhiteboardSpec,
 } from './runtime';
 import '../../engineering/explorer.css';
@@ -15,6 +16,7 @@ import './live-curriculum.css';
 
 const TutorWhiteboardPanel = lazy(() => import('./TutorWhiteboardPanel'));
 const TutorAnatomyPanel = lazy(() => import('./TutorAnatomyPanel'));
+const TutorGamePanel = lazy(() => import('./TutorGamePanel'));
 
 let katexLoadPromise: Promise<void> | null = null;
 
@@ -122,6 +124,14 @@ export default function LiveCurriculum({
     concept: string;
     contextText?: string;
     turnAt?: string;
+    progress?: AnatomyProgressInfo | null;
+  } | null>(null);
+  const [activeGame, setActiveGame] = useState<{
+    artifact: TutorGameArtifact | null;
+    loading: boolean;
+    unitTitle: string;
+    focusConcept?: string;
+    progress?: GameProgressInfo | null;
   } | null>(null);
   const [ui, setUi] = useState<CurriculumUiState>({
     step: 1,
@@ -159,12 +169,16 @@ export default function LiveCurriculum({
       onOpenResearch: openResearch,
       onUiState: (next) => setUi(next),
       onOpenWhiteboard: (spec, meta) => {
-        if (spec) setActiveAnatomy(null);
+        if (spec) { setActiveAnatomy(null); setActiveGame(null); }
         setActiveWhiteboard(spec ? { spec, streaming: !!meta?.streaming } : null);
       },
       onOpenAnatomy: (state) => {
-        if (state) setActiveWhiteboard(null);
+        if (state) { setActiveWhiteboard(null); setActiveGame(null); }
         setActiveAnatomy(state);
+      },
+      onOpenGame: (state) => {
+        if (state) { setActiveWhiteboard(null); setActiveAnatomy(null); }
+        setActiveGame(state);
       },
       onLoaded: () => setLoading(false),
       onError: (msg) => {
@@ -177,6 +191,7 @@ export default function LiveCurriculum({
       handleRef.current = null;
       setActiveWhiteboard(null);
       setActiveAnatomy(null);
+      setActiveGame(null);
       handle.destroy();
     };
   }, [adapter, dossier?.id, dossier?.title, openResearch]);
@@ -365,6 +380,7 @@ export default function LiveCurriculum({
                 artifact={activeAnatomy.artifact}
                 loading={activeAnatomy.loading}
                 concept={activeAnatomy.concept}
+                progress={activeAnatomy.progress}
                 onClose={() => setActiveAnatomy(null)}
                 onRegenerate={
                   activeAnatomy.concept
@@ -376,6 +392,23 @@ export default function LiveCurriculum({
                           true,
                         )
                     : undefined
+                }
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
+          {activeGame && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开 Game-Anything 实战关卡…</div></div>}>
+              <TutorGamePanel
+                artifact={activeGame.artifact}
+                loading={activeGame.loading}
+                unitTitle={activeGame.unitTitle}
+                progress={activeGame.progress}
+                onClose={() => setActiveGame(null)}
+                onRegenerate={() =>
+                  handleRef.current?.buildGame(activeGame.focusConcept, true)
                 }
                 onAskFollowUp={(prompt, boardContext) => {
                   handleRef.current?.askFromWhiteboard(prompt, boardContext);

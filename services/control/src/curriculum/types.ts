@@ -580,6 +580,32 @@ export interface TutorAnatomyArtifact {
   createdAt: string;
 }
 
+export interface GameVerifyCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface TutorGameArtifact {
+  id: string;
+  title: string;
+  tagline: string;
+  mechanic: string;
+  objective: string;
+  focusConcept: string;
+  html: string;
+  verify: {
+    passed: boolean;
+    score: number;
+    total: number;
+    checks: GameVerifyCheck[];
+    repaired?: boolean;
+  };
+  model: string;
+  createdAt: string;
+}
+
 export interface TutorTurn {
   role: "user" | "assistant";
   content: string;
@@ -658,6 +684,8 @@ export interface CurriculumProject {
   tutor: Record<string, TutorTurn[]>;
   /** 按单元保存的 Anatomy 互动原理剖面机，刷新不丢。 */
   anatomies?: Record<string, TutorAnatomyArtifact[]>;
+  /** 按单元保存的 Game-Anything 实战闯关微游戏，刷新不丢。 */
+  games?: Record<string, TutorGameArtifact[]>;
   exams: Record<string, CurriculumExamRecord>;
   learnerProfile: LearnerProfile | null;
   checkpoints: Checkpoint[];
@@ -1431,6 +1459,12 @@ export function normalizeProject(
       ? record.nodes.map((node, index) => normalizeNode(node, index))
       : [],
     tutor,
+    ...(isRecord(record.anatomies)
+      ? { anatomies: record.anatomies as Record<string, TutorAnatomyArtifact[]> }
+      : {}),
+    ...(isRecord(record.games)
+      ? { games: record.games as Record<string, TutorGameArtifact[]> }
+      : {}),
     exams,
     learnerProfile: isRecord(record.learnerProfile)
       ? normalizeProfile(

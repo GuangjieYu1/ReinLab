@@ -4,9 +4,9 @@
  * 将抽象概念转译为一台「桌面等距精密机械实验装置」（Interactive Isometric Working Machine）：
  * - 真实实体零件隐喻（厚底座脚垫、刻度导轨、拨杆/旋钮/滑块、透明剖面窗、指针表盘、弹簧/阀门）；
  * - 莱茵生命暖纸四阶明暗等距投影（30° iso(x,y,z)、#faf9f5 纸底、#18181b 轮廓、#ff5500 信号橙）；
- * - 单一纯 JS 物理/机制状态模型同时驱动 SVG 零件平稳缓动与实时数值/因果读数；
- * - 采用「极短 JSON 元信息块 + 原始 HTML 代码块」非转义输出，避免 JSON 转义长 HTML 导致慢或解析失败；
- * - 100% 自包含单文件 HTML（零外部 CDN 脚本/样式阻塞，运行于 sandbox="allow-scripts" iframe）。
+ * - 内置精简等距绘制骨架与引线标注规范（callout），减少冗余样板代码、显著提速并避免斜面压字；
+ * - 支持 SSE 实时流式阶段回调（构思机械隐喻 → 绘制等距零件 → 编写交互状态模型 → 沙盒封装）；
+ * - 100% 自包含单文件 HTML（零外部 CDN 脚本/样式阻塞，裸脚本自动隔离 IIFE，运行于 sandbox="allow-scripts" iframe）。
  */
 import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
@@ -25,18 +25,21 @@ import {
 } from "./types";
 
 const ANATOMY_SYSTEM = `你是 ReinLab 的 Anatomy 互动原理剖面机工程师（遵循 wheresryan22/anatomy 规范）。
-把抽象概念做成一个**精炼、可亲手拨动的桌面等距机械实验装置**（单文件 HTML，严格控制在 150~220 行内，高效优雅、绝不啰嗦）。
+把抽象概念做成一个**精炼、可亲手拨动的桌面等距机械实验装置**（单文件 HTML，严格控制在 120~185 行内，紧凑高效、秒级生成）。
 
 视觉与工程铁律：
 1. **等距实体仪器感（莱茵生命暖纸风）**：
    - 背景 \`#faf9f5\`，线条 \`#18181b\`（1.5px），四阶立体明暗：顶面 \`#fffdf8\`、左面 \`#ede8dc\`、右面 \`#dad3c3\`、信号橙 \`#ff5500\`、通过绿 \`#16a34a\`、阻断红 \`#dc2626\`、冷蓝 \`#2563eb\`。
-   - 用一个极简 JS 函数 \`iso(x,y,z)\`（30°等距投影）和 \`box(x,y,z,w,d,h,top,left,right)\` 拼装出厚底座、刻度导轨、活动滑块/阀门/插槽/指针表盘（总零件数 12~24 个，按 x+y 画家顺序渲染，层次立体干净）。
+   - 直接复用下列极简辅助思路写内联 JS（切勿手写几百行死坐标）：
+     - \`const iso=(x,y,z)=>[ox+(x-y)*0.866, oy+(x+y)*0.5-z]\`（30°等距投影）；
+     - \`box(x,y,z,w,d,h,cTop,cLeft,cRight)\`：按画家顺序（x+y 从小到大、z 从底到顶）画厚底座、导轨、滑块、阀门、指示灯与指针表盘（10~18 个核心立体零件即可）；
+     - **文字防压线铁律**：零件标注尽量用外侧水平引线（\`callout(px,py,lx,ly,label)\`：从零件点拉一根细线到空白处再放水平中文标签）或放在平直底栏/读数卡中，严禁把长中文直接硬压在狭小等距斜面上！
 2. **单一状态模型驱动一切**：
-   - 底部或顶部配 2~3 个清晰的交互控件（滑块或拨档开关）+ 实时读数卡片（Live Readout）+ 一句实时因果解释；
-   - 控件变化时，用 \`requestAnimationFrame\` 平滑缓动（lerp）更新 SVG 零件位置/颜色/指针角度/流光脉冲，且所有实时读数由同一 \`state\` 算出。
-3. **100% 离线自包含与隔离作用域**：禁止任何外部 http(s) 脚本/样式/字体链接；\`html,body{margin:0;height:100%;overflow:hidden;background:#faf9f5}\`，主画布自适应居中填满容器；**所有 JS 必须包在 \`(() => { ... })();\` IIFE 内并用 \`addEventListener\` 绑定控件事件，绝不在全局声明 \`top\` / \`name\` / \`status\` 等与 \`window\` 冲突的标识符**。
+   - 控件区放 2~3 个清晰控件（滑块/开关/按钮）+ 右侧或底部「LIVE READOUT」实时数值与一句因果解释；
+   - 控件变化时，用 \`requestAnimationFrame\` 平滑缓动（lerp）更新 SVG 零件位置/颜色/指针角度，所有读数由同一 \`state\` 算出。
+3. **100% 离线自包含与隔离作用域**：禁止任何外部 http(s) 链接；\`html,body{margin:0;height:100%;overflow:hidden;background:#faf9f5}\`；**全部 JS 包在 \`(() => { ... })();\` IIFE 内并用 \`addEventListener\` 绑定事件，绝不声明全局 \`top/name/status\`**。
 
-请严格按以下两段格式输出（不要输出任何其他前后缀说明）：
+请严格按以下两段格式输出（不要输出任何额外说明）：
 \`\`\`json
 {"title":"仪器名(<=16字)","metaphor":"物理机械隐喻(<=18字)","controlsHint":"一句话操作指引(<=42字)"}
 \`\`\`
@@ -45,7 +48,7 @@ const ANATOMY_SYSTEM = `你是 ReinLab 的 Anatomy 互动原理剖面机工程�
 <html lang="zh-CN">...完整自包含可运行代码...</html>
 \`\`\``;
 
-/** 剥离外部脚本/样式外链，确保沙盒 iframe 零网络阻塞、离线秒开。 */
+/** 剥离外部脚本/样式外链，并对裸内联脚本做 IIFE 作用域隔离。 */
 export function sanitizeAnatomyHtml(rawHtml: string): string {
   let html = String(rawHtml || "").trim();
   const fenced = html.match(/```html\s*([\s\S]*?)```/i);
@@ -58,7 +61,6 @@ export function sanitizeAnatomyHtml(rawHtml: string): string {
     /<link\b[^>]*\bhref\s*=\s*["']https?:\/\/[^"']*["'][^>]*\/?>/gi,
     "",
   );
-  // 若无 HTML 内联属性 on*="..."，自动把裸 <script> 包进 IIFE，彻底根治 const top / name / status 与 window 全局重名报错
   if (!/<[^>]+\s+on(?:click|change|input)\s*=\s*["']/i.test(html)) {
     html = html.replace(
       /<script(?![^>]*\b(?:src|type\s*=\s*["'](?:module|application\/json)["']))([^>]*)>([\s\S]*?)<\/script>/gi,
@@ -117,6 +119,15 @@ export function parseAnatomyOutput(raw: unknown): {
   };
 }
 
+export interface AnatomyProgressEvent {
+  stage: "metaphor" | "geometry" | "interactive" | "sanitize";
+  label: string;
+  pct: number;
+  chars: number;
+  title?: string;
+  metaphor?: string;
+}
+
 export interface AnatomyGenerateInput {
   concept: string;
   contextText?: string;
@@ -130,6 +141,7 @@ export interface AnatomyService {
     dossierId: string,
     nodeId: string,
     input: AnatomyGenerateInput,
+    options?: { onProgress?: (event: AnatomyProgressEvent) => void; signal?: AbortSignal },
   ) => Promise<{
     artifact: TutorAnatomyArtifact;
     project: CurriculumPublicView;
@@ -145,6 +157,7 @@ export function createAnatomyService(deps: {
     dossierId,
     nodeId,
     input,
+    options,
   ) => {
     const base: CurriculumProject = await deps.store.read(accountId, dossierId);
     const node = base.nodes.find((n) => n.id === nodeId);
@@ -156,7 +169,7 @@ export function createAnatomyService(deps: {
     if (!concept)
       throw new ApiFailure("EMPTY_CONCEPT", 400, "请说明要制作原理剖面机的概念。");
 
-    const contextText = text(input.contextText, 1_200);
+    const contextText = text(input.contextText, 1_100);
     const lens = lensSpecOf(base);
     const profile = ensureLearnerProfile(base);
 
@@ -164,7 +177,7 @@ export function createAnatomyService(deps: {
     const excerpts = base.materials
       .filter((m) => m.status === "kept" && (boundIds.has(m.id) || !!m.excerpt))
       .slice(0, 2)
-      .map((m) => `[${m.id}] ${m.title}${m.excerpt ? `\n${m.excerpt.slice(0, 700)}` : ""}`)
+      .map((m) => `[${m.id}] ${m.title}${m.excerpt ? `\n${m.excerpt.slice(0, 600)}` : ""}`)
       .join("\n\n");
 
     const userPrompt = `学科：${base.subject}（${lens.label}）
@@ -176,16 +189,91 @@ ${concept}
 ${contextText ? `\n伴学背景：\n${contextText}` : ""}
 ${excerpts ? `\n课程材料锚点：\n${excerpts}` : ""}
 
-请用紧凑优雅的 150~220 行单文件 HTML 实现这台桌面等距机械装置（2~3 个交互控件 + 平滑联动动画 + 实时仪表读数）。`;
+请用紧凑优雅的 120~185 行单文件 HTML 实现这台桌面等距机械装置（2~3 个交互控件 + 平滑联动动画 + 外侧引线防压字标签 + 实时仪表读数）。`;
+
+    const onProgress = options?.onProgress;
+    onProgress?.({
+      stage: "metaphor",
+      label: "正在构思物理机械隐喻与等距结构…",
+      pct: 12,
+      chars: 0,
+    });
+
+    let acc = "";
+    let lastEmitAt = 0;
+    let lastStage: AnatomyProgressEvent["stage"] = "metaphor";
+    let detectedTitle = "";
+    let detectedMetaphor = "";
+
+    const handleDelta = onProgress
+      ? (delta: string) => {
+          acc += delta;
+          if (!detectedTitle) {
+            const tm = acc.match(/"title"\s*:\s*"([^"]{2,40})"/);
+            if (tm) detectedTitle = tm[1];
+          }
+          if (!detectedMetaphor) {
+            const mm = acc.match(/"metaphor"\s*:\s*"([^"]{2,40})"/);
+            if (mm) detectedMetaphor = mm[1];
+          }
+
+          const hasScript = /<script[\s>]/i.test(acc);
+          const hasHtml = /<!doctype\s+html|<html[\s>]|<svg[\s>]/i.test(acc);
+          const stage: AnatomyProgressEvent["stage"] = hasScript
+            ? "interactive"
+            : hasHtml
+              ? "geometry"
+              : "metaphor";
+
+          const now = Date.now();
+          const stageChanged = stage !== lastStage;
+          if (!stageChanged && now - lastEmitAt < 320) return;
+          lastEmitAt = now;
+          lastStage = stage;
+          const label =
+            stage === "interactive"
+              ? "正在编写单一状态物理模型与联动读数…"
+              : stage === "geometry"
+                ? "正在构建 30° 等距机械零件与表盘…"
+                : "正在构思物理机械隐喻与控制面板…";
+          const pct = Math.min(
+            92,
+            stage === "interactive"
+              ? 62 + Math.round(Math.min(30, (acc.length - 3000) / 140))
+              : stage === "geometry"
+                ? 30 + Math.round(Math.min(30, acc.length / 110))
+                : 15 + Math.round(Math.min(14, acc.length / 40)),
+          );
+          onProgress({
+            stage,
+            label,
+            pct: Math.max(14, pct),
+            chars: acc.length,
+            ...(detectedTitle ? { title: detectedTitle } : {}),
+            ...(detectedMetaphor ? { metaphor: detectedMetaphor } : {}),
+          });
+        }
+      : undefined;
 
     const res = await deps.models.callLLM<unknown>(accountId, {
       system: ANATOMY_SYSTEM,
       messages: [{ role: "user", content: userPrompt }],
       json: false,
-      temperature: 0.4,
-      maxTokens: 4_500,
-      preferStrong: true,
+      temperature: 0.38,
+      maxTokens: 3_600,
+      preferFastInteractive: true,
+      ...(handleDelta ? { onDelta: handleDelta } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
       purpose: `anatomy:${nodeId}`,
+    });
+
+    onProgress?.({
+      stage: "sanitize",
+      label: "正在校验沙盒安全并封装独立运行环境…",
+      pct: 96,
+      chars: acc.length,
+      ...(detectedTitle ? { title: detectedTitle } : {}),
+      ...(detectedMetaphor ? { metaphor: detectedMetaphor } : {}),
     });
 
     const parsed = parseAnatomyOutput(res.content);

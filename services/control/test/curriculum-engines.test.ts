@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createAnchorService } from "../src/curriculum/anchors";
 import { createAnatomyService, sanitizeAnatomyHtml } from "../src/curriculum/anatomy";
+import { createGameService, verifyGameHtml } from "../src/curriculum/game";
 import { createCurriculumLearning } from "../src/curriculum/learning";
 import { createOpenmaicService } from "../src/curriculum/openmaic";
 import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
@@ -393,30 +394,109 @@ describe("curriculum whiteboard + anchor grounding", () => {
         ];
       });
       const models = {
-        callLLM: async () => ({
-          content: {
-            title: "量词依赖机械联杆台",
-            metaphor: "双滑轨依赖联杆仪",
-            controlsHint: "拖动 ε 滑块观察 N 指针如何随动",
-            html: '<!doctype html><html><body><svg viewBox="0 0 600 400"><rect x="10" y="10" width="120" height="80"/></svg><script>console.log("ok")</script></body></html>',
-          },
-          model: "codex/gpt-6.2-sol",
-          provider: "magpie",
-          usage: "unknown" as const,
-        }),
+        callLLM: async (_accountId: string, opts: { onDelta?: (chunk: string) => void }) => {
+          const part1 = '```json\n{"title":"量词依赖机械联杆台","metaphor":"双滑轨依赖联杆仪","controlsHint":"拖动 ε 滑块观察 N 指针如何随动"}\n```\n';
+          const part2 = '```html\n<!doctype html><html><body><svg viewBox="0 0 600 400"><rect x="10" y="10" width="120" height="80"/></svg>';
+          const part3 = '<script>const slider = document.querySelector("input"); console.log(slider);</script></body></html>\n```';
+          opts.onDelta?.(part1);
+          opts.onDelta?.(part2);
+          opts.onDelta?.(part3);
+          return {
+            content: part1 + part2 + part3,
+            model: "codex/gpt-6.2-sol",
+            provider: "magpie",
+            usage: "unknown" as const,
+          };
+        },
       } as unknown as ModelService;
 
+      const stages: string[] = [];
       const anatomy = createAnatomyService({ store, models });
-      const res = await anatomy.generate(ACCOUNT_ID, DOSSIER_ID, "U1", {
-        concept: "量词顺序依赖",
-        turnAt,
-      });
+      const res = await anatomy.generate(
+        ACCOUNT_ID,
+        DOSSIER_ID,
+        "U1",
+        {
+          concept: "量词顺序依赖",
+          turnAt,
+        },
+        {
+          onProgress: (ev) => stages.push(ev.stage),
+        },
+      );
       expect(res.artifact.title).toBe("量词依赖机械联杆台");
       expect(res.artifact.html).toContain("<svg");
+      expect(stages).toContain("metaphor");
+      expect(stages).toContain("geometry");
+      expect(stages).toContain("interactive");
+      expect(stages).toContain("sanitize");
 
       const saved = await store.read(ACCOUNT_ID, DOSSIER_ID);
       expect(saved.anatomies?.U1).toHaveLength(1);
       expect(saved.tutor.U1?.[0]?.anatomy?.id).toBe(res.artifact.id);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Game-Anything 实战关卡执行 6 项 ga verify（拦截语法错）并自动 1 轮修复落盘", async () => {
+    const bad = verifyGameHtml(
+      '<!doctype html><html><body><svg></svg><button>run</button><script>const broken = {;</script></body></html>',
+    );
+    expect(bad.passed).toBe(false);
+    expect(bad.checks.find((c) => c.id === "js_syntax")?.ok).toBe(false);
+
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-game-"));
+    try {
+      const { store } = await seedProject(dir);
+      let callCount = 0;
+      const models = {
+        callLLM: async (_accountId: string, opts: { onDelta?: (chunk: string) => void }) => {
+          callCount += 1;
+          if (callCount === 1) {
+            const brokenPart1 = '```json\n{"title":"公理装配厂","tagline":"亲手闭合集合族","mechanic":"点击子集拼装满足补集与并集封闭","objective":"完成 3 关闭包挑战"}\n```\n';
+            const brokenPart2 = '```html\n<!doctype html><html><body><svg viewBox="0 0 600 400"></svg><button id="go">通关</button><button id="rst">重开</button><script>const oops = [;</script></body></html>\n```';
+            opts.onDelta?.(brokenPart1);
+            opts.onDelta?.(brokenPart2);
+            return {
+              content: brokenPart1 + brokenPart2,
+              model: "codex/gpt-6.2-sol",
+              provider: "magpie",
+              usage: "unknown" as const,
+            };
+          }
+          const fixed = [
+            '```json',
+            '{"title":"公理装配厂","tagline":"亲手闭合集合族","mechanic":"点击子集拼装满足补集与并集封闭","objective":"完成 3 关闭包挑战"}',
+            '```',
+            '```html',
+            '<!doctype html><html><body><svg viewBox="0 0 600 400"><rect x="10" y="10" width="120" height="80"/></svg><button id="go">提交</button><button id="rst">重开</button><script>(() => { const state = { win: false, lose: false }; document.getElementById("rst").addEventListener("click", () => { state.win = false; }); document.getElementById("go").addEventListener("click", () => { state.win = true; window.parent.postMessage({ type: "reinlab:game-result", status: "win", score: 3, maxScore: 3 }, "*"); }); })();</script></body></html>',
+            '```',
+          ].join("\n");
+          return {
+            content: fixed,
+            model: "codex/gpt-6.2-sol",
+            provider: "magpie",
+            usage: "unknown" as const,
+          };
+        },
+      } as unknown as ModelService;
+
+      const stages: string[] = [];
+      const gameSvc = createGameService({ store, models });
+      const res = await gameSvc.generate(ACCOUNT_ID, DOSSIER_ID, "U1", {}, {
+        onProgress: (ev) => stages.push(ev.stage),
+      });
+      expect(callCount).toBe(2);
+      expect(res.artifact.verify.passed).toBe(true);
+      expect(res.artifact.verify.score).toBe(6);
+      expect(res.artifact.verify.repaired).toBe(true);
+      expect(res.artifact.html).toContain("reinlab:game-ready");
+      expect(stages).toContain("design");
+      expect(stages).toContain("verify");
+
+      const saved = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(saved.games?.U1).toHaveLength(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

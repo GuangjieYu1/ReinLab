@@ -153,6 +153,8 @@ export interface CallLLMOptions {
   sessionId?: string;
   /** 优先走强推理/高文笔模型（仅在当前所选为 flash 轻模型且网关有可用 Pro 模型时自动升级）。 */
   preferStrong?: boolean;
+  /** 优先走高编码力且真流式秒出字的互动模型（适合 Game-Anything / Anatomy 实时生成）。 */
+  preferFastInteractive?: boolean;
   /** 可选增量流回调；传入且非 json 模式时自动启用 SSE 真流式输出。 */
   onDelta?: (delta: string) => void;
   transport?: ModelTransport;
@@ -895,7 +897,28 @@ export function createModelService(options: ModelServiceOptions): ModelService {
 
     const { entry: baseEntry } = await selectedModel(accountId, sessionId);
     let entry = baseEntry;
-    if (callOptions.preferStrong && entry && /flash/i.test(entry.model)) {
+    if ((callOptions.preferFastInteractive || callOptions.preferStrong) && probeEnabled && !discovered.length) {
+      await probeMagpie().catch(() => false);
+    }
+    if (callOptions.preferFastInteractive && entry) {
+      const fastOrder = [
+        "opencode-go/claude-haiku-5-5",
+        "xiaomi/mimo-v2.6-flash",
+        "codex/gpt-6.2-sol",
+      ];
+      const all = catalog();
+      for (const wanted of fastOrder) {
+        const hit = all.find(
+          (item) =>
+            available(item) &&
+            (item.id === wanted || item.apiModel === wanted || item.id === `magpie:${wanted}` || item.model === wanted),
+        );
+        if (hit) {
+          entry = hit;
+          break;
+        }
+      }
+    } else if (callOptions.preferStrong && entry && /flash/i.test(entry.model)) {
       const strongOrder = [
         "codex/gpt-6.2-sol",
         "opencode-go/kimi-k3.1-pro",

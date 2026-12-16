@@ -3,7 +3,7 @@
 // ReinLab CURR Live Workbench Runtime — ported 1:1 from approved demos/curriculum-v3/app.js
 // Scoped strictly to rootEl (.curr-host), authenticated via LiveCurriculumAdapter, with full destroy() cleanup.
 
-import type { LiveCurriculumAdapter } from "../../../../data/curriculum-live";
+import type { AnatomyProgressInfo, GameProgressInfo, LiveCurriculumAdapter } from "../../../../data/curriculum-live";
 import type { ResumePoint } from "../../../dossier/adapter";
 
 export interface TutorWhiteboardNode {
@@ -48,6 +48,32 @@ export interface TutorAnatomyArtifact {
   createdAt: string;
 }
 
+export interface GameVerifyCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface TutorGameArtifact {
+  id: string;
+  title: string;
+  tagline: string;
+  mechanic: string;
+  objective: string;
+  focusConcept: string;
+  html: string;
+  verify: {
+    passed: boolean;
+    score: number;
+    total: number;
+    checks: GameVerifyCheck[];
+    repaired?: boolean;
+  };
+  model: string;
+  createdAt: string;
+}
+
 export interface CurriculumUiState {
   step: number;
   reach: Record<1 | 2 | 3 | 4, boolean>;
@@ -62,6 +88,7 @@ export interface CurriculumRuntimeHandle {
   switchModel: (id: string) => void;
   askFromWhiteboard: (prompt: string, boardContext?: string) => void;
   buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => void;
+  buildGame: (focusConcept?: string, force?: boolean) => void;
   destroy: () => void;
 }
 
@@ -84,6 +111,16 @@ export interface CurriculumMountOptions {
       concept: string;
       contextText?: string;
       turnAt?: string;
+      progress?: AnatomyProgressInfo | null;
+    } | null,
+  ) => void;
+  onOpenGame?: (
+    state: {
+      artifact: TutorGameArtifact | null;
+      loading: boolean;
+      unitTitle: string;
+      focusConcept?: string;
+      progress?: GameProgressInfo | null;
     } | null,
   ) => void;
   onLoaded?: () => void;
@@ -3463,6 +3500,46 @@ function renderV04() {
       if (item?.whiteboard) opts.onOpenWhiteboard?.(item.whiteboard);
       return;
     }
+    const anatTrayBtn = e.target.closest('.curr-mt-anat-btn');
+    if (anatTrayBtn) {
+      e.preventDefault();
+      const anats = Array.isArray(S.project?.anatomies?.[S.nodeId]) ? S.project.anatomies[S.nodeId] : [];
+      if (anats.length === 1) {
+        const a = anats[0];
+        opts.onOpenAnatomy?.({
+          artifact: a,
+          loading: false,
+          concept: a.concept,
+          turnAt: a.turnAt || undefined,
+        });
+        return;
+      }
+      const pop = $('#curr-mt-anat-pop', v);
+      if (pop) {
+        const willOpen = pop.hidden;
+        pop.hidden = !willOpen;
+        anatTrayBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      }
+      return;
+    }
+    const anatTrayItem = e.target.closest('.curr-mt-anat-item');
+    if (anatTrayItem) {
+      e.preventDefault();
+      const anats = Array.isArray(S.project?.anatomies?.[S.nodeId]) ? S.project.anatomies[S.nodeId] : [];
+      const found = anats.find(a => a.id === anatTrayItem.dataset.aid) || anats[Number(anatTrayItem.dataset.ai)];
+      const pop = $('#curr-mt-anat-pop', v);
+      if (pop) pop.hidden = true;
+      $('.curr-mt-anat-btn', v)?.setAttribute('aria-expanded', 'false');
+      if (found) {
+        opts.onOpenAnatomy?.({
+          artifact: found,
+          loading: false,
+          concept: found.concept,
+          turnAt: found.turnAt || undefined,
+        });
+      }
+      return;
+    }
     const anatOpen = e.target.closest('.curr-an-open');
     if (anatOpen) {
       e.preventDefault();
@@ -3573,6 +3650,10 @@ function renderLessonsPanel() {
       ${cur && curGs !== 'succeeded'
         ? `<button class="curr-btn curr-solid" id="curr-gen-lesson" ${['queued', 'running'].includes(curGs) || !maicOk ? 'disabled' : ''} title="${maicOk ? '' : 'OpenMAIC 未在线'}">
             ${['queued', 'running'].includes(curGs) ? '生成中…' : curGs === 'failed' ? '重试生成当前节' : '生成当前节微课'}</button>` : ''}
+      ${n.status !== 'locked' ? (() => {
+        const gCount = Array.isArray(p.games?.[n.id]) ? p.games[n.id].length : 0;
+        return `<button class="curr-btn curr-game-entry" id="curr-open-game"><span>▶ 实战沙盒关卡${gCount ? ` (${gCount})` : ''}</span><small>GAME-ANYTHING · 考前闯关</small></button>`;
+      })() : ''}
       ${n.status !== 'locked' ? `<button class="curr-btn curr-exam-entry curr-exam-gate" id="curr-open-exam"><span>严格验收 →</span><small>EXAM GATE · 伴学隔离</small></button>` : ''}
     </div>`;
 
@@ -3599,6 +3680,21 @@ function renderLessonsPanel() {
   $('#curr-queue-start', box)?.addEventListener('click', () => runGenQueue());
   $('#curr-queue-stop', box)?.addEventListener('click', () => {
     if (S.genQueue) { S.genQueue.stop = true; toast('队列将在当前节结束后停止（当前节在服务端继续完成）'); renderLessonsPanel(); }
+  });
+  $('#curr-open-game', box)?.addEventListener('click', () => {
+    const saved = Array.isArray(p.games?.[n.id]) ? p.games[n.id] : [];
+    if (saved.length > 0) {
+      const latest = saved[saved.length - 1];
+      opts.onOpenGame?.({
+        artifact: latest,
+        loading: false,
+        unitTitle: `${n.id} · ${n.title}`,
+        focusConcept: latest.focusConcept,
+        progress: null,
+      });
+    } else {
+      void buildGame('', false);
+    }
   });
   $('#curr-open-exam', box)?.addEventListener('click', () => openExam());
 }
@@ -3744,7 +3840,7 @@ function renderV04Stage() {
   if (!p || !n) return;
   hideSelTool();
   syncShellFlags();
-  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); renderExam(stage, p, n); return; }
+  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); opts.onOpenGame?.(null); renderExam(stage, p, n); return; }
   const lesson = curLesson(n);
   if (!lesson) {
     stage.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box">
@@ -3806,9 +3902,17 @@ function renderV04Stage() {
       <div class="curr-anchor">
         <span class="curr-anchor-tag">原书锚点</span>
         <span class="curr-anchor-text" title="${esc(lesson.anchor || '')}">${lesson.anchor ? renderAnchorHtml(lesson.anchor) : '<em>本节未标注材料锚点</em>'}</span>
+        ${(() => {
+          const ap = n.anchors || null;
+          const cnt = ap
+            ? (ap.textbookAnchors?.length || 0) + (ap.repoAnchors?.length || 0) + (ap.videoAnchors?.length || 0)
+            : 0;
+          return `<button class="curr-anchor-btn curr-anchor-inspect" id="curr-anchor-inspect" title="查看从 02 藏书真实抽取的 PDF 原文页码、GitHub 代码行段与视频切片">${cnt ? `真实原文 (${cnt})` : '抽取真实原文'}</button>`;
+        })()}
         ${lesson.anchor ? `<button class="curr-anchor-btn" id="curr-anchor-ask">按锚点精讲 ↗</button>` : ''}
       </div>
     </div>
+    <div class="curr-anchor-pop" id="curr-anchor-pop" hidden></div>
     ${genRunning ? `
     <div class="curr-stage-genbar">
       <div class="curr-genbar-top">
@@ -3833,6 +3937,9 @@ function renderV04Stage() {
   $('#curr-retry-gen', stage)?.addEventListener('click', () => generateLesson(lesson));
   $('#curr-anchor-ask', stage)?.addEventListener('click', () => {
     askTutor('breakdown', `请结合本节的材料锚点「${lesson.anchor}」，精讲第 ${lesson.no} 节《${lesson.title}》的核心内容：先指出该锚点在材料中讲了什么，再串起本节要点。`);
+  });
+  $('#curr-anchor-inspect', stage)?.addEventListener('click', () => {
+    toggleAnchorPopover(stage, p, n, lesson);
   });
   $('#curr-notes-btn', stage)?.addEventListener('click', () => { NOTES.open = !NOTES.open; renderNotes(); });
   if (hasSlides) {
@@ -4559,12 +4666,176 @@ function renderNotes() {
   }));
 }
 
-// ── 伴学：已挂载材料绿灯条 + 回复中材料编号直弹实物预览 ──
+// ── 伴学：已挂载材料绿灯条 + 单元已生成原理机收纳入口 + 回复中材料编号直弹实物预览 ──
 function tutorMountsHtml(p, n) {
   const ids = new Set((p.materials || []).map(m => m.id));
   const bound = [...new Set(n.boundMaterials || [])].filter(id => ids.has(id)).sort();
-  if (!bound.length) return '<span class="curr-mt-refs-k">依据</span><em>本单元未挂载材料</em>';
-  return `<span class="curr-mt-refs-k">依据</span>${bound.map(id => `<button class="curr-mref curr-mt-ref" data-mid="${esc(id)}" title="打开 ${esc(id)} 实物预览">${esc(id)}</button>`).join('')}`;
+  const anats = Array.isArray(p.anatomies?.[n.id]) ? p.anatomies[n.id] : [];
+  const matsHtml = bound.length
+    ? `<span class="curr-mt-refs-k">依据</span>${bound.map(id => `<button class="curr-mref curr-mt-ref" data-mid="${esc(id)}" title="打开 ${esc(id)} 实物预览">${esc(id)}</button>`).join('')}`
+    : '<span class="curr-mt-refs-k">依据</span><em>本单元未挂载材料</em>';
+  if (!anats.length) return matsHtml;
+  const anatTip = anats.length === 1
+    ? `直接打开已保存的互动原理机：${anats[0].title}`
+    : `查看本单元已保存的 ${anats.length} 台互动原理剖面机`;
+  const listHtml = anats.length > 1
+    ? `<div class="curr-mt-anat-pop" id="curr-mt-anat-pop" hidden>
+        <div class="curr-mt-anat-pop-hd">本单元已存原理机（${anats.length}）</div>
+        ${anats.slice().reverse().map((a, idx) => `
+          <button type="button" class="curr-mt-anat-item" data-aid="${esc(a.id)}" data-ai="${anats.length - 1 - idx}">
+            <b>${esc(a.title)}</b>
+            <small>${esc(a.metaphor || a.concept)}</small>
+          </button>`).join('')}
+      </div>`
+    : '';
+  return `${matsHtml}<span class="curr-mt-anat-wrap"><button type="button" class="curr-mt-anat-btn" aria-expanded="false" title="${esc(anatTip)}">⚙ 原理机 (${anats.length})</button>${listHtml}</span>`;
+}
+
+let anchorFetchBusy = false;
+function fmtSecMmSs(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function renderAnchorPopoverBody(pop, p, n, lesson) {
+  const pack = n.anchors || null;
+  const tbs = pack?.textbookAnchors || [];
+  const repos = pack?.repoAnchors || [];
+  const vids = pack?.videoAnchors || [];
+  const warns = pack?.warnings || [];
+  const total = tbs.length + repos.length + vids.length;
+
+  const tbHtml = tbs.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind">原书摘录</span>
+        <b>${esc(a.sourceTitle || a.materialId)}</b>
+        ${a.pageRange ? `<span class="curr-ap-loc">P.${a.pageRange[0]}–${a.pageRange[1]}</span>` : '<span class="curr-ap-loc">本地书摘</span>'}
+      </header>
+      ${a.sectionTitle ? `<div class="curr-ap-sub">${esc(a.sectionTitle)}</div>` : ''}
+      <pre class="curr-ap-excerpt">${esc(a.verbatimExcerpt || '')}</pre>
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="tb" data-ap-i="${i}">引用此段问导师 ↗</button>
+        ${a.materialId ? `<button type="button" class="curr-ap-ghost" data-ap-mid="${esc(a.materialId)}">查看材料 ${esc(a.materialId)}</button>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const repoHtml = repos.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind" data-k="repo">原始代码</span>
+        <b>${esc(a.repo)} · ${esc(a.filePath)}</b>
+        <span class="curr-ap-loc">L${a.lineRange?.[0] ?? 1}–${a.lineRange?.[1] ?? 1}</span>
+      </header>
+      ${a.symbolNotes ? `<div class="curr-ap-sub">${esc(a.symbolNotes)}</div>` : ''}
+      <pre class="curr-ap-excerpt curr-ap-code">${esc(a.verbatimCode || '')}</pre>
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="repo" data-ap-i="${i}">引用代码问导师 ↗</button>
+        ${a.url ? `<a class="curr-ap-ghost" href="${esc(a.url)}" target="_blank" rel="noopener">GitHub 原文 ↗</a>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const vidHtml = vids.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind" data-k="vid">视频切片</span>
+        <b>${esc(a.sourceTitle || a.videoId)}</b>
+        <span class="curr-ap-loc">${fmtSecMmSs(a.startSec)}–${fmtSecMmSs(a.endSec)}</span>
+      </header>
+      ${a.keyTakeaway ? `<div class="curr-ap-sub">${esc(a.keyTakeaway)}</div>` : ''}
+      ${a.transcriptSnippet ? `<pre class="curr-ap-excerpt">${esc(a.transcriptSnippet)}</pre>` : ''}
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="vid" data-ap-i="${i}">引用此段问导师 ↗</button>
+        ${a.url ? `<a class="curr-ap-ghost" href="${esc(a.url)}" target="_blank" rel="noopener">跳转时间点 ↗</a>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const warnHtml = warns.length
+    ? `<div class="curr-ap-warns"><b>未抽到项说明（绝不虚构）</b><ul>${warns.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+    : '';
+
+  pop.innerHTML = `
+    <header class="curr-ap-head">
+      <div>
+        <span class="curr-ap-kicker">SOURCE ANCHORS · ${esc(n.id)}</span>
+        <b>本单元真实材料原文锚点</b>
+        <small>${pack?.extractedAt ? `已于 ${fmtDate(pack.extractedAt)} ${fmtTime(pack.extractedAt)} 核验 · 共 ${total} 条` : '直接从 02 藏书 PDF / GitHub / 视频字幕抽取，禁止模型编造'}</small>
+      </div>
+      <div class="curr-ap-hd-acts">
+        <button type="button" class="curr-ap-refresh" id="curr-ap-refresh" ${anchorFetchBusy ? 'disabled' : ''}>${anchorFetchBusy ? '正在抽取原文…' : (pack ? '↻ 重新抽取' : '抽取真实原文')}</button>
+        <button type="button" class="curr-ap-close" id="curr-ap-close" aria-label="关闭原文锚点">×</button>
+      </div>
+    </header>
+    <div class="curr-ap-body">
+      ${anchorFetchBusy ? `<div class="curr-ap-empty">正在读取本单元挂载的 02 藏书（PDF 页码 / GitHub 源码 / 视频字幕）…</div>`
+        : total ? `${tbHtml}${repoHtml}${vidHtml}${warnHtml}`
+        : `<div class="curr-ap-empty">
+            <p>${pack ? '本单元挂载的材料未命中可公开拉取的逐字片段（见下方说明）。' : '尚未为本单元抽取真实原文锚点。点击右上角或下方按钮直接从 02 藏书抽取。'}</p>
+            ${!pack ? `<button type="button" class="curr-ap-primary" id="curr-ap-extract-now">从 02 藏书抽取真实原文</button>` : ''}
+          </div>${warnHtml}`}
+    </div>`;
+
+  const triggerExtract = async (force) => {
+    if (anchorFetchBusy) return;
+    anchorFetchBusy = true;
+    renderAnchorPopoverBody(pop, p, n, lesson);
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anchors`, { force: !!force });
+      if (r.project && S.project?.id === r.project.id) S.project = r.project;
+      const updatedNode = curNode() || n;
+      if (r.anchors && updatedNode) updatedNode.anchors = r.anchors;
+      const btn = $('#curr-anchor-inspect');
+      const ap = updatedNode?.anchors;
+      const cnt = ap ? (ap.textbookAnchors?.length || 0) + (ap.repoAnchors?.length || 0) + (ap.videoAnchors?.length || 0) : 0;
+      if (btn) btn.textContent = cnt ? `真实原文 (${cnt})` : '真实原文 (0)';
+      renderAnchorPopoverBody(pop, S.project || p, updatedNode, lesson);
+    } catch (err) {
+      toast(`原文锚点抽取失败：${err.message}`, 'error');
+      renderAnchorPopoverBody(pop, S.project || p, curNode() || n, lesson);
+    } finally {
+      anchorFetchBusy = false;
+      renderAnchorPopoverBody(pop, S.project || p, curNode() || n, lesson);
+    }
+  };
+
+  $('#curr-ap-close', pop)?.addEventListener('click', () => { pop.hidden = true; });
+  $('#curr-ap-refresh', pop)?.addEventListener('click', () => void triggerExtract(!!pack));
+  $('#curr-ap-extract-now', pop)?.addEventListener('click', () => void triggerExtract(false));
+  $$('[data-ap-mid]', pop).forEach(b => b.addEventListener('click', () => {
+    pop.hidden = true;
+    openEvidence(b.dataset.apMid);
+  }));
+  $$('[data-ap-ask]', pop).forEach(b => b.addEventListener('click', () => {
+    const kind = b.dataset.apAsk;
+    const idx = Number(b.dataset.apI);
+    let qText = '';
+    if (kind === 'tb' && tbs[idx]) {
+      const a = tbs[idx];
+      const pgLabel = a.pageRange ? `第 ${a.pageRange[0]}–${a.pageRange[1]} 页` : '本地书摘';
+      qText = `请精讲《${a.sourceTitle}》（${pgLabel}${a.sectionTitle ? ` · ${a.sectionTitle}` : ''}）中的这段原书摘录，并结合第 ${lesson.no} 节《${lesson.title}》拆解关键推导与直觉：\n\n「${String(a.verbatimExcerpt || '').slice(0, 420)}」`;
+    } else if (kind === 'repo' && repos[idx]) {
+      const a = repos[idx];
+      qText = `请逐行拆解仓库 ${a.repo} 的 ${a.filePath}（L${a.lineRange?.[0]}–${a.lineRange?.[1]}）这段原始代码如何实现本节机制，并指出最容易写错的边界条件：\n\n\`\`\`\n${String(a.verbatimCode || '').slice(0, 480)}\n\`\`\``;
+    } else if (kind === 'vid' && vids[idx]) {
+      const a = vids[idx];
+      qText = `请结合视频《${a.sourceTitle}》(${fmtSecMmSs(a.startSec)}–${fmtSecMmSs(a.endSec)}) 这段讲授要点，帮我核对直觉并给一个反例检验：\n\n「${String(a.transcriptSnippet || a.keyTakeaway || '').slice(0, 400)}」`;
+    }
+    if (!qText) return;
+    pop.hidden = true;
+    setTutorCollapsed(false);
+    askTutor('breakdown', qText);
+  }));
+}
+
+function toggleAnchorPopover(stage, p, n, lesson) {
+  const pop = $('#curr-anchor-pop', stage);
+  if (!pop) return;
+  if (!pop.hidden) {
+    pop.hidden = true;
+    return;
+  }
+  pop.hidden = false;
+  renderAnchorPopoverBody(pop, p, n, lesson);
 }
 
 // 页边批注本：单色线性图标
@@ -4688,7 +4959,7 @@ function renderTutorBody() {
             ${m.whiteboard.reason ? `<p class="curr-wb-card-why">${esc(m.whiteboard.reason)}</p>` : ''}
             <div class="curr-wb-card-foot">
               <span>${m.whiteboard.nodes?.length || 0} 节点 · ${m.whiteboard.edges?.length || 0} 连线</span>
-              <button type="button" class="curr-wb-open" data-ti="${i}">重放 Excalidraw 板书 ↗</button>
+              <button type="button" class="curr-wb-open" data-ti="${i}">打开板书 ↗</button>
             </div>
           </div>` : ''}
         ${m.anatomy ? `
@@ -5505,7 +5776,13 @@ function renderExam() {
         ${gr.nudge ? `<div class="curr-ink-nudge"><small>考官点拨 · 关键反例</small>${renderRichMd(gr.nudge)}</div>` : ''}
         ${gr.prescription ? `<div class="curr-ink-rx"><small>补课处方</small>${renderRichMd(gr.prescription)}</div>` : ''}
         ${(gr.weakPoints || []).length ? `<div class="curr-ink-weak"><b>薄弱点</b>${gr.weakPoints.map(w => `<span>${esc(w)}</span>`).join('')}</div>` : ''}
-        <div class="curr-ink-review">${gr.review && gr.review !== gr.prescription ? `<span>${esc(gr.review)}</span>` : '<span></span>'}<button class="curr-ink-back" data-no="${esc(reviewNo || S.lessonIdx || '')}">返回${reviewNo ? `第 ${esc(reviewNo)} 节` : ''}微课复习 ↗</button></div>
+        <div class="curr-ink-review">
+          ${gr.review && gr.review !== gr.prescription ? `<span>${esc(gr.review)}</span>` : '<span></span>'}
+          <span class="curr-ink-acts">
+            <button class="curr-ink-tutor" data-qi="${qi}" data-no="${esc(reviewNo || S.lessonIdx || '')}">带错因去伴学画图复盘 ↗</button>
+            <button class="curr-ink-back" data-no="${esc(reviewNo || S.lessonIdx || '')}">返回${reviewNo ? `第 ${esc(reviewNo)} 节` : ''}微课复习 ↗</button>
+          </span>
+        </div>
       </div>` : ''}
     </article>`;
   };
@@ -5639,6 +5916,25 @@ function renderExam() {
     renderV04();
   };
   $$('.curr-ink-back', room).forEach(b => b.addEventListener('click', () => backTo(b.dataset.no)));
+  $$('.curr-ink-tutor', room).forEach(b => b.addEventListener('click', () => {
+    const qi = Number(b.dataset.qi);
+    const q = qs[qi];
+    const gr = q ? gradeOf(q) : null;
+    backTo(b.dataset.no);
+    setTutorCollapsed(false);
+    if (!q || !gr) return;
+    const errLabel = XM_ERR[gr.errorType]?.[0] || gr.errorType || '理解偏差';
+    const weakList = (gr.weakPoints || []).join('、');
+    const parts = [
+      `我在单元《${n.title}》结课考第 ${qi + 1} 题得了 ${gr.score}/${gr.max} 分（错因类型：${errLabel}）。`,
+      `原题摘要：${String(q.prompt || '').replace(/\s+/g, ' ').slice(0, 160)}`,
+      weakList ? `考官标出的薄弱点：${weakList}` : '',
+      gr.nudge ? `考官反例点拨：${gr.nudge}` : '',
+      gr.prescription ? `补课处方：${gr.prescription}` : '',
+      '请先直接戳破我这道题最关键的误区，并主动在左侧展开一张互动白板，把「我容易犯的错路 vs 正确机制/推导链」对照画出来。',
+    ].filter(Boolean);
+    setTimeout(() => askTutor('breakdown', parts.join('\n')), 60);
+  }));
   $('#curr-exam-weak', room)?.addEventListener('click', (e) => backTo(e.currentTarget.dataset.no));
   $('#curr-exam-next', room)?.addEventListener('click', () => {
     examTimerStop();
@@ -5842,35 +6138,117 @@ async function buildAnatomy(concept, contextText, turnAt, force, turnIdx) {
   const p = S.project;
   const n = curNode();
   if (!p || !n || !concept) return;
+  let lastProgress: AnatomyProgressInfo = {
+    stage: 'metaphor',
+    label: '构思物理隐喻与等距零件…',
+    pct: 10,
+    chars: 0,
+  };
   opts.onOpenAnatomy?.({
     artifact: null,
     loading: true,
     concept,
     contextText,
     turnAt,
+    progress: lastProgress,
   });
   try {
-    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anatomy`, {
+    const payload = {
       concept,
       contextText: contextText || undefined,
       turnAt: turnAt || undefined,
       force: !!force,
-    });
+    };
+    const r =
+      typeof opts.adapter?.anatomyStream === 'function'
+        ? await opts.adapter.anatomyStream(n.id, payload, {
+            onProgress: (info) => {
+              if (destroyed) return;
+              lastProgress = info;
+              opts.onOpenAnatomy?.({
+                artifact: null,
+                loading: true,
+                concept,
+                contextText,
+                turnAt,
+                progress: info,
+              });
+            },
+          })
+        : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anatomy`, payload);
+    if (destroyed) return;
     if (r.project && S.project?.id === r.project.id) S.project = r.project;
     const artifact = r.artifact || null;
     if (artifact && Number.isInteger(turnIdx) && S.tutorHistory[turnIdx]) {
       S.tutorHistory[turnIdx].anatomy = artifact;
       if (S.nodeId === n.id) renderTutorBody();
     }
+    const mt = $('#curr-tutor-mounts');
+    if (mt && S.project && S.nodeId === n.id) {
+      mt.innerHTML = tutorMountsHtml(S.project, curNode() || n);
+    }
     opts.onOpenAnatomy?.(
       artifact
-        ? { artifact, loading: false, concept: artifact.concept, contextText, turnAt }
+        ? { artifact, loading: false, concept: artifact.concept, contextText, turnAt, progress: null }
         : null,
     );
     refreshHealth();
   } catch (e) {
     opts.onOpenAnatomy?.(null);
     toast(`原理剖面机生成失败：${e.message}`, 'error');
+  }
+}
+
+async function buildGame(focusConcept, force) {
+  const p = S.project;
+  const n = curNode();
+  if (!p || !n) return;
+  const unitTitle = `${n.id} · ${n.title}`;
+  opts.onOpenGame?.({
+    artifact: null,
+    loading: true,
+    unitTitle,
+    focusConcept: focusConcept || undefined,
+    progress: {
+      stage: 'design',
+      label: '正在将单元核心规则转译为实战游戏机制…',
+      pct: 10,
+      chars: 0,
+    },
+  });
+  try {
+    const payload = {
+      focusConcept: focusConcept || undefined,
+      force: !!force,
+    };
+    const r =
+      typeof opts.adapter?.gameStream === 'function'
+        ? await opts.adapter.gameStream(n.id, payload, {
+            onProgress: (info) => {
+              if (destroyed) return;
+              opts.onOpenGame?.({
+                artifact: null,
+                loading: true,
+                unitTitle,
+                focusConcept: focusConcept || undefined,
+                progress: info,
+              });
+            },
+          })
+        : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/game`, payload);
+    if (destroyed) return;
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    const artifact = r.artifact || null;
+    if (S.step === 4 && S.nodeId === n.id) renderLessonsPanel();
+    opts.onOpenGame?.(
+      artifact
+        ? { artifact, loading: false, unitTitle, focusConcept: artifact.focusConcept, progress: null }
+        : null,
+    );
+    refreshHealth();
+  } catch (e) {
+    opts.onOpenGame?.(null);
+    toast(`实战关卡编译失败：${e.message}`, 'error');
   }
 }
 
@@ -5883,7 +6261,7 @@ function goStep(step) {
     toast('此阶段尚未解锁');
     return;
   }
-  if (step !== 4) { opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); }
+  if (step !== 4) { opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); opts.onOpenGame?.(null); }
   S.step = step;
   if (step === 4 && !S.nodeId && p.nodes?.length) S.nodeId = (p.nodes.find(n => n.status !== 'locked') || p.nodes[0]).id;
   renderAll();
@@ -5929,6 +6307,10 @@ return {
   buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => {
     if (destroyed) return;
     void buildAnatomy(concept, contextText, turnAt, force);
+  },
+  buildGame: (focusConcept?: string, force?: boolean) => {
+    if (destroyed) return;
+    void buildGame(focusConcept, force);
   },
   destroy() {
   destroyed = true;

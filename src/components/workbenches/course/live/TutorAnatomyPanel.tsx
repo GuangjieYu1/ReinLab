@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { AnatomyProgressInfo } from '../../../../data/curriculum-live';
 import type { TutorAnatomyArtifact } from './runtime';
+
+const ANATOMY_STAGES: Array<{ id: AnatomyProgressInfo['stage']; step: string; name: string }> = [
+  { id: 'metaphor', step: '01', name: '构思物理隐喻' },
+  { id: 'geometry', step: '02', name: '构建等距零件' },
+  { id: 'interactive', step: '03', name: '装配联动读数' },
+  { id: 'sanitize', step: '04', name: '沙盒校验封装' },
+];
 
 /** 兜底把未包 IIFE 的内联 <script> 包进独立作用域，避免旧记录里 const top/name/status 与 window 冲突。 */
 function isolateInlineScripts(html: string): string {
@@ -20,6 +28,7 @@ interface TutorAnatomyPanelProps {
   artifact: TutorAnatomyArtifact | null;
   loading?: boolean;
   concept?: string;
+  progress?: AnatomyProgressInfo | null;
   onClose: () => void;
   onRegenerate?: () => void;
   onAskFollowUp: (prompt: string, boardContext: string) => void;
@@ -29,6 +38,7 @@ export default function TutorAnatomyPanel({
   artifact,
   loading = false,
   concept = '',
+  progress = null,
   onClose,
   onRegenerate,
   onAskFollowUp,
@@ -65,13 +75,13 @@ export default function TutorAnatomyPanel({
       <header className="curr-wb-bar">
         <div className="curr-wb-title">
           <span className="curr-wb-kicker">ANATOMY 原理机</span>
-          <b title={artifact?.title || concept}>
-            {artifact?.title || (loading ? '正在构建等距机械剖面装置…' : '原理剖面机')}
+          <b title={artifact?.title || progress?.title || concept}>
+            {artifact?.title || progress?.title || (loading ? '正在构建等距机械剖面装置…' : '原理剖面机')}
           </b>
           {loading ? (
             <span className="curr-wb-live-pill">
               <i aria-hidden="true" />
-              正在编译物理模型与等距 SVG…
+              {progress?.label || '正在编译物理模型与等距 SVG…'}
             </span>
           ) : artifact?.metaphor ? (
             <small title={artifact.metaphor}>隐喻：{artifact.metaphor}</small>
@@ -113,8 +123,30 @@ export default function TutorAnatomyPanel({
         {loading ? (
           <div className="curr-an-loading">
             <div className="curr-an-gear" aria-hidden="true">⚙</div>
-            <b>正在构建 Anatomy 互动原理剖面机</b>
-            <p>{concept || '将当前概念转译为可拨动的桌面等距机械仪器（约 15–30 秒）…'}</p>
+            <b>{progress?.title || '正在构建 Anatomy 互动原理剖面机'}</b>
+            <p>{progress?.metaphor || concept || '将当前概念转译为可拨动的桌面等距机械仪器…'}</p>
+            <div className="curr-an-steps" role="list" aria-label="原理机编译进度">
+              {ANATOMY_STAGES.map((st, idx) => {
+                const activeIdx = Math.max(0, ANATOMY_STAGES.findIndex((x) => x.id === (progress?.stage || 'metaphor')));
+                const state = idx < activeIdx ? 'done' : idx === activeIdx ? 'active' : 'wait';
+                return (
+                  <div key={st.id} className="curr-an-step" data-s={state} role="listitem">
+                    <span className="curr-an-step-no">{state === 'done' ? '✓' : st.step}</span>
+                    <span>{st.name}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="curr-an-rail" aria-hidden="true">
+              <span style={{ width: `${Math.max(8, Math.min(99, progress?.pct ?? 12))}%` }} />
+            </div>
+            <div className="curr-an-stat">
+              <span>{progress?.label || '构思物理隐喻与控件…'}</span>
+              <span>
+                {progress?.chars ? `已生成 ${progress.chars} 字符` : 'SSE 流式编译中'}
+                {progress?.pct ? ` · ${progress.pct}%` : ''}
+              </span>
+            </div>
           </div>
         ) : artifact ? (
           <iframe

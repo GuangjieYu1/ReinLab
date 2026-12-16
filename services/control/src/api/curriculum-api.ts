@@ -24,6 +24,7 @@ import type {
 } from "../curriculum/types";
 import type { AnchorService } from "../curriculum/anchors";
 import type { AnatomyService } from "../curriculum/anatomy";
+import type { GameService } from "../curriculum/game";
 import type { BackgroundProfiler } from "../curriculum/profiler";
 import { lensSpecOf } from "../curriculum/profiler";
 import type { CurriculumLearningService } from "../curriculum/learning";
@@ -70,6 +71,8 @@ export interface CurriculumApiOptions {
   profiler?: BackgroundProfiler;
   /** Anatomy 等距互动原理剖面机生成器。 */
   anatomy?: AnatomyService;
+  /** Game-Anything 单元实战微游戏生成器。 */
+  game?: GameService;
   /** 真实服务注入；缺省用 `!!swarm`。 */
   swarmReady?: () => boolean | Promise<boolean>;
 }
@@ -567,6 +570,177 @@ export function registerCurriculumApi(
           force: body.force === true,
         }),
       );
+    });
+
+    app.post("/v1/curriculum/dossiers/:id/nodes/:nodeId/anatomy/stream", async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const nodeId = c.req.param("nodeId");
+      const encoder = new TextEncoder();
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          let closed = false;
+          const send = (event: string, data: unknown) => {
+            if (closed) return;
+            try {
+              controller.enqueue(
+                encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+              );
+            } catch {
+              closed = true;
+            }
+          };
+          const heartbeat = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closed = true;
+            }
+          }, 8_000);
+          try {
+            const result = await anatomy.generate(
+              accountId,
+              dossierId,
+              nodeId,
+              {
+                concept: typeof body.concept === "string" ? body.concept : "",
+                contextText: typeof body.contextText === "string" ? body.contextText : undefined,
+                turnAt: typeof body.turnAt === "string" ? body.turnAt : undefined,
+                force: body.force === true,
+              },
+              {
+                onProgress: (ev) => send("progress", ev),
+              },
+            );
+            send("done", result);
+          } catch (error) {
+            const message =
+              error instanceof ApiFailure
+                ? error.message
+                : error instanceof Error
+                  ? error.message
+                  : "原理剖面机生成失败，请重试。";
+            send("error", { message });
+          } finally {
+            clearInterval(heartbeat);
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
+    });
+  }
+
+  if (options.game) {
+    const game = options.game;
+    app.post("/v1/curriculum/dossiers/:id/nodes/:nodeId/game", async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await game.generate(accountId, dossierId, c.req.param("nodeId"), {
+          focusConcept: typeof body.focusConcept === "string" ? body.focusConcept : undefined,
+          force: body.force === true,
+        }),
+      );
+    });
+
+    app.post("/v1/curriculum/dossiers/:id/nodes/:nodeId/game/stream", async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const nodeId = c.req.param("nodeId");
+      const encoder = new TextEncoder();
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          let closed = false;
+          const send = (event: string, data: unknown) => {
+            if (closed) return;
+            try {
+              controller.enqueue(
+                encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+              );
+            } catch {
+              closed = true;
+            }
+          };
+          const heartbeat = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closed = true;
+            }
+          }, 8_000);
+          try {
+            const result = await game.generate(
+              accountId,
+              dossierId,
+              nodeId,
+              {
+                focusConcept: typeof body.focusConcept === "string" ? body.focusConcept : undefined,
+                force: body.force === true,
+              },
+              {
+                onProgress: (ev) => send("progress", ev),
+                signal: c.req.raw.signal,
+              },
+            );
+            send("done", result);
+          } catch (error) {
+            const message =
+              error instanceof ApiFailure
+                ? error.message
+                : error instanceof Error
+                  ? error.message
+                  : "实战关卡生成失败，请稍后重试。";
+            send("error", { message });
+          } finally {
+            clearInterval(heartbeat);
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
     });
   }
 

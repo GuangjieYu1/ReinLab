@@ -51,6 +51,7 @@ import { createCurriculumLearning } from "./curriculum/learning";
 import { createAnchorService } from "./curriculum/anchors";
 import { createBackgroundProfiler } from "./curriculum/profiler";
 import { createAnatomyService } from "./curriculum/anatomy";
+import { createGameService } from "./curriculum/game";
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -536,6 +537,10 @@ const curriculumAnatomy = createAnatomyService({
   store: curriculumStore,
   models: curriculumModels,
 });
+const curriculumGame = createGameService({
+  store: curriculumStore,
+  models: curriculumModels,
+});
 const curriculumLearning = createCurriculumLearning({
   store: curriculumStore,
   models: curriculumModels,
@@ -637,6 +642,7 @@ const app = await createApp({
     anchors: curriculumAnchors,
     profiler: curriculumProfiler,
     anatomy: curriculumAnatomy,
+    game: curriculumGame,
   },
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },

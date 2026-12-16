@@ -841,8 +841,8 @@
 .curr-host .curr-stage-openlink{margin-left:0}
 
 /* 底栏：页码轨 + 原书锚点 */
-.curr-host .curr-stage-foot{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;border-top:1px solid var(--rh-line);background:var(--rh-paper);min-width:0}
-.curr-host .curr-stage-trail{border-top:0;padding:7px 12px;gap:3px;border-right:1px solid var(--rh-line);min-width:0}
+.curr-host .curr-stage-foot{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;border-top:1px solid var(--rh-line);background:var(--rh-paper);min-width:0}
+.curr-host .curr-stage-trail{border-top:0;padding:6px 12px;gap:3px;border-bottom:1px solid var(--rh-line-2);min-width:0}
 .curr-host .curr-trail-dot{width:20px;height:18px;padding:0;display:grid;place-items:center}
 .curr-host .curr-trail-dot span{font:600 9px/1 var(--rh-f-mono);color:var(--rh-ink-4)}
 .curr-host .curr-trail-dot[data-seen="1"] span{color:var(--rh-ink-2)}
@@ -3591,3 +3591,199 @@
 }
 .curr-host .curr-lpm-insights button{border:0;background:none;color:#8a857a;cursor:pointer;font-weight:700}
 .curr-host .curr-lpm-insights button:hover{color:#dc2626}
+
+/* ── Anatomy 4-Stage SSE 进度条 · 单元原理机收纳 · 考场错题复盘按钮 · 真实原文锚点浮层 ── */
+.curr-host .curr-an-loading{max-width:480px;width:calc(100% - 32px)}
+.curr-host .curr-an-steps{
+  width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:6px;
+}
+.curr-host .curr-an-step{
+  display:grid;gap:3px;justify-items:center;padding:6px 4px;border:1px solid #d4cfc2;
+  background:#f7f5ee;color:#8a857a;font:600 10.5px/1.2 var(--rh-f-ui);
+}
+.curr-host .curr-an-step-no{font:700 10px/1 var(--rh-f-mono)}
+.curr-host .curr-an-step[data-s="active"]{border-color:#ff5500;background:#fff1eb;color:#18181b}
+.curr-host .curr-an-step[data-s="active"] .curr-an-step-no{color:#ff5500}
+.curr-host .curr-an-step[data-s="done"]{border-color:#18181b;background:#18181b;color:#faf9f5}
+.curr-host .curr-an-step[data-s="done"] .curr-an-step-no{color:#86efac}
+.curr-host .curr-an-rail{
+  width:100%;height:5px;background:#e6e1d3;border:1px solid #18181b;overflow:hidden;
+}
+.curr-host .curr-an-rail>span{
+  display:block;height:100%;background:#ff5500;transition:width 260ms ease;
+}
+.curr-host .curr-an-stat{
+  width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font:500 10.5px/1.2 var(--rh-f-mono);color:#5a564c;
+}
+
+.curr-host .curr-mt-head{position:relative;z-index:25}
+.curr-host .curr-mt-refs{position:relative;overflow:visible !important;z-index:26}
+.curr-host .curr-mt-anat-wrap{position:relative;margin-left:auto;display:inline-flex;align-items:center}
+.curr-host .curr-mt-anat-btn{
+  padding:2px 8px;border:1px solid #1a1917;background:#1a1917;color:#ff5a1f;
+  font:700 10.5px/1.3 var(--rh-f-mono);cursor:pointer;white-space:nowrap;transition:all 120ms;
+}
+.curr-host .curr-mt-anat-btn:hover{background:#ff5a1f;border-color:#ff5a1f;color:#fff}
+.curr-host .curr-mt-anat-pop{
+  position:absolute;right:0;top:calc(100% + 6px);z-index:45;width:248px;
+  border:1.5px solid #1a1917;background:#fffdf8;box-shadow:5px 5px 0 rgba(24,24,27,.14);
+  display:grid;gap:2px;padding:6px;
+}
+.curr-host .curr-mt-anat-pop[hidden]{display:none}
+.curr-host .curr-mt-anat-pop-hd{
+  padding:3px 6px 5px;border-bottom:1px solid #e6e1d3;
+  font:700 10px/1.2 var(--rh-f-mono);color:#8a857a;letter-spacing:.04em;
+}
+.curr-host .curr-mt-anat-item{
+  text-align:left;border:0;background:transparent;padding:7px 8px;cursor:pointer;
+  display:grid;gap:2px;border-left:2px solid transparent;
+}
+.curr-host .curr-mt-anat-item:hover{background:#f4f0e6;border-left-color:#ff5500}
+.curr-host .curr-mt-anat-item b{font:700 11.5px/1.3 var(--rh-f-ui);color:#18181b}
+.curr-host .curr-mt-anat-item small{
+  font:400 10.5px/1.3 var(--rh-f-ui);color:#5a564c;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+
+.curr-host .curr-ink-acts{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.curr-host .curr-ink-tutor{
+  padding:5px 11px;border:1.5px solid #ff5500;background:#ff5500;color:#fff;
+  font:700 11.5px/1.2 var(--rh-f-ui);cursor:pointer;white-space:nowrap;transition:all 120ms;
+}
+.curr-host .curr-ink-tutor:hover{background:#18181b;border-color:#18181b;color:#faf9f5}
+
+.curr-host .curr-anchor-inspect{
+  border-color:#1a1917 !important;background:#fffdf8 !important;color:#1a1917 !important;
+}
+.curr-host .curr-anchor-inspect:hover{background:#1a1917 !important;color:#faf9f5 !important}
+.curr-host .curr-anchor-pop{
+  position:absolute;left:16px;right:16px;bottom:56px;max-height:min(440px,68vh);z-index:48;
+  border:1.5px solid #18181b;background:#fffdf8;box-shadow:6px 6px 0 rgba(24,24,27,.16);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.curr-host .curr-anchor-pop[hidden]{display:none}
+.curr-host .curr-ap-head{
+  flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 14px;border-bottom:1.5px solid #18181b;background:#f4f0e6;
+}
+.curr-host .curr-ap-kicker{
+  display:inline-block;padding:2px 6px;background:#18181b;color:#ff5a1f;
+  font:700 9.5px/1.2 var(--rh-f-mono);letter-spacing:.06em;margin-right:8px;
+}
+.curr-host .curr-ap-head b{font:800 13px/1.2 var(--rh-f-ui);color:#18181b}
+.curr-host .curr-ap-head small{display:block;margin-top:3px;font:400 11px/1.3 var(--rh-f-mono);color:#5a564c}
+.curr-host .curr-ap-hd-acts{display:flex;align-items:center;gap:6px;flex:none}
+.curr-host .curr-ap-refresh,.curr-host .curr-ap-primary{
+  padding:5px 10px;border:1.5px solid #18181b;background:#18181b;color:#faf9f5;
+  font:600 11px/1.2 var(--rh-f-mono);cursor:pointer;white-space:nowrap;
+}
+.curr-host .curr-ap-refresh:hover:not(:disabled),.curr-host .curr-ap-primary:hover{
+  background:#ff5500;border-color:#ff5500;color:#fff;
+}
+.curr-host .curr-ap-refresh:disabled{opacity:.5;cursor:wait}
+.curr-host .curr-ap-close{
+  width:26px;height:26px;border:1.5px solid #18181b;background:#fff;color:#18181b;
+  font:700 15px/1 var(--rh-f-mono);cursor:pointer;display:grid;place-items:center;
+}
+.curr-host .curr-ap-close:hover{background:#dc2626;border-color:#dc2626;color:#fff}
+.curr-host .curr-ap-body{
+  flex:1;min-height:0;overflow:auto;padding:12px 14px;display:grid;gap:10px;background:#faf9f5;
+}
+.curr-host .curr-ap-card{
+  border:1px solid #d4cfc2;border-left:3px solid #18181b;background:#fff;
+  padding:10px 12px;display:grid;gap:7px;
+}
+.curr-host .curr-ap-card header{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.curr-host .curr-ap-kind{
+  padding:2px 6px;background:#18181b;color:#faf9f5;font:700 9.5px/1.2 var(--rh-f-mono);
+}
+.curr-host .curr-ap-kind[data-k="repo"]{background:#1d4ed8}
+.curr-host .curr-ap-kind[data-k="vid"]{background:#b91c1c}
+.curr-host .curr-ap-card header b{font:700 12px/1.3 var(--rh-f-ui);color:#18181b}
+.curr-host .curr-ap-loc{
+  margin-left:auto;padding:2px 6px;border:1px solid #d4cfc2;background:#f7f5ee;
+  font:700 10px/1.2 var(--rh-f-mono);color:#5a564c;
+}
+.curr-host .curr-ap-sub{font:600 11.5px/1.4 var(--rh-f-ui);color:#5a564c}
+.curr-host .curr-ap-excerpt{
+  margin:0;padding:8px 10px;max-height:150px;overflow:auto;
+  border:1px solid #e6e1d3;background:#fbfaf6;white-space:pre-wrap;word-break:break-word;
+  font:400 11.5px/1.55 var(--rh-f-ui);color:#22201c;
+}
+.curr-host .curr-ap-code{font:400 11px/1.5 var(--rh-f-mono);background:#f4f0e6}
+.curr-host .curr-ap-card footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.curr-host .curr-ap-act{
+  padding:4px 9px;border:1px solid #ff5500;background:#ff5500;color:#fff;
+  font:600 11px/1.2 var(--rh-f-ui);cursor:pointer;
+}
+.curr-host .curr-ap-act:hover{background:#18181b;border-color:#18181b}
+.curr-host .curr-ap-ghost{
+  padding:4px 8px;border:1px solid #c9c2b2;background:#fff;color:#3d3a34;
+  font:500 11px/1.2 var(--rh-f-mono);cursor:pointer;text-decoration:none;
+}
+.curr-host .curr-ap-ghost:hover{border-color:#18181b;color:#18181b}
+.curr-host .curr-ap-empty{
+  padding:18px;text-align:center;display:grid;gap:10px;justify-items:center;
+  font:400 12px/1.6 var(--rh-f-ui);color:#5a564c;
+}
+.curr-host .curr-ap-warns{
+  padding:8px 10px;border:1px solid #f59e0b;background:#fffbeb;
+  font:400 11px/1.5 var(--rh-f-ui);color:#78350f;
+}
+.curr-host .curr-ap-warns b{display:block;margin-bottom:4px;font:700 11px/1.3 var(--rh-f-mono)}
+.curr-host .curr-ap-warns ul{margin:0;padding-left:16px;display:grid;gap:2px}
+
+/* ── Game-Anything 单元实战关卡入口与面板 ── */
+.curr-host .curr-game-entry{
+  width:100%;display:grid;gap:2px;justify-items:center;padding:8px 10px;
+  border:1.5px solid #18181b;background:#fffdf8;color:#18181b;cursor:pointer;
+  transition:all 120ms;
+}
+.curr-host .curr-game-entry span{font:800 12px/1.2 var(--rh-f-ui);letter-spacing:.02em}
+.curr-host .curr-game-entry small{font:700 9px/1.1 var(--rh-f-mono);color:#ff5500;letter-spacing:.06em}
+.curr-host .curr-game-entry:hover{background:#18181b;color:#faf9f5}
+.curr-host .curr-game-entry:hover small{color:#ff9466}
+
+.curr-host .curr-gm-kicker{background:#ff5500 !important;color:#fff !important}
+.curr-host .curr-gm-icon{animation:none !important;font-size:28px !important}
+.curr-host .curr-gm-stage{position:relative}
+.curr-host .curr-gm-verify-btn[data-ok="1"]{border-color:#16a34a;color:#15803d;background:#f0fdf4}
+.curr-host .curr-gm-verify-btn[data-ok="1"]:hover{background:#16a34a;color:#fff}
+.curr-host .curr-gm-verify-btn[data-ok="0"]{border-color:#d97706;color:#92400e;background:#fffbeb}
+
+.curr-host .curr-gm-verify-pop{
+  position:absolute;top:10px;right:12px;z-index:30;width:330px;max-width:calc(100% - 24px);
+  border:1.5px solid #18181b;background:#fffdf8;box-shadow:5px 5px 0 rgba(24,24,27,.14);
+  padding:10px 12px;display:grid;gap:8px;
+}
+.curr-host .curr-gm-verify-pop header{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding-bottom:6px;border-bottom:1px solid #e6e1d3;
+}
+.curr-host .curr-gm-verify-pop header b{font:700 11.5px/1.2 var(--rh-f-mono);color:#18181b}
+.curr-host .curr-gm-verify-pop header button{border:0;background:none;font:700 15px/1 var(--rh-f-mono);cursor:pointer;color:#5a564c}
+.curr-host .curr-gm-verify-pop ul{margin:0;padding:0;list-style:none;display:grid;gap:5px}
+.curr-host .curr-gm-verify-pop li{
+  display:grid;grid-template-columns:16px auto 1fr;gap:6px;align-items:baseline;
+  font:400 11px/1.4 var(--rh-f-ui);color:#2c2a26;
+}
+.curr-host .curr-gm-verify-pop li[data-ok="1"]>span{color:#16a34a;font-weight:800}
+.curr-host .curr-gm-verify-pop li[data-ok="0"]>span{color:#dc2626;font-weight:800}
+.curr-host .curr-gm-verify-pop li b{font:700 11px/1.3 var(--rh-f-ui);white-space:nowrap}
+.curr-host .curr-gm-verify-pop li small{color:#5a564c;font-size:10.5px}
+
+.curr-host .curr-gm-banner{
+  position:absolute;left:12px;right:12px;bottom:10px;z-index:25;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:8px 12px;border:1.5px solid #18181b;box-shadow:4px 4px 0 rgba(24,24,27,.14);
+  font:500 12px/1.4 var(--rh-f-ui);
+}
+.curr-host .curr-gm-banner[data-k="win"]{background:#f0fdf4;border-color:#16a34a;color:#14532d}
+.curr-host .curr-gm-banner[data-k="lose"]{background:#fff1eb;border-color:#ff5500;color:#7c2d12}
+.curr-host .curr-gm-banner[data-k="err"]{background:#fef2f2;border-color:#dc2626;color:#7f1d1d}
+.curr-host .curr-gm-banner button{
+  flex:none;padding:5px 10px;border:1.5px solid #18181b;background:#18181b;color:#faf9f5;
+  font:700 11px/1.2 var(--rh-f-ui);cursor:pointer;white-space:nowrap;
+}
+.curr-host .curr-gm-banner button:hover{background:#ff5500;border-color:#ff5500;color:#fff}

@@ -58,6 +58,63 @@ function safeNodeDims(n: TutorWhiteboardNode): TutorWhiteboardNode {
   };
 }
 
+/** 兜底迭代排斥重叠节点（兼容旧记录与撑宽后的中文节点，保证节点间与带标签连线留白充足）。 */
+function relaxWhiteboardNodes(
+  rawNodes: TutorWhiteboardNode[],
+  edges: TutorWhiteboardEdge[],
+): TutorWhiteboardNode[] {
+  const nodes = rawNodes.map((n) => safeNodeDims(n));
+  if (nodes.length < 2) return nodes;
+  const labeledPairs = new Set<string>();
+  for (const e of edges || []) {
+    if (!e.label) continue;
+    labeledPairs.add(`${e.from}|${e.to}`);
+    labeledPairs.add(`${e.to}|${e.from}`);
+  }
+  for (let pass = 0; pass < 14; pass += 1) {
+    let moved = false;
+    for (let i = 0; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const a = nodes[i];
+        const b = nodes[j];
+        const hasLbl = labeledPairs.has(`${a.id}|${b.id}`);
+        const gapX = hasLbl ? 96 : 52;
+        const gapY = hasLbl ? 76 : 48;
+        const acx = a.x + a.w / 2;
+        const acy = a.y + a.h / 2;
+        const bcx = b.x + b.w / 2;
+        const bcy = b.y + b.h / 2;
+        const ox = (a.w + b.w) / 2 + gapX - Math.abs(bcx - acx);
+        const oy = (a.h + b.h) / 2 + gapY - Math.abs(bcy - acy);
+        if (ox > 0 && oy > 0) {
+          if (ox <= oy) {
+            const dir = bcx >= acx ? 1 : -1;
+            const shift = ox / 2 + 2;
+            a.x -= dir * shift;
+            b.x += dir * shift;
+          } else {
+            const dir = bcy >= acy ? 1 : -1;
+            const shift = oy / 2 + 2;
+            a.y -= dir * shift;
+            b.y += dir * shift;
+          }
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  const minX = Math.min(...nodes.map((n) => n.x));
+  const minY = Math.min(...nodes.map((n) => n.y));
+  const dx = minX < 24 ? 24 - minX : 0;
+  const dy = minY < 24 ? 24 - minY : 0;
+  return nodes.map((n) => ({
+    ...n,
+    x: Math.round(n.x + dx),
+    y: Math.round(n.y + dy),
+  }));
+}
+
 /** 计算两矩形边界之间的连线起止点，并支持双向边垂直法向偏移（弧线错开，永不重叠）。 */
 function computeEdgeGeometry(
   a: TutorWhiteboardNode,
@@ -342,7 +399,10 @@ export default function TutorWhiteboardPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const safeNodes = useMemo(() => (spec.nodes || []).map(safeNodeDims), [spec.nodes]);
+  const safeNodes = useMemo(
+    () => relaxWhiteboardNodes(spec.nodes || [], spec.edges || []),
+    [spec.nodes, spec.edges],
+  );
   const nodeMap = useMemo(
     () => new Map<string, TutorWhiteboardNode>(safeNodes.map((n) => [n.id, n])),
     [safeNodes],
@@ -484,13 +544,15 @@ export default function TutorWhiteboardPanel({
 
   useEffect(() => {
     const st = animRef.current;
-    // 切换到新白板或用户点击「重放板书」时重置动画进度；同白板流式增量到达则接着画！
+    // 1) 新白板且处于流式生成中，或用户主动点击「▶ 重放板书」→ 逐笔 60fps 执笔绘制；
+    // 2) 直接点开历史已落盘白板（非流式且未点重放）→ 秒开全图零等待，想看动画点「▶ 重放板书」！
     if (st.boardId !== spec.id || st.nonce !== replayNonce) {
+      const shouldInstant = !streaming && replayNonce === 0 && drawSteps.length > 0;
       st.boardId = spec.id;
       st.nonce = replayNonce;
-      st.completedCount = 0;
+      st.completedCount = shouldInstant ? drawSteps.length : 0;
       st.stepStartAt = 0;
-      st.skipToEnd = false;
+      st.skipToEnd = shouldInstant;
       st.fittedCount = 0;
     }
     setProgressInfo({
@@ -499,7 +561,7 @@ export default function TutorWhiteboardPanel({
       animating: st.completedCount < drawSteps.length,
     });
     if (drawSteps.length > 0) kickAnimator();
-  }, [spec.id, replayNonce, drawSteps.length, kickAnimator]);
+  }, [spec.id, replayNonce, streaming, drawSteps.length, kickAnimator]);
 
   useEffect(() => {
     return () => {
