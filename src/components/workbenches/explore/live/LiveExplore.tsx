@@ -691,8 +691,9 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       day={day} tz={tz} minutes={t} horizonAlt={(id, az) => horizonAt(plan.stops.find(s => s.id === id)?.light?.horizon, az)} initialView={x.snap.lastViewport} camera={x.camera}
       following={following} onFollow={setFollowing} onBasemap={b => { if (b === 'vector' || cfg.satellite) setBasemap(b); }}
       focus={focus} probe={probe} probeBusy={busy} onClearProbe={() => setProbe(null)}
-      rehearsing={rehearsing} refs={x.snap.refs} onRehearseMinutes={setT} onExitRehearse={() => setRehearsing(false)}
+      rehearsing={rehearsing} refs={x.snap.refs} weather={weather} onRehearseMinutes={setT} onExitRehearse={() => setRehearsing(false)}
       onOpenStop={id => { setRehearsing(false); setSel(id); setFace('spot'); }}
+      onKeepStop={keep} onDropStop={drop}
       onView={(v: Viewport) => { lastView.current = v; setMapViewport(v); adapter.saveView(v, basemap); }} onMapClick={(at, s, place) => { setPop({ at, x: s.x, y: s.y, ...(place ? { place } : {}) }); setPopNote({ open: false, text: '' }); }} />
     <div className="exl-maptools">
       {cfg.satellite && cfg.basemaps?.satellite !== false && <div className="ex-seg"><button aria-pressed={basemap === 'vector'} onClick={() => setBasemap('vector')}>矢量</button><button aria-pressed={basemap === 'satellite'} title="历史影像，不是实时" onClick={() => setBasemap('satellite')}>卫星</button></div>}

@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl, { type Map as MLMap, type GeoJSONSource } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { Basemap, CanvasObject, ExplorePlan, LngLat, RefImage, Viewport } from '../../../../../packages/contracts/src/explore';
+import type { Basemap, CanvasObject, ExplorePlan, LngLat, RefImage, Viewport, WeatherView } from '../../../../../packages/contracts/src/explore';
 import type { MapConfig, ProbeOverlay } from './adapter';
 import { CARD, FONT, FONT_BOLD, INK, MUTED, ORANGE, rhineStyle, withKey } from './mapStyle';
 import { boundsOf, canvasFeatures, center, routeFeatures, stopFeatures, stopLabels, sunFeatures } from './overlays';
 import { dateToLocal, hm, localToDate, sunPos } from './sunlive';
-import { lightAt } from './StopPanel';
+import { KIND_TEXT, lightAt } from './StopPanel';
 import {
-  flyDurationMs, legCoordinates, normalizeBearing, orderedStops, primaryRefForStop,
-  stopMidMinutes, targetCameraForStop, type RehearseSpeed,
+  buildPathSampler, chaseZoomAt, legCoordinates, lerpBearing, normalizeBearing, orderedStops,
+  primaryRefForStop, stopMidMinutes, targetCameraForStop, travelDurationMs, type RehearseSpeed,
 } from './rehearse';
 
 const EMPTY = { type: 'FeatureCollection' as const, features: [] };
@@ -61,9 +61,12 @@ export function addOverlays(map: MLMap) {
   add({ id: 'rehearse-halo-ring', type: 'circle', source: 'rehearse-halo',
     paint: { 'circle-radius': ['get', 'r'], 'circle-color': ORANGE, 'circle-opacity': ['*', ['get', 'op'], 0.16], 'circle-stroke-color': ORANGE, 'circle-stroke-width': 2.2, 'circle-stroke-opacity': ['get', 'op'] } });
   add({ id: 'rehearse-comet-glow', type: 'circle', source: 'rehearse-comet',
-    paint: { 'circle-radius': 13, 'circle-color': ORANGE, 'circle-opacity': 0.34, 'circle-blur': 0.7 } });
+    paint: { 'circle-radius': 18, 'circle-color': ORANGE, 'circle-opacity': 0.36, 'circle-blur': 0.7 } });
   add({ id: 'rehearse-comet-dot', type: 'circle', source: 'rehearse-comet',
-    paint: { 'circle-radius': 5.2, 'circle-color': '#ffffff', 'circle-stroke-color': ORANGE, 'circle-stroke-width': 2.6 } });
+    paint: { 'circle-radius': 8.5, 'circle-color': INK, 'circle-stroke-color': ORANGE, 'circle-stroke-width': 2.6 } });
+  add({ id: 'rehearse-traveler-dir', type: 'symbol', source: 'rehearse-comet',
+    layout: { 'icon-image': 'rh-arrow', 'icon-size': 0.56, 'icon-rotate': ['get', 'rot'], 'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true },
+    paint: { 'icon-color': '#ffffff' } });
   add({ id: 'stop-pt', type: 'circle', source: 'stops',
     paint: { 'circle-radius': ['case', ['get', 'sel'], 14, 12],
       'circle-color': ['case', ['get', 'sel'], ORANGE, ['==', ['get', 'state'], 'confirmed'], INK, CARD],
@@ -129,9 +132,12 @@ type Props = {
   onClearProbe?: () => void;
   rehearsing?: boolean;
   refs?: RefImage[];
+  weather?: WeatherView | null;
   onRehearseMinutes?: (minutes: number) => void;
   onExitRehearse?: () => void;
   onOpenStop?: (stopId: string) => void;
+  onKeepStop?: (stopId: string) => void;
+  onDropStop?: (stopId: string) => void;
 };
 
 /** 沿一条折线按比例 0..1 截取已绘制的前缀段与当前前端光点位置。 */
@@ -173,7 +179,7 @@ function fmtLegBadge(mode: string, distanceM: number | null, durationMin: number
   return [m, d, t].filter(Boolean).join(' ');
 }
 
-type RehearsePhase = 'overview' | 'flying' | 'dwelling' | 'finale';
+type RehearsePhase = 'overview' | 'traveling' | 'arriving' | 'orbiting' | 'folding' | 'finale';
 type RehearseState = {
   phase: RehearsePhase;
   index: number;
@@ -201,8 +207,8 @@ export default function LiveMap(p: Props) {
     () => tourStops.slice(0, -1).map((s, i) => legCoordinates(p.plan, s, tourStops[i + 1])),
     [tourSig, tourStops], // eslint-disable-line react-hooks/exhaustive-deps
   );
-  const activeRehearseStop = p.rehearsing && (rState.phase === 'flying' || rState.phase === 'dwelling')
-    ? (tourStops[rState.index] ?? null)
+  const activeRehearseStop = p.rehearsing && rState.phase !== 'overview' && rState.phase !== 'finale'
+    ? (tourStops[Math.min(rState.index, tourStops.length - 1)] ?? null)
     : null;
   const activeRehearseIdRef = useRef<string | null>(null);
   activeRehearseIdRef.current = activeRehearseStop?.id ?? null;
@@ -260,7 +266,7 @@ export default function LiveMap(p: Props) {
       if (latest.current.rehearsing) {
         if (hit?.properties?.id) {
           const idx = tourStopsRef.current.findIndex(s => s.id === String(hit.properties!.id));
-          if (idx >= 0) setRState(s => ({ ...s, phase: 'flying', index: idx, paused: false, runTick: s.runTick + 1 }));
+          if (idx >= 0) setRState(s => ({ ...s, phase: 'traveling', index: idx, paused: false, runTick: s.runTick + 1 }));
         }
         return;
       }
@@ -495,7 +501,7 @@ export default function LiveMap(p: Props) {
           const pad = Math.max(24, Math.min(80, Math.min(c.clientWidth, c.clientHeight) / 6));
           map.fitBounds(b, { padding: pad, pitch: 0, bearing: 0, maxZoom: 15.5, duration: 700, essential: true });
         } else {
-          map.easeTo({ pitch: 0, bearing: 0, duration: 550, essential: true });
+          map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 550, essential: true });
         }
       }
     }
@@ -521,7 +527,7 @@ export default function LiveMap(p: Props) {
         if (total > 0) {
           setRState(s => {
             const next = s.phase === 'overview' ? 0 : Math.min(total - 1, s.index + 1);
-            return { ...s, phase: 'flying', index: next, paused: false, runTick: s.runTick + 1 };
+            return { ...s, phase: 'traveling', index: next, paused: false, runTick: s.runTick + 1 };
           });
         }
       } else if (e.key === 'ArrowLeft') {
@@ -530,7 +536,7 @@ export default function LiveMap(p: Props) {
         if (total > 0) {
           setRState(s => {
             const prev = Math.max(0, s.index - 1);
-            return { ...s, phase: 'flying', index: prev, paused: false, runTick: s.runTick + 1 };
+            return { ...s, phase: 'traveling', index: prev, paused: false, runTick: s.runTick + 1 };
           });
         }
       }
@@ -539,7 +545,9 @@ export default function LiveMap(p: Props) {
     return () => window.removeEventListener('keydown', onKey);
   }, [p.rehearsing]);
 
-  // 预演主运镜导演循环：全览 → 弧线飞入 + 逐段连线 + 时间线同步 → 3D 环绕聚焦 → 下一站 → 收官全览
+  // 预演主运镜循环：
+  // overview（全览）→ traveling（镜头紧跟人物沿路移动）→ arriving（到站拉远 + 展开碟中碟战术确认卡）
+  // → orbiting（围绕机位 3D 环绕 + 雷达脉冲）→ folding（折叠收起确认卡并转向下一段路）→ 下一站 / finale
   useEffect(() => {
     const map = mapRef.current;
     const setSrc = (id: string, data: unknown) => {
@@ -564,16 +572,22 @@ export default function LiveMap(p: Props) {
         properties: { mode: l.mode },
       })),
     });
+    const travelerFC = (pt: LngLat, rot: number) => ({
+      type: 'FeatureCollection' as const,
+      features: [{ type: 'Feature' as const, geometry: { type: 'Point' as const, coordinates: pt }, properties: { rot } }],
+    });
 
     setSrc('rehearse-track', legFC(tourLegs));
 
     if (rState.paused) {
       map.stop();
-      setSrc('rehearse-active', EMPTY);
-      setSrc('rehearse-comet', EMPTY);
       const cur = tourStops[Math.min(rState.index, tourStops.length - 1)];
       setSrc('rehearse-done', legFC(tourLegs.slice(0, rState.phase === 'overview' ? 0 : rState.index)));
-      setSrc('rehearse-halo', cur && rState.phase !== 'overview' && rState.phase !== 'finale'
+      if (rState.phase !== 'traveling') {
+        setSrc('rehearse-active', EMPTY);
+        setSrc('rehearse-comet', cur && rState.phase !== 'overview' && rState.phase !== 'finale' ? travelerFC(center(cur), map.getBearing()) : EMPTY);
+      }
+      setSrc('rehearse-halo', cur && (rState.phase === 'arriving' || rState.phase === 'orbiting')
         ? { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: center(cur) }, properties: { r: 24, op: 0.72 } }] }
         : EMPTY);
       return;
@@ -584,91 +598,126 @@ export default function LiveMap(p: Props) {
     let timer = 0;
     const speed = rState.speed;
 
-    const overviewPad = { top: 68, bottom: 138, left: 48, right: 48 };
+    const containerW = map.getContainer().clientWidth || 800;
+    const cardPadRight = containerW >= 720 ? 318 : Math.min(256, Math.round(containerW * 0.42));
+    const overviewPad = { top: 64, bottom: 96, left: 44, right: 44 };
+    const travelPad = { top: 52, bottom: 84, left: 24, right: 24 };
+    const orbitPad = { top: 52, bottom: 88, left: 20, right: cardPadRight };
 
     if (rState.phase === 'overview') {
       setSrc('rehearse-done', EMPTY);
       setSrc('rehearse-active', EMPTY);
       setSrc('rehearse-comet', EMPTY);
       setSrc('rehearse-halo', EMPTY);
-      const dur = Math.round(1050 / speed);
+      const dur = Math.round(950 / speed);
       const b = planBounds(p.plan) ?? boundsOf(tourStops.map(center));
       if (b) {
         map.fitBounds(b, { padding: overviewPad, pitch: 24, bearing: -10, maxZoom: 14.2, duration: dur, essential: true });
       }
       timer = window.setTimeout(() => {
-        if (!cancelled) setRState(s => ({ ...s, phase: 'flying', index: 0 }));
-      }, dur + Math.round(380 / speed));
-    } else if (rState.phase === 'flying') {
+        if (!cancelled) setRState(s => ({ ...s, phase: 'traveling', index: 0 }));
+      }, dur + Math.round(320 / speed));
+    } else if (rState.phase === 'traveling') {
       const idx = Math.min(rState.index, tourStops.length - 1);
       const cur = tourStops[idx];
       const prev = idx > 0 ? tourStops[idx - 1] : null;
       const cam = targetCameraForStop(cur, idx, prev ? center(prev) : null);
-      const dur = flyDurationMs(prev ? center(prev) : null, cam.center, speed);
       const activeLeg = idx > 0 ? tourLegs[idx - 1] : null;
 
       setSrc('rehearse-done', legFC(tourLegs.slice(0, Math.max(0, idx - 1))));
       setSrc('rehearse-halo', EMPTY);
-      if (!activeLeg) {
-        setSrc('rehearse-active', EMPTY);
-        setSrc('rehearse-comet', EMPTY);
-      }
-
-      map.flyTo({
-        center: cam.center,
-        zoom: cam.zoom,
-        pitch: cam.pitch,
-        bearing: cam.bearing,
-        curve: 1.42,
-        duration: dur,
-        essential: true,
-      });
 
       const startMinutes = latest.current.minutes;
       const targetMinutes = stopMidMinutes(cur, latest.current.day, latest.current.tz);
-      const startAt = performance.now();
       let lastMinPush = 0;
       let lastPushedMinute = startMinutes;
+      const pushTime = (now: number, eased: number, force = false) => {
+        if (targetMinutes === null || !latest.current.onRehearseMinutes) return;
+        if (!force && now - lastMinPush < 80) return;
+        const nextMin = Math.round(startMinutes + (targetMinutes - startMinutes) * eased);
+        if (nextMin !== lastPushedMinute || force) {
+          lastPushedMinute = nextMin;
+          lastMinPush = now;
+          latest.current.onRehearseMinutes(nextMin);
+        }
+      };
 
-      const tickFly = (now: number) => {
-        if (cancelled) return;
-        const raw = Math.min(1, Math.max(0, (now - startAt) / Math.max(1, dur)));
-        const eased = raw < 0.5 ? 4 * raw * raw * raw : 1 - Math.pow(-2 * raw + 2, 3) / 2;
+      if (!activeLeg || activeLeg.coords.length < 2) {
+        // 第 1 站：从全览平滑俯冲切入人物起点近景，随即拉远环绕并弹出确认卡
+        setSrc('rehearse-active', EMPTY);
+        setSrc('rehearse-comet', travelerFC(cam.center, cam.bearing));
+        const dur = Math.round(1500 / speed);
+        map.flyTo({
+          center: cam.center,
+          zoom: cam.closeZoom,
+          pitch: 58,
+          bearing: cam.bearing,
+          padding: travelPad,
+          curve: 1.35,
+          duration: dur,
+          essential: true,
+        });
+        const startAt = performance.now();
+        const tickEntry = (now: number) => {
+          if (cancelled) return;
+          const raw = Math.min(1, Math.max(0, (now - startAt) / Math.max(1, dur)));
+          const eased = 0.5 - 0.5 * Math.cos(Math.PI * raw);
+          pushTime(now, eased, raw >= 1);
+          if (raw < 1) raf = requestAnimationFrame(tickEntry);
+        };
+        raf = requestAnimationFrame(tickEntry);
+        timer = window.setTimeout(() => {
+          if (!cancelled) setRState(s => ({ ...s, phase: 'arriving' }));
+        }, dur + 40);
+      } else {
+        // 后续站点：60fps 镜头紧跟人物沿真实道路/轨迹移动
+        const sampler = buildPathSampler(activeLeg.coords);
+        const dur = travelDurationMs(sampler.totalMeters, speed);
+        const startAt = performance.now();
+        let prevNow = startAt;
+        let camBearing = normalizeBearing(sampler.startHeading);
 
-        if (activeLeg) {
-          const sliced = slicePolyline(activeLeg.coords, eased);
+        // 先停止旧过渡，避免与 60fps jumpTo 追焦冲突
+        map.stop();
+
+        const tickFollow = (now: number) => {
+          if (cancelled) return;
+          const dt = Math.min(0.08, Math.max(0.001, (now - prevNow) / 1000));
+          prevNow = now;
+          const raw = Math.min(1, Math.max(0, (now - startAt) / Math.max(1, dur)));
+          const eased = 0.5 - 0.5 * Math.cos(Math.PI * raw);
+
+          const sample = sampler.sampleAt(eased);
+          camBearing = lerpBearing(camBearing, sample.heading, Math.min(1, dt * 4.5));
+          const followZoom = chaseZoomAt(eased, sampler.totalMeters);
+
+          map.jumpTo({
+            center: sample.point,
+            zoom: followZoom,
+            pitch: 56,
+            bearing: camBearing,
+            padding: travelPad,
+          });
+
           setSrc('rehearse-active', {
             type: 'FeatureCollection',
-            features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: sliced.line }, properties: { mode: activeLeg.mode } }],
+            features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: sample.prefix }, properties: { mode: activeLeg.mode } }],
           });
-          setSrc('rehearse-comet', {
-            type: 'FeatureCollection',
-            features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: sliced.head }, properties: {} }],
-          });
-        }
-        if (raw > 0.72) {
-          const k = (raw - 0.72) / 0.28;
-          setSrc('rehearse-halo', {
-            type: 'FeatureCollection',
-            features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 14 + k * 14, op: k * 0.75 } }],
-          });
-        }
-        if (targetMinutes !== null && latest.current.onRehearseMinutes && (now - lastMinPush > 80 || raw >= 1)) {
-          const nextMin = Math.round(startMinutes + (targetMinutes - startMinutes) * eased);
-          if (nextMin !== lastPushedMinute) {
-            lastPushedMinute = nextMin;
-            lastMinPush = now;
-            latest.current.onRehearseMinutes(nextMin);
-          }
-        }
-        if (raw < 1) raf = requestAnimationFrame(tickFly);
-      };
-      raf = requestAnimationFrame(tickFly);
+          setSrc('rehearse-comet', travelerFC(sample.point, sample.heading));
+          pushTime(now, eased, raw >= 1);
 
-      timer = window.setTimeout(() => {
-        if (!cancelled) setRState(s => ({ ...s, phase: 'dwelling' }));
-      }, dur + 50);
-    } else if (rState.phase === 'dwelling') {
+          if (raw < 1) {
+            raf = requestAnimationFrame(tickFollow);
+          } else {
+            timer = window.setTimeout(() => {
+              if (!cancelled) setRState(s => ({ ...s, phase: 'arriving' }));
+            }, 60);
+          }
+        };
+        raf = requestAnimationFrame(tickFollow);
+      }
+    } else if (rState.phase === 'arriving') {
+      // 人物到达位置：镜头丝滑「拉远」并左移让位，右侧同步展开碟中碟战术确认卡
       const idx = Math.min(rState.index, tourStops.length - 1);
       const cur = tourStops[idx];
       const prev = idx > 0 ? tourStops[idx - 1] : null;
@@ -680,15 +729,54 @@ export default function LiveMap(p: Props) {
 
       setSrc('rehearse-done', legFC(tourLegs.slice(0, idx)));
       setSrc('rehearse-active', EMPTY);
-      setSrc('rehearse-comet', EMPTY);
+      setSrc('rehearse-comet', travelerFC(cam.center, cam.bearing));
 
-      const dwellMs = Math.round(3000 / speed);
+      const pullMs = Math.round(900 / speed);
       map.easeTo({
         center: cam.center,
-        zoom: cam.zoom + 0.35,
-        pitch: Math.min(60, cam.pitch + 4),
+        zoom: cam.orbitZoom,
+        pitch: cam.pitch,
+        bearing: cam.bearing,
+        padding: orbitPad,
+        duration: pullMs,
+        easing: x => 1 - Math.pow(1 - x, 3),
+        essential: true,
+      });
+
+      const startAt = performance.now();
+      const tickLock = (now: number) => {
+        if (cancelled) return;
+        const k = Math.min(1, (now - startAt) / Math.max(1, pullMs));
+        setSrc('rehearse-halo', {
+          type: 'FeatureCollection',
+          features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 12 + k * 24, op: Math.max(0.25, (1 - k * 0.5) * 0.9) } }],
+        });
+        if (k < 1) raf = requestAnimationFrame(tickLock);
+      };
+      raf = requestAnimationFrame(tickLock);
+
+      timer = window.setTimeout(() => {
+        if (!cancelled) setRState(s => ({ ...s, phase: 'orbiting' }));
+      }, pullMs + 40);
+    } else if (rState.phase === 'orbiting') {
+      // 围绕到达地点缓慢 3D 环绕运镜，旁边战术确认卡持续展示
+      const idx = Math.min(rState.index, tourStops.length - 1);
+      const cur = tourStops[idx];
+      const prev = idx > 0 ? tourStops[idx - 1] : null;
+      const cam = targetCameraForStop(cur, idx, prev ? center(prev) : null);
+
+      setSrc('rehearse-done', legFC(tourLegs.slice(0, idx)));
+      setSrc('rehearse-active', EMPTY);
+      setSrc('rehearse-comet', travelerFC(cam.center, normalizeBearing(cam.bearing + cam.orbitDelta * 0.5)));
+
+      const orbitMs = Math.round(3300 / speed);
+      map.easeTo({
+        center: cam.center,
+        zoom: cam.orbitZoom - 0.12,
+        pitch: Math.min(58, cam.pitch + 3),
         bearing: normalizeBearing(cam.bearing + cam.orbitDelta),
-        duration: dwellMs,
+        padding: orbitPad,
+        duration: orbitMs,
         easing: x => 0.5 - 0.5 * Math.cos(Math.PI * x),
         essential: true,
       });
@@ -701,8 +789,8 @@ export default function LiveMap(p: Props) {
         setSrc('rehearse-halo', {
           type: 'FeatureCollection',
           features: [
-            { type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 14 + c1 * 34, op: Math.max(0, (1 - c1) * 0.85) } },
-            { type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 14 + c2 * 34, op: Math.max(0, (1 - c2) * 0.65) } },
+            { type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 14 + c1 * 36, op: Math.max(0, (1 - c1) * 0.85) } },
+            { type: 'Feature', geometry: { type: 'Point', coordinates: cam.center }, properties: { r: 14 + c2 * 36, op: Math.max(0, (1 - c2) * 0.65) } },
           ],
         });
         raf = requestAnimationFrame(tickHalo);
@@ -710,19 +798,45 @@ export default function LiveMap(p: Props) {
       raf = requestAnimationFrame(tickHalo);
 
       timer = window.setTimeout(() => {
+        if (!cancelled) setRState(s => ({ ...s, phase: 'folding' }));
+      }, orbitMs + 60);
+    } else if (rState.phase === 'folding') {
+      // 准备去下一站：战术确认卡折叠收起，镜头平滑重新贴近人物并对准出发道路方向
+      const idx = Math.min(rState.index, tourStops.length - 1);
+      const cur = tourStops[idx];
+      const nextLeg = idx < tourLegs.length ? tourLegs[idx] : null;
+      const foldMs = Math.round(580 / speed);
+
+      setSrc('rehearse-halo', EMPTY);
+      if (nextLeg && nextLeg.coords.length >= 2) {
+        const nextSampler = buildPathSampler(nextLeg.coords);
+        setSrc('rehearse-comet', travelerFC(center(cur), nextSampler.startHeading));
+        map.easeTo({
+          center: center(cur),
+          zoom: 16.05,
+          pitch: 56,
+          bearing: normalizeBearing(nextSampler.startHeading),
+          padding: travelPad,
+          duration: foldMs,
+          easing: x => 0.5 - 0.5 * Math.cos(Math.PI * x),
+          essential: true,
+        });
+      }
+
+      timer = window.setTimeout(() => {
         if (cancelled) return;
         if (idx + 1 < tourStops.length) {
-          setRState(s => ({ ...s, phase: 'flying', index: idx + 1 }));
+          setRState(s => ({ ...s, phase: 'traveling', index: idx + 1 }));
         } else {
           setRState(s => ({ ...s, phase: 'finale' }));
         }
-      }, dwellMs + 80);
+      }, foldMs + 40);
     } else if (rState.phase === 'finale') {
       setSrc('rehearse-done', legFC(tourLegs));
       setSrc('rehearse-active', EMPTY);
       setSrc('rehearse-comet', EMPTY);
       setSrc('rehearse-halo', EMPTY);
-      const dur = Math.round(1450 / speed);
+      const dur = Math.round(1400 / speed);
       const b = planBounds(p.plan) ?? boundsOf(tourStops.map(center));
       if (b) {
         map.fitBounds(b, { padding: overviewPad, pitch: 18, bearing: 0, maxZoom: 14.2, duration: dur, essential: true });
@@ -738,16 +852,39 @@ export default function LiveMap(p: Props) {
 
   const probe = p.probe;
   const labels = useMemo(() => stopLabels(p.plan), [p.plan]);
-  const hudStop = p.rehearsing && tourStops.length > 0
-    ? (rState.phase === 'overview' || rState.phase === 'finale' ? null : tourStops[Math.min(rState.index, tourStops.length - 1)])
+  const hudStop = p.rehearsing && tourStops.length > 0 && rState.phase !== 'overview' && rState.phase !== 'finale'
+    ? tourStops[Math.min(rState.index, tourStops.length - 1)]
     : null;
+  const showMiCard = Boolean(
+    p.rehearsing && hudStop && (rState.phase === 'arriving' || rState.phase === 'orbiting' || rState.phase === 'folding'),
+  );
+  const miCardState: 'open' | 'closing' = rState.phase === 'folding' ? 'closing' : 'open';
   const hudRef = hudStop && p.refs ? primaryRefForStop(hudStop, p.refs) : null;
   const hudLight = hudStop ? lightAt(hudStop, p.day, p.tz, p.minutes) : null;
   const hudWin = hudStop?.window
     ? `${hm(dateToLocal(hudStop.window.start, p.day, p.tz))}–${hm(dateToLocal(hudStop.window.end, p.day, p.tz))}`
     : null;
+  const hudWeather = hudStop && p.weather
+    ? p.weather.byStop.find(g => g.stopId === hudStop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, p.day, p.tz) - p.minutes) < 31)
+    : null;
+  const hudCoord = hudStop ? center(hudStop) : null;
+  const hudLeg = hudStop && rState.index > 0 ? tourLegs[rState.index - 1] : null;
   const nextSpeed = (): RehearseSpeed => (rState.speed === 1 ? 1.5 : rState.speed === 1.5 ? 0.8 : 1);
-  const jumpStop = (idx: number) => setRState(s => ({ ...s, phase: 'flying', index: idx, paused: false, runTick: s.runTick + 1 }));
+  const jumpStop = (idx: number) => setRState(s => ({ ...s, phase: 'traveling', index: idx, paused: false, runTick: s.runTick + 1 }));
+
+  const phaseText = rState.paused
+    ? '已暂停'
+    : rState.phase === 'overview'
+      ? '全景建镜'
+      : rState.phase === 'traveling'
+        ? '跟随移动'
+        : rState.phase === 'arriving'
+          ? '到站拉远'
+          : rState.phase === 'orbiting'
+            ? '环绕确认'
+            : rState.phase === 'folding'
+              ? '收起转场'
+              : '全程收官';
 
   return <div className="exl-map" ref={box}>
     {probe && (probe.places.length > 0 || probe.route) && !p.rehearsing && (
@@ -770,57 +907,92 @@ export default function LiveMap(p: Props) {
         {p.onClearProbe && <button type="button" className="exl-probe-clear" title="清除推演轨迹" onClick={p.onClearProbe}>×</button>}
       </div>
     )}
+    {showMiCard && hudStop && (
+      <aside className="exl-mi-card" data-state={miCardState} data-stop-state={hudStop.state} role="region" aria-label={`机位确认卡：${hudStop.name}`}>
+        <div className="exl-mi-scan" aria-hidden="true" />
+        <header className="exl-mi-head">
+          <div className="exl-mi-code">
+            <em>{labels[hudStop.id] ?? String(rState.index + 1)}</em>
+            <span>TARGET {String(rState.index + 1).padStart(2, '0')}/{String(tourStops.length).padStart(2, '0')}</span>
+            <i className="exl-mi-stamp">{hudStop.state === 'confirmed' ? 'CONFIRMED · 已确认' : 'CANDIDATE · 待确认'}</i>
+          </div>
+          <h4>{hudStop.name}</h4>
+          <small>
+            {KIND_TEXT[hudStop.kind]}
+            {hudCoord ? ` · ${hudCoord[1].toFixed(4)}°N ${hudCoord[0].toFixed(4)}°E` : ''}
+          </small>
+        </header>
+        {hudRef?.image?.src && (
+          <figure className="exl-mi-photo">
+            <img src={hudRef.image.src} alt={hudStop.name} />
+            <figcaption>{hudRef.kind === 'same-spot' ? '实拍参考' : '风格参考'} · {hudRef.platform ?? hudRef.author ?? '参考图'}</figcaption>
+          </figure>
+        )}
+        <dl className="exl-mi-kv">
+          <div><dt>拍摄时段</dt><dd>{hudWin ?? '时段未定'}</dd></div>
+          {hudLight && (
+            <div>
+              <dt>{hm(p.minutes)} 光线</dt>
+              <dd data-warn={hudLight.blocked || undefined}>{hudLight.state}</dd>
+            </div>
+          )}
+          {hudLight && (
+            <div>
+              <dt>太阳方位</dt>
+              <dd>{Math.round(hudLight.az)}° · 高度 {hudLight.alt.toFixed(1)}°</dd>
+            </div>
+          )}
+          {hudStop.focal?.length ? <div><dt>推荐焦段</dt><dd>{hudStop.focal.map(f => `${f}mm`).join(' / ')}</dd></div> : null}
+          {hudWeather && <div><dt>实时预报</dt><dd>云 {hudWeather.cloud ?? '—'}% · 风 {hudWeather.wind ?? '—'} m/s</dd></div>}
+        </dl>
+        {hudStop.reason && <p className="exl-mi-reason">{hudStop.reason}</p>}
+        <footer className="exl-mi-foot">
+          {hudStop.state === 'candidate' ? (
+            <>
+              {p.onKeepStop && <button type="button" className="exl-mi-btn is-confirm" onClick={() => p.onKeepStop?.(hudStop.id)}>✓ 确认机位</button>}
+              {p.onDropStop && <button type="button" className="exl-mi-btn" onClick={() => p.onDropStop?.(hudStop.id)}>放弃</button>}
+            </>
+          ) : (
+            <span className="exl-mi-ok"><i />已锁定机位</span>
+          )}
+          {p.onOpenStop && (
+            <button type="button" className="exl-mi-btn is-open" onClick={() => p.onOpenStop?.(hudStop.id)}>打开白模 →</button>
+          )}
+        </footer>
+      </aside>
+    )}
     {p.rehearsing && tourStops.length > 0 && (
       <div className="exl-rehearse-bar" data-phase={rState.phase} data-paused={rState.paused || undefined} role="region" aria-label="路线预演控制栏">
-        {hudRef?.image?.src && (
-          <div className="exl-rehearse-thumb">
-            <img src={hudRef.image.src} alt={hudStop?.name ?? ''} />
-          </div>
-        )}
         <div className="exl-rehearse-main">
           <div className="exl-rehearse-top">
             <em className="exl-rehearse-step">
               {rState.phase === 'overview'
                 ? `全览 · ${tourStops.length} 站`
                 : rState.phase === 'finale'
-                  ? `全程收官 · ${tourStops.length} 站`
+                  ? `收官 · ${tourStops.length} 站`
                   : `${String(rState.index + 1).padStart(2, '0')} / ${String(tourStops.length).padStart(2, '0')}`}
             </em>
             <b className="exl-rehearse-title">
               {rState.phase === 'overview'
-                ? `${p.plan.destination?.name ?? '整日路线'} · 即将起飞`
+                ? `${p.plan.destination?.name ?? '整日路线'} · 即将出发`
                 : rState.phase === 'finale'
                   ? `${p.plan.destination?.name ?? '全天行程'}预演完成`
-                  : hudStop?.name}
+                  : rState.phase === 'traveling' && rState.index > 0
+                    ? `前往 ${hudStop?.name}`
+                    : hudStop?.name}
             </b>
-            <span className="exl-rehearse-tag">
-              {rState.paused
-                ? '已暂停'
-                : rState.phase === 'overview'
-                  ? '全景建镜'
-                  : rState.phase === 'flying'
-                    ? '飞往机位'
-                    : rState.phase === 'dwelling'
-                      ? '环绕聚焦'
-                      : '拉远全览'}
-            </span>
-          </div>
-          <div className="exl-rehearse-meta">
-            {hudStop ? (
-              <>
-                {hudWin && <span>{hudWin}</span>}
-                {hudLight && <span data-warn={hudLight.blocked || undefined}>{hudLight.state} · 太阳 {Math.round(hudLight.az)}°</span>}
-                {hudStop.focal?.length ? <span>{hudStop.focal.map(f => `${f}mm`).join('/')}</span> : null}
-                {hudStop.reason && <i className="exl-rehearse-note">{hudStop.reason}</i>}
-              </>
-            ) : (
-              <span>{rState.phase === 'finale' ? '可点击任意站号复看，或点「重播」再飞一遍' : '按拍摄时间顺次遍历每个停留点并同步太阳光线'}</span>
+            {rState.phase === 'traveling' && hudLeg && (
+              <span className="exl-rehearse-leg">
+                {hudLeg.distanceM != null ? `${(hudLeg.distanceM / 1000).toFixed(1)}km` : ''}
+                {hudLeg.durationMin != null ? ` · ${hudLeg.durationMin}分` : ''}
+              </span>
             )}
+            <span className="exl-rehearse-tag">{phaseText}</span>
           </div>
           <div className="exl-rehearse-pips" role="tablist" aria-label="预演站点进度">
             {tourStops.map((st, idx) => {
-              const active = (rState.phase === 'flying' || rState.phase === 'dwelling') && rState.index === idx;
-              const done = rState.phase === 'finale' || ((rState.phase === 'flying' || rState.phase === 'dwelling') && idx < rState.index);
+              const active = rState.phase !== 'overview' && rState.phase !== 'finale' && rState.index === idx;
+              const done = rState.phase === 'finale' || (rState.phase !== 'overview' && idx < rState.index);
               return (
                 <button
                   key={st.id}
@@ -866,14 +1038,6 @@ export default function LiveMap(p: Props) {
             title="切换运镜速度"
             onClick={() => setRState(s => ({ ...s, speed: nextSpeed() }))}
           >{rState.speed}x</button>
-          {hudStop && p.onOpenStop && (
-            <button
-              type="button"
-              className="exl-rbtn"
-              title="打开该机位详情与白模"
-              onClick={() => p.onOpenStop?.(hudStop.id)}
-            >机位</button>
-          )}
           <button
             type="button"
             className="exl-rbtn is-close"

@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { buildViewing, viewingKind, viewingLabel } from './components/workbenches/explore/live/viewing';
 import { planHasLocation } from './components/workbenches/explore/live/state';
 import { visibleUserText } from './data/explore-live';
-import { legCoordinates, orderedStops, stopMidMinutes, targetCameraForStop } from './components/workbenches/explore/live/rehearse';
+import {
+  buildPathSampler, chaseZoomAt, legCoordinates, lerpBearing, orderedStops, stopMidMinutes, targetCameraForStop,
+} from './components/workbenches/explore/live/rehearse';
 import type { ExplorePlan, Stop } from '../packages/contracts/src/explore';
 
 const stop = {
@@ -68,5 +70,13 @@ describe('explore viewing', () => {
     const cam = targetCameraForStop(sLate, 1, [121.57, 38.88]);
     expect(cam.pitch).toBeGreaterThan(40);
     expect(cam.bearing).toBe(18);
+    expect(cam.orbitZoom).toBeLessThan(cam.closeZoom);
+
+    const sampler = buildPathSampler(leg.coords);
+    expect(sampler.totalMeters).toBeGreaterThan(5000);
+    const mid = sampler.sampleAt(0.5);
+    expect(mid.prefix.length).toBeGreaterThan(2);
+    expect(chaseZoomAt(0.5, sampler.totalMeters)).toBeLessThan(chaseZoomAt(1, sampler.totalMeters));
+    expect(lerpBearing(170, -170, 0.5)).toBe(-180);
   });
 });
