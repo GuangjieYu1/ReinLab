@@ -233,7 +233,7 @@ export type Stage = {
   heroBounds?: { min: V3; max: V3 } | null;
 };
 
-/** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。 */
+/** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。返回主光与半球光以便加载大尺度 Blender 场景时动态适配阴影盒。 */
 function studio(scene: THREE.Scene, track: Trash) {
   const c = document.createElement('canvas'); c.width = 4; c.height = 256;
   const g = c.getContext('2d')!, grad = g.createLinearGradient(0, 0, 0, 256);
@@ -241,14 +241,16 @@ function studio(scene: THREE.Scene, track: Trash) {
   g.fillStyle = grad; g.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
   scene.background = tex; track.also(() => tex.dispose());
-  scene.add(new THREE.HemisphereLight(0xdfe4ea, 0x2a2724, 1.1));
+  const hemi = new THREE.HemisphereLight(0xdfe4ea, 0x2a2724, 1.1);
+  scene.add(hemi);
   const key = new THREE.DirectionalLight(0xfff3e2, 2.1);
   key.position.set(-4.5, 8.5, 4); key.castShadow = true;
-  key.shadow.mapSize.set(1024, 1024); key.shadow.camera.near = .5; key.shadow.camera.far = 40;
+  key.shadow.mapSize.set(2048, 2048); key.shadow.camera.near = .5; key.shadow.camera.far = 40;
   key.shadow.camera.left = -12; key.shadow.camera.right = 12; key.shadow.camera.top = 12; key.shadow.camera.bottom = -12;
-  key.shadow.bias = -.0012; key.shadow.normalBias = .02;
-  scene.add(key); track.also(() => key.shadow.map?.dispose());
+  key.shadow.bias = -.0008; key.shadow.normalBias = .03;
+  scene.add(key); scene.add(key.target); track.also(() => key.shadow.map?.dispose());
   const fill = new THREE.DirectionalLight(0xc8d4e4, .55); fill.position.set(5, 3.5, -5); scene.add(fill);
+  return { key, hemi, fill };
 }
 
 /**
@@ -259,11 +261,11 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   const track = new Trash(), scene = new THREE.Scene(), editOnly: THREE.Object3D[] = [];
   const editAid = <T extends THREE.Object3D>(x: T) => { x.userData.editOnly = true; editOnly.push(x); return x; };
   let alive = true;
-  studio(scene, track);
-  // 接影地面
+  const lights = studio(scene, track);
+  // 接影地面（Blender 代理自带完整地坪/海面，不叠 80m 小方片避免阴影条纹）
   const floorGeo = track.geo(new THREE.PlaneGeometry(80, 80));
   const floor = new THREE.Mesh(floorGeo, track.mat(new THREE.ShadowMaterial({ opacity: .32 })));
-  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; floor.visible = !sc.blenderProxyUrl; scene.add(floor);
   if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(editAid(grid)); track.also(() => grid.dispose()); }
   // 房间木地板 + 轮廓线（使用 Blender 低模代理时不铺木地板，仅保留编辑轮廓线辅助对齐）
   if (sc.room) {
@@ -297,20 +299,54 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
       clone.traverse(x => {
         const m = x as THREE.Mesh;
         if (!m.isMesh) return;
-        m.castShadow = true; m.receiveShadow = true;
+        // 双面渲染：Blender 默认双面，Three.js 默认 FrontSide 会把薄曲壳/法线翻转的屋面完全剔除成破洞
+        const mats = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+        for (const mt of mats) {
+          if (mt && 'side' in mt) (mt as THREE.Material).side = THREE.DoubleSide;
+        }
         tmp.setFromObject(m);
         if (tmp.isEmpty()) return;
         fBox.union(tmp);
         const sz = tmp.getSize(new THREE.Vector3());
-        // 过滤 >420m 的超大背景海面/远景草坪，确保相机精确围绕主建筑而非 5 公里海面
-        if (Math.max(sz.x, sz.z) <= 420 || sz.y > 12) hBox.union(tmp);
+        const isHugeBackdrop = Math.max(sz.x, sz.z) > 420 && sz.y <= 12;
+        m.castShadow = !isHugeBackdrop && sc.blenderSpaceType !== 'indoor';
+        m.receiveShadow = sc.blenderSpaceType !== 'indoor';
+        // 过滤 >420m 的超大背景海面/远景草坪，确保相机与阴影盒精确围绕主建筑而非 5 公里海面
+        if (!isHugeBackdrop) hBox.union(tmp);
       });
       const chosen = !hBox.isEmpty() ? hBox : !fBox.isEmpty() ? fBox : null;
-      if (chosen && stageRef) {
-        stageRef.heroBounds = {
-          min: [chosen.min.x, chosen.min.y, chosen.min.z],
-          max: [chosen.max.x, chosen.max.y, chosen.max.z],
-        };
+      if (chosen) {
+        const c = chosen.getCenter(new THREE.Vector3());
+        const sz = chosen.getSize(new THREE.Vector3());
+        const span = Math.max(12, sz.x, sz.z);
+        if (sc.blenderSpaceType === 'indoor') {
+          // 室内展厅关闭外部太阳硬投影，避免屋顶投影把室内切黑，适当提升环境与补光看清展品
+          lights.key.castShadow = false;
+          lights.key.intensity = 1.25;
+          lights.hemi.intensity = 1.45;
+          lights.fill.intensity = 0.85;
+        } else {
+          // 室外大建筑动态扩充阴影盒与光源位置，根治固定 24m 阴影盒在 300m 建筑上拉出的黑白条纹
+          const r = Math.max(24, span * 0.72);
+          lights.key.position.set(c.x - r * 0.75, c.y + r * 1.15, c.z + r * 0.65);
+          lights.key.target.position.copy(c);
+          lights.key.target.updateMatrixWorld();
+          lights.key.shadow.camera.left = -r;
+          lights.key.shadow.camera.right = r;
+          lights.key.shadow.camera.top = r;
+          lights.key.shadow.camera.bottom = -r;
+          lights.key.shadow.camera.near = Math.max(1, r * 0.05);
+          lights.key.shadow.camera.far = r * 4.5;
+          lights.key.shadow.camera.updateProjectionMatrix();
+          lights.key.shadow.normalBias = Math.max(0.06, r * 0.0022);
+          lights.key.shadow.bias = -0.0005;
+        }
+        if (stageRef) {
+          stageRef.heroBounds = {
+            min: [chosen.min.x, chosen.min.y, chosen.min.z],
+            max: [chosen.max.x, chosen.max.y, chosen.max.z],
+          };
+        }
       }
       scene.add(clone);
       o.onReady?.();
@@ -519,7 +555,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   // WebGL：抗锯齿、ACESFilmic、sRGB、PCFSoftShadow（far=8000 支持大尺度室外建筑与海面不裁切）
   useEffect(() => {
     const el = host.current!;
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false, logarithmicDepthBuffer: true });
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;

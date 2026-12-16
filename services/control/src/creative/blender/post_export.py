@@ -570,18 +570,50 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
                 pass
             obj.select_set(False)
 
-    # 按面数分配 Decimate 预算；对超高面数场景（如 2,400 万面外部 .blend）允许更低比例快速收敛。
+    # 优先对零碎配景/树冠/暗色阴缝做分级减面，最大限度保住主建筑曲壳与分格面板（如 <4000 面的菱格白铝板）完整不破洞
     cur_tris, _, _ = evaluated_mesh_stats(scene)
     if cur_tris > max_tris and cur_tris > 0:
-        target = float(max_tris) * (0.78 if cur_tris > max_tris * 10 else 0.92)
-        ratio = max(0.001, target / float(cur_tris))
-        min_polys = 64 if cur_tris > max_tris * 15 else 12
-        add_decimate(scene, ratio, min_polys=min_polys)
-    for _ in range(3):
-        preview_tris, _, _ = evaluated_mesh_stats(scene)
-        if preview_tris <= max_tris or preview_tris <= 0:
-            break
-        add_decimate(scene, max(0.001, float(max_tris) * 0.85 / float(preview_tris)), min_polys=4)
+        scatter_tokens = (
+            "树", "绿化", "灌木", "草", "花", "访客", "人", "阴缝", "拼缝",
+            "tree", "foliage", "canopy", "bush", "grass", "leaf", "crowd", "visitor", "person", "seam", "groove",
+        )
+        # 阶段 1：先压重型配景/树冠/背板阴缝（保留轮廓但释放大量预算给主建筑壳体）
+        for obj in list(scene.objects):
+            if obj.type != "MESH" or not obj.data:
+                continue
+            polys = len(obj.data.polygons)
+            if polys < 2200:
+                continue
+            low = obj.name.lower()
+            if any(tok in low for tok in scatter_tokens):
+                target_polys = 1400.0 if polys > 25000 else 900.0
+                mod = obj.modifiers.new(name="__REINLAB_DECIMATE_SCATTER", type="DECIMATE")
+                mod.decimate_type = "COLLAPSE"
+                mod.ratio = max(0.02, min(0.22, target_polys / float(polys)))
+
+        # 阶段 2：优先只对重型大网格（>=4000 面，再逐步降阈到 1200 -> 64 -> 12）做减面，保护分片幕墙面板不消失
+        for min_polys in (4000, 1200, 64, 12, 4):
+            preview_tris, _, _ = evaluated_mesh_stats(scene)
+            if preview_tris <= max_tris or preview_tris <= 0:
+                break
+            heavy_tris = 0
+            for obj in scene.objects:
+                if obj.type == "MESH" and obj.data and len(obj.data.polygons) >= min_polys:
+                    heavy_tris += sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
+            protected_tris = max(0, preview_tris - heavy_tris)
+            target_total = float(max_tris) * (0.80 if preview_tris > max_tris * 10 else 0.92)
+            if heavy_tris > 0 and target_total > protected_tris + 1000:
+                ratio = max(0.002, (target_total - protected_tris) / float(heavy_tris))
+                add_decimate(scene, ratio, min_polys=min_polys)
+            elif min_polys <= 64:
+                add_decimate(scene, max(0.001, target_total / float(preview_tris)), min_polys=min_polys)
+
+    # 强制所有导出材质关闭背面剔除（Blender Cycles 默认双面渲染，避免 Three.js 中薄曲壳背面消失）
+    for mat in list(bpy.data.materials):
+        try:
+            mat.use_backface_culling = False
+        except Exception:
+            pass
 
     # 若外部超大场景含上千个零碎散落件（如 1,600+ 棵独立小灌木/石子）导致减面下限仍略超预算，
     # 仅在代理副本上按体积从小到大裁剪超出前 400 大主体的微小配景（<3m），保住 100% 主建筑并落入网页预算。
