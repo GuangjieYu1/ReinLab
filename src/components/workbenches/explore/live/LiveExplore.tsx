@@ -719,7 +719,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         : <button className="rh-btn" onClick={() => setPopNote({ open: true, text: '' })}>在这里加笔记</button>}
       <button className="dm-link" onClick={() => setPop(null)}>关闭</button>
     </div>}
-    {stop && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} />}
+    {stop && <StopAside plan={plan} stop={stop} day={day} tz={tz} minutes={t} weather={weather} refs={x.snap.refs} onKeep={() => keep(stop.id)} onDrop={() => { drop(stop.id); setSel(null); }} onOpen={() => setFace('spot')} onClose={() => setSel(null)} />}
     {onboard && <OnboardBar
       q={onboardQ} found={onboardFound}
       onQ={setOnboardQ} onPick={f => { setOnboardQ(''); setOnboardFound(null); void x.run([{ op: 'plan.set', patch: { destination: { name: f.name, center: f.at, timezone: tz } } }]); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); }}

@@ -36,11 +36,21 @@ export function StopCard({ plan, stop, tz, onKeep, onDrop, onOpen, compact }: {
 }
 
 /** 地图右侧的选中停留点摘要（沿用原 .ex-card）。 */
-export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep, onDrop, onOpen }: {
+export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep, onDrop, onOpen, onClose }: {
   plan: ExplorePlan; stop: Stop; day: string; tz: string; minutes: number; weather: WeatherView | null; refs: RefImage[];
-  onKeep: () => void; onDrop: () => void; onOpen: () => void;
+  onKeep: () => void; onDrop: () => void; onOpen: () => void; onClose?: () => void;
 }) {
   const [zoom, setZoom] = useState<RefImage | null>(null);
+  useEffect(() => {
+    if (!onClose) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (zoom) setZoom(null);
+      else onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, zoom]);
   const l = lightAt(stop, day, tz, minutes), label = stopLabels(plan)[stop.id];
   const w = weather?.byStop.find(g => g.stopId === stop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, day, tz) - minutes) < 31);
   const spotRefs = refs
@@ -48,7 +58,11 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
     .sort((a, b) => (a.kind === 'same-spot' ? -1 : 1) - (b.kind === 'same-spot' ? -1 : 1))
     .slice(0, 3);
   return <aside className="ex-card exl-aside">
-    <header><b>{label}</b><div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div></header>
+    <header>
+      <b>{label}</b>
+      <div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div>
+      {onClose && <button type="button" className="exl-aside-close" aria-label="关闭机位摘要" title="关闭（Esc）" onClick={onClose}>×</button>}
+    </header>
     <dl className="ex-kv">
       <div><dt>时段</dt><dd>{win(stop, day, tz)}</dd></div>
       {stop.focal?.length ? <div><dt>焦段</dt><dd>{stop.focal.map(f => `${f}mm`).join(' · ')}</dd></div> : null}

@@ -26,7 +26,9 @@
 .exl-pop[data-up] { transform: translate(10px, calc(-100% - 10px)); }
 .exl-pop small { font: 500 10px/1 var(--rh-f-mono); color: #6b6865; }
 
-.exl-aside { position: absolute; right: 12px; top: 12px; z-index: 2; max-height: calc(100% - 24px); overflow: auto; }
+.exl-aside { position: absolute; right: 12px; top: 12px; z-index: 2; width: min(320px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto; border: 1px solid #141213; box-shadow: 4px 4px 0 #14121322; }
+.exl-aside-close { margin-left: auto; flex: none; width: 24px; height: 24px; border: 1px solid #ffffff33; background: transparent; color: #fbfbf9; font: 700 15px/1 var(--rh-f-mono); display: grid; place-items: center; cursor: pointer; }
+.exl-aside-close:hover { border-color: #ff7a1a; color: #ff7a1a; }
 .exl-aside-ref { margin: 8px 0 0; } .exl-aside-ref img { width: 100%; display: block; aspect-ratio: 3 / 2; object-fit: cover; border: 1px solid #14121333; }
 .exl-aside-ref figcaption { font: 500 10px/1.4 var(--rh-f-mono); color: #6b6865; margin-top: 4px; }
 
