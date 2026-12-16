@@ -106,6 +106,7 @@ export default function WorldBibleWall({
   const [modelGroups, setModelGroups] = useState<{ provider: string; label: string; models: { id: string; label: string }[] }[]>([]);
   const [blenderPreset, setBlenderPreset] = useState<'normal' | 'strong' | 'custom'>('strong');
   const [blenderModel, setBlenderModel] = useState<string>('');
+  const [blenderSpaceType, setBlenderSpaceType] = useState<'auto' | 'indoor' | 'outdoor'>('auto');
   const [genJob, setGenJob] = useState<BlenderGenerateJob | null>(null);
   const [genErr, setGenErr] = useState('');
   const [importingPlaceId, setImportingPlaceId] = useState<string | null>(null);
@@ -165,8 +166,8 @@ export default function WorldBibleWall({
     onFocusPlace?.(placeId);
     try {
       const body = blenderPreset === 'custom' && blenderModel
-        ? { model: blenderModel }
-        : { preset: blenderPreset === 'strong' ? ('strong' as const) : ('normal' as const) };
+        ? { model: blenderModel, spaceType: blenderSpaceType }
+        : { preset: blenderPreset === 'strong' ? ('strong' as const) : ('normal' as const), spaceType: blenderSpaceType };
       const started = await adapter.blenderGeneratePlace(placeId, body);
       setGenJob(started.job);
     } catch (e) {
@@ -359,6 +360,17 @@ export default function WorldBibleWall({
                   ))}
                 </select>
               )}
+              <select
+                className="cw-aswork"
+                aria-label="空间类型"
+                value={blenderSpaceType}
+                onChange={e => setBlenderSpaceType(e.target.value as 'auto' | 'indoor' | 'outdoor')}
+                title="自动按地点名与尺度判别室内/室外，也可显式强制室内（切顶内部四视图自检）或室外"
+              >
+                <option value="auto">空间：自动判别</option>
+                <option value="indoor">空间：室内展厅</option>
+                <option value="outdoor">空间：室外建筑</option>
+              </select>
               <button className="rh-btn is-solid" onClick={() => openScoutFor()}>派群研采景</button>
               <button
                 className={`rh-btn cw-wall-drop${dragOver === 'global' ? ' is-over' : ''}`}

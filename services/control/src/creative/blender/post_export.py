@@ -29,6 +29,7 @@ def parse_args():
     p.add_argument("--max-tex", type=int, default=1024)
     p.add_argument("--render-quad", action="store_true")
     p.add_argument("--lookdev", choices=["auto", "daylight", "golden", "blue_hour", "interior", "none"], default="auto")
+    p.add_argument("--space-type", choices=["outdoor", "indoor"], default="outdoor")
     return p.parse_args(argv)
 
 
@@ -148,10 +149,11 @@ def hero_focus_bounds(scene, fallback_min, fallback_max):
     return (cmin, cmax) if found else (fallback_min, fallback_max)
 
 
-def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
-    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角（斜向航拍/90°顶视/正面低视/背面低视）供视觉自检。"""
+def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type="outdoor"):
+    """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角供视觉自检（支持室外绕飞与室内切顶内部广角）。"""
     temp_objs = []
     temp_world = False
+    hidden_ceil = []
     try:
         fmin, fmax = hero_focus_bounds(scene, min_b, max_b)
         cx = 0.5 * (fmin[0] + fmax[0])
@@ -162,9 +164,9 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
         dz = max(1.0, fmax[2] - fmin[2])
         radius = max(1.5, 0.5 * math.sqrt(dx * dx + dy * dy + dz * dz))
 
-        # 若无相机则建临时广角俯斜机位
+        # 若无相机则建临时机位
         cam_data = bpy.data.cameras.new("__REINLAB_CHECK_CAM")
-        cam_data.lens = 30.0
+        cam_data.lens = 22.0 if space_type == "indoor" else 30.0
         cam_data.clip_start = 0.05
         cam_data.clip_end = 5000.0
         cam_obj = bpy.data.objects.new("__REINLAB_CHECK_CAM", cam_data)
@@ -177,34 +179,55 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
             cam_obj.location = eye_vec
             cam_obj.rotation_euler = (tgt_vec - eye_vec).normalized().to_track_quat("-Z", "Y").to_euler()
 
-        aim(
-            Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90)),
-            Vector((cx, cy, cz * 0.5)),
-            lens=30.0,
-        )
+        if space_type == "indoor":
+            eye_z = fmin[2] + max(1.7, min(3.4, dz * 0.28))
+            aim(
+                Vector((cx + dx * 0.34, cy - dy * 0.34, eye_z)),
+                Vector((cx - dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.38)),
+                lens=22.0,
+            )
+        else:
+            aim(
+                Vector((cx + radius * 1.35, cy - radius * 1.50, cz + radius * 0.90)),
+                Vector((cx, cy, cz * 0.5)),
+                lens=30.0,
+            )
         prev_cam = scene.camera
         scene.camera = cam_obj
 
-        # 无灯光时补柔和默认日光+环境，避免纯黑图
+        # 无灯光时补默认照明：室外补日光，室内补顶棚柔光面灯避免黑图或强日光穿墙
         has_lights = any(o.type == "LIGHT" and not o.hide_render for o in scene.objects)
         if not has_lights:
-            sun_data = bpy.data.lights.new("__REINLAB_CHECK_SUN", type="SUN")
-            sun_data.energy = 3.0
-            sun_obj = bpy.data.objects.new("__REINLAB_CHECK_SUN", sun_data)
-            sun_obj.rotation_euler = (math.radians(55), 0.0, math.radians(35))
-            scene.collection.objects.link(sun_obj)
-            temp_objs.append(sun_obj)
+            if space_type == "indoor":
+                area_data = bpy.data.lights.new("__REINLAB_CHECK_AREA", type="AREA")
+                area_data.energy = max(600.0, dx * dy * 4.0)
+                area_data.size = max(2.0, min(dx, dy) * 0.55)
+                area_obj = bpy.data.objects.new("__REINLAB_CHECK_AREA", area_data)
+                area_obj.location = (cx, cy, fmax[2] - max(0.3, dz * 0.08))
+                scene.collection.objects.link(area_obj)
+                temp_objs.append(area_obj)
+            else:
+                sun_data = bpy.data.lights.new("__REINLAB_CHECK_SUN", type="SUN")
+                sun_data.energy = 3.0
+                sun_obj = bpy.data.objects.new("__REINLAB_CHECK_SUN", sun_data)
+                sun_obj.rotation_euler = (math.radians(55), 0.0, math.radians(35))
+                scene.collection.objects.link(sun_obj)
+                temp_objs.append(sun_obj)
         if scene.world is None:
             w = bpy.data.worlds.new("__REINLAB_CHECK_WORLD")
             w.use_nodes = True
             bg = w.node_tree.nodes.get("Background")
             if bg:
-                bg.inputs[0].default_value = (0.18, 0.22, 0.28, 1.0)
-                bg.inputs[1].default_value = 0.8
+                if space_type == "indoor":
+                    bg.inputs[0].default_value = (0.04, 0.05, 0.08, 1.0)
+                    bg.inputs[1].default_value = 0.25
+                else:
+                    bg.inputs[0].default_value = (0.18, 0.22, 0.28, 1.0)
+                    bg.inputs[1].default_value = 0.8
             scene.world = w
             temp_world = True
-        else:
-            # 已有世界但环境光过暗时补到可见亮度，避免空暗图。
+        elif space_type != "indoor":
+            # 室外已有世界但环境光过暗时补到可见亮度，避免空暗图；室内允许暗场博物馆氛围。
             try:
                 bg = scene.world.node_tree.nodes.get("Background") if scene.world.use_nodes else None
                 if bg and float(bg.inputs[1].default_value) < 0.35:
@@ -229,38 +252,101 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None):
             scene.render.resolution_x = 640
             scene.render.resolution_y = 360
             scene.render.image_settings.quality = 86
-            tgt = Vector((cx, cy, fmin[2] + dz * 0.42))
-            # 1. 斜向航拍 3/4
-            aim(Vector((cx + radius * 1.45, cy - radius * 1.55, cz + radius * 0.85)), tgt, lens=32.0)
-            scene.render.filepath = quad_paths[0]
-            bpy.ops.render.render(write_still=True)
-            # 2. 90° 顶视总平面（正交投影，直接核查翼体拓扑、间距与栈桥）
-            cam_data.type = "ORTHO"
-            cam_data.ortho_scale = max(dx, dy) * 1.32
-            cam_obj.location = Vector((cx, cy, fmax[2] + max(120.0, radius * 2.2)))
-            cam_obj.rotation_euler = (0.0, 0.0, 0.0)
-            scene.render.filepath = quad_paths[1]
-            bpy.ops.render.render(write_still=True)
-            # 3. 正面低视角平视（核查建筑高度比例与前/海侧巨口）
-            aim(
-                Vector((cx - radius * 0.45, cy - radius * 1.85, max(fmin[2] + 6.0, fmin[2] + dz * 0.55))),
-                tgt,
-                lens=34.0,
-            )
-            scene.render.filepath = quad_paths[2]
-            bpy.ops.render.render(write_still=True)
-            # 4. 背面/对向低视角（专门核查是否把背面封死成实心白盒）
-            aim(
-                Vector((cx + radius * 0.65, cy + radius * 1.85, max(fmin[2] + 8.0, fmin[2] + dz * 0.72))),
-                tgt,
-                lens=34.0,
-            )
-            scene.render.filepath = quad_paths[3]
-            bpy.ops.render.render(write_still=True)
+            if space_type == "indoor":
+                # 1. 室内切顶俯视总平面（临时隐藏屋顶/天花封盖，保留悬吊展品，核查展陈动线与平面布局）
+                ceil_cut = fmin[2] + dz * 0.72
+                keep_tokens = ("ptero", "dino", "trex", "fossil", "skeleton", "exhibit", "wing", "翼龙", "恐龙", "骨架", "化石", "展品")
+                ceil_tokens = ("ceil", "roof", "canopy", "soffit", "顶", "天花", "屋面", "穹顶", "肋梁")
+                for o in scene.objects:
+                    if o.type != "MESH" or o.hide_render or o.name.startswith("__REINLAB_"):
+                        continue
+                    low = o.name.lower()
+                    if any(k in low for k in keep_tokens):
+                        continue
+                    pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+                    oz_min = min(p.z for p in pts)
+                    oz_max = max(p.z for p in pts)
+                    ox_span = max(p.x for p in pts) - min(p.x for p in pts)
+                    oy_span = max(p.y for p in pts) - min(p.y for p in pts)
+                    is_top_shell = oz_min >= ceil_cut or (any(k in low for k in ceil_tokens) and oz_max >= ceil_cut and max(ox_span, oy_span) > min(dx, dy) * 0.35)
+                    if is_top_shell:
+                        o.hide_render = True
+                        hidden_ceil.append(o)
+                cam_data.type = "ORTHO"
+                cam_data.ortho_scale = max(dx, dy) * 1.12
+                cam_obj.location = Vector((cx, cy, fmax[2] + max(40.0, dz * 2.5)))
+                cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+                scene.render.filepath = quad_paths[0]
+                bpy.ops.render.render(write_still=True)
+                for o in hidden_ceil:
+                    o.hide_render = False
+                hidden_ceil.clear()
+
+                # 2. 室内主对角人视广角（22mm，核查核心展岛、吊顶肋梁与墙面灯箱）
+                eye_low = fmin[2] + max(1.65, min(2.4, dz * 0.22))
+                aim(
+                    Vector((cx + dx * 0.35, cy - dy * 0.35, eye_low)),
+                    Vector((cx - dx * 0.08, cy + dy * 0.08, fmin[2] + dz * 0.38)),
+                    lens=22.0,
+                )
+                scene.render.filepath = quad_paths[1]
+                bpy.ops.render.render(write_still=True)
+
+                # 3. 室内反向对角人视广角（22mm，确保入口/背面展墙与展柜无空白穿帮）
+                aim(
+                    Vector((cx - dx * 0.35, cy + dy * 0.35, eye_low)),
+                    Vector((cx + dx * 0.08, cy - dy * 0.08, fmin[2] + dz * 0.38)),
+                    lens=22.0,
+                )
+                scene.render.filepath = quad_paths[2]
+                bpy.ops.render.render(write_still=True)
+
+                # 4. 室内挑空夹层俯拍视角（24mm，俯瞰骨架展台、化石墙、展柜与地坪反光）
+                aim(
+                    Vector((cx - dx * 0.34, cy - dy * 0.34, fmin[2] + dz * 0.55)),
+                    Vector((cx + dx * 0.06, cy + dy * 0.06, fmin[2] + dz * 0.24)),
+                    lens=24.0,
+                )
+                scene.render.filepath = quad_paths[3]
+                bpy.ops.render.render(write_still=True)
+            else:
+                tgt = Vector((cx, cy, fmin[2] + dz * 0.42))
+                # 1. 斜向航拍 3/4
+                aim(Vector((cx + radius * 1.45, cy - radius * 1.55, cz + radius * 0.85)), tgt, lens=32.0)
+                scene.render.filepath = quad_paths[0]
+                bpy.ops.render.render(write_still=True)
+                # 2. 90° 顶视总平面（正交投影，直接核查翼体拓扑、间距与栈桥）
+                cam_data.type = "ORTHO"
+                cam_data.ortho_scale = max(dx, dy) * 1.32
+                cam_obj.location = Vector((cx, cy, fmax[2] + max(120.0, radius * 2.2)))
+                cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+                scene.render.filepath = quad_paths[1]
+                bpy.ops.render.render(write_still=True)
+                # 3. 正面低视角平视（核查建筑高度比例与前/海侧巨口）
+                aim(
+                    Vector((cx - radius * 0.45, cy - radius * 1.85, max(fmin[2] + 6.0, fmin[2] + dz * 0.55))),
+                    tgt,
+                    lens=34.0,
+                )
+                scene.render.filepath = quad_paths[2]
+                bpy.ops.render.render(write_still=True)
+                # 4. 背面/对向低视角（专门核查是否把背面封死成实心白盒）
+                aim(
+                    Vector((cx + radius * 0.65, cy + radius * 1.85, max(fmin[2] + 8.0, fmin[2] + dz * 0.72))),
+                    tgt,
+                    lens=34.0,
+                )
+                scene.render.filepath = quad_paths[3]
+                bpy.ops.render.render(write_still=True)
 
         scene.camera = prev_cam
         return engine
     finally:
+        for o in hidden_ceil:
+            try:
+                o.hide_render = False
+            except Exception:
+                pass
         for obj in temp_objs:
             bpy.data.objects.remove(obj, do_unlink=True)
         if temp_world and scene.world and scene.world.name == "__REINLAB_CHECK_WORLD":
@@ -362,6 +448,8 @@ def apply_lookdev_preset(scene, preset):
             vs.exposure = 0.05
         elif preset == "blue_hour":
             vs.exposure = 0.15
+        elif preset == "interior":
+            vs.exposure = 0.10
     except Exception:
         pass
 
@@ -596,7 +684,7 @@ def main():
         if args.render_quad
         else None
     )
-    engine = render_check_image(scene, min_b, max_b, check_path, quad_paths=quad_paths)
+    engine = render_check_image(scene, min_b, max_b, check_path, quad_paths=quad_paths, space_type=args.space_type)
 
     # 在副本上降精度导出 preview.glb；若超字节上限自动二次降档
     preview_tris, preview_bytes = build_proxy_glb(blend_path, glb_path, args.max_tris, args.max_tex)

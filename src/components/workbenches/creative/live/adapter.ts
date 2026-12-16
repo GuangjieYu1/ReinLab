@@ -115,8 +115,8 @@ export interface CreativeAdapter {
   /** PRD 51：异步启动 Blender 渲染任务并轮询实时逐帧进度。 */
   blenderStartSceneRender?(sceneId: string, body: { workId: string; shotIds?: string[]; force?: boolean; engine?: 'eevee' | 'cycles' }): Promise<{ jobId: string; statusUrl: string; job: BlenderSceneJob }>;
   blenderGetJob?(jobId: string): Promise<BlenderSceneJob>;
-  /** Blender 自动建景（普通模式 / 强模型模式 / 自选 Magpie 与设置页模型）。 */
-  blenderGeneratePlace?(placeId: string, body: { preset?: 'normal' | 'strong'; model?: string; instructions?: string; reasoningEffort?: 'low' | 'medium' | 'high'; lookdev?: 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' }): Promise<{ jobId: string; job: BlenderGenerateJob }>;
+  /** Blender 自动建景（普通模式 / 强模型模式 / 自选 Magpie 与设置页模型，支持自动/室内/室外空间模式）。 */
+  blenderGeneratePlace?(placeId: string, body: { preset?: 'normal' | 'strong'; model?: string; instructions?: string; reasoningEffort?: 'low' | 'medium' | 'high'; lookdev?: 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior'; spaceType?: 'auto' | 'indoor' | 'outdoor' }): Promise<{ jobId: string; job: BlenderGenerateJob }>;
   blenderGetGenerateJob?(jobId: string): Promise<BlenderGenerateJob>;
   /** 导入外部精雕 .blend 工程并自动走无头双轨减面入库。 */
   blenderImportPlace?(placeId: string, file: File, expectedVersion?: number): Promise<{ revision: number; checkUrl: string }>;

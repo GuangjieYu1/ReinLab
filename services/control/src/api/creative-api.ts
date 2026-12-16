@@ -1147,6 +1147,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       instructions: z.string().max(4000).optional(),
       reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
       lookdev: z.enum(['auto', 'daylight', 'golden', 'blue_hour', 'interior']).optional(),
+      spaceType: z.enum(['auto', 'indoor', 'outdoor']).optional(),
     })
     .strict();
 
@@ -1168,6 +1169,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         ...(parsed.data.instructions ? { instructions: parsed.data.instructions } : {}),
         ...(parsed.data.reasoningEffort ? { reasoningEffort: parsed.data.reasoningEffort } : {}),
         ...(parsed.data.lookdev ? { lookdev: parsed.data.lookdev } : {}),
+        ...(parsed.data.spaceType ? { spaceType: parsed.data.spaceType } : {}),
       },
     );
     return c.json(started as unknown as Record<string, unknown>, 202);

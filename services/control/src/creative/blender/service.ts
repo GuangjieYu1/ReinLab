@@ -8,7 +8,7 @@ import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { readImage, saveImage } from '../image/store';
 import { applyBatch, loadWorld } from '../service';
-import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type BlenderLookdevPreset, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
+import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type BlenderLookdevPreset, type ResolvedSpaceType, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
 
 export type BlenderBuildDeps = {
   db: Database;
@@ -36,6 +36,7 @@ export async function buildPlaceBlenderScene(
     script: string;
     previewMaxBytes?: number;
     lookdev?: BlenderLookdevPreset;
+    spaceType?: ResolvedSpaceType;
   },
 ): Promise<{ revision: number; blenderScene: BlenderSceneMeta; checkUrl: string; costCny: 0 }> {
   const { db } = deps;
@@ -82,6 +83,7 @@ export async function buildPlaceBlenderScene(
     baseBlendBytes: precheck.baseBlendBytes,
     previewMaxBytes,
     ...(input.lookdev ? { lookdev: input.lookdev } : {}),
+    ...(input.spaceType ? { spaceType: input.spaceType } : {}),
   });
 
   // 3) 短事务落盘文件 + 再次校验 expectedVersion + 原子替换地点 blenderScene 指针
