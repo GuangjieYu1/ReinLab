@@ -107,16 +107,17 @@ export type PathSampler = {
   totalMeters: number;
   startHeading: number;
   endHeading: number;
+  macroBearing: number;
   sampleAt: (progress: number) => PathSample;
 };
 
 /** 预计算沿折线的累积真实米数，支持恒速跟随采样与平滑切线朝向。 */
 export function buildPathSampler(coords: LngLat[]): PathSampler {
   if (coords.length === 0) {
-    return { totalMeters: 0, startHeading: 0, endHeading: 0, sampleAt: () => ({ point: [0, 0], heading: 0, prefix: [] }) };
+    return { totalMeters: 0, startHeading: 0, endHeading: 0, macroBearing: 0, sampleAt: () => ({ point: [0, 0], heading: 0, prefix: [] }) };
   }
   if (coords.length === 1) {
-    return { totalMeters: 0, startHeading: 0, endHeading: 0, sampleAt: () => ({ point: coords[0], heading: 0, prefix: [coords[0]] }) };
+    return { totalMeters: 0, startHeading: 0, endHeading: 0, macroBearing: 0, sampleAt: () => ({ point: coords[0], heading: 0, prefix: [coords[0]] }) };
   }
   const cum: number[] = [0];
   let total = 0;
@@ -166,6 +167,7 @@ export function buildPathSampler(coords: LngLat[]): PathSampler {
     totalMeters: total,
     startHeading: headingAtDist(0),
     endHeading: headingAtDist(total),
+    macroBearing: bearingBetween(coords[0], coords[coords.length - 1]),
     sampleAt,
   };
 }
@@ -209,11 +211,11 @@ export function targetCameraForStop(stop: Stop, index: number, prevCenter: LngLa
   };
 }
 
-/** 跟随人物移动时的中段自适应缩放（路远时自然略拉高看清街区走势，快到站时重新压近跟拍）。 */
+/** 跟随人物移动时的中段自适应缩放（直升机稳态视角：视野舒展、拐弯不晕）。 */
 export function chaseZoomAt(progress: number, totalMeters: number): number {
   const km = Math.max(0.2, totalMeters / 1000);
-  const endZoom = 16.15;
-  const cruiseZoom = Math.max(13.2, Math.min(15.6, 15.55 - Math.log2(Math.max(1, km)) * 0.72));
+  const endZoom = 15.65;
+  const cruiseZoom = Math.max(13.3, Math.min(15.1, 15.15 - Math.log2(Math.max(1, km)) * 0.65));
   const arch = Math.sin(Math.PI * Math.max(0, Math.min(1, progress)));
   return endZoom - (endZoom - cruiseZoom) * arch;
 }

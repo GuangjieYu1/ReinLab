@@ -740,7 +740,7 @@ export function conflictsOf(stops: Stop[], legs: RouteLeg[]): Conflict[] {
       if (departure !== null && travel !== null && start !== null) {
         const arrival = departure + travel;
         const offset = stop.window ? offsetOf(stop.window.start) : "+00:00";
-        if (arrival > start) {
+        if (Math.floor(arrival / 60000) > Math.floor(start / 60000)) {
           const isDrive = /驾车|打车/.test(leg?.source?.name ?? "");
           conflicts.push({
             stopId: stop.id,

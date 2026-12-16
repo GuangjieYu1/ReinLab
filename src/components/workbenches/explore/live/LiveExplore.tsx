@@ -749,7 +749,6 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       <div><button className="rh-btn is-solid" onClick={() => void decide(s.id, true)}>应用</button><button className="rh-btn" onClick={() => void decide(s.id, false)}>不用</button></div>
     </div>)}
     {x.notice && <p className="dm-msg exl-notice" role="status">{x.notice}<button className="dm-link" onClick={() => x.setNotice(null)}>知道了</button></p>}
-    {plan.conflicts.length > 0 && <ul className="dm-msg exl-notice exl-conflicts">{plan.conflicts.map(c => <li key={c.stopId}>{c.text}</li>)}</ul>}
   </div>;
 
   return <BenchFrame code="EXPL" section="006" file={file} reduced={reduced} chrome={chrome} face={face} onFace={id => { if (id === 'plan' || id === 'spot' || id === 'field' || id === 'review') setFace(id); }}
