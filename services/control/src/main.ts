@@ -15,8 +15,10 @@ import { SwarmService } from "./swarm/service";
 import { SwarmDriver } from "./swarm/driver";
 import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
-import { createKernelDispatch } from "./kernel/dispatch";
-import { registerWebToolsProxy } from "./model/web-tools-proxy";
+import { createContextualSensingBus, createKernelDispatch } from "./kernel/dispatch";
+import { createWebToolsCore, registerWebToolsProxy } from "./model/web-tools-proxy";
+import { configureDocumentStore } from "./sensing/documents";
+import type { SensingBusDeps } from "./sensing/bus";
 import { registerMessagesProxy } from "./model/messages-proxy";
 import { registerOpenAiProxy } from "./model/openai-proxy";
 import { recordUsage } from "./run/usage";
@@ -80,6 +82,8 @@ const pool = new pg.Pool({
 const database = new Database(pool);
 const kernelHome =
   config.REINLAB_KERNEL_HOME ?? path.join(homedir(), ".local/state/reinlab/kernel");
+// 感知 CAS 权威数据根：<kernelHome>/swarm-data/<account>/active/<run>，在账户容器挂载之外。
+configureDocumentStore({ database, kernelHome });
 // 参考图、地图快照、计划书 PDF 都存在档案自己的目录下。
 const exploreStorage = localExploreStorage(kernelHome);
 // 建筑场景：WhiteModel 与楼影射线共用的一份几何，按区域缓存一周。
@@ -102,6 +106,8 @@ const kernelAuth = await ensureKernelAuth(
     path.join(homedir(), ".config/reinlab/mcp/kernel.pem"),
 );
 const kernelAccount = localAccountPort(kernelHome);
+// 共享感知总线依赖在凭据读取后装配；dispatch/群研通过取值函数拿到同一份实例。
+let sensingBusDeps: SensingBusDeps | undefined;
 const kernelDispatch = createKernelDispatch({
   db: database,
   cacheRoot: path.join(homedir(), ".local/state/reinlab/papers"),
@@ -110,6 +116,7 @@ const kernelDispatch = createKernelDispatch({
   // 工作区登记论文要用它定位当前档案的工作区目录。
   kernelHome,
   swarm: () => swarmService,
+  sensing: () => sensingBusDeps,
 });
 const settingsDepsRef: { current: import("./settings/service").SettingsDeps | null } = { current: null };
 const kernel = new KernelService({
@@ -253,9 +260,12 @@ const kernel = new KernelService({
   },
 });
 // 群研服务先建出来：内核挂钩、工具分发和 HTTP 面都指向同一份实例。
+const swarmSensingBus = createContextualSensingBus(() => sensingBusDeps);
 const swarmService = new SwarmService({
   db: database,
   kernel,
+  // 共享感知总线门面：按 dispatch 传入的已鉴权成员上下文执行探针/质检。
+  sensingBus: swarmSensingBus,
   // 群研可以用单独的型号（17 返工：用户要 deepseek-v4.1-flash）；没配就跟着内核模型走。
   model:
     config.REINLAB_SWARM_MODEL ??
@@ -592,6 +602,56 @@ const swarmSpendGuard = createSwarmSpendGuard(database, {
 });
 const swarmWebToolsPolicy = createSwarmWebToolsPolicy(database);
 
+// DeepSeek Search / Fetch：旧代理与 SensingBus 共用同一份通道、费率、费用预留与软刹车。
+const deepseekWebToolsDeps = {
+  auth: kernelAuth,
+  now: () => Math.floor(Date.now() / 1000),
+  providerBaseUrl: "https://api.deepseek.com",
+  providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey ?? "",
+  feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
+  forward: (request: Request) => fetch(request, { redirect: "error" }),
+  checkPolicy: swarmWebToolsPolicy,
+  spendGuard: swarmSpendGuard,
+  noteSources: async (input: { account: string; run: string; urls: string[]; kind: "search" | "citation" }) => {
+    const rows = input.urls
+      .map((url) => String(url).slice(0, 500))
+      .filter((url) => url.startsWith("http"))
+      .slice(0, 80);
+    if (!rows.length) return;
+    await database.withAccount(input.account, async (client) => {
+      for (const url of rows)
+        await client.query(
+          `insert into swarm_source_hit(account_id,run_id,url,kind) values($1,$2,$3,$4)
+           on conflict (account_id,run_id,url,kind) do update
+             set hits = swarm_source_hit.hits + 1, last_seen = now()`,
+          [input.account, input.run, url, input.kind],
+        );
+    });
+  },
+  record: async (usage: import("./model/messages-proxy").RecordedUsage) => {
+    await database.withAccount(usage.account, (client) => recordUsage(client, usage));
+  },
+};
+const sharedWebToolsCore = createWebToolsCore(deepseekWebToolsDeps);
+sensingBusDeps = {
+  database,
+  web: sharedWebToolsCore,
+  softWatermark: async ({ account, run }) => {
+    const decision = await swarmWebToolsPolicy({
+      account,
+      run,
+      operation: "search",
+    });
+    if (decision.allowed) return { reached: false };
+    return {
+      reached: true,
+      ...(decision.code ? { code: decision.code } : {}),
+      ...(decision.message ? { message: decision.message } : {}),
+      ...(decision.remaining ? { remaining: decision.remaining } : {}),
+    };
+  },
+};
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -657,6 +717,8 @@ const app = await createApp({
     swarm: curriculumSwarm,
     learning: curriculumLearning,
   },
+  kernelHome,
+  sensing: () => sensingBusDeps,
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },
   weatherJudge,

@@ -41,6 +41,12 @@ export type EvidenceInput = {
   how: string;
   /** 来路；不填就按控制面见过的网址自动判（search / citation / known-url）。 */
   discovery?: Evidence["discovery"] | null;
+  /** v2 凭证与来源判据（旧调用不传）。 */
+  docId?: string | null;
+  probeId?: string | null;
+  sourceLevel?: string | null;
+  sourceCriterion?: string | null;
+  observedAt?: string | null;
 };
 
 /**
@@ -66,7 +72,7 @@ export function readEvidence(value: unknown): EvidenceInput {
   const input = obj(value);
   const source = obj(input.source);
   const kind = str(source.kind) ?? "other";
-  if (!["paper", "web", "code", "data", "proof", "other"].includes(kind))
+  if (!["paper", "web", "code", "data", "proof", "other", "geo_point"].includes(kind))
     throw new ApiFailure("EVIDENCE_INVALID", 400, "证据来源类型不对。");
   const ref = str(source.ref);
   const title = str(source.title);
@@ -88,6 +94,18 @@ export function readEvidence(value: unknown): EvidenceInput {
     throw new ApiFailure("EVIDENCE_INVALID", 400, "证据可得性只能是 full_text / abstract_only / unavailable。");
   const how = str(input.how);
   if (!how) throw new ApiFailure("EVIDENCE_INVALID", 400, "证据要写清怎么拿到的（检索 / 下载 / 实测）。");
+  const docId = str(input.docId ?? input.doc_id);
+  const probeId = str(input.probeId ?? input.probe_id);
+  const sourceLevel = str(input.sourceLevel ?? input.source_level ?? source.level);
+  const sourceCriterion = str(input.sourceCriterion ?? input.source_criterion ?? source.criterion);
+  const observedRaw = str(input.observedAt ?? input.observed_at);
+  const observedAt =
+    observedRaw && Number.isFinite(Date.parse(observedRaw)) ? new Date(observedRaw).toISOString() : null;
+  const discoveryRaw = str(input.discovery);
+  const discovery =
+    discoveryRaw && ["search", "known-url", "citation"].includes(discoveryRaw)
+      ? (discoveryRaw as Evidence["discovery"])
+      : null;
   return {
     source: {
       kind: kind as Evidence["source"]["kind"],
@@ -99,6 +117,12 @@ export function readEvidence(value: unknown): EvidenceInput {
     locator,
     access: access as Evidence["access"],
     how: how.slice(0, 300),
+    ...(discovery ? { discovery } : {}),
+    ...(docId ? { docId: docId.slice(0, 200) } : {}),
+    ...(probeId ? { probeId: probeId.slice(0, 200) } : {}),
+    ...(sourceLevel ? { sourceLevel: sourceLevel.slice(0, 120) } : {}),
+    ...(sourceCriterion ? { sourceCriterion: sourceCriterion.slice(0, 300) } : {}),
+    ...(observedAt ? { observedAt } : {}),
   };
 }
 
@@ -163,42 +187,58 @@ export async function recordSubmission(
   );
 }
 
-/**
- * 记一条证据；同来源 + 同版本 + 同定位已经有就复用那一条（引用关系另外记）。
- * 返回证据 id 和它是不是新记的。
- */
-/** 站点/仓库的稳定标识：github 取 owner/repo，其他取域名。 */
-function siteKeyOf(raw: string): string {
-  const text = String(raw ?? "").trim();
-  if (!text) return "";
+/** 网址规范化（只做无损项：协议/主机小写、去默认端口）。保留路径/查询，不按站点宽放。 */
+function normalizeDiscoveryUrl(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
   try {
-    const parsed = new URL(/^https?:\/\//i.test(text) ? text : "https://" + text);
-    const host = parsed.hostname.replace(/^www\./, "");
-    const segments = parsed.pathname.split("/").filter(Boolean);
-    if (/github\.com$|githubusercontent\.com$/.test(host) && segments.length >= 2)
-      return `${segments[0]}/${segments[1]}`;
-    return host;
+    const url = new URL(text);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    url.protocol = url.protocol.toLowerCase();
+    url.hostname = url.hostname.toLowerCase();
+    if (url.protocol === "https:" && url.port === "443") url.port = "";
+    if (url.protocol === "http:" && url.port === "80") url.port = "";
+    url.hash = "";
+    return url.href;
   } catch {
-    return "";
+    return null;
   }
 }
 
-/** 把 ref / 网址归一成可以互相比较的形状（去协议、去尾斜杠、小写）。 */
-function normalizeRef(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/\/+$/, "")
-    .split("?")[0] ?? "";
+/** 仅保留 GitHub 仓库页与 raw.githubusercontent.com 同 owner/repo 的窄兼容（不做同域宽放）。 */
+function githubAssetPair(a: string, b: string): boolean {
+  const parse = (value: string): URL | null => {
+    try {
+      return new URL(value.trim());
+    } catch {
+      return null;
+    }
+  };
+  const ua = parse(a);
+  const ub = parse(b);
+  if (!ua || !ub) return false;
+  const repoOf = (url: URL): { repo: string; host: string } | null => {
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    const segments = url.pathname.split("/").filter(Boolean);
+    if ((host === "github.com" || host === "raw.githubusercontent.com") && segments.length >= 2)
+      return { repo: `${segments[0]}/${segments[1]}`.toLowerCase(), host };
+    return null;
+  };
+  const ra = repoOf(ua);
+  const rb = repoOf(ub);
+  if (!ra || !rb || ra.repo !== rb.repo) return false;
+  return (
+    (ra.host === "github.com" && rb.host === "raw.githubusercontent.com") ||
+    (ra.host === "raw.githubusercontent.com" && rb.host === "github.com")
+  );
 }
 
 /**
- * 判这条证据的来路（18 广度返工）：
+ * 判这条证据的来路（18 广度返工 + 第二批收紧）：
  * - 网址在「搜索结果」里出现过 → search；
- * - 网址在「已抓页面里的外链」里出现过 → citation；
+ * - 网址在「已抓页面里的外链 / 引用」里出现过 → citation；
  * - 都没有 → known-url（早就知道、直接抓的）。
- * 只看控制面自己记的转发记录，不问模型「你是怎么找到的」。
+ * 只做无损 URL 规范化后精确匹配；不能因为同域名、不同路径就判成 search/citation。
  */
 export async function inferDiscovery(
   client: Client,
@@ -206,41 +246,39 @@ export async function inferDiscovery(
   runId: string,
   source: Evidence["source"],
 ): Promise<Evidence["discovery"]> {
-  const raw = [source.ref, source.assetId].filter(Boolean).join(" ");
-  const ref = normalizeRef(raw);
-  if (!ref) return "known-url";
-  // E4：先按「站点 / 仓库」比。先搜到 github.com/OnlyWorlds/OnlyWorlds、
-  // 再读 raw.githubusercontent.com/OnlyWorlds/OnlyWorlds/... 也算搜出来的。
-  const site = siteKeyOf(raw);
-  if (site) {
-    const siteHit = (
-      await client.query(
-        `select kind from swarm_source_hit
-          where account_id=$1 and run_id=$2 and (url ilike $3 or url ilike $4)
-          order by case when kind='search' then 0 else 1 end
-          limit 1`,
-        [account, runId, `%${site}%`, `%${site.toLowerCase()}%`],
-      )
-    ).rows[0];
-    if (siteHit) return String(siteHit.kind) === "search" ? "search" : "citation";
-  }
+  const refs = [source.ref, source.assetId]
+    .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+    .filter(Boolean);
+  if (!refs.length) return "known-url";
+  const normalizedRefs = refs
+    .map(normalizeDiscoveryUrl)
+    .filter((entry): entry is string => Boolean(entry));
   const hits = (
     await client.query(
       "select url, kind from swarm_source_hit where account_id=$1 and run_id=$2",
       [account, runId],
     )
   ).rows as Array<{ url: string; kind: string }>;
-  const match = (kind: string) =>
+  const matches = (kind: string) =>
     hits.some((hit) => {
-      const url = normalizeRef(String(hit.url));
-      if (hit.kind !== kind || !url) return false;
-      return ref.includes(url) || url.includes(ref);
+      if (String(hit.kind) !== kind) return false;
+      const raw = typeof hit.url === "string" ? hit.url : "";
+      const hitNorm = normalizeDiscoveryUrl(raw);
+      if (hitNorm && normalizedRefs.includes(hitNorm)) return true;
+      if (refs.includes(raw.trim())) return true;
+      return refs.some((ref) => githubAssetPair(raw, ref));
     });
-  if (match("search")) return "search";
-  if (match("citation")) return "citation";
+  if (matches("search")) return "search";
+  if (matches("citation")) return "citation";
   return "known-url";
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * 记一条证据；同来源 + 同版本 + 同定位已经有就复用那一条（引用关系另外记）。
+ * 返回证据 id 和它是不是新记的。
+ */
 export async function putEvidence(
   client: Client,
   input: { account: string; runId: string; submissionId: string; evidence: EvidenceInput },
@@ -248,25 +286,32 @@ export async function putEvidence(
   const key = evidenceKey(input.evidence);
   const existing = (
     await client.query(
-      "select id from swarm_evidence where account_id=$1 and run_id=$2 and dedupe_key=$3",
+      "select * from swarm_evidence where account_id=$1 and run_id=$2 and dedupe_key=$3",
       [input.account, input.runId, key],
     )
   ).rows[0];
   if (existing) {
-    const { discovery: ignoredDiscovery, ...rest } = input.evidence;
-    void ignoredDiscovery;
     return {
       id: String(existing.id),
       created: false,
-      evidence: { id: String(existing.id), ...rest },
+      evidence: evidenceRow(existing as Record<string, unknown>),
     };
   }
   const id = randomUUID();
   const discovery =
     input.evidence.discovery ?? (await inferDiscovery(client, input.account, input.runId, input.evidence.source));
+  const probeId = input.evidence.probeId ?? null;
+  if (probeId && !UUID_RE.test(probeId))
+    throw new ApiFailure("EVIDENCE_INVALID", 400, "证据的 probeId 不是合法 UUID。");
+  const observedAt =
+    input.evidence.observedAt && Number.isFinite(Date.parse(input.evidence.observedAt))
+      ? new Date(input.evidence.observedAt).toISOString()
+      : null;
   await client.query(
-    `insert into swarm_evidence(id,account_id,run_id,submission_id,source,locator,access,how,dedupe_key,discovery)
-     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    `insert into swarm_evidence(
+       id,account_id,run_id,submission_id,source,locator,access,how,dedupe_key,discovery,
+       doc_id,probe_id,source_level,source_criterion,observed_at
+     ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,$13,$14,$15::timestamptz)`,
     [
       id,
       input.account,
@@ -278,6 +323,11 @@ export async function putEvidence(
       input.evidence.how,
       key,
       discovery ?? null,
+      input.evidence.docId ?? null,
+      probeId,
+      input.evidence.sourceLevel ?? null,
+      input.evidence.sourceCriterion ?? null,
+      observedAt,
     ],
   );
   const { discovery: ignoredExplicit, ...evidenceRest } = input.evidence;
@@ -285,7 +335,7 @@ export async function putEvidence(
   return {
     id,
     created: true,
-    evidence: { id, ...evidenceRest, ...(discovery ? { discovery } : {}) },
+    evidence: { id, ...evidenceRest, ...(discovery ? { discovery } : {}) } as Evidence,
   };
 }
 
@@ -342,11 +392,28 @@ const metaFromClaimInput = (claim: ClaimInput): ClaimMeta => {
 
 const mergeClaimMeta = (claim: Claim, meta: ClaimMeta | undefined): Claim => {
   if (!meta) return claim;
+  // 新列优先；只有旧行缺列/null 时才用 swarm_meta(kind='claim') 的旧副本补齐。
   const merged: Claim = { ...claim };
-  if (meta.targetId !== undefined) merged.targetId = meta.targetId;
-  if (meta.dimensionIds !== undefined) merged.dimensionIds = meta.dimensionIds;
-  if (meta.scope !== undefined) merged.scope = meta.scope;
-  if (meta.validWindow !== undefined) merged.validWindow = meta.validWindow;
+  if (
+    (merged.targetId === undefined || merged.targetId === null) &&
+    meta.targetId !== undefined &&
+    meta.targetId !== null
+  )
+    merged.targetId = meta.targetId;
+  if (merged.dimensionIds === undefined && meta.dimensionIds !== undefined)
+    merged.dimensionIds = meta.dimensionIds;
+  if (
+    (merged.scope === undefined || merged.scope === null) &&
+    meta.scope !== undefined &&
+    meta.scope !== null
+  )
+    merged.scope = meta.scope;
+  if (
+    (merged.validWindow === undefined || merged.validWindow === null) &&
+    meta.validWindow !== undefined &&
+    meta.validWindow !== null
+  )
+    merged.validWindow = meta.validWindow;
   return merged;
 };
 
@@ -455,10 +522,12 @@ export async function putClaim(
     version = Number(prior) + 1;
   }
   // 改版就是新主张：旧的核实不再作数（status 回到候选，门禁看 verified_version 是否等于当前版本）。
+  const meta = metaFromClaimInput(input.claim);
   await client.query(
     `insert into swarm_claim(
-       account_id,run_id,id,submission_id,version,text,conditions,basis,status,author,task_id,route_id,round,visibility,negative
-     ) values($1,$2,$3,$4,$5,$6,$7,$8,'candidate',$9,$10,$11,$12,$13,$14)`,
+       account_id,run_id,id,submission_id,version,text,conditions,basis,status,author,task_id,route_id,round,visibility,negative,
+       target_id,dimension_ids,scope,valid_window
+     ) values($1,$2,$3,$4,$5,$6,$7,$8,'candidate',$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18::jsonb)`,
     [
       input.account,
       input.runId,
@@ -474,6 +543,12 @@ export async function putClaim(
       input.round,
       visibility,
       input.claim.negative ? JSON.stringify(input.claim.negative) : null,
+      meta.targetId ?? null,
+      meta.dimensionIds !== undefined ? JSON.stringify(meta.dimensionIds) : null,
+      meta.scope ?? null,
+      meta.validWindow !== undefined && meta.validWindow !== null
+        ? JSON.stringify(meta.validWindow)
+        : null,
     ],
   );
   for (const evidenceId of input.evidenceIds)
@@ -482,15 +557,6 @@ export async function putClaim(
        values($1,$2,$3,$4,$5)`,
       [input.account, input.runId, id, version, evidenceId],
     );
-  const meta = metaFromClaimInput(input.claim);
-  if (Object.keys(meta).length) {
-    await client.query(
-      `insert into swarm_meta(account_id,run_id,kind,ref_id,data) values($1,$2,'claim',$3,$4)
-       on conflict (account_id,run_id,kind,ref_id)
-       do update set data=swarm_meta.data || excluded.data`,
-      [input.account, input.runId, id, JSON.stringify(meta)],
-    );
-  }
   return {
     created: true,
     claim: mergeClaimMeta(
@@ -545,7 +611,30 @@ export function verifiedVersionOf(row: Record<string, unknown>): number | null {
   return value === null || value === undefined ? null : Number(value);
 }
 
+const readJsonValue = (value: unknown): unknown => {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+};
+
 export function claimRow(row: Record<string, unknown>): Claim {
+  const hasValidWindow = Object.prototype.hasOwnProperty.call(row, "valid_window");
+  const windowRaw = readJsonValue(row.valid_window);
+  const dimensionRaw = readJsonValue(row.dimension_ids);
+  const window = !hasValidWindow
+    ? undefined
+    : windowRaw === null || windowRaw === undefined
+      ? null
+      : readValidWindow(windowRaw);
+  const dimensions =
+    dimensionRaw === null || dimensionRaw === undefined
+      ? undefined
+      : Array.isArray(dimensionRaw)
+        ? readStringList(dimensionRaw)
+        : undefined;
   return {
     id: String(row.id),
     version: Number(row.version),
@@ -564,10 +653,22 @@ export function claimRow(row: Record<string, unknown>): Claim {
     refuteRounds: Number(row.refute_rounds ?? 0),
     visibility: row.visibility as Claim["visibility"],
     negative: (row.negative as Claim["negative"]) ?? null,
+    ...(Object.prototype.hasOwnProperty.call(row, "target_id")
+      ? { targetId: row.target_id === null || row.target_id === undefined ? null : String(row.target_id) }
+      : {}),
+    ...(dimensions !== undefined ? { dimensionIds: dimensions } : {}),
+    ...(Object.prototype.hasOwnProperty.call(row, "scope")
+      ? { scope: row.scope === null || row.scope === undefined ? null : String(row.scope) }
+      : {}),
+    ...(window !== undefined ? { validWindow: window } : {}),
   };
 }
 
 export function evidenceRow(row: Record<string, unknown>): Evidence {
+  const observedAt =
+    row.observed_at === null || row.observed_at === undefined
+      ? null
+      : new Date(row.observed_at as string | Date).toISOString();
   return {
     id: String(row.id),
     source: row.source as Evidence["source"],
@@ -575,6 +676,17 @@ export function evidenceRow(row: Record<string, unknown>): Evidence {
     access: row.access as Evidence["access"],
     how: String(row.how),
     ...(row.discovery ? { discovery: String(row.discovery) as Evidence["discovery"] } : {}),
+    ...(row.doc_id !== undefined && row.doc_id !== null ? { docId: String(row.doc_id) } : {}),
+    ...(row.probe_id !== undefined && row.probe_id !== null
+      ? { probeId: String(row.probe_id) }
+      : {}),
+    ...(row.source_level !== undefined && row.source_level !== null
+      ? { sourceLevel: String(row.source_level) }
+      : {}),
+    ...(row.source_criterion !== undefined && row.source_criterion !== null
+      ? { sourceCriterion: String(row.source_criterion) }
+      : {}),
+    ...(observedAt ? { observedAt } : {}),
   };
 }
 
@@ -974,6 +1086,11 @@ export type ReviewInput = {
   taskId: string | null;
   /** 核实者读原文的完整性（否定式结论的门禁用它）。 */
   readCompleteness?: "full" | "partial" | null;
+  /** v2：本人读取回执、结果与冲突双方引用。 */
+  readReceipt?: string | null;
+  receiptIds?: string[];
+  outcome?: string | null;
+  conflictRefs?: string[];
 };
 
 export function readReview(value: unknown): ReviewInput {
@@ -993,6 +1110,22 @@ export function readReview(value: unknown): ReviewInput {
   if (completeness && completeness !== "full" && completeness !== "partial")
     throw new ApiFailure("REVIEW_INVALID", 400, "read_completeness 只能是 full 或 partial。");
   const version = Number(input.claimVersion);
+  const readReceipt = str(input.readReceipt ?? input.read_receipt);
+  const receiptIds = [
+    ...new Set([
+      ...list(input.receiptIds ?? input.receipt_ids)
+        .map((entry) => str(entry))
+        .filter((entry): entry is string => Boolean(entry)),
+      ...(readReceipt ? [readReceipt] : []),
+    ]),
+  ];
+  const conflictRefs = [
+    ...new Set(
+      list(input.conflictRefs ?? input.conflict_refs)
+        .map((entry) => str(entry))
+        .filter((entry): entry is string => Boolean(entry)),
+    ),
+  ];
   return {
     claimId,
     claimVersion: Number.isSafeInteger(version) && version > 0 ? version : null,
@@ -1002,10 +1135,22 @@ export function readReview(value: unknown): ReviewInput {
     evidenceIds: list(input.evidenceIds).map(String).slice(0, 20),
     taskId: str(input.taskId),
     readCompleteness: (completeness as "full" | "partial" | undefined) ?? null,
+    ...(readReceipt ? { readReceipt } : {}),
+    ...(receiptIds.length ? { receiptIds } : {}),
+    ...(str(input.outcome) ? { outcome: str(input.outcome)! } : {}),
+    ...(conflictRefs.length ? { conflictRefs } : {}),
   };
 }
 
 export function reviewRow(row: Record<string, unknown>): Review {
+  const receiptRaw = readJsonValue(row.receipt_ids);
+  const receiptIds = Array.isArray(receiptRaw)
+    ? receiptRaw.map(String).filter(Boolean)
+    : [];
+  const conflictRaw = readJsonValue(row.conflict_refs);
+  const conflictRefs = Array.isArray(conflictRaw)
+    ? conflictRaw.map(String).filter(Boolean)
+    : [];
   return {
     id: String(row.id),
     claimId: String(row.claim_id),
@@ -1018,6 +1163,13 @@ export function reviewRow(row: Record<string, unknown>): Review {
     round: Number(row.round ?? 0),
     taskId: row.task_id ? String(row.task_id) : "",
     ...(row.read_completeness ? { readCompleteness: String(row.read_completeness) } : {}),
+    ...(row.receipt_ids !== null && row.receipt_ids !== undefined && receiptIds.length
+      ? { readReceipt: receiptIds[0] }
+      : {}),
+    ...(row.outcome !== null && row.outcome !== undefined ? { outcome: String(row.outcome) } : {}),
+    ...(row.conflict_refs !== null && row.conflict_refs !== undefined
+      ? { conflictRefs }
+      : {}),
   } as Review;
 }
 
@@ -1072,9 +1224,18 @@ export async function reviewClaim(
     round: number;
     submissionId: string;
     review: ReviewInput;
+    /** v2 契约运行：开启 Critic + Verifier 双路径门禁。 */
+    strictDualReview?: boolean;
+    /** 传入 driverVersion 时 >=2 也自动开启 strictDualReview。 */
+    driverVersion?: number;
+    /** 开启后强校验 readReceipt / receiptIds 指向本 run 本人 swarm_receipt。 */
+    verifyReceipts?: boolean;
   },
 ): Promise<{ claim: Claim; review: Review; statusBefore: ClaimStatus }> {
   const { account, runId, member, review } = input;
+  const strictDualReview =
+    input.strictDualReview === true || Number(input.driverVersion ?? 0) >= 2;
+  const verifyReceipts = input.verifyReceipts === true;
   const claim = await loadClaim(client, account, runId, review.claimId, review.claimVersion ?? undefined);
   if (claim.author === member)
     throw new ApiFailure(
@@ -1161,12 +1322,164 @@ export async function reviewClaim(
         400,
         "核实要自己回原始出处核：把核到的那条证据（来源 + 章节/表号 + 摘句）一起交上来。",
       );
+    if (strictDualReview && review.verdict === "verified") {
+      // 双路径门禁（PRD §4 B）：当前版必须已过 Critic 审阅且无未决挑战。
+      const versionReviews = (
+        await client.query(
+          `select id, kind, by_member, verdict, outcome, reason
+             from swarm_review
+            where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
+            order by created_at desc`,
+          [account, runId, claim.id, claim.version],
+        )
+      ).rows;
+      const reviewerNames = [
+        ...new Set(versionReviews.map((row) => String(row.by_member ?? ""))),
+      ].filter(Boolean);
+      const roles = new Map<string, string>();
+      if (reviewerNames.length) {
+        const metaRows = (
+          await client.query(
+            `select ref_id, data->>'role' role from swarm_meta
+              where account_id=$1 and run_id=$2 and kind='member'
+                and ref_id = any($3::text[])`,
+            [account, runId, reviewerNames],
+          )
+        ).rows;
+        for (const row of metaRows)
+          if (row.role) roles.set(String(row.ref_id), String(row.role));
+      }
+      const clearedOutcomes = new Set([
+        "cleared",
+        "passed",
+        "approved",
+        "reviewed",
+        "no_issue",
+        "ok",
+      ]);
+      const openOutcomes = new Set(["conflicting", "open", "challenged"]);
+      const criticReviews = versionReviews.filter((row) => {
+        const by = String(row.by_member ?? "");
+        if (!by || by === claim.author || by === member) return false;
+        const role = roles.get(by) ?? null;
+        if (role && role !== "critic") return false;
+        const kind = String(row.kind ?? "");
+        const outcome = String(row.outcome ?? "");
+        // 只有 Critic 的挑战/有理由通过或明确 cleared 结果才算审阅过。
+        return kind === "refute" || clearedOutcomes.has(outcome) || openOutcomes.has(outcome);
+      });
+      const latestCritic = criticReviews[0];
+      if (!latestCritic)
+        throw new ApiFailure(
+          "VERIFY_NEEDS_CRITIC",
+          409,
+          "v2 双路径门禁：这一版还没有 Critic 审阅记录（挑战或有理由的审阅通过），Verifier 不能直接签核实。",
+        );
+      const latestOutcome = String(latestCritic.outcome ?? "");
+      if (String(latestCritic.verdict) === "upheld" || openOutcomes.has(latestOutcome))
+        throw new ApiFailure(
+          "VERIFY_OPEN_REFUTE",
+          409,
+          `这一版还有未决的 Critic 挑战（${String(latestCritic.by_member)}：${String(latestCritic.reason).slice(0, 80)}）。先改版本或让反驳者撤回，再核实。`,
+        );
+      const cleared =
+        String(latestCritic.verdict) === "rejected" || clearedOutcomes.has(latestOutcome);
+      if (!cleared)
+        throw new ApiFailure(
+          "VERIFY_NEEDS_CRITIC",
+          409,
+          "v2 双路径门禁：Critic 还没给出有理由的审阅通过（或仍有未决挑战），Verifier 不能签核实。",
+        );
+      // 核实者必须提交本人成员在本 run 实际打开原件的读取回执；机械探针不能替代。
+      const receiptIds = [
+        ...new Set(
+          [
+            ...(review.receiptIds ?? []),
+            ...(review.readReceipt ? [review.readReceipt] : []),
+          ].filter(Boolean),
+        ),
+      ];
+      if (!receiptIds.length)
+        throw new ApiFailure(
+          "VERIFY_RECEIPT_REQUIRED",
+          409,
+          "v2 双路径门禁：Verifier 签核实必须附本人成员在本 run 的读取回执（readReceipt / receiptIds）。",
+        );
+      if (verifyReceipts) {
+        const receiptRows = (
+          await client.query(
+            `select id, member, op, details from swarm_receipt
+              where account_id=$1 and run_id=$2 and id = any($3::text[])`,
+            [account, runId, receiptIds],
+          )
+        ).rows;
+        const byId = new Map(receiptRows.map((row) => [String(row.id), row]));
+        let validReads = 0;
+        for (const receiptId of receiptIds) {
+          const row = byId.get(receiptId);
+          if (!row)
+            throw new ApiFailure(
+              "VERIFY_RECEIPT_INVALID",
+              409,
+              `核实回执 ${receiptId} 不是本 run 的 swarm_receipt 记录。`,
+              { receiptId },
+            );
+          if (String(row.member ?? "") !== member)
+            throw new ApiFailure(
+              "VERIFY_RECEIPT_FOREIGN",
+              409,
+              `核实回执 ${receiptId} 属于 ${String(row.member ?? "unknown")}，不是核实者 ${member} 本人的读取回执。`,
+              { receiptId, member: String(row.member ?? "") },
+            );
+          const op = String(row.op ?? "");
+          if (op.includes("probe")) continue;
+          const detailsRaw = readJsonValue(row.details);
+          const details = obj(detailsRaw);
+          if (details.ok === false) continue;
+          validReads += 1;
+        }
+        if (!validReads)
+          throw new ApiFailure(
+            "VERIFY_RECEIPT_REQUIRED",
+            409,
+            "机械探针通过不能替代核实：需要 Verifier 本人实际打开原件的读取回执（不能只有 probe_asset 或失败读取）。",
+            { receiptIds },
+          );
+      }
+    }
   }
+  const outcomeDefault = (() => {
+    if (review.kind === "verify")
+      return review.verdict === "verified" ? "verified" : "insufficient_evidence";
+    if (review.kind === "refute")
+      return review.verdict === "upheld" ? "conflicting" : "cleared";
+    if (review.kind === "need_evidence") return "insufficient_evidence";
+    if (review.kind === "downgrade") return "falsified";
+    return null;
+  })();
+  const outcome = review.outcome ?? outcomeDefault;
+  const receiptIds = [
+    ...new Set(
+      [
+        ...(review.receiptIds ?? []),
+        ...(review.readReceipt ? [review.readReceipt] : []),
+      ].filter(Boolean),
+    ),
+  ];
+  const conflictRefs = [
+    ...new Set([
+      ...(review.conflictRefs ?? []),
+      ...(outcome === "conflicting" && !(review.conflictRefs?.length)
+        ? review.evidenceIds
+        : []),
+    ]),
+  ];
   const id = randomUUID();
   await client.query(
     `insert into swarm_review(
-       account_id,run_id,id,claim_id,claim_version,kind,by_member,reason,evidence_ids,verdict,round,task_id,submission_id,read_completeness
-     ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+       account_id,run_id,id,claim_id,claim_version,kind,by_member,reason,evidence_ids,verdict,round,task_id,submission_id,read_completeness,
+       outcome,receipt_ids,conflict_refs
+     ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb)`,
     [
       account,
       runId,
@@ -1182,6 +1495,9 @@ export async function reviewClaim(
       review.taskId,
       input.submissionId,
       review.readCompleteness ?? null,
+      outcome,
+      receiptIds.length ? JSON.stringify(receiptIds) : null,
+      conflictRefs.length ? JSON.stringify(conflictRefs) : null,
     ],
   );
   const statusBefore = claim.status;
@@ -1265,6 +1581,9 @@ export async function reviewClaim(
       verdict: review.verdict,
       round: input.round,
       taskId: review.taskId ?? "",
+      ...(receiptIds.length ? { readReceipt: receiptIds[0] } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(conflictRefs.length ? { conflictRefs } : {}),
     },
   };
 }

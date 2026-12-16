@@ -342,12 +342,13 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
     });
     await created!({ agent });
 
-    // 工具清单静态不变：只在这 11 个既有工具里补字段，不新增工具名。
+    // 工具清单静态不变：固定注册全套研究 + 只读感知工具，运行中绝不动态增删。
     expect([...tools.keys()].sort()).toEqual([
       "research_coverage",
       "research_files",
       "research_narrative",
       "research_plan",
+      "research_probe_asset",
       "research_query",
       "research_register_approach",
       "research_review_claim",
@@ -355,6 +356,16 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
       "research_status",
       "research_submit",
       "research_task",
+      "sense_doc_grep",
+      "sense_doc_section",
+      "sense_geo_places",
+      "sense_geo_route",
+      "sense_paper_search",
+      "sense_read_link",
+      "sense_social_search",
+      "sense_weather",
+      "web_fetch",
+      "web_search",
     ]);
     const taskTool = tools.get("research_task");
     expect(taskTool.parameters.properties.target_id).toBeTruthy();

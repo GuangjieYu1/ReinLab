@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { KernelAuth } from "../src/kernel/auth";
-import { registerWebToolsProxy } from "../src/model/web-tools-proxy";
+import { createWebToolsCore, registerWebToolsProxy } from "../src/model/web-tools-proxy";
 import { registerMessagesProxy } from "../src/model/messages-proxy";
 import { kernelFixture } from "./kernel-fixture";
 import { createSwarmSpendGuard, createSwarmWebToolsPolicy } from "../src/api/app";
+import { createSensingBus } from "../src/sensing/bus";
+import { configureDocumentStore } from "../src/sensing/documents";
 
 const auth = new KernelAuth(generateKeyPairSync("ed25519").privateKey);
 const now = 1_800_000_000;
@@ -536,3 +541,237 @@ describe("web-tools-proxy：v2 软水位与费用预留", () => {
     }
   }, 60_000);
 });
+
+describe("web-tools-proxy / SensingBus：一次读取、探索守卫与软水位", () => {
+  function sensingCore(counter: { calls: number }) {
+    return createWebToolsCore({
+      auth,
+      now: () => now + 1,
+      providerBaseUrl: "https://api.deepseek.com",
+      providerKey: "host-key",
+      feeCny: "0.005000",
+      forward: async (request: Request) => {
+        counter.calls += 1;
+        const url = new URL(request.url);
+        const body = (await request.json()) as { query?: string; url?: string };
+        if (url.pathname.endsWith("/search")) {
+          const query = String(body.query ?? "");
+          return new Response(
+            JSON.stringify({
+              results: [
+                { title: "结果 " + query, url: "https://example.org/" + encodeURIComponent(query), snippet: "s" },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            url: body.url,
+            title: "样例页面",
+            content:
+              "# 第一节 概述\n\nAlpha 是第一个指标。\n\n## 第二节 数据\n\nBeta 的数值是 42。\n\n参考：https://example.org/ref",
+          }),
+          { status: 200 },
+        );
+      },
+      record: async () => {},
+    });
+  }
+
+  function busFor(
+    f: Awaited<ReturnType<typeof kernelFixture>>,
+    run: { runId: string; dossierId: string },
+    core: ReturnType<typeof sensingCore>,
+    options: {
+      member?: string;
+      role?: string;
+      routeId?: string | null;
+      softWatermark?: () => { reached: boolean; code?: string; message?: string; remaining?: Record<string, unknown> };
+    } = {},
+  ) {
+    return createSensingBus(
+      {
+        database: f.db,
+        web: core,
+        ...(options.softWatermark ? { softWatermark: options.softWatermark } : {}),
+      },
+      {
+        account: f.account,
+        dossier: run.dossierId,
+        run: run.runId,
+        member: options.member ?? "r1-scout",
+        role: options.role ?? "researcher",
+        routeId: options.routeId === undefined ? "r1" : options.routeId,
+        sessionId: "sess-r1",
+      },
+    );
+  }
+
+  it("同页多次精读只发一次真实公网请求：命中 CAS 的复读与节/grep 都零公网", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(join(tmpdir(), "reinlab-sensing-"));
+    try {
+      configureDocumentStore({ database: f.db, kernelHome: home });
+      const run = await insertPolicyRun(f, { state: "running", round: 1, limitRounds: 4, limitMinutes: 30, maxCny: 5 });
+      const counter = { calls: 0 };
+      const core = sensingCore(counter);
+      const bus = busFor(f, run, core);
+      const url = "https://example.com/article";
+
+      const first = await bus.webFetch({ url });
+      expect(first.id).toBeTruthy();
+      expect(first.cached).toBe(false);
+      expect(counter.calls).toBe(1);
+
+      // 同页再抓一次：直接命中既有 CAS 快照。
+      const again = await bus.webFetch({ url });
+      expect(again.id).toBe(first.id);
+      expect(again.cached).toBe(true);
+      expect(again.duplicate).toBe(true);
+      expect(counter.calls).toBe(1);
+
+      // 另一名成员/路线复读同一页：共享底层字节与 CAS，但不会重新发公网。
+      const critic = busFor(f, run, core, { member: "critic", role: "critic", routeId: null });
+      const shared = await critic.webFetch({ url });
+      expect(shared.id).toBe(first.id);
+      expect(shared.cached).toBe(true);
+      expect(counter.calls).toBe(1);
+
+      // 节读与 grep 都只读 CAS。
+      expect(first.toc.length).toBeGreaterThan(0);
+      const section = await bus.readDocSection({ docId: first.id, sectionId: first.toc[0].id, limit: 10 });
+      expect(section.text).toContain("Alpha");
+      expect(section.receiptId).toBeTruthy();
+      const grep = await bus.grepDoc({ docId: first.id, query: "Beta" });
+      expect(grep.total).toBeGreaterThan(0);
+      expect(grep.matches[0]?.line).toBeGreaterThan(0);
+      expect(counter.calls).toBe(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  }, 60_000);
+
+  it("探索守卫：每域默认 8 次新读，重复查询 duplicate 不重发，CAS 精读不占域名额度", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(join(tmpdir(), "reinlab-sensing-"));
+    try {
+      configureDocumentStore({ database: f.db, kernelHome: home });
+      const run = await insertPolicyRun(f, { state: "running", round: 1, limitRounds: 4, limitMinutes: 30, maxCny: 5 });
+      const counter = { calls: 0 };
+      const core = sensingCore(counter);
+      const bus = busFor(f, run, core);
+
+      for (let i = 0; i < 8; i += 1) {
+        const result = await bus.webSearch({ query: `search-${i}` });
+        expect(result.duplicate).toBe(false);
+        expect(result.guard.limit).toBe(8);
+      }
+      expect(counter.calls).toBe(8);
+
+      // 第 9 个新查询被域名上限拦住，不再发公网。
+      await expect(bus.webSearch({ query: "search-8" })).rejects.toMatchObject({
+        code: "DOMAIN_READ_LIMIT",
+        status: 409,
+      });
+      expect(counter.calls).toBe(8);
+
+      // 完全相同的规范查询命中既有回执：duplicate=true，不新增公网请求。
+      const duplicate = await bus.webSearch({ query: "  SEARCH-0 " });
+      expect(duplicate.duplicate).toBe(true);
+      expect(duplicate.guard.duplicate).toBe(true);
+      expect(duplicate.guard.reasonCode).toBe("duplicate_query");
+      expect(duplicate.results.length).toBeGreaterThan(0);
+      expect(counter.calls).toBe(8);
+
+      // 换一个 run 测试抓取域名：8 次新抓取后拒绝第 9 个，CAS 精读仍开放且不计入域名额度。
+      const readRun = await insertPolicyRun(f, { state: "running", round: 1, limitRounds: 4, limitMinutes: 30, maxCny: 5 });
+      const readBus = busFor(f, readRun, core);
+      let firstDocId = "";
+      for (let i = 0; i < 8; i += 1) {
+        const doc = await readBus.webFetch({ url: `https://docs.example.com/page-${i}` });
+        if (i === 0) firstDocId = doc.id;
+        expect(doc.guard.limit).toBe(8);
+      }
+      expect(counter.calls).toBe(16);
+      await expect(readBus.webFetch({ url: "https://docs.example.com/page-8" })).rejects.toMatchObject({
+        code: "DOMAIN_READ_LIMIT",
+        status: 409,
+      });
+      expect(counter.calls).toBe(16);
+
+      const cached = await readBus.webFetch({ url: "https://docs.example.com/page-0" });
+      expect(cached.duplicate).toBe(true);
+      expect(cached.guard.hits).toBe(8);
+      expect(cached.guard.remaining).toBe(0);
+      expect(counter.calls).toBe(16);
+
+      const section = await readBus.readDocSection({ docId: firstDocId, limit: 5 });
+      expect(section.text).toContain("Alpha");
+      const grep = await readBus.grepDoc({ docId: firstDocId, query: "Beta" });
+      expect(grep.total).toBeGreaterThan(0);
+      expect(counter.calls).toBe(16);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  }, 60_000);
+
+  it("软水位后 web_search 拒新查、web_fetch 仅放行命中缓存、doc_section/doc_grep 持续开放", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(join(tmpdir(), "reinlab-sensing-"));
+    try {
+      configureDocumentStore({ database: f.db, kernelHome: home });
+      const run = await insertPolicyRun(f, { state: "near_limit", round: 8, limitRounds: 10, limitMinutes: 30, maxCny: 5 });
+      const counter = { calls: 0 };
+      const core = sensingCore(counter);
+      let reached = false;
+      const bus = busFor(f, run, core, {
+        softWatermark: () => ({
+          reached,
+          code: "SOFT_WATERMARK_BLOCKED",
+          message: "已到软水位，不再新开检索或抓取。",
+          remaining: { rounds: 1 },
+        }),
+      });
+
+      const url = "https://example.com/cached-page";
+      const first = await bus.webFetch({ url });
+      const cachedSearch = await bus.webSearch({ query: "已有检索" });
+      expect(first.cached).toBe(false);
+      expect(cachedSearch.duplicate).toBe(false);
+      expect(counter.calls).toBe(2);
+
+      reached = true;
+      await expect(bus.webSearch({ query: "全新检索" })).rejects.toMatchObject({
+        code: "SOFT_WATERMARK_BLOCKED",
+        status: 409,
+        extra: { allowedOps: expect.arrayContaining(["research_submit", "research_narrative"]) },
+      });
+      // 已有检索的重复命中属于读缓存，不重新发公网。
+      const repeatSearch = await bus.webSearch({ query: "已有检索" });
+      expect(repeatSearch.duplicate).toBe(true);
+
+      // 命中既有 CAS 的 web_fetch 放行；未命中缓存的新 URL 拒绝。
+      const cachedFetch = await bus.webFetch({ url });
+      expect(cachedFetch.cached).toBe(true);
+      expect(cachedFetch.duplicate).toBe(true);
+      await expect(bus.webFetch({ url: "https://example.com/unseen" })).rejects.toMatchObject({
+        code: "SOFT_WATERMARK_BLOCKED",
+        status: 409,
+      });
+
+      // CAS 精读持续开放，不发公网。
+      const section = await bus.readDocSection({ docId: first.id, limit: 10 });
+      expect(section.text).toContain("Alpha");
+      const grep = await bus.grepDoc({ docId: first.id, query: "Beta" });
+      expect(grep.total).toBeGreaterThan(0);
+      expect(counter.calls).toBe(2);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  }, 60_000);
+});
+

@@ -14,6 +14,10 @@ import {
   walkingRoute,
   type GeoTransport,
 } from "../src/explore/providers";
+import {
+  searchPlaces as sensedSearchPlaces,
+  walkingRoute as sensedWalkingRoute,
+} from "../src/sensing/geo";
 import type { RouteLeg, Stop } from "@reinlab/contracts";
 
 const KYOTO: [number, number] = [135.7681, 35.0116];
@@ -137,6 +141,112 @@ describe("地点搜索与步行路线", () => {
       expect(walk.durationS).toBe(481);
       expect(walk.geometry[0]).toEqual(KYOTO);
     }
+  });
+
+  it("共用 sensing/geo：探索台与群研候选都带 provider、坐标系与 POI 凭证，原工具输出兼容", async () => {
+    const gcj = wgs84ToGcj02(BEIJING);
+    configureGeoProviders({
+      amapKey: "test-amap",
+      orsKey: null,
+      transport: fakeTransport({
+        "https://restapi.amap.com/v3/place/text": {
+          status: "1",
+          pois: [
+            {
+              id: "B0FF123",
+              name: "白川桥",
+              address: "某某路",
+              location: `${gcj[0]},${gcj[1]}`,
+            },
+          ],
+        },
+        "https://restapi.amap.com/v3/direction/walking": {
+          status: "1",
+          info: "ok",
+          route: {
+            paths: [
+              {
+                distance: "1234",
+                duration: "900",
+                steps: [
+                  { polyline: `${gcj[0]},${gcj[1]};${gcj[0] + 0.001},${gcj[1] + 0.001}` },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    });
+    const exploreHit = (await searchPlaces({ q: "白川桥", near: BEIJING }))[0];
+    const sensedHit = (await sensedSearchPlaces({ q: "白川桥", near: BEIJING }))[0];
+    for (const hit of [exploreHit, sensedHit]) {
+      expect(hit.provider).toBe("amap");
+      expect(hit.poiId).toBe("B0FF123");
+      expect(hit.rawCrs).toBe("GCJ-02");
+      expect(hit.rawAt).toBeTruthy();
+      expect(straightDistanceMeters(hit.at, BEIJING)).toBeLessThan(5);
+    }
+    // 探索台原工具形状保持兼容：at/source 仍是 WGS84 业务坐标与真实来源。
+    expect(exploreHit.source.name).toBe("高德");
+    expect(exploreHit.at).toHaveLength(2);
+    // 群研共用层额外给出坐标系与查询时间凭证。
+    expect(sensedHit).toMatchObject({
+      provider: "amap",
+      poiId: "B0FF123",
+      rawCrs: "GCJ-02",
+      coordinateSystem: "WGS84",
+    });
+    expect(sensedHit.wgs84).toEqual(sensedHit.at);
+    expect(sensedHit.coordinateNote).toContain("WGS84");
+    expect(Date.parse(sensedHit.queriedAt)).toBeGreaterThan(0);
+
+    const exploreWalk = await walkingRoute({
+      from: BEIJING,
+      to: [116.4, 39.91],
+      timezone: "Asia/Shanghai",
+    });
+    const sensedWalk = await sensedWalkingRoute({
+      from: BEIJING,
+      to: [116.4, 39.91],
+      timezone: "Asia/Shanghai",
+    });
+    expect(exploreWalk).toMatchObject({ state: "ok", distanceM: 1234, durationS: 900 });
+    expect(sensedWalk).toMatchObject({
+      state: "ok",
+      provider: "amap",
+      coordinateSystem: "WGS84",
+      providerCoordinateSystem: "GCJ-02",
+      distanceM: 1234,
+      durationS: 900,
+    });
+    expect(sensedWalk.coordinateNote).toContain("WGS84");
+    expect(Date.parse(sensedWalk.queriedAt)).toBeGreaterThan(0);
+
+    // 海外 ORS 候选同样带 provider/坐标系/POI 凭证，但不做 GCJ-02 偏移。
+    configureGeoProviders({
+      amapKey: null,
+      orsKey: "test-ors",
+      transport: fakeTransport({
+        "https://api.openrouteservice.org/geocode/search": {
+          features: [
+            {
+              geometry: { coordinates: KYOTO },
+              properties: { name: "Gion", label: "Gion, Kyoto, Japan", osm_id: 987654 },
+            },
+          ],
+        },
+      }),
+    });
+    const orsHit = (await sensedSearchPlaces({ q: "Gion", timezone: "Asia/Tokyo" }))[0];
+    expect(orsHit).toMatchObject({
+      provider: "ors",
+      poiId: "987654",
+      rawCrs: "WGS84",
+      coordinateSystem: "WGS84",
+    });
+    expect(orsHit.rawAt).toEqual(KYOTO);
+    expect(orsHit.wgs84).toEqual(KYOTO);
+    expect(orsHit.coordinateNote).toContain("WGS84");
   });
 
   it("服务端说得清但它不走到就如实报错", async () => {

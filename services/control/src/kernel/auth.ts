@@ -19,13 +19,28 @@ export const KernelClaims = z
     account: uuid,
     dossier: uuid,
     run: uuid,
+    /** 可选的成员作用域：run token 本身只标识 (account, dossier, run)，成员令牌额外带这一组。 */
+    member: z.string().trim().min(1).max(120).optional(),
+    role: z.string().trim().min(1).max(40).optional(),
+    routeId: z.string().trim().min(1).max(120).nullable().optional(),
+    taskId: z.string().trim().min(1).max(120).nullable().optional(),
+    sessionId: z.string().trim().min(1).max(200).nullable().optional(),
     iat: z.number().int().nonnegative(),
     exp: z.number().int().positive(),
   })
   .strict()
-  .refine((claims) => claims.exp > claims.iat && claims.exp - claims.iat <= 7200);
+  .refine((claims) => claims.exp > claims.iat && claims.exp - claims.iat <= 7200)
+  .refine((claims) => (claims.member === undefined) === (claims.role === undefined));
 export type KernelClaims = z.infer<typeof KernelClaims>;
 export type KernelIdentity = Pick<KernelClaims, "account" | "dossier" | "run">;
+export type KernelMemberScope = {
+  member: string;
+  role: string;
+  routeId?: string | null;
+  taskId?: string | null;
+  sessionId?: string | null;
+};
+export type KernelScopedIdentity = KernelIdentity & Partial<KernelMemberScope>;
 
 const header = Buffer.from('{"alg":"EdDSA","typ":"rlker1"}').toString(
   "base64url",
@@ -49,9 +64,12 @@ export class KernelAuth {
       throw invalid();
     this.publicKey = createPublicKey(privateKey);
   }
-  issue(identity: KernelIdentity, now: number, ttl = 7200): string {
+  issue(identity: KernelScopedIdentity, now: number, ttl = 7200): string {
+    const scoped = Object.fromEntries(
+      Object.entries(identity).filter(([, value]) => value !== undefined),
+    );
     const claims = KernelClaims.parse({
-      ...identity,
+      ...scoped,
       v: 1,
       iss: "reinlab-control",
       aud: "reinlab-kernel",
@@ -65,6 +83,18 @@ export class KernelAuth {
       "." +
       sign(null, Buffer.from(message), this.privateKey).toString("base64url")
     );
+  }
+  /** 签发可选的成员作用域令牌：把成员、角色与路线绑定到同一 (account, dossier, run)。 */
+  issueMember(
+    identity: KernelIdentity,
+    scope: KernelMemberScope,
+    now: number,
+    ttl = 7200,
+  ): string {
+    return this.issue({ ...identity, ...scope }, now, ttl);
+  }
+  hasMemberScope(claims: KernelClaims): claims is KernelClaims & { member: string; role: string } {
+    return typeof claims.member === "string" && typeof claims.role === "string";
   }
   verify(raw: unknown, now: number): KernelClaims {
     try {

@@ -160,6 +160,20 @@ import {
 /** Reading tools the kernel may call. Nothing else is forwarded. */
 export const KERNEL_TOOLS: Record<string, string[]> = {
   papers: ["search", "fetch", "pages", "register"],
+  // 群研共用只读感知：宿主留档、CAS 精读与真实 provider 回执；绝不授予 explore.ops 等外部写权限。
+  sensing: [
+    "web_search",
+    "social_search",
+    "paper_search",
+    "web_fetch",
+    "read_link",
+    "doc_section",
+    "doc_grep",
+    "geo_places",
+    "geo_route",
+    "weather",
+    "probe_asset",
+  ],
   cards: ["card.layer", "card.finding", "clarify.question"],
   // 课程台最小能力：提交一份学习计划并入档。计划确认与入档是同一次批准。
   courses: ["plan"],
@@ -257,6 +271,10 @@ const ALWAYS_ALLOWED_TOOLS = new Set([
   "swarm.coverage",
   "swarm.probe",
   "swarm.deliver",
+  // 软水位后仍开放的本地 CAS/字节精读与成员的收尾动作。
+  "sensing.doc_section",
+  "sensing.doc_grep",
+  "sensing.probe_asset",
 ]);
 
 /** Actions that need the user's one-shot approval before they run. */
@@ -275,6 +293,12 @@ export type KernelToolCall = {
   server: string;
   tool: string;
   args: Record<string, unknown>;
+  /** 由 /kernel/tool 核验（成员令牌优先，否则查 swarm_meta/DSH 登记）后的成员上下文。 */
+  member?: string;
+  role?: string;
+  routeId?: string | null;
+  taskId?: string | null;
+  sessionId?: string | null;
 };
 
 export type KernelToolDependencies = {
@@ -311,9 +335,240 @@ export type KernelToolDependencies = {
   lightOptions?: import("../explore/light-job").LightJobOptions;
   /** 抓取通道：缺省用真实 fetch。 */
   refTransport?: WeatherLikeTransport;
+  /** 共享感知总线注入（由 createApp 可选透传；实际路由在 kernel/dispatch.ts）。 */
+  sensing?: import("../kernel/dispatch").SensingRuntimeSource;
   /** Executes an allowed tool against the business layer. */
   dispatch: (call: KernelToolCall) => Promise<unknown>;
 };
+
+type KernelMemberBinding = {
+  member: string;
+  role: string;
+  routeId: string | null;
+  taskId: string | null;
+  sessionId: string | null;
+};
+
+const MEMBER_ROLES = new Set(["lead", "researcher", "critic", "verifier", "reviewer"]);
+
+const firstNonEmpty = (...values: unknown[]): string | undefined => {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+};
+
+const recordOf = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+/**
+ * 成员身份绑定（PRD §3）：run token 只标识 (account, dossier, run)。
+ * - 提供了成员作用域令牌（主令牌或 x-kernel-member-token / body.memberToken）时优先认凭证；
+ * - 否则从该 run 的 swarm_meta 成员登记 / DSH 会话登记核验成员、角色与路线，
+ *   绝不盲信 args.member / args.role / args.routeId 自报。
+ */
+async function resolveKernelMember(
+  client: pg.PoolClient,
+  auth: KernelAuth,
+  claims: {
+    account: string;
+    dossier: string;
+    run: string;
+    member?: string;
+    role?: string;
+    routeId?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+  },
+  input: {
+    server: string;
+    tool: string;
+    args: Record<string, unknown>;
+    body: Record<string, unknown>;
+    memberToken?: string;
+    now: number;
+  },
+): Promise<KernelMemberBinding | null> {
+  const { server, tool, args, body, now } = input;
+  const runInfo = (
+    await client.query(
+      `select r.mode, s.lead_session
+         from run r
+         left join swarm_run s on s.account_id=r.account_id and s.run_id=r.id
+        where r.id=$1 and r.account_id=$2`,
+      [claims.run, claims.account],
+    )
+  ).rows[0] as { mode?: string; lead_session?: string | null } | undefined;
+  const isSwarmRun = runInfo?.mode === "swarm" || Boolean(runInfo?.lead_session);
+
+  const requestedMember = firstNonEmpty(
+    args.member,
+    args.memberId,
+    args.member_id,
+    body.member,
+  );
+
+  // 1) 成员作用域令牌优先。
+  let scoped: (typeof claims & { member: string; role: string }) | undefined;
+  if (auth.hasMemberScope(claims as never)) scoped = claims as never;
+  const secondaryToken = firstNonEmpty(input.memberToken, body.memberToken, body.member_token);
+  if (secondaryToken) {
+    let verified;
+    try {
+      verified = auth.verify(secondaryToken, now);
+    } catch {
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "成员绑定令牌无效。");
+    }
+    if (
+      verified.account !== claims.account ||
+      verified.dossier !== claims.dossier ||
+      verified.run !== claims.run
+    )
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "成员绑定令牌与运行令牌不一致。");
+    if (!auth.hasMemberScope(verified))
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "提供的令牌不含成员作用域。");
+    scoped = verified;
+  }
+  if (scoped) {
+    const binding: KernelMemberBinding = {
+      member: scoped.member,
+      role: scoped.role,
+      routeId: scoped.routeId ?? null,
+      taskId:
+        scoped.taskId ??
+        firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ??
+        null,
+      sessionId:
+        scoped.sessionId ??
+        firstNonEmpty(args.sessionId, args.session_id, body.sessionId, body.session_id) ??
+        null,
+    };
+    if (server === "swarm" || server === "sensing") {
+      args.member = binding.member;
+      delete args.memberId;
+      delete args.member_id;
+    }
+    const isSwarmQuery = server === "swarm" && tool === "query";
+    if (binding.role !== "lead" && !isSwarmQuery) {
+      delete args.role;
+      const providedRoute = firstNonEmpty(args.routeId, args.route_id);
+      if (providedRoute && binding.routeId && providedRoute !== binding.routeId)
+        throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "不能越过已绑定成员所在路线。");
+      if (binding.routeId) {
+        args.routeId = binding.routeId;
+        delete args.route_id;
+      } else {
+        delete args.routeId;
+        delete args.route_id;
+      }
+    } else if (binding.role !== "lead") {
+      delete args.role;
+    }
+    return binding;
+  }
+
+  if (server !== "swarm" && server !== "sensing") return null;
+  if (requestedMember === undefined && server === "swarm") return null;
+
+  // 2) 无成员凭证：按控制面已登记的成员/路线表核验。
+  if (requestedMember === undefined || requestedMember === "lead") {
+    if (requestedMember === undefined && server === "swarm" && !isSwarmRun) return null;
+    const providedSession = firstNonEmpty(
+      args.sessionId,
+      args.session_id,
+      body.sessionId,
+      body.session_id,
+    );
+    if (
+      providedSession &&
+      runInfo?.lead_session &&
+      providedSession !== runInfo.lead_session
+    )
+      throw new ApiFailure(
+        "KERNEL_MEMBER_SESSION_MISMATCH",
+        403,
+        "会话与负责人登记不一致。",
+      );
+    const binding: KernelMemberBinding = {
+      member: "lead",
+      role: "lead",
+      routeId: null,
+      taskId: firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ?? null,
+      sessionId: runInfo?.lead_session ?? providedSession ?? null,
+    };
+    if (server === "swarm" || server === "sensing") args.member = "lead";
+    return binding;
+  }
+
+  const meta = (
+    await client.query(
+      "select data from swarm_meta where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3",
+      [claims.account, claims.run, requestedMember],
+    )
+  ).rows[0]?.data as Record<string, unknown> | undefined;
+  if (!meta)
+    throw new ApiFailure(
+      "KERNEL_MEMBER_NOT_REGISTERED",
+      403,
+      `成员「${requestedMember}」未在本运行登记，不能自报身份。`,
+    );
+  const role =
+    typeof meta.role === "string" && MEMBER_ROLES.has(meta.role) ? meta.role : "researcher";
+  let routeId =
+    firstNonEmpty(meta.routeId, meta.route_id) ??
+    null;
+  const taskId =
+    firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ?? null;
+  if (!routeId && taskId) {
+    const taskMeta = (
+      await client.query(
+        "select data from swarm_meta where account_id=$1 and run_id=$2 and kind='task' and ref_id=$3",
+        [claims.account, claims.run, taskId],
+      )
+    ).rows[0]?.data as Record<string, unknown> | undefined;
+    routeId = firstNonEmpty(taskMeta?.routeId, taskMeta?.route_id) ?? null;
+  }
+  const knownSession = firstNonEmpty(meta.sessionId, meta.session_id);
+  const providedSession = firstNonEmpty(
+    args.sessionId,
+    args.session_id,
+    body.sessionId,
+    body.session_id,
+  );
+  if (providedSession && knownSession && providedSession !== knownSession)
+    throw new ApiFailure(
+      "KERNEL_MEMBER_SESSION_MISMATCH",
+      403,
+      "会话与登记的成员身份不一致。",
+    );
+  const binding: KernelMemberBinding = {
+    member: requestedMember,
+    role,
+    routeId,
+    taskId,
+    sessionId: knownSession ?? providedSession ?? null,
+  };
+  args.member = binding.member;
+  delete args.memberId;
+  delete args.member_id;
+  delete args.role;
+  const isSwarmQuery = server === "swarm" && tool === "query";
+  if (role !== "lead" && !isSwarmQuery) {
+    const providedRoute = firstNonEmpty(args.routeId, args.route_id);
+    if (providedRoute && routeId && providedRoute !== routeId)
+      throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "不能越过已登记成员所在路线。");
+    if (routeId) {
+      args.routeId = routeId;
+      delete args.route_id;
+    } else {
+      delete args.routeId;
+      delete args.route_id;
+    }
+  }
+  return binding;
+}
 
 const argsHash = (call: KernelToolCall) =>
   createHash("sha256").update(canonical({ server: call.server, tool: call.tool, args: call.args })).digest("hex");
@@ -351,7 +606,11 @@ export function registerKernelTools(
   app.post("/kernel/inbox", async (c) => {
     const claims = authenticate(c.req.raw);
     const body = (await c.req.json().catch(() => ({}))) as { member?: unknown };
-    const member = typeof body.member === "string" ? body.member.trim() : "";
+    const member = dependencies.auth.hasMemberScope(claims)
+      ? claims.member
+      : typeof body.member === "string"
+        ? body.member.trim()
+        : "";
     if (!member) return c.json({ messages: [] });
     if (!dependencies.inboxFor) return c.json({ messages: [] });
     const messages = await dependencies.inboxFor({
@@ -377,6 +636,13 @@ export function registerKernelTools(
       tool?: unknown;
       args?: unknown;
       approvalId?: unknown;
+      member?: unknown;
+      memberToken?: unknown;
+      member_token?: unknown;
+      sessionId?: unknown;
+      session_id?: unknown;
+      taskId?: unknown;
+      task_id?: unknown;
     };
     if (typeof body.server !== "string" || typeof body.tool !== "string")
       throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在精读范围。");
@@ -424,6 +690,15 @@ export function registerKernelTools(
       args,
     };
     const capability = `${body.server}.${body.tool}`;
+    const bearerToken = c.req
+      .header("authorization")
+      ?.match(/^Bearer\s+(\S+)$/)?.[1];
+    const primaryToken = tokenOf(c.req.raw);
+    const headerMemberToken =
+      c.req.header("x-kernel-member-token") ??
+      c.req.header("x-member-token") ??
+      c.req.header("x-reinlab-member-token") ??
+      (bearerToken && bearerToken !== primaryToken ? bearerToken : undefined);
 
     try {
       // 事务提交之后再推事件：页面不能先看到还没生效的东西。
@@ -432,13 +707,25 @@ export function registerKernelTools(
         // 单轮工具调用上限：按「当前这一轮」计数。审批后续接是同一个 run 的新 dsh_turn，
         // 要从它开始重新计，否则批准过的动作会被上一轮用掉的次数挡住。
         // 群研一回合里全体成员一起干，这个数没有意义（也不该给模型规定次数），整条运行放行。
-        if (!ALWAYS_ALLOWED_TOOLS.has(capability)) {
-          const runMode = (
-            await client.query(
-              "select mode from run where account_id=$1 and id=$2",
-              [claims.account, claims.run],
-            )
-          ).rows[0]?.mode as string | undefined;
+        const needsRunMode =
+          body.server === "explore" ||
+          (!ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm."));
+        const runMode = needsRunMode
+          ? ((
+              await client.query(
+                "select mode from run where account_id=$1 and id=$2",
+                [claims.account, claims.run],
+              )
+            ).rows[0]?.mode as string | undefined)
+          : undefined;
+        // PRD §3：群研共享的是只读感知（sensing.*），不授予探索台的 explore_ops 等写权限。
+        if (runMode === "swarm" && body.server === "explore")
+          throw new ApiFailure(
+            "KERNEL_TOOL_DENIED",
+            403,
+            "群研运行不授予探索台工具（explore.*）的写权限；只读感知走 sensing.*。",
+          );
+        if (!ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm.")) {
           if (runMode !== "swarm") {
             const used = Number(
               (
@@ -459,6 +746,22 @@ export function registerKernelTools(
                 `这一轮已经调用工具 ${used} 次（上限 ${MAX_TOOL_CALLS}），先把已经拿到的内容收尾。`,
               );
           }
+        }
+        // 成员身份与路线：凭证优先，否则按 swarm_meta / DSH 会话登记核验，绝不信任 args 自报。
+        const memberBinding = await resolveKernelMember(client, dependencies.auth, claims, {
+          server: String(body.server),
+          tool: String(body.tool),
+          args,
+          body: body as Record<string, unknown>,
+          ...(headerMemberToken ? { memberToken: headerMemberToken } : {}),
+          now: dependencies.now(),
+        });
+        if (memberBinding) {
+          call.member = memberBinding.member;
+          call.role = memberBinding.role;
+          call.routeId = memberBinding.routeId;
+          call.taskId = memberBinding.taskId;
+          call.sessionId = memberBinding.sessionId;
         }
         // 提问卡片上的可选选项：模型有时写 candidates，有时写 options / choices，
         // 甚至直接给一串字符串。全都收；只有一串字的时候当成「文字选项」，别静默丢掉。

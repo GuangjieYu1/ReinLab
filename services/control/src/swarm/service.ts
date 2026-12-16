@@ -24,6 +24,8 @@ import type {
 import { ApiFailure } from "../api/errors";
 import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
+import type { ProbeAssetInput, SensingBus } from "../sensing/bus";
+import { runPreflight, type PreflightRequest, type PreflightResult } from "../sensing/preflight";
 import { planFromContract } from "./contract";
 import {
   cancelPendingActions,
@@ -123,6 +125,8 @@ export type SwarmDeps = {
   model: string;
   /** 控制面进程的启动时刻：用来认出「这次运行是上一个进程留下的」。 */
   processStartedAt?: number;
+  /** v2 感知总线（按已鉴权成员上下文注入）：探针与提交质检用。 */
+  sensingBus?: SensingBus;
 };
 
 type PlanBounds = {
@@ -2464,14 +2468,46 @@ export class SwarmService {
     });
   }
 
-  /** 资产探针与结构化契约交付：本批显式返回能力不可用，后续批次接入。 */
-  async probeAsset(_account: string, _runId: string, _input?: unknown): Promise<never> {
-    throw new ApiFailure(
-      "CAPABILITY_UNAVAILABLE",
-      501,
-      "资产探针能力尚未在本批实现。",
-      { capability: "probeAsset" },
-    );
+  /**
+   * 资产探针（research_probe_asset）：走注入的 SensingBus，按已鉴权成员上下文
+   * 执行 6 类 Preflight 并幂等落库 swarm_probe；失败观测同样留档。
+   */
+  async probeAsset(
+    account: string,
+    runId: string,
+    input?: unknown,
+  ): Promise<{
+    probeId: string;
+    ruleVersion: string;
+    passed: boolean;
+    reason: string | null;
+    measurements: Record<string, unknown>;
+    candidates: unknown[];
+  }> {
+    const bus = this.dependencies.sensingBus;
+    if (!bus)
+      throw new ApiFailure(
+        "CAPABILITY_UNAVAILABLE",
+        501,
+        "资产探针能力尚未在本进程接入（缺少 sensingBus）。",
+        { capability: "probeAsset" },
+      );
+    const raw = obj(input);
+    // 身份与 run/account 只来自 SensingBus 的已鉴权 context；不信任 args 自报。
+    const busContext = (bus as { context?: { account?: string; run?: string } }).context;
+    if (busContext?.account && busContext.account !== account)
+      throw new ApiFailure("AUTH_CONTEXT_INVALID", 401, "感知总线账户上下文与请求不一致。");
+    if (busContext?.run && busContext.run !== runId)
+      throw new ApiFailure("AUTH_CONTEXT_INVALID", 401, "感知总线运行上下文与请求不一致。");
+    const result = await bus.probeAsset(raw as ProbeAssetInput);
+    return {
+      probeId: result.probeId,
+      ruleVersion: result.ruleVersion,
+      passed: result.passed,
+      reason: result.reason,
+      measurements: result.measurements,
+      candidates: result.candidates,
+    };
   }
 
   async deliverContractResult(
@@ -4175,6 +4211,183 @@ export class SwarmService {
     };
   }
 
+  /** 提交预检失败：把 preflight 的字段路径/reasonCode/observed/candidates 原样带出。 */
+  private preflightEvidenceFailure(result: PreflightResult, fallbackPath: string): ApiFailure {
+    const first = result.fieldErrors?.[0];
+    const reasonCode = result.reasonCode ?? "preflight_failed";
+    const path = first?.path ?? result.fieldPath ?? fallbackPath;
+    const observed = first?.observed ?? result.observed ?? {};
+    const candidates = first?.candidates ?? result.candidates ?? [];
+    const hint =
+      reasonCode === "hub_only"
+        ? "介绍页/索引页不能冒充直链资产：请改交该页已抽取的深链候选 ID 或 URL。"
+        : reasonCode === "unseen_url"
+          ? "证据 URL / 文档未在本 run 精确可见（unseen_url）。"
+          : reasonCode === "missing_geo_receipt"
+            ? "geo_point 必须引用本 run sense_geo_places 的真实 receiptId，不接受手填坐标。"
+            : reasonCode === "coordinate_mismatch" || reasonCode === "ambiguous_place"
+              ? "geo_point 坐标/候选与 sense_geo_places 回执不一致。"
+              : "证据机械预检未通过。";
+    return new ApiFailure(reasonCode, 422, `${hint}（${path}）`, {
+      path,
+      reasonCode,
+      observed,
+      candidates,
+      fieldErrors: result.fieldErrors ?? [],
+    });
+  }
+
+  /**
+   * v2 提交前的机械质检（PRD §4 A）：复用 preflight.ts 校验器检查 URL 精确可见性、
+   * 介绍页 hub_only、docId/probeId 同账户同 run 与 geo_point 的真实 provider 回执。
+   */
+  private async validateSubmitEvidence(
+    client: pg.PoolClient,
+    context: {
+      account: string;
+      runId: string;
+      submissionId: string;
+      memberId: string;
+      targetKey?: string;
+    },
+    raw: unknown,
+    index: number,
+  ): Promise<void> {
+    if (!this.dependencies.sensingBus) return;
+    const input = obj(raw);
+    const source = obj(input.source);
+    const basePath = `evidence[${index}]`;
+    const textOf = (value: unknown): string =>
+      typeof value === "string" && value.trim() ? value.trim() : "";
+    const docId = textOf(input.docId) || textOf(input.doc_id);
+    const probeId = textOf(input.probeId) || textOf(input.probe_id);
+    const explicitUrl = textOf(input.url) || textOf(source.url);
+    const ref = textOf(source.ref);
+    const url = explicitUrl || (/^https?:\/\//i.test(ref) ? ref : "");
+    const geoNested = obj(input.geoPoint ?? input.geo_point ?? input.geo);
+    const geoDirect = Boolean(
+      textOf(input.placeReceiptId) ||
+        textOf(input.place_receipt_id) ||
+        textOf(input.geoReceiptId) ||
+        textOf(input.geo_receipt_id) ||
+        textOf(source.kind) === "geo_point" ||
+        input.coordinates !== undefined ||
+        input.claimedAt !== undefined ||
+        input.claimed_at !== undefined ||
+        input.wgs84 !== undefined ||
+        input.rawAt !== undefined ||
+        input.poiId !== undefined ||
+        input.poi_id !== undefined,
+    );
+    const geo = Object.keys(geoNested).length ? geoNested : geoDirect ? input : null;
+    if (!url && !docId && !probeId && !geo) return;
+
+    const receiptId = randomUUID();
+    await client.query(
+      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,observed_at,details)
+       values($1,$2,$3,$4,'preflight_submit',$5,now(),'{}'::jsonb)`,
+      [
+        context.account,
+        context.runId,
+        receiptId,
+        context.memberId,
+        `${context.submissionId}:${basePath}`.slice(0, 4000),
+      ],
+    );
+    const preflightDeps = {
+      database: {
+        withAccount: async <T>(
+          _accountId: string,
+          work: (inner: pg.PoolClient) => Promise<T>,
+        ): Promise<T> => work(client),
+      },
+    } as unknown as Parameters<typeof runPreflight>[1];
+
+    if (probeId) {
+      const found = await client.query(
+        "select 1 from swarm_probe where account_id=$1 and run_id=$2 and id::text=$3 limit 1",
+        [context.account, context.runId, probeId],
+      );
+      if (!found.rowCount)
+        throw new ApiFailure(
+          "probe_not_in_run",
+          422,
+          `证据引用的探针 ${probeId} 不属于本账户本运行。`,
+          {
+            path: `${basePath}.probeId`,
+            reasonCode: "probe_not_in_run",
+            observed: { probeId },
+            candidates: [],
+          },
+        );
+    }
+
+    if (url || docId) {
+      const request: PreflightRequest = {
+        account: context.account,
+        runId: context.runId,
+        receiptId,
+        kind: "url",
+        ...(context.targetKey ? { targetKey: context.targetKey } : {}),
+        fieldPath: url ? `${basePath}.url` : `${basePath}.docId`,
+        ...(url ? { url } : {}),
+        ...(docId ? { docId } : {}),
+      };
+      const result = await runPreflight(request, preflightDeps);
+      if (!result.passed)
+        throw this.preflightEvidenceFailure(result, request.fieldPath ?? basePath);
+    }
+
+    if (geo) {
+      const geoValue = geo as Record<string, unknown>;
+      const placeReceiptId =
+        textOf(geoValue.placeReceiptId) ||
+        textOf(geoValue.place_receipt_id) ||
+        textOf(geoValue.geoReceiptId) ||
+        textOf(geoValue.geo_receipt_id) ||
+        textOf(geoValue.receiptId) ||
+        textOf(geoValue.receipt_id) ||
+        undefined;
+      const poiIndexRaw = geoValue.poiIndex ?? geoValue.poi_index;
+      const request: PreflightRequest = {
+        account: context.account,
+        runId: context.runId,
+        receiptId,
+        kind: "geo_point",
+        ...(context.targetKey ? { targetKey: context.targetKey } : {}),
+        fieldPath: basePath,
+        ...(placeReceiptId ? { placeReceiptId } : {}),
+        poiId: textOf(geoValue.poiId) || textOf(geoValue.poi_id) || null,
+        ...(typeof poiIndexRaw === "number" ? { poiIndex: poiIndexRaw } : {}),
+        targetName:
+          textOf(geoValue.targetName) ||
+          textOf(geoValue.target_name) ||
+          textOf(geoValue.name) ||
+          undefined,
+        query: textOf(geoValue.query) || undefined,
+        targetId:
+          textOf(geoValue.targetId) ||
+          textOf(geoValue.target_id) ||
+          textOf(input.targetId) ||
+          undefined,
+        claimedAt:
+          geoValue.claimedAt ??
+          geoValue.claimed_at ??
+          geoValue.coordinates ??
+          geoValue.at ??
+          geoValue.wgs84 ??
+          geoValue.rawAt,
+        coordinates: geoValue.coordinates,
+        at: geoValue.at,
+        wgs84: geoValue.wgs84,
+        rawAt: geoValue.rawAt,
+        bounds: geoValue.bounds,
+      };
+      const result = await runPreflight(request, preflightDeps);
+      if (!result.passed) throw this.preflightEvidenceFailure(result, basePath);
+    }
+  }
+
   /**
    * 提交（research_submit）：先落库再完成任务。按 submission_id 幂等，重试不会记两遍。
    * 结论必须引用至少一条证据，或者写成负结果（找过什么、没找到什么）。
@@ -4198,6 +4411,15 @@ export class SwarmService {
       dimensionIds?: unknown;
       scope?: unknown;
       validWindow?: unknown;
+      docId?: unknown;
+      probeId?: unknown;
+      sourceLevel?: unknown;
+      sourceCriterion?: unknown;
+      observedAt?: unknown;
+      geoPoint?: unknown;
+      geo_point?: unknown;
+      placeReceiptId?: unknown;
+      place_receipt_id?: unknown;
     },
   ): Promise<SubmissionResult> {
     const kind = typeof input.kind === "string" ? input.kind : "";
@@ -4245,8 +4467,48 @@ export class SwarmService {
           : [];
       if (evidenceInput.length > MAX_EVIDENCE_PER_SUBMISSION)
         throw new ApiFailure("EVIDENCE_TOO_MANY", 400, "一次最多交 20 条证据。");
-      for (const raw of evidenceInput) {
-        const parsed = readEvidence(raw);
+      const submitTargetKey =
+        typeof input.targetId === "string" && input.targetId.trim()
+          ? input.targetId.trim()
+          : undefined;
+      const topInput = obj(input);
+      for (const [evidenceIndex, raw] of evidenceInput.entries()) {
+        const rawEvidence = { ...obj(raw) };
+        for (const field of [
+          "docId",
+          "probeId",
+          "sourceLevel",
+          "sourceCriterion",
+          "observedAt",
+          "geoPoint",
+          "geo_point",
+          "placeReceiptId",
+          "place_receipt_id",
+          "geoReceiptId",
+          "poiId",
+          "coordinates",
+          "claimedAt",
+          "wgs84",
+          "rawAt",
+          "bounds",
+        ] as const) {
+          if (rawEvidence[field] === undefined && topInput[field] !== undefined)
+            rawEvidence[field] = topInput[field];
+        }
+        if (Number(row.driver_version ?? 0) >= 2 && this.dependencies.sensingBus)
+          await this.validateSubmitEvidence(
+            client,
+            {
+              account,
+              runId,
+              submissionId,
+              memberId: member.id,
+              ...(submitTargetKey ? { targetKey: submitTargetKey } : {}),
+            },
+            rawEvidence,
+            evidenceIndex,
+          );
+        const parsed = readEvidence(rawEvidence);
         const stored = await putEvidence(client, {
           account,
           runId,
@@ -4385,6 +4647,10 @@ export class SwarmService {
       taskId?: unknown;
       submissionId?: unknown;
       readCompleteness?: unknown;
+      readReceipt?: unknown;
+      receiptIds?: unknown;
+      outcome?: unknown;
+      conflictRefs?: unknown;
     },
   ): Promise<{ review: Review; claim: Claim }> {
     const memberName =
@@ -4430,7 +4696,12 @@ export class SwarmService {
         evidenceIds,
         taskId: input.taskId,
         readCompleteness: input.readCompleteness,
+        readReceipt: input.readReceipt,
+        receiptIds: input.receiptIds,
+        outcome: input.outcome,
+        conflictRefs: input.conflictRefs,
       });
+      const driverVersion = Number(row.driver_version ?? 0);
       const outcome = await reviewClaim(client, {
         account,
         runId,
@@ -4438,6 +4709,9 @@ export class SwarmService {
         round: row.round,
         submissionId,
         review: reviewInput,
+        strictDualReview: driverVersion >= 2,
+        driverVersion,
+        verifyReceipts: driverVersion >= 2,
       });
       await recordSubmission(client, {
         account,

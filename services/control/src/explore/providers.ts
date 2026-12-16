@@ -37,11 +37,31 @@ export async function searchAmapSpotPhotos(input: {
   q: string;
   near?: LngLat | null;
   limit?: number;
-}): Promise<{ imageUrl: string; pageUrl: string; title: string; platform: string }[]> {
+}): Promise<{
+  imageUrl: string;
+  pageUrl: string;
+  title: string;
+  platform: string;
+  provider?: GeoProviderKind;
+  poiId?: string | null;
+  rawAt?: LngLat;
+  rawCrs?: "GCJ-02" | "WGS84";
+  queriedAt?: string;
+}[]> {
   if (!current.amapKey) return [];
   const limit = Math.min(Math.max(input.limit ?? 3, 1), 6);
   const hits = await searchPlaces({ q: input.q, near: input.near, provider: "amap", limit: 5 }).catch(() => []);
-  const out: { imageUrl: string; pageUrl: string; title: string; platform: string }[] = [];
+  const out: {
+    imageUrl: string;
+    pageUrl: string;
+    title: string;
+    platform: string;
+    provider?: GeoProviderKind;
+    poiId?: string | null;
+    rawAt?: LngLat;
+    rawCrs?: "GCJ-02" | "WGS84";
+    queriedAt?: string;
+  }[] = [];
   const seen = new Set<string>();
   for (const hit of hits) {
     for (const p of hit.photos ?? []) {
@@ -52,6 +72,11 @@ export async function searchAmapSpotPhotos(input: {
         pageUrl: `https://ditu.amap.com/search?query=${encodeURIComponent(hit.name)}`,
         title: p.title ? `${hit.name} · ${p.title}` : hit.name,
         platform: "高德地图实景",
+        provider: "amap",
+        poiId: hit.poiId ?? null,
+        ...(hit.rawAt ? { rawAt: hit.rawAt } : {}),
+        rawCrs: hit.rawCrs ?? "GCJ-02",
+        queriedAt: hit.queriedAt ?? new Date().toISOString(),
       });
       if (out.length >= limit) return out;
     }
@@ -86,7 +111,19 @@ const amapPoint = (value: unknown): LngLat | null => {
 };
 
 export type PlacePhoto = { url: string; title?: string };
-export type PlaceHit = { name: string; address?: string; at: LngLat; source: Source; photos?: PlacePhoto[] };
+export type PlaceHit = {
+  name: string;
+  address?: string;
+  at: LngLat;
+  source: Source;
+  photos?: PlacePhoto[];
+  /** 数据来源与原始坐标信息（供感知层统一回执；业务层 at 仍是 WGS84）。 */
+  provider?: GeoProviderKind;
+  poiId?: string | null;
+  rawAt?: LngLat;
+  rawCrs?: "GCJ-02" | "WGS84";
+  queriedAt?: string;
+};
 
 /** 查地点。缺配置时抛 PLACES_NOT_CONFIGURED，页面照实显示「没配置」。 */
 export async function searchPlaces(input: {
@@ -108,6 +145,7 @@ export async function searchPlaces(input: {
     );
   const kind = providerFor(input);
   const limit = Math.min(Math.max(input.limit ?? 8, 1), 20);
+  const queriedAt = new Date().toISOString();
 
   if (kind === "amap") {
     if (!current.amapKey)
@@ -156,6 +194,11 @@ export async function searchPlaces(input: {
           // 高德给的是 GCJ-02：进业务层立刻转回 WGS84，之后不再重复偏移。
           at: gcj02ToWgs84(gcj),
           source: amapSource(),
+          provider: "amap",
+          poiId: poi?.id != null && String(poi.id).trim() ? String(poi.id).trim() : null,
+          rawAt: gcj,
+          rawCrs: "GCJ-02",
+          queriedAt,
           ...(photos.length ? { photos } : {}),
         },
       ];
@@ -186,6 +229,16 @@ export async function searchPlaces(input: {
         ...(properties.label ? { address: String(properties.label).slice(0, 200) } : {}),
         at: [Number(coordinates[0]), Number(coordinates[1])] as LngLat,
         source: orsSource(),
+        provider: "ors",
+        poiId:
+          properties.osm_id != null
+            ? String(properties.osm_id)
+            : feature?.id != null
+              ? String(feature.id)
+              : null,
+        rawAt: [Number(coordinates[0]), Number(coordinates[1])] as LngLat,
+        rawCrs: "WGS84",
+        queriedAt,
       },
     ];
   });

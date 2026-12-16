@@ -436,6 +436,7 @@ export function apply(ctx, config) {
     // 负责人也能读团队目录（只读在别人子目录里写的东西），方便汇总。
     register(filesTool(teamRoot, "lead", true, report));
     for (const definition of researchTools(ctx, call, "lead", agent)) register(definition);
+    for (const definition of sensingTools(call, "lead")) register(definition);
   };
 
   const installTeammate = (agent, scoped, memberName) => {
@@ -468,6 +469,8 @@ export function apply(ctx, config) {
       }),
     );
     for (const definition of researchTools(ctx, call, memberName, agent))
+      scoped.tools.register(definition);
+    for (const definition of sensingTools(call, memberName))
       scoped.tools.register(definition);
     // 干活时要在名册上显示「运行中」：工具一开始就跑一条状态上来。
     scoped.on("tools/pre-execute", async (exec, next) => {
@@ -602,6 +605,364 @@ export function apply(ctx, config) {
 }
 
 
+/**
+ * 群研共享只读感知工具（PRD §3）：负责人和所有队员（Researcher / Critic / Verifier）
+ * 拿到同一套静态 Schema，工具入口只经 /kernel/tool 的 sensing / swarm 命名空间。
+ * 成员上下文由控制面核验，不靠 args 自报；这里只携带成员名供已鉴权的路线解析。
+ */
+function sensingTools(call, memberName) {
+  const num = (value) =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  const str = (value) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
+  const arr = (value) => (Array.isArray(value) ? value : undefined);
+  return [
+    defineTool({
+      name: "web_search",
+      description:
+        "宿主留档的网页检索（web_search）：返回去重候选、来源回执 receiptId 与探索守卫摘要（实际 hits/limit/duplicate/剩余额度）。结果需再 web_fetch 才拿到 DocHandle 正文目录卡。",
+      parameters: {
+        query: { type: "string", required: true, description: "检索词。" },
+        platform: { type: "string", description: "平台/来源限定（可选）。" },
+        source: { type: "string", description: "来源限定（可选）。" },
+        date: { type: "string", description: "日期限定（可选）。" },
+        time_range: { type: "string", description: "时间范围（可选）。" },
+        location: { type: "string", description: "位置限定（可选）。" },
+        site: { type: "string", description: "域名限定（可选）。" },
+        limit: { type: "integer", description: "最多返回条数。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "web_search", {
+          member: memberName,
+          query: args.query,
+          ...(args.platform ? { platform: args.platform } : {}),
+          ...(args.source ? { source: args.source } : {}),
+          ...(args.date ? { date: args.date } : {}),
+          ...(args.time_range ? { timeRange: args.time_range } : {}),
+          ...(args.location ? { location: args.location } : {}),
+          ...(args.site ? { site: args.site } : {}),
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_social_search",
+      description:
+        "在已登录的本机浏览器通道检索社媒帖子（小红书/B站/知乎/携程/Instagram/X/Reddit）；不可用时如实返回原因，不编造结果。",
+      parameters: {
+        platform: { type: "string", required: true, description: "平台名。" },
+        query: { type: "string", required: true, description: "关键词。" },
+        limit: { type: "integer", description: "最多返回条数。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "social_search", {
+          member: memberName,
+          platform: args.platform,
+          query: args.query,
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_paper_search",
+      description:
+        "论文检索（arxiv / openalex / crossref）；返回候选与各来源成功/失败原因，复用 papers 只读检索通道。",
+      parameters: {
+        query: { type: "string", required: true, description: "检索词。" },
+        source: { type: "string", description: "arxiv | openalex | crossref | auto。" },
+        limit: { type: "integer", description: "最多返回条数。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "paper_search", {
+          member: memberName,
+          query: args.query,
+          ...(args.source ? { source: args.source } : {}),
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "web_fetch",
+      description:
+        "抓取公开网页并落宿主 CAS，返回紧凑 DocHandle 目录卡（docId、title、finalUrl、pageType、hash、toc、candidates、receiptId、guard）。卡片版替代 DSH 内置 web_fetch，走同一软刹车与费用预留。",
+      parameters: {
+        url: { type: "string", required: true, description: "要抓取的公开 HTTP(S) URL。" },
+        read_profile: { type: "string", description: "读取配置（默认 default）。" },
+      },
+      timeoutMs: 90_000,
+      async execute(args) {
+        const outcome = await call("sensing", "web_fetch", {
+          member: memberName,
+          url: args.url,
+          ...(args.read_profile ? { readProfile: args.read_profile } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_read_link",
+      description:
+        "穿透动态页/社媒链接（小红书/B站/Instagram/知乎等）读取正文、图与链接，落 CAS 并返回 DocHandle 目录卡与 receiptId；不泄露 Cookie、登录态或带签名的请求参数。",
+      parameters: {
+        url: { type: "string", required: true, description: "公开链接 URL。" },
+        save_images: { type: "boolean", description: "是否落图字节（默认 true）。" },
+        max_images: { type: "integer", description: "最多保存图片数。" },
+        read_profile: { type: "string", description: "读取配置（可选）。" },
+      },
+      timeoutMs: 120_000,
+      async execute(args) {
+        const outcome = await call("sensing", "read_link", {
+          member: memberName,
+          url: args.url,
+          ...(args.save_images !== undefined ? { saveImages: args.save_images } : {}),
+          ...(num(args.max_images) !== undefined ? { maxImages: num(args.max_images) } : {}),
+          ...(args.read_profile ? { readProfile: args.read_profile } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_doc_section",
+      description:
+        "按节/偏移精读本 run CAS 文档（零公网）：传入 docId 与 section_id 或 offset/limit/cursor，返回带节号、行号与续页游标的片段。",
+      parameters: {
+        doc_id: { type: "string", description: "DocHandle 的 docId（或传 handle）。" },
+        handle: { type: "string", description: "DocHandle id（兼容写法）。" },
+        section_id: { type: "string", description: "TOC 节 id。" },
+        offset: { type: "integer", description: "字符/行偏移（按宿主返回游标使用）。" },
+        limit: { type: "integer", description: "最大读取长度。" },
+        cursor: { type: "string", description: "上一页返回的续页游标。" },
+      },
+      timeoutMs: 30_000,
+      async execute(args) {
+        const outcome = await call("sensing", "doc_section", {
+          member: memberName,
+          ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
+          ...(str(args.handle) ? { handle: str(args.handle) } : {}),
+          ...(str(args.section_id) ? { sectionId: str(args.section_id) } : {}),
+          ...(num(args.offset) !== undefined ? { offset: num(args.offset) } : {}),
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+          ...(str(args.cursor) ? { cursor: str(args.cursor) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_doc_grep",
+      description:
+        "在已落 CAS 的文档内搜索（零公网）：返回带节号、行号和上下文的命中片段，不重新抓取公网。",
+      parameters: {
+        doc_id: { type: "string", description: "DocHandle 的 docId（或传 handle）。" },
+        handle: { type: "string", description: "DocHandle id（兼容写法）。" },
+        query: { type: "string", required: true, description: "要搜索的文字或正则。" },
+        regex: { type: "boolean", description: "是否按正则匹配。" },
+        limit: { type: "integer", description: "最多命中数。" },
+        context: { type: "integer", description: "上下文行数。" },
+        case_sensitive: { type: "boolean", description: "是否区分大小写。" },
+      },
+      timeoutMs: 30_000,
+      async execute(args) {
+        const outcome = await call("sensing", "doc_grep", {
+          member: memberName,
+          ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
+          ...(str(args.handle) ? { handle: str(args.handle) } : {}),
+          query: args.query,
+          ...(args.regex !== undefined ? { regex: args.regex } : {}),
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+          ...(num(args.context) !== undefined ? { context: num(args.context) } : {}),
+          ...(args.case_sensitive !== undefined ? { caseSensitive: args.case_sensitive } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_geo_places",
+      description:
+        "地点检索：返回带 provider、POI id、原始坐标系与 WGS84 换算值的真实候选，每条回执有 receiptId（geo_point 证据必须引用它，不能手填坐标）。",
+      parameters: {
+        q: { type: "string", required: true, description: "地名/地址/地点关键词。" },
+        near: { type: "array", items: { type: "number" }, description: "[lng, lat] 附近范围（可选，WGS84）。" },
+        provider: { type: "string", description: "amap | openrouteservice（可选）。" },
+        timezone: { type: "string", description: "时区（可选）。" },
+        limit: { type: "integer", description: "最多候选数。" },
+        target_key: { type: "string", description: "所属目标键（可选）。" },
+        target_id: { type: "string", description: "所属 targetId（可选）。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "geo_places", {
+          member: memberName,
+          q: args.q,
+          ...(arr(args.near) ? { near: args.near } : {}),
+          ...(str(args.provider) ? { provider: str(args.provider) } : {}),
+          ...(str(args.timezone) ? { timezone: str(args.timezone) } : {}),
+          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
+          ...(str(args.target_key) ? { targetKey: str(args.target_key) } : {}),
+          ...(str(args.target_id) ? { targetId: str(args.target_id) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_geo_route",
+      description:
+        "真实算路（步行/驾车/公交/多点串联）：返回距离、耗时、几何与 receiptId；拿不到就返回 unavailable 与原因，不拿直线距离猜。",
+      parameters: {
+        kind: { type: "string", description: "single（默认）| multi。" },
+        mode: { type: "string", description: "walking | driving | transit | auto。" },
+        from: { type: "array", items: { type: "number" }, description: "起点 [lng, lat]。" },
+        to: { type: "array", items: { type: "number" }, description: "终点 [lng, lat]。" },
+        waypoints: {
+          type: "array",
+          items: { type: "array", items: { type: "number" } },
+          description: "途经点 [[lng, lat], ...]。",
+        },
+        points: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              at: { type: "array", items: { type: "number" } },
+            },
+          },
+          description: "多点串联：{name, at:[lng,lat]} 列表。",
+        },
+        city: { type: "string", description: "公交算路城市。" },
+        provider: { type: "string", description: "算路 provider（可选）。" },
+        timezone: { type: "string", description: "时区（可选）。" },
+        target_key: { type: "string", description: "所属目标键（可选）。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "geo_route", {
+          member: memberName,
+          ...(str(args.kind) ? { kind: args.kind } : {}),
+          ...(str(args.mode) ? { mode: args.mode } : {}),
+          ...(arr(args.from) ? { from: args.from } : {}),
+          ...(arr(args.to) ? { to: args.to } : {}),
+          ...(arr(args.waypoints) ? { waypoints: args.waypoints } : {}),
+          ...(arr(args.points) ? { points: args.points } : {}),
+          ...(str(args.city) ? { city: str(args.city) } : {}),
+          ...(str(args.provider) ? { provider: str(args.provider) } : {}),
+          ...(str(args.timezone) ? { timezone: str(args.timezone) } : {}),
+          ...(str(args.target_key) ? { targetKey: str(args.target_key) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "sense_weather",
+      description:
+        "真实天气预报（Open-Meteo）：返回 provider、WGS84 坐标、查询/观测时间；超出预报范围如实标记 outOfRange，不猜气候值。",
+      parameters: {
+        at: { type: "array", required: true, items: { type: "number" }, description: "[lng, lat]（WGS84）。" },
+        timezone: { type: "string", required: true, description: "IANA 时区。" },
+        day: { type: "string", required: true, description: "日期 YYYY-MM-DD。" },
+        window: {
+          type: "object",
+          properties: {
+            start: { type: "string" },
+            end: { type: "string" },
+          },
+          description: "时段窗口（可选）。",
+        },
+        target_key: { type: "string", description: "所属目标键（可选）。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("sensing", "weather", {
+          member: memberName,
+          at: args.at,
+          timezone: args.timezone,
+          day: args.day,
+          ...(args.window && typeof args.window === "object" ? { window: args.window } : {}),
+          ...(str(args.target_key) ? { targetKey: str(args.target_key) } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
+      name: "research_probe_asset",
+      description:
+        "资产/来源机械探针（PRD §4 Preflight）：检查 URL、direct_pdf、git_repo、captioned_video、high_res_image、geo_point；返回 probeId、规则版本、测量值、通过与否和原因。失败观测也留档，提交证据时引用 probeId。",
+      parameters: {
+        kind: {
+          type: "string",
+          required: true,
+          enum: ["url", "direct_pdf", "git_repo", "captioned_video", "high_res_image", "geo_point"],
+          description: "探针类型。",
+        },
+        target_key: { type: "string", description: "targetId/全局键（可选）。" },
+        requirement_id: { type: "string", description: "契约资产要求 id（可选）。" },
+        rule_version: { type: "string", description: "规则版本（可选）。" },
+        field_path: { type: "string", description: "字段路径前缀（可选）。" },
+        url: { type: "string", description: "要验证的 URL。" },
+        doc_id: { type: "string", description: "已落 CAS 的 docId（可选）。" },
+        source_url: { type: "string", description: "来源 URL（可选）。" },
+        allow_network: { type: "boolean", description: "是否允许公网读取（软水位后仅本地字节/元数据）。" },
+        min_width: { type: "integer", description: "high_res_image 最小宽度门槛（可选）。" },
+        min_height: { type: "integer", description: "high_res_image 最小高度门槛（可选）。" },
+        language: { type: "string", description: "captioned_video 字幕语言（可选）。" },
+        place_receipt_id: { type: "string", description: "geo_point 的 sense_geo_places receiptId。" },
+        poi_id: { type: "string", description: "geo_point 的 POI id（可选）。" },
+        poi_index: { type: "integer", description: "geo_point 候选下标（可选）。" },
+        target_name: { type: "string", description: "geo_point 目标名称（可选）。" },
+        query: { type: "string", description: "geo_point 查询词（可选）。" },
+        target_id: { type: "string", description: "所属 targetId（可选）。" },
+        coordinates: { type: "array", items: { type: "number" }, description: "声称的坐标（用于核对）。" },
+        source_receipt_id: { type: "string", description: "来源回执 id（可选）。" },
+        parent_receipt_id: { type: "string", description: "父回执 id（可选）。" },
+      },
+      timeoutMs: 120_000,
+      async execute(args) {
+        const payload = {
+          member: memberName,
+          kind: args.kind,
+          ...(str(args.target_key) ? { targetKey: str(args.target_key) } : {}),
+          ...(str(args.requirement_id) ? { requirementId: str(args.requirement_id) } : {}),
+          ...(str(args.rule_version) ? { ruleVersion: str(args.rule_version) } : {}),
+          ...(str(args.field_path) ? { fieldPath: str(args.field_path) } : {}),
+          ...(str(args.url) ? { url: str(args.url) } : {}),
+          ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
+          ...(str(args.source_url) ? { sourceUrl: str(args.source_url) } : {}),
+          ...(args.allow_network !== undefined ? { allowNetwork: args.allow_network } : {}),
+          ...(num(args.min_width) !== undefined ? { minWidth: num(args.min_width) } : {}),
+          ...(num(args.min_height) !== undefined ? { minHeight: num(args.min_height) } : {}),
+          ...(str(args.language) ? { language: str(args.language) } : {}),
+          ...(str(args.place_receipt_id) ? { placeReceiptId: str(args.place_receipt_id) } : {}),
+          ...(str(args.poi_id) ? { poiId: str(args.poi_id) } : {}),
+          ...(num(args.poi_index) !== undefined ? { poiIndex: num(args.poi_index) } : {}),
+          ...(str(args.target_name) ? { targetName: str(args.target_name) } : {}),
+          ...(str(args.query) ? { query: str(args.query) } : {}),
+          ...(str(args.target_id) ? { targetId: str(args.target_id) } : {}),
+          ...(arr(args.coordinates) ? { coordinates: args.coordinates } : {}),
+          ...(str(args.source_receipt_id) ? { sourceReceiptId: str(args.source_receipt_id) } : {}),
+          ...(str(args.parent_receipt_id) ? { parentReceiptId: str(args.parent_receipt_id) } : {}),
+        };
+        const outcome = await call("swarm", "probe", payload);
+        if (outcome.error) {
+          if (
+            outcome.error.code === "CAPABILITY_UNAVAILABLE" ||
+            outcome.error.code === "KERNEL_TOOL_UNSUPPORTED"
+          )
+            {
+              const fallback = await call("sensing", "probe_asset", payload);
+              return fallback.error ?? fallback.result;
+            }
+          return outcome.error;
+        }
+        return outcome.result;
+      },
+    }),
+  ];
+}
+
 /** research_submit / research_query / research_register_approach：负责人和队员共用一套。 */
 function researchTools(ctx, call, memberName, agent) {
   return [
@@ -675,13 +1036,13 @@ function researchTools(ctx, call, memberName, agent) {
                   kind: {
                     type: "string",
                     required: true,
-                    enum: ["paper", "web", "code", "data", "proof", "other"],
+                    enum: ["paper", "web", "code", "data", "proof", "geo_point", "other"],
                   },
                   title: { type: "string", required: true },
                   ref: {
                     type: "string",
                     required: true,
-                    description: "arXiv 号 / DOI / URL / 资产 id。",
+                    description: "arXiv 号 / DOI / URL / POI 回执或资产 id。",
                   },
                   asset_id: { type: "string" },
                   version: { type: "string", description: "如 v3。" },
@@ -699,6 +1060,24 @@ function researchTools(ctx, call, memberName, agent) {
               },
               access: { type: "string", enum: ["full_text", "abstract_only", "unavailable"] },
               how: { type: "string", required: true, description: "怎么拿到的：检索 / 下载 / 实测。" },
+              doc_id: { type: "string", description: "本 run 宿主 CAS 文档 handle id（web_fetch / sense_read_link 返回）。" },
+              probe_id: { type: "string", description: "本 run 探针回执 id（research_probe_asset 返回的 probeId）。" },
+              source_level: { type: "string", description: "来源等级：primary / secondary / unknown 等。" },
+              source_criterion: { type: "string", description: "判据：为什么算这个来源等级。" },
+              observed_at: { type: "string", description: "实际观察/抓取的 ISO 时间。" },
+              place_receipt_id: { type: "string", description: "地理坐标证据必填：sense_geo_places 返回的 receiptId。" },
+              poi_id: { type: "string", description: "可选：POI 唯一标识。" },
+              coordinates: { type: "array", items: { type: "number" }, description: "可选：[lng, lat]（须与 place_receipt_id 实查一致）。" },
+              geo_point: {
+                type: "object",
+                description: "可选：地理点凭证对象。",
+                properties: {
+                  receipt_id: { type: "string" },
+                  poi_id: { type: "string" },
+                  name: { type: "string" },
+                  coordinates: { type: "array", items: { type: "number" } },
+                },
+              },
             },
           },
         },
@@ -777,6 +1156,26 @@ function researchTools(ctx, call, memberName, agent) {
                     : null,
                   access: entry.access ?? "full_text",
                   how: entry.how,
+                  ...(entry.doc_id ? { docId: entry.doc_id } : {}),
+                  ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
+                  ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),
+                  ...(entry.source_criterion ? { sourceCriterion: entry.source_criterion } : {}),
+                  ...(entry.observed_at ? { observedAt: entry.observed_at } : {}),
+                  ...(entry.place_receipt_id ? { placeReceiptId: entry.place_receipt_id } : {}),
+                  ...(entry.poi_id ? { poiId: entry.poi_id } : {}),
+                  ...(Array.isArray(entry.coordinates) ? { coordinates: entry.coordinates } : {}),
+                  ...(entry.geo_point && typeof entry.geo_point === "object"
+                    ? {
+                        geoPoint: {
+                          ...(entry.geo_point.receipt_id ? { receiptId: entry.geo_point.receipt_id } : {}),
+                          ...(entry.geo_point.poi_id ? { poiId: entry.geo_point.poi_id } : {}),
+                          ...(entry.geo_point.name ? { name: entry.geo_point.name } : {}),
+                          ...(Array.isArray(entry.geo_point.coordinates)
+                            ? { coordinates: entry.geo_point.coordinates }
+                            : {}),
+                        },
+                      }
+                    : {}),
                 })),
               }
             : {}),
@@ -878,7 +1277,7 @@ function researchTools(ctx, call, memberName, agent) {
                   kind: {
                     type: "string",
                     required: true,
-                    enum: ["paper", "web", "code", "data", "proof", "other"],
+                    enum: ["paper", "web", "code", "data", "proof", "geo_point", "other"],
                   },
                   title: { type: "string", required: true },
                   ref: { type: "string", required: true },
@@ -896,6 +1295,11 @@ function researchTools(ctx, call, memberName, agent) {
               },
               access: { type: "string", enum: ["full_text", "abstract_only", "unavailable"] },
               how: { type: "string", required: true },
+              doc_id: { type: "string", description: "本 run 宿主 CAS 文档 handle id。" },
+              probe_id: { type: "string", description: "本 run 探针回执 id。" },
+              source_level: { type: "string", description: "来源等级：primary / secondary / unknown。" },
+              source_criterion: { type: "string", description: "来源等级判据。" },
+              observed_at: { type: "string", description: "观察时间（ISO）。" },
             },
           },
         },
@@ -906,6 +1310,24 @@ function researchTools(ctx, call, memberName, agent) {
             "核实者读原文的完整性：full = 读全了（原文/PDF/全文搜索都走通）；partial = 有截断、只读到摘要或没穷举。否定式结论（「X 里没有 Y」）只有 full 才能判已核实。",
         },
         task_id: { type: "string", description: "这次审查对应的任务 id。" },
+        read_receipt: {
+          type: "string",
+          description: "审查者本人本 run 的读取回执 id（独立核实/读原文的 receiptId）。",
+        },
+        receipt_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "本次审查引用的多个本人读取回执 id。",
+        },
+        outcome: {
+          type: "string",
+          description: "审阅结论：verified / conflicting / insufficient_evidence 等（由角色与门禁核对）。",
+        },
+        conflict_refs: {
+          type: "array",
+          items: { type: "string" },
+          description: "冲突双方引用（claim/review/evidence id）。",
+        },
       },
       timeoutMs: 90_000,
       async execute(args) {
@@ -918,6 +1340,10 @@ function researchTools(ctx, call, memberName, agent) {
           reason: args.reason,
           ...(args.task_id ? { taskId: args.task_id } : {}),
           ...(args.read_completeness ? { readCompleteness: args.read_completeness } : {}),
+          ...(args.read_receipt ? { readReceipt: args.read_receipt } : {}),
+          ...(Array.isArray(args.receipt_ids) ? { receiptIds: args.receipt_ids } : {}),
+          ...(args.outcome ? { outcome: args.outcome } : {}),
+          ...(Array.isArray(args.conflict_refs) ? { conflictRefs: args.conflict_refs } : {}),
           ...(Array.isArray(args.evidence)
             ? {
                 evidence: args.evidence.map((entry) => ({
@@ -937,6 +1363,11 @@ function researchTools(ctx, call, memberName, agent) {
                     : null,
                   access: entry.access ?? "full_text",
                   how: entry.how,
+                  ...(entry.doc_id ? { docId: entry.doc_id } : {}),
+                  ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
+                  ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),
+                  ...(entry.source_criterion ? { sourceCriterion: entry.source_criterion } : {}),
+                  ...(entry.observed_at ? { observedAt: entry.observed_at } : {}),
                 })),
               }
             : {}),

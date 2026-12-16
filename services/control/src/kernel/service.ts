@@ -389,6 +389,7 @@ export class KernelService {
         dshModule: layout.dshModule,
         restrictPatch: layout.restrictPatch,
         pluginEntry: layout.pluginEntry,
+        ...(layout.swarmPluginEntry ? { swarmPluginEntry: layout.swarmPluginEntry } : {}),
         ...(layout.creativePluginEntry ? { creativePluginEntry: layout.creativePluginEntry } : {}),
         ...(layout.piAiPluginEntry ? { piAiPluginEntry: layout.piAiPluginEntry } : {}),
       },

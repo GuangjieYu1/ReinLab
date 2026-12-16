@@ -407,6 +407,16 @@ export async function materializeLaunch(
             "  disabled: true",
           ]
         : []),
+      // 群研：内置 web 工具会绕开宿主 CAS 留档、软刹车与探索守卫，静态禁用；
+      // 同名 web_search / web_fetch 与 sense_* 由 reinlab-swarm-plugin 注册卡片版。
+      ...(plan.mode === "swarm"
+        ? [
+            "- id: tool-web",
+            "  disabled: true",
+            "- id: tool-web-fetch",
+            "  disabled: true",
+          ]
+        : []),
       // 澄清只能经业务工具请求下载审批，不能从 shell 绕过。
       ...(plan.mode === "clarify"
         ? ["- id: tool-bash", "  disabled: true", "- id: tool-pwsh", "  disabled: true", "- id: tool-jobs", "  disabled: true"]

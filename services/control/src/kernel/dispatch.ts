@@ -16,6 +16,13 @@ import type { TokenClaims } from "../mcp/token";
 import type { AuthorizedCapability } from "../mcp/handler";
 import type { KernelToolCall } from "../api/kernel-tools";
 import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  SensingBus,
+  type ProbeAssetInput,
+  type SensingBusDeps,
+  type SensingContext,
+} from "../sensing/bus";
 
 export type DispatchDependencies = {
   db: Database;
@@ -33,7 +40,260 @@ export type DispatchDependencies = {
    * 用取值函数是为了不把构造顺序写死（内核服务要在它之后建）。
    */
   swarm?: () => import("../swarm/service").SwarmService | undefined;
+  /**
+   * 共享 SensingBus 依赖或实例（可传取值函数，避免构造顺序写死）。
+   * 兼容 sensing / sensingBus / sensingDeps 三种注入名。
+   */
+  sensing?: SensingRuntimeSource;
+  sensingBus?: SensingRuntimeSource;
+  sensingDeps?: SensingBusDeps | (() => SensingBusDeps | undefined);
   catalog?: CapabilityCatalog;
+};
+
+/** 感知依赖、真实总线或共享门面（按调用上下文动态绑定）。 */
+export type SensingRuntimeSource =
+  | SensingBus
+  | SensingBusDeps
+  | (() => SensingBus | SensingBusDeps | undefined);
+
+const sensingContextStore = new AsyncLocalStorage<SensingContext>();
+const registeredSensingDeps = new WeakMap<object, SensingBusDeps>();
+
+export function currentSensingContext(): SensingContext | undefined {
+  return sensingContextStore.getStore();
+}
+
+export function withSensingContext<T>(
+  context: SensingContext,
+  work: () => Promise<T> | T,
+): Promise<T> {
+  return sensingContextStore.run(context, async () => work());
+}
+
+/**
+ * 共享感知总线门面：上层（存活整个进程）只拿一个 SensingBus 引用，
+ * 真正执行时按当前已鉴权调用上下文创建/复用绑定到该成员与路线的实例。
+ */
+export function createContextualSensingBus(
+  resolveDeps: () => SensingBusDeps | undefined,
+  fallbackContext?: () => SensingContext | undefined,
+): SensingBus {
+  const delegates = new Map<string, SensingBus>();
+  const contextOf = (): SensingContext => {
+    const context = sensingContextStore.getStore() ?? fallbackContext?.();
+    if (!context)
+      throw new ApiFailure("AUTH_CONTEXT_INVALID", 401, "感知总线缺少已鉴权上下文。");
+    return context;
+  };
+  const keyOf = (context: SensingContext) =>
+    [
+      context.account,
+      context.dossier,
+      context.run,
+      context.member,
+      context.role,
+      context.routeId ?? "",
+      context.taskId ?? "",
+      context.sessionId ?? "",
+    ].join("|");
+  const bus = (): SensingBus => {
+    const deps = resolveDeps();
+    if (!deps)
+      throw new ApiFailure("CAPABILITY_UNAVAILABLE", 503, "感知总线尚未接入（缺少依赖）。");
+    const context = contextOf();
+    const key = keyOf(context);
+    let delegate = delegates.get(key);
+    if (!delegate) {
+      delegate = new SensingBus(deps, context);
+      registeredSensingDeps.set(delegate, deps);
+      if (delegates.size >= 500) delegates.clear();
+      delegates.set(key, delegate);
+    }
+    return delegate;
+  };
+  const methods = [
+    "webSearch",
+    "socialSearch",
+    "paperSearch",
+    "webFetch",
+    "readLink",
+    "readDocSection",
+    "grepDoc",
+    "geoPlaces",
+    "geoRoute",
+    "weather",
+    "probeAsset",
+  ] as const;
+  const facade: Record<string, unknown> = {
+    get context(): SensingContext {
+      return contextOf();
+    },
+  };
+  for (const method of methods) {
+    facade[method] = (...args: unknown[]) =>
+      (bus() as unknown as Record<string, (...inner: unknown[]) => unknown>)[method](...args);
+  }
+  return facade as unknown as SensingBus;
+}
+
+const looksLikeSensingDeps = (value: unknown): value is SensingBusDeps =>
+  Boolean(
+    value &&
+      typeof value === "object" &&
+      "database" in (value as object) &&
+      "web" in (value as object),
+  );
+
+const sensingDepsOf = (value: object): SensingBusDeps | undefined =>
+  registeredSensingDeps.get(value) ??
+  ((value as { deps?: unknown }).deps as SensingBusDeps | undefined);
+
+const sensingContextFromCall = (call: KernelToolCall): SensingContext => {
+  const rawMember =
+    typeof call.member === "string" && call.member.trim()
+      ? call.member
+      : typeof call.args?.member === "string"
+        ? call.args.member
+        : "";
+  const member = rawMember.trim();
+  if (!member)
+    throw new ApiFailure("AUTH_CONTEXT_INVALID", 401, "感知调用缺少已鉴权成员身份。");
+  const role =
+    typeof call.role === "string" && call.role.trim() ? call.role.trim() : "researcher";
+  return {
+    account: call.account,
+    dossier: call.dossier,
+    run: call.run,
+    member,
+    role,
+    ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}),
+    ...(call.taskId !== undefined ? { taskId: call.taskId } : {}),
+    ...(call.routeId !== undefined ? { routeId: call.routeId } : {}),
+  };
+};
+
+const firstString = (...values: unknown[]): string | undefined => {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+};
+const optionalNumber = (value: unknown): number | undefined => {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+};
+const optionalBool = (value: unknown): boolean | undefined =>
+  typeof value === "boolean" ? value : undefined;
+const recordOf = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const lngLatOf = (value: unknown): [number, number] | undefined => {
+  if (Array.isArray(value) && value.length >= 2) {
+    const lng = Number(value[0]);
+    const lat = Number(value[1]);
+    if (Number.isFinite(lng) && Number.isFinite(lat)) return [lng, lat];
+    return undefined;
+  }
+  const record = recordOf(value);
+  if (record) {
+    const lng = Number(record.lng ?? record.lon ?? record.longitude);
+    const lat = Number(record.lat ?? record.latitude);
+    if (Number.isFinite(lng) && Number.isFinite(lat)) return [lng, lat];
+  }
+  return undefined;
+};
+const timezoneOf = (args: Record<string, unknown>): string | null | undefined => {
+  const raw = args.timezone !== undefined ? args.timezone : args.tz;
+  if (raw === null) return null;
+  if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+  return undefined;
+};
+const docIdOf = (args: Record<string, unknown>): string | undefined => {
+  const direct = firstString(args.docId, args.doc_id, args.handleId, args.handle_id);
+  if (direct) return direct;
+  const handle = args.handle;
+  if (typeof handle === "string" && handle.trim()) return handle.trim();
+  const handleRecord = recordOf(handle);
+  return handleRecord ? firstString(handleRecord.id, handleRecord.docId, handleRecord.doc_id) : undefined;
+};
+const normalizeEvidenceEntry = (entry: Record<string, unknown>): Record<string, unknown> => {
+  const out = { ...entry };
+  const aliases: Array<[string, string]> = [
+    ["docId", "doc_id"],
+    ["probeId", "probe_id"],
+    ["sourceLevel", "source_level"],
+    ["sourceCriterion", "source_criterion"],
+    ["observedAt", "observed_at"],
+  ];
+  for (const [camel, snake] of aliases)
+    if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
+  return out;
+};
+const normalizeAliasFields = (
+  raw: Record<string, unknown>,
+  aliases: Array<[string, string]>,
+): Record<string, unknown> => {
+  const out = { ...raw };
+  for (const [camel, snake] of aliases)
+    if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
+  if (Array.isArray(out.evidence))
+    out.evidence = out.evidence.map((entry) => {
+      const record = recordOf(entry);
+      return record ? normalizeEvidenceEntry(record) : entry;
+    });
+  return out;
+};
+const normalizeProbeInput = (raw: Record<string, unknown>): ProbeAssetInput => {
+  const out: Record<string, unknown> = { ...raw };
+  for (const key of [
+    "member",
+    "memberId",
+    "role",
+    "routeId",
+    "route_id",
+    "sessionId",
+    "session_id",
+    "taskId",
+    "task_id",
+  ])
+    delete out[key];
+  const aliases: Array<[string, string]> = [
+    ["targetKey", "target_key"],
+    ["requirementId", "requirement_id"],
+    ["ruleVersion", "rule_version"],
+    ["fieldPath", "field_path"],
+    ["docId", "doc_id"],
+    ["sourceUrl", "source_url"],
+    ["allowNetwork", "allow_network"],
+    ["minWidth", "min_width"],
+    ["minHeight", "min_height"],
+    ["placeReceiptId", "place_receipt_id"],
+    ["geoReceiptId", "geo_receipt_id"],
+    ["poiId", "poi_id"],
+    ["poiIndex", "poi_index"],
+    ["targetName", "target_name"],
+    ["targetId", "target_id"],
+    ["claimedAt", "claimed_at"],
+    ["rawAt", "raw_at"],
+    ["sourceReceiptId", "source_receipt_id"],
+    ["parentReceiptId", "parent_receipt_id"],
+  ];
+  for (const [camel, snake] of aliases)
+    if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
+  const rawBytes = out.bytes;
+  if (typeof rawBytes === "string") {
+    const encoded = firstString(out.bytes_base64, out.bytesBase64, out.base64);
+    if (encoded) out.bytes = Buffer.from(encoded, "base64");
+    else delete out.bytes;
+  } else if (rawBytes !== undefined && !Buffer.isBuffer(rawBytes)) {
+    delete out.bytes;
+  }
+  return out as ProbeAssetInput;
 };
 
 const PLACEHOLDER_SCOPE = {
@@ -69,6 +329,47 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
     return { catalog, handlers };
   };
 
+  const sensingBusFor = (context: SensingContext): SensingBus => {
+    const source = dependencies.sensing ?? dependencies.sensingDeps ?? dependencies.sensingBus;
+    const value = typeof source === "function" ? source() : source;
+    if (!value)
+      throw new ApiFailure(
+        "CAPABILITY_UNAVAILABLE",
+        503,
+        "感知总线尚未在本进程接入（缺少 shared SensingBus）。",
+      );
+    if (looksLikeSensingDeps(value)) {
+      const bus = new SensingBus(value, context);
+      registeredSensingDeps.set(bus, value);
+      return bus;
+    }
+    if (value instanceof SensingBus) {
+      const deps = sensingDepsOf(value);
+      if (deps && looksLikeSensingDeps(deps)) {
+        const bus = new SensingBus(deps, context);
+        registeredSensingDeps.set(bus, deps);
+        return bus;
+      }
+      return value;
+    }
+    // 测试替身/共享门面：保证 context 始终是本次已鉴权上下文，而不是 args 自报。
+    const plain =
+      value &&
+      typeof value === "object" &&
+      (Object.getPrototypeOf(value) === Object.prototype ||
+        Object.getPrototypeOf(value) === null);
+    if (plain) {
+      return new Proxy(value as SensingBus, {
+        get(target, prop, receiver) {
+          if (prop === "context") return context;
+          const member = Reflect.get(target, prop, receiver);
+          return typeof member === "function" ? member.bind(receiver) : member;
+        },
+      });
+    }
+    return value as SensingBus;
+  };
+
   return async function dispatch(call: KernelToolCall): Promise<unknown> {
     const contextFor = (current: CapabilityCatalog): AuthorizedCapability =>
       ({
@@ -99,6 +400,371 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
         throw new ApiFailure("KERNEL_TOOL_UNSUPPORTED", 501, "该卡片工具尚未接入。");
       const catalog = catalogFor(await loadCatalog());
       return handler(contextFor(catalog), call.args, randomUUID());
+    }
+    if (call.server === "sensing") {
+      const context = sensingContextFromCall(call);
+      const args = (call.args ?? {}) as Record<string, unknown>;
+      return withSensingContext(context, async () => {
+        const bus = sensingBusFor(context);
+        switch (call.tool) {
+          case "web_search": {
+            const extraRecord = recordOf(args.extra);
+            const extra: Record<string, unknown> = { ...(extraRecord ?? {}) };
+            if (!extraRecord) {
+              for (const key of [
+                "platform",
+                "source",
+                "date",
+                "timeRange",
+                "time_range",
+                "location",
+                "site",
+                "limit",
+                "queries",
+                "freshness",
+                "lang",
+                "country",
+              ])
+                if (args[key] !== undefined) extra[key] = args[key];
+            }
+            const query = firstString(args.query, args.q) ?? "";
+            return bus.webSearch({
+              query,
+              ...(Object.keys(extra).length ? { extra } : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          }
+          case "social_search":
+            return bus.socialSearch({
+              platform: firstString(args.platform, args.site, args.channel) ?? "",
+              query: firstString(args.query, args.q) ?? "",
+              ...(optionalNumber(args.limit) !== undefined
+                ? { limit: optionalNumber(args.limit) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "paper_search":
+            return bus.paperSearch({
+              query: firstString(args.query, args.q) ?? "",
+              ...(optionalNumber(args.limit) !== undefined
+                ? { limit: optionalNumber(args.limit) }
+                : {}),
+              ...(firstString(args.source) ? { source: firstString(args.source) } : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "web_fetch":
+            return bus.webFetch({
+              url: firstString(args.url) ?? "",
+              ...(firstString(args.readProfile, args.read_profile, args.profile)
+                ? { readProfile: firstString(args.readProfile, args.read_profile, args.profile) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "read_link":
+            return bus.readLink({
+              url: firstString(args.url) ?? "",
+              ...(firstString(args.readProfile, args.read_profile, args.profile)
+                ? { readProfile: firstString(args.readProfile, args.read_profile, args.profile) }
+                : {}),
+              ...(optionalBool(args.saveImages ?? args.save_images) !== undefined
+                ? { saveImages: optionalBool(args.saveImages ?? args.save_images) }
+                : {}),
+              ...(optionalNumber(args.maxImages ?? args.max_images) !== undefined
+                ? { maxImages: optionalNumber(args.maxImages ?? args.max_images) }
+                : {}),
+              ...(firstString(args.browserProfileDir, args.browser_profile_dir)
+                ? {
+                    browserProfileDir: firstString(
+                      args.browserProfileDir,
+                      args.browser_profile_dir,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "doc_section":
+            return bus.readDocSection({
+              docId: docIdOf(args) ?? "",
+              ...(firstString(args.sectionId, args.section_id, args.section)
+                ? { sectionId: firstString(args.sectionId, args.section_id, args.section) }
+                : {}),
+              ...(optionalNumber(args.offset) !== undefined
+                ? { offset: optionalNumber(args.offset) }
+                : {}),
+              ...(optionalNumber(args.limit) !== undefined
+                ? { limit: optionalNumber(args.limit) }
+                : {}),
+              ...(firstString(args.cursor, args.nextCursor, args.page_token, args.pageToken)
+                ? {
+                    cursor: firstString(
+                      args.cursor,
+                      args.nextCursor,
+                      args.page_token,
+                      args.pageToken,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "doc_grep":
+            return bus.grepDoc({
+              docId: docIdOf(args) ?? "",
+              query: firstString(args.query, args.q, args.pattern) ?? "",
+              ...(optionalBool(args.regex) !== undefined
+                ? { regex: optionalBool(args.regex) }
+                : {}),
+              ...(optionalNumber(args.limit) !== undefined
+                ? { limit: optionalNumber(args.limit) }
+                : {}),
+              ...(optionalNumber(args.context) !== undefined
+                ? { context: optionalNumber(args.context) }
+                : {}),
+              ...(optionalBool(args.caseSensitive ?? args.case_sensitive) !== undefined
+                ? { caseSensitive: optionalBool(args.caseSensitive ?? args.case_sensitive) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          case "geo_places": {
+            const near = lngLatOf(args.near);
+            return bus.geoPlaces({
+              q: firstString(args.q, args.query, args.name, args.place) ?? "",
+              ...(near ? { near } : {}),
+              ...(firstString(args.provider) ? { provider: firstString(args.provider) } : {}),
+              ...(timezoneOf(args) !== undefined ? { timezone: timezoneOf(args) } : {}),
+              ...(optionalNumber(args.limit) !== undefined
+                ? { limit: optionalNumber(args.limit) }
+                : {}),
+              ...(firstString(args.targetKey, args.target_key)
+                ? { targetKey: firstString(args.targetKey, args.target_key) }
+                : {}),
+              ...(firstString(args.targetId, args.target_id)
+                ? { targetId: firstString(args.targetId, args.target_id) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          }
+          case "geo_route": {
+            const receipts = {
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            };
+            const timezone = timezoneOf(args);
+            if (args.kind === "multi" || Array.isArray(args.points)) {
+              const rawPoints = Array.isArray(args.points) ? args.points : [];
+              return bus.geoRoute({
+                kind: "multi",
+                points: rawPoints.map((raw, index) => {
+                  const record = recordOf(raw) ?? {};
+                  const at = lngLatOf(record.at ?? record.coordinates ?? raw) ?? [0, 0];
+                  return {
+                    name: firstString(record.name, record.label) ?? `点${index + 1}`,
+                    at,
+                  };
+                }),
+                ...(firstString(args.mode)
+                  ? { mode: firstString(args.mode) as "auto" | "walking" | "driving" | "transit" }
+                  : {}),
+                ...(firstString(args.city) ? { city: firstString(args.city) } : {}),
+                ...(timezone !== undefined ? { timezone } : {}),
+                ...(firstString(args.targetKey, args.target_key)
+                  ? { targetKey: firstString(args.targetKey, args.target_key) }
+                  : {}),
+                ...receipts,
+              });
+            }
+            const from = lngLatOf(args.from);
+            const to = lngLatOf(args.to);
+            const waypoints = Array.isArray(args.waypoints)
+              ? args.waypoints.map((point) => lngLatOf(point)).filter(Boolean)
+              : undefined;
+            return bus.geoRoute({
+              kind: "single",
+              mode: (firstString(args.mode) ?? "walking") as
+                | "walking"
+                | "driving"
+                | "transit",
+              from: from ?? [0, 0],
+              to: to ?? [0, 0],
+              ...(waypoints && waypoints.length
+                ? { waypoints: waypoints as [number, number][] }
+                : {}),
+              ...(firstString(args.city) ? { city: firstString(args.city) } : {}),
+              ...(firstString(args.provider) ? { provider: firstString(args.provider) } : {}),
+              ...(timezone !== undefined ? { timezone } : {}),
+              ...(firstString(args.targetKey, args.target_key)
+                ? { targetKey: firstString(args.targetKey, args.target_key) }
+                : {}),
+              ...receipts,
+            });
+          }
+          case "weather": {
+            const at = lngLatOf(args.at ?? args.coordinates) ?? [0, 0];
+            const window = recordOf(args.window);
+            return bus.weather({
+              at,
+              timezone: firstString(args.timezone, args.tz) ?? "",
+              day: firstString(args.day, args.date) ?? "",
+              ...(window
+                ? {
+                    window: {
+                      start: String(window.start ?? ""),
+                      end: String(window.end ?? ""),
+                    },
+                  }
+                : args.window === null
+                  ? { window: null }
+                  : {}),
+              ...(firstString(args.targetKey, args.target_key)
+                ? { targetKey: firstString(args.targetKey, args.target_key) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(optionalNumber(args.timeoutMs ?? args.timeout_ms) !== undefined
+                ? { timeoutMs: optionalNumber(args.timeoutMs ?? args.timeout_ms) }
+                : {}),
+              ...(args.now !== undefined && args.now !== null
+                ? { now: new Date(args.now as string | number) }
+                : {}),
+            });
+          }
+          case "probe_asset":
+            return bus.probeAsset(normalizeProbeInput(args));
+          default:
+            throw new ApiFailure("KERNEL_TOOL_UNSUPPORTED", 501, "该感知工具尚未接入。");
+        }
+      });
     }
     if (call.server === "swarm") {
       const swarm = dependencies.swarm?.();
@@ -143,7 +809,13 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
         });
       }
       if (call.tool === "submit") {
-        const args = (call.args ?? {}) as Record<string, unknown>;
+        const args = normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
+          ["docId", "doc_id"],
+          ["probeId", "probe_id"],
+          ["sourceLevel", "source_level"],
+          ["sourceCriterion", "source_criterion"],
+          ["observedAt", "observed_at"],
+        ]);
         const claim = args.claim && typeof args.claim === "object" ? (args.claim as Record<string, unknown>) : {};
         const field = (key: "targetId" | "dimensionIds" | "scope" | "validWindow") =>
           args[key] !== undefined ? args[key] : claim[key];
@@ -159,16 +831,39 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
           ...(validWindow !== undefined ? { validWindow } : {}),
         } as never);
       }
-      // v2 契约的资产探针与结构化交付：本批能力尚未接入，显式返回 501。
-      if (call.tool === "probe")
-        return swarm.probeAsset(call.account, call.run, call.args);
+      // v2 资产探针：按已鉴权成员上下文走共享 SensingBus。
+      if (call.tool === "probe") {
+        let context: SensingContext | undefined;
+        try {
+          const candidate =
+            typeof call.member === "string" && call.member.trim()
+              ? call.member
+              : typeof call.args?.member === "string"
+                ? call.args.member
+                : "";
+          if (candidate.trim()) context = sensingContextFromCall(call);
+        } catch {
+          context = undefined;
+        }
+        const runProbe = () => swarm.probeAsset(call.account, call.run, call.args);
+        return context ? withSensingContext(context, runProbe) : runProbe();
+      }
       if (call.tool === "deliver")
         return swarm.deliverContractResult(call.account, call.run, call.args);
       if (call.tool === "coverage") return swarm.coverage(call.account, call.run);
       if (call.tool === "narrative")
         return swarm.writeNarrative(call.account, call.run, call.args as never);
       if (call.tool === "review")
-        return swarm.reviewResearch(call.account, call.run, call.args as never);
+        return swarm.reviewResearch(
+          call.account,
+          call.run,
+          normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
+            ["readReceipt", "read_receipt"],
+            ["receiptIds", "receipt_ids"],
+            ["outcome", "outcome"],
+            ["conflictRefs", "conflict_refs"],
+          ]) as never,
+        );
       if (call.tool === "query")
         return swarm.queryResearch(call.account, call.run, call.args as never);
       if (call.tool === "approach")
