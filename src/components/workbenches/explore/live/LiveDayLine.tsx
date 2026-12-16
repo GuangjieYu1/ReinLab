@@ -68,10 +68,15 @@ export default function LiveDayLine({ plan, day, tz, selected, onSelect, t, onT,
   const hours = (group?.hours ?? []).map(w => ({ w, m: dateToLocal(w.at, day, tz) })).filter(x => x.m >= T0 && x.m < T1);
   const labels = stopLabels(plan);
   const stops = plan.stops.filter(s => s.window && s.day === day).sort((a, b) => a.window!.start.localeCompare(b.window!.start));
-  // 时段重叠的停留点分行排开（候选常常挤在同一段），最多 3 行
+  // 时段重叠的停留点分行排开（含拖拽中的实时预览，避免拉长时段时压住相邻块），最多 3 行
   const lanes = new Map<string, number>(), ends: number[] = [];
-  for (const st of stops) {
-    const a = dateToLocal(st.window!.start, day, tz), b = Math.max(dateToLocal(st.window!.end, day, tz), a + 10);
+  const timedStops = stops.map(st => {
+    const isDrag = drag?.id === st.id && drag.moved;
+    const a = isDrag ? drag!.a : dateToLocal(st.window!.start, day, tz);
+    const b = isDrag ? drag!.b : Math.max(dateToLocal(st.window!.end, day, tz), a + MIN_SPAN);
+    return { st, a, b };
+  }).sort((x, y) => x.a - y.a);
+  for (const { st, a, b } of timedStops) {
     let lane = ends.findIndex(e => e <= a);
     if (lane < 0) lane = ends.length < 3 ? ends.length : ends.indexOf(Math.min(...ends));
     ends[lane] = b; lanes.set(st.id, lane);

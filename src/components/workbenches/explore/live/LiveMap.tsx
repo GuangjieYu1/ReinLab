@@ -210,7 +210,7 @@ export default function LiveMap(p: Props) {
   const travelerRef = useRef<{ marker: maplibregl.Marker; el: HTMLDivElement } | null>(null);
   const latest = useRef(p); latest.current = p;
   const [styleGen, setStyleGen] = useState(0);
-  const [legPop, setLegPop] = useState<{ to: string; toName: string; mode: 'walking' | 'driving' | 'transit'; dist: string; min: number; x: number; y: number } | null>(null);
+  const [legPop, setLegPop] = useState<{ to: string; toName: string; mode: 'walking' | 'driving' | 'transit'; pendingMode?: 'walking' | 'driving' | 'transit' | null; dist: string; min: number; x: number; y: number } | null>(null);
   const [rState, setRState] = useState<RehearseState>({ phase: 'overview', index: 0, paused: false, speed: 1, runTick: 0 });
   const rStateRef = useRef(rState); rStateRef.current = rState;
 
@@ -287,7 +287,8 @@ export default function LiveMap(p: Props) {
         }
         return;
       }
-      const legHit = map.queryRenderedFeatures(e.point, { layers: ['route-mid-badge'] })[0];
+      const hitBox: [[number, number], [number, number]] = [[e.point.x - 10, e.point.y - 10], [e.point.x + 10, e.point.y + 10]];
+      const legHit = map.queryRenderedFeatures(hitBox, { layers: ['route-mid-badge'] })[0];
       if (legHit?.properties?.to && latest.current.onLegMode) {
         const pr = legHit.properties;
         const m = pr.mode === 'driving' || pr.mode === 'transit' ? pr.mode : 'walking';
@@ -295,6 +296,7 @@ export default function LiveMap(p: Props) {
           to: String(pr.to),
           toName: String(pr.toName ?? ''),
           mode: m,
+          pendingMode: null,
           dist: String(pr.dist ?? ''),
           min: Number(pr.min ?? -1),
           x: e.point.x,
@@ -912,28 +914,36 @@ export default function LiveMap(p: Props) {
         {p.onClearProbe && <button type="button" className="exl-probe-clear" title="清除推演轨迹" onClick={p.onClearProbe}>×</button>}
       </div>
     )}
-    {legPop && !p.rehearsing && p.onLegMode && (
-      <div className="exl-leg-pop" style={{ left: legPop.x, top: legPop.y }} onPointerDown={e => e.stopPropagation()} role="dialog" aria-label="切换本段交通方式">
-        <header>
-          <b>前往「{legPop.toName || '下一站'}」</b>
-          <small>{[legPop.dist, legPop.min > 0 ? `${legPop.min} 分钟` : ''].filter(Boolean).join(' · ') || '只重算本段路线与耗时'}</small>
-          <button type="button" className="exl-leg-x" aria-label="关闭" onClick={() => setLegPop(null)}>×</button>
-        </header>
-        <div className="exl-leg-modes">
-          {([['walking', '步行'], ['driving', '打车'], ['transit', '公交']] as const).map(([m, label]) => (
-            <button
-              key={m}
-              type="button"
-              className={legPop.mode === m ? 'rh-btn is-solid' : 'rh-btn'}
-              onClick={() => {
-                p.onLegMode?.(legPop.to, m);
-                setLegPop(null);
-              }}
-            >{label}</button>
-          ))}
+    {legPop && !p.rehearsing && p.onLegMode && (() => {
+      const liveLeg = p.plan.routes.find(r => r.to === legPop.to);
+      const liveStop = p.plan.stops.find(s => s.id === legPop.to);
+      const liveMode = liveLeg?.mode ?? liveStop?.travelMode ?? (/公交|地铁/.test(liveLeg?.source?.name ?? '') ? 'transit' : /驾车|打车/.test(liveLeg?.source?.name ?? '') ? 'driving' : legPop.mode);
+      const liveDist = liveLeg?.distanceM != null ? (liveLeg.distanceM >= 1000 ? `${(liveLeg.distanceM / 1000).toFixed(1)}km` : `${liveLeg.distanceM}m`) : legPop.dist;
+      const liveMin = liveLeg?.durationS != null ? Math.max(1, Math.round(liveLeg.durationS / 60)) : legPop.min;
+      const busyLeg = Boolean(legPop.pendingMode && legPop.pendingMode !== liveMode);
+      return (
+        <div className="exl-leg-pop" style={{ left: legPop.x, top: legPop.y }} onPointerDown={e => e.stopPropagation()} role="dialog" aria-label="切换本段交通方式">
+          <header>
+            <b>前往「{liveStop?.name ?? (legPop.toName || '下一站')}」</b>
+            <small>{busyLeg ? '正在按高德重算本段…' : ([liveDist, liveMin > 0 ? `${liveMin} 分钟` : ''].filter(Boolean).join(' · ') || '只重算本段路线与耗时')}</small>
+            <button type="button" className="exl-leg-x" aria-label="关闭" onClick={() => setLegPop(null)}>×</button>
+          </header>
+          <div className="exl-leg-modes">
+            {([['walking', '步行'], ['driving', '打车'], ['transit', '公交']] as const).map(([m, label]) => (
+              <button
+                key={m}
+                type="button"
+                className={(legPop.pendingMode ?? liveMode) === m ? 'rh-btn is-solid' : 'rh-btn'}
+                onClick={() => {
+                  setLegPop(cur => cur ? { ...cur, pendingMode: m } : cur);
+                  p.onLegMode?.(legPop.to, m);
+                }}
+              >{label}</button>
+            ))}
+          </div>
         </div>
-      </div>
-    )}
+      );
+    })()}
     {showMiCard && hudStop && (
       <aside className="exl-mi-card" data-state={miCardState} data-stop-state={hudStop.state} role="region" aria-label={`机位确认卡：${hudStop.name}`}>
         <div className="exl-mi-scan" aria-hidden="true" />
