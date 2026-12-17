@@ -66,20 +66,59 @@ const vaultCamYaw = (c: Cam, k0: CameraKey): number => {
  * 有公共库运镜：以当前镜头的 eye / target 为 t=0 锚点，把公共库首末帧间的相对位移绕 Y 轴对齐到当前镜头朝向，
  * 让首帧精准落在本镜机位与看向点（不会因绝对朝向/绝对距离直接拍到房间墙面），同时保留原运镜的推拉摇移轨迹。
  * 没有运镜：沿用原来的平滑 eye/target → end 插值，没有 end 就固定。
+ * 开启 camera.followEntityId 时叠加人物跟随：
+ * - 'track'（跟拍平移，默认）：eye 与 target 一起叠加人物相对 t=0 的位移（保留 t=0 构图，支持走位与 Kimodo 根位移）
+ * - 'look'（摇镜盯人）：eye 走原机位/运镜，target 水平锁定跟随人物实时位置（保留看向高度）
  */
-export function camAt(c: Cam, t: number, vaultKeys?: CameraKey[] | null): View {
+export function camAt(
+  c: Cam,
+  t: number,
+  vaultKeys?: CameraKey[] | null,
+  dolls?: Doll[] | null,
+  followPos?: ((entityId: string, t: number) => V3 | null) | null,
+): View {
+  let eye: V3 = c.eye;
+  let target: V3 = c.target;
   const keys = cleanCamKeys(vaultKeys);
   if (keys) {
     const k0 = keys[0], f0 = k0.frame, f1 = keys[keys.length - 1].frame;
-    if (keys.length === 1 || f1 <= f0) return { eye: c.eye, target: c.target, fov: c.fov };
-    const yaw = vaultCamYaw(c, k0);
-    const [a, b, u] = between(keys, f0 + (f1 - f0) * clamp01(t));
-    const dEye = rotateY(sub(lerp3(a.position, b.position, u), k0.position), yaw);
-    const dTgt = rotateY(sub(lerp3(a.target, b.target, u), k0.target), yaw);
-    return { eye: add(c.eye, dEye), target: add(c.target, dTgt), fov: c.fov };
+    if (keys.length > 1 && f1 > f0) {
+      const yaw = vaultCamYaw(c, k0);
+      const [a, b, u] = between(keys, f0 + (f1 - f0) * clamp01(t));
+      const dEye = rotateY(sub(lerp3(a.position, b.position, u), k0.position), yaw);
+      const dTgt = rotateY(sub(lerp3(a.target, b.target, u), k0.target), yaw);
+      eye = add(c.eye, dEye);
+      target = add(c.target, dTgt);
+    }
+  } else if (c.end) {
+    const k = smooth(t);
+    eye = lerp3(c.eye, c.end.eye, k);
+    target = lerp3(c.target, c.end.target, k);
   }
-  if (!c.end) return { eye: c.eye, target: c.target, fov: c.fov };
-  const k = smooth(t); return { eye: lerp3(c.eye, c.end.eye, k), target: lerp3(c.target, c.end.target, k), fov: c.fov };
+  if (c.followEntityId) {
+    const resolvePos = (tt: number): V3 | null => {
+      if (followPos) {
+        const p = followPos(c.followEntityId!, tt);
+        if (p) return p;
+      }
+      const d = dolls?.find(x => x.id === c.followEntityId);
+      return d ? dollPose(d, tt).at : null;
+    };
+    const p0 = resolvePos(0), pt = resolvePos(t);
+    if (p0 && pt) {
+      if (c.followMode === 'look') {
+        const nextTarget: V3 = [pt[0], target[1], pt[2]];
+        if (Math.hypot(nextTarget[0] - eye[0], nextTarget[1] - eye[1], nextTarget[2] - eye[2]) > 0.05) {
+          target = nextTarget;
+        }
+      } else {
+        const delta = sub(pt, p0);
+        eye = add(eye, delta);
+        target = add(target, delta);
+      }
+    }
+  }
+  return { eye, target, fov: c.fov };
 }
 
 type RGB = [number, number, number];
@@ -220,10 +259,12 @@ export type StageOpts = {
 /** white 是当前实际在画的那一份：白模，或换入后的公共库模型（剖开、投影都按它调）。 */
 type PrimNode = { p: WhiteboxPrim & Mark; group: THREE.Group; white: THREE.Group; /** 换成公共库模型了：材质是共享模板的，剖开不碰它。 */ model?: boolean };
 export type Stage = {
-  scene: THREE.Scene; prims: PrimNode[]; dolls: { d: Doll; root: THREE.Group; sample: (t: number, live?: Doll) => void }[];
+  scene: THREE.Scene; prims: PrimNode[]; dolls: { d: Doll; root: THREE.Group; sample: (t: number, live?: Doll) => void; rootOffsetAt?: (t: number) => V3 }[];
   /** 拾取用：mesh → prim.id。 */ pickable: THREE.Object3D[]; pickOf: Map<THREE.Object3D, string>;
   /** 按 t 取样；live 传当前这帧的位置（拖人偶、拖家具只走这条路，不重装场景）。 */
   sample: (t: number, live?: Scene3) => void;
+  /** 人物在进度 t 的世界位置（含普通走位与 Kimodo 真实根位移），供镜头跟随使用。 */
+  dollPos: (id: string, t: number, live?: Scene3) => V3 | null;
   /** eye = null：撤掉剖墙，墙与顶棚恢复实体（机位监视器那一遍用）。 */
   cutaway: (eye: V3 | null) => void; ready: Promise<void>; dispose: () => void;
   /** 45：编辑辅助物（网格、房间轮廓、橙色描边、提议虚影）；机位监视器那一遍临时隐藏。 */
@@ -415,6 +456,7 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
           track.also(() => rig.dispose());
           holder.remove(block.root);
           holder.add(rig.root);
+          entry.rootOffsetAt = rig.rootOffsetAt;
           entry.sample = (t: number, live?: Doll) => {
             const { at, yaw, walking, sitting } = dollPose(live ?? entry.d, t);
             rig.root.position.set(at[0], 0, at[2]); rig.root.rotation.y = -(yaw * Math.PI) / 180;
@@ -455,7 +497,19 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   };
   const ready = Promise.allSettled(pending).then(() => { if (alive) o.onReady?.(); });
   const kimodoReady = Promise.all(kimodoPending).then(xs => xs.filter((x): x is { name: string; why: string } => !!x));
-  const stageObj: Stage = { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, kimodoReady, editOnly, heroBounds: null, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
+  const dollPos = (id: string, t: number, live?: Scene3): V3 | null => {
+    const e = dolls.find(x => x.d.id === id);
+    const liveDoll = live?.dolls.find(x => x.id === id) ?? e?.d;
+    if (!liveDoll) return null;
+    const pose = dollPose(liveDoll, t);
+    if (e?.rootOffsetAt) {
+      const localOff = e.rootOffsetAt(t);
+      const worldOff = rotateY(localOff, -(pose.yaw * Math.PI) / 180);
+      return add(pose.at, worldOff);
+    }
+    return pose.at;
+  };
+  const stageObj: Stage = { scene, prims, dolls, pickable, pickOf, sample, dollPos, cutaway, ready, kimodoReady, editOnly, heroBounds: null, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
   stageRef = stageObj;
   return stageObj;
 }
@@ -489,7 +543,7 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
       if (r.length) throw new Error(`这些人物的 Kimodo 动作没加载成功，没有开录：${r.map(x => `${x.name}（${x.why}）`).join('；')}。修好后重录预演。`);
     }
     const frame = (t: number) => {
-      const v = camAt(cam, t, keys);
+      const v = camAt(cam, t, keys, frozen.dolls, (id, tt) => stage.dollPos(id, tt));
       camera.fov = v.fov; camera.position.set(...v.eye); camera.lookAt(v.target[0], v.target[1], v.target[2]); camera.updateProjectionMatrix();
       stage.sample(t);
       renderer.render(stage.scene, camera);
@@ -558,10 +612,11 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null; envRT: THREE.WebGLRenderTarget } | null>(null);
   const helperTrash = useRef<Trash | null>(null);
   const raf = useRef(0);
+  const stageDollPos = (id: string, tt: number) => gl.current?.stage?.dollPos(id, tt, P.current.scene) ?? null;
   const viewOf = (): View => {
     const p = P.current, o = orbit.current;
     const editorFov = p.scene.blenderProxyUrl && p.scene.blenderSpaceType === 'indoor' ? 58 : 45;
-    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys)
+    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos)
       : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: editorFov };
   };
   const request = () => { cancelAnimationFrame(raf.current); raf.current = requestAnimationFrame(draw); };
@@ -675,25 +730,37 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       g.helpers.add(l);
     };
     const keys = cleanCamKeys(p.scene.vaultCamKeys);
+    const v = camAt(p.cam, p.t, keys, p.scene.dolls, stageDollPos);
     if (keys) {
-      // 锚定并对齐朝向后的橙色轨迹：首帧落在当前机位，方向对齐 eye → target
-      const yaw = vaultCamYaw(p.cam, keys[0]);
-      line(keys.map(k => add(p.cam!.eye, rotateY(sub(k.position, keys[0].position), yaw))), ACCENT, .9);
+      // 锚定并对齐朝向后的橙色轨迹（若同时开启跟随则叠加实时跟随轨迹）
+      if (p.cam.followEntityId) {
+        const pts: V3[] = [];
+        for (let i = 0; i <= 24; i++) pts.push(camAt(p.cam, i / 24, keys, p.scene.dolls, stageDollPos).eye);
+        line(pts, ACCENT, .9);
+      } else {
+        const yaw = vaultCamYaw(p.cam, keys[0]);
+        line(keys.map(k => add(p.cam!.eye, rotateY(sub(k.position, keys[0].position), yaw))), ACCENT, .9);
+      }
       const shot = new THREE.PerspectiveCamera(p.cam.fov, 16 / 9, .3, 1.6);
-      const v = camAt(p.cam, p.t, keys);
       shot.position.set(...v.eye); shot.lookAt(v.target[0], v.target[1], v.target[2]); shot.updateMatrixWorld();
       const helper = new THREE.CameraHelper(shot); helper.update();
       (helper.material as THREE.Material & { color?: THREE.Color }).color?.setHex(ACCENT);
       g.helpers.add(shot, helper); track.also(() => helper.dispose());
     } else {
-      const v = camAt(p.cam, p.t, null);
       const shot = new THREE.PerspectiveCamera(p.cam.fov, 16 / 9, .3, 1.6);
       shot.position.set(...v.eye); shot.lookAt(v.target[0], v.target[1], v.target[2]); shot.updateMatrixWorld();
       const helper = new THREE.CameraHelper(shot); helper.update();
       (helper.material as THREE.Material & { color?: THREE.Color }).color?.setHex(ACCENT);
       g.helpers.add(shot, helper); track.also(() => helper.dispose());
-      line([p.cam.eye, p.cam.target], ACCENT, .3);
-      if (p.cam.end) { line([p.cam.eye, p.cam.end.eye], ACCENT, .8, true); line([p.cam.end.eye, p.cam.end.target], ACCENT, .25, true); }
+      line([v.eye, v.target], ACCENT, .35);
+      if (p.cam.followEntityId) {
+        const pts: V3[] = [];
+        for (let i = 0; i <= 16; i++) pts.push(camAt(p.cam, i / 16, null, p.scene.dolls, stageDollPos).eye);
+        const span = Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1], pts[pts.length - 1][2] - pts[0][2]);
+        if (span > 0.05) line(pts, ACCENT, .85, true);
+      } else if (p.cam.end) {
+        line([p.cam.eye, p.cam.end.eye], ACCENT, .8, true); line([p.cam.end.eye, p.cam.end.target], ACCENT, .25, true);
+      }
     }
   };
 
@@ -720,7 +787,15 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       for (const d of p.scene.dolls) {
         const { at, yaw } = dollPose(d, p.t), a = (yaw * Math.PI) / 180;
         seg([at[0], .012, at[2]], [at[0] + Math.sin(a) * .5, .012, at[2] - Math.cos(a) * .5], 'rgba(255,214,150,.9)', 2);
-        if (d.to) seg([d.at[0], .02, d.at[2]], [d.to[0], .02, d.to[2]], 'rgba(255,122,26,.85)', 1.5, [4, 4]);
+        if (d.to) {
+          seg([d.at[0], .02, d.at[2]], [d.to[0], .02, d.to[2]], 'rgba(255,122,26,.85)', 1.5, [4, 4]);
+          const toPt = P2([d.to[0], .04, d.to[2]]);
+          if (toPt) {
+            ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.arc(toPt[0], toPt[1], 5, 0, Math.PI * 2); ctx.stroke();
+            ctx.fillStyle = 'rgba(255,160,90,.95)'; ctx.fillText(`${d.name}终点`, toPt[0] + 8, toPt[1] + 4);
+          }
+        }
         const q = P2([at[0], (d.heightM || 1.7) + .15, at[2]]); if (!q) continue;
         ctx.fillStyle = d.id === p.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea';
         ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), q[0] + 6, q[1]);
@@ -773,7 +848,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     // 第二遍：右下 16:9 机位监视器（同一 renderer / canvas / rAF）；setViewport / setScissor 用逻辑像素，three 内部乘 DPR，原点在左下
     const pr = p.mode === 'editor' && p.cam ? pipRect() : null;
     if (pr && pr.w > 8 && pr.h > 8) {
-      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys), pr.w / pr.h);
+      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos), pr.w / pr.h);
       const hidden = [g.helpers, ...st.editOnly].filter(x => x.visible);
       for (const x of hidden) x.visible = false;
       st.cutaway(null); // 墙、顶棚恢复实体、深度写入与投影，和 recordShot 看到的一样
@@ -812,10 +887,15 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 合成事件没有真指针 */ }
     const p = P.current, g = gl.current; if (!g || !last.current) return;
     if (p.mode !== 'editor') return;
-    // 命中次序：机位手柄 → 人物 → 家具
+    // 命中次序：机位手柄 → 人物走位终点 → 人物 → 家具
     if (p.editable && p.cam) for (const which of ['end', 'eye', 'target'] as const) {
       const q = which === 'eye' ? p.cam.eye : which === 'target' ? p.cam.target : p.cam.end?.eye; if (!q) continue;
       const s = screen(q); if (s && Math.hypot(s[0] - x, s[1] - y) < 12) { drag.current = { kind: 'cam', which, x, y, plane: q[1] }; return; }
+    }
+    if (p.editable) for (const d of p.scene.dolls) {
+      if (d.ghost || !d.to) continue;
+      const s = screen([d.to[0], .04, d.to[2]]);
+      if (s && Math.hypot(s[0] - x, s[1] - y) < 14) { p.onSelDoll(d.id); drag.current = { kind: 'doll', id: d.id, x, y, to: true }; return; }
     }
     let best: { id: string; d: number } | null = null;
     for (const d of p.scene.dolls) {

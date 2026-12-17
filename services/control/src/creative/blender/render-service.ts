@@ -283,12 +283,16 @@ export async function renderShotWithBlender(
       const outDir = join(workDir, 'out');
       await writeFile(blendPath, frozen.blendBytes);
 
+      const followEntry = frozen.shot.camera.followEntityId
+        ? frozen.castEntries.find((c) => c.entityId === frozen.shot.camera.followEntityId) ?? null
+        : null;
       const cameraFrames = sampleShotCameraFrames(
         frozen.shot.camera,
         frozen.shot.durationSec,
         frozen.vaultCamKeys,
         fps,
         width / height,
+        followEntry,
       );
 
       const specCast = [];

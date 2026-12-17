@@ -119,17 +119,37 @@ export function cleanVaultCamKeys(keys?: VaultCamKeyLike[] | null): VaultCamKeyL
 
 /**
  * PRD 51 §2.4：逐帧采样 Blender 相机轨（24 fps），与前端 Viewport3.tsx `camAt` 完全同源。
+ * 支持 camera.followEntityId / followMode（'track' 跟拍平移 / 'look' 摇镜盯人）。
  */
 export function sampleShotCameraFrames(
-  camera: { eye: V3; target: V3; fov: number; end?: { eye: V3; target: V3 } | null },
+  camera: {
+    eye: V3;
+    target: V3;
+    fov: number;
+    end?: { eye: V3; target: V3 } | null;
+    followEntityId?: string | null;
+    followMode?: 'track' | 'look' | null;
+  },
   durationSec: number,
   vaultCamKeys?: VaultCamKeyLike[] | null,
   fps = 24,
   aspect = 16 / 9,
+  followDoll?: { at: V3; to?: V3 | null; ownsRootMotion?: boolean } | null,
 ): BlenderCameraFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
   const keys = cleanVaultCamKeys(vaultCamKeys);
   const out: BlenderCameraFrame[] = [];
+
+  const followPosAt = (t: number): V3 | null => {
+    if (!camera.followEntityId || !followDoll) return null;
+    const at: V3 = [followDoll.at[0], followDoll.at[1] ?? 0, followDoll.at[2]];
+    if (followDoll.ownsRootMotion || !followDoll.to) return at;
+    const to: V3 = [followDoll.to[0], followDoll.to[1] ?? at[1], followDoll.to[2]];
+    const u = smoothstep(Math.min(1, t / 0.7));
+    return lerp3(at, to, u);
+  };
+  const followStart = followPosAt(0);
+  const followMode = camera.followMode === 'look' ? 'look' : 'track';
 
   let yawAlpha = 0;
   if (keys.length >= 2) {
@@ -167,6 +187,23 @@ export function sampleShotCameraFrames(
       const s = smoothstep(t);
       eye = lerp3(camera.eye, camera.end.eye, s);
       target = lerp3(camera.target, camera.end.target, s);
+    }
+    const followPos = followPosAt(t);
+    if (followPos && followStart) {
+      if (followMode === 'look') {
+        const nextTarget: V3 = [followPos[0], target[1], followPos[2]];
+        if (Math.hypot(nextTarget[0] - eye[0], nextTarget[1] - eye[1], nextTarget[2] - eye[2]) > 0.05) {
+          target = nextTarget;
+        }
+      } else {
+        const d: V3 = [
+          followPos[0] - followStart[0],
+          followPos[1] - followStart[1],
+          followPos[2] - followStart[2],
+        ];
+        eye = [eye[0] + d[0], eye[1] + d[1], eye[2] + d[2]];
+        target = [target[0] + d[0], target[1] + d[1], target[2] + d[2]];
+      }
     }
     out.push(threeCameraToBlender(eye, target, camera.fov || 45, aspect));
   }

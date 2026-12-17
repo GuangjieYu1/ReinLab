@@ -708,6 +708,8 @@ const TOOLS_DIRECTOR: ToolDef[] = [
                   target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '房间原始坐标 [x, y, z]：看向的地面点，x/z 须在 outline 内' },
                   fov: { type: 'number' },
                   vaultCameraId: { type: 'string', description: '用附件行首的公共库 运镜 vaultId' },
+                  followEntityId: { type: 'string', description: '镜头跟随的人物 entityId（如跟拍走位主角）' },
+                  followMode: { type: 'string', enum: ['track', 'look'], description: 'track = 跟拍平移（默认，机位与看向随人物同步移动）；look = 摇镜盯人（机位不动/按原运镜，看向锁定人物）' },
                 },
                 required: ['eye', 'target'],
                 additionalProperties: false,
@@ -876,6 +878,9 @@ const TOOL_SAVE_STAGE: ToolDef = {
                 target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
                 fov: { type: 'number' },
                 vaultCameraId: { type: ['string', 'null'] as unknown as string },
+                followEntityId: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物 entityId；null 取消跟随' },
+                followName: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物名（没给 followEntityId 时按名字解析）' },
+                followMode: { type: ['string', 'null'] as unknown as string, description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人' },
               },
               additionalProperties: false,
             },
@@ -1783,7 +1788,14 @@ export async function runTool(
       ).rows[0];
       const scene = workRow?.document.chapters.flatMap((chapter) => chapter.scenes).find((item) => item.id === context.sceneId);
       const ops = rows.map((row, index) => {
-        const camera = (row.camera ?? {}) as { eye?: number[]; target?: number[]; fov?: number; vaultCameraId?: unknown };
+        const camera = (row.camera ?? {}) as {
+          eye?: number[];
+          target?: number[];
+          fov?: number;
+          vaultCameraId?: unknown;
+          followEntityId?: unknown;
+          followMode?: unknown;
+        };
         const cast = ((row.cast as Record<string, unknown>[]) ?? []).map((member) => ({
           entityId: String(member.entityId ?? ''),
           assetVersionId: selectedVersionIds.get(String(member.entityId ?? '')) ?? null,
@@ -1808,6 +1820,8 @@ export async function runTool(
               target: (camera.target as [number, number, number]) ?? [0, 1.2, 0],
               fov: Number(camera.fov ?? 45),
               ...(isUuid(camera.vaultCameraId) ? { vaultCameraId: camera.vaultCameraId } : {}),
+              ...(isUuid(camera.followEntityId) ? { followEntityId: camera.followEntityId } : {}),
+              ...(camera.followMode === 'track' || camera.followMode === 'look' ? { followMode: camera.followMode } : {}),
             },
             action: String(row.action ?? ''),
             dialogue: row.dialogue ? String(row.dialogue) : null,

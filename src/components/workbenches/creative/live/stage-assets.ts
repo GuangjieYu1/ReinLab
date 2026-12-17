@@ -112,7 +112,11 @@ export function kimodoMotionOf(a: VaultAsset): { kind: 'kimodo'; skeleton: Skele
 }
 /** 人偶每帧的驱动量：t 是镜头进度，walk 是走路权重（0 停、1 走），sitting 是坐姿。 */
 export type Drive = { t: number; walk: number; sitting: boolean };
-export type RigDoll = { root: THREE.Group; heightM: number; sample: (d: Drive) => void; dispose: () => void };
+export type RigDoll = {
+  root: THREE.Group; heightM: number; sample: (d: Drive) => void; dispose: () => void;
+  /** 47 Kimodo：root 本地空间的根关节相对首帧位移（XZ 平面），供相机跟随读取真实根轨迹。 */
+  rootOffsetAt?: (t: number) => V3;
+};
 
 /** 骨名映射：vault-samplers.POSE_BONES 的逻辑骨名 → rig 里的实际骨头。 */
 const BONE_ALIASES: Record<string, string[]> = {
@@ -295,16 +299,34 @@ export async function buildKimodoDoll(o: {
     root.updateMatrixWorld(true);
     align.position.y = -new THREE.Box3().setFromPoints(joints.map(j => j.getWorldPosition(new THREE.Vector3()))).min.y;
 
-    // 全程覆盖范围：04 预览据此取景（含完整根轨迹）
+    // 全程覆盖范围 + 根轨迹采样：04 预览据此取景，03 镜头跟随据此追踪 Kimodo 真实根位移
     const range = new THREE.Box3();
-    for (let i = 0; i <= 24; i++) {
-      setT(i / 24); root.updateMatrixWorld(true);
+    const STEPS = 48;
+    const rootSamples: V3[] = [];
+    const rootJoint = joints[0] ?? null;
+    let p0: THREE.Vector3 | null = null;
+    for (let i = 0; i <= STEPS; i++) {
+      setT(i / STEPS); root.updateMatrixWorld(true);
       for (const j of joints) range.expandByPoint(j.getWorldPosition(new THREE.Vector3()));
+      if (rootJoint) {
+        const w = rootJoint.getWorldPosition(new THREE.Vector3());
+        if (!p0) p0 = w.clone();
+        rootSamples.push([w.x - p0.x, 0, w.z - p0.z]);
+      }
     }
+    const rootOffsetAt = (t: number): V3 => {
+      if (rootSamples.length < 2) return [0, 0, 0];
+      const f = clamp01(t) * (rootSamples.length - 1);
+      const i0 = Math.min(rootSamples.length - 1, Math.floor(f));
+      const i1 = Math.min(rootSamples.length - 1, i0 + 1);
+      const u = f - i0;
+      const a = rootSamples[i0], b = rootSamples[i1];
+      return [a[0] + (b[0] - a[0]) * u, 0, a[2] + (b[2] - a[2]) * u];
+    };
     const sample = (d: Drive) => { setT(d.t); };
     sample({ t: 0, walk: 0, sitting: false });
     return {
-      root, heightM: o.heightM, range, sample,
+      root, heightM: o.heightM, range, sample, rootOffsetAt,
       dispose: () => {
         mixer!.stopAllAction(); mixer!.uncacheRoot(inner);
         root.removeFromParent(); root.clear();

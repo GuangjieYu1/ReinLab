@@ -475,7 +475,15 @@ export type SaveStageInput = {
     n?: number;
     durationSec?: number;
     action?: string;
-    camera?: { eye?: unknown; target?: unknown; fov?: number; vaultCameraId?: string | null };
+    camera?: {
+      eye?: unknown;
+      target?: unknown;
+      fov?: number;
+      vaultCameraId?: string | null;
+      followEntityId?: string | null;
+      followName?: string | null;
+      followMode?: 'track' | 'look' | null;
+    };
     cast?: {
       entityId?: string;
       name?: string;
@@ -676,6 +684,28 @@ export async function saveStage(
         409,
         `「${place.name}」还没有房间轮廓和层高，先给这间房定尺寸（save_world 的 room），再摆镜头。`,
       );
+    const resolveFollowEntityId = (cam: {
+      followEntityId?: string | null;
+      followName?: string | null;
+    }): string | null | undefined => {
+      if (cam.followEntityId !== undefined) return cam.followEntityId ? text(cam.followEntityId) : null;
+      if (cam.followName !== undefined) {
+        const name = text(cam.followName);
+        if (!name) return null;
+        const hit = document.entities.find((entity) => entity.kind === 'person' && entity.name === name);
+        if (!hit) throw new ApiFailure('SAVE_STAGE_INVALID', 400, `找不到要跟随的人物「${name}」。`);
+        return hit.id;
+      }
+      return undefined;
+    };
+    const resolveFollowMode = (cam: {
+      followMode?: 'track' | 'look' | null;
+    }): 'track' | 'look' | null | undefined => {
+      if (cam.followMode === undefined) return undefined;
+      if (cam.followMode === null) return null;
+      if (cam.followMode === 'track' || cam.followMode === 'look') return cam.followMode;
+      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look' 或 null。");
+    };
     for (const [index, item] of shotInputs.entries()) {
       const id = text(item.id);
       if (id) {
@@ -688,14 +718,19 @@ export async function saveStage(
         if (item.durationSec !== undefined)
           patch.durationSec = Math.min(10, Math.max(4, Number(item.durationSec) || 5));
         if (item.action !== undefined) patch.action = text(item.action);
-        if (camera)
+        if (camera) {
+          const followEntityId = resolveFollowEntityId(camera);
+          const followMode = resolveFollowMode(camera);
           patch.camera = {
             ...existing.camera,
             ...(camera.eye !== undefined ? { eye: point3(camera.eye, `shots[${index}].camera.eye`) } : {}),
             ...(camera.target !== undefined ? { target: point3(camera.target, `shots[${index}].camera.target`) } : {}),
             ...(camera.fov !== undefined ? { fov: Number(camera.fov) } : {}),
             ...(camera.vaultCameraId !== undefined ? { vaultCameraId: camera.vaultCameraId } : {}),
+            ...(followEntityId !== undefined ? { followEntityId } : {}),
+            ...(followMode !== undefined ? { followMode } : {}),
           };
+        }
         if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing);
         ops.push({ op: 'shot.update', id, patch });
         touchedShotIds.add(id);
@@ -708,6 +743,8 @@ export async function saveStage(
       }
       if (!item.camera?.eye || !item.camera?.target)
         throw new ApiFailure('SAVE_STAGE_INVALID', 400, `shots[${index}] 新镜头要给 camera.eye 和 camera.target。`);
+      const followEntityId = resolveFollowEntityId(item.camera);
+      const followMode = resolveFollowMode(item.camera);
       const shot: Omit<Shot, 'id' | 'stale' | 'preview'> = {
         n: Number(item.n ?? existingShots.filter((row) => row.sceneId === sceneId).length + index + 1),
         workId: workId!,
@@ -721,6 +758,8 @@ export async function saveStage(
           target: point3(item.camera.target, `shots[${index}].camera.target`),
           fov: Number(item.camera.fov ?? 45),
           ...(item.camera.vaultCameraId !== undefined ? { vaultCameraId: item.camera.vaultCameraId } : {}),
+          ...(followEntityId !== undefined ? { followEntityId } : {}),
+          ...(followMode !== undefined ? { followMode } : {}),
         },
         action: text(item.action) || '这一镜',
         dialogue: null,
