@@ -19,7 +19,8 @@
 ```ts
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 type JsonSchema = { [key: string]: Json }
-type AssetKind = "direct_pdf" | "git_repo" | "captioned_video" | "high_res_image" | "geo_point"
+type AssetKind = "direct_pdf" | "git_repo" | "captioned_video" | "high_res_image" | "geo_point" | "readable_webpage"
+type SourceTier = "official" | "ota_platform" | "user_experience" | "academic" | "unknown"
 type SwarmContract = {
   version: 2
   question: string
@@ -29,8 +30,10 @@ type SwarmContract = {
   interactionPolicy?: "autonomous" | "confirm_plan"
   targets?: { targetId: string; label: string; context?: Json; requiredDimensions?: string[] }[]
   coverageDimensions: { id: string; label: string; minVerified: number }[]
-  assetRequirements: { id: string; kind: AssetKind; minCount: number;
-    dimensionId: string; minWidth?: number; minHeight?: number; language?: string }[]
+  assetRequirements: { id: string; kind: AssetKind; minCount: number; maxCount?: number;
+    dimensionId: string; minWidth?: number; minHeight?: number; maxBytes?: number;
+    maxAspectRatio?: number; minChars?: number; requireCaptions?: boolean;
+    language?: string; tag?: string }[]
   budget: { rounds: number; minutes: number; maxConcurrent: number; maxCny: number }
   deliverySchema: JsonSchema
 }
@@ -79,7 +82,7 @@ type ContractResult = { runId: string; version: number; reportRef: string; evide
 }
 ```
 
-### 两个调用台的接入验收样本
+- 跨台 `Bench` 枚举统一与 `packages/contracts/src/index.ts` 对齐（将旧 `"design"` 修正为 `"creative"`，覆盖 `research | curriculum | engineering | creative | automation | exploration | data`）。三台定稿契约参考见同目录 `54a-swarm-v2-bench-contracts.md`。
 
 | 调用 | 契约具体内容 | 交付与消费 |
 |---|---|---|
@@ -112,11 +115,12 @@ type ContractResult = { runId: string; version: number; reportRef: string; evide
 | 对象 | 接受条件 | 典型退回 |
 |---|---|---|
 | URL/页面 | 精确匹配本 run 可见的搜索结果、成功抓取的请求/终点、已提取的引用或 provider 回执。规范化只处理大小写域名、默认端口等无损项；保留有意义的路径/查询。同站不同路径不授权。known-url 可显式抓取，成功观察之后才能作为来源。HTTP 实读可达，记录每跳及最终内容；付费墙、登录、摘要、索引、聚合与一手正文分别标注。 | unseen_url、unreachable、login_required、paywall、hub_only。介绍页可佐证“介绍页写了什么”，不能充当直链资产或原文；退回其已解析的候选 ID 和 URL。 |
-| direct_pdf | 下载最终字节，检查 %PDF-，解析正页数，抽取非空文本层，保存页定位和 hash；文件名及 MIME 仅作线索。 | html_instead_of_pdf、unreadable_pdf、no_text_layer |
-| git_repo | 跟随合法迁移到规范 GitHub owner/repo；解析默认分支、commit、顶层源码树并保存树快照及可定位源码项，排除个人页、搜索页、只有宣传文的空壳。 | not_repository、no_source_tree |
-| captioned_video | 视频标识与字幕轨一致，读取至少一段带时间码的非空字幕，留语言、轨道和快照；指定语言须匹配。 | captions_missing、language_mismatch |
-| high_res_image | 宿主用 sharp 实际解码原图，落字节、宽高及格式；按契约宽高门槛判断，未声明时长边至少 1600px。 | decode_failed、resolution_too_low |
-| geo_point | sense_geo_places 在该 run 对该目标返回的 POI 回执，带 provider、名称、行政区、坐标系、原值、地图用 WGS84 和查询时间。由宿主按 receiptId 取值，核对目标与范围。多义 POI 可保留候选。 | missing_geo_receipt、ambiguous_place、coordinate_mismatch |
+| direct_pdf | 下载最终字节，检查 %PDF-，解析正页数，抽取非空文本层，保存页定位（`toc`、`pages.jsonl`）和 hash；若输入为课程/书目 HTML 着陆页且页内含明确公开 `.pdf` 候选，支持在配额内顺链 1-hop 验真并记录 `landingUrl`；文件名及 MIME 仅作线索。 | html_instead_of_pdf、unreadable_pdf、no_text_layer |
+| git_repo | 跟随合法迁移到规范 GitHub owner/repo；解析默认分支、commit、license 与过滤掉构建/lockfile 后的顶层核心源码树，保存 `meta`、`tree` 快照及可定位源码片段，排除个人页、搜索页、只有宣传文的空壳。 | not_repository、no_source_tree |
+| captioned_video | 校验视频标识与元数据；默认 `requireCaptions !== false` 时须读取至少一段带时间码的非空字幕，留 `meta`、语言、轨道和 `transcript`（指定语言须匹配）；契约显式设 `requireCaptions: false` 时允许仅核验有效视频页与元数据（不下载原视频流，供创作台自行接力下载）。 | captions_missing、language_mismatch、video_unreachable |
+| high_res_image | 宿主用 sharp 实际解码原图并按文件头输出真实 `mime`（如小红书 `.jpg` 实为 `image/webp`），落字节、宽高、sha256 及来源帖元信息（`pageUrl/pageTitle/author/platform`）；按契约 `minWidth`（未声明时默认长边 ≥ 800px）、`maxBytes`、`maxAspectRatio` 过滤长图拼图与缩略图。 | decode_failed、resolution_too_low、file_too_large、aspect_ratio_exceeded |
+| geo_point | sense_geo_places 在该 run 对该目标返回的 POI 回执，带 provider、poiId、名称、行政区、`rawDatum`、`rawCoords`、统一换算后的地图用 `wgs84: [lng, lat]`、`precision: "spot" | "poi" | "area"` 和查询时间。由宿主按 receiptId 取值，核对目标与范围。多义 POI 可保留候选。 | missing_geo_receipt、ambiguous_place、coordinate_mismatch |
+| readable_webpage | 公开 HTTP 200、无登录墙/付费墙/反爬挑战页，去噪后正文字符数达到 `minChars`（默认 400）且非纯导航聚合页；落盘清洗后 `content.md` 与带 `charOffset` 的 `headings/toc` 快照，记录 `publishedAt?` 与 `sourceTier?`。 | login_required、paywall、hub_only、content_too_short |
 
 **B · Critic 与 Verifier。** 进入交叉审阅后把当前 claimVersion、scope、conditions、validWindow、定位及原件 Handle 分给不同成员。Critic 查反例、转引链、过期与外推，提交挑战或有理由的审阅通过；无需制造反对意见。Verifier 独立打开一手原件的对应章节/页或一手 provider 快照，留个人会话读取回执、摘录定位、核实时间。CAS 内独立复读即可；对「截至今日」问题按 validWindow 判断是否需要更新观测。工具与权限对四角色相同，裁决权按角色分开。
 
@@ -155,7 +159,7 @@ type ContractResult = { runId: string; version: number; reportRef: string; evide
 | 完成后 | 权威位置及可访问者 |
 |---|---|
 | 报告、结论 | 永久关联群研 dossier；版本化报告冻结正文、当前版黑板引用及判断，黑板行保留完整历史。委托 result_ref 只存 group/run/version 引用，读取时由宿主投影旧卡摘要。采用仅在来源工作台记录引用/生成自己的计划或课程产物。 |
-| Final Evidence Pack | `research/RSCH-<编号>/<runId>/v<version>/` 下 manifest 及被引用对象。以已引用证据闭包选出正文、节定位、原资产、探针、来源及时间，含冲突双方、引用的失败判断所需材料。每条有 evidenceId/docId、hash、mime、字节数、相对键。同一包挂 report 与 delegation；账户内经鉴权可直接流式下载本机快照，不暴露宿主路径。 |
+| Final Evidence Pack | `research/RSCH-<编号>/<runId>/v<version>/` 下 `manifest.json` 及被引用对象与结构化派生快照。以已引用证据闭包选出正文、节定位、原资产、探针、来源及时间，含冲突双方、引用的失败判断所需材料。每条标准化返回 `{ itemId, evidenceId, docId, probeId, kind, tag?, sha256, mime, bytes, sourceUrl, finalUrl, landingUrl?, fetchedAt, publishedAt?, sourceTier?, measurements, downloadUrl, sidecars? }`（按资产类型挂 `direct_pdf` 的 `toc`/`pages.jsonl`、`git_repo` 的 `meta`/`tree`/代码片段、`captioned_video` 的 `meta`/`transcript`、`readable_webpage` 的 `content.md`/`headings`、`high_res_image` 的原图字节与来源帖信息、`geo_point` 的 `wgs84`/`rawDatum`/`precision`/`poiId`）。同一包挂 report 与 delegation；账户内经鉴权可通过 `GET /v1/swarm/runs/:id/evidence-packs/:version` 及 `…/items/:itemId` 直接流式读取，不暴露宿主路径。 |
 | 中间态 | 所有余下对象、被证伪草稿和未选中的队员文件移入 `junk/RSCH-<编号>/<runId>/`。manifest.json 逐条列 runId、归档时间、来源相对根与原相对路径、归档路径、hash、原因（未引用/已证伪/临时文件）。重叠对象以已引用为优先，junk 可记逻辑引用；数据库中的证伪和冲突历史始终可复盘。不设自动删除。 |
 
 先冻结输入并停止写入，按文件清单在宿主暂存目标写包和 manifest，校验哈希后原子发布；数据库事务切换 doc/asset 逻辑索引、发布结果版本和唯一结果卡。移除活跃副本前确认新位置完整可读，跨卷先复制验签再移走。失败保留源，恢复动作从清单断点继续；重复收尾不多发版本、不产生空包覆盖旧包。每次打开只解析服务端生成的 UUID/哈希与相对键，拒绝绝对路径、越界与符号链接，容器内草稿按普通文件安全导入。run token、宿主浏览器资料、账户配置均在可归档根之外。取消或失败也保留运行材料，用同一归档流程发布已有成果/缺口。
@@ -194,13 +198,14 @@ type ContractResult = { runId: string; version: number; reportRef: string; evide
 - 定向命令：`pnpm exec vitest run services/control/test/{kernel-tools,web-tools-proxy,swarm-blackboard,explore-geo,explore-plugin-tools,kernel-container}.test.ts`。覆盖同页多次精读一次抓取、URL 精确匹配、各探针的真失败原因、版本失效和独立签核；不加 fixture。
 - 真机：用课程材料核查契约输入一份论文介绍页和代码来源，首读返回目录卡，介绍页退回真实深链；PDF 页、文本层、仓库树和核实者自行打开的节可追到同一运行。探索台和群研各查一个同名 POI，拿到有 provider 和坐标系的候选；手填坐标无法提交。以真实字幕轨/图片核查验证其时间段/像素读数。查看本机读回段落不增加公网请求，Critic 能提交反例，Verifier 可保留冲突双方。
 
-### 第三批 · 按矩阵交付、归档与探索台切换
+### 第三批 · 按矩阵交付、归档与三台通用协议就绪
 
-- 文件：`packages/contracts/src/swarm.ts`，`M/202612160003_swarm_delivery.sql`，`C/swarm/{coverage,delivery,archive,service,blackboard,driver,delegation}.ts`，`C/sensing/documents.ts`，`C/api/{delegation-api,swarm-api,kernel-tools,app}.ts`，`C/kernel/{dispatch,service,dsh/launch}.ts`，`C/explore/swarm-brief.ts`，`C/main.ts`，`plugins/{reinlab-swarm-plugin,reinlab-read-plugin}/index.js`，`T/{swarm-api,swarm-blackboard,swarm-plugin-inbox,explore-api,kernel-container}.test.ts`。新增 delivery、archive 与迁移。删除探索特有的 composeDelegationPrompt 分派硬编码及 delegation-api 的 driveState、ensurePoller、Nudge/Wake、回读时刷新结果卡与生成导演简报的模型调用。
-- 定向命令：`pnpm exec vitest run services/control/test/{swarm-api,swarm-blackboard,swarm-plugin-inbox,explore-api,kernel-container}.test.ts`。覆盖轮次去重/零增益、schema 缺项、回填仅一次、归档中断续作、重复 finish/apply 的版本幂等。每批按实际 schema 执行仓库既有迁移流程，开发测试库可用 `pnpm db:up && pnpm db:migrate:local`。
-- 真机：探索台从原按钮或搭档发起，关页再开可见分路、缺口与同一结果版本；从规则或照片追到本地证据，再采用为计划，坐标来自 POI，缺图如实留空。通用 API 用两个名称相同、ID 不同的课程材料做 audit，再以 supplement 只补其中一个缺口，核对 bindings；课程台代码无需改动。命中目标可提前停，有冲突会交付双方，连续零增益能止损。
-- 收尾验收：选实际有 transcript 而漏交的 run 或通过正常研究会话只提交长文后点 finish；可看到一次候选抽取或 CAS 资产兜底，以及准确的未核实状态。重启后报告/pack 引用可读，未采纳页和草稿移至该编号的 junk，manifest 能追溯原路径；容器挂载里看不到 swarm-data。重复读取不再推进会话、增版或再次计费。
+- 文件：`packages/contracts/src/swarm.ts`，`M/202612160003_swarm_delivery.sql`，`C/swarm/{coverage,delivery,archive,service,blackboard,driver,delegation,contract}.ts`，`C/sensing/{documents,preflight,geo,links}.ts`，`C/api/{delegation-api,swarm-api,kernel-tools,app}.ts`，`C/kernel/{dispatch,service,dsh/launch}.ts`，`C/main.ts`，`plugins/{reinlab-swarm-plugin,reinlab-read-plugin}/index.js`，`T/{swarm-api,swarm-blackboard,swarm-plugin-inbox,kernel-tools,kernel-container}.test.ts`。新增 delivery、archive 与迁移。
+- **跨分支防冲突范围边界**：探索台、课程台、创作台正在各自独立分支演进，因此第三批**不跨分支修改 `C/explore/`、`C/curriculum/`、`C/creative/` 业务文件**，保留 `delegation-api` 对旧版探索委托的向后兼容，专注把通用底座的 4 项跨台增强（`Bench` 补 `creative`、`readable_webpage` 第 6 种探针、3 处探针补强、标准化 `Evidence Pack` manifest 与 `…/items/:itemId` 读取接口）、`GapMatrix`＋早停、`deliverySchema`＋`bindings`＋防空黑板单次抽取、`lanes`＋`progress` SSE、以及三层归档（`research/` + `junk/`）全部做齐并真机验收；合入 `main` 后再由各台分支在节点 B 统一切换并清理各自旧轮询/旧简报代码。
+- 定向命令：`pnpm exec vitest run services/control/test/{swarm-api,swarm-blackboard,swarm-plugin-inbox,kernel-tools,kernel-container}.test.ts`。覆盖轮次去重/零增益、`readable_webpage` 与 1-hop PDF / 图片宽高比 / WGS84 精度探针、schema 缺项与 `bindings` 校验、回填仅一次、归档与 `junk/` 中断续作、重复 finish 版本幂等、Evidence Pack 条目鉴权流式读取。每批按实际 schema 执行仓库既有迁移流程，开发测试库可用 `pnpm db:up && pnpm db:migrate:local`。
+- 真机：通过通用 `POST /v1/delegations` 直接验收探索台（`audit`/`discovery`）、课程台（`discovery`/`supplement` + `readable_webpage` + 1-hop `direct_pdf`）与创作台（`bench: "creative"` + `high_res_image`）三台契约样本；关页重启可见分路 `lanes`、缺口 `GapMatrix` 与同一结果版本；通过 `GET /v1/swarm/runs/:id/evidence-packs/:version` 与 `…/items/:itemId` 直接流式读回原图/PDF 文本页/网页 `content.md`；未采纳页与证伪草稿移至 `junk/RSCH-<dossierUUID>/<runId>/` 且容器挂载不可见。
+- 收尾验收：选实际有 transcript 而漏交的 run 或只提交长文后点 finish；可看到一次候选抽取或 CAS 资产兜底，以及准确的未核实状态。重启后报告/pack 引用可读，重复读取不再推进会话、增版或再次计费。
 
 ## 10. Non-Goals
 
-不上 Vector DB、Temporal 或 Kafka。不写审计类测试文件、不新增证明用 fixture 或一次性冒烟脚本。不修改课程台业务代码，不修改任何前端既有样式与交互布局。本次仅保留 junk 供复盘，清理周期与删除策略不在本期。
+不上 Vector DB、Temporal 或 Kafka。不写审计类测试文件、不新增证明用 fixture 或一次性冒烟脚本。不在机械探针中下载原视频流/抽帧或强绑 VLM 视觉打分。第三批不跨分支修改 `explore/`、`curriculum/`、`creative/` 业务代码，不破坏前端既有样式与交互布局。本次仅保留 junk 供复盘，清理周期与删除策略不在本期。

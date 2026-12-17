@@ -13,6 +13,7 @@ import {
   listDelegations,
 } from "../swarm/delegation";
 import { validateSwarmContract } from "../swarm/contract";
+import { Bench } from "@reinlab/contracts";
 import type { SwarmDriver } from "../swarm/driver";
 import { createDossier, noteToDossier } from "../dossier/service";
 import { MIN_MINUTES, MIN_ROUNDS, type SwarmService } from "../swarm/service";
@@ -175,7 +176,9 @@ export function registerDelegationApi(
     const job = (async () => {
       const item = await getDelegation(db, account, delegationId);
       if (!item.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
-      const snap = await swarm.snapshot(account, item.runId);
+      const snap = await swarm.snapshot(account, item.runId, {
+        readOnly: (item.driverVersion ?? 0) >= 2,
+      });
       const cached = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief;
       if (
         !force &&
@@ -205,6 +208,8 @@ export function registerDelegationApi(
         planSummary,
         ...(transcriptText ? { transcriptText } : {}),
       });
+      // v2 的 result_ref 只由发布事务写入；简报生成不得覆盖引用。
+      if ((item.driverVersion ?? 0) >= 2) return brief;
       await db.withAccount(account, async (client) => {
         const row = (
           await client.query("select result_ref from delegation where account_id=$1 and id=$2 for update", [
@@ -437,7 +442,7 @@ export function registerDelegationApi(
   };
   const Create = z
     .object({
-      fromBench: z.enum(["exploration", "creative", "research"]),
+      fromBench: z.string().trim().min(1).max(40),
       fromDossierId: z.string().uuid(),
       toBench: z.literal("research").default("research"),
       mode: z.literal("swarm").default("swarm"),
@@ -461,6 +466,16 @@ export function registerDelegationApi(
       .clone()
       .json()
       .catch(() => undefined);
+    if (
+      rawBody &&
+      typeof rawBody === "object" &&
+      "fromBench" in rawBody &&
+      !Bench.safeParse((rawBody as { fromBench?: unknown }).fromBench).success
+    )
+      throw new ApiFailure("CONTRACT_INVALID", 422, "fromBench 不是合法的工作台名。", {
+        path: "fromBench",
+        errors: [{ path: "fromBench", message: "fromBench 不在七台枚举内。" }],
+      });
     const shape = Create.safeParse(rawBody);
     const maybeContract =
       shape.success && shape.data.contract !== undefined
@@ -735,7 +750,8 @@ export function registerDelegationApi(
     const view = await getDelegation(db, account, id.data);
     if (!view.runId) throw new ApiFailure("DELEGATION_NOT_RUNNING", 400, "这份委托还没启动群研。");
     await swarm.createIntervention(account, view.runId, { kind: "resume" });
-    if (view.fromBench === "exploration") ensurePoller(account, view.id);
+    if (view.fromBench === "exploration" && (view.driverVersion ?? 0) < 2)
+      ensurePoller(account, view.id);
     return c.json({ ok: true, id: view.id, runId: view.runId });
   });
 
@@ -866,6 +882,35 @@ export async function refreshResultCard(
   options: { force?: boolean } = {},
 ) {
   return db.withAccount(account, async (client) => {
+    const v2Row = (
+      await client.query(
+        `select r.driver_version, d.result_version
+           from delegation d
+           left join swarm_run r on r.account_id=d.account_id and r.run_id=d.to_run
+          where d.account_id=$1 and d.id=$2`,
+        [account, delegationId],
+      )
+    ).rows[0] as { driver_version?: unknown; result_version?: unknown } | undefined;
+    if (Number(v2Row?.driver_version ?? 0) >= 2) {
+      // v2 结果引用只由发布事务写入，旧刷新分支不得升版/覆盖 result_ref。
+      const currentRef = (
+        await client.query(
+          "select result_ref from delegation where account_id=$1 and id=$2",
+          [account, delegationId],
+        )
+      ).rows[0]?.result_ref;
+      const parsed =
+        typeof currentRef === "string"
+          ? (() => {
+              try {
+                return JSON.parse(currentRef);
+              } catch {
+                return null;
+              }
+            })()
+          : currentRef;
+      return (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
+    }
     const row = (
       await client.query("select * from delegation where account_id=$1 and id=$2", [
         account,

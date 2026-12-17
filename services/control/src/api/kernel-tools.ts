@@ -350,6 +350,7 @@ type KernelMemberBinding = {
 };
 
 const MEMBER_ROLES = new Set(["lead", "researcher", "critic", "verifier", "reviewer"]);
+const LEAD_ONLY_SWARM_TOOLS = new Set(["coverage", "status", "narrative", "deliver"]);
 
 const firstNonEmpty = (...values: unknown[]): string | undefined => {
   for (const value of values) {
@@ -747,6 +748,17 @@ export function registerKernelTools(
               );
           }
         }
+        // 探针入口要求调用方显式带成员；在 resolveKernelMember 回填默认 lead 之前先留住原值。
+        const explicitProbeMember = firstNonEmpty(
+          args.member,
+          args.memberId,
+          args.member_id,
+        );
+        const hasScopedProbeCredential =
+          Boolean(
+            headerMemberToken ||
+              firstNonEmpty(body.memberToken, body.member_token),
+          ) || dependencies.auth.hasMemberScope(claims as never);
         // 成员身份与路线：凭证优先，否则按 swarm_meta / DSH 会话登记核验，绝不信任 args 自报。
         const memberBinding = await resolveKernelMember(client, dependencies.auth, claims, {
           server: String(body.server),
@@ -762,6 +774,27 @@ export function registerKernelTools(
           call.routeId = memberBinding.routeId;
           call.taskId = memberBinding.taskId;
           call.sessionId = memberBinding.sessionId;
+        }
+        if (
+          body.server === "swarm" &&
+          LEAD_ONLY_SWARM_TOOLS.has(String(body.tool)) &&
+          (!memberBinding || memberBinding.role !== "lead")
+        )
+          throw new ApiFailure(
+            "KERNEL_LEAD_ONLY",
+            403,
+            "群研全局视图与决策工具只给已核验的 Lead，不能省略成员身份默认提权。",
+          );
+        if (
+          (body.server === "sensing" && body.tool === "probe_asset") ||
+          (body.server === "swarm" && body.tool === "probe")
+        ) {
+          if (!memberBinding || (!explicitProbeMember && !hasScopedProbeCredential))
+            throw new ApiFailure(
+              "KERNEL_MEMBER_REQUIRED",
+              403,
+              "探针调用必须带已核验的成员身份与路线绑定。",
+            );
         }
         // 提问卡片上的可选选项：模型有时写 candidates，有时写 options / choices，
         // 甚至直接给一串字符串。全都收；只有一串字的时候当成「文字选项」，别静默丢掉。

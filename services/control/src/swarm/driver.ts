@@ -16,6 +16,7 @@ export type SwarmAction = {
   payload: SwarmActionPayload;
   attempt: number;
   generation: number;
+  turnId?: string | null;
 };
 
 type ActionRow = {
@@ -26,6 +27,7 @@ type ActionRow = {
   payload: unknown;
   attempt: number | string;
   generation: number | string;
+  turn_id?: string | null;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -54,11 +56,12 @@ export async function enqueueAction(
     kind: SwarmActionKind;
     payload?: unknown;
     nextAt?: Date | string | null;
+    turnId?: string | null;
   },
 ): Promise<boolean> {
   const result = await client.query(
-    `insert into swarm_action(account_id,run_id,key,kind,payload,state,next_at)
-     values($1,$2,$3,$4,$5::jsonb,'pending',coalesce($6::timestamptz, now()))
+    `insert into swarm_action(account_id,run_id,key,kind,payload,state,next_at,turn_id)
+     values($1,$2,$3,$4,$5::jsonb,'pending',coalesce($6::timestamptz, now()),$7::uuid)
      on conflict (account_id, run_id, key) do nothing`,
     [
       input.account,
@@ -67,6 +70,7 @@ export async function enqueueAction(
       input.kind,
       JSON.stringify(input.payload ?? {}),
       input.nextAt ?? null,
+      input.turnId ?? null,
     ],
   );
   return (result.rowCount ?? 0) > 0;
@@ -78,6 +82,7 @@ export async function cancelPendingActions(
   account: string,
   runId: string,
   kinds?: readonly SwarmActionKind[],
+  excludeKeys?: readonly string[],
 ): Promise<number> {
   if (kinds && kinds.length === 0) return 0;
   const result = await client.query(
@@ -88,8 +93,9 @@ export async function cancelPendingActions(
             updated_at=now()
       where account_id=$1 and run_id=$2
         and state in ('pending','leased')
-        and ($3::text[] is null or kind = any($3::text[]))`,
-    [account, runId, kinds ? [...kinds] : null],
+        and ($3::text[] is null or kind = any($3::text[]))
+        and not (key = any($4::text[]))`,
+    [account, runId, kinds ? [...kinds] : null, excludeKeys ? [...excludeKeys] : []],
   );
   return result.rowCount ?? 0;
 }
@@ -295,6 +301,7 @@ const toAction = (row: ActionRow): SwarmAction => ({
   payload: parsePayload(row.payload),
   attempt: Number(row.attempt ?? 0),
   generation: Number(row.generation ?? 0),
+  ...(row.turn_id ? { turnId: String(row.turn_id) } : {}),
 });
 
 export class SwarmDriver {
@@ -392,6 +399,58 @@ export class SwarmDriver {
   async scanAccount(account: string): Promise<number> {
     if (!this.active) return 0;
     const claimed = await this.db.withAccount(account, async (client) => {
+      // 硬时限巡检：单回合耗时超过 limit_minutes 时主动切 finishing 并排收尾与 60s 兜底，
+      // 不必被动苦等长回合自然返回。
+      const expired = (
+        await client.query(
+          `select run_id, plan_version, round, limit_minutes, active_ms, active_since
+             from swarm_run
+            where account_id=$1
+              and driver_version >= 2
+              and state in ('running','near_limit')
+              and active_since is not null
+              and (active_ms + greatest(0, extract(epoch from (now() - active_since)) * 1000))
+                  >= greatest(1, limit_minutes) * 60000
+            order by updated_at asc
+            limit 20
+            for update skip locked`,
+          [account],
+        )
+      ).rows as Array<{
+        run_id: string;
+        plan_version: number | string;
+        round: number | string;
+      }>;
+      for (const row of expired) {
+        const runId = String(row.run_id);
+        const planVersion = Number(row.plan_version ?? 1);
+        const round = Number(row.round ?? 1);
+        const deadline = new Date(this.nowMs() + 60_000);
+        const updated = await client.query(
+          `update swarm_run
+              set state='finishing', finish_reason='limit', finish_deadline=$3,
+                  state_reason='已达时间上限，正在优雅收尾', updated_at=now()
+            where account_id=$1 and run_id=$2 and state in ('running','near_limit')`,
+          [account, runId, deadline],
+        );
+        if ((updated.rowCount ?? 0) > 0) {
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish:hard-time:v${planVersion}:r${round}`,
+            kind: "finish",
+            payload: { planVersion, round, finishReason: "limit" },
+          });
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish-timeout:hard-time:v${planVersion}:r${round}`,
+            kind: "finish",
+            payload: { timeout: true },
+            nextAt: deadline,
+          });
+        }
+      }
       const result = await client.query(
         `with due as (
            select account_id, run_id, key
@@ -415,7 +474,7 @@ export class SwarmDriver {
           where a.account_id=due.account_id
             and a.run_id=due.run_id
             and a.key=due.key
-         returning a.account_id, a.run_id, a.key, a.kind, a.payload, a.attempt, a.generation`,
+         returning a.account_id, a.run_id, a.key, a.kind, a.payload, a.attempt, a.generation, a.turn_id`,
         [account, CLAIM_BATCH, this.leaseMs],
       );
       return (result.rows as ActionRow[]).map(toAction);
@@ -457,9 +516,9 @@ export class SwarmDriver {
       const message = errorMessageOf(error);
       const errorInfo = collectErrorInfo(error);
       const sessionBusy =
-        errorInfo.codes.some((code) => code.includes("SESSION_BUSY")) ||
-        errorInfo.parts.some((part) => /\bSESSION_BUSY\b/i.test(part));
-      // SESSION_BUSY 是收尾/续跑与回合让出会话之间的竞态：可延后重排，
+        errorInfo.codes.some((code) => code.includes("SESSION_BUSY") || code.includes("TURN_PENDING") || code.includes("BACKFILL_ACTION_STALE")) ||
+        errorInfo.parts.some((part) => /\b(?:SESSION_BUSY|TURN_PENDING)\b/i.test(part));
+      // SESSION_BUSY / TURN_PENDING 是收尾/续跑与回合让出会话之间的竞态：可延后重排，
       // 回退本次认领递增的 attempt，不消耗重试次数，更不能直接标 failed 放弃。
       if (sessionBusy) {
         const delay = backoffMsFor(Math.max(1, action.attempt), error);
@@ -490,7 +549,7 @@ export class SwarmDriver {
 
   /** 只扫描活跃 v2 run 补派动作（不领动作）；公开给启动恢复/测试直接对账。 */
   async recoverOnStartup(): Promise<number> {
-    if (!this.active || !this.isLive) return 0;
+    if (!this.active) return 0;
     const accounts = await this.listAccounts();
     let recovered = 0;
     for (const account of accounts ?? []) {
@@ -500,10 +559,109 @@ export class SwarmDriver {
   }
 
   private async recoverActiveRuns(account: string): Promise<number> {
-    if (!this.isLive) return 0;
     const nowMs = this.nowMs();
     let enqueued = 0;
     await this.db.withAccount(account, async (client) => {
+      // 1) 未发布交付同键恢复：failed 行必须条件 UPDATE 回 pending（enqueue 冲突忽略无效）。
+      const deliveries = (
+        await client.query(
+          `select run_id, version, freeze_seq, archive_state from swarm_delivery
+            where account_id=$1 and archive_state <> 'published'
+            order by created_at asc`,
+          [account],
+        )
+      ).rows as Array<{
+        run_id: string;
+        version: number | string;
+        freeze_seq: number | string;
+        archive_state: string;
+      }>;
+      for (const delivery of deliveries) {
+        const runId = String(delivery.run_id);
+        const freezeSeq = Number(delivery.freeze_seq);
+        const version = Number(delivery.version);
+        const key = `publish:${freezeSeq}`;
+        const row = (
+          await client.query(
+            `select state from swarm_action
+              where account_id=$1 and run_id=$2 and key=$3`,
+            [account, runId, key],
+          )
+        ).rows[0] as { state?: string } | undefined;
+        if (row?.state) {
+          if (["failed", "done", "cancelled"].includes(String(row.state))) {
+            const updated = await client.query(
+              `update swarm_action
+                  set state='pending', attempt=0, next_at=now(), lease_until=null,
+                      last_error=null, updated_at=now()
+                where account_id=$1 and run_id=$2 and key=$3
+                  and state in ('failed','done','cancelled')`,
+              [account, runId, key],
+            );
+            if ((updated.rowCount ?? 0) > 0) enqueued += 1;
+          }
+        } else {
+          const inserted = await enqueueAction(client, {
+            account,
+            runId,
+            key,
+            kind: "publish",
+            payload: { version, freezeSeq },
+          });
+          if (inserted) enqueued += 1;
+        }
+      }
+      // 2) 已结束但没入队 turn-end 动作的 dsh_turn：先补终态动作，禁止先补 timestamp advance。
+      const endedTurns = (
+        await client.query(
+          `select t.id, t.run_id, r.plan_version, r.round, r.phase, r.state as run_state
+             from dsh_turn t
+             join swarm_run r on r.account_id=t.account_id and r.run_id=t.run_id
+            where t.account_id=$1 and t.state <> 'running'
+              and r.driver_version >= 2
+              and r.state not in ('done','partial','unresolved','cancelled','failed')
+              and not exists (
+                select 1 from swarm_action a
+                 where a.account_id=t.account_id and a.run_id=t.run_id
+                   and a.key='turn-end:'||t.id::text
+              )
+            order by t.ended_at asc limit 100`,
+          [account],
+        )
+      ).rows as Array<{
+        id: string;
+        run_id: string;
+        plan_version: number | string;
+        round: number | string;
+        phase: string;
+        run_state: string;
+      }>;
+      for (const turn of endedTurns) {
+        const stage =
+          turn.run_state === "finishing"
+            ? "finish"
+            : turn.run_state === "clarifying" || turn.run_state === "awaiting_confirm"
+              ? "plan"
+              : turn.phase === "cross"
+                ? "cross"
+                : "research";
+        const inserted = await enqueueAction(client, {
+          account,
+          runId: String(turn.run_id),
+          key: `turn-end:${turn.id}`,
+          kind: "advance",
+          payload: {
+            op: "turn_end",
+            turnId: String(turn.id),
+            planVersion: Number(turn.plan_version ?? 1),
+            round: Number(turn.round ?? 1),
+            stage,
+          },
+          turnId: String(turn.id),
+        });
+        if (inserted) enqueued += 1;
+      }
+      if (!this.isLive) return;
       const rows = (
         await client.query(
           `select r.run_id, r.state, r.plan_version, r.round, r.phase,

@@ -20,7 +20,17 @@ const ASSET_KINDS: readonly SwarmAssetKind[] = [
   "captioned_video",
   "high_res_image",
   "geo_point",
+  "readable_webpage",
 ];
+const REQUIREMENT_COMMON_KEYS = ["id", "kind", "minCount", "maxCount", "dimensionId", "tag"];
+const REQUIREMENT_KIND_KEYS: Record<SwarmAssetKind, readonly string[]> = {
+  direct_pdf: [],
+  git_repo: [],
+  captioned_video: ["requireCaptions", "language"],
+  high_res_image: ["minWidth", "minHeight", "maxBytes", "maxAspectRatio"],
+  geo_point: [],
+  readable_webpage: ["minChars"],
+};
 const MODES = ["discovery", "audit", "supplement"] as const;
 const POLICIES = ["autonomous", "confirm_plan"] as const;
 const SCHEMA_TYPES = ["object", "array", "string", "number", "integer", "boolean", "null"] as const;
@@ -35,6 +45,11 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "";
+const isLibraryKey = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length >= 1 &&
+  value.length <= 200 &&
+  value === value.trim();
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 const isFiniteNumber = (value: unknown): value is number =>
@@ -448,9 +463,9 @@ export function validateSwarmContract(raw: unknown): SwarmContract {
         addError(errors, path, "维度必须是对象。");
         return;
       }
-      if (!isNonEmptyString(entry.id)) addError(errors, `${path}.id`, "id 必须是非空字符串。");
-      else if (dimensionIds.has(entry.id.trim())) addError(errors, `${path}.id`, "维度 id 在集合内必须唯一。");
-      else dimensionIds.add(entry.id.trim());
+      if (!isLibraryKey(entry.id)) addError(errors, `${path}.id`, "id 必须是 1–200 字符且首尾无空白。");
+      else if (dimensionIds.has(entry.id)) addError(errors, `${path}.id`, "维度 id 在集合内必须唯一。");
+      else dimensionIds.add(entry.id);
       if (!isNonEmptyString(entry.label)) addError(errors, `${path}.label`, "label 必须是非空字符串。");
       if (!isPositiveInteger(entry.minVerified) || entry.minVerified < 1)
         addError(errors, `${path}.minVerified`, "minVerified 必须是大于等于 1 的正整数。");
@@ -468,22 +483,61 @@ export function validateSwarmContract(raw: unknown): SwarmContract {
         addError(errors, path, "资产要求必须是对象。");
         return;
       }
-      if (!isNonEmptyString(entry.id)) addError(errors, `${path}.id`, "id 必须是非空字符串。");
-      else if (assetRequirementIds.has(entry.id.trim()))
+      if (!isLibraryKey(entry.id))
+        addError(errors, `${path}.id`, "id 必须是 1–200 字符且首尾无空白。");
+      else if (assetRequirementIds.has(entry.id))
         addError(errors, `${path}.id`, "资产要求 id 在集合内必须唯一。");
-      else assetRequirementIds.add(entry.id.trim());
-      if (typeof entry.kind !== "string" || !(ASSET_KINDS as readonly string[]).includes(entry.kind))
+      else assetRequirementIds.add(entry.id);
+      const kindValid =
+        typeof entry.kind === "string" && (ASSET_KINDS as readonly string[]).includes(entry.kind);
+      if (!kindValid)
         addError(errors, `${path}.kind`, "kind 不是支持的资产类型。");
       if (!isPositiveInteger(entry.minCount)) addError(errors, `${path}.minCount`, "minCount 必须是正整数。");
-      if (!isNonEmptyString(entry.dimensionId)) addError(errors, `${path}.dimensionId`, "dimensionId 必须是非空字符串。");
-      else if (!dimensionIds.has(entry.dimensionId.trim()))
+      if (entry.maxCount !== undefined) {
+        if (!isPositiveInteger(entry.maxCount))
+          addError(errors, `${path}.maxCount`, "maxCount 必须是正整数。");
+        else if (isPositiveInteger(entry.minCount) && entry.maxCount < entry.minCount)
+          addError(errors, `${path}.maxCount`, "maxCount 必须大于等于 minCount。");
+      }
+      if (!isLibraryKey(entry.dimensionId))
+        addError(errors, `${path}.dimensionId`, "dimensionId 必须是 1–200 字符且首尾无空白。");
+      else if (!dimensionIds.has(entry.dimensionId))
         addError(errors, `${path}.dimensionId`, "dimensionId 必须引用合法的 coverageDimensions.id。");
+      if (kindValid) {
+        const allowed = new Set([
+          ...REQUIREMENT_COMMON_KEYS,
+          ...REQUIREMENT_KIND_KEYS[entry.kind as SwarmAssetKind],
+        ]);
+        for (const key of Object.keys(entry)) {
+          if (!allowed.has(key))
+            addError(errors, `${path}.${key}`, `该参数不适用于资产类型 ${String(entry.kind)}。`);
+        }
+      }
       if (entry.minWidth !== undefined && !isPositiveInteger(entry.minWidth))
         addError(errors, `${path}.minWidth`, "minWidth 必须是正整数。");
       if (entry.minHeight !== undefined && !isPositiveInteger(entry.minHeight))
         addError(errors, `${path}.minHeight`, "minHeight 必须是正整数。");
-      if (entry.language !== undefined && typeof entry.language !== "string")
-        addError(errors, `${path}.language`, "language 必须是字符串。");
+      if (entry.maxBytes !== undefined && !isPositiveInteger(entry.maxBytes))
+        addError(errors, `${path}.maxBytes`, "maxBytes 必须是正整数。");
+      if (
+        entry.maxAspectRatio !== undefined &&
+        (!isFiniteNumber(entry.maxAspectRatio) || entry.maxAspectRatio < 1)
+      )
+        addError(errors, `${path}.maxAspectRatio`, "maxAspectRatio 必须是大于等于 1 的有限数字。");
+      if (entry.minChars !== undefined && !isPositiveInteger(entry.minChars))
+        addError(errors, `${path}.minChars`, "minChars 必须是正整数。");
+      if (entry.requireCaptions !== undefined && typeof entry.requireCaptions !== "boolean")
+        addError(errors, `${path}.requireCaptions`, "requireCaptions 必须是布尔值。");
+      if (entry.language !== undefined) {
+        if (typeof entry.language !== "string" || entry.language.trim() === "")
+          addError(errors, `${path}.language`, "language 必须是非空字符串。");
+        else if (entry.requireCaptions === false)
+          addError(errors, `${path}.language`, "requireCaptions=false 时不能声明 language。");
+      }
+      if (entry.tag !== undefined) {
+        if (typeof entry.tag !== "string" || entry.tag.trim() === "")
+          addError(errors, `${path}.tag`, "tag 必须是非空字符串。");
+      }
     });
   }
 
@@ -498,10 +552,11 @@ export function validateSwarmContract(raw: unknown): SwarmContract {
           addError(errors, path, "目标必须是对象。");
           return;
         }
-        if (!isNonEmptyString(entry.targetId)) addError(errors, `${path}.targetId`, "targetId 必须是非空字符串。");
-        else if (targetIds.has(entry.targetId.trim()))
+        if (!isLibraryKey(entry.targetId)) addError(errors, `${path}.targetId`, "targetId 必须是 1–200 字符且首尾无空白。");
+        else if (entry.targetId === "__global__") addError(errors, `${path}.targetId`, "targetId 不能使用保留键 __global__。");
+        else if (targetIds.has(entry.targetId))
           addError(errors, `${path}.targetId`, "targetId 在集合内必须唯一。");
-        else targetIds.add(entry.targetId.trim());
+        else targetIds.add(entry.targetId);
         if (!isNonEmptyString(entry.label)) addError(errors, `${path}.label`, "label 必须是非空字符串。");
         if (entry.context !== undefined) collectJsonErrors(entry.context, `${path}.context`, errors);
         if (entry.requiredDimensions !== undefined) {
@@ -512,10 +567,10 @@ export function validateSwarmContract(raw: unknown): SwarmContract {
             entry.requiredDimensions.forEach((dim, dimIndex) => {
               const dimPath = `${path}.requiredDimensions[${dimIndex}]`;
               if (!isNonEmptyString(dim)) addError(errors, dimPath, "维度 id 必须是非空字符串。");
-              else if (!dimensionIds.has(dim.trim()))
+              else if (!dimensionIds.has(dim))
                 addError(errors, dimPath, "requiredDimensions 必须是 coverageDimensions 的子集。");
-              else if (seen.has(dim.trim())) addError(errors, dimPath, "requiredDimensions 不能重复。");
-              else seen.add(dim.trim());
+              else if (seen.has(dim)) addError(errors, dimPath, "requiredDimensions 不能重复。");
+              else seen.add(dim);
             });
           }
         }
@@ -601,9 +656,15 @@ export function validateSwarmContract(raw: unknown): SwarmContract {
       kind: entry.kind,
       minCount: entry.minCount,
       dimensionId: entry.dimensionId,
+      ...(entry.maxCount !== undefined ? { maxCount: entry.maxCount } : {}),
       ...(entry.minWidth !== undefined ? { minWidth: entry.minWidth } : {}),
       ...(entry.minHeight !== undefined ? { minHeight: entry.minHeight } : {}),
-      ...(entry.language !== undefined ? { language: entry.language } : {}),
+      ...(entry.maxBytes !== undefined ? { maxBytes: entry.maxBytes } : {}),
+      ...(entry.maxAspectRatio !== undefined ? { maxAspectRatio: entry.maxAspectRatio } : {}),
+      ...(entry.minChars !== undefined ? { minChars: entry.minChars } : {}),
+      ...(entry.requireCaptions !== undefined ? { requireCaptions: entry.requireCaptions } : {}),
+      ...(entry.language !== undefined ? { language: entry.language.trim() } : {}),
+      ...(entry.tag !== undefined ? { tag: entry.tag.trim() } : {}),
     })),
     budget: {
       rounds: (input.budget as SwarmContract["budget"]).rounds,

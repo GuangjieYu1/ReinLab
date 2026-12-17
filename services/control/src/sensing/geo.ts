@@ -35,34 +35,68 @@ const wgs84Note = (provider: GeoProviderKind, rawCrs: CoordinateSystem): string 
     ? `${provider} 原始坐标为 GCJ-02，已在宿主机换算为 WGS84（迭代纠偏，米级误差）；返回的 at / geometry 均为 WGS84。`
     : `${provider} 直接返回 WGS84，未做偏移换算；返回的 at / geometry 均为 WGS84。`;
 
+export type PlacePrecision = "spot" | "poi" | "area";
+
 export type SensedPlaceHit = PlaceHit & {
   provider: GeoProviderKind;
   poiId: string | null;
+  district: string | null;
   rawAt: LngLat;
   rawCrs: CoordinateSystem;
+  rawDatum: CoordinateSystem;
+  rawCoords: LngLat;
   coordinateSystem: "WGS84";
+  at: LngLat;
   wgs84: LngLat;
+  precision: PlacePrecision;
   coordinateNote: string;
   queriedAt: string;
 };
+
+function precisionFor(
+  raw: Record<string, unknown>,
+  provider: GeoProviderKind,
+  poiId: string | null,
+): PlacePrecision {
+  const explicit = raw.precision;
+  if (explicit === "spot" || explicit === "poi" || explicit === "area") return explicit;
+  if (raw.spot === true) return "spot";
+  if (provider === "amap") return poiId ? "poi" : "area";
+  // ORS / 地理编码返回的是粗中心，不能证明点精度时按 area。
+  return "area";
+}
 
 /** 只读地点搜索：保留原始坐标与 WGS84 换算值，带 provider、POI ID 与查询时间。 */
 export async function searchPlaces(input: Parameters<typeof baseSearchPlaces>[0]): Promise<SensedPlaceHit[]> {
   const queriedAt = new Date().toISOString();
   const hits = await baseSearchPlaces(input);
   return hits.map((hit) => {
+    const rawHit = hit as unknown as Record<string, unknown>;
     const provider: GeoProviderKind =
       hit.provider ?? (hit.source?.name?.includes("高德") ? "amap" : "ors");
     const rawCrs: CoordinateSystem = hit.rawCrs ?? (provider === "amap" ? "GCJ-02" : "WGS84");
-    const rawAt: LngLat = hit.rawAt ?? (provider === "amap" ? wgs84ToGcj02(hit.at) : hit.at);
+    // 高德：保留 provider 给的 rawAt 与已换算 hit.at，绝不二次偏移或反推原值。
+    const rawAt: LngLat = hit.rawAt ?? hit.at;
+    const poiId = hit.poiId ?? null;
+    const districtRaw = rawHit.district ?? rawHit.adname ?? rawHit.administrativeArea ?? null;
+    const district =
+      districtRaw === null || districtRaw === undefined || String(districtRaw).trim() === ""
+        ? null
+        : String(districtRaw).trim();
+    const wgs84 = hit.at;
     return {
       ...hit,
       provider,
-      poiId: hit.poiId ?? null,
+      poiId,
+      district,
+      at: hit.at,
       rawAt,
       rawCrs,
+      rawDatum: rawCrs,
+      rawCoords: rawAt,
       coordinateSystem: "WGS84",
-      wgs84: hit.at,
+      wgs84,
+      precision: precisionFor(rawHit, provider, poiId),
       coordinateNote: wgs84Note(provider, rawCrs),
       queriedAt: hit.queriedAt ?? queriedAt,
     };

@@ -228,6 +228,7 @@ const normalizeEvidenceEntry = (entry: Record<string, unknown>): Record<string, 
     ["probeId", "probe_id"],
     ["sourceLevel", "source_level"],
     ["sourceCriterion", "source_criterion"],
+    ["sourceTier", "source_tier"],
     ["observedAt", "observed_at"],
   ];
   for (const [camel, snake] of aliases)
@@ -249,6 +250,23 @@ const normalizeAliasFields = (
   return out;
 };
 const normalizeProbeInput = (raw: Record<string, unknown>): ProbeAssetInput => {
+  for (const key of [
+    "ruleVersion",
+    "rule_version",
+    "storageKey",
+    "storage_key",
+    "bytes",
+    "bytes_base64",
+    "bytesBase64",
+    "base64",
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined)
+      throw new ApiFailure("PROBE_INPUT_INVALID", 422, `探针不接受 ${key} 注入。`, {
+        path: key,
+        reasonCode: "probe_input_conflict",
+        errors: [{ path: key, message: `探针不接受 ${key} 注入。` }],
+      });
+  }
   const out: Record<string, unknown> = { ...raw };
   for (const key of [
     "member",
@@ -260,18 +278,33 @@ const normalizeProbeInput = (raw: Record<string, unknown>): ProbeAssetInput => {
     "session_id",
     "taskId",
     "task_id",
+    "storageKey",
+    "storage_key",
+    "ruleVersion",
+    "rule_version",
+    "bytes",
+    "bytes_base64",
+    "bytesBase64",
+    "base64",
   ])
     delete out[key];
   const aliases: Array<[string, string]> = [
     ["targetKey", "target_key"],
     ["requirementId", "requirement_id"],
-    ["ruleVersion", "rule_version"],
+    ["dimensionId", "dimension_id"],
     ["fieldPath", "field_path"],
     ["docId", "doc_id"],
     ["sourceUrl", "source_url"],
     ["allowNetwork", "allow_network"],
     ["minWidth", "min_width"],
     ["minHeight", "min_height"],
+    ["maxBytes", "max_bytes"],
+    ["maxAspectRatio", "max_aspect_ratio"],
+    ["minChars", "min_chars"],
+    ["maxCount", "max_count"],
+    ["requireCaptions", "require_captions"],
+    ["pageUrl", "page_url"],
+    ["pageTitle", "page_title"],
     ["placeReceiptId", "place_receipt_id"],
     ["geoReceiptId", "geo_receipt_id"],
     ["poiId", "poi_id"],
@@ -285,14 +318,11 @@ const normalizeProbeInput = (raw: Record<string, unknown>): ProbeAssetInput => {
   ];
   for (const [camel, snake] of aliases)
     if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
-  const rawBytes = out.bytes;
-  if (typeof rawBytes === "string") {
-    const encoded = firstString(out.bytes_base64, out.bytesBase64, out.base64);
-    if (encoded) out.bytes = Buffer.from(encoded, "base64");
-    else delete out.bytes;
-  } else if (rawBytes !== undefined && !Buffer.isBuffer(rawBytes)) {
-    delete out.bytes;
-  }
+  delete out.bytes;
+  delete out.storageKey;
+  delete out.ruleVersion;
+  delete out.taskId;
+  delete out.task_id;
   return out as ProbeAssetInput;
 };
 
@@ -587,6 +617,12 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
                     ),
                   }
                 : {}),
+              ...(firstString(args.probeId, args.probe_id)
+                ? { probeId: firstString(args.probeId, args.probe_id) }
+                : {}),
+              ...(firstString(args.sidecar)
+                ? { sidecar: firstString(args.sidecar) }
+                : {}),
             });
           case "doc_grep":
             return bus.grepDoc({
@@ -814,6 +850,7 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
           ["probeId", "probe_id"],
           ["sourceLevel", "source_level"],
           ["sourceCriterion", "source_criterion"],
+          ["sourceTier", "source_tier"],
           ["observedAt", "observed_at"],
         ]);
         const claim = args.claim && typeof args.claim === "object" ? (args.claim as Record<string, unknown>) : {};
@@ -833,20 +870,11 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
       }
       // v2 资产探针：按已鉴权成员上下文走共享 SensingBus。
       if (call.tool === "probe") {
-        let context: SensingContext | undefined;
-        try {
-          const candidate =
-            typeof call.member === "string" && call.member.trim()
-              ? call.member
-              : typeof call.args?.member === "string"
-                ? call.args.member
-                : "";
-          if (candidate.trim()) context = sensingContextFromCall(call);
-        } catch {
-          context = undefined;
-        }
-        const runProbe = () => swarm.probeAsset(call.account, call.run, call.args);
-        return context ? withSensingContext(context, runProbe) : runProbe();
+        const context = sensingContextFromCall(call);
+        const normalized = normalizeProbeInput(recordOf(call.args) ?? {});
+        return withSensingContext(context, () =>
+          swarm.probeAsset(call.account, call.run, normalized),
+        );
       }
       if (call.tool === "deliver")
         return swarm.deliverContractResult(call.account, call.run, call.args);

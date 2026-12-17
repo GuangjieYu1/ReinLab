@@ -2341,3 +2341,124 @@ it("第二批签核：Critic 提出反例时按 conflicting 保留冲突双方�
   }
 }, 120_000);
 
+
+
+it("第三批 Preflight：readable_webpage 受控实读、挑战/登录/正文阈值与标题偏移", async () => {
+  const pages: Record<string, { status: number; headers: Record<string, string>; bytes: Buffer }> = {
+    "https://example.com/ok": {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from(
+        "<html><head><title>测试网页</title></head><body><h1>中文标题 😀</h1><p>这是一段足够长的正文内容，用来验证网页正文清洗与标题字符偏移都按 UTF-16 计算。</p><h2>中文标题 😀</h2><p>重复标题按行区分，正文仍然超过最小字数要求。</p></body></html>",
+        "utf8",
+      ),
+    },
+    "https://example.com/short": {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body><h1>短</h1><p>太短</p></body></html>", "utf8"),
+    },
+    "https://example.com/captcha": {
+      status: 403,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body>请完成验证码验证后继续访问</body></html>", "utf8"),
+    },
+    "https://example.com/login": {
+      status: 401,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body>请登录后查看全文</body></html>", "utf8"),
+    },
+  };
+  const { f, swarm, runId, home } = await setupV2Sensing({
+    preflight: {
+      fetch: async (url) => {
+        const page = pages[url];
+        if (!page) throw new Error(`unexpected fetch ${url}`);
+        return {
+          status: page.status,
+          headers: page.headers,
+          bytes: page.bytes,
+          finalUrl: url,
+          chain: [{ url, status: page.status }],
+        };
+      },
+      storeAsset: async (_account, _runId, bytes, opts) => ({
+        hash: createHash("sha256").update(bytes).digest("hex"),
+        storageKey: "test/" + createHash("sha256").update(bytes).digest("hex").slice(0, 16) + "." + (opts?.ext ?? "bin"),
+        mimeType: opts?.mimeType ?? "application/octet-stream",
+        bytes: bytes.length,
+      }),
+    },
+  });
+  try {
+    const contractRow = await f.admin.query(
+      "select contract from swarm_run where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    const contract = {
+      ...contractRow.rows[0].contract,
+      assetRequirements: [
+        { id: "web", kind: "readable_webpage", dimensionId: "original", minCount: 1, minChars: 20 },
+      ],
+    };
+    await f.admin.query(
+      "update swarm_run set contract=$3::jsonb where account_id=$1 and run_id=$2",
+      [f.account, runId, JSON.stringify(contract)],
+    );
+    const ok = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/ok",
+    });
+    expect(ok).toMatchObject({ passed: true });
+    const measurements = (ok as any).measurements;
+    expect(measurements.kind).toBe("readable_webpage");
+    expect(measurements.title).toBe("测试网页");
+    expect(measurements.charCount).toBeGreaterThanOrEqual(20);
+    const headings = measurements.headings as Array<any>;
+    expect(headings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ title: "中文标题 😀", level: 1 }),
+        expect.objectContaining({ title: "中文标题 😀", level: 2 }),
+      ]),
+    );
+    // 重复标题按行区分，字符偏移按最终 Markdown 的 UTF-16 单元递增。
+    expect(headings.length).toBeGreaterThanOrEqual(2);
+    expect(headings[0].charOffset).toBeGreaterThanOrEqual(0);
+    expect(headings[1].charOffset).toBeGreaterThan(headings[0].charOffset);
+    expect(headings[0].line).not.toBe(headings[1].line);
+    // 落库的探针记录保留完整 ProbeFiles；工具返回体脱敏掉内部存储键。
+    const stored = await f.admin.query(
+      "select measurements from swarm_probe where account_id=$1 and run_id=$2 order by observed_at desc limit 1",
+      [f.account, runId],
+    );
+    const storedFiles = stored.rows[0]?.measurements?.files;
+    expect(storedFiles?.primary?.storageKey).toBeTruthy();
+    expect(storedFiles?.sidecars?.["content.md"]?.storageKey).toBeTruthy();
+    expect(storedFiles?.sidecars?.headings?.storageKey).toBeTruthy();
+    expect(measurements.files?.primary?.hash).toBe(storedFiles.primary.hash);
+    expect(measurements.files?.primary?.storageKey).toBeUndefined();
+
+    const short = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/short",
+    });
+    expect(short).toMatchObject({ passed: false, reason: "content_too_short" });
+    const captcha = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/captcha",
+    });
+    expect(captcha, JSON.stringify(captcha)).toMatchObject({ passed: false, reason: "captcha_blocked" });
+    const login = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/login",
+    });
+    expect(login).toMatchObject({ passed: false, reason: "login_required" });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await f.close();
+  }
+}, 120_000);

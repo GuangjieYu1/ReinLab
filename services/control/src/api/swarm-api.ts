@@ -6,6 +6,11 @@ import { createDossier } from "../dossier/service";
 import { mutate, type ApiEnv } from "./context";
 import type { Database } from "../db/database";
 import type { SwarmService } from "../swarm/service";
+import {
+  getDeliveryArchiveState,
+  openPackItem,
+  readManifest,
+} from "../swarm/archive";
 
 const uuid = z.string().uuid();
 
@@ -122,7 +127,7 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
     if (!Number.isSafeInteger(after) || after < 0)
       throw new ApiFailure("INVALID_CURSOR", 400, "游标无效。");
     const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 200), 1), 500);
-    return c.json(await swarm.timeline(account, runId, after, limit));
+    return c.json(await swarm.timeline(account, runId, after, limit, { readOnly: true }));
   });
 
   // 结论详情：从结论一路追到证据、任务和队员（契约 §2 阶段 2）。
@@ -215,11 +220,118 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
     return c.json(await swarm.evidenceDetail(account, runId, evidenceId));
   });
 
-  // 阶段结果：核实没接通，verified 为空，候选放 unverified。
+  const querySingle = (c: { req: { url: string } }, key: string): string | undefined => {
+    const vals = new URL(c.req.url).searchParams.getAll(key);
+    if (vals.length > 1) throw new ApiFailure("INVALID_INPUT", 400, `查询参数 ${key} 只能出现一次。`);
+    return vals[0];
+  };
+
+  // 阶段结果：有发布版取最新 published，显式 ?version=N 精确取冻结版。
   app.get("/v1/swarm/runs/:id/report", async (c) => {
     const account = c.get("accountId");
     const runId = runIdOf(c);
-    return c.json(await swarm.report(account, runId, { readOnly: true }));
+    const versionRaw = querySingle(c, "version");
+    let version: number | undefined;
+    if (versionRaw !== undefined) {
+      if (!/^[1-9]\d{0,8}$/.test(versionRaw))
+        throw new ApiFailure("INVALID_INPUT", 400, "报告版本号无效。");
+      version = Number(versionRaw);
+      if (!Number.isSafeInteger(version) || version < 1)
+        throw new ApiFailure("INVALID_INPUT", 400, "报告版本号无效。");
+    }
+    return c.json(
+      await swarm.report(account, runId, {
+        readOnly: true,
+        ...(version !== undefined ? { version } : {}),
+      }),
+    );
+  });
+
+  app.get("/v1/swarm/runs/:id/evidence-packs/:version", async (c) => {
+    const account = c.get("accountId");
+    const runId = runIdOf(c);
+    const versionRaw = c.req.param("version");
+    if (!/^[1-9]\d{0,8}$/.test(versionRaw))
+      throw new ApiFailure("INVALID_INPUT", 400, "证据包版本号无效。");
+    const version = Number(versionRaw);
+    if (!Number.isSafeInteger(version) || version < 1)
+      throw new ApiFailure("INVALID_INPUT", 400, "证据包版本号无效。");
+    const archiveState = await getDeliveryArchiveState(account, runId, version).catch(() => null);
+    if (archiveState !== "published")
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "证据包不存在或尚未发布。");
+    try {
+      const manifest = await readManifest({ account, runId, version });
+      return c.json(manifest);
+    } catch (error) {
+      if (error instanceof ApiFailure) {
+        if (error.code === "ARCHIVE_MANIFEST_INVALID" || error.code === "PACK_MANIFEST_MISSING")
+          throw new ApiFailure("ARCHIVE_CORRUPT", 503, error.message);
+        if (["PACK_NOT_FOUND", "ARCHIVE_MISSING"].includes(error.code))
+          throw new ApiFailure("PACK_NOT_FOUND", 404, "证据包不存在。");
+      }
+      throw error;
+    }
+  });
+
+  app.get("/v1/swarm/runs/:id/evidence-packs/:version/items/:itemId", async (c) => {
+    const account = c.get("accountId");
+    const runId = runIdOf(c);
+    const versionRaw = c.req.param("version");
+    if (!/^[1-9]\d{0,8}$/.test(versionRaw))
+      throw new ApiFailure("INVALID_INPUT", 400, "证据包版本号无效。");
+    const version = Number(versionRaw);
+    if (!Number.isSafeInteger(version) || version < 1)
+      throw new ApiFailure("INVALID_INPUT", 400, "证据包版本号无效。");
+    const itemId = c.req.param("itemId");
+    if (!/^[0-9a-f]{64}$/.test(itemId))
+      throw new ApiFailure("INVALID_INPUT", 400, "条目编号无效。");
+    const sidecarRaw = querySingle(c, "sidecar");
+    const allowedSidecars = new Set([
+      "toc",
+      "pages.jsonl",
+      "meta",
+      "tree",
+      "snippets",
+      "transcript",
+      "content.md",
+      "headings",
+    ]);
+    if (sidecarRaw !== undefined && !allowedSidecars.has(sidecarRaw))
+      throw new ApiFailure("INVALID_INPUT", 400, "sidecar 参数无效。");
+    const archiveState = await getDeliveryArchiveState(account, runId, version).catch(() => null);
+    if (archiveState !== "published")
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "证据包不存在或尚未发布。");
+    let opened: Awaited<ReturnType<typeof openPackItem>>;
+    try {
+      opened = await openPackItem(
+        { account, runId, version },
+        itemId,
+        sidecarRaw as never | undefined,
+      );
+    } catch (error) {
+      if (error instanceof ApiFailure) {
+        if (error.code === "ARCHIVE_CORRUPT") throw error;
+        if (["PACK_ITEM_NOT_FOUND", "PACK_NOT_FOUND", "ARCHIVE_MISSING"].includes(error.code))
+          throw new ApiFailure("PACK_ITEM_NOT_FOUND", 404, "证据包条目不存在。");
+      }
+      throw error;
+    }
+    const safeName = sidecarRaw ? `${itemId}-${sidecarRaw.replace(/[^A-Za-z0-9._-]/g, "_")}` : itemId;
+    const abort = () => {
+      void opened.body.cancel().catch(() => undefined);
+    };
+    c.req.raw.signal.addEventListener("abort", abort, { once: true });
+    return new Response(opened.body, {
+      status: 200,
+      headers: {
+        "content-type": opened.mime,
+        "content-length": String(opened.bytes),
+        etag: `"${opened.sha256}"`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=0, no-store",
+        "content-disposition": `inline; filename="${safeName}"`,
+      },
+    });
   });
 
   app.get("/v1/swarm/runs/:id/members/:memberId/log", async (c) => {
@@ -231,7 +343,7 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
     const after = Number(c.req.query("after") ?? 0);
     if (!Number.isSafeInteger(after) || after < 0)
       throw new ApiFailure("INVALID_CURSOR", 400, "游标无效。");
-    return c.json(await swarm.memberLog(account, runId, memberId, after));
+    return c.json(await swarm.memberLog(account, runId, memberId, after, { readOnly: true }));
   });
 
   app.post("/v1/swarm/runs/:id/posts", async (c) => {
@@ -314,7 +426,27 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
               }
               const run = await swarm.run(account, runId);
               if (["done", "partial", "unresolved", "cancelled", "failed"].includes(run.state) && !events.length) {
-                push(`data: ${JSON.stringify({ done: true, state: run.state })}\n\n`);
+                const archive = await db
+                  .withAccountSnapshot(account, async (client) => {
+                    const row = (
+                      await client.query(
+                        `select archive_state from swarm_delivery
+                          where account_id=$1 and run_id=$2
+                          order by version desc limit 1`,
+                        [account, runId],
+                      )
+                    ).rows[0] as { archive_state?: string } | undefined;
+                    return row?.archive_state ?? null;
+                  })
+                  .catch(() => null);
+                if (archive === "pending") return; // 等发布完成/失败后再收流
+                push(
+                  `data: ${JSON.stringify({
+                    done: true,
+                    state: run.state,
+                    ...(archive ? { archiveState: archive } : {}),
+                  })}\n\n`,
+                );
                 finish();
                 return;
               }

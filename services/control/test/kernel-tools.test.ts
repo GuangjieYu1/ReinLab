@@ -701,8 +701,8 @@ describe("群研共用感知工具与权限边界", () => {
       "research_probe_asset",
     ])
       expect(plugin, `swarm 插件缺少工具 ${name}`).toContain(`name: "${name}"`);
-    expect(plugin).toContain('sensingTools(call, "lead")');
-    expect(plugin).toContain("sensingTools(call, memberName)");
+    expect(plugin).toContain('sensingTools(callForMember, "lead")');
+    expect(plugin).toContain("sensingTools(callForMember, memberName)");
     expect(plugin).not.toContain('name: "explore_ops"');
 
     const writes = new Map<string, string>();
@@ -734,3 +734,139 @@ describe("群研共用感知工具与权限边界", () => {
   });
 });
 
+
+
+describe("第三批：Lead 专有工具与探针同门禁", () => {
+  it("coverage/status/narrative/deliver 只给已核验 Lead，成员冒用与省略均拒绝", async () => {
+    const dispatch = vi.fn(async () => ({ ok: true }));
+    const { app } = build(dispatch);
+    const run = await swarmRunWithMembers([
+      { id: "critic", role: "critic", sessionId: "sess-critic" },
+      { id: "r1-scout", role: "researcher", routeId: "r1", sessionId: "sess-r1" },
+    ]);
+    for (const tool of ["coverage", "status", "narrative", "deliver"]) {
+      const omitted = await call(
+        app,
+        { server: "swarm", tool, args: {} },
+        run.token,
+      );
+      expect(omitted.status).toBe(403);
+      expect(omitted.body).toMatchObject({ code: "KERNEL_LEAD_ONLY" });
+      const spoofed = await call(
+        app,
+        {
+          server: "swarm",
+          tool,
+          args: { member: "critic", role: "lead", sessionId: "sess-critic" },
+        },
+        run.token,
+      );
+      expect(spoofed.status).toBe(403);
+      expect(spoofed.body).toMatchObject({ code: "KERNEL_LEAD_ONLY" });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    const allowed = await call(
+      app,
+      {
+        server: "swarm",
+        tool: "coverage",
+        args: { member: "lead", sessionId: "sess-lead" },
+      },
+      run.token,
+    );
+    expect(allowed.status).toBe(200);
+    expect(dispatch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        server: "swarm",
+        tool: "coverage",
+        member: "lead",
+        role: "lead",
+        sessionId: "sess-lead",
+      }),
+    );
+  });
+
+  it("swarm.probe 与 sensing.probe_asset 同门禁：冒用、跨路线与省略都拒绝，任务绑定透传", async () => {
+    const dispatch = vi.fn(async () => ({ ok: true }));
+    const { app } = build(dispatch);
+    const run = await swarmRunWithMembers([
+      { id: "r1-scout", role: "researcher", routeId: "r1", sessionId: "sess-r1" },
+      { id: "critic", role: "critic", sessionId: "sess-critic" },
+    ]);
+    const entries = [
+      { server: "swarm", tool: "probe" },
+      { server: "sensing", tool: "probe_asset" },
+    ];
+    for (const entry of entries) {
+      const omitted = await call(app, { ...entry, args: { kind: "url", url: "https://example.com" } }, run.token);
+      expect(omitted.status, JSON.stringify({ entry, body: omitted.body })).toBe(403);
+      expect(omitted.body).toMatchObject({ code: "KERNEL_MEMBER_REQUIRED" });
+
+      // 冒用 critic 的名字但带 r1-scout 会话：拒绝。
+      const spoof = await call(
+        app,
+        {
+          ...entry,
+          args: {
+            kind: "url",
+            url: "https://example.com",
+            member: "critic",
+            sessionId: "sess-r1",
+          },
+        },
+        run.token,
+      );
+      expect(spoof.status).toBe(403);
+      expect(spoof.body).toMatchObject({ code: "KERNEL_MEMBER_SESSION_MISMATCH" });
+
+      // 跨路线：r1 的成员带 r2 的 route_id 被拒。
+      const cross = await call(
+        app,
+        {
+          ...entry,
+          args: {
+            kind: "url",
+            url: "https://example.com",
+            member: "r1-scout",
+            route_id: "r2",
+          },
+        },
+        run.token,
+      );
+      expect(cross.status).toBe(403);
+      expect(cross.body).toMatchObject({ code: "KERNEL_ROUTE_FORBIDDEN" });
+
+      // 合法调用：上下文按登记身份与任务绑定，args 自报 role 被清除。
+      const ok = await call(
+        app,
+        {
+          ...entry,
+          args: {
+            kind: "readable_webpage",
+            url: "https://example.com/page",
+            member: "r1-scout",
+            task_id: "task-9",
+            role: "lead",
+            route_id: "r1",
+          },
+        },
+        run.token,
+      );
+      expect(ok.status).toBe(200);
+      expect(dispatch).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          server: entry.server,
+          tool: entry.tool,
+          member: "r1-scout",
+          role: "researcher",
+          routeId: "r1",
+          taskId: "task-9",
+          sessionId: "sess-r1",
+        }),
+      );
+      const lastArgs = (dispatch.mock.lastCall?.[0] as any)?.args;
+      expect(lastArgs.member).toBe("r1-scout");
+      expect(lastArgs.role).toBeUndefined();
+    }
+  });
+});

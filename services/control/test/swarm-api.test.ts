@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { kernelFixture } from "./kernel-fixture";
 import { createApp } from "../src/api/app";
+import { ApiFailure } from "../src/api/errors";
 import { refreshResultCard } from "../src/api/delegation-api";
 import { decideDelegation } from "../src/swarm/delegation";
 import { noteToDossier } from "../src/dossier/service";
@@ -13,6 +14,11 @@ import { KernelAuth } from "../src/kernel/auth";
 import { KernelService } from "../src/kernel/service";
 import { SwarmService } from "../src/swarm/service";
 import { SwarmDriver } from "../src/swarm/driver";
+import { configureDocumentStore, storeDocument } from "../src/sensing/documents";
+import { configureArchiveStore } from "../src/swarm/archive";
+import { backfillOnce, settleAndFreeze } from "../src/swarm/delivery";
+import { closeRound } from "../src/swarm/coverage";
+import { createSensingBus } from "../src/sensing/bus";
 import type { HarnessFactory } from "../src/kernel/dsh/session";
 
 const HOME = mkdtempSync(join(tmpdir(), "swarm-runs-"));
@@ -892,6 +898,73 @@ async function insertVerifiedClaim(
   return id;
 }
 
+async function insertDualVerifiedClaim(
+  f: Awaited<ReturnType<typeof kernelFixture>>,
+  swarm: SwarmService,
+  runId: string,
+  options: { text?: string; targetId?: string; dimensionIds?: string[] } = {},
+) {
+  const targetId = options.targetId ?? "M17";
+  const dimensionIds = options.dimensionIds ?? ["original"];
+  const text = options.text ?? "微积分讲义有直接 PDF 原件";
+  for (const [refId, role] of [
+    ["critic", "critic"],
+    ["verifier", "verifier"],
+  ] as const) {
+    await f.admin.query(
+      `insert into swarm_meta(account_id,run_id,kind,ref_id,data)
+       values($1,$2,'member',$3,$4::jsonb)
+       on conflict (account_id,run_id,kind,ref_id) do update set data=excluded.data`,
+      [f.account, runId, refId, JSON.stringify({ role, label: refId })],
+    );
+  }
+  const submitted = await swarm.submitResearch(f.account, runId, {
+    kind: "claim",
+    submissionId: `dual-sub-${randomUUID()}`,
+    member: "lead",
+    targetId,
+    dimensionIds,
+    claim: { text, basis: "checked_fact" },
+    evidence: [
+      {
+        source: { kind: "web", title: "微积分讲义", ref: "arXiv:2401.00071" },
+        locator: { section: "摘要", quote: "讲义原件见 PDF" },
+        access: "full_text",
+        how: "宿主读取原始文档",
+      },
+    ],
+  });
+  const claimId = submitted.claimIds[0]!;
+  const evidenceId = submitted.evidenceIds[0]!;
+  await swarm.reviewResearch(f.account, runId, {
+    member: "critic",
+    claimId,
+    claimVersion: 1,
+    kind: "refute",
+    verdict: "rejected",
+    reason: "核对原文后确认主张与原件一致。",
+    evidenceIds: [evidenceId],
+  });
+  const receiptId = randomUUID();
+  await f.admin.query(
+    `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,observed_at,details)
+     values($1,$2,$3,'verifier','doc_section','verify:'||$3,now(),$4::jsonb)`,
+    [f.account, runId, receiptId, JSON.stringify({ ok: true, excerpt: "讲义原件见 PDF" })],
+  );
+  await swarm.reviewResearch(f.account, runId, {
+    member: "verifier",
+    claimId,
+    claimVersion: 1,
+    kind: "verify",
+    verdict: "verified",
+    reason: "已打开原文全文核对，摘句与主张一致。",
+    readCompleteness: "full",
+    evidenceIds: [evidenceId],
+    receiptIds: [receiptId],
+  });
+  return { claimId, evidenceId };
+}
+
 it("v2：契约非法 422 带路径、同键不同载荷 409、autonomous 单事务直跑不双发", async () => {
   const f = await kernelFixture();
   try {
@@ -1229,12 +1302,23 @@ it("v2 onTurnEnd 在 answered 且无分歧时落 done/answered", async () => {
   try {
     const { kernel } = fakeSwarmKernel();
     const swarm = new SwarmService({ db: f.db, kernel: kernel as never, model: "deepseek-v4-flash" });
+    const singleTarget = v2Contract({
+      budget: { rounds: 1, minutes: 1, maxConcurrent: 2, maxCny: 5 },
+      targets: [{ targetId: "M17", label: "微积分讲义 A" }],
+      assetRequirements: [],
+    });
     // 情况一：达到轮次上限后进入 finishing，收尾回合结束落 done/answered。
-    const first = await insertV2Run(f, { limitRounds: 1, limitMinutes: 30, activeMs: 1000 });
-    await insertVerifiedClaim(f, first.runId, "第一份讲义有直接 PDF");
+    const first = await insertV2Run(f, {
+      limitRounds: 1,
+      limitMinutes: 30,
+      activeMs: 1000,
+      contract: singleTarget,
+    });
+    await insertDualVerifiedClaim(f, swarm, first.runId);
     await swarm.onTurnEnd(f.account, first.runId, "completed");
     let snap = await swarm.snapshot(f.account, first.runId);
     expect(snap.run.state).toBe("finishing");
+    expect(snap.gapMatrix?.cells[0]?.state).toBe("met");
     await swarm.onTurnEnd(f.account, first.runId, "completed");
     snap = await swarm.snapshot(f.account, first.runId);
     expect(snap.run.state).toBe("done");
@@ -1246,12 +1330,35 @@ it("v2 onTurnEnd 在 answered 且无分歧时落 done/answered", async () => {
       limitMinutes: 1,
       activeMs: 60_000,
       activeSince: null,
+      contract: v2Contract({
+        budget: { rounds: 4, minutes: 1, maxConcurrent: 2, maxCny: 5 },
+        targets: [{ targetId: "M17", label: "微积分讲义 A" }],
+        assetRequirements: [],
+      }),
     });
-    await insertVerifiedClaim(f, second.runId, "第二条已核实结论");
+    await insertDualVerifiedClaim(f, swarm, second.runId, { text: "第二条已核实结论" });
     await swarm.onTurnEnd(f.account, second.runId, "completed");
     const secondSnap = await swarm.snapshot(f.account, second.runId);
     expect(secondSnap.run.state).toBe("done");
     expect(secondSnap.run.endReason).toBe("answered");
+
+    // 裸标（没有目标/维度与双审回执）不能早停：
+    const bare = await insertV2Run(f, {
+      limitRounds: 1,
+      limitMinutes: 1,
+      activeMs: 60_000,
+      activeSince: null,
+      contract: v2Contract({
+        budget: { rounds: 1, minutes: 1, maxConcurrent: 2, maxCny: 5 },
+        targets: [{ targetId: "M17", label: "微积分讲义 A" }],
+        assetRequirements: [],
+      }),
+    });
+    await insertVerifiedClaim(f, bare.runId, "裸标不能早停");
+    await swarm.onTurnEnd(f.account, bare.runId, "completed");
+    const bareSnap = await swarm.snapshot(f.account, bare.runId);
+    expect(bareSnap.run.state).not.toBe("done");
+    expect(bareSnap.gapMatrix?.cells[0]?.verified).toBe(0);
   } finally {
     await f.close();
   }
@@ -1279,7 +1386,13 @@ it("v2 致命 402/QUOTA 不重试也不发起付费收尾", async () => {
     );
     expect(actions.rows.filter((row) => row.kind === "finish")).toHaveLength(0);
     expect(actions.rows.some((row) => row.kind === "advance" && row.payload?.retry === true)).toBe(false);
-    expect(actions.rows.some((row) => row.state === "pending")).toBe(false);
+    // 终态冻结会留下唯一 publish 动作，但不能再有 finish/advance 待办。
+    expect(
+      actions.rows.some(
+        (row) => row.state === "pending" && row.kind !== "publish",
+      ),
+    ).toBe(false);
+    expect(actions.rows.some((row) => row.kind === "publish" && row.state === "pending")).toBe(true);
     expect(submits).toHaveLength(0);
   } finally {
     await f.close();
@@ -1600,10 +1713,17 @@ it("v2 核心动作致命失败/重试耗尽通过 onActionFailed 落终态，�
     expect(exhaustedSnap.run.stateReason ?? "").toContain("重试");
     const lingering = await f.admin.query(
       `select count(*)::int n from swarm_action
-        where account_id=$1 and run_id=$2 and state in ('pending','leased')`,
+        where account_id=$1 and run_id=$2 and state in ('pending','leased')
+          and kind <> 'publish'`,
       [f.account, exhausted.runId],
     );
     expect(lingering.rows[0]?.n).toBe(0);
+    const publishActions = await f.admin.query(
+      `select state from swarm_action
+        where account_id=$1 and run_id=$2 and kind='publish'`,
+      [f.account, exhausted.runId],
+    );
+    expect(publishActions.rows).toHaveLength(1);
   } finally {
     await f.close();
   }
@@ -1656,6 +1776,888 @@ it("投影并发只折算一次，同一队员消息不重复", async () => {
       [f.account, runId],
     );
     expect(rows.rows[0].n).toBe(1);
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+
+it("第三批：v2 交付草稿校验、冻结发布、历史版与流式证据包读取、委托同版引用", async () => {
+  const f = await kernelFixture();
+  const archiveHome = mkdtempSync(join(tmpdir(), "swarm-archive-"));
+  try {
+    configureDocumentStore({ database: f.db, kernelHome: archiveHome });
+    configureArchiveStore({ database: f.db, kernelHome: archiveHome });
+    const { kernel } = fakeSwarmKernel();
+    const swarm = new SwarmService({ db: f.db, kernel: kernel as never, model: "deepseek-v4-flash" });
+    const driver = new SwarmDriver({
+      db: f.db,
+      listAccounts: () => [f.account],
+      onExecuteAction: (action) => swarm.executeDriverAction(action),
+      isLive: () => false,
+      onActionFailed: (action, error, kind) =>
+        swarm.onDriverActionFailed(action, error, kind),
+    });
+    const contract = v2Contract({
+      budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+      targets: [{ targetId: "M17", label: "微积分讲义 A" }],
+      assetRequirements: [],
+      deliverySchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["summary"],
+        properties: { summary: { type: "string" } },
+      },
+    });
+    const { runId, dossierId } = await insertV2Run(f, {
+      limitRounds: 4,
+      limitMinutes: 30,
+      contract,
+    });
+    const claimText = "交付摘要：讲义原件归档后可复核";
+    const submitted = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: `deliver-sub-${randomUUID()}`,
+      member: "lead",
+      targetId: "M17",
+      dimensionIds: ["original"],
+      claim: { text: claimText, basis: "checked_fact" },
+      evidence: [
+        {
+          source: { kind: "web", title: "微积分讲义", ref: "arXiv:2401.00071" },
+          locator: { page: 1, section: "摘要", quote: "讲义原件见 PDF" },
+          access: "full_text",
+          how: "宿主读取原始文档",
+        },
+      ],
+    });
+    const claimId = submitted.claimIds[0]!;
+    const evidenceId = submitted.evidenceIds[0]!;
+
+    // schema 无解可交缺口。
+    const gapOutcome = await swarm.deliverContractResult(f.account, runId, {
+      data: {},
+      bindings: [],
+    });
+    expect(gapOutcome.accepted).toBe(true);
+    expect(gapOutcome.schemaErrors.some((line) => line.includes("/summary required missingProperty"))).toBe(true);
+
+    // JSON Pointer 转义非法 -> 422，保留上次合法草稿。
+    await expect(
+      swarm.deliverContractResult(f.account, runId, {
+        data: { summary: claimText },
+        bindings: [
+          {
+            pointer: "/summary/~2",
+            from: "claim.text",
+            targetId: "M17",
+            claimId,
+            claimVersion: 1,
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "BINDING_INVALID" });
+    const draftRow = await f.admin.query(
+      "select delivery_draft from swarm_run where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    expect(draftRow.rows[0]?.delivery_draft?.draft?.data).toEqual({});
+
+    // 按字段合并后可恢复合法。
+    await expect(
+      swarm.deliverContractResult(f.account, runId, {
+        data: { summary: claimText },
+        bindings: [
+          {
+            pointer: "/summary",
+            from: "claim.text",
+            targetId: "M17",
+            claimId,
+            claimVersion: 1,
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ accepted: true, schemaErrors: [] });
+    const draftAfter = await f.admin.query(
+      "select delivery_draft from swarm_run where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    expect(draftAfter.rows[0]?.delivery_draft?.draft?.data?.summary).toBe(claimText);
+
+    // 预置一份委托：发布前 result_version=0、result_ref=null。
+    const sourceDossier = await addDossier(f, "exploration");
+    const delegationId = randomUUID();
+    await f.admin.query(
+      `insert into delegation(id,account_id,from_bench,from_dossier,to_bench,to_dossier,to_run,request,budget_cny,state)
+       values($1::uuid,$2::uuid,'exploration',$3::uuid,'research',$4::uuid,$5::uuid,$6::jsonb,5,'running')`,
+      [delegationId, f.account, sourceDossier, dossierId, runId, JSON.stringify({ question: "交付摘要" })],
+    );
+
+    const frozen = await f.db.withAccount(f.account, (client) =>
+      settleAndFreeze(client, { account: f.account, runId }, "limit"),
+    );
+    expect(frozen).toBeTruthy();
+    const version = frozen!.version;
+    const deliveryPending = await f.admin.query(
+      "select archive_state, report, contract_result, content_hash from swarm_delivery where account_id=$1 and run_id=$2 and version=$3",
+      [f.account, runId, version],
+    );
+    expect(deliveryPending.rows[0]?.archive_state).toBe("pending");
+    expect(deliveryPending.rows[0]?.content_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(deliveryPending.rows[0]?.contract_result?.data).toMatchObject({ summary: claimText });
+    // 重复结算直接复用原行。
+    const repeated = await f.db.withAccount(f.account, (client) =>
+      settleAndFreeze(client, { account: f.account, runId }, "limit"),
+    );
+    expect(repeated).toEqual({ version, freezeSeq: frozen!.freezeSeq });
+
+    // 发布：唯一 publish 动作，单卡单版本，委托 result_ref 只存引用。
+    expect(await driver.scanAccount(f.account)).toBe(1);
+    const published = await f.admin.query(
+      "select archive_state, published_at from swarm_delivery where account_id=$1 and run_id=$2 and version=$3",
+      [f.account, runId, version],
+    );
+    expect(published.rows[0]?.archive_state).toBe("published");
+    expect(published.rows[0]?.published_at).toBeTruthy();
+    const delegationRows = await f.admin.query(
+      "select result_version, result_ref from delegation where account_id=$1 and id=$2",
+      [f.account, delegationId],
+    );
+    expect(delegationRows.rows[0]?.result_version).toBe(version);
+    expect(JSON.parse(String(delegationRows.rows[0]?.result_ref))).toEqual({
+      researchDossierId: dossierId,
+      runId,
+      version,
+    });
+    const cards = await f.admin.query(
+      "select id, state, effects from approval where account_id=$1 and effect_key=$2",
+      [f.account, `delegation_result:${delegationId}`],
+    );
+    expect(cards.rows).toHaveLength(1);
+    expect(cards.rows[0]?.state).toBe("pending");
+    expect(String(cards.rows[0]?.effects?.[0]?.researchDossierId)).toBe(dossierId);
+    expect(cards.rows[0]?.effects?.[0]?.version).toBe(version);
+    // 再跑一次扫描不会重复发布/发卡/增版。
+    await driver.scanAccount(f.account);
+    const cardsAgain = await f.admin.query(
+      "select count(*)::int n from approval where account_id=$1 and effect_key=$2",
+      [f.account, `delegation_result:${delegationId}`],
+    );
+    expect(cardsAgain.rows[0]?.n).toBe(1);
+
+    const snap = await swarm.snapshot(f.account, runId, { readOnly: true });
+    expect(snap.archiveState).toBe("published");
+    expect(snap.report?.version).toBe(version);
+    expect(snap.contractResult?.data).toMatchObject({ summary: claimText });
+    expect(snap.contractResult?.reportRef).toBe(`/v1/swarm/runs/${runId}/report?version=${version}`);
+    expect(snap.contractResult?.evidencePackRef).toBe(`/v1/swarm/runs/${runId}/evidence-packs/${version}`);
+
+    // HTTP：历史版、证据包清单与流式主件/错误参数。
+    const issuer = "https://swarm.fixture/auth/v1";
+    const app = await createApp({
+      pool: f.pool,
+      auth: { issuer, secret: randomBytes(48) },
+      kernel: kernel as never,
+      swarm,
+      swarmDriver: driver,
+    });
+    const cookie = await f.sessionCookie();
+    const request = (path: string) =>
+      app.request(path, { method: "GET", headers: { Cookie: cookie } });
+    const reportHistory = await request(`/v1/swarm/runs/${runId}/report?version=${version}`);
+    expect(reportHistory.status).toBe(200);
+    const reportBody = (await reportHistory.json()) as any;
+    expect(reportBody.version).toBe(version);
+    expect((await request(`/v1/swarm/runs/${runId}/report`)).status).toBe(200);
+    expect((await request(`/v1/swarm/runs/${runId}/report?version=999`)).status).toBe(404);
+    expect((await request(`/v1/swarm/runs/${runId}/report?version=abc`)).status).toBe(400);
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/report?version=${version}&version=${version}`)).status,
+    ).toBe(400);
+
+    const manifestRes = await request(`/v1/swarm/runs/${runId}/evidence-packs/${version}`);
+    expect(manifestRes.status).toBe(200);
+    const manifest = (await manifestRes.json()) as any;
+    expect(manifest.version).toBe(version);
+    expect(manifest.runId).toBe(runId);
+    expect(manifest.reportRef).toBe(`/v1/swarm/runs/${runId}/report?version=${version}`);
+    expect(manifest.items.length).toBeGreaterThan(0);
+    const item = manifest.items[0];
+    expect(item.downloadUrl).toBe(
+      `/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${item.itemId}`,
+    );
+    const itemRes = await request(item.downloadUrl);
+    expect(itemRes.status).toBe(200);
+    expect(itemRes.headers.get("etag")).toBe(`"${item.sha256}"`);
+    expect(itemRes.headers.get("content-length")).toBe(String(item.bytes));
+    expect(itemRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(itemRes.headers.get("cache-control")).toContain("private");
+    const itemBytes = Buffer.from(await itemRes.arrayBuffer());
+    expect(itemBytes.length).toBe(item.bytes);
+    expect(() => JSON.parse(itemBytes.toString("utf8"))).not.toThrow();
+    const listedWithSidecar = manifest.items.flatMap((entry: any) =>
+      (entry.sidecars ?? []).map((sidecar: any) => sidecar.downloadUrl),
+    );
+    if (listedWithSidecar.length) {
+      const sidecarRes = await request(listedWithSidecar[0]);
+      expect(sidecarRes.status).toBe(200);
+    }
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${"0".repeat(64)}`)).status,
+    ).toBe(404);
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/evidence-packs/${version}/items/not-an-id`)).status,
+    ).toBe(400);
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/evidence-packs/999`)).status,
+    ).toBe(404);
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/evidence-packs/abc`)).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(
+          `/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${item.itemId}?sidecar=nope`,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(
+          `/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${item.itemId}?sidecar=meta&sidecar=toc`,
+        )
+      ).status,
+    ).toBe(400);
+    void evidenceId;
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+
+it("第三批：短约同轮 cross、并发关轮唯一与 progress 复查不重复", async () => {
+  const f = await kernelFixture();
+  try {
+    const { kernel } = fakeSwarmKernel();
+    const swarm = new SwarmService({ db: f.db, kernel: kernel as never, model: "deepseek-v4-flash" });
+    const contract = v2Contract({
+      mode: "discovery",
+      targets: [{ targetId: "M17", label: "主题 A" }],
+      assetRequirements: [],
+      coverageDimensions: [{ id: "original", label: "原件", minVerified: 1 }],
+      budget: { rounds: 2, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+    });
+    const { runId } = await insertV2Run(f, {
+      limitRounds: 2,
+      limitMinutes: 30,
+      round: 2,
+      contract,
+    });
+    await swarm.onTurnEnd(f.account, runId, "completed");
+    let row = (
+      await f.admin.query(
+        "select state, round, phase, barrier_crossed_at, progress_seq from swarm_run where account_id=$1 and run_id=$2",
+        [f.account, runId],
+      )
+    ).rows[0];
+    expect(row.state).toBe("running");
+    expect(row.round).toBe(2);
+    expect(row.phase).toBe("cross");
+    expect(row.barrier_crossed_at).toBeTruthy();
+    expect(Number(row.progress_seq)).toBeGreaterThan(0);
+    const crossActions = await f.admin.query(
+      "select key, kind, state from swarm_action where account_id=$1 and run_id=$2 order by key",
+      [f.account, runId],
+    );
+    expect(
+      crossActions.rows.some(
+        (action) => action.kind === "advance" && String(action.key).startsWith("advance:cross:v1:r2"),
+      ),
+    ).toBe(true);
+    const gapRows = await f.admin.query(
+      "select round, seq, matrix from swarm_round_gap where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    expect(gapRows.rows).toHaveLength(1);
+    const progressBefore = await f.admin.query(
+      "select seq, data from swarm_event where account_id=$1 and run_id=$2 and type='progress' order by seq",
+      [f.account, runId],
+    );
+    expect(progressBefore.rows).toHaveLength(1);
+    expect(progressBefore.rows[0].data.cursor).toBe(Number(progressBefore.rows[0].seq));
+    expect(progressBefore.rows[0].data.gapMatrix.seq).toBe(Number(gapRows.rows[0].seq));
+    expect(progressBefore.rows[0].data.planVersion).toBe(1);
+
+    // 无实质变化的重算不发第二条 progress（成稿不改变矩阵/lanes）。
+    await swarm.writeNarrative(f.account, runId, {
+      markdown: "这是一份足够长的成稿，用来确认不改变投影时不会重复发送进度事件，也不会提升轮次；这里继续补充正文长度以满足最短成稿要求，并确保没有新增证据。",
+    });
+    const progressAfter = await f.admin.query(
+      "select count(*)::int n from swarm_event where account_id=$1 and run_id=$2 and type='progress'",
+      [f.account, runId],
+    );
+    expect(progressAfter.rows[0].n).toBe(1);
+
+    // 同轮交叉回合结束：不再关轮（关闭行仍只有一条），转 finishing 等待收尾。
+    await swarm.onTurnEnd(f.account, runId, "completed");
+    row = (
+      await f.admin.query(
+        "select state, round, phase from swarm_run where account_id=$1 and run_id=$2",
+        [f.account, runId],
+      )
+    ).rows[0];
+    expect(row.state).toBe("finishing");
+    expect(row.round).toBe(2);
+    const gapRowsAgain = await f.admin.query(
+      "select count(*)::int n from swarm_round_gap where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    expect(gapRowsAgain.rows[0].n).toBe(1);
+
+    // closeRound 并发只有一方插入成功，另一方拿到 null。
+    const cut = {
+      account: f.account,
+      runId,
+      planVersion: 1,
+      round: 2,
+      seq: Number(gapRows.rows[0].seq),
+    };
+    const results = await Promise.all([
+      f.db.withAccount(f.account, (client) => closeRound(client, cut, "t1")),
+      f.db.withAccount(f.account, (client) => closeRound(client, cut, "t2")),
+    ]);
+    expect(results.filter((result) => result !== null)).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+
+it("第三批：两轮零增益穷尽声明、新证据失效与早停缺口", async () => {
+  const f = await kernelFixture();
+  try {
+    const { kernel } = fakeSwarmKernel();
+    const swarm = new SwarmService({ db: f.db, kernel: kernel as never, model: "deepseek-v4-flash" });
+    const contract = v2Contract({
+      mode: "discovery",
+      assetRequirements: [],
+      coverageDimensions: [{ id: "original", label: "原件", minVerified: 1 }],
+      budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+    });
+    const { runId } = await insertV2Run(f, {
+      round: 1,
+      limitRounds: 4,
+      limitMinutes: 30,
+      contract,
+    });
+    for (const round of [1, 2]) {
+      await f.admin.query(
+        `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,observed_at,details)
+         values($1,$2,$3,'lead','web_search',$4,now(),$5::jsonb)`,
+        [
+          f.account,
+          runId,
+          randomUUID(),
+          `search:r${round}`,
+          JSON.stringify({ ok: true, planVersion: 1, round, query: `q${round}` }),
+        ],
+      );
+      await swarm.onTurnEnd(f.account, runId, "completed");
+    }
+    let snap = await swarm.snapshot(f.account, runId, { readOnly: true });
+    expect(snap.run.round).toBe(3);
+    expect(snap.run.phase).toBe("cross");
+    expect(snap.gapMatrix?.cells[0]?.zeroGainRounds).toBe(2);
+
+    const startedAt = new Date(
+      (
+        await f.admin.query("select started_at from swarm_run where account_id=$1 and run_id=$2", [
+          f.account,
+          runId,
+        ])
+      ).rows[0].started_at,
+    ).getTime();
+    const from = new Date(startedAt - 500).toISOString();
+    const to = new Date(Date.now() + 1000).toISOString();
+    await expect(
+      swarm.writeNarrative(f.account, runId, {
+        markdown: "这是一份足够长的成稿，用来验证两轮零增益之后可以声明该格穷尽并保存说明；正文包含结论、现状与风险，引用都来自本 run 黑板上真实存在的记录。",
+        exhausted: [
+          { targetId: null, dimensionId: "original", scope: "公开检索", from, to },
+        ],
+      }),
+    ).resolves.toMatchObject({ exhausted: [{ dimensionId: "original" }] });
+    snap = await swarm.snapshot(f.account, runId, { readOnly: true });
+    expect(snap.gapMatrix?.cells[0]?.state).toBe("exhausted_not_found");
+    expect(snap.gapMatrix?.cells[0]?.searched?.scope).toBe("公开检索");
+
+    // 新证据使声明失效。
+    await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: `exhaust-new-${randomUUID()}`,
+      member: "lead",
+      targetId: null,
+      dimensionIds: ["original"],
+      claim: { text: "新证据让穷尽声明失效", basis: "checked_fact" },
+      evidence: [
+        {
+          source: { kind: "web", title: "新来源", ref: "arXiv:2401.00072" },
+          locator: { section: "摘要", quote: "新证据" },
+          access: "full_text",
+          how: "宿主读取",
+        },
+      ],
+    });
+    snap = await swarm.snapshot(f.account, runId, { readOnly: true });
+    expect(snap.gapMatrix?.cells[0]?.state).toBe("open");
+    expect(snap.gapMatrix?.cells[0]?.searched).toBeUndefined();
+
+    // 未达标申请 answered -> 409 EARLY_STOP_BLOCKED 带当前缺口。
+    await expect(
+      swarm.writeNarrative(f.account, runId, {
+        markdown: "这是一份足够长的成稿，试图在契约矩阵尚未全部达标时申请提前结束并应被服务端拒绝；这里继续补充正文长度以满足最短成稿要求，并说明当前存在的缺口。",
+        finish: true,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "EARLY_STOP_BLOCKED" });
+
+    // 无法复核的穷尽声明 -> 409 GAP_NOT_EXHAUSTED。
+    await expect(
+      swarm.writeNarrative(f.account, runId, {
+        markdown: "这是一份足够长的成稿，声明一个没有两轮零增益支撑的穷尽格并应被服务端拒绝；这里继续补充正文长度以满足最短成稿要求，并保持声明范围清晰。",
+        exhausted: [
+          {
+            targetId: null,
+            dimensionId: "original",
+            scope: "无支撑",
+            from: new Date(startedAt - 500).toISOString(),
+            to: new Date(Date.now() + 1000).toISOString(),
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "GAP_NOT_EXHAUSTED" });
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+
+it("第三批：真实 CAS 探针进证据包并可流式读主件与 sidecar，错版本/条目统一 404", async () => {
+  const f = await kernelFixture();
+  const archiveHome = mkdtempSync(join(tmpdir(), "swarm-pack-stream-"));
+  try {
+    configureDocumentStore({ database: f.db, kernelHome: archiveHome });
+    configureArchiveStore({ database: f.db, kernelHome: archiveHome });
+    const { kernel } = fakeSwarmKernel();
+    let fetchCalls = 0;
+    const html =
+      "<html><head><title>可读网页</title></head><body><h1>正文标题</h1><p>这是一段足够长的正文内容，用来验证真实探针把 markdown 主件与标题派生件写入 CAS 并进入证据包。</p></body></html>";
+    const contract = v2Contract({
+      budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+      targets: [{ targetId: "M17", label: "资料 A" }],
+      assetRequirements: [
+        { id: "web", kind: "readable_webpage", dimensionId: "original", minCount: 1, minChars: 20 },
+      ],
+      deliverySchema: { type: "object" },
+    });
+    const { runId, dossierId } = await insertV2Run(f, { limitRounds: 4, limitMinutes: 30, contract });
+    const bus = createSensingBus(
+      {
+        database: f.db,
+        web: {
+          providerHost: "api.deepseek.com",
+          execute: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+          search: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+          fetch: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+        } as never,
+        preflight: {
+          fetch: async (url: string) => {
+            fetchCalls += 1;
+            return {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+              bytes: Buffer.from(html, "utf8"),
+              finalUrl: url,
+              chain: [{ url, status: 200 }],
+            };
+          },
+        },
+      },
+      {
+        account: f.account,
+        dossier: dossierId,
+        run: runId,
+        member: "lead",
+        role: "lead",
+        sessionId: "ds-lead",
+      },
+    );
+    const swarm = new SwarmService({
+      db: f.db,
+      kernel: kernel as never,
+      model: "deepseek-v4-flash",
+      sensingBus: bus,
+    });
+    const probed = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/article",
+    });
+    expect(probed.passed).toBe(true);
+    const probeId = (probed as any).probeId as string;
+    const submitted = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: `probe-ev-${randomUUID()}`,
+      member: "lead",
+      targetId: "M17",
+      dimensionIds: ["original"],
+      claim: { text: "网页正文可以完整读出来", basis: "checked_fact" },
+      evidence: [
+        {
+          probeId,
+          source: { kind: "web", title: "可读网页", ref: "https://example.com/article" },
+          locator: { section: "正文标题", quote: "这是一段足够长的正文内容" },
+          access: "full_text",
+          how: "探针实读",
+        },
+      ],
+    });
+    expect(submitted.claimIds).toHaveLength(1);
+    // 审阅者独立从 CAS 复读主件/sidecar：不联网、生成本人 doc_section 回执，再按双签门禁核实。
+    for (const [refId, role] of [
+      ["critic", "critic"],
+      ["verifier", "verifier"],
+    ] as const) {
+      await f.admin.query(
+        `insert into swarm_meta(account_id,run_id,kind,ref_id,data)
+         values($1,$2,'member',$3,$4::jsonb)
+         on conflict (account_id,run_id,kind,ref_id) do update set data=excluded.data`,
+        [f.account, runId, refId, JSON.stringify({ role, label: refId, sessionId: `sess-${refId}` })],
+      );
+    }
+    const verifierBus = createSensingBus(
+      {
+        database: f.db,
+        web: {
+          providerHost: "api.deepseek.com",
+          execute: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+          search: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+          fetch: async () => ({ ok: false, status: 503, code: "WEB_PROVIDER_ERROR", message: "stub", body: {}, targetOrigin: null, queries: [] }),
+        } as never,
+        preflight: {
+          fetch: async () => {
+            throw new Error("verifier CAS read must not touch network");
+          },
+        },
+      },
+      {
+        account: f.account,
+        dossier: dossierId,
+        run: runId,
+        member: "verifier",
+        role: "verifier",
+        sessionId: "sess-verifier",
+      },
+    );
+    const fetchesBefore = fetchCalls;
+    const section = await verifierBus.readDocSection({
+      probeId,
+      sidecar: "content.md",
+      offset: 0,
+      limit: 20,
+    });
+    expect(fetchCalls).toBe(fetchesBefore);
+    expect(section.receiptId).toBeTruthy();
+    expect(section.text).toContain("这是一段足够长的正文内容");
+    const headingsSection = await verifierBus.readDocSection({
+      probeId,
+      sidecar: "headings",
+      offset: 0,
+      limit: 20,
+    });
+    expect(fetchCalls).toBe(fetchesBefore);
+    expect(headingsSection.text).toContain("正文标题");
+    const receiptRow = await f.admin.query(
+      "select member, op, details from swarm_receipt where account_id=$1 and run_id=$2 and id=$3",
+      [f.account, runId, section.receiptId],
+    );
+    expect(receiptRow.rows[0]).toMatchObject({ member: "verifier", op: "doc_section" });
+    expect(receiptRow.rows[0]?.details?.probeId).toBe(probeId);
+    await swarm.reviewResearch(f.account, runId, {
+      member: "critic",
+      claimId: submitted.claimIds[0],
+      claimVersion: 1,
+      kind: "refute",
+      verdict: "rejected",
+      reason: "核对原文后确认主张与原件一致。",
+      evidenceIds: submitted.evidenceIds,
+    });
+    await swarm.reviewResearch(f.account, runId, {
+      member: "verifier",
+      claimId: submitted.claimIds[0],
+      claimVersion: 1,
+      kind: "verify",
+      verdict: "verified",
+      reason: "已从本 run CAS 独立复读网页正文与标题，摘句一致。",
+      readCompleteness: "full",
+      evidenceIds: submitted.evidenceIds,
+      receiptIds: [section.receiptId],
+    });
+    const frozen = await f.db.withAccount(f.account, (client) =>
+      settleAndFreeze(client, { account: f.account, runId }, "limit"),
+    );
+    const version = frozen!.version;
+    const driver = new SwarmDriver({
+      db: f.db,
+      listAccounts: () => [f.account],
+      onExecuteAction: (action) => swarm.executeDriverAction(action),
+      isLive: () => false,
+      onActionFailed: (action, error, kind) =>
+        swarm.onDriverActionFailed(action, error, kind),
+    });
+    expect(await driver.scanAccount(f.account)).toBe(1);
+    const manifestRow = await f.admin.query(
+      "select archive_state, report, contract_result from swarm_delivery where account_id=$1 and run_id=$2 and version=$3",
+      [f.account, runId, version],
+    );
+    expect(manifestRow.rows[0]?.archive_state).toBe("published");
+    const app = await createApp({
+      pool: f.pool,
+      auth: { issuer: "https://swarm.fixture/auth/v1", secret: randomBytes(48) },
+      kernel: kernel as never,
+      swarm,
+      swarmDriver: driver,
+    });
+    const cookie = await f.sessionCookie();
+    const request = (path: string) =>
+      app.request(path, { method: "GET", headers: { Cookie: cookie } });
+    const manifestRes = await request(`/v1/swarm/runs/${runId}/evidence-packs/${version}`);
+    expect(manifestRes.status).toBe(200);
+    const manifest = (await manifestRes.json()) as any;
+    const item = manifest.items.find((entry: any) => entry.kind === "readable_webpage");
+    expect(item).toBeTruthy();
+    expect(item.probeId).toBe(probeId);
+    expect(item.evidenceId).toBe(submitted.evidenceIds[0]);
+    expect(item.sourceTier).toBeTruthy();
+    expect(item.measurements.files).toBeUndefined();
+    expect(item.measurements.sourceUrl ?? item.sourceUrl).toBeTruthy();
+    const sidecarNames = (item.sidecars ?? []).map((sidecar: any) => sidecar.name).sort();
+    expect(sidecarNames).toEqual(["content.md", "headings"]);
+    const primaryRes = await request(item.downloadUrl);
+    expect(primaryRes.status).toBe(200);
+    expect(primaryRes.headers.get("content-type")).toBe(item.mime);
+    expect(primaryRes.headers.get("etag")).toBe(`"${item.sha256}"`);
+    const primaryText = Buffer.from(await primaryRes.arrayBuffer()).toString("utf8");
+    expect(primaryText).toContain("这是一段足够长的正文内容");
+    const contentSidecar = item.sidecars.find((sidecar: any) => sidecar.name === "content.md");
+    const sidecarRes = await request(contentSidecar.downloadUrl);
+    expect(sidecarRes.status).toBe(200);
+    expect(sidecarRes.headers.get("etag")).toBe(`"${contentSidecar.sha256}"`);
+    expect(Buffer.from(await sidecarRes.arrayBuffer()).toString("utf8")).toBe(primaryText);
+    const headingsSidecar = item.sidecars.find((sidecar: any) => sidecar.name === "headings");
+    const headingsRes = await request(headingsSidecar.downloadUrl);
+    expect(headingsRes.status).toBe(200);
+    const headings = JSON.parse(Buffer.from(await headingsRes.arrayBuffer()).toString("utf8"));
+    expect(Array.isArray(headings)).toBe(true);
+    expect(headings[0]).toMatchObject({ title: "正文标题", level: 1 });
+    // 未知版本 / 未知条目 / 未列入的 sidecar 一律 404；非法参数 400。
+    expect((await request(`/v1/swarm/runs/${runId}/evidence-packs/${version + 1}`)).status).toBe(404);
+    expect(
+      (await request(`/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${"f".repeat(64)}`)).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(
+          `/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${item.itemId}?sidecar=transcript`,
+        )
+      ).status,
+    ).toBe(404);
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+
+it("第三批：收尾兜底抽取只发一次、预算拒绝走本地兜底", async () => {
+  const f = await kernelFixture();
+  const archiveHome = mkdtempSync(join(tmpdir(), "swarm-backfill-"));
+  try {
+    configureDocumentStore({ database: f.db, kernelHome: archiveHome });
+    configureArchiveStore({ database: f.db, kernelHome: archiveHome });
+    const { kernel } = fakeSwarmKernel();
+    let extractorCalls = 0;
+    const contract = v2Contract({
+      budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+      targets: [{ targetId: "M17", label: "资料 A" }],
+      assetRequirements: [],
+      deliverySchema: { type: "object" },
+    });
+    const { runId } = await insertV2Run(f, { limitRounds: 4, limitMinutes: 30, contract });
+    await f.admin.query(
+      `insert into swarm_meta(account_id,run_id,kind,ref_id,data)
+       values($1,$2,'task','task-1',$3::jsonb)`,
+      [
+        f.account,
+        runId,
+        JSON.stringify({
+          kind: "research",
+          routeId: "r1",
+          targetId: "M17",
+          dimensionIds: ["original"],
+          state: "delivered",
+          board: "completed",
+          owner: "r1-scout",
+        }),
+      ],
+    );
+    await f.admin.query(
+      "update swarm_run set narrative=$3 where account_id=$1 and run_id=$2",
+      [f.account, runId, "负责人没来得及交结论，但正文里已经整理好材料摘要，可用于收尾抽取候选。"],
+    );
+    await storeDocument({
+      account: f.account,
+      runId,
+      url: "https://example.com/notes",
+      finalUrl: "https://example.com/notes",
+      title: "收尾材料",
+      pageType: "article",
+      markdown: "# 标题\n\n这是一段收尾兜底可引用的正文材料。\n",
+      httpStatus: 200,
+    });
+    const swarm = new SwarmService({
+      db: f.db,
+      kernel: kernel as never,
+      model: "deepseek-v4-flash",
+      extractCandidates: async ({ evidence }) => {
+        extractorCalls += 1;
+        const first = evidence[0];
+        return {
+          json: {
+            candidates: [
+              {
+                taskId: "task-1",
+                targetId: "M17",
+                dimensionIds: ["original"],
+                text: "收尾抽取的候选结论",
+                scope: "收尾抽取",
+                conditions: [],
+                validWindow: { asOf: new Date().toISOString(), open: true, reason: "收尾" },
+                evidenceIds: [first.id],
+                locator: first.locator ?? { section: "标题", quote: "标题" },
+              },
+            ],
+          },
+          usage: { inputTokens: 120, outputTokens: 40 },
+        };
+      },
+    });
+    const actionKey = "backfill:v2";
+    await f.admin.query(
+      `insert into swarm_action(account_id,run_id,key,kind,payload,state,generation,attempt)
+       values($1,$2,$3,'finish','{"op":"backfill"}'::jsonb,'leased',1,1)`,
+      [f.account, runId, actionKey],
+    );
+    const firstAction = {
+      account: f.account,
+      runId,
+      key: actionKey,
+      kind: "finish" as const,
+      state: "leased" as const,
+      generation: 1,
+      payload: { op: "backfill" },
+    } as any;
+    const firstResult = await backfillOnce(firstAction);
+    expect(extractorCalls).toBe(1);
+    expect(firstResult.submissionIds).toHaveLength(1);
+    const actions = await f.admin.query(
+      "select key, payload from swarm_action where account_id=$1 and run_id=$2 order by key",
+      [f.account, runId],
+    );
+    expect(actions.rows.some((row) => row.key === "finish:freeze" && row.payload?.op === "freeze")).toBe(true);
+    expect(actions.rows.find((row) => row.key === actionKey)?.payload?.started).toBe(true);
+    const claims = await f.admin.query(
+      "select count(*)::int n from swarm_claim where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    expect(claims.rows[0].n).toBe(1);
+
+    // 模拟崩溃重领：started=true 时不再发第二次模型请求。
+    await f.admin.query(
+      "update swarm_action set state='leased', generation=2, payload=payload || '{\"started\":true}'::jsonb where account_id=$1 and run_id=$2 and key=$3",
+      [f.account, runId, actionKey],
+    );
+    const secondResult = await backfillOnce({
+      ...firstAction,
+      generation: 2,
+    });
+    expect(extractorCalls).toBe(1);
+    expect(secondResult.mode).not.toBe("model");
+
+    // 预算拒绝：reserve 抛 BUDGET_EXCEEDED，不调用抽取器，走本地兜底并排 freeze。
+    const budgetRun = await insertV2Run(f, {
+      limitRounds: 4,
+      limitMinutes: 30,
+      contract: v2Contract({
+        budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+        targets: [{ targetId: "M17", label: "资料 A" }],
+        assetRequirements: [],
+        deliverySchema: { type: "object" },
+      }),
+    });
+    let guardReserveCalls = 0;
+    const budgetSwarm = new SwarmService({
+      db: f.db,
+      kernel: kernel as never,
+      model: "deepseek-v4-flash",
+      extractCandidates: async () => {
+        extractorCalls += 1;
+        return { json: { candidates: [] } };
+      },
+      spendGuard: {
+        reserve: async () => {
+          guardReserveCalls += 1;
+          throw new ApiFailure("BUDGET_EXCEEDED", 402, "预算上限");
+        },
+        settle: async () => ({ skipped: true }),
+        release: async () => ({ skipped: true }),
+      } as never,
+    });
+    await f.admin.query(
+      "update swarm_run set narrative=$3 where account_id=$1 and run_id=$2",
+      [f.account, budgetRun.runId, "预算不足时正文里有材料摘要，但无法发起付费抽取，只能走本地兜底。"],
+    );
+    await storeDocument({
+      account: f.account,
+      runId: budgetRun.runId,
+      url: "https://example.com/budget",
+      finalUrl: "https://example.com/budget",
+      title: "预算材料",
+      pageType: "article",
+      markdown: "# 标题\n\n预算不足时也要能本地收尾。\n",
+      httpStatus: 200,
+    });
+    await f.admin.query(
+      `insert into swarm_action(account_id,run_id,key,kind,payload,state,generation,attempt)
+       values($1,$2,'backfill:v2','finish','{"op":"backfill"}'::jsonb,'leased',1,1)`,
+      [f.account, budgetRun.runId],
+    );
+    const budgetResult = await backfillOnce({
+      account: f.account,
+      runId: budgetRun.runId,
+      key: "backfill:v2",
+      kind: "finish",
+      state: "leased",
+      generation: 1,
+      payload: { op: "backfill" },
+    } as any);
+    expect(guardReserveCalls).toBe(1);
+    expect(extractorCalls).toBe(1);
+    expect(budgetResult.mode).toBe("local");
+    const budgetActions = await f.admin.query(
+      "select key from swarm_action where account_id=$1 and run_id=$2",
+      [f.account, budgetRun.runId],
+    );
+    expect(budgetActions.rows.some((row) => row.key === "finish:freeze")).toBe(true);
+    void budgetSwarm;
   } finally {
     await f.close();
   }

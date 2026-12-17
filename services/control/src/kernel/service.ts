@@ -11,6 +11,7 @@ import type { Database } from "../db/database";
 import type { KernelAuth } from "./auth";
 import { launchPlan, materializeLaunch, type LaunchIo } from "./dsh/launch";
 import { executeRun, type RunHandle } from "./dsh/pipeline";
+import { enqueueAction } from "../swarm/driver";
 import type { HarnessFactory } from "./dsh/session";
 import {
   confirmRelease,
@@ -302,10 +303,11 @@ export class KernelService {
           where id=$1 and account_id=$2`,
         [runId, account, process.pid],
       );
-      await client.query(
-        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state,dispatch_key) values($1,$2,$3,$4,'running',$5)",
+      const turnInserted = await client.query(
+        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state,dispatch_key) values($1,$2,$3,$4,'running',$5) returning id",
         [account, dossierId, runId, sessionId, dispatchKey ?? null],
       );
+      const turnId = String(turnInserted.rows[0]?.id ?? "");
       const chosenPaper =
         typeof input.chosenPaperId === "string" && input.chosenPaperId !== "";
       // 第 8 节：把这期间新增的档案操作事实随这一轮送进去（重启不会重复投递）。
@@ -317,6 +319,7 @@ export class KernelService {
       });
       return {
         duplicate: false as const,
+        turnId,
         dossierId,
         sessionId,
         // 这一轮随消息带来的参考图：只在第一轮带（追补那轮不重复烧图）。
@@ -662,11 +665,52 @@ export class KernelService {
             detail && eventDetail && !detail.includes(eventDetail) && !eventDetail.includes(detail)
               ? `${detail}：${eventDetail}`
               : detail ?? eventDetail;
+          let swarmV2 = false;
           await db.withAccount(account, async (client) => {
-            await client.query(
-              "update dsh_turn set state=$2, error_code=$3, ended_at=now() where run_id=$1 and state='running'",
-              [runId, state, actualDetail ?? null],
+            const turnUpdated = await client.query(
+              `update dsh_turn set state=$2, error_code=$3, ended_at=now()
+                where account_id=$1 and run_id=$4 and id=$5 and state='running'`,
+              [account, state, actualDetail ?? null, runId, prepared.turnId],
             );
+            if (prepared.mode === "swarm" && prepared.turnId) {
+              const swarmRow = (
+                await client.query(
+                  `select driver_version, plan_version, round, phase, state
+                     from swarm_run where account_id=$1 and run_id=$2`,
+                  [account, runId],
+                )
+              ).rows[0] as
+                | { driver_version?: unknown; plan_version?: unknown; round?: unknown; phase?: unknown; state?: unknown }
+                | undefined;
+              if (swarmRow && Number(swarmRow.driver_version ?? 0) >= 2) {
+                swarmV2 = true;
+                if ((turnUpdated.rowCount ?? 0) > 0) {
+                  const stateName = String(swarmRow.state ?? "");
+                  const stage =
+                    stateName === "finishing"
+                      ? "finish"
+                      : stateName === "clarifying" || stateName === "awaiting_confirm"
+                        ? "plan"
+                        : String(swarmRow.phase ?? "") === "cross"
+                          ? "cross"
+                          : "research";
+                  await enqueueAction(client, {
+                    account,
+                    runId,
+                    key: `turn-end:${prepared.turnId}`,
+                    kind: "advance",
+                    payload: {
+                      op: "turn_end",
+                      turnId: prepared.turnId,
+                      planVersion: Number(swarmRow.plan_version ?? 1),
+                      round: Number(swarmRow.round ?? 1),
+                      stage,
+                    },
+                    turnId: prepared.turnId,
+                  });
+                }
+              }
+            }
             // 这一轮结束了，但还有等用户处理的请求时任务没结束：记成 waiting，
             // 把执行段让出去，等人回答后再按同一会话续上。
             const pending = Number(
@@ -745,7 +789,7 @@ export class KernelService {
           });
           // 群研这一轮结束了：结算计时、按额度决定继续还是收尾。
           // 会话租约刚刚让出，等它真正生效再续，不然会被 SESSION_BUSY 挡掉。
-          if (prepared.mode === "swarm" && this.swarm) {
+          if (prepared.mode === "swarm" && this.swarm && !swarmV2) {
             // 负责人的运行挂了（B11/B12）：先把群研标成「已暂停」并写清原因，
             // 别让页面一直显示「运行中」。正常结束才走 onTurnEnd 的续跑判断。
             if (state !== "completed")

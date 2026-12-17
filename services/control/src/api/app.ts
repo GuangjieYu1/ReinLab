@@ -50,6 +50,7 @@ import {
 } from "../swarm/driver";
 import { SOFT_WATERMARK_ALLOWED_OPS } from "../model/web-tools-proxy";
 import { configureDocumentStore } from "../sensing/documents";
+import { configureArchiveStore } from "../swarm/archive";
 
 export async function createApp(options: {
   pool: pg.Pool;
@@ -155,8 +156,10 @@ export async function createApp(options: {
     );
   const database = new Database(options.pool);
   await database.assertSafeRole();
-  if (options.kernelHome)
+  if (options.kernelHome) {
     configureDocumentStore({ database, kernelHome: options.kernelHome });
+    configureArchiveStore({ database, kernelHome: options.kernelHome });
+  }
   // 浏览器不再用 Bearer 认身份（越权入口整个去掉）。这里仍校验 JWT 配置：
   // 半套配置直接拒绝启动，不让它以「反正不用」的名义留在运行态。
   createVerifier(options.auth);

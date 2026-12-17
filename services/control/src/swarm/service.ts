@@ -20,13 +20,18 @@ import type {
   BoardPost,
   Cny,
   SwarmContract,
+  ContractResult,
+  GapMatrix,
+  Lane,
 } from "@reinlab/contracts";
 import { ApiFailure } from "../api/errors";
 import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import type { ProbeAssetInput, SensingBus } from "../sensing/bus";
-import { runPreflight, type PreflightRequest, type PreflightResult } from "../sensing/preflight";
+import { PREFLIGHT_RULE_VERSION, runPreflight, type PreflightRequest, type PreflightResult } from "../sensing/preflight";
+import { readDocumentAsset } from "../sensing/documents";
 import { planFromContract } from "./contract";
+import { bindArchiveDatabase, publishArchive } from "./archive";
 import {
   cancelPendingActions,
   classifyError,
@@ -35,7 +40,26 @@ import {
   MAX_ACTION_RETRIES,
   type SwarmAction,
 } from "./driver";
-import { buildCoverage, coverageGaps } from "./coverage";
+import {
+  buildCoverage,
+  closeRound,
+  computeProjection,
+  coverageGaps,
+  emitProgress,
+  projectLanes,
+  type Cut,
+  type Projection,
+} from "./coverage";
+import {
+  backfillOnce,
+  configureDeliveryRuntime,
+  deliverContractResult as deliverDraft,
+  localObservationBackfill,
+  settleAndFreeze,
+  type Candidate,
+  type Exhaust,
+  type FinishCause,
+} from "./delivery";
 import { labelOf, loadFold, projectEvents } from "./project";
 import {
   cardLabel,
@@ -127,6 +151,41 @@ export type SwarmDeps = {
   processStartedAt?: number;
   /** v2 感知总线（按已鉴权成员上下文注入）：探针与提交质检用。 */
   sensingBus?: SensingBus;
+  /** 收尾兜底的单次无工具模型抽取（main.ts 注入真实模型通道）。 */
+  extractCandidates?: (input: {
+    text: string;
+    evidence: Evidence[];
+    signal: AbortSignal;
+  }) => Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }>;
+  /** 费用预留/结算守卫（与模型代理同一个 guard）。 */
+  spendGuard?: {
+    reserve: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservedCny?: number | null;
+      inputTokensUpper?: number;
+      outputTokensUpper?: number;
+    }) => Promise<any>;
+    settle: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      known: boolean;
+      actualCny: number | null;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
+      reservation?: unknown;
+    }) => Promise<any>;
+    release: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservation?: unknown;
+    }) => Promise<any>;
+  };
 };
 
 type PlanBounds = {
@@ -237,7 +296,68 @@ export class SwarmService {
   /** 已经核对过「是不是上一个进程留下的」的运行，一次进程只核一次。 */
   private readonly recovered = new Set<string>();
 
-  constructor(private readonly dependencies: SwarmDeps) {}
+  constructor(private readonly dependencies: SwarmDeps) {
+    bindArchiveDatabase(this.dependencies.db);
+    configureDeliveryRuntime({
+      database: {
+        withAccount: (account, work) => this.dependencies.db.withAccount(account, work),
+      },
+      extractCandidates: this.dependencies.extractCandidates,
+      spendGuard: this.dependencies.spendGuard,
+      settleTerminal: async (client, account, runId, reason) => {
+        await this.settleTerminal(client, account, runId, reason, { emitReport: false });
+      },
+      emitRun: async (client, account, runId) => {
+        await this.emitRun(client, account, runId);
+      },
+      createDivergenceCard: async (client, account, row) => {
+        await this.createDivergenceCard(client, account, row as RunRow);
+      },
+      validateBackfillEvidence: async (client, context, evidenceId, index) => {
+        await this.validateBackfillEvidence(client, context, evidenceId, index);
+      },
+    });
+  }
+
+  /** 收尾兜底候选的证据复核：与提交同一套 probe/文档/定位检查，不跳过。 */
+  private async validateBackfillEvidence(
+    client: pg.PoolClient,
+    context: { account: string; runId: string; member: string; targetKey?: string },
+    evidenceId: string,
+    index: number,
+  ): Promise<void> {
+    const row = (
+      await client.query(
+        "select * from swarm_evidence where account_id=$1 and run_id=$2 and id::text=$3",
+        [context.account, context.runId, evidenceId],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (!row)
+      throw new ApiFailure("EVIDENCE_INVALID", 400, `evidence[${index}] 证据不在本次运行。`, {
+        path: `evidence[${index}]`,
+      });
+    const probeId = row.probe_id ? String(row.probe_id) : null;
+    if (probeId) {
+      const probe = (
+        await client.query(
+          "select * from swarm_probe where account_id=$1 and run_id=$2 and id::text=$3",
+          [context.account, context.runId, probeId],
+        )
+      ).rows[0] as Record<string, any> | undefined;
+      if (!probe)
+        throw new ApiFailure("probe_not_in_run", 422, `证据引用的探针 ${probeId} 不属于本运行。`, {
+          path: `evidence[${index}].probeId`,
+        });
+      if (probe.passed !== true)
+        throw new ApiFailure("probe_not_passed", 422, "失败探针不能作为资产证据。", {
+          path: `evidence[${index}].probeId`,
+        });
+      if (context.targetKey && String(probe.target_key ?? "") !== context.targetKey)
+        throw new ApiFailure("probe_target_mismatch", 422, "探针目标与候选不一致。", {
+          path: `evidence[${index}].probeId`,
+        });
+    }
+  }
 
   // ── 运行 ──────────────────────────────────────────
 
@@ -1149,6 +1269,48 @@ export class SwarmService {
 
   // ── 快照 / 时间线 / 事件 ───────────────────────────
 
+  /** 锁内重算 v2 投影并在语义变化时写 progress 事件（相同不发）。 */
+  private async refreshProgress(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    row: RunRow,
+  ): Promise<number | null> {
+    if (Number(row.driver_version ?? 0) < 2 || !row.contract) return null;
+    if (TERMINAL.has(row.state)) return null;
+    const seq = Number(
+      (
+        await client.query(
+          "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0]?.seq ?? 0,
+    );
+    const cut: Cut = {
+      account,
+      runId,
+      planVersion: Number(row.plan_version ?? 1),
+      round: Number(row.round ?? 0),
+      seq,
+    };
+    const view = await computeProjection(client, cut);
+    return emitProgress(
+      client,
+      {
+        account,
+        runId,
+        dossierId: row.dossier_id,
+        planVersion: Number(row.plan_version ?? 1),
+        round: Number(row.round ?? 0),
+        model: this.dependencies.model,
+        leadSession: (row as any).lead_session ?? null,
+        routeIds: [],
+      },
+      row.phase,
+      view,
+    );
+  }
+
   async snapshot(
     account: string,
     runId: string,
@@ -1236,16 +1398,60 @@ export class SwarmService {
       // 黑板：结论 + 证据 + 阶段结果（核实没接通，所以没有 verified）。
       const claims: Claim[] = await latestClaims(client, account, runId, { limit: 200 });
       const evidence: Evidence[] = await loadEvidence(client, account, runId);
-      const report: SwarmReport | null = await buildReport(client, {
-        account,
-        runId,
-        version: row.plan_version,
-        stateReason: row.state_reason,
-        runState: run.state,
-        limits: run.limits,
-        used: { rounds: run.used.rounds, activeMs: run.used.activeMs },
-        narrative: row.narrative ?? null,
-      });
+      const publishedDelivery = (
+        await client.query(
+          `select version, report, contract_result from swarm_delivery
+            where account_id=$1 and run_id=$2 and archive_state='published'
+            order by version desc limit 1`,
+          [account, runId],
+        )
+      ).rows[0] as { version?: number; report?: unknown; contract_result?: unknown } | undefined;
+      const latestArchiveState = (
+        await client.query(
+          `select archive_state from swarm_delivery
+            where account_id=$1 and run_id=$2 order by version desc limit 1`,
+          [account, runId],
+        )
+      ).rows[0]?.archive_state as "pending" | "published" | "failed" | undefined;
+      const parseMaybe = (value: unknown): any => {
+        if (typeof value === "string") {
+          try {
+            return JSON.parse(value);
+          } catch {
+            return null;
+          }
+        }
+        return value ?? null;
+      };
+      const report: SwarmReport | null = publishedDelivery?.report
+        ? (parseMaybe(publishedDelivery.report) as SwarmReport)
+        : await buildReport(client, {
+            account,
+            runId,
+            version: row.plan_version,
+            stateReason: row.state_reason,
+            runState: run.state,
+            limits: run.limits,
+            used: { rounds: run.used.rounds, activeMs: run.used.activeMs },
+            narrative: row.narrative ?? null,
+          });
+      let gapMatrix: GapMatrix | null = null;
+      let lanes: Lane[] = [];
+      let contractResult: ContractResult | null = null;
+      const contractRow = parseMaybe(row.contract) as any;
+      if (Number(row.driver_version ?? 0) >= 2 && contractRow?.version === 2) {
+        const projection = await computeProjection(client, {
+          account,
+          runId,
+          planVersion: Number(row.plan_version ?? 1),
+          round: Number(row.round ?? 0),
+          seq: cursor,
+        });
+        gapMatrix = projection.gapMatrix;
+        lanes = projection.lanes;
+        if (publishedDelivery?.contract_result)
+          contractResult = parseMaybe(publishedDelivery.contract_result) as ContractResult;
+      }
       const reviews: Review[] = await loadReviews(client, account, runId);
       // 路线状态按最后一条 route 事件走（运行结束时会发 stopped），没有事件才用默认。
       const routeEvents = (
@@ -1313,6 +1519,10 @@ export class SwarmService {
         pendingApprovals: approvals,
         cursor,
         contract: row.contract ?? null,
+        ...(gapMatrix ? { gapMatrix } : {}),
+        ...(lanes.length ? { lanes } : {}),
+        ...(contractResult ? { contractResult } : {}),
+        ...(latestArchiveState ? { archiveState: latestArchiveState } : {}),
       } satisfies SwarmSnapshot;
     });
   }
@@ -1322,8 +1532,9 @@ export class SwarmService {
     runId: string,
     after: number,
     limit: number,
+    options: { readOnly?: boolean } = {},
   ): Promise<{ entries: BusEntry[]; next: number | null }> {
-    await this.project(account, runId);
+    if (!options.readOnly) await this.project(account, runId);
     const rows = await this.dependencies.db.withAccountSnapshot(account, (client) =>
       client.query(
         `select seq,data from swarm_event
@@ -1373,8 +1584,9 @@ export class SwarmService {
     runId: string,
     memberId: string,
     after: number,
+    options: { readOnly?: boolean } = {},
   ): Promise<{ items: MemberLogItem[]; next: number | null }> {
-    await this.project(account, runId);
+    if (!options.readOnly) await this.project(account, runId);
     const rows = await this.dependencies.db.withAccountSnapshot(account, (client) =>
       client.query(
         `select seq,data from swarm_event
@@ -1748,8 +1960,17 @@ export class SwarmService {
     client: pg.PoolClient,
     account: string,
     row: RunRow,
+    options: { forceFreeze?: boolean; timeout?: boolean } = {},
   ): Promise<RunRow> {
     if (TERMINAL.has(row.state)) return row;
+    if (
+      Number(row.driver_version ?? 0) >= 2 &&
+      row.contract &&
+      Number((row.contract as any).version) === 2
+    ) {
+      await this.settleFinishingV2(client, account, row, options);
+      return this.row(client, account, row.run_id);
+    }
     await this.settleTiming(client, account, row);
     const counts = await this.claimSettlementCounts(client, account, row.run_id);
     const finishReason = row.finish_reason ?? "user_finished";
@@ -2084,6 +2305,15 @@ export class SwarmService {
         const budgetGone = maxCny > 0 && spent >= maxCny - 1e-9;
         if (remainingMs <= 0 || budgetGone) {
           await this.settleTiming(client, account, row, now);
+          if (row.contract && Number((row.contract as any).version) === 2) {
+            await this.cancelNonPublishActions(client, account, row.run_id);
+            await client.query(
+              "update swarm_run set state_reason=$3, finish_reason=coalesce(finish_reason,$3), updated_at=now() where account_id=$1 and run_id=$2",
+              [account, row.run_id, reasonText],
+            );
+            await settleAndFreeze(client, { account, runId: row.run_id }, "user_finished");
+            return { cancelKernel: false, finishing: false };
+          }
           const counts = await this.claimSettlementCounts(client, account, row.run_id);
           const decision = this.userFinishDecision(row, counts);
           await this.finalizeRunState(client, account, row, {
@@ -2162,8 +2392,31 @@ export class SwarmService {
       const row = await this.row(client, account, runId);
       if (TERMINAL.has(row.state)) return;
       await this.settleTiming(client, account, row);
-      await cancelPendingActions(client, account, runId);
       const text = reason.slice(0, 500);
+      if (
+        Number(row.driver_version ?? 0) >= 2 &&
+        row.contract &&
+        Number((row.contract as any).version) === 2
+      ) {
+        await this.cancelNonPublishActions(client, account, runId);
+        await client.query(
+          `update swarm_run set state_reason=$3, finish_reason=coalesce(finish_reason,$3), updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, runId, text],
+        );
+        await settleAndFreeze(client, { account, runId }, "cancelled");
+        await this.emitSimple(client, account, runId, "bus", {
+          seq: 0,
+          at: new Date().toISOString(),
+          type: "system",
+          from: "system",
+          to: "user",
+          text: `（${text}）`,
+          refs: {},
+        } satisfies BusEntry);
+        return;
+      }
+      await cancelPendingActions(client, account, runId);
       await this.finalizeRunState(client, account, row, {
         state: "cancelled",
         endReason: "cancelled",
@@ -2243,6 +2496,54 @@ export class SwarmService {
     });
   }
 
+  /** 处理 turn-end 动作：以真实 dsh_turn 状态驱动 v2 onTurnEnd（代次/租期/重复校验）。 */
+  private async executeTurnEndAction(action: SwarmAction): Promise<unknown> {
+    const { account, runId } = action;
+    const payload = obj(action.payload);
+    const prepared = await this.dependencies.db.withAccount(account, async (client) => {
+      const actionRow = (
+        await client.query(
+          `select key, kind, state, generation, payload from swarm_action
+            where account_id=$1 and run_id=$2 and key=$3`,
+          [account, runId, action.key],
+        )
+      ).rows[0] as Record<string, any> | undefined;
+      if (
+        !actionRow ||
+        actionRow.state !== "leased" ||
+        Number(actionRow.generation) !== Number(action.generation)
+      )
+        return { skipped: true as const };
+      const currentPayload = obj(actionRow.payload);
+      if (currentPayload.consumed === true) return { skipped: true as const };
+      const turnId = typeof currentPayload.turnId === "string" ? currentPayload.turnId : "";
+      if (!/^[0-9a-f-]{36}$/i.test(turnId)) return { skipped: true as const };
+      const turn = (
+        await client.query(
+          `select state, error_code from dsh_turn
+            where account_id=$1 and run_id=$2 and id=$3 limit 1`,
+          [account, runId, turnId],
+        )
+      ).rows[0] as { state?: string; error_code?: string | null } | undefined;
+      if (!turn) return { skipped: true as const };
+      if (turn.state === "running")
+        throw new ApiFailure("TURN_PENDING", 409, "内核回合仍在运行，稍后复查。", {
+          reason: "turn_running",
+        });
+      const turnState = String(turn.state ?? "");
+      if (!["completed", "failed", "cancelled", "cancel_unconfirmed"].includes(turnState))
+        return { skipped: true as const };
+      return {
+        skipped: false as const,
+        state: turnState as "completed" | "failed" | "cancelled" | "cancel_unconfirmed",
+        detail: turn.error_code ?? undefined,
+      };
+    });
+    if (prepared.skipped) return { skipped: true };
+    const outcome = await this.onTurnEnd(account, runId, prepared.state, prepared.detail, action);
+    return { continued: outcome.continued };
+  }
+
   /**
    * SwarmDriver 回调执行持久动作：start / advance / retry_member / finish / publish。
    * 所有外部内核提交都带稳定 dispatchKey = action.key，事务外执行；不在这里直接推进状态机。
@@ -2250,8 +2551,24 @@ export class SwarmService {
   async executeDriverAction(action: SwarmAction): Promise<unknown> {
     const { account, runId, key: dispatchKey } = action;
     const payload = obj(action.payload);
-    if (action.kind === "publish")
-      return this.deliverContractResult(account, runId, payload);
+    if (action.kind === "publish") {
+      await publishArchive(action);
+      return { published: true };
+    }
+    if (action.kind === "advance" && (payload.op === "turn_end" || dispatchKey.startsWith("turn-end:"))) {
+      return this.executeTurnEndAction(action);
+    }
+    if (action.kind === "finish" && payload.op === "backfill") {
+      return backfillOnce(action);
+    }
+    if (action.kind === "finish" && payload.op === "freeze") {
+      await this.dependencies.db.withAccount(account, async (client) => {
+        const current = await this.row(client, account, runId).catch(() => null);
+        if (!current || TERMINAL.has(current.state)) return;
+        await this.settleFinishing(client, account, current, { forceFreeze: true });
+      });
+      return { frozen: true };
+    }
     if (action.kind === "finish") {
       const row = await this.dependencies.db.withAccount(account, (client) =>
         this.row(client, account, runId),
@@ -2264,6 +2581,16 @@ export class SwarmService {
         payload.timeout === true || (deadlineMs > 0 && Date.now() >= deadlineMs);
       if (timedOut) {
         // 收尾逾期：先终止残余执行，再本地结算。
+        if (Number(row.driver_version ?? 0) >= 2) {
+          await this.dependencies.kernel.cancel(account, runId).catch(() => undefined);
+          await this.dependencies.db.withAccount(account, async (client) => {
+            const current = await this.row(client, account, runId).catch(() => null);
+            if (!current || TERMINAL.has(current.state)) return;
+            await cancelPendingActions(client, account, runId, ["start", "advance", "retry_member", "finish"], [action.key]);
+            await this.settleFinishing(client, account, current, { timeout: true });
+          });
+          return { timeout: true };
+        }
         await this.dependencies.kernel.cancel(account, runId).catch(() => undefined);
         await this.dependencies.db.withAccount(account, async (client) => {
           const current = await this.row(client, account, runId).catch(() => null);
@@ -2274,7 +2601,10 @@ export class SwarmService {
         return { timeout: true };
       }
       // 优雅收尾：要求负责人立即落黑板并交 narrative，不再新增任务/检索。
-      const prompt = finishPrompt(row);
+      let prompt = finishPrompt(row);
+      if (Number(row.driver_version ?? 0) >= 2 && row.contract) {
+        prompt = `${prompt}\n\n【研究契约】${JSON.stringify(row.contract).slice(0, 8000)}`;
+      }
       if (this.dependencies.kernel.isLive(runId)) {
         // 负责人正在跑回合：不能 submit（会撞 SESSION_BUSY 409 而永远收不到指令）。
         // 走收件箱排队，运行时会在最近步骤边界让负责人看到并开始收尾。
@@ -2340,6 +2670,9 @@ export class SwarmService {
           const plan = await this.planOf(client, account, runId);
           prompt = kickoffPrompt(plan);
         }
+        if (Number(row.driver_version ?? 0) >= 2 && row.contract) {
+          prompt = `${prompt}\n\n【研究契约】${JSON.stringify(row.contract).slice(0, 8000)}`;
+        }
         return { skip: false as const, prompt, row };
       });
       if (prepared.skip) return { skipped: true };
@@ -2388,7 +2721,7 @@ export class SwarmService {
           }));
         const gapLines = gaps.length
           ? [
-              "这些结论还没有通过独立核实，是这一批要补的缺口（补齐后才算交付）：",
+              "这些缺口还没有闭环，是这一批要补的（补齐后才算交付）：",
               ...gaps.map(
                 (gap, index) =>
                   `${index + 1}. [${gap.status}] ${gap.text}（${gap.id}）`,
@@ -2396,15 +2729,39 @@ export class SwarmService {
               "已经核实的不必重做；也不要重复已经交付过的结果。",
             ].join("\n")
           : "";
+        const crossed = Boolean(row.barrier_crossed_at) || row.phase === "cross";
+        const crossRound = payload.crossRound === true || dispatchKey.startsWith("advance:cross:");
         const packet =
-          round >= 3 && payload.retry !== true
+          payload.retry !== true && (crossed || round >= 3)
             ? await contextPacket(client, { account, runId })
             : "";
+        const barrierNote =
+          payload.retry === true
+            ? ""
+            : crossRound
+              ? "短约进入同轮交叉挑战与核实：本团队现在可以互相借鉴已核实结论与负结果。"
+              : crossed
+                ? "屏障已跨过：本团队可以互相借鉴已核实结论与负结果，并安排交叉挑战与独立核实。"
+                : "屏障尚未跨过：继续独立探索，不要把本路线的发现透露给其他路线。";
         const base =
           payload.retry === true
             ? "上一轮因瞬时错误中断了。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合；不要重复已经交付过的结果。"
-            : "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。";
-        const prompt = [base, gapLines, packet].filter(Boolean).join("\n\n");
+            : crossRound
+              ? "短约进入同轮交叉挑战与核实：请组织 Critic/Verifier 对既有主张做交叉挑战和独立核实，补齐矩阵缺口，不新开轮次，也不要重复已经交付过的结果。"
+              : crossed
+                ? "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合；可以互相借鉴已核实结论与负结果。"
+                : "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。";
+        const contractBrief =
+          Number(row.driver_version ?? 0) >= 2 && row.contract
+            ? `\n\n【研究契约】${JSON.stringify(row.contract).slice(0, 8000)}`
+            : "";
+        const citationNote =
+          Number(row.driver_version ?? 0) >= 2
+            ? "写结论与成稿时：正文引用公开原始材料在句内写 [原文](真实公开原始 URL)，出处行和附录再列 claim/evidence ID；禁止本机路径和未观察链接。"
+            : "";
+        const prompt = [base, barrierNote, gapLines, citationNote, packet + contractBrief]
+          .filter(Boolean)
+          .join("\n\n");
         const retry = payload.retry === true;
         await client.query(
           `update swarm_run set active_since=coalesce(active_since, now()),
@@ -2455,6 +2812,26 @@ export class SwarmService {
     error: unknown,
     kind: "fatal" | "exhausted",
   ): Promise<void> {
+    if (action.kind === "publish") {
+      await this.dependencies.db.withAccount(action.account, async (client) => {
+        const version = Number(obj(action.payload).version ?? 0);
+        await client.query(
+          `update swarm_delivery
+              set archive_state='failed'
+            where account_id=$1 and run_id=$2 and version=$3
+              and archive_state <> 'published'`,
+          [action.account, action.runId, version > 0 ? version : -1],
+        ).catch(() => undefined);
+        await client
+          .query(
+            `update swarm_action set last_error=left(coalesce(last_error,''), 400), updated_at=now()
+              where account_id=$1 and run_id=$2 and key=$3`,
+            [action.account, action.runId, action.key],
+          )
+          .catch(() => undefined);
+      });
+      return;
+    }
     if (action.kind !== "start" && action.kind !== "advance" && action.kind !== "finish")
       return;
     const detail =
@@ -2470,7 +2847,6 @@ export class SwarmService {
       const row = await this.row(client, action.account, action.runId).catch(() => null);
       if (!row || TERMINAL.has(row.state)) return;
       await this.settleTiming(client, action.account, row);
-      await cancelPendingActions(client, action.account, action.runId);
       const reason =
         kind === "fatal"
           ? quota
@@ -2478,6 +2854,34 @@ export class SwarmService {
             : "驱动动作遇到不可重试的致命错误；已得材料保留。"
           : "驱动动作连续重试仍失败；已得材料保留。";
       const withDetail = detail.trim() ? `${reason}（${detail.trim().slice(0, 200)}）` : reason;
+      if (
+        Number(row.driver_version ?? 0) >= 2 &&
+        row.contract &&
+        Number((row.contract as any).version) === 2
+      ) {
+        await this.cancelNonPublishActions(client, action.account, action.runId, action.key);
+        await client.query(
+          "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+          [action.account, action.runId, withDetail],
+        );
+        await settleAndFreeze(
+          client,
+          { account: action.account, runId: action.runId },
+          "error",
+          action,
+        );
+        await this.emitSimple(client, action.account, action.runId, "bus", {
+          seq: 0,
+          at: new Date().toISOString(),
+          type: "system",
+          from: "system",
+          to: "user",
+          text: `（${withDetail}）`,
+          refs: {},
+        } satisfies BusEntry);
+        return;
+      }
+      await cancelPendingActions(client, action.account, action.runId);
       await this.finalizeRunState(client, action.account, row, {
         state: "failed",
         endReason: "error",
@@ -2512,6 +2916,7 @@ export class SwarmService {
     reason: string | null;
     measurements: Record<string, unknown>;
     candidates: unknown[];
+    [key: string]: unknown;
   }> {
     const bus = this.dependencies.sensingBus;
     if (!bus)
@@ -2529,7 +2934,14 @@ export class SwarmService {
     if (busContext?.run && busContext.run !== runId)
       throw new ApiFailure("AUTH_CONTEXT_INVALID", 401, "感知总线运行上下文与请求不一致。");
     const result = await bus.probeAsset(raw as ProbeAssetInput);
+    await this.dependencies.db
+      .withAccount(account, async (client) => {
+        const row = await this.row(client, account, runId).catch(() => null);
+        if (row) await this.refreshProgress(client, account, runId, row);
+      })
+      .catch(() => undefined);
     return {
+      ...(result as unknown as Record<string, unknown>),
       probeId: result.probeId,
       ruleVersion: result.ruleVersion,
       passed: result.passed,
@@ -2540,16 +2952,18 @@ export class SwarmService {
   }
 
   async deliverContractResult(
-    _account: string,
-    _runId: string,
-    _input?: unknown,
-  ): Promise<never> {
-    throw new ApiFailure(
-      "CAPABILITY_UNAVAILABLE",
-      501,
-      "结构化契约交付能力尚未在本批实现。",
-      { capability: "deliverContractResult" },
-    );
+    account: string,
+    runId: string,
+    input?: unknown,
+  ): Promise<{ accepted: true; schemaErrors: string[] }> {
+    const outcome = await deliverDraft(account, runId, input);
+    await this.dependencies.db
+      .withAccount(account, async (client) => {
+        const row = await this.row(client, account, runId).catch(() => null);
+        if (row) await this.refreshProgress(client, account, runId, row);
+      })
+      .catch(() => undefined);
+    return outcome;
   }
 
   /**
@@ -2561,6 +2975,7 @@ export class SwarmService {
     account: string,
     runId: string,
     reason: string,
+    options: { emitReport?: boolean } = {},
   ): Promise<void> {
     const fold = await loadFold(client, account, runId);
     for (const member of fold.members.values()) {
@@ -2594,7 +3009,8 @@ export class SwarmService {
        where account_id=$1 and run_id=$2 and state in ('active','reopened')`,
       [account, runId, "这次群研结束时，这条路线的任务还没全部交付"],
     );
-    await this.emitReport(client, account, runId, (await this.row(client, account, runId)).plan_version, reason);
+    if (options.emitReport !== false)
+      await this.emitReport(client, account, runId, (await this.row(client, account, runId)).plan_version, reason);
     const settledRoutes = await loadApproaches(client, account, runId);
     for (const route of plan?.routes ?? []) {
       const settled = settledRoutes.find((entry) => entry.id === route.id);
@@ -2689,6 +3105,666 @@ export class SwarmService {
     };
   }
 
+  /** 事务内把 DSH 事件按每页 500 折完本次截点（调用方已持 run 锁）。 */
+  private async projectPendingLocked(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    row: RunRow,
+  ): Promise<number> {
+    let last = 0;
+    let current = row;
+    for (let page = 0; page < 40; page += 1) {
+      const cursor = Number(current.projected_seq ?? 0);
+      const events = (
+        await client.query(
+          `select seq,action,payload,session_id from event
+            where account_id=$1 and run_id=$2 and kind='dsh' and seq > $3
+            order by seq limit 500`,
+          [account, runId, cursor],
+        )
+      ).rows.map((event) => ({
+        seq: event.seq,
+        action: event.action,
+        payload: event.payload,
+        sessionId: event.session_id ?? null,
+      }));
+      if (!events.length) break;
+      const state = await loadFold(client, account, runId);
+      const plan = await this.planOf(client, account, runId);
+      const leadSession =
+        current.lead_session ??
+        (
+          await client.query(
+            `select session_id from dsh_session
+              where account_id=$1 and dossier_id=$2 and mode='swarm'
+              order by created_at desc limit 1`,
+            [account, current.dossier_id],
+          )
+        ).rows[0]?.session_id ??
+        null;
+      state.leadSession = leadSession ? String(leadSession) : null;
+      await projectEvents(
+        client,
+        {
+          account,
+          runId,
+          dossierId: current.dossier_id,
+          planVersion: current.plan_version,
+          round: current.round,
+          model: this.dependencies.model,
+          leadSession: state.leadSession,
+          routeIds: (plan?.routes ?? []).map((route) => route.id),
+        },
+        events,
+        state,
+      );
+      last = Number(events[events.length - 1].seq);
+      await client.query(
+        `update swarm_run set projected_seq=$3, members_used=greatest(members_used,$4), updated_at=now()
+         where account_id=$1 and run_id=$2`,
+        [account, runId, last, state.members.size > 0 ? state.members.size - 1 : 0],
+      );
+      current = await this.row(client, account, runId);
+    }
+    return last;
+  }
+
+  /** 取消待执行动作但保留 publish 与当前动作（v2 收尾/取消）。 */
+  private async cancelNonPublishActions(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    currentKey?: string | null,
+  ): Promise<number> {
+    return cancelPendingActions(
+      client,
+      account,
+      runId,
+      ["start", "advance", "retry_member", "finish"],
+      currentKey ? [currentKey] : [],
+    );
+  }
+
+  private async markTurnActionConsumed(
+    client: pg.PoolClient,
+    action: SwarmAction | undefined,
+  ): Promise<void> {
+    if (!action) return;
+    await client.query(
+      `update swarm_action
+          set payload = payload || '{"consumed":true}'::jsonb, updated_at=now()
+        where account_id=$1 and run_id=$2 and key=$3
+          and state='leased' and generation=$4`,
+      [action.account, action.runId, action.key, action.generation],
+    );
+  }
+
+  private async settleFinishingV2(
+    client: pg.PoolClient,
+    account: string,
+    row: RunRow,
+    options: {
+      forceFreeze?: boolean;
+      timeout?: boolean;
+      consumeAction?: () => Promise<void>;
+    } = {},
+  ): Promise<void> {
+    if (TERMINAL.has(row.state)) return;
+    await this.settleTiming(client, account, row);
+    let current = await this.row(client, account, row.run_id);
+    const active = Number(
+      (
+        await client.query(
+          "select active_ms from swarm_run where account_id=$1 and run_id=$2",
+          [account, row.run_id],
+        )
+      ).rows[0]?.active_ms ?? 0,
+    );
+    const spent = await this.spentCny(client, account, row.run_id);
+    const maxCny = Number(current.contract?.budget.maxCny ?? 0);
+    const outOfTime = active >= Number(current.limit_minutes) * 60_000;
+    const hardBudget = maxCny > 0 && spent >= maxCny - 1e-9;
+    const deadlineMs = current.finish_deadline
+      ? new Date(current.finish_deadline).getTime()
+      : 0;
+    const timedOut =
+      options.timeout === true || options.forceFreeze === true || (deadlineMs > 0 && Date.now() >= deadlineMs);
+    const hardStop = timedOut || outOfTime || hardBudget;
+    // 未排空的已接收调用 / 在途任务：未到硬限/超时不冻结，同键退回 pending 延后复查。
+    if (!hardStop) {
+      const runningReceipts = Number(
+        (
+          await client.query(
+            `select count(*)::int as n from swarm_receipt
+              where account_id=$1 and run_id=$2 and details->>'status'='running'`,
+            [account, row.run_id],
+          )
+        ).rows[0]?.n ?? 0,
+      );
+      if (runningReceipts > 0)
+        throw new ApiFailure("TURN_PENDING", 409, "已接收调用尚未排空，稍后复查。", {
+          reason: "inflight_calls",
+        });
+      const fold = await loadFold(client, account, row.run_id);
+      const activeTasks = [...fold.tasks.values()].filter(
+        (task) =>
+          !["delivered", "blocked", "stopped", "failed", "superseded"].includes(task.state) &&
+          !["root", "synthesis"].includes(task.kind),
+      );
+      if (activeTasks.length)
+        throw new ApiFailure("TURN_PENDING", 409, "任务仍在执行，稍后复查。", {
+          reason: "tasks_busy",
+        });
+    } else {
+      await client.query(
+        `update swarm_receipt
+            set details = details || jsonb_build_object(
+              'status', 'interrupted', 'ok', false,
+              'error', jsonb_build_object('code', 'INTERRUPTED', 'message', '收尾超时或到达硬限，未决调用标记为中断。')
+            )
+          where account_id=$1 and run_id=$2 and details->>'status'='running'`,
+        [account, row.run_id],
+      );
+    }
+    const hasUsable = await this.hasUsableClaims(client, account, row.run_id);
+    const finishReasonRaw = String(current.finish_reason ?? "user_finished");
+    const mappedCause: FinishCause =
+      finishReasonRaw === "answered" ||
+      finishReasonRaw === "limit" ||
+      finishReasonRaw === "all_blocked"
+        ? finishReasonRaw
+        : "user_finished";
+    let cause: FinishCause = mappedCause;
+    if (!hasUsable) {
+      const backfill = (
+        await client.query(
+          `select key, state, payload from swarm_action
+            where account_id=$1 and run_id=$2 and key='backfill:v2' limit 1`,
+          [account, row.run_id],
+        )
+      ).rows[0] as { state?: string; payload?: unknown } | undefined;
+      if (!backfill && !hardStop) {
+        await enqueueAction(client, {
+          account,
+          runId: row.run_id,
+          key: "backfill:v2",
+          kind: "finish",
+          payload: { op: "backfill" },
+        });
+        await this.ensureFinishTimeout(client, account, current);
+        if (options.consumeAction) await options.consumeAction();
+        await this.emitRun(client, account, row.run_id);
+        return;
+      }
+      if (backfill && ["pending", "leased"].includes(String(backfill.state)) && !hardStop) {
+        // 等待 backfill 动作完成，不重复发起。
+        if (options.consumeAction) await options.consumeAction();
+        return;
+      }
+      if (hardStop || backfill?.state === "failed" || backfill?.state === "cancelled") {
+        await localObservationBackfill(client, account, row.run_id);
+      }
+      if (cause === "answered") cause = "limit";
+    }
+    const outcome = await settleAndFreeze(client, { account, runId: row.run_id }, cause);
+    if (options.consumeAction) await options.consumeAction();
+    if (!outcome) {
+      // awaiting_review：卡片已建，状态已更新。
+    }
+  }
+
+  /** 是否有带凭证的可用主张或有效负结果（防空黑板判定）。 */
+  private async hasUsableClaims(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+  ): Promise<boolean> {
+    const rows = (
+      await client.query(
+        `select c.id, c.status, c.negative,
+                (select count(*)::int from swarm_claim_evidence l
+                  join swarm_evidence e
+                    on e.account_id=l.account_id and e.run_id=l.run_id and e.id=l.evidence_id
+                  where l.account_id=c.account_id and l.run_id=c.run_id
+                    and l.claim_id=c.id and l.claim_version=c.version) evidence_count
+           from swarm_claim c
+          where c.account_id=$1 and c.run_id=$2
+            and c.version=(select max(c2.version) from swarm_claim c2
+                            where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)
+            and c.status <> 'falsified'`,
+        [account, runId],
+      )
+    ).rows as Array<{ evidence_count?: number; negative?: unknown }>;
+    for (const row of rows) {
+      const negative = typeof row.negative === "string" ? (() => {
+        try { return JSON.parse(row.negative!); } catch { return null; }
+      })() : row.negative;
+      const neg = obj(negative);
+      if (typeof neg.searched === "string" && neg.searched.trim() && typeof neg.notFound === "string" && neg.notFound.trim())
+        return true;
+      if (Number(row.evidence_count ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
+  /** v2 onTurnEnd：完整轮关闭、屏障、早期停止、收尾/推进。 */
+  private async handleTurnEndV2(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    incomingRow: RunRow,
+    state: "completed" | "failed" | "cancelled" | "cancel_unconfirmed",
+    detail: string | undefined,
+    action?: SwarmAction,
+  ): Promise<void> {
+    let row = incomingRow;
+    let actionPayload: Record<string, unknown> = {};
+    if (action) {
+      const actionRow = (
+        await client.query(
+          `select key, kind, state, generation, payload from swarm_action
+            where account_id=$1 and run_id=$2 and key=$3 for update`,
+          [account, runId, action.key],
+        )
+      ).rows[0] as Record<string, any> | undefined;
+      if (
+        !actionRow ||
+        actionRow.state !== "leased" ||
+        Number(actionRow.generation) !== Number(action.generation)
+      )
+        return;
+      actionPayload = obj(actionRow.payload);
+      if (actionPayload.consumed === true) return;
+      if (actionPayload.op !== "turn_end" && !action.key.startsWith("turn-end:"))
+        return;
+      const expectedStage =
+        row.state === "finishing"
+          ? "finish"
+          : row.state === "clarifying" || row.state === "awaiting_confirm" || Number(row.plan_version ?? 0) === 0
+            ? "plan"
+            : row.phase === "cross"
+              ? "cross"
+              : "research";
+      if (
+        (actionPayload.planVersion !== undefined &&
+          Number(actionPayload.planVersion) !== Number(row.plan_version)) ||
+        (actionPayload.round !== undefined && Number(actionPayload.round) !== Number(row.round)) ||
+        (actionPayload.stage !== undefined && actionPayload.stage !== expectedStage)
+      ) {
+        await this.markTurnActionConsumed(client, action);
+        return;
+      }
+    }
+    const consume = async () => {
+      await this.markTurnActionConsumed(client, action);
+    };
+    if (TERMINAL.has(row.state)) {
+      await consume();
+      return;
+    }
+    const contract = (row.contract ?? null) as SwarmContract | null;
+    if (!contract || contract.version !== 2) {
+      await consume();
+      return;
+    }
+    if (
+      (contract.mode === "audit" || contract.mode === "supplement") &&
+      !row.barrier_crossed_at
+    ) {
+      await client.query(
+        `update swarm_run
+            set barrier_crossed_at=coalesce(barrier_crossed_at, now()),
+                phase='cross', updated_at=now()
+          where account_id=$1 and run_id=$2`,
+        [account, runId],
+      );
+      row = await this.row(client, account, runId);
+    }
+    // 折完本次 DSH 截点并更新行。
+    await this.projectPendingLocked(client, account, runId, row);
+    row = await this.row(client, account, runId);
+    if (row.state === "finishing") {
+      if (state === "failed" && classifyError(detail ?? "") === "fatal") {
+        await this.settleTiming(client, account, row);
+        await this.cancelNonPublishActions(client, account, runId, action?.key);
+        const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+        const reason = quota
+          ? "模型账户额度不足（QUOTA）；已得材料保留。"
+          : "运行遇到不可重试的致命错误；已得材料保留。";
+        await client.query(
+          "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+          [account, runId, reason],
+        );
+        await settleAndFreeze(client, { account, runId }, "error", action);
+        await consume();
+        return;
+      }
+      await this.settleFinishingV2(client, account, row, { consumeAction: consume });
+      return;
+    }
+    if (state === "failed") {
+      if (classifyError(detail ?? "") === "fatal") {
+        await this.settleTiming(client, account, row);
+        await this.cancelNonPublishActions(client, account, runId, action?.key);
+        const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+        const reason = quota
+          ? "模型账户额度不足（QUOTA）；已得材料保留。"
+          : "运行遇到不可重试的致命错误；已得材料保留。";
+        await client.query(
+          "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+          [account, runId, reason],
+        );
+        await settleAndFreeze(client, { account, runId }, "error", action);
+        await consume();
+        return;
+      }
+      await this.settleTiming(client, account, row);
+      const retry = await this.scheduleTransientRetry(client, account, row, detail);
+      if (retry.status === "pending") {
+        await consume();
+        return;
+      }
+      if (retry.status === "exhausted") {
+        const reason = "模型服务连续重试仍失败；已得材料保留。";
+        await client.query(
+          "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+          [account, runId, reason],
+        );
+        await this.cancelNonPublishActions(client, account, runId, action?.key);
+        await settleAndFreeze(client, { account, runId }, "error", action);
+        await consume();
+        return;
+      }
+      await client.query(
+        `update swarm_run set state_reason=$3, active_since=null, updated_at=now()
+          where account_id=$1 and run_id=$2`,
+        [account, runId, retry.reason],
+      );
+      await this.emitReport(client, account, runId, row.plan_version, retry.reason);
+      await this.emitRun(client, account, runId);
+      await consume();
+      return;
+    }
+    if (state === "cancelled" || state === "cancel_unconfirmed") {
+      if (state === "cancelled") {
+        await this.cancelNonPublishActions(client, account, runId, action?.key);
+        await settleAndFreeze(client, { account, runId }, "cancelled", action);
+      }
+      await consume();
+      return;
+    }
+    if (row.state !== "running" && row.state !== "near_limit") {
+      await consume();
+      return;
+    }
+    await this.settleTiming(client, account, row);
+    const active = Number(
+      (
+        await client.query(
+          "select active_ms from swarm_run where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0]?.active_ms ?? 0,
+    );
+    const spent = await this.spentCny(client, account, runId);
+    const maxCny = Number(contract.budget.maxCny ?? 0);
+    const hardBudget = maxCny > 0 && spent >= maxCny - 1e-9;
+    const outOfTime = active >= Number(row.limit_minutes) * 60_000;
+    const fold = await loadFold(client, account, runId);
+    const busyTasks = [...fold.tasks.values()].filter(
+      (task) =>
+        !["delivered", "blocked", "stopped", "failed", "superseded"].includes(task.state) &&
+        !["root", "synthesis"].includes(task.kind),
+    );
+    if (busyTasks.length && !outOfTime && !hardBudget)
+      throw new ApiFailure("TURN_PENDING", 409, "任务仍在执行，稍后复查。", {
+        reason: "tasks_busy",
+      });
+    if (Number(row.round) <= 0) {
+      await consume();
+      return;
+    }
+    const eventSeq = Number(
+      (
+        await client.query(
+          "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0]?.seq ?? 0,
+    );
+    const cut: Cut = {
+      account,
+      runId,
+      planVersion: Number(row.plan_version ?? 1),
+      round: Number(row.round ?? 1),
+      seq: eventSeq,
+    };
+    const turnId =
+      typeof actionPayload.turnId === "string" && actionPayload.turnId
+        ? actionPayload.turnId
+        : (action?.payload?.turnId as string | undefined) ?? randomUUID();
+    let closed = await closeRound(client, cut, turnId);
+    let shortCross = false;
+    if (!closed) {
+      const isShortCross =
+        contract.mode === "discovery" &&
+        Number(row.limit_rounds) <= 2 &&
+        Number(row.round) >= Number(row.limit_rounds) &&
+        Boolean(row.barrier_crossed_at) &&
+        row.phase === "cross";
+      if (!isShortCross) {
+        // 迟交/重复 turn：只改实时投影，不重写关闭行，也不再推进阶段。
+        await consume();
+        return;
+      }
+      const live = await computeProjection(client, cut);
+      closed = { gapMatrix: live.gapMatrix, lanes: live.lanes, canAnswer: live.canAnswer };
+      shortCross = true;
+    }
+    const plan = await this.planOf(client, account, runId);
+    const progressCtx = {
+      account,
+      runId,
+      dossierId: row.dossier_id,
+      planVersion: Number(row.plan_version ?? 1),
+      round: Number(row.round ?? 1),
+      model: this.dependencies.model,
+      leadSession: row.lead_session ?? null,
+      routeIds: (plan?.routes ?? []).map((route) => route.id),
+    };
+    let phase = row.phase;
+    let barrierSet = Boolean(row.barrier_crossed_at);
+    if (!shortCross && contract.mode === "discovery" && !barrierSet) {
+      const shortContract = Number(row.limit_rounds) <= 2;
+      if (shortContract && Number(row.round) >= Number(row.limit_rounds)) {
+        await client.query(
+          `update swarm_run
+              set barrier_crossed_at=coalesce(barrier_crossed_at, now()),
+                  phase='cross', updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, runId],
+        );
+        phase = "cross";
+        barrierSet = true;
+        const gaps = closed.gapMatrix.cells
+          .filter((cell) => cell.state !== "met")
+          .slice(0, 12)
+          .map((cell) => ({
+            id: `${cell.targetId ?? "__global__"}:${cell.dimensionId}`,
+            status: cell.state,
+            text: `${cell.dimensionId}：${cell.reasons.slice(0, 3).join("；")}`,
+          }));
+        await enqueueAction(client, {
+          account,
+          runId,
+          key: `advance:cross:v${row.plan_version}:r${row.round}`,
+          kind: "advance",
+          payload: {
+            planVersion: row.plan_version,
+            round: row.round,
+            phase: "cross",
+            stage: "cross",
+            crossRound: true,
+            gaps,
+          },
+        });
+        await emitProgress(client, progressCtx, phase, closed);
+        await this.emitReport(
+          client,
+          account,
+          runId,
+          row.plan_version,
+          "短约进入同轮交叉挑战与核实",
+        );
+        await this.emitRun(client, account, runId);
+        await consume();
+        return;
+      }
+      if (Number(row.round) >= 2) {
+        await client.query(
+          `update swarm_run
+              set barrier_crossed_at=coalesce(barrier_crossed_at, now()),
+                  phase='cross', updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, runId],
+        );
+        phase = "cross";
+        barrierSet = true;
+      }
+    }
+    await emitProgress(client, progressCtx, phase, closed);
+    const matrix = closed.gapMatrix;
+    const canAnswer = closed.canAnswer;
+    const verifiedTotal = matrix.cells.reduce((sum, cell) => sum + cell.verified, 0);
+    const allExhausted =
+      matrix.cells.length > 0 &&
+      matrix.cells.every((cell) => cell.state === "exhausted_not_found");
+    const routes = await loadApproaches(client, account, runId);
+    const routesBlocked =
+      routes.length > 0 &&
+      routes.every((route) => ["blocked", "stopped", "merged"].includes(route.state));
+    const allBlocked =
+      (matrix.cells.length > 0 && matrix.cells.every((cell) => cell.state !== "open")) ||
+      routesBlocked;
+    const outOfRounds = Number(row.round) >= Number(row.limit_rounds);
+    const soft = evaluateSoftWatermark({
+      usedRounds: Number(row.round),
+      limitRounds: Number(row.limit_rounds),
+      activeMs: active,
+      limitMinutes: Number(row.limit_minutes),
+      spentCny: spent,
+      maxCny: maxCny > 0 ? maxCny : 0,
+    });
+    const reached =
+      canAnswer || allBlocked || outOfTime || outOfRounds || hardBudget || shortCross;
+    if (reached) {
+      const finishReason = canAnswer
+        ? "answered"
+        : allExhausted || allBlocked
+          ? "all_blocked"
+          : "limit";
+      const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
+      if (remainingMs <= 0 || hardBudget) {
+        await this.cancelNonPublishActions(client, account, runId, action?.key);
+        await settleAndFreeze(
+          client,
+          { account, runId },
+          finishReason as FinishCause,
+          action,
+        );
+        await consume();
+        return;
+      }
+      const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+      await client.query(
+        `update swarm_run
+            set state='finishing', phase=$6, finish_reason=$3, finish_deadline=$4,
+                state_reason=$5, active_since=coalesce(active_since, now()), updated_at=now()
+          where account_id=$1 and run_id=$2`,
+        [
+          account,
+          runId,
+          finishReason,
+          deadline,
+          "达标或到限：停止新增任务，正在让负责人收尾并提交成稿",
+          phase,
+        ],
+      );
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: `finish:v${row.plan_version}:r${row.round}`,
+        kind: "finish",
+        payload: {
+          planVersion: row.plan_version,
+          round: row.round,
+          finishReason,
+        },
+      });
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+        kind: "finish",
+        payload: { timeout: true },
+        nextAt: deadline,
+      });
+      await this.emitRun(client, account, runId);
+      await consume();
+      return;
+    }
+    const nextRound = Number(row.round) + 1;
+    const nextPhase: "independent" | "cross" =
+      barrierSet || nextRound >= 3 ? "cross" : "independent";
+    const near = soft.reached;
+    const nearReason = soft.reached
+      ? soft.reason === "rounds"
+        ? `快到额度了（轮次 ${row.round} / ${row.limit_rounds}）`
+        : soft.reason === "time"
+          ? `快到额度了（已用 ${Math.round(active / 60_000)} 分钟 / ${row.limit_minutes} 分钟）`
+          : soft.reason === "cost"
+            ? "快到额度了（费用接近预算上限）"
+            : "快到额度了"
+      : null;
+    const gaps = matrix.cells
+      .filter((cell) => cell.state !== "met")
+      .slice(0, 12)
+      .map((cell) => ({
+        id: `${cell.targetId ?? "__global__"}:${cell.dimensionId}`,
+        status: cell.state,
+        text: `${cell.dimensionId}：${cell.reasons.slice(0, 3).join("；")}`,
+      }));
+    await client.query(
+      `update swarm_run set round=$3, phase=$4, state=$5, state_reason=$6,
+         active_since=now(), updated_at=now()
+       where account_id=$1 and run_id=$2`,
+      [
+        account,
+        runId,
+        nextRound,
+        nextPhase,
+        near ? "near_limit" : "running",
+        nearReason,
+      ],
+    );
+    await enqueueAction(client, {
+      account,
+      runId,
+      key: `advance:v${row.plan_version}:r${nextRound}`,
+      kind: "advance",
+      payload: {
+        planVersion: row.plan_version,
+        round: nextRound,
+        phase: nextPhase,
+        gaps,
+      },
+    });
+    await this.emitRun(client, account, runId);
+    await consume();
+    void verifiedTotal;
+  }
+
   /**
    * 一轮结束：结算计时、按额度决定是继续下一轮还是收尾。
    * 返回是否已经安排了下一轮。
@@ -2698,11 +3774,17 @@ export class SwarmService {
     runId: string,
     state: "completed" | "failed" | "cancelled" | "cancel_unconfirmed",
     detail?: string,
+    action?: SwarmAction,
   ): Promise<{ continued: boolean }> {
     // 同一运行上还有别的回合在跑时，绝不能自己再起一回合：
-    // 验收里确认与「继续」并发跑了两个回合，后一个把前一个的 handle 顶掉，
-    // 「结束」就停不住团队了。谁来接下一轮，只认最后一个回合的结束。
-    if (this.dependencies.kernel.isLive(runId)) return { continued: false };
+    // 只有带 turn-end 动作的 v2 会退回 pending 延后复查；旧调用保持原行为。
+    if (this.dependencies.kernel.isLive(runId)) {
+      if (action)
+        throw new ApiFailure("TURN_PENDING", 409, "内核回合仍在运行，稍后复查。", {
+          reason: "kernel_live",
+        });
+      return { continued: false };
+    }
     type TurnDecision = {
       driver?: boolean;
       kickoff?: boolean;
@@ -2716,6 +3798,10 @@ export class SwarmService {
       if (!row) return;
       if (TERMINAL.has(row.state)) return;
       const driverManaged = Number(row.driver_version ?? 0) >= 2;
+      if (driverManaged && row.contract && Number((row.contract as any).version) === 2) {
+        await this.handleTurnEndV2(client, account, runId, row, state, detail, action);
+        return;
+      }
 
       // 已进入 finishing：回合结束直接本地结算（不再推进下一轮）。
       if (row.state === "finishing") {
@@ -3187,27 +4273,84 @@ export class SwarmService {
         );
         await this.closeInterventionForCard(client, account, approvalId);
         const row = await this.row(client, account, card.runId);
+        const v2 =
+          Number(row.driver_version ?? 0) >= 2 &&
+          row.contract &&
+          Number((row.contract as any).version) === 2;
         if (decision === "approve") {
+          const nextRound = Number(row.round) + 1;
+          const nextPhase =
+            row.barrier_crossed_at || nextRound >= 3 ? "cross" : row.phase;
           await client.query(
             `update swarm_run set state='running', state_reason=null, end_reason=null, ended_at=null,
-               round=round+1, phase=case when round+1 >= 3 then 'cross' else phase end,
-               active_since=now(), updated_at=now()
+               round=$3, phase=$4, active_since=now(), updated_at=now()
              where account_id=$1 and run_id=$2`,
-            [account, row.run_id],
+            [account, row.run_id, nextRound, nextPhase],
           );
+          if (v2) {
+            const matrix = (
+              await computeProjection(client, {
+                account,
+                runId: row.run_id,
+                planVersion: Number(row.plan_version ?? 1),
+                round: nextRound,
+                seq: Number(
+                  (
+                    await client.query(
+                      "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+                      [account, row.run_id],
+                    )
+                  ).rows[0]?.seq ?? 0,
+                ),
+              })
+            ).gapMatrix;
+            await enqueueAction(client, {
+              account,
+              runId: row.run_id,
+              key: `advance:v${row.plan_version}:r${nextRound}`,
+              kind: "advance",
+              payload: {
+                planVersion: row.plan_version,
+                round: nextRound,
+                phase: nextPhase,
+                gaps: matrix.cells
+                  .filter((cell) => cell.state !== "met")
+                  .slice(0, 12)
+                  .map((cell) => ({
+                    id: `${cell.targetId ?? "__global__"}:${cell.dimensionId}`,
+                    status: cell.state,
+                    text: `${cell.dimensionId}：${cell.reasons.slice(0, 3).join("；")}`,
+                  })),
+              },
+            });
+          }
           await this.emitRun(client, account, row.run_id);
           return row;
         }
-        await client.query(
-          `update swarm_run set state='partial', phase='cross',
-             state_reason=$3, end_reason='user_wrote_disputes', ended_at=now(), updated_at=now()
-           where account_id=$1 and run_id=$2`,
-          [
-            account,
-            card.runId,
-            "按「有争议」写入：有分歧的结论照实列在报告的争议一节。",
-          ],
-        );
+        if (v2) {
+          await client.query(
+            "update swarm_run set phase='cross', state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+            [
+              account,
+              card.runId,
+              "按「有争议」写入：有分歧的结论照实列在报告的争议一节。",
+            ],
+          );
+          await settleAndFreeze(client, { account, runId: card.runId }, "user_wrote_disputes");
+        } else {
+          await client.query(
+            `update swarm_run set state='partial', phase='cross',
+               state_reason=$3, end_reason='user_wrote_disputes', ended_at=now(), updated_at=now()
+             where account_id=$1 and run_id=$2`,
+            [
+              account,
+              card.runId,
+              "按「有争议」写入：有分歧的结论照实列在报告的争议一节。",
+            ],
+          );
+          await this.emitReport(client, account, card.runId, row.plan_version, "按「有争议」写入");
+          await this.emitRun(client, account, card.runId);
+        }
         await this.emitSimple(client, account, card.runId, "bus", {
           seq: 0,
           at: new Date().toISOString(),
@@ -3217,18 +4360,25 @@ export class SwarmService {
           text: "（按「有争议」写入报告，这次研究到此结束。）",
           refs: {},
         } satisfies BusEntry);
-        await this.emitReport(client, account, card.runId, row.plan_version, "按「有争议」写入");
-        await this.emitRun(client, account, card.runId);
         return row;
       };
       await this.dependencies.db.withAccount(account, finish);
       if (decision === "approve") {
-        await this.dependencies.kernel
-          .submit(account, card.runId, {
-            mode: "swarm",
-            prompt: `用户希望把分歧再查一轮。先看还有哪些结论停留在「有争议」，针对它们继续找证据或改主张，再重新核实一遍。`,
-          })
-          .catch(() => undefined);
+        const afterRow = await this.dependencies.db.withAccount(account, (client) =>
+          this.row(client, account, card.runId),
+        );
+        const v2After =
+          Number(afterRow.driver_version ?? 0) >= 2 &&
+          afterRow.contract &&
+          Number((afterRow.contract as any).version) === 2;
+        if (!v2After) {
+          await this.dependencies.kernel
+            .submit(account, card.runId, {
+              mode: "swarm",
+              prompt: `用户希望把分歧再查一轮。先看还有哪些结论停留在「有争议」，针对它们继续找证据或改主张，再重新核实一遍。`,
+            })
+            .catch(() => undefined);
+        }
         return { state: "approved", runId: card.runId, note: "已再查一轮。" };
       }
       await this.settleDeliveries(account, card.runId).catch(() => undefined);
@@ -3889,11 +5039,22 @@ export class SwarmService {
             : quota
               ? "模型账户额度不足（QUOTA）；已交的结论和证据都还在，这一轮直接停止。"
               : "运行遇到不可重试的致命错误；已得材料保留。";
-          await this.finalizeRunState(client, account, row, {
-            state: contractBudgetHit ? "partial" : "failed",
-            endReason: contractBudgetHit ? "limit" : "error",
-            reason,
-          });
+          if (row.contract && Number((row.contract as any).version) === 2) {
+            await this.cancelNonPublishActions(client, account, runId);
+            await client.query(
+              "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+              [account, runId, reason],
+            );
+            await settleAndFreeze(client, { account, runId }, "error");
+          } else {
+            await this.finalizeRunState(client, account, row, {
+              state: contractBudgetHit ? "partial" : "failed",
+              endReason: contractBudgetHit ? "limit" : "error",
+              reason,
+            });
+            await this.emitReport(client, account, runId, row.plan_version, reason);
+            await this.emitRun(client, account, runId);
+          }
           await this.emitSimple(client, account, runId, "bus", {
             seq: 0,
             at: new Date().toISOString(),
@@ -3903,8 +5064,6 @@ export class SwarmService {
             text: `（${reason}）`,
             refs: {},
           } satisfies BusEntry);
-          await this.emitReport(client, account, runId, row.plan_version, reason);
-          await this.emitRun(client, account, runId);
           return;
         }
         // 正在收尾：不推进动作，由收尾回合结束或超时动作本地结算。
@@ -3916,11 +5075,22 @@ export class SwarmService {
           await this.settleTiming(client, account, row);
           await cancelPendingActions(client, account, runId);
           const reason = "模型服务连续重试仍失败；已得材料保留。";
-          await this.finalizeRunState(client, account, row, {
-            state: "failed",
-            endReason: "error",
-            reason,
-          });
+          if (row.contract && Number((row.contract as any).version) === 2) {
+            await this.cancelNonPublishActions(client, account, runId);
+            await client.query(
+              "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
+              [account, runId, reason],
+            );
+            await settleAndFreeze(client, { account, runId }, "error");
+          } else {
+            await this.finalizeRunState(client, account, row, {
+              state: "failed",
+              endReason: "error",
+              reason,
+            });
+            await this.emitReport(client, account, runId, row.plan_version, reason);
+            await this.emitRun(client, account, runId);
+          }
           await this.emitSimple(client, account, runId, "bus", {
             seq: 0,
             at: new Date().toISOString(),
@@ -3930,8 +5100,6 @@ export class SwarmService {
             text: `（${reason}）`,
             refs: {},
           } satisfies BusEntry);
-          await this.emitReport(client, account, runId, row.plan_version, reason);
-          await this.emitRun(client, account, runId);
           return;
         }
         // 瞬错：不标 paused，保持 running/near_limit，等退避后的重试动作。
@@ -4179,16 +5347,87 @@ export class SwarmService {
       if (input[field] !== undefined) metaData[field] = input[field];
     return this.dependencies.db.withAccount(account, async (client) => {
       const metaRow = await this.row(client, account, runId);
+      const v2Contract =
+        Number(metaRow.driver_version ?? 0) >= 2 &&
+        metaRow.contract &&
+        Number((metaRow.contract as any).version) === 2
+          ? (metaRow.contract as SwarmContract)
+          : null;
       // D3：到限（或已经在收尾/结束）之后不再新增任务。PRD §3 要求到限就停止开新活。
       if (input.kind === "task") {
-        const blocked = ["near_limit", "awaiting_review", "done", "partial", "unresolved", "cancelled", "failed"];
-        const exhausted = Number(metaRow.round) >= Number(metaRow.limit_rounds ?? Number.POSITIVE_INFINITY);
-        if (blocked.includes(String(metaRow.state)) || exhausted)
-          throw new ApiFailure(
-            "LIMIT_REACHED",
-            409,
-            `到限了（${String(metaRow.state)}${exhausted ? "，轮数已用满" : ""}）：不再新增任务。要接着做，先让用户批准追加额度，或直接收尾出报告。`,
+        if (v2Contract) {
+          const closedRounds = Number(
+            (
+              await client.query(
+                `select count(*)::int as n from swarm_round_gap
+                  where account_id=$1 and run_id=$2 and plan_version=$3`,
+                [account, runId, metaRow.plan_version],
+              )
+            ).rows[0]?.n ?? 0,
           );
+          const kind = String(metaData.kind ?? "research");
+          const reviewKind = kind === "review" || kind === "verify";
+          const finishingOrEnded = ["finishing", "awaiting_review", "done", "partial", "unresolved", "cancelled", "failed"].includes(
+            String(metaRow.state),
+          );
+          const exhausted = closedRounds >= Number(metaRow.limit_rounds ?? Number.POSITIVE_INFINITY);
+          const nearLimitBlocked = String(metaRow.state) === "near_limit" && !reviewKind;
+          if (finishingOrEnded || exhausted || nearLimitBlocked)
+            throw new ApiFailure(
+              "LIMIT_REACHED",
+              409,
+              `到限了（${String(metaRow.state)}${exhausted ? "，轮数已用满" : ""}）：不再新增任务。`,
+            );
+          // 校验任务 target/dimension 不越界。
+          const targetIdRaw = metaData.targetId;
+          if (typeof targetIdRaw === "string" && targetIdRaw) {
+            const targets = (v2Contract.targets ?? []).map((target) => target.targetId);
+            if (v2Contract.mode !== "discovery" && !targets.includes(targetIdRaw))
+              throw new ApiFailure("INVALID_INPUT", 422, `任务目标 ${targetIdRaw} 不在契约内。`, {
+                path: "targetId",
+              });
+            if (targetIdRaw === "__global__")
+              throw new ApiFailure("INVALID_INPUT", 422, "任务目标不能使用保留键 __global__。", {
+                path: "targetId",
+              });
+          }
+          if (Array.isArray(metaData.dimensionIds)) {
+            for (const dim of metaData.dimensionIds) {
+              if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
+                throw new ApiFailure("INVALID_INPUT", 422, `任务维度 ${String(dim)} 不在契约内。`, {
+                  path: "dimensionIds",
+                });
+            }
+            if (typeof targetIdRaw === "string" && targetIdRaw && v2Contract.mode !== "discovery") {
+              const targetSpec = (v2Contract.targets ?? []).find(
+                (entry) => entry.targetId === targetIdRaw,
+              );
+              const allowed = targetSpec?.requiredDimensions?.length
+                ? new Set(targetSpec.requiredDimensions)
+                : null;
+              if (allowed) {
+                for (const dim of metaData.dimensionIds) {
+                  if (!allowed.has(String(dim)))
+                    throw new ApiFailure(
+                      "INVALID_INPUT",
+                      422,
+                      `任务维度 ${String(dim)} 不属于目标 ${targetIdRaw} 的 requiredDimensions。`,
+                      { path: "dimensionIds" },
+                    );
+                }
+              }
+            }
+          }
+        } else {
+          const blocked = ["near_limit", "awaiting_review", "done", "partial", "unresolved", "cancelled", "failed"];
+          const exhausted = Number(metaRow.round) >= Number(metaRow.limit_rounds ?? Number.POSITIVE_INFINITY);
+          if (blocked.includes(String(metaRow.state)) || exhausted)
+            throw new ApiFailure(
+              "LIMIT_REACHED",
+              409,
+              `到限了（${String(metaRow.state)}${exhausted ? "，轮数已用满" : ""}）：不再新增任务。要接着做，先让用户批准追加额度，或直接收尾出报告。`,
+            );
+        }
       }
       await client.query(
         `insert into swarm_meta(account_id,run_id,kind,ref_id,data) values($1,$2,$3,$4,$5)
@@ -4239,6 +5478,7 @@ export class SwarmService {
           } satisfies SwarmTask);
         }
       }
+      if (v2Contract) await this.refreshProgress(client, account, runId, await this.row(client, account, runId));
       return { ok: true } as const;
     });
   }
@@ -4309,11 +5549,12 @@ export class SwarmService {
       submissionId: string;
       memberId: string;
       targetKey?: string;
+      dimensionIds?: string[];
+      contract?: SwarmContract | null;
     },
     raw: unknown,
     index: number,
   ): Promise<void> {
-    if (!this.dependencies.sensingBus) return;
     const input = obj(raw);
     const source = obj(input.source);
     const basePath = `evidence[${index}]`;
@@ -4364,11 +5605,13 @@ export class SwarmService {
     } as unknown as Parameters<typeof runPreflight>[1];
 
     if (probeId) {
-      const found = await client.query(
-        "select 1 from swarm_probe where account_id=$1 and run_id=$2 and id::text=$3 limit 1",
-        [context.account, context.runId, probeId],
-      );
-      if (!found.rowCount)
+      const probe = (
+        await client.query(
+          "select * from swarm_probe where account_id=$1 and run_id=$2 and id::text=$3 limit 1",
+          [context.account, context.runId, probeId],
+        )
+      ).rows[0] as Record<string, any> | undefined;
+      if (!probe)
         throw new ApiFailure(
           "probe_not_in_run",
           422,
@@ -4380,6 +5623,249 @@ export class SwarmService {
             candidates: [],
           },
         );
+      const probeFail = (code: string, message: string, observed: Record<string, unknown> = {}) =>
+        new ApiFailure(code, 422, message, {
+          path: `${basePath}.probeId`,
+          reasonCode: code,
+          observed: { probeId, ...observed },
+          candidates: [],
+        });
+      if (probe.passed !== true)
+        throw probeFail("probe_not_passed", "失败探针只能证明失败原因，不能作为通过资产证据。", {
+          passed: probe.passed ?? null,
+          reason: probe.reason ?? null,
+        });
+      if (
+        context.targetKey &&
+        String(probe.target_key ?? "__global__") !== String(context.targetKey)
+      )
+        throw probeFail("probe_target_mismatch", "探针目标与当前主张/任务目标不一致。", {
+          targetKey: String(probe.target_key ?? ""),
+          expectedTargetKey: context.targetKey,
+        });
+      if (String(probe.rule_version ?? "") !== PREFLIGHT_RULE_VERSION)
+        throw probeFail("probe_rule_mismatch", "探针规则版本不是当前有效规则，禁止降标使用旧规则。", {
+          ruleVersion: String(probe.rule_version ?? ""),
+        });
+      let measurements: Record<string, any> = {};
+      try {
+        measurements =
+          typeof probe.measurements === "string"
+            ? JSON.parse(probe.measurements)
+            : obj(probe.measurements);
+      } catch {
+        measurements = {};
+      }
+      const kind = String(measurements.kind ?? "");
+      const files = obj(measurements.files);
+      const primary = obj(files.primary);
+      if (context.contract && String(probe.requirement_id ?? "global") !== "global") {
+        const requirement = (context.contract.assetRequirements ?? []).find(
+          (entry) => entry.id === String(probe.requirement_id),
+        );
+        if (!requirement)
+          throw probeFail("probe_requirement_mismatch", "探针要求不在当前契约内。", {
+            requirementId: String(probe.requirement_id),
+          });
+        if (String(requirement.kind) !== kind)
+          throw probeFail("probe_requirement_mismatch", "探针种类与契约要求不一致。", {
+            requirementId: requirement.id,
+            kind,
+          });
+        if (
+          context.dimensionIds?.length &&
+          !context.dimensionIds.includes(requirement.dimensionId)
+        )
+          throw probeFail("probe_requirement_mismatch", "探针要求维度不包含在主张绑定维度内。", {
+            requirementId: requirement.id,
+            dimensionId: requirement.dimensionId,
+            dimensionIds: context.dimensionIds,
+          });
+      }
+      if (
+        ["direct_pdf", "high_res_image", "geo_point", "captioned_video", "git_repo", "readable_webpage"].includes(
+          kind,
+        )
+      ) {
+        if (
+          typeof primary.storageKey !== "string" ||
+          !primary.storageKey ||
+          typeof primary.hash !== "string" ||
+          !/^[0-9a-f]{64}$/i.test(primary.hash) ||
+          typeof primary.bytes !== "number"
+        )
+          throw probeFail("probe_files_incomplete", "探针缺少完整 CAS 原件，不能作为通过资产。", { kind });
+        const sidecars = obj(files.sidecars);
+        const requiredSidecars: string[] =
+          kind === "direct_pdf"
+            ? ["toc", "pages.jsonl"]
+            : kind === "readable_webpage"
+              ? ["content.md", "headings"]
+              : kind === "git_repo"
+                ? ["meta", "tree", "snippets"]
+                : kind === "captioned_video"
+                  ? measurements.requireCaptions === false || measurements.timecodeChecked === false
+                    ? ["meta"]
+                    : ["meta", "transcript"]
+                  : [];
+        for (const name of requiredSidecars) {
+          const sidecar = obj(sidecars[name]);
+          if (typeof sidecar.storageKey !== "string" || !sidecar.storageKey)
+            throw probeFail("probe_files_incomplete", `探针缺少派生件 ${name}。`, { kind });
+        }
+      }
+      const locator = obj(input.locator);
+      const hasLocator = ["page", "section", "lines", "quote"].some((key) => {
+        const value = locator[key];
+        return value !== undefined && value !== null && String(value).trim() !== "";
+      });
+      if (!hasLocator)
+        throw probeFail("probe_locator_required", "探针证据必须给出与原件一致的真实定位 locator。");
+      const norm = (value: unknown) =>
+        String(value ?? "")
+          .normalize("NFKC")
+          .toLowerCase()
+          .replace(/\s+/g, " ")
+          .trim();
+      const readAssetText = async (storageKey: unknown): Promise<string | null> => {
+        if (typeof storageKey !== "string" || !storageKey) return null;
+        try {
+          const bytes = await readDocumentAsset(context.account, context.runId, storageKey);
+          return bytes ? bytes.toString("utf8") : null;
+        } catch {
+          return null;
+        }
+      };
+      const sidecars = obj(files.sidecars);
+      if (kind === "direct_pdf") {
+        const pageLocators = Array.isArray(measurements.pageLocators)
+          ? measurements.pageLocators
+          : [];
+        const totalPages =
+          typeof measurements.pages === "number" && measurements.pages > 0
+            ? Number(measurements.pages)
+            : Math.max(1, ...pageLocators.map((entry: any) => Number(entry?.page ?? 1)));
+        const allowedPages = new Set<number>(
+          pageLocators.length
+            ? pageLocators.map((entry: any) => Number(entry?.page ?? 1))
+            : Array.from({ length: totalPages }, (_, i) => i + 1),
+        );
+        const locatorPage =
+          typeof locator.page === "number" ? Number(locator.page) : null;
+        if (locatorPage !== null && (!Number.isFinite(locatorPage) || locatorPage < 1 || locatorPage > totalPages || !allowedPages.has(locatorPage)))
+          throw probeFail("probe_locator_mismatch", "证据 locator 页码超出探针原件页范围。", {
+            locatorPage,
+            pages: totalPages,
+          });
+        const quote = typeof locator.quote === "string" ? norm(locator.quote) : "";
+        if (quote) {
+          const pagesText = await readAssetText(obj(sidecars["pages.jsonl"]).storageKey);
+          if (pagesText) {
+            const rows = pagesText
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .map((line) => {
+                try {
+                  return JSON.parse(line) as { page?: number; text?: string };
+                } catch {
+                  return null;
+                }
+              })
+              .filter(Boolean) as Array<{ page?: number; text?: string }>;
+            const relevant = locatorPage !== null
+              ? rows.filter((row) => Number(row.page) === locatorPage)
+              : rows;
+            const haystack = norm(relevant.map((row) => String(row.text ?? "")).join(" "));
+            if (!haystack.includes(quote))
+              throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针 PDF 对应页正文中。", {
+                locatorPage,
+              });
+          } else {
+            const first = pageLocators[0];
+            const expectedQuote = typeof first?.excerpt === "string" ? norm(first.excerpt) : "";
+            if (expectedQuote && !expectedQuote.includes(quote) && !quote.includes(expectedQuote))
+              throw probeFail("probe_locator_mismatch", "证据 locator 摘句与探针原件不一致。");
+          }
+        }
+      } else if (kind === "readable_webpage") {
+        const contentText = await readAssetText(obj(files.primary).storageKey);
+        const headings = Array.isArray(measurements.headings) ? measurements.headings : [];
+        const headingTitles = headings.map((entry: any) => norm(entry?.title)).filter(Boolean);
+        const title = norm(measurements.title ?? measurements.pageTitle ?? "");
+        if (typeof locator.section === "string" && locator.section.trim()) {
+          const sectionNorm = norm(locator.section);
+          const genericSection = /^(正文|primary|content\.md|content|主体|全文)$/i.test(sectionNorm);
+          if (!genericSection) {
+            const sectionOk =
+              headingTitles.some((h) => h.includes(sectionNorm) || sectionNorm.includes(h)) ||
+              (title && (title.includes(sectionNorm) || sectionNorm.includes(title))) ||
+              (contentText ? norm(contentText).includes(sectionNorm) : false);
+            if (!sectionOk)
+              throw probeFail("probe_locator_mismatch", "证据 locator 章节与探针网页标题/正文不一致。", {
+                locatorSection: locator.section,
+              });
+          }
+        }
+        if (typeof locator.quote === "string" && locator.quote.trim()) {
+          const quoteNorm = norm(locator.quote);
+          const titleQuote = title && (title.includes(quoteNorm) || quoteNorm.includes(title));
+          if (contentText) {
+            if (!norm(contentText).includes(quoteNorm) && !titleQuote)
+              throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针网页正文中。");
+          }
+        }
+      } else if (kind === "captioned_video") {
+        const cues = Array.isArray(measurements.transcript)
+          ? (measurements.transcript as Array<{ start?: number; end?: number; text?: string }>)
+          : [];
+        const quote = typeof locator.quote === "string" ? norm(locator.quote) : "";
+        if (quote && cues.length) {
+          const found = cues.some((cue) => norm(cue?.text).includes(quote));
+          if (!found)
+            throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针字幕中。", {
+              cues: cues.length,
+            });
+        }
+        if (cues.length && locator.lines !== undefined && locator.lines !== null) {
+          const wanted = String(locator.lines).match(/\d+/g)?.map(Number) ?? [];
+          if (
+            wanted.length &&
+            (Math.min(...wanted) < 1 || Math.max(...wanted) > cues.length)
+          )
+            throw probeFail("probe_locator_mismatch", "证据 locator 字幕行超出探针字幕范围。", {
+              lines: locator.lines,
+              cues: cues.length,
+            });
+        }
+      } else if (kind === "geo_point") {
+        const expectedSection = norm(measurements.name ?? measurements.poiId ?? "POI");
+        if (
+          typeof locator.section === "string" &&
+          locator.section.trim() &&
+          expectedSection &&
+          !expectedSection.includes(norm(locator.section)) &&
+          !norm(locator.section).includes(expectedSection)
+        )
+          throw probeFail("probe_locator_mismatch", "证据 locator 地点与探针 POI 不一致。", {
+            locatorSection: locator.section,
+          });
+      } else if (kind === "git_repo") {
+        const commit = String(measurements.commitSha ?? "");
+        const section = typeof locator.section === "string" ? locator.section.trim() : "";
+        if (
+          commit &&
+          section &&
+          !norm(commit).includes(norm(section)) &&
+          !norm(section).includes(norm(commit))
+        ) {
+          // 允许文件路径/树定位，仅在明显写着别的 commit 时拒绝。
+          if (/^[0-9a-f]{7,40}$/i.test(section))
+            throw probeFail("probe_locator_mismatch", "证据 locator commit 与探针 commit 不一致。", {
+              expectedCommit: commit,
+            });
+        }
+      }
     }
 
     if (url || docId) {
@@ -4506,11 +5992,129 @@ export class SwarmService {
       const taskId = typeof input.taskId === "string" ? input.taskId : null;
       const fold = await loadFold(client, account, runId);
       const task = taskId ? fold.tasks.get(taskId) : undefined;
+      const taskMeta = taskId ? fold.taskMeta.get(taskId) : undefined;
       const routeId =
         (typeof input.routeId === "string" ? input.routeId : null) ??
         member.routeId ??
         task?.routeId ??
         null;
+      const v2Contract: SwarmContract | null =
+        Number(row.driver_version ?? 0) >= 2 &&
+        row.contract &&
+        Number((row.contract as any).version) === 2
+          ? (row.contract as SwarmContract)
+          : null;
+      let resolvedBinding: { targetId: string | null; dimensionIds: string[] } | null = null;
+      if (v2Contract && (kind === "claim" || kind === "negative")) {
+        const rawClaim = input.claim ? obj(input.claim) : {};
+        const rawTargetVal = rawClaim.targetId !== undefined ? rawClaim.targetId : input.targetId;
+        const taskTarget =
+          (typeof taskMeta?.targetId === "string" && taskMeta.targetId) ||
+          (typeof task?.targetId === "string" && task.targetId) ||
+          null;
+        let targetId: string | null = null;
+        const rawTarget =
+          rawTargetVal === undefined || rawTargetVal === null
+            ? ""
+            : typeof rawTargetVal === "string"
+              ? rawTargetVal.trim()
+              : "__invalid__";
+        if (rawTarget === "__invalid__" || rawTarget === "__global__")
+          throw new ApiFailure("INVALID_INPUT", 422, "claim.targetId 不合法。", { path: "targetId" });
+        if (rawTarget) {
+          if (!(v2Contract.targets ?? []).some((target) => target.targetId === rawTarget))
+            throw new ApiFailure("INVALID_INPUT", 422, `targetId ${rawTarget} 不在契约内。`, {
+              path: "targetId",
+            });
+          if (taskTarget && taskTarget !== rawTarget)
+            throw new ApiFailure("INVALID_INPUT", 422, "targetId 与任务绑定的目标不一致。", {
+              path: "targetId",
+            });
+          targetId = rawTarget;
+        } else if (taskTarget) {
+          if (!(v2Contract.targets ?? []).some((target) => target.targetId === taskTarget))
+            throw new ApiFailure("INVALID_INPUT", 422, `任务目标 ${taskTarget} 不在契约内。`, {
+              path: "targetId",
+            });
+          targetId = taskTarget;
+        } else if (v2Contract.mode === "discovery") {
+          targetId = null;
+        } else if ((v2Contract.targets ?? []).length === 1) {
+          targetId = v2Contract.targets![0].targetId;
+        } else {
+          throw new ApiFailure("INVALID_INPUT", 422, "缺少 targetId，无法确定所属单元格。", {
+            path: "targetId",
+          });
+        }
+        const rawDimsVal =
+          rawClaim.dimensionIds !== undefined ? rawClaim.dimensionIds : input.dimensionIds;
+        const readDims = (value: unknown): string[] | null => {
+          if (value === undefined || value === null) return null;
+          if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim()))
+            throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 必须是非空字符串数组。", {
+              path: "dimensionIds",
+            });
+          return [...new Set(value.map((entry) => String(entry).trim()))];
+        };
+        const providedDims = readDims(rawDimsVal);
+        const taskDimsRaw =
+          Array.isArray(taskMeta?.dimensionIds) && taskMeta!.dimensionIds!.length
+            ? taskMeta!.dimensionIds!.map(String)
+            : Array.isArray(task?.dimensionIds) && task!.dimensionIds!.length
+              ? task!.dimensionIds!.map(String)
+              : [];
+        const targetSpec = (v2Contract.targets ?? []).find((entry) => entry.targetId === targetId);
+        const allowedDims = new Set(
+          targetSpec?.requiredDimensions?.length
+            ? targetSpec.requiredDimensions
+            : v2Contract.coverageDimensions.map((dim) => dim.id),
+        );
+        let dimensionIds: string[];
+        if (providedDims) {
+          if (!providedDims.length)
+            throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 不能为空。", {
+              path: "dimensionIds",
+            });
+          for (const dim of providedDims)
+            if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
+              throw new ApiFailure("INVALID_INPUT", 422, `dimensionId ${dim} 不在契约内。`, {
+                path: "dimensionIds",
+              });
+          if (taskDimsRaw.length > 0) {
+            const a = [...providedDims].sort().join("|");
+            const b = [...new Set(taskDimsRaw.map(String))].sort().join("|");
+            if (a !== b)
+              throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 与任务绑定的维度不一致。", {
+                path: "dimensionIds",
+              });
+          }
+          dimensionIds = providedDims;
+        } else if (taskDimsRaw.length) {
+          for (const dim of taskDimsRaw)
+            if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
+              throw new ApiFailure("INVALID_INPUT", 422, `任务维度 ${dim} 不在契约内。`, {
+                path: "dimensionIds",
+              });
+          dimensionIds = [...new Set(taskDimsRaw)];
+        } else {
+          dimensionIds = [...allowedDims];
+        }
+        if (v2Contract.mode !== "discovery" && targetSpec?.requiredDimensions?.length) {
+          for (const dim of dimensionIds)
+            if (!allowedDims.has(dim))
+              throw new ApiFailure(
+                "INVALID_INPUT",
+                422,
+                `dimensionId ${dim} 不属于目标 ${targetId} 的 requiredDimensions。`,
+                { path: "dimensionIds" },
+              );
+        }
+        if (!dimensionIds.length)
+          throw new ApiFailure("INVALID_INPUT", 422, "claim 至少要绑定一个维度。", {
+            path: "dimensionIds",
+          });
+        resolvedBinding = { targetId, dimensionIds };
+      }
 
       const result: SubmissionResult = {
         submissionId,
@@ -4528,9 +6132,13 @@ export class SwarmService {
       if (evidenceInput.length > MAX_EVIDENCE_PER_SUBMISSION)
         throw new ApiFailure("EVIDENCE_TOO_MANY", 400, "一次最多交 20 条证据。");
       const submitTargetKey =
-        typeof input.targetId === "string" && input.targetId.trim()
-          ? input.targetId.trim()
-          : undefined;
+        v2Contract && (kind === "claim" || kind === "negative")
+          ? v2Contract.mode === "discovery"
+            ? "__global__"
+            : resolvedBinding?.targetId ?? undefined
+          : typeof input.targetId === "string" && input.targetId.trim()
+            ? input.targetId.trim()
+            : undefined;
       const topInput = obj(input);
       for (const [evidenceIndex, raw] of evidenceInput.entries()) {
         const rawEvidence = { ...obj(raw) };
@@ -4555,7 +6163,7 @@ export class SwarmService {
           if (rawEvidence[field] === undefined && topInput[field] !== undefined)
             rawEvidence[field] = topInput[field];
         }
-        if (Number(row.driver_version ?? 0) >= 2 && this.dependencies.sensingBus)
+        if (Number(row.driver_version ?? 0) >= 2)
           await this.validateSubmitEvidence(
             client,
             {
@@ -4564,6 +6172,8 @@ export class SwarmService {
               submissionId,
               memberId: member.id,
               ...(submitTargetKey ? { targetKey: submitTargetKey } : {}),
+              ...(resolvedBinding ? { dimensionIds: resolvedBinding.dimensionIds } : {}),
+              ...(v2Contract ? { contract: v2Contract } : {}),
             },
             rawEvidence,
             evidenceIndex,
@@ -4587,6 +6197,10 @@ export class SwarmService {
         for (const field of ["targetId", "dimensionIds", "scope", "validWindow"] as const)
           if (claimWithMeta[field] === undefined && input[field] !== undefined)
             claimWithMeta[field] = input[field];
+        if (resolvedBinding) {
+          claimWithMeta.targetId = resolvedBinding.targetId;
+          claimWithMeta.dimensionIds = resolvedBinding.dimensionIds;
+        }
         const claimInput =
           kind === "negative"
             ? readClaim({
@@ -4680,6 +6294,9 @@ export class SwarmService {
         kind,
         result,
       });
+      if (v2Contract) {
+        await this.refreshProgress(client, account, runId, await this.row(client, account, runId));
+      }
       await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
       await this.emitRun(client, account, runId);
       // 覆盖涨了就提醒负责人（D2）；提醒本身失败不影响这次提交。
@@ -4803,6 +6420,8 @@ export class SwarmService {
               : `${reviewInput.kind}：${outcome.claim.text.slice(0, 60)}`,
         refs: { claimId: outcome.claim.id, reviewId: outcome.review.id },
       } satisfies BusEntry);
+      if (driverVersion >= 2 && row.contract && Number((row.contract as any).version) === 2)
+        await this.refreshProgress(client, account, runId, await this.row(client, account, runId));
       await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
       await this.emitRun(client, account, runId);
       return { review: outcome.review, claim: outcome.claim };
@@ -4851,7 +6470,9 @@ export class SwarmService {
         contractMode === "audit" ||
         contractMode === "supplement";
       const phase: "independent" | "cross" =
-        barrierCrossed || Number(row.round) >= 3 ? "cross" : "independent";
+        barrierCrossed || (!contractMode && Number(row.round) >= 3)
+          ? "cross"
+          : "independent";
       const mode = input.include === "full" ? "full" : "summary";
 
       // 按 id 取全文：AI 要细看某条时走这条，不用把整块黑板读回来。
@@ -5010,7 +6631,7 @@ export class SwarmService {
       const claims = await latestClaims(client, account, runId, { limit: 300 });
       const evidence = await loadEvidence(client, account, runId);
       const evidenceById = new Map(evidence.map((entry) => [entry.id, entry]));
-      return buildCoverage({
+      const base = buildCoverage({
         routes: (plan?.routes ?? []).map((route) => ({ id: route.id, title: route.title })),
         claims: claims.map((claim) => ({
           id: claim.id,
@@ -5034,6 +6655,43 @@ export class SwarmService {
           )
           .filter(Boolean) as never,
       });
+      if (
+        Number(row.driver_version ?? 0) < 2 ||
+        !row.contract ||
+        Number((row.contract as any).version) !== 2
+      )
+        return base;
+      const seq = Number(
+        (
+          await client.query(
+            "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+            [account, runId],
+          )
+        ).rows[0]?.seq ?? 0,
+      );
+      const projection = await computeProjection(client, {
+        account,
+        runId,
+        planVersion: Number(row.plan_version ?? 1),
+        round: Number(row.round ?? 0),
+        seq,
+      });
+      const activeMs = this.accumulate(row);
+      const spent = await this.spentCny(client, account, runId);
+      const maxCny = Number((row.contract as SwarmContract).budget.maxCny ?? 0);
+      const cnyValue = maxCny > 0 ? Math.max(0, Number((maxCny - spent).toFixed(6))) : null;
+      return {
+        ...base,
+        contract: row.contract as SwarmContract,
+        gapMatrix: projection.gapMatrix,
+        lanes: projection.lanes,
+        canAnswer: projection.canAnswer,
+        remaining: {
+          rounds: Math.max(0, Number(row.limit_rounds ?? 0) - Number(row.round ?? 0)),
+          ms: Math.max(0, Number(row.limit_minutes ?? 0) * 60_000 - activeMs),
+          cny: { value: cnyValue, known: cnyValue !== null },
+        },
+      };
     });
   }
 
@@ -5044,21 +6702,237 @@ export class SwarmService {
   async writeNarrative(
     account: string,
     runId: string,
-    input: { markdown?: unknown; member?: unknown },
-  ): Promise<{ narrative: string; citedClaims: number; unknownCitations: string[] }> {
+    input: { markdown?: unknown; member?: unknown; finish?: unknown; exhausted?: unknown },
+  ): Promise<{
+    narrative: string;
+    citedClaims: number;
+    unknownCitations: string[];
+    exhausted?: Exhaust[];
+    finishing?: boolean;
+  }> {
     const markdown = typeof input.markdown === "string" ? input.markdown.trim() : "";
     if (markdown.length < 40)
       throw new ApiFailure("NARRATIVE_TOO_SHORT", 400, "成稿太短：至少写清框架、判断、建议与风险。");
     if (markdown.length > 60000)
       throw new ApiFailure("NARRATIVE_TOO_LONG", 400, "成稿超出 6 万字。");
     return this.dependencies.db.withAccount(account, async (client) => {
-      const row = await this.row(client, account, runId);
+      await client.query(
+        "select run_id from swarm_run where account_id=$1 and run_id=$2 for update",
+        [account, runId],
+      );
+      let row = await this.row(client, account, runId);
       const memberName =
         typeof input.member === "string" && input.member.trim() !== ""
           ? input.member.trim()
           : "lead";
       if (memberName !== "lead")
         throw new ApiFailure("NARRATIVE_LEAD_ONLY", 403, "成稿由负责人写。");
+      const frozen = (
+        await client.query(
+          "select version from swarm_delivery where account_id=$1 and run_id=$2 limit 1",
+          [account, runId],
+        )
+      ).rows[0];
+      if (frozen) throw new ApiFailure("RUN_ENDED", 409, "这次群研交付已经冻结，不再改写。");
+      const contract =
+        Number(row.driver_version ?? 0) >= 2 &&
+        row.contract &&
+        Number((row.contract as any).version) === 2
+          ? (row.contract as SwarmContract)
+          : null;
+      const rawRow = (
+        await client.query(
+          "select delivery_draft, created_at, started_at from swarm_run where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0] as { delivery_draft?: unknown; created_at?: unknown; started_at?: unknown } | undefined;
+      const parseLoose = (value: unknown): any => {
+        if (typeof value === "string") {
+          try {
+            return JSON.parse(value);
+          } catch {
+            return null;
+          }
+        }
+        return value ?? null;
+      };
+      const draftRoot = obj(parseLoose(rawRow?.delivery_draft));
+      const declarations: Exhaust[] = [];
+      if (input.exhausted !== undefined) {
+        if (!contract)
+          throw new ApiFailure("GAP_NOT_EXHAUSTED", 409, "只有 v2 契约运行可以声明穷尽。", {
+            reason: "contract_required",
+          });
+        if (!Array.isArray(input.exhausted))
+          throw new ApiFailure("GAP_NOT_EXHAUSTED", 409, "exhausted 必须是数组。", {
+            path: "exhausted",
+            reason: "invalid_shape",
+          });
+        const cutNow: Cut = {
+          account,
+          runId,
+          planVersion: Number(row.plan_version ?? 1),
+          round: Number(row.round ?? 1),
+          seq: Number(
+            (
+              await client.query(
+                "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+                [account, runId],
+              )
+            ).rows[0]?.seq ?? 0,
+          ),
+        };
+        const projectionNow = await computeProjection(client, cutNow);
+        const closedRows = (
+          await client.query(
+            `select round, stats from swarm_round_gap
+              where account_id=$1 and run_id=$2 and plan_version=$3
+              order by round desc`,
+            [account, runId, row.plan_version],
+          )
+        ).rows.map((entry) => ({ round: Number(entry.round), stats: parseLoose(entry.stats) }));
+        for (let index = 0; index < input.exhausted.length; index += 1) {
+          const rawDecl = obj(input.exhausted[index]);
+          const targetId =
+            rawDecl.targetId === null || rawDecl.targetId === undefined
+              ? null
+              : typeof rawDecl.targetId === "string"
+                ? rawDecl.targetId
+                : null;
+          const dimensionId = typeof rawDecl.dimensionId === "string" ? rawDecl.dimensionId.trim() : "";
+          const scope = typeof rawDecl.scope === "string" ? rawDecl.scope.trim() : "";
+          const from = typeof rawDecl.from === "string" ? rawDecl.from : "";
+          const to = typeof rawDecl.to === "string" ? rawDecl.to : "";
+          const invalid = (reason: string, extra: Record<string, unknown> = {}) =>
+            new ApiFailure("GAP_NOT_EXHAUSTED", 409, `穷尽声明未通过复核：${reason}`, {
+              path: `exhausted[${index}]`,
+              reason,
+              ...extra,
+            });
+          if (contract.mode === "discovery" && targetId !== null)
+            throw invalid("discovery 只能声明全局格（targetId=null）");
+          if (contract.mode !== "discovery" && !(contract.targets ?? []).some((t) => t.targetId === targetId))
+            throw invalid("targetId 不在契约内");
+          if (!contract.coverageDimensions.some((dim) => dim.id === dimensionId))
+            throw invalid("dimensionId 不在契约覆盖维度内");
+          if (!scope) throw invalid("scope 不能为空");
+          const fromMs = Date.parse(from);
+          const toMs = Date.parse(to);
+          if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs > toMs)
+            throw invalid("from/to 不是有效时间范围");
+          const startedMs =
+            rawRow?.started_at instanceof Date
+              ? rawRow.started_at.getTime()
+              : rawRow?.started_at
+                ? Date.parse(String(rawRow.started_at))
+                : NaN;
+          const periodStart = Number.isFinite(startedMs) ? startedMs - 1000 : 0;
+          if (fromMs < periodStart || toMs > Date.now() + 5000)
+            throw invalid("声明时间范围超出本 run 观测期");
+          const cell = projectionNow.gapMatrix.cells.find(
+            (entry) => entry.targetId === targetId && entry.dimensionId === dimensionId,
+          );
+          if (!cell) throw invalid("找不到对应矩阵格");
+          if (cell.state !== "open")
+            throw invalid("只有 open 格可以声明穷尽", {
+              cell,
+              gaps: projectionNow.gapMatrix.cells.filter((entry) => entry.state !== "met"),
+            });
+          if ((cell.zeroGainRounds ?? 0) < 2)
+            throw invalid("最近没有连续 2 个完整零增益轮", {
+              zeroGainRounds: cell.zeroGainRounds ?? 0,
+              cell,
+            });
+          const latestClosed = closedRows[0] ?? null;
+          const closedCell =
+            latestClosed?.stats?.cells?.find(
+              (entry: any) =>
+                (entry.targetId ?? null) === targetId && entry.dimensionId === dimensionId,
+            ) ?? null;
+          if (
+            !closedCell ||
+            closedCell.complete !== true ||
+            Number(closedCell.zeroGainRounds ?? 0) < 2
+          )
+            throw invalid("最近关闭的轮次没有连续 2 个完整零增益轮", {
+              closedRound: latestClosed?.round ?? null,
+              cell,
+            });
+          const receiptIds = Array.isArray(closedCell.receiptIds)
+            ? closedCell.receiptIds.map(String)
+            : [];
+          if (!receiptIds.length)
+            throw invalid("零增益轮缺少可核对检索回执", { cell });
+          const range = (
+            await client.query(
+              `select min(observed_at) as min_at, max(observed_at) as max_at
+                 from swarm_receipt where account_id=$1 and run_id=$2 and id = any($3::text[])`,
+              [account, runId, receiptIds],
+            )
+          ).rows[0] as { min_at?: unknown; max_at?: unknown } | undefined;
+          const parseRangeMs = (value: unknown): number =>
+            value instanceof Date
+              ? value.getTime()
+              : value !== undefined && value !== null
+                ? Date.parse(String(value))
+                : NaN;
+          const minMs = parseRangeMs(range?.min_at);
+          const maxMs = parseRangeMs(range?.max_at);
+          if (!Number.isFinite(minMs) || !Number.isFinite(maxMs) || fromMs > minMs || toMs < maxMs)
+            throw invalid("时间范围没有覆盖该格所引检索回执", {
+              receiptRange: {
+                from: Number.isFinite(minMs) ? new Date(minMs).toISOString() : null,
+                to: Number.isFinite(maxMs) ? new Date(maxMs).toISOString() : null,
+              },
+            });
+          const pendingRows = (
+            await client.query(
+              `select 1 from swarm_claim c
+                where c.account_id=$1 and c.run_id=$2
+                  and c.version=(select max(c2.version) from swarm_claim c2
+                                  where c2.account_id=c.account_id and c2.run_id=c.run_id and c2.id=c.id)
+                  and c.status in ('awaiting_refute','awaiting_verify','disputed')
+                  and ($3::text is null or c.target_id = $3)
+                  and exists (
+                    select 1 from jsonb_array_elements_text(coalesce(c.dimension_ids,'[]'::jsonb)) dim
+                     where dim = $4
+                  )
+                limit 1`,
+              [account, runId, targetId, dimensionId],
+            )
+          ).rows[0];
+          if (pendingRows) throw invalid("该格仍有待审材料", { cell });
+          declarations.push({
+            targetId,
+            dimensionId,
+            scope,
+            from: new Date(fromMs).toISOString(),
+            to: new Date(toMs).toISOString(),
+          });
+        }
+        if (declarations.length) {
+          const existing = Array.isArray(draftRoot.exhausted) ? draftRoot.exhausted : [];
+          const mergedExhausted = [...existing];
+          for (const decl of declarations) {
+            const idx = mergedExhausted.findIndex(
+              (entry: any) =>
+                (entry?.targetId ?? null) === decl.targetId &&
+                String(entry?.dimensionId ?? "") === decl.dimensionId,
+            );
+            if (idx >= 0) mergedExhausted[idx] = decl;
+            else mergedExhausted.push(decl);
+          }
+          await client.query(
+            "update swarm_run set delivery_draft=$3::jsonb, updated_at=now() where account_id=$1 and run_id=$2",
+            [
+              account,
+              runId,
+              JSON.stringify({ ...draftRoot, exhausted: mergedExhausted }),
+            ],
+          );
+          row = await this.row(client, account, runId);
+        }
+      }
       const ids = [
         ...markdown.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi),
       ].map((match) => match[0]);
@@ -5071,18 +6945,121 @@ export class SwarmService {
         "update swarm_run set narrative=$3, narrative_at=now(), updated_at=now() where account_id=$1 and run_id=$2",
         [account, runId, markdown],
       );
+      let finishing = false;
+      if (contract) {
+        if (input.finish === true) {
+          const cutNow: Cut = {
+            account,
+            runId,
+            planVersion: Number(row.plan_version ?? 1),
+            round: Number(row.round ?? 1),
+            seq: Number(
+              (
+                await client.query(
+                  "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+                  [account, runId],
+                )
+              ).rows[0]?.seq ?? 0,
+            ),
+          };
+          const projection = await computeProjection(client, cutNow);
+          if (!projection.canAnswer)
+            throw new ApiFailure(
+              "EARLY_STOP_BLOCKED",
+              409,
+              "还不能申请 answered：当前契约矩阵未全部达标。",
+              {
+                canAnswer: false,
+                gaps: projection.gapMatrix.cells.filter((cell) => cell.state !== "met"),
+                gapMatrix: projection.gapMatrix,
+              },
+            );
+          if (row.state === "running" || row.state === "near_limit") {
+            const activeMs = this.accumulate(row);
+            const remainingMs = Math.max(
+              0,
+              Number(row.limit_minutes) * 60_000 - activeMs,
+            );
+            const spent = await this.spentCny(client, account, runId);
+            const maxCny = Number(contract.budget.maxCny ?? 0);
+            const hardBudget = maxCny > 0 && spent >= maxCny - 1e-9;
+            if (remainingMs <= 0 || hardBudget) {
+              await settleAndFreeze(client, { account, runId }, "answered");
+              await this.emitSimple(client, account, runId, "bus", {
+                seq: 0,
+                at: new Date().toISOString(),
+                type: "system",
+                from: "system",
+                to: "user",
+                text: `（负责人交了成稿：${markdown.length} 字，引用 ${citedClaims} 处${declarations.length ? `，声明 ${declarations.length} 个穷尽格` : ""}）`,
+                refs: {},
+              } satisfies BusEntry);
+              await this.emitRun(client, account, runId);
+              return {
+                narrative: markdown,
+                citedClaims,
+                unknownCitations,
+                ...(declarations.length ? { exhausted: declarations } : {}),
+                finishing: true,
+              };
+            } else {
+              const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+              await client.query(
+                `update swarm_run
+                    set state='finishing', finish_reason='answered', finish_deadline=$3,
+                        state_reason=$4, active_since=coalesce(active_since, now()), updated_at=now()
+                  where account_id=$1 and run_id=$2`,
+                [account, runId, deadline, "负责人申请提前收尾：等待收尾窗口"],
+              );
+              await enqueueAction(client, {
+                account,
+                runId,
+                key: `finish:v${row.plan_version}:r${row.round}`,
+                kind: "finish",
+                payload: {
+                  planVersion: row.plan_version,
+                  round: row.round,
+                  finishReason: "answered",
+                },
+              });
+              await enqueueAction(client, {
+                account,
+                runId,
+                key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+                kind: "finish",
+                payload: { timeout: true },
+                nextAt: deadline,
+              });
+              finishing = true;
+              row = await this.row(client, account, runId);
+            }
+          }
+        }
+        await this.refreshProgress(
+          client,
+          account,
+          runId,
+          row,
+        );
+      }
       await this.emitSimple(client, account, runId, "bus", {
         seq: 0,
         at: new Date().toISOString(),
         type: "system",
         from: "system",
         to: "user",
-        text: `（负责人交了成稿：${markdown.length} 字，引用 ${citedClaims} 处）`,
+        text: `（负责人交了成稿：${markdown.length} 字，引用 ${citedClaims} 处${declarations.length ? `，声明 ${declarations.length} 个穷尽格` : ""}）`,
         refs: {},
       } satisfies BusEntry);
       await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
       await this.emitRun(client, account, runId);
-      return { narrative: markdown, citedClaims, unknownCitations };
+      return {
+        narrative: markdown,
+        citedClaims,
+        unknownCitations,
+        ...(declarations.length ? { exhausted: declarations } : {}),
+        ...(finishing ? { finishing: true } : {}),
+      };
     });
   }
 
@@ -5328,8 +7305,45 @@ export class SwarmService {
   async report(
     account: string,
     runId: string,
-    options: { readOnly?: boolean } = {},
+    options: { readOnly?: boolean; version?: number } = {},
   ): Promise<SwarmReport> {
+    if (options.version !== undefined) {
+      const version = Number(options.version);
+      if (!Number.isSafeInteger(version) || version < 1)
+        throw new ApiFailure("INVALID_INPUT", 400, "报告版本号无效。");
+      return this.dependencies.db.withAccountSnapshot(account, async (client) => {
+        await this.row(client, account, runId);
+        const delivery = (
+          await client.query(
+            `select report from swarm_delivery
+              where account_id=$1 and run_id=$2 and version=$3`,
+            [account, runId, version],
+          )
+        ).rows[0] as { report?: unknown } | undefined;
+        if (!delivery) throw new ApiFailure("REPORT_NOT_FOUND", 404, "找不到这个版本的报告。");
+        const parsed =
+          typeof delivery.report === "string"
+            ? JSON.parse(delivery.report)
+            : delivery.report;
+        return parsed as SwarmReport;
+      });
+    }
+    const published = await this.dependencies.db.withAccountSnapshot(account, async (client) => {
+      await this.row(client, account, runId);
+      const delivery = (
+        await client.query(
+          `select report from swarm_delivery
+            where account_id=$1 and run_id=$2 and archive_state='published'
+            order by version desc limit 1`,
+          [account, runId],
+        )
+      ).rows[0] as { report?: unknown } | undefined;
+      if (!delivery) return null;
+      return (typeof delivery.report === "string"
+        ? JSON.parse(delivery.report)
+        : delivery.report) as SwarmReport;
+    });
+    if (published) return published;
     if (!options.readOnly) await this.project(account, runId);
     return this.dependencies.db.withAccountSnapshot(account, async (client) => {
       const row = await this.row(client, account, runId);
@@ -5417,6 +7431,9 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     "每条结论都用 research_submit 交到黑板：结论要引用至少一条证据（来源 + 章节/表号 + 原文摘句），没有证据就写成负结果。",
     "候选结论要有人独立反驳、另一个人独立核实（用 research_review_claim）：核实要自己回原文核、把核到的证据一起交上来，不能只复述反驳意见，也不能核自己交的结论。",
     "只把东西写进自己的 notes.md 不算交付——黑板和任务板都要动，页面才看得见；问题和求助也用 research_submit 发。",
+    "写结论与成稿时：正文引用公开原始材料用 [原文](真实公开原始 URL)，出处行与附录再列 claim/evidence UUID；禁止本机路径和未观察链接。",
+    "有契约时按 deliverySchema 用 research_deliver 交 data 与 bindings，并把任务/目标维度对齐；检索与探针用 research_probe_asset（含 readable_webpage）并带上 task_id。",
+    "discovery 前两轮各自独立探索，持久屏障跨过后才互相借鉴；audit/supplement 起步交叉；短约在最后独立交付后同轮 cross。",
     `这次额度是 ${rounds} 轮、${plan?.limits.minutes ?? MIN_MINUTES} 分钟。用 wait_agent 收齐产出，不要停下来等用户。`,
     "队员要用 research_files 在 team/<队员名>/ 里写自己的记录（目录会自己建出来）；不要读写别人的目录。",
     "根任务不要放进别的任务的 blocked_by：它不会被完成，团队会被自己卡死。",
@@ -5435,6 +7452,8 @@ function finishPrompt(row: RunRow): string {
     "现在进入收尾阶段：不要再新增任务、检索或派发新研究。",
     `收尾原因：${row.finish_reason ?? "到达额度或用户要求结束"}。${deadline ? `收尾截止：${deadline}。` : ""}`,
     "请立刻把已核实的结论、证据与适用条件写进黑板（research_submit / research_review_claim），并调用 research_narrative 提交完整成稿（narrative）。",
+    "有交付契约时同时用 research_deliver 交 data 与 bindings（只能引用黑板当前版与真实探针产物，禁止手填来源/坐标/未观察链接）。",
+    "正文引用公开原始材料写 [原文](真实公开原始 URL)，出处行与附录列 claim/evidence ID；禁止本机路径和未观察链接。",
     "还没核实的结论照实标成候选或缺口，不要伪装成已核实；写完就结束这一轮。",
   ].join("\n");
 }

@@ -21,6 +21,8 @@ export type TocItem = {
   level?: number;
   /** 1-based 行号（内部定位用；toDocHandle 会裁掉）。 */
   line?: number;
+  /** 最终 Markdown 标题行首的 0 基 JS UTF-16 偏移。 */
+  charOffset?: number;
 };
 
 export type Candidate = {
@@ -76,6 +78,10 @@ export type DocumentStoreDeps = {
 let configuredStore: DocumentStoreDeps | null = null;
 
 /** 配置文档仓库依赖（服务启动时调用）。同时兼容 (db, kernelHome) 位置参数。 */
+export function configuredDocumentStore(): DocumentStoreDeps {
+  return deps();
+}
+
 export function configureDocumentStore(
   optionsOrDatabase: { database?: DocumentDatabase; db?: DocumentDatabase; kernelHome: string } | DocumentDatabase,
   maybeKernelHome?: string,
@@ -124,6 +130,10 @@ function accountDirName(account: string): string {
   return assertAccount(account).toLowerCase();
 }
 
+export function accountSwarmDataRoot(kernelHome: string, account: string): string {
+  return path.resolve(kernelHome, "swarm-data", accountDirName(account));
+}
+
 function runRoot(kernelHome: string, account: string, runId: string): string {
   return path.resolve(kernelHome, "swarm-data", accountDirName(account), "active", assertRunKey(runId));
 }
@@ -132,11 +142,19 @@ function swarmDataBoundary(kernelHome: string): string {
   return path.resolve(kernelHome, "swarm-data");
 }
 
-/** 校验相对键：只允许普通分段，拒绝绝对路径、反斜杠、空段与 ..。 */
+/** 校验相对键：只允许普通分段，拒绝绝对路径、反斜杠、空段、.. 与编码穿越。 */
 function assertSafeRelativeKey(key: string): string {
-  if (typeof key !== "string" || !key || key.includes("\0") || key.includes("\\"))
+  if (
+    typeof key !== "string" ||
+    !key ||
+    key.includes("\0") ||
+    key.includes("\\") ||
+    key.includes("%")
+  )
     throw new ApiFailure("DOC_PATH_INVALID", 400, "文档存储键无效。");
   if (path.isAbsolute(key)) throw new ApiFailure("DOC_PATH_INVALID", 400, "文档存储键不能是绝对路径。");
+  if (key.startsWith("/") || key.startsWith("~"))
+    throw new ApiFailure("DOC_PATH_INVALID", 400, "文档存储键不能是绝对路径。");
   const segments = key.split("/");
   if (segments.some((seg) => !seg || seg === "." || seg === ".."))
     throw new ApiFailure("DOC_PATH_INVALID", 400, "文档存储键不能越界。");
@@ -262,8 +280,11 @@ async function readCasObject(
   const boundary = swarmDataBoundary(kernelHome);
   const root = runRoot(kernelHome, account, runId);
   const rootInfo = await lstat(root).catch(() => null);
-  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    const archived = await readPublishedCasObject(kernelHome, account, runId, safeKey);
+    if (archived) return archived;
     throw new ApiFailure("DOC_BODY_MISSING", 404, "文档数据目录不存在。");
+  }
   await assertNoSymlinkSegments(boundary, root);
   const target = path.resolve(root, safeKey);
   if (!target.startsWith(root + path.sep))
@@ -277,7 +298,11 @@ async function readCasObject(
       throw new ApiFailure("DOC_PATH_FORBIDDEN", 403, "文档目录不可用或为符号链接。");
   }
   const targetInfo = await lstat(target).catch(() => null);
-  if (!targetInfo) throw new ApiFailure("DOC_BODY_MISSING", 404, "文档正文副本不在磁盘上。");
+  if (!targetInfo) {
+    const archived = await readPublishedCasObject(kernelHome, account, runId, safeKey);
+    if (archived) return archived;
+    throw new ApiFailure("DOC_BODY_MISSING", 404, "文档正文副本不在磁盘上。");
+  }
   if (targetInfo.isSymbolicLink() || !targetInfo.isFile())
     throw new ApiFailure("DOC_PATH_FORBIDDEN", 403, "文档正文不能是符号链接。");
   const realRoot = await realpath(root);
@@ -285,6 +310,72 @@ async function readCasObject(
   if (!realTarget.startsWith(realRoot + path.sep))
     throw new ApiFailure("DOC_PATH_FORBIDDEN", 403, "文档正文越界。");
   return readFile(realTarget);
+}
+
+/** 已发布归档的逻辑读索引：用 frozen.objects 的原键映射到 research/junk 里的 blob。 */
+async function readPublishedCasObject(
+  kernelHome: string,
+  account: string,
+  runId: string,
+  safeKey: string,
+): Promise<Buffer | null> {
+  if (!configuredStore) return null;
+  const originalKey = `active/${assertRunKey(runId)}/${safeKey}`;
+  const accountId = assertAccount(account);
+  let archiveKey: string | null = null;
+  try {
+    archiveKey = await configuredStore.database.withAccount(accountId, async (client) => {
+      const rows = (
+        await client.query(
+          `select version, frozen from swarm_delivery
+            where account_id=$1 and run_id=$2 and archive_state='published'
+            order by version desc limit 10`,
+          [accountId, runId],
+        )
+      ).rows as Array<{ version: number; frozen: any }>;
+      for (const row of rows) {
+        const frozen =
+          typeof row.frozen === "string" ? JSON.parse(row.frozen) : row.frozen;
+        const objects = Array.isArray(frozen?.objects) ? frozen.objects : [];
+        const found = objects.find((entry: any) => entry?.originalKey === originalKey);
+        if (!found) continue;
+        const junk = Array.isArray(frozen?.junk) ? frozen.junk : [];
+        const junkEntry = junk.find((entry: any) => entry?.originalKey === originalKey);
+        if (junkEntry?.reason && junkEntry.reason !== "shared" && typeof junkEntry.archiveKey === "string")
+          return junkEntry.archiveKey;
+        const dossierId = String(frozen?.manifest?.dossierId ?? "");
+        if (!UUID_RE.test(dossierId)) return null;
+        return `research/RSCH-${dossierId}/${runId}/v${Number(row.version)}/blobs/${String(found.sha256)}`;
+      }
+      return null;
+    });
+  } catch {
+    return null;
+  }
+  if (!archiveKey) return null;
+  try {
+    const safeArchiveKey = assertSafeRelativeKey(archiveKey);
+    const root = accountSwarmDataRoot(kernelHome, accountId);
+    const target = path.resolve(root, safeArchiveKey);
+    if (!target.startsWith(root + path.sep))
+      throw new ApiFailure("DOC_PATH_FORBIDDEN", 403, "归档正文越界。");
+    let current = root;
+    const rootInfo = await lstat(root).catch(() => null);
+    if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return null;
+    for (const segment of safeArchiveKey.split("/").slice(0, -1)) {
+      current = path.join(current, segment);
+      const info = await lstat(current).catch(() => null);
+      if (!info || info.isSymbolicLink() || !info.isDirectory()) return null;
+    }
+    const targetInfo = await lstat(target).catch(() => null);
+    if (!targetInfo || targetInfo.isSymbolicLink() || !targetInfo.isFile()) return null;
+    const realRoot = await realpath(root);
+    const realTarget = await realpath(target);
+    if (!realTarget.startsWith(realRoot + path.sep)) return null;
+    return readFile(realTarget);
+  } catch {
+    return null;
+  }
 }
 
 // ── URL 规范化与 HTML 解析辅助 ─────────────────────────────────────
@@ -372,17 +463,50 @@ export function extractHtmlToc(html: string): TocItem[] {
   return toc;
 }
 
-function parseMarkdownHeadings(markdown: string): TocItem[] {
+export function parseMarkdownHeadings(markdown: string): TocItem[] {
   const headings: TocItem[] = [];
-  const lines = markdown.split(/\r?\n/);
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  let offset = 0;
+  const seen = new Map<string, number>();
   for (let i = 0; i < lines.length; i += 1) {
-    const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lines[i]);
-    if (!match) continue;
-    const title = match[2].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim().slice(0, 300);
-    if (!title) continue;
-    headings.push({ id: `sec-${headings.length + 1}`, title, level: match[1].length, line: i + 1 });
+    const line = lines[i] ?? "";
+    const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (match) {
+      const title = match[2].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim().slice(0, 300);
+      if (title) {
+        const base = `sec-${i + 1}`;
+        const count = (seen.get(base) ?? 0) + 1;
+        seen.set(base, count);
+        headings.push({
+          id: count === 1 ? base : `${base}-${count}`,
+          title,
+          level: match[1].length,
+          line: i + 1,
+          charOffset: offset,
+        });
+      }
+    }
+    offset += line.length + 1;
   }
   return headings;
+}
+
+/** Markdown 标题快照（空白/emoji 偏移按 JS UTF-16 单元计）。 */
+export function extractMarkdownHeadings(markdown: string): Array<{
+  id: string;
+  title: string;
+  level: number;
+  line: number;
+  charOffset: number;
+}> {
+  return parseMarkdownHeadings(markdown).map((item) => ({
+    id: item.id,
+    title: item.title,
+    level: item.level ?? 1,
+    line: item.line ?? 1,
+    charOffset: item.charOffset ?? 0,
+  }));
 }
 
 /** 把页面转成 Markdown 正文：剥离脚本/导航等样板，保留标题、链接、图片与段落。 */
@@ -691,6 +815,7 @@ function alignToc(toc: TocItem[] | undefined, markdown: string): TocItem[] {
       title: item.title,
       ...(typeof item.level === "number" ? { level: item.level } : {}),
       ...(line ? { line } : {}),
+      ...(typeof item.charOffset === "number" ? { charOffset: item.charOffset } : {}),
     };
   });
 }

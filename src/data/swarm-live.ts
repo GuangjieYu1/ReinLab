@@ -2,7 +2,7 @@
 // 打开 / 重连：先取快照，再从快照的 cursor 订阅事件流；断开就重取快照再订阅。
 // 澄清阶段负责人说的话不在群研时间线里，取同一运行的内核事件（assistant/message）；提问卡从收件箱按 runId 取。
 import type {
-  ClaimDetail, EvidenceDetail, ReadLink, SwarmCardView, BusEntry, MemberLogItem, SwarmAdapter, SwarmAnswer, SwarmAsk, SwarmEvent, SwarmPlan, SwarmReport, SwarmSnapshot, DockLine,
+  ClaimDetail, EvidenceDetail, EvidencePackManifest, ReadLink, SwarmCardView, BusEntry, MemberLogItem, SwarmAdapter, SwarmAnswer, SwarmAsk, SwarmEvent, SwarmPlan, SwarmReport, SwarmSnapshot, DockLine,
 } from '../components/workbenches/research/swarm/swarmTypes';
 import { isTerminal } from '../components/workbenches/research/swarm/swarmTypes';
 import { applyEvent, createHub, emptyView, mergeBus } from '../components/workbenches/research/swarm/swarmStore';
@@ -24,6 +24,9 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
   const said: DockLine[] = [];          // 本页发过的话（服务端只存包了提示词的版本，不拿来显示）
   const heard = new Map<number, DockLine>();
   const swarm = (path: string) => `/v1/swarm${path}`;
+  const viaBackend = (u?: string | null) => (!u ? '' : u.startsWith('/v1/') ? '/backend' + u : u);
+  const streamDone = (s?: SwarmSnapshot | null) => !!s && isTerminal(s.run) && s.archiveState !== 'pending';
+  let snapSeq = 0;
 
   const dockOf = () => [...said, ...heard.values()].sort((a, b) => a.at.localeCompare(b.at));
   const fail = (e: unknown) => hub.set(v => ({ ...v, error: e instanceof Error ? e.message : '请求没有完成，请稍后重试。' }));
@@ -40,29 +43,45 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
 
   async function snapshot() {
     if (!runId) return;
-    const snap = await ports.request('GET', swarm(`/runs/${runId}`)) as SwarmSnapshot;
-    const before = hub.get().bus.length;
-    const bus = mergeBus(hub.get().bus, await allTimeline(hub.get().bus.at(-1)?.seq ?? 0));
-    const missed = downAt ? bus.length - before : 0;
-    downAt = null;
-    hub.set(v => ({ ...v, snap, bus, missed, error: null }));
+    const id = runId, seq = ++snapSeq;
+    const snap = await ports.request('GET', swarm(`/runs/${id}`)) as SwarmSnapshot;
+    if (runId !== id || seq !== snapSeq) return snap;
+    const more = await allTimeline(hub.get().bus.at(-1)?.seq ?? 0);
+    if (runId !== id || seq !== snapSeq) return snap;
+    hub.set(v => {
+      const bus = mergeBus(v.bus, more);
+      const missed = downAt ? bus.length - v.bus.length : 0;
+      downAt = null;
+      return { ...v, snap, bus, missed, error: null };
+    });
     return snap;
   }
 
   function stream(after: number) {
     source?.close();
-    if (!runId || isTerminal(hub.get().snap?.run)) { hub.set(v => ({ ...v, conn: 'idle' })); return; }
+    if (!runId || streamDone(hub.get().snap)) { hub.set(v => ({ ...v, conn: 'idle' })); return; }
     const es = new EventSource(`/backend${swarm(`/runs/${runId}/stream?after=${after}`)}`, { withCredentials: true });
     source = es;
     // 代理要等第一帧（最长 15 秒心跳）才回 open：先按已连上显示，出错再改成重连中
     hub.set(v => ({ ...v, conn: 'live' }));
     es.onopen = () => hub.set(v => ({ ...v, conn: 'live' }));
     es.onmessage = (m) => {
-      let frame: SwarmEvent & { done?: boolean };
+      let frame: SwarmEvent & { done?: boolean; archiveState?: SwarmSnapshot['archiveState'] };
       try { frame = JSON.parse(m.data); } catch { return; }
-      if (frame.done) { es.close(); source = null; void snapshot().then(() => hub.set(v => ({ ...v, conn: 'idle' }))); return; }
+      if (frame.done) {
+        es.close(); source = null;
+        if (frame.archiveState) hub.set(v => v.snap ? { ...v, snap: { ...v.snap, archiveState: frame.archiveState } } : v);
+        void snapshot().then(() => hub.set(v => ({ ...v, conn: 'idle' })), () => hub.set(v => ({ ...v, conn: 'idle' })));
+        return;
+      }
       hub.set(v => applyEvent(v, frame));
       if (frame.type === 'run') void pollSide();
+      if (frame.type === 'report') {
+        const rep = frame.data as SwarmReport | undefined;
+        if (isTerminal(hub.get().snap?.run) || (rep && (rep.state === 'final' || rep.state === 'partial' || rep.state === 'unresolved'))) {
+          void snapshot().catch(() => {});
+        }
+      }
     };
     es.onerror = () => {
       es.close(); source = null;
@@ -213,9 +232,27 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
       hub.set(v => ({ ...v, cards: v.cards.filter(c => c.id !== id) }));
       void pollSide(); void snapshot();
     },
-    async report() {
+    async report(version) {
       if (!runId) return null;
-      return ports.request('GET', swarm(`/runs/${runId}/report`)) as Promise<SwarmReport>;
+      return ports.request('GET', swarm(`/runs/${runId}/report${version ? `?version=${version}` : ''}`)) as Promise<SwarmReport>;
+    },
+    async evidencePack(version) {
+      if (!runId) throw Error('还没有群研记录。');
+      const manifest = await ports.request('GET', swarm(`/runs/${runId}/evidence-packs/${version}`)) as EvidencePackManifest;
+      return {
+        ...manifest,
+        reportRef: viaBackend(manifest.reportRef),
+        items: (manifest.items ?? []).map(item => ({
+          ...item,
+          downloadUrl: viaBackend(item.downloadUrl),
+          ...(item.sidecars ? {
+            sidecars: item.sidecars.map(sidecar => ({
+              ...sidecar,
+              downloadUrl: viaBackend(sidecar.downloadUrl),
+            })),
+          } : {}),
+        })),
+      };
     },
     async claim(claimId, version) {
       return ports.request('GET', swarm(`/runs/${runId}/claims/${encodeURIComponent(claimId)}${version ? `?version=${version}` : ''}`)) as Promise<ClaimDetail>;

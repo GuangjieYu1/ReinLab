@@ -17,7 +17,69 @@ export type SwarmAssetKind =
   | "git_repo"
   | "captioned_video"
   | "high_res_image"
-  | "geo_point";
+  | "geo_point"
+  | "readable_webpage";
+export type AssetFilters = {
+  maxCount?: number;
+  minChars?: number;
+  maxBytes?: number;
+  maxAspectRatio?: number;
+  requireCaptions?: boolean;
+  tag?: string;
+};
+export type SourceTier =
+  | "official"
+  | "ota_platform"
+  | "user_experience"
+  | "academic"
+  | "unknown";
+export type EvidencePackSidecar = {
+  name:
+    | "toc"
+    | "pages.jsonl"
+    | "meta"
+    | "tree"
+    | "snippets"
+    | "transcript"
+    | "content.md"
+    | "headings";
+  sha256: string;
+  bytes: number;
+  mime: string;
+  downloadUrl: string;
+};
+export type EvidencePackItem = {
+  itemId: string;
+  evidenceId: string | null;
+  docId: string | null;
+  probeId: string | null;
+  targetId: string | null;
+  requirementId: string | null;
+  kind: SwarmAssetKind | "document" | "receipt";
+  tag?: string;
+  sha256: string;
+  mime: string;
+  bytes: number;
+  sourceUrl: string | null;
+  finalUrl: string | null;
+  landingUrl?: string;
+  fetchedAt: Iso;
+  publishedAt?: Iso;
+  sourceTier?: SourceTier;
+  measurements: Record<string, SwarmJson>;
+  downloadUrl: string;
+  sidecars?: EvidencePackSidecar[];
+};
+export type EvidencePackManifest = {
+  schemaVersion: 1;
+  runId: string;
+  dossierId: string;
+  version: number;
+  freezeSeq: number;
+  createdAt: Iso;
+  reportRef: string;
+  items: EvidencePackItem[];
+};
 export type SwarmContract = {
   version: 2;
   question: string;
@@ -36,10 +98,16 @@ export type SwarmContract = {
     id: string;
     kind: SwarmAssetKind;
     minCount: number;
+    maxCount?: number;
     dimensionId: string;
     minWidth?: number;
     minHeight?: number;
+    maxBytes?: number;
+    maxAspectRatio?: number;
+    minChars?: number;
+    requireCaptions?: boolean;
     language?: string;
+    tag?: string;
   }[];
   budget: { rounds: number; minutes: number; maxConcurrent: number; maxCny: number };
   deliverySchema: JsonSchema;
@@ -64,6 +132,8 @@ export type Cell = {
   assets: { requirementId: string; passed: number; required: number }[];
   state: "open" | "met" | "conflicting" | "exhausted_not_found";
   reasons: string[];
+  zeroGainRounds?: number;
+  searched?: { scope: string; from: Iso; to: Iso };
 };
 export type GapMatrix = {
   round: number;
@@ -112,7 +182,7 @@ export type Bench =
   | "curriculum"
   | "engineering"
   | "data"
-  | "design"
+  | "creative"
   | "research"
   | "exploration"
   | "automation";
@@ -364,6 +434,7 @@ export type Evidence = {
   probeId?: string | null;
   sourceLevel?: string | null;
   sourceCriterion?: string | null;
+  sourceTier?: SourceTier;
   observedAt?: Iso | null;
 };
 
@@ -555,6 +626,7 @@ export type SwarmSnapshot = {
   gapMatrix?: GapMatrix | null;
   lanes?: Lane[];
   contractResult?: ContractResult | null;
+  archiveState?: "pending" | "published" | "failed";
 };
 
 /** 队员工作记录的一条（`GET /v1/swarm/runs/:id/members/:memberId/log`）。 */
@@ -591,7 +663,8 @@ export type SwarmEventType =
   | "report"
   | "approval"
   | "usage"
-  | "member_log";
+  | "member_log"
+  | "progress";
 
 export type SwarmEvent = {
   seq: number;
@@ -600,4 +673,14 @@ export type SwarmEvent = {
   dossierId: string;
   type: SwarmEventType;
   data: unknown;
+};
+export type SwarmProgressEvent = Omit<SwarmEvent, "type" | "data"> & {
+  type: "progress";
+  data: {
+    cursor: number;
+    planVersion: number;
+    phase: SwarmPhase;
+    gapMatrix: GapMatrix;
+    lanes: Lane[];
+  };
 };

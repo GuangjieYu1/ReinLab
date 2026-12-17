@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /**
  * 插件侧的步骤边界投递（B14 next-step）。
@@ -345,6 +348,7 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
     // 工具清单静态不变：固定注册全套研究 + 只读感知工具，运行中绝不动态增删。
     expect([...tools.keys()].sort()).toEqual([
       "research_coverage",
+      "research_deliver",
       "research_files",
       "research_narrative",
       "research_plan",
@@ -467,4 +471,281 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
       },
     });
   });
+});
+
+
+describe("研究插件：v2 交付与感知接线", () => {
+  it("Lead 专有工具、false 透传、任务绑定、结构化错误与草稿分 run 留版", async () => {
+    const plugin = await loadPlugin();
+    const collected = new Map<string, any>();
+    const agent: any = {
+      id: "session-lead",
+      ctx: {
+        tools: {
+          register: (definition: any) => collected.set(definition.name, definition),
+          restrict: () => undefined,
+          get: (name: string) => collected.get(name),
+        },
+        on: () => () => undefined,
+        effect: (fn: () => unknown) => fn(),
+      },
+    };
+    let created: ((payload: any) => unknown) | undefined;
+    const calls: Array<{ server: string; tool: string; args: any }> = [];
+    let failDeliver = true;
+    const fetchImpl = async (url: string, init: any) => {
+      if (url.endsWith("/kernel/inbox")) return { ok: true, json: async () => ({ messages: [] }) };
+      if (url.endsWith("/kernel/tool")) {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        if (body.tool === "deliver" && failDeliver)
+          return {
+            ok: false,
+            status: 422,
+            json: async () => ({
+              code: "BINDING_INVALID",
+              message: "bindings[0].pointer：JSON Pointer 转义非法。",
+              path: "bindings[0].pointer",
+              errors: [{ path: "bindings[0].pointer", message: "转义非法" }],
+              gaps: [{ dimensionId: "original", state: "open" }],
+              canAnswer: false,
+            }),
+          };
+        if (body.server === "swarm" && body.tool === "probe")
+          return {
+            ok: false,
+            status: 502,
+            json: async () => ({ code: "CAPABILITY_UNAVAILABLE", message: "fallback" }),
+          };
+        return { ok: true, json: async () => ({ result: { ok: true, echoed: body.args } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const workspace = mkdtempSync(join(tmpdir(), "reinlab-plugin-v2-"));
+    const buildCtx = () => ({
+      tools: { register: () => undefined, restrict: () => undefined, get: () => undefined },
+      agents: { list: () => [] as any[], get: () => agent },
+      agentTeams: {
+        tryMembership: () => ({ role: "lead", name: "lead" }),
+        membership: () => ({ role: "lead", name: "lead" }),
+        getTask: () => null,
+        updateTask: async () => undefined,
+        spawnTeammate: async () => ({ id: "x" }),
+        createTask: async () => ({ id: "task-1", revision: 1 }),
+      },
+      systemPrompt: { append: () => undefined },
+      on: (name: string, handler: (payload: any) => unknown) => {
+        if (name === "agent/created") created = handler;
+        return () => undefined;
+      },
+      effect: (fn: () => unknown) => fn(),
+    });
+    plugin.apply(buildCtx(), {
+      controlUrl: "http://control:3001",
+      token: "run-token",
+      workspace,
+      runId: "run-A",
+      sessionId: "sess-run-a",
+      fetch: fetchImpl,
+    });
+    await created!({ agent });
+
+    // Lead 专有工具带已绑定 member/sessionId。
+    await collected.get("research_coverage").execute({}, {});
+    const coverageCall = calls.find((call) => call.tool === "coverage");
+    expect(coverageCall?.args).toMatchObject({ member: "lead", sessionId: "sess-run-a" });
+    const narrative = collected.get("research_narrative");
+    expect(String(narrative.description)).toContain("[原文](");
+    await narrative.execute(
+      {
+        markdown: "足够长的成稿内容，说明引用公开原文时必须在句内写链接并把 ID 放附录，本次仅用于测试工具透传。",
+        finish: false,
+        exhausted: [
+          {
+            target_id: null,
+            dimension_id: "original",
+            scope: "公开检索",
+            from: "2026-01-01T00:00:00.000Z",
+            to: "2026-02-01T00:00:00.000Z",
+          },
+        ],
+      },
+      {},
+    );
+    const narrativeCall = calls.find((call) => call.tool === "narrative");
+    expect(narrativeCall?.args).toMatchObject({
+      member: "lead",
+      finish: false,
+      exhausted: [
+        {
+          targetId: null,
+          dimensionId: "original",
+          scope: "公开检索",
+          from: "2026-01-01T00:00:00.000Z",
+          to: "2026-02-01T00:00:00.000Z",
+        },
+      ],
+    });
+
+    // 探针参数：false 保留、任务绑定、新字段透传；swarm.probe 不可用时 fallback 同 payload。
+    const probeTool = collected.get("research_probe_asset");
+    expect(probeTool.parameters.properties.kind.enum).toContain("readable_webpage");
+    expect(probeTool.parameters.properties.rule_version).toBeUndefined();
+    await probeTool.execute(
+      {
+        kind: "captioned_video",
+        url: "https://www.youtube.com/watch?v=abc12345678",
+        task_id: "task-9",
+        allow_network: false,
+        require_captions: false,
+        min_chars: 500,
+        max_bytes: 1024,
+        max_aspect_ratio: 1.5,
+        max_count: 2,
+        tag: "视频",
+      },
+      {},
+    );
+    const probeCall = calls.find((call) => call.tool === "probe");
+    expect(probeCall?.args).toMatchObject({
+      member: "lead",
+      taskId: "task-9",
+      allowNetwork: false,
+      requireCaptions: false,
+      minChars: 500,
+      maxBytes: 1024,
+      maxAspectRatio: 1.5,
+      maxCount: 2,
+      tag: "视频",
+    });
+    const fallbackCall = calls.find(
+      (call) => call.server === "sensing" && call.tool === "probe_asset",
+    );
+    expect(fallbackCall?.args).toMatchObject({
+      member: "lead",
+      taskId: "task-9",
+      requireCaptions: false,
+      allowNetwork: false,
+    });
+
+    // 交付工具：结构化错误路径/缺口原样返回，成功后透传 data/bindings。
+    const deliverTool = collected.get("research_deliver");
+    const failed = await deliverTool.execute(
+      {
+        data: { summary: "x" },
+        bindings: [
+          {
+            pointer: "/summary",
+            from: "claim.text",
+            target_id: "M17",
+            claim_id: "c-1",
+            claim_version: 2,
+          },
+        ],
+      },
+      {},
+    );
+    expect(failed).toMatchObject({
+      code: "BINDING_INVALID",
+      path: "bindings[0].pointer",
+      errors: [{ path: "bindings[0].pointer", message: "转义非法" }],
+      gaps: [{ dimensionId: "original", state: "open" }],
+      canAnswer: false,
+    });
+    failDeliver = false;
+    const delivered = await deliverTool.execute(
+      {
+        data: { summary: "x" },
+        bindings: [
+          {
+            pointer: "/summary",
+            from: "claim.text",
+            target_id: "M17",
+            claim_id: "c-1",
+            claim_version: 2,
+          },
+        ],
+      },
+      {},
+    );
+    expect(delivered.ok).toBe(true);
+    const deliverCall = calls.filter((call) => call.tool === "deliver").at(-1);
+    expect(deliverCall?.args).toMatchObject({
+      member: "lead",
+      data: { summary: "x" },
+      bindings: [
+        {
+          pointer: "/summary",
+          from: "claim.text",
+          targetId: "M17",
+          claimId: "c-1",
+          claimVersion: 2,
+        },
+      ],
+    });
+
+    // 草稿分 run 留版：同一工作区不同 runId 不互相覆盖，同 run 内保留旧版本。
+    const installTeammate = async (runId: string) => {
+      const bucket = new Map<string, any>();
+      const mate: any = {
+        id: `session-mate-${runId}`,
+        ctx: {
+          tools: {
+            register: (definition: any) => bucket.set(definition.name, definition),
+            restrict: () => undefined,
+            get: (name: string) => bucket.get(name),
+          },
+          on: () => () => undefined,
+          effect: (fn: () => unknown) => fn(),
+        },
+      };
+      let createdMate: ((payload: any) => unknown) | undefined;
+      plugin.apply(
+        {
+          ...buildCtx(),
+          agents: { list: () => [] as any[], get: () => mate },
+          agentTeams: {
+            tryMembership: () => ({ role: "researcher", name: "r1-scout" }),
+            membership: () => ({ role: "researcher", name: "r1-scout" }),
+            getTask: () => null,
+            updateTask: async () => undefined,
+            spawnTeammate: async () => ({ id: "x" }),
+            createTask: async () => ({ id: "task-1", revision: 1 }),
+          },
+          on: (name: string, handler: (payload: any) => unknown) => {
+            if (name === "agent/created") createdMate = handler;
+            return () => undefined;
+          },
+        },
+        {
+          controlUrl: "http://control:3001",
+          token: "run-token",
+          workspace,
+          runId,
+          fetch: fetchImpl,
+        },
+      );
+      await createdMate!({ agent: mate });
+      return bucket.get("research_files");
+    };
+    const filesA = await installTeammate("run-A");
+    const first = await filesA.execute({ op: "write", path: "draft.md", text: "v1 内容" }, {});
+    expect(first).toMatchObject({ path: "draft.md", version: 1, relativeKey: "r1-scout/draft.md" });
+    expect(first.sha256).toMatch(/^[0-9a-f]{64}$/);
+    const second = await filesA.execute({ op: "write", path: "draft.md", text: "v2 内容" }, {});
+    expect(second.version).toBe(2);
+    expect(second.bytes).toBeGreaterThan(0);
+    const rootA = join(workspace, "team", "run-A", "r1-scout");
+    expect(readFileSync(join(rootA, "draft.md"), "utf8")).toBe("v2 内容");
+    expect(existsSync(join(rootA, ".versions", "draft.md", "v1.txt"))).toBe(true);
+    expect(readFileSync(join(rootA, ".versions", "draft.md", "v1.txt"), "utf8")).toBe("v1 内容");
+    expect(existsSync(join(rootA, ".versions", "draft.md", "v2.txt"))).toBe(true);
+
+    const filesB = await installTeammate("run-B");
+    const writtenB = await filesB.execute({ op: "write", path: "draft.md", text: "另一个 run" }, {});
+    expect(writtenB, JSON.stringify(writtenB)).toMatchObject({ path: "draft.md", version: 1 });
+    const rootB = join(workspace, "team", "run-B", "r1-scout");
+    expect(readFileSync(join(rootB, "draft.md"), "utf8")).toBe("另一个 run");
+    expect(readFileSync(join(rootA, "draft.md"), "utf8")).toBe("v2 内容");
+  }, 60_000);
 });

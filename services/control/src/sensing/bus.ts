@@ -22,6 +22,7 @@ import {
 import {
   grepDocument,
   normalizeUrl,
+  readDocumentAsset,
   readDocumentSection,
   storeDocument,
   toDocHandle,
@@ -56,6 +57,7 @@ import {
   GLOBAL_TARGET_KEY,
   PREFLIGHT_RULE_VERSION,
   preflightNeedsNetwork,
+  resolveProbe,
   runPreflight,
   type PreflightCandidate,
   type PreflightDeps,
@@ -197,11 +199,16 @@ export type SectionInput = {
   limit?: number;
   cursor?: string;
   parentReceiptId?: string;
+  probeId?: string;
+  sidecar?: string;
 };
 
 export type SectionResult = DocumentSectionSlice & {
   receiptId: string;
   guard: GuardReport;
+  probeId?: string;
+  sidecar?: string;
+  locator?: Record<string, unknown>;
 };
 
 export type GrepInput = {
@@ -325,6 +332,7 @@ export type ProbeAssetInput = {
   kind: PreflightKind;
   targetKey?: string | null;
   requirementId?: string;
+  dimensionId?: string;
   ruleVersion?: string;
   fieldPath?: string;
   url?: string;
@@ -334,7 +342,19 @@ export type ProbeAssetInput = {
   allowNetwork?: boolean;
   minWidth?: number;
   minHeight?: number;
+  maxBytes?: number;
+  maxAspectRatio?: number;
+  minChars?: number;
+  maxCount?: number;
+  requireCaptions?: boolean;
   language?: string;
+  tag?: string;
+  pageUrl?: string;
+  pageTitle?: string;
+  author?: string;
+  platform?: string;
+  httpStatus?: number;
+  mimeType?: string;
   placeReceiptId?: string;
   geoReceiptId?: string;
   poiId?: string | null;
@@ -368,6 +388,19 @@ const seenEvidence = new Map<string, Set<string>>();
 const inflightFetches = new Map<string, Promise<{ handle: DocHandle; docId: string }>>();
 
 const sha256Hex = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
+
+function redactSignedUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(?:x-amz-|x-goog-|sig$|signature$|token$|access_token$|auth$|expires$|policy$|key-pair-id$|signed$)/i.test(key))
+        url.searchParams.delete(key);
+    }
+    return url.href;
+  } catch {
+    return raw;
+  }
+}
 
 function safeNormalizeUrl(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -642,44 +675,107 @@ export class SensingBus {
     return DEFAULT_DOMAIN_READ_LIMIT;
   }
 
-  private reserveDomain(
+  private async reserveDomain(
     domain: string,
     provenance: boolean,
-  ): { allowed: boolean; guard: GuardReport } {
-    const state = this.domainState(domain);
+  ): Promise<{ allowed: boolean; guard: GuardReport }> {
     const baseLimit = this.limitFor(domain);
     const isVerifier = this.context.role === "verifier";
-    let allowed = false;
-    let via: "base" | "verifier" | "deep" | null = null;
-    if (state.base < baseLimit) {
-      state.base += 1;
-      allowed = true;
-      via = "base";
-    } else if (isVerifier && state.verifier < this.verifierReserve) {
-      state.verifier += 1;
-      allowed = true;
-      via = "verifier";
-    } else if (provenance && state.deepLink < this.deepLinkReserve) {
-      state.deepLink += 1;
-      allowed = true;
-      via = "deep";
-    }
-    if (allowed) this.routeState().hits += 1;
-    const total = state.base + state.verifier + state.deepLink;
-    const effectiveLimit =
-      baseLimit + (isVerifier ? this.verifierReserve : 0) + (via === "deep" ? this.deepLinkReserve : 0);
-    const route = this.routeState();
-    const guard: GuardReport = {
-      hits: this.independent ? route.hits : total,
-      limit: effectiveLimit,
-      duplicate: false,
-      zeroGainStreak: route.zeroGainStreak,
-      remaining: this.independent
-        ? Math.max(0, baseLimit - route.hits)
-        : Math.max(0, effectiveLimit - total),
-      reasonCode: allowed ? null : "domain_limit",
-    };
-    return { allowed, guard };
+    const routeId = this.context.routeId ?? null;
+    const member = this.context.member;
+    const outcome = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const run = await client.query(
+        `select run_id, plan_version, round from swarm_run
+          where account_id=$1 and run_id=$2 for update`,
+        [this.context.account, this.context.run],
+      );
+      const runRow = run.rows[0] as { plan_version?: unknown; round?: unknown } | undefined;
+      const counts = await client.query(
+        `select
+           count(*) filter (where details->>'bucket'='base')::int base,
+           count(*) filter (where details->>'bucket'='verifier')::int verifier,
+           count(*) filter (where details->>'bucket'='deep')::int deep,
+           count(*) filter (
+             where ($4::text is not null and route_id=$4)
+                or ($4::text is null and route_id is null and member=$5)
+           )::int route_hits
+         from swarm_receipt
+         where account_id=$1 and run_id=$2 and op='domain_read'
+           and details->>'domain'=$3`,
+        [this.context.account, this.context.run, domain, routeId, member],
+      );
+      const row = counts.rows[0] as Record<string, unknown> | undefined;
+      const state: DomainState = {
+        base: Number(row?.base ?? 0),
+        verifier: Number(row?.verifier ?? 0),
+        deepLink: Number(row?.deep ?? 0),
+      };
+      let allowed = false;
+      let via: "base" | "verifier" | "deep" | null = null;
+      if (state.base < baseLimit) {
+        state.base += 1;
+        allowed = true;
+        via = "base";
+      } else if (isVerifier && state.verifier < this.verifierReserve) {
+        state.verifier += 1;
+        allowed = true;
+        via = "verifier";
+      } else if (provenance && state.deepLink < this.deepLinkReserve) {
+        state.deepLink += 1;
+        allowed = true;
+        via = "deep";
+      }
+      if (allowed) {
+        const id = randomUUID();
+        await client.query(
+          `insert into swarm_receipt(
+             account_id, run_id, id, member, session_id, task_id, route_id, parent_id,
+             op, normalized_key, doc_id, observed_at, details
+           ) values($1,$2,$3,$4,$5,$6,$7,$8,'domain_read',$9,null,now(),$10::jsonb)`,
+          [
+            this.context.account,
+            this.context.run,
+            id,
+            member,
+            this.context.sessionId ?? null,
+            this.context.taskId ?? null,
+            routeId,
+            null,
+            `domain_read:${domain}`.slice(0, 4000),
+            JSON.stringify({
+              ok: true,
+              domain,
+              bucket: via,
+              planVersion: runRow?.plan_version ?? null,
+              round: runRow?.round ?? null,
+            }),
+          ],
+        );
+      }
+      // 更新内存提示（只作展示/兼容；唯一真源是 swarm_receipt 持久计数）。
+      const hint = this.domainState(domain);
+      hint.base = state.base;
+      hint.verifier = state.verifier;
+      hint.deepLink = state.deepLink;
+      const routeHits = Number(row?.route_hits ?? 0) + (allowed ? 1 : 0);
+      const route = this.routeState();
+      route.hits = routeHits;
+      const total = state.base + state.verifier + state.deepLink;
+      const effectiveLimit =
+        baseLimit + (isVerifier ? this.verifierReserve : 0) + (via === "deep" || state.deepLink > 0 ? this.deepLinkReserve : 0);
+      const guard: GuardReport = {
+        hits: this.independent ? route.hits : total,
+        limit: effectiveLimit,
+        duplicate: false,
+        zeroGainStreak: route.zeroGainStreak,
+        remaining: this.independent
+          ? Math.max(0, baseLimit - route.hits)
+          : Math.max(0, effectiveLimit - total),
+        reasonCode: allowed ? null : "domain_limit",
+      };
+      return { allowed, guard };
+    });
+    return outcome;
   }
 
   private cachedGuard(
@@ -759,10 +855,27 @@ export class SensingBus {
     parentId?: string | null;
     details: Record<string, unknown>;
     callKey?: string | null;
+    taskId?: string | null;
+    routeId?: string | null;
   }): Promise<{ id: string; observedAt: string }> {
     const id = input.id ?? randomUUID();
     const observedAt = new Date(this.deps.now?.() ?? Date.now()).toISOString();
     await this.deps.database.withAccount(this.context.account, async (client) => {
+      const run = await client
+        .query(
+          "select plan_version, round from swarm_run where account_id=$1 and run_id=$2",
+          [this.context.account, this.context.run],
+        )
+        .catch(() => ({ rows: [] as any[] }));
+      const stamp = run.rows[0] as { plan_version?: unknown; round?: unknown } | undefined;
+      const details = {
+        ...input.details,
+        planVersion: input.details.planVersion ?? stamp?.plan_version ?? null,
+        round: input.details.round ?? stamp?.round ?? null,
+        duplicate: input.details.duplicate ?? false,
+        taskId: input.taskId ?? input.details.taskId ?? this.context.taskId ?? null,
+        routeId: input.routeId ?? input.details.routeId ?? this.context.routeId ?? null,
+      };
       await client.query(
         `insert into swarm_receipt (
            account_id, run_id, id, member, session_id, task_id, route_id, parent_id,
@@ -774,14 +887,14 @@ export class SensingBus {
           id,
           this.context.member,
           this.context.sessionId ?? null,
-          this.context.taskId ?? null,
-          this.context.routeId ?? null,
+          input.taskId ?? this.context.taskId ?? null,
+          input.routeId ?? this.context.routeId ?? null,
           input.parentId ? input.parentId.slice(0, 200) : null,
           input.op.slice(0, 120),
           input.normalizedKey.slice(0, 4000),
           input.docId ?? null,
           observedAt,
-          JSON.stringify(input.details),
+          JSON.stringify(details),
           input.callKey ?? null,
         ],
       );
@@ -950,7 +1063,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = this.reserveDomain(this.deps.web.providerHost || "web_search", this.provenanceOf(input));
+    const reserved = await this.reserveDomain(this.deps.web.providerHost || "web_search", this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${this.deps.web.providerHost || "web_search"} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("web_search", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1067,7 +1180,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+    const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("sense_social_search", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1170,7 +1283,7 @@ export class SensingBus {
     }
     let reservedGuard: GuardReport | null = null;
     for (const domain of domains) {
-      const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+      const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
       if (!reserved.allowed) {
         const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
         await this.failReceipt("sense_paper_search", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, {
@@ -1283,7 +1396,7 @@ export class SensingBus {
     let initiator = false;
     let reservedGuard = this.cachedGuard(domain);
     if (!shared) {
-      const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+      const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
       if (!reserved.allowed) {
         const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
         await this.failReceipt("web_fetch", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1317,8 +1430,11 @@ export class SensingBus {
           markdown: content,
           body: content,
           candidates,
-          chain: [{ url: urlKey, status: 200, ...(finalUrl !== urlKey ? { location: finalUrl } : {}) }],
-          httpStatus: 200,
+          chain:
+            finalUrl !== urlKey
+              ? [{ url: urlKey, location: finalUrl }]
+              : [],
+          httpStatus: typeof payload.status === "number" ? payload.status : null,
           mimeType: "text/markdown",
         });
         return { handle, docId: handle.id };
@@ -1412,7 +1528,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: { ...failure.extra ?? {}, url: urlKey } });
       throw failure;
     }
-    const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+    const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("read_link", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1436,10 +1552,21 @@ export class SensingBus {
       throw error instanceof ApiFailure ? error : new ApiFailure("LINK_PROVIDER_ERROR", 503, message);
     }
     if (!result.ok) {
-      const code = result.needsLogin ? "LOGIN_REQUIRED" : result.captchaBlocked ? "CAPTCHA_BLOCKED" : "LINK_READ_FAILED";
+      const paywall = Boolean((result as { paywall?: boolean }).paywall);
+      const code = result.needsLogin
+        ? "LOGIN_REQUIRED"
+        : result.captchaBlocked
+          ? "CAPTCHA_BLOCKED"
+          : paywall
+            ? "PAYWALL"
+            : "LINK_READ_FAILED";
       const guard = this.finalizeGuard(reserved.guard, {
         reasonCode:
-          result.needsLogin || result.captchaBlocked ? "login_required" : "provider_unavailable",
+          result.needsLogin
+            ? "login_required"
+            : result.captchaBlocked || paywall
+              ? "provider_unavailable"
+              : "provider_unavailable",
       });
       await this.writeReceipt({
         op: "read_link",
@@ -1452,11 +1579,14 @@ export class SensingBus {
           platform: result.platform,
           needsLogin: Boolean(result.needsLogin),
           captchaBlocked: Boolean(result.captchaBlocked),
+          paywall,
+          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+          ...(result.chain ? { chain: result.chain } : {}),
           error: { code, message: result.message },
           guard,
         },
       });
-      throw new ApiFailure(code, result.needsLogin || result.captchaBlocked ? 409 : 503, result.message, {
+      throw new ApiFailure(code, result.needsLogin || result.captchaBlocked || paywall ? 409 : 503, result.message, {
         guard,
       });
     }
@@ -1485,6 +1615,14 @@ export class SensingBus {
       url: image.url,
     }));
     let handle: DocHandle;
+    const chain =
+      result.chain && result.chain.length
+        ? result.chain
+        : result.finalUrl && result.finalUrl !== urlKey
+          ? [{ url: urlKey, ...(result.httpStatus != null ? { status: result.httpStatus } : {}), location: result.finalUrl }]
+          : result.httpStatus != null
+            ? [{ url: urlKey, status: result.httpStatus }]
+            : [];
     try {
       handle = await storeDocument({
         account: this.context.account,
@@ -1498,8 +1636,8 @@ export class SensingBus {
         body: markdown,
         candidates,
         assets,
-        chain: [{ url: urlKey, status: 200, ...(result.finalUrl ? { location: result.finalUrl } : {}) }],
-        httpStatus: 200,
+        chain,
+        httpStatus: result.httpStatus ?? null,
         mimeType: "text/markdown",
       });
     } catch (error) {
@@ -1515,6 +1653,7 @@ export class SensingBus {
       ...candidates.map((candidate) => `url:${candidate.url}`).filter(Boolean) as string[],
     ]);
     const guard = this.finalizeGuard(reserved.guard, { gained });
+    const resultRecord = result as unknown as Record<string, unknown>;
     const receipt = await this.writeReceipt({
       op: "read_link",
       normalizedKey,
@@ -1526,8 +1665,22 @@ export class SensingBus {
         cached: false,
         url: urlKey,
         finalUrl: handle.finalUrl,
-        platform: result.platform,
+        pageUrl: result.finalUrl || urlKey,
+        pageTitle: result.title || result.platform,
         title: handle.title,
+        author: result.author ?? null,
+        platform: result.platform,
+        httpStatus: result.httpStatus ?? null,
+        chain,
+        needsLogin: Boolean(resultRecord.needsLogin),
+        paywall: Boolean(resultRecord.paywall),
+        captchaBlocked: Boolean(resultRecord.captchaBlocked),
+        ...(typeof resultRecord.publishedAt === "string" ? { publishedAt: resultRecord.publishedAt } : {}),
+        ...(typeof resultRecord.sourceTier === "string" ? { sourceTier: resultRecord.sourceTier } : {}),
+        ...(typeof resultRecord.sourceCriterion === "string"
+          ? { sourceCriterion: resultRecord.sourceCriterion }
+          : {}),
+        imageUrls: result.imageUrls ?? [],
         candidateCount: candidates.length,
         guard,
       },
@@ -1535,9 +1688,152 @@ export class SensingBus {
     return { ...handle, receiptId: receipt.id, cached: false, duplicate: false, guard };
   }
 
+  private async runtimeMeta(): Promise<{
+    contract: any;
+    mode: string | null;
+    barrierCrossed: boolean;
+    planVersion: number;
+    round: number;
+    state: string;
+  } | null> {
+    const row = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const result = await client.query(
+        `select contract, plan_version, round, phase, state, barrier_crossed_at
+           from swarm_run where account_id=$1 and run_id=$2`,
+        [this.context.account, this.context.run],
+      );
+      return result.rows[0] ?? null;
+    });
+    if (!row) return null;
+    const contract = typeof row.contract === "string" ? parseMaybeJson(row.contract) : row.contract;
+    return {
+      contract: contract ?? null,
+      mode: typeof contract?.mode === "string" ? contract.mode : null,
+      barrierCrossed:
+        Boolean(row.barrier_crossed_at) ||
+        row.phase === "cross" ||
+        contract?.mode === "audit" ||
+        contract?.mode === "supplement",
+      planVersion: Number(row.plan_version ?? 0),
+      round: Number(row.round ?? 0),
+      state: String(row.state ?? ""),
+    };
+  }
+
+  private async assertDocVisible(docId: string): Promise<void> {
+    const meta = await this.runtimeMeta();
+    if (!meta || meta.mode !== "discovery" || meta.barrierCrossed) return;
+    if (this.context.role !== "researcher") return;
+    if (!this.context.routeId) return;
+    const rows = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const result = await client.query(
+        `select distinct route_id from swarm_receipt
+          where account_id=$1 and run_id=$2 and doc_id=$3
+            and op not in ('domain_read')`,
+        [this.context.account, this.context.run, docId],
+      );
+      return result.rows.map((row) => (row.route_id === null ? null : String(row.route_id)));
+    });
+    const scoped = rows.filter((route): route is string => Boolean(route));
+    if (scoped.length > 0 && !scoped.includes(String(this.context.routeId)))
+      throw new ApiFailure(
+        "KERNEL_ROUTE_FORBIDDEN",
+        403,
+        "独立阶段不能读取其他路线的文档；屏障跨过之后才可共享。",
+      );
+  }
+
+  private async resolveTaskForReceipt(): Promise<{
+    taskId: string | null;
+    routeId: string | null;
+    task: { id?: string; targetId?: string | null; dimensionIds?: string[]; routeId?: string | null; owner?: string | null } | null;
+  }> {
+    const requested = this.context.taskId?.trim() || null;
+    const rows = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const meta = await client.query(
+        `select ref_id, data from swarm_meta
+          where account_id=$1 and run_id=$2 and kind='task'`,
+        [this.context.account, this.context.run],
+      );
+      const events = await client.query(
+        `select distinct on (data->>'id') data from swarm_event
+          where account_id=$1 and run_id=$2 and type='task'
+          order by data->>'id', seq desc`,
+        [this.context.account, this.context.run],
+      );
+      return { meta: meta.rows, events: events.rows.map((row) => asRecord(row.data)) };
+    });
+    const eventById = new Map<string, Record<string, any>>();
+    for (const task of rows.events) {
+      const id = typeof task.id === "string" ? task.id : "";
+      if (id) eventById.set(id, task);
+    }
+    const buildTask = (id: string, metaData: Record<string, any>, event?: Record<string, any>) => {
+      const targetId =
+        (typeof metaData.targetId === "string" && metaData.targetId) ||
+        (typeof event?.targetId === "string" && event.targetId) ||
+        null;
+      const dims = Array.isArray(metaData.dimensionIds)
+        ? metaData.dimensionIds.map(String)
+        : Array.isArray(event?.dimensionIds)
+          ? event.dimensionIds.map(String)
+          : [];
+      const routeId =
+        (typeof metaData.routeId === "string" && metaData.routeId) ||
+        (typeof event?.routeId === "string" && event.routeId) ||
+        null;
+      const owner =
+        (typeof metaData.owner === "string" && metaData.owner) ||
+        (typeof metaData.member === "string" && metaData.member) ||
+        (typeof metaData.assignee === "string" && metaData.assignee) ||
+        (typeof event?.owner === "string" && event.owner) ||
+        null;
+      return { id, targetId, dimensionIds: dims, routeId, owner };
+    };
+    if (requested) {
+      const metaRow = rows.meta.find((row) => String(row.ref_id) === requested);
+      const metaData = metaRow ? asRecord(metaRow.data) : {};
+      const event = eventById.get(requested);
+      if (!metaRow && !event)
+        throw new ApiFailure("TASK_NOT_FOUND", 404, `任务 ${requested} 不属于本运行。`);
+      const task = buildTask(requested, metaData, event);
+      if (task.owner && task.owner !== this.context.member && this.context.role !== "lead" && this.context.role !== "critic" && this.context.role !== "verifier")
+        throw new ApiFailure("KERNEL_TASK_FORBIDDEN", 403, "不能冒用其他成员的任务身份。");
+      return {
+        taskId: requested,
+        routeId: task.routeId ?? this.context.routeId ?? null,
+        task,
+      };
+    }
+    // 缺失 task_id：只按唯一活跃任务归属（同一成员名下，板未完成且未阻塞/停止）。
+    const active: ReturnType<typeof buildTask>[] = [];
+    for (const row of rows.meta) {
+      const id = String(row.ref_id);
+      const event = eventById.get(id);
+      const task = buildTask(id, asRecord(row.data), event);
+      if (task.owner !== this.context.member) continue;
+      const metaData = asRecord(row.data);
+      const board = String(
+        event?.board ?? event?.status ?? metaData.board ?? metaData.status ?? "pending",
+      );
+      const state = String(event?.state ?? metaData.state ?? "");
+      if (board === "completed" || ["delivered", "blocked", "stopped", "failed", "superseded"].includes(state))
+        continue;
+      active.push(task);
+    }
+    if (active.length === 1) {
+      const only = active[0];
+      return { taskId: only.id ?? null, routeId: only.routeId ?? this.context.routeId ?? null, task: only };
+    }
+    return { taskId: null, routeId: this.context.routeId ?? null, task: null };
+  }
+
   async readDocSection(input: SectionInput): Promise<SectionResult> {
+    const probeIdRaw = typeof input.probeId === "string" ? input.probeId.trim() : "";
+    if (probeIdRaw) return this.readProbeSidecar(input, probeIdRaw);
     const docId = String(input.docId ?? "").trim();
     if (!docId) throw new ApiFailure("DOC_NOT_FOUND", 404, "缺少文档标识。");
+    await this.assertDocVisible(docId);
     const normalizedKey = `doc_section:${docId}:${input.sectionId ?? ""}:${input.offset ?? ""}:${input.limit ?? ""}:${input.cursor ?? ""}`;
     const guard = this.finalizeGuard(this.cachedGuard(null));
     let slice: DocumentSectionSlice;
@@ -1578,15 +1874,238 @@ export class SensingBus {
         nextCursor: slice.nextCursor,
         totalLines: slice.totalLines,
         excerpt: slice.text.slice(0, 2000),
+        locator: {
+          ...(slice.sectionTitle ? { section: slice.sectionTitle } : {}),
+          lines: `${slice.startLine}-${slice.endLine}`,
+          quote: slice.text.slice(0, 400),
+        },
         guard,
       },
     });
     return { ...slice, receiptId: receipt.id, guard };
   }
 
+  private async readProbeSidecar(input: SectionInput, probeId: string): Promise<SectionResult> {
+    const probeRow = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const result = await client.query(
+        `select p.id, p.receipt_id, p.target_key, p.requirement_id, p.rule_version,
+                p.passed, p.measurements, r.route_id, r.doc_id as receipt_doc_id
+           from swarm_probe p
+           left join swarm_receipt r
+             on r.account_id=p.account_id and r.run_id=p.run_id and r.id=p.receipt_id
+          where p.account_id=$1 and p.run_id=$2 and p.id::text=$3 limit 1`,
+        [this.context.account, this.context.run, probeId],
+      );
+      return result.rows[0] ?? null;
+    });
+    if (!probeRow) throw new ApiFailure("PROBE_NOT_FOUND", 404, "找不到这个探针。");
+    const probeRoute = probeRow.route_id ? String(probeRow.route_id) : null;
+    const meta = await this.runtimeMeta();
+    if (
+      meta?.mode === "discovery" &&
+      !meta.barrierCrossed &&
+      this.context.role === "researcher" &&
+      this.context.routeId &&
+      probeRoute &&
+      probeRoute !== this.context.routeId
+    )
+      throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "独立阶段不能读取其他路线的探针文件。");
+    const measurements = asRecord(
+      typeof probeRow.measurements === "string"
+        ? parseMaybeJson(probeRow.measurements)
+        : probeRow.measurements,
+    );
+    const files = asRecord(measurements.files);
+    const primary = asRecord(files.primary);
+    const sidecars = asRecord(files.sidecars);
+    const sidecarRaw = typeof input.sidecar === "string" ? input.sidecar.trim() : "";
+    const sidecar = sidecarRaw || undefined;
+    const asset = sidecar ? asRecord(sidecars[sidecar]) : primary;
+    if (!asset || typeof asset.storageKey !== "string" || !asset.storageKey)
+      throw new ApiFailure("DOC_BODY_MISSING", 404, "这个探针没有可读的本地文件。");
+    const readAssetFn = this.deps.preflight?.readAsset ?? readDocumentAsset;
+    const bytes = await readAssetFn(this.context.account, this.context.run, asset.storageKey);
+    if (!bytes) throw new ApiFailure("DOC_BODY_MISSING", 404, "探针文件不在本机 CAS 中。");
+    const text = bytes.toString("utf8").replace(/\r\n?/g, "\n");
+    const limit = Math.min(Math.max(Number(input.limit ?? 40) || 40, 1), 200);
+    let offset = Math.max(0, Math.trunc(Number(input.offset ?? 0) || 0));
+    if (input.cursor && (!Number.isFinite(Number(input.offset)) || input.offset === undefined)) {
+      const match = /^line:(\d+)$/.exec(input.cursor);
+      if (match) offset = Math.max(0, Number(match[1]) - 1);
+    }
+    let lines: { line: number; number: number; text: string }[] = [];
+    let locator: Record<string, unknown> = {};
+    let sectionTitle: string | null = null;
+    if (sidecar === "pages.jsonl") {
+      const pages = text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          try {
+            return JSON.parse(line) as { page?: number; text?: string };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean) as { page?: number; text?: string }[];
+      const pageSlice = pages.slice(offset, offset + limit);
+      lines = pageSlice.map((entry) => ({
+        line: Number(entry.page ?? 1),
+        number: Number(entry.page ?? 1),
+        text: String(entry.text ?? ""),
+      }));
+      sectionTitle = pageSlice[0]?.page ? `第 ${pageSlice[0].page} 页` : null;
+      locator = {
+        ...(pageSlice[0]?.page ? { page: Number(pageSlice[0].page) } : {}),
+        ...(sectionTitle ? { section: sectionTitle } : {}),
+        quote: String(pageSlice[0]?.text ?? "").slice(0, 400),
+      };
+    } else if (sidecar === "transcript") {
+      const cues = (() => {
+        try {
+          const parsed = JSON.parse(text);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })() as Array<{ start?: number; end?: number; text?: string }>;
+      const cueSlice = cues.slice(offset, offset + limit);
+      lines = cueSlice.map((cue, index) => ({
+        line: offset + index + 1,
+        number: offset + index + 1,
+        text: `[${Number(cue.start ?? 0)}-${Number(cue.end ?? 0)}] ${String(cue.text ?? "")}`,
+      }));
+      sectionTitle = "transcript";
+      locator = {
+        section: "transcript",
+        lines: `${offset + 1}-${offset + cueSlice.length}`,
+        quote: String(cueSlice[0]?.text ?? "").slice(0, 400),
+        ...(Number.isFinite(Number(cueSlice[0]?.start))
+          ? { start: Number(cueSlice[0]?.start), end: Number(cueSlice[0]?.end) }
+          : {}),
+      };
+    } else if (sidecar && ["toc", "headings", "tree", "snippets", "meta"].includes(sidecar)) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+      let display: string;
+      if (Array.isArray(parsed)) {
+        const slice = parsed.slice(offset, offset + limit);
+        lines = slice.map((entry, index) => ({
+          line: offset + index + 1,
+          number: offset + index + 1,
+          text: typeof entry === "string" ? entry : JSON.stringify(entry),
+        }));
+        display = lines.map((entry) => entry.text).join("\n");
+        locator = {
+          section: sidecar,
+          lines: `${offset + 1}-${offset + lines.length}`,
+          quote: lines[0]?.text.slice(0, 400) ?? "",
+        };
+      } else {
+        display = parsed === null ? text : JSON.stringify(parsed, null, 2);
+        const allLines = display.split("\n");
+        const slice = allLines.slice(offset, offset + limit);
+        lines = slice.map((line, index) => ({ line: offset + index + 1, number: offset + index + 1, text: line }));
+        locator = { section: sidecar, lines: `${offset + 1}-${offset + lines.length}`, quote: slice[0] ?? "" };
+      }
+      sectionTitle = sidecar;
+    } else {
+      const allLines = text.split("\n");
+      const firstHeading = allLines
+        .map((line) => /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line.trim())?.[1]?.trim() ?? "")
+        .find(Boolean);
+      const slice = allLines.slice(offset, offset + limit);
+      lines = slice.map((line, index) => ({ line: offset + index + 1, number: offset + index + 1, text: line }));
+      if (sidecar) {
+        sectionTitle = sidecar;
+      } else {
+        sectionTitle =
+          firstHeading ||
+          (typeof measurements.title === "string" && measurements.title.trim()) ||
+          "正文";
+      }
+      locator = {
+        section: sidecar ?? sectionTitle,
+        lines: `${offset + 1}-${offset + lines.length}`,
+        quote: slice.join("\n").slice(0, 400),
+      };
+    }
+    const totalLines =
+      sidecar === "pages.jsonl"
+        ? text.split("\n").filter((line) => line.trim()).length
+        : sidecar === "transcript"
+          ? (() => {
+              try {
+                const parsed = JSON.parse(text);
+                return Array.isArray(parsed) ? parsed.length : 0;
+              } catch {
+                return 0;
+              }
+            })()
+          : text.split("\n").length;
+    const nextOffset = offset + lines.length < totalLines ? offset + lines.length : null;
+    const sliceText = lines.map((entry) => entry.text).join("\n");
+    const slice: DocumentSectionSlice = {
+      docId: String(
+        probeRow.receipt_doc_id ?? measurements.docId ?? measurements.observed?.docId ?? "",
+      ),
+      sectionId: sidecar ?? "primary",
+      sectionNumber: 1,
+      sectionTitle,
+      offset,
+      limit,
+      startLine: lines[0]?.line ?? offset + 1,
+      endLine: lines.at(-1)?.line ?? offset,
+      lines,
+      text: sliceText,
+      numberedText: lines.map((item) => `${item.line}: ${item.text}`).join("\n"),
+      nextOffset,
+      cursor: nextOffset !== null ? `line:${nextOffset + 1}` : null,
+      nextCursor: nextOffset !== null ? `line:${nextOffset + 1}` : null,
+      more: nextOffset !== null,
+      totalLines,
+    };
+    const guard = this.finalizeGuard(this.cachedGuard(null));
+    const receipt = await this.writeReceipt({
+      op: "doc_section",
+      normalizedKey: `probe_section:${probeId}:${sidecar ?? "primary"}:${offset}:${limit}`,
+      docId: slice.docId || null,
+      parentId: input.parentReceiptId ?? String(probeRow.receipt_id),
+      details: {
+        ok: true,
+        docId: slice.docId || null,
+        probeId,
+        probe_id: probeId,
+        sidecar: sidecar ?? "primary",
+        offset,
+        limit,
+        startLine: slice.startLine,
+        endLine: slice.endLine,
+        sectionTitle,
+        locator,
+        excerpt: sliceText.slice(0, 2000),
+        guard,
+      },
+    });
+    return {
+      ...slice,
+      receiptId: receipt.id,
+      guard,
+      probeId,
+      sidecar: sidecar ?? "primary",
+      locator,
+    } as SectionResult;
+  }
+
   async grepDoc(input: GrepInput): Promise<GrepDocResult> {
     const docId = String(input.docId ?? "").trim();
     if (!docId) throw new ApiFailure("DOC_NOT_FOUND", 404, "缺少文档标识。");
+    await this.assertDocVisible(docId);
     const normalizedKey = `doc_grep:${docId}:${normalizeQueryText(input.query)}:${input.regex ? "re" : "sub"}:${input.limit ?? ""}:${input.context ?? ""}:${input.caseSensitive ? "cs" : "ci"}`;
     const guard = this.finalizeGuard(this.cachedGuard(null));
     let result: GrepResult;
@@ -1646,6 +2165,8 @@ export class SensingBus {
       provider: providerName ?? null,
       timezone: input.timezone ?? null,
       limit: input.limit ?? null,
+      targetKey: input.targetKey ?? null,
+      targetId: input.targetId ?? null,
     })}`;
     const parentId = input.parentReceiptId ?? input.sourceReceiptId ?? null;
     const kind = providerFor({
@@ -1675,6 +2196,8 @@ export class SensingBus {
           ok: true,
           duplicate: true,
           originalReceiptId: existing.id,
+          targetKey: input.targetKey ?? null,
+          targetId: input.targetId ?? null,
           result: results,
           results,
           candidates,
@@ -1691,7 +2214,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+    const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("sense_geo_places", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1757,10 +2280,13 @@ export class SensingBus {
         district: (hit as any).district ?? (hit as any).adname ?? null,
       },
       coordinateSystem: hit.coordinateSystem ?? "WGS84",
+      rawDatum: (hit as any).rawDatum ?? hit.rawCrs ?? "WGS84",
+      rawCoords: (hit as any).rawCoords ?? hit.rawAt ?? hit.wgs84 ?? hit.at,
       rawCrs: hit.rawCrs,
       rawAt: hit.rawAt,
       wgs84: hit.wgs84 ?? hit.at,
       at: hit.at,
+      precision: (hit as any).precision ?? "area",
       queriedAt: hit.queriedAt,
     }));
   }
@@ -1823,7 +2349,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+    const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("sense_geo_route", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1926,7 +2452,7 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = this.reserveDomain(domain, this.provenanceOf(input));
+    const reserved = await this.reserveDomain(domain, this.provenanceOf(input));
     if (!reserved.allowed) {
       const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("sense_weather", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
@@ -1979,69 +2505,294 @@ export class SensingBus {
 
   // ── 机械探针 ──────────────────────────────────────────────────
 
+  private async assertParentReceiptVisible(input: ProbeAssetInput): Promise<void> {
+    const parentId =
+      (typeof input.parentReceiptId === "string" && input.parentReceiptId) ||
+      (typeof input.sourceReceiptId === "string" && input.sourceReceiptId) ||
+      null;
+    if (!parentId) return;
+    const row = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const result = await client.query(
+        "select route_id, member, op from swarm_receipt where account_id=$1 and run_id=$2 and id=$3 limit 1",
+        [this.context.account, this.context.run, parentId],
+      );
+      return result.rows[0] ?? null;
+    });
+    if (!row)
+      throw new ApiFailure("PROBE_INPUT_INVALID", 422, "父回执不属于本账户本运行。", {
+        path: "parentReceiptId",
+        reasonCode: "parent_receipt_not_in_run",
+        errors: [{ path: "parentReceiptId", message: "父回执不属于本账户本运行。" }],
+      });
+    const meta = await this.runtimeMeta();
+    const route = row.route_id === null || row.route_id === undefined ? null : String(row.route_id);
+    if (
+      meta?.mode === "discovery" &&
+      !meta.barrierCrossed &&
+      this.context.role === "researcher" &&
+      this.context.routeId &&
+      route &&
+      route !== this.context.routeId
+    )
+      throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "独立阶段不能引用其他路线的父回执。");
+  }
+
+  private async guardProbeRead(url: string, parentReceiptId: string | null, onNetwork: () => void): Promise<void> {
+    onNetwork();
+    const domain = hostOfUrl(url) || "unknown";
+    const soft = await this.softState();
+    if (soft.reached) {
+      const base = this.softFailure(soft);
+      const guard = this.cachedGuard(domain, { reasonCode: "soft_watermark" });
+      throw new ApiFailure(base.code, base.status, base.message, { ...(base.extra ?? {}), guard });
+    }
+    const reserved = await this.reserveDomain(domain, Boolean(parentReceiptId));
+    if (!reserved.allowed) {
+      const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
+      throw new ApiFailure("DOMAIN_READ_LIMIT", 409, message, {
+        guard: reserved.guard,
+        reasonCode: "domain_limit",
+      });
+    }
+  }
+
+  private sanitizeProbeValue(value: unknown, depth = 0): unknown {
+    if (depth > 12) return null;
+    if (value === null || typeof value !== "object") {
+      if (typeof value === "string" && /^https?:\/\//i.test(value)) return redactSignedUrl(value);
+      return value;
+    }
+    if (Buffer.isBuffer(value)) return { bytes: value.length, sha256: sha256Hex(value) };
+    if (Array.isArray(value)) return value.map((entry) => this.sanitizeProbeValue(entry, depth + 1));
+    const privateKeys = new Set([
+      "storageKey",
+      "storage_key",
+      "storagePath",
+      "storage_path",
+      "snapshotStorageKey",
+      "snapshot",
+      "treeSnapshot",
+      "subtitleSample",
+      "raw",
+      "headers",
+      "cookies",
+      "cookie",
+      "authorization",
+      "token",
+      "accessToken",
+      "secret",
+      "password",
+      "apiKey",
+      "credential",
+      "signedUrl",
+      "signature",
+      "sig",
+    ]);
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (privateKeys.has(key)) continue;
+      if (key === "files") {
+        const files = asRecord(entry);
+        const summarize = (asset: unknown) => {
+          const item = asRecord(asset);
+          if (!item.hash && !item.bytes) return null;
+          return {
+            hash: item.hash ?? null,
+            bytes: Number(item.bytes ?? 0),
+            mimeType: item.mimeType ?? null,
+          };
+        };
+        const sidecarsObj = asRecord(files.sidecars);
+        out.files = {
+          primary: summarize(files.primary),
+          sidecars: Object.fromEntries(
+            Object.entries(sidecarsObj).map(([name, asset]) => [name, summarize(asset)]),
+          ),
+        };
+        continue;
+      }
+      out[key] = this.sanitizeProbeValue(entry, depth + 1);
+    }
+    return out;
+  }
+
   async probeAsset(input: ProbeAssetInput): Promise<ProbeAssetResult> {
-    const kind = input.kind;
+    const runMeta = await this.runtimeMeta();
+    const contract = runMeta?.contract?.version === 2 ? runMeta.contract : null;
+    let taskInfo: Awaited<ReturnType<SensingBus["resolveTaskForReceipt"]>> = {
+      taskId: null,
+      routeId: this.context.routeId ?? null,
+      task: null,
+    };
+    let resolved: ProbeAssetInput = { ...input };
+    if (contract) {
+      if (resolved.ruleVersion !== undefined || resolved.storageKey !== undefined)
+        throw new ApiFailure(
+          "PROBE_INPUT_INVALID",
+          422,
+          "探针不接受调用方传入规则版本或 storageKey。",
+          {
+            path: resolved.ruleVersion !== undefined ? "ruleVersion" : "storageKey",
+            reasonCode: "probe_input_conflict",
+            errors: [
+              {
+                path: resolved.ruleVersion !== undefined ? "ruleVersion" : "storageKey",
+                message: "探针不接受调用方传入规则版本或 storageKey。",
+              },
+            ],
+          },
+        );
+      if (resolved.bytes !== undefined && !Buffer.isBuffer(resolved.bytes))
+        throw new ApiFailure("PROBE_INPUT_INVALID", 422, "探针只接受宿主本地 Buffer 字节。", {
+          path: "bytes",
+          reasonCode: "probe_input_conflict",
+          errors: [{ path: "bytes", message: "探针只接受宿主本地 Buffer 字节。" }],
+        });
+      taskInfo = await this.resolveTaskForReceipt();
+      if (
+        this.context.routeId &&
+        taskInfo.routeId &&
+        this.context.routeId !== taskInfo.routeId &&
+        this.context.role === "researcher"
+      )
+        throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "任务绑定的路线与当前成员路线不一致。");
+      await this.assertParentReceiptVisible(resolved);
+      resolved = resolveProbe(contract, taskInfo.task as never, resolved);
+      // 把任务上下文注入探针请求，供内部可见性裁剪使用。
+      resolved.taskId = taskInfo.taskId ?? undefined;
+    } else {
+      if (resolved.storageKey !== undefined || resolved.ruleVersion !== undefined)
+        throw new ApiFailure("PROBE_INPUT_INVALID", 422, "探针不接受调用方传入规则版本或 storageKey。", {
+          path: resolved.ruleVersion !== undefined ? "ruleVersion" : "storageKey",
+          reasonCode: "probe_input_conflict",
+        });
+      if (resolved.bytes !== undefined && !Buffer.isBuffer(resolved.bytes))
+        throw new ApiFailure("PROBE_INPUT_INVALID", 422, "探针只接受宿主本地 Buffer 字节。", {
+          path: "bytes",
+          reasonCode: "probe_input_conflict",
+        });
+      delete resolved.ruleVersion;
+      delete resolved.storageKey;
+    }
+    const kind = resolved.kind;
     const targetKey =
-      (typeof input.targetKey === "string" && input.targetKey.trim()) || GLOBAL_TARGET_KEY;
+      (typeof resolved.targetKey === "string" && resolved.targetKey.trim()) ||
+      GLOBAL_TARGET_KEY;
     const requirementId =
-      (typeof input.requirementId === "string" && input.requirementId.trim()) || "global";
-    const ruleVersion =
-      (typeof input.ruleVersion === "string" && input.ruleVersion.trim()) || PREFLIGHT_RULE_VERSION;
-    const bytesDigest = Buffer.isBuffer(input.bytes) && input.bytes.length
-      ? sha256Hex(input.bytes).slice(0, 16)
-      : "";
+      (typeof resolved.requirementId === "string" && resolved.requirementId.trim()) || "global";
+    const ruleVersion = PREFLIGHT_RULE_VERSION;
+    const taskId = taskInfo.taskId ?? this.context.taskId ?? null;
+    const routeId = taskInfo.routeId ?? this.context.routeId ?? null;
+    const parentId = resolved.sourceReceiptId ?? resolved.parentReceiptId ?? null;
+    const candidateUrl =
+      typeof resolved.url === "string" && resolved.url.trim()
+        ? (() => {
+            try {
+              return normalizeUrl(resolved.url);
+            } catch {
+              return resolved.url;
+            }
+          })()
+        : null;
+    const bytesDigest = Buffer.isBuffer(resolved.bytes) && resolved.bytes.length
+      ? sha256Hex(resolved.bytes)
+      : null;
+    const ruleDigest = sha256Hex(
+      stableStringify({
+        kind,
+        targetKey,
+        requirementId,
+        filters: {
+          minWidth: resolved.minWidth ?? null,
+          minHeight: resolved.minHeight ?? null,
+          maxBytes: resolved.maxBytes ?? null,
+          maxAspectRatio: resolved.maxAspectRatio ?? null,
+          minChars: resolved.minChars ?? null,
+          maxCount: resolved.maxCount ?? null,
+          requireCaptions: resolved.requireCaptions ?? null,
+          language: resolved.language ?? null,
+          tag: resolved.tag ?? null,
+        },
+        url: candidateUrl,
+        docId: resolved.docId ?? null,
+        sourceUrl: resolved.sourceUrl ?? null,
+        placeReceiptId: resolved.placeReceiptId ?? resolved.geoReceiptId ?? null,
+        poiId: resolved.poiId ?? null,
+        poiIndex: resolved.poiIndex ?? null,
+        targetName: resolved.targetName ?? null,
+        query: resolved.query ?? null,
+        targetId: resolved.targetId ?? null,
+        claimedAt: resolved.claimedAt ?? null,
+        coordinates: resolved.coordinates ?? null,
+        at: resolved.at ?? null,
+        wgs84: resolved.wgs84 ?? null,
+        rawAt: resolved.rawAt ?? null,
+        bounds: resolved.bounds ?? null,
+        pageUrl: resolved.pageUrl ?? null,
+        pageTitle: resolved.pageTitle ?? null,
+        author: resolved.author ?? null,
+        platform: resolved.platform ?? null,
+        bytes: bytesDigest,
+        ruleVersion,
+      }),
+    );
+    const callKey = sha256Hex(
+      stableStringify({
+        member: this.context.member,
+        taskId,
+        routeId,
+        parent: parentId,
+        candidate: {
+          url: candidateUrl,
+          docId: resolved.docId ?? null,
+          placeReceiptId: resolved.placeReceiptId ?? resolved.geoReceiptId ?? null,
+          poiId: resolved.poiId ?? null,
+          bytes: bytesDigest,
+        },
+        targetKey,
+        requirementId,
+        kind,
+        ruleDigest,
+      }),
+    );
+    const existing = await this.deps.database.withAccount(this.context.account, async (client) => {
+      const result = await client.query(
+        `select id, details from swarm_receipt
+          where account_id=$1 and run_id=$2 and call_key=$3 limit 1`,
+        [this.context.account, this.context.run, callKey],
+      );
+      return result.rows[0] ?? null;
+    });
+    if (existing) {
+      const details = asRecord(parseMaybeJson(existing.details));
+      const stored = asRecord(details.result);
+      if (Object.keys(stored).length > 0) {
+        return {
+          ...(stored as unknown as PreflightResult),
+          ...(details.guard ? { guard: details.guard as GuardReport } : { guard: this.cachedGuard(null) }),
+        } as ProbeAssetResult;
+      }
+    }
     const identity = String(
-      input.url ?? input.docId ?? input.placeReceiptId ?? input.geoReceiptId ?? input.sourceUrl ?? bytesDigest,
+      candidateUrl ?? resolved.docId ?? resolved.placeReceiptId ?? resolved.geoReceiptId ?? resolved.sourceUrl ?? bytesDigest ?? "",
     );
     const normalizedKey = `probe_asset:${kind}:${targetKey}:${requirementId}:${ruleVersion}:${identity}`;
-    const parentId = input.sourceReceiptId ?? input.parentReceiptId ?? null;
-    const needsNetwork = preflightNeedsNetwork({
-      account: this.context.account,
-      runId: this.context.run,
-      receiptId: "pending",
-      ...input,
-    } as PreflightRequest);
-    const soft = await this.softState();
-    let reservedGuard = this.cachedGuard(
-      needsNetwork && input.url ? hostOfUrl(input.url) || "unknown" : null,
-    );
-    if (needsNetwork) {
-      const domain = input.url ? hostOfUrl(input.url) || "unknown" : "unknown";
-      if (soft.reached) {
-        const failure = this.softFailure(soft);
-        const guard = this.finalizeGuard(
-          this.cachedGuard(domain, { reasonCode: "soft_watermark" }),
-          { reasonCode: "soft_watermark", gained: false },
-        );
-        await this.writeReceipt({
-          op: "probe_asset",
-          normalizedKey,
-          parentId,
-          details: { ok: false, kind, targetKey, requirementId, ruleVersion, error: { code: failure.code, message: failure.message }, guard },
-        });
-        throw failure;
-      }
-      const reserved = this.reserveDomain(domain, Boolean(parentId));
-      if (!reserved.allowed) {
-        const message = `域名 ${domain} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
-        await this.failReceipt("probe_asset", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, {
-          parentId,
-          details: { kind, targetKey, requirementId, ruleVersion },
-        });
-        throw new ApiFailure("DOMAIN_READ_LIMIT", 409, message, { guard: reserved.guard });
-      }
-      reservedGuard = reserved.guard;
-    }
     const receiptId = randomUUID();
-    const baseGuard = this.finalizeGuard(reservedGuard);
+    const baseGuard = this.cachedGuard(
+      candidateUrl ? hostOfUrl(candidateUrl) || "unknown" : null,
+    );
     await this.writeReceipt({
       id: receiptId,
       op: "probe_asset",
       normalizedKey,
       parentId,
+      callKey,
+      taskId,
+      routeId,
       details: {
         ok: null,
         status: "running",
+        duplicate: false,
         kind,
         targetKey,
         requirementId,
@@ -2049,42 +2800,71 @@ export class SensingBus {
         guard: baseGuard,
       },
     });
+    const soft = await this.softState();
+    let networkUsed = false;
     const preflightDeps: PreflightDeps = {
       ...(this.deps.preflight ?? {}),
       database: this.deps.preflight?.database ?? this.deps.database,
+      beforeRead: async (url, parentReceipt) => {
+        await this.guardProbeRead(url, parentReceipt, () => {
+          networkUsed = true;
+        });
+      },
       ...(this.deps.now ? { now: () => new Date(this.deps.now?.() ?? Date.now()) } : {}),
     };
     let result: PreflightResult;
     try {
       result = await runPreflight(
         {
-          ...input,
+          ...resolved,
           ...(soft.reached ? { allowNetwork: false } : {}),
           account: this.context.account,
           runId: this.context.run,
           receiptId,
+          member: this.context.member,
+          role: this.context.role,
+          routeId,
+          independent: Boolean(
+            runMeta?.mode === "discovery" && !runMeta.barrierCrossed,
+          ),
         } as PreflightRequest,
         preflightDeps,
       );
     } catch (error) {
       const message = String((error as Error)?.message ?? error).slice(0, 240);
       const code = error instanceof ApiFailure ? error.code : "PREFLIGHT_FAILED";
-      const guard = this.finalizeGuard(baseGuard, {
-        ...(code === "SOFT_WATERMARK_BLOCKED" ? { reasonCode: "soft_watermark" as const } : {}),
+      const reasonCode =
+        code === "SOFT_WATERMARK_BLOCKED" || code === "DOMAIN_READ_LIMIT"
+          ? code === "SOFT_WATERMARK_BLOCKED"
+            ? ("soft_watermark" as const)
+            : ("domain_limit" as const)
+          : undefined;
+      const guard = this.finalizeGuard(this.cachedGuard(candidateUrl ? hostOfUrl(candidateUrl) || "unknown" : null), {
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(networkUsed ? { gained: false } : {}),
       });
+      const existingGuard = error instanceof ApiFailure ? (error.extra as { guard?: GuardReport } | undefined)?.guard : undefined;
+      const finalGuard = existingGuard ?? guard;
       await this.updateReceipt(receiptId, {
         ok: false,
+        status: "failed",
+        duplicate: false,
         kind,
         targetKey,
         requirementId,
         ruleVersion,
         error: { code, message },
-        guard,
+        guard: finalGuard,
       }).catch(() => undefined);
-      throw error instanceof ApiFailure ? error : new ApiFailure(code, 500, message);
+      if (error instanceof ApiFailure) {
+        if ((error.extra as { guard?: unknown } | undefined)?.guard) throw error;
+        throw new ApiFailure(error.code, error.status, error.message, { ...(error.extra ?? {}), guard: finalGuard });
+      }
+      throw new ApiFailure(code, 500, message, { guard: finalGuard });
     }
-    const guard = this.finalizeGuard(baseGuard, {
-      gained: needsNetwork ? result.passed : undefined,
+    const domain = candidateUrl ? hostOfUrl(candidateUrl) || "unknown" : null;
+    const guard = this.finalizeGuard(this.cachedGuard(domain, { duplicate: false }), {
+      ...(networkUsed ? { gained: result.passed } : {}),
     });
     const observedObj =
       result.observed && typeof result.observed === "object"
@@ -2095,11 +2875,17 @@ export class SensingBus {
         ? observedObj.finalUrl
         : typeof observedObj.url === "string"
           ? observedObj.url
-          : typeof input.url === "string"
-            ? input.url
+          : typeof resolved.url === "string"
+            ? resolved.url
             : undefined;
+    const sanitizedResult = this.sanitizeProbeValue({
+      ...result,
+      guard,
+    }) as PreflightResult & { guard: GuardReport };
     await this.updateReceipt(receiptId, {
       ok: result.passed,
+      status: "done",
+      duplicate: false,
       kind,
       targetKey,
       requirementId,
@@ -2108,14 +2894,17 @@ export class SensingBus {
       passed: result.passed,
       reasonCode: result.reasonCode,
       fieldPath: result.fieldPath,
-      ...(typeof input.url === "string" ? { url: input.url } : {}),
+      ...(typeof resolved.url === "string" ? { url: resolved.url } : {}),
       ...(resolvedFinalUrl ? { finalUrl: resolvedFinalUrl } : {}),
-      observed: result.observed,
-      candidates: result.candidates,
+      observed: sanitizedResult.observed,
+      fieldErrors: sanitizedResult.fieldErrors,
+      candidates: sanitizedResult.candidates,
+      result: sanitizedResult,
       guard,
     });
-    return { ...result, guard };
+    return { ...sanitizedResult, guard };
   }
+
 }
 
 export function createSensingBus(deps: SensingBusDeps, context: SensingContext): SensingBus {

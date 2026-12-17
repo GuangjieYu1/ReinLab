@@ -4,6 +4,7 @@ import { ApiFailure } from "../api/errors";
 import type { Database } from "../db/database";
 import { contractRequestHash, planFromContract, validateSwarmContract } from "./contract";
 import { enqueueAction } from "./driver";
+import { computeProjection } from "./coverage";
 
 type SwarmContract = ReturnType<typeof validateSwarmContract>;
 
@@ -53,6 +54,15 @@ export type DelegationView = {
   runState?: string;
   /** 驱动版本（旧 run 为 0）。 */
   driverVersion?: number;
+  cursor?: number;
+  lanes?: import("@reinlab/contracts").Lane[];
+  gapMatrix?: import("@reinlab/contracts").GapMatrix | null;
+  targetsExamined?: number;
+  targetsMet?: number;
+  targetsTotal?: number;
+  resultRef?: { researchDossierId: string; runId: string; version: number } | null;
+  contractResult?: import("@reinlab/contracts").ContractResult | null;
+  archiveState?: "pending" | "published" | "failed";
 };
 
 const parseResult = (raw: unknown): Record<string, unknown> | null => {
@@ -68,6 +78,8 @@ export function composeDelegationPrompt(
     background?: unknown;
     expected?: unknown;
     constraints?: unknown;
+    contract?: unknown;
+    contractVersion?: unknown;
   },
   fromBench?: string,
 ): string {
@@ -78,7 +90,15 @@ export function composeDelegationPrompt(
   if (bg) parts.push(`【来源背景】\n${bg}`);
   if (exp) parts.push(`【期望产出】\n${exp}`);
   if (con) parts.push(`【约束】\n${con}`);
-  if (fromBench === "exploration") {
+  const hasContract =
+    request.contract !== undefined &&
+    request.contract !== null &&
+    typeof request.contract === "object";
+  if (hasContract) {
+    parts.push(`【研究契约】\n${JSON.stringify(request.contract)}`);
+    return parts.filter(Boolean).join("\n\n");
+  }
+  if (fromBench === "exploration" && Number(request.contractVersion ?? 0) < 2) {
     parts.push(
       [
         "【探索台轻量 3 路群研工作要求（目标 6–10 分钟收尾）】",
@@ -130,6 +150,114 @@ const view = (row: DelegationJoinedRow): DelegationView => {
     ...(driverVersion !== undefined ? { driverVersion } : {}),
   };
 };
+
+const viewOf = async (
+  client: pg.PoolClient,
+  account: string,
+  row: DelegationJoinedRow,
+): Promise<DelegationView> => {
+  const base = view(row);
+  if (!row.to_run) return base;
+  const runId = String(row.to_run);
+  const runRow = (
+    await client.query(
+      `select state, phase, round, plan_version, driver_version, contract,
+              barrier_crossed_at
+         from swarm_run where account_id=$1 and run_id=$2`,
+      [account, runId],
+    )
+  ).rows[0] as Record<string, any> | undefined;
+  if (!runRow) return base;
+  const rawContract = runRow.contract;
+  const contract =
+    typeof rawContract === "string"
+      ? (() => {
+          try {
+            return JSON.parse(rawContract);
+          } catch {
+            return null;
+          }
+        })()
+      : rawContract;
+  const v2 = Number(runRow.driver_version ?? 0) >= 2 && Number(contract?.version) === 2;
+  const deliveryRows = (
+    await client.query(
+      `select version, archive_state, contract_result, frozen
+         from swarm_delivery where account_id=$1 and run_id=$2
+        order by version desc limit 5`,
+      [account, runId],
+    )
+  ).rows as Array<Record<string, any>>;
+  const published = deliveryRows.find((entry) => entry.archive_state === "published") ?? null;
+  const latestDelivery = deliveryRows[0] ?? null;
+  const archiveState = latestDelivery
+    ? (String(latestDelivery.archive_state) as "pending" | "published" | "failed")
+    : undefined;
+  if (!v2) {
+    return {
+      ...base,
+      ...(archiveState ? { archiveState } : {}),
+    };
+  }
+  const cursor = Number(
+    (
+      await client.query(
+        "select coalesce(max(seq),0)::bigint seq from swarm_event where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0]?.seq ?? 0,
+  );
+  const projection = await computeProjection(client, {
+    account,
+    runId,
+    planVersion: Number(runRow.plan_version ?? 1),
+    round: Number(runRow.round ?? 0),
+    seq: cursor,
+  });
+  const parseMaybe = (value: unknown): any => {
+    if (typeof value === "string") {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return null;
+      }
+    }
+    return value ?? null;
+  };
+  const contractResult = published?.contract_result
+    ? (parseMaybe(published.contract_result) as import("@reinlab/contracts").ContractResult)
+    : null;
+  let resultRef: DelegationView["resultRef"] = null;
+  if (published) {
+    const parsed = parseMaybe(row.result_ref);
+    if (parsed && typeof parsed === "object" && "version" in parsed && "researchDossierId" in parsed)
+      resultRef = {
+        researchDossierId: String((parsed as any).researchDossierId ?? row.to_dossier ?? ""),
+        runId: String((parsed as any).runId ?? runId),
+        version: Number((parsed as any).version ?? published.version),
+      };
+    else
+      resultRef = {
+        researchDossierId: String(row.to_dossier ?? ""),
+        runId,
+        version: Number(published.version),
+      };
+  }
+  return {
+    ...base,
+    result: published ? parseResult(row.result_ref) : null,
+    resultRef,
+    contractResult,
+    cursor,
+    lanes: projection.lanes,
+    gapMatrix: projection.gapMatrix,
+    targetsExamined: projection.gapMatrix.targetsExamined,
+    targetsMet: projection.gapMatrix.targetsMet,
+    targetsTotal: projection.gapMatrix.targetsTotal,
+    ...(archiveState ? { archiveState } : {}),
+  };
+};
+
 
 export type CreateDelegationInput = {
   fromBench: string;
@@ -339,7 +467,7 @@ export async function createDelegation(
   const prepared = prepareDelegationInput(input, idempotencyKey);
   return db.withAccount(account, async (client) => {
     const row = await ensureDelegationRow(client, account, input, prepared);
-    return view(row);
+    return viewOf(client, account, row);
   });
 }
 
@@ -355,7 +483,10 @@ export async function listDelegations(
         order by d.created_at desc limit 20`,
       [account, fromDossierId],
     );
-    return (rows as DelegationJoinedRow[]).map(view);
+    const views: DelegationView[] = [];
+    for (const row of rows as DelegationJoinedRow[])
+      views.push(await viewOf(client, account, row));
+    return views;
   });
 }
 
@@ -372,7 +503,7 @@ export async function getDelegation(
       ])
     ).rows[0] as DelegationJoinedRow | undefined;
     if (!row) throw new ApiFailure("DELEGATION_NOT_FOUND", 404, "找不到这份委托。");
-    return view(row);
+    return viewOf(client, account, row);
   });
 }
 

@@ -61,10 +61,17 @@ export function createClient(config, fetchImpl = fetch) {
   }
   const call = async function call(server, tool, args) {
     const token = await readToken(config);
+    const bound = {
+      ...(typeof config.member === "string" && config.member ? { member: config.member } : {}),
+      ...(typeof config.sessionId === "string" && config.sessionId
+        ? { sessionId: config.sessionId }
+        : {}),
+      ...(args && typeof args === "object" ? args : {}),
+    };
     const response = await fetchImpl(`${controlUrl}/kernel/tool`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": token },
-      body: JSON.stringify({ server, tool, args }),
+      body: JSON.stringify({ server, tool, args: bound }),
       signal: AbortSignal.timeout(Number(config.toolTimeoutMs ?? 60_000)),
     }).catch((error) => ({
       ok: false,
@@ -81,6 +88,15 @@ export function createClient(config, fetchImpl = fetch) {
         error: {
           code: String(body.code ?? `KERNEL_TOOL_HTTP_${response.status}`),
           message: String(body.message ?? `工具返回 ${response.status}`),
+          ...(body.path !== undefined ? { path: body.path } : {}),
+          ...(body.errors !== undefined ? { errors: body.errors } : {}),
+          ...(body.reasonCode !== undefined ? { reasonCode: body.reasonCode } : {}),
+          ...(body.observed !== undefined ? { observed: body.observed } : {}),
+          ...(body.candidates !== undefined ? { candidates: body.candidates } : {}),
+          ...(body.fieldErrors !== undefined ? { fieldErrors: body.fieldErrors } : {}),
+          ...(body.gaps !== undefined ? { gaps: body.gaps } : {}),
+          ...(body.gapMatrix !== undefined ? { gapMatrix: body.gapMatrix } : {}),
+          ...(body.canAnswer !== undefined ? { canAnswer: body.canAnswer } : {}),
         },
       };
     return { result: body.result };
@@ -190,8 +206,25 @@ const clamp = (value, max = 400) =>
  */
 export function apply(ctx, config) {
   const call = createClient(config, (config && config.fetch) || fetch);
+  // 每个 agent 的运行时绑定：工具调用默认带上已核验的 member 与协议会话 id。
+  const bindCallFor = (agent, memberName) => {
+    const bound = async (server, tool, args) => {
+      const runtime = {};
+      if (memberName) runtime.member = memberName;
+      if (typeof config.sessionId === "string" && config.sessionId)
+        runtime.sessionId = config.sessionId;
+      else if (typeof agent?.id === "string" && agent.id) runtime.sessionId = agent.id;
+      return call(server, tool, { ...runtime, ...(args ?? {}) });
+    };
+    bound.post = call.post;
+    return bound;
+  };
   const workspace = required(config, "workspace");
-  const teamRoot = join(workspace, "team");
+  const pluginRunId =
+    typeof config.runId === "string" && /^[A-Za-z0-9._:-]{1,120}$/.test(config.runId.trim())
+      ? config.runId.trim()
+      : "";
+  const teamRoot = pluginRunId ? join(workspace, "team", pluginRunId) : join(workspace, "team");
   const installed = new Map();
 
   const report = async (member, item) => {
@@ -199,6 +232,11 @@ export function apply(ctx, config) {
   };
 
   const installLead = (agent, scoped) => {
+    const memberName = "lead";
+    const callForMember = bindCallFor(agent, memberName);
+    const reportForMember = async (member, item) => {
+      await callForMember("swarm", "log", { ...item, member }).catch(() => undefined);
+    };
     const register = (definition) => scoped.tools.register(definition);
     register(
       defineTool({
@@ -250,7 +288,8 @@ export function apply(ctx, config) {
         },
         timeoutMs: 30_000,
         async execute(args) {
-          const outcome = await call("swarm", "plan", {
+          const outcome = await callForMember("swarm", "plan", {
+            member: "lead",
             question: args.question,
             scope: args.scope ?? "",
             ...(args.target_id ? { targetId: args.target_id } : {}),
@@ -315,7 +354,8 @@ export function apply(ctx, config) {
             provider: "spawn",
             signal: exec.signal,
           });
-          await call("swarm", "meta", {
+          await callForMember("swarm", "meta", {
+            member: "lead",
             kind: "member",
             refId: args.name,
             ...(args.target_id ? { targetId: args.target_id } : {}),
@@ -363,7 +403,8 @@ export function apply(ctx, config) {
             ...(args.blocked_by === undefined ? {} : { blockedBy: args.blocked_by }),
             ...(args.write_scopes === undefined ? {} : { writeScopes: args.write_scopes }),
           });
-          await call("swarm", "meta", {
+          await callForMember("swarm", "meta", {
+            member: "lead",
             kind: "task",
             refId: task.id,
             ...(args.target_id ? { targetId: args.target_id } : {}),
@@ -387,7 +428,7 @@ export function apply(ctx, config) {
         parameters: {},
         timeoutMs: 30_000,
         async execute() {
-          const outcome = await call("swarm", "status", {});
+          const outcome = await callForMember("swarm", "status", { member: "lead" });
           if (outcome.error) return outcome.error;
           return outcome.result;
         },
@@ -402,7 +443,7 @@ export function apply(ctx, config) {
         parameters: {},
         timeoutMs: 30_000,
         async execute() {
-          const outcome = await call("swarm", "coverage", {});
+          const outcome = await callForMember("swarm", "coverage", { member: "lead" });
           return outcome.error ?? outcome.result;
         },
       }),
@@ -412,7 +453,7 @@ export function apply(ctx, config) {
       defineTool({
         name: "research_narrative",
         description:
-          "交成稿：一份给「没参与这次研究的人」读的报告（markdown），显示在汇总面的最上方。正文先给结论和现状，过程和核实记录放最后一节。结论 id 只出现在每节末尾的「出处」一行和附录里，不要穿插在句子里；「已核实 / 候选 / 有争议」这类状态不要当正文形容词用。运行结束前交一次。",
+          "交成稿：一份给「没参与这次研究的人」读的报告（markdown），显示在汇总面的最上方。正文先给结论和现状，过程和核实记录放最后一节。引用公开原始材料时在相关句内写 [原文](真实公开原始 URL)，出处行和附录再列 claim/evidence ID；不要写本机路径或未观察链接；「已核实 / 候选 / 有争议」这类状态不要当正文形容词用。运行结束前交一次。",
 
         parameters: {
           markdown: {
@@ -421,12 +462,130 @@ export function apply(ctx, config) {
             description:
               "报告正文（markdown）。结构：① 结论（3–6 条，每条一句结论 + 一句依据）② 分主题现状（谁做的、做到什么数字）③ 能力边界与争议 ④ 能直接用的东西 ⑤ 附录：方法与核实记录（结论 id 全放这里）。",
           },
+          finish: {
+            type: "boolean",
+            description: "true 表示请求立即进入 answered 收尾（须先通过契约矩阵复算）。",
+          },
+          exhausted: {
+            type: "array",
+            description: "声明已穷尽的 open 格（最近连续 ≥2 个完整零增益轮才受理）。",
+            items: {
+              type: "object",
+              properties: {
+                target_id: { type: "string", description: "目标 id；discovery 用 null。" },
+                targetId: { type: "string" },
+                dimension_id: { type: "string", required: true },
+                dimensionId: { type: "string" },
+                scope: { type: "string", required: true, description: "检索范围说明。" },
+                from: { type: "string", required: true, description: "检索窗口起点 ISO。" },
+                to: { type: "string", required: true, description: "检索窗口终点 ISO。" },
+              },
+            },
+          },
         },
         timeoutMs: 60_000,
         async execute(args) {
-          const outcome = await call("swarm", "narrative", {
+          const outcome = await callForMember("swarm", "narrative", {
             member: "lead",
             markdown: args.markdown,
+            ...(args.finish !== undefined ? { finish: args.finish } : {}),
+            ...(Array.isArray(args.exhausted)
+              ? {
+                  exhausted: args.exhausted.map((entry) => ({
+                    targetId:
+                      entry?.targetId ?? entry?.target_id ?? null,
+                    dimensionId: entry?.dimensionId ?? entry?.dimension_id,
+                    scope: entry?.scope,
+                    from: entry?.from,
+                    to: entry?.to,
+                  })),
+                }
+              : {}),
+          });
+          return outcome.error ?? outcome.result;
+        },
+      }),
+    );
+    register(
+      defineTool({
+        name: "research_deliver",
+        description:
+          "提交结构化契约交付草稿 {data, bindings}：data 按契约 deliverySchema 组装；每条事实叶子用 binding 指向黑板当前 claim/evidence/probe 或宿主测量，禁止手填来源、坐标或伪造 URL。服务端预校验失败返回 BINDING_INVALID 路径并保留上次合法草稿。",
+        parameters: {
+          data: { description: "按 deliverySchema 组装的 JSON 交付对象。" },
+          bindings: {
+            type: "array",
+            required: true,
+            description: "交付字段到凭证的绑定列表；pointer 相对 data（RFC6901），* 会展开为实际数组下标。",
+            items: {
+              type: "object",
+              properties: {
+                pointer: { type: "string", required: true },
+                from: {
+                  type: "string",
+                  required: true,
+                  enum: [
+                    "claim.text",
+                    "evidence.quote",
+                    "record",
+                    "sourceUrl",
+                    "finalUrl",
+                    "landingUrl",
+                    "wgs84",
+                    "assetId",
+                    "evidenceId",
+                    "probeId",
+                    "poiId",
+                    "measurement",
+                  ],
+                },
+                field: { type: "string" },
+                target_id: { type: "string" },
+                targetId: { type: "string" },
+                claim_id: { type: "string" },
+                claimId: { type: "string" },
+                claim_version: { type: "integer" },
+                claimVersion: { type: "integer" },
+                evidence_ids: { type: "array", items: { type: "string" } },
+                evidenceIds: { type: "array", items: { type: "string" } },
+                probe_ids: { type: "array", items: { type: "string" } },
+                probeIds: { type: "array", items: { type: "string" } },
+              },
+            },
+          },
+        },
+        timeoutMs: 60_000,
+        async execute(args) {
+          const bindings = (Array.isArray(args.bindings) ? args.bindings : []).map((entry) => {
+            const targetId =
+              entry?.targetId !== undefined
+                ? entry.targetId
+                : entry?.target_id !== undefined
+                  ? entry.target_id
+                  : null;
+            const claimId =
+              entry?.claimId !== undefined ? entry.claimId : entry?.claim_id;
+            const claimVersion =
+              entry?.claimVersion !== undefined ? entry.claimVersion : entry?.claim_version;
+            const evidenceIds =
+              entry?.evidenceIds !== undefined ? entry.evidenceIds : entry?.evidence_ids;
+            const probeIds =
+              entry?.probeIds !== undefined ? entry.probeIds : entry?.probe_ids;
+            return {
+              pointer: entry?.pointer,
+              targetId,
+              ...(claimId !== undefined ? { claimId } : {}),
+              ...(claimVersion !== undefined ? { claimVersion } : {}),
+              ...(evidenceIds !== undefined ? { evidenceIds } : {}),
+              ...(probeIds !== undefined ? { probeIds } : {}),
+              from: entry?.from,
+              ...(entry?.field !== undefined ? { field: entry.field } : {}),
+            };
+          });
+          const outcome = await callForMember("swarm", "deliver", {
+            member: "lead",
+            data: args.data,
+            bindings,
           });
           return outcome.error ?? outcome.result;
         },
@@ -434,12 +593,16 @@ export function apply(ctx, config) {
     );
     register;
     // 负责人也能读团队目录（只读在别人子目录里写的东西），方便汇总。
-    register(filesTool(teamRoot, "lead", true, report));
-    for (const definition of researchTools(ctx, call, "lead", agent)) register(definition);
-    for (const definition of sensingTools(call, "lead")) register(definition);
+    register(filesTool(teamRoot, "lead", true, reportForMember));
+    for (const definition of researchTools(ctx, callForMember, "lead", agent)) register(definition);
+    for (const definition of sensingTools(callForMember, "lead")) register(definition);
   };
 
   const installTeammate = (agent, scoped, memberName) => {
+    const callForMember = bindCallFor(agent, memberName);
+    const reportForMember = async (member, item) => {
+      await callForMember("swarm", "log", { ...item, member }).catch(() => undefined);
+    };
     // 队员目录在装工具时一起建好：第一次 research_files 读自己目录才不会 ENOENT。
     void mkdir(join(teamRoot, memberName), { recursive: true }).catch(() => {});
     // 工具完全开放（用户 2026-11-05 定）：除了「唯一出口」那条由控制面保证，
@@ -454,7 +617,7 @@ export function apply(ctx, config) {
       });
       if (restricted.length) scoped.tools.restrict({ deny: restricted });
     } catch (error) {
-      void report(memberName, {
+      void reportForMember(memberName, {
         kind: "summary",
         text: `工具收窄失败：${String(error?.message ?? error).slice(0, 200)}`,
       });
@@ -463,26 +626,26 @@ export function apply(ctx, config) {
     const canReadOthers = memberRoleOf(memberName, role) !== "researcher";
     // 反驳 / 核实按审查任务要读被审的产出（PRD §5）：读的边界是 team/，写的边界仍是自己的目录。
     scoped.tools.register(
-      filesTool(join(teamRoot, memberName), memberName, false, report, {
+      filesTool(join(teamRoot, memberName), memberName, false, reportForMember, {
         readRoot: canReadOthers ? teamRoot : undefined,
         role: memberRoleOf(memberName, role),
       }),
     );
-    for (const definition of researchTools(ctx, call, memberName, agent))
+    for (const definition of researchTools(ctx, callForMember, memberName, agent))
       scoped.tools.register(definition);
-    for (const definition of sensingTools(call, memberName))
+    for (const definition of sensingTools(callForMember, memberName))
       scoped.tools.register(definition);
     // 干活时要在名册上显示「运行中」：工具一开始就跑一条状态上来。
     scoped.on("tools/pre-execute", async (exec, next) => {
       if (exec && (exec.agent === undefined || exec.agent === agent))
-        void report(memberName, { kind: "tool", text: `开始 ${exec.name}`, tool: { name: exec.name, state: "running" } });
+        void reportForMember(memberName, { kind: "tool", text: `开始 ${exec.name}`, tool: { name: exec.name, state: "running" } });
       return next();
     });
     // 可见工作记录：工具跑完就上报一条（参数和结果都截断，不含推理原文）。
     scoped.on("tools/result", (exec, result) => {
       if (!exec || (exec.agent !== undefined && exec.agent !== agent)) return;
       const failed = result?.isError === true || result?.error !== undefined;
-      void report(memberName, {
+      void reportForMember(memberName, {
         kind: "tool",
         text: `调用 ${exec.name}`,
         tool: {
@@ -496,7 +659,7 @@ export function apply(ctx, config) {
       // 只有插件知道自己是哪个队员。
       const args = exec.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
       if (exec.name === "send_message" && !failed) {
-        void report(memberName, {
+        void reportForMember(memberName, {
           kind: "message_out",
           text: clamp(String(args.message ?? ""), 600),
           to: typeof args.target === "string" ? args.target : null,
@@ -615,7 +778,7 @@ function sensingTools(call, memberName) {
     typeof value === "number" && Number.isFinite(value) ? value : undefined;
   const str = (value) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
   const arr = (value) => (Array.isArray(value) ? value : undefined);
-  return [
+  const tools = [
     defineTool({
       name: "web_search",
       description:
@@ -634,6 +797,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "web_search", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           query: args.query,
           ...(args.platform ? { platform: args.platform } : {}),
           ...(args.source ? { source: args.source } : {}),
@@ -659,6 +823,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "social_search", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           platform: args.platform,
           query: args.query,
           ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
@@ -679,6 +844,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "paper_search", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           query: args.query,
           ...(args.source ? { source: args.source } : {}),
           ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
@@ -698,6 +864,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "web_fetch", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           url: args.url,
           ...(args.read_profile ? { readProfile: args.read_profile } : {}),
         });
@@ -718,6 +885,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "read_link", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           url: args.url,
           ...(args.save_images !== undefined ? { saveImages: args.save_images } : {}),
           ...(num(args.max_images) !== undefined ? { maxImages: num(args.max_images) } : {}),
@@ -733,6 +901,21 @@ function sensingTools(call, memberName) {
       parameters: {
         doc_id: { type: "string", description: "DocHandle 的 docId（或传 handle）。" },
         handle: { type: "string", description: "DocHandle id（兼容写法）。" },
+        probe_id: { type: "string", description: "按探针 id 读取该探针落 CAS 的原件/派生件（审阅者复核用）。" },
+        sidecar: {
+          type: "string",
+          enum: [
+            "toc",
+            "pages.jsonl",
+            "meta",
+            "tree",
+            "snippets",
+            "transcript",
+            "content.md",
+            "headings",
+          ],
+          description: "探针派生件名（可选）。",
+        },
         section_id: { type: "string", description: "TOC 节 id。" },
         offset: { type: "integer", description: "字符/行偏移（按宿主返回游标使用）。" },
         limit: { type: "integer", description: "最大读取长度。" },
@@ -742,8 +925,11 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "doc_section", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
           ...(str(args.handle) ? { handle: str(args.handle) } : {}),
+          ...(str(args.probe_id) ? { probeId: str(args.probe_id) } : {}),
+          ...(str(args.sidecar) ? { sidecar: str(args.sidecar) } : {}),
           ...(str(args.section_id) ? { sectionId: str(args.section_id) } : {}),
           ...(num(args.offset) !== undefined ? { offset: num(args.offset) } : {}),
           ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
@@ -769,6 +955,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "doc_grep", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
           ...(str(args.handle) ? { handle: str(args.handle) } : {}),
           query: args.query,
@@ -797,6 +984,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "geo_places", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           q: args.q,
           ...(arr(args.near) ? { near: args.near } : {}),
           ...(str(args.provider) ? { provider: str(args.provider) } : {}),
@@ -842,6 +1030,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "geo_route", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           ...(str(args.kind) ? { kind: args.kind } : {}),
           ...(str(args.mode) ? { mode: args.mode } : {}),
           ...(arr(args.from) ? { from: args.from } : {}),
@@ -878,6 +1067,7 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const outcome = await call("sensing", "weather", {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           at: args.at,
           timezone: args.timezone,
           day: args.day,
@@ -895,12 +1085,20 @@ function sensingTools(call, memberName) {
         kind: {
           type: "string",
           required: true,
-          enum: ["url", "direct_pdf", "git_repo", "captioned_video", "high_res_image", "geo_point"],
+          enum: [
+            "url",
+            "direct_pdf",
+            "git_repo",
+            "captioned_video",
+            "high_res_image",
+            "geo_point",
+            "readable_webpage",
+          ],
           description: "探针类型。",
         },
         target_key: { type: "string", description: "targetId/全局键（可选）。" },
         requirement_id: { type: "string", description: "契约资产要求 id（可选）。" },
-        rule_version: { type: "string", description: "规则版本（可选）。" },
+        task_id: { type: "string", description: "当前任务 id（可选；缺失按唯一活跃任务归属）。" },
         field_path: { type: "string", description: "字段路径前缀（可选）。" },
         url: { type: "string", description: "要验证的 URL。" },
         doc_id: { type: "string", description: "已落 CAS 的 docId（可选）。" },
@@ -908,6 +1106,12 @@ function sensingTools(call, memberName) {
         allow_network: { type: "boolean", description: "是否允许公网读取（软水位后仅本地字节/元数据）。" },
         min_width: { type: "integer", description: "high_res_image 最小宽度门槛（可选）。" },
         min_height: { type: "integer", description: "high_res_image 最小高度门槛（可选）。" },
+        max_bytes: { type: "integer", description: "high_res_image 最大字节数（可选）。" },
+        max_aspect_ratio: { type: "number", description: "high_res_image 最大长宽比（可选）。" },
+        max_count: { type: "integer", description: "每格交付数量上限（可选）。" },
+        min_chars: { type: "integer", description: "readable_webpage 最小正文字符数（可选，默认 400）。" },
+        require_captions: { type: "boolean", description: "captioned_video 是否必须有时间码字幕（默认 true）。" },
+        tag: { type: "string", description: "资产分类标签（仅分类）。" },
         language: { type: "string", description: "captioned_video 字幕语言（可选）。" },
         place_receipt_id: { type: "string", description: "geo_point 的 sense_geo_places receiptId。" },
         poi_id: { type: "string", description: "geo_point 的 POI id（可选）。" },
@@ -923,10 +1127,10 @@ function sensingTools(call, memberName) {
       async execute(args) {
         const payload = {
           member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
           kind: args.kind,
           ...(str(args.target_key) ? { targetKey: str(args.target_key) } : {}),
           ...(str(args.requirement_id) ? { requirementId: str(args.requirement_id) } : {}),
-          ...(str(args.rule_version) ? { ruleVersion: str(args.rule_version) } : {}),
           ...(str(args.field_path) ? { fieldPath: str(args.field_path) } : {}),
           ...(str(args.url) ? { url: str(args.url) } : {}),
           ...(str(args.doc_id) ? { docId: str(args.doc_id) } : {}),
@@ -934,6 +1138,16 @@ function sensingTools(call, memberName) {
           ...(args.allow_network !== undefined ? { allowNetwork: args.allow_network } : {}),
           ...(num(args.min_width) !== undefined ? { minWidth: num(args.min_width) } : {}),
           ...(num(args.min_height) !== undefined ? { minHeight: num(args.min_height) } : {}),
+          ...(num(args.max_bytes) !== undefined ? { maxBytes: num(args.max_bytes) } : {}),
+          ...(num(args.max_aspect_ratio) !== undefined
+            ? { maxAspectRatio: num(args.max_aspect_ratio) }
+            : {}),
+          ...(num(args.max_count) !== undefined ? { maxCount: num(args.max_count) } : {}),
+          ...(num(args.min_chars) !== undefined ? { minChars: num(args.min_chars) } : {}),
+          ...(args.require_captions !== undefined
+            ? { requireCaptions: args.require_captions }
+            : {}),
+          ...(str(args.tag) ? { tag: str(args.tag) } : {}),
           ...(str(args.language) ? { language: str(args.language) } : {}),
           ...(str(args.place_receipt_id) ? { placeReceiptId: str(args.place_receipt_id) } : {}),
           ...(str(args.poi_id) ? { poiId: str(args.poi_id) } : {}),
@@ -961,7 +1175,17 @@ function sensingTools(call, memberName) {
       },
     }),
   ];
+  for (const tool of tools) {
+    if (tool && tool.parameters && tool.parameters.properties && !tool.parameters.properties.task_id) {
+      tool.parameters.properties.task_id = {
+        type: "string",
+        description: "当前任务 id（可选；缺失时按该成员唯一活跃任务归属）。",
+      };
+    }
+  }
+  return tools;
 }
+
 
 /** research_submit / research_query / research_register_approach：负责人和队员共用一套。 */
 function researchTools(ctx, call, memberName, agent) {
@@ -1064,6 +1288,7 @@ function researchTools(ctx, call, memberName, agent) {
               probe_id: { type: "string", description: "本 run 探针回执 id（research_probe_asset 返回的 probeId）。" },
               source_level: { type: "string", description: "来源等级：primary / secondary / unknown 等。" },
               source_criterion: { type: "string", description: "判据：为什么算这个来源等级。" },
+              source_tier: { type: "string", enum: ["official", "ota_platform", "user_experience", "academic", "unknown"], description: "有判据的来源分级（可选）。" },
               observed_at: { type: "string", description: "实际观察/抓取的 ISO 时间。" },
               place_receipt_id: { type: "string", description: "地理坐标证据必填：sense_geo_places 返回的 receiptId。" },
               poi_id: { type: "string", description: "可选：POI 唯一标识。" },
@@ -1160,6 +1385,7 @@ function researchTools(ctx, call, memberName, agent) {
                   ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
                   ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),
                   ...(entry.source_criterion ? { sourceCriterion: entry.source_criterion } : {}),
+                  ...(entry.source_tier ? { sourceTier: entry.source_tier } : {}),
                   ...(entry.observed_at ? { observedAt: entry.observed_at } : {}),
                   ...(entry.place_receipt_id ? { placeReceiptId: entry.place_receipt_id } : {}),
                   ...(entry.poi_id ? { poiId: entry.poi_id } : {}),
@@ -1367,6 +1593,7 @@ function researchTools(ctx, call, memberName, agent) {
                   ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
                   ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),
                   ...(entry.source_criterion ? { sourceCriterion: entry.source_criterion } : {}),
+                  ...(entry.source_tier ? { sourceTier: entry.source_tier } : {}),
                   ...(entry.observed_at ? { observedAt: entry.observed_at } : {}),
                 })),
               }
@@ -1491,14 +1718,54 @@ export function filesTool(root, memberName, readOnly, report, options = {}) {
               return { error: { code: "TEXT_REQUIRED", message: "要写什么？" } };
             const resolved = await resolveInside(root, path2 ?? "");
             await mkdir(dirname(resolved.target), { recursive: true });
-            await writeFile(resolved.target, args.text.slice(0, MAX_FILE_BYTES), {
+            const { createHash } = await import("node:crypto");
+            const versionRoot = join(
+              resolved.base,
+              ".versions",
+              String(path2 ?? "file").replace(/[^A-Za-z0-9._/-]/g, "_"),
+            );
+            const previous = await readFile(resolved.target, "utf8").catch(() => null);
+            let version = 1;
+            if (previous !== null) {
+              const existing = await readdir(versionRoot).catch(() => []);
+              const numbers = existing
+                .map((name) => /^v(\d+)\.txt$/.exec(name)?.[1])
+                .filter(Boolean)
+                .map(Number);
+              if (!numbers.length) {
+                await mkdir(versionRoot, { recursive: true });
+                await writeFile(join(versionRoot, "v1.txt"), previous, { mode: 0o600 });
+                numbers.push(1);
+              }
+              version = Math.max(...numbers, 0) + 1;
+              await mkdir(versionRoot, { recursive: true });
+              await writeFile(join(versionRoot, `v${version}.txt`), args.text.slice(0, MAX_FILE_BYTES), {
+                mode: 0o600,
+              });
+            } else {
+              version = 1;
+              await mkdir(versionRoot, { recursive: true });
+              await writeFile(join(versionRoot, "v1.txt"), args.text.slice(0, MAX_FILE_BYTES), {
+                mode: 0o600,
+              });
+            }
+            const contentBytes = Buffer.from(args.text.slice(0, MAX_FILE_BYTES), "utf8");
+            const digest = createHash("sha256").update(contentBytes).digest("hex");
+            await writeFile(resolved.target, contentBytes, {
               mode: 0o600,
             });
+            const relativeKey = `${memberName}/${String(path2 ?? "")}`;
             await report(memberName, {
               kind: "output",
-              text: `写了自己的记录：${path2}`,
+              text: `写了自己的记录：${path2}（v${version}，相对键 ${relativeKey}，sha256=${digest}，${contentBytes.length} 字节）`,
             });
-            return { path: path2, bytes: args.text.length };
+            return {
+              path: path2,
+              bytes: contentBytes.length,
+              sha256: digest,
+              relativeKey,
+              version,
+            };
           }
           default:
             return { error: { code: "OP_UNSUPPORTED", message: "只支持 list / read / write。" } };

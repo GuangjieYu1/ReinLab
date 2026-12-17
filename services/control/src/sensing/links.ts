@@ -14,6 +14,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { promisify } from "node:util";
+import type { SourceTier } from "@reinlab/contracts";
 import { assertFetchableUrl, extractHtmlImageCandidates, fetchWebRef, REF_IMAGE_MAX_BYTES, REF_IMAGE_TYPES } from "../explore/refs";
 
 const execFileAsync = promisify(execFile);
@@ -23,6 +24,8 @@ export type ReadLinkImage = {
   bytes: Buffer;
   mime: string;
 };
+
+export type LinkChainHop = { url: string; status?: number; location?: string };
 
 export type ReadLinkResult =
   | {
@@ -36,6 +39,16 @@ export type ReadLinkResult =
       imageUrls: string[];
       downloadedImages: ReadLinkImage[];
       sourceNote: string;
+      /** 真实 HTTP 状态与重定向链；宿主未观察到时保持 null/缺省，绝不伪造 200。 */
+      httpStatus?: number | null;
+      chain?: LinkChainHop[];
+      publishedAt?: string | null;
+      sourceTier?: SourceTier;
+      sourceCriterion?: string | null;
+      pageUrl?: string;
+      needsLogin?: boolean;
+      paywall?: boolean;
+      captchaBlocked?: boolean;
     }
   | {
       ok: false;
@@ -43,6 +56,9 @@ export type ReadLinkResult =
       platform: string;
       needsLogin?: boolean;
       captchaBlocked?: boolean;
+      paywall?: boolean;
+      httpStatus?: number | null;
+      chain?: LinkChainHop[];
       message: string;
     };
 
@@ -758,6 +774,65 @@ async function readWithUserBrowser(
   }
 }
 
+/** 提取来源发布日期（meta / JSON-LD），没有就是 null。 */
+export function extractPublishedAt(html: string): string | null {
+  const patterns = [
+    /<meta[^>]+property=["']article:published_time["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']article:published_time["']/i,
+    /<meta[^>]+name=["'](?:pubdate|publishdate|date|article:published_time)["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+itemprop=["']datePublished["'][^>]+content=["']([^"']+)["']/i,
+    /"datePublished"\s*:\s*"([^"]+)"/i,
+  ];
+  for (const pattern of patterns) {
+    const raw = pattern.exec(html)?.[1];
+    if (!raw) continue;
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  return null;
+}
+
+/** 只按可复核的域名/页面判据给来源分级；判不出来就是 unknown（不猜）。 */
+export function classifyLinkSource(
+  url: string,
+  html = "",
+): { sourceTier: SourceTier; sourceCriterion: string | null } {
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    host = "";
+  }
+  if (
+    /\.gov(?:\.cn)?$/.test(host) ||
+    host.endsWith(".edu") ||
+    host.endsWith(".edu.cn") ||
+    /(?:官方|政府|官网|official site)/i.test(html.slice(0, 4000))
+  ) {
+    if (/\.gov(?:\.cn)?$/.test(host) || host.endsWith(".edu") || host.endsWith(".edu.cn"))
+      return { sourceTier: "official", sourceCriterion: "official_or_education_domain" };
+  }
+  if (
+    /(?:^|\.)(?:arxiv\.org|doi\.org|ieee\.org|acm\.org|springer\.com|sciencedirect\.com|nature\.com|cnki\.net|wanfangdata\.com\.cn)$/.test(
+      host,
+    )
+  )
+    return { sourceTier: "academic", sourceCriterion: "academic_domain" };
+  if (
+    /(?:^|\.)(?:ctrip\.com|qunar\.com|mafengwo\.cn|meituan\.com|dianping\.com|tripadvisor\.com|booking\.com|fliggy\.com|tuniu\.com)$/.test(
+      host,
+    )
+  )
+    return { sourceTier: "ota_platform", sourceCriterion: "ota_platform_domain" };
+  if (
+    /(?:^|\.)(?:xiaohongshu\.com|xhslink\.com|zhihu\.com|bilibili\.com|weibo\.com|weibo\.cn|douban\.com|tieba\.baidu\.com|instagram\.com|x\.com|twitter\.com|reddit\.com|youtube\.com|youtu\.be|flickr\.com|500px\.com|pixiv\.net|pinterest\.com|douyin\.com)$/.test(
+      host,
+    )
+  )
+    return { sourceTier: "user_experience", sourceCriterion: "user_experience_platform_domain" };
+  return { sourceTier: "unknown", sourceCriterion: null };
+}
+
 /** 统一外链阅读入口：OpenCLI → 媒体快路径（B站API / gallery-dl）→ 真实 Chrome CDP → 公开静态页 / 素材浏览器兜底。 */
 export async function readExploreLink(input: {
   url: string;
@@ -794,19 +869,61 @@ export async function readExploreLink(input: {
     return readWithUserBrowser(url, platform, profileDir, saveImages, maxImages);
   }
 
-  // 5) 其余公开网页：先轻 fetch 读静态 HTML
+  // 5) 其余公开网页：先受控轻 fetch 读静态 HTML（手动跟随重定向，保留真实状态与链）
   try {
-    const res = await fetch(url, {
-      headers: {
-        "user-agent": "ReinLab/1.0 (local travel-plan tool)",
-        accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      },
-      signal: AbortSignal.timeout(10_000),
-      redirect: "follow",
-    });
-    const finalUrl = assertFetchableUrl(res.url || url).href;
+    let current = assertFetchableUrl(url).href;
+    const chain: LinkChainHop[] = [];
+    let res: Response | null = null;
+    for (let hop = 0; hop < 6; hop += 1) {
+      const parsed = assertFetchableUrl(current);
+      res = await fetch(parsed.href, {
+        headers: {
+          "user-agent": "ReinLab/1.0 (local travel-plan tool)",
+          accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        },
+        signal: AbortSignal.timeout(10_000),
+        redirect: "manual",
+      });
+      const location = res.headers.get("location") ?? undefined;
+      chain.push({ url: parsed.href, status: res.status, ...(location ? { location } : {}) });
+      if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+        current = new URL(location, parsed.href).href;
+        continue;
+      }
+      break;
+    }
+    if (!res) throw new Error("no response");
+    const finalUrl = assertFetchableUrl(current).href;
+    const httpStatus = res.status;
     const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-    if (res.ok && ct.includes("html")) {
+    if (httpStatus === 401 || httpStatus === 402 || httpStatus === 403 || httpStatus === 429) {
+      const bodyPreview = await res.text().catch(() => "");
+      const captcha =
+        httpStatus === 429 ||
+        /(?:captcha|recaptcha|turnstile|人机验证|验证码|安全验证|just a moment)/i.test(bodyPreview.slice(0, 4000));
+      const paywall =
+        httpStatus === 402 ||
+        /(?:paywall|subscribe to (?:continue|read)|付费阅读|订阅后查看|开通会员|members[- ]only)/i.test(
+          bodyPreview.slice(0, 4000),
+        );
+      const needsLogin = !captcha && !paywall && /(?:login|sign in|登录|请登录)/i.test(bodyPreview.slice(0, 4000));
+      return {
+        ok: false,
+        url,
+        platform,
+        httpStatus,
+        chain,
+        ...(captcha ? { captchaBlocked: true } : needsLogin ? { needsLogin: true } : paywall ? { paywall: true } : {}),
+        message: captcha
+          ? `${platform}返回了反爬验证页（HTTP ${httpStatus}），已停止访问，绝不绕过。`
+          : paywall
+            ? `${platform}的页面需要付费/订阅才能继续阅读（HTTP ${httpStatus}）。`
+            : needsLogin
+              ? `${platform}要求登录才能查看完整内容（HTTP ${httpStatus}）。`
+              : `${platform}拒绝读取（HTTP ${httpStatus}）。`,
+      };
+    }
+    if (httpStatus >= 200 && httpStatus < 300 && ct.includes("html")) {
       const html = (await res.text()).slice(0, 512_000);
       const title = extractTitle(html);
       const text = stripHtmlText(html).slice(0, 6000);
@@ -819,6 +936,7 @@ export async function readExploreLink(input: {
             if (mat?.image) downloadedImages.push({ url: imgUrl, bytes: mat.image.bytes, mime: mat.image.mime });
           }
         }
+        const source = classifyLinkSource(finalUrl, html);
         return {
           ok: true,
           url,
@@ -830,6 +948,12 @@ export async function readExploreLink(input: {
           imageUrls: imgs.slice(0, 18),
           downloadedImages,
           sourceNote: `已读取 ${platform} 公开页面原文${downloadedImages.length ? `并保存 ${downloadedImages.length} 张实拍图` : ""}。`,
+          httpStatus,
+          chain,
+          publishedAt: extractPublishedAt(html),
+          sourceTier: source.sourceTier,
+          sourceCriterion: source.sourceCriterion,
+          pageUrl: finalUrl,
         };
       }
     }
