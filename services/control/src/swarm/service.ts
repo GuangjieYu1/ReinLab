@@ -260,13 +260,33 @@ export class SwarmService {
   ): Promise<{ runId: string; existing: boolean }> {
     const row = (
       await client.query(
-        `select run_id from swarm_run where account_id=$1 and dossier_id=$2
-           and state not in ('done','partial','unresolved','cancelled','failed')
-         order by created_at desc limit 1`,
+        `select sr.run_id, r.state kernel_state
+           from swarm_run sr
+           join run r on r.account_id=sr.account_id and r.id=sr.run_id
+          where sr.account_id=$1 and sr.dossier_id=$2
+            and sr.state not in ('done','partial','unresolved','cancelled','failed')
+          order by sr.created_at desc limit 1`,
         [account, dossierId],
       )
-    ).rows[0];
-    if (row) return { runId: String(row.run_id), existing: true };
+    ).rows[0] as { run_id: string; kernel_state: string } | undefined;
+    if (row) {
+      // 内核运行已经终态失败/取消时，不复用那条死运行（否则永远卡在 409 RUN_NOT_STARTABLE）。
+      if (row.kernel_state === "failed" || row.kernel_state === "cancelled") {
+        await client.query(
+          `update swarm_run
+              set state='failed',
+                  end_reason=coalesce(end_reason, 'error'),
+                  state_reason=coalesce(state_reason, '上一次内核启动失败，已自动收尾；现在已为你重新发起。'),
+                  active_since=null,
+                  ended_at=coalesce(ended_at, now()),
+                  updated_at=now()
+            where account_id=$1 and run_id=$2`,
+          [account, row.run_id],
+        );
+      } else {
+        return { runId: String(row.run_id), existing: true };
+      }
+    }
     const runId = randomUUID();
     const contract = options?.contract;
     const driverVersion = options?.driverVersion ?? (contract ? 2 : 0);
