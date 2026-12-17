@@ -3348,6 +3348,30 @@ export class SwarmService {
     return false;
   }
 
+  /** 判断本 run 是否已命中契约费用上限（避免把自家 402 预算上限误判成外部账户欠费）。 */
+  private async isContractBudgetExhausted(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    contract: SwarmContract,
+  ): Promise<boolean> {
+    const maxCny = Number(contract.budget?.maxCny ?? 0);
+    if (!Number.isFinite(maxCny) || maxCny <= 0) return false;
+    const row = (
+      await client.query(
+        `select coalesce(sum(case when state='settled' then coalesce(actual_cny, reserved_cny)
+                                  when state in ('reserved','unknown') then reserved_cny
+                                  else 0 end), 0)::float8 committed
+           from swarm_spend_hold
+          where account_id=$1 and run_id=$2`,
+        [account, runId],
+      )
+    ).rows[0] as { committed?: number | string } | undefined;
+    const committed = Number(row?.committed ?? 0);
+    // 预留加收尾子额度通常在 85%+ 时触发自家 402
+    return Number.isFinite(committed) && committed >= maxCny * 0.85;
+  }
+
   /** v2 onTurnEnd：完整轮关闭、屏障、早期停止、收尾/推进。 */
   private async handleTurnEndV2(
     client: pg.PoolClient,
@@ -3429,14 +3453,23 @@ export class SwarmService {
         await this.settleTiming(client, account, row);
         await this.cancelNonPublishActions(client, account, runId, action?.key);
         const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
-        const reason = quota
-          ? "模型账户额度不足（QUOTA）；已得材料保留。"
-          : "运行遇到不可重试的致命错误；已得材料保留。";
+        const contractBudgetHit =
+          quota && (await this.isContractBudgetExhausted(client, account, runId, contract));
+        const reason = contractBudgetHit
+          ? "已达契约费用上限，保留已得材料并按预算上限收尾。"
+          : quota
+            ? "模型账户额度不足（QUOTA）；已得材料保留。"
+            : "运行遇到不可重试的致命错误；已得材料保留。";
         await client.query(
           "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
           [account, runId, reason],
         );
-        await settleAndFreeze(client, { account, runId }, "error", action);
+        await settleAndFreeze(
+          client,
+          { account, runId },
+          contractBudgetHit ? "limit" : "error",
+          action,
+        );
         await consume();
         return;
       }
@@ -3448,14 +3481,23 @@ export class SwarmService {
         await this.settleTiming(client, account, row);
         await this.cancelNonPublishActions(client, account, runId, action?.key);
         const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
-        const reason = quota
-          ? "模型账户额度不足（QUOTA）；已得材料保留。"
-          : "运行遇到不可重试的致命错误；已得材料保留。";
+        const contractBudgetHit =
+          quota && (await this.isContractBudgetExhausted(client, account, runId, contract));
+        const reason = contractBudgetHit
+          ? "已达契约费用上限，保留已得材料并按预算上限收尾。"
+          : quota
+            ? "模型账户额度不足（QUOTA）；已得材料保留。"
+            : "运行遇到不可重试的致命错误；已得材料保留。";
         await client.query(
           "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
           [account, runId, reason],
         );
-        await settleAndFreeze(client, { account, runId }, "error", action);
+        await settleAndFreeze(
+          client,
+          { account, runId },
+          contractBudgetHit ? "limit" : "error",
+          action,
+        );
         await consume();
         return;
       }

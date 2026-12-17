@@ -1108,18 +1108,43 @@ function buildCellMetrics(
         const linked = deps.claimEvidenceIds.get(claim.id) ?? [];
         for (const evidenceId of linked) {
           const evidence = deps.evidenceById.get(evidenceId);
-          if (!evidence?.probeId) continue;
-          const probe = deps.probes.get(evidence.probeId);
-          if (!probe) continue;
-          if (
-            !probe.passed ||
-            probe.ruleVersion !== PREFLIGHT_RULE_VERSION ||
-            probe.targetKey !== targetKey ||
-            probe.requirementId !== requirement.id ||
-            String(probe.measurements.kind ?? "") !== requirement.kind ||
-            !probeFilesComplete(probe)
-          )
-            continue;
+          if (!evidence) continue;
+          const matchesReq = (probe: ProbeRecord) =>
+            probe.passed &&
+            probe.ruleVersion === PREFLIGHT_RULE_VERSION &&
+            probe.targetKey === targetKey &&
+            probe.requirementId === requirement.id &&
+            String(probe.measurements.kind ?? "") === requirement.kind &&
+            probeFilesComplete(probe);
+          const normUrl = (raw: string) => {
+            try {
+              const u = new URL(raw.trim());
+              u.hash = "";
+              return u.toString().replace(/\/+$/, "").toLowerCase();
+            } catch {
+              return raw.trim().replace(/\/+$/, "").toLowerCase();
+            }
+          };
+          let probe = evidence.probeId ? deps.probes.get(evidence.probeId) : undefined;
+          if (!probe || !matchesReq(probe)) {
+            const evDocId = evidence.docId ? String(evidence.docId) : null;
+            const evUrl =
+              typeof evidence.source?.ref === "string" && /^https?:\/\//i.test(evidence.source.ref)
+                ? normUrl(evidence.source.ref)
+                : null;
+            probe = deps.probeRows.find((candidate) => {
+              if (!matchesReq(candidate)) return false;
+              const m = candidate.measurements ?? {};
+              if (evDocId && typeof m.docId === "string" && m.docId === evDocId) return true;
+              if (evUrl) {
+                for (const raw of [m.finalUrl, m.sourceUrl, m.url, m.landingUrl]) {
+                  if (typeof raw === "string" && normUrl(raw) === evUrl) return true;
+                }
+              }
+              return false;
+            });
+          }
+          if (!probe || !matchesReq(probe)) continue;
           const identity = probeAssetIdentity(probe);
           if (!identity) continue;
           candidates.push({
@@ -1360,6 +1385,9 @@ export function projectLanes(
       laneTasks.every((task) =>
         ["failed", "blocked", "stopped", "superseded"].includes(task.state),
       );
+    const deliveredAny = laneTasks.some(
+      (task) => task.state === "delivered" || task.board === "completed",
+    );
     let state: Lane["state"];
     if (total > 0 && met === total) state = "met";
     else if (
@@ -1372,6 +1400,7 @@ export function projectLanes(
       state = "exhausted";
     else if (checking) state = "checking";
     else if (inProgress) state = "working";
+    else if (deliveredAny) state = "checking";
     else if (failedTasks) state = "blocked";
     else state = "queued";
     let latestReason: string | undefined;

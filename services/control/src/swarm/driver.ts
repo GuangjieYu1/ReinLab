@@ -451,6 +451,26 @@ export class SwarmDriver {
           });
         }
       }
+      // 费用软水位巡检：已花 + 未知/在途预留达到契约 maxCny 的 80% 时提前切 near_limit，
+      // 触发软刹车（停止新开公网检索），避免猛撞 100% 硬 402。
+      await client.query(
+        `update swarm_run r
+            set state='near_limit',
+                state_reason='快到额度了（费用接近预算上限，停止新开检索进入收敛）',
+                updated_at=now()
+          where r.account_id=$1
+            and r.driver_version >= 2
+            and r.state='running'
+            and coalesce((r.contract->'budget'->>'maxCny')::numeric, 0) > 0
+            and (
+              select coalesce(sum(case when h.state='settled' then coalesce(h.actual_cny, h.reserved_cny)
+                                       when h.state in ('reserved','unknown') then h.reserved_cny
+                                       else 0 end), 0)
+                from swarm_spend_hold h
+               where h.account_id=r.account_id and h.run_id=r.run_id
+            ) >= coalesce((r.contract->'budget'->>'maxCny')::numeric, 0) * 0.8`,
+        [account],
+      );
       const result = await client.query(
         `with due as (
            select account_id, run_id, key
