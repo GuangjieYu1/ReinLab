@@ -245,7 +245,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   useEffect(() => { if (workId && sceneId) localStorage.setItem(`creative-video:${snapshot.world.id}`, JSON.stringify({ workId, sceneId })); }, [workId, sceneId, snapshot.world.id]);
   const loadShots = useCallback(async () => { if (!workId || !sceneId) return; const r = await adapter.shots(workId, sceneId); setShots(r.shots); setTakes(r.takes ?? []); setCut(r.cut ?? null); setPlaceId(p => p || r.shots[0]?.placeId || ''); }, [adapter, workId, sceneId]);
   useEffect(() => { setShots([]); setSel(null); void loadShots().catch(e => setErr(e.message)); }, [loadShots]);
-  const rooms = snap.entities.filter(e => e.place?.room), bare = snap.entities.filter(e => e.kind === 'place' && !e.place?.room); // 没房间的地点也能选：导演可以一并提议房间
+  const rooms = snap.entities.filter(e => e.place?.room || e.place?.blenderScene), bare = snap.entities.filter(e => e.kind === 'place' && !e.place?.room && !e.place?.blenderScene); // 有白模房间或已有 Blender 3D 场景都算有空间几何
   useEffect(() => { if (!placeId && rooms[0]) setPlaceId(rooms[0].id); }, [placeId, rooms]);
   const loadWb = useCallback(async () => { if (placeId) setWb(await adapter.whitebox(placeId)); }, [adapter, placeId]);
   useEffect(() => { void loadWb().catch(e => setErr(e.message)); }, [loadWb]);
@@ -649,7 +649,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
       </aside>
       <section className="lv-stage">
         <header className="lv-bar">
-          <select className="lv-place-sel" aria-label="房间" title={placeName ?? ''} value={placeId} onChange={e => setPlaceId(e.target.value)}>{rooms.map(r => <option key={r.id} value={r.id}>{r.name}{r.place?.room ? ` · ${Math.round(r.place.room.height * 10) / 10}m` : ''}</option>)}{bare.length > 0 && <optgroup label="没有房间几何">{bare.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</optgroup>}{!rooms.length && !bare.length && <option value="">还没有地点</option>}</select>
+          <select className="lv-place-sel" aria-label="房间" title={placeName ?? ''} value={placeId} onChange={e => setPlaceId(e.target.value)}>{rooms.map(r => { const bh = r.place?.blenderScene?.bounds ? Math.max(0, r.place.blenderScene.bounds.max[1] - r.place.blenderScene.bounds.min[1]) : 0; const hLabel = r.place?.room ? ` · ${Math.round(r.place.room.height * 10) / 10}m` : bh > 0.5 ? ` · ${Math.round(bh * 10) / 10}m` : ' · 3D'; return <option key={r.id} value={r.id}>{r.name}{hLabel}</option>; })}{bare.length > 0 && <optgroup label="没有房间几何">{bare.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</optgroup>}{!rooms.length && !bare.length && <option value="">还没有地点</option>}</select>
           <div className="lv-seg">{(['editor', 'camera'] as const).map(m => <button key={m} aria-pressed={mode === m && stageMode === '3d'} disabled={m === 'camera' && !shot} onClick={() => { setStageMode('3d'); setMode(m); }}>{m === 'editor' ? '编辑视角' : '机位视角'}</button>)}</div>
           {shot && <button className="rh-btn" disabled={!!rec} onClick={() => { setStageMode('3d'); if (t >= 1) setT(0); setMode('camera'); setPlaying(p => !p); }}>{playing ? '暂停' : '▶ 预演'}</button>}
           {shot && (playing || t > 0) && <input className="lv-scrub" type="range" min={0} max={1} step={.01} value={t} onChange={e => { setStageMode('3d'); setPlaying(false); setT(+e.target.value); }} aria-label="预演进度" />}
