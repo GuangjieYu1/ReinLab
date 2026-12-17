@@ -125,6 +125,22 @@ export function lightWordsOf(input: { light?: string | null; sceneText: string; 
   return words.length ? words.join('，') : '屋里光线偏暗';
 }
 
+const CAMERA_TRAVEL_RE = /前推|缓推|推近|推进|拉远|环绕|航拍|跟拍|推移|俯冲|穿梭/;
+
+const cameraMovePhrase = (
+  camera: Shot['camera'],
+  followName?: string | null,
+): string | null => {
+  if (camera.followEntityId) {
+    const who = followName || '人物';
+    return camera.followMode === 'look'
+      ? `固定机位原地摇镜盯住${who}（绝不推近、绝不前移）`
+      : `机位跟随${who}同步平移跟拍`;
+  }
+  if (camera.end) return '严格按 @视频1 的起止机位平缓运镜';
+  return null;
+};
+
 /** 按 §13.9 第 3 条的结构拼提示词：人偶↔人物对应、画内/画外分离、场景参考图、默认写实电影质感兜底。 */
 export function promptOfTake(input: {
   shot: Shot;
@@ -136,8 +152,12 @@ export function promptOfTake(input: {
   lightText: string;
   /** 04 公共库场景参考图在 refImages 中的 1-based 编号（用于把白模质感替换成真实场景氛围）。 */
   sceneRefIndex?: number | null;
-  /** 说明和走位矛盾时不附 action。 */
+  /** 说明和走位/机位矛盾时不附 action。 */
   dropAction?: boolean;
+  /** @视频1 来自真实 Blender 3D 场景渲染（非积木白模），需要最高优先级锁死机位与空间布局。 */
+  isBlenderPreview?: boolean;
+  /** camera.followEntityId 对应的人物名，用于写明跟拍/摇镜约束。 */
+  followName?: string | null;
 }): string {
   const visible = (input.visiblePrims ?? input.prims).filter((prim) => prim.from !== 'shell');
   const furniture = [...new Set(visible.map((prim) => prim.label ?? '').filter((label) => FURNITURE_LABEL.test(label)))];
@@ -158,15 +178,26 @@ export function promptOfTake(input: {
     ? `画外人物：${offscreenCast.map((m) => m.name).join('、')}本镜位于镜头画外，不要强行画进画面。`
     : '';
   const sceneRef = input.sceneRefIndex
-    ? `场景氛围、真实室内材质与光影质感参考 @图片${input.sceneRefIndex}，把 @视频1 中的白模房间与家具渲染为同等真实的实拍质感。`
+    ? input.isBlenderPreview
+      ? `场景材质与光影质感参考 @图片${input.sceneRefIndex}，在严格保持 @视频1 原有空间布局与机位构图不变的前提下，将其渲染为同等真实的实拍质感。`
+      : `场景氛围、真实室内材质与光影质感参考 @图片${input.sceneRefIndex}，把 @视频1 中的白模房间与家具渲染为同等真实的实拍质感。`
     : '';
-  const action = !input.dropAction && input.shot.action?.trim() ? `导演写的动作：${input.shot.action.replace(/[。；;]?$/, '')}。` : '';
+  const camMove = cameraMovePhrase(input.shot.camera, input.followName);
+  const actionText = input.shot.action?.trim().replace(/[。；;]?$/, '') ?? '';
+  const action = !input.dropAction && actionText
+    ? input.isBlenderPreview
+      ? `氛围与人物表演补充（仅在完全不改动 @视频1 现有空间、机位与运镜的前提下补充细节；禁止新增 @视频1 中不存在的建筑或物体）：${actionText}。`
+      : `导演写的动作：${actionText}。`
+    : '';
   const dialogue = input.shot.dialogue ? `对白：「${input.shot.dialogue.replace(/[。；;]?$/, '')}」。` : '';
   const styleLine = input.artStyle?.trim()
     ? `画风：${input.artStyle.replace(/[。；;]?$/, '')}。`
     : '画风：真实电影实拍质感，35mm 胶片摄影、自然皮肤与织物纹理、真实室内暗部光影；仅参考 @视频1 的机位构图与空间关系，将白模与人偶彻底替换为真实演员与实景道具，不要出现 3D 渲染、CG 动画或塑料人偶质感。';
+  const opening = input.isBlenderPreview
+    ? `严格 1:1 复刻 @视频1 的每一帧机位、景别构图、空间建筑布局、展陈道具位置、运镜方式${camMove ? `（${camMove}）` : '（完全按 @视频1 的机位与运动，不擅自推拉）'}和人物走位轨迹：@视频1 是已建好的 3D 实景预演，严禁改成其他空间或新增 @视频1 中不存在的拱门、走廊、悬吊物，也不要擅自改变机位运动方向；只需将 @视频1 的 3D 画面升级为真实电影实拍材质与光影，并将画面中的 3D 人偶精准替换为对应真人`
+    : `完全参考 @视频1 的机位、构图、${camMove ?? '镜头推进'}、家具位置和人物走位：@视频1 是白模预演`;
   return [
-    `完全参考 @视频1 的机位、构图、镜头推进、家具位置和人物走位：@视频1 是白模预演`,
+    opening,
     furniture.length ? `，木色的是家具（画面里的家具：${furniture.join('、')}）` : '',
     '。',
     people.length ? `${people.join('；')}。` : '',
@@ -183,7 +214,7 @@ export function promptOfTake(input: {
     .join('');
 }
 
-/** 镜头说明和 cast 走位矛盾时提醒作者（不回退，只提示）。 */
+/** 镜头说明和 cast 走位或机位运镜矛盾时提醒作者（不回退，只提示，并在出片提示词里自动弃用冲突文案）。 */
 export function contradictionsOf(shot: Shot, prims: { label?: string; c?: number[] }[]): string[] {
   const out: string[] = [];
   const words = String(shot.action ?? '');
@@ -191,6 +222,13 @@ export function contradictionsOf(shot: Shot, prims: { label?: string; c?: number
     const near = positionWord(member.at as [number, number, number], prims);
     for (const place of ['门', '柜台', '窗口', '桌'])
       if (words.includes(place) && !near.includes(place)) out.push(`镜头说明里提到「${place}」，但这一镜的人站在${near}——按走位生成提示词，说明只作补充`);
+  }
+  const cam = shot.camera;
+  const stationaryCam =
+    (!cam.vaultCameraId && cam.followEntityId && cam.followMode === 'look') ||
+    (!cam.vaultCameraId && !cam.end && !cam.followEntityId);
+  if (stationaryCam && CAMERA_TRAVEL_RE.test(words)) {
+    out.push('镜头说明里写了推拉/穿梭/环绕等移动运镜，但当前机位是定点机位或原地摇镜——出片提示词以 @视频1 实际机位为准');
   }
   return [...new Set(out)];
 }
@@ -555,6 +593,7 @@ export async function resolveTakeRefs(
   );
   const characterLimit = sceneSelection.image ? 8 : 9;
   const frames = shot.cast.map((member) =>
+    (shot.camera.followEntityId === member.entityId && shot.camera.followMode === 'look') ||
     castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
   );
   const anyInFrame = frames.some(Boolean);
@@ -832,12 +871,14 @@ export async function runTake(
         facing?: number;
         inFrame: boolean;
       }[] = [];
+      const place = state.document.entities.find((entity) => entity.id === shot.placeId);
+      const isBlenderPreview = Boolean(place?.place?.blenderScene);
       for (let index = 0; index < resolved.cast.length; index += 1) {
         const member = resolved.cast[index]!;
         const shotMember = shot.cast[index]!;
-        // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
+        // Blender 预演人偶使用 fallbackClothColor；旧 Three.js 白模预演用立绘中段色，确保提示词颜色与 @视频1 画面一致
         let colorRgb: RGB = fallbackClothColor(member.entityId, index);
-        if (member.source === 'portrait' && member.thumbs.length) {
+        if (!isBlenderPreview && member.source === 'portrait' && member.thumbs.length) {
           const image = refImages[member.thumbs[0]!.index - 1];
           if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
         }
@@ -849,7 +890,7 @@ export async function runTake(
           at: shotMember.at as [number, number, number],
           to: (shotMember.to ?? null) as [number, number, number] | null,
           facing: shotMember.facing,
-          inFrame: member.inFrame,
+          inFrame: member.inFrame || (shot.camera.followEntityId === member.entityId && shot.camera.followMode === 'look'),
         });
       }
 
@@ -860,9 +901,12 @@ export async function runTake(
         return !c || primInView(shot.camera as never, c);
       });
       const contradictions = contradictionsOf(
-        { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
+        { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame || (shot.camera.followEntityId === shot.cast[index]?.entityId && shot.camera.followMode === 'look')) },
         prims,
       );
+      const followName = shot.camera.followEntityId
+        ? (resolved.cast.find((member) => member.entityId === shot.camera.followEntityId)?.name ?? null)
+        : null;
       const prompt = promptOfTake({
         shot,
         prims,
@@ -873,6 +917,8 @@ export async function runTake(
         lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
         sceneRefIndex: resolved.sceneRefIndex,
         dropAction: contradictions.length > 0,
+        isBlenderPreview,
+        followName,
       });
       // 4) 提交 + 轮询
       const submitted = await submitSeedance(seedance, {
