@@ -240,6 +240,13 @@ export async function reconstructCloud3DBlueprints(input: {
       { timeout: 60_000 },
     );
     const surveyJson = await readFile(join(dir, 'survey.json'), 'utf8');
+    // 质量闸门：若云端点云因跨隔墙/视角无重叠发生碎裂（coherence_ok === false），主动丢弃并让上层回落方案 A
+    try {
+      const parsed = JSON.parse(surveyJson) as { coherence_ok?: boolean };
+      if (parsed.coherence_ok === false) return null;
+    } catch {
+      return null;
+    }
     const xy = await readFile(join(dir, 'ortho_xy_plan.jpg'));
     const yz = await readFile(join(dir, 'ortho_yz_section.jpg'));
     const xz = await readFile(join(dir, 'ortho_xz_section.jpg'));

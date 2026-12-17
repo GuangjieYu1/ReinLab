@@ -48,8 +48,9 @@ metadata:
   --python /Users/guangjieyu/Documents/DeepSeekPlugin/ReinLab/services/control/src/creative/blender/vggt_blueprints.py -- \
   --glb <cloud_recon.glb> --out-dir <out_dir> --space-type indoor
 ```
-检查产出的 4 个文件并重点核查：
-- `survey.json`：核对 `bounds_m`（真实厅宽 X × 厅长 Y × 挑空高 Z）与 `has_upper_level_cameras`（是否存在二层高机位相机！）；
+检查产出的 4 个文件并重点核查（含**点云连贯度质量闸门**）：
+- `survey.json`：先看 `coherence_ok`！如果 `coherence_ok == false`（常见于被隔墙切开的多子区展厅、跨区照片无视觉重叠，导致 `scale > 45` 或 `xy_occupancy < 0.14` 或室内跨度虚拉到 `>38m`），**必须立刻丢弃碎裂点云并回落方案 A**，严禁把虚大碎点云硬塞给建景模型；
+- 若 `coherence_ok == true`：核对 `bounds_m`（真实厅宽 X × 厅长 Y × 挑空高 Z）与 `has_upper_level_cameras`（是否存在二层高机位相机！）；
 - `ortho_xy_plan.jpg`：每格 2m×2m，**盯紧中央展台是否相对墙面有偏转斜角**、以及洋红相机点是否落在某侧悬挑二层走廊上；
 - `ortho_xz_section.jpg` / `ortho_yz_section.jpg`：核对顶棚起拱高度、二层走廊标高与主展品真实高度占比。
 

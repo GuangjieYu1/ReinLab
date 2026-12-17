@@ -206,14 +206,41 @@ def main():
         cam_uv=[(c[0], c[2]) for c in cams_m.values()],
     )
 
+    # 点云连贯度质量闸门：检测多隔墙子展区（如无重叠单图）导致的碎片化点云，避免误导大模型拉成空旷大仓库
+    w_m = float(x_p[1] - x_p[0])
+    l_m = float(y_p[1] - y_p[0])
+    cell = 2.0 if args.space_type == "indoor" else 8.0
+    nx = max(1, min(60, int(math.ceil(max(1.0, w_m) / cell))))
+    ny = max(1, min(60, int(math.ceil(max(1.0, l_m) / cell))))
+    low_xy = pts_m[low_mask, :2]
+    if len(low_xy) > 0 and w_m > 0.5 and l_m > 0.5:
+        gx = np.clip(((low_xy[:, 0] - float(x_p[0])) / w_m * nx).astype(np.int32), 0, nx - 1)
+        gy = np.clip(((low_xy[:, 1] - float(y_p[0])) / l_m * ny).astype(np.int32), 0, ny - 1)
+        counts = np.bincount(gx * ny + gy, minlength=nx * ny)
+        xy_occupancy = float(np.sum(counts >= 25)) / float(nx * ny)
+    else:
+        xy_occupancy = 0.0
+
+    coherence_reasons = []
+    if float(scale) > 45.0:
+        coherence_reasons.append(f"scale_too_large({scale:.1f}>45)")
+    if args.space_type == "indoor" and max(w_m, l_m) > 38.0:
+        coherence_reasons.append(f"indoor_span_too_wide({max(w_m, l_m):.1f}m>38m)")
+    if xy_occupancy < 0.14:
+        coherence_reasons.append(f"sparse_fragmented_cloud(occupancy={xy_occupancy:.2f}<0.14)")
+    coherence_ok = len(coherence_reasons) == 0
+
     survey = {
         "source": args.source,
         "point_count": int(len(pts)),
         "calibration_scale_m_per_unit": round(float(scale), 3),
-        "grid_step_m": 2 if (float(x_p[1] - x_p[0]) <= 60) else 10,
+        "grid_step_m": 2 if (w_m <= 60) else 10,
+        "xy_occupancy": round(xy_occupancy, 3),
+        "coherence_ok": coherence_ok,
+        "coherence_reasons": coherence_reasons,
         "bounds_m": {
-            "width_X_m": round(float(x_p[1] - x_p[0]), 2),
-            "length_Y_m": round(float(y_p[1] - y_p[0]), 2),
+            "width_X_m": round(w_m, 2),
+            "length_Y_m": round(l_m, 2),
             "height_Z_m": round(float(z_p[1] - max(0.0, float(z_p[0]))), 2),
             "x_range": [round(float(x_p[0]), 2), round(float(x_p[1]), 2)],
             "y_range": [round(float(y_p[0]), 2), round(float(y_p[1]), 2)],
