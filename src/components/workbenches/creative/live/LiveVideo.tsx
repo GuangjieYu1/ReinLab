@@ -465,13 +465,14 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     if (commitPrim()) return;
     const d = draftRef.current; if (!d || isGhost(d.id)) return; draftRef.current = null;
     void act(async () => {
-      try { await ops([{ op: 'shot.update', id: d.id, patch: { cast: d.cast, camera: d.camera } }]); if (d.preview) setBindDirty(d.id); await loadShots(); takeRefs.reload(); }
+      try { await ops([{ op: 'shot.update', id: d.id, patch: { cast: d.cast, camera: d.camera, durationSec: d.durationSec } }]); if (d.preview) setBindDirty(d.id); await loadShots(); takeRefs.reload(); }
       finally { setDraft(x => x === d ? null : x); } // 失败时回到已保存的值
     });
   };
   // 连续微调：每个输入事件同步写 draft，下一帧主视口与 PiP 一起重画
   const camY = (which: 'eye' | 'target', y: number) => edit(s => { const c = s.camera, v = which === 'eye' ? c.eye : c.target, p: V3 = [v[0], r2(y), v[2]]; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : { ...c, target: p } }; });
   const camFov = (fov: number) => edit(s => ({ ...s, camera: { ...s.camera, fov: Math.round(fov) } }));
+  const shotDuration = (sec: number) => edit(s => ({ ...s, durationSec: Math.min(10, Math.max(4, Math.round(sec))) }));
   const castFacing = (id: string, f: number) => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? { ...c, facing: Math.round(f) % 360 } : c) }));
   const recordOneShot = async (s: Shot, batch?: string) => {
     const targetPlace = snapRef.current.entities.find(e => e.id === s.placeId);
@@ -779,6 +780,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 <button type="button" className="cw-link" disabled={!!rec} onClick={resetT}>回到 0s 编辑</button>
               </div>}
               <div className="lv-tunes-head"><span className="rh-micro">机位</span></div>
+              <Tune label="镜头时长" value={shot.durationSec} min={4} max={10} step={1} unit=" 秒" hint={`480p 约 ¥${(shot.durationSec * 0.565).toFixed(1)}`} disabled={lock} onLive={shotDuration} onDone={commit} />
               <Tune label="机位高度" value={cam.eye[1]} min={.2} max={Math.max(.5, h - .1)} step={.05} unit=" m" disabled={lock} onLive={v => camY('eye', v)} onDone={commit} />
               <Tune label="看向高度" value={cam.target[1]} min={0} max={h} step={.05} unit=" m" disabled={lock} onLive={v => camY('target', v)} onDone={commit} />
               <Tune label="视场角" value={cam.fov} min={20} max={75} step={1} unit="°" hint={lensHint(cam.fov)} disabled={lock} onLive={camFov} onDone={commit} />
