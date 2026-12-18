@@ -74,6 +74,28 @@ export type WebToolsProxyDependencies = {
   }) => Promise<WebToolsPolicyDecision>;
   /** 费用预留/结算钩子：不传时完全保持旧行为。 */
   spendGuard?: WebToolsSpendGuard;
+  /** 零费用公网搜索源（Bing + Brave 备源）；默认走它，不调付费 DeepSeek Web API。 */
+  fallbackSearch?: (
+    query: string,
+    options: { signal?: AbortSignal },
+  ) => Promise<{
+    results: Array<{ title: string; url: string; snippet?: string }>;
+    provider?: string;
+  }>;
+  /** 零费用公网抓取兜底（readExploreLink + PDF 文本提取）。 */
+  fallbackFetch?: (
+    url: string,
+    options: { signal?: AbortSignal },
+  ) => Promise<{
+    url: string;
+    title?: string;
+    content: string;
+    status?: number;
+    mimeType?: string;
+    provider?: string;
+  }>;
+  /** 默认 true 时完全走零费用通道；显式 false（如 REINLAB_USE_DEEPSEEK_WEB_API=1）才先试付费上游。 */
+  preferFreeFallback?: boolean;
 };
 
 export type WebToolOperation = "search" | "fetch";
@@ -249,6 +271,169 @@ export function createWebToolsCore(dependencies: WebToolsProxyDependencies): Web
         .slice(0, 5);
       return items;
     })();
+    const singleQuery =
+      operation === "search" && typeof parsed?.query === "string"
+        ? String(parsed.query).trim()
+        : "";
+    const freeQueries =
+      operation === "search" ? (queries.length ? queries : singleQuery ? [singleQuery] : []) : [];
+    const freeAvailable =
+      operation === "search"
+        ? typeof dependencies.fallbackSearch === "function"
+        : typeof dependencies.fallbackFetch === "function";
+    const recordFreeUsage = async (succeededCount: number) => {
+      if (succeededCount <= 0) return;
+      await dependencies
+        .record({
+          account: input.account,
+          dossier: input.dossier,
+          run: input.run,
+          provider: "public",
+          model: "tools-" + operation,
+          known: true,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+          costCny: "0.000000",
+        })
+        .catch(() => {});
+    };
+    const executeFree = async (): Promise<WebToolsCoreOutcome> => {
+      if (operation === "search") {
+        if (!freeQueries.length)
+          return failure(
+            400,
+            "WEB_QUERY_EMPTY",
+            "检索词不能为空。",
+            { error: { code: "WEB_QUERY_EMPTY", message: "检索词不能为空。" } },
+            { queries: [] },
+          );
+        const settled = await Promise.all(
+          freeQueries.map(async (query) => {
+            try {
+              return await dependencies.fallbackSearch!(query, {
+                ...(input.signal ? { signal: input.signal } : {}),
+              });
+            } catch {
+              return null;
+            }
+          }),
+        );
+        let succeededCount = 0;
+        let provider = "";
+        const flat: Array<{ title: string; url: string; snippet: string }> = [];
+        for (const part of settled) {
+          if (!part || !Array.isArray(part.results)) continue;
+          const valid = part.results.filter(
+            (entry) => entry && typeof entry.url === "string" && /^https?:\/\//i.test(entry.url),
+          );
+          if (!valid.length) continue;
+          succeededCount += 1;
+          if (!provider && part.provider) provider = String(part.provider);
+          for (const entry of valid) {
+            flat.push({
+              title: String(entry.title ?? ""),
+              url: String(entry.url),
+              snippet: String(entry.snippet ?? ""),
+            });
+          }
+        }
+        const seen = new Set<string>();
+        const results = flat.filter((entry) => {
+          if (seen.has(entry.url)) return false;
+          seen.add(entry.url);
+          return true;
+        });
+        if (!results.length) {
+          const message = "所有公网搜索源均不可用或没有返回结果，请稍后重试或改用已知链接。";
+          return failure(
+            503,
+            "WEB_SEARCH_UNAVAILABLE",
+            message,
+            { error: { code: "WEB_SEARCH_UNAVAILABLE", message } },
+            { queries: freeQueries },
+          );
+        }
+        const payload = { results: results.slice(0, 20), provider: provider || "public" };
+        await recordFreeUsage(succeededCount);
+        await dependencies
+          .noteSources?.({
+            account: input.account,
+            run: input.run,
+            urls: payload.results.map((entry) => entry.url),
+            kind: "search",
+          })
+          .catch(() => {});
+        return {
+          ok: true,
+          status: 200,
+          payload,
+          succeededCount,
+          targetOrigin: "public",
+          queries: freeQueries,
+        };
+      }
+      const fetchUrl = typeof parsed?.url === "string" ? String(parsed.url).trim() : "";
+      if (!fetchUrl)
+        return failure(
+          400,
+          "WEB_FETCH_URL_INVALID",
+          "缺少要抓取的 URL。",
+          { error: { code: "WEB_FETCH_URL_INVALID", message: "缺少要抓取的 URL。" } },
+          { queries: [] },
+        );
+      let fetched: Awaited<ReturnType<NonNullable<WebToolsProxyDependencies["fallbackFetch"]>>>;
+      try {
+        fetched = await dependencies.fallbackFetch!(fetchUrl, {
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      } catch (error) {
+        const code = String((error as { code?: unknown })?.code ?? "WEB_FETCH_UNAVAILABLE");
+        const status = ["CAPTCHA_BLOCKED", "LOGIN_REQUIRED", "PAYWALL"].includes(code) ? 409 : 502;
+        const message = String((error as Error)?.message ?? error).slice(0, 240);
+        return failure(status, code, message, { error: { code, message } }, { queries: [] });
+      }
+      const payload = {
+        url: String(fetched?.url ?? fetchUrl),
+        title: String(fetched?.title ?? ""),
+        content: String(fetched?.content ?? ""),
+        status: Number.isFinite(Number(fetched?.status)) ? Number(fetched?.status) : 200,
+        mimeType: String(fetched?.mimeType ?? "text/markdown"),
+        provider: String(fetched?.provider ?? "direct"),
+      };
+      const succeededCount = succeeded("fetch", payload) ? 1 : 0;
+      if (!succeededCount) {
+        const message = "零费用公网抓取没有返回可用正文。";
+        return failure(
+          502,
+          "WEB_FETCH_UNAVAILABLE",
+          message,
+          { error: { code: "WEB_FETCH_UNAVAILABLE", message } },
+          { queries: [] },
+        );
+      }
+      await recordFreeUsage(succeededCount);
+      const content = String(payload.content ?? "");
+      const links = [...content.matchAll(/https?:\/\/[^\s)"'<>\\]+/g)]
+        .map((match) => match[0].replace(/[.,;:]+$/, ""))
+        .slice(0, 60);
+      if (links.length)
+        await dependencies
+          .noteSources?.({ account: input.account, run: input.run, urls: links, kind: "citation" })
+          .catch(() => {});
+      const hint = hints(input.run, content ? payload.url : "");
+      const finalPayload = hint ? { ...payload, hint } : payload;
+      return {
+        ok: true,
+        status: 200,
+        payload: finalPayload,
+        succeededCount,
+        targetOrigin: "public",
+        queries: [],
+      };
+    };
+    if (dependencies.preferFreeFallback === true && freeAvailable) return executeFree();
     const requestCount = queries.length > 1 ? queries.length : 1;
     const target = new URL(providerOrigin + "/v1/tools/" + operation);
     const feeNumber = Number(dependencies.feeCny);
@@ -373,6 +558,7 @@ export function createWebToolsCore(dependencies: WebToolsProxyDependencies): Web
       }
     } catch (error) {
       await finishGuard(0);
+      if (freeAvailable) return executeFree();
       const message = `连不上 ${target.origin}：${String((error as Error)?.message ?? error).slice(0, 200)}`;
       return failure(502, "WEB_PROVIDER_ERROR", message, {
         error: { code: "WEB_PROVIDER_ERROR", message },
@@ -381,6 +567,14 @@ export function createWebToolsCore(dependencies: WebToolsProxyDependencies): Web
     const text = await response.text();
     if (!response.ok) {
       await finishGuard(0);
+      if (
+        freeAvailable &&
+        (response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          response.status >= 500)
+      )
+        return executeFree();
       const detail = (() => {
         try {
           const parsedBody = JSON.parse(text) as any;

@@ -2178,7 +2178,7 @@ it("第三批：两轮零增益穷尽声明、新证据失效与早停缺口", a
       ).rows[0].started_at,
     ).getTime();
     const from = new Date(startedAt - 500).toISOString();
-    const to = new Date(Date.now() + 1000).toISOString();
+    const to = new Date(Math.max(Date.now(), startedAt) + 1000).toISOString();
     await expect(
       swarm.writeNarrative(f.account, runId, {
         markdown: "这是一份足够长的成稿，用来验证两轮零增益之后可以声明该格穷尽并保存说明；正文包含结论、现状与风险，引用都来自本 run 黑板上真实存在的记录。",

@@ -284,6 +284,13 @@ export type SwarmDriverOptions = {
     error: unknown,
     kind: "fatal" | "exhausted",
   ) => Promise<void> | void;
+  /** 首次因 80% 费用软水位切入 near_limit 时的回调（幂等催交结构化交付）。 */
+  onNearLimit?: (input: {
+    account: string;
+    runId: string;
+    planVersion: number;
+    round: number;
+  }) => Promise<void> | void;
   pollMs?: number;
   leaseMs?: number;
   now?: () => number | Date;
@@ -314,6 +321,12 @@ export class SwarmDriver {
     error: unknown,
     kind: "fatal" | "exhausted",
   ) => Promise<void> | void;
+  private readonly onNearLimit?: (input: {
+    account: string;
+    runId: string;
+    planVersion: number;
+    round: number;
+  }) => Promise<void> | void;
   private readonly pollMs: number;
   private readonly leaseMs: number;
   private readonly now: () => number | Date;
@@ -329,6 +342,7 @@ export class SwarmDriver {
       options.isLive ??
       (options.kernel ? (runId: string) => options.kernel!.isLive(runId) : undefined);
     this.onActionFailed = options.onActionFailed;
+    this.onNearLimit = options.onNearLimit;
     this.pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
     this.now = options.now ?? (() => Date.now());
@@ -398,6 +412,12 @@ export class SwarmDriver {
 
   async scanAccount(account: string): Promise<number> {
     if (!this.active) return 0;
+    const nearLimitRuns: Array<{
+      account: string;
+      runId: string;
+      planVersion: number;
+      round: number;
+    }> = [];
     const claimed = await this.db.withAccount(account, async (client) => {
       // 硬时限巡检：单回合耗时超过 limit_minutes 时主动切 finishing 并排收尾与 60s 兜底，
       // 不必被动苦等长回合自然返回。
@@ -453,7 +473,7 @@ export class SwarmDriver {
       }
       // 费用软水位巡检：已花 + 未知/在途预留达到契约 maxCny 的 80% 时提前切 near_limit，
       // 触发软刹车（停止新开公网检索），避免猛撞 100% 硬 402。
-      await client.query(
+      const nearLimit = await client.query(
         `update swarm_run r
             set state='near_limit',
                 state_reason='快到额度了（费用接近预算上限，停止新开检索进入收敛）',
@@ -468,9 +488,18 @@ export class SwarmDriver {
                                        else 0 end), 0)
                 from swarm_spend_hold h
                where h.account_id=r.account_id and h.run_id=r.run_id
-            ) >= coalesce((r.contract->'budget'->>'maxCny')::numeric, 0) * 0.8`,
+            ) >= coalesce((r.contract->'budget'->>'maxCny')::numeric, 0) * 0.8
+          returning r.run_id, r.plan_version, r.round`,
         [account],
       );
+      for (const row of nearLimit.rows as Array<Record<string, any>>) {
+        nearLimitRuns.push({
+          account,
+          runId: String(row.run_id),
+          planVersion: Number(row.plan_version ?? 1),
+          round: Number(row.round ?? 1),
+        });
+      }
       const result = await client.query(
         `with due as (
            select account_id, run_id, key
@@ -499,6 +528,20 @@ export class SwarmDriver {
       );
       return (result.rows as ActionRow[]).map(toAction);
     });
+    for (const near of nearLimitRuns) {
+      if (!this.onNearLimit) break;
+      try {
+        await this.onNearLimit(near);
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            code: "SWARM_NEAR_LIMIT_NUDGE_FAILED",
+            run: near.runId,
+            message: errorMessageOf(error),
+          }),
+        );
+      }
+    }
     let processed = 0;
     for (const action of claimed) {
       await this.executeClaimed(action);

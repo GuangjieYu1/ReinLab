@@ -55,6 +55,7 @@ import {
   configureDeliveryRuntime,
   deliverContractResult as deliverDraft,
   localObservationBackfill,
+  maybeExtractDeliveryBeforeFreeze,
   settleAndFreeze,
   type Candidate,
   type Exhaust,
@@ -157,6 +158,16 @@ export type SwarmDeps = {
     evidence: Evidence[];
     signal: AbortSignal;
   }) => Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }>;
+  /** 冻结前宿主单轮结构化收敛抽取（本机 Magpie，零费用；可选）。 */
+  extractDelivery?: (input: {
+    account: string;
+    runId: string;
+    contract: SwarmContract;
+    claims: unknown[];
+    evidence: unknown[];
+    probes: unknown[];
+    narrative: string | null;
+  }) => Promise<{ data: import("@reinlab/contracts").SwarmJson; bindings?: unknown[] } | null>;
   /** 费用预留/结算守卫（与模型代理同一个 guard）。 */
   spendGuard?: {
     reserve: (input: {
@@ -303,6 +314,7 @@ export class SwarmService {
         withAccount: (account, work) => this.dependencies.db.withAccount(account, work),
       },
       extractCandidates: this.dependencies.extractCandidates,
+      extractDelivery: this.dependencies.extractDelivery,
       spendGuard: this.dependencies.spendGuard,
       settleTerminal: async (client, account, runId, reason) => {
         await this.settleTerminal(client, account, runId, reason, { emitReport: false });
@@ -1211,6 +1223,13 @@ export class SwarmService {
             row = updated;
             await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
             await this.emitRun(client, account, runId);
+            await this.nudgeDeliveryIfNeeded(
+              client,
+              account,
+              runId,
+              Number(row.plan_version ?? 1),
+              Number(row.round ?? 1),
+            ).catch(() => false);
           }
         }
       }
@@ -1953,6 +1972,106 @@ export class SwarmService {
       reason: `${base}；已交付的产出保留。`,
       createDivergenceCard: false,
     };
+  }
+
+  /** 交付草稿是否已有非空 data（空对象/空数组/缺省都算没有）。 */
+  private deliveryDraftHasData(raw: unknown): boolean {
+    let root: unknown = raw;
+    if (typeof raw === "string") {
+      try {
+        root = JSON.parse(raw);
+      } catch {
+        root = {};
+      }
+    }
+    const draft = obj(obj(root).draft);
+    const data = draft.data;
+    if (data === null || data === undefined) return false;
+    if (Array.isArray(data)) return data.length > 0;
+    if (typeof data === "object") return Object.keys(data as Record<string, unknown>).length > 0;
+    if (typeof data === "string") return data.trim().length > 0;
+    return true;
+  }
+
+  /**
+   * 80% 软水位首次切入 near_limit 且交付草稿尚无有效 data 时，幂等向负责人收件箱
+   * 发一条优先交结构化结果的指令（key nudge:deliver:v${planVersion}:r${round}）。
+   */
+  async nudgeDeliveryIfNeeded(
+    client: pg.PoolClient,
+    account: string,
+    runId: string,
+    planVersion: number,
+    round: number,
+  ): Promise<boolean> {
+    const row = (
+      await client.query(
+        `select driver_version, contract, delivery_draft
+           from swarm_run where account_id=$1 and run_id=$2 for update`,
+        [account, runId],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (!row) return false;
+    if (Number(row.driver_version ?? 0) < 2) return false;
+    let contract: any = row.contract;
+    if (typeof contract === "string") {
+      try {
+        contract = JSON.parse(contract);
+      } catch {
+        contract = null;
+      }
+    }
+    if (!contract || Number(contract.version) !== 2) return false;
+    if (this.deliveryDraftHasData(row.delivery_draft)) return false;
+    let root = obj(row.delivery_draft);
+    if (typeof row.delivery_draft === "string") {
+      try {
+        root = obj(JSON.parse(row.delivery_draft));
+      } catch {
+        root = {};
+      }
+    }
+    const key = `nudge:deliver:v${planVersion}`;
+    void round;
+    const seen = Array.isArray(root.nudgeKeys) ? root.nudgeKeys.map(String) : [];
+    if (seen.includes(key)) return false;
+    const text = [
+      "【软水位催交】已到达额度软水位（80%）。请立即停止新开检索与派发新任务。",
+      "请优先调用 research_deliver 提交符合 deliverySchema 的结构化结果与 bindings，再调用 research_narrative 提交最终正文。",
+      "bindings 只能引用黑板当前版与真实探针产物，禁止手填来源、坐标或未观察链接。",
+    ].join("\n");
+    await client.query(
+      `insert into swarm_inbox(id,account_id,run_id,target,kind,text)
+       values($1,$2,$3,'lead','instruction',$4)`,
+      [randomUUID(), account, runId, text],
+    );
+    await client.query(
+      `update swarm_run
+          set delivery_draft = jsonb_set(
+                case when jsonb_typeof(delivery_draft) = 'object' then delivery_draft else '{}'::jsonb end,
+                '{nudgeKeys}', $3::jsonb, true),
+              updated_at=now()
+        where account_id=$1 and run_id=$2`,
+      [account, runId, JSON.stringify([...seen, key])],
+    );
+    return true;
+  }
+
+  async onNearLimit(input: {
+    account: string;
+    runId: string;
+    planVersion: number;
+    round: number;
+  }): Promise<void> {
+    await this.dependencies.db.withAccount(input.account, (client) =>
+      this.nudgeDeliveryIfNeeded(
+        client,
+        input.account,
+        input.runId,
+        input.planVersion,
+        input.round,
+      ),
+    );
   }
 
   /** finishing 状态下本地结算（回合结束或收尾超时）：不再推进下一轮。 */
@@ -3307,6 +3426,8 @@ export class SwarmService {
       }
       if (cause === "answered") cause = "limit";
     }
+    // 冻结前最后一次机会：空 draft 交给宿主单轮抽取补齐合法结构化 data。
+    await maybeExtractDeliveryBeforeFreeze(client, account, row.run_id).catch(() => false);
     const outcome = await settleAndFreeze(client, { account, runId: row.run_id }, cause);
     if (options.consumeAction) await options.consumeAction();
     if (!outcome) {
@@ -3790,6 +3911,14 @@ export class SwarmService {
         nearReason,
       ],
     );
+    if (near && row.state !== "near_limit")
+      await this.nudgeDeliveryIfNeeded(
+        client,
+        account,
+        runId,
+        Number(row.plan_version ?? 1),
+        nextRound,
+      ).catch(() => false);
     await enqueueAction(client, {
       account,
       runId,
@@ -4231,6 +4360,14 @@ export class SwarmService {
             : null,
         ],
       );
+      if (near && row.state !== "near_limit")
+        await this.nudgeDeliveryIfNeeded(
+          client,
+          account,
+          runId,
+          Number(row.plan_version ?? 1),
+          nextRound,
+        ).catch(() => false);
       await this.emitReport(client, account, runId, row.plan_version, row.state_reason);
       await this.emitRun(client, account, runId);
       turnOutcome.decision = {
@@ -7493,8 +7630,8 @@ function finishPrompt(row: RunRow): string {
   return [
     "现在进入收尾阶段：不要再新增任务、检索或派发新研究。",
     `收尾原因：${row.finish_reason ?? "到达额度或用户要求结束"}。${deadline ? `收尾截止：${deadline}。` : ""}`,
-    "请立刻把已核实的结论、证据与适用条件写进黑板（research_submit / research_review_claim），并调用 research_narrative 提交完整成稿（narrative）。",
-    "有交付契约时同时用 research_deliver 交 data 与 bindings（只能引用黑板当前版与真实探针产物，禁止手填来源/坐标/未观察链接）。",
+    "请立刻把已核实的结论、证据与适用条件写进黑板（research_submit / research_review_claim）。",
+    "强制顺序：先调用 research_deliver 提交符合 deliverySchema 的结构化结果 data 与 bindings（只能引用黑板当前版与真实探针产物，禁止手填来源/坐标/未观察链接），再调用 research_narrative 提交完整成稿（narrative）。",
     "正文引用公开原始材料写 [原文](真实公开原始 URL)，出处行与附录列 claim/evidence ID；禁止本机路径和未观察链接。",
     "还没核实的结论照实标成候选或缺口，不要伪装成已核实；写完就结束这一轮。",
   ].join("\n");

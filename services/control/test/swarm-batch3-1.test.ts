@@ -1,0 +1,375 @@
+import { describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { SwarmContract } from "@reinlab/contracts";
+import {
+  publicWebSearch,
+  resultsRelevantToQuery,
+  unwrapBingUrl,
+} from "../src/model/public-web-search";
+import { createWebToolsCore } from "../src/model/web-tools-proxy";
+import { readExploreLink } from "../src/sensing/links";
+import {
+  configureDocumentStore,
+  grepDocument,
+  readDocumentSection,
+  storeDocument,
+} from "../src/sensing/documents";
+import { createSensingBus } from "../src/sensing/bus";
+import { KernelAuth } from "../src/kernel/auth";
+import { SwarmService } from "../src/swarm/service";
+import { configureDeliveryRuntime, maybeExtractDeliveryBeforeFreeze } from "../src/swarm/delivery";
+import { kernelFixture } from "./kernel-fixture";
+
+function minimalPdfBytes(text: string): Buffer {
+  const escaped = text.replace(/([()\\])/g, "\\$1");
+  const stream = `BT /F1 12 Tf 72 720 Td (${escaped}) Tj ET`;
+  const objs = [
+    "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+    "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+    "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+    `4 0 obj << /Length ${Buffer.byteLength(stream, "utf8")} >> stream\n${stream}\nendstream endobj\n`,
+    "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  for (const obj of objs) {
+    offsets.push(Buffer.byteLength(out, "utf8"));
+    out += obj;
+  }
+  const xrefPos = Buffer.byteLength(out, "utf8");
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) out += `${String(off).padStart(10, "0")} 00000 n \n`;
+  out += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(out, "utf8");
+}
+
+describe("Swarm v2 Batch 3.1", () => {
+  it("项 3：公网零费用搜索解包 Bing、反毒化过滤、中文优先 so360，且付费 402 自动降级", async () => {
+    const encoded = Buffer.from("https://www.nppa.gov.cn/xxfb/tzgs/202108/t20210830_666285.html").toString("base64url");
+    expect(unwrapBingUrl(`https://www.bing.com/ck/a?u=a1${encoded}&ntb=1`)).toBe(
+      "https://www.nppa.gov.cn/xxfb/tzgs/202108/t20210830_666285.html",
+    );
+    expect(
+      resultsRelevantToQuery("未成年人防沉迷", [
+        { title: "未（汉字）_百度百科", url: "https://baike.baidu.com/item/未", snippet: "汉字释义" },
+      ]),
+    ).toBe(false);
+
+    const soHtml = `<ul><li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=x" data-mdurl="https://www.thepaper.cn/newsDetail_forward_33577341">未成年人网络防沉迷指南</a></h3><p class="res-desc">最新防沉迷实测与政策解读</p></li></ul>`;
+    const fetchedUrls: string[] = [];
+    const res = await publicWebSearch("未成年人防沉迷", {
+      fetchImpl: (async (url: string | URL) => {
+        fetchedUrls.push(String(url));
+        return new Response(soHtml, { status: 200, headers: { "content-type": "text/html" } });
+      }) as typeof fetch,
+    });
+    expect(res.provider).toBe("so360");
+    expect(res.results[0]?.url).toBe("https://www.thepaper.cn/newsDetail_forward_33577341");
+    expect(fetchedUrls[0]).toContain("www.so.com/s?q=");
+
+    // web-tools-proxy：preferFreeFallback=true 不调付费源且零费用；显式走付费源遇 402 自动回落。
+    const paidForward = vi.fn(async () => new Response('{"error":{"message":"Insufficient Balance"}}', { status: 402 }));
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const auth = new KernelAuth(privateKey);
+    const noteSources = vi.fn(async () => undefined);
+    const coreFree = createWebToolsCore({
+      auth,
+      now: () => 1700000000,
+      providerBaseUrl: "https://api.deepseek.com",
+      providerKey: "",
+      feeCny: "0.005",
+      forward: paidForward as any,
+      record: vi.fn(async () => undefined),
+      noteSources,
+      preferFreeFallback: true,
+      fallbackSearch: async () => ({
+        provider: "so360",
+        results: [{ title: "测试结果", url: "https://example.org/a", snippet: "摘要" }],
+      }),
+    });
+    const outFree = await coreFree.search({ account: "acc", dossier: "dos", run: "run", query: "防沉迷" });
+    expect(outFree.ok).toBe(true);
+    expect(paidForward).not.toHaveBeenCalled();
+    expect(noteSources).toHaveBeenCalledTimes(1);
+
+    const corePaid402 = createWebToolsCore({
+      auth,
+      now: () => 1700000000,
+      providerBaseUrl: "https://api.deepseek.com",
+      providerKey: "dummy",
+      feeCny: "0.005",
+      forward: paidForward as any,
+      record: vi.fn(async () => undefined),
+      preferFreeFallback: false,
+      fallbackSearch: async () => ({
+        provider: "bing",
+        results: [{ title: "Fallback", url: "https://example.org/b", snippet: "ok" }],
+      }),
+    });
+    const out402 = await corePaid402.search({ account: "acc", dossier: "dos", run: "run", query: "nodejs" });
+    expect(out402.ok).toBe(true);
+    expect(paidForward).toHaveBeenCalledTimes(1);
+    if (out402.ok) expect(out402.payload.results[0].url).toBe("https://example.org/b");
+  });
+
+  it("项 2：国内短信验证码登录页自动走本机 Chrome CDP，真 CAPTCHA 与 404 不绕过/不穿透", async () => {
+    const cdpReader = vi.fn(async () => ({
+      ok: true as const,
+      url: "https://bj.ke.com/chengjiao/c1111027380321/",
+      finalUrl: "https://bj.ke.com/chengjiao/c1111027380321/",
+      platform: "bj.ke.com",
+      title: "望京西园三区成交记录",
+      author: null,
+      text: "2026-11-28 87.49平米 348万",
+      imageUrls: [],
+      downloadedImages: [],
+      sourceNote: "已通过本机真实 Chrome 读取",
+      httpStatus: 200,
+    }));
+    // 场景 A：302 跳登录页且页面含“短信验证码登录”与 JS 字段 captcha，不能误判为真 CAPTCHA，应调用 Chrome CDP。
+    const loginHtml = `<html><head><title>登录</title><script>var captchaMode=false;</script></head><body><h1>请登录</h1><p>支持手机号短信验证码登录，获取验证码后查看完整成交明细</p></body></html>`;
+    const rLogin = await readExploreLink({
+      url: "https://bj.ke.com/chengjiao/c1111027380321/",
+      saveImages: false,
+      fetchImpl: (async (u: string | URL) => {
+        if (String(u).includes("/chengjiao/")) {
+          return new Response("", { status: 302, headers: { location: "https://clogin.ke.com/login" } });
+        }
+        return new Response(loginHtml, { status: 200, headers: { "content-type": "text/html" } });
+      }) as typeof fetch,
+      detectChromeCdp: async () => true,
+      readWithChromeCdp: cdpReader,
+    });
+    expect(rLogin.ok).toBe(true);
+    expect(cdpReader).toHaveBeenCalledTimes(1);
+
+    // 场景 B：真 CAPTCHA（拖动滑块/人机验证），绝不调 Chrome 绕过。
+    cdpReader.mockClear();
+    const rCaptcha = await readExploreLink({
+      url: "https://example.org/protected",
+      saveImages: false,
+      fetchImpl: (async () =>
+        new Response("<html><title>安全验证</title><body>请拖动滑块完成人机验证</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })) as typeof fetch,
+      detectChromeCdp: async () => true,
+      readWithChromeCdp: cdpReader,
+    });
+    expect(rCaptcha.ok).toBe(false);
+    if (!rCaptcha.ok) expect(rCaptcha.captchaBlocked).toBe(true);
+    expect(cdpReader).not.toHaveBeenCalled();
+
+    // 场景 C：404 直接返回失败，不穿透第 6 档调 Chrome。
+    cdpReader.mockClear();
+    const r404 = await readExploreLink({
+      url: "https://example.org/missing",
+      saveImages: false,
+      fetchImpl: (async () => new Response("Not Found", { status: 404, headers: { "content-type": "text/html" } })) as typeof fetch,
+      detectChromeCdp: async () => true,
+      readWithChromeCdp: cdpReader,
+    });
+    expect(r404.ok).toBe(false);
+    expect(cdpReader).not.toHaveBeenCalled();
+  });
+
+  it("项 1 + 2 + 4（真 Postgres）：PDF 原生读页与 grep、web_fetch/read_link 缓存隔离、冻结前自动抽取保底与坏 URL 硬拦截", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(path.join(tmpdir(), "reinlab-b31-"));
+    try {
+      const db = f.db;
+      configureDocumentStore({ database: db, kernelHome: home });
+      const dossierId = f.dossier;
+      const contract: SwarmContract = {
+        version: 2,
+        question: "验证 Batch 3.1 四项能力",
+        mode: "discovery",
+        interactionPolicy: "autonomous",
+        coverageDimensions: [{ id: "core", label: "核心核验", minVerified: 1 }],
+        assetRequirements: [],
+        budget: { rounds: 2, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+        deliverySchema: {
+          type: "object",
+          required: ["summary", "sourceUrl"],
+          properties: {
+            summary: { type: "string" },
+            sourceUrl: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      };
+      const kernelStub: any = {
+        isLive: () => false,
+        submit: vi.fn(async () => ({ ok: true })),
+        cancel: vi.fn(async () => undefined),
+        sendInbox: vi.fn(async () => ({ ok: true })),
+      };
+      let extractPayload: { data: any; bindings?: any[] } = {
+        data: { summary: "已验证结论", sourceUrl: "https://example.org/report.pdf" },
+        // 故意给重复/重叠 pointer，验证 sanitizeAutoBindings 去重不抛异常
+        bindings: [
+          { pointer: "/summary", from: "claim", claimId: "placeholder", claimVersion: 1 },
+        ],
+      };
+      const swarm = new SwarmService({
+        db,
+        kernel: kernelStub,
+        extractDelivery: async () => extractPayload,
+      });
+      const created = await db.withAccount(f.account, (client) =>
+        swarm.createRun(client, f.account, dossierId, contract.question, {
+          contract,
+          autoPlan: true,
+          enqueueStart: false,
+        }),
+      );
+      const runId = created.runId;
+
+      // 项 4：probeDirectPdf 落库 swarm_document，随后 readDocumentSection & grepDocument 可直接命中 PDF 原文。
+      await f.admin.query(
+        `insert into swarm_source_hit(account_id, run_id, url, kind) values($1, $2, $3, 'search')
+         on conflict do nothing`,
+        [f.account, runId, "https://example.org/report.pdf"],
+      );
+      const pdfBytes = minimalPdfBytes("CNNIC Fifth Survey: 32.0 percent parent account usage");
+      const preflightDeps = {
+        fetch: async (reqUrl: string) => ({
+          finalUrl: reqUrl,
+          status: 200,
+          headers: { "content-type": "application/pdf" },
+          bytes: pdfBytes,
+          chain: [{ url: reqUrl, status: 200 }],
+        }),
+      };
+      const liveReadLink = vi.fn(async () => ({
+        ok: true as const,
+        url: "https://bj.ke.com/chengjiao/c1111027380321/",
+        finalUrl: "https://bj.ke.com/chengjiao/c1111027380321/",
+        platform: "bj.ke.com",
+        title: "真实成交页",
+        author: null,
+        text: "望京西园三区成交明细 348万",
+        imageUrls: [],
+        downloadedImages: [],
+        sourceNote: "Chrome CDP",
+        httpStatus: 200,
+      }));
+      const bus = createSensingBus(
+        { database: db, web: {} as any, readLink: liveReadLink, preflight: preflightDeps },
+        { account: f.account, dossier: dossierId, run: runId, member: "verifier", role: "verifier" },
+      );
+      const probed = await bus.probeAsset({
+        kind: "direct_pdf",
+        url: "https://example.org/report.pdf",
+      });
+      expect(probed, JSON.stringify(probed)).toMatchObject({ passed: true });
+      const pdfDocId = String(probed.docId ?? probed.evidence?.docId ?? "");
+      expect(pdfDocId.length).toBeGreaterThan(5);
+      const receiptRow = (
+        await f.admin.query(
+          `select doc_id from swarm_receipt where account_id=$1 and run_id=$2 and id=$3`,
+          [f.account, runId, probed.receiptId],
+        )
+      ).rows[0];
+      expect(receiptRow?.doc_id).toBe(pdfDocId);
+      const sec = await readDocumentSection(f.account, runId, pdfDocId, { sectionId: "page-1", limit: 20 });
+      expect(sec.text).toContain("CNNIC Fifth Survey");
+      const grep = await grepDocument(f.account, runId, pdfDocId, { query: "32.0 percent" });
+      expect(grep.total).toBeGreaterThan(0);
+
+      // 项 2（缓存隔离）：web_fetch 存 CAPTCHA 空壳后，read_link 不被短路而是实际触发 reader。
+      await storeDocument({
+        account: f.account,
+        runId,
+        url: "https://bj.ke.com/chengjiao/c1111027380321/",
+        urlKey: "https://bj.ke.com/chengjiao/c1111027380321/",
+        finalUrl: "https://hip.ke.com/captcha",
+        readProfile: "web_fetch",
+        title: "CAPTCHA",
+        markdown: "请完成验证",
+        httpStatus: 200,
+      });
+      const docAfter = await bus.readLink({ url: "https://bj.ke.com/chengjiao/c1111027380321/" });
+      expect(liveReadLink).toHaveBeenCalledTimes(1);
+      expect(docAfter.title).toBe("真实成交页");
+
+      // 项 1：near_limit 催交幂等（同一 planVersion 跨轮只发一次）。
+      await db.withAccount(f.account, async (client) => {
+        const first = await swarm.nudgeDeliveryIfNeeded(client, f.account, runId, 1, 1);
+        const second = await swarm.nudgeDeliveryIfNeeded(client, f.account, runId, 1, 2);
+        expect(first).toBe(true);
+        expect(second).toBe(false);
+      });
+
+      // 写入一条带真实来源证据的主张，再测试冻结前自动抽取保底与坏 URL 硬拦截。
+      await f.admin.query(
+        `insert into swarm_source_hit(account_id, run_id, url, kind) values($1, $2, $3, 'search')
+         on conflict do nothing`,
+        [f.account, runId, "https://example.org/report.pdf"],
+      );
+      const evId = randomUUID();
+      const claimId = randomUUID();
+      const subId = `sub-${randomUUID()}`;
+      await f.admin.query(
+        `insert into swarm_evidence(
+           id, account_id, run_id, submission_id, source, locator, access, how, dedupe_key, discovery, doc_id, probe_id
+         ) values($1, $2, $3, $4, '{"kind":"web","url":"https://example.org/report.pdf","title":"CNNIC"}'::jsonb, '{"page":1,"quote":"32.0 percent"}'::jsonb, 'full_text', 'read', $5, 'search', $6, $7::uuid)`,
+        [evId, f.account, runId, subId, `dk-${evId}`, pdfDocId, probed.probeId],
+      );
+      await f.admin.query(
+        `insert into swarm_claim(
+           account_id, run_id, id, submission_id, version, text, conditions, basis, status, author, round, dimension_ids
+         ) values($1, $2, $3, $4, 1, 'CNNIC 第五次调查 32.0%', '[]'::jsonb, 'checked_fact', 'verified', 'lead', 1, '["core"]'::jsonb)`,
+        [f.account, runId, claimId, subId],
+      );
+      await f.admin.query(
+        `insert into swarm_claim_evidence(account_id, run_id, claim_id, claim_version, evidence_id)
+         values($1, $2, $3, 1, $4)`,
+        [f.account, runId, claimId, evId],
+      );
+
+      // 先测坏 URL 在必填非 nullable 字段必须被拒绝（绝不放行编造 URL）。
+      extractPayload = {
+        data: { summary: "含编造链接", sourceUrl: "https://fabricated.evil.example/fake.pdf" },
+        bindings: [],
+      };
+      configureDeliveryRuntime({
+        extractDelivery: async () => extractPayload,
+      });
+      const rejected = await db.withAccount(f.account, (client) =>
+        maybeExtractDeliveryBeforeFreeze(client, f.account, runId),
+      );
+      expect(rejected).toBe(false);
+
+      // 重置 autoExtracted 标记，测试合法 URL + 真实主张在漏给 bindings 时自动补合法绑定并落盘非空 data。
+      await f.admin.query(
+        `update swarm_run set delivery_draft = '{}'::jsonb where account_id=$1 and run_id=$2`,
+        [f.account, runId],
+      );
+      extractPayload = {
+        data: { summary: "CNNIC 第五次调查 32.0%", sourceUrl: "https://example.org/report.pdf" },
+        bindings: [],
+      };
+      const ok = await db.withAccount(f.account, (client) =>
+        maybeExtractDeliveryBeforeFreeze(client, f.account, runId),
+      );
+      expect(ok).toBe(true);
+      const savedDraft = (
+        await f.admin.query(`select delivery_draft from swarm_run where account_id=$1 and run_id=$2`, [
+          f.account,
+          runId,
+        ])
+      ).rows[0].delivery_draft;
+      expect(savedDraft?.draft?.data).toEqual({
+        summary: "CNNIC 第五次调查 32.0%",
+        sourceUrl: "https://example.org/report.pdf",
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  });
+});

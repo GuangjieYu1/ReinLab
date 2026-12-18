@@ -17,6 +17,7 @@ import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
 import { createContextualSensingBus, createKernelDispatch } from "./kernel/dispatch";
 import { createWebToolsCore, registerWebToolsProxy } from "./model/web-tools-proxy";
+import { publicWebFetch, publicWebSearch } from "./model/public-web-search";
 import { configureDocumentStore } from "./sensing/documents";
 import { configureArchiveStore } from "./swarm/archive";
 import type { SensingBusDeps } from "./sensing/bus";
@@ -297,24 +298,168 @@ const swarmSpendGuard = createSwarmSpendGuard(database, {
       0.02,
   ),
 });
-let swarmExtractCandidatesImpl:
-  | ((input: {
-      text: string;
-      evidence: import("@reinlab/contracts").Evidence[];
-      signal: AbortSignal;
-    }) => Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }>)
-  | undefined;
+// 本机 Magpie 辅助抽取通道（54c §1）：只调本机 /v1/chat/completions，零费用；
+// 绝不回落到付费 https://api.deepseek.com。密钥只留在进程内存。
+const magpieBaseUrl = String(
+  config.REINLAB_MAGPIE_BASE_URL ??
+    localSecrets.REINLAB_MAGPIE_BASE_URL ??
+    process.env.REINLAB_MAGPIE_BASE_URL ??
+    "http://127.0.0.1:3425",
+).replace(/\/+$/, "");
+const magpieModel = config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash";
+async function magpieChatJson(input: {
+  system: string;
+  user: string;
+  signal?: AbortSignal;
+  maxTokens?: number;
+}): Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }> {
+  const timeout = AbortSignal.timeout(30_000);
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+  const response = await fetch(`${magpieBaseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      model: magpieModel,
+      max_tokens: input.maxTokens ?? 4096,
+      temperature: 0,
+      messages: [
+        { role: "system", content: input.system },
+        { role: "user", content: input.user },
+      ],
+    }),
+  });
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 200);
+    throw new Error(`magpie ${response.status}${detail ? ": " + detail : ""}`);
+  }
+  const payload = (await response.json().catch(() => ({}))) as {
+    choices?: Array<{ message?: { content?: string | null } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; input_tokens?: number; output_tokens?: number };
+  };
+  const raw = String(payload?.choices?.[0]?.message?.content ?? "");
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+  const jsonText = (fenced?.[1] ?? raw).trim();
+  let parsed: unknown = jsonText;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    // 交给上层校验判定不可用，不循环修。
+  }
+  const inputTokens = payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens;
+  const outputTokens = payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens;
+  const usage =
+    typeof inputTokens === "number" && typeof outputTokens === "number"
+      ? { inputTokens, outputTokens }
+      : undefined;
+  return { json: parsed, ...(usage ? { usage } : {}) };
+}
+const swarmExtractCandidatesViaMagpie = async (input: {
+  text: string;
+  evidence: import("@reinlab/contracts").Evidence[];
+  signal: AbortSignal;
+}) => {
+  const catalog = input.evidence.slice(0, 80).map((entry) => ({
+    id: entry.id,
+    source: entry.source,
+    locator: entry.locator,
+    access: entry.access,
+    how: entry.how,
+    docId: entry.docId ?? null,
+    probeId: entry.probeId ?? null,
+    sourceLevel: entry.sourceLevel ?? null,
+    sourceCriterion: entry.sourceCriterion ?? null,
+  }));
+  return magpieChatJson({
+    system:
+      "你是研究收尾抽取器。只根据给定文本与证据目录抽取可复核候选，不调用工具、不编造来源。只输出严格 JSON：{\"candidates\":[{taskId,targetId,dimensionIds,text,scope,conditions,validWindow,evidenceIds,locator}]}。evidenceIds 只能从目录 ID 中选择；没有合格候选就输出 {\"candidates\":[]}。",
+    user: JSON.stringify({ text: input.text.slice(0, 70000), evidence: catalog }),
+    signal: input.signal,
+  });
+};
+const swarmExtractDeliveryViaMagpie = async (input: {
+  account: string;
+  runId: string;
+  contract: import("@reinlab/contracts").SwarmContract;
+  claims: unknown[];
+  evidence: unknown[];
+  probes: unknown[];
+  narrative: string | null;
+}) => {
+  const claims = input.claims.slice(0, 120).map((raw) => {
+    const row = (raw ?? {}) as Record<string, any>;
+    return {
+      id: row.id,
+      version: row.version,
+      text: row.text,
+      status: row.status,
+      targetId: row.target_id ?? row.targetId ?? null,
+      dimensionIds: row.dimension_ids ?? row.dimensionIds ?? [],
+      scope: row.scope ?? null,
+      conditions: row.conditions ?? [],
+      validWindow: row.valid_window ?? row.validWindow ?? null,
+    };
+  });
+  const evidence = input.evidence.slice(0, 120).map((raw) => {
+    const row = (raw ?? {}) as Record<string, any>;
+    return {
+      id: row.id,
+      source: row.source,
+      locator: row.locator,
+      access: row.access,
+      how: row.how,
+      docId: row.doc_id ?? row.docId ?? null,
+      probeId: row.probe_id ?? row.probeId ?? null,
+    };
+  });
+  const probes = input.probes.slice(0, 80).map((raw) => {
+    const row = (raw ?? {}) as Record<string, any>;
+    const measurements = (row.measurements ?? {}) as Record<string, unknown>;
+    const { files: _files, ...publicMeasurements } = measurements;
+    return {
+      id: row.id,
+      passed: row.passed,
+      targetKey: row.target_key ?? row.targetKey ?? null,
+      requirementId: row.requirement_id ?? row.requirementId ?? null,
+      measurements: publicMeasurements,
+    };
+  });
+  const payload = {
+    contract: {
+      question: input.contract.question,
+      mode: input.contract.mode,
+      targets: input.contract.targets,
+      coverageDimensions: input.contract.coverageDimensions,
+      assetRequirements: input.contract.assetRequirements,
+      deliverySchema: input.contract.deliverySchema,
+    },
+    claims,
+    evidence,
+    probes,
+    narrative: input.narrative ? input.narrative.slice(0, 60000) : null,
+  };
+  const extracted = await magpieChatJson({
+    system:
+      "你是研究收尾交付抽取器。只根据给定契约、主张、证据、探针与正文，抽取符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId,claimVersion,from,field?,evidenceIds?,probeIds?}]}。pointer 用 JSON Pointer 指向 data 中事实字段；from 只能是 claim.text/evidence.quote/record/sourceUrl/finalUrl/landingUrl/wgs84/assetId/evidenceId/probeId/poiId/measurement；只能引用给定 ID 与已观察 URL，禁止编造链接、来源或坐标；没有把握就输出 {\"data\":null,\"bindings\":[]}。",
+    user: JSON.stringify(payload),
+    maxTokens: 8192,
+  });
+  const parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
+  if (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined)
+    return null;
+  return {
+    data: parsed.data as import("@reinlab/contracts").SwarmJson,
+    bindings: Array.isArray(parsed.bindings) ? parsed.bindings : [],
+  };
+};
 // 群研服务先建出来：内核挂钩、工具分发和 HTTP 面都指向同一份实例。
 const swarmSensingBus = createContextualSensingBus(() => sensingBusDeps);
 const swarmService = new SwarmService({
   db: database,
   kernel,
   spendGuard: swarmSpendGuard,
-  extractCandidates: async (input) => {
-    if (!swarmExtractCandidatesImpl)
-      throw new Error("SWARM_EXTRACTOR_UNAVAILABLE");
-    return swarmExtractCandidatesImpl(input);
-  },
+  extractCandidates: (input) => swarmExtractCandidatesViaMagpie(input),
+  extractDelivery: (input) => swarmExtractDeliveryViaMagpie(input),
   // 共享感知总线门面：按 dispatch 传入的已鉴权成员上下文执行探针/质检。
   sensingBus: swarmSensingBus,
   // 群研可以用单独的型号（17 返工：用户要 deepseek-v4.1-flash）；没配就跟着内核模型走。
@@ -341,79 +486,6 @@ const reviewPricing = (() => {
   const output = Number(config.MODEL_OUTPUT_CNY_PER_MILLION ?? Number.NaN);
   return Number.isFinite(input) && Number.isFinite(output) ? { inputPerMillion: input, outputPerMillion: output } : undefined;
 })();
-
-// 收尾兜底的单次无工具抽取：只用宿主内存里的模型凭据，不经过工具调用。
-if (providerKey) {
-  const extractModel =
-    config.REINLAB_SWARM_MODEL ??
-    config.REINLAB_KERNEL_MODEL ??
-    "deepseek-v4.1-flash";
-  swarmExtractCandidatesImpl = async ({ text, evidence, signal }) => {
-    const cleanBase = providerBaseUrl.replace(/\/+$/, "");
-    const endpoint = cleanBase.endsWith("/v1")
-      ? `${cleanBase}/messages`
-      : `${cleanBase}/v1/messages`;
-    const catalog = evidence.slice(0, 80).map((entry) => ({
-      id: entry.id,
-      source: entry.source,
-      locator: entry.locator,
-      access: entry.access,
-      how: entry.how,
-      docId: entry.docId ?? null,
-      probeId: entry.probeId ?? null,
-      sourceLevel: entry.sourceLevel ?? null,
-      sourceCriterion: entry.sourceCriterion ?? null,
-    }));
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": providerKey,
-        "anthropic-version": "2023-06-01",
-        ...(providerSession ? { "x-opencode-session": providerSession } : {}),
-      },
-      body: JSON.stringify({
-        model: extractModel,
-        max_tokens: 4096,
-        system:
-          "你是研究收尾抽取器。只根据给定文本与证据目录抽取可复核候选，不调用工具、不编造来源。只输出严格 JSON：{\"candidates\":[{taskId,targetId,dimensionIds,text,scope,conditions,validWindow,evidenceIds,locator}]}。evidenceIds 只能从目录 ID 中选择；没有合格候选就输出 {\"candidates\":[]}。",
-        messages: [
-          {
-            role: "user",
-            content: JSON.stringify({ text: text.slice(0, 70000), evidence: catalog }),
-          },
-        ],
-      }),
-      signal,
-    });
-    const payload = (await response.json().catch(() => ({}))) as {
-      content?: { type?: string; text?: string }[];
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    if (!response.ok) throw new Error(`swarm extractor: provider ${response.status}`);
-    const raw = Array.isArray(payload.content)
-      ? payload.content
-          .filter((block) => block?.type === "text")
-          .map((block) => block.text ?? "")
-          .join("")
-      : "";
-    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
-    const jsonText = (fenced?.[1] ?? raw).trim();
-    let parsed: unknown = jsonText;
-    try {
-      parsed = JSON.parse(jsonText);
-    } catch {
-      // 交给上层 Ajv 判 invalid_extraction，不循环修。
-    }
-    const inputTokens = payload.usage?.input_tokens;
-    const outputTokens = payload.usage?.output_tokens;
-    const usage =
-      typeof inputTokens === "number" && typeof outputTokens === "number"
-        ? { inputTokens, outputTokens }
-        : undefined;
-    return { json: parsed, ...(usage ? { usage } : {}) };
-  };
-}
 
 const weatherJudge = providerKey
   ? createWeatherJudge({
@@ -694,6 +766,7 @@ const swarmDriver = new SwarmDriver({
   isLive: (runId) => kernel.isLive(runId),
   onActionFailed: (action, error, kind) =>
     swarmService.onDriverActionFailed(action, error, kind),
+  onNearLimit: (input) => swarmService.onNearLimit(input),
 });
 const swarmWebToolsPolicy = createSwarmWebToolsPolicy(database);
 
@@ -705,6 +778,14 @@ const deepseekWebToolsDeps = {
   providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey ?? "",
   feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
   forward: (request: Request) => fetch(request, { redirect: "error" }),
+  // 默认零费用公网搜索/抓取；只有显式开启才尝试付费 DeepSeek Web API，
+  // 且付费通道 402/401/403/5xx/网络错误时自动回落到零费用源。
+  preferFreeFallback:
+    (config.REINLAB_USE_DEEPSEEK_WEB_API ?? process.env.REINLAB_USE_DEEPSEEK_WEB_API) !== "1",
+  fallbackSearch: (query: string, options: { signal?: AbortSignal }) =>
+    publicWebSearch(query, options),
+  fallbackFetch: (url: string, options: { signal?: AbortSignal }) =>
+    publicWebFetch(url, options),
   checkPolicy: swarmWebToolsPolicy,
   spendGuard: swarmSpendGuard,
   noteSources: async (input: { account: string; run: string; urls: string[]; kind: "search" | "citation" }) => {
@@ -935,41 +1016,10 @@ if (realModels && providerKey) {
     },
     spendGuard: swarmSpendGuard,
   });
-  // DeepSeek Search / Fetch API：内核的 web_search / web_fetch 走这里，宿主密钥不外发。
-  registerWebToolsProxy(app, {
-    auth: kernelAuth,
-    now: () => Math.floor(Date.now() / 1000),
-    providerBaseUrl: "https://api.deepseek.com",
-    // 搜索/抓取走的是 DeepSeek 自己的 API，和模型网关是两把不同的 key（D1）：
-    // 模型网关换了 opencodego，这里仍然用官方 DEEPSEEK_API_KEY。
-    providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey,
-    feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
-    forward: (request: Request) => fetch(request, { redirect: "error" }),
-    checkPolicy: swarmWebToolsPolicy,
-    spendGuard: swarmSpendGuard,
-    // 来路线索：搜索命中的 URL、已抓页面里的外链，记进 swarm_source_hit。
-    noteSources: async ({ account, run, urls, kind }) => {
-      const rows = urls
-        .map((url) => String(url).slice(0, 500))
-        .filter((url) => url.startsWith("http"))
-        .slice(0, 80);
-      if (!rows.length) return;
-      await database.withAccount(account, async (client) => {
-        for (const url of rows)
-          await client.query(
-            `insert into swarm_source_hit(account_id,run_id,url,kind) values($1,$2,$3,$4)
-             on conflict (account_id,run_id,url,kind) do update
-               set hits = swarm_source_hit.hits + 1, last_seen = now()`,
-            [account, run, url, kind],
-          );
-      });
-    },
-
-    record: async (usage) => {
-      await database.withAccount(usage.account, (client) => recordUsage(client, usage));
-    },
-  });
 }
+// Search / Fetch API：内核的 web_search / web_fetch 走这里；默认零费用公网通道，
+// 无需官方 DEEPSEEK_API_KEY 也能工作，宿主密钥不外发。
+registerWebToolsProxy(app, deepseekWebToolsDeps);
 // 后台拆解兜底：每 30 秒扫一次素材夹（启动时序不确定时也能接上）
 {
   const { startRefSweeper } = await import("./creative/ref-jobs");

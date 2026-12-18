@@ -49,6 +49,7 @@ export type ReadLinkResult =
       needsLogin?: boolean;
       paywall?: boolean;
       captchaBlocked?: boolean;
+      mimeType?: string;
     }
   | {
       ok: false;
@@ -59,6 +60,7 @@ export type ReadLinkResult =
       paywall?: boolean;
       httpStatus?: number | null;
       chain?: LinkChainHop[];
+      mimeType?: string;
       message: string;
     };
 
@@ -93,6 +95,13 @@ const EXT_TO_MIME: Record<string, string> = {
 
 const LOGIN_OR_CAPTCHA_RE =
   /(扫码登录|手机号登录|登录后查看|请先登录|安全验证|安全限制|当前网络存在风险|请切换可靠网络|拖动滑块|人机验证|verify you are human|captcha|recaptcha|turnstile|log in to instagram|login_required|website-login\/error|error_code=300012)/i;
+const LOGIN_PROMPT_RE =
+  /(扫码登录|手机号登录|验证码登录|短信验证码登录|登录后查看|请先登录|请登录|登录以继续|登录才能|login required|sign in to (?:continue|view)|log in to (?:continue|view)|please (?:log|sign) in|accounts\/login)/i;
+// 严格匹配真反爬/人机验证页：排除国内正常登录页的“短信验证码/获取验证码/验证码登录”，只扫去脚本可见文本。
+const CAPTCHA_PROMPT_RE =
+  /(安全验证|安全限制|当前网络存在风险|请切换可靠网络|拖动滑块|滑块验证|滑动拼图|人机验证|点击下方完成验证|访问过于频繁|recaptcha|hcaptcha|turnstile|verify you are human|just a moment|error_code=300012)/i;
+const CAPTCHA_URL_RE = /(?:^|\/)(?:captcha|verify|challenge|waf|hip\.ke\.com)(?:[/?#]|$)/i;
+const LOGIN_URL_RE = /\/login|\/clogin|\/signin|\/passport|accounts\/login/i;
 
 const MEDIA_GALLERY_PLATFORMS = new Set(["Instagram", "Flickr", "500px", "Pixiv", "X", "Pinterest", "Reddit"]);
 
@@ -237,6 +246,15 @@ async function discoverChromeCdpEndpoint(): Promise<string | null> {
     }
   }
   return null;
+}
+
+/** 本机真实 Chrome 远程调试是否在线（9222 / DevToolsActivePort / 显式环境变量）。 */
+export async function detectRealChromeCdp(): Promise<boolean> {
+  try {
+    return Boolean(await discoverChromeCdpEndpoint());
+  } catch {
+    return false;
+  }
 }
 
 function sniffImageMime(bytes: Buffer, fallbackExt: string): string | null {
@@ -697,7 +715,7 @@ async function extractFromPage(
 }
 
 /** 档位 3：直连用户本机真实 Chrome（CDP），复用用户平时已登录的全部站点；只关自己开的临时标签页，不关用户浏览器。 */
-async function tryReadWithRealChromeCdp(
+export async function tryReadWithRealChromeCdp(
   url: string,
   platform: string,
   saveImages: boolean,
@@ -839,6 +857,10 @@ export async function readExploreLink(input: {
   browserProfileDir?: string;
   saveImages?: boolean;
   maxImages?: number;
+  /** 可选注入：测试或调用方自定义本机 Chrome CDP 探测/读取（不传则用真实本机 Chrome）。 */
+  detectChromeCdp?: () => Promise<boolean>;
+  readWithChromeCdp?: typeof tryReadWithRealChromeCdp;
+  fetchImpl?: typeof fetch;
 }): Promise<ReadLinkResult> {
   const parsed = assertPublicHttpUrl(input.url);
   const url = await resolveShortUrl(parsed.href);
@@ -870,16 +892,41 @@ export async function readExploreLink(input: {
   }
 
   // 5) 其余公开网页：先受控轻 fetch 读静态 HTML（手动跟随重定向，保留真实状态与链）
+  const cdpDetect = input.detectChromeCdp ?? detectRealChromeCdp;
+  const cdpReader = input.readWithChromeCdp ?? tryReadWithRealChromeCdp;
+  const tryCdpForLoginWall = async (): Promise<ReadLinkResult | null> => {
+    let online = false;
+    try {
+      online = await cdpDetect();
+    } catch {
+      online = false;
+    }
+    if (!online) return null;
+    return cdpReader(url, platform, saveImages, maxImages);
+  };
+  let page:
+    | {
+        finalUrl: string;
+        httpStatus: number;
+        ct: string;
+        html: string;
+        title: string;
+        text: string;
+        imgs: string[];
+        chain: LinkChainHop[];
+      }
+    | null = null;
   try {
+    const fetchFn = input.fetchImpl ?? fetch;
     let current = assertFetchableUrl(url).href;
     const chain: LinkChainHop[] = [];
     let res: Response | null = null;
     for (let hop = 0; hop < 6; hop += 1) {
       const parsed = assertFetchableUrl(current);
-      res = await fetch(parsed.href, {
+      res = await fetchFn(parsed.href, {
         headers: {
           "user-agent": "ReinLab/1.0 (local travel-plan tool)",
-          accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+          accept: "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8",
         },
         signal: AbortSignal.timeout(10_000),
         redirect: "manual",
@@ -896,17 +943,70 @@ export async function readExploreLink(input: {
     const finalUrl = assertFetchableUrl(current).href;
     const httpStatus = res.status;
     const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (httpStatus >= 200 && httpStatus < 300 && ct.includes("application/pdf")) {
+      return {
+        ok: false,
+        url,
+        platform,
+        httpStatus,
+        chain,
+        mimeType: "application/pdf",
+        message: "PDF 文档需要由宿主按页提取文本。",
+      };
+    }
+    const html = (await res.text().catch(() => "")).slice(0, 512_000);
+    page = {
+      finalUrl,
+      httpStatus,
+      ct,
+      html,
+      title: extractTitle(html),
+      text: stripHtmlText(html).slice(0, 6000),
+      imgs: extractHtmlImageCandidates(html, finalUrl),
+      chain,
+    };
+  } catch {
+    // fallback below
+  }
+  if (page) {
+    const { finalUrl, httpStatus, ct, html, title, text, imgs, chain } = page;
+    const urlIsCaptcha =
+      CAPTCHA_URL_RE.test(finalUrl) ||
+      chain.some(
+        (hop) =>
+          CAPTCHA_URL_RE.test(hop.url) ||
+          (Boolean(hop.location) && CAPTCHA_URL_RE.test(hop.location!)),
+      );
+    const urlIsLogin =
+      !urlIsCaptcha &&
+      (LOGIN_URL_RE.test(finalUrl) ||
+        chain.some(
+          (hop) =>
+            LOGIN_URL_RE.test(hop.url) || (Boolean(hop.location) && LOGIN_URL_RE.test(hop.location!)),
+        ));
+    // 只扫标题与去脚本可见文本，避免国内登录页里 JS 字段名 "captcha" 或“短信验证码登录”误判成人机验证。
+    const visibleSample = `${title}\n${text.slice(0, 4000)}`;
+    const visibleWithoutSmsLogin = visibleSample.replace(/(?:短信|手机|获取)?验证码(?:登录)?/g, "");
+    const titleIsCaptcha = /^\s*(?:captcha|安全验证|人机验证|just a moment)\s*$/i.test(title);
+    const bodyCaptcha =
+      urlIsCaptcha || titleIsCaptcha || CAPTCHA_PROMPT_RE.test(visibleWithoutSmsLogin);
+    const bodyLogin = LOGIN_PROMPT_RE.test(visibleSample);
+    const gateInBody = LOGIN_OR_CAPTCHA_RE.test(text.slice(0, 800));
     if (httpStatus === 401 || httpStatus === 402 || httpStatus === 403 || httpStatus === 429) {
-      const bodyPreview = await res.text().catch(() => "");
-      const captcha =
-        httpStatus === 429 ||
-        /(?:captcha|recaptcha|turnstile|人机验证|验证码|安全验证|just a moment)/i.test(bodyPreview.slice(0, 4000));
+      const captcha = httpStatus === 429 || bodyCaptcha;
       const paywall =
         httpStatus === 402 ||
         /(?:paywall|subscribe to (?:continue|read)|付费阅读|订阅后查看|开通会员|members[- ]only)/i.test(
-          bodyPreview.slice(0, 4000),
+          visibleSample,
         );
-      const needsLogin = !captcha && !paywall && /(?:login|sign in|登录|请登录)/i.test(bodyPreview.slice(0, 4000));
+      const needsLogin =
+        !captcha &&
+        !paywall &&
+        (bodyLogin || urlIsLogin || /(?:login|sign in|登录|请登录)/i.test(visibleSample));
+      if (!captcha && !paywall && (httpStatus === 401 || httpStatus === 403 || needsLogin)) {
+        const viaCdp = await tryCdpForLoginWall();
+        if (viaCdp) return viaCdp;
+      }
       return {
         ok: false,
         url,
@@ -923,12 +1023,19 @@ export async function readExploreLink(input: {
               : `${platform}拒绝读取（HTTP ${httpStatus}）。`,
       };
     }
+    if (httpStatus >= 400) {
+      return {
+        ok: false,
+        url,
+        platform,
+        httpStatus,
+        chain,
+        message: `${platform}返回 HTTP ${httpStatus}，无法读取页面。`,
+      };
+    }
     if (httpStatus >= 200 && httpStatus < 300 && ct.includes("html")) {
-      const html = (await res.text()).slice(0, 512_000);
-      const title = extractTitle(html);
-      const text = stripHtmlText(html).slice(0, 6000);
-      const imgs = extractHtmlImageCandidates(html, finalUrl);
-      if (text.length >= 160 && !LOGIN_OR_CAPTCHA_RE.test(text.slice(0, 800))) {
+      const readable = text.length >= 160 && !gateInBody;
+      if (readable && !urlIsLogin && !bodyCaptcha) {
         const downloadedImages: ReadLinkImage[] = [];
         if (saveImages && imgs.length > 0) {
           for (const imgUrl of imgs.slice(0, maxImages)) {
@@ -956,13 +1063,38 @@ export async function readExploreLink(input: {
           pageUrl: finalUrl,
         };
       }
+      // 纯人机验证码页：立刻停止，绝不走 Chrome 绕过。
+      if (bodyCaptcha) {
+        return {
+          ok: false,
+          url,
+          platform,
+          httpStatus,
+          chain,
+          captchaBlocked: true,
+          message: `${platform}返回了安全限制或人机验证页（已停止访问，绝不绕过）。`,
+        };
+      }
+      if (urlIsLogin || bodyLogin || (gateInBody && text.length < 160)) {
+        const viaCdp = await tryCdpForLoginWall();
+        if (viaCdp) return viaCdp;
+        if (urlIsLogin || bodyLogin) {
+          return {
+            ok: false,
+            url,
+            platform,
+            httpStatus,
+            chain,
+            needsLogin: true,
+            message: `${platform}要求登录才能查看完整内容（HTTP ${httpStatus}）。`,
+          };
+        }
+      }
     }
-  } catch {
-    // fallback below
   }
 
-  // 6) SPA 静态为空：先尝试本机真实 Chrome CDP，再退回本地素材浏览器
-  const viaCdp = await tryReadWithRealChromeCdp(url, platform, saveImages, maxImages);
+  // 6) SPA 静态为空：先探测本机真实 Chrome CDP，再退回本地素材浏览器
+  const viaCdp = await tryCdpForLoginWall();
   if (viaCdp) return viaCdp;
   return readWithUserBrowser(url, platform, profileDir, saveImages, maxImages);
 }

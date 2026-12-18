@@ -32,6 +32,7 @@ import {
   type StoredDocument,
 } from "./documents";
 import {
+  detectRealChromeCdp,
   readExploreLink,
   searchSocialPosts,
   type ReadLinkResult,
@@ -54,6 +55,7 @@ import {
   type WeatherTransport,
 } from "./weather";
 import {
+  extractPdfPages,
   GLOBAL_TARGET_KEY,
   PREFLIGHT_RULE_VERSION,
   preflightNeedsNetwork,
@@ -133,6 +135,8 @@ export type SensingBusDeps = {
   softWatermark?: SoftWatermarkCheck;
   preflight?: Omit<PreflightDeps, "database"> & { database?: DocumentDatabase };
   readLink?: typeof readExploreLink;
+  /** 本机 Chrome CDP 是否在线（默认探测真实 Chrome；测试可注入）。 */
+  detectChromeCdp?: () => Promise<boolean>;
   searchSocial?: typeof searchSocialPosts;
   paperSearch?: (input: PaperSearchInput) => Promise<{
     papers: PaperSearchCandidate[];
@@ -375,6 +379,7 @@ export type ProbeAssetInput = {
 
 export type ProbeAssetResult = PreflightResult & {
   guard: GuardReport;
+  docId?: string;
 };
 
 // ── 模块级守卫状态（单控制面进程内原子计数） ─────────────────────
@@ -480,6 +485,23 @@ function parseMaybeJson(value: unknown): unknown {
   } catch {
     return null;
   }
+}
+
+/**
+ * 被拦空壳文档判定（54c §2）：标题是登录/验证页、pageType=paywall，
+ * 或 finalUrl 命中登录/验证跳转特征时，readLink 不应直接拿缓存短路。
+ */
+export function isBlockedShellDocument(doc: {
+  title?: string | null;
+  pageType?: string | null;
+  finalUrl?: string | null;
+}): boolean {
+  const title = String(doc.title ?? "").trim();
+  if (/CAPTCHA|安全验证|请登录|登录/i.test(title)) return true;
+  if (String(doc.pageType ?? "") === "paywall") return true;
+  const finalUrl = String(doc.finalUrl ?? "");
+  if (/login|clogin|signin|passport|captcha|verify|hip\.ke\.com/i.test(finalUrl)) return true;
+  return false;
 }
 
 function mapStoredDocument(row: any): StoredDocument {
@@ -902,12 +924,18 @@ export class SensingBus {
     return { id, observedAt };
   }
 
-  private async updateReceipt(id: string, details: Record<string, unknown>): Promise<void> {
+  private async updateReceipt(
+    id: string,
+    details: Record<string, unknown>,
+    docId?: string | null,
+  ): Promise<void> {
     await this.deps.database.withAccount(this.context.account, async (client) => {
       await client.query(
-        `update swarm_receipt set details=$4::jsonb
+        `update swarm_receipt
+            set details=$4::jsonb,
+                doc_id=coalesce($5, doc_id)
           where account_id=$1 and run_id=$2 and id=$3`,
-        [this.context.account, this.context.run, id, JSON.stringify(details)],
+        [this.context.account, this.context.run, id, JSON.stringify(details), docId ?? null],
       );
     });
   }
@@ -1360,7 +1388,7 @@ export class SensingBus {
     if (!rawUrl) throw new ApiFailure("FETCH_URL_INVALID", 400, "缺少要抓取的 URL。");
     const urlKey = normalizeUrl(rawUrl);
     const domain = hostOfUrl(urlKey) || "unknown";
-    const readProfile = String(input.readProfile ?? "default").trim().slice(0, 80) || "default";
+    const readProfile = String(input.readProfile ?? "web_fetch").trim().slice(0, 80) || "web_fetch";
     const parentId = input.parentReceiptId ?? input.sourceReceiptId ?? null;
     const normalizedKey = `${urlKey}|${readProfile}`;
     const cached = await this.loadCachedDocument(urlKey, readProfile);
@@ -1418,7 +1446,23 @@ export class SensingBus {
         const content = typeof payload.content === "string" ? payload.content : "";
         const finalUrl = safeNormalizeUrl(payload.url ?? urlKey) || urlKey;
         const title = typeof payload.title === "string" ? payload.title : "";
-        const candidates = extractMarkdownCandidates(content, finalUrl);
+        const payloadMime = typeof payload.mimeType === "string" ? payload.mimeType.toLowerCase() : "";
+        const isPdf = payloadMime.includes("application/pdf") || content.startsWith("%PDF-");
+        let markdown = content;
+        let docMimeType = "text/markdown";
+        let docPageType: "primary_asset" | undefined;
+        if (isPdf) {
+          docMimeType = "application/pdf";
+          docPageType = "primary_asset";
+          if (content.startsWith("%PDF-")) {
+            const parsed = await extractPdfPages(Buffer.from(content, "latin1")).catch(() => null);
+            if (parsed)
+              markdown = parsed.pageTexts
+                .map((text, index) => `## 第 ${index + 1} 页\n\n${text}`)
+                .join("\n\n");
+          }
+        }
+        const candidates = extractMarkdownCandidates(markdown, finalUrl);
         const handle = await storeDocument({
           account: this.context.account,
           runId: this.context.run,
@@ -1427,15 +1471,16 @@ export class SensingBus {
           finalUrl,
           readProfile,
           title,
-          markdown: content,
-          body: content,
+          markdown,
+          body: markdown,
           candidates,
+          ...(docPageType ? { pageType: docPageType } : {}),
           chain:
             finalUrl !== urlKey
               ? [{ url: urlKey, location: finalUrl }]
               : [],
           httpStatus: typeof payload.status === "number" ? payload.status : null,
-          mimeType: "text/markdown",
+          mimeType: docMimeType,
         });
         return { handle, docId: handle.id };
       })();
@@ -1497,28 +1542,39 @@ export class SensingBus {
     if (!rawUrl) throw new ApiFailure("LINK_URL_INVALID", 400, "缺少要读取的链接。");
     const urlKey = normalizeUrl(rawUrl);
     const domain = hostOfUrl(urlKey) || "unknown";
-    const readProfile = String(input.readProfile ?? "default").trim().slice(0, 80) || "default";
+    const readProfile = String(input.readProfile ?? "read_link").trim().slice(0, 80) || "read_link";
     const parentId = input.parentReceiptId ?? input.sourceReceiptId ?? null;
     const normalizedKey = `read_link:${urlKey}|${readProfile}`;
     const cached = await this.loadCachedDocument(urlKey, readProfile);
     if (cached) {
-      const { handle, guard } = this.cachedDocResult(cached, domain, true);
-      const receipt = await this.writeReceipt({
-        op: "read_link",
-        normalizedKey,
-        docId: handle.id,
-        parentId,
-        details: {
-          ok: true,
-          duplicate: true,
-          cached: true,
-          url: urlKey,
-          finalUrl: handle.finalUrl,
-          platform: "cached",
-          guard,
-        },
-      });
-      return { ...handle, receiptId: receipt.id, cached: true, duplicate: true, guard };
+      let bypassBlockedShell = false;
+      if (isBlockedShellDocument(cached)) {
+        const detector = this.deps.detectChromeCdp ?? detectRealChromeCdp;
+        try {
+          bypassBlockedShell = await detector();
+        } catch {
+          bypassBlockedShell = false;
+        }
+      }
+      if (!bypassBlockedShell) {
+        const { handle, guard } = this.cachedDocResult(cached, domain, true);
+        const receipt = await this.writeReceipt({
+          op: "read_link",
+          normalizedKey,
+          docId: handle.id,
+          parentId,
+          details: {
+            ok: true,
+            duplicate: true,
+            cached: true,
+            url: urlKey,
+            finalUrl: handle.finalUrl,
+            platform: "cached",
+            guard,
+          },
+        });
+        return { ...handle, receiptId: receipt.id, cached: true, duplicate: true, guard };
+      }
     }
     const soft = await this.softState();
     if (soft.reached) {
@@ -2767,8 +2823,15 @@ export class SensingBus {
       const details = asRecord(parseMaybeJson(existing.details));
       const stored = asRecord(details.result);
       if (Object.keys(stored).length > 0) {
+        const storedEvidence = asRecord(stored.evidence);
+        const storedMeasurements = asRecord(stored.measurements);
+        const docId =
+          (typeof storedEvidence.docId === "string" && storedEvidence.docId) ||
+          (typeof storedMeasurements.docId === "string" && storedMeasurements.docId) ||
+          undefined;
         return {
           ...(stored as unknown as PreflightResult),
+          ...(docId ? { docId } : {}),
           ...(details.guard ? { guard: details.guard as GuardReport } : { guard: this.cachedGuard(null) }),
         } as ProbeAssetResult;
       }
@@ -2878,31 +2941,48 @@ export class SensingBus {
           : typeof resolved.url === "string"
             ? resolved.url
             : undefined;
+    const resultEvidence = asRecord(
+      (result as { evidence?: unknown }).evidence,
+    );
+    const resultMeasurements = asRecord(result.measurements);
+    const resultDocId =
+      (typeof resultEvidence.docId === "string" && resultEvidence.docId) ||
+      (typeof resultMeasurements.docId === "string" && resultMeasurements.docId) ||
+      undefined;
     const sanitizedResult = this.sanitizeProbeValue({
       ...result,
       guard,
     }) as PreflightResult & { guard: GuardReport };
-    await this.updateReceipt(receiptId, {
-      ok: result.passed,
-      status: "done",
-      duplicate: false,
-      kind,
-      targetKey,
-      requirementId,
-      ruleVersion,
-      probeId: result.probeId,
-      passed: result.passed,
-      reasonCode: result.reasonCode,
-      fieldPath: result.fieldPath,
-      ...(typeof resolved.url === "string" ? { url: resolved.url } : {}),
-      ...(resolvedFinalUrl ? { finalUrl: resolvedFinalUrl } : {}),
-      observed: sanitizedResult.observed,
-      fieldErrors: sanitizedResult.fieldErrors,
-      candidates: sanitizedResult.candidates,
-      result: sanitizedResult,
+    await this.updateReceipt(
+      receiptId,
+      {
+        ok: result.passed,
+        status: "done",
+        duplicate: false,
+        kind,
+        targetKey,
+        requirementId,
+        ruleVersion,
+        probeId: result.probeId,
+        passed: result.passed,
+        reasonCode: result.reasonCode,
+        fieldPath: result.fieldPath,
+        ...(resultDocId ? { docId: resultDocId } : {}),
+        ...(typeof resolved.url === "string" ? { url: resolved.url } : {}),
+        ...(resolvedFinalUrl ? { finalUrl: resolvedFinalUrl } : {}),
+        observed: sanitizedResult.observed,
+        fieldErrors: sanitizedResult.fieldErrors,
+        candidates: sanitizedResult.candidates,
+        result: sanitizedResult,
+        guard,
+      },
+      resultDocId ?? null,
+    );
+    return {
+      ...sanitizedResult,
+      ...(resultDocId ? { docId: resultDocId } : {}),
       guard,
-    });
-    return { ...sanitizedResult, guard };
+    } as ProbeAssetResult & { docId?: string };
   }
 
 }

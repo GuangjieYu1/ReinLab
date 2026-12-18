@@ -80,6 +80,8 @@ export type PreflightOutcome = {
   measurements: Record<string, unknown>;
   candidates: PreflightCandidate[];
   fieldErrors: PreflightFieldError[];
+  /** 宿主产出的可精读文档引用（如 direct_pdf 自动建档后的 docId）。 */
+  evidence?: { docId?: string; [key: string]: unknown };
 };
 
 export type PreflightResult = {
@@ -99,6 +101,7 @@ export type PreflightResult = {
   candidates: PreflightCandidate[];
   fieldErrors: PreflightFieldError[];
   observedAt: string;
+  evidence?: { docId?: string; [key: string]: unknown };
 };
 
 export type PublicFetchOptions = {
@@ -1486,7 +1489,7 @@ function extractPdfTextJs(bytes: Buffer): { pages: number; pageTexts: string[]; 
 
 async function parsePdf(
   bytes: Buffer,
-  deps: PreflightDeps,
+  deps: Pick<PreflightDeps, "runCommand">,
 ): Promise<{
   pages: number;
   pageTexts: string[];
@@ -1539,6 +1542,19 @@ async function parsePdf(
   if (pageTexts.length > pages) pageTexts = pageTexts.slice(0, pages);
   const text = pageTexts.filter((entry) => entry.trim()).join("\n").trim();
   return { pages, pageTexts, text, tool };
+}
+
+/** 供 webFetch / 零费用公网抓取复用的 PDF 按页文本提取（pdftotext + JS 兜底）。 */
+export async function extractPdfPages(
+  bytes: Buffer,
+  deps: Pick<PreflightDeps, "runCommand"> = {},
+): Promise<{
+  pages: number;
+  pageTexts: string[];
+  text: string;
+  tool: string;
+}> {
+  return parsePdf(bytes, deps);
 }
 
 function pdfCandidatesFromHtml(html: string, finalUrl: string): { candidates: PreflightCandidate[]; picked: string | null } {
@@ -2088,8 +2104,29 @@ async function validateDirectPdf(input: PreflightRequest, deps: PreflightDeps): 
       toc: Buffer.from(JSON.stringify(toc), "utf8"),
       "pages.jsonl": Buffer.from(pagesJsonl + "\n", "utf8"),
     });
-    const measurements = { ...baseMeasurements, files };
-    return success(
+    const pdfMarkdown = parsed.pageTexts
+      .map((text, index) => `## 第 ${index + 1} 页\n\n${text}`)
+      .join("\n\n");
+    const storedPdfDoc = await storeDocument({
+      account: input.account,
+      runId: input.runId,
+      url: sourceUrl ?? finalUrl,
+      urlKey: finalUrl,
+      finalUrl,
+      readProfile: "direct_pdf",
+      title:
+        (typeof input.pageTitle === "string" && input.pageTitle.trim()) ||
+        sourceUrl ||
+        finalUrl,
+      markdown: pdfMarkdown,
+      toc,
+      pageType: "primary_asset",
+      httpStatus,
+      mimeType: "application/pdf",
+      assetHash: primary.hash,
+    });
+    const measurements = { ...baseMeasurements, files, docId: storedPdfDoc.id };
+    const outcome = success(
       "direct_pdf",
       urlPath,
       {
@@ -2104,10 +2141,13 @@ async function validateDirectPdf(input: PreflightRequest, deps: PreflightDeps): 
         nonEmptyPages: nonEmptyPages.map((entry) => entry.page),
         toc,
         files,
+        docId: storedPdfDoc.id,
       },
       measurements,
       firstCandidates,
     );
+    outcome.evidence = { docId: storedPdfDoc.id };
+    return outcome;
   } catch (error) {
     return storageFailure("direct_pdf", urlPath, error, input);
   }
@@ -4472,6 +4512,7 @@ export async function runPreflight(input: PreflightRequest, deps: PreflightDeps)
   return {
     id,
     probeId: id,
+    ...(outcome.evidence ? { evidence: outcome.evidence } : {}),
     passed: outcome.passed,
     kind: input.kind,
     receiptId: input.receiptId,
