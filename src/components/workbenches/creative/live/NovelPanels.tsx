@@ -398,7 +398,7 @@ export function CreativeAssistant({ adapter, workId, sceneId, placeId, viewing, 
         // 48：assistant/turns 不收 attach：点名素材写进这一句，第一件同时作为画布上的素材焦点
         const c = comp.current.canvas, names = attach?.map(a => `《${a.name}》（${a.assetId}）`).join('、');
         const canvas: CompanionCanvas = muted ? { face: c.face, autonomyMode: c.autonomyMode } : { ...c, ...(attach?.[0] ? { assetId: attach[0].assetId } : {}) };
-        const r = await adapter.companionTurn({ query: names ? `${text}\n\n参考素材：${names}` : text, canvas, ...(fresh.current || !id ? { newSession: fresh.current } : {}) }, idemKey);
+        const r = await adapter.companionTurn({ query: names ? `${text}\n\n参考素材：${names}` : text, canvas, ...(model ? { model } : {}), ...(fresh.current || !id ? { newSession: fresh.current } : {}) }, idemKey);
         fresh.current = false; run = { id: r.id };
         if (id && r.id !== id) setEvents([]);
         comp.current.onRunChange?.(r.id);

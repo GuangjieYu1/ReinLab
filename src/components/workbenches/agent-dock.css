@@ -27,7 +27,7 @@
 .ad-suggest .rh-btn:disabled { opacity:.45; cursor:default; }
 
 .ad-stream { flex:1; min-height:0; overflow:auto; padding:12px; display:flex; flex-direction:column; gap:10px; }
-.ad-msg { display:grid; grid-template-columns:26px 1fr; column-gap:10px; }
+.ad-msg { display:grid; grid-template-columns:26px minmax(0, 1fr); column-gap:10px; }
 .ad-who { grid-row:span 2; width:26px; height:26px; display:grid; place-items:center; font:600 10.5px/1 var(--rh-f-mono); border:1px solid var(--rh-ink); }
 .ad-msg.is-agent .ad-who { background:var(--rh-ink); color:var(--rh-paper); }
 .ad-msg.is-user .ad-who { background:var(--rh-paper-3); border-color:var(--rh-paper-3); }
@@ -115,12 +115,15 @@
 .rt-photo img { max-width: 100%; max-height: 420px; object-fit: contain; border: 1px solid #141213; background: #e8e6e1; justify-self: start; }
 .ad .rt-photo img { max-height: 180px; }
 .rt-photo figcaption { font: 500 11px/1.4 var(--rh-f-mono); color: #6b6865; }
-/* AI 回复按 Markdown 排：段落、列表、表格 */
+/* AI 回复按 Markdown 排：段落、列表、表格（表格独立横滚，防止撑破右栏裁切文字） */
+.ad-rich { min-width:0; overflow-wrap:anywhere; word-break:break-word; padding-right:4px; }
 .ad-rich > p { margin:0 0 .55em; } .ad-rich > p:last-child { margin-bottom:0; }
 .ad-rich .rt-list { margin:.2em 0 .6em; padding-left:1.3em; } .ad-rich .rt-list li { margin:.15em 0; }
 .ad-rich .rt-h { margin:.6em 0 .25em; }
-.ad-rich .rt-table { border-collapse:collapse; font-size:.92em; margin:.4em 0; display:block; overflow-x:auto; }
-.ad-rich .rt-table th, .ad-rich .rt-table td { border:1px solid var(--rh-line, #d8d5cf); padding:3px 7px; text-align:left; }
+.ad-rich .rt-table-wrap { max-width:100%; overflow-x:auto; margin:.45em 0; border:1px solid var(--rh-line, #d8d5cf); background:#fbfbf9; }
+.ad-rich .rt-table { width:max-content; min-width:100%; border-collapse:collapse; font-size:12px; line-height:1.45; margin:0; }
+.ad-rich .rt-table th, .ad-rich .rt-table td { border:1px solid var(--rh-line, #d8d5cf); padding:4px 8px; text-align:left; vertical-align:top; min-width:4.5em; max-width:220px; white-space:normal; word-break:break-word; }
+.ad-rich .rt-table th { background:#f0eeea; white-space:nowrap; }
 
 /* ———— 统一助手样式（2026-11-12）：一行头部、计划点开才显示、对话区占满、字号放大 ———— */
 .ad-head { grid-template-columns:auto minmax(0,1fr) auto auto auto; gap:10px; padding:8px 10px; }
@@ -137,7 +140,7 @@
 .ad-plan { padding:8px 12px; gap:8px; }
 .ad-target { display:block; text-transform:none; letter-spacing:.04em; font-size:11px; }
 .ad-stream { padding:14px 16px; gap:14px; }
-.ad-msg { grid-template-columns:28px minmax(0,1fr); column-gap:12px; }
+.ad-msg { grid-template-columns:28px minmax(0, 1fr); column-gap:12px; }
 .ad-who { width:28px; height:28px; font-size:11px; }
 .ad-msg p, .ad-msg > div { font-size:14.5px; line-height:1.7; min-width:0; overflow-wrap:anywhere; }
 .ad-note { font-size:13px; line-height:1.6; padding:2px 0 2px 40px; color:var(--rh-ink-3); }

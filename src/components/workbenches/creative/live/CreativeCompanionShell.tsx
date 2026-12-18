@@ -192,7 +192,10 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
   }, [adapter, approvalBusyId, bump]);
   const canvas = useMemo<CompanionCanvas>(() => {
     const c: CompanionCanvas = { face, autonomyMode: autonomy?.mode ?? 'ask' };
-    for (const k of ['entityId', 'workId', 'sceneId', 'placeId', 'shotId', 'assetId'] as const) if (here[k]) c[k] = here[k];
+    for (const k of ['entityId', 'workId', 'sceneId', 'placeId', 'shotId', 'assetId'] as const) {
+      if (here[k]) c[k] = here[k];
+      else if (face === 'world' && (k === 'placeId' || k === 'entityId')) c[k] = null;
+    }
     return c;
   }, [face, here, autonomy?.mode]);
   const ctxLabel = here.label ? { kind: FACE_ZH[face], label: here.label } : here.assetId ? { kind: FACE_ZH[face], label: '选中的资产' } : null;

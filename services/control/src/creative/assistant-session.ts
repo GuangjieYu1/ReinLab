@@ -156,6 +156,8 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 作者点过「跳过」的花钱确认卡不要擅自补做，除非作者明确重新要求。
 - 拆解视频支持全五轨（含运镜 camera，后端自动算光流，以及默认本机 Kimodo 3D 动作）；若素材体检报没检出单机位完整人物（0 费中止），直接告诉作者换单机位实拍片段。
 - 绑镜头资产、录预演或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号；作者想「整场一起录预演 → 出草稿 → 拼成片」时，依次调 record_scene_previews（零费）→ generate_take（可传 allShots:true 或 shotIds[] 批量出片并自动选片）→ cut_scene（零费拼成片）。
+- 作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。
+- 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
 };
 
@@ -297,7 +299,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
-  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', inspect_place_refs: '看实景参考',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -1065,16 +1067,18 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
   {
     name: 'blender_build_scene',
     description:
-      '零费：用本机无头 Blender 执行 bpy Python 脚本，为指定地点构建或增量修改高精度 3D 场景（全精度保存在 scene.blend，同时自动减面导出轻量 preview.glb 给网页 60fps 展示并拍一张校验图 check.jpg）。脚本只能用 bpy/bmesh/math/mathutils/random，不要写保存或导出命令。',
+      '为指定地点用本机无头 Blender 构建高精度 3D 场景（全精度 .blend + 轻量 preview.glb + check.jpg）。推荐不写 script，直接传 placeId + instructions（可选 preset:"normal"|"strong" 或 model），后端会自动结合该地点的实景参考图拆解与房间尺寸，调用用户选定的 Blender 建景大模型生成脚本并自动纠错；若你已有现成 bpy 脚本也可直接传 script。',
     input_schema: {
       type: 'object',
       properties: {
-        placeId: { type: 'string', description: '地点 id 或地点名' },
-        mode: { type: 'string', enum: ['create', 'edit'], description: 'create 从空场景新建；edit 在上一版 .blend 上增量修改（默认按已有版本自动决定）' },
+        placeId: { type: 'string', description: '地点 id 或地点名（不填默认当前左画布选中地点）' },
+        instructions: { type: 'string', description: '可选：补充给建景大模型的具体构图/材质/改造要求' },
+        preset: { type: 'string', enum: ['normal', 'strong'], description: '可选：普通模式（快速经济）或强模型模式（高精度建景）；不填则按用户当前选好的 Blender 建景模型' },
+        model: { type: 'string', description: '可选：显式指定建景模型 ref（如 magpie/codex/gpt-6.2-astra）' },
+        mode: { type: 'string', enum: ['create', 'edit'], description: '手写 script 时有效：create 新建；edit 增量修改' },
         expectedVersion: { type: 'number', description: '可选：乐观锁期望版本号' },
-        script: { type: 'string', description: '纯 bpy/bmesh 建模、材质、灯光 Python 脚本（米制、Blender Z-up，与 Three.js 的换算 C(x,y,z)=(x,-z,y)）' },
+        script: { type: 'string', description: '可选：直接提供的纯 bpy/bmesh Python 脚本；不填则自动委托专用建景大模型生成' },
       },
-      required: ['placeId', 'script'],
       additionalProperties: false,
     },
   },
@@ -1091,6 +1095,39 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         engine: { type: 'string', enum: ['eevee', 'cycles'], description: '默认 eevee（快）；cycles 用于高写实单帧或纯 3D 镜头' },
         output: { type: 'string', enum: ['video', 'still'], description: '默认 video（写入预演）；still 只出单帧校验图' },
         force: { type: 'boolean', description: 'true 时即使已有预演也重录' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'scout_real_location',
+    description:
+      'PRD 52：派群研按地点并行搜索真实建筑/展厅的公开实拍图片（可选 Bilibili 公开视频或粘贴视频链接抽帧），并按地点自动归类落入 01 实景参考墙供 Blender 建景和 Seedance 出片参照。默认 maxCostCny=0（免费搜图+按地名归类），需要 VLM 视觉精分时传 maxCostCny>0。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选：补充检索关键词（如「天津国家海洋博物馆」）' },
+        placeIds: { type: 'array', items: { type: 'string' }, description: '可选：只采集指定地点 ID；不填则采全世界地点' },
+        includeVideo: { type: 'boolean', description: '可选：是否同时搜索公开视频并抽帧，默认 false' },
+        videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
+        maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，最多 20）' },
+        maxCostCny: { type: 'number', description: 'VLM 视觉归类预算上限（元），默认 0 表示免费降级归类' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_place_refs',
+    description:
+      '直读指定地点（不填则默认当前左画布选中地点）已入库的实景参考图（place.refs），直接读取原图并提炼 3D 建模所需的建筑形态/材质/比例/布局拆解（几秒返回，远快于全页 look）；也可顺带传 jobId 查询群研采景实时进度。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '可选：地点 id 或地点名；不填默认取当前左画布选中地点' },
+        question: { type: 'string', description: '可选：想重点从实景参考图里确认的建筑/布局/材质问题' },
+        maxImages: { type: 'number', description: '可选：最多分析几张参考图（默认 3，最多 4）' },
+        jobId: { type: 'string', description: '可选：查询刚派出的 scout_real_location 采景任务进度' },
+        includeVisual: { type: 'boolean', description: '可选：是否调用视觉模型读图拆解，默认 true' },
       },
       additionalProperties: false,
     },
@@ -1209,6 +1246,17 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
     lines.push(
       `- ${place.id}｜${place.name}｜轮廓 ${JSON.stringify(place.place!.room!.outline)}｜层高 ${place.place!.room!.height}｜ø${place.place!.room!.heading}°`,
     );
+  const refPlaces = document.entities.filter((item) => item.kind === 'place' && item.place?.refs?.length);
+  if (refPlaces.length) {
+    lines.push('## 实景参考图（Blender 建景与拍片优先按可见门窗、轮廓、材质与光向参照，遮挡处不猜尺寸）');
+    for (const place of refPlaces) {
+      lines.push(`- ${place.id}｜${place.name}（${place.place!.refs!.length} 张实景）：`);
+      for (const r of place.place!.refs!.slice(0, 6)) {
+        const meta = [r.angle, r.lighting, r.architectureNotes].filter(Boolean).join('；');
+        lines.push(`  - [${r.id}] ${r.caption}${meta ? `｜${clip(meta, 180)}` : ''}｜/v1/creative/assets/files/${r.fileId}`);
+      }
+    }
+  }
   lines.push('## 交通方式');
   for (const mode of document.modes) lines.push(`- ${mode.id}｜${mode.name}｜${mode.kmPerHour} km/h｜${mode.network}`);
   return lines.join('\n');
@@ -2373,6 +2421,8 @@ export async function runTool(
     case 'kimodo_synthesize':
     case 'blender_build_scene':
     case 'blender_render_preview':
+    case 'scout_real_location':
+    case 'inspect_place_refs':
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':
@@ -2920,8 +2970,10 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   vault_pull_video: 600_000,
   vault_quote_and_bind: 90_000,
   kimodo_synthesize: 600_000,
-  blender_build_scene: 180_000,
+  blender_build_scene: 360_000,
   blender_render_preview: 360_000,
+  scout_real_location: 60_000,
+  inspect_place_refs: 90_000,
   record_scene_previews: 360_000,
   cut_scene: 120_000,
   vault_decompose_video: 1_200_000,

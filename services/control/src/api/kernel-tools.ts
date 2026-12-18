@@ -1655,6 +1655,15 @@ async function exploreTool(
     const saveImages = args.saveImages !== false;
     const maxImages = Math.max(0, Math.min(18, Number(args.maxImages ?? 6) || 6));
     const stopId = typeof args.stopId === "string" && args.stopId ? args.stopId : null;
+    const hostHint = /xhslink|xiaohongshu/.test(target) ? "小红书" : /bilibili|b23\.tv/.test(target) ? "B站" : /instagram/.test(target) ? "Instagram" : "攻略链接";
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `正在读取${hostHint}原帖与实拍图…`,
+      detail: target.slice(0, 72),
+    });
     const read = await readExploreLink({ url: target, saveImages, maxImages });
     if (!read.ok) {
       return {
@@ -1707,6 +1716,14 @@ async function exploreTool(
         dossierId: input.dossier,
       });
     }
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: savedRefs.length > 0 ? `已读完「${(read.title || read.platform || "原帖").slice(0, 18)}」· 存下 ${savedRefs.length} 张实拍图` : `已读完「${(read.title || read.platform || "原帖").slice(0, 18)}」`,
+      detail: savedRefs.length > 0 ? "正在解析机位坐标、核对路程与绑定参考图…" : "正在整理原文机位与实用信息…",
+    });
     return {
       status: 200,
       body: {
@@ -1729,7 +1746,23 @@ async function exploreTool(
     const query = String(args.query ?? "").trim();
     if (!query) throw new ApiFailure("SOCIAL_QUERY_REQUIRED", 400, "需要搜索关键词。");
     const limit = Math.max(1, Math.min(15, Number(args.limit ?? 8) || 8));
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `正在检索${platform === "xiaohongshu" ? "小红书" : platform}机位帖…`,
+      detail: query,
+    });
     const res = await searchSocialPosts({ platform, query, limit });
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `社媒检索完成 · 找到 ${Array.isArray(res?.items) ? res.items.length : 0} 条线索`,
+      detail: query,
+    });
     return { status: 200, body: { result: res } };
   }
   if (input.tool === "link_status") {
@@ -1894,6 +1927,14 @@ async function exploreTool(
         publishAccountEvent(input.account, "exploration", {
           type: "explore.refs",
           dossierId: input.dossier,
+        });
+        publishAccountEvent(input.account, "exploration", {
+          type: "explore.probe",
+          dossierId: input.dossier,
+          runId: input.run,
+          phase: "status",
+          label: `已绑定 ${updatedRefs.length} 张实拍图到对应机位`,
+          detail: "地图与机位摘要已同步更新",
         });
       }
       return {

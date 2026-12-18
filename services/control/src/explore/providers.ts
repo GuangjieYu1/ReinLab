@@ -650,58 +650,55 @@ export function stopPoint(stop: Stop): LngLat {
   return [sum[0] / ring.length, sum[1] / ring.length];
 }
 
+function inferLegMode(leg: RouteLeg): "walking" | "driving" | "transit" {
+  if (leg.mode) return leg.mode;
+  const name = leg.source?.name ?? "";
+  if (/公交|地铁/.test(name)) return "transit";
+  if (/驾车|打车/.test(name)) return "driving";
+  return "walking";
+}
+
 /**
- * 已确认停留点之间的步行路线：按日期与时段排序，逐段取真实路线。
- * 一段取不到就留 geometry: null（页面写「路线未取得」），不让整批失败。
+ * 已确认停留点之间的路线：按日期与时段排序，逐段取真实路线。
+ * 支持单段显式 travelMode（步行/驾车/公交），未变动的已有路段直接复用，避免改一段重算整条线。
  */
 export async function walkLegs(
   stops: Stop[],
-  options: { timezone?: string | null; provider?: string; deadline?: number } = {},
+  options: {
+    timezone?: string | null;
+    provider?: string;
+    deadline?: number;
+    existing?: RouteLeg[];
+    forceToIds?: Set<string>;
+    city?: string;
+  } = {},
 ): Promise<RouteLeg[]> {
   const ordered = [...stops].sort((a, b) => {
     if (a.day !== b.day) return a.day.localeCompare(b.day);
     return (a.window?.start ?? "").localeCompare(b.window?.start ?? "");
   });
+  const existingByPair = new Map((options.existing ?? []).map((leg) => [`${leg.from}|${leg.to}`, leg]));
   const legs: RouteLeg[] = [];
   for (let index = 0; index < ordered.length - 1; index += 1) {
     const from = ordered[index];
     const to = ordered[index + 1];
-    // 超过 3 公里步行不现实：自动改用高德驾车/打车路线，跨区转场也能精准算时长和窗口冲突。
     const straight = Math.round(haversineM(stopPoint(from), stopPoint(to)));
-    if (straight > WALKING_REALISTIC_M) {
-      const drive = await drivingRoute({
-        from: stopPoint(from),
-        to: stopPoint(to),
-        timezone: options.timezone,
-        ...(options.provider ? { provider: options.provider } : {}),
-      });
-      legs.push(
-        drive.state === "ok"
-          ? {
-              from: from.id,
-              to: to.id,
-              geometry: { type: "LineString", coordinates: drive.geometry },
-              distanceM: drive.distanceM,
-              durationS: drive.durationS,
-              source: drive.source,
-            }
-          : ({
-              from: from.id,
-              to: to.id,
-              geometry: null,
-              distanceM: null,
-              durationS: null,
-              source: { name: "未取" },
-              reason: `两点直线约 ${(straight / 1000).toFixed(1)} 公里，步行不现实且驾车路线暂不可用（${drive.reason}）。`,
-            } as RouteLeg),
-      );
+    const desiredMode: "walking" | "driving" | "transit" =
+      to.travelMode ?? (straight > WALKING_REALISTIC_M ? "driving" : "walking");
+
+    const cached = existingByPair.get(`${from.id}|${to.id}`);
+    const pairDirty = Boolean(options.forceToIds?.has(from.id) || options.forceToIds?.has(to.id));
+    if (cached && cached.geometry && !pairDirty && inferLegMode(cached) === desiredMode) {
+      legs.push({ ...cached, mode: desiredMode });
       continue;
     }
+
     // 这一批的取数有总预算：路线和地形都在计划行被锁住时算，别让慢接口把页面卡死。
     if (options.deadline !== undefined && Date.now() > options.deadline) {
       legs.push({
         from: from.id,
         to: to.id,
+        mode: desiredMode,
         geometry: null,
         distanceM: null,
         durationS: null,
@@ -710,32 +707,50 @@ export async function walkLegs(
       } as RouteLeg);
       continue;
     }
-    const walk = await walkingRoute({
-      from: stopPoint(from),
-      to: stopPoint(to),
-      timezone: options.timezone,
-      ...(options.provider ? { provider: options.provider } : {}),
-    });
+
+    const res =
+      desiredMode === "driving"
+        ? await drivingRoute({
+            from: stopPoint(from),
+            to: stopPoint(to),
+            timezone: options.timezone,
+            ...(options.provider ? { provider: options.provider } : {}),
+          })
+        : desiredMode === "transit"
+          ? await transitRoute({
+              from: stopPoint(from),
+              to: stopPoint(to),
+              city: options.city,
+              timezone: options.timezone,
+            })
+          : await walkingRoute({
+              from: stopPoint(from),
+              to: stopPoint(to),
+              timezone: options.timezone,
+              ...(options.provider ? { provider: options.provider } : {}),
+            });
+
     legs.push(
-      walk.state === "ok"
+      res.state === "ok"
         ? {
             from: from.id,
             to: to.id,
-            geometry: { type: "LineString", coordinates: walk.geometry },
-            distanceM: walk.distanceM,
-            durationS: walk.durationS,
-            source: walk.source,
+            mode: desiredMode,
+            geometry: { type: "LineString", coordinates: res.geometry },
+            distanceM: res.distanceM,
+            durationS: res.durationS,
+            source: res.source,
           }
-        : {
+        : ({
             from: from.id,
             to: to.id,
+            mode: desiredMode,
             geometry: null,
             distanceM: null,
             durationS: null,
-            source: walk.source,
-            // 为什么没取到：页面照实显示，别当成「没有路」。
-            ...({ reason: walk.reason } as Record<string, unknown>),
-          } as RouteLeg,
+            source: res.source,
+            ...({ reason: res.reason } as Record<string, unknown>),
+          } as RouteLeg),
     );
   }
   return legs;

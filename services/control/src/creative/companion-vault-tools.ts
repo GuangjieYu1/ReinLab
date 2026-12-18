@@ -26,12 +26,14 @@ import { assetDirOf, mirrorAsset, vaultFileUrl, writeAssetFiles, writeVersionedA
 import { importPolyHaven, searchLocal, searchWeb, type PolyHavenDeps } from './vault/search';
 import { createDecomposition, estimateDecompositionV2, readDecomposition, startDecomposition, type DecomposeDeps } from './vault/decompose';
 import { KIMODO_SKELETONS, kimodoMotionOf, kimodoUnavailableMessage, randomSeed, validateKimodoPlan, type KimodoRunner } from './vault/kimodo';
-import type { VisionConfig } from './breakdown-vlm';
+import { visionChat, type VisionConfig, type VisionPart } from './breakdown-vlm';
+import { readImage } from './image/store';
 import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
-import { buildPlaceBlenderScene, renderShotWithBlender } from './blender';
+import { buildPlaceBlenderScene, generatePlaceBlenderScene, renderShotWithBlender, type BlenderModelPreset } from './blender';
+import { getScoutJob, startScoutWebJob } from './scout';
 import type { Shot } from '@reinlab/contracts';
 import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
@@ -52,6 +54,8 @@ export type CompanionVaultDeps = {
   video?: VideoDeps;
   /** 本机 Kimodo runner。 */
   kimodoRunner?: KimodoRunner;
+  /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
+  settings?: import('../settings/service').SettingsDeps | null;
 };
 
 export type CompanionToolContext = {
@@ -81,6 +85,7 @@ export type CompanionToolResult = {
   step?: string;
   worldSave?: WorldSaveReceipt;
   nextStep?: NextStepAction;
+  image?: { mime: string; base64: string };
 };
 
 const ZERO_FEE = new Set([
@@ -91,6 +96,8 @@ const ZERO_FEE = new Set([
   'kimodo_synthesize',
   'blender_build_scene',
   'blender_render_preview',
+  'scout_real_location',
+  'inspect_place_refs',
   'record_scene_previews',
   'cut_scene',
 ]);
@@ -1170,10 +1177,36 @@ async function blenderBuildSceneTool(ctx: CompanionToolContext, input: Record<st
     (e) => e.kind === 'place' && (e.id === rawPlace || e.name === rawPlace || e.aliases.includes(rawPlace)),
   );
   if (!place || !place.place) return { ok: false, text: `找不到地点「${rawPlace || '未指定'}」，请先在世界观里建好该地点。`, refs: [] };
+  const script = typeof input.script === 'string' ? input.script.trim() : '';
+  const preset = input.preset === 'strong' ? ('strong' as BlenderModelPreset) : input.preset === 'normal' ? ('normal' as BlenderModelPreset) : undefined;
+  const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+  const instructions = typeof input.instructions === 'string' && input.instructions.trim() ? input.instructions.trim() : undefined;
+  if (!script || input.useBlenderModel === true || preset || model) {
+    if (!ctx.vault.settings) {
+      return { ok: false, text: '本机模型设置未就绪，无法委托专用建景大模型，请直接传入 script。', refs: [] };
+    }
+    const generated = await generatePlaceBlenderScene(
+      { db: ctx.db, settings: ctx.vault.settings, vision: ctx.vault.vision ?? null },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        placeId: place.id,
+        ...(preset ? { preset } : {}),
+        ...(model ? { model } : {}),
+        ...(instructions ? { instructions } : {}),
+      },
+    );
+    const s = generated.blenderScene;
+    return {
+      ok: true,
+      text: `已用建景模型 ${generated.modelRef}（结合地点信息与实景参考）+ 本机 Blender 构建「${place.name}」高精度 3D 场景 v${s.version}（原件 ${s.sourcePolyCount} 面，网页低模代理 ${s.previewPolyCount} 面 / ${(s.previewBytes / 1024).toFixed(0)} KB）。校验图：${generated.checkUrl}，原件可随时下载。`,
+      refs: [{ kind: 'entity', id: place.id }],
+      step: `Blender 建景 v${s.version}（${generated.modelRef.split('/').pop()}）`,
+    };
+  }
   const curVer = place.place.blenderScene?.version ?? 0;
   const mode: 'create' | 'edit' = input.mode === 'edit' ? 'edit' : input.mode === 'create' ? 'create' : curVer > 0 ? 'edit' : 'create';
   const expectedVersion = typeof input.expectedVersion === 'number' ? input.expectedVersion : mode === 'create' ? 0 : curVer;
-  const script = String(input.script ?? '');
   const built = await buildPlaceBlenderScene(
     { db: ctx.db },
     { account: ctx.account, dossier: ctx.dossier, placeId: place.id, mode, expectedVersion, script },
@@ -1220,6 +1253,214 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
   return await recordScenePreviews(ctx, { ...input, engine, output, force });
 }
 
+async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
+  const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+  const placeIds = Array.isArray(input.placeIds)
+    ? [...new Set(input.placeIds.map((x) => String(x).trim()).filter(Boolean))]
+    : undefined;
+  const includeVideo = input.includeVideo === true;
+  const videoUrls = Array.isArray(input.videoUrls)
+    ? input.videoUrls.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const maxImagesPerPlace = typeof input.maxImagesPerPlace === 'number' ? input.maxImagesPerPlace : undefined;
+  const requestedCost = typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0 ? Math.min(50, input.maxCostCny) : 0;
+
+  const launch = async (approvedBudget: number) => {
+    const started = await startScoutWebJob(
+      {
+        db: ctx.db!,
+        vision: approvedBudget > 0 ? (ctx.vault.vision ?? null) : null,
+        ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+        ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
+        ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
+      },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        ...(query ? { query } : {}),
+        ...(placeIds?.length ? { placeIds } : {}),
+        includeVideo,
+        ...(videoUrls?.length ? { videoUrls } : {}),
+        ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+        maxCostCny: approvedBudget,
+      },
+    );
+    return {
+      ok: true,
+      text: `已派出 ${started.job.workers.length} 个群研采景 worker（jobId=${started.jobId}），正在后台搜集公开实景图${includeVideo || videoUrls?.length ? '与视频抽帧' : ''}并自动归类到对应地点（${approvedBudget > 0 ? `VLM 视觉归类上限 ¥${approvedBudget.toFixed(2)}` : '免费检索与按地名降级归类'}）。`,
+      refs: [],
+      step: `群研采景（${started.job.workers.length} 组）`,
+    };
+  };
+
+  // 付费视觉归类必须过 paidGate；未批准或超限时退回免费检索（不绕过预算门）
+  if (requestedCost > 0) {
+    const outcome = await paidGate(
+      { client: ctx.client, db: ctx.db, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+      {
+        tool: 'scout_real_location',
+        title: `群研实景采集与视觉归类（上限 ¥${requestedCost.toFixed(2)}）`,
+        detail: `搜集${query ? `「${query}」` : '当前世界地点'}公开实拍图并用视觉模型归类`,
+        estimatedMaxCny: requestedCost,
+        args: { ...input, maxCostCny: requestedCost },
+      },
+      async () => launch(requestedCost),
+    );
+    return { ok: outcome.ok, text: outcome.text, refs: outcome.refs, ...(outcome.step ? { step: outcome.step } : {}) };
+  }
+  return launch(0);
+}
+
+async function inspectPlaceRefsTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const lines: string[] = [];
+
+  const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : '';
+  if (jobId) {
+    const job = getScoutJob(ctx.account, ctx.dossier, jobId);
+    if (!job) {
+      lines.push(`采景任务 ${jobId}：未找到（可能已清理或后端重启过）。`);
+    } else {
+      const workerSummary = job.workers
+        .map((w) => `${w.name || w.placeId || 'worker'}: ${w.phase}（已归类 ${w.matched} / 待认领 ${w.unmatched} / 重复 ${w.duplicates}${w.error ? ` / 错误：${w.error}` : ''}）`)
+        .join('；');
+      lines.push(`采景任务 ${job.jobId} 状态：${job.status}${workerSummary ? `｜${workerSummary}` : ''}${job.warnings.length ? `｜提示：${job.warnings.join('；')}` : ''}`);
+    }
+  }
+
+  const places = world.document.entities.filter((e) => e.kind === 'place');
+  const rawPlace = String(input.placeId ?? input.placeName ?? ctx.context.placeId ?? '').trim();
+  const place = rawPlace
+    ? places.find((e) => e.id === rawPlace || e.name === rawPlace || e.aliases.includes(rawPlace))
+    : undefined;
+  const unmatchedCount = world.document.unmatched?.length ?? 0;
+
+  if (!place || !place.place) {
+    if (rawPlace) lines.push(`找不到地点「${rawPlace}」。当前世界观地点与实景参考统计：`);
+    else lines.push('当前世界观各地点实景参考统计（可传 placeId 或地名查看具体图片）：');
+    for (const p of places) {
+      const n = p.place?.refs?.length ?? 0;
+      const bv = p.place?.blenderScene ? `Blender v${p.place.blenderScene.version}` : '暂无 Blender';
+      lines.push(`- ${p.name}（placeId=${p.id}）：实景参考 ${n} 张，${bv}`);
+    }
+    if (unmatchedCount > 0) lines.push(`- 待认领图集：${unmatchedCount} 张`);
+    return { ok: true, text: lines.join('\n'), refs: [], step: '查实景参考清单' };
+  }
+
+  const refs = place.place.refs ?? [];
+  const bs = place.place.blenderScene;
+  lines.push(
+    `地点「${place.name}」（placeId=${place.id}，${bs ? `Blender v${bs.version}` : '暂无 Blender 3D 场景'}）：实景参考 ${refs.length} 张${unmatchedCount > 0 ? `（全档案另有待认领 ${unmatchedCount} 张）` : ''}。`,
+  );
+  if (!refs.length) {
+    const othersWithRefs = places.filter((p) => p.id !== place.id && (p.place?.refs?.length ?? 0) > 0);
+    if (othersWithRefs.length) {
+      lines.push(`其他已有实景参考的地点：${othersWithRefs.map((p) => `${p.name}(${p.place!.refs!.length}张)`).join('、')}。`);
+    }
+    return {
+      ok: true,
+      text: lines.join('\n'),
+      refs: [{ kind: 'entity', id: place.id }],
+      step: `查实景参考：${place.name}（0 张）`,
+    };
+  }
+
+  refs.forEach((r, idx) => {
+    const meta = [
+      r.kind === 'video' ? `完整实拍视频${r.durationSec ? `(${Math.round(r.durationSec)}s)` : ''}` : r.kind === 'video_frame' ? '视频抽帧' : '照片',
+      r.angle ? `视角:${r.angle}` : '',
+      r.lighting ? `光线:${r.lighting}` : '',
+      r.width && r.height ? `${r.width}×${r.height}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    lines.push(`${idx + 1}. [${r.id}] ${r.caption || r.title || '未命名实景图'}（${meta}）`);
+    if (r.architectureNotes) lines.push(`   建筑笔记：${r.architectureNotes}`);
+  });
+
+  const includeVisual = input.includeVisual !== false;
+  const maxImages = Math.min(4, Math.max(1, Number(input.maxImages ?? 3) || 3));
+  const direct = input.__directImage === true;
+  if (includeVisual && (direct || ctx.vault.vision)) {
+    const loaded: { idx: number; caption: string; buf: Buffer }[] = [];
+    for (let i = 0; i < Math.min(refs.length, maxImages); i++) {
+      const ref = refs[i]!;
+      const imgFileId = ref.kind === 'video' ? ref.posterFileId : ref.fileId;
+      if (!imgFileId) continue;
+      try {
+        const raw = await readImage(ctx.client, { account: ctx.account, fileId: imgFileId });
+        const thumb = await sharp(raw.bytes, { failOn: 'none' })
+          .resize({ width: 768, height: 768, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 82 })
+          .toBuffer();
+        loaded.push({ idx: i + 1, caption: ref.caption || ref.title || `图 ${i + 1}`, buf: thumb });
+      } catch {
+        // 单张缺盘跳过，不阻断其余参考图
+      }
+    }
+    if (direct && loaded.length > 0) {
+      return {
+        ok: true,
+        text: lines.join('\n'),
+        refs: [{ kind: 'entity', id: place.id }],
+        step: `看实景参考：${place.name}`,
+        image: { mime: 'image/jpeg', base64: loaded[0]!.buf.toString('base64') },
+      };
+    }
+    if (ctx.vault.vision && loaded.length > 0) {
+      const question = typeof input.question === 'string' && input.question.trim()
+        ? input.question.trim()
+        : '请面向 Blender 3D 场景重建，逐项精准拆解画面中的真实建筑/空间结构：1) 整体体量、轮廓与翼楼/屋顶几何形态；2) 立面材质、开窗/幕墙肌理与主色调；3) 场地布局（广场、水面、栈道、绿化、入口台阶、周边环境）与相对尺度比例；4) 标志性视觉锚点与光影氛围。严格只写图里看得到的内容，不要编造。';
+      const content: VisionPart[] = [
+        { type: 'text', text: `你正在为地点「${place.name}」读取 ${loaded.length} 张实景参考图，请简明准确地输出可直接指导 3D 建模的视觉拆解：\n要求：${question}` },
+      ];
+      for (const item of loaded) {
+        content.push({ type: 'text', text: `参考图 ${item.idx}（${item.caption}）：` });
+        content.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${item.buf.toString('base64')}` } });
+      }
+      try {
+        const vis = await visionChat(ctx.vault.vision, {
+          content,
+          maxTokens: 900,
+          temperature: 0.2,
+          timeoutMs: 45_000,
+          noThink: true,
+        });
+        const known = vis.inputTokens !== null && vis.outputTokens !== null;
+        await ctx.client
+          .query(
+            `insert into usage_record(id,account_id,dossier_id,run_id,provider,model,known,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_cny,purpose,note)
+             values(gen_random_uuid(),$1,$2,$3,'volcengine-ark',$4,$5,$6,$7,null,null,null,'creative_image',$8)`,
+            [
+              ctx.account,
+              ctx.dossier,
+              ctx.runId || null,
+              ctx.vault.vision.model ?? 'doubao-seed-2-1-pro-260915',
+              known,
+              vis.inputTokens,
+              vis.outputTokens,
+              `看实景参考：${place.name}`,
+            ],
+          )
+          .catch(() => undefined);
+        if (vis.text.trim()) {
+          lines.push('', '【实景图视觉拆解】', vis.text.trim());
+        }
+      } catch (err) {
+        lines.push(`（视觉读图暂时失败：${String((err as Error)?.message ?? err).slice(0, 120)}，以上为已存文字标注）`);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    text: lines.join('\n'),
+    refs: [{ kind: 'entity', id: place.id }],
+    step: `看实景参考：${place.name}`,
+  };
+}
+
 // ── 统一入口 ─────────────────────────────────────
 
 export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
@@ -1232,6 +1473,8 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
     if (call.name === 'blender_build_scene') return await blenderBuildSceneTool(ctx, input);
     if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
+    if (call.name === 'scout_real_location') return await scoutRealLocationTool(ctx, input);
+    if (call.name === 'inspect_place_refs') return await inspectPlaceRefsTool(ctx, input);
     if (call.name === 'record_scene_previews') return await recordScenePreviews(ctx, input);
     if (call.name === 'cut_scene') return await cutSceneTool(ctx, input);
 

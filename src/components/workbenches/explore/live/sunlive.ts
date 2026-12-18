@@ -38,6 +38,21 @@ export function dateToLocal(at: Date | string, day: string, tz: string) {
   return Math.round((t.getTime() - localToDate(day, 0, tz).getTime()) / 60000);
 }
 
+/** 当地日期 + 当地分钟数 → 带时区偏移的 ISO-8601 字符串（如 2026-12-16T08:15:00+08:00）。 */
+export function localToIso(day: string, minutes: number, tz: string): string {
+  const dt = localToDate(day, minutes, tz);
+  const off = offsetMin(dt, tz);
+  const sign = off >= 0 ? '+' : '-';
+  const abs = Math.abs(off);
+  const oh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const om = String(abs % 60).padStart(2, '0');
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(dt);
+  const v = (t: string) => parts.find(p => p.type === t)?.value ?? '00';
+  return `${v('year')}-${v('month')}-${v('day')}T${v('hour')}:${v('minute')}:${v('second')}${sign}${oh}:${om}`;
+}
+
 export const hm = (m: number) => { const x = ((Math.round(m) % 1440) + 1440) % 1440; return `${String(Math.floor(x / 60)).padStart(2, '0')}:${String(x % 60).padStart(2, '0')}`; };
 
 export type DayLight = {

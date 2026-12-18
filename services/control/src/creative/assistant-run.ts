@@ -53,6 +53,96 @@ export function canvasPatchOf(canvas?: CanvasContextInput | null): Record<string
   return patch;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * 48/53：把统一外壳传来的左画布焦点（canvas）格式化为「作者正在看：…」系统上下文行，
+ * 供 DSH 内核每轮精准识别「这里 / 这个场景 / 这里的实景参考」指向哪一个地点/镜头，
+ * 避免复用会话时误沿用前几轮讨论过的其他地点。
+ */
+export async function formatCanvasContextLine(
+  client: pg.PoolClient,
+  account: string,
+  dossierId: string,
+  canvas?: CanvasContextInput | null,
+): Promise<string> {
+  if (!canvas) return '';
+  const faceMap = { world: '01 世界', novel: '02 正文', video: '03 分镜', vault: '04 素材' } as const;
+  const parts: string[] = [];
+  if (canvas.face) parts.push(`页面 ${faceMap[canvas.face]}`);
+  const needWorld = Boolean(canvas.placeId || canvas.entityId || canvas.shotId);
+  let doc: import('./world').CreativeDocument | null = null;
+  if (needWorld) {
+    const row = (
+      await client.query<{ document: import('./world').CreativeDocument }>(
+        'select document from creative_world where account_id=$1 and dossier_id=$2',
+        [account, dossierId],
+      )
+    ).rows[0];
+    doc = row?.document ?? null;
+  }
+  const targetEntityId = canvas.placeId ?? canvas.entityId ?? null;
+  let focusedTarget = false;
+  if (targetEntityId && doc) {
+    const ent = (doc.entities ?? []).find((e) => e.id === targetEntityId);
+    if (ent && ent.kind === 'place') {
+      focusedTarget = true;
+      const refs = ent.place?.refs ?? [];
+      const refSample = refs
+        .slice(0, 2)
+        .map((r) => (r.caption || r.title || '').trim())
+        .filter(Boolean)
+        .join('；');
+      const refText = refs.length
+        ? `实景参考 ${refs.length} 张${refSample ? `（${refSample.slice(0, 60)}）` : ''}，可调 inspect_place_refs 直接看图`
+        : '实景参考 0 张';
+      const bs = ent.place?.blenderScene;
+      const blendText = bs ? `Blender v${bs.version}` : '暂无 Blender 3D 场景';
+      parts.push(`当前选中地点「${ent.name}」（placeId=${ent.id}，${refText}，${blendText}）`);
+    } else if (ent) {
+      focusedTarget = true;
+      parts.push(`当前选中${ent.kind === 'person' ? '人物' : '对象'}「${ent.name}」（entityId=${ent.id}）`);
+    } else {
+      const ev = (doc.events ?? []).find((e) => e.id === targetEntityId);
+      if (ev) {
+        focusedTarget = true;
+        parts.push(`当前选中事件「${ev.title}」（eventId=${ev.id}）`);
+      }
+    }
+  }
+  if (canvas.workId && UUID_RE.test(canvas.workId)) {
+    const workRow = (
+      await client.query<{ document: { title?: string; chapters?: { scenes?: { id?: string; title?: string }[] }[] } }>(
+        'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
+        [account, dossierId, canvas.workId],
+      )
+    ).rows[0];
+    if (workRow?.document) {
+      if (workRow.document.title) parts.push(`作品《${workRow.document.title}》`);
+      if (canvas.sceneId) {
+        const scene = (workRow.document.chapters ?? [])
+          .flatMap((ch) => ch.scenes ?? [])
+          .find((sc) => sc.id === canvas.sceneId);
+        if (scene?.title) parts.push(`场次「${scene.title}」`);
+      }
+    }
+  }
+  if (canvas.shotId && doc) {
+    const shots = (doc.shots ?? []) as { id?: string; n?: number }[];
+    const shot = shots.find((s) => s.id === canvas.shotId);
+    if (shot?.id) {
+      focusedTarget = true;
+      parts.push(`当前选中镜头「镜 ${shot.n ?? '?'}」（shotId=${shot.id}）`);
+    }
+  }
+  if (canvas.assetId) parts.push(`素材 ${canvas.assetId}`);
+  if (!parts.length) return '';
+  const anchor = focusedTarget
+    ? '。作者说「这里 / 这个场景 / 这里的实景参考 / 当前这个」时，默认就是指上面当前选中的对象，不要沿用前几轮讨论过的其他地点。'
+    : '。';
+  return `作者正在看：${parts.join('｜')}${anchor}`;
+}
+
 export type CreativeRunDeps = {
   db: import('../db/database').Database;
   advisor?: AdvisorDeps;
