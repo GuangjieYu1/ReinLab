@@ -413,18 +413,22 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       probeId: row.probe_id ?? row.probeId ?? null,
     };
   });
-  const probes = input.probes.slice(0, 80).map((raw) => {
-    const row = (raw ?? {}) as Record<string, any>;
-    const measurements = (row.measurements ?? {}) as Record<string, unknown>;
-    const { files: _files, ...publicMeasurements } = measurements;
-    return {
-      id: row.id,
-      passed: row.passed,
-      targetKey: row.target_key ?? row.targetKey ?? null,
-      requirementId: row.requirement_id ?? row.requirementId ?? null,
-      measurements: publicMeasurements,
-    };
-  });
+  // 只把已通过质检的探针送给抽取器：避免把失败探针里的 URL 误写进 data 触发溯源门禁拦截。
+  const probes = input.probes
+    .filter((raw) => Boolean((raw as Record<string, unknown> | null)?.passed === true))
+    .slice(0, 80)
+    .map((raw) => {
+      const row = (raw ?? {}) as Record<string, any>;
+      const measurements = (row.measurements ?? {}) as Record<string, unknown>;
+      const { files: _files, ...publicMeasurements } = measurements;
+      return {
+        id: row.id,
+        passed: true,
+        targetKey: row.target_key ?? row.targetKey ?? null,
+        requirementId: row.requirement_id ?? row.requirementId ?? null,
+        measurements: publicMeasurements,
+      };
+    });
   const items = (input.items ?? []).slice(0, 80).map((item) => ({
     itemId: item.itemId,
     kind: item.kind,
@@ -439,6 +443,28 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     mime: item.mime,
     measurements: item.measurements ?? {},
   }));
+  const allowedUrlSet = new Set<string>();
+  const addAllowedUrl = (value: unknown) => {
+    if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
+      allowedUrlSet.add(value.trim());
+    }
+  };
+  for (const p of probes) {
+    const m = p.measurements as Record<string, unknown>;
+    for (const k of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl"]) addAllowedUrl(m[k]);
+  }
+  for (const it of items) {
+    addAllowedUrl(it.sourceUrl);
+    addAllowedUrl(it.finalUrl);
+    addAllowedUrl(it.landingUrl);
+  }
+  for (const ev of evidence) {
+    if (ev.docId || ev.probeId) {
+      const src = ev.source as Record<string, unknown> | undefined;
+      addAllowedUrl(src?.ref);
+    }
+  }
+  const allowedUrls = [...allowedUrlSet].slice(0, 80);
   const payload = {
     contract: {
       question: input.contract.question,
@@ -452,11 +478,12 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     evidence,
     probes,
     items,
+    allowedUrls,
     narrative: input.narrative ? input.narrative.slice(0, 60000) : null,
   };
   const extracted = await magpieChatJson({
     system:
-      "你是研究收尾交付抽取器。只根据给定契约、主张、证据、探针、Evidence Pack items 与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) 所有 URL、wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制，绝不编造；未核实到的可选字段请省略或置空，不要编造占位 URL/坐标/ID；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
+      "你是研究收尾交付抽取器。只根据给定契约、主张、证据、已通过探针（probes）、Evidence Pack items 与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制；未核实到的可选字段请省略或置空；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
     user: JSON.stringify(payload),
     maxTokens: 8192,
   });
