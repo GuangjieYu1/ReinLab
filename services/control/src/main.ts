@@ -390,6 +390,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   evidence: unknown[];
   probes: unknown[];
   items?: import("@reinlab/contracts").EvidencePackItem[];
+  documents?: unknown[];
   narrative: string | null;
 }) => {
   const claims = input.claims.slice(0, 120).map((raw) => {
@@ -418,20 +419,29 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       probeId: row.probe_id ?? row.probeId ?? null,
     };
   });
-  // 只把已通过质检的探针送给抽取器：避免把失败探针里的 URL 误写进 data 触发溯源门禁拦截。
+  // 只把已通过质检的探针送给抽取器，并裁掉大文件树/正文数组避免撑爆上下文。
   const probes = input.probes
     .filter((raw) => Boolean((raw as Record<string, unknown> | null)?.passed === true))
     .slice(0, 80)
     .map((raw) => {
       const row = (raw ?? {}) as Record<string, any>;
       const measurements = (row.measurements ?? {}) as Record<string, unknown>;
-      const { files: _files, ...publicMeasurements } = measurements;
+      const { files: _files, tree: _tree, snippets: _snippets, sourceItems: _items, ...publicMeasurements } =
+        measurements;
+      const canonicalRepo =
+        typeof publicMeasurements.canonicalRepo === "string" &&
+        /^[^/\s]+\/[^/\s]+$/.test(publicMeasurements.canonicalRepo.trim())
+          ? publicMeasurements.canonicalRepo.trim()
+          : null;
       return {
         id: row.id,
         passed: true,
         targetKey: row.target_key ?? row.targetKey ?? null,
         requirementId: row.requirement_id ?? row.requirementId ?? null,
-        measurements: publicMeasurements,
+        measurements: {
+          ...publicMeasurements,
+          ...(canonicalRepo ? { repoUrl: `https://github.com/${canonicalRepo}` } : {}),
+        },
       };
     });
   const items = (input.items ?? []).slice(0, 80).map((item) => ({
@@ -448,6 +458,15 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     mime: item.mime,
     measurements: item.measurements ?? {},
   }));
+  const documents = (input.documents ?? []).slice(0, 60).map((raw) => {
+    const row = (raw ?? {}) as Record<string, any>;
+    return {
+      docId: row.doc_id ?? row.docId ?? null,
+      url: row.final_url ?? row.url_key ?? null,
+      title: typeof row.title === "string" ? row.title.slice(0, 200) : null,
+      pageType: row.page_type ?? row.pageType ?? null,
+    };
+  });
   const allowedUrlSet = new Set<string>();
   const addAllowedUrl = (value: unknown) => {
     if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
@@ -456,12 +475,16 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   };
   for (const p of probes) {
     const m = p.measurements as Record<string, unknown>;
-    for (const k of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl"]) addAllowedUrl(m[k]);
+    for (const k of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl", "htmlUrl", "repoUrl"])
+      addAllowedUrl(m[k]);
   }
   for (const it of items) {
     addAllowedUrl(it.sourceUrl);
     addAllowedUrl(it.finalUrl);
     addAllowedUrl(it.landingUrl);
+  }
+  for (const doc of documents) {
+    addAllowedUrl(doc.url);
   }
   for (const ev of evidence) {
     if (ev.docId || ev.probeId) {
@@ -469,7 +492,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       addAllowedUrl(src?.ref);
     }
   }
-  const allowedUrls = [...allowedUrlSet].slice(0, 80);
+  const allowedUrls = [...allowedUrlSet].slice(0, 100);
   const payload = {
     contract: {
       question: input.contract.question,
@@ -483,6 +506,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     evidence,
     probes,
     items,
+    documents,
     allowedUrls,
     narrative: input.narrative ? input.narrative.slice(0, 12000) : null,
   };

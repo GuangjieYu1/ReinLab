@@ -400,7 +400,7 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
         tag: "exam_archive",
       },
     ],
-    budget: { rounds: 4, minutes: 20, maxConcurrent: 4, maxCny: 6 },
+    budget: { rounds: 4, minutes: 20, maxConcurrent: 4, maxCny: 12 },
     deliverySchema: curriculumDeliverySchema(),
   };
   return validateSwarmContract(raw);

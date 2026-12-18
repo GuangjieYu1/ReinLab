@@ -124,6 +124,7 @@ export type DeliveryRuntime = {
     evidence: unknown[];
     probes: unknown[];
     items?: EvidencePackItem[];
+    documents?: unknown[];
     narrative: string | null;
   }) => Promise<{ data: SwarmJson; bindings?: unknown[] } | null>;
   spendGuard?: {
@@ -1769,10 +1770,13 @@ export async function buildContractResult(
     }
     for (const probe of context.probes) {
       const m = probe.measurements;
-      for (const key of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl"]) {
+      for (const key of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl", "htmlUrl", "repoUrl"]) {
         const value = m[key];
         if (typeof value === "string")
           for (const url of matchedUrls(value)) credentialUrls.add(url);
+      }
+      if (typeof m.canonicalRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.canonicalRepo.trim())) {
+        credentialUrls.add(tryNormalizeUrlValue(`https://github.com/${m.canonicalRepo.trim()}`));
       }
       if (isCoordinatePair(m.wgs84)) credentialCoords.push(m.wgs84 as [number, number]);
       if (isCoordinatePair(m.rawCoords)) credentialCoords.push(m.rawCoords as [number, number]);
@@ -1827,6 +1831,19 @@ export async function buildContractResult(
           }
         }
       }
+    }
+  }
+  // 本次运行宿主实际抓取并落盘到 swarm_document 的页面均属一手观测凭证；避免收尾抽取器
+  // 引用已抓到的名校课程页/代码仓却因未建 swarm_claim 而被误判为「无凭证 URL」。
+  const runDocs = (
+    await client.query(
+      `select url_key, final_url from swarm_document where account_id=$1 and run_id=$2 limit 200`,
+      [cut.account, cut.runId],
+    )
+  ).rows as Array<{ url_key?: string; final_url?: string }>;
+  for (const doc of runDocs) {
+    for (const raw of [doc.url_key, doc.final_url]) {
+      if (typeof raw === "string") for (const url of matchedUrls(raw)) credentialUrls.add(url);
     }
   }
   for (const forbiddenPointer of forbidden) {
@@ -2371,10 +2388,18 @@ export async function maybeExtractDeliveryBeforeFreeze(
       [account, runId],
     )
   ).rows;
+  const docRows = (
+    await client.query(
+      `select doc_id, url_key, final_url, page_type, title
+         from swarm_document where account_id=$1 and run_id=$2
+        order by doc_id asc limit 60`,
+      [account, runId],
+    )
+  ).rows;
   const narrative =
     typeof row.narrative === "string" && row.narrative.trim() ? row.narrative : null;
   const hasPassedAsset = probeRows.some((probe) => probe.passed === true);
-  if (!claimRows.length && !narrative && !hasPassedAsset) return false;
+  if (!claimRows.length && !narrative && !hasPassedAsset && !docRows.length) return false;
 
   const markerRoot = { ...root, autoExtracted: true };
   let extractedData: SwarmJson | null = null;
@@ -2407,6 +2432,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
         evidence: evidenceRows,
         probes: probeRows,
         items,
+        documents: docRows,
         narrative,
       }),
       timeoutMs,

@@ -48,7 +48,7 @@ function estimateOpenAiReservation(
   const inputTokensUpper = Math.ceil(body.length / 3) + 1500;
   const outputTokens =
     Number.isSafeInteger(outputTokensUpper) && outputTokensUpper > 0
-      ? outputTokensUpper
+      ? Math.min(outputTokensUpper, MAX_OUTPUT_TOKENS_FALLBACK)
       : MAX_OUTPUT_TOKENS_FALLBACK;
   if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.output))
     return { reservedCny: null, inputTokensUpper, outputTokensUpper: outputTokens };

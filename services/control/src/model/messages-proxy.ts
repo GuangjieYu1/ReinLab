@@ -68,8 +68,10 @@ export type ModelSpendGuard = {
 };
 
 const MAX_OUTPUT_TOKENS_FALLBACK = 4096;
+/** 单次预留输出上限：按单轮真实上限 4096 预留，避免 6 路并发按 32768 叠加虚高预留而在实际只花 40% 时提前触发 402；结算仍严格按真实 usage 计费。 */
+const MAX_OUTPUT_TOKENS_RESERVE_CAP = 4096;
 
-/** 转发前保守估上界：输入按字符数折算 + 固定余量，输出按本次请求声明的最大输出。 */
+/** 转发前保守估上界：输入按字符数折算 + 固定余量，输出按本次请求声明与预留上限取较小值。 */
 function estimateModelReservation(
   price: { input: number; output: number; cacheRead: number | null } | null,
   body: string,
@@ -78,7 +80,7 @@ function estimateModelReservation(
   const inputTokensUpper = Math.ceil(body.length / 3) + 1500;
   const outputTokensUpper =
     Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0
-      ? maxOutputTokens
+      ? Math.min(maxOutputTokens, MAX_OUTPUT_TOKENS_RESERVE_CAP)
       : MAX_OUTPUT_TOKENS_FALLBACK;
   if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.output))
     return { reservedCny: null, inputTokensUpper, outputTokensUpper };

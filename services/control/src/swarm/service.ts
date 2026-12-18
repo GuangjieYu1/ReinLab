@@ -167,6 +167,7 @@ export type SwarmDeps = {
     evidence: unknown[];
     probes: unknown[];
     items?: import("@reinlab/contracts").EvidencePackItem[];
+    documents?: unknown[];
     narrative: string | null;
   }) => Promise<{ data: import("@reinlab/contracts").SwarmJson; bindings?: unknown[] } | null>;
   /** 费用预留/结算守卫（与模型代理同一个 guard）。 */

@@ -880,7 +880,7 @@ export class SensingBus {
     taskId?: string | null;
     routeId?: string | null;
   }): Promise<{ id: string; observedAt: string }> {
-    const id = input.id ?? randomUUID();
+    let id = input.id ?? randomUUID();
     const observedAt = new Date(this.deps.now?.() ?? Date.now()).toISOString();
     await this.deps.database.withAccount(this.context.account, async (client) => {
       const run = await client
@@ -898,11 +898,13 @@ export class SensingBus {
         taskId: input.taskId ?? input.details.taskId ?? this.context.taskId ?? null,
         routeId: input.routeId ?? input.details.routeId ?? this.context.routeId ?? null,
       };
-      await client.query(
+      const inserted = await client.query(
         `insert into swarm_receipt (
            account_id, run_id, id, member, session_id, task_id, route_id, parent_id,
            op, normalized_key, doc_id, observed_at, details, call_key
-         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::jsonb,$14)`,
+         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::jsonb,$14)
+         on conflict (account_id, run_id, call_key) where call_key is not null do nothing
+         returning id`,
         [
           this.context.account,
           this.context.run,
@@ -920,6 +922,16 @@ export class SensingBus {
           input.callKey ?? null,
         ],
       );
+      if (!inserted.rowCount && input.callKey) {
+        const prev = await client.query(
+          `select id, observed_at from swarm_receipt
+            where account_id=$1 and run_id=$2 and call_key=$3 limit 1`,
+          [this.context.account, this.context.run, input.callKey],
+        );
+        if (prev.rows[0]?.id) {
+          id = String(prev.rows[0].id);
+        }
+      }
     });
     return { id, observedAt };
   }
