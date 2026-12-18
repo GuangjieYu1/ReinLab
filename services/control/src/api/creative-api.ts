@@ -46,6 +46,15 @@ import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
 import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, importPlaceBlenderScene, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
 import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
+import {
+  applyLoreResearchDelegation,
+  applyPlaceScoutDelegation,
+  listCreativeSwarmDelegations,
+  startCreativeLoreResearchSwarm,
+  startCreativePlaceScoutSwarm,
+  type EvidencePackReader,
+} from '../creative/swarm-bridge';
+import { getDelegation } from '../swarm/delegation';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
@@ -131,6 +140,10 @@ export type CreativeApiOptions = {
   vault?: CompanionVaultDeps;
   /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
   settings?: import('../settings/service').SettingsDeps;
+  /** Swarm v2 通用群研底座依赖（创作台 Phase B 接入，不改动底座代码）。 */
+  swarm?: import('../swarm/service').SwarmService;
+  swarmDriver?: import('../swarm/driver').SwarmDriver;
+  evidencePack?: EvidencePackReader;
 };
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
@@ -1397,6 +1410,166 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
       account: c.get('accountId'),
       dossier: c.req.param('dossierId'),
       refId: c.req.param('refId'),
+    });
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  // ── Swarm v2 Phase B：创作台采景与考据接入（54a §4）──────────
+  const requireCreativeSwarm = () => {
+    if (!options.swarm) {
+      throw new ApiFailure('SWARM_UNAVAILABLE', 503, '本机群研 v2 服务未启用。');
+    }
+    return {
+      db: database,
+      swarm: options.swarm,
+      ...(options.swarmDriver ? { driver: options.swarmDriver } : {}),
+      ...(options.evidencePack ? { evidencePack: options.evidencePack } : {}),
+      ...(options.vault?.download ? { download: options.vault.download } : {}),
+      ...(options.vault?.downloadFn ? { downloadFn: options.vault.downloadFn } : {}),
+      ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+    };
+  };
+
+  const PlaceScoutSwarmBody = z
+    .object({
+      mode: z.enum(['discovery', 'supplement']).optional(),
+      placeIds: z.array(z.string().min(1).max(80)).max(30).optional(),
+      query: z.string().max(200).optional(),
+      spaceType: z.enum(['indoor', 'outdoor', 'mixed']).optional(),
+      missingAngles: z.array(z.string().min(1).max(120)).max(16).optional(),
+      includeVideo: z.boolean().optional(),
+      maxImagesPerPlace: z.number().int().min(4).max(16).optional(),
+      maxCny: z.number().min(0.5).max(50).optional(),
+      rounds: z.number().int().min(2).max(8).optional(),
+      minutes: z.number().int().min(5).max(45).optional(),
+      idempotencyKey: z.string().min(1).max(160).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/swarm/place-scout', async (c) => {
+    const parsed = PlaceScoutSwarmBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '实景采景群研参数不符合要求。');
+    const started = await startCreativePlaceScoutSwarm(requireCreativeSwarm(), {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
+      ...(parsed.data.placeIds !== undefined ? { placeIds: parsed.data.placeIds } : {}),
+      ...(parsed.data.query !== undefined ? { query: parsed.data.query } : {}),
+      ...(parsed.data.spaceType !== undefined ? { spaceType: parsed.data.spaceType } : {}),
+      ...(parsed.data.missingAngles !== undefined ? { missingAngles: parsed.data.missingAngles } : {}),
+      ...(parsed.data.includeVideo !== undefined ? { includeVideo: parsed.data.includeVideo } : {}),
+      ...(parsed.data.maxImagesPerPlace !== undefined ? { maxImagesPerPlace: parsed.data.maxImagesPerPlace } : {}),
+      ...(parsed.data.maxCny !== undefined ? { maxCny: parsed.data.maxCny } : {}),
+      ...(parsed.data.rounds !== undefined ? { rounds: parsed.data.rounds } : {}),
+      ...(parsed.data.minutes !== undefined ? { minutes: parsed.data.minutes } : {}),
+      ...(parsed.data.idempotencyKey !== undefined ? { idempotencyKey: parsed.data.idempotencyKey } : {}),
+    });
+    return c.json(started as unknown as Record<string, unknown>, 201);
+  });
+
+  const LoreTargetBody = z
+    .object({
+      targetId: z.string().min(1).max(120),
+      label: z.string().min(1).max(200),
+      era: z.string().max(120).optional(),
+      region: z.string().max(120).optional(),
+      genre: z.string().max(120).optional(),
+      draftClaims: z.array(z.string().min(1).max(500)).max(30).optional(),
+      existingLook: z.string().max(1000).optional(),
+      placeName: z.string().max(200).optional(),
+    })
+    .strict();
+
+  const LoreResearchSwarmBody = z
+    .object({
+      mode: z.enum(['discovery', 'audit']),
+      question: z.string().max(1000).optional(),
+      era: z.string().max(120).optional(),
+      region: z.string().max(120).optional(),
+      genre: z.string().max(120).optional(),
+      entityIds: z.array(z.string().min(1).max(80)).max(20).optional(),
+      targets: z.array(LoreTargetBody).max(20).optional(),
+      draftClaims: z.array(z.string().min(1).max(500)).max(30).optional(),
+      maxCny: z.number().min(0.5).max(30).optional(),
+      rounds: z.number().int().min(2).max(6).optional(),
+      minutes: z.number().int().min(5).max(30).optional(),
+      idempotencyKey: z.string().min(1).max(160).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/swarm/lore-research', async (c) => {
+    const parsed = LoreResearchSwarmBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '服化道/馆藏考据群研参数不符合要求。');
+    const started = await startCreativeLoreResearchSwarm(requireCreativeSwarm(), {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      mode: parsed.data.mode,
+      ...(parsed.data.question !== undefined ? { question: parsed.data.question } : {}),
+      ...(parsed.data.era !== undefined ? { era: parsed.data.era } : {}),
+      ...(parsed.data.region !== undefined ? { region: parsed.data.region } : {}),
+      ...(parsed.data.genre !== undefined ? { genre: parsed.data.genre } : {}),
+      ...(parsed.data.entityIds !== undefined ? { entityIds: parsed.data.entityIds } : {}),
+      ...(parsed.data.targets !== undefined ? { targets: parsed.data.targets } : {}),
+      ...(parsed.data.draftClaims !== undefined ? { draftClaims: parsed.data.draftClaims } : {}),
+      ...(parsed.data.maxCny !== undefined ? { maxCny: parsed.data.maxCny } : {}),
+      ...(parsed.data.rounds !== undefined ? { rounds: parsed.data.rounds } : {}),
+      ...(parsed.data.minutes !== undefined ? { minutes: parsed.data.minutes } : {}),
+      ...(parsed.data.idempotencyKey !== undefined ? { idempotencyKey: parsed.data.idempotencyKey } : {}),
+    });
+    return c.json(started as unknown as Record<string, unknown>, 201);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/swarm/delegations', async (c) => {
+    const result = await listCreativeSwarmDelegations(
+      requireCreativeSwarm(),
+      c.get('accountId'),
+      c.req.param('dossierId'),
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const ApplySwarmBody = z
+    .object({
+      scenario: z.enum(['creative.place_scout', 'creative.lore_research']).optional(),
+      overwriteRoom: z.boolean().optional(),
+      overwriteGeo: z.boolean().optional(),
+      relayVideos: z.boolean().optional(),
+      applyLook: z.boolean().optional(),
+      version: z.number().int().positive().optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/swarm/delegations/:delegationId/apply', async (c) => {
+    const parsed = ApplySwarmBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '回写群研成果参数不符合要求。');
+    const deps = requireCreativeSwarm();
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const delegationId = c.req.param('delegationId');
+    let scenario = parsed.data.scenario;
+    if (!scenario) {
+      const view = await getDelegation(database, account, delegationId);
+      const ctx = (view.request as { contract?: { context?: { scenario?: unknown } } } | null)?.contract?.context;
+      scenario = ctx?.scenario === 'creative.lore_research' ? 'creative.lore_research' : 'creative.place_scout';
+    }
+    if (scenario === 'creative.lore_research') {
+      const result = await applyLoreResearchDelegation(deps, {
+        account,
+        dossier,
+        delegationId,
+        ...(parsed.data.applyLook !== undefined ? { applyLook: parsed.data.applyLook } : {}),
+        ...(parsed.data.version !== undefined ? { version: parsed.data.version } : {}),
+      });
+      return c.json(result as unknown as Record<string, unknown>);
+    }
+    const result = await applyPlaceScoutDelegation(deps, {
+      account,
+      dossier,
+      delegationId,
+      ...(parsed.data.overwriteRoom !== undefined ? { overwriteRoom: parsed.data.overwriteRoom } : {}),
+      ...(parsed.data.overwriteGeo !== undefined ? { overwriteGeo: parsed.data.overwriteGeo } : {}),
+      ...(parsed.data.relayVideos !== undefined ? { relayVideos: parsed.data.relayVideos } : {}),
+      ...(parsed.data.version !== undefined ? { version: parsed.data.version } : {}),
     });
     return c.json(result as unknown as Record<string, unknown>);
   });

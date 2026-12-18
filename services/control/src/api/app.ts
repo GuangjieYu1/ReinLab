@@ -302,6 +302,17 @@ export async function createApp(options: {
     pdfFontFile: options.pdfFontFile,
     offlineFetch: options.offlineFetch,
   });
+  const swarmDriver = options.swarm
+    ? (options.swarmDriver ??
+      new SwarmDriver({
+        db: database,
+        listAccounts: () => [...touchedAccounts],
+        onExecuteAction: (action) => options.swarm!.executeDriverAction(action),
+        ...(options.kernel ? { isLive: (runId: string) => options.kernel!.isLive(runId) } : {}),
+        onActionFailed: (action, error, kind) =>
+          options.swarm!.onDriverActionFailed(action, error, kind),
+      }))
+    : undefined;
   // 49：04 素材 / 出图 / 出片共用同一套依赖；没配某项时工具自己说人话不可用。
   const kimodoRunner = options.creativeVault?.kimodoRunner ?? sharedKimodoRunner();
   const vaultMirrorRoot = mirrorRootOf(options.creativeVault?.mirrorRoot);
@@ -319,6 +330,8 @@ export async function createApp(options: {
     ...(options.video ? { video: options.video } : {}),
     ...(options.settings ? { settings: options.settings } : {}),
     ...(kimodoRunner ? { kimodoRunner } : {}),
+    ...(options.swarm ? { swarm: options.swarm } : {}),
+    ...(swarmDriver ? { swarmDriver } : {}),
   };
   registerVaultApi(app, database, {
     ...(options.imageProvider ? { imageProvider: options.imageProvider } : {}),
@@ -341,6 +354,8 @@ export async function createApp(options: {
     ...(options.creativeAssistant ? { assistant: options.creativeAssistant } : {}),
     ...(options.kernel ? { kernel: options.kernel } : {}),
     ...(options.settings ? { settings: options.settings } : {}),
+    ...(options.swarm ? { swarm: options.swarm } : {}),
+    ...(swarmDriver ? { swarmDriver } : {}),
     vault: companionVault,
   });
   app.post("/v1/approvals/:id/decide", async (c) => {
@@ -406,18 +421,7 @@ export async function createApp(options: {
         : {}),
     });
   let exploreSwarm: import("./delegation-api").ExploreSwarmBridge | undefined;
-  if (options.swarm) {
-    // 未显式注入驱动时也挂一个不自动轮询的实例：接单/确认/干预后 tick 一拍照样生效。
-    const swarmDriver =
-      options.swarmDriver ??
-      new SwarmDriver({
-        db: database,
-        listAccounts: () => [...touchedAccounts],
-        onExecuteAction: (action) => options.swarm!.executeDriverAction(action),
-        ...(options.kernel ? { isLive: (runId: string) => options.kernel!.isLive(runId) } : {}),
-        onActionFailed: (action, error, kind) =>
-          options.swarm!.onDriverActionFailed(action, error, kind),
-      });
+  if (options.swarm && swarmDriver) {
     registerSwarmApi(app, {
       db: database,
       swarm: options.swarm,

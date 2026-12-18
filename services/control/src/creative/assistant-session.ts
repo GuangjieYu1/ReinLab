@@ -1107,16 +1107,21 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
   {
     name: 'scout_real_location',
     description:
-      'PRD 52：派群研按地点并行搜索真实建筑/展厅的公开实拍图片（可选 Bilibili 公开视频或粘贴视频链接抽帧），并按地点自动归类落入 01 实景参考墙供 Blender 建景和 Seedance 出片参照。默认 maxCostCny=0（免费搜图+按地名归类），需要 VLM 视觉精分时传 maxCostCny>0。',
+      'PRD 52 / 54a：派群研按地点并行搜索真实建筑/展厅的公开实拍图片、有效漫游视频、地理坐标与建筑尺度；支持走 Swarm v2 底座（engine="swarm_v2"，复用社媒总线/高德 POI/机械探针与 Evidence Pack，完成后传 applyDelegationId 直接零外网重抓回写入厅）或轻量采景（默认 maxCostCny=0）。',
     input_schema: {
       type: 'object',
       properties: {
+        engine: { type: 'string', enum: ['auto', 'swarm_v2', 'legacy'], description: '可选：swarm_v2 走群研 v2 底座（推荐多视角深度采景与缺视角补采）；legacy 走轻量快搜' },
+        mode: { type: 'string', enum: ['discovery', 'supplement'], description: 'Swarm v2 模式：discovery（全量采景）或 supplement（VGGT 缺视角补采）' },
+        missingAngles: { type: 'array', items: { type: 'string' }, description: 'supplement 模式必填/可选：缺失视角列表（如 mezzanine_overlook / wide_panorama）' },
+        spaceType: { type: 'string', enum: ['indoor', 'outdoor', 'mixed'], description: '可选：空间类型提示' },
+        applyDelegationId: { type: 'string', description: '可选：已完成 Swarm v2 委托的 delegationId，直接从本机 Evidence Pack 流式回写入厅' },
         query: { type: 'string', description: '可选：补充检索关键词（如「天津国家海洋博物馆」）' },
         placeIds: { type: 'array', items: { type: 'string' }, description: '可选：只采集指定地点 ID；不填则采全世界地点' },
-        includeVideo: { type: 'boolean', description: '可选：是否同时搜索公开视频并抽帧，默认 false' },
+        includeVideo: { type: 'boolean', description: '可选：是否同时核验/接力抽取公开视频关键帧，默认 false' },
         videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
-        maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，最多 20）' },
-        maxCostCny: { type: 'number', description: 'VLM 视觉归类预算上限（元），默认 0 表示免费降级归类' },
+        maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，Swarm v2 最多 16）' },
+        maxCostCny: { type: 'number', description: '预算上限（元）' },
       },
       additionalProperties: false,
     },

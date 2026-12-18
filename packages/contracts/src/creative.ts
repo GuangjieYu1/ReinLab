@@ -1011,6 +1011,12 @@ export type PlaceRefMedia = {
   architectureNotes?: string;
   width?: number;
   height?: number;
+  /** Swarm v2 Evidence Pack 归档原件的 SHA-256（跨次去重用）。 */
+  sha256?: string;
+  /** Swarm v2 Evidence Pack 证据/条目 ID（溯源用）。 */
+  evidenceId?: string;
+  /** 视角角色标签（如 panorama / eye_level / mezzanine / detail / floorplan / walkthrough_video）。 */
+  role?: string;
   createdAt: string;
   originMediaName?: string;
 };
