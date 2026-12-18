@@ -457,12 +457,20 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_swarm_delegate",
         description:
-          "直接从对话启动或查询「群研调研」（轻量 3 路并行调研：官方规则与国内气象 / 实拍机位与可抓取实景图 / 坐标与光影几何，和页面左侧「+ 群研找机位」按钮走同一条链路）。当用户明确要求「交给群研查/核实有没有关门、收费、差评或深度找机位」时传 action:'start' 与 question；要查看进度、结论或导演简报时传 action:'status'。",
+          "以 Swarm v2 声明式自主契约（免澄清直跑 + Evidence Pack 本地留图 + WGS84 坐标）启动或查询探索台群研，支持 3 种模式：discovery（深度找机位，含 weatherFallback 室内/背风备选）、audit（按 stopId 对已有停留点逐点体检：开放/门票/停演/限制/坐标/受光）、supplement（针对缺图/缺坐标/缺备选的指定 stopIds 定点补齐）。查分路进度与结构化交付结果时传 action:'status'。",
         parameters: {
-          action: { type: "string", description: "start（启动群研，默认）| status（查询当前档案群研进度与结论）。" },
-          question: { type: "string", description: "action='start' 时必填：要群研核实或深度调研的问题。" },
-          background: { type: "string", description: "可选补充背景（服务端会自动附带当前目的地、日期、模特、器材与已有停留点）。" },
-          expected: { type: "string", description: "可选期望产出，例如「逐点核实冬季是否关门、收费、最近差评与备选」。" },
+          action: { type: "string", description: "start（启动群研 v2，默认）| status（查询分路进度与交付结果）。" },
+          mode: { type: "string", description: "discovery（找机位，默认）| audit（逐点体检）| supplement（缺项补齐）。" },
+          question: { type: "string", description: "调研问题（discovery 时必填；audit / supplement 可省，由服务端按目标停留点自动生成）。" },
+          stopIds: { type: "array", items: { type: "string" }, description: "audit / supplement 可选：指定要体检或补齐的停留点 id 列表（省略则自动选全部或有缺项的点）。" },
+          missingDimensions: {
+            type: "array",
+            items: { type: "string" },
+            description: "supplement 可选：指定缺项维度，枚举 real_spot_photos | spot_geo_coords | light_and_facing | bad_weather_fallback | rules_and_access。",
+          },
+          weatherFallback: { type: "boolean", description: "discovery 可选：true 表示专门找雨雪/大风室内或背风备选机位。" },
+          background: { type: "string", description: "可选补充背景（服务端会自动带入当前 ExplorePlan 的目的地、日期、模特、器材与已有停留点）。" },
+          expected: { type: "string", description: "可选期望产出补充说明。" },
           constraints: { type: "string", description: "可选约束条件。" },
           delegationId: { type: "string", description: "action='status' 时可选：只查某一条委托。" },
         },

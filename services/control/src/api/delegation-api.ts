@@ -26,6 +26,16 @@ import {
   normalizeExploreSwarmBrief,
   type ExploreSwarmBrief,
 } from "../explore/swarm-brief";
+import {
+  applyContractResultToExplorePlan,
+  buildExploreSwarmContract,
+  extractBriefFromContractResult,
+  formatExplorePlanSummary,
+  type ExploreSupplementDimension,
+  type ExploreSwarmBriefV2,
+  type ExploreSwarmMode,
+} from "../explore/swarm-contract";
+import { readManifest } from "../swarm/archive";
 
 const EXPLORE_NUDGE_PROMPT =
   "需求已在探索台全部确认完毕，请不要再追问，现在立刻调用计划工具提交结构化研究计划，我们马上确认放行开始多路检索。";
@@ -63,12 +73,23 @@ export type ExploreSwarmBridge = {
   start: (input: {
     account: string;
     dossierId: string;
-    question: string;
+    question?: string;
+    mode?: ExploreSwarmMode;
+    stopIds?: string[];
+    missingDimensions?: ExploreSupplementDimension[];
+    weatherFallback?: boolean;
     background?: string;
     expected?: string;
     constraints?: string;
     idempotencyKey?: string;
-  }) => Promise<{ delegationId: string; researchDossierId: string; runId: string; state: string }>;
+  }) => Promise<{
+    delegationId: string;
+    researchDossierId: string;
+    runId: string;
+    state: string;
+    driverVersion?: number;
+    mode?: ExploreSwarmMode;
+  }>;
   status: (input: { account: string; dossierId: string; delegationId?: string }) => Promise<{
     items: Array<{
       id: string;
@@ -77,10 +98,17 @@ export type ExploreSwarmBridge = {
       runId: string | null;
       researchDossierId: string | null;
       createdAt: string;
+      driverVersion?: number;
+      mode?: ExploreSwarmMode | null;
+      lanes?: import("@reinlab/contracts").Lane[];
+      targetsExamined?: number;
+      targetsMet?: number;
+      targetsTotal?: number;
+      archiveState?: "pending" | "published" | "failed";
       claimsCount?: number;
       evidenceCount?: number;
       runState?: string | null;
-      brief?: ExploreSwarmBrief | null;
+      brief?: ExploreSwarmBriefV2 | null;
       reportExcerpt?: string | null;
     }>;
   }>;
@@ -115,30 +143,22 @@ export function registerDelegationApi(
   };
   const buildPlanSummary = async (account: string, dossierId: string): Promise<string> => {
     try {
-      const bundle = await db.withAccountSnapshot(account, (client) => readPlan(client, account, dossierId));
-      const p = bundle.plan;
-      const lines: string[] = [];
-      if (p.destination?.name) lines.push(`目的地：${p.destination.name}`);
-      if (p.days?.length) lines.push(`拍摄日期：${p.days.join("、")}`);
-      const subject = p.subjects?.[0];
-      if (subject) {
-        const meta = [subject.name, subject.heightCm ? `${subject.heightCm}cm` : "", subject.styleNotes ?? ""]
-          .filter(Boolean)
-          .join(" / ");
-        if (meta) lines.push(`模特：${meta}`);
-      }
-      const gear = p.gear;
-      if (gear) {
-        const bodies = (gear.bodies ?? []).map((b) => b.name).join("、");
-        const lenses = (gear.lenses ?? []).map((l) => l.name).join("、");
-        if (bodies || lenses) lines.push(`器材：${[bodies, lenses].filter(Boolean).join(" + ")}`);
-      }
-      if (p.stops.length) {
-        lines.push(`当前已有停留点（避免重复）：${p.stops.map((s) => s.name).join("、")}`);
-      }
-      return lines.join("\n");
+      const bundle = await db.withAccount(account, (client) => readPlan(client, account, dossierId));
+      return formatExplorePlanSummary(bundle.plan);
     } catch {
       return "";
+    }
+  };
+  const contractModeOf = (req: Record<string, unknown> | null | undefined): ExploreSwarmMode | null => {
+    const mode = (req?.contract as { mode?: unknown } | undefined)?.mode;
+    return mode === "discovery" || mode === "audit" || mode === "supplement" ? mode : null;
+  };
+  const stopNamesMap = async (account: string, dossierId: string): Promise<Map<string, string>> => {
+    try {
+      const bundle = await db.withAccount(account, (client) => readPlan(client, account, dossierId));
+      return new Map(bundle.plan.stops.map((s) => [s.id, s.name]));
+    } catch {
+      return new Map();
     }
   };
   const latestSwarmTranscript = async (account: string, runId: string): Promise<string> => {
@@ -455,6 +475,21 @@ export function registerDelegationApi(
       expected: z.string().max(2000).optional(),
       constraints: z.string().max(2000).optional(),
       contract: z.unknown().optional(),
+      exploreMode: z.enum(["discovery", "audit", "supplement"]).optional(),
+      stopIds: z.array(z.string().min(1).max(128)).max(20).optional(),
+      missingDimensions: z
+        .array(
+          z.enum([
+            "real_spot_photos",
+            "spot_geo_coords",
+            "light_and_facing",
+            "bad_weather_fallback",
+            "rules_and_access",
+          ]),
+        )
+        .max(8)
+        .optional(),
+      weatherFallback: z.boolean().optional(),
     })
     .strict();
 
@@ -477,10 +512,27 @@ export function registerDelegationApi(
         errors: [{ path: "fromBench", message: "fromBench 不在七台枚举内。" }],
       });
     const shape = Create.safeParse(rawBody);
-    const maybeContract =
+    let maybeContract =
       shape.success && shape.data.contract !== undefined
         ? validateSwarmContract(shape.data.contract)
         : undefined;
+    // 探索台指定 exploreMode（discovery / audit / supplement）时，服务端按最新 ExplorePlan 组装 v2 契约并走自主单事务直跑。
+    if (!maybeContract && shape.success && shape.data.fromBench === "exploration" && shape.data.exploreMode) {
+      const bundle = await db.withAccount(account, (client) =>
+        readPlan(client, account, shape.data.fromDossierId),
+      );
+      maybeContract = buildExploreSwarmContract({
+        plan: bundle.plan,
+        mode: shape.data.exploreMode,
+        question: shape.data.question,
+        background: shape.data.background,
+        expected: shape.data.expected,
+        constraints: shape.data.constraints,
+        stopIds: shape.data.stopIds,
+        missingDimensions: shape.data.missingDimensions,
+        weatherFallback: shape.data.weatherFallback,
+      });
+    }
     if (maybeContract && (maybeContract.interactionPolicy ?? "autonomous") !== "confirm_plan") {
       if (!key || !/^[-A-Za-z0-9_.:]{1,200}$/.test(key))
         throw new ApiFailure("IDEMPOTENCY_KEY_REQUIRED", 400, "写入请求需要有效的 Idempotency-Key。");
@@ -626,13 +678,17 @@ export function registerDelegationApi(
     const from = z.string().uuid().safeParse(c.req.query("fromDossierId"));
     if (!from.success) throw new ApiFailure("INVALID_INPUT", 400, "缺少有效的 fromDossierId。");
     const rows = await listDelegations(db, account, from.data);
-    // 读列表接口保持轻快：单次快照投影，驱动与刷卡交由后台 ensurePoller 异步串行执行，不拖慢 HTTP 请求。
+    const hasV2Published = rows.some((r) => (r.driverVersion ?? 0) >= 2 && Boolean(r.contractResult));
+    const stopNames = hasV2Published ? await stopNamesMap(account, from.data) : new Map<string, string>();
+    // 读列表接口保持轻快：单次只读快照投影，v2 直接透出 lanes / gapMatrix / contractResult 投影。
     const items = [];
     for (const item of rows) {
       if (!item.runId) {
         items.push(item);
         continue;
       }
+      const isV2 = (item.driverVersion ?? 0) >= 2;
+      const contractMode = contractModeOf(item.request);
       // 读接口只做只读快照，不启动任何驱动/poller，也不折算/推进运行。
       const snap = await swarm.snapshot(account, item.runId, { readOnly: true }).catch(() => null);
       const snapClaims = snap?.claims?.slice(0, 10).map((cl) => ({ id: cl.id, text: cl.text.slice(0, 220), status: cl.status })) ?? [];
@@ -641,13 +697,25 @@ export function registerDelegationApi(
         title: ev.source?.title ?? "",
         locator: ev.locator?.section ?? ev.locator?.quote?.slice(0, 80) ?? "",
       })) ?? [];
-      const existingBrief = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null;
+      const existingBrief: ExploreSwarmBriefV2 | null =
+        isV2 && item.contractResult
+          ? extractBriefFromContractResult({
+              contractResult: item.contractResult,
+              runId: item.runId,
+              mode: contractMode ?? undefined,
+              stopNamesById: stopNames,
+              claimsTotal: snap?.claims.length,
+              evidenceTotal: snap?.evidence.length,
+            })
+          : ((item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null);
       const hasTranscript =
-        snapClaims.length === 0 && !existingBrief && item.runId
+        !isV2 && snapClaims.length === 0 && !existingBrief && item.runId
           ? Boolean(await latestSwarmTranscript(account, item.runId))
           : false;
       items.push({
         ...item,
+        contractMode,
+        hasContractResult: Boolean(item.contractResult?.data),
         runState: snap?.run.state ?? item.runState ?? null,
         swarmState: snap?.run.state ?? item.runState ?? null,
         swarm: snap
@@ -676,17 +744,44 @@ export function registerDelegationApi(
     return c.json({ items });
   });
 
-  /** 综合全部群研结论 + 证据为探索台导演简报（参照课程台 normalizeScout）。 */
+  /** 综合全部群研结论 + 证据为探索台导演简报（v2 直接零 LLM 投影 ContractResult.data；旧 v1 沿用 normalizeExploreSwarmBrief）。 */
   app.post("/v1/delegations/:id/brief", async (c) => {
     const account = c.get("accountId");
     const id = z.string().uuid().safeParse(c.req.param("id"));
     if (!id.success) throw new ApiFailure("INVALID_INPUT", 400, "委托 id 不对。");
     const body = (await c.req.json().catch(() => ({}))) as { force?: unknown };
+    const item = await getDelegation(db, account, id.data);
+    if ((item.driverVersion ?? 0) >= 2) {
+      if (!item.runId || !item.contractResult?.data) {
+        throw new ApiFailure(
+          "BRIEF_NOT_READY",
+          409,
+          "群研 v2 契约交付尚未发布，请等待分路完成并归档 Evidence Pack 后再查看简报。",
+        );
+      }
+      const manifest = await readManifest({
+        account,
+        runId: item.runId,
+        version: item.contractResult.version,
+      }).catch(() => null);
+      const stopNames = await stopNamesMap(account, item.fromDossierId);
+      const snap = await swarm.snapshot(account, item.runId, { readOnly: true }).catch(() => null);
+      const brief = extractBriefFromContractResult({
+        contractResult: item.contractResult,
+        runId: item.runId,
+        mode: contractModeOf(item.request) ?? undefined,
+        manifest,
+        stopNamesById: stopNames,
+        claimsTotal: snap?.claims.length,
+        evidenceTotal: snap?.evidence.length,
+      });
+      return c.json({ brief });
+    }
     const brief = await ensureExploreBrief(account, id.data, Boolean(body?.force));
     return c.json({ brief });
   });
 
-  /** 一键把群研导演简报落图（支持替换现有停留点或追加），并自动抓实拍图挂到每个机位。 */
+  /** 一键把群研结果落图/应用补丁（v2 直接消费 ContractResult + 本机 Evidence Pack，零二次抓网；旧 v1 沿用 applyBriefToExplorePlan）。 */
   app.post("/v1/delegations/:id/apply-to-plan", async (c) => {
     const account = c.get("accountId");
     const id = z.string().uuid().safeParse(c.req.param("id"));
@@ -698,6 +793,57 @@ export function registerDelegationApi(
     const item = await getDelegation(db, account, id.data);
     if (item.fromBench !== "exploration") {
       throw new ApiFailure("DELEGATION_BENCH_MISMATCH", 400, "只有探索台委托支持一键落图。");
+    }
+    if ((item.driverVersion ?? 0) >= 2) {
+      if (!item.runId || !item.contractResult?.data) {
+        throw new ApiFailure(
+          "BRIEF_NOT_READY",
+          409,
+          "群研 v2 契约交付尚未发布，暂不能落图或应用补丁。",
+        );
+      }
+      const mode = contractModeOf(item.request) ?? undefined;
+      const manifest = await readManifest({
+        account,
+        runId: item.runId,
+        version: item.contractResult.version,
+      }).catch(() => null);
+      const stopNames = await stopNamesMap(account, item.fromDossierId);
+      const applied = await applyContractResultToExplorePlan({
+        db,
+        storage: extras?.exploreStorage,
+        account,
+        dossierId: item.fromDossierId,
+        runId: item.runId,
+        contractResult: item.contractResult,
+        mode,
+        replaceExisting: Boolean(body?.replaceExisting),
+      });
+      await decideDelegation(
+        db,
+        account,
+        id.data,
+        { decision: "adopt", ...(item.resultVersion ? { resultVersion: item.resultVersion } : {}) },
+        async (client, acct, dossier, text) => {
+          await noteToDossier(client, acct, dossier, text);
+        },
+      ).catch(() => undefined);
+      extras?.publishExplore?.(account, applied.outcome);
+      const brief = extractBriefFromContractResult({
+        contractResult: item.contractResult,
+        runId: item.runId,
+        mode,
+        manifest,
+        stopNamesById: stopNames,
+      });
+      return c.json({
+        brief,
+        addedSpots: applied.addedSpots,
+        updatedSpots: applied.updatedSpots,
+        photosSaved: applied.photosSaved,
+        sourceOnlyRefs: applied.sourceOnlyRefs,
+        revision: applied.outcome.revision,
+      });
     }
     const brief = await ensureExploreBrief(account, id.data, Boolean(body?.forceBrief));
     if (!brief.spots.length) {
@@ -725,6 +871,7 @@ export function registerDelegationApi(
     return c.json({
       brief,
       addedSpots: applied.addedSpots,
+      updatedSpots: 0,
       photosSaved: applied.photosSaved,
       sourceOnlyRefs: applied.sourceOnlyRefs,
       revision: applied.outcome.revision,
@@ -787,61 +934,88 @@ export function registerDelegationApi(
     });
   });
 
-  // 给探索台旅拍搭档（kernel-tools）直接复用：与页面「+ 群研找机位」按钮走同一套创建、自动放行、轮询与简报链路。
+  // 给探索台旅拍搭档（kernel-tools）直接复用：切到 SwarmContract v2 自主单事务直跑（支持 discovery / audit / supplement）。
   return {
     start: async (input) => {
-      const planSummary = await buildPlanSummary(input.account, input.dossierId);
+      const bundle = await db.withAccount(input.account, (client) =>
+        readPlan(client, input.account, input.dossierId),
+      );
+      const mode: ExploreSwarmMode = input.mode ?? "discovery";
+      const contract = buildExploreSwarmContract({
+        plan: bundle.plan,
+        mode,
+        question: input.question,
+        background: input.background,
+        expected: input.expected,
+        constraints: input.constraints,
+        stopIds: input.stopIds,
+        missingDimensions: input.missingDimensions,
+        weatherFallback: input.weatherFallback,
+      });
+      const planSummary = formatExplorePlanSummary(bundle.plan);
       const mergedBg = [planSummary, input.background?.trim()].filter(Boolean).join("\n\n");
-      const created = await createDelegation(
+      const rawKey = (input.idempotencyKey || `agent:${input.dossierId}:${Date.now()}`)
+        .replace(/[^-A-Za-z0-9_.:]/g, "_")
+        .slice(0, 180);
+      const dispatched = await dispatchDelegation(
         db,
         input.account,
         {
           fromBench: "exploration",
           fromDossierId: input.dossierId,
-          question: input.question,
+          question: contract.question,
           ...(mergedBg ? { background: mergedBg } : {}),
           materials: [],
           ...(input.expected ? { expected: input.expected } : {}),
           ...(input.constraints ? { constraints: input.constraints } : {}),
+          contract,
+          idempotencyKey: rawKey || `agent:${input.dossierId}:${Date.now()}`,
         },
-        input.idempotencyKey || `agent:${input.dossierId}:${Date.now()}`,
+        {
+          createDossier: async (client, acct, dossierInput) => {
+            const dossier = await createDossier(client, acct, dossierInput, "agent");
+            return { id: String(dossier.id) };
+          },
+          createRun: async (client, acct, runInput) => {
+            const created = await swarm.createRun(
+              client,
+              acct,
+              runInput.dossierId,
+              runInput.question,
+              {
+                contract: runInput.contract ?? contract,
+                autoPlan: true,
+                enqueueStart: false,
+              },
+            );
+            return { runId: created.runId };
+          },
+        },
       );
-      const confirmed = await confirmDelegation(
-        db,
-        input.account,
-        created.id,
-        async (researchDossierId, prompt, info, firstStart) => {
-          if (info?.runId) {
-            const started = await swarm.begin(input.account, info.runId, prompt, !firstStart);
-            return { runId: started.runId };
-          }
-          const started = await swarm.start(input.account, researchDossierId, prompt);
-          return { runId: started.runId };
-        },
-        async (client, acct, dossierInput) => {
-          const dossier = await createDossier(client, acct, dossierInput, "agent");
-          return { id: String(dossier.id) };
-        },
-      );
-      ensurePoller(input.account, created.id);
+      await extras?.driver?.tick?.().catch(() => undefined);
       return {
-        delegationId: created.id,
-        researchDossierId: confirmed.researchDossierId,
-        runId: confirmed.runId,
+        delegationId: dispatched.delegationId,
+        researchDossierId: dispatched.researchDossierId,
+        runId: dispatched.runId,
         state: "running",
+        driverVersion: 2,
+        mode,
       };
     },
     status: async (input) => {
       const all = await listDelegations(db, input.account, input.dossierId);
       const picked = input.delegationId ? all.filter((x) => x.id === input.delegationId) : all.slice(0, 5);
+      const stopNames = await stopNamesMap(input.account, input.dossierId);
       const items = await Promise.all(
         picked.map(async (item) => {
           let claimsCount: number | undefined;
           let evidenceCount: number | undefined;
-          let runState: string | null = null;
+          let runState: string | null = item.runState ?? null;
           let reportExcerpt: string | null = null;
+          const isV2 = (item.driverVersion ?? 0) >= 2;
+          const mode = contractModeOf(item.request);
           if (item.runId) {
-            const snap = await swarm.snapshot(input.account, item.runId).catch(() => null);
+            const snap = await swarm.snapshot(input.account, item.runId, { readOnly: true }).catch(() => null);
             if (snap) {
               claimsCount = snap.claims.length;
               evidenceCount = snap.evidence.length;
@@ -851,7 +1025,17 @@ export function registerDelegationApi(
               if (repText) reportExcerpt = repText.slice(0, 1200);
             }
           }
-          const brief = (item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null;
+          const brief: ExploreSwarmBriefV2 | null =
+            isV2 && item.contractResult && item.runId
+              ? extractBriefFromContractResult({
+                  contractResult: item.contractResult,
+                  runId: item.runId,
+                  mode: mode ?? undefined,
+                  stopNamesById: stopNames,
+                  claimsTotal: claimsCount,
+                  evidenceTotal: evidenceCount,
+                })
+              : ((item.result as { brief?: ExploreSwarmBrief } | null)?.brief ?? null);
           return {
             id: item.id,
             state: item.state,
@@ -859,6 +1043,13 @@ export function registerDelegationApi(
             runId: item.runId,
             researchDossierId: item.researchDossierId,
             createdAt: item.createdAt,
+            ...(item.driverVersion !== undefined ? { driverVersion: item.driverVersion } : {}),
+            ...(mode ? { mode } : {}),
+            ...(item.lanes ? { lanes: item.lanes } : {}),
+            ...(item.targetsExamined !== undefined ? { targetsExamined: item.targetsExamined } : {}),
+            ...(item.targetsMet !== undefined ? { targetsMet: item.targetsMet } : {}),
+            ...(item.targetsTotal !== undefined ? { targetsTotal: item.targetsTotal } : {}),
+            ...(item.archiveState ? { archiveState: item.archiveState } : {}),
             ...(claimsCount !== undefined ? { claimsCount } : {}),
             ...(evidenceCount !== undefined ? { evidenceCount } : {}),
             ...(runState ? { runState } : {}),

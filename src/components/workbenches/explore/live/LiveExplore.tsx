@@ -11,7 +11,13 @@ import type { Basemap, LngLat, PendingChange, PlanUsage, Profile, Stop, Viewport
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreViewing, type MapConfig, type Place, type ProbeOverlay } from './adapter';
 import { api, currentAccountId } from '../../../../data/research-live';
-import type { ApplyDelegationResult, ExploreSwarmBrief } from '../../../../data/delegation-live';
+import type {
+  ApplyDelegationResult,
+  DelegationLane,
+  ExploreSupplementDimension,
+  ExploreSwarmBrief,
+  ExploreSwarmMode,
+} from '../../../../data/delegation-live';
 import { planHasLocation, useExplore } from './state';
 import { buildViewing, viewingKind, viewingLabel } from './viewing';
 import LiveMap from './LiveMap';
@@ -39,8 +45,19 @@ const VIEWS: ExplorerViewDef[] = [
 const browserTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const FIELD: Record<string, string> = { name: '名称', kind: '类型', geometry: '位置', day: '日期', window: '时段', reason: '理由', facing: '朝向', focal: '焦段', detail: '细节', refs: '参考', subjectPoint: '模特站位', cameraHeightM: '相机离地高度', subjectHeightM: '模特受光高度', areaRef: '片区参考点' };
 
-/** 交给群研：问题 + 背景 + 期望产出 → 研究档案（研究台群研）。只有真实模式才传。 */
-export type DelegateFn = (question: string, background: string, opts?: { expected?: string; constraints?: string }) => Promise<{ delegationId?: string; researchDossierId: string; href: string }>;
+/** 交给群研（Swarm v2 声明式自主契约，支持 discovery / audit / supplement）。只有真实模式才传。 */
+export type DelegateFn = (
+  question: string,
+  background: string,
+  opts?: {
+    expected?: string;
+    constraints?: string;
+    exploreMode?: ExploreSwarmMode;
+    stopIds?: string[];
+    missingDimensions?: ExploreSupplementDimension[];
+    weatherFallback?: boolean;
+  },
+) => Promise<{ delegationId?: string; researchDossierId: string; href: string }>;
 export type DelegationSwarmStats = {
   state: string;
   phase?: string;
@@ -55,6 +72,14 @@ export type DelegationSummary = {
   state: 'awaiting_confirm' | 'running' | 'done';
   swarmState?: string | null;
   swarm?: DelegationSwarmStats | null;
+  driverVersion?: number;
+  contractMode?: ExploreSwarmMode | null;
+  hasContractResult?: boolean;
+  archiveState?: 'pending' | 'published' | 'failed';
+  lanes?: DelegationLane[];
+  targetsExamined?: number;
+  targetsMet?: number;
+  targetsTotal?: number;
   researchDossierId: string | null;
   runId: string | null;
   resultVersion: number;
@@ -84,10 +109,63 @@ const isDelegationActive = (item: DelegationSummary) => {
   return item.state === 'running';
 };
 
-const SWARM_SPOT_EXPECTED = '输出 4–5 个互补高出片机位：含精确地名与坐标（标明 WGS84/GCJ-02）、国内官方气象台（中央气象台/中国天气网）交叉核验、最佳光线与避风时段、适配手头焦段的参数与构图防穿帮要点、开放门票/三脚架/商拍限制（区分官方与经验，未查到直说），以及公开可抓取的实景参考图链接。';
+const SWARM_SPOT_EXPECTED = '输出 4–5 个互补高出片机位：含精确地名与 WGS84 坐标、国内官方气象台（中央气象台/中国天气网）交叉核验、最佳光线与避风时段、适配手头焦段的参数与构图防穿帮要点、开放门票/三脚架/商拍限制（区分官方与经验，未查到直说），以及由 Evidence Pack 本地归档的同机位高清实拍参考图。';
+const SWARM_MODE_LABEL: Record<ExploreSwarmMode, string> = {
+  discovery: '找机位',
+  audit: '逐点体检',
+  supplement: '缺项补齐',
+};
+const SUPPLEMENT_DIM_OPTIONS: { id: ExploreSupplementDimension; label: string }[] = [
+  { id: 'real_spot_photos', label: '补实拍图' },
+  { id: 'spot_geo_coords', label: '纠偏坐标' },
+  { id: 'light_and_facing', label: '补受光朝向' },
+  { id: 'bad_weather_fallback', label: '补雨雪备选' },
+  { id: 'rules_and_access', label: '查开放规则' },
+];
+const VERDICT_LABEL: Record<'ok' | 'adjust' | 'replace' | 'risk', string> = {
+  ok: '通过',
+  adjust: '需微调',
+  replace: '建议替换',
+  risk: '存在风险',
+};
+
+function formatV2LaneLine(item: DelegationSummary): string | null {
+  if ((item.driverVersion ?? 0) < 2) return null;
+  const lanes = item.lanes ?? [];
+  const modeTag = item.contractMode ? SWARM_MODE_LABEL[item.contractMode] : 'v2';
+  const metCount = lanes.filter(l => l.state === 'met').length;
+  const workingCount = lanes.filter(l => l.state === 'working' || l.state === 'checking').length;
+  const blockedCount = lanes.filter(l => l.state === 'blocked' || l.state === 'exhausted').length;
+  const parts: string[] = [`v2·${modeTag}`];
+  if (lanes.length > 0) {
+    parts.push(`分路 ${metCount}/${lanes.length} 完成`);
+    if (workingCount > 0) parts.push(`检索中 ${workingCount}`);
+    if (blockedCount > 0) parts.push(`受阻 ${blockedCount}`);
+  } else if (item.targetsTotal && item.targetsTotal > 0) {
+    parts.push(`目标 ${item.targetsMet ?? 0}/${item.targetsTotal} 达标`);
+  } else {
+    parts.push(item.archiveState === 'published' ? '证据包已归档' : '自主分路规划中');
+  }
+  const round = item.swarm?.round ?? 0;
+  if (round > 0) parts.push(`第 ${round} 轮`);
+  if (item.archiveState === 'published') parts.push('本地证据包就绪');
+  else if (item.swarm?.evidenceCount) parts.push(`证据 ${item.swarm.evidenceCount}`);
+  return parts.join(' · ');
+}
 
 export default function LiveExplore({ file, reduced, chrome, dossier, adapter, onDelegate, delegationApi }: BenchProps & { adapter: ExploreAdapter; onDelegate?: DelegateFn; delegationApi?: DelegationApi }) {
-  const [deleg, setDeleg] = useState<{ q: string; bg: string; expected: string; busy?: boolean; done?: string; err?: string } | null>(null);
+  const [deleg, setDeleg] = useState<{
+    mode: ExploreSwarmMode;
+    q: string;
+    bg: string;
+    expected: string;
+    stopIds: string[];
+    missingDimensions: ExploreSupplementDimension[];
+    weatherFallback?: boolean;
+    busy?: boolean;
+    done?: string;
+    err?: string;
+  } | null>(null);
   const [briefModal, setBriefModal] = useState<{
     item: DelegationSummary;
     brief: ExploreSwarmBrief | null;
@@ -133,8 +211,38 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [delegationApi]); // eslint-disable-line react-hooks/exhaustive-deps
-  // 参照课程台：有进行中的群研委托时，串行延迟 8 秒轮询（等上一次返回后再排下一次，绝不堆积占满浏览器 6 连接上限）。
+  // 活跃群研实时同步：v2 运行直连 SSE 事件流（收到分路/交付变化立即刷新），辅以 8 秒轻轮询兜底。
   const hasActiveDelegation = delegations.some(isDelegationActive);
+  const activeV2RunIds = useMemo(
+    () =>
+      delegations
+        .filter(d => (d.driverVersion ?? 0) >= 2 && d.runId && isDelegationActive(d))
+        .map(d => d.runId!)
+        .slice(0, 2)
+        .join(','),
+    [delegations],
+  );
+  useEffect(() => {
+    if (!delegationApi || !activeV2RunIds || typeof EventSource === 'undefined') return;
+    const sources: EventSource[] = [];
+    let debounce = 0;
+    const trigger = () => {
+      if (debounce) return;
+      debounce = window.setTimeout(() => {
+        debounce = 0;
+        if (!document.hidden) void refreshDelegations(true);
+      }, 900);
+    };
+    for (const runId of activeV2RunIds.split(',').filter(Boolean)) {
+      const es = new EventSource(`/backend/v1/swarm/runs/${encodeURIComponent(runId)}/stream`);
+      es.onmessage = () => trigger();
+      sources.push(es);
+    }
+    return () => {
+      if (debounce) window.clearTimeout(debounce);
+      for (const es of sources) es.close();
+    };
+  }, [delegationApi, activeV2RunIds]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!delegationApi || !hasActiveDelegation) return;
     let dead = false;
@@ -551,12 +659,43 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     ].join('\n');
   };
 
-  const openSwarmModal = (presetQ?: string) => {
+  const defaultQuestionForMode = (mode: ExploreSwarmMode, weatherFallback = false) => {
     const dest = plan?.destination?.name ?? '目的地';
-    const defaultQ = presetQ ?? (plan?.destination
-      ? `请深度调研「${dest}」适合近期人像与风景拍摄的 5 个高出片机位，给出准确地名/区域、最佳光线时段、机位优势与拍摄限制（附来源）。`
-      : '');
-    setDeleg({ q: defaultQ, bg: buildSwarmContext(), expected: SWARM_SPOT_EXPECTED });
+    if (mode === 'audit') {
+      return `请对「${dest}」当前计划里的停留点逐点体检：核实开放时间、门票预约、冬季停演或施工与拍摄限制，校验坐标与受光/迎风风险，输出可直接应用的 stopPatch 与备选建议。`;
+    }
+    if (mode === 'supplement') {
+      return `请针对「${dest}」当前计划中缺实拍图或待补齐的停留点，定点补齐同机位高清实拍图（本地 Evidence Pack 归档）、精确 WGS84 坐标与雨雪备选。`;
+    }
+    if (weatherFallback) {
+      return `请为「${dest}」找 4 个适合大风或雨雪天的室内/半室内高出片备选机位，给出精确 WGS84 坐标、开放限制与同机位实拍参考图。`;
+    }
+    return plan?.destination
+      ? `请深度调研「${dest}」适合近期人像与风景拍摄的 5 个高出片机位，给出精确 WGS84 坐标、最佳光线时段、国内官方气象核验、拍摄限制与同机位实拍参考图。`
+      : '';
+  };
+
+  const defaultStopIdsForMode = (mode: ExploreSwarmMode): string[] => {
+    const stops = plan?.stops ?? [];
+    if (mode === 'audit') return stops.map(s => s.id);
+    if (mode === 'supplement') {
+      const missing = stops.filter(s => (s.refs?.length ?? 0) === 0 || !s.detail?.fallback || !s.detail?.rules?.length);
+      return (missing.length ? missing : stops).slice(0, 6).map(s => s.id);
+    }
+    return [];
+  };
+
+  const openSwarmModal = (presetQ?: string, mode: ExploreSwarmMode = 'discovery') => {
+    const safeMode: ExploreSwarmMode = (mode === 'audit' || mode === 'supplement') && !(plan?.stops.length) ? 'discovery' : mode;
+    setDeleg({
+      mode: safeMode,
+      q: presetQ ?? defaultQuestionForMode(safeMode),
+      bg: buildSwarmContext(),
+      expected: SWARM_SPOT_EXPECTED,
+      stopIds: defaultStopIdsForMode(safeMode),
+      missingDimensions: ['real_spot_photos', 'spot_geo_coords'],
+      weatherFallback: false,
+    });
   };
 
   const openBriefModal = async (item: DelegationSummary, force = false) => {
@@ -585,8 +724,14 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         const res = await delegationApi.applyToPlan(item.id, { replaceExisting });
         await x.reload();
         setBriefModal(null);
+        const updated = res.updatedSpots ?? 0;
+        const fromPack = (item.driverVersion ?? 0) >= 2 ? '（本地证据包直写）' : '';
+        const actionSummary =
+          updated > 0
+            ? `已更新 ${updated} 个机位补丁${res.addedSpots > 0 ? ` · 新增 ${res.addedSpots} 个候选备选` : ''}`
+            : `已${replaceExisting ? '替换并落图' : '追加落图'} ${res.addedSpots} 个机位`;
         x.setNotice(
-          `已${replaceExisting ? '替换并落图' : '追加落图'} ${res.addedSpots} 个机位 · 自动带回 ${res.photosSaved} 张实拍参考图` +
+          `${actionSummary} · 写入 ${res.photosSaved} 张实拍参考图${fromPack}` +
           (res.sourceOnlyRefs > 0 ? `（另有 ${res.sourceOnlyRefs} 条仅来源链接）` : ''),
         );
         void refreshDelegations(true);
@@ -627,12 +772,17 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const swarmStateLabel = (item: DelegationSummary) => {
     const st = item.swarm?.state ?? item.swarmState ?? '';
     const claims = item.claims?.length ?? item.swarm?.claimsCount ?? 0;
+    const isV2 = (item.driverVersion ?? 0) >= 2;
     if (item.adopted) return '已采纳';
+    if (isV2 && item.hasContractResult && item.archiveState === 'published') return '交付就绪';
     if (st === 'failed' || st === 'cancelled') return '已中止';
-    if (SWARM_TERMINAL_STATES.has(st)) return claims > 0 ? '群研完成' : '已结束（无结论）';
-    if (st === 'awaiting_confirm') return '自动放行中…';
+    if (SWARM_TERMINAL_STATES.has(st)) {
+      if (isV2) return item.hasContractResult ? '交付完成' : '已结束（无交付）';
+      return claims > 0 ? '群研完成' : '已结束（无结论）';
+    }
+    if (st === 'awaiting_confirm') return isV2 ? '自主放行中…' : '自动放行中…';
     if (st === 'clarifying') return '立项规划中…';
-    if (st === 'finishing' || st === 'awaiting_review') return '正在收尾…';
+    if (st === 'finishing' || st === 'awaiting_review') return '归档交付中…';
     if (st === 'running' || st === 'near_limit') {
       const r = item.swarm?.round ?? 0;
       return r > 0 ? `群研中 · 第 ${r} 轮` : '群研检索中…';
@@ -645,7 +795,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const visibleDelegations = delegations.filter(d => !dismissedDelegs.has(d.id));
   const isStaleEmptyDeleg = (item: DelegationSummary) => {
     const hasClaims = (item.claims?.length ?? 0) > 0;
-    const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
+    const canBrief = Boolean(item.hasContractResult) || hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
     return !isDelegationActive(item) && !canBrief && !item.adopted;
   };
   const staleDelegIds = visibleDelegations.filter(isStaleEmptyDeleg).map(d => d.id);
@@ -675,30 +825,37 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
     </div> },
     ...(onDelegate && delegationApi ? [{ id: 'swarm', title: '群研调研', count: visibleDelegations.length, folded: !hasActiveDelegation, body: <div className="exl-swarm-box">
       <div className="exl-swarm-bar">
-        <button type="button" className="rh-btn" onClick={() => openSwarmModal()}>＋ 群研找机位</button>
+        <button type="button" className="rh-btn" onClick={() => openSwarmModal()}>＋ 发起群研</button>
         {staleDelegIds.length > 0 && <button type="button" className="dm-link" onClick={() => dismissDelegIds(staleDelegIds)}>清废记录 ({staleDelegIds.length})</button>}
         <button type="button" className="dm-link" disabled={delegLoading} onClick={() => refreshDelegations()}>{delegLoading ? '刷新中…' : hasActiveDelegation ? '实时同步中' : '刷新'}</button>
       </div>
       {visibleDelegations.length === 0
-        ? <p className="dm-empty">需要深挖小众机位、拍摄规定或光线实测时，交给研究台群研自动放行多路核实，结论可一键带回地图。</p>
+        ? <p className="dm-empty">支持 Swarm v2 自主契约：找机位、逐点体检或定点补图/纠偏，完成后直接从本地 Evidence Pack 落图，零二次抓网。</p>
         : <ul className="exl-swarm-list">{visibleDelegations.map(item => {
+          const isV2 = (item.driverVersion ?? 0) >= 2;
           const hasClaims = (item.claims?.length ?? 0) > 0;
-          const canBrief = hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript);
+          const canBrief = isV2
+            ? Boolean(item.hasContractResult || item.brief)
+            : (hasClaims || Boolean(item.brief) || Boolean(item.hasTranscript));
           const active = isDelegationActive(item);
           const stale = isStaleEmptyDeleg(item);
           const sw = item.swarm;
+          const laneLine = formatV2LaneLine(item);
+          const isTargetPatchMode = item.contractMode === 'audit' || item.contractMode === 'supplement';
           return <li key={item.id} className="exl-swarm-item" data-state={item.adopted ? 'adopted' : canBrief ? 'ready' : active ? 'running' : 'idle'}>
             <header>
               <b>{item.request?.question ?? '群研调研'}</b>
               <em>{swarmStateLabel(item)}</em>
               {stale && <button type="button" className="exl-swarm-del" title="隐藏这条无效记录" aria-label="隐藏记录" onClick={() => dismissDelegIds([item.id])}>×</button>}
             </header>
-            {sw && <small className="exl-swarm-stats">
-              {active && sw.round > 0 ? `第 ${sw.round} 轮 · ` : ''}
-              队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}
-              {item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}
-            </small>}
-            {hasClaims && <ul className="exl-swarm-claims">{item.claims!.slice(0, 3).map(c => <li key={c.id}>{c.text}</li>)}</ul>}
+            {laneLine
+              ? <small className="exl-swarm-lanes" title={laneLine}>{laneLine}</small>
+              : sw && <small className="exl-swarm-stats">
+                  {active && sw.round > 0 ? `第 ${sw.round} 轮 · ` : ''}
+                  队员 {sw.membersCount} · 结论 {sw.claimsCount} · 证据 {sw.evidenceCount}
+                  {item.hasTranscript && !hasClaims ? ' · 含主控成稿' : ''}
+                </small>}
+            {hasClaims && !isV2 && <ul className="exl-swarm-claims">{item.claims!.slice(0, 3).map(c => <li key={c.id}>{c.text}</li>)}</ul>}
             <div className="exl-swarm-acts">
               {item.researchDossierId && <a className="dm-link" href={delegationApi.href(item.researchDossierId)} target="_blank" rel="noreferrer">去群研看 ↗</a>}
               {active && delegationApi.finish && (sw?.state === 'running' || sw?.state === 'near_limit') && <button type="button" className="rh-btn" disabled={finishingId === item.id} onClick={() => void finishSwarm(item)}>
@@ -709,10 +866,14 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
                 void delegationApi.resume!(item.id).then(() => { x.setNotice('已继续群研'); refreshDelegations(true); }, e => setErr(e instanceof Error ? e.message : '没能继续群研')).finally(() => setFinishingId(null));
               }}>继续群研</button>}
               {canBrief && delegationApi.brief && <button type="button" className="rh-btn" disabled={adoptingId === item.id} onClick={() => void openBriefModal(item)}>
-                {item.brief ? '看导演简报' : '生成简报'}
+                {isV2 ? '看交付简报' : item.brief ? '看导演简报' : '生成简报'}
               </button>}
-              {canBrief && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, plan.stops.length > 0)}>
-                {adoptingId === item.id ? '落图抓图中…' : plan.stops.length > 0 ? '替换并落图' : '采纳并落图'}
+              {canBrief && <button type="button" className="rh-btn is-solid" disabled={adoptingId === item.id} onClick={() => void applyDelegationToMap(item, !isTargetPatchMode && plan.stops.length > 0)}>
+                {adoptingId === item.id
+                  ? (isV2 ? '写入证据包中…' : '落图抓图中…')
+                  : isTargetPatchMode
+                    ? (item.contractMode === 'audit' ? '应用体检补丁' : '应用补齐补丁')
+                    : (plan.stops.length > 0 ? '替换并落图' : '采纳并落图')}
               </button>}
             </div>
           </li>;
@@ -889,45 +1050,145 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         <small>收起</small>
       </aside>}
       {deleg && <div className="exl-modal" role="dialog" aria-label="交给群研"><div>
-        <b>交给研究台 · 群研找机位</b>
-        {deleg.done ? <><p>已派出群研：带入了当前计划的目的地、日期、模特与器材。<b>系统会自动放行群研计划并实时同步进度</b>，不需要手动切去研究台确认；结论出来后直接在左栏「群研调研」点「采纳并落图」即可。</p>
+        <b>交给研究台 · Swarm v2 声明式群研</b>
+        {deleg.done ? <><p>已派发 Swarm v2 自主契约（<b>{SWARM_MODE_LABEL[deleg.mode]}</b>）：带入了最新探索计划（目的地、日期、模特、器材与已有停留点），<b>免澄清单事务直跑</b>；左侧「群研调研」实时展示分路进度，交付后直接读取本机 Evidence Pack 落图/打补丁。</p>
           <div><a className="rh-btn is-solid" href={deleg.done} target="_blank" rel="noreferrer">去研究档案看 ↗</a><button className="rh-btn" onClick={() => setDeleg(null)}>关闭</button></div></>
-        : <><p>适合让多名研究员分头搜攻略、核对拍摄规定和光线实测，最后带回有出处的具体拍摄地点清单。</p>
-          <div className="exl-swarm-presets">
-            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请深度调研「${plan.destination?.name ?? '大连'}」适合冬季人像与海景/建筑的 5 个高出片机位，给出精确地名与区域、最佳光线时段、适合焦段与避坑限制（附来源）。` })}>找高出片机位</button>
-            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请核实「${plan.destination?.name ?? '大连'}」热门拍摄地点的最新开放时间、门票预约、三脚架/商拍/无人机限制及冬季关闭情况（附官方或可靠来源）。` })}>查规定与开放</button>
-            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, q: `请为「${plan.destination?.name ?? '大连'}」找 4 个适合大风或雨雪天的室内/半室内高出片备选机位，说明交通、光线条件和拍摄要求。` })}>雨雪/大风备选</button>
+        : <>
+          <div className="exl-swarm-mode-tabs" role="group" aria-label="群研模式">
+            {(['discovery', 'audit', 'supplement'] as ExploreSwarmMode[]).map(m => {
+              const needStops = (m === 'audit' || m === 'supplement') && plan.stops.length === 0;
+              return <button
+                key={m}
+                type="button"
+                aria-pressed={deleg.mode === m}
+                disabled={needStops}
+                title={needStops ? '当前计划暂无停留点，请先添加机位' : undefined}
+                onClick={() => setDeleg({
+                  ...deleg,
+                  mode: m,
+                  weatherFallback: false,
+                  q: defaultQuestionForMode(m),
+                  stopIds: defaultStopIdsForMode(m),
+                })}
+              >{SWARM_MODE_LABEL[m]}</button>;
+            })}
           </div>
+          {deleg.mode === 'discovery' && <div className="exl-swarm-presets">
+            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, weatherFallback: false, q: defaultQuestionForMode('discovery', false) })}>找高出片机位</button>
+            <button type="button" className="rh-btn" onClick={() => setDeleg({ ...deleg, weatherFallback: true, q: defaultQuestionForMode('discovery', true) })}>雨雪/大风备选</button>
+          </div>}
+          {(deleg.mode === 'audit' || deleg.mode === 'supplement') && <div style={{ display: 'grid', gap: 4 }}>
+            <small className="exl-swarm-stats">选择目标停留点（已选 {deleg.stopIds.length}/{plan.stops.length}，按 stopId 精准交付 stopPatch）：</small>
+            <div className="exl-swarm-picks">
+              {plan.stops.map(s => {
+                const on = deleg.stopIds.includes(s.id);
+                const missingHint = (s.refs?.length ?? 0) === 0 ? '缺图' : !s.detail?.fallback ? '缺备选' : '';
+                return <button
+                  key={s.id}
+                  type="button"
+                  className="exl-swarm-chip"
+                  data-on={on}
+                  onClick={() => setDeleg({
+                    ...deleg,
+                    stopIds: on ? deleg.stopIds.filter(id => id !== s.id) : [...deleg.stopIds, s.id],
+                  })}
+                >{s.name}{missingHint && <small>{missingHint}</small>}</button>;
+              })}
+            </div>
+          </div>}
+          {deleg.mode === 'supplement' && <div style={{ display: 'grid', gap: 4 }}>
+            <small className="exl-swarm-stats">指定补齐维度：</small>
+            <div className="exl-swarm-picks">
+              {SUPPLEMENT_DIM_OPTIONS.map(opt => {
+                const on = deleg.missingDimensions.includes(opt.id);
+                return <button
+                  key={opt.id}
+                  type="button"
+                  className="exl-swarm-chip"
+                  data-on={on}
+                  onClick={() => {
+                    const next = on
+                      ? deleg.missingDimensions.filter(d => d !== opt.id)
+                      : [...deleg.missingDimensions, opt.id];
+                    if (next.length > 0) setDeleg({ ...deleg, missingDimensions: next });
+                  }}
+                >{opt.label}</button>;
+              })}
+            </div>
+          </div>}
           <label>要群研查清楚的问题<textarea rows={3} value={deleg.q} onChange={e => setDeleg({ ...deleg, q: e.target.value })} placeholder="例如：请深度调研大连冬季适合人像与海景的 5 个高出片机位，给出精确地名、最佳光线时段和限制" autoFocus /></label>
-          <label>自动带入的计划背景（可改）<textarea rows={4} value={deleg.bg} onChange={e => setDeleg({ ...deleg, bg: e.target.value })} /></label>
-          <label>期望产出格式（可改）<textarea rows={2} value={deleg.expected} onChange={e => setDeleg({ ...deleg, expected: e.target.value })} /></label>
+          <label>自动带入的计划背景（可改）<textarea rows={3} value={deleg.bg} onChange={e => setDeleg({ ...deleg, bg: e.target.value })} /></label>
+          {deleg.mode === 'discovery' && <label>期望产出补充（可改）<textarea rows={2} value={deleg.expected} onChange={e => setDeleg({ ...deleg, expected: e.target.value })} /></label>}
           {deleg.err && <p className="dm-msg exl-err" role="alert">{deleg.err}</p>}
-          <div><button className="rh-btn is-solid" disabled={deleg.busy || !deleg.q.trim()} onClick={() => { const d = deleg; setDeleg({ ...d, busy: true, err: undefined });
-            onDelegate!(d.q.trim(), d.bg.trim(), { expected: d.expected.trim() || undefined }).then(r => { setDeleg({ ...d, busy: false, done: r.href }); refreshDelegations(); }, e => setDeleg({ ...d, busy: false, err: e instanceof Error ? e.message : '没交过去，请重试' })); }}>{deleg.busy ? '正在交给群研……' : '交给群研'}</button>
+          <div><button
+            className="rh-btn is-solid"
+            disabled={deleg.busy || !deleg.q.trim() || ((deleg.mode === 'audit' || deleg.mode === 'supplement') && deleg.stopIds.length === 0)}
+            onClick={() => {
+              const d = deleg;
+              setDeleg({ ...d, busy: true, err: undefined });
+              onDelegate!(d.q.trim(), d.bg.trim(), {
+                exploreMode: d.mode,
+                expected: d.expected.trim() || undefined,
+                ...(d.stopIds.length ? { stopIds: d.stopIds } : {}),
+                ...(d.mode === 'supplement' && d.missingDimensions.length ? { missingDimensions: d.missingDimensions } : {}),
+                ...(d.mode === 'discovery' && d.weatherFallback ? { weatherFallback: true } : {}),
+              }).then(
+                r => { setDeleg({ ...d, busy: false, done: r.href }); refreshDelegations(); },
+                e => setDeleg({ ...d, busy: false, err: e instanceof Error ? e.message : '没交过去，请重试' }),
+              );
+            }}
+          >{deleg.busy ? '正在派发 v2 契约……' : `启动群研 · ${SWARM_MODE_LABEL[deleg.mode]}`}</button>
             <button className="rh-btn" onClick={() => setDeleg(null)}>取消</button></div></>}
       </div></div>}
       {briefModal && <div className="exl-modal exl-brief-modal" role="dialog" aria-label="群研导演简报" onClick={() => setBriefModal(null)}>
         <div onClick={e => e.stopPropagation()}>
           <header className="exl-brief-head">
             <div>
-              <b>群研导演简报</b>
+              <b>{briefModal.brief?.contractVersion === 2 ? `Swarm v2 交付简报 · ${SWARM_MODE_LABEL[briefModal.brief.mode ?? 'discovery']}` : '群研导演简报'}</b>
               <small>
                 {briefModal.brief
-                  ? `已综合全量 ${briefModal.brief.claimsTotal} 条结论 · ${briefModal.brief.evidenceTotal} 条证据 · ${briefModal.brief.spots.length} 个推荐机位`
-                  : (briefModal.item.request?.question ?? '正在综合全量群研结论…')}
+                  ? briefModal.brief.targetResults?.length
+                    ? `v2 契约 v${briefModal.brief.packVersion ?? 1} · ${briefModal.brief.targetResults.length} 个目标点体检/补齐 · ${briefModal.brief.bindingsCount ?? 0} 条字段溯源 · 零二次抓网`
+                    : `已综合全量 ${briefModal.brief.claimsTotal} 条结论 · ${briefModal.brief.evidenceTotal} 条证据 · ${briefModal.brief.spots.length} 个推荐机位${briefModal.brief.contractVersion === 2 ? ` · 本地证据包 v${briefModal.brief.packVersion ?? 1}` : ''}`
+                  : (briefModal.item.request?.question ?? '正在加载群研简报…')}
               </small>
             </div>
             <button type="button" className="rh-btn" onClick={() => setBriefModal(null)}>关闭</button>
           </header>
           <div className="exl-brief-body">
-            {briefModal.loading && <p className="exl-brief-loading">正在综合群研全量结论、国内官方气象与来源链接，生成导演级实拍简报…</p>}
+            {briefModal.loading && <p className="exl-brief-loading">正在读取群研交付结果与证据包元数据…</p>}
             {briefModal.err && <p className="dm-msg exl-err" role="alert">{briefModal.err}</p>}
             {briefModal.brief && <>
               {briefModal.brief.takeaways.length > 0 && <section className="exl-brief-sec is-hot">
                 <h4>先看这几条决定成败的结论</h4>
                 <ol>{briefModal.brief.takeaways.map((t, i) => <li key={i}>{t}</li>)}</ol>
               </section>}
-              {briefModal.brief.weatherAndRoute && <section className="exl-brief-sec">
+              {briefModal.brief.targetResults && briefModal.brief.targetResults.length > 0 && <section className="exl-brief-sec">
+                <h4>逐点体检 / 补齐结果（{briefModal.brief.targetResults.length}）</h4>
+                <div className="exl-brief-spots">
+                  {briefModal.brief.targetResults.map((tr, idx) => (
+                    <article key={tr.targetId || idx} className="exl-brief-spot">
+                      <header>
+                        <em>0{idx + 1}</em>
+                        <div>
+                          <strong>{tr.stopName || tr.targetId} <span className="exl-brief-verdict" data-v={tr.verdict}>{VERDICT_LABEL[tr.verdict]}</span></strong>
+                          <small>
+                            {[
+                              tr.patchFields.length ? `可写补丁：${tr.patchFields.map(f => FIELD[f] ?? f).join('、')}` : '无字段变更',
+                              tr.photoCount > 0 ? `本地实拍图 ${tr.photoCount} 张` : '',
+                              tr.replacementName ? `备选替换：${tr.replacementName}` : '',
+                            ].filter(Boolean).join(' · ')}
+                          </small>
+                        </div>
+                      </header>
+                      {tr.findings.length > 0 && <ul className="exl-brief-rules">
+                        {tr.findings.map((f, fi) => <li key={fi}>{f}</li>)}
+                      </ul>}
+                    </article>
+                  ))}
+                </div>
+              </section>}
+              {briefModal.brief.weatherAndRoute && !briefModal.brief.targetResults?.length && <section className="exl-brief-sec">
                 <h4>国内气象核验与一日顺光避风动线</h4>
                 <p>{briefModal.brief.weatherAndRoute}</p>
               </section>}
@@ -935,8 +1196,8 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
                 <h4>器材 · 穿搭 · 防穿帮实拍要点</h4>
                 <ul>{briefModal.brief.shootingTips.map((t, i) => <li key={i}>{t}</li>)}</ul>
               </section>}
-              <section className="exl-brief-sec">
-                <h4>可一键落图的机位（{briefModal.brief.spots.length}）</h4>
+              {briefModal.brief.spots.length > 0 && <section className="exl-brief-sec">
+                <h4>{briefModal.brief.targetResults?.length ? `候选替代机位（${briefModal.brief.spots.length}）` : `可一键落图的机位（${briefModal.brief.spots.length}）`}</h4>
                 <div className="exl-brief-spots">
                   {briefModal.brief.spots.map((s, idx) => (
                     <article key={idx} className="exl-brief-spot">
@@ -971,7 +1232,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
                     </article>
                   ))}
                 </div>
-              </section>
+              </section>}
               {briefModal.brief.unknowns.length > 0 && <section className="exl-brief-sec is-unk">
                 <h4>明说「未查到官方明文」的项目</h4>
                 <ul>{briefModal.brief.unknowns.map((u, i) => <li key={i}>{u}</li>)}</ul>
@@ -979,14 +1240,24 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
             </>}
           </div>
           <footer className="exl-brief-foot">
-            <button type="button" className="dm-link" disabled={briefModal.loading || !!briefModal.applying} onClick={() => void openBriefModal(briefModal.item, true)}>重新综合简报</button>
+            {(briefModal.item.driverVersion ?? 0) < 2
+              ? <button type="button" className="dm-link" disabled={briefModal.loading || !!briefModal.applying} onClick={() => void openBriefModal(briefModal.item, true)}>重新综合简报</button>
+              : <small className="exl-swarm-stats">直接消费 Swarm v2 ContractResult + 本机 Evidence Pack</small>}
             <div>
-              <button type="button" className="rh-btn" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, false)}>
-                {briefModal.applying === 'append' ? '正在追加并抓图…' : '追加到地图'}
-              </button>
-              <button type="button" className="rh-btn is-solid" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, true)}>
-                {briefModal.applying === 'replace' ? '正在替换并抓实拍图…' : '替换现有停留点并落图'}
-              </button>
+              {briefModal.brief?.targetResults?.length ? (
+                <button type="button" className="rh-btn is-solid" disabled={briefModal.loading || !!briefModal.applying} onClick={() => void applyDelegationToMap(briefModal.item, false)}>
+                  {briefModal.applying ? '正在写入补丁与证据包原图…' : '应用补丁并写入本地实拍图'}
+                </button>
+              ) : (
+                <>
+                  <button type="button" className="rh-btn" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, false)}>
+                    {briefModal.applying === 'append' ? '正在追加落图…' : '追加到地图'}
+                  </button>
+                  <button type="button" className="rh-btn is-solid" disabled={briefModal.loading || !!briefModal.applying || !briefModal.brief?.spots.length} onClick={() => void applyDelegationToMap(briefModal.item, true)}>
+                    {briefModal.applying === 'replace' ? '正在替换落图…' : '替换现有停留点并落图'}
+                  </button>
+                </>
+              )}
             </div>
           </footer>
         </div>
