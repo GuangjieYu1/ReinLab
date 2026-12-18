@@ -16,6 +16,8 @@ import {
   listDelegations,
   researchHref,
   resumeDelegation,
+  type ExploreSupplementDimension,
+  type ExploreSwarmMode,
 } from "./delegation-live";
 
 /**
@@ -36,9 +38,34 @@ export default function ExploreStudioData(props: BenchProps) {
   const onDelegate = useMemo(
     () =>
       liveBackend && dossierId
-        ? (question: string, background: string, opts?: { expected?: string; constraints?: string }) =>
-            delegateToSwarm({ fromBench: "exploration", fromDossierId: dossierId, question, background, ...opts })
-              .then(r => ({ delegationId: r.delegationId, researchDossierId: r.researchDossierId, href: researchHref(r.researchDossierId) }))
+        ? (
+            question: string,
+            background: string,
+            opts?: {
+              expected?: string;
+              constraints?: string;
+              exploreMode?: ExploreSwarmMode;
+              stopIds?: string[];
+              missingDimensions?: ExploreSupplementDimension[];
+              weatherFallback?: boolean;
+            },
+          ) =>
+            delegateToSwarm({
+              fromBench: "exploration",
+              fromDossierId: dossierId,
+              question,
+              background,
+              exploreMode: opts?.exploreMode ?? "discovery",
+              ...(opts?.expected ? { expected: opts.expected } : {}),
+              ...(opts?.constraints ? { constraints: opts.constraints } : {}),
+              ...(opts?.stopIds?.length ? { stopIds: opts.stopIds } : {}),
+              ...(opts?.missingDimensions?.length ? { missingDimensions: opts.missingDimensions } : {}),
+              ...(opts?.weatherFallback ? { weatherFallback: true } : {}),
+            }).then(r => ({
+              delegationId: r.delegationId,
+              researchDossierId: r.researchDossierId,
+              href: researchHref(r.researchDossierId),
+            }))
         : undefined,
     [dossierId],
   );

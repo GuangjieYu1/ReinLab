@@ -552,6 +552,9 @@ function normalizeStop(
     ...(typeof draft.reason === "string" ? { reason: draft.reason.slice(0, 600) } : {}),
     ...(draft.facing !== undefined ? { facing: facingDegrees(draft.facing) } : {}),
     ...(Array.isArray(draft.focal) ? { focal: draft.focal.filter((n) => Number.isFinite(n)) } : {}),
+    ...(draft.travelMode === "walking" || draft.travelMode === "driving" || draft.travelMode === "transit"
+      ? { travelMode: draft.travelMode }
+      : {}),
     ...(draft.detail ? { detail: normalizeStopDetail(draft.detail) } : {}),
     // 第二版：独立模特站位、相机 / 主体采样高度、街区参考点。
     ...(draft.subjectPoint !== undefined ? { subjectPoint: pointOrNull(draft.subjectPoint, "模特点") } : {}),

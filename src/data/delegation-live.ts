@@ -1,8 +1,34 @@
-// 跨台委托（design/prd/13-swarm-contract.md §6）：源台把问题交给群研。
-// 弹窗里点「交给群研」就是用户的确认，所以发起和确认连着做；研究档案里先澄清、出计划，计划确认后才建队。
+// 跨台委托（design/prd/13-swarm-contract.md §6 + 54a Swarm v2 声明式契约）：
+// 探索台指定 exploreMode（discovery / audit / supplement）时，后端直接组装 SwarmContract v2 并单事务自主直跑，
+// 无需再调 /confirm；运行态直接消费 v2 lanes / progress，采纳时零二次抓网直接读取本机 Evidence Pack。
 import { request } from './research-live';
 
-export type DelegationStart = { delegationId: string; researchDossierId: string; runId: string };
+export type ExploreSwarmMode = 'discovery' | 'audit' | 'supplement';
+export type ExploreSupplementDimension =
+  | 'real_spot_photos'
+  | 'spot_geo_coords'
+  | 'light_and_facing'
+  | 'bad_weather_fallback'
+  | 'rules_and_access';
+
+export type DelegationStart = {
+  delegationId: string;
+  researchDossierId: string;
+  runId: string;
+  driverVersion?: number;
+};
+
+export type DelegationLane = {
+  id: string;
+  targetId: string | null;
+  routeIds: string[];
+  taskIds: string[];
+  round: number;
+  state: 'queued' | 'working' | 'checking' | 'met' | 'blocked' | 'exhausted';
+  met: number;
+  total: number;
+  latestReason?: string;
+};
 
 export type DelegationSwarmStats = {
   state: string;
@@ -43,9 +69,24 @@ export type BriefSpot = {
   photoUrls: BriefPhotoCandidate[];
 };
 
+export type BriefTargetResult = {
+  targetId: string;
+  stopName?: string;
+  verdict: 'ok' | 'adjust' | 'replace' | 'risk';
+  findings: string[];
+  patchFields: string[];
+  photoCount: number;
+  replacementName?: string;
+};
+
 export type ExploreSwarmBrief = {
   generatedAt: string;
   runId: string;
+  contractVersion?: 2;
+  mode?: ExploreSwarmMode;
+  packVersion?: number;
+  bindingsCount?: number;
+  gapCount?: number;
   claimsTotal: number;
   evidenceTotal: number;
   takeaways: string[];
@@ -53,11 +94,13 @@ export type ExploreSwarmBrief = {
   shootingTips: string[];
   spots: BriefSpot[];
   unknowns: string[];
+  targetResults?: BriefTargetResult[];
 };
 
 export type ApplyDelegationResult = {
   brief: ExploreSwarmBrief;
   addedSpots: number;
+  updatedSpots?: number;
   photosSaved: number;
   sourceOnlyRefs: number;
   revision: number;
@@ -68,6 +111,14 @@ export type DelegationItem = {
   state: 'awaiting_confirm' | 'running' | 'done';
   swarmState?: string | null;
   swarm?: DelegationSwarmStats | null;
+  driverVersion?: number;
+  contractMode?: ExploreSwarmMode | null;
+  hasContractResult?: boolean;
+  archiveState?: 'pending' | 'published' | 'failed';
+  lanes?: DelegationLane[];
+  targetsExamined?: number;
+  targetsMet?: number;
+  targetsTotal?: number;
   researchDossierId: string | null;
   runId: string | null;
   resultVersion: number;
@@ -83,17 +134,36 @@ export type DelegationItem = {
 export async function delegateToSwarm(input: {
   fromBench: string;
   fromDossierId: string;
-  question: string;
+  question?: string;
   background?: string;
   expected?: string;
   constraints?: string;
+  exploreMode?: ExploreSwarmMode;
+  stopIds?: string[];
+  missingDimensions?: ExploreSupplementDimension[];
+  weatherFallback?: boolean;
 }): Promise<DelegationStart> {
   const made = await request('POST', '/v1/delegations', {
-    fromBench: input.fromBench, fromDossierId: input.fromDossierId, question: input.question,
+    fromBench: input.fromBench,
+    fromDossierId: input.fromDossierId,
+    ...(input.question ? { question: input.question } : {}),
     ...(input.background ? { background: input.background } : {}),
     ...(input.expected ? { expected: input.expected } : {}),
     ...(input.constraints ? { constraints: input.constraints } : {}),
-  }) as { id: string };
+    ...(input.exploreMode ? { exploreMode: input.exploreMode } : {}),
+    ...(input.stopIds?.length ? { stopIds: input.stopIds } : {}),
+    ...(input.missingDimensions?.length ? { missingDimensions: input.missingDimensions } : {}),
+    ...(input.weatherFallback ? { weatherFallback: true } : {}),
+  }) as { id: string; delegationId?: string; researchDossierId?: string | null; runId?: string | null; driverVersion?: number };
+  // Swarm v2 autonomous 单事务直跑已直接返回 researchDossierId + runId，不再发第二次 /confirm。
+  if (made.runId && made.researchDossierId) {
+    return {
+      delegationId: made.delegationId ?? made.id,
+      researchDossierId: made.researchDossierId,
+      runId: made.runId,
+      driverVersion: made.driverVersion ?? 2,
+    };
+  }
   const started = await request('POST', `/v1/delegations/${made.id}/confirm`, {}) as { researchDossierId: string; runId: string };
   return { delegationId: made.id, ...started };
 }

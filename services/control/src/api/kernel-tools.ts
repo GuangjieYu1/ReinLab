@@ -1869,24 +1869,47 @@ async function exploreTool(
       });
       return { status: 200, body: { result: out } };
     }
-    const question = String(args.question ?? "").trim();
-    if (question.length < 2) throw new ApiFailure("INVALID_INPUT", 400, "启动群研必须给出具体调研问题（question）。");
+    const mode =
+      args.mode === "audit" || args.mode === "supplement" || args.mode === "discovery"
+        ? args.mode
+        : "discovery";
+    const question = typeof args.question === "string" ? args.question.trim() : "";
+    if (mode === "discovery" && question.length < 2)
+      throw new ApiFailure("INVALID_INPUT", 400, "启动找机位群研（discovery）必须给出具体调研问题（question）。");
+    const stopIds = Array.isArray(args.stopIds)
+      ? args.stopIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20)
+      : undefined;
+    const allowedDims = new Set([
+      "real_spot_photos",
+      "spot_geo_coords",
+      "light_and_facing",
+      "bad_weather_fallback",
+      "rules_and_access",
+    ]);
+    const missingDimensions = Array.isArray(args.missingDimensions)
+      ? (args.missingDimensions.filter((d): d is string => typeof d === "string" && allowedDims.has(d)) as any[])
+      : undefined;
     const started = await deps.exploreSwarm.start({
       account: input.account,
       dossierId: input.dossier,
-      question,
+      mode,
+      ...(question ? { question } : {}),
+      ...(stopIds?.length ? { stopIds } : {}),
+      ...(missingDimensions?.length ? { missingDimensions } : {}),
+      ...(args.weatherFallback === true ? { weatherFallback: true } : {}),
       ...(typeof args.background === "string" && args.background.trim() ? { background: args.background.trim() } : {}),
       ...(typeof args.expected === "string" && args.expected.trim() ? { expected: args.expected.trim() } : {}),
       ...(typeof args.constraints === "string" && args.constraints.trim() ? { constraints: args.constraints.trim() } : {}),
-      idempotencyKey: `agent:${input.run}:${question.slice(0, 48)}`,
+      idempotencyKey: `agent:${input.run}:${mode}:${(question || "auto").slice(0, 40)}`,
     });
+    const modeLabel = mode === "audit" ? "逐点体检（audit）" : mode === "supplement" ? "缺项补齐（supplement）" : "找机位（discovery）";
     return {
       status: 200,
       body: {
         result: {
           ok: true,
           ...started,
-          note: "轻量 3 路群研已启动并在后台自动推进，页面左侧「群研调研」可实时查看；稍后可调用 explore_swarm_delegate(action='status') 读取核实结论与导演简报。",
+          note: `群研 v2 自主契约（${modeLabel}）已免澄清直跑，页面左侧「群研调研」会实时展示分路进度；完成后直接基于 Evidence Pack 落图/打补丁，也可调用 explore_swarm_delegate(action='status') 查看分路与结构化交付结果。`,
         },
       },
     };
