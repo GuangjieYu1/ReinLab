@@ -2397,7 +2397,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
       seq,
     };
     const items = await collectDraftItemsForRun(client, account, runId, contract, version);
-    const timeoutMs = rt.extractTimeoutMs ?? 45_000;
+    const timeoutMs = rt.extractTimeoutMs ?? 120_000;
     const extracted = await withHardTimeout(
       rt.extractDelivery({
         account,

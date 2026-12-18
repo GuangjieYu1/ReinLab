@@ -313,7 +313,7 @@ async function magpieChatJson(input: {
   signal?: AbortSignal;
   maxTokens?: number;
 }): Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }> {
-  const timeout = AbortSignal.timeout(45_000);
+  const timeout = AbortSignal.timeout(120_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
   const response = await fetch(`${magpieBaseUrl}/v1/chat/completions`, {
     method: "POST",
@@ -479,7 +479,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     probes,
     items,
     allowedUrls,
-    narrative: input.narrative ? input.narrative.slice(0, 60000) : null,
+    narrative: input.narrative ? input.narrative.slice(0, 12000) : null,
   };
   const extracted = await magpieChatJson({
     system:
