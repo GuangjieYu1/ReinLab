@@ -102,7 +102,13 @@ export function extractOpenAiUsage(text: string): { inputTokens?: number; output
     const input = raw.input_tokens ?? raw.prompt_tokens;
     const output = raw.output_tokens ?? raw.completion_tokens;
     const cached = raw.input_tokens_details?.cached_tokens ?? raw.prompt_tokens_details?.cached_tokens;
-    if (typeof input === "number") (usage.inputTokens = input), (seen = true);
+    // OpenAI 协议的 prompt_tokens / input_tokens 已包含 cached_tokens：必须扣掉已缓存部分，
+    // 否则缓存命中的 token 会被叠加按 110% 重复计费（93% 缓存命中时虚增 6 倍预算）。
+    if (typeof input === "number") {
+      usage.inputTokens =
+        typeof cached === "number" && cached > 0 ? Math.max(0, input - cached) : input;
+      seen = true;
+    }
     if (typeof output === "number") (usage.outputTokens = output), (seen = true);
     if (typeof cached === "number") (usage.cacheReadTokens = cached), (seen = true);
   };
@@ -270,6 +276,18 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
     }
     const decoder = new TextDecoder();
     let captured = "";
+    let bytesForwarded = 0;
+    const settleFromCaptured = async () => {
+      const usage = extractOpenAiUsage(captured);
+      if (usage) {
+        const cost = costOf(resolved.price, usage);
+        if (response.ok) await settleGuard(usage, cost);
+        else await releaseGuard();
+        return;
+      }
+      if (bytesForwarded > 0) await settleGuard(undefined, null);
+      else await releaseGuard();
+    };
     const transform = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         captured += decoder.decode(chunk, { stream: true });
@@ -279,6 +297,9 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
         captured += decoder.decode();
         const usage = extractOpenAiUsage(captured);
         const cost = usage ? costOf(resolved.price, usage) : null;
+        // 先按真实用量结算预留再落 usage_record，避免对端提前 cancel() 导致 reserved 泄漏或错记 unknown。
+        if (response.ok) await settleGuard(usage, cost);
+        else await releaseGuard();
         await deps.record({
           account: claims.account, dossier: claims.dossier, run: claims.run,
           provider: resolved.api === "openai-responses" ? "openai-responses" : "openai-chat",
@@ -287,11 +308,48 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
           cacheReadTokens: usage?.cacheReadTokens ?? null, cacheWriteTokens: null,
           costCny: cost, purpose: kind === "chat" ? "planning" : "planning",
         });
-        if (response.ok) await settleGuard(usage, cost);
-        else await releaseGuard();
       },
     });
-    return new Response(response.body.pipeThrough(transform), { status: response.status, headers });
+    const relayed = response.body.pipeThrough(transform);
+    const guarded = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const reader = relayed.getReader();
+        let open = true;
+        const finish = () => {
+          if (!open) return;
+          open = false;
+          try {
+            controller.close();
+          } catch {
+            /* 已经关了 */
+          }
+        };
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!open) break;
+            if (value) bytesForwarded += value.byteLength;
+            try {
+              controller.enqueue(value);
+            } catch {
+              open = false;
+              await reader.cancel().catch(() => undefined);
+              await settleFromCaptured();
+              return;
+            }
+          }
+          finish();
+        } catch {
+          await settleFromCaptured();
+          finish();
+        }
+      },
+      cancel() {
+        void settleFromCaptured();
+      },
+    });
+    return new Response(guarded, { status: response.status, headers });
   };
   app.post("/llm/openai/v1/responses", (c) => handler(c, "responses"));
   app.post("/llm/openai/v1/chat/completions", (c) => handler(c, "chat"));
