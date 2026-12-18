@@ -206,6 +206,27 @@ const clamp = (value, max = 400) =>
  */
 export function apply(ctx, config) {
   const call = createClient(config, (config && config.fetch) || fetch);
+  let windDownMode = false;
+  const activeScopes = new Set();
+  const restrictScopeForWindDown = (scope) => {
+    try {
+      const deny = ["bash", "shell", "exec"].filter((name) => {
+        try {
+          return scope.tools.get(name) !== undefined;
+        } catch {
+          return false;
+        }
+      });
+      if (deny.length) scope.tools.restrict({ deny });
+    } catch {
+      // 忽略单个作用域收窄失败；pre-execute 兜底也会拦下 bash。
+    }
+  };
+  const enterWindDown = () => {
+    if (windDownMode) return;
+    windDownMode = true;
+    for (const scope of activeScopes) restrictScopeForWindDown(scope);
+  };
   // 每个 agent 的运行时绑定：工具调用默认带上已核验的 member 与协议会话 id。
   const bindCallFor = (agent, memberName) => {
     const bound = async (server, tool, args) => {
@@ -214,7 +235,12 @@ export function apply(ctx, config) {
       if (typeof config.sessionId === "string" && config.sessionId)
         runtime.sessionId = config.sessionId;
       else if (typeof agent?.id === "string" && agent.id) runtime.sessionId = agent.id;
-      return call(server, tool, { ...runtime, ...(args ?? {}) });
+      const outcome = await call(server, tool, { ...runtime, ...(args ?? {}) });
+      const errCode = outcome?.error?.code;
+      if (errCode === "SOFT_WATERMARK_BLOCKED" || errCode === "LIMIT_REACHED") {
+        enterWindDown();
+      }
+      return outcome;
     };
     bound.post = call.post;
     return bound;
@@ -688,6 +714,9 @@ export function apply(ctx, config) {
     if (!Array.isArray(messages) || messages.length === 0) return;
     for (const message of messages) {
       const text = String(message?.text ?? "");
+      if (/收尾阶段|80%\s*软水位|不再新开检索|不再新增任务|near_limit/i.test(text)) {
+        enterWindDown();
+      }
       const id = String(message?.id ?? "");
       if (!text || !id) continue;
       if (steeredIds.has(id)) continue; // 同一条只投一次
@@ -745,9 +774,22 @@ export function apply(ctx, config) {
       });
       return;
     }
-    // 负责人和队员都在自己的工具边界看一眼：控制面有没有用户的话要交给这一步。
-    scoped.on("tools/pre-execute", async (_exec, next) => {
+    // 负责人和队员都在自己的工具边界看一眼：控制面有没有用户的话要交给这一步；
+    // 进入软水位/收尾阶段后，直接收起通用 bash，停止新增外部探索空转。
+    activeScopes.add(scoped);
+    if (windDownMode) restrictScopeForWindDown(scoped);
+    scoped.on("tools/pre-execute", async (exec, next) => {
       void steerPending(agent, memberName);
+      if (windDownMode && exec && /^(?:bash|shell|exec)$/i.test(String(exec.name ?? ""))) {
+        return {
+          isError: true,
+          error: {
+            code: "SOFT_WATERMARK_BASH_BLOCKED",
+            message:
+              "已进入收尾软水位：禁止继续用 bash 探索外部页面。请直接用已有材料调用 research_submit / research_review_claim / research_deliver / research_narrative 完成收尾。",
+          },
+        };
+      }
       return next();
     });
     installed.set(agent, true);
@@ -855,7 +897,7 @@ function sensingTools(call, memberName) {
     defineTool({
       name: "web_fetch",
       description:
-        "抓取公开网页并落宿主 CAS，返回紧凑 DocHandle 目录卡（docId、title、finalUrl、pageType、hash、toc、candidates、receiptId、guard）。卡片版替代 DSH 内置 web_fetch，走同一软刹车与费用预留。",
+        "抓取公开网页并自动落宿主 CAS，直接返回正文摘录（excerpt）、docId、title、finalUrl、toc、candidates 与 receiptId。找到文章后请优先使用本工具阅读并留档，长文可再用 sense_doc_section 翻页。",
       parameters: {
         url: { type: "string", required: true, description: "要抓取的公开 HTTP(S) URL。" },
         read_profile: { type: "string", description: "读取配置（默认 default）。" },
@@ -874,7 +916,7 @@ function sensingTools(call, memberName) {
     defineTool({
       name: "sense_read_link",
       description:
-        "穿透动态页/社媒链接（小红书/B站/Instagram/知乎等）读取正文、图与链接，落 CAS 并返回 DocHandle 目录卡与 receiptId；不泄露 Cookie、登录态或带签名的请求参数。",
+        "穿透动态页/社媒链接（小红书/B站/Instagram/知乎等）读取正文、图与链接，自动落 CAS 并直接返回正文摘录（excerpt）、docId 与 receiptId。",
       parameters: {
         url: { type: "string", required: true, description: "公开链接 URL。" },
         save_images: { type: "boolean", description: "是否落图字节（默认 true）。" },
@@ -1193,7 +1235,7 @@ function researchTools(ctx, call, memberName, agent) {
     defineTool({
       name: "research_submit",
       description:
-        "把研究的产出交到黑板上：结论（必须引用至少一条证据，或者写成负结果）、证据、问题、回答、求助、决定。先落库再标任务完成；同一次提交重试用同一个 submission_id，不会记两遍。",
+        "把研究主张与出处交到黑板。只需提供 claim.text 与 evidence（传 doc_id 或 url 即可，宿主自动补全标题、来源与任务归属；未缓存的公开网址宿主会自动补抓）。",
       parameters: {
         kind: {
           type: "string",
@@ -1202,16 +1244,10 @@ function researchTools(ctx, call, memberName, agent) {
         },
         submission_id: {
           type: "string",
-          description: "幂等键。重试同一次提交要原样带上（不给就由插件生成）。",
+          description: "幂等键（可选，默认由插件生成）。",
         },
         task_id: { type: "string", description: "这条产出属于哪个任务（task-2 之类）。" },
         route_id: { type: "string", description: "属于哪条路线；不填就用你自己的路线。" },
-        target_id: { type: "string", description: "这条产出针对的目标 id（可选）。" },
-        dimension_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "这条产出覆盖的维度 id（可选）。",
-        },
         claim: {
           type: "object",
           description: "kind=claim/negative 时用。",
@@ -1220,13 +1256,13 @@ function researchTools(ctx, call, memberName, agent) {
             basis: {
               type: "string",
               enum: ["checked_fact", "source_claim", "inference", "observation"],
-              description: "依据类型：核对过的事实 / 来源自己的说法 / 我们的推断 / 实测观察。",
+              description: "依据类型（默认 checked_fact）。",
             },
-            conditions: { type: "array", items: { type: "string" }, description: "适用条件。" },
+            conditions: { type: "array", items: { type: "string" }, description: "适用条件（可选）。" },
             scope: { type: "string", description: "结论适用范围/边界（可选）。" },
             valid_window: {
               type: "object",
-              description: "结论的时效窗口（可选）：起止时间、截至时间、是否开放边界及理由。",
+              description: "结论的时效窗口（可选）。",
               properties: {
                 from: { type: "string" },
                 to: { type: "string" },
@@ -1249,53 +1285,48 @@ function researchTools(ctx, call, memberName, agent) {
         },
         evidence: {
           type: "array",
-          description: "这次一并交的证据。同来源 + 同版本 + 同定位只记一条。",
+          description: "证据列表：只需传 doc_id（web_fetch 返回）或 url，其余字段均可由宿主自动补全。",
           items: {
             type: "object",
             properties: {
-              source: {
-                type: "object",
-                required: true,
-                properties: {
-                  kind: {
-                    type: "string",
-                    required: true,
-                    enum: ["paper", "web", "code", "data", "proof", "geo_point", "other"],
-                  },
-                  title: { type: "string", required: true },
-                  ref: {
-                    type: "string",
-                    required: true,
-                    description: "arXiv 号 / DOI / URL / POI 回执或资产 id。",
-                  },
-                  asset_id: { type: "string" },
-                  version: { type: "string", description: "如 v3。" },
-                },
-              },
+              doc_id: { type: "string", description: "宿主返回的文档编号（web_fetch / sense_read_link 返回的 docId）。" },
+              url: { type: "string", description: "原始公开网址（未先 web_fetch 时宿主会自动补抓）。" },
+              probe_id: { type: "string", description: "PDF / 代码仓 / 坐标等特定资产探针返回的 probeId（普通网页无需填写）。" },
               locator: {
                 type: "object",
-                description: "定位：章节 / 表号 / 图号 + 原文摘句。页码可选，没有不算降级。",
+                description: "定位（可选）：章节或原文摘句。",
                 properties: {
-                  section: { type: "string", description: "如 §4.2 / Table 2 / Figure 3。" },
-                  quote: { type: "string", description: "原文摘句，逐字。" },
+                  section: { type: "string", description: "章节/表号/标题（可选）。" },
+                  quote: { type: "string", description: "原文摘句（可选）。" },
                   page: { type: "integer" },
                   lines: { type: "string" },
                 },
               },
+              source: {
+                type: "object",
+                description: "可选；传了 doc_id 或 url 时宿主会自动补全。",
+                properties: {
+                  kind: {
+                    type: "string",
+                    enum: ["paper", "web", "code", "data", "proof", "geo_point", "other"],
+                  },
+                  title: { type: "string" },
+                  ref: { type: "string" },
+                  asset_id: { type: "string" },
+                  version: { type: "string" },
+                },
+              },
               access: { type: "string", enum: ["full_text", "abstract_only", "unavailable"] },
-              how: { type: "string", required: true, description: "怎么拿到的：检索 / 下载 / 实测。" },
-              doc_id: { type: "string", description: "本 run 宿主 CAS 文档 handle id（web_fetch / sense_read_link 返回）。" },
-              probe_id: { type: "string", description: "本 run 探针回执 id（research_probe_asset 返回的 probeId）。" },
-              source_level: { type: "string", description: "来源等级：primary / secondary / unknown 等。" },
-              source_criterion: { type: "string", description: "判据：为什么算这个来源等级。" },
-              source_tier: { type: "string", enum: ["official", "ota_platform", "user_experience", "academic", "unknown"], description: "有判据的来源分级（可选）。" },
-              observed_at: { type: "string", description: "实际观察/抓取的 ISO 时间。" },
-              place_receipt_id: { type: "string", description: "地理坐标证据必填：sense_geo_places 返回的 receiptId。" },
-              poi_id: { type: "string", description: "可选：POI 唯一标识。" },
-              coordinates: { type: "array", items: { type: "number" }, description: "可选：[lng, lat]（须与 place_receipt_id 实查一致）。" },
+              how: { type: "string", description: "可选，宿主默认补 web_fetch。" },
+              source_level: { type: "string", description: "来源等级：primary / secondary / unknown（可选）。" },
+              source_criterion: { type: "string", description: "来源判据（可选）。" },
+              source_tier: { type: "string", enum: ["official", "ota_platform", "user_experience", "academic", "unknown"] },
+              observed_at: { type: "string", description: "观察时间（可选，宿主自动补齐）。" },
+              place_receipt_id: { type: "string", description: "地理坐标证据用：sense_geo_places 返回的 receiptId。" },
+              poi_id: { type: "string" },
+              coordinates: { type: "array", items: { type: "number" } },
               geo_point: {
                 type: "object",
-                description: "可选：地理点凭证对象。",
                 properties: {
                   receipt_id: { type: "string" },
                   poi_id: { type: "string" },
@@ -1310,7 +1341,7 @@ function researchTools(ctx, call, memberName, agent) {
         to: { type: "string", description: "提问 / 求助指定接收者；不填就是公开。" },
         answer_to: { type: "string", description: "kind=answer 时，回答的是哪条留言（post id）。" },
       },
-      timeoutMs: 60_000,
+      timeoutMs: 90_000,
       async execute(args) {
         const submissionId =
           typeof args.submission_id === "string" && args.submission_id !== ""
@@ -1364,13 +1395,18 @@ function researchTools(ctx, call, memberName, agent) {
           ...(Array.isArray(args.evidence)
             ? {
                 evidence: args.evidence.map((entry) => ({
-                  source: {
-                    kind: entry.source?.kind,
-                    title: entry.source?.title,
-                    ref: entry.source?.ref,
-                    assetId: entry.source?.asset_id,
-                    version: entry.source?.version,
-                  },
+                  ...(entry.url ? { url: entry.url } : {}),
+                  ...(entry.source && typeof entry.source === "object"
+                    ? {
+                        source: {
+                          kind: entry.source?.kind,
+                          title: entry.source?.title,
+                          ref: entry.source?.ref,
+                          assetId: entry.source?.asset_id,
+                          version: entry.source?.version,
+                        },
+                      }
+                    : {}),
                   locator: entry.locator
                     ? {
                         section: entry.locator.section,
@@ -1379,8 +1415,8 @@ function researchTools(ctx, call, memberName, agent) {
                         lines: entry.locator.lines,
                       }
                     : null,
-                  access: entry.access ?? "full_text",
-                  how: entry.how,
+                  ...(entry.access ? { access: entry.access } : {}),
+                  ...(entry.how ? { how: entry.how } : {}),
                   ...(entry.doc_id ? { docId: entry.doc_id } : {}),
                   ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
                   ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),
@@ -1414,8 +1450,18 @@ function researchTools(ctx, call, memberName, agent) {
         };
         const outcome = await call("swarm", "submit", payload);
         if (outcome.error) return outcome.error;
-        // 先落库再完成任务：落库失败就不动任务板。
-        if (args.task_id && (args.kind === "claim" || args.kind === "negative" || args.kind === "evidence")) {
+        // 按宿主实际接收结果决定任务完成：只有真正落库了有效证据（或负结果）才自动把任务标完成。
+        const acceptedEvidence = Number(
+          outcome.result?.acceptedEvidenceCount ??
+            (Array.isArray(outcome.result?.evidenceIds) ? outcome.result.evidenceIds.length : 0),
+        );
+        const shouldCompleteTask =
+          args.kind === "negative" || acceptedEvidence > 0;
+        if (
+          args.task_id &&
+          (args.kind === "claim" || args.kind === "negative" || args.kind === "evidence") &&
+          shouldCompleteTask
+        ) {
           try {
             let task = null;
             try {
@@ -1492,21 +1538,22 @@ function researchTools(ctx, call, memberName, agent) {
         },
         evidence: {
           type: "array",
-          description: "核实必须带：你自己核到的那条证据（来源 + 章节/表号 + 摘句）。",
+          description: "可选：你额外核到的证据（传 doc_id 或 url 即可，宿主会自动关联你读过的原件回执并补全字段）。",
           items: {
             type: "object",
             properties: {
+              doc_id: { type: "string", description: "本 run 宿主 CAS 文档 handle id（可选）。" },
+              url: { type: "string", description: "原始公开网址（可选）。" },
+              probe_id: { type: "string", description: "本 run 探针回执 id（可选）。" },
               source: {
                 type: "object",
-                required: true,
                 properties: {
                   kind: {
                     type: "string",
-                    required: true,
                     enum: ["paper", "web", "code", "data", "proof", "geo_point", "other"],
                   },
-                  title: { type: "string", required: true },
-                  ref: { type: "string", required: true },
+                  title: { type: "string" },
+                  ref: { type: "string" },
                   version: { type: "string" },
                 },
               },
@@ -1520,11 +1567,10 @@ function researchTools(ctx, call, memberName, agent) {
                 },
               },
               access: { type: "string", enum: ["full_text", "abstract_only", "unavailable"] },
-              how: { type: "string", required: true },
-              doc_id: { type: "string", description: "本 run 宿主 CAS 文档 handle id。" },
-              probe_id: { type: "string", description: "本 run 探针回执 id。" },
+              how: { type: "string" },
               source_level: { type: "string", description: "来源等级：primary / secondary / unknown。" },
               source_criterion: { type: "string", description: "来源等级判据。" },
+              source_tier: { type: "string", enum: ["official", "ota_platform", "user_experience", "academic", "unknown"] },
               observed_at: { type: "string", description: "观察时间（ISO）。" },
             },
           },
@@ -1573,12 +1619,17 @@ function researchTools(ctx, call, memberName, agent) {
           ...(Array.isArray(args.evidence)
             ? {
                 evidence: args.evidence.map((entry) => ({
-                  source: {
-                    kind: entry.source?.kind,
-                    title: entry.source?.title,
-                    ref: entry.source?.ref,
-                    version: entry.source?.version,
-                  },
+                  ...(entry.url ? { url: entry.url } : {}),
+                  ...(entry.source && typeof entry.source === "object"
+                    ? {
+                        source: {
+                          kind: entry.source?.kind,
+                          title: entry.source?.title,
+                          ref: entry.source?.ref,
+                          version: entry.source?.version,
+                        },
+                      }
+                    : {}),
                   locator: entry.locator
                     ? {
                         section: entry.locator.section,
@@ -1587,8 +1638,8 @@ function researchTools(ctx, call, memberName, agent) {
                         lines: entry.locator.lines,
                       }
                     : null,
-                  access: entry.access ?? "full_text",
-                  how: entry.how,
+                  ...(entry.access ? { access: entry.access } : {}),
+                  ...(entry.how ? { how: entry.how } : {}),
                   ...(entry.doc_id ? { docId: entry.doc_id } : {}),
                   ...(entry.probe_id ? { probeId: entry.probe_id } : {}),
                   ...(entry.source_level ? { sourceLevel: entry.source_level } : {}),

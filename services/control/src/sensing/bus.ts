@@ -119,6 +119,8 @@ export type SoftWatermarkCheck = (input: {
   account: string;
   dossier: string;
   run: string;
+  operation?: "search" | "fetch" | "submit_fetch";
+  url?: string;
 }) =>
   | Promise<SoftWatermarkDecision | boolean>
   | SoftWatermarkDecision
@@ -181,6 +183,8 @@ export type WebFetchInput = {
   readProfile?: string;
   parentReceiptId?: string;
   sourceReceiptId?: string;
+  /** 宿主在提交阶段替模型自动补抓未缓存来源，绕开新搜索限制但仍受总预算与出网安全约束。 */
+  submitBackfill?: boolean;
 };
 
 export type ReadLinkInput = WebFetchInput & {
@@ -190,6 +194,8 @@ export type ReadLinkInput = WebFetchInput & {
 };
 
 export type DocResult = DocHandle & {
+  docId: string;
+  excerpt?: string;
   receiptId: string;
   cached: boolean;
   duplicate: boolean;
@@ -390,7 +396,7 @@ type RouteState = { hits: number; zeroGainStreak: number };
 const domainUsage = new Map<string, DomainState>();
 const routeUsage = new Map<string, RouteState>();
 const seenEvidence = new Map<string, Set<string>>();
-const inflightFetches = new Map<string, Promise<{ handle: DocHandle; docId: string }>>();
+const inflightFetches = new Map<string, Promise<{ handle: DocHandle; docId: string; markdown?: string }>>();
 
 const sha256Hex = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -841,12 +847,16 @@ export class SensingBus {
     };
   }
 
-  private async softState(): Promise<SoftWatermarkDecision> {
+  private async softState(
+    opts: { operation?: "search" | "fetch" | "submit_fetch"; url?: string } = {},
+  ): Promise<SoftWatermarkDecision> {
     if (!this.deps.softWatermark) return { reached: false };
     const result = await this.deps.softWatermark({
       account: this.context.account,
       dossier: this.context.dossier,
       run: this.context.run,
+      ...(opts.operation ? { operation: opts.operation } : {}),
+      ...(opts.url ? { url: opts.url } : {}),
     });
     if (typeof result === "boolean") return { reached: result };
     return {
@@ -1395,6 +1405,24 @@ export class SensingBus {
     return { handle: toDocHandle(doc), guard };
   }
 
+  private buildBodyExcerpt(text: string | null | undefined, maxChars = 2400): { excerpt: string; truncated: boolean } {
+    const clean = String(text ?? "").replace(/\r\n?/g, "\n").trim();
+    if (!clean) return { excerpt: "", truncated: false };
+    if (clean.length <= maxChars) return { excerpt: clean, truncated: false };
+    return { excerpt: `${clean.slice(0, maxChars).trimEnd()}\n…`, truncated: true };
+  }
+
+  private async readCachedExcerpt(doc: StoredDocument, maxChars = 2400): Promise<{ excerpt: string; truncated: boolean }> {
+    if (!doc.storageKey) return { excerpt: "", truncated: false };
+    try {
+      const bytes = await readDocumentAsset(this.context.account, this.context.run, doc.storageKey);
+      if (!bytes) return { excerpt: "", truncated: false };
+      return this.buildBodyExcerpt(bytes.toString("utf8"), maxChars);
+    } catch {
+      return { excerpt: "", truncated: false };
+    }
+  }
+
   async webFetch(input: WebFetchInput): Promise<DocResult> {
     const rawUrl = String(input.url ?? "").trim();
     if (!rawUrl) throw new ApiFailure("FETCH_URL_INVALID", 400, "缺少要抓取的 URL。");
@@ -1406,6 +1434,7 @@ export class SensingBus {
     const cached = await this.loadCachedDocument(urlKey, readProfile);
     if (cached) {
       const { handle, guard } = this.cachedDocResult(cached, domain, true);
+      const { excerpt, truncated } = await this.readCachedExcerpt(cached);
       const receipt = await this.writeReceipt({
         op: "web_fetch",
         normalizedKey,
@@ -1418,12 +1447,25 @@ export class SensingBus {
           url: urlKey,
           finalUrl: handle.finalUrl,
           pageType: handle.pageType,
+          ...(excerpt ? { excerpt: excerpt.slice(0, 800) } : {}),
           guard,
         },
       });
-      return { ...handle, receiptId: receipt.id, cached: true, duplicate: true, guard };
+      return {
+        ...handle,
+        docId: handle.id,
+        ...(excerpt ? { excerpt } : {}),
+        more: handle.more || truncated,
+        receiptId: receipt.id,
+        cached: true,
+        duplicate: true,
+        guard,
+      };
     }
-    const soft = await this.softState();
+    const soft = await this.softState({
+      operation: input.submitBackfill ? "submit_fetch" : "fetch",
+      url: urlKey,
+    });
     if (soft.reached) {
       const failure = this.softFailure(soft);
       await this.failReceipt("web_fetch", normalizedKey, this.cachedGuard(domain, {
@@ -1450,6 +1492,7 @@ export class SensingBus {
           dossier: this.context.dossier,
           run: this.context.run,
           url: urlKey,
+          ...(input.submitBackfill ? { policyOperation: "submit_fetch" as const } : {}),
         });
         if (!outcome.ok) {
           throw new ApiFailure(outcome.code, apiStatusOf(outcome.status), outcome.message);
@@ -1494,14 +1537,14 @@ export class SensingBus {
           httpStatus: typeof payload.status === "number" ? payload.status : null,
           mimeType: docMimeType,
         });
-        return { handle, docId: handle.id };
+        return { handle, docId: handle.id, markdown };
       })();
       inflightFetches.set(inflightKey, shared);
       shared.finally(() => {
         if (inflightFetches.get(inflightKey) === shared) inflightFetches.delete(inflightKey);
       }).catch(() => undefined);
     }
-    let fetched: { handle: DocHandle; docId: string };
+    let fetched: { handle: DocHandle; docId: string; markdown?: string };
     try {
       fetched = await shared;
     } catch (error) {
@@ -1523,6 +1566,7 @@ export class SensingBus {
       ...(duplicate ? { reasonCode: "duplicate_query" as const } : {}),
       gained,
     });
+    const { excerpt, truncated } = this.buildBodyExcerpt(fetched.markdown);
     const receipt = await this.writeReceipt({
       op: "web_fetch",
       normalizedKey,
@@ -1537,11 +1581,15 @@ export class SensingBus {
         finalUrl: fetched.handle.finalUrl,
         title: fetched.handle.title,
         pageType: fetched.handle.pageType,
+        ...(excerpt ? { excerpt: excerpt.slice(0, 800) } : {}),
         guard,
       },
     });
     return {
       ...fetched.handle,
+      docId: fetched.handle.id,
+      ...(excerpt ? { excerpt } : {}),
+      more: fetched.handle.more || truncated,
       receiptId: receipt.id,
       cached: false,
       duplicate,
@@ -1570,6 +1618,7 @@ export class SensingBus {
       }
       if (!bypassBlockedShell) {
         const { handle, guard } = this.cachedDocResult(cached, domain, true);
+        const { excerpt, truncated } = await this.readCachedExcerpt(cached);
         const receipt = await this.writeReceipt({
           op: "read_link",
           normalizedKey,
@@ -1582,13 +1631,23 @@ export class SensingBus {
             url: urlKey,
             finalUrl: handle.finalUrl,
             platform: "cached",
+            ...(excerpt ? { excerpt: excerpt.slice(0, 800) } : {}),
             guard,
           },
         });
-        return { ...handle, receiptId: receipt.id, cached: true, duplicate: true, guard };
+        return {
+          ...handle,
+          docId: handle.id,
+          ...(excerpt ? { excerpt } : {}),
+          more: handle.more || truncated,
+          receiptId: receipt.id,
+          cached: true,
+          duplicate: true,
+          guard,
+        };
       }
     }
-    const soft = await this.softState();
+    const soft = await this.softState({ operation: "fetch", url: urlKey });
     if (soft.reached) {
       const failure = this.softFailure(soft);
       await this.failReceipt("read_link", normalizedKey, this.cachedGuard(domain, {
@@ -1722,6 +1781,7 @@ export class SensingBus {
     ]);
     const guard = this.finalizeGuard(reserved.guard, { gained });
     const resultRecord = result as unknown as Record<string, unknown>;
+    const { excerpt, truncated } = this.buildBodyExcerpt(markdown);
     const receipt = await this.writeReceipt({
       op: "read_link",
       normalizedKey,
@@ -1748,12 +1808,22 @@ export class SensingBus {
         ...(typeof resultRecord.sourceCriterion === "string"
           ? { sourceCriterion: resultRecord.sourceCriterion }
           : {}),
+        ...(excerpt ? { excerpt: excerpt.slice(0, 800) } : {}),
         imageUrls: result.imageUrls ?? [],
         candidateCount: candidates.length,
         guard,
       },
     });
-    return { ...handle, receiptId: receipt.id, cached: false, duplicate: false, guard };
+    return {
+      ...handle,
+      docId: handle.id,
+      ...(excerpt ? { excerpt } : {}),
+      more: handle.more || truncated,
+      receiptId: receipt.id,
+      cached: false,
+      duplicate: false,
+      guard,
+    };
   }
 
   private async runtimeMeta(): Promise<{
@@ -2608,7 +2678,7 @@ export class SensingBus {
   private async guardProbeRead(url: string, parentReceiptId: string | null, onNetwork: () => void): Promise<void> {
     onNetwork();
     const domain = hostOfUrl(url) || "unknown";
-    const soft = await this.softState();
+    const soft = await this.softState({ operation: "fetch", url });
     if (soft.reached) {
       const base = this.softFailure(soft);
       const guard = this.cachedGuard(domain, { reasonCode: "soft_watermark" });
@@ -2875,7 +2945,10 @@ export class SensingBus {
         guard: baseGuard,
       },
     });
-    const soft = await this.softState();
+    const soft = await this.softState({
+      operation: "fetch",
+      ...(candidateUrl ? { url: candidateUrl } : {}),
+    });
     let networkUsed = false;
     const preflightDeps: PreflightDeps = {
       ...(this.deps.preflight ?? {}),

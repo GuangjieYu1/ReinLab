@@ -550,18 +550,29 @@ export function createSwarmSpendGuard(
     client: pg.PoolClient,
     account: string,
     run: string,
-  ): Promise<{ maxCny: number } | null> => {
+  ): Promise<{ maxCny: number; finishReserveCny: number } | null> => {
     const row = (
       await client.query(
-        "select driver_version, contract from swarm_run where account_id=$1 and run_id=$2",
+        "select state, driver_version, contract from swarm_run where account_id=$1 and run_id=$2",
         [account, run],
       )
-    ).rows[0] as { driver_version?: unknown; contract?: unknown } | undefined;
+    ).rows[0] as { state?: unknown; driver_version?: unknown; contract?: unknown } | undefined;
     if (!row || Number(row.driver_version ?? 0) < 2) return null;
-    const contract = (row.contract ?? null) as { budget?: { maxCny?: unknown } } | null;
+    const contract = (row.contract ?? null) as {
+      budget?: { maxCny?: unknown; finishReserveCny?: unknown };
+    } | null;
     const maxCny = Number(contract?.budget?.maxCny ?? 0);
-    if (!Number.isFinite(maxCny) || maxCny <= 0) return { maxCny: 0 };
-    return { maxCny };
+    if (!Number.isFinite(maxCny) || maxCny <= 0) return { maxCny: 0, finishReserveCny: 0 };
+    const state = String(row.state ?? "");
+    const windDownState = state === "near_limit" || state === "finishing" || state === "awaiting_review";
+    const explicitReserve = Number(contract?.budget?.finishReserveCny ?? NaN);
+    const defaultReserve = maxCny >= 3 ? Math.min(Number((maxCny * 0.1).toFixed(2)), 1.2) : 0;
+    const finishReserveCny = windDownState
+      ? 0
+      : Number.isFinite(explicitReserve) && explicitReserve >= 0
+        ? Math.min(explicitReserve, maxCny * 0.3)
+        : defaultReserve;
+    return { maxCny, finishReserveCny };
   };
   const skippedNotFound = (error: unknown) =>
     error instanceof ApiFailure && error.code === "SPEND_HOLD_NOT_FOUND";
@@ -616,6 +627,7 @@ export function createSwarmSpendGuard(
           requestKey: input.requestKey,
           reservedCny,
           maxCny: info.maxCny,
+          ...(info.finishReserveCny > 0 ? { finishReserveCny: info.finishReserveCny } : {}),
         });
         return { allowed: true, hold } as const;
       }),
@@ -707,7 +719,7 @@ export function createSwarmWebToolsPolicy(database: Database) {
   return async (input: {
     account: string;
     run: string;
-    operation: "search" | "fetch";
+    operation: "search" | "fetch" | "submit_fetch";
     url?: string;
   }): Promise<{
     allowed: boolean;
@@ -771,15 +783,29 @@ export function createSwarmWebToolsPolicy(database: Database) {
       });
       const reached = state === "near_limit" || state === "finishing" || soft.reached;
       if (!reached) return { allowed: true };
+      const spentCny = Number(spentRow?.spent_cny ?? 0);
+      const terminal = ["done", "partial", "unresolved", "cancelled", "failed"].includes(state);
+      if (input.operation === "submit_fetch" && !terminal && !(maxCny > 0 && spentCny >= maxCny)) {
+        return { allowed: true };
+      }
       if (input.operation === "fetch" && input.url) {
+        const rawUrl = input.url.slice(0, 500);
         const hit = (
           await client.query(
             `select 1 from swarm_source_hit
               where account_id=$1 and run_id=$2 and url=$3 limit 1`,
-            [input.account, input.run, input.url.slice(0, 500)],
+            [input.account, input.run, rawUrl],
           )
         ).rowCount;
         if (hit) return { allowed: true };
+        const docHit = (
+          await client.query(
+            `select 1 from swarm_document
+              where account_id=$1 and run_id=$2 and (url_key=$3 or final_url=$3) limit 1`,
+            [input.account, input.run, rawUrl],
+          )
+        ).rowCount;
+        if (docHit) return { allowed: true };
       }
       return {
         allowed: false,

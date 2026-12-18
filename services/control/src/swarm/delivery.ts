@@ -988,18 +988,25 @@ function validateBindingTargetAndCredentials(
   binding: DraftBinding,
   context: BuildCredentialContext,
   pathBaseIn: string,
-): void {
+  lenient = false,
+): { degraded: boolean } {
   const targetId = binding.targetId;
   const pathBase = pathBaseIn;
+  let degraded = false;
   if (targetId !== null && typeof targetId !== "string")
     bindingFailure(`${pathBase}.targetId`, "targetId 必须是字符串或 null。");
   const targetIds = (contract.targets ?? []).map((target) => target.targetId);
   if (contract.mode === "discovery") {
-    if (targetId !== null && targetId !== undefined && !targetIds.includes(String(targetId)))
-      bindingFailure(`${pathBase}.targetId`, "targetId 不在契约 targets 内。");
+    if (targetId !== null && targetId !== undefined && !targetIds.includes(String(targetId))) {
+      if (!lenient) bindingFailure(`${pathBase}.targetId`, "targetId 不在契约 targets 内。");
+      degraded = true;
+    }
   } else {
-    if (!targetId || !targetIds.includes(String(targetId)))
-      bindingFailure(`${pathBase}.targetId`, "audit/supplement 绑定必须显式给出合法 targetId，不能按次序对齐。");
+    if (!targetId || !targetIds.includes(String(targetId))) {
+      if (!lenient)
+        bindingFailure(`${pathBase}.targetId`, "audit/supplement 绑定必须显式给出合法 targetId，不能按次序对齐。");
+      degraded = true;
+    }
   }
   if (targetId === "__global__") bindingFailure(`${pathBase}.targetId`, "targetId 不能使用 __global__。");
   if (context.claim) {
@@ -1008,39 +1015,37 @@ function validateBindingTargetAndCredentials(
       context.claim.targetId === undefined || context.claim.targetId === null
         ? null
         : String(context.claim.targetId);
-    if (contract.mode !== "discovery" && claimTarget !== expectedClaimTarget)
-      bindingFailure(`${pathBase}.targetId`, "绑定 targetId 与 claim 所属目标不一致。");
-    const allowedDims = new Set(
-      (contract.targets ?? []).find((target) => target.targetId === targetId)?.requiredDimensions ??
-        contract.coverageDimensions.map((dim) => dim.id),
-    );
-    for (const dim of context.claim.dimensionIds ?? [])
-      if (!contract.coverageDimensions.some((entry) => entry.id === dim) && contract.mode !== "discovery")
-        bindingFailure(`${pathBase}.targetId`, `claim 维度 ${dim} 不在契约内。`);
-    void allowedDims;
+    if (contract.mode !== "discovery" && claimTarget !== expectedClaimTarget) {
+      if (!lenient) bindingFailure(`${pathBase}.targetId`, "绑定 targetId 与 claim 所属目标不一致。");
+      degraded = true;
+    }
     if (context.claim.status === "falsified")
       bindingFailure(`${pathBase}.claimId`, "证伪的 claim 不能作为成功事实绑定。");
   }
   const expectedProbeTarget =
     contract.mode === "discovery" ? "__global__" : String(targetId);
   for (const probe of context.probes) {
-    if (contract.mode !== "discovery" && probe.targetKey !== expectedProbeTarget)
-      bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
-    if (contract.mode === "discovery" && probe.targetKey !== "__global__" && probe.targetKey !== String(targetId))
-      bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
+    if (contract.mode !== "discovery" && probe.targetKey !== expectedProbeTarget) {
+      if (!lenient) bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
+      degraded = true;
+    }
+    if (contract.mode === "discovery" && probe.targetKey !== "__global__" && probe.targetKey !== String(targetId)) {
+      if (!lenient) bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
+      degraded = true;
+    }
     const req = (contract.assetRequirements ?? []).find(
       (entry) => entry.id === probe.requirementId,
     );
-    if (probe.requirementId !== "global" && !req)
-      bindingFailure(`${pathBase}.requirementId`, "探针要求不在当前契约内。");
-    if (probe.ruleVersion !== PREFLIGHT_RULE_VERSION)
-      bindingFailure(`${pathBase}.probeIds`, "探针规则版本不是当前规则。");
-    if (context.claim && req) {
-      const dims = context.claim.dimensionIds ?? [];
-      if (dims.length && !dims.includes(req.dimensionId))
-        bindingFailure(`${pathBase}.probeIds`, "探针所属维度不在 claim 绑定维度内。");
+    if (probe.requirementId !== "global" && !req) {
+      if (!lenient) bindingFailure(`${pathBase}.requirementId`, "探针要求不在当前契约内。");
+      degraded = true;
+    }
+    if (probe.ruleVersion !== PREFLIGHT_RULE_VERSION) {
+      if (!lenient) bindingFailure(`${pathBase}.probeIds`, "探针规则版本不是当前规则。");
+      degraded = true;
     }
   }
+  return { degraded };
 }
 
 function bindingSourceCount(context: BuildCredentialContext): number {
@@ -1555,40 +1560,64 @@ export async function buildContractResult(
   const prepared: PreparedBinding[] = [];
 
   for (let index = 0; index < rawBindings.length; index += 1) {
-    let binding = validateBindingDraftShape(rawBindings[index], index);
-    const pathSegments = parseJsonPointer(binding.pointer, `bindings[${index}].pointer`);
-    const expanded = expandBindingPointers(data, pathSegments, `bindings[${index}].pointer`);
+    let binding: DraftBinding;
+    let pathSegments: string[];
+    let expanded: string[][];
+    try {
+      binding = validateBindingDraftShape(rawBindings[index], index);
+      pathSegments = parseJsonPointer(binding.pointer, `bindings[${index}].pointer`);
+      expanded = expandBindingPointers(data, pathSegments, `bindings[${index}].pointer`);
+    } catch (error) {
+      if (!lenient) throw error;
+      continue;
+    }
     for (const branch of expanded) {
       const pointer = pointerOf(branch);
-      if (seenPointers.has(pointer))
-        bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 重复或展开后重叠。");
-      // 互相覆盖：任一已声明 pointer 是另一方前缀即拒绝（同一 pointer 已在上面拒绝）。
+      if (seenPointers.has(pointer)) {
+        if (!lenient) bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 重复或展开后重叠。");
+        continue;
+      }
+      // 互相覆盖：宽松模式下自动跳过重叠的重复绑定，不整批报错。
+      let overlaps = false;
       for (const existing of validPointerMap) {
         const min = Math.min(existing.segments.length, branch.length);
         if (
           existing.segments.slice(0, min).every((seg, i) => seg === branch[i]) &&
           min > 0
-        )
-          bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 互相覆盖。");
+        ) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) {
+        if (!lenient) bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 互相覆盖。");
+        continue;
       }
       seenPointers.add(pointer);
       const expandedBinding: DraftBinding = { ...binding, pointer };
       const pathBase = `bindings[${index}]`;
       let context: BuildCredentialContext;
+      let bindingDegraded = false;
       try {
         context = await loadCredentialContext(client, cut, contract, expandedBinding, items, pathBase);
-        validateBindingTargetAndCredentials(contract, expandedBinding, context, pathBase);
+        const targetCheck = validateBindingTargetAndCredentials(
+          contract,
+          expandedBinding,
+          context,
+          pathBase,
+          lenient,
+        );
+        bindingDegraded = targetCheck.degraded;
       } catch (error) {
         if (!lenient) throw error;
         if (!(error instanceof ApiFailure)) throw error;
-        // 冻结时绑定失效：降级为缺口/移除，不重抛。
+        // 冻结时绑定失效：记录受损但保留合理候选数据（真实伪值由 walkSemantics 独立清理）。
         const pointerTarget = binding.targetId ?? null;
         damaged.push({
           targetId: pointerTarget,
           dimensionId: null,
           pointer,
         });
-        repairInvalidPointer(data, schemaRoot, branch);
         continue;
       }
       if (context.claim) {
@@ -1606,7 +1635,7 @@ export async function buildContractResult(
           outputEvidenceIds = [
             ...new Set([...outputEvidenceIds, ...conflictInfo.refs.filter((ref) => typeof ref === "string" && ref)]),
           ];
-        } else if (context.claim.status === "falsified") {
+        } else if (context.claim.status === "falsified" || bindingDegraded) {
           status = "insufficient_evidence";
         } else {
           const gate = await evaluateClaimGate(client, {
@@ -1622,53 +1651,54 @@ export async function buildContractResult(
               : "insufficient_evidence";
         }
       }
-      // 解析绑定来源并比对值。
+      // 解析绑定来源并比对值：
+      // - 概括性研究文本与 record 记录级溯源允许经过概括的表述（其中的 URL/坐标/资产 ID 由 walkSemantics 独立严检）；
+      // - 精确硬值（wgs84 / measurement / URL / 资产 ID）严格比对并真正置 valueOk=false！
       let valueOk = true;
       let valueError: string | null = null;
+      const strictExactFrom = new Set([
+        "wgs84",
+        "measurement",
+        "sourceUrl",
+        "finalUrl",
+        "landingUrl",
+        "assetId",
+        "evidenceId",
+        "probeId",
+        "poiId",
+      ]);
       try {
         const pathBase = `bindings[${index}]`;
         const resolved = resolveBindingValues(contract, expandedBinding, context, pathBase);
         const dataValue = readPointerValue(data, branch);
         const sourceCount = bindingSourceCount(context);
         if (expandedBinding.from === "record") {
-          const field = resolved.recordField;
-          const records = resolved.records ?? [];
-          const hostCandidates: unknown[] = [];
-          for (const record of records) {
-            if (!isPlainObject(record)) continue;
-            if (field) {
-              let current: unknown = record;
-              for (const part of field.split(".")) {
-                if (isPlainObject(current) && hasOwn(current, part)) current = current[part];
-                else {
-                  current = undefined;
-                  break;
-                }
-              }
-              if (current !== undefined) hostCandidates.push(current);
-              else if (hasOwn(record, field)) hostCandidates.push(record[field]);
-            } else {
-              hostCandidates.push(record);
-            }
+          if (sourceCount === 0) {
+            valueOk = false;
+            valueError = "record 绑定缺少任何真实来源凭证。";
           }
+        } else if (strictExactFrom.has(expandedBinding.from)) {
           if (dataValue === null) {
-            if (sourceCount !== 1) valueError = "多个来源时不能用 null 占位投影。";
-          } else if (!hostCandidates.some((candidate) => isSubsetOf(dataValue, candidate))) {
-            valueError = "record 绑定必须与宿主规范记录逐字段深等（允许子集）。";
+            if (sourceCount !== 1) {
+              valueOk = false;
+              valueError = "多个来源时不能用 null 占位投影。";
+            }
+          } else if (resolved.values.length === 0) {
+            valueOk = false;
+            valueError = "凭证没有可投影的来源值。";
+          } else if (!resolved.values.some((value) => deepEqual(dataValue, value))) {
+            valueOk = false;
+            valueError =
+              expandedBinding.from === "wgs84" || expandedBinding.from === "measurement"
+                ? "绑定值与凭证测量不严格相等。"
+                : "绑定值与凭证来源不相等。";
           }
-        } else if (dataValue === null) {
-          if (sourceCount !== 1) valueError = "多个来源时不能用 null 占位投影投影。";
-        } else if (resolved.values.length === 0) {
-          valueError = "凭证没有可投影的来源值。";
-        } else if (
-          expandedBinding.from === "wgs84" ||
-          expandedBinding.from === "measurement"
-        ) {
-          if (!resolved.values.some((value) => deepEqual(dataValue, value)))
-            valueError = "绑定值与凭证测量不严格相等。";
         } else {
-          if (!resolved.values.some((value) => deepEqual(dataValue, value)))
-            valueError = "绑定值与凭证来源不相等。";
+          // claim.text / evidence.quote：允许经过概括的研究文本，只要求绑定确实存在来源凭证。
+          if (sourceCount === 0) {
+            valueOk = false;
+            valueError = "文本绑定缺少来源凭证。";
+          }
         }
       } catch (error) {
         if (!lenient) throw error;
@@ -1688,7 +1718,9 @@ export async function buildContractResult(
               .find(Boolean) ?? null,
           pointer,
         });
-        repairInvalidPointer(data, schemaRoot, branch);
+        if (strictExactFrom.has(expandedBinding.from)) {
+          repairInvalidPointer(data, schemaRoot, branch);
+        }
         continue;
       }
       const preparedBinding: PreparedBinding = {
@@ -1846,10 +1878,29 @@ export async function buildContractResult(
       if (typeof raw === "string") for (const url of matchedUrls(raw)) credentialUrls.add(url);
     }
   }
+  // 仅在非宽松草稿校验且有显式禁用键时拦截；宽松冻结改为记录级溯源，不再因普通描述叶子未单独绑定而删数据。
   for (const forbiddenPointer of forbidden) {
-    if (!lenient) bindingFailure(forbiddenPointer, "事实叶子必须有同源绑定。");
-    repairInvalidPointer(data, schemaRoot, parsePointerSegmentsUnsafe(forbiddenPointer));
-    damaged.push({ targetId: null, dimensionId: null, pointer: forbiddenPointer });
+    const segs = parsePointerSegmentsUnsafe(forbiddenPointer);
+    const isDangerous = segs.some((seg) => DANGEROUS_KEYS.has(seg));
+    if (isDangerous) {
+      if (!lenient) bindingFailure(forbiddenPointer, "包含非法对象键。");
+      repairInvalidPointer(data, schemaRoot, segs);
+      damaged.push({ targetId: null, dimensionId: null, pointer: forbiddenPointer });
+      continue;
+    }
+    if (!lenient) {
+      // 草稿模式放宽为记录级：若同对象已有任一字段绑定或祖先有绑定，不因未绑每个文本叶子报错。
+      const parentHasBinding =
+        segs.length >= 2 &&
+        validPointerMap.some(
+          (entry) =>
+            entry.segments.length >= segs.length - 1 &&
+            segs.slice(0, segs.length - 1).every((seg, i) => entry.segments[i] === seg),
+        );
+      if (!parentHasBinding && validPointerMap.length === 0) {
+        bindingFailure(forbiddenPointer, "事实记录必须有同源绑定。");
+      }
+    }
   }
   const semanticViolations: Array<{ pointer: string; message: string }> = [];
   const walkSemantics = (value: unknown, segments: string[]): void => {
@@ -1888,26 +1939,118 @@ export async function buildContractResult(
     }
   };
   walkSemantics(data, []);
-  let unrepairableSemanticViolation = false;
+  // 局部剔除损坏数组记录的辅助：当数组内某条记录包含不可修复伪值或 Schema 错误时，只剔除该条并重排对应指针，保留其余合法记录。
+  const pruneBadArrayElements = (
+    targetData: SwarmJson,
+    badPointers: string[],
+  ): boolean => {
+    if (!isPlainObject(targetData)) return false;
+    const toRemoveByArray = new Map<string, Set<number>>();
+    for (const ptr of badPointers) {
+      const segs = parsePointerSegmentsUnsafe(ptr);
+      if (segs.length >= 2 && /^(?:0|[1-9]\d*)$/.test(segs[1])) {
+        const arrKey = segs[0];
+        if (Array.isArray(targetData[arrKey])) {
+          const idx = Number(segs[1]);
+          if (!toRemoveByArray.has(arrKey)) toRemoveByArray.set(arrKey, new Set());
+          toRemoveByArray.get(arrKey)!.add(idx);
+        }
+      }
+    }
+    if (!toRemoveByArray.size) return false;
+    let prunedAny = false;
+    for (const [arrKey, removed] of toRemoveByArray.entries()) {
+      const arr = targetData[arrKey];
+      if (!Array.isArray(arr)) continue;
+      const oldToNew = new Map<number, number>();
+      const nextArr: SwarmJson[] = [];
+      for (let i = 0; i < arr.length; i += 1) {
+        if (removed.has(i)) {
+          prunedAny = true;
+          continue;
+        }
+        oldToNew.set(i, nextArr.length);
+        nextArr.push(arr[i]);
+      }
+      targetData[arrKey] = nextArr;
+      // 同步重排 prepared 中指向该数组的 JSON Pointer，丢弃已剔除元素的绑定。
+      for (let p = prepared.length - 1; p >= 0; p -= 1) {
+        const entry = prepared[p];
+        if (entry.segments[0] === arrKey && entry.segments.length >= 2 && /^(?:0|[1-9]\d*)$/.test(entry.segments[1])) {
+          const oldIdx = Number(entry.segments[1]);
+          const mapped = oldToNew.get(oldIdx);
+          if (mapped === undefined) {
+            prepared.splice(p, 1);
+          } else if (mapped !== oldIdx) {
+            const nextSegs = [...entry.segments];
+            nextSegs[1] = String(mapped);
+            entry.segments = nextSegs;
+            entry.pointer = pointerOf(nextSegs);
+            entry.binding = { ...entry.binding, pointer: entry.pointer };
+          }
+        }
+      }
+    }
+    return prunedAny;
+  };
+
+  const unrepairablePointers: string[] = [];
   for (const violation of semanticViolations) {
     if (!lenient) bindingFailure(violation.pointer || "/", violation.message);
-    if (semanticViolations.length) {
-      // 冻结时遇到伪值：降级为受损绑定并移除/置空；若字段必填且不可置空，整份 data 必须拒绝，绝不放行伪值。
-      const repaired = repairInvalidPointer(
-        data,
-        schemaRoot,
-        parsePointerSegmentsUnsafe(violation.pointer),
-      );
-      if (!repaired) unrepairableSemanticViolation = true;
-      damaged.push({
-        targetId: null,
-        dimensionId: null,
-        pointer: violation.pointer || "/",
-      });
+    const repaired = repairInvalidPointer(
+      data,
+      schemaRoot,
+      parsePointerSegmentsUnsafe(violation.pointer),
+    );
+    if (!repaired) unrepairablePointers.push(violation.pointer || "/");
+    damaged.push({
+      targetId: null,
+      dimensionId: null,
+      pointer: violation.pointer || "/",
+    });
+  }
+  let unrepairableSemanticViolation = false;
+  if (unrepairablePointers.length) {
+    const pruned = pruneBadArrayElements(data, unrepairablePointers);
+    if (!pruned) {
+      unrepairableSemanticViolation = true;
+    } else {
+      // 剔除坏记录后再复查一次语义，确保残留记录中无伪值。
+      const remainingViolations: Array<{ pointer: string; message: string }> = [];
+      const recheck = (value: unknown, segments: string[]): void => {
+        if (Array.isArray(value)) {
+          for (let i = 0; i < value.length; i += 1) recheck(value[i], [...segments, String(i)]);
+          return;
+        }
+        if (isPlainObject(value)) {
+          for (const [k, v] of Object.entries(value)) {
+            const next = [...segments, k];
+            if ((k === "coordinates" || k === "wgs84" || k === "at") && isCoordinatePair(v)) {
+              if (!credentialCoords.some((pair) => deepEqual(pair, v)))
+                remainingViolations.push({ pointer: pointerOf(next), message: "坐标对没有对应宿主凭证。" });
+            }
+            if (["assetId", "evidenceId", "probeId", "itemId"].includes(k) && typeof v === "string" && v) {
+              const set = credentialIds[k as keyof typeof credentialIds];
+              if (!set.has(v))
+                remainingViolations.push({ pointer: pointerOf(next), message: "资产标识没有对应凭证。" });
+            }
+            recheck(v, next);
+          }
+          return;
+        }
+        if (typeof value === "string") {
+          for (const normalized of matchedUrls(value)) {
+            if (!credentialUrls.has(normalized))
+              remainingViolations.push({ pointer: pointerOf(segments), message: "URL 没有对应凭证来源。" });
+          }
+        }
+      };
+      recheck(data, []);
+      if (remainingViolations.length) unrepairableSemanticViolation = true;
     }
   }
 
-  // schema 编译校验。
+  // schema 编译校验（宽松模式下若仅个别数组记录违反 schema，局部剔除坏记录后重验，保留其余合法记录）。
   let schemaErrors: string[] = [];
   let finalData: SwarmJson | null = data;
   if (unrepairableSemanticViolation) {
@@ -1920,7 +2063,15 @@ export async function buildContractResult(
   } else {
     try {
       const validate = validateDeliverySchema(contract.deliverySchema);
-      const ok = validate(finalData);
+      let ok = validate(finalData);
+      if (!ok && lenient && finalData && isPlainObject(finalData)) {
+        const errPtrs = (validate.errors ?? [])
+          .map((e) => String(e.instancePath ?? ""))
+          .filter(Boolean);
+        if (pruneBadArrayElements(finalData, errPtrs)) {
+          ok = validate(finalData);
+        }
+      }
       if (!ok) {
         const errors = (validate.errors ?? []).map(formatAjvError);
         schemaErrors = [...new Set(errors)].sort();
@@ -2226,9 +2377,18 @@ function hasNonEmptyDeliveryData(value: unknown): boolean {
   return true;
 }
 
-function deliveryDraftHasData(root: Record<string, any>): boolean {
+function deliveryDraftHasConsumableData(
+  root: Record<string, any>,
+  contract: SwarmContract,
+): boolean {
   const draft = isPlainObject(root.draft) ? root.draft : null;
-  return Boolean(draft && hasNonEmptyDeliveryData(draft.data));
+  if (!draft || !hasNonEmptyDeliveryData(draft.data)) return false;
+  try {
+    const validate = validateDeliverySchema(contract.deliverySchema);
+    return Boolean(validate(draft.data));
+  } catch {
+    return false;
+  }
 }
 
 function pointerExistsInData(data: unknown, pointer: string): boolean {
@@ -2362,7 +2522,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
   if (!contract || contract.version !== 2) return false;
   const root = parseJsonObj(row.delivery_draft);
   if (root.autoExtracted === true) return false;
-  if (deliveryDraftHasData(root)) return false;
+  if (deliveryDraftHasConsumableData(root, contract)) return false;
   const claimRows = (
     await client.query(
       `select * from swarm_claim where account_id=$1 and run_id=$2
@@ -2374,6 +2534,22 @@ export async function maybeExtractDeliveryBeforeFreeze(
       [account, runId],
     )
   ).rows;
+  const claimEvidenceMap = new Map<string, string[]>();
+  if (claimRows.length) {
+    const linkRows = (
+      await client.query(
+        `select claim_id, claim_version, evidence_id from swarm_claim_evidence
+          where account_id=$1 and run_id=$2`,
+        [account, runId],
+      )
+    ).rows as Array<{ claim_id: string; claim_version: number; evidence_id: string }>;
+    for (const lr of linkRows) {
+      const k = `${lr.claim_id}:${lr.claim_version}`;
+      const list = claimEvidenceMap.get(k) ?? [];
+      list.push(String(lr.evidence_id));
+      claimEvidenceMap.set(k, list);
+    }
+  }
   const evidenceRows = (
     await client.query(
       `select * from swarm_evidence where account_id=$1 and run_id=$2
@@ -2451,14 +2627,58 @@ export async function maybeExtractDeliveryBeforeFreeze(
         if (typeof candidateTarget === "string" && candidateTarget.trim()) return candidateTarget;
         return contract.targets?.[0]?.targetId ?? null;
       };
+      const collectEntryUrls = (node: unknown): Set<string> => {
+        const urls = new Set<string>();
+        const walk = (v: unknown) => {
+          if (typeof v === "string") {
+            for (const u of matchedUrls(v)) urls.add(u);
+          } else if (Array.isArray(v)) {
+            for (const item of v) walk(item);
+          } else if (isPlainObject(v)) {
+            for (const item of Object.values(v)) walk(item);
+          }
+        };
+        walk(node);
+        return urls;
+      };
       const buildRecordBinding = (
         pointer: string,
         preferredTarget: string | null,
+        entryValue?: unknown,
       ): Record<string, unknown> | null => {
+        const entryUrls = entryValue !== undefined ? collectEntryUrls(entryValue) : new Set<string>();
+        const matchedEvidences = entryUrls.size
+          ? evidenceRows
+              .filter((e) => {
+                const src = parseJsonObj(e.source);
+                const refUrls = matchedUrls(String(src.ref ?? ""));
+                return refUrls.some((u) => entryUrls.has(u));
+              })
+              .map((e) => String(e.id))
+          : [];
+        const matchedProbes = entryUrls.size
+          ? probeRows
+              .filter((p) => {
+                if (p.passed !== true) return false;
+                const m = parseJsonObj(p.measurements);
+                const pUrls = [m.url, m.finalUrl, m.sourceUrl]
+                  .filter((u): u is string => typeof u === "string")
+                  .flatMap((u) => matchedUrls(u));
+                return pUrls.some((u) => entryUrls.has(u));
+              })
+              .map((p) => String(p.id))
+          : [];
         const matchedClaim =
           (preferredTarget
             ? claimRows.find((c) => String(c.target_id ?? "") === preferredTarget)
-            : null) ?? claimRows[0];
+            : null) ??
+          (matchedEvidences.length
+            ? claimRows.find((c) => {
+                const cEv = claimEvidenceMap.get(`${c.id}:${c.version}`) ?? [];
+                return cEv.some((id: string) => matchedEvidences.includes(id));
+              })
+            : null) ??
+          claimRows[0];
         const targetProbes = preferredTarget
           ? probeRows
               .filter(
@@ -2469,15 +2689,20 @@ export async function maybeExtractDeliveryBeforeFreeze(
               )
               .map((p) => String(p.id))
           : passedProbeIds;
-        const probeList = targetProbes.length ? targetProbes : passedProbeIds;
-        if (!matchedClaim && probeList.length === 0 && allEvidenceIds.length === 0) return null;
+        const evList = matchedEvidences.length ? matchedEvidences : allEvidenceIds.slice(0, 6);
+        const probeList = matchedProbes.length
+          ? matchedProbes
+          : targetProbes.length
+            ? targetProbes.slice(0, 6)
+            : passedProbeIds.slice(0, 6);
+        if (!matchedClaim && probeList.length === 0 && evList.length === 0) return null;
         return {
           pointer,
           targetId: fallbackTarget(preferredTarget ?? matchedClaim?.target_id),
           ...(matchedClaim
             ? { claimId: String(matchedClaim.id), claimVersion: Number(matchedClaim.version ?? 1) }
             : {}),
-          ...(allEvidenceIds.length ? { evidenceIds: allEvidenceIds.slice(0, 24) } : {}),
+          ...(evList.length ? { evidenceIds: evList.slice(0, 24) } : {}),
           ...(probeList.length ? { probeIds: probeList.slice(0, 24) } : {}),
           from: "record",
         };
@@ -2552,7 +2777,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
                     : typeof entryObj?.placeId === "string"
                       ? entryObj.placeId
                       : null;
-                const rec = buildRecordBinding(entryPtr, preferredTarget);
+                const rec = buildRecordBinding(entryPtr, preferredTarget, entry);
                 if (rec) {
                   autoBound.push(rec);
                   boundPrefixes.push(parsePointerSegmentsUnsafe(entryPtr));

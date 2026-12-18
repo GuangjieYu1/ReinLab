@@ -579,54 +579,36 @@ export function resolveProbe(
 
   const explicitTargetRaw = src.targetKey;
   let explicitTarget: string | null = null;
-  if (explicitTargetRaw !== undefined && explicitTargetRaw !== null && explicitTargetRaw !== "") {
-    if (typeof explicitTargetRaw !== "string") probeInputError("targetKey", "targetKey 必须是字符串。");
-    const value = explicitTargetRaw;
-    if (value.length > 200 || value !== value.trim() || value.length === 0)
-      probeInputError("targetKey", "targetKey 必须是 1–200 字符且首尾无空白。");
-    explicitTarget = value;
+  if (typeof explicitTargetRaw === "string" && explicitTargetRaw.trim() !== "") {
+    const value = explicitTargetRaw.trim();
+    if (value.length <= 200 && value !== GLOBAL_TARGET_KEY && targetIds.has(value)) {
+      explicitTarget = value;
+    }
   }
-  const taskTarget = typeof task?.targetId === "string" && task.targetId.trim() ? task.targetId : null;
+  const taskTarget =
+    typeof task?.targetId === "string" && task.targetId.trim() && targetIds.has(task.targetId.trim())
+      ? task.targetId.trim()
+      : null;
   let targetKey: string;
   if (mode === "discovery") {
     targetKey = GLOBAL_TARGET_KEY;
-    if (explicitTarget && explicitTarget !== GLOBAL_TARGET_KEY)
-      probeInputError("targetKey", "discovery 探针只能使用全局目标键 __global__。");
   } else {
-    if (explicitTarget) {
-      if (explicitTarget === GLOBAL_TARGET_KEY)
-        probeInputError("targetKey", `${mode} 探针必须绑定具体 targetId，不能用 __global__。`);
-      if (!targetIds.has(explicitTarget))
-        probeInputError("targetKey", `targetKey ${explicitTarget} 不在契约 targets 内。`);
-      if (taskTarget && taskTarget !== explicitTarget)
-        probeInputError("targetKey", "targetKey 与任务绑定的目标不一致。");
-      targetKey = explicitTarget;
-    } else if (taskTarget) {
-      if (!targetIds.has(taskTarget))
-        probeInputError("targetKey", `任务目标 ${taskTarget} 不在契约 targets 内。`);
-      targetKey = taskTarget;
-    } else if ((contract.targets ?? []).length === 1) {
-      targetKey = contract.targets![0].targetId;
-    } else {
-      targetKey = GLOBAL_TARGET_KEY;
-    }
+    targetKey =
+      taskTarget ??
+      explicitTarget ??
+      ((contract.targets ?? []).length === 1 ? contract.targets![0].targetId : GLOBAL_TARGET_KEY);
   }
 
   const explicitDimRaw = src.dimensionId;
   let explicitDimension: string | undefined;
-  if (explicitDimRaw !== undefined && explicitDimRaw !== null && explicitDimRaw !== "") {
-    if (typeof explicitDimRaw !== "string" || !dimensionIds.has(explicitDimRaw))
-      probeInputError("dimensionId", "dimensionId 不在契约覆盖维度内。");
-    explicitDimension = explicitDimRaw;
+  if (typeof explicitDimRaw === "string" && dimensionIds.has(explicitDimRaw.trim())) {
+    explicitDimension = explicitDimRaw.trim();
   }
   const taskDims = Array.isArray(task?.dimensionIds)
-    ? task!.dimensionIds.filter((dim): dim is string => typeof dim === "string" && dim.length > 0)
+    ? task!.dimensionIds
+        .filter((dim): dim is string => typeof dim === "string" && dimensionIds.has(dim.trim()))
+        .map((dim) => dim.trim())
     : [];
-  for (const dim of taskDims) {
-    if (!dimensionIds.has(dim)) probeInputError("dimensionId", `任务维度 ${dim} 不在契约覆盖维度内。`);
-  }
-  if (explicitDimension && taskDims.length > 0 && !taskDims.includes(explicitDimension))
-    probeInputError("dimensionId", "dimensionId 与任务绑定维度不一致。");
 
   const requirements = contract.assetRequirements ?? [];
   const reqsForTarget = (req: Requirement): boolean => {
@@ -641,34 +623,35 @@ export function resolveProbe(
 
   let requirement: Requirement | undefined;
   if (src.requirementId !== undefined && src.requirementId !== null && String(src.requirementId).trim() !== "") {
-    const reqId = String(src.requirementId);
-    requirement = requirements.find((req) => req.id === reqId);
-    if (!requirement) probeInputError("requirementId", `资产要求 ${reqId} 不在契约内。`);
-    if (requirement.kind !== kind)
-      probeInputError("kind", `探针类型 ${kind} 与要求 ${reqId} 的类型 ${requirement.kind} 不一致。`);
-    if (!reqsForTarget(requirement))
-      probeInputError("requirementId", `资产要求 ${reqId} 不适用于目标 ${targetKey}。`);
-    if (explicitDimension && requirement.dimensionId !== explicitDimension)
-      probeInputError("dimensionId", "dimensionId 与要求所属维度不一致。");
-    if (taskDims.length > 0 && !taskDims.includes(requirement.dimensionId))
-      probeInputError("requirementId", "资产要求维度与任务绑定维度不一致。");
-  } else if (kind !== "url") {
-    const candidates = requirements.filter((req) => {
+    const reqId = String(src.requirementId).trim();
+    const matched = requirements.find((req) => req.id === reqId);
+    if (matched && matched.kind === kind && reqsForTarget(matched)) {
+      requirement = matched;
+    }
+  }
+  if (!requirement && kind !== "url") {
+    const narrowCandidates = requirements.filter((req) => {
       if (req.kind !== kind) return false;
       if (!reqsForTarget(req)) return false;
       if (explicitDimension && req.dimensionId !== explicitDimension) return false;
       if (taskDims.length > 0 && !taskDims.includes(req.dimensionId)) return false;
       return true;
     });
-    if (candidates.length === 1) requirement = candidates[0];
+    if (narrowCandidates.length === 1) {
+      requirement = narrowCandidates[0];
+    } else if (narrowCandidates.length === 0) {
+      const broadCandidates = requirements.filter((req) => req.kind === kind && reqsForTarget(req));
+      if (broadCandidates.length === 1) requirement = broadCandidates[0];
+    }
   }
 
   const out: ProbeAssetInput = { ...(input as ProbeAssetInput), targetKey };
   if (explicitDimension) out.dimensionId = explicitDimension;
+  else delete out.dimensionId;
   if (requirement) {
     out.requirementId = requirement.id;
     out.dimensionId = requirement.dimensionId;
-    const checkMin = (key: "minWidth" | "minHeight" | "minChars" | "minCount") => {
+    const checkMin = (key: "minWidth" | "minHeight" | "minCount") => {
       const required = Number(requirement![key]);
       const provided = (input as Record<string, unknown>)[key];
       if (!(Number.isFinite(required) && required > 0)) return;
@@ -681,7 +664,15 @@ export function resolveProbe(
     };
     checkMin("minWidth");
     checkMin("minHeight");
-    checkMin("minChars");
+    // minChars 作为质量提示，不在探针读页前拒绝。
+    const reqMinChars = Number(requirement.minChars);
+    if (Number.isFinite(reqMinChars) && reqMinChars > 0) {
+      const providedMinChars = (input as Record<string, unknown>).minChars;
+      out.minChars =
+        typeof providedMinChars === "number" && Number.isFinite(providedMinChars) && providedMinChars > 0
+          ? Math.max(providedMinChars, reqMinChars)
+          : reqMinChars;
+    }
     const checkMax = (key: "maxBytes" | "maxAspectRatio" | "maxCount") => {
       const required = (requirement as Record<string, unknown>)[key];
       const provided = (input as Record<string, unknown>)[key];
@@ -1124,16 +1115,10 @@ async function validateUrlPage(input: PreflightRequest, deps: PreflightDeps): Pr
       sources: [...entry.sources],
     }, candidates);
   }
-  if (entry.hub || resolvedDoc?.pageType === "hub_index" || resolvedDoc?.pageType === "aggregator") {
-    return failure("url", urlPath, "hub_only", {
-      url: targetNorm,
-      finalUrl: entry.finalUrl ?? resolvedDoc?.finalUrl ?? targetNorm,
-      pageType: resolvedDoc?.pageType ?? "hub_index",
-      reason: "introduction_or_index_page_cannot_be_primary_asset",
-      candidateCount: candidates.length,
-      sources: [...entry.sources],
-    }, candidates);
-  }
+  const isHub = Boolean(
+    entry.hub || resolvedDoc?.pageType === "hub_index" || resolvedDoc?.pageType === "aggregator",
+  );
+  const warnings: string[] = isHub ? ["hub_only"] : [];
   if (!entry.successFetch) {
     return failure("url", urlPath, "unreachable", {
       url: targetNorm,
@@ -1158,15 +1143,16 @@ async function validateUrlPage(input: PreflightRequest, deps: PreflightDeps): Pr
     {
       url: targetNorm,
       finalUrl,
-      pageType: resolvedDoc?.pageType ?? "article",
+      pageType: resolvedDoc?.pageType ?? (isHub ? "hub_index" : "article"),
       docId: resolvedDoc?.docId ?? null,
       httpStatus: entry.httpStatus ?? resolvedDoc?.httpStatus ?? null,
       matchedSources: [...entry.sources],
+      ...(warnings.length ? { warnings } : {}),
     },
     {
       url: targetNorm,
       finalUrl,
-      pageType: resolvedDoc?.pageType ?? "article",
+      pageType: resolvedDoc?.pageType ?? (isHub ? "hub_index" : "article"),
       docId: resolvedDoc?.docId ?? null,
       title: resolvedDoc?.title ?? null,
       httpStatus: entry.httpStatus ?? resolvedDoc?.httpStatus ?? null,
@@ -1175,7 +1161,9 @@ async function validateUrlPage(input: PreflightRequest, deps: PreflightDeps): Pr
       bodyHash: resolvedDoc?.bodyHash ?? null,
       hash: resolvedDoc?.bodyHash ?? resolvedDoc?.assetHash ?? null,
       matchedSources: [...entry.sources],
+      ...(warnings.length ? { warnings } : {}),
     },
+    candidates,
   );
 }
 
@@ -4149,6 +4137,7 @@ function webpageGateStatus(input: {
       )
     : "";
   const blob = `${title}\n${text}`;
+  const cleanTextLen = countReadableCodePoints(text);
   const challengeRe =
     /captcha|recaptcha|turnstile|verify you are human|人机验证|验证码|安全验证|安全限制|拖动滑块|滑块验证|just a moment|cf-challenge|challenge-platform|checking your browser|access denied|ddos-guard/i;
   const paywallRe =
@@ -4157,17 +4146,24 @@ function webpageGateStatus(input: {
     /please (?:log|sign) in|sign in to (?:continue|view|read)|log in to (?:continue|view|read)|登录后(?:查看|继续|阅读)|请先登录|请登录|会员登录|login required|authentication required/i;
   const urlLogin = /\/(?:login|signin|sign-in|accounts\/login|passport)(?:\/|$|\?)/i.test(finalUrl);
   if (status === 401) return { reasonCode: "login_required", observed: { httpStatus: status, loginRequired: true } };
-  if (status === 402 || paywallRe.test(blob))
-    return { reasonCode: "paywall", observed: { httpStatus: status, paywall: true } };
-  if (challengeRe.test(blob))
-    return { reasonCode: "captcha_blocked", observed: { httpStatus: status, captchaBlocked: true } };
-  if (urlLogin || loginRe.test(blob))
-    return { reasonCode: "login_required", observed: { httpStatus: status, loginRequired: true } };
-  if (status !== null && status !== 200)
+  if (status === 402) return { reasonCode: "paywall", observed: { httpStatus: status, paywall: true } };
+  if (status !== null && status !== 200) {
+    if (challengeRe.test(blob))
+      return { reasonCode: "captcha_blocked", observed: { httpStatus: status, captchaBlocked: true } };
+    if (urlLogin || loginRe.test(blob))
+      return { reasonCode: "login_required", observed: { httpStatus: status, loginRequired: true } };
     return {
       reasonCode: "unreachable",
       observed: { httpStatus: status, reason: status === 403 ? "forbidden" : `http_${status}` },
     };
+  }
+  // 200 正文页仅在标题命中或页面极短（典型拦截/门禁页）时判定门禁，避免正文偶然提及关键词误杀真实文章。
+  if (paywallRe.test(title) || (cleanTextLen < 1500 && paywallRe.test(blob)))
+    return { reasonCode: "paywall", observed: { httpStatus: status, paywall: true } };
+  if (challengeRe.test(title) || (cleanTextLen < 1200 && challengeRe.test(blob)))
+    return { reasonCode: "captcha_blocked", observed: { httpStatus: status, captchaBlocked: true } };
+  if (urlLogin || loginRe.test(title) || (cleanTextLen < 1200 && loginRe.test(blob)))
+    return { reasonCode: "login_required", observed: { httpStatus: status, loginRequired: true } };
   return { reasonCode: null, observed: {} };
 }
 
@@ -4305,42 +4301,32 @@ async function validateReadableWebpage(input: PreflightRequest, deps: PreflightD
     toc: headings,
     candidates,
   });
-  if (pageType === "hub_index" || pageType === "aggregator") {
-    return failure(
-      "readable_webpage",
-      basePath,
-      "hub_only",
-      {
-        ...observedBase,
-        pageType,
-        reason: "index_or_aggregator_page_cannot_be_readable_webpage",
-        candidateCount: candidates.length,
-      },
-      candidates,
-    );
-  }
   const charCount = countReadableCodePoints(markdown);
-  if (charCount < minChars) {
+  if (charCount === 0) {
     return failure(
       "readable_webpage",
       basePath,
       "content_too_short",
       {
         ...observedBase,
-        charCount,
+        pageType,
+        charCount: 0,
         minChars,
         headingsCount: headings.length,
       },
-      [],
+      candidates,
       {
         url: input.url ?? finalUrl,
         finalUrl,
         httpStatus: effectiveStatus,
-        charCount,
+        charCount: 0,
         minChars,
       },
     );
   }
+  const warnings: string[] = [];
+  if (pageType === "hub_index" || pageType === "aggregator") warnings.push("hub_only");
+  if (charCount < minChars) warnings.push("content_too_short");
   const publishedAt = html ? extractPublishedAt(html) : null;
   const source = classifyLinkSource(finalUrl, html);
   const contentBytes = Buffer.from(markdown, "utf8");
@@ -4360,6 +4346,7 @@ async function validateReadableWebpage(input: PreflightRequest, deps: PreflightD
       httpStatus: effectiveStatus,
       chain,
       title,
+      pageType,
       mimeType: "text/markdown",
       sourceMimeType: acquired.mime ?? (htmlDetected ? "text/html" : "text/plain"),
       bytes: contentBytes.length,
@@ -4371,6 +4358,7 @@ async function validateReadableWebpage(input: PreflightRequest, deps: PreflightD
       headings,
       toc: headings,
       ...(publishedAt ? { publishedAt } : {}),
+      ...(warnings.length ? { warnings } : {}),
       sourceTier: source.sourceTier,
       sourceCriterion: source.sourceCriterion,
       files,
@@ -4383,10 +4371,12 @@ async function validateReadableWebpage(input: PreflightRequest, deps: PreflightD
         finalUrl,
         httpStatus: effectiveStatus,
         title,
+        pageType,
         charCount,
         minChars,
         headings,
         ...(publishedAt ? { publishedAt } : {}),
+        ...(warnings.length ? { warnings } : {}),
         sourceTier: source.sourceTier,
         sourceCriterion: source.sourceCriterion,
         files,
@@ -4484,7 +4474,13 @@ export async function runPreflight(input: PreflightRequest, deps: PreflightDeps)
          passed, reason, measurements, candidates
        ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb)
        on conflict (account_id, run_id, receipt_id, target_key, requirement_id, rule_version)
-       do nothing
+       do update set
+         passed = excluded.passed,
+         reason = excluded.reason,
+         measurements = excluded.measurements,
+         candidates = excluded.candidates,
+         observed_at = now()
+       where swarm_probe.passed = false and excluded.passed = true
        returning id, observed_at`,
       [
         input.account,

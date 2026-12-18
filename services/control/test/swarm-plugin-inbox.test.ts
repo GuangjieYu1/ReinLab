@@ -375,8 +375,9 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
     expect(taskTool.parameters.properties.target_id).toBeTruthy();
     expect(taskTool.parameters.properties.dimension_ids).toBeTruthy();
     const submitTool = tools.get("research_submit");
-    expect(submitTool.parameters.properties.target_id).toBeTruthy();
-    expect(submitTool.parameters.properties.dimension_ids).toBeTruthy();
+    // 常规提交 schema 隐藏内部 target_id / dimension_ids，但 execute 仍保留兼容透传。
+    expect(submitTool.parameters.properties.target_id).toBeUndefined();
+    expect(submitTool.parameters.properties.dimension_ids).toBeUndefined();
     expect(submitTool.parameters.properties.claim.properties.scope).toBeTruthy();
     expect(submitTool.parameters.properties.claim.properties.valid_window).toBeTruthy();
 

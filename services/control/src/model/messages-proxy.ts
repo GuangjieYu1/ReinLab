@@ -449,6 +449,18 @@ export function registerMessagesProxy(
     const decoder = new TextDecoder();
     let captured = "";
     const encoder = new TextEncoder();
+    const settleFromCaptured = async () => {
+      const snapshot = captured;
+      const usage = extractUsage(snapshot);
+      if (usage) {
+        const cost = costFrom(resolved?.price ?? null, usage);
+        if (response.ok) await settleGuard(usage, cost);
+        else await releaseGuard();
+        return;
+      }
+      if (bytesForwarded > 0) await settleGuard(undefined, null);
+      else await releaseGuard();
+    };
     const transform = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         captured += decoder.decode(chunk, { stream: true });
@@ -458,9 +470,10 @@ export function registerMessagesProxy(
         captured += decoder.decode();
         const usage = extractUsage(captured);
         const cost = costFrom(resolved?.price ?? null, usage);
-        await recordUsage(dependencies, claims, model, usage, purpose, cost);
+        // 先结算预留再落 usage_record，避免对端在收到 message_stop 后立刻 cancel() 抢跑把真实调用记成 unknown。
         if (response.ok) await settleGuard(usage, cost);
         else await releaseGuard();
+        await recordUsage(dependencies, claims, model, usage, purpose, cost);
       },
     });
     const relayed = response.body.pipeThrough(transform).pipeThrough(
@@ -501,8 +514,7 @@ export function registerMessagesProxy(
             } catch {
               open = false;
               await reader.cancel().catch(() => undefined);
-              if (bytesForwarded > 0) await settleGuard(undefined, null);
-              else await releaseGuard();
+              await settleFromCaptured();
               return;
             }
           }
@@ -514,8 +526,8 @@ export function registerMessagesProxy(
               message: String((error as Error)?.message ?? error).slice(0, 200),
             }),
           );
-          // 流中途断开：上游可能已计费但用量拿不全，保守按 unknown 占用（不记 0）。
-          await settleGuard(undefined, null);
+          // 流中途断开：若已捕获用量则按真实用量结算，否则保守按 unknown 占用（不记 0）。
+          await settleFromCaptured();
           if (open) {
             try {
               controller.enqueue(
@@ -534,9 +546,8 @@ export function registerMessagesProxy(
         }
       },
       cancel() {
-        // 对端主动断开时及时清理在途预留，避免 reserved 永久泄漏占满预算。
-        if (bytesForwarded > 0) void settleGuard(undefined, null);
-        else void releaseGuard();
+        // 对端主动断开时先从已捕获的 SSE 流提取真实用量结算，避免把正常收尾的流记成 unknown 虚增预算。
+        void settleFromCaptured();
       },
     });
     return new Response(guarded, {

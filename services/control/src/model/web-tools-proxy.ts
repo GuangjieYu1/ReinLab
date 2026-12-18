@@ -69,7 +69,7 @@ export type WebToolsProxyDependencies = {
   checkPolicy?: (input: {
     account: string;
     run: string;
-    operation: "search" | "fetch";
+    operation: "search" | "fetch" | "submit_fetch";
     url?: string;
   }) => Promise<WebToolsPolicyDecision>;
   /** 费用预留/结算钩子：不传时完全保持旧行为。 */
@@ -103,6 +103,7 @@ export type WebToolOperation = "search" | "fetch";
 /** 共用核心调用输入：legacy HTTP 代理与 SensingBus 走同一份通道、费率、限流与留档。 */
 export type WebToolCoreInput = {
   operation: WebToolOperation;
+  policyOperation?: "search" | "fetch" | "submit_fetch";
   account: string;
   dossier: string;
   run: string;
@@ -230,7 +231,7 @@ export function createWebToolsCore(dependencies: WebToolsProxyDependencies): Web
         decision = await dependencies.checkPolicy({
           account: input.account,
           run: input.run,
-          operation,
+          operation: input.policyOperation ?? operation,
           ...(url !== undefined ? { url } : {}),
         });
       } catch (error) {
@@ -678,6 +679,7 @@ export function createWebToolsCore(dependencies: WebToolsProxyDependencies): Web
     async fetch(input) {
       return execute({
         operation: "fetch",
+        ...(input.policyOperation ? { policyOperation: input.policyOperation } : {}),
         account: input.account,
         dossier: input.dossier,
         run: input.run,

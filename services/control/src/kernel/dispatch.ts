@@ -845,6 +845,7 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
         });
       }
       if (call.tool === "submit") {
+        const context = sensingContextFromCall(call);
         const args = normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
           ["docId", "doc_id"],
           ["probeId", "probe_id"],
@@ -860,13 +861,15 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
         const dimensionIds = field("dimensionIds");
         const scope = field("scope");
         const validWindow = field("validWindow");
-        return swarm.submitResearch(call.account, call.run, {
-          ...args,
-          ...(targetId !== undefined ? { targetId } : {}),
-          ...(dimensionIds !== undefined ? { dimensionIds } : {}),
-          ...(scope !== undefined ? { scope } : {}),
-          ...(validWindow !== undefined ? { validWindow } : {}),
-        } as never);
+        return withSensingContext(context, () =>
+          swarm.submitResearch(call.account, call.run, {
+            ...args,
+            ...(targetId !== undefined ? { targetId } : {}),
+            ...(dimensionIds !== undefined ? { dimensionIds } : {}),
+            ...(scope !== undefined ? { scope } : {}),
+            ...(validWindow !== undefined ? { validWindow } : {}),
+          } as never),
+        );
       }
       // v2 资产探针：按已鉴权成员上下文走共享 SensingBus。
       if (call.tool === "probe") {
@@ -881,17 +884,21 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
       if (call.tool === "coverage") return swarm.coverage(call.account, call.run);
       if (call.tool === "narrative")
         return swarm.writeNarrative(call.account, call.run, call.args as never);
-      if (call.tool === "review")
-        return swarm.reviewResearch(
-          call.account,
-          call.run,
-          normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
-            ["readReceipt", "read_receipt"],
-            ["receiptIds", "receipt_ids"],
-            ["outcome", "outcome"],
-            ["conflictRefs", "conflict_refs"],
-          ]) as never,
+      if (call.tool === "review") {
+        const context = sensingContextFromCall(call);
+        return withSensingContext(context, () =>
+          swarm.reviewResearch(
+            call.account,
+            call.run,
+            normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
+              ["readReceipt", "read_receipt"],
+              ["receiptIds", "receipt_ids"],
+              ["outcome", "outcome"],
+              ["conflictRefs", "conflict_refs"],
+            ]) as never,
+          ),
         );
+      }
       if (call.tool === "query")
         return swarm.queryResearch(call.account, call.run, call.args as never);
       if (call.tool === "approach")

@@ -1847,58 +1847,62 @@ it("第二批 Preflight：URL 精确匹配拦 unseen_url，介绍页 hub_only �
     });
     expect(unseen).toMatchObject({ passed: false, reason: "unseen_url" });
 
-    const unseenSubmit = await swarm
-      .submitResearch(f.account, runId, {
-        kind: "claim",
-        submissionId: "unseen-url-submit",
-        member: "r1-scout",
-        claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
-        evidence: [
-          {
-            source: { kind: "web", title: "未授权路径", ref: "https://example.com/other" },
-            locator: { section: "摘要", quote: "收益趋平" },
-            access: "full_text",
-            how: "抓取页面",
-          },
-        ],
-      })
-      .then(() => null, (error) => error);
-    expect(unseenSubmit).toMatchObject({ code: "unseen_url", status: 422 });
+    const unseenSubmit = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "unseen-url-submit",
+      member: "r1-scout",
+      claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
+      evidence: [
+        {
+          source: { kind: "web", title: "未授权路径", ref: "https://example.com/other" },
+          locator: { section: "摘要", quote: "收益趋平" },
+          access: "full_text",
+          how: "抓取页面",
+        },
+      ],
+    });
+    // 未落 CAS 的 URL 绝不冒充 full_text，按 unavailable 线索保留并记录 warning，不整次报错丢弃。
+    expect(unseenSubmit.claimIds.length).toBe(1);
+    expect(unseenSubmit.warnings?.some((w) => w.includes("unfetched_url") || w.includes("backfill_failed"))).toBe(true);
+    const unseenEvRow = (
+      await f.admin.query("select access from swarm_evidence where account_id=$1 and id=$2", [
+        f.account,
+        unseenSubmit.evidenceIds[0],
+      ])
+    ).rows[0];
+    expect(unseenEvRow?.access).toBe("unavailable");
 
-    // 介绍页佐证不了原文/直链：退回已抽出的深链候选。
+    // 介绍页/目录页不再否决真实网页正文：通过并返回 warnings: ["hub_only"] 与已抽出的深链候选。
     const hub = await swarm.probeAsset(f.account, runId, {
       kind: "url",
       url: "https://example.com/intro",
     });
-    expect(hub).toMatchObject({ passed: false, reason: "hub_only" });
+    expect(hub).toMatchObject({
+      passed: true,
+      observed: { warnings: expect.arrayContaining(["hub_only"]) },
+    });
     expect(hub.candidates).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: "deep-1", url: "https://example.com/deep/paper.pdf" }),
       ]),
     );
 
-    const hubSubmit = await swarm
-      .submitResearch(f.account, runId, {
-        kind: "claim",
-        submissionId: "hub-url-submit",
-        member: "r1-scout",
-        claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
-        evidence: [
-          {
-            source: { kind: "web", title: "论文介绍页", ref: "https://example.com/intro" },
-            locator: { section: "目录", quote: "原文见链接" },
-            access: "full_text",
-            how: "抓取页面",
-          },
-        ],
-      })
-      .then(() => null, (error) => error);
-    expect(hubSubmit).toMatchObject({ code: "hub_only", status: 422 });
-    expect(hubSubmit.extra?.candidates).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: "deep-1", url: "https://example.com/deep/paper.pdf" }),
-      ]),
-    );
+    const hubSubmit = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "hub-url-submit",
+      member: "r1-scout",
+      claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
+      evidence: [
+        {
+          source: { kind: "web", title: "论文介绍页", ref: "https://example.com/intro" },
+          locator: { section: "目录", quote: "原文见链接" },
+          access: "full_text",
+          how: "抓取页面",
+        },
+      ],
+    });
+    expect(hubSubmit.claimIds.length).toBe(1);
+    expect(hubSubmit.evidenceIds.length).toBe(1);
 
     // 精确可见的正文页证据仍可正常提交。
     const okSubmit = await swarm.submitResearch(f.account, runId, {
@@ -2123,12 +2127,11 @@ it("第二批签核：v2 双路径门禁、本人读取回执与改版失效旧�
       ...(receipt ? { readReceipt: receipt } : {}),
     });
 
-    // 1) 没有 Critic 审阅：Verifier 不能直接签 verified。
-    await expect(swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"))).rejects.toMatchObject({
-      code: "VERIFY_NEEDS_CRITIC",
-    });
+    // 1) 没有 Critic 审阅且无本人读取回执：审阅意见先保存，结论绝不升级为 verified。
+    const earlyNoReceipt = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"));
+    expect(earlyNoReceipt.claim.status).not.toBe("verified");
 
-    // 2) Critic 有理由审阅通过。
+    // 2) Critic 有理由审阅通过：此时 Verifier 仍缺本人真实读取回执，结论仍不为 verified。
     const cleared = await swarm.reviewResearch(f.account, runId, {
       member: "critic",
       claimId,
@@ -2139,37 +2142,35 @@ it("第二批签核：v2 双路径门禁、本人读取回执与改版失效旧�
       evidenceIds: [evidenceId],
     });
     expect(cleared.review).toMatchObject({ claimVersion: 1, outcome: "cleared" });
+    expect(cleared.claim.status).not.toBe("verified");
 
-    // 3) 缺本人读取回执：拒签。
-    await expect(swarm.reviewResearch(f.account, runId, verifyInput())).rejects.toMatchObject({
-      code: "VERIFY_RECEIPT_REQUIRED",
-    });
+    // 3) 缺本人读取回执：保存意见但不升级 verified。
+    const missingReceipt = await swarm.reviewResearch(f.account, runId, verifyInput());
+    expect(missingReceipt.claim.status).not.toBe("verified");
 
-    // 4) 回执属于别人 / 只有机械探针：都不算本人实际打开原件。
+    // 4) 回执属于别人 / 只有机械探针：都不算本人实际打开原件，绝不升级 verified。
     await f.admin.query(
       `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
       [f.account, runId, "critic-read-1", "critic", "web_fetch", "critic-read", JSON.stringify({ ok: true })],
     );
-    await expect(
-      swarm.reviewResearch(f.account, runId, verifyInput("critic-read-1")),
-    ).rejects.toMatchObject({ code: "VERIFY_RECEIPT_FOREIGN" });
+    const foreignReceipt = await swarm.reviewResearch(f.account, runId, verifyInput("critic-read-1"));
+    expect(foreignReceipt.claim.status).not.toBe("verified");
     await f.admin.query(
       `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
       [f.account, runId, "verifier-probe-1", "verifier", "probe_asset", "verifier-probe", JSON.stringify({ ok: true })],
     );
-    await expect(
-      swarm.reviewResearch(f.account, runId, verifyInput("verifier-probe-1")),
-    ).rejects.toMatchObject({ code: "VERIFY_RECEIPT_REQUIRED" });
+    const probeOnlyReceipt = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-probe-1"));
+    expect(probeOnlyReceipt.claim.status).not.toBe("verified");
 
-    // 5) Critic 审过 + Verifier 持本人读取回执 → verified。
+    // 5) Critic 审过 + Verifier 持本人读取回执（即使不手抄 UUID 也可自动匹配）→ verified。
     await f.admin.query(
       `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
        values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
       [f.account, runId, "verifier-read-1", "verifier", "web_fetch", "verifier-read-1", JSON.stringify({ ok: true })],
     );
-    const verified = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"));
+    const verified = await swarm.reviewResearch(f.account, runId, verifyInput());
     expect(verified.claim.status).toBe("verified");
     expect(verified.review).toMatchObject({
       claimVersion: 1,
@@ -2200,13 +2201,12 @@ it("第二批签核：v2 双路径门禁、本人读取回执与改版失效旧�
     expect(latest.scope).toContain("2024");
     expect(latest.status).toBe("candidate");
     expect(snapshot.report?.verified ?? []).not.toContain(claimId);
-    // 旧版 Critic 审阅不覆盖 v2：同样拒签。
-    await expect(swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"))).rejects.toMatchObject({
-      code: "VERIFY_NEEDS_CRITIC",
-    });
+    // 旧版 Critic 审阅不覆盖 v2：Verifier 先到先落盘为 awaiting_refute，不会直接变 verified。
+    const earlyV2 = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"));
+    expect(earlyV2.claim.status).toBe("awaiting_refute");
 
-    // 新版重新走 Critic + Verifier 后可再次签核。
-    await swarm.reviewResearch(f.account, runId, {
+    // Critic 后到审阅通过 v2 时，自动触发统一门禁重算升级为 verified，无需 Verifier 重交。
+    const autoVerified2 = await swarm.reviewResearch(f.account, runId, {
       member: "critic",
       claimId,
       kind: "refute",
@@ -2215,13 +2215,7 @@ it("第二批签核：v2 双路径门禁、本人读取回执与改版失效旧�
       reason: "收窄到 2024 年后复核，仍未发现反例，审阅通过。",
       evidenceIds: [evidenceId],
     });
-    await f.admin.query(
-      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
-       values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-      [f.account, runId, "verifier-read-2", "verifier", "doc_section", "verifier-read-2", JSON.stringify({ ok: true })],
-    );
-    const verified2 = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-2"));
-    expect(verified2.claim.status).toBe("verified");
+    expect(autoVerified2.claim.status).toBe("verified");
 
     // 7) 改 validWindow → v3；再改证据 → v4；都回到候选并失效旧签核。
     await swarm.submitResearch(f.account, runId, {
@@ -2444,7 +2438,11 @@ it("第三批 Preflight：readable_webpage 受控实读、挑战/登录/正文�
       requirementId: "web",
       url: "https://example.com/short",
     });
-    expect(short).toMatchObject({ passed: false, reason: "content_too_short" });
+    // 正文短不再否决真实网页，作为质量提示 warnings: ["content_too_short"] 放行落盘。
+    expect(short).toMatchObject({
+      passed: true,
+      observed: { warnings: expect.arrayContaining(["content_too_short"]) },
+    });
     const captcha = await swarm.probeAsset(f.account, runId, {
       kind: "readable_webpage",
       requirementId: "web",

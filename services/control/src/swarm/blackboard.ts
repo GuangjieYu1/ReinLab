@@ -164,6 +164,9 @@ export type SubmissionResult = {
   /** 审查类提交回带这条 review。 */
   reviewId?: string;
   repeated?: boolean;
+  warnings?: string[];
+  acceptedEvidenceCount?: number;
+  rejectedEvidenceCount?: number;
 };
 
 /** 按 submission_id 幂等：命中就原样返回上一次的结果。 */
@@ -516,15 +519,22 @@ export async function putClaim(
     /** v2：跨屏障后/非 discovery 结论对全队可见。旧调用不传保持原语义。 */
     barrierCrossedAt?: string | Date | null;
     contractMode?: "discovery" | "audit" | "supplement" | string | null;
+    /** v2：允许无可用证据时先存为 insufficient 候选主张，不再强迫写负结果或抛错丢弃。 */
+    allowCandidateWithoutEvidence?: boolean;
   },
 ): Promise<{ claim: Claim; created: boolean }> {
-  // 结论要么引用至少一条证据，要么明确是负结果（PRD §5：空泛进度不能充当交付）。
-  if (!input.evidenceIds.length && !input.claim.negative)
+  // 结论要么引用至少一条证据，要么明确是负结果；v2 允许候选降级为 insufficient。
+  const degradedInsufficient = !input.evidenceIds.length && !input.claim.negative;
+  if (degradedInsufficient && !input.allowCandidateWithoutEvidence)
     throw new ApiFailure(
       "CLAIM_NEEDS_EVIDENCE",
       400,
       "结论要引用至少一条证据（把 evidence 一起交上来），或者写成负结果（找过什么、没找到什么）。",
     );
+  const initialStatus: ClaimStatus = degradedInsufficient ? "insufficient" : "candidate";
+  const initialReason: string | null = degradedInsufficient
+    ? "证据暂不可用，保留为待补充候选主张"
+    : null;
   const visibility = visibilityFor(
     input.round,
     input.barrierCrossedAt ?? null,
@@ -547,9 +557,9 @@ export async function putClaim(
   const meta = metaFromClaimInput(input.claim);
   await client.query(
     `insert into swarm_claim(
-       account_id,run_id,id,submission_id,version,text,conditions,basis,status,author,task_id,route_id,round,visibility,negative,
+       account_id,run_id,id,submission_id,version,text,conditions,basis,status,status_reason,author,task_id,route_id,round,visibility,negative,
        target_id,dimension_ids,scope,valid_window
-     ) values($1,$2,$3,$4,$5,$6,$7,$8,'candidate',$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18::jsonb)`,
+     ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20::jsonb)`,
     [
       input.account,
       input.runId,
@@ -559,6 +569,8 @@ export async function putClaim(
       input.claim.text,
       JSON.stringify(input.claim.conditions),
       input.claim.basis,
+      initialStatus,
+      initialReason,
       input.member,
       input.taskId,
       input.routeId,
@@ -588,7 +600,8 @@ export async function putClaim(
         text: input.claim.text,
         conditions: input.claim.conditions,
         basis: input.claim.basis,
-        status: "candidate",
+        status: initialStatus,
+        ...(initialReason ? { statusReason: initialReason } : {}),
         evidenceIds: input.evidenceIds,
         author: input.member,
         taskId: input.taskId ?? "",
@@ -1430,28 +1443,31 @@ async function loadMemberRoles(
 }
 
 /**
- * 核实者读取回执校验：必须是本人本 run 的成功原件/一手 provider 读取（搜索与 probe 无效），
- * 且与当前主张引用的证据（文档/探针/provider）及其定位一致。
+ * 自动匹配核实者在本 run 的真实读取回执（宿主自动关联，不强迫模型手抄 UUID）：
+ * - 必须是 verifier 本人在本 run 的成功原件/一手 provider 读取（搜索与 probe 无效）；
+ * - 忽略混入的无效/他人回执并记录 warning，不因单条坏回执整次报错。
  */
-export async function validateVerifierReceipts(
+export async function matchVerifierReceipts(
   client: Client,
   input: {
     account: string;
     runId: string;
     claim: Claim;
     verifier: string;
-    receiptIds: string[];
+    receiptIds?: string[];
+    extraEvidenceIds?: string[];
     verifySession?: string | null;
   },
-): Promise<{ matchedEvidenceIds: string[]; receiptIds: string[] }> {
+): Promise<{
+  matched: boolean;
+  matchedEvidenceIds: string[];
+  receiptIds: string[];
+  warnings: string[];
+  foreignOnly: boolean;
+}> {
   const { account, runId, claim, verifier } = input;
-  const receiptIds = [...new Set(input.receiptIds.filter(Boolean))];
-  if (!receiptIds.length)
-    throw new ApiFailure(
-      "VERIFY_RECEIPT_REQUIRED",
-      409,
-      "v2 双路径门禁：Verifier 签核实必须附本人成员在本 run 的读取回执（readReceipt / receiptIds）。",
-    );
+  const warnings: string[] = [];
+  const providedIds = [...new Set((input.receiptIds ?? []).filter(Boolean))];
   const claimEvidence = (
     await client.query(
       `select e.* from swarm_claim_evidence l
@@ -1461,7 +1477,13 @@ export async function validateVerifierReceipts(
       [account, runId, claim.id, claim.version],
     )
   ).rows;
-  const evidence = claimEvidence.map((row) => evidenceRow(row as Record<string, unknown>));
+  const evidenceMap = new Map<string, Evidence>();
+  for (const row of claimEvidence) {
+    const parsed = evidenceRow(row as Record<string, unknown>);
+    evidenceMap.set(parsed.id, parsed);
+  }
+  // 核实独立性底线：仅匹配当前主张自身绑定的证据，不把核实者提交的任意额外证据并入匹配池。
+  const evidence = [...evidenceMap.values()];
   const docIds = [...new Set(evidence.map((entry) => entry.docId).filter(Boolean))] as string[];
   const docUrls = new Map<string, string[]>();
   if (docIds.length) {
@@ -1473,38 +1495,80 @@ export async function validateVerifierReceipts(
       )
     ).rows;
     for (const doc of docs) {
-      docUrls.set(String(doc.doc_id), [
-        normalizeGateUrl(doc.url_key),
-        normalizeGateUrl(doc.final_url),
-      ].filter(Boolean));
+      docUrls.set(
+        String(doc.doc_id),
+        [normalizeGateUrl(doc.url_key), normalizeGateUrl(doc.final_url)].filter(Boolean),
+      );
     }
   }
-  const rows = (
+  // 同时加载 verifier 显式提供的回执 + verifier 本人在本 run 的全部最近读取回执。
+  const candidateRowsMap = new Map<string, Record<string, any>>();
+  let foreignProvidedCount = 0;
+  let validProvidedCount = 0;
+  if (providedIds.length) {
+    const explicitRows = (
+      await client.query(
+        `select id, member, session_id, op, doc_id, details from swarm_receipt
+          where account_id=$1 and run_id=$2 and id = any($3::text[])`,
+        [account, runId, providedIds],
+      )
+    ).rows as Record<string, any>[];
+    const byId = new Map(explicitRows.map((row) => [String(row.id), row]));
+    for (const rid of providedIds) {
+      const row = byId.get(rid);
+      if (!row) {
+        warnings.push(`receipt_not_in_run:${rid}`);
+        continue;
+      }
+      if (String(row.member ?? "") !== verifier) {
+        foreignProvidedCount += 1;
+        warnings.push(`receipt_foreign:${rid}`);
+        continue;
+      }
+      validProvidedCount += 1;
+      candidateRowsMap.set(String(row.id), row);
+    }
+  }
+  const ownRows = (
     await client.query(
       `select id, member, session_id, op, doc_id, details from swarm_receipt
-        where account_id=$1 and run_id=$2 and id = any($3::text[])`,
-      [account, runId, receiptIds],
+        where account_id=$1 and run_id=$2 and member=$3
+        order by observed_at desc
+        limit 200`,
+      [account, runId, verifier],
     )
-  ).rows;
-  const byId = new Map(rows.map((row) => [String(row.id), row]));
+  ).rows as Record<string, any>[];
+  for (const row of ownRows) {
+    if (!candidateRowsMap.has(String(row.id))) candidateRowsMap.set(String(row.id), row);
+  }
+  // 额外补查回执指向的 swarm_document URL，确保按 docId 读过同 URL 也能匹配。
+  const receiptDocIds = [
+    ...new Set(
+      [...candidateRowsMap.values()]
+        .map((row) => (row.doc_id ? String(row.doc_id) : ""))
+        .filter((id) => id && !docUrls.has(id)),
+    ),
+  ];
+  if (receiptDocIds.length) {
+    const extraDocs = (
+      await client.query(
+        `select doc_id, url_key, final_url from swarm_document
+          where account_id=$1 and run_id=$2 and doc_id = any($3::text[])`,
+        [account, runId, receiptDocIds],
+      )
+    ).rows;
+    for (const doc of extraDocs) {
+      docUrls.set(
+        String(doc.doc_id),
+        [normalizeGateUrl(doc.url_key), normalizeGateUrl(doc.final_url)].filter(Boolean),
+      );
+    }
+  }
+
   const matchedEvidence = new Set<string>();
-  let usable = 0;
-  for (const receiptId of receiptIds) {
-    const row = byId.get(receiptId);
-    if (!row)
-      throw new ApiFailure(
-        "VERIFY_RECEIPT_INVALID",
-        409,
-        `核实回执 ${receiptId} 不是本 run 的 swarm_receipt 记录。`,
-        { receiptId },
-      );
-    if (String(row.member ?? "") !== verifier)
-      throw new ApiFailure(
-        "VERIFY_RECEIPT_FOREIGN",
-        409,
-        `核实回执 ${receiptId} 属于 ${String(row.member ?? "unknown")}，不是核实者 ${verifier} 本人的读取回执。`,
-        { receiptId, member: String(row.member ?? "") },
-      );
+  const matchedReceiptIds: string[] = [];
+  for (const row of candidateRowsMap.values()) {
+    if (String(row.member ?? "") !== verifier) continue;
     const op = String(row.op ?? "");
     if (/search|probe/i.test(op)) continue;
     const details = obj(readJsonValue(row.details));
@@ -1534,6 +1598,7 @@ export async function validateVerifierReceipts(
       normalizeGateUrl(details.url),
       normalizeGateUrl(details.finalUrl),
       normalizeGateUrl(details.pageUrl),
+      ...(receiptDocId ? docUrls.get(receiptDocId) ?? [] : []),
     ].filter(Boolean);
     const isProviderOp = /geo|weather|route|places/i.test(op);
     const receiptHasIdentity = Boolean(receiptDocId || receiptProbeId || receiptUrls.length || isProviderOp);
@@ -1544,7 +1609,6 @@ export async function validateVerifierReceipts(
       if (!identityMatch && receiptDocId) {
         if (entry.docId && entry.docId === receiptDocId) identityMatch = true;
         if (!identityMatch) {
-          const evidenceUrl = normalizeGateUrl(entry.source?.ref);
           const evidenceUrls = [
             normalizeGateUrl(entry.source?.ref),
             normalizeGateUrl(entry.source?.assetId),
@@ -1552,13 +1616,15 @@ export async function validateVerifierReceipts(
           ].filter(Boolean);
           if (evidenceUrls.includes(receiptDocId)) identityMatch = true;
           const docRefUrls = (docUrls.get(receiptDocId) ?? []).filter(Boolean);
-          if (!identityMatch && evidenceUrl && docRefUrls.includes(evidenceUrl)) identityMatch = true;
+          if (!identityMatch && evidenceUrls.some((url) => docRefUrls.includes(url)))
+            identityMatch = true;
         }
       }
       if (!identityMatch && receiptUrls.length) {
         const evidenceUrls = [
           normalizeGateUrl(entry.source?.ref),
           normalizeGateUrl(entry.source?.assetId),
+          ...(entry.docId ? docUrls.get(entry.docId) ?? [] : []),
         ].filter(Boolean);
         if (evidenceUrls.some((url) => receiptUrls.includes(url))) identityMatch = true;
       }
@@ -1575,12 +1641,11 @@ export async function validateVerifierReceipts(
         }
       }
       if (!identityMatch && !receiptHasIdentity) {
-        // 兼容旧读取回执（无 doc/url 字段）：只对不带文档/探针/URL 的旧证据生效。
         const sourceRef = String(entry.source?.ref ?? "");
         if (!entry.docId && !entry.probeId && !/^https?:\/\//i.test(sourceRef)) identityMatch = true;
       }
       if (!identityMatch) continue;
-      // 定位一致性：回执若带页/节/行/摘句，必须与证据 locator 不冲突。
+      // 仅在显式 PDF 页码冲突时过滤，不对网页章节名/摘句做脆弱字符串拦截。
       const locator = entry.locator ?? null;
       const receiptLocator = obj(details.locator);
       const receiptPage =
@@ -1591,53 +1656,55 @@ export async function validateVerifierReceipts(
             : null;
       if (receiptPage !== null && locator?.page !== undefined && Number(locator.page) !== receiptPage)
         continue;
-      const receiptSectionRaw =
-        details.sectionTitle ?? details.sectionId ?? details.section ?? receiptLocator.section;
-      const genericProbeSection =
-        Boolean(receiptProbeId) &&
-        /^(primary|正文|content\.md|headings|toc|pages\.jsonl|meta|tree|snippets|transcript)$/i.test(
-          String(receiptSectionRaw ?? "").trim(),
-        );
-      if (
-        locator?.section &&
-        typeof receiptSectionRaw === "string" &&
-        receiptSectionRaw.trim() &&
-        !genericProbeSection
-      ) {
-        const a = normalizeGateText(receiptSectionRaw);
-        const b = normalizeGateText(locator.section);
-        if (a && b && !a.includes(b) && !b.includes(a)) continue;
-      }
-      const receiptExcerptRaw =
-        details.excerpt ?? details.quote ?? details.text ?? receiptLocator.quote;
-      if (locator?.quote && typeof receiptExcerptRaw === "string" && receiptExcerptRaw.trim()) {
-        const a = normalizeGateText(receiptExcerptRaw);
-        const b = normalizeGateText(locator.quote);
-        if (a && b && !a.includes(b) && !b.includes(a)) continue;
-      }
-      const startLine = Number(details.startLine ?? receiptLocator.startLine);
-      const endLine = Number(details.endLine ?? receiptLocator.endLine);
-      if (locator?.lines && Number.isFinite(startLine) && Number.isFinite(endLine)) {
-        const wanted = String(locator.lines).match(/\d+/g)?.map(Number) ?? [];
-        if (wanted.length >= 1) {
-          const wStart = Math.min(...wanted);
-          const wEnd = Math.max(...wanted);
-          if (endLine < wStart || startLine > wEnd) continue;
-        }
-      }
       validRead = true;
       matchedEvidence.add(entry.id);
     }
-    if (validRead) usable += 1;
+    if (validRead) matchedReceiptIds.push(String(row.id));
   }
-  if (!usable || !matchedEvidence.size)
+  const foreignOnly =
+    providedIds.length > 0 &&
+    foreignProvidedCount > 0 &&
+    validProvidedCount === 0 &&
+    matchedReceiptIds.length === 0;
+  return {
+    matched: matchedReceiptIds.length > 0 && matchedEvidence.size > 0,
+    matchedEvidenceIds: [...matchedEvidence],
+    receiptIds: matchedReceiptIds,
+    warnings,
+    foreignOnly,
+  };
+}
+
+/**
+ * 核实者读取回执校验（兼容直接调用）：委托给自动匹配器，找不到本人有效读页回执时抛出 409。
+ */
+export async function validateVerifierReceipts(
+  client: Client,
+  input: {
+    account: string;
+    runId: string;
+    claim: Claim;
+    verifier: string;
+    receiptIds: string[];
+    verifySession?: string | null;
+  },
+): Promise<{ matchedEvidenceIds: string[]; receiptIds: string[] }> {
+  const matched = await matchVerifierReceipts(client, input);
+  if (matched.foreignOnly)
+    throw new ApiFailure(
+      "VERIFY_RECEIPT_FOREIGN",
+      409,
+      `核实回执不属于核实者 ${input.verifier} 本人的读取回执。`,
+      { receiptIds: input.receiptIds },
+    );
+  if (!matched.matched)
     throw new ApiFailure(
       "VERIFY_RECEIPT_REQUIRED",
       409,
-      "机械探针通过不能替代核实：需要 Verifier 本人实际打开原件、与主张引用文档/定位或一手 provider 一致的读取回执（搜索或 probe 本身无效）。",
-      { receiptIds },
+      "机械探针通过不能替代核实：需要 Verifier 本人实际打开原件、与主张引用文档或一手 provider 一致的读取回执（搜索或 probe 本身无效）。",
+      { receiptIds: input.receiptIds },
     );
-  return { matchedEvidenceIds: [...matchedEvidence], receiptIds };
+  return { matchedEvidenceIds: matched.matchedEvidenceIds, receiptIds: matched.receiptIds };
 }
 
 export type ClaimGateResult = {
@@ -1649,35 +1716,38 @@ export type ClaimGateResult = {
   conflictRefs: string[];
 };
 
-/** 矩阵 / 报告 / 交付共用的当前版双路径核实门禁。 */
+/** 矩阵 / 报告 / 交付 / 审阅共用的唯一当前版双路径核实门禁。 */
 export async function evaluateClaimGate(
   client: Client,
-  input: { account: string; runId: string; claim: Claim; strict?: boolean },
+  input: { account: string; runId: string; claim: Claim; strict?: boolean; ignoreStatus?: boolean },
 ): Promise<ClaimGateResult> {
   const { account, runId, claim } = input;
-  const fail = (reason: string): ClaimGateResult => ({
+  const fail = (
+    reason: string,
+    extra: Partial<Pick<ClaimGateResult, "verifier" | "critic" | "conflictRefs">> = {},
+  ): ClaimGateResult => ({
     passed: false,
     reason,
-    verifier: null,
-    critic: null,
+    verifier: extra.verifier ?? null,
+    critic: extra.critic ?? null,
     evidenceIds: claim.evidenceIds ?? [],
-    conflictRefs: [],
+    conflictRefs: extra.conflictRefs ?? [],
   });
   if (input.strict === false)
     return {
-      passed: claim.status === "verified",
-      reason: claim.status === "verified" ? null : "not_verified",
+      passed: input.ignoreStatus ? true : claim.status === "verified",
+      reason: input.ignoreStatus || claim.status === "verified" ? null : "not_verified",
       verifier: null,
       critic: null,
       evidenceIds: claim.evidenceIds ?? [],
       conflictRefs: [],
     };
-  if (claim.status !== "verified") return fail("claim_status_not_verified");
+  if (!input.ignoreStatus && claim.status !== "verified") return fail("claim_status_not_verified");
   const versionReviews = (
     await client.query(
       `select * from swarm_review
         where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
-        order by created_at asc`,
+        order by created_at asc, id asc`,
       [account, runId, claim.id, claim.version],
     )
   ).rows.map((row) => reviewRow(row as Record<string, unknown>));
@@ -1690,7 +1760,7 @@ export async function evaluateClaimGate(
   ).rows[0] as
     | { verified_version?: unknown; verified_by?: unknown; verified_at?: unknown }
     | undefined;
-  if (!verifierRow || Number(verifierRow.verified_version) !== claim.version)
+  if (!input.ignoreStatus && (!verifierRow || Number(verifierRow.verified_version) !== claim.version))
     return fail("verified_version_mismatch");
   const roles = await loadMemberRoles(
     client,
@@ -1699,58 +1769,74 @@ export async function evaluateClaimGate(
     [...versionReviews.map((review) => review.by), claim.author],
   );
   const author = claim.author;
-  const criticReviews = versionReviews
-    .filter((review) => {
-      if (review.by === author) return false;
-      if (roles.get(review.by) !== "critic") return false;
-      const kind = review.kind;
-      const outcome = String(review.outcome ?? "");
-      return (
-        kind === "refute" ||
-        CLEARED_OUTCOMES.has(outcome) ||
-        OPEN_OUTCOMES.has(outcome) ||
-        (kind === "downgrade" && review.verdict === "upheld")
-      );
-    })
-    .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-  // 用 created_at 排序（reviewRow 无时间，交由 SQL 顺序；此处保留原顺序按 created_at asc）。
-  const latestCritic = criticReviews.at(-1) ?? null;
-  if (!latestCritic) return fail("missing_critic_review");
-  const latestCriticOutcome = String(latestCritic.outcome ?? "");
-  if (latestCritic.verdict === "upheld" || OPEN_OUTCOMES.has(latestCriticOutcome))
-    return fail("critic_open_challenge");
-  const criticCleared =
-    (latestCritic.kind === "refute" && latestCritic.verdict === "rejected") ||
-    CLEARED_OUTCOMES.has(latestCriticOutcome);
-  if (!criticCleared) return fail("critic_not_cleared");
-  const verifierReviews = versionReviews.filter((review) => {
-    if (review.kind !== "verify" || review.verdict !== "verified") return false;
-    if (review.by === author || review.by === latestCritic.by) return false;
-    if (roles.get(review.by) !== "verifier") return false;
+  // 按 SQL created_at asc, id asc 顺序取最新 Critic 审阅（禁止按随机 UUID 重排）。
+  const criticReviews = versionReviews.filter((review) => {
+    if (review.by === author) return false;
+    if (roles.get(review.by) !== "critic") return false;
+    const kind = review.kind;
     const outcome = String(review.outcome ?? "");
-    return !outcome || outcome === "verified";
+    return (
+      kind === "refute" ||
+      CLEARED_OUTCOMES.has(outcome) ||
+      OPEN_OUTCOMES.has(outcome) ||
+      (kind === "downgrade" && review.verdict === "upheld")
+    );
   });
-  const latestVerifier = verifierReviews.at(-1) ?? null;
-  if (!latestVerifier) return fail("missing_verifier_review");
-  if (verifierRow.verified_by && String(verifierRow.verified_by) !== latestVerifier.by)
+  const latestCritic = criticReviews.at(-1) ?? null;
+  const verifierReviews = versionReviews.filter((review) => {
+    if (review.kind !== "verify") return false;
+    if (review.by === author || (latestCritic && review.by === latestCritic.by)) return false;
+    if (roles.get(review.by) !== "verifier") return false;
+    return true;
+  });
+  const latestVerifierAny = verifierReviews.at(-1) ?? null;
+  const latestVerifier =
+    latestVerifierAny &&
+    latestVerifierAny.verdict === "verified" &&
+    (!latestVerifierAny.outcome || latestVerifierAny.outcome === "verified")
+      ? latestVerifierAny
+      : null;
+
+  if (latestCritic) {
+    const latestCriticOutcome = String(latestCritic.outcome ?? "");
+    if (latestCritic.kind === "downgrade" && latestCritic.verdict === "upheld")
+      return fail("critic_falsified", { critic: latestCritic.by, verifier: latestVerifier?.by ?? null });
+    if (latestCritic.verdict === "upheld" || OPEN_OUTCOMES.has(latestCriticOutcome))
+      return fail("critic_open_challenge", {
+        critic: latestCritic.by,
+        verifier: latestVerifier?.by ?? null,
+        conflictRefs: latestCritic.conflictRefs ?? latestCritic.evidenceIds ?? [],
+      });
+  }
+  if (!latestVerifier) {
+    if (latestVerifierAny && latestVerifierAny.verdict === "not_verifiable")
+      return fail("verifier_not_verifiable", { critic: latestCritic?.by ?? null, verifier: latestVerifierAny.by });
+    return fail("missing_verifier_review", { critic: latestCritic?.by ?? null });
+  }
+  if (!input.ignoreStatus && verifierRow?.verified_by && String(verifierRow.verified_by) !== latestVerifier.by)
     return fail("verified_by_mismatch");
   if (claim.negative && latestVerifier.readCompleteness !== "full")
-    return fail("negative_requires_full_read");
+    return fail("negative_requires_full_read", { critic: latestCritic?.by ?? null, verifier: latestVerifier.by });
+
   // 核当前版绑定的证据与门禁。
   const evidenceIds = await claimEvidenceIds(client, account, runId, claim.id, claim.version);
   const evidence = await loadEvidence(client, account, runId, evidenceIds);
   if (claim.basis === "checked_fact") {
     const primary = evidence.some((entry) => {
-      if (entry.access !== "full_text" || !entry.locator) return false;
+      if (entry.access !== "full_text") return false;
       const level = String(entry.sourceLevel ?? "").trim().toLowerCase();
       if (level && ["secondary", "tertiary", "aggregate", "unknown", "二手", "转述"].includes(level))
         return false;
       return true;
     });
-    if (!primary) return fail("checked_fact_requires_primary_evidence");
+    if (!primary)
+      return fail("checked_fact_requires_primary_evidence", {
+        critic: latestCritic?.by ?? null,
+        verifier: latestVerifier.by,
+      });
   }
   if (claim.basis === "inference" && claim.conditions.filter((item) => item.trim()).length === 0)
-    return fail("inference_requires_premises");
+    return fail("inference_requires_premises", { critic: latestCritic?.by ?? null, verifier: latestVerifier.by });
   const window = claim.validWindow ?? null;
   const verifierReviewRow = (
     await client.query(
@@ -1768,8 +1854,10 @@ export async function evaluateClaimGate(
       : Date.now();
     const fromMs = window.from ? Date.parse(window.from) : NaN;
     const toMs = window.to ? Date.parse(window.to) : NaN;
-    if (Number.isFinite(fromMs) && checkedAt < fromMs) return fail("valid_window_not_yet");
-    if (Number.isFinite(toMs) && checkedAt > toMs) return fail("valid_window_expired");
+    if (Number.isFinite(fromMs) && checkedAt < fromMs)
+      return fail("valid_window_not_yet", { critic: latestCritic?.by ?? null, verifier: latestVerifier.by });
+    if (Number.isFinite(toMs) && checkedAt > toMs)
+      return fail("valid_window_expired", { critic: latestCritic?.by ?? null, verifier: latestVerifier.by });
   }
   const receiptIds = [
     ...new Set([
@@ -1777,28 +1865,37 @@ export async function evaluateClaimGate(
       ...(latestVerifier.readReceipt ? [latestVerifier.readReceipt] : []),
     ]),
   ];
-  try {
-    const memberMeta = (
-      await client.query(
-        `select data from swarm_meta
-          where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3 limit 1`,
-        [account, runId, latestVerifier.by],
-      )
-    ).rows[0]?.data as Record<string, unknown> | undefined;
-    await validateVerifierReceipts(client, {
-      account,
-      runId,
-      claim,
+  const memberMeta = (
+    await client.query(
+      `select data from swarm_meta
+        where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3 limit 1`,
+      [account, runId, latestVerifier.by],
+    )
+  ).rows[0]?.data as Record<string, unknown> | undefined;
+  const matched = await matchVerifierReceipts(client, {
+    account,
+    runId,
+    claim,
+    verifier: latestVerifier.by,
+    receiptIds,
+    extraEvidenceIds: latestVerifier.evidenceIds,
+    verifySession: typeof memberMeta?.sessionId === "string" ? memberMeta.sessionId : null,
+  });
+  if (!matched.matched)
+    return fail(matched.foreignOnly ? "VERIFY_RECEIPT_FOREIGN" : "missing_matching_read_receipt", {
+      critic: latestCritic?.by ?? null,
       verifier: latestVerifier.by,
-      receiptIds,
-      verifySession:
-        typeof memberMeta?.sessionId === "string" ? memberMeta.sessionId : null,
     });
-  } catch (error) {
-    if (error instanceof ApiFailure)
-      return fail(error.code === "VERIFY_RECEIPT_REQUIRED" ? "missing_matching_read_receipt" : error.code);
-    throw error;
-  }
+
+  if (!latestCritic)
+    return fail("missing_critic_review", { verifier: latestVerifier.by });
+  const latestCriticOutcome = String(latestCritic.outcome ?? "");
+  const criticCleared =
+    (latestCritic.kind === "refute" && latestCritic.verdict === "rejected") ||
+    CLEARED_OUTCOMES.has(latestCriticOutcome);
+  if (!criticCleared)
+    return fail("critic_not_cleared", { critic: latestCritic.by, verifier: latestVerifier.by });
+
   return {
     passed: true,
     reason: null,
@@ -1869,172 +1966,55 @@ export async function reviewClaim(
         400,
         "反驳和核实要分开人做：你反驳过这条结论，就不能再给它签核实。",
       );
-    // 这一版还有没解决的反驳时不能签核实：先改版本（或让反驳者撤回），
-    // 否则「已核实」和「有争议」会同时出现在同一条结论上（真机里真出现过）。
-    // D5：只看这一版最新的一条反驳。反驳者后来更正（verdict=rejected / withdrawn）就算关闭，
-    // 不能因为「旧的那条 upheld 还在表里」把新版本的核实永远挡住。
-    const openRefute = (
-      await client.query(
-        `select by_member, reason, verdict from swarm_review
-          where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
-            and kind='refute'
-          order by created_at desc
-          limit 1`,
-        [account, runId, claim.id, claim.version],
-      )
-    ).rows.find((row) => String(row.verdict) === "upheld");
-    if (openRefute)
-      throw new ApiFailure(
-        "VERIFY_OPEN_REFUTE",
-        409,
-        `这一版还有没解决的反驳（${String(openRefute.by_member)}：${String(openRefute.reason).slice(0, 80)}）。先改主张或补证据出新版本，或者让反驳者撤回，再核实。`,
-      );
-    // 核实门禁（17 返工 B2）：**任何**结论，只要核实者自己说读不全 / 核不了 / 打不开，
-    // 就不能判「已核实」，只能判 not_verifiable（证据不足）。
-    // 依据：PRD §5「回到原始出处去核」——读不全的核实不算核实。
-    const incompleteReading = /截断|读不全|没法穷举|未能穷举|无法穷举|只读了摘要|打不开|乱码|核不了|没核到|无法确认全文/.test(
-      review.reason,
-    );
-    if (review.verdict === "verified") {
-      if (review.readCompleteness === "partial")
+    // v1 保留原有检查；v2 始终先保存审阅意见，再由统一门禁 evaluateClaimGate 计算最终状态（不按顺序拒收）。
+    if (!strictDualReview) {
+      const openRefute = (
+        await client.query(
+          `select by_member, reason, verdict from swarm_review
+            where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
+              and kind='refute'
+            order by created_at desc
+            limit 1`,
+          [account, runId, claim.id, claim.version],
+        )
+      ).rows.find((row) => String(row.verdict) === "upheld");
+      if (openRefute)
         throw new ApiFailure(
-          "VERIFY_NEEDS_FULL_TEXT",
+          "VERIFY_OPEN_REFUTE",
           409,
-          "核实自己标了 read_completeness=partial（读不全）：这种情况不能判已核实，请改判 not_verifiable，让结论进「证据不足」。",
+          `这一版还有没解决的反驳（${String(openRefute.by_member)}：${String(openRefute.reason).slice(0, 80)}）。先改主张或补证据出新版本，或者让反驳者撤回，再核实。`,
         );
-      if (incompleteReading)
-        throw new ApiFailure(
-          "VERIFY_NEEDS_FULL_TEXT",
-          409,
-          "你写的理由里提到读不全 / 核不了 / 打不开：这种情况不能判已核实，请改判 not_verifiable（证据不足）。",
+      const incompleteReading =
+        /截断|读不全|没法穷举|未能穷举|无法穷举|只读了摘要|打不开|乱码|核不了|没核到|无法确认全文/.test(
+          review.reason,
         );
-    }
-    // 否定式结论（「X 里没有 Y」）额外要求核实者明确确认读全了原文。
-    const negativeClaim = !!claim.negative;
-    if (negativeClaim && review.verdict === "verified") {
-      if (review.readCompleteness !== "full")
+      if (review.verdict === "verified") {
+        if (review.readCompleteness === "partial")
+          throw new ApiFailure(
+            "VERIFY_NEEDS_FULL_TEXT",
+            409,
+            "核实自己标了 read_completeness=partial（读不全）：这种情况不能判已核实，请改判 not_verifiable，让结论进「证据不足」。",
+          );
+        if (incompleteReading)
+          throw new ApiFailure(
+            "VERIFY_NEEDS_FULL_TEXT",
+            409,
+            "你写的理由里提到读不全 / 核不了 / 打不开：这种情况不能判已核实，请改判 not_verifiable（证据不足）。",
+          );
+      }
+      const negativeClaim = !!claim.negative;
+      if (negativeClaim && review.verdict === "verified" && review.readCompleteness !== "full")
         throw new ApiFailure(
           "VERIFY_NEEDS_FULL_TEXT",
           409,
           "这是否定式结论（某处没有某样东西）：核实要确认自己读全了原文才能判已核实（read_completeness: \"full\"）；读不全就判 not_verifiable，让它进「证据不足」。",
         );
-    }
-    if (review.evidenceIds.length === 0)
-      throw new ApiFailure(
-        "VERIFY_EVIDENCE_REQUIRED",
-        400,
-        "核实要自己回原始出处核：把核到的那条证据（来源 + 章节/表号 + 摘句）一起交上来。",
-      );
-    if (strictDualReview && review.verdict === "verified") {
-      // 双路径门禁（PRD §4 B）：当前版必须已过 Critic 审阅且无未决挑战。
-      const versionReviews = (
-        await client.query(
-          `select id, kind, by_member, verdict, outcome, reason
-             from swarm_review
-            where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
-            order by created_at desc`,
-          [account, runId, claim.id, claim.version],
-        )
-      ).rows;
-      const reviewerNames = [
-        ...new Set([
-          ...versionReviews.map((row) => String(row.by_member ?? "")),
-          claim.author,
-        ]),
-      ].filter(Boolean);
-      const roles = new Map<string, string>();
-      if (reviewerNames.length) {
-        const metaRows = (
-          await client.query(
-            `select ref_id, data->>'role' role from swarm_meta
-              where account_id=$1 and run_id=$2 and kind='member'
-                and ref_id = any($3::text[])`,
-            [account, runId, reviewerNames],
-          )
-        ).rows;
-        for (const row of metaRows)
-          if (row.role) roles.set(String(row.ref_id), String(row.role));
-      }
-      const clearedOutcomes = new Set([
-        "cleared",
-        "passed",
-        "approved",
-        "reviewed",
-        "no_issue",
-        "ok",
-      ]);
-      const openOutcomes = new Set(["conflicting", "open", "challenged"]);
-      const criticReviews = versionReviews.filter((row) => {
-        const by = String(row.by_member ?? "");
-        if (!by || by === claim.author || by === member) return false;
-        // 角色必须登记且为 critic；不能再让未登记成员靠 kind=refute 过门禁。
-        if (roles.get(by) !== "critic") return false;
-        const kind = String(row.kind ?? "");
-        const outcome = String(row.outcome ?? "");
-        // 只有 Critic 的挑战/有理由通过或明确 cleared 结果才算审阅过。
-        return kind === "refute" || clearedOutcomes.has(outcome) || openOutcomes.has(outcome);
-      });
-      const latestCritic = criticReviews[0];
-      if (!latestCritic)
+      if (review.verdict === "verified" && review.evidenceIds.length === 0)
         throw new ApiFailure(
-          "VERIFY_NEEDS_CRITIC",
-          409,
-          "v2 双路径门禁：这一版还没有 Critic 审阅记录（挑战或有理由的审阅通过），Verifier 不能直接签核实。",
+          "VERIFY_EVIDENCE_REQUIRED",
+          400,
+          "核实要自己回原始出处核：把核到的那条证据（来源 + 章节/表号 + 摘句）一起交上来。",
         );
-      const latestOutcome = String(latestCritic.outcome ?? "");
-      if (String(latestCritic.verdict) === "upheld" || openOutcomes.has(latestOutcome))
-        throw new ApiFailure(
-          "VERIFY_OPEN_REFUTE",
-          409,
-          `这一版还有未决的 Critic 挑战（${String(latestCritic.by_member)}：${String(latestCritic.reason).slice(0, 80)}）。先改版本或让反驳者撤回，再核实。`,
-        );
-      const cleared =
-        String(latestCritic.verdict) === "rejected" || clearedOutcomes.has(latestOutcome);
-      if (!cleared)
-        throw new ApiFailure(
-          "VERIFY_NEEDS_CRITIC",
-          409,
-          "v2 双路径门禁：Critic 还没给出有理由的审阅通过（或仍有未决挑战），Verifier 不能签核实。",
-        );
-      // 核实者必须提交本人成员在本 run 实际打开原件的读取回执；机械探针不能替代。
-      const receiptIds = [
-        ...new Set(
-          [
-            ...(review.receiptIds ?? []),
-            ...(review.readReceipt ? [review.readReceipt] : []),
-          ].filter(Boolean),
-        ),
-      ];
-      if (!receiptIds.length)
-        throw new ApiFailure(
-          "VERIFY_RECEIPT_REQUIRED",
-          409,
-          "v2 双路径门禁：Verifier 签核实必须附本人成员在本 run 的读取回执（readReceipt / receiptIds）。",
-        );
-      const verifierMetaRow = (
-        await client.query(
-          `select data from swarm_meta
-            where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3 limit 1`,
-          [account, runId, member],
-        )
-      ).rows[0]?.data as Record<string, unknown> | undefined;
-      if (verifierMetaRow?.role !== "verifier")
-        throw new ApiFailure(
-          "VERIFY_ROLE_REQUIRED",
-          409,
-          "v2 双路径门禁：核实者必须是在本 run 登记为 verifier 的成员。",
-        );
-      if (verifyReceipts) {
-        await validateVerifierReceipts(client, {
-          account,
-          runId,
-          claim,
-          verifier: member,
-          receiptIds,
-          verifySession:
-            typeof verifierMetaRow?.sessionId === "string" ? verifierMetaRow.sessionId : null,
-        });
-      }
     }
   }
   const outcomeDefault = (() => {
@@ -2047,7 +2027,7 @@ export async function reviewClaim(
     return null;
   })();
   const outcome = review.outcome ?? outcomeDefault;
-  const receiptIds = [
+  const providedReceiptIds = [
     ...new Set(
       [
         ...(review.receiptIds ?? []),
@@ -2055,11 +2035,38 @@ export async function reviewClaim(
       ].filter(Boolean),
     ),
   ];
+  let resolvedEvidenceIds = [...review.evidenceIds];
+  let receiptIds = [...providedReceiptIds];
+  if (strictDualReview && review.kind === "verify") {
+    const memberMetaRow = (
+      await client.query(
+        `select data from swarm_meta
+          where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3 limit 1`,
+        [account, runId, member],
+      )
+    ).rows[0]?.data as Record<string, unknown> | undefined;
+    const matched = await matchVerifierReceipts(client, {
+      account,
+      runId,
+      claim,
+      verifier: member,
+      receiptIds: providedReceiptIds,
+      extraEvidenceIds: resolvedEvidenceIds,
+      verifySession:
+        typeof memberMetaRow?.sessionId === "string" ? memberMetaRow.sessionId : null,
+    });
+    if (matched.receiptIds.length) {
+      receiptIds = [...new Set([...matched.receiptIds, ...providedReceiptIds])];
+    }
+    if (!resolvedEvidenceIds.length && matched.matchedEvidenceIds.length) {
+      resolvedEvidenceIds = matched.matchedEvidenceIds;
+    }
+  }
   const conflictRefs = [
     ...new Set([
       ...(review.conflictRefs ?? []),
       ...(outcome === "conflicting" && !(review.conflictRefs?.length)
-        ? review.evidenceIds
+        ? resolvedEvidenceIds
         : []),
     ]),
   ];
@@ -2078,7 +2085,7 @@ export async function reviewClaim(
       review.kind,
       member,
       review.reason,
-      JSON.stringify(review.evidenceIds),
+      JSON.stringify(resolvedEvidenceIds),
       review.verdict,
       input.round,
       review.taskId,
@@ -2090,33 +2097,88 @@ export async function reviewClaim(
     ],
   );
   const statusBefore = claim.status;
-  // 状态机：候选 →（独立反驳）→ 待核实 →（独立核实）→ 已核实；反驳成立→有争议。
   let status: ClaimStatus = claim.status;
   let statusReason: string | null = claim.statusReason ?? null;
   let verifiedVersion: number | null = null;
   let verifiedBy: string | null = null;
-  if (review.kind === "verify") {
-    if (review.verdict === "verified") {
+  if (strictDualReview) {
+    // v2 统一由唯一门禁函数重算状态：Critic 与 Verifier 可任意顺序到达，后到者自动触发升级。
+    const gate = await evaluateClaimGate(client, {
+      account,
+      runId,
+      claim,
+      strict: true,
+      ignoreStatus: true,
+    });
+    if (gate.passed && gate.verifier) {
       status = "verified";
       statusReason = null;
       verifiedVersion = claim.version;
-      verifiedBy = member;
-    } else if (review.verdict === "not_verifiable") {
+      verifiedBy = gate.verifier;
+    } else if (gate.reason === "critic_falsified") {
+      status = "falsified";
+      statusReason = `已降级/证伪：${review.reason.slice(0, 200)}`;
+    } else if (gate.reason === "critic_open_challenge") {
+      status = "disputed";
+      statusReason = review.kind === "refute" ? review.reason.slice(0, 400) : statusReason ?? "存在未决争议";
+    } else if (gate.reason === "missing_critic_review" && gate.verifier) {
+      status = "awaiting_refute";
+      statusReason = "独立核实已通过，等待反驳者审阅";
+    } else if (gate.reason === "missing_verifier_review" && gate.critic) {
+      status = "awaiting_verify";
+      statusReason = "反驳审阅已通过，等待独立核实";
+    } else if (
+      gate.reason === "verifier_not_verifiable" ||
+      review.kind === "need_evidence" ||
+      (review.kind === "verify" && review.verdict === "not_verifiable")
+    ) {
       status = "insufficient";
-      statusReason = `核实未能成立：${review.reason.slice(0, 200)}`;
+      statusReason = `证据不足：${review.reason.slice(0, 200)}`;
+    } else if (
+      gate.reason === "missing_matching_read_receipt" ||
+      gate.reason === "VERIFY_RECEIPT_FOREIGN" ||
+      gate.reason === "negative_requires_full_read" ||
+      gate.reason === "checked_fact_requires_primary_evidence" ||
+      gate.reason === "inference_requires_premises" ||
+      gate.reason === "valid_window_not_yet" ||
+      gate.reason === "valid_window_expired"
+    ) {
+      status = "insufficient";
+      statusReason = `审阅意见已保存，但暂未满足升级条件（${gate.reason}）`;
+    } else if (review.kind === "refute" && review.verdict === "upheld") {
+      status = "disputed";
+      statusReason = review.reason.slice(0, 400);
+    } else if (review.kind === "refute" && review.verdict === "rejected") {
+      status = "awaiting_verify";
+      statusReason = "反驳没有成立，等独立核实";
+    } else if (review.kind === "downgrade" && review.verdict === "upheld") {
+      status = "falsified";
+      statusReason = `已降级/证伪：${review.reason.slice(0, 200)}`;
     }
-  } else if (review.kind === "refute" && review.verdict === "upheld") {
-    status = "disputed";
-    statusReason = review.reason.slice(0, 400);
-  } else if (review.kind === "refute" && review.verdict === "rejected") {
-    status = "awaiting_verify";
-    statusReason = "反驳没有成立，等独立核实";
-  } else if (review.kind === "need_evidence") {
-    status = "insufficient";
-    statusReason = `需要补证据：${review.reason.slice(0, 200)}`;
-  } else if (review.kind === "downgrade" && review.verdict === "upheld") {
-    status = "falsified";
-    statusReason = `已降级/证伪：${review.reason.slice(0, 200)}`;
+  } else {
+    if (review.kind === "verify") {
+      if (review.verdict === "verified") {
+        status = "verified";
+        statusReason = null;
+        verifiedVersion = claim.version;
+        verifiedBy = member;
+      } else if (review.verdict === "not_verifiable") {
+        status = "insufficient";
+        statusReason = `核实未能成立：${review.reason.slice(0, 200)}`;
+      }
+    } else if (review.kind === "refute" && review.verdict === "upheld") {
+      status = "disputed";
+      statusReason = review.reason.slice(0, 400);
+    } else if (review.kind === "refute" && review.verdict === "rejected") {
+      status = "awaiting_verify";
+      statusReason = "反驳没有成立，等独立核实";
+    } else if (review.kind === "need_evidence") {
+      status = "insufficient";
+      statusReason = `需要补证据：${review.reason.slice(0, 200)}`;
+    } else if (review.kind === "downgrade" && review.verdict === "upheld") {
+      status = "falsified";
+      statusReason = `已降级/证伪：${review.reason.slice(0, 200)}`;
+    }
   }
   // 只有「成立的反驳」才加一轮；更正/撤回不加（也才不会撞上限）。
   const refuteRound = review.kind === "refute" && review.verdict === "upheld" ? rounds + 1 : rounds;
@@ -2125,9 +2187,9 @@ export async function reviewClaim(
         set status=$4,
             status_reason=$5,
             refute_rounds=$6,
-            verified_version=coalesce($7, verified_version),
-            verified_by=coalesce($8, verified_by),
-            verified_at=case when $7 is null then verified_at else now() end
+            verified_version=case when $4='verified' then coalesce($7, verified_version) else null end,
+            verified_by=case when $4='verified' then coalesce($8, verified_by) else null end,
+            verified_at=case when $4='verified' then coalesce(verified_at, now()) else null end
       where account_id=$1 and run_id=$2 and id=$3 and version=$9`,
     [
       account,
@@ -2145,7 +2207,7 @@ export async function reviewClaim(
   const reviewIds = (
     await client.query(
       `select id from swarm_review
-        where account_id=$1 and run_id=$2 and claim_id=$3 order by created_at`,
+        where account_id=$1 and run_id=$2 and claim_id=$3 order by created_at asc, id asc`,
       [account, runId, claim.id],
     )
   ).rows.map((row) => String(row.id));
@@ -2166,7 +2228,7 @@ export async function reviewClaim(
       kind: review.kind,
       by: member,
       reason: review.reason,
-      evidenceIds: review.evidenceIds,
+      evidenceIds: resolvedEvidenceIds,
       verdict: review.verdict,
       round: input.round,
       taskId: review.taskId ?? "",

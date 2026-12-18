@@ -900,11 +900,12 @@ const sharedWebToolsCore = createWebToolsCore(deepseekWebToolsDeps);
 sensingBusDeps = {
   database,
   web: sharedWebToolsCore,
-  softWatermark: async ({ account, run }) => {
+  softWatermark: async ({ account, run, operation, url }) => {
     const decision = await swarmWebToolsPolicy({
       account,
       run,
-      operation: "search",
+      operation: operation ?? "search",
+      ...(url ? { url } : {}),
     });
     if (decision.allowed) return { reached: false };
     return {

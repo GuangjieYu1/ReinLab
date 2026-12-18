@@ -29,8 +29,8 @@ import type { Database } from "../db/database";
 import type { KernelService } from "../kernel/service";
 import type { ProbeAssetInput, SensingBus } from "../sensing/bus";
 import { PREFLIGHT_RULE_VERSION, runPreflight, type PreflightRequest, type PreflightResult } from "../sensing/preflight";
-import { readDocumentAsset } from "../sensing/documents";
-import { planFromContract } from "./contract";
+import { normalizeUrl, readDocumentAsset } from "../sensing/documents";
+import { planFromContract, resolveClaimBinding } from "./contract";
 import { bindArchiveDatabase, publishArchive } from "./archive";
 import {
   cancelPendingActions,
@@ -3654,6 +3654,10 @@ export class SwarmService {
           "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
           [account, runId, reason],
         );
+        if (!(await this.hasUsableClaims(client, account, runId))) {
+          await localObservationBackfill(client, account, runId).catch(() => undefined);
+        }
+        await maybeExtractDeliveryBeforeFreeze(client, account, runId).catch(() => false);
         await settleAndFreeze(
           client,
           { account, runId },
@@ -3671,6 +3675,43 @@ export class SwarmService {
         await this.settleTiming(client, account, row);
         await this.cancelNonPublishActions(client, account, runId, action?.key);
         const quota = /QUOTA|Insufficient Balance|insufficient_quota|402/i.test(detail ?? "");
+        const maxCny = Number(contract.budget?.maxCny ?? 0);
+        const spent = await this.spentCny(client, account, runId, { includeReserved: false });
+        // 仅当探索期命中本机 finishReserveCny 预算预留线（非上游账户 QUOTA 耗尽）时，切 finishing 释放预留额做收尾交付。
+        const reserveBudgetHit =
+          /BUDGET_EXCEEDED|预算不足|finishReserve/i.test(detail ?? "") &&
+          maxCny > 0 &&
+          spent > 0 &&
+          spent < maxCny - 0.05;
+        if (reserveBudgetHit) {
+          const deadline = new Date(Date.now() + 60_000);
+          await client.query(
+            `update swarm_run
+                set state='finishing', finish_reason='limit', finish_deadline=$3,
+                    state_reason='探索预算已触及收尾预留线：停止探索，使用预留预算完成核实与交付',
+                    active_since=coalesce(active_since, now()), updated_at=now()
+              where account_id=$1 and run_id=$2`,
+            [account, runId, deadline],
+          );
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish:v${row.plan_version}:r${row.round}`,
+            kind: "finish",
+            payload: { planVersion: row.plan_version, round: row.round, finishReason: "limit" },
+          });
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+            kind: "finish",
+            payload: { timeout: true },
+            nextAt: deadline,
+          });
+          await this.emitRun(client, account, runId);
+          await consume();
+          return;
+        }
         const contractBudgetHit =
           quota && (await this.isContractBudgetExhausted(client, account, runId, contract));
         const reason = contractBudgetHit
@@ -3682,6 +3723,10 @@ export class SwarmService {
           "update swarm_run set state_reason=$3, updated_at=now() where account_id=$1 and run_id=$2",
           [account, runId, reason],
         );
+        if (!(await this.hasUsableClaims(client, account, runId))) {
+          await localObservationBackfill(client, account, runId).catch(() => undefined);
+        }
+        await maybeExtractDeliveryBeforeFreeze(client, account, runId).catch(() => false);
         await settleAndFreeze(
           client,
           { account, runId },
@@ -3704,6 +3749,10 @@ export class SwarmService {
           [account, runId, reason],
         );
         await this.cancelNonPublishActions(client, account, runId, action?.key);
+        if (!(await this.hasUsableClaims(client, account, runId))) {
+          await localObservationBackfill(client, account, runId).catch(() => undefined);
+        }
+        await maybeExtractDeliveryBeforeFreeze(client, account, runId).catch(() => false);
         await settleAndFreeze(client, { account, runId }, "error", action);
         await consume();
         return;
@@ -3900,6 +3949,11 @@ export class SwarmService {
       const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
       if (remainingMs <= 0 || hardBudget) {
         await this.cancelNonPublishActions(client, account, runId, action?.key);
+        const hasUsable = await this.hasUsableClaims(client, account, runId);
+        if (!hasUsable) {
+          await localObservationBackfill(client, account, runId).catch(() => undefined);
+        }
+        await maybeExtractDeliveryBeforeFreeze(client, account, runId).catch(() => false);
         await settleAndFreeze(
           client,
           { account, runId },
@@ -3951,6 +4005,41 @@ export class SwarmService {
     const nextPhase: "independent" | "cross" =
       barrierSet || nextRound >= 3 ? "cross" : "independent";
     const near = soft.reached;
+    // 已经在 near_limit 跑过一次收尾轮次，不再继续派发普通研究轮次，直接转 finishing 冻结已有成果。
+    if (near && row.state === "near_limit") {
+      const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
+      const deadline = new Date(Date.now() + Math.min(60_000, Math.max(15_000, remainingMs)));
+      await client.query(
+        `update swarm_run
+            set state='finishing', phase=$4, finish_reason='limit', finish_deadline=$3,
+                state_reason='已过软水位收尾轮次：停止新增探索，直接收尾并冻结已有成果',
+                active_since=coalesce(active_since, now()), updated_at=now()
+          where account_id=$1 and run_id=$2`,
+        [account, runId, deadline, nextPhase],
+      );
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: `finish:v${row.plan_version}:r${row.round}`,
+        kind: "finish",
+        payload: {
+          planVersion: row.plan_version,
+          round: row.round,
+          finishReason: "limit",
+        },
+      });
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: `finish-timeout:v${row.plan_version}:r${row.round}`,
+        kind: "finish",
+        payload: { timeout: true },
+        nextAt: deadline,
+      });
+      await this.emitRun(client, account, runId);
+      await consume();
+      return;
+    }
     const nearReason = soft.reached
       ? soft.reason === "rounds"
         ? `快到额度了（轮次 ${row.round} / ${row.limit_rounds}）`
@@ -5628,45 +5717,39 @@ export class SwarmService {
               409,
               `到限了（${String(metaRow.state)}${exhausted ? "，轮数已用满" : ""}）：不再新增任务。`,
             );
-          // 校验任务 target/dimension 不越界。
+          // 宿主清理越界的任务 target/dimension 元数据，不再拒绝任务登记。
           const targetIdRaw = metaData.targetId;
+          const validTargets = new Set((v2Contract.targets ?? []).map((target) => target.targetId));
+          const validDims = new Set(v2Contract.coverageDimensions.map((entry) => entry.id));
           if (typeof targetIdRaw === "string" && targetIdRaw) {
-            const targets = (v2Contract.targets ?? []).map((target) => target.targetId);
-            if (v2Contract.mode !== "discovery" && !targets.includes(targetIdRaw))
-              throw new ApiFailure("INVALID_INPUT", 422, `任务目标 ${targetIdRaw} 不在契约内。`, {
-                path: "targetId",
-              });
-            if (targetIdRaw === "__global__")
-              throw new ApiFailure("INVALID_INPUT", 422, "任务目标不能使用保留键 __global__。", {
-                path: "targetId",
-              });
+            const trimmed = targetIdRaw.trim();
+            if (trimmed === "__global__" || (v2Contract.mode !== "discovery" && !validTargets.has(trimmed))) {
+              delete metaData.targetId;
+            } else {
+              metaData.targetId = trimmed;
+            }
           }
           if (Array.isArray(metaData.dimensionIds)) {
-            for (const dim of metaData.dimensionIds) {
-              if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
-                throw new ApiFailure("INVALID_INPUT", 422, `任务维度 ${String(dim)} 不在契约内。`, {
-                  path: "dimensionIds",
-                });
-            }
-            if (typeof targetIdRaw === "string" && targetIdRaw && v2Contract.mode !== "discovery") {
-              const targetSpec = (v2Contract.targets ?? []).find(
-                (entry) => entry.targetId === targetIdRaw,
-              );
-              const allowed = targetSpec?.requiredDimensions?.length
-                ? new Set(targetSpec.requiredDimensions)
-                : null;
-              if (allowed) {
-                for (const dim of metaData.dimensionIds) {
-                  if (!allowed.has(String(dim)))
-                    throw new ApiFailure(
-                      "INVALID_INPUT",
-                      422,
-                      `任务维度 ${String(dim)} 不属于目标 ${targetIdRaw} 的 requiredDimensions。`,
-                      { path: "dimensionIds" },
-                    );
-                }
-              }
-            }
+            const resolvedTargetId =
+              typeof metaData.targetId === "string" && metaData.targetId ? metaData.targetId : null;
+            const targetSpec =
+              resolvedTargetId && v2Contract.mode !== "discovery"
+                ? (v2Contract.targets ?? []).find((entry) => entry.targetId === resolvedTargetId)
+                : undefined;
+            const allowed =
+              targetSpec?.requiredDimensions?.length
+                ? new Set(targetSpec.requiredDimensions.filter((dim) => validDims.has(dim)))
+                : validDims;
+            const cleanedDims = [
+              ...new Set(
+                metaData.dimensionIds
+                  .filter((dim): dim is string => typeof dim === "string")
+                  .map((dim) => dim.trim())
+                  .filter((dim) => allowed.has(dim)),
+              ),
+            ];
+            if (cleanedDims.length) metaData.dimensionIds = cleanedDims;
+            else delete metaData.dimensionIds;
           }
         } else {
           const blocked = ["near_limit", "awaiting_review", "done", "partial", "unresolved", "cancelled", "failed"];
@@ -5791,7 +5874,105 @@ export class SwarmService {
    * v2 提交前的机械质检（PRD §4 A）：复用 preflight.ts 校验器检查 URL 精确可见性、
    * 介绍页 hub_only、docId/probeId 同账户同 run 与 geo_point 的真实 provider 回执。
    */
-  private async validateSubmitEvidence(
+  /**
+   * 事务外补抓：先短快照检查未缓存的公网 URL，再通过共享 SensingBus.webFetch 受控抓取并落 CAS，
+   * 避免在数据库写事务内等待网络。任何单条抓取失败只记 warning，不阻断整次提交。
+   */
+  private async backfillUncachedEvidenceUrls(
+    account: string,
+    runId: string,
+    rawItems: Record<string, unknown>[],
+  ): Promise<{
+    fetchedByUrl: Map<string, { docId: string; title: string; finalUrl: string; observedAt: string }>;
+    failedByUrl: Map<string, string>;
+  }> {
+    const fetchedByUrl = new Map<
+      string,
+      { docId: string; title: string; finalUrl: string; observedAt: string }
+    >();
+    const failedByUrl = new Map<string, string>();
+    const bus = this.dependencies.sensingBus;
+    if (!bus || !rawItems.length) return { fetchedByUrl, failedByUrl };
+
+    const urlsToCheck: string[] = [];
+    const seen = new Set<string>();
+    const textOf = (value: unknown): string =>
+      typeof value === "string" && value.trim() ? value.trim() : "";
+
+    for (const raw of rawItems) {
+      const source = obj(raw.source);
+      const explicitUrl = textOf(raw.url) || textOf(source.url);
+      const ref = textOf(source.ref);
+      const rawUrl = explicitUrl || (/^https?:\/\//i.test(ref) ? ref : "");
+      if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) continue;
+      let normUrl = "";
+      try {
+        normUrl = normalizeUrl(rawUrl);
+      } catch {
+        continue;
+      }
+      if (!seen.has(normUrl)) {
+        seen.add(normUrl);
+        urlsToCheck.push(normUrl);
+      }
+      if (urlsToCheck.length >= 10) break;
+    }
+    if (!urlsToCheck.length) return { fetchedByUrl, failedByUrl };
+
+    // 短只读快照查运行状态与已缓存文档，绝不长期占用连接。
+    const missingUrls = await this.dependencies.db.withAccountSnapshot(account, async (client) => {
+      const runRow = (
+        await client.query(
+          "select state, driver_version from swarm_run where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0] as { state?: unknown; driver_version?: unknown } | undefined;
+      if (
+        !runRow ||
+        TERMINAL.has(String(runRow.state) as SwarmRunState) ||
+        Number(runRow.driver_version ?? 0) < 2
+      )
+        return [] as string[];
+      const existingRows = (
+        await client.query(
+          `select url_key, final_url from swarm_document
+            where account_id=$1 and run_id=$2
+              and (url_key = any($3::text[]) or final_url = any($3::text[]))`,
+          [account, runId, urlsToCheck],
+        )
+      ).rows as Array<{ url_key?: unknown; final_url?: unknown }>;
+      const cachedSet = new Set<string>();
+      for (const row of existingRows) {
+        if (row.url_key) cachedSet.add(String(row.url_key));
+        if (row.final_url) cachedSet.add(String(row.final_url));
+      }
+      return urlsToCheck.filter((url) => !cachedSet.has(url));
+    });
+
+    for (const url of missingUrls) {
+      try {
+        const doc = await bus.webFetch({ url, submitBackfill: true });
+        fetchedByUrl.set(url, {
+          docId: doc.docId ?? doc.id,
+          title: doc.title || doc.finalUrl || url,
+          finalUrl: doc.finalUrl || url,
+          observedAt: doc.fetchedAt || new Date().toISOString(),
+        });
+      } catch (error) {
+        const code = error instanceof ApiFailure ? error.code : "BACKFILL_FAILED";
+        failedByUrl.set(url, `${code}: ${String((error as Error)?.message ?? error).slice(0, 140)}`);
+      }
+    }
+    return { fetchedByUrl, failedByUrl };
+  }
+
+  /**
+   * 逐条核验并补全单条证据（v2 减法原则）：
+   * - 宿主从 CAS/swarm_document/swarm_probe 自动补齐 title / ref / how / docId / locator / observedAt；
+   * - 单条探针失败或定位偏差降级为普通网页证据或记 warning，绝不回滚整次提交；
+   * - 死守底线①②：未成功落 CAS 的 URL 绝不标 full_text，未经 provider 核验的 geo_point 拒收该条。
+   */
+  private async prepareSubmitEvidenceItem(
     client: pg.PoolClient,
     context: {
       account: string;
@@ -5801,50 +5982,43 @@ export class SwarmService {
       targetKey?: string;
       dimensionIds?: string[];
       contract?: SwarmContract | null;
+      backfill?: {
+        fetchedByUrl: Map<string, { docId: string; title: string; finalUrl: string; observedAt: string }>;
+        failedByUrl: Map<string, string>;
+      };
     },
-    raw: unknown,
+    rawEvidence: Record<string, unknown>,
     index: number,
-  ): Promise<void> {
-    const input = obj(raw);
-    const source = obj(input.source);
+  ): Promise<{ accept: boolean; warnings: string[] }> {
+    const warnings: string[] = [];
     const basePath = `evidence[${index}]`;
     const textOf = (value: unknown): string =>
       typeof value === "string" && value.trim() ? value.trim() : "";
-    const docId = textOf(input.docId) || textOf(input.doc_id);
-    const probeId = textOf(input.probeId) || textOf(input.probe_id);
-    const explicitUrl = textOf(input.url) || textOf(source.url);
-    const ref = textOf(source.ref);
-    const url = explicitUrl || (/^https?:\/\//i.test(ref) ? ref : "");
-    const geoNested = obj(input.geoPoint ?? input.geo_point ?? input.geo);
-    const geoDirect = Boolean(
-      textOf(input.placeReceiptId) ||
-        textOf(input.place_receipt_id) ||
-        textOf(input.geoReceiptId) ||
-        textOf(input.geo_receipt_id) ||
-        textOf(source.kind) === "geo_point" ||
-        input.coordinates !== undefined ||
-        input.claimedAt !== undefined ||
-        input.claimed_at !== undefined ||
-        input.wgs84 !== undefined ||
-        input.rawAt !== undefined ||
-        input.poiId !== undefined ||
-        input.poi_id !== undefined,
-    );
-    const geo = Object.keys(geoNested).length ? geoNested : geoDirect ? input : null;
-    if (!url && !docId && !probeId && !geo) return;
 
-    const receiptId = randomUUID();
-    await client.query(
-      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,observed_at,details)
-       values($1,$2,$3,$4,'preflight_submit',$5,now(),'{}'::jsonb)`,
-      [
-        context.account,
-        context.runId,
-        receiptId,
-        context.memberId,
-        `${context.submissionId}:${basePath}`.slice(0, 4000),
-      ],
+    const source: Record<string, unknown> = { ...obj(rawEvidence.source) };
+    let docId = textOf(rawEvidence.docId) || textOf(rawEvidence.doc_id);
+    let probeId = textOf(rawEvidence.probeId) || textOf(rawEvidence.probe_id);
+    const explicitUrl = textOf(rawEvidence.url) || textOf(source.url);
+    const ref = textOf(source.ref);
+    let url = explicitUrl || (/^https?:\/\//i.test(ref) ? ref : "");
+
+    const geoNested = obj(rawEvidence.geoPoint ?? rawEvidence.geo_point ?? rawEvidence.geo);
+    const geoDirect = Boolean(
+      textOf(rawEvidence.placeReceiptId) ||
+        textOf(rawEvidence.place_receipt_id) ||
+        textOf(rawEvidence.geoReceiptId) ||
+        textOf(rawEvidence.geo_receipt_id) ||
+        textOf(source.kind) === "geo_point" ||
+        rawEvidence.coordinates !== undefined ||
+        rawEvidence.claimedAt !== undefined ||
+        rawEvidence.claimed_at !== undefined ||
+        rawEvidence.wgs84 !== undefined ||
+        rawEvidence.rawAt !== undefined ||
+        rawEvidence.poiId !== undefined ||
+        rawEvidence.poi_id !== undefined,
     );
+    const geo = Object.keys(geoNested).length ? geoNested : geoDirect ? rawEvidence : null;
+
     const preflightDeps = {
       database: {
         withAccount: async <T>(
@@ -5854,6 +6028,8 @@ export class SwarmService {
       },
     } as unknown as Parameters<typeof runPreflight>[1];
 
+    // 1) 探针核验（不抛 422 回滚；坏探针解绑后尽量回落为真实网页证据）。
+    let probeMeasurements: Record<string, any> | null = null;
     if (probeId) {
       const probe = (
         await client.query(
@@ -5861,280 +6037,123 @@ export class SwarmService {
           [context.account, context.runId, probeId],
         )
       ).rows[0] as Record<string, any> | undefined;
-      if (!probe)
-        throw new ApiFailure(
-          "probe_not_in_run",
-          422,
-          `证据引用的探针 ${probeId} 不属于本账户本运行。`,
-          {
-            path: `${basePath}.probeId`,
-            reasonCode: "probe_not_in_run",
-            observed: { probeId },
-            candidates: [],
-          },
-        );
-      const probeFail = (code: string, message: string, observed: Record<string, unknown> = {}) =>
-        new ApiFailure(code, 422, message, {
-          path: `${basePath}.probeId`,
-          reasonCode: code,
-          observed: { probeId, ...observed },
-          candidates: [],
-        });
-      if (probe.passed !== true)
-        throw probeFail("probe_not_passed", "失败探针只能证明失败原因，不能作为通过资产证据。", {
-          passed: probe.passed ?? null,
-          reason: probe.reason ?? null,
-        });
-      if (
-        context.targetKey &&
-        String(probe.target_key ?? "__global__") !== String(context.targetKey)
-      )
-        throw probeFail("probe_target_mismatch", "探针目标与当前主张/任务目标不一致。", {
-          targetKey: String(probe.target_key ?? ""),
-          expectedTargetKey: context.targetKey,
-        });
-      if (String(probe.rule_version ?? "") !== PREFLIGHT_RULE_VERSION)
-        throw probeFail("probe_rule_mismatch", "探针规则版本不是当前有效规则，禁止降标使用旧规则。", {
-          ruleVersion: String(probe.rule_version ?? ""),
-        });
-      let measurements: Record<string, any> = {};
-      try {
-        measurements =
-          typeof probe.measurements === "string"
-            ? JSON.parse(probe.measurements)
-            : obj(probe.measurements);
-      } catch {
-        measurements = {};
-      }
-      const kind = String(measurements.kind ?? "");
-      const files = obj(measurements.files);
-      const primary = obj(files.primary);
-      if (context.contract && String(probe.requirement_id ?? "global") !== "global") {
-        const requirement = (context.contract.assetRequirements ?? []).find(
-          (entry) => entry.id === String(probe.requirement_id),
-        );
-        if (!requirement)
-          throw probeFail("probe_requirement_mismatch", "探针要求不在当前契约内。", {
-            requirementId: String(probe.requirement_id),
-          });
-        if (String(requirement.kind) !== kind)
-          throw probeFail("probe_requirement_mismatch", "探针种类与契约要求不一致。", {
-            requirementId: requirement.id,
-            kind,
-          });
-        if (
-          context.dimensionIds?.length &&
-          !context.dimensionIds.includes(requirement.dimensionId)
-        )
-          throw probeFail("probe_requirement_mismatch", "探针要求维度不包含在主张绑定维度内。", {
-            requirementId: requirement.id,
-            dimensionId: requirement.dimensionId,
-            dimensionIds: context.dimensionIds,
-          });
-      }
-      if (
-        ["direct_pdf", "high_res_image", "geo_point", "captioned_video", "git_repo", "readable_webpage"].includes(
-          kind,
-        )
-      ) {
-        if (
-          typeof primary.storageKey !== "string" ||
-          !primary.storageKey ||
-          typeof primary.hash !== "string" ||
-          !/^[0-9a-f]{64}$/i.test(primary.hash) ||
-          typeof primary.bytes !== "number"
-        )
-          throw probeFail("probe_files_incomplete", "探针缺少完整 CAS 原件，不能作为通过资产。", { kind });
-        const sidecars = obj(files.sidecars);
-        const requiredSidecars: string[] =
-          kind === "direct_pdf"
-            ? ["toc", "pages.jsonl"]
-            : kind === "readable_webpage"
-              ? ["content.md", "headings"]
-              : kind === "git_repo"
-                ? ["meta", "tree", "snippets"]
-                : kind === "captioned_video"
-                  ? measurements.requireCaptions === false || measurements.timecodeChecked === false
-                    ? ["meta"]
-                    : ["meta", "transcript"]
-                  : [];
-        for (const name of requiredSidecars) {
-          const sidecar = obj(sidecars[name]);
-          if (typeof sidecar.storageKey !== "string" || !sidecar.storageKey)
-            throw probeFail("probe_files_incomplete", `探针缺少派生件 ${name}。`, { kind });
-        }
-      }
-      const locator = obj(input.locator);
-      const hasLocator = ["page", "section", "lines", "quote"].some((key) => {
-        const value = locator[key];
-        return value !== undefined && value !== null && String(value).trim() !== "";
-      });
-      if (!hasLocator)
-        throw probeFail("probe_locator_required", "探针证据必须给出与原件一致的真实定位 locator。");
-      const norm = (value: unknown) =>
-        String(value ?? "")
-          .normalize("NFKC")
-          .toLowerCase()
-          .replace(/\s+/g, " ")
-          .trim();
-      const readAssetText = async (storageKey: unknown): Promise<string | null> => {
-        if (typeof storageKey !== "string" || !storageKey) return null;
+      if (!probe) {
+        warnings.push(`${basePath}:probe_not_in_run`);
+        delete rawEvidence.probeId;
+        delete rawEvidence.probe_id;
+        probeId = "";
+      } else {
+        let measurements: Record<string, any> = {};
         try {
-          const bytes = await readDocumentAsset(context.account, context.runId, storageKey);
-          return bytes ? bytes.toString("utf8") : null;
+          measurements =
+            typeof probe.measurements === "string"
+              ? JSON.parse(probe.measurements)
+              : obj(probe.measurements);
         } catch {
-          return null;
+          measurements = {};
         }
-      };
-      const sidecars = obj(files.sidecars);
-      if (kind === "direct_pdf") {
-        const pageLocators = Array.isArray(measurements.pageLocators)
-          ? measurements.pageLocators
-          : [];
-        const totalPages =
-          typeof measurements.pages === "number" && measurements.pages > 0
-            ? Number(measurements.pages)
-            : Math.max(1, ...pageLocators.map((entry: any) => Number(entry?.page ?? 1)));
-        const allowedPages = new Set<number>(
-          pageLocators.length
-            ? pageLocators.map((entry: any) => Number(entry?.page ?? 1))
-            : Array.from({ length: totalPages }, (_, i) => i + 1),
-        );
-        const locatorPage =
-          typeof locator.page === "number" ? Number(locator.page) : null;
-        if (locatorPage !== null && (!Number.isFinite(locatorPage) || locatorPage < 1 || locatorPage > totalPages || !allowedPages.has(locatorPage)))
-          throw probeFail("probe_locator_mismatch", "证据 locator 页码超出探针原件页范围。", {
-            locatorPage,
-            pages: totalPages,
-          });
-        const quote = typeof locator.quote === "string" ? norm(locator.quote) : "";
-        if (quote) {
-          const pagesText = await readAssetText(obj(sidecars["pages.jsonl"]).storageKey);
-          if (pagesText) {
-            const rows = pagesText
-              .split("\n")
-              .map((line) => line.trim())
-              .filter(Boolean)
-              .map((line) => {
-                try {
-                  return JSON.parse(line) as { page?: number; text?: string };
-                } catch {
-                  return null;
-                }
-              })
-              .filter(Boolean) as Array<{ page?: number; text?: string }>;
-            const relevant = locatorPage !== null
-              ? rows.filter((row) => Number(row.page) === locatorPage)
-              : rows;
-            const haystack = norm(relevant.map((row) => String(row.text ?? "")).join(" "));
-            if (!haystack.includes(quote))
-              throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针 PDF 对应页正文中。", {
-                locatorPage,
-              });
-          } else {
-            const first = pageLocators[0];
-            const expectedQuote = typeof first?.excerpt === "string" ? norm(first.excerpt) : "";
-            if (expectedQuote && !expectedQuote.includes(quote) && !quote.includes(expectedQuote))
-              throw probeFail("probe_locator_mismatch", "证据 locator 摘句与探针原件不一致。");
+        const probeUrl = textOf(measurements.finalUrl) || textOf(measurements.url);
+        const probeDocId = textOf(measurements.docId);
+        if (!url && probeUrl) url = probeUrl;
+        if (!docId && probeDocId) docId = probeDocId;
+
+        const kind = String(measurements.kind ?? "");
+        const files = obj(measurements.files);
+        const primary = obj(files.primary);
+        const hasPrimaryFiles =
+          !["direct_pdf", "high_res_image", "geo_point", "captioned_video", "git_repo", "readable_webpage"].includes(
+            kind,
+          ) ||
+          (typeof primary.storageKey === "string" &&
+            Boolean(primary.storageKey) &&
+            typeof primary.hash === "string" &&
+            /^[0-9a-f]{64}$/i.test(primary.hash) &&
+            typeof primary.bytes === "number");
+
+        if (probe.passed !== true || !hasPrimaryFiles) {
+          warnings.push(`${basePath}:${probe.passed !== true ? "probe_not_passed_detached" : "probe_files_incomplete_detached"}`);
+          delete rawEvidence.probeId;
+          delete rawEvidence.probe_id;
+          probeId = "";
+        } else {
+          probeMeasurements = measurements;
+          rawEvidence.probeId = probeId;
+          if (!textOf(source.title) && textOf(measurements.title)) source.title = textOf(measurements.title);
+          if (!textOf(source.ref) && probeUrl) source.ref = probeUrl;
+          if (!textOf(source.kind)) {
+            source.kind =
+              kind === "git_repo"
+                ? "code"
+                : kind === "geo_point"
+                  ? "geo_point"
+                  : kind === "direct_pdf"
+                    ? "paper"
+                    : "web";
           }
-        }
-      } else if (kind === "readable_webpage") {
-        const contentText = await readAssetText(obj(files.primary).storageKey);
-        const headings = Array.isArray(measurements.headings) ? measurements.headings : [];
-        const headingTitles = headings.map((entry: any) => norm(entry?.title)).filter(Boolean);
-        const title = norm(measurements.title ?? measurements.pageTitle ?? "");
-        if (typeof locator.section === "string" && locator.section.trim()) {
-          const sectionNorm = norm(locator.section);
-          const genericSection = /^(正文|primary|content\.md|content|主体|全文)$/i.test(sectionNorm);
-          if (!genericSection) {
-            const sectionOk =
-              headingTitles.some((h) => h.includes(sectionNorm) || sectionNorm.includes(h)) ||
-              (title && (title.includes(sectionNorm) || sectionNorm.includes(title))) ||
-              (contentText ? norm(contentText).includes(sectionNorm) : false);
-            if (!sectionOk)
-              throw probeFail("probe_locator_mismatch", "证据 locator 章节与探针网页标题/正文不一致。", {
-                locatorSection: locator.section,
-              });
+          if (!textOf(rawEvidence.how)) rawEvidence.how = `probe:${kind || "asset"}`;
+          // 定位补全与柔化校验：缺 locator 自动补齐；摘句在原文中找不到则剥离伪摘句并记 warning，保留原件。
+          const locator = { ...obj(rawEvidence.locator) };
+          const hasLocator = ["page", "section", "lines", "quote"].some(
+            (key) => locator[key] !== undefined && locator[key] !== null && String(locator[key]).trim() !== "",
+          );
+          if (!hasLocator) {
+            if (kind === "direct_pdf") locator.page = 1;
+            else if (kind === "geo_point") locator.section = textOf(measurements.name) || "POI";
+            else locator.section = textOf(measurements.title) || "正文";
+            rawEvidence.locator = locator;
           }
-        }
-        if (typeof locator.quote === "string" && locator.quote.trim()) {
-          const quoteNorm = norm(locator.quote);
-          const titleQuote = title && (title.includes(quoteNorm) || quoteNorm.includes(title));
-          if (contentText) {
-            if (!norm(contentText).includes(quoteNorm) && !titleQuote)
-              throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针网页正文中。");
+          const norm = (value: unknown) =>
+            String(value ?? "")
+              .normalize("NFKC")
+              .toLowerCase()
+              .replace(/\s+/g, " ")
+              .trim();
+          const readAssetText = async (storageKey: unknown): Promise<string | null> => {
+            if (typeof storageKey !== "string" || !storageKey) return null;
+            try {
+              const bytes = await readDocumentAsset(context.account, context.runId, storageKey);
+              return bytes ? bytes.toString("utf8") : null;
+            } catch {
+              return null;
+            }
+          };
+          const sidecars = obj(files.sidecars);
+          if (kind === "direct_pdf" && typeof locator.quote === "string" && locator.quote.trim()) {
+            const pagesText = await readAssetText(obj(sidecars["pages.jsonl"]).storageKey);
+            if (pagesText && !norm(pagesText).includes(norm(locator.quote))) {
+              warnings.push(`${basePath}:quote_not_found_stripped`);
+              delete locator.quote;
+              if (!locator.page) locator.page = 1;
+              rawEvidence.locator = locator;
+            }
+          } else if (kind === "readable_webpage" && typeof locator.quote === "string" && locator.quote.trim()) {
+            const contentText = await readAssetText(primary.storageKey);
+            const titleNorm = norm(measurements.title ?? "");
+            if (contentText && !norm(contentText).includes(norm(locator.quote)) && !titleNorm.includes(norm(locator.quote))) {
+              warnings.push(`${basePath}:quote_not_found_stripped`);
+              delete locator.quote;
+              if (!locator.section) locator.section = textOf(measurements.title) || "正文";
+              rawEvidence.locator = locator;
+            }
           }
-        }
-      } else if (kind === "captioned_video") {
-        const cues = Array.isArray(measurements.transcript)
-          ? (measurements.transcript as Array<{ start?: number; end?: number; text?: string }>)
-          : [];
-        const quote = typeof locator.quote === "string" ? norm(locator.quote) : "";
-        if (quote && cues.length) {
-          const found = cues.some((cue) => norm(cue?.text).includes(quote));
-          if (!found)
-            throw probeFail("probe_locator_mismatch", "证据 locator 摘句不在探针字幕中。", {
-              cues: cues.length,
-            });
-        }
-        if (cues.length && locator.lines !== undefined && locator.lines !== null) {
-          const wanted = String(locator.lines).match(/\d+/g)?.map(Number) ?? [];
-          if (
-            wanted.length &&
-            (Math.min(...wanted) < 1 || Math.max(...wanted) > cues.length)
-          )
-            throw probeFail("probe_locator_mismatch", "证据 locator 字幕行超出探针字幕范围。", {
-              lines: locator.lines,
-              cues: cues.length,
-            });
-        }
-      } else if (kind === "geo_point") {
-        const expectedSection = norm(measurements.name ?? measurements.poiId ?? "POI");
-        if (
-          typeof locator.section === "string" &&
-          locator.section.trim() &&
-          expectedSection &&
-          !expectedSection.includes(norm(locator.section)) &&
-          !norm(locator.section).includes(expectedSection)
-        )
-          throw probeFail("probe_locator_mismatch", "证据 locator 地点与探针 POI 不一致。", {
-            locatorSection: locator.section,
-          });
-      } else if (kind === "git_repo") {
-        const commit = String(measurements.commitSha ?? "");
-        const section = typeof locator.section === "string" ? locator.section.trim() : "";
-        if (
-          commit &&
-          section &&
-          !norm(commit).includes(norm(section)) &&
-          !norm(section).includes(norm(commit))
-        ) {
-          // 允许文件路径/树定位，仅在明显写着别的 commit 时拒绝。
-          if (/^[0-9a-f]{7,40}$/i.test(section))
-            throw probeFail("probe_locator_mismatch", "证据 locator commit 与探针 commit 不一致。", {
-              expectedCommit: commit,
-            });
         }
       }
     }
 
-    if (url || docId) {
-      const request: PreflightRequest = {
-        account: context.account,
-        runId: context.runId,
-        receiptId,
-        kind: "url",
-        ...(context.targetKey ? { targetKey: context.targetKey } : {}),
-        fieldPath: url ? `${basePath}.url` : `${basePath}.docId`,
-        ...(url ? { url } : {}),
-        ...(docId ? { docId } : {}),
-      };
-      const result = await runPreflight(request, preflightDeps);
-      if (!result.passed)
-        throw this.preflightEvidenceFailure(result, request.fieldPath ?? basePath);
-    }
-
+    // 2) 地理坐标资产底线（不允许模型裸估坐标冒充已核验 geo_point）。
     if (geo) {
+      const receiptId = randomUUID();
+      await client.query(
+        `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,observed_at,details)
+         values($1,$2,$3,$4,'preflight_submit',$5,now(),'{}'::jsonb)`,
+        [
+          context.account,
+          context.runId,
+          receiptId,
+          context.memberId,
+          `${context.submissionId}:${basePath}:geo`.slice(0, 4000),
+        ],
+      );
       const geoValue = geo as Record<string, unknown>;
       const placeReceiptId =
         textOf(geoValue.placeReceiptId) ||
@@ -6164,7 +6183,7 @@ export class SwarmService {
         targetId:
           textOf(geoValue.targetId) ||
           textOf(geoValue.target_id) ||
-          textOf(input.targetId) ||
+          textOf(rawEvidence.targetId) ||
           undefined,
         claimedAt:
           geoValue.claimedAt ??
@@ -6179,9 +6198,125 @@ export class SwarmService {
         rawAt: geoValue.rawAt,
         bounds: geoValue.bounds,
       };
-      const result = await runPreflight(request, preflightDeps);
-      if (!result.passed) throw this.preflightEvidenceFailure(result, basePath);
+      const geoResult = await runPreflight(request, preflightDeps);
+      if (!geoResult.passed) {
+        warnings.push(`${basePath}:geo_point_${geoResult.reasonCode ?? "failed"}`);
+        return { accept: false, warnings };
+      }
+      if (!textOf(source.kind)) source.kind = "geo_point";
+      if (!textOf(source.ref)) source.ref = textOf(geoResult.measurements?.poiId) || textOf(geoValue.name) || "geo_point";
+      if (!textOf(source.title)) source.title = textOf(geoResult.measurements?.name) || textOf(geoValue.name) || "地理核验点";
+      if (!textOf(rawEvidence.how)) rawEvidence.how = "geo_provider";
     }
+
+    // 3) CAS 文档关联与宿主自动补齐元数据（消灭 unseen_url 失败）。
+    let normUrl = "";
+    if (url && /^https?:\/\//i.test(url)) {
+      try {
+        normUrl = normalizeUrl(url);
+      } catch {
+        normUrl = "";
+      }
+    }
+    type MatchedDocRow = {
+      doc_id: string;
+      url_key: string;
+      final_url: string;
+      title: string;
+      observed_at: Date | string | null;
+      toc: unknown;
+      page_type: string | null;
+      http_status: number | null;
+    };
+    let matchedDoc: MatchedDocRow | null = null;
+    if (docId) {
+      matchedDoc =
+        ((
+          await client.query(
+            `select doc_id, url_key, final_url, title, observed_at, toc, page_type, http_status
+               from swarm_document
+              where account_id=$1 and run_id=$2 and doc_id=$3
+              limit 1`,
+            [context.account, context.runId, docId],
+          )
+        ).rows[0] as MatchedDocRow | undefined) ?? null;
+    }
+    if (!matchedDoc && normUrl) {
+      matchedDoc =
+        ((
+          await client.query(
+            `select doc_id, url_key, final_url, title, observed_at, toc, page_type, http_status
+               from swarm_document
+              where account_id=$1 and run_id=$2 and (url_key=$3 or final_url=$3)
+              order by observed_at desc
+              limit 1`,
+            [context.account, context.runId, normUrl],
+          )
+        ).rows[0] as MatchedDocRow | undefined) ?? null;
+    }
+
+    if (matchedDoc) {
+      rawEvidence.docId = String(matchedDoc.doc_id);
+      const resolvedUrl = String(matchedDoc.final_url || matchedDoc.url_key || url);
+      if (!textOf(source.kind)) source.kind = "web";
+      if (!textOf(source.ref)) source.ref = resolvedUrl;
+      if (!textOf(source.title)) source.title = textOf(matchedDoc.title) || resolvedUrl;
+      if (!textOf(rawEvidence.how)) rawEvidence.how = "web_fetch";
+      if (!textOf(rawEvidence.observedAt) && matchedDoc.observed_at) {
+        rawEvidence.observedAt = new Date(matchedDoc.observed_at).toISOString();
+      }
+      const blockedPage =
+        matchedDoc.page_type === "paywall" ||
+        (matchedDoc.http_status !== null && (matchedDoc.http_status < 200 || matchedDoc.http_status >= 400));
+      if (blockedPage) {
+        rawEvidence.access = "unavailable";
+        warnings.push(`${basePath}:source_blocked_${matchedDoc.page_type ?? matchedDoc.http_status}`);
+      } else {
+        rawEvidence.access = "full_text";
+        if (!rawEvidence.locator || !Object.keys(obj(rawEvidence.locator)).length) {
+          const tocArr = Array.isArray(matchedDoc.toc) ? matchedDoc.toc : [];
+          const firstHeading = textOf((tocArr[0] as Record<string, unknown> | undefined)?.title);
+          rawEvidence.locator = { section: firstHeading || textOf(matchedDoc.title) || "正文" };
+        }
+      }
+    } else if (url) {
+      // 未落 CAS 的 URL：绝不冒充 full_text，按真实可达性降级为 abstract_only / unavailable 线索保留。
+      const failReason = normUrl ? context.backfill?.failedByUrl.get(normUrl) : undefined;
+      const inSearchHit = normUrl
+        ? (
+            await client.query(
+              `select 1 from swarm_source_hit
+                where account_id=$1 and run_id=$2 and (url=$3 or url=$4) limit 1`,
+              [context.account, context.runId, normUrl.slice(0, 500), url.slice(0, 500)],
+            )
+          ).rowCount
+        : 0;
+      if (!probeMeasurements) {
+        rawEvidence.access = inSearchHit ? "abstract_only" : "unavailable";
+        warnings.push(
+          `${basePath}:${failReason ? `backfill_failed(${failReason})` : inSearchHit ? "search_hit_only" : "unfetched_url"}`,
+        );
+      }
+      if (!textOf(source.kind)) source.kind = "web";
+      if (!textOf(source.ref)) source.ref = normUrl || url;
+      if (!textOf(source.title)) source.title = normUrl || url;
+      if (!textOf(rawEvidence.how)) rawEvidence.how = inSearchHit ? "search_hit" : "unfetched_clue";
+    } else if (docId && !probeMeasurements) {
+      warnings.push(`${basePath}:doc_not_in_run`);
+      return { accept: false, warnings };
+    }
+
+    // 4) 兜底补全最基本的 source/how 字段，避免因格式小缺漏触发 readEvidence 400。
+    if (!textOf(source.kind)) source.kind = "web";
+    if (!textOf(source.ref) && textOf(source.assetId)) source.ref = textOf(source.assetId);
+    if (!textOf(source.title) && textOf(source.ref)) source.title = textOf(source.ref);
+    if (!textOf(rawEvidence.how)) rawEvidence.how = "sensing_bus";
+    if (!textOf(source.ref) || !textOf(source.title)) {
+      warnings.push(`${basePath}:missing_source_identity`);
+      return { accept: false, warnings };
+    }
+    rawEvidence.source = source;
+    return { accept: true, warnings };
   }
 
   /**
@@ -6231,6 +6366,43 @@ export class SwarmService {
         : randomUUID();
     const memberName =
       typeof input.member === "string" && input.member.trim() !== "" ? input.member.trim() : "lead";
+
+    const rawEvidenceInput = Array.isArray(input.evidence)
+      ? input.evidence
+      : input.evidence
+        ? [input.evidence]
+        : [];
+    if (rawEvidenceInput.length > MAX_EVIDENCE_PER_SUBMISSION)
+      throw new ApiFailure("EVIDENCE_TOO_MANY", 400, "一次最多交 20 条证据。");
+    const topInput = obj(input);
+    const normalizedRawEvidence = rawEvidenceInput.map((raw) => {
+      const item = { ...obj(raw) };
+      for (const field of [
+        "docId",
+        "probeId",
+        "sourceLevel",
+        "sourceCriterion",
+        "observedAt",
+        "geoPoint",
+        "geo_point",
+        "placeReceiptId",
+        "place_receipt_id",
+        "geoReceiptId",
+        "poiId",
+        "coordinates",
+        "claimedAt",
+        "wgs84",
+        "rawAt",
+        "bounds",
+      ] as const) {
+        if (item[field] === undefined && topInput[field] !== undefined)
+          item[field] = topInput[field];
+      }
+      return item;
+    });
+    // 事务外对未缓存的公网 URL 做受控补抓，避免持锁等待网络。
+    const backfill = await this.backfillUncachedEvidenceUrls(account, runId, normalizedRawEvidence);
+
     return this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId);
       // 幂等：同一份产出重试时原样返回第一次的结果。
@@ -6257,115 +6429,56 @@ export class SwarmService {
       let resolvedBinding: { targetId: string | null; dimensionIds: string[] } | null = null;
       if (v2Contract && (kind === "claim" || kind === "negative")) {
         const rawClaim = input.claim ? obj(input.claim) : {};
-        const rawTargetVal = rawClaim.targetId !== undefined ? rawClaim.targetId : input.targetId;
         const taskTarget =
           (typeof taskMeta?.targetId === "string" && taskMeta.targetId) ||
           (typeof task?.targetId === "string" && task.targetId) ||
           null;
-        let targetId: string | null = null;
-        const rawTarget =
-          rawTargetVal === undefined || rawTargetVal === null
-            ? ""
-            : typeof rawTargetVal === "string"
-              ? rawTargetVal.trim()
-              : "__invalid__";
-        if (rawTarget === "__invalid__" || rawTarget === "__global__")
-          throw new ApiFailure("INVALID_INPUT", 422, "claim.targetId 不合法。", { path: "targetId" });
-        if (rawTarget) {
-          if (!(v2Contract.targets ?? []).some((target) => target.targetId === rawTarget))
-            throw new ApiFailure("INVALID_INPUT", 422, `targetId ${rawTarget} 不在契约内。`, {
-              path: "targetId",
-            });
-          if (taskTarget && taskTarget !== rawTarget)
-            throw new ApiFailure("INVALID_INPUT", 422, "targetId 与任务绑定的目标不一致。", {
-              path: "targetId",
-            });
-          targetId = rawTarget;
-        } else if (taskTarget) {
-          if (!(v2Contract.targets ?? []).some((target) => target.targetId === taskTarget))
-            throw new ApiFailure("INVALID_INPUT", 422, `任务目标 ${taskTarget} 不在契约内。`, {
-              path: "targetId",
-            });
-          targetId = taskTarget;
-        } else if (v2Contract.mode === "discovery") {
-          targetId = null;
-        } else if ((v2Contract.targets ?? []).length === 1) {
-          targetId = v2Contract.targets![0].targetId;
-        } else {
-          throw new ApiFailure("INVALID_INPUT", 422, "缺少 targetId，无法确定所属单元格。", {
-            path: "targetId",
-          });
-        }
-        const rawDimsVal =
-          rawClaim.dimensionIds !== undefined ? rawClaim.dimensionIds : input.dimensionIds;
-        const readDims = (value: unknown): string[] | null => {
-          if (value === undefined || value === null) return null;
-          if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim()))
-            throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 必须是非空字符串数组。", {
-              path: "dimensionIds",
-            });
-          return [...new Set(value.map((entry) => String(entry).trim()))];
-        };
-        const providedDims = readDims(rawDimsVal);
         const taskDimsRaw =
           Array.isArray(taskMeta?.dimensionIds) && taskMeta!.dimensionIds!.length
             ? taskMeta!.dimensionIds!.map(String)
             : Array.isArray(task?.dimensionIds) && task!.dimensionIds!.length
               ? task!.dimensionIds!.map(String)
               : [];
-        const targetSpec = (v2Contract.targets ?? []).find((entry) => entry.targetId === targetId);
-        const allowedDims = new Set(
-          targetSpec?.requiredDimensions?.length
-            ? targetSpec.requiredDimensions
-            : v2Contract.coverageDimensions.map((dim) => dim.id),
+        const bound = resolveClaimBinding(
+          v2Contract,
+          { targetId: taskTarget, dimensionIds: taskDimsRaw },
+          {
+            targetId: rawClaim.targetId !== undefined ? rawClaim.targetId : input.targetId,
+            dimensionIds:
+              rawClaim.dimensionIds !== undefined ? rawClaim.dimensionIds : input.dimensionIds,
+          },
         );
-        let dimensionIds: string[];
-        if (providedDims) {
-          if (!providedDims.length)
-            throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 不能为空。", {
-              path: "dimensionIds",
-            });
-          for (const dim of providedDims)
-            if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
-              throw new ApiFailure("INVALID_INPUT", 422, `dimensionId ${dim} 不在契约内。`, {
-                path: "dimensionIds",
-              });
-          if (taskDimsRaw.length > 0) {
-            const a = [...providedDims].sort().join("|");
-            const b = [...new Set(taskDimsRaw.map(String))].sort().join("|");
-            if (a !== b)
-              throw new ApiFailure("INVALID_INPUT", 422, "dimensionIds 与任务绑定的维度不一致。", {
-                path: "dimensionIds",
-              });
+        resolvedBinding = { targetId: bound.targetId, dimensionIds: bound.dimensionIds };
+        // 若提交未给维度且任务也未填维度，尝试从关联的探针 requirementId 或当前路线映射到契约维度，避免多维契约下永远 0 覆盖。
+        if (!resolvedBinding.dimensionIds.length) {
+          const probeIds = normalizedRawEvidence
+            .map((e) => (typeof e.probeId === "string" ? e.probeId : typeof e.probe_id === "string" ? e.probe_id : ""))
+            .filter(Boolean);
+          const inferredDims = new Set<string>();
+          if (probeIds.length) {
+            const pRows = (
+              await client.query(
+                `select requirement_id from swarm_probe where account_id=$1 and run_id=$2 and id::text = any($3::text[])`,
+                [account, runId, probeIds],
+              )
+            ).rows as Array<{ requirement_id?: string }>;
+            for (const pr of pRows) {
+              const req = (v2Contract.assetRequirements ?? []).find((r) => r.id === pr.requirement_id);
+              if (req?.dimensionId) inferredDims.add(req.dimensionId);
+            }
           }
-          dimensionIds = providedDims;
-        } else if (taskDimsRaw.length) {
-          for (const dim of taskDimsRaw)
-            if (!v2Contract.coverageDimensions.some((entry) => entry.id === dim))
-              throw new ApiFailure("INVALID_INPUT", 422, `任务维度 ${dim} 不在契约内。`, {
-                path: "dimensionIds",
-              });
-          dimensionIds = [...new Set(taskDimsRaw)];
-        } else {
-          dimensionIds = [...allowedDims];
+          if (!inferredDims.size && routeId) {
+            const dimByRoute = v2Contract.coverageDimensions.find((d) => d.id === routeId);
+            if (dimByRoute) inferredDims.add(dimByRoute.id);
+          }
+          if (inferredDims.size) {
+            resolvedBinding = { targetId: resolvedBinding.targetId, dimensionIds: [...inferredDims] };
+          }
         }
-        if (v2Contract.mode !== "discovery" && targetSpec?.requiredDimensions?.length) {
-          for (const dim of dimensionIds)
-            if (!allowedDims.has(dim))
-              throw new ApiFailure(
-                "INVALID_INPUT",
-                422,
-                `dimensionId ${dim} 不属于目标 ${targetId} 的 requiredDimensions。`,
-                { path: "dimensionIds" },
-              );
-        }
-        if (!dimensionIds.length)
-          throw new ApiFailure("INVALID_INPUT", 422, "claim 至少要绑定一个维度。", {
-            path: "dimensionIds",
-          });
-        resolvedBinding = { targetId, dimensionIds };
       }
 
+      const warnings: string[] = [];
+      let rejectedEvidenceCount = 0;
       const result: SubmissionResult = {
         submissionId,
         claimIds: [],
@@ -6373,14 +6486,7 @@ export class SwarmService {
         postIds: [],
       };
 
-      // 1) 证据先落库（同来源 + 同版本 + 同定位只记一条，引用关系另记）。
-      const evidenceInput = Array.isArray(input.evidence)
-        ? input.evidence
-        : input.evidence
-          ? [input.evidence]
-          : [];
-      if (evidenceInput.length > MAX_EVIDENCE_PER_SUBMISSION)
-        throw new ApiFailure("EVIDENCE_TOO_MANY", 400, "一次最多交 20 条证据。");
+      // 1) 证据逐条接收（单条失败只记 warning，绝不回滚其余有效证据）。
       const submitTargetKey =
         v2Contract && (kind === "claim" || kind === "negative")
           ? v2Contract.mode === "discovery"
@@ -6389,32 +6495,9 @@ export class SwarmService {
           : typeof input.targetId === "string" && input.targetId.trim()
             ? input.targetId.trim()
             : undefined;
-      const topInput = obj(input);
-      for (const [evidenceIndex, raw] of evidenceInput.entries()) {
-        const rawEvidence = { ...obj(raw) };
-        for (const field of [
-          "docId",
-          "probeId",
-          "sourceLevel",
-          "sourceCriterion",
-          "observedAt",
-          "geoPoint",
-          "geo_point",
-          "placeReceiptId",
-          "place_receipt_id",
-          "geoReceiptId",
-          "poiId",
-          "coordinates",
-          "claimedAt",
-          "wgs84",
-          "rawAt",
-          "bounds",
-        ] as const) {
-          if (rawEvidence[field] === undefined && topInput[field] !== undefined)
-            rawEvidence[field] = topInput[field];
-        }
-        if (Number(row.driver_version ?? 0) >= 2)
-          await this.validateSubmitEvidence(
+      for (const [evidenceIndex, rawEvidence] of normalizedRawEvidence.entries()) {
+        if (Number(row.driver_version ?? 0) >= 2) {
+          const prepared = await this.prepareSubmitEvidenceItem(
             client,
             {
               account,
@@ -6424,23 +6507,44 @@ export class SwarmService {
               ...(submitTargetKey ? { targetKey: submitTargetKey } : {}),
               ...(resolvedBinding ? { dimensionIds: resolvedBinding.dimensionIds } : {}),
               ...(v2Contract ? { contract: v2Contract } : {}),
+              backfill,
             },
             rawEvidence,
             evidenceIndex,
           );
-        const parsed = readEvidence(rawEvidence);
-        const stored = await putEvidence(client, {
-          account,
-          runId,
-          submissionId,
-          evidence: parsed,
-        });
-        result.evidenceIds.push(stored.id);
-        if (stored.created)
-          await this.emitSimple(client, account, runId, "evidence", stored.evidence);
+          if (prepared.warnings.length) warnings.push(...prepared.warnings);
+          if (!prepared.accept) {
+            rejectedEvidenceCount += 1;
+            continue;
+          }
+        }
+        try {
+          const parsed = readEvidence(rawEvidence);
+          const stored = await putEvidence(client, {
+            account,
+            runId,
+            submissionId,
+            evidence: parsed,
+          });
+          result.evidenceIds.push(stored.id);
+          if (stored.created)
+            await this.emitSimple(client, account, runId, "evidence", stored.evidence);
+        } catch (error) {
+          if (Number(row.driver_version ?? 0) >= 2) {
+            rejectedEvidenceCount += 1;
+            warnings.push(
+              `evidence[${evidenceIndex}]:${error instanceof ApiFailure ? error.code : "EVIDENCE_INVALID"}`,
+            );
+            continue;
+          }
+          throw error;
+        }
       }
+      if (warnings.length) result.warnings = warnings;
+      result.acceptedEvidenceCount = result.evidenceIds.length;
+      result.rejectedEvidenceCount = rejectedEvidenceCount;
 
-      // 2) 结论（或负结果）：要么引用证据，要么是负结果。
+      // 2) 结论（或负结果）：v2 允许无可用证据时先存为 insufficient 候选主张，不再抛错丢弃。
       if (kind === "claim" || kind === "negative") {
         const rawClaim: Record<string, unknown> = input.claim ? obj(input.claim) : {};
         const claimWithMeta: Record<string, unknown> = { ...rawClaim };
@@ -6475,6 +6579,7 @@ export class SwarmService {
           evidenceIds: result.evidenceIds,
           barrierCrossedAt: row.barrier_crossed_at ?? null,
           contractMode: row.contract?.mode ?? null,
+          allowCandidateWithoutEvidence: Number(row.driver_version ?? 0) >= 2,
         });
         result.claimIds.push(stored.claim.id);
         await this.emitSimple(client, account, runId, "claim", stored.claim);
@@ -6586,6 +6691,18 @@ export class SwarmService {
       typeof input.submissionId === "string" && input.submissionId.trim() !== ""
         ? input.submissionId.trim().slice(0, 200)
         : randomUUID();
+    const rawReviewEvidence = (
+      Array.isArray(input.evidence)
+        ? input.evidence
+        : input.evidence
+          ? [input.evidence]
+          : []
+    ).map((raw) => ({ ...obj(raw) }));
+    // 核实底线：kind="verify" 绝不代 verifier 自动补抓未读 URL，防止伪造本人读页回执。
+    const reviewBackfill =
+      input.kind === "verify"
+        ? { fetchedByUrl: new Map(), failedByUrl: new Map() }
+        : await this.backfillUncachedEvidenceUrls(account, runId, rawReviewEvidence);
     return this.dependencies.db.withAccount(account, async (client) => {
       const row = await this.row(client, account, runId);
       const repeated = await findSubmission(client, account, runId, submissionId);
@@ -6599,20 +6716,36 @@ export class SwarmService {
       if (TERMINAL.has(row.state))
         throw new ApiFailure("RUN_ENDED", 409, "这次群研已经结束，不再接收审查。");
       const member = await this.memberOf(client, account, runId, memberName);
-      // 审查者自己的证据（核实必须带）先落库。
-      const evidenceInput = Array.isArray(input.evidence)
-        ? input.evidence
-        : input.evidence
-          ? [input.evidence]
-          : [];
+      // 审查者自己的证据复用同一套宿主来源解析与 CAS 补全。
       const evidenceIds: string[] = Array.isArray(input.evidenceIds)
         ? input.evidenceIds.map(String)
         : [];
-      for (const raw of evidenceInput) {
-        const parsed = readEvidence(raw);
-        const stored = await putEvidence(client, { account, runId, submissionId, evidence: parsed });
-        evidenceIds.push(stored.id);
-        if (stored.created) await this.emitSimple(client, account, runId, "evidence", stored.evidence);
+      const driverVersion = Number(row.driver_version ?? 0);
+      for (const [idx, rawEvidence] of rawReviewEvidence.entries()) {
+        if (driverVersion >= 2) {
+          const prepared = await this.prepareSubmitEvidenceItem(
+            client,
+            {
+              account,
+              runId,
+              submissionId,
+              memberId: member.id,
+              backfill: reviewBackfill,
+            },
+            rawEvidence,
+            idx,
+          );
+          if (!prepared.accept) continue;
+        }
+        try {
+          const parsed = readEvidence(rawEvidence);
+          const stored = await putEvidence(client, { account, runId, submissionId, evidence: parsed });
+          evidenceIds.push(stored.id);
+          if (stored.created) await this.emitSimple(client, account, runId, "evidence", stored.evidence);
+        } catch (error) {
+          if (driverVersion >= 2) continue;
+          throw error;
+        }
       }
       const reviewInput = readReview({
         claimId: input.claimId,
@@ -6628,7 +6761,6 @@ export class SwarmService {
         outcome: input.outcome,
         conflictRefs: input.conflictRefs,
       });
-      const driverVersion = Number(row.driver_version ?? 0);
       const outcome = await reviewClaim(client, {
         account,
         runId,
@@ -7675,14 +7807,15 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     "",
     "按计划建队并推进：负责人（你）+ 研究员 3 名 + 反驳 1 名 + 核实 1 名。",
     "建人用 research_spawn（不要直接 spawn_teammate）：写清 role、跟的 route_id、label；研究员一律 fresh。",
-    "建任务用 research_task（不要直接 team_task_create）：写清 kind、route_id、parent_id，有依赖写 blocked_by。",
+    "建任务用 research_task（不要直接 team_task_create）：写清 kind、route_id、parent_id，有契约覆盖维度时带上对应的 dimension_ids（宿主会据它自动归属队员提交的结论），有依赖写 blocked_by。",
     "这样页面上的路线卡、任务树和名册才对得上；靠描述里写 route= 是不算数的。",
     "一个研究员只跟一条路线，三条路线不要用同一种做法；反驳和核实读别人的产出用 research_files 的读。",
-    "每条结论都用 research_submit 交到黑板：结论要引用至少一条证据（来源 + 章节/表号 + 原文摘句），没有证据就写成负结果。",
-    "候选结论要有人独立反驳、另一个人独立核实（用 research_review_claim）：核实要自己回原文核、把核到的证据一起交上来，不能只复述反驳意见，也不能核自己交的结论。",
+    "找到有价值的来源后，用 web_fetch 阅读并留档（直接返回正文摘录和 docId），动态网页用 sense_read_link。确认内容后立即调用 research_submit 提交一句主张和 doc_id 或原始网址，宿主自动补全来源登记和任务归属。",
+    "需要核验 PDF、GitHub 代码仓、高德坐标等具体资产时再使用 research_probe_asset；普通网页直接用 web_fetch，不要手动调用探针。无法核实的内容照实保留为候选，不要反复重试同一失败操作。",
+    "候选结论由反驳者（critic）和核实者（verifier）独立审阅（research_review_claim），双方可并行审阅、互不阻塞；核实者只需自己用 web_fetch 或 sense_doc_section 读过原文，宿主会自动关联读取回执。",
     "只把东西写进自己的 notes.md 不算交付——黑板和任务板都要动，页面才看得见；问题和求助也用 research_submit 发。",
     "写结论与成稿时：正文引用公开原始材料用 [原文](真实公开原始 URL)，出处行与附录再列 claim/evidence UUID；禁止本机路径和未观察链接。",
-    "有契约时按 deliverySchema 用 research_deliver 交 data 与 bindings，并把任务/目标维度对齐；检索与探针用 research_probe_asset（含 readable_webpage）并带上 task_id。",
+    "有契约时在收尾阶段按 deliverySchema 用 research_deliver 交结构化 data 与记录级 bindings（按材料条目绑定来源即可，不要求逐个描述字段单独绑定）。",
     "discovery 前两轮各自独立探索，持久屏障跨过后才互相借鉴；audit/supplement 起步交叉；短约在最后独立交付后同轮 cross。",
     `这次额度是 ${rounds} 轮、${plan?.limits.minutes ?? MIN_MINUTES} 分钟。用 wait_agent 收齐产出，不要停下来等用户。`,
     "队员要用 research_files 在 team/<队员名>/ 里写自己的记录（目录会自己建出来）；不要读写别人的目录。",
@@ -7699,10 +7832,10 @@ function finishPrompt(row: RunRow): string {
     ? new Date(row.finish_deadline).toISOString()
     : "";
   return [
-    "现在进入收尾阶段：不要再新增任务、检索或派发新研究。",
+    "现在进入收尾阶段：不要再新增任务、检索或用 bash 探索新网址。",
     `收尾原因：${row.finish_reason ?? "到达额度或用户要求结束"}。${deadline ? `收尾截止：${deadline}。` : ""}`,
-    "请立刻把已核实的结论、证据与适用条件写进黑板（research_submit / research_review_claim）。",
-    "强制顺序：先调用 research_deliver 提交符合 deliverySchema 的结构化结果 data 与 bindings（只能引用黑板当前版与真实探针产物，禁止手填来源/坐标/未观察链接），再调用 research_narrative 提交完整成稿（narrative）。",
+    "请立刻把已核实和已读取的候选结论与出处写进黑板（research_submit / research_review_claim）。",
+    "随后调用 research_deliver 提交符合 deliverySchema 的结构化结果 data 与记录级 bindings，再调用 research_narrative 提交完整成稿（narrative）。",
     "正文引用公开原始材料写 [原文](真实公开原始 URL)，出处行与附录列 claim/evidence ID；禁止本机路径和未观察链接。",
     "还没核实的结论照实标成候选或缺口，不要伪装成已核实；写完就结束这一轮。",
   ].join("\n");

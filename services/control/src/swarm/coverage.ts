@@ -8,6 +8,7 @@
 // 归到哪个轴：用这条名字证据是从哪条路线的结论引来的；没有证据的名，按它出现在哪条路线的结论里归轴。
 // 「查证过」= 这条名字自己有一条证据（source.title/ref/quote 里出现），否则算「被提到但没查」。
 
+import { resolveClaimBinding } from "./contract";
 export type CoverageAxis = {
   routeId: string;
   title: string;
@@ -752,44 +753,35 @@ async function loadProjectionDeps(
     if (review.claimVersion !== claims.find((c) => c.id === review.claimId)?.version) continue;
     reviewsByClaim.set(review.claimId, [...(reviewsByClaim.get(review.claimId) ?? []), review]);
   }
-  // 计算 claim-cell 绑定（target/dimension 缺值从唯一任务继承）。
+  // 计算 claim-cell 绑定（复用统一宿主归属，无法确定归属时不计覆盖，绝不自动覆盖全部维度）。
   const claimDims = new Map<string, string[]>();
   const claimTargets = new Map<string, string | null>();
   for (const claim of claims) {
     const task = claim.taskId ? fold.tasks.get(claim.taskId) : undefined;
     const meta = claim.taskId ? fold.taskMeta.get(claim.taskId) : undefined;
-    const targetRaw =
-      claim.targetId !== undefined && claim.targetId !== null
-        ? claim.targetId
-        : meta?.targetId !== undefined && meta.targetId !== null
-          ? meta.targetId
-          : task?.targetId ?? null;
-    const target =
-      contract.mode === "discovery"
-        ? null
-        : targetRaw && targetRaw !== "__global__"
-          ? String(targetRaw)
-          : null;
-    claimTargets.set(claim.id, target);
-    const dimsRaw =
-      Array.isArray(claim.dimensionIds) && claim.dimensionIds.length
-        ? claim.dimensionIds
-        : Array.isArray(meta?.dimensionIds) && meta!.dimensionIds!.length
-          ? meta!.dimensionIds!
-          : Array.isArray(task?.dimensionIds) && task!.dimensionIds!.length
-            ? task!.dimensionIds!
-            : contract.coverageDimensions.map((dim) => dim.id);
-    claimDims.set(claim.id, dimsRaw.map(String));
+    const bound = resolveClaimBinding(
+      contract,
+      {
+        targetId: meta?.targetId ?? task?.targetId ?? null,
+        dimensionIds:
+          Array.isArray(meta?.dimensionIds) && meta!.dimensionIds!.length
+            ? meta!.dimensionIds
+            : task?.dimensionIds,
+      },
+      {
+        targetId: claim.targetId ?? null,
+        dimensionIds: claim.dimensionIds,
+      },
+    );
+    claimTargets.set(claim.id, bound.targetId);
+    claimDims.set(claim.id, bound.dimensionIds);
   }
-  // 重算最新版结论的评审记录（只保留当前版本）已按 version 匹配。
+  // 重算最新版结论的评审记录（只保留当前版本）已按 created_at asc, id asc 排好序。
   // 抽取冲突双方引用。
   const conflictByClaim = new Map<string, string[]>();
   for (const claim of claims) {
     const reviews = reviewsByClaim.get(claim.id) ?? [];
-    const latestRefute = [...reviews]
-      .filter((review) => review.kind === "refute")
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)))
-      .at(-1);
+    const latestRefute = reviews.filter((review) => review.kind === "refute").at(-1);
     if (!latestRefute || latestRefute.verdict !== "upheld") continue;
     const refs = [
       ...new Set([

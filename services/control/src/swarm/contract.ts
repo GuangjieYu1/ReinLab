@@ -816,3 +816,107 @@ export function planFromContract(contract: SwarmContract): SwarmPlan {
     needsConfirm: !autonomous,
   };
 }
+
+export type ResolvedClaimBinding = {
+  targetId: string | null;
+  dimensionIds: string[];
+  warnings: string[];
+};
+
+/**
+ * 统一的轻量宿主归属解析：
+ * - discovery 一律全局（targetId = null），主题目标仅作展示/检索标签；
+ * - audit / supplement 优先继承明确任务目标，再看模型提供值，单目标自动补全，多目标歧义留 null；
+ * - dimensionIds 自动清理契约外编号，允许任务维度子集与缺省；仅单维度时自动补全，绝不把缺省算成覆盖全部维度。
+ */
+export function resolveClaimBinding(
+  contract: SwarmContract,
+  task: { targetId?: unknown; dimensionIds?: unknown } | null | undefined,
+  provided?: { targetId?: unknown; dimensionIds?: unknown } | null,
+): ResolvedClaimBinding {
+  const warnings: string[] = [];
+  const validTargets = new Set((contract.targets ?? []).map((t) => t.targetId));
+  const validDims = new Set(contract.coverageDimensions.map((d) => d.id));
+
+  const cleanTarget = (raw: unknown, source: string): string | null => {
+    if (raw === undefined || raw === null || raw === "") return null;
+    if (typeof raw !== "string") {
+      warnings.push(`${source}_target_ignored`);
+      return null;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "__global__") return null;
+    if (!validTargets.has(trimmed)) {
+      warnings.push(`${source}_target_outside_contract:${trimmed}`);
+      return null;
+    }
+    return trimmed;
+  };
+
+  let targetId: string | null = null;
+  if (contract.mode === "discovery") {
+    targetId = null;
+  } else {
+    const taskTarget = cleanTarget(task?.targetId, "task");
+    const providedTarget = cleanTarget(provided?.targetId, "provided");
+    if (taskTarget) {
+      if (providedTarget && providedTarget !== taskTarget) {
+        warnings.push(`target_normalized_to_task:${taskTarget}`);
+      }
+      targetId = taskTarget;
+    } else if (providedTarget) {
+      targetId = providedTarget;
+    } else if (validTargets.size === 1) {
+      targetId = [...validTargets][0] ?? null;
+    } else {
+      targetId = null;
+    }
+  }
+
+  const targetSpec =
+    contract.mode !== "discovery" && targetId
+      ? (contract.targets ?? []).find((t) => t.targetId === targetId)
+      : undefined;
+  const allowedDims = new Set(
+    targetSpec?.requiredDimensions?.length
+      ? targetSpec.requiredDimensions.filter((d) => validDims.has(d))
+      : [...validDims],
+  );
+
+  const cleanDims = (raw: unknown, source: string): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (!allowedDims.has(trimmed)) {
+        warnings.push(`${source}_dimension_ignored:${trimmed}`);
+        continue;
+      }
+      if (!out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  };
+
+  const providedDims = cleanDims(provided?.dimensionIds, "provided");
+  const taskDims = cleanDims(task?.dimensionIds, "task");
+
+  let dimensionIds: string[] = [];
+  if (providedDims.length > 0) {
+    if (taskDims.length > 0) {
+      const intersection = providedDims.filter((d) => taskDims.includes(d));
+      dimensionIds = intersection.length > 0 ? intersection : providedDims;
+    } else {
+      dimensionIds = providedDims;
+    }
+  } else if (taskDims.length > 0) {
+    dimensionIds = taskDims;
+  } else if (allowedDims.size === 1) {
+    dimensionIds = [...allowedDims];
+  } else {
+    dimensionIds = [];
+  }
+
+  return { targetId, dimensionIds, warnings };
+}
