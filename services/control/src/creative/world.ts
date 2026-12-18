@@ -385,6 +385,15 @@ function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['c
       validateOptionalUuidOrNone(member?.vaultCharacterId, `cast[${index}].vaultCharacterId`);
     });
   validateOptionalUuid(shot.camera?.vaultCameraId, 'camera.vaultCameraId');
+  validateOptionalUuid(shot.camera?.followEntityId, 'camera.followEntityId');
+  if (
+    shot.camera?.followMode !== undefined &&
+    shot.camera?.followMode !== null &&
+    shot.camera.followMode !== 'track' &&
+    shot.camera.followMode !== 'look'
+  ) {
+    throw fail('INVALID_INPUT', 400, "camera.followMode 只能是 'track'、'look' 或 null。");
+  }
   validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
   if (shot.sceneRefId !== undefined && shot.sceneRefId !== null) {
     if (typeof shot.sceneRefId !== 'string' || !/^ref_[a-zA-Z0-9_-]{1,64}$/.test(shot.sceneRefId.trim())) {

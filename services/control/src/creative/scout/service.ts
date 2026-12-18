@@ -370,7 +370,7 @@ export async function startScoutUploadJob(
                 width: poster.width,
                 height: poster.height,
               });
-              const state = await loadWorldForUpdate(client, job.account, job.dossier);
+              const state = await loadWorld(client, job.account, job.dossier, { lock: true });
               const existing = new Set<string>();
               for (const e of state.document.entities) {
                 for (const r of e.place?.refs ?? []) existing.add(r.fileId);

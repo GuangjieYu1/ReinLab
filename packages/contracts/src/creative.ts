@@ -1011,6 +1011,12 @@ export type PlaceRefMedia = {
   architectureNotes?: string;
   width?: number;
   height?: number;
+  /** Swarm v2 Evidence Pack 归档原件的 SHA-256（跨次去重用）。 */
+  sha256?: string;
+  /** Swarm v2 Evidence Pack 证据/条目 ID（溯源用）。 */
+  evidenceId?: string;
+  /** 视角角色标签（如 panorama / eye_level / mezzanine / detail / floorplan / walkthrough_video）。 */
+  role?: string;
   createdAt: string;
   originMediaName?: string;
 };
@@ -1062,6 +1068,10 @@ export type Shot = {
     end?: { eye: V3; target: V3 } | null;
     /** 公共库运镜；缺键是旧数据，null 是显式解绑。 */
     vaultCameraId?: string | null;
+    /** 镜头跟随的人物 entityId；null / 缺省为不跟随。 */
+    followEntityId?: string | null;
+    /** 跟随模式：'track' = 跟拍平移（eye 与 target 随人物同步平移，默认）；'look' = 摇镜盯人（eye 保持原位/运镜，target 锁定人物）。 */
+    followMode?: 'track' | 'look' | null;
   };
   /** 45：公共库场景参考图覆盖；UUID = 指定 04 场景，'none' = 明确不传，null/缺省 = 自动匹配当前地点。 */
   vaultSceneId?: string | null;

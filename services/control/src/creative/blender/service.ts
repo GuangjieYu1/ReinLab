@@ -155,6 +155,8 @@ export async function importPlaceBlenderScene(
     filename?: string;
     expectedVersion?: number;
     previewMaxBytes?: number;
+    spaceType?: 'auto' | 'indoor' | 'outdoor';
+    lookdev?: 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' | 'none';
   },
 ): Promise<{ revision: number; blenderScene: BlenderSceneMeta; checkUrl: string; costCny: 0 }> {
   const { db } = deps;
@@ -178,7 +180,8 @@ export async function importPlaceBlenderScene(
     mode: 'import',
     baseBlendBytes: input.blendBytes,
     previewMaxBytes,
-    lookdev: 'none',
+    lookdev: input.lookdev ?? 'none',
+    ...(input.spaceType ? { spaceType: input.spaceType } : {}),
   });
 
   const label = (input.filename || 'external.blend').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80);

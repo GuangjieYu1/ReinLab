@@ -478,3 +478,37 @@ describe('PRD 51 Batch 1 · 发布版本冲突与失败保留旧版', () => {
     expect(scene?.previewPolyCount).toBe(30);
   }, 30_000);
 });
+
+describe('sampleShotCameraFrames · camera follow', () => {
+  it('track 模式随人物位移同步平移，look 模式保持机位原地转向盯人', () => {
+    const doll = { at: [0, 0, 0] as [number, number, number], to: [4, 0, -2] as [number, number, number], ownsRootMotion: false };
+    const trackFrames = sampleShotCameraFrames(
+      { eye: [0, 1.6, 3], target: [0, 1.3, 0], fov: 45, followEntityId: 'e1', followMode: 'track' },
+      2,
+      null,
+      10,
+      16 / 9,
+      doll,
+    );
+    expect(trackFrames).toHaveLength(20);
+    // t=0: Three [0, 1.6, 3] -> Blender [0, -3, 1.6]; t=1: Three [4, 1.6, 1] -> Blender [4, -1, 1.6]
+    expect(trackFrames[0]!.location[0]).toBeCloseTo(0, 4);
+    expect(trackFrames[0]!.location[1]).toBeCloseTo(-3, 4);
+    expect(trackFrames[19]!.location[0]).toBeCloseTo(4, 4);
+    expect(trackFrames[19]!.location[1]).toBeCloseTo(-1, 4);
+
+    const lookFrames = sampleShotCameraFrames(
+      { eye: [0, 1.6, 3], target: [0, 1.3, 0], fov: 45, followEntityId: 'e1', followMode: 'look' },
+      2,
+      null,
+      10,
+      16 / 9,
+      doll,
+    );
+    // look 模式机位不动，但朝向随人物旋转（前向向量发生明显变化）
+    expect(lookFrames[0]!.location).toEqual(lookFrames[19]!.location);
+    const fwd = (f: typeof lookFrames[number]) => [-f.matrix3[0][2], -f.matrix3[1][2], -f.matrix3[2][2]] as const;
+    const f0 = fwd(lookFrames[0]!), f1 = fwd(lookFrames[19]!);
+    expect(f0[0] * f1[0] + f0[1] * f1[1] + f0[2] * f1[2]).toBeLessThan(0.85);
+  });
+});

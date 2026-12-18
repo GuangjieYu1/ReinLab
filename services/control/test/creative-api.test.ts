@@ -4178,6 +4178,41 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
     expect(text).toContain("不要出现 3D 渲染、CG 动画或塑料人偶质感");
   });
 
+  it("promptOfTake · Blender 3D 预演 + 定点摇镜跟随：锁死 @视频1 机位空间，并过滤与机位矛盾的前推文案", async () => {
+    const { contradictionsOf } = await import("../src/creative/takes");
+    const shot: Shot = {
+      ...shotDraft(),
+      id: "sh-blender-follow",
+      action: "镜头沿着蓝色弧幕序厅缓缓前推，顶面悬吊巨鲸模型",
+      camera: {
+        eye: [-5.13, 1.55, 0.76],
+        target: [-2.14, 1.6, -0.7],
+        fov: 45,
+        followEntityId: "e-linxi",
+        followMode: "look",
+      },
+      cast: [{ entityId: "e-linxi", assetVersionId: null, at: [0.2, 0, -0.8], to: [3.18, 0, -0.49], facing: 96, pose: "walk" }],
+    };
+    const contradictions = contradictionsOf(shot, []);
+    expect(contradictions.length).toBeGreaterThan(0);
+    const text = promptOfTake({
+      shot,
+      prims: [],
+      cast: [{ name: "林汐", index: 1, imageIndexes: [1], color: "棕", at: [0.2, 0, -0.8], to: [3.18, 0, -0.49], facing: 96, inFrame: true }],
+      artStyle: "写实电影质感",
+      doors: [],
+      lightText: "展厅暗场射灯",
+      dropAction: contradictions.length > 0,
+      isBlenderPreview: true,
+      followName: "林汐",
+    });
+    expect(text).toContain("严格 1:1 复刻 @视频1");
+    expect(text).toContain("固定机位原地摇镜盯住林汐");
+    expect(text).not.toContain("镜头推进");
+    expect(text).not.toContain("白模预演");
+    expect(text).not.toContain("蓝色弧幕序厅");
+  });
+
   it("45 参考图字段校验：vaultSceneId 与 cast[].vaultCharacterId 放行 UUID/'none'/null，旧绑定仍拒绝 'none'", () => {
     const validId = randomUUID();
     let doc = emptyDocument("§45-val");

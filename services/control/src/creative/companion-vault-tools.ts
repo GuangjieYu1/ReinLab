@@ -34,6 +34,11 @@ import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
 import { buildPlaceBlenderScene, generatePlaceBlenderScene, renderShotWithBlender, type BlenderModelPreset } from './blender';
 import { getScoutJob, startScoutWebJob } from './scout';
+import {
+  applyPlaceScoutDelegation,
+  startCreativePlaceScoutSwarm,
+  type PlaceSpaceType,
+} from './swarm-bridge';
 import type { Shot } from '@reinlab/contracts';
 import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
@@ -56,6 +61,9 @@ export type CompanionVaultDeps = {
   kimodoRunner?: KimodoRunner;
   /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
   settings?: import('../settings/service').SettingsDeps | null;
+  /** Swarm v2 通用群研底座依赖（供解语花派发 creative.place_scout 并回写 Evidence Pack）。 */
+  swarm?: import('../swarm/service').SwarmService;
+  swarmDriver?: import('../swarm/driver').SwarmDriver;
 };
 
 export type CompanionToolContext = {
@@ -1255,6 +1263,35 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
 
 async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
+
+  // Swarm v2 回写：直接消费已完成委托的 ContractResult + Evidence Pack 本机图片流写入地点
+  const applyDelegationId = typeof input.applyDelegationId === 'string' ? input.applyDelegationId.trim() : '';
+  if (applyDelegationId) {
+    if (!ctx.vault.swarm) return { ok: false, text: '群研 v2 服务未启用，无法回写证据包。', refs: [] };
+    const applied = await applyPlaceScoutDelegation(
+      {
+        db: ctx.db,
+        swarm: ctx.vault.swarm,
+        ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
+        ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
+        ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
+        ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+      },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        delegationId: applyDelegationId,
+        relayVideos: input.includeVideo === true,
+      },
+    );
+    return {
+      ok: true,
+      text: `已从群研 v2 证据包（v${applied.version}）零外网重抓回写：入厅 ${applied.imagesImported} 张实景图（按 sha256 去重 ${applied.imagesDeduplicated} 张，待认领 ${applied.unmatchedImported} 张），更新房间尺度 ${applied.roomsUpdated.length} 处、地理坐标 ${applied.geosUpdated.length} 处${applied.videosRelayed ? `，接力抽帧视频 ${applied.videosRelayed} 条` : ''}。`,
+      refs: [],
+      step: `回写实景 ${applied.imagesImported} 张`,
+    };
+  }
+
   const query = typeof input.query === 'string' ? input.query.trim() : undefined;
   const placeIds = Array.isArray(input.placeIds)
     ? [...new Set(input.placeIds.map((x) => String(x).trim()).filter(Boolean))]
@@ -1265,6 +1302,64 @@ async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<st
     : undefined;
   const maxImagesPerPlace = typeof input.maxImagesPerPlace === 'number' ? input.maxImagesPerPlace : undefined;
   const requestedCost = typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0 ? Math.min(50, input.maxCostCny) : 0;
+  const engine = input.engine === 'legacy' ? 'legacy' : input.engine === 'swarm_v2' ? 'swarm_v2' : 'auto';
+  const mode = input.mode === 'supplement' ? 'supplement' : 'discovery';
+  const missingAngles = Array.isArray(input.missingAngles)
+    ? input.missingAngles.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const spaceType: PlaceSpaceType | undefined =
+    input.spaceType === 'indoor' || input.spaceType === 'outdoor' || input.spaceType === 'mixed'
+      ? input.spaceType
+      : undefined;
+
+  // 优先走 Swarm v2（当底座启用且未指定 legacy / 明确直传 videoUrls 时）
+  const useSwarmV2 =
+    Boolean(ctx.vault.swarm) &&
+    engine !== 'legacy' &&
+    !(videoUrls && videoUrls.length > 0) &&
+    (engine === 'swarm_v2' || mode === 'supplement' || Boolean(missingAngles?.length));
+  if (useSwarmV2) {
+    const budgetCny = requestedCost > 0 ? requestedCost : 3;
+    const launchSwarm = async (approvedBudget: number) => {
+      const started = await startCreativePlaceScoutSwarm(
+        {
+          db: ctx.db!,
+          swarm: ctx.vault.swarm!,
+          ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
+        },
+        {
+          account: ctx.account,
+          dossier: ctx.dossier,
+          mode,
+          ...(placeIds?.length ? { placeIds } : {}),
+          ...(query ? { query } : {}),
+          ...(spaceType ? { spaceType } : {}),
+          ...(missingAngles?.length ? { missingAngles } : {}),
+          includeVideo,
+          ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+          maxCny: approvedBudget,
+        },
+      );
+      return {
+        ok: true,
+        text: `已通过群研 v2 底座派出「creative.place_scout（${started.mode}）」委托（delegationId=${started.delegationId}，runId=${started.runId}，上限 ¥${approvedBudget.toFixed(2)}），将复用社媒总线、高德 POI 与机械探针采集高清实景图、地理定位和建筑尺度，完成后可调用 applyDelegationId="${started.delegationId}" 直接从本机 Evidence Pack 流式回写入厅。`,
+        refs: [],
+        step: `群研 v2 采景（${started.mode}）`,
+      };
+    };
+    const outcome = await paidGate(
+      { client: ctx.client, db: ctx.db, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+      {
+        tool: 'scout_real_location',
+        title: `群研 v2 实景采景（${mode} · 上限 ¥${budgetCny.toFixed(2)}）`,
+        detail: `派出 Swarm v2 采集${query ? `「${query}」` : '当前地点'}高清多视角实拍图、定位与尺度`,
+        estimatedMaxCny: budgetCny,
+        args: { ...input, engine: 'swarm_v2', mode, maxCostCny: budgetCny },
+      },
+      async () => launchSwarm(budgetCny),
+    );
+    return { ok: outcome.ok, text: outcome.text, refs: outcome.refs, ...(outcome.step ? { step: outcome.step } : {}) };
+  }
 
   const launch = async (approvedBudget: number) => {
     const started = await startScoutWebJob(
