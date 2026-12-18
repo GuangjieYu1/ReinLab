@@ -79,7 +79,7 @@ if (
   throw new Error("CONFIG_MISSING: 需要应用数据库连接与Supabase地址");
 const pool = new pg.Pool({
   connectionString: config.DATABASE_URL_APP,
-  max: 10,
+  max: 30,
 });
 const database = new Database(pool);
 const kernelHome =

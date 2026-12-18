@@ -702,6 +702,93 @@ export function registerKernelTools(
       (bearerToken && bearerToken !== primaryToken ? bearerToken : undefined);
 
     try {
+      // 群研与只读感知工具自身会发起独立的 DB 事务与外部网络请求：绝不能外层包一层长事务再嵌套
+      // dispatch（并发超过 pg.Pool max 时会导致 100% 连接池死锁），仅在短只读快照里核验成员身份即释放连接。
+      if (body.server === "swarm" || body.server === "sensing") {
+        await dependencies.db.withAccountSnapshot(claims.account, async (client) => {
+          const needsRunMode = !ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm.");
+          const runMode = needsRunMode
+            ? ((
+                await client.query(
+                  "select mode from run where account_id=$1 and id=$2",
+                  [claims.account, claims.run],
+                )
+              ).rows[0]?.mode as string | undefined)
+            : undefined;
+          if (!ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm.") && runMode !== "swarm") {
+            const used = Number(
+              (
+                await client.query(
+                  `select count(*)::int n from event e
+                    where e.run_id=$1 and e.action='tool/call'
+                      and e.at >= coalesce(
+                        (select max(t.started_at) from dsh_turn t where t.run_id=$1),
+                        '-infinity'::timestamptz)`,
+                  [claims.run],
+                )
+              ).rows[0]?.n ?? 0,
+            );
+            if (used >= MAX_TOOL_CALLS)
+              throw new ApiFailure(
+                "TOOL_CALL_LIMIT",
+                409,
+                `这一轮已经调用工具 ${used} 次（上限 ${MAX_TOOL_CALLS}），先把已经拿到的内容收尾。`,
+              );
+          }
+          const explicitProbeMember = firstNonEmpty(
+            args.member,
+            args.memberId,
+            args.member_id,
+          );
+          const hasScopedProbeCredential =
+            Boolean(
+              headerMemberToken ||
+                firstNonEmpty(body.memberToken, body.member_token),
+            ) || dependencies.auth.hasMemberScope(claims as never);
+          const memberBinding = await resolveKernelMember(client, dependencies.auth, claims, {
+            server: String(body.server),
+            tool: String(body.tool),
+            args,
+            body: body as Record<string, unknown>,
+            ...(headerMemberToken ? { memberToken: headerMemberToken } : {}),
+            now: dependencies.now(),
+          });
+          if (memberBinding) {
+            call.member = memberBinding.member;
+            call.role = memberBinding.role;
+            call.routeId = memberBinding.routeId;
+            call.taskId = memberBinding.taskId;
+            call.sessionId = memberBinding.sessionId;
+          }
+          if (
+            body.server === "swarm" &&
+            LEAD_ONLY_SWARM_TOOLS.has(String(body.tool)) &&
+            (!memberBinding || memberBinding.role !== "lead")
+          )
+            throw new ApiFailure(
+              "KERNEL_LEAD_ONLY",
+              403,
+              "群研全局视图与决策工具只给已核验的 Lead，不能省略成员身份默认提权。",
+            );
+          if (
+            (body.server === "sensing" && body.tool === "probe_asset") ||
+            (body.server === "swarm" && body.tool === "probe")
+          ) {
+            if (!memberBinding || (!explicitProbeMember && !hasScopedProbeCredential))
+              throw new ApiFailure(
+                "KERNEL_MEMBER_REQUIRED",
+                403,
+                "探针调用必须带已核验的成员身份与路线绑定。",
+              );
+          }
+        });
+        let result = (await dependencies.dispatch(call)) as Record<string, unknown>;
+        if (dependencies.swarmInbox) {
+          const delivered = await dependencies.swarmInbox(call, result).catch(() => null);
+          if (delivered) result = { ...result, ...delivered };
+        }
+        return c.json({ result });
+      }
       // 事务提交之后再推事件：页面不能先看到还没生效的东西。
       let settled: ExploreSettlement | null = null;
       const response = await dependencies.db.withAccount(claims.account, async (client) => {
