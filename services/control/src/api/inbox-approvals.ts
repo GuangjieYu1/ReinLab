@@ -263,7 +263,7 @@ export function registerApprovalInbox(
              join dossier d on d.account_id=a.account_id and d.id=coalesce(a.dossier_id,r.dossier_id)
             where a.account_id=$1 and a.state=$2
               and (a.effect_key is not null or a.dossier_id is not null)
-            order by a.id limit 200`,
+            order by a.created_at asc, a.id asc limit 200`,
           [c.get("accountId"), state.data],
         )
       ).rows;

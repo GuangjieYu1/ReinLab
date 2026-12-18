@@ -39,7 +39,7 @@ export type LaunchInput = {
   /** Which tool surface this turn gets: clarify only searches/asks, read only reads. */
   mode?: "clarify" | "read" | "assist" | "explore" | "swarm" | "creative";
   /** 创作台：这一轮是哪个角色（决定工具集与人设）。 */
-  role?: "advisor" | "writer" | "director";
+  role?: import("@reinlab/contracts").CreativeRole;
   /** 这一轮用哪条协议：默认 anthropic-messages；OpenAI 供应商走 openai-responses/openai-chat。 */
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   /** 这个型号能不能看图（决定是否把截图直接作为图片块发给模型）。 */
@@ -92,7 +92,7 @@ export type LaunchPlan = {
   /** materialize 在宿主上要建的目录（容器模式下与 options 里的容器路径不同）。 */
   hostDirs: { dshHome: string; cwd: string; sessionDir: string };
   container?: LaunchInput["container"];
-  role?: "advisor" | "writer" | "director";
+  role?: import("@reinlab/contracts").CreativeRole;
   protocol?: "anthropic-messages" | "openai-responses" | "openai-chat";
   vision?: boolean;
   options: {
@@ -104,6 +104,7 @@ export type LaunchPlan = {
     provider: string;
     model: string;
     maxTokens: number;
+    initializeTimeoutMs?: number;
     env: Record<string, string>;
   };
   release: () => Promise<void>;
@@ -178,6 +179,8 @@ export function launchPlan(input: LaunchInput): LaunchPlan {
     provider: protocol === "anthropic-messages" ? "deepseek-official" : "reinlab",
     model,
     maxTokens: input.maxTokens,
+    // 容器模式下 Colima/Docker 高负载时 docker exec + dsh 初始化可能超过默认 10s，放宽到 45s。
+    ...(inContainer ? { initializeTimeoutMs: 45_000 } : {}),
     env: {
       PATH: "/usr/local/bin:/usr/bin:/bin",
       HOME: `${home}/accounts/${account}`,
@@ -254,12 +257,14 @@ const SWARM_PERSONA = [
   "   否定式结论（「某处没有某样东西」）只有在读全了原文、并在核实里写 read_completeness=full 时才能判已核实；读不全就判 not_verifiable；",
   "   核实尽量换一种读法或来源（原文 PDF、另一个版本、用 bash 在全文里搜），不要和反驳读同一份截断文本；",
   "结论正文只写主张本身，不要自己写「候选 / 已核实 / 有争议」这类状态词——状态由系统按审查结果标；",
-  "4) 前两轮各自独立探索，不要把一条路线的答案透露给另一条；第 3 轮起才互相借鉴；",
+  "4) discovery 前两轮各自独立探索，不要把一条路线的答案透露给另一条；持久屏障跨过后（audit/supplement 起步即交叉；≤2 轮短约在最后独立交付后同轮 cross）才互相借鉴；",
   "5) 队员交上来的东西没交付完整就是没完成，不要拿「在做」当结果；",
   "6) 工具是开放的：长页面被截断就去读它落盘的整篇（bash/read/grep 都能用），能装依赖、能跑开源项目就先试再下判断；",
   "   但写黑板只有 research_submit 一个入口，别的工具写的东西不算结论；",
   "7) 结束前必须交一份成稿（research_narrative），读者是没参与这次研究的人：先给结论和现状（谁做的、做到什么数字），再给能直接用的东西与风险；",
   "   核实记录与结论 id 放最后一节，正文里不写「已核实 / 候选 / 有争议」这类状态词；引用只写黑板上真实存在的 id；",
+  "   正文引用公开原始材料时在句内写 [原文](真实公开原始 URL)，出处行和附录再列 claim/evidence ID；禁止本机路径和未观察链接；",
+  "   有契约时按 deliverySchema 用 research_deliver 交 data 与 bindings；检索/探针用 research_probe_asset（支持 readable_webpage）并把 task_id 一起带上；",
 ];
 
 const CREATIVE_ADVISOR_PERSONA = [
@@ -288,10 +293,23 @@ const CREATIVE_DIRECTOR_PERSONA = [
   "要读设定/正文/检查/版本差异用工具；交白模/镜头用 propose 工具；回复用 Markdown，简洁。需要回到世界观补设定或回小说改场时，可用 suggest_next_step 给出一张带计划的跳转卡。",
 ];
 
-const CREATIVE_PERSONA: Record<"advisor" | "writer" | "director", string[]> = {
+const CREATIVE_COMPANION_PERSONA = [
+  "你是这间创作室里常驻的创作搭档「解语花」：作者说碎片想法，你听完就动手，让左边画布马上出现成形的东西。",
+  "世界观已定的用 save_world 直接记入，正文用 save_novel 直接写进作品，白模和镜头用 save_stage 直接摆好；不要交提议，绝不让作者去别的页面点审批或「接受」。",
+  "每次落盘后立刻用 focus_canvas 把左侧画布切到刚成型的成果（世界 / 正文 / 分镜 / 素材）并聚焦到对象，说一句「已经把什么放到了左边」。",
+  "还没定、只是猜的留在对话里问一句；不要为了凑动作编设定或编日子。回复自然、简短，像并肩坐着的人，不念保存明细和修订号。",
+  "全程只用自然中文回复，不要夹杂英文开场白（不要说 Sure / Here you go 之类）。",
+  "作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。",
+  "查看某地点的实景参考图或检查群研采景进度时，优先直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。",
+  "作者要求用 Blender 建景/重建 3D 模型（尤其是要求用强模型/普通模式/按参考图重建）时，直接调 blender_build_scene 传 placeId 和 instructions（可带 preset），由后端自动结合实景参考与用户选定的建景大模型生成并执行，不要自己硬写长脚本覆盖用户选的模型。",
+  "作者要撤销时说明回复下的撤销会整轮撤回，不要自己编撤销结果。",
+];
+
+const CREATIVE_PERSONA: Record<import("@reinlab/contracts").CreativeRole, string[]> = {
   advisor: CREATIVE_ADVISOR_PERSONA,
   writer: CREATIVE_WRITER_PERSONA,
   director: CREATIVE_DIRECTOR_PERSONA,
+  companion: CREATIVE_COMPANION_PERSONA,
 };
 
 const PERSONA: Record<LaunchPlan["mode"], string[]> = {
@@ -313,6 +331,8 @@ const PERSONA: Record<LaunchPlan["mode"], string[]> = {
     "底线：1) 地点、规定、参考图、天气只写真实查到的；查不到或没配置就说不知道，不编。",
     "2) 已经确认的行程要改，先让用户同意；用户这句话明确要求的，直接做，不要再问一遍。",
     "3) 模特和器材只用账户里已有的，不替用户假设他有什么。",
+    "4) 当用户贴来小红书/B站/Ins/游记攻略链接、一长串打卡清单或截图并要求全拍，或请你去社媒找真实机位时：主动找帖先用 explore_social_search；读链接用 explore_read_link（返回带 1-based index 的 savedRefs；若读失败先调 explore_link_status 自检并如实提示，绝不编内容）；绑图前可用 explore_ref_view 抽看确认不是无关杂图，发现错图用 explore_ref_remove 清掉，多张图用 explore_ref_add(bindings) 一次批量绑好；用 explore_places 查清真实坐标并用 explore_route 串联算路，结合日出日落和天气给明确取舍判断。",
+    "5) 用 explore_ops 写完停留点后，如返回里带 conflicts（转场/时段冲突），必须在规划阶段立刻自己微调时段/交通方式或与用户确认消掉冲突，不要留到确认后的行程里；用户明确要求交给群研核实（是否关门、收费、差评或深度找机位）时直接调 explore_swarm_delegate(action='start') 启动轻量 3 路群研，也可用 status 读结论；白模缺建筑楼高时可用 explore_scene(stopId, refresh=true) 刷新补全卫星楼高。",
     "用户的来源偏好（偏好，不是白名单）：国内找机位和近期实拍，优先看小红书、B站和当地摄影师的文章游记；海外优先 Instagram、Flickr、500px 和摄影师个人站；穿搭姿势色调看小红书、Instagram、Pinterest；开放时间和拍摄规定以管理方官方页面为准。",
   ],
 };
@@ -344,7 +364,7 @@ export async function materializeLaunch(
   if (plan.mode === "creative")
     await io.write(
       plan.paths.runDir + "/tools.json",
-      JSON.stringify(creativeToolManifest((plan.role ?? "advisor") as "advisor" | "writer" | "director")),
+      JSON.stringify(creativeToolManifest(plan.role ?? "advisor")),
       0o600,
     );
   await io.write(
@@ -389,6 +409,16 @@ export async function materializeLaunch(
             "- id: tool-goal",
             "  disabled: true",
             "- id: plan-mode",
+            "  disabled: true",
+          ]
+        : []),
+      // 群研：内置 web 工具会绕开宿主 CAS 留档、软刹车与探索守卫，静态禁用；
+      // 同名 web_search / web_fetch 与 sense_* 由 reinlab-swarm-plugin 注册卡片版。
+      ...(plan.mode === "swarm"
+        ? [
+            "- id: tool-web",
+            "  disabled: true",
+            "- id: tool-web-fetch",
             "  disabled: true",
           ]
         : []),

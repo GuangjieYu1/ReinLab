@@ -50,3 +50,6 @@
 .dm.dm .dm-list li button b { font:600 12.5px/1.35 var(--rh-f-ui, system-ui); letter-spacing:0; text-transform:none; }
 .dm.dm .dm-list li button small { display:block; font:400 11px/1.4 var(--rh-f-ui, system-ui); color:var(--rh-ink-4, #9a9792); }
 .dm.dm h3 { font:650 16px/1.35 var(--rh-f-ui, system-ui); letter-spacing:0; }
+
+/* 档案菜单里的「改名 / 写目标」和 标为完成 / 归档 / 删除 用同一档次级按钮，不再是小号文字链 */
+.dm .dm-edit { height: 24px; margin-left: 8px; padding: 0 8px; font-size: 11.5px; font-weight: 500; letter-spacing: 0; vertical-align: middle; }

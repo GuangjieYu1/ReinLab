@@ -1,6 +1,6 @@
 // 群研视图的共用状态：快照 + 事件合并。live 与 mock 都用它，界面只读结果。
 // 只做「按 id / revision / seq 取新」，不推断任何研究状态（那是服务端的事）。
-import type { BoardPost, BusEntry, Intervention, SwarmEvent, SwarmMember, SwarmRoute, SwarmSnapshot, SwarmTask, SwarmView } from './swarmTypes';
+import type { BoardPost, BusEntry, Intervention, SwarmEvent, SwarmMember, SwarmProgressEvent, SwarmRoute, SwarmSnapshot, SwarmTask, SwarmView } from './swarmTypes';
 
 export function emptyView(): SwarmView {
   return { snap: null, bus: [], dock: [], asks: [], cards: [], conn: 'idle', thinking: false, logTick: 0, missed: 0, error: null };
@@ -42,6 +42,15 @@ export function applyEvent(view: SwarmView, ev: SwarmEvent): SwarmView {
     case 'claim': s.claims = upsert(s.claims, ev.data as SwarmSnapshot['claims'][number]); break;
     case 'evidence': s.evidence = upsert(s.evidence, ev.data as SwarmSnapshot['evidence'][number]); break;
     case 'review': s.reviews = upsert(s.reviews, ev.data as SwarmSnapshot['reviews'][number]); break;
+    case 'progress': {
+      const p = ev.data as SwarmProgressEvent['data'] | undefined;
+      if (!p) break;
+      if (typeof p.cursor === 'number' && Number.isFinite(p.cursor)) s.cursor = Math.max(s.cursor, p.cursor);
+      if (p.gapMatrix) s.gapMatrix = p.gapMatrix;
+      if (Array.isArray(p.lanes)) s.lanes = p.lanes;
+      if (p.phase) s.run = { ...s.run, phase: p.phase };
+      break;
+    }
     default: return view;
   }
   return { ...view, snap: s };

@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import CreativeStudio from '../components/workbenches/creative/CreativeStudio';
-import LiveWorld from '../components/workbenches/creative/live/LiveWorld';
+import { LiveCreative } from '../components/workbenches/creative/live/LiveWorld';
 import type { BenchProps } from '../components/workbenches/WorkbenchStudio';
 import { liveBackend } from './research-live';
 import { createLiveCreativeAdapter } from './creative-live';
@@ -13,5 +13,6 @@ export default function CreativeStudioData(props: BenchProps) {
   const dossierId = props.dossier?.id;
   const adapter = useMemo(() => (liveBackend && dossierId ? createLiveCreativeAdapter(dossierId) : undefined), [dossierId]);
   if (!adapter) return <CreativeStudio {...props} />;
-  return <LiveWorld key={dossierId} {...props} adapter={adapter} />;
+  // 48：统一外壳（左活画布 + 右常驻解语花）；按档案重挂，外壳自己记住当前面
+  return <LiveCreative key={dossierId} {...props} adapter={adapter} />;
 }

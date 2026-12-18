@@ -254,7 +254,9 @@ export function createLiveReadAdapter(
     };
     if (existing) {
       Object.assign(existing.event, { state: event.state });
-      emit({ ...existing.event });
+      const updated = { ...existing.event };
+      snapshot.history[existing.index] = updated;
+      for (const listener of subs) listener(updated);
       return;
     }
     tools.set(callId, { index: snapshot.history.length, event });
@@ -750,7 +752,6 @@ export function createLiveReadAdapter(
     try {
       const res = (await ports.api(
         `/v1/dossiers/${dossier}/activity?after=${encodeURIComponent(noteCursor)}`,
-        0,
       )) as { items?: { id: string; text: string }[]; cursor?: string };
       for (const item of res?.items ?? []) {
         if (!item?.id || !item?.text) continue;

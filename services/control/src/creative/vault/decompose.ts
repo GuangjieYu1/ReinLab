@@ -89,16 +89,26 @@ export type CvSomFrame = {
   marks?: { char_id: string; mark_id?: string; color_zh?: string; bbox?: number[] }[];
 };
 
+export type CvQuality = {
+  characters_found?: number;
+  white_backdrop_ratio?: number;
+  split_screen_suspected?: boolean;
+  warnings?: string[];
+};
+
 /** cv-decompose.py 的输出（stdout 最后一行的 JSON）。 */
 export type CvDecomposeResult = {
   shots_scenes: { video?: string; shots?: CvShot[]; scenes?: CvScene[]; [key: string]: unknown };
   characters: { contact_sheet?: string | null; characters?: CvCharacter[]; cannot_merge?: [string, string][] };
   som: { frames?: CvSomFrame[] };
+  camera_keys?: CameraKey[];
+  quality?: CvQuality;
 };
 
 export type CvRunner = (input: {
   videoPath: string;
   outDir: string;
+  needCameraKeys?: boolean;
   onProgress?: (ratio: number, stage: string) => void;
 }) => Promise<CvDecomposeResult>;
 
@@ -234,14 +244,17 @@ const pricingOf = (vision: VisionConfig | null): VisionPricing | null => {
 
 const maxFrameOf = (durationSec: number) => Math.ceil(durationSec * 24) - 1;
 
-/** 运镜/骨骼采样校验（V1、V2 共用）。 */
+/** 运镜/骨骼采样校验（V1、V2 共用；V2 本地视频模式允许省略 camera，由后端 OpenCV 自动算光流）。 */
 export function validateTelemetry(input: DecomposeInput, maxFrame = maxFrameOf(input.durationSec)): void {
   if (input.tracks.includes('camera')) {
-    if (!input.camera?.length) throw new ApiFailure('INVALID_INPUT', 400, '运镜轨缺 CameraKey 采样，请重采或取消该轨。');
-    let prev = -1;
-    for (const key of input.camera) {
-      if (key.frame <= prev || key.frame > maxFrame) throw new ApiFailure('INVALID_INPUT', 400, 'CameraKey 帧号必须升序且在视频时长内。');
-      prev = key.frame;
+    if (!input.camera?.length) {
+      if (!input.sourceName) throw new ApiFailure('INVALID_INPUT', 400, '运镜轨缺 CameraKey 采样，请重采或取消该轨。');
+    } else {
+      let prev = -1;
+      for (const key of input.camera) {
+        if (key.frame <= prev || key.frame > maxFrame) throw new ApiFailure('INVALID_INPUT', 400, 'CameraKey 帧号必须升序且在视频时长内。');
+        prev = key.frame;
+      }
     }
   }
   if (input.tracks.includes('motion')) {
@@ -347,14 +360,16 @@ const parseCvProgressLine = (line: string): JobProgress | null => {
   if (/Initializing rembg/i.test(line)) return { ratio: 0.48, stage: '本地 CV (2/3)：人物单人净抠中…' };
   if (/Step 2 done/i.test(line)) return { ratio: 0.56, stage: '本地 CV (2/3)：人物拆分与净抠完成' };
   if (/Step 3\/3/i.test(line)) return { ratio: 0.6, stage: '本地 CV (3/3)：生成角色标注帧…' };
+  if (/Step 3b:/i.test(line)) return { ratio: 0.61, stage: '本地 CV：计算后端光流运镜轨迹…' };
   if (/Pipeline complete|All done/i.test(line)) return { ratio: 0.64, stage: '本地 CV 完成，准备视觉模型复核…' };
   return null;
 };
 
-const createPythonRunner = (python: string, script: string): CvRunner => async ({ videoPath, outDir, onProgress }) => {
+const createPythonRunner = (python: string, script: string): CvRunner => async ({ videoPath, outDir, needCameraKeys, onProgress }) => {
   await mkdir(outDir, { recursive: true });
+  const cliArgs = [script, videoPath, outDir, ...(needCameraKeys ? ['--camera-keys'] : [])];
   const stdout = await new Promise<string>((resolve, reject) => {
-    const child = spawn(python, [script, videoPath, outDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(python, cliArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrTail = '';
@@ -1853,8 +1868,12 @@ async function synthesizeKimodoMotion(
   };
 }
 
-const costOfUsages = (usages: (VisionUsage | null)[], pricing: VisionPricing): { known: boolean; cost: number | null } => {
-  if (!usages.length) return { known: false, cost: null };
+const costOfUsages = (
+  usages: (VisionUsage | null)[],
+  pricing: VisionPricing,
+  options: { vlmCalled?: boolean } = {},
+): { known: boolean; cost: number | null } => {
+  if (!usages.length) return options.vlmCalled === false ? { known: true, cost: 0 } : { known: false, cost: null };
   let inputTokens = 0;
   let outputTokens = 0;
   for (const usage of usages) {
@@ -1881,8 +1900,9 @@ const markFailed = async (
   error: unknown,
   usages: (VisionUsage | null)[],
   pricing: VisionPricing,
+  options: { vlmCalled?: boolean } = {},
 ): Promise<void> => {
-  const { known, cost } = costOfUsages(usages, pricing);
+  const { known, cost } = costOfUsages(usages, pricing, options);
   const message = String((error as Error)?.message ?? error).slice(0, 300);
   const code = (error as { code?: string })?.code ?? 'DECOMPOSE_FAILED';
   await database
@@ -2024,6 +2044,7 @@ async function executeV2(
   pricing: VisionPricing,
 ): Promise<void> {
   const usages: (VisionUsage | null)[] = [];
+  let vlmCalled = false;
   const writtenAssets: string[] = [];
   const cvDir = join(deps.root, account, '_decompositions', id, 'cv');
   try {
@@ -2037,16 +2058,23 @@ async function executeV2(
     const cv = await resolveCvRunner(deps);
     await rm(cvDir, { recursive: true, force: true });
     await mkdir(cvDir, { recursive: true });
+    const needBackendCamera = claimed.tracks.includes('camera') && !input.camera?.length;
     setJobProgress(id, 0.12, '本地 CV：准备分析视频…');
     const cvResult = await cv.run({
       videoPath: source.path,
       outDir: cvDir,
+      needCameraKeys: needBackendCamera,
       onProgress: (ratio, stage) => setJobProgress(id, ratio, stage),
     });
 
     const tracks = claimed.tracks;
     const engine = input.motionEngine ?? 'mesh2motion';
     const maxFrame = maxFrameOf(input.durationSec);
+    const effectiveInput: StoredInput =
+      needBackendCamera && cvResult.camera_keys?.length ? { ...input, camera: cvResult.camera_keys } : input;
+    if (tracks.includes('camera') && !effectiveInput.camera?.length)
+      throw new ApiFailure('DECOMPOSE_FAILED', 502, '后端光流采样没产出可用的运镜关键帧，请换一段有清晰画面运动的片段。');
+
     let scenes = baseScenes(cvResult);
     let characters = baseCharacters(cvResult);
     let marks = new Map<string, string>();
@@ -2054,12 +2082,28 @@ async function executeV2(
     for (const character of characters) for (const mark of character.markIds) marks.set(mark, character.charId);
 
     const motionNeedsPlanning = tracks.includes('motion') && engine !== 'kalidokit';
+    const needCharacters = tracks.includes('character') || motionNeedsPlanning;
+    // 50：拆前 0 费体检短路——没检出人物时绝不调用付费视觉模型，立刻释放全额预留并给出换片建议
+    if (needCharacters && characters.length === 0) {
+      const q = cvResult.quality;
+      const hints: string[] = [];
+      if (q?.split_screen_suspected) hints.push('画面疑似分屏拼贴');
+      if ((q?.white_backdrop_ratio ?? 0) > 0.65) hints.push('大面积纯白棚拍底');
+      const reason = hints.length ? `（${hints.join('、')}）` : '';
+      throw new ApiFailure(
+        'NO_CHARACTER_DETECTED',
+        422,
+        `素材体检未检出可归属的单机位出镜人物${reason}；已提前中止，未调用视觉模型（本次 ¥0），建议换一段单机位实拍人物视频。`,
+      );
+    }
+
     const needCallA = tracks.includes('scene') || tracks.includes('character') || motionNeedsPlanning;
     const needCallB = motionNeedsPlanning || tracks.includes('performance');
 
     if (needCallA) {
       setJobProgress(id, 0.68, '视觉模型 (1/2)：复核场景粗模布局与人物身份…');
       const contentA = await buildCallAContent(cvResult, cvDir);
+      vlmCalled = true;
       const replyA = await describeFrames(deps.vision, { content: contentA, maxTokens: 4096 });
       usages.push({ inputTokens: replyA.inputTokens, outputTokens: replyA.outputTokens });
       const parsedA = extractJson(replyA.text);
@@ -2080,6 +2124,7 @@ async function executeV2(
       if (!somFrames.length) throw new ApiFailure('DECOMPOSE_INVALID', 422, '本地 CV 没有产出 Set-of-Mark 帧。');
       setJobProgress(id, 0.82, '视觉模型 (2/2)：按人物编排动作与表演分帧…');
       const contentB = await buildCallBContent(deps, characters, marks, somFrames, cvDir, engine);
+      vlmCalled = true;
       const replyB = await describeFrames(deps.vision, { content: contentB, maxTokens: 6144 });
       usages.push({ inputTokens: replyB.inputTokens, outputTokens: replyB.outputTokens });
       const parsedB = extractJson(replyB.text);
@@ -2117,11 +2162,11 @@ async function executeV2(
       characters,
       motions,
       performance,
-      input,
+      effectiveInput,
       cvResult.shots_scenes.shots,
       sceneIdMap,
     );
-    const { known, cost } = costOfUsages(usages, pricing);
+    const { known, cost } = costOfUsages(usages, pricing, { vlmCalled });
     setJobProgress(id, 0.96, '写入公共资产库与本地镜像…');
 
     const published = await database.withAccount(account, async (client) => {
@@ -2170,7 +2215,7 @@ async function executeV2(
     for (const asset of published) await mirrorDecomposedAsset(deps, account, id, asset);
   } catch (error) {
     for (const assetId of writtenAssets) await removeAssetFiles(deps.root, account, assetId);
-    await markFailed(database, deps, account, id, error, usages, pricing);
+    await markFailed(database, deps, account, id, error, usages, pricing, { vlmCalled });
   } finally {
     await rm(cvDir, { recursive: true, force: true }).catch(() => undefined);
   }

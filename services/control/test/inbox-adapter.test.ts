@@ -49,3 +49,13 @@ it('does not normalize invalid question answers or turn a backend validation rej
   await expect(adapter.decideApproval('question-a', 'approve', answers)).rejects.toThrow('backend rejected answers');
   expect(decide.mock.calls[0][2].answers).toBe(answers);
 });
+
+it('旧条目字段异常只跳过坏数据，不拖垮整箱（loading 能落成 ready / empty）', async () => {
+  const bad = { ...promotion, id: 'promotion-bad', items: [{ key: 'old', value: 'x', evidence: [17] }] };
+  const mixed = { ...promotion, id: 'promotion-mixed', items: [...promotion.items, { key: 'bad', value: 'x' }] };
+  const adapter = createLiveInboxAdapter({ generation: () => 1, api: vi.fn(), decide: vi.fn(), inbox: async () => ({ promotions: [bad, mixed], approvals: [{ id: 'approval-a', kind: 'permission', runId: 'run-a', state: 'pending', sent: false, risk: 'write', title: '写入', effects: [], source }, null] }) } as any);
+  const loaded = await adapter.load();
+  expect(loaded.promotions.map(p => p.id)).toEqual(['promotion-mixed']);
+  expect(loaded.promotions[0].items).toEqual([promotion.items[0]]);
+  expect(loaded.approvals.map(a => a.id)).toEqual(['approval-a']);
+});

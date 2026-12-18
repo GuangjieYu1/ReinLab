@@ -59,6 +59,7 @@ export type Stop = {
   };
   refs: string[];                                 // 关联的 RefImage id
   source: 'agent' | 'user';
+  travelMode?: 'walking' | 'driving' | 'transit'; // 到达这一站的交通方式（默认按距离自动判定）
   // 第二版：独立模特站位、相机 / 受光高度、街区参考点、双位置受光
   subjectPoint?: LngLat | null; cameraHeightM?: number; subjectHeightM?: number; areaRef?: LngLat;
   light2?: StopLight2;
@@ -72,6 +73,7 @@ export type StopLight = {
 
 export type RouteLeg = {
   from: string; to: string;                       // stop id
+  mode?: 'walking' | 'driving' | 'transit';       // 实际算路方式
   geometry: GeoJSON.LineString | null;            // null = 没取到路线，页面写"路线未取得"
   distanceM: number | null; durationS: number | null;
   source: Source;
@@ -230,7 +232,7 @@ export type Building = {
   holes?: [number, number][][];
   baseM: number | null;                          // 基底海拔（相对 origin 地面），未知 null
   heightM: number | null; minHeightM: number;    // 未知高度 null：只画轮廓 + 未知标记
-  heightSource: 'tag' | 'levels' | 'unknown'; basis: string;   // 如 "building:levels=6 × 3 m"
+  heightSource: 'tag' | 'levels' | 'gba' | 'manual' | 'unknown'; basis: string;   // 如 "building:levels=6 × 3 m"
 };
 export type BuildingScene = {
   id: string; version: number; origin: LngLat; radiusM: number; fetchedAt: string; source: string;

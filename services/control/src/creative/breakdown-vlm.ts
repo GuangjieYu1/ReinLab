@@ -40,7 +40,7 @@ const PROMPT = `你在看一部短剧的分镜关键帧。按镜写拆解，每�
  */
 export async function visionChat(
   config: VisionConfig,
-  input: { content: VisionPart[]; maxTokens?: number; temperature?: number; timeoutMs?: number },
+  input: { content: VisionPart[]; maxTokens?: number; temperature?: number; timeoutMs?: number; noThink?: boolean },
 ): Promise<{ text: string } & VisionUsage> {
   const transport = config.transport ?? fetch;
   const response = await transport(`${BASE(config)}/chat/completions`, {
@@ -51,7 +51,7 @@ export async function visionChat(
       messages: [{ role: 'user', content: input.content }],
       temperature: input.temperature ?? 0.3,
       max_tokens: input.maxTokens ?? 700,
-      ...(process.env.REINLAB_VISION_NO_THINK === '1' ? { thinking: { type: 'disabled' } } : {}),
+      ...(input.noThink || process.env.REINLAB_VISION_NO_THINK === '1' ? { thinking: { type: 'disabled' } } : {}),
     }),
     signal: AbortSignal.timeout(input.timeoutMs ?? 300_000),
   });

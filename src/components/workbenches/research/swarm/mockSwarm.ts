@@ -1,7 +1,7 @@
 // 群研 · 模拟适配器（CI 与 ?preview 用）：一份快照 + 一串事件按时间回放，和真实事件流同一种形状。
 // 内容是示意，不代表真实研究结论；真实模式下由 src/data/swarm-live.ts 接后端。
 import type {
-  Review, Claim, ClaimDetail, Evidence, EvidenceDetail, SwarmReport, BoardPost, BusEntry, BusType, Intervention, SwarmAdapter, SwarmEvent, SwarmEventType, SwarmMember, SwarmPlan, SwarmRoute, SwarmRun, SwarmSnapshot, SwarmTask,
+  Review, Claim, ClaimDetail, Evidence, EvidenceDetail, EvidencePackManifest, SwarmReport, BoardPost, BusEntry, BusType, Intervention, SwarmAdapter, SwarmEvent, SwarmEventType, SwarmMember, SwarmPlan, SwarmRoute, SwarmRun, SwarmSnapshot, SwarmTask,
 } from './swarmTypes';
 import { applyEvent, createHub } from './swarmStore';
 
@@ -214,6 +214,9 @@ export function mockSwarmAdapter(): SwarmAdapter {
       play();
     },
     async report() { return hub.get().snap?.report ?? null; },
+    async evidencePack(version): Promise<EvidencePackManifest> {
+      return { schemaVersion: 1, runId: 'mock-run', dossierId: 'mock-dossier', version, freezeSeq: 0, createdAt: new Date().toISOString(), reportRef: '', items: [] };
+    },
     async claim(claimId): Promise<ClaimDetail> {
       const snap = hub.get().snap!, c = snap.claims.find(x => x.id === claimId);
       if (!c) throw Error('这条结论不存在。');

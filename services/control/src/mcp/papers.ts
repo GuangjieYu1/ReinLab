@@ -346,12 +346,13 @@ const unpaywallEmail = () =>
   (process.env.REINLAB_UNPAYWALL_EMAIL ?? "research@reinlab.app").trim();
 const stripTags = (value: string) =>
   decodeXml(value.replace(/<[^>]*>/g, " ")).slice(0, 262144);
-type Candidate = {
+export type PaperSearchCandidate = {
   paperId: string;
   title: string;
   source: string;
   isOpenAccess: boolean;
 };
+type Candidate = PaperSearchCandidate;
 
 const SEARCH_SOURCES = ["arxiv", "openalex", "crossref"] as const;
 /** Crossref keeps metadata only: a candidate there is readable as abstract text. */
@@ -475,7 +476,8 @@ const describeFailure = (error: unknown) => ({
   message: String((error as Error)?.message ?? error).slice(0, 300),
 });
 /** 同一查询在 60 秒内只打一次上游：连续追问时不会被自己打成 429。 */
-type SearchCache = Map<string, { at: number; papers: Candidate[] }>;
+export type PaperSearchCache = Map<string, { at: number; papers: Candidate[] }>;
+type SearchCache = PaperSearchCache;
 const SEARCH_CACHE_MS = 60_000;
 /** 限流/超时/连不上值得再试一次；参数或来源错了不重试。 */
 const TRANSIENT = new Set([
@@ -518,6 +520,102 @@ async function searchSource(
   searchCache.set(key, { at: Date.now(), papers });
   return { source, papers };
 }
+export type PaperSearchSourceStatus = {
+  source: string;
+  ok: boolean;
+  count: number;
+  error?: { code: string; message: string };
+};
+
+export type PaperSearchResult = {
+  papers: PaperSearchCandidate[];
+  sources: PaperSearchSourceStatus[];
+};
+
+export type PaperSearchInput = {
+  query: string;
+  limit?: number;
+  source?: string;
+};
+
+export type PaperSearchOptions = {
+  http?: PaperHttp;
+  cache?: PaperSearchCache;
+  egress?: string[];
+};
+
+const defaultPaperSearchCache: PaperSearchCache = new Map();
+
+/**
+ * 只读论文检索辅助：复用 papers.search 的 arxiv / OpenAlex / Crossref 通道、去重与错误语义。
+ * SensingBus.paperSearch 直接调用这里，不触碰 paperHandle 审批与下载接口。
+ */
+export async function searchPapers(
+  input: PaperSearchInput,
+  options: PaperSearchOptions = {},
+): Promise<PaperSearchResult> {
+  const http = options.http ?? new PaperHttp();
+  const egress = options.egress ?? [];
+  const searchCache = options.cache ?? defaultPaperSearchCache;
+  const query = String(input.query ?? "");
+  const limit = Number(input.limit ?? 10);
+  const requested =
+    typeof input.source === "string" ? input.source.trim().toLowerCase() : "";
+  const sources =
+    requested && requested !== "auto" ? [requested] : [...SEARCH_SOURCES];
+  const results = await Promise.all(
+    sources.map(async (source) => {
+      try {
+        return {
+          ...(await searchSource(http, egress, source, query, limit, searchCache)),
+          ok: true as const,
+        };
+      } catch (error) {
+        return {
+          source,
+          papers: [] as Candidate[],
+          ok: false as const,
+          error: describeFailure(error),
+        };
+      }
+    }),
+  );
+  const seen = new Set<string>();
+  const papers = results
+    .flatMap((result) => result.papers)
+    .filter((candidate) => {
+      if (!candidate.paperId || seen.has(candidate.paperId)) return false;
+      seen.add(candidate.paperId);
+      return true;
+    })
+    .slice(0, Math.min(limit, 20));
+  const statuses: PaperSearchSourceStatus[] = results.map(
+    ({ source, ok, papers: found, ...rest }) => ({
+      source,
+      ok,
+      count: found.length,
+      ...(rest.error ? { error: rest.error } : {}),
+    }),
+  );
+  if (!papers.length && results.every((entry) => !entry.ok))
+    throw new ApiFailure(
+      "PAPERS_UNAVAILABLE",
+      503,
+      `所有来源都失败了：${results
+        .map((entry) => `${entry.source}=${entry.error?.code}`)
+        .join("，")}`,
+    );
+  return { papers, sources: statuses };
+}
+
+/** 绑定一个独立检索缓存的只读检索器（供 Bus 长生命周期复用）。 */
+export function createPaperSearch(options: PaperSearchOptions = {}) {
+  const http = options.http ?? new PaperHttp();
+  const cache = options.cache ?? new Map() as PaperSearchCache;
+  return (input: PaperSearchInput) =>
+    searchPapers(input, { ...options, http, cache });
+}
+
 export async function pdfPages(bytes: Buffer): Promise<string[]> {
   if (
     bytes.length > MAX_PDF ||
@@ -616,54 +714,17 @@ export function paperHandlers(
   const searchCache: SearchCache = new Map();
   const handlers: Record<string, CapabilityHandler> = {};
   handlers["papers.search"] = async (context, args) => {
-    const egress = context.catalog.capabilities["papers.search"].egress,
-      query = String(args.query),
-      limit = Number(args.limit ?? 10),
-      requested = typeof args.source === "string" ? args.source.trim().toLowerCase() : "";
-    // 来源由调用方决定；没指定就把三家都问一遍，谁失败谁把错误交回去。
-    const sources =
-      requested && requested !== "auto"
-        ? [requested]
-        : [...SEARCH_SOURCES];
-    const results = await Promise.all(
-      sources.map(async (source) => {
-        try {
-          return {
-            ...(await searchSource(http, egress, source, query, limit, searchCache)),
-            ok: true,
-          };
-        } catch (error) {
-          return { source, papers: [] as Candidate[], ok: false, error: describeFailure(error) };
-        }
-      }),
+    const egress = context.catalog.capabilities["papers.search"].egress;
+    const requested =
+      typeof args.source === "string" ? args.source.trim().toLowerCase() : "";
+    return searchPapers(
+      {
+        query: String(args.query),
+        limit: Number(args.limit ?? 10),
+        ...(requested ? { source: requested } : {}),
+      },
+      { http, cache: searchCache, egress },
     );
-    const seen = new Set<string>();
-    const papers = results
-      .flatMap((result) => result.papers)
-      .filter((candidate) => {
-        if (!candidate.paperId || seen.has(candidate.paperId)) return false;
-        seen.add(candidate.paperId);
-        return true;
-      })
-      .slice(0, Math.min(limit, 20));
-    const result = {
-      papers,
-      sources: results.map(({ source, ok, papers: found, ...rest }) => ({
-        source,
-        ok,
-        count: found.length,
-        ...(rest.error ? { error: rest.error } : {}),
-      })),
-    };
-    if (!papers.length && results.every((entry) => !entry.ok))
-      throw new ApiFailure(
-        "PAPERS_UNAVAILABLE",
-        503,
-        `所有来源都失败了：${results
-          .map((entry) => `${entry.source}=${entry.error?.code}`)
-          .join("，")}`,
-      );
-    return result;
   };
   handlers["papers.fetch"] = async (context, args) => {
     const id = paperId(args.paperId),

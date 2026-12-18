@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import * as linkReader from "../src/explore/link-reader";
+import * as sensingLinks from "../src/sensing/links";
 
 /**
  * 插件是模型看到的工具清单：漏一个，助手就用不了那条能力；多删一段代码更是静默少能力。
@@ -22,6 +24,12 @@ const EXPECTED_EXPLORE_TOOLS = [
   "explore_profile_write",
   "explore_refs",
   "explore_ref_add",
+  "explore_ref_view",
+  "explore_ref_remove",
+  "explore_read_link",
+  "explore_social_search",
+  "explore_link_status",
+  "explore_swarm_delegate",
   "explore_usage",
   "explore_book",
   "explore_places",
@@ -59,3 +67,51 @@ describe("探索台插件工具清单", () => {
     expect(readOnlySide).not.toContain('name: "explore_ops"');
   });
 });
+
+describe("探索台与群研共用感知实现", () => {
+  it("探索台链接工具直接复用 sensing/links，原导出签名与行为保持兼容", () => {
+    expect(linkReader.readExploreLink).toBe(sensingLinks.readExploreLink);
+    expect(linkReader.searchSocialPosts).toBe(sensingLinks.searchSocialPosts);
+    expect(linkReader.detectPlatform).toBe(sensingLinks.detectPlatform);
+    expect(linkReader.assertPublicHttpUrl).toBe(sensingLinks.assertPublicHttpUrl);
+    expect(linkReader.assertPublicUrl).toBe(sensingLinks.assertPublicUrl);
+    expect(linkReader.detectPlatform("https://www.xiaohongshu.com/explore/1")).toBe("小红书");
+    expect(linkReader.assertPublicHttpUrl("https://example.com/path").href).toBe(
+      "https://example.com/path",
+    );
+    expect(() => linkReader.assertPublicHttpUrl("http://127.0.0.1/private")).toThrow(/内网|本机/);
+  });
+
+  it("探索台深读/地点工具仍在插件与后端开放，群研插件走同一套 sensing 只读能力", async () => {
+    const readPlugin = await readFile(PLUGIN, "utf8");
+    const swarmPlugin = await readFile(
+      resolve("plugins/reinlab-swarm-plugin/index.js"),
+      "utf8",
+    );
+    for (const name of ["explore_read_link", "explore_social_search", "explore_places", "explore_route"])
+      expect(readPlugin).toContain(`name: "${name}"`);
+    for (const name of [
+      "web_fetch",
+      "sense_read_link",
+      "sense_geo_places",
+      "sense_geo_route",
+      "research_probe_asset",
+    ])
+      expect(swarmPlugin).toContain(`name: "${name}"`);
+    const kernel = await readFile(resolve("services/control/src/api/kernel-tools.ts"), "utf8");
+    const listed = /sensing: \[([\s\S]*?)\]/.exec(kernel)?.[1] ?? "";
+    for (const tool of [
+      "web_search",
+      "web_fetch",
+      "read_link",
+      "doc_section",
+      "doc_grep",
+      "geo_places",
+      "geo_route",
+      "weather",
+      "probe_asset",
+    ])
+      expect(listed).toContain(`"${tool}"`);
+  });
+});
+

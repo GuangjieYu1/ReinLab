@@ -1,0 +1,342 @@
+/**
+ * PRD 51 §3：无头 Blender 受控子进程执行器。
+ * - 干净环境变量（绝不透传密钥/DB URL）
+ * - 无 shell spawn + 独立进程组，超时整组终止并清理临时目录
+ * - 本机重任务串行队列
+ * - 产物格式魔数与字节上限校验
+ */
+
+import { spawn } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { BlenderSceneBounds } from '@reinlab/contracts';
+import { ApiFailure } from '../../api/errors';
+import { validateBlenderScript } from './guard';
+import { cleanBlenderEnv, probeBlender } from './probe';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const POST_EXPORT_PY = join(HERE, 'post_export.py');
+
+export const DEFAULT_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_PREVIEW_MAX_TRIS = 100_000;
+export const DEFAULT_PREVIEW_MAX_TEX = 1024;
+export const MAX_BLEND_BYTES = 256 * 1024 * 1024;
+export const MAX_CHECK_JPEG_BYTES = 4 * 1024 * 1024;
+export const BUILD_TIMEOUT_MS = 120_000;
+
+/** 本机 Blender 重任务串行队列，避免多任务抢占 GPU / 内存。 */
+let queueTail: Promise<unknown> = Promise.resolve();
+export function enqueueBlenderJob<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queueTail.then(fn, fn);
+  queueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export type BlenderLookdevPreset = 'auto' | 'daylight' | 'golden' | 'blue_hour' | 'interior' | 'none';
+export type BlenderSpaceType = 'auto' | 'indoor' | 'outdoor';
+export type ResolvedSpaceType = 'indoor' | 'outdoor';
+
+export type RunBlenderBuildInput = {
+  mode: 'create' | 'edit' | 'import';
+  script?: string;
+  baseBlendBytes?: Uint8Array | null;
+  previewMaxBytes?: number;
+  previewMaxTris?: number;
+  previewMaxTex?: number;
+  timeoutMs?: number;
+  /** 可选：额外渲染 4 视角（室外绕飞 / 室内切顶+内部广角）用于强模型视觉自检拼图。 */
+  renderQuad?: boolean;
+  /** 可选：固化 AgX 色彩管理与 Compositor Fog Glow 氛围预设（默认 auto）。 */
+  lookdev?: BlenderLookdevPreset;
+  /** 可选：空间类型（indoor 将校验与自检相机置于室内并启用切顶俯视）。 */
+  spaceType?: ResolvedSpaceType;
+};
+
+export type RunBlenderBuildResult = {
+  blendBytes: Uint8Array;
+  previewGlbBytes: Uint8Array;
+  checkJpgBytes: Uint8Array;
+  quadJpgBytes?: Uint8Array[];
+  sourcePolyCount: number;
+  previewPolyCount: number;
+  previewBytes: number;
+  bounds: BlenderSceneBounds;
+  engine: string;
+};
+
+export async function execBlenderPython(input: {
+  bin: string;
+  driverScript: string;
+  driverArgs: string[];
+  workDir: string;
+  timeoutMs: number;
+  onStdoutLine?: (line: string) => void;
+}): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean }> {
+  await mkdir(join(input.workDir, 'config'), { recursive: true });
+  await mkdir(join(input.workDir, 'data'), { recursive: true });
+  const args = [
+    '--background',
+    '--factory-startup',
+    '--disable-autoexec',
+    '--python-exit-code',
+    '1',
+    '--python',
+    input.driverScript,
+    '--',
+    ...input.driverArgs,
+  ];
+  return new Promise((resolve, reject) => {
+    const child = spawn(input.bin, args, {
+      cwd: input.workDir,
+      env: cleanBlenderEnv(input.workDir),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let lineBuf = '';
+    let timedOut = false;
+    const cap = 512 * 1024;
+    child.stdout.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (stdout.length < cap) stdout += text;
+      if (input.onStdoutLine) {
+        lineBuf += text;
+        let nl = lineBuf.indexOf('\n');
+        while (nl >= 0) {
+          const line = lineBuf.slice(0, nl).replace(/\r$/, '');
+          lineBuf = lineBuf.slice(nl + 1);
+          try { input.onStdoutLine(line); } catch { /* ignore */ }
+          nl = lineBuf.indexOf('\n');
+        }
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < cap) stderr += chunk.toString('utf8');
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }, input.timeoutMs);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ stdout, stderr, exitCode: code, timedOut });
+    });
+  });
+}
+
+function parseDriverResult(stdout: string): Record<string, unknown> | null {
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const idx = line.indexOf('__REINLAB_RESULT__');
+    if (idx >= 0) {
+      try {
+        return JSON.parse(line.slice(idx + '__REINLAB_RESULT__'.length)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunBlenderBuildResult> {
+  if (input.mode !== 'import') {
+    await validateBlenderScript(input.script ?? '');
+  }
+  const { bin, status } = await probeBlender();
+  if (!bin || !status.available || !status.canBuild) {
+    throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender。');
+  }
+  if ((input.mode === 'edit' || input.mode === 'import') && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
+    throw new ApiFailure('BASE_BLEND_MISSING', 409, input.mode === 'import' ? '请上传有效的 .blend 原件。' : '编辑模式需要先有已发布的 Blender 原件。');
+  }
+  if (input.mode === 'import' && input.baseBlendBytes) {
+    if (input.baseBlendBytes.byteLength > MAX_BLEND_BYTES) {
+      throw new ApiFailure('BLEND_TOO_LARGE', 413, `上传的 .blend 超过上限（${Math.round(MAX_BLEND_BYTES / (1024 * 1024))} MB）。`);
+    }
+    const magic = Buffer.from(input.baseBlendBytes.subarray(0, 7)).toString('ascii');
+    const zstd =
+      input.baseBlendBytes[0] === 0x28 &&
+      input.baseBlendBytes[1] === 0xb5 &&
+      input.baseBlendBytes[2] === 0x2f &&
+      input.baseBlendBytes[3] === 0xfd;
+    const gzip = input.baseBlendBytes[0] === 0x1f && input.baseBlendBytes[1] === 0x8b;
+    if (input.baseBlendBytes.byteLength < 12 || (magic !== 'BLENDER' && !zstd && !gzip)) {
+      throw new ApiFailure('BLEND_INVALID', 415, '上传的文件不是有效的 Blender (.blend) 工程文件。');
+    }
+  }
+
+  const maxBytes = Math.max(1024, Math.min(64 * 1024 * 1024, input.previewMaxBytes ?? DEFAULT_PREVIEW_MAX_BYTES));
+  const maxTris = Math.max(500, Math.min(500_000, input.previewMaxTris ?? DEFAULT_PREVIEW_MAX_TRIS));
+  const maxTex = Math.max(128, Math.min(2048, input.previewMaxTex ?? DEFAULT_PREVIEW_MAX_TEX));
+  const timeoutMs = input.timeoutMs ?? (input.mode === 'import' ? 240_000 : BUILD_TIMEOUT_MS);
+
+  return enqueueBlenderJob(async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-build-'));
+    try {
+      let scriptPath = '';
+      const outDir = join(workDir, 'out');
+      if (input.mode !== 'import') {
+        scriptPath = join(workDir, 'user_scene.py');
+        await writeFile(scriptPath, input.script ?? '', 'utf8');
+      }
+      let basePath = '';
+      if ((input.mode === 'edit' || input.mode === 'import') && input.baseBlendBytes) {
+        basePath = join(workDir, 'base.blend');
+        await writeFile(basePath, input.baseBlendBytes);
+      }
+
+      const execRes = await execBlenderPython({
+        bin,
+        driverScript: POST_EXPORT_PY,
+        driverArgs: [
+          '--mode',
+          input.mode,
+          '--base-blend',
+          basePath,
+          '--script',
+          scriptPath,
+          '--out-dir',
+          outDir,
+          '--max-bytes',
+          String(maxBytes),
+          '--max-tris',
+          String(maxTris),
+          '--max-tex',
+          String(maxTex),
+          '--lookdev',
+          input.lookdev ?? (input.mode === 'import' ? 'none' : 'auto'),
+          '--space-type',
+          input.spaceType ?? 'outdoor',
+          ...(input.renderQuad ? ['--render-quad'] : []),
+        ],
+        workDir,
+        timeoutMs,
+      });
+
+      if (execRes.timedOut) {
+        throw new ApiFailure('BLENDER_TIMEOUT', 504, `Blender 建景超过 ${Math.round(timeoutMs / 1000)} 秒超时，已终止。`);
+      }
+
+      const parsed = parseDriverResult(execRes.stdout);
+      if (execRes.exitCode !== 0 || !parsed || parsed.ok !== true) {
+        const code = typeof parsed?.code === 'string' ? parsed.code : 'BLENDER_BUILD_FAILED';
+        const msg =
+          typeof parsed?.message === 'string'
+            ? parsed.message
+            : `Blender 建景失败（退出码 ${execRes.exitCode}）：${(execRes.stderr || execRes.stdout).slice(-300)}`;
+        const httpStatus = code === 'PREVIEW_TOO_LARGE' || code === 'BLENDER_SCRIPT_RUNTIME_ERROR' ? 422 : 500;
+        throw new ApiFailure(code, httpStatus, msg);
+      }
+
+      const blendPath = join(outDir, 'scene.blend');
+      const glbPath = join(outDir, 'preview.glb');
+      const checkPath = join(outDir, 'check.jpg');
+
+      // 严格路径边界：固定文件名、普通文件（拒绝符号链接）、解析后仍在任务 out/ 内。
+      const outRoot = await realpath(outDir);
+      const safeStat = async (path: string, label: string) => {
+        const info = await lstat(path).catch(() => null);
+        if (!info || !info.isFile() || info.isSymbolicLink())
+          throw new ApiFailure('BLENDER_OUTPUT_INVALID', 500, `Blender 产物 ${label} 不是任务目录内的普通文件。`);
+        const resolved = await realpath(path);
+        const rel = relative(outRoot, resolved);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel))
+          throw new ApiFailure('BLENDER_OUTPUT_ESCAPE', 500, `Blender 产物 ${label} 越出了任务目录。`);
+        return info;
+      };
+      const [blendStat, glbStat, checkStat] = await Promise.all([
+        safeStat(blendPath, 'scene.blend'),
+        safeStat(glbPath, 'preview.glb'),
+        safeStat(checkPath, 'check.jpg'),
+      ]);
+      if (blendStat.size > MAX_BLEND_BYTES) {
+        throw new ApiFailure('BLEND_TOO_LARGE', 422, `全精度 .blend 超过上限（${blendStat.size} > ${MAX_BLEND_BYTES} 字节）。`);
+      }
+      if (glbStat.size > maxBytes) {
+        throw new ApiFailure('PREVIEW_TOO_LARGE', 422, `网页代理 preview.glb 超过上限（${glbStat.size} > ${maxBytes} 字节）。`);
+      }
+      if (checkStat.size > MAX_CHECK_JPEG_BYTES) {
+        throw new ApiFailure('CHECK_IMAGE_TOO_LARGE', 422, `校验图超过上限（${checkStat.size} > ${MAX_CHECK_JPEG_BYTES} 字节）。`);
+      }
+
+      const [blendBytes, previewGlbBytes, checkJpgBytes] = await Promise.all([
+        readFile(blendPath),
+        readFile(glbPath),
+        readFile(checkPath),
+      ]);
+
+      // 格式魔数校验：BLEND（未压缩）或 zstd 压缩头 / GLB = 'glTF' / JPEG = 0xFF 0xD8
+      const blendMagic = blendBytes.subarray(0, 7).toString('ascii');
+      const zstdMagic = blendBytes[0] === 0x28 && blendBytes[1] === 0xb5 && blendBytes[2] === 0x2f && blendBytes[3] === 0xfd;
+      if (blendBytes.byteLength < 12 || (blendMagic !== 'BLENDER' && !zstdMagic)) {
+        throw new ApiFailure('BLEND_INVALID', 500, '导出的 scene.blend 不是有效的 Blender 文件。');
+      }
+      if (previewGlbBytes.byteLength < 12 || previewGlbBytes.subarray(0, 4).toString('ascii') !== 'glTF') {
+        throw new ApiFailure('PREVIEW_GLB_INVALID', 500, '导出的 preview.glb 不是有效的 glTF 二进制文件。');
+      }
+      if (checkJpgBytes.byteLength < 4 || checkJpgBytes[0] !== 0xff || checkJpgBytes[1] !== 0xd8) {
+        throw new ApiFailure('CHECK_IMAGE_INVALID', 500, '渲染的 check.jpg 不是有效的 JPEG 文件。');
+      }
+
+      let quadJpgBytes: Uint8Array[] | undefined;
+      if (input.renderQuad) {
+        const quadNames = ['quad_1_hero.jpg', 'quad_2_top.jpg', 'quad_3_front.jpg', 'quad_4_rear.jpg'];
+        const loadedQuads: Uint8Array[] = [];
+        for (const name of quadNames) {
+          const qp = join(outDir, name);
+          const qStat = await safeStat(qp, name).catch(() => null);
+          if (!qStat || qStat.size > MAX_CHECK_JPEG_BYTES) break;
+          const qBytes = await readFile(qp);
+          if (qBytes.byteLength < 4 || qBytes[0] !== 0xff || qBytes[1] !== 0xd8) break;
+          loadedQuads.push(new Uint8Array(qBytes));
+        }
+        if (loadedQuads.length === 4) quadJpgBytes = loadedQuads;
+      }
+
+      const rawBounds = parsed.bounds as { min?: unknown; max?: unknown } | undefined;
+      const toV3 = (v: unknown, fallback: [number, number, number]): [number, number, number] =>
+        Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))
+          ? [v[0] as number, v[1] as number, v[2] as number]
+          : fallback;
+
+      return {
+        blendBytes: new Uint8Array(blendBytes),
+        previewGlbBytes: new Uint8Array(previewGlbBytes),
+        checkJpgBytes: new Uint8Array(checkJpgBytes),
+        ...(quadJpgBytes ? { quadJpgBytes } : {}),
+        sourcePolyCount: Number(parsed.sourcePolyCount) || 0,
+        previewPolyCount: Number(parsed.previewPolyCount) || 0,
+        previewBytes: previewGlbBytes.byteLength,
+        bounds: {
+          min: toV3(rawBounds?.min, [-1, 0, -1]),
+          max: toV3(rawBounds?.max, [1, 2, 1]),
+        },
+        engine: typeof parsed.engine === 'string' ? parsed.engine : status.preferredEevee || 'BLENDER_EEVEE',
+      };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+}

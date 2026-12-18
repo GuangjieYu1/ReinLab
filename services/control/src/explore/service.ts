@@ -124,10 +124,33 @@ export async function loadPlan(
 
 export async function readPlan(client: Client, account: string, dossier: string): Promise<PlanBundle> {
   const { plan } = await loadPlan(client, account, dossier);
+  const refs = await listRefs(client, account, dossier);
+  const base = planOf(dossier, plan);
+  // 把 explore_ref.stop_id 的绑定同步并入 stop.refs（去重），避免 ref_add/read_link 与 stop.refs 两处分叉。
+  const byStop = new Map<string, string[]>();
+  for (const r of refs) {
+    if (!r.stopId) continue;
+    const list = byStop.get(r.stopId) ?? [];
+    list.push(r.id);
+    byStop.set(r.stopId, list);
+  }
+  const mergedPlan =
+    byStop.size > 0
+      ? {
+          ...base,
+          stops: base.stops.map((stop) => {
+            const extra = byStop.get(stop.id);
+            if (!extra?.length) return stop;
+            const merged = [...stop.refs];
+            for (const id of extra) if (!merged.includes(id)) merged.push(id);
+            return merged.length === stop.refs.length ? stop : { ...stop, refs: merged };
+          }),
+        }
+      : base;
   return {
-    plan: planOf(dossier, plan),
+    plan: mergedPlan,
     canvas: plan.document.canvas,
-    refs: await listRefs(client, account, dossier),
+    refs,
     lastViewport: plan.document.lastViewport,
     basemap: plan.document.basemap,
   };
@@ -411,7 +434,19 @@ async function commitBatch(
   if (batch.business && touched) {
     const confirmed = batch.plan.document.stops.filter((stop) => stop.state === "confirmed");
     const timezone = batch.plan.document.destination?.timezone ?? null;
-    const legs = await walkLegs(confirmed, { timezone, deadline: enrichmentDeadline });
+    const forceToIds = new Set<string>();
+    for (const op of request.ops as Op[]) {
+      if (op.op === "stop.update" && op.patch && ("geometry" in op.patch || "travelMode" in op.patch)) {
+        forceToIds.add(op.id);
+      }
+    }
+    const legs = await walkLegs(confirmed, {
+      timezone,
+      deadline: enrichmentDeadline,
+      existing: plan.document.routes,
+      forceToIds,
+      city: batch.plan.document.destination?.name,
+    });
     batch.plan.document.routes = legs;
     batch.plan.document.conflicts = conflictsOf(confirmed, legs);
     // 附带在真正引起重算的那条动作上（页面按它更新路线）。
@@ -479,6 +514,20 @@ async function commitBatch(
         scheduled,
       ],
     );
+    // 目的地或拍摄日确定后，把默认占位名「未命名探索…」自动换成可读标题（用户改过名绝不覆写）。
+    const destName = batch.plan.document.destination?.name?.trim();
+    const firstDay = batch.plan.document.days?.[0];
+    if (destName) {
+      const mDay = firstDay && /^\d{4}-(\d{2})-(\d{2})$/.exec(firstDay);
+      const autoTitle = mDay
+        ? `${destName} · ${Number(mDay[1])}月${Number(mDay[2])}日`
+        : `${destName}探索`;
+      await client.query(
+        `update dossier set title=$3, name_source='intent', version=version+1, last_activity_at=now()
+          where account_id=$1 and id=$2 and name_source<>'user' and title like '未命名%'`,
+        [account, dossier, autoTitle.slice(0, 80)],
+      );
+    }
     // 这一版正文留一份快照：出发时用的计划和后来批准的版本都还在，回顾才有对照。
     // 改之前那一版也补一次（第一次修改时修订 1 才查得到）。
     await snapshotRevision(client, {

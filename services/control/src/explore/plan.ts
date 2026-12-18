@@ -353,6 +353,7 @@ const PATCHABLE_STOP_KEYS = new Set([
   "focal",
   "detail",
   "refs",
+  "travelMode",
   // 第二版：独立模特站位、相机 / 主体采样高度、街区参考点（light2 由服务端算，不能改）。
   "subjectPoint",
   "cameraHeightM",

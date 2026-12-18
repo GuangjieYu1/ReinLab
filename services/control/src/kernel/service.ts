@@ -3,6 +3,7 @@ import { ApiFailure } from "../api/errors";
 import { ensureAccountContainer } from "./container-lifecycle";
 import { advanceDossierCursor, splitInjected, withDossierContext } from "../dossier/deliver";
 import { CREATIVE_TOOL_LABEL } from "../creative/assistant-session";
+import type { CreativeRole } from "@reinlab/contracts";
 import { takeCreativeTurnMeta } from "../creative/tool-bridge";
 import { appendEvents } from "../creative/events";
 import { createCreativeEventState, normalizeCreativeEvent, type CreativeEventState } from "../creative/dsh-events";
@@ -10,6 +11,7 @@ import type { Database } from "../db/database";
 import type { KernelAuth } from "./auth";
 import { launchPlan, materializeLaunch, type LaunchIo } from "./dsh/launch";
 import { executeRun, type RunHandle } from "./dsh/pipeline";
+import { enqueueAction } from "../swarm/driver";
 import type { HarnessFactory } from "./dsh/session";
 import {
   confirmRelease,
@@ -129,6 +131,19 @@ export type KernelDependencies = {
 
 const ACTIVE_SESSION_STATE = new Set(["queued", "running", "waiting"]);
 
+/** 48：创作台四个角色（旧三个 + 常驻解语花）。 */
+const creativeRoleOf = (value: unknown): CreativeRole =>
+  value === "companion" ? "companion" : value === "writer" ? "writer" : value === "director" ? "director" : "advisor";
+
+const creativeFocusModeOf = (role: CreativeRole) =>
+  role === "companion"
+    ? "creative_companion"
+    : role === "writer"
+      ? "creative_writer"
+      : role === "director"
+        ? "creative_director"
+        : "creative_advisor";
+
 /**
  * DB-backed run service: one kernel child per run, one writer per session.
  * It records business events and terminal state and never writes usage — the
@@ -175,6 +190,7 @@ export class KernelService {
       prompt?: string;
       mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
+      dispatchKey?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
@@ -196,9 +212,14 @@ export class KernelService {
       prompt?: string;
       mode?: "assist" | "explore" | "swarm" | "creative";
       model?: string;
+      dispatchKey?: string;
     } = {},
   ): Promise<{ runId: string; sessionId: string; resume: boolean }> {
     const { db, layout } = this.dependencies;
+    const dispatchKey =
+      typeof options.dispatchKey === "string" && options.dispatchKey.trim() !== ""
+        ? options.dispatchKey.trim()
+        : undefined;
     const prepared = await db.withAccount(account, async (client) => {
       const run = (
         await client.query(
@@ -207,6 +228,21 @@ export class KernelService {
         )
       ).rows[0];
       if (!run) throw new ApiFailure("RUN_NOT_FOUND", 404, "运行不存在。");
+      // 外部稳定派发键：同一键重入（重复派发或崩溃恢复）直接返回已有 turn，绝不重复起内核进程。
+      if (dispatchKey) {
+        const existingTurn = (
+          await client.query(
+            "select session_id from dsh_turn where account_id=$1 and run_id=$2 and dispatch_key=$3 limit 1",
+            [account, runId, dispatchKey],
+          )
+        ).rows[0];
+        if (existingTurn)
+          return {
+            duplicate: true as const,
+            dossierId: String(run.dossier_id),
+            sessionId: String(existingTurn.session_id),
+          };
+      }
       if (!ACTIVE_SESSION_STATE.has(run.state))
         throw new ApiFailure("RUN_NOT_STARTABLE", 409, "该运行已结束，无法重新开始。");
       const dossierId = run.dossier_id as string;
@@ -259,11 +295,19 @@ export class KernelService {
       const leased = await leaseSession(client, { account, dossier: dossierId, sessionId, run: runId });
       if (!leased)
         throw new ApiFailure("SESSION_BUSY", 409, "这段会话还在被上一次运行占用，请稍后再试。");
-      await client.query("update run set state='running' where id=$1 and account_id=$2", [runId, account]);
       await client.query(
-        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state) values($1,$2,$3,$4,'running')",
-        [account, dossierId, runId, sessionId],
+        `update run
+            set state='running',
+                ended_at=null,
+                input=coalesce(input, '{}'::jsonb) || jsonb_build_object('_ownerPid', $3::int, '_runStartedAt', now())
+          where id=$1 and account_id=$2`,
+        [runId, account, process.pid],
       );
+      const turnInserted = await client.query(
+        "insert into dsh_turn(account_id,dossier_id,run_id,session_id,state,dispatch_key) values($1,$2,$3,$4,'running',$5) returning id",
+        [account, dossierId, runId, sessionId, dispatchKey ?? null],
+      );
+      const turnId = String(turnInserted.rows[0]?.id ?? "");
       const chosenPaper =
         typeof input.chosenPaperId === "string" && input.chosenPaperId !== "";
       // 第 8 节：把这期间新增的档案操作事实随这一轮送进去（重启不会重复投递）。
@@ -274,6 +318,8 @@ export class KernelService {
         prompt: typeof options.prompt === "string" && options.prompt ? options.prompt : message,
       });
       return {
+        duplicate: false as const,
+        turnId,
         dossierId,
         sessionId,
         // 这一轮随消息带来的参考图：只在第一轮带（追补那轮不重复烧图）。
@@ -295,11 +341,29 @@ export class KernelService {
                   : chosenPaper
                     ? "read"
                     : "clarify",
-        ...(options.mode === "creative"
-          ? { role: (input.role === "writer" ? "writer" : input.role === "director" ? "director" : "advisor") as "advisor" | "writer" | "director" }
-          : {}),
+        ...(options.mode === "creative" ? { role: creativeRoleOf(input.role) } : {}),
+      };
+    }).catch(async (error: unknown) => {
+      // 并发派发时由唯一索引兜底：只有确实是同一 dispatchKey 的已有 turn 才幂等返回。
+      if (!dispatchKey || (error as { code?: unknown } | null)?.code !== "23505") throw error;
+      const existingTurn = await db
+        .withAccount(account, async (client) =>
+          (
+            await client.query(
+              "select session_id from dsh_turn where account_id=$1 and run_id=$2 and dispatch_key=$3 limit 1",
+              [account, runId, dispatchKey],
+            )
+          ).rows[0],
+        )
+        .catch(() => undefined);
+      if (!existingTurn) throw error;
+      return {
+        duplicate: true as const,
+        dossierId: "",
+        sessionId: String(existingTurn.session_id),
       };
     });
+    if (prepared.duplicate) return { runId, sessionId: prepared.sessionId, resume: true };
 
     const launchModel = await this.dependencies.resolveLaunchModel?.(account, runId).catch(() => null);
     const plan = launchPlan({
@@ -321,13 +385,14 @@ export class KernelService {
       maxTokens: this.dependencies.maxTokens,
       home: layout.home,
       mode: prepared.mode as "clarify" | "read" | "assist" | "explore" | "swarm" | "creative",
-      ...(prepared.mode === "creative" && "role" in prepared ? { role: prepared.role as "advisor" | "writer" | "director" } : {}),
+      ...(prepared.mode === "creative" && "role" in prepared ? { role: prepared.role as CreativeRole } : {}),
       bundler: {
         shimModule: layout.shimModule,
         shimContainerModule: layout.shimContainerModule,
         dshModule: layout.dshModule,
         restrictPatch: layout.restrictPatch,
         pluginEntry: layout.pluginEntry,
+        ...(layout.swarmPluginEntry ? { swarmPluginEntry: layout.swarmPluginEntry } : {}),
         ...(layout.creativePluginEntry ? { creativePluginEntry: layout.creativePluginEntry } : {}),
         ...(layout.piAiPluginEntry ? { piAiPluginEntry: layout.piAiPluginEntry } : {}),
       },
@@ -442,10 +507,24 @@ export class KernelService {
       })
       : null;
 
+    let lastFailureDetail: string | undefined;
     const handle = executeRun(
       {
         factory: this.dependencies.factory,
         onEvent: async (event) => {
+          // 从 turn/end 的失败原因里留一份实际错误详情（402 / QUOTA / restore / max-tokens），
+          // 万一 pipeline 只给到简短 code，轮次回调也能把真实原因交给群研分类。
+          if (prepared.mode === "swarm" && event.type === "turn/end") {
+            const reason = (event.data as { reason?: Record<string, unknown> } | undefined)?.reason;
+            if (reason && typeof reason === "object" && reason.kind && reason.kind !== "completed") {
+              const failure = (reason.error ?? {}) as Record<string, unknown>;
+              const detail = [failure.code, failure.message, failure.status]
+                .filter((part) => part !== undefined && part !== null && String(part).trim() !== "")
+                .map(String)
+                .join("：");
+              if (detail) lastFailureDetail = detail;
+            }
+          }
           // 「档案变动：…」是系统替这一轮加的上下文：记录和显示上单独成一条，
           // 不和用户自己说的话混在同一个气泡里。
           const state = prepared.mode === "creative"
@@ -528,9 +607,8 @@ export class KernelService {
             }
           }
           if (prepared.mode === "creative") {
-            const role = (prepared as { role?: string }).role ?? "advisor";
-            const mode =
-              role === "writer" ? "creative_writer" : role === "director" ? "creative_director" : "creative_advisor";
+            const role = creativeRoleOf((prepared as { role?: string }).role);
+            const mode = creativeFocusModeOf(role);
             const toolName =
               event.type === "tool/call" ? String((event.data as { name?: unknown })?.name ?? "") : "";
             const step =
@@ -582,11 +660,57 @@ export class KernelService {
           prepared.sessionId = sessionId;
         },
         onState: async (state, detail) => {
+          const eventDetail = state === "failed" ? lastFailureDetail : undefined;
+          const actualDetail =
+            detail && eventDetail && !detail.includes(eventDetail) && !eventDetail.includes(detail)
+              ? `${detail}：${eventDetail}`
+              : detail ?? eventDetail;
+          let swarmV2 = false;
           await db.withAccount(account, async (client) => {
-            await client.query(
-              "update dsh_turn set state=$2, error_code=$3, ended_at=now() where run_id=$1 and state='running'",
-              [runId, state, detail ?? null],
+            const turnUpdated = await client.query(
+              `update dsh_turn set state=$2, error_code=$3, ended_at=now()
+                where account_id=$1 and run_id=$4 and id=$5 and state='running'`,
+              [account, state, actualDetail ?? null, runId, prepared.turnId],
             );
+            if (prepared.mode === "swarm" && prepared.turnId) {
+              const swarmRow = (
+                await client.query(
+                  `select driver_version, plan_version, round, phase, state
+                     from swarm_run where account_id=$1 and run_id=$2`,
+                  [account, runId],
+                )
+              ).rows[0] as
+                | { driver_version?: unknown; plan_version?: unknown; round?: unknown; phase?: unknown; state?: unknown }
+                | undefined;
+              if (swarmRow && Number(swarmRow.driver_version ?? 0) >= 2) {
+                swarmV2 = true;
+                if ((turnUpdated.rowCount ?? 0) > 0) {
+                  const stateName = String(swarmRow.state ?? "");
+                  const stage =
+                    stateName === "finishing"
+                      ? "finish"
+                      : stateName === "clarifying" || stateName === "awaiting_confirm"
+                        ? "plan"
+                        : String(swarmRow.phase ?? "") === "cross"
+                          ? "cross"
+                          : "research";
+                  await enqueueAction(client, {
+                    account,
+                    runId,
+                    key: `turn-end:${prepared.turnId}`,
+                    kind: "advance",
+                    payload: {
+                      op: "turn_end",
+                      turnId: prepared.turnId,
+                      planVersion: Number(swarmRow.plan_version ?? 1),
+                      round: Number(swarmRow.round ?? 1),
+                      stage,
+                    },
+                    turnId: prepared.turnId,
+                  });
+                }
+              }
+            }
             // 这一轮结束了，但还有等用户处理的请求时任务没结束：记成 waiting，
             // 把执行段让出去，等人回答后再按同一会话续上。
             const pending = Number(
@@ -607,7 +731,7 @@ export class KernelService {
             await client.query(
               `update run set state=$2,
                  ended_at = case when $2 in ('completed','failed','cancelled','interrupted') then now() else null end
-               where id=$1 and state not in ('completed','failed','cancelled','interrupted')`,
+               where id=$1 and state not in ('completed','failed','cancelled')`,
               [runId, next],
             );
             // 如果这张卡在轮次收尾前就已经被批准了（用户点得快），没人接着跑：
@@ -665,16 +789,16 @@ export class KernelService {
           });
           // 群研这一轮结束了：结算计时、按额度决定继续还是收尾。
           // 会话租约刚刚让出，等它真正生效再续，不然会被 SESSION_BUSY 挡掉。
-          if (prepared.mode === "swarm" && this.swarm) {
+          if (prepared.mode === "swarm" && this.swarm && !swarmV2) {
             // 负责人的运行挂了（B11/B12）：先把群研标成「已暂停」并写清原因，
             // 别让页面一直显示「运行中」。正常结束才走 onTurnEnd 的续跑判断。
             if (state !== "completed")
               void this.swarm
-                .onLeadTurnFailed(account, runId, state, detail)
+                .onLeadTurnFailed(account, runId, state, actualDetail)
                 .catch(() => undefined);
             setTimeout(() => {
               void this.swarm
-                ?.onTurnEnd(account, runId, state, detail)
+                ?.onTurnEnd(account, runId, state, actualDetail)
                 .catch(() => undefined);
             }, 1200);
           }

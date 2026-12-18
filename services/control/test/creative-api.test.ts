@@ -17,6 +17,8 @@ import { runCreativeTool } from "../src/creative/tool-bridge";
 import { promptOfTake } from "../src/creative/takes";
 import { applyOps, currentWhitebox, emptyDocument } from "../src/creative/world";
 import type { KernelService } from "../src/kernel/service";
+import type { CompanionVaultDeps } from "../src/creative/companion-vault-tools";
+import type { KimodoRunner } from "../src/creative/vault/kimodo";
 
 const admin = new pg.Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:55432/reinlab_test",
@@ -4547,5 +4549,518 @@ describe("§43 公共库绑定字段校验与出片兼容", () => {
       ),
     );
     expect(invalidNext.ok).toBe(false);
+  });
+
+  it("48 解语花 companion：工具清单、focus_canvas、save_novel / save_stage 直存与统一 undo", async () => {
+    const { creativeToolManifest, runTool } = await import("../src/creative/assistant-session");
+    const db = new Database(pool);
+
+    // 1. companion 工具清单：包含零费直存 + focus_canvas，不暴露 propose_* 审批工具
+    const names = creativeToolManifest("companion").map((t) => t.name);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "world_snapshot",
+        "save_world",
+        "save_novel",
+        "save_stage",
+        "focus_canvas",
+        "record_scene_previews",
+        "cut_scene",
+      ]),
+    );
+    expect(names.some((n) => n.startsWith("propose_"))).toBe(false);
+
+    const created = await api("/v1/dossiers", {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ bench: "creative", title: "解语花测试档案" }),
+    });
+    const dosId = (await created.json()).id as string;
+    const runId = randomUUID();
+
+    const callTool = (name: string, input: Record<string, unknown>, turn = 1, extraCtx: Record<string, unknown> = {}) =>
+      db.withAccount(A, (client) =>
+        runTool(
+          {
+            client,
+            account: A,
+            dossier: dosId,
+            context: { dossierId: dosId, workId: null, sceneId: null, ...extraCtx },
+            role: "companion",
+            runId,
+            turn,
+            proposals: [],
+          },
+          { id: randomUUID(), name, input },
+        ),
+      );
+
+    // 2. save_world 建人物与房间
+    const wRes = await callTool(
+      "save_world",
+      {
+        worldTitle: "夜雨试验",
+        entities: [
+          { kind: "person", name: "阿青", summary: "穿深蓝外套" },
+          { kind: "place", name: "暗室", level: "room", room: { widthM: 5, depthM: 6, heightM: 3 } },
+        ],
+      },
+      1,
+    );
+    expect(wRes.ok).toBe(true);
+    const snap = await (await api(`/v1/creative/worlds/${dosId}`)).json();
+    const placeId = snap.entities.find((e: { name: string }) => e.name === "暗室").id as string;
+
+    // 3. save_novel 自动建作品/章/场并写正文 + patch 改写 + undo 回滚
+    const n1 = await callTool(
+      "save_novel",
+      {
+        workTitle: "夜雨第一卷",
+        chapterTitle: "第一章",
+        sceneTitle: "雨夜开场",
+        placeName: "暗室",
+        mode: "replace",
+        text: "窗外下着冷雨，阿青坐在桌前沉默良久。",
+      },
+      2,
+    );
+    expect(n1.ok).toBe(true);
+    expect(n1.worldSave?.opIds?.length).toBeGreaterThan(0);
+
+    const worksAfter1 = await (await api(`/v1/creative/worlds/${dosId}/works`)).json();
+    expect(worksAfter1).toHaveLength(1);
+    const workId = worksAfter1[0].id as string;
+    const workFull1 = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    const sceneId = workFull1.chapters[0].scenes[0].id as string;
+    expect(workFull1.chapters[0].scenes[0].text).toContain("阿青坐在桌前");
+
+    const n2 = await callTool(
+      "save_novel",
+      { workId, sceneId, mode: "patch", find: "沉默良久", replace: "缓缓抬起头" },
+      3,
+    );
+    expect(n2.ok).toBe(true);
+    const workFull2 = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    expect(workFull2.chapters[0].scenes[0].text).toContain("缓缓抬起头");
+
+    const undoNovel = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ opIds: n2.worldSave!.opIds }),
+    });
+    expect(undoNovel.status).toBe(200);
+    const workUndone = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}`)).json();
+    expect(workUndone.chapters[0].scenes[0].text).toContain("沉默良久");
+
+    // 4. save_stage 直改白模与直建镜头 + undo 回滚
+    const s1 = await callTool(
+      "save_stage",
+      {
+        placeName: "暗室",
+        workId,
+        sceneId,
+        whitebox: {
+          add: [{ kind: "box", label: "木桌", c: [0, 0, -1], s: [1.4, 0.75, 0.8] }],
+        },
+        shots: [
+          {
+            n: 1,
+            durationSec: 4,
+            action: "阿青坐在木桌前缓缓抬头",
+            camera: { eye: [0, 1.5, 1.8], target: [0, 1.0, -1], fov: 45 },
+            cast: [{ name: "阿青", at: [0, -0.5], to: [0, -0.5], facing: 0, pose: "sit" }],
+          },
+        ],
+      },
+      4,
+    );
+    expect(s1.ok).toBe(true);
+    expect(s1.worldSave?.opIds?.length).toBeGreaterThan(0);
+
+    const wbAfter = await (await api(`/v1/creative/worlds/${dosId}/places/${placeId}/whitebox`)).json();
+    expect(wbAfter.prims.some((p: { label: string }) => p.label === "木桌")).toBe(true);
+    const shotsAfter = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}/scenes/${sceneId}/shots`)).json();
+    expect(shotsAfter.shots).toHaveLength(1);
+    expect(shotsAfter.shots[0].cast[0].pose).toBe("sit");
+
+    const undoStage = await api(`/v1/creative/worlds/${dosId}/undo`, {
+      method: "POST",
+      headers: { "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ opIds: s1.worldSave!.opIds }),
+    });
+    expect(undoStage.status).toBe(200);
+    const wbUndone = await (await api(`/v1/creative/worlds/${dosId}/places/${placeId}/whitebox`)).json();
+    expect(wbUndone.prims).toHaveLength(0);
+    const shotsUndone = await (await api(`/v1/creative/worlds/${dosId}/works/${workId}/scenes/${sceneId}/shots`)).json();
+    expect(shotsUndone.shots).toHaveLength(0);
+
+    // 5. focus_canvas 广播 creative.canvas 事件，非法 face 拒绝
+    const fcBad = await callTool("focus_canvas", { face: "invalid" }, 5);
+    expect(fcBad.ok).toBe(false);
+    const fcOk = await callTool("focus_canvas", { face: "video", workId, sceneId, placeId, reason: "看刚摆好的镜头" }, 5);
+    expect(fcOk.ok).toBe(true);
+    const evRows = await admin.query(
+      "select type, data from creative_event where dossier_id=$1 and type='creative.canvas' order by seq desc limit 1",
+      [dosId],
+    );
+    expect(evRows.rows[0]).toBeTruthy();
+    expect(evRows.rows[0].data).toMatchObject({ face: "video", workId, sceneId, placeId, runId });
+  }, 15_000);
+});
+
+
+describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
+  const db = new Database(pool);
+  let testApp: Awaited<ReturnType<typeof createApp>>;
+  let dossier = "";
+  let vaultRoot = "";
+  let vaultMirror = "";
+  let assetRoot = "";
+  let assetStore = "";
+  let prevAssetStore: string | undefined;
+  let imageCalls = 0;
+  let kimodoCalls = 0;
+  let imageCost: { value: number | null; known: boolean } = { value: 0.1, known: true };
+  let deps: CompanionVaultDeps;
+  const seenVision: string[] = [];
+
+  const fakeKimodo: KimodoRunner = {
+    status: async () => ({
+      availableSkeletons: ["soma", "g1"],
+      worker: "idle",
+      activeSkeleton: "soma",
+      reasons: {},
+    }),
+    synthesize: async (input) => {
+      kimodoCalls += 1;
+      const frames = Math.round(input.segments.reduce((sum, item) => sum + item.durationSec, 0) * 30);
+      return {
+        bytes: new Uint8Array(24),
+        frames,
+        joints: input.skeleton === "g1" ? 34 : 30,
+        skeleton: input.skeleton,
+        transitionFrames: input.transitionFrames ?? 1,
+        steps: input.steps ?? 10,
+        seed: input.seed,
+      };
+    },
+  };
+
+  const imageProvider = {
+    name: "test-ark-49",
+    model: "test-seedream",
+    available: () => true,
+    generate: async () => {
+      imageCalls += 1;
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      return {
+        bytes: new Uint8Array(png),
+        mime: "image/png",
+        width: 1,
+        height: 1,
+        taskId: `task-${randomUUID().slice(0, 6)}`,
+        cost: imageCost.known ? { value: imageCost.value, known: true } : { value: null, known: false },
+      };
+    },
+  };
+
+  const vision = {
+    apiKey: "test-vision",
+    model: "test-vision",
+    pricing: { inputPerMillion: 1000, outputPerMillion: 1000 },
+    transport: async (url: string) => {
+      seenVision.push(url);
+      return new Response(JSON.stringify({ choices: [{ message: { content: "{}" } }], usage: {} }), { status: 200 });
+    },
+  };
+
+  const tapi = (path: string, init: RequestInit = {}) =>
+    testApp.request(path, {
+      ...init,
+      headers: {
+        ...headers(cookieA, init.method && init.method !== "GET" ? randomUUID() : undefined),
+        ...(init.headers ?? {}),
+      },
+    });
+
+  beforeAll(async () => {
+    vaultRoot = await mkdtemp(join(tmpdir(), "reinlab-49-vault-"));
+    vaultMirror = await mkdtemp(join(tmpdir(), "reinlab-49-mirror-"));
+    assetRoot = await mkdtemp(join(tmpdir(), "reinlab-49-sources-"));
+    assetStore = await mkdtemp(join(tmpdir(), "reinlab-49-assets-"));
+    prevAssetStore = process.env.REINLAB_CREATIVE_ASSETS;
+    process.env.REINLAB_CREATIVE_ASSETS = assetStore;
+    dossier = randomUUID();
+    await admin.query(
+      "insert into dossier(id,account_id,bench,title,workspace_path) values($1::uuid,$2,'creative',$3,$4)",
+      [dossier, A, "49 托管测试", "/data/dossiers/" + dossier],
+    );
+    deps = {
+      root: vaultRoot,
+      mirrorRoot: vaultMirror,
+      vision,
+      imageProvider,
+      video: { seedance: { apiKey: "test-key", model: "test-seedance", baseUrl: "http://127.0.0.1" } } as never,
+      kimodoRunner: fakeKimodo,
+      download: { folder: assetRoot },
+      downloadFn: async (_deps, input) => ({ name: "片段__bilibili-BV1.mp4", title: input.note ?? "片段", site: "bilibili", durationSec: 12 }),
+    };
+    testApp = await createApp({
+      pool,
+      auth: { issuer: "http://127.0.0.1/reinlab/auth/v1", secret: randomBytes(48) },
+      imageProvider,
+      creativeVision: vision as never,
+      creativeVault: { root: vaultRoot, mirrorRoot: vaultMirror, kimodoRunner: fakeKimodo, download: deps.download, downloadFn: deps.downloadFn },
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(vaultRoot, { recursive: true, force: true });
+    await rm(vaultMirror, { recursive: true, force: true });
+    await rm(assetRoot, { recursive: true, force: true });
+    await rm(assetStore, { recursive: true, force: true });
+    if (prevAssetStore === undefined) delete process.env.REINLAB_CREATIVE_ASSETS;
+    else process.env.REINLAB_CREATIVE_ASSETS = prevAssetStore;
+  });
+
+  const insertRun = async (autonomy?: Record<string, unknown>) => {
+    const runId = randomUUID();
+    await admin.query(
+      `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+       values($1,$2,$3,'creative','creative',$4,'queued',1,$5)`,
+      [
+        runId,
+        A,
+        dossier,
+        randomUUID(),
+        JSON.stringify({ role: "companion", creativeMode: "creative_companion", ...(autonomy ? { autonomy } : {}) }),
+      ],
+    );
+    return runId;
+  };
+
+  const auto = (budgetCny = 5) => ({
+    mode: "auto",
+    budgetCny,
+    spentCny: 0,
+    remainingCny: budgetCny,
+    enabledAt: new Date().toISOString(),
+  });
+
+  const call = async (runId: string, name: string, input: Record<string, unknown>) => {
+    const { runTool } = await import("../src/creative/assistant-session");
+    return db.withAccount(A, (client) =>
+      runTool(
+        {
+          client,
+          account: A,
+          dossier,
+          context: { dossierId: dossier, workId: null, sceneId: null },
+          role: "companion",
+          runId,
+          turn: 1,
+          db,
+          vault: deps,
+          proposals: [],
+        },
+        { id: randomUUID(), name, input },
+      ),
+    );
+  };
+
+  const autonomyOf = async (runId: string) => {
+    const res = await tapi(`/v1/creative/worlds/${dossier}/assistant/autonomy?runId=${runId}`);
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      runId: string;
+      autonomy: { mode: string; budgetCny: number; spentCny: number; remainingCny: number };
+      approvals: { id: string; tool: string; status: string; estimatedMaxCny: number; cost?: { value: number | null; known: boolean } | null }[];
+    };
+  };
+
+  it("模式 B：花钱工具只出 pending 卡，不调上游；approve 真执行 / reject 标拒绝", async () => {
+    const runId = await insertRun();
+    await call(runId, "save_world", {
+      entities: [{ kind: "person", name: "阿青", look: "二十余岁，青衫，眼神很静" }],
+    });
+
+    const before = imageCalls;
+    const blocked = await call(runId, "generate_portrait", { entityName: "阿青" });
+    expect(blocked.ok).toBe(true);
+    expect(blocked.text).toContain("已发出花钱确认卡");
+    expect(imageCalls).toBe(before);
+
+    const state = await autonomyOf(runId);
+    expect(state.autonomy.mode).toBe("ask");
+    expect(state.approvals).toHaveLength(1);
+    expect(state.approvals[0]!.status).toBe("pending");
+    expect(state.approvals[0]!.estimatedMaxCny).toBeCloseTo(0.6, 6);
+
+    const approved = await tapi(
+      `/v1/creative/worlds/${dossier}/assistant/approvals/${state.approvals[0]!.id}/decide`,
+      { method: "POST", body: JSON.stringify({ runId, decision: "approve" }) },
+    );
+    expect(approved.status).toBe(200);
+    const approvedBody = (await approved.json()) as any;
+    expect(approvedBody.approval.status).toBe("executed");
+    expect(approvedBody.approval.cost).toEqual({ value: 0.1, known: true });
+    expect(imageCalls).toBe(before + 1);
+
+    const again = await tapi(
+      `/v1/creative/worlds/${dossier}/assistant/approvals/${state.approvals[0]!.id}/decide`,
+      { method: "POST", body: JSON.stringify({ runId, decision: "approve" }) },
+    );
+    expect(again.status).toBe(200);
+    expect((await again.json()).idempotent).toBe(true);
+    expect(imageCalls).toBe(before + 1);
+
+    // reject：新的 pending 卡被拒绝后不执行
+    const run2 = await insertRun();
+    const blocked2 = await call(run2, "generate_portrait", { entityName: "阿青" });
+    expect(blocked2.ok).toBe(true);
+    const state2 = await autonomyOf(run2);
+    const pending2 = state2.approvals.find((item) => item.status === "pending")!;
+    const rejected = await tapi(
+      `/v1/creative/worlds/${dossier}/assistant/approvals/${pending2.id}/decide`,
+      { method: "POST", body: JSON.stringify({ runId: run2, decision: "reject" }) },
+    );
+    expect(rejected.status).toBe(200);
+    expect((await rejected.json()).approval.status).toBe("rejected");
+    expect(imageCalls).toBe(before + 1);
+  });
+
+  it("模式 A（¥5）：额度内直接执行精准扣减 / 未知用量保留峰值 → 超额熔断回 pending", async () => {
+    const runId = await insertRun(auto(5));
+    imageCost = { value: 0.1, known: true };
+    const first = await call(runId, "generate_portrait", { entityName: "阿青" });
+    expect(first.ok).toBe(true);
+    expect(first.text).toContain("本次 ¥0.10");
+    let state = await autonomyOf(runId);
+    expect(state.autonomy.mode).toBe("auto");
+    expect(state.autonomy.spentCny).toBeCloseTo(0.1, 6);
+    expect(state.autonomy.remainingCny).toBeCloseTo(4.9, 6);
+
+    imageCost = { value: null, known: false };
+    const second = await call(runId, "generate_portrait", { entityName: "阿青" });
+    expect(second.ok).toBe(true);
+    expect(second.text).toContain("用量未知");
+    state = await autonomyOf(runId);
+    expect(state.autonomy.spentCny).toBeCloseTo(0.7, 6);
+    expect(state.autonomy.remainingCny).toBeCloseTo(4.3, 6);
+
+    const before = imageCalls;
+    const melt = await call(runId, "vault_decompose_video", {
+      sourceName: "片段__bilibili-BV1.mp4",
+      tracks: ["character", "scene"],
+    });
+    expect(melt.ok).toBe(true);
+    expect(melt.text).toContain("托管额度剩余");
+    expect(melt.text).toContain("已转为先问你确认");
+    expect(imageCalls).toBe(before);
+    state = await autonomyOf(runId);
+    expect(state.approvals.some((item) => item.status === "pending" && item.tool === "vault_decompose_video")).toBe(true);
+    expect(seenVision).toHaveLength(0);
+    imageCost = { value: 0.1, known: true };
+  });
+
+  it("零费工具在模式 B 下直接放行：vault_browse / vault_quote_and_bind / kimodo_synthesize 不弹确认卡", async () => {
+    const setupRun = await insertRun();
+    await call(setupRun, "save_world", {
+      entities: [
+        { kind: "person", name: "阿青", look: "二十余岁，青衫" },
+        { kind: "place", name: "暗室", level: "room", room: { widthM: 5, depthM: 6, heightM: 3 } },
+      ],
+    });
+    await call(setupRun, "save_novel", {
+      workTitle: "夜雨",
+      chapterTitle: "第一章",
+      sceneTitle: "雨夜",
+      placeName: "暗室",
+      mode: "replace",
+      text: "窗外下着冷雨。",
+    });
+    const works = (await (await tapi(`/v1/creative/worlds/${dossier}/works`)).json()) as { id: string }[];
+    const workId = works[0]!.id;
+    const full = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}`)).json()) as any;
+    const sceneId = full.chapters[0].scenes[0].id as string;
+    const stage = await call(setupRun, "save_stage", {
+      placeName: "暗室",
+      workId,
+      sceneId,
+      whitebox: { add: [{ kind: "box", label: "木桌", c: [0, 0, -1], s: [1.4, 0.75, 0.8] }] },
+      shots: [
+        {
+          n: 1,
+          durationSec: 5,
+          action: "阿青坐在木桌前",
+          camera: { eye: [0, 1.5, 1.8], target: [0, 1, -1], fov: 45 },
+          cast: [{ name: "阿青", at: [0, -0.5], to: [0, -0.5], facing: 0, pose: "sit" }],
+        },
+      ],
+    });
+    expect(stage.ok).toBe(true);
+    const shots = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json()) as any;
+    const shotId = shots.shots[0].id as string;
+    // save_stage 回传新建镜头的 shotId，后续绑定与出片无需再查表
+    expect(stage.text).toContain(`shotId=${shotId}`);
+
+    const camera = await tapi("/v1/creative/vault/assets", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "缓推",
+        tags: ["camera"],
+        prompt: "镜头缓慢推近",
+        content: { type: "camera", keys: [{ frame: 0, position: [0, 1, 0], target: [0, 1, 1] }] },
+      }),
+    });
+    expect(camera.status).toBe(201);
+    const cameraId = ((await camera.json()) as { id: string }).id;
+
+    const runId = await insertRun();
+    const browse = await call(runId, "vault_browse", { query: "缓推", includeVideos: true });
+    expect(browse.ok).toBe(true);
+    expect(browse.text).toContain(cameraId);
+
+    // 支持按「镜 01」这类序号直接绑定，不强制传 UUID
+    const bindByNum = await call(runId, "vault_quote_and_bind", {
+      vaultAssetId: cameraId,
+      target: "shot_camera",
+      shotId: "镜 01",
+    });
+    expect(bindByNum.ok).toBe(true);
+    const afterBind = (await (await tapi(`/v1/creative/worlds/${dossier}/works/${workId}/scenes/${sceneId}/shots`)).json()) as any;
+    expect(afterBind.shots[0].camera.vaultCameraId).toBe(cameraId);
+
+    // 后端 OpenCV 支持运镜轨后，camera 拆解不再前置报错；在模式 B 正常落一张确认卡
+    const camDecompose = await call(runId, "vault_decompose_video", {
+      sourceName: "sample.mp4",
+      tracks: ["camera"],
+    });
+    expect(camDecompose.ok).toBe(true);
+    expect(camDecompose.text).toContain("花钱确认卡");
+
+    // 批量出片前置检查缺少预演时引导先调 record_scene_previews
+    const batchMissing = await call(runId, "generate_take", { allShots: true });
+    expect(batchMissing.ok).toBe(false);
+    expect(batchMissing.text).toContain("record_scene_previews");
+
+    const kimodo = await call(runId, "kimodo_synthesize", {
+      name: "两步回头",
+      skeleton: "soma",
+      segments: [
+        { labelZh: "前行两步", promptEn: "Take two steps forward.", durationSec: 2 },
+        { labelZh: "停步回头", promptEn: "Stop and look back.", durationSec: 3 },
+      ],
+    });
+    expect(kimodo.ok).toBe(true);
+    expect(kimodo.text).toContain("零 API 费");
+    expect(kimodoCalls).toBe(1);
+
+    const state = await autonomyOf(runId);
+    expect(state.approvals).toHaveLength(1);
+    expect(state.approvals[0]).toMatchObject({ tool: "vault_decompose_video", status: "pending" });
   });
 });

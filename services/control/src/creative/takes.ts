@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import type { SceneCut, Shot, ShotTake, TakeRefSource, TakeRefs } from '@reinlab/contracts';
+import type { PlaceRefMedia, SceneCut, Shot, ShotTake, TakeRefSource, TakeRefs } from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { recordCreativeAction } from './action-log';
 import { addAssetFileVersion, mirrorAssetById, upsertAsset } from './asset-library-store';
@@ -234,6 +234,13 @@ export async function startTake(
   const shot = shotsOf(state.document).find((item) => item.id === shotId);
   if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '没有这个镜头。');
   if (!shot.preview?.url) throw new ApiFailure('PREVIEW_MISSING', 422, '先在视口里录一段预演，再出片。');
+  if (typeof shot.sceneRefId === 'string' && shot.sceneRefId.trim()) {
+    const place = state.document.entities.find((e) => e.id === shot.placeId && e.kind === 'place');
+    const exists = (place?.place?.refs ?? []).some((r) => r.id === shot.sceneRefId!.trim());
+    if (!exists) {
+      throw new ApiFailure('TAKE_REF_UNAVAILABLE', 409, '本镜选中的地点实景参考图已失效或已改派到其他地点，请重新选择场景参考图后再出片。');
+    }
+  }
   const box = (state.document.whiteboxes ?? []) as { placeId: string; version: number; prims: { label?: string }[] }[];
   const current = box.filter((item) => item.placeId === shot.placeId).sort((a, b) => a.version - b.version).at(-1);
   const takes = takesOf(state.document);
@@ -310,7 +317,14 @@ export type ResolvedTakeRefs = {
     vaultAssetId: string | null;
     thumbs: { index: number; thumbUrl: string }[];
   }[];
-  scene: { placeName: string; source: TakeRefSource; vaultAssetId: string | null; thumbUrl: string | null };
+  scene: {
+    placeName: string;
+    source: TakeRefSource;
+    vaultAssetId: string | null;
+    sceneRefId?: string | null;
+    thumbUrl: string | null;
+    sceneCandidates?: { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[];
+  };
   sceneRefIndex: number | null;
 };
 
@@ -454,11 +468,48 @@ async function resolveCharacterSelection(
   return { source: 'unavailable', vaultAssetId: null, images: [] };
 }
 
+/** PRD 52：只取当前 shot.placeId 下的实景参考，最多 2 张；建筑说明完整者优先，再按像素面积降序，同分保留原序。 */
+function pickSceneCandidates(refs: PlaceRefMedia[] | undefined): { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[] {
+  const imageRefs = (refs ?? []).filter((r) => r.kind !== 'video');
+  if (!imageRefs.length) return [];
+  const indexed = imageRefs.map((ref, order) => ({
+    ref,
+    order,
+    hasArch: ref.architectureNotes && ref.architectureNotes.trim().length > 0 ? 1 : 0,
+    area: (ref.width ?? 0) * (ref.height ?? 0),
+  }));
+  indexed.sort((a, b) => b.hasArch - a.hasArch || b.area - a.area || a.order - b.order);
+  return indexed.slice(0, 2).map(({ ref }) => ({
+    refId: ref.id,
+    thumbUrl: `/v1/creative/assets/files/${ref.fileId}`,
+    caption: ref.caption,
+    architectureNotes: ref.architectureNotes ?? null,
+  }));
+}
+
 async function resolveSceneSelection(
   input: { client: pg.PoolClient; account: string; pinned: VaultShotRow[] },
   choice: Shot['vaultSceneId'],
+  sceneRefId: Shot['sceneRefId'],
+  placeRefs: PlaceRefMedia[] | undefined,
   placeName: string,
-): Promise<SceneSelection> {
+): Promise<SceneSelection & { sceneRefId?: string | null }> {
+  // PRD 52：显式选中地点实景参考 refId 时，严格只在当前 shot.placeId 的 refs 中查找（跨地点或移除后视为失效要求重选）
+  if (typeof sceneRefId === 'string' && sceneRefId.trim()) {
+    const ref = (placeRefs ?? []).find((r) => r.id === sceneRefId.trim());
+    if (!ref) return { source: 'unavailable', vaultAssetId: null, sceneRefId: sceneRefId.trim(), image: null };
+    const imgFileId = ref.kind === 'video' ? (ref.posterFileId ?? null) : ref.fileId;
+    if (!imgFileId) return { source: 'unavailable', vaultAssetId: null, sceneRefId: ref.id, image: null };
+    return {
+      source: 'place_ref',
+      vaultAssetId: null,
+      sceneRefId: ref.id,
+      image: {
+        file: { kind: 'creative_file', fileId: imgFileId, mime: 'image/jpeg' },
+        thumbUrl: `/v1/creative/assets/files/${imgFileId}`,
+      },
+    };
+  }
   if (choice === 'none') return { source: 'none', vaultAssetId: null, image: null };
   if (typeof choice === 'string') {
     const asset = await vaultAssetById(input.client, input.account, choice);
@@ -493,8 +544,15 @@ export async function resolveTakeRefs(
   const pinned = await pinnedVaultRows(client, account, dossier);
   const place = document.entities.find((item) => item.id === shot.placeId);
   const placeName = place?.name ?? '';
+  const sceneCandidates = pickSceneCandidates(place?.place?.refs);
 
-  const sceneSelection = await resolveSceneSelection({ client, account, pinned }, shot.vaultSceneId, placeName);
+  const sceneSelection = await resolveSceneSelection(
+    { client, account, pinned },
+    shot.vaultSceneId,
+    shot.sceneRefId,
+    place?.place?.refs,
+    placeName,
+  );
   const characterLimit = sceneSelection.image ? 8 : 9;
   const frames = shot.cast.map((member) =>
     castInView(shot.camera as never, member.at as [number, number, number], (member.to ?? null) as [number, number, number] | null),
@@ -547,7 +605,9 @@ export async function resolveTakeRefs(
       placeName,
       source: sceneSelection.source,
       vaultAssetId: sceneSelection.vaultAssetId,
+      sceneRefId: sceneSelection.sceneRefId ?? null,
       thumbUrl: sceneSelection.image?.thumbUrl ?? null,
+      sceneCandidates,
     },
     sceneRefIndex,
   };
@@ -731,6 +791,9 @@ export async function runTake(
     const current = box.filter((item) => item.placeId === shot.placeId).sort((a, b) => a.version - b.version).at(-1);
     const versions = await selectedVersions(client, account, dossier);
     const resolved = await resolveTakeRefs(client, account, dossier, shot, state);
+    if (typeof shot.sceneRefId === 'string' && shot.sceneRefId.trim() && resolved.scene.source === 'unavailable') {
+      throw new ApiFailure('TAKE_REF_UNAVAILABLE', 409, '本镜选中的地点实景参考图已失效，请重新选择后再出片。');
+    }
     const workRow = (
       await client.query<{ document: WorkDocument }>(
         'select document from creative_work where account_id=$1 and dossier_id=$2 and work_id=$3',
@@ -745,108 +808,143 @@ export async function runTake(
   });
   const { state, take, shot, prims, versions, resolved, sceneText, eventTimes } = context;
   try {
-    // 1) 预演 webm → mp4
-    const previewUrl = shot.preview?.url;
-    if (!previewUrl) throw new Error('这一镜没有预演片段。');
-    const fileId = previewUrl.split('/').pop() ?? '';
-    const preview = await db.withAccount(account, (client) => readImage(client, { account, fileId }));
-    const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes), shot.durationSec);
-    // 2) 上传 TOS 拿签名链接
-    if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
-    const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
-    const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
-    // 3) 参考图：GET 明牌与提交共用同一次解析；按编号顺序读字节，失效就中断，避免错号发片
-    const refImages = await db.withAccount(account, (client) => readTakeRefImages(client, account, resolved.refs));
-    const cast: {
-      name: string;
-      index: number | null;
-      imageIndexes: number[];
-      color: string;
-      at: [number, number, number];
-      to?: [number, number, number] | null;
-      facing?: number;
-      inFrame: boolean;
-    }[] = [];
-    for (let index = 0; index < resolved.cast.length; index += 1) {
-      const member = resolved.cast[index]!;
-      const shotMember = shot.cast[index]!;
-      // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
-      let colorRgb: RGB = fallbackClothColor(member.entityId, index);
-      if (member.source === 'portrait' && member.thumbs.length) {
-        const image = refImages[member.thumbs[0]!.index - 1];
-        if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
+    let taskId = (take.state === 'generating' || take.state === 'failed') && take.taskId ? take.taskId : '';
+    if (!taskId) {
+      // 1) 预演 webm → mp4
+      const previewUrl = shot.preview?.url;
+      if (!previewUrl) throw new Error('这一镜没有预演片段。');
+      const fileId = previewUrl.split('/').pop() ?? '';
+      const preview = await db.withAccount(account, (client) => readImage(client, { account, fileId }));
+      const mp4 = await transcodeToMp4(deps, new Uint8Array(preview.bytes), shot.durationSec);
+      // 2) 上传 TOS 拿签名链接
+      if (!deps.tos) throw new Error('本机没配置 TOS（缺 TOS_* 密钥），参考视频传不上去。');
+      const key = `creative/${dossier}/${shot.id}/${take.id}-${Date.now()}.mp4`;
+      const videoUrl = await uploadAndSign(deps.tos, key, mp4, 'video/mp4');
+      // 3) 参考图：GET 明牌与提交共用同一次解析；按编号顺序读字节，失效就中断，避免错号发片
+      const refImages = await db.withAccount(account, (client) => readTakeRefImages(client, account, resolved.refs));
+      const cast: {
+        name: string;
+        index: number | null;
+        imageIndexes: number[];
+        color: string;
+        at: [number, number, number];
+        to?: [number, number, number] | null;
+        facing?: number;
+        inFrame: boolean;
+      }[] = [];
+      for (let index = 0; index < resolved.cast.length; index += 1) {
+        const member = resolved.cast[index]!;
+        const shotMember = shot.cast[index]!;
+        // 01 立绘照旧用立绘中段色；04 人物沿用固定色，与 3D 预演人偶一致
+        let colorRgb: RGB = fallbackClothColor(member.entityId, index);
+        if (member.source === 'portrait' && member.thumbs.length) {
+          const image = refImages[member.thumbs[0]!.index - 1];
+          if (image) colorRgb = await clothColorOf(deps, image.bytes, image.mime, member.entityId, index);
+        }
+        cast.push({
+          name: member.name,
+          index: member.thumbs[0]?.index ?? null,
+          imageIndexes: member.thumbs.map((thumb) => thumb.index),
+          color: colorName(colorRgb),
+          at: shotMember.at as [number, number, number],
+          to: (shotMember.to ?? null) as [number, number, number] | null,
+          facing: shotMember.facing,
+          inFrame: member.inFrame,
+        });
       }
-      cast.push({
-        name: member.name,
-        index: member.thumbs[0]?.index ?? null,
-        imageIndexes: member.thumbs.map((thumb) => thumb.index),
-        color: colorName(colorRgb),
-        at: shotMember.at as [number, number, number],
-        to: (shotMember.to ?? null) as [number, number, number] | null,
-        facing: shotMember.facing,
-        inFrame: member.inFrame,
+
+      const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
+      const visiblePrims = prims.filter((prim) => {
+        if ((prim as { from?: string }).from === 'shell') return false;
+        const c = (prim as { c?: [number, number, number] }).c;
+        return !c || primInView(shot.camera as never, c);
+      });
+      const contradictions = contradictionsOf(
+        { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
+        prims,
+      );
+      const prompt = promptOfTake({
+        shot,
+        prims,
+        cast,
+        visiblePrims,
+        artStyle: resolved.artStyle,
+        doors: doors.length ? ['南墙正中（镜头背后）'] : [],
+        lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
+        sceneRefIndex: resolved.sceneRefIndex,
+        dropAction: contradictions.length > 0,
+      });
+      // 4) 提交 + 轮询
+      const submitted = await submitSeedance(seedance, {
+        prompt,
+        refImages,
+        referenceVideoUrl: videoUrl,
+        resolution: take.resolution,
+        durationSec: take.durationSec,
+      });
+      taskId = submitted.taskId;
+      await patchTake(db, account, dossier, takeId, {
+        state: 'generating',
+        provider: 'volcengine-ark',
+        model: seedance.model ?? 'doubao-seedance-2-0-260128',
+        taskId,
+        basis: {
+          ...take.basis,
+          // 旧结构只容纳 01 立绘版本：按实际入选的立绘填；04 图靠 prompt 里的图号表达
+          refImages: resolved.cast
+            .filter((member) => member.source === 'portrait' && member.thumbs.length > 0)
+            .map((member) => ({ assetVersionId: (versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
+          prompt,
+          mode: 'reference_video',
+        },
       });
     }
-
-    const doors = prims.map((prim) => prim.label ?? '').filter((label) => /门/.test(label));
-    const visiblePrims = prims.filter((prim) => {
-      if ((prim as { from?: string }).from === 'shell') return false;
-      const c = (prim as { c?: [number, number, number] }).c;
-      return !c || primInView(shot.camera as never, c);
-    });
-    const contradictions = contradictionsOf(
-      { ...shot, cast: shot.cast.filter((_, index) => resolved.cast[index]?.inFrame) },
-      prims,
-    );
-    const prompt = promptOfTake({
-      shot,
-      prims,
-      cast,
-      visiblePrims,
-      artStyle: resolved.artStyle,
-      doors: doors.length ? ['南墙正中（镜头背后）'] : [],
-      lightText: lightWordsOf({ light: shot.light, sceneText, eventTimes }),
-      sceneRefIndex: resolved.sceneRefIndex,
-      dropAction: contradictions.length > 0,
-    });
-    // 4) 提交 + 轮询
-    const submitted = await submitSeedance(seedance, {
-      prompt,
-      refImages,
-      referenceVideoUrl: videoUrl,
-      resolution: take.resolution,
-      durationSec: take.durationSec,
-    });
-    await patchTake(db, account, dossier, takeId, {
-      state: 'generating',
-      provider: 'volcengine-ark',
-      model: seedance.model ?? 'doubao-seedance-2-0-260128',
-      taskId: submitted.taskId,
-      basis: {
-        ...take.basis,
-        // 旧结构只容纳 01 立绘版本：按实际入选的立绘填；04 图靠 prompt 里的图号表达
-        refImages: resolved.cast
-          .filter((member) => member.source === 'portrait' && member.thumbs.length > 0)
-          .map((member) => ({ assetVersionId: (versions.get(member.entityId)?.versionId ?? '') as string, view: 'portrait' as const })),
-        prompt,
-        mode: 'reference_video',
-      },
-    });
-    let result = await pollSeedance(seedance, submitted.taskId);
+    const isTransientNetError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+      return /fetch failed|timeout|aborted|econnreset|etimedout|enotfound|socket|network|502|503|504/i.test(msg);
+    };
+    const pollWithRetry = async (id: string): Promise<Awaited<ReturnType<typeof pollSeedance>>> => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          return await pollSeedance(seedance, id);
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientNetError(err) || attempt === 5) throw err;
+          await new Promise((done) => setTimeout(done, Math.min(20_000, 3000 * (attempt + 1))));
+        }
+      }
+      throw lastErr;
+    };
+    let result = await pollWithRetry(taskId);
     const started = Date.now();
     while (result.state === 'running' && Date.now() - started < 12 * 60 * 1000) {
       await new Promise((done) => setTimeout(done, 8000));
-      result = await pollSeedance(seedance, submitted.taskId);
+      result = await pollWithRetry(taskId);
     }
     if (result.state === 'failed') throw new Error(result.error);
     if (result.state === 'running') throw new Error('等太久还没出（超过 12 分钟）。');
     // 5) 取回存本机（取不回来就记下平台地址，重试只重新取回、不再付费）
-    const videoResponse = await fetch(result.videoUrl, { signal: AbortSignal.timeout(180_000) });
-    if (!videoResponse.ok) {
-      const reason = `片子取不回来（${videoResponse.status}）。`;
-      throw new Error(`UNSAVED:${JSON.stringify({ url: result.videoUrl, reason })}`);
+    let bytes: Uint8Array | null = null;
+    let downloadErr = '';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const videoResponse = await fetch(result.videoUrl, { signal: AbortSignal.timeout(180_000) });
+        if (!videoResponse.ok) {
+          downloadErr = `片子取不回来（${videoResponse.status}）。`;
+          if (videoResponse.status >= 400 && videoResponse.status < 500) break;
+        } else {
+          bytes = new Uint8Array(await videoResponse.arrayBuffer());
+          break;
+        }
+      } catch (err) {
+        downloadErr = `片子下载中断（${err instanceof Error ? err.message : String(err)}）。`;
+      }
+      if (attempt < 2) await new Promise((done) => setTimeout(done, 3000 * (attempt + 1)));
     }
-    const bytes = new Uint8Array(await videoResponse.arrayBuffer());
+    if (!bytes) {
+      throw new Error(`UNSAVED:${JSON.stringify({ url: result.videoUrl, reason: downloadErr || '片子取不回来。' })}`);
+    }
     const file = await db.withAccount(account, (client) => saveImage(client, { account, dossier, bytes, mime: 'video/mp4', width: null, height: null }));
     let posterUrl: string | null = null;
     try {
@@ -894,11 +992,22 @@ export async function runTake(
       return;
     }
     await patchTake(db, account, dossier, takeId, { state: 'failed', failure: message.slice(0, 300) });
-    await recordUsage(db, account, dossier, 'volcengine-ark', seedance.model ?? 'doubao-seedance-2-0-260128', { value: 0, known: true }, '平台未收费：这一镜没出成');
+    const latestAfterFail = await db.withAccount(account, (client) => loadWorld(client, account, dossier)).catch(() => null);
+    const failedTake = latestAfterFail ? takesOf(latestAfterFail.document).find((item) => item.id === takeId) : null;
+    const submittedTaskId = failedTake?.taskId ?? take.taskId ?? null;
+    await recordUsage(
+      db,
+      account,
+      dossier,
+      'volcengine-ark',
+      seedance.model ?? 'doubao-seedance-2-0-260128',
+      submittedTaskId ? { value: null, known: false } : { value: 0, known: true },
+      submittedTaskId ? `任务 ${submittedTaskId} 轮询中断（费用未知，可点重试免费查回）` : '平台未收费：这一镜没出成',
+    );
   }
 }
 
-/** 重试：只重新取回 unsaved 的片子，不重新出片。 */
+/** 重试：重新取回 unsaved 的片子，或对已拿到 taskId 的 failed/generating 候选免费查回结果（不重新付费提交）。 */
 export async function retryTake(
   deps: VideoDeps & { db: import('../db/database').Database },
   account: string,
@@ -908,8 +1017,27 @@ export async function retryTake(
   const db = deps.db;
   const state = await db.withAccount(account, (client) => loadWorld(client, account, dossier));
   const take = takesOf(state.document).find((item) => item.id === takeId);
-  if (!take || take.state !== 'unsaved') return take ?? null;
-  const pendingUrl = (state.document as { pendingUrls?: Record<string, string> }).pendingUrls?.[takeId];
+  if (!take) return null;
+  let pendingUrl = (state.document as { pendingUrls?: Record<string, string> }).pendingUrls?.[takeId] ?? null;
+  let rescuedCost: ShotTake['cost'] = take.cost ?? null;
+  if (!pendingUrl && take.taskId && (take.state === 'failed' || take.state === 'generating' || take.state === 'unsaved')) {
+    if (!deps.seedance) return take;
+    try {
+      const polled = await pollSeedance(deps.seedance, take.taskId);
+      if (polled.state === 'running') {
+        const patched = await patchTake(db, account, dossier, takeId, { state: 'generating', failure: null });
+        void runTake(deps, account, dossier, takeId).catch(() => undefined);
+        return patched;
+      }
+      if (polled.state === 'failed') {
+        return patchTake(db, account, dossier, takeId, { state: 'failed', failure: polled.error.slice(0, 300) });
+      }
+      pendingUrl = polled.videoUrl;
+      rescuedCost = videoCost(deps.seedance, polled.usage, true);
+    } catch (error) {
+      return patchTake(db, account, dossier, takeId, { failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    }
+  }
   if (!pendingUrl) return take;
   try {
     const response = await fetch(pendingUrl, { signal: AbortSignal.timeout(180_000) });
@@ -924,7 +1052,13 @@ export async function retryTake(
     } catch {
       posterUrl = null;
     }
-    const saved = await patchTake(db, account, dossier, takeId, { state: 'saved', url: file.url, posterUrl });
+    const saved = await patchTake(db, account, dossier, takeId, {
+      state: 'saved',
+      url: file.url,
+      posterUrl,
+      failure: null,
+      ...(rescuedCost ? { cost: rescuedCost } : {}),
+    });
     const shot = shotsOf(state.document).find((item) => item.id === take.shotId);
     const savedFileId = file.url.split('/').pop();
     if (savedFileId)
@@ -937,10 +1071,14 @@ export async function retryTake(
         refs: [{ userType: 'shot', userId: take.shotId, role: '出片', label: `镜头 ${shot?.n ?? take.n}` }],
         fileId: savedFileId,
         mime: 'video/mp4',
+        ...(rescuedCost ? { cost: rescuedCost } : {}),
       });
+    if (rescuedCost && deps.seedance) {
+      await recordUsage(db, account, dossier, 'volcengine-ark', deps.seedance.model ?? 'doubao-seedance-2-0-260128', rescuedCost, `重试免费取回：${take.taskId ?? takeId}`);
+    }
     return saved;
   } catch (error) {
-    return patchTake(db, account, dossier, takeId, { failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    return patchTake(db, account, dossier, takeId, { state: 'unsaved', failure: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
   }
 }
 

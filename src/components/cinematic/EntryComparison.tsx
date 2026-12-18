@@ -58,7 +58,7 @@ function returnTarget() {
 
 // shell='entry' is the product entry after the pseudo login: no comparison
 // chrome, straight into the chooser with the design picked by the caller.
-export default function EntryComparison({ shell = 'study', initialDesign, hold = false, onLock }: { shell?: 'study' | 'entry'; initialDesign?: CeremonyDesign; hold?: boolean; onLock?: () => void } = {}) {
+export default function EntryComparison({ shell = 'study', initialDesign, hold = false, onLock, live = false }: { shell?: 'study' | 'entry'; initialDesign?: CeremonyDesign; hold?: boolean; onLock?: () => void; live?: boolean } = {}) {
   const entry = shell === 'entry';
   const [back] = useState(returnTarget);
   // 从工作台返回时，上一页留下的档案页在这里收拢回档案预览卡。
@@ -85,7 +85,11 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => { if (!off) setSlots([0, 1, 2, 3].map(i => items[i] ?? null)); }, () => { if (!off) setSlots([null, null, null, null]); });
     return () => { off = true; };
   }, [entry, picked?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const view: EntryWorkbench | null = picked && slots ? { ...picked, files: slots.map(d => d?.title ?? '＋ 新建档案') as EntryWorkbench['files'] } : picked;
+  // 真实登录态：档案列表还在读时不要先露出示例档案名（京都…），先占位；读完后只用真实档案 / 空槽。
+  const slotsLoading = live && !slots;
+  const view: EntryWorkbench | null = picked
+    ? { ...picked, files: (slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…', '读取中…', '读取中…', '读取中…'] : picked.files) as EntryWorkbench['files'] }
+    : null;
   /** 进入工作台的地址：真实档案带 dossier；空槽带 new=1（进去后新建）。 */
   const dossierQuery = (q: URLSearchParams, index: number) => { const d = slots?.[index]; if (d) q.set('dossier', d.id); else if (slots) q.set('new', '1'); return q; };
   const [fileIndex, setFileIndex] = useState(back?.file ?? 0);
@@ -398,6 +402,8 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   // five workbenches open their working page for the chosen file.
   function accessFile(index = fileIndex) {
     if (!picked || transfer || runningDemo || leaving) return;
+    // 真实模式档案列表还没到时先别抽：否则会落到示例 / 空档案名。
+    if (live && !slots && entry) return;
     // 正式入口：任何工作台的 File 都先展示档案小票，再由「继续工作」进入。
     if (entry && !reduced) {
       if (openingFile || extracting || stage !== 'module') return;
@@ -489,7 +495,13 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       return rectQuad(box.left - origin.x + (box.width - side) / 2, box.top - origin.y + (box.height - side) / 2, side, side);
     };
     await new Promise<void>(resolve => {
+      // 动画链要有超时兜底：标签页切后台 / 帧回调被挂起时，RAF 可能长时间不再触发，
+      // 不能让 ESC 返回卡在「正在返回」。最多等 1.8 秒，到点直接收尾。
+      let done = false;
+      const finish = () => { if (done) return; done = true; window.clearTimeout(guard); resolve(); };
+      const guard = window.setTimeout(finish, 1800);
       const step = (now: number) => {
+        if (done) return;
         const t = now - started;
         if (!swapped && t >= SWAP) {
           // 2. 阅读层退完后切到选台：不重建档案场，选台以就位状态出现（不重播开场）。
@@ -500,12 +512,17 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         }
         const progress = Math.min(1, t / FLIGHT);
         flyer.style.transform = matrixFor(FLYER, FLYER, flightQuad(from, swapped ? target() : centre, progress));
-        if (progress < 1) requestAnimationFrame(step); else resolve();
+        if (progress < 1) requestAnimationFrame(step); else finish();
       };
       requestAnimationFrame(step);
     });
-    // 3. 标识落在选台的同一位置，交还给选台自己的标识。
-    flyer.style.opacity = '0'; setChooserReturning(false);
+    // 3. 标识落在选台的同一位置，交还给选台自己的标识。超时兜底也要把选台状态补齐。
+    if (!swapped) {
+      cancel(); setPicked(null); setFileIndex(0); setSelected({ ...DEFAULT_CELL });
+      clock.current = FILM_END; chooserRendered.current = false;
+      setWorkbenchIndex(index); setOrbitIndex(index); setChooserReturning(true); setStage('chooser');
+    }
+    flyer.style.opacity = '0'; setChooserReturning(false); setLeavingFiles(false);
     window.setTimeout(() => setBackFlyer(null), 520);
   }
   // Back out of a module's Files to where the workbench was chosen, keeping it selected.
@@ -560,7 +577,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     return root.current?.querySelector<HTMLElement>(`.file-workbench-mark[data-workbench="${id}"]`) ?? root.current?.querySelector<HTMLElement>(`[data-workbench="${id}"]`);
   }
 
-  return <LayoutGroup id="entry-comparison"><main ref={root} className={`cinema-experience entry-comparison ${reduced ? 'cine-reduced' : ''}`} data-stage={stage} data-variant={variant} data-design={design} data-transferring={!!transfer} data-arriving={arriving} data-sealing={sealing} data-stamped={stamped} data-shell={shell} data-leaving={leavingFiles ? 'files' : openingFile ? 'list' : undefined} data-from-detail={fromDetail || undefined} data-extracting={extracting || undefined} data-slip-out={cardReady || undefined} data-return-arrive={returnArrive || undefined} tabIndex={-1}
+  return <LayoutGroup id="entry-comparison"><main ref={root} className={`cinema-experience entry-comparison ${reduced ? 'cine-reduced' : ''}`} data-stage={stage} data-variant={variant} data-design={design} data-transferring={!!transfer} data-arriving={arriving} data-sealing={sealing} data-stamped={stamped} data-shell={shell} data-live={live || undefined} data-slots-loading={slotsLoading || undefined} data-leaving={leavingFiles ? 'files' : openingFile ? 'list' : undefined} data-from-detail={fromDetail || undefined} data-extracting={extracting || undefined} data-slip-out={cardReady || undefined} data-return-arrive={returnArrive || undefined} tabIndex={-1}
     aria-label={entry ? 'ReinLab 入口' : 'ReinLab 两种入口演示'} onWheel={event => {
       // 滚轮在同一列里前后移动：累计到一格的量才走一格，连续滚动时每 110ms 至多一格。
       if (!entry || stage !== 'module') return;
@@ -636,7 +653,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         <h1 key={fileNo}><small>FILE</small>{fileNo}</h1>
         <h2 key={`${fileNo}-name`}>{global ? currentWorkbench.title : view!.files[fileIndex]}</h2>
         <p>{global ? currentWorkbench.description : '一份档案，一段可以继续的探索。'}</p>
-        <div className="fx-meta"><span>SECTION<b>{code}</b></span><span>KIND<b>{global ? 'WORKBENCH' : picked!.fileKind}</b></span><span>ACCESS<b>LOCAL PREVIEW</b></span></div>
+        <div className="fx-meta"><span>SECTION<b>{code}</b></span><span>KIND<b>{global ? 'WORKBENCH' : picked!.fileKind}</b></span><span>ACCESS<b>{live ? 'LIVE SESSION' : 'LOCAL PREVIEW'}</b></span></div>
         {stage !== 'detail' && <button className="entry-access fx-access" onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile()}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
       </section>
       {global && <nav className="entry-global-directory fx-list" aria-label="总 Files 的工作台档案" inert={!!transfer || runningDemo}>
@@ -685,7 +702,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     {leaving && picked && <div className="fx-leave" role="status"><span><b>{SECTION_CODES[entryWorkbenches.indexOf(picked)]}</b>FILE X—{String(fileIndex + 13).padStart(3,'0')}</span><strong>{leaving}</strong><small>正在进入{picked.title}</small></div>}
     {transfer && <div ref={transferLogo} className="entry-flyer" aria-hidden="true"><Logo workbench={transfer} still /></div>}
     {backFlyer && <div ref={backLogo} className="entry-flyer entry-back-flyer" aria-hidden="true"><Logo workbench={backFlyer} still /></div>}
-    <footer className="entry-path-footer"><div aria-label="当前入口路径">{steps.map((label,index) => <span key={label} className={index === step ? 'active' : ''}>{index > 0 && <ChevronRight size={10} />}{entry && onLock && index === 0 && stage === 'chooser' ? <button className="entry-lock" onClick={onLock} title="锁定并返回登录（Esc）"><b>{label}</b><small>LOCK · ESC</small></button> : <b>{label}</b>}</span>)}</div><span className="entry-local-note">{entry ? '本地预览 · 示例数据' : '入口预览 · 止于模块 Files'}</span></footer>
+    <footer className="entry-path-footer"><div aria-label="当前入口路径">{steps.map((label,index) => <span key={label} className={index === step ? 'active' : ''}>{index > 0 && <ChevronRight size={10} />}{entry && onLock && index === 0 && stage === 'chooser' ? <button className="entry-lock" onClick={onLock} title="锁定并返回登录（Esc）"><b>{label}</b><small>LOCK · ESC</small></button> : <b>{label}</b>}</span>)}</div><span className="entry-local-note">{entry ? (live ? '本地服务 · 已登录' : '本地预览 · 示例数据') : '入口预览 · 止于模块 Files'}</span></footer>
     {!entry && <a className="entry-exit" href="/workbench-logos/index.html" aria-label="返回动态 LOGO 预览"><X size={12} />LOGOS</a>}
     <div className="entry-sr-status" role="status">{stage === 'opening' ? '正在播放开场' : transfer ? `正在展开${transfer.title}` : stage === 'chooser' ? `当前选择：${orbitWorkbench.title}` : stage === 'global' ? '莱茵生命总 Files' : `${picked?.title}的${stage === 'detail' ? '档案调阅' : 'Files'}`}</div>
   </main></LayoutGroup>;

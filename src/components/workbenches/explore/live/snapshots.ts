@@ -46,3 +46,75 @@ export async function renderSnapshot(cfg: MapConfig, plan: ExplorePlan, key: str
 /** 计划书需要哪些快照：精简版只要总览，详细版加每个已确认停留点。 */
 export const neededKeys = (plan: ExplorePlan, variant: 'brief' | 'full') =>
   ['overview', ...(variant === 'full' ? plan.stops.filter(s => s.state === 'confirmed').map(s => s.id) : [])];
+
+const groundCache = new Map<string, HTMLCanvasElement>();
+
+/**
+ * 为白模地面渲染一张米制精确对齐（上北下南、右东左西）的矢量底图纹理：
+ * 让海边/山地机位也能一眼看出海面、岸线、道路与指北方向，不再只剩零散灰块。
+ */
+export async function renderGroundTile(cfg: MapConfig, origin: [number, number], spanMeters: number): Promise<HTMLCanvasElement> {
+  const key = `${origin[0].toFixed(4)},${origin[1].toFixed(4)},${Math.round(spanMeters)}`;
+  const cached = groundCache.get(key);
+  if (cached) return cached;
+
+  const cssSize = 512;
+  const div = document.createElement('div');
+  div.style.cssText = `position:fixed;left:-10000px;top:0;width:${cssSize}px;height:${cssSize}px;`;
+  document.body.appendChild(div);
+
+  // MapLibre GL 512px 世界宽度 = 40075016.686 * cos(lat) / 2^zoom
+  const zoom = Math.max(10, Math.min(18, Math.log2((40075016.686 * Math.cos((origin[1] * Math.PI) / 180)) / Math.max(100, spanMeters))));
+  const map = new maplibregl.Map({
+    container: div,
+    style: rhineStyle(cfg, 'vector'),
+    transformRequest: withKey(cfg),
+    pixelRatio: 2,
+    interactive: false,
+    attributionControl: false,
+    canvasContextAttributes: { preserveDrawingBuffer: true },
+    center: origin,
+    zoom,
+    bearing: 0,
+    pitch: 0,
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => resolve(), 10000);
+      map.once('idle', () => { window.clearTimeout(timer); resolve(); });
+      map.once('error', () => { window.clearTimeout(timer); reject(Error('ground_tile_failed')); });
+    });
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const out = document.createElement('canvas');
+    out.width = out.height = 1024;
+    const ctx = out.getContext('2d')!;
+    ctx.drawImage(map.getCanvas(), 0, 0, 1024, 1024);
+    // 柔化对比度，让 3D 白模建筑块和阴影更突出
+    ctx.fillStyle = 'rgba(232, 229, 221, 0.24)';
+    ctx.fillRect(0, 0, 1024, 1024);
+    // 细刻度指北参考环（居中于 origin，半径约 160m）
+    const cx = 512, cy = 512;
+    const ringR = Math.max(64, Math.min(220, (160 / Math.max(100, spanMeters)) * 1024));
+    ctx.strokeStyle = 'rgba(20, 18, 19, 0.28)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.arc(cx, cy, ringR, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#141213';
+    ctx.font = '700 22px monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('N ↑', cx, cy - ringR - 18);
+    ctx.fillStyle = 'rgba(20, 18, 19, 0.55)';
+    ctx.font = '600 18px monospace';
+    ctx.fillText('E', cx + ringR + 18, cy);
+    ctx.fillText('S', cx, cy + ringR + 18);
+    ctx.fillText('W', cx - ringR - 18, cy);
+
+    groundCache.set(key, out);
+    return out;
+  } finally {
+    map.remove();
+    div.remove();
+  }
+}

@@ -732,11 +732,13 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
     };
     const chunk = 8;
     const draw = (now: number) => {
+      // 切换工作台 / StrictMode 重挂载时 ref 可能已经卸下：这一帧直接跳过，别对 null 设属性。
+      if (!back.current || !front.current) { frame = requestAnimationFrame(draw); return; }
       const { selected: current, phase: stage, reduced: still } = live.current;
       if (start < 0) start = now;
       const t = still ? 99 : (now - start) / 1000, dt = last < 0 ? 0 : Math.min(.05, (now - last) / 1000); last = now;
       const box = element.getBoundingClientRect(), want = Math.max(1, Math.min(1.5, box.width * (window.devicePixelRatio || 1) / 1920)); // 1.5× 已足够清晰，像素量比 2× 少 44%
-      if (Math.abs(want - ratio) > .05) { ratio = want; for (const c of [back.current!, front.current!]) { c.width = Math.round(1920 * ratio); c.height = Math.round(1080 * ratio); } }
+      if (Math.abs(want - ratio) > .05) { ratio = want; for (const c of [a.canvas, b.canvas]) { c.width = Math.round(1920 * ratio); c.height = Math.round(1080 * ratio); } }
       // Opening: the ring gives way to a small black square, which leads a
       // heavy stroke round the ∞ (the flat mark); the mark then greys out as
       // the strand ribbon sweeps along it, widens and twists into 3D.
@@ -1016,11 +1018,12 @@ function LorenzScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
     const world = element.closest('.c3-world') as HTMLElement | null;
     let cam: Camera = { ...MB_REST }, start = -1, last = -1, leaving = -1, frame = 0, ratio = 0;
     const draw = (now: number) => {
+      if (!back.current || !front.current) { frame = requestAnimationFrame(draw); return; }
       const { selected: current, phase: stage, reduced: still } = live.current;
       if (start < 0) start = now;
       const t = still ? 99 : (now - start) / 1000, dt = last < 0 ? 0 : Math.min(.05, (now - last) / 1000); last = now;
       const box = element.getBoundingClientRect(), want = Math.max(1, Math.min(1.5, box.width * (window.devicePixelRatio || 1) / 1920)); // 1.5× 已足够清晰，像素量比 2× 少 44%
-      if (Math.abs(want - ratio) > .05) { ratio = want; for (const c of [back.current!, front.current!]) { c.width = Math.round(1920 * ratio); c.height = Math.round(1080 * ratio); } }
+      if (Math.abs(want - ratio) > .05) { ratio = want; for (const c of [a.canvas, b.canvas]) { c.width = Math.round(1920 * ratio); c.height = Math.round(1080 * ratio); } }
       const goal = t < .7 ? MB_REST : lzShot(current), k = 1 - Math.exp(-dt * (t < 3.2 ? 1.9 : 3));
       cam = { yaw: cam.yaw + (goal.yaw - cam.yaw) * k, pitch: cam.pitch + (goal.pitch - cam.pitch) * k, dist: cam.dist + (goal.dist - cam.dist) * k, tx: cam.tx + (goal.tx - cam.tx) * k, ty: cam.ty + (goal.ty - cam.ty) * k, tz: cam.tz + (goal.tz - cam.tz) * k, ox: cam.ox + (goal.ox - cam.ox) * k, oy: cam.oy + (goal.oy - cam.oy) * k };
       if (still) cam = lzShot(current);

@@ -1,15 +1,19 @@
 import { it, expect } from "vitest";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import sharp from "sharp";
 import { kernelFixture } from "./kernel-fixture";
 import { createApp } from "../src/api/app";
 import { SwarmService } from "../src/swarm/service";
 import { KernelAuth } from "../src/kernel/auth";
 import { KernelService } from "../src/kernel/service";
 import type { HarnessFactory } from "../src/kernel/dsh/session";
+import { createSensingBus, type SensingBusDeps } from "../src/sensing/bus";
+import { configureDocumentStore, storeDocument } from "../src/sensing/documents";
+import { wgs84ToGcj02 } from "../src/explore/geo";
 
 const HOME = mkdtempSync(join(tmpdir(), "swarm-blackboard-"));
 
@@ -829,8 +833,14 @@ it("用户点结束时，说明按实际情况写：有已核实就不说「没�
 }, 120_000);
 
 it("第二批：mention 投递、redirect 出新版本计划、add_member/extend/divergence 四种卡", async () => {
-  const { f, swarm, runId } = await setup();
+  const { f, kernel, swarm, runId } = await setup();
+  // 空闲投递路径：等上一轮安静内核回合真正收尾，避免与下一句 redirect 撞成「排队中」。
+  const quiet = async () => {
+    for (let i = 0; i < 100 && kernel.liveTurns(runId) > 0; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+  };
   try {
+    await quiet();
     // mention：投递到指定队员，回执是 delivered。
     const mention = await swarm.createIntervention(f.account, runId, {
       kind: "mention",
@@ -842,6 +852,7 @@ it("第二批：mention 投递、redirect 出新版本计划、add_member/extend
     expect(mention.intervention.result ?? "").toContain("r1-scout");
 
     // redirect：改方向之后负责人交新版本计划，直接接着做（不再等确认）。
+    await quiet();
     const redirect = await swarm.createIntervention(f.account, runId, {
       kind: "redirect",
       text: "只看相同总 token 预算下的比较。",
@@ -1688,6 +1699,766 @@ it("E1：分歧卡驳回（按有争议写入）在同一事务里收尾，运�
     );
     expect(["approved", "rejected"]).toContain(String(approval.rows[0]?.state));
   } finally {
+    await f.close();
+  }
+}, 120_000);
+
+// ── 第二批：共用感知 / 机械质检 / 双路径签核定向用例 ─────────────────
+
+async function setupV2Sensing(options: {
+  preflight?: SensingBusDeps["preflight"];
+  geo?: SensingBusDeps["geo"];
+} = {}) {
+  const f = await kernelFixture();
+  const home = mkdtempSync(join(tmpdir(), "swarm-sensing-"));
+  configureDocumentStore({ database: f.db, kernelHome: home });
+  const runId = f.run;
+  const dossierId = f.dossier;
+  const contract = {
+    version: 2,
+    question: "核查论文介绍页与代码来源",
+    mode: "audit",
+    targets: [{ targetId: "M17", label: "微积分讲义" }],
+    coverageDimensions: [{ id: "original", label: "原件", minVerified: 1 }],
+    assetRequirements: [],
+    budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 5 },
+    deliverySchema: { type: "object" },
+  };
+  await f.admin.query(
+    `insert into swarm_run(account_id,run_id,dossier_id,question,state,round,plan_version,
+       limit_rounds,limit_minutes,active_ms,driver_version,contract,lead_session,started_at)
+     values($1,$2,$3,$4,'running',1,1,4,30,0,2,$5,'sess-lead',now())`,
+    [f.account, runId, dossierId, contract.question, JSON.stringify(contract)],
+  );
+  const web = {
+    providerHost: "api.deepseek.com",
+    execute: async () => ({
+      ok: false,
+      status: 503,
+      code: "WEB_PROVIDER_ERROR",
+      message: "test stub",
+      body: {},
+      targetOrigin: null,
+      queries: [],
+    }),
+    search: async () => ({
+      ok: false,
+      status: 503,
+      code: "WEB_PROVIDER_ERROR",
+      message: "test stub",
+      body: {},
+      targetOrigin: null,
+      queries: [],
+    }),
+    fetch: async () => ({
+      ok: false,
+      status: 503,
+      code: "WEB_PROVIDER_ERROR",
+      message: "test stub",
+      body: {},
+      targetOrigin: null,
+      queries: [],
+    }),
+  } as unknown as SensingBusDeps["web"];
+  const bus = createSensingBus(
+    {
+      database: f.db,
+      web,
+      ...(options.preflight ? { preflight: options.preflight } : {}),
+      ...(options.geo ? { geo: options.geo } : {}),
+    },
+    {
+      account: f.account,
+      dossier: dossierId,
+      run: runId,
+      member: "lead",
+      role: "lead",
+      sessionId: "sess-lead",
+    },
+  );
+  const stubKernel = {
+    submit: async (_account: string, run: string) => ({ runId: run, sessionId: "ds-quiet", resume: false }),
+    isLive: () => false,
+    queuePrompt: async () => ({ ok: false as const, reason: "unused" }),
+    cancel: async () => "cancelled" as const,
+  };
+  const swarm = new SwarmService({
+    db: f.db,
+    kernel: stubKernel as never,
+    model: "deepseek-v4-flash",
+    sensingBus: bus,
+  });
+  for (const [refId, role, routeId, sessionId] of [
+    ["r1-scout", "researcher", "r1", "sess-r1"],
+    ["critic", "critic", null, "sess-critic"],
+    ["verifier", "verifier", null, "sess-verifier"],
+  ] as const) {
+    await swarm.registerMeta(f.account, runId, {
+      kind: "member",
+      refId,
+      data: { role, label: refId, ...(routeId ? { routeId } : {}), sessionId },
+    });
+  }
+  return { f, swarm, bus, runId, dossierId, home };
+}
+
+it("第二批 Preflight：URL 精确匹配拦 unseen_url，介绍页 hub_only 退回已抽深链候选", async () => {
+  const { f, swarm, runId, home } = await setupV2Sensing();
+  try {
+    await storeDocument({
+      account: f.account,
+      runId,
+      url: "https://example.com/paper",
+      finalUrl: "https://example.com/paper",
+      title: "论文正文页",
+      pageType: "article",
+      markdown: "# 摘要\n\n这是论文正文页的摘要与结果。\n\n## 结论\n\n同预算下收益趋平。\n",
+      httpStatus: 200,
+    });
+    await storeDocument({
+      account: f.account,
+      runId,
+      url: "https://example.com/intro",
+      finalUrl: "https://example.com/intro",
+      title: "论文介绍页目录",
+      pageType: "hub_index",
+      markdown: "# 目录\n\n这是论文介绍页，只列原文入口。\n",
+      httpStatus: 200,
+      candidates: [
+        {
+          id: "deep-1",
+          kind: "link",
+          url: "https://example.com/deep/paper.pdf",
+          title: "原文 PDF",
+        },
+      ],
+    });
+
+    const exact = await swarm.probeAsset(f.account, runId, {
+      kind: "url",
+      url: "https://example.com/paper",
+    });
+    expect(exact.passed).toBe(true);
+
+    // 同站不同路径不授权。
+    const unseen = await swarm.probeAsset(f.account, runId, {
+      kind: "url",
+      url: "https://example.com/other",
+    });
+    expect(unseen).toMatchObject({ passed: false, reason: "unseen_url" });
+
+    const unseenSubmit = await swarm
+      .submitResearch(f.account, runId, {
+        kind: "claim",
+        submissionId: "unseen-url-submit",
+        member: "r1-scout",
+        claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
+        evidence: [
+          {
+            source: { kind: "web", title: "未授权路径", ref: "https://example.com/other" },
+            locator: { section: "摘要", quote: "收益趋平" },
+            access: "full_text",
+            how: "抓取页面",
+          },
+        ],
+      })
+      .then(() => null, (error) => error);
+    expect(unseenSubmit).toMatchObject({ code: "unseen_url", status: 422 });
+
+    // 介绍页佐证不了原文/直链：退回已抽出的深链候选。
+    const hub = await swarm.probeAsset(f.account, runId, {
+      kind: "url",
+      url: "https://example.com/intro",
+    });
+    expect(hub).toMatchObject({ passed: false, reason: "hub_only" });
+    expect(hub.candidates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "deep-1", url: "https://example.com/deep/paper.pdf" }),
+      ]),
+    );
+
+    const hubSubmit = await swarm
+      .submitResearch(f.account, runId, {
+        kind: "claim",
+        submissionId: "hub-url-submit",
+        member: "r1-scout",
+        claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
+        evidence: [
+          {
+            source: { kind: "web", title: "论文介绍页", ref: "https://example.com/intro" },
+            locator: { section: "目录", quote: "原文见链接" },
+            access: "full_text",
+            how: "抓取页面",
+          },
+        ],
+      })
+      .then(() => null, (error) => error);
+    expect(hubSubmit).toMatchObject({ code: "hub_only", status: 422 });
+    expect(hubSubmit.extra?.candidates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "deep-1", url: "https://example.com/deep/paper.pdf" }),
+      ]),
+    );
+
+    // 精确可见的正文页证据仍可正常提交。
+    const okSubmit = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "exact-url-submit",
+      member: "r1-scout",
+      claim: { text: "同预算下 agent 数超过 4 之后收益趋于平坦。", basis: "checked_fact" },
+      evidence: [
+        {
+          source: { kind: "web", title: "论文正文页", ref: "https://example.com/paper" },
+          locator: { section: "摘要", quote: "收益趋平" },
+          access: "full_text",
+          how: "抓取页面",
+        },
+      ],
+    });
+    expect(okSubmit.claimIds).toHaveLength(1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await f.close();
+  }
+}, 120_000);
+
+it("第二批 Preflight：六类探针真失败原因落库（内存字节 + 注入 transport，不连外网）", async () => {
+  const geoHit = {
+    name: "白川桥",
+    address: "某路 1 号",
+    at: [116.3912, 39.9073] as [number, number],
+    source: { name: "高德", url: "https://lbs.amap.com/", fetchedAt: "2026-12-16T00:00:00Z" },
+    provider: "amap" as const,
+    poiId: "B0FF001",
+    rawAt: wgs84ToGcj02([116.3912, 39.9073]),
+    rawCrs: "GCJ-02" as const,
+    coordinateSystem: "WGS84" as const,
+    wgs84: [116.3912, 39.9073] as [number, number],
+    coordinateNote: "amap 原始坐标为 GCJ-02，已在宿主机换算为 WGS84；返回的 at / geometry 均为 WGS84。",
+    queriedAt: "2026-12-16T00:00:00Z",
+  };
+  const { f, swarm, bus, runId, home } = await setupV2Sensing({
+    geo: { searchPlaces: async () => [geoHit] },
+    preflight: {
+      fetch: async (url) => {
+        if (url.startsWith("https://api.github.com/repos/example/missing")) {
+          return {
+            status: 404,
+            headers: { "content-type": "application/json" },
+            bytes: Buffer.from(JSON.stringify({ message: "Not Found" })),
+            finalUrl: url,
+            chain: [{ url, status: 404 }],
+          };
+        }
+        throw new Error(`unexpected network in test: ${url}`);
+      },
+      runCommand: async (file) => {
+        if (file === "yt-dlp") {
+          return {
+            stdout: JSON.stringify({
+              id: "BV1xx411c7mD",
+              title: "没有字幕的视频",
+              subtitles: {},
+              automatic_captions: {},
+            }),
+            stderr: "",
+          };
+        }
+        throw new Error(`unexpected command in test: ${file}`);
+      },
+      storeAsset: async (_account, _runId, bytes, opts) => ({
+        hash: createHash("sha256").update(bytes).digest("hex"),
+        storageKey: "test/" + createHash("sha256").update(bytes).digest("hex").slice(0, 16) + "." + (opts?.ext ?? "bin"),
+        mimeType: opts?.mimeType ?? "application/octet-stream",
+        bytes: bytes.length,
+      }),
+    },
+  });
+  try {
+    const failures: Array<{ kind: string; input: Record<string, unknown>; reason: string }> = [
+      {
+        kind: "url",
+        input: { kind: "url", url: "https://example.com/never-seen" },
+        reason: "unseen_url",
+      },
+      {
+        kind: "direct_pdf",
+        input: {
+          kind: "direct_pdf",
+          fieldPath: "materials[0]",
+          bytes: Buffer.from("<!doctype html><html><body>not a pdf</body></html>", "utf8"),
+          allowNetwork: false,
+        },
+        reason: "html_instead_of_pdf",
+      },
+      {
+        kind: "git_repo",
+        input: { kind: "git_repo", url: "https://github.com/example/missing" },
+        reason: "not_repository",
+      },
+      {
+        kind: "captioned_video",
+        input: {
+          kind: "captioned_video",
+          url: "https://www.bilibili.com/video/BV1xx411c7mD",
+        },
+        reason: "captions_missing",
+      },
+      {
+        kind: "high_res_image",
+        input: {
+          kind: "high_res_image",
+          fieldPath: "materials[1]",
+          bytes: await sharp({
+            create: { width: 32, height: 32, channels: 3, background: { r: 10, g: 20, b: 30 } },
+          })
+            .png()
+            .toBuffer(),
+          minWidth: 1600,
+          minHeight: 1600,
+        },
+        reason: "resolution_too_low",
+      },
+      {
+        kind: "geo_point",
+        input: {
+          kind: "geo_point",
+          coordinates: [116.3912, 39.9073],
+          targetName: "白川桥",
+        },
+        reason: "missing_geo_receipt",
+      },
+    ];
+    for (const failure of failures) {
+      const result = await swarm.probeAsset(f.account, runId, failure.input);
+      expect(result, failure.kind).toMatchObject({
+        passed: false,
+        reason: failure.reason,
+      });
+    }
+
+    // 真实 provider 回执可校对坐标；手填偏到上海 → coordinate_mismatch。
+    const places = await bus.geoPlaces({
+      q: "白川桥",
+      near: [116.3912, 39.9073],
+      timezone: "Asia/Shanghai",
+    });
+    expect(places.results[0]).toMatchObject({
+      provider: "amap",
+      poiId: "B0FF001",
+      coordinateSystem: "WGS84",
+      rawCrs: "GCJ-02",
+    });
+    expect(places.candidates[0]).toMatchObject({
+      poiId: "B0FF001",
+      provider: "amap",
+      coordinateSystem: "WGS84",
+    });
+    const mismatch = await swarm.probeAsset(f.account, runId, {
+      kind: "geo_point",
+      placeReceiptId: places.receiptId,
+      coordinates: [121.4737, 31.2304],
+      targetName: "白川桥",
+    });
+    expect(mismatch).toMatchObject({ passed: false, reason: "coordinate_mismatch" });
+    const matched = await swarm.probeAsset(f.account, runId, {
+      kind: "geo_point",
+      placeReceiptId: places.receiptId,
+      coordinates: [116.3912, 39.9073],
+      targetName: "白川桥",
+    });
+    expect(matched.passed).toBe(true);
+
+    const probes = await f.admin.query(
+      "select passed, reason from swarm_probe where run_id=$1",
+      [runId],
+    );
+    const reasons = probes.rows.map((row) => String(row.reason));
+    for (const expected of [
+      "unseen_url",
+      "html_instead_of_pdf",
+      "not_repository",
+      "captions_missing",
+      "resolution_too_low",
+      "missing_geo_receipt",
+      "coordinate_mismatch",
+    ])
+      expect(reasons).toContain(expected);
+    expect(probes.rows.filter((row) => row.passed === false).length).toBeGreaterThanOrEqual(7);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await f.close();
+  }
+}, 120_000);
+
+it("第二批签核：v2 双路径门禁、本人读取回执与改版失效旧签核", async () => {
+  const { f, swarm, runId, home } = await setupV2Sensing();
+  try {
+    const claimText = "同预算下 agent 数超过 4 之后质量趋于平坦。";
+    const evidence1 = evidenceOf("arXiv:2401.00071", "Table 7", "flat after 4");
+    const window1 = { from: "2026-01-01T00:00:00Z", to: "2026-12-31T23:59:59Z", reason: "2026 年口径" };
+    const submitted = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "v2-sign-1",
+      member: "r1-scout",
+      claim: {
+        text: claimText,
+        basis: "checked_fact",
+        scope: "同预算比较",
+        validWindow: window1,
+      },
+      evidence: [evidence1],
+    });
+    const claimId = submitted.claimIds[0];
+    const evidenceId = submitted.evidenceIds[0];
+
+    const verifyInput = (receipt?: string) => ({
+      member: "verifier",
+      claimId,
+      kind: "verify" as const,
+      verdict: "verified" as const,
+      reason: "回原文 Table 7 逐字核对，同预算下确实在 4 之后持平。",
+      evidence: [evidenceOf("arXiv:2401.00071", "Table 7", "flat after 4")],
+      readCompleteness: "full" as const,
+      ...(receipt ? { readReceipt: receipt } : {}),
+    });
+
+    // 1) 没有 Critic 审阅：Verifier 不能直接签 verified。
+    await expect(swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"))).rejects.toMatchObject({
+      code: "VERIFY_NEEDS_CRITIC",
+    });
+
+    // 2) Critic 有理由审阅通过。
+    const cleared = await swarm.reviewResearch(f.account, runId, {
+      member: "critic",
+      claimId,
+      kind: "refute",
+      verdict: "rejected",
+      outcome: "cleared",
+      reason: "查了反例与转引链，没有找到能推翻 Table 7 的证据，审阅通过。",
+      evidenceIds: [evidenceId],
+    });
+    expect(cleared.review).toMatchObject({ claimVersion: 1, outcome: "cleared" });
+
+    // 3) 缺本人读取回执：拒签。
+    await expect(swarm.reviewResearch(f.account, runId, verifyInput())).rejects.toMatchObject({
+      code: "VERIFY_RECEIPT_REQUIRED",
+    });
+
+    // 4) 回执属于别人 / 只有机械探针：都不算本人实际打开原件。
+    await f.admin.query(
+      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
+       values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [f.account, runId, "critic-read-1", "critic", "web_fetch", "critic-read", JSON.stringify({ ok: true })],
+    );
+    await expect(
+      swarm.reviewResearch(f.account, runId, verifyInput("critic-read-1")),
+    ).rejects.toMatchObject({ code: "VERIFY_RECEIPT_FOREIGN" });
+    await f.admin.query(
+      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
+       values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [f.account, runId, "verifier-probe-1", "verifier", "probe_asset", "verifier-probe", JSON.stringify({ ok: true })],
+    );
+    await expect(
+      swarm.reviewResearch(f.account, runId, verifyInput("verifier-probe-1")),
+    ).rejects.toMatchObject({ code: "VERIFY_RECEIPT_REQUIRED" });
+
+    // 5) Critic 审过 + Verifier 持本人读取回执 → verified。
+    await f.admin.query(
+      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
+       values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [f.account, runId, "verifier-read-1", "verifier", "web_fetch", "verifier-read-1", JSON.stringify({ ok: true })],
+    );
+    const verified = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"));
+    expect(verified.claim.status).toBe("verified");
+    expect(verified.review).toMatchObject({
+      claimVersion: 1,
+      verdict: "verified",
+      outcome: "verified",
+      readReceipt: "verifier-read-1",
+    });
+    let snapshot = await swarm.snapshot(f.account, runId);
+    expect(snapshot.report?.verified).toContain(claimId);
+
+    // 6) 改 scope → 新版本，旧签核失效。
+    await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "v2-sign-2",
+      member: "r1-scout",
+      claim: {
+        claimId,
+        text: claimText,
+        basis: "checked_fact",
+        scope: "只看 2024 年以后同预算比较",
+        validWindow: window1,
+      },
+      evidence: [evidence1],
+    });
+    snapshot = await swarm.snapshot(f.account, runId);
+    let latest = snapshot.claims.find((claim) => claim.id === claimId)!;
+    expect(latest.version).toBe(2);
+    expect(latest.scope).toContain("2024");
+    expect(latest.status).toBe("candidate");
+    expect(snapshot.report?.verified ?? []).not.toContain(claimId);
+    // 旧版 Critic 审阅不覆盖 v2：同样拒签。
+    await expect(swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-1"))).rejects.toMatchObject({
+      code: "VERIFY_NEEDS_CRITIC",
+    });
+
+    // 新版重新走 Critic + Verifier 后可再次签核。
+    await swarm.reviewResearch(f.account, runId, {
+      member: "critic",
+      claimId,
+      kind: "refute",
+      verdict: "rejected",
+      outcome: "cleared",
+      reason: "收窄到 2024 年后复核，仍未发现反例，审阅通过。",
+      evidenceIds: [evidenceId],
+    });
+    await f.admin.query(
+      `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details)
+       values($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [f.account, runId, "verifier-read-2", "verifier", "doc_section", "verifier-read-2", JSON.stringify({ ok: true })],
+    );
+    const verified2 = await swarm.reviewResearch(f.account, runId, verifyInput("verifier-read-2"));
+    expect(verified2.claim.status).toBe("verified");
+
+    // 7) 改 validWindow → v3；再改证据 → v4；都回到候选并失效旧签核。
+    await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "v2-sign-3",
+      member: "r1-scout",
+      claim: {
+        claimId,
+        text: claimText,
+        basis: "checked_fact",
+        scope: "只看 2024 年以后同预算比较",
+        validWindow: { asOf: "2026-06-01T00:00:00Z", reason: "时效更新" },
+      },
+      evidence: [evidence1],
+    });
+    snapshot = await swarm.snapshot(f.account, runId);
+    latest = snapshot.claims.find((claim) => claim.id === claimId)!;
+    expect(latest.version).toBe(3);
+    expect(latest.validWindow).toMatchObject({ asOf: "2026-06-01T00:00:00Z" });
+    expect(latest.status).toBe("candidate");
+    expect(snapshot.report?.verified ?? []).not.toContain(claimId);
+
+    const evidence2 = evidenceOf("arXiv:2401.00072", "Table 8", "flat after 4 on new split");
+    const v4 = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "v2-sign-4",
+      member: "r1-scout",
+      claim: {
+        claimId,
+        text: claimText,
+        basis: "checked_fact",
+        scope: "只看 2024 年以后同预算比较",
+        validWindow: { asOf: "2026-06-01T00:00:00Z", reason: "时效更新" },
+      },
+      evidence: [evidence2],
+    });
+    snapshot = await swarm.snapshot(f.account, runId);
+    latest = snapshot.claims.find((claim) => claim.id === claimId)!;
+    expect(latest.version).toBe(4);
+    expect(latest.status).toBe("candidate");
+    expect(latest.evidenceIds).toEqual([v4.evidenceIds[0]]);
+    expect(snapshot.report?.verified ?? []).not.toContain(claimId);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await f.close();
+  }
+}, 120_000);
+
+it("第二批签核：Critic 提出反例时按 conflicting 保留冲突双方引用", async () => {
+  const { f, swarm, runId, home } = await setupV2Sensing();
+  try {
+    const authorEvidence = evidenceOf("arXiv:2401.00071", "Table 7", "flat after 4");
+    const submitted = await swarm.submitResearch(f.account, runId, {
+      kind: "claim",
+      submissionId: "conflict-claim-1",
+      member: "r1-scout",
+      claim: {
+        text: "同预算下 agent 数超过 4 之后质量趋于平坦。",
+        basis: "checked_fact",
+        scope: "同预算比较",
+        validWindow: { from: "2026-01-01T00:00:00Z" },
+      },
+      evidence: [authorEvidence],
+    });
+    const claimId = submitted.claimIds[0];
+    const authorEvidenceId = submitted.evidenceIds[0];
+    const counter = await swarm.submitResearch(f.account, runId, {
+      kind: "evidence",
+      submissionId: "conflict-counter-evidence",
+      member: "critic",
+      evidence: [evidenceOf("arXiv:2401.00073", "Table 9", "variance rises sharply after 4")],
+    });
+    const counterEvidenceId = counter.evidenceIds[0];
+
+    const refuted = await swarm.reviewResearch(f.account, runId, {
+      member: "critic",
+      claimId,
+      kind: "refute",
+      verdict: "upheld",
+      reason: "另一张表显示超过 4 后方差显著上升，与「趋于平坦」冲突。",
+      evidenceIds: [counterEvidenceId],
+      conflictRefs: [authorEvidenceId, counterEvidenceId],
+    });
+    expect(refuted.claim.status).toBe("disputed");
+    expect(refuted.review.outcome).toBe("conflicting");
+    expect(refuted.review.conflictRefs).toEqual([authorEvidenceId, counterEvidenceId]);
+
+    const snapshot = await swarm.snapshot(f.account, runId);
+    expect(snapshot.report?.disputed).toContain(claimId);
+    const storedEvidence = snapshot.evidence.filter((item) =>
+      [authorEvidenceId, counterEvidenceId].includes(item.id),
+    );
+    expect(storedEvidence).toHaveLength(2);
+    for (const item of storedEvidence) {
+      expect(item.source.title).toBeTruthy();
+      expect(item.locator?.section).toBeTruthy();
+      expect(item.locator?.quote).toBeTruthy();
+    }
+
+    // 短前缀（8 位 hex）查结论和证据不再报 Postgres uuid 语法 500；非法格式返回 400。
+    const byShortClaim = await swarm.queryResearch(f.account, runId, {
+      member: "lead",
+      claimId: claimId.slice(0, 8),
+      mode: "full",
+    });
+    expect(byShortClaim.claims[0]?.id).toBe(claimId);
+    await expect(
+      swarm.queryResearch(f.account, runId, {
+        member: "lead",
+        claimId: "not-a-uuid!",
+        mode: "full",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "INVALID_INPUT" });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await f.close();
+  }
+}, 120_000);
+
+
+
+it("第三批 Preflight：readable_webpage 受控实读、挑战/登录/正文阈值与标题偏移", async () => {
+  const pages: Record<string, { status: number; headers: Record<string, string>; bytes: Buffer }> = {
+    "https://example.com/ok": {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from(
+        "<html><head><title>测试网页</title></head><body><h1>中文标题 😀</h1><p>这是一段足够长的正文内容，用来验证网页正文清洗与标题字符偏移都按 UTF-16 计算。</p><h2>中文标题 😀</h2><p>重复标题按行区分，正文仍然超过最小字数要求。</p></body></html>",
+        "utf8",
+      ),
+    },
+    "https://example.com/short": {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body><h1>短</h1><p>太短</p></body></html>", "utf8"),
+    },
+    "https://example.com/captcha": {
+      status: 403,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body>请完成验证码验证后继续访问</body></html>", "utf8"),
+    },
+    "https://example.com/login": {
+      status: 401,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bytes: Buffer.from("<html><body>请登录后查看全文</body></html>", "utf8"),
+    },
+  };
+  const { f, swarm, runId, home } = await setupV2Sensing({
+    preflight: {
+      fetch: async (url) => {
+        const page = pages[url];
+        if (!page) throw new Error(`unexpected fetch ${url}`);
+        return {
+          status: page.status,
+          headers: page.headers,
+          bytes: page.bytes,
+          finalUrl: url,
+          chain: [{ url, status: page.status }],
+        };
+      },
+      storeAsset: async (_account, _runId, bytes, opts) => ({
+        hash: createHash("sha256").update(bytes).digest("hex"),
+        storageKey: "test/" + createHash("sha256").update(bytes).digest("hex").slice(0, 16) + "." + (opts?.ext ?? "bin"),
+        mimeType: opts?.mimeType ?? "application/octet-stream",
+        bytes: bytes.length,
+      }),
+    },
+  });
+  try {
+    const contractRow = await f.admin.query(
+      "select contract from swarm_run where account_id=$1 and run_id=$2",
+      [f.account, runId],
+    );
+    const contract = {
+      ...contractRow.rows[0].contract,
+      assetRequirements: [
+        { id: "web", kind: "readable_webpage", dimensionId: "original", minCount: 1, minChars: 20 },
+      ],
+    };
+    await f.admin.query(
+      "update swarm_run set contract=$3::jsonb where account_id=$1 and run_id=$2",
+      [f.account, runId, JSON.stringify(contract)],
+    );
+    const ok = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/ok",
+    });
+    expect(ok).toMatchObject({ passed: true });
+    const measurements = (ok as any).measurements;
+    expect(measurements.kind).toBe("readable_webpage");
+    expect(measurements.title).toBe("测试网页");
+    expect(measurements.charCount).toBeGreaterThanOrEqual(20);
+    const headings = measurements.headings as Array<any>;
+    expect(headings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ title: "中文标题 😀", level: 1 }),
+        expect.objectContaining({ title: "中文标题 😀", level: 2 }),
+      ]),
+    );
+    // 重复标题按行区分，字符偏移按最终 Markdown 的 UTF-16 单元递增。
+    expect(headings.length).toBeGreaterThanOrEqual(2);
+    expect(headings[0].charOffset).toBeGreaterThanOrEqual(0);
+    expect(headings[1].charOffset).toBeGreaterThan(headings[0].charOffset);
+    expect(headings[0].line).not.toBe(headings[1].line);
+    // 落库的探针记录保留完整 ProbeFiles；工具返回体脱敏掉内部存储键。
+    const stored = await f.admin.query(
+      "select measurements from swarm_probe where account_id=$1 and run_id=$2 order by observed_at desc limit 1",
+      [f.account, runId],
+    );
+    const storedFiles = stored.rows[0]?.measurements?.files;
+    expect(storedFiles?.primary?.storageKey).toBeTruthy();
+    expect(storedFiles?.sidecars?.["content.md"]?.storageKey).toBeTruthy();
+    expect(storedFiles?.sidecars?.headings?.storageKey).toBeTruthy();
+    expect(measurements.files?.primary?.hash).toBe(storedFiles.primary.hash);
+    expect(measurements.files?.primary?.storageKey).toBeUndefined();
+
+    const short = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/short",
+    });
+    expect(short).toMatchObject({ passed: false, reason: "content_too_short" });
+    const captcha = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/captcha",
+    });
+    expect(captcha, JSON.stringify(captcha)).toMatchObject({ passed: false, reason: "captcha_blocked" });
+    const login = await swarm.probeAsset(f.account, runId, {
+      kind: "readable_webpage",
+      requirementId: "web",
+      url: "https://example.com/login",
+    });
+    expect(login).toMatchObject({ passed: false, reason: "login_required" });
+  } finally {
+    await rm(home, { recursive: true, force: true });
     await f.close();
   }
 }, 120_000);

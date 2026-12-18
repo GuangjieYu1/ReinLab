@@ -1,5 +1,10 @@
 /* MVP-3 视频面 */
 .cr.cw.lv { display:grid; grid-template-columns:minmax(220px,22%) minmax(0,1fr) var(--ad-w); height:100%; min-height:0; }
+/* 50：嵌入统一外壳时保留 3 栏，收窄左右辅助栏把最大宽度留给中间 3D 舞台（压过 ≤1279px 的两栏规则） */
+.cr.cw.lv[data-embedded] { grid-template-columns:minmax(150px, 185px) minmax(240px, 1fr) minmax(230px, 275px); }
+@media (max-width:1279px) {
+  .cr.cw.lv[data-embedded] { grid-template-columns:minmax(118px, 145px) minmax(240px, 1fr) minmax(210px, 240px); }
+}
 .lv-text { border-right:1px solid var(--rh-line); display:flex; flex-direction:column; min-height:0; background:var(--rh-white); }
 .lv-pick { padding:8px; gap:6px; flex-wrap:wrap; border-bottom:1px solid var(--rh-line); }
 .lv-pick select { font:400 12.5px var(--rh-f-ui); max-width:100%; }
@@ -35,7 +40,11 @@
 .lv-shots b { font:600 12px var(--rh-f-mono); }
 .lv-shots small { font:400 10.5px var(--rh-f-mono); color:var(--rh-ink-4); }
 .lv-act { font:400 11.5px/1.4 var(--rh-f-ui); color:var(--rh-ink-2); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-.lv-stale { position:absolute; right:6px; top:6px; font:600 10.5px var(--rh-f-ui); background:#fff5d6; color:#8a5a00; padding:1px 5px; font-style:normal; }
+/* 50：依据旧了不再用刺眼黄标，改成卡片右下角一行浅灰小字 */
+.lv-stale { position:absolute; right:6px; top:6px; font:400 10px/1.5 var(--rh-f-ui); background:var(--rh-white); color:var(--rh-ink-4); padding:0 4px; border:1px solid var(--rh-line-2); font-style:normal; letter-spacing:.02em; opacity:.9; }
+/* 50：预演进度非 0 时的滑杆解锁提示 */
+.lv-lockhint { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; margin:0 0 2px; padding:4px 8px; border:1px solid var(--rh-line); border-left:3px solid var(--rh-line); background:var(--rh-paper); font:400 11.5px/1.5 var(--rh-f-ui); color:var(--rh-ink-3); }
+.lv-lockhint .cw-link { font-weight:600; color:var(--rh-ink); }
 .lv-none { color:var(--rh-ink-4); font:400 12px var(--rh-f-ui); padding:12px; }
 .lv-side { min-height:0; }
 .lv-detail h3 { font-size:14px; line-height:1.5; }
@@ -145,3 +154,41 @@
 .lv-refstyle input:focus { outline:none; border-color:var(--rh-accent); }
 .lv-inframe { flex:0 0 auto; font:600 10px/1.5 var(--rh-f-ui); font-style:normal; padding:0 5px; background:#1f3a30; color:var(--rh-white); }
 .lv-inframe[data-off] { background:var(--rh-paper); color:var(--rh-ink-4); box-shadow:inset 0 0 0 1px var(--rh-line); }
+
+
+/* ── PRD 53 §3：03 分镜「导演主舞台」大瘦身（默认单栏舞台 + 互斥抽屉 + 单行工具栏 + 三态主画面） ── */
+.cr.cw.lv[data-embedded][data-drawer="none"] { grid-template-columns:minmax(0,1fr); }
+.cr.cw.lv[data-embedded][data-drawer="script"] { grid-template-columns:minmax(180px, 240px) minmax(0,1fr); }
+.cr.cw.lv[data-embedded][data-drawer="inspector"] { grid-template-columns:minmax(0,1fr) minmax(250px, 300px); }
+.lv-text[hidden], .lv-side[hidden] { display:none; }
+.lv-drawer-close { margin-left:auto; font-size:11.5px; }
+.lv-bar { flex-wrap:nowrap; gap:6px; padding:6px 8px; overflow:visible; }
+.lv-place-sel { max-width:168px; min-width:92px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
+.lv-bar .rh-btn { padding:4px 8px; white-space:nowrap; }
+.lv-pill[aria-pressed="true"] { background:var(--rh-ink); color:var(--rh-paper); }
+.lv-blender-tag { font:600 10.5px/1.3 var(--rh-f-mono); padding:2px 6px; background:var(--rh-paper); border:1px solid var(--rh-line); color:var(--rh-ink-2); white-space:nowrap; }
+.lv-more { position:relative; }
+.lv-more-menu { position:absolute; right:0; top:calc(100% + 4px); min-width:176px; background:var(--rh-white); border:1px solid var(--rh-ink); box-shadow:4px 4px 0 rgba(0,0,0,.18); z-index:30; display:flex; flex-direction:column; padding:4px 0; }
+.lv-more-menu button, .lv-more-menu a { text-align:left; border:0; background:transparent; padding:7px 12px; font:500 12.5px var(--rh-f-ui); color:var(--rh-ink); text-decoration:none; cursor:pointer; }
+.lv-more-menu button:hover:not(:disabled), .lv-more-menu a:hover { background:var(--rh-paper); }
+.lv-more-menu button:disabled { color:var(--rh-ink-4); cursor:not-allowed; }
+.lv-stage-modes { position:absolute; right:10px; top:10px; z-index:12; display:flex; border:1px solid rgba(255,255,255,.28); background:rgba(13,11,14,.78); backdrop-filter:blur(6px); }
+.lv-stage-modes button { border:0; background:transparent; color:#d8d4cc; padding:4px 10px; font:500 11.5px var(--rh-f-ui); cursor:pointer; }
+.lv-stage-modes button[aria-pressed="true"] { background:var(--rh-accent); color:#fff; }
+.lv-stage-modes button:disabled { opacity:.42; cursor:not-allowed; }
+.lv-vid-overlay { position:absolute; inset:0; z-index:8; background:#09090b; display:flex; align-items:center; justify-content:center; }
+.lv-vid-overlay video { width:100%; height:100%; object-fit:contain; display:block; }
+.lv-shots li { position:relative; }
+.lv-shot-tune { position:absolute; right:5px; bottom:5px; border:1px solid var(--rh-line); background:var(--rh-white); padding:1px 6px; font:500 10.5px var(--rh-f-ui); color:var(--rh-ink-2); cursor:pointer; opacity:.85; }
+.lv-shot-tune:hover { border-color:var(--rh-ink); color:var(--rh-ink); opacity:1; }
+@media (max-width:1279px) {
+  .cr.cw.lv[data-embedded][data-drawer="script"] { grid-template-columns:minmax(160px, 210px) minmax(0,1fr); }
+  .cr.cw.lv[data-embedded][data-drawer="inspector"] { grid-template-columns:minmax(0,1fr) minmax(220px, 260px); }
+  .lv-place-sel { max-width:120px; }
+}
+
+.lv-bar { flex-wrap:wrap; row-gap:4px; }
+.lv-scrub { width:92px; flex:0 1 92px; }
+@media (max-width:1279px) {
+  .lv-blender-tag { display:none; }
+}

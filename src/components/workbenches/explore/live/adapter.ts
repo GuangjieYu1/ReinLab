@@ -6,6 +6,15 @@ import type {
   AppliedOp, Basemap, CanvasObject, ExplorePlan, LngLat, Op, PendingChange, PlanUsage, Profile,
   RefImage, Source, Viewport, WeatherSuggestion, WeatherView,
 } from '../../../../../packages/contracts/src/explore';
+import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
+
+/** 探索台的“我正在看什么”（随消息发给内核，注入到这一轮上下文）。 */
+export type ExploreViewing = {
+  face: 'plan' | 'spot' | 'field' | 'review';
+  ref?: { kind: 'stop' | 'day' | 'book'; id: string; label: string; version?: number };
+  mapView?: [number, number, number, number];
+  timeLabel?: string;
+};
 
 export type ExploreSnapshot = {
   plan: ExplorePlan; canvas: CanvasObject[]; refs: RefImage[];
@@ -24,6 +33,30 @@ export type MapConfig = {
   outOfScope?: string[];                                      // 第一版不做的（卫星、等高线）：页面直接不显示
 };
 
+export type ProbePlace = { name: string; at: LngLat; address?: string; addedAt?: number };
+export type ProbeLeg = {
+  fromName: string;
+  toName: string;
+  mode: string;
+  distanceM: number | null;
+  durationMin: number | null;
+  geometry?: LngLat[] | null;
+};
+export type ProbeOverlay = {
+  runId: string;
+  places: ProbePlace[];
+  route: {
+    mode: string;
+    points: { name: string; at: LngLat }[];
+    legs: ProbeLeg[];
+    totalDistanceM: number;
+    totalDurationMin: number;
+    startedAt: number;
+  } | null;
+  lastLabel?: string;
+  statusHead?: string;
+};
+
 /** 服务端推来的探索事件（契约第 4 节）。 */
 export type ExploreEvent =
   | { type: 'explore.op'; dossierId: string; revision: number; applied: AppliedOp[] }
@@ -37,7 +70,23 @@ export type ExploreEvent =
   | { type: 'explore.clock'; dossierId: string; groupId: string; status: CameraGroup['status'] }
   | { type: 'explore.review'; dossierId: string; part: 'comparison' | 'travelogue' | 'picks' }
   | { type: 'explore.light'; dossierId: string; stopId: string; version: number }
-  | { type: 'explore.scene'; dossierId: string; stopId: string; sceneId: string; status: string };
+  | { type: 'explore.refs'; dossierId: string }
+  | { type: 'explore.scene'; dossierId: string; stopId: string; sceneId: string; status: string }
+  | {
+      type: 'explore.probe';
+      dossierId: string;
+      runId: string;
+      phase: 'place' | 'route' | 'status';
+      query?: string;
+      label?: string;
+      detail?: string;
+      place?: ProbePlace;
+      mode?: string;
+      points?: { name: string; at: LngLat }[];
+      legs?: ProbeLeg[];
+      totalDistanceM?: number;
+      totalDurationMin?: number;
+    };
 
 /** 右侧对话里的一条。卡片按 id 引用计划里的对象，不在消息里复制一份。 */
 export type ChatItem =
@@ -57,7 +106,8 @@ export type ChatItem =
 
 export type ChatSession = {
   load(): Promise<void>;
-  send(text: string, refIds?: string[]): Promise<void>;
+  /** viewing：这一句随带的“正在看”；用户可在输入框上方关掉。 */
+  send(text: string, refIds?: string[], viewing?: ExploreViewing): Promise<void>;
   stop(): void;
 };
 
@@ -95,13 +145,16 @@ export interface ExploreAdapter {
   fieldEvents(): Promise<FieldEventRecord[]>;
   revision(rev: number): Promise<ExploreSnapshot>;   // 和 load() 同形状
   // ── 第二版：白模与楼影（第 2.6 节）──
-  scene(stopId: string): Promise<BuildingScene>;
+  scene(stopId: string, refresh?: boolean): Promise<BuildingScene>;
+  setBuildingHeight?(stopId: string, buildingId: string, input: { heightM?: number | null; levels?: number | null }): Promise<BuildingScene>;
   recomputeLight(stopId: string): Promise<void>;
   // ── 第二版：照片与回顾（第 2.3–2.5 节）──
   review: ReviewApi;
   /** ReinLab 服务可不可达（离线判断用，和互联网分开）。 */
   ping(): Promise<boolean>;
   chat(on: (items: ChatItem[], busy: boolean) => void): ChatSession;
+  /** / 命令清单（探索台）；没有这个能力的适配器（内存预览）不提供。 */
+  commands?(): Promise<KernelCommand[]>;
 }
 
 // ── 第二版回顾 ──

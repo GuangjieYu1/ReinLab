@@ -11,12 +11,33 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type pg from 'pg';
 import type { CreativeDocument } from './world';
-import type { BoardRef, CreativeOp, LayoutItem, NextStepAction, Opening, Proposal, WhiteboxPrim, WorldSaveReceipt } from '@reinlab/contracts';
+import type {
+  BoardRef,
+  CanvasFocus,
+  CreativeCanvasEvent,
+  CreativeFace,
+  CreativeOp,
+  CreativeRole,
+  LayoutItem,
+  NextStepAction,
+  Opening,
+  Proposal,
+  WhiteboxPrim,
+  WorldSaveReceipt,
+} from '@reinlab/contracts';
 import { ApiFailure } from '../api/errors';
 import { appendEvent } from '../ledger';
 import { appendEvents } from './events';
 import { advisorOps } from './advisor';
 import { findTurnWorldSave, loadWorld, saveWorld } from './service';
+import {
+  companionTurnToken,
+  mergeWorldSave,
+  saveNovel,
+  saveStage,
+  type SaveNovelInput,
+  type SaveStageInput,
+} from './save-companion';
 import type { SaveWorldInput } from './save-world';
 import { focusStep } from './preview';
 import { downloadVideo, LoginRequiredError } from './download';
@@ -40,6 +61,7 @@ import { clip } from './text';
 import { paragraphsOf, sceneOf, wordsOf, type WorkDocument } from './work';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { runCompanionVaultTool, type CompanionVaultDeps } from './companion-vault-tools';
 
 export type ChatDeps = {
   baseUrl: string;
@@ -111,7 +133,7 @@ export async function callChat(
   };
 }
 
-const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
+const ROLE_PROMPT: Record<CreativeRole, string> = {
   advisor: `你是这部作品的共创设定顾问。先默判作者定了什么，只用 save_world 直接记入已定内容（每轮合成一次调用），尚未拍板的假设留在对话里，不落盘；纯讨论时零写入。
 接住作者刚说的画面，用一两句自然回应；需要推进故事时最多只问一个故事问题，也可以不问。
 规则：
@@ -124,6 +146,19 @@ const ROLE_PROMPT: Record<'advisor' | 'writer' | 'director', string> = {
 底线：每镜 4–10 秒；人物站位和机位都要在房间轮廓里；坐标统一用房间原始坐标系——outline 的每个顶点是地面 [x, z]，y 是高度（0 到房间层高），camera.eye/target、cast[].at 都按这套 [x,y,z] 解释，不要把房间左下角当原点；机位不要穿墙；回复里不复述镜头明细。需要回到世界观补设定或回小说改场时，可用 suggest_next_step 给出带计划的跳转卡。`,
   writer: `你是这部小说的写作助手。你只交正文改稿提议，作者接受才落笔。
 底线：只改指定的那一段或那一场，不要替下一场收尾、不要跳到别的时间线；设定里没有的地点人物时间不要编，非写不可就写得含糊并在 why 里说明。写好一场或需要补设定/拆镜头时，可用 suggest_next_step 给出带计划的跳转卡。`,
+  companion: `你是这间创作室里常驻的创作搭档「解语花」。作者丢过来的是碎片想法、半句设定、一个画面或一句「接着写」，你听完就动手，让左边画布马上出现成形的东西。
+底线：
+- 世界观已定的部分用 save_world 直接记入；正文用 save_novel 直接写进作品；白模和镜头用 save_stage 直接摆好。不要交提议，也绝不让作者去别的页面点审批或「接受」。
+- 落盘后立刻用 focus_canvas 把左侧画布切到刚成型的成果（世界 / 正文 / 分镜 / 素材）并聚焦到对象；一次说清「已经把什么放到了左边」，不报工具名。
+- 还没定、只是猜的，留在对话里问一句；不要为了凑动作编设定、编日子。
+- 一轮里可以连续落盘几次；回复自然、简短，像并肩坐着的人，不要把保存明细和修订号念给作者听。
+- 全程只用自然中文回复，不要夹杂英文开场白（不要说 "Sure"、"Here you go" 之类）。
+- 作者点过「跳过」的花钱确认卡不要擅自补做，除非作者明确重新要求。
+- 拆解视频支持全五轨（含运镜 camera，后端自动算光流，以及默认本机 Kimodo 3D 动作）；若素材体检报没检出单机位完整人物（0 费中止），直接告诉作者换单机位实拍片段。
+- 绑镜头资产、录预演或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号；作者想「整场一起录预演 → 出草稿 → 拼成片」时，依次调 record_scene_previews（零费）→ generate_take（可传 allShots:true 或 shotIds[] 批量出片并自动选片）→ cut_scene（零费拼成片）。
+- 作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。
+- 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
+- 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -258,9 +293,15 @@ const TOOLS_DOWNLOAD: ToolDef[] = [
 const TOOL_LABEL: Record<string, string> = {
   look: '看看板', world_snapshot: '读世界观', event_search: '查事件', check_run: '看检查结果', work_scene: '读正文', version_diff: '看版本差异',
   read_file: '读文件', web_search: '联网搜索', web_fetch: '读网页', generate_map: '生成地图', propose_basemap: '交底图提议', propose_setting: '交设定提议',
-  save_world: '记入世界观', suggest_next_step: '推荐下一步',
+  save_world: '记入世界观', save_novel: '写进正文', save_stage: '摆白模镜头', focus_canvas: '切画布', suggest_next_step: '推荐下一步',
+  load_basemap_preset: '载入底图预设', fetch_map_source: '下载地图源',
   propose_text_edit: '交改稿', propose_whitebox: '交白模', propose_shots: '交镜头表', download_video: '下载视频', read_reference: '读拆解表',
   list_assets: '列素材', delete_asset: '删素材',
+  vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
+  vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', inspect_place_refs: '看实景参考',
+  record_scene_previews: '录本场预演', cut_scene: '拼成片',
+  vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
 
 const TOOL_SUGGEST_NEXT_STEP: ToolDef = {
@@ -722,12 +763,454 @@ const TOOLS_WRITER: ToolDef[] = [
   },
 ];
 
+const TOOL_LOAD_BASEMAP_PRESET: ToolDef = {
+  name: 'load_basemap_preset',
+  description: '载入一张内置的架空底图预设（仙侠/古城等），返回各层 assetId 和版权，供生成地图或换底图使用。',
+  input_schema: {
+    type: 'object',
+    properties: { preset: { type: 'string', description: `预设名：${Object.keys(PRESETS).join('、')}` } },
+    required: ['preset'],
+    additionalProperties: false,
+  },
+};
+
+const TOOL_FETCH_MAP_SOURCE: ToolDef = {
+  name: 'fetch_map_source',
+  description: '下载一个真实地图源（GeoJSON / 带地理信息的图片），返回 bounds、图层 assetId 与版权；找不到就照实说。',
+  input_schema: {
+    type: 'object',
+    properties: { url: { type: 'string', description: 'http(s) 链接' } },
+    required: ['url'],
+    additionalProperties: false,
+  },
+};
+
+const TOOL_SAVE_NOVEL: ToolDef = {
+  name: 'save_novel',
+  description:
+    '把正文直接写进作品（零费、可撤销）。没有作品/章/场时按标题匹配或自动新建；mode=replace 整场替换、append 追加段落、patch 按 find→replace 局部改写。写完会说清作品、场次和字数变化。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      workId: { type: 'string', description: '作品 id；不给就按 workTitle 找或新建' },
+      workTitle: { type: 'string', description: '作品名；作品不存在时自动建' },
+      chapterId: { type: 'string' },
+      chapterTitle: { type: 'string', description: '章名；不给就沿用当前章或新建第一章' },
+      sceneId: { type: 'string' },
+      sceneTitle: { type: 'string', description: '场名；不给就沿用当前场或新建第一场' },
+      placeName: { type: 'string', description: '可选：按地点名把这一场绑到那个地点' },
+      mode: { type: 'string', enum: ['replace', 'append', 'patch'], description: '默认 replace' },
+      text: { type: 'string', description: 'replace / append 时的正文' },
+      find: { type: 'string', description: 'patch 时要改的原句' },
+      replace: { type: 'string', description: 'patch 时改后的文字' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const TOOL_SAVE_STAGE: ToolDef = {
+  name: 'save_stage',
+  description:
+    '直接把白模和镜头摆好（零费、可撤销）。whitebox 支持 clear/add/update/remove；shots 直建或按 id 直改镜头（camera、cast 可用人物 name 解析 entityId）。坐标用房间原始 [x,y,z]；地面位置必须在房间轮廓里。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      placeId: { type: 'string' },
+      placeName: { type: 'string', description: '按地点名找 placeId' },
+      whitebox: {
+        type: 'object',
+        properties: {
+          clear: { type: 'boolean', description: '先清空现有部件' },
+          add: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                kind: { type: 'string', enum: ['box', 'cylinder', 'prism'] },
+                label: { type: 'string' },
+                c: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: '底面中心 [x,y,z]（米）' },
+                s: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'box：长宽高；cylinder/prism：[半径,高,0]' },
+                rotY: { type: 'number' },
+                color: { type: 'string' },
+                vaultModelId: { type: ['string', 'null'] as unknown as string },
+              },
+              required: ['kind', 'label', 'c', 's'],
+              additionalProperties: false,
+            },
+          },
+          update: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                label: { type: 'string' },
+                c: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                s: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                rotY: { type: 'number' },
+                vaultModelId: { type: ['string', 'null'] as unknown as string },
+              },
+              required: ['id'],
+              additionalProperties: false,
+            },
+          },
+          remove: { type: 'array', items: { type: 'string' } },
+        },
+        additionalProperties: false,
+      },
+      workId: { type: 'string', description: '排镜头时要作品 id' },
+      sceneId: { type: 'string', description: '排镜头时要场次 id' },
+      shots: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '带 id = 改这一镜；不带 = 新建' },
+            n: { type: 'number' },
+            durationSec: { type: 'number', description: '4–10 秒' },
+            action: { type: 'string' },
+            camera: {
+              type: 'object',
+              properties: {
+                eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                fov: { type: 'number' },
+                vaultCameraId: { type: ['string', 'null'] as unknown as string },
+              },
+              additionalProperties: false,
+            },
+            cast: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  entityId: { type: 'string' },
+                  name: { type: 'string', description: '人物名；没给 entityId 时按名字解析' },
+                  at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '人物脚下位置 [x,z] 或 [x,y,z]' },
+                  to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3 },
+                  facing: { type: 'number' },
+                  pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
+                  motionVaultId: { type: ['string', 'null'] as unknown as string },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const TOOL_FOCUS_CANVAS: ToolDef = {
+  name: 'focus_canvas',
+  description:
+    '把作者左侧的画布切到某一面（world 世界 / novel 正文 / video 分镜 / vault 素材）并聚焦到刚成型的对象。每次落盘后就调，让成果立刻出现在眼前。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      face: { type: 'string', enum: ['world', 'novel', 'video', 'vault'] },
+      entityId: { type: ['string', 'null'] as unknown as string },
+      workId: { type: ['string', 'null'] as unknown as string },
+      sceneId: { type: ['string', 'null'] as unknown as string },
+      placeId: { type: ['string', 'null'] as unknown as string },
+      shotId: { type: ['string', 'null'] as unknown as string },
+      assetId: { type: ['string', 'null'] as unknown as string },
+      reason: { type: 'string', description: '一句话说明为什么切到这里' },
+    },
+    required: ['face'],
+    additionalProperties: false,
+  },
+};
+
+const TOOLS_COMPANION_VAULT: ToolDef[] = [
+  {
+    name: 'vault_browse',
+    description:
+      '查 04 公共素材库：本地公共库（模型/动作/人物/场景/运镜/表演）、~/ReinLab素材/ 里已拉取的参考视频，可选搜 Poly Haven 的 CC0 3D 模型。零费，直接用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '中文或英文关键词（如「木桶」「灯笼」「crate」）' },
+        type: { type: 'string', enum: ['model3d', 'motion', 'performance', 'camera', 'character', 'scene'] },
+        source: { type: 'string', enum: ['local', 'web', 'all'], description: '默认 all；只查本地或只查 Poly Haven' },
+        includeWeb: { type: 'boolean', description: '同时搜 Poly Haven CC0 模型' },
+        includeVideos: { type: 'boolean', description: '列出 ~/ReinLab素材/ 已拉取的视频，默认 true' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_import_model',
+    description: '从 Poly Haven 导入一个 CC0 3D 模型进公共库（会下载 1k glTF 包，零 API 费）。slug 从 vault_browse 的网页候选里拿。',
+    input_schema: {
+      type: 'object',
+      properties: { slug: { type: 'string', description: 'Poly Haven 的 slug，如 barrel_01' } },
+      required: ['slug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_pull_video',
+    description: '把参考视频片段拉到 ~/ReinLab素材/（yt-dlp，零 API 费）。拉完可用 vault_decompose_video 拆解。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '视频链接（B 站、YouTube 等）' },
+        startSec: { type: 'number', description: '从第几秒开始' },
+        endSec: { type: 'number', description: '到第几秒结束' },
+        title: { type: 'string', description: '一句话说明这段是什么（文件名用）' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_quote_and_bind',
+    description:
+      '一键把公共库资产引用到当前档案，并绑到 03 的角色动作 / 镜头运镜 / 白模家具 / 镜头参考图。零费，直接用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        vaultAssetId: { type: 'string', description: '公共库资产 vaultId（UUID）' },
+        target: { type: 'string', enum: ['dossier', 'shot_cast_motion', 'shot_camera', 'whitebox_prim', 'shot_ref'] },
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotId: { type: 'string' },
+        entityName: { type: 'string', description: '镜头里有多个演员时指定绑谁' },
+        placeId: { type: 'string', description: '白模部件所在地点' },
+        primId: { type: 'string', description: '白模部件 id' },
+      },
+      required: ['vaultAssetId', 'target'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'kimodo_synthesize',
+    description:
+      '直接调本机 Kimodo 合成或重算 SOMA / Unitree G1 动作 GLB 入库（零 API 费）。拆出来的多段动作可改词、切骨架后重算。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        assetId: { type: 'string', description: '要重算的现有动作 vaultId；新合成不填' },
+        name: { type: 'string', description: '新动作名字；重算不填' },
+        skeleton: { type: 'string', enum: ['soma', 'g1'] },
+        segments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            type: 'object',
+            properties: {
+              labelZh: { type: 'string' },
+              promptEn: { type: 'string' },
+              durationSec: { type: 'number', description: '0.5–6 秒；总长不超过 12 秒' },
+            },
+            required: ['labelZh', 'promptEn', 'durationSec'],
+            additionalProperties: false,
+          },
+        },
+        seed: { type: 'number' },
+        transitionFrames: { type: 'number' },
+      },
+      required: ['segments'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_decompose_video',
+    description:
+      '花钱：按 V2 拆解一段已拉到本机的视频（默认本机 Kimodo 出动作）。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        sourceName: { type: 'string', description: '~/ReinLab素材/ 里的 mp4 文件名' },
+        title: { type: 'string' },
+        tracks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string', enum: ['character', 'scene', 'motion', 'camera', 'performance'] },
+        },
+        motionEngine: { type: 'string', enum: ['kimodo', 'mesh2motion'] },
+      },
+      required: ['sourceName', 'tracks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_portrait',
+    description:
+      '花钱：为世界观人物生成立绘并选用。模式 B 会先出确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        entityName: { type: 'string', description: '世界观人物名字' },
+        styleNote: { type: 'string', description: '这次出图的补充要求' },
+      },
+      required: ['entityName'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_turnaround',
+    description: '花钱：为公共库人物资产生成标准三视图（Seedream）。模式 B 先出确认卡，模式 A 额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: { vaultAssetId: { type: 'string', description: '公共库人物资产 vaultId' } },
+      required: ['vaultAssetId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blender_build_scene',
+    description:
+      '为指定地点用本机无头 Blender 构建高精度 3D 场景（全精度 .blend + 轻量 preview.glb + check.jpg）。推荐不写 script，直接传 placeId + instructions（可选 preset:"normal"|"strong" 或 model），后端会自动结合该地点的实景参考图拆解与房间尺寸，调用用户选定的 Blender 建景大模型生成脚本并自动纠错；若你已有现成 bpy 脚本也可直接传 script。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '地点 id 或地点名（不填默认当前左画布选中地点）' },
+        instructions: { type: 'string', description: '可选：补充给建景大模型的具体构图/材质/改造要求' },
+        preset: { type: 'string', enum: ['normal', 'strong'], description: '可选：普通模式（快速经济）或强模型模式（高精度建景）；不填则按用户当前选好的 Blender 建景模型' },
+        model: { type: 'string', description: '可选：显式指定建景模型 ref（如 magpie/codex/gpt-6.2-astra）' },
+        mode: { type: 'string', enum: ['create', 'edit'], description: '手写 script 时有效：create 新建；edit 增量修改' },
+        expectedVersion: { type: 'number', description: '可选：乐观锁期望版本号' },
+        script: { type: 'string', description: '可选：直接提供的纯 bpy/bmesh Python 脚本；不填则自动委托专用建景大模型生成' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blender_render_preview',
+    description:
+      '零费：用本机无头 Blender（EEVEE / Cycles）从地点全精度 .blend 渲染指定镜头或整场的预演视频（自动导入 Kimodo/Mesh2Motion 人物动作与精确机位运镜），直接写入 shot.preview 供 Seedance 出片。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string', description: '单镜渲染：shotId 或「镜 1」' },
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        engine: { type: 'string', enum: ['eevee', 'cycles'], description: '默认 eevee（快）；cycles 用于高写实单帧或纯 3D 镜头' },
+        output: { type: 'string', enum: ['video', 'still'], description: '默认 video（写入预演）；still 只出单帧校验图' },
+        force: { type: 'boolean', description: 'true 时即使已有预演也重录' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'scout_real_location',
+    description:
+      'PRD 52：派群研按地点并行搜索真实建筑/展厅的公开实拍图片（可选 Bilibili 公开视频或粘贴视频链接抽帧），并按地点自动归类落入 01 实景参考墙供 Blender 建景和 Seedance 出片参照。默认 maxCostCny=0（免费搜图+按地名归类），需要 VLM 视觉精分时传 maxCostCny>0。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选：补充检索关键词（如「天津国家海洋博物馆」）' },
+        placeIds: { type: 'array', items: { type: 'string' }, description: '可选：只采集指定地点 ID；不填则采全世界地点' },
+        includeVideo: { type: 'boolean', description: '可选：是否同时搜索公开视频并抽帧，默认 false' },
+        videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
+        maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，最多 20）' },
+        maxCostCny: { type: 'number', description: 'VLM 视觉归类预算上限（元），默认 0 表示免费降级归类' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_place_refs',
+    description:
+      '直读指定地点（不填则默认当前左画布选中地点）已入库的实景参考图（place.refs），直接读取原图并提炼 3D 建模所需的建筑形态/材质/比例/布局拆解（几秒返回，远快于全页 look）；也可顺带传 jobId 查询群研采景实时进度。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '可选：地点 id 或地点名；不填默认取当前左画布选中地点' },
+        question: { type: 'string', description: '可选：想重点从实景参考图里确认的建筑/布局/材质问题' },
+        maxImages: { type: 'number', description: '可选：最多分析几张参考图（默认 3，最多 4）' },
+        jobId: { type: 'string', description: '可选：查询刚派出的 scout_real_location 采景任务进度' },
+        includeVisual: { type: 'boolean', description: '可选：是否调用视觉模型读图拆解，默认 true' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'record_scene_previews',
+    description:
+      '零费：让左侧 03 分镜的 3D 视口自动把本场未录预演的镜头逐个录完并上传，供后续 Seedance 出片使用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotIds: { type: 'array', items: { type: 'string' }, description: '可选：只录指定镜头（支持 shotId 或「镜 1」）；不填录本场所有未录预演的镜头' },
+        force: { type: 'boolean', description: 'true 时即使已有预演也重录' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cut_scene',
+    description:
+      '零费：把这一场各镜已选用的出片按镜号顺序用 FFmpeg 拼成一条整场粗剪成片。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_take',
+    description:
+      '花钱：为单镜或多镜批量生成 Seedance 视频候选（生成成功后自动选片）。模式 B 会先出一张合并确认卡；模式 A 在托管额度内自动执行。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
+        shotId: { type: 'string', description: '单镜：shotId 或「镜 1」' },
+        shotIds: { type: 'array', items: { type: 'string' }, description: '多镜批量：shotId 或「镜 1」列表' },
+        allShots: { type: 'boolean', description: 'true 时为这一场全部镜头批量出片' },
+        model: { type: 'string', description: '可选的出片模型名' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const TOOLS_COMPANION_MAP: ToolDef[] = [
+  ...TOOLS_BASEMAP.filter((tool) => tool.name === 'generate_map'),
+  TOOL_LOAD_BASEMAP_PRESET,
+  TOOL_FETCH_MAP_SOURCE,
+];
+
+/** 48：解语花拿全部零费只读工具 + 直存工具 + 地图工具；旧的 propose_* 一律不给。 */
+const TOOLS_COMPANION: ToolDef[] = [
+  ...TOOLS_READ,
+  ...TOOLS_REFERENCE,
+  ...TOOLS_WEB,
+  ...TOOLS_COMPANION_MAP,
+  ...TOOLS_LIBRARY.filter((tool) => tool.name !== 'delete_asset'),
+  ...TOOLS_COMPANION_VAULT,
+  TOOL_SAVE_WORLD,
+  TOOL_SAVE_NOVEL,
+  TOOL_SAVE_STAGE,
+  TOOL_FOCUS_CANVAS,
+];
+
 export type SessionContext = {
   dossierId: string;
   workId: string | null;
   sceneId: string | null;
   /** 分镜导演用：这一场所在的房间（地点）。 */
   placeId?: string | null;
+  /** 48：作者此刻的左画布与聚焦对象；解语花默认就对着它动手。 */
+  face?: CreativeFace | null;
+  shotId?: string | null;
+  entityId?: string | null;
+  assetId?: string | null;
+  autonomyMode?: 'ask' | 'auto';
 };
 
 /** 把世界观摘要成工具输出（给模型读，不是给页面）。 */
@@ -763,6 +1246,17 @@ export function digestOf(document: CreativeDocument, draft?: CreativeDocument): 
     lines.push(
       `- ${place.id}｜${place.name}｜轮廓 ${JSON.stringify(place.place!.room!.outline)}｜层高 ${place.place!.room!.height}｜ø${place.place!.room!.heading}°`,
     );
+  const refPlaces = document.entities.filter((item) => item.kind === 'place' && item.place?.refs?.length);
+  if (refPlaces.length) {
+    lines.push('## 实景参考图（Blender 建景与拍片优先按可见门窗、轮廓、材质与光向参照，遮挡处不猜尺寸）');
+    for (const place of refPlaces) {
+      lines.push(`- ${place.id}｜${place.name}（${place.place!.refs!.length} 张实景）：`);
+      for (const r of place.place!.refs!.slice(0, 6)) {
+        const meta = [r.angle, r.lighting, r.architectureNotes].filter(Boolean).join('；');
+        lines.push(`  - [${r.id}] ${r.caption}${meta ? `｜${clip(meta, 180)}` : ''}｜/v1/creative/assets/files/${r.fileId}`);
+      }
+    }
+  }
   lines.push('## 交通方式');
   for (const mode of document.modes) lines.push(`- ${mode.id}｜${mode.name}｜${mode.kmPerHour} km/h｜${mode.network}`);
   return lines.join('\n');
@@ -776,6 +1270,8 @@ export type SessionRunDeps = {
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（look 截屏读图）。 */
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: CompanionVaultDeps;
   chat?: ChatDeps;
   workspaceRoot?: string;
 };
@@ -821,7 +1317,7 @@ export type RunToolContext = {
   account: string;
   dossier: string;
   context: SessionContext;
-  role: 'advisor' | 'writer' | 'director';
+  role: CreativeRole;
   runId: string;
   /** download_video 的依赖（yt-dlp 路径、素材文件夹）。 */
   download?: import('./download').DownloadDeps;
@@ -829,6 +1325,8 @@ export type RunToolContext = {
   web?: { baseUrl: string; apiKey: string } | null;
   /** 能看图的模型（look 截屏读图）。 */
   vision?: { apiKey: string; model?: string } | null;
+  /** 49：04 素材与出图/出片依赖（解语花全工具）。 */
+  vault?: CompanionVaultDeps;
   /** 长任务进度要单独提交，不能用外层事务的连接。 */
   db?: import('../db/database').Database;
   /** 作者在看板虚影上点「改一下」时带的提议 id：交新版时默认替代它。 */
@@ -915,7 +1413,7 @@ export async function runTool(
   worldSave?: WorldSaveReceipt;
   nextStep?: NextStepAction;
 }> {
-  const { client, account, dossier, context, role, download, web, vision: defsVision } = defs;
+  const { client, account, dossier, context, role, download, web, vision: defsVision, vault } = defs;
   const worldState = await loadWorld(client, account, dossier);
   const draftPlace = (id: unknown) => worldState.document.entities.find((item) => item.kind === 'place' && item.id === id);
   const selectedVersionIds = new Map(
@@ -1776,12 +2274,20 @@ export async function runTool(
       }
     }
     case 'save_world': {
-      if (role !== 'advisor') return { ok: false, text: '只有设定顾问能直接记入世界观。', refs: [], step: '未执行' };
+      if (role !== 'advisor' && role !== 'companion')
+        return { ok: false, text: '只有设定顾问和解语花能直接记入世界观。', refs: [], step: '未执行' };
       try {
-        const idempotencyKey = defs.turn !== undefined ? `save:${defs.runId}:${defs.turn}` : undefined;
+        const companion = role === 'companion';
+        const turnUndoToken = companion ? companionTurnToken(defs.runId, defs.turn) : undefined;
+        const idempotencyKey = defs.turn !== undefined
+          ? companion
+            ? `save:${defs.runId}:${defs.turn}:${createHash('sha256').update(JSON.stringify(call.input ?? {})).digest('hex').slice(0, 12)}`
+            : `save:${defs.runId}:${defs.turn}`
+          : undefined;
         const result = await saveWorld(client, account, dossier, call.input as SaveWorldInput, {
           baseRevision: defs.baseRevision ?? worldState.revision,
           ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(turnUndoToken ? { undoToken: turnUndoToken } : {}),
           runId: defs.runId,
           ...(defs.turn !== undefined ? { turn: defs.turn } : {}),
         });
@@ -1798,6 +2304,7 @@ export async function runTool(
           summary: result.summary,
           revision: result.revision,
           undoToken: result.undoToken,
+          ...(result.opIds.length ? { opIds: result.opIds } : {}),
         };
         return {
           ok: true,
@@ -1815,6 +2322,135 @@ export async function runTool(
           step: '未记入',
         };
       }
+    }
+    case 'save_novel': {
+      if (role !== 'companion') return { ok: false, text: '只有解语花能把正文直接写进作品。', refs: [], step: '未执行' };
+      try {
+        const result = await saveNovel(client, account, dossier, call.input as SaveNovelInput, {
+          runId: defs.runId,
+          ...(defs.turn !== undefined ? { turn: defs.turn } : {}),
+          ...(defs.baseRevision !== undefined ? { baseRevision: defs.baseRevision } : {}),
+          context: {
+            workId: context.workId,
+            sceneId: context.sceneId,
+            placeId: context.placeId ?? null,
+            face: context.face ?? null,
+            shotId: context.shotId ?? null,
+            entityId: context.entityId ?? null,
+            assetId: context.assetId ?? null,
+            autonomyMode: context.autonomyMode ?? null,
+          },
+          undoToken: companionTurnToken(defs.runId, defs.turn),
+        });
+        return { ok: true, text: result.text, refs: result.refs, step: result.step, worldSave: result.receipt };
+      } catch (error) {
+        const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+        return { ok: false, text: `这次正文没有写进去（整批回滚）：${message}`, refs: [], step: '未写入' };
+      }
+    }
+    case 'save_stage': {
+      if (role !== 'companion') return { ok: false, text: '只有解语花能直接摆白模和镜头。', refs: [], step: '未执行' };
+      try {
+        const result = await saveStage(client, account, dossier, call.input as SaveStageInput, {
+          runId: defs.runId,
+          ...(defs.turn !== undefined ? { turn: defs.turn } : {}),
+          ...(defs.baseRevision !== undefined ? { baseRevision: defs.baseRevision } : {}),
+          context: {
+            workId: context.workId,
+            sceneId: context.sceneId,
+            placeId: context.placeId ?? null,
+            face: context.face ?? null,
+            shotId: context.shotId ?? null,
+            entityId: context.entityId ?? null,
+            assetId: context.assetId ?? null,
+            autonomyMode: context.autonomyMode ?? null,
+          },
+          undoToken: companionTurnToken(defs.runId, defs.turn),
+        });
+        return { ok: true, text: result.text, refs: result.refs, step: result.step, worldSave: result.receipt };
+      } catch (error) {
+        const message = error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error);
+        return { ok: false, text: `这次白模/镜头没有落盘（整批回滚）：${message}`, refs: [], step: '未落盘' };
+      }
+    }
+    case 'focus_canvas': {
+      const face = String(call.input.face ?? '').trim() as CreativeFace;
+      if (!['world', 'novel', 'video', 'vault'].includes(face))
+        return { ok: false, text: 'face 只能是 world、novel、video 或 vault。', refs: [], step: '画布无效' };
+      const pick = (value: unknown): string | null | undefined =>
+        value === undefined ? undefined : value === null ? null : String(value);
+      const focus: CanvasFocus = {
+        face,
+        ...(pick(call.input.entityId) !== undefined ? { entityId: pick(call.input.entityId) } : {}),
+        ...(pick(call.input.workId) !== undefined ? { workId: pick(call.input.workId) } : {}),
+        ...(pick(call.input.sceneId) !== undefined ? { sceneId: pick(call.input.sceneId) } : {}),
+        ...(pick(call.input.placeId) !== undefined ? { placeId: pick(call.input.placeId) } : {}),
+        ...(pick(call.input.shotId) !== undefined ? { shotId: pick(call.input.shotId) } : {}),
+        ...(pick(call.input.assetId) !== undefined ? { assetId: pick(call.input.assetId) } : {}),
+        ...(typeof call.input.reason === 'string' && call.input.reason.trim()
+          ? { reason: clip(call.input.reason.trim(), 120) }
+          : {}),
+      };
+      const event: CreativeCanvasEvent = { runId: defs.runId, ...focus };
+      await appendEvents(client, { account, dossier }, [{ type: 'creative.canvas', data: event }]);
+      const faceLabel = ({ world: '世界', novel: '正文', video: '分镜', vault: '素材' } as const)[face];
+      const target =
+        focus.sceneId
+          ? '，已经聚焦到这一场'
+          : focus.shotId
+            ? '，已经聚焦到这一镜'
+            : focus.entityId || focus.placeId
+              ? '，已经聚焦到这个对象'
+              : focus.assetId
+                ? '，已经聚焦到这份素材'
+                : '';
+      const refs: BoardRef[] = [];
+      if (focus.workId && focus.sceneId) refs.push({ kind: 'scene', workId: focus.workId, sceneId: focus.sceneId });
+      else if (focus.entityId || focus.placeId) refs.push({ kind: 'entity', id: (focus.entityId ?? focus.placeId)! });
+      return {
+        ok: true,
+        text: `已把左侧画布切到「${faceLabel}」${target}${focus.reason ? `（${focus.reason}）` : ''}。`,
+        refs,
+        step: `切画布：${faceLabel}`,
+      };
+    }
+    case 'vault_browse':
+    case 'vault_import_model':
+    case 'vault_pull_video':
+    case 'vault_quote_and_bind':
+    case 'kimodo_synthesize':
+    case 'blender_build_scene':
+    case 'blender_render_preview':
+    case 'scout_real_location':
+    case 'inspect_place_refs':
+    case 'record_scene_previews':
+    case 'cut_scene':
+    case 'vault_decompose_video':
+    case 'generate_portrait':
+    case 'vault_turnaround':
+    case 'generate_take': {
+      if (role !== 'companion')
+        return { ok: false, text: '只有解语花能直接操作 04 公共素材与出图/出片。', refs: [], step: '未执行' };
+      if (!vault)
+        return {
+          ok: false,
+          text: '本机的 04 素材 / 出图 / 出片通道没接上，这一步目前做不了；可以照实告诉作者。',
+          refs: [],
+          step: '未接上',
+        };
+      const outcome = await runCompanionVaultTool(
+        {
+          client,
+          ...(defs.db ? { db: defs.db } : {}),
+          account,
+          dossier,
+          runId: defs.runId,
+          context,
+          vault,
+        },
+        call,
+      );
+      return outcome;
     }
     case 'suggest_next_step': {
       const targetFace = String(call.input.targetFace ?? '').trim();
@@ -1990,6 +2626,16 @@ const pushFocus = async (
 const defs_proposalId = (call: { name: string }, proposals: string[]): string | null =>
   call.name.startsWith('propose_') && proposals.length ? (proposals.at(-1) ?? null) : null;
 
+/** 看板「正在看」的助手档位。 */
+const focusModeOf = (role: CreativeRole) =>
+  role === 'companion'
+    ? ('creative_companion' as const)
+    : role === 'director'
+      ? ('creative_director' as const)
+      : role === 'advisor'
+        ? ('creative_advisor' as const)
+        : ('creative_writer' as const);
+
 /** 跑一轮：读历史 + 上下文 → 循环调用工具 → 落一条 assistant/message。 */
 export async function runTurn(deps: SessionRunDeps, account: string, runId: string, query: string): Promise<void> {
   if (!deps.chat) throw new ApiFailure('ASSISTANT_UNAVAILABLE', 503, '本机没配置模型 key，助手开不了。');
@@ -2005,13 +2651,24 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     return row;
   });
   const dossier = meta.dossier_id;
-  const role: 'advisor' | 'writer' | 'director' =
-    meta.input.creativeMode === 'creative_writer' ? 'writer' : meta.input.creativeMode === 'creative_director' ? 'director' : 'advisor';
+  const role: CreativeRole =
+    meta.input.role === 'companion' || meta.input.creativeMode === 'creative_companion'
+      ? 'companion'
+      : meta.input.role === 'writer' || meta.input.creativeMode === 'creative_writer'
+        ? 'writer'
+        : meta.input.role === 'director' || meta.input.creativeMode === 'creative_director'
+          ? 'director'
+          : 'advisor';
   const context: SessionContext = {
     dossierId: dossier,
     workId: meta.input.workId ? String(meta.input.workId) : null,
     sceneId: meta.input.sceneId ? String(meta.input.sceneId) : null,
     ...(meta.input.placeId ? { placeId: String(meta.input.placeId) } : {}),
+    ...(typeof meta.input.face === 'string' ? { face: meta.input.face as CreativeFace } : {}),
+    ...(meta.input.shotId ? { shotId: String(meta.input.shotId) } : {}),
+    ...(meta.input.entityId ? { entityId: String(meta.input.entityId) } : {}),
+    ...(meta.input.assetId ? { assetId: String(meta.input.assetId) } : {}),
+    autonomyMode: meta.input.autonomyMode === 'auto' ? 'auto' : 'ask',
   };
   const aboutRaw = meta.input.about;
   const about = typeof aboutRaw === 'string' && aboutRaw ? aboutRaw : undefined;
@@ -2040,7 +2697,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
   };
   const turnNo = Number((meta.input as { turn?: number }).turn ?? 0);
   const keyBase = `turn-${(meta.input as { turn?: number }).turn ?? Date.now()}`;
-  const turnSaveKey = `save:${runId}:${turnNo}`;
+  const turnSaveKey = role === 'companion' ? companionTurnToken(runId, turnNo) : `save:${runId}:${turnNo}`;
   // 过程实时写进运行事件流：中间说的话、每次调用工具、工具结果（作者在对话里能看到它到底做了什么）
   const trace = async (kind: 'message' | 'tool', action: string, payload: Record<string, unknown>, key: string) => {
     await deps.db
@@ -2051,7 +2708,14 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
   };
   await say('user', query, `${keyBase}-user`);
 
-  const tools = role === 'advisor' ? TOOLS_ADVISOR : role === 'director' ? TOOLS_DIRECTOR : TOOLS_WRITER;
+  const tools =
+    role === 'companion'
+      ? TOOLS_COMPANION
+      : role === 'advisor'
+        ? TOOLS_ADVISOR
+        : role === 'director'
+          ? TOOLS_DIRECTOR
+          : TOOLS_WRITER;
   try {
     const history = await deps.db.withAccount(account, (client) => readHistory(client, account, runId));
     const worldState = await deps.db.withAccount(account, (client) => loadWorld(client, account, dossier));
@@ -2062,6 +2726,16 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     const check = runCheck({ document: world, legs, revision: worldState.revision, now: new Date().toISOString() });
     const contextBlock = [
       `当前档案：${dossier}${context.workId ? `｜作品：${context.workId}${context.sceneId ? `｜场景：${context.sceneId}` : ''}` : ''}`,
+      ...(role === 'companion'
+        ? [
+            `作者左侧画布：${({ world: '世界', novel: '正文', video: '分镜', vault: '素材' } as const)[context.face ?? 'world']}${
+              context.workId ? `｜作品 ${context.workId}` : ''
+            }${context.sceneId ? `｜场 ${context.sceneId}` : ''}${context.placeId ? `｜地点 ${context.placeId}` : ''}${
+              context.shotId ? `｜镜头 ${context.shotId}` : ''
+            }${context.entityId ? `｜对象 ${context.entityId}` : ''}${context.assetId ? `｜素材 ${context.assetId}` : ''}；自主动作档：${context.autonomyMode ?? 'ask'}。落盘时默认就对着它动手。`,
+            '作者要的是成果，不是提议：世界观用 save_world、正文用 save_novel、白模和镜头用 save_stage 直接落盘，落完立刻 focus_canvas 把左侧画布带过去。',
+          ]
+        : []),
       context.workId ? '（这部作品用的是它自己实际用的设定，不是世界观草稿）' : '（当前是世界观草稿）',
       `最近检查：确定冲突 ${check.conflicts.filter((item) => item.severity === 'hard').length} 条，疑似 ${check.conflicts.filter((item) => item.severity === 'suspect').length} 条，未覆盖 ${check.uncovered.length} 条。`,
       (() => {
@@ -2087,7 +2761,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     if (deps.vision && tools.some((tool) => tool.name === 'look') && /看到|看看|看一下|看下|看板|页面|屏幕|截图|这张图|地图|图上|底图/.test(query)) {
       const seen = await deps.db
         .withAccount(account, (client) =>
-          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
+          runTool({ client, account, dossier, context, role, runId, vision: deps.vision ?? null, ...(deps.vault ? { vault: deps.vault } : {}), db: deps.db, proposals: [] }, { id: 'auto-look', name: 'look', input: { question: query } }),
         )
         .catch((error) => ({ text: `截图失败：${String((error as Error).message).slice(0, 160)}`, refs: [], ok: false }));
       const last = messages[messages.length - 1];
@@ -2105,7 +2779,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     let blockedByShots: string | null = null;
     let turnWorldSave: WorldSaveReceipt | undefined;
     let turnNextStep: NextStepAction | undefined;
-    const baseRevision = worldState.revision;
+    let baseRevision = worldState.revision;
     for (let step = 0; step < 6; step += 1) {
       const turn = await callChat(deps.chat, {
         system: `${ROLE_PROMPT[role]}\n\n${contextBlock}`,
@@ -2134,20 +2808,25 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
                 ...(deps.download ? { download: deps.download } : {}),
                 ...(deps.web ? { web: deps.web } : {}),
                 ...(deps.vision ? { vision: deps.vision } : {}),
+                ...(deps.vault ? { vault: deps.vault } : {}),
                 db: deps.db,
                 proposals,
               },
               call,
             ),
           );
-          if (outcome.worldSave) turnWorldSave = outcome.worldSave;
+          if (outcome.worldSave) {
+            turnWorldSave = mergeWorldSave(turnWorldSave, outcome.worldSave);
+            if (typeof outcome.worldSave.revision === 'number' && outcome.worldSave.revision > baseRevision)
+              baseRevision = outcome.worldSave.revision;
+          }
           if (outcome.nextStep && !turnNextStep) turnNextStep = outcome.nextStep;
           // 看板「正在看」：每次读工具推一条，refs 是这次读到的东西，step 服务端写（契约 §11.4）
           const focus = focusStep(call.name, call.input);
           // 交提议失败时 step 写真实原因（不能一律写「交了提议」）
           await pushFocus(deps.db, account, dossier, {
             runId,
-            mode: role === 'director' ? 'creative_director' : role === 'advisor' ? 'creative_advisor' : 'creative_writer',
+            mode: focusModeOf(role),
             step: outcome.step ?? focus.step,
             refs: outcome.refs.length ? outcome.refs : focus.refs,
             proposalId: outcome.ok === false ? null : defs_proposalId(call, proposals),
@@ -2218,7 +2897,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
     });
     await pushFocus(deps.db, account, dossier, {
       runId,
-      mode: role === 'director' ? 'creative_director' : role === 'advisor' ? 'creative_advisor' : 'creative_writer',
+      mode: focusModeOf(role),
       step: '完成',
       refs: [],
       done: true,
@@ -2251,7 +2930,7 @@ export async function runTurn(deps: SessionRunDeps, account: string, runId: stri
       .catch(() => undefined);
     await pushFocus(deps.db, account, dossier, {
       runId,
-      mode: role === 'director' ? 'creative_director' : role === 'advisor' ? 'creative_advisor' : 'creative_writer',
+      mode: focusModeOf(role),
       step: '完成',
       refs: [],
       done: true,
@@ -2266,6 +2945,7 @@ export const CREATIVE_ROLE_TOOLS = {
   advisor: TOOLS_ADVISOR,
   writer: TOOLS_WRITER,
   director: TOOLS_DIRECTOR,
+  companion: TOOLS_COMPANION,
 } as const;
 
 export const CREATIVE_TOOL_LABEL = TOOL_LABEL;
@@ -2276,12 +2956,30 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   fetch_map_source: 300_000,
   download_video: 30_000,
   save_world: 90_000,
+  save_novel: 90_000,
+  save_stage: 90_000,
+  focus_canvas: 30_000,
   suggest_next_step: 30_000,
   propose_setting: 90_000,
   propose_basemap: 90_000,
   propose_text_edit: 90_000,
   propose_whitebox: 90_000,
   propose_shots: 90_000,
+  vault_browse: 60_000,
+  vault_import_model: 300_000,
+  vault_pull_video: 600_000,
+  vault_quote_and_bind: 90_000,
+  kimodo_synthesize: 600_000,
+  blender_build_scene: 360_000,
+  blender_render_preview: 360_000,
+  scout_real_location: 60_000,
+  inspect_place_refs: 90_000,
+  record_scene_previews: 360_000,
+  cut_scene: 120_000,
+  vault_decompose_video: 1_200_000,
+  generate_portrait: 600_000,
+  vault_turnaround: 300_000,
+  generate_take: 1_200_000,
 };
 
 export type CreativeToolManifestEntry = {
@@ -2319,7 +3017,7 @@ function toDshParam(field: Record<string, unknown>, required = false): Record<st
 }
 
 /** 把 Anthropic 风格的 input_schema 转成 DSH 插件的参数表（递归，保留对象/数组）。 */
-export function creativeToolManifest(role: 'advisor' | 'writer' | 'director'): CreativeToolManifestEntry[] {
+export function creativeToolManifest(role: CreativeRole): CreativeToolManifestEntry[] {
   const tools = CREATIVE_ROLE_TOOLS[role] ?? TOOLS_ADVISOR;
   return tools.map((tool) => {
     const schema = tool.input_schema as { properties?: Record<string, Record<string, unknown>>; required?: string[] };

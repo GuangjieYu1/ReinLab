@@ -11,15 +11,15 @@ import { runUsage } from "../run/usage";
 import { modelSettings, setRoleModel } from "../settings/service";
 import { creativeToolManifest, runTurn } from "../creative/assistant-session";
 import { assetIndexText, getAssetDetail } from "../creative/asset-library-store";
-import { createCreativeRun, runCreativeSession } from "../creative/assistant-run";
+import { canvasPatchOf, createCreativeRun, formatCanvasContextLine, runCreativeSession, type CanvasContextInput } from "../creative/assistant-run";
 import type { CreativeDocument } from "../creative/world";
 
 const Viewing = z
   .object({
-    face: z.enum(["world", "novel", "video"]),
+    face: z.enum(["world", "novel", "video", "plan", "spot", "field", "review"]),
     ref: z
       .object({
-        kind: z.enum(["place", "person", "event", "rule", "scene", "shot", "asset"]),
+        kind: z.enum(["place", "person", "event", "rule", "scene", "shot", "asset", "stop", "day", "book"]),
         id: z.string().min(1).max(120),
         label: z.string().min(1).max(120),
         version: z.number().int().positive().optional(),
@@ -27,11 +27,111 @@ const Viewing = z
       .strict()
       .optional(),
     mapView: z.array(z.number()).length(4).optional(),
+    /** 探索台时间线（例如 16:30）。 */
+    timeLabel: z.string().min(1).max(40).optional(),
   })
   .strict();
 
 const viewingPlaceId = (viewing?: z.infer<typeof Viewing>) =>
   viewing?.ref?.kind === "place" ? viewing.ref.id : undefined;
+
+/** 探索台 4 个面；创作台的面不在这里，保持原有说法。 */
+const EXPLORE_FACE: Record<string, string> = { plan: "计划面", spot: "机位面", field: "现场面", review: "回顾面" };
+const REF_KIND: Record<string, string> = {
+  place: "地点", person: "人物", event: "事件", rule: "规则", scene: "场景",
+  shot: "镜头", asset: "素材", stop: "停留点", day: "日期", book: "计划书",
+};
+/** 页面直操作注入与原始用户消息之间的分隔标记：后端拼进去，前端按它还原用户气泡。 */
+export const EXPLORE_QUERY_MARKER = "\n\n[[ReinLab:用户消息]]\n";
+
+export function viewingLine(viewing?: z.infer<typeof Viewing>): string {
+  if (!viewing) return "";
+  if (EXPLORE_FACE[viewing.face]) {
+    const parts = [`用户正在看：${EXPLORE_FACE[viewing.face]}`];
+    if (viewing.ref) {
+      const kind = REF_KIND[viewing.ref.kind] ?? "对象";
+      const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
+      parts.push(viewing.ref.kind === "book" && viewing.ref.label === "计划书" ? "计划书" : `${kind}「${viewing.ref.label}」${version}`);
+    }
+    let line = parts.join(" · ");
+    if (viewing.timeLabel) line += `${viewing.ref ? "" : " "}· 时间线 ${viewing.timeLabel}`;
+    if (viewing.mapView)
+      line += `；地图视野 ${viewing.mapView[0].toFixed(4)},${viewing.mapView[1].toFixed(4)},z${viewing.mapView[2].toFixed(1)}`;
+    return line;
+  }
+  const face = viewing.face === "novel" ? "小说面" : viewing.face === "video" ? "视频面" : "世界观面";
+  if (!viewing.ref)
+    return `作者正在看：${face}${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+  const kind = REF_KIND[viewing.ref.kind] ?? "素材";
+  const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
+  return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
+}
+
+/** 页面直操作摘要：连续同类合并，最多 10 行；没有就返回空串（不占上下文）。 */
+export function summarizeUserOps(summaries: string[]): string {
+  const merged: { text: string; n: number }[] = [];
+  for (const raw of summaries) {
+    const text = raw.trim();
+    if (!text) continue;
+    const last = merged.at(-1);
+    if (last?.text === text) last.n += 1;
+    else merged.push({ text, n: 1 });
+  }
+  const lines = merged.slice(-10).map(({ text, n }) => `- ${text}${n > 1 ? ` ×${n}` : ""}`);
+  return lines.length ? `你本轮之前在页面上直接做的操作（按时间顺序）：\n${lines.join("\n")}` : "";
+}
+
+/** 探索会话的完整 query：页面操作 + 正在看 + 原始消息；有注入时用标记隔开，前端只展示原始消息。 */
+export function composeExplorePrompt(input: { recentUserOps?: string; viewing?: string; query: string }): string {
+  const injected = [input.recentUserOps, input.viewing].filter(Boolean).join("\n\n");
+  return injected ? `${injected}${EXPLORE_QUERY_MARKER}${input.query}` : input.query;
+}
+
+/** 探索台常用命令（GET /v1/kernel/commands?bench=exploration）。 */
+export function explorationCommands() {
+  const cmd = (id: string, label: string, hint: string, keys: string[]) => ({
+    id, kind: "tool" as const, label, hint, keys,
+    params: { type: "object" as const, properties: {} },
+    costCny: null,
+  });
+  return [
+    cmd("explore:weather", "查天气", "刷新当前计划的天气与拍摄建议", ["天气", "预报", "weather"]),
+    cmd("explore:book-brief", "精简计划书", "生成当天可带走的精简计划书 PDF", ["计划书", "精简", "pdf", "book"]),
+    cmd("explore:book-full", "详细计划书", "生成含全部停留点细节的详细计划书 PDF", ["详细计划书", "详细", "pdf", "book"]),
+    cmd("explore:light", "重算受光", "为当前停留点重算山影、楼影与见光时段", ["光线", "受光", "山影", "楼影", "light"]),
+    cmd("explore:confirm", "确认整份计划", "把候选停留点全部确认，计划进入待执行", ["确认", "待执行", "confirm"]),
+    cmd("explore:swarm", "群研找机位", "把当前目的地和器材交给研究台群研，深度调研可落图拍摄地点", ["群研", "调研", "机位", "找地点", "swarm"]),
+    cmd("explore:pick", "助手挑片", "让助手从这次照片里挑几张并说明理由", ["挑片", "选片", "照片", "pick"]),
+    cmd("explore:compare", "计划对照", "生成计划 vs 实际的拍摄对照", ["对照", "复盘", "compare"]),
+    cmd("explore:travelogue", "写游记", "根据现场记录和照片写一篇游记", ["游记", "总结", "travelogue"]),
+    cmd("explore:experience", "总结经验", "从照片和现场记录总结可复用的地点 / 模特经验", ["经验", "资料", "experience"]),
+  ];
+}
+
+/** 读最近一次探索运行之后用户在页面上的直接操作（explore_op.actor='page'）。 */
+async function recentExploreUserOps(client: pg.PoolClient, account: string, dossier: string): Promise<string> {
+  try {
+    const last = (
+      await client.query<{ at: string | null }>(
+        "select max(created_at)::text at from run where account_id=$1 and dossier_id=$2 and mode='explore'",
+        [account, dossier],
+      )
+    ).rows[0]?.at;
+    const rows = (
+      await client.query<{ summary: string }>(
+        `select summary from explore_op
+          where account_id=$1 and dossier_id=$2 and actor='page' and undone_by is null
+            and ($3::timestamptz is null or created_at > $3::timestamptz)
+          order by seq desc limit 30`,
+        [account, dossier, last ?? null],
+      )
+    ).rows;
+    return summarizeUserOps(rows.map((row) => row.summary).reverse());
+  } catch {
+    // 读取操作记录失败不影响这一轮，正文里至少还有“正在看”。
+    return "";
+  }
+}
 
 async function draftPlaces(client: pg.PoolClient, account: string, dossier: string) {
   const { rows } = await client.query<{ entities: CreativeDocument["entities"] | null }>(
@@ -45,9 +145,24 @@ const invalidPlace = () => new ApiFailure("PLACE_INVALID", 400, "地点无效或
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const CanvasBody = z
+  .object({
+    face: z.enum(["world", "novel", "video", "vault"]).optional(),
+    workId: z.string().min(1).max(80).nullable().optional(),
+    sceneId: z.string().min(1).max(80).nullable().optional(),
+    placeId: z.string().min(1).max(80).nullable().optional(),
+    shotId: z.string().min(1).max(80).nullable().optional(),
+    entityId: z.string().min(1).max(80).nullable().optional(),
+    assetId: z.string().min(1).max(80).nullable().optional(),
+    autonomyMode: z.enum(["ask", "auto"]).optional(),
+  })
+  .strict();
+
 const MessageBody = z
   .object({
     query: z.string().min(1).max(4000),
+    /** 48：解语花续聊时同步当前左画布。 */
+    canvas: CanvasBody.optional(),
     viewing: Viewing.optional(),
     attach: z.array(z.object({ assetId: z.string().min(1).max(80), versionId: z.string().min(1).max(80) }).strict()).max(8).optional(),
     /** 1D：作者在看板虚影上点「改一下」时带上是哪条提议。 */
@@ -64,7 +179,19 @@ const Create = z
     // assist = 非研究台的最小侧边会话；explore = 探索台的旅拍规划会话；
     // swarm = 研究台群研的负责人会话（澄清阶段）。
     // creative_advisor / creative_writer：创作台的设定顾问与写作助手（1B 契约 §5.2）。
-    mode: z.enum(["assist", "explore", "swarm", "creative_advisor", "creative_writer", "creative_director"]).optional(),
+    mode: z
+      .enum([
+        "assist",
+        "explore",
+        "swarm",
+        "creative_advisor",
+        "creative_writer",
+        "creative_director",
+        "creative_companion",
+      ])
+      .optional(),
+    /** 48：解语花当前左画布（face / workId / sceneId / placeId / shotId / entityId / assetId / autonomyMode）。 */
+    canvas: CanvasBody.optional(),
     /** 写作助手要指定作品与场景。 */
     workId: z.string().uuid().optional(),
     /** 分镜导演用：这一场所在的房间。 */
@@ -128,19 +255,14 @@ export function registerKernelRuns(
     reasoning: /reason|think/i.test(id),
     tier: /pro|reason|think/i.test(id) ? "expensive" : /flash|chat|lite/i.test(id) ? "cheap" : "normal",
   });
-  const CREATIVE_ROLES = new Set(["advisor", "writer", "director"]);
+  const CREATIVE_ROLES = new Set(["advisor", "writer", "director", "companion", "blender"]);
 
-  const viewingLine = (viewing?: z.infer<typeof Viewing>): string => {
-    if (!viewing) return "";
-    const face = viewing.face === "novel" ? "小说面" : viewing.face === "video" ? "视频面" : "世界观面";
-    if (!viewing.ref)
-      return `作者正在看：${face}${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
-    const kind =
-      viewing.ref.kind === "place" ? "地点" : viewing.ref.kind === "person" ? "人物" : viewing.ref.kind === "event" ? "事件" : viewing.ref.kind === "rule" ? "规则" : viewing.ref.kind === "scene" ? "场景" : viewing.ref.kind === "shot" ? "镜头" : "素材";
-    const version = viewing.ref.version ? ` · v${viewing.ref.version}` : "";
-    return `作者正在看：${viewing.ref.label}（${kind}${version}）${viewing.mapView ? `；视野范围 ${viewing.mapView.map((n) => Math.round(n)).join(",")}` : ""}`;
-  };
-
+  const canvasContextLine = (
+    client: pg.PoolClient,
+    account: string,
+    dossierId: string,
+    canvas?: z.infer<typeof CanvasBody>,
+  ): Promise<string> => formatCanvasContextLine(client, account, dossierId, canvas as CanvasContextInput | undefined);
   const assetContext = async (
     client: pg.PoolClient,
     account: string,
@@ -234,6 +356,8 @@ export function registerKernelRuns(
   });
 
   app.get("/v1/kernel/commands", (c) => {
+    // 探索台有自己的命令清单；不带 bench / bench=creative 时保持原有创作台行为。
+    if (c.req.query("bench") === "exploration") return c.json({ commands: explorationCommands() });
     const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
     const tools = creativeToolManifest(role).map((tool) => {
       const properties: Record<string, { type: string; title?: string; enum?: string[]; description?: string }> = {};
@@ -304,8 +428,8 @@ export function registerKernelRuns(
     const role = typeof body.role === "string" ? body.role : "";
     const model = typeof body.model === "string" ? body.model : "";
     const bench = c.req.query("bench") ?? "creative";
-    if (!CREATIVE_ROLES.has(role)) throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director。");
-    if (!modelIds().includes(model)) throw new ApiFailure("MODEL_NOT_ALLOWED", 400, "这个型号不在可用清单里。");
+    if (!CREATIVE_ROLES.has(role))
+      throw new ApiFailure("ROLE_INVALID", 400, "role 只能是 advisor / writer / director / companion / blender。");
     if (dependencies.settings) {
       await dependencies.db.withAccount(c.get("accountId"), (client) =>
         setRoleModel(client, c.get("accountId"), dependencies.settings!, { bench, role, model }),
@@ -326,11 +450,18 @@ export function registerKernelRuns(
   app.post("/v1/kernel/runs", async (c) => {
     const account = c.get("accountId");
     let created: string | undefined;
-    let creativeMode: "creative_advisor" | "creative_writer" | "creative_director" | undefined;
+    let creativeMode: "creative_advisor" | "creative_writer" | "creative_director" | "creative_companion" | undefined;
     let lastInput:
       | {
           newSession?: boolean;
-          mode?: "assist" | "explore" | "swarm" | "creative_advisor" | "creative_writer" | "creative_director";
+          mode?:
+            | "assist"
+            | "explore"
+            | "swarm"
+            | "creative_advisor"
+            | "creative_writer"
+            | "creative_director"
+            | "creative_companion";
           model?: string;
         }
       | undefined;
@@ -357,10 +488,17 @@ export function registerKernelRuns(
       if (
         input.mode === "creative_advisor" ||
         input.mode === "creative_writer" ||
-        input.mode === "creative_director"
+        input.mode === "creative_director" ||
+        input.mode === "creative_companion"
       ) {
         const role =
-          input.mode === "creative_writer" ? "writer" : input.mode === "creative_director" ? "director" : "advisor";
+          input.mode === "creative_companion"
+            ? "companion"
+            : input.mode === "creative_writer"
+              ? "writer"
+              : input.mode === "creative_director"
+                ? "director"
+                : "advisor";
         const placeId = input.placeId ?? (role === "director" ? viewingPlaceId(input.viewing) : undefined);
         if (role === "director" && placeId && !(await draftPlaces(client, account, input.dossierId)).has(placeId)) {
           throw invalidPlace();
@@ -376,6 +514,8 @@ export function registerKernelRuns(
             ...(input.workId ? { workId: input.workId } : {}),
             ...(input.sceneId ? { sceneId: input.sceneId } : {}),
             ...(placeId ? { placeId } : {}),
+            role,
+            ...(input.canvas ? { canvas: input.canvas as CanvasContextInput } : {}),
           });
           created = runId;
           creativeMode = input.mode;
@@ -385,6 +525,7 @@ export function registerKernelRuns(
         lastInput = input;
         const runId = randomUUID();
         const board = await boardContext(client, account, input.dossierId);
+        const canvasLine = await canvasContextLine(client, account, input.dossierId, input.canvas);
         const viewing = viewingLine(input.viewing);
         const assetParts = await assetContext(client, account, input.dossierId, input.viewing, input.attach);
         await client.query(
@@ -396,12 +537,13 @@ export function registerKernelRuns(
             input.dossierId,
             randomUUID(),
             JSON.stringify({
-              query: [board, ...assetParts, viewing, input.query].filter(Boolean).join("\n\n"),
+              query: [board, ...assetParts, canvasLine || viewing, input.query].filter(Boolean).join("\n\n"),
               role,
               ...(input.workId ? { workId: input.workId } : {}),
               ...(input.sceneId ? { sceneId: input.sceneId } : {}),
               ...(placeId ? { placeId } : {}),
               ...(input.model ? { model: input.model } : {}),
+              ...canvasPatchOf(input.canvas as CanvasContextInput | undefined),
             }),
           ],
         );
@@ -434,6 +576,10 @@ export function registerKernelRuns(
         throw new ApiFailure("KERNEL_UNAVAILABLE", 503, "内核尚未就绪，这一档先用不了。");
       lastInput = input;
       const runId = randomUUID();
+      // 探索台：这一轮前的页面直操作 + “正在看”送进模型；原始消息留在 displayQuery。
+      const recentUserOps = mode === "explore" ? await recentExploreUserOps(client, account, input.dossierId) : "";
+      const viewing = mode === "explore" ? viewingLine(input.viewing) : "";
+      const query = mode === "explore" ? composeExplorePrompt({ recentUserOps, viewing, query: input.query }) : input.query;
       await client.query(
         `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
          values($1,$2,$3,$4,$5,$6,'queued',1,$7)`,
@@ -445,7 +591,8 @@ export function registerKernelRuns(
           mode,
           randomUUID(),
           JSON.stringify({
-            query: input.query,
+            query,
+            ...(mode === "explore" && query !== input.query ? { displayQuery: input.query } : {}),
             ...(input.chosenPaperId ? { chosenPaperId: input.chosenPaperId } : {}),
             ...(input.refIds ? { refIds: input.refIds } : {}),
             ...(input.model ? { model: input.model } : {}),
@@ -582,10 +729,13 @@ export function registerKernelRuns(
         let lastStateSent = "";
         const startedAt = Date.now();
         const MAX_MS = 30 * 60_000;
-        const tick = setInterval(() => {
+        let polling = false;
+        const pollOnce = () => {
+          if (closed || polling) return;
+          polling = true;
           void (async () => {
-            if (closed) return;
             try {
+              const live = dependencies.kernel?.isLive(runId) ?? false;
               const { events, current } = await dependencies.db.withAccountSnapshot(account, async (client) => {
                 const rows = (
                   await client.query(
@@ -604,12 +754,14 @@ export function registerKernelRuns(
                 cursor = Number(row.seq);
                 push({ seq: cursor, action: row.action, payload: row.payload });
               }
-              if (current && current !== lastStateSent) {
-                lastStateSent = current;
-                state = current;
-                push({ state: current });
+              // 本进程里 dsh 还在跑时，不让共享库里的外部误标 interrupted 提前掐断 SSE 流。
+              const effectiveState = live && current === "interrupted" ? "running" : current;
+              if (effectiveState && effectiveState !== lastStateSent) {
+                lastStateSent = effectiveState;
+                state = effectiveState;
+                push({ state: effectiveState });
               }
-              const done = ["completed", "failed", "cancelled", "interrupted", "missing"].includes(state);
+              const done = !live && ["completed", "failed", "cancelled", "interrupted", "missing"].includes(state);
               if (done && !events.length) {
                 push({ done: true, state });
                 finish();
@@ -622,9 +774,13 @@ export function registerKernelRuns(
               }
             } catch {
               /* 下一拍再试 */
+            } finally {
+              polling = false;
             }
           })();
-        }, 300);
+        };
+        const tick = setInterval(pollOnce, 300);
+        pollOnce();
         const beat = setInterval(() => {
           if (closed) return;
           try {
@@ -640,6 +796,7 @@ export function registerKernelRuns(
       headers: {
         "content-type": "text/event-stream",
         "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no",
         connection: "keep-alive",
       },
     });
@@ -755,6 +912,7 @@ export function registerKernelRuns(
         id: run.id,
         state: run.state,
         query: (run.input as { query?: string })?.query ?? null,
+        displayQuery: (run.input as { displayQuery?: string })?.displayQuery ?? null,
         // 精读运行选好的材料：页面据此认「已经选好这篇」，不再问「想读哪篇」。
         chosenPaperId: (run.input as { chosenPaperId?: string })?.chosenPaperId ?? null,
         createdAt: run.created_at,
@@ -812,21 +970,26 @@ export function registerKernelRuns(
           id,
           parsed.data.about.proposalId,
         ]);
+      if (parsed.data.canvas)
+        await client.query("update run set input = input || $3::jsonb where account_id=$1 and id=$2", [
+          account,
+          id,
+          JSON.stringify(canvasPatchOf(parsed.data.canvas as CanvasContextInput)),
+        ]);
       if (kernel)
         await client.query("update run set state='running', ended_at=null where account_id=$1 and id=$2", [account, id]);
       return run.dossier_id;
     });
     // 默认走内核续聊：同一个 run 重新起一轮，沿用这条会话（和新建 run 的工具/事件形状一致）。
     if (kernel) {
-      const prompt = await dependencies.db.withAccount(account, (client) =>
-        boardContext(client, account, dossierId),
-      );
+      const [prompt, canvasLine, assetParts] = await dependencies.db.withAccount(account, async (client) => [
+        await boardContext(client, account, dossierId),
+        await canvasContextLine(client, account, dossierId, parsed.data.canvas),
+        await assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
+      ] as const);
       const viewing = viewingLine(parsed.data.viewing);
-      const assetParts = await dependencies.db.withAccount(account, (client) =>
-        assetContext(client, account, dossierId, parsed.data.viewing, parsed.data.attach),
-      );
       await kernel.submit(account, id, {
-        prompt: [prompt, ...assetParts, viewing, parsed.data.query].filter(Boolean).join("\n\n"),
+        prompt: [prompt, ...assetParts, canvasLine || viewing, parsed.data.query].filter(Boolean).join("\n\n"),
         mode: "creative" as never,
       });
       return c.json({ id, state: "running" }, 202);

@@ -8,6 +8,93 @@ import type { V3 } from './vault';
 export type { GeoJSON, LngLat, V3 };
 
 export type CreativeIso = string;
+
+/** 48：创作台统一的助手角色。旧三个助手保留兼容，`companion` 是常驻的「解语花」。 */
+export type CreativeRole = 'advisor' | 'writer' | 'director' | 'companion';
+
+/** 48：左侧画布有哪几面（世界 / 正文 / 分镜 / 素材）。 */
+export type CreativeFace = 'world' | 'novel' | 'video' | 'vault';
+
+/** 48：`focus_canvas` 的目标；世界流事件 `creative.canvas` 的载荷就是它（外加 runId）。 */
+export type CanvasFocus = {
+  face: CreativeFace;
+  entityId?: string | null;
+  workId?: string | null;
+  sceneId?: string | null;
+  placeId?: string | null;
+  shotId?: string | null;
+  assetId?: string | null;
+  reason?: string | null;
+};
+
+/** 48：解语花的自主动作档；默认 `ask`（模式 B），`auto` 是 49 号的托管模式（模式 A）。 */
+export type CompanionAutonomyMode = 'ask' | 'auto';
+
+/**
+ * 49：解语花的托管额度（存在 run.input.autonomy，零 DB 迁移）。
+ * `spentCny` 含未知用量的峰值保守预留；`remainingCny = max(0, budgetCny - spentCny)`。
+ */
+export type AutonomyState = {
+  mode: CompanionAutonomyMode;
+  /** 托管单次额度上限，默认 5.0；接口上限 50。 */
+  budgetCny: number;
+  /** 本轮托管已消耗（未知用量按峰值预留，绝不记 0）。 */
+  spentCny: number;
+  remainingCny: number;
+  /** 最近一次切入 auto 的时间戳。 */
+  enabledAt: string | null;
+};
+
+/** 50：花钱确认卡执行中的细粒度进度（内存态，不写 DB）。 */
+export type PaidApprovalProgress = {
+  ratio?: number | null;
+  stage: string;
+  startedAt?: string;
+};
+
+/** 49：花钱确认卡（存在 run.input.paidApprovals）。 */
+export type PaidApproval = {
+  id: string;
+  runId: string;
+  /** 'vault_decompose_video' | 'generate_portrait' | 'vault_turnaround' | 'generate_take'。 */
+  tool: string;
+  /** 简短人话，如「拆解视频《初见》的骨骼动作与场景」。 */
+  title: string;
+  /** 关键参数摘要。 */
+  detail: string;
+  /** 保守峰值估算上限（元）。 */
+  estimatedMaxCny: number;
+  args: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'failed';
+  cost?: CreativeCny | null;
+  resultSummary?: string | null;
+  error?: string | null;
+  /** 50：执行中的实时阶段提示与进度（仅 approved 态存在）。 */
+  progress?: PaidApprovalProgress | null;
+  createdAt: string;
+};
+
+/** 49：世界流事件 `creative.approval`：新的或状态更新的花钱确认卡 + 最新托管余额。 */
+export type CreativeApprovalEvent = {
+  runId: string;
+  autonomy: AutonomyState;
+  /** 切换模式时没有具体确认卡，为 null。 */
+  approval: PaidApproval | null;
+};
+
+/** 48：世界流事件 `creative.canvas`：把左侧画布切到某一面并聚焦到目标对象。 */
+export type CreativeCanvasEvent = CanvasFocus & { runId: string };
+
+/** 50：世界流事件 `creative.director_cmd`：解语花让前端 03 分镜页自动执行浏览器端 3D 预演批量录制。 */
+export type CreativeDirectorCommandEvent = {
+  runId: string;
+  commandId: string;
+  action: 'record_previews';
+  workId: string;
+  sceneId: string;
+  shotIds: string[];
+};
+
 /** 金额：用量未知 → { value:null, known:false }，不记 0。 */
 export type CreativeCny = { value: number | null; known: boolean };
 /** 处理状态。出处性质和它分开：basis 说依据，status 说作者是否确认。 */
@@ -163,6 +250,10 @@ export type Entity = {
     osm?: { type: 'node' | 'way' | 'relation'; id: number; version?: number } | null;
     /** 地点自己的局部地图；没有就按父图/坐标派生一个范围给前端。 */
     localMap?: LocalMap | null;
+    /** PRD 51：地点的 Blender 全精度原件（.blend）与网页低模代理（preview.glb）；缺键时继续走旧积木白模。 */
+    blenderScene?: BlenderSceneMeta | null;
+    /** PRD 52：已归类到该地点的真实实景参考图 / 视频抽帧（供 Blender 建景与 Seedance 出片选用）。 */
+    refs?: PlaceRefMedia[];
   };
   /** 出生、死亡也是事件：这里存事件 id。 */
   person?: { born?: string | null; died?: string | null;
@@ -357,6 +448,10 @@ export type WorldSaveReceipt = {
   summary: string;
   revision: number;
   undoToken: string;
+  /** 48：本轮落盘对应的 creative_op 记录，统一 undo 按它逆序回滚（世界/小说/白模/镜头）。 */
+  opIds?: string[];
+  /** 48：撤销成功后置 true（回放在同一轮时用）。 */
+  undone?: boolean;
 };
 
 /** 46：顾问给出的下一步动作；不直接启动目标面，点击后才带计划过去。 */
@@ -554,6 +649,8 @@ export type Scene = {
   id: string;
   title: string;
   goal: string;
+  /** 48：这一场绑定的地点（save_novel 的 placeName 落在这里）；旧数据没有这个键。 */
+  placeId?: string | null;
   /** 本场引用的事件（双向：事件的 workRefs 也会带上它）。 */
   eventIds: string[];
   /** 正文，段落用空行分隔。 */
@@ -741,7 +838,7 @@ export type BoardRef =
 /** AI 正在看 / 正在做什么（事件流 creative.focus）。 */
 export type BoardFocus = {
   runId: string;
-  mode: 'creative_advisor' | 'creative_writer' | 'creative_director';
+  mode: 'creative_advisor' | 'creative_writer' | 'creative_director' | 'creative_companion';
   /** 人话，20 字以内。 */
   step: string;
   refs: BoardRef[];
@@ -858,6 +955,85 @@ export type LayoutItem = {
 
 export type Whitebox = { placeId: string; version: number; prims: WhiteboxPrim[]; updatedAt: string };
 
+/** PRD 51：地点的 Blender 双轨资产（全精度 .blend + 浏览器低模 preview.glb）。 */
+export type BlenderSceneBounds = {
+  min: V3;
+  max: V3;
+};
+
+export type BlenderSceneMeta = {
+  blendFileId: string;
+  previewGlbFileId: string;
+  scriptFileId: string;
+  checkFileId: string;
+  version: number;
+  baseVersion: number;
+  updatedAt: string;
+  sourcePolyCount: number;
+  previewPolyCount: number;
+  bounds: BlenderSceneBounds;
+  previewMaxBytes: number;
+  previewBytes: number;
+  /** 读取 DTO 由服务端派生，供前端直接加载或下载。 */
+  previewGlbUrl?: string;
+  checkUrl?: string;
+  blendDownloadUrl?: string;
+};
+
+export type BlenderStatus = {
+  available: boolean;
+  version: string | null;
+  binPath?: string | null;
+  backend: 'metal' | 'opengl' | 'cpu' | 'unknown';
+  engines: string[];
+  preferredEevee: string | null;
+  canBuild: boolean;
+  canRender: boolean;
+  reason?: string | null;
+};
+
+/** PRD 52：真实地点群研采集 / 本地上传并自动归类的实景参考图与完整实拍视频。 */
+export type PlaceRefMedia = {
+  id: string;
+  fileId: string;
+  url?: string;
+  kind: 'photo' | 'video_frame' | 'video';
+  source: 'scout' | 'upload' | 'video_url';
+  sourceUrl?: string;
+  /** 完整视频（kind='video'）可选缩略图 fileId/url 与时长（秒）。 */
+  posterFileId?: string;
+  posterUrl?: string;
+  durationSec?: number;
+  title?: string;
+  caption: string;
+  angle?: string;
+  lighting?: string;
+  architectureNotes?: string;
+  width?: number;
+  height?: number;
+  createdAt: string;
+  originMediaName?: string;
+};
+
+export type ScoutWorkerProgress = {
+  placeId?: string;
+  name: string;
+  phase: 'queued' | 'searching' | 'downloading' | 'extracting' | 'classifying' | 'done' | 'failed';
+  collected: number;
+  matched: number;
+  unmatched: number;
+  duplicates: number;
+  error?: string;
+};
+
+export type ScoutJobState = {
+  jobId: string;
+  status: 'queued' | 'running' | 'done' | 'partial' | 'failed';
+  workers: ScoutWorkerProgress[];
+  costCny: CreativeCny;
+  warnings: string[];
+};
+
 export type Shot = {
   id: string;
   n: number;
@@ -896,6 +1072,8 @@ export type Shot = {
   basisText?: string | null;
   /** 选用的候选（3B）。 */
   selectedTakeId?: string | null;
+  /** PRD 52：选用的地点实景参考图 refId（跨地点或失效时要求重选）。 */
+  sceneRefId?: string | null;
   /** 预演片段（前端录，后端只存）：预览 id、视频地址、首帧地址。 */
   preview?: { previewId: string; url: string; posterUrl: string | null; at: CreativeIso; mime: string } | null;
   /** 依据旧了：白模/立绘出新版、正文改过。 */
@@ -929,7 +1107,7 @@ export type ShotTake = {
   cost: CreativeCny | null;
 };
 
-export type TakeRefSource = 'portrait' | 'vault' | 'none' | 'unavailable';
+export type TakeRefSource = 'portrait' | 'vault' | 'place_ref' | 'none' | 'unavailable';
 
 /** 45：出片参考图明牌（GET /v1/creative/worlds/:dossierId/shots/:shotId/take-refs），与 runTake 共用同一套解析顺序和编号。 */
 export type TakeRefs = {
@@ -947,7 +1125,9 @@ export type TakeRefs = {
     placeName: string;
     source: TakeRefSource;
     vaultAssetId: string | null;
+    sceneRefId?: string | null;
     thumbUrl: string | null;
+    sceneCandidates?: { refId: string; thumbUrl: string; caption: string; architectureNotes?: string | null }[];
   };
 };
 
@@ -968,6 +1148,8 @@ export type WorldSnapshot = {
   rules: WorldRule[];
   edits: MapEdit[];
   legs: CreativeRouteLeg[];
+  /** PRD 52：采集后待人工认领的实景参考图。 */
+  unmatched?: PlaceRefMedia[];
   /** 只含 pending / deferred。 */
   proposals: Proposal[];
   check: CheckRun | null;

@@ -277,9 +277,10 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_scene",
         description:
-          "取停留点周围 1 km 的真实建筑场景（OpenStreetMap building / building:part）：楼块轮廓、高度来源（tag=height 标签、levels=层数×3 m、unknown 只画轮廓不参与遮挡）、覆盖状态 ok/partial/empty/failed。空查询不代表现场没有楼；楼高缺失时不能当成没遮挡。只给统计，不给整份几何（几何由页面白模用）。",
+          "取停留点周围 1 km 的真实建筑场景（OpenStreetMap + GlobalBuildingAtlas LoD1 卫星反演楼高）：楼块轮廓、高度来源（tag=height 标签、gba=卫星反演、levels=层数×3 m、manual=手动补高、unknown 只画轮廓不参与遮挡）、覆盖状态 ok/partial/empty/failed。传 refresh: true 可强制重拉并补全卫星楼高、同时通知页面刷新白模。空查询不代表现场没有楼；楼高缺失时不能当成没遮挡。",
         parameters: {
           stopId: { type: "string", description: "哪个停留点；不传就用第一个已确认的点。" },
+          refresh: { type: "boolean", description: "是否强制跳过缓存重新拉取并补全卫星楼高（默认 false）。" },
         },
         output,
         async execute(args) {
@@ -323,16 +324,76 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_route",
         description:
-          "两个停留点（或两组坐标）之间的真实步行路线与用时。给 fromStopId/toStopId 用计划里的点；也可以直接给 from/to 的 [经度, 纬度]。拿不到就返回 unavailable 和原因，别拿直线距离当步行路线。",
+          "用高德真实路网估算两点或多点串联的真实距离、耗时和打车参考费。支持三种方式：" +
+          "1) 多点串联（最多 18 个点，高德原生 waypoints 一次算全程 + 逐段明细）：传 stopIds 或 points:[{name, at:[经度,纬度]}]；" +
+          "2) 带途经点的起终点：传 from/to + waypoints:[[经度,纬度],...]；" +
+          "3) 两点之间：传 fromStopId/toStopId 或 from/to。" +
+          "mode 支持 auto（默认：≤2km 步行，>2km 打车/驾车）、walking、driving、transit（公交/地铁，建议带 city）。拿不到会返回 unavailable 和原因，别拿直线距离硬猜耗时。",
         parameters: {
-          fromStopId: { type: "string", description: "起点停留点 id。" },
-          toStopId: { type: "string", description: "终点停留点 id。" },
-          from: { type: "array", items: { type: "number" }, description: "起点 [经度, 纬度]（不用停留点时）。" },
-          to: { type: "array", items: { type: "number" }, description: "终点 [经度, 纬度]。" },
+          mode: { type: "string", description: "auto（默认）| walking | driving | transit。" },
+          stopIds: {
+            type: "array",
+            items: { type: "string" },
+            description: "多点串联：按顺路次序排列的停留点 id 列表（2–18 个）。",
+          },
+          points: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+            description: "多点串联（还未入计划的候选点）：[{name, at:[经度,纬度]}]，最多 18 个。",
+          },
+          waypoints: {
+            type: "array",
+            items: { type: "array", items: { type: "number" } },
+            description: "可选途经点坐标 [[经度,纬度], ...]（最多 16 个），与 from/to 搭配。",
+          },
+          city: { type: "string", description: "可选城市名（transit 公交/地铁模式用，如「大连」）。" },
+          fromStopId: { type: "string", description: "两点模式：起点停留点 id。" },
+          toStopId: { type: "string", description: "两点模式：终点停留点 id。" },
+          from: { type: "array", items: { type: "number" }, description: "两点模式：起点 [经度, 纬度]。" },
+          to: { type: "array", items: { type: "number" }, description: "两点模式：终点 [经度, 纬度]。" },
         },
         output,
         async execute(args) {
           return unwrap(await call("explore", "route", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_read_link",
+        description:
+          "读取用户贴来的小红书 / B站 / Instagram / Flickr / 500px / 知乎 / 马蜂窝 / 携程等攻略原文与配图，并自动把抓到的实拍参考图存进本档案（返回 savedRefs 的 id，可直接绑到 stop.refs）。自动按 4 档路由：OpenCLI（Chrome 扩展桥）→ B站公开接口 / gallery-dl 图集快路径 → 本机真实 Chrome CDP（复用用户已登录态）→ 公开静态页/素材浏览器兜底。若遇到登录墙、安全限制（如小红书 300012）或人机验证会如实返回 ok:false 与原因，绝不绕过。",
+        parameters: {
+          url: { type: "string", required: true, description: "用户提供的攻略、帖子或视频链接（http/https）。" },
+          saveImages: { type: "boolean", description: "是否自动把帖子里的实拍图存成档案参考图（默认 true）。" },
+          maxImages: { type: "number", description: "最多保存几张实拍图（默认 6，上限 18）。" },
+          stopId: { type: "string", description: "可选：若已知对应停留点 id，直接绑上去。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "read_link", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_social_search",
+        description:
+          "在小红书 / B站 / 知乎 / 携程 / Instagram / X / Reddit 上直接按关键词搜真实机位攻略帖（走本机 OpenCLI + 用户已登录的 Chrome Browser Bridge）。拿到帖子标题、作者、点赞和链接后，看中哪条再调 explore_read_link 读原文并把实拍图落盘。如果 Browser Bridge 尚未连接，会如实提示，切勿编造搜索结果。",
+        parameters: {
+          platform: {
+            type: "string",
+            required: true,
+            description: "平台名：xiaohongshu | bilibili | zhihu | ctrip | instagram | twitter | reddit。",
+          },
+          query: { type: "string", required: true, description: "搜索关键词，例如「大连 冬季 人像 机位」。" },
+          limit: { type: "number", description: "返回条数（默认 8，上限 15）。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "social_search", args));
         },
       }),
     );
@@ -381,11 +442,84 @@ export function apply(ctx, config) {
 
     register(
       defineTool({
+        name: "explore_link_status",
+        description:
+          "自检本机多平台社媒/外链读取通道的健康状态：OpenCLI（Chrome Browser Bridge 扩展是否连通）、真实 Chrome CDP（9222/远程调试是否开启）、gallery-dl、yt-dlp 以及本地素材浏览器已登录域名。遇到读链接失败或用户询问通道状态时用它一眼定位断点。",
+        parameters: {},
+        output,
+        async execute() {
+          return unwrap(await call("explore", "link_status", {}));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_swarm_delegate",
+        description:
+          "直接从对话启动或查询「群研调研」（轻量 3 路并行调研：官方规则与国内气象 / 实拍机位与可抓取实景图 / 坐标与光影几何，和页面左侧「+ 群研找机位」按钮走同一条链路）。当用户明确要求「交给群研查/核实有没有关门、收费、差评或深度找机位」时传 action:'start' 与 question；要查看进度、结论或导演简报时传 action:'status'。",
+        parameters: {
+          action: { type: "string", description: "start（启动群研，默认）| status（查询当前档案群研进度与结论）。" },
+          question: { type: "string", description: "action='start' 时必填：要群研核实或深度调研的问题。" },
+          background: { type: "string", description: "可选补充背景（服务端会自动附带当前目的地、日期、模特、器材与已有停留点）。" },
+          expected: { type: "string", description: "可选期望产出，例如「逐点核实冬季是否关门、收费、最近差评与备选」。" },
+          constraints: { type: "string", description: "可选约束条件。" },
+          delegationId: { type: "string", description: "action='status' 时可选：只查某一条委托。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "swarm_delegate", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_ref_view",
+        description:
+          "用视觉模型实际看一眼档案里的参考图（每次最多 6 张），核对画面内容到底是什么地标/景物、有没有抓进无关杂图（漫画、聊天截图、广告等），避免盲绑错图。传 refIds 数组（或 stopId 查看某机位已绑的图）。",
+        parameters: {
+          refIds: { type: "array", items: { type: "string" }, description: "要查看的参考图 id 列表（最多 6 张）。" },
+          refId: { type: "string", description: "单张参考图 id（可选）。" },
+          stopId: { type: "string", description: "可选：看某个停留点已绑定的参考图。" },
+          ask: { type: "string", description: "可选：想让视觉模型重点核对什么。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "ref_view", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
+        name: "explore_ref_remove",
+        description:
+          "从这份档案中删除抓错、重复或无关的参考图（会同时通知页面立刻刷新）。清理杂图或替换旧图时使用。",
+        parameters: {
+          refIds: { type: "array", items: { type: "string" }, description: "要删除的参考图 id 列表（最多 30 张）。" },
+          refId: { type: "string", description: "单张参考图 id（可选）。" },
+        },
+        output,
+        async execute(args) {
+          return unwrap(await call("explore", "ref_remove", args));
+        },
+      }),
+    );
+
+    register(
+      defineTool({
         name: "explore_ref_add",
         description:
-          "把网上找到的参考图收进这份档案：服务端抄一份副本（页面和计划书都能稳定显示），同时保留原网页、作者、平台和出处时间。可以直接给图片地址，也可以给带图的网页（会读页面的分享图）。拿不到图时只记来源并告诉你原因，这时照实跟用户说「只有链接」，不要拿别的图顶替。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
+          "把网上找到的参考图收进这份档案，或把已有参考图绑定到停留点（支持单张 refId，也支持 bindings 数组一次批量绑定最多 30 张）。服务端抄一份副本并实时刷新页面。kind：same-spot = 该机位实拍，style = 风格参考，别把风格参考说成实拍。",
         parameters: {
-          url: { type: "string", required: true, description: "图片地址或带图的网页地址（http/https）。" },
+          url: { type: "string", description: "图片地址或带图的网页地址（http/https）；改/绑已有参考图时可不传，改传 refId 或 bindings。" },
+          refId: { type: "string", description: "可选：单张已有参考图 id（用来把它改标为 same-spot 并绑到 stopId）。" },
+          bindings: {
+            type: "array",
+            items: { type: "object", additionalProperties: true },
+            description: '可选：批量绑定数组，例如 [{"refId":"...","stopId":"...","kind":"same-spot"}]（一次最多 30 张）。',
+          },
           kind: { type: "string", description: "same-spot | style。" },
           stopId: { type: "string", description: "关联到哪个停留点（可选）。" },
           author: { type: "string", description: "作者，知道才填。" },

@@ -6,18 +6,21 @@ import type { BenchProps } from '../../WorkbenchStudio';
 import { CreativeError, type CreativeAdapter } from './adapter';
 import { batchable, CreativeAssistant, editOf, EventPicker, kinds, money, OutlineEditor, ProposalCard, type DockBridge } from './NovelPanels';
 import type { Sel } from './Panels';
+import type { EmbedProps } from './embed';
 import './novel-live.css';
 
 type Target = { workId: string; sceneId?: string; chapterId?: string; para?: number };
-export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault, initial, dock, ...props }: BenchProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onWorld: (s?: Sel) => void; onVideo?: () => void; onVault?: () => void; initial?: Target;
+export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault, initial, dock, embedded, canvasTarget, onFocusChange, refresh: refreshTick, ...props }: BenchProps & EmbedProps & { adapter: CreativeAdapter; snapshot: WorldSnapshot; onWorld: (s?: Sel) => void; onVideo?: () => void; onVault?: () => void; initial?: Target;
   /** 44：LiveWorld 统一准备的 @ 候选与 04 交接。 */ dock?: DockBridge }) {
   const [entry] = useState<Target | undefined>(() => { if (initial) return initial; try { return JSON.parse(localStorage.getItem(`creative-selection:${snapshot.world.id}`) ?? 'null') ?? undefined; } catch { return undefined; } });
   const [works, setWorks] = useState<Work[]>([]), [work, setWork] = useState<Work | null>(null), [workId, setWorkId] = useState(entry?.workId ?? '');
   const [sceneId, setSceneId] = useState(entry?.sceneId ?? ''), [snap, setSnap] = useState(snapshot);
-  const [panel, setPanel] = useState<'scene' | 'props' | 'assistant'>(() => dock?.handoff ? 'assistant' : 'scene'), [view, setView] = useState<'text' | 'outline' | 'import' | 'beats'>('text');
+  const [panel, setPanel] = useState<'scene' | 'props' | 'assistant'>(() => dock?.handoff && !embedded ? 'assistant' : 'scene'), [view, setView] = useState<'text' | 'outline' | 'import' | 'beats'>('text');
   // 44：交接来了先展开写作助手，展开后才把交接交给输入框
-  useEffect(() => { if (dock?.handoff) setPanel('assistant'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (dock?.handoff && !embedded) setPanel('assistant'); }, [dock?.handoff?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const [xp, setXp] = useState(true), [xpView, setXpView] = useState<ExplorerView>('files');
+  // 50：嵌入 1000px 左画布时内部右栏（本场 / 待确认）默认收起，顶栏一个「场次信息」小按钮按需展开
+  const [sideOpen, setSideOpen] = useState(!embedded);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false), [selected, setSelected] = useState<string[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]), [next, setNext] = useState<string | null>(null), [filters, setFilters] = useState<Record<string, string>>({});
   const [gen, setGen] = useState<GenerateJob | null>(null), [imp, setImp] = useState<ImportJob | null>(null);
@@ -44,20 +47,44 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
   }, [adapter, filters]);
   const loadWork = useCallback(async (id = idRef.current) => {
     if (!id) return;
-    const token = ++detailToken.current, w = await adapter.work(id);
-    if (id !== idRef.current || token !== detailToken.current) return;
-    if (workRef.current?.id === w.id && workRef.current.revision > w.revision) return;
-    setWork(w); workRef.current = w;
-    setSceneId(old => w.chapters.some(c => c.scenes.some(s => s.id === old)) ? old : w.chapters.find(c => c.id === targetRef.current?.chapterId)?.scenes[0]?.id ?? w.chapters[0]?.scenes[0]?.id ?? '');
-  }, [adapter]);
+    const token = ++detailToken.current;
+    try {
+      const w = await adapter.work(id);
+      if (id !== idRef.current || token !== detailToken.current) return;
+      if (workRef.current?.id === w.id && workRef.current.revision > w.revision) return;
+      setWork(w); workRef.current = w; setError('');
+      setSceneId(old => w.chapters.some(c => c.scenes.some(s => s.id === old)) ? old : w.chapters.find(c => c.id === targetRef.current?.chapterId)?.scenes[0]?.id ?? w.chapters[0]?.scenes[0]?.id ?? '');
+    } catch (e) {
+      if (id !== idRef.current || token !== detailToken.current) return;
+      const code = (e as CreativeError).code;
+      if (code === 'HTTP_404' || code === 'WORK_NOT_FOUND' || code === 'NOT_FOUND') {
+        try { localStorage.removeItem(`creative-selection:${snapshot.world.id}`); } catch { /* ignore */ }
+        idRef.current = ''; setWorkId(''); setWork(null); workRef.current = null; setSceneId(''); setError('');
+        return;
+      }
+      throw e;
+    }
+  }, [adapter, snapshot.world.id]);
   const refresh = useCallback(async () => {
     const [ws, ss] = await Promise.all([adapter.works(), adapter.load()]);
     setWorks(ws); setSnap(ss); snapRef.current = ss;
-    if (!idRef.current && ws.length) setWorkId(ws[0].id);
-    await Promise.all([loadWork(), loadProposals()]);
-  }, [adapter, loadWork, loadProposals]);
+    const cur = idRef.current;
+    if (cur && !ws.some(w => w.id === cur)) {
+      const fallback = ws[0]?.id ?? '';
+      try { if (fallback) localStorage.setItem(`creative-selection:${snapshot.world.id}`, JSON.stringify({ workId: fallback })); else localStorage.removeItem(`creative-selection:${snapshot.world.id}`); } catch { /* ignore */ }
+      idRef.current = fallback; setWorkId(fallback); setWork(null); workRef.current = null; setSceneId(''); setError('');
+      await Promise.all([fallback ? loadWork(fallback) : Promise.resolve(), loadProposals()]);
+      return;
+    }
+    if (!cur && ws.length) { idRef.current = ws[0].id; setWorkId(ws[0].id); }
+    await Promise.all([loadWork(idRef.current), loadProposals()]);
+  }, [adapter, loadWork, loadProposals, snapshot.world.id]);
   useEffect(() => { void refresh().catch(e => setError(e.message)); }, [refresh]);
-  useEffect(() => { setWork(null); setSelected([]); setRange(null); void loadWork(workId).catch(e => setError(e.message)); }, [workId, loadWork]);
+  useEffect(() => {
+    if (workRef.current?.id !== workId) setWork(null);
+    setSelected([]); setRange(null);
+    void loadWork(workId).catch(e => setError(e.message));
+  }, [workId, loadWork]);
   useEffect(() => {
     let timer: number | undefined;
     const stop = adapter.subscribe(snapshot.cursor, ev => {
@@ -87,6 +114,8 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
     const timer = window.setInterval(() => { void adapter.importJob(imp.id).then(i => { if (!off) { setImp(i); if (i.state !== 'running' && i.state !== 'queued') void refresh(); } }).catch(e => { if (!off) setError(e.message); }); }, 1800);
     return () => { off = true; clearInterval(timer); };
   }, [adapter, imp?.id, imp?.state, refresh]);
+  // 48：外壳要求重取（撤销 / 一轮对话结束）
+  useEffect(() => { if (refreshTick) void refresh().catch(e => setError(e.message)); }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
   const act = async (fn: () => Promise<unknown>) => { if (locked.current) return; locked.current = true; setBusy(true); setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } finally { locked.current = false; setBusy(false); } };
   const mutate = async (ops: WorkOp[]) => {
     const w = workRef.current; if (!w) throw Error('请先选择作品');
@@ -107,6 +136,21 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
   };
   const navigate = async (target: Target) => { if (!await flush()) return; targetRef.current = target; setRange(null); setSourcePara(target.para); setWorkId(target.workId); setSceneId(target.sceneId ?? ''); if (target.chapterId && target.workId === workId) setSceneId(work?.chapters.find(c => c.id === target.chapterId)?.scenes[0]?.id ?? ''); setView('text'); };
   const goWorld = async (s?: Sel) => { if (await flush()) onWorld(s); };
+  // 48：解语花把画布带到某部作品 / 某一场：先存正文再跳，并重取（刚写进的正文要看得见）
+  useEffect(() => {
+    if (!canvasTarget || canvasTarget.face !== 'novel') return;
+    const wid = canvasTarget.workId || idRef.current;
+    if (!wid) { void refresh().catch(() => {}); return; }
+    void (async () => {
+      if (wid !== idRef.current) { void adapter.works().then(setWorks).catch(() => {}); }
+      await navigate({ workId: wid, ...(canvasTarget.sceneId ? { sceneId: canvasTarget.sceneId } : {}) });
+      if (wid === idRef.current) await loadWork(wid);
+    })().catch(() => {});
+  }, [canvasTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 48：作者正在看的这一场同步给右栏解语花
+  const focusCb = useRef(onFocusChange); focusCb.current = onFocusChange;
+  const focusScene = work?.chapters.flatMap(c => c.scenes).find(s => s.id === sceneId);
+  useEffect(() => { focusCb.current?.({ workId: workId || null, sceneId: sceneId || null, placeId: focusScene?.placeId ?? null, label: focusScene?.title ?? (work?.title ? `《${work.title}》` : null) }); }, [workId, sceneId, focusScene?.title, focusScene?.placeId, work?.title]);
   // 46：顾问「下一步」跳离小说面前先存正文；没存上就停在这里报错，不丢字也不跳
   const hostNext = dock?.onNextStep;
   const nextStep = hostNext && (async (step: NextStepAction, handoffId: string) => {
@@ -159,12 +203,12 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
   // 批次下拉：从已载入的提议里归纳（按章抽取的同一批共用 batchId），标上所属章节，不让用户手填 id
   const batches = [...proposals.reduce((m, p) => { if (p.batchId) { const x = m.get(p.batchId) ?? { id: p.batchId, n: 0, label: p.origin.source ? work?.chapters.find(c => c.id === p.origin.source!.chapterId)?.title : undefined }; x.n++; m.set(p.batchId, x); } return m; }, new Map<string, { id: string; n: number; label?: string }>()).values()];
   const showSource = (p: Proposal) => { const src = p.origin.source; if (src) void navigate({ workId: src.workId, chapterId: src.chapterId, para: src.para }); };
-  return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="novel" onFace={f => { if (f === 'world') void goWorld(); else if (f === 'video' && onVideo) void flush().then(ok => { if (ok) onVideo(); }); else if (f === 'vault' && onVault) void flush().then(ok => { if (ok) onVault(); }); }}
-    faces={[{ id: 'world', label: '世界观', en: 'WORLD' }, { id: 'novel', label: '小说', en: 'NOVEL' }, { id: 'video', label: '视频', en: 'VIDEO', locked: !onVideo }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享', locked: !onVault }]}
-    strip={<>《{snapshot.world.title}》 · {work?.title ?? '小说'} · 基于 v{work?.baseVersion ?? '—'}</>}
-    status={<><span>真实数据</span><span>{work?.words ?? '—'} 字</span><span>作品修订 {work?.revision ?? '—'}</span><span>累计花费 {jobCost ? money(jobCost) : '未知'}</span></>}>
-    <div className="cr rh cw cn"><Explorer code="CRTV" title="novel/" open={xp} onToggle={() => setXp(!xp)} view={xpView} onView={setXpView} sections={sections} />
-      <section className="cr-center cw-center" data-wb-panel><header className="dv-bar cr-bar"><div className="dv-bar-id"><b>NOVEL</b><small>小说<br />MANUSCRIPT</small></div><div className="cr-work"><strong>{work?.title ?? '选择或建立作品'}</strong>{work && <small className="cn-setline">{settingLine(work)}</small>}</div><div className="cw-row">{(['text', 'beats', 'outline', 'import'] as const).map((v, i) => <button className="rh-btn" key={v} aria-pressed={view === v} onClick={() => void act(async () => { if (await flush()) setView(v); })}>{['正文', '节拍板', '大纲', '导入'][i]}</button>)}</div></header>
+  const body = <div className="cr rh cw cn" data-embedded={embedded || undefined} data-side={sideOpen || undefined}><Explorer code="CRTV" title="novel/" open={xp} onToggle={() => setXp(!xp)} view={xpView} onView={setXpView} sections={sections} />
+      <section className="cr-center cw-center" data-wb-panel><header className="dv-bar cr-bar"><div className="dv-bar-id"><b>NOVEL</b><small>小说<br />MANUSCRIPT</small></div><div className="cr-work"><strong>{work?.title ?? '选择或建立作品'}</strong>{work && <small className="cn-setline">{settingLine(work)}</small>}</div>
+        <div className="cw-row cn-modes">
+          {embedded && <button className="rh-btn cn-side-toggle" aria-pressed={sideOpen} onClick={() => setSideOpen(v => !v)} title={sideOpen ? '收起场次信息，把宽度还给写作画布' : '展开场次信息与待确认'}>场次信息</button>}
+          {(['text', 'beats', 'outline', 'import'] as const).map((v, i) => <button className="rh-btn" key={v} aria-pressed={view === v} onClick={() => void act(async () => { if (await flush()) setView(v); })}>{['正文', '节拍板', '大纲', '导入'][i]}</button>)}
+        </div></header>
         {error && <div className="cw-banner" role="alert">{error}<button className="rh-btn" onClick={() => setError('')}>关闭</button></div>}
         {gen && (gen.state === 'running' || gen.workId === workId) && <div className="cw-banner">生成《{works.find(w => w.id === gen.workId)?.title ?? '作品'}》：{gen.done.length}/{gen.sceneIds.length} 场 · {{ running: '生成中', stopped: '已停止', done: '已完成', failed: '失败' }[gen.state]} · {money(gen.cost)} {gen.error}{gen.state === 'running' ? <button className="rh-btn" onClick={() => void act(async () => setGen(await adapter.generation(gen.workId, gen.id, true)))}>停止生成</button> : <button className="rh-btn" onClick={() => { setGen(null); localStorage.removeItem(`creative-generate:${snapshot.world.id}`); }}>知道了</button>}</div>}
         {imp && (['queued', 'running', 'paused'].includes(imp.state) || imp.workId === workId) && <div className="cw-banner">导入《{works.find(w => w.id === imp.workId)?.title ?? '作品'}》：{imp.chapters.done}/{imp.chapters.total} 章 · {imp.current?.title} · {{ queued: '排队', running: '导入中', paused: '已暂停', done: '已完成', failed: '失败' }[imp.state]} · {money(imp.cost)} {imp.error}{['queued', 'running', 'paused'].includes(imp.state) ? <button className="rh-btn" onClick={() => void act(async () => setImp(await adapter.importJob(imp.id, imp.state === 'paused' ? 'resume' : 'pause')))}>{imp.state === 'paused' ? '继续导入' : '暂停导入'}</button> : <button className="rh-btn" onClick={() => { setImp(null); localStorage.removeItem(`creative-import:${snapshot.world.id}`); }}>知道了</button>}</div>}
@@ -177,18 +221,25 @@ export default function LiveNovel({ adapter, snapshot, onWorld, onVideo, onVault
               onSync={(itemId, action) => void act(async () => { if (!await flush()) return; if (action === 'suggest') { await mutate([{ op: 'sync.suggest', itemId, sceneIds: [scene.id] }]); setPanel('props'); } else { const reason = window.prompt('为什么这段不用改？（会记下来）', '这段写的是旧事，不受影响'); if (reason == null) return; await mutate([{ op: 'sync.dismiss', itemId, sceneId: scene.id, reason }]); } })} />
           </> : <div className="cw-blank"><p>还没有场景，请先编辑并确认大纲，或导入小说。</p><button className="rh-btn" onClick={() => setView('outline')}>编辑大纲</button></div>}
       </section>
-      <aside className="cw-side"><nav className="cw-tabs">{(['scene', 'props', 'assistant'] as const).map((p, i) => <button key={p} aria-selected={panel === p} onClick={() => setPanel(p)}>{['本场', '待确认', '助手'][i]}</button>)}</nav><div className="cw-side-body">
+      <aside className="cw-side" hidden={!sideOpen}><nav className="cw-tabs">{(embedded ? ['scene', 'props'] as const : ['scene', 'props', 'assistant'] as const).map((p, i) => <button key={p} aria-selected={panel === p} onClick={() => setPanel(p)}>{['本场', '待确认', '助手'][i]}</button>)}
+      {embedded && <button className="cw-side-close" aria-label="收起场次信息" title="收起，把宽度还给写作画布" onClick={() => setSideOpen(false)}>×</button>}</nav><div className="cw-side-body">
         {panel === 'scene' && work && <div className="cw-pane cw-form"><h3>{scene?.title ?? '作品'}</h3>{scene && <SceneSettings key={`${work.id}:${scene.id}:${scene.goal}`} scene={scene} snap={snap} save={patch => act(async () => { if (await flush()) await mutate([{ op: 'scene.update', id: scene.id, patch }]); })} />}
           {scene && scene.eventIds.length > 0 && <p className="cn-jumps">{scene.eventIds.map(id => <button key={id} className="cw-link" onClick={() => void goWorld({ kind: 'event', id })}>{snap.events.find(e => e.id === id)?.title ?? id} ↗</button>)}</p>}<p className="cw-muted">{scene?.words ?? 0} 字 · 目标 {scene?.targetWords ?? '未设'}</p></div>}
         {panel === 'props' && <><div className="cw-pane cw-form cn-filters"><label>种类<select value={filters.kind ?? ''} onChange={e => setFilters({ ...filters, kind: e.target.value })}><option value="">全部</option>{['entity', 'event', 'merge', 'relation', 'rule', 'map_edit', 'route', 'itinerary', 'text_edit'].map(k => <option key={k} value={k}>{kinds[k]}</option>)}</select></label><label>批次<select value={filters.batchId ?? ''} onChange={e => setFilters({ ...filters, batchId: e.target.value })}><option value="">全部批次</option>{batches.map((b, i) => <option key={b.id} value={b.id}>{b.label ?? `第 ${i + 1} 批`} · {b.n} 条</option>)}</select></label><select aria-label="疑点筛选" value={filters.doubt ?? ''} onChange={e => setFilters({ ...filters, doubt: e.target.value })}><option value="">全部疑点状态</option><option value="true">有疑点</option><option value="false">无疑点</option></select><select aria-label="处理状态" value={filters.status ?? ''} onChange={e => setFilters({ ...filters, status: e.target.value })}><option value="">待处理</option>{['accepted', 'rejected', 'deferred'].map(s => <option key={s} value={s}>{{ accepted: '已接受', rejected: '已拒绝', deferred: '暂缓' }[s]}</option>)}</select>
           <button className="rh-btn" disabled={busy || !proposals.some(batchable)} onClick={() => void act(async () => { const ps = proposals.filter(batchable).slice(0, 40); const s = await adapter.load(); await adapter.ops(s.world.revision, ps.map(p => ({ op: 'proposal.decide' as const, id: p.id, decision: 'accepted' as const }))); await refresh(); })}>接受当前列表明确项（最多 40 条）</button></div>
           {proposals.map(p => <ProposalCard key={p.id} proposal={p} busy={busy} decide={decide} acceptText={acceptText} source={showSource} />)}{!proposals.length && <p className="cw-pane">没有符合条件的提议。</p>}{next && <button className="rh-btn" onClick={() => void loadProposals(next).catch(e => setError(e.message))}>加载更多</button>}</>}
-        <div className="cw-dock" hidden={panel !== 'assistant'}><CreativeAssistant adapter={adapter} viewing={{ face: 'novel', ...(scene ? { ref: { kind: 'scene' as const, id: scene.id, label: scene.title } } : {}) }} workId={workId || undefined} sceneId={sceneId || undefined} onUpdate={() => void refresh().catch(e => setError(e.message))}
+        {!embedded && <div className="cw-dock" hidden={panel !== 'assistant'}><CreativeAssistant adapter={adapter} viewing={{ face: 'novel', ...(scene ? { ref: { kind: 'scene' as const, id: scene.id, label: scene.title } } : {}) }} workId={workId || undefined} sceneId={sceneId || undefined} onUpdate={() => void refresh().catch(e => setError(e.message))}
           assetAt={dock?.assetAt} handoff={panel === 'assistant' ? dock?.handoff : null} onHandoffConsumed={dock?.onHandoffConsumed}
           onNextStep={nextStep}
-          canAutoRun={!!work && !!sceneId} /></div>
+          canAutoRun={!!work && !!sceneId} /></div>}
       </div></aside>
-    </div>
+    </div>;
+  if (embedded) return body;
+  return <BenchFrame code="CRTV" section="004" file={props.file} reduced={props.reduced} chrome={props.chrome} face="novel" onFace={f => { if (f === 'world') void goWorld(); else if (f === 'video' && onVideo) void flush().then(ok => { if (ok) onVideo(); }); else if (f === 'vault' && onVault) void flush().then(ok => { if (ok) onVault(); }); }}
+    faces={[{ id: 'world', label: '世界观', en: 'WORLD' }, { id: 'novel', label: '小说', en: 'NOVEL' }, { id: 'video', label: '视频', en: 'VIDEO', locked: !onVideo }, { id: 'vault', label: '公共资产库', en: 'VAULT · 跨项目共享', locked: !onVault }]}
+    strip={<>《{snapshot.world.title}》 · {work?.title ?? '小说'} · 基于 v{work?.baseVersion ?? '—'}</>}
+    status={<><span>真实数据</span><span>{work?.words ?? '—'} 字</span><span>作品修订 {work?.revision ?? '—'}</span><span>累计花费 {jobCost ? money(jobCost) : '未知'}</span></>}>
+    {body}
   </BenchFrame>;
 }
 

@@ -55,6 +55,7 @@ import {
 } from "../explore/profiles";
 import { planUsage } from "../explore/usage";
 import { searchPlaces } from "../explore/providers";
+import { detectLinkReaderStatus } from "../explore/link-reader";
 import {
   defaultFontFile,
   generateBook,
@@ -67,7 +68,7 @@ import { mapConfigFrom, type MapConfig } from "../explore/map-config";
 import { publishAccountEvent } from "../dossier/service";
 import { appendFieldEvents, listFieldEvents } from "../explore/field";
 import { cameraPointOf, loadScene, queueLightRefresh, refreshStopLight2 } from "../explore/light-job";
-import type { OverpassTransport, SceneStore } from "../explore/scene";
+import { overrideBuildingHeight, type OverpassTransport, type SceneStore } from "../explore/scene";
 import type { ElevationTransport } from "../explore/terrain";
 import { readRevision, snapshotRevision } from "../explore/revisions";
 import {
@@ -150,6 +151,8 @@ export function publishCamera(
 }
 
 export function registerExploreApi(app: Hono<ApiEnv>, database: Database, options: ExploreApiOptions = {}) {
+  app.get("/v1/explore/link-reader/status", async (c) => c.json(await detectLinkReaderStatus()));
+
   app.get("/v1/explore/plans/:dossierId", (c) =>
     database.withAccount(c.get("accountId"), async (client) =>
       c.json(await readPlan(client, c.get("accountId"), c.req.param("dossierId"))),
@@ -725,9 +728,10 @@ export function registerExploreApi(app: Hono<ApiEnv>, database: Database, option
         : plan.document.stops.find((row) => row.state === "confirmed") ?? plan.document.stops[0];
       if (!stop) throw new ApiFailure("STOP_NOT_FOUND", 404, "计划里还没有停留点，先加一个机位再来取建筑。");
       if (wanted && !stop) throw new ApiFailure("STOP_NOT_FOUND", 404, "计划里没有这个停留点。");
-      const loaded = await loadScene(lightDeps(), { at: cameraPointOf(stop) });
-      // 打开了机位面但还没算过受光（新加的点、或换了位置）：顺手排一次重算，算完推 explore.light。
-      if (!stop.light2 || stop.light2.sceneId !== loaded.scene.id)
+      const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+      const loaded = await loadScene(lightDeps(), { at: cameraPointOf(stop), ...(refresh ? { refresh: true } : {}) });
+      // 打开了机位面但还没算过受光（新加的点、换了位置或刚刷新补全卫星楼高）：顺手排一次重算，算完推 explore.light。
+      if (refresh || !stop.light2 || stop.light2.sceneId !== loaded.scene.id)
         void refreshStopLight2(lightDeps(), {
           account: c.get("accountId"),
           dossier,
@@ -736,6 +740,60 @@ export function registerExploreApi(app: Hono<ApiEnv>, database: Database, option
       return c.json(loaded.scene);
     }),
   );
+
+  // 手动补填或清空单栋建筑高度（写回场景缓存并立刻重算该停留点受光）。
+  app.post("/v1/explore/plans/:dossierId/scene/building-height", async (c) => {
+    const account = c.get("accountId");
+    const dossier = c.req.param("dossierId");
+    const raw = (await c.req.json().catch(() => ({}))) as {
+      stopId?: unknown;
+      buildingId?: unknown;
+      heightM?: unknown;
+      levels?: unknown;
+    };
+    const stopId = typeof raw.stopId === "string" ? raw.stopId : "";
+    const buildingId = typeof raw.buildingId === "string" ? raw.buildingId : "";
+    if (!stopId || !buildingId)
+      throw new ApiFailure("INVALID_INPUT", 400, "缺少 stopId 或 buildingId。");
+    if (!options.sceneStore)
+      throw new ApiFailure("SCENE_STORE_UNAVAILABLE", 503, "场景缓存未启用，暂不能保存楼高补填。");
+    const stop = await database.withAccount(account, async (client) => {
+      const { plan } = await loadPlan(client, account, dossier);
+      const hit = plan.document.stops.find((row) => row.id === stopId);
+      if (!hit) throw new ApiFailure("STOP_NOT_FOUND", 404, "计划里没有这个停留点。");
+      return hit;
+    });
+    const heightM =
+      raw.heightM === null || raw.heightM === undefined
+        ? null
+        : Number.isFinite(Number(raw.heightM))
+          ? Number(raw.heightM)
+          : null;
+    const levels =
+      raw.levels === null || raw.levels === undefined
+        ? null
+        : Number.isFinite(Number(raw.levels))
+          ? Number(raw.levels)
+          : null;
+    const updated = await overrideBuildingHeight({
+      store: options.sceneStore,
+      origin: cameraPointOf(stop),
+      buildingId,
+      heightM,
+      levels,
+    });
+    if (!updated)
+      throw new ApiFailure("BUILDING_NOT_FOUND", 404, "当前场景缓存里找不到这栋楼，请先刷新白模。");
+    publishAccountEvent(account, "exploration", {
+      type: "explore.scene",
+      dossierId: dossier,
+      stopId,
+      sceneId: updated.id,
+      status: updated.coverage.status,
+    } as never);
+    void refreshStopLight2(lightDeps(), { account, dossier, stopId }).catch(() => undefined);
+    return c.json(updated);
+  });
 
   // 手动重算：位置 / 高度 / 日期改完后页面点一下。算完返回新版本，页面再重取计划。
   app.post("/v1/explore/plans/:dossierId/light/recompute", async (c) => {

@@ -38,6 +38,8 @@ function editable(v: Json): Record<string, string> | string {
 
 export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter: InboxAdapter; onClose: () => void; onRemaining?: (n: number) => void }) {
   const [entries, setEntries] = useState<Entry[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [reports, setReports] = useState<InboxReport[]>([]);
   useEffect(() => { adapter.reports?.().then(setReports).catch(() => {}); }, [adapter]);
   const [done, setDone] = useState<Record<string, Done>>({});
@@ -58,16 +60,23 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
   useEffect(() => { const on = () => setRev(r => r + 1); window.addEventListener('reinlab:inbox-refresh', on); return () => window.removeEventListener('reinlab:inbox-refresh', on); }, []);
   useEffect(() => {
     let live = true;
+    setLoading(true); setLoadError('');
     adapter.load().then(({ promotions, approvals }) => {
       if (!live) return;
       const order = Object.keys(BENCH);
       const ps = [...promotions].sort((a, b) => order.indexOf(a.source.bench) - order.indexOf(b.source.bench) || Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
       const list: Entry[] = [...ps.map(p => ({ kind: 'promotion' as const, p })), ...approvals.map(a => ({ kind: 'approval' as const, a }))];
-      setEntries(list); setSel(cur => cur && list.some(e => idOf(e) === cur) ? cur : list[0] ? idOf(list[0]) : null);
-    }).catch(() => live && setError('收件箱暂时打不开，稍后会再试。'));
+      setEntries(list); setLoading(false);
+      setSel(cur => cur && list.some(e => idOf(e) === cur) ? cur : list[0] ? idOf(list[0]) : null);
+    }).catch((e: unknown) => {
+      if (!live) return;
+      // 读取失败也要落态：entries 置空，显示错误和重试，不再永远停在「正在读取收件箱…」。
+      setEntries([]); setLoading(false);
+      setLoadError(e instanceof Error && e.message ? e.message : '收件箱暂时打不开，请稍后重试。');
+    });
     return () => { live = false; };
   }, [adapter, rev]);
-  useEffect(() => { sheet.current?.focus(); }, [entries === null]);
+  useEffect(() => { sheet.current?.focus(); }, [loading]);
 
   const pending = useMemo(() => (entries ?? []).filter(e => !done[idOf(e)] && !(e.kind === 'approval' && e.a.state === 'indeterminate')), [entries, done]);
   useEffect(() => { if (entries) onRemaining?.(pending.length); }, [pending.length, entries, onRemaining]);
@@ -123,7 +132,7 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
   function onKey(e: KeyboardEvent) {
     // 只有收件箱自己的输入框算「正在编辑」；焦点停在后面页面的输入框里（比如助手对话框）时，Esc 照样关收件箱
     if ((e.target as HTMLElement | null)?.closest?.('.ibx textarea, .ibx input')) { if (e.key === 'Escape') setEditing(null); return; }
-    if (!entries) { if (e.key === 'Escape') onClose(); return; }
+    if (loading || !entries) { if (e.key === 'Escape') onClose(); return; }
     const i = entries.findIndex(x => idOf(x) === sel);
     const k = e.key.toLowerCase();
     if (k === 'escape') { editing ? setEditing(null) : onClose(); }
@@ -147,7 +156,7 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
   const groups = Object.keys(BENCH).map(b => ({ b, list: promos.filter(e => e.p.source.bench === b) })).filter(g => g.list.length);
   const actionable = (entries ?? []).filter(e => !(e.kind === 'approval' && e.a.state === 'indeterminate'));
   const total = actionable.length, handled = Object.keys(done).length;
-  const allDone = entries !== null && pending.length === 0;
+  const allDone = !loading && !loadError && entries !== null && pending.length === 0;
 
   const row = (e: Entry) => {
     const id = idOf(e), d = done[id];
@@ -165,7 +174,7 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
       <header className="ibx-head">
         <span className="ibx-mark">INBOX</span>
         <div className="ibx-title"><strong>上线时待批准</strong>
-          <span>{entries === null ? '正在读取…' : entries.length === 0 ? '你离开期间没有新的待办' : `你离开期间：${promos.length} 条提议记住 · ${approvals.length} 个动作等你确认`}</span></div>
+          <span>{loading ? '正在读取…' : loadError ? '收件箱没读出来' : (entries?.length ?? 0) === 0 ? '你离开期间没有新的待办' : `你离开期间：${promos.length} 条提议记住 · ${approvals.length} 个动作等你确认`}</span></div>
         <div className="ibx-progress" aria-label={`已处理 ${handled} / ${total}`}>{actionable.map(e => <i key={idOf(e)} data-on={done[idOf(e)] ? true : undefined} data-cur={idOf(e) === sel || undefined} />)}<small>{handled} / {total}</small></div>
         <button className="ibx-later" onClick={onClose}>稍后处理<kbd>Esc</kbd></button>
       </header>
@@ -188,7 +197,8 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
         </nav>
 
         <article className="ibx-detail" aria-live="polite">
-          {entries === null ? <p className="ibx-loading">正在读取收件箱…</p>
+          {loading ? <p className="ibx-loading">正在读取收件箱…</p>
+            : loadError ? <div className="ibx-clear"><span className="ibx-bigstamp">读取失败</span><p>{loadError}</p><button className="ibx-go" onClick={() => setRev(r => r + 1)}>重试</button></div>
             : allDone && !cur ? <div className="ibx-clear"><span className="ibx-bigstamp">{handled ? '已清空' : '无待办'}</span><p>{handled ? `处理了 ${handled} 件事。批准的内容从下一次读取开始生效，驳回的不会再提。` : '你离开期间没有需要你决定的事。AI 提议记住什么、或者有动作要你确认时，会出现在这里。'}</p><button className="ibx-go" onClick={onClose}>进入终端</button></div>
             : cur?.kind === 'promotion' ? <PromotionView p={cur.p} d={done[cur.p.id]} editing={editing} setEditing={setEditing} openEv={openEv} toggle={toggleEvidence} old={old} />
             : cur?.kind === 'approval' ? <ApprovalView a={cur.a} d={done[cur.a.id]} answers={answers[cur.a.id] ?? []} setAnswers={v => setAnswers(m => ({ ...m, [cur.a.id]: v }))} ask={asks[cur.a.id] ?? EMPTY_ASK} setAsk={v => setAsks(m => ({ ...m, [cur.a.id]: v }))} card={cardAns[cur.a.id] ?? {}} setCard={v => setCardAns(m => ({ ...m, [cur.a.id]: v }))} />

@@ -38,6 +38,38 @@ export function stopFeatures(plan: ExplorePlan, selected: string | null) {
 
 export const routeFeatures = (plan: ExplorePlan) => fc(plan.routes.filter(r => r.geometry).map(r => ({ type: 'Feature', geometry: r.geometry, properties: { from: r.from, to: r.to } })));
 
+/** 每段路线中点的交通方式与耗时胶囊（步行 / 打车 / 公交，点击可就地切换单段交通方式）。 */
+export function routeMidFeatures(plan: ExplorePlan) {
+  const stopById = new Map(plan.stops.map(s => [s.id, s]));
+  const feats: any[] = [];
+  for (const r of plan.routes) {
+    const coords = r.geometry?.coordinates as LngLat[] | undefined;
+    let mid: LngLat | null = null;
+    if (coords && coords.length >= 2) {
+      mid = coords[Math.floor(coords.length / 2)];
+    } else {
+      const a = stopById.get(r.from), b = stopById.get(r.to);
+      if (a && b) {
+        const ca = center(a), cb = center(b);
+        mid = [(ca[0] + cb[0]) / 2, (ca[1] + cb[1]) / 2];
+      }
+    }
+    if (!mid) continue;
+    const toStop = stopById.get(r.to);
+    const mode = r.mode ?? toStop?.travelMode ?? (/公交|地铁/.test(r.source?.name ?? '') ? 'transit' : /驾车|打车/.test(r.source?.name ?? '') ? 'driving' : 'walking');
+    const modeText = mode === 'driving' ? '打车' : mode === 'transit' ? '公交' : '步行';
+    const min = r.durationS != null ? Math.max(1, Math.round(r.durationS / 60)) : null;
+    const dist = r.distanceM != null ? (r.distanceM >= 1000 ? `${(r.distanceM / 1000).toFixed(1)}km` : `${r.distanceM}m`) : '';
+    const label = min != null ? `${modeText} ${min}分` : `${modeText} 未知`;
+    feats.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: mid },
+      properties: { from: r.from, to: r.to, mode, label, dist, min: min ?? -1, toName: toStop?.name ?? '' },
+    });
+  }
+  return fc(feats);
+}
+
 /** 画布：线、箭头、区域、笔记、标注；箭头头部用一个朝向末段方位的三角符号。 */
 export function canvasFeatures(objs: CanvasObject[]) {
   const lines: any[] = [], fills: any[] = [], notes: any[] = [], heads: any[] = [];

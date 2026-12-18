@@ -24,6 +24,10 @@ export function applyOps(s: ExploreSnapshot, applied: AppliedOp[], revision: num
 
 export type LogLine = { id: string; actor: 'agent' | 'user'; text: string; at: number };
 
+/** 空计划（没目的地也没停留点）不请求 /weather：服务端会 409，页面也只会得到无意义失败。 */
+export const planHasLocation = (plan?: Pick<ExplorePlan, 'destination' | 'stops'> | null): boolean =>
+  !!plan && (!!plan.destination || plan.stops.length > 0);
+
 export function useExplore(adapter: ExploreAdapter) {
   const [snap, setSnap] = useState<ExploreSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);

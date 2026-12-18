@@ -2,7 +2,7 @@
 // mock 版在 mockSwarm.ts（快照 + 事件回放），live 版在 src/data/swarm-live.ts（接 /v1/swarm/* 与事件流）。
 // 数据类型全部来自共用契约，这里不另抄。
 import type {
-  BoardPost, BusEntry, Claim, Evidence, Intervention, InterventionKind, MemberLogItem, MemberRole, Review, SwarmReport, SwarmRun, SwarmSnapshot, SwarmTaskState,
+  BoardPost, BusEntry, Claim, Evidence, EvidencePackManifest, Intervention, InterventionKind, MemberLogItem, MemberRole, Review, SwarmReport, SwarmRun, SwarmSnapshot, SwarmTaskState,
 } from '../../../../../packages/contracts/src/swarm';
 
 export type * from '../../../../../packages/contracts/src/swarm';
@@ -69,7 +69,8 @@ export interface SwarmAdapter {
   decideCard(id: string, decision: 'approve' | 'reject', answers?: Record<string, unknown>): Promise<void>;
   /** 版本不符时 reject（code=PLAN_STALE），并已用服务端给的最新计划刷新。 */
   confirmPlan(planVersion: number, limits?: { rounds: number; minutes: number }): Promise<void>;
-  report(): Promise<SwarmReport | null>;
+  report(version?: number): Promise<SwarmReport | null>;
+  evidencePack(version: number): Promise<EvidencePackManifest>;
   claim(claimId: string, version?: number): Promise<ClaimDetail>;
   evidence(evidenceId: string): Promise<EvidenceDetail>;
   readEvidence(claimId: string, evidenceId: string): Promise<ReadLink>;

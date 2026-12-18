@@ -32,17 +32,38 @@ const output = {
 
 export function apply(ctx, config) {
   const controlUrl = required(config, "controlUrl").replace(/\/+$/, "");
-  const role = config.role === "writer" ? "writer" : config.role === "director" ? "director" : "advisor";
+  const role =
+    config.role === "companion"
+      ? "companion"
+      : config.role === "writer"
+        ? "writer"
+        : config.role === "director"
+          ? "director"
+          : "advisor";
   const call = async (tool, args) => {
     const token = await readToken(config);
-    const response = await fetch(`${controlUrl}/kernel/tool`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": token },
-      body: JSON.stringify({ server: "creative", tool, args }),
-      // 长工具（look / generate_map / fetch_map_source）在控制面那头自己限时；
-      // 这里给足 30 分钟，避免插件先断。
-      signal: AbortSignal.timeout(30 * 60_000),
-    });
+    const idempotent = tool === "focus_canvas" || tool === "vault_browse" || tool === "read_world" || tool === "read_novel" || tool === "read_stage" || tool === "inspect_place_refs";
+    let response;
+    for (let attempt = 0; attempt < (idempotent ? 2 : 1); attempt += 1) {
+      try {
+        response = await fetch(`${controlUrl}/kernel/tool`, {
+          method: "POST",
+          // 显式关闭长连接，避免长任务间隙 Node undici 复用已被服务端回收的空闲连接导致 fetch failed
+          headers: { "content-type": "application/json", "x-api-key": token, connection: "close" },
+          body: JSON.stringify({ server: "creative", tool, args }),
+          // 长工具（look / generate_map / fetch_map_source）在控制面那头自己限时；
+          // 这里给足 30 分钟，避免插件先断。
+          signal: AbortSignal.timeout(30 * 60_000),
+        });
+        break;
+      } catch (error) {
+        if (attempt === 0 && idempotent) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw error;
+      }
+    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok) return { error: String(body.message ?? body.error ?? `工具返回 ${response.status}`) };
     return body.result ?? {};
@@ -74,8 +95,8 @@ export function apply(ctx, config) {
         output,
         ...(tool.timeoutMs ? { timeoutMs: tool.timeoutMs } : {}),
         async execute(args) {
-          // 看板截图：控制面把 PNG 一起回来，这里交附件服务换成图片块，模型直接看图。
-          const payload = { ...(args ?? {}), ...(config.directImage && tool.name === "look" ? { __directImage: true } : {}) };
+          // 看板截图 / 实景参考图：控制面把图片一起回来，这里交附件服务换成图片块，模型直接看图。
+          const payload = { ...(args ?? {}), ...(config.directImage && (tool.name === "look" || tool.name === "inspect_place_refs") ? { __directImage: true } : {}) };
           const result = await call(tool.name, payload);
           if (result.error) return { error: result.error };
           if (result.image && result.image.base64) {

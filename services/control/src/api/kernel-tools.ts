@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type pg from "pg";
+import sharp from "sharp";
 import { createHash, randomUUID } from "node:crypto";
 import { canonical } from "../api/context";
 import { ApiFailure } from "../api/errors";
@@ -9,12 +10,14 @@ import { paperHandle } from "../mcp/papers";
 import { announceDossierChanged, nameFromPaper, publishAccountEvent } from "../dossier/service";
 import { applyOps, loadPlan, readPlan, stopCenter, weatherView, type OpsOutcome } from "../explore/service";
 import { createProfile, deleteProfile, listProfiles, updateProfile } from "../explore/profiles";
-import { addWebRef, fetchWebRef, listRefs, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
+import { addWebRef, fetchWebRef, listRefs, readRefImage, removeRef, updateRefBinding, type ExploreStorage, type WeatherLikeTransport } from "../explore/refs";
+import { detectLinkReaderStatus, readExploreLink, searchSocialPosts } from "../explore/link-reader";
+import type { ExploreSwarmBridge } from "./delegation-api";
 import { reviewTool, REVIEW_TOOLS } from "../explore/review-tools";
 import { cameraPointOf, computeStopLight2For, loadScene } from "../explore/light-job";
 import type { PhotoStore } from "../explore/photo-store";
 import type { PhotoReader } from "../explore/photo-reader";
-import { searchPlaces, stopPoint, walkingRoute } from "../explore/providers";
+import { drivingRoute, multiStopRoute, searchPlaces, stopPoint, transitRoute, walkingRoute } from "../explore/providers";
 import { computeStopLight } from "../explore/terrain";
 import { planUsage } from "../explore/usage";
 import { prepareBook, type BookPlan } from "../explore/book-job";
@@ -157,6 +160,20 @@ import {
 /** Reading tools the kernel may call. Nothing else is forwarded. */
 export const KERNEL_TOOLS: Record<string, string[]> = {
   papers: ["search", "fetch", "pages", "register"],
+  // 群研共用只读感知：宿主留档、CAS 精读与真实 provider 回执；绝不授予 explore.ops 等外部写权限。
+  sensing: [
+    "web_search",
+    "social_search",
+    "paper_search",
+    "web_fetch",
+    "read_link",
+    "doc_section",
+    "doc_grep",
+    "geo_places",
+    "geo_route",
+    "weather",
+    "probe_asset",
+  ],
   cards: ["card.layer", "card.finding", "clarify.question"],
   // 课程台最小能力：提交一份学习计划并入档。计划确认与入档是同一次批准。
   courses: ["plan"],
@@ -164,7 +181,21 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
   // meta 是插件在建任务、建成员时登记的研究语义（路线、父任务、角色、显示名）。
   // MVP-2：submit 交结论/证据/留言，query 增量读黑板，approach 登记路线。
   // MVP-3：review 是反驳/核实的审查入口。
-  swarm: ["plan", "log", "status", "meta", "submit", "query", "approach", "review", "narrative", "coverage"],
+  // v2：probe / deliver 是资产探针与结构化契约交付的静态路由占位（本批返回 501）。
+  swarm: [
+    "plan",
+    "log",
+    "status",
+    "meta",
+    "submit",
+    "query",
+    "approach",
+    "review",
+    "narrative",
+    "coverage",
+    "probe",
+    "deliver",
+  ],
   // 探索台的计划与画布：和页面调同一组服务函数，只是 via='agent'。
   explore: [
     "get",
@@ -188,6 +219,12 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "usage",
     "book",
     "ref_add",
+    "ref_view",
+    "ref_remove",
+    "read_link",
+    "social_search",
+    "link_status",
+    "swarm_delegate",
     "places",
     "route",
     "light",
@@ -230,6 +267,14 @@ const ALWAYS_ALLOWED_TOOLS = new Set([
   "swarm.status",
   "swarm.meta",
   "swarm.log",
+  "swarm.narrative",
+  "swarm.coverage",
+  "swarm.probe",
+  "swarm.deliver",
+  // 软水位后仍开放的本地 CAS/字节精读与成员的收尾动作。
+  "sensing.doc_section",
+  "sensing.doc_grep",
+  "sensing.probe_asset",
 ]);
 
 /** Actions that need the user's one-shot approval before they run. */
@@ -248,6 +293,12 @@ export type KernelToolCall = {
   server: string;
   tool: string;
   args: Record<string, unknown>;
+  /** 由 /kernel/tool 核验（成员令牌优先，否则查 swarm_meta/DSH 登记）后的成员上下文。 */
+  member?: string;
+  role?: string;
+  routeId?: string | null;
+  taskId?: string | null;
+  sessionId?: string | null;
 };
 
 export type KernelToolDependencies = {
@@ -278,13 +329,247 @@ export type KernelToolDependencies = {
   photoReader?: PhotoReader;
   /** 看图计价的峰值费率。 */
   reviewPricing?: { inputPerMillion: number; outputPerMillion: number };
+  /** 探索台跨台委托群研桥（启动与查询，同页面「+ 群研找机位」一致）。 */
+  exploreSwarm?: ExploreSwarmBridge;
   /** 建筑场景 + 双位置受光（B4）的取数通道与缓存。 */
   lightOptions?: import("../explore/light-job").LightJobOptions;
   /** 抓取通道：缺省用真实 fetch。 */
   refTransport?: WeatherLikeTransport;
+  /** 共享感知总线注入（由 createApp 可选透传；实际路由在 kernel/dispatch.ts）。 */
+  sensing?: import("../kernel/dispatch").SensingRuntimeSource;
   /** Executes an allowed tool against the business layer. */
   dispatch: (call: KernelToolCall) => Promise<unknown>;
 };
+
+type KernelMemberBinding = {
+  member: string;
+  role: string;
+  routeId: string | null;
+  taskId: string | null;
+  sessionId: string | null;
+};
+
+const MEMBER_ROLES = new Set(["lead", "researcher", "critic", "verifier", "reviewer"]);
+const LEAD_ONLY_SWARM_TOOLS = new Set(["coverage", "status", "narrative", "deliver"]);
+
+const firstNonEmpty = (...values: unknown[]): string | undefined => {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+};
+
+const recordOf = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+/**
+ * 成员身份绑定（PRD §3）：run token 只标识 (account, dossier, run)。
+ * - 提供了成员作用域令牌（主令牌或 x-kernel-member-token / body.memberToken）时优先认凭证；
+ * - 否则从该 run 的 swarm_meta 成员登记 / DSH 会话登记核验成员、角色与路线，
+ *   绝不盲信 args.member / args.role / args.routeId 自报。
+ */
+async function resolveKernelMember(
+  client: pg.PoolClient,
+  auth: KernelAuth,
+  claims: {
+    account: string;
+    dossier: string;
+    run: string;
+    member?: string;
+    role?: string;
+    routeId?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+  },
+  input: {
+    server: string;
+    tool: string;
+    args: Record<string, unknown>;
+    body: Record<string, unknown>;
+    memberToken?: string;
+    now: number;
+  },
+): Promise<KernelMemberBinding | null> {
+  const { server, tool, args, body, now } = input;
+  const runInfo = (
+    await client.query(
+      `select r.mode, s.lead_session
+         from run r
+         left join swarm_run s on s.account_id=r.account_id and s.run_id=r.id
+        where r.id=$1 and r.account_id=$2`,
+      [claims.run, claims.account],
+    )
+  ).rows[0] as { mode?: string; lead_session?: string | null } | undefined;
+  const isSwarmRun = runInfo?.mode === "swarm" || Boolean(runInfo?.lead_session);
+
+  const requestedMember = firstNonEmpty(
+    args.member,
+    args.memberId,
+    args.member_id,
+    body.member,
+  );
+
+  // 1) 成员作用域令牌优先。
+  let scoped: (typeof claims & { member: string; role: string }) | undefined;
+  if (auth.hasMemberScope(claims as never)) scoped = claims as never;
+  const secondaryToken = firstNonEmpty(input.memberToken, body.memberToken, body.member_token);
+  if (secondaryToken) {
+    let verified;
+    try {
+      verified = auth.verify(secondaryToken, now);
+    } catch {
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "成员绑定令牌无效。");
+    }
+    if (
+      verified.account !== claims.account ||
+      verified.dossier !== claims.dossier ||
+      verified.run !== claims.run
+    )
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "成员绑定令牌与运行令牌不一致。");
+    if (!auth.hasMemberScope(verified))
+      throw new ApiFailure("KERNEL_MEMBER_TOKEN_INVALID", 401, "提供的令牌不含成员作用域。");
+    scoped = verified;
+  }
+  if (scoped) {
+    const binding: KernelMemberBinding = {
+      member: scoped.member,
+      role: scoped.role,
+      routeId: scoped.routeId ?? null,
+      taskId:
+        scoped.taskId ??
+        firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ??
+        null,
+      sessionId:
+        scoped.sessionId ??
+        firstNonEmpty(args.sessionId, args.session_id, body.sessionId, body.session_id) ??
+        null,
+    };
+    if (server === "swarm" || server === "sensing") {
+      args.member = binding.member;
+      delete args.memberId;
+      delete args.member_id;
+    }
+    const isSwarmQuery = server === "swarm" && tool === "query";
+    if (binding.role !== "lead" && !isSwarmQuery) {
+      delete args.role;
+      const providedRoute = firstNonEmpty(args.routeId, args.route_id);
+      if (providedRoute && binding.routeId && providedRoute !== binding.routeId)
+        throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "不能越过已绑定成员所在路线。");
+      if (binding.routeId) {
+        args.routeId = binding.routeId;
+        delete args.route_id;
+      } else {
+        delete args.routeId;
+        delete args.route_id;
+      }
+    } else if (binding.role !== "lead") {
+      delete args.role;
+    }
+    return binding;
+  }
+
+  if (server !== "swarm" && server !== "sensing") return null;
+  if (requestedMember === undefined && server === "swarm") return null;
+
+  // 2) 无成员凭证：按控制面已登记的成员/路线表核验。
+  if (requestedMember === undefined || requestedMember === "lead") {
+    if (requestedMember === undefined && server === "swarm" && !isSwarmRun) return null;
+    const providedSession = firstNonEmpty(
+      args.sessionId,
+      args.session_id,
+      body.sessionId,
+      body.session_id,
+    );
+    if (
+      providedSession &&
+      runInfo?.lead_session &&
+      providedSession !== runInfo.lead_session
+    )
+      throw new ApiFailure(
+        "KERNEL_MEMBER_SESSION_MISMATCH",
+        403,
+        "会话与负责人登记不一致。",
+      );
+    const binding: KernelMemberBinding = {
+      member: "lead",
+      role: "lead",
+      routeId: null,
+      taskId: firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ?? null,
+      sessionId: runInfo?.lead_session ?? providedSession ?? null,
+    };
+    if (server === "swarm" || server === "sensing") args.member = "lead";
+    return binding;
+  }
+
+  const meta = (
+    await client.query(
+      "select data from swarm_meta where account_id=$1 and run_id=$2 and kind='member' and ref_id=$3",
+      [claims.account, claims.run, requestedMember],
+    )
+  ).rows[0]?.data as Record<string, unknown> | undefined;
+  if (!meta)
+    throw new ApiFailure(
+      "KERNEL_MEMBER_NOT_REGISTERED",
+      403,
+      `成员「${requestedMember}」未在本运行登记，不能自报身份。`,
+    );
+  const role =
+    typeof meta.role === "string" && MEMBER_ROLES.has(meta.role) ? meta.role : "researcher";
+  let routeId =
+    firstNonEmpty(meta.routeId, meta.route_id) ??
+    null;
+  const taskId =
+    firstNonEmpty(args.taskId, args.task_id, body.taskId, body.task_id) ?? null;
+  if (!routeId && taskId) {
+    const taskMeta = (
+      await client.query(
+        "select data from swarm_meta where account_id=$1 and run_id=$2 and kind='task' and ref_id=$3",
+        [claims.account, claims.run, taskId],
+      )
+    ).rows[0]?.data as Record<string, unknown> | undefined;
+    routeId = firstNonEmpty(taskMeta?.routeId, taskMeta?.route_id) ?? null;
+  }
+  const knownSession = firstNonEmpty(meta.sessionId, meta.session_id);
+  const providedSession = firstNonEmpty(
+    args.sessionId,
+    args.session_id,
+    body.sessionId,
+    body.session_id,
+  );
+  if (providedSession && knownSession && providedSession !== knownSession)
+    throw new ApiFailure(
+      "KERNEL_MEMBER_SESSION_MISMATCH",
+      403,
+      "会话与登记的成员身份不一致。",
+    );
+  const binding: KernelMemberBinding = {
+    member: requestedMember,
+    role,
+    routeId,
+    taskId,
+    sessionId: knownSession ?? providedSession ?? null,
+  };
+  args.member = binding.member;
+  delete args.memberId;
+  delete args.member_id;
+  delete args.role;
+  const isSwarmQuery = server === "swarm" && tool === "query";
+  if (role !== "lead" && !isSwarmQuery) {
+    const providedRoute = firstNonEmpty(args.routeId, args.route_id);
+    if (providedRoute && routeId && providedRoute !== routeId)
+      throw new ApiFailure("KERNEL_ROUTE_FORBIDDEN", 403, "不能越过已登记成员所在路线。");
+    if (routeId) {
+      args.routeId = routeId;
+      delete args.route_id;
+    } else {
+      delete args.routeId;
+      delete args.route_id;
+    }
+  }
+  return binding;
+}
 
 const argsHash = (call: KernelToolCall) =>
   createHash("sha256").update(canonical({ server: call.server, tool: call.tool, args: call.args })).digest("hex");
@@ -322,7 +607,11 @@ export function registerKernelTools(
   app.post("/kernel/inbox", async (c) => {
     const claims = authenticate(c.req.raw);
     const body = (await c.req.json().catch(() => ({}))) as { member?: unknown };
-    const member = typeof body.member === "string" ? body.member.trim() : "";
+    const member = dependencies.auth.hasMemberScope(claims)
+      ? claims.member
+      : typeof body.member === "string"
+        ? body.member.trim()
+        : "";
     if (!member) return c.json({ messages: [] });
     if (!dependencies.inboxFor) return c.json({ messages: [] });
     const messages = await dependencies.inboxFor({
@@ -335,7 +624,9 @@ export function registerKernelTools(
 
   app.get("/kernel/creative/tools", (c) => {
     const claims = authenticate(c.req.raw);
-    const role = c.req.query("role") === "writer" ? "writer" : c.req.query("role") === "director" ? "director" : "advisor";
+    const wantedRole = c.req.query("role");
+    const role =
+      wantedRole === "companion" ? "companion" : wantedRole === "writer" ? "writer" : wantedRole === "director" ? "director" : "advisor";
     return c.json({ role, tools: creativeToolManifest(role) });
   });
 
@@ -346,6 +637,13 @@ export function registerKernelTools(
       tool?: unknown;
       args?: unknown;
       approvalId?: unknown;
+      member?: unknown;
+      memberToken?: unknown;
+      member_token?: unknown;
+      sessionId?: unknown;
+      session_id?: unknown;
+      taskId?: unknown;
+      task_id?: unknown;
     };
     if (typeof body.server !== "string" || typeof body.tool !== "string")
       throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在精读范围。");
@@ -356,7 +654,14 @@ export function registerKernelTools(
       const roleRow = await dependencies.db.withAccount(claims.account, async (client) =>
         (await client.query<{ role: string }>("select input->>'role' role from run where account_id=$1 and id=$2", [claims.account, claims.run])).rows[0],
       );
-      const role = roleRow?.role === "writer" ? "writer" : roleRow?.role === "director" ? "director" : "advisor";
+      const role =
+        roleRow?.role === "companion"
+          ? "companion"
+          : roleRow?.role === "writer"
+            ? "writer"
+            : roleRow?.role === "director"
+              ? "director"
+              : "advisor";
       const allowed = new Set(creativeToolManifest(role).map((tool) => tool.name));
       if (!allowed.has(body.tool)) throw new ApiFailure("KERNEL_TOOL_DENIED", 403, "该工具不在这个角色的范围。");
       const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
@@ -386,6 +691,15 @@ export function registerKernelTools(
       args,
     };
     const capability = `${body.server}.${body.tool}`;
+    const bearerToken = c.req
+      .header("authorization")
+      ?.match(/^Bearer\s+(\S+)$/)?.[1];
+    const primaryToken = tokenOf(c.req.raw);
+    const headerMemberToken =
+      c.req.header("x-kernel-member-token") ??
+      c.req.header("x-member-token") ??
+      c.req.header("x-reinlab-member-token") ??
+      (bearerToken && bearerToken !== primaryToken ? bearerToken : undefined);
 
     try {
       // 事务提交之后再推事件：页面不能先看到还没生效的东西。
@@ -394,13 +708,25 @@ export function registerKernelTools(
         // 单轮工具调用上限：按「当前这一轮」计数。审批后续接是同一个 run 的新 dsh_turn，
         // 要从它开始重新计，否则批准过的动作会被上一轮用掉的次数挡住。
         // 群研一回合里全体成员一起干，这个数没有意义（也不该给模型规定次数），整条运行放行。
-        if (!ALWAYS_ALLOWED_TOOLS.has(capability)) {
-          const runMode = (
-            await client.query(
-              "select mode from run where account_id=$1 and id=$2",
-              [claims.account, claims.run],
-            )
-          ).rows[0]?.mode as string | undefined;
+        const needsRunMode =
+          body.server === "explore" ||
+          (!ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm."));
+        const runMode = needsRunMode
+          ? ((
+              await client.query(
+                "select mode from run where account_id=$1 and id=$2",
+                [claims.account, claims.run],
+              )
+            ).rows[0]?.mode as string | undefined)
+          : undefined;
+        // PRD §3：群研共享的是只读感知（sensing.*），不授予探索台的 explore_ops 等写权限。
+        if (runMode === "swarm" && body.server === "explore")
+          throw new ApiFailure(
+            "KERNEL_TOOL_DENIED",
+            403,
+            "群研运行不授予探索台工具（explore.*）的写权限；只读感知走 sensing.*。",
+          );
+        if (!ALWAYS_ALLOWED_TOOLS.has(capability) && !capability.startsWith("swarm.")) {
           if (runMode !== "swarm") {
             const used = Number(
               (
@@ -421,6 +747,54 @@ export function registerKernelTools(
                 `这一轮已经调用工具 ${used} 次（上限 ${MAX_TOOL_CALLS}），先把已经拿到的内容收尾。`,
               );
           }
+        }
+        // 探针入口要求调用方显式带成员；在 resolveKernelMember 回填默认 lead 之前先留住原值。
+        const explicitProbeMember = firstNonEmpty(
+          args.member,
+          args.memberId,
+          args.member_id,
+        );
+        const hasScopedProbeCredential =
+          Boolean(
+            headerMemberToken ||
+              firstNonEmpty(body.memberToken, body.member_token),
+          ) || dependencies.auth.hasMemberScope(claims as never);
+        // 成员身份与路线：凭证优先，否则按 swarm_meta / DSH 会话登记核验，绝不信任 args 自报。
+        const memberBinding = await resolveKernelMember(client, dependencies.auth, claims, {
+          server: String(body.server),
+          tool: String(body.tool),
+          args,
+          body: body as Record<string, unknown>,
+          ...(headerMemberToken ? { memberToken: headerMemberToken } : {}),
+          now: dependencies.now(),
+        });
+        if (memberBinding) {
+          call.member = memberBinding.member;
+          call.role = memberBinding.role;
+          call.routeId = memberBinding.routeId;
+          call.taskId = memberBinding.taskId;
+          call.sessionId = memberBinding.sessionId;
+        }
+        if (
+          body.server === "swarm" &&
+          LEAD_ONLY_SWARM_TOOLS.has(String(body.tool)) &&
+          (!memberBinding || memberBinding.role !== "lead")
+        )
+          throw new ApiFailure(
+            "KERNEL_LEAD_ONLY",
+            403,
+            "群研全局视图与决策工具只给已核验的 Lead，不能省略成员身份默认提权。",
+          );
+        if (
+          (body.server === "sensing" && body.tool === "probe_asset") ||
+          (body.server === "swarm" && body.tool === "probe")
+        ) {
+          if (!memberBinding || (!explicitProbeMember && !hasScopedProbeCredential))
+            throw new ApiFailure(
+              "KERNEL_MEMBER_REQUIRED",
+              403,
+              "探针调用必须带已核验的成员身份与路线绑定。",
+            );
         }
         // 提问卡片上的可选选项：模型有时写 candidates，有时写 options / choices，
         // 甚至直接给一串字符串。全都收；只有一串字的时候当成「文字选项」，别静默丢掉。
@@ -508,6 +882,7 @@ export function registerKernelTools(
               ...(dependencies.photoStore ? { photoStore: dependencies.photoStore } : {}),
               ...(dependencies.photoReader ? { photoReader: dependencies.photoReader } : {}),
               ...(dependencies.reviewPricing ? { reviewPricing: dependencies.reviewPricing } : {}),
+              ...(dependencies.exploreSwarm ? { exploreSwarm: dependencies.exploreSwarm } : {}),
               ...(dependencies.lightOptions ? { lightOptions: dependencies.lightOptions } : {}),
             },
           );
@@ -959,6 +1334,7 @@ async function exploreTool(
     photoStore?: PhotoStore;
     photoReader?: PhotoReader;
     reviewPricing?: { inputPerMillion: number; outputPerMillion: number };
+    exploreSwarm?: ExploreSwarmBridge;
     /** 建筑场景 + 双位置受光（B4）：取数通道与缓存。 */
     lightOptions?: import("../explore/light-job").LightJobOptions;
   } = {},
@@ -1030,10 +1406,22 @@ async function exploreTool(
     if (!stop) throw new ApiFailure("STOP_NOT_FOUND", 404, "计划里还没有停留点，先加一个机位再来取建筑。");
     if (!deps.lightOptions)
       throw new ApiFailure("SCENE_UNAVAILABLE", 503, "建筑数据通道没配置，这次取不到场景。");
-    const loaded = await loadScene(deps.lightOptions, { at: cameraPointOf(stop) });
+    const refresh = Boolean(args.refresh);
+    const loaded = await loadScene(deps.lightOptions, { at: cameraPointOf(stop), ...(refresh ? { refresh: true } : {}) });
     const scene = loaded.scene;
-    const heights = { tag: 0, levels: 0, unknown: 0 };
-    for (const building of scene.buildings) heights[building.heightSource] += 1;
+    if (refresh) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.scene",
+        dossierId: input.dossier,
+        stopId: stop.id,
+        sceneId: scene.id,
+        status: scene.coverage.status,
+      });
+    }
+    const heights: Record<string, number> = { tag: 0, levels: 0, gba: 0, manual: 0, unknown: 0 };
+    for (const building of scene.buildings) {
+      heights[building.heightSource] = (heights[building.heightSource] ?? 0) + 1;
+    }
     return {
       status: 200,
       body: {
@@ -1050,10 +1438,11 @@ async function exploreTool(
           buildings: scene.buildings.length,
           heightSources: heights,
           cached: loaded.cached,
+          refreshed: refresh,
           note:
             scene.coverage.status === "empty"
               ? "这一圈没有建筑几何；空查询不代表现场没有楼。"
-              : "高度来源：tag 用 height 标签、levels 是层数 ×3 m、unknown 只画轮廓不参与遮挡判断。",
+              : "高度来源：tag 用 height 标签、gba 为 GlobalBuildingAtlas LoD1 卫星反演、levels 是层数 ×3 m、manual 为手动补高、unknown 只画轮廓不参与遮挡判断。",
         },
       },
     };
@@ -1104,44 +1493,490 @@ async function exploreTool(
       timezone,
       ...(typeof args.provider === "string" ? { provider: args.provider } : {}),
     });
+    if (items.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "place",
+        query: String(args.q ?? ""),
+        place: {
+          name: items[0].name,
+          at: items[0].at,
+          ...(items[0].address ? { address: items[0].address } : {}),
+        },
+      });
+    }
     return { status: 200, body: { result: { items } } };
   }
   if (input.tool === "route") {
     const current = await readPlan(client, input.account, input.dossier);
+    const tz = current.plan.destination?.timezone ?? null;
+    const rawMode = typeof args.mode === "string" ? args.mode : "auto";
+    const mode: "auto" | "walking" | "driving" | "transit" =
+      rawMode === "walking" || rawMode === "driving" || rawMode === "transit" ? rawMode : "auto";
+    const city = typeof args.city === "string" ? args.city : current.plan.destination?.name;
     const stopOf = (id: unknown) =>
       current.plan.stops.find((stop) => stop.id === String(id ?? "")) ?? null;
+
+    // 1) 多点串联路径（stopIds / points / waypoints）：交给高德原生多途经点估算总车程与逐段明细
+    const multiPoints: { name: string; at: [number, number] }[] = [];
+    if (Array.isArray(args.stopIds) && args.stopIds.length >= 2) {
+      for (const sid of args.stopIds) {
+        const st = stopOf(sid);
+        const pt = st ? stopPoint(st) : null;
+        if (st && pt) multiPoints.push({ name: st.name, at: pt });
+      }
+    } else if (Array.isArray(args.points) && args.points.length >= 2) {
+      args.points.forEach((raw: any, i: number) => {
+        const at = Array.isArray(raw?.at) ? raw.at : Array.isArray(raw) ? raw : null;
+        if (at && at.length >= 2 && Number.isFinite(Number(at[0])) && Number.isFinite(Number(at[1]))) {
+          multiPoints.push({
+            name: typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : `点${i + 1}`,
+            at: [Number(at[0]), Number(at[1])],
+          });
+        }
+      });
+    } else if (Array.isArray(args.waypoints) && args.waypoints.length > 0) {
+      const fromStop = stopOf(args.fromStopId);
+      const toStop = stopOf(args.toStopId);
+      const from = fromStop ? stopPoint(fromStop) : (args.from as [number, number] | undefined);
+      const to = toStop ? stopPoint(toStop) : (args.to as [number, number] | undefined);
+      if (from && to && Array.isArray(from) && Array.isArray(to)) {
+        multiPoints.push({ name: fromStop?.name ?? "起点", at: from });
+        args.waypoints.forEach((wp: any, i: number) => {
+          if (Array.isArray(wp) && wp.length >= 2 && Number.isFinite(Number(wp[0])) && Number.isFinite(Number(wp[1]))) {
+            multiPoints.push({ name: `途经${i + 1}`, at: [Number(wp[0]), Number(wp[1])] });
+          }
+        });
+        multiPoints.push({ name: toStop?.name ?? "终点", at: to });
+      }
+    }
+
+    if (multiPoints.length >= 2) {
+      const summary = await multiStopRoute({
+        points: multiPoints,
+        mode,
+        city,
+        timezone: tz,
+      });
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "route",
+        mode: summary.mode,
+        points: multiPoints,
+        legs: summary.legs.map((l, i) => ({
+          fromName: l.fromName,
+          toName: l.toName,
+          mode: l.mode,
+          distanceM: l.distanceM,
+          durationMin: l.durationMin,
+          geometry: summary.legGeometries[i] ?? null,
+        })),
+        totalDistanceM: summary.totalDistanceM,
+        totalDurationMin: summary.totalDurationMin,
+      });
+      const { legGeometries: _omit, ...forModel } = summary;
+      return { status: 200, body: { result: forModel } };
+    }
+
+    // 2) 两点路线（兼容旧调用；默认 mode="auto" 在跨区 > 2 km 时自动切高德打车/驾车）
     const fromStop = stopOf(args.fromStopId);
     const toStop = stopOf(args.toStopId);
     const from = fromStop ? stopPoint(fromStop) : (args.from as [number, number] | undefined);
     const to = toStop ? stopPoint(toStop) : (args.to as [number, number] | undefined);
     if (!from || !to || !Array.isArray(from) || !Array.isArray(to))
-      throw new ApiFailure("INVALID_INPUT", 400, "要给两个停留点，或两组 [经度, 纬度]。");
-    const walk = await walkingRoute({
-      from,
-      to,
-      timezone: current.plan.destination?.timezone ?? null,
-    });
+      throw new ApiFailure("INVALID_INPUT", 400, "要给至少两个停留点（stopIds / points），或两组 [经度, 纬度]。");
+
+    const effectiveMode: "walking" | "driving" | "transit" =
+      mode === "auto"
+        ? Math.hypot((from[0] - to[0]) * 85000, (from[1] - to[1]) * 111000) <= 2000
+          ? "walking"
+          : "driving"
+        : mode;
+    const leg =
+      effectiveMode === "walking"
+        ? await walkingRoute({ from, to, timezone: tz })
+        : effectiveMode === "transit"
+          ? await transitRoute({ from, to, city, timezone: tz })
+          : await drivingRoute({ from, to, timezone: tz });
+    if (leg.state === "ok") {
+      const fromName = fromStop?.name ?? "起点";
+      const toName = toStop?.name ?? "终点";
+      const minutes = Math.max(1, Math.round(leg.durationS / 60));
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.probe",
+        dossierId: input.dossier,
+        runId: input.run,
+        phase: "route",
+        mode: leg.mode ?? effectiveMode,
+        points: [
+          { name: fromName, at: from },
+          { name: toName, at: to },
+        ],
+        legs: [
+          {
+            fromName,
+            toName,
+            mode: leg.mode ?? effectiveMode,
+            distanceM: leg.distanceM,
+            durationMin: minutes,
+            geometry: leg.geometry,
+          },
+        ],
+        totalDistanceM: leg.distanceM,
+        totalDurationMin: minutes,
+      });
+    }
     return {
       status: 200,
       body: {
         result:
-          walk.state === "ok"
+          leg.state === "ok"
             ? {
                 state: "ok",
-                distanceM: walk.distanceM,
-                durationS: walk.durationS,
-                minutes: Math.round(walk.durationS / 60),
-                source: walk.source,
-                geometry: { type: "LineString", coordinates: walk.geometry },
+                mode: leg.mode ?? effectiveMode,
+                distanceM: leg.distanceM,
+                durationS: leg.durationS,
+                minutes: Math.round(leg.durationS / 60),
+                ...(leg.taxiCostCny != null ? { taxiCostCny: leg.taxiCostCny } : {}),
+                source: leg.source,
+                geometry: { type: "LineString", coordinates: leg.geometry },
               }
-            : { state: "unavailable", reason: walk.reason },
+            : { state: "unavailable", mode: effectiveMode, reason: leg.reason },
       },
     };
   }
+  if (input.tool === "read_link") {
+    const target = String(args.url ?? "").trim();
+    if (!target) throw new ApiFailure("LINK_URL_REQUIRED", 400, "需要一个 http / https 攻略或帖子链接。");
+    const saveImages = args.saveImages !== false;
+    const maxImages = Math.max(0, Math.min(18, Number(args.maxImages ?? 6) || 6));
+    const stopId = typeof args.stopId === "string" && args.stopId ? args.stopId : null;
+    const hostHint = /xhslink|xiaohongshu/.test(target) ? "小红书" : /bilibili|b23\.tv/.test(target) ? "B站" : /instagram/.test(target) ? "Instagram" : "攻略链接";
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `正在读取${hostHint}原帖与实拍图…`,
+      detail: target.slice(0, 72),
+    });
+    const read = await readExploreLink({ url: target, saveImages, maxImages });
+    if (!read.ok) {
+      return {
+        status: 200,
+        body: {
+          result: {
+            ok: false,
+            url: read.url,
+            platform: read.platform,
+            ...(read.needsLogin ? { needsLogin: true } : {}),
+            ...(read.captchaBlocked ? { captchaBlocked: true } : {}),
+            message: read.message,
+          },
+        },
+      };
+    }
+    const savedRefs: Array<{ index: number; id: string; hasImage: boolean; pageTitle?: string; platform?: string }> = [];
+    if (saveImages && read.downloadedImages.length > 0) {
+      for (let i = 0; i < read.downloadedImages.length; i += 1) {
+        const img = read.downloadedImages[i];
+        const idx = i + 1;
+        const numberedTitle = read.title
+          ? read.downloadedImages.length > 1
+            ? `${read.title} · 图 ${idx}`
+            : read.title
+          : null;
+        const ref = await addWebRef(client, deps.storage, {
+          account: input.account,
+          dossier: input.dossier,
+          kind: "same-spot",
+          stopId,
+          pageUrl: read.finalUrl,
+          pageTitle: numberedTitle,
+          author: read.author,
+          platform: read.platform,
+          image: { bytes: img.bytes, mime: img.mime },
+        });
+        savedRefs.push({
+          index: idx,
+          id: ref.id,
+          hasImage: Boolean(ref.image),
+          ...(ref.page?.title ? { pageTitle: ref.page.title } : {}),
+          ...(ref.platform ? { platform: ref.platform } : {}),
+        });
+      }
+    }
+    if (savedRefs.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
+    }
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: savedRefs.length > 0 ? `已读完「${(read.title || read.platform || "原帖").slice(0, 18)}」· 存下 ${savedRefs.length} 张实拍图` : `已读完「${(read.title || read.platform || "原帖").slice(0, 18)}」`,
+      detail: savedRefs.length > 0 ? "正在解析机位坐标、核对路程与绑定参考图…" : "正在整理原文机位与实用信息…",
+    });
+    return {
+      status: 200,
+      body: {
+        result: {
+          ok: true,
+          url: read.finalUrl,
+          platform: read.platform,
+          title: read.title,
+          author: read.author,
+          text: read.text,
+          imageCount: read.imageUrls.length,
+          savedRefs,
+          sourceNote: read.sourceNote,
+        },
+      },
+    };
+  }
+  if (input.tool === "social_search") {
+    const platform = String(args.platform ?? "xiaohongshu").trim();
+    const query = String(args.query ?? "").trim();
+    if (!query) throw new ApiFailure("SOCIAL_QUERY_REQUIRED", 400, "需要搜索关键词。");
+    const limit = Math.max(1, Math.min(15, Number(args.limit ?? 8) || 8));
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `正在检索${platform === "xiaohongshu" ? "小红书" : platform}机位帖…`,
+      detail: query,
+    });
+    const res = await searchSocialPosts({ platform, query, limit });
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.probe",
+      dossierId: input.dossier,
+      runId: input.run,
+      phase: "status",
+      label: `社媒检索完成 · 找到 ${Array.isArray(res?.items) ? res.items.length : 0} 条线索`,
+      detail: query,
+    });
+    return { status: 200, body: { result: res } };
+  }
+  if (input.tool === "link_status") {
+    const status = await detectLinkReaderStatus();
+    return { status: 200, body: { result: status } };
+  }
+  if (input.tool === "swarm_delegate") {
+    if (!deps.exploreSwarm)
+      throw new ApiFailure("SWARM_UNAVAILABLE", 503, "当前服务未启用群研通道。");
+    const action = args.action === "status" ? "status" : "start";
+    if (action === "status") {
+      const delegationId = typeof args.delegationId === "string" && args.delegationId.trim() ? args.delegationId.trim() : undefined;
+      const out = await deps.exploreSwarm.status({
+        account: input.account,
+        dossierId: input.dossier,
+        ...(delegationId ? { delegationId } : {}),
+      });
+      return { status: 200, body: { result: out } };
+    }
+    const question = String(args.question ?? "").trim();
+    if (question.length < 2) throw new ApiFailure("INVALID_INPUT", 400, "启动群研必须给出具体调研问题（question）。");
+    const started = await deps.exploreSwarm.start({
+      account: input.account,
+      dossierId: input.dossier,
+      question,
+      ...(typeof args.background === "string" && args.background.trim() ? { background: args.background.trim() } : {}),
+      ...(typeof args.expected === "string" && args.expected.trim() ? { expected: args.expected.trim() } : {}),
+      ...(typeof args.constraints === "string" && args.constraints.trim() ? { constraints: args.constraints.trim() } : {}),
+      idempotencyKey: `agent:${input.run}:${question.slice(0, 48)}`,
+    });
+    return {
+      status: 200,
+      body: {
+        result: {
+          ok: true,
+          ...started,
+          note: "轻量 3 路群研已启动并在后台自动推进，页面左侧「群研调研」可实时查看；稍后可调用 explore_swarm_delegate(action='status') 读取核实结论与导演简报。",
+        },
+      },
+    };
+  }
+  if (input.tool === "ref_view") {
+    if (!deps.storage) throw new ApiFailure("STORAGE_UNAVAILABLE", 503, "参考图存储还没准备好。");
+    if (!deps.photoReader)
+      throw new ApiFailure("REF_VISION_UNAVAILABLE", 503, "当前未配置视觉读图模型，无法看参考图内容。");
+    const allRefs = await listRefs(client, input.account, input.dossier);
+    const wantedIds = Array.isArray(args.refIds)
+      ? args.refIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 6)
+      : typeof args.refId === "string" && args.refId.trim()
+        ? [args.refId.trim()]
+        : [];
+    const stopFilter = typeof args.stopId === "string" && args.stopId.trim() ? args.stopId.trim() : null;
+    const picked = wantedIds.length
+      ? wantedIds.map((id) => allRefs.find((r) => r.id === id)).filter((r): r is NonNullable<typeof r> => Boolean(r))
+      : stopFilter
+        ? allRefs.filter((r) => r.stopId === stopFilter).slice(0, 6)
+        : allRefs.slice(-6);
+    if (!picked.length) throw new ApiFailure("REF_NOT_FOUND", 404, "没找到可查看的参考图。");
+    const images: Array<{ photoId: string; data: string; mimeType: string; label: string }> = [];
+    const metaById = new Map<string, (typeof picked)[number]>();
+    for (const ref of picked) {
+      if (!ref.image) continue;
+      const loaded = await readRefImage(client, deps.storage, {
+        account: input.account,
+        dossier: input.dossier,
+        id: ref.id,
+      }).catch(() => null);
+      if (!loaded) continue;
+      const thumb = await sharp(loaded.bytes)
+        .resize(768, 768, { fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 78 })
+        .toBuffer()
+        .catch(() => loaded.bytes);
+      images.push({
+        photoId: ref.id,
+        data: thumb.toString("base64"),
+        mimeType: "image/jpeg",
+        label: `${ref.page?.title ?? ref.platform ?? "参考图"}${ref.stopId ? ` (已绑 stopId=${ref.stopId})` : ""}`,
+      });
+      metaById.set(ref.id, ref);
+    }
+    if (!images.length) throw new ApiFailure("REF_NOT_FOUND", 404, "这些参考图都没有本地图片副本可看。");
+    const ask =
+      typeof args.ask === "string" && args.ask.trim()
+        ? args.ask.trim()
+        : "逐张简要描述每张参考图实际拍到了什么地点/建筑/景物/人物构图；如果某张图明显是无关杂图（漫画、微信聊天截图、纯广告、UI 截图、二维码等），请务必在描述开头写明「【疑似杂图】」，便于我决定删掉还是绑定到对应机位。";
+    const viewed = await deps.photoReader({
+      images,
+      photoIds: images.map((i) => i.photoId),
+      ask,
+    });
+    return {
+      status: 200,
+      body: {
+        result: {
+          refIds: images.map((i) => i.photoId),
+          items: images.map((img) => {
+            const obs = viewed.observations.find((o) => o.photoId === img.photoId);
+            const meta = metaById.get(img.photoId);
+            const text = obs?.note ?? viewed.summary ?? "";
+            return {
+              refId: img.photoId,
+              stopId: meta?.stopId ?? null,
+              pageTitle: meta?.page?.title ?? null,
+              platform: meta?.platform ?? null,
+              observation: obs ?? null,
+              looksIrrelevant: /(疑似杂图|漫画|聊天截图|微信|广告|无关)/i.test(text),
+            };
+          }),
+          summary: viewed.summary,
+        },
+      },
+    };
+  }
+  if (input.tool === "ref_remove") {
+    const ids = Array.isArray(args.refIds)
+      ? args.refIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 30)
+      : typeof args.refId === "string" && args.refId.trim()
+        ? [args.refId.trim()]
+        : [];
+    if (!ids.length) throw new ApiFailure("INVALID_INPUT", 400, "请给出要删除的参考图 refIds（数组）或 refId。");
+    const removed: string[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      try {
+        await removeRef(client, deps.storage, { account: input.account, dossier: input.dossier, id });
+        removed.push(id);
+      } catch {
+        missing.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
+    }
+    return { status: 200, body: { result: { removed, missing } } };
+  }
   if (input.tool === "ref_add") {
-    // 网上找到的参考图：抄一份副本进档案，同时保留原网页与作者/平台。
+    // 0) 批量绑定已有参考图到对应机位（18 张图一次调用完成，避免循环 18 轮）
+    if (Array.isArray(args.bindings) && args.bindings.length > 0) {
+      const updatedRefs: Array<{ id: string; stopId: string | null; kind: string }> = [];
+      const failed: Array<{ refId: string; reason: string }> = [];
+      for (const raw of args.bindings.slice(0, 30)) {
+        const rid = typeof raw?.refId === "string" ? raw.refId.trim() : "";
+        if (!rid) continue;
+        try {
+          const ref = await updateRefBinding(client, {
+            account: input.account,
+            dossier: input.dossier,
+            id: rid,
+            ...(raw.kind === "same-spot" || raw.kind === "style" ? { kind: raw.kind } : { kind: "same-spot" }),
+            ...(raw.stopId !== undefined ? { stopId: typeof raw.stopId === "string" && raw.stopId ? raw.stopId : null } : {}),
+          });
+          updatedRefs.push({ id: ref.id, stopId: ref.stopId ?? null, kind: ref.kind });
+        } catch (err) {
+          failed.push({ refId: rid, reason: String((err as Error)?.message ?? err).slice(0, 80) });
+        }
+      }
+      if (updatedRefs.length > 0) {
+        publishAccountEvent(input.account, "exploration", {
+          type: "explore.refs",
+          dossierId: input.dossier,
+        });
+        publishAccountEvent(input.account, "exploration", {
+          type: "explore.probe",
+          dossierId: input.dossier,
+          runId: input.run,
+          phase: "status",
+          label: `已绑定 ${updatedRefs.length} 张实拍图到对应机位`,
+          detail: "地图与机位摘要已同步更新",
+        });
+      }
+      return {
+        status: 200,
+        body: {
+          result: {
+            updatedCount: updatedRefs.length,
+            updatedRefs,
+            ...(failed.length ? { failed } : {}),
+            stopIds: [...new Set(updatedRefs.map((r) => r.stopId).filter((s): s is string => Boolean(s)))],
+          },
+        },
+      };
+    }
+    // 1) 给用户已经拖进来的参考图改标记（style → same-spot）或绑定到某个停留点，免重复下载
+    const existingRefId = typeof args.refId === "string" ? args.refId.trim() : "";
+    if (existingRefId) {
+      const ref = await updateRefBinding(client, {
+        account: input.account,
+        dossier: input.dossier,
+        id: existingRefId,
+        ...(args.kind === "same-spot" || args.kind === "style" ? { kind: args.kind } : {}),
+        ...(typeof args.stopId === "string" ? { stopId: args.stopId || null } : {}),
+      });
+      publishAccountEvent(input.account, "exploration", {
+        type: "explore.refs",
+        dossierId: input.dossier,
+      });
+      return {
+        status: 200,
+        body: {
+          result: {
+            ref,
+            updated: true,
+            ...(ref.stopId ? { stopIds: [ref.stopId] } : {}),
+          },
+        },
+      };
+    }
+    // 2) 网上找到的参考图：抄一份副本进档案，同时保留原网页与作者/平台。
     const target = String(args.url ?? args.pageUrl ?? "").trim();
-    if (!target) throw new ApiFailure("REF_URL_REQUIRED", 400, "需要一个图片或网页链接。");
+    if (!target) throw new ApiFailure("REF_URL_REQUIRED", 400, "需要一个图片或网页链接，或已有参考图 refId。");
     const material = await fetchWebRef(target, { transport: deps.refTransport });
     const ref = await addWebRef(client, deps.storage, {
       account: input.account,
@@ -1154,6 +1989,10 @@ async function exploreTool(
       platform: typeof args.platform === "string" ? args.platform : null,
       takenAt: typeof args.takenAt === "string" ? args.takenAt : null,
       image: material.image,
+    });
+    publishAccountEvent(input.account, "exploration", {
+      type: "explore.refs",
+      dossierId: input.dossier,
     });
     return {
       status: 200,
@@ -1474,6 +2313,7 @@ async function exploreTool(
       }),
     ),
   ];
+  const conflicts = outcome.plan.conflicts ?? [];
   return {
     status: 200,
     body: {
@@ -1483,6 +2323,12 @@ async function exploreTool(
         applied: outcome.applied,
         pending: null,
         stopIds,
+        conflicts,
+        ...(conflicts.length > 0
+          ? {
+              conflictNote: `当前计划存在 ${conflicts.length} 条转场/时段冲突，建议顺手微调对应停留点窗口消掉红字提示。`,
+            }
+          : {}),
       },
     },
     publish: outcome.applied.length ? { kind: "ops", outcome } : undefined,

@@ -116,6 +116,27 @@ describe("每账户执行容器规格", () => {
     expect(() => assertSpecSafe(spec)).not.toThrow();
   });
 
+  it("宿主 <kernelHome>/swarm-data/ 绝不出现在容器挂载规格中", () => {
+    const kernelHome = "/Users/someone/.local/state/reinlab/803a04fcd69a/kernel";
+    const spec = accountContainerSpec({
+      ...base,
+      accountRoot: `${kernelHome}/accounts/acc`,
+      tokenFile: `${kernelHome}/accounts/acc/token`,
+      dshHome: `${kernelHome}/dsh-home/accounts/acc`,
+    });
+    const swarmData = `${kernelHome}/swarm-data`;
+    expect(spec.mounts.some((m) => m.host.includes("swarm-data"))).toBe(false);
+    expect(spec.mounts.some((m) => m.host.startsWith(swarmData))).toBe(false);
+    const blob = JSON.stringify({
+      createArgs: spec.createArgs,
+      env: spec.env,
+      mounts: spec.mounts,
+    });
+    expect(blob).not.toContain("swarm-data");
+    expect(blob).not.toContain(swarmData);
+    expect(() => assertSpecSafe(spec)).not.toThrow();
+  });
+
   it("同一路径不许挂两次", () => {
     expect(() =>
       accountContainerSpec({ ...base, dshHome: base.accountRoot }),

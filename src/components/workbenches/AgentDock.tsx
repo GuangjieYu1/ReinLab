@@ -54,7 +54,7 @@ const dropToken = (d: string, at: number, token: string) => {
   return i >= 0 ? d.slice(0, i) + d.slice(i + token.length) : d;
 };
 
-export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, assetAt, handoff, onHandoffConsumed, canAutoRun = true, commandOptions, onCommand }: {
+export default function AgentDock({ name, target, plan, suggestions, events, busy, loop, onSend, placeholder = '对助手说，或用 / 调用动作', footnote, actions, context, assetOptions, assetAt, handoff, onHandoffConsumed, canAutoRun = true, commandOptions, onCommand, aboveInput }: {
   name: string; target: string;
   plan: { stages: string[]; current: number };
   suggestions: Suggestion[];
@@ -82,6 +82,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   commandOptions?: KernelCommand[];
   /** 选了一条命令：不缺参数、不花钱的直接调；否则先弹小表单，确认后再调。没给就只把命令写进输入框。 */
   onCommand?: (cmd: KernelCommand, args: Record<string, string>) => void;
+  /** 49：输入框上方常驻的一块（解语花的权限档 / 花钱确认卡），不放对话流里。 */
+  aboveInput?: ReactNode;
 }) {
   const [draft, setDraft] = useState('');
   const [planOpen, setPlanOpen] = useState(false);
@@ -266,6 +268,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         <div><button type="button" className="rh-btn" onClick={() => setCmdForm(null)}>取消</button>
           <button type="submit" className="rh-btn is-solid" disabled={missing.length > 0}>运行{cmdForm.cmd.costCny != null ? ` · 约¥${cmdForm.cmd.costCny}` : ''}</button></div>
       </form>}
+      {aboveInput}
       <form className="ad-input" onSubmit={submit}>
         <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={handleKey} />

@@ -5,10 +5,11 @@
  * 判定、路程、时间换算、修法全在 creative/ 里算，这里不推断。
  */
 
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import type { JsonValue, CreativeOp, WorkOp } from '@reinlab/contracts';
+import type { JsonValue, CreativeOp, WorkOp, CreativeRole } from '@reinlab/contracts';
 import { ApiFailure } from './errors';
 import { mutate, type ApiEnv } from './context';
 import type { Database } from '../db/database';
@@ -43,11 +44,31 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, importPlaceBlenderScene, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
+import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
 import { clearSites, listSites, openBrowser } from '../creative/browser';
 import type { VideoDeps } from '../creative/video/pipeline';
 import { readEffectiveSnapshot } from '../creative/work-service';
 import { generateJobOf, readGenerateJob, runGenerate, startGenerate, stopGenerate } from '../creative/writer';
 import { advise } from '../creative/advisor';
+import { canvasPatchOf, ensureAssistantRun, formatCanvasContextLine, type CanvasContextInput } from '../creative/assistant-run';
+import { runTurn } from '../creative/assistant-session';
+import {
+  accountAvailableCny,
+  claimApproval,
+  clearApprovalProgress,
+  defaultAutonomy,
+  latestCompanionRunId,
+  normalizeAutonomy,
+  patchApproval,
+  readAutonomyState,
+  reportApprovalProgress,
+  writeAutonomy,
+  broadcastApproval,
+  DEFAULT_AUTONOMY_BUDGET_CNY,
+  MAX_AUTONOMY_BUDGET_CNY,
+} from '../creative/autonomy';
+import { executePaidTool, type CompanionVaultDeps } from '../creative/companion-vault-tools';
 import { importJobOf, previewImport, readImportJob, runImport, setImportState, startImport } from '../creative/import-job';
 import {
   applyWorkBatch,
@@ -102,6 +123,14 @@ export type CreativeApiOptions = {
   routeInference?: RouteInferenceDeps;
   /** Overpass 取数通道（测试注入）。 */
   overpass?: OverpassTransport;
+  /** 48：解语花的控制面会话模型通道（没有内核时用）。 */
+  assistant?: import('../creative/assistant-session').ChatDeps;
+  /** 48：生产默认走 DSH 内核；有它时 assistant/turns 交给内核续跑。 */
+  kernel?: import('../kernel/service').KernelService;
+  /** 49：04 素材与出图/出片依赖；没配某项时工具明确说不可用，不崩溃。 */
+  vault?: CompanionVaultDeps;
+  /** 设置页模型与动态 Magpie 网关依赖（供 Blender 自动建景选模型）。 */
+  settings?: import('../settings/service').SettingsDeps;
 };
 
 /** 同一条腿只跑一次推断：页面连点、批量改时间都不会叠着跑。 */
@@ -178,20 +207,340 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
     return response;
   });
 
-  /** 46：一键撤销顾问最近一次 save_world 批次。 */
-  const UndoBody = z.object({
-    undoToken: z.string().min(1),
-    baseRevision: z.number().int().nonnegative().optional(),
-  });
+  /** 46/48：一键撤销顾问的 save_world 批次，或解语花按 opIds 回滚整轮落盘。 */
+  const UndoBody = z
+    .object({
+      undoToken: z.string().min(1).optional(),
+      opIds: z.array(z.string().min(1).max(80)).min(1).max(200).optional(),
+      baseRevision: z.number().int().nonnegative().optional(),
+    })
+    .strict()
+    .refine((value) => Boolean(value.undoToken) || Boolean(value.opIds?.length), '要给 undoToken 或 opIds。');
   app.post('/v1/creative/worlds/:dossierId/undo', (c) =>
     mutate(c, database, UndoBody, async (client, input) => {
       const result = await undoWorld(client, c.get('accountId'), c.req.param('dossierId'), {
-        undoToken: input.undoToken,
+        ...(input.undoToken ? { undoToken: input.undoToken } : {}),
+        ...(input.opIds?.length ? { opIds: input.opIds } : {}),
         ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
       });
       return { status: 200, body: result as unknown as JsonValue };
     }),
   );
+
+  /** 48：解语花的启动 / 续聊。一个档案复用同一条 companion 会话，每条消息同步左画布上下文。 */
+  const CanvasBody = z
+    .object({
+      face: z.enum(['world', 'novel', 'video', 'vault']).optional(),
+      workId: z.string().min(1).max(80).nullable().optional(),
+      sceneId: z.string().min(1).max(80).nullable().optional(),
+      placeId: z.string().min(1).max(80).nullable().optional(),
+      shotId: z.string().min(1).max(80).nullable().optional(),
+      entityId: z.string().min(1).max(80).nullable().optional(),
+      assetId: z.string().min(1).max(80).nullable().optional(),
+      autonomyMode: z.enum(['ask', 'auto']).optional(),
+    })
+    .strict();
+  const AssistantTurnBody = z
+    .object({
+      query: z.string().min(1).max(4000),
+      role: z.enum(['advisor', 'writer', 'director', 'companion']).optional(),
+      canvas: CanvasBody.optional(),
+      workId: z.string().min(1).max(80).optional(),
+      sceneId: z.string().min(1).max(80).optional(),
+      placeId: z.string().min(1).max(80).optional(),
+      model: z.string().min(1).max(160).optional(),
+      newSession: z.boolean().optional(),
+    })
+    .strict();
+  app.post('/v1/creative/worlds/:dossierId/assistant/turns', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const useKernel = Boolean(options.kernel) && process.env.REINLAB_CREATIVE_RUNTIME !== 'legacy';
+    if (!useKernel && !options.assistant)
+      throw new ApiFailure('ASSISTANT_UNAVAILABLE', 503, '本机没配置助手模型通道，解语花开不了。');
+    let runId: string | null = null;
+    let role: CreativeRole = 'companion';
+    let query = '';
+    let kernelPrompt = '';
+    let newSession = false;
+    let requestedModel: string | undefined;
+    const response = await mutate(c, database, AssistantTurnBody, async (client, input) => {
+      role = (input.role ?? 'companion') as CreativeRole;
+      query = input.query;
+      newSession = input.newSession === true;
+      requestedModel = input.model;
+      const canvas = (input.canvas ?? null) as CanvasContextInput | null;
+      const patch = canvasPatchOf(canvas);
+      const effectiveCanvas: CanvasContextInput | null =
+        canvas || input.workId || input.sceneId || input.placeId
+          ? {
+              ...(canvas ?? {}),
+              ...(input.workId ? { workId: input.workId } : {}),
+              ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+              ...(input.placeId ? { placeId: input.placeId } : {}),
+            }
+          : null;
+      const canvasLine = await formatCanvasContextLine(client, account, dossier, effectiveCanvas);
+      kernelPrompt = [canvasLine, query].filter(Boolean).join('\n\n');
+      const result = await ensureAssistantRun(client, account, {
+        dossierId: dossier,
+        role,
+        query,
+        ...(canvas ? { canvas } : {}),
+        ...(input.workId ? { workId: input.workId } : patch.workId ? { workId: String(patch.workId) } : {}),
+        ...(input.sceneId ? { sceneId: input.sceneId } : patch.sceneId ? { sceneId: String(patch.sceneId) } : {}),
+        ...(input.placeId ? { placeId: input.placeId } : patch.placeId ? { placeId: String(patch.placeId) } : {}),
+        ...(input.newSession ? { newSession: true } : {}),
+      });
+      runId = result.runId;
+      return { status: 202 as const, body: { id: result.runId, role, reused: result.reused } as unknown as JsonValue };
+    });
+    if (runId) {
+      const id = runId;
+      if (useKernel) {
+        void options
+          .kernel!.submit(account, id, {
+            mode: 'creative',
+            prompt: kernelPrompt || query,
+            ...(newSession ? { newSession: true } : {}),
+            ...(requestedModel ? { model: requestedModel } : {}),
+          })
+          .catch((error) => {
+            console.error(
+              JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
+            );
+          });
+      } else {
+        void runTurn({ db: database, chat: options.assistant!, ...(options.vault ? { vault: options.vault } : {}) }, account, id, query).catch((error) => {
+          console.error(
+            JSON.stringify({ code: 'CREATIVE_COMPANION_FAILED', message: String((error as Error)?.message ?? error).slice(0, 200) }),
+          );
+        });
+      }
+    }
+    return response;
+  });
+
+  // ── 49：托管模式（模式 A ¥5）与花钱确认卡 ─────────────────────
+  const assertCreativeDossier = async (client: pg.PoolClient, account: string, dossier: string) => {
+    const row = (await client.query<{ bench: string }>('select bench from dossier where id=$1 and account_id=$2', [dossier, account])).rows[0];
+    if (!row) throw new ApiFailure('DOSSIER_NOT_FOUND', 404, '档案不存在。');
+    if (row.bench !== 'creative') throw new ApiFailure('BENCH_UNSUPPORTED', 400, '只有创作台档案能开解语花。');
+  };
+
+  const AutonomyBody = z
+    .object({
+      runId: z.string().uuid().optional(),
+      mode: z.enum(['ask', 'auto']),
+      budgetCny: z.number().finite().positive().max(MAX_AUTONOMY_BUDGET_CNY).optional(),
+    })
+    .strict();
+  const DecideBody = z
+    .object({ runId: z.string().uuid(), decision: z.enum(['approve', 'reject']) })
+    .strict();
+
+  app.get('/v1/creative/worlds/:dossierId/assistant/autonomy', (c) =>
+    database.withAccount(c.get('accountId'), async (client) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      await assertCreativeDossier(client, account, dossier);
+      const explicit = c.req.query('runId');
+      const runId = explicit || (await latestCompanionRunId(client, account, dossier));
+      if (!runId) return c.json({ runId: null, autonomy: defaultAutonomy(), approvals: [] });
+      const state = await readAutonomyState(client, { account, runId, dossier });
+      return c.json(state);
+    }),
+  );
+
+  app.post('/v1/creative/worlds/:dossierId/assistant/autonomy', (c) =>
+    mutate(c, database, AutonomyBody, async (client, input) => {
+      const account = c.get('accountId');
+      const dossier = c.req.param('dossierId');
+      await assertCreativeDossier(client, account, dossier);
+      let runId = input.runId ?? (await latestCompanionRunId(client, account, dossier));
+      if (!runId) {
+        // 还没聊过也能先切档：建一条占位的 companion 会话，第一条消息会复用它。
+        runId = randomUUID();
+        await client.query(
+          `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny,input)
+           values($1,$2,$3,'creative','creative',$4,'completed',1,$5)`,
+          [runId, account, dossier, randomUUID(), JSON.stringify({ role: 'companion', creativeMode: 'creative_companion' })],
+        );
+      }
+      const current = await readAutonomyState(client, { account, runId, dossier });
+      const now = new Date().toISOString();
+      const next =
+        input.mode === 'auto'
+          ? normalizeAutonomy({
+              mode: 'auto',
+              budgetCny: input.budgetCny ?? DEFAULT_AUTONOMY_BUDGET_CNY,
+              spentCny: 0,
+              remainingCny: input.budgetCny ?? DEFAULT_AUTONOMY_BUDGET_CNY,
+              enabledAt: now,
+            })
+          : normalizeAutonomy({
+              ...current.autonomy,
+              mode: 'ask',
+              ...(input.budgetCny !== undefined ? { budgetCny: input.budgetCny } : {}),
+            });
+      const autonomy = await writeAutonomy(client, account, runId, next);
+      await broadcastApproval(client, { account, dossier, runId, autonomy, approval: null });
+      return { status: 200 as const, body: { runId, autonomy, approvals: current.approvals } as unknown as JsonValue };
+    }),
+  );
+
+  app.post('/v1/creative/worlds/:dossierId/assistant/approvals/:approvalId/decide', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const approvalId = c.req.param('approvalId');
+    const raw = await c.req.json().catch(() => null);
+    const parsed = DecideBody.safeParse(raw);
+    if (!parsed.success)
+      throw new ApiFailure('INVALID_INPUT', 400, parsed.error.issues[0]?.message ?? '请求参数无效。');
+    const input = parsed.data;
+
+    // 短事务 1：原子认领确认卡与校验余额，立刻释放 run 行锁，绝不在调花钱上游期间锁死会话。
+    const step1 = await database.withAccount(account, async (client) => {
+      await assertCreativeDossier(client, account, dossier);
+      await readAutonomyState(client, { account, runId: input.runId, dossier });
+      const claim = await claimApproval(client, { account, runId: input.runId, approvalId });
+      if (!claim.claimed)
+        return { done: true as const, body: { runId: input.runId, autonomy: claim.autonomy, approval: claim.approval, idempotent: true } };
+
+      if (input.decision === 'reject') {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: { status: 'rejected', resultSummary: '创作者跳过了这张卡', cost: null },
+        });
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
+      }
+
+      if (!options.vault) {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: { status: 'failed', error: '本机的 04 素材 / 出图 / 出片通道没接上。' },
+        });
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
+      }
+
+      const available = await accountAvailableCny(client, account);
+      if (available < claim.approval.estimatedMaxCny) {
+        const patched = await patchApproval(client, {
+          account,
+          dossier,
+          runId: input.runId,
+          approvalId: claim.approval.id,
+          autonomy: claim.autonomy,
+          patch: {
+            status: 'failed',
+            error: `账户本月可用额度不足（剩 ¥${available.toFixed(2)}，本次预计最高 ¥${claim.approval.estimatedMaxCny.toFixed(2)}）。`,
+          },
+        });
+        return { done: true as const, body: { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval } };
+      }
+
+      await broadcastApproval(client, {
+        account,
+        dossier,
+        runId: input.runId,
+        autonomy: claim.autonomy,
+        approval: claim.approval,
+      });
+
+      return { done: false as const, claim };
+    });
+
+    if (step1.done) return c.json(step1.body, 200);
+
+    // 事务外执行花钱上游（不再占用 run 行锁），期间透出细粒度进度给审批卡
+    const startedAt = step1.claim.approval.progress?.startedAt ?? new Date().toISOString();
+    let lastStage = '';
+    let lastPush = 0;
+    let closed = false;
+    let pendingPush: Promise<void> = Promise.resolve();
+    const onProgress = (stage: string, ratio?: number | null) => {
+      if (closed) return;
+      const now = Date.now();
+      if (stage === lastStage && now - lastPush < 2500) return;
+      lastStage = stage;
+      lastPush = now;
+      pendingPush = pendingPush.then(() =>
+        closed
+          ? undefined
+          : reportApprovalProgress(database, {
+              account,
+              dossier,
+              runId: input.runId,
+              approval: step1.claim.approval,
+              autonomy: step1.claim.autonomy,
+              stage,
+              ratio: ratio ?? null,
+              startedAt,
+            }),
+      );
+    };
+    let result: Awaited<ReturnType<typeof executePaidTool>> | null = null;
+    let execError: string | null = null;
+    try {
+      result = await database.withAccount(account, (client) =>
+        executePaidTool(
+          {
+            client,
+            db: database,
+            account,
+            dossier,
+            runId: input.runId,
+            context: {},
+            vault: options.vault!,
+            onProgress,
+          },
+          step1.claim.approval.tool,
+          step1.claim.approval.args ?? {},
+        ),
+      );
+    } catch (error) {
+      execError = (error instanceof ApiFailure ? error.message : String((error as Error)?.message ?? error)).slice(0, 300);
+    } finally {
+      closed = true;
+      await pendingPush;
+      clearApprovalProgress(step1.claim.approval.id);
+    }
+
+    // 短事务 2：落最终卡状态并广播事件。
+    const finalBody = await database.withAccount(account, async (client) => {
+      const latest = await readAutonomyState(client, { account, runId: input.runId, dossier });
+      const patched = await patchApproval(client, {
+        account,
+        dossier,
+        runId: input.runId,
+        approvalId: step1.claim.approval.id,
+        autonomy: latest.autonomy,
+        patch: execError
+          ? { status: 'failed', error: execError, cost: { value: null, known: false } }
+          : result!.ok === false
+            ? {
+                status: 'failed',
+                error: result!.text.slice(0, 300),
+                ...(result!.cost ? { cost: result!.cost } : {}),
+              }
+            : {
+                status: 'executed',
+                resultSummary: result!.resultSummary ?? result!.text.slice(0, 300),
+                cost: result!.cost ?? { value: null, known: false },
+              },
+      });
+      return { runId: input.runId, autonomy: patched.autonomy, approval: patched.approval };
+    });
+    return c.json(finalBody, 200);
+  });
 
   /** 轨迹：时间轴范围变化就取；改动以后由事件提示重取。 */
   app.get('/v1/creative/worlds/:dossierId/tracks', (c) => {
@@ -755,6 +1104,301 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         );
       });
     return response;
+  });
+
+  // ── PRD 51：Blender 舞台（探测 / 双轨建景 / 下载原件）──────────────────
+  app.get('/v1/creative/blender/status', async (c) => {
+    const force = c.req.query('refresh') === '1';
+    const { status } = await probeBlender(force);
+    return c.json(status as unknown as Record<string, unknown>);
+  });
+
+  const BlenderBuildBody = z
+    .object({
+      mode: z.enum(['create', 'edit']),
+      expectedVersion: z.number().int().min(0),
+      script: z.string().min(1),
+      previewMaxBytes: z.number().int().min(1024).max(64 * 1024 * 1024).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/build', async (c) => {
+    const parsed = BlenderBuildBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '建景参数不符合要求（需 mode、expectedVersion、script）。');
+    const result = await buildPlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        mode: parsed.data.mode,
+        expectedVersion: parsed.data.expectedVersion,
+        script: parsed.data.script,
+        ...(parsed.data.previewMaxBytes !== undefined ? { previewMaxBytes: parsed.data.previewMaxBytes } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderGenerateBody = z
+    .object({
+      preset: z.enum(['normal', 'strong']).optional(),
+      model: z.string().min(1).max(160).optional(),
+      instructions: z.string().max(4000).optional(),
+      reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+      lookdev: z.enum(['auto', 'daylight', 'golden', 'blue_hour', 'interior']).optional(),
+      spaceType: z.enum(['auto', 'indoor', 'outdoor']).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/generate', async (c) => {
+    const parsed = BlenderGenerateBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 自动建景参数不符合要求。');
+    const started = await startBlenderGenerateJob(
+      {
+        db: database,
+        settings: options.settings ?? options.vault?.settings ?? null,
+        vision: options.vault?.vision ?? null,
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        ...(parsed.data.preset ? { preset: parsed.data.preset } : {}),
+        ...(parsed.data.model ? { model: parsed.data.model } : {}),
+        ...(parsed.data.instructions ? { instructions: parsed.data.instructions } : {}),
+        ...(parsed.data.reasoningEffort ? { reasoningEffort: parsed.data.reasoningEffort } : {}),
+        ...(parsed.data.lookdev ? { lookdev: parsed.data.lookdev } : {}),
+        ...(parsed.data.spaceType ? { spaceType: parsed.data.spaceType } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/import', async (c) => {
+    const form = await c.req.formData().catch(() => null);
+    const file = form?.get('file');
+    if (!(file instanceof File) || file.size <= 0) {
+      throw new ApiFailure('INVALID_INPUT', 400, '请通过 file 字段上传 .blend 工程文件。');
+    }
+    if (file.size > 256 * 1024 * 1024) {
+      throw new ApiFailure('BLEND_TOO_LARGE', 413, '上传的 .blend 文件超过 256 MB 上限。');
+    }
+    const rawVer = form?.get('expectedVersion');
+    const expectedVersion = typeof rawVer === 'string' && /^\d+$/.test(rawVer.trim()) ? Number(rawVer.trim()) : undefined;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const result = await importPlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        blendBytes: bytes,
+        filename: file.name || 'external.blend',
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/blender/generate-jobs/:jobId', (c) => {
+    const job = getBlenderGenerateJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, 'Blender 自动建景任务不存在或已过期。');
+    return c.json(job as unknown as Record<string, unknown>);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/places/:placeId/blender/download', async (c) => {
+    const file = await downloadPlaceBlend(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      placeId: c.req.param('placeId'),
+    });
+    return new Response(new Uint8Array(file.bytes), {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${file.filename}"`,
+        'cache-control': 'private, no-store',
+      },
+    });
+  });
+
+  const BlenderShotRenderBody = z
+    .object({
+      engine: z.enum(['eevee', 'cycles']).optional(),
+      output: z.enum(['video', 'still']).optional(),
+      stillFrame: z.number().int().min(1).optional(),
+      force: z.boolean().optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/shots/:shotId/blender/render', async (c) => {
+    const parsed = BlenderShotRenderBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 镜头渲染参数不符合要求。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const result = await renderShotWithBlender(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        shotId: c.req.param('shotId'),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+        ...(parsed.data.output ? { output: parsed.data.output } : {}),
+        ...(parsed.data.stillFrame ? { stillFrame: parsed.data.stillFrame } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderSceneRenderBody = z
+    .object({
+      workId: z.string().min(1).max(80),
+      shotIds: z.array(z.string().min(1).max(80)).optional(),
+      force: z.boolean().optional(),
+      engine: z.enum(['eevee', 'cycles']).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/scenes/:sceneId/blender/render', async (c) => {
+    const parsed = BlenderSceneRenderBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '整场 Blender 渲染参数需提供 workId。');
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const started = await startSceneBlenderRenderJob(
+      {
+        db: database,
+        ...(options.vault?.root ? { vaultRoot: options.vault.root } : {}),
+        ...(mesh2motion ? { mesh2motion } : {}),
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        workId: parsed.data.workId,
+        sceneId: c.req.param('sceneId'),
+        ...(parsed.data.shotIds ? { shotIds: parsed.data.shotIds } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+        ...(parsed.data.engine ? { engine: parsed.data.engine } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/blender/jobs/:jobId', (c) => {
+    const job = getSceneBlenderJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条 Blender 批渲染任务不存在或已清理。');
+    return c.json(job as unknown as Record<string, unknown>);
+  });
+
+  // ── PRD 52：真实地点群研实景采集、本地素材上传与人工归类 ──────────────────
+  const ScoutJobBody = z
+    .object({
+      query: z.string().max(200).optional(),
+      placeIds: z.array(z.string().min(1).max(80)).max(30).optional(),
+      includeVideo: z.boolean().optional(),
+      videoUrls: z.array(z.string().url().max(2048)).max(10).optional(),
+      maxImagesPerPlace: z.number().int().min(1).max(20).optional(),
+      maxCostCny: z.number().min(0).max(50).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/scout/upload', async (c) => {
+    const account = c.get('accountId');
+    const dossier = c.req.param('dossierId');
+    const form = await c.req.formData().catch(() => null);
+    if (!form) throw new ApiFailure('INVALID_INPUT', 400, '请使用 multipart/form-data 上传照片或视频（字段名 files）。');
+    const rawFiles = form.getAll('files');
+    const uploaded: { name: string; bytes: Uint8Array }[] = [];
+    for (const entry of rawFiles) {
+      if (entry && typeof entry === 'object' && 'arrayBuffer' in entry) {
+        const fileObj = entry as File;
+        uploaded.push({ name: fileObj.name || 'upload', bytes: new Uint8Array(await fileObj.arrayBuffer()) });
+      }
+    }
+    const targetRaw = form.get('targetPlaceId');
+    const targetPlaceId = typeof targetRaw === 'string' && targetRaw.trim() ? targetRaw.trim() : null;
+    const costRaw = form.get('maxCostCny');
+    let parsedCost: number | undefined;
+    if (typeof costRaw === 'string' && costRaw.trim() !== '') {
+      const n = Number(costRaw);
+      if (!Number.isFinite(n) || n < 0 || n > 50) {
+        throw new ApiFailure('INVALID_INPUT', 400, 'maxCostCny 必须是 0 到 50 之间的数字。');
+      }
+      parsedCost = n;
+    }
+    const started = await startScoutUploadJob(
+      {
+        db: database,
+        vision: options.vault?.vision ?? null,
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+      },
+      {
+        account,
+        dossier,
+        files: uploaded,
+        targetPlaceId,
+        ...(parsedCost !== undefined ? { maxCostCny: parsedCost } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.post('/v1/creative/worlds/:dossierId/scout/jobs', async (c) => {
+    const parsed = ScoutJobBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '群研采景参数不符合要求。');
+    const started = await startScoutWebJob(
+      {
+        db: database,
+        vision: options.vault?.vision ?? null,
+        ...(options.video?.ffmpegPath ? { ffmpegPath: options.video.ffmpegPath } : {}),
+        ...(options.vault?.download ? { download: options.vault.download } : {}),
+        ...(options.vault?.downloadFn ? { downloadFn: options.vault.downloadFn } : {}),
+      },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        ...(parsed.data.query !== undefined ? { query: parsed.data.query } : {}),
+        ...(parsed.data.placeIds !== undefined ? { placeIds: parsed.data.placeIds } : {}),
+        ...(parsed.data.includeVideo !== undefined ? { includeVideo: parsed.data.includeVideo } : {}),
+        ...(parsed.data.videoUrls !== undefined ? { videoUrls: parsed.data.videoUrls } : {}),
+        ...(parsed.data.maxImagesPerPlace !== undefined ? { maxImagesPerPlace: parsed.data.maxImagesPerPlace } : {}),
+        ...(parsed.data.maxCostCny !== undefined ? { maxCostCny: parsed.data.maxCostCny } : {}),
+      },
+    );
+    return c.json(started as unknown as Record<string, unknown>, 202);
+  });
+
+  app.get('/v1/creative/worlds/:dossierId/scout/jobs/:jobId', (c) => {
+    const job = getScoutJob(c.get('accountId'), c.req.param('dossierId'), c.req.param('jobId'));
+    if (!job) throw new ApiFailure('JOB_NOT_FOUND', 404, '这条采景任务不存在或进程重启后已清理，请刷新世界查看已入库参考图。');
+    return c.json(job as unknown as Record<string, unknown>);
+  });
+
+  const ScoutReassignBody = z.object({ placeId: z.string().min(1).max(80).nullable() }).strict();
+  app.patch('/v1/creative/worlds/:dossierId/scout/refs/:refId', async (c) => {
+    const parsed = ScoutReassignBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '改派参考图需传 placeId（地点 ID 或 null 表示待认领）。');
+    const result = await reassignScoutRef(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      refId: c.req.param('refId'),
+      placeId: parsed.data.placeId,
+    });
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  app.delete('/v1/creative/worlds/:dossierId/scout/refs/:refId', async (c) => {
+    const result = await deleteScoutRef(database, {
+      account: c.get('accountId'),
+      dossier: c.req.param('dossierId'),
+      refId: c.req.param('refId'),
+    });
+    return c.json(result as unknown as Record<string, unknown>);
   });
 
   // ── MVP-3：白模与镜头（契约 §13.4）──────────────────

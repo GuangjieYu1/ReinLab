@@ -310,7 +310,7 @@ export async function reviewTool(
     if (!deps.store) throw new ApiFailure("STORAGE_UNAVAILABLE", 503, "照片目录没准备好。");
     if (!deps.reader) throw new ApiFailure("REVIEW_READER_UNAVAILABLE", 503, "读图的模型通道没配置，看不了片子。");
     const rows = await loadRows(client, { ...input, args }, 4);
-    if (!rows.length) throw new ApiFailure("PHOTO_NOT_FOUND", 404, "没找到这张照片。");
+    if (!rows.length) throw new ApiFailure("PHOTO_NOT_FOUND", 404, "没找到这张现场拍摄的照片（如果要看计划里的参考图，请改用 explore_ref_view）。");
     const region = args.region as { x?: number; y?: number; w?: number; h?: number } | undefined;
     const detail = Boolean(region);
     const images: { photoId: string; data: string; mimeType: string; label?: string }[] = [];

@@ -5,12 +5,21 @@ import { api, decide, readEventStream, request, upload } from './research-live';
 import * as tus from 'tus-js-client';
 import type { Photo } from '../../packages/contracts/src/explore';
 import type { ReviewApi } from '../components/workbenches/explore/live/adapter';
+import type { KernelCommand } from '../../packages/contracts/src/asset';
 
 const enc = encodeURIComponent;
 /** 服务端给的资源地址是 /v1/...，页面要经同源前缀 /backend 访问。 */
 const viaBackend = (src: string) => (src.startsWith('/v1/') ? '/backend' + src : src);
 const fixRef = (r: RefImage): RefImage => (r.image ? { ...r, image: { ...r.image, src: viaBackend(r.image.src) } } : r);
 const CHANGE_PREFIX = '档案变动：';
+/** 后端把“页面直操作 + 正在看”拼在原始消息前，用这个标记隔开；气泡只显示标记后的原文。 */
+const QUERY_MARKER = '[[ReinLab:用户消息]]';
+
+/** 内核回放的 user/message 里可能带着系统注入的前缀，展示时只取原始用户消息。 */
+export function visibleUserText(text: string): string {
+  const at = text.lastIndexOf(QUERY_MARKER);
+  return at >= 0 ? text.slice(at + QUERY_MARKER.length).trimStart() : text;
+}
 
 /** 服务端错误 → ExploreError，保留 code 给页面分支用。 */
 async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
@@ -32,7 +41,7 @@ export function mapExploreEvent(e: KernelEvent): ChatItem[] {
       const t = textOf(d) || textOf(d.message);
       if (!t) return [];
       if (t.startsWith(CHANGE_PREFIX)) return [{ id: `n${e.seq}`, kind: 'note', text: t.slice(CHANGE_PREFIX.length).trim() }];
-      return [{ id: String(d.id ?? `u${e.seq}`), kind: 'user', text: t }];
+      return [{ id: String(d.id ?? `u${e.seq}`), kind: 'user', text: visibleUserText(t) }];
     }
     case 'assistant/message': { const t = textOf(d.message); return t ? [{ id: String(d.message?.id ?? `a${e.seq}`), kind: 'agent', text: t }] : []; }
     case 'tool/call': { const n = String(d.name ?? ''); return [{ id: String(d.callId ?? `t${e.seq}`), kind: 'tool', name: n, label: TOOL_LABEL[n] ?? n, state: 'running' }]; }
@@ -147,9 +156,12 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
     postFieldEvents: events => call('POST', `${base}/field-events`, { events }),
     fieldEvents: async () => (await call<{ items: never[] }>('GET', `${base}/field-events`)).items,
     revision: rev => call('GET', `${base}/revisions/${rev}`),
-    scene: stopId => call('GET', `${base}/scene?stopId=${enc(stopId)}`),
+    scene: (stopId, refresh) => call('GET', `${base}/scene?stopId=${enc(stopId)}${refresh ? '&refresh=1' : ''}`),
+    setBuildingHeight: (stopId, buildingId, input) =>
+      call('POST', `${base}/scene/building-height`, { stopId, buildingId, ...input }),
     review: liveReview(base),
     async recomputeLight(stopId) { await call('POST', `${base}/light/recompute`, { stopId }); },
+    async commands() { return (await call<{ commands: KernelCommand[] }>('GET', '/v1/kernel/commands?bench=exploration')).commands; },
     async ping() {
       try { const r = await fetch('/backend/v1/explore/map-config', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4000) }); return r.status < 500; }
       catch { return false; }
@@ -211,12 +223,14 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
         active?.abort();
         const ctl = new AbortController();
         active = ctl;
-        const stopIt = () => ctl.abort();
+        let completed = false;
+        const stopIt = () => { if (!completed) ctl.abort(); };
         try {
           while (!stopped && my === gen) {   // 换代了（又 load 了一次，或发了新消息）就让路
             let response: Response;
             try {
               response = await readEventStream(`/v1/kernel/runs/${runId}/stream?after=${after}`, ctl.signal, after);
+              if (!response.ok || !response.body) throw Error(`HTTP ${response.status}`);
             } catch (e) {
               if (stopped || history) return;   // 回放旧轮次失败就跳过，不卡住
               // 断线要说出来（以前 load 静默吞掉，看起来像"没反应"）。
@@ -226,7 +240,7 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
               continue;
             }
             items = items.filter(x => x.id !== "err:follow");
-            const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
             let buf = '';
             for (;;) {
               // 回放旧轮次：过去的事件会一口气推过来；2 秒没有新数据就算读完。
@@ -235,7 +249,7 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
               const { value, done } = history
                 ? await Promise.race([next, new Promise<{ value: string; done: true }>(r => setTimeout(() => r({ value: '', done: true }), 2000))])
                 : await next;
-              if (done) { if (history) { void reader.cancel().catch(() => {}); return; } break; }
+              if (done) { if (history) { completed = true; void reader.cancel().catch(() => {}); return; } break; }
               buf += value;
               let cut: number;
               while ((cut = buf.indexOf('\n\n')) >= 0) {
@@ -249,7 +263,12 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
                   push(mapExploreEvent({ seq: frame.seq, action: String(frame.action ?? ''), payload: frame.payload ?? {} }).map(x => ({ ...x, id: tag + x.id })));
                 }
                 if (frame.state && !history) on(items, !['completed', 'failed', 'cancelled', 'interrupted', 'waiting'].includes(frame.state));   // waiting = 等你批准 / 回答：不算「正在想」
-                if (frame.done) { if (!history) stopped = true; return; }
+                if (frame.done) {
+                  completed = true;
+                  void reader.cancel().catch(() => {});
+                  if (!history) stopped = true;
+                  return;
+                }
               }
             }
             if (stopped || history || my !== gen) return;
@@ -280,10 +299,14 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
             on(items, false);
           }
         },
-        async send(text, refIds) {
+        async send(text, refIds, viewing) {
           stopped = false;
           push([{ id: `local-${Date.now()}`, kind: 'user', text }]); on(items, true);
-          const run = await api('/v1/kernel/runs', { dossierId, query: text, mode: 'explore', ...(refIds?.length ? { refIds } : {}) }, crypto.randomUUID()) as { id: string };
+          const run = await api('/v1/kernel/runs', {
+            dossierId, query: text, mode: 'explore',
+            ...(refIds?.length ? { refIds } : {}),
+            ...(viewing ? { viewing } : {}),
+          }, crypto.randomUUID()) as { id: string };
           items = items.filter(x => !x.id.startsWith('local-'));
           await follow(run.id, false, ++gen);   // 新的一代：还在回放的历史 / 旧的跟随都让路
         },

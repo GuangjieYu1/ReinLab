@@ -99,3 +99,10 @@
 .exr-compare table { min-width: 640px; }
 .exr-compare td:nth-child(2), .exr-compare td:nth-child(3), .exr-compare td:nth-child(4), .exr-compare td:nth-child(8) { white-space: nowrap; }
 .exr a.rh-btn { color: inherit; text-decoration: none; }
+
+/* 区块头一键发起（M2-B）：忙时禁用，点击若 Dock 收起会在页面侧自动展开 */
+.exr-ask { margin-left:auto; height:28px; padding:0 10px; font-size:11.5px; letter-spacing:0; }
+.exr-body h3 { align-items:center; }
+.exr-h3-act { display:flex; align-items:center; gap:8px; margin-left:auto; letter-spacing:0; }
+.exr-h3-act .rh-btn { height:24px; padding:0 8px; font-size:11px; }
+.exr-head .exr-ask:disabled, .exr-h3-act .rh-btn:disabled { opacity:.4; cursor:default; }

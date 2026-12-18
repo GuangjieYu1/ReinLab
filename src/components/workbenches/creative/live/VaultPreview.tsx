@@ -100,6 +100,20 @@ async function buildSequence(w: World, seq: Sequence, catalog: Catalog, alive: (
   };
   step(0);
   w.tick = step;
+  // 50：进度条拖到任意时刻（与 Kimodo 一致）：停到该段，段内按显示秒定位，再用 mixer 采样一帧
+  w.seek = u => {
+    t = Math.min(1, Math.max(0, u)) * total;
+    let k = starts.findIndex((s, i) => t >= s && t < s + Math.max(.1, segs[i].step.durationSec));
+    if (k < 0) k = segs.length - 1;
+    const local = Math.max(0, t - starts[k]);
+    for (const s of segs) s.action.stop();
+    const a = segs[k].action;
+    a.reset(); a.setEffectiveTimeScale(segs[k].step.speed); a.setEffectiveWeight(1); a.play();
+    a.time = local * segs[k].step.speed;
+    cur = k;
+    mixer.update(0);
+    onStep?.({ index: segs[k].index, t, total });
+  };
 }
 
 /** 实测骨骼人偶：骨名与 vault-samplers.POSE_BONES 一致，按局部 XYZ 弧度转。 */

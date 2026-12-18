@@ -4,6 +4,7 @@
 // facing / yaw：度，0 = 朝 -z，顺时针（从上往下看）；Three 里 rotation.y = -yaw。
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Shot, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
 import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
 import { furnitureOf, type Part } from './furniture';
@@ -19,6 +20,12 @@ export type Mark = { ghost?: boolean; hi?: boolean; ai?: boolean; liveK?: number
 type View = { eye: V3; target: V3; fov: number };
 export type Scene3 = {
   room: { outline: [number, number][]; height: number } | null; prims: (WhiteboxPrim & Mark)[]; dolls: Doll[];
+  /** PRD 51：地点的 Blender 低模代理 GLB（由全精度 .blend 自动减面导出）；存在时代替旧积木白模显示。 */
+  blenderProxyUrl?: string | null;
+  blenderVersion?: number;
+  blenderBounds?: { min: V3; max: V3 } | null;
+  /** 空间类型：indoor 时编辑视角默认落在室内（不从屋顶外向内硬滚放大）。 */
+  blenderSpaceType?: 'indoor' | 'outdoor';
   /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
   /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
   /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
@@ -223,9 +230,11 @@ export type Stage = {
   editOnly: THREE.Object3D[];
   /** 47：绑定 Kimodo 动作的人物各自的 GLB 就绪情况；录制前据此报人报因，不录占位人偶。 */
   kimodoReady: Promise<{ name: string; why: string }[]>;
+  /** 代理 GLB 加载后测得的真实主体包围盒（过滤超大 5km 海面/远景地坪）。 */
+  heroBounds?: { min: V3; max: V3 } | null;
 };
 
-/** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。 */
+/** 柔和暗灰工作室背景 + 半球光 + 投柔影主方向光 + 补光。返回主光与半球光以便加载大尺度 Blender 场景时动态适配阴影盒。 */
 function studio(scene: THREE.Scene, track: Trash) {
   const c = document.createElement('canvas'); c.width = 4; c.height = 256;
   const g = c.getContext('2d')!, grad = g.createLinearGradient(0, 0, 0, 256);
@@ -233,14 +242,16 @@ function studio(scene: THREE.Scene, track: Trash) {
   g.fillStyle = grad; g.fillRect(0, 0, 4, 256);
   const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
   scene.background = tex; track.also(() => tex.dispose());
-  scene.add(new THREE.HemisphereLight(0xdfe4ea, 0x2a2724, 1.1));
+  const hemi = new THREE.HemisphereLight(0xdfe4ea, 0x2a2724, 1.1);
+  scene.add(hemi);
   const key = new THREE.DirectionalLight(0xfff3e2, 2.1);
   key.position.set(-4.5, 8.5, 4); key.castShadow = true;
-  key.shadow.mapSize.set(1024, 1024); key.shadow.camera.near = .5; key.shadow.camera.far = 40;
+  key.shadow.mapSize.set(2048, 2048); key.shadow.camera.near = .5; key.shadow.camera.far = 40;
   key.shadow.camera.left = -12; key.shadow.camera.right = 12; key.shadow.camera.top = 12; key.shadow.camera.bottom = -12;
-  key.shadow.bias = -.0012; key.shadow.normalBias = .02;
-  scene.add(key); track.also(() => key.shadow.map?.dispose());
+  key.shadow.bias = -.0008; key.shadow.normalBias = .03;
+  scene.add(key); scene.add(key.target); track.also(() => key.shadow.map?.dispose());
   const fill = new THREE.DirectionalLight(0xc8d4e4, .55); fill.position.set(5, 3.5, -5); scene.add(fill);
+  return { key, hemi, fill };
 }
 
 /**
@@ -251,18 +262,20 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   const track = new Trash(), scene = new THREE.Scene(), editOnly: THREE.Object3D[] = [];
   const editAid = <T extends THREE.Object3D>(x: T) => { x.userData.editOnly = true; editOnly.push(x); return x; };
   let alive = true;
-  studio(scene, track);
-  // 接影地面
+  const lights = studio(scene, track);
+  // 接影地面（Blender 代理自带完整地坪/海面，不叠 80m 小方片避免阴影条纹）
   const floorGeo = track.geo(new THREE.PlaneGeometry(80, 80));
   const floor = new THREE.Mesh(floorGeo, track.mat(new THREE.ShadowMaterial({ opacity: .32 })));
-  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; floor.visible = !sc.blenderProxyUrl; scene.add(floor);
   if (o.edit) { const grid = new THREE.GridHelper(48, 48, 0x6e6a64, 0x3c3a37); (grid.material as THREE.Material).transparent = true; (grid.material as THREE.Material).opacity = .35; grid.position.y = .002; scene.add(editAid(grid)); track.also(() => grid.dispose()); }
-  // 房间木地板 + 轮廓线
+  // 房间木地板 + 轮廓线（使用 Blender 低模代理时不铺木地板，仅保留编辑轮廓线辅助对齐）
   if (sc.room) {
-    const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
-    const fg = track.geo(new THREE.ShapeGeometry(shape));
-    const f = new THREE.Mesh(fg, track.mat(new THREE.MeshStandardMaterial({ color: col3([150, 118, 84]), roughness: .85, side: THREE.DoubleSide })));
-    f.rotation.x = -Math.PI / 2; f.position.y = .004; f.receiveShadow = true; scene.add(f);
+    if (!sc.blenderProxyUrl) {
+      const shape = new THREE.Shape(sc.room.outline.map(([x, z]) => new THREE.Vector2(x, -z)));
+      const fg = track.geo(new THREE.ShapeGeometry(shape));
+      const f = new THREE.Mesh(fg, track.mat(new THREE.MeshStandardMaterial({ color: col3([150, 118, 84]), roughness: .85, side: THREE.DoubleSide })));
+      f.rotation.x = -Math.PI / 2; f.position.y = .004; f.receiveShadow = true; scene.add(f);
+    }
     if (o.edit) {
       const ring = (y: number, opacity: number) => {
         const pts = sc.room!.outline.map(([x, z]) => new THREE.Vector3(x, y, z)); pts.push(pts[0].clone());
@@ -272,10 +285,87 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
       ring(.006, .8); ring(sc.room.height, .3);
     }
   }
-  // 白模部件
+  // 白模部件 / PRD 51 Blender 低模代理
   const prims: PrimNode[] = [], pickable: THREE.Object3D[] = [], pickOf = new Map<THREE.Object3D, string>();
   const pending: Promise<unknown>[] = [];
-  for (const p of sc.prims) {
+  let stageRef: Stage | null = null;
+  if (sc.blenderProxyUrl) {
+    const proxyUrl = sc.blenderProxyUrl;
+    pending.push(acquireGltf(proxyUrl).then(g => {
+      if (!alive) { releaseGltf(proxyUrl); return; }
+      track.gltf(proxyUrl);
+      const clone = g.scene.clone(true);
+      const hBox = new THREE.Box3(), fBox = new THREE.Box3(), tmp = new THREE.Box3();
+      clone.updateMatrixWorld(true);
+      clone.traverse(x => {
+        const m = x as THREE.Mesh;
+        if (!m.isMesh) return;
+        // 双面渲染：Blender 默认双面，Three.js 默认 FrontSide 会把薄曲壳/法线翻转的屋面完全剔除成破洞
+        const mats = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+        for (const mt of mats) {
+          if (mt && 'side' in mt) (mt as THREE.Material).side = THREE.DoubleSide;
+        }
+        tmp.setFromObject(m);
+        if (tmp.isEmpty()) return;
+        fBox.union(tmp);
+        const sz = tmp.getSize(new THREE.Vector3());
+        const isHugeBackdrop = Math.max(sz.x, sz.z) > 420 && sz.y <= 12;
+        m.castShadow = !isHugeBackdrop && sc.blenderSpaceType !== 'indoor';
+        m.receiveShadow = sc.blenderSpaceType !== 'indoor';
+        // 过滤 >420m 的超大背景海面/远景草坪，确保相机与阴影盒精确围绕主建筑而非 5 公里海面
+        if (!isHugeBackdrop) hBox.union(tmp);
+      });
+      const chosen = !hBox.isEmpty() ? hBox : !fBox.isEmpty() ? fBox : null;
+      if (chosen) {
+        const c = chosen.getCenter(new THREE.Vector3());
+        const sz = chosen.getSize(new THREE.Vector3());
+        const span = Math.max(12, sz.x, sz.z);
+        if (sc.blenderSpaceType === 'indoor') {
+          // 室内展厅关闭外部太阳硬投影，避免屋顶投影把室内切黑，适当提升环境与补光看清展品
+          lights.key.castShadow = false;
+          lights.key.intensity = 1.25;
+          lights.hemi.intensity = 1.45;
+          lights.fill.intensity = 0.85;
+        } else if (span > 60) {
+          // 超大室外建筑（>60m）在 WebGL 预演中关闭单层双面薄壳自投影，彻底根治广场与屋面上的斜向斑马阴影条纹
+          lights.key.castShadow = false;
+          lights.key.position.set(c.x - span * 0.75, c.y + span * 1.05, c.z + span * 0.65);
+          lights.key.target.position.copy(c);
+          lights.key.target.updateMatrixWorld();
+          lights.key.intensity = 2.0;
+          lights.hemi.intensity = 1.35;
+          lights.fill.intensity = 0.75;
+          clone.traverse(x => {
+            const m = x as THREE.Mesh;
+            if (m.isMesh) { m.castShadow = false; m.receiveShadow = false; }
+          });
+        } else {
+          const r = Math.max(24, span * 0.72);
+          lights.key.position.set(c.x - r * 0.75, c.y + r * 1.15, c.z + r * 0.65);
+          lights.key.target.position.copy(c);
+          lights.key.target.updateMatrixWorld();
+          lights.key.shadow.camera.left = -r;
+          lights.key.shadow.camera.right = r;
+          lights.key.shadow.camera.top = r;
+          lights.key.shadow.camera.bottom = -r;
+          lights.key.shadow.camera.near = Math.max(1, r * 0.05);
+          lights.key.shadow.camera.far = r * 4.5;
+          lights.key.shadow.camera.updateProjectionMatrix();
+          lights.key.shadow.normalBias = Math.max(0.06, r * 0.0022);
+          lights.key.shadow.bias = -0.0005;
+        }
+        if (stageRef) {
+          stageRef.heroBounds = {
+            min: [chosen.min.x, chosen.min.y, chosen.min.z],
+            max: [chosen.max.x, chosen.max.y, chosen.max.z],
+          };
+        }
+      }
+      scene.add(clone);
+      o.onReady?.();
+    }, () => { /* 加载失败时不阻塞人物与机位交互 */ }));
+  }
+  for (const p of sc.blenderProxyUrl ? [] : sc.prims) {
     const group = new THREE.Group(), white = primGroup(p, track);
     group.position.set(p.c[0], p.c[1], p.c[2]); group.rotation.y = ((p.rotY ?? 0) * Math.PI) / 180;
     group.add(white); scene.add(group);
@@ -365,7 +455,9 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
   };
   const ready = Promise.allSettled(pending).then(() => { if (alive) o.onReady?.(); });
   const kimodoReady = Promise.all(kimodoPending).then(xs => xs.filter((x): x is { name: string; why: string } => !!x));
-  return { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, kimodoReady, editOnly, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
+  const stageObj: Stage = { scene, prims, dolls, pickable, pickOf, sample, cutaway, ready, kimodoReady, editOnly, heroBounds: null, dispose: () => { alive = false; track.dispose(); scene.clear(); } };
+  stageRef = stageObj;
+  return stageObj;
 }
 /**
  * 录预演：独立的离屏 1280×720 WebGLRenderer，按 N = max(1, round(durationSec × 24)) 逐帧推进 t = i / max(1, N−1)。
@@ -384,7 +476,7 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
   const frozen: Scene3 = { ...sc, prims: sc.prims.filter(p => !p.ghost).map(p => ({ ...p, ghost: false, hi: false, ai: false })), dolls: sc.dolls.filter(d => !d.ghost).map(d => ({ ...d, ghost: false, hi: false, ai: false })) };
   const stage = buildStage(frozen, { edit: false });
   const keys = cleanCamKeys(sc.vaultCamKeys);
-  const camera = new THREE.PerspectiveCamera(cam.fov, 16 / 9, .05, 400);
+  const camera = new THREE.PerspectiveCamera(cam.fov, 16 / 9, .08, 8000);
   let rec: MediaRecorder | null = null, stream: MediaStream | null = null;
   try {
     // 等必要资源就绪（真骨骼人偶、公共库模型），超时按回退继续
@@ -463,31 +555,36 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const last = useRef<{ view: View; w: number; h: number } | null>(null);
   const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'cam' | 'prim'; to?: boolean; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
   const P = useRef(props); P.current = props;
-  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null } | null>(null);
+  const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null; envRT: THREE.WebGLRenderTarget } | null>(null);
   const helperTrash = useRef<Trash | null>(null);
   const raf = useRef(0);
   const viewOf = (): View => {
     const p = P.current, o = orbit.current;
+    const editorFov = p.scene.blenderProxyUrl && p.scene.blenderSpaceType === 'indoor' ? 58 : 45;
     return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys)
-      : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: 45 };
+      : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: editorFov };
   };
   const request = () => { cancelAnimationFrame(raf.current); raf.current = requestAnimationFrame(draw); };
-  // WebGL：抗锯齿、ACESFilmic、sRGB、PCFSoftShadow
+  // WebGL：抗锯齿、ACESFilmic、sRGB、PCFSoftShadow（far=8000 支持大尺度室外建筑与海面不裁切）
   useEffect(() => {
     const el = host.current!;
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false, logarithmicDepthBuffer: true });
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.className = 'lv-gl';
     el.insertBefore(renderer.domElement, el.firstChild);
-    const camera = new THREE.PerspectiveCamera(45, 1, .05, 400);
-    gl.current = { renderer, camera, pip: new THREE.PerspectiveCamera(45, 16 / 9, .05, 400), helpers: new THREE.Group(), stage: null };
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    pmrem.dispose();
+    const camera = new THREE.PerspectiveCamera(45, 1, .08, 8000);
+    gl.current = { renderer, camera, pip: new THREE.PerspectiveCamera(45, 16 / 9, .08, 8000), helpers: new THREE.Group(), stage: null, envRT };
     const ro = new ResizeObserver(request); ro.observe(el);
     request();
     return () => {
       cancelAnimationFrame(raf.current); ro.disconnect();
       gl.current?.stage?.dispose(); helperTrash.current?.dispose(); helperTrash.current = null;
+      envRT.dispose();
       renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); gl.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -495,14 +592,70 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   // 只认影响几何装配的东西：位置、朝向、走位都走 sample 的 live 分支，拖动时不重装（不然会反复重载 GLB）
   const sceneKey = JSON.stringify([
     props.mode, props.scene.room, props.scene.durationSec, props.selPrim, !!props.scene.catalog,
+    props.scene.blenderProxyUrl ?? null, props.scene.blenderVersion ?? 0, props.scene.blenderSpaceType ?? null,
     props.scene.prims.map(p => [p.id, p.kind, p.s, p.sides, p.label, p.material, p.color, p.from, p.vaultModelId ?? null, !!p.ghost, !!p.hi, !!p.ai]),
     props.scene.dolls.map(d => [d.id, d.name, d.heightM, d.build, d.color, motionKey(d.motion), !!d.ghost, !!d.hi, !!d.ai]),
     props.scene.vaultModels ?? null,
   ]);
+  const fitNow = () => {
+    const sc = P.current.scene;
+    const loadedHero = gl.current?.stage?.heroBounds ?? null;
+    const activeBounds = loadedHero ?? (sc.blenderProxyUrl ? sc.blenderBounds ?? null : null);
+    if (sc.blenderProxyUrl && activeBounds) {
+      const lo = activeBounds.min, hi = activeBounds.max;
+      const dx = Math.max(2, hi[0] - lo[0]), dy = Math.max(2, hi[1] - lo[1]), dz = Math.max(2, hi[2] - lo[2]);
+      const cx = (lo[0] + hi[0]) / 2, cz = (lo[2] + hi[2]) / 2;
+      const span = Math.max(dx, dz);
+      // 室内模式：初始编辑视角直接落在展厅内部（人视高度，看向中央展陈），不必从屋顶外使劲滚轮放大
+      if (sc.blenderSpaceType === 'indoor') {
+        const innerDist = Math.max(4.5, Math.min(Math.min(dx, dz) * 0.42, 16));
+        orbit.current = {
+          yaw: 0.72,
+          pitch: 0.16,
+          dist: innerDist,
+          target: [cx, lo[1] + Math.min(3.2, dy * 0.30), cz],
+        };
+        request();
+        return;
+      }
+      // 室外模式：过滤极端 5km 海面残值，把默认拉远距离稳控在主建筑 1.05x（<=360m）
+      const clampedSpan = span > 500 ? 280 : span;
+      orbit.current = {
+        yaw: 0.62,
+        pitch: 0.48,
+        dist: Math.max(18, Math.min(360, clampedSpan * 1.05)),
+        target: [cx, lo[1] + Math.min(14, dy * 0.32), cz],
+      };
+      request();
+      return;
+    }
+    const pts: V3[] = [...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...(sc.blenderProxyUrl ? [] : sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[])), ...sc.dolls.map(d => d.at)];
+    if (!pts.length) { orbit.current = { yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] }; request(); return; }
+    const lo = [0, 1, 2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0, 1, 2].map(i => Math.max(...pts.map(p => p[i])));
+    const size = Math.max(hi[0] - lo[0], hi[2] - lo[2], 4);
+    orbit.current = { yaw: .55, pitch: .62, dist: size * 1.25, target: [(lo[0] + hi[0]) / 2, Math.min(1.2, (lo[1] + hi[1]) / 2), (lo[2] + hi[2]) / 2] };
+    request();
+  };
+  const fittedProxyRef = useRef<string | null>(null);
   useEffect(() => {
     const g = gl.current; if (!g) return;
     g.stage?.dispose();
-    g.stage = buildStage(P.current.scene, { edit: P.current.mode === 'editor', selPrim: P.current.selPrim, onReady: request });
+    const curProxy = P.current.scene.blenderProxyUrl ? `${P.current.scene.blenderProxyUrl}#v${P.current.scene.blenderVersion ?? 0}` : null;
+    g.stage = buildStage(P.current.scene, {
+      edit: P.current.mode === 'editor',
+      selPrim: P.current.selPrim,
+      onReady: () => {
+        if (curProxy && fittedProxyRef.current !== curProxy && g.stage?.heroBounds) {
+          fittedProxyRef.current = curProxy;
+          fitNow();
+          return;
+        }
+        request();
+      },
+    });
+    // 挂载轻量 RoomEnvironment IBL，让金属铝板、玻璃幕墙与海面正常反射环境光而非发黑
+    g.stage.scene.environment = g.envRT.texture;
+    g.stage.scene.environmentIntensity = 0.85;
     g.stage.scene.add(g.helpers);
     request();
     return () => { /* 下一次装配前统一 dispose */ };
@@ -572,11 +725,13 @@ export const Viewport3 = forwardRef<ViewportHandle, {
         ctx.fillStyle = d.id === p.selDoll || d.hi || d.ai ? '#ff7a1a' : d.ghost ? 'rgba(255,160,90,.95)' : '#f4f1ea';
         ctx.fillText(d.name + (d.ghost ? ' · 提议' : ''), q[0] + 6, q[1]);
       }
-      for (const q of p.scene.prims) {
-        if (!q.label) continue;
-        const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
-        ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
-        ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+      if (!p.scene.blenderProxyUrl) {
+        for (const q of p.scene.prims) {
+          if (!q.label) continue;
+          const s = P2([q.c[0], q.c[1] + q.s[1], q.c[2]]); if (!s) continue;
+          ctx.fillStyle = q.ghost ? 'rgba(255,160,90,.85)' : q.id === p.selPrim ? '#ff7a1a' : q.hi ? '#ff7a1a' : 'rgba(236,232,224,.7)';
+          ctx.fillText(q.label, s[0] + 4, s[1] - 3);
+        }
       }
       if (p.cam) {
         const e = p.cam;
@@ -633,14 +788,8 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     drawOverlay(w, h, pr);
   }
   useEffect(request);
-  // 看全部：按房间、部件、人偶的范围摆编辑视角
-  useImperativeHandle(ref, () => ({ fit: () => {
-    const sc = P.current.scene, pts: V3[] = [...(sc.room?.outline.map(([x, z]) => [x, 0, z] as V3) ?? []), ...sc.prims.flatMap(p => [[p.c[0] - p.s[0] / 2, p.c[1], p.c[2] - (p.kind === 'box' ? p.s[2] : p.s[0]) / 2], [p.c[0] + p.s[0] / 2, p.c[1] + p.s[1], p.c[2] + (p.kind === 'box' ? p.s[2] : p.s[0]) / 2]] as V3[]), ...sc.dolls.map(d => d.at)];
-    if (!pts.length) { orbit.current = { yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] }; request(); return; }
-    const lo = [0, 1, 2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0, 1, 2].map(i => Math.max(...pts.map(p => p[i])));
-    const size = Math.max(hi[0] - lo[0], hi[2] - lo[2], 4);
-    orbit.current = { yaw: .55, pitch: .62, dist: size * 1.25, target: [(lo[0] + hi[0]) / 2, Math.min(1.2, (lo[1] + hi[1]) / 2), (lo[2] + hi[2]) / 2] }; request();
-  } }));
+  // 看全部：按室内/室外 Blender 主体包围盒或房间白模范围摆编辑视角
+  useImperativeHandle(ref, () => ({ fit: fitNow }));
 
   // ── 拾取与拖动 ──
   const ndc = (x: number, y: number) => { const L = last.current!; return new THREE.Vector2((x / L.w) * 2 - 1, -(y / L.h) * 2 + 1); };
@@ -692,7 +841,12 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     const d = drag.current; if (!d) return;
     const rect = e.currentTarget.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top, o = orbit.current, p = P.current;
     if (p.mode !== 'editor') return;
-    if (d.kind === 'orbit') { o.yaw -= (x - d.x) * .008; o.pitch = Math.max(.08, Math.min(1.5, o.pitch + (y - d.y) * .006)); request(); }
+    if (d.kind === 'orbit') {
+      const minPitch = p.scene.blenderSpaceType === 'indoor' ? -0.45 : 0.04;
+      o.yaw -= (x - d.x) * .008;
+      o.pitch = Math.max(minPitch, Math.min(1.5, o.pitch + (y - d.y) * .006));
+      request();
+    }
     else if (d.kind === 'pan') {
       const L = last.current!, f = new THREE.Vector3(...sub(L.view.target, L.view.eye)).normalize();
       const r = new THREE.Vector3().crossVectors(f, new THREE.Vector3(0, 1, 0)).normalize();
@@ -705,7 +859,20 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     d.x = x; d.y = y;
   };
   const up = () => { const d = drag.current; drag.current = null; if (d?.moved && (d.kind === 'doll' || d.kind === 'cam' || d.kind === 'prim')) P.current.onCommit(); };
-  const wheel = (e: React.WheelEvent) => { if (P.current.mode !== 'editor') return; const o = orbit.current; o.dist = Math.max(3, Math.min(40, o.dist * (1 + e.deltaY * .001))); request(); };
+  const wheel = (e: React.WheelEvent) => {
+    if (P.current.mode !== 'editor') return;
+    const o = orbit.current;
+    const sc = P.current.scene;
+    const isIndoor = sc.blenderSpaceType === 'indoor';
+    const hb = gl.current?.stage?.heroBounds ?? sc.blenderBounds;
+    const span = hb ? Math.min(600, Math.max(hb.max[0] - hb.min[0], hb.max[2] - hb.min[2], 12)) : 30;
+    const minDist = isIndoor ? 1.2 : 2.5;
+    const maxDist = isIndoor ? Math.max(45, span * 2.2) : Math.max(160, span * 4.0);
+    // 指数平滑放大/缩小（比旧版 0.001 灵敏 ~4x，且室外不再被死锁在 40m）
+    const step = Math.max(-0.5, Math.min(0.5, e.deltaY * 0.004));
+    o.dist = Math.max(minDist, Math.min(maxDist, o.dist * Math.exp(step)));
+    request();
+  };
   return <div ref={host} className="lv-canvas" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口">
     <canvas ref={overlay} className="lv-labels" aria-hidden="true" />
     {/* 45：右下 16:9 机位监视器。画面由同一 WebGL 画布第二遍绘制，这个框只量矩形、放按钮、拦截指针（不挪动舞台） */}

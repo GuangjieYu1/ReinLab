@@ -64,7 +64,7 @@ export default function RhineEntry({ auth = mockEntryAuth }: { auth?: EntryAuth 
   }, []);
 
   return <>
-    {chooser && <Suspense fallback={null}><EntryComparison key={session} shell="entry" initialDesign={design} hold={hold} onLock={lock} /></Suspense>}
+    {chooser && <Suspense fallback={null}><EntryComparison key={session} shell="entry" initialDesign={design} hold={hold} onLock={lock} live={auth.kind === 'live'} /></Suspense>}
     {login && <RhineLogin auth={auth} reduced={reduced} design={design} arriving={relocking} onVerify={verify} onExit={exit} onArrived={arrived} />}
     <RhineBrand />
   </>;

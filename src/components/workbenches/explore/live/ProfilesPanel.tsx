@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ExplorePlan, Profile } from '../../../../../packages/contracts/src/explore';
 
 // 账户级资料：模特、器材。跨计划共用；计划里保存选中时的快照（资料再改，旧计划不跟着变）。
@@ -38,6 +38,9 @@ export default function ProfilesPanel({ type, items, plan, onSave, onDelete, onT
 }) {
   const [edit, setEdit] = useState<{ id?: string; revision?: number; d: Draft } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  // 侧栏是独立滚动的：进入编辑态时把整个表单（含保存 / 取消）滚进可视区，别被区块限高截断。
+  useEffect(() => { if (edit) form.current?.scrollIntoView({ block: 'nearest' }); }, [edit]);
   const picked = (type === 'model' ? plan.people : plan.gear);
   const save = async () => {
     if (!edit || !edit.d.name.trim()) { setMsg('名称不能空'); return; }
@@ -60,7 +63,7 @@ export default function ProfilesPanel({ type, items, plan, onSave, onDelete, onT
     })}
     {/* 计划里引用了、但资料已删除的：只剩快照 */}
     {picked.filter(s => !items.some(p => p.id === s.profileId)).map(s => <div key={s.profileId} className="exl-prof-row" data-gone><div><b>{s.data.name}</b><small>资料已删除 · 这份计划保留当时的快照</small></div></div>)}
-    {edit ? <form className="exl-prof-form" onSubmit={e => { e.preventDefault(); void save(); }}>
+    {edit ? <form ref={form} className="exl-prof-form" onSubmit={e => { e.preventDefault(); void save(); }}>
       {edit.d.type === 'model' ? <>{field('name', '称呼')}{field('height', '身高 cm')}{field('style', '风格')}{field('experience', '经验', '比如：第一次外拍')}{field('wardrobe', '衣橱要点')}</>
         : <>{field('name', '名称', '比如：Sony A7C2 / 35mm f/1.4')}<label><span>类型</span><select value={edit.d.kind} onChange={e => setEdit(x => x && { ...x, d: { ...x.d, kind: e.target.value } as Draft })}><option value="lens">镜头</option><option value="body">机身</option></select></label>{edit.d.kind === 'body'
           ? <label><span>传感器</span><select value={edit.d.sensor} onChange={e => setEdit(x => x && { ...x, d: { ...x.d, sensor: e.target.value } as Draft })}><option value="">不知道（按全画幅假设）</option>{Object.entries(SENSORS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>

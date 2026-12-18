@@ -150,3 +150,25 @@
 .entry-comparison:is([data-stage="global"],[data-stage="module"],[data-stage="detail"]) .cassette-right { background:linear-gradient(90deg,#9f9a8c,#d9d3c5 45%,#cec8b9 80%,#8e897b); }
 .entry-comparison:is([data-stage="global"],[data-stage="module"],[data-stage="detail"]) .cassette-top { background:linear-gradient(#a8a092,#e0d9ca 20%,#f3eee2 48%,#d6cfc0 80%,#aaa293); }
 .entry-comparison:is([data-stage="global"],[data-stage="module"],[data-stage="detail"]) .cassette-top > span { color:#6f6a5c; }
+
+/* ── 真实登录态 / EXPL Files 阅读层止血 ────────────────────────────────
+   1) 档案号与标题可能混在 3D 磁带前：给 callout 一层纸色遮罩，文字不再与磁带叠压；
+   2) 选中格 / 归档卡片的长标题（如「未命名探索 · 12月11日」）不再折出孤字；
+   3) 底部标语靠右，避开左侧 COLUMN 06 / 07 浏览条。 */
+.entry-comparison .fx-callout { isolation: isolate; }
+.entry-comparison .fx-callout::before { content:''; position:absolute; z-index:-1; inset:-26px -22px -22px -30px; pointer-events:none;
+  background:radial-gradient(90% 110% at 26% 42%, #efede7ee 0%, #efede7c4 52%, #efede700 84%); }
+.entry-comparison .fx-callout h2 { text-wrap:balance; word-break:keep-all; line-break:strict; }
+.entry-comparison .fx-callout h1 { text-shadow:0 0 14px #efede7, 0 0 4px #efede7; }
+.entry-comparison .fx-meta { position:relative; z-index:1; background:linear-gradient(90deg,#efede7d9,#efede700 88%); }
+.entry-comparison .fx-list button > b { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.entry-comparison .fx-identity > span { max-width:min(300px, 34vw); }
+.entry-comparison .fx-identity > span small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.entry-comparison .fx-line { left:auto; right:4%; align-items:flex-end; text-align:right; }
+.entry-comparison .fx-line b { text-wrap:balance; word-break:keep-all; }
+.entry-comparison .fx-nav-keys { white-space:nowrap; }
+.entry-comparison[data-slots-loading] .entry-module-files button { pointer-events:none; opacity:.55; }
+.entry-comparison[data-slots-loading] .entry-access { opacity:.4; pointer-events:none; }
+/* 小票标题：折行时均分两行，不把「日」单独留在下一行。 */
+.fp h2 { text-wrap:balance; word-break:keep-all; line-break:strict; overflow-wrap:anywhere; }
+.fp-head span { white-space:nowrap; }
