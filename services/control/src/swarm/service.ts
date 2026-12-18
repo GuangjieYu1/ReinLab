@@ -166,6 +166,7 @@ export type SwarmDeps = {
     claims: unknown[];
     evidence: unknown[];
     probes: unknown[];
+    items?: import("@reinlab/contracts").EvidencePackItem[];
     narrative: string | null;
   }) => Promise<{ data: import("@reinlab/contracts").SwarmJson; bindings?: unknown[] } | null>;
   /** 费用预留/结算守卫（与模型代理同一个 guard）。 */
@@ -1734,7 +1735,9 @@ export class SwarmService {
     client: pg.PoolClient,
     account: string,
     runId: string,
+    options: { includeReserved?: boolean } = {},
   ): Promise<number> {
+    const includeReserved = options.includeReserved !== false;
     const usage = (
       await client.query(
         "select coalesce(sum(cost_cny),0)::text known_cny from usage_record where run_id=$1",
@@ -1743,14 +1746,23 @@ export class SwarmService {
     ).rows[0] as { known_cny?: string | number } | undefined;
     const holds = (
       await client.query(
-        `select coalesce(sum(
-                  case
-                    when state='settled' then coalesce(actual_cny, reserved_cny)
-                    when state in ('reserved','unknown') then reserved_cny
-                    else 0
-                  end
-                ), 0)::text committed_cny
-           from swarm_spend_hold where account_id=$1 and run_id=$2`,
+        includeReserved
+          ? `select coalesce(sum(
+                    case
+                      when state='settled' then coalesce(actual_cny, reserved_cny)
+                      when state in ('reserved','unknown') then reserved_cny
+                      else 0
+                    end
+                  ), 0)::text committed_cny
+             from swarm_spend_hold where account_id=$1 and run_id=$2`
+          : `select coalesce(sum(
+                    case
+                      when state='settled' then coalesce(actual_cny, reserved_cny)
+                      when state='unknown' then reserved_cny
+                      else 0
+                    end
+                  ), 0)::text committed_cny
+             from swarm_spend_hold where account_id=$1 and run_id=$2`,
         [account, runId],
       )
     ).rows[0] as { committed_cny?: string | number } | undefined;
@@ -3811,12 +3823,13 @@ export class SwarmService {
       (matrix.cells.length > 0 && matrix.cells.every((cell) => cell.state !== "open")) ||
       routesBlocked;
     const outOfRounds = Number(row.round) >= Number(row.limit_rounds);
+    const softSpent = await this.spentCny(client, account, runId, { includeReserved: false });
     const soft = evaluateSoftWatermark({
       usedRounds: Number(row.round),
       limitRounds: Number(row.limit_rounds),
       activeMs: active,
       limitMinutes: Number(row.limit_minutes),
-      spentCny: spent,
+      spentCny: softSpent,
       maxCny: maxCny > 0 ? maxCny : 0,
     });
     const reached =
@@ -4173,13 +4186,14 @@ export class SwarmService {
           );
         }
         const spent = await this.spentCny(client, account, runId);
+        const softSpent = await this.spentCny(client, account, runId, { includeReserved: false });
         const maxCny = Number(row.contract?.budget.maxCny ?? 0);
         const soft = evaluateSoftWatermark({
           usedRounds: Number(row.round),
           limitRounds: Number(row.limit_rounds),
           activeMs: active,
           limitMinutes: Number(row.limit_minutes),
-          spentCny: spent,
+          spentCny: softSpent,
           maxCny: maxCny > 0 ? maxCny : 0,
         });
         const hardBudget = maxCny > 0 && spent >= maxCny - 1e-9;

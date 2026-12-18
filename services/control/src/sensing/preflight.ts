@@ -284,6 +284,16 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<Bu
   return Buffer.concat(chunks);
 }
 
+/** 本机 TUN 代理（Clash / Mihomo / Surge）的 Fake-IP 网段（RFC 2544 198.18.0.0/15）。仅允许域名 DNS 解析结果命中，绝不允许直连字面 IP。 */
+export function isTunFakeIp(address: string): boolean {
+  const normalized = address.startsWith("::ffff:") ? address.slice(7) : address;
+  const parts = normalized.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => Number(part));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return octets[0] === 198 && (octets[1] === 18 || octets[1] === 19);
+}
+
 /** 公共 HTTP(S) 抓取：逐跳校验协议/主机/解析地址与守卫，不跟随到私网。 */
 export async function fetchPublicBytes(url: string, options: PublicFetchOptions = {}): Promise<PublicFetchResponse> {
   const maxBytes = Math.max(1, Math.min(Number(options.maxBytes ?? READ_LIMIT), READ_LIMIT));
@@ -307,7 +317,10 @@ export async function fetchPublicBytes(url: string, options: PublicFetchOptions 
           `解析不出 ${host} 的公网地址：${String((error as Error)?.message ?? error).slice(0, 120)}`,
         );
       }
-      if (!addresses.length || addresses.some((entry) => !publicAddress(entry.address)))
+      if (
+        !addresses.length ||
+        addresses.some((entry) => !publicAddress(entry.address) && !isTunFakeIp(entry.address))
+      )
         throw new ApiFailure("PREFLIGHT_EGRESS_DENIED", 403, "目的地解析到私网/保留地址，拒绝读取。");
     } else if (!publicAddress(host)) {
       throw new ApiFailure("PREFLIGHT_EGRESS_DENIED", 403, "目的地不是公网地址，拒绝读取。");

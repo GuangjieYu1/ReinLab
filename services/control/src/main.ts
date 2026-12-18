@@ -313,7 +313,7 @@ async function magpieChatJson(input: {
   signal?: AbortSignal;
   maxTokens?: number;
 }): Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }> {
-  const timeout = AbortSignal.timeout(30_000);
+  const timeout = AbortSignal.timeout(45_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
   const response = await fetch(`${magpieBaseUrl}/v1/chat/completions`, {
     method: "POST",
@@ -384,6 +384,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   claims: unknown[];
   evidence: unknown[];
   probes: unknown[];
+  items?: import("@reinlab/contracts").EvidencePackItem[];
   narrative: string | null;
 }) => {
   const claims = input.claims.slice(0, 120).map((raw) => {
@@ -424,6 +425,20 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       measurements: publicMeasurements,
     };
   });
+  const items = (input.items ?? []).slice(0, 80).map((item) => ({
+    itemId: item.itemId,
+    kind: item.kind,
+    targetId: item.targetId ?? null,
+    requirementId: item.requirementId ?? null,
+    evidenceId: item.evidenceId ?? null,
+    probeId: item.probeId ?? null,
+    docId: item.docId ?? null,
+    sourceUrl: item.sourceUrl ?? null,
+    finalUrl: item.finalUrl ?? null,
+    landingUrl: item.landingUrl ?? null,
+    mime: item.mime,
+    measurements: item.measurements ?? {},
+  }));
   const payload = {
     contract: {
       question: input.contract.question,
@@ -436,11 +451,12 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     claims,
     evidence,
     probes,
+    items,
     narrative: input.narrative ? input.narrative.slice(0, 60000) : null,
   };
   const extracted = await magpieChatJson({
     system:
-      "你是研究收尾交付抽取器。只根据给定契约、主张、证据、探针与正文，抽取符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId,claimVersion,from,field?,evidenceIds?,probeIds?}]}。pointer 用 JSON Pointer 指向 data 中事实字段；from 只能是 claim.text/evidence.quote/record/sourceUrl/finalUrl/landingUrl/wgs84/assetId/evidenceId/probeId/poiId/measurement；只能引用给定 ID 与已观察 URL，禁止编造链接、来源或坐标；没有把握就输出 {\"data\":null,\"bindings\":[]}。",
+      "你是研究收尾交付抽取器。只根据给定契约、主张、证据、探针、Evidence Pack items 与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) 所有 URL、wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制，绝不编造；未核实到的可选字段请省略或置空，不要编造占位 URL/坐标/ID；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
     user: JSON.stringify(payload),
     maxTokens: 8192,
   });

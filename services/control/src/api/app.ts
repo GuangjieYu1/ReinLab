@@ -740,7 +740,7 @@ export function createSwarmWebToolsPolicy(database: Database) {
              coalesce((select sum(
                case
                  when state='settled' then coalesce(actual_cny, reserved_cny)
-                 when state in ('reserved','unknown') then reserved_cny
+                 when state='unknown' then reserved_cny
                  else 0
                end) from swarm_spend_hold where account_id=$2 and run_id=$1), 0)
            )::text as spent_cny`,

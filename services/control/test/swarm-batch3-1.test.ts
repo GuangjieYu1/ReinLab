@@ -18,6 +18,8 @@ import {
   storeDocument,
 } from "../src/sensing/documents";
 import { createSensingBus } from "../src/sensing/bus";
+import { fetchPublicBytes, isTunFakeIp } from "../src/sensing/preflight";
+import { SwarmDriver } from "../src/swarm/driver";
 import { KernelAuth } from "../src/kernel/auth";
 import { SwarmService } from "../src/swarm/service";
 import { configureDeliveryRuntime, maybeExtractDeliveryBeforeFreeze } from "../src/swarm/delivery";
@@ -369,6 +371,98 @@ describe("Swarm v2 Batch 3.1", () => {
       });
     } finally {
       rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  });
+
+  it("isTunFakeIp 仅识别 RFC 2544 TUN Fake-IP 网段，直连字面 198.18.x.x 仍被 fetchPublicBytes 拒绝", async () => {
+    expect(isTunFakeIp("198.18.0.42")).toBe(true);
+    expect(isTunFakeIp("198.19.255.1")).toBe(true);
+    expect(isTunFakeIp("::ffff:198.18.1.9")).toBe(true);
+    expect(isTunFakeIp("198.20.0.1")).toBe(false);
+    expect(isTunFakeIp("127.0.0.1")).toBe(false);
+    expect(isTunFakeIp("10.0.0.1")).toBe(false);
+    expect(isTunFakeIp("192.168.1.1")).toBe(false);
+    await expect(fetchPublicBytes("http://198.18.0.42/test.png")).rejects.toMatchObject({
+      code: "PREFLIGHT_EGRESS_DENIED",
+    });
+  });
+
+  it("80% 费用软水位不计入在途 reserved 预留，仅已结算/未知超过 80% 才切 near_limit", async () => {
+    const f = await kernelFixture();
+    try {
+      const db = f.db;
+      const dossierId = f.dossier;
+      const contract: SwarmContract = {
+        version: 2,
+        mode: "supplement",
+        interactionPolicy: "autonomous",
+        question: "补充核查单条数据",
+        targets: [{ targetId: "t1", label: "目标1", requiredDimensions: ["d1"] }],
+        coverageDimensions: [{ id: "d1", label: "维度1", minVerified: 1 }],
+        assetRequirements: [],
+        budget: { rounds: 1, minutes: 5, maxConcurrent: 2, maxCny: 2 },
+        deliverySchema: { type: "object", properties: { summary: { type: "string" } } },
+        retention: { archiveEvidencePack: true, archiveJunk: false },
+      };
+      const swarm = new SwarmService({
+        db,
+        kernel: {
+          isLive: () => false,
+          submit: vi.fn(async () => ({ ok: true })),
+          cancel: vi.fn(async () => undefined),
+          sendInbox: vi.fn(async () => ({ ok: true })),
+        } as any,
+      });
+      const created = await db.withAccount(f.account, (client) =>
+        swarm.createRun(client, f.account, dossierId, contract.question, {
+          contract,
+          autoPlan: true,
+          enqueueStart: false,
+        }),
+      );
+      const runId = created.runId;
+      await f.admin.query(
+        `update swarm_run set state='running', active_since=now() where account_id=$1 and run_id=$2`,
+        [f.account, runId],
+      );
+      // 写入已结算 0.50 元 + 两条在途预留共 1.30 元（总计 1.80 >= 1.60，但已结算仅 0.50 < 1.60）
+      await f.admin.query(
+        `insert into swarm_spend_hold(account_id,run_id,request_key,reserved_cny,actual_cny,state)
+         values($1,$2,'req-settled',0.5,0.5,'settled'),
+               ($1,$2,'req-inflight-1',0.65,null,'reserved'),
+               ($1,$2,'req-inflight-2',0.65,null,'reserved')`,
+        [f.account, runId],
+      );
+      const driver = new SwarmDriver({
+        db,
+        execute: async () => undefined,
+        onNearLimit: async () => undefined,
+      });
+      await driver.scanAccount(f.account);
+      const stateAfterReserved = (
+        await f.admin.query(
+          `select state from swarm_run where account_id=$1 and run_id=$2`,
+          [f.account, runId],
+        )
+      ).rows[0].state;
+      expect(stateAfterReserved).toBe("running");
+
+      // 再写入已结算 1.20 元（已结算合计 1.70 >= 1.60）：应切 near_limit
+      await f.admin.query(
+        `insert into swarm_spend_hold(account_id,run_id,request_key,reserved_cny,actual_cny,state)
+         values($1,$2,'req-settled-2',1.2,1.2,'settled')`,
+        [f.account, runId],
+      );
+      await driver.scanAccount(f.account);
+      const stateAfterSettled = (
+        await f.admin.query(
+          `select state from swarm_run where account_id=$1 and run_id=$2`,
+          [f.account, runId],
+        )
+      ).rows[0].state;
+      expect(stateAfterSettled).toBe("near_limit");
+    } finally {
       await f.close();
     }
   });

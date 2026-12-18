@@ -123,6 +123,7 @@ export type DeliveryRuntime = {
     claims: unknown[];
     evidence: unknown[];
     probes: unknown[];
+    items?: EvidencePackItem[];
     narrative: string | null;
   }) => Promise<{ data: SwarmJson; bindings?: unknown[] } | null>;
   spendGuard?: {
@@ -2379,7 +2380,24 @@ export async function maybeExtractDeliveryBeforeFreeze(
   let extractedData: SwarmJson | null = null;
   let extractedBindings: Record<string, unknown>[] = [];
   try {
-    const timeoutMs = rt.extractTimeoutMs ?? 30_000;
+    const version = await nextDeliveryVersion(client, account, runId);
+    const seq = Number(
+      (
+        await client.query(
+          "select coalesce(max(seq),0)::bigint as seq from swarm_event where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0]?.seq ?? 0,
+    );
+    const cut: Cut = {
+      account,
+      runId,
+      planVersion: Number(row.plan_version ?? 1),
+      round: Number(row.round ?? 1),
+      seq,
+    };
+    const items = await collectDraftItemsForRun(client, account, runId, contract, version);
+    const timeoutMs = rt.extractTimeoutMs ?? 45_000;
     const extracted = await withHardTimeout(
       rt.extractDelivery({
         account,
@@ -2388,6 +2406,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
         claims: claimRows,
         evidence: evidenceRows,
         probes: probeRows,
+        items,
         narrative,
       }),
       timeoutMs,
@@ -2397,69 +2416,142 @@ export async function maybeExtractDeliveryBeforeFreeze(
       let candidateBindings = sanitizeAutoBindings(rawBindings).filter((binding) =>
         pointerExistsInData(extracted.data, String(binding.pointer ?? "")),
       );
-      // 若自动抽取模型漏给 bindings 但本轮已有可用黑板主张/探针，按精确匹配值自动补挂合法绑定（绝不放行未溯源值）。
-      if (candidateBindings.length === 0 && isPlainObject(extracted.data)) {
-        const autoBound: Record<string, unknown>[] = [];
+      const passedProbeIds = probeRows
+        .filter((p) => p.passed === true)
+        .map((p) => String(p.id));
+      const allEvidenceIds = evidenceRows.map((e) => String(e.id));
+      const fallbackTarget = (candidateTarget: unknown): string | null => {
+        if (contract.mode === "discovery") return null;
+        if (typeof candidateTarget === "string" && candidateTarget.trim()) return candidateTarget;
+        return contract.targets?.[0]?.targetId ?? null;
+      };
+      const buildRecordBinding = (
+        pointer: string,
+        preferredTarget: string | null,
+      ): Record<string, unknown> | null => {
+        const matchedClaim =
+          (preferredTarget
+            ? claimRows.find((c) => String(c.target_id ?? "") === preferredTarget)
+            : null) ?? claimRows[0];
+        const targetProbes = preferredTarget
+          ? probeRows
+              .filter(
+                (p) =>
+                  p.passed === true &&
+                  (String(p.target_key ?? "") === preferredTarget ||
+                    String(p.target_key ?? "") === "__global__"),
+              )
+              .map((p) => String(p.id))
+          : passedProbeIds;
+        const probeList = targetProbes.length ? targetProbes : passedProbeIds;
+        if (!matchedClaim && probeList.length === 0 && allEvidenceIds.length === 0) return null;
+        return {
+          pointer,
+          targetId: fallbackTarget(preferredTarget ?? matchedClaim?.target_id),
+          ...(matchedClaim
+            ? { claimId: String(matchedClaim.id), claimVersion: Number(matchedClaim.version ?? 1) }
+            : {}),
+          ...(allEvidenceIds.length ? { evidenceIds: allEvidenceIds.slice(0, 24) } : {}),
+          ...(probeList.length ? { probeIds: probeList.slice(0, 24) } : {}),
+          from: "record",
+        };
+      };
+      // 若自动抽取模型漏给 bindings 或有顶层分支未覆盖，按精确匹配 + 宿主 record 兜底补挂绑定
+      // （walkSemantics 仍会逐字段校验所有 URL / wgs84 / assetId / evidenceId，绝不放行伪值）。
+      if (isPlainObject(extracted.data)) {
+        const boundPrefixes = candidateBindings.map((b) =>
+          parsePointerSegmentsUnsafe(String(b.pointer ?? "")),
+        );
+        const isCovered = (pointer: string): boolean => {
+          const segs = parsePointerSegmentsUnsafe(pointer);
+          return boundPrefixes.some(
+            (prefix) =>
+              prefix.length > 0 &&
+              prefix.length <= segs.length &&
+              prefix.every((seg, idx) => segs[idx] === seg),
+          );
+        };
+        const autoBound: Record<string, unknown>[] = [...candidateBindings];
         for (const [key, val] of Object.entries(extracted.data)) {
-          if (typeof val !== "string" || !val) continue;
+          if (val === null || val === undefined) continue;
           const pointer = `/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
-          const matchedClaim = claimRows.find((c) => String(c.text) === val);
-          if (matchedClaim) {
-            autoBound.push({
-              pointer,
-              targetId:
-                contract.mode === "discovery"
-                  ? null
-                  : matchedClaim.target_id
-                    ? String(matchedClaim.target_id)
-                    : (contract.targets?.[0]?.targetId ?? null),
-              claimId: String(matchedClaim.id),
-              claimVersion: Number(matchedClaim.version ?? 1),
-              from: "claim.text",
-            });
-            continue;
-          }
-          if (/^https?:\/\//i.test(val)) {
-            const matchedProbe = probeRows.find((p) => {
-              const m = parseJsonObj(p.measurements);
-              return m.url === val || m.sourceUrl === val || m.finalUrl === val;
-            });
-            if (matchedProbe) {
+          if (isCovered(pointer)) continue;
+          if (typeof val === "string" && val) {
+            const matchedClaim = claimRows.find((c) => String(c.text) === val);
+            if (matchedClaim) {
               autoBound.push({
                 pointer,
-                targetId:
-                  contract.mode === "discovery"
-                    ? null
-                    : matchedProbe.target_key && matchedProbe.target_key !== "__global__"
-                      ? String(matchedProbe.target_key)
-                      : (contract.targets?.[0]?.targetId ?? null),
-                probeIds: [String(matchedProbe.id)],
-                from: "sourceUrl",
+                targetId: fallbackTarget(matchedClaim.target_id),
+                claimId: String(matchedClaim.id),
+                claimVersion: Number(matchedClaim.version ?? 1),
+                from: "claim.text",
               });
+              boundPrefixes.push(parsePointerSegmentsUnsafe(pointer));
               continue;
+            }
+            if (/^https?:\/\//i.test(val)) {
+              const matchedProbe = probeRows.find((p) => {
+                const m = parseJsonObj(p.measurements);
+                return m.url === val || m.sourceUrl === val || m.finalUrl === val;
+              });
+              if (matchedProbe) {
+                autoBound.push({
+                  pointer,
+                  targetId: fallbackTarget(
+                    matchedProbe.target_key && matchedProbe.target_key !== "__global__"
+                      ? String(matchedProbe.target_key)
+                      : null,
+                  ),
+                  probeIds: [String(matchedProbe.id)],
+                  from: "sourceUrl",
+                });
+                boundPrefixes.push(parsePointerSegmentsUnsafe(pointer));
+                continue;
+              }
+            }
+          }
+          if (Array.isArray(val) && val.length > 0) {
+            const hasChildBinding = candidateBindings.some((b) =>
+              String(b.pointer ?? "").startsWith(`${pointer}/`),
+            );
+            if (!hasChildBinding) {
+              for (let idx = 0; idx < val.length; idx += 1) {
+                const entry = val[idx];
+                const entryPtr = `${pointer}/${idx}`;
+                if (isCovered(entryPtr)) continue;
+                const entryObj = isPlainObject(entry) ? entry : null;
+                const preferredTarget =
+                  typeof entryObj?.targetId === "string"
+                    ? entryObj.targetId
+                    : typeof entryObj?.placeId === "string"
+                      ? entryObj.placeId
+                      : null;
+                const rec = buildRecordBinding(entryPtr, preferredTarget);
+                if (rec) {
+                  autoBound.push(rec);
+                  boundPrefixes.push(parsePointerSegmentsUnsafe(entryPtr));
+                }
+              }
+              continue;
+            }
+          } else {
+            const hasChildBinding = candidateBindings.some((b) =>
+              String(b.pointer ?? "").startsWith(`${pointer}/`),
+            );
+            if (!hasChildBinding) {
+              const rec = buildRecordBinding(pointer, null);
+              if (rec) {
+                autoBound.push(rec);
+                boundPrefixes.push(parsePointerSegmentsUnsafe(pointer));
+              }
             }
           }
         }
-        candidateBindings = autoBound;
+        candidateBindings = sanitizeAutoBindings(autoBound).filter((binding) =>
+          pointerExistsInData(extracted.data, String(binding.pointer ?? "")),
+        );
       }
-      const version = await nextDeliveryVersion(client, account, runId);
-      const seq = Number(
-        (
-          await client.query(
-            "select coalesce(max(seq),0)::bigint as seq from swarm_event where account_id=$1 and run_id=$2",
-            [account, runId],
-          )
-        ).rows[0]?.seq ?? 0,
-      );
-      const cut: Cut = {
-        account,
-        runId,
-        planVersion: Number(row.plan_version ?? 1),
-        round: Number(row.round ?? 1),
-        seq,
-      };
       const projection = await computeProjection(client, cut);
-      const items = await collectDraftItemsForRun(client, account, runId, contract, version);
       const built = await buildContractResult(
         client,
         cut,
@@ -2478,10 +2570,19 @@ export async function maybeExtractDeliveryBeforeFreeze(
             surviving.has(String(binding.pointer)) &&
             pointerExistsInData(built.data, String(binding.pointer)),
         );
+      } else {
+        console.warn(
+          "[swarm.extractDelivery] rejected",
+          JSON.stringify({ runId, schemaErrors: built.schemaErrors.slice(0, 8) }),
+        );
       }
     }
-  } catch {
+  } catch (error) {
     // 本机 Magpie 离线、超时或输出不可用：平滑降级继续冻结，不阻塞终态。
+    console.warn(
+      "[swarm.extractDelivery] failed",
+      JSON.stringify({ runId, message: String((error as Error)?.message ?? error).slice(0, 180) }),
+    );
   }
   const nextRoot =
     extractedData !== null
