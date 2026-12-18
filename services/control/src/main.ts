@@ -321,8 +321,9 @@ async function magpieChatJson(input: {
     signal,
     body: JSON.stringify({
       model: magpieModel,
-      max_tokens: input.maxTokens ?? 4096,
+      max_tokens: input.maxTokens ?? 8192,
       temperature: 0,
+      reasoning_effort: "low",
       messages: [
         { role: "system", content: input.system },
         { role: "user", content: input.user },
@@ -485,7 +486,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     system:
       "你是研究收尾交付抽取器。只根据给定契约、主张、证据、已通过探针（probes）、Evidence Pack items 与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制；未核实到的可选字段请省略或置空；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
     user: JSON.stringify(payload),
-    maxTokens: 8192,
+    maxTokens: 16384,
   });
   const parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
   if (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined)
