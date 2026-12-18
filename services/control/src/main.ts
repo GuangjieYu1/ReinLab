@@ -944,6 +944,7 @@ const app = await createApp({
   kernel,
   swarm: swarmService,
   swarmDriver,
+  draftContractLlm: (args) => magpieChatJson(args),
   delegationModels: curriculumModels,
   curriculum: {
     store: curriculumStore,

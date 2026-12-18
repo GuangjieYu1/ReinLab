@@ -20,6 +20,7 @@ import {
 import { createSensingBus } from "../src/sensing/bus";
 import { fetchPublicBytes, isTunFakeIp } from "../src/sensing/preflight";
 import { SwarmDriver } from "../src/swarm/driver";
+import { buildAuditClaimsContract, draftSwarmContract } from "../src/swarm/contract-drafter";
 import { KernelAuth } from "../src/kernel/auth";
 import { SwarmService } from "../src/swarm/service";
 import { configureDeliveryRuntime, maybeExtractDeliveryBeforeFreeze } from "../src/swarm/delivery";
@@ -465,5 +466,83 @@ describe("Swarm v2 Batch 3.1", () => {
     } finally {
       await f.close();
     }
+  });
+
+  it("create_contract（draftSwarmContract）与 audit_claims 编译产物 100% 通过 validateSwarmContract", async () => {
+    // 1) 确定性兜底（Magpie 离线或输出非法 JSON 时自动降级仍合法）
+    const draftedFallback = await draftSwarmContract(
+      {
+        objective: "调研国内大模型推理框架 vLLM 与 SGLang 在 FP8 下的吞吐对比",
+        mode: "discovery",
+        expectedOutput: "需要对比表、关键论文/仓库来源与未核实项",
+        assetKinds: ["git_repo", "direct_pdf"],
+        budget: { rounds: 2, minutes: 10, maxConcurrent: 3, maxCny: 3 },
+      },
+      {
+        callLlmJson: async () => ({ json: { version: 999, broken: true } }),
+      },
+    );
+    expect(draftedFallback.source).toBe("deterministic");
+    expect(draftedFallback.contract.version).toBe(2);
+    expect(draftedFallback.contract.mode).toBe("discovery");
+    expect(draftedFallback.contract.assetRequirements.map((r) => r.kind)).toEqual([
+      "git_repo",
+      "direct_pdf",
+    ]);
+
+    // 2) Magpie 定制输出合法契约
+    const draftedLlm = await draftSwarmContract(
+      {
+        objective: "核查三家云厂商 2026 年 GPU 实例公开报价",
+        mode: "audit",
+        targets: [{ targetId: "aws_h200", label: "AWS H200 按需报价" }],
+      },
+      {
+        callLlmJson: async () => ({
+          json: {
+            version: 2,
+            question: "核查 AWS H200 按需公开报价",
+            mode: "audit",
+            interactionPolicy: "autonomous",
+            targets: [
+              {
+                targetId: "aws_h200",
+                label: "AWS H200 按需报价",
+                requiredDimensions: ["pricing"],
+              },
+            ],
+            coverageDimensions: [{ id: "pricing", label: "官方定价", minVerified: 1, minPrimary: 1 }],
+            assetRequirements: [],
+            budget: { rounds: 2, minutes: 10, maxConcurrent: 4, maxCny: 4 },
+            deliverySchema: {
+              type: "object",
+              required: ["summary", "unknowns", "prices"],
+              properties: {
+                summary: { type: "string" },
+                unknowns: { type: "array", items: { type: "string" } },
+                prices: { type: "array", items: { type: "string" } },
+              },
+              additionalProperties: false,
+            },
+            retention: { archiveEvidencePack: true, archiveJunk: false },
+          },
+        }),
+      },
+    );
+    expect(draftedLlm.source).toBe("magpie");
+    expect(draftedLlm.contract.coverageDimensions[0]?.id).toBe("pricing");
+
+    // 3) Codex 6.3 Astra 论断审查快捷编译
+    const audit = buildAuditClaimsContract({
+      topic: "未成年人游戏防沉迷提案草稿",
+      claims: [
+        { id: "c1", statement: "CNNIC 第五次调查显示未成年网民达 1.93 亿", sourceUrl: "https://example.org/cnnic" },
+        { statement: "韩国灰姑娘法已于 2021 年废除" },
+      ],
+    });
+    expect(audit.mode).toBe("audit");
+    expect(audit.interactionPolicy).toBe("autonomous");
+    expect(audit.targets?.length).toBe(2);
+    expect(audit.targets?.[0]?.targetId).toBe("c1");
   });
 });

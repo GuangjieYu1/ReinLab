@@ -206,23 +206,38 @@ async function resolveShortUrl(rawUrl: string): Promise<string> {
   return current;
 }
 
-/** 探测用户本机真实 Chrome 的 CDP 地址（显式环境变量 / 9222 端口 / Chrome 144+ DevToolsActivePort）。 */
+/**
+ * 探测 ReinLab 专用无弹窗 Chrome CDP 地址：
+ * 1) 显式 REINLAB_CHROME_CDP_URL；
+ * 2) 专用端口 REINLAB_CHROME_CDP_PORT（默认 9223）或显式 9222；
+ * 3) 默认不再读日常 Chrome 的 DevToolsActivePort（避免 Chrome 136+ 反复弹出「要允许远程调试吗？」），
+ *    仅在显式设置 REINLAB_CHROME_ALLOW_DEFAULT_PROFILE=1 时才回退默认 Profile。
+ */
 async function discoverChromeCdpEndpoint(): Promise<string | null> {
   const envUrl = (process.env.REINLAB_CHROME_CDP_URL ?? "").trim();
   if (envUrl) return envUrl;
 
-  // 1) 常见 9222 端口
-  try {
-    const r = await fetch("http://127.0.0.1:9222/json/version", { signal: AbortSignal.timeout(800) });
-    if (r.ok) {
-      const j = (await r.json()) as { webSocketDebuggerUrl?: string };
-      if (j.webSocketDebuggerUrl) return "http://127.0.0.1:9222";
+  const preferredPort = Number(process.env.REINLAB_CHROME_CDP_PORT ?? 9223);
+  const candidatePorts = [
+    ...(Number.isFinite(preferredPort) && preferredPort > 0 ? [preferredPort] : [9223]),
+    9222,
+  ].filter((port, idx, arr) => arr.indexOf(port) === idx);
+
+  for (const port of candidatePorts) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+      if (r.ok) {
+        const j = (await r.json()) as { webSocketDebuggerUrl?: string };
+        if (j.webSocketDebuggerUrl) return `http://127.0.0.1:${port}`;
+      }
+    } catch {
+      // port not listening
     }
-  } catch {
-    // not listening on 9222
   }
 
-  // 2) Chrome 144+ 原生 chrome://inspect/#remote-debugging 写的 DevToolsActivePort
+  if (process.env.REINLAB_CHROME_ALLOW_DEFAULT_PROFILE !== "1") return null;
+
+  // 仅在显式允许默认 Profile 时才读 Chrome 144+ DevToolsActivePort
   const activePortFiles = [
     join(homedir(), "Library/Application Support/Google/Chrome/DevToolsActivePort"),
     join(homedir(), "Library/Application Support/Google/Chrome Canary/DevToolsActivePort"),
@@ -236,7 +251,6 @@ async function discoverChromeCdpEndpoint(): Promise<string | null> {
       const port = Number(lines[0]);
       const wsPath = lines[1];
       if (Number.isFinite(port) && port > 0 && wsPath?.startsWith("/")) {
-        // 轻验一下端口还活着，避免读到陈旧残留文件
         const probe = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(700) }).catch(() => null);
         if (probe?.ok) return `http://127.0.0.1:${port}`;
         return `ws://127.0.0.1:${port}${wsPath}`;
@@ -673,7 +687,7 @@ async function extractFromPage(
       needsLogin: !isCaptcha,
       captchaBlocked: isCaptcha,
       message: isCaptcha
-        ? `${platform}返回了安全限制或人机验证页（已停止访问，绝不绕过）。建议在你平时已登录的 Chrome 里开启 chrome://inspect/#remote-debugging 或装好 OpenCLI Browser Bridge 扩展，再直连重试；或直接把帖子文字和截图拖进对话框。`
+        ? `${platform}返回了安全限制或人机验证页（已停止访问，绝不绕过）。建议运行 pnpm chrome:cdp 在专用 9223 窗口一次性登录该平台后再重试，或直接把帖子文字和截图拖进对话框。`
         : `${platform}当前要求登录才能查看完整内容。请在你的 Chrome 里登录 ${platform} 并开启远程调试 / OpenCLI 扩展，或者直接把文字与截图拖进对话框。`,
     };
   }
@@ -757,7 +771,7 @@ async function readWithUserBrowser(
       url,
       platform,
       needsLogin: true,
-      message: `${platform}需要登录才能查看完整原文与实拍图。请在你的 Chrome 里开启 chrome://inspect/#remote-debugging（或装好 OpenCLI Browser Bridge 扩展）以复用已有登录态，或者直接把帖子文字和截图拖进对话框。`,
+      message: `${platform}需要登录才能查看完整原文与实拍图。请运行 pnpm chrome:cdp 在 ReinLab 专用 9223 窗口（无远程调试弹窗）一次性登录该平台后再重试，或直接把帖子文字和截图拖进对话框。`,
     };
   }
 

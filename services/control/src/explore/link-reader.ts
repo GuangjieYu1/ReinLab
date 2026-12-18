@@ -58,20 +58,33 @@ function execEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: extraBinDirs().join(":") };
 }
 
-/** 探测用户本机真实 Chrome 的 CDP 地址（显式环境变量 / 9222 端口 / Chrome 144+ DevToolsActivePort）。 */
+/**
+ * 探测 ReinLab 专用无弹窗 Chrome CDP 地址（显式 URL → 9223 专用端口 → 9222；
+ * 默认不触碰日常 Chrome DevToolsActivePort，避免 Chrome 136+ 反复弹远程调试确认框）。
+ */
 export async function discoverChromeCdpEndpoint(): Promise<string | null> {
   const envUrl = (process.env.REINLAB_CHROME_CDP_URL ?? "").trim();
   if (envUrl) return envUrl;
 
-  try {
-    const r = await fetch("http://127.0.0.1:9222/json/version", { signal: AbortSignal.timeout(800) });
-    if (r.ok) {
-      const j = (await r.json()) as { webSocketDebuggerUrl?: string };
-      if (j.webSocketDebuggerUrl) return "http://127.0.0.1:9222";
+  const preferredPort = Number(process.env.REINLAB_CHROME_CDP_PORT ?? 9223);
+  const candidatePorts = [
+    ...(Number.isFinite(preferredPort) && preferredPort > 0 ? [preferredPort] : [9223]),
+    9222,
+  ].filter((port, idx, arr) => arr.indexOf(port) === idx);
+
+  for (const port of candidatePorts) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+      if (r.ok) {
+        const j = (await r.json()) as { webSocketDebuggerUrl?: string };
+        if (j.webSocketDebuggerUrl) return `http://127.0.0.1:${port}`;
+      }
+    } catch {
+      // port not listening
     }
-  } catch {
-    // not listening on 9222
   }
+
+  if (process.env.REINLAB_CHROME_ALLOW_DEFAULT_PROFILE !== "1") return null;
 
   const activePortFiles = [
     join(homedir(), "Library/Application Support/Google/Chrome/DevToolsActivePort"),
@@ -145,7 +158,7 @@ export async function detectLinkReaderStatus(): Promise<LinkReaderStatus> {
     chromeCdp: {
       available: Boolean(cdp),
       endpoint: cdp,
-      ...(!cdp ? { hint: "在 Chrome 打开 chrome://inspect/#remote-debugging 并勾选允许远程调试即可直连本机登录态" } : {}),
+      ...(!cdp ? { hint: "运行 pnpm chrome:cdp 启动 ReinLab 专用 9223 无弹窗 Chrome 窗口并登录一次即可直连" } : {}),
     },
     galleryDl: { installed: Boolean(galleryBin), bin: galleryBin },
     ytDlp: { installed: Boolean(ytDlpBin), bin: ytDlpBin },

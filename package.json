@@ -20,7 +20,9 @@
     "e2e:legacy": "node e2e/legacy/run.mjs",
     "local:up": "tsx tooling/local/up.ts",
     "local:up22": "bash tooling/local/start.sh",
-    "openmaic:up": "bash tooling/local/openmaic-up.sh"
+    "openmaic:up": "bash tooling/local/openmaic-up.sh",
+    "chrome:cdp": "bash tooling/local/chrome-cdp.sh",
+    "mcp:research": "node tooling/mcp-research/server.mjs"
   },
   "dependencies": {
     "@capacitor/browser": "^8.0.4",

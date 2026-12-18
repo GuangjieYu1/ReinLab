@@ -11,6 +11,14 @@ import {
   openPackItem,
   readManifest,
 } from "../swarm/archive";
+import {
+  buildAuditClaimsContract,
+  draftSwarmContract,
+  type ContractDraftInput,
+} from "../swarm/contract-drafter";
+import { validateSwarmContract } from "../swarm/contract";
+import { publicWebSearch } from "../model/public-web-search";
+import { readExploreLink } from "../sensing/links";
 
 const uuid = z.string().uuid();
 
@@ -75,6 +83,12 @@ export type SwarmApiDependencies = {
   kernel?: import("../kernel/service").KernelService;
   /** 持久驱动：确认计划或干预入队后立刻唤醒一拍，读接口不触碰它。 */
   driver?: import("../swarm/driver").SwarmDriver;
+  /** 本机零费用 Magpie JSON 通道（用于 create_contract 定制契约；缺省走确定性契约）。 */
+  draftContractLlm?: (args: {
+    system: string;
+    user: string;
+    maxTokens?: number;
+  }) => Promise<{ json: unknown }>;
 };
 
 /**
@@ -100,6 +114,56 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
     if (!uuid.safeParse(dossierId).success)
       throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
     return c.json(await swarm.list(c.get("accountId"), dossierId));
+  });
+
+  const StartContractRun = z
+    .object({
+      question: z.string().min(1).max(2000).optional(),
+      contract: z.record(z.string(), z.unknown()),
+    })
+    .strict();
+
+  app.post("/v1/swarm/dossiers/:id/runs", async (c) => {
+    const account = c.get("accountId");
+    const dossierId = c.req.param("id");
+    if (!uuid.safeParse(dossierId).success)
+      throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
+    const response = await mutate(c, db, StartContractRun, async (client, input) => {
+      const dossier = (
+        await client.query("select id, bench from dossier where id=$1 and account_id=$2", [
+          dossierId,
+          account,
+        ])
+      ).rows[0] as { id: string; bench: string } | undefined;
+      if (!dossier) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "档案不存在。");
+      if (dossier.bench !== "research")
+        throw new ApiFailure("BENCH_UNSUPPORTED", 400, "只有研究档案能直接发起群研契约运行。");
+      const contract = validateSwarmContract(input.contract);
+      const autonomous = (contract.interactionPolicy ?? "autonomous") === "autonomous";
+      const created = await swarm.createRun(
+        client,
+        account,
+        dossierId,
+        (input.question ?? contract.question).trim(),
+        {
+          contract,
+          autoPlan: autonomous,
+          enqueueStart: autonomous,
+        },
+      );
+      return {
+        status: 201 as const,
+        body: {
+          runId: created.runId,
+          dossierId,
+          state: autonomous ? "running" : "clarifying",
+          mode: contract.mode,
+          interactionPolicy: contract.interactionPolicy ?? "autonomous",
+        },
+      };
+    });
+    await wakeDriver();
+    return response;
   });
 
   app.get("/v1/swarm/runs/:id", async (c) => {
@@ -469,6 +533,175 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
       },
+    });
+  });
+
+  // ── 通用契约起草（create_contract）与轻量智能搜索（smart_search）──────────
+  const DraftTargetSchema = z.object({
+    targetId: z.string().min(1).max(80).optional(),
+    label: z.string().min(1).max(240),
+    context: z.record(z.string(), z.unknown()).optional(),
+    requiredDimensions: z.array(z.string().min(1).max(80)).max(12).optional(),
+  });
+  const DraftBudgetSchema = z
+    .object({
+      rounds: z.number().int().min(1).max(8).optional(),
+      minutes: z.number().int().min(3).max(60).optional(),
+      maxConcurrent: z.number().int().min(1).max(8).optional(),
+      maxCny: z.number().min(0.5).max(50).optional(),
+    })
+    .optional();
+  const AssetKindEnum = z.enum([
+    "direct_pdf",
+    "git_repo",
+    "captioned_video",
+    "high_res_image",
+    "geo_point",
+    "readable_webpage",
+  ]);
+  const DraftContractBody = z.union([
+    z
+      .object({
+        preset: z.literal("audit_claims"),
+        topic: z.string().min(1).max(300),
+        claims: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(80).optional(),
+              statement: z.string().min(1).max(1200),
+              sourceUrl: z.string().max(1000).optional(),
+              context: z.string().max(600).optional(),
+            }),
+          )
+          .min(1)
+          .max(20),
+        budget: DraftBudgetSchema,
+      })
+      .strict(),
+    z
+      .object({
+        objective: z.string().min(1).max(1200),
+        mode: z.enum(["discovery", "audit", "supplement"]).optional(),
+        interactionPolicy: z.enum(["autonomous", "confirm_plan"]).optional(),
+        targets: z.array(DraftTargetSchema).max(20).optional(),
+        expectedOutput: z.string().max(2000).optional(),
+        assetKinds: z.array(AssetKindEnum).max(6).optional(),
+        budget: DraftBudgetSchema,
+        retention: z
+          .object({
+            archiveEvidencePack: z.boolean().optional(),
+            archiveJunk: z.boolean().optional(),
+          })
+          .optional(),
+      })
+      .strict(),
+  ]);
+
+  app.post("/v1/swarm/contracts/draft", async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = DraftContractBody.safeParse(raw);
+    if (!parsed.success) {
+      throw new ApiFailure("INVALID_INPUT", 400, "契约起草参数不符合要求。", {
+        issues: parsed.error.issues.slice(0, 6),
+      });
+    }
+    const body = parsed.data;
+    if ("preset" in body && body.preset === "audit_claims") {
+      const contract = buildAuditClaimsContract({
+        topic: body.topic,
+        claims: body.claims,
+        ...(body.budget ? { budget: body.budget } : {}),
+      });
+      return c.json({
+        contract,
+        source: "deterministic",
+        notes: [`已生成独立审查契约（${contract.targets?.length ?? 0} 条待审论断）。`],
+        validation: { valid: true },
+      });
+    }
+    const drafted = await draftSwarmContract(body as ContractDraftInput, {
+      ...(dependencies.draftContractLlm ? { callLlmJson: dependencies.draftContractLlm } : {}),
+    });
+    return c.json({
+      ...drafted,
+      validation: { valid: true },
+    });
+  });
+
+  const SmartSearchBody = z
+    .object({
+      query: z.string().min(1).max(400).optional(),
+      maxResults: z.number().int().min(1).max(12).optional(),
+      fetchTopN: z.number().int().min(0).max(4).optional(),
+      urls: z.array(z.string().url().max(1500)).max(4).optional(),
+    })
+    .strict();
+
+  app.post("/v1/sensing/smart-search", async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = SmartSearchBody.safeParse(raw);
+    if (!parsed.success || (!parsed.data.query && !(parsed.data.urls?.length))) {
+      throw new ApiFailure("INVALID_INPUT", 400, "请提供 query 或 urls。");
+    }
+    const startedAt = Date.now();
+    const { query, maxResults = 8, fetchTopN = 0, urls = [] } = parsed.data;
+    let provider: string | null = null;
+    let results: Array<{ title: string; url: string; snippet: string }> = [];
+    if (query) {
+      const searchOut = await publicWebSearch(query).catch(() => ({
+        provider: null as string | null,
+        results: [] as Array<{ title: string; url: string; snippet: string }>,
+      }));
+      provider = searchOut.provider ?? null;
+      results = (searchOut.results ?? []).slice(0, maxResults).map((r) => ({
+        title: String(r.title ?? ""),
+        url: String(r.url ?? ""),
+        snippet: String(r.snippet ?? ""),
+      }));
+    }
+    const toFetch = [
+      ...urls,
+      ...results.slice(0, fetchTopN).map((r) => r.url),
+    ].filter((u, idx, arr) => u && arr.indexOf(u) === idx).slice(0, 4);
+
+    const pages = await Promise.all(
+      toFetch.map(async (url) => {
+        try {
+          const out = await readExploreLink({ url, saveImages: false });
+          if (out.ok) {
+            return {
+              url,
+              ok: true,
+              platform: out.platform,
+              title: out.title ?? null,
+              author: out.author ?? null,
+              publishedAt: out.publishedAt ?? null,
+              text: (out.text ?? "").slice(0, 12000),
+              imagesCount: out.images?.length ?? 0,
+            };
+          }
+          return {
+            url,
+            ok: false,
+            error: out.message ?? "读取失败",
+            captchaBlocked: Boolean((out as { captchaBlocked?: boolean }).captchaBlocked),
+          };
+        } catch (err) {
+          return {
+            url,
+            ok: false,
+            error: String((err as Error)?.message ?? err).slice(0, 200),
+          };
+        }
+      }),
+    );
+
+    return c.json({
+      query: query ?? null,
+      provider,
+      results,
+      pages,
+      elapsedMs: Date.now() - startedAt,
     });
   });
 }

@@ -67,6 +67,12 @@ export async function createApp(options: {
   swarm?: import("../swarm/service").SwarmService;
   /** 群研持久驱动；确认/干预/接单后唤醒一拍，读接口不触碰。 */
   swarmDriver?: SwarmDriver;
+  /** 本机零费用 Magpie JSON 通道（用于 create_contract 定制契约）。 */
+  draftContractLlm?: (args: {
+    system: string;
+    user: string;
+    maxTokens?: number;
+  }) => Promise<{ json: unknown }>;
   kernelTools?: {
     auth: import("../kernel/auth").KernelAuth;
     dispatch: (call: KernelToolCall) => Promise<unknown>;
@@ -429,6 +435,7 @@ export async function createApp(options: {
       ...(options.kernelModel ? { model: options.kernelModel } : {}),
       ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
       ...(options.settings ? { settings: options.settings } : {}),
+      ...(options.draftContractLlm ? { draftContractLlm: options.draftContractLlm } : {}),
       driver: swarmDriver,
     });
     // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催 / 导演简报综合 / 一键落图。
