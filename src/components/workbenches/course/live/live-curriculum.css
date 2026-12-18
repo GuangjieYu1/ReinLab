@@ -3877,3 +3877,34 @@
   font:700 11px/1.2 var(--rh-f-ui);cursor:pointer;white-space:nowrap;
 }
 .curr-host .curr-gm-banner button:hover{background:#ff5500;border-color:#ff5500;color:#fff}
+
+/* ── Swarm v2 GapMatrix & Evidence Pack 标识（延续莱茵档案配色，零视觉打扰） ── */
+.curr-gaps { margin: 14px 0 18px; }
+.curr-gap-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.curr-gap-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid rgba(20, 20, 20, 0.14); background: rgba(255, 252, 245, 0.85);
+}
+.curr-gap-row[data-state="exhausted_not_found"] { border-left: 3px solid #c94a2b; }
+.curr-gap-row[data-state="conflicting"] { border-left: 3px solid #d48806; }
+.curr-gap-row[data-state="open"] { border-left: 3px solid #2b6cb0; }
+.curr-gap-tag {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em; padding: 2px 6px;
+  border: 1px solid rgba(20, 20, 20, 0.2); background: #f4efe4; color: #1f1f1f; white-space: nowrap;
+}
+.curr-gap-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.curr-gap-info b { font-size: 12px; color: #161616; }
+.curr-gap-info b small { font-weight: 500; color: #666; }
+.curr-gap-info span { font-size: 11px; color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.curr-gap-btn, .curr-mat-audit {
+  font-size: 11px; font-weight: 600; padding: 4px 10px; cursor: pointer; white-space: nowrap;
+  border: 1px solid #1a1a1a; background: #1a1a1a; color: #fbf8f1;
+}
+.curr-gap-btn:hover:not(:disabled), .curr-mat-audit:hover:not(:disabled) { background: #c94a2b; border-color: #c94a2b; }
+.curr-gap-btn:disabled, .curr-mat-audit:disabled { opacity: 0.45; cursor: not-allowed; }
+.curr-ap-pack { background: #e8f5e9 !important; color: #1b5e20 !important; border-color: rgba(27, 94, 32, 0.25) !important; }
+.curr-ap-supp {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(20, 20, 20, 0.16);
+}
+.curr-ap-supp small { font-size: 11px; color: #666; }

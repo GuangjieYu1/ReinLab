@@ -650,9 +650,8 @@ const curriculumOpenmaic = createOpenmaicService({
 const curriculumSwarm = createCurriculumSwarm({
   db: database,
   swarm: swarmService,
-  kernel,
-  models: curriculumModels,
   store: curriculumStore,
+  driver: () => swarmDriver,
 });
 const curriculumProfiler = createBackgroundProfiler({
   store: curriculumStore,

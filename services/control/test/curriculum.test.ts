@@ -9,10 +9,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import pg from "pg";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, truncate } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { SwarmSnapshot } from "@reinlab/contracts";
+import type { EvidencePackManifest, SwarmSnapshot } from "@reinlab/contracts";
+import { configureArchiveStore, evidenceItemId, packKeyOf } from "../src/swarm/archive";
+import { createAnchorService } from "../src/curriculum/anchors";
 import { createApp } from "../src/api/app";
 import { Database } from "../src/db/database";
 import { applyMigrations } from "../src/db/migrate";
@@ -804,158 +806,445 @@ describe("课程台接口", () => {
   });
 });
 
-describe("群研轮询", () => {
-  it("同版计划只在最新动作是 turn/end 后确认一次", async () => {
-    let confirms = 0;
+describe("群研轮询（Swarm v2 契约消费）", () => {
+  it("v2 轮询等待 archiveState 发布后直接消费 ContractResult，不重复签发也不调二次 LLM", async () => {
     const dossierId = randomUUID();
-    await addDossier(dossierId, A, "curriculum", "确认一次");
-    const { runId, researchId } = await seedScout(
-      dossierId,
-      "awaiting_confirm",
-    );
-    const snapshot = swarmSnapshot({
-      runId,
-      researchId,
-      state: "awaiting_confirm",
-    });
-    const fakeSwarm = {
-      snapshot: async () => snapshot,
-      confirmPlan: async () => {
-        confirms += 1;
-      },
-      createIntervention: async () => ({}),
-      createPost: async () => ({}),
-      createRun: async () => {
-        throw new Error("不应新建 run");
-      },
-    };
-    const fakeKernel = {
-      isLive: () => false,
-      submit: async () => ({}),
-    };
-    const service = createCurriculumSwarm({
-      db: database,
-      swarm: fakeSwarm as never,
-      kernel: fakeKernel as never,
-      models: createModelService({
-        kernelHome,
-        secrets: { DEEPSEEK_API_KEY: "test-deepseek-key" },
-        transport: modelTransport,
-        probe: false,
-      }),
-      store,
-      background: false,
-    });
-
-    await addEvent(A, researchId, runId, "turn/start");
-    await service.pollScout(A, dossierId);
-    await service.pollScout(A, dossierId);
-    expect(confirms).toBe(0);
-
-    await addEvent(A, researchId, runId, "turn/end");
-    await Promise.all([
-      service.pollScout(A, dossierId),
-      service.pollScout(A, dossierId),
-    ]);
-    await service.pollScout(A, dossierId);
-    expect(confirms).toBe(1);
-    const project = await store.read(A, dossierId);
-    expect(project.scout?.swarm?.confirmedPlanVersion).toBe(2);
-    service.stop();
-  });
-
-  it.each(["partial", "unresolved"])("%s 终态停轮询并保留快照", async (state) => {
-    const dossierId = randomUUID();
-    await addDossier(dossierId, A, "curriculum", state);
-    const { runId, researchId } = await seedScout(dossierId, state, [
-      "https://example.com/corpus",
-    ]);
-    modelMode.normalize = "ok";
+    await addDossier(dossierId, A, "curriculum", "Swarm v2 消费");
+    const { runId, researchId } = await seedScout(dossierId, "running");
     const callsBefore = normalizeCalls;
+    let archiveState: "pending" | "published" = "pending";
+    let runState: "running" | "done" = "done";
+
     const service = createCurriculumSwarm({
       db: database,
       swarm: {
-        snapshot: async () =>
-          swarmSnapshot({
+        snapshot: async () => ({
+          ...swarmSnapshot({ runId, researchId, state: runState }),
+          archiveState,
+          contractResult: {
             runId,
-            researchId,
-            state,
-            evidence: ["https://example.com/corpus"],
-          }),
-        confirmPlan: async () => ({}),
+            version: 1,
+            reportRef: `/v1/swarm/runs/${runId}/report?version=1`,
+            evidencePackRef: `/v1/swarm/runs/${runId}/evidence-packs/1`,
+            data: {
+              summary: "结构化交付完成",
+              materials: [
+                {
+                  tempKey: "k1",
+                  type: "textbook",
+                  title: "Open Textbook",
+                  source: "MIT",
+                  url: "https://example.com/open.pdf",
+                  status: "kept",
+                  levelTag: "L1",
+                },
+              ],
+            },
+            gaps: [],
+            schemaErrors: [],
+            bindings: [],
+          },
+        }),
         createIntervention: async () => ({}),
-        createPost: async () => ({}),
       } as never,
-      kernel: { isLive: () => false, submit: async () => ({}) } as never,
-      models: createModelService({
-        kernelHome,
-        secrets: { DEEPSEEK_API_KEY: "test-deepseek-key" },
-        transport: modelTransport,
-        probe: false,
-      }),
       store,
+      readManifest: async () => ({
+        schemaVersion: 1,
+        runId,
+        dossierId: researchId,
+        version: 1,
+        freezeSeq: 1,
+        createdAt: new Date().toISOString(),
+        reportRef: `/v1/swarm/runs/${runId}/report?version=1`,
+        items: [],
+      }),
       background: false,
     });
+
+    // archiveState=pending 时保持 running，不提前写 done
     await service.pollScout(A, dossierId);
     let project = await store.read(A, dossierId);
-    expect(project.scout?.status).toBe("done");
-    expect(project.materials.length).toBe(1);
-    const afterFirst = normalizeCalls;
+    expect(project.scout?.status).toBe("running");
+
+    // 发布后一次性入库，且二次 pollScout 幂等
+    archiveState = "published";
     await service.pollScout(A, dossierId);
     project = await store.read(A, dossierId);
     expect(project.scout?.status).toBe("done");
-    expect(normalizeCalls).toBe(afterFirst);
-    expect(afterFirst - callsBefore).toBe(1);
+    expect(project.materials).toHaveLength(1);
+    expect(project.materials[0]?.levelTag).toBe("L1");
+    expect(normalizeCalls).toBe(callsBefore);
+
+    await service.pollScout(A, dossierId);
+    expect(normalizeCalls).toBe(callsBefore);
     service.stop();
   });
 
-  it("规范化失败保留原 runId，重试不新建 run", async () => {
+  it("终态缺少 ContractResult 时保留原 runId 并报错，不编造材料", async () => {
     const dossierId = randomUUID();
-    await addDossier(dossierId, A, "curriculum", "规范化失败");
-    const { runId, researchId } = await seedScout(dossierId, "done", [
-      "https://example.com/corpus",
-    ]);
-    modelMode.normalize = "fail";
-    let createRunCalls = 0;
+    await addDossier(dossierId, A, "curriculum", "v2 交付缺失");
+    const { runId, researchId } = await seedScout(dossierId, "failed");
     const service = createCurriculumSwarm({
       db: database,
       swarm: {
-        snapshot: async () =>
-          swarmSnapshot({
-            runId,
-            researchId,
-            state: "done",
-            evidence: ["https://example.com/corpus"],
-          }),
-        confirmPlan: async () => ({}),
+        snapshot: async () => swarmSnapshot({ runId, researchId, state: "failed" }),
         createIntervention: async () => ({}),
-        createPost: async () => ({}),
-        createRun: async () => {
-          createRunCalls += 1;
-        },
       } as never,
-      kernel: { isLive: () => false, submit: async () => ({}) } as never,
-      models: createModelService({
-        kernelHome,
-        secrets: { DEEPSEEK_API_KEY: "test-deepseek-key" },
-        transport: modelTransport,
-        probe: false,
-      }),
       store,
       background: false,
     });
     await service.pollScout(A, dossierId);
-    let project = await store.read(A, dossierId);
+    const project = await store.read(A, dossierId);
     expect(project.scout?.status).toBe("error");
     expect(project.scout?.error).toContain(runId);
     expect(project.scout?.swarm?.runId).toBe(runId);
-
-    await service.pollScout(A, dossierId);
-    project = await store.read(A, dossierId);
-    expect(project.scout?.swarm?.runId).toBe(runId);
-    expect(createRunCalls).toBe(0);
-    modelMode.normalize = "ok";
+    expect(project.materials).toHaveLength(0);
     service.stop();
+  });
+
+  it("实测 01→02→04 真实 Evidence Pack 落盘归档与零公网硬爬锚点读取", async () => {
+    const dossierId = randomUUID();
+    await addDossier(dossierId, A, "curriculum", "Swarm v2 实盘闭环");
+    // 01: 写入并确认检索契约
+    const confirmed = await api(`/v1/curriculum/dossiers/${dossierId}/contract`, {
+      method: "PUT",
+      body: JSON.stringify({
+        confirm: true,
+        contract: {
+          subject: "概率论与测度基础",
+          depth: "读懂文献",
+          pathBias: "双轨并重",
+          goal: "掌握测度空间、收敛定理与真实代码仿真",
+          background: "具备微积分基础",
+          queries: ["measure theory probability syllabus pdf"],
+        },
+      }),
+    });
+    expect(confirmed.status).toBe(200);
+
+    // 02: 通过真实 dispatchDelegation 签发 SwarmContract v2（discovery）
+    configureArchiveStore({ database, kernelHome });
+    let activeSnap: SwarmSnapshot | null = null;
+    const svc = createCurriculumSwarm({
+      db: database,
+      swarm: {
+        createRun: async (client: pg.PoolClient, acct: string, rDossierId: string, q: string, opts?: { contract?: unknown }) => {
+          const rid = randomUUID();
+          await client.query(
+            `insert into run(id,account_id,dossier_id,role_id,mode,request_id,state,budget_cny)
+             values($1,$2,$3,'research-read','swarm',$4,'running',6)`,
+            [rid, acct, rDossierId, randomUUID()],
+          );
+          await client.query(
+            `insert into swarm_run(run_id,account_id,dossier_id,question,state,phase,round,plan_version,driver_version,contract)
+             values($1,$2,$3,$4,'running','independent',1,1,2,$5)`,
+            [rid, acct, rDossierId, q, JSON.stringify(opts?.contract ?? null)],
+          );
+          return { runId: rid, existing: false };
+        },
+        snapshot: async () => activeSnap,
+        createIntervention: async () => ({}),
+      } as never,
+      store,
+      background: false,
+    });
+    const started = await svc.startScout(A, dossierId);
+    expect(started.scout?.status).toBe("running");
+    expect(started.scout?.swarm?.driverVersion).toBe(2);
+    const runId = started.scout!.swarm!.runId;
+    const researchId = started.scout!.swarm!.dossierId;
+
+    // 准备真实落盘的 Swarm v2 Evidence Pack（manifest.json + blobs/<sha256> + swarm_delivery published）
+    const packKey = packKeyOf(researchId, runId, 1);
+    const packDir = path.join(kernelHome, "swarm-data", A.toLowerCase(), packKey);
+    const blobsDir = path.join(packDir, "blobs");
+    await mkdir(blobsDir, { recursive: true });
+
+    const writeBlob = async (content: string) => {
+      const buf = Buffer.from(content, "utf8");
+      const sha256 = createHash("sha256").update(buf).digest("hex");
+      await writeFile(path.join(blobsDir, sha256), buf);
+      return { sha256, bytes: buf.byteLength };
+    };
+
+    const pdfPrimary = await writeBlob("%PDF-1.4\n% minimal primary placeholder\n");
+    const pdfToc = await writeBlob(
+      JSON.stringify([{ id: "ch1", title: "Measure Spaces and Sigma-Algebras", page: 2 }]),
+    );
+    const pdfPages = await writeBlob(
+      [
+        JSON.stringify({ page: 1, text: "Title Page Copyright" }),
+        JSON.stringify({
+          page: 2,
+          text: "Section 1.2 Measure Spaces\nLet mu := countably additive measure on sigma-algebra F.\nA probability space satisfies mu(Omega) = 1.",
+        }),
+      ].join("\n"),
+    );
+
+    const webContent = await writeBlob(
+      "# Midterm Exam Measure Theory\nProve that every countable union of null sets has measure zero.\n",
+    );
+    const webHeadings = await writeBlob(
+      JSON.stringify([{ id: "h1", title: "Midterm Exam Measure Theory", charOffset: 0 }]),
+    );
+
+    const vidTranscript = await writeBlob(
+      JSON.stringify([
+        { start: 15, end: 55, text: "Today we introduce sigma-algebras and measurable sets." },
+        { start: 55, end: 105, text: "Countable additivity is the core axiom of probability spaces." },
+      ]),
+    );
+
+    const repoMeta = await writeBlob(
+      JSON.stringify({ canonicalRepo: "prob-lab/measure-sim", defaultBranch: "main", commitSha: "deadbeef1234" }),
+    );
+    const repoTree = await writeBlob(
+      JSON.stringify({ entries: [{ path: "src/sigma_algebra.py", type: "blob" }] }),
+    );
+    const repoSnippets = await writeBlob(
+      JSON.stringify([
+        {
+          path: "src/sigma_algebra.py",
+          startLine: 12,
+          endLine: 18,
+          text: "def is_sigma_algebra(omega, family):\n    return frozenset() in family and omega in family\n",
+        },
+      ]),
+    );
+
+    const itemPdfId = evidenceItemId({
+      runId,
+      targetId: null,
+      requirementId: "req_pdf_textbook",
+      evidenceId: null,
+      docId: null,
+      probeId: "probe-pdf-1",
+      kind: "direct_pdf",
+      sha256: pdfPrimary.sha256,
+    });
+    const itemWebId = evidenceItemId({
+      runId,
+      targetId: null,
+      requirementId: "req_exam_archive",
+      evidenceId: null,
+      docId: null,
+      probeId: "probe-web-1",
+      kind: "readable_webpage",
+      sha256: webContent.sha256,
+    });
+    const itemVidId = evidenceItemId({
+      runId,
+      targetId: null,
+      requirementId: "req_video_course",
+      evidenceId: null,
+      docId: null,
+      probeId: "probe-vid-1",
+      kind: "captioned_video",
+      sha256: vidTranscript.sha256,
+    });
+    const itemRepoId = evidenceItemId({
+      runId,
+      targetId: null,
+      requirementId: "req_git_repo",
+      evidenceId: null,
+      docId: null,
+      probeId: "probe-repo-1",
+      kind: "git_repo",
+      sha256: repoMeta.sha256,
+    });
+    const now = new Date().toISOString();
+    const manifest: EvidencePackManifest = {
+      schemaVersion: 1,
+      runId,
+      dossierId: researchId,
+      version: 1,
+      freezeSeq: 5,
+      createdAt: now,
+      reportRef: `/v1/swarm/runs/${runId}/report?version=1`,
+      items: [
+        {
+          itemId: itemPdfId,
+          evidenceId: null,
+          docId: null,
+          probeId: "probe-pdf-1",
+          targetId: null,
+          requirementId: "req_pdf_textbook",
+          kind: "direct_pdf" as const,
+          sha256: pdfPrimary.sha256,
+          mime: "application/pdf",
+          bytes: pdfPrimary.bytes,
+          sourceUrl: "https://prob.edu/notes-landing",
+          finalUrl: "https://prob.edu/measure.pdf",
+          landingUrl: "https://prob.edu/notes-landing",
+          fetchedAt: now,
+          measurements: { pages: 2, toc: [{ id: "ch1", title: "Measure Spaces and Sigma-Algebras", page: 2 }] },
+          downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemPdfId}`,
+          sidecars: [
+            { name: "toc" as const, sha256: pdfToc.sha256, bytes: pdfToc.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemPdfId}?sidecar=toc` },
+            { name: "pages.jsonl" as const, sha256: pdfPages.sha256, bytes: pdfPages.bytes, mime: "application/x-ndjson", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemPdfId}?sidecar=pages.jsonl` },
+          ],
+        },
+        {
+          itemId: itemWebId,
+          evidenceId: null,
+          docId: null,
+          probeId: "probe-web-1",
+          targetId: null,
+          requirementId: "req_exam_archive",
+          kind: "readable_webpage" as const,
+          sha256: webContent.sha256,
+          mime: "text/markdown",
+          bytes: webContent.bytes,
+          sourceUrl: "https://prob.edu/exams/2025",
+          finalUrl: "https://prob.edu/exams/2025",
+          fetchedAt: now,
+          measurements: { headings: [{ id: "h1", title: "Midterm Exam Measure Theory", charOffset: 0 }] },
+          downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemWebId}`,
+          sidecars: [
+            { name: "content.md" as const, sha256: webContent.sha256, bytes: webContent.bytes, mime: "text/markdown", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemWebId}?sidecar=content.md` },
+            { name: "headings" as const, sha256: webHeadings.sha256, bytes: webHeadings.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemWebId}?sidecar=headings` },
+          ],
+        },
+        {
+          itemId: itemVidId,
+          evidenceId: null,
+          docId: null,
+          probeId: "probe-vid-1",
+          targetId: null,
+          requirementId: "req_video_course",
+          kind: "captioned_video" as const,
+          sha256: vidTranscript.sha256,
+          mime: "application/json",
+          bytes: vidTranscript.bytes,
+          sourceUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+          finalUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+          fetchedAt: now,
+          measurements: { videoId: "abcdefghijk", cueCount: 2 },
+          downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemVidId}`,
+          sidecars: [
+            { name: "transcript" as const, sha256: vidTranscript.sha256, bytes: vidTranscript.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemVidId}?sidecar=transcript` },
+          ],
+        },
+        {
+          itemId: itemRepoId,
+          evidenceId: null,
+          docId: null,
+          probeId: "probe-repo-1",
+          targetId: null,
+          requirementId: "req_git_repo",
+          kind: "git_repo" as const,
+          sha256: repoMeta.sha256,
+          mime: "application/json",
+          bytes: repoMeta.bytes,
+          sourceUrl: "https://github.com/prob-lab/measure-sim",
+          finalUrl: "https://github.com/prob-lab/measure-sim",
+          fetchedAt: now,
+          measurements: { canonicalRepo: "prob-lab/measure-sim", sourceFileCount: 1 },
+          downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemRepoId}`,
+          sidecars: [
+            { name: "meta" as const, sha256: repoMeta.sha256, bytes: repoMeta.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemRepoId}?sidecar=meta` },
+            { name: "tree" as const, sha256: repoTree.sha256, bytes: repoTree.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemRepoId}?sidecar=tree` },
+            { name: "snippets" as const, sha256: repoSnippets.sha256, bytes: repoSnippets.bytes, mime: "application/json", downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemRepoId}?sidecar=snippets` },
+          ],
+        },
+      ].sort((a, b) => a.itemId.localeCompare(b.itemId)),
+    };
+    await writeFile(path.join(packDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+
+    const contractResult = {
+      runId,
+      version: 1,
+      reportRef: `/v1/swarm/runs/${runId}/report?version=1`,
+      evidencePackRef: `/v1/swarm/runs/${runId}/evidence-packs/1`,
+      data: {
+        summary: "已归档概率论教材 PDF、真题网页、公开课字幕与开源仿真仓库。",
+        materials: [
+          { tempKey: "k-pdf", type: "textbook", title: "Measure Theory Notes", source: "Prob.edu", url: "https://prob.edu/measure.pdf", landingUrl: "https://prob.edu/notes-landing", status: "kept", levelTag: "L2" },
+          { tempKey: "k-exam", type: "exam_archive", title: "Midterm Exam 2025", source: "Prob.edu", url: "https://prob.edu/exams/2025", status: "kept", levelTag: "L2", hasSolutions: true },
+          { tempKey: "k-vid", type: "video", title: "Sigma-Algebra Lecture", source: "YouTube", url: "https://www.youtube.com/watch?v=abcdefghijk", status: "kept", levelTag: "L1" },
+          { tempKey: "k-repo", type: "github", title: "Measure Sim", source: "prob-lab/measure-sim", url: "https://github.com/prob-lab/measure-sim", status: "kept", levelTag: "L2" },
+        ],
+      },
+      gaps: [],
+      schemaErrors: [],
+      bindings: [
+        { pointer: "/materials/0", targetId: null, status: "verified" as const, evidenceIds: [], probeIds: ["probe-pdf-1"] },
+        { pointer: "/materials/1", targetId: null, status: "verified" as const, evidenceIds: [], probeIds: ["probe-web-1"] },
+        { pointer: "/materials/2", targetId: null, status: "verified" as const, evidenceIds: [], probeIds: ["probe-vid-1"] },
+        { pointer: "/materials/3", targetId: null, status: "verified" as const, evidenceIds: [], probeIds: ["probe-repo-1"] },
+      ],
+    };
+
+    // 写入真实 swarm_delivery 记录，供 archive.ts readManifest / openPackItem 校验
+    await admin.query(
+      `insert into swarm_delivery
+         (account_id, run_id, version, freeze_seq, report, contract_result, content_hash, frozen, pack_key, junk_key, archive_state, published_at)
+       values($1, $2, 1, 5, $3::jsonb, $4::jsonb, $5, $6::jsonb, $7, $8, 'published', now())`,
+      [
+        A,
+        runId,
+        JSON.stringify({ version: 1, state: "final", answer: "ok", verified: [], limits: [], disputed: [], unverified: [], negative: [], gaps: [], sources: [], updatedAt: now }),
+        JSON.stringify(contractResult),
+        "9".repeat(64),
+        JSON.stringify({ manifest, claims: [], reviewIds: [], objects: [], junk: [], lanes: [], gapMatrix: { round: 1, seq: 5, cells: [], targetsExamined: 1, targetsMet: 1, targetsTotal: 1, primarySources: 4, classifiedSources: 4, unknownSources: 0, newEvidence: 4, failedProbes: {} } }),
+        packKey,
+        `junk/RSCH-${researchId}/${runId}`,
+      ],
+    );
+
+    // 02: pollScout 使用真实默认 readManifest 消费 ContractResult 入库
+    activeSnap = {
+      ...swarmSnapshot({ runId, researchId, state: "done" }),
+      archiveState: "published" as const,
+      contractResult,
+    };
+    const after02 = await svc.pollScout(A, dossierId);
+    expect(after02.scout?.status).toBe("done");
+    expect(after02.materials).toHaveLength(4);
+    expect(after02.materials.every((m) => !!m.evidencePack)).toBe(true);
+
+    // 03→04: 挂载到 U1 并用默认真实 archive.ts openPackItem 抽取锚点（严禁公网 fetch / 子进程 exec）
+    await store.mutate(A, dossierId, (p) => {
+      p.nodes = [
+        {
+          id: "U1",
+          title: "测度空间与 σ-代数",
+          summary: "理解可数可加测度与概率空间公理",
+          prerequisites: [],
+          boundMaterials: p.materials.map((m) => m.id),
+          materialScopes: {},
+          objectives: ["验证 σ-代数与可数可加性"],
+          status: "learning",
+          lessons: [],
+          lessonPlan: null,
+          masteredAt: null,
+        },
+      ];
+    });
+    const realAnchors = createAnchorService({
+      store,
+      fetch: async () => {
+        throw new Error("实盘命中本机 Evidence Pack 时禁止公网 fetch");
+      },
+      exec: async () => {
+        throw new Error("实盘命中本机 Evidence Pack 时禁止调用外部进程");
+      },
+    });
+    const pack = await realAnchors.extractNodeAnchors(A, dossierId, "U1", { force: true });
+    expect(pack.textbookAnchors).toHaveLength(2);
+    expect(pack.textbookAnchors[0]?.source).toBe("evidence_pack");
+    expect(pack.textbookAnchors[0]?.pageRange).toEqual([2, 2]);
+    expect(pack.textbookAnchors[0]?.verbatimExcerpt).toContain("countably additive measure");
+    expect(pack.textbookAnchors[1]?.source).toBe("evidence_pack");
+    expect(pack.textbookAnchors[1]?.sectionTitle).toBe("Midterm Exam Measure Theory");
+    expect(pack.videoAnchors).toHaveLength(1);
+    expect(pack.videoAnchors[0]?.source).toBe("evidence_pack");
+    expect(pack.videoAnchors[0]?.transcriptSnippet).toContain("Countable additivity");
+    expect(pack.repoAnchors).toHaveLength(1);
+    expect(pack.repoAnchors[0]?.source).toBe("evidence_pack");
+    expect(pack.repoAnchors[0]?.filePath).toBe("src/sigma_algebra.py");
+    expect(pack.repoAnchors[0]?.lineRange[0]).toBe(12);
+    svc.stop();
   });
 });
 

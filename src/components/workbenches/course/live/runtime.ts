@@ -1167,11 +1167,14 @@ function renderV02() {
         ${canStart
           ? `<button class="curr-pulse-btn" id="curr-scout-start">${p.scout ? '重新发起群研' : '发起群研'}</button>`
           : ''}
+        ${!isRunning && materials.some(m => !m.uploaded && m.status !== 'dropped')
+          ? `<button class="curr-pulse-btn" id="curr-scout-audit" title="复检链接存活并做 1-hop 直链 PDF / GitHub 深挖">复检深挖</button>`
+          : ''}
         ${isRunning
-          ? `<button class="curr-pulse-btn" id="curr-scout-finish">提前收拢并规范化材料池</button>`
+          ? `<button class="curr-pulse-btn" id="curr-scout-finish">提前收拢并发布证据包</button>`
           : ''}
         ${ss.status === 'error' && runId
-          ? `<button class="curr-pulse-btn curr-retry" id="curr-scout-retry">重试规范化材料池</button>`
+          ? `<button class="curr-pulse-btn curr-retry" id="curr-scout-retry">重试拉取交付</button>`
           : ''}
         ${labUrl
           ? `<button type="button" class="curr-pulse-link" data-open-research="${esc(dossierId)}">跳研究台 ↗</button>`
@@ -1182,6 +1185,7 @@ function renderV02() {
     <div class="curr-v02-body">
       <div class="curr-lib-scroll">
         ${renderWireHtml(p)}
+        ${renderGapMatrixHtml(p, isRunning)}
         ${renderPerspHtml(p)}
         ${renderSyllabiHtml(p)}
         ${renderLibraryHtml(materials)}
@@ -1200,12 +1204,38 @@ function renderV02() {
 
   $('#curr-scout-start')?.addEventListener('click', async () => {
     try {
-      const r = await api('POST', `/api/projects/${p.id}/scout`);
+      const r = await api('POST', `/api/projects/${p.id}/scout`, { force: true });
       S.project = r.project;
       startSwarmPolling();
       renderV02();
     } catch (e) { toast(`发起失败：${e.message}`, 'error'); }
   });
+  $('#curr-scout-audit')?.addEventListener('click', async () => {
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/audit`, {});
+      S.project = r.project;
+      startSwarmPolling();
+      renderV02();
+      toast('已派发材料复检与 1-hop 深挖', 'ok');
+    } catch (e) { toast(`复检失败：${e.message}`, 'error'); }
+  });
+  $$('[data-gap-supp]', v).forEach(btn => btn.addEventListener('click', async () => {
+    const targetId = btn.dataset.gapTarget || 'U1';
+    const gapKind = btn.dataset.gapSupp || 'missing_pdf';
+    const label = btn.dataset.gapLabel || '';
+    const reason = btn.dataset.gapReason || '';
+    btn.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/supplement`, { targetId, gapKind, label, reason });
+      S.project = r.project;
+      startSwarmPolling();
+      renderV02();
+      toast(`已发起定向补件（${gapKind}）`, 'ok');
+    } catch (e) {
+      btn.disabled = false;
+      toast(`补件发起失败：${e.message}`, 'error');
+    }
+  }));
   const finish = async (msg) => {
     try {
       const r = await api('POST', `/api/projects/${p.id}/scout/finish`);
@@ -1245,6 +1275,7 @@ function renderTelegraphHtml(p, isRunning) {
   const syls = p.syllabi || [];
   const unis = new Set(syls.map(s => s.university).filter(Boolean));
   const fullText = live.filter(m => m.status === 'kept' && (m.url || m.uploaded)).length;
+  const packed = live.filter(m => m.evidencePack || m.assetId).length;
   const need = mats.filter(m => m.status === 'need_upload').length;
   const uploaded = mats.filter(m => m.uploaded).length;
   const fabricated = live.filter(m => m.status === 'kept' && !m.url && !m.uploaded).length;
@@ -1259,6 +1290,7 @@ function renderTelegraphHtml(p, isRunning) {
     : [
         ['已核实名校课程', `<em>${unis.size}</em> 所 · ${syls.length} 门`],
         ['公开全文', `${fullText} 份`],
+        ['本机快照', `${packed} 份`],
         ['需自备典籍', `<span data-warn="${need ? 1 : 0}">${need} 份</span>`],
         ['本地导入', `${uploaded} 份`],
         ['编造链接', `<span data-ok="${fabricated ? 0 : 1}">${fabricated}</span>`],
@@ -1269,6 +1301,33 @@ function renderTelegraphHtml(p, isRunning) {
       ${cells.map(([k, val]) => `<span class="curr-tg-cell"><small>${k}</small><b>${val}</b></span>`).join('')}
       <span class="curr-tg-foot">${p.scout?.at ? `${fmtDate(p.scout.at)} ${fmtTime(p.scout.at)}` : ''}${sw.runId ? ` · RUN ${esc(String(sw.runId).slice(0, 8))}` : ''}</span>
     </div>`;
+}
+
+// ── 02 · Swarm v2 GapMatrix 缺口矩阵与一键补件
+function renderGapMatrixHtml(p, isRunning) {
+  const gaps = (p.scout?.gaps || []).filter(g => g && g.state !== 'met');
+  if (!gaps.length) return '';
+  const STATE_LABEL = { open: '待补全', conflicting: '存在分歧', exhausted_not_found: '本轮未命中' };
+  const fallbackTarget = p.nodes?.[0]?.id || 'course-gap';
+  return `<section class="curr-gaps">
+    <div class="curr-sec-head"><b>缺口矩阵 · GapMatrix</b><small>${gaps.length} 项待补件</small><span class="curr-sep"></span></div>
+    <div class="curr-gap-list">${gaps.map(g => {
+      const targetId = g.targetId || fallbackTarget;
+      const gapKind = g.suggestedGapKind || 'missing_pdf';
+      const label = g.dimensionLabel || g.dimensionId || '缺口项';
+      const reason = (g.reasons || []).join('；');
+      return `<div class="curr-gap-row" data-state="${esc(g.state)}">
+        <span class="curr-gap-tag">${esc(STATE_LABEL[g.state] || g.state)}</span>
+        <div class="curr-gap-info">
+          <b>${esc(label)}${g.targetId ? ` <small>· ${esc(g.targetId)}</small>` : ''}</b>
+          <span>已核验 ${Number(g.verified) || 0} / 需 ${Number(g.required) || 1}${reason ? ` · ${esc(reason)}` : ''}</span>
+        </div>
+        <button type="button" class="curr-gap-btn" ${isRunning ? 'disabled' : ''}
+          data-gap-supp="${esc(gapKind)}" data-gap-target="${esc(targetId)}"
+          data-gap-label="${esc(label)}" data-gap-reason="${esc(reason)}">一键补件 ↗</button>
+      </div>`;
+    }).join('')}</div>
+  </section>`;
 }
 
 // ── 02 · 名校共识矩阵
@@ -2048,13 +2107,17 @@ function pvBookHtml(m) {
       <dl class="curr-loan-dl">
         <div><dt>作者</dt><dd>${esc(who || '—')}</dd></div>
         <div><dt>来源</dt><dd>${esc(pub || '—')}</dd></div>
-        <div><dt>状态</dt><dd>${esc(MAT_STATUS_LABEL[m.status] || m.status)}</dd></div>
+        <div><dt>状态</dt><dd>${esc(MAT_STATUS_LABEL[m.status] || m.status)}${m.levelTag ? ` · ${esc(m.levelTag)}` : ''}${m.hasSolutions ? ' · 含解析' : ''}</dd></div>
+        ${(m.probeStatus || m.evidencePack || m.assetId) ? `<div><dt>核验</dt><dd>${esc(m.probeStatus || '已入库')}${m.evidencePack ? ' · Evidence Pack 本机快照' : (m.assetId ? ` · ${esc(String(m.assetId).slice(0, 12))}` : '')}</dd></div>` : ''}
       </dl>
+      ${m.tocDigest ? `<p class="curr-loan-note"><b>目录摘要</b> ${esc(m.tocDigest)}</p>` : ''}
       ${m.reason ? `<p class="curr-loan-reason"><b>群研评语</b>${esc(m.reason)}</p>` : ''}
       ${m.uploaded ? `<p class="curr-loan-note">已挂接本地文件 ${esc(m.fileName || '')}${m.uploadNote ? ` · ${esc(m.uploadNote)}` : ''}</p>` : ''}
       ${url ? `<a class="curr-loan-url" href="${esc(url)}" target="_blank" rel="noopener">${esc(url.replace(/^https?:\/\//, ''))} ↗</a>` : ''}
+      ${m.landingUrl && m.landingUrl !== url ? `<a class="curr-loan-url" href="${esc(safeHttp(m.landingUrl))}" target="_blank" rel="noopener">着陆页：${esc(m.landingUrl.replace(/^https?:\/\//, ''))} ↗</a>` : ''}
       <div class="curr-loan-acts">
         ${slot ? `<button type="button" class="curr-slot-btn" data-mid="${esc(m.id)}">放入本地 PDF</button>` : ''}
+        ${!m.uploaded ? `<button type="button" class="curr-mat-audit" data-audit-mid="${esc(m.id)}">复检深挖</button>` : ''}
         ${m.status === 'dropped'
           ? `<button type="button" class="curr-mat-act" data-act="restore" data-mid="${esc(m.id)}">保留</button>`
           : `<button type="button" class="curr-mat-act curr-mat-drop" data-act="drop" data-mid="${esc(m.id)}">剔除</button>`}
@@ -2237,6 +2300,22 @@ function bindPv(root, p, m) {
   $('#curr-pv-close', root)?.addEventListener('click', closePv);
   $$('[data-pvmode]', root).forEach(b => b.addEventListener('click', () => setPvMode(b.dataset.pvmode)));
   $$('.curr-mat-act', root).forEach(b => b.addEventListener('click', () => matStatusAction(p, b)));
+  $$('[data-audit-mid]', root).forEach(b => b.addEventListener('click', async () => {
+    const mid = b.dataset.auditMid;
+    if (!mid) return;
+    b.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/audit`, { materialIds: [mid] });
+      if (r.project) S.project = r.project;
+      closePv();
+      startSwarmPolling();
+      renderV02();
+      toast(`已对 ${mid} 发起复检与 1-hop 深挖`, 'ok');
+    } catch (err) {
+      b.disabled = false;
+      toast(`复检失败：${err.message}`, 'error');
+    }
+  }));
   $$('.curr-slot-btn', root).forEach(b => b.addEventListener('click', () => {
     LIB.slotTarget = b.dataset.mid;
     const fi = $('#curr-slot-file');
@@ -2528,10 +2607,14 @@ function startSwarmPolling() {
     if (!S.project?.id) { stopSwarmPolling(); return; }
     const sc = S.project?.scout;
     if (!sc || !['running', 'normalizing'].includes(sc.status)) { stopSwarmPolling(); return; }
+    const prevStatus = sc.status;
     try {
       const r = await api('GET', `/api/projects/${S.project.id}`);
       S.project = r.project;
       if (S.step === 2) renderV02();
+      else if (['running', 'normalizing'].includes(prevStatus) && S.project?.scout?.status === 'done') {
+        toast('定向补件已完成，已自动挂载到藏书与当前单元', 'ok');
+      }
     } catch { /* 静默 */ }
   }, 2500);
 }
@@ -4829,12 +4912,14 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
   const warns = pack?.warnings || [];
   const total = tbs.length + repos.length + vids.length;
 
+  const srcTag = (a) => a.source === 'evidence_pack' ? '<span class="curr-ap-loc curr-ap-pack">Evidence Pack</span>' : '';
   const tbHtml = tbs.map((a, i) => `
     <article class="curr-ap-card">
       <header>
         <span class="curr-ap-kind">原书摘录</span>
         <b>${esc(a.sourceTitle || a.materialId)}</b>
-        ${a.pageRange ? `<span class="curr-ap-loc">P.${a.pageRange[0]}–${a.pageRange[1]}</span>` : '<span class="curr-ap-loc">本地书摘</span>'}
+        ${a.pageRange ? `<span class="curr-ap-loc">P.${a.pageRange[0]}–${a.pageRange[1]}</span>` : '<span class="curr-ap-loc">正文快照</span>'}
+        ${srcTag(a)}
       </header>
       ${a.sectionTitle ? `<div class="curr-ap-sub">${esc(a.sectionTitle)}</div>` : ''}
       <pre class="curr-ap-excerpt">${esc(a.verbatimExcerpt || '')}</pre>
@@ -4850,6 +4935,7 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
         <span class="curr-ap-kind" data-k="repo">原始代码</span>
         <b>${esc(a.repo)} · ${esc(a.filePath)}</b>
         <span class="curr-ap-loc">L${a.lineRange?.[0] ?? 1}–${a.lineRange?.[1] ?? 1}</span>
+        ${srcTag(a)}
       </header>
       ${a.symbolNotes ? `<div class="curr-ap-sub">${esc(a.symbolNotes)}</div>` : ''}
       <pre class="curr-ap-excerpt curr-ap-code">${esc(a.verbatimCode || '')}</pre>
@@ -4865,6 +4951,7 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
         <span class="curr-ap-kind" data-k="vid">视频切片</span>
         <b>${esc(a.sourceTitle || a.videoId)}</b>
         <span class="curr-ap-loc">${fmtSecMmSs(a.startSec)}–${fmtSecMmSs(a.endSec)}</span>
+        ${srcTag(a)}
       </header>
       ${a.keyTakeaway ? `<div class="curr-ap-sub">${esc(a.keyTakeaway)}</div>` : ''}
       ${a.transcriptSnippet ? `<pre class="curr-ap-excerpt">${esc(a.transcriptSnippet)}</pre>` : ''}
@@ -4873,6 +4960,14 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
         ${a.url ? `<a class="curr-ap-ghost" href="${esc(a.url)}" target="_blank" rel="noopener">跳转时间点 ↗</a>` : ''}
       </footer>
     </article>`).join('');
+
+  const suppBar = `<div class="curr-ap-supp">
+    <small>本单元缺料补件：</small>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_pdf">+ 补 PDF</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_code">+ 补代码</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_video">+ 补视频</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_exam">+ 补真题</button>
+  </div>`;
 
   const warnHtml = warns.length
     ? `<div class="curr-ap-warns"><b>未抽到项说明（绝不虚构）</b><ul>${warns.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
@@ -4891,12 +4986,12 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
       </div>
     </header>
     <div class="curr-ap-body">
-      ${anchorFetchBusy ? `<div class="curr-ap-empty">正在读取本单元挂载的 02 藏书（PDF 页码 / GitHub 源码 / 视频字幕）…</div>`
-        : total ? `${tbHtml}${repoHtml}${vidHtml}${warnHtml}`
+      ${anchorFetchBusy ? `<div class="curr-ap-empty">正在读取本单元挂载的 02 藏书（优先读取 Evidence Pack 本机快照）…</div>`
+        : total ? `${tbHtml}${repoHtml}${vidHtml}${warnHtml}${suppBar}`
         : `<div class="curr-ap-empty">
             <p>${pack ? '本单元挂载的材料未命中可公开拉取的逐字片段（见下方说明）。' : '尚未为本单元抽取真实原文锚点。点击右上角或下方按钮直接从 02 藏书抽取。'}</p>
             ${!pack ? `<button type="button" class="curr-ap-primary" id="curr-ap-extract-now">从 02 藏书抽取真实原文</button>` : ''}
-          </div>${warnHtml}`}
+          </div>${warnHtml}${suppBar}`}
     </div>`;
 
   const triggerExtract = async (force) => {
@@ -4928,6 +5023,24 @@ function renderAnchorPopoverBody(pop, p, n, lesson) {
   $$('[data-ap-mid]', pop).forEach(b => b.addEventListener('click', () => {
     pop.hidden = true;
     openEvidence(b.dataset.apMid);
+  }));
+  $$('[data-node-supp]', pop).forEach(b => b.addEventListener('click', async () => {
+    const gapKind = b.dataset.nodeSupp;
+    b.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/supplement`, {
+        targetId: n.id,
+        gapKind,
+        label: `${n.id} · ${n.title}`,
+      });
+      if (r.project) S.project = r.project;
+      startSwarmPolling();
+      toast(`已为 ${n.id} 发起单缺口补件（${gapKind}），完成后将自动挂载到本单元`, 'ok');
+    } catch (err) {
+      toast(`补件失败：${err.message}`, 'error');
+    } finally {
+      b.disabled = false;
+    }
   }));
   $$('[data-ap-ask]', pop).forEach(b => b.addEventListener('click', () => {
     const kind = b.dataset.apAsk;

@@ -160,17 +160,21 @@ export interface LessonGeneration {
 
 // ── 共享真实材料锚点（PRD 49 §1） ─────────────────────────────────────
 
+export type AnchorSource = "evidence_pack" | "local_excerpt" | "public_fetch";
+
 export interface TextbookAnchor {
   id: string;
   materialId: string;
   sourceTitle: string;
   url: string;
-  /** 真实页码范围；本地书摘没有页码时为 null。 */
+  /** 真实页码范围；本地书摘/网页讲义没有页码时为 null。 */
   pageRange: [number, number] | null;
   sectionTitle: string;
   /** 逐字原文（<= 2200 字），禁止改写。 */
   verbatimExcerpt: string;
   symbolTable: Record<string, string>;
+  source?: AnchorSource;
+  packItemId?: string;
 }
 
 export interface VideoAnchor {
@@ -184,6 +188,8 @@ export interface VideoAnchor {
   /** 对应时间段的真实字幕（<= 1200 字）。 */
   transcriptSnippet: string;
   keyTakeaway: string;
+  source?: AnchorSource;
+  packItemId?: string;
 }
 
 export interface RepoAnchor {
@@ -196,6 +202,8 @@ export interface RepoAnchor {
   /** 100% 原始未修改代码（<= 2400 字）。 */
   verbatimCode: string;
   symbolNotes: string;
+  source?: AnchorSource;
+  packItemId?: string;
 }
 
 export interface MaterialAnchorPack {
@@ -535,9 +543,65 @@ export interface ScoutReportSummary {
   gaps: string[];
 }
 
+export type CurriculumGapKind =
+  | "missing_prereq"
+  | "missing_pdf"
+  | "missing_code"
+  | "missing_exam"
+  | "missing_video";
+
+export interface ScoutGapItem {
+  targetId: string | null;
+  dimensionId: string;
+  dimensionLabel?: string;
+  required: number;
+  verified: number;
+  state: "open" | "met" | "conflicting" | "exhausted_not_found";
+  reasons: string[];
+  suggestedGapKind?: CurriculumGapKind;
+}
+
+export interface ModuleAlignmentItem {
+  moduleTitle: string;
+  levelTag?: Difficulty;
+  materialKeys: string[];
+  notes?: string;
+}
+
+export interface KnownPitfallItem {
+  topic: string;
+  misconception: string;
+  levelTag?: Difficulty;
+}
+
+export interface MaterialEvidencePackRef {
+  runId: string;
+  version: number;
+  itemId: string;
+  kind:
+    | "direct_pdf"
+    | "git_repo"
+    | "captioned_video"
+    | "high_res_image"
+    | "geo_point"
+    | "readable_webpage"
+    | "document"
+    | "receipt";
+}
+
+export interface MaterialBindingSummary {
+  pointer: string;
+  status: string;
+  evidenceIds: string[];
+  probeIds: string[];
+}
+
 export interface ScoutSwarmState {
   dossierId: string;
   runId: string;
+  delegationId?: string;
+  driverVersion?: number;
+  mode?: "discovery" | "audit" | "supplement";
   state: string;
   phase: string;
   round: number;
@@ -545,6 +609,12 @@ export interface ScoutSwarmState {
   claimsCount: number;
   evidenceCount: number;
   reportState: string;
+  archiveState?: "pending" | "published" | "failed";
+  evidencePackVersion?: number;
+  evidencePackRef?: string;
+  targetsExamined?: number;
+  targetsMet?: number;
+  targetsTotal?: number;
   confirmedPlanVersion: number;
   finishRequested: boolean;
   startedAt: string;
@@ -567,6 +637,24 @@ export interface ScoutState {
   rawCount?: number;
   urlCount?: number;
   droppedFabricatedUrls?: number;
+  gaps?: ScoutGapItem[];
+  moduleAlignment?: ModuleAlignmentItem[];
+  knownPitfalls?: KnownPitfallItem[];
+  bindingsCount?: number;
+  evidencePack?: {
+    runId: string;
+    version: number;
+    reportRef?: string;
+    itemCount?: number;
+  } | null;
+  lastAction?: {
+    mode: "discovery" | "audit" | "supplement";
+    runId: string;
+    delegationId?: string;
+    targetId?: string;
+    gapKind?: CurriculumGapKind;
+    at: string;
+  } | null;
   swarm?: ScoutSwarmState;
 }
 
@@ -584,9 +672,19 @@ export interface MaterialItem {
   title: string;
   source: string;
   url: string;
+  landingUrl?: string;
   needsUpload: boolean;
   status: MaterialStatus;
   reason: string;
+  levelTag?: Difficulty;
+  targetIds?: string[];
+  hasSolutions?: boolean;
+  probeStatus?: string;
+  probeDetail?: string;
+  assetId?: string;
+  tocDigest?: string;
+  evidencePack?: MaterialEvidencePackRef | null;
+  bindings?: MaterialBindingSummary[];
   /** 仅服务端可见；公开视图只给 excerptPreview。 */
   excerpt?: string;
   excerptChars?: number;
@@ -1058,6 +1156,9 @@ export function normalizeAnchorPack(
       const id = text(item.id, 80);
       const excerpt = verbatim(item.verbatimExcerpt, 24_000);
       if (!id || !excerpt) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
       textbookAnchors.push({
         id,
         materialId: text(item.materialId, 80),
@@ -1067,6 +1168,8 @@ export function normalizeAnchorPack(
         sectionTitle: text(item.sectionTitle, 240),
         verbatimExcerpt: excerpt,
         symbolTable: symbolTable(item.symbolTable),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
       });
     }
   }
@@ -1080,6 +1183,9 @@ export function normalizeAnchorPack(
       const snippet = verbatim(item.transcriptSnippet, 24_000);
       if (!id || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) continue;
       if (endSec <= startSec || !snippet) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
       videoAnchors.push({
         id,
         materialId: text(item.materialId, 80),
@@ -1090,6 +1196,8 @@ export function normalizeAnchorPack(
         endSec,
         transcriptSnippet: snippet,
         keyTakeaway: text(item.keyTakeaway, 400),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
       });
     }
   }
@@ -1101,6 +1209,9 @@ export function normalizeAnchorPack(
       const code = verbatim(item.verbatimCode, 24_000);
       const lineRange = pair(item.lineRange, 1);
       if (!id || !filePath || !code || !lineRange) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
       repoAnchors.push({
         id,
         materialId: text(item.materialId, 80),
@@ -1110,6 +1221,8 @@ export function normalizeAnchorPack(
         lineRange,
         verbatimCode: code,
         symbolNotes: text(item.symbolNotes, 600),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
       });
     }
   }
@@ -1316,6 +1429,36 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
     : "kept";
   const title = text(raw.title, 200);
   if (!title) return null;
+  const levelTag = isDifficulty(raw.levelTag) ? raw.levelTag : undefined;
+  const targetIds = Array.isArray(raw.targetIds)
+    ? stringList(raw.targetIds, 12, 80)
+    : undefined;
+  const evidencePackRaw = isRecord(raw.evidencePack) ? raw.evidencePack : null;
+  const evidencePack: MaterialEvidencePackRef | undefined =
+    evidencePackRaw &&
+    text(evidencePackRaw.runId, 64) &&
+    Number.isSafeInteger(Number(evidencePackRaw.version)) &&
+    Number(evidencePackRaw.version) >= 1 &&
+    text(evidencePackRaw.itemId, 80)
+      ? {
+          runId: text(evidencePackRaw.runId, 64),
+          version: Number(evidencePackRaw.version),
+          itemId: text(evidencePackRaw.itemId, 80),
+          kind: (text(evidencePackRaw.kind, 32) || "document") as MaterialEvidencePackRef["kind"],
+        }
+      : undefined;
+  const bindings: MaterialBindingSummary[] | undefined = Array.isArray(raw.bindings)
+    ? raw.bindings
+        .filter(isRecord)
+        .slice(0, 8)
+        .map((b) => ({
+          pointer: text(b.pointer, 160),
+          status: text(b.status, 40),
+          evidenceIds: stringList(b.evidenceIds, 12, 80),
+          probeIds: stringList(b.probeIds, 12, 80),
+        }))
+        .filter((b) => b.pointer)
+    : undefined;
   return {
     ...(raw as unknown as MaterialItem),
     id: text(raw.id, 40),
@@ -1323,9 +1466,19 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
     title,
     source: text(raw.source, 160),
     url: text(raw.url, 600),
+    ...(raw.landingUrl ? { landingUrl: text(raw.landingUrl, 600) } : {}),
     needsUpload: !!raw.needsUpload,
     status,
     reason: text(raw.reason, 240),
+    ...(levelTag ? { levelTag } : {}),
+    ...(targetIds?.length ? { targetIds } : {}),
+    ...(typeof raw.hasSolutions === "boolean" ? { hasSolutions: raw.hasSolutions } : {}),
+    ...(raw.probeStatus ? { probeStatus: text(raw.probeStatus, 40) } : {}),
+    ...(raw.probeDetail ? { probeDetail: text(raw.probeDetail, 300) } : {}),
+    ...(raw.assetId ? { assetId: text(raw.assetId, 120) } : {}),
+    ...(raw.tocDigest ? { tocDigest: text(raw.tocDigest, 400) } : {}),
+    ...(evidencePack ? { evidencePack } : {}),
+    ...(bindings?.length ? { bindings } : {}),
     excerpt: typeof raw.excerpt === "string" ? raw.excerpt.slice(0, MAX_MATERIAL_EXCERPT) : "",
     excerptChars: Number.isFinite(Number(raw.excerptChars))
       ? Math.max(0, Number(raw.excerptChars))

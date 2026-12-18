@@ -1,47 +1,62 @@
 /**
- * 课程台的进程内群研适配层。
+ * 课程台 Swarm v2 契约适配层（54a §3）。
  *
- * 不经过 :3001 HTTP 回环，也不读 demo 的验证账号密码：直接复用控制面注入的
- * SwarmService / KernelService / Database，在账户上下文里建研究档、派 run、
- * 读快照。确认计划前必须回查 kernel 事件流，只有负责人最新动作是 turn/end、
- * run 仍在 awaiting_confirm 且版本匹配时才放行；同一版本互斥。
- *
- * 规范化只读取原 run 的 report / claims / evidence，逐条按证据 URL 白名单过滤；
- * 截断或无有效证据时保留 runId 并给出明确错误，重试仍只处理原 run。
+ * 废弃旧版 NUDGE_PROMPT 硬催与自由文本二次 LLM 规范化：
+ * - 立项建库（discovery）、02 复检深挖（audit）、03/04 单缺口补件（supplement）
+ *   全部签发 SwarmContract v2（version: 2, interactionPolicy: "autonomous"），
+ *   通过控制面 dispatchDelegation（与 POST /v1/delegations 同一路径）入队并唤醒 SwarmDriver。
+ * - 轮询只读投影 SwarmSnapshot 的 GapMatrix / archiveState / ContractResult，
+ *   发布后直接消费 ContractResult.data、bindings 与 EvidencePackManifest 入库，
+ *   记录 assetId / landingUrl / probeStatus / tocDigest / levelTag / evidencePack。
  */
-import type pg from "pg";
-import type { SwarmSnapshot } from "@reinlab/contracts";
+import { randomUUID } from "node:crypto";
+import type {
+  Cell,
+  ContractResult,
+  EvidencePackItem,
+  EvidencePackManifest,
+  JsonSchema,
+  SwarmAssetKind,
+  SwarmContract,
+  SwarmJson,
+  SwarmSnapshot,
+} from "@reinlab/contracts";
 import { ApiFailure } from "../api/errors";
-import { MIN_MINUTES, MIN_ROUNDS } from "../swarm/service";
 import type { Database } from "../db/database";
 import { createDossier } from "../dossier/service";
-import type { KernelService } from "../kernel/service";
-import type { ModelService } from "./models";
+import { readManifest as defaultReadManifest } from "../swarm/archive";
+import { validateSwarmContract } from "../swarm/contract";
+import { dispatchDelegation } from "../swarm/delegation";
+import type { SwarmDriver } from "../swarm/driver";
+import type { SwarmService } from "../swarm/service";
 import type { CurriculumStore } from "./store";
 import { toPublicView } from "./store";
+import { intakeBrief } from "./learning";
 import {
   isHttpUrl,
   isRecord,
   nowIso,
   stringList,
   text,
+  type CurriculumGapKind,
+  type CurriculumNode,
   type CurriculumProject,
   type CurriculumPublicView,
+  type Difficulty,
+  type KnownPitfallItem,
+  type MaterialBindingSummary,
+  type MaterialEvidencePackRef,
   type MaterialItem,
   type MaterialStatus,
   type MaterialType,
+  type ModuleAlignmentItem,
+  type ScoutGapItem,
   type ScoutPerspective,
   type ScoutReportSummary,
   type ScoutState,
   type ScoutSwarmState,
-  type SearchContract,
+  type SyllabusEntry,
 } from "./types";
-import { intakeBrief } from "./learning";
-
-const NORMALIZE_MAX_TOKENS = 24_576;
-const CLARIFY_NUDGE_LIMIT = 2;
-const CLARIFY_NUDGE_AFTER_MS = 25_000;
-const CLARIFY_NUDGE_GAP_MS = 50_000;
 
 const TERMINAL_STATES = new Set([
   "done",
@@ -62,42 +77,62 @@ const ACTIVE_STATES = new Set([
   "awaiting_review",
 ]);
 
-const MATERIAL_TYPES: MaterialType[] = [
+const VALID_MATERIAL_TYPES = new Set<MaterialType>([
   "syllabus",
   "textbook",
   "video",
   "github",
   "corpus",
   "exam_archive",
-];
-const NORMALIZE_TYPES = new Set<MaterialType>([
-  "syllabus",
-  "textbook",
-  "video",
-  "github",
-  "corpus",
 ]);
 
-const NUDGE_PROMPT =
-  "需求已在课程台全部澄清完毕，请不要再追问，现在立刻调用计划工具提交结构化研究计划，我们马上确认放行开始多路检索。";
 const FINISH_TEXT =
-  "已有足够的名校 Syllabus 与核心学习材料，请立刻收尾并产出最终报告。";
+  "已收集足够的结构化课程材料与核验结果，请按契约 deliverySchema 立即收尾并发布最终 Evidence Pack。";
 
-const NORMALIZE_SYSTEM = `你是 ReinLab 课程台的「材料池规范化」编辑。你会收到 ReinLab 真实群研的产出：研究报告（report）、结论（claims）、证据（evidence，含来源标题与 URL）。
-任务：把它们规范化为课程搭建所需的名校大纲与权威材料池，并从课程设计、学科专家、学习者三个视角给出综合判断。
-硬规则：
-- 所有 url 必须逐字来自给出的「证据来源 URL」列表，绝不编造、改写或补全链接；找不到对应证据的条目 url 留空字符串。
-- syllabi 只从确实是课程页/大纲/讲义的证据提炼；modules 依据证据与结论写 4–8 个核心模块，不确定就少写。
-- 经典教材若证据中没有合法可读全文链接，type=textbook、needsUpload=true、status="need_upload"，url 可填证据中的出版社/课程页链接或留空，source 写作者/出版社。
-- materials 6–16 条，type 只能是 syllabus|textbook|video|github|corpus；与目标明显无关或质量差的标 status="dropped" 并写 reason。
-只输出 JSON：{"summary":"综合结论（中文，3–5 句）","perspectives":[{"name":"课程设计","note":""},{"name":"学科专家","note":""},{"name":"学习者","note":""}],"syllabi":[{"university":"","course":"","modules":[],"url":""}],"materials":[{"type":"","title":"","source":"","url":"","needsUpload":false,"status":"kept","reason":""}]}`;
+export type CurriculumSwarmMode = "discovery" | "audit" | "supplement";
+
+export interface AuditMaterialsInput {
+  materialIds?: string[];
+  force?: boolean;
+}
+
+export interface SupplementGapInput {
+  targetId: string;
+  gapKind: CurriculumGapKind;
+  label?: string;
+  reason?: string;
+  force?: boolean;
+}
+
+export interface DispatchedDelegationOutcome {
+  delegationId: string;
+  researchDossierId: string;
+  runId: string;
+}
 
 export interface CurriculumSwarmOptions {
   db: Database;
-  swarm: import("../swarm/service").SwarmService;
-  kernel: KernelService;
-  models: ModelService;
+  swarm: SwarmService;
   store: CurriculumStore;
+  /** 可选持久驱动（或延迟 getter，规避 main.ts 初始化顺序）。 */
+  driver?: SwarmDriver | (() => SwarmDriver | undefined);
+  /** 可选覆盖 Evidence Pack manifest 读取器（单测用）。 */
+  readManifest?: (key: {
+    account: string;
+    runId: string;
+    version: number;
+  }) => Promise<EvidencePackManifest>;
+  /** 可选覆盖委托签发器（单测可断言发送给 POST /v1/delegations 的完整契约载荷）。 */
+  dispatchContract?: (input: {
+    accountId: string;
+    dossierId: string;
+    question: string;
+    background?: string;
+    expected?: string;
+    constraints?: string;
+    contract: SwarmContract;
+    idempotencyKey: string;
+  }) => Promise<DispatchedDelegationOutcome>;
   /** 后台轮询开关；默认开启，测试可关掉。 */
   background?: boolean;
   pollDelayMs?: number;
@@ -109,46 +144,541 @@ interface ScoutBinding {
   runId: string;
 }
 
-type NormalizedMaterial = Omit<MaterialItem, "id"> & { id?: string };
+const DIMENSION_LABELS: Record<string, string> = {
+  syllabi: "名校公开课程大纲与章节结构",
+  core_texts: "核心教材与讲义（含 L1/L2/L3 分层）",
+  video_lectures: "公开课视频与时间码字幕",
+  code_corpus: "开源实战代码仓或在线语料",
+  exam_archive: "真实试题与解析库",
+  pedagogy_pitfalls: "章节对齐表与经典迷思清单",
+  link_audit: "材料链接存活与 1-hop 直链深挖",
+  missing_prereq: "先修入门教材与过渡讲义",
+  missing_pdf: "可下载直链 PDF 教材或讲义",
+  missing_code: "可验证开源实战 GitHub 仓库",
+  missing_exam: "真实历年试题与解析",
+  missing_video: "带时间码字幕的公开课视频",
+};
 
-function contractSummary(project: CurriculumProject): string {
-  const contract = project.searchContract;
-  return [
-    `学习主题：${project.subject}`,
-    contract.goal && `目标：${contract.goal}`,
-    contract.background && `学习者基础：${contract.background}`,
-    contract.constraints && `约束：${contract.constraints}`,
-    contract.targetUniversities.length &&
-      `优先院校：${contract.targetUniversities.join("、")}`,
-    contract.materialTypes.length &&
-      `材料类型：${contract.materialTypes.join("、")}`,
-  ]
-    .filter(Boolean)
-    .join("\n")
-    .slice(0, 2_000);
+/** 54a §3 课程台统一 deliverySchema（Ajv strict 合法）。 */
+export function curriculumDeliverySchema(): JsonSchema {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["summary", "materials"],
+    properties: {
+      summary: { type: "string", minLength: 1, maxLength: 2000 },
+      perspectives: {
+        type: "array",
+        maxItems: 5,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "note"],
+          properties: {
+            name: { type: "string", minLength: 1, maxLength: 40 },
+            note: { type: "string", minLength: 1, maxLength: 800 },
+          },
+        },
+      },
+      syllabi: {
+        type: "array",
+        maxItems: 12,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["university", "course", "modules", "url"],
+          properties: {
+            university: { type: "string", maxLength: 120 },
+            course: { type: "string", minLength: 1, maxLength: 200 },
+            modules: {
+              type: "array",
+              maxItems: 16,
+              items: { type: "string", maxLength: 160 },
+            },
+            url: { type: "string", maxLength: 800 },
+          },
+        },
+      },
+      materials: {
+        type: "array",
+        maxItems: 32,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["tempKey", "type", "title", "source", "url", "status"],
+          properties: {
+            tempKey: { type: "string", minLength: 1, maxLength: 60 },
+            type: {
+              type: "string",
+              enum: [
+                "syllabus",
+                "textbook",
+                "video",
+                "github",
+                "corpus",
+                "exam_archive",
+              ],
+            },
+            title: { type: "string", minLength: 1, maxLength: 240 },
+            source: { type: "string", maxLength: 200 },
+            url: { type: "string", maxLength: 800 },
+            landingUrl: { type: "string", maxLength: 800 },
+            status: { type: "string", enum: ["kept", "need_upload", "dropped"] },
+            needsUpload: { type: "boolean" },
+            reason: { type: "string", maxLength: 400 },
+            levelTag: { type: "string", enum: ["L1", "L2", "L3"] },
+            targetIds: {
+              type: "array",
+              maxItems: 12,
+              items: { type: "string", maxLength: 80 },
+            },
+            hasSolutions: { type: "boolean" },
+            probeStatus: { type: "string", maxLength: 40 },
+            probeDetail: { type: "string", maxLength: 300 },
+            assetId: { type: "string", maxLength: 120 },
+            tocDigest: { type: "string", maxLength: 400 },
+          },
+        },
+      },
+      moduleAlignment: {
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["moduleTitle", "materialKeys"],
+          properties: {
+            moduleTitle: { type: "string", minLength: 1, maxLength: 160 },
+            levelTag: { type: "string", enum: ["L1", "L2", "L3"] },
+            materialKeys: {
+              type: "array",
+              maxItems: 12,
+              items: { type: "string", maxLength: 60 },
+            },
+            notes: { type: "string", maxLength: 400 },
+          },
+        },
+      },
+      knownPitfalls: {
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["topic", "misconception"],
+          properties: {
+            topic: { type: "string", minLength: 1, maxLength: 120 },
+            misconception: { type: "string", minLength: 1, maxLength: 400 },
+            levelTag: { type: "string", enum: ["L1", "L2", "L3"] },
+          },
+        },
+      },
+    },
+  };
 }
 
-function swarmQuery(project: CurriculumProject): string {
-  const contract: SearchContract = project.searchContract;
-  return [
-    `为「${project.subject}」搭建大学级系统课程，检索并核实权威学习材料。`,
-    `1) 名校公开课程大纲（Syllabus）${
-      contract.targetUniversities.length
-        ? `，优先：${contract.targetUniversities.join("、")}`
-        : ""
-    }：课程名、院校、核心模块、课程页链接；`,
-    "2) 经典教材（作者/出版社，若有合法公开全文给出链接）；3) 高质量课程视频/播放列表；4) 相关 GitHub 仓库或公开语料。",
-    `学习目标：${contract.goal}`,
-    contract.background && `学习者基础：${contract.background}`,
-    project.intake && `开课学习者画像（检索难度与范围必须对齐；摸底为「不会」的先修要补充入门材料）：\n${intakeBrief(project.intake)}`,
-    contract.constraints && `约束：${contract.constraints}`,
-    contract.queries.length &&
-      `参考检索式：\n- ${contract.queries.join("\n- ")}`,
-    "重要：需求已在课程台全部澄清确认完毕，请不要再向用户追问澄清，直接提交结构化研究计划供放行，并展开多路真实检索。每条结论都必须附真实可访问的来源链接，不得编造。",
+function projectContextJson(project: CurriculumProject): { [key: string]: SwarmJson } {
+  const c = project.searchContract;
+  return {
+    dossierId: project.id,
+    subject: project.subject,
+    depth: c.depth,
+    pathBias: c.pathBias,
+    goal: c.goal,
+    background: c.background,
+    constraints: c.constraints,
+    targetUniversities: c.targetUniversities,
+    materialTypes: c.materialTypes,
+    queries: c.queries,
+    ...(project.intake
+      ? {
+          intake: {
+            mode: project.intake.mode,
+            motivation: project.intake.motivation,
+            currentLevel: project.intake.currentLevel,
+            targetLevel: project.intake.targetLevel,
+            themeScope: project.intake.themeScope,
+            timeBudget: project.intake.timeBudget,
+            missingProbes: project.intake.probes
+              .filter((p) => p.verdict !== "solid")
+              .map((p) => `${p.q} (${p.verdict})`),
+          },
+        }
+      : {}),
+  };
+}
+
+/** 场景 1：立项建库（curriculum.discovery，mode: "discovery"）。 */
+export function buildDiscoveryContract(project: CurriculumProject): SwarmContract {
+  const subject = text(project.subject, 120) || "课程";
+  const c = project.searchContract;
+  const themeScopes = (project.intake?.themeScope ?? [])
+    .map((s) => text(s, 80))
+    .filter(Boolean)
+    .slice(0, 4);
+  const targets =
+    themeScopes.length >= 2
+      ? themeScopes.map((scope, index) => ({
+          targetId: `theme-${index + 1}`,
+          label: scope,
+          context: {
+            scope,
+            subject,
+            depth: c.depth,
+            pathBias: c.pathBias,
+          },
+        }))
+      : undefined;
+
+  const question = [
+    `为「${subject}」构建大学级系统课程材料库（curriculum.discovery）。`,
+    `需覆盖：1) 名校公开大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威高校"}）；2) 核心教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 带字幕公开课视频；4) 开源 GitHub 代码仓或语料；5) exam_archive 人类社会真实试题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与学科经典迷思清单（knownPitfalls）。`,
+    c.goal && `学习目标：${c.goal}`,
+    project.intake && `学习者画像：\n${intakeBrief(project.intake)}`,
   ]
     .filter(Boolean)
     .join("\n")
-    .slice(0, 4_000);
+    .slice(0, 1_900);
+
+  const raw: SwarmContract = {
+    version: 2,
+    question,
+    context: projectContextJson(project),
+    mode: "discovery",
+    interactionPolicy: "autonomous",
+    ...(targets ? { targets } : {}),
+    coverageDimensions: [
+      { id: "syllabi", label: DIMENSION_LABELS.syllabi, minVerified: 1 },
+      { id: "core_texts", label: DIMENSION_LABELS.core_texts, minVerified: 1 },
+      { id: "video_lectures", label: DIMENSION_LABELS.video_lectures, minVerified: 1 },
+      { id: "code_corpus", label: DIMENSION_LABELS.code_corpus, minVerified: 1 },
+      { id: "exam_archive", label: DIMENSION_LABELS.exam_archive, minVerified: 1 },
+      { id: "pedagogy_pitfalls", label: DIMENSION_LABELS.pedagogy_pitfalls, minVerified: 1 },
+    ],
+    assetRequirements: [
+      {
+        id: "req_pdf_textbook",
+        kind: "direct_pdf",
+        minCount: 1,
+        maxCount: 6,
+        dimensionId: "core_texts",
+        tag: "textbook",
+      },
+      {
+        id: "req_web_syllabus",
+        kind: "readable_webpage",
+        minCount: 1,
+        maxCount: 6,
+        dimensionId: "syllabi",
+        minChars: 800,
+        tag: "syllabus",
+      },
+      {
+        id: "req_video_course",
+        kind: "captioned_video",
+        minCount: 1,
+        maxCount: 4,
+        dimensionId: "video_lectures",
+        requireCaptions: true,
+        tag: "lecture",
+      },
+      {
+        id: "req_git_repo",
+        kind: "git_repo",
+        minCount: 1,
+        maxCount: 4,
+        dimensionId: "code_corpus",
+        tag: "repo",
+      },
+      {
+        id: "req_exam_archive",
+        kind: "readable_webpage",
+        minCount: 1,
+        maxCount: 4,
+        dimensionId: "exam_archive",
+        minChars: 800,
+        tag: "exam_archive",
+      },
+    ],
+    budget: { rounds: 4, minutes: 20, maxConcurrent: 4, maxCny: 6 },
+    deliverySchema: curriculumDeliverySchema(),
+  };
+  return validateSwarmContract(raw);
+}
+
+/** 场景 2：02 材料复检与 1-hop 深挖（curriculum.audit，mode: "audit"）。 */
+export function buildAuditContract(
+  project: CurriculumProject,
+  materialIds?: string[],
+): SwarmContract {
+  const wanted = materialIds?.length ? new Set(materialIds) : null;
+  const selected = project.materials
+    .filter((m) => !m.uploaded && m.status !== "dropped")
+    .filter((m) => !wanted || wanted.has(m.id))
+    .slice(0, 8);
+  if (!selected.length) {
+    throw new ApiFailure("NO_MATERIALS_TO_AUDIT", 400, "没有可复检的公开材料。");
+  }
+  const hasPdfLike = selected.some((m) =>
+    ["textbook", "exam_archive", "syllabus"].includes(m.type),
+  );
+  const hasRepo = selected.some((m) => m.type === "github");
+  const hasVideo = selected.some((m) => m.type === "video");
+
+  const assetRequirements: SwarmContract["assetRequirements"] = [];
+  if (hasPdfLike) {
+    assetRequirements.push({
+      id: "audit_direct_pdf",
+      kind: "direct_pdf",
+      minCount: 1,
+      maxCount: Math.max(1, selected.length),
+      dimensionId: "link_audit",
+      tag: "audit_pdf",
+    });
+  }
+  assetRequirements.push({
+    id: "audit_webpage",
+    kind: "readable_webpage",
+    minCount: 1,
+    maxCount: Math.max(1, selected.length),
+    dimensionId: "link_audit",
+    minChars: 800,
+    tag: "audit_web",
+  });
+  if (hasRepo) {
+    assetRequirements.push({
+      id: "audit_git_repo",
+      kind: "git_repo",
+      minCount: 1,
+      maxCount: Math.max(1, selected.length),
+      dimensionId: "link_audit",
+      tag: "audit_repo",
+    });
+  }
+  if (hasVideo) {
+    assetRequirements.push({
+      id: "audit_video",
+      kind: "captioned_video",
+      minCount: 1,
+      maxCount: Math.max(1, selected.length),
+      dimensionId: "link_audit",
+      requireCaptions: true,
+      tag: "audit_video",
+    });
+  }
+
+  const raw: SwarmContract = {
+    version: 2,
+    question: `复检「${text(project.subject, 100) || "课程"}」的 ${selected.length} 份藏书材料（curriculum.audit）：核验链接存活、对教材着陆页做 1-hop 深挖直链 PDF（保留 landingUrl）、规范化 GitHub 仓库为 owner/repo、无法合法公开全文的标 need_upload 并说明原因。`,
+    context: {
+      ...projectContextJson(project),
+      auditMaterialIds: selected.map((m) => m.id),
+    },
+    mode: "audit",
+    interactionPolicy: "autonomous",
+    targets: selected.map((m) => ({
+      targetId: m.id,
+      label: m.title,
+      context: {
+        materialId: m.id,
+        type: m.type,
+        url: m.url,
+        landingUrl: m.landingUrl ?? "",
+        source: m.source,
+        status: m.status,
+        needsUpload: m.needsUpload,
+      },
+      requiredDimensions: ["link_audit"],
+    })),
+    coverageDimensions: [
+      { id: "link_audit", label: DIMENSION_LABELS.link_audit, minVerified: 1 },
+    ],
+    assetRequirements,
+    budget: { rounds: 2, minutes: 10, maxConcurrent: 3, maxCny: 2.5 },
+    deliverySchema: curriculumDeliverySchema(),
+  };
+  return validateSwarmContract(raw);
+}
+
+/** 场景 3：02/03/04 单单元或单缺口补件（curriculum.supplement，mode: "supplement"）。 */
+export function buildSupplementContract(
+  project: CurriculumProject,
+  input: SupplementGapInput,
+): SwarmContract {
+  const targetId = text(input.targetId, 80);
+  if (!targetId || targetId === "__global__") {
+    throw new ApiFailure("INVALID_SUPPLEMENT_TARGET", 400, "缺少有效的补件目标 targetId。");
+  }
+  const gapKind = input.gapKind;
+  const node: CurriculumNode | undefined = project.nodes.find((n) => n.id === targetId);
+  const label =
+    text(input.label, 160) ||
+    (node ? `${node.id} · ${node.title}` : `${targetId} · ${DIMENSION_LABELS[gapKind] ?? gapKind}`);
+  const dimId = gapKind;
+  const dimLabel = DIMENSION_LABELS[gapKind] ?? "定向缺口补件";
+
+  const assetRequirements: SwarmContract["assetRequirements"] = [];
+  if (gapKind === "missing_pdf") {
+    assetRequirements.push(
+      {
+        id: "supp_pdf",
+        kind: "direct_pdf",
+        minCount: 1,
+        maxCount: 3,
+        dimensionId: dimId,
+        tag: "textbook",
+      },
+      {
+        id: "supp_web_notes",
+        kind: "readable_webpage",
+        minCount: 1,
+        maxCount: 3,
+        dimensionId: dimId,
+        minChars: 800,
+        tag: "notes",
+      },
+    );
+  } else if (gapKind === "missing_code") {
+    assetRequirements.push({
+      id: "supp_repo",
+      kind: "git_repo",
+      minCount: 1,
+      maxCount: 3,
+      dimensionId: dimId,
+      tag: "repo",
+    });
+  } else if (gapKind === "missing_video") {
+    assetRequirements.push({
+      id: "supp_video",
+      kind: "captioned_video",
+      minCount: 1,
+      maxCount: 3,
+      dimensionId: dimId,
+      requireCaptions: true,
+      tag: "lecture",
+    });
+  } else if (gapKind === "missing_exam") {
+    assetRequirements.push(
+      {
+        id: "supp_exam_web",
+        kind: "readable_webpage",
+        minCount: 1,
+        maxCount: 3,
+        dimensionId: dimId,
+        minChars: 800,
+        tag: "exam_archive",
+      },
+      {
+        id: "supp_exam_pdf",
+        kind: "direct_pdf",
+        minCount: 1,
+        maxCount: 2,
+        dimensionId: dimId,
+        tag: "exam_archive",
+      },
+    );
+  } else {
+    // missing_prereq
+    assetRequirements.push(
+      {
+        id: "supp_prereq_web",
+        kind: "readable_webpage",
+        minCount: 1,
+        maxCount: 3,
+        dimensionId: dimId,
+        minChars: 800,
+        tag: "prereq",
+      },
+      {
+        id: "supp_prereq_pdf",
+        kind: "direct_pdf",
+        minCount: 1,
+        maxCount: 2,
+        dimensionId: dimId,
+        tag: "prereq",
+      },
+    );
+  }
+
+  const existingUrls = project.materials
+    .filter((m) => m.status === "kept" && m.url)
+    .map((m) => m.url)
+    .slice(0, 20);
+
+  const raw: SwarmContract = {
+    version: 2,
+    question: [
+      `为「${text(project.subject, 100) || "课程"}」的目标「${label}」执行单缺口补件（curriculum.supplement，gapKind=${gapKind}）。`,
+      input.reason ? `缺口说明：${text(input.reason, 400)}` : `定向补充：${dimLabel}。`,
+      "请避免重复现有链接，优先返回可验证直链与完整正文/目录/字幕/源码快照，并在 materials[*].targetIds 中写明目标 ID。",
+    ].join("\n"),
+    context: {
+      ...projectContextJson(project),
+      gapKind,
+      targetId,
+      existingUrls,
+      ...(node
+        ? {
+            node: {
+              id: node.id,
+              title: node.title,
+              summary: node.summary,
+              objectives: node.objectives,
+              boundMaterials: node.boundMaterials,
+            },
+          }
+        : {}),
+    },
+    mode: "supplement",
+    interactionPolicy: "autonomous",
+    targets: [
+      {
+        targetId,
+        label,
+        context: {
+          gapKind,
+          ...(input.reason ? { reason: text(input.reason, 400) } : {}),
+          ...(node
+            ? {
+                nodeTitle: node.title,
+                objectives: node.objectives,
+              }
+            : {}),
+        },
+        requiredDimensions: [dimId],
+      },
+    ],
+    coverageDimensions: [{ id: dimId, label: dimLabel, minVerified: 1 }],
+    assetRequirements,
+    budget: { rounds: 2, minutes: 10, maxConcurrent: 2, maxCny: 2.5 },
+    deliverySchema: curriculumDeliverySchema(),
+  };
+  return validateSwarmContract(raw);
+}
+
+function suggestGapKind(dimensionId: string): CurriculumGapKind {
+  if (dimensionId === "exam_archive" || dimensionId === "missing_exam")
+    return "missing_exam";
+  if (dimensionId === "code_corpus" || dimensionId === "missing_code")
+    return "missing_code";
+  if (dimensionId === "video_lectures" || dimensionId === "missing_video")
+    return "missing_video";
+  if (dimensionId === "missing_prereq") return "missing_prereq";
+  return "missing_pdf";
+}
+
+function projectGaps(cells: Cell[] | undefined): ScoutGapItem[] {
+  if (!Array.isArray(cells)) return [];
+  return cells.map((cell) => ({
+    targetId: cell.targetId ?? null,
+    dimensionId: text(cell.dimensionId, 80),
+    dimensionLabel: DIMENSION_LABELS[cell.dimensionId] ?? text(cell.dimensionId, 80),
+    required: Math.max(0, Number(cell.required) || 0),
+    verified: Math.max(0, Number(cell.verified) || 0),
+    state: cell.state,
+    reasons: stringList(cell.reasons, 6, 200),
+    suggestedGapKind: suggestGapKind(cell.dimensionId),
+  }));
 }
 
 function errorText(error: unknown, max = 400): string {
@@ -163,9 +693,14 @@ function swarmStats(
   researchDossierId: string,
 ): ScoutSwarmState {
   const at = nowIso();
+  const cr = snapshot.contractResult;
+  const gm = snapshot.gapMatrix;
   return {
     dossierId: researchDossierId,
     runId: snapshot.run.id,
+    ...(previous?.delegationId ? { delegationId: previous.delegationId } : {}),
+    driverVersion: snapshot.run.driverVersion ?? previous?.driverVersion ?? 2,
+    ...(previous?.mode ? { mode: previous.mode } : {}),
     state: snapshot.run.state,
     phase: snapshot.run.phase,
     round: snapshot.run.round,
@@ -173,23 +708,25 @@ function swarmStats(
     claimsCount: snapshot.claims.length,
     evidenceCount: snapshot.evidence.length,
     reportState: snapshot.report?.state ?? "",
-    confirmedPlanVersion: previous?.confirmedPlanVersion ?? 0,
+    ...(snapshot.archiveState ? { archiveState: snapshot.archiveState } : {}),
+    ...(cr ? { evidencePackVersion: cr.version, evidencePackRef: cr.evidencePackRef } : {}),
+    ...(gm
+      ? {
+          targetsExamined: gm.targetsExamined,
+          targetsMet: gm.targetsMet,
+          targetsTotal: gm.targetsTotal,
+        }
+      : {}),
+    confirmedPlanVersion: snapshot.plan?.version ?? previous?.confirmedPlanVersion ?? 0,
     finishRequested: previous?.finishRequested ?? false,
     startedAt: previous?.startedAt ?? snapshot.run.startedAt ?? at,
     updatedAt: at,
     error: "",
-    ...(previous?.clarifyNudges !== undefined
-      ? { clarifyNudges: previous.clarifyNudges }
-      : {}),
-    ...(previous?.lastNudgeAt ? { lastNudgeAt: previous.lastNudgeAt } : {}),
-    ...(previous?.wakeCount !== undefined ? { wakeCount: previous.wakeCount } : {}),
     ...(previous?.finishedAt ? { finishedAt: previous.finishedAt } : {}),
   };
 }
 
-function reportSummary(
-  report: SwarmSnapshot["report"],
-): ScoutReportSummary | null {
+function reportSummary(report: SwarmSnapshot["report"]): ScoutReportSummary | null {
   if (!report) return null;
   return {
     state: text(report.state, 40),
@@ -208,32 +745,195 @@ function reportSummary(
   };
 }
 
-function evidenceUrls(snapshot: SwarmSnapshot): Set<string> {
-  const known = new Set<string>();
-  for (const evidence of snapshot.evidence) {
-    const ref = text(evidence?.source?.ref, 600);
-    if (isHttpUrl(ref)) known.add(ref);
+function summarizeTocDigest(item: EvidencePackItem | null): string {
+  if (!item) return "";
+  const m = item.measurements ?? {};
+  if (Array.isArray(m.toc) && m.toc.length) {
+    const titles = (m.toc as unknown[])
+      .map((entry) => (isRecord(entry) ? text(entry.title, 60) : ""))
+      .filter(Boolean)
+      .slice(0, 5);
+    const pages = typeof m.pages === "number" ? `${m.pages}页 · ` : "";
+    if (titles.length) return text(`${pages}${titles.join(" / ")}`, 360);
   }
-  for (const source of snapshot.report?.sources ?? []) {
-    const url = text(source, 600);
-    if (isHttpUrl(url)) known.add(url);
+  if (Array.isArray(m.headings) && m.headings.length) {
+    const titles = (m.headings as unknown[])
+      .map((entry) => (isRecord(entry) ? text(entry.title, 60) : ""))
+      .filter(Boolean)
+      .slice(0, 5);
+    if (titles.length) return text(titles.join(" / "), 360);
   }
-  return known;
+  if (typeof m.canonicalRepo === "string" && m.canonicalRepo) {
+    const count = typeof m.sourceFileCount === "number" ? `（${m.sourceFileCount} 源码文件）` : "";
+    return text(`${m.canonicalRepo}${count}`, 200);
+  }
+  if (typeof m.cueCount === "number" && m.cueCount > 0) {
+    return `时间码字幕 ${m.cueCount} 段`;
+  }
+  return "";
 }
 
-/**
- * 课程台的群研服务。
- */
+function normUrl(raw: unknown): string {
+  const s = text(raw, 800);
+  if (!isHttpUrl(s)) return "";
+  return s.replace(/\/+$/, "");
+}
+
+function matchManifestItem(
+  manifest: EvidencePackManifest | null,
+  candidate: {
+    assetId?: string;
+    url?: string;
+    landingUrl?: string;
+    bindings: MaterialBindingSummary[];
+  },
+): EvidencePackItem | null {
+  if (!manifest?.items?.length) return null;
+  const items = manifest.items;
+  if (candidate.assetId) {
+    const exact = items.find(
+      (i) => i.itemId === candidate.assetId || i.sha256 === candidate.assetId || i.probeId === candidate.assetId,
+    );
+    if (exact) return exact;
+  }
+  const probeIds = new Set(candidate.bindings.flatMap((b) => b.probeIds));
+  if (probeIds.size) {
+    const byProbe = items.find((i) => i.probeId && probeIds.has(i.probeId));
+    if (byProbe) return byProbe;
+  }
+  const evidenceIds = new Set(candidate.bindings.flatMap((b) => b.evidenceIds));
+  if (evidenceIds.size) {
+    const byEvidence = items.find((i) => i.evidenceId && evidenceIds.has(i.evidenceId));
+    if (byEvidence) return byEvidence;
+  }
+  const urlNorm = normUrl(candidate.url);
+  if (urlNorm) {
+    const byUrl = items.find(
+      (i) =>
+        normUrl(i.finalUrl) === urlNorm ||
+        normUrl(i.sourceUrl) === urlNorm ||
+        normUrl(i.landingUrl) === urlNorm,
+    );
+    if (byUrl) return byUrl;
+  }
+  const landingNorm = normUrl(candidate.landingUrl);
+  if (landingNorm) {
+    const byLanding = items.find(
+      (i) => normUrl(i.landingUrl) === landingNorm || normUrl(i.sourceUrl) === landingNorm,
+    );
+    if (byLanding) return byLanding;
+  }
+  return null;
+}
+
+function parseMaterialFromDelivery(
+  raw: Record<string, unknown>,
+  index: number,
+  contractResult: ContractResult,
+  manifest: EvidencePackManifest | null,
+): MaterialItem | null {
+  const title = text(raw.title, 200);
+  if (!title) return null;
+  const type = VALID_MATERIAL_TYPES.has(raw.type as MaterialType)
+    ? (raw.type as MaterialType)
+    : "corpus";
+  const pointerPrefix = `/materials/${index}`;
+  const bindings: MaterialBindingSummary[] = (contractResult.bindings ?? [])
+    .filter(
+      (b) => b.pointer === pointerPrefix || b.pointer.startsWith(`${pointerPrefix}/`),
+    )
+    .slice(0, 8)
+    .map((b) => ({
+      pointer: text(b.pointer, 160),
+      status: text(b.status, 40),
+      evidenceIds: stringList(b.evidenceIds, 12, 80),
+      probeIds: stringList(b.probeIds, 12, 80),
+    }));
+
+  const rawUrl = text(raw.url, 600);
+  const rawLanding = text(raw.landingUrl, 600);
+  const rawAssetId = text(raw.assetId, 120);
+  const matched = matchManifestItem(manifest, {
+    assetId: rawAssetId || undefined,
+    url: rawUrl || undefined,
+    landingUrl: rawLanding || undefined,
+    bindings,
+  });
+
+  const url = isHttpUrl(rawUrl)
+    ? rawUrl
+    : matched?.finalUrl && isHttpUrl(matched.finalUrl)
+      ? matched.finalUrl
+      : matched?.sourceUrl && isHttpUrl(matched.sourceUrl)
+        ? matched.sourceUrl
+        : "";
+  const landingUrl = isHttpUrl(rawLanding)
+    ? rawLanding
+    : matched?.landingUrl && isHttpUrl(matched.landingUrl)
+      ? matched.landingUrl
+      : undefined;
+
+  let status: MaterialStatus = ["kept", "need_upload", "dropped"].includes(
+    text(raw.status, 20),
+  )
+    ? (raw.status as MaterialStatus)
+    : "kept";
+  const needsUpload = !!raw.needsUpload || status === "need_upload";
+  if (needsUpload && status === "kept") status = "need_upload";
+  if (!url && !needsUpload) return null;
+
+  const levelTag = ["L1", "L2", "L3"].includes(text(raw.levelTag, 4))
+    ? (text(raw.levelTag, 4) as Difficulty)
+    : undefined;
+  const targetIds = stringList(raw.targetIds, 12, 80);
+  const assetId = rawAssetId || matched?.itemId || undefined;
+  const probeStatus =
+    text(raw.probeStatus, 40) ||
+    (matched ? "passed" : bindings.some((b) => b.status === "verified") ? "verified" : needsUpload ? "need_upload" : undefined);
+  const tocDigest = text(raw.tocDigest, 400) || summarizeTocDigest(matched) || undefined;
+  const evidencePack: MaterialEvidencePackRef | undefined = matched
+    ? {
+        runId: contractResult.runId,
+        version: contractResult.version,
+        itemId: matched.itemId,
+        kind: matched.kind,
+      }
+    : undefined;
+
+  return {
+    id: text(raw.tempKey, 40),
+    type,
+    title,
+    source: text(raw.source, 160),
+    url,
+    ...(landingUrl ? { landingUrl } : {}),
+    needsUpload,
+    status,
+    reason: text(raw.reason, 240),
+    ...(levelTag ? { levelTag } : {}),
+    ...(targetIds.length ? { targetIds } : {}),
+    ...(typeof raw.hasSolutions === "boolean" ? { hasSolutions: raw.hasSolutions } : {}),
+    ...(probeStatus ? { probeStatus } : {}),
+    ...(raw.probeDetail ? { probeDetail: text(raw.probeDetail, 300) } : {}),
+    ...(assetId ? { assetId } : {}),
+    ...(tocDigest ? { tocDigest } : {}),
+    ...(evidencePack ? { evidencePack } : {}),
+    ...(bindings.length ? { bindings } : {}),
+    excerpt: "",
+    uploaded: false,
+  };
+}
+
+/** 课程台的 Swarm v2 群研服务。 */
 export class CurriculumSwarmService {
   private readonly options: CurriculumSwarmOptions;
   private readonly pollers = new Map<string, { timer: NodeJS.Timeout }>();
-  private readonly normalizing = new Set<string>();
-  private readonly confirming = new Set<string>();
+  private readonly applying = new Set<string>();
   private readonly now: () => Date;
   private stopped = false;
 
   constructor(options: CurriculumSwarmOptions) {
-    if (!options?.db || !options.swarm || !options.kernel || !options.models || !options.store)
+    if (!options?.db || !options.swarm || !options.store)
       throw new ApiFailure(
         "CURRICULUM_SWARM_NOT_CONFIGURED",
         503,
@@ -241,6 +941,11 @@ export class CurriculumSwarmService {
       );
     this.options = options;
     this.now = options.now ?? (() => new Date());
+  }
+
+  private resolveDriver(): SwarmDriver | undefined {
+    const d = this.options.driver;
+    return typeof d === "function" ? d() : d;
   }
 
   private async readBinding(
@@ -264,25 +969,22 @@ export class CurriculumSwarmService {
     });
   }
 
-  private async latestKernelAction(
+  private async recordBinding(
     accountId: string,
+    dossierId: string,
+    researchDossierId: string,
     runId: string,
-  ): Promise<string> {
-    return this.options.db.withAccountSnapshot(accountId, async (client) => {
-      const row = (
-        await client.query(
-          `select action from event
-            where account_id=$1 and run_id=$2
-            order by seq desc limit 1`,
-          [accountId, runId],
-        )
-      ).rows[0];
-      return text(row?.action, 80);
+  ): Promise<void> {
+    await this.options.db.withAccount(accountId, async (client) => {
+      await client.query(
+        `insert into curriculum_scout_binding
+           (account_id,curriculum_dossier_id,research_dossier_id,run_id)
+         values($1,$2,$3,$4)
+         on conflict (account_id,curriculum_dossier_id,run_id)
+         do update set research_dossier_id=excluded.research_dossier_id,updated_at=now()`,
+        [accountId, dossierId, researchDossierId, runId],
+      );
     });
-  }
-
-  private projectFrom(project: CurriculumProject): CurriculumPublicView {
-    return toPublicView(project);
   }
 
   private async snapshotOf(
@@ -290,14 +992,76 @@ export class CurriculumSwarmService {
     runId: string,
   ): Promise<SwarmSnapshot | null> {
     try {
-      return await this.options.swarm.snapshot(accountId, runId);
+      return await this.options.swarm.snapshot(accountId, runId, { readOnly: true });
     } catch {
       return null;
     }
   }
 
+  private async dispatchV2Contract(input: {
+    accountId: string;
+    dossierId: string;
+    contract: SwarmContract;
+    mode: CurriculumSwarmMode;
+    targetId?: string;
+    gapKind?: CurriculumGapKind;
+    idempotencyKey?: string;
+  }): Promise<DispatchedDelegationOutcome> {
+    const validated = validateSwarmContract(input.contract);
+    const idempotencyKey =
+      input.idempotencyKey ||
+      `curr:${input.mode}:${input.dossierId}:${input.targetId ?? "all"}:${randomUUID()}`;
+    const outcome = this.options.dispatchContract
+      ? await this.options.dispatchContract({
+          accountId: input.accountId,
+          dossierId: input.dossierId,
+          question: validated.question,
+          contract: validated,
+          idempotencyKey,
+        })
+      : await dispatchDelegation(
+          this.options.db,
+          input.accountId,
+          {
+            fromBench: "curriculum",
+            fromDossierId: input.dossierId,
+            question: validated.question,
+            contract: validated,
+            idempotencyKey,
+          },
+          {
+            createDossier: async (client, acct, dossierInput) => {
+              const dossier = await createDossier(client, acct, dossierInput, "page");
+              return { id: String(dossier.id) };
+            },
+            createRun: async (client, acct, runInput) => {
+              const created = await this.options.swarm.createRun(
+                client,
+                acct,
+                runInput.dossierId,
+                runInput.question,
+                {
+                  contract: runInput.contract ?? validated,
+                  autoPlan: true,
+                  enqueueStart: false,
+                },
+              );
+              return { runId: created.runId };
+            },
+          },
+        );
+    await this.recordBinding(
+      input.accountId,
+      input.dossierId,
+      outcome.researchDossierId,
+      outcome.runId,
+    ).catch(() => undefined);
+    await this.resolveDriver()?.tick?.().catch(() => undefined);
+    return outcome;
+  }
+
   /**
-   * 启动或取回当前委托。已有活跃 run 时绝不重复 begin，只把真实快照投影回课程。
+   * 场景 1：立项建库（mode: "discovery"）。已有活跃 run 时只投影，不重复派发。
    */
   async startScout(
     accountId: string,
@@ -311,13 +1075,12 @@ export class CurriculumSwarmService {
         400,
         "请先在 01 确认检索契约。",
       );
-    const binding = await this.readBinding(accountId, dossierId);
-    const existingRunId = binding?.runId ?? project.scout?.swarm?.runId;
 
+    const binding = await this.readBinding(accountId, dossierId);
+    const existingRunId = project.scout?.swarm?.runId ?? binding?.runId;
     if (existingRunId) {
       const snapshot = await this.snapshotOf(accountId, existingRunId);
       const active = !!snapshot && ACTIVE_STATES.has(snapshot.run.state);
-      // 已有委托时默认只投影真实快照，绝不重复 begin；只有 force 且原 run 已终态才新开。
       if (!input.force || active) {
         if (snapshot) {
           const researchId =
@@ -328,124 +1091,208 @@ export class CurriculumSwarmService {
             accountId,
             dossierId,
             (current) => {
-              if (
-                current.scout?.swarm?.runId &&
-                current.scout.swarm.runId !== existingRunId &&
-                currentIsActive(current.scout)
-              )
-                return;
               const stats = swarmStats(snapshot, current.scout?.swarm, researchId);
               if (!current.scout) {
                 current.scout = {
                   status: "running",
-                  source: "reinlab-swarm",
+                  source: "reinlab-swarm-v2",
                   at: this.now().toISOString(),
                   summary: "",
                   error: "",
                   swarm: stats,
                 };
-                return;
+              } else {
+                current.scout.swarm = stats;
+                if (!TERMINAL_STATES.has(snapshot.run.state))
+                  current.scout.status = "running";
+                current.scout.error = "";
               }
-              current.scout.swarm = stats;
-              if (current.scout.status !== "normalizing" && !TERMINAL_STATES.has(snapshot.run.state))
-                current.scout.status = "running";
-              current.scout.error = "";
+              if (snapshot.gapMatrix?.cells?.length) {
+                current.scout.gaps = projectGaps(snapshot.gapMatrix.cells);
+              }
             },
           );
           if (currentIsActive(updated.scout)) this.ensurePoller(accountId, dossierId);
-          return this.projectFrom(updated);
+          return toPublicView(updated);
         }
-        const scout = project.scout;
-        if (scout && (scout.status === "running" || scout.status === "normalizing"))
-          this.ensurePoller(accountId, dossierId);
-        return this.projectFrom(project);
+        if (currentIsActive(project.scout)) this.ensurePoller(accountId, dossierId);
+        return toPublicView(project);
       }
     }
 
-    const subject = text(project.subject, 120) || "课程";
-    const query = swarmQuery(project);
-    const title = `课程群研：${subject}`;
-    const intent = contractSummary(project);
-    const created = await this.options.db.withAccount(accountId, async (client) => {
-      const research = await createDossier(
-        client,
-        accountId,
-        { bench: "research", kind: "topic", title, intent },
-        "agent",
-      );
-      const run = await this.options.swarm.createRun(
-        client,
-        accountId,
-        research.id,
-        query,
-      );
-      await client.query(
-        `insert into curriculum_scout_binding
-           (account_id,curriculum_dossier_id,research_dossier_id,run_id)
-         values($1,$2,$3,$4)
-         on conflict (account_id,curriculum_dossier_id,run_id)
-         do update set research_dossier_id=excluded.research_dossier_id,updated_at=now()`,
-        [accountId, dossierId, research.id, run.runId],
-      );
-      return { researchId: research.id, runId: run.runId, existing: run.existing };
+    const contract = buildDiscoveryContract(project);
+    const dispatched = await this.dispatchV2Contract({
+      accountId,
+      dossierId,
+      contract,
+      mode: "discovery",
     });
 
     const startedAt = this.now().toISOString();
-    const scout: ScoutState = {
-      status: "running",
-      source: "reinlab-swarm",
-      at: startedAt,
-      summary: "",
-      error: "",
-      swarm: {
-        dossierId: created.researchId,
-        runId: created.runId,
-        state: "starting",
-        phase: "",
-        round: 0,
-        membersCount: 0,
-        claimsCount: 0,
-        evidenceCount: 0,
-        reportState: "",
-        confirmedPlanVersion: 0,
-        finishRequested: false,
-        startedAt,
-        updatedAt: startedAt,
-        error: "",
-      },
-    };
     const saved = await this.options.store.mutate(accountId, dossierId, (current) => {
-      current.scout = scout;
+      current.scout = {
+        ...(current.scout ?? {}),
+        status: "running",
+        source: "reinlab-swarm-v2",
+        at: startedAt,
+        error: "",
+        lastAction: {
+          mode: "discovery",
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          at: startedAt,
+        },
+        swarm: {
+          dossierId: dispatched.researchDossierId,
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          driverVersion: 2,
+          mode: "discovery",
+          state: "running",
+          phase: "independent",
+          round: 0,
+          membersCount: 0,
+          claimsCount: 0,
+          evidenceCount: 0,
+          reportState: "",
+          confirmedPlanVersion: 1,
+          finishRequested: false,
+          startedAt,
+          updatedAt: startedAt,
+          error: "",
+        },
+      };
       current.step = Math.max(current.step, 2) as CurriculumProject["step"];
     });
-
-    try {
-      await this.options.swarm.begin(
-        accountId,
-        created.runId,
-        query,
-        created.existing,
-      );
-    } catch (error) {
-      const message = errorText(error);
-      await this.options.store
-        .mutate(accountId, dossierId, (current) => {
-          if (current.scout?.swarm?.runId !== created.runId) return;
-          current.scout.swarm.error = message;
-          current.scout.swarm.updatedAt = nowIso();
-        })
-        .catch(() => undefined);
-      if (this.options.background !== false)
-        this.ensurePoller(accountId, dossierId);
-      throw error;
-    }
     if (this.options.background !== false)
       this.ensurePoller(accountId, dossierId);
-    return this.projectFrom(saved);
+    return toPublicView(saved);
   }
 
   /**
-   * 投影一次真实快照，必要时确认计划 / 补催 / 收尾规范化。
+   * 场景 2：02 材料复检与 1-hop 深挖（mode: "audit"，targetId = material.id）。
+   */
+  async auditMaterials(
+    accountId: string,
+    dossierId: string,
+    input: AuditMaterialsInput = {},
+  ): Promise<CurriculumPublicView> {
+    const project = await this.options.store.read(accountId, dossierId);
+    if (currentIsActive(project.scout) && !input.force) {
+      return toPublicView(project);
+    }
+    const contract = buildAuditContract(project, input.materialIds);
+    const dispatched = await this.dispatchV2Contract({
+      accountId,
+      dossierId,
+      contract,
+      mode: "audit",
+    });
+    const startedAt = this.now().toISOString();
+    const saved = await this.options.store.mutate(accountId, dossierId, (current) => {
+      current.scout = {
+        ...(current.scout ?? {}),
+        status: "running",
+        source: "reinlab-swarm-v2",
+        at: startedAt,
+        error: "",
+        lastAction: {
+          mode: "audit",
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          at: startedAt,
+        },
+        swarm: {
+          dossierId: dispatched.researchDossierId,
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          driverVersion: 2,
+          mode: "audit",
+          state: "running",
+          phase: "independent",
+          round: 0,
+          membersCount: 0,
+          claimsCount: 0,
+          evidenceCount: 0,
+          reportState: "",
+          confirmedPlanVersion: 1,
+          finishRequested: false,
+          startedAt,
+          updatedAt: startedAt,
+          error: "",
+        },
+      };
+    });
+    if (this.options.background !== false)
+      this.ensurePoller(accountId, dossierId);
+    return toPublicView(saved);
+  }
+
+  /**
+   * 场景 3：02/03/04 单单元 / 单缺口补件（mode: "supplement"，targetId + gapKind）。
+   */
+  async supplementGap(
+    accountId: string,
+    dossierId: string,
+    input: SupplementGapInput,
+  ): Promise<CurriculumPublicView> {
+    const project = await this.options.store.read(accountId, dossierId);
+    if (currentIsActive(project.scout) && !input.force) {
+      return toPublicView(project);
+    }
+    const contract = buildSupplementContract(project, input);
+    const dispatched = await this.dispatchV2Contract({
+      accountId,
+      dossierId,
+      contract,
+      mode: "supplement",
+      targetId: input.targetId,
+      gapKind: input.gapKind,
+    });
+    const startedAt = this.now().toISOString();
+    const saved = await this.options.store.mutate(accountId, dossierId, (current) => {
+      current.scout = {
+        ...(current.scout ?? {}),
+        status: "running",
+        source: "reinlab-swarm-v2",
+        at: startedAt,
+        error: "",
+        lastAction: {
+          mode: "supplement",
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          targetId: input.targetId,
+          gapKind: input.gapKind,
+          at: startedAt,
+        },
+        swarm: {
+          dossierId: dispatched.researchDossierId,
+          runId: dispatched.runId,
+          delegationId: dispatched.delegationId,
+          driverVersion: 2,
+          mode: "supplement",
+          state: "running",
+          phase: "independent",
+          round: 0,
+          membersCount: 0,
+          claimsCount: 0,
+          evidenceCount: 0,
+          reportState: "",
+          confirmedPlanVersion: 1,
+          finishRequested: false,
+          startedAt,
+          updatedAt: startedAt,
+          error: "",
+        },
+      };
+    });
+    if (this.options.background !== false)
+      this.ensurePoller(accountId, dossierId);
+    return toPublicView(saved);
+  }
+
+  /**
+   * 轮询只读快照；待 Swarm v2 发布 ContractResult + Evidence Pack 后直接入库，不做二次 LLM 规范化。
    */
   async pollScout(
     accountId: string,
@@ -453,17 +1300,16 @@ export class CurriculumSwarmService {
   ): Promise<CurriculumPublicView> {
     const project = await this.options.store.read(accountId, dossierId);
     const binding = await this.readBinding(accountId, dossierId);
-    const runId = binding?.runId ?? project.scout?.swarm?.runId;
+    const runId = project.scout?.swarm?.runId ?? binding?.runId;
     if (!runId)
       throw new ApiFailure("NO_SWARM", 400, "尚未派出群研。");
     const researchId =
-      binding?.researchDossierId ??
-      project.scout?.swarm?.dossierId ??
-      "";
+      project.scout?.swarm?.dossierId ?? binding?.researchDossierId ?? "";
     if (project.scout?.status === "done" && project.scout.swarm?.runId === runId) {
       this.clearPoller(accountId, dossierId);
-      return this.projectFrom(project);
+      return toPublicView(project);
     }
+
     const snapshot = await this.snapshotOf(accountId, runId);
     if (!snapshot) {
       const failure = await this.options.store.mutate(
@@ -478,189 +1324,59 @@ export class CurriculumSwarmService {
           };
         },
       );
-      return this.projectFrom(failure);
-    }
-
-    if (project.scout?.status === "normalizing") {
-      await this.normalizeScout(accountId, dossierId, runId, snapshot);
-      this.clearPoller(accountId, dossierId);
-      return this.projectFrom(await this.options.store.read(accountId, dossierId));
-    }
-
-    let confirmed = project.scout?.swarm?.confirmedPlanVersion ?? 0;
-    let nudges = project.scout?.swarm?.clarifyNudges ?? 0;
-    let lastNudgeAt = project.scout?.swarm?.lastNudgeAt ?? "";
-    let wakeCount = project.scout?.swarm?.wakeCount ?? 0;
-    let error = "";
-    const planVersion = snapshot.plan?.version ?? snapshot.run.planVersion;
-    const awaiting = snapshot.run.state === "awaiting_confirm";
-    const latestAction = await this.latestKernelAction(accountId, runId);
-
-    // 计划确认：必须等负责人这一回合干净结束，且版本完全一致。
-    if (
-      awaiting &&
-      planVersion > 0 &&
-      planVersion !== confirmed &&
-      snapshot.plan?.version === planVersion &&
-      latestAction === "turn/end"
-    ) {
-      const lockKey = `${accountId}:${runId}:${planVersion}`;
-      if (!this.confirming.has(lockKey)) {
-        this.confirming.add(lockKey);
-        try {
-          // 进入互斥区后再读一次：上一个确认可能刚释放锁但主投影还没回写，
-          // 不能凭轮询开始时的旧投影重复 confirm 同一版。
-          const latest = await this.options.store.read(accountId, dossierId);
-          if ((latest.scout?.swarm?.confirmedPlanVersion ?? 0) < planVersion) {
-            await this.options.swarm.confirmPlan(accountId, runId, {
-              planVersion,
-              limits: { rounds: MIN_ROUNDS, minutes: MIN_MINUTES },
-            });
-            // 先落确认版本再放锁，后到的轮询据此直接跳过。
-            await this.options.store.mutate(accountId, dossierId, (current) => {
-              if (current.scout?.swarm)
-                current.scout.swarm.confirmedPlanVersion = planVersion;
-            });
-          }
-          confirmed = planVersion;
-        } catch (failure) {
-          if (
-            !(failure instanceof ApiFailure) ||
-            (failure.code !== "PLAN_STALE" && failure.code !== "PLAN_NOT_PENDING")
-          )
-            error = `确认计划失败：${errorText(failure)}`;
-        } finally {
-          this.confirming.delete(lockKey);
-        }
-      }
-    }
-
-    // clarifying 的有限补催：同样只在 turn/end 之后，且不在内核回合进行中。
-    if (
-      snapshot.run.state === "clarifying" &&
-      planVersion === 0 &&
-      nudges < CLARIFY_NUDGE_LIMIT &&
-      latestAction === "turn/end"
-    ) {
-      const startedMs = Date.parse(
-        project.scout?.swarm?.startedAt ?? snapshot.run.startedAt ?? nowIso(),
-      );
-      const sinceNudge = lastNudgeAt
-        ? Date.now() - Date.parse(lastNudgeAt)
-        : Number.POSITIVE_INFINITY;
-      if (
-        Number.isFinite(startedMs) &&
-        Date.now() - startedMs > CLARIFY_NUDGE_AFTER_MS &&
-        sinceNudge > CLARIFY_NUDGE_GAP_MS &&
-        !this.options.kernel.isLive(runId)
-      ) {
-        try {
-          await this.options.kernel.submit(accountId, runId, {
-            mode: "swarm",
-            prompt: NUDGE_PROMPT,
-          });
-          nudges += 1;
-          lastNudgeAt = nowIso();
-        } catch (failure) {
-          error = error || `补催失败：${errorText(failure)}`;
-        }
-      }
-    }
-
-    // 放行后负责人空闲、还没派队员：轻推一次（只一次，不伪造进度）。
-    if (
-      snapshot.run.state === "running" &&
-      confirmed > 0 &&
-      wakeCount < 1 &&
-      snapshot.members.length <= 1 &&
-      snapshot.tasks.length === 0
-    ) {
-      const startedMs = snapshot.run.startedAt
-        ? Date.parse(snapshot.run.startedAt)
-        : Date.now();
-      if (Date.now() - startedMs > 30_000 && latestAction === "turn/end") {
-        try {
-          await this.options.swarm.createPost(accountId, runId, {
-            col: "question",
-            text: "@lead 计划已确认放行，请立刻派出研究员队员开始第 1 轮并行检索并收集真实链接与证据。",
-          });
-          wakeCount += 1;
-        } catch {
-          // 留言失败不影响快照投影；下一轮会再次尝试一次。
-        }
-      }
+      return toPublicView(failure);
     }
 
     const stats = swarmStats(snapshot, project.scout?.swarm, researchId);
-    stats.confirmedPlanVersion = confirmed;
-    stats.clarifyNudges = nudges;
-    stats.lastNudgeAt = lastNudgeAt;
-    stats.wakeCount = wakeCount;
-    if (error) stats.error = error;
+    const liveGaps = snapshot.gapMatrix?.cells
+      ? projectGaps(snapshot.gapMatrix.cells)
+      : undefined;
 
     const updated = await this.options.store.mutate(accountId, dossierId, (current) => {
-      if (
-        current.scout?.swarm?.runId &&
-        current.scout.swarm.runId !== runId &&
-        currentIsActive(current.scout)
-      )
+      if (current.scout?.swarm?.runId && current.scout.swarm.runId !== runId)
         return;
-      // 并发轮询可能带着确认前的旧投影回来：已确认的 planVersion 只能前进，
-      // 不能被后到的快照覆盖回 0，否则同一版会被重复 confirm。
-      const live = current.scout?.swarm;
-      const merged: ScoutSwarmState = {
-        ...stats,
-        confirmedPlanVersion: Math.max(
-          stats.confirmedPlanVersion,
-          live?.confirmedPlanVersion ?? 0,
-        ),
-        clarifyNudges: Math.max(stats.clarifyNudges ?? 0, live?.clarifyNudges ?? 0),
-        wakeCount: Math.max(stats.wakeCount ?? 0, live?.wakeCount ?? 0),
-        ...(live?.lastNudgeAt &&
-        (!stats.lastNudgeAt || live.lastNudgeAt > stats.lastNudgeAt)
-          ? { lastNudgeAt: live.lastNudgeAt }
-          : {}),
-      };
       if (!current.scout) {
         current.scout = {
           status: "running",
-          source: "reinlab-swarm",
+          source: "reinlab-swarm-v2",
           at: this.now().toISOString(),
           summary: "",
           error: "",
-          swarm: { ...merged },
+          swarm: stats,
+          ...(liveGaps ? { gaps: liveGaps } : {}),
         };
         return;
       }
-      if (current.scout.status !== "running" && current.scout.status !== "normalizing")
-        return;
-      current.scout.swarm = merged;
+      if (current.scout.status === "done") return;
+      current.scout.swarm = stats;
+      if (liveGaps) current.scout.gaps = liveGaps;
     });
 
     const terminal =
       TERMINAL_STATES.has(snapshot.run.state) ||
-      (snapshot.report?.state === "final" &&
-        !ACTIVE_STATES.has(snapshot.run.state));
-    if (!terminal) {
+      (snapshot.report?.state === "final" && !ACTIVE_STATES.has(snapshot.run.state));
+
+    // v2 发布前 archiveState 可能短暂停留 pending，等待发布事务落盘。
+    if (!terminal || snapshot.archiveState === "pending") {
       if (this.options.background !== false)
         this.ensurePoller(accountId, dossierId);
-      return this.projectFrom(updated);
+      return toPublicView(updated);
     }
 
     this.clearPoller(accountId, dossierId);
-    const hasEvidence = evidenceUrls(snapshot).size > 0;
-    if (hasEvidence) {
-      await this.normalizeScout(accountId, dossierId, runId, snapshot);
+    if (snapshot.contractResult) {
+      await this.applyContractResult(accountId, dossierId, runId, snapshot);
     } else {
       await this.options.store.mutate(accountId, dossierId, (current) => {
         if (current.scout?.swarm?.runId !== runId) return;
         const failed = FAILED_STATES.has(snapshot.run.state);
+        const archiveFailed = snapshot.archiveState === "failed";
         current.scout.status = "error";
-        current.scout.error = `${
-          failed ? "群研以失败状态结束" : "群研尚未产出带真实链接的证据"
-        }（runId=${runId}；证据 ${snapshot.evidence.length} 条、结论 ${
-          snapshot.claims.length
-        } 条），未生成任何材料，未编造链接。`;
+        current.scout.error = archiveFailed
+          ? `群研证据包发布失败（runId=${runId}），未写入材料池。`
+          : `${
+              failed ? "群研以失败状态结束" : "群研尚未产出结构化 ContractResult"
+            }（runId=${runId}；证据 ${snapshot.evidence.length} 条、结论 ${snapshot.claims.length} 条），未生成材料。`;
         current.scout.swarm = {
           ...(current.scout.swarm as ScoutSwarmState),
           state: snapshot.run.state,
@@ -669,12 +1385,11 @@ export class CurriculumSwarmService {
         };
       });
     }
-    return this.projectFrom(await this.options.store.read(accountId, dossierId));
+    return toPublicView(await this.options.store.read(accountId, dossierId));
   }
 
   /**
-   * 用户显式收尾：先发 finish 干预；已有真实证据就地对原 run 规范化，
-   * 没有证据则继续轮询真实状态，不伪造材料池。
+   * 显式收尾：向 SwarmDriver 发 finish 干预并唤醒一拍；若已有 ContractResult 直接入库。
    */
   async finishScout(
     accountId: string,
@@ -682,23 +1397,21 @@ export class CurriculumSwarmService {
   ): Promise<CurriculumPublicView> {
     const project = await this.options.store.read(accountId, dossierId);
     const binding = await this.readBinding(accountId, dossierId);
-    const runId = binding?.runId ?? project.scout?.swarm?.runId;
+    const runId = project.scout?.swarm?.runId ?? binding?.runId;
     if (!runId)
       throw new ApiFailure("NO_SWARM", 400, "尚未派出群研。");
     if (project.scout?.status === "done" && project.scout.swarm?.runId === runId)
-      return this.projectFrom(project);
-    const researchId =
-      binding?.researchDossierId ??
-      project.scout?.swarm?.dossierId ??
-      "";
+      return toPublicView(project);
+
     let snapshot = await this.snapshotOf(accountId, runId);
     let interventionError = "";
-    if (snapshot && snapshot.run.state !== "done" && !TERMINAL_STATES.has(snapshot.run.state)) {
+    if (snapshot && !TERMINAL_STATES.has(snapshot.run.state)) {
       try {
         await this.options.swarm.createIntervention(accountId, runId, {
           kind: "finish",
           text: FINISH_TEXT,
         });
+        await this.resolveDriver()?.tick?.().catch(() => undefined);
       } catch (failure) {
         interventionError = errorText(failure);
       }
@@ -711,42 +1424,17 @@ export class CurriculumSwarmService {
         `读取群研快照失败（runId=${runId}），委托仍保留，可稍后重试。`,
       );
     }
-    const hasEvidence = evidenceUrls(snapshot).size > 0;
-    const terminal =
-      TERMINAL_STATES.has(snapshot.run.state) ||
-      snapshot.report?.state === "final";
-    if (hasEvidence || terminal || project.scout?.status !== "running") {
+
+    if (snapshot.contractResult && snapshot.archiveState !== "pending") {
       this.clearPoller(accountId, dossierId);
-      await this.options.store.mutate(accountId, dossierId, (current) => {
-        if (current.scout?.swarm?.runId && current.scout.swarm.runId !== runId)
-          return;
-        const stats = {
-          ...swarmStats(snapshot, current.scout?.swarm, researchId),
-          finishRequested: true,
-          error: interventionError,
-        };
-        if (!current.scout) {
-          current.scout = {
-            status: "normalizing",
-            source: "reinlab-swarm",
-            at: this.now().toISOString(),
-            summary: "",
-            error: "",
-            swarm: stats,
-          };
-          return;
-        }
-        current.scout.status = "normalizing";
-        current.scout.error = "";
-        current.scout.swarm = stats;
-      });
-      await this.normalizeScout(accountId, dossierId, runId, snapshot);
-      return this.projectFrom(await this.options.store.read(accountId, dossierId));
+      await this.applyContractResult(accountId, dossierId, runId, snapshot);
+      return toPublicView(await this.options.store.read(accountId, dossierId));
     }
 
+    const researchId =
+      project.scout?.swarm?.dossierId ?? binding?.researchDossierId ?? snapshot.run.dossierId;
     const updated = await this.options.store.mutate(accountId, dossierId, (current) => {
-      if (current.scout?.swarm?.runId && current.scout.swarm.runId !== runId)
-        return;
+      if (current.scout?.swarm?.runId && current.scout.swarm.runId !== runId) return;
       const stats = {
         ...swarmStats(snapshot, current.scout?.swarm, researchId),
         finishRequested: true,
@@ -755,228 +1443,266 @@ export class CurriculumSwarmService {
       if (!current.scout) {
         current.scout = {
           status: "running",
-          source: "reinlab-swarm",
+          source: "reinlab-swarm-v2",
           at: this.now().toISOString(),
           summary: "",
           error: "",
           swarm: stats,
         };
-        return;
+      } else {
+        current.scout.swarm = stats;
       }
-      current.scout.swarm = stats;
     });
     if (this.options.background !== false)
       this.ensurePoller(accountId, dossierId);
-    return this.projectFrom(updated);
+    return toPublicView(updated);
   }
 
   /**
-   * 用原 run 的 report/claims/evidence 规范化材料池。失败只改课程状态，
-   * 从不新建 run；错误里始终带 runId 以便重试。
+   * 消费 Swarm v2 的 ContractResult + bindings + EvidencePackManifest 入库（零二次 LLM 规范化）。
    */
-  private async normalizeScout(
+  private async applyContractResult(
     accountId: string,
     dossierId: string,
     runId: string,
     snapshot: SwarmSnapshot,
   ): Promise<boolean> {
     const lockKey = `${accountId}:${dossierId}:${runId}`;
-    if (this.normalizing.has(lockKey)) return false;
-    this.normalizing.add(lockKey);
+    if (this.applying.has(lockKey)) return false;
+    this.applying.add(lockKey);
     try {
-      const known = evidenceUrls(snapshot);
-      if (!known.size) {
+      const cr = snapshot.contractResult;
+      if (!cr || !isRecord(cr.data)) {
+        const reason = cr?.schemaErrors?.length
+          ? `交付校验未通过：${cr.schemaErrors.slice(0, 3).join("；")}`
+          : "ContractResult.data 为空";
         await this.options.store.mutate(accountId, dossierId, (current) => {
           if (current.scout?.swarm?.runId !== runId) return;
           current.scout.status = "error";
-          current.scout.error = `群研尚未产出带真实链接的证据（runId=${runId}），未生成材料，未编造链接；可稍后重试规范化。`;
+          current.scout.error = `群研结构化交付不可用（runId=${runId}）：${reason}。`;
+          if (cr?.gaps?.length) current.scout.gaps = projectGaps(cr.gaps);
         });
         return false;
       }
 
-      const project = await this.options.store.read(accountId, dossierId);
-      if (project.scout?.swarm?.runId !== runId) return false;
-      if (project.scout.status === "done") return true;
+      const readManifestFn = this.options.readManifest ?? defaultReadManifest;
+      const manifest = await readManifestFn({
+        account: accountId,
+        runId: cr.runId,
+        version: cr.version,
+      }).catch(() => null);
 
-      const evidenceLines = snapshot.evidence.slice(0, 120).map((item, index) => {
-        const ref = text(item?.source?.ref, 600);
-        const locator = isRecord(item?.locator) ? item.locator : {};
-        return `${index + 1}. [${text(item?.source?.kind, 30)}] ${text(
-          item?.source?.title,
-          200,
-        )}\n   ${isHttpUrl(ref) ? ref : "（无 URL）"}${
-          locator.quote ? `\n   摘：${text(locator.quote, 300)}` : ""
-        }${item?.how ? `\n   取证：${text(item.how, 160)}` : ""}`;
-      });
-      const claimLines = snapshot.claims
-        .slice(0, 60)
-        .map(
-          (claim, index) =>
-            `${index + 1}. [${text(claim?.status, 20)}] ${text(claim?.text, 400)}`,
-        );
-      const report = snapshot.report;
-      const reportText = report
-        ? [
-            `状态：${report.state}`,
-            report.answer && `回答：${text(report.answer, 4_000)}`,
-            report.verified?.length &&
-              `已核实：${report.verified.map((item) => text(item, 300)).join("；")}`,
-            report.limits?.length &&
-              `局限：${report.limits.map((item) => text(item, 300)).join("；")}`,
-            report.gaps?.length &&
-              `缺口：${report.gaps.map((item) => text(item, 300)).join("；")}`,
-          ]
-            .filter(Boolean)
-            .join("\n")
-        : "（群研尚未产出报告）";
-
-      await this.options.store.mutate(accountId, dossierId, (current) => {
-        if (current.scout?.swarm?.runId !== runId) return;
-        current.scout.status = "normalizing";
-        current.scout.error = "";
-      });
-
-      let content: Record<string, unknown>;
-      try {
-        const result = await this.options.models.callLLM<Record<string, unknown>>(
-          accountId,
-          {
-            system: NORMALIZE_SYSTEM,
-            json: true,
-            temperature: 0.2,
-            maxTokens: NORMALIZE_MAX_TOKENS,
-            purpose: "scout-normalize",
-            messages: [
-              {
-                role: "user",
-                content: `学习主题：${project.subject}\n检索契约：${JSON.stringify(
-                  project.searchContract,
-                )}\n\n【群研报告】\n${reportText}\n\n【结论 ${
-                  snapshot.claims.length
-                } 条】\n${claimLines.join("\n") || "（无）"}\n\n【证据 ${
-                  snapshot.evidence.length
-                } 条 · 证据来源 URL 列表】\n${evidenceLines.join("\n")}`,
-              },
-            ],
-          },
-        );
-        content = result.content;
-      } catch (failure) {
-        const message = errorText(failure, 500);
-        await this.options.store.mutate(accountId, dossierId, (current) => {
-          if (current.scout?.swarm?.runId !== runId) return;
-          current.scout.status = "error";
-          current.scout.error = `材料池规范化失败（runId=${runId}）：${message}。群研产出仍保留，可对原 run 重试规范化。`;
-        });
-        return false;
+      const data = cr.data;
+      const rawMaterials = Array.isArray(data.materials) ? data.materials : [];
+      const parsedMaterials: MaterialItem[] = [];
+      for (let i = 0; i < Math.min(rawMaterials.length, 32); i += 1) {
+        const entry = rawMaterials[i];
+        if (!isRecord(entry)) continue;
+        const item = parseMaterialFromDelivery(entry, i, cr, manifest);
+        if (item) parsedMaterials.push(item);
       }
 
-      let dropped = 0;
-      const cleanUrl = (raw: unknown): string => {
-        const url = text(raw, 600);
-        if (!url) return "";
-        if (known.has(url)) return url;
-        dropped += 1;
-        return "";
-      };
-
-      const syllabi = (Array.isArray(content.syllabi) ? content.syllabi : [])
-        .slice(0, 8)
-        .map((entry, index) => {
-          const item = isRecord(entry) ? entry : {};
-          return {
-            id: `S${index + 1}`,
-            university: text(item.university, 80),
-            course: text(item.course, 160),
-            modules: stringList(item.modules, 10, 120),
-            url: cleanUrl(item.url),
-          };
-        })
-        .filter((entry) => entry.course && entry.url);
-
-      const materials: NormalizedMaterial[] = [];
-      for (const entry of (Array.isArray(content.materials) ? content.materials : []).slice(
-        0,
-        20,
-      )) {
-        const item = isRecord(entry) ? entry : {};
-        const type = NORMALIZE_TYPES.has(item.type as MaterialType)
-          ? (item.type as MaterialType)
-          : "corpus";
-        const url = cleanUrl(item.url);
-        let status: MaterialStatus = ["kept", "need_upload", "dropped"].includes(
-          text(item.status, 20),
-        )
-          ? (item.status as MaterialStatus)
-          : "kept";
-        const needsUpload = !!item.needsUpload || status === "need_upload";
-        if (needsUpload && status === "kept") status = "need_upload";
-        if (!url && !needsUpload) continue;
-        const title = text(item.title, 200);
-        if (!title) continue;
-        materials.push({
-          type,
-          title,
-          source: text(item.source, 160),
-          url,
-          needsUpload,
-          status,
-          reason: text(item.reason, 240),
-          excerpt: "",
-          uploaded: false,
-        });
-      }
-
-      if (materials.length === 0) {
-        await this.options.store.mutate(accountId, dossierId, (current) => {
-          if (current.scout?.swarm?.runId !== runId) return;
-          current.scout.status = "error";
-          current.scout.error = `材料池规范化为空（runId=${runId}）：模型未产出有效材料或输出被截断。群研产出仍保留，可对原 run 重试。`;
-        });
-        return false;
-      }
+      const syllabi: SyllabusEntry[] = (Array.isArray(data.syllabi) ? data.syllabi : [])
+        .slice(0, 12)
+        .filter(isRecord)
+        .map((entry, index) => ({
+          id: `S${index + 1}`,
+          university: text(entry.university, 120),
+          course: text(entry.course, 200),
+          modules: stringList(entry.modules, 16, 160),
+          url: isHttpUrl(entry.url) ? text(entry.url, 800) : "",
+        }))
+        .filter((s) => s.course);
 
       const perspectives: ScoutPerspective[] = (
-        Array.isArray(content.perspectives) ? content.perspectives : []
+        Array.isArray(data.perspectives) ? data.perspectives : []
       )
-        .slice(0, 3)
-        .map((entry) => {
-          const item = isRecord(entry) ? entry : {};
-          return { name: text(item.name, 30), note: text(item.note, 500) };
-        })
-        .filter((entry) => entry.name);
+        .slice(0, 5)
+        .filter(isRecord)
+        .map((entry) => ({
+          name: text(entry.name, 40),
+          note: text(entry.note, 800),
+        }))
+        .filter((p) => p.name);
+
+      const moduleAlignment: ModuleAlignmentItem[] = (
+        Array.isArray(data.moduleAlignment) ? data.moduleAlignment : []
+      )
+        .slice(0, 16)
+        .filter(isRecord)
+        .map((entry) => ({
+          moduleTitle: text(entry.moduleTitle, 160),
+          ...(entry.levelTag && ["L1", "L2", "L3"].includes(String(entry.levelTag))
+            ? { levelTag: String(entry.levelTag) as Difficulty }
+            : {}),
+          materialKeys: stringList(entry.materialKeys, 12, 60),
+          ...(entry.notes ? { notes: text(entry.notes, 400) } : {}),
+        }))
+        .filter((m) => m.moduleTitle);
+
+      const knownPitfalls: KnownPitfallItem[] = (
+        Array.isArray(data.knownPitfalls) ? data.knownPitfalls : []
+      )
+        .slice(0, 16)
+        .filter(isRecord)
+        .map((entry) => ({
+          topic: text(entry.topic, 120),
+          misconception: text(entry.misconception, 400),
+          ...(entry.levelTag && ["L1", "L2", "L3"].includes(String(entry.levelTag))
+            ? { levelTag: String(entry.levelTag) as Difficulty }
+            : {}),
+        }))
+        .filter((p) => p.topic && p.misconception);
+
+      const gaps = projectGaps(
+        cr.gaps?.length ? cr.gaps : snapshot.gapMatrix?.cells,
+      );
+
+      if (!parsedMaterials.length) {
+        await this.options.store.mutate(accountId, dossierId, (current) => {
+          if (current.scout?.swarm?.runId !== runId) return;
+          current.scout.status = "error";
+          current.scout.error = `群研交付未包含有效材料（runId=${runId}），未编造任何条目。`;
+          current.scout.gaps = gaps;
+        });
+        return false;
+      }
 
       await this.options.store.mutate(accountId, dossierId, (current) => {
         if (current.scout?.swarm?.runId !== runId) return;
         if (current.scout.status === "done") return;
-        const uploads = current.materials.filter((material) => material.uploaded);
-        const merged: MaterialItem[] = [...uploads, ...materials].map(
-          (material, index) => ({
-            ...material,
-            id: material.uploaded
-              ? text(material.id, 40)
-              : `M${String(index + 1).padStart(2, "0")}`,
-          }),
-        );
-        const ids = new Set<string>();
-        merged.forEach((material, index) => {
-          if (ids.has(material.id))
-            material.id = `M${String(index + 1).padStart(2, "0")}x`;
-          ids.add(material.id);
-        });
-        current.materials = merged;
-        current.syllabi = syllabi;
+
+        const mode: CurriculumSwarmMode =
+          current.scout.swarm?.mode ??
+          current.scout.lastAction?.mode ??
+          (snapshot.contract?.mode as CurriculumSwarmMode) ??
+          "discovery";
+
+        if (mode === "audit") {
+          // 02 复检深挖：按 targetIds / tempKey / URL 原地更新既有材料，保留其余材料。
+          const updatedList = current.materials.map((existing) => ({ ...existing }));
+          for (const incoming of parsedMaterials) {
+            const matchIdx = updatedList.findIndex(
+              (m) =>
+                (incoming.targetIds?.includes(m.id)) ||
+                (incoming.id && m.id === incoming.id) ||
+                (incoming.landingUrl && normUrl(m.url) === normUrl(incoming.landingUrl)) ||
+                (incoming.url && normUrl(m.url) === normUrl(incoming.url)),
+            );
+            if (matchIdx >= 0) {
+              const prev = updatedList[matchIdx];
+              updatedList[matchIdx] = {
+                ...prev,
+                url: incoming.url || prev.url,
+                landingUrl: incoming.landingUrl ?? prev.landingUrl ?? (incoming.url && incoming.url !== prev.url ? prev.url : undefined),
+                status: incoming.status,
+                needsUpload: incoming.needsUpload,
+                reason: incoming.reason || prev.reason,
+                levelTag: incoming.levelTag ?? prev.levelTag,
+                hasSolutions: incoming.hasSolutions ?? prev.hasSolutions,
+                probeStatus: incoming.probeStatus ?? prev.probeStatus,
+                probeDetail: incoming.probeDetail ?? prev.probeDetail,
+                assetId: incoming.assetId ?? prev.assetId,
+                tocDigest: incoming.tocDigest ?? prev.tocDigest,
+                evidencePack: incoming.evidencePack ?? prev.evidencePack,
+                bindings: incoming.bindings?.length ? incoming.bindings : prev.bindings,
+              };
+            }
+          }
+          current.materials = updatedList;
+        } else if (mode === "supplement") {
+          // 02/03/04 单缺口补件：追加去重，若目标对应节点 U1..U6 则自动挂载到 node.boundMaterials。
+          const existing = current.materials.map((m) => ({ ...m }));
+          const usedIds = new Set(existing.map((m) => m.id));
+          const usedUrls = new Set(existing.map((m) => normUrl(m.url)).filter(Boolean));
+          let nextNo = existing.length + 1;
+          const addedIds: string[] = [];
+          const nextId = (): string => {
+            while (true) {
+              const candidate = `M${String(nextNo).padStart(2, "0")}`;
+              nextNo += 1;
+              if (!usedIds.has(candidate)) {
+                usedIds.add(candidate);
+                return candidate;
+              }
+            }
+          };
+          for (const incoming of parsedMaterials) {
+            const u = normUrl(incoming.url);
+            if (u && usedUrls.has(u)) {
+              const idx = existing.findIndex((m) => normUrl(m.url) === u);
+              if (idx >= 0) {
+                existing[idx] = {
+                  ...existing[idx],
+                  assetId: incoming.assetId ?? existing[idx].assetId,
+                  tocDigest: incoming.tocDigest ?? existing[idx].tocDigest,
+                  probeStatus: incoming.probeStatus ?? existing[idx].probeStatus,
+                  evidencePack: incoming.evidencePack ?? existing[idx].evidencePack,
+                  bindings: incoming.bindings?.length ? incoming.bindings : existing[idx].bindings,
+                };
+                if (existing[idx].status === "kept") addedIds.push(existing[idx].id);
+              }
+              continue;
+            }
+            const assignedId = nextId();
+            if (u) usedUrls.add(u);
+            existing.push({ ...incoming, id: assignedId });
+            if (incoming.status === "kept") addedIds.push(assignedId);
+          }
+          current.materials = existing;
+          const targetId = current.scout.lastAction?.targetId;
+          if (targetId && addedIds.length) {
+            const targetNode = current.nodes.find((n) => n.id === targetId);
+            if (targetNode) {
+              for (const mid of addedIds) {
+                if (!targetNode.boundMaterials.includes(mid))
+                  targetNode.boundMaterials.push(mid);
+              }
+            }
+          }
+        } else {
+          // discovery：保留用户已上传材料，写入新一轮结构化藏书与大纲。
+          const uploads = current.materials.filter((m) => m.uploaded);
+          const merged: MaterialItem[] = [...uploads, ...parsedMaterials].map(
+            (material, index) => ({
+              ...material,
+              id: material.uploaded
+                ? text(material.id, 40)
+                : `M${String(index + 1).padStart(2, "0")}`,
+            }),
+          );
+          const seen = new Set<string>();
+          merged.forEach((m, index) => {
+            if (seen.has(m.id)) m.id = `M${String(index + 1).padStart(2, "0")}x`;
+            seen.add(m.id);
+          });
+          current.materials = merged;
+          if (syllabi.length) current.syllabi = syllabi;
+        }
+
+        const keptUrlCount = current.materials.filter((m) => isHttpUrl(m.url)).length;
         current.scout = {
           ...(current.scout as ScoutState),
           status: "done",
+          source: "reinlab-swarm-v2",
           at: nowIso(),
           error: "",
-          summary: text(content.summary, 1_200),
-          perspectives,
-          report: reportSummary(report),
+          summary: text(data.summary, 1_200) || current.scout.summary || "",
+          ...(perspectives.length ? { perspectives } : {}),
+          report: reportSummary(snapshot.report),
           rawCount: snapshot.evidence.length,
-          urlCount: known.size,
-          droppedFabricatedUrls: dropped,
+          urlCount: keptUrlCount,
+          droppedFabricatedUrls: 0,
+          gaps,
+          ...(moduleAlignment.length ? { moduleAlignment } : {}),
+          ...(knownPitfalls.length ? { knownPitfalls } : {}),
+          bindingsCount: cr.bindings?.length ?? 0,
+          evidencePack: {
+            runId: cr.runId,
+            version: cr.version,
+            reportRef: cr.reportRef,
+            itemCount: manifest?.items?.length ?? 0,
+          },
           swarm: {
             ...swarmStats(
               snapshot,
@@ -991,11 +1717,11 @@ export class CurriculumSwarmService {
       });
       return true;
     } finally {
-      this.normalizing.delete(lockKey);
+      this.applying.delete(lockKey);
     }
   }
 
-  /** 启动时按账户/档案复核归属，为仍在运行或规范化的课程恢复观察。 */
+  /** 启动时按账户/档案复核归属，为仍在运行的课程群研恢复观察。 */
   async recoverScouts(
     verifyOwnership: (accountId: string, dossierId: string) => Promise<boolean>,
   ): Promise<number> {
@@ -1004,7 +1730,7 @@ export class CurriculumSwarmService {
     for (const stored of projects) {
       const scout = stored.project.scout;
       if (!scout?.swarm?.runId) continue;
-      if (scout.status !== "running" && scout.status !== "normalizing") continue;
+      if (!currentIsActive(scout)) continue;
       let owned = false;
       try {
         owned = await verifyOwnership(stored.accountId, stored.dossierId);
@@ -1032,7 +1758,7 @@ export class CurriculumSwarmService {
           return;
         }
       } catch {
-        // 单轮失败继续；连续失败由下次真实快照/状态决定，绝不伪造收尾。
+        // 单轮失败继续，绝不伪造收尾。
       }
       if (!this.pollers.has(key)) return;
       const next = setTimeout(() => void tick(), this.options.pollDelayMs ?? 3_000);
@@ -1056,8 +1782,7 @@ export class CurriculumSwarmService {
     this.stopped = true;
     for (const record of this.pollers.values()) clearTimeout(record.timer);
     this.pollers.clear();
-    this.normalizing.clear();
-    this.confirming.clear();
+    this.applying.clear();
   }
 }
 

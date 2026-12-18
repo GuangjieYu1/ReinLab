@@ -14,6 +14,15 @@ import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ApiFailure } from "../api/errors";
+import type {
+  EvidencePackItem,
+  EvidencePackManifest,
+  EvidencePackSidecar,
+} from "@reinlab/contracts";
+import {
+  openPackItem as defaultOpenPackItem,
+  readManifest as defaultReadManifest,
+} from "../swarm/archive";
 import {
   assertPublicUrl,
   parseYoutubeUrl,
@@ -26,6 +35,7 @@ import {
   nowIso,
   text,
   type CurriculumNode,
+  type MaterialEvidencePackRef,
   type MaterialItem,
   type MaterialAnchorPack,
   type RepoAnchor,
@@ -86,11 +96,26 @@ export type AnchorExec = (
 
 export type AnchorUrlResolver = (raw: string) => Promise<ValidatedPublicUrl>;
 
+export interface AnchorEvidencePackReader {
+  readManifest: (key: {
+    account: string;
+    runId: string;
+    version: number;
+  }) => Promise<EvidencePackManifest | null>;
+  readSidecarText: (
+    key: { account: string; runId: string; version: number },
+    itemId: string,
+    sidecar: EvidencePackSidecar["name"],
+  ) => Promise<string | null>;
+}
+
 export interface AnchorServiceOptions {
   store: CurriculumStore;
   fetch?: AnchorFetch;
   exec?: AnchorExec;
   resolvePublicUrl?: AnchorUrlResolver;
+  /** 可选覆盖 Evidence Pack 读取器；默认直读 Swarm v2 本机归档。 */
+  evidencePack?: AnchorEvidencePackReader;
   now?: () => Date;
   /** 测试可指定临时目录根。 */
   tmpRoot?: string;
@@ -611,12 +636,70 @@ function gitHubBlobUrl(
   return `https://github.com/${owner}/${repo}/blob/${encodeURIComponent(branch)}/${safePath}#L${lineRange[0]}-L${lineRange[1]}`;
 }
 
+const MAX_SIDECAR_BYTES = 8 * 1024 * 1024;
+
+async function readStreamUtf8(
+  body: ReadableStream<Uint8Array>,
+  maxBytes = MAX_SIDECAR_BYTES,
+): Promise<string> {
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      if (take > 0) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, take));
+        total += take;
+      }
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function defaultEvidencePackReader(): AnchorEvidencePackReader {
+  return {
+    readManifest: async (key) => {
+      try {
+        return await defaultReadManifest(key);
+      } catch {
+        return null;
+      }
+    },
+    readSidecarText: async (key, itemId, sidecar) => {
+      try {
+        const opened = await defaultOpenPackItem(key, itemId, sidecar);
+        return await readStreamUtf8(opened.body);
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+function normHttpUrl(raw: string | null | undefined): string {
+  const s = String(raw ?? "").trim();
+  if (!/^https?:\/\//i.test(s)) return "";
+  return s.replace(/\/+$/, "");
+}
+
 export function createAnchorService(options: AnchorServiceOptions): AnchorService {
   const store = options.store;
   const fetcher = options.fetch ?? defaultFetchFactory();
   const exec = options.exec ?? defaultExec;
   const resolveUrl: AnchorUrlResolver =
     options.resolvePublicUrl ?? ((raw) => assertPublicUrl(raw));
+  const packReader: AnchorEvidencePackReader =
+    options.evidencePack ?? defaultEvidencePackReader();
   const now = options.now ?? (() => new Date());
   const maxTotalMs = options.maxTotalMs ?? TOTAL_BUDGET_MS;
 
@@ -714,9 +797,423 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
         material.title,
       );
 
-    const textbookCandidates = pick(["textbook", "corpus", "syllabus"], 2);
+    const textbookCandidates = pick(["textbook", "corpus", "syllabus", "exam_archive"], 2);
     const videoCandidates = pick(["video"], 2);
     const repoCandidates = pick(["github"], 1);
+
+    const manifestCache = new Map<string, EvidencePackManifest | null>();
+    const loadManifest = async (
+      runId: string,
+      version: number,
+    ): Promise<EvidencePackManifest | null> => {
+      const key = `${runId}:${version}`;
+      if (manifestCache.has(key)) return manifestCache.get(key) ?? null;
+      const manifest = await packReader
+        .readManifest({ account: accountId, runId, version })
+        .catch(() => null);
+      manifestCache.set(key, manifest);
+      return manifest;
+    };
+
+    const resolvePackTarget = async (
+      material: MaterialItem,
+    ): Promise<{
+      key: { account: string; runId: string; version: number };
+      itemId: string;
+      kind: MaterialEvidencePackRef["kind"];
+      manifestItem: EvidencePackItem | null;
+    } | null> => {
+      if (material.evidencePack) {
+        const ref = material.evidencePack;
+        const manifest = await loadManifest(ref.runId, ref.version);
+        const manifestItem =
+          manifest?.items?.find((i) => i.itemId === ref.itemId) ?? null;
+        return {
+          key: { account: accountId, runId: ref.runId, version: ref.version },
+          itemId: ref.itemId,
+          kind: manifestItem?.kind ?? ref.kind,
+          manifestItem,
+        };
+      }
+      const scoutPack = project.scout?.evidencePack;
+      if (!scoutPack?.runId || !scoutPack?.version) return null;
+      const manifest = await loadManifest(scoutPack.runId, scoutPack.version);
+      if (!manifest?.items?.length) return null;
+      const urlNorm = normHttpUrl(material.url);
+      const landingNorm = normHttpUrl(material.landingUrl);
+      const matched = manifest.items.find(
+        (item) =>
+          (material.assetId && (item.itemId === material.assetId || item.sha256 === material.assetId)) ||
+          (urlNorm &&
+            (normHttpUrl(item.finalUrl) === urlNorm ||
+              normHttpUrl(item.sourceUrl) === urlNorm ||
+              normHttpUrl(item.landingUrl) === urlNorm)) ||
+          (landingNorm && normHttpUrl(item.landingUrl) === landingNorm),
+      );
+      if (!matched) return null;
+      return {
+        key: { account: accountId, runId: scoutPack.runId, version: scoutPack.version },
+        itemId: matched.itemId,
+        kind: matched.kind,
+        manifestItem: matched,
+      };
+    };
+
+    const extractTextbookFromPack = async (
+      material: MaterialItem,
+      index: number,
+      keywords: string[],
+    ): Promise<TextbookAnchor[] | null> => {
+      const target = await resolvePackTarget(material);
+      if (!target) return null;
+      const id = `tb-${node.id}-${String(index + 1).padStart(2, "0")}`;
+
+      if (target.kind === "direct_pdf") {
+        const [tocRaw, pagesRaw] = await Promise.all([
+          packReader.readSidecarText(target.key, target.itemId, "toc"),
+          packReader.readSidecarText(target.key, target.itemId, "pages.jsonl"),
+        ]);
+        if (!pagesRaw) return null;
+        const pageMap = new Map<number, string>();
+        let maxPage = 0;
+        for (const line of pagesRaw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = JSON.parse(trimmed) as { page?: unknown; text?: unknown };
+            const page = Number(parsed.page);
+            const body = typeof parsed.text === "string" ? cleanPageText(parsed.text) : "";
+            if (Number.isSafeInteger(page) && page >= 1 && body) {
+              pageMap.set(page, body);
+              if (page > maxPage) maxPage = page;
+            }
+          } catch {
+            // 跳过坏行
+          }
+        }
+        if (!pageMap.size) return null;
+
+        // 优先结合 toc 标题打分与正文页打分挑页窗
+        const tocEntries: Array<{ title: string; page: number; score: number }> = [];
+        if (tocRaw) {
+          try {
+            const parsedToc = JSON.parse(tocRaw) as unknown;
+            if (Array.isArray(parsedToc)) {
+              for (const entry of parsedToc) {
+                if (!isRecord(entry)) continue;
+                const page = Number(entry.page);
+                const title = text(entry.title, 160);
+                if (!Number.isSafeInteger(page) || page < 1 || !title) continue;
+                const sc = scoreText(title, keywords);
+                if (sc > 0) tocEntries.push({ title, page, score: sc });
+              }
+            }
+          } catch {
+            // 忽略非法 toc JSON
+          }
+        }
+        const windows: Array<{ start: number; end: number; title?: string }> = [];
+        for (const entry of tocEntries.sort((a, b) => b.score - a.score || a.page - b.page)) {
+          if (windows.length >= 2) break;
+          if (windows.some((w) => entry.page >= w.start && entry.page <= w.end)) continue;
+          const start = entry.page;
+          const end = Math.min(maxPage, start + 4);
+          windows.push({ start, end, title: entry.title });
+        }
+        if (!windows.length) {
+          const frontMatterRe = /\b(?:table of contents|copyright|isbn|preface|acknowledgments|all rights reserved)\b/i;
+          const scored = [...pageMap.entries()].map(([page, body]) => {
+            const isFront = (maxPage > 25 && page <= 5) || frontMatterRe.test(body);
+            const density = body.length >= 600 ? 4 : body.length >= 250 ? 2 : -2;
+            return { page, score: scoreText(body, keywords) + density - (isFront ? 10 : 0) };
+          });
+          for (const entry of scored.sort((a, b) => b.score - a.score || a.page - b.page)) {
+            if (windows.length >= 2) break;
+            if (windows.some((w) => entry.page >= w.start && entry.page <= w.end)) continue;
+            const start = entry.page;
+            const end = Math.min(maxPage, start + 4);
+            windows.push({ start, end });
+          }
+        }
+        const found: TextbookAnchor[] = [];
+        for (const win of windows) {
+          const parts: string[] = [];
+          for (let p = win.start; p <= win.end; p += 1) {
+            const pgText = pageMap.get(p);
+            if (pgText) parts.push(pgText);
+          }
+          const body = parts.join("\n\n").slice(0, MAX_TEXTBOOK_CHARS).trim();
+          if (!body) continue;
+          const firstLine =
+            win.title ||
+            body
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.length >= 2 && l.length <= 120) ||
+            text(material.title, 240);
+          found.push({
+            id: windows.length > 1 ? `${id}-${win.start}` : id,
+            materialId: material.id,
+            sourceTitle: text(material.title, 200),
+            url: text(material.url, 800),
+            pageRange: [win.start, win.end],
+            sectionTitle: text(firstLine, 240),
+            verbatimExcerpt: body,
+            symbolTable: ruleSymbolTable(body),
+            source: "evidence_pack",
+            packItemId: target.itemId,
+          });
+        }
+        return found.length ? found : null;
+      }
+
+      if (target.kind === "readable_webpage") {
+        const [contentMd, headingsRaw] = await Promise.all([
+          packReader.readSidecarText(target.key, target.itemId, "content.md"),
+          packReader.readSidecarText(target.key, target.itemId, "headings"),
+        ]);
+        const markdown = typeof contentMd === "string" ? contentMd.trim() : "";
+        if (!markdown) return null;
+        let headings: Array<{ title: string; charOffset: number }> = [];
+        if (headingsRaw) {
+          try {
+            const parsed = JSON.parse(headingsRaw) as unknown;
+            if (Array.isArray(parsed)) {
+              headings = parsed
+                .filter(isRecord)
+                .map((h) => ({
+                  title: text(h.title, 200),
+                  charOffset: Math.max(0, Math.floor(Number(h.charOffset) || 0)),
+                }))
+                .filter((h) => h.title);
+            }
+          } catch {
+            // 忽略非法 headings JSON
+          }
+        }
+        let bestOffset = 0;
+        let bestTitle = text(material.title, 240);
+        if (headings.length) {
+          let bestScore = -1;
+          for (let i = 0; i < headings.length; i += 1) {
+            const cur = headings[i];
+            const nextOffset =
+              i + 1 < headings.length
+                ? Math.max(cur.charOffset, headings[i + 1].charOffset)
+                : markdown.length;
+            const sectionSlice = markdown.slice(
+              cur.charOffset,
+              Math.min(nextOffset, cur.charOffset + MAX_TEXTBOOK_CHARS),
+            );
+            const sc = scoreText(cur.title, keywords) * 3 + scoreText(sectionSlice, keywords);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestOffset = cur.charOffset;
+              bestTitle = cur.title;
+            }
+          }
+        } else {
+          // 按段落窗选最高相关段
+          const step = 600;
+          let bestScore = -1;
+          for (let offset = 0; offset < Math.min(markdown.length, 48_000); offset += step) {
+            const sc = scoreText(markdown.slice(offset, offset + MAX_TEXTBOOK_CHARS), keywords);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestOffset = offset;
+            }
+          }
+        }
+        const body = markdown.slice(bestOffset, bestOffset + MAX_TEXTBOOK_CHARS).trim();
+        if (!body) return null;
+        return [
+          {
+            id,
+            materialId: material.id,
+            sourceTitle: text(material.title, 200),
+            url: text(material.url, 800),
+            pageRange: null,
+            sectionTitle: text(bestTitle, 240),
+            verbatimExcerpt: body,
+            symbolTable: ruleSymbolTable(body),
+            source: "evidence_pack",
+            packItemId: target.itemId,
+          },
+        ];
+      }
+
+      return null;
+    };
+
+    const extractVideoFromPack = async (
+      material: MaterialItem,
+      anchorIndex: number,
+    ): Promise<VideoAnchor[] | null> => {
+      const target = await resolvePackTarget(material);
+      if (!target || target.kind !== "captioned_video") return null;
+      const rawTranscript = await packReader.readSidecarText(
+        target.key,
+        target.itemId,
+        "transcript",
+      );
+      if (!rawTranscript) return null;
+      let cues: Cue[] = [];
+      try {
+        const parsed = JSON.parse(rawTranscript) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (!isRecord(entry)) continue;
+            const start = Number(entry.start);
+            const end = Number(entry.end);
+            const body = text(entry.text, 600);
+            if (Number.isFinite(start) && Number.isFinite(end) && end > start && body) {
+              cues.push({ start, end, text: body });
+            }
+          }
+        }
+      } catch {
+        cues = parseVtt(rawTranscript);
+      }
+      if (!cues.length) return null;
+
+      const parsedUrl = parseYoutubeUrl(withScheme(material.url));
+      const measuredVid = text(target.manifestItem?.measurements?.videoId, 20);
+      const videoId =
+        parsedUrl.videoId ||
+        (/^[A-Za-z0-9_-]{11}$/.test(measuredVid) ? measuredVid : "");
+      if (!videoId) return null;
+
+      const keywords = keywordSource(material);
+      const segments = selectSegments(cues, keywords, 2);
+      return segments.map((segment, index) => ({
+        id: `yt-${node.id}-${String(anchorIndex + index + 1).padStart(2, "0")}`,
+        materialId: material.id,
+        sourceTitle: text(material.title, 200),
+        videoId,
+        url: `https://www.youtube.com/watch?v=${videoId}&t=${segment.start}s`,
+        startSec: segment.start,
+        endSec: segment.end,
+        transcriptSnippet: segment.text,
+        keyTakeaway: segment.takeaway,
+        source: "evidence_pack",
+        packItemId: target.itemId,
+      }));
+    };
+
+    const extractRepoFromPack = async (
+      material: MaterialItem,
+      index: number,
+    ): Promise<RepoAnchor | null> => {
+      const target = await resolvePackTarget(material);
+      if (!target || target.kind !== "git_repo") return null;
+      const [metaRaw, treeRaw, snippetsRaw] = await Promise.all([
+        packReader.readSidecarText(target.key, target.itemId, "meta"),
+        packReader.readSidecarText(target.key, target.itemId, "tree"),
+        packReader.readSidecarText(target.key, target.itemId, "snippets"),
+      ]);
+      if (!snippetsRaw) return null;
+      let meta: Record<string, unknown> = {};
+      if (metaRaw) {
+        try {
+          const parsed = JSON.parse(metaRaw);
+          if (isRecord(parsed)) meta = parsed;
+        } catch {
+          // 忽略
+        }
+      }
+      let treeFileCount = 0;
+      if (treeRaw) {
+        try {
+          const parsed = JSON.parse(treeRaw);
+          if (isRecord(parsed) && Array.isArray(parsed.entries))
+            treeFileCount = parsed.entries.length;
+        } catch {
+          // 忽略
+        }
+      }
+      let snippets: Array<{ path: string; startLine: number; endLine: number; text: string }> = [];
+      try {
+        const parsed = JSON.parse(snippetsRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          snippets = parsed
+            .filter(isRecord)
+            .map((s) => ({
+              path: text(s.path, 500),
+              startLine: Math.max(1, Math.floor(Number(s.startLine) || 1)),
+              endLine: Math.max(1, Math.floor(Number(s.endLine) || 1)),
+              text: typeof s.text === "string" ? s.text : "",
+            }))
+            .filter((s) => s.path && s.text.trim());
+        }
+      } catch {
+        return null;
+      }
+      if (!snippets.length) return null;
+
+      const keywords = keywordSource(material);
+      const ranked = [...snippets]
+        .map((snippet) => ({
+          snippet,
+          score:
+            scoreText(snippet.path, keywords) * 3 +
+            scoreText(snippet.text.slice(0, 4000), keywords),
+        }))
+        .sort((a, b) => b.score - a.score);
+      const chosen = ranked[0].snippet;
+      const win = chooseCodeWindow(chosen.text, keywords);
+      if (!win) return null;
+      const offset = chosen.startLine - 1;
+      const lineRange: [number, number] = [
+        win.lineRange[0] + offset,
+        win.lineRange[1] + offset,
+      ];
+
+      const canonicalRepo =
+        text(meta.canonicalRepo, 200) ||
+        (() => {
+          const parsed = normalizeRepoRef(material.url);
+          return parsed ? `${parsed.owner}/${parsed.repo}` : "";
+        })();
+      const [owner, repo] = canonicalRepo.split("/");
+      const refSeg = text(meta.commitSha, 80) || text(meta.defaultBranch, 120) || "main";
+      const blobUrl =
+        owner && repo
+          ? gitHubBlobUrl(owner, repo, refSeg, chosen.path, lineRange)
+          : text(material.url, 1_000);
+      const symbols = [
+        ...new Set(
+          win.verbatimCode
+            .split(/\r?\n/)
+            .map(
+              (line) =>
+                line.match(
+                  /^\s*(?:def|class|function|async function|const|let|var|theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_]*)/,
+                )?.[1] ?? "",
+            )
+            .filter(Boolean),
+        ),
+      ].slice(0, 6);
+
+      return {
+        id: `gh-${node.id}-${String(index + 1).padStart(2, "0")}`,
+        materialId: material.id,
+        repo: canonicalRepo || text(material.source, 200),
+        url: blobUrl,
+        filePath: chosen.path,
+        lineRange,
+        verbatimCode: win.verbatimCode,
+        symbolNotes: [
+          `Evidence Pack 快照 ${chosen.path} 第 ${lineRange[0]}-${lineRange[1]} 行`,
+          treeFileCount ? `仓库树 ${treeFileCount} 项` : "",
+          symbols.length ? `关键符号：${symbols.join("、")}` : "",
+        ]
+          .filter(Boolean)
+          .join("；")
+          .slice(0, 600),
+        source: "evidence_pack",
+        packItemId: target.itemId,
+      };
+    };
 
     const extractTextbooks = async () => {
       for (let index = 0; index < textbookCandidates.length; index += 1) {
@@ -756,12 +1253,16 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
             sectionTitle: text(material.title, 240),
             verbatimExcerpt: body,
             symbolTable: ruleSymbolTable(body),
+            source: "local_excerpt",
           },
         ];
       }
+      // 优先读取 Swarm v2 Evidence Pack 本机快照（direct_pdf 的 toc+pages.jsonl 或 readable_webpage 的 content.md+headings）
+      const fromPack = await extractTextbookFromPack(material, index, keywords);
+      if (fromPack?.length) return fromPack;
       if (!isPdfUrl(material.url)) {
         warnings.push(
-          `教材《${text(material.title, 80)}》没有书摘，也不是公网 PDF，已跳过。`,
+          `教材《${text(material.title, 80)}》没有书摘或 Evidence Pack 快照，也不是公网 PDF，已跳过。`,
         );
         return [];
       }
@@ -862,6 +1363,7 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
           sectionTitle: firstLine || text(material.title, 240),
           verbatimExcerpt: body,
           symbolTable: ruleSymbolTable(body),
+          source: "public_fetch",
         });
         if (found.length >= 2) break;
       }
@@ -876,6 +1378,15 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
         if (created >= 2) return;
         try {
           if (remaining() <= 500) throw new Error("总耗时预算用尽");
+          const fromPack = await extractVideoFromPack(material, created);
+          if (fromPack?.length) {
+            for (const anchor of fromPack) {
+              videos.push(anchor);
+              created += 1;
+              if (created >= 2) return;
+            }
+            continue;
+          }
           const refs = await videoRefs(material);
           for (const ref of refs) {
             if (created >= 2) return;
@@ -1007,6 +1518,7 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
         endSec: segment.end,
         transcriptSnippet: segment.text,
         keyTakeaway: segment.takeaway,
+        source: "public_fetch",
       }));
     };
 
@@ -1028,6 +1540,8 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
       material: MaterialItem,
       index: number,
     ): Promise<RepoAnchor | null> => {
+      const fromPack = await extractRepoFromPack(material, index);
+      if (fromPack) return fromPack;
       const ref = normalizeRepoRef(material.url);
       if (!ref) throw new Error("不是标准 GitHub 仓库链接");
       const headers = {
@@ -1145,6 +1659,7 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
             .filter(Boolean)
             .join("；")
             .slice(0, 600),
+          source: "public_fetch",
         };
       }
       throw new Error("没有可读取的源码原文");

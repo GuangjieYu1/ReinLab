@@ -16,6 +16,7 @@ import { toPublicView, type CurriculumStore } from "../curriculum/store";
 import type { ModelService } from "../curriculum/models";
 import type { PreviewService, TtsService, KatexAsset } from "../curriculum/media";
 import type {
+  CurriculumGapKind,
   CurriculumNode,
   CurriculumProject,
   CurriculumPublicView,
@@ -45,6 +46,22 @@ export interface CurriculumSwarmPort {
   finishScout: (
     accountId: string,
     dossierId: string,
+  ) => Promise<CurriculumPublicView>;
+  auditMaterials?: (
+    accountId: string,
+    dossierId: string,
+    input?: { materialIds?: string[]; force?: boolean },
+  ) => Promise<CurriculumPublicView>;
+  supplementGap?: (
+    accountId: string,
+    dossierId: string,
+    input: {
+      targetId: string;
+      gapKind: CurriculumGapKind;
+      label?: string;
+      reason?: string;
+      force?: boolean;
+    },
   ) => Promise<CurriculumPublicView>;
 }
 
@@ -280,6 +297,65 @@ export function registerCurriculumApi(
     return c.json({
       ok: true,
       project: await options.swarm.finishScout(accountId, dossierId),
+    });
+  });
+
+  app.post("/v1/curriculum/dossiers/:id/scout/audit", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    if (!options.swarm.auditMaterials)
+      throw new ApiFailure("CURRICULUM_SWARM_NOT_CONFIGURED", 503, "当前服务未开启材料复检。");
+    const body = await c.req.json().catch(() => ({}));
+    const rec =
+      typeof body === "object" && body !== null && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const materialIds = Array.isArray(rec.materialIds)
+      ? rec.materialIds.map((x) => String(x ?? "").trim()).filter(Boolean).slice(0, 16)
+      : undefined;
+    return c.json({
+      ok: true,
+      project: await options.swarm.auditMaterials(accountId, dossierId, {
+        ...(materialIds?.length ? { materialIds } : {}),
+        force: rec.force === true,
+      }),
+    });
+  });
+
+  const GAP_KINDS = new Set<CurriculumGapKind>([
+    "missing_prereq",
+    "missing_pdf",
+    "missing_code",
+    "missing_exam",
+    "missing_video",
+  ]);
+  app.post("/v1/curriculum/dossiers/:id/scout/supplement", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = uuid(c.req.param("id"));
+    await owned(accountId, dossierId);
+    if (!options.swarm.supplementGap)
+      throw new ApiFailure("CURRICULUM_SWARM_NOT_CONFIGURED", 503, "当前服务未开启缺口补件。");
+    const body = await rawJson(c);
+    const targetId = typeof body.targetId === "string" ? body.targetId.trim() : "";
+    const gapKindRaw = typeof body.gapKind === "string" ? body.gapKind.trim() : "";
+    if (!targetId)
+      throw new ApiFailure("INVALID_INPUT", 400, "缺少补件目标 targetId。");
+    if (!GAP_KINDS.has(gapKindRaw as CurriculumGapKind))
+      throw new ApiFailure(
+        "INVALID_INPUT",
+        400,
+        "gapKind 必须是 missing_prereq / missing_pdf / missing_code / missing_exam / missing_video 之一。",
+      );
+    return c.json({
+      ok: true,
+      project: await options.swarm.supplementGap(accountId, dossierId, {
+        targetId,
+        gapKind: gapKindRaw as CurriculumGapKind,
+        ...(typeof body.label === "string" ? { label: body.label } : {}),
+        ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+        force: body.force === true,
+      }),
     });
   });
 

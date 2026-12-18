@@ -2,6 +2,14 @@ import { describe, expect, it } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import {
+  buildAuditContract,
+  buildDiscoveryContract,
+  buildSupplementContract,
+  createCurriculumSwarm,
+} from "../src/curriculum/swarm";
+import { validateSwarmContract } from "../src/swarm/contract";
+import type { EvidencePackManifest, SwarmContract, SwarmSnapshot } from "@reinlab/contracts";
 import { createAnchorService } from "../src/curriculum/anchors";
 import { createAnatomyService, sanitizeAnatomyHtml } from "../src/curriculum/anatomy";
 import { createGameService, verifyGameHtml } from "../src/curriculum/game";
@@ -213,6 +221,396 @@ describe("curriculum whiteboard + anchor grounding", () => {
       const pack = await anchors.extractNodeAnchors(ACCOUNT_ID, DOSSIER_ID, "U1");
       expect(pack.repoAnchors.length).toBe(1);
       expect(pack.repoAnchors[0]?.filePath).toBe("src/logic/quantifier_proof.py");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Swarm v2 三场景契约合法，01→02→04 消费 ContractResult 与 Evidence Pack 零公网硬爬", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-swarm-v2-curr-"));
+    try {
+      const { store } = await seedProject(dir);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.contractConfirmed = true;
+        p.intake = {
+          mode: "explore",
+          motivation: "系统掌握证明基础与概率论",
+          currentLevel: "微积分初步",
+          targetLevel: "能独立读懂文献证明",
+          themeScope: ["逻辑与证明", "数论与同余"],
+          timeBudget: "每周 6 小时",
+          probes: [{ q: "反证法", a: "不太熟", verdict: "shaky" }],
+          updatedAt: new Date().toISOString(),
+        };
+      });
+
+      const proj0 = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const cDiscovery = validateSwarmContract(buildDiscoveryContract(proj0));
+      expect(cDiscovery.version).toBe(2);
+      expect(cDiscovery.mode).toBe("discovery");
+      expect(cDiscovery.interactionPolicy).toBe("autonomous");
+      expect(cDiscovery.targets?.map((t) => t.label)).toEqual(["逻辑与证明", "数论与同余"]);
+      expect(cDiscovery.coverageDimensions.some((d) => d.id === "exam_archive")).toBe(true);
+
+      const runId = "11111111-1111-4111-8111-111111111111";
+      const auditRunId = "22222222-2222-4222-8222-222222222222";
+      const suppRunId = "33333333-3333-4333-8333-333333333333";
+      const researchId = "44444444-4444-4444-8444-444444444444";
+      const dispatched: Array<{ mode: string; contract: SwarmContract }> = [];
+
+      const itemPdf = "a".repeat(64);
+      const itemWeb = "b".repeat(64);
+      const itemVid = "c".repeat(64);
+      const itemRepo = "d".repeat(64);
+
+      const manifest: EvidencePackManifest = {
+        schemaVersion: 1,
+        runId,
+        dossierId: researchId,
+        version: 1,
+        freezeSeq: 12,
+        createdAt: new Date().toISOString(),
+        reportRef: `/v1/swarm/runs/${runId}/report?version=1`,
+        items: [
+          {
+            itemId: itemPdf,
+            evidenceId: "ev-pdf",
+            docId: null,
+            probeId: "pr-pdf",
+            targetId: "theme-1",
+            requirementId: "req_pdf_textbook",
+            kind: "direct_pdf",
+            sha256: itemPdf,
+            mime: "application/pdf",
+            bytes: 12345,
+            sourceUrl: "https://example.edu/book-landing",
+            finalUrl: "https://example.edu/book.pdf",
+            landingUrl: "https://example.edu/book-landing",
+            fetchedAt: new Date().toISOString(),
+            measurements: { pages: 12, toc: [{ id: "p1", title: "Quantifiers and Proofs", page: 2 }] },
+            downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemPdf}`,
+          },
+          {
+            itemId: itemWeb,
+            evidenceId: "ev-web",
+            docId: null,
+            probeId: "pr-web",
+            targetId: "theme-1",
+            requirementId: "req_exam_archive",
+            kind: "readable_webpage",
+            sha256: itemWeb,
+            mime: "text/markdown",
+            bytes: 2000,
+            sourceUrl: "https://example.edu/exam-2025",
+            finalUrl: "https://example.edu/exam-2025",
+            fetchedAt: new Date().toISOString(),
+            measurements: { headings: [{ id: "h1", title: "Midterm Exam Quantifiers", charOffset: 0 }] },
+            downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemWeb}`,
+          },
+          {
+            itemId: itemVid,
+            evidenceId: "ev-vid",
+            docId: null,
+            probeId: "pr-vid",
+            targetId: "theme-1",
+            requirementId: "req_video_course",
+            kind: "captioned_video",
+            sha256: itemVid,
+            mime: "application/json",
+            bytes: 800,
+            sourceUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            finalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            fetchedAt: new Date().toISOString(),
+            measurements: { videoId: "dQw4w9WgXcQ", cueCount: 3 },
+            downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemVid}`,
+          },
+          {
+            itemId: itemRepo,
+            evidenceId: "ev-repo",
+            docId: null,
+            probeId: "pr-repo",
+            targetId: "theme-2",
+            requirementId: "req_git_repo",
+            kind: "git_repo",
+            sha256: itemRepo,
+            mime: "application/json",
+            bytes: 1200,
+            sourceUrl: "https://github.com/sagemath/sage",
+            finalUrl: "https://github.com/sagemath/sage",
+            fetchedAt: new Date().toISOString(),
+            measurements: { canonicalRepo: "sagemath/sage", sourceFileCount: 5 },
+            downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/1/items/${itemRepo}`,
+          },
+        ],
+      };
+
+      const makeSnap = (rid: string, contract: SwarmContract, materials: unknown[], gaps: unknown[] = []): SwarmSnapshot => ({
+        run: {
+          id: rid,
+          dossierId: researchId,
+          question: contract.question,
+          state: "done",
+          phase: "cross",
+          round: 2,
+          planVersion: 1,
+          driverVersion: 2,
+          limits: { rounds: 4, minutes: 20 },
+          used: { rounds: 2, activeMs: 1000, cost: { value: 0.2, known: true }, tokens: 1000 },
+          members: { used: 3, max: 16 },
+          startedAt: new Date().toISOString(),
+          endedAt: new Date().toISOString(),
+        },
+        plan: null,
+        members: [],
+        tasks: [],
+        routes: [],
+        posts: [],
+        claims: [],
+        evidence: [],
+        reviews: [],
+        interventions: [],
+        report: null,
+        pendingApprovals: [],
+        cursor: 10,
+        contract,
+        archiveState: "published",
+        gapMatrix: {
+          round: 2,
+          seq: 10,
+          cells: gaps as never,
+          targetsExamined: 2,
+          targetsMet: 1,
+          targetsTotal: 2,
+          primarySources: 4,
+          classifiedSources: 4,
+          unknownSources: 0,
+          newEvidence: 4,
+          failedProbes: {},
+        },
+        contractResult: {
+          runId: rid,
+          version: 1,
+          reportRef: `/v1/swarm/runs/${rid}/report?version=1`,
+          evidencePackRef: `/v1/swarm/runs/${rid}/evidence-packs/1`,
+          data: {
+            summary: "已核实名校大纲、直链 PDF、真题与开源代码仓。",
+            perspectives: [{ name: "课程设计", note: "按 L1→L2 递进" }],
+            syllabi: [{ university: "MIT", course: "18.100A", modules: ["Quantifiers", "Proofs"], url: "https://example.edu/syl" }],
+            materials: materials as never,
+            moduleAlignment: [{ moduleTitle: "量词与证明", levelTag: "L1", materialKeys: ["k-pdf", "k-exam"] }],
+            knownPitfalls: [{ topic: "量词顺序", misconception: "误以为 ∀∃ 与 ∃∀ 等价", levelTag: "L1" }],
+          },
+          gaps: gaps as never,
+          schemaErrors: [],
+          bindings: [
+            { pointer: "/materials/0", targetId: "theme-1", status: "verified", evidenceIds: ["ev-pdf"], probeIds: ["pr-pdf"] },
+            { pointer: "/materials/1", targetId: "theme-1", status: "verified", evidenceIds: ["ev-web"], probeIds: ["pr-web"] },
+            { pointer: "/materials/2", targetId: "theme-1", status: "verified", evidenceIds: ["ev-vid"], probeIds: ["pr-vid"] },
+          ],
+        },
+      });
+
+      let currentSnap: SwarmSnapshot | null = null;
+      const fakeDb = {
+        withAccountSnapshot: async (_a: string, fn: (c: { query: () => Promise<{ rows: unknown[] }> }) => Promise<unknown>) =>
+          fn({ query: async () => ({ rows: [] }) }),
+        withAccount: async (_a: string, fn: (c: { query: () => Promise<{ rows: unknown[] }> }) => Promise<unknown>) =>
+          fn({ query: async () => ({ rows: [] }) }),
+      };
+
+      const swarmSvc = createCurriculumSwarm({
+        db: fakeDb as never,
+        swarm: {
+          snapshot: async () => currentSnap,
+          createIntervention: async () => ({}),
+        } as never,
+        store,
+        background: false,
+        readManifest: async () => manifest,
+        dispatchContract: async (req) => {
+          dispatched.push({ mode: req.contract.mode, contract: req.contract });
+          const rid =
+            req.contract.mode === "discovery"
+              ? runId
+              : req.contract.mode === "audit"
+                ? auditRunId
+                : suppRunId;
+          return { delegationId: `del-${rid.slice(0, 4)}`, researchDossierId: researchId, runId: rid };
+        },
+      });
+
+      // 1) discovery 签发 + 消费 ContractResult / bindings / GapMatrix
+      await swarmSvc.startScout(ACCOUNT_ID, DOSSIER_ID);
+      expect(dispatched[0]?.mode).toBe("discovery");
+      currentSnap = makeSnap(
+        runId,
+        dispatched[0]!.contract,
+        [
+          {
+            tempKey: "k-pdf",
+            type: "textbook",
+            title: "Book of Proof",
+            source: "Hammack",
+            url: "https://example.edu/book.pdf",
+            landingUrl: "https://example.edu/book-landing",
+            status: "kept",
+            levelTag: "L1",
+            targetIds: ["theme-1"],
+          },
+          {
+            tempKey: "k-exam",
+            type: "exam_archive",
+            title: "MIT 18.100A Midterm Archive",
+            source: "MIT OCW",
+            url: "https://example.edu/exam-2025",
+            status: "kept",
+            levelTag: "L2",
+            hasSolutions: true,
+          },
+          {
+            tempKey: "k-vid",
+            type: "video",
+            title: "Logic Lecture 01",
+            source: "YouTube",
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            status: "kept",
+            levelTag: "L1",
+          },
+        ],
+        [
+          {
+            targetId: "U1",
+            dimensionId: "code_corpus",
+            required: 1,
+            verified: 0,
+            assets: [],
+            state: "open",
+            reasons: ["缺少开源代码仓"],
+          },
+        ],
+      );
+      const afterDiscovery = await swarmSvc.pollScout(ACCOUNT_ID, DOSSIER_ID);
+      expect(afterDiscovery.scout?.status).toBe("done");
+      expect(afterDiscovery.scout?.gaps?.[0]?.suggestedGapKind).toBe("missing_code");
+      expect(afterDiscovery.scout?.knownPitfalls?.[0]?.topic).toBe("量词顺序");
+      expect(afterDiscovery.materials[0]?.landingUrl).toBe("https://example.edu/book-landing");
+      expect(afterDiscovery.materials[0]?.assetId).toBe(itemPdf);
+      expect(afterDiscovery.materials[0]?.probeStatus).toBe("passed");
+      expect(afterDiscovery.materials[0]?.tocDigest).toContain("Quantifiers and Proofs");
+      expect(afterDiscovery.materials[1]?.type).toBe("exam_archive");
+      expect(afterDiscovery.materials[1]?.hasSolutions).toBe(true);
+
+      // 2) audit 复检深挖
+      const auditContractCheck = buildAuditContract(await store.read(ACCOUNT_ID, DOSSIER_ID), ["M01"]);
+      expect(auditContractCheck.mode).toBe("audit");
+      expect(auditContractCheck.targets?.[0]?.targetId).toBe("M01");
+
+      await swarmSvc.auditMaterials(ACCOUNT_ID, DOSSIER_ID, { materialIds: ["M01"] });
+      currentSnap = makeSnap(auditRunId, dispatched[1]!.contract, [
+        {
+          tempKey: "M01",
+          type: "textbook",
+          title: "Book of Proof",
+          source: "Hammack",
+          url: "https://example.edu/book.pdf",
+          landingUrl: "https://example.edu/book-landing",
+          status: "kept",
+          targetIds: ["M01"],
+          probeStatus: "passed",
+          probeDetail: "1-hop PDF verified",
+          assetId: itemPdf,
+        },
+      ]);
+      const afterAudit = await swarmSvc.pollScout(ACCOUNT_ID, DOSSIER_ID);
+      expect(afterAudit.materials.find((m) => m.id === "M01")?.probeDetail).toBe("1-hop PDF verified");
+
+      // 3) supplement 单缺口补件，自动挂载到 U1
+      const suppContractCheck = buildSupplementContract(await store.read(ACCOUNT_ID, DOSSIER_ID), {
+        targetId: "U1",
+        gapKind: "missing_code",
+      });
+      expect(suppContractCheck.mode).toBe("supplement");
+      expect(suppContractCheck.targets?.[0]?.targetId).toBe("U1");
+
+      await swarmSvc.supplementGap(ACCOUNT_ID, DOSSIER_ID, {
+        targetId: "U1",
+        gapKind: "missing_code",
+        reason: "补开源证明验证仓",
+      });
+      currentSnap = makeSnap(suppRunId, dispatched[2]!.contract, [
+        {
+          tempKey: "k-repo",
+          type: "github",
+          title: "SageMath Proofs",
+          source: "sagemath/sage",
+          url: "https://github.com/sagemath/sage",
+          status: "kept",
+          targetIds: ["U1"],
+          assetId: itemRepo,
+        },
+      ]);
+      const afterSupp = await swarmSvc.pollScout(ACCOUNT_ID, DOSSIER_ID);
+      const repoMat = afterSupp.materials.find((m) => m.type === "github");
+      expect(repoMat).toBeTruthy();
+      expect(afterSupp.nodes.find((n) => n.id === "U1")?.boundMaterials).toContain(repoMat!.id);
+
+      // 绑定所有 4 份材料到 U1 并调用 04 anchors.ts：验证 4 种 sidecar 全部命中本机快照，零公网抓取
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        const u1 = p.nodes.find((n) => n.id === "U1")!;
+        u1.boundMaterials = p.materials.map((m) => m.id);
+        u1.anchors = null;
+      });
+
+      const sidecars: Record<string, string> = {
+        [`${itemPdf}:toc`]: JSON.stringify([{ id: "p2", title: "Quantifiers and Proofs", page: 2 }]),
+        [`${itemPdf}:pages.jsonl`]: [
+          JSON.stringify({ page: 1, text: "Cover Page Copyright" }),
+          JSON.stringify({ page: 2, text: "Chapter 2 Quantifiers\nLet eps := tolerance > 0.\nFor every eps there exists N such that proof holds." }),
+        ].join("\n"),
+        [`${itemWeb}:content.md`]: "# Midterm Exam Quantifiers\nShow that quantifier order matters in proof by contradiction.\n",
+        [`${itemWeb}:headings`]: JSON.stringify([{ id: "h1", title: "Midterm Exam Quantifiers", charOffset: 0 }]),
+        [`${itemVid}:transcript`]: JSON.stringify([
+          { start: 10, end: 50, text: "Welcome to logic and quantifiers." },
+          { start: 50, end: 110, text: "Let us construct a counterexample to reversing quantifiers." },
+        ]),
+        [`${itemRepo}:meta`]: JSON.stringify({ canonicalRepo: "sagemath/sage", defaultBranch: "main", commitSha: "abc1234" }),
+        [`${itemRepo}:tree`]: JSON.stringify({ entries: [{ path: "src/quantifier.py", type: "blob" }] }),
+        [`${itemRepo}:snippets`]: JSON.stringify([
+          { path: "src/quantifier.py", startLine: 10, endLine: 15, text: "def verify_quantifier(eps):\n    return eps > 0\n" },
+        ]),
+      };
+
+      const anchors = createAnchorService({
+        store,
+        evidencePack: {
+          readManifest: async () => manifest,
+          readSidecarText: async (_key, itemId, sidecar) => sidecars[`${itemId}:${sidecar}`] ?? null,
+        },
+        fetch: async () => {
+          throw new Error("命中 Evidence Pack 时不应触发公网 fetch");
+        },
+        exec: async () => {
+          throw new Error("命中 Evidence Pack 时不应调用 pdftotext/yt-dlp");
+        },
+      });
+
+      const pack = await anchors.extractNodeAnchors(ACCOUNT_ID, DOSSIER_ID, "U1", { force: true });
+      expect(pack.textbookAnchors.length).toBe(2);
+      expect(pack.textbookAnchors[0]?.source).toBe("evidence_pack");
+      expect(pack.textbookAnchors[0]?.pageRange).toEqual([2, 2]);
+      expect(pack.textbookAnchors[0]?.verbatimExcerpt).toContain("For every eps");
+      expect(pack.textbookAnchors[1]?.source).toBe("evidence_pack");
+      expect(pack.textbookAnchors[1]?.sectionTitle).toBe("Midterm Exam Quantifiers");
+      expect(pack.videoAnchors.length).toBe(1);
+      expect(pack.videoAnchors[0]?.source).toBe("evidence_pack");
+      expect(pack.videoAnchors[0]?.startSec).toBe(10);
+      expect(pack.repoAnchors.length).toBe(1);
+      expect(pack.repoAnchors[0]?.source).toBe("evidence_pack");
+      expect(pack.repoAnchors[0]?.filePath).toBe("src/quantifier.py");
+      expect(pack.repoAnchors[0]?.lineRange[0]).toBe(10);
+      expect(pack.repoAnchors[0]?.url).toContain("abc1234/src/quantifier.py#L10-");
+
+      swarmSvc.stop();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
