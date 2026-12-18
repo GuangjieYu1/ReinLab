@@ -327,7 +327,7 @@ async function magpieChatJson(input: {
       model: magpieModel,
       max_tokens: input.maxTokens ?? 8192,
       temperature: 0,
-      reasoning_effort: "low",
+      thinking: { type: "disabled" },
       messages: [
         { role: "system", content: input.system },
         { role: "user", content: input.user },
