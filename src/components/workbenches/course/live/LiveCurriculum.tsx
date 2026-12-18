@@ -32,13 +32,30 @@ function ensureKatexLoaded(adapter: LiveCurriculumAdapter): Promise<void> {
       link.id = cssId;
       link.rel = 'stylesheet';
       link.href = adapter.katexAssetUrl('katex.min.css');
+      link.onerror = () => link.remove();
       document.head.appendChild(link);
     }
     const jsId = 'reinlab-curr-katex-js';
     const existing = document.getElementById(jsId) as HTMLScriptElement | null;
     if (existing) {
-      resolve();
-      return;
+      if ((window as unknown as { katex?: unknown }).katex) {
+        resolve();
+        return;
+      }
+      if (existing.dataset.failed === '1') {
+        existing.remove();
+      } else {
+        existing.addEventListener('load', () => {
+          window.dispatchEvent(new Event('reinlab:katex-ready'));
+          resolve();
+        }, { once: true });
+        existing.addEventListener('error', () => {
+          existing.remove();
+          katexLoadPromise = null;
+          resolve();
+        }, { once: true });
+        return;
+      }
     }
     const script = document.createElement('script');
     script.id = jsId;
@@ -49,6 +66,8 @@ function ensureKatexLoaded(adapter: LiveCurriculumAdapter): Promise<void> {
       resolve();
     };
     script.onerror = () => {
+      script.dataset.failed = '1';
+      script.remove();
       katexLoadPromise = null;
       resolve();
     };

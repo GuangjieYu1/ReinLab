@@ -140,7 +140,7 @@ export function mountCurriculumRuntime(rootEl: HTMLElement, opts: CurriculumMoun
   };
   onWin('reinlab:katex-ready', () => {
     if (destroyed || !S.project) return;
-    if (S.step === 4) { renderV04Stage(); renderTutorBody(); }
+    if (S.step === 4) { renderV04Stage(); renderTutorBody(); if (S.examOpen) renderExam(); }
   });
 
 
@@ -328,14 +328,15 @@ function renderRichMd(text, opts = {}) {
     (a, pre, f, lang, code) => `${pre}${put('c', mdCodeHtml(code, lang))}`);
   s = s.replace(/`([^`\n]+)`/g, (a, c) => put('i', `<code>${esc(c)}</code>`));
   s = s.replace(/\\\$/g, () => put('i', '$'));
-  // 2) 公式：块级 $$…$$ / \[…\]，行内 \(…\) / $…$（避开货币与孤立美元）
+  // 2) 公式：块级 $$…$$ / \[…\]（兼容双反斜杠），行内 \(…\) / $…$（避开货币与孤立美元，兼容含反斜杠的 $ \cmd $）
   const blockTag = inlineMode ? 'span' : 'div';
-  s = s.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (a, x, y) => {
-    const ph = put('b', `<${blockTag} class="curr-math-block">${katexHtml(x ?? y, true)}</${blockTag}>`);
+  s = s.replace(/\$\$([\s\S]+?)\$\$|\\\\\[([\s\S]+?)\\\\\]|\\\[([\s\S]+?)\\\]/g, (a, x, y, z) => {
+    const ph = put('b', `<${blockTag} class="curr-math-block">${katexHtml(x ?? y ?? z, true)}</${blockTag}>`);
     return inlineMode ? ph : `\n${ph}\n`;
   });
-  s = s.replace(/\\\(([\s\S]+?)\\\)/g, (a, x) => put('m', katexHtml(x, false)));
+  s = s.replace(/\\\\\(([\s\S]+?)\\\\\)|\\\(([\s\S]+?)\\\)/g, (a, x, y) => put('m', katexHtml(x ?? y, false)));
   s = s.replace(/(^|[^\w$¥￥])\$(?=\S)([^$\n]*?\S)\$(?![\w$])/g, (a, pre, x) => `${pre}${put('m', katexHtml(x, false))}`);
+  s = s.replace(/(^|[^\w$¥￥])\$\s+([^$\n]*\\[^$\n]*?)\s+\$(?![\w$])/g, (a, pre, x) => `${pre}${put('m', katexHtml(x, false))}`);
 
   // 3) 行级 Markdown
   const inl = (t) => esc(t)
@@ -4074,6 +4075,49 @@ function renderSlideEmpty(lesson) {
   </div></div>`;
 }
 
+// 在已消毒的 OpenMAIC HTML 文本框节点内就地渲染 LaTeX（保留原富文本标签与样式，跳过代码与已渲染 KaTeX）
+const INLINE_MATH_RE = /\$\$([\s\S]+?)\$\$|\\\\\[([\s\S]+?)\\\\\]|\\\[([\s\S]+?)\\\]|\\\\\(([\s\S]+?)\\\\\)|\\\(([\s\S]+?)\\\)|(^|[^\w$¥￥])\$(?=\S)([^$\n]*?\S)\$(?![\w$])|(^|[^\w$¥￥])\$\s+([^$\n]*\\[^$\n]*?)\s+\$(?![\w$])/g;
+function renderMathInEl(root) {
+  if (!root || !/\$|\\\(|\\\[/.test(root.textContent || '')) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) {
+    const p = n.parentElement;
+    if (!p || p.closest('code,pre,script,style,.katex,.katex-mathml,.katex-html')) continue;
+    if (/\$|\\\(|\\\[/.test(n.nodeValue || '')) nodes.push(n);
+  }
+  for (const tn of nodes) {
+    const raw = tn.nodeValue || '';
+    INLINE_MATH_RE.lastIndex = 0;
+    let last = 0, m, changed = false;
+    const frag = document.createDocumentFragment();
+    while ((m = INLINE_MATH_RE.exec(raw))) {
+      const idx = m.index;
+      const pre = m[6] ?? m[8] ?? '';
+      if (idx + pre.length > last) {
+        frag.appendChild(document.createTextNode(raw.slice(last, idx + pre.length)));
+      }
+      const displayExpr = m[1] ?? m[2] ?? m[3];
+      const inlineExpr = m[4] ?? m[5] ?? m[7] ?? m[9];
+      const span = document.createElement('span');
+      if (displayExpr != null) {
+        span.className = 'curr-math-block';
+        span.innerHTML = katexHtml(displayExpr, true);
+      } else {
+        span.innerHTML = katexHtml(inlineExpr, false);
+      }
+      frag.appendChild(span);
+      last = idx + m[0].length;
+      changed = true;
+    }
+    if (changed) {
+      if (last < raw.length) frag.appendChild(document.createTextNode(raw.slice(last)));
+      tn.parentNode?.replaceChild(frag, tn);
+    }
+  }
+}
+
 // ── 幻灯片核心：1000×562.5 坐标系等比缩放 ──
 function renderScene(scene, pg, lesson) {
   const wrap = $('#curr-slide-wrap');
@@ -4108,6 +4152,7 @@ function renderScene(scene, pg, lesson) {
     if (e.rotate) d.style.transform = `rotate(${e.rotate}deg)`;
     if (e.type === 'text') {
       d.innerHTML = sanitizeHtml(e.content);
+      renderMathInEl(d);
       if (e.defaultColor) d.style.color = e.defaultColor;
     } else if (e.type === 'shape') {
       const [vbW, vbH] = (e.viewBox && e.viewBox.length === 2) ? e.viewBox : [1, 1];
@@ -4450,7 +4495,7 @@ function voiceBarHtml() {
         <button class="curr-vsfx" id="curr-vsfx" aria-pressed="${VOICE.sfx ? 'true' : 'false'}" title="机械拟音开关">SFX</button>
       </div>
       <ol class="curr-vscript" id="curr-vscript" hidden>
-        ${VOICE.viewLines.map((t, i) => `<li><button data-li="${i}"><em>${String(i + 1).padStart(2, '0')}</em><span>${esc(t)}</span></button></li>`).join('')}
+        ${VOICE.viewLines.map((t, i) => `<li><button data-li="${i}"><em>${String(i + 1).padStart(2, '0')}</em><span>${/\$|\\\(|\\\[/.test(t) ? renderRichMd(t, { inline: true, linkMaterials: false }) : esc(t)}</span></button></li>`).join('')}
       </ol>
     </div>`;
 }
@@ -4505,7 +4550,15 @@ function voiceUi() {
   const ix = $('#curr-vidx', bar);
   if (ix) ix.textContent = idx >= 0 && on ? `${idx + 1} / ${total}` : `— / ${total}`;
   const st = $('#curr-vsub-text', bar);
-  if (st) st.textContent = idx >= 0 && on ? VOICE.viewLines[idx] || '' : total ? `本页讲稿 ${total} 句 · 点此展开，点任意一句跳读` : '本页暂无讲稿';
+  if (st) {
+    if (idx >= 0 && on) {
+      const line = VOICE.viewLines[idx] || '';
+      if (/\$|\\\(|\\\[/.test(line)) st.innerHTML = renderRichMd(line, { inline: true, linkMaterials: false });
+      else st.textContent = line;
+    } else {
+      st.textContent = total ? `本页讲稿 ${total} 句 · 点此展开，点任意一句跳读` : '本页暂无讲稿';
+    }
+  }
   const sub = $('#curr-vsub', bar);
   sub?.setAttribute('aria-expanded', VOICE.scriptOpen ? 'true' : 'false');
   const sc = $('#curr-vscript', bar);
