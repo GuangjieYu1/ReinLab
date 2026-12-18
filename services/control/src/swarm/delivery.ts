@@ -1,0 +1,3560 @@
+/**
+ * 结构化契约交付与统一结算入口（54b §5）。
+ *
+ * - 负责交付草稿的绑定校验、缺值降级、schema 校验与冻结；
+ * - 冻结时按目标/要求和资产指纹组装 Evidence Pack 清单；
+ * - 统一结算入口只为 v2（driver_version >= 2 && contract.version === 2）开新版本。
+ */
+import type pg from "pg";
+import { createHash, randomUUID } from "node:crypto";
+import Ajv, { type ErrorObject } from "ajv";
+import type {
+  Cell,
+  Claim,
+  ContractResult,
+  Evidence,
+  EvidencePackItem,
+  EvidencePackManifest,
+  GapMatrix,
+  Lane,
+  SwarmContract,
+  SwarmEndReason,
+  SwarmJson,
+  SwarmReport,
+  SwarmRunState,
+  ValidWindow,
+} from "@reinlab/contracts";
+import { ApiFailure } from "../api/errors";
+import {
+  buildReport,
+  claimEvidenceIds,
+  claimRow,
+  evaluateClaimGate,
+  findSubmission,
+  loadClaim,
+  putClaim,
+  putEvidence,
+  readClaim,
+  recordSubmission,
+  type EvidenceInput,
+  type SubmissionResult,
+} from "./blackboard";
+import { computeProjection, type Cut, type Projection, type RunKey } from "./coverage";
+import { buildFrozenBundle, evidenceItemId, type Frozen } from "./archive";
+import { enqueueAction, type SwarmAction } from "./driver";
+import { canonicalContractJson, validateDeliverySchema } from "./contract";
+import {
+  configuredDocumentStore,
+  readDocumentAsset,
+  storeDocumentAsset,
+} from "../sensing/documents";
+import { PREFLIGHT_RULE_VERSION } from "../sensing/preflight";
+import { loadFold } from "./project";
+
+type Client = pg.PoolClient;
+
+export type FinishCause =
+  | "answered"
+  | "limit"
+  | "all_blocked"
+  | "user_finished"
+  | "user_wrote_disputes"
+  | "error"
+  | "cancelled";
+
+export type DraftBinding = {
+  pointer: string;
+  targetId: string | null;
+  claimId?: string;
+  claimVersion?: number;
+  evidenceIds?: string[];
+  probeIds?: string[];
+  from:
+    | "claim.text"
+    | "evidence.quote"
+    | "record"
+    | "sourceUrl"
+    | "finalUrl"
+    | "landingUrl"
+    | "wgs84"
+    | "assetId"
+    | "evidenceId"
+    | "probeId"
+    | "poiId"
+    | "measurement";
+  field?: string;
+};
+export type DeliveryDraft = { data: SwarmJson; bindings: DraftBinding[] };
+export type Exhaust = {
+  targetId: string | null;
+  dimensionId: string;
+  scope: string;
+  from: string;
+  to: string;
+};
+export type Candidate = {
+  taskId: string;
+  targetId: string | null;
+  dimensionIds: string[];
+  text: string;
+  scope: string;
+  conditions: string[];
+  validWindow: ValidWindow;
+  evidenceIds: string[];
+  locator: NonNullable<Evidence["locator"]>;
+};
+export type Binding = ContractResult["bindings"][number];
+
+export type DeliveryRuntime = {
+  database: {
+    withAccount<T>(account: string, work: (client: Client) => Promise<T>): Promise<T>;
+  };
+  dossierOf?: (client: Client, account: string, runId: string) => Promise<string | null>;
+  extractCandidates?: (input: {
+    text: string;
+    evidence: Evidence[];
+    signal: AbortSignal;
+  }) => Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }>;
+  spendGuard?: {
+    reserve: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservedCny?: number | null;
+      inputTokensUpper?: number;
+      outputTokensUpper?: number;
+    }) => Promise<any>;
+    settle: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      known: boolean;
+      actualCny: number | null;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
+      reservation?: unknown;
+    }) => Promise<any>;
+    release: (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservation?: unknown;
+    }) => Promise<any>;
+  };
+  settleTerminal?: (client: Client, account: string, runId: string, reason: string) => Promise<void>;
+  emitRun?: (client: Client, account: string, runId: string) => Promise<void>;
+  createDivergenceCard?: (client: Client, account: string, row: Record<string, any>) => Promise<void>;
+  validateBackfillEvidence?: (
+    client: Client,
+    context: { account: string; runId: string; member: string; targetKey?: string },
+    evidenceId: string,
+    index: number,
+  ) => Promise<void>;
+  extractTimeoutMs?: number;
+};
+
+let runtime: DeliveryRuntime | null = null;
+export function configureDeliveryRuntime(next: DeliveryRuntime | null): void {
+  runtime = next;
+}
+
+function requireRuntime(): DeliveryRuntime {
+  if (!runtime) throw new ApiFailure("DELIVERY_RUNTIME_MISSING", 503, "交付运行时尚未配置。");
+  return runtime;
+}
+
+const sha256Text = (value: string) => createHash("sha256").update(value).digest("hex");
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const asRecord = (value: unknown): Record<string, any> =>
+  isPlainObject(value) ? value : {};
+const asText = (value: unknown): string => (typeof value === "string" ? value : "");
+const parseJsonObj = (value: unknown): Record<string, any> => {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return isPlainObject(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return isPlainObject(value) ? value : {};
+};
+const hasOwn = (target: object, key: PropertyKey) =>
+  Object.prototype.hasOwnProperty.call(target, key);
+
+function bindingFailure(path: string, message: string): never {
+  throw new ApiFailure("BINDING_INVALID", 422, `${path}：${message}`, {
+    path,
+    errors: [{ path, message }],
+  });
+}
+
+type PointerSegment = string;
+function parseJsonPointer(pointer: unknown, path: string): PointerSegment[] {
+  if (typeof pointer !== "string") bindingFailure(path, "pointer 必须是字符串。");
+  if (pointer === "") return [];
+  if (!pointer.startsWith("/")) bindingFailure(path, "pointer 必须以 / 开头。");
+  const rawSegments = pointer.slice(1).split("/");
+  return rawSegments.map((raw) => {
+    if (/~(?![01])/.test(raw)) bindingFailure(path, "JSON Pointer 转义非法（只允许 ~0/~1）。");
+    return raw.replace(/~1/g, "/").replace(/~0/g, "~");
+  });
+}
+
+function escapePointerSegment(segment: string): string {
+  return segment.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function pointerOf(segments: PointerSegment[]): string {
+  return segments.length ? "/" + segments.map(escapePointerSegment).join("/") : "";
+}
+
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function expandBindingPointers(
+  data: unknown,
+  segments: PointerSegment[],
+  bindingPath: string,
+): PointerSegment[][] {
+  let branches: PointerSegment[][] = [[]];
+  for (const segment of segments) {
+    const next: PointerSegment[][] = [];
+    for (const branch of branches) {
+      let current: unknown = data;
+      let valid = true;
+      for (const part of branch) {
+        if (Array.isArray(current)) {
+          const index = Number(part);
+          if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) {
+            valid = false;
+            break;
+          }
+          current = current[index];
+        } else if (isPlainObject(current)) {
+          if (DANGEROUS_KEYS.has(part) || !hasOwn(current, part)) {
+            valid = false;
+            break;
+          }
+          current = current[part];
+        } else {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) continue;
+      if (segment === "*") {
+        if (!Array.isArray(current)) bindingFailure(bindingPath, "星号通配只能用于数组。");
+        for (let index = 0; index < current.length; index += 1) {
+          next.push([...branch, String(index)]);
+        }
+        continue;
+      }
+      if (DANGEROUS_KEYS.has(segment)) bindingFailure(bindingPath, "pointer 不能指向危险原型键。");
+      if (Array.isArray(current)) {
+        if (!/^(?:0|[1-9]\d*)$/.test(segment))
+          bindingFailure(bindingPath, `数组下标非法：${segment}。`);
+        const index = Number(segment);
+        if (!Number.isSafeInteger(index) || index < 0 || index >= current.length)
+          bindingFailure(bindingPath, `数组下标越界：${segment}。`);
+      } else if (isPlainObject(current)) {
+        if (!hasOwn(current, segment))
+          bindingFailure(bindingPath, `路径不存在：${segment}。`);
+      } else {
+        bindingFailure(bindingPath, "pointer 指向了不可展开的值。");
+      }
+      next.push([...branch, segment]);
+    }
+    branches = next;
+    if (!branches.length) break;
+  }
+  return branches;
+}
+
+function readPointerValue(data: unknown, segments: string[]): unknown {
+  let current: unknown = data;
+  for (const segment of segments) {
+    if (Array.isArray(current)) {
+      const index = Number(segment);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return undefined;
+      current = current[index];
+    } else if (isPlainObject(current)) {
+      if (DANGEROUS_KEYS.has(segment) || !hasOwn(current, segment)) return undefined;
+      current = current[segment];
+    } else return undefined;
+  }
+  return current;
+}
+
+function writePointerValue(data: unknown, segments: string[], value: unknown): boolean {
+  if (!segments.length) return false;
+  let current: unknown = data;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    if (Array.isArray(current)) {
+      const index = Number(segment);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return false;
+      current = current[index];
+    } else if (isPlainObject(current)) {
+      if (DANGEROUS_KEYS.has(segment) || !hasOwn(current, segment)) return false;
+      current = current[segment];
+    } else return false;
+  }
+  const last = segments[segments.length - 1];
+  if (Array.isArray(current)) {
+    const index = Number(last);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return false;
+    current[index] = value;
+    return true;
+  }
+  if (isPlainObject(current)) {
+    if (DANGEROUS_KEYS.has(last) || !hasOwn(current, last)) return false;
+    current[last] = value;
+    return true;
+  }
+  return false;
+}
+
+function deletePointerValue(data: unknown, segments: string[]): boolean {
+  if (!segments.length) return false;
+  let current: unknown = data;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    if (Array.isArray(current)) {
+      const index = Number(segment);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) return false;
+      current = current[index];
+    } else if (isPlainObject(current)) {
+      if (DANGEROUS_KEYS.has(segment) || !hasOwn(current, segment)) return false;
+      current = current[segment];
+    } else return false;
+  }
+  const last = segments[segments.length - 1];
+  if (isPlainObject(current) && !DANGEROUS_KEYS.has(last) && hasOwn(current, last)) {
+    delete current[last];
+    return true;
+  }
+  return false;
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    return a.every((entry, index) => deepEqual(entry, b[index]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    return ka.every((key) => hasOwn(b, key) && deepEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+/** a 是 b 的逐字段深等子集（数组也必须逐元素深等）。 */
+function isSubsetOf(a: unknown, b: unknown): boolean {
+  if (isPlainObject(a) && isPlainObject(b)) {
+    for (const [key, value] of Object.entries(a)) {
+      if (!hasOwn(b, key)) return false;
+      if (!isSubsetOf(value, b[key])) return false;
+    }
+    return true;
+  }
+  return deepEqual(a, b);
+}
+
+function resolveLocalSchema(
+  root: Record<string, any>,
+  schema: Record<string, any> | null,
+  depth = 0,
+): Record<string, any> | null {
+  if (!schema || depth > 16) return schema;
+  if (typeof schema.$ref === "string" && schema.$ref.startsWith("#/")) {
+    const parts = schema.$ref
+      .slice(2)
+      .split("/")
+      .map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
+    let current: any = root;
+    for (const part of parts) {
+      if (!isPlainObject(current) || !hasOwn(current, part)) return schema;
+      current = current[part];
+    }
+    if (isPlainObject(current)) return resolveLocalSchema(root, current, depth + 1);
+  }
+  return schema;
+}
+
+function schemaForSegments(
+  root: Record<string, any>,
+  segments: string[],
+  current: Record<string, any> | null = root,
+): Record<string, any> | null {
+  let schema: Record<string, any> | null = current;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    schema = resolveLocalSchema(root, schema);
+    if (!schema) return null;
+    if (isPlainObject(schema)) {
+      if (isPlainObject(schema.properties) && hasOwn(schema.properties, segment)) {
+        schema = schema.properties[segment] as Record<string, any>;
+        continue;
+      }
+      if (isPlainObject(schema.additionalProperties)) {
+        schema = schema.additionalProperties as Record<string, any>;
+        continue;
+      }
+      if (schema.type === "array" || schema.items) {
+        schema = Array.isArray(schema.items)
+          ? (schema.items[0] ?? null)
+          : isPlainObject(schema.items)
+            ? schema.items
+            : null;
+        continue;
+      }
+      for (const combo of ["anyOf", "oneOf", "allOf"] as const) {
+        if (Array.isArray(schema[combo])) {
+          const rest = segments.slice(i);
+          for (const entry of schema[combo]) {
+            if (!isPlainObject(entry)) continue;
+            const resolved = resolveLocalSchema(root, entry);
+            if (!resolved || resolved === schema) continue;
+            const found = schemaForSegments(root, rest, resolved);
+            if (found) return found;
+          }
+          return null;
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+  return resolveLocalSchema(root, schema);
+}
+
+function schemaAllowsNull(schema: Record<string, any> | null): boolean {
+  if (!schema) return false;
+  if (schema.nullable === true) return true;
+  if (schema.type === "null") return true;
+  if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
+  if (Array.isArray(schema.enum) && schema.enum.includes(null)) return true;
+  if (Array.isArray(schema.anyOf) && schema.anyOf.some((entry: any) => schemaAllowsNull(entry)))
+    return true;
+  if (Array.isArray(schema.oneOf) && schema.oneOf.some((entry: any) => schemaAllowsNull(entry)))
+    return true;
+  if (
+    Array.isArray(schema.allOf) &&
+    schema.allOf.length > 0 &&
+    schema.allOf.every((entry: any) => schemaAllowsNull(entry))
+  )
+    return true;
+  return false;
+}
+
+function schemaIsRequired(root: Record<string, any>, segments: string[]): boolean {
+  if (!segments.length) return true;
+  const parent = schemaForSegments(root, segments.slice(0, -1));
+  if (!parent) return false;
+  return Array.isArray(parent.required) && parent.required.includes(segments.at(-1) as string);
+}
+
+function schemaAtPath(root: Record<string, any>, segments: string[]): Record<string, any> | null {
+  return schemaForSegments(root, segments);
+}
+
+function isControlKey(key: string, value: unknown, contract: SwarmContract): boolean {
+  if (
+    ["targetId", "dimensionId", "dimensionIds", "status", "verdict", "state", "kind", "type"].includes(
+      key,
+    )
+  ) {
+    if (key === "targetId" || key === "dimensionId")
+      return typeof value === "string" && contractValueAllowed(contract, value);
+    if (key === "dimensionIds")
+      return Array.isArray(value) && value.every((entry) => contractValueAllowed(contract, entry));
+    return true;
+  }
+  return false;
+}
+
+function contractValueAllowed(contract: SwarmContract, value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  return (
+    contract.coverageDimensions.some((dim) => dim.id === value) ||
+    (contract.targets ?? []).some((target) => target.targetId === value)
+  );
+}
+
+const URL_RE = /https?:\/\/[^\s)"'\]}`]+/gi;
+function tryNormalizeUrlValue(raw: string): string {
+  try {
+    const url = new URL(raw.replace(/[.,;:!?。，；：！？]+$/g, ""));
+    url.protocol = url.protocol.toLowerCase();
+    url.hostname = url.hostname.toLowerCase();
+    if (url.protocol === "https:" && url.port === "443") url.port = "";
+    if (url.protocol === "http:" && url.port === "80") url.port = "";
+    url.hash = "";
+    return url.href;
+  } catch {
+    return raw;
+  }
+}
+
+function matchedUrls(value: string): string[] {
+  return [...value.matchAll(URL_RE)]
+    .map((match) => tryNormalizeUrlValue(match[0]))
+    .filter(Boolean);
+}
+
+function extractUrlsDeep(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    for (const url of matchedUrls(value)) out.add(url);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) extractUrlsDeep(entry, out, depth + 1);
+    return;
+  }
+  if (isPlainObject(value))
+    for (const entry of Object.values(value)) extractUrlsDeep(entry, out, depth + 1);
+}
+
+function isCoordinatePair(value: unknown): value is [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number" &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1]) &&
+    Math.abs(value[0]) <= 180 &&
+    Math.abs(value[1]) <= 90
+  );
+}
+
+const SAFE_MEASUREMENT_FIELDS: Record<string, Set<string>> = {
+  direct_pdf: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "pages",
+    "tool",
+    "textLength",
+    "nonEmptyPages",
+    "pageLocators",
+    "pageTextLengths",
+    "sha256",
+    "bytes",
+    "mimeType",
+    "sourceUrl",
+    "landingUrl",
+    "finalUrl",
+    "httpStatus",
+  ]),
+  high_res_image: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "width",
+    "height",
+    "longEdge",
+    "aspectRatio",
+    "format",
+    "mimeType",
+    "sha256",
+    "bytes",
+    "url",
+    "sourceUrl",
+    "pageUrl",
+    "pageTitle",
+    "author",
+    "platform",
+    "finalUrl",
+    "httpStatus",
+  ]),
+  readable_webpage: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "title",
+    "charCount",
+    "minChars",
+    "httpStatus",
+    "publishedAt",
+    "sourceTier",
+    "headingsCount",
+    "mimeType",
+    "sha256",
+    "bytes",
+    "url",
+    "sourceUrl",
+    "finalUrl",
+  ]),
+  captioned_video: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "provider",
+    "platform",
+    "videoId",
+    "title",
+    "language",
+    "track",
+    "timecodeChecked",
+    "cueCount",
+    "durationSeconds",
+    "publishedAt",
+    "fetchedAt",
+    "url",
+    "sourceUrl",
+    "finalUrl",
+  ]),
+  geo_point: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "provider",
+    "poiId",
+    "name",
+    "district",
+    "queriedAt",
+    "rawDatum",
+    "rawCoords",
+    "wgs84",
+    "precision",
+  ]),
+  git_repo: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "canonicalRepo",
+    "repoUrl",
+    "defaultBranch",
+    "commitSha",
+    "treeSha",
+    "license",
+    "sourceItemCount",
+    "sourceFileCount",
+    "provider",
+  ]),
+  document: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "docId",
+    "urlKey",
+    "pageType",
+    "title",
+    "httpStatus",
+    "mimeType",
+    "tocCount",
+    "chainLength",
+  ]),
+  receipt: new Set([
+    "kind",
+    "passed",
+    "reasonCode",
+    "ruleVersion",
+    "targetKey",
+    "requirementId",
+    "sourceLevel",
+    "sourceCriterion",
+  ]),
+};
+
+function allowedMeasurementField(kind: string, field: string): boolean {
+  const set = SAFE_MEASUREMENT_FIELDS[kind];
+  if (set) return set.has(field);
+  return Object.values(SAFE_MEASUREMENT_FIELDS).some((entry) => entry.has(field));
+}
+
+function normalizeUtcIso(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+
+function formatAjvError(error: ErrorObject): string {
+  const instancePath = String(error.instancePath || "");
+  const keyword = String(error.keyword || "");
+  const message = String(error.message || "").replace(/\s+/g, " ").trim();
+  if (keyword === "required") {
+    const missing = String((error.params as { missingProperty?: unknown })?.missingProperty ?? "");
+    const path = `${instancePath}/${missing}`.replace(/\/+/g, "/");
+    return `${path || "/"} required missingProperty`;
+  }
+  if (keyword === "additionalProperties") {
+    const extra = String(
+      (error.params as { additionalProperty?: unknown })?.additionalProperty ?? "",
+    );
+    const path = extra ? `${instancePath}/${extra}` : instancePath || "/";
+    return `${path} additionalProperties ${message}`;
+  }
+  return `${instancePath || "/"} ${keyword} ${message}`;
+}
+
+type ProbeDbRow = {
+  id: string;
+  receiptId: string;
+  targetKey: string;
+  requirementId: string;
+  ruleVersion: string;
+  passed: boolean;
+  reason: string | null;
+  measurements: Record<string, any>;
+  observedAt: string;
+};
+
+type BuildCredentialContext = {
+  claim: Claim | null;
+  evidences: Evidence[];
+  probes: ProbeDbRow[];
+  docs: Array<Record<string, any>>;
+  items: EvidencePackItem[];
+  evidenceIds: string[];
+  probeIds: string[];
+  allItemIds: Set<string>;
+};
+
+function readProbeDb(row: Record<string, any>): ProbeDbRow {
+  const raw = row.measurements;
+  const measurements =
+    typeof raw === "string"
+      ? (() => {
+          try {
+            return JSON.parse(raw);
+          } catch {
+            return {};
+          }
+        })()
+      : isPlainObject(raw)
+        ? raw
+        : {};
+  return {
+    id: String(row.id),
+    receiptId: String(row.receipt_id ?? ""),
+    targetKey: String(row.target_key ?? "__global__"),
+    requirementId: String(row.requirement_id ?? "global"),
+    ruleVersion: String(row.rule_version ?? ""),
+    passed: row.passed === true,
+    reason: row.reason === null || row.reason === undefined ? null : String(row.reason),
+    measurements,
+    observedAt: new Date(row.observed_at ?? Date.now()).toISOString(),
+  };
+}
+
+function probeFilesStructurallyComplete(probe: ProbeDbRow): boolean {
+  const files = asRecord(probe.measurements.files);
+  const primary = asRecord(files.primary);
+  if (typeof primary.storageKey !== "string" || !primary.storageKey) return false;
+  if (typeof primary.hash !== "string" || !/^[0-9a-f]{64}$/i.test(primary.hash)) return false;
+  if (typeof primary.bytes !== "number" || !Number.isFinite(primary.bytes) || primary.bytes < 0)
+    return false;
+  return true;
+}
+
+function publicProbeRecord(probe: ProbeDbRow): Record<string, any> {
+  const out: Record<string, any> = {
+    id: probe.id,
+    receiptId: probe.receiptId,
+    targetKey: probe.targetKey,
+    requirementId: probe.requirementId,
+    ruleVersion: probe.ruleVersion,
+    passed: probe.passed,
+    reason: probe.reason,
+    observedAt: probe.observedAt,
+  };
+  const m = probe.measurements;
+  for (const key of [
+    "kind",
+    "sha256",
+    "bytes",
+    "mimeType",
+    "width",
+    "height",
+    "pages",
+    "canonicalRepo",
+    "commitSha",
+    "platform",
+    "videoId",
+    "language",
+    "track",
+    "cueCount",
+    "provider",
+    "poiId",
+    "name",
+    "district",
+    "rawDatum",
+    "rawCoords",
+    "wgs84",
+    "precision",
+    "charCount",
+    "minChars",
+    "title",
+    "publishedAt",
+    "sourceTier",
+    "url",
+    "sourceUrl",
+    "landingUrl",
+    "finalUrl",
+    "httpStatus",
+  ]) {
+    if (m[key] !== undefined) out[key] = m[key];
+  }
+  return out;
+}
+
+async function loadCredentialContext(
+  client: Client,
+  cut: RunKey,
+  contract: SwarmContract,
+  binding: DraftBinding,
+  items: EvidencePackItem[],
+  pathBase = "bindings",
+): Promise<BuildCredentialContext> {
+  const claimId = typeof binding.claimId === "string" && binding.claimId ? binding.claimId : null;
+  const claimVersion =
+    binding.claimVersion !== undefined && binding.claimVersion !== null
+      ? Number(binding.claimVersion)
+      : null;
+  let claim: Claim | null = null;
+  let claimEvidence: string[] = [];
+  if (claimId) {
+    const rows = (
+      await client.query(
+        `select * from swarm_claim where account_id=$1 and run_id=$2 and id::text=$3
+          order by version desc`,
+        [cut.account, cut.runId, claimId],
+      )
+    ).rows as Array<Record<string, any>>;
+    if (!rows.length) bindingFailure(`${pathBase}.claimId`, "claimId 不属于本次运行。");
+    const latest = rows[0];
+    if (claimVersion === null || claimVersion !== Number(latest.version))
+      bindingFailure(`${pathBase}.claimVersion`, "claimId 与 claimVersion 必须是当前版。");
+    const exact = rows.find((row) => Number(row.version) === claimVersion);
+    if (!exact) bindingFailure(`${pathBase}.claimVersion`, "claim 版本不存在。");
+    claim = claimRow(exact);
+    claimEvidence = await claimEvidenceIds(client, cut.account, cut.runId, claim.id, claim.version);
+    claim.evidenceIds = claimEvidence;
+  }
+  const explicitEvidence = Array.isArray(binding.evidenceIds)
+    ? binding.evidenceIds.map(String)
+    : null;
+  if (claim && explicitEvidence) {
+    for (const id of explicitEvidence) {
+      if (!claimEvidence.includes(id))
+        bindingFailure(`${pathBase}.evidenceIds`, `证据 ${id} 不属于该 claim 当前版。`);
+    }
+  }
+  const evidenceIds = claimEvidence.length
+    ? explicitEvidence ?? claimEvidence
+    : explicitEvidence ?? [];
+  if (claim && explicitEvidence && claimEvidence.length === 0 && explicitEvidence.length > 0)
+    bindingFailure(`${pathBase}.evidenceIds`, "该 claim 当前版没有这些证据。");
+  const evidenceRows = evidenceIds.length
+    ? (
+        await client.query(
+          `select * from swarm_evidence where account_id=$1 and run_id=$2 and id::text = any($3::text[])`,
+          [cut.account, cut.runId, evidenceIds],
+        )
+      ).rows
+    : [];
+  const evidenceById = new Map(evidenceRows.map((row) => [String(row.id), row]));
+  for (const id of evidenceIds) {
+    if (!evidenceById.has(id)) bindingFailure(`${pathBase}.evidenceIds`, `证据 ${id} 不属于本次运行。`);
+  }
+  const evidences: Evidence[] = [];
+  for (const id of evidenceIds) {
+    const row = evidenceById.get(id)!;
+    const locatorRaw = row.locator;
+    let locator = locatorRaw;
+    if (typeof locatorRaw === "string") {
+      try {
+        locator = JSON.parse(locatorRaw);
+      } catch {
+        locator = null;
+      }
+    }
+    const sourceRaw = row.source;
+    let source = sourceRaw;
+    if (typeof sourceRaw === "string") {
+      try {
+        source = JSON.parse(sourceRaw);
+      } catch {
+        source = {};
+      }
+    }
+    evidences.push({
+      id,
+      source: source as any,
+      locator: locator as any,
+      access: row.access,
+      how: row.how,
+      discovery: row.discovery ?? undefined,
+      docId: row.doc_id ?? undefined,
+      probeId: row.probe_id ?? undefined,
+      sourceLevel: row.source_level ?? undefined,
+      sourceCriterion: row.source_criterion ?? undefined,
+      observedAt: row.observed_at ? new Date(row.observed_at).toISOString() : undefined,
+      verified: false,
+      createdAt: new Date(row.created_at ?? Date.now()).toISOString(),
+    } as Evidence);
+  }
+  const explicitProbes = Array.isArray(binding.probeIds)
+    ? binding.probeIds.map(String)
+    : [];
+  const derivedProbeIds = evidences
+    .map((evidence) => evidence.probeId)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (
+    explicitProbes.length &&
+    evidenceIds.length &&
+    explicitProbes.some((id) => !derivedProbeIds.includes(id))
+  )
+    bindingFailure(`${pathBase}.probeIds`, "probeIds 必须由所绑定的证据追到。");
+  const probeIds = [...new Set([...derivedProbeIds, ...explicitProbes])];
+  const probeRows = probeIds.length
+    ? (
+        await client.query(
+          `select * from swarm_probe where account_id=$1 and run_id=$2 and id::text = any($3::text[])`,
+          [cut.account, cut.runId, probeIds],
+        )
+      ).rows.map((row) => readProbeDb(row as Record<string, any>))
+    : [];
+  const probeById = new Map(probeRows.map((probe) => [probe.id, probe]));
+  for (const id of probeIds) {
+    if (!probeById.has(id)) bindingFailure(`${pathBase}.probeIds`, `探针 ${id} 不属于本次运行。`);
+  }
+  const docs: Array<Record<string, any>> = [];
+  const docIds = new Set<string>();
+  for (const evidence of evidences) if (evidence.docId) docIds.add(evidence.docId);
+  for (const probe of probeRows) {
+    const observed = asRecord(probe.measurements.observed);
+    const docId =
+      probe.measurements.docId ?? observed.docId ?? probe.measurements.landingDocId ?? null;
+    if (typeof docId === "string" && docId) docIds.add(docId);
+  }
+  for (const item of items) if (item.docId) docIds.add(item.docId);
+  if (docIds.size) {
+    const rows = (
+      await client.query(
+        `select * from swarm_document where account_id=$1 and run_id=$2 and doc_id = any($3::text[])`,
+        [cut.account, cut.runId, [...docIds]],
+      )
+    ).rows;
+    docs.push(...rows);
+  }
+  const matchingItems = items.filter(
+    (item) =>
+      (item.evidenceId && evidenceIds.includes(item.evidenceId)) ||
+      (item.probeId && probeIds.includes(item.probeId)) ||
+      (item.docId && docIds.has(item.docId)),
+  );
+  if (!claim && !evidences.length && !probeRows.length)
+    bindingFailure(pathBase, "绑定缺少同源主张/证据/探针凭证。");
+  if (!claim && !evidenceIds.length && !probeIds.length)
+    bindingFailure(pathBase, "纯资产观察绑定必须有实际 evidenceId 或 probeId。");
+  return {
+    claim,
+    evidences,
+    probes: probeRows,
+    docs,
+    items: matchingItems,
+    evidenceIds,
+    probeIds,
+    allItemIds: new Set(items.map((item) => item.itemId)),
+  };
+}
+
+function validateBindingTargetAndCredentials(
+  contract: SwarmContract,
+  binding: DraftBinding,
+  context: BuildCredentialContext,
+  pathBaseIn: string,
+): void {
+  const targetId = binding.targetId;
+  const pathBase = pathBaseIn;
+  if (targetId !== null && typeof targetId !== "string")
+    bindingFailure(`${pathBase}.targetId`, "targetId 必须是字符串或 null。");
+  const targetIds = (contract.targets ?? []).map((target) => target.targetId);
+  if (contract.mode === "discovery") {
+    if (targetId !== null && targetId !== undefined && !targetIds.includes(String(targetId)))
+      bindingFailure(`${pathBase}.targetId`, "targetId 不在契约 targets 内。");
+  } else {
+    if (!targetId || !targetIds.includes(String(targetId)))
+      bindingFailure(`${pathBase}.targetId`, "audit/supplement 绑定必须显式给出合法 targetId，不能按次序对齐。");
+  }
+  if (targetId === "__global__") bindingFailure(`${pathBase}.targetId`, "targetId 不能使用 __global__。");
+  if (context.claim) {
+    const expectedClaimTarget = contract.mode === "discovery" ? null : String(targetId);
+    const claimTarget =
+      context.claim.targetId === undefined || context.claim.targetId === null
+        ? null
+        : String(context.claim.targetId);
+    if (contract.mode !== "discovery" && claimTarget !== expectedClaimTarget)
+      bindingFailure(`${pathBase}.targetId`, "绑定 targetId 与 claim 所属目标不一致。");
+    const allowedDims = new Set(
+      (contract.targets ?? []).find((target) => target.targetId === targetId)?.requiredDimensions ??
+        contract.coverageDimensions.map((dim) => dim.id),
+    );
+    for (const dim of context.claim.dimensionIds ?? [])
+      if (!contract.coverageDimensions.some((entry) => entry.id === dim) && contract.mode !== "discovery")
+        bindingFailure(`${pathBase}.targetId`, `claim 维度 ${dim} 不在契约内。`);
+    void allowedDims;
+    if (context.claim.status === "falsified")
+      bindingFailure(`${pathBase}.claimId`, "证伪的 claim 不能作为成功事实绑定。");
+  }
+  const expectedProbeTarget =
+    contract.mode === "discovery" ? "__global__" : String(targetId);
+  for (const probe of context.probes) {
+    if (contract.mode !== "discovery" && probe.targetKey !== expectedProbeTarget)
+      bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
+    if (contract.mode === "discovery" && probe.targetKey !== "__global__" && probe.targetKey !== String(targetId))
+      bindingFailure(`${pathBase}.probeIds`, "探针目标与绑定目标不一致。");
+    const req = (contract.assetRequirements ?? []).find(
+      (entry) => entry.id === probe.requirementId,
+    );
+    if (probe.requirementId !== "global" && !req)
+      bindingFailure(`${pathBase}.requirementId`, "探针要求不在当前契约内。");
+    if (probe.ruleVersion !== PREFLIGHT_RULE_VERSION)
+      bindingFailure(`${pathBase}.probeIds`, "探针规则版本不是当前规则。");
+    if (context.claim && req) {
+      const dims = context.claim.dimensionIds ?? [];
+      if (dims.length && !dims.includes(req.dimensionId))
+        bindingFailure(`${pathBase}.probeIds`, "探针所属维度不在 claim 绑定维度内。");
+    }
+  }
+}
+
+function bindingSourceCount(context: BuildCredentialContext): number {
+  const hasProbes = new Set(context.probes.map((probe) => probe.id));
+  if (hasProbes.size) return hasProbes.size;
+  const hasEvidences = new Set(context.evidences.map((evidence) => evidence.id));
+  if (hasEvidences.size) return hasEvidences.size;
+  return context.claim ? 1 : 0;
+}
+
+function bindingConflictRefs(
+  claim: Claim | null,
+  context: BuildCredentialContext,
+): { conflict: boolean; refs: string[] } {
+  if (!claim) return { conflict: false, refs: [] };
+  // 在 buildContractResult 内由调用方预先查询并塞到 claim 上（内部字段）。
+  const stored = (claim as unknown as { __conflict?: { conflict: boolean; refs: string[] } })
+    .__conflict;
+  if (stored) return stored;
+  return { conflict: claim.status === "disputed", refs: claim.evidenceIds ?? [] };
+}
+
+function resolveBindingValues(
+  contract: SwarmContract,
+  binding: DraftBinding,
+  context: BuildCredentialContext,
+  pathBase: string,
+): {
+  values: any[];
+  records?: unknown[];
+  recordField?: string;
+  kinds: string[];
+} {
+  const from = binding.from;
+  const field = binding.field;
+  const probes = context.probes;
+  const items = context.items;
+  const docs = context.docs;
+  const evidences = context.evidences;
+  if (from === "measurement") {
+    if (typeof field !== "string" || !field.trim())
+      bindingFailure(`${pathBase}.field`, "measurement 绑定必须给 field。");
+    const kinds = new Set<string>();
+    for (const probe of probes) if (probe.measurements.kind) kinds.add(String(probe.measurements.kind));
+    for (const item of items) kinds.add(item.kind);
+    for (const req of contract.assetRequirements ?? []) {
+      if (probes.some((probe) => probe.requirementId === req.id)) kinds.add(req.kind);
+    }
+    if (!kinds.size) kinds.add("receipt");
+    for (const kind of kinds) {
+      if (!allowedMeasurementField(kind, field))
+        bindingFailure(`${pathBase}.field`, `measurement 字段 ${field} 不属于该资产种类的公开字段。`);
+    }
+    const values: any[] = [];
+    for (const probe of probes) {
+      const value = probe.measurements[field];
+      if (value !== undefined) values.push(value);
+    }
+    for (const item of items) {
+      const measurements = item.measurements ?? {};
+      if (hasOwn(measurements, field)) values.push(measurements[field]);
+    }
+    return { values, kinds: [...kinds] };
+  }
+  const values: any[] = [];
+  switch (from) {
+    case "claim.text":
+      if (context.claim) values.push(context.claim.text);
+      break;
+    case "evidence.quote":
+      for (const evidence of evidences) {
+        const quote = evidence.locator?.quote;
+        if (typeof quote === "string" && quote) values.push(quote);
+      }
+      break;
+    case "sourceUrl": {
+      for (const item of items)
+        if (typeof item.sourceUrl === "string" && item.sourceUrl) values.push(item.sourceUrl);
+      for (const probe of probes) {
+        const m = probe.measurements;
+        for (const candidate of [m.sourceUrl, m.url, m.finalUrl])
+          if (typeof candidate === "string" && candidate) values.push(candidate);
+      }
+      for (const doc of docs)
+        for (const candidate of [doc.final_url, doc.url_key])
+          if (typeof candidate === "string" && candidate) values.push(candidate);
+      break;
+    }
+    case "finalUrl": {
+      for (const item of items)
+        if (typeof item.finalUrl === "string" && item.finalUrl) values.push(item.finalUrl);
+      for (const probe of probes) {
+        const m = probe.measurements;
+        for (const candidate of [m.finalUrl, m.url])
+          if (typeof candidate === "string" && candidate) values.push(candidate);
+      }
+      for (const doc of docs)
+        if (typeof doc.final_url === "string" && doc.final_url) values.push(doc.final_url);
+      break;
+    }
+    case "landingUrl": {
+      for (const item of items)
+        if (typeof item.landingUrl === "string" && item.landingUrl) values.push(item.landingUrl);
+      for (const probe of probes)
+        if (typeof probe.measurements.landingUrl === "string" && probe.measurements.landingUrl)
+          values.push(probe.measurements.landingUrl);
+      break;
+    }
+    case "wgs84": {
+      for (const probe of probes)
+        if (probe.measurements.wgs84 !== undefined) values.push(probe.measurements.wgs84);
+      for (const item of items)
+        if (item.measurements?.wgs84 !== undefined) values.push(item.measurements.wgs84);
+      break;
+    }
+    case "assetId": {
+      for (const item of items) values.push(item.itemId);
+      break;
+    }
+    case "evidenceId": {
+      for (const id of context.evidenceIds) values.push(id);
+      break;
+    }
+    case "probeId": {
+      for (const id of context.probeIds) values.push(id);
+      break;
+    }
+    case "poiId": {
+      for (const probe of probes)
+        if (probe.measurements.poiId !== undefined && probe.measurements.poiId !== null)
+          values.push(probe.measurements.poiId);
+      for (const item of items)
+        if (item.measurements?.poiId !== undefined && item.measurements.poiId !== null)
+          values.push(item.measurements.poiId);
+      break;
+    }
+    case "record": {
+      const records: unknown[] = [];
+      if (context.claim) {
+        records.push({
+          id: context.claim.id,
+          version: context.claim.version,
+          text: context.claim.text,
+          basis: context.claim.basis,
+          conditions: context.claim.conditions,
+          scope: context.claim.scope ?? null,
+          validWindow: context.claim.validWindow ?? null,
+          negative: context.claim.negative ?? null,
+          status: context.claim.status,
+          author: context.claim.author,
+          targetId: context.claim.targetId ?? null,
+          dimensionIds: context.claim.dimensionIds ?? [],
+        });
+      }
+      for (const evidence of evidences)
+        records.push({
+          id: evidence.id,
+          source: evidence.source,
+          locator: evidence.locator,
+          access: evidence.access,
+          how: evidence.how,
+          docId: evidence.docId ?? null,
+          probeId: evidence.probeId ?? null,
+          sourceLevel: evidence.sourceLevel ?? null,
+          sourceCriterion: evidence.sourceCriterion ?? null,
+          sourceTier: evidence.sourceTier ?? null,
+          observedAt: evidence.observedAt ?? null,
+        });
+      for (const probe of probes) records.push(publicProbeRecord(probe));
+      for (const item of items) records.push(item);
+      for (const doc of docs)
+        records.push({
+          docId: doc.doc_id,
+          urlKey: doc.url_key,
+          finalUrl: doc.final_url,
+          pageType: doc.page_type,
+          title: doc.title,
+          bodyHash: doc.body_hash,
+          toc: doc.toc,
+          chain: doc.chain,
+        });
+      return { values: [], records, recordField: field, kinds: [] };
+    }
+    default:
+      bindingFailure(`${pathBase}.from`, `不支持的绑定来源 ${String(from)}。`);
+  }
+  return { values, kinds: [] };
+}
+
+async function loadClaimConflict(
+  client: Client,
+  account: string,
+  runId: string,
+  claim: Claim,
+): Promise<{ conflict: boolean; refs: string[] }> {
+  const rows = (
+    await client.query(
+      `select * from swarm_review
+        where account_id=$1 and run_id=$2 and claim_id=$3 and claim_version=$4
+          and kind='refute'
+        order by created_at asc, id asc`,
+      [account, runId, claim.id, claim.version],
+    )
+  ).rows as Array<Record<string, any>>;
+  const latest = rows.at(-1);
+  if (!latest) return { conflict: false, refs: [] };
+  if (String(latest.verdict ?? "") !== "upheld") return { conflict: false, refs: [] };
+  const conflictRaw = latest.conflict_refs;
+  let conflictRefs: string[] = [];
+  if (Array.isArray(conflictRaw)) conflictRefs = conflictRaw.map(String);
+  else if (typeof conflictRaw === "string") {
+    try {
+      const parsed = JSON.parse(conflictRaw);
+      if (Array.isArray(parsed)) conflictRefs = parsed.map(String);
+    } catch {
+      conflictRefs = [];
+    }
+  }
+  const reviewEvidence = Array.isArray(latest.evidence_ids)
+    ? latest.evidence_ids.map(String)
+    : [];
+  const refs = [
+    ...new Set([...conflictRefs, ...reviewEvidence, ...(claim.evidenceIds ?? [])]),
+  ];
+  const bothSides =
+    conflictRefs.length >= 2 ||
+    ((claim.evidenceIds?.length ?? 0) > 0 &&
+      reviewEvidence.some((id: string) => !(claim.evidenceIds ?? []).includes(id)));
+  if (!bothSides && claim.status !== "disputed") return { conflict: false, refs: [] };
+  return { conflict: bothSides, refs: bothSides ? refs : [] };
+}
+
+function collectDraftItems(
+  contract: SwarmContract,
+  evidenceRows: Array<Record<string, any>>,
+  probeRows: ProbeDbRow[],
+  docRows: Array<Record<string, any>>,
+  runId: string,
+  version: number,
+): EvidencePackItem[] {
+  const probeById = new Map(probeRows.map((probe) => [probe.id, probe]));
+  const docById = new Map(docRows.map((doc) => [String(doc.doc_id), doc]));
+  const reqById = new Map((contract.assetRequirements ?? []).map((req) => [req.id, req]));
+  const items: EvidencePackItem[] = [];
+  const add = (spec: Omit<EvidencePackItem, "itemId" | "downloadUrl">) => {
+    const itemId = evidenceItemId({
+      runId,
+      targetId: spec.targetId,
+      requirementId: spec.requirementId,
+      evidenceId: spec.evidenceId,
+      docId: spec.docId,
+      probeId: spec.probeId,
+      kind: spec.kind,
+      sha256: spec.sha256,
+    });
+    items.push({
+      ...spec,
+      itemId,
+      downloadUrl: `/v1/swarm/runs/${runId}/evidence-packs/${version}/items/${itemId}`,
+    });
+  };
+  const docIdsAdded = new Set<string>();
+  const addDoc = (docId: string) => {
+    if (docIdsAdded.has(docId)) return;
+    const doc = docById.get(docId);
+    if (!doc) return;
+    docIdsAdded.add(docId);
+    const sha = String(doc.body_hash ?? "");
+    if (!/^[0-9a-f]{64}$/i.test(sha)) return;
+    add({
+      kind: "document",
+      evidenceId: null,
+      docId,
+      probeId: null,
+      targetId: null,
+      requirementId: null,
+      sha256: sha,
+      mime: "text/markdown",
+      bytes: 0,
+      sourceUrl: typeof doc.url_key === "string" ? doc.url_key : null,
+      finalUrl: typeof doc.final_url === "string" ? doc.final_url : null,
+      fetchedAt: new Date(doc.observed_at ?? Date.now()).toISOString(),
+      measurements: { passed: true, kind: "document", docId },
+    });
+  };
+  for (const row of evidenceRows) {
+    const probeId = row.probe_id ? String(row.probe_id) : null;
+    const probe = probeId ? probeById.get(probeId) : undefined;
+    const evidenceId = String(row.id);
+    const docId =
+      (row.doc_id ? String(row.doc_id) : null) ??
+      (probe ? String(probe.measurements.observed?.docId ?? probe.measurements.docId ?? "") || null : null);
+    if (docId) addDoc(docId);
+    if (probe) {
+      const files = asRecord(probe.measurements.files);
+      const primary = asRecord(files.primary);
+      const requirement = reqById.get(probe.requirementId);
+      const probeKind = String(probe.measurements.kind ?? "");
+      const kindCandidate =
+        requirement?.kind ??
+        (["direct_pdf", "git_repo", "captioned_video", "high_res_image", "geo_point", "readable_webpage"].includes(
+          probeKind,
+        )
+          ? (probeKind as EvidencePackItem["kind"])
+          : "receipt");
+      if (
+        probe.passed &&
+        kindCandidate !== "receipt" &&
+        typeof primary.hash === "string" &&
+        /^[0-9a-f]{64}$/i.test(primary.hash) &&
+        typeof primary.bytes === "number"
+      ) {
+        add({
+          kind: kindCandidate,
+          evidenceId,
+          docId,
+          probeId: probe.id,
+          targetId: probe.targetKey === "__global__" ? null : probe.targetKey,
+          requirementId: probe.requirementId === "global" ? null : probe.requirementId,
+          ...(requirement?.tag ? { tag: requirement.tag } : {}),
+          sha256: primary.hash,
+          mime: String(primary.mimeType ?? "application/octet-stream"),
+          bytes: primary.bytes,
+          sourceUrl:
+            (typeof probe.measurements.sourceUrl === "string" && probe.measurements.sourceUrl) ||
+            (typeof probe.measurements.url === "string" && probe.measurements.url) ||
+            (typeof probe.measurements.finalUrl === "string" && probe.measurements.finalUrl) ||
+            null,
+          finalUrl:
+            (typeof probe.measurements.finalUrl === "string" && probe.measurements.finalUrl) ||
+            (typeof probe.measurements.url === "string" && probe.measurements.url) ||
+            null,
+          ...(typeof probe.measurements.landingUrl === "string" && probe.measurements.landingUrl
+            ? { landingUrl: probe.measurements.landingUrl }
+            : {}),
+          fetchedAt: probe.observedAt,
+          measurements: { passed: true, kind: kindCandidate },
+        });
+        continue;
+      }
+    }
+    add({
+      kind: "receipt",
+      evidenceId,
+      docId,
+      probeId,
+      targetId: probe && probe.targetKey !== "__global__" ? probe.targetKey : null,
+      requirementId: probe && probe.requirementId !== "global" ? probe.requirementId : null,
+      sha256: sha256Text(`${evidenceId}:receipt`),
+      mime: "application/json",
+      bytes: 2,
+      sourceUrl: null,
+      finalUrl: null,
+      fetchedAt: probe?.observedAt ?? new Date().toISOString(),
+      measurements: { passed: probe?.passed ?? false, kind: "receipt", reasonCode: probe?.reason ?? null },
+    });
+  }
+  return items;
+}
+
+type PreparedBinding = {
+  index: number;
+  pointer: string;
+  segments: string[];
+  binding: DraftBinding;
+  context: BuildCredentialContext;
+  status: Binding["status"];
+  evidenceIds: string[];
+  probeIds: string[];
+  valid: boolean;
+};
+
+function stripBinding(binding: DraftBinding): DraftBinding {
+  return {
+    pointer: binding.pointer,
+    targetId: binding.targetId,
+    ...(binding.claimId !== undefined ? { claimId: binding.claimId } : {}),
+    ...(binding.claimVersion !== undefined ? { claimVersion: binding.claimVersion } : {}),
+    ...(binding.evidenceIds !== undefined ? { evidenceIds: binding.evidenceIds } : {}),
+    ...(binding.probeIds !== undefined ? { probeIds: binding.probeIds } : {}),
+    from: binding.from,
+    ...(binding.field !== undefined ? { field: binding.field } : {}),
+  };
+}
+
+function validateBindingDraftShape(
+  raw: unknown,
+  index: number,
+): DraftBinding {
+  if (!isPlainObject(raw)) bindingFailure(`bindings[${index}]`, "绑定必须是对象。");
+  const pathBase = `bindings[${index}]`;
+  const pointer = raw.pointer;
+  if (typeof pointer !== "string") bindingFailure(`${pathBase}.pointer`, "pointer 必须是字符串。");
+  const from = raw.from;
+  const allowedFrom = [
+    "claim.text",
+    "evidence.quote",
+    "record",
+    "sourceUrl",
+    "finalUrl",
+    "landingUrl",
+    "wgs84",
+    "assetId",
+    "evidenceId",
+    "probeId",
+    "poiId",
+    "measurement",
+  ];
+  if (typeof from !== "string" || !allowedFrom.includes(from))
+    bindingFailure(`${pathBase}.from`, "from 不在允许列表。");
+  const field = raw.field;
+  if (field !== undefined && (typeof field !== "string" || !field.trim()))
+    bindingFailure(`${pathBase}.field`, "field 必须是非空字符串。");
+  if (from === "measurement" && (typeof field !== "string" || !field.trim()))
+    bindingFailure(`${pathBase}.field`, "measurement 绑定必须给 field。");
+  const targetIdRaw = raw.targetId !== undefined ? raw.targetId : raw.target_id;
+  const targetId =
+    targetIdRaw === undefined || targetIdRaw === null
+      ? null
+      : typeof targetIdRaw === "string"
+        ? targetIdRaw
+        : bindingFailure(`${pathBase}.targetId`, "targetId 必须是字符串或 null。");
+  const claimIdRaw = raw.claimId !== undefined ? raw.claimId : raw.claim_id;
+  const claimVersionRaw = raw.claimVersion !== undefined ? raw.claimVersion : raw.claim_version;
+  const claimId =
+    claimIdRaw === undefined || claimIdRaw === null
+      ? undefined
+      : typeof claimIdRaw === "string" && claimIdRaw.trim()
+        ? claimIdRaw
+        : bindingFailure(`${pathBase}.claimId`, "claimId 必须是非空字符串。");
+  let claimVersion: number | undefined;
+  if (claimVersionRaw !== undefined && claimVersionRaw !== null) {
+    const numeric = Number(claimVersionRaw);
+    if (!Number.isSafeInteger(numeric) || numeric < 1)
+      bindingFailure(`${pathBase}.claimVersion`, "claimVersion 必须是正整数。");
+    claimVersion = numeric;
+  }
+  if ((claimId === undefined) !== (claimVersion === undefined))
+    bindingFailure(
+      `${pathBase}.${claimId === undefined ? "claimId" : "claimVersion"}`,
+      "claimId 与 claimVersion 必须成对出现。",
+    );
+  const readIdList = (value: unknown, key: string): string[] | undefined => {
+    if (value === undefined || value === null) return undefined;
+    if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim()))
+      bindingFailure(`${pathBase}.${key}`, `${key} 必须是非空字符串数组。`);
+    return [...new Set(value.map(String))];
+  };
+  const evidenceIds = readIdList(
+    raw.evidenceIds !== undefined ? raw.evidenceIds : raw.evidence_ids,
+    "evidenceIds",
+  );
+  const probeIds = readIdList(
+    raw.probeIds !== undefined ? raw.probeIds : raw.probe_ids,
+    "probeIds",
+  );
+  return {
+    pointer,
+    targetId,
+    ...(claimId !== undefined ? { claimId } : {}),
+    ...(claimVersion !== undefined ? { claimVersion } : {}),
+    ...(evidenceIds !== undefined ? { evidenceIds } : {}),
+    ...(probeIds !== undefined ? { probeIds } : {}),
+    from: from as DraftBinding["from"],
+    ...(field !== undefined ? { field: String(field) } : {}),
+  };
+}
+
+export async function buildContractResult(
+  client: Client,
+  cut: Cut,
+  version: number,
+  contract: SwarmContract,
+  draftRaw: unknown,
+  matrix: GapMatrix,
+  items: EvidencePackItem[],
+  options: { lenient?: boolean } = {},
+): Promise<ContractResult> {
+  const lenient = options.lenient === true;
+  const reportRef = `/v1/swarm/runs/${cut.runId}/report?version=${version}`;
+  const evidencePackRef = `/v1/swarm/runs/${cut.runId}/evidence-packs/${version}`;
+  const baseGaps = (): Cell[] =>
+    matrix.cells
+      .filter((cell) => cell.state !== "met")
+      .map((cell) => ({
+        ...cell,
+        assets: cell.assets.map((entry) => ({ ...entry })),
+        reasons: [...cell.reasons],
+      }));
+  if (draftRaw === null || draftRaw === undefined) {
+    return {
+      runId: cut.runId,
+      version,
+      reportRef,
+      evidencePackRef,
+      data: null,
+      gaps: baseGaps(),
+      schemaErrors: ["/ draft missing"],
+      bindings: [],
+    };
+  }
+  if (!isPlainObject(draftRaw)) bindingFailure("draft", "交付草稿必须是对象。");
+  const draft = draftRaw as Record<string, unknown>;
+  if (!hasOwn(draft, "data")) bindingFailure("data", "交付草稿缺少 data。");
+  const data = structuredClone(draft.data) as SwarmJson;
+  const rawBindings = draft.bindings === undefined ? [] : draft.bindings;
+  if (!Array.isArray(rawBindings)) bindingFailure("bindings", "bindings 必须是数组。");
+  const schemaRoot = contract.deliverySchema as Record<string, any>;
+  const damaged: Array<{ targetId: string | null; dimensionId: string | null; pointer: string }> = [];
+  const validPointerMap: Array<{ segments: string[]; binding: PreparedBinding }> = [];
+  const seenPointers = new Set<string>();
+  const prepared: PreparedBinding[] = [];
+
+  for (let index = 0; index < rawBindings.length; index += 1) {
+    let binding = validateBindingDraftShape(rawBindings[index], index);
+    const pathSegments = parseJsonPointer(binding.pointer, `bindings[${index}].pointer`);
+    const expanded = expandBindingPointers(data, pathSegments, `bindings[${index}].pointer`);
+    for (const branch of expanded) {
+      const pointer = pointerOf(branch);
+      if (seenPointers.has(pointer))
+        bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 重复或展开后重叠。");
+      // 互相覆盖：任一已声明 pointer 是另一方前缀即拒绝（同一 pointer 已在上面拒绝）。
+      for (const existing of validPointerMap) {
+        const min = Math.min(existing.segments.length, branch.length);
+        if (
+          existing.segments.slice(0, min).every((seg, i) => seg === branch[i]) &&
+          min > 0
+        )
+          bindingFailure(`bindings[${index}].pointer`, "绑定 pointer 互相覆盖。");
+      }
+      seenPointers.add(pointer);
+      const expandedBinding: DraftBinding = { ...binding, pointer };
+      const pathBase = `bindings[${index}]`;
+      let context: BuildCredentialContext;
+      try {
+        context = await loadCredentialContext(client, cut, contract, expandedBinding, items, pathBase);
+        validateBindingTargetAndCredentials(contract, expandedBinding, context, pathBase);
+      } catch (error) {
+        if (!lenient) throw error;
+        if (!(error instanceof ApiFailure)) throw error;
+        // 冻结时绑定失效：降级为缺口/移除，不重抛。
+        const pointerTarget = binding.targetId ?? null;
+        damaged.push({
+          targetId: pointerTarget,
+          dimensionId: null,
+          pointer,
+        });
+        repairInvalidPointer(data, schemaRoot, branch);
+        continue;
+      }
+      if (context.claim) {
+        const conflict = await loadClaimConflict(client, cut.account, cut.runId, context.claim);
+        (context.claim as unknown as { __conflict?: { conflict: boolean; refs: string[] } }).__conflict =
+          conflict;
+      }
+      const conflictInfo = bindingConflictRefs(context.claim, context);
+      let status: Binding["status"] = "insufficient_evidence";
+      let outputEvidenceIds = [...new Set(context.evidenceIds)];
+      let outputProbeIds = [...new Set(context.probeIds)];
+      if (context.claim) {
+        if (conflictInfo.conflict) {
+          status = "conflicting";
+          outputEvidenceIds = [
+            ...new Set([...outputEvidenceIds, ...conflictInfo.refs.filter((ref) => typeof ref === "string" && ref)]),
+          ];
+        } else if (context.claim.status === "falsified") {
+          status = "insufficient_evidence";
+        } else {
+          const gate = await evaluateClaimGate(client, {
+            account: cut.account,
+            runId: cut.runId,
+            claim: context.claim,
+            strict: true,
+          });
+          status = gate.passed
+            ? "verified"
+            : context.claim.status === "disputed"
+              ? "conflicting"
+              : "insufficient_evidence";
+        }
+      }
+      // 解析绑定来源并比对值。
+      let valueOk = true;
+      let valueError: string | null = null;
+      try {
+        const pathBase = `bindings[${index}]`;
+        const resolved = resolveBindingValues(contract, expandedBinding, context, pathBase);
+        const dataValue = readPointerValue(data, branch);
+        const sourceCount = bindingSourceCount(context);
+        if (expandedBinding.from === "record") {
+          const field = resolved.recordField;
+          const records = resolved.records ?? [];
+          const hostCandidates: unknown[] = [];
+          for (const record of records) {
+            if (!isPlainObject(record)) continue;
+            if (field) {
+              let current: unknown = record;
+              for (const part of field.split(".")) {
+                if (isPlainObject(current) && hasOwn(current, part)) current = current[part];
+                else {
+                  current = undefined;
+                  break;
+                }
+              }
+              if (current !== undefined) hostCandidates.push(current);
+              else if (hasOwn(record, field)) hostCandidates.push(record[field]);
+            } else {
+              hostCandidates.push(record);
+            }
+          }
+          if (dataValue === null) {
+            if (sourceCount !== 1) valueError = "多个来源时不能用 null 占位投影。";
+          } else if (!hostCandidates.some((candidate) => isSubsetOf(dataValue, candidate))) {
+            valueError = "record 绑定必须与宿主规范记录逐字段深等（允许子集）。";
+          }
+        } else if (dataValue === null) {
+          if (sourceCount !== 1) valueError = "多个来源时不能用 null 占位投影投影。";
+        } else if (resolved.values.length === 0) {
+          valueError = "凭证没有可投影的来源值。";
+        } else if (
+          expandedBinding.from === "wgs84" ||
+          expandedBinding.from === "measurement"
+        ) {
+          if (!resolved.values.some((value) => deepEqual(dataValue, value)))
+            valueError = "绑定值与凭证测量不严格相等。";
+        } else {
+          if (!resolved.values.some((value) => deepEqual(dataValue, value)))
+            valueError = "绑定值与凭证来源不相等。";
+        }
+      } catch (error) {
+        if (!lenient) throw error;
+        valueOk = false;
+        valueError = (error as Error)?.message ?? String(error);
+      }
+      if (!valueOk) {
+        if (!lenient) bindingFailure(`bindings[${index}]`, valueError ?? "绑定校验失败。");
+        damaged.push({
+          targetId: expandedBinding.targetId,
+          dimensionId:
+            context.probes
+              .map((probe) =>
+                (contract.assetRequirements ?? []).find((req) => req.id === probe.requirementId)
+                  ?.dimensionId,
+              )
+              .find(Boolean) ?? null,
+          pointer,
+        });
+        repairInvalidPointer(data, schemaRoot, branch);
+        continue;
+      }
+      const preparedBinding: PreparedBinding = {
+        index,
+        pointer,
+        segments: branch,
+        binding: stripBinding(expandedBinding),
+        context,
+        status,
+        evidenceIds: outputEvidenceIds,
+        probeIds: outputProbeIds,
+        valid: true,
+      };
+      prepared.push(preparedBinding);
+      validPointerMap.push({ segments: branch, binding: preparedBinding });
+    }
+  }
+
+  // 事实叶子必须有绑定；控制字段/枚举/ null 除外。
+  const forbidden: string[] = [];
+  const walkLeaves = (
+    value: unknown,
+    segments: string[],
+    inheritedKey: string,
+  ): void => {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index += 1)
+        walkLeaves(value[index], [...segments, String(index)], inheritedKey);
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const [key, entry] of Object.entries(value)) {
+        if (DANGEROUS_KEYS.has(key)) {
+          forbidden.push(pointerOf([...segments, key]));
+          continue;
+        }
+        walkLeaves(entry, [...segments, key], key);
+      }
+      return;
+    }
+    const pointer = pointerOf(segments);
+    if (value === null || value === undefined) return;
+    const key = segments.at(-1) ?? inheritedKey;
+    const schema = schemaAtPath(schemaRoot, segments);
+    if (schema) {
+      if (Array.isArray(schema.enum) && schema.enum.some((entry) => deepEqual(entry, value)))
+        return;
+      if (hasOwn(schema, "const") && deepEqual(schema.const, value)) return;
+    }
+    if (isControlKey(key, value, contract)) return;
+    if (validPointerMap.some((entry) => entry.segments.every((seg, i) => segments[i] === seg)))
+      return;
+    forbidden.push(pointer);
+  };
+  walkLeaves(data, [], "");
+
+  // 逐层检查 URL（含正文链接）、坐标对与资产标识，即使已有 record 绑定。
+  const credentialUrls = new Set<string>();
+  const credentialCoords: Array<[number, number]> = [];
+  const credentialIds = {
+    assetId: new Set<string>(),
+    evidenceId: new Set<string>(),
+    probeId: new Set<string>(),
+    itemId: new Set<string>(),
+  };
+  for (const preparedBinding of prepared) {
+    const context = preparedBinding.context;
+    for (const evidence of context.evidences) credentialIds.evidenceId.add(evidence.id);
+    for (const probe of context.probes) credentialIds.probeId.add(probe.id);
+    for (const item of context.items) {
+      credentialIds.itemId.add(item.itemId);
+      credentialIds.assetId.add(item.itemId);
+      for (const candidate of [item.sourceUrl, item.finalUrl, item.landingUrl]) {
+        const raw = typeof candidate === "string" ? candidate : "";
+        for (const url of matchedUrls(raw)) credentialUrls.add(url);
+      }
+      if (isCoordinatePair(item.measurements?.wgs84))
+        credentialCoords.push(item.measurements.wgs84 as [number, number]);
+    }
+    for (const probe of context.probes) {
+      const m = probe.measurements;
+      for (const key of ["sourceUrl", "url", "finalUrl", "landingUrl", "pageUrl"]) {
+        const value = m[key];
+        if (typeof value === "string")
+          for (const url of matchedUrls(value)) credentialUrls.add(url);
+      }
+      if (isCoordinatePair(m.wgs84)) credentialCoords.push(m.wgs84 as [number, number]);
+      if (isCoordinatePair(m.rawCoords)) credentialCoords.push(m.rawCoords as [number, number]);
+      credentialIds.itemId.add(probe.id); // 不用于 itemId 校验，仅避免未使用警告
+    }
+    for (const doc of context.docs) {
+      for (const key of ["url_key", "final_url"]) {
+        const raw = doc[key];
+        if (typeof raw === "string")
+          for (const url of matchedUrls(raw)) credentialUrls.add(url);
+      }
+      const candidatesRaw = doc.candidates;
+      let candidates: unknown = candidatesRaw;
+      if (typeof candidatesRaw === "string") {
+        try {
+          candidates = JSON.parse(candidatesRaw);
+        } catch {
+          candidates = [];
+        }
+      }
+      if (Array.isArray(candidates)) {
+        for (const candidate of candidates) {
+          if (typeof candidate === "string")
+            for (const url of matchedUrls(candidate)) credentialUrls.add(url);
+          else if (isPlainObject(candidate) && typeof candidate.url === "string")
+            credentialUrls.add(tryNormalizeUrlValue(candidate.url));
+        }
+      }
+      const chainRaw = doc.chain;
+      let chain: unknown = chainRaw;
+      if (typeof chainRaw === "string") {
+        try {
+          chain = JSON.parse(chainRaw);
+        } catch {
+          chain = [];
+        }
+      }
+      if (Array.isArray(chain)) {
+        for (const hop of chain) {
+          if (isPlainObject(hop) && typeof hop.url === "string")
+            credentialUrls.add(tryNormalizeUrlValue(hop.url));
+          if (
+            isPlainObject(hop) &&
+            typeof hop.location === "string" &&
+            typeof hop.url === "string"
+          ) {
+            try {
+              credentialUrls.add(tryNormalizeUrlValue(new URL(hop.location, hop.url).href));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const forbiddenPointer of forbidden) {
+    if (!lenient) bindingFailure(forbiddenPointer, "事实叶子必须有同源绑定。");
+    repairInvalidPointer(data, schemaRoot, parsePointerSegmentsUnsafe(forbiddenPointer));
+    damaged.push({ targetId: null, dimensionId: null, pointer: forbiddenPointer });
+  }
+  const semanticViolations: Array<{ pointer: string; message: string }> = [];
+  const walkSemantics = (value: unknown, segments: string[]): void => {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index += 1)
+        walkSemantics(value[index], [...segments, String(index)]);
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const [key, entry] of Object.entries(value)) {
+        const next = [...segments, key];
+        if (key === "coordinates" || key === "wgs84" || key === "at") {
+          if (isCoordinatePair(entry)) {
+            if (!credentialCoords.some((pair) => deepEqual(pair, entry)))
+              semanticViolations.push({ pointer: pointerOf(next), message: "坐标对没有对应宿主凭证。" });
+          }
+        }
+        if (
+          ["assetId", "evidenceId", "probeId", "itemId"].includes(key) &&
+          typeof entry === "string" &&
+          entry.length > 0
+        ) {
+          const set = credentialIds[key as keyof typeof credentialIds];
+          if (!set.has(entry))
+            semanticViolations.push({ pointer: pointerOf(next), message: "资产标识没有对应凭证。" });
+        }
+        walkSemantics(entry, next);
+      }
+      return;
+    }
+    if (typeof value === "string") {
+      for (const normalized of matchedUrls(value)) {
+        if (!credentialUrls.has(normalized))
+          semanticViolations.push({ pointer: pointerOf(segments), message: "URL 没有对应凭证来源。" });
+      }
+    }
+  };
+  walkSemantics(data, []);
+  for (const violation of semanticViolations) {
+    if (!lenient) bindingFailure(violation.pointer || "/", violation.message);
+    if (semanticViolations.length) {
+      // 冻结时遇到伪值：降级为受损绑定并移除/置空，必要时 data 整体拒绝。
+      repairInvalidPointer(data, schemaRoot, parsePointerSegmentsUnsafe(violation.pointer));
+      damaged.push({
+        targetId: null,
+        dimensionId: null,
+        pointer: violation.pointer || "/",
+      });
+    }
+  }
+
+  // schema 编译校验。
+  let schemaErrors: string[] = [];
+  let finalData: SwarmJson | null = data;
+  try {
+    const validate = validateDeliverySchema(contract.deliverySchema);
+    const ok = validate(finalData);
+    if (!ok) {
+      const errors = (validate.errors ?? []).map(formatAjvError);
+      schemaErrors = [...new Set(errors)].sort();
+      finalData = null;
+    }
+  } catch (error) {
+    schemaErrors = [`/ deliverySchema ${String((error as Error)?.message ?? error)}`];
+    finalData = null;
+  }
+  const bindings: Binding[] = prepared.map((entry) => ({
+    pointer: entry.pointer,
+    targetId: entry.binding.targetId,
+    ...(entry.binding.claimId ? { claimId: entry.binding.claimId } : {}),
+    ...(entry.binding.claimVersion !== undefined
+      ? { claimVersion: entry.binding.claimVersion }
+      : {}),
+    status: entry.status,
+    evidenceIds: entry.evidenceIds,
+    probeIds: entry.probeIds,
+  }));
+  const gapByKey = new Map<string, Cell>();
+  for (const gap of baseGaps()) {
+    gapByKey.set(`${gap.targetId ?? "__global__"}:${gap.dimensionId}`, gap);
+  }
+  for (const damage of damaged) {
+    // 找到匹配单元格；受损的 met 格追加副本，非 met 格附带字段路径。
+    const matchingCells = matrix.cells.filter(
+      (cell) =>
+        (damage.targetId === null || cell.targetId === damage.targetId) &&
+        (damage.dimensionId === null || cell.dimensionId === damage.dimensionId),
+    );
+    const targets = matchingCells.length ? matchingCells : matrix.cells.filter((cell) => cell.state === "met");
+    for (const cell of targets) {
+      const key = `${cell.targetId ?? "__global__"}:${cell.dimensionId}`;
+      const reason = `binding:${damage.pointer}`;
+      const existing = gapByKey.get(key);
+      if (existing) {
+        if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
+      } else {
+        gapByKey.set(key, {
+          ...cell,
+          assets: cell.assets.map((entry) => ({ ...entry })),
+          reasons: [...cell.reasons, reason],
+        });
+      }
+    }
+  }
+  return {
+    runId: cut.runId,
+    version,
+    reportRef,
+    evidencePackRef,
+    data: finalData,
+    gaps: [...gapByKey.values()],
+    schemaErrors,
+    bindings,
+  };
+}
+
+function parsePointerSegmentsUnsafe(pointer: string): string[] {
+  if (!pointer) return [];
+  if (pointer.startsWith("/")) return pointer.slice(1).split("/").map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+  return pointer.split(".").filter(Boolean);
+}
+
+function repairInvalidPointer(
+  data: unknown,
+  schemaRoot: Record<string, any>,
+  segments: string[],
+): void {
+  if (!segments.length) return;
+  const schema = schemaAtPath(schemaRoot, segments);
+  const required = schemaIsRequired(schemaRoot, segments);
+  const parentSegments = segments.slice(0, -1);
+  const last = segments.at(-1) as string;
+  const parent = parentSegments.length ? readPointerValue(data, parentSegments) : data;
+  if (isPlainObject(parent) && hasOwn(parent, last)) {
+    if (!required) {
+      delete parent[last];
+    } else if (schemaAllowsNull(schema)) {
+      parent[last] = null;
+    } else if (schema && (schema.type === "array" || schema.items) && Array.isArray(parent[last])) {
+      parent[last] = [];
+    }
+  } else if (Array.isArray(parent)) {
+    const index = Number(last);
+    if (Number.isSafeInteger(index) && index >= 0 && index < parent.length) {
+      if (schemaAllowsNull(schema)) parent[index] = null;
+    }
+  }
+}
+
+// ── 草稿交付 / 统一结算冻结 ────────────────────────────────────────────
+
+const TERMINAL_STATES = new Set(["done", "partial", "unresolved", "cancelled", "failed"]);
+const TIMED_STATES = new Set(["running", "near_limit", "finishing"]);
+
+function isJsonValue(value: unknown, depth = 0): boolean {
+  if (depth > 60) return false;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.length <= 10000 && value.every((entry) => isJsonValue(entry, depth + 1));
+  if (isPlainObject(value)) {
+    if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+      return false;
+    return Object.values(value).every((entry) => isJsonValue(entry, depth + 1));
+  }
+  return false;
+}
+
+async function collectDraftItemsForRun(
+  client: Client,
+  account: string,
+  runId: string,
+  contract: SwarmContract,
+  version: number,
+): Promise<EvidencePackItem[]> {
+  const evidenceRows = (
+    await client.query(
+      "select * from swarm_evidence where account_id=$1 and run_id=$2 order by id",
+      [account, runId],
+    )
+  ).rows as Array<Record<string, any>>;
+  const probeRows = (
+    await client.query(
+      "select * from swarm_probe where account_id=$1 and run_id=$2 order by observed_at, id",
+      [account, runId],
+    )
+  ).rows.map((row) => readProbeDb(row as Record<string, any>));
+  const docRows = (
+    await client.query(
+      "select * from swarm_document where account_id=$1 and run_id=$2 order by doc_id",
+      [account, runId],
+    )
+  ).rows as Array<Record<string, any>>;
+  return collectDraftItems(contract, evidenceRows, probeRows, docRows, runId, version);
+}
+
+export async function deliverContractResult(
+  account: string,
+  runId: string,
+  input: unknown,
+): Promise<{ accepted: true; schemaErrors: string[] }> {
+  const rt = requireRuntime();
+  return rt.database.withAccount(account, async (client) => {
+    const row = (
+      await client.query(
+        `select run_id, dossier_id, state, phase, round, plan_version, contract,
+                delivery_draft, limit_rounds, limit_minutes, active_ms, active_since,
+                barrier_crossed_at, state_reason
+           from swarm_run where account_id=$1 and run_id=$2 for update`,
+        [account, runId],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (!row) throw new ApiFailure("RUN_NOT_FOUND", 404, "找不到这次群研。");
+    if (TERMINAL_STATES.has(String(row.state)))
+      throw new ApiFailure("RUN_ENDED", 409, "这次群研已经结束，不能再交草稿。");
+    const contract = parseJsonObj(row.contract) as SwarmContract;
+    if (!contract || contract.version !== 2)
+      throw new ApiFailure("CONTRACT_REQUIRED", 409, "只有 v2 契约运行可以交结构化草稿。");
+    const frozen = (
+      await client.query(
+        "select version from swarm_delivery where account_id=$1 and run_id=$2 limit 1",
+        [account, runId],
+      )
+    ).rows[0];
+    if (frozen) throw new ApiFailure("DELIVERY_FROZEN", 409, "交付已经冻结，不再受理草稿。");
+    if (!isPlainObject(input))
+      bindingFailure("data", "research_deliver 需要 {data, bindings} 对象。");
+    if (!hasOwn(input, "data")) bindingFailure("data", "缺少 data。");
+    if (!isJsonValue(input.data)) bindingFailure("data", "data 必须是合法 JSON 值。");
+    if (input.bindings !== undefined && !Array.isArray(input.bindings))
+      bindingFailure("bindings", "bindings 必须是数组。");
+    if (input.bindings !== undefined && !isJsonValue(input.bindings))
+      bindingFailure("bindings", "bindings 必须是合法 JSON 值。");
+    const root = parseJsonObj(row.delivery_draft);
+    const previousDraft = isPlainObject(root.draft) ? root.draft : null;
+    let mergedData: unknown = input.data;
+    if (
+      previousDraft &&
+      isPlainObject(previousDraft.data) &&
+      isPlainObject(input.data)
+    ) {
+      mergedData = { ...previousDraft.data, ...input.data };
+    }
+    const mergedBindings =
+      input.bindings !== undefined
+        ? input.bindings
+        : Array.isArray(previousDraft?.bindings)
+          ? previousDraft.bindings
+          : [];
+    const mergedDraft = { data: mergedData, bindings: mergedBindings };
+    const cut: Cut = {
+      account,
+      runId,
+      planVersion: Number(row.plan_version ?? 1),
+      round: Number(row.round ?? 1),
+      seq: Number(
+        (
+          await client.query(
+            "select coalesce(max(seq),0)::bigint as seq from swarm_event where account_id=$1 and run_id=$2",
+            [account, runId],
+          )
+        ).rows[0]?.seq ?? 0,
+      ),
+    };
+    const previewVersion = await nextDeliveryVersion(client, account, runId);
+    const projection = await computeProjection(client, cut);
+    const items = await collectDraftItemsForRun(
+      client,
+      account,
+      runId,
+      contract,
+      previewVersion,
+    );
+    let schemaErrors: string[] = [];
+    try {
+      const built = await buildContractResult(
+        client,
+        cut,
+        previewVersion,
+        contract,
+        mergedDraft,
+        projection.gapMatrix,
+        items,
+        { lenient: false },
+      );
+      schemaErrors = built.schemaErrors;
+    } catch (error) {
+      if (error instanceof ApiFailure && error.code === "BINDING_INVALID") throw error;
+      throw error;
+    }
+    const nextRoot = {
+      ...root,
+      draft: mergedDraft,
+      exhausted: Array.isArray(root.exhausted) ? root.exhausted : [],
+    };
+    await client.query(
+      "update swarm_run set delivery_draft=$3::jsonb, updated_at=now() where account_id=$1 and run_id=$2",
+      [account, runId, JSON.stringify(nextRoot)],
+    );
+    return { accepted: true as const, schemaErrors };
+  });
+}
+
+async function nextDeliveryVersion(
+  client: Client,
+  account: string,
+  runId: string,
+): Promise<number> {
+  const deliveryMax = Number(
+    (
+      await client.query(
+        "select coalesce(max(version),0)::int as v from swarm_delivery where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0]?.v ?? 0,
+  );
+  const delegationMax = Number(
+    (
+      await client.query(
+        "select coalesce(max(result_version),0)::int as v from delegation where account_id=$1 and to_run=$2",
+        [account, runId],
+      )
+    ).rows[0]?.v ?? 0,
+  );
+  return Math.max(deliveryMax, delegationMax, 0) + 1;
+}
+
+function stableContentHash(input: {
+  report: SwarmReport;
+  contractResult: ContractResult;
+  frozen: Frozen;
+  matrix: GapMatrix;
+}): string {
+  const report = { ...(input.report as Record<string, any>) };
+  delete report.updatedAt;
+  delete report.version;
+  const contractResult = { ...(input.contractResult as Record<string, any>) };
+  delete contractResult.version;
+  delete contractResult.reportRef;
+  delete contractResult.evidencePackRef;
+  const items = input.frozen.manifest.items.map((item) => ({
+    itemId: item.itemId,
+    kind: item.kind,
+    evidenceId: item.evidenceId,
+    docId: item.docId,
+    probeId: item.probeId,
+    targetId: item.targetId,
+    requirementId: item.requirementId,
+    sha256: item.sha256,
+    bytes: item.bytes,
+    mime: item.mime,
+    sidecars: (item.sidecars ?? []).map((sidecar) => ({
+      name: sidecar.name,
+      sha256: sidecar.sha256,
+      bytes: sidecar.bytes,
+      mime: sidecar.mime,
+    })),
+  }));
+  return sha256Text(
+    canonicalContractJson({
+      report,
+      data: contractResult.data,
+      gaps: contractResult.gaps,
+      bindings: contractResult.bindings,
+      schemaErrors: contractResult.schemaErrors,
+      claims: input.frozen.claims,
+      reviewIds: input.frozen.reviewIds,
+      items,
+      matrix: {
+        cells: input.matrix.cells.map((cell) => ({
+          targetId: cell.targetId,
+          dimensionId: cell.dimensionId,
+          required: cell.required,
+          verified: cell.verified,
+          assets: cell.assets,
+          state: cell.state,
+        })),
+      },
+    }),
+  );
+}
+
+export async function settleAndFreeze(
+  client: Client,
+  key: RunKey,
+  cause: FinishCause,
+  action?: SwarmAction,
+): Promise<{ version: number; freezeSeq: number } | null> {
+  const rt = requireRuntime();
+  const { account, runId } = key;
+  const row = (
+    await client.query(
+      `select * from swarm_run where account_id=$1 and run_id=$2 for update`,
+      [account, runId],
+    )
+  ).rows[0] as Record<string, any> | undefined;
+  if (!row) return null;
+  const contract = parseJsonObj(row.contract) as SwarmContract;
+  if (!contract || contract.version !== 2 || Number(row.driver_version ?? 0) < 2) return null;
+  const existing = (
+    await client.query(
+      `select version, freeze_seq, archive_state, report, contract_result, content_hash
+         from swarm_delivery where account_id=$1 and run_id=$2 order by version desc limit 1`,
+      [account, runId],
+    )
+  ).rows[0] as Record<string, any> | undefined;
+  if (existing && TERMINAL_STATES.has(String(row.state)))
+    return { version: Number(existing.version), freezeSeq: Number(existing.freeze_seq) };
+  const freezeSeq = Number(
+    (
+      await client.query(
+        "select coalesce(max(seq),0)::bigint as seq from swarm_event where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0]?.seq ?? 0,
+  );
+  if (existing && Number(existing.freeze_seq) === freezeSeq)
+    return { version: Number(existing.version), freezeSeq: Number(existing.freeze_seq) };
+  const dossierId = String(row.dossier_id);
+  const cut: Cut = {
+    account,
+    runId,
+    planVersion: Number(row.plan_version ?? 1),
+    round: Number(row.round ?? 1),
+    seq: freezeSeq,
+  };
+  const projection: Projection & { canAnswer: boolean } = await computeProjection(
+    client,
+    cut,
+  );
+  const matrix = projection.gapMatrix;
+  const lanes = projection.lanes;
+  const interactive = (contract.interactionPolicy ?? "autonomous") !== "autonomous";
+  const verifiedTotal = matrix.cells.reduce((sum, cell) => sum + cell.verified, 0);
+  const hasConflict = matrix.cells.some((cell) => cell.state === "conflicting");
+  const allMet = projection.canAnswer;
+  const allExhausted =
+    matrix.cells.length > 0 &&
+    matrix.cells.every((cell) => cell.state === "exhausted_not_found");
+  const simulatedCauses = new Set<FinishCause>([
+    "cancelled",
+    "error",
+    "user_finished",
+    "user_wrote_disputes",
+  ]);
+  if (
+    interactive &&
+    hasConflict &&
+    !simulatedCauses.has(cause) &&
+    cause !== "all_blocked" &&
+    rt.createDivergenceCard
+  ) {
+    await rt.createDivergenceCard(client, account, row);
+    await client.query(
+      `update swarm_run
+          set state='awaiting_review', state_reason=$3, active_since=null, updated_at=now()
+        where account_id=$1 and run_id=$2`,
+      [account, runId, "报告前还有分歧，等你裁决后再出稿。"],
+    );
+    if (rt.emitRun) await rt.emitRun(client, account, runId);
+    return null;
+  }
+  let finalState: SwarmRunState;
+  let endReason: SwarmEndReason;
+  let reason: string;
+  const existingReason =
+    typeof row.state_reason === "string" && row.state_reason.trim()
+      ? row.state_reason.trim()
+      : null;
+  switch (cause) {
+    case "cancelled":
+      finalState = "cancelled";
+      endReason = "cancelled";
+      reason = existingReason ?? "用户取消了这次群研。";
+      break;
+    case "error":
+      finalState = "failed";
+      endReason = "error";
+      reason = existingReason ?? "运行遇到不可重试的致命错误；已得材料保留。";
+      break;
+    case "user_finished":
+      finalState = "partial";
+      endReason = "user_finished";
+      reason = existingReason ?? "用户提前结束了这次群研。";
+      break;
+    case "user_wrote_disputes":
+      finalState = "partial";
+      endReason = "user_wrote_disputes";
+      reason = "按「有争议」写入：有分歧的结论照实列在报告的争议一节。";
+      break;
+    default: {
+      if (allMet) {
+        finalState = "done";
+        endReason = "answered";
+        reason = `问题已回答并通过核实（${verifiedTotal} 条已核实结论）。`;
+      } else if (allExhausted && verifiedTotal === 0) {
+        finalState = "unresolved";
+        endReason = "all_blocked";
+        reason = "剩余缺口已穷尽或路线阻塞，没有可交付结论。";
+      } else {
+        const routes = (
+          await client.query(
+            "select state from swarm_approach where account_id=$1 and run_id=$2",
+            [account, runId],
+          )
+        ).rows as Array<{ state?: string }>;
+        const routesBlocked =
+          routes.length > 0 &&
+          routes.every((entry) => ["blocked", "stopped", "merged"].includes(String(entry.state)));
+        const allJudged = matrix.cells.every((cell) => cell.state !== "open");
+        finalState = "partial";
+        if (cause === "all_blocked" || allJudged || routesBlocked) {
+          endReason = "all_blocked";
+          reason = "全格已判且余缺穷尽或确无可推进路线，按部分结果交付。";
+        } else {
+          endReason = "limit";
+          reason = "到达额度或预算上限，已保存已有结论与缺口。";
+        }
+      }
+      break;
+    }
+  }
+  const version = await nextDeliveryVersion(client, account, runId);
+  const report = await buildReport(client, {
+    account,
+    runId,
+    version,
+    stateReason: reason,
+    runState: finalState,
+    narrative: row.narrative ?? null,
+    limits: {
+      rounds: Number(row.limit_rounds ?? contract.budget.rounds ?? 0),
+      minutes: Number(row.limit_minutes ?? contract.budget.minutes ?? 0),
+    },
+    used: {
+      rounds: Number(row.round ?? 0),
+      activeMs: (() => {
+        const base = Number(row.active_ms ?? 0);
+        if (!row.active_since || !TIMED_STATES.has(String(row.state))) return base;
+        return base + Math.max(0, Date.now() - new Date(row.active_since).getTime());
+      })(),
+    },
+  });
+  report.version = version;
+  if (finalState === "done") report.state = "final";
+  else if (finalState === "partial") report.state = "partial";
+  else if (finalState === "unresolved") report.state = "unresolved";
+  const { frozen, items } = await buildFrozenBundle(client, {
+    account,
+    runId,
+    dossierId,
+    version,
+    freezeSeq,
+    matrix,
+    lanes,
+    report,
+    contract,
+  });
+  const root = parseJsonObj(row.delivery_draft);
+  const draft = isPlainObject(root.draft) ? root.draft : null;
+  const contractResult = await buildContractResult(
+    client,
+    cut,
+    version,
+    contract,
+    draft,
+    matrix,
+    items,
+    { lenient: true },
+  );
+  const contentHash = stableContentHash({
+    report,
+    contractResult,
+    frozen,
+    matrix,
+  });
+  const packKey = `research/RSCH-${dossierId}/${runId}/v${version}`;
+  const junkKey = `junk/RSCH-${dossierId}/${runId}`;
+  const inserted = await client.query(
+    `insert into swarm_delivery(
+       account_id, run_id, version, freeze_seq, report, contract_result, content_hash,
+       frozen, pack_key, junk_key, archive_state
+     ) values($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8::jsonb,$9,$10,'pending')
+     on conflict (account_id, run_id, freeze_seq) do nothing
+     returning version`,
+    [
+      account,
+      runId,
+      version,
+      freezeSeq,
+      JSON.stringify(report),
+      JSON.stringify(contractResult),
+      contentHash,
+      JSON.stringify(frozen),
+      packKey,
+      junkKey,
+    ],
+  );
+  if (!inserted.rows[0]) {
+    const existingByFreeze = (
+      await client.query(
+        `select version, freeze_seq from swarm_delivery
+          where account_id=$1 and run_id=$2 and freeze_seq=$3`,
+        [account, runId, freezeSeq],
+      )
+    ).rows[0] as { version?: unknown; freeze_seq?: unknown } | undefined;
+    if (existingByFreeze)
+      return {
+        version: Number(existingByFreeze.version),
+        freezeSeq: Number(existingByFreeze.freeze_seq),
+      };
+  }
+  const activeMs = (() => {
+    const base = Number(row.active_ms ?? 0);
+    if (!row.active_since || !TIMED_STATES.has(String(row.state))) return base;
+    return base + Math.max(0, Date.now() - new Date(row.active_since).getTime());
+  })();
+  await client.query(
+    `update swarm_run
+        set state=$3, state_reason=$4, end_reason=$5,
+            finish_reason=coalesce(finish_reason,$6),
+            active_ms=$7, active_since=null,
+            ended_at=coalesce(ended_at, now()), updated_at=now()
+      where account_id=$1 and run_id=$2`,
+    [account, runId, finalState, reason, endReason, cause, activeMs],
+  );
+  if (rt.settleTerminal) await rt.settleTerminal(client, account, runId, reason);
+  await client.query(
+    `insert into swarm_event(account_id, run_id, dossier_id, type, data, source)
+     values($1,$2,$3,'report',$4::jsonb,'control')`,
+    [account, runId, dossierId, JSON.stringify(report)],
+  );
+  if (rt.emitRun) await rt.emitRun(client, account, runId);
+  await enqueueAction(client, {
+    account,
+    runId,
+    key: `publish:${freezeSeq}`,
+    kind: "publish",
+    payload: { version, freezeSeq },
+  });
+  void action;
+  return { version, freezeSeq };
+}
+
+// ── 无今日黑板兜底：抽取候选 / 本地观察 / 空集原因 ────────────────────
+
+const SOURCE_TIERS = new Set(["official", "ota_platform", "user_experience", "academic", "unknown"]);
+const backfillAjv = new Ajv({ allErrors: true, strict: true });
+const backfillCandidateSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["candidates"],
+  properties: {
+    candidates: {
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "taskId",
+          "targetId",
+          "dimensionIds",
+          "text",
+          "scope",
+          "conditions",
+          "validWindow",
+          "evidenceIds",
+          "locator",
+        ],
+        properties: {
+          taskId: { type: "string", minLength: 1, maxLength: 200 },
+          targetId: { anyOf: [{ type: "string", minLength: 1, maxLength: 200 }, { type: "null" }] },
+          dimensionIds: {
+            type: "array",
+            minItems: 1,
+            maxItems: 32,
+            items: { type: "string", minLength: 1, maxLength: 200 },
+          },
+          text: { type: "string", minLength: 2, maxLength: 4000 },
+          scope: { type: "string", minLength: 1, maxLength: 500 },
+          conditions: {
+            type: "array",
+            maxItems: 12,
+            items: { type: "string", minLength: 1, maxLength: 300 },
+          },
+          validWindow: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              from: { type: "string", minLength: 1, maxLength: 80 },
+              to: { type: "string", minLength: 1, maxLength: 80 },
+              asOf: { type: "string", minLength: 1, maxLength: 80 },
+              open: { type: "boolean" },
+              reason: { type: "string", maxLength: 300 },
+            },
+          },
+          evidenceIds: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: { type: "string", minLength: 1, maxLength: 200 },
+          },
+          locator: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              page: { type: "integer", minimum: 1 },
+              section: { type: "string", minLength: 1, maxLength: 300 },
+              lines: { type: "string", minLength: 1, maxLength: 120 },
+              quote: { type: "string", minLength: 1, maxLength: 1200 },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+const validateBackfillCandidates = backfillAjv.compile(backfillCandidateSchema);
+
+function parseBackfillCandidates(raw: unknown): Candidate[] | null {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!validateBackfillCandidates(parsed)) return null;
+  const list = (parsed as { candidates: Candidate[] }).candidates;
+  for (const candidate of list) {
+    const locator = candidate.locator ?? {};
+    const hasLocator = ["page", "section", "lines", "quote"].some((key) => {
+      const value = (locator as Record<string, unknown>)[key];
+      return value !== undefined && value !== null && String(value).trim() !== "";
+    });
+    if (!hasLocator) return null;
+    if (!candidate.text.trim() || !candidate.scope.trim()) return null;
+    if (!candidate.evidenceIds.length) return null;
+    if (!candidate.dimensionIds.length) return null;
+    for (const dim of candidate.dimensionIds)
+      if (!dim.trim()) return null;
+    try {
+      const window = readClaim({
+        text: candidate.text,
+        basis: "source_claim",
+        conditions: candidate.conditions,
+        validWindow: candidate.validWindow,
+      }).validWindow;
+      if (window === null || window === undefined) {
+        // 允许空窗口对象，但要求是合法结构。
+      }
+    } catch {
+      return null;
+    }
+  }
+  return list;
+}
+
+function locatorMatches(
+  claimed: Evidence["locator"],
+  actual: Evidence["locator"],
+): boolean {
+  if (!claimed) return false;
+  const hasClaimed = Boolean(claimed.page || claimed.section || claimed.lines || claimed.quote);
+  if (!hasClaimed) return false;
+  if (!actual) return true;
+  const norm = (value: unknown) =>
+    String(value ?? "")
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  if (claimed.page !== undefined && actual.page !== undefined && Number(claimed.page) !== Number(actual.page))
+    return false;
+  if (
+    claimed.section &&
+    actual.section &&
+    norm(claimed.section) !== norm(actual.section) &&
+    !norm(actual.section).includes(norm(claimed.section)) &&
+    !norm(claimed.section).includes(norm(actual.section))
+  )
+    return false;
+  if (
+    claimed.lines &&
+    actual.lines &&
+    norm(claimed.lines) !== norm(actual.lines)
+  )
+    return false;
+  if (
+    claimed.quote &&
+    actual.quote &&
+    !norm(actual.quote).includes(norm(claimed.quote)) &&
+    !norm(claimed.quote).includes(norm(actual.quote))
+  )
+    return false;
+  return true;
+}
+
+function probeLocatorFromMeasurements(measurements: Record<string, any>): Evidence["locator"] {
+  const kind = String(measurements.kind ?? "");
+  if (kind === "direct_pdf") {
+    const first = Array.isArray(measurements.pageLocators) ? measurements.pageLocators[0] : null;
+    if (first && typeof first === "object") {
+      return {
+        page: Number(first.page ?? 1) || 1,
+        section: `第 ${Number(first.page ?? 1) || 1} 页`,
+        quote: String(first.excerpt ?? "").slice(0, 1200) || undefined,
+      } as Evidence["locator"];
+    }
+    return { page: 1, section: "第 1 页" };
+  }
+  if (kind === "readable_webpage") {
+    const heading = Array.isArray(measurements.headings) ? measurements.headings[0] : null;
+    const title = typeof heading?.title === "string" ? heading.title : "正文";
+    return {
+      section: title.slice(0, 300),
+      ...(typeof measurements.title === "string" ? { quote: measurements.title.slice(0, 1200) } : {}),
+    };
+  }
+  if (kind === "captioned_video") {
+    const cue =
+      measurements.firstCue ??
+      (Array.isArray(measurements.transcript) ? measurements.transcript[0] : null);
+    if (cue && typeof cue === "object") {
+      const start = Number(cue.start ?? 0);
+      const end = Number(cue.end ?? start);
+      return {
+        section: `t=${Number.isFinite(start) ? start : 0}-${Number.isFinite(end) ? end : 0}`,
+        ...(typeof cue.text === "string" ? { quote: cue.text.slice(0, 1200) } : {}),
+      };
+    }
+    return { section: "transcript" };
+  }
+  if (kind === "geo_point") {
+    return {
+      section: String(measurements.name ?? measurements.poiId ?? "POI").slice(0, 300),
+      ...(measurements.poiId
+        ? { quote: `${String(measurements.provider ?? "")}:${String(measurements.poiId)}` }
+        : {}),
+    };
+  }
+  if (kind === "git_repo") {
+    return {
+      section: String(measurements.commitSha ?? "repository").slice(0, 300),
+      ...(typeof measurements.canonicalRepo === "string"
+        ? { quote: measurements.canonicalRepo.slice(0, 1200) }
+        : {}),
+    };
+  }
+  if (kind === "high_res_image") {
+    return {
+      section: String(measurements.pageTitle ?? measurements.pageUrl ?? "image").slice(0, 300),
+      ...(typeof measurements.title === "string"
+        ? { quote: measurements.title.slice(0, 1200) }
+        : typeof measurements.sha256 === "string"
+          ? { quote: measurements.sha256 }
+          : {}),
+    };
+  }
+  const firstText =
+    typeof measurements.title === "string"
+      ? measurements.title
+      : typeof measurements.sourceUrl === "string"
+        ? measurements.sourceUrl
+        : "observation";
+  return { section: firstText.slice(0, 300), quote: firstText.slice(0, 1200) };
+}
+
+function sourceKindForProbe(kind: string): EvidenceInput["source"]["kind"] {
+  if (kind === "geo_point") return "geo_point" as EvidenceInput["source"]["kind"];
+  if (kind === "git_repo") return "code";
+  if (kind === "direct_pdf" || kind === "readable_webpage" || kind === "captioned_video" || kind === "high_res_image")
+    return "web";
+  return "web";
+}
+
+async function materializeProbeEvidence(
+  client: Client,
+  account: string,
+  runId: string,
+  probe: ProbeDbRow,
+): Promise<{ id: string; created: boolean }> {
+  const m = probe.measurements;
+  const kind = String(m.kind ?? "");
+  const sourceUrl =
+    (typeof m.sourceUrl === "string" && m.sourceUrl) ||
+    (typeof m.url === "string" && m.url) ||
+    (typeof m.finalUrl === "string" && m.finalUrl) ||
+    null;
+  const ref =
+    sourceUrl ||
+    (typeof m.canonicalRepo === "string" && m.canonicalRepo) ||
+    (typeof m.poiId === "string" && `${String(m.provider ?? "geo")}:${m.poiId}`) ||
+    `probe:${probe.id}`;
+  const title =
+    (typeof m.title === "string" && m.title) ||
+    (typeof m.name === "string" && m.name) ||
+    (typeof m.canonicalRepo === "string" && m.canonicalRepo) ||
+    sourceUrl ||
+    "宿主观察资产";
+  const locator = probeLocatorFromMeasurements(m);
+  if (locator && !locator.quote) {
+    // locator 至少要有 section/page；若只有 page 即可。
+  }
+  const tier = typeof m.sourceTier === "string" && SOURCE_TIERS.has(m.sourceTier) ? m.sourceTier : undefined;
+  const stored = await putEvidence(client, {
+    account,
+    runId,
+    submissionId: `backfill:materialize:${probe.id}`,
+    evidence: {
+      source: {
+        kind: sourceKindForProbe(kind),
+        title: title.slice(0, 300),
+        ref,
+        ...(typeof m.commitSha === "string" ? { version: m.commitSha } : {}),
+      } as Evidence["source"],
+      locator,
+      access: "full_text",
+      how: `宿主机械探针观察（${kind || "probe"}，passed）`,
+      docId:
+        (typeof m.docId === "string" && m.docId) ||
+        (typeof m.observed?.docId === "string" && m.observed.docId) ||
+        (typeof m.landingDocId === "string" && m.landingDocId) ||
+        null,
+      probeId: probe.id,
+      sourceLevel: "primary",
+      sourceCriterion: `host_preflight_passed:${kind || "probe"}`,
+      ...(tier ? { sourceTier: tier as Evidence["sourceTier"] } : {}),
+      observedAt: probe.observedAt,
+    },
+  });
+  if (stored.created) {
+    await client.query(
+      `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
+       select account_id,run_id,dossier_id,'evidence',$3::jsonb,'control'
+         from swarm_run where account_id=$1 and run_id=$2`,
+      [account, runId, JSON.stringify(stored.evidence)],
+    ).catch(() => undefined);
+  }
+  return { id: stored.id, created: stored.created };
+}
+
+async function ensureBackfillCatalog(
+  client: Client,
+  account: string,
+  runId: string,
+): Promise<{ evidence: Evidence[]; evidenceIds: Set<string> }> {
+  const count = Number(
+    (
+      await client.query(
+        "select count(*)::int as n from swarm_evidence where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0]?.n ?? 0,
+  );
+  const probes = (
+    await client.query(
+      "select * from swarm_probe where account_id=$1 and run_id=$2 order by observed_at, id",
+      [account, runId],
+    )
+  ).rows.map((row) => readProbeDb(row as Record<string, any>));
+  if (count === 0) {
+    const passed = probes.filter(
+      (probe) =>
+        probe.passed &&
+        probe.ruleVersion === PREFLIGHT_RULE_VERSION &&
+        probeFilesStructurallyComplete(probe),
+    );
+    for (const probe of passed) await materializeProbeEvidence(client, account, runId, probe);
+    // 可见文档（尚未被证据引用的）按真实 CAS 定位物化。
+    const coveredDocs = new Set(
+      probes
+        .filter((probe) => probe.passed)
+        .map((probe) => {
+          const m = probe.measurements;
+          return (
+            (typeof m.docId === "string" && m.docId) ||
+            (typeof m.observed?.docId === "string" && m.observed.docId) ||
+            (typeof m.landingDocId === "string" && m.landingDocId) ||
+            ""
+          );
+        })
+        .filter(Boolean),
+    );
+    const docs = (
+      await client.query(
+        "select * from swarm_document where account_id=$1 and run_id=$2 order by doc_id",
+        [account, runId],
+      )
+    ).rows as Array<Record<string, any>>;
+    for (const doc of docs) {
+      if (coveredDocs.has(String(doc.doc_id))) continue;
+      const toc = Array.isArray(doc.toc)
+        ? doc.toc
+        : (() => {
+            try {
+              return JSON.parse(String(doc.toc ?? "[]"));
+            } catch {
+              return [];
+            }
+          })();
+      const firstHeading = Array.isArray(toc) && toc[0] ? String(toc[0].title ?? "") : "";
+      const title = String(doc.title ?? doc.final_url ?? "页面");
+      const stored = await putEvidence(client, {
+        account,
+        runId,
+        submissionId: `backfill:materialize:doc:${String(doc.doc_id)}`,
+        evidence: {
+          source: {
+            kind: "web",
+            title: title.slice(0, 300),
+            ref: String(doc.final_url ?? doc.url_key ?? `doc:${String(doc.doc_id)}`),
+            ...(doc.body_hash ? { version: String(doc.body_hash) } : {}),
+          },
+          locator: {
+            section: (firstHeading || "正文").slice(0, 300),
+            quote: (firstHeading || title).slice(0, 1200),
+          },
+          access: "full_text",
+          how: "宿主 CAS 文档观察",
+          docId: String(doc.doc_id),
+          sourceLevel: "primary",
+          sourceCriterion: "host_cas_document",
+          observedAt: doc.observed_at ? new Date(doc.observed_at).toISOString() : new Date().toISOString(),
+        },
+      });
+      if (stored.created) {
+        await client.query(
+          `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
+           select account_id,run_id,dossier_id,'evidence',$3::jsonb,'control'
+             from swarm_run where account_id=$1 and run_id=$2`,
+          [account, runId, JSON.stringify(stored.evidence)],
+        ).catch(() => undefined);
+      }
+    }
+  }
+  const rows = (
+    await client.query(
+      "select * from swarm_evidence where account_id=$1 and run_id=$2 order by created_at, id",
+      [account, runId],
+    )
+  ).rows as Array<Record<string, any>>;
+  const evidence: Evidence[] = [];
+  const evidenceIds = new Set<string>();
+  for (const row of rows) {
+    let source = row.source;
+    if (typeof source === "string") {
+      try {
+        source = JSON.parse(source);
+      } catch {
+        source = {};
+      }
+    }
+    let locator = row.locator;
+    if (typeof locator === "string") {
+      try {
+        locator = JSON.parse(locator);
+      } catch {
+        locator = null;
+      }
+    }
+    const entry = {
+      id: String(row.id),
+      source,
+      locator,
+      access: row.access,
+      how: row.how,
+      docId: row.doc_id ?? undefined,
+      probeId: row.probe_id ?? undefined,
+      sourceLevel: row.source_level ?? undefined,
+      sourceCriterion: row.source_criterion ?? undefined,
+      observedAt: row.observed_at ? new Date(row.observed_at).toISOString() : undefined,
+      verified: false,
+      createdAt: new Date(row.created_at ?? Date.now()).toISOString(),
+    } as Evidence;
+    evidence.push(entry);
+    evidenceIds.add(entry.id);
+  }
+  return { evidence, evidenceIds };
+}
+
+async function validateBackfillEvidenceLocal(
+  client: Client,
+  input: {
+    account: string;
+    runId: string;
+    contract: SwarmContract;
+    candidate: Candidate;
+    evidenceId: string;
+    index: number;
+  },
+): Promise<void> {
+  const row = (
+    await client.query(
+      "select * from swarm_evidence where account_id=$1 and run_id=$2 and id::text=$3",
+      [input.account, input.runId, input.evidenceId],
+    )
+  ).rows[0] as Record<string, any> | undefined;
+  if (!row) bindingFailure(`candidates[${input.index}].evidenceIds`, "证据不在本次运行。");
+  let locator = row.locator;
+  if (typeof locator === "string") {
+    try {
+      locator = JSON.parse(locator);
+    } catch {
+      locator = null;
+    }
+  }
+  if (!locatorMatches(input.candidate.locator, locator)) {
+    bindingFailure(`candidates[${input.index}].locator`, "候选定位与证据 locator 不一致。");
+    return;
+  }
+  if (row.probe_id) {
+    const probe = (
+      await client.query(
+        "select * from swarm_probe where account_id=$1 and run_id=$2 and id::text=$3",
+        [input.account, input.runId, String(row.probe_id)],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (!probe) bindingFailure(`candidates[${input.index}].evidenceIds`, "探针不存在。");
+    const parsedProbe = readProbeDb(probe!);
+    if (!parsedProbe.passed || !probeFilesStructurallyComplete(parsedProbe))
+      bindingFailure(`candidates[${input.index}].evidenceIds`, "失败或缺件的探针不能作为资产证据。");
+    if (parsedProbe.ruleVersion !== PREFLIGHT_RULE_VERSION)
+      bindingFailure(`candidates[${input.index}].evidenceIds`, "探针规则版本不是当前规则。");
+    const expectedTarget =
+      input.contract.mode === "discovery"
+        ? "__global__"
+        : input.candidate.targetId ?? "__global__";
+    if (
+      input.contract.mode !== "discovery" &&
+      parsedProbe.targetKey !== expectedTarget
+    )
+      bindingFailure(`candidates[${input.index}].targetId`, "探针目标与候选目标不一致。");
+    if (
+      input.contract.mode === "discovery" &&
+      parsedProbe.targetKey !== "__global__" &&
+      parsedProbe.targetKey !== String(input.candidate.targetId ?? "__global__")
+    )
+      bindingFailure(`candidates[${input.index}].targetId`, "探针目标与候选目标不一致。");
+    const requirement = (input.contract.assetRequirements ?? []).find(
+      (req) => req.id === parsedProbe.requirementId,
+    );
+    if (parsedProbe.requirementId !== "global") {
+      if (!requirement)
+        bindingFailure(`candidates[${input.index}].evidenceIds`, "探针要求不在契约内。");
+      if (requirement && !input.candidate.dimensionIds.includes(requirement.dimensionId))
+        bindingFailure(`candidates[${input.index}].dimensionIds`, "探针所属维度不在候选维度内。");
+      if (requirement && String(parsedProbe.measurements.kind ?? "") !== requirement.kind)
+        bindingFailure(`candidates[${input.index}].evidenceIds`, "探针种类与要求不一致。");
+    }
+  } else if (row.doc_id) {
+    const doc = (
+      await client.query(
+        "select 1 from swarm_document where account_id=$1 and run_id=$2 and doc_id=$3",
+        [input.account, input.runId, String(row.doc_id)],
+      )
+    ).rows[0];
+    if (!doc) bindingFailure(`candidates[${input.index}].evidenceIds`, "证据文档不存在。");
+  } else {
+    bindingFailure(`candidates[${input.index}].evidenceIds`, "证据缺少探针/文档凭证。");
+  }
+}
+
+async function submitBackfillCandidate(
+  client: Client,
+  input: {
+    account: string;
+    runRow: Record<string, any>;
+    contract: SwarmContract;
+    candidate: Candidate;
+    origin: "extract" | "fallback";
+    catalog: { evidence: Evidence[]; evidenceIds: Set<string> };
+    allowMissingTask?: boolean;
+  },
+): Promise<SubmissionResult | null> {
+  const rt = requireRuntime();
+  const { account, runRow, contract, candidate, origin, catalog } = input;
+  const runId = String(runRow.run_id);
+  const targetId =
+    contract.mode === "discovery"
+      ? null
+      : candidate.targetId && candidate.targetId !== "__global__"
+        ? candidate.targetId
+        : null;
+  if (contract.mode !== "discovery") {
+    if (!targetId || !(contract.targets ?? []).some((target) => target.targetId === targetId))
+      return null;
+    const target = (contract.targets ?? []).find((entry) => entry.targetId === targetId);
+    const allowedDims = new Set(
+      target?.requiredDimensions?.length
+        ? target.requiredDimensions
+        : contract.coverageDimensions.map((dim) => dim.id),
+    );
+    if (!candidate.dimensionIds.length || candidate.dimensionIds.some((dim) => !allowedDims.has(dim)))
+      return null;
+  } else {
+    if (candidate.dimensionIds.some((dim) => !contract.coverageDimensions.some((entry) => entry.id === dim)))
+      return null;
+  }
+  for (const evidenceId of candidate.evidenceIds) {
+    if (!catalog.evidenceIds.has(evidenceId)) return null;
+  }
+  try {
+    for (let index = 0; index < candidate.evidenceIds.length; index += 1) {
+      const evidenceId = candidate.evidenceIds[index];
+      if (rt.validateBackfillEvidence) {
+        await rt.validateBackfillEvidence(
+          client,
+          {
+            account,
+            runId,
+            member: "lead",
+            targetKey:
+              contract.mode === "discovery" ? "__global__" : targetId ?? "__global__",
+          },
+          evidenceId as string,
+          index,
+        );
+      }
+      await validateBackfillEvidenceLocal(client, {
+        account,
+        runId,
+        contract,
+        candidate,
+        evidenceId: evidenceId as string,
+        index,
+      });
+    }
+  } catch {
+    return null;
+  }
+  const fold = await loadFold(client, account, runId);
+  let taskId: string | null = null;
+  let author = "lead";
+  let routeId: string | null = null;
+  if (candidate.taskId) {
+    const task = fold.tasks.get(candidate.taskId);
+    const meta = fold.taskMeta.get(candidate.taskId);
+    if (task || meta) {
+      taskId = candidate.taskId;
+      author = task?.owner ?? author;
+      routeId = task?.routeId ?? meta?.routeId ?? null;
+    } else if (!input.allowMissingTask) {
+      return null;
+    }
+  } else if (!input.allowMissingTask) {
+    return null;
+  }
+  if (!taskId) {
+    const matchingTask = [...fold.tasks.values()].find(
+      (task) =>
+        (targetId === null || task.targetId === targetId) &&
+        (!task.dimensionIds?.length ||
+          task.dimensionIds.some((dim) => candidate.dimensionIds.includes(dim))),
+    );
+    if (matchingTask) {
+      taskId = matchingTask.id;
+      author = matchingTask.owner ?? author;
+      routeId = matchingTask.routeId ?? null;
+    }
+  }
+  const submissionId = `backfill:${sha256Text(
+    canonicalContractJson({
+      taskId: candidate.taskId ?? "",
+      targetId,
+      dimensionIds: [...candidate.dimensionIds].sort(),
+      text: candidate.text,
+      scope: candidate.scope,
+      conditions: candidate.conditions,
+      validWindow: candidate.validWindow,
+      evidenceIds: candidate.evidenceIds,
+      locator: candidate.locator,
+    }),
+  )}`;
+  const existing = await findSubmission(client, account, runId, submissionId);
+  if (existing) return existing;
+  const claimInput = readClaim({
+    text: candidate.text,
+    basis: origin === "fallback" ? "observation" : "source_claim",
+    conditions: candidate.conditions,
+    targetId,
+    dimensionIds: candidate.dimensionIds,
+    scope: candidate.scope,
+    validWindow: candidate.validWindow,
+  });
+  const put = await putClaim(client, {
+    account,
+    runId,
+    submissionId,
+    member: author,
+    taskId,
+    routeId,
+    round: Number(runRow.round ?? 0),
+    claim: claimInput,
+    evidenceIds: candidate.evidenceIds,
+    barrierCrossedAt: runRow.barrier_crossed_at ?? null,
+    contractMode: contract.mode,
+  });
+  const result: SubmissionResult = {
+    submissionId,
+    claimIds: [put.claim.id],
+    evidenceIds: candidate.evidenceIds,
+    postIds: [],
+  };
+  await recordSubmission(client, {
+    account,
+    runId,
+    submissionId,
+    member: author,
+    kind: "claim",
+    result,
+  });
+  await client.query(
+    `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
+     select account_id,run_id,dossier_id,'claim',$3::jsonb,'control'
+       from swarm_run where account_id=$1 and run_id=$2`,
+    [account, runId, JSON.stringify(put.claim)],
+  );
+  await client.query(
+    `insert into swarm_event(account_id,run_id,dossier_id,type,data,source)
+     select account_id,run_id,dossier_id,'bus',$3::jsonb,'control'
+       from swarm_run where account_id=$1 and run_id=$2`,
+    [
+      account,
+      runId,
+      JSON.stringify({
+        seq: 0,
+        at: new Date().toISOString(),
+        type: "system",
+        from: "system",
+        to: "user",
+        text:
+          origin === "fallback"
+            ? `（收尾兜底：根据宿主已观测资产补记一条观察：${candidate.text.slice(0, 80)}）`
+            : `（收尾抽取：从既有材料补记一条候选：${candidate.text.slice(0, 80)}）`,
+        refs: { claimId: put.claim.id },
+      }),
+    ],
+  );
+  return result;
+}
+
+export async function localObservationBackfill(
+  client: Client,
+  account: string,
+  runId: string,
+): Promise<{ submissionIds: string[]; reason: string | null }> {
+  const runRow = (
+    await client.query(
+      "select * from swarm_run where account_id=$1 and run_id=$2",
+      [account, runId],
+    )
+  ).rows[0] as Record<string, any> | undefined;
+  if (!runRow) return { submissionIds: [], reason: "run_missing" };
+  const contract = parseJsonObj(runRow.contract) as SwarmContract;
+  if (!contract || contract.version !== 2)
+    return { submissionIds: [], reason: "contract_missing" };
+  const catalog = await ensureBackfillCatalog(client, account, runId);
+  const probes = (
+    await client.query(
+      "select * from swarm_probe where account_id=$1 and run_id=$2 order by target_key, requirement_id, observed_at, id",
+      [account, runId],
+    )
+  ).rows.map((row) => readProbeDb(row as Record<string, any>));
+  const evidenceByProbe = new Map<string, string>();
+  for (const evidence of catalog.evidence) {
+    if (evidence.probeId && !evidenceByProbe.has(evidence.probeId))
+      evidenceByProbe.set(evidence.probeId, evidence.id);
+  }
+  const reqById = new Map((contract.assetRequirements ?? []).map((req) => [req.id, req]));
+  const candidates: Candidate[] = [];
+  const seenProbeIds = new Set<string>();
+  for (const probe of probes) {
+    if (!probe.passed || probe.ruleVersion !== PREFLIGHT_RULE_VERSION) continue;
+    if (!probeFilesStructurallyComplete(probe)) continue;
+    if (seenProbeIds.has(probe.id)) continue;
+    seenProbeIds.add(probe.id);
+    const requirement = reqById.get(probe.requirementId);
+    if (!requirement) continue;
+    let evidenceId = evidenceByProbe.get(probe.id);
+    if (!evidenceId) {
+      const materialized = await materializeProbeEvidence(client, account, runId, probe);
+      evidenceId = materialized.id;
+      evidenceByProbe.set(probe.id, evidenceId);
+    }
+    const targetId =
+      contract.mode === "discovery" || probe.targetKey === "__global__"
+        ? null
+        : probe.targetKey;
+    const evidenceRow = catalog.evidence.find((entry) => entry.id === evidenceId);
+    const locator =
+      evidenceRow?.locator && locatorMatches(evidenceRow.locator, evidenceRow.locator)
+        ? evidenceRow.locator
+        : probeLocatorFromMeasurements(probe.measurements);
+    const title =
+      (typeof probe.measurements.title === "string" && probe.measurements.title) ||
+      (typeof probe.measurements.name === "string" && probe.measurements.name) ||
+      (typeof probe.measurements.canonicalRepo === "string" && probe.measurements.canonicalRepo) ||
+      (typeof probe.measurements.sourceUrl === "string" && probe.measurements.sourceUrl) ||
+      `${requirement.kind}:${probe.id}`;
+    candidates.push({
+      taskId: "",
+      targetId,
+      dimensionIds: [requirement.dimensionId],
+      text: `已观察到此资产：${requirement.id}/${requirement.kind} — ${String(title).slice(0, 160)}`,
+      scope: `host-observation:${requirement.id}`,
+      conditions: [],
+      validWindow: {
+        asOf: probe.observedAt,
+        open: true,
+        reason: "宿主收尾时对已有通过探针的直接观察",
+      },
+      evidenceIds: [evidenceId as string],
+      locator: locator ?? { section: "observation" },
+    });
+  }
+  const submissionIds: string[] = [];
+  for (const candidate of candidates) {
+    const stored = await submitBackfillCandidate(client, {
+      account,
+      runRow,
+      contract,
+      candidate,
+      origin: "fallback",
+      catalog,
+      allowMissingTask: true,
+    });
+    if (stored) submissionIds.push(stored.submissionId);
+  }
+  if (!submissionIds.length) {
+    return {
+      submissionIds,
+      reason: probes.some((probe) => probe.passed)
+        ? "no_qualified_candidates"
+        : "no_evidence_assets",
+    };
+  }
+  return { submissionIds, reason: null };
+}
+
+async function collectBackfillText(
+  client: Client,
+  account: string,
+  runId: string,
+): Promise<string> {
+  const runRow = (
+    await client.query(
+      "select narrative from swarm_run where account_id=$1 and run_id=$2",
+      [account, runId],
+    )
+  ).rows[0] as { narrative?: string | null } | undefined;
+  const parts: string[] = [];
+  if (typeof runRow?.narrative === "string" && runRow.narrative.trim())
+    parts.push(runRow.narrative.trim());
+  const eventRows = (
+    await client.query(
+      `select kind, action, payload, session_id from event
+        where account_id=$1 and run_id=$2 and kind='dsh'
+          and action in ('assistant/message','member_log')
+        order by seq asc limit 400`,
+      [account, runId],
+    )
+  ).rows as Array<Record<string, any>>;
+  for (const row of eventRows) {
+    const payload = parseJsonObj(row.payload);
+    if (row.action === "assistant/message") {
+      const content = Array.isArray(payload.message?.content)
+        ? payload.message.content
+        : Array.isArray(payload.content)
+          ? payload.content
+          : [];
+      for (const block of content) {
+        if (block && typeof block === "object" && typeof block.text === "string" && block.text.trim())
+          parts.push(block.text.trim());
+      }
+      if (typeof payload.message?.text === "string" && payload.message.text.trim())
+        parts.push(payload.message.text.trim());
+    } else if (row.action === "member_log") {
+      if (typeof payload.text === "string" && payload.text.trim()) parts.push(payload.text.trim());
+    }
+  }
+  const busRows = (
+    await client.query(
+      `select data from swarm_event
+        where account_id=$1 and run_id=$2 and type='bus'
+          and data->>'type'='deliver'
+        order by seq desc limit 40`,
+      [account, runId],
+    )
+  ).rows as Array<{ data?: any }>;
+  for (const row of busRows) {
+    const data = parseJsonObj(row.data);
+    if (typeof data.text === "string" && data.text.trim()) parts.push(data.text.trim());
+  }
+  return [...new Set(parts)].join("\n\n").slice(0, 80_000);
+}
+
+function estimateInputTokensUpper(text: string): number {
+  // 峰值费率保守：按每个 UTF-8 字节最多 1 token 近似上界，另加系统提示余量。
+  return Math.min(200_000, Buffer.byteLength(text, "utf8") + 4096);
+}
+
+export async function backfillOnce(
+  action: SwarmAction,
+): Promise<{ submissionIds: string[]; reason: string | null; mode: string }> {
+  const rt = requireRuntime();
+  const account = action.account;
+  const runId = action.runId;
+  const prepared = await rt.database.withAccount(account, async (client) => {
+    const actionRow = (
+      await client.query(
+        `select key, kind, state, generation, payload from swarm_action
+          where account_id=$1 and run_id=$2 and key=$3`,
+        [account, runId, action.key],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (
+      !actionRow ||
+      actionRow.kind !== "finish" ||
+      actionRow.state !== "leased" ||
+      Number(actionRow.generation) !== Number(action.generation)
+    )
+      throw new ApiFailure("BACKFILL_ACTION_STALE", 409, "兜底动作租约或代次已失效。");
+    const payload = parseJsonObj(actionRow.payload);
+    if (payload.op !== "backfill" && action.key !== "backfill:v2")
+      throw new ApiFailure("BACKFILL_ACTION_INVALID", 400, "不是兜底动作。");
+    const runRow = (
+      await client.query(
+        "select * from swarm_run where account_id=$1 and run_id=$2 for update",
+        [account, runId],
+      )
+    ).rows[0] as Record<string, any> | undefined;
+    if (!runRow) throw new ApiFailure("RUN_NOT_FOUND", 404, "找不到这次群研。");
+    const frozen = (
+      await client.query(
+        "select version from swarm_delivery where account_id=$1 and run_id=$2 limit 1",
+        [account, runId],
+      )
+    ).rows[0];
+    if (frozen) return { skipped: "already_frozen" as const };
+    const started = payload.started === true;
+    const storedCandidates = Array.isArray(payload.candidates) ? payload.candidates : null;
+    if (!started) {
+      const nextPayload = {
+        ...payload,
+        op: "backfill",
+        started: true,
+        startedAt: new Date().toISOString(),
+      };
+      await client.query(
+        `update swarm_action
+            set payload=$4::jsonb, updated_at=now()
+          where account_id=$1 and run_id=$2 and key=$3
+            and state='leased' and generation=$5`,
+        [account, runId, action.key, JSON.stringify(nextPayload), action.generation],
+      );
+    }
+    return {
+      skipped: null,
+      runRow,
+      contract: parseJsonObj(runRow.contract) as SwarmContract,
+      wasStarted: started,
+      storedCandidates,
+      dossierId: String(runRow.dossier_id),
+    };
+  });
+  if (prepared.skipped) return { submissionIds: [], reason: prepared.skipped, mode: "none" };
+  const { runRow, contract } = prepared;
+  let candidates: Candidate[] | null = null;
+  let mode = prepared.wasStarted ? "stored" : "model";
+  if (Array.isArray(prepared.storedCandidates)) {
+    candidates = parseBackfillCandidates({ candidates: prepared.storedCandidates });
+    mode = "stored";
+  } else if (!prepared.wasStarted) {
+    // 出网前再读一次目录（没有 evidence 时先物化）。
+    const catalog = await rt.database.withAccount(account, async (client) => {
+      const ensured = await ensureBackfillCatalog(client, account, runId);
+      const text = await collectBackfillText(client, account, runId);
+      return { evidence: ensured.evidence, text };
+    });
+    let reason: string | null = null;
+    if (!rt.extractCandidates) {
+      reason = "extractor_unavailable";
+    } else if (!catalog.text.trim()) {
+      reason = "no_text";
+    } else {
+      const requestKey = "backfill:v2";
+      let reservation: unknown = undefined;
+      let allowed = true;
+      if (rt.spendGuard) {
+        try {
+          const reserved = await rt.spendGuard.reserve({
+            account,
+            dossier: prepared.dossierId,
+            run: runId,
+            requestKey,
+            inputTokensUpper: estimateInputTokensUpper(catalog.text),
+            outputTokensUpper: 8192,
+          });
+          reservation = reserved;
+        } catch (error) {
+          allowed = false;
+          reason =
+            error instanceof ApiFailure && error.code === "BUDGET_EXCEEDED"
+              ? "budget_exceeded"
+              : "spend_guard_rejected";
+        }
+      }
+      if (allowed) {
+        try {
+          const timeoutMs = rt.extractTimeoutMs ?? 30_000;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          let extracted: { json: unknown; usage?: { inputTokens: number; outputTokens: number } };
+          try {
+            extracted = await rt.extractCandidates({
+              text: catalog.text,
+              evidence: catalog.evidence,
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          const parsed = parseBackfillCandidates(extracted.json);
+          if (parsed) {
+            candidates = parsed;
+            mode = "model";
+            if (rt.spendGuard) {
+              const known =
+                typeof extracted.usage?.inputTokens === "number" &&
+                typeof extracted.usage?.outputTokens === "number";
+              await rt.spendGuard
+                .settle({
+                  account,
+                  dossier: prepared.dossierId,
+                  run: runId,
+                  requestKey,
+                  known,
+                  actualCny: null,
+                  ...(known ? { usage: extracted.usage } : {}),
+                  reservation,
+                })
+                .catch(() => undefined);
+            }
+            // 提交前把候选存入动作 payload，崩溃重领后不再发第二次模型请求。
+            await rt.database.withAccount(account, async (client) => {
+              await client.query(
+                `update swarm_action
+                    set payload = jsonb_set(payload, '{candidates}', $4::jsonb, true),
+                        updated_at=now()
+                  where account_id=$1 and run_id=$2 and key=$3
+                    and state='leased' and generation=$5`,
+                [account, runId, action.key, JSON.stringify(candidates), action.generation],
+              );
+            });
+          } else {
+            reason = "invalid_extraction";
+            if (rt.spendGuard) {
+              const known =
+                typeof extracted.usage?.inputTokens === "number" &&
+                typeof extracted.usage?.outputTokens === "number";
+              await rt.spendGuard
+                .settle({
+                  account,
+                  dossier: prepared.dossierId,
+                  run: runId,
+                  requestKey,
+                  known,
+                  actualCny: null,
+                  ...(known ? { usage: extracted.usage } : {}),
+                  reservation,
+                })
+                .catch(() => undefined);
+            }
+          }
+        } catch (error) {
+          reason = error instanceof ApiFailure ? error.code : "extract_failed";
+          if (rt.spendGuard)
+            await rt.spendGuard
+              .release({ account, dossier: prepared.dossierId, run: runId, requestKey, reservation })
+              .catch(() => undefined);
+        }
+      }
+    }
+    if (!candidates && reason) {
+      // 抽取未成功：后续走本地观察兜底。
+    }
+  }
+  const submitted = await rt.database.withAccount(account, async (client) => {
+    const catalog = await ensureBackfillCatalog(client, account, runId);
+    const submissionIds: string[] = [];
+    let failedReason: string | null = null;
+    if (candidates && candidates.length) {
+      for (const candidate of candidates) {
+        const actual = {
+          ...candidate,
+          targetId:
+            contract.mode === "discovery"
+              ? candidate.targetId && candidate.targetId !== "__global__"
+                ? candidate.targetId
+                : null
+              : candidate.targetId,
+        };
+        const stored = await submitBackfillCandidate(client, {
+          account,
+          runRow,
+          contract,
+          candidate: actual,
+          origin: "extract",
+          catalog,
+        });
+        if (stored) submissionIds.push(stored.submissionId);
+      }
+      if (!submissionIds.length) failedReason = "no_qualified_candidates";
+    }
+    if (!submissionIds.length) {
+      const local = await localObservationBackfill(client, account, runId);
+      submissionIds.push(...local.submissionIds);
+      if (!submissionIds.length) failedReason = local.reason;
+      mode = "local";
+    }
+    const planVersion = Number(runRow.plan_version ?? 1);
+    const round = Number(runRow.round ?? 1);
+    await enqueueAction(client, {
+      account,
+      runId,
+      key: "finish:freeze",
+      kind: "finish",
+      payload: { op: "freeze", planVersion, round },
+    });
+    return { submissionIds, reason: failedReason };
+  });
+  return { submissionIds: submitted.submissionIds, reason: submitted.reason, mode };
+}

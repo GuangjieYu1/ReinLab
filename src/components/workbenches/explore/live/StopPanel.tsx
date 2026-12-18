@@ -117,6 +117,7 @@ export type SceneApi = {
 };
 // 场景 JSON 可能一两 MB：按停留点缓存，切回来不重取（收到 explore.scene 才换）
 const sceneCache = new Map<string, BuildingScene>();
+const autoRecomputed = new Set<string>();
 
 /** 此刻挡光的楼：机位 / 模特当前段是 building 时的 buildingIds。 */
 function blockingAt(stop: Stop, at: number) {
@@ -157,6 +158,19 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api, mapCfg }: 
   }, [open, key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!open || scene || err) return; const t = window.setInterval(() => setWaited(w => w + 1), 1000); return () => window.clearInterval(t); }, [open, scene, err]);
   useEffect(() => api.onScene(id => { if (id === stop.id && open) { sceneCache.delete(key); load(true); } }), [api, stop.id, open, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 白模建筑已经拉齐、但顶部受光还是早先失败的「全天 unknown」残留时，自动补算一次受光让上下保持一致
+  useEffect(() => {
+    if (!scene || scene.buildings.length === 0) return;
+    const cam = stop.light2?.camera;
+    const staleUnknown = !cam
+      || cam.missing.some(m => /建筑数据/.test(m))
+      || cam.segments.some(s => s.state === 'unknown' && /建筑数据/.test(s.cause?.note ?? ''));
+    if (!staleUnknown) return;
+    const sig = `${key}:${scene.version}`;
+    if (autoRecomputed.has(sig)) return;
+    autoRecomputed.add(sig);
+    void api.recompute(stop.id).catch(() => {});
+  }, [scene?.id, scene?.version, scene?.buildings.length, stop.id, stop.light2?.version, key, api]); // eslint-disable-line react-hooks/exhaustive-deps
   const recompute = async () => { setBusy(true); try { await api.recompute(stop.id); sceneCache.delete(key); load(true); } catch (e) { setErr(e instanceof Error ? e.message : '重算没成功'); } finally { setBusy(false); } };
   const saveBuildingHeight = api.setBuildingHeight
     ? async (buildingId: string, input: { heightM?: number | null; levels?: number | null }) => {

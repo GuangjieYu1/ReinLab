@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import BenchFrame from '../../BenchFrame';
 import AgentDock, { type DockEvent, type Suggestion } from '../../AgentDock';
 import Explorer, { type ExplorerSection, type ExplorerView } from '../../engineering/Explorer';
@@ -7,11 +7,11 @@ import { mockSwarmAdapter } from './mockSwarm';
 import { emptyView } from './swarmStore';
 import {
   LIVE_INTERVENTIONS, isTerminal,
-  type BoardPost, type BusEntry, type BusType, type InterventionKind, type MemberLogItem, type MemberRole, type SwarmAdapter, type SwarmAsk,
-  type SwarmMember, type SwarmCardView, type Claim, type ClaimDetail, type EvidenceDetail, type Evidence, type SwarmPlan, type SwarmRoute, type SwarmRunState, type SwarmTask, type SwarmTaskState, type SwarmView,
+  type BoardPost, type BusEntry, type BusType, type Cell, type ContractResult, type EvidencePackItem, type EvidencePackManifest, type InterventionKind, type Lane, type MemberLogItem, type MemberRole, type SourceTier, type SwarmAdapter, type SwarmAsk,
+  type SwarmContract, type SwarmMember, type SwarmCardView, type Claim, type ClaimDetail, type EvidenceDetail, type Evidence, type SwarmPlan, type SwarmRoute, type SwarmRunState, type SwarmSnapshot, type SwarmTask, type SwarmTaskState, type SwarmView,
 } from './swarmTypes';
 import { SWARM_CARD, SwarmCardBody, cardAnswers, type SwarmCardAnswers } from '../../../inbox/SwarmCard';
-import { IdRef, RichBlocks, type IdLookup } from '../../richText';
+import { IdRef, type IdLookup } from '../../richText';
 import '../../engineering/dev.css';
 import './swarm.css';
 // 研究台 · 群研模式：一个负责人带一队 agent 攻一个问题。四个面只读服务端投影（design/prd/13-swarm-contract.md）：
@@ -56,7 +56,7 @@ const ACCESS_ZH: Record<Evidence['access'], string> = { full_text: '读了全文
 const DISC_ZH: Record<NonNullable<Evidence['discovery']>, string> = { search: '搜出来的', citation: '顺着引用找到', 'known-url': '已知网址直接抓' };
 const SOURCE_ZH: Record<Evidence['source']['kind'], string> = { paper: '论文', web: '网页', code: '代码', data: '数据', proof: '证明', other: '其他' };
 /** 来源能直接打开的就给链接：arXiv 号、DOI、网址。 */
-const sourceHref = (ref: string) => { const r = ref.trim(); const ax = r.match(/^arxiv:\s*(\S+)/i); if (ax) return `https://arxiv.org/abs/${ax[1]}`; if (/^10\.\d{4,}\//.test(r)) return `https://doi.org/${r}`; const doi = r.match(/^doi:\s*(\S+)/i); if (doi) return `https://doi.org/${doi[1]}`; return /^https?:\/\//.test(r) ? r : null; };
+const sourceHref = (ref: string) => { const r = ref.trim(); const ax = r.match(/^arxiv:\s*(\S+)/i); if (ax) return `https://arxiv.org/abs/${ax[1]}`; if (/^10\.\d{4,}\//.test(r)) return `https://doi.org/${r}`; const doi = r.match(/^doi:\s*(\S+)/i); if (doi) return `https://doi.org/${doi[1]}`; const url = r.match(/^(https?:\/\/[^\s)<>\u3000-\u303f\uff00-\uffef]+)/); return url ? url[1].replace(/[.,;:]+$/, '') : null; };
 const IV_ZH = { received: '已接收', pending_approval: '等你批准', delivered: '已投递', applied: '已执行', replied: '已回复', rejected: '被拒绝', failed: '没有完成' } as const;
 const IV_KIND: Record<InterventionKind, string> = { mention: '@队员', redirect: '改方向', add_member: '加人', stop_route: '停止路线', pause: '暂停', resume: '继续', finish: '结束研究', extend: '追加额度' };
 
@@ -67,6 +67,26 @@ const readHref = (dossierId: string) => `/?preview=workbench&studio=research&fil
 /** 根任务：明确标了 root，或是别的任务的上级而自己没有上级。没有上级也没有下级的就是普通任务。 */
 const rootsOf = (tasks: SwarmTask[]) => new Set(tasks.filter(t => t.kind === 'root' || ((!t.parentId || t.parentId === 'none') && tasks.some(x => x.parentId === t.id))).map(t => t.id));
 const errText = (e: unknown) => (e instanceof Error ? e.message : '请求没有完成，请稍后重试。');
+const formatBytes = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(2)} MB`;
+const LANE_ZH: Record<Lane['state'], string> = {
+  queued: '排队', working: '研究中', checking: '核查中', met: '已达标', blocked: '阻塞', exhausted: '已穷尽',
+};
+const ARCHIVE_ZH: Record<NonNullable<SwarmSnapshot['archiveState']>, string> = {
+  pending: '归档中', published: '已归档', failed: '归档失败',
+};
+const CELL_ZH: Record<Cell['state'], string> = {
+  open: '未满足', met: '已达标', conflicting: '有冲突', exhausted_not_found: '已穷尽',
+};
+const PACK_KIND_ZH: Record<EvidencePackItem['kind'], string> = {
+  direct_pdf: 'PDF 原文', git_repo: '代码仓库', captioned_video: '视频字幕', high_res_image: '高清图片',
+  geo_point: '地理点位', readable_webpage: '可读网页', document: '文档', receipt: '回执',
+};
+const TIER_ZH: Record<SourceTier, string> = {
+  official: '官方一手', ota_platform: '平台页面', user_experience: '实测经验', academic: '学术来源', unknown: '未分级',
+};
+const BINDING_ZH: Record<ContractResult['bindings'][number]['status'], string> = {
+  verified: '已核实', conflicting: '有冲突', insufficient_evidence: '证据不足',
+};
 
 function useSwarm(adapter: SwarmAdapter) {
   const [view, setView] = useState<SwarmView>(emptyView);
@@ -176,7 +196,7 @@ export default function SwarmMode({ file, reduced, chrome, modeSwitch, question,
     : face === 'tree' ? <TreeView snap={snap} bus={bus} busy={!!busyAct} onMember={id => { setDrawer(id); setSelMember(id); }} onStopRoute={r => intervene('stop_route', { routeId: r })} />
     : face === 'bus' ? <Bus members={roster} bus={shown} reduced={reduced} live={viewAt === null} selMember={selMember} selMsg={selMsg} onMember={setSelMember} onMsg={setSelMsg} />
     : face === 'board' ? <Board posts={snap?.posts ?? []} claims={snap?.claims ?? []} members={roster} disabled={!run} onClaim={id => openDetail('claim', id)} onPost={t => act('留言', () => adapter.post(t))} />
-    : <Synth view={view} members={roster} onClaim={id => openDetail('claim', id)} onEvidence={id => openDetail('evidence', id)} />;
+    : <Synth adapter={adapter} view={view} members={roster} onClaim={id => openDetail('claim', id)} onEvidence={id => openDetail('evidence', id)} />;
 
   return <BenchFrame code="RSCH" section="002" file={file} reduced={reduced} chrome={chrome} face={face} onFace={id => setFace(id as Face)} tools={modeSwitch}
     faces={[{ id: 'tree', label: '任务树', en: 'TASKS', badge: delivered }, { id: 'bus', label: '通信', en: 'BUS', badge: bus.length }, { id: 'board', label: '留言板', en: 'BOARD', badge: snap?.posts.length ?? 0 }, { id: 'synth', label: '汇总', en: 'SYNTHESIS' }]}
@@ -208,17 +228,160 @@ export default function SwarmMode({ file, reduced, chrome, modeSwitch, question,
   </BenchFrame>;
 }
 
-/* ———— 负责人回话：只认粗体、列表、换行三样，别的原样 ———— */
+/* ———— 安全 Markdown 解析：仅放行 http/https 外链，拒绝 javascript: 等协议 ———— */
+function safeExternalUrl(raw: string): string | null {
+  const cleaned = raw.trim().replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
+  if (!/^https?:\/\//i.test(cleaned)) return null;
+  try {
+    const u = new URL(cleaned);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function scanMarkdownLink(text: string, start: number): { label: string; href: string; end: number } | null {
+  if (text[start] !== '[' || (start > 0 && text[start - 1] === '!')) return null;
+  let close = -1;
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r' || ch === '[') return null;
+    if (ch === ']') { close = i; break; }
+  }
+  if (close < 0 || text[close + 1] !== '(') return null;
+  const label = text.slice(start + 1, close);
+  if (!label.trim()) return null;
+  let depth = 1, end = -1;
+  for (let i = close + 2; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') return null;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) { end = i + 1; break; }
+    }
+  }
+  if (end < 0) return null;
+  const href = safeExternalUrl(text.slice(close + 2, end - 1));
+  return href ? { label, href, end } : null;
+}
+
+const UUID_REF_RE = /\b([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b(?!-)/gi;
+function linkIds(text: string, ref: IdLookup, key: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let last = 0, k = 0;
+  for (const m of text.matchAll(UUID_REF_RE)) {
+    const hit = ref(m[1].toLowerCase());
+    if (!hit) continue;
+    if (m.index! > last) out.push(text.slice(last, m.index));
+    out.push(<button key={`${key}-${k++}`} type="button" className="rt-id" title={hit.title} onClick={hit.open}>{hit.label}</button>);
+    last = m.index! + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function renderInlineNodes(text: string, idLookup: IdLookup | null, allowLinks: boolean, keyPrefix: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let plain = '', i = 0, n = 0;
+  const flushPlain = () => {
+    if (!plain) return;
+    if (idLookup) out.push(...linkIds(plain, idLookup, `${keyPrefix}-id-${n++}`));
+    else out.push(plain);
+    plain = '';
+  };
+  while (i < text.length) {
+    if (allowLinks && text[i] === '[') {
+      const link = scanMarkdownLink(text, i);
+      if (link) {
+        flushPlain();
+        out.push(<a key={`${keyPrefix}-a-${n++}`} href={link.href} target="_blank" rel="noopener noreferrer">{renderInlineNodes(link.label, null, false, `${keyPrefix}-al-${n}`)}</a>);
+        i = link.end;
+        continue;
+      }
+    }
+    if (text.startsWith('**', i)) {
+      const end = text.indexOf('**', i + 2);
+      const nl = text.indexOf('\n', i + 2);
+      if (end > i + 2 && (nl < 0 || end < nl)) {
+        flushPlain();
+        out.push(<b key={`${keyPrefix}-b-${n++}`}>{renderInlineNodes(text.slice(i + 2, end), idLookup, allowLinks, `${keyPrefix}-bi-${n}`)}</b>);
+        i = end + 2;
+        continue;
+      }
+    }
+    if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1);
+      const nl = text.indexOf('\n', i + 1);
+      if (end > i + 1 && (nl < 0 || end < nl)) {
+        const code = text.slice(i + 1, end);
+        const idHit = idLookup && /^[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i.test(code) ? idLookup(code.toLowerCase()) : null;
+        flushPlain();
+        if (idHit) out.push(<button key={`${keyPrefix}-cid-${n++}`} type="button" className="rt-id" title={idHit.title} onClick={idHit.open}>{idHit.label}</button>);
+        else out.push(<code key={`${keyPrefix}-c-${n++}`}>{code}</code>);
+        i = end + 1;
+        continue;
+      }
+    }
+    plain += text[i++];
+  }
+  flushPlain();
+  return out;
+}
+
+function InlineRich({ text, withIds = false }: { text: string; withIds?: boolean }) {
+  const idLookup = useContext(IdRef);
+  return <>{renderInlineNodes(text, withIds ? idLookup : null, true, 'ir')}</>;
+}
+
+function NarrativeBlocks({ text }: { text: string }) {
+  const idLookup = useContext(IdRef);
+  const lines = text.replace(/\r/g, '').split('\n');
+  const out: ReactNode[] = [];
+  let i = 0, k = 0;
+  const cells = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  const inline = (s: string, key: string) => renderInlineNodes(s, idLookup, true, key);
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const head = cells(l); i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+      out.push(<table key={k} className="rt-table"><thead><tr>{head.map((h, j) => <th key={j}>{inline(h, `th-${k}-${j}`)}</th>)}</tr></thead>
+        <tbody>{rows.map((r, j) => <tr key={j}>{r.map((c, n) => <td key={n}>{inline(c, `td-${k}-${j}-${n}`)}</td>)}</tr>)}</tbody></table>);
+      k++;
+      continue;
+    }
+    const h = /^(#{1,6})\s+(.*)$/.exec(l);
+    if (h) { out.push(<p key={k} className="rt-h"><b>{inline(h[2], `h-${k}`)}</b></p>); k++; i++; continue; }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(l)) { out.push(<hr key={k++} className="rt-hr" />); i++; continue; }
+    if (/^\s*([-*]|\d+[.)、])\s+/.test(l)) {
+      const ordered = /^\s*\d/.test(l), items: string[] = [];
+      while (i < lines.length && /^\s*([-*]|\d+[.)、])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+[.)、])\s+/, ''));
+      const List = ordered ? 'ol' : 'ul';
+      out.push(<List key={k} className="rt-list">{items.map((t, j) => <li key={j}>{inline(t, `li-${k}-${j}`)}</li>)}</List>);
+      k++;
+      continue;
+    }
+    const para: string[] = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*\|/.test(lines[i]) && !/^#{1,6}\s/.test(lines[i]) && !/^\s*([-*]|\d+[.)、])\s+/.test(lines[i]) && !/^\s*(---+|\*\*\*+)\s*$/.test(lines[i])) para.push(lines[i++]);
+    if (para.length) { out.push(<p key={k}>{inline(para.join('\n'), `p-${k}`)}</p>); k++; }
+    else { out.push(<p key={k}>{inline(lines[i++], `p-${k}`)}</p>); k++; }
+  }
+  return <>{out}</>;
+}
+
+/* ———— 负责人回话：只认链接、粗体、行内代码、列表、换行，别的原样 ———— */
 function Md({ text }: { text: string }) {
-  const inline = (line: string) => line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) => part.startsWith('**') && part.endsWith('**') ? <b key={i}>{part.slice(2, -2)}</b> : part.startsWith('`') && part.endsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part);
   const blocks: ReactNode[] = []; let list: string[] = [];
-  const flush = () => { if (list.length) blocks.push(<ul key={'u' + blocks.length}>{list.map((l, i) => <li key={i}>{inline(l)}</li>)}</ul>); list = []; };
+  const flush = () => { if (list.length) blocks.push(<ul key={'u' + blocks.length}>{list.map((l, i) => <li key={i}>{renderInlineNodes(l, null, true, `md-li-${blocks.length}-${i}`)}</li>)}</ul>); list = []; };
   for (const raw of text.split('\n')) {
     const line = raw.trimEnd();
     const item = line.match(/^\s*(?:[-*]|\d+[.)])\s+(.*)$/);
     if (item) { list.push(item[1]); continue; }
     flush();
-    if (line.trim()) blocks.push(<p key={'p' + blocks.length}>{inline(line.replace(/^#+\s*/, ''))}</p>);
+    if (line.trim()) blocks.push(<p key={'p' + blocks.length}>{renderInlineNodes(line.replace(/^#+\s*/, ''), null, true, `md-p-${blocks.length}`)}</p>);
   }
   flush();
   return <div className="sw-md">{blocks}</div>;
@@ -465,6 +628,16 @@ function TreeView({ snap, bus, busy, onMember, onStopRoute }: { snap: SwarmView[
   const active = ['running', 'near_limit', 'waiting_user', 'paused'].includes(snap.run.state) && snap.members.some(m => m.role !== 'lead');
   const task = snap.tasks.find(t => t.id === sel) ?? null;
   const thread = sel ? bus.filter(x => x.refs.taskId === sel || x.taskUpdates?.some(u => u.id === sel)) : [];
+  const lanes = snap.lanes ?? [];
+  const gm = snap.gapMatrix ?? null;
+  const failedProbes = gm ? Object.entries(gm.failedProbes ?? {}).filter(([, n]) => n > 0) : [];
+  const failedTotal = failedProbes.reduce((sum, [, n]) => sum + n, 0);
+  const laneTitle = (lane: Lane) => {
+    const target = lane.targetId ? snap.contract?.targets?.find(t => t.targetId === lane.targetId)?.label || lane.targetId : null;
+    if (target) return target;
+    const routesLabel = lane.routeIds.map(id => snap.routes.find(r => r.id === id)?.title || id).join(' · ');
+    return routesLabel || lane.id;
+  };
   const Row = ({ t }: { t: SwarmTask }) => <span data-s={t.state} aria-current={sel === t.id || undefined} onClick={e => { e.stopPropagation(); setSel(t.id); }}>
     <i /><span className="sw-kid-t">{t.title}{t.blockedBy && <small className="sw-blocked">被 {t.blockedBy.taskIds.join('、') || '其他任务'} 挡住：{t.blockedBy.reason}</small>}</span>
     <small>{t.owner && <button onClick={e => { e.stopPropagation(); onMember(t.owner!); }}>{t.owner}</button>}<em className="sw-st" data-s={t.state}>{TASK_ZH[t.state]}</em></small></span>;
@@ -472,6 +645,25 @@ function TreeView({ snap, bus, busy, onMember, onStopRoute }: { snap: SwarmView[
     <div className="sw-tree-map">
       <div className="sw-root"><span className="rh-micro">ROOT · 根问题 · 轮 {snap.run.round}/{snap.run.limits.rounds} · {snap.run.phase === 'independent' ? '独立探索' : '交叉借鉴'}</span><b>{snap.plan?.question ?? snap.run.question}</b>
         {roots.map(t => <i key={t.id}>{t.title} · {TASK_ZH[t.state]}</i>)}</div>
+      {(lanes.length > 0 || gm) && <section className="sw-v2-strip" aria-label="分路与缺口进度">
+        {gm && <div className="sw-gm-bar">
+          <span title={`已检 ${gm.targetsExamined} / 共 ${gm.targetsTotal} 目标 · 第 ${gm.round} 轮`}>目标达标 <b>{gm.targetsMet}/{gm.targetsTotal}</b></span>
+          <span title={gm.unknownSources ? `未分级 ${gm.unknownSources}` : undefined}>一手源 <b>{gm.primarySources}/{gm.classifiedSources}</b></span>
+          <span>本轮新增证据 <b>+{gm.newEvidence}</b></span>
+          <span>失败探针 <b>{failedTotal}</b></span>
+          {failedProbes.map(([reason, count]) => <span key={reason} className="sw-gm-fail">{reason} ×{count}</span>)}
+        </div>}
+        {lanes.length > 0 && <div className="sw-lanes">
+          {lanes.map(lane => <div key={lane.id} className="sw-lane" data-state={lane.state}>
+            <div className="sw-lane-head">
+              <b className="sw-lane-title">{laneTitle(lane)}</b>
+              <span className="sw-lane-frac">{lane.met}/{lane.total}</span>
+              <em className="sw-lane-st" data-s={lane.state}>{LANE_ZH[lane.state]}</em>
+            </div>
+            {lane.latestReason && <small className="sw-lane-reason">{lane.latestReason}</small>}
+          </div>)}
+        </div>}
+      </section>}
       {!snap.routes.length && !snap.tasks.length && <p className="sw-empty-note">{snap.plan ? '计划已出，确认后负责人会按路线派任务。' : '负责人还在澄清。'}</p>}
       <div className="sw-subs">
         {snap.routes.map(r => <div key={r.id} className="sw-sub" data-route={r.state}>
@@ -523,15 +715,197 @@ function Board({ posts, claims, members, disabled, onPost, onClaim }: { posts: B
 }
 
 /* ———— 04 汇总 ———— */
+function stripMarkdownLinks(text: string): string {
+  let out = '', i = 0;
+  while (i < text.length) {
+    if (text[i] === '[') {
+      const link = scanMarkdownLink(text, i);
+      if (link) { out += link.label; i = link.end; continue; }
+    }
+    out += text[i++];
+  }
+  return out;
+}
+
 /** 一条结论的「标题」：取第一句（到第一个句号/冒号/分号，最多 60 字），全文折叠在下面。 */
 function headline(text: string) {
-  const t = text.replace(/\*\*/g, '').replace(/^【[^】]{1,12}】\s*/, '').replace(/\s+/g, ' ').trim();
+  const t = stripMarkdownLinks(text).replace(/\*\*/g, '').replace(/^【[^】]{1,12}】\s*/, '').replace(/\s+/g, ' ').trim();
   const cut = t.slice(0, 64).search(/[。；;：:？?！!]/);
   const head = cut >= 12 ? t.slice(0, cut) : t.length > 60 ? t.slice(0, 58) + '…' : t;
   return { head, more: t.length > head.length + 2 };
 }
 
-function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; members: SwarmMember[]; onClaim: (id: string) => void; onEvidence: (id: string) => void }) {
+function isSafePackUrl(url: string | null | undefined): url is string {
+  return typeof url === 'string' && /^\/(?:backend\/)?v1\/swarm\/runs\/[^/]+\/evidence-packs\//.test(url);
+}
+
+function packItemFilename(item: EvidencePackItem): string {
+  const extMap: Record<string, string> = {
+    'application/pdf': '.pdf', 'text/markdown': '.md', 'text/plain': '.txt',
+    'application/json': '.json', 'application/x-ndjson': '.jsonl',
+    'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
+  };
+  const baseMime = (item.mime || '').split(';')[0].trim().toLowerCase();
+  return `${item.itemId.slice(0, 12)}-${item.kind}${extMap[baseMime] ?? ''}`;
+}
+
+function DeliverySection({ adapter, runId, contract, contractResult, archiveState, reportVersion }: {
+  adapter: SwarmAdapter;
+  runId: string;
+  contract?: SwarmContract | null;
+  contractResult?: ContractResult | null;
+  archiveState?: SwarmSnapshot['archiveState'];
+  reportVersion?: number;
+}) {
+  const packVersion = contractResult?.version ?? (archiveState === 'published' && reportVersion && reportVersion >= 1 ? reportVersion : null);
+  const [pack, setPack] = useState<EvidencePackManifest | null>(null);
+  const [packLoading, setPackLoading] = useState(false);
+  const [packErr, setPackErr] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    setPack(null);
+    setPackErr(null);
+    if (archiveState !== 'published' || !packVersion) {
+      setPackLoading(false);
+      return;
+    }
+    setPackLoading(true);
+    adapter.evidencePack(packVersion)
+      .then(m => { if (alive) { setPack(m); setPackErr(null); } })
+      .catch(e => { if (alive) setPackErr(errText(e)); })
+      .finally(() => { if (alive) setPackLoading(false); });
+    return () => { alive = false; };
+  }, [adapter, runId, archiveState, packVersion, retryTick]);
+
+  const targetName = (id: string | null) =>
+    id ? contract?.targets?.find(t => t.targetId === id)?.label || id : '全局';
+  const dimName = (id: string) =>
+    contract?.coverageDimensions?.find(d => d.id === id)?.label || id;
+
+  const cr = contractResult ?? null;
+  const bindingCounts = cr ? cr.bindings.reduce((acc, b) => {
+    acc[b.status] = (acc[b.status] ?? 0) + 1;
+    return acc;
+  }, {} as Record<ContractResult['bindings'][number]['status'], number>) : null;
+
+  return <section id="syn-delivery" className="syn-sec syn-delivery">
+    <h3>
+      结构化交付与证据包
+      {archiveState && <em className="sw-arch-st" data-arch={archiveState}>{ARCHIVE_ZH[archiveState]}</em>}
+      {cr && <small>交付 v{cr.version}</small>}
+    </h3>
+
+    {cr && <div className="sw-deliv-box">
+      <div className="sw-deliv-stats">
+        <span><b>{cr.bindings.length}</b>绑定字段</span>
+        <span><b>{bindingCounts?.verified ?? 0}</b>已核实绑定</span>
+        {(bindingCounts?.conflicting ?? 0) > 0 && <span data-warn><b>{bindingCounts!.conflicting}</b>冲突绑定</span>}
+        {(bindingCounts?.insufficient_evidence ?? 0) > 0 && <span><b>{bindingCounts!.insufficient_evidence}</b>待足证绑定</span>}
+        <span data-warn={cr.gaps.length > 0 || undefined}><b>{cr.gaps.length}</b>未满缺口</span>
+        <span data-bad={cr.schemaErrors.length > 0 || undefined}><b>{cr.schemaErrors.length ? `${cr.schemaErrors.length} 项` : '通过'}</b>Schema 校验</span>
+      </div>
+
+      {cr.schemaErrors.length > 0 && <div className="sw-schema-err" role="alert">
+        <span className="rh-micro">SCHEMA ERRORS · 结构化校验提示</span>
+        <ul>{cr.schemaErrors.map((err, i) => <li key={i}>{err}</li>)}</ul>
+      </div>}
+
+      {cr.gaps.length > 0 && <div className="sw-deliv-gaps">
+        <span className="rh-micro">GAPS · 未满缺口（{cr.gaps.length}）</span>
+        <ul className="sw-deliv-gap-list">
+          {cr.gaps.map((g, i) => <li key={`${g.targetId ?? 'g'}-${g.dimensionId}-${i}`} data-state={g.state}>
+            <div>
+              <b>{targetName(g.targetId)} · {dimName(g.dimensionId)}</b>
+              <em className="sw-cell-st" data-s={g.state}>{CELL_ZH[g.state]}</em>
+              <small>核实 {g.verified}/{g.required}</small>
+            </div>
+            {g.reasons.length > 0 && <p>{g.reasons.join(' · ')}</p>}
+            {g.searched && <small className="sw-deliv-searched">已穷尽范围：{g.searched.scope}（{hhmm(g.searched.from)} ~ {hhmm(g.searched.to)}）</small>}
+          </li>)}
+        </ul>
+      </div>}
+
+      {cr.data !== null && cr.data !== undefined ? <details className="syn-group">
+        <summary>结构化交付 JSON<small>v{cr.version} · {cr.bindings.length} 条绑定</small></summary>
+        <pre className="syn-json">{JSON.stringify(cr.data, null, 2)}</pre>
+      </details> : <p className="syn-note">结构化数据为 null（未生成满足 Schema 的结构化交付 JSON）。</p>}
+
+      {cr.bindings.length > 0 && <details className="syn-group">
+        <summary>字段绑定明细<small>{cr.bindings.length} 项</small></summary>
+        <ul className="sw-bind-list">
+          {cr.bindings.map((b, i) => <li key={`${b.pointer}-${i}`}>
+            <code>{b.pointer || '/'}</code>
+            <em className="sw-cs" data-s={b.status === 'verified' ? 'verified' : b.status === 'conflicting' ? 'disputed' : 'insufficient'}>{BINDING_ZH[b.status]}</em>
+            <small>{targetName(b.targetId)} · 证据 {b.evidenceIds.length} · 探针 {b.probeIds.length}</small>
+          </li>)}
+        </ul>
+      </details>}
+    </div>}
+
+    <div className="sw-pack-box">
+      <div className="sw-pack-head">
+        <b>本机归档证据包</b>
+        {pack && <small>v{pack.version} · 共 {pack.items.length} 件 · 冻结于 {hhmm(pack.createdAt) || pack.createdAt}</small>}
+      </div>
+      {archiveState === 'pending' && <p className="syn-note">证据包正在归档中，发布完成后将自动展示本机原件与派生文件。</p>}
+      {archiveState === 'failed' && <p className="sw-schema-err">证据包归档失败，暂无法读取本机归档文件。</p>}
+      {archiveState === 'published' && packLoading && <p className="syn-note">正在读取本地证据包清单……</p>}
+      {archiveState === 'published' && !packLoading && packErr && <div className="sw-schema-err">
+        <span>{packErr}</span>
+        <button type="button" className="rh-btn" onClick={() => setRetryTick(n => n + 1)}>重试</button>
+      </div>}
+      {archiveState === 'published' && !packLoading && !packErr && pack && pack.items.length === 0 && <p className="syn-note">证据包已发布（v{pack.version}），暂无可展示条目。</p>}
+      {archiveState === 'published' && !packLoading && !packErr && pack && pack.items.length > 0 && <ol className="sw-pack-list">
+        {pack.items.map(item => {
+          const origHref = safeExternalUrl(item.finalUrl ?? '') ?? safeExternalUrl(item.sourceUrl ?? '') ?? safeExternalUrl(item.landingUrl ?? '');
+          const title = typeof item.measurements?.title === 'string' && item.measurements.title.trim()
+            ? item.measurements.title.trim()
+            : item.tag || item.mime || item.itemId.slice(0, 12);
+          const safeDownload = isSafePackUrl(item.downloadUrl) ? item.downloadUrl : null;
+          return <li key={item.itemId} className="sw-pack-item">
+            <div className="sw-pack-top">
+              <em className="sw-pack-kind" data-kind={item.kind}>{PACK_KIND_ZH[item.kind]} · {item.kind}</em>
+              {item.sourceTier && <span className="sw-pack-tier" data-tier={item.sourceTier}>{TIER_ZH[item.sourceTier] ?? item.sourceTier}</span>}
+              <span className="sw-pack-bytes">{formatBytes(item.bytes)}</span>
+              {item.targetId && <span className="sw-pack-tag">{targetName(item.targetId)}</span>}
+              {item.tag && item.tag !== title && <span className="sw-pack-tag">{item.tag}</span>}
+            </div>
+            <div className="sw-pack-main">
+              <b>{title}</b>
+              <small>{item.mime}{item.requirementId ? ` · ${item.requirementId}` : ''} · {item.sha256.slice(0, 10)}</small>
+            </div>
+            <div className="sw-pack-actions">
+              {origHref ? <a className="sw-pack-orig" href={origHref} target="_blank" rel="noopener noreferrer">原始链接 ↗</a>
+                : <span className="sw-pack-no-orig">无公开原始链接</span>}
+              {safeDownload && <>
+                <a className="rh-btn" href={safeDownload} target="_blank" rel="noopener noreferrer">打开原件 ↗</a>
+                <a className="rh-btn" href={safeDownload} download={packItemFilename(item)}>下载原件 ↓</a>
+              </>}
+            </div>
+            {item.sidecars && item.sidecars.length > 0 && <div className="sw-pack-sidecars">
+              <span className="rh-micro">派生件</span>
+              {item.sidecars.map(sc => {
+                const safeSidecar = isSafePackUrl(sc.downloadUrl) ? sc.downloadUrl : null;
+                return <span key={sc.name} className="sw-sidecar">
+                  <b>{sc.name}</b>
+                  <small>{formatBytes(sc.bytes)}</small>
+                  {safeSidecar && <>
+                    <a href={safeSidecar} target="_blank" rel="noopener noreferrer">打开</a>
+                    <a href={safeSidecar} download={`${item.itemId.slice(0, 12)}-${sc.name}`}>下载</a>
+                  </>}
+                </span>;
+              })}
+            </div>}
+          </li>;
+        })}
+      </ol>}
+    </div>
+  </section>;
+}
+
+function Synth({ adapter, view, members, onClaim, onEvidence }: { adapter: SwarmAdapter; view: SwarmView; members: SwarmMember[]; onClaim: (id: string) => void; onEvidence: (id: string) => void }) {
   const snap = view.snap;
   const scroller = useRef<HTMLDivElement>(null);
   if (!snap) return <div className="sw-empty"><p>还没有群研，所以也没有汇总。</p></div>;
@@ -550,6 +924,7 @@ function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; member
   const groups = [...new Set(candidates.map(c => c.routeId))];
   const STATE = { stage: '阶段结果', awaiting_review: '报告前有分歧，等你看', final: '正式报告', partial: '正式报告（部分完成）', unresolved: '没有可靠答案' } as const;
   const narrative = r?.narrative?.trim() || null;
+  const hasDelivery = Boolean(snap.contractResult || snap.archiveState);
   // 覆盖名单：空白名字不显示，两列都空的轴整条不显示（后端偶尔会带空串）
   const cov0 = snap.coverage ?? r?.coverage ?? null;
   const cov = cov0 && { ...cov0, axes: cov0.axes.map(a => ({ ...a, checked: a.checked.filter(n => n.trim()), mentioned: a.mentioned.filter(n => n.trim()) })).filter(a => a.checked.length + a.mentioned.length > 0) };
@@ -574,6 +949,7 @@ function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; member
     ...(cov ? [{ id: 'coverage', zh: '覆盖', n: cov.mentionedTotal }] : []),
     { id: 'gaps', zh: '缺口', n: gaps.length },
     { id: 'sources', zh: '来源', n: sources.length },
+    ...(hasDelivery ? [{ id: 'delivery', zh: '交付归档', n: snap.contractResult?.bindings.length ? snap.contractResult.bindings.length : null }] : []),
   ].filter(x => x.n === null || x.n > 0);
   const go = (id: string) => scroller.current?.querySelector(`#syn-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   // 报告「有争议」区里的结论按分区显示「有争议」，原来的黑板状态（如已证伪）放在后面小字里，免得标题和标签各说各的
@@ -581,7 +957,7 @@ function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; member
     const shown = asDisputed && c.status !== 'disputed' ? 'disputed' : c.status;
     return <li className="syn-claim" data-status={shown}>
       <details open={open}><summary><b>{h.head}</b><em className="sw-cs" data-s={shown}>{CLAIM_ZH[shown]}</em>{shown !== c.status && <small className="syn-was">黑板上：{CLAIM_ZH[c.status]}</small>}</summary>
-        {h.more && <p className="syn-full">{c.text}</p>}
+        {h.more && <p className="syn-full"><InlineRich text={c.text} withIds /></p>}
         <div className="syn-meta"><span>{routeTitle(c.routeId)}</span><span>{BASIS_ZH[c.basis]}</span><span>{label(c.author)}</span><span>证据 {c.evidenceIds.length}</span>{c.reviews.length > 0 && <span>审查 {c.reviews.length}</span>}
           <button className="sw-link" onClick={() => onClaim(c.id)}>看证据与审查 →</button></div>
       </details></li>; };
@@ -599,12 +975,12 @@ function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; member
 
       {narrative && <section id="syn-narrative" className="syn-sec syn-narrative">
         <h3>成稿 <small>负责人写的全局报告 · 里面的标签点开看原结论和证据</small></h3>
-        <IdRef.Provider value={idRef}><div className="sw-md syn-prose"><RichBlocks text={narrative} /></div></IdRef.Provider>
+        <IdRef.Provider value={idRef}><div className="sw-md syn-prose"><NarrativeBlocks text={narrative} /></div></IdRef.Provider>
       </section>}
 
       <section id="syn-answer" className="syn-sec">
         <h3>结论</h3>
-        {r?.answer ? <div className="syn-answer"><span className="rh-micro">最强的已核实结论</span><p>{r.answer}</p></div>
+        {r?.answer ? <div className="syn-answer"><span className="rh-micro">最强的已核实结论</span><IdRef.Provider value={idRef}><p><InlineRich text={r.answer} withIds /></p></IdRef.Provider></div>
           : <p className="syn-note">{verified.length ? '下面是通过独立核实的结论。' : '还没有结论通过独立核实；下面的都只是候选。'}</p>}
         {leadNote && <details className="syn-lead" open><summary>负责人的总结<small>其中没核实的内容，以下面分区为准</small></summary><Md text={leadNote} /></details>}
       </section>
@@ -634,6 +1010,8 @@ function Synth({ view, members, onClaim, onEvidence }: { view: SwarmView; member
           <small>{dcTotal ? `发现类（搜索 + 引用）占 ${dc.search + dc.citation} / ${dcTotal}；下面只列报告引用的 ${sources.length} 条` : ''}</small></p>}
         {DISC_GROUPS.map(g => { const list = sources.filter(e => (e.discovery ?? null) === g.k); return list.length > 0 && <details key={String(g.k)} className="syn-group"><summary>{g.zh}<small>{list.length} 条</small></summary>
           <ol className="sw-rep-sources">{list.map(e => <li key={e.id}><button onClick={() => onEvidence(e.id)}><b>{e.source.title}</b><small>{e.source.ref}{e.locator?.section ? ` · ${e.locator.section}` : ''}</small></button></li>)}</ol></details>; })}</section>}
+
+      {hasDelivery && <DeliverySection adapter={adapter} runId={run.id} contract={snap.contract} contractResult={snap.contractResult} archiveState={snap.archiveState} reportVersion={r?.version} />}
 
       <section className="syn-sec syn-next"><h3>下一步</h3>
         {r?.nextSuggestion ? <p>负责人建议再追加 <b>{r.nextSuggestion.rounds} 轮 / {r.nextSuggestion.minutes} 分钟</b>：{r.nextSuggestion.why}</p> : <p>{run.stateReason ?? '—'}</p>}

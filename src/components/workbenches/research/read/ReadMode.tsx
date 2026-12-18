@@ -102,9 +102,9 @@ export default function ReadMode({ file, reduced, chrome, modeSwitch, onDispatch
     if (e.type === 'user') return { id: e.id, kind: 'user', text: e.text, at: at(e.id) };
     if (e.type === 'agent') return { id: e.id, kind: 'agent', at: at(e.id), text: <><p><RichText text={e.text} /></p>{(e.refs?.length || (e.anim && state.anims.includes(e.anim))) && <p>{e.refs?.map(r => <b key={r} className="ad-ref" onClick={() => { setFace('explain'); cite([r]); }}>{paper?.sections.find(s => s.id === r)?.no ?? r}</b>)}{e.anim && state.anims.includes(e.anim) && <> · <b className="ad-ref" onClick={() => openAnim(e.anim as Anim)}>打开动画</b></>}</p>}</> };
     if (e.type === 'note') return { id: e.id, kind: 'note', text: e.text, at: at(e.id) };
-    if (e.type === 'tool') return { id: e.id, kind: 'tool', action: e.action, label: e.label, state: e.state, detail: e.detail, ms: e.ms };
-    if (e.type === 'pick') return { id: e.id, kind: 'card', body: <PickCard e={e} repick={!run.chosen && !paper && (run.state === 'idle' || run.state === 'confirm')} onPick={c => void adapter.pick(e.id, c)} /> };
-    if (e.type === 'approval') return { id: e.id, kind: 'approval', action: e.action, title: e.title, effects: e.effects, risk: e.risk, state: e.state, onApprove: () => void adapter.decide(e.id, true), onReject: () => void adapter.decide(e.id, false) };
+    if (e.type === 'tool') return { id: `tool:${e.id}`, kind: 'tool', action: e.action, label: e.label, state: e.state, detail: e.detail, ms: e.ms };
+    if (e.type === 'pick') return { id: `pick:${e.id}`, kind: 'card', body: <PickCard e={e} repick={!run.chosen && !paper && (run.state === 'idle' || run.state === 'confirm')} onPick={c => void adapter.pick(e.id, c)} /> };
+    if (e.type === 'approval') return { id: `approval:${e.id}`, kind: 'approval', action: e.action, title: e.title, effects: e.effects, risk: e.risk, state: e.state, onApprove: () => void adapter.decide(e.id, true), onReject: () => void adapter.decide(e.id, false) };
     return null;
   });
   const events: DockEvent[] = [];

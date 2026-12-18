@@ -43,7 +43,13 @@ export type FoldContext = {
 };
 
 /** 插件在建任务时登记的研究语义（不靠负责人在描述里写对）。 */
-export type TaskMeta = { routeId?: string | null; parentId?: string | null; kind?: string | null };
+export type TaskMeta = {
+  routeId?: string | null;
+  parentId?: string | null;
+  kind?: string | null;
+  targetId?: string | null;
+  dimensionIds?: string[];
+};
 /** 插件在建成员时登记的角色与显示名。 */
 export type MemberMeta = { role?: string | null; label?: string | null; routeId?: string | null };
 
@@ -180,14 +186,35 @@ export async function loadFold(
   const memberMeta = new Map<string, MemberMeta>();
   for (const row of meta.rows) {
     if (row.kind === "task") taskMeta.set(String(row.ref_id), row.data as TaskMeta);
-    else memberMeta.set(String(row.ref_id), row.data as MemberMeta);
+    // 只把 kind=member 当成员角色；claim/evidence/review 的 meta 不是成员。
+    else if (row.kind === "member") memberMeta.set(String(row.ref_id), row.data as MemberMeta);
   }
   const map = new Map(members.rows.map((row) => [String(row.data.id), row.data as SwarmMember]));
   const bySession = new Map<string, string>();
   for (const member of map.values()) if (member.sessionId) bySession.set(member.sessionId, member.id);
+  const taskMap = new Map<string, SwarmTask>();
+  for (const row of tasks.rows) {
+    const task = row.data as SwarmTask;
+    const meta = taskMeta.get(String(task.id));
+    if (!meta) {
+      taskMap.set(String(task.id), task);
+      continue;
+    }
+    const kinds = new Set(["root", "route", "research", "review", "verify", "synthesis", "other"]);
+    taskMap.set(String(task.id), {
+      ...task,
+      ...(meta.routeId !== undefined ? { routeId: meta.routeId } : {}),
+      ...(meta.parentId !== undefined ? { parentId: meta.parentId } : {}),
+      ...(typeof meta.kind === "string" && kinds.has(meta.kind)
+        ? { kind: meta.kind as SwarmTask["kind"] }
+        : {}),
+      ...(meta.targetId !== undefined ? { targetId: meta.targetId } : {}),
+      ...(meta.dimensionIds !== undefined ? { dimensionIds: meta.dimensionIds } : {}),
+    });
+  }
   return {
     members: map,
-    tasks: new Map(tasks.rows.map((row) => [String(row.data.id), row.data as SwarmTask])),
+    tasks: taskMap,
     calls: new Map(
       calls.rows.map((row) => [
         String(row.call_id),
@@ -492,6 +519,10 @@ export async function projectEvents(
           "synthesis",
           "other",
         ]);
+        const metaTarget = str(meta?.targetId);
+        const metaDimensions = arr(meta?.dimensionIds)
+          .map((entry) => str(entry))
+          .filter((entry): entry is string => Boolean(entry));
         const board = (str(task.status) ?? "pending") as SwarmTask["board"];
         const dependsOn = arr(task.blockedBy).map(String);
         const blockedBy = dependsOn.filter((dep) => state.tasks.get(dep)?.board !== "completed");
@@ -517,6 +548,14 @@ export async function projectEvents(
           round: prior?.round ?? context.round,
           planVersion: prior?.planVersion ?? context.planVersion,
           contractVersion: hints.contractVersion ?? prior?.contractVersion ?? null,
+          ...(metaTarget !== null || prior?.targetId !== undefined
+            ? { targetId: metaTarget ?? prior?.targetId ?? null }
+            : {}),
+          ...(meta?.dimensionIds !== undefined
+            ? { dimensionIds: metaDimensions }
+            : prior?.dimensionIds !== undefined
+              ? { dimensionIds: prior.dimensionIds }
+              : {}),
           owner: ownerName,
           board,
           state: taskState(board, blockedBy.length > 0),

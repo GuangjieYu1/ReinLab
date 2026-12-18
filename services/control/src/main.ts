@@ -5,17 +5,21 @@ import path from "node:path";
 import { serve } from "@hono/node-server";
 import pg from "pg";
 import nodeProcess from "node:process";
-import { createApp } from "./api/app";
+import { createApp, createSwarmSpendGuard, createSwarmWebToolsPolicy } from "./api/app";
 import { Database } from "./db/database";
 import { readLocalLoginAlias } from "./local-login";
 import { mkdir, rm, statfs, writeFile } from "node:fs/promises";
 import { ensureKernelAuth } from "./kernel/auth";
 import { KernelService } from "./kernel/service";
 import { SwarmService } from "./swarm/service";
+import { SwarmDriver } from "./swarm/driver";
 import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
-import { createKernelDispatch } from "./kernel/dispatch";
-import { registerWebToolsProxy } from "./model/web-tools-proxy";
+import { createContextualSensingBus, createKernelDispatch } from "./kernel/dispatch";
+import { createWebToolsCore, registerWebToolsProxy } from "./model/web-tools-proxy";
+import { configureDocumentStore } from "./sensing/documents";
+import { configureArchiveStore } from "./swarm/archive";
+import type { SensingBusDeps } from "./sensing/bus";
 import { registerMessagesProxy } from "./model/messages-proxy";
 import { registerOpenAiProxy } from "./model/openai-proxy";
 import { recordUsage } from "./run/usage";
@@ -79,6 +83,9 @@ const pool = new pg.Pool({
 const database = new Database(pool);
 const kernelHome =
   config.REINLAB_KERNEL_HOME ?? path.join(homedir(), ".local/state/reinlab/kernel");
+// 感知 CAS 权威数据根：<kernelHome>/swarm-data/<account>/active/<run>，在账户容器挂载之外。
+configureDocumentStore({ database, kernelHome });
+configureArchiveStore({ database, kernelHome });
 // 参考图、地图快照、计划书 PDF 都存在档案自己的目录下。
 const exploreStorage = localExploreStorage(kernelHome);
 // 建筑场景：WhiteModel 与楼影射线共用的一份几何，按区域缓存一周。
@@ -101,6 +108,8 @@ const kernelAuth = await ensureKernelAuth(
     path.join(homedir(), ".config/reinlab/mcp/kernel.pem"),
 );
 const kernelAccount = localAccountPort(kernelHome);
+// 共享感知总线依赖在凭据读取后装配；dispatch/群研通过取值函数拿到同一份实例。
+let sensingBusDeps: SensingBusDeps | undefined;
 const kernelDispatch = createKernelDispatch({
   db: database,
   cacheRoot: path.join(homedir(), ".local/state/reinlab/papers"),
@@ -109,6 +118,7 @@ const kernelDispatch = createKernelDispatch({
   // 工作区登记论文要用它定位当前档案的工作区目录。
   kernelHome,
   swarm: () => swarmService,
+  sensing: () => sensingBusDeps,
 });
 const settingsDepsRef: { current: import("./settings/service").SettingsDeps | null } = { current: null };
 const kernel = new KernelService({
@@ -251,19 +261,6 @@ const kernel = new KernelService({
     },
   },
 });
-// 群研服务先建出来：内核挂钩、工具分发和 HTTP 面都指向同一份实例。
-const swarmService = new SwarmService({
-  db: database,
-  kernel,
-  // 群研可以用单独的型号（17 返工：用户要 deepseek-v4.1-flash）；没配就跟着内核模型走。
-  model:
-    config.REINLAB_SWARM_MODEL ??
-    config.REINLAB_KERNEL_MODEL ??
-    "deepseek-v4-flash",
-  // 进程启动时刻：比它更早结束的那一轮就是上一个进程留下的（§7.4 恢复）。
-  processStartedAt: Date.now(),
-});
-kernel.attachSwarm(swarmService);
 // 服务凭据只从受保护的本地文件读进进程内存（不进环境变量、argv、日志、浏览器）。
 // 天气判断、地点搜索、步行路线都从这里取，不落到 runtime.env。
 const localSecrets: Readonly<Record<string, string>> = (() => {
@@ -276,6 +273,59 @@ const localSecrets: Readonly<Record<string, string>> = (() => {
 // 天气判断用的模型通道：和内核同一条 Anthropic 兼容入口，宿主自己带 key 调。
 // 17 返工：可以换成别的 Anthropic 兼容网关（用户的 DSH 走 opencodego），
 // key 仍然只在 ~/.config/reinlab/local.env 里、只在进程内存里读。
+// 模型/检索/抓取共用同一份费用预留与软水位守卫；未配价模型用配置里的峰值费率兜底。
+const swarmSpendGuard = createSwarmSpendGuard(database, {
+  inputPerMillion: Number(
+    config.REINLAB_MODEL_INPUT_CNY_PER_MILLION ??
+      config.MODEL_INPUT_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_INPUT_CNY_PER_MILLION ??
+      localSecrets.MODEL_INPUT_CNY_PER_MILLION ??
+      Number.NaN,
+  ),
+  outputPerMillion: Number(
+    config.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION ??
+      config.MODEL_OUTPUT_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION ??
+      localSecrets.MODEL_OUTPUT_CNY_PER_MILLION ??
+      Number.NaN,
+  ),
+  cacheReadPerMillion: Number(
+    config.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION ??
+      config.MODEL_CACHE_READ_CNY_PER_MILLION ??
+      localSecrets.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION ??
+      localSecrets.MODEL_CACHE_READ_CNY_PER_MILLION ??
+      0.02,
+  ),
+});
+let swarmExtractCandidatesImpl:
+  | ((input: {
+      text: string;
+      evidence: import("@reinlab/contracts").Evidence[];
+      signal: AbortSignal;
+    }) => Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }>)
+  | undefined;
+// 群研服务先建出来：内核挂钩、工具分发和 HTTP 面都指向同一份实例。
+const swarmSensingBus = createContextualSensingBus(() => sensingBusDeps);
+const swarmService = new SwarmService({
+  db: database,
+  kernel,
+  spendGuard: swarmSpendGuard,
+  extractCandidates: async (input) => {
+    if (!swarmExtractCandidatesImpl)
+      throw new Error("SWARM_EXTRACTOR_UNAVAILABLE");
+    return swarmExtractCandidatesImpl(input);
+  },
+  // 共享感知总线门面：按 dispatch 传入的已鉴权成员上下文执行探针/质检。
+  sensingBus: swarmSensingBus,
+  // 群研可以用单独的型号（17 返工：用户要 deepseek-v4.1-flash）；没配就跟着内核模型走。
+  model:
+    config.REINLAB_SWARM_MODEL ??
+    config.REINLAB_KERNEL_MODEL ??
+    "deepseek-v4-flash",
+  // 进程启动时刻：比它更早结束的那一轮就是上一个进程留下的（§7.4 恢复）。
+  processStartedAt: Date.now(),
+});
+kernel.attachSwarm(swarmService);
 const providerKey = localSecrets.REINLAB_MODEL_API_KEY ?? localSecrets.DEEPSEEK_API_KEY;
 const providerBaseUrl =
   localSecrets.REINLAB_MODEL_BASE_URL ?? "https://api.deepseek.com/anthropic";
@@ -291,6 +341,79 @@ const reviewPricing = (() => {
   const output = Number(config.MODEL_OUTPUT_CNY_PER_MILLION ?? Number.NaN);
   return Number.isFinite(input) && Number.isFinite(output) ? { inputPerMillion: input, outputPerMillion: output } : undefined;
 })();
+
+// 收尾兜底的单次无工具抽取：只用宿主内存里的模型凭据，不经过工具调用。
+if (providerKey) {
+  const extractModel =
+    config.REINLAB_SWARM_MODEL ??
+    config.REINLAB_KERNEL_MODEL ??
+    "deepseek-v4.1-flash";
+  swarmExtractCandidatesImpl = async ({ text, evidence, signal }) => {
+    const cleanBase = providerBaseUrl.replace(/\/+$/, "");
+    const endpoint = cleanBase.endsWith("/v1")
+      ? `${cleanBase}/messages`
+      : `${cleanBase}/v1/messages`;
+    const catalog = evidence.slice(0, 80).map((entry) => ({
+      id: entry.id,
+      source: entry.source,
+      locator: entry.locator,
+      access: entry.access,
+      how: entry.how,
+      docId: entry.docId ?? null,
+      probeId: entry.probeId ?? null,
+      sourceLevel: entry.sourceLevel ?? null,
+      sourceCriterion: entry.sourceCriterion ?? null,
+    }));
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": providerKey,
+        "anthropic-version": "2023-06-01",
+        ...(providerSession ? { "x-opencode-session": providerSession } : {}),
+      },
+      body: JSON.stringify({
+        model: extractModel,
+        max_tokens: 4096,
+        system:
+          "你是研究收尾抽取器。只根据给定文本与证据目录抽取可复核候选，不调用工具、不编造来源。只输出严格 JSON：{\"candidates\":[{taskId,targetId,dimensionIds,text,scope,conditions,validWindow,evidenceIds,locator}]}。evidenceIds 只能从目录 ID 中选择；没有合格候选就输出 {\"candidates\":[]}。",
+        messages: [
+          {
+            role: "user",
+            content: JSON.stringify({ text: text.slice(0, 70000), evidence: catalog }),
+          },
+        ],
+      }),
+      signal,
+    });
+    const payload = (await response.json().catch(() => ({}))) as {
+      content?: { type?: string; text?: string }[];
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    if (!response.ok) throw new Error(`swarm extractor: provider ${response.status}`);
+    const raw = Array.isArray(payload.content)
+      ? payload.content
+          .filter((block) => block?.type === "text")
+          .map((block) => block.text ?? "")
+          .join("")
+      : "";
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+    const jsonText = (fenced?.[1] ?? raw).trim();
+    let parsed: unknown = jsonText;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      // 交给上层 Ajv 判 invalid_extraction，不循环修。
+    }
+    const inputTokens = payload.usage?.input_tokens;
+    const outputTokens = payload.usage?.output_tokens;
+    const usage =
+      typeof inputTokens === "number" && typeof outputTokens === "number"
+        ? { inputTokens, outputTokens }
+        : undefined;
+    return { json: parsed, ...(usage ? { usage } : {}) };
+  };
+}
 
 const weatherJudge = providerKey
   ? createWeatherJudge({
@@ -558,6 +681,72 @@ const curriculumOwned = async (accountId: string, dossierId: string) => {
   }
 };
 
+const swarmDriver = new SwarmDriver({
+  db: database,
+  // 跨账户枚举到期动作/未终态 v2 运行的归属账户（definer 函数只回账户 id）。
+  listAccounts: async () => {
+    const rows = await database.withSystem(async (client) =>
+      (await client.query("select account_id from reinlab_swarm_active_accounts()")).rows,
+    );
+    return rows.map((row) => String(row.account_id));
+  },
+  onExecuteAction: (action) => swarmService.executeDriverAction(action),
+  isLive: (runId) => kernel.isLive(runId),
+  onActionFailed: (action, error, kind) =>
+    swarmService.onDriverActionFailed(action, error, kind),
+});
+const swarmWebToolsPolicy = createSwarmWebToolsPolicy(database);
+
+// DeepSeek Search / Fetch：旧代理与 SensingBus 共用同一份通道、费率、费用预留与软刹车。
+const deepseekWebToolsDeps = {
+  auth: kernelAuth,
+  now: () => Math.floor(Date.now() / 1000),
+  providerBaseUrl: "https://api.deepseek.com",
+  providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey ?? "",
+  feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
+  forward: (request: Request) => fetch(request, { redirect: "error" }),
+  checkPolicy: swarmWebToolsPolicy,
+  spendGuard: swarmSpendGuard,
+  noteSources: async (input: { account: string; run: string; urls: string[]; kind: "search" | "citation" }) => {
+    const rows = input.urls
+      .map((url) => String(url).slice(0, 500))
+      .filter((url) => url.startsWith("http"))
+      .slice(0, 80);
+    if (!rows.length) return;
+    await database.withAccount(input.account, async (client) => {
+      for (const url of rows)
+        await client.query(
+          `insert into swarm_source_hit(account_id,run_id,url,kind) values($1,$2,$3,$4)
+           on conflict (account_id,run_id,url,kind) do update
+             set hits = swarm_source_hit.hits + 1, last_seen = now()`,
+          [input.account, input.run, url, input.kind],
+        );
+    });
+  },
+  record: async (usage: import("./model/messages-proxy").RecordedUsage) => {
+    await database.withAccount(usage.account, (client) => recordUsage(client, usage));
+  },
+};
+const sharedWebToolsCore = createWebToolsCore(deepseekWebToolsDeps);
+sensingBusDeps = {
+  database,
+  web: sharedWebToolsCore,
+  softWatermark: async ({ account, run }) => {
+    const decision = await swarmWebToolsPolicy({
+      account,
+      run,
+      operation: "search",
+    });
+    if (decision.allowed) return { reached: false };
+    return {
+      reached: true,
+      ...(decision.code ? { code: decision.code } : {}),
+      ...(decision.message ? { message: decision.message } : {}),
+      ...(decision.remaining ? { remaining: decision.remaining } : {}),
+    };
+  },
+};
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -609,6 +798,7 @@ const app = await createApp({
   mapConfig: () => mapConfigFrom(config),
   kernel,
   swarm: swarmService,
+  swarmDriver,
   delegationModels: curriculumModels,
   curriculum: {
     store: curriculumStore,
@@ -622,6 +812,8 @@ const app = await createApp({
     swarm: curriculumSwarm,
     learning: curriculumLearning,
   },
+  kernelHome,
+  sensing: () => sensingBusDeps,
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },
   weatherJudge,
@@ -713,6 +905,7 @@ if (realModels && providerKey) {
     // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
     provider: providerLabel,
     ...(providerSession ? { providerSession } : {}),
+    spendGuard: swarmSpendGuard,
   });
   registerOpenAiProxy(app, {
     auth: kernelAuth,
@@ -740,6 +933,7 @@ if (realModels && providerKey) {
         await recordSpend(client, { account: usage.account, dossier: usage.dossier, costCny: usage.costCny }).catch(() => undefined);
       });
     },
+    spendGuard: swarmSpendGuard,
   });
   // DeepSeek Search / Fetch API：内核的 web_search / web_fetch 走这里，宿主密钥不外发。
   registerWebToolsProxy(app, {
@@ -751,6 +945,8 @@ if (realModels && providerKey) {
     providerKey: localSecrets.DEEPSEEK_API_KEY ?? providerKey,
     feeCny: config.DEEPSEEK_WEB_FEE_CNY ?? "0.005000",
     forward: (request: Request) => fetch(request, { redirect: "error" }),
+    checkPolicy: swarmWebToolsPolicy,
+    spendGuard: swarmSpendGuard,
     // 来路线索：搜索命中的 URL、已抓页面里的外链，记进 swarm_source_hit。
     noteSources: async ({ account, run, urls, kind }) => {
       const rows = urls
@@ -803,6 +999,15 @@ if (realModels && providerKey) {
   });
 }
 
+// 启动即扫描本机到期动作与未终态 v2 运行，随后按租约/重试时间持续驱动。
+void swarmDriver.start().catch((error) =>
+  console.error(
+    JSON.stringify({
+      code: "SWARM_DRIVER_START_FAILED",
+      message: String((error as Error)?.message ?? error).slice(0, 160),
+    }),
+  ),
+);
 const server = serve(
   {
     fetch: app.fetch,
@@ -947,6 +1152,7 @@ const shutdown = () => {
       await closed;
     } finally {
       clearTimeout(force);
+      swarmDriver.stop();
       weatherScheduler?.stop();
       curriculumOpenmaic.stop();
       curriculumSwarm.stop();

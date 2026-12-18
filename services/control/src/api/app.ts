@@ -41,6 +41,16 @@ import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
 import { mirrorRootOf, vaultRootOf } from "../creative/vault/files";
 import { sharedKimodoRunner } from "../creative/vault/kimodo";
 import type { CompanionVaultDeps } from "../creative/companion-vault-tools";
+import { SwarmDriver } from "../swarm/driver";
+import {
+  evaluateSoftWatermark,
+  releaseSpend,
+  reserveSpend,
+  settleSpend,
+} from "../swarm/driver";
+import { SOFT_WATERMARK_ALLOWED_OPS } from "../model/web-tools-proxy";
+import { configureDocumentStore } from "../sensing/documents";
+import { configureArchiveStore } from "../swarm/archive";
 
 export async function createApp(options: {
   pool: pg.Pool;
@@ -55,11 +65,17 @@ export async function createApp(options: {
   settings?: import("../settings/service").SettingsDeps;
   /** 群研的研究服务；没有就整个群研读写面不挂。 */
   swarm?: import("../swarm/service").SwarmService;
+  /** 群研持久驱动；确认/干预/接单后唤醒一拍，读接口不触碰。 */
+  swarmDriver?: SwarmDriver;
   kernelTools?: {
     auth: import("../kernel/auth").KernelAuth;
     dispatch: (call: KernelToolCall) => Promise<unknown>;
     bookEngine?: (account: string, dossier: string, plan: import("../explore/book-job").BookPlan) => void;
   };
+  /** 宿主机内核根（<kernelHome>/swarm-data 为感知 CAS 权威根，绝不挂进账户容器）。 */
+  kernelHome?: string;
+  /** 感知总线依赖或共享实例；未传时测试/旧装配可安全缺省。 */
+  sensing?: import("../kernel/dispatch").SensingRuntimeSource;
   clarifyAuthorizationFile?: string;
   /** 地图公开配置（只含地图公开 key 与图层地址）。 */
   mapConfig?: () => MapConfig;
@@ -140,10 +156,16 @@ export async function createApp(options: {
     );
   const database = new Database(options.pool);
   await database.assertSafeRole();
+  if (options.kernelHome) {
+    configureDocumentStore({ database, kernelHome: options.kernelHome });
+    configureArchiveStore({ database, kernelHome: options.kernelHome });
+  }
   // 浏览器不再用 Bearer 认身份（越权入口整个去掉）。这里仍校验 JWT 配置：
   // 半套配置直接拒绝启动，不让它以「反正不用」的名义留在运行态。
   createVerifier(options.auth);
   const sessions = new BrowserSessions(options.pool);
+  /** 这个 app 实例处理过的账户：未显式注入驱动时作为本地驱动的扫描范围。 */
+  const touchedAccounts = new Set<string>();
   const app = new Hono<ApiEnv>();
   app.use("*", secureHeaders());
   const tooLarge = (c: any) =>
@@ -186,7 +208,9 @@ export async function createApp(options: {
   app.use("/v1/*", async (c, next) => {
     // 全部业务接口（含 SSE）只认 HttpOnly 会话 Cookie；写操作另校验同源 + 防伪造头。
     const pathname0 = new URL(c.req.url).pathname;
-    c.set("accountId", await requireAccount(c, sessions));
+    const accountId = await requireAccount(c, sessions);
+    c.set("accountId", accountId);
+    touchedAccounts.add(accountId);
     // 上传走 tus：Origin 由浏览器决定，改由 tus 钩子校验会话 + X-ReinLab-CSRF。
     if (c.req.method !== "GET" && c.req.method !== "HEAD" && !isUploadsPath(pathname0))
       assertSameOriginWrite(c);
@@ -383,6 +407,17 @@ export async function createApp(options: {
     });
   let exploreSwarm: import("./delegation-api").ExploreSwarmBridge | undefined;
   if (options.swarm) {
+    // 未显式注入驱动时也挂一个不自动轮询的实例：接单/确认/干预后 tick 一拍照样生效。
+    const swarmDriver =
+      options.swarmDriver ??
+      new SwarmDriver({
+        db: database,
+        listAccounts: () => [...touchedAccounts],
+        onExecuteAction: (action) => options.swarm!.executeDriverAction(action),
+        ...(options.kernel ? { isLive: (runId: string) => options.kernel!.isLive(runId) } : {}),
+        onActionFailed: (action, error, kind) =>
+          options.swarm!.onDriverActionFailed(action, error, kind),
+      });
     registerSwarmApi(app, {
       db: database,
       swarm: options.swarm,
@@ -390,11 +425,13 @@ export async function createApp(options: {
       ...(options.kernelModel ? { model: options.kernelModel } : {}),
       ...(options.kernelModels?.length ? { models: options.kernelModels } : {}),
       ...(options.settings ? { settings: options.settings } : {}),
+      driver: swarmDriver,
     });
     // 跨台委托（契约 §6）：探索台复用课程台式自动放行 / 补催 / 导演简报综合 / 一键落图。
     exploreSwarm = registerDelegationApi(app, database, options.swarm, options.kernel, {
       ...(options.delegationModels ? { models: options.delegationModels } : {}),
       ...(options.exploreStorage ? { exploreStorage: options.exploreStorage } : {}),
+      driver: swarmDriver,
       publishExplore: (account, outcome) => publishOps(account, outcome),
     });
   }
@@ -422,6 +459,7 @@ export async function createApp(options: {
         : {}),
       // 用户插话不走工具返回（模型会当注入拒掉）：改走 DSH 原生收件箱，见 swarm/service.deliverToInbox。
       ...(options.kernelTools.bookEngine ? { bookEngine: options.kernelTools.bookEngine } : {}),
+      ...(options.sensing ? { sensing: options.sensing } : {}),
       // 网图入档和页面上传用同一个存放目录。
       ...(options.exploreStorage ? { exploreStorage: options.exploreStorage } : {}),
       ...(options.refTransport ? { refTransport: options.refTransport } : {}),
@@ -458,4 +496,290 @@ export async function createApp(options: {
     );
   });
   return app;
+}
+
+
+/**
+ * 模型 / 搜索代理共用的费用预留适配器：
+ * 只对 v2 群研运行生效（其他模式保持旧行为），预留/结算/释放都走 swarm_spend_hold。
+ * 用量未知时写 unknown 且 actual_cny=null，绝不把未知记成 0。
+ */
+export function createSwarmSpendGuard(
+  database: Database,
+  options: {
+    inputPerMillion?: number;
+    outputPerMillion?: number;
+    cacheReadPerMillion?: number;
+  } = {},
+) {
+  const nonNegativeRate = (value: unknown): number | undefined => {
+    if (value === undefined || value === null || value === "") return undefined;
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined;
+  };
+  /** 未配价模型的峰值费率兜底：先看注入配置，再看环境变量（REINLAB_ / 普通两套名字）。 */
+  const fallbackRates = (): { input: number; output: number; cacheRead: number } | null => {
+    const input =
+      nonNegativeRate(options.inputPerMillion) ??
+      nonNegativeRate(process.env.REINLAB_MODEL_INPUT_CNY_PER_MILLION) ??
+      nonNegativeRate(process.env.MODEL_INPUT_CNY_PER_MILLION);
+    const output =
+      nonNegativeRate(options.outputPerMillion) ??
+      nonNegativeRate(process.env.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION) ??
+      nonNegativeRate(process.env.MODEL_OUTPUT_CNY_PER_MILLION);
+    const cacheRead =
+      nonNegativeRate(options.cacheReadPerMillion) ??
+      nonNegativeRate(process.env.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION) ??
+      nonNegativeRate(process.env.MODEL_CACHE_READ_CNY_PER_MILLION) ??
+      0.02;
+    if (input === undefined || output === undefined) return null;
+    return { input, output, cacheRead };
+  };
+  const runInfo = async (
+    client: pg.PoolClient,
+    account: string,
+    run: string,
+  ): Promise<{ maxCny: number } | null> => {
+    const row = (
+      await client.query(
+        "select driver_version, contract from swarm_run where account_id=$1 and run_id=$2",
+        [account, run],
+      )
+    ).rows[0] as { driver_version?: unknown; contract?: unknown } | undefined;
+    if (!row || Number(row.driver_version ?? 0) < 2) return null;
+    const contract = (row.contract ?? null) as { budget?: { maxCny?: unknown } } | null;
+    const maxCny = Number(contract?.budget?.maxCny ?? 0);
+    if (!Number.isFinite(maxCny) || maxCny <= 0) return { maxCny: 0 };
+    return { maxCny };
+  };
+  const skippedNotFound = (error: unknown) =>
+    error instanceof ApiFailure && error.code === "SPEND_HOLD_NOT_FOUND";
+  return {
+    reserve: async (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservedCny?: number | null;
+      inputTokensUpper?: number;
+      outputTokensUpper?: number;
+    }) =>
+      database.withAccount(input.account, async (client) => {
+        // 先按 run 类型裁决：非 v2 运行直接放行，未配价模型也不会被全局 guard 误杀。
+        const info = await runInfo(client, input.account, input.run);
+        if (!info) return { ok: true, skipped: true } as const;
+        if (!(info.maxCny > 0)) return { ok: true, skipped: true } as const;
+        let reservedCny: number | null = null;
+        if (input.reservedCny !== undefined && input.reservedCny !== null) {
+          const numeric = Number(input.reservedCny);
+          if (Number.isFinite(numeric) && numeric >= 0) reservedCny = numeric;
+        }
+        if (reservedCny === null) {
+          const rates = fallbackRates();
+          const inputUpper = Number(input.inputTokensUpper);
+          const outputUpper = Number(input.outputTokensUpper);
+          if (
+            !rates ||
+            !Number.isFinite(inputUpper) ||
+            inputUpper < 0 ||
+            !Number.isFinite(outputUpper) ||
+            outputUpper < 0
+          )
+            throw new ApiFailure(
+              "BUDGET_EXCEEDED",
+              402,
+              "模型价格未知或不可用，无法估算本次调用的费用上界。",
+            );
+          const computed = (inputUpper * rates.input + outputUpper * rates.output) / 1_000_000;
+          if (!Number.isFinite(computed) || computed < 0)
+            throw new ApiFailure(
+              "BUDGET_EXCEEDED",
+              402,
+              "模型价格未知或不可用，无法估算本次调用的费用上界。",
+            );
+          reservedCny = Number(computed.toFixed(6));
+        }
+        const hold = await reserveSpend(client, {
+          account: input.account,
+          runId: input.run,
+          requestKey: input.requestKey,
+          reservedCny,
+          maxCny: info.maxCny,
+        });
+        return { allowed: true, hold } as const;
+      }),
+    settle: async (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      known: boolean;
+      actualCny: number | null;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
+      reservation?: unknown;
+    }) =>
+      database.withAccount(input.account, async (client) => {
+        const info = await runInfo(client, input.account, input.run);
+        if (!info) return { skipped: true } as const;
+        let resolvedActual: number | null =
+          input.known &&
+          input.actualCny !== null &&
+          input.actualCny !== undefined &&
+          Number.isFinite(Number(input.actualCny))
+            ? Number(input.actualCny)
+            : null;
+        // 网关未配置单模型 price 但响应报回了真实 token 用量时，用同一份峰值费率兜底结算，
+        // 避免所有真实调用都卡成 unknown 永久占着保守预留额。
+        if (
+          resolvedActual === null &&
+          input.usage &&
+          typeof input.usage.inputTokens === "number" &&
+          typeof input.usage.outputTokens === "number"
+        ) {
+          const rates = fallbackRates();
+          if (rates) {
+            const computed =
+              (input.usage.inputTokens * rates.input +
+                input.usage.outputTokens * rates.output +
+                (input.usage.cacheReadTokens ?? 0) * rates.cacheRead) /
+              1_000_000;
+            if (Number.isFinite(computed) && computed >= 0) {
+              resolvedActual = Number(computed.toFixed(6));
+            }
+          }
+        }
+        const known = resolvedActual !== null;
+        try {
+          const hold = await settleSpend(client, {
+            account: input.account,
+            runId: input.run,
+            requestKey: input.requestKey,
+            known,
+            ...(known ? { actualCny: resolvedActual! } : {}),
+          });
+          return { hold } as const;
+        } catch (error) {
+          if (skippedNotFound(error)) return { skipped: true } as const;
+          throw error;
+        }
+      }),
+    release: async (input: {
+      account: string;
+      dossier: string;
+      run: string;
+      requestKey: string;
+      reservation?: unknown;
+    }) =>
+      database.withAccount(input.account, async (client) => {
+        const info = await runInfo(client, input.account, input.run);
+        if (!info) return { skipped: true } as const;
+        try {
+          const hold = await releaseSpend(client, {
+            account: input.account,
+            runId: input.run,
+            requestKey: input.requestKey,
+          });
+          return { hold } as const;
+        } catch (error) {
+          if (skippedNotFound(error)) return { skipped: true } as const;
+          throw error;
+        }
+      }),
+  };
+}
+
+/**
+ * web-tools-proxy 静态软水位策略：v2 运行到 near_limit / finishing 或 80% 软水位时
+ * 拒绝新开 search 和未命中的 fetch；已在 source_hit 记录的 URL 仍可复读。
+ */
+export function createSwarmWebToolsPolicy(database: Database) {
+  return async (input: {
+    account: string;
+    run: string;
+    operation: "search" | "fetch";
+    url?: string;
+  }): Promise<{
+    allowed: boolean;
+    code?: string;
+    message?: string;
+    remaining?: Record<string, unknown>;
+    allowedOps?: string[];
+  }> => {
+    return database.withAccountSnapshot(input.account, async (client) => {
+      const row = (
+        await client.query(
+          `select state, round, limit_rounds, limit_minutes, active_ms, active_since,
+                  contract, driver_version
+             from swarm_run where account_id=$1 and run_id=$2`,
+          [input.account, input.run],
+        )
+      ).rows[0] as
+        | {
+            state: string;
+            round: number;
+            limit_rounds: number;
+            limit_minutes: number;
+            active_ms: string | number;
+            active_since: Date | null;
+            contract: { budget?: { maxCny?: unknown } } | null;
+            driver_version: number;
+          }
+        | undefined;
+      if (!row || Number(row.driver_version ?? 0) < 2) return { allowed: true };
+      const state = String(row.state);
+      const timed = state === "running" || state === "near_limit" || state === "finishing";
+      const activeMs =
+        Number(row.active_ms ?? 0) +
+        (row.active_since && timed
+          ? Math.max(0, Date.now() - new Date(row.active_since).getTime())
+          : 0);
+      const spentRow = (
+        await client.query(
+          `select greatest(
+             coalesce((select sum(cost_cny) from usage_record where run_id=$1), 0),
+             coalesce((select sum(
+               case
+                 when state='settled' then coalesce(actual_cny, reserved_cny)
+                 when state in ('reserved','unknown') then reserved_cny
+                 else 0
+               end) from swarm_spend_hold where account_id=$2 and run_id=$1), 0)
+           )::text as spent_cny`,
+          [input.run, input.account],
+        )
+      ).rows[0] as { spent_cny?: string | number } | undefined;
+      const maxCny = Number(row.contract?.budget?.maxCny ?? 0);
+      const soft = evaluateSoftWatermark({
+        // row.round 是进行中的 1-based 轮次：只在完整轮边界计入已用轮次，
+        // 保证短约第一轮保有独立研究机会，不被 80% 轮次软水位在开跑瞬间拦死。
+        usedRounds: Math.max(0, Number(row.round ?? 1) - 1),
+        limitRounds: Number(row.limit_rounds),
+        activeMs,
+        limitMinutes: Number(row.limit_minutes),
+        spentCny: Number(spentRow?.spent_cny ?? 0),
+        maxCny: Number.isFinite(maxCny) && maxCny > 0 ? maxCny : 0,
+      });
+      const reached = state === "near_limit" || state === "finishing" || soft.reached;
+      if (!reached) return { allowed: true };
+      if (input.operation === "fetch" && input.url) {
+        const hit = (
+          await client.query(
+            `select 1 from swarm_source_hit
+              where account_id=$1 and run_id=$2 and url=$3 limit 1`,
+            [input.account, input.run, input.url.slice(0, 500)],
+          )
+        ).rowCount;
+        if (hit) return { allowed: true };
+      }
+      return {
+        allowed: false,
+        code: "SOFT_WATERMARK_BLOCKED",
+        message:
+          state === "finishing"
+            ? "这次群研正在收尾：不再新开检索或抓取，请用已有材料完成结论与缺口说明。"
+            : "已到 80% 软水位：不再新开检索或抓取未命中快照的页面，请用已有材料完成收尾。",
+        remaining: soft.remaining as unknown as Record<string, unknown>,
+        allowedOps: [...SOFT_WATERMARK_ALLOWED_OPS],
+      };
+    });
+  };
 }

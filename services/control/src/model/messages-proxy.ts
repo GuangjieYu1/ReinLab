@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
 import { normalizeProviderBase } from "../settings/service";
@@ -36,6 +37,58 @@ export type RecordedUsage = {
   costCny: string | null;
 };
 
+export type ModelSpendGuard = {
+  reserve: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    /** 已知峰值费率算出的预留；未知价格时为 null/省略，由 spendGuard 决定是否兜底或拒绝。 */
+    reservedCny?: number | null;
+    inputTokensUpper: number;
+    outputTokensUpper: number;
+  }) => Promise<unknown>;
+  settle: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    known: boolean;
+    actualCny: number | null;
+    usage?: NormalizedUsage;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+  release: (input: {
+    account: string;
+    dossier: string;
+    run: string;
+    requestKey: string;
+    reservation?: unknown;
+  }) => Promise<unknown>;
+};
+
+const MAX_OUTPUT_TOKENS_FALLBACK = 4096;
+
+/** 转发前保守估上界：输入按字符数折算 + 固定余量，输出按本次请求声明的最大输出。 */
+function estimateModelReservation(
+  price: { input: number; output: number; cacheRead: number | null } | null,
+  body: string,
+  maxOutputTokens: number,
+): { reservedCny: number | null; inputTokensUpper: number; outputTokensUpper: number } {
+  const inputTokensUpper = Math.ceil(body.length / 3) + 1500;
+  const outputTokensUpper =
+    Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0
+      ? maxOutputTokens
+      : MAX_OUTPUT_TOKENS_FALLBACK;
+  if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.output))
+    return { reservedCny: null, inputTokensUpper, outputTokensUpper };
+  const reservedCny =
+    (inputTokensUpper * price.input + outputTokensUpper * price.output) / 1_000_000;
+  if (!Number.isFinite(reservedCny) || reservedCny < 0)
+    return { reservedCny: null, inputTokensUpper, outputTokensUpper };
+  return { reservedCny: Number(reservedCny.toFixed(6)), inputTokensUpper, outputTokensUpper };
+}
+
 export type MessagesProxyDependencies = {
   auth: KernelAuth;
   /** Host-only transport: injects the real provider credential and streams back. */
@@ -52,6 +105,8 @@ export type MessagesProxyDependencies = {
   provider?: string;
   /** 有的网关（opencodego）要求带会话 id 才路由。 */
   providerSession?: string;
+  /** 费用预留/结算钩子：不传时完全保持旧行为。 */
+  spendGuard?: ModelSpendGuard;
 };
 
 export const tokenOf = (request: Request) => {
@@ -152,7 +207,7 @@ export function registerMessagesProxy(
         }),
       );
     const rawBody = await c.req.text();
-    let parsed: { model?: unknown; stream?: unknown };
+    let parsed: { model?: unknown; stream?: unknown; max_tokens?: unknown };
     try {
       parsed = JSON.parse(rawBody);
     } catch {
@@ -216,6 +271,78 @@ export function registerMessagesProxy(
     // 后续步骤会把历史里的图一起回传，那些只是在延续思考，按编排记。
     const purpose = lastMessageHasImage(parsed) ? ("vision" as const) : ("planning" as const);
 
+    const guard = dependencies.spendGuard;
+    const requestKey = guard ? `model:${randomUUID()}` : "";
+    let reservation: unknown;
+    let guardSettled = false;
+    const guardBase = () => ({
+      account: claims.account,
+      dossier: claims.dossier,
+      run: claims.run,
+      requestKey,
+      ...(reservation !== undefined ? { reservation } : {}),
+    });
+    const settleGuard = async (usage: NormalizedUsage | undefined, costHint: string | null) => {
+      if (!guard || guardSettled) return;
+      guardSettled = true;
+      const known = usage !== undefined && costHint !== null;
+      try {
+        await guard.settle({
+          ...guardBase(),
+          known,
+          actualCny: known ? Number(costHint) : null,
+          ...(usage !== undefined ? { usage } : {}),
+        });
+      } catch {
+        // 结算失败不把已经返回给内核的模型响应变成失败；留待对账。
+      }
+    };
+    const releaseGuard = async () => {
+      if (!guard || guardSettled) return;
+      guardSettled = true;
+      try {
+        await guard.release(guardBase());
+      } catch {
+        // 释放失败同样不影响响应。
+      }
+    };
+    if (guard) {
+      const declaredMax =
+        typeof parsed.max_tokens === "number" &&
+        Number.isSafeInteger(parsed.max_tokens) &&
+        parsed.max_tokens > 0
+          ? parsed.max_tokens
+          : MAX_OUTPUT_TOKENS_FALLBACK;
+      const estimate = estimateModelReservation(resolved?.price ?? null, body, declaredMax);
+      try {
+        const result = await guard.reserve({
+          account: claims.account,
+          dossier: claims.dossier,
+          run: claims.run,
+          requestKey,
+          reservedCny: estimate.reservedCny,
+          inputTokensUpper: estimate.inputTokensUpper,
+          outputTokensUpper: estimate.outputTokensUpper,
+        });
+        const denied =
+          result === false ||
+          (result !== null &&
+            typeof result === "object" &&
+            ((result as { allowed?: unknown }).allowed === false ||
+              (result as { code?: unknown }).code === "BUDGET_EXCEEDED"));
+        if (denied)
+          throw Object.assign(new Error("本次群研预算不足，无法预留这次模型调用的费用。"), {
+            code: "BUDGET_EXCEEDED",
+          });
+        reservation = result;
+      } catch (error) {
+        const message =
+          String((error as Error)?.message ?? error).trim() ||
+          "本次群研预算不足，无法预留这次模型调用的费用。";
+        return c.json({ error: "BUDGET_EXCEEDED", code: "BUDGET_EXCEEDED", message }, 402);
+      }
+    }
+
     // 网关的 base 有两种写法：官方 DeepSeek 是 .../anthropic（要补 /v1/messages），
     // opencodego 是 .../v1（只要补 /messages）。按结尾判断，别拼出 /v1/v1。
     const providerBase = resolved?.baseURL ?? dependencies.providerBaseUrl;
@@ -276,6 +403,7 @@ export function registerMessagesProxy(
     try {
       response = await forwardWithRetry();
     } catch (error) {
+      await releaseGuard();
       // 重试也失败：给 DSH 一个明确的、可重试的上游不可用，而不是 500 内部错误。
       console.error(
         JSON.stringify({
@@ -291,15 +419,23 @@ export function registerMessagesProxy(
         503,
       );
     }
+    if (!response.ok) await releaseGuard();
     const streamed = typeof parsed.stream === "boolean" ? parsed.stream : false;
     const headers = new Headers();
     headers.set("content-type", response.headers.get("content-type") ?? (streamed ? "text/event-stream" : "application/json"));
     headers.set("cache-control", "no-store");
-    if (!response.body) return new Response(null, { status: response.status, headers });
+    if (!response.body) {
+      if (response.ok) await settleGuard(undefined, null);
+      else await releaseGuard();
+      return new Response(null, { status: response.status, headers });
+    }
     if (!streamed) {
       const text = await response.text();
       const usage = extractUsage(text);
-      await recordUsage(dependencies, claims, model, usage, purpose, costFrom(resolved?.price ?? null, usage));
+      const cost = costFrom(resolved?.price ?? null, usage);
+      await recordUsage(dependencies, claims, model, usage, purpose, cost);
+      if (response.ok) await settleGuard(usage, cost);
+      else await releaseGuard();
       return new Response(text, { status: response.status, headers });
     }
     // Relays frames as they arrive and captures usage from the same bytes.
@@ -318,7 +454,11 @@ export function registerMessagesProxy(
       },
       async flush() {
         captured += decoder.decode();
-        await recordUsage(dependencies, claims, model, extractUsage(captured), purpose, costFrom(resolved?.price ?? null, extractUsage(captured)));
+        const usage = extractUsage(captured);
+        const cost = costFrom(resolved?.price ?? null, usage);
+        await recordUsage(dependencies, claims, model, usage, purpose, cost);
+        if (response.ok) await settleGuard(usage, cost);
+        else await releaseGuard();
       },
     });
     const relayed = response.body.pipeThrough(transform).pipeThrough(
@@ -368,6 +508,8 @@ export function registerMessagesProxy(
               message: String((error as Error)?.message ?? error).slice(0, 200),
             }),
           );
+          // 流中途断开：上游可能已计费但用量拿不全，保守按 unknown 占用（不记 0）。
+          await settleGuard(undefined, null);
           if (open) {
             try {
               controller.enqueue(

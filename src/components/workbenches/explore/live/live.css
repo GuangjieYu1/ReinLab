@@ -9,6 +9,7 @@
 .exl-maptools { position: absolute; left: 12px; right: 12px; top: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; z-index: 2; pointer-events: none; }
 .exl-maptools > * { pointer-events: auto; }
 .exl-maptools .rh-btn { white-space: nowrap; }
+.exl-maptools .rh-btn:not(.is-solid):not(.exl-rehearse-trigger) { background: #fbfbf9f5; box-shadow: 2px 2px 0 #14121318; }
 .exl-maptools .ex-seg { background: #fbfbf9; }
 .exl-satnote { position: absolute; left: 12px; top: 52px; z-index: 2; font: 500 10px/1 var(--rh-f-mono); color: #fbfbf9; background: #141213cc; padding: 4px 6px; letter-spacing: .08em; }
 
@@ -53,10 +54,13 @@
 .exl-dl .dl-spot[data-cand] { background: #fbfbf9; border-style: dashed; border-color: #ff7a1a; color: #141213; }
 .exl-dl .dl-spot.exl-dl-drag { cursor: grab; touch-action: none; user-select: none; }
 .exl-dl .dl-spot.exl-dl-drag[data-dragging] { cursor: grabbing; background: #ff7a1a; color: #141213; border-color: #141213; z-index: 6; box-shadow: 0 3px 10px #14121344; }
-.exl-dl .dl-spot-edge { position: absolute; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 2; }
-.exl-dl .dl-spot-edge.is-l { left: -2px; }
-.exl-dl .dl-spot-edge.is-r { right: -2px; }
-.exl-dl .dl-spot-edge:hover { background: #ff7a1a99; }
+.exl-dl .dl-spot-edge { position: absolute; top: 0; bottom: 0; width: 9px; cursor: ew-resize; z-index: 2; }
+.exl-dl .dl-spot-edge.is-l { left: -3px; }
+.exl-dl .dl-spot-edge.is-r { right: -3px; }
+.exl-dl .dl-spot-edge::after { content: ''; position: absolute; top: 22%; bottom: 22%; width: 2px; left: 50%; transform: translateX(-50%); background: transparent; border-radius: 1px; transition: background .12s; }
+.exl-dl .dl-spot:hover .dl-spot-edge::after { background: #ffffff66; }
+.exl-dl .dl-spot-edge:hover { background: #ff7a1a88; }
+.exl-dl .dl-spot-edge:hover::after { background: #141213; }
 .exl-dl-dragtip { position: absolute; top: -24px; transform: translateX(-50%); z-index: 8; padding: 2px 7px; background: #141213; color: #fbfbf9; border: 1px solid #ff7a1a; font: 700 10.5px/1.3 var(--rh-f-mono); white-space: nowrap; pointer-events: none; }
 .exl-leg-pop { position: absolute; z-index: 5; transform: translate(-50%, calc(-100% - 10px)); display: grid; gap: 7px; padding: 8px 10px; background: #141213f0; color: #fbfbf9; border: 1px solid #ff7a1a; box-shadow: 4px 4px 0 #14121333; min-width: 196px; backdrop-filter: blur(8px); }
 .exl-leg-pop header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
@@ -317,6 +321,9 @@ html[data-ad-wide] .ex .ex-go { padding:0 10px; gap:6px; font-size:12px; }
 html[data-ad-wide] .exl-usage-btn { margin:0 6px; padding:0 8px; }
 
 /* ── 探索台 ↔ 研究台群研双向联动 ─────────────────────────────────────── */
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-swarm-box) { flex:0 1 auto; min-height:165px; max-height:46%; }
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-feel) { max-height:22%; }
+.ex[data-xp-view='plan'] .xp-sec:has(.exl-refs) { max-height:28%; }
 .exl-swarm-box { display:grid; gap:6px; padding:6px 8px 8px; }
 .exl-swarm-bar { display:flex; align-items:center; justify-content:space-between; gap:6px; }
 .exl-swarm-bar .rh-btn { height:24px; padding:0 8px; font-size:11px; }
@@ -466,11 +473,11 @@ html[data-ad-wide] .exl-usage-btn { margin:0 6px; padding:0 8px; }
 .exl-mi-code { display:flex; align-items:center; gap:6px; font:700 10px/1 var(--rh-f-mono); letter-spacing:.08em; }
 .exl-mi-code em { font-style:normal; display:grid; place-items:center; min-width:20px; height:18px; padding:0 5px; background:#ff7a1a; color:#141213; }
 .exl-mi-code span { color:#d6d3ce; }
-.exl-mi-nav { display:inline-flex; align-items:center; gap:2px; margin-left:auto; }
-.exl-mi-nav button { width:20px; height:18px; border:1px solid #ffffff30; background:#ffffff0d; color:#fbfbf9; font:700 10px/1 var(--rh-f-mono); display:grid; place-items:center; cursor:pointer; padding:0; }
-.exl-mi-nav button:hover:not(:disabled) { border-color:#ff7a1a; color:#ff7a1a; }
+.exl-mi-nav { display:inline-flex; align-items:center; gap:3px; margin-left:auto; }
+.exl-mi-nav button { width:22px; height:20px; border:1px solid #ffffff66; background:#ffffff24; color:#fbfbf9; font:700 12px/1 var(--rh-f-mono); display:grid; place-items:center; cursor:pointer; padding:0; }
+.exl-mi-nav button:hover:not(:disabled) { border-color:#ff7a1a; background:#ff7a1a33; color:#ff9f5a; }
 .exl-mi-nav button[aria-pressed='true'] { background:#ff7a1a; border-color:#ff7a1a; color:#141213; }
-.exl-mi-nav button:disabled { opacity:.3; cursor:default; }
+.exl-mi-nav button:disabled { opacity:.35; cursor:default; }
 .exl-mi-stamp { font-style:normal; padding:2px 5px; border:1px solid #22c55e88; color:#86efac; background:#22c55e18; font-size:9px; letter-spacing:.06em; }
 .exl-mi-nophoto { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 9px; border:1px dashed #ffffff2e; background:#ffffff08; font:500 10.5px/1.3 var(--rh-f-mono); color:#9a9792; }
 .exl-mi-card[data-stop-state='candidate'] .exl-mi-stamp { border-color:#ff7a1a99; color:#ffb37a; background:#ff7a1a22; }
