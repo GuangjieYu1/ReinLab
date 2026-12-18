@@ -6,12 +6,47 @@ export interface TtsAudioResult {
   engine: string;
 }
 
+export interface TutorStreamHandlers {
+  onProse?: (text: string) => void;
+  onWbStart?: (info: { title: string; reason: string }) => void;
+  onWbPatch?: (whiteboard: any) => void;
+}
+
+export interface AnatomyProgressInfo {
+  stage: 'metaphor' | 'geometry' | 'interactive' | 'sanitize';
+  label: string;
+  pct: number;
+  chars: number;
+  title?: string;
+  metaphor?: string;
+}
+
+export interface GameProgressInfo {
+  stage: 'design' | 'stage' | 'loop' | 'verify';
+  label: string;
+  pct: number;
+  chars: number;
+  title?: string;
+  mechanic?: string;
+}
+
 export interface LiveCurriculumAdapter {
   readonly dossierId: string;
   health(): Promise<any>;
   setModel(id: string): Promise<any>;
   get(): Promise<any>;
   rawApi(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', legacyOrV1Path: string, body?: unknown): Promise<any>;
+  tutorStream(nodeId: string, body: Record<string, unknown>, handlers: TutorStreamHandlers): Promise<any>;
+  anatomyStream(
+    nodeId: string,
+    body: Record<string, unknown>,
+    handlers: { onProgress?: (info: AnatomyProgressInfo) => void },
+  ): Promise<any>;
+  gameStream(
+    nodeId: string,
+    body: Record<string, unknown>,
+    handlers: { onProgress?: (info: GameProgressInfo) => void },
+  ): Promise<any>;
   tts(text: string, voice: string): Promise<TtsAudioResult>;
   prefetchTts(text: string, voice: string): void;
   katexAssetUrl(relPath: string): string;
@@ -63,12 +98,238 @@ export function createLiveCurriculumAdapter(dossierId: string): LiveCurriculumAd
     return p;
   }
 
+  async function tutorStream(
+    nodeId: string,
+    body: Record<string, unknown>,
+    handlers: TutorStreamHandlers,
+  ): Promise<any> {
+    const opId =
+      typeof body.opId === 'string' && body.opId
+        ? body.opId
+        : `tutor_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const url = `/backend/v1/curriculum/dossiers/${encodeURIComponent(dossierId)}/nodes/${encodeURIComponent(nodeId)}/tutor/stream`;
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'content-type': 'application/json',
+        'X-ReinLab-CSRF': '1',
+        'Idempotency-Key': opId,
+      },
+      body: JSON.stringify({ ...body, opId }),
+    });
+    if (!res.ok || !res.body) {
+      let msg = `请求失败（${res.status}）`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.message) msg = errJson.message;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalResult: any = null;
+    let streamError: string | null = null;
+
+    const dispatchBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let event = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of lines) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) event = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (event === 'prose' && typeof parsed?.text === 'string') {
+        handlers.onProse?.(parsed.text);
+      } else if (event === 'wb_start') {
+        handlers.onWbStart?.({
+          title: String(parsed?.title || '导师正在绘制白板…'),
+          reason: String(parsed?.reason || ''),
+        });
+      } else if (event === 'wb_patch' && parsed?.whiteboard) {
+        handlers.onWbPatch?.(parsed.whiteboard);
+      } else if (event === 'done') {
+        finalResult = parsed;
+      } else if (event === 'error') {
+        streamError = String(parsed?.message || '伴学响应失败');
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buf += decoder.decode(value, { stream: !done });
+        let sep = buf.indexOf('\n\n');
+        while (sep !== -1) {
+          dispatchBlock(buf.slice(0, sep));
+          buf = buf.slice(sep + 2);
+          sep = buf.indexOf('\n\n');
+        }
+      }
+      if (done) break;
+    }
+    if (buf.trim()) dispatchBlock(buf);
+    if (streamError) throw new Error(streamError);
+    if (!finalResult) throw new Error('伴学流意外中断，请重试。');
+    return finalResult;
+  }
+
+  async function anatomyStream(
+    nodeId: string,
+    body: Record<string, unknown>,
+    handlers: { onProgress?: (info: AnatomyProgressInfo) => void },
+  ): Promise<any> {
+    const url = `/backend/v1/curriculum/dossiers/${encodeURIComponent(dossierId)}/nodes/${encodeURIComponent(nodeId)}/anatomy/stream`;
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'content-type': 'application/json',
+        'X-ReinLab-CSRF': '1',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok || !res.body) {
+      let msg = `原理机生成失败（${res.status}）`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.message) msg = errJson.message;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalResult: any = null;
+    let streamError: string | null = null;
+
+    const dispatchBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let event = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of lines) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) event = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (event === 'progress' && parsed) handlers.onProgress?.(parsed);
+      else if (event === 'done') finalResult = parsed;
+      else if (event === 'error') streamError = String(parsed?.message || '原理剖面机生成失败');
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buf += decoder.decode(value, { stream: !done });
+        let sep = buf.indexOf('\n\n');
+        while (sep !== -1) {
+          dispatchBlock(buf.slice(0, sep));
+          buf = buf.slice(sep + 2);
+          sep = buf.indexOf('\n\n');
+        }
+      }
+      if (done) break;
+    }
+    if (buf.trim()) dispatchBlock(buf);
+    if (streamError) throw new Error(streamError);
+    if (!finalResult) throw new Error('原理剖面机流中断，请重试。');
+    return finalResult;
+  }
+
+  async function gameStream(
+    nodeId: string,
+    body: Record<string, unknown>,
+    handlers: { onProgress?: (info: GameProgressInfo) => void },
+  ): Promise<any> {
+    const url = `/backend/v1/curriculum/dossiers/${encodeURIComponent(dossierId)}/nodes/${encodeURIComponent(nodeId)}/game/stream`;
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'content-type': 'application/json',
+        'X-ReinLab-CSRF': '1',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok || !res.body) {
+      let msg = `实战关卡生成失败（${res.status}）`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.message) msg = errJson.message;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalResult: any = null;
+    let streamError: string | null = null;
+
+    const dispatchBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let event = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of lines) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) event = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (event === 'progress' && parsed) handlers.onProgress?.(parsed);
+      else if (event === 'done') finalResult = parsed;
+      else if (event === 'error') streamError = String(parsed?.message || '实战关卡生成失败');
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buf += decoder.decode(value, { stream: !done });
+        let sep = buf.indexOf('\n\n');
+        while (sep !== -1) {
+          dispatchBlock(buf.slice(0, sep));
+          buf = buf.slice(sep + 2);
+          sep = buf.indexOf('\n\n');
+        }
+      }
+      if (done) break;
+    }
+    if (buf.trim()) dispatchBlock(buf);
+    if (streamError) throw new Error(streamError);
+    if (!finalResult) throw new Error('实战关卡流中断，请重试。');
+    return finalResult;
+  }
+
   return {
     dossierId,
     health: () => request('GET', '/v1/curriculum/health'),
     setModel: (id: string) => request('PUT', '/v1/curriculum/model', { id }),
     get: () => request('GET', `/v1/curriculum/dossiers/${encodeURIComponent(dossierId)}`),
     rawApi: (method, path, body) => request(method, mapCurriculumPath(dossierId, path), body),
+    tutorStream,
+    anatomyStream,
+    gameStream,
     tts: (text, voice) => fetchTts(text, voice),
     prefetchTts: (text, voice) => {
       if (!text) return;

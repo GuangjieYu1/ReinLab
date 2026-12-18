@@ -13,6 +13,11 @@ export const PASS_RATIO = 0.8;
 export const MAX_MATERIAL_EXCERPT = 24_000;
 export const MAX_TTS_CHARS = 600;
 
+/** 四态同台：模式 0 是既有 OpenMAIC（lesson.classroom），1~3 是原生引擎。 */
+export const LESSON_ENGINES = ["studio", "live_tutor"] as const;
+export type LessonEngineId = (typeof LESSON_ENGINES)[number];
+export type PedagogicalMode = "worked_first" | "productive_failure" | "express";
+
 export const MATERIAL_TYPES = [
   "syllabus",
   "textbook",
@@ -153,6 +158,232 @@ export interface LessonGeneration {
   intentAt?: string;
 }
 
+// ── 共享真实材料锚点（PRD 49 §1） ─────────────────────────────────────
+
+export type AnchorSource = "evidence_pack" | "local_excerpt" | "public_fetch";
+
+export interface TextbookAnchor {
+  id: string;
+  materialId: string;
+  sourceTitle: string;
+  url: string;
+  /** 真实页码范围；本地书摘/网页讲义没有页码时为 null。 */
+  pageRange: [number, number] | null;
+  sectionTitle: string;
+  /** 逐字原文（<= 2200 字），禁止改写。 */
+  verbatimExcerpt: string;
+  symbolTable: Record<string, string>;
+  source?: AnchorSource;
+  packItemId?: string;
+}
+
+export interface VideoAnchor {
+  id: string;
+  materialId: string;
+  sourceTitle: string;
+  videoId: string;
+  url: string;
+  startSec: number;
+  endSec: number;
+  /** 对应时间段的真实字幕（<= 1200 字）。 */
+  transcriptSnippet: string;
+  keyTakeaway: string;
+  source?: AnchorSource;
+  packItemId?: string;
+}
+
+export interface RepoAnchor {
+  id: string;
+  materialId: string;
+  repo: string;
+  url: string;
+  filePath: string;
+  lineRange: [number, number];
+  /** 100% 原始未修改代码（<= 2400 字）。 */
+  verbatimCode: string;
+  symbolNotes: string;
+  source?: AnchorSource;
+  packItemId?: string;
+}
+
+export interface MaterialAnchorPack {
+  extractedAt: string;
+  nodeId: string;
+  textbookAnchors: TextbookAnchor[];
+  videoAnchors: VideoAnchor[];
+  repoAnchors: RepoAnchor[];
+  /** 抓取失败/跳过原因，如实展示不静默。 */
+  warnings: string[];
+}
+
+// ── CoMeT 四态提示与变体 ───────────────────────────────────────────────
+
+export interface CometState {
+  level: 1 | 2 | 3 | 4;
+  attempts: number;
+  passed: boolean;
+  takeUpCount: number;
+  lastFeedback?: string;
+  history: Array<{
+    role: "user" | "assistant";
+    text: string;
+    level: 1 | 2 | 3 | 4;
+    at: string;
+  }>;
+}
+
+// ── 路线 1 · 精工互动课（Studio：Multi-Pass 深讲 + Brilliant 步进 + 主角交互实验） ──
+
+export type StudioStep =
+  | {
+      id: string;
+      kind: "hook_bet";
+      title: string;
+      anchorIds: string[];
+      storyMd: string;
+      betPrompt: string;
+      options: Array<{ value: string; label: string; trapNote: string }>;
+      correctValue: string;
+      revealMd: string;
+    }
+  | {
+      id: string;
+      kind: "story_step";
+      title: string;
+      anchorIds: string[];
+      bodyMd: string;
+      keyInsight: string;
+      dropConditionProbes: Array<{
+        condition: string;
+        counterexampleMd: string;
+      }>;
+    }
+  | {
+      id: string;
+      kind: "hero_lab";
+      title: string;
+      anchorIds: string[];
+      missionTitle: string;
+      missionHint: string;
+      html: string;
+      debriefMd: string;
+    }
+  | {
+      id: string;
+      kind: "flaw_spotter";
+      title: string;
+      anchorIds: string[];
+      introMd: string;
+      lines: Array<{ no: number; text: string }>;
+      flawLineNo: number;
+      wrongLineFeedback: string;
+      fixRevealMd: string;
+    }
+  | {
+      id: string;
+      kind: "capstone";
+      title: string;
+      anchorIds: string[];
+      promptMd: string;
+      quickChoices: Array<{
+        value: string;
+        label: string;
+        feedback: string;
+        correct: boolean;
+      }>;
+      voiceRecapScript: string;
+      takeaways: string[];
+    };
+
+export interface StudioLessonPayload {
+  title: string;
+  subtitle: string;
+  readingMinutes: number;
+  deepScriptSummary: string;
+  steps: StudioStep[];
+}
+
+// ── 路线 2 · 1v1 实时互动白板私教（Live Tutor） ─────────────────────────
+
+export type BlackboardArtifact =
+  | {
+      id: string;
+      kind: "formula_step";
+      title: string;
+      lines: Array<{ latex: string; note: string; highlight?: boolean }>;
+      turnIdx: number;
+    }
+  | {
+      id: string;
+      kind: "svg_diagram";
+      title: string;
+      caption: string;
+      svg: string;
+      turnIdx: number;
+    }
+  | {
+      id: string;
+      kind: "counterexample";
+      title: string;
+      claim: string;
+      counterexampleMd: string;
+      takeaway: string;
+      turnIdx: number;
+    }
+  | {
+      id: string;
+      kind: "mini_widget";
+      title: string;
+      prompt: string;
+      html: string;
+      turnIdx: number;
+    }
+  | {
+      id: string;
+      kind: "source_excerpt";
+      title: string;
+      anchorId: string;
+      sourceLabel: string;
+      quote: string;
+      turnIdx: number;
+    };
+
+export interface LiveTutorMessage {
+  id: string;
+  role: "tutor" | "student";
+  text: string;
+  choices?: string[];
+  artifactIds?: string[];
+  at: string;
+}
+
+export interface LiveTutorBeat {
+  id: "hook" | "counterexample" | "formalize" | "verify";
+  label: string;
+  done: boolean;
+}
+
+export interface LiveTutorSessionPayload {
+  startedAt: string;
+  model: string;
+  beats: LiveTutorBeat[];
+  artifacts: BlackboardArtifact[];
+  messages: LiveTutorMessage[];
+}
+
+export interface LessonVariantRecord {
+  engine: LessonEngineId;
+  compiledAt: string;
+  model: string;
+  pedagogicalMode: PedagogicalMode;
+  /** 本变体实际引用的真实锚点 ID 列表。 */
+  anchorIds: string[];
+  payload: StudioLessonPayload | LiveTutorSessionPayload;
+  /** key = stepId / beatId。 */
+  interactionState: Record<string, CometState>;
+  usage?: ModelUsage;
+}
+
 export interface NodeLesson {
   no: string;
   title: string;
@@ -161,6 +392,8 @@ export interface NodeLesson {
   requirement: string;
   gen: LessonGeneration;
   classroom: ClassroomSnapshot | null;
+  /** 四态引擎变体；不碰 classroom（模式 0 仍原样读取）。 */
+  variants?: Partial<Record<LessonEngineId, LessonVariantRecord>>;
   progress: LessonProgress;
 }
 
@@ -180,6 +413,8 @@ export interface CurriculumNode {
   lessons: NodeLesson[];
   lessonPlan: LessonPlanMark | null;
   masteredAt: string | null;
+  /** 按单元缓存，同单元 12 节共享。 */
+  anchors?: MaterialAnchorPack | null;
 }
 
 export interface CurriculumMap {
@@ -193,6 +428,87 @@ export interface ClarifyMessage {
   content: string;
   at: string;
   usage?: ModelUsage;
+  /** 顾问给出的可点选快捷回答（2–4 条）。 */
+  options?: string[];
+}
+
+export type IntakeMode = "explore" | "direct";
+export type ProbeVerdict = "solid" | "shaky" | "missing";
+
+export interface IntakeProbe {
+  q: string;
+  a: string;
+  verdict: ProbeVerdict;
+}
+
+/** 01 立项阶段由教育心理顾问沉淀的学习者画像。 */
+export interface LearnerIntake {
+  mode: IntakeMode | null;
+  /** 为什么学、在什么场景用。 */
+  motivation: string;
+  /** 现在能做到什么（具体可观察）。 */
+  currentLevel: string;
+  /** 学完希望能做到什么（具体可观察）。 */
+  targetLevel: string;
+  /** 主题式学习时涉及的子学科/子领域（按优先级）。 */
+  themeScope: string[];
+  timeBudget: string;
+  /** 先修摸底小问及判读。 */
+  probes: IntakeProbe[];
+  updatedAt: string;
+}
+
+/** 教学导演给每条导师回复的教法记录（用户可见）。 */
+export interface TeachingNote {
+  persona: PreferredStyle;
+  mode: string;
+  hintLevel: number;
+  tone: "encourage" | "steady" | "challenge";
+  whiteboard: "force" | "encourage" | "neutral" | "avoid";
+  rationale: string;
+  override: boolean;
+  suggest: { tool: "anatomy" | "game"; reason: string; concept: string } | null;
+  signals: string[];
+}
+
+export type BehaviorTool = "whiteboard" | "anatomy" | "game";
+
+export interface BehaviorEvent {
+  kind:
+    | "dwell"
+    | "replay"
+    | "game_result"
+    | "tool_offer"
+    | "tool_accept"
+    | "tool_decline"
+    | "nudge_shown"
+    | "nudge_replied"
+    | "nudge_dismissed";
+  nodeId: string;
+  lessonNo?: string;
+  page?: number | null;
+  sec?: number;
+  tool?: BehaviorTool;
+  status?: "win" | "lose";
+  score?: number;
+  maxScore?: number;
+  detail?: string;
+  at: string;
+}
+
+/** 学习行为汇总（只记行为，不推断性格）。 */
+export interface LearningBehavior {
+  confusionStreak: number;
+  takeUpStreak: number;
+  giveUpCount: number;
+  recentUserChars: number[];
+  dwellHotspots: Array<{ nodeId: string; lessonNo: string; page: number; sec: number }>;
+  games: { win: number; lose: number; lastViolation: string };
+  tools: Record<BehaviorTool, { offered: number; accepted: number; declined: number; helped: number }>;
+  nudges: { shown: number; replied: number; dismissed: number; lastAt: string; mutedUntil: string };
+  /** 上一轮导师用过的工具，用来判断工具是否帮上忙。 */
+  lastTool: BehaviorTool | "";
+  updatedAt: string;
 }
 
 export interface ClarifyState {
@@ -227,9 +543,65 @@ export interface ScoutReportSummary {
   gaps: string[];
 }
 
+export type CurriculumGapKind =
+  | "missing_prereq"
+  | "missing_pdf"
+  | "missing_code"
+  | "missing_exam"
+  | "missing_video";
+
+export interface ScoutGapItem {
+  targetId: string | null;
+  dimensionId: string;
+  dimensionLabel?: string;
+  required: number;
+  verified: number;
+  state: "open" | "met" | "conflicting" | "exhausted_not_found";
+  reasons: string[];
+  suggestedGapKind?: CurriculumGapKind;
+}
+
+export interface ModuleAlignmentItem {
+  moduleTitle: string;
+  levelTag?: Difficulty;
+  materialKeys: string[];
+  notes?: string;
+}
+
+export interface KnownPitfallItem {
+  topic: string;
+  misconception: string;
+  levelTag?: Difficulty;
+}
+
+export interface MaterialEvidencePackRef {
+  runId: string;
+  version: number;
+  itemId: string;
+  kind:
+    | "direct_pdf"
+    | "git_repo"
+    | "captioned_video"
+    | "high_res_image"
+    | "geo_point"
+    | "readable_webpage"
+    | "document"
+    | "receipt";
+}
+
+export interface MaterialBindingSummary {
+  pointer: string;
+  status: string;
+  evidenceIds: string[];
+  probeIds: string[];
+}
+
 export interface ScoutSwarmState {
   dossierId: string;
   runId: string;
+  delegationId?: string;
+  driverVersion?: number;
+  mode?: "discovery" | "audit" | "supplement";
   state: string;
   phase: string;
   round: number;
@@ -237,6 +609,12 @@ export interface ScoutSwarmState {
   claimsCount: number;
   evidenceCount: number;
   reportState: string;
+  archiveState?: "pending" | "published" | "failed";
+  evidencePackVersion?: number;
+  evidencePackRef?: string;
+  targetsExamined?: number;
+  targetsMet?: number;
+  targetsTotal?: number;
   confirmedPlanVersion: number;
   finishRequested: boolean;
   startedAt: string;
@@ -259,6 +637,24 @@ export interface ScoutState {
   rawCount?: number;
   urlCount?: number;
   droppedFabricatedUrls?: number;
+  gaps?: ScoutGapItem[];
+  moduleAlignment?: ModuleAlignmentItem[];
+  knownPitfalls?: KnownPitfallItem[];
+  bindingsCount?: number;
+  evidencePack?: {
+    runId: string;
+    version: number;
+    reportRef?: string;
+    itemCount?: number;
+  } | null;
+  lastAction?: {
+    mode: "discovery" | "audit" | "supplement";
+    runId: string;
+    delegationId?: string;
+    targetId?: string;
+    gapKind?: CurriculumGapKind;
+    at: string;
+  } | null;
   swarm?: ScoutSwarmState;
 }
 
@@ -276,9 +672,19 @@ export interface MaterialItem {
   title: string;
   source: string;
   url: string;
+  landingUrl?: string;
   needsUpload: boolean;
   status: MaterialStatus;
   reason: string;
+  levelTag?: Difficulty;
+  targetIds?: string[];
+  hasSolutions?: boolean;
+  probeStatus?: string;
+  probeDetail?: string;
+  assetId?: string;
+  tocDigest?: string;
+  evidencePack?: MaterialEvidencePackRef | null;
+  bindings?: MaterialBindingSummary[];
   /** 仅服务端可见；公开视图只给 excerptPreview。 */
   excerpt?: string;
   excerptChars?: number;
@@ -293,6 +699,92 @@ export interface PublicMaterialItem extends Omit<MaterialItem, "excerpt"> {
   excerptPreview: string;
 }
 
+export type WhiteboardNodeShape = "rect" | "ellipse" | "diamond" | "note" | "text";
+export type WhiteboardColor = "ink" | "accent" | "green" | "blue" | "red" | "amber";
+
+export interface WhiteboardNode {
+  id: string;
+  shape: WhiteboardNodeShape;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: WhiteboardColor;
+  dashed?: boolean;
+}
+
+export interface WhiteboardEdge {
+  from: string;
+  to: string;
+  label?: string;
+  color?: WhiteboardColor;
+  dashed?: boolean;
+}
+
+export interface TutorWhiteboardSpec {
+  id: string;
+  title: string;
+  reason: string;
+  caption?: string;
+  nodes: WhiteboardNode[];
+  edges: WhiteboardEdge[];
+  drawioXml?: string;
+  updatedAt: string;
+}
+
+export type DisciplineLensId =
+  | "math_formal"
+  | "cs_systems"
+  | "life_natural"
+  | "humanities_lang"
+  | "social_econ"
+  | "general";
+
+export interface DisciplineLens {
+  id: DisciplineLensId;
+  label: string;
+  shortBadge: string;
+  focus: string;
+}
+
+export interface TutorAnatomyArtifact {
+  id: string;
+  title: string;
+  metaphor: string;
+  concept: string;
+  controlsHint: string;
+  html: string;
+  model: string;
+  createdAt: string;
+}
+
+export interface GameVerifyCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface TutorGameArtifact {
+  id: string;
+  title: string;
+  tagline: string;
+  mechanic: string;
+  objective: string;
+  focusConcept: string;
+  html: string;
+  verify: {
+    passed: boolean;
+    score: number;
+    total: number;
+    checks: GameVerifyCheck[];
+    repaired?: boolean;
+  };
+  model: string;
+  createdAt: string;
+}
+
 export interface TutorTurn {
   role: "user" | "assistant";
   content: string;
@@ -301,6 +793,14 @@ export interface TutorTurn {
   lessonNo?: string;
   slidePage?: number | null;
   citedMaterials?: string[];
+  /** 伴学导师自主决定拉起的实时白板蓝图（可选，简单问答为 null/undefined）。 */
+  whiteboard?: TutorWhiteboardSpec | null;
+  /** 按需生成的 Anatomy 等距互动原理剖面机（可选）。 */
+  anatomy?: TutorAnatomyArtifact | null;
+  /** 教学导演本轮采用的教法与理由（仅导师回复）。 */
+  teaching?: TeachingNote | null;
+  /** 主动开口（停留过久）产生的导师轮次。 */
+  proactive?: boolean;
   at: string;
   usage?: ModelUsage;
 }
@@ -316,6 +816,27 @@ export interface LearnerProfile {
   manualNote: string;
   difficultyLocked: boolean;
   updatedAt: string;
+  /** 按学科自动识别的教授思维魂（随课程主题自动适配，零下拉框负担）。 */
+  disciplineLens?: DisciplineLens;
+  /** Hermes 风格后台静默侧写：学习者偏好的直觉与讲解风格标签（最多 8 条）。 */
+  cognitiveStyle?: string[];
+  /** Hermes 风格近期认知突破/持久记忆摘要（最多 8 条）。 */
+  recentInsights?: string[];
+  /** Hermes 风格后台侧写器一句话动态总评。 */
+  profilerNote?: string;
+  /** 最近一次后台静默蒸馏的时间戳。 */
+  lastDistilledAt?: string | null;
+  /** 最近一次蒸馏处理到的 transcript 条数，避免重复蒸馏。 */
+  distilledTurnCount?: number;
+  /** 按 nodeId/概念 key 记录 [0.05, 0.99] 掌握度，默认 0.35。 */
+  bktMastery?: Record<string, number>;
+  /** 最多 16 条高频错因标签。 */
+  misconceptionTags?: string[];
+  pedagogicalMode?: PedagogicalMode;
+  /** 按单元记录当前提示级别（CoMeT H1–H4）。 */
+  hintLevelByNode?: Record<string, number>;
+  /** 学习行为汇总（教学导演的感知输入）。 */
+  behavior?: LearningBehavior;
 }
 
 export interface Checkpoint {
@@ -348,6 +869,14 @@ export interface CurriculumProject {
   map: CurriculumMap | null;
   nodes: CurriculumNode[];
   tutor: Record<string, TutorTurn[]>;
+  /** 按单元保存的 Anatomy 互动原理剖面机，刷新不丢。 */
+  anatomies?: Record<string, TutorAnatomyArtifact[]>;
+  /** 按单元保存的 Game-Anything 实战闯关微游戏，刷新不丢。 */
+  games?: Record<string, TutorGameArtifact[]>;
+  /** 01 教育心理顾问沉淀的学习者画像。 */
+  intake?: LearnerIntake;
+  /** 学习行为事件流（环形，最多 300 条）。 */
+  behaviorLog?: BehaviorEvent[];
   exams: Record<string, CurriculumExamRecord>;
   learnerProfile: LearnerProfile | null;
   checkpoints: Checkpoint[];
@@ -375,6 +904,7 @@ export interface TranscriptEntry {
   userMsg?: string;
   aiReply?: string;
   citedMaterials?: string[];
+  whiteboard?: TutorWhiteboardSpec | null;
   usage?: ModelUsage | null;
   [key: string]: unknown;
 }
@@ -541,6 +1071,285 @@ export function defaultSearchContract(): SearchContract {
   return normalizeSearchContract({});
 }
 
+export const isLessonEngine = (value: unknown): value is LessonEngineId =>
+  LESSON_ENGINES.includes(value as LessonEngineId);
+
+export const isPedagogicalMode = (value: unknown): value is PedagogicalMode =>
+  ["worked_first", "productive_failure", "express"].includes(
+    value as PedagogicalMode,
+  );
+
+function clampMastery(value: unknown): number | null {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(0.99, Math.max(0.05, n));
+}
+
+function pair(value: unknown, min: number): [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const first = Math.round(Number(value[0]));
+  const second = Math.round(Number(value[1]));
+  if (!Number.isFinite(first) || !Number.isFinite(second)) return null;
+  if (first < min || second < first) return null;
+  return [first, second];
+}
+
+function verbatim(value: unknown, max: number): string {
+  return typeof value === "string" ? value.slice(0, max) : "";
+}
+
+function symbolTable(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isRecord(value)) return out;
+  for (const [key, item] of Object.entries(value).slice(0, 24)) {
+    const name = text(key, 80);
+    if (name) out[name] = text(item, 240);
+  }
+  return out;
+}
+
+function normalizeCometState(raw: unknown): CometState | null {
+  if (!isRecord(raw)) return null;
+  const rawLevel = Math.round(Number(raw.level));
+  const level = ([1, 2, 3, 4].includes(rawLevel) ? rawLevel : 1) as
+    | 1
+    | 2
+    | 3
+    | 4;
+  const history: CometState["history"] = [];
+  if (Array.isArray(raw.history)) {
+    for (const entry of raw.history.filter(isRecord).slice(-50)) {
+      const entryLevel = Math.round(Number(entry.level));
+      history.push({
+        role: entry.role === "assistant" ? "assistant" : "user",
+        text: text(entry.text, 2_000),
+        level: ([1, 2, 3, 4].includes(entryLevel) ? entryLevel : level) as
+          | 1
+          | 2
+          | 3
+          | 4,
+        at: text(entry.at, 40) || nowIso(),
+      });
+    }
+  }
+  return {
+    level,
+    attempts: Math.max(0, Math.round(Number(raw.attempts) || 0)),
+    passed: !!raw.passed,
+    takeUpCount: Math.max(0, Math.round(Number(raw.takeUpCount) || 0)),
+    ...(typeof raw.lastFeedback === "string"
+      ? { lastFeedback: text(raw.lastFeedback, 2_000) }
+      : {}),
+    history,
+  };
+}
+
+/** 锚点落盘/读回都过一遍；缺关键真实字段的条目直接丢弃，避免伪造扩散。 */
+export function normalizeAnchorPack(
+  raw: unknown,
+  fallbackNodeId = "",
+): MaterialAnchorPack | null {
+  if (!isRecord(raw)) return null;
+  const textbookAnchors: TextbookAnchor[] = [];
+  if (Array.isArray(raw.textbookAnchors)) {
+    for (const item of raw.textbookAnchors.filter(isRecord).slice(0, 8)) {
+      const id = text(item.id, 80);
+      const excerpt = verbatim(item.verbatimExcerpt, 24_000);
+      if (!id || !excerpt) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
+      textbookAnchors.push({
+        id,
+        materialId: text(item.materialId, 80),
+        sourceTitle: text(item.sourceTitle, 200),
+        url: text(item.url, 800),
+        pageRange: pair(item.pageRange, 1),
+        sectionTitle: text(item.sectionTitle, 240),
+        verbatimExcerpt: excerpt,
+        symbolTable: symbolTable(item.symbolTable),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
+      });
+    }
+  }
+  const videoAnchors: VideoAnchor[] = [];
+  if (Array.isArray(raw.videoAnchors)) {
+    for (const item of raw.videoAnchors.filter(isRecord).slice(0, 8)) {
+      const id = text(item.id, 80);
+      const videoId = text(item.videoId, 20);
+      const startSec = Math.max(0, Math.floor(Number(item.startSec) || 0));
+      const endSec = Math.max(0, Math.floor(Number(item.endSec) || 0));
+      const snippet = verbatim(item.transcriptSnippet, 24_000);
+      if (!id || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) continue;
+      if (endSec <= startSec || !snippet) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
+      videoAnchors.push({
+        id,
+        materialId: text(item.materialId, 80),
+        sourceTitle: text(item.sourceTitle, 200),
+        videoId,
+        url: text(item.url, 800),
+        startSec,
+        endSec,
+        transcriptSnippet: snippet,
+        keyTakeaway: text(item.keyTakeaway, 400),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
+      });
+    }
+  }
+  const repoAnchors: RepoAnchor[] = [];
+  if (Array.isArray(raw.repoAnchors)) {
+    for (const item of raw.repoAnchors.filter(isRecord).slice(0, 4)) {
+      const id = text(item.id, 80);
+      const filePath = text(item.filePath, 400);
+      const code = verbatim(item.verbatimCode, 24_000);
+      const lineRange = pair(item.lineRange, 1);
+      if (!id || !filePath || !code || !lineRange) continue;
+      const anchorSource = ["evidence_pack", "local_excerpt", "public_fetch"].includes(text(item.source, 30))
+        ? (text(item.source, 30) as AnchorSource)
+        : undefined;
+      repoAnchors.push({
+        id,
+        materialId: text(item.materialId, 80),
+        repo: text(item.repo, 200),
+        url: text(item.url, 1_000),
+        filePath,
+        lineRange,
+        verbatimCode: code,
+        symbolNotes: text(item.symbolNotes, 600),
+        ...(anchorSource ? { source: anchorSource } : {}),
+        ...(item.packItemId ? { packItemId: text(item.packItemId, 80) } : {}),
+      });
+    }
+  }
+  return {
+    extractedAt: text(raw.extractedAt, 40) || nowIso(),
+    nodeId: text(raw.nodeId, 20) || fallbackNodeId,
+    textbookAnchors,
+    videoAnchors,
+    repoAnchors,
+    warnings: stringList(raw.warnings, 24, 400),
+  };
+}
+
+export function normalizeLessonVariant(raw: unknown): LessonVariantRecord | null {
+  if (!isRecord(raw) || !isLessonEngine(raw.engine)) return null;
+  if (!isRecord(raw.payload)) return null;
+  const interactionState: Record<string, CometState> = {};
+  if (isRecord(raw.interactionState)) {
+    for (const [key, value] of Object.entries(raw.interactionState).slice(0, 64)) {
+      const state = normalizeCometState(value);
+      if (state && text(key, 120)) interactionState[text(key, 120)] = state;
+    }
+  }
+  const usage =
+    raw.usage === "unknown"
+      ? ("unknown" as const)
+      : isRecord(raw.usage) &&
+          Number.isFinite(Number(raw.usage.prompt)) &&
+          Number.isFinite(Number(raw.usage.completion))
+        ? {
+            prompt: Number(raw.usage.prompt),
+            completion: Number(raw.usage.completion),
+          }
+        : undefined;
+  return {
+    engine: raw.engine,
+    compiledAt: text(raw.compiledAt, 40) || nowIso(),
+    model: text(raw.model, 160),
+    pedagogicalMode: isPedagogicalMode(raw.pedagogicalMode)
+      ? raw.pedagogicalMode
+      : "productive_failure",
+    anchorIds: stringList(raw.anchorIds, 64, 120),
+    payload: raw.payload as unknown as LessonVariantRecord["payload"],
+    interactionState,
+    ...(usage ? { usage } : {}),
+  };
+}
+
+/**
+ * 侧写可选字段规范化：老档案没有 bktMastery / misconceptionTags /
+ * pedagogicalMode 时保持缺省，绝不写默认值污染已有 JSON。
+ */
+export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
+  if (isRecord(profile.bktMastery)) {
+    const mastery: Record<string, number> = {};
+    for (const [key, value] of Object.entries(profile.bktMastery).slice(0, 64)) {
+      const name = text(key, 80);
+      const p = clampMastery(value);
+      if (name && p !== null) mastery[name] = p;
+    }
+    profile.bktMastery = mastery;
+  } else if (profile.bktMastery !== undefined) {
+    delete profile.bktMastery;
+  }
+  if (Array.isArray(profile.misconceptionTags)) {
+    profile.misconceptionTags = stringList(profile.misconceptionTags, 16, 80);
+  } else if (profile.misconceptionTags !== undefined) {
+    delete profile.misconceptionTags;
+  }
+  if (!isPedagogicalMode(profile.pedagogicalMode) && profile.pedagogicalMode !== undefined)
+    delete profile.pedagogicalMode;
+  if (isRecord(profile.hintLevelByNode)) {
+    const levels: Record<string, number> = {};
+    for (const [key, value] of Object.entries(profile.hintLevelByNode).slice(0, 64)) {
+      const n = Math.round(Number(value));
+      if (key && n >= 1 && n <= 4) levels[text(key, 80)] = n;
+    }
+    profile.hintLevelByNode = levels;
+  } else if (profile.hintLevelByNode !== undefined) {
+    delete profile.hintLevelByNode;
+  }
+  if (profile.behavior !== undefined && !isRecord(profile.behavior)) delete profile.behavior;
+  return profile;
+}
+
+export function emptyIntake(): LearnerIntake {
+  return {
+    mode: null,
+    motivation: "",
+    currentLevel: "",
+    targetLevel: "",
+    themeScope: [],
+    timeBudget: "",
+    probes: [],
+    updatedAt: nowIso(),
+  };
+}
+
+export function normalizeIntake(raw: unknown): LearnerIntake {
+  const r = isRecord(raw) ? raw : {};
+  const mode = r.mode === "explore" || r.mode === "direct" ? r.mode : null;
+  const probes = Array.isArray(r.probes)
+    ? r.probes
+        .filter(isRecord)
+        .map((p) => ({
+          q: text(p.q, 240),
+          a: text(p.a, 400),
+          verdict: (["solid", "shaky", "missing"].includes(String(p.verdict))
+            ? p.verdict
+            : "shaky") as ProbeVerdict,
+        }))
+        .filter((p) => p.q)
+        .slice(-6)
+    : [];
+  return {
+    mode,
+    motivation: text(r.motivation, 400),
+    currentLevel: text(r.currentLevel, 400),
+    targetLevel: text(r.targetLevel, 400),
+    themeScope: stringList(r.themeScope, 12, 60),
+    timeBudget: text(r.timeBudget, 160),
+    probes,
+    updatedAt: text(r.updatedAt, 40) || nowIso(),
+  };
+}
+
+
 /** demo 的侧写兜底；读接口和公开投影都会调用，不落盘。 */
 export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile {
   if (!Array.isArray(project.checkpoints)) project.checkpoints = [];
@@ -564,8 +1373,7 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
     return project.learnerProfile;
   }
 
-  const profile = existing as unknown as LearnerProfile;
-  if (!profile.priorSummary && project.searchContract?.background)
+  const profile = existing as unknown as LearnerProfile;  if (!profile.priorSummary && project.searchContract?.background)
     profile.priorSummary = text(project.searchContract.background, 400);
   if (!isDepth(profile.targetDepth)) profile.targetDepth = inferred.targetDepth;
   if (!isDifficulty(profile.calibratedDifficulty))
@@ -580,7 +1388,7 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
   profile.difficultyLocked = !!profile.difficultyLocked;
   if (!["zero", "beginner", "intermediate", "advanced"].includes(profile.priorLevel))
     profile.priorLevel = inferred.priorLevel;
-  return profile;
+  return normalizeProfile(profile);
 }
 
 export function createInitialProject(
@@ -621,6 +1429,36 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
     : "kept";
   const title = text(raw.title, 200);
   if (!title) return null;
+  const levelTag = isDifficulty(raw.levelTag) ? raw.levelTag : undefined;
+  const targetIds = Array.isArray(raw.targetIds)
+    ? stringList(raw.targetIds, 12, 80)
+    : undefined;
+  const evidencePackRaw = isRecord(raw.evidencePack) ? raw.evidencePack : null;
+  const evidencePack: MaterialEvidencePackRef | undefined =
+    evidencePackRaw &&
+    text(evidencePackRaw.runId, 64) &&
+    Number.isSafeInteger(Number(evidencePackRaw.version)) &&
+    Number(evidencePackRaw.version) >= 1 &&
+    text(evidencePackRaw.itemId, 80)
+      ? {
+          runId: text(evidencePackRaw.runId, 64),
+          version: Number(evidencePackRaw.version),
+          itemId: text(evidencePackRaw.itemId, 80),
+          kind: (text(evidencePackRaw.kind, 32) || "document") as MaterialEvidencePackRef["kind"],
+        }
+      : undefined;
+  const bindings: MaterialBindingSummary[] | undefined = Array.isArray(raw.bindings)
+    ? raw.bindings
+        .filter(isRecord)
+        .slice(0, 8)
+        .map((b) => ({
+          pointer: text(b.pointer, 160),
+          status: text(b.status, 40),
+          evidenceIds: stringList(b.evidenceIds, 12, 80),
+          probeIds: stringList(b.probeIds, 12, 80),
+        }))
+        .filter((b) => b.pointer)
+    : undefined;
   return {
     ...(raw as unknown as MaterialItem),
     id: text(raw.id, 40),
@@ -628,9 +1466,19 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
     title,
     source: text(raw.source, 160),
     url: text(raw.url, 600),
+    ...(raw.landingUrl ? { landingUrl: text(raw.landingUrl, 600) } : {}),
     needsUpload: !!raw.needsUpload,
     status,
     reason: text(raw.reason, 240),
+    ...(levelTag ? { levelTag } : {}),
+    ...(targetIds?.length ? { targetIds } : {}),
+    ...(typeof raw.hasSolutions === "boolean" ? { hasSolutions: raw.hasSolutions } : {}),
+    ...(raw.probeStatus ? { probeStatus: text(raw.probeStatus, 40) } : {}),
+    ...(raw.probeDetail ? { probeDetail: text(raw.probeDetail, 300) } : {}),
+    ...(raw.assetId ? { assetId: text(raw.assetId, 120) } : {}),
+    ...(raw.tocDigest ? { tocDigest: text(raw.tocDigest, 400) } : {}),
+    ...(evidencePack ? { evidencePack } : {}),
+    ...(bindings?.length ? { bindings } : {}),
     excerpt: typeof raw.excerpt === "string" ? raw.excerpt.slice(0, MAX_MATERIAL_EXCERPT) : "",
     excerptChars: Number.isFinite(Number(raw.excerptChars))
       ? Math.max(0, Number(raw.excerptChars))
@@ -707,6 +1555,13 @@ function normalizeLesson(raw: unknown, index: number): NodeLesson {
         url: text(record.classroom.url, 600),
       }
     : null;
+  const variants: Partial<Record<LessonEngineId, LessonVariantRecord>> = {};
+  if (isRecord(record.variants)) {
+    for (const engine of LESSON_ENGINES) {
+      const variant = normalizeLessonVariant(record.variants[engine]);
+      if (variant) variants[engine] = variant;
+    }
+  }
   return {
     ...(record as unknown as NodeLesson),
     no,
@@ -716,6 +1571,7 @@ function normalizeLesson(raw: unknown, index: number): NodeLesson {
     requirement: text(record.requirement, 1200),
     gen: normalizeGeneration(record.gen),
     classroom,
+    ...(isRecord(record.variants) ? { variants } : {}),
     progress: {
       page: Number.isFinite(Number(progress.page))
         ? Math.max(0, Math.round(Number(progress.page)))
@@ -743,11 +1599,18 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
     for (const [key, value] of Object.entries(record.materialScopes))
       scopes[key] = text(value, 80);
   }
+  const id = /^U\d{1,2}$/.test(text(record.id, 8))
+    ? text(record.id, 8)
+    : `U${index + 1}`;
+  const anchors =
+    record.anchors === undefined
+      ? undefined
+      : record.anchors === null
+        ? null
+        : normalizeAnchorPack(record.anchors, id);
   return {
     ...(record as unknown as CurriculumNode),
-    id: /^U\d{1,2}$/.test(text(record.id, 8))
-      ? text(record.id, 8)
-      : `U${index + 1}`,
+    id,
     title: text(record.title, 120),
     summary: text(record.summary, 600),
     prerequisites: stringList(record.prerequisites, 5, 4),
@@ -762,6 +1625,7 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
       ? { at: text(record.lessonPlan.at, 40) }
       : null,
     masteredAt: record.masteredAt ? text(record.masteredAt, 40) : null,
+    ...(anchors !== undefined ? { anchors } : {}),
   };
 }
 
@@ -861,6 +1725,9 @@ export function normalizeProject(
               message.usage === "unknown" || isRecord(message.usage)
                 ? (message.usage as ModelUsage)
                 : undefined,
+            ...(Array.isArray(message.options)
+              ? { options: stringList(message.options, 4, 80) }
+              : {}),
           }))
         : [],
       ready: !!clarifyRaw.ready,
@@ -893,9 +1760,23 @@ export function normalizeProject(
       ? record.nodes.map((node, index) => normalizeNode(node, index))
       : [],
     tutor,
+    ...(isRecord(record.anatomies)
+      ? { anatomies: record.anatomies as Record<string, TutorAnatomyArtifact[]> }
+      : {}),
+    ...(isRecord(record.games)
+      ? { games: record.games as Record<string, TutorGameArtifact[]> }
+      : {}),
+    ...(isRecord(record.intake)
+      ? { intake: normalizeIntake(record.intake) }
+      : {}),
+    ...(Array.isArray(record.behaviorLog)
+      ? { behaviorLog: (record.behaviorLog.filter(isRecord) as unknown as BehaviorEvent[]).slice(-300) }
+      : {}),
     exams,
     learnerProfile: isRecord(record.learnerProfile)
-      ? (record.learnerProfile as unknown as LearnerProfile)
+      ? normalizeProfile(
+          record.learnerProfile as unknown as LearnerProfile,
+        )
       : null,
     checkpoints: Array.isArray(record.checkpoints)
       ? (record.checkpoints.filter(isRecord) as unknown as Checkpoint[])

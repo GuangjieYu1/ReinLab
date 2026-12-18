@@ -53,6 +53,10 @@ import { createCurriculumMedia } from "./curriculum/media";
 import { createOpenmaicService } from "./curriculum/openmaic";
 import { createCurriculumSwarm } from "./curriculum/swarm";
 import { createCurriculumLearning } from "./curriculum/learning";
+import { createAnchorService } from "./curriculum/anchors";
+import { createBackgroundProfiler } from "./curriculum/profiler";
+import { createAnatomyService } from "./curriculum/anatomy";
+import { createGameService } from "./curriculum/game";
 
 // dsh will not boot inside Electron. The local stack entry sets
 // REINLAB_LOCAL_STACK=1 so this fails fast with a readable reason, while tests
@@ -754,17 +758,33 @@ const curriculumTts = curriculumMediaFactory.createTtsService({
   kernelHome,
   budget: curriculumModels,
 });
-const curriculumOpenmaic = createOpenmaicService({ store: curriculumStore });
+const curriculumAnchors = createAnchorService({ store: curriculumStore });
+const curriculumOpenmaic = createOpenmaicService({
+  store: curriculumStore,
+  anchors: curriculumAnchors,
+});
 const curriculumSwarm = createCurriculumSwarm({
   db: database,
   swarm: swarmService,
-  kernel,
-  models: curriculumModels,
   store: curriculumStore,
+  driver: () => swarmDriver,
+});
+const curriculumProfiler = createBackgroundProfiler({
+  store: curriculumStore,
+  models: curriculumModels,
+});
+const curriculumAnatomy = createAnatomyService({
+  store: curriculumStore,
+  models: curriculumModels,
+});
+const curriculumGame = createGameService({
+  store: curriculumStore,
+  models: curriculumModels,
 });
 const curriculumLearning = createCurriculumLearning({
   store: curriculumStore,
   models: curriculumModels,
+  profiler: curriculumProfiler,
   onSubjectResolved: async (accountId, dossierId, subject) => {
     await database.withAccount(accountId, async (client) => {
       const updated = await client.query(
@@ -936,6 +956,10 @@ const app = await createApp({
     openmaic: curriculumOpenmaic,
     swarm: curriculumSwarm,
     learning: curriculumLearning,
+    anchors: curriculumAnchors,
+    profiler: curriculumProfiler,
+    anatomy: curriculumAnatomy,
+    game: curriculumGame,
   },
   kernelHome,
   sensing: () => sensingBusDeps,

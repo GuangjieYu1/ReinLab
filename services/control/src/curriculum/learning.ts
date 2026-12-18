@@ -43,7 +43,70 @@ import {
   type SyllabusEntry,
   type TranscriptEntry,
   type TutorTurn,
+  type TutorWhiteboardSpec,
 } from "./types";
+import {
+  TUTOR_WHITEBOARD_PROMPT,
+  extractStreamingWhiteboard,
+  extractTutorWhiteboard,
+  normalizeWhiteboardSpec,
+} from "./whiteboard";
+import { lensSpecOf, type BackgroundProfiler } from "./profiler";
+import {
+  BEHAVIOR_KINDS,
+  applyBehaviorEvent,
+  behaviorOf,
+  classifyUserTurn,
+  directorPromptBlock,
+  lastAssistantContent,
+  observeTurn,
+  planNudge,
+  planTeaching,
+} from "./director";
+import { masteryOf } from "./scaffolding";
+import {
+  emptyIntake,
+  normalizeIntake,
+  type BehaviorEvent,
+  type IntakeMode,
+  type LearnerIntake,
+  type LearningBehavior,
+  type TeachingNote,
+} from "./types";
+
+/** 把 01 顾问画像压成一段给下游 prompt 用的文字。 */
+export function intakeBrief(intake: LearnerIntake | undefined): string {
+  if (!intake) return "（未做学习者访谈）";
+  const probes = intake.probes
+    .map((p) => `「${p.q}」→ ${p.verdict === "solid" ? "能说清" : p.verdict === "shaky" ? "大概知道" : "不会"}`)
+    .join("；");
+  return [
+    intake.motivation && `动机：${intake.motivation}`,
+    intake.currentLevel && `现在：${intake.currentLevel}`,
+    intake.targetLevel && `目标：${intake.targetLevel}`,
+    intake.themeScope.length && `主题版图：${intake.themeScope.join(" / ")}`,
+    intake.timeBudget && `时间：${intake.timeBudget}`,
+    probes && `摸底：${probes}`,
+  ]
+    .filter(Boolean)
+    .join("\n") || "（访谈信息不足）";
+}
+
+/** 用摸底判读校准基础与难度档（不覆盖用户锁定的难度）。 */
+function calibrateFromIntake(profile: LearnerProfile, intake: LearnerIntake | undefined): void {
+  if (!intake) return;
+  if (intake.currentLevel) profile.priorSummary = text(`${intake.currentLevel}${intake.probes.length ? `（摸底：${intake.probes.map((p) => `${p.q.slice(0, 20)}=${p.verdict}`).join("，")}）` : ""}`, 400);
+  const v = intake.probes.map((p) => p.verdict);
+  if (!v.length) return;
+  const missing = v.filter((x) => x === "missing").length;
+  const solid = v.filter((x) => x === "solid").length;
+  if (missing > 0 && solid === 0) {
+    if (profile.priorLevel === "advanced" || profile.priorLevel === "intermediate") profile.priorLevel = "beginner";
+    if (!profile.difficultyLocked) profile.calibratedDifficulty = "L1";
+  } else if (solid === v.length && profile.calibratedDifficulty === "L1" && profile.priorLevel !== "zero") {
+    if (!profile.difficultyLocked) profile.calibratedDifficulty = "L2";
+  }
+}
 
 const DIFF_LABELS: Record<Difficulty, string> = {
   L1: "L1 · 概念直觉与工具入门（严禁超纲证明）",
@@ -96,16 +159,28 @@ const TUTOR_PERSONAS: Record<
   },
 };
 
-const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「目标澄清」研究员，帮助用户把一个想学的学科/技能澄清为可执行的检索契约，用于后续去名校公开课、教材、视频、GitHub 仓库里检索权威材料，并搭建大学级系统课程。
-规则：
-- 每轮最多追问 2 个关键问题（目标用途、现有基础、可投入时间、偏好材料、考核期望等），问题具体、可直接回答，给出 2–4 个示例选项。
-- 每轮都基于全部已知信息更新检索契约；不知道的字段留空字符串或空数组，不要编造用户没说过的偏好。
-- universities 填与该学科最相关的真实知名院校/公开课平台（如 MIT OCW、Stanford、Harvard、Yale、Cornell、CMU、Berkeley 等，按学科挑选）。
-- materialTypes 只能从 syllabus、textbook、video、github、corpus 中选。
-- queries 给 4–8 条英文为主的检索式（可含中文），面向课程大纲、讲义、经典教材、课程视频、实战仓库；不要带 site: 前缀。
-- 当目标、基础、约束都已明确时 ready=true，reply 里请用户确认或编辑契约后交给群研。
-- subject 给出简短凝练的中文课程名（2–18 字，如「数论」「古苏美尔语」「测度论概率与数理统计」）；若尚不明确可留空。
-只输出 JSON：{"subject":"","reply":"给用户的中文回复","contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"ready":false}`;
+const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「学习顾问」——一位教育心理学背景的老师。开课前你要真正了解这位学习者：想学什么、为什么学、现在在什么程度、想达到什么程度；同时产出一份可执行的检索契约，供后续检索名校公开课、教材、视频、GitHub 并搭建课程。了解不充分会导致后面课程难度失控，这是你最重要的职责。
+
+对话方式：
+- 每轮只问 1 个核心问题（最多附 1 个很轻的补充），语气温和、具体，像面对面聊天；reply 控制在 120 字内，不要连珠炮。
+- 每轮在 options 里给 2–4 个可直接点选的短回答（每条 ≤18 字），覆盖常见情况；用户也可以自己打字。
+- 不问空泛问题（如「你基础怎么样」），改问可观察的事实（如「矩阵乘法能手算吗？」「写过 Python 函数吗？」）。
+- 如果用户说的是一个「主题」而不是单一学科（如「想学 LLM」「想做量化交易」），帮他展开主题背后的学科版图（写入 intake.themeScope，如：线性代数 / 概率统计 / 深度学习基础 / Transformer / 训练与对齐 / 推理部署 / 应用开发），再请他选出最想要的部分或确认先后；他真正想学的可能比字面更宽或更窄。
+- 摸底：大致方向清楚后，挑最关键的 1 个先修点问一个随手能答的小问题（先说「答不上也没关系，只是看从哪里起步」）。下一轮根据他的回答在 intake.probe 里给出判读：solid（能说清）/ shaky（大概知道）/ missing（不会或没听过）。判读要诚实，不要给面子。
+- 目标要落到「学完能做什么」，如「能读懂 Transformer 论文并复现一个小模型」「能看懂研报里的利率传导分析」。
+
+两种开场（见上下文里的「开场方式」）：
+- explore（不太确定想学什么）：按 动机与场景 → 主题版图与取舍 → 现在能做到什么 + 1 个摸底小问 → 学完想做到什么 → 时间投入 的顺序推进，约 4–6 轮，不要跳步。
+- direct（很清楚要学什么）：少废话。第一轮同时确认「现在的程度」和「想达到的程度」（options 里给组合选项），第二轮 1 个摸底小问，然后就可以 ready；总共不超过 3 轮。用户要求跳过摸底时尊重他。
+
+契约与画像：
+- 每轮都基于全部已知信息更新 contract 与 intake；不知道的留空，绝不编造用户没说过的信息。
+- contract.baseline 用一两句话写清当前程度（含摸底判读）；contract.goal 写清动机 + 学完能做什么 + 主题范围。
+- universities 填与该学科最相关的真实知名院校/公开课平台；materialTypes 只能从 syllabus、textbook、video、github、corpus 中选；queries 给 4–8 条英文为主的检索式，不要带 site: 前缀；主题式学习时检索式要覆盖用户选中的子领域，并匹配他的起步程度（零基础就搜入门课，不要搜研究生课）。
+- ready=true 的条件：已知动机或目标、当前程度、目标程度，且 explore 模式下至少完成 1 个摸底判读。ready 时 reply 用 3–4 行总结你对他的理解（想学什么 / 为什么 / 从哪起步 / 到哪为止），请他确认或在左侧契约单修改后签发，options 给「就这样，签发」之类。
+- subject 给出简短凝炼的中文课程名（2–18 字）；主题式学习用主题名（如「大语言模型全栈技术」）；尚不明确可留空。
+只输出 JSON：{"subject":"","reply":"","options":[],"contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"intake":{"motivation":"","currentLevel":"","targetLevel":"","themeScope":[],"timeBudget":"","probe":null},"ready":false}
+其中 probe 为 null 或 {"q":"上一轮你问的摸底题","a":"用户回答要点","verdict":"solid|shaky|missing"}。`;
 
 const MAP_SYSTEM = `你是 ReinLab 课程总设计师。基于用户已确认的名校大纲、保留材料池和用户基础，聚合生成一张「专属技能地图」。
 要求：
@@ -153,6 +228,8 @@ const GRADE_SYSTEM = `你是 ReinLab 独立验收考官（Critic），按透明 
 export interface CurriculumLearningOptions {
   store: CurriculumStore;
   models: ModelService;
+  /** 可选：Hermes 式后台静默侧写器；在伴学与考卷提交后异步提炼认知侧写。 */
+  profiler?: BackgroundProfiler;
   now?: () => Date;
   /** 当新课程从空标题推断出明确学科名时，同步回写 ReinLab 档案标题（仅覆盖占位标题）。 */
   onSubjectResolved?: (
@@ -162,8 +239,11 @@ export interface CurriculumLearningOptions {
   ) => Promise<void>;
 }
 
-const isPlaceholderSubject = (value: string): boolean =>
-  !value.trim() || /^未命名(?:学习|课程|档案)/.test(value.trim());
+const VAGUE_SUBJECT_RE = /^(?:什么|啥|东西|点东西|一点东西|不知道|不确定|还没想好|随便|看看)$/;
+const isPlaceholderSubject = (value: string): boolean => {
+  const s = value.trim();
+  return !s || /^未命名(?:学习|课程|档案)/.test(s) || VAGUE_SUBJECT_RE.test(s);
+};
 
 function inferSubjectFromText(
   candidate: unknown,
@@ -177,8 +257,9 @@ function inferSubjectFromText(
     /(?:想(?:系统)?学(?:习)?|系统学习|学习主题[：:])\s*[「《"']?([^，。,.!！?？\n」》"']{2,22})/,
   );
   if (m && m[1]) {
-    const cleaned = m[1].replace(/^(?:一下|一门|关于)/, "").trim();
-    if (cleaned.length >= 2) return cleaned;
+    const cleaned = m[1].replace(/^(?:一下|一门|关于|具体)/, "").trim();
+    if (cleaned.length >= 2 && !isPlaceholderSubject(cleaned) && !/[什么啥哪]/.test(cleaned))
+      return cleaned;
   }
   return "";
 }
@@ -218,10 +299,93 @@ export interface TutorInput {
   message?: unknown;
   mode?: unknown;
   persona?: unknown;
+  /** 用户用 /白板 明确要求画图。 */
+  forceWhiteboard?: unknown;
   lessonNo?: unknown;
   slidePage?: unknown;
   selectedQuote?: unknown;
+  /** 当前已打开的白板摘要（用户点「按当前白板追问」时传入）。 */
+  boardContext?: unknown;
   opId?: unknown;
+}
+
+export type TutorStreamEvent =
+  | { type: "prose"; text: string }
+  | { type: "wb_start"; title: string; reason: string }
+  | { type: "wb_patch"; whiteboard: TutorWhiteboardSpec };
+
+export type TutorAction =
+  | { type: "open_anatomy"; concept: string; reason?: string }
+  | { type: "open_game"; concept?: string; reason?: string }
+  | { type: "suggest_anatomy"; concept: string; reason: string }
+  | { type: "suggest_game"; concept?: string; reason: string }
+  | { type: "goto_page"; page: number; reason?: string };
+
+const TUTOR_ACTION_PROMPT = `
+工作台动作能力（按需使用，不要每轮都输出）：
+你除了文字与白板外，还直接连接了工作台的 3 个实机动作，可在回复最末尾附带一个 \`\`\`TOOL_ACTION_JSON ... \`\`\` 块执行：
+1. 若用户明确要求「做一台原理机 / 看看参数联动模型」→ \`{"type":"open_anatomy","concept":"具体概念","reason":"一句话原因"}\`；
+2. 若用户明确要求「玩一局实战关卡 / 考前闯关」→ \`{"type":"open_game","concept":"可选聚焦点","reason":"一句话原因"}\`；
+3. 若用户明确要求「跳到第 N 页 / 带我看第 N 页幻灯片」（或你想直接带他翻回本节第 N 页核对）→ \`{"type":"goto_page","page":3,"reason":"一句话原因"}\`（page 为从 1 开始的页码）；
+4. 若用户没明说，但你判断这个问题极适合做一台原理机或去闯关，可用 \`suggest_anatomy\` / \`suggest_game\` 给出温和推荐卡片，不要强行打断。
+不需要动作时，完全不要输出 TOOL_ACTION_JSON 块。`;
+
+export function stripStreamingActionBlock(textIn: string): string {
+  const s = String(textIn || "");
+  const idx = s.search(/```(?:TOOL_ACTION_JSON|tool_action_json)\b/);
+  if (idx >= 0) return s.slice(0, idx).trimEnd();
+  return s.replace(/```(?:T|TO|TOO|TOOL|TOOL_|TOOL_A[\w]*)?$/i, "").trimEnd();
+}
+
+export function extractTutorAction(rawReply: string): {
+  reply: string;
+  action: TutorAction | null;
+} {
+  const src = String(rawReply || "");
+  const re = /```(?:TOOL_ACTION_JSON|tool_action_json)\s*([\s\S]*?)```/i;
+  const m = src.match(re);
+  if (!m) return { reply: src.trim(), action: null };
+  const reply = src.replace(re, "").trim();
+  try {
+    const obj = JSON.parse(m[1].trim());
+    if (!isRecord(obj)) return { reply, action: null };
+    const type = text(obj.type, 30);
+    const concept = text(obj.concept, 120);
+    const reason = text(obj.reason, 120);
+    if (type === "open_anatomy" && concept)
+      return { reply, action: { type, concept, ...(reason ? { reason } : {}) } };
+    if (type === "open_game")
+      return { reply, action: { type, ...(concept ? { concept } : {}), ...(reason ? { reason } : {}) } };
+    if (type === "suggest_anatomy" && concept)
+      return { reply, action: { type, concept, reason: reason || "做成可拨动的原理机更直观。" } };
+    if (type === "suggest_game")
+      return { reply, action: { type, ...(concept ? { concept } : {}), reason: reason || "去实战关卡亲手把规则跑一遍？" } };
+    if (type === "goto_page") {
+      const page = Math.round(Number(obj.page));
+      if (Number.isFinite(page) && page >= 1 && page <= 30)
+        return { reply, action: { type, page, ...(reason ? { reason } : {}) } };
+    }
+  } catch {
+    /* ignore malformed tool action */
+  }
+  return { reply, action: null };
+}
+
+function nodeAnchorsBrief(node: CurriculumNode): string {
+  const pack = node.anchors;
+  if (!pack) return "";
+  const parts: string[] = [];
+  for (const tb of (pack.textbookAnchors ?? []).slice(0, 2)) {
+    const pg = tb.pageRange ? `P.${tb.pageRange[0]}-${tb.pageRange[1]}` : "书摘";
+    parts.push(`[${tb.materialId} · ${pg}] 《${tb.sourceTitle}》${tb.sectionTitle ? `(${tb.sectionTitle})` : ""}：\n${text(tb.verbatimExcerpt, 700)}`);
+  }
+  for (const rp of (pack.repoAnchors ?? []).slice(0, 1)) {
+    parts.push(`[${rp.materialId} · ${rp.filePath}:L${rp.lineRange[0]}-${rp.lineRange[1]}] 原始代码：\n${text(rp.verbatimCode, 700)}`);
+  }
+  for (const vd of (pack.videoAnchors ?? []).slice(0, 1)) {
+    parts.push(`[${vd.materialId} · ${vd.startSec}s-${vd.endSec}s] 视频摘录：${text(vd.transcriptSnippet || vd.keyTakeaway, 400)}`);
+  }
+  return parts.join("\n\n");
 }
 
 export interface TutorResult {
@@ -229,9 +393,15 @@ export interface TutorResult {
   mode: string;
   persona: PreferredStyle;
   citedMaterials: string[];
+  /** 导师自主决定拉起的实时白板（简单问答为 null）。 */
+  whiteboard?: TutorWhiteboardSpec | null;
   autoCheckpoint: Checkpoint | null;
   usage: ModelUsage;
   replayed?: boolean;
+  /** 教学导演本轮教法。 */
+  teaching?: TeachingNote | null;
+  /** 导师主动发起的工作台实机动作（如打开原理机/闯关/跳转幻灯片页）。 */
+  action?: TutorAction | null;
   project: CurriculumPublicView;
 }
 
@@ -246,6 +416,8 @@ export interface ProfileInput {
   removeMastered?: unknown;
   addBlindSpot?: unknown;
   removeBlindSpot?: unknown;
+  removeCognitiveStyle?: unknown;
+  removeInsight?: unknown;
 }
 
 export interface CheckpointInput {
@@ -381,10 +553,13 @@ function examContext(project: CurriculumProject, node: CurriculumNode): string {
   return `学习主题：${project.subject}
 学习者侧写（脱敏能力定级，不含伴学对话）：
 - 基础：${profile.priorSummary || project.searchContract.background || "未说明"}（等级：${profile.priorLevel}）
+${project.intake ? `- 开课摸底画像：${intakeBrief(project.intake).replace(/\n/g, "；")}` : ""}
 - 立项目标与深度：${project.searchContract.goal || "未说明"} ｜ 深度标尺：${profile.targetDepth}
 - 校准难度档：${DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty}
+- 本单元当前掌握度估计：${Math.round(masteryOf(profile.bktMastery, node.id) * 100)}%
 - 已掌握概念：${profile.masteredConcepts.slice(-10).join("、") || "（暂无）"}
 - 历史盲区：${profile.recurringBlindSpots.slice(-8).join("、") || "（暂无）"}
+${profile.behavior?.games?.lastViolation ? `- 实战闯关近期踩坑规则：${profile.behavior.games.lastViolation}` : ""}
 ${profile.manualNote ? `- 用户自述补充：${profile.manualNote}` : ""}
 - 本单元实际已生成/在读微课：${studiedLessons.length}/${(node.lessons ?? []).length || 12} 节（${studiedLessons.map((lesson) => `${lesson.no}《${lesson.title}》`).join("、") || "尚未生成微课"}）
 ${prevAttempts.length ? `- 本单元过往考核轨迹：${prevAttempts.map((attempt, index) => `第${index + 1}次 ${Math.round((attempt.ratio || 0) * 100)}%`).join(" → ")}` : ""}
@@ -566,7 +741,9 @@ export function extractPdfText(buffer: Buffer): {
 export class CurriculumLearningService {
   private readonly store: CurriculumStore;
   private readonly models: ModelService;
+  private readonly profiler?: BackgroundProfiler;
   private readonly onSubjectResolved?: CurriculumLearningOptions["onSubjectResolved"];
+  private readonly now: () => Date;
 
   constructor(options: CurriculumLearningOptions) {
     if (!options?.store || !options?.models)
@@ -577,11 +754,26 @@ export class CurriculumLearningService {
       );
     this.store = options.store;
     this.models = options.models;
+    this.profiler = options.profiler;
     this.onSubjectResolved = options.onSubjectResolved;
+    this.now = options.now ?? (() => new Date());
   }
 
   private view(project: CurriculumProject): CurriculumPublicView {
-    return toPublicView(project);
+    const out = toPublicView(project);
+    if (!out.learnerProfile.disciplineLens) {
+      const lens = lensSpecOf(project);
+      out.learnerProfile = {
+        ...out.learnerProfile,
+        disciplineLens: {
+          id: lens.id,
+          label: lens.label,
+          shortBadge: lens.shortBadge,
+          focus: lens.focus,
+        },
+      };
+    }
+    return out;
   }
 
   private async idempotent<T>(
@@ -609,37 +801,79 @@ export class CurriculumLearningService {
     dossierId: string,
     message: unknown,
     idempotencyKey?: string,
+    entryMode?: unknown,
   ): Promise<ClarifyResult> {
     return this.idempotent(accountId, dossierId, "clarify", idempotencyKey, async () => {
       const base = await this.store.read(accountId, dossierId);
       const userText = text(message, 4_000);
+      const intake0 = normalizeIntake(base.intake ?? emptyIntake());
+      const requestedMode: IntakeMode | null =
+        entryMode === "explore" || entryMode === "direct" ? entryMode : null;
+      const mode = intake0.mode ?? requestedMode;
       const history = base.clarify.messages
+        .filter((entry) => entry.content && entry.content !== "（模型未给出回复文本）")
         .slice(-16)
         .map((entry) => ({ role: entry.role, content: entry.content }));
-      const context = `学习主题：${base.subject}\n当前检索契约（可能已被用户手工编辑，以此为准）：${JSON.stringify(
+      const context = `开场方式：${mode ?? "未选（按 explore 处理）"}\n学习主题：${base.subject}\n已知学习者画像：${JSON.stringify({ ...intake0, mode })}\n当前检索契约（可能已被用户手工编辑，以此为准）：${JSON.stringify(
         base.searchContract,
       )}`;
       const messages = [
         { role: "user" as const, content: context },
-        { role: "assistant" as const, content: "收到，我会基于这些信息继续澄清。" },
+        { role: "assistant" as const, content: "收到，我会基于这些信息继续了解你。" },
         ...history,
       ];
       if (userText) messages.push({ role: "user" as const, content: userText });
       else
         messages.push({
           role: "user" as const,
-          content: `我想系统学习「${base.subject}」，请开始澄清。`,
+          content:
+            mode === "direct"
+              ? `我很清楚要学什么：${base.subject || "（还没写）"}。`
+              : "我还不太确定具体想学什么，想请你帮我理一理。",
         });
-      const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
+      const pickReply = (obj: Record<string, unknown>): string =>
+        text(obj.reply, 4_000) ||
+        text(obj.message, 4_000) ||
+        text(obj.response, 4_000) ||
+        text(obj.question, 4_000);
+      let result = await this.models.callLLM<Record<string, unknown>>(accountId, {
         system: CLARIFY_SYSTEM,
         messages,
         json: true,
         temperature: 0.5,
-        maxTokens: 1_400,
+        maxTokens: 1_600,
         purpose: "clarify",
       });
-      const content = result.content;
-      const reply = text(content.reply, 4_000) || "（模型未给出回复文本）";
+      let content = isRecord(result.content) ? result.content : {};
+      let reply = pickReply(content);
+      // 某些轻量模型偶发吐出缺 reply 字段的半截 JSON：自动静默重试 1 次，绝不把空回复落盘污染对话。
+      if (!reply) {
+        result = await this.models.callLLM<Record<string, unknown>>(accountId, {
+          system: CLARIFY_SYSTEM,
+          messages: [
+            ...messages,
+            {
+              role: "user" as const,
+              content:
+                "请务必按 JSON 格式输出，其中 reply 字段必须包含一句具体的中文回复与下一个核心问题，options 给 2–4 个短选项。",
+            },
+          ],
+          json: true,
+          temperature: 0.35,
+          maxTokens: 1_600,
+          purpose: "clarify-retry",
+        });
+        content = isRecord(result.content) ? result.content : {};
+        reply = pickReply(content);
+      }
+      if (!reply) {
+        throw new ApiFailure(
+          "CLARIFY_EMPTY_REPLY",
+          502,
+          "顾问这一轮没有返回有效文本，请直接再发一次重试。",
+        );
+      }
+      const options = stringList(content.options, 4, 40);
       let resolvedSubject = "";
       const project = await this.store.mutate(accountId, dossierId, (current) => {
         if (current.revision !== base.revision)
@@ -659,14 +893,47 @@ export class CurriculumLearningService {
           content: reply,
           at: nowIso(),
           usage: result.usage,
+          ...(options.length ? { options } : {}),
         });
         if (isRecord(content.contract)) {
-          const contract = normalizeSearchContract(content.contract);
-          contract.materialTypes = contract.materialTypes.filter((type) =>
+          const incoming = normalizeSearchContract(content.contract);
+          const prev = current.searchContract;
+          const merged = normalizeSearchContract({
+            depth: incoming.depth || prev.depth,
+            pathBias: incoming.pathBias || prev.pathBias,
+            goal: incoming.goal || prev.goal,
+            background: incoming.background || prev.background,
+            constraints: incoming.constraints || prev.constraints,
+            targetUniversities: incoming.targetUniversities.length
+              ? incoming.targetUniversities
+              : prev.targetUniversities,
+            materialTypes: incoming.materialTypes.length
+              ? incoming.materialTypes
+              : prev.materialTypes,
+            queries: incoming.queries.length ? incoming.queries : prev.queries,
+          });
+          merged.materialTypes = merged.materialTypes.filter((type) =>
             MATERIAL_TYPES.includes(type),
           );
-          current.searchContract = contract;
+          current.searchContract = merged;
         }
+        const intake = normalizeIntake(current.intake ?? intake0);
+        intake.mode = intake.mode ?? mode;
+        const patch = isRecord(content.intake) ? content.intake : {};
+        for (const key of ["motivation", "currentLevel", "targetLevel", "timeBudget"] as const) {
+          const value = text(patch[key], 400);
+          if (value) intake[key] = value;
+        }
+        const scope = stringList(patch.themeScope, 12, 60);
+        if (scope.length) intake.themeScope = scope;
+        if (isRecord(patch.probe) && text(patch.probe.q, 240)) {
+          const probe = normalizeIntake({ probes: [patch.probe] }).probes[0];
+          if (probe) {
+            intake.probes = [...intake.probes.filter((p) => p.q !== probe.q), probe].slice(-6);
+          }
+        }
+        intake.updatedAt = nowIso();
+        current.intake = intake;
         if (isPlaceholderSubject(current.subject)) {
           const inferred = inferSubjectFromText(
             content.subject,
@@ -678,7 +945,10 @@ export class CurriculumLearningService {
             resolvedSubject = inferred;
           }
         }
-        current.clarify.ready = !!content.ready;
+        // 不知道「现在在哪」就不放行：这是后面难度失控的根源。
+        const knowsLevel = !!(intake.currentLevel || current.searchContract.background);
+        current.clarify.ready = !!content.ready && knowsLevel;
+        if (current.clarify.ready) calibrateFromIntake(ensureLearnerProfile(current), intake);
         current.updatedAt = nowIso();
       });
       if (resolvedSubject && this.onSubjectResolved) {
@@ -727,6 +997,7 @@ export class CurriculumLearningService {
         profile.targetDepth = inferred.targetDepth;
         if (!profile.difficultyLocked)
           profile.calibratedDifficulty = inferred.calibratedDifficulty;
+        calibrateFromIntake(profile, current.intake);
         profile.updatedAt = nowIso();
         if (input.confirm) {
           if (!contract.goal || !contract.queries.length)
@@ -934,7 +1205,7 @@ export class CurriculumLearningService {
         messages: [
           {
             role: "user",
-            content: `学习主题：${base.subject}\n检索契约：${JSON.stringify(
+            content: `学习主题：${base.subject}\n学习者画像（单元起点与坡度必须匹配；摸底为「不会」的先修要在 U1 补上）：\n${intakeBrief(base.intake)}\n检索契约：${JSON.stringify(
               base.searchContract,
             )}\n\n名校大纲：\n${
               base.syllabi
@@ -1053,6 +1324,7 @@ export class CurriculumLearningService {
             `单元绑定的材料不存在：${missing.join("、")}。请重新生成地图或补回材料。`,
           );
         const { bound, uploads } = boundMaterials(base, node);
+        const profile = ensureLearnerProfile(base);
         const basePlanAt = node.lessonPlan?.at ?? "";
         const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
           system: PLAN_SYSTEM,
@@ -1065,7 +1337,11 @@ export class CurriculumLearningService {
               role: "user",
               content: `学习主题：${base.subject}\n学习者基础：${
                 base.searchContract.background || "未说明"
-              }\n约束：${base.searchContract.constraints || "未说明"}\n单元 ${
+              }\n校准难度档：${DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty}\n${
+                base.intake ? `开课访谈画像（微课坡度与先修补课必须对齐）：\n${intakeBrief(base.intake)}\n` : ""
+              }${
+                profile.recurringBlindSpots.length ? `近期高频卡点：${profile.recurringBlindSpots.slice(-6).join("、")}\n` : ""
+              }约束：${base.searchContract.constraints || "未说明"}\n单元 ${
                 node.id
               }《${node.title}》：${node.summary}\n单元目标：\n${node.objectives
                 .map((objective, index) => `${index + 1}. ${objective}`)
@@ -1196,6 +1472,7 @@ export class CurriculumLearningService {
     dossierId: string,
     nodeId: string,
     input: TutorInput,
+    options?: { onStream?: (event: TutorStreamEvent) => void; signal?: AbortSignal },
   ): Promise<TutorResult> {
     const opId = text(input.opId, 120);
     return this.idempotent(
@@ -1215,14 +1492,11 @@ export class CurriculumLearningService {
         if (!message)
           throw new ApiFailure("EMPTY_MESSAGE", 400, "请输入问题。");
         const profile = ensureLearnerProfile(base);
-        const mode = text(input.mode, 20) in TUTOR_MODES ? text(input.mode, 20) : "read";
-        const requestedPersona = text(input.persona, 20) as PreferredStyle;
-        const personaKey: PreferredStyle = TUTOR_PERSONAS[requestedPersona]
-          ? requestedPersona
-          : TUTOR_PERSONAS[profile.preferredStyle]
-            ? profile.preferredStyle
-            : "platonic";
-        const persona = TUTOR_PERSONAS[personaKey];
+        const rawMode = text(input.mode, 20);
+        const rawPersona = text(input.persona, 20) as PreferredStyle;
+        const nodeTurns = base.tutor[node.id] ?? [];
+        const sig = classifyUserTurn(message, lastAssistantContent(nodeTurns));
+        const observed = observeTurn(profile, node.id, sig, nowIso());
         const { bound, uploads } = boundMaterials(base, node);
         const lessonNo = input.lessonNo
           ? String(text(input.lessonNo, 8)).padStart(2, "0")
@@ -1234,19 +1508,47 @@ export class CurriculumLearningService {
             ? Number(input.slidePage)
             : null;
         const selectedQuote = text(input.selectedQuote, 400);
+        const boardContext = text(input.boardContext, 1_200);
         const lesson = lessonNo
           ? (node.lessons ?? []).find((item) => item.no === lessonNo) ?? null
           : null;
+        const lens = lensSpecOf(base);
+        const teaching = planTeaching({
+          sig,
+          hintLevel: observed.hintLevel,
+          mastery: observed.mastery,
+          priorLevel: profile.priorLevel,
+          behavior: observed.behavior,
+          override: {
+            ...(TUTOR_PERSONAS[rawPersona] ? { persona: rawPersona } : {}),
+            ...(rawMode && rawMode in TUTOR_MODES ? { mode: rawMode } : {}),
+            ...(input.forceWhiteboard === true ? { forceWhiteboard: true } : {}),
+          },
+          hasHistory: nodeTurns.length > 0,
+          anatomyCount: (base.anatomies?.[node.id] ?? []).length,
+          gameCount: (base.games?.[node.id] ?? []).length,
+          concept: (selectedQuote || lesson?.title || node.title).slice(0, 80),
+        });
+        const mode = teaching.mode in TUTOR_MODES ? teaching.mode : "read";
+        const personaKey: PreferredStyle = TUTOR_PERSONAS[teaching.persona] ? teaching.persona : "platonic";
+        const persona = TUTOR_PERSONAS[personaKey];
         const system = `你是 ReinLab 的 DeepTutor 伴学导师，陪学习者学习「${base.subject}」单元 ${node.id}《${node.title}》。
+${lens.professorRule}
 ${persona.rule}
 
-当前学习者侧写（务必据此校准深浅，绝不讲超纲废话）：
+${directorPromptBlock(teaching)}
+
+当前学习者动态侧写（Hermes 后台持续提炼，务必据此校准深浅与直觉通道，绝不讲超纲废话）：
 - 基础：${profile.priorSummary || base.searchContract.background || "未说明"}
+- 开课访谈：${intakeBrief(base.intake).replace(/\n/g, "；")}
 - 深度目标：${profile.targetDepth} · 当前校准难度：${
           DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty
         }
+- 认知偏好：${(profile.cognitiveStyle ?? []).join("、") || "（持续观察中）"}
 - 已掌握概念：${profile.masteredConcepts.slice(-8).join("、") || "（暂无）"}
 - 近期卡点：${profile.recurringBlindSpots.slice(-6).join("、") || "（暂无）"}
+${(profile.recentInsights ?? []).length ? `- 近期关键突破：${profile.recentInsights!.slice(-3).join("；")}` : ""}
+${profile.profilerNote ? `- 后台侧写建议：${profile.profilerNote}` : ""}
 
 单元目标：\n${node.objectives
           .map((objective, index) => `${index + 1}. ${objective}`)
@@ -1258,6 +1560,7 @@ ${
       }，要点：${lesson.points.join("；")}；锚点：${lesson.anchor}`
     : ""
 }
+${boardContext ? `当前屏幕白板状态（可在此基础上更新重画，也可仅用文字回答）：\n${boardContext}` : ""}
 本轮辅助模式：${TUTOR_MODES[mode]}
 材料（只能据此和公认学科知识讲解；引用时直接写 \`[M01]\` 这类真实材料编号；未覆盖处明说「通用学科补充」）：
 ${bound.map((material) => materialBrief(material, 3_000)).join("\n") || "（单元未绑定材料）"}
@@ -1268,24 +1571,80 @@ ${
         .join("\n")}`
     : ""
 }
+${(() => {
+  const ab = nodeAnchorsBrief(node);
+  return ab ? `\n本单元已核验真实原书/代码锚点（可直接引用页码、原文与行号）：\n${ab}` : "";
+})()}
 
 排版纪律：
 - 数学公式务必使用标准 LaTeX：行内用 \`$...$\`，独立公式用 \`$$...$$\`；
 - 代码使用带语言标记的围栏代码块（如 \`\`\`python）；
 - 对比信息可用标准 Markdown 表格；小众文字/古文字/音标保持原样 Unicode；
-- 不要泄露考核题，也不要替用户完成验收。`;
+- 不要泄露考核题，也不要替用户完成验收。
+${TUTOR_WHITEBOARD_PROMPT}
+${TUTOR_ACTION_PROMPT}`;
         const history = (base.tutor[node.id] ?? [])
           .slice(-10)
           .map((turn) => ({ role: turn.role, content: turn.content }));
+        const streamBoardId = `wb-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+        const onStream = options?.onStream;
+        let streamedRaw = "";
+        let lastProse = "";
+        let emittedWbStart = false;
+        let lastWbSig = "";
+        const handleDelta = onStream
+          ? (delta: string) => {
+              streamedRaw += delta;
+              const snap = extractStreamingWhiteboard(streamedRaw, streamBoardId);
+              const cleanProse = stripStreamingActionBlock(snap.prose);
+              if (cleanProse !== lastProse) {
+                lastProse = cleanProse;
+                onStream({ type: "prose", text: cleanProse });
+              }
+              if (snap.boardStarted && !emittedWbStart) {
+                emittedWbStart = true;
+                onStream({
+                  type: "wb_start",
+                  title: snap.spec?.title || "导师正在绘制白板…",
+                  reason: snap.spec?.reason || "边讲边画梳理当前概念结构",
+                });
+              }
+              if (snap.spec) {
+                const sig = `${snap.spec.title}|${snap.spec.nodes.length}|${snap.spec.edges.length}`;
+                if (sig !== lastWbSig) {
+                  lastWbSig = sig;
+                  onStream({ type: "wb_patch", whiteboard: snap.spec });
+                }
+              }
+            }
+          : undefined;
         const result = await this.models.callLLM<unknown>(accountId, {
           system,
           messages: [...history, { role: "user", content: message }],
           temperature: 0.45,
-          maxTokens: 1_200,
+          maxTokens: 1_800,
+          preferStrong: true,
+          ...(handleDelta ? { onDelta: handleDelta } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
           purpose: `tutor:${node.id}:${personaKey}:${mode}`,
         });
-        const reply =
+        const rawReply =
           typeof result.content === "string" ? result.content : String(result.content ?? "");
+        const at = nowIso();
+        const extracted = extractTutorWhiteboard(rawReply, at);
+        const actionParsed = extractTutorAction(extracted.reply);
+        const reply = actionParsed.reply;
+        const action = actionParsed.action;
+        if (action && (action.type === "suggest_anatomy" || action.type === "suggest_game") && !teaching.suggest) {
+          teaching.suggest = {
+            tool: action.type === "suggest_anatomy" ? "anatomy" : "game",
+            concept: action.concept || (selectedQuote || lesson?.title || node.title).slice(0, 80),
+            reason: action.reason,
+          };
+        }
+        const whiteboard = extracted.whiteboard
+          ? { ...extracted.whiteboard, id: streamBoardId }
+          : null;
         const citedMaterials = [
           ...new Set(
             (reply.match(/\b[MU]\d{2}\b/g) ?? []).filter((id) =>
@@ -1293,7 +1652,6 @@ ${
             ),
           ),
         ];
-        const at = nowIso();
         const entry: TranscriptEntry = {
           ...(opId ? { opId } : {}),
           ts: at,
@@ -1307,6 +1665,7 @@ ${
           userMsg: message,
           aiReply: reply,
           citedMaterials,
+          ...(whiteboard ? { whiteboard } : {}),
           usage: result.usage,
         };
         // 先落 JSONL：即使随后项目正文回写失败，同一 opId 重试也能据此补齐，不再重复计费。
@@ -1336,11 +1695,25 @@ ${
               lessonNo,
               slidePage,
               citedMaterials,
+              ...(whiteboard ? { whiteboard } : {}),
+              teaching,
               at,
               usage: result.usage,
             } satisfies TutorTurn);
             if (log.length > 80) log.splice(0, log.length - 80);
-            currentProfile.preferredStyle = personaKey;
+            const behavior: LearningBehavior = observed.behavior;
+            behavior.lastTool = whiteboard ? "whiteboard" : "";
+            if (whiteboard) behavior.tools.whiteboard.offered += 1;
+            if (teaching.suggest) behavior.tools[teaching.suggest.tool].offered += 1;
+            currentProfile.behavior = behavior;
+            currentProfile.bktMastery = { ...(currentProfile.bktMastery || {}), [nodeId]: observed.mastery };
+            currentProfile.hintLevelByNode = { ...(currentProfile.hintLevelByNode || {}), [nodeId]: teaching.hintLevel };
+            currentProfile.disciplineLens = {
+              id: lens.id,
+              label: lens.label,
+              shortBadge: lens.shortBadge,
+              focus: lens.focus,
+            };
             currentProfile.updatedAt = nowIso();
             const userTurns = log.filter((turn) => turn.role === "user").length;
             let autoCheckpoint: Checkpoint | null = null;
@@ -1361,17 +1734,96 @@ ${
             return { autoCheckpoint };
           },
         );
+        // 异步触发 Hermes 式后台静默侧写（不阻塞当前伴学返回）
+        this.profiler?.scheduleDistill(accountId, dossierId);
         return {
           reply,
           mode,
           persona: personaKey,
           citedMaterials,
+          whiteboard,
           autoCheckpoint: applied.result.autoCheckpoint,
           usage: result.usage,
+          teaching,
+          ...(action ? { action } : {}),
           project: this.view(applied.project),
         };
       },
     );
+  }
+
+  // ── 教学导演：学习行为信号与主动开口 ──
+
+  async recordSignals(
+    accountId: string,
+    dossierId: string,
+    events: unknown,
+  ): Promise<{ behavior: LearningBehavior | null; accepted: number }> {
+    const list = Array.isArray(events) ? events.filter(isRecord).slice(0, 40) : [];
+    let accepted = 0;
+    const project = await this.store.mutate(accountId, dossierId, (current) => {
+      const profile = ensureLearnerProfile(current);
+      const log = (current.behaviorLog ??= []);
+      for (const raw of list) {
+        const kind = text(raw.kind, 30) as BehaviorEvent["kind"];
+        const nodeId = text(raw.nodeId, 40);
+        if (!BEHAVIOR_KINDS.has(kind) || !nodeId) continue;
+        const tool = ["whiteboard", "anatomy", "game"].includes(String(raw.tool))
+          ? (raw.tool as BehaviorEvent["tool"])
+          : undefined;
+        const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : undefined);
+        const ev: BehaviorEvent = {
+          kind,
+          nodeId,
+          at: nowIso(),
+          ...(raw.lessonNo ? { lessonNo: text(raw.lessonNo, 8) } : {}),
+          ...(num(raw.page) !== undefined ? { page: Math.round(num(raw.page)!) } : {}),
+          ...(num(raw.sec) !== undefined ? { sec: Math.min(3_600, Math.max(0, num(raw.sec)!)) } : {}),
+          ...(tool ? { tool } : {}),
+          ...(raw.status === "win" || raw.status === "lose" ? { status: raw.status } : {}),
+          ...(num(raw.score) !== undefined ? { score: num(raw.score) } : {}),
+          ...(num(raw.maxScore) !== undefined ? { maxScore: num(raw.maxScore) } : {}),
+          ...(raw.detail ? { detail: text(raw.detail, 160) } : {}),
+        };
+        log.push(ev);
+        applyBehaviorEvent(profile, ev);
+        accepted += 1;
+      }
+      if (log.length > 300) log.splice(0, log.length - 300);
+    });
+    return { behavior: project.learnerProfile?.behavior ?? null, accepted };
+  }
+
+  async nudge(
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    input: { lessonNo?: unknown; page?: unknown; dwellSec?: unknown; pageTitle?: unknown },
+  ): Promise<{ speak: boolean; text: string; options: string[]; reason: string }> {
+    const base = await this.store.read(accountId, dossierId);
+    const node = findNode(base, nodeId);
+    const lessonNo = input.lessonNo ? String(text(input.lessonNo, 8)).padStart(2, "0") : "";
+    const lesson = lessonNo ? (node.lessons ?? []).find((l) => l.no === lessonNo) ?? null : null;
+    const profile = ensureLearnerProfile(base);
+    const decision = planNudge({
+      behavior: behaviorOf(profile, nowIso()),
+      dwellSec: Number(input.dwellSec) || 0,
+      now: this.now(),
+      pageTitle: text(input.pageTitle, 80),
+      points: lesson?.points ?? [],
+    });
+    if (decision.speak) {
+      await this.recordSignals(accountId, dossierId, [
+        {
+          kind: "nudge_shown",
+          nodeId,
+          lessonNo,
+          page: input.page,
+          sec: input.dwellSec,
+        },
+      ]);
+    }
+    return decision;
   }
 
   private async replayTutor(
@@ -1388,6 +1840,9 @@ ${
       : "platonic";
     const mode = typeof entry.mode === "string" ? entry.mode : "read";
     const at = typeof entry.ts === "string" ? entry.ts : nowIso();
+    const whiteboard = entry.whiteboard
+      ? normalizeWhiteboardSpec(entry.whiteboard, at)
+      : null;
     const project = await this.store.mutate(accountId, dossierId, (current) => {
       const target = findNode(current, nodeId);
       const log = (current.tutor[nodeId] ??= []);
@@ -1414,12 +1869,12 @@ ${
           citedMaterials: Array.isArray(entry.citedMaterials)
             ? entry.citedMaterials.map(String)
             : [],
+          ...(whiteboard ? { whiteboard } : {}),
           at,
           usage: (entry.usage as ModelUsage | null) ?? "unknown",
         } satisfies TutorTurn);
         if (log.length > 80) log.splice(0, log.length - 80);
         const profile = ensureLearnerProfile(current);
-        profile.preferredStyle = persona;
         profile.updatedAt = nowIso();
       }
       void target;
@@ -1431,6 +1886,7 @@ ${
       citedMaterials: Array.isArray(entry.citedMaterials)
         ? entry.citedMaterials.map(String)
         : [],
+      whiteboard,
       autoCheckpoint: null,
       usage: (entry.usage as ModelUsage | null) ?? "unknown",
       replayed: true,
@@ -1495,6 +1951,14 @@ ${
           if (typeof input.removeBlindSpot === "string")
             profile.recurringBlindSpots = profile.recurringBlindSpots.filter(
               (item) => item !== input.removeBlindSpot,
+            );
+          if (typeof input.removeCognitiveStyle === "string")
+            profile.cognitiveStyle = (profile.cognitiveStyle ?? []).filter(
+              (item) => item !== input.removeCognitiveStyle,
+            );
+          if (typeof input.removeInsight === "string")
+            profile.recentInsights = (profile.recentInsights ?? []).filter(
+              (item) => item !== input.removeInsight,
             );
           profile.updatedAt = nowIso();
         });
@@ -1807,6 +2271,13 @@ ${
               );
             liveExam.attempts.push(attempt);
             const profile = ensureLearnerProfile(current);
+            {
+              const prevP = masteryOf(profile.bktMastery, target.id);
+              profile.bktMastery = {
+                ...(profile.bktMastery || {}),
+                [target.id]: Math.min(0.99, Math.max(0.05, prevP * 0.4 + ratio * 0.6)),
+              };
+            }
             const allWeak = graded.flatMap((item) => item.weakPoints).slice(0, 6);
             const masteredAdd = passed
               ? [
@@ -1876,6 +2347,8 @@ ${
             } satisfies Omit<ExamSubmitResult, "project">;
           },
         );
+        // 考卷交卷后强制触发一次 Hermes 后台侧写，同步考场薄弱点与认知建议
+        this.profiler?.scheduleDistill(accountId, dossierId, { force: true });
         return {
           result: { ...applied.result, project: this.view(applied.project) },
           project: this.view(applied.project),

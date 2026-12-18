@@ -10,8 +10,10 @@
  */
 import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
+import type { AnchorService } from "./anchors";
 import type { CurriculumStore } from "./store";
 import {
+  ensureLearnerProfile,
   isRecord,
   nowIso,
   text,
@@ -19,9 +21,11 @@ import {
   type CurriculumNode,
   type CurriculumProject,
   type LessonGeneration,
+  type MaterialAnchorPack,
   type MaterialItem,
   type NodeLesson,
 } from "./types";
+import { intakeBrief } from "./learning";
 
 export const OPENMAIC_BASE_URL = "http://127.0.0.1:3000";
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
@@ -43,6 +47,8 @@ export type OpenmaicFetch = (
 
 export interface OpenmaicServiceOptions {
   store: CurriculumStore;
+  /** 可选：真实材料锚点抽取服务；缺手动书摘时自动把 PDF 教材章节 / GitHub 源码送进 OpenMAIC。 */
+  anchors?: AnchorService;
   /** 仅测试注入；生产固定 127.0.0.1:3000。 */
   baseUrl?: string;
   fetch?: OpenmaicFetch;
@@ -142,8 +148,28 @@ function materialExcerpts(node: CurriculumNode, materials: MaterialItem[]): stri
     .slice(0, 12_000);
 }
 
+/** 将抽取到的真实 PDF 章节与 GitHub 源码锚点压缩为 OpenMAIC pdfContent 文本。 */
+function anchorExcerpts(pack: MaterialAnchorPack | null | undefined): string {
+  if (!pack) return "";
+  const parts: string[] = [];
+  for (const tb of (pack.textbookAnchors ?? []).slice(0, 3)) {
+    const pages = tb.pageRange ? ` p.${tb.pageRange[0]}-${tb.pageRange[1]}` : "";
+    const sec = tb.sectionTitle ? ` · ${tb.sectionTitle}` : "";
+    parts.push(
+      `【教材锚点 ${tb.materialId} · ${tb.sourceTitle}${sec}${pages}】\n${(tb.verbatimExcerpt || "").slice(0, 3_600)}`,
+    );
+  }
+  for (const rp of (pack.repoAnchors ?? []).slice(0, 2)) {
+    parts.push(
+      `【代码锚点 ${rp.materialId} · ${rp.repo}/${rp.filePath} L${rp.lineRange[0]}-${rp.lineRange[1]}】\n${(rp.verbatimCode || "").slice(0, 2_000)}`,
+    );
+  }
+  return parts.join("\n\n").slice(0, 12_000);
+}
+
 export class OpenmaicService {
   private readonly store: CurriculumStore;
+  private readonly anchors?: AnchorService;
   private readonly baseUrl: string;
   private readonly fetchImpl: OpenmaicFetch;
   private readonly background: boolean;
@@ -163,6 +189,7 @@ export class OpenmaicService {
         "课程存储未注入。",
       );
     this.store = options.store;
+    this.anchors = options.anchors;
     const base = text(options.baseUrl, 300) || OPENMAIC_BASE_URL;
     let parsed: URL;
     try {
@@ -274,13 +301,32 @@ export class OpenmaicService {
       target.lesson.classroom = null;
     });
 
+    const profile = ensureLearnerProfile(project);
+    const learnerNote = [
+      `校准难度档：${profile.calibratedDifficulty}（目标深度：${profile.targetDepth}）`,
+      profile.priorSummary ? `基础：${profile.priorSummary}` : "",
+      profile.recurringBlindSpots.length
+        ? `近期卡点（讲解时重点拆慢并给反例）：${profile.recurringBlindSpots.slice(-5).join("、")}`
+        : "",
+      project.intake ? `开课画像：${intakeBrief(project.intake).replace(/\n/g, "；")}` : "",
+    ]
+      .filter(Boolean)
+      .join("；");
     const payload: Record<string, unknown> = {
-      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}）`,
+      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）`,
       enableTTS: false,
       enableImageGeneration: false,
       enableVideoGeneration: false,
     };
-    const excerpts = materialExcerpts(node, project.materials);
+    let excerpts = materialExcerpts(node, project.materials);
+    if (!excerpts && this.anchors) {
+      const pack =
+        node.anchors ??
+        (await this.anchors
+          .extractNodeAnchors(accountId, dossierId, nodeId)
+          .catch(() => null));
+      excerpts = anchorExcerpts(pack);
+    }
     if (excerpts) payload.pdfContent = { text: excerpts, images: [] };
 
     let response: OpenmaicResponse;

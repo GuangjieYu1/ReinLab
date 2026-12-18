@@ -3,8 +3,76 @@
 // ReinLab CURR Live Workbench Runtime — ported 1:1 from approved demos/curriculum-v3/app.js
 // Scoped strictly to rootEl (.curr-host), authenticated via LiveCurriculumAdapter, with full destroy() cleanup.
 
-import type { LiveCurriculumAdapter } from "../../../../data/curriculum-live";
+import type { AnatomyProgressInfo, GameProgressInfo, LiveCurriculumAdapter } from "../../../../data/curriculum-live";
 import type { ResumePoint } from "../../../dossier/adapter";
+
+export interface TutorWhiteboardNode {
+  id: string;
+  shape: 'rect' | 'ellipse' | 'diamond' | 'note' | 'text';
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color?: 'ink' | 'accent' | 'green' | 'blue' | 'red' | 'amber';
+  dashed?: boolean;
+}
+
+export interface TutorWhiteboardEdge {
+  from: string;
+  to: string;
+  label?: string;
+  color?: 'ink' | 'accent' | 'green' | 'blue' | 'red' | 'amber';
+  dashed?: boolean;
+}
+
+export interface TutorWhiteboardSpec {
+  id: string;
+  title: string;
+  reason: string;
+  caption?: string;
+  nodes: TutorWhiteboardNode[];
+  edges: TutorWhiteboardEdge[];
+  drawioXml?: string;
+  updatedAt: string;
+}
+
+export interface TutorAnatomyArtifact {
+  id: string;
+  title: string;
+  metaphor: string;
+  concept: string;
+  controlsHint: string;
+  html: string;
+  model: string;
+  createdAt: string;
+}
+
+export interface GameVerifyCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface TutorGameArtifact {
+  id: string;
+  title: string;
+  tagline: string;
+  mechanic: string;
+  objective: string;
+  focusConcept: string;
+  html: string;
+  verify: {
+    passed: boolean;
+    score: number;
+    total: number;
+    checks: GameVerifyCheck[];
+    repaired?: boolean;
+  };
+  model: string;
+  createdAt: string;
+}
 
 export interface CurriculumUiState {
   step: number;
@@ -18,6 +86,9 @@ export interface CurriculumUiState {
 export interface CurriculumRuntimeHandle {
   goStep: (step: number) => void;
   switchModel: (id: string) => void;
+  askFromWhiteboard: (prompt: string, boardContext?: string) => void;
+  buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => void;
+  buildGame: (focusConcept?: string, force?: boolean) => void;
   destroy: () => void;
 }
 
@@ -29,6 +100,29 @@ export interface CurriculumMountOptions {
   onPosition?: (p: ResumePoint) => void;
   onOpenResearch: (researchDossierId?: string) => void;
   onUiState?: (state: CurriculumUiState) => void;
+  onOpenWhiteboard?: (
+    spec: TutorWhiteboardSpec | null,
+    meta?: { streaming?: boolean },
+  ) => void;
+  onOpenAnatomy?: (
+    state: {
+      artifact: TutorAnatomyArtifact | null;
+      loading: boolean;
+      concept: string;
+      contextText?: string;
+      turnAt?: string;
+      progress?: AnatomyProgressInfo | null;
+    } | null,
+  ) => void;
+  onOpenGame?: (
+    state: {
+      artifact: TutorGameArtifact | null;
+      loading: boolean;
+      unitTitle: string;
+      focusConcept?: string;
+      progress?: GameProgressInfo | null;
+    } | null,
+  ) => void;
   onLoaded?: () => void;
   onError?: (msg: string) => void;
 }
@@ -44,6 +138,10 @@ export function mountCurriculumRuntime(rootEl: HTMLElement, opts: CurriculumMoun
     window.addEventListener(type, fn, options);
     cleanups.push(() => window.removeEventListener(type, fn, options));
   };
+  onWin('reinlab:katex-ready', () => {
+    if (destroyed || !S.project) return;
+    if (S.step === 4) { renderV04Stage(); renderTutorBody(); if (S.examOpen) renderExam(); }
+  });
 
 
 // ── 全局状态 ──────────────────────────────────────────────────────────────────
@@ -79,6 +177,8 @@ const S = {
   mapPreview: false,     // 03：纯 UI「预览 U1 通关态」（仅内存派生，不写数据）
   mapPreviewPid: null,   // 03：预览归属项目（换项目自动复位）
   mapRendered: null,     // 03：已入场动画过的项目（避免重复闪入）
+  slash: {},             // 04：/ 召唤的一次性指令 { mode, persona, whiteboard }
+  clarifyEntry: null,    // 01：explore | direct
 };
 
 // 伴学 UI 模式 → server TUTOR_MODES
@@ -228,14 +328,15 @@ function renderRichMd(text, opts = {}) {
     (a, pre, f, lang, code) => `${pre}${put('c', mdCodeHtml(code, lang))}`);
   s = s.replace(/`([^`\n]+)`/g, (a, c) => put('i', `<code>${esc(c)}</code>`));
   s = s.replace(/\\\$/g, () => put('i', '$'));
-  // 2) 公式：块级 $$…$$ / \[…\]，行内 \(…\) / $…$（避开货币与孤立美元）
+  // 2) 公式：块级 $$…$$ / \[…\]（兼容双反斜杠），行内 \(…\) / $…$（避开货币与孤立美元，兼容含反斜杠的 $ \cmd $）
   const blockTag = inlineMode ? 'span' : 'div';
-  s = s.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (a, x, y) => {
-    const ph = put('b', `<${blockTag} class="curr-math-block">${katexHtml(x ?? y, true)}</${blockTag}>`);
+  s = s.replace(/\$\$([\s\S]+?)\$\$|\\\\\[([\s\S]+?)\\\\\]|\\\[([\s\S]+?)\\\]/g, (a, x, y, z) => {
+    const ph = put('b', `<${blockTag} class="curr-math-block">${katexHtml(x ?? y ?? z, true)}</${blockTag}>`);
     return inlineMode ? ph : `\n${ph}\n`;
   });
-  s = s.replace(/\\\(([\s\S]+?)\\\)/g, (a, x) => put('m', katexHtml(x, false)));
+  s = s.replace(/\\\\\(([\s\S]+?)\\\\\)|\\\(([\s\S]+?)\\\)/g, (a, x, y) => put('m', katexHtml(x ?? y, false)));
   s = s.replace(/(^|[^\w$¥￥])\$(?=\S)([^$\n]*?\S)\$(?![\w$])/g, (a, pre, x) => `${pre}${put('m', katexHtml(x, false))}`);
+  s = s.replace(/(^|[^\w$¥￥])\$\s+([^$\n]*\\[^$\n]*?)\s+\$(?![\w$])/g, (a, pre, x) => `${pre}${put('m', katexHtml(x, false))}`);
 
   // 3) 行级 Markdown
   const inl = (t) => esc(t)
@@ -737,6 +838,7 @@ function renderV01() {
         ${dialHtml('path', DIALS.path)}
       </div>
       <div class="curr-bp-scroll" id="curr-bp-scroll">
+        ${intakeRowHtml(p)}
         ${dosRow('goal', 'SEC-01', '学习目标', 'OBJ', `<textarea id="bp-goal" class="curr-dos-ruled" rows="3" spellcheck="false">${esc(c.goal || '')}</textarea>`)}
         ${dosAnnot('VERIFICATION ROUTING', 'SWARM-CORE', 4)}
         ${dosRow('baseline', 'SEC-02', '现有基础', 'BASE', `<textarea id="bp-baseline" class="curr-dos-ruled" rows="2" spellcheck="false">${esc(c.baseline || '')}</textarea>`)}
@@ -767,21 +869,22 @@ function renderV01() {
     </div>
     <div class="curr-chat-wrap">
       <div class="curr-chat-scroll" id="curr-chat-scroll">
-        ${msgs.length === 0 ? '<div class="curr-wel-noproject">尚无对话——在下方发起第一句澄清。</div>' : ''}
-        ${msgs.map(m => `
+        ${msgs.length === 0 ? intakeEntryHtml() : ''}
+        ${msgs.map((m, mi) => `
           <div class="curr-chat-msg ${m.role === 'user' ? 'curr-user' : 'curr-ai'}">
-            <span class="curr-chat-who">${m.role === 'user' ? '我' : 'AI'}</span>
+            <span class="curr-chat-who">${m.role === 'user' ? '我' : '顾问'}</span>
             <div class="curr-chat-body">
               ${mdToHtml(m.content)}
               <div class="curr-chat-time">${m.at ? `${fmtDate(m.at)} ${fmtTime(m.at)}` : ''}${m.usage ? ` · ${m.usage.prompt}/${m.usage.completion} tok` : ''}</div>
+              ${m.role !== 'user' && mi === msgs.length - 1 && !issued && (m.options || []).length ? `<div class="curr-chat-opts">${m.options.map(o => `<button type="button" class="curr-chat-opt" data-opt="${esc(o)}">${esc(o)}</button>`).join('')}</div>` : ''}
             </div>
           </div>`).join('')}
         <div class="curr-chat-typing" id="curr-chat-typing" hidden><i></i><i></i><i></i></div>
       </div>
       <div class="curr-chat-input">
-        <textarea id="curr-chat-ta" placeholder="回答澄清问题，或补充你的目标 / 基础 / 约束…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <textarea id="curr-chat-ta" placeholder="${msgs.length === 0 && S.clarifyEntry === 'direct' ? '要学什么 · 现在什么程度 · 想学到什么程度（Enter 发送）' : '回答顾问的问题，或直接点上面的选项…（Enter 发送，Shift+Enter 换行）'}"></textarea>
         <div class="curr-chat-input-row">
-          <span class="curr-chat-hint">每轮模型最多追问 2 个关键问题 · 契约随对话自动更新</span>
+          <span class="curr-chat-hint">学习顾问每轮只问一个问题 · 契约与画像随对话自动更新</span>
           <button class="curr-send" id="curr-chat-send">发送 →</button>
         </div>
       </div>
@@ -796,8 +899,26 @@ function renderV01() {
   const send = $('#curr-chat-send');
   send.addEventListener('click', () => sendClarify());
   ta.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendClarify(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendClarify(); }
   });
+  $$('.curr-intake-card', v).forEach(b => b.addEventListener('click', () => {
+    const mode = b.dataset.entry;
+    S.clarifyEntry = mode;
+    if (mode === 'explore') {
+      void sendClarify('我还不太确定具体想学什么，想请你帮我理一理。', 'explore');
+    } else {
+      renderV01();
+      $('#curr-chat-ta')?.focus();
+    }
+  }));
+  $$('.curr-chat-opt', v).forEach(b => b.addEventListener('click', () => {
+    const opt = b.dataset.opt || '';
+    if (S.project?.clarify?.ready && !S.project?.contractConfirmed && /^(?:就这样|确认并?签发|直接签发|签发立项)/.test(opt)) {
+      $('#bp-confirm')?.click();
+      return;
+    }
+    void sendClarify(opt);
+  }));
 
   const bp = $('.curr-charter', v);
   const markDirty = () => {
@@ -941,17 +1062,49 @@ async function saveContract(confirm) {
   } catch (e) { toast(`保存失败：${e.message}`, 'error'); }
 }
 
-async function sendClarify() {
+function intakeEntryHtml() {
+  if (S.clarifyEntry === 'direct') {
+    return `<div class="curr-intake-entry" data-mode="direct">
+      <p class="curr-intake-lead">好，少废话。在下面写一句：<b>要学什么 · 现在到什么程度 · 想学到什么程度</b>。</p>
+      <p class="curr-intake-eg">例：「我要学 Transformer，会 Python 和一点线代，想能自己复现一个小 GPT」</p>
+    </div>`;
+  }
+  return `<div class="curr-intake-entry">
+    <p class="curr-intake-lead">开课前，学习顾问想先认识一下你——这决定后面每一节课的起点和坡度。</p>
+    <button type="button" class="curr-intake-card" data-entry="explore"><b>还不太确定想学什么</b><small>陪我理一理：为什么学、学哪些、从哪起步</small></button>
+    <button type="button" class="curr-intake-card" data-entry="direct"><b>我很清楚要学什么</b><small>少废话：两三句定下起点和目标</small></button>
+  </div>`;
+}
+
+function intakeRowHtml(p) {
+  const it = p.intake;
+  if (!it || !(it.motivation || it.currentLevel || it.targetLevel || (it.themeScope || []).length || (it.probes || []).length)) return '';
+  const V = { solid: '能说清', shaky: '大概知道', missing: '不会' };
+  const line = (k, val) => val ? `<div class="curr-intake-line"><b>${k}</b><span>${esc(val)}</span></div>` : '';
+  return `<div class="curr-bpfield curr-dos-row curr-intake-row" data-f="intake">
+    <label class="curr-dos-rowlab"><b>SEC-00</b><span>学习者画像</span><small>PROFILE</small></label>
+    <div class="curr-dos-rowbody curr-intake-body">
+      ${line('动机', it.motivation)}${line('现在', it.currentLevel)}${line('目标', it.targetLevel)}
+      ${(it.themeScope || []).length ? `<div class="curr-intake-line"><b>版图</b><span class="curr-intake-scope">${it.themeScope.map(s => `<i>${esc(s)}</i>`).join('')}</span></div>` : ''}
+      ${line('时间', it.timeBudget)}
+      ${(it.probes || []).length ? `<div class="curr-intake-line"><b>摸底</b><span class="curr-intake-probes">${it.probes.map(pr => `<em data-v="${esc(pr.verdict)}" title="${esc(pr.a || '')}">${esc(String(pr.q).slice(0, 28))} · ${V[pr.verdict] || esc(pr.verdict)}</em>`).join('')}</span></div>` : ''}
+    </div>
+  </div>`;
+}
+
+async function sendClarify(preset, entryMode) {
   const ta = $('#curr-chat-ta');
-  const text = (ta?.value || '').trim();
+  const text = (typeof preset === 'string' ? preset : (ta?.value || '')).trim();
   if (!text) return;
   const send = $('#curr-chat-send');
   const typing = $('#curr-chat-typing');
-  send.disabled = true; ta.disabled = true;
+  if (send) send.disabled = true;
+  if (ta) ta.disabled = true;
   if (typing) typing.hidden = false;
   const before = contractSnapshot(S.project.searchContract);
+  const mode = entryMode || (S.project?.intake?.mode ? undefined : (S.clarifyEntry || undefined));
   try {
-    const r = await api('POST', `/api/projects/${S.project.id}/clarify`, { message: text });
+    const r = await api('POST', `/api/projects/${S.project.id}/clarify`, { message: text, ...(mode ? { entryMode: mode } : {}) });
     S.project = r.project;
     const after = contractSnapshot(S.project.searchContract);
     S.bpChanged = new Set(BP_FIELDS.filter(f => before[f] !== after[f]));
@@ -959,9 +1112,10 @@ async function sendClarify() {
     if (S.bpChanged.size) toast(`契约本轮更新 ${S.bpChanged.size} 项`, 'ok');
   } catch (e) {
     toast(`澄清失败：${e.message}`, 'error');
-    send.disabled = false; ta.disabled = false;
+    if (send) send.disabled = false;
+    if (ta) ta.disabled = false;
     if (typing) typing.hidden = true;
-    ta.focus();
+    ta?.focus();
     return;
   }
   $('#curr-chat-ta')?.focus();
@@ -1013,11 +1167,14 @@ function renderV02() {
         ${canStart
           ? `<button class="curr-pulse-btn" id="curr-scout-start">${p.scout ? '重新发起群研' : '发起群研'}</button>`
           : ''}
+        ${!isRunning && materials.some(m => !m.uploaded && m.status !== 'dropped')
+          ? `<button class="curr-pulse-btn" id="curr-scout-audit" title="复检链接存活并做 1-hop 直链 PDF / GitHub 深挖">复检深挖</button>`
+          : ''}
         ${isRunning
-          ? `<button class="curr-pulse-btn" id="curr-scout-finish">提前收拢并规范化材料池</button>`
+          ? `<button class="curr-pulse-btn" id="curr-scout-finish">提前收拢并发布证据包</button>`
           : ''}
         ${ss.status === 'error' && runId
-          ? `<button class="curr-pulse-btn curr-retry" id="curr-scout-retry">重试规范化材料池</button>`
+          ? `<button class="curr-pulse-btn curr-retry" id="curr-scout-retry">重试拉取交付</button>`
           : ''}
         ${labUrl
           ? `<button type="button" class="curr-pulse-link" data-open-research="${esc(dossierId)}">跳研究台 ↗</button>`
@@ -1028,6 +1185,7 @@ function renderV02() {
     <div class="curr-v02-body">
       <div class="curr-lib-scroll">
         ${renderWireHtml(p)}
+        ${renderGapMatrixHtml(p, isRunning)}
         ${renderPerspHtml(p)}
         ${renderSyllabiHtml(p)}
         ${renderLibraryHtml(materials)}
@@ -1046,12 +1204,38 @@ function renderV02() {
 
   $('#curr-scout-start')?.addEventListener('click', async () => {
     try {
-      const r = await api('POST', `/api/projects/${p.id}/scout`);
+      const r = await api('POST', `/api/projects/${p.id}/scout`, { force: true });
       S.project = r.project;
       startSwarmPolling();
       renderV02();
     } catch (e) { toast(`发起失败：${e.message}`, 'error'); }
   });
+  $('#curr-scout-audit')?.addEventListener('click', async () => {
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/audit`, {});
+      S.project = r.project;
+      startSwarmPolling();
+      renderV02();
+      toast('已派发材料复检与 1-hop 深挖', 'ok');
+    } catch (e) { toast(`复检失败：${e.message}`, 'error'); }
+  });
+  $$('[data-gap-supp]', v).forEach(btn => btn.addEventListener('click', async () => {
+    const targetId = btn.dataset.gapTarget || 'U1';
+    const gapKind = btn.dataset.gapSupp || 'missing_pdf';
+    const label = btn.dataset.gapLabel || '';
+    const reason = btn.dataset.gapReason || '';
+    btn.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/supplement`, { targetId, gapKind, label, reason });
+      S.project = r.project;
+      startSwarmPolling();
+      renderV02();
+      toast(`已发起定向补件（${gapKind}）`, 'ok');
+    } catch (e) {
+      btn.disabled = false;
+      toast(`补件发起失败：${e.message}`, 'error');
+    }
+  }));
   const finish = async (msg) => {
     try {
       const r = await api('POST', `/api/projects/${p.id}/scout/finish`);
@@ -1091,6 +1275,7 @@ function renderTelegraphHtml(p, isRunning) {
   const syls = p.syllabi || [];
   const unis = new Set(syls.map(s => s.university).filter(Boolean));
   const fullText = live.filter(m => m.status === 'kept' && (m.url || m.uploaded)).length;
+  const packed = live.filter(m => m.evidencePack || m.assetId).length;
   const need = mats.filter(m => m.status === 'need_upload').length;
   const uploaded = mats.filter(m => m.uploaded).length;
   const fabricated = live.filter(m => m.status === 'kept' && !m.url && !m.uploaded).length;
@@ -1105,6 +1290,7 @@ function renderTelegraphHtml(p, isRunning) {
     : [
         ['已核实名校课程', `<em>${unis.size}</em> 所 · ${syls.length} 门`],
         ['公开全文', `${fullText} 份`],
+        ['本机快照', `${packed} 份`],
         ['需自备典籍', `<span data-warn="${need ? 1 : 0}">${need} 份</span>`],
         ['本地导入', `${uploaded} 份`],
         ['编造链接', `<span data-ok="${fabricated ? 0 : 1}">${fabricated}</span>`],
@@ -1115,6 +1301,33 @@ function renderTelegraphHtml(p, isRunning) {
       ${cells.map(([k, val]) => `<span class="curr-tg-cell"><small>${k}</small><b>${val}</b></span>`).join('')}
       <span class="curr-tg-foot">${p.scout?.at ? `${fmtDate(p.scout.at)} ${fmtTime(p.scout.at)}` : ''}${sw.runId ? ` · RUN ${esc(String(sw.runId).slice(0, 8))}` : ''}</span>
     </div>`;
+}
+
+// ── 02 · Swarm v2 GapMatrix 缺口矩阵与一键补件
+function renderGapMatrixHtml(p, isRunning) {
+  const gaps = (p.scout?.gaps || []).filter(g => g && g.state !== 'met');
+  if (!gaps.length) return '';
+  const STATE_LABEL = { open: '待补全', conflicting: '存在分歧', exhausted_not_found: '本轮未命中' };
+  const fallbackTarget = p.nodes?.[0]?.id || 'course-gap';
+  return `<section class="curr-gaps">
+    <div class="curr-sec-head"><b>缺口矩阵 · GapMatrix</b><small>${gaps.length} 项待补件</small><span class="curr-sep"></span></div>
+    <div class="curr-gap-list">${gaps.map(g => {
+      const targetId = g.targetId || fallbackTarget;
+      const gapKind = g.suggestedGapKind || 'missing_pdf';
+      const label = g.dimensionLabel || g.dimensionId || '缺口项';
+      const reason = (g.reasons || []).join('；');
+      return `<div class="curr-gap-row" data-state="${esc(g.state)}">
+        <span class="curr-gap-tag">${esc(STATE_LABEL[g.state] || g.state)}</span>
+        <div class="curr-gap-info">
+          <b>${esc(label)}${g.targetId ? ` <small>· ${esc(g.targetId)}</small>` : ''}</b>
+          <span>已核验 ${Number(g.verified) || 0} / 需 ${Number(g.required) || 1}${reason ? ` · ${esc(reason)}` : ''}</span>
+        </div>
+        <button type="button" class="curr-gap-btn" ${isRunning ? 'disabled' : ''}
+          data-gap-supp="${esc(gapKind)}" data-gap-target="${esc(targetId)}"
+          data-gap-label="${esc(label)}" data-gap-reason="${esc(reason)}">一键补件 ↗</button>
+      </div>`;
+    }).join('')}</div>
+  </section>`;
 }
 
 // ── 02 · 名校共识矩阵
@@ -1894,13 +2107,17 @@ function pvBookHtml(m) {
       <dl class="curr-loan-dl">
         <div><dt>作者</dt><dd>${esc(who || '—')}</dd></div>
         <div><dt>来源</dt><dd>${esc(pub || '—')}</dd></div>
-        <div><dt>状态</dt><dd>${esc(MAT_STATUS_LABEL[m.status] || m.status)}</dd></div>
+        <div><dt>状态</dt><dd>${esc(MAT_STATUS_LABEL[m.status] || m.status)}${m.levelTag ? ` · ${esc(m.levelTag)}` : ''}${m.hasSolutions ? ' · 含解析' : ''}</dd></div>
+        ${(m.probeStatus || m.evidencePack || m.assetId) ? `<div><dt>核验</dt><dd>${esc(m.probeStatus || '已入库')}${m.evidencePack ? ' · Evidence Pack 本机快照' : (m.assetId ? ` · ${esc(String(m.assetId).slice(0, 12))}` : '')}</dd></div>` : ''}
       </dl>
+      ${m.tocDigest ? `<p class="curr-loan-note"><b>目录摘要</b> ${esc(m.tocDigest)}</p>` : ''}
       ${m.reason ? `<p class="curr-loan-reason"><b>群研评语</b>${esc(m.reason)}</p>` : ''}
       ${m.uploaded ? `<p class="curr-loan-note">已挂接本地文件 ${esc(m.fileName || '')}${m.uploadNote ? ` · ${esc(m.uploadNote)}` : ''}</p>` : ''}
       ${url ? `<a class="curr-loan-url" href="${esc(url)}" target="_blank" rel="noopener">${esc(url.replace(/^https?:\/\//, ''))} ↗</a>` : ''}
+      ${m.landingUrl && m.landingUrl !== url ? `<a class="curr-loan-url" href="${esc(safeHttp(m.landingUrl))}" target="_blank" rel="noopener">着陆页：${esc(m.landingUrl.replace(/^https?:\/\//, ''))} ↗</a>` : ''}
       <div class="curr-loan-acts">
         ${slot ? `<button type="button" class="curr-slot-btn" data-mid="${esc(m.id)}">放入本地 PDF</button>` : ''}
+        ${!m.uploaded ? `<button type="button" class="curr-mat-audit" data-audit-mid="${esc(m.id)}">复检深挖</button>` : ''}
         ${m.status === 'dropped'
           ? `<button type="button" class="curr-mat-act" data-act="restore" data-mid="${esc(m.id)}">保留</button>`
           : `<button type="button" class="curr-mat-act curr-mat-drop" data-act="drop" data-mid="${esc(m.id)}">剔除</button>`}
@@ -2083,6 +2300,22 @@ function bindPv(root, p, m) {
   $('#curr-pv-close', root)?.addEventListener('click', closePv);
   $$('[data-pvmode]', root).forEach(b => b.addEventListener('click', () => setPvMode(b.dataset.pvmode)));
   $$('.curr-mat-act', root).forEach(b => b.addEventListener('click', () => matStatusAction(p, b)));
+  $$('[data-audit-mid]', root).forEach(b => b.addEventListener('click', async () => {
+    const mid = b.dataset.auditMid;
+    if (!mid) return;
+    b.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/audit`, { materialIds: [mid] });
+      if (r.project) S.project = r.project;
+      closePv();
+      startSwarmPolling();
+      renderV02();
+      toast(`已对 ${mid} 发起复检与 1-hop 深挖`, 'ok');
+    } catch (err) {
+      b.disabled = false;
+      toast(`复检失败：${err.message}`, 'error');
+    }
+  }));
   $$('.curr-slot-btn', root).forEach(b => b.addEventListener('click', () => {
     LIB.slotTarget = b.dataset.mid;
     const fi = $('#curr-slot-file');
@@ -2374,10 +2607,14 @@ function startSwarmPolling() {
     if (!S.project?.id) { stopSwarmPolling(); return; }
     const sc = S.project?.scout;
     if (!sc || !['running', 'normalizing'].includes(sc.status)) { stopSwarmPolling(); return; }
+    const prevStatus = sc.status;
     try {
       const r = await api('GET', `/api/projects/${S.project.id}`);
       S.project = r.project;
       if (S.step === 2) renderV02();
+      else if (['running', 'normalizing'].includes(prevStatus) && S.project?.scout?.status === 'done') {
+        toast('定向补件已完成，已自动挂载到藏书与当前单元', 'ok');
+      }
     } catch { /* 静默 */ }
   }, 2500);
 }
@@ -3336,8 +3573,20 @@ function renderV04() {
   if (S.tutorNode !== n.id) {
     tutorSpeakStop();
     S.tutorNode = n.id;
-    S.tutorHistory = (p.tutor?.[n.id] || []).slice(-20).map(m => ({ role: m.role === 'user' ? 'user' : 'ai', text: m.content, lessonNo: m.lessonNo, slidePage: m.slidePage }));
+    S.tutorHistory = (p.tutor?.[n.id] || []).slice(-20).map(m => ({
+      role: m.role === 'user' ? 'user' : 'ai',
+      text: m.content,
+      lessonNo: m.lessonNo,
+      slidePage: m.slidePage,
+      whiteboard: m.whiteboard || null,
+      anatomy: m.anatomy || null,
+      teaching: m.role === 'assistant' ? (m.teaching || null) : null,
+      at: m.at || '',
+    }));
+    opts.onOpenWhiteboard?.(null);
+    opts.onOpenAnatomy?.(null);
   }
+  const lpLens = lpOf(p)?.disciplineLens || null;
   v.dataset.theater = S.theater ? '1' : '0';
   v.innerHTML = `
     <div class="curr-lessons-panel" id="curr-lessons-panel"></div>
@@ -3346,17 +3595,9 @@ function renderV04() {
       <button class="curr-mt-rail" id="curr-mt-rail" title="展开伴学">${MT_ICON.expand}<span>伴学</span></button>
       <header class="curr-mt-head">
         <div class="curr-mt-title"><b>伴学批注</b><small>TUTOR</small>
-          <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
+          ${lpLens ? `<span class="curr-lens-pill" title="学科自动教授魂：${esc(lpLens.label)}（${esc(lpLens.focus)}）">${esc(lpLens.shortBadge)}</span>` : ''}
+          <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写、Hermes 后台画像与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
           <button class="curr-mt-tog" id="curr-tutor-tog" title="收起伴学" aria-label="收起伴学">${MT_ICON.collapse}</button></div>
-        <div class="curr-mt-tabrow">
-          <nav class="curr-mt-tabs" role="tablist">
-            ${Object.entries(TUTOR_MODE_LABEL).map(([k, l]) =>
-              `<button class="curr-mt-tab" role="tab" data-mode="${k}" aria-pressed="${S.tutorMode === k ? 'true' : 'false'}">${l}</button>`).join('')}
-          </nav>
-          <div class="curr-mt-persona" role="group" aria-label="导师人格">
-            ${TUTOR_PERSONAS.map(([k, l, tip]) => `<button data-persona="${k}" aria-pressed="${curPersona() === k ? 'true' : 'false'}" title="${esc(tip)}">${l}</button>`).join('')}
-          </div>
-        </div>
         <div class="curr-mt-refs" id="curr-tutor-mounts">${tutorMountsHtml(p, n)}</div>
       </header>
       <div class="curr-mt-body" id="curr-tutor-body"></div>
@@ -3365,8 +3606,10 @@ function renderV04() {
           ${MT_CHIPS.map(q => `<button data-q="${esc(q)}">${esc(q.replace(/？$/, ''))}</button>`).join('<i aria-hidden="true">·</i>')}
         </div>
         <div class="curr-mt-box">
-          <textarea id="curr-tutor-ta" placeholder="在页边写下你的疑问…" rows="2"></textarea>
+          <div class="curr-slash-pop" id="curr-slash-pop" role="listbox" aria-label="召唤指令" hidden></div>
+          <textarea id="curr-tutor-ta" placeholder="在页边写下你的疑问…（输入 / 召唤 精讲·练习·白板·原理机·闯关）" rows="2"></textarea>
           <div class="curr-mt-box-row">
+            <span class="curr-slash-chips" id="curr-slash-chips">${slashChipsHtml()}</span>
             <span class="curr-mt-hint" id="curr-tutor-hint">${esc(tutorHintText())}</span>
             <button class="curr-mt-send" id="curr-tutor-send" title="发送" aria-label="发送">${MT_ICON.send}</button>
           </div>
@@ -3379,10 +3622,108 @@ function renderV04() {
 
   $('#curr-tutor-tog', v)?.addEventListener('click', () => setTutorCollapsed(true));
   $('#curr-mt-rail', v)?.addEventListener('click', () => setTutorCollapsed(false));
-  $$('.curr-mt-tab', v).forEach(b => b.addEventListener('click', () => setTutorMode(b.dataset.mode)));
-  $$('.curr-mt-persona button', v).forEach(b => b.addEventListener('click', () => setTutorPersona(b.dataset.persona)));
   $('#curr-tutor-send', v)?.addEventListener('click', () => sendTutor());
   $('#curr-tutor-panel', v)?.addEventListener('click', (e) => {
+    const sgBtn = e.target.closest('.curr-sg-yes, .curr-sg-no');
+    if (sgBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(sgBtn.dataset.ti)];
+      const sg = item?.teaching?.suggest;
+      if (!sg) return;
+      item.suggestDone = true;
+      const yes = sgBtn.classList.contains('curr-sg-yes');
+      signal({ kind: yes ? 'tool_accept' : 'tool_decline', tool: sg.tool });
+      renderTutorBody();
+      if (yes) runSlashTool(sg.tool, sg.concept || '', item.text || '');
+      return;
+    }
+    const ndBtn = e.target.closest('.curr-nudge-opt');
+    if (ndBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(ndBtn.dataset.ti)];
+      const oi = Number(ndBtn.dataset.oi);
+      const opt = item?.nudge?.options?.[oi];
+      if (!item || !opt) return;
+      item.nudgeDone = true;
+      const dismiss = oi === item.nudge.options.length - 1;
+      signal({ kind: dismiss ? 'nudge_dismissed' : 'nudge_replied' });
+      renderTutorBody();
+      if (!dismiss) sendTutor(opt);
+      return;
+    }
+    if (e.target.closest('.curr-mt-game-btn')) { e.preventDefault(); runSlashTool('game', '', ''); return; }
+    const wbBtn = e.target.closest('.curr-wb-open');
+    if (wbBtn) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(wbBtn.dataset.ti)];
+      if (item?.whiteboard) opts.onOpenWhiteboard?.(item.whiteboard);
+      return;
+    }
+    const anatTrayBtn = e.target.closest('.curr-mt-anat-btn');
+    if (anatTrayBtn) {
+      e.preventDefault();
+      const anats = Array.isArray(S.project?.anatomies?.[S.nodeId]) ? S.project.anatomies[S.nodeId] : [];
+      if (anats.length === 1) {
+        const a = anats[0];
+        opts.onOpenAnatomy?.({
+          artifact: a,
+          loading: false,
+          concept: a.concept,
+          turnAt: a.turnAt || undefined,
+        });
+        return;
+      }
+      const pop = $('#curr-mt-anat-pop', v);
+      if (pop) {
+        const willOpen = pop.hidden;
+        pop.hidden = !willOpen;
+        anatTrayBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      }
+      return;
+    }
+    const anatTrayItem = e.target.closest('.curr-mt-anat-item');
+    if (anatTrayItem) {
+      e.preventDefault();
+      const anats = Array.isArray(S.project?.anatomies?.[S.nodeId]) ? S.project.anatomies[S.nodeId] : [];
+      const found = anats.find(a => a.id === anatTrayItem.dataset.aid) || anats[Number(anatTrayItem.dataset.ai)];
+      const pop = $('#curr-mt-anat-pop', v);
+      if (pop) pop.hidden = true;
+      $('.curr-mt-anat-btn', v)?.setAttribute('aria-expanded', 'false');
+      if (found) {
+        opts.onOpenAnatomy?.({
+          artifact: found,
+          loading: false,
+          concept: found.concept,
+          turnAt: found.turnAt || undefined,
+        });
+      }
+      return;
+    }
+    const anatOpen = e.target.closest('.curr-an-open');
+    if (anatOpen) {
+      e.preventDefault();
+      const item = S.tutorHistory[Number(anatOpen.dataset.ti)];
+      if (item?.anatomy) {
+        opts.onOpenAnatomy?.({
+          artifact: item.anatomy,
+          loading: false,
+          concept: item.anatomy.concept,
+          contextText: item.text,
+          turnAt: item.at || undefined,
+        });
+      }
+      return;
+    }
+    const anatGen = e.target.closest('.curr-tanat');
+    if (anatGen) {
+      e.preventDefault();
+      const idx = Number(anatGen.dataset.ti);
+      const item = S.tutorHistory[idx];
+      const prevUser = idx > 0 && S.tutorHistory[idx - 1]?.role === 'user' ? S.tutorHistory[idx - 1].text : '';
+      const concept = item?.whiteboard?.title || prevUser || firstSentence(item?.text || '');
+      if (concept) void buildAnatomy(concept, item?.text || '', item?.at || undefined, false, idx);
+      return;
+    }
     const sp = e.target.closest('.curr-tspeak');
     if (sp) { e.preventDefault(); tutorSpeakToggle(Number(sp.dataset.ti)); return; }
     const cpb = e.target.closest('.curr-tcp');
@@ -3397,7 +3738,7 @@ function renderV04() {
     voicePause();
     openEvidence(b.dataset.mid);
   });
-  $('#curr-tutor-ta', v)?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTutor(); } });
+  bindSlash(v);
 
   renderV04Stage();
   syncShellFlags();
@@ -3495,6 +3836,21 @@ function renderLessonsPanel() {
   $('#curr-queue-stop', box)?.addEventListener('click', () => {
     if (S.genQueue) { S.genQueue.stop = true; toast('队列将在当前节结束后停止（当前节在服务端继续完成）'); renderLessonsPanel(); }
   });
+  $('#curr-open-game', box)?.addEventListener('click', () => {
+    const saved = Array.isArray(p.games?.[n.id]) ? p.games[n.id] : [];
+    if (saved.length > 0) {
+      const latest = saved[saved.length - 1];
+      opts.onOpenGame?.({
+        artifact: latest,
+        loading: false,
+        unitTitle: `${n.id} · ${n.title}`,
+        focusConcept: latest.focusConcept,
+        progress: null,
+      });
+    } else {
+      void buildGame('', false);
+    }
+  });
   $('#curr-open-exam', box)?.addEventListener('click', () => openExam());
 }
 
@@ -3577,22 +3933,19 @@ function setTutorCollapsed(c) {
 }
 function setTutorMode(mode) {
   if (!TUTOR_MODE_LABEL[mode]) return;
-  S.tutorMode = mode;
-  $$('.curr-mt-tab').forEach(x => x.setAttribute('aria-pressed', x.dataset.mode === mode ? 'true' : 'false'));
-  const h = $('#curr-tutor-hint');
-  if (h) h.textContent = tutorHintText();
+  S.slash = { ...(S.slash || {}), mode };
+  renderSlashChips();
 }
 
 function setTutorPersona(k) {
   if (!TUTOR_PERSONAS.some(x => x[0] === k)) return;
-  S.tutorPersona = k;
-  $$('.curr-mt-persona button').forEach(x => x.setAttribute('aria-pressed', x.dataset.persona === k ? 'true' : 'false'));
-  const h = $('#curr-tutor-hint');
-  if (h) h.textContent = tutorHintText();
+  S.slash = { ...(S.slash || {}), persona: k };
+  renderSlashChips();
 }
 function tutorHintText() {
-  const pl = TUTOR_PERSONAS.find(x => x[0] === curPersona())?.[1] || '';
-  return `${TUTOR_MODE_LABEL[S.tutorMode] || S.tutorMode} · ${pl} · Enter 发送`;
+  const s = S.slash || {};
+  if (s.pendingTool) return '输入概念后 Enter 立即生成 · 留空 Enter 用本节主题';
+  return s.mode || s.persona || s.whiteboard ? '指令只对本问生效 · Enter 发送' : '教学导演自动选教法 · / 召唤 · Enter 发送';
 }
 function syncProfileBadges() {
   const d = lpDiff();
@@ -3639,39 +3992,42 @@ function renderV04Stage() {
   if (!p || !n) return;
   hideSelTool();
   syncShellFlags();
-  if (S.examOpen) { voiceStop(); renderExam(stage, p, n); return; }
+  if (S.examOpen) { voiceStop(); opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); opts.onOpenGame?.(null); renderExam(stage, p, n); return; }
   const lesson = curLesson(n);
-  const vkey = lesson ? `${p.id}/${n.id}/${lesson.no}/${S.lessonPage}` : '';
-  if (VOICE.key && VOICE.key !== vkey && !VOICE.handoff) voiceStop();
   if (!lesson) {
     stage.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box">
       <b>${esc(n.id)}</b><p>暂无微课。请在左侧选择课节或先规划微课目录。</p></div></div>`;
     return;
   }
-  const gs = lesson.gen?.status || 'idle';
+
   const scenes = lesson.classroom?.scenes || [];
-  const hasClassroom = scenes.length > 0;
-  const pg = Math.max(0, Math.min(scenes.length - 1, S.lessonPage));
-  S.lessonPage = Math.max(0, pg);
-  const curScene = scenes[pg] || null;
+  const hasSlides = scenes.length > 0;
+  const pg = Math.max(0, Math.min(Math.max(0, scenes.length - 1), S.lessonPage));
+  S.lessonPage = pg;
+  const curScene = hasSlides ? (scenes[pg] || null) : null;
+
+  const vkey = `${p.id}/${n.id}/${lesson.no}/${pg}`;
+  if (VOICE.key && VOICE.key !== vkey && !VOICE.handoff) voiceStop();
+  VOICE.viewKey = vkey;
+  const lineEntries = curScene ? sceneLineEntries(curScene) : [];
+  VOICE.viewLines = lineEntries.map(x => x.text);
+  VOICE.viewMeta = lineEntries;
+  if (VOICE.key !== VOICE.viewKey) VOICE.scriptOpen = false;
+
+  const gs = lesson.gen?.status || 'idle';
   const classroomUrl = lesson.classroom?.url || '';
   const seenSet = new Set((lesson.progress?.seen || []).map(Number));
   const genRunning = gs === 'queued' || gs === 'running';
   const TYPE_LABEL = { slide: '讲解', quiz: '小测', interactive: '互动' };
   const TYPE_TAG = { quiz: 'QUIZ', interactive: 'LAB' };
   const pad2 = (x) => String(x).padStart(2, '0');
-  VOICE.viewKey = `${p.id}/${n.id}/${lesson.no}/${S.lessonPage}`;
-  const lineEntries = curScene ? sceneLineEntries(curScene) : [];
-  VOICE.viewLines = lineEntries.map(x => x.text);
-  VOICE.viewMeta = lineEntries;
-  if (VOICE.key !== VOICE.viewKey) VOICE.scriptOpen = false;
   const noteN = notesLoad().length;
 
   stage.innerHTML = `
     <div class="curr-stage-nav">
       <span class="curr-stage-no">${esc(lesson.no)}</span>
       <h3 title="${esc(lesson.title)}">${esc(lesson.title)}</h3>
-      ${hasClassroom ? `
+      ${hasSlides ? `
         <div class="curr-stage-pager">
           <button id="curr-prev-page" ${pg === 0 ? 'disabled' : ''} aria-label="上一页">‹</button>
           <span class="curr-slide-count">SLIDE <b>${pad2(pg + 1)}</b> / ${pad2(scenes.length)}</span>
@@ -3681,15 +4037,13 @@ function renderV04Stage() {
       <button class="curr-theater-btn" id="curr-theater" aria-pressed="${S.theater ? 'true' : 'false'}" title="剧场模式（快捷键 F）"><i></i>剧场模式<kbd>F</kbd></button>
       ${classroomUrl ? `<a class="curr-stage-openlink" href="${esc(classroomUrl)}" target="_blank" rel="noopener">OpenMAIC ↗</a>` : ''}
     </div>
-    ${hasClassroom ? voiceBarHtml() : ''}
-    <div class="curr-proj" id="curr-proj" data-has="${hasClassroom ? 1 : 0}">
-      ${hasClassroom ? '<span class="curr-proj-c" data-c="tl"></span><span class="curr-proj-c" data-c="tr"></span><span class="curr-proj-c" data-c="bl"></span><span class="curr-proj-c" data-c="br"></span>' : ''}
-      <div class="curr-slide-wrap" id="curr-slide-wrap">
-        ${!hasClassroom ? renderSlideEmpty(lesson) : ''}
-      </div>
+    ${hasSlides ? voiceBarHtml() : ''}
+    <div class="curr-proj" id="curr-proj" data-has="${hasSlides ? 1 : 0}">
+      ${hasSlides ? '<span class="curr-proj-c" data-c="tl"></span><span class="curr-proj-c" data-c="tr"></span><span class="curr-proj-c" data-c="bl"></span><span class="curr-proj-c" data-c="br"></span>' : ''}
+      <div class="curr-slide-wrap" id="curr-slide-wrap">${hasSlides ? '' : renderSlideEmpty(lesson)}</div>
     </div>
     <div class="curr-stage-foot">
-      ${hasClassroom ? `
+      ${hasSlides ? `
       <div class="curr-stage-trail curr-filmstrip" aria-label="页面进度">
         ${scenes.map((s, i) => `
           <button class="curr-trail-dot" data-pg="${i}" data-cur="${i === pg ? 1 : 0}" data-seen="${seenSet.has(i) ? 1 : 0}" data-type="${esc(s.type)}"
@@ -3700,9 +4054,17 @@ function renderV04Stage() {
       <div class="curr-anchor">
         <span class="curr-anchor-tag">原书锚点</span>
         <span class="curr-anchor-text" title="${esc(lesson.anchor || '')}">${lesson.anchor ? renderAnchorHtml(lesson.anchor) : '<em>本节未标注材料锚点</em>'}</span>
+        ${(() => {
+          const ap = n.anchors || null;
+          const cnt = ap
+            ? (ap.textbookAnchors?.length || 0) + (ap.repoAnchors?.length || 0) + (ap.videoAnchors?.length || 0)
+            : 0;
+          return `<button class="curr-anchor-btn curr-anchor-inspect" id="curr-anchor-inspect" title="查看从 02 藏书真实抽取的 PDF 原文页码、GitHub 代码行段与视频切片">${cnt ? `真实原文 (${cnt})` : '抽取真实原文'}</button>`;
+        })()}
         ${lesson.anchor ? `<button class="curr-anchor-btn" id="curr-anchor-ask">按锚点精讲 ↗</button>` : ''}
       </div>
     </div>
+    <div class="curr-anchor-pop" id="curr-anchor-pop" hidden></div>
     ${genRunning ? `
     <div class="curr-stage-genbar">
       <div class="curr-genbar-top">
@@ -3713,8 +4075,8 @@ function renderV04Stage() {
     </div>` : ''}
     <aside class="curr-notes" id="curr-notes" hidden></aside>`;
 
-  if (hasClassroom && curScene) renderScene(curScene, pg, lesson);
-  if (hasClassroom && !seenSet.has(pg)) saveLessonProgress(p, n, lesson);
+  if (hasSlides && curScene) renderScene(curScene, pg, lesson);
+  if (hasSlides && !seenSet.has(pg)) saveLessonProgress(p, n, lesson);
 
   $$('.curr-trail-dot', stage).forEach(d => {
     d.addEventListener('click', () => { hideTip(); goPage(Number(d.dataset.pg)); });
@@ -3728,10 +4090,15 @@ function renderV04Stage() {
   $('#curr-anchor-ask', stage)?.addEventListener('click', () => {
     askTutor('breakdown', `请结合本节的材料锚点「${lesson.anchor}」，精讲第 ${lesson.no} 节《${lesson.title}》的核心内容：先指出该锚点在材料中讲了什么，再串起本节要点。`);
   });
+  $('#curr-anchor-inspect', stage)?.addEventListener('click', () => {
+    toggleAnchorPopover(stage, p, n, lesson);
+  });
   $('#curr-notes-btn', stage)?.addEventListener('click', () => { NOTES.open = !NOTES.open; renderNotes(); });
-  bindVoiceBar(stage);
+  if (hasSlides) {
+    bindVoiceBar(stage);
+    voiceUi();
+  }
   renderNotes();
-  voiceUi();
   bindSlideSelection();
 }
 
@@ -3743,6 +4110,7 @@ function goPage(i) {
   const next = Math.max(0, Math.min(total - 1, i));
   if (next === S.lessonPage) return false;
   S.lessonPage = next;
+  DWELL.lastInteract = Date.now();
   saveLessonProgress(S.project, n, lesson);
   sfx('shutter');
   renderV04Stage();
@@ -3790,13 +4158,56 @@ function renderSlideEmpty(lesson) {
   </div></div>`;
 }
 
+// 在已消毒的 OpenMAIC HTML 文本框节点内就地渲染 LaTeX（保留原富文本标签与样式，跳过代码与已渲染 KaTeX）
+const INLINE_MATH_RE = /\$\$([\s\S]+?)\$\$|\\\\\[([\s\S]+?)\\\\\]|\\\[([\s\S]+?)\\\]|\\\\\(([\s\S]+?)\\\\\)|\\\(([\s\S]+?)\\\)|(^|[^\w$¥￥])\$(?=\S)([^$\n]*?\S)\$(?![\w$])|(^|[^\w$¥￥])\$\s+([^$\n]*\\[^$\n]*?)\s+\$(?![\w$])/g;
+function renderMathInEl(root) {
+  if (!root || !/\$|\\\(|\\\[/.test(root.textContent || '')) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) {
+    const p = n.parentElement;
+    if (!p || p.closest('code,pre,script,style,.katex,.katex-mathml,.katex-html')) continue;
+    if (/\$|\\\(|\\\[/.test(n.nodeValue || '')) nodes.push(n);
+  }
+  for (const tn of nodes) {
+    const raw = tn.nodeValue || '';
+    INLINE_MATH_RE.lastIndex = 0;
+    let last = 0, m, changed = false;
+    const frag = document.createDocumentFragment();
+    while ((m = INLINE_MATH_RE.exec(raw))) {
+      const idx = m.index;
+      const pre = m[6] ?? m[8] ?? '';
+      if (idx + pre.length > last) {
+        frag.appendChild(document.createTextNode(raw.slice(last, idx + pre.length)));
+      }
+      const displayExpr = m[1] ?? m[2] ?? m[3];
+      const inlineExpr = m[4] ?? m[5] ?? m[7] ?? m[9];
+      const span = document.createElement('span');
+      if (displayExpr != null) {
+        span.className = 'curr-math-block';
+        span.innerHTML = katexHtml(displayExpr, true);
+      } else {
+        span.innerHTML = katexHtml(inlineExpr, false);
+      }
+      frag.appendChild(span);
+      last = idx + m[0].length;
+      changed = true;
+    }
+    if (changed) {
+      if (last < raw.length) frag.appendChild(document.createTextNode(raw.slice(last)));
+      tn.parentNode?.replaceChild(frag, tn);
+    }
+  }
+}
+
 // ── 幻灯片核心：1000×562.5 坐标系等比缩放 ──
 function renderScene(scene, pg, lesson) {
   const wrap = $('#curr-slide-wrap');
   if (!wrap) return;
   const content = scene.content || {};
   if (content.type === 'quiz' || scene.type === 'quiz') { renderQuizScene(wrap, content, scene); return; }
-  if ((content.type === 'interactive' || scene.type === 'interactive') && content.html) { renderInteractiveScene(wrap, content, scene); return; }
+  if ((content.type === 'interactive' || scene.type === 'interactive') && (content.html || scene.html)) { renderInteractiveScene(wrap, { ...content, html: content.html || scene.html }, scene); return; }
   const canvas = content.canvas;
   if (!canvas) {
     wrap.innerHTML = `<div class="curr-gen-empty"><div class="curr-gen-empty-box"><b>${esc(scene.title || '')}</b><p>此页无画布数据。</p></div></div>`;
@@ -3824,6 +4235,7 @@ function renderScene(scene, pg, lesson) {
     if (e.rotate) d.style.transform = `rotate(${e.rotate}deg)`;
     if (e.type === 'text') {
       d.innerHTML = sanitizeHtml(e.content);
+      renderMathInEl(d);
       if (e.defaultColor) d.style.color = e.defaultColor;
     } else if (e.type === 'shape') {
       const [vbW, vbH] = (e.viewBox && e.viewBox.length === 2) ? e.viewBox : [1, 1];
@@ -3914,7 +4326,8 @@ function observeSlideWrap() {
 
 // quiz 场景：支持选择题 + 简答题（含 KaTeX 与伴学导师一键点评）
 function renderQuizScene(wrap, content, scene) {
-  const qs = content.questions || [];
+  const qs = content.questions || scene.questions || [];
+  const ansOf = (q) => Array.isArray(q.answer) ? q.answer : (q.answer ? [String(q.answer)] : []);
   const isShort = (q) => q.type === 'short_answer' || !(q.options || []).length;
   wrap.innerHTML = `
     <div class="curr-quiz-layer">
@@ -3980,11 +4393,12 @@ function renderQuizScene(wrap, content, scene) {
         continue;
       }
       objTotal++;
-      const correct = (q.answer || []).includes(answers[String(qi)]);
+      const ansArr = ansOf(q);
+      const correct = ansArr.includes(answers[String(qi)]);
       if (correct) objOk++;
       $$(`.curr-quiz-opt[data-qi="${qi}"]`, wrap).forEach(b => {
         b.disabled = true;
-        const isRight = (q.answer || []).includes(b.dataset.val);
+        const isRight = ansArr.includes(b.dataset.val);
         const isPicked = answers[String(qi)] === b.dataset.val;
         if (isRight) b.dataset.result = 'correct';
         else if (isPicked) b.dataset.result = 'wrong';
@@ -3992,7 +4406,7 @@ function renderQuizScene(wrap, content, scene) {
       if (res) {
         res.hidden = false;
         res.innerHTML = `<div class="curr-quiz-analysis">
-          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${esc((q.answer || []).join('、'))}</strong>
+          <strong>${correct ? '✓ 答对' : '✗ 答错'} · 正确答案：${esc(ansArr.join('、'))}</strong>
           <div class="curr-quiz-md">${renderRichMd(q.analysis || '')}</div>
         </div>`;
       }
@@ -4164,7 +4578,7 @@ function voiceBarHtml() {
         <button class="curr-vsfx" id="curr-vsfx" aria-pressed="${VOICE.sfx ? 'true' : 'false'}" title="机械拟音开关">SFX</button>
       </div>
       <ol class="curr-vscript" id="curr-vscript" hidden>
-        ${VOICE.viewLines.map((t, i) => `<li><button data-li="${i}"><em>${String(i + 1).padStart(2, '0')}</em><span>${esc(t)}</span></button></li>`).join('')}
+        ${VOICE.viewLines.map((t, i) => `<li><button data-li="${i}"><em>${String(i + 1).padStart(2, '0')}</em><span>${/\$|\\\(|\\\[/.test(t) ? renderRichMd(t, { inline: true, linkMaterials: false }) : esc(t)}</span></button></li>`).join('')}
       </ol>
     </div>`;
 }
@@ -4219,7 +4633,15 @@ function voiceUi() {
   const ix = $('#curr-vidx', bar);
   if (ix) ix.textContent = idx >= 0 && on ? `${idx + 1} / ${total}` : `— / ${total}`;
   const st = $('#curr-vsub-text', bar);
-  if (st) st.textContent = idx >= 0 && on ? VOICE.viewLines[idx] || '' : total ? `本页讲稿 ${total} 句 · 点此展开，点任意一句跳读` : '本页暂无讲稿';
+  if (st) {
+    if (idx >= 0 && on) {
+      const line = VOICE.viewLines[idx] || '';
+      if (/\$|\\\(|\\\[/.test(line)) st.innerHTML = renderRichMd(line, { inline: true, linkMaterials: false });
+      else st.textContent = line;
+    } else {
+      st.textContent = total ? `本页讲稿 ${total} 句 · 点此展开，点任意一句跳读` : '本页暂无讲稿';
+    }
+  }
   const sub = $('#curr-vsub', bar);
   sub?.setAttribute('aria-expanded', VOICE.scriptOpen ? 'true' : 'false');
   const sc = $('#curr-vscript', bar);
@@ -4449,12 +4871,208 @@ function renderNotes() {
   }));
 }
 
-// ── 伴学：已挂载材料绿灯条 + 回复中材料编号直弹实物预览 ──
+// ── 伴学：已挂载材料绿灯条 + 单元已生成原理机收纳入口 + 回复中材料编号直弹实物预览 ──
 function tutorMountsHtml(p, n) {
   const ids = new Set((p.materials || []).map(m => m.id));
   const bound = [...new Set(n.boundMaterials || [])].filter(id => ids.has(id)).sort();
-  if (!bound.length) return '<span class="curr-mt-refs-k">依据</span><em>本单元未挂载材料</em>';
-  return `<span class="curr-mt-refs-k">依据</span>${bound.map(id => `<button class="curr-mref curr-mt-ref" data-mid="${esc(id)}" title="打开 ${esc(id)} 实物预览">${esc(id)}</button>`).join('')}`;
+  const anats = Array.isArray(p.anatomies?.[n.id]) ? p.anatomies[n.id] : [];
+  const games = Array.isArray(p.games?.[n.id]) ? p.games[n.id] : [];
+  const gameHtml = games.length ? `<button type="button" class="curr-mt-game-btn" title="打开本单元最近的实战关卡">▶ 关卡 (${games.length})</button>` : '';
+  const matsHtml = bound.length
+    ? `<span class="curr-mt-refs-k">依据</span>${bound.map(id => `<button class="curr-mref curr-mt-ref" data-mid="${esc(id)}" title="打开 ${esc(id)} 实物预览">${esc(id)}</button>`).join('')}`
+    : '<span class="curr-mt-refs-k">依据</span><em>本单元未挂载材料</em>';
+  if (!anats.length) return gameHtml ? `${matsHtml}<span class="curr-mt-anat-wrap">${gameHtml}</span>` : matsHtml;
+  const anatTip = anats.length === 1
+    ? `直接打开已保存的互动原理机：${anats[0].title}`
+    : `查看本单元已保存的 ${anats.length} 台互动原理剖面机`;
+  const listHtml = anats.length > 1
+    ? `<div class="curr-mt-anat-pop" id="curr-mt-anat-pop" hidden>
+        <div class="curr-mt-anat-pop-hd">本单元已存原理机（${anats.length}）</div>
+        ${anats.slice().reverse().map((a, idx) => `
+          <button type="button" class="curr-mt-anat-item" data-aid="${esc(a.id)}" data-ai="${anats.length - 1 - idx}">
+            <b>${esc(a.title)}</b>
+            <small>${esc(a.metaphor || a.concept)}</small>
+          </button>`).join('')}
+      </div>`
+    : '';
+  return `${matsHtml}<span class="curr-mt-anat-wrap">${gameHtml}<button type="button" class="curr-mt-anat-btn" aria-expanded="false" title="${esc(anatTip)}">⚙ 原理机 (${anats.length})</button>${listHtml}</span>`;
+}
+
+let anchorFetchBusy = false;
+function fmtSecMmSs(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function renderAnchorPopoverBody(pop, p, n, lesson) {
+  const pack = n.anchors || null;
+  const tbs = pack?.textbookAnchors || [];
+  const repos = pack?.repoAnchors || [];
+  const vids = pack?.videoAnchors || [];
+  const warns = pack?.warnings || [];
+  const total = tbs.length + repos.length + vids.length;
+
+  const srcTag = (a) => a.source === 'evidence_pack' ? '<span class="curr-ap-loc curr-ap-pack">Evidence Pack</span>' : '';
+  const tbHtml = tbs.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind">原书摘录</span>
+        <b>${esc(a.sourceTitle || a.materialId)}</b>
+        ${a.pageRange ? `<span class="curr-ap-loc">P.${a.pageRange[0]}–${a.pageRange[1]}</span>` : '<span class="curr-ap-loc">正文快照</span>'}
+        ${srcTag(a)}
+      </header>
+      ${a.sectionTitle ? `<div class="curr-ap-sub">${esc(a.sectionTitle)}</div>` : ''}
+      <pre class="curr-ap-excerpt">${esc(a.verbatimExcerpt || '')}</pre>
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="tb" data-ap-i="${i}">引用此段问导师 ↗</button>
+        ${a.materialId ? `<button type="button" class="curr-ap-ghost" data-ap-mid="${esc(a.materialId)}">查看材料 ${esc(a.materialId)}</button>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const repoHtml = repos.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind" data-k="repo">原始代码</span>
+        <b>${esc(a.repo)} · ${esc(a.filePath)}</b>
+        <span class="curr-ap-loc">L${a.lineRange?.[0] ?? 1}–${a.lineRange?.[1] ?? 1}</span>
+        ${srcTag(a)}
+      </header>
+      ${a.symbolNotes ? `<div class="curr-ap-sub">${esc(a.symbolNotes)}</div>` : ''}
+      <pre class="curr-ap-excerpt curr-ap-code">${esc(a.verbatimCode || '')}</pre>
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="repo" data-ap-i="${i}">引用代码问导师 ↗</button>
+        ${a.url ? `<a class="curr-ap-ghost" href="${esc(a.url)}" target="_blank" rel="noopener">GitHub 原文 ↗</a>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const vidHtml = vids.map((a, i) => `
+    <article class="curr-ap-card">
+      <header>
+        <span class="curr-ap-kind" data-k="vid">视频切片</span>
+        <b>${esc(a.sourceTitle || a.videoId)}</b>
+        <span class="curr-ap-loc">${fmtSecMmSs(a.startSec)}–${fmtSecMmSs(a.endSec)}</span>
+        ${srcTag(a)}
+      </header>
+      ${a.keyTakeaway ? `<div class="curr-ap-sub">${esc(a.keyTakeaway)}</div>` : ''}
+      ${a.transcriptSnippet ? `<pre class="curr-ap-excerpt">${esc(a.transcriptSnippet)}</pre>` : ''}
+      <footer>
+        <button type="button" class="curr-ap-act" data-ap-ask="vid" data-ap-i="${i}">引用此段问导师 ↗</button>
+        ${a.url ? `<a class="curr-ap-ghost" href="${esc(a.url)}" target="_blank" rel="noopener">跳转时间点 ↗</a>` : ''}
+      </footer>
+    </article>`).join('');
+
+  const suppBar = `<div class="curr-ap-supp">
+    <small>本单元缺料补件：</small>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_pdf">+ 补 PDF</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_code">+ 补代码</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_video">+ 补视频</button>
+    <button type="button" class="curr-ap-ghost" data-node-supp="missing_exam">+ 补真题</button>
+  </div>`;
+
+  const warnHtml = warns.length
+    ? `<div class="curr-ap-warns"><b>未抽到项说明（绝不虚构）</b><ul>${warns.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+    : '';
+
+  pop.innerHTML = `
+    <header class="curr-ap-head">
+      <div>
+        <span class="curr-ap-kicker">SOURCE ANCHORS · ${esc(n.id)}</span>
+        <b>本单元真实材料原文锚点</b>
+        <small>${pack?.extractedAt ? `已于 ${fmtDate(pack.extractedAt)} ${fmtTime(pack.extractedAt)} 核验 · 共 ${total} 条` : '直接从 02 藏书 PDF / GitHub / 视频字幕抽取，禁止模型编造'}</small>
+      </div>
+      <div class="curr-ap-hd-acts">
+        <button type="button" class="curr-ap-refresh" id="curr-ap-refresh" ${anchorFetchBusy ? 'disabled' : ''}>${anchorFetchBusy ? '正在抽取原文…' : (pack ? '↻ 重新抽取' : '抽取真实原文')}</button>
+        <button type="button" class="curr-ap-close" id="curr-ap-close" aria-label="关闭原文锚点">×</button>
+      </div>
+    </header>
+    <div class="curr-ap-body">
+      ${anchorFetchBusy ? `<div class="curr-ap-empty">正在读取本单元挂载的 02 藏书（优先读取 Evidence Pack 本机快照）…</div>`
+        : total ? `${tbHtml}${repoHtml}${vidHtml}${warnHtml}${suppBar}`
+        : `<div class="curr-ap-empty">
+            <p>${pack ? '本单元挂载的材料未命中可公开拉取的逐字片段（见下方说明）。' : '尚未为本单元抽取真实原文锚点。点击右上角或下方按钮直接从 02 藏书抽取。'}</p>
+            ${!pack ? `<button type="button" class="curr-ap-primary" id="curr-ap-extract-now">从 02 藏书抽取真实原文</button>` : ''}
+          </div>${warnHtml}${suppBar}`}
+    </div>`;
+
+  const triggerExtract = async (force) => {
+    if (anchorFetchBusy) return;
+    anchorFetchBusy = true;
+    renderAnchorPopoverBody(pop, p, n, lesson);
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anchors`, { force: !!force });
+      if (r.project && S.project?.id === r.project.id) S.project = r.project;
+      const updatedNode = curNode() || n;
+      if (r.anchors && updatedNode) updatedNode.anchors = r.anchors;
+      const btn = $('#curr-anchor-inspect');
+      const ap = updatedNode?.anchors;
+      const cnt = ap ? (ap.textbookAnchors?.length || 0) + (ap.repoAnchors?.length || 0) + (ap.videoAnchors?.length || 0) : 0;
+      if (btn) btn.textContent = cnt ? `真实原文 (${cnt})` : '真实原文 (0)';
+      renderAnchorPopoverBody(pop, S.project || p, updatedNode, lesson);
+    } catch (err) {
+      toast(`原文锚点抽取失败：${err.message}`, 'error');
+      renderAnchorPopoverBody(pop, S.project || p, curNode() || n, lesson);
+    } finally {
+      anchorFetchBusy = false;
+      renderAnchorPopoverBody(pop, S.project || p, curNode() || n, lesson);
+    }
+  };
+
+  $('#curr-ap-close', pop)?.addEventListener('click', () => { pop.hidden = true; });
+  $('#curr-ap-refresh', pop)?.addEventListener('click', () => void triggerExtract(!!pack));
+  $('#curr-ap-extract-now', pop)?.addEventListener('click', () => void triggerExtract(false));
+  $$('[data-ap-mid]', pop).forEach(b => b.addEventListener('click', () => {
+    pop.hidden = true;
+    openEvidence(b.dataset.apMid);
+  }));
+  $$('[data-node-supp]', pop).forEach(b => b.addEventListener('click', async () => {
+    const gapKind = b.dataset.nodeSupp;
+    b.disabled = true;
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/scout/supplement`, {
+        targetId: n.id,
+        gapKind,
+        label: `${n.id} · ${n.title}`,
+      });
+      if (r.project) S.project = r.project;
+      startSwarmPolling();
+      toast(`已为 ${n.id} 发起单缺口补件（${gapKind}），完成后将自动挂载到本单元`, 'ok');
+    } catch (err) {
+      toast(`补件失败：${err.message}`, 'error');
+    } finally {
+      b.disabled = false;
+    }
+  }));
+  $$('[data-ap-ask]', pop).forEach(b => b.addEventListener('click', () => {
+    const kind = b.dataset.apAsk;
+    const idx = Number(b.dataset.apI);
+    let qText = '';
+    if (kind === 'tb' && tbs[idx]) {
+      const a = tbs[idx];
+      const pgLabel = a.pageRange ? `第 ${a.pageRange[0]}–${a.pageRange[1]} 页` : '本地书摘';
+      qText = `请精讲《${a.sourceTitle}》（${pgLabel}${a.sectionTitle ? ` · ${a.sectionTitle}` : ''}）中的这段原书摘录，并结合第 ${lesson.no} 节《${lesson.title}》拆解关键推导与直觉：\n\n「${String(a.verbatimExcerpt || '').slice(0, 420)}」`;
+    } else if (kind === 'repo' && repos[idx]) {
+      const a = repos[idx];
+      qText = `请逐行拆解仓库 ${a.repo} 的 ${a.filePath}（L${a.lineRange?.[0]}–${a.lineRange?.[1]}）这段原始代码如何实现本节机制，并指出最容易写错的边界条件：\n\n\`\`\`\n${String(a.verbatimCode || '').slice(0, 480)}\n\`\`\``;
+    } else if (kind === 'vid' && vids[idx]) {
+      const a = vids[idx];
+      qText = `请结合视频《${a.sourceTitle}》(${fmtSecMmSs(a.startSec)}–${fmtSecMmSs(a.endSec)}) 这段讲授要点，帮我核对直觉并给一个反例检验：\n\n「${String(a.transcriptSnippet || a.keyTakeaway || '').slice(0, 400)}」`;
+    }
+    if (!qText) return;
+    pop.hidden = true;
+    setTutorCollapsed(false);
+    askTutor('breakdown', qText);
+  }));
+}
+
+function toggleAnchorPopover(stage, p, n, lesson) {
+  const pop = $('#curr-anchor-pop', stage);
+  if (!pop) return;
+  if (!pop.hidden) {
+    pop.hidden = true;
+    return;
+  }
+  pop.hidden = false;
+  renderAnchorPopoverBody(pop, p, n, lesson);
 }
 
 // 页边批注本：单色线性图标
@@ -4566,11 +5184,37 @@ function renderTutorBody() {
       <div class="curr-mt-q"><b aria-hidden="true">Q</b>
         <div>${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>${m.meta ? `<small>${esc(m.meta)}</small>` : ''}` : `<p>${esc(String(m.text).replace(/\s*（当前正在看第[^）]*）\s*$/, ''))}</p>`}</div>
       </div>` : `
-      <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}">
-        <header><span>导师批注</span><span class="curr-mt-acts">${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button></span></header>
-        <div class="curr-tutor-text">${renderRichMd(m.text)}</div>
+      <article class="curr-mt-a" data-speaking="${TSPEAK.idx === i ? 1 : 0}" data-streaming="${m.streaming ? 1 : 0}">
+        <header><span>${m.streaming ? (m.drawingBoard ? '导师正在执笔绘制白板…' : '导师正在流式批注…') : (m.nudge ? '导师主动来问' : '导师批注')}</span><span class="curr-mt-acts">${m.streaming ? '' : `${tutorCpBtn(m, i)}<button class="curr-tspeak" data-ti="${i}" aria-pressed="${TSPEAK.idx === i ? 'true' : 'false'}" title="用 ${esc(VOICE.voice)} 音色朗读这条批注" aria-label="朗读这条批注">${TSPEAK.idx === i ? MT_ICON.stop : MT_ICON.speak}</button>`}</span></header>
+        ${tutorWhyHtml(m)}
+        <div class="curr-tutor-text">${m.text ? renderRichMd(m.text) : '<div class="curr-chat-typing"><i></i><i></i><i></i></div>'}</div>
+        ${tutorNudgeHtml(m, i)}${tutorSuggestHtml(m, i)}
+        ${m.whiteboard ? `
+          <div class="curr-wb-card">
+            <div class="curr-wb-card-top">
+              <span class="curr-wb-card-badge">AI 白板</span>
+              <b title="${esc(m.whiteboard.title || '导师白板')}">${esc(m.whiteboard.title || '导师白板')}</b>
+            </div>
+            ${m.whiteboard.reason ? `<p class="curr-wb-card-why">${esc(m.whiteboard.reason)}</p>` : ''}
+            <div class="curr-wb-card-foot">
+              <span>${m.whiteboard.nodes?.length || 0} 节点 · ${m.whiteboard.edges?.length || 0} 连线</span>
+              <button type="button" class="curr-wb-open" data-ti="${i}">打开板书 ↗</button>
+            </div>
+          </div>` : ''}
+        ${m.anatomy ? `
+          <div class="curr-wb-card curr-an-card">
+            <div class="curr-wb-card-top">
+              <span class="curr-wb-card-badge curr-an-badge">ANATOMY</span>
+              <b title="${esc(m.anatomy.title)}">${esc(m.anatomy.title)}</b>
+            </div>
+            ${m.anatomy.metaphor ? `<p class="curr-wb-card-why">装置隐喻：${esc(m.anatomy.metaphor)}</p>` : ''}
+            <div class="curr-wb-card-foot">
+              <span>等距互动原理剖面机</span>
+              <button type="button" class="curr-an-open" data-ti="${i}">打开互动原理机 ↗</button>
+            </div>
+          </div>` : ''}
       </article>`).join('')) +
-    `<div id="curr-tutor-typing" ${S.tutorBusy ? '' : 'hidden'}>
+    `<div id="curr-tutor-typing" ${S.tutorBusy && !S.tutorHistory[S.tutorHistory.length - 1]?.streaming ? '' : 'hidden'}>
       <article class="curr-mt-a"><header><span>导师正在批注…</span></header>
       <div class="curr-chat-typing"><i></i><i></i><i></i></div></article></div>`;
   body.scrollTop = body.scrollHeight;
@@ -4645,10 +5289,264 @@ function tutorSpeakToggle(i) {
 }
 
 
-async function sendTutor(preset, quote) {
+// ── 教学导演：教法说明 / 工具推荐 / 主动询问 ──
+function tutorWhyHtml(m) {
+  const t = m.teaching;
+  if (!t || !t.rationale || m.streaming) return '';
+  return `<div class="curr-mt-why" title="${esc((t.signals || []).join(' · '))}"><b>教法</b><span>${esc(t.rationale)}</span></div>`;
+}
+function lastAiIndex() {
+  for (let i = S.tutorHistory.length - 1; i >= 0; i--) if (S.tutorHistory[i].role === 'ai') return i;
+  return -1;
+}
+function tutorSuggestHtml(m, i) {
+  const sg = m.teaching?.suggest;
+  if (!sg || m.suggestDone || m.streaming || i !== lastAiIndex()) return '';
+  const icon = sg.tool === 'anatomy' ? '⚙' : '▶';
+  const yes = sg.tool === 'anatomy' ? '做一台' : '去闯关';
+  return `<div class="curr-mt-suggest"><span>${icon} ${esc(sg.reason)}</span><button type="button" class="curr-sg-yes" data-ti="${i}">${yes}</button><button type="button" class="curr-sg-no" data-ti="${i}">不用</button></div>`;
+}
+function tutorNudgeHtml(m, i) {
+  if (!m.nudge || m.nudgeDone) return '';
+  return `<div class="curr-mt-nudge">${(m.nudge.options || []).map((o, oi) => `<button type="button" class="curr-nudge-opt" data-ti="${i}" data-oi="${oi}">${esc(o)}</button>`).join('')}</div>`;
+}
+function runSlashTool(tool, concept, contextText) {
+  const n = curNode();
+  if (!n) return;
+  if (tool === 'anatomy') {
+    const lesson = curLesson(n);
+    const c = String(concept || lesson?.title || n.title || '').trim();
+    if (c) void buildAnatomy(c, contextText || '', undefined, false);
+  } else if (tool === 'game') {
+    const saved = Array.isArray(S.project?.games?.[n.id]) ? S.project.games[n.id] : [];
+    if (saved.length) {
+      const latest = saved[saved.length - 1];
+      opts.onOpenGame?.({ artifact: latest, loading: false, unitTitle: `${n.id} · ${n.title}`, focusConcept: latest.focusConcept, progress: null });
+    } else {
+      void buildGame(concept || '', false);
+    }
+  }
+}
+
+// ── / 召唤：模式、口吻、白板、原理机、闯关（不选就交给教学导演）
+const SLASH_CMDS = [
+  { k: 'mode', v: 'breakdown', label: '精讲', alias: ['jj', 'concept'], tip: '把概念拆开讲透' },
+  { k: 'mode', v: 'practice', label: '练习', alias: ['lx', 'practice'], tip: '出一道紧扣卡点的小题' },
+  { k: 'mode', v: 'hint', label: '提示', alias: ['ts', 'hint'], tip: '只给下一步方向，不给答案' },
+  { k: 'mode', v: 'qa', label: '问答', alias: ['wd', 'qa'], tip: '围绕问题直接答疑' },
+  { k: 'persona', v: 'platonic', label: '柏拉图', alias: ['blt', 'platonic'], tip: '言简意赅、反问引导' },
+  { k: 'persona', v: 'direct', label: '直给', alias: ['zg', 'direct'], tip: '零铺垫直接给结论' },
+  { k: 'persona', v: 'drill', label: '压测', alias: ['yc', 'drill'], tip: '反手出微题逼出边界' },
+  { k: 'tool', v: 'whiteboard', label: '白板', alias: ['bb', 'wb', 'board'], tip: '这一问一定画白板' },
+  { k: 'tool', v: 'anatomy', label: '原理机', alias: ['ylj', 'anatomy'], tip: '把概念做成可拨动的原理机' },
+  { k: 'tool', v: 'game', label: '闯关', alias: ['cg', 'game'], tip: '打开/生成本单元实战关卡' },
+];
+const SLASH = { items: [], idx: 0 };
+function slashQuery(ta) {
+  const before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
+  const m = before.match(/(?:^|\s)\/([^\s/]{0,8})$/);
+  return m ? m[1] : null;
+}
+function renderSlashPop(ta) {
+  const pop = $('#curr-slash-pop');
+  if (!pop) return;
+  const q = slashQuery(ta);
+  if (q === null) { pop.hidden = true; SLASH.items = []; return; }
+  const ql = q.toLowerCase();
+  SLASH.items = SLASH_CMDS.filter(c => !ql || c.label.includes(q) || c.alias.some(a => a.startsWith(ql)));
+  if (!SLASH.items.length) { pop.hidden = true; return; }
+  SLASH.idx = Math.min(SLASH.idx, SLASH.items.length - 1);
+  const GROUP = { mode: '教法', persona: '口吻', tool: '工具' };
+  pop.innerHTML = SLASH.items.map((c, i) => `<button type="button" role="option" class="curr-slash-item" data-si="${i}" aria-selected="${i === SLASH.idx ? 'true' : 'false'}"><em>${GROUP[c.k]}</em><b>/${esc(c.label)}</b><small>${esc(c.tip)}</small></button>`).join('');
+  pop.hidden = false;
+}
+function slashChipsHtml() {
+  const s = S.slash || {};
+  const chips = [];
+  if (s.mode) chips.push(['mode', TUTOR_MODE_LABEL[s.mode]]);
+  if (s.persona) chips.push(['persona', TUTOR_PERSONAS.find(x => x[0] === s.persona)?.[1] || s.persona]);
+  if (s.whiteboard) chips.push(['whiteboard', '白板']);
+  if (s.pendingTool) chips.push(['pendingTool', s.pendingTool === 'anatomy' ? '原理机' : '闯关']);
+  return chips.map(([k, l]) => `<button type="button" class="curr-slash-chip" data-sk="${k}" title="点击取消">/${esc(l)} ×</button>`).join('');
+}
+function renderSlashChips() {
+  const box = $('#curr-slash-chips');
+  if (box) box.innerHTML = slashChipsHtml();
+  const h = $('#curr-tutor-hint');
+  if (h) h.textContent = tutorHintText();
+  const ta = $('#curr-tutor-ta');
+  if (ta) {
+    ta.placeholder = S.slash?.pendingTool === 'anatomy'
+      ? '输入想做成原理机的概念（直接按 Enter 默认用本节主题）…'
+      : S.slash?.pendingTool === 'game'
+        ? '可选输入闯关聚焦点（直接按 Enter 立即启动本单元关卡）…'
+        : '在页边写下你的疑问…（输入 / 召唤 精讲·练习·白板·原理机·闯关）';
+  }
+}
+function parseInlineSlashes(rawText, baseSlash) {
+  let rest = String(rawText || '').trim();
+  const next = { ...(baseSlash || {}) };
+  let directTool = next.pendingTool || null;
+  delete next.pendingTool;
+  while (rest.startsWith('/')) {
+    const m = rest.match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+    if (!m) break;
+    const tok = m[1];
+    const tl = tok.toLowerCase();
+    const cmd = SLASH_CMDS.find(c => c.label === tok || c.alias.includes(tl));
+    if (!cmd) break;
+    rest = (m[2] || '').trim();
+    if (cmd.k === 'mode') next.mode = cmd.v;
+    else if (cmd.k === 'persona') next.persona = cmd.v;
+    else if (cmd.k === 'tool' && cmd.v === 'whiteboard') next.whiteboard = true;
+    else if (cmd.k === 'tool') directTool = cmd.v;
+  }
+  return { text: rest, slash: next, directTool };
+}
+function applySlash(ta, cmd) {
+  if (!cmd) return;
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos).replace(/(^|\s)\/[^\s/]{0,8}$/, '$1');
+  ta.value = before + ta.value.slice(pos);
+  const pop = $('#curr-slash-pop');
+  if (pop) pop.hidden = true;
+  if (cmd.k === 'tool' && cmd.v !== 'whiteboard') {
+    const rest = ta.value.trim();
+    if (rest || cmd.v === 'game') {
+      ta.value = '';
+      signal({ kind: 'tool_accept', tool: cmd.v });
+      runSlashTool(cmd.v, rest, rest);
+      return;
+    }
+    S.slash = { ...(S.slash || {}), pendingTool: cmd.v };
+    renderSlashChips();
+    ta.focus();
+    return;
+  }
+  if (cmd.k === 'mode') S.slash = { ...(S.slash || {}), mode: cmd.v };
+  if (cmd.k === 'persona') S.slash = { ...(S.slash || {}), persona: cmd.v };
+  if (cmd.k === 'tool') S.slash = { ...(S.slash || {}), whiteboard: true };
+  renderSlashChips();
+  ta.focus();
+}
+function bindSlash(v) {
+  const ta = $('#curr-tutor-ta', v);
+  if (!ta) return;
+  ta.addEventListener('input', () => { SLASH.idx = 0; renderSlashPop(ta); });
+  ta.addEventListener('keydown', (e) => {
+    const pop = $('#curr-slash-pop');
+    const open = !!pop && !pop.hidden && SLASH.items.length > 0;
+    if (open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      SLASH.idx = (SLASH.idx + (e.key === 'ArrowDown' ? 1 : -1) + SLASH.items.length) % SLASH.items.length;
+      renderSlashPop(ta);
+      return;
+    }
+    if (open && (e.key === 'Enter' || e.key === 'Tab')) { e.preventDefault(); applySlash(ta, SLASH.items[SLASH.idx]); return; }
+    if (open && e.key === 'Escape') { e.preventDefault(); pop.hidden = true; return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTutor(); }
+  });
+  ta.addEventListener('blur', () => setTimeout(() => { const pop = $('#curr-slash-pop'); if (pop) pop.hidden = true; }, 150));
+  $('#curr-slash-pop', v)?.addEventListener('mousedown', (e) => {
+    const b = e.target.closest('.curr-slash-item');
+    if (!b) return;
+    e.preventDefault();
+    applySlash(ta, SLASH.items[Number(b.dataset.si)]);
+  });
+  $('#curr-slash-chips', v)?.addEventListener('click', (e) => {
+    const b = e.target.closest('.curr-slash-chip');
+    if (!b) return;
+    const s = { ...(S.slash || {}) };
+    delete s[b.dataset.sk];
+    S.slash = s;
+    renderSlashChips();
+  });
+}
+
+// ── 学习行为信号（只记行为，批量上报）
+const SIG = { queue: [], timer: null };
+function signal(ev) {
+  const nodeId = ev.nodeId || curNode()?.id;
+  if (!S.project || !nodeId) return;
+  SIG.queue.push({ ...ev, nodeId });
+  clearTimeout(SIG.timer);
+  SIG.timer = setTimeout(() => { void flushSignals(); }, 1200);
+}
+async function flushSignals() {
+  clearTimeout(SIG.timer);
+  SIG.timer = null;
+  const events = SIG.queue.splice(0);
+  if (!events.length || !S.project || destroyed) return;
+  try {
+    const r = await api('POST', `/api/projects/${S.project.id}/signals`, { events });
+    if (r?.behavior && S.project?.learnerProfile) S.project.learnerProfile.behavior = r.behavior;
+  } catch { /* 行为信号失败不影响学习 */ }
+}
+
+// ── 页面停留 + 主动开口（停留 ≥150s 且 2 分钟内没互动）
+const DWELL = { key: '', activeMs: 0, lastTick: 0, lastInteract: 0, nudged: new Set(), busy: false };
+function dwellKey() {
+  return S.step === 4 && !S.examOpen && S.nodeId && S.lessonIdx ? `${S.nodeId}|${S.lessonIdx}|${S.lessonPage}` : '';
+}
+function flushDwell() {
+  if (!DWELL.key) return;
+  const sec = Math.round(DWELL.activeMs / 1000);
+  if (sec >= 20) {
+    const [nodeId, lessonNo, page] = DWELL.key.split('|');
+    signal({ kind: 'dwell', nodeId, lessonNo, page: Number(page), sec });
+  }
+}
+function dwellTick() {
+  if (destroyed) return;
+  const now = Date.now();
+  const delta = DWELL.lastTick ? Math.min(10_000, now - DWELL.lastTick) : 0;
+  DWELL.lastTick = now;
+  const key = dwellKey();
+  if (key !== DWELL.key) { flushDwell(); DWELL.key = key; DWELL.activeMs = 0; return; }
+  if (!key || document.hidden) return;
+  DWELL.activeMs += delta;
+  const quietMs = now - (DWELL.lastInteract || 0);
+  const narrating = VOICE.playing && VOICE.key === VOICE.viewKey;
+  const overlayOpen = !!rootEl.querySelector('.curr-wb-panel');
+  if (overlayOpen) return;
+  if (DWELL.activeMs >= 150_000 && quietMs >= 120_000 && !DWELL.nudged.has(key) && !DWELL.busy && !S.tutorBusy && !S.theater && !narrating) {
+    void maybeNudge(key);
+  }
+}
+async function maybeNudge(key) {
+  DWELL.nudged.add(key);
+  DWELL.busy = true;
+  try {
+    const [nodeId, lessonNo, pageStr] = key.split('|');
+    const page = Number(pageStr);
+    const lesson = curLesson(curNode());
+    const scene = lesson?.classroom?.scenes?.[page];
+    const r = await api('POST', `/api/projects/${S.project.id}/nodes/${nodeId}/nudge`, {
+      lessonNo, page, dwellSec: Math.round(DWELL.activeMs / 1000), pageTitle: scene?.title || '',
+    });
+    if (!r?.speak || destroyed || dwellKey() !== key) return;
+    setTutorCollapsed(false);
+    S.tutorHistory.push({ role: 'ai', text: r.text, nudge: { options: r.options || [] }, at: new Date().toISOString() });
+    renderTutorBody();
+  } catch { /* 主动询问失败就不打扰 */ } finally {
+    DWELL.busy = false;
+  }
+}
+
+async function sendTutor(preset, quote, boardContext) {
   if (S.tutorBusy) { toast('导师正在回答上一问'); return; }
   const ta = $('#curr-tutor-ta');
-  const text = (preset ?? ta?.value ?? '').trim();
+  const rawInput = (preset ?? ta?.value ?? '').trim();
+  const parsed = parseInlineSlashes(rawInput, S.slash);
+  if (parsed.directTool) {
+    S.slash = {};
+    renderSlashChips();
+    if (!preset && ta) ta.value = '';
+    signal({ kind: 'tool_accept', tool: parsed.directTool });
+    runSlashTool(parsed.directTool, parsed.text, parsed.text);
+    return;
+  }
+  const text = parsed.text;
   if (!text) return;
   const p = S.project;
   const n = curNode();
@@ -4656,26 +5554,123 @@ async function sendTutor(preset, quote) {
   const lesson = curLesson(n);
   const scene = lesson?.classroom?.scenes?.[S.lessonPage];
   const pageNote = scene ? `（当前正在看第 ${lesson.no} 节第 ${S.lessonPage + 1} 页幻灯片：${scene.title || ''}）` : '';
-  const mode = S.tutorMode;
-  const persona = curPersona();
+  const slash = parsed.slash;
+  S.slash = {};
+  renderSlashChips();
+  DWELL.lastInteract = Date.now();
   const slidePage = scene ? S.lessonPage : null;
-  S.tutorHistory.push({ role: 'user', text, quote, meta: `${TUTOR_MODE_LABEL[mode]} · ${TUTOR_PERSONAS.find(x => x[0] === persona)?.[1] || ''} · 第 ${S.lessonPage + 1} 页` });
+  const metaBits = [
+    slash.mode && `/${TUTOR_MODE_LABEL[slash.mode]}`,
+    slash.persona && `/${TUTOR_PERSONAS.find(x => x[0] === slash.persona)?.[1] || ''}`,
+    slash.whiteboard && '/白板',
+  ].filter(Boolean);
+  S.tutorHistory.push({ role: 'user', text, quote, meta: `${metaBits.length ? metaBits.join(' ') : '导演自动'} · 第 ${S.lessonPage + 1} 页` });
+  const liveAi = { role: 'ai', text: '', lessonNo: S.lessonIdx, slidePage, whiteboard: null, streaming: true, drawingBoard: false };
+  S.tutorHistory.push(liveAi);
   if (!preset && ta) ta.value = '';
   S.tutorBusy = true;
   const send = $('#curr-tutor-send');
   if (send) send.disabled = true;
   renderTutorBody();
+
+  let lastRenderAt = 0;
+  let rafPending = false;
+  const scheduleTutorRender = () => {
+    if (S.nodeId !== n.id) return;
+    const now = performance.now();
+    if (now - lastRenderAt >= 80) {
+      lastRenderAt = now;
+      renderTutorBody();
+      return;
+    }
+    if (!rafPending) {
+      rafPending = true;
+      window.setTimeout(() => {
+        rafPending = false;
+        lastRenderAt = performance.now();
+        if (S.nodeId === n.id) renderTutorBody();
+      }, 80);
+    }
+  };
+
+  let draftBoardId = `wb-draft-${Date.now().toString(36)}`;
+  let streamedBoardOpened = false;
   try {
-    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor`, {
-      message: `${text}\n${pageNote}`.trim(), mode: TUTOR_MODE_API[mode] || 'read', persona,
-      lessonNo: S.lessonIdx, slidePage, selectedQuote: quote || undefined,
-    });
+    const payload = {
+      message: `${text}\n${pageNote}`.trim(),
+      ...(slash.mode ? { mode: TUTOR_MODE_API[slash.mode] || 'read' } : {}),
+      ...(slash.persona ? { persona: slash.persona } : {}),
+      ...(slash.whiteboard ? { forceWhiteboard: true } : {}),
+      lessonNo: S.lessonIdx,
+      slidePage,
+      selectedQuote: quote || undefined,
+      boardContext: boardContext || undefined,
+    };
+    const r = typeof opts.adapter.tutorStream === 'function'
+      ? await opts.adapter.tutorStream(n.id, payload, {
+          onProse: (proseText) => {
+            liveAi.text = proseText;
+            scheduleTutorRender();
+          },
+          onWbStart: (info) => {
+            liveAi.drawingBoard = true;
+            scheduleTutorRender();
+            if (!streamedBoardOpened) {
+              streamedBoardOpened = true;
+              opts.onOpenWhiteboard?.({
+                id: draftBoardId,
+                title: info.title || '导师正在绘制白板…',
+                reason: info.reason || '边讲边画梳理当前概念结构',
+                nodes: [],
+                edges: [],
+                updatedAt: new Date().toISOString(),
+              }, { streaming: true });
+            }
+          },
+          onWbPatch: (wb) => {
+            if (wb?.id) draftBoardId = wb.id;
+            liveAi.drawingBoard = true;
+            liveAi.whiteboard = wb;
+            streamedBoardOpened = true;
+            opts.onOpenWhiteboard?.(wb, { streaming: true });
+          },
+        })
+      : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor`, payload);
+
     if (r.project && S.project?.id === r.project.id) { S.project = r.project; syncProfileBadges(); }
-    S.tutorHistory.push({ role: 'ai', text: r.reply || '（模型未回复）', lessonNo: S.lessonIdx, slidePage });
+    const wb = r.whiteboard || null;
+    const savedTurns = r.project?.tutor?.[n.id] || [];
+    const lastSavedAi = [...savedTurns].reverse().find((t) => t.role === 'assistant');
+    liveAi.text = r.reply || '（模型未回复）';
+    liveAi.whiteboard = wb;
+    liveAi.teaching = r.teaching || null;
+    liveAi.at = lastSavedAi?.at || new Date().toISOString();
+    liveAi.streaming = false;
+    liveAi.drawingBoard = false;
     if (r.autoCheckpoint) S.tutorHistory.push({ role: 'sys', text: '' });
+    if (wb) {
+      opts.onOpenWhiteboard?.(wb, { streaming: false });
+    } else if (streamedBoardOpened) {
+      opts.onOpenWhiteboard?.(null);
+    }
+    if (r.action && S.nodeId === n.id) {
+      if (r.action.type === 'open_anatomy') {
+        signal({ kind: 'tool_accept', tool: 'anatomy' });
+        runSlashTool('anatomy', r.action.concept || '', liveAi.text || '');
+      } else if (r.action.type === 'open_game') {
+        signal({ kind: 'tool_accept', tool: 'game' });
+        runSlashTool('game', r.action.concept || '', '');
+      } else if (r.action.type === 'goto_page' && Number.isFinite(Number(r.action.page))) {
+        const moved = goPage(Number(r.action.page) - 1);
+        if (moved) toast(`导师已为你翻到第 ${Number(r.action.page)} 页`, 'ok');
+      }
+    }
     refreshHealth();
   } catch (e) {
-    S.tutorHistory.push({ role: 'ai', text: `❌ ${e.message}` });
+    liveAi.text = liveAi.text ? `${liveAi.text}\n\n❌ ${e.message}` : `❌ ${e.message}`;
+    liveAi.streaming = false;
+    liveAi.drawingBoard = false;
+    if (streamedBoardOpened) opts.onOpenWhiteboard?.(null);
   } finally {
     S.tutorBusy = false;
     const s2 = $('#curr-tutor-send');
@@ -4829,6 +5824,29 @@ function exportTranscript(kind) {
   downloadText(`${p.id}-notes-${stamp}.md`, md, 'text/markdown;charset=utf-8');
 }
 
+function behaviorPaneHtml(p) {
+  const lp = lpOf(p);
+  const b = lp.behavior || null;
+  const n = curNode();
+  const mastery = n && lp.bktMastery?.[n.id] != null ? Math.round(lp.bktMastery[n.id] * 100) : null;
+  const hint = n ? lp.hintLevelByNode?.[n.id] : null;
+  const lastTeach = [...(p.tutor?.[n?.id] || [])].reverse().filter(t => t.role === 'assistant' && t.teaching?.rationale).slice(0, 3);
+  const tools = b?.tools || {};
+  const tl = (k, l) => tools[k] && (tools[k].offered || tools[k].accepted || tools[k].declined) ? `<span>${l} 推荐 ${tools[k].offered || 0} · 接受 ${tools[k].accepted || 0} · 跳过 ${tools[k].declined || 0}${tools[k].helped ? ` · 帮上忙 ${tools[k].helped}` : ''}</span>` : '';
+  return `<div class="curr-lpm-behavior">
+    <div class="curr-lpm-hermes-hd"><div><b>学习行为 · 教学导演的依据</b><small>只记行为，不推断性格</small></div></div>
+    <dl class="curr-lpm-bdl">
+      <div><dt>本单元掌握度</dt><dd>${mastery != null ? `${mastery}%` : '—'}</dd></div>
+      <div><dt>当前提示级别</dt><dd>H${hint || 1}</dd></div>
+      <div><dt>连续卡住</dt><dd>${b?.confusionStreak || 0} 轮</dd></div>
+      <div><dt>闯关</dt><dd>${b ? `${b.games?.win || 0} 胜 ${b.games?.lose || 0} 负` : '—'}</dd></div>
+    </dl>
+    <p class="curr-lpm-chips">${tl('whiteboard', '白板')}${tl('anatomy', '原理机')}${tl('game', '闯关')}${b?.nudges?.shown ? `<span>主动询问 ${b.nudges.shown} 次 · 回应 ${b.nudges.replied || 0} · 关掉 ${b.nudges.dismissed || 0}</span>` : ''}</p>
+    ${(b?.dwellHotspots || []).length ? `<p class="curr-lpm-bhot"><small>停留最久</small>${b.dwellHotspots.slice(0, 3).map(h => `<span>${esc(h.nodeId)} 第 ${esc(h.lessonNo)} 节第 ${Number(h.page) + 1} 页 · ${Math.max(1, Math.round(h.sec / 60))} 分钟</span>`).join('')}</p>` : ''}
+    ${lastTeach.length ? `<h5 class="curr-lpm-why-h">我为什么这样教你</h5><ul class="curr-lpm-why">${lastTeach.map(t => `<li>${esc(t.teaching.rationale)}</li>`).join('')}</ul>` : '<p class="curr-lpm-hermes-note">和导师多聊几轮，这里会出现「我为什么这样教你」。</p>'}
+  </div>`;
+}
+
 function renderProfileModal() {
   const p = S.project;
   if (!p || !LPM.open) { $('#curr-lp-modal')?.remove(); return; }
@@ -4836,6 +5854,9 @@ function renderProfileModal() {
   const d = lpDiff(p);
   const mastered = lp.masteredConcepts || [];
   const blind = lp.recurringBlindSpots || [];
+  const cogStyle = lp.cognitiveStyle || [];
+  const insights = lp.recentInsights || [];
+  const lens = lp.disciplineLens || null;
   const cps = (p.checkpoints || []).slice().reverse();
   let host = $('#curr-lp-modal');
   const fresh = !host;
@@ -4848,7 +5869,25 @@ function renderProfileModal() {
       <dl class="curr-lpm-dl">
         <div><dt>推断基础</dt><dd>${esc(lp.priorSummary || '未填写基础说明')}</dd></div>
         <div><dt>深度目标</dt><dd>${esc(lp.targetDepth || '—')}${lp.difficultyLocked ? '<em>难度已手动锁定</em>' : '<em>随考场成绩自动微调</em>'}</dd></div>
+        ${lens ? `<div><dt>学科教授魂</dt><dd><b>${esc(lens.label)}</b> <em>${esc(lens.focus)}</em></dd></div>` : ''}
       </dl>
+      <div class="curr-lpm-hermes">
+        <div class="curr-lpm-hermes-hd">
+          <div><b>Hermes 后台静默侧写</b><small>${lp.lastDistilledAt ? `最近蒸馏 ${fmtDate(lp.lastDistilledAt).slice(5)} ${fmtTime(lp.lastDistilledAt)}` : '随伴学与交卷自动后台提炼'}</small></div>
+          <button type="button" class="curr-lpm-distill" data-distill-profile ${LPM.busy ? 'disabled' : ''}>${LPM.busy ? '蒸馏中…' : '↻ 立即蒸馏侧写'}</button>
+        </div>
+        <p class="curr-lpm-hermes-note">${esc(lp.profilerNote || '尚未完成首次后台侧写；多聊两轮伴学或点右上角立即蒸馏，即可提炼你的认知偏好与思维盲区。')}</p>
+        <div class="curr-lpm-hermes-row">
+          <small>认知偏好</small>
+          <p class="curr-lpm-chips" data-k="style">${cogStyle.length ? cogStyle.map(x => `<span>${esc(x)}<button data-rm-style="${esc(x)}" title="移除此偏好" ${LPM.busy ? 'disabled' : ''}>×</button></span>`).join('') : '<em>持续观察中…</em>'}</p>
+        </div>
+        ${insights.length ? `
+        <div class="curr-lpm-hermes-row">
+          <small>近期关键突破</small>
+          <ul class="curr-lpm-insights">${insights.slice().reverse().map(x => `<li><span>${esc(x)}</span><button data-rm-insight="${esc(x)}" title="移除" ${LPM.busy ? 'disabled' : ''}>×</button></li>`).join('')}</ul>
+        </div>` : ''}
+      </div>
+      ${behaviorPaneHtml(p)}
       <h4 class="curr-lpm-h"><b>校准难度</b><small>考官出卷与导师讲解都按此档位</small></h4>
       <div class="curr-lpm-dial" role="radiogroup" aria-label="校准难度">
         ${DIFF_OPTS.map(([k, l, sub]) => `<button role="radio" data-diff="${k}" aria-checked="${d === k ? 'true' : 'false'}" ${LPM.busy ? 'disabled' : ''}><span>${k}</span><b>${l}</b><small>${sub}</small></button>`).join('')}
@@ -4930,6 +5969,12 @@ function renderProfileModal() {
       }
       const ms = e.target.closest('[data-master]');
       if (ms && !ms.disabled) { saveProfile({ markMastered: ms.dataset.master }, '已移入已掌握概念'); return; }
+      const rs = e.target.closest('[data-rm-style]');
+      if (rs && !rs.disabled) { saveProfile({ removeCognitiveStyle: rs.dataset.rmStyle }, '已移除认知偏好'); return; }
+      const ri = e.target.closest('[data-rm-insight]');
+      if (ri && !ri.disabled) { saveProfile({ removeInsight: ri.dataset.rmInsight }, '已移除记忆条目'); return; }
+      const dp = e.target.closest('[data-distill-profile]');
+      if (dp && !dp.disabled) { void distillProfileNow(); return; }
       const ex = e.target.closest('[data-export]');
       if (ex && !ex.disabled) exportTranscript(ex.dataset.export);
     });
@@ -5269,7 +6314,13 @@ function renderExam() {
         ${gr.nudge ? `<div class="curr-ink-nudge"><small>考官点拨 · 关键反例</small>${renderRichMd(gr.nudge)}</div>` : ''}
         ${gr.prescription ? `<div class="curr-ink-rx"><small>补课处方</small>${renderRichMd(gr.prescription)}</div>` : ''}
         ${(gr.weakPoints || []).length ? `<div class="curr-ink-weak"><b>薄弱点</b>${gr.weakPoints.map(w => `<span>${esc(w)}</span>`).join('')}</div>` : ''}
-        <div class="curr-ink-review">${gr.review && gr.review !== gr.prescription ? `<span>${esc(gr.review)}</span>` : '<span></span>'}<button class="curr-ink-back" data-no="${esc(reviewNo || S.lessonIdx || '')}">返回${reviewNo ? `第 ${esc(reviewNo)} 节` : ''}微课复习 ↗</button></div>
+        <div class="curr-ink-review">
+          ${gr.review && gr.review !== gr.prescription ? `<span>${esc(gr.review)}</span>` : '<span></span>'}
+          <span class="curr-ink-acts">
+            <button class="curr-ink-tutor" data-qi="${qi}" data-no="${esc(reviewNo || S.lessonIdx || '')}">带错因去伴学画图复盘 ↗</button>
+            <button class="curr-ink-back" data-no="${esc(reviewNo || S.lessonIdx || '')}">返回${reviewNo ? `第 ${esc(reviewNo)} 节` : ''}微课复习 ↗</button>
+          </span>
+        </div>
       </div>` : ''}
     </article>`;
   };
@@ -5403,6 +6454,25 @@ function renderExam() {
     renderV04();
   };
   $$('.curr-ink-back', room).forEach(b => b.addEventListener('click', () => backTo(b.dataset.no)));
+  $$('.curr-ink-tutor', room).forEach(b => b.addEventListener('click', () => {
+    const qi = Number(b.dataset.qi);
+    const q = qs[qi];
+    const gr = q ? gradeOf(q) : null;
+    backTo(b.dataset.no);
+    setTutorCollapsed(false);
+    if (!q || !gr) return;
+    const errLabel = XM_ERR[gr.errorType]?.[0] || gr.errorType || '理解偏差';
+    const weakList = (gr.weakPoints || []).join('、');
+    const parts = [
+      `我在单元《${n.title}》结课考第 ${qi + 1} 题得了 ${gr.score}/${gr.max} 分（错因类型：${errLabel}）。`,
+      `原题摘要：${String(q.prompt || '').replace(/\s+/g, ' ').slice(0, 160)}`,
+      weakList ? `考官标出的薄弱点：${weakList}` : '',
+      gr.nudge ? `考官反例点拨：${gr.nudge}` : '',
+      gr.prescription ? `补课处方：${gr.prescription}` : '',
+      '请先直接戳破我这道题最关键的误区，并主动在左侧展开一张互动白板，把「我容易犯的错路 vs 正确机制/推导链」对照画出来。',
+    ].filter(Boolean);
+    setTimeout(() => askTutor('breakdown', parts.join('\n')), 60);
+  }));
   $('#curr-exam-weak', room)?.addEventListener('click', (e) => backTo(e.currentTarget.dataset.no));
   $('#curr-exam-next', room)?.addEventListener('click', () => {
     examTimerStop();
@@ -5583,6 +6653,147 @@ function emitUiState() {
   });
 }
 
+async function distillProfileNow() {
+  const p = S.project;
+  if (!p || LPM.busy) return;
+  LPM.busy = true;
+  renderProfileModal();
+  try {
+    const r = await api('POST', `/api/projects/${p.id}/profile/distill`, { force: true });
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    syncProfileBadges();
+    toast('Hermes 侧写蒸馏已完成', 'ok');
+    refreshHealth();
+  } catch (e) {
+    toast(`侧写蒸馏失败：${e.message}`, 'error');
+  } finally {
+    LPM.busy = false;
+    renderProfileModal();
+  }
+}
+
+async function buildAnatomy(concept, contextText, turnAt, force, turnIdx) {
+  const p = S.project;
+  const n = curNode();
+  if (!p || !n || !concept) return;
+  let lastProgress: AnatomyProgressInfo = {
+    stage: 'metaphor',
+    label: '构思物理隐喻与等距零件…',
+    pct: 10,
+    chars: 0,
+  };
+  opts.onOpenAnatomy?.({
+    artifact: null,
+    loading: true,
+    concept,
+    contextText,
+    turnAt,
+    progress: lastProgress,
+  });
+  try {
+    const payload = {
+      concept,
+      contextText: contextText || undefined,
+      turnAt: turnAt || undefined,
+      force: !!force,
+    };
+    const r =
+      typeof opts.adapter?.anatomyStream === 'function'
+        ? await opts.adapter.anatomyStream(n.id, payload, {
+            onProgress: (info) => {
+              if (destroyed) return;
+              lastProgress = info;
+              opts.onOpenAnatomy?.({
+                artifact: null,
+                loading: true,
+                concept,
+                contextText,
+                turnAt,
+                progress: info,
+              });
+            },
+          })
+        : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/anatomy`, payload);
+    if (destroyed) return;
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    const artifact = r.artifact || null;
+    if (artifact && Number.isInteger(turnIdx) && S.tutorHistory[turnIdx]) {
+      S.tutorHistory[turnIdx].anatomy = artifact;
+      if (S.nodeId === n.id) renderTutorBody();
+    }
+    const mt = $('#curr-tutor-mounts');
+    if (mt && S.project && S.nodeId === n.id) {
+      mt.innerHTML = tutorMountsHtml(S.project, curNode() || n);
+    }
+    opts.onOpenAnatomy?.(
+      artifact
+        ? { artifact, loading: false, concept: artifact.concept, contextText, turnAt, progress: null }
+        : null,
+    );
+    refreshHealth();
+  } catch (e) {
+    opts.onOpenAnatomy?.(null);
+    toast(`原理剖面机生成失败：${e.message}`, 'error');
+  }
+}
+
+async function buildGame(focusConcept, force) {
+  const p = S.project;
+  const n = curNode();
+  if (!p || !n) return;
+  const unitTitle = `${n.id} · ${n.title}`;
+  opts.onOpenGame?.({
+    artifact: null,
+    loading: true,
+    unitTitle,
+    focusConcept: focusConcept || undefined,
+    progress: {
+      stage: 'design',
+      label: '正在将单元核心规则转译为实战游戏机制…',
+      pct: 10,
+      chars: 0,
+    },
+  });
+  try {
+    const payload = {
+      focusConcept: focusConcept || undefined,
+      force: !!force,
+    };
+    const r =
+      typeof opts.adapter?.gameStream === 'function'
+        ? await opts.adapter.gameStream(n.id, payload, {
+            onProgress: (info) => {
+              if (destroyed) return;
+              opts.onOpenGame?.({
+                artifact: null,
+                loading: true,
+                unitTitle,
+                focusConcept: focusConcept || undefined,
+                progress: info,
+              });
+            },
+          })
+        : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/game`, payload);
+    if (destroyed) return;
+    if (r.project && S.project?.id === r.project.id) S.project = r.project;
+    const artifact = r.artifact || null;
+    if (S.step === 4 && S.nodeId === n.id) {
+      renderLessonsPanel();
+      const mt = $('#curr-tutor-mounts');
+      if (mt && S.project) mt.innerHTML = tutorMountsHtml(S.project, curNode() || n);
+    }
+    opts.onOpenGame?.(
+      artifact
+        ? { artifact, loading: false, unitTitle, focusConcept: artifact.focusConcept, progress: null }
+        : null,
+    );
+    refreshHealth();
+  } catch (e) {
+    opts.onOpenGame?.(null);
+    toast(`实战关卡编译失败：${e.message}`, 'error');
+  }
+}
+
 function goStep(step) {
   if (destroyed) return;
   const p = S.project;
@@ -5592,6 +6803,7 @@ function goStep(step) {
     toast('此阶段尚未解锁');
     return;
   }
+  if (step !== 4) { opts.onOpenWhiteboard?.(null); opts.onOpenAnatomy?.(null); opts.onOpenGame?.(null); }
   S.step = step;
   if (step === 4 && !S.nodeId && p.nodes?.length) S.nodeId = (p.nodes.find(n => n.status !== 'locked') || p.nodes[0]).id;
   renderAll();
@@ -5625,9 +6837,49 @@ async function init() {
 
 void init();
 
+{
+  const dwellTimer = setInterval(dwellTick, 5000);
+  const onGameMsg = (ev) => {
+    const d = ev?.data;
+    if (!d || typeof d !== 'object' || d.type !== 'reinlab:game-result') return;
+    signal({
+      kind: 'game_result',
+      status: d.status === 'win' ? 'win' : 'lose',
+      score: d.score,
+      maxScore: d.maxScore,
+      detail: String(d.ruleViolated || d.mistakeSummary || '').slice(0, 160),
+    });
+  };
+  window.addEventListener('message', onGameMsg);
+  cleanups.push(() => {
+    clearInterval(dwellTimer);
+    window.removeEventListener('message', onGameMsg);
+    flushDwell();
+    clearTimeout(SIG.timer);
+    const events = SIG.queue.splice(0);
+    if (events.length && S.project) {
+      opts.adapter.rawApi('POST', `/api/projects/${S.project.id}/signals`, { events }).catch(() => {});
+    }
+  });
+}
+
 return {
   goStep,
   switchModel: (id: string) => { void switchModel(id).then(emitUiState); },
+  askFromWhiteboard: (prompt: string, boardContext?: string) => {
+    if (destroyed) return;
+    if (S.theater) setTheater(false);
+    setTutorCollapsed(false);
+    void sendTutor(prompt, undefined, boardContext);
+  },
+  buildAnatomy: (concept: string, contextText?: string, turnAt?: string, force?: boolean) => {
+    if (destroyed) return;
+    void buildAnatomy(concept, contextText, turnAt, force);
+  },
+  buildGame: (focusConcept?: string, force?: boolean) => {
+    if (destroyed) return;
+    void buildGame(focusConcept, force);
+  },
   destroy() {
   destroyed = true;
   clearTimeout(posTimer);

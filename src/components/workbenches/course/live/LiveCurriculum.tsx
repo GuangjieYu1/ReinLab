@@ -1,15 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import BenchFrame, { type FrameFace } from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
-import type { LiveCurriculumAdapter } from '../../../../data/curriculum-live';
+import type { AnatomyProgressInfo, GameProgressInfo, LiveCurriculumAdapter } from '../../../../data/curriculum-live';
 import { navigate } from '../../../../nav';
 import {
   mountCurriculumRuntime,
   type CurriculumRuntimeHandle,
   type CurriculumUiState,
+  type TutorAnatomyArtifact,
+  type TutorGameArtifact,
+  type TutorWhiteboardSpec,
 } from './runtime';
 import '../../engineering/explorer.css';
 import './live-curriculum.css';
+
+const TutorWhiteboardPanel = lazy(() => import('./TutorWhiteboardPanel'));
+const TutorAnatomyPanel = lazy(() => import('./TutorAnatomyPanel'));
+const TutorGamePanel = lazy(() => import('./TutorGamePanel'));
 
 let katexLoadPromise: Promise<void> | null = null;
 
@@ -25,20 +32,42 @@ function ensureKatexLoaded(adapter: LiveCurriculumAdapter): Promise<void> {
       link.id = cssId;
       link.rel = 'stylesheet';
       link.href = adapter.katexAssetUrl('katex.min.css');
+      link.onerror = () => link.remove();
       document.head.appendChild(link);
     }
     const jsId = 'reinlab-curr-katex-js';
     const existing = document.getElementById(jsId) as HTMLScriptElement | null;
     if (existing) {
-      resolve();
-      return;
+      if ((window as unknown as { katex?: unknown }).katex) {
+        resolve();
+        return;
+      }
+      if (existing.dataset.failed === '1') {
+        existing.remove();
+      } else {
+        existing.addEventListener('load', () => {
+          window.dispatchEvent(new Event('reinlab:katex-ready'));
+          resolve();
+        }, { once: true });
+        existing.addEventListener('error', () => {
+          existing.remove();
+          katexLoadPromise = null;
+          resolve();
+        }, { once: true });
+        return;
+      }
     }
     const script = document.createElement('script');
     script.id = jsId;
     script.defer = true;
     script.src = adapter.katexAssetUrl('katex.min.js');
-    script.onload = () => resolve();
+    script.onload = () => {
+      window.dispatchEvent(new Event('reinlab:katex-ready'));
+      resolve();
+    };
     script.onerror = () => {
+      script.dataset.failed = '1';
+      script.remove();
       katexLoadPromise = null;
       resolve();
     };
@@ -104,6 +133,25 @@ export default function LiveCurriculum({
   const handleRef = useRef<CurriculumRuntimeHandle | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeWhiteboard, setActiveWhiteboard] = useState<{
+    spec: TutorWhiteboardSpec;
+    streaming: boolean;
+  } | null>(null);
+  const [activeAnatomy, setActiveAnatomy] = useState<{
+    artifact: TutorAnatomyArtifact | null;
+    loading: boolean;
+    concept: string;
+    contextText?: string;
+    turnAt?: string;
+    progress?: AnatomyProgressInfo | null;
+  } | null>(null);
+  const [activeGame, setActiveGame] = useState<{
+    artifact: TutorGameArtifact | null;
+    loading: boolean;
+    unitTitle: string;
+    focusConcept?: string;
+    progress?: GameProgressInfo | null;
+  } | null>(null);
   const [ui, setUi] = useState<CurriculumUiState>({
     step: 1,
     reach: { 1: true, 2: false, 3: false, 4: false },
@@ -139,6 +187,18 @@ export default function LiveCurriculum({
       onPosition: (p) => onPositionRef.current?.(p),
       onOpenResearch: openResearch,
       onUiState: (next) => setUi(next),
+      onOpenWhiteboard: (spec, meta) => {
+        if (spec) { setActiveAnatomy(null); setActiveGame(null); }
+        setActiveWhiteboard(spec ? { spec, streaming: !!meta?.streaming } : null);
+      },
+      onOpenAnatomy: (state) => {
+        if (state) { setActiveWhiteboard(null); setActiveGame(null); }
+        setActiveAnatomy(state);
+      },
+      onOpenGame: (state) => {
+        if (state) { setActiveWhiteboard(null); setActiveAnatomy(null); }
+        setActiveGame(state);
+      },
       onLoaded: () => setLoading(false),
       onError: (msg) => {
         setLoading(false);
@@ -146,8 +206,11 @@ export default function LiveCurriculum({
       },
     });
     handleRef.current = handle;
-    return () => {
+      return () => {
       handleRef.current = null;
+      setActiveWhiteboard(null);
+      setActiveAnatomy(null);
+      setActiveGame(null);
       handle.destroy();
     };
   }, [adapter, dossier?.id, dossier?.title, openResearch]);
@@ -315,6 +378,63 @@ export default function LiveCurriculum({
               <div id="curr-v04" className="curr-v04" style={{ height: '100%' }} hidden />
             </main>
           </div>
+          {activeWhiteboard && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开互动白板…</div></div>}>
+              <TutorWhiteboardPanel
+                spec={activeWhiteboard.spec}
+                streaming={activeWhiteboard.streaming}
+                onClose={() => setActiveWhiteboard(null)}
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+                onBuildAnatomy={(concept, boardContext) => {
+                  handleRef.current?.buildAnatomy(concept, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
+          {activeAnatomy && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开原理剖面机…</div></div>}>
+              <TutorAnatomyPanel
+                artifact={activeAnatomy.artifact}
+                loading={activeAnatomy.loading}
+                concept={activeAnatomy.concept}
+                progress={activeAnatomy.progress}
+                onClose={() => setActiveAnatomy(null)}
+                onRegenerate={
+                  activeAnatomy.concept
+                    ? () =>
+                        handleRef.current?.buildAnatomy(
+                          activeAnatomy.concept,
+                          activeAnatomy.contextText,
+                          activeAnatomy.turnAt,
+                          true,
+                        )
+                    : undefined
+                }
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
+          {activeGame && ui.step === 4 && !ui.examOpen && (
+            <Suspense fallback={<div className="curr-wb-panel"><div className="curr-wb-state">正在展开 Game-Anything 实战关卡…</div></div>}>
+              <TutorGamePanel
+                artifact={activeGame.artifact}
+                loading={activeGame.loading}
+                unitTitle={activeGame.unitTitle}
+                progress={activeGame.progress}
+                onClose={() => setActiveGame(null)}
+                onRegenerate={() =>
+                  handleRef.current?.buildGame(activeGame.focusConcept, true)
+                }
+                onAskFollowUp={(prompt, boardContext) => {
+                  handleRef.current?.askFromWhiteboard(prompt, boardContext);
+                }}
+              />
+            </Suspense>
+          )}
         </div>
       </div>
     </BenchFrame>

@@ -612,8 +612,7 @@ function parseYoutubeRef(url: URL): {
   isYoutube: boolean;
   videoId: string;
   listId: string;
-} {
-  const host = url.hostname
+} {  const host = url.hostname
     .toLowerCase()
     .replace(/^www\./, "")
     .replace(/^m\./, "");
@@ -640,6 +639,19 @@ function parseYoutubeRef(url: URL): {
     videoId,
     listId,
   };
+}
+
+/** 锚点抽取复用同一套 YouTube URL 解析；非 YouTube 返回空标识。 */
+export function parseYoutubeUrl(raw: string): {
+  isYoutube: boolean;
+  videoId: string;
+  listId: string;
+} {
+  try {
+    return parseYoutubeRef(new URL(raw));
+  } catch {
+    return { isYoutube: false, videoId: "", listId: "" };
+  }
 }
 
 function extractPlaylistVideos(html: string): Array<Record<string, unknown>> {
