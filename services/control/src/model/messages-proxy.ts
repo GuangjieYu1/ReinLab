@@ -476,6 +476,7 @@ export function registerMessagesProxy(
     );
     // 上游中途断开时给运行时一个「干净的结束」（SSE error 帧 + close），
     // 而不是把连接硬断。控制器可能已经被对端关掉，所以每一步都要容错。
+    let bytesForwarded = 0;
     const guarded = new ReadableStream<Uint8Array>({
       async start(controller) {
         const reader = relayed.getReader();
@@ -494,11 +495,14 @@ export function registerMessagesProxy(
             const { done, value } = await reader.read();
             if (done) break;
             if (!open) break;
+            if (value) bytesForwarded += value.byteLength;
             try {
               controller.enqueue(value);
             } catch {
               open = false;
               await reader.cancel().catch(() => undefined);
+              if (bytesForwarded > 0) await settleGuard(undefined, null);
+              else await releaseGuard();
               return;
             }
           }
@@ -530,7 +534,9 @@ export function registerMessagesProxy(
         }
       },
       cancel() {
-        /* 对端主动取消：不用再补任何东西 */
+        // 对端主动断开时及时清理在途预留，避免 reserved 永久泄漏占满预算。
+        if (bytesForwarded > 0) void settleGuard(undefined, null);
+        else void releaseGuard();
       },
     });
     return new Response(guarded, {

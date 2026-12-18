@@ -748,15 +748,22 @@ export function detectPageType(input: string | PageTypeInput): PageType {
     }
   }
   const textLength = text.trim().length;
-  const hubTitle = /(?:^\s*|\b)(?:index|directory|catalog|archive|category|list|hub|目录|索引|分类|合集|导航)/i.test(
-    title,
-  );
+  const substantiveEduPage =
+    textLength >= 1500 &&
+    /(?:syllabus|exam|exams|lecture|chapter|book|course|tutorial|notes|problem[- ]?set)/i.test(
+      `${title} ${url}`,
+    );
+  const hubTitle =
+    !substantiveEduPage &&
+    /(?:^\s*|\b)(?:index|directory|catalog|archive|category|list|hub|目录|索引|分类|合集|导航)/i.test(
+      title,
+    );
   const aggregatorHint = /(?:aggregator|聚合|热点|排行|news digest|roundup|daily)/i.test(`${title} ${url}`);
   if (aggregatorHint || (linkCount >= 8 && domains.size >= 4 && textLength < 2000)) return "aggregator";
   if (
     hubTitle ||
     (linkCount >= 10 && linkCount * 180 >= Math.max(textLength, 1)) ||
-    (options.toc && options.toc.length <= 2 && linkCount >= 12)
+    (options.toc && options.toc.length <= 2 && linkCount >= 12 && textLength < 1500)
   )
     return "hub_index";
   return "article";

@@ -2883,18 +2883,73 @@ export class SwarmService {
               : crossed
                 ? "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合；可以互相借鉴已核实结论与负结果。"
                 : "继续推进这一批任务。先看任务板还有哪些没交付，把没人做的分给队员，收齐之后再综合。";
-        const contractBrief =
-          Number(row.driver_version ?? 0) >= 2 && row.contract
-            ? `\n\n【研究契约】${JSON.stringify(row.contract).slice(0, 8000)}`
-            : "";
+        const isV2 = Number(row.driver_version ?? 0) >= 2 && Boolean(row.contract);
+        const retry = payload.retry === true;
+        const recover = dispatchKey.startsWith("recover:");
+        // v2 自愈：若上一次失败为 KERNEL_SESSION_RESTORE_FAILED，或本 run 尚无任何已完成回合
+        // （首轮流中途断开导致旧会话未落盘），重开干净 Lead 会话并注入契约 + 已抓取文档/探针快照，
+        // 避免 retry 反复撞同一条坏会话 ID 在 8 秒内把整场群研判死。
+        let needsFreshSession = false;
+        let recoveryDigest = "";
+        if (isV2 && (retry || recover)) {
+          const restoreErr = /KERNEL_SESSION_RESTORE_FAILED/i.test(String(payload.reason ?? ""));
+          const completedTurn = (
+            await client.query(
+              `select 1 from dsh_turn where account_id=$1 and run_id=$2 and state='done' limit 1`,
+              [account, runId],
+            )
+          ).rowCount;
+          if (restoreErr || !completedTurn) {
+            needsFreshSession = true;
+            const fetchedDocs = (
+              await client.query(
+                `select url_key, title, page_type from swarm_document
+                  where account_id=$1 and run_id=$2 order by doc_id asc limit 25`,
+                [account, runId],
+              )
+            ).rows as Array<{ url_key: string; title: string | null; page_type: string }>;
+            const passedProbes = (
+              await client.query(
+                `select requirement_id, measurements->>'kind' as kind,
+                        coalesce(measurements->>'finalUrl', measurements->>'url', measurements->>'canonicalRepo') as target
+                   from swarm_probe
+                  where account_id=$1 and run_id=$2 and passed=true
+                  order by observed_at asc limit 25`,
+                [account, runId],
+              )
+            ).rows as Array<{ requirement_id: string; kind: string | null; target: string | null }>;
+            const lines: string[] = [
+              "【断线自愈上下文】上一条负责人会话因上游模型网络中断未能恢复，现已为你重建干净会话。请严格围绕下方研究契约继续推进，充分利用已有成果，切勿编造新课题：",
+            ];
+            if (passedProbes.length) {
+              lines.push(
+                "已通过机械探针的资产：\n" +
+                  passedProbes
+                    .map((p, i) => `${i + 1}. [${p.kind ?? p.requirement_id}] ${p.target ?? ""}`)
+                    .join("\n"),
+              );
+            }
+            if (fetchedDocs.length) {
+              lines.push(
+                "宿主已抓取落盘的页面（可直接复读/入库，不必重复抓）：\n" +
+                  fetchedDocs
+                    .map((d, i) => `${i + 1}. ${d.title ?? d.url_key} (${d.url_key})`)
+                    .join("\n"),
+              );
+            }
+            recoveryDigest = lines.join("\n");
+          }
+        }
+        const contractBrief = isV2
+          ? `\n\n【研究契约】${JSON.stringify(row.contract).slice(0, 8000)}`
+          : "";
         const citationNote =
           Number(row.driver_version ?? 0) >= 2
             ? "写结论与成稿时：正文引用公开原始材料在句内写 [原文](真实公开原始 URL)，出处行和附录再列 claim/evidence ID；禁止本机路径和未观察链接。"
             : "";
-        const prompt = [base, barrierNote, gapLines, citationNote, packet + contractBrief]
+        const prompt = [base, recoveryDigest, barrierNote, gapLines, citationNote, packet + contractBrief]
           .filter(Boolean)
           .join("\n\n");
-        const retry = payload.retry === true;
         await client.query(
           `update swarm_run set active_since=coalesce(active_since, now()),
              state_reason=case when $3 then null else state_reason end,
@@ -2902,7 +2957,7 @@ export class SwarmService {
            where account_id=$1 and run_id=$2 and state in ('running','near_limit')`,
           [account, runId, retry],
         );
-        return { skip: false as const, prompt };
+        return { skip: false as const, prompt, newSession: needsFreshSession };
       });
       if (prepared.skip) return { skipped: true };
       await this.reopenRunForDispatch(account, runId);
@@ -2910,6 +2965,7 @@ export class SwarmService {
         mode: "swarm",
         prompt: prepared.prompt,
         dispatchKey,
+        ...(prepared.newSession ? { newSession: true } : {}),
       });
       return { advanced: true };
     }
