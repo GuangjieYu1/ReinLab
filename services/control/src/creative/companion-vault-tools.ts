@@ -771,6 +771,7 @@ async function executePaid(ctx: CompanionToolContext, tool: string, input: Recor
   if (tool === 'vault_turnaround') return executeTurnaround(ctx, input);
   if (tool === 'vault_decompose_video') return executeDecompose(ctx, input);
   if (tool === 'generate_take') return executeTake(ctx, input);
+  if (tool === 'scout_real_location') return executeScoutRealLocationPaid(ctx, input);
   return { ok: false, text: '没有这个花钱工具。', refs: [] };
 }
 
@@ -1411,6 +1412,99 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
     };
   }
   return await recordScenePreviews(ctx, { ...input, engine, output, force });
+}
+
+async function executeScoutRealLocationPaid(
+  ctx: CompanionToolContext,
+  input: Record<string, unknown>,
+): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
+  const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+  const placeIds = Array.isArray(input.placeIds)
+    ? [...new Set(input.placeIds.map((x) => String(x).trim()).filter(Boolean))]
+    : undefined;
+  const includeVideo = input.includeVideo === true;
+  const videoUrls = Array.isArray(input.videoUrls)
+    ? input.videoUrls.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const maxImagesPerPlace = typeof input.maxImagesPerPlace === 'number' ? input.maxImagesPerPlace : undefined;
+  const requestedCost =
+    typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0
+      ? Math.min(50, input.maxCostCny)
+      : 12;
+  const engine = input.engine === 'legacy' ? 'legacy' : input.engine === 'swarm_v2' ? 'swarm_v2' : 'auto';
+  const mode = input.mode === 'supplement' ? 'supplement' : 'discovery';
+  const missingAngles = Array.isArray(input.missingAngles)
+    ? input.missingAngles.map((x) => String(x).trim()).filter(Boolean)
+    : undefined;
+  const spaceType: PlaceSpaceType | undefined =
+    input.spaceType === 'indoor' || input.spaceType === 'outdoor' || input.spaceType === 'mixed'
+      ? input.spaceType
+      : undefined;
+
+  const useSwarmV2 =
+    Boolean(ctx.vault.swarm) &&
+    engine !== 'legacy' &&
+    !(videoUrls && videoUrls.length > 0) &&
+    (engine === 'swarm_v2' || mode === 'supplement' || Boolean(missingAngles?.length));
+
+  if (useSwarmV2) {
+    const started = await startCreativePlaceScoutSwarm(
+      {
+        db: ctx.db,
+        swarm: ctx.vault.swarm!,
+        ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
+      },
+      {
+        account: ctx.account,
+        dossier: ctx.dossier,
+        mode,
+        ...(placeIds?.length ? { placeIds } : {}),
+        ...(query ? { query } : {}),
+        ...(spaceType ? { spaceType } : {}),
+        ...(missingAngles?.length ? { missingAngles } : {}),
+        includeVideo,
+        ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+        maxCny: requestedCost,
+      },
+    );
+    const summary = `已派出群研 v2「creative.place_scout（${started.mode}）」委托（delegationId=${started.delegationId}，runId=${started.runId}，上限 ¥${requestedCost.toFixed(2)}）`;
+    return {
+      ok: true,
+      text: `${summary}，将复用社媒总线、高德 POI 与机械探针采集平面/尺度 PDF（若有）、高清多视角实拍图与漫游视频；完成后可调用 applyDelegationId="${started.delegationId}" 直接从本机 Evidence Pack 流式回写入厅。`,
+      resultSummary: summary,
+      refs: [],
+      step: `群研 v2 采景（${started.mode}）`,
+    };
+  }
+
+  const started = await startScoutWebJob(
+    {
+      db: ctx.db,
+      vision: requestedCost > 0 ? (ctx.vault.vision ?? null) : null,
+      ...(ctx.vault.video?.ffmpegPath ? { ffmpegPath: ctx.vault.video.ffmpegPath } : {}),
+      ...(ctx.vault.download ? { download: ctx.vault.download } : {}),
+      ...(ctx.vault.downloadFn ? { downloadFn: ctx.vault.downloadFn } : {}),
+    },
+    {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      ...(query ? { query } : {}),
+      ...(placeIds?.length ? { placeIds } : {}),
+      includeVideo,
+      ...(videoUrls?.length ? { videoUrls } : {}),
+      ...(maxImagesPerPlace !== undefined ? { maxImagesPerPlace } : {}),
+      maxCostCny: requestedCost,
+    },
+  );
+  const summary = `已派出 ${started.job.workers.length} 组采景任务（jobId=${started.jobId}）`;
+  return {
+    ok: true,
+    text: `${summary}，正在后台搜集公开实景图${includeVideo || videoUrls?.length ? '与视频抽帧' : ''}并自动归类到对应地点。`,
+    resultSummary: summary,
+    refs: [],
+    step: `群研采景（${started.job.workers.length} 组）`,
+  };
 }
 
 async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {

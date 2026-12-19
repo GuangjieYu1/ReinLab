@@ -395,8 +395,8 @@ export function buildPlaceScoutContract(input: {
   const placeNames = targets.map((t) => t.label).join('、');
   const question =
     input.mode === 'supplement'
-      ? `补采「${placeNames}」缺失视角实景图与建筑尺度锚点${missingAngles.length ? `（缺口视角：${missingAngles.join('、')}）` : ''}，严防混入相邻展厅素材。`
-      : `为创作台 1:1 3D 建景与实景出片采集「${placeNames}」的多视角高清实拍图、有效漫游视频链接、经纬度定位、真实长宽高/二层挑空尺度与展陈地标清单。`;
+      ? `补采「${placeNames}」缺失视角实景图、平面/比例尺图纸（若有公开 PDF/导览图请一并抓原件）与建筑尺度锚点${missingAngles.length ? `（缺口视角：${missingAngles.join('、')}）` : ''}，严防混入相邻展厅素材。`
+      : `为创作台 1:1 3D 建景与实景出片深度采集「${placeNames}」的建模参考资料：1) 若公网有展厅平面图、摆放比例尺、建筑层高/跨度 PDF 或导览图优先连同原件抓回（direct_pdf/high_res_image）；2) 若无图纸则尽可能多地采集多视角高清实拍图（全景/人视/细节陈列/二层挑空）与连续漫游视频链接；3) 核验高德经纬度定位、真实长宽高/非对称结构、地标展陈位置与光影材质，并严格剔除相邻展厅串厅素材。`;
 
   const raw: SwarmContract = {
     version: 2,
@@ -414,17 +414,17 @@ export function buildPlaceScoutContract(input: {
     targets,
     coverageDimensions: [
       { id: 'location_geo', label: '地理定位与场馆朝向', minVerified: 1 },
-      { id: 'architectural_scale', label: '建筑跨度、层高与非对称结构', minVerified: 1 },
-      { id: 'spatial_layout', label: '平面布局、核心展陈与防串厅边界', minVerified: 1 },
-      { id: 'multi_angle_visuals', label: '多视角高清实拍图与有效漫游视频', minVerified: 1 },
+      { id: 'architectural_scale', label: '建筑跨度、层高、比例尺图纸（若有）与非对称结构', minVerified: 1 },
+      { id: 'spatial_layout', label: '平面布局、核心展陈位置、动线顺序与防串厅边界', minVerified: 1 },
+      { id: 'multi_angle_visuals', label: '多视角高清实拍图（广角/人视/细节/挑空）与有效漫游视频', minVerified: 1 },
       { id: 'lighting_materials', label: '光影特征与建筑表面材质', minVerified: 1 },
     ],
     assetRequirements,
     budget: {
-      rounds: Math.max(2, Math.min(8, Math.round(input.rounds ?? (input.mode === 'supplement' ? 3 : 4)))),
-      minutes: Math.max(5, Math.min(45, Math.round(input.minutes ?? (input.mode === 'supplement' ? 12 : 20)))),
-      maxConcurrent: input.mode === 'discovery' ? 3 : 2,
-      maxCny: Math.max(0.5, Math.min(50, Number(input.maxCny ?? 3))),
+      rounds: Math.max(2, Math.min(8, Math.round(input.rounds ?? (input.mode === 'supplement' ? 3 : 5)))),
+      minutes: Math.max(5, Math.min(60, Math.round(input.minutes ?? (input.mode === 'supplement' ? 18 : 40)))),
+      maxConcurrent: input.mode === 'discovery' ? 4 : 2,
+      maxCny: Math.max(0.5, Math.min(50, Number(input.maxCny ?? 12))),
     },
     deliverySchema: PLACE_SCOUT_DELIVERY_SCHEMA,
   };

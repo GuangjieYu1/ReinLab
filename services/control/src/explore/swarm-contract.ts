@@ -588,54 +588,87 @@ export function buildExploreSwarmContract(opts: ExploreContractOptions): SwarmCo
     const defaultQuestion = opts.weatherFallback
       ? `请为「${dest}」深度调研 4 个适合大风或雨雪天的室内/半室内高出片备选机位，给出精确 WGS84 坐标、开放规则、适配手头焦段的参数与同机位高清实拍参考图。`
       : `请深度调研「${dest}」适合本次行程与器材的 4–5 个互补高出片机位，给出精确 WGS84 坐标、国内官方气象核验与顺光避风动线、开放与拍摄限制，以及同机位高清实拍参考图。`;
+    const finalQuestion = opts.question?.trim() || defaultQuestion;
+    const isFoodOrVenueResearch =
+      !opts.weatherFallback &&
+      /美食|餐厅|小吃|海鲜|烧烤|饭店|探店|咖啡|甜品|口碑|避雷|差评|刷好评|停业|关门|吃什么|夜宵/.test(
+        finalQuestion,
+      );
     const raw: SwarmContract = {
       version: 2,
-      question: opts.question?.trim() || defaultQuestion,
+      question: finalQuestion,
       context,
       mode: "discovery",
       interactionPolicy: "autonomous",
-      coverageDimensions: [
-        { id: "spot_candidates", label: "互补高出片机位与精确站位", minVerified: 3 },
-        { id: "spot_geo_coords", label: "机位精确地理坐标（WGS84）", minVerified: 3 },
-        { id: "real_spot_photos", label: "同机位高清实拍参考图", minVerified: 3 },
-        { id: "rules_and_weather", label: "国内官方气象核验与开放/门票/拍摄限制", minVerified: 2 },
-        { id: "light_and_strategy", label: "太阳方位受光、避风动线与适配器材实拍要点", minVerified: 2 },
-      ],
-      assetRequirements: [
-        {
-          id: "req_spot_geo",
-          kind: "geo_point",
-          minCount: 3,
-          maxCount: 6,
-          dimensionId: "spot_geo_coords",
-          tag: "spot_anchor",
-        },
-        {
-          id: "req_spot_photo",
-          kind: "high_res_image",
-          minCount: 3,
-          maxCount: 12,
-          dimensionId: "real_spot_photos",
-          minWidth: 800,
-          maxBytes: 8_388_608,
-          maxAspectRatio: 2.4,
-          tag: "same_spot",
-        },
-        {
-          id: "req_official_rules",
-          kind: "readable_webpage",
-          minCount: 1,
-          maxCount: 5,
-          dimensionId: "rules_and_weather",
-          minChars: 400,
-          tag: "official_notice",
-        },
-      ],
+      coverageDimensions: isFoodOrVenueResearch
+        ? [
+            { id: "spot_candidates", label: "高可信推荐店名/地点清单与顺路排程建议", minVerified: 2 },
+            { id: "spot_geo_coords", label: "门店/地点精确地理坐标（WGS84）与营业状态", minVerified: 2 },
+            { id: "reputation_cross_check", label: "小红书/B站/评论区交叉验证（避雷、差评下滑、刷单漏洞、闭店核实）", minVerified: 2 },
+            { id: "primary_post_sources", label: "高可信小红书/B站/公开平台原文链接与一手出处", minVerified: 2 },
+          ]
+        : [
+            { id: "spot_candidates", label: "互补高出片机位与精确站位", minVerified: 3 },
+            { id: "spot_geo_coords", label: "机位精确地理坐标（WGS84）", minVerified: 3 },
+            { id: "real_spot_photos", label: "同机位高清实拍参考图", minVerified: 3 },
+            { id: "rules_and_weather", label: "国内官方气象核验与开放/门票/拍摄限制", minVerified: 2 },
+            { id: "light_and_strategy", label: "太阳方位受光、避风动线与适配器材实拍要点", minVerified: 2 },
+          ],
+      assetRequirements: isFoodOrVenueResearch
+        ? [
+            {
+              id: "req_spot_geo",
+              kind: "geo_point",
+              minCount: 2,
+              maxCount: 10,
+              dimensionId: "spot_geo_coords",
+              tag: "spot_anchor",
+            },
+            {
+              id: "req_primary_posts",
+              kind: "readable_webpage",
+              minCount: 2,
+              maxCount: 10,
+              dimensionId: "primary_post_sources",
+              minChars: 200,
+              tag: "social_or_review",
+            },
+          ]
+        : [
+            {
+              id: "req_spot_geo",
+              kind: "geo_point",
+              minCount: 3,
+              maxCount: 6,
+              dimensionId: "spot_geo_coords",
+              tag: "spot_anchor",
+            },
+            {
+              id: "req_spot_photo",
+              kind: "high_res_image",
+              minCount: 3,
+              maxCount: 12,
+              dimensionId: "real_spot_photos",
+              minWidth: 800,
+              maxBytes: 8_388_608,
+              maxAspectRatio: 2.4,
+              tag: "same_spot",
+            },
+            {
+              id: "req_official_rules",
+              kind: "readable_webpage",
+              minCount: 1,
+              maxCount: 5,
+              dimensionId: "rules_and_weather",
+              minChars: 400,
+              tag: "official_notice",
+            },
+          ],
       budget: {
-        rounds: 3,
-        minutes: 10,
-        maxConcurrent: 3,
-        maxCny: 6,
+        rounds: 5,
+        minutes: 35,
+        maxConcurrent: 4,
+        maxCny: 18,
       },
       deliverySchema: EXPLORE_DISCOVERY_DELIVERY_SCHEMA,
     };
@@ -708,10 +741,10 @@ export function buildExploreSwarmContract(opts: ExploreContractOptions): SwarmCo
         },
       ],
       budget: {
-        rounds: 2,
-        minutes: 8,
-        maxConcurrent: Math.min(3, Math.max(2, pickedStops.length)),
-        maxCny: 5,
+        rounds: 3,
+        minutes: 20,
+        maxConcurrent: Math.min(4, Math.max(2, pickedStops.length)),
+        maxCny: 10,
       },
       deliverySchema: EXPLORE_AUDIT_SUPPLEMENT_DELIVERY_SCHEMA,
     };
@@ -796,9 +829,9 @@ export function buildExploreSwarmContract(opts: ExploreContractOptions): SwarmCo
     assetRequirements,
     budget: {
       rounds: 2,
-      minutes: 6,
+      minutes: 12,
       maxConcurrent: Math.min(3, Math.max(1, pickedStops.length)),
-      maxCny: 4,
+      maxCny: 6,
     },
     deliverySchema: EXPLORE_AUDIT_SUPPLEMENT_DELIVERY_SCHEMA,
   };
