@@ -412,8 +412,8 @@ export async function publicWebFetch(
     }
   }
   const bytesResponse = await fetchPublicBytes(target, {
-    maxBytes: 25 * 1024 * 1024,
-    timeoutMs: options.timeoutMs ?? 25_000,
+    maxBytes: 200 * 1024 * 1024,
+    timeoutMs: options.timeoutMs ?? 60_000,
     headers: {
       accept: "application/pdf,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
       "user-agent": "ReinLab/1.0 (local research tool)",

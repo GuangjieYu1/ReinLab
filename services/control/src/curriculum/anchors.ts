@@ -46,7 +46,7 @@ import {
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
-const MAX_PDF_BYTES = 15 * 1024 * 1024;
+const MAX_PDF_BYTES = 200 * 1024 * 1024;
 const MAX_REPO_BYTES = 120 * 1024;
 const MAX_TEXTBOOK_CHARS = 2_200;
 const MAX_TRANSCRIPT_CHARS = 1_200;
@@ -1276,7 +1276,7 @@ export function createAnchorService(options: AnchorServiceOptions): AnchorServic
       const bytes = response.body;
       if (!bytes.length || bytes.subarray(0, 5).toString("latin1") !== "%PDF-")
         throw new Error("响应不是 PDF 文件");
-      if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF 超过 15MB");
+      if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF 超过 200MB");
       const file = path.join(root, `textbook-${index}.pdf`);
       await writeFile(file, bytes);
 

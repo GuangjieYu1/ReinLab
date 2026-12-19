@@ -247,9 +247,9 @@ const defaultRunCommand: PreflightCommandRunner = async (file, args, options = {
   return { stdout: String(stdout), stderr: String(stderr) };
 };
 
-const READ_LIMIT = 32 * 1024 * 1024;
+const READ_LIMIT = 200 * 1024 * 1024;
 const IMAGE_LIMIT = 25 * 1024 * 1024;
-const PDF_LIMIT = 30 * 1024 * 1024;
+const PDF_LIMIT = 200 * 1024 * 1024;
 const TEXT_SNAPSHOT_LIMIT = 512 * 1024;
 const REDIRECT_LIMIT = 5;
 
@@ -297,7 +297,7 @@ export function isTunFakeIp(address: string): boolean {
 /** 公共 HTTP(S) 抓取：逐跳校验协议/主机/解析地址与守卫，不跟随到私网。 */
 export async function fetchPublicBytes(url: string, options: PublicFetchOptions = {}): Promise<PublicFetchResponse> {
   const maxBytes = Math.max(1, Math.min(Number(options.maxBytes ?? READ_LIMIT), READ_LIMIT));
-  const timeoutMs = Math.max(1_000, Math.min(Number(options.timeoutMs ?? 20_000), 60_000));
+  const timeoutMs = Math.max(1_000, Math.min(Number(options.timeoutMs ?? 20_000), 120_000));
   let current = assertPublicHttpUrl(url).href;
   const chain: PublicFetchHop[] = [];
   for (let hop = 0; hop < REDIRECT_LIMIT; hop += 1) {
