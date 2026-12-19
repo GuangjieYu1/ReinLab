@@ -5,12 +5,12 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { Shot, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
+import type { Shot, StageObstacle, V3, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
 import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
 import { furnitureOf, type Part } from './furniture';
 import { acquireGltf, between, buildRigDoll, cleanCamKeys, fitModel, primBox, releaseGltf, type ResolvedMotion, type RigDoll } from './stage-assets';
 
-export type Doll = { id: string; name: string; at: V3; to?: V3 | null; facing: number; heightM: number; build: 'slim' | 'average' | 'heavy' | null; ghost?: boolean; hi?: boolean; ai?: boolean;
+export type Doll = { id: string; name: string; at: V3; to?: V3 | null; waypoints?: V3[] | null; facing: number; heightM: number; build: 'slim' | 'average' | 'heavy' | null; ghost?: boolean; hi?: boolean; ai?: boolean;
   /** 衣服颜色（取立绘主色；没有立绘按人分一个固定色）。 */ color?: [number, number, number];
   /** 契约里的姿态：没有动作绑定时按它选回退 clip。 */ pose?: 'stand' | 'sit' | 'walk';
   /** 公共库动作（已解析）；null / 缺省按走位自动选。 */ motion?: ResolvedMotion | null };
@@ -26,6 +26,8 @@ export type Scene3 = {
   blenderBounds?: { min: V3; max: V3 } | null;
   /** 空间类型：indoor 时编辑视角默认落在室内（不从屋顶外向内硬滚放大）。 */
   blenderSpaceType?: 'indoor' | 'outdoor';
+  /** 场景刚体/软体障碍清单（供机位弹簧臂防穿墙，与服务端 coords.ts 一致）。 */
+  stageObstacles?: StageObstacle[] | null;
   /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
   /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
   /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
@@ -61,14 +63,47 @@ const vaultCamYaw = (c: Cam, k0: CameraKey): number => {
   return Math.atan2(sx, sz) - Math.atan2(kx, kz);
 };
 
+/** 相机弹簧臂防穿墙（与服务端 stage-nav.ts springArmEye 同源）。 */
+function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null, clearanceM = 0.35): V3 {
+  if (!obstacles?.length) return eye;
+  const dx = eye[0] - target[0], dy = eye[1] - target[1], dz = eye[2] - target[2];
+  const dist = Math.hypot(dx, dy, dz);
+  if (dist < 0.4) return eye;
+  let closestT = 1;
+  for (const obs of obstacles) {
+    if (obs.physics !== 'rigid' || obs.max[1] < 0.35) continue;
+    if (
+      target[0] > obs.min[0] && target[0] < obs.max[0] &&
+      target[1] > obs.min[1] && target[1] < obs.max[1] &&
+      target[2] > obs.min[2] && target[2] < obs.max[2]
+    ) continue;
+    let tmin = 0, tmax = 1, hit = true;
+    for (let i = 0; i < 3; i++) {
+      const o = target[i], d = eye[i] - target[i], lo = obs.min[i], hi = obs.max[i];
+      if (Math.abs(d) < 1e-8) { if (o < lo || o > hi) { hit = false; break; } }
+      else {
+        let t1 = (lo - o) / d, t2 = (hi - o) / d;
+        if (t1 > t2) [t1, t2] = [t2, t1];
+        tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+        if (tmin > tmax) { hit = false; break; }
+      }
+    }
+    if (hit && tmin > 1e-4 && tmin < closestT) closestT = tmin;
+  }
+  if (closestT >= 1) return eye;
+  const k = Math.max(0.45, dist * closestT - clearanceM) / dist;
+  return [target[0] + dx * k, target[1] + dy * k, target[2] + dz * k];
+}
+
 /**
  * 镜头在进度 t（0–1）时的机位。
  * 有公共库运镜：以当前镜头的 eye / target 为 t=0 锚点，把公共库首末帧间的相对位移绕 Y 轴对齐到当前镜头朝向，
  * 让首帧精准落在本镜机位与看向点（不会因绝对朝向/绝对距离直接拍到房间墙面），同时保留原运镜的推拉摇移轨迹。
  * 没有运镜：沿用原来的平滑 eye/target → end 插值，没有 end 就固定。
  * 开启 camera.followEntityId 时叠加人物跟随：
- * - 'track'（跟拍平移，默认）：eye 与 target 一起叠加人物相对 t=0 的位移（保留 t=0 构图，支持走位与 Kimodo 根位移）
- * - 'look'（摇镜盯人）：eye 走原机位/运镜，target 水平锁定跟随人物实时位置（保留看向高度）
+ * - 'track'（跟拍平移，默认）：eye 与 target 一起叠加人物相对 t=0 的位移
+ * - 'look'（摇镜盯人）：eye 走原机位/运镜，target 水平锁定跟随人物实时位置
+ * - 'chase'（拐弯跟拍）：eye 与 target 随人物转弯角度同步绕人物旋转并平移
  */
 export function camAt(
   c: Cam,
@@ -76,6 +111,7 @@ export function camAt(
   vaultKeys?: CameraKey[] | null,
   dolls?: Doll[] | null,
   followPos?: ((entityId: string, t: number) => V3 | null) | null,
+  stageObstacles?: StageObstacle[] | null,
 ): View {
   let eye: V3 = c.eye;
   let target: V3 = c.target;
@@ -96,12 +132,12 @@ export function camAt(
     target = lerp3(c.target, c.end.target, k);
   }
   if (c.followEntityId) {
+    const d = dolls?.find(x => x.id === c.followEntityId);
     const resolvePos = (tt: number): V3 | null => {
       if (followPos) {
         const p = followPos(c.followEntityId!, tt);
         if (p) return p;
       }
-      const d = dolls?.find(x => x.id === c.followEntityId);
       return d ? dollPose(d, tt).at : null;
     };
     const p0 = resolvePos(0), pt = resolvePos(t);
@@ -111,12 +147,23 @@ export function camAt(
         if (Math.hypot(nextTarget[0] - eye[0], nextTarget[1] - eye[1], nextTarget[2] - eye[2]) > 0.05) {
           target = nextTarget;
         }
+      } else if (c.followMode === 'chase' && d) {
+        const yaw0 = dollPose(d, 0).yaw;
+        const yawt = dollPose(d, t).yaw;
+        const deltaRad = -((yawt - yaw0) * Math.PI) / 180;
+        const rotEye = rotateY(sub(eye, p0), deltaRad);
+        const rotTgt = rotateY(sub(target, p0), deltaRad);
+        eye = add(pt, rotEye);
+        target = add(pt, rotTgt);
       } else {
         const delta = sub(pt, p0);
         eye = add(eye, delta);
         target = add(target, delta);
       }
     }
+  }
+  if (stageObstacles?.length) {
+    eye = springArmClient(eye, target, stageObstacles);
   }
   return { eye, target, fov: c.fov };
 }
@@ -146,16 +193,51 @@ const isGround = (p: WhiteboxPrim) => p.s[1] <= .06;
 const col3 = (c: RGB) => new THREE.Color(c[0] / 255, c[1] / 255, c[2] / 255);
 const roughOf = (p: WhiteboxPrim) => p.material === 'water' ? .15 : p.material === 'tile' ? .55 : p.material === 'wood' ? .7 : .9;
 
-/** 人偶在进度 t（0–1）时的姿态：有走位终点就在前 70% 走过去，然后停下转向 facing。动作 clip 的水平根位移已在 stage-assets 里归零，不会走两遍。 */
+const lerpDeg = (a: number, b: number, u: number) => {
+  let diff = ((b - a + 540) % 360) - 180;
+  if (diff < -180) diff += 360;
+  return a + diff * u;
+};
+
+/** 人偶在进度 t（0–1）时的姿态：支持直线 at→to 与多拐点平滑拐弯 waypoints（与后端 coords.ts sampleWaypointPose 同源）。 */
 export function dollPose(d: Doll, t: number): { at: V3; yaw: number; phase: number; walking: boolean; sitting: boolean } {
   // 47：Kimodo 动作自带真实根位移与转身，起点钉在 at、朝向用 facing；to 只当走位参考点
   if (ownsRootMotion(d)) return { at: d.at, yaw: d.facing, phase: 0, walking: false, sitting: false };
+  const pts: V3[] = [d.at];
+  const push = (pt: V3) => {
+    const prev = pts[pts.length - 1]!;
+    if (Math.hypot(pt[0] - prev[0], pt[2] - prev[2]) > 0.04) pts.push(pt);
+  };
+  if (d.waypoints?.length) for (const wp of d.waypoints) push(wp);
+  if (d.to) push(d.to);
   // 45：没有终点时按 pose 预览：walk = 原地走（约三步），sit = 坐下
-  if (!d.to) { const walk = d.pose === 'walk'; return { at: d.at, yaw: d.facing, phase: walk ? clamp01(t) * Math.PI * 6 : 0, walking: walk, sitting: d.pose === 'sit' }; }
-  const p = smooth(Math.min(1, t / .7)), at = lerp3(d.at, d.to, p), dx = d.to[0] - d.at[0], dz = d.to[2] - d.at[2], dist = Math.hypot(dx, dz);
-  const travel = (Math.atan2(dx, -dz) * 180) / Math.PI; // 0 = 朝 -z，顺时针
-  const turn = Math.max(0, Math.min(1, (t - .7) / .15)), diff = ((d.facing - travel + 540) % 360) - 180;
-  return { at, yaw: t < .7 ? travel : travel + diff * smooth(turn), phase: p * (dist / 1.3) * Math.PI * 2, walking: t < .7 && dist > .05, sitting: false };
+  if (pts.length < 2) { const walk = d.pose === 'walk'; return { at: d.at, yaw: d.facing, phase: walk ? clamp01(t) * Math.PI * 6 : 0, walking: walk, sitting: d.pose === 'sit' }; }
+  const cum: number[] = [0], yaws: number[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i]!, b = pts[i + 1]!;
+    const dx = b[0] - a[0], dz = b[2] - a[2];
+    cum.push(cum[i]! + Math.hypot(dx, dz));
+    yaws.push(Math.hypot(dx, dz) > 0.04 ? (Math.atan2(dx, -dz) * 180) / Math.PI : d.facing);
+  }
+  const totalLen = cum[cum.length - 1]!;
+  if (totalLen <= 0.05) return { at: d.at, yaw: d.facing, phase: 0, walking: false, sitting: d.pose === 'sit' };
+  const walkEnd = pts.length > 2 ? 0.78 : 0.7;
+  const turnEnd = pts.length > 2 ? 0.92 : 0.85;
+  const lastPt = pts[pts.length - 1]!, lastYaw = yaws[yaws.length - 1] ?? d.facing;
+  if (t <= walkEnd) {
+    const p = smooth(t / walkEnd), dist = p * totalLen;
+    let seg = 0;
+    while (seg < yaws.length - 1 && cum[seg + 1]! < dist) seg++;
+    const segLen = Math.max(1e-6, cum[seg + 1]! - cum[seg]!);
+    const localU = clamp01((dist - cum[seg]!) / segLen);
+    const at = lerp3(pts[seg]!, pts[seg + 1]!, localU);
+    let yaw = yaws[seg]!;
+    if (seg < yaws.length - 1 && localU > 0.75) yaw = lerpDeg(yaw, yaws[seg + 1]!, ((localU - 0.75) / 0.25) * 0.5);
+    else if (seg > 0 && localU < 0.25) yaw = lerpDeg(yaws[seg - 1]!, yaw, 0.5 + (localU / 0.25) * 0.5);
+    return { at, yaw, phase: (dist / 1.3) * Math.PI * 2, walking: true, sitting: false };
+  }
+  const turnU = clamp01((t - walkEnd) / (turnEnd - walkEnd));
+  return { at: lastPt, yaw: lerpDeg(lastYaw, d.facing, smooth(turnU)), phase: (totalLen / 1.3) * Math.PI * 2, walking: false, sitting: false };
 }
 // ── 舞台：装配一次，sample(t) 只更新变换 ──
 const RADIUS = { slim: .16, average: .2, heavy: .25 } as const;
@@ -543,7 +625,7 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
       if (r.length) throw new Error(`这些人物的 Kimodo 动作没加载成功，没有开录：${r.map(x => `${x.name}（${x.why}）`).join('；')}。修好后重录预演。`);
     }
     const frame = (t: number) => {
-      const v = camAt(cam, t, keys, frozen.dolls, (id, tt) => stage.dollPos(id, tt));
+      const v = camAt(cam, t, keys, frozen.dolls, (id, tt) => stage.dollPos(id, tt), frozen.stageObstacles);
       camera.fov = v.fov; camera.position.set(...v.eye); camera.lookAt(v.target[0], v.target[1], v.target[2]); camera.updateProjectionMatrix();
       stage.sample(t);
       renderer.render(stage.scene, camera);
@@ -594,7 +676,7 @@ const aim = (c: THREE.PerspectiveCamera, v: View, aspect: number) => {
 const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 export const Viewport3 = forwardRef<ViewportHandle, {
   scene: Scene3; cam: Cam | null; mode: 'editor' | 'camera'; t: number; selDoll: string | null; editable: boolean;
-  onSelDoll: (id: string | null) => void; onMoveDoll: (id: string, p: V3, which?: 'at' | 'to') => void; onMoveCam: (which: 'eye' | 'target' | 'end', p: V3) => void;
+  onSelDoll: (id: string | null) => void; onMoveDoll: (id: string, p: V3, which?: 'at' | 'to') => void; onMoveWaypoint?: (id: string, index: number, p: V3) => void; onMoveCam: (which: 'eye' | 'target' | 'end', p: V3) => void;
   /** 拖家具（房间壳、虚影不能拖）。 */ onMovePrim?: (id: string, c: V3) => void;
   /** 点选中的白模道具：右栏按它显示「公共库 3D 模型」绑定控件。 */ selPrim?: string | null;
   onSelPrim?: (id: string | null) => void;
@@ -607,7 +689,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const pipRect = (): Rect | null => { const e = pipEl.current; return e?.dataset.open ? { x: e.offsetLeft, y: e.offsetTop, w: e.offsetWidth, h: e.offsetHeight } : null; };
   const orbit = useRef({ yaw: .55, pitch: .62, dist: 13, target: [0, .8, 0] as V3 });
   const last = useRef<{ view: View; w: number; h: number } | null>(null);
-  const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'cam' | 'prim'; to?: boolean; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
+  const drag = useRef<{ kind: 'orbit' | 'pan' | 'doll' | 'waypoint' | 'cam' | 'prim'; to?: boolean; wpIndex?: number; id?: string; which?: 'eye' | 'target' | 'end'; x: number; y: number; plane?: number; moved?: boolean } | null>(null);
   const P = useRef(props); P.current = props;
   const gl = useRef<{ renderer: THREE.WebGLRenderer; camera: THREE.PerspectiveCamera; pip: THREE.PerspectiveCamera; helpers: THREE.Group; stage: Stage | null; envRT: THREE.WebGLRenderTarget } | null>(null);
   const helperTrash = useRef<Trash | null>(null);
@@ -616,7 +698,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const viewOf = (): View => {
     const p = P.current, o = orbit.current;
     const editorFov = p.scene.blenderProxyUrl && p.scene.blenderSpaceType === 'indoor' ? 58 : 45;
-    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos)
+    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles)
       : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: editorFov };
   };
   const request = () => { cancelAnimationFrame(raf.current); raf.current = requestAnimationFrame(draw); };
@@ -730,12 +812,12 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       g.helpers.add(l);
     };
     const keys = cleanCamKeys(p.scene.vaultCamKeys);
-    const v = camAt(p.cam, p.t, keys, p.scene.dolls, stageDollPos);
+    const v = camAt(p.cam, p.t, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles);
     if (keys) {
       // 锚定并对齐朝向后的橙色轨迹（若同时开启跟随则叠加实时跟随轨迹）
       if (p.cam.followEntityId) {
         const pts: V3[] = [];
-        for (let i = 0; i <= 24; i++) pts.push(camAt(p.cam, i / 24, keys, p.scene.dolls, stageDollPos).eye);
+        for (let i = 0; i <= 24; i++) pts.push(camAt(p.cam, i / 24, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles).eye);
         line(pts, ACCENT, .9);
       } else {
         const yaw = vaultCamYaw(p.cam, keys[0]);
@@ -755,7 +837,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       line([v.eye, v.target], ACCENT, .35);
       if (p.cam.followEntityId) {
         const pts: V3[] = [];
-        for (let i = 0; i <= 16; i++) pts.push(camAt(p.cam, i / 16, null, p.scene.dolls, stageDollPos).eye);
+        for (let i = 0; i <= 16; i++) pts.push(camAt(p.cam, i / 16, null, p.scene.dolls, stageDollPos, p.scene.stageObstacles).eye);
         const span = Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1], pts[pts.length - 1][2] - pts[0][2]);
         if (span > 0.05) line(pts, ACCENT, .85, true);
       } else if (p.cam.end) {
@@ -787,13 +869,26 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       for (const d of p.scene.dolls) {
         const { at, yaw } = dollPose(d, p.t), a = (yaw * Math.PI) / 180;
         seg([at[0], .012, at[2]], [at[0] + Math.sin(a) * .5, .012, at[2] - Math.cos(a) * .5], 'rgba(255,214,150,.9)', 2);
-        if (d.to) {
-          seg([d.at[0], .02, d.at[2]], [d.to[0], .02, d.to[2]], 'rgba(255,122,26,.85)', 1.5, [4, 4]);
-          const toPt = P2([d.to[0], .04, d.to[2]]);
-          if (toPt) {
-            ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 1.5;
-            ctx.beginPath(); ctx.arc(toPt[0], toPt[1], 5, 0, Math.PI * 2); ctx.stroke();
-            ctx.fillStyle = 'rgba(255,160,90,.95)'; ctx.fillText(`${d.name}终点`, toPt[0] + 8, toPt[1] + 4);
+        const pathPts: V3[] = [d.at, ...(d.waypoints ?? []), ...(d.to ? [d.to] : [])];
+        if (pathPts.length > 1) {
+          for (let i = 0; i < pathPts.length - 1; i++) {
+            const a = pathPts[i]!, b = pathPts[i + 1]!;
+            seg([a[0], .02, a[2]], [b[0], .02, b[2]], 'rgba(255,122,26,.85)', 1.6, [4, 4]);
+          }
+          (d.waypoints ?? []).forEach((wp, wi) => {
+            const wpPt = P2([wp[0], .04, wp[2]]);
+            if (!wpPt) return;
+            ctx.fillStyle = '#fbbf24'; ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.arc(wpPt[0], wpPt[1], 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = 'rgba(251,191,36,.95)'; ctx.fillText(`拐点${wi + 1}`, wpPt[0] + 8, wpPt[1] + 4);
+          });
+          if (d.to) {
+            const toPt = P2([d.to[0], .04, d.to[2]]);
+            if (toPt) {
+              ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 1.5;
+              ctx.beginPath(); ctx.arc(toPt[0], toPt[1], 5, 0, Math.PI * 2); ctx.stroke();
+              ctx.fillStyle = 'rgba(255,160,90,.95)'; ctx.fillText(`${d.name}终点`, toPt[0] + 8, toPt[1] + 4);
+            }
           }
         }
         const q = P2([at[0], (d.heightM || 1.7) + .15, at[2]]); if (!q) continue;
@@ -848,7 +943,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     // 第二遍：右下 16:9 机位监视器（同一 renderer / canvas / rAF）；setViewport / setScissor 用逻辑像素，three 内部乘 DPR，原点在左下
     const pr = p.mode === 'editor' && p.cam ? pipRect() : null;
     if (pr && pr.w > 8 && pr.h > 8) {
-      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos), pr.w / pr.h);
+      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles), pr.w / pr.h);
       const hidden = [g.helpers, ...st.editOnly].filter(x => x.visible);
       for (const x of hidden) x.visible = false;
       st.cutaway(null); // 墙、顶棚恢复实体、深度写入与投影，和 recordShot 看到的一样
@@ -893,7 +988,15 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       const s = screen(q); if (s && Math.hypot(s[0] - x, s[1] - y) < 12) { drag.current = { kind: 'cam', which, x, y, plane: q[1] }; return; }
     }
     if (p.editable) for (const d of p.scene.dolls) {
-      if (d.ghost || !d.to) continue;
+      if (d.ghost) continue;
+      if (d.waypoints?.length && p.onMoveWaypoint) {
+        for (let wi = 0; wi < d.waypoints.length; wi++) {
+          const wp = d.waypoints[wi]!;
+          const s = screen([wp[0], .04, wp[2]]);
+          if (s && Math.hypot(s[0] - x, s[1] - y) < 14) { p.onSelDoll(d.id); drag.current = { kind: 'waypoint', id: d.id, wpIndex: wi, x, y }; return; }
+        }
+      }
+      if (!d.to) continue;
       const s = screen([d.to[0], .04, d.to[2]]);
       if (s && Math.hypot(s[0] - x, s[1] - y) < 14) { p.onSelDoll(d.id); drag.current = { kind: 'doll', id: d.id, x, y, to: true }; return; }
     }
@@ -934,11 +1037,12 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       o.target = add(o.target, add(mul([r.x, r.y, r.z], -(x - d.x) * k), [0, (y - d.y) * k, 0])); request();
     }
     else if (d.kind === 'doll' && d.id && p.editable) { const q = onPlane(x, y, 0); if (q) { d.moved = true; p.onMoveDoll(d.id, round([q[0], 0, q[2]]), d.to ? 'to' : 'at'); } }
+    else if (d.kind === 'waypoint' && d.id && d.wpIndex != null && p.editable) { const q = onPlane(x, y, 0); if (q) { d.moved = true; p.onMoveWaypoint?.(d.id, d.wpIndex, round([q[0], 0, q[2]])); } }
     else if (d.kind === 'prim' && d.id) { const q = onPlane(x, y, d.plane ?? 0); if (q) { d.moved = true; p.onMovePrim?.(d.id, round([q[0], d.plane ?? 0, q[2]])); } }
     else if (d.kind === 'cam' && d.which) { const q = onPlane(x, y, d.plane ?? 1.5); if (q) { d.moved = true; p.onMoveCam(d.which, round([q[0], d.plane ?? 1.5, q[2]])); } }
     d.x = x; d.y = y;
   };
-  const up = () => { const d = drag.current; drag.current = null; if (d?.moved && (d.kind === 'doll' || d.kind === 'cam' || d.kind === 'prim')) P.current.onCommit(); };
+  const up = () => { const d = drag.current; drag.current = null; if (d?.moved && (d.kind === 'doll' || d.kind === 'waypoint' || d.kind === 'cam' || d.kind === 'prim')) P.current.onCommit(); };
   const wheel = (e: React.WheelEvent) => {
     if (P.current.mode !== 'editor') return;
     const o = orbit.current;

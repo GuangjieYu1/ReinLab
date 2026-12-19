@@ -117,6 +117,7 @@ export async function buildPlaceBlenderScene(
       sourcePolyCount: built.sourcePolyCount,
       previewPolyCount: built.previewPolyCount,
       bounds: built.bounds,
+      ...(built.stageMeta ? { stageMeta: built.stageMeta } : {}),
       previewMaxBytes,
       previewBytes: built.previewBytes,
     };
@@ -216,6 +217,7 @@ export async function importPlaceBlenderScene(
       sourcePolyCount: built.sourcePolyCount,
       previewPolyCount: built.previewPolyCount,
       bounds: built.bounds,
+      ...(built.stageMeta ? { stageMeta: built.stageMeta } : {}),
       previewMaxBytes,
       previewBytes: built.previewBytes,
     };

@@ -20,7 +20,7 @@ def parse_args():
     else:
         argv = []
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["create", "edit", "import"], required=True)
+    p.add_argument("--mode", choices=["create", "edit", "import", "extract_meta"], required=True)
     p.add_argument("--base-blend", default="")
     p.add_argument("--script", default="")
     p.add_argument("--out-dir", required=True)
@@ -761,12 +761,121 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
     return final_tris, size_bytes
 
 
+def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
+    """读取建景脚本写入的 scene['reinlab_stage_meta']，缺失时从网格包围盒自动生成可通行区、刚体/软体障碍与地标清单（Three.js 米制坐标）。"""
+    raw = scene.get("reinlab_stage_meta")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and (
+                isinstance(parsed.get("walkableZones"), list)
+                or isinstance(parsed.get("obstacles"), list)
+                or isinstance(parsed.get("landmarks"), list)
+            ):
+                return {
+                    "walkableZones": parsed.get("walkableZones") if isinstance(parsed.get("walkableZones"), list) else [],
+                    "obstacles": parsed.get("obstacles") if isinstance(parsed.get("obstacles"), list) else [],
+                    "landmarks": parsed.get("landmarks") if isinstance(parsed.get("landmarks"), list) else [],
+                    "source": "llm",
+                }
+        except Exception:
+            pass
+
+    bounds_t = bounds_to_three(hero_min, hero_max)
+    span_x = max(2.0, bounds_t["max"][0] - bounds_t["min"][0])
+    span_z = max(2.0, bounds_t["max"][2] - bounds_t["min"][2])
+    floor_y = round(float(bounds_t["min"][1]), 3)
+    margin = min(0.8, min(span_x, span_z) * 0.08)
+    walkable_zones = [
+        {
+            "name": "主空间地面",
+            "polygon": [
+                [round(bounds_t["min"][0] + margin, 2), round(bounds_t["min"][2] + margin, 2)],
+                [round(bounds_t["max"][0] - margin, 2), round(bounds_t["min"][2] + margin, 2)],
+                [round(bounds_t["max"][0] - margin, 2), round(bounds_t["max"][2] - margin, 2)],
+                [round(bounds_t["min"][0] + margin, 2), round(bounds_t["max"][2] - margin, 2)],
+            ],
+            "floorY": floor_y,
+        }
+    ]
+    obstacles = []
+    landmarks = []
+    soft_kw = ("water", "sea", "ocean", "curtain", "cloth", "fog", "mist", "light", "beam", "glow", "水", "海", "帘", "雾", "光")
+    shell_kw = ("floor", "ground", "ceiling", "roof", "sky", "dome", "terrain", "地面", "地板", "天花", "屋顶", "顶棚", "海面")
+
+    for obj in scene.objects:
+        if obj.type not in {"MESH", "CURVE", "SURFACE"}:
+            continue
+        if obj.hide_viewport or obj.hide_render or obj.name.startswith("__REINLAB_"):
+            continue
+        low = obj.name.lower()
+        if any(k in low for k in shell_kw):
+            continue
+        pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        tpts = [blender_to_three((p.x, p.y, p.z)) for p in pts]
+        omin = [min(p[i] for p in tpts) for i in range(3)]
+        omax = [max(p[i] for p in tpts) for i in range(3)]
+        dx = omax[0] - omin[0]
+        dy = omax[1] - omin[1]
+        dz = omax[2] - omin[2]
+        if dy < 0.15 or (dx > span_x * 0.85 and dz > span_z * 0.85):
+            continue
+        if max(dx, dz) > 80.0:
+            continue
+        is_soft = any(k in low for k in soft_kw)
+        if not is_soft and getattr(obj.data, "materials", None):
+            for mat in obj.data.materials:
+                if mat and mat.use_nodes and mat.node_tree:
+                    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                    if bsdf and "Alpha" in bsdf.inputs and bsdf.inputs["Alpha"].default_value < 0.45:
+                        is_soft = True
+                        break
+        if omin[1] < floor_y + 2.2 and omax[1] > floor_y + 0.15 and max(dx, dy, dz) >= 0.35:
+            obstacles.append({
+                "name": obj.name[:60],
+                "min": [round(v, 2) for v in omin],
+                "max": [round(v, 2) for v in omax],
+                "physics": "soft" if is_soft else "rigid",
+            })
+        if max(dx, dy, dz) >= 0.8 and not any(w in low for w in ("wall", "column", "pillar", "beam", "rail", "墙", "柱", "护栏")):
+            landmarks.append({
+                "name": obj.name[:60],
+                "at": [
+                    round((omin[0] + omax[0]) * 0.5, 2),
+                    round(max(floor_y + 0.5, (omin[1] + omax[1]) * 0.5), 2),
+                    round((omin[2] + omax[2]) * 0.5, 2),
+                ],
+                "note": f"尺寸约 {dx:.1f}×{dz:.1f}×{dy:.1f}m",
+            })
+
+    obstacles.sort(key=lambda o: (o["max"][0] - o["min"][0]) * (o["max"][2] - o["min"][2]), reverse=True)
+    landmarks.sort(key=lambda l: l["name"])
+    return {
+        "walkableZones": walkable_zones,
+        "obstacles": obstacles[:48],
+        "landmarks": landmarks[:24],
+        "source": "auto_bounds",
+    }
+
+
 def main():
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     blend_path = os.path.join(args.out_dir, "scene.blend")
     glb_path = os.path.join(args.out_dir, "preview.glb")
     check_path = os.path.join(args.out_dir, "check.jpg")
+
+    if args.mode == "extract_meta":
+        if not args.base_blend or not os.path.exists(args.base_blend):
+            fail("BASE_BLEND_MISSING", "extract_meta 模式缺少 .blend 文件。")
+        bpy.ops.wm.open_mainfile(filepath=args.base_blend)
+        scene = bpy.context.scene
+        _, min_b, max_b = evaluated_mesh_stats(scene)
+        hero_min, hero_max = hero_focus_bounds(scene, min_b, max_b)
+        bounds_three = bounds_to_three(hero_min, hero_max)
+        stage_meta = extract_stage_meta(scene, hero_min, hero_max, space_type=args.space_type)
+        print("__REINLAB_RESULT__" + json.dumps({"ok": True, "bounds": bounds_three, "stageMeta": stage_meta}, ensure_ascii=False))
+        return
 
     if args.mode == "create":
         clear_default_scene()
@@ -819,6 +928,7 @@ def main():
     source_tris, min_b, max_b = evaluated_mesh_stats(scene)
     hero_min, hero_max = hero_focus_bounds(scene, min_b, max_b)
     bounds_three = bounds_to_three(hero_min, hero_max)
+    stage_meta = extract_stage_meta(scene, hero_min, hero_max, space_type=args.space_type)
 
     # 先从全精度原件渲染 check.jpg（开启 --render-quad 时顺带拍 4 视角供多角度视觉自检）
     quad_paths = (
@@ -863,6 +973,7 @@ def main():
         "blendBytes": int(os.path.getsize(blend_path)),
         "checkBytes": int(os.path.getsize(check_path)),
         "bounds": bounds_three,
+        "stageMeta": stage_meta,
     }
     print("__REINLAB_RESULT__" + json.dumps(report, ensure_ascii=False))
 

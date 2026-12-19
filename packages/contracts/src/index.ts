@@ -666,6 +666,7 @@ export type {
   KimodoStatus,
   V3,
   CameraKey,
+  CameraGrammar,
   Beat,
   Motion,
   VaultContent,

@@ -7,7 +7,8 @@
  * - fov（垂直角，度）→ Blender HORIZONTAL sensor fit（sensor_width=36mm）焦距 lens（mm）
  */
 
-import type { V3 } from '@reinlab/contracts';
+import type { StageObstacle, V3 } from '@reinlab/contracts';
+import { springArmEye } from '../stage-nav';
 
 const DEG = Math.PI / 180;
 const SENSOR_WIDTH_MM = 36;
@@ -117,9 +118,99 @@ export function cleanVaultCamKeys(keys?: VaultCamKeyLike[] | null): VaultCamKeyL
   return dedup;
 }
 
+const lerpDeg = (a: number, b: number, u: number): number => {
+  let diff = ((b - a + 540) % 360) - 180;
+  if (diff < -180) diff += 360;
+  return a + diff * u;
+};
+
+const segYawDeg = (a: V3, b: V3, fallback: number): number => {
+  const dx = b[0] - a[0];
+  const dz = b[2] - a[2];
+  return Math.hypot(dx, dz) > 0.04 ? (Math.atan2(dx, -dz) * 180) / Math.PI : fallback;
+};
+
+/** 组装人物走位折线（起点 at → 可选 waypoints → 终点 to），去重近邻点。 */
+export function buildDollPath(input: {
+  at: V3;
+  to?: V3 | null;
+  waypoints?: V3[] | null;
+  ownsRootMotion?: boolean;
+}): V3[] {
+  const atGround: V3 = [input.at[0], input.at[1] ?? 0, input.at[2]];
+  if (input.ownsRootMotion) return [atGround];
+  const raw: V3[] = [atGround];
+  const push = (pt: V3) => {
+    const p: V3 = [pt[0], pt[1] ?? atGround[1], pt[2]];
+    const prev = raw[raw.length - 1]!;
+    if (Math.hypot(p[0] - prev[0], p[2] - prev[2]) > 0.04) raw.push(p);
+  };
+  if (Array.isArray(input.waypoints) && input.waypoints.length) {
+    for (const wp of input.waypoints) {
+      if (Array.isArray(wp) && wp.length >= 3) push([wp[0], wp[1], wp[2]]);
+    }
+  }
+  if (input.to) push(input.to);
+  return raw;
+}
+
+/**
+ * 统一人物位姿采样（Three.js 坐标系，支持直线 at→to 与多拐点平滑转向 waypoints）。
+ * sampleDollFrames 与 sampleShotCameraFrames（含 chase 拐弯跟拍）共享此函数。
+ */
+export function sampleWaypointPose(
+  input: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing: number; ownsRootMotion?: boolean },
+  tRaw: number,
+): { pos: V3; yawDeg: number; walking: boolean } {
+  const t = Math.max(0, Math.min(1, tRaw));
+  const pts = buildDollPath(input);
+  if (pts.length < 2) {
+    return { pos: pts[0]!, yawDeg: input.facing, walking: false };
+  }
+  const cum: number[] = [0];
+  const segYaws: number[] = [];
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    cum.push(cum[i]! + Math.hypot(b[0] - a[0], b[2] - a[2]));
+    segYaws.push(segYawDeg(a, b, input.facing));
+  }
+  const totalLen = cum[cum.length - 1]!;
+  if (totalLen <= 0.05) {
+    return { pos: pts[0]!, yawDeg: input.facing, walking: false };
+  }
+  const walkEnd = pts.length > 2 ? 0.78 : 0.7;
+  const turnEnd = pts.length > 2 ? 0.92 : 0.85;
+  const lastPt = pts[pts.length - 1]!;
+  const lastYaw = segYaws[segYaws.length - 1] ?? input.facing;
+
+  if (t <= walkEnd) {
+    const u = smoothstep(t / walkEnd);
+    const dist = u * totalLen;
+    let seg = 0;
+    while (seg < segYaws.length - 1 && cum[seg + 1]! < dist) seg += 1;
+    const segLen = Math.max(1e-6, cum[seg + 1]! - cum[seg]!);
+    const localU = Math.max(0, Math.min(1, (dist - cum[seg]!) / segLen));
+    const pos = lerp3(pts[seg]!, pts[seg + 1]!, localU);
+    let yaw = segYaws[seg]!;
+    // 拐角前后 25% 平滑过渡朝向，避免 90° 硬折
+    if (seg < segYaws.length - 1 && localU > 0.75) {
+      yaw = lerpDeg(yaw, segYaws[seg + 1]!, ((localU - 0.75) / 0.25) * 0.5);
+    } else if (seg > 0 && localU < 0.25) {
+      yaw = lerpDeg(segYaws[seg - 1]!, yaw, 0.5 + (localU / 0.25) * 0.5);
+    }
+    return { pos, yawDeg: yaw, walking: true };
+  }
+  if (t <= turnEnd) {
+    const u = smoothstep((t - walkEnd) / (turnEnd - walkEnd));
+    return { pos: lastPt, yawDeg: lerpDeg(lastYaw, input.facing, u), walking: false };
+  }
+  return { pos: lastPt, yawDeg: input.facing, walking: false };
+}
+
 /**
  * PRD 51 §2.4：逐帧采样 Blender 相机轨（24 fps），与前端 Viewport3.tsx `camAt` 完全同源。
- * 支持 camera.followEntityId / followMode（'track' 跟拍平移 / 'look' 摇镜盯人）。
+ * 支持 camera.followEntityId / followMode（'track' 跟拍平移 / 'look' 摇镜盯人 / 'chase' 拐弯跟拍）及刚体防穿墙 springArm。
  */
 export function sampleShotCameraFrames(
   camera: {
@@ -128,28 +219,35 @@ export function sampleShotCameraFrames(
     fov: number;
     end?: { eye: V3; target: V3 } | null;
     followEntityId?: string | null;
-    followMode?: 'track' | 'look' | null;
+    followMode?: 'track' | 'look' | 'chase' | null;
   },
   durationSec: number,
   vaultCamKeys?: VaultCamKeyLike[] | null,
   fps = 24,
   aspect = 16 / 9,
-  followDoll?: { at: V3; to?: V3 | null; ownsRootMotion?: boolean } | null,
+  followDoll?: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing?: number; ownsRootMotion?: boolean } | null,
+  obstacles?: StageObstacle[] | null,
 ): BlenderCameraFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
   const keys = cleanVaultCamKeys(vaultCamKeys);
   const out: BlenderCameraFrame[] = [];
 
-  const followPosAt = (t: number): V3 | null => {
+  const followPoseAt = (t: number) => {
     if (!camera.followEntityId || !followDoll) return null;
-    const at: V3 = [followDoll.at[0], followDoll.at[1] ?? 0, followDoll.at[2]];
-    if (followDoll.ownsRootMotion || !followDoll.to) return at;
-    const to: V3 = [followDoll.to[0], followDoll.to[1] ?? at[1], followDoll.to[2]];
-    const u = smoothstep(Math.min(1, t / 0.7));
-    return lerp3(at, to, u);
+    return sampleWaypointPose(
+      {
+        at: [followDoll.at[0], followDoll.at[1] ?? 0, followDoll.at[2]],
+        to: followDoll.to ?? null,
+        waypoints: followDoll.waypoints ?? null,
+        facing: followDoll.facing ?? 0,
+        ownsRootMotion: Boolean(followDoll.ownsRootMotion),
+      },
+      t,
+    );
   };
-  const followStart = followPosAt(0);
-  const followMode = camera.followMode === 'look' ? 'look' : 'track';
+  const followStart = followPoseAt(0);
+  const followMode =
+    camera.followMode === 'look' ? 'look' : camera.followMode === 'chase' ? 'chase' : 'track';
 
   let yawAlpha = 0;
   if (keys.length >= 2) {
@@ -188,22 +286,33 @@ export function sampleShotCameraFrames(
       eye = lerp3(camera.eye, camera.end.eye, s);
       target = lerp3(camera.target, camera.end.target, s);
     }
-    const followPos = followPosAt(t);
-    if (followPos && followStart) {
+    const followPose = followPoseAt(t);
+    if (followPose && followStart) {
       if (followMode === 'look') {
-        const nextTarget: V3 = [followPos[0], target[1], followPos[2]];
+        const nextTarget: V3 = [followPose.pos[0], target[1], followPose.pos[2]];
         if (Math.hypot(nextTarget[0] - eye[0], nextTarget[1] - eye[1], nextTarget[2] - eye[2]) > 0.05) {
           target = nextTarget;
         }
+      } else if (followMode === 'chase') {
+        const relEye = sub(eye, followStart.pos);
+        const relTgt = sub(target, followStart.pos);
+        const deltaYawRad = -((followPose.yawDeg - followStart.yawDeg) * DEG);
+        const rotEye = rotateYThree(relEye, deltaYawRad);
+        const rotTgt = rotateYThree(relTgt, deltaYawRad);
+        eye = [followPose.pos[0] + rotEye[0], followPose.pos[1] + rotEye[1], followPose.pos[2] + rotEye[2]];
+        target = [followPose.pos[0] + rotTgt[0], followPose.pos[1] + rotTgt[1], followPose.pos[2] + rotTgt[2]];
       } else {
         const d: V3 = [
-          followPos[0] - followStart[0],
-          followPos[1] - followStart[1],
-          followPos[2] - followStart[2],
+          followPose.pos[0] - followStart.pos[0],
+          followPose.pos[1] - followStart.pos[1],
+          followPose.pos[2] - followStart.pos[2],
         ];
         eye = [eye[0] + d[0], eye[1] + d[1], eye[2] + d[2]];
         target = [target[0] + d[0], target[1] + d[1], target[2] + d[2]];
       }
+    }
+    if (obstacles?.length) {
+      eye = springArmEye(eye, target, obstacles);
     }
     out.push(threeCameraToBlender(eye, target, camera.fov || 45, aspect));
   }
@@ -219,45 +328,32 @@ export type DollFrame = {
 /**
  * PRD 51 §3：人物走位采样（与前端 dollPose 同源）：
  * - ownsRootMotion=true（Kimodo）：固定在起点 at & facing，不叠加 at->to 平移避免滑步。
- * - 否则：前 70% 平滑从 at 走到 to，随后 15% 平滑转向最终 facing。
+ * - 否则：支持直线 at→to 与多拐点平滑转向 waypoints。
  */
 export function sampleDollFrames(
-  input: { at: V3; to?: V3 | null; facing: number; ownsRootMotion: boolean },
+  input: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing: number; ownsRootMotion: boolean },
   durationSec: number,
   fps = 24,
 ): DollFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
-  const atGround: V3 = [input.at[0], 0, input.at[2]];
-  const startLoc = threeToBlender(atGround);
-  const endRotZ = threeFacingToBlenderRotZ(input.facing);
-  const to = !input.ownsRootMotion && input.to ? ([input.to[0], 0, input.to[2]] as V3) : null;
-  const dist = to ? Math.hypot(to[0] - atGround[0], to[2] - atGround[2]) : 0;
-  const moveYawDeg = dist > 0.05 && to ? (Math.atan2(to[0] - atGround[0], -(to[2] - atGround[2])) * 180) / Math.PI : input.facing;
-  const walkRotZ = threeFacingToBlenderRotZ(moveYawDeg);
-
-  const lerpAngle = (a: number, b: number, u: number): number => {
-    let diff = ((b - a + Math.PI) % (2 * Math.PI)) - Math.PI;
-    if (diff < -Math.PI) diff += 2 * Math.PI;
-    return a + diff * u;
-  };
-
   const out: DollFrame[] = [];
   for (let i = 0; i < n; i += 1) {
     const t = n > 1 ? i / (n - 1) : 0;
-    if (!to || dist <= 0.05) {
-      out.push({ location: startLoc, rotZ: endRotZ, walking: false });
-      continue;
-    }
-    if (t <= 0.7) {
-      const u = smoothstep(t / 0.7);
-      const pThree = lerp3(atGround, to, u);
-      out.push({ location: threeToBlender(pThree), rotZ: walkRotZ, walking: true });
-    } else if (t <= 0.85) {
-      const u = smoothstep((t - 0.7) / 0.15);
-      out.push({ location: threeToBlender(to), rotZ: lerpAngle(walkRotZ, endRotZ, u), walking: false });
-    } else {
-      out.push({ location: threeToBlender(to), rotZ: endRotZ, walking: false });
-    }
+    const pose = sampleWaypointPose(
+      {
+        at: [input.at[0], 0, input.at[2]],
+        to: input.to ? [input.to[0], 0, input.to[2]] : null,
+        waypoints: input.waypoints?.map((w) => [w[0], 0, w[2]] as V3) ?? null,
+        facing: input.facing,
+        ownsRootMotion: input.ownsRootMotion,
+      },
+      t,
+    );
+    out.push({
+      location: threeToBlender(pose.pos),
+      rotZ: threeFacingToBlenderRotZ(pose.yawDeg),
+      walking: pose.walking,
+    });
   }
   return out;
 }

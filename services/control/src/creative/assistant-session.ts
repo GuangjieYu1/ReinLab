@@ -159,7 +159,8 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。
 - 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。
-- 共创节奏与成本直觉（由你自主判断，不设死板步骤）：手上的工具天然有成本阶梯——文字/设定/小说（零费秒出）→ 单张画风/概念试画（generate_concept_preview，约 ¥0.2–0.3）与人物立绘（generate_portrait）→ Blender 3D 建景与零费预演 → Seedance 视频出片（¥2.5–5+）。作者抛来新脑洞（如剧情转折、奇幻画面）或吐槽画风不对时，优先用最轻的方式先对焦（比如先写一段小说描写、或顺手提议出一张低成本试画看感觉，满意后再顺势往建景和拍视频推进）；回复里可用 ![画面说明](photo:<fileId>) 把刚生成的试画直接贴出来给作者看。任何拿不准的地方（想要什么画风、情绪、视角，或要不要进入下一步花钱），直接自然地问作者，不要替作者硬拍板。`,
+- 共创节奏与成本直觉（由你自主判断，不设死板步骤）：手上的工具天然有成本阶梯——文字/设定/小说（零费秒出）→ 单张画风/概念试画（generate_concept_preview，约 ¥0.2–0.3）与人物立绘（generate_portrait）→ Blender 3D 建景与零费预演 → Seedance 视频出片（¥2.5–5+）。作者抛来新脑洞（如剧情转折、奇幻画面）或吐槽画风不对时，优先用最轻的方式先对焦（比如先写一段小说描写、或顺手提议出一张低成本试画看感觉，满意后再顺势往建景和拍视频推进）；回复里可用 ![画面说明](photo:<fileId>) 把刚生成的试画直接贴出来给作者看。任何拿不准的地方（想要什么画风、情绪、视角，或要不要进入下一步花钱），直接自然地问作者，不要替作者硬拍板。
+- 3D 空间走位、运镜套用与视觉自检（按需自由组合）：要让人物拐弯走且不穿模时，可先用 read_stage_space 看当前场地的可通行区、刚体障碍（rigid）与地标坐标，再在 save_stage 里设 cast[].autoAvoid=true（或手动给 waypoints 拐点）并配 camera.followMode="chase"（拐弯跟拍，相机自动防穿墙）；作者提到套用 04 拆解过的参考镜头（如「把昨天拆的诺兰镜头用在这里」）时，用 retarget_reference_shot 自动按当前房间大小和刚体障碍缩放重映射；调好镜头不确定有没有穿模或遮挡时，用 preview_shot_frames 零费快渲 0%/50%/100% 三帧自检条亲眼确认后再微调或展示给作者。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -877,11 +878,20 @@ const TOOL_SAVE_STAGE: ToolDef = {
               properties: {
                 eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
                 target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                end: {
+                  type: ['object', 'null'] as unknown as string,
+                  description: '可选：落幅机位 { eye, target }，用于从起幅平缓运镜到落幅；null 清空',
+                  properties: {
+                    eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                    target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                  },
+                  additionalProperties: false,
+                },
                 fov: { type: 'number' },
                 vaultCameraId: { type: ['string', 'null'] as unknown as string },
                 followEntityId: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物 entityId；null 取消跟随' },
                 followName: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物名（没给 followEntityId 时按名字解析）' },
-                followMode: { type: ['string', 'null'] as unknown as string, description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人' },
+                followMode: { type: ['string', 'null'] as unknown as string, description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人；chase = 拐弯跟拍（随人物转弯平滑跟随）' },
               },
               additionalProperties: false,
             },
@@ -894,6 +904,12 @@ const TOOL_SAVE_STAGE: ToolDef = {
                   name: { type: 'string', description: '人物名；没给 entityId 时按名字解析' },
                   at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '人物脚下位置 [x,z] 或 [x,y,z]' },
                   to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3 },
+                  waypoints: {
+                    type: ['array', 'null'] as unknown as string,
+                    description: '可选：中间拐点坐标数组 [[x,z], ...] 或 [[x,y,z], ...]，人物将沿 at→waypoints→to 平滑拐弯行走；null 清空',
+                    items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3 },
+                  },
+                  autoAvoid: { type: 'boolean', description: 'true 时自动根据场地的刚体障碍（stageMeta）在 at→to 之间规划避障拐点 waypoints' },
                   facing: { type: 'number' },
                   pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
                   motionVaultId: { type: ['string', 'null'] as unknown as string },
@@ -1158,6 +1174,54 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         maxImages: { type: 'number', description: '可选：最多分析几张参考图（默认 3，最多 4）' },
         jobId: { type: 'string', description: '可选：查询刚派出的 scout_real_location 采景任务进度' },
         includeVisual: { type: 'boolean', description: '可选：是否调用视觉模型读图拆解，默认 true' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_stage_space',
+    description:
+      '零费：读取当前地点 3D 场景的可通行区域（walkableZones）、刚体/软体障碍包围盒（obstacles: rigid/soft）与地标锚点（landmarks，Three.js 米制坐标）。若已有 .blend 尚无标注会自动快速提取并保存。规划人物绕障走位或安排机位前随时调用。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '可选：地点 id 或地点名；不填自动取当前镜头或左画布选中地点' },
+        placeName: { type: 'string', description: '可选：地点名' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'retarget_reference_shot',
+    description:
+      '零费：把 04 公共库里拆解过的参考运镜（如「诺兰运镜」）自动按目标房间的安全尺度与刚体障碍缩放重映射，并可选规划避障走位 waypoints 或直接应用到指定镜头（apply:true）。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        vaultCameraId: { type: 'string', description: '可选：04 运镜资产 vaultId；不填可用 query 模糊查找' },
+        query: { type: 'string', description: '可选：按关键词找 04 运镜资产（如「诺兰」「环绕」）' },
+        placeId: { type: 'string', description: '可选：目标地点 id' },
+        placeName: { type: 'string', description: '可选：目标地点名' },
+        shotId: { type: 'string', description: '可选：要对齐或直接写入的镜头 shotId 或「镜 1」' },
+        characterName: { type: 'string', description: '可选：作为焦点的演员名字' },
+        preferLandmark: { type: 'string', description: '可选：优先对准的场景地标名' },
+        startAt: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '可选：人物起点 [x,z] 或 [x,y,z]' },
+        goalAt: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '可选：人物终点（会自动绕开 rigid 障碍生成 waypoints）' },
+        apply: { type: 'boolean', description: 'true 时直接把重映射后的机位与避障走位写入 shotId 对应镜头' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'preview_shot_frames',
+    description:
+      '零费（约 2–4 秒）：用本机 Blender 快速渲染指定镜头的 0% 起帧 / 50% 中段 / 100% 落帧三帧拼接自检条，用来亲眼检查人物走位、拐弯跟拍与机位是否穿模或被展品遮挡，并可直接把图片展示给作者看。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string', description: '镜头 shotId 或「镜 1」；不填取当前左画布选中镜头' },
+        workId: { type: 'string' },
+        sceneId: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -2462,6 +2526,9 @@ export async function runTool(
     case 'blender_render_preview':
     case 'scout_real_location':
     case 'inspect_place_refs':
+    case 'read_stage_space':
+    case 'retarget_reference_shot':
+    case 'preview_shot_frames':
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':

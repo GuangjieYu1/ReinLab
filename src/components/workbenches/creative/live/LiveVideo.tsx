@@ -379,7 +379,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   const camKeys = (() => { const id = shot?.camera.vaultCameraId; const b = id ? bound[id] : null; return b?.ok ? b.keys ?? null : null; })();
   const motionOf = (id?: string | null): ResolvedMotion | null => { const b = id ? bound[id] : null; return b?.ok ? b.motion ?? null : null; };
 
-  const dolls: Doll[] = (shot?.cast ?? []).map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '未知', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId), ghost: isGhost(shot!.id), hi: hiIds.has(shot!.id), ai: aiIds.has(c.entityId) }; });
+  const dolls: Doll[] = (shot?.cast ?? []).map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '未知', at: c.at, to: c.to, waypoints: c.waypoints ?? null, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: motionOf(c.motionVaultId), ghost: isGhost(shot!.id), hi: hiIds.has(shot!.id), ai: aiIds.has(c.entityId) }; });
   const mark = (p: WhiteboxPrim, m: Mark) => ({ ...p, ...m, hi: m.hi || hiIds.has(p.id), ai: aiIds.has(p.id) });
   // 拖动中的家具：c / rotY 直接覆盖（只走 sample），尺寸不覆盖 p.s（那会进装配键、重装几何重载 GLB），只给 liveK 倍率
   const livePrim = (p: WhiteboxPrim): WhiteboxPrim & Mark => {
@@ -408,6 +408,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     blenderVersion: blenderScene?.version ?? 0,
     blenderBounds: blenderScene?.bounds ?? null,
     blenderSpaceType,
+    stageObstacles: blenderScene?.stageMeta?.obstacles ?? null,
     prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
     dolls,
     vaultModels,
@@ -441,6 +442,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   useEffect(() => { draftRef.current = null; }, [sel]);
   const edit = (f: (s: Shot) => Shot) => { const base = draftRef.current && draftRef.current.id === shot?.id ? draftRef.current : shot; if (!base) return; const next = f(base); draftRef.current = next; setDraft(next); };
   const moveDoll = (id: string, p: V3, which: 'at' | 'to' = 'at') => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? (which === 'to' ? { ...c, to: p, pose: 'walk' as const } : { ...c, at: p }) : c) }));
+  const moveWaypoint = (id: string, index: number, p: V3) => edit(s => ({ ...s, cast: s.cast.map(c => { if (c.entityId !== id) return c; const wps = [...(c.waypoints ?? [])]; wps[index] = p; return { ...c, waypoints: wps, pose: 'walk' as const }; }) }));
   const moveCam = (which: 'eye' | 'target' | 'end', p: V3) => edit(s => { const c = s.camera; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : which === 'target' ? { ...c, target: p } : { ...c, end: c.end ? { ...c.end, eye: p } : null } }; });
   // 家具：拖动与滑杆都写进同一份临时变换（ref 同步、state 驱动重绘），松手提交一次 whitebox.prim.update，只带改过的字段
   const editPrim = (id: string, patch: Omit<PrimEdit, 'id'>) => { const base = primDraft.current?.id === id ? primDraft.current : { id }; const next = { ...base, ...patch }; primDraft.current = next; setPrimMove(next); };
@@ -616,8 +618,9 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     }
     return {
       room: place?.place?.room ?? null, prims: w.prims, vaultModels: models,
+      stageObstacles: place?.place?.blenderScene?.stageMeta?.obstacles ?? null,
       vaultCamKeys: camKeys, durationSec: s.durationSec, catalog,
-      dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: c.motionVaultId ? (resolvedMotions.get(c.motionVaultId) ?? null) : null }; }),
+      dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, waypoints: c.waypoints ?? null, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: c.motionVaultId ? (resolvedMotions.get(c.motionVaultId) ?? null) : null }; }),
     };
   };
   const decide = (p: Proposal, d: 'accepted' | 'rejected') => act(async () => { await ops([{ op: 'proposal.decide', id: p.id, decision: d }]); setGhostId(null); await Promise.all([loadShots(), loadWb(), loadProps()]); });
@@ -685,7 +688,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           </div>
         </header>
         <div className="lv-view">
-          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable && stageMode === '3d'} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveCam={moveCam} onMovePrim={busy || rec || stageMode !== '3d' ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => { setStageMode('3d'); setMode('camera'); }} />
+          <Viewport3 ref={vp} scene={scene3} cam={shot?.camera ?? null} mode={mode} t={t} selDoll={selDoll} editable={editable && stageMode === '3d'} onSelDoll={setSelDoll} onMoveDoll={moveDoll} onMoveWaypoint={moveWaypoint} onMoveCam={moveCam} onMovePrim={busy || rec || stageMode !== '3d' ? undefined : movePrim} selPrim={selPrim} onSelPrim={setSelPrim} onCommit={commit} onCameraView={() => { setStageMode('3d'); setMode('camera'); }} />
           {/* PRD 53 §3：舞台内上沿三态切换（3D 舞台 | 预演视频 | 已选成片），不增第二排工具栏 */}
           {shot && !isGhost(shot.id) && (
             <div className="lv-stage-modes" role="group" aria-label="主画面模式">
@@ -752,10 +755,10 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
             const camId = cam.vaultCameraId ?? '', camBind = camId ? bound[camId] : undefined, camWarn = bindWarn(camBind, '起止机位');
             const setCam = (v: string) => bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...cam, vaultCameraId: v || null } } }]));
             const followId = cam.followEntityId && shot.cast.some(c => c.entityId === cam.followEntityId) ? cam.followEntityId : '';
-            const followMode: 'track' | 'look' = cam.followMode === 'look' ? 'look' : 'track';
+            const followMode: 'track' | 'look' | 'chase' = cam.followMode === 'look' ? 'look' : cam.followMode === 'chase' ? 'chase' : 'track';
             const followCast = followId ? shot.cast.find(c => c.entityId === followId) ?? null : null;
             const followMotion = followCast ? motionOf(followCast.motionVaultId) : null;
-            const setFollow = (entityId: string, mode: 'track' | 'look' = followMode) =>
+            const setFollow = (entityId: string, mode: 'track' | 'look' | 'chase' = followMode) =>
               bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...cam, followEntityId: entityId || null, followMode: entityId ? mode : null } } }]));
             const aimAtFollow = () => {
               if (!followCast) return;
@@ -809,11 +812,12 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 <option value="">{shot.cast.length ? '不跟随' : '不跟随（先加人物）'}</option>
                 {shot.cast.map(c => <option key={c.entityId} value={c.entityId}>{person(c.entityId)?.name ?? '未知'}</option>)}
               </select>{followId && <>
-                <select className="lv-inline-sel" aria-label="跟随方式" value={followMode} disabled={lock} onChange={e => setFollow(followId, e.target.value as 'track' | 'look')}>
+                <select className="lv-inline-sel" aria-label="跟随方式" value={followMode} disabled={lock} onChange={e => setFollow(followId, e.target.value as 'track' | 'look' | 'chase')}>
                   <option value="track">跟拍平移</option>
+                  <option value="chase">拐弯跟拍</option>
                   <option value="look">摇镜盯人</option>
                 </select>
-                {followMode === 'track' && <button type="button" className="cw-link" title="把镜头看向点对准该人物" disabled={lock} onClick={aimAtFollow}>对准</button>}
+                {(followMode === 'track' || followMode === 'chase') && <button type="button" className="cw-link" title="把镜头看向点对准该人物" disabled={lock} onClick={aimAtFollow}>对准</button>}
               </>}</div>
               {followCast && !followCast.to && followMotion?.kind !== 'kimodo' && (
                 <small className="cw-muted">该人物尚未设走位终点（Shift+拖人物，或 <button type="button" className="cw-link" disabled={lock} onClick={addQuickWalk}>+ 向前走 3m</button>）</small>
@@ -826,10 +830,21 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 const setPose = (pose: 'stand' | 'sit' | 'walk') => void act(async () => { await ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === c.entityId ? { ...x, pose } : x) } }]); await loadShots(); if (shot.preview) setBindDirty(shot.id); });
                 const mid = c.motionVaultId ?? '', mb = mid ? bound[mid] : undefined, mWarn = bindWarn(mb, '默认动作');
                 const setMotion = (v: string) => bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { cast: shot.cast.map(x => x.entityId === c.entityId ? { ...x, motionVaultId: v || null } : x) } }]));
+                const addWaypoint = () => {
+                  const rad = (c.facing * Math.PI) / 180;
+                  const to: V3 = c.to ?? [r2(c.at[0] + Math.sin(rad) * 3.2), c.at[1], r2(c.at[2] - Math.cos(rad) * 3.2)];
+                  const prev = c.waypoints?.length ? c.waypoints[c.waypoints.length - 1]! : c.at;
+                  const dx = to[0] - prev[0], dz = to[2] - prev[2], len = Math.hypot(dx, dz) || 1;
+                  const side = 0.8;
+                  const mid: V3 = [r2((prev[0] + to[0]) / 2 + (dz / len) * side), c.at[1], r2((prev[2] + to[2]) / 2 - (dx / len) * side)];
+                  const nextWps = [...(c.waypoints ?? []), mid];
+                  castOp(shot.cast.map(x => x.entityId === c.entityId ? { ...x, to, waypoints: nextWps, pose: 'walk' as const } : x), false);
+                };
                 return <div key={'tune' + c.entityId} className="lv-tunerow" data-on={selDoll === c.entityId || undefined} onClick={() => setSelDoll(c.entityId)}>
                   <div className="lv-tunerow-head"><b>{name}</b>
-                    {c.to && <button className="cw-link" disabled={lock} onClick={() => castOp(shot.cast.map(x => x.entityId === c.entityId ? { ...x, to: null, pose: 'stand' as const } : x), false)}>去走位</button>}
-                    <button className="cw-link" disabled={lock} onClick={() => removeCast(c.entityId)}>移出</button></div>
+                    <button className="cw-link" title="在走位路径里加一个可拖拽拐点" disabled={lock} onClick={e => { e.stopPropagation(); addWaypoint(); }}>+ 拐点{c.waypoints?.length ? `(${c.waypoints.length})` : ''}</button>
+                    {(c.to || c.waypoints?.length) && <button className="cw-link" disabled={lock} onClick={e => { e.stopPropagation(); castOp(shot.cast.map(x => x.entityId === c.entityId ? { ...x, to: null, waypoints: null, pose: 'stand' as const } : x), false); }}>去走位</button>}
+                    <button className="cw-link" disabled={lock} onClick={e => { e.stopPropagation(); removeCast(c.entityId); }}>移出</button></div>
                   <Tune label="朝向" value={c.facing} min={0} max={359} step={1} unit="°" disabled={lock} onLive={v => castFacing(c.entityId, v)} onDone={commit} />
                   <div className="lv-poses">
                     <button className="cw-link" title="左转 45°" disabled={lock} onClick={() => { castFacing(c.entityId, (c.facing + 315) % 360); commit(); }}>↺</button>

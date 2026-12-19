@@ -11,7 +11,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BlenderSceneBounds } from '@reinlab/contracts';
+import type { BlenderSceneBounds, StageMeta, V3 } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
 import { validateBlenderScript } from './guard';
 import { cleanBlenderEnv, probeBlender } from './probe';
@@ -66,6 +66,7 @@ export type RunBlenderBuildResult = {
   previewPolyCount: number;
   previewBytes: number;
   bounds: BlenderSceneBounds;
+  stageMeta?: StageMeta | null;
   engine: string;
 };
 
@@ -321,6 +322,8 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           ? [v[0] as number, v[1] as number, v[2] as number]
           : fallback;
 
+      const stageMeta = parseStageMeta(parsed.stageMeta);
+
       return {
         blendBytes: new Uint8Array(blendBytes),
         previewGlbBytes: new Uint8Array(previewGlbBytes),
@@ -333,8 +336,112 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           min: toV3(rawBounds?.min, [-1, 0, -1]),
           max: toV3(rawBounds?.max, [1, 2, 1]),
         },
+        ...(stageMeta ? { stageMeta } : {}),
         engine: typeof parsed.engine === 'string' ? parsed.engine : status.preferredEevee || 'BLENDER_EEVEE',
       };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+}
+
+function parseStageMeta(raw: unknown): StageMeta | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const v3 = (x: unknown): [number, number, number] | null =>
+    Array.isArray(x) && x.length === 3 && x.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ? [x[0] as number, x[1] as number, x[2] as number]
+      : null;
+  const walkableZones = Array.isArray(obj.walkableZones)
+    ? obj.walkableZones
+        .filter((z): z is Record<string, unknown> => Boolean(z) && typeof z === 'object')
+        .map((z) => ({
+          name: typeof z.name === 'string' && z.name.trim() ? z.name.trim() : '可通行区',
+          polygon: Array.isArray(z.polygon)
+            ? z.polygon.filter(
+                (p): p is [number, number] =>
+                  Array.isArray(p) && p.length === 2 && typeof p[0] === 'number' && typeof p[1] === 'number',
+              )
+            : [],
+          ...(typeof z.floorY === 'number' && Number.isFinite(z.floorY) ? { floorY: z.floorY } : {}),
+        }))
+        .filter((z) => z.polygon.length >= 3)
+    : [];
+  const obstacles = Array.isArray(obj.obstacles)
+    ? obj.obstacles
+        .filter((o): o is Record<string, unknown> => Boolean(o) && typeof o === 'object')
+        .flatMap((o) => {
+          const min = v3(o.min);
+          const max = v3(o.max);
+          if (!min || !max) return [];
+          return [
+            {
+              name: typeof o.name === 'string' && o.name.trim() ? o.name.trim() : '障碍物',
+              min,
+              max,
+              physics: (o.physics === 'soft' ? 'soft' : 'rigid') as 'rigid' | 'soft',
+            },
+          ];
+        })
+    : [];
+  const landmarks = Array.isArray(obj.landmarks)
+    ? obj.landmarks
+        .filter((l): l is Record<string, unknown> => Boolean(l) && typeof l === 'object')
+        .flatMap((l) => {
+          const at = v3(l.at ?? l.pos);
+          if (!at) return [];
+          return [
+            {
+              name: typeof l.name === 'string' && l.name.trim() ? l.name.trim() : '地标',
+              at,
+              ...(typeof l.note === 'string' && l.note.trim() ? { note: l.note.trim() } : {}),
+            },
+          ];
+        })
+    : [];
+  if (!walkableZones.length && !obstacles.length && !landmarks.length) return null;
+  return {
+    walkableZones,
+    obstacles,
+    landmarks,
+    source: obj.source === 'llm' ? 'llm' : 'auto_bounds',
+  };
+}
+
+/** 从已有 .blend 文件快速提取 stageMeta 与 bounds（<1 秒，不重导 GLB 也不渲染）。 */
+export async function extractBlendStageMeta(
+  blendBytes: Uint8Array,
+  spaceType: ResolvedSpaceType = 'indoor',
+): Promise<{ stageMeta: StageMeta | null; bounds: { min: V3; max: V3 } | null }> {
+  const { bin, status } = await probeBlender();
+  if (!bin || !status.available) return { stageMeta: null, bounds: null };
+  return enqueueBlenderJob(async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-meta-'));
+    try {
+      const basePath = join(workDir, 'base.blend');
+      const outDir = join(workDir, 'out');
+      await mkdir(outDir, { recursive: true });
+      await writeFile(basePath, blendBytes);
+      const result = await execBlenderPython({
+        bin,
+        driverScript: POST_EXPORT_PY,
+        driverArgs: ['--mode', 'extract_meta', '--base-blend', basePath, '--out-dir', outDir, '--space-type', spaceType],
+        workDir,
+        timeoutMs: 30_000,
+      });
+      const marker = '__REINLAB_RESULT__';
+      const line = result.stdout.split(/\r?\n/).reverse().find((l) => l.startsWith(marker));
+      if (!line) return { stageMeta: null, bounds: null };
+      const parsed = JSON.parse(line.slice(marker.length)) as { ok?: boolean; stageMeta?: unknown; bounds?: unknown };
+      if (!parsed.ok) return { stageMeta: null, bounds: null };
+      const b = parsed.bounds as { min?: unknown; max?: unknown } | undefined;
+      const bounds =
+        b && Array.isArray(b.min) && b.min.length === 3 && Array.isArray(b.max) && b.max.length === 3
+          ? { min: [Number(b.min[0]), Number(b.min[1]), Number(b.min[2])] as V3, max: [Number(b.max[0]), Number(b.max[1]), Number(b.max[2])] as V3 }
+          : null;
+      return { stageMeta: parseStageMeta(parsed.stageMeta), bounds };
+    } catch {
+      return { stageMeta: null, bounds: null };
     } finally {
       await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
     }

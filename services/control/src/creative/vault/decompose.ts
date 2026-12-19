@@ -39,6 +39,7 @@ import { currentPeriod } from '../../budget';
 import { extractJson } from '../model-call';
 import { describeFrames, type VisionConfig, type VisionPart, type VisionPricing, type VisionUsage } from '../breakdown-vlm';
 import { createVaultAsset } from './assets';
+import { summarizeCameraGrammar } from '../stage-nav';
 import { mirrorAsset, removeAssetFiles, safeRelativePath, vaultFileUrl, writeAssetFiles, type StagedFile } from './files';
 import { compileMesh2Motion, meshCatalog, capClipDurationSec, formatMeshCatalogForPrompt, type Mesh2MotionDeps } from './mesh2motion';
 import { openDownloadedSource, safeSourceName } from './source-file';
@@ -924,7 +925,7 @@ const validateTrackResults = async (
         track,
         name: str(parsed?.camera?.title, 80) || '拆解运镜',
         prompt: str(parsed?.camera?.prompt, 20_000) || `从视频拆解的运镜，共 ${input.camera.length} 个关键帧。`,
-        content: { type: 'camera', keys: input.camera },
+        content: { type: 'camera', keys: input.camera, grammar: summarizeCameraGrammar(input.camera) },
       });
       continue;
     }
@@ -1658,7 +1659,7 @@ function splitCameraByShots(
       track: 'camera' as const,
       name: `镜头 ${index + 1} · ${item.sceneTitle}`.slice(0, 80),
       prompt: `镜头 ${index + 1}（${item.startSec.toFixed(1)}–${item.endSec.toFixed(1)}s，场景：${item.sceneTitle}）的连续运镜，共 ${centered.length} 个关键帧。`,
-      content: { type: 'camera' as const, keys: centered },
+      content: { type: 'camera' as const, keys: centered, grammar: summarizeCameraGrammar(centered) },
       files: [],
       subject: item.sceneTitle,
     };
@@ -1790,7 +1791,7 @@ async function buildV2Assets(
           track: 'camera',
           name: '拆解运镜',
           prompt: `从视频拆解的运镜，共 ${input.camera.length} 个关键帧。`,
-          content: { type: 'camera', keys: input.camera },
+          content: { type: 'camera', keys: input.camera, grammar: summarizeCameraGrammar(input.camera) },
           files: [],
         });
       }

@@ -961,6 +961,35 @@ export type BlenderSceneBounds = {
   max: V3;
 };
 
+export type StageZone = {
+  name: string;
+  /** 地面可通行多边形顶点（Three.js [x, z] 米） */
+  polygon: [number, number][];
+  floorY?: number;
+};
+
+export type StageObstacle = {
+  name: string;
+  /** Three.js 世界包围盒 [x, y, z]（米） */
+  min: V3;
+  max: V3;
+  /** rigid = 刚体障碍（人物与机位均需避让）；soft = 软帘/水雾/光照装饰（可穿越） */
+  physics: 'rigid' | 'soft';
+};
+
+export type StageLandmark = {
+  name: string;
+  at: V3;
+  note?: string;
+};
+
+export type StageMeta = {
+  walkableZones: StageZone[];
+  obstacles: StageObstacle[];
+  landmarks: StageLandmark[];
+  source: 'llm' | 'auto_bounds';
+};
+
 export type BlenderSceneMeta = {
   blendFileId: string;
   previewGlbFileId: string;
@@ -974,6 +1003,8 @@ export type BlenderSceneMeta = {
   bounds: BlenderSceneBounds;
   previewMaxBytes: number;
   previewBytes: number;
+  /** 建景模型或后处理标注的可通行区、刚体/软体障碍与地标清单，供解语花排镜与防穿模避障直接使用。 */
+  stageMeta?: StageMeta | null;
   /** 读取 DTO 由服务端派生，供前端直接加载或下载。 */
   previewGlbUrl?: string;
   checkUrl?: string;
@@ -1056,6 +1087,8 @@ export type Shot = {
     facing: number;
     pose: 'stand' | 'sit' | 'walk';
     to?: V3 | null;
+    /** 多点平滑走位拐点（含起终点或中间拐点，Three.js [x, y, z] 米）；有 waypoints 时优先沿曲线走，支持自然绕拐角。 */
+    waypoints?: V3[] | null;
     /** 公共库动作；缺键是旧数据，null 是显式解绑。 */
     motionVaultId?: string | null;
     /** 45：公共库人物参考图覆盖；UUID = 指定 04 人物，'none' = 明确不传，null/缺省 = 自动（01 立绘 → 04 钉入同名人物）。 */
@@ -1070,8 +1103,8 @@ export type Shot = {
     vaultCameraId?: string | null;
     /** 镜头跟随的人物 entityId；null / 缺省为不跟随。 */
     followEntityId?: string | null;
-    /** 跟随模式：'track' = 跟拍平移（eye 与 target 随人物同步平移，默认）；'look' = 摇镜盯人（eye 保持原位/运镜，target 锁定人物）。 */
-    followMode?: 'track' | 'look' | null;
+    /** 跟随模式：'track' = 跟拍平移（默认）；'look' = 摇镜盯人；'chase' = 背后拐弯跟拍（随人物转弯并防穿墙缩臂）。 */
+    followMode?: 'track' | 'look' | 'chase' | null;
   };
   /** 45：公共库场景参考图覆盖；UUID = 指定 04 场景，'none' = 明确不传，null/缺省 = 自动匹配当前地点。 */
   vaultSceneId?: string | null;

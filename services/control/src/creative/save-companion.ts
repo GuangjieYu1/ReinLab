@@ -13,11 +13,13 @@ import type {
   CreativeOp,
   Scene,
   Shot,
+  StageMeta,
   V3,
   Whitebox,
   WhiteboxPrim,
   WorldSaveReceipt,
 } from '@reinlab/contracts';
+import { planWalkablePath } from './stage-nav';
 import { ApiFailure } from '../api/errors';
 import { appendEvents } from './events';
 import { buildLegs } from './routing';
@@ -195,7 +197,10 @@ function findScene(document: WorkDocument, sceneId: string): { chapter: ChapterR
   return null;
 }
 
-const placeOf = (document: { entities: { id: string; kind: string; name: string; aliases?: string[] }[] }, raw: string) => {
+const placeOf = <T extends { id: string; kind: string; name: string; aliases?: string[] }>(
+  document: { entities: T[] },
+  raw: string,
+): T => {
   const matches = document.entities.filter(
     (entity) => entity.kind === 'place' && (entity.name === raw || (entity.aliases ?? []).includes(raw)),
   );
@@ -478,17 +483,20 @@ export type SaveStageInput = {
     camera?: {
       eye?: unknown;
       target?: unknown;
+      end?: { eye?: unknown; target?: unknown } | null;
       fov?: number;
       vaultCameraId?: string | null;
       followEntityId?: string | null;
       followName?: string | null;
-      followMode?: 'track' | 'look' | null;
+      followMode?: 'track' | 'look' | 'chase' | null;
     };
     cast?: {
       entityId?: string;
       name?: string;
       at?: unknown;
       to?: unknown;
+      waypoints?: unknown;
+      autoAvoid?: boolean;
       facing?: number;
       pose?: string;
       motionVaultId?: string | null;
@@ -546,6 +554,7 @@ function resolveCast(
   document: { entities: { id: string; kind: string; name: string; aliases?: string[] }[] },
   raw: NonNullable<NonNullable<SaveStageInput['shots']>[number]['cast']> | undefined,
   existing: Shot | undefined,
+  stageSpace?: { stageMeta?: StageMeta | null; bounds?: { min: V3; max: V3 } | null },
 ): Shot['cast'] {
   return (raw ?? []).map((member, index) => {
     let entityId = text(member.entityId);
@@ -565,13 +574,30 @@ function resolveCast(
       | 'sit'
       | 'walk';
     const kept = existing?.cast.find((item) => item.entityId === entityId);
+    const at = point2or3(member.at ?? kept?.at ?? [0, 0, 0], `cast[${index}].at`);
+    const to = member.to === undefined ? kept?.to ?? null : member.to === null ? null : point2or3(member.to, `cast[${index}].to`);
+    let waypoints: V3[] | null | undefined;
+    if (member.waypoints === null) {
+      waypoints = null;
+    } else if (Array.isArray(member.waypoints)) {
+      const parsed = member.waypoints.map((wp, wi) => point2or3(wp, `cast[${index}].waypoints[${wi}]`));
+      waypoints = parsed.length ? parsed : null;
+    } else if (member.to === null) {
+      waypoints = null;
+    } else if (member.autoAvoid === true && to) {
+      const planned = planWalkablePath(at, to, stageSpace?.stageMeta ?? null, stageSpace?.bounds ?? null);
+      waypoints = planned.length > 2 ? planned.slice(1, -1) : null;
+    } else if (kept?.waypoints !== undefined) {
+      waypoints = kept.waypoints;
+    }
     return {
       entityId,
       assetVersionId: kept?.assetVersionId ?? null,
-      at: point2or3(member.at ?? kept?.at ?? [0, 0, 0], `cast[${index}].at`),
+      at,
       facing: Number.isFinite(Number(member.facing)) ? Number(member.facing) : kept?.facing ?? 0,
       pose,
-      to: member.to === undefined ? kept?.to ?? null : member.to === null ? null : point2or3(member.to, `cast[${index}].to`),
+      to,
+      ...(waypoints !== undefined ? { waypoints } : {}),
       ...(member.motionVaultId === undefined
         ? kept?.motionVaultId !== undefined
           ? { motionVaultId: kept.motionVaultId }
@@ -678,12 +704,17 @@ export async function saveStage(
         .reduce((latest, box) => Math.max(latest, box.version), 0));
   if (shotInputs.length) {
     const room = place.place?.room ?? null;
-    if (!room)
+    const blenderScene = place.place?.blenderScene ?? null;
+    if (!room && !blenderScene)
       throw new ApiFailure(
         'SAVE_STAGE_ROOM',
         409,
-        `「${place.name}」还没有房间轮廓和层高，先给这间房定尺寸（save_world 的 room），再摆镜头。`,
+        `「${place.name}」还没有房间轮廓或 Blender 3D 场景，先给这间房定尺寸或建 3D 场景，再摆镜头。`,
       );
+    const stageSpace = {
+      stageMeta: blenderScene?.stageMeta ?? null,
+      bounds: blenderScene?.bounds ?? null,
+    };
     const resolveFollowEntityId = (cam: {
       followEntityId?: string | null;
       followName?: string | null;
@@ -699,12 +730,23 @@ export async function saveStage(
       return undefined;
     };
     const resolveFollowMode = (cam: {
-      followMode?: 'track' | 'look' | null;
-    }): 'track' | 'look' | null | undefined => {
+      followMode?: 'track' | 'look' | 'chase' | null;
+    }): 'track' | 'look' | 'chase' | null | undefined => {
       if (cam.followMode === undefined) return undefined;
       if (cam.followMode === null) return null;
-      if (cam.followMode === 'track' || cam.followMode === 'look') return cam.followMode;
-      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look' 或 null。");
+      if (cam.followMode === 'track' || cam.followMode === 'look' || cam.followMode === 'chase') return cam.followMode;
+      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look'、'chase' 或 null。");
+    };
+    const resolveCamEnd = (
+      cam: { end?: { eye?: unknown; target?: unknown } | null },
+      index: number,
+    ): { eye: V3; target: V3 } | null | undefined => {
+      if (cam.end === undefined) return undefined;
+      if (cam.end === null) return null;
+      return {
+        eye: point3(cam.end.eye, `shots[${index}].camera.end.eye`),
+        target: point3(cam.end.target, `shots[${index}].camera.end.target`),
+      };
     };
     for (const [index, item] of shotInputs.entries()) {
       const id = text(item.id);
@@ -721,17 +763,19 @@ export async function saveStage(
         if (camera) {
           const followEntityId = resolveFollowEntityId(camera);
           const followMode = resolveFollowMode(camera);
+          const end = resolveCamEnd(camera, index);
           patch.camera = {
             ...existing.camera,
             ...(camera.eye !== undefined ? { eye: point3(camera.eye, `shots[${index}].camera.eye`) } : {}),
             ...(camera.target !== undefined ? { target: point3(camera.target, `shots[${index}].camera.target`) } : {}),
+            ...(end !== undefined ? { end } : {}),
             ...(camera.fov !== undefined ? { fov: Number(camera.fov) } : {}),
             ...(camera.vaultCameraId !== undefined ? { vaultCameraId: camera.vaultCameraId } : {}),
             ...(followEntityId !== undefined ? { followEntityId } : {}),
             ...(followMode !== undefined ? { followMode } : {}),
           };
         }
-        if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing);
+        if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing, stageSpace);
         ops.push({ op: 'shot.update', id, patch });
         touchedShotIds.add(id);
         validationShots.push({
@@ -745,6 +789,7 @@ export async function saveStage(
         throw new ApiFailure('SAVE_STAGE_INVALID', 400, `shots[${index}] 新镜头要给 camera.eye 和 camera.target。`);
       const followEntityId = resolveFollowEntityId(item.camera);
       const followMode = resolveFollowMode(item.camera);
+      const end = resolveCamEnd(item.camera, index);
       const shot: Omit<Shot, 'id' | 'stale' | 'preview'> = {
         n: Number(item.n ?? existingShots.filter((row) => row.sceneId === sceneId).length + index + 1),
         workId: workId!,
@@ -752,10 +797,11 @@ export async function saveStage(
         durationSec: Math.min(10, Math.max(4, Number(item.durationSec ?? 5) || 5)),
         placeId: place.id,
         whiteboxVersion,
-        cast: resolveCast(document, item.cast ?? [], undefined),
+        cast: resolveCast(document, item.cast ?? [], undefined, stageSpace),
         camera: {
           eye: point3(item.camera.eye, `shots[${index}].camera.eye`),
           target: point3(item.camera.target, `shots[${index}].camera.target`),
+          ...(end !== undefined ? { end } : {}),
           fov: Number(item.camera.fov ?? 45),
           ...(item.camera.vaultCameraId !== undefined ? { vaultCameraId: item.camera.vaultCameraId } : {}),
           ...(followEntityId !== undefined ? { followEntityId } : {}),
@@ -770,7 +816,7 @@ export async function saveStage(
       ops.push({ op: 'shot.add', shot });
       validationShots.push({ n: shot.n, camera: shot.camera, cast: shot.cast });
     }
-    const issues = shotCoordinateIssues(room, { id: place.id, name: place.name }, validationShots);
+    const issues = !blenderScene ? shotCoordinateIssues(room, { id: place.id, name: place.name }, validationShots) : [];
     if (issues.length) throw new ApiFailure('SAVE_STAGE_OUT_OF_ROOM', 422, issues.join('\n'));
   }
   if (!ops.length)

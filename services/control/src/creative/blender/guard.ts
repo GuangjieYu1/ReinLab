@@ -14,7 +14,7 @@ import ast, json, sys
 
 ALLOWED_MODULES = {
     "bpy", "bmesh", "math", "mathutils", "random", "colorsys",
-    "itertools", "functools", "collections", "typing", "dataclasses", "enum",
+    "itertools", "functools", "collections", "typing", "dataclasses", "enum", "json",
 }
 
 FORBIDDEN_BUILTINS = {

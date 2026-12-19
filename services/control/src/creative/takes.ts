@@ -133,9 +133,9 @@ const cameraMovePhrase = (
 ): string | null => {
   if (camera.followEntityId) {
     const who = followName || '人物';
-    return camera.followMode === 'look'
-      ? `固定机位原地摇镜盯住${who}（绝不推近、绝不前移）`
-      : `机位跟随${who}同步平移跟拍`;
+    if (camera.followMode === 'look') return `固定机位原地摇镜盯住${who}（绝不推近、绝不前移）`;
+    if (camera.followMode === 'chase') return `机位在${who}身后随拐弯平滑跟拍，保持相对跟随距离`;
+    return `机位跟随${who}同步平移跟拍`;
   }
   if (camera.end) return '严格按 @视频1 的起止机位平缓运镜';
   return null;

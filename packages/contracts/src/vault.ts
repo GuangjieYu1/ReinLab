@@ -33,6 +33,14 @@ export type Pose = { frame: number; euler: Record<string, V3> };
 export type VaultPose = Pose;
 /** Three.js 右手系，Y 向上，相对单位。 */
 export type CameraKey = { frame: number; position: V3; target: V3 };
+/** 04 拆镜自动提炼的镜头语法摘要，供解语花做跨场景空间重映射。 */
+export type CameraGrammar = {
+  movement: string;
+  spanM: number;
+  yawTurnDeg: number;
+  elevationDeltaM: number;
+  summary: string;
+};
 export type Beat = {
   startFrame: number;
   endFrame: number;
@@ -54,7 +62,7 @@ export type VaultContent =
   | { type: 'character' | 'scene'; refs?: VaultRefImage[]; turnaroundPath?: string | null }
   | { type: 'model3d'; entryPath: string }
   | { type: 'motion'; motion: Motion; subject?: string | null; framingNote?: string | null }
-  | { type: 'camera'; keys: CameraKey[] }
+  | { type: 'camera'; keys: CameraKey[]; grammar?: CameraGrammar | null }
   | { type: 'performance'; beats: Beat[]; frameSchedule: string };
 export type VaultSummary = {
   id: string;

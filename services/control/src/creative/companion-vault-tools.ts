@@ -32,14 +32,22 @@ import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
 import { cutScene, runTake, selectTake, startTake } from './takes';
-import { buildPlaceBlenderScene, generatePlaceBlenderScene, renderShotWithBlender, type BlenderModelPreset } from './blender';
+import {
+  buildPlaceBlenderScene,
+  extractBlendStageMeta,
+  generatePlaceBlenderScene,
+  renderShotContactSheet,
+  renderShotWithBlender,
+  type BlenderModelPreset,
+} from './blender';
+import { planWalkablePath, retargetVaultCamera, summarizeCameraGrammar } from './stage-nav';
 import { getScoutJob, startScoutWebJob } from './scout';
 import {
   applyPlaceScoutDelegation,
   startCreativePlaceScoutSwarm,
   type PlaceSpaceType,
 } from './swarm-bridge';
-import type { Shot } from '@reinlab/contracts';
+import type { Shot, StageMeta, V3 } from '@reinlab/contracts';
 import type { Mesh2MotionDeps } from './vault/mesh2motion';
 
 export type CompanionVaultDeps = {
@@ -106,6 +114,9 @@ const ZERO_FEE = new Set([
   'blender_render_preview',
   'scout_real_location',
   'inspect_place_refs',
+  'read_stage_space',
+  'retarget_reference_shot',
+  'preview_shot_frames',
   'record_scene_previews',
   'cut_scene',
 ]);
@@ -1697,6 +1708,326 @@ async function inspectPlaceRefsTool(ctx: CompanionToolContext, input: Record<str
   };
 }
 
+// ── 空间导航 / 参考运镜重映射 / 三帧快速视觉自检 ──────────────
+
+async function resolveStagePlace(
+  ctx: CompanionToolContext,
+  input: Record<string, unknown>,
+  world: Awaited<ReturnType<typeof loadWorld>>,
+) {
+  const places = world.document.entities.filter((e) => e.kind === 'place');
+  let rawPlace = str(input.placeId) || str(input.placeName);
+  if (!rawPlace && (str(input.shotId) || ctx.context.shotId)) {
+    const shotRef = str(input.shotId) || ctx.context.shotId || '';
+    try {
+      const sh = findShot(world.document, shotRef, {
+        ...(ctx.context.workId ? { workId: ctx.context.workId } : {}),
+        ...(ctx.context.sceneId ? { sceneId: ctx.context.sceneId } : {}),
+      });
+      rawPlace = sh.placeId;
+    } catch {
+      // fall through
+    }
+  }
+  if (!rawPlace) rawPlace = ctx.context.placeId || '';
+  const place = rawPlace
+    ? places.find((e) => e.id === rawPlace || e.name === rawPlace || e.aliases.includes(rawPlace))
+    : places.find((e) => Boolean(e.place?.blenderScene)) ?? places[0];
+  return place ?? null;
+}
+
+async function ensurePlaceStageMeta(
+  ctx: CompanionToolContext,
+  world: Awaited<ReturnType<typeof loadWorld>>,
+  place: NonNullable<Awaited<ReturnType<typeof resolveStagePlace>>>,
+): Promise<{
+  stageMeta: StageMeta | null;
+  bounds: { min: V3; max: V3 } | null;
+  room: { outline: [number, number][]; height: number } | null;
+  extractedNow: boolean;
+}> {
+  const placeDetail = place.place;
+  if (!placeDetail) {
+    return { stageMeta: null, bounds: null, room: null, extractedNow: false };
+  }
+  const bs = placeDetail.blenderScene ?? null;
+  const room = placeDetail.room ?? null;
+  if (!bs) {
+    return { stageMeta: null, bounds: null, room, extractedNow: false };
+  }
+  if (bs.stageMeta) {
+    return { stageMeta: bs.stageMeta, bounds: bs.bounds ?? null, room, extractedNow: false };
+  }
+  try {
+    const file = await readImage(ctx.client, { account: ctx.account, fileId: bs.blendFileId });
+    const spaceType =
+      room || /展厅|大厅|馆内|室内|序厅|走廊|教室|书房|卧室|客厅|餐厅/.test(place.name) ? 'indoor' : 'outdoor';
+    const extracted = await extractBlendStageMeta(new Uint8Array(file.bytes), spaceType);
+    if (extracted.stageMeta) {
+      const nextBs = {
+        ...bs,
+        ...(extracted.bounds ? { bounds: extracted.bounds } : {}),
+        stageMeta: extracted.stageMeta,
+      };
+      await applyBatch(ctx.client, ctx.account, ctx.dossier, {
+        baseRevision: world.revision,
+        actor: 'agent',
+        note: `自动提取 ${place.name} 的可通行区与物理障碍元数据`,
+        ops: [{ op: 'entity.update', id: place.id, patch: { place: { ...placeDetail, blenderScene: nextBs } } }],
+      }).catch(() => undefined);
+      return {
+        stageMeta: extracted.stageMeta,
+        bounds: extracted.bounds ?? bs.bounds ?? null,
+        room,
+        extractedNow: true,
+      };
+    }
+  } catch {
+    // 忽略懒提取失败，退回 bounds/room
+  }
+  return { stageMeta: null, bounds: bs.bounds ?? null, room, extractedNow: false };
+}
+
+async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const place = await resolveStagePlace(ctx, input, world);
+  if (!place || !place.place) {
+    return { ok: false, text: '找不到要查看空间结构的地点（请传 placeName 或 placeId）。', refs: [] };
+  }
+  const { stageMeta, bounds, room, extractedNow } = await ensurePlaceStageMeta(ctx, world, place);
+  const lines: string[] = [
+    `地点「${place.name}」（placeId=${place.id}，${place.place.blenderScene ? `Blender v${place.place.blenderScene.version}` : '网页白模'}）空间结构（Three.js 米制 [x, y, z]）：`,
+  ];
+  if (bounds) {
+    const sx = (bounds.max[0] - bounds.min[0]).toFixed(1);
+    const sy = (bounds.max[1] - bounds.min[1]).toFixed(1);
+    const sz = (bounds.max[2] - bounds.min[2]).toFixed(1);
+    lines.push(
+      `- 空间范围：X=[${bounds.min[0]}, ${bounds.max[0]}]（宽 ${sx}m），Z=[${bounds.min[2]}, ${bounds.max[2]}]（深 ${sz}m），Y=[${bounds.min[1]}, ${bounds.max[1]}]（高 ${sy}m）`,
+    );
+  } else if (room?.outline?.length) {
+    const xs = room.outline.map((p) => p[0]);
+    const zs = room.outline.map((p) => p[1]);
+    lines.push(
+      `- 房间轮廓：X=[${Math.min(...xs)}, ${Math.max(...xs)}]，Z=[${Math.min(...zs)}, ${Math.max(...zs)}]，层高 ${room.height}m`,
+    );
+  }
+  if (stageMeta) {
+    lines.push(`- 空间标注来源：${stageMeta.source === 'llm' ? '建景时自标注' : '从 3D 网格自动解析'}${extractedNow ? '（刚补齐并已保存）' : ''}`);
+    if (stageMeta.walkableZones.length) {
+      lines.push(`- 可通行区（${stageMeta.walkableZones.length}）：`);
+      for (const z of stageMeta.walkableZones.slice(0, 6)) {
+        const xs = z.polygon.map((p) => p[0]);
+        const zs = z.polygon.map((p) => p[1]);
+        lines.push(`  · ${z.name}：X∈[${Math.min(...xs)}, ${Math.max(...xs)}], Z∈[${Math.min(...zs)}, ${Math.max(...zs)}], 地面 Y=${z.floorY}`);
+      }
+    }
+    const rigid = stageMeta.obstacles.filter((o) => o.physics === 'rigid');
+    const soft = stageMeta.obstacles.filter((o) => o.physics === 'soft');
+    lines.push(`- 刚体障碍 rigid（不可穿过，相机自动弹簧臂防穿墙，共 ${rigid.length} 处）：`);
+    for (const o of rigid.slice(0, 14)) {
+      lines.push(`  · ${o.name}：min=${JSON.stringify(o.min)} max=${JSON.stringify(o.max)}`);
+    }
+    if (soft.length) {
+      lines.push(`- 软体/半透 soft（可穿过，共 ${soft.length} 处）：${soft.slice(0, 8).map((o) => o.name).join('、')}`);
+    }
+    if (stageMeta.landmarks.length) {
+      lines.push(`- 地标锚点（${stageMeta.landmarks.length}）：`);
+      for (const l of stageMeta.landmarks.slice(0, 12)) {
+        lines.push(`  · ${l.name}：at=${JSON.stringify(l.at)}${l.note ? `（${l.note}）` : ''}`);
+      }
+    }
+  } else {
+    lines.push('- 当前暂无详细障碍清单，可直接按房间/模型范围规划走位。');
+  }
+  lines.push('提示：save_stage 里设 cast[].autoAvoid=true 可自动绕过 rigid 障碍生成多拐点 waypoints；camera.followMode="chase" 支持拐弯跟拍。');
+  return {
+    ok: true,
+    text: lines.join('\n'),
+    refs: [{ kind: 'entity', id: place.id }],
+    step: `读空间结构：${place.name}`,
+  };
+}
+
+async function retargetReferenceShotTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const place = await resolveStagePlace(ctx, input, world);
+  if (!place || !place.place) {
+    return { ok: false, text: '找不到目标场景地点（请传 placeName 或 placeId）。', refs: [] };
+  }
+
+  // 解析 04 公共库运镜资产
+  let camAsset: VaultAsset | null = null;
+  const rawCamId = str(input.vaultCameraId);
+  if (rawCamId) {
+    camAsset = await getVaultAsset(ctx.client, { account: ctx.account, id: rawCamId }).catch(() => null);
+  }
+  if (!camAsset) {
+    const query = str(input.query);
+    const found = await searchLocal(ctx.client, { account: ctx.account, query, type: 'camera', limit: 6 });
+    const hitId = found.local[0]?.asset.id;
+    if (hitId) {
+      camAsset = await getVaultAsset(ctx.client, { account: ctx.account, id: hitId }).catch(() => null);
+    }
+  }
+  if (!camAsset || camAsset.content.type !== 'camera') {
+    return {
+      ok: false,
+      text: '在 04 公共素材库里没找到匹配的运镜资产（可先用 vault_browse 查 type="camera" 或先拆解一段参考视频）。',
+      refs: [],
+    };
+  }
+
+  const { stageMeta, bounds, room } = await ensurePlaceStageMeta(ctx, world, place);
+  const rawShot = str(input.shotId) || ctx.context.shotId || '';
+  let shot: Shot | null = null;
+  if (rawShot) {
+    try {
+      shot = findShot(world.document, rawShot, {
+        ...(ctx.context.workId ? { workId: ctx.context.workId } : {}),
+        ...(ctx.context.sceneId ? { sceneId: ctx.context.sceneId } : {}),
+      });
+    } catch {
+      shot = null;
+    }
+  }
+
+  const charName = str(input.characterName);
+  const charEntity = charName
+    ? world.document.entities.find((e) => e.kind === 'person' && (e.name === charName || e.aliases.includes(charName)))
+    : shot?.cast[0]
+      ? world.document.entities.find((e) => e.id === shot!.cast[0]!.entityId)
+      : undefined;
+  const castMember = shot && charEntity ? shot.cast.find((c) => c.entityId === charEntity.id) : shot?.cast[0];
+
+  const parseV3 = (val: unknown): V3 | null => {
+    if (!Array.isArray(val) || !val.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    if (val.length === 2) return [val[0]!, 0, val[1]!];
+    if (val.length === 3) return [val[0]!, val[1]!, val[2]!];
+    return null;
+  };
+  const startAt = parseV3(input.startAt) ?? castMember?.at ?? null;
+  const goalAt = parseV3(input.goalAt) ?? castMember?.to ?? null;
+
+  const grammar = camAsset.content.grammar ?? summarizeCameraGrammar(camAsset.content.keys);
+  const retargeted = retargetVaultCamera({
+    keys: camAsset.content.keys,
+    grammar,
+    stageMeta,
+    bounds,
+    room,
+    anchorAt: startAt,
+    anchorFacingDeg: castMember?.facing ?? 0,
+    preferLandmark: str(input.preferLandmark) || null,
+  });
+
+  let plannedWaypoints: V3[] | null = null;
+  if (startAt && goalAt) {
+    const path = planWalkablePath(startAt, goalAt, stageMeta, bounds);
+    if (path.length > 2) plannedWaypoints = path.slice(1, -1);
+  }
+
+  let appliedNote = '';
+  if (input.apply === true && shot) {
+    // 若空间跨度缩小（safeScale < 1），改用已缩放到本房间的 eye/target/end，避免未缩放原始 keys 穿墙
+    const useRawVault = retargeted.safeScale >= 0.98 && camAsset.content.keys.length >= 2;
+    const nextCamera: Shot['camera'] = {
+      ...shot.camera,
+      eye: retargeted.eye,
+      target: retargeted.target,
+      fov: retargeted.fov,
+      end: useRawVault ? null : retargeted.end,
+      vaultCameraId: useRawVault ? camAsset.id : null,
+      ...(charEntity && retargeted.followMode
+        ? { followEntityId: charEntity.id, followMode: retargeted.followMode }
+        : {}),
+    };
+    const nextCast = shot.cast.map((m) => {
+      if (charEntity && m.entityId === charEntity.id && startAt && goalAt) {
+        return { ...m, at: startAt, to: goalAt, waypoints: plannedWaypoints };
+      }
+      return m;
+    });
+    const latestWorld = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+    await applyBatch(ctx.client, ctx.account, ctx.dossier, {
+      baseRevision: latestWorld.revision,
+      actor: 'agent',
+      note: `套用参考运镜「${camAsset.name}」到镜 ${shot.n}`,
+      ops: [{ op: 'shot.update', id: shot.id, patch: { camera: nextCamera, cast: nextCast } }],
+    });
+    appliedNote = `\n已直接应用到「镜 ${shot.n}」（shotId=${shot.id}）${useRawVault ? '（保留完整关键帧曲线 + 刚体防穿墙）' : '（按本空间尺度重映射起止机位）'}。`;
+  }
+
+  const lines = [
+    `参考运镜「${camAsset.name}」（vaultId=${camAsset.id}）→ 已按「${place.name}」空间重映射：`,
+    `- 原运镜语法：${retargeted.grammar.summary}`,
+    `- 适配结果：eye=${JSON.stringify(retargeted.eye)}，target=${JSON.stringify(retargeted.target)}，fov=${retargeted.fov}${retargeted.end ? `，end.eye=${JSON.stringify(retargeted.end.eye)}，end.target=${JSON.stringify(retargeted.end.target)}` : ''}${retargeted.followMode ? `，推荐跟随=${retargeted.followMode}` : ''}`,
+    ...(retargeted.notes.length ? [`- 空间适配说明：${retargeted.notes.join('；')}`] : []),
+    ...(plannedWaypoints ? [`- 避障绕行拐点（waypoints）：${JSON.stringify(plannedWaypoints)}`] : []),
+    ...(appliedNote ? [appliedNote.trim()] : ['提示：可传 apply:true 直接写入镜头，或把以上参数传入 save_stage 搭配人物走位。']),
+  ];
+  return {
+    ok: true,
+    text: lines.join('\n'),
+    refs: [{ kind: 'entity', id: place.id }],
+    step: `重映射参考运镜：${camAsset.name}`,
+  };
+}
+
+async function previewShotFramesTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) {
+    return { ok: false, text: '当前会话未绑定数据库连接，无法渲染三帧自检条。', refs: [] };
+  }
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const rawShot = str(input.shotId) || ctx.context.shotId || '';
+  if (!rawShot) return { ok: false, text: '请指定要自检的镜头（如 shotId 或「镜 1」）。', refs: [] };
+  const shot = findShot(world.document, rawShot, {
+    ...(str(input.workId) || ctx.context.workId ? { workId: str(input.workId) || ctx.context.workId || undefined } : {}),
+    ...(str(input.sceneId) || ctx.context.sceneId ? { sceneId: str(input.sceneId) || ctx.context.sceneId || undefined } : {}),
+    explicitScope: Boolean(str(input.workId) || str(input.sceneId)),
+  });
+
+  const res = await renderShotContactSheet(
+    {
+      db: ctx.db,
+      vaultRoot: ctx.vault.root,
+      ...(ctx.vault.mesh2motion ? { mesh2motion: ctx.vault.mesh2motion } : {}),
+    },
+    { account: ctx.account, dossier: ctx.dossier, shotId: shot.id },
+  );
+
+  let visualCheck = '';
+  const direct = input.__directImage === true;
+  if (!direct && ctx.vault.vision) {
+    try {
+      const vis = await visionChat(ctx.vault.vision, {
+        content: [
+          {
+            type: 'text',
+            text: `这是一条 3D 分镜预演的三帧自检图（从左到右分别是 0% 起帧、50% 中段、100% 落帧；镜头说明：${shot.action || '无'}）。请用 2–3 句简明中文判断：1) 人物人偶是否在画面合适位置、走位方向自然；2) 人物或相机是否穿进墙体/展台或被展柜严重遮挡；3) 如果有问题给出简短的坐标/机位修正建议。只说真实看到的，不废话。`,
+          },
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${res.base64}` } },
+        ],
+        maxTokens: 280,
+        temperature: 0.1,
+        timeoutMs: 30_000,
+        noThink: true,
+      });
+      if (vis.text.trim()) visualCheck = `\n【视觉自检】${vis.text.trim()}`;
+    } catch {
+      // 视觉诊断可选，失败不影响返回三帧图
+    }
+  }
+
+  return {
+    ok: true,
+    text: `已渲染「镜 ${res.shotN}」三帧快速自检条（0% 起帧 / 50% 中段 / 100% 落帧，零费）：\n![镜 ${res.shotN} 三帧自检](photo:${res.fileId})${visualCheck}\n若画面有穿模、遮挡或构图偏差，可用 save_stage 调整后重看；满意后可直接回复给作者（可贴出上面的 photo 链接）或录完整预演。`,
+    refs: [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }],
+    step: `三帧自检：镜 ${res.shotN}`,
+    image: { mime: res.mime, base64: res.base64 },
+  };
+}
+
 // ── 统一入口 ─────────────────────────────────────
 
 export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
@@ -1711,6 +2042,9 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
     if (call.name === 'scout_real_location') return await scoutRealLocationTool(ctx, input);
     if (call.name === 'inspect_place_refs') return await inspectPlaceRefsTool(ctx, input);
+    if (call.name === 'read_stage_space') return await readStageSpaceTool(ctx, input);
+    if (call.name === 'retarget_reference_shot') return await retargetReferenceShotTool(ctx, input);
+    if (call.name === 'preview_shot_frames') return await previewShotFramesTool(ctx, input);
     if (call.name === 'record_scene_previews') return await recordScenePreviews(ctx, input);
     if (call.name === 'cut_scene') return await cutSceneTool(ctx, input);
 

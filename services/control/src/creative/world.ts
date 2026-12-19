@@ -390,9 +390,10 @@ function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['c
     shot.camera?.followMode !== undefined &&
     shot.camera?.followMode !== null &&
     shot.camera.followMode !== 'track' &&
-    shot.camera.followMode !== 'look'
+    shot.camera.followMode !== 'look' &&
+    shot.camera.followMode !== 'chase'
   ) {
-    throw fail('INVALID_INPUT', 400, "camera.followMode 只能是 'track'、'look' 或 null。");
+    throw fail('INVALID_INPUT', 400, "camera.followMode 只能是 'track'、'look'、'chase' 或 null。");
   }
   validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
   if (shot.sceneRefId !== undefined && shot.sceneRefId !== null) {

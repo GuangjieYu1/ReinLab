@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { fallbackClothColor, type Shot } from '@reinlab/contracts';
+import sharp, { type OverlayOptions } from 'sharp';
+import { fallbackClothColor, type Shot, type StageObstacle, type V3 } from '@reinlab/contracts';
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { appendEvents } from '../events';
@@ -175,6 +176,7 @@ export async function renderShotWithBlender(
       color: [number, number, number];
       at: [number, number, number];
       to: [number, number, number] | null;
+      waypoints: V3[] | null;
       facing: number;
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
@@ -219,6 +221,7 @@ export async function renderShotWithBlender(
         color: normColor,
         at: member.at,
         to: member.to ?? null,
+        waypoints: member.waypoints ?? null,
         facing: member.facing,
         pose: member.pose ?? 'stand',
         ownsRootMotion,
@@ -234,6 +237,7 @@ export async function renderShotWithBlender(
       blendBytes: new Uint8Array(blendFile.bytes),
       vaultCamKeys,
       castEntries,
+      stageObstacles: (bs.stageMeta?.obstacles ?? null) as StageObstacle[] | null,
       prevPreviewId: shot.preview?.previewId ?? null,
     };
   });
@@ -293,6 +297,7 @@ export async function renderShotWithBlender(
         fps,
         width / height,
         followEntry,
+        frozen.stageObstacles,
       );
 
       const specCast = [];
@@ -327,7 +332,7 @@ export async function renderShotWithBlender(
           pose: c.pose,
           motion,
           frames: sampleDollFrames(
-            { at: c.at, to: c.to, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
+            { at: c.at, to: c.to, waypoints: c.waypoints, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
             frozen.shot.durationSec,
             fps,
           ),
@@ -610,5 +615,200 @@ export async function startSceneBlenderRenderJob(
     jobId,
     statusUrl: `/v1/creative/worlds/${input.dossier}/blender/jobs/${jobId}`,
     job,
+  };
+}
+
+export type ShotContactSheetResult = {
+  shotId: string;
+  shotN: number;
+  fileId: string;
+  url: string;
+  base64: string;
+  mime: 'image/jpeg';
+  width: number;
+  height: number;
+};
+
+/**
+ * 零费快速三帧自检条（0% 起帧 / 50% 中段 / 100% 落帧）：
+ * 单次 Blender 进程仅渲 3 帧 640×360 EEVEE（~2–4 秒），横向拼成 1920×388 标注图并落盘，
+ * 供解语花视觉检查走位/机位是否穿模遮挡，也可直接展示在聊天里给作者看。
+ */
+export async function renderShotContactSheet(
+  deps: BlenderRenderDeps,
+  input: {
+    account: string;
+    dossier: string;
+    shotId: string;
+  },
+): Promise<ShotContactSheetResult> {
+  const { bin, status } = await probeBlender();
+  if (!bin || !status.available || !status.canRender) {
+    throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender 渲染环境。');
+  }
+
+  const frozen = await deps.db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier);
+    const shots = (state.document.shots ?? []) as Shot[];
+    const shot = shots.find((s) => s.id === input.shotId);
+    if (!shot) throw new ApiFailure('SHOT_NOT_FOUND', 404, '镜头不存在。');
+    const place = state.document.entities.find((e) => e.id === shot.placeId && e.kind === 'place');
+    const bs = place?.place?.blenderScene ?? null;
+    if (!place || !bs) {
+      throw new ApiFailure('BLENDER_SCENE_NOT_FOUND', 409, '该镜头所在地点还没有 Blender 3D 场景。');
+    }
+    const blendFile = await readImage(client, { account: input.account, fileId: bs.blendFileId });
+    let vaultCamKeys: VaultCamKeyLike[] | null = null;
+    if (shot.camera.vaultCameraId && deps.vaultRoot) {
+      const camAsset = await getVaultAsset(client, { account: input.account, id: shot.camera.vaultCameraId }).catch(() => null);
+      if (camAsset && camAsset.content.type === 'camera' && Array.isArray(camAsset.content.keys)) {
+        vaultCamKeys = camAsset.content.keys as VaultCamKeyLike[];
+      }
+    }
+    const castEntries = shot.cast.map((member, idx) => {
+      const person = state.document.entities.find((e) => e.id === member.entityId);
+      const heightM = person?.person?.body?.heightM ?? 1.68;
+      const rgb = fallbackClothColor(member.entityId, idx);
+      return {
+        entityId: member.entityId,
+        name: person?.name ?? `Actor_${idx + 1}`,
+        heightM,
+        color: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255] as [number, number, number],
+        at: member.at,
+        to: member.to ?? null,
+        waypoints: member.waypoints ?? null,
+        facing: member.facing,
+        pose: member.pose ?? 'stand',
+        ownsRootMotion: false,
+      };
+    });
+    return {
+      shot,
+      blendBytes: new Uint8Array(blendFile.bytes),
+      vaultCamKeys,
+      castEntries,
+      stageObstacles: (bs.stageMeta?.obstacles ?? null) as StageObstacle[] | null,
+    };
+  });
+
+  const W = 640;
+  const H = 360;
+  const pick3 = <T>(arr: T[]): T[] => {
+    if (arr.length <= 3) return arr;
+    return [arr[0]!, arr[Math.floor((arr.length - 1) / 2)]!, arr[arr.length - 1]!];
+  };
+
+  const sheetBuf = await enqueueBlenderJob(async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-sheet-'));
+    try {
+      const blendPath = join(workDir, 'scene.blend');
+      const specPath = join(workDir, 'spec.json');
+      const outDir = join(workDir, 'out');
+      await writeFile(blendPath, frozen.blendBytes);
+
+      const followEntry = frozen.shot.camera.followEntityId
+        ? frozen.castEntries.find((c) => c.entityId === frozen.shot.camera.followEntityId) ?? null
+        : null;
+      const fullCam = sampleShotCameraFrames(
+        frozen.shot.camera,
+        frozen.shot.durationSec,
+        frozen.vaultCamKeys,
+        16,
+        W / H,
+        followEntry,
+        frozen.stageObstacles,
+      );
+      const cameraFrames = pick3(fullCam);
+      const specCast = frozen.castEntries.map((c) => {
+        const fullDoll = sampleDollFrames(
+          { at: c.at, to: c.to, waypoints: c.waypoints, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
+          frozen.shot.durationSec,
+          16,
+        );
+        return {
+          name: c.name,
+          heightM: c.heightM,
+          color: c.color,
+          pose: c.pose,
+          motion: { kind: 'mannequin' },
+          frames: pick3(fullDoll),
+        };
+      });
+
+      await writeFile(
+        specPath,
+        JSON.stringify({
+          engine: 'eevee',
+          output: 'video',
+          stillFrame: 1,
+          fps: 16,
+          width: W,
+          height: H,
+          samples: 4,
+          cameraFrames,
+          cast: specCast,
+        }),
+        'utf8',
+      );
+
+      const execRes = await execBlenderPython({
+        bin,
+        driverScript: RENDER_SHOT_PY,
+        driverArgs: ['--blend', blendPath, '--spec', specPath, '--out-dir', outDir],
+        workDir,
+        timeoutMs: 90_000,
+      });
+      const parsed = parseResultJson(execRes.stdout);
+      if (execRes.timedOut || execRes.exitCode !== 0 || !parsed || parsed.ok !== true) {
+        const msg =
+          typeof parsed?.message === 'string'
+            ? parsed.message
+            : `三帧自检渲染失败：${(execRes.stderr || execRes.stdout).slice(-240)}`;
+        throw new ApiFailure('BLENDER_RENDER_FAILED', 500, msg);
+      }
+
+      const frames: Buffer[] = [];
+      for (let i = 1; i <= cameraFrames.length; i += 1) {
+        frames.push(await readFile(join(outDir, 'frames', `f_${String(i).padStart(4, '0')}.jpg`)));
+      }
+      const labels = ['0% 起帧', '50% 中段', '100% 落帧'];
+      const HEADER = 28;
+      const totalW = W * frames.length;
+      const totalH = H + HEADER;
+      let svg = `<svg width="${totalW}" height="${totalH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0f141a"/>`;
+      const comps: OverlayOptions[] = [];
+      for (let i = 0; i < frames.length; i += 1) {
+        const x = i * W;
+        svg += `<text x="${x + 12}" y="19" fill="#f8fafc" font-family="PingFang SC, Helvetica, sans-serif" font-size="14" font-weight="600">镜 ${frozen.shot.n} · ${labels[i] ?? `帧 ${i + 1}`}</text>`;
+        comps.push({ input: frames[i]!, left: x, top: HEADER });
+      }
+      svg += '</svg>';
+      return sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 86 }).toBuffer();
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  const outW = W * 3;
+  const outH = H + 28;
+  const saved = await deps.db.withAccount(input.account, (client) =>
+    saveImage(client, {
+      account: input.account,
+      dossier: input.dossier,
+      bytes: new Uint8Array(sheetBuf),
+      mime: 'image/jpeg',
+      width: outW,
+      height: outH,
+    }),
+  );
+  return {
+    shotId: frozen.shot.id,
+    shotN: frozen.shot.n,
+    fileId: saved.fileId,
+    url: saved.url,
+    base64: sheetBuf.toString('base64'),
+    mime: 'image/jpeg',
+    width: outW,
+    height: outH,
   };
 }
