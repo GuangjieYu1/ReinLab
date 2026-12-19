@@ -457,11 +457,19 @@ export function apply(ctx, config) {
       defineTool({
         name: "explore_swarm_delegate",
         description:
-          "以 Swarm v2 声明式自主契约（免澄清直跑 + Evidence Pack 本地留图 + WGS84 坐标）启动或查询探索台群研，支持 3 种模式：discovery（深度找机位，含 weatherFallback 室内/背风备选）、audit（按 stopId 对已有停留点逐点体检：开放/门票/停演/限制/坐标/受光）、supplement（针对缺图/缺坐标/缺备选的指定 stopIds 定点补齐）。查分路进度与结构化交付结果时传 action:'status'。",
+          "以 Swarm v2 声明式自主契约（免澄清直跑 + Evidence Pack 本地留档 + WGS84 坐标）启动或查询探索台群研。遵循「契约存在就用、不存在就立」：预设模式支持 discovery（深度找机位/美食口碑探索，含 weatherFallback）、audit（按 stopId 逐点体检）、supplement（指定 stopIds 定点补齐）；若需求超出预设模板（如专门的跨平台反刷单审计、交通/住宿/攻略专题等），传 mode:'custom' + expected + assetKinds 现场调用 create_contract 生成专属契约直跑。查分路进度、结构化交付与 contractData 时传 action:'status'。",
         parameters: {
           action: { type: "string", description: "start（启动群研 v2，默认）| status（查询分路进度与交付结果）。" },
-          mode: { type: "string", description: "discovery（找机位，默认）| audit（逐点体检）| supplement（缺项补齐）。" },
-          question: { type: "string", description: "调研问题（discovery 时必填；audit / supplement 可省，由服务端按目标停留点自动生成）。" },
+          mode: { type: "string", description: "discovery（预设探索，默认）| audit（逐点体检）| supplement（缺项补齐）| custom（现场 create_contract 定制契约）。" },
+          customMode: { type: "string", description: "mode='custom' 可选：底层运行形态 discovery（默认）| audit | supplement。" },
+          assetKinds: {
+            type: "array",
+            items: { type: "string" },
+            description: "mode='custom' 可选：需要的硬资产探针类型，如 ['geo_point','readable_webpage','high_res_image','direct_pdf','captioned_video']。",
+          },
+          maxCny: { type: "number", description: "mode='custom' 可选：预算上限（元，默认 18）。" },
+          minutes: { type: "number", description: "mode='custom' 可选：时长上限（分钟，默认 35）。" },
+          question: { type: "string", description: "调研问题（discovery/custom 时必填；audit / supplement 可省）。" },
           stopIds: { type: "array", items: { type: "string" }, description: "audit / supplement 可选：指定要体检或补齐的停留点 id 列表（省略则自动选全部或有缺项的点）。" },
           missingDimensions: {
             type: "array",

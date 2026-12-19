@@ -1584,7 +1584,8 @@ async function swarmCustomResearchTool(
         swarm: ctx.vault.swarm,
         ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
       },
-      { account: ctx.account, dossier: ctx.dossier },
+      ctx.account,
+      ctx.dossier,
     );
     const wantedId = str(input.delegationId);
     const picked = wantedId ? listed.items.filter((x) => x.delegationId === wantedId) : listed.items.slice(0, 5);

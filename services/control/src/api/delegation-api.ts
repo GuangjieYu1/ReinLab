@@ -13,7 +13,8 @@ import {
   listDelegations,
 } from "../swarm/delegation";
 import { validateSwarmContract } from "../swarm/contract";
-import { Bench } from "@reinlab/contracts";
+import { draftSwarmContract } from "../swarm/contract-drafter";
+import { Bench, type SwarmAssetKind } from "@reinlab/contracts";
 import type { SwarmDriver } from "../swarm/driver";
 import { createDossier, noteToDossier } from "../dossier/service";
 import { MIN_MINUTES, MIN_ROUNDS, type SwarmService } from "../swarm/service";
@@ -67,6 +68,7 @@ export type DelegationApiExtras = {
   exploreStorage?: ExploreStorage;
   publishExplore?: (account: string, outcome: OpsOutcome) => void;
   driver?: SwarmDriver;
+  draftContractLlm?: (input: { system: string; user: string }) => Promise<{ json: unknown }>;
 };
 
 export type ExploreSwarmBridge = {
@@ -74,7 +76,11 @@ export type ExploreSwarmBridge = {
     account: string;
     dossierId: string;
     question?: string;
-    mode?: ExploreSwarmMode;
+    mode?: ExploreSwarmMode | "custom";
+    customMode?: "discovery" | "audit" | "supplement";
+    assetKinds?: SwarmAssetKind[];
+    maxCny?: number;
+    minutes?: number;
     stopIds?: string[];
     missingDimensions?: ExploreSupplementDimension[];
     weatherFallback?: boolean;
@@ -88,7 +94,8 @@ export type ExploreSwarmBridge = {
     runId: string;
     state: string;
     driverVersion?: number;
-    mode?: ExploreSwarmMode;
+    mode?: ExploreSwarmMode | "custom";
+    contractSource?: "preset" | "magpie" | "deterministic";
   }>;
   status: (input: { account: string; dossierId: string; delegationId?: string }) => Promise<{
     items: Array<{
@@ -109,6 +116,8 @@ export type ExploreSwarmBridge = {
       evidenceCount?: number;
       runState?: string | null;
       brief?: ExploreSwarmBriefV2 | null;
+      contractData?: unknown;
+      schemaErrors?: string[];
       reportExcerpt?: string | null;
     }>;
   }>;
@@ -940,18 +949,51 @@ export function registerDelegationApi(
       const bundle = await db.withAccount(input.account, (client) =>
         readPlan(client, input.account, input.dossierId),
       );
-      const mode: ExploreSwarmMode = input.mode ?? "discovery";
-      const contract = buildExploreSwarmContract({
-        plan: bundle.plan,
-        mode,
-        question: input.question,
-        background: input.background,
-        expected: input.expected,
-        constraints: input.constraints,
-        stopIds: input.stopIds,
-        missingDimensions: input.missingDimensions,
-        weatherFallback: input.weatherFallback,
-      });
+      const requestedMode = input.mode ?? "discovery";
+      let contract;
+      let contractSource: "preset" | "magpie" | "deterministic" = "preset";
+      if (requestedMode === "custom") {
+        const objective = [
+          input.question?.trim() || "",
+          input.background?.trim() ? `补充背景：${input.background.trim()}` : "",
+          input.constraints?.trim() ? `约束：${input.constraints.trim()}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        if (!objective) {
+          throw new ApiFailure("INVALID_INPUT", 400, "custom 模式必须提供调研目标（question）。");
+        }
+        const drafted = await draftSwarmContract(
+          {
+            objective,
+            mode: input.customMode ?? "discovery",
+            interactionPolicy: "autonomous",
+            ...(input.expected?.trim() ? { expectedOutput: input.expected.trim() } : {}),
+            ...(input.assetKinds?.length ? { assetKinds: input.assetKinds } : {}),
+            budget: {
+              rounds: 5,
+              minutes: Math.max(10, Math.min(60, Math.round(input.minutes ?? 35))),
+              maxConcurrent: 4,
+              maxCny: Math.max(2, Math.min(40, Number(input.maxCny ?? 18))),
+            },
+          },
+          { callLlmJson: extras?.draftContractLlm },
+        );
+        contract = drafted.contract;
+        contractSource = drafted.source;
+      } else {
+        contract = buildExploreSwarmContract({
+          plan: bundle.plan,
+          mode: requestedMode,
+          question: input.question,
+          background: input.background,
+          expected: input.expected,
+          constraints: input.constraints,
+          stopIds: input.stopIds,
+          missingDimensions: input.missingDimensions,
+          weatherFallback: input.weatherFallback,
+        });
+      }
       const planSummary = formatExplorePlanSummary(bundle.plan);
       const mergedBg = [planSummary, input.background?.trim()].filter(Boolean).join("\n\n");
       const rawKey = (input.idempotencyKey || `agent:${input.dossierId}:${Date.now()}`)
@@ -999,7 +1041,8 @@ export function registerDelegationApi(
         runId: dispatched.runId,
         state: "running",
         driverVersion: 2,
-        mode,
+        mode: requestedMode,
+        contractSource,
       };
     },
     status: async (input) => {
@@ -1054,6 +1097,12 @@ export function registerDelegationApi(
             ...(evidenceCount !== undefined ? { evidenceCount } : {}),
             ...(runState ? { runState } : {}),
             ...(brief ? { brief } : {}),
+            ...(isV2 && item.contractResult
+              ? {
+                  contractData: item.contractResult.data ?? null,
+                  schemaErrors: item.contractResult.schemaErrors ?? [],
+                }
+              : {}),
             ...(reportExcerpt ? { reportExcerpt } : {}),
           };
         }),

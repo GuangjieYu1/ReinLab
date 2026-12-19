@@ -1815,6 +1815,9 @@ export async function buildContractResult(
       credentialIds.itemId.add(probe.id); // 不用于 itemId 校验，仅避免未使用警告
     }
     for (const doc of context.docs) {
+      if (typeof doc.doc_id === "string" && doc.doc_id.trim()) {
+        credentialIds.itemId.add(doc.doc_id.trim());
+      }
       for (const key of ["url_key", "final_url"]) {
         const raw = doc[key];
         if (typeof raw === "string")
@@ -1902,6 +1905,12 @@ export async function buildContractResult(
       }
     }
   }
+  const allCredentialAssetIds = new Set<string>([
+    ...credentialIds.assetId,
+    ...credentialIds.evidenceId,
+    ...credentialIds.probeId,
+    ...credentialIds.itemId,
+  ]);
   const semanticViolations: Array<{ pointer: string; message: string }> = [];
   const walkSemantics = (value: unknown, segments: string[]): void => {
     if (Array.isArray(value)) {
@@ -1923,8 +1932,7 @@ export async function buildContractResult(
           typeof entry === "string" &&
           entry.length > 0
         ) {
-          const set = credentialIds[key as keyof typeof credentialIds];
-          if (!set.has(entry))
+          if (!allCredentialAssetIds.has(entry))
             semanticViolations.push({ pointer: pointerOf(next), message: "资产标识没有对应凭证。" });
         }
         walkSemantics(entry, next);
@@ -1939,28 +1947,47 @@ export async function buildContractResult(
     }
   };
   walkSemantics(data, []);
-  // 局部剔除损坏数组记录的辅助：当数组内某条记录包含不可修复伪值或 Schema 错误时，只剔除该条并重排对应指针，保留其余合法记录。
+  // 局部剔除损坏数组记录的辅助：优先在最内层数组（如 /places/0/media/3）精准剔除坏子项，
+  // 避免一条坏子媒体把整条父记录（/places/0）连锅端导致 minItems 失败；同步重排对应指针。
   const pruneBadArrayElements = (
     targetData: SwarmJson,
     badPointers: string[],
   ): boolean => {
     if (!isPlainObject(targetData)) return false;
-    const toRemoveByArray = new Map<string, Set<number>>();
+    // key = pointerOf(arrayParentSegments), value = { parentSegs, indices }
+    const toRemoveByArray = new Map<string, { parentSegs: string[]; indices: Set<number> }>();
     for (const ptr of badPointers) {
       const segs = parsePointerSegmentsUnsafe(ptr);
-      if (segs.length >= 2 && /^(?:0|[1-9]\d*)$/.test(segs[1])) {
-        const arrKey = segs[0];
-        if (Array.isArray(targetData[arrKey])) {
-          const idx = Number(segs[1]);
-          if (!toRemoveByArray.has(arrKey)) toRemoveByArray.set(arrKey, new Set());
-          toRemoveByArray.get(arrKey)!.add(idx);
+      let deepestParentSegs: string[] | null = null;
+      let deepestIdx = -1;
+      for (let i = 1; i < segs.length; i += 1) {
+        if (!/^(?:0|[1-9]\d*)$/.test(segs[i]!)) continue;
+        const parentSegs = segs.slice(0, i);
+        const container = readPointerValue(targetData, parentSegs);
+        const idx = Number(segs[i]);
+        if (Array.isArray(container) && idx >= 0 && idx < container.length) {
+          deepestParentSegs = parentSegs;
+          deepestIdx = idx;
         }
+      }
+      if (deepestParentSegs && deepestIdx >= 0) {
+        const key = pointerOf(deepestParentSegs);
+        let bucket = toRemoveByArray.get(key);
+        if (!bucket) {
+          bucket = { parentSegs: deepestParentSegs, indices: new Set() };
+          toRemoveByArray.set(key, bucket);
+        }
+        bucket.indices.add(deepestIdx);
       }
     }
     if (!toRemoveByArray.size) return false;
+    // 先剪最深层的数组，避免外层重排打乱内层路径。
+    const sortedBuckets = [...toRemoveByArray.values()].sort(
+      (a, b) => b.parentSegs.length - a.parentSegs.length,
+    );
     let prunedAny = false;
-    for (const [arrKey, removed] of toRemoveByArray.entries()) {
-      const arr = targetData[arrKey];
+    for (const { parentSegs, indices: removed } of sortedBuckets) {
+      const arr = readPointerValue(targetData, parentSegs);
       if (!Array.isArray(arr)) continue;
       const oldToNew = new Map<number, number>();
       const nextArr: SwarmJson[] = [];
@@ -1972,18 +1999,31 @@ export async function buildContractResult(
         oldToNew.set(i, nextArr.length);
         nextArr.push(arr[i]);
       }
-      targetData[arrKey] = nextArr;
-      // 同步重排 prepared 中指向该数组的 JSON Pointer，丢弃已剔除元素的绑定。
+      const ownerSegs = parentSegs.slice(0, -1);
+      const lastKey = parentSegs.at(-1)!;
+      const owner = ownerSegs.length ? readPointerValue(targetData, ownerSegs) : targetData;
+      if (isPlainObject(owner)) {
+        owner[lastKey] = nextArr;
+      } else if (Array.isArray(owner) && /^(?:0|[1-9]\d*)$/.test(lastKey)) {
+        owner[Number(lastKey)] = nextArr;
+      } else {
+        continue;
+      }
+      const depth = parentSegs.length;
       for (let p = prepared.length - 1; p >= 0; p -= 1) {
-        const entry = prepared[p];
-        if (entry.segments[0] === arrKey && entry.segments.length >= 2 && /^(?:0|[1-9]\d*)$/.test(entry.segments[1])) {
-          const oldIdx = Number(entry.segments[1]);
+        const entry = prepared[p]!;
+        if (
+          entry.segments.length > depth &&
+          parentSegs.every((seg, idx) => entry.segments[idx] === seg) &&
+          /^(?:0|[1-9]\d*)$/.test(entry.segments[depth]!)
+        ) {
+          const oldIdx = Number(entry.segments[depth]);
           const mapped = oldToNew.get(oldIdx);
           if (mapped === undefined) {
             prepared.splice(p, 1);
           } else if (mapped !== oldIdx) {
             const nextSegs = [...entry.segments];
-            nextSegs[1] = String(mapped);
+            nextSegs[depth] = String(mapped);
             entry.segments = nextSegs;
             entry.pointer = pointerOf(nextSegs);
             entry.binding = { ...entry.binding, pointer: entry.pointer };
@@ -2030,8 +2070,7 @@ export async function buildContractResult(
                 remainingViolations.push({ pointer: pointerOf(next), message: "坐标对没有对应宿主凭证。" });
             }
             if (["assetId", "evidenceId", "probeId", "itemId"].includes(k) && typeof v === "string" && v) {
-              const set = credentialIds[k as keyof typeof credentialIds];
-              if (!set.has(v))
+              if (!allCredentialAssetIds.has(v))
                 remainingViolations.push({ pointer: pointerOf(next), message: "资产标识没有对应凭证。" });
             }
             recheck(v, next);

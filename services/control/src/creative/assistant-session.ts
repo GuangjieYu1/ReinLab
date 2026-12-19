@@ -301,7 +301,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
-  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', inspect_place_refs: '看实景参考',
+  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', swarm_custom_research: '立定制契约群研', inspect_place_refs: '看实景参考',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_concept_preview: '概念试画', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -1152,7 +1152,7 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
   {
     name: 'scout_real_location',
     description:
-      'PRD 52 / 54a：派群研按地点并行搜索真实建筑/展厅的公开实拍图片、有效漫游视频、地理坐标与建筑尺度；支持走 Swarm v2 底座（engine="swarm_v2"，复用社媒总线/高德 POI/机械探针与 Evidence Pack，完成后传 applyDelegationId 直接零外网重抓回写入厅）或轻量采景（默认 maxCostCny=0）。',
+      'PRD 52 / 54a：派群研按地点并行搜索真实建筑/展厅的公开实拍图片、有效漫游视频、地理坐标与建筑尺度；支持走 Swarm v2 底座（engine="swarm_v2"，复用社媒总线/高德 POI/机械探针与 Evidence Pack，完成后传 applyDelegationId 直接零外网重抓回写入厅）或轻量采景（默认 maxCostCny=0）。遵循「契约存在就用、不存在就立」：标准地点采景优先用本工具，若超出预设契约则改用 swarm_custom_research 现场定制契约。',
     input_schema: {
       type: 'object',
       properties: {
@@ -1167,6 +1167,29 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         videoUrls: { type: 'array', items: { type: 'string' }, description: '可选：显式粘贴的公开视频链接' },
         maxImagesPerPlace: { type: 'number', description: '每地点最多收集张数（默认 6，Swarm v2 最多 16）' },
         maxCostCny: { type: 'number', description: '预算上限（元）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_custom_research',
+    description:
+      '通用群研 v2 定制契约工具（create_contract）：当创作者的调研诉求超出 scout_real_location 预设模板（例如专门搜集建筑测绘/平面比例尺 PDF、历史考据、专项材质/展陈资料清单或跨平台核查）时，按自然语言诉求现场立专属 Swarm v2 契约并直跑；传 action="status" 可查询当前创作档案下任意群研委托的进度、已通过探针与结构化交付数据（contractData）。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'status'], description: 'start（立定制契约并开跑，默认）| status（查询委托进度与交付结果）' },
+        objective: { type: 'string', description: 'action="start" 必填：调研目标与要回答的问题' },
+        mode: { type: 'string', enum: ['discovery', 'audit', 'supplement'], description: '可选：discovery（默认）| audit | supplement' },
+        expectedOutput: { type: 'string', description: '可选：期望返回的结构化字段与内容说明' },
+        assetKinds: {
+          type: 'array',
+          items: { type: 'string', enum: ['direct_pdf', 'git_repo', 'captioned_video', 'high_res_image', 'geo_point', 'readable_webpage'] },
+          description: '可选：需要的硬资产探针类型列表',
+        },
+        maxCostCny: { type: 'number', description: '预算上限（元，默认 15，上限 50）' },
+        minutes: { type: 'number', description: '时长上限（分钟，默认 40）' },
+        delegationId: { type: 'string', description: 'action="status" 可选：指定某条委托 id' },
       },
       additionalProperties: false,
     },
@@ -2534,6 +2557,7 @@ export async function runTool(
     case 'blender_build_scene':
     case 'blender_render_preview':
     case 'scout_real_location':
+    case 'swarm_custom_research':
     case 'inspect_place_refs':
     case 'read_stage_space':
     case 'retarget_reference_shot':
@@ -3089,6 +3113,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   blender_build_scene: 360_000,
   blender_render_preview: 360_000,
   scout_real_location: 60_000,
+  swarm_custom_research: 60_000,
   inspect_place_refs: 90_000,
   record_scene_previews: 360_000,
   cut_scene: 120_000,

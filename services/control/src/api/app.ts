@@ -442,6 +442,7 @@ export async function createApp(options: {
     exploreSwarm = registerDelegationApi(app, database, options.swarm, options.kernel, {
       ...(options.delegationModels ? { models: options.delegationModels } : {}),
       ...(options.exploreStorage ? { exploreStorage: options.exploreStorage } : {}),
+      ...(options.draftContractLlm ? { draftContractLlm: options.draftContractLlm } : {}),
       driver: swarmDriver,
       publishExplore: (account, outcome) => publishOps(account, outcome),
     });

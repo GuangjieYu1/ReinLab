@@ -1873,12 +1873,15 @@ async function exploreTool(
       return { status: 200, body: { result: out } };
     }
     const mode =
-      args.mode === "audit" || args.mode === "supplement" || args.mode === "discovery"
+      args.mode === "audit" ||
+      args.mode === "supplement" ||
+      args.mode === "discovery" ||
+      args.mode === "custom"
         ? args.mode
         : "discovery";
     const question = typeof args.question === "string" ? args.question.trim() : "";
-    if (mode === "discovery" && question.length < 2)
-      throw new ApiFailure("INVALID_INPUT", 400, "启动找机位群研（discovery）必须给出具体调研问题（question）。");
+    if ((mode === "discovery" || mode === "custom") && question.length < 2)
+      throw new ApiFailure("INVALID_INPUT", 400, "启动群研（discovery/custom）必须给出具体调研问题（question）。");
     const stopIds = Array.isArray(args.stopIds)
       ? args.stopIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20)
       : undefined;
@@ -1892,10 +1895,31 @@ async function exploreTool(
     const missingDimensions = Array.isArray(args.missingDimensions)
       ? (args.missingDimensions.filter((d): d is string => typeof d === "string" && allowedDims.has(d)) as any[])
       : undefined;
+    const allowedAssetKinds = new Set([
+      "direct_pdf",
+      "git_repo",
+      "captioned_video",
+      "high_res_image",
+      "geo_point",
+      "readable_webpage",
+    ]);
+    const assetKinds = Array.isArray(args.assetKinds)
+      ? (args.assetKinds.filter((k): k is string => typeof k === "string" && allowedAssetKinds.has(k)) as any[])
+      : undefined;
+    const customMode =
+      args.customMode === "audit" || args.customMode === "supplement" || args.customMode === "discovery"
+        ? args.customMode
+        : undefined;
+    const maxCny = typeof args.maxCny === "number" && Number.isFinite(args.maxCny) ? args.maxCny : undefined;
+    const minutes = typeof args.minutes === "number" && Number.isFinite(args.minutes) ? args.minutes : undefined;
     const started = await deps.exploreSwarm.start({
       account: input.account,
       dossierId: input.dossier,
       mode,
+      ...(customMode ? { customMode } : {}),
+      ...(assetKinds?.length ? { assetKinds } : {}),
+      ...(maxCny !== undefined ? { maxCny } : {}),
+      ...(minutes !== undefined ? { minutes } : {}),
       ...(question ? { question } : {}),
       ...(stopIds?.length ? { stopIds } : {}),
       ...(missingDimensions?.length ? { missingDimensions } : {}),
@@ -1905,7 +1929,14 @@ async function exploreTool(
       ...(typeof args.constraints === "string" && args.constraints.trim() ? { constraints: args.constraints.trim() } : {}),
       idempotencyKey: `agent:${input.run}:${mode}:${(question || "auto").slice(0, 40)}`,
     });
-    const modeLabel = mode === "audit" ? "逐点体检（audit）" : mode === "supplement" ? "缺项补齐（supplement）" : "找机位（discovery）";
+    const modeLabel =
+      mode === "custom"
+        ? "定制契约（create_contract）"
+        : mode === "audit"
+          ? "逐点体检（audit）"
+          : mode === "supplement"
+            ? "缺项补齐（supplement）"
+            : "深度探索（discovery）";
     return {
       status: 200,
       body: {

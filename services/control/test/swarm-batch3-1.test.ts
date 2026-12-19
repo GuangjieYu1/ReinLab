@@ -672,4 +672,132 @@ describe("Swarm v2 Batch 3.1", () => {
       await f.close();
     }
   });
+
+  it("深层数组剪枝只剔除损坏子媒体，不误删父记录 places[0]；合法 itemId 可作 evidenceId 凭证", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(path.join(tmpdir(), "reinlab-b3-prune-"));
+    try {
+      const db = f.db;
+      configureDocumentStore({ database: db, kernelHome: home });
+      const contract: SwarmContract = {
+        version: 2,
+        question: "远古海洋展厅采景测试",
+        mode: "discovery",
+        interactionPolicy: "autonomous",
+        targets: [{ targetId: "place-1", label: "远古海洋展厅" }],
+        coverageDimensions: [{ id: "multi_angle_visuals", label: "多视角", minVerified: 1 }],
+        assetRequirements: [],
+        budget: { rounds: 4, minutes: 30, maxConcurrent: 2, maxCny: 10 },
+        deliverySchema: {
+          type: "object",
+          required: ["places"],
+          additionalProperties: false,
+          properties: {
+            places: {
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                required: ["placeId", "media"],
+                additionalProperties: false,
+                properties: {
+                  placeId: { type: "string" },
+                  media: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      required: ["evidenceId", "caption"],
+                      additionalProperties: false,
+                      properties: {
+                        evidenceId: { type: "string", minLength: 1 },
+                        caption: { type: "string" },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+      const kernelStub: any = {
+        isLive: () => false,
+        submit: vi.fn(async () => ({ ok: true })),
+        cancel: vi.fn(async () => undefined),
+        sendInbox: vi.fn(async () => ({ ok: true })),
+      };
+      let extractPayload: { data: any; bindings?: any[] } = { data: null, bindings: [] };
+      const swarm = new SwarmService({
+        db,
+        kernel: kernelStub,
+        extractDelivery: async () => extractPayload,
+      });
+      const created = await db.withAccount(f.account, (client) =>
+        swarm.createRun(client, f.account, f.dossier, contract.question, {
+          contract,
+          driverVersion: 2,
+        }),
+      );
+      const runId = created.runId;
+      const doc = await storeDocument({
+        account: f.account,
+        runId,
+        url: "https://nmmc.example/hall",
+        finalUrl: "https://nmmc.example/hall",
+        title: "远古海洋展厅",
+        pageType: "article",
+        markdown: "# 远古海洋展厅\n\n三叶虫与菊石化石展柜实拍。",
+        httpStatus: 200,
+      });
+      await swarm.submitResearch(f.account, runId, {
+        kind: "claim",
+        member: "lead",
+        submissionId: `sub-${randomUUID()}`,
+        targetId: "place-1",
+        dimensionIds: ["multi_angle_visuals"],
+        claim: { text: "远古海洋展厅包含三叶虫化石展柜", basis: "checked_fact" },
+        evidence: [
+          {
+            docId: doc.id,
+            source: { kind: "web", title: "远古海洋展厅", ref: "https://nmmc.example/hall" },
+            locator: { section: "正文", quote: "三叶虫与菊石化石展柜实拍" },
+            access: "full_text",
+            how: "宿主抓取",
+          },
+        ],
+      });
+      // 第 0 条用合法 doc.id，第 1 条故意放编造 evidenceId -> 应只剔除 media[1]，保留 places[0] 与 media[0]！
+      extractPayload = {
+        data: {
+          places: [
+            {
+              placeId: "place-1",
+              media: [
+                { evidenceId: doc.id, caption: "合法实拍" },
+                { evidenceId: "fabricated-fake-id", caption: "坏条目" },
+              ],
+            },
+          ],
+        },
+        bindings: [],
+      };
+      const ok = await db.withAccount(f.account, (client) =>
+        maybeExtractDeliveryBeforeFreeze(client, f.account, runId),
+      );
+      expect(ok).toBe(true);
+      const saved = (
+        await f.admin.query("select delivery_draft from swarm_run where account_id=$1 and run_id=$2", [
+          f.account,
+          runId,
+        ])
+      ).rows[0].delivery_draft;
+      expect(saved?.draft?.data?.places).toHaveLength(1);
+      expect(saved?.draft?.data?.places?.[0]?.media).toEqual([
+        { evidenceId: doc.id, caption: "合法实拍" },
+      ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  });
 });

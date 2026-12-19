@@ -2759,20 +2759,80 @@ export class SwarmService {
         return { finishing: true, queued: true };
       }
       await this.reopenRunForDispatch(account, runId);
-      try {
+      const buildFinishRecoveryDigest = async () =>
+        this.dependencies.db.withAccount(account, async (client) => {
+          const claims = (
+            await client.query(
+              `select id, version, status, left(text, 220) as text from swarm_claim
+                where account_id=$1 and run_id=$2 order by created_at desc limit 40`,
+              [account, runId],
+            )
+          ).rows as Array<{ id: string; version: number; status: string; text: string }>;
+          const probes = (
+            await client.query(
+              `select id, measurements->>'kind' as kind,
+                      coalesce(measurements->>'finalUrl', measurements->>'url', measurements->>'canonicalRepo', measurements->>'name') as target
+                 from swarm_probe where account_id=$1 and run_id=$2 and passed=true
+                order by observed_at asc limit 40`,
+              [account, runId],
+            )
+          ).rows as Array<{ id: string; kind: string | null; target: string | null }>;
+          const lines = [
+            "【收尾断线自愈上下文】原负责人会话无法恢复，已为你重建干净收尾会话。请直接基于下方已落库的主张与通过探针，立刻调用 research_deliver 与 research_narrative 完成交付：",
+          ];
+          if (claims.length) {
+            lines.push(
+              "已提交主张（可用 research_query(include='full') 查完整证据）：\n" +
+                claims.map((c, i) => `${i + 1}. [${c.status}] (${c.id}@v${c.version}) ${c.text}`).join("\n"),
+            );
+          }
+          if (probes.length) {
+            lines.push(
+              "已通过探针资产：\n" +
+                probes.map((p, i) => `${i + 1}. [${p.kind ?? "asset"}] (${p.id}) ${p.target ?? ""}`).join("\n"),
+            );
+          }
+          return lines.join("\n\n");
+        });
+      if (payload.freshSession === true && Number(row.driver_version ?? 0) >= 2) {
+        const digest = await buildFinishRecoveryDigest();
         await this.dependencies.kernel.submit(account, runId, {
           mode: "swarm",
-          prompt,
+          prompt: `${prompt}\n\n${digest}`,
           dispatchKey,
+          newSession: true,
         });
-      } catch (error) {
-        // 竞态下会话租约可能刚让出/还没让出：确保收尾 deadline 兜底后交给驱动延后重排。
-        await this.dependencies.db.withAccount(account, async (client) => {
-          const current = await this.row(client, account, runId).catch(() => null);
-          if (current && !TERMINAL.has(current.state))
-            await this.ensureFinishTimeout(client, account, current);
-        });
-        throw error;
+      } else {
+        try {
+          await this.dependencies.kernel.submit(account, runId, {
+            mode: "swarm",
+            prompt,
+            dispatchKey,
+          });
+        } catch (error) {
+          const errMsg = String((error as Error)?.message ?? error);
+          if (
+            Number(row.driver_version ?? 0) >= 2 &&
+            /KERNEL_SESSION_RESTORE_FAILED/i.test(errMsg)
+          ) {
+            const digest = await buildFinishRecoveryDigest();
+            await this.reopenRunForDispatch(account, runId);
+            await this.dependencies.kernel.submit(account, runId, {
+              mode: "swarm",
+              prompt: `${prompt}\n\n${digest}`,
+              dispatchKey: `${dispatchKey}:fresh`,
+              newSession: true,
+            });
+          } else {
+            // 竞态下会话租约可能刚让出/还没让出：确保收尾 deadline 兜底后交给驱动延后重排。
+            await this.dependencies.db.withAccount(account, async (client) => {
+              const current = await this.row(client, account, runId).catch(() => null);
+              if (current && !TERMINAL.has(current.state))
+                await this.ensureFinishTimeout(client, account, current);
+            });
+            throw error;
+          }
+        }
       }
       await this.dependencies.db.withAccount(account, async (client) => {
         const current = await this.row(client, account, runId).catch(() => null);
@@ -3730,6 +3790,50 @@ export class SwarmService {
         );
         await consume();
         return;
+      }
+      // 异步内核收尾回合报 KERNEL_SESSION_RESTORE_FAILED 时，限 1 次用干净会话重新派发收尾，避免跳过 research_deliver 直接冻结。
+      if (state === "failed" && /KERNEL_SESSION_RESTORE_FAILED/i.test(detail ?? "")) {
+        const freshKey = `finish:fresh:v${row.plan_version}:r${row.round}`;
+        const alreadyFresh = (
+          await client.query(
+            "select 1 from swarm_action where account_id=$1 and run_id=$2 and key=$3 limit 1",
+            [account, runId, freshKey],
+          )
+        ).rowCount;
+        if (!alreadyFresh) {
+          const deadline = new Date(Date.now() + 90_000);
+          await client.query(
+            `update swarm_run
+                set finish_deadline=$3,
+                    state_reason='收尾原会话恢复失败，已自动切换干净会话继续完成交付',
+                    updated_at=now()
+              where account_id=$1 and run_id=$2`,
+            [account, runId, deadline],
+          );
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: freshKey,
+            kind: "finish",
+            payload: {
+              planVersion: row.plan_version,
+              round: row.round,
+              finishReason: row.finish_reason ?? "limit",
+              freshSession: true,
+            },
+          });
+          await enqueueAction(client, {
+            account,
+            runId,
+            key: `finish-timeout:fresh:v${row.plan_version}:r${row.round}`,
+            kind: "finish",
+            payload: { timeout: true },
+            nextAt: deadline,
+          });
+          await this.emitRun(client, account, runId);
+          await consume();
+          return;
+        }
       }
       await this.settleFinishingV2(client, account, row, { consumeAction: consume });
       return;
@@ -8251,7 +8355,8 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     plan ? `边界：${plan.scope}` : "",
     routes ? `路线：\n${routes}` : "",
     "",
-    "按计划建队并推进：负责人（你）+ 研究员 3 名 + 反驳 1 名 + 核实 1 名。",
+    "按计划建队并推进：负责人（你）+ 研究员 3 名 + 反驳 1 名 + 核实 1 名。开跑第一步就把研究员、反驳者（critic）与核实者（verifier）全部建齐并并行派出，绝不要等全部研究做完才建反驳/核实。",
+    "【并行核查与早交付节奏】要求每位研究员每确认 2–3 条发现就立刻调用 research_submit 入黑板（禁止攒到最后一口气交）；反驳者与核实者全程并行轮询 research_query，看到新候选主张就立刻独立查证并调用 research_review_claim。你在消耗约 40%–50% 时间预算（如 12–15 分钟）收齐第一批结论与探针后，就必须先调用 research_deliver 提交 v1 结构化草稿，并立即派反驳者调用 research_query(include=\"draft\") + research_review_delivery 做整案系统级审查，留出充足时间按意见补查修订 v2 并交完整成稿，绝不要把全部时间耗在首轮检索里。",
     "建人用 research_spawn（不要直接 spawn_teammate）：写清 role、跟的 route_id、label；研究员一律 fresh。",
     "建任务用 research_task（不要直接 team_task_create）：写清 kind、route_id、parent_id，有契约覆盖维度时带上对应的 dimension_ids（宿主会据它自动归属队员提交的结论），有依赖写 blocked_by。",
     "这样页面上的路线卡、任务树和名册才对得上；靠描述里写 route= 是不算数的。",

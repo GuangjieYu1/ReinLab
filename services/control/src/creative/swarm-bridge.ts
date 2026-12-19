@@ -33,6 +33,8 @@ import {
   type PackKey,
 } from '../swarm/archive';
 import { validateSwarmContract } from '../swarm/contract';
+import { draftSwarmContract } from '../swarm/contract-drafter';
+import type { SwarmAssetKind } from '@reinlab/contracts';
 import {
   decideDelegation,
   dispatchDelegation,
@@ -1062,18 +1064,21 @@ export async function applyPlaceScoutDelegation(
   }
 
   // 兜底消费 Evidence Pack 中已过探针、但未在 delivery.media 显式列举的 high_res_image / captioned_video
+  const singleTargetPlaceId =
+    (snap.contract?.targets?.length ?? 0) === 1 ? snap.contract!.targets![0]!.targetId : null;
   for (const packItem of manifest.items) {
+    const fallbackPlaceId = packItem.targetId ?? singleTargetPlaceId;
     if (packItem.kind === 'high_res_image' && !consumedItemIds.has(packItem.itemId)) {
-      await stageImageItem(packItem, packItem.targetId ?? null, {
+      await stageImageItem(packItem, fallbackPlaceId, {
         caption: packItem.tag === 'floorplan' ? '官方平面导览图' : '群研实景参考图',
         role: packItem.tag ?? 'clean_photo',
-        belongsConfidence: packItem.targetId ? 0.75 : 0.4,
+        belongsConfidence: fallbackPlaceId ? 0.8 : 0.4,
       });
-    } else if (packItem.kind === 'captioned_video' && packItem.targetId) {
+    } else if (packItem.kind === 'captioned_video' && fallbackPlaceId) {
       const url = packItem.finalUrl ?? packItem.sourceUrl;
       if (url && !videoCandidates.some((v) => v.url === url)) {
         videoCandidates.push({
-          placeId: packItem.targetId,
+          placeId: fallbackPlaceId,
           url,
           evidenceId: packItem.evidenceId ?? packItem.itemId,
         });
@@ -1569,5 +1574,106 @@ export async function applyLoreResearchDelegation(
     version,
     scenario: 'creative.lore_research',
     ...outcome,
+  };
+}
+
+/**
+ * 创作台通用定制契约群研（create_contract）：
+ * 当诉求超出 place_scout / lore_research 预设模板时，按自然语言诉求现场立专属 SwarmContract v2 并直跑。
+ */
+export async function startCreativeCustomResearchSwarm(
+  deps: CreativeSwarmDeps,
+  input: {
+    account: string;
+    dossier: string;
+    objective: string;
+    mode?: 'discovery' | 'audit' | 'supplement';
+    expectedOutput?: string;
+    assetKinds?: SwarmAssetKind[];
+    maxCny?: number;
+    minutes?: number;
+    rounds?: number;
+    idempotencyKey?: string;
+  },
+): Promise<{
+  delegationId: string;
+  researchDossierId: string;
+  runId: string;
+  mode: 'discovery' | 'audit' | 'supplement';
+  contractSource: 'magpie' | 'deterministic';
+  contract: SwarmContract;
+}> {
+  const objective = input.objective.trim();
+  if (!objective) {
+    throw new ApiFailure('OBJECTIVE_REQUIRED', 400, '定制群研必须提供调研目标（objective）。');
+  }
+  const worldState = await deps.db.withAccountSnapshot(input.account, (client) =>
+    loadWorld(client, input.account, input.dossier),
+  );
+  const worldTitle = worldState.document.title || '创作项目';
+  const fullObjective = `[创作项目：${worldTitle}] ${objective}`;
+  const mode = input.mode ?? 'discovery';
+  const drafted = await draftSwarmContract({
+    objective: fullObjective,
+    mode,
+    interactionPolicy: 'autonomous',
+    ...(input.expectedOutput?.trim() ? { expectedOutput: input.expectedOutput.trim() } : {}),
+    ...(input.assetKinds?.length ? { assetKinds: input.assetKinds } : {}),
+    budget: {
+      rounds: Math.max(1, Math.min(8, Math.round(input.rounds ?? (mode === 'discovery' ? 5 : 3)))),
+      minutes: Math.max(5, Math.min(60, Math.round(input.minutes ?? (mode === 'discovery' ? 40 : 20)))),
+      maxConcurrent: mode === 'discovery' ? 4 : 3,
+      maxCny: Math.max(1, Math.min(50, Number(input.maxCny ?? 15))),
+    },
+  });
+  const contract = drafted.contract;
+  const rawKey = (
+    input.idempotencyKey?.trim() ||
+    `creative:custom:${input.dossier}:${Date.now()}`
+  )
+    .replace(/[^-A-Za-z0-9_.:]/g, '_')
+    .slice(0, 180);
+
+  const dispatched = await dispatchDelegation(
+    deps.db,
+    input.account,
+    {
+      fromBench: 'creative',
+      fromDossierId: input.dossier,
+      question: contract.question,
+      background: `创作项目「${worldTitle}」定制群研契约（${drafted.source}）`,
+      materials: [],
+      contract,
+      idempotencyKey: rawKey,
+    },
+    {
+      createDossier: async (client, acct, dossierInput) => {
+        const dossier = await createDossier(client, acct, dossierInput, 'agent');
+        return { id: String(dossier.id) };
+      },
+      createRun: async (client, acct, runInput) => {
+        const created = await deps.swarm.createRun(
+          client,
+          acct,
+          runInput.dossierId,
+          runInput.question,
+          {
+            contract: runInput.contract ?? contract,
+            autoPlan: true,
+            enqueueStart: false,
+          },
+        );
+        return { runId: created.runId };
+      },
+    },
+  );
+  await deps.driver?.tick?.().catch(() => undefined);
+  return {
+    delegationId: dispatched.delegationId,
+    researchDossierId: dispatched.researchDossierId,
+    runId: dispatched.runId,
+    mode,
+    contractSource: drafted.source,
+    contract,
   };
 }
