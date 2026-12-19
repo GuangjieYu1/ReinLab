@@ -7500,7 +7500,28 @@ export class SwarmService {
         currentDraftVersion > 0 &&
         latestVerdicts.includes("approved") &&
         !latestVerdicts.includes("revise");
-      return { accepted: true as const, review, reviseCount, approvedLatest };
+      const awaitingRefuteRows = (
+        await client.query<{ id: string }>(
+          `select distinct id from swarm_claim
+            where account_id=$1 and run_id=$2 and status='awaiting_refute'
+            order by id limit 40`,
+          [account, runId],
+        )
+      ).rows;
+      const awaitingRefuteClaimIds = awaitingRefuteRows.map((r) => r.id);
+      return {
+        accepted: true as const,
+        review,
+        reviseCount,
+        approvedLatest,
+        awaitingRefuteCount: awaitingRefuteClaimIds.length,
+        ...(awaitingRefuteClaimIds.length > 0
+          ? {
+              awaitingRefuteClaimIds,
+              nextAction: `当前仍有 ${awaitingRefuteClaimIds.length} 条结论已通过独立核实并处于 awaiting_refute 状态。请反驳者（critic）对审阅无异议的结论调用 research_review_claim(kind="refute", verdict="rejected") 放行，对有缺陷的结论调用 kind="refute", verdict="upheld" 提出反驳，才能让通过双轨审查的结论正式晋升为 verified。`,
+            }
+          : {}),
+      };
     });
   }
 
@@ -8364,7 +8385,7 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     "找到有价值的来源后，优先用 web_fetch（单页）或 web_fetch_batch（一次并发抓 2–8 个 URL 自动落宿主 CAS）阅读并留档，动态网页用 sense_read_link。绝不停留在书目/课程介绍页或聚合目录页就收工——必须顺着页内链接再深挖 1 跳拿到真实的直链 .pdf、GitHub owner/repo、带字幕公开课视频或含官方解析的真题原件。",
     "需要批量验证视频字幕轨、PDF 页数与文本层、网页深链抽取或数据核对时，鼓励直接用容器里的 bash + python3（已预装 yt-dlp、pdftotext、pypdf、requests、beautifulsoup4）做确定性批量实测，但所有进入交付的材料 URL 仍须通过 web_fetch / web_fetch_batch / research_probe_asset 落入宿主 CAS。",
     "确认内容后立即调用 research_submit 提交一句主张和 doc_id 或原始网址，宿主自动补全来源登记和任务归属；需要核验 PDF、GitHub 代码仓、视频字幕、高德坐标等具体资产时再使用 research_probe_asset；无法核实的内容照实保留为候选，不要反复重试同一失败操作。",
-    "候选结论由反驳者（critic）和核实者（verifier）独立审阅（research_review_claim），双方可并行审阅、互不阻塞；核实者只需自己用 web_fetch 或 sense_doc_section 读过原文，宿主会自动关联读取回执。",
+    "候选结论由反驳者（critic）和核实者（verifier）独立审阅（research_review_claim），双方可并行审阅、互不阻塞；核实者只需自己用 web_fetch 或 sense_doc_section 读过原文，宿主会自动关联读取回执。注意：v2 严格双轨门禁下，核实者验过的主张会先停在 awaiting_refute，反驳者（critic）除了对有问题的结论提交 kind='refute', verdict='upheld'，对审阅后无异议的结论也必须逐条提交 kind='refute', verdict='rejected' 放行，它们才会正式晋升为 verified！",
     "只把东西写进自己的 notes.md 不算交付——黑板和任务板都要动，页面才看得见；问题和求助也用 research_submit 发。",
     "写结论与成稿时：正文引用公开原始材料用 [原文](真实公开原始 URL)，出处行与附录再列 claim/evidence UUID；禁止本机路径和未观察链接。",
     "有契约时在交叉阶段先按 deliverySchema 用 research_deliver 交结构化草稿 data 与记录级 bindings（按材料条目绑定来源即可），然后必须安排独立反驳者（critic）用 research_query(include=\"draft\") 通读整份草稿并调用 research_review_delivery 给出系统级审查意见（审深度、广度、内部自洽、时长/先修逻辑与付费/未核实渗漏）；被退回（revise）时先补齐缺口再交修订版，审查通过后再收尾交成稿。",

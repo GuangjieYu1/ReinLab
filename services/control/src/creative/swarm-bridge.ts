@@ -950,13 +950,30 @@ export async function applyPlaceScoutDelegation(
     throw new ApiFailure('PACK_NOT_READY', 409, `群研证据包尚未发布（当前状态：${archiveState ?? '未生成'}）。`);
   }
   const manifest = await packReader.readManifest({ account: input.account, runId: view.runId, version });
-  const deliveries = extractPlaceDeliveries(contractResult?.data ?? null);
+  const contractTargets = snap.contract?.targets ?? [];
+  const contractTargetIds = new Set(contractTargets.map((t) => t.targetId));
+  const singleTargetPlaceId = contractTargets.length === 1 ? contractTargets[0]!.targetId : null;
+  const resolveDeliveryPlaceId = (rawPlaceId: string): string => {
+    const trimmed = rawPlaceId.trim();
+    if (contractTargetIds.has(trimmed)) return trimmed;
+    if (singleTargetPlaceId) return singleTargetPlaceId;
+    const lower = trimmed.toLowerCase();
+    const matched = contractTargets.find((t) => {
+      const label = (t.label ?? '').toLowerCase();
+      return label && (label.includes(lower) || lower.includes(label));
+    });
+    return matched ? matched.targetId : trimmed;
+  };
+  const deliveries = extractPlaceDeliveries(contractResult?.data ?? null).map((d) => ({
+    ...d,
+    placeId: resolveDeliveryPlaceId(d.placeId),
+  }));
   const deliveryByPlace = new Map(deliveries.map((d) => [d.placeId, d]));
 
   // 按 targetId 补充未显式写进 delivery.media 的已通过 high_res_image / geo_point / captioned_video 证据包条目
   const targetPlaceIds = new Set<string>([
     ...deliveries.map((d) => d.placeId),
-    ...(snap.contract?.targets ?? []).map((t) => t.targetId),
+    ...contractTargets.map((t) => t.targetId),
     ...manifest.items.map((it) => it.targetId).filter((x): x is string => Boolean(x)),
   ]);
 
@@ -1036,11 +1053,13 @@ export async function applyPlaceScoutDelegation(
     }
   };
 
+  const curatedImagePlaces = new Set<string>();
   for (const delivery of deliveries) {
     for (const m of delivery.media ?? []) {
       const packItem = findPackItemForMedia(manifest, m);
       if (!packItem) continue;
       if (packItem.kind === 'high_res_image') {
+        const beforeCount = stagedPhotos.length;
         await stageImageItem(packItem, delivery.placeId, {
           ...(m.caption !== undefined ? { caption: m.caption } : {}),
           ...(m.angle !== undefined ? { angle: m.angle } : {}),
@@ -1049,6 +1068,7 @@ export async function applyPlaceScoutDelegation(
           ...(m.role !== undefined ? { role: m.role } : {}),
           ...(m.belongsConfidence !== undefined ? { belongsConfidence: m.belongsConfidence } : {}),
         });
+        if (stagedPhotos.length > beforeCount) curatedImagePlaces.add(delivery.placeId);
       } else if (packItem.kind === 'captioned_video') {
         const url = packItem.finalUrl ?? packItem.sourceUrl;
         if (url && !videoCandidates.some((v) => v.url === url)) {
@@ -1064,11 +1084,14 @@ export async function applyPlaceScoutDelegation(
   }
 
   // 兜底消费 Evidence Pack 中已过探针、但未在 delivery.media 显式列举的 high_res_image / captioned_video
-  const singleTargetPlaceId =
-    (snap.contract?.targets?.length ?? 0) === 1 ? snap.contract!.targets![0]!.targetId : null;
+  // 注意：若该地点已从 delivery.media 导入了经 Lead+Critic 精筛的媒体，不再把未入选的候选图盲目塞入该地点，避免串厅污染。
   for (const packItem of manifest.items) {
     const fallbackPlaceId = packItem.targetId ?? singleTargetPlaceId;
-    if (packItem.kind === 'high_res_image' && !consumedItemIds.has(packItem.itemId)) {
+    if (
+      packItem.kind === 'high_res_image' &&
+      !consumedItemIds.has(packItem.itemId) &&
+      (!fallbackPlaceId || !curatedImagePlaces.has(fallbackPlaceId))
+    ) {
       await stageImageItem(packItem, fallbackPlaceId, {
         caption: packItem.tag === 'floorplan' ? '官方平面导览图' : '群研实景参考图',
         role: packItem.tag ?? 'clean_photo',
