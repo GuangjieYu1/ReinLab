@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CameraKey, StageMeta, StageObstacle, V3 } from '@reinlab/contracts';
-import { planWalkablePath, retargetVaultCamera, springArmEye, summarizeCameraGrammar } from './stage-nav';
+import { planWalkablePath, retargetVaultCamera, sanitizeCastPath, springArmEye, summarizeCameraGrammar } from './stage-nav';
 import { blenderToThree, sampleDollFrames, sampleShotCameraFrames, sampleWaypointPose } from './blender/coords';
 
 describe('stage-nav & blender chase/waypoints', () => {
@@ -138,5 +138,42 @@ describe('stage-nav & blender chase/waypoints', () => {
     expect(pWalk2.walking).toBe(true);
     expect(pWalk2.pos[0]).toBeGreaterThan(0.5);
     expect(Math.abs(pWalk2.yawDeg - 90)).toBeLessThan(15); // 继续向东走
+  });
+
+  it('sanitizeCastPath routes around L-shaped void and snaps blocked stops on real navGrid', () => {
+    // 构造 10×10 网格（0..10m），L 形走廊：左翼 X∈[0..4], Z∈[0..10]；底翼 X∈[0..10], Z∈[6..10]；右上角 X∈[4..10], Z∈[0..6] 为展厅外空域
+    const nx = 10, nz = 10;
+    const packed = Buffer.alloc(Math.ceil((nx * nz) / 8));
+    for (let iz = 0; iz < nz; iz += 1) {
+      for (let ix = 0; ix < nx; ix += 1) {
+        const walkable = ix < 4 || iz >= 6;
+        if (walkable) {
+          const idx = iz * nx + ix;
+          packed[idx >> 3] |= 1 << (idx & 7);
+        }
+      }
+    }
+    const navGrid = { minX: 0, minZ: 0, cellM: 1, nx, nz, floorY: 0, walkableB64: packed.toString('base64') };
+    const meta: StageMeta = { walkableZones: [], obstacles: [], landmarks: [], source: 'auto_bounds', navGrid };
+    const res = sanitizeCastPath({
+      at: [1.5, 0, 1.5], // 左上角室内
+      waypoints: [{ at: [5.2, 0, 5.2], lookAt: [5, 1.4, 2], pauseSec: 1.0 }], // 稍微落进右上角空域
+      to: [8.5, 0, 8.5], // 右下角底翼
+      stageMeta: meta,
+    });
+    expect(res.snappedCount).toBeGreaterThanOrEqual(1);
+    expect(res.detouredLegs).toBeGreaterThanOrEqual(1);
+    // 验证所有输出拐点全部落在真实 L 形室内（绝不穿过右上角空域）
+    const checkWalk = (p: V3) => {
+      const ix = Math.floor(p[0]);
+      const iz = Math.floor(p[2]);
+      return ix < 4 || iz >= 6;
+    };
+    expect(checkWalk(res.at)).toBe(true);
+    expect(res.to && checkWalk(res.to)).toBe(true);
+    for (const w of res.waypoints ?? []) {
+      const pt = Array.isArray(w) ? w : w.at;
+      expect(checkWalk(pt)).toBe(true);
+    }
   });
 });

@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp, { type OverlayOptions } from 'sharp';
-import { fallbackClothColor, type Shot, type StageObstacle, type V3, type WaypointInput } from '@reinlab/contracts';
+import { fallbackClothColor, type Shot, type StageNavGrid, type StageObstacle, type V3, type WaypointInput } from '@reinlab/contracts';
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { appendEvents } from '../events';
@@ -238,6 +238,7 @@ export async function renderShotWithBlender(
       vaultCamKeys,
       castEntries,
       stageObstacles: (bs.stageMeta?.obstacles ?? null) as StageObstacle[] | null,
+      stageNavGrid: (bs.stageMeta?.navGrid ?? null) as StageNavGrid | null,
       prevPreviewId: shot.preview?.previewId ?? null,
     };
   });
@@ -298,6 +299,7 @@ export async function renderShotWithBlender(
         width / height,
         followEntry,
         frozen.stageObstacles,
+        frozen.stageNavGrid,
       );
 
       const specCast = [];
@@ -720,6 +722,7 @@ export async function renderShotContactSheet(
       vaultCamKeys,
       castEntries,
       stageObstacles: (bs.stageMeta?.obstacles ?? null) as StageObstacle[] | null,
+      stageNavGrid: (bs.stageMeta?.navGrid ?? null) as StageNavGrid | null,
       warnings,
     };
   });
@@ -750,6 +753,7 @@ export async function renderShotContactSheet(
         W / H,
         followEntry,
         frozen.stageObstacles,
+        frozen.stageNavGrid,
       );
       const cameraFrames = pick3(fullCam);
       const specCast = [];

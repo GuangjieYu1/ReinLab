@@ -20,7 +20,7 @@ import type {
   WhiteboxPrim,
   WorldSaveReceipt,
 } from '@reinlab/contracts';
-import { planWalkablePath } from './stage-nav';
+import { planWalkablePath, sanitizeCastPath } from './stage-nav';
 import { ApiFailure } from '../api/errors';
 import { appendEvents } from './events';
 import { buildLegs } from './routing';
@@ -603,7 +603,7 @@ function resolveCast(
       | 'walk';
     const kept = existing?.cast.find((item) => item.entityId === entityId);
     const at = point2or3(member.at ?? kept?.at ?? [0, 0, 0], `cast[${index}].at`);
-    const to =
+    let to =
       member.to === undefined
         ? kept?.to ?? null
         : member.to === null || (Array.isArray(member.to) && member.to.length === 0)
@@ -615,7 +615,12 @@ function resolveCast(
     } else if (Array.isArray(member.waypoints)) {
       const parsed = member.waypoints.map((wp, wi) => parseWaypointInput(wp, `cast[${index}].waypoints[${wi}]`));
       waypoints = parsed.length ? parsed : null;
-    } else if (member.to === null) {
+      // 更新 waypoints 时若调用方没同时传新的 to，绝不残留上一版的旧 to（否则末段会直线斜穿展厅回到旧终点）
+      if (member.to === undefined) {
+        const lastWp = parsed[parsed.length - 1];
+        to = lastWp ? (Array.isArray(lastWp) ? lastWp : lastWp.at) : null;
+      }
+    } else if (member.to === null || (Array.isArray(member.to) && member.to.length === 0)) {
       waypoints = null;
     } else if (member.autoAvoid === true && to) {
       const planned = planWalkablePath(at, to, stageSpace?.stageMeta ?? null, stageSpace?.bounds ?? null);
@@ -623,8 +628,31 @@ function resolveCast(
     } else if (kept?.waypoints !== undefined) {
       waypoints = kept.waypoints;
     }
+    // 有 Blender 真实射线 navGrid 时，自动把贴墙/落展台的点吸附到可通行地面，并在穿墙段自动插无穿模绕行拐点
+    let finalAt = at;
+    let finalTo = to;
+    let finalWaypoints = waypoints;
+    if (stageSpace?.stageMeta?.navGrid) {
+      const sanitized = sanitizeCastPath({
+        at: finalAt,
+        waypoints: finalWaypoints ?? null,
+        to: finalTo,
+        stageMeta: stageSpace.stageMeta,
+        bounds: stageSpace.bounds ?? null,
+      });
+      finalAt = sanitized.at;
+      finalTo = sanitized.to;
+      finalWaypoints = sanitized.waypoints;
+      if (sanitized.snappedCount > 0 || sanitized.detouredLegs > 0) {
+        const personName = document.entities.find((e) => e.id === entityId)?.name ?? entityId;
+        const parts: string[] = [];
+        if (sanitized.snappedCount > 0) parts.push(`已将 ${sanitized.snappedCount} 个贴墙/展台内坐标自动挪到最近可通行地面`);
+        if (sanitized.detouredLegs > 0) parts.push(`已自动为 ${sanitized.detouredLegs} 段穿障路段规划无穿模绕行拐点`);
+        notes?.push(`「${personName}」走位防穿模校准：${parts.join('，')}`);
+      }
+    }
     const hasPathOverride =
-      (Array.isArray(waypoints) && waypoints.length > 0) || member.autoAvoid === true;
+      (Array.isArray(finalWaypoints) && finalWaypoints.length > 0) || member.autoAvoid === true;
     const keptMotionId = kept?.motionVaultId ?? null;
     const rawMotion = member.motionVaultId;
     const clearMotionExplicit = rawMotion === null || rawMotion === '' || rawMotion === 'none';
@@ -640,11 +668,11 @@ function resolveCast(
     return {
       entityId,
       assetVersionId: kept?.assetVersionId ?? null,
-      at,
+      at: finalAt,
       facing: Number.isFinite(Number(member.facing)) ? Number(member.facing) : kept?.facing ?? 0,
       pose,
-      to,
-      ...(waypoints !== undefined ? { waypoints } : {}),
+      to: finalTo,
+      ...(finalWaypoints !== undefined ? { waypoints: finalWaypoints } : {}),
       ...(clearStaleKimodo || clearMotionExplicit
         ? { motionVaultId: null }
         : rawMotion === undefined

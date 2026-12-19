@@ -44,6 +44,8 @@ import { planWalkablePath, retargetVaultCamera, summarizeCameraGrammar } from '.
 import { getScoutJob, startScoutWebJob } from './scout';
 import {
   applyPlaceScoutDelegation,
+  listCreativeSwarmDelegations,
+  startCreativeCustomResearchSwarm,
   startCreativePlaceScoutSwarm,
   type PlaceSpaceType,
 } from './swarm-bridge';
@@ -113,6 +115,7 @@ const ZERO_FEE = new Set([
   'blender_build_scene',
   'blender_render_preview',
   'scout_real_location',
+  'swarm_custom_research',
   'inspect_place_refs',
   'read_stage_space',
   'retarget_reference_shot',
@@ -772,6 +775,7 @@ async function executePaid(ctx: CompanionToolContext, tool: string, input: Recor
   if (tool === 'vault_decompose_video') return executeDecompose(ctx, input);
   if (tool === 'generate_take') return executeTake(ctx, input);
   if (tool === 'scout_real_location') return executeScoutRealLocationPaid(ctx, input);
+  if (tool === 'swarm_custom_research') return executeCustomResearchPaid(ctx, input);
   return { ok: false, text: '没有这个花钱工具。', refs: [] };
 }
 
@@ -1507,6 +1511,116 @@ async function executeScoutRealLocationPaid(
   };
 }
 
+async function executeCustomResearchPaid(
+  ctx: CompanionToolContext,
+  input: Record<string, unknown>,
+): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  if (!ctx.db || !ctx.vault.swarm) {
+    return { ok: false, text: '群研 v2 服务尚未接上，无法发起定制群研。', refs: [] };
+  }
+  const objective = str(input.objective);
+  if (!objective) return { ok: false, text: '缺少调研目标（objective）。', refs: [] };
+  const mode = input.mode === 'audit' || input.mode === 'supplement' ? input.mode : 'discovery';
+  const expectedOutput = str(input.expectedOutput) || undefined;
+  const allowedAssetKinds = new Set([
+    'direct_pdf',
+    'git_repo',
+    'captioned_video',
+    'high_res_image',
+    'geo_point',
+    'readable_webpage',
+  ]);
+  const assetKinds = Array.isArray(input.assetKinds)
+    ? (input.assetKinds.filter((k): k is string => typeof k === 'string' && allowedAssetKinds.has(k)) as any[])
+    : undefined;
+  const maxCny =
+    typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0
+      ? Math.min(50, input.maxCostCny)
+      : 15;
+  const minutes =
+    typeof input.minutes === 'number' && Number.isFinite(input.minutes) && input.minutes >= 5
+      ? Math.min(60, Math.round(input.minutes))
+      : undefined;
+
+  const started = await startCreativeCustomResearchSwarm(
+    {
+      db: ctx.db,
+      swarm: ctx.vault.swarm,
+      ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
+    },
+    {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      objective,
+      mode,
+      ...(expectedOutput ? { expectedOutput } : {}),
+      ...(assetKinds?.length ? { assetKinds } : {}),
+      maxCny,
+      ...(minutes !== undefined ? { minutes } : {}),
+    },
+  );
+  const summary = `已立定制群研契约（${started.contractSource} · ${started.mode}，delegationId=${started.delegationId}，runId=${started.runId}，上限 ¥${maxCny.toFixed(2)}）`;
+  return {
+    ok: true,
+    text: `${summary}，正在后台全自动执行；完成后可调用 swarm_custom_research(action="status", delegationId="${started.delegationId}") 读取完整结构化交付与证据包。`,
+    resultSummary: summary,
+    refs: [],
+    step: `定制群研（${started.mode}）`,
+  };
+}
+
+async function swarmCustomResearchTool(
+  ctx: CompanionToolContext,
+  input: Record<string, unknown>,
+): Promise<CompanionToolResult> {
+  if (!ctx.db || !ctx.vault.swarm) {
+    return { ok: false, text: '群研 v2 服务尚未接上，无法查询或发起定制群研。', refs: [] };
+  }
+  const action = input.action === 'status' ? 'status' : 'start';
+  if (action === 'status') {
+    const listed = await listCreativeSwarmDelegations(
+      {
+        db: ctx.db,
+        swarm: ctx.vault.swarm,
+        ...(ctx.vault.swarmDriver ? { driver: ctx.vault.swarmDriver } : {}),
+      },
+      { account: ctx.account, dossier: ctx.dossier },
+    );
+    const wantedId = str(input.delegationId);
+    const picked = wantedId ? listed.items.filter((x) => x.delegationId === wantedId) : listed.items.slice(0, 5);
+    if (!picked.length) {
+      return { ok: true, text: '当前创作档案还没有群研委托记录。', refs: [] };
+    }
+    const lines = picked.map((it) => {
+      const hasData = it.contractResult?.data != null;
+      const errs = it.contractResult?.schemaErrors ?? [];
+      const dataPreview = hasData ? JSON.stringify(it.contractResult!.data).slice(0, 1200) : '暂无结构化交付';
+      return `- delegationId=${it.delegationId}｜runId=${it.runId ?? 'none'}｜state=${it.state}/${it.runState ?? '?'}｜archive=${it.archiveState ?? 'none'}｜schemaErrors=${errs.length}\n  交付预览：${dataPreview}`;
+    });
+    return { ok: true, text: lines.join('\n'), refs: [], step: '查群研委托进度' };
+  }
+
+  const objective = str(input.objective);
+  if (!objective) return { ok: false, text: '缺少调研目标（objective）。', refs: [] };
+  const budgetCny =
+    typeof input.maxCostCny === 'number' && Number.isFinite(input.maxCostCny) && input.maxCostCny > 0
+      ? Math.min(50, input.maxCostCny)
+      : 15;
+  const mode = input.mode === 'audit' || input.mode === 'supplement' ? input.mode : 'discovery';
+  const outcome = await paidGate(
+    { client: ctx.client, db: ctx.db, account: ctx.account, dossier: ctx.dossier, runId: ctx.runId },
+    {
+      tool: 'swarm_custom_research',
+      title: `定制群研契约（${mode} · 上限 ¥${budgetCny.toFixed(2)}）`,
+      detail: `通过 create_contract 现场定制 Swarm v2 契约并执行：${objective.slice(0, 120)}`,
+      estimatedMaxCny: budgetCny,
+      args: { ...input, mode, maxCostCny: budgetCny },
+    },
+    async () => executeCustomResearchPaid(ctx, { ...input, mode, maxCostCny: budgetCny }),
+  );
+  return { ok: outcome.ok, text: outcome.text, refs: outcome.refs, ...(outcome.step ? { step: outcome.step } : {}) };
+}
+
 async function scoutRealLocationTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
   if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，无法启动群研采景。', refs: [] };
 
@@ -1851,8 +1965,8 @@ async function ensurePlaceStageMeta(
   if (!bs) {
     return { stageMeta: null, bounds: null, room, extractedNow: false, topdownBase64: null };
   }
-  const hasMap = Boolean(bs.stageMeta?.mapFileId);
-  if (bs.stageMeta && (!opts.needMap || hasMap)) {
+  const hasMap = Boolean(bs.stageMeta?.mapFileId && bs.stageMeta?.navGrid);
+  if (bs.stageMeta && bs.stageMeta.navGrid && (!opts.needMap || hasMap)) {
     let topdownBase64: string | null = null;
     if (opts.needMap && bs.stageMeta.mapFileId) {
       try {
@@ -1871,8 +1985,8 @@ async function ensurePlaceStageMeta(
     const extracted = await extractBlendStageMeta(new Uint8Array(file.bytes), spaceType);
     const baseMeta = extracted.stageMeta ?? bs.stageMeta ?? null;
     if (baseMeta) {
-      let mapFileId = baseMeta.mapFileId ?? null;
-      let mapSummary = baseMeta.mapSummary ?? null;
+      let mapFileId = extracted.topdownMapJpeg ? null : (baseMeta.mapFileId ?? null);
+      let mapSummary = extracted.topdownMapJpeg ? null : (baseMeta.mapSummary ?? null);
       let topdownBase64: string | null = null;
       if (extracted.topdownMapJpeg) {
         topdownBase64 = extracted.topdownMapJpeg.toString('base64');
@@ -2199,6 +2313,7 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'blender_build_scene') return await blenderBuildSceneTool(ctx, input);
     if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
     if (call.name === 'scout_real_location') return await scoutRealLocationTool(ctx, input);
+  if (call.name === 'swarm_custom_research') return await swarmCustomResearchTool(ctx, input);
     if (call.name === 'inspect_place_refs') return await inspectPlaceRefsTool(ctx, input);
     if (call.name === 'read_stage_space') return await readStageSpaceTool(ctx, input);
     if (call.name === 'retarget_reference_shot') return await retargetReferenceShotTool(ctx, input);

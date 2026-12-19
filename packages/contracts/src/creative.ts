@@ -983,12 +983,26 @@ export type StageLandmark = {
   note?: string;
 };
 
+/** 2D 网格可通行掩码（由无头 Blender 真实网格射线采样生成，精确表达 L 形/弧形/斜墙展厅的真实可行走地面）。 */
+export type StageNavGrid = {
+  minX: number;
+  minZ: number;
+  cellM: number;
+  nx: number;
+  nz: number;
+  floorY: number;
+  /** 按行主序（iz * nx + ix）打包的位图（1 = 人物可安全通行，0 = 墙体/展台/展厅外悬空），Base64 编码。 */
+  walkableB64: string;
+};
+
 export type StageMeta = {
   walkableZones: StageZone[];
   obstacles: StageObstacle[];
   landmarks: StageLandmark[];
   source: 'llm' | 'auto_bounds';
-  /** 切顶正交俯视平面图（带 2m 坐标网格与地标标号）文件 ID。 */
+  /** 基于真实 3D 网格射线采样生成的精确 2D 可通行网格（防 L 形大厅/斜墙/曲台穿模）。 */
+  navGrid?: StageNavGrid | null;
+  /** 切顶正交俯视平面图（带 2m 坐标网格、绿区可通行走廊与地标标号）文件 ID。 */
   mapFileId?: string | null;
   /** 视觉模型读俯视图总结出的安全走廊与主展区文字导览（缓存，避免重复读图）。 */
   mapSummary?: string | null;

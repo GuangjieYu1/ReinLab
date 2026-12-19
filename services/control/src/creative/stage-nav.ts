@@ -3,7 +3,7 @@
  * 全为纯数学/几何确定性工具：提供给解语花和渲染管线复用，不设任何硬门禁。
  */
 
-import type { CameraGrammar, CameraKey, StageMeta, StageObstacle, V3 } from '@reinlab/contracts';
+import type { CameraGrammar, CameraKey, StageMeta, StageNavGrid, StageObstacle, V3, WaypointInput } from '@reinlab/contracts';
 
 const r2 = (n: number): number => Math.round(n * 100) / 100;
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
@@ -95,8 +95,9 @@ export function springArmEye(
   target: V3,
   obstacles?: StageObstacle[] | null,
   clearanceM = 0.35,
+  navGrid?: StageNavGrid | null,
 ): V3 {
-  if (!obstacles?.length) return eye;
+  if (!obstacles?.length && !navGrid) return eye;
   const dx = eye[0] - target[0];
   const dy = eye[1] - target[1];
   const dz = eye[2] - target[2];
@@ -104,17 +105,37 @@ export function springArmEye(
   if (dist < 0.4) return eye;
 
   let closestT = 1;
-  for (const obs of obstacles) {
-    if (obs.physics !== 'rigid') continue;
-    // 跳过极矮地毯/踢脚线（不影响视线）与明显包含 target 的外框大壳
-    if (obs.max[1] < 0.35) continue;
-    const targetInside =
-      target[0] > obs.min[0] && target[0] < obs.max[0] &&
-      target[1] > obs.min[1] && target[1] < obs.max[1] &&
-      target[2] > obs.min[2] && target[2] < obs.max[2];
-    if (targetInside) continue;
-    const hit = rayAabbHitT(target, eye, obs.min, obs.max);
-    if (hit !== null && hit < closestT) closestT = hit;
+  if (obstacles?.length) {
+    for (const obs of obstacles) {
+      if (obs.physics !== 'rigid') continue;
+      // 跳过极矮地毯/踢脚线（不影响视线）与明显包含 target 的外框大壳
+      if (obs.max[1] < 0.35) continue;
+      const targetInside =
+        target[0] > obs.min[0] && target[0] < obs.max[0] &&
+        target[1] > obs.min[1] && target[1] < obs.max[1] &&
+        target[2] > obs.min[2] && target[2] < obs.max[2];
+      if (targetInside) continue;
+      const hit = rayAabbHitT(target, eye, obs.min, obs.max);
+      if (hit !== null && hit < closestT) closestT = hit;
+    }
+  }
+  // 真实射线 navGrid 墙体/展厅外防穿墙检查：从人眼附近沿射线走向机位，一旦跨出可通行走廊立刻前拉
+  if (navGrid && eye[1] < navGrid.floorY + 2.8) {
+    const grid = decodeNavGrid(navGrid);
+    const steps = Math.max(4, Math.ceil(dist / Math.max(0.15, navGrid.cellM * 0.5)));
+    let seenWalkable = grid.isWalkableXZ(target[0], target[2]);
+    for (let i = 1; i <= steps; i += 1) {
+      const u = i / steps;
+      const x = target[0] + dx * u;
+      const z = target[2] + dz * u;
+      const ok = grid.isWalkableXZ(x, z);
+      if (ok) {
+        seenWalkable = true;
+      } else if (seenWalkable && u < closestT) {
+        closestT = u;
+        break;
+      }
+    }
   }
   if (closestT >= 1) return eye;
   const safeDist = Math.max(0.45, dist * closestT - clearanceM);
@@ -161,8 +182,167 @@ function segmentBlockedXZ(
   return false;
 }
 
+/** 解码 Blender 射线采样的 2D 可通行网格（StageNavGrid）。 */
+export function decodeNavGrid(ng: StageNavGrid) {
+  const buf = Buffer.from(ng.walkableB64, 'base64');
+  const { minX, minZ, cellM, nx, nz, floorY } = ng;
+  const isCell = (ix: number, iz: number): boolean => {
+    if (ix < 0 || ix >= nx || iz < 0 || iz >= nz) return false;
+    const idx = iz * nx + ix;
+    return (buf[idx >> 3]! & (1 << (idx & 7))) !== 0;
+  };
+  const toIx = (x: number) => Math.floor((x - minX) / cellM);
+  const toIz = (z: number) => Math.floor((z - minZ) / cellM);
+  const centerX = (ix: number) => minX + (ix + 0.5) * cellM;
+  const centerZ = (iz: number) => minZ + (iz + 0.5) * cellM;
+  const isWalkableXZ = (x: number, z: number): boolean => isCell(toIx(x), toIz(z));
+
+  const nearestWalkable = (pt: V3, maxSearchM = 3.2): { pt: V3; snapped: boolean } => {
+    const ix0 = clamp(toIx(pt[0]), 0, nx - 1);
+    const iz0 = clamp(toIz(pt[2]), 0, nz - 1);
+    if (isCell(ix0, iz0)) {
+      return { pt: [r2(pt[0]), pt[1] ?? floorY, r2(pt[2])], snapped: false };
+    }
+    const maxR = Math.max(2, Math.ceil(maxSearchM / cellM));
+    let bestIx = -1;
+    let bestIz = -1;
+    let bestD2 = Infinity;
+    for (let r = 1; r <= maxR; r += 1) {
+      for (let dz = -r; dz <= r; dz += 1) {
+        for (let dx = -r; dx <= r; dx += 1) {
+          if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
+          const jx = ix0 + dx;
+          const jz = iz0 + dz;
+          if (!isCell(jx, jz)) continue;
+          const cx = centerX(jx);
+          const cz = centerZ(jz);
+          const d2 = (cx - pt[0]) ** 2 + (cz - pt[2]) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestIx = jx;
+            bestIz = jz;
+          }
+        }
+      }
+      if (bestIx >= 0) break;
+    }
+    if (bestIx < 0) return { pt: [r2(pt[0]), pt[1] ?? floorY, r2(pt[2])], snapped: false };
+    return { pt: [r2(centerX(bestIx)), pt[1] ?? floorY, r2(centerZ(bestIz))], snapped: true };
+  };
+
+  const segmentClear = (ax: number, az: number, bx: number, bz: number): boolean => {
+    const dist = Math.hypot(bx - ax, bz - az);
+    const steps = Math.max(2, Math.ceil(dist / Math.max(0.12, cellM * 0.45)));
+    for (let i = 0; i <= steps; i += 1) {
+      const u = i / steps;
+      if (!isWalkableXZ(ax + (bx - ax) * u, az + (bz - az) * u)) return false;
+    }
+    return true;
+  };
+
+  const planPath = (start: V3, goal: V3): V3[] | null => {
+    const sSnap = nearestWalkable(start).pt;
+    const gSnap = nearestWalkable(goal).pt;
+    if (Math.hypot(gSnap[0] - sSnap[0], gSnap[2] - sSnap[2]) < 0.15) return [sSnap];
+    if (segmentClear(sSnap[0], sSnap[2], gSnap[0], gSnap[2])) return [sSnap, gSnap];
+
+    const sx = clamp(toIx(sSnap[0]), 0, nx - 1);
+    const sz = clamp(toIz(sSnap[2]), 0, nz - 1);
+    const gx = clamp(toIx(gSnap[0]), 0, nx - 1);
+    const gz = clamp(toIz(gSnap[2]), 0, nz - 1);
+    const startKey = sz * nx + sx;
+    const goalKey = gz * nx + gx;
+
+    const total = nx * nz;
+    const gScore = new Float64Array(total).fill(Infinity);
+    const fScore = new Float64Array(total).fill(Infinity);
+    const parent = new Int32Array(total).fill(-1);
+    const closed = new Uint8Array(total);
+    const open: number[] = [startKey];
+    gScore[startKey] = 0;
+    fScore[startKey] = Math.hypot(gx - sx, gz - sz);
+
+    const dirs = [
+      [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+      [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414],
+    ] as const;
+
+    let found = false;
+    let guard = 0;
+    while (open.length > 0 && guard < 16_000) {
+      guard += 1;
+      let bestI = 0;
+      let bestF = fScore[open[0]!]!;
+      for (let i = 1; i < open.length; i += 1) {
+        const f = fScore[open[i]!]!;
+        if (f < bestF) {
+          bestF = f;
+          bestI = i;
+        }
+      }
+      const cur = open.splice(bestI, 1)[0]!;
+      if (cur === goalKey) {
+        found = true;
+        break;
+      }
+      if (closed[cur]) continue;
+      closed[cur] = 1;
+      const cx = cur % nx;
+      const cz = (cur - cx) / nx;
+      for (const [dx, dz, cost] of dirs) {
+        const tx = cx + dx;
+        const tz = cz + dz;
+        if (!isCell(tx, tz)) continue;
+        // 防止斜向切角蹭墙/蹭展柜：斜走要求两条相邻正交格都可通行
+        if (dx !== 0 && dz !== 0 && (!isCell(cx + dx, cz) || !isCell(cx, cz + dz))) continue;
+        const next = tz * nx + tx;
+        if (closed[next]) continue;
+        const ng = gScore[cur]! + cost;
+        if (ng < gScore[next]!) {
+          parent[next] = cur;
+          gScore[next] = ng;
+          fScore[next] = ng + Math.hypot(gx - tx, gz - tz);
+          open.push(next);
+        }
+      }
+    }
+    if (!found) return null;
+
+    const raw: [number, number][] = [];
+    for (let cur = goalKey; cur >= 0; cur = parent[cur]!) {
+      const cx = cur % nx;
+      const cz = (cur - cx) / nx;
+      raw.push([centerX(cx), centerZ(cz)]);
+      if (cur === startKey) break;
+    }
+    raw.reverse();
+    raw[0] = [sSnap[0], sSnap[2]];
+    raw[raw.length - 1] = [gSnap[0], gSnap[2]];
+
+    // 视线拉直：仅保留真正需要绕行的拐角，每段严格保证全线落在绿色可通行格内
+    const simplified: [number, number][] = [raw[0]!];
+    let anchor = 0;
+    while (anchor < raw.length - 1) {
+      let far = raw.length - 1;
+      while (far > anchor + 1) {
+        if (segmentClear(raw[anchor]![0], raw[anchor]![1], raw[far]![0], raw[far]![1])) break;
+        far -= 1;
+      }
+      simplified.push(raw[far]!);
+      anchor = far;
+    }
+    return simplified.map(([x, z], idx) => [
+      r2(x),
+      idx === simplified.length - 1 ? gSnap[1] : sSnap[1],
+      r2(z),
+    ]);
+  };
+
+  return { isCell, isWalkableXZ, nearestWalkable, segmentClear, planPath, floorY, cellM };
+}
+
 /**
- * 在 stageMeta 刚体障碍之间用轻量 2D A*（~0.35m 格）+ 视线拉直规划平滑无穿模拐弯路径。
+ * 在 stageMeta 可通行网格（优先真实射线 navGrid，回落 AABB）中规划平滑无穿模拐弯路径。
  * 找不到绕行路时优雅退回 [start, goal]，绝不抛错卡死创作流。
  */
 export function planWalkablePath(
@@ -172,6 +352,11 @@ export function planWalkablePath(
   bounds?: { min: V3; max: V3 } | null,
   clearanceM = 0.42,
 ): V3[] {
+  if (stageMeta?.navGrid) {
+    const grid = decodeNavGrid(stageMeta.navGrid);
+    const res = grid.planPath(start, goal);
+    if (res && res.length >= 2) return res;
+  }
   const floorY = start[1] ?? 0;
   const s: V3 = [r2(start[0]), floorY, r2(start[2])];
   const g: V3 = [r2(goal[0]), goal[1] ?? floorY, r2(goal[2])];
@@ -321,6 +506,113 @@ export function planWalkablePath(
     idx === simplified.length - 1 ? g[1] : floorY,
     r2(z),
   ]);
+}
+
+/**
+ * 走位路径自动防穿模校准（基于真实射线 navGrid）：
+ * - 若起终点或任意展点落在展台/斜墙/展厅外，自动吸附到最近的可通行地面（保留 lookAt 与 pauseSec）；
+ * - 若相邻两点之间的直连线段穿过墙体/展台/L 形凹角外空域，自动按 navGrid A* 插入无穿模中间拐点。
+ */
+export function sanitizeCastPath(input: {
+  at: V3;
+  waypoints?: WaypointInput[] | null;
+  to?: V3 | null;
+  stageMeta?: StageMeta | null;
+  bounds?: { min: V3; max: V3 } | null;
+}): {
+  at: V3;
+  waypoints: WaypointInput[] | null;
+  to: V3 | null;
+  snappedCount: number;
+  detouredLegs: number;
+} {
+  const ng = input.stageMeta?.navGrid ?? null;
+  if (!ng) {
+    return {
+      at: input.at,
+      waypoints: input.waypoints ?? null,
+      to: input.to ?? null,
+      snappedCount: 0,
+      detouredLegs: 0,
+    };
+  }
+  const grid = decodeNavGrid(ng);
+  let snappedCount = 0;
+  let detouredLegs = 0;
+
+  const snapPt = (p: V3): V3 => {
+    const res = grid.nearestWalkable(p);
+    if (res.snapped) snappedCount += 1;
+    return res.pt;
+  };
+
+  const at = snapPt(input.at);
+  const rawWps = input.waypoints ?? [];
+  const hasWalk = rawWps.length > 0 || Boolean(input.to);
+  if (!hasWalk) {
+    return { at, waypoints: null, to: null, snappedCount, detouredLegs };
+  }
+
+  // 把所有显式停驻点与终点统一按顺序展开，逐段检查并绕障
+  type StopItem = { at: V3; lookAt?: V3 | null; pauseSec?: number | null; isStopObj: boolean };
+  const targets: StopItem[] = [];
+  for (const w of rawWps) {
+    if (Array.isArray(w)) {
+      targets.push({ at: snapPt(w), isStopObj: false });
+    } else {
+      targets.push({
+        at: snapPt(w.at),
+        lookAt: w.lookAt ?? null,
+        pauseSec: w.pauseSec ?? null,
+        isStopObj: Boolean(w.lookAt || (typeof w.pauseSec === 'number' && w.pauseSec > 0)),
+      });
+    }
+  }
+  const finalTo = input.to ? snapPt(input.to) : targets.length ? targets[targets.length - 1]!.at : null;
+  if (finalTo) {
+    const lastT = targets[targets.length - 1];
+    if (!lastT || Math.hypot(finalTo[0] - lastT.at[0], finalTo[2] - lastT.at[2]) > 0.12) {
+      targets.push({ at: finalTo, isStopObj: false });
+    }
+  }
+
+  const outStops: WaypointInput[] = [];
+  let prev = at;
+  for (let i = 0; i < targets.length; i += 1) {
+    const cur = targets[i]!;
+    const dist = Math.hypot(cur.at[0] - prev[0], cur.at[2] - prev[2]);
+    if (dist > 0.15 && !grid.segmentClear(prev[0], prev[2], cur.at[0], cur.at[2])) {
+      const planned = grid.planPath(prev, cur.at);
+      if (planned && planned.length > 2) {
+        detouredLegs += 1;
+        for (const mid of planned.slice(1, -1)) {
+          outStops.push(mid);
+        }
+      }
+    }
+    const isLast = i === targets.length - 1;
+    // 末尾终点如果不是带 lookAt/pauseSec 的停驻点，则只放进 to，避免重复
+    if (!isLast || cur.isStopObj) {
+      outStops.push(
+        cur.isStopObj
+          ? {
+              at: cur.at,
+              ...(cur.lookAt ? { lookAt: cur.lookAt } : {}),
+              ...(typeof cur.pauseSec === 'number' ? { pauseSec: cur.pauseSec } : {}),
+            }
+          : cur.at,
+      );
+    }
+    prev = cur.at;
+  }
+
+  return {
+    at,
+    waypoints: outStops.length ? outStops : null,
+    to: finalTo,
+    snappedCount,
+    detouredLegs,
+  };
 }
 
 /**

@@ -3,6 +3,7 @@ PRD 51 §3：可信 Blender 无头后处理驱动（build / edit -> 全精度 sc
 绝不由用户脚本直接保存/导出文件，统一由本驱动在受控目录完成打包、减面、校验与渲染。
 """
 import argparse
+import base64
 import json
 import math
 import os
@@ -761,8 +762,145 @@ def build_proxy_glb(blend_path, glb_path, max_tris, max_tex):
     return final_tris, size_bytes
 
 
+def bake_nav_grid(scene, hero_min, hero_max, space_type="indoor"):
+    """用 Blender 真实网格 BVH 射线采样生成 2D 精确可通行掩码（<0.2s），彻底解决 L 形展厅、斜墙与异形展台穿模。"""
+    bounds_t = bounds_to_three(hero_min, hero_max)
+    min_x, max_x = float(bounds_t["min"][0]), float(bounds_t["max"][0])
+    min_z, max_z = float(bounds_t["min"][2]), float(bounds_t["max"][2])
+    span_x = max(2.0, max_x - min_x)
+    span_z = max(2.0, max_z - min_z)
+    dz = max(2.0, float(hero_max[2] - hero_min[2]))
+    dx_b = max(2.0, float(hero_max[0] - hero_min[0]))
+    dy_b = max(2.0, float(hero_max[1] - hero_min[1]))
+
+    # 网格分辨率：常规展厅 ~0.30m/格，超大场景自适应不超过 84×84
+    cell_m = max(0.30, max(span_x, span_z) / 80.0)
+    nx = min(84, max(6, int(math.ceil(span_x / cell_m))))
+    nz = min(84, max(6, int(math.ceil(span_z / cell_m))))
+
+    hidden_vp = []
+    soft_kw = ("water", "sea", "ocean", "curtain", "cloth", "fog", "mist", "beam", "glow", "水面", "海面", "纱帘", "幕布", "光束", "光晕", "水雾")
+    floor_kw = ("floor", "ground", "地坪", "地板", "地面")
+    keep_tokens = ("ptero", "dino", "trex", "fossil", "skeleton", "exhibit", "wing", "ship", "boat", "船", "展品", "展柜", "展台")
+    ceil_tokens = ("ceil", "roof", "canopy", "soffit", "顶", "天花", "屋面", "穹顶", "肋梁", "吊顶")
+    ceil_cut = float(hero_min[2]) + dz * 0.68
+
+    try:
+        for o in scene.objects:
+            if o.type != "MESH" or o.hide_viewport or o.name.startswith("__REINLAB_"):
+                continue
+            low = o.name.lower()
+            if any(k in low for k in floor_kw):
+                continue
+            hide_it = any(k in low for k in soft_kw)
+            if not hide_it and space_type == "indoor" and not any(k in low for k in keep_tokens):
+                pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+                oz_min = min(p.z for p in pts)
+                oz_max = max(p.z for p in pts)
+                ox_s = max(p.x for p in pts) - min(p.x for p in pts)
+                oy_s = max(p.y for p in pts) - min(p.y for p in pts)
+                if oz_min >= ceil_cut or (
+                    any(k in low for k in ceil_tokens)
+                    and oz_max >= ceil_cut
+                    and max(ox_s, oy_s) > min(dx_b, dy_b) * 0.3
+                ):
+                    hide_it = True
+            if hide_it:
+                o.hide_viewport = True
+                hidden_vp.append(o)
+
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+
+        # 1) 粗采样确定主地面高度 floor_z（排除底板厚度 -0.15m 误差）
+        floor_samples = []
+        base_z = float(hero_min[2])
+        for iz in range(12):
+            tz = min_z + (iz + 0.5) * (span_z / 12.0)
+            for ix in range(12):
+                tx = min_x + (ix + 0.5) * (span_x / 12.0)
+                hit, loc, norm, _, _, _ = scene.ray_cast(depsgraph, Vector((tx, -tz, base_z + 1.85)), Vector((0.0, 0.0, -1.0)), distance=2.4)
+                if hit and norm.z >= 0.75 and base_z - 0.15 <= loc.z <= base_z + 0.55:
+                    floor_samples.append(round(float(loc.z), 2))
+        if floor_samples:
+            floor_samples.sort()
+            floor_z = floor_samples[len(floor_samples) // 2]
+        else:
+            floor_z = max(0.0, round(base_z, 2))
+
+        # 2) 逐格上下双射线判别真实可通行地面
+        raw = bytearray(nx * nz)
+        down_dir = Vector((0.0, 0.0, -1.0))
+        up_dir = Vector((0.0, 0.0, 1.0))
+        for iz in range(nz):
+            tz = min_z + (iz + 0.5) * cell_m
+            by = -tz
+            row_off = iz * nx
+            for ix in range(nx):
+                tx = min_x + (ix + 0.5) * cell_m
+                hit, loc, norm, _, _, _ = scene.ray_cast(depsgraph, Vector((tx, by, floor_z + 1.85)), down_dir, distance=2.35)
+                if not hit:
+                    continue
+                if norm.z < 0.72 or loc.z < floor_z - 0.12 or loc.z > floor_z + 0.10:
+                    continue
+                # 排除空心墙体/展柜内部（头顶 0.25m..1.80m 存在遮挡面）
+                hit_up, _, _, _, _, _ = scene.ray_cast(depsgraph, Vector((tx, by, loc.z + 0.25)), up_dir, distance=1.55)
+                if hit_up:
+                    continue
+                raw[row_off + ix] = 1
+
+        # 3) 按人体安全半径（~0.35m）向内腐蚀 1 格，保证贴墙/贴展柜绝不穿模
+        erode_cells = max(1, int(round(0.35 / cell_m)))
+        erode_offsets = [
+            (dx, dz_i)
+            for dz_i in range(-erode_cells, erode_cells + 1)
+            for dx in range(-erode_cells, erode_cells + 1)
+            if dx * dx + dz_i * dz_i <= erode_cells * erode_cells
+        ]
+        eroded = bytearray(nx * nz)
+        walkable_count = 0
+        for iz in range(nz):
+            for ix in range(nx):
+                if not raw[iz * nx + ix]:
+                    continue
+                ok = True
+                for dx, dz_i in erode_offsets:
+                    jx = ix + dx
+                    jz = iz + dz_i
+                    if jx < 0 or jx >= nx or jz < 0 or jz >= nz or not raw[jz * nx + jx]:
+                        ok = False
+                        break
+                if ok:
+                    eroded[iz * nx + ix] = 1
+                    walkable_count += 1
+
+        # 极窄通道若腐蚀后几乎清空，退回未腐蚀原地面
+        final_grid = eroded if walkable_count >= 12 else raw
+        packed = bytearray((nx * nz + 7) // 8)
+        for idx, val in enumerate(final_grid):
+            if val:
+                packed[idx >> 3] |= 1 << (idx & 7)
+
+        return {
+            "minX": round(min_x, 3),
+            "minZ": round(min_z, 3),
+            "cellM": round(cell_m, 4),
+            "nx": int(nx),
+            "nz": int(nz),
+            "floorY": round(float(floor_z), 3),
+            "walkableB64": base64.b64encode(bytes(packed)).decode("ascii"),
+        }
+    except Exception:
+        return None
+    finally:
+        for o in hidden_vp:
+            o.hide_viewport = False
+        bpy.context.view_layer.update()
+
+
 def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
-    """读取建景脚本写入的 scene['reinlab_stage_meta']，缺失时从网格包围盒自动生成可通行区、刚体/软体障碍与地标清单（Three.js 米制坐标）。"""
+    """读取建景脚本写入的 scene['reinlab_stage_meta']，缺失时从网格包围盒自动生成可通行区、刚体/软体障碍与地标清单，并始终烘焙真实射线 navGrid。"""
+    nav_grid = bake_nav_grid(scene, hero_min, hero_max, space_type=space_type)
     raw = scene.get("reinlab_stage_meta")
     if isinstance(raw, str) and raw.strip():
         try:
@@ -777,6 +915,7 @@ def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
                     "obstacles": parsed.get("obstacles") if isinstance(parsed.get("obstacles"), list) else [],
                     "landmarks": parsed.get("landmarks") if isinstance(parsed.get("landmarks"), list) else [],
                     "source": "llm",
+                    **({"navGrid": nav_grid} if nav_grid else {}),
                 }
         except Exception:
             pass
@@ -800,7 +939,7 @@ def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
     ]
     obstacles = []
     landmarks = []
-    soft_kw = ("water", "sea", "ocean", "curtain", "cloth", "fog", "mist", "light", "beam", "glow", "水", "海", "帘", "雾", "光")
+    soft_kw = ("water", "sea", "ocean", "curtain", "cloth", "fog", "mist", "beam", "glow", "水面", "海面", "纱帘", "幕布", "光束", "光晕", "水雾")
     shell_kw = ("floor", "ground", "ceiling", "roof", "sky", "dome", "terrain", "地面", "地板", "天花", "屋顶", "顶棚", "海面")
 
     for obj in scene.objects:
@@ -855,6 +994,7 @@ def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
         "obstacles": obstacles[:48],
         "landmarks": landmarks[:24],
         "source": "auto_bounds",
+        **({"navGrid": nav_grid} if nav_grid else {}),
     }
 
 

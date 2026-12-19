@@ -5,7 +5,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { Shot, StageObstacle, V3, WaypointInput, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
+import type { Shot, StageNavGrid, StageObstacle, V3, WaypointInput, WhiteboxPrim } from '../../../../../packages/contracts/src/creative';
 import type { CameraKey, Catalog } from '../../../../../packages/contracts/src/vault';
 import { furnitureOf, type Part } from './furniture';
 import { acquireGltf, between, buildRigDoll, cleanCamKeys, fitModel, primBox, releaseGltf, type ResolvedMotion, type RigDoll } from './stage-assets';
@@ -28,6 +28,8 @@ export type Scene3 = {
   blenderSpaceType?: 'indoor' | 'outdoor';
   /** 场景刚体/软体障碍清单（供机位弹簧臂防穿墙，与服务端 coords.ts 一致）。 */
   stageObstacles?: StageObstacle[] | null;
+  /** Blender 射线采样 2D 可通行网格（防 L 形墙体/展厅外穿墙）。 */
+  stageNavGrid?: StageNavGrid | null;
   /** 公共库 3D 模型：vaultModelId → 已解析的入口文件 URL（只放可用的）。 */ vaultModels?: Record<string, string>;
   /** 公共库运镜关键帧（已解析）；null 走原 eye/target → end 插值。 */ vaultCamKeys?: CameraKey[] | null;
   /** 镜头时长：回退动作按它算播放速度。 */ durationSec?: number;
@@ -63,14 +65,26 @@ const vaultCamYaw = (c: Cam, k0: CameraKey): number => {
   return Math.atan2(sx, sz) - Math.atan2(kx, kz);
 };
 
-/** 相机弹簧臂防穿墙（与服务端 stage-nav.ts springArmEye 同源）。 */
-function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null, clearanceM = 0.35): V3 {
-  if (!obstacles?.length) return eye;
+const navGridWalkable = (ng: StageNavGrid, x: number, z: number): boolean => {
+  const ix = Math.floor((x - ng.minX) / ng.cellM), iz = Math.floor((z - ng.minZ) / ng.cellM);
+  if (ix < 0 || ix >= ng.nx || iz < 0 || iz >= ng.nz) return false;
+  try {
+    const raw = atob(ng.walkableB64);
+    const idx = iz * ng.nx + ix;
+    return (raw.charCodeAt(idx >> 3) & (1 << (idx & 7))) !== 0;
+  } catch {
+    return true;
+  }
+};
+
+/** 相机弹簧臂防穿墙（与服务端 stage-nav.ts springArmEye 同源，支持刚体障碍与 navGrid 墙体）。 */
+function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null, clearanceM = 0.35, navGrid?: StageNavGrid | null): V3 {
+  if (!obstacles?.length && !navGrid) return eye;
   const dx = eye[0] - target[0], dy = eye[1] - target[1], dz = eye[2] - target[2];
   const dist = Math.hypot(dx, dy, dz);
   if (dist < 0.4) return eye;
   let closestT = 1;
-  for (const obs of obstacles) {
+  if (obstacles?.length) for (const obs of obstacles) {
     if (obs.physics !== 'rigid' || obs.max[1] < 0.35) continue;
     if (
       target[0] > obs.min[0] && target[0] < obs.max[0] &&
@@ -89,6 +103,16 @@ function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null
       }
     }
     if (hit && tmin > 1e-4 && tmin < closestT) closestT = tmin;
+  }
+  if (navGrid && eye[1] < navGrid.floorY + 2.8) {
+    const steps = Math.max(4, Math.ceil(dist / Math.max(0.15, navGrid.cellM * 0.5)));
+    let seenWalkable = navGridWalkable(navGrid, target[0], target[2]);
+    for (let i = 1; i <= steps; i++) {
+      const u = i / steps;
+      const ok = navGridWalkable(navGrid, target[0] + dx * u, target[2] + dz * u);
+      if (ok) seenWalkable = true;
+      else if (seenWalkable && u < closestT) { closestT = u; break; }
+    }
   }
   if (closestT >= 1) return eye;
   const k = Math.max(0.45, dist * closestT - clearanceM) / dist;
@@ -113,6 +137,7 @@ export function camAt(
   followPos?: ((entityId: string, t: number) => V3 | null) | null,
   stageObstacles?: StageObstacle[] | null,
   durationSec = 6,
+  stageNavGrid?: StageNavGrid | null,
 ): View {
   let eye: V3 = c.eye;
   let target: V3 = c.target;
@@ -163,8 +188,8 @@ export function camAt(
       }
     }
   }
-  if (stageObstacles?.length) {
-    eye = springArmClient(eye, target, stageObstacles);
+  if (stageObstacles?.length || stageNavGrid) {
+    eye = springArmClient(eye, target, stageObstacles, 0.35, stageNavGrid);
   }
   return { eye, target, fov: c.fov };
 }
@@ -693,7 +718,7 @@ export async function recordShot(sc: Scene3, cam: Cam, durationSec: number, onTi
       if (r.length) throw new Error(`这些人物的 Kimodo 动作没加载成功，没有开录：${r.map(x => `${x.name}（${x.why}）`).join('；')}。修好后重录预演。`);
     }
     const frame = (t: number) => {
-      const v = camAt(cam, t, keys, frozen.dolls, (id, tt) => stage.dollPos(id, tt), frozen.stageObstacles, durationSec);
+      const v = camAt(cam, t, keys, frozen.dolls, (id, tt) => stage.dollPos(id, tt), frozen.stageObstacles, durationSec, frozen.stageNavGrid);
       camera.fov = v.fov; camera.position.set(...v.eye); camera.lookAt(v.target[0], v.target[1], v.target[2]); camera.updateProjectionMatrix();
       stage.sample(t);
       renderer.render(stage.scene, camera);
@@ -766,7 +791,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
   const viewOf = (): View => {
     const p = P.current, o = orbit.current;
     const editorFov = p.scene.blenderProxyUrl && p.scene.blenderSpaceType === 'indoor' ? 58 : 45;
-    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, p.scene.durationSec ?? 6)
+    return p.mode === 'camera' && p.cam ? camAt(p.cam, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, p.scene.durationSec ?? 6, p.scene.stageNavGrid)
       : { eye: add(o.target, [Math.cos(o.pitch) * Math.sin(o.yaw) * o.dist, Math.sin(o.pitch) * o.dist, Math.cos(o.pitch) * Math.cos(o.yaw) * o.dist]), target: o.target, fov: editorFov };
   };
   const request = () => { cancelAnimationFrame(raf.current); raf.current = requestAnimationFrame(draw); };
@@ -881,12 +906,12 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     };
     const keys = cleanCamKeys(p.scene.vaultCamKeys);
     const dur = p.scene.durationSec ?? 6;
-    const v = camAt(p.cam, p.t, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur);
+    const v = camAt(p.cam, p.t, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur, p.scene.stageNavGrid);
     if (keys) {
       // 锚定并对齐朝向后的橙色轨迹（若同时开启跟随则叠加实时跟随轨迹）
       if (p.cam.followEntityId) {
         const pts: V3[] = [];
-        for (let i = 0; i <= 24; i++) pts.push(camAt(p.cam, i / 24, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur).eye);
+        for (let i = 0; i <= 24; i++) pts.push(camAt(p.cam, i / 24, keys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur, p.scene.stageNavGrid).eye);
         line(pts, ACCENT, .9);
       } else {
         const yaw = vaultCamYaw(p.cam, keys[0]);
@@ -906,7 +931,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
       line([v.eye, v.target], ACCENT, .35);
       if (p.cam.followEntityId) {
         const pts: V3[] = [];
-        for (let i = 0; i <= 16; i++) pts.push(camAt(p.cam, i / 16, null, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur).eye);
+        for (let i = 0; i <= 16; i++) pts.push(camAt(p.cam, i / 16, null, p.scene.dolls, stageDollPos, p.scene.stageObstacles, dur, p.scene.stageNavGrid).eye);
         const span = Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1], pts[pts.length - 1][2] - pts[0][2]);
         if (span > 0.05) line(pts, ACCENT, .85, true);
       } else if (p.cam.end) {
@@ -1016,7 +1041,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     // 第二遍：右下 16:9 机位监视器（同一 renderer / canvas / rAF）；setViewport / setScissor 用逻辑像素，three 内部乘 DPR，原点在左下
     const pr = p.mode === 'editor' && p.cam ? pipRect() : null;
     if (pr && pr.w > 8 && pr.h > 8) {
-      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, p.scene.durationSec ?? 6), pr.w / pr.h);
+      aim(g.pip, camAt(p.cam!, p.t, p.scene.vaultCamKeys, p.scene.dolls, stageDollPos, p.scene.stageObstacles, p.scene.durationSec ?? 6, p.scene.stageNavGrid), pr.w / pr.h);
       const hidden = [g.helpers, ...st.editOnly].filter(x => x.visible);
       for (const x of hidden) x.visible = false;
       st.cutaway(null); // 墙、顶棚恢复实体、深度写入与投影，和 recordShot 看到的一样

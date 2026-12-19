@@ -7,7 +7,7 @@
  * - fov（垂直角，度）→ Blender HORIZONTAL sensor fit（sensor_width=36mm）焦距 lens（mm）
  */
 
-import type { StageObstacle, V3, WaypointInput } from '@reinlab/contracts';
+import type { StageNavGrid, StageObstacle, V3, WaypointInput } from '@reinlab/contracts';
 import { springArmEye } from '../stage-nav';
 
 const DEG = Math.PI / 180;
@@ -338,6 +338,7 @@ export function sampleShotCameraFrames(
   aspect = 16 / 9,
   followDoll?: { at: V3; to?: V3 | null; waypoints?: WaypointInput[] | null; facing?: number; ownsRootMotion?: boolean } | null,
   obstacles?: StageObstacle[] | null,
+  navGrid?: StageNavGrid | null,
 ): BlenderCameraFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
   const keys = cleanVaultCamKeys(vaultCamKeys);
@@ -423,8 +424,8 @@ export function sampleShotCameraFrames(
         target = [target[0] + d[0], target[1] + d[1], target[2] + d[2]];
       }
     }
-    if (obstacles?.length) {
-      eye = springArmEye(eye, target, obstacles);
+    if (obstacles?.length || navGrid) {
+      eye = springArmEye(eye, target, obstacles, 0.35, navGrid);
     }
     out.push(threeCameraToBlender(eye, target, camera.fov || 45, aspect));
   }

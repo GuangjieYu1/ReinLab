@@ -409,6 +409,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     blenderBounds: blenderScene?.bounds ?? null,
     blenderSpaceType,
     stageObstacles: blenderScene?.stageMeta?.obstacles ?? null,
+    stageNavGrid: blenderScene?.stageMeta?.navGrid ?? null,
     prims: blenderProxyUrl ? [] : [...(wb?.prims ?? []).map(livePrim), ...ghostPrims.map(p => mark(p, { ghost: true }))],
     dolls,
     vaultModels,
@@ -619,6 +620,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     return {
       room: place?.place?.room ?? null, prims: w.prims, vaultModels: models,
       stageObstacles: place?.place?.blenderScene?.stageMeta?.obstacles ?? null,
+      stageNavGrid: place?.place?.blenderScene?.stageMeta?.navGrid ?? null,
       vaultCamKeys: camKeys, durationSec: s.durationSec, catalog,
       dolls: s.cast.map(c => { const p = person(c.entityId); return { id: c.entityId, name: p?.name ?? '', at: c.at, to: c.to, waypoints: c.waypoints ?? null, facing: c.facing, heightM: p?.person?.body?.heightM ?? 1.7, build: p?.person?.body?.build ?? null, color: cloth[c.entityId], pose: c.pose, motion: c.motionVaultId ? (resolvedMotions.get(c.motionVaultId) ?? null) : null }; }),
     };

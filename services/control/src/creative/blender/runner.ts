@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import type { BlenderSceneBounds, StageMeta, V3 } from '@reinlab/contracts';
+import type { BlenderSceneBounds, StageMeta, StageNavGrid, V3 } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
 import { validateBlenderScript } from './guard';
 import { cleanBlenderEnv, probeBlender } from './probe';
@@ -400,12 +400,38 @@ function parseStageMeta(raw: unknown): StageMeta | null {
           ];
         })
     : [];
-  if (!walkableZones.length && !obstacles.length && !landmarks.length) return null;
+  const rawGrid = obj.navGrid as Record<string, unknown> | undefined;
+  const navGrid: StageNavGrid | undefined =
+    rawGrid &&
+    typeof rawGrid === 'object' &&
+    typeof rawGrid.minX === 'number' &&
+    typeof rawGrid.minZ === 'number' &&
+    typeof rawGrid.cellM === 'number' &&
+    rawGrid.cellM > 0.05 &&
+    typeof rawGrid.nx === 'number' &&
+    rawGrid.nx >= 2 &&
+    typeof rawGrid.nz === 'number' &&
+    rawGrid.nz >= 2 &&
+    typeof rawGrid.floorY === 'number' &&
+    typeof rawGrid.walkableB64 === 'string' &&
+    rawGrid.walkableB64.length > 0
+      ? {
+          minX: rawGrid.minX,
+          minZ: rawGrid.minZ,
+          cellM: rawGrid.cellM,
+          nx: Math.round(rawGrid.nx),
+          nz: Math.round(rawGrid.nz),
+          floorY: rawGrid.floorY,
+          walkableB64: rawGrid.walkableB64,
+        }
+      : undefined;
+  if (!walkableZones.length && !obstacles.length && !landmarks.length && !navGrid) return null;
   return {
     walkableZones,
     obstacles,
     landmarks,
     source: obj.source === 'llm' ? 'llm' : 'auto_bounds',
+    ...(navGrid ? { navGrid } : {}),
     ...(typeof obj.mapFileId === 'string' && obj.mapFileId.trim() ? { mapFileId: obj.mapFileId.trim() } : {}),
     ...(typeof obj.mapSummary === 'string' && obj.mapSummary.trim() ? { mapSummary: obj.mapSummary.trim() } : {}),
   };
@@ -460,18 +486,47 @@ async function annotateTopdownFloorplan(
       `<text x="${W - 56}" y="${Number(py) - 3}" fill="#93c5fd" font-family="Menlo,monospace" font-size="12" font-weight="700">Z=${z}</text>`,
     );
   }
-  // 标注主要刚体障碍轮廓（半透明红虚线）+ 地标编号（橙圆点）
-  const rigid = (stageMeta?.obstacles ?? []).filter((o) => o.physics === 'rigid').slice(0, 20);
-  for (const o of rigid) {
-    const x1 = toPx(o.min[0]);
-    const x2 = toPx(o.max[0]);
-    const y1 = toPy(o.min[2]);
-    const y2 = toPy(o.max[2]);
-    const rw = Math.max(2, x2 - x1);
-    const rh = Math.max(2, y2 - y1);
-    lines.push(
-      `<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="rgba(239,68,68,0.12)" stroke="rgba(248,113,113,0.75)" stroke-width="1.2" stroke-dasharray="4,3" />`,
-    );
+  // 有真实射线 navGrid 时画清晰的半透明绿色「可安全行走走廊」覆盖层，彻底替代叠死一片红的粗略 AABB
+  if (stageMeta?.navGrid) {
+    const ng = stageMeta.navGrid;
+    const buf = Buffer.from(ng.walkableB64, 'base64');
+    const isWalk = (ix: number, iz: number) => {
+      const idx = iz * ng.nx + ix;
+      return (buf[idx >> 3]! & (1 << (idx & 7))) !== 0;
+    };
+    const cellW = (ng.cellM / meta.viewW) * W;
+    const cellH = (ng.cellM / meta.viewH) * H;
+    // 按行合并连续可通行格，SVG 极轻量且边界锐利
+    for (let iz = 0; iz < ng.nz; iz += 1) {
+      const py = toPy(ng.minZ + iz * ng.cellM);
+      let runStart = -1;
+      for (let ix = 0; ix <= ng.nx; ix += 1) {
+        const w = ix < ng.nx && isWalk(ix, iz);
+        if (w && runStart < 0) runStart = ix;
+        else if (!w && runStart >= 0) {
+          const px = toPx(ng.minX + runStart * ng.cellM);
+          const rw = (ix - runStart) * cellW;
+          lines.push(
+            `<rect x="${px.toFixed(1)}" y="${py.toFixed(1)}" width="${(rw + 0.5).toFixed(1)}" height="${(cellH + 0.5).toFixed(1)}" fill="rgba(34,197,94,0.34)" />`,
+          );
+          runStart = -1;
+        }
+      }
+    }
+  } else {
+    // 兜底：无 navGrid 时仅画薄虚线轮廓
+    const rigid = (stageMeta?.obstacles ?? []).filter((o) => o.physics === 'rigid').slice(0, 16);
+    for (const o of rigid) {
+      const x1 = toPx(o.min[0]);
+      const x2 = toPx(o.max[0]);
+      const y1 = toPy(o.min[2]);
+      const y2 = toPy(o.max[2]);
+      const rw = Math.max(2, x2 - x1);
+      const rh = Math.max(2, y2 - y1);
+      lines.push(
+        `<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="none" stroke="rgba(248,113,113,0.75)" stroke-width="1.2" stroke-dasharray="4,3" />`,
+      );
+    }
   }
   const landmarks = (stageMeta?.landmarks ?? []).slice(0, 12);
   landmarks.forEach((l, idx) => {
@@ -503,7 +558,7 @@ async function annotateTopdownFloorplan(
   if (!landmarks.length) return annotated;
   const legendH = 26 + Math.ceil(landmarks.length / 3) * 18;
   let lsvg = `<svg width="${W}" height="${H + legendH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0f172a"/>`;
-  lsvg += `<text x="12" y="${H + 18}" fill="#94a3b8" font-family="PingFang SC,sans-serif" font-size="12" font-weight="600">红虚框=刚体障碍（勿穿行）｜橙点地标（Three.js [x,z] 米）：</text>`;
+  lsvg += `<text x="12" y="${H + 18}" fill="#94a3b8" font-family="PingFang SC,sans-serif" font-size="12" font-weight="600">亮绿区=射线实测可安全行走走廊（无绿底即墙/展台/展厅外）｜橙点地标（Three.js [x,z] 米）：</text>`;
   landmarks.forEach((l, idx) => {
     const col = idx % 3;
     const row = Math.floor(idx / 3);
