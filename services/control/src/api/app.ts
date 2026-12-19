@@ -566,7 +566,7 @@ export function createSwarmSpendGuard(
     const state = String(row.state ?? "");
     const windDownState = state === "near_limit" || state === "finishing" || state === "awaiting_review";
     const explicitReserve = Number(contract?.budget?.finishReserveCny ?? NaN);
-    const defaultReserve = maxCny >= 3 ? Math.min(Number((maxCny * 0.1).toFixed(2)), 1.2) : 0;
+    const defaultReserve = maxCny >= 3 ? Math.min(Number((maxCny * 0.12).toFixed(2)), 3.0) : 0;
     const finishReserveCny = windDownState
       ? 0
       : Number.isFinite(explicitReserve) && explicitReserve >= 0

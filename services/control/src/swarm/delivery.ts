@@ -2099,6 +2099,7 @@ export async function buildContractResult(
   }
   for (const damage of damaged) {
     // 找到匹配单元格；受损的 met 格追加副本，非 met 格附带字段路径。
+    // 同一单元格最多保留 5 条明细指针，避免数组级大表产生上千条重复 binding 噪音。
     const matchingCells = matrix.cells.filter(
       (cell) =>
         (damage.targetId === null || cell.targetId === damage.targetId) &&
@@ -2110,7 +2111,19 @@ export async function buildContractResult(
       const reason = `binding:${damage.pointer}`;
       const existing = gapByKey.get(key);
       if (existing) {
-        if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
+        const bindingCount = existing.reasons.filter((r) => r.startsWith("binding:")).length;
+        if (!existing.reasons.includes(reason)) {
+          if (bindingCount < 5) {
+            existing.reasons.push(reason);
+          } else {
+            const summaryIdx = existing.reasons.findIndex((r) => r.startsWith("binding_more:"));
+            const prevMore =
+              summaryIdx >= 0 ? Number(existing.reasons[summaryIdx]!.split(":")[1] ?? 0) : 0;
+            const label = `binding_more:${prevMore + 1}`;
+            if (summaryIdx >= 0) existing.reasons[summaryIdx] = label;
+            else existing.reasons.push(label);
+          }
+        }
       } else {
         gapByKey.set(key, {
           ...cell,
@@ -2223,11 +2236,29 @@ async function collectDraftItemsForRun(
   return collectDraftItems(contract, evidenceRows, probeRows, docRows, runId, version);
 }
 
+export type DeliveryReviewIssue = {
+  severity: "blocker" | "major" | "minor";
+  area: string;
+  detail: string;
+  suggestion?: string;
+};
+
+export type DeliveryReviewRecord = {
+  id: string;
+  draftVersion: number;
+  member: string;
+  role: "critic" | "verifier";
+  verdict: "revise" | "approved";
+  summary: string;
+  issues: DeliveryReviewIssue[];
+  createdAt: string;
+};
+
 export async function deliverContractResult(
   account: string,
   runId: string,
   input: unknown,
-): Promise<{ accepted: true; schemaErrors: string[] }> {
+): Promise<{ accepted: true; draftVersion: number; schemaErrors: string[] }> {
   const rt = requireRuntime();
   return rt.database.withAccount(account, async (client) => {
     const row = (
@@ -2317,16 +2348,21 @@ export async function deliverContractResult(
       if (error instanceof ApiFailure && error.code === "BINDING_INVALID") throw error;
       throw error;
     }
+    const prevVersion = Number(root.draftVersion ?? (previousDraft ? 1 : 0));
+    const draftVersion = (Number.isFinite(prevVersion) && prevVersion >= 0 ? prevVersion : 0) + 1;
     const nextRoot = {
       ...root,
       draft: mergedDraft,
+      draftVersion,
+      draftUpdatedAt: new Date().toISOString(),
+      reviews: Array.isArray(root.reviews) ? root.reviews : [],
       exhausted: Array.isArray(root.exhausted) ? root.exhausted : [],
     };
     await client.query(
       "update swarm_run set delivery_draft=$3::jsonb, updated_at=now() where account_id=$1 and run_id=$2",
       [account, runId, JSON.stringify(nextRoot)],
     );
-    return { accepted: true as const, schemaErrors };
+    return { accepted: true as const, draftVersion, schemaErrors };
   });
 }
 
@@ -2530,7 +2566,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
                        where c2.account_id=swarm_claim.account_id and c2.run_id=swarm_claim.run_id
                          and c2.id=swarm_claim.id)
          and status <> 'falsified'
-        order by created_at, id limit 120`,
+        order by created_at, id limit 250`,
       [account, runId],
     )
   ).rows;
@@ -2553,14 +2589,14 @@ export async function maybeExtractDeliveryBeforeFreeze(
   const evidenceRows = (
     await client.query(
       `select * from swarm_evidence where account_id=$1 and run_id=$2
-        order by created_at, id limit 120`,
+        order by created_at, id limit 250`,
       [account, runId],
     )
   ).rows;
   const probeRows = (
     await client.query(
       `select * from swarm_probe where account_id=$1 and run_id=$2
-        order by observed_at, id limit 80`,
+        order by observed_at, id limit 160`,
       [account, runId],
     )
   ).rows;
@@ -2568,7 +2604,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
     await client.query(
       `select doc_id, url_key, final_url, page_type, title
          from swarm_document where account_id=$1 and run_id=$2
-        order by doc_id asc limit 60`,
+        order by doc_id asc limit 160`,
       [account, runId],
     )
   ).rows;

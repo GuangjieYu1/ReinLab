@@ -78,18 +78,18 @@ function defaultBudgetFor(
 ): SwarmContract["budget"] {
   const base =
     mode === "supplement"
-      ? { rounds: 1, minutes: 6, maxConcurrent: 2, maxCny: 2.5 }
+      ? { rounds: 2, minutes: 10, maxConcurrent: 2, maxCny: 4 }
       : mode === "audit"
-        ? { rounds: 2, minutes: 10, maxConcurrent: 4, maxCny: 4 }
-        : { rounds: 3, minutes: 15, maxConcurrent: 4, maxCny: 6 };
+        ? { rounds: 3, minutes: 20, maxConcurrent: 4, maxCny: 10 }
+        : { rounds: 6, minutes: 60, maxConcurrent: 4, maxCny: 30 };
   const rounds = Math.max(1, Math.min(8, Math.round(Number(override?.rounds ?? base.rounds))));
-  const minutes = Math.max(3, Math.min(60, Math.round(Number(override?.minutes ?? base.minutes))));
+  const minutes = Math.max(3, Math.min(90, Math.round(Number(override?.minutes ?? base.minutes))));
   const maxConcurrent = Math.max(
     1,
     Math.min(8, Math.round(Number(override?.maxConcurrent ?? base.maxConcurrent))),
   );
   const maxCny = Number(
-    Math.max(0.5, Math.min(50, Number(override?.maxCny ?? base.maxCny))).toFixed(2),
+    Math.max(0.5, Math.min(80, Number(override?.maxCny ?? base.maxCny))).toFixed(2),
   );
   return { rounds, minutes, maxConcurrent, maxCny };
 }

@@ -166,6 +166,7 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "social_search",
     "paper_search",
     "web_fetch",
+    "web_fetch_batch",
     "read_link",
     "doc_section",
     "doc_grep",
@@ -191,6 +192,7 @@ export const KERNEL_TOOLS: Record<string, string[]> = {
     "query",
     "approach",
     "review",
+    "review_delivery",
     "narrative",
     "coverage",
     "probe",
@@ -261,6 +263,7 @@ const MAX_TOOL_CALLS = 80;
 const ALWAYS_ALLOWED_TOOLS = new Set([
   "swarm.submit",
   "swarm.review",
+  "swarm.review_delivery",
   "swarm.approach",
   "swarm.query",
   "swarm.plan",

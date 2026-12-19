@@ -9,7 +9,9 @@ FROM node:22-bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git python3 poppler-utils \
+      ca-certificates curl git python3 python3-pip poppler-utils \
+ && pip3 install --no-cache-dir --break-system-packages \
+      yt-dlp pypdf requests beautifulsoup4 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/reinlab

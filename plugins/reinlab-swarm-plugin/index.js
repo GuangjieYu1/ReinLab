@@ -914,6 +914,30 @@ function sensingTools(call, memberName) {
       },
     }),
     defineTool({
+      name: "web_fetch_batch",
+      description:
+        "并发抓取 2–8 个公开网页（含 1-hop 深链、大纲页、教材页、PDF/真题页）并批量落入宿主 CAS，返回每条的 docId、title、finalUrl、excerpt、candidates、receiptId 或单条错误，不因个别失败中断整批。",
+      parameters: {
+        urls: {
+          type: "array",
+          required: true,
+          items: { type: "string" },
+          description: "要并发抓取的公开 HTTP(S) URL 列表（最多 8 条）。",
+        },
+        read_profile: { type: "string", description: "读取配置（默认 default）。" },
+      },
+      timeoutMs: 120_000,
+      async execute(args) {
+        const outcome = await call("sensing", "web_fetch_batch", {
+          member: memberName,
+          ...(str(args.task_id) ? { taskId: str(args.task_id) } : {}),
+          urls: Array.isArray(args.urls) ? args.urls : [],
+          ...(args.read_profile ? { readProfile: args.read_profile } : {}),
+        });
+        return outcome.error ?? outcome.result;
+      },
+    }),
+    defineTool({
       name: "sense_read_link",
       description:
         "穿透动态页/社媒链接（小红书/B站/Instagram/知乎等）读取正文、图与链接，自动落 CAS 并直接返回正文摘录（excerpt）、docId 与 receiptId。",
@@ -1489,13 +1513,13 @@ function researchTools(ctx, call, memberName, agent) {
     defineTool({
       name: "research_query",
       description:
-        "读黑板。默认只回摘要（id / 状态 / 一句话）和「自你上次读取以来」的增量；要看某条全文和它的证据，用 claim_id 取那一条。独立阶段（前 2 轮）你只能看到自己那条路线的结论——服务端裁的，不是页面隐藏。",
+        "读黑板。默认只回摘要（id / 状态 / 一句话）和「自你上次读取以来」的增量；要看某条全文和它的证据，用 claim_id 取那一条；传 include='draft' 可读取负责人提交的最新结构化整案草稿、成稿与历史整案审查记录（供反驳者/核实者做系统级审查）。独立阶段（前 2 轮）研究员只能看到自己那条路线。",
       parameters: {
         claim_id: { type: "string", description: "只取这一条：返回全文 + 它引用的证据。" },
         route_id: { type: "string", description: "只看某条路线。" },
         task_id: { type: "string", description: "只看某个任务的产出。" },
         since_version: { type: "integer", description: "从哪个版本之后开始读；不填就用你上次读到的位置。" },
-        include: { type: "string", enum: ["summary", "full"], description: "summary（默认）或 full。" },
+        include: { type: "string", enum: ["summary", "full", "draft"], description: "summary（默认）、full 或 draft（读取整案草稿与审查历史）。" },
         limit: { type: "integer", description: "最多返回几条，默认 30。" },
       },
       timeoutMs: 30_000,
@@ -1672,6 +1696,86 @@ function researchTools(ctx, call, memberName, agent) {
               taskComplete: false,
               note: `审查已落库，但任务没有标完成：${String(error?.message ?? error).slice(0, 120)}。`,
             };
+          }
+        }
+        return outcome.result;
+      },
+    }),
+    defineTool({
+      name: "research_review_delivery",
+      description:
+        "系统级整案审查（仅反驳者 critic 或核实者 verifier 可调用，负责人不能自审）：先用 research_query(include='draft') 通读整份结构化草稿与成稿，再提交正式裁决 verdict='revise'（附具体问题清单 issues，驱动负责人补齐缺口并修订）或 verdict='approved'（确认整案深度、自洽性与核实质量达标）。",
+      parameters: {
+        verdict: {
+          type: "string",
+          required: true,
+          enum: ["revise", "approved"],
+          description: "整案裁决：revise（退回修订）或 approved（审查通过）。",
+        },
+        summary: {
+          type: "string",
+          required: true,
+          description: "对整份草稿深度、结构自洽性、信源核验质量的系统级评价摘要。",
+        },
+        draft_version: {
+          type: "integer",
+          description: "本次审查针对的草稿版本号（默认当前最新版）。",
+        },
+        issues: {
+          type: "array",
+          description: "发现的系统级问题清单（verdict='revise' 时必填具体条目）。",
+          items: {
+            type: "object",
+            properties: {
+              severity: {
+                type: "string",
+                enum: ["blocker", "major", "minor"],
+                description: "严重级别：blocker / major / minor。",
+              },
+              area: {
+                type: "string",
+                description: "问题所属范围，如 广度缺口 / 时长自洽 / 付费材料渗漏 / 链接核验 / 代码栈 / 真题解析。",
+              },
+              detail: {
+                type: "string",
+                required: true,
+                description: "具体问题事实与定位。",
+              },
+              suggestion: {
+                type: "string",
+                description: "可执行的补查或修订建议。",
+              },
+            },
+          },
+        },
+        task_id: { type: "string", description: "可选：对应任务 id，审查落库后自动标完成。" },
+      },
+      timeoutMs: 60_000,
+      async execute(args) {
+        const outcome = await call("swarm", "review_delivery", {
+          member: memberName,
+          verdict: args.verdict,
+          summary: args.summary,
+          ...(args.draft_version !== undefined ? { draftVersion: args.draft_version } : {}),
+          ...(Array.isArray(args.issues) ? { issues: args.issues } : {}),
+        });
+        if (outcome.error) return outcome.error;
+        if (args.task_id) {
+          try {
+            let task = null;
+            try {
+              task = ctx.agentTeams.getTask(agent, args.task_id);
+            } catch {
+              task = null;
+            }
+            if (task && task.status !== "completed")
+              await ctx.agentTeams.updateTask(agent, {
+                taskId: args.task_id,
+                expectedRevision: task.revision,
+                action: "complete",
+              });
+          } catch {
+            // 审查已落库即可
           }
         }
         return outcome.result;

@@ -393,7 +393,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   documents?: unknown[];
   narrative: string | null;
 }) => {
-  const claims = input.claims.slice(0, 120).map((raw) => {
+  const claims = input.claims.slice(0, 250).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
     return {
       id: row.id,
@@ -407,7 +407,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       validWindow: row.valid_window ?? row.validWindow ?? null,
     };
   });
-  const evidence = input.evidence.slice(0, 120).map((raw) => {
+  const evidence = input.evidence.slice(0, 250).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
     return {
       id: row.id,
@@ -422,7 +422,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   // 只把已通过质检的探针送给抽取器，并裁掉大文件树/正文数组避免撑爆上下文。
   const probes = input.probes
     .filter((raw) => Boolean((raw as Record<string, unknown> | null)?.passed === true))
-    .slice(0, 80)
+    .slice(0, 160)
     .map((raw) => {
       const row = (raw ?? {}) as Record<string, any>;
       const measurements = (row.measurements ?? {}) as Record<string, unknown>;
@@ -444,7 +444,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
         },
       };
     });
-  const items = (input.items ?? []).slice(0, 80).map((item) => ({
+  const items = (input.items ?? []).slice(0, 200).map((item) => ({
     itemId: item.itemId,
     kind: item.kind,
     targetId: item.targetId ?? null,
@@ -458,7 +458,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     mime: item.mime,
     measurements: item.measurements ?? {},
   }));
-  const documents = (input.documents ?? []).slice(0, 60).map((raw) => {
+  const documents = (input.documents ?? []).slice(0, 160).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
     return {
       docId: row.doc_id ?? row.docId ?? null,
@@ -492,7 +492,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
       addAllowedUrl(src?.ref);
     }
   }
-  const allowedUrls = [...allowedUrlSet].slice(0, 100);
+  const allowedUrls = [...allowedUrlSet].slice(0, 260);
   const payload = {
     contract: {
       question: input.contract.question,
@@ -508,13 +508,13 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     items,
     documents,
     allowedUrls,
-    narrative: input.narrative ? input.narrative.slice(0, 12000) : null,
+    narrative: input.narrative ? input.narrative.slice(0, 32000) : null,
   };
   const extracted = await magpieChatJson({
     system:
       "你是研究收尾交付抽取器。只根据给定契约、主张（claims）、证据（evidence）、已通过探针（probes）、Evidence Pack items、已抓取文档（documents）与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；凡在 claims / probes（已通过探针）/ documents（已抓取网页、PDF、视频、代码仓）中出现的有效材料，应尽量完整收录到目标数组（如 materials / spots / places），不要只挑 1 条；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制；未核实到的可选字段请省略或置空；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
     user: JSON.stringify(payload),
-    maxTokens: 16384,
+    maxTokens: 24576,
   });
   const parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
   if (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined)

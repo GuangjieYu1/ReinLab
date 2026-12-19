@@ -356,6 +356,7 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
       "research_query",
       "research_register_approach",
       "research_review_claim",
+      "research_review_delivery",
       "research_spawn",
       "research_status",
       "research_submit",
@@ -369,6 +370,7 @@ describe("研究插件：v2 研究语义透传与工具清单", () => {
       "sense_social_search",
       "sense_weather",
       "web_fetch",
+      "web_fetch_batch",
       "web_search",
     ]);
     const taskTool = tools.get("research_task");

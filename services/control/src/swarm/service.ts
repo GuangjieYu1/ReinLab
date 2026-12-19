@@ -38,6 +38,7 @@ import {
   enqueueAction,
   evaluateSoftWatermark,
   MAX_ACTION_RETRIES,
+  RETRY_BACKOFF_MS,
   type SwarmAction,
 } from "./driver";
 import {
@@ -58,6 +59,8 @@ import {
   maybeExtractDeliveryBeforeFreeze,
   settleAndFreeze,
   type Candidate,
+  type DeliveryReviewIssue,
+  type DeliveryReviewRecord,
   type Exhaust,
   type FinishCause,
 } from "./delivery";
@@ -2947,7 +2950,66 @@ export class SwarmService {
           Number(row.driver_version ?? 0) >= 2
             ? "写结论与成稿时：正文引用公开原始材料在句内写 [原文](真实公开原始 URL)，出处行和附录再列 claim/evidence ID；禁止本机路径和未观察链接。"
             : "";
-        const prompt = [base, recoveryDigest, barrierNote, gapLines, citationNote, packet + contractBrief]
+        const deliveryReviewAction =
+          typeof payload.deliveryReviewAction === "string" ? payload.deliveryReviewAction : "";
+        let deliveryReviewNote = "";
+        if (deliveryReviewAction === "submit_draft_and_critic_review") {
+          deliveryReviewNote = [
+            "【整案 Critic 审查门禁】基础覆盖维度均已达标，但深研任务不能直接早停。",
+            "现在已跨过交叉屏障，请按以下顺序完成首轮整案审查闭环：",
+            "1) 汇总目前已核实及已读取的高质量材料与结论，调用 research_deliver 提交第 1 版完整结构化草稿；",
+            "2) 立即派发独立反驳者（critic）与核实者（verifier）调用 research_query(include=\"draft\") 通读整份结构化草稿，从系统层面审查：",
+            "   - 广度与深度是否充分（是否遗漏关键开源教材直链 PDF、核心代码栈、带字幕课程、真题与官方解析或高频反例/迷思）；",
+            "   - 内部逻辑是否自洽（如总学时/难度梯度/先修依赖是否冲突、是否把付费或未核实条目混入主干、是否夸大覆盖范围）；",
+            "3) 要求反驳者调用 research_review_delivery(verdict=\"revise\" | \"approved\", summary, issues) 给出正式整案裁决。若被退回（revise），请立刻补齐缺口并提交修订版草稿。",
+          ].join("\n");
+        } else if (deliveryReviewAction === "await_critic_review") {
+          const dv = Number(payload.draftVersion ?? 1);
+          deliveryReviewNote = [
+            `【整案 Critic 审查门禁】你已提交第 v${dv} 版结构化草稿，但独立反驳者（critic）尚未对 v${dv} 给出整案审查裁决。`,
+            `请不要直接结束，立即派发独立反驳者（critic）调用 research_query(include="draft") 通读第 v${dv} 版草稿与成稿，并调用 research_review_delivery(verdict="revise" | "approved", summary, issues) 给出系统级审查意见。`,
+            "如果反驳者判定 revise，请针对每条问题补充查证/实测并提交新版本 research_deliver 草稿。",
+          ].join("\n");
+        } else if (
+          deliveryReviewAction === "revise_from_critic" ||
+          deliveryReviewAction === "revise_final"
+        ) {
+          const dv = Number(payload.draftVersion ?? 1);
+          const rc = Number(payload.reviseCount ?? 1);
+          const cSummary = typeof payload.criticSummary === "string" ? payload.criticSummary : "";
+          const cIssues = Array.isArray(payload.criticIssues)
+            ? payload.criticIssues
+                .map((item) => obj(item))
+                .filter((item) => typeof item.detail === "string" && item.detail.trim())
+            : [];
+          const issueLines = cIssues.map((item, idx) => {
+            const sev = String(item.severity ?? "major");
+            const area = String(item.area ?? "整案");
+            const sug = typeof item.suggestion === "string" && item.suggestion.trim()
+              ? `（建议：${item.suggestion.trim()}）`
+              : "";
+            return `${idx + 1}. [${sev}] ${area}：${String(item.detail).trim()}${sug}`;
+          });
+          deliveryReviewNote = [
+            `【整案 Critic 退回修订（第 ${rc} 轮，针对草稿 v${dv}）】`,
+            cSummary ? `审查摘要：${cSummary}` : "",
+            issueLines.length ? `待修问题清单：\n${issueLines.join("\n")}` : "",
+            deliveryReviewAction === "revise_final"
+              ? "这是终审前最后一次修订机会：请逐项补齐缺失材料/直链/实测验证，修正结构性漏洞，调用 research_deliver 提交终版结构化草稿并更新成稿。"
+              : "请针对以上每条问题派研究员补充一线查证、1-hop 深挖或实测核验（新发现务必先 research_submit 入黑板），更新 research_deliver 提交新版草稿，并再次请独立反驳者调用 research_review_delivery 复审。",
+          ]
+            .filter(Boolean)
+            .join("\n");
+        }
+        const prompt = [
+          base,
+          deliveryReviewNote,
+          recoveryDigest,
+          barrierNote,
+          gapLines,
+          citationNote,
+          packet + contractBrief,
+        ]
           .filter(Boolean)
           .join("\n\n");
         await client.query(
@@ -3270,7 +3332,9 @@ export class SwarmService {
     );
     if (used >= MAX_ACTION_RETRIES) return { status: "exhausted" };
     const attempt = used + 1;
-    const delay = (attempt === 1 ? 2000 : 4000) + Math.floor(Math.random() * 500);
+    const baseDelay =
+      RETRY_BACKOFF_MS[Math.min(attempt - 1, RETRY_BACKOFF_MS.length - 1)] ?? 60_000;
+    const delay = baseDelay + Math.floor(Math.random() * 500);
     await enqueueAction(client, {
       account,
       runId: row.run_id,
@@ -3938,6 +4002,152 @@ export class SwarmService {
       spentCny: softSpent,
       maxCny: maxCny > 0 ? maxCny : 0,
     });
+    const deepDiscovery =
+      contract.mode === "discovery" && Number(row.limit_rounds) >= 3;
+    let deliveryReviewHold: {
+      action:
+        | "submit_draft_and_critic_review"
+        | "await_critic_review"
+        | "revise_from_critic"
+        | "revise_final";
+      draftVersion: number;
+      reviseCount: number;
+      criticSummary?: string;
+      criticIssues?: DeliveryReviewIssue[];
+    } | null = null;
+    if (
+      deepDiscovery &&
+      canAnswer &&
+      !outOfTime &&
+      !outOfRounds &&
+      !hardBudget &&
+      !soft.reached &&
+      !shortCross
+    ) {
+      const draftRow = (
+        await client.query(
+          "select delivery_draft from swarm_run where account_id=$1 and run_id=$2",
+          [account, runId],
+        )
+      ).rows[0] as { delivery_draft?: unknown } | undefined;
+      const draftRoot = obj(
+        typeof draftRow?.delivery_draft === "string"
+          ? (() => {
+              try {
+                return JSON.parse(draftRow.delivery_draft);
+              } catch {
+                return {};
+              }
+            })()
+          : draftRow?.delivery_draft,
+      );
+      const hasDraft = Boolean(draftRoot.draft && typeof draftRoot.draft === "object");
+      const draftVersion = hasDraft
+        ? Math.max(1, Number(draftRoot.draftVersion ?? 1) || 1)
+        : 0;
+      const rawReviews = Array.isArray(draftRoot.reviews) ? draftRoot.reviews : [];
+      const criticReviews = rawReviews
+        .map((item) => obj(item))
+        .filter(
+          (item) =>
+            (item.role === "critic" || item.role === "verifier") &&
+            (item.verdict === "approved" || item.verdict === "revise"),
+        );
+      const latestByReviewer = new Map<string, string>();
+      for (const r of criticReviews) {
+        if (Number(r.draftVersion ?? 0) >= draftVersion && typeof r.member === "string") {
+          latestByReviewer.set(r.member, String(r.verdict));
+        }
+      }
+      const latestVerdicts = [...latestByReviewer.values()];
+      const approvedLatest =
+        draftVersion > 0 &&
+        latestVerdicts.includes("approved") &&
+        !latestVerdicts.includes("revise");
+      const reviseReviews = criticReviews.filter((r) => r.verdict === "revise");
+      const reviseCount = reviseReviews.length;
+      const latestRevise = reviseReviews.at(-1) ?? null;
+      const reviewedLatest = draftVersion > 0 && latestByReviewer.size > 0;
+
+      if (!approvedLatest) {
+        if (!hasDraft) {
+          deliveryReviewHold = {
+            action: "submit_draft_and_critic_review",
+            draftVersion: 0,
+            reviseCount,
+          };
+        } else if (!reviewedLatest && reviseCount < 2) {
+          deliveryReviewHold = {
+            action: "await_critic_review",
+            draftVersion,
+            reviseCount,
+          };
+        } else if (
+          latestRevise &&
+          Number(latestRevise.draftVersion ?? 0) >= draftVersion &&
+          reviseCount <= 2
+        ) {
+          deliveryReviewHold = {
+            action: reviseCount >= 2 ? "revise_final" : "revise_from_critic",
+            draftVersion,
+            reviseCount,
+            criticSummary:
+              typeof latestRevise.summary === "string" ? latestRevise.summary : "",
+            criticIssues: Array.isArray(latestRevise.issues)
+              ? (latestRevise.issues as DeliveryReviewIssue[])
+              : [],
+          };
+        }
+      }
+    }
+
+    if (deliveryReviewHold) {
+      const nextRound = Number(row.round) + 1;
+      const holdReason =
+        deliveryReviewHold.action === "submit_draft_and_critic_review"
+          ? "覆盖达标，进入整案草稿提交与独立 Critic 系统审查"
+          : deliveryReviewHold.action === "await_critic_review"
+            ? `等待独立 Critic 审查第 v${deliveryReviewHold.draftVersion} 版整案草稿`
+            : `独立 Critic 退回第 v${deliveryReviewHold.draftVersion} 版整案草稿，进入第 ${deliveryReviewHold.reviseCount} 轮修订`;
+      await client.query(
+        `update swarm_run
+            set round=$3,
+                phase='cross',
+                barrier_crossed_at=coalesce(barrier_crossed_at, now()),
+                state='running',
+                state_reason=$4,
+                active_since=now(),
+                updated_at=now()
+          where account_id=$1 and run_id=$2`,
+        [account, runId, nextRound, holdReason],
+      );
+      await enqueueAction(client, {
+        account,
+        runId,
+        key: `advance:review:v${row.plan_version}:r${nextRound}`,
+        kind: "advance",
+        payload: {
+          planVersion: row.plan_version,
+          round: nextRound,
+          phase: "cross",
+          deliveryReviewAction: deliveryReviewHold.action,
+          draftVersion: deliveryReviewHold.draftVersion,
+          reviseCount: deliveryReviewHold.reviseCount,
+          ...(deliveryReviewHold.criticSummary
+            ? { criticSummary: deliveryReviewHold.criticSummary }
+            : {}),
+          ...(deliveryReviewHold.criticIssues?.length
+            ? { criticIssues: deliveryReviewHold.criticIssues }
+            : {}),
+          gaps: [],
+        },
+      });
+      await this.emitReport(client, account, runId, row.plan_version, holdReason);
+      await this.emitRun(client, account, runId);
+      await consume();
+      return;
+    }
+
     const reached =
       canAnswer || allBlocked || outOfTime || outOfRounds || hardBudget || shortCross;
     if (reached) {
@@ -6373,7 +6583,11 @@ export class SwarmService {
         ? [input.evidence]
         : [];
     if (rawEvidenceInput.length > MAX_EVIDENCE_PER_SUBMISSION)
-      throw new ApiFailure("EVIDENCE_TOO_MANY", 400, "一次最多交 20 条证据。");
+      throw new ApiFailure(
+        "EVIDENCE_TOO_MANY",
+        400,
+        `一次最多交 ${MAX_EVIDENCE_PER_SUBMISSION} 条证据。`,
+      );
     const topInput = obj(input);
     const normalizedRawEvidence = rawEvidenceInput.map((raw) => {
       const item = { ...obj(raw) };
@@ -6830,13 +7044,17 @@ export class SwarmService {
   ): Promise<{
     phase: "independent" | "cross";
     scope: string;
-    mode: "summary" | "full";
+    mode: "summary" | "full" | "draft";
     since: number;
     claims: unknown[];
     evidence: Evidence[];
     posts: BoardPost[];
     routes: SwarmRoute[];
     truncated: boolean;
+    draftVersion?: number;
+    draft?: unknown;
+    narrative?: string | null;
+    deliveryReviews?: DeliveryReviewRecord[];
   }> {
     // 读黑板要推进「读到哪儿」的游标，所以用可写事务（不是只读快照）。
     return this.dependencies.db.withAccount(account, async (client) => {
@@ -6855,6 +7073,55 @@ export class SwarmService {
         barrierCrossed || (!contractMode && Number(row.round) >= 3)
           ? "cross"
           : "independent";
+
+      if (input.include === "draft") {
+        if (phase === "independent" && member.role === "researcher") {
+          throw new ApiFailure(
+            "DRAFT_OUT_OF_SCOPE",
+            403,
+            "独立阶段研究员不能读取全局整案草稿。",
+          );
+        }
+        const draftRow = (
+          await client.query(
+            "select delivery_draft, narrative from swarm_run where account_id=$1 and run_id=$2",
+            [account, runId],
+          )
+        ).rows[0] as { delivery_draft?: unknown; narrative?: string | null } | undefined;
+        const draftRoot = obj(
+          typeof draftRow?.delivery_draft === "string"
+            ? (() => {
+                try {
+                  return JSON.parse(draftRow.delivery_draft);
+                } catch {
+                  return {};
+                }
+              })()
+            : draftRow?.delivery_draft,
+        );
+        const draftVersion = draftRoot.draft
+          ? Math.max(1, Number(draftRoot.draftVersion ?? 1) || 1)
+          : 0;
+        const deliveryReviews = Array.isArray(draftRoot.reviews)
+          ? (draftRoot.reviews as DeliveryReviewRecord[])
+          : [];
+        return {
+          phase,
+          scope: "delivery-draft",
+          mode: "draft",
+          since: draftVersion,
+          draftVersion,
+          draft: draftRoot.draft ?? null,
+          narrative: draftRow?.narrative ?? null,
+          deliveryReviews,
+          claims: [],
+          evidence: [],
+          posts: [],
+          routes: await loadApproaches(client, account, runId),
+          truncated: false,
+        };
+      }
+
       const mode = input.include === "full" ? "full" : "summary";
 
       // 按 id 取全文：AI 要细看某条时走这条，不用把整块黑板读回来。
@@ -6951,6 +7218,185 @@ export class SwarmService {
         routes,
         truncated,
       };
+    });
+  }
+
+  /**
+   * 整案审查（research_review_delivery）：仅允许独立的反驳者（critic）或核实者（verifier）
+   * 对负责人提交的整份结构化草稿/成稿做系统级审查，给出 revise（带问题清单）或 approved 裁决。
+   */
+  async reviewDelivery(
+    account: string,
+    runId: string,
+    input: {
+      member?: unknown;
+      verdict?: unknown;
+      summary?: unknown;
+      issues?: unknown;
+      draftVersion?: unknown;
+    },
+  ): Promise<{
+    accepted: true;
+    review: DeliveryReviewRecord;
+    reviseCount: number;
+    approvedLatest: boolean;
+  }> {
+    return this.dependencies.db.withAccount(account, async (client) => {
+      const row = (
+        await client.query(
+          `select run_id, dossier_id, state, plan_version, round, contract, delivery_draft, narrative
+             from swarm_run where account_id=$1 and run_id=$2 for update`,
+          [account, runId],
+        )
+      ).rows[0] as Record<string, any> | undefined;
+      if (!row) throw new ApiFailure("RUN_NOT_FOUND", 404, "这次群研不存在。");
+      if (TERMINAL.has(row.state as SwarmRunState))
+        throw new ApiFailure("RUN_ENDED", 409, "这次群研已经结束，不能再交整案审查。");
+      const memberName =
+        typeof input.member === "string" && input.member.trim() !== ""
+          ? input.member.trim()
+          : "";
+      if (!memberName)
+        throw new ApiFailure("MEMBER_REQUIRED", 400, "整案审查必须标明成员身份。");
+      const member = await this.memberOf(client, account, runId, memberName);
+      if (
+        member.id === "lead" ||
+        (member.role !== "critic" && member.role !== "verifier")
+      ) {
+        throw new ApiFailure(
+          "REVIEWER_ROLE_REQUIRED",
+          403,
+          "整案审查只能由独立的反驳者（critic）或核实者（verifier）提交，负责人不能自审。",
+        );
+      }
+      const verdict =
+        input.verdict === "approved" || input.verdict === "revise"
+          ? input.verdict
+          : null;
+      if (!verdict)
+        throw new ApiFailure(
+          "VERDICT_INVALID",
+          400,
+          "verdict 必须是 approved 或 revise。",
+        );
+      const summary =
+        typeof input.summary === "string" ? input.summary.trim().slice(0, 2000) : "";
+      if (!summary)
+        throw new ApiFailure("SUMMARY_REQUIRED", 400, "整案审查必须写明摘要理由（summary）。");
+      const rawIssues = Array.isArray(input.issues) ? input.issues : [];
+      const issues: DeliveryReviewIssue[] = rawIssues
+        .slice(0, 30)
+        .map((item) => obj(item))
+        .filter((item) => typeof item.detail === "string" && item.detail.trim() !== "")
+        .map((item) => ({
+          severity:
+            item.severity === "blocker" || item.severity === "minor"
+              ? item.severity
+              : "major",
+          area:
+            typeof item.area === "string" && item.area.trim()
+              ? item.area.trim().slice(0, 120)
+              : "整案",
+          detail: String(item.detail).trim().slice(0, 800),
+          ...(typeof item.suggestion === "string" && item.suggestion.trim()
+            ? { suggestion: item.suggestion.trim().slice(0, 500) }
+            : {}),
+        }));
+      if (verdict === "revise" && issues.length === 0) {
+        issues.push({
+          severity: "major",
+          area: "整案",
+          detail: summary.slice(0, 400),
+        });
+      }
+      const root = obj(
+        typeof row.delivery_draft === "string"
+          ? (() => {
+              try {
+                return JSON.parse(row.delivery_draft);
+              } catch {
+                return {};
+              }
+            })()
+          : row.delivery_draft,
+      );
+      const hasDraft = Boolean(root.draft && typeof root.draft === "object");
+      const currentDraftVersion = hasDraft
+        ? Math.max(1, Number(root.draftVersion ?? 1) || 1)
+        : 0;
+      if (currentDraftVersion === 0 && !(typeof row.narrative === "string" && row.narrative.trim())) {
+        throw new ApiFailure(
+          "DELIVERY_DRAFT_MISSING",
+          409,
+          "负责人尚未提交结构化草稿或成稿，暂无可审查的整案。",
+        );
+      }
+      const targetVersion =
+        currentDraftVersion === 0
+          ? 0
+          : Number.isFinite(Number(input.draftVersion)) && Number(input.draftVersion) > 0
+            ? Math.min(Number(input.draftVersion), currentDraftVersion)
+            : currentDraftVersion;
+      const review: DeliveryReviewRecord = {
+        id: randomUUID(),
+        draftVersion: targetVersion,
+        member: member.id,
+        role: member.role,
+        verdict,
+        summary,
+        issues,
+        createdAt: new Date().toISOString(),
+      };
+      const existingReviews = Array.isArray(root.reviews)
+        ? (root.reviews as DeliveryReviewRecord[])
+        : [];
+      const nextReviews = [...existingReviews, review].slice(-20);
+      const nextRoot = {
+        ...root,
+        ...(currentDraftVersion > 0 ? { draftVersion: currentDraftVersion } : {}),
+        reviews: nextReviews,
+      };
+      await client.query(
+        "update swarm_run set delivery_draft=$3::jsonb, updated_at=now() where account_id=$1 and run_id=$2",
+        [account, runId, JSON.stringify(nextRoot)],
+      );
+      const postText =
+        verdict === "approved"
+          ? `[整案审查通过 v${targetVersion}] ${summary}`
+          : `[整案退回修订 v${targetVersion}] ${summary}（共 ${issues.length} 项问题：${issues
+              .slice(0, 3)
+              .map((i) => `${i.area}:${i.detail.slice(0, 60)}`)
+              .join("；")}）`;
+      await client.query(
+        `insert into swarm_post(id,account_id,run_id,dossier_id,col,author,body,recipient,reply_to,refs)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          randomUUID(),
+          account,
+          runId,
+          row.dossier_id,
+          verdict === "approved" ? "decision" : "help",
+          member.id,
+          postText.slice(0, 2000),
+          "lead",
+          null,
+          JSON.stringify({ draftVersion: targetVersion, verdict }),
+        ],
+      );
+      await this.emitRun(client, account, runId);
+      const reviseCount = nextReviews.filter((r) => r.verdict === "revise").length;
+      const latestByReviewer = new Map<string, string>();
+      for (const r of nextReviews) {
+        if (currentDraftVersion > 0 && Number(r.draftVersion ?? 0) >= currentDraftVersion) {
+          latestByReviewer.set(r.member, r.verdict);
+        }
+      }
+      const latestVerdicts = [...latestByReviewer.values()];
+      const approvedLatest =
+        currentDraftVersion > 0 &&
+        latestVerdicts.includes("approved") &&
+        !latestVerdicts.includes("revise");
+      return { accepted: true as const, review, reviseCount, approvedLatest };
     });
   }
 
@@ -7810,12 +8256,13 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     "建任务用 research_task（不要直接 team_task_create）：写清 kind、route_id、parent_id，有契约覆盖维度时带上对应的 dimension_ids（宿主会据它自动归属队员提交的结论），有依赖写 blocked_by。",
     "这样页面上的路线卡、任务树和名册才对得上；靠描述里写 route= 是不算数的。",
     "一个研究员只跟一条路线，三条路线不要用同一种做法；反驳和核实读别人的产出用 research_files 的读。",
-    "找到有价值的来源后，用 web_fetch 阅读并留档（直接返回正文摘录和 docId），动态网页用 sense_read_link。确认内容后立即调用 research_submit 提交一句主张和 doc_id 或原始网址，宿主自动补全来源登记和任务归属。",
-    "需要核验 PDF、GitHub 代码仓、高德坐标等具体资产时再使用 research_probe_asset；普通网页直接用 web_fetch，不要手动调用探针。无法核实的内容照实保留为候选，不要反复重试同一失败操作。",
+    "找到有价值的来源后，优先用 web_fetch（单页）或 web_fetch_batch（一次并发抓 2–8 个 URL 自动落宿主 CAS）阅读并留档，动态网页用 sense_read_link。绝不停留在书目/课程介绍页或聚合目录页就收工——必须顺着页内链接再深挖 1 跳拿到真实的直链 .pdf、GitHub owner/repo、带字幕公开课视频或含官方解析的真题原件。",
+    "需要批量验证视频字幕轨、PDF 页数与文本层、网页深链抽取或数据核对时，鼓励直接用容器里的 bash + python3（已预装 yt-dlp、pdftotext、pypdf、requests、beautifulsoup4）做确定性批量实测，但所有进入交付的材料 URL 仍须通过 web_fetch / web_fetch_batch / research_probe_asset 落入宿主 CAS。",
+    "确认内容后立即调用 research_submit 提交一句主张和 doc_id 或原始网址，宿主自动补全来源登记和任务归属；需要核验 PDF、GitHub 代码仓、视频字幕、高德坐标等具体资产时再使用 research_probe_asset；无法核实的内容照实保留为候选，不要反复重试同一失败操作。",
     "候选结论由反驳者（critic）和核实者（verifier）独立审阅（research_review_claim），双方可并行审阅、互不阻塞；核实者只需自己用 web_fetch 或 sense_doc_section 读过原文，宿主会自动关联读取回执。",
     "只把东西写进自己的 notes.md 不算交付——黑板和任务板都要动，页面才看得见；问题和求助也用 research_submit 发。",
     "写结论与成稿时：正文引用公开原始材料用 [原文](真实公开原始 URL)，出处行与附录再列 claim/evidence UUID；禁止本机路径和未观察链接。",
-    "有契约时在收尾阶段按 deliverySchema 用 research_deliver 交结构化 data 与记录级 bindings（按材料条目绑定来源即可，不要求逐个描述字段单独绑定）。",
+    "有契约时在交叉阶段先按 deliverySchema 用 research_deliver 交结构化草稿 data 与记录级 bindings（按材料条目绑定来源即可），然后必须安排独立反驳者（critic）用 research_query(include=\"draft\") 通读整份草稿并调用 research_review_delivery 给出系统级审查意见（审深度、广度、内部自洽、时长/先修逻辑与付费/未核实渗漏）；被退回（revise）时先补齐缺口再交修订版，审查通过后再收尾交成稿。",
     "discovery 前两轮各自独立探索，持久屏障跨过后才互相借鉴；audit/supplement 起步交叉；短约在最后独立交付后同轮 cross。",
     `这次额度是 ${rounds} 轮、${plan?.limits.minutes ?? MIN_MINUTES} 分钟。用 wait_agent 收齐产出，不要停下来等用户。`,
     "队员要用 research_files 在 team/<队员名>/ 里写自己的记录（目录会自己建出来）；不要读写别人的目录。",

@@ -1597,6 +1597,73 @@ export class SensingBus {
     };
   }
 
+  async webFetchBatch(input: {
+    urls: string[];
+    readProfile?: string;
+    parentReceiptId?: string | null;
+    sourceReceiptId?: string | null;
+  }): Promise<{
+    items: Array<
+      | { url: string; ok: true; doc: DocResult }
+      | { url: string; ok: false; code: string; message: string }
+    >;
+    okCount: number;
+    failCount: number;
+    truncated: boolean;
+  }> {
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of input.urls ?? []) {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+    if (!cleaned.length) {
+      throw new ApiFailure("FETCH_URL_INVALID", 400, "urls 至少需要 1 个有效的公开 HTTP(S) URL。");
+    }
+    const maxBatch = 8;
+    const truncated = cleaned.length > maxBatch;
+    const batch = cleaned.slice(0, maxBatch);
+    const items: Array<
+      | { url: string; ok: true; doc: DocResult }
+      | { url: string; ok: false; code: string; message: string }
+    > = new Array(batch.length);
+    const concurrency = Math.min(4, batch.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < batch.length) {
+        const index = cursor;
+        cursor += 1;
+        const url = batch[index]!;
+        try {
+          const doc = await this.webFetch({
+            url,
+            readProfile: input.readProfile,
+            parentReceiptId: input.parentReceiptId ?? undefined,
+            sourceReceiptId: input.sourceReceiptId ?? undefined,
+          });
+          items[index] = { url, ok: true, doc };
+        } catch (error) {
+          items[index] = {
+            url,
+            ok: false,
+            code: error instanceof ApiFailure ? error.code : "FETCH_FAILED",
+            message: String((error as Error)?.message ?? error).slice(0, 240),
+          };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const okCount = items.filter((entry) => entry.ok).length;
+    return {
+      items,
+      okCount,
+      failCount: items.length - okCount,
+      truncated,
+    };
+  }
+
   async readLink(input: ReadLinkInput): Promise<DocResult> {
     const rawUrl = String(input.url ?? "").trim();
     if (!rawUrl) throw new ApiFailure("LINK_URL_INVALID", 400, "缺少要读取的链接。");

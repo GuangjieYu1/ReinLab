@@ -116,6 +116,7 @@ export function createContextualSensingBus(
     "socialSearch",
     "paperSearch",
     "webFetch",
+    "webFetchBatch",
     "readLink",
     "readDocSection",
     "grepDoc",
@@ -550,6 +551,33 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
                   }
                 : {}),
             });
+          case "web_fetch_batch": {
+            const rawUrls = Array.isArray(args.urls)
+              ? args.urls.filter((u): u is string => typeof u === "string" && u.trim() !== "")
+              : [];
+            return bus.webFetchBatch({
+              urls: rawUrls,
+              ...(firstString(args.readProfile, args.read_profile, args.profile)
+                ? { readProfile: firstString(args.readProfile, args.read_profile, args.profile) }
+                : {}),
+              ...(firstString(args.parentReceiptId, args.parent_receipt_id)
+                ? {
+                    parentReceiptId: firstString(
+                      args.parentReceiptId,
+                      args.parent_receipt_id,
+                    ),
+                  }
+                : {}),
+              ...(firstString(args.sourceReceiptId, args.source_receipt_id)
+                ? {
+                    sourceReceiptId: firstString(
+                      args.sourceReceiptId,
+                      args.source_receipt_id,
+                    ),
+                  }
+                : {}),
+            });
+          }
           case "read_link":
             return bus.readLink({
               url: firstString(args.url) ?? "",
@@ -897,6 +925,15 @@ export function createKernelDispatch(dependencies: DispatchDependencies) {
               ["conflictRefs", "conflict_refs"],
             ]) as never,
           ),
+        );
+      }
+      if (call.tool === "review_delivery") {
+        return swarm.reviewDelivery(
+          call.account,
+          call.run,
+          normalizeAliasFields((call.args ?? {}) as Record<string, unknown>, [
+            ["draftVersion", "draft_version"],
+          ]) as never,
         );
       }
       if (call.tool === "query")

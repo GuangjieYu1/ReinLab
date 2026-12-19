@@ -545,4 +545,131 @@ describe("Swarm v2 Batch 3.1", () => {
     expect(audit.targets?.length).toBe(2);
     expect(audit.targets?.[0]?.targetId).toBe("c1");
   });
+
+  it("GitHub API 403 限流时自动回落 HTML 仓库探测，webFetchBatch 并发抓页单条失败不拖垮整批", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(path.join(tmpdir(), "reinlab-b3-gh-"));
+    try {
+      const db = f.db;
+      configureDocumentStore({ database: db, kernelHome: home });
+      const swarm = new SwarmService({
+        db,
+        kernel: {
+          isLive: () => false,
+          submit: vi.fn(async () => ({ ok: true })),
+          cancel: vi.fn(async () => undefined),
+          sendInbox: vi.fn(async () => ({ ok: true })),
+        } as any,
+      });
+      const created = await db.withAccount(f.account, (client) =>
+        swarm.createRun(client, f.account, f.dossier, "测试 GitHub 兜底与批量抓页", {
+          contract: {
+            version: 2,
+            mode: "discovery",
+            interactionPolicy: "autonomous",
+            question: "测试 GitHub 兜底与批量抓页",
+            coverageDimensions: [{ id: "d1", label: "维度1", minVerified: 1 }],
+            assetRequirements: [],
+            budget: { rounds: 4, minutes: 20, maxConcurrent: 2, maxCny: 5 },
+            deliverySchema: { type: "object", properties: { summary: { type: "string" } } },
+          },
+          driverVersion: 2,
+        }),
+      );
+      const runId = created.runId;
+      const bus = createSensingBus(
+        {
+          database: db,
+          web: {
+            search: async () => ({ ok: true, results: [] }),
+            fetch: async ({ url }) => {
+              if (url.includes("fail.example")) {
+                return { ok: false, code: "HTTP_502", status: 502, message: "bad gateway" };
+              }
+              return {
+                ok: true,
+                payload: {
+                  url,
+                  title: `Title for ${url}`,
+                  content: `# Heading\n\nBody text for ${url}`,
+                  mimeType: "text/markdown",
+                },
+              };
+            },
+          },
+          preflight: {
+            database: db,
+            fetch: async (url) => {
+              if (url.startsWith("https://api.github.com/")) {
+                return {
+                  status: 403,
+                  finalUrl: url,
+                  contentType: "application/json",
+                  bytes: Buffer.from(JSON.stringify({ message: "API rate limit exceeded" })),
+                  chain: [{ url, status: 403 }],
+                };
+              }
+              if (url === "https://github.com/alpacahq/alpaca-py") {
+                const html = `<html><head><title>alpacahq/alpaca-py</title></head><body>
+                  <script type="application/json">{"payload":{"repo":{"defaultBranch":"master"},"refInfo":{"currentOid":"0123456789abcdef0123456789abcdef01234567"},"tree":{"items":[{"name":"alpaca","path":"alpaca","contentType":"directory"},{"name":"pyproject.toml","path":"pyproject.toml","contentType":"file"}]}}}</script>
+                  <span>Apache-2.0 license</span>
+                </body></html>`;
+                return {
+                  status: 200,
+                  finalUrl: url,
+                  contentType: "text/html",
+                  bytes: Buffer.from(html),
+                  chain: [{ url, status: 200 }],
+                };
+              }
+              if (url.startsWith("https://raw.githubusercontent.com/alpacahq/alpaca-py/")) {
+                return {
+                  status: 200,
+                  finalUrl: url,
+                  contentType: "text/plain",
+                  bytes: Buffer.from('[project]\nname = "alpaca-py"\n'),
+                  chain: [{ url, status: 200 }],
+                };
+              }
+              return { status: 404, finalUrl: url, contentType: "text/plain", bytes: Buffer.alloc(0), chain: [] };
+            },
+          },
+        },
+        {
+          account: f.account,
+          dossier: f.dossier,
+          run: runId,
+          member: "r1",
+          role: "researcher",
+        },
+      );
+
+      const probed = await bus.probeAsset({
+        kind: "git_repo",
+        url: "https://github.com/alpacahq/alpaca-py",
+      });
+      expect(probed.passed).toBe(true);
+      expect((probed.measurements as any).canonicalRepo).toBe("alpacahq/alpaca-py");
+      expect((probed.measurements as any).fallback).toBe("github_html");
+      expect((probed.measurements as any).license).toBe("Apache-2.0");
+
+      const batch = await bus.webFetchBatch({
+        urls: [
+          "https://ok1.example/a",
+          "https://fail.example/b",
+          "https://ok2.example/c",
+          "https://ok1.example/a",
+        ],
+      });
+      expect(batch.okCount).toBe(2);
+      expect(batch.failCount).toBe(1);
+      expect(batch.items).toHaveLength(3);
+      expect(batch.items[0]?.ok).toBe(true);
+      expect(batch.items[1]?.ok).toBe(false);
+      expect(batch.items[2]?.ok).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  });
 });

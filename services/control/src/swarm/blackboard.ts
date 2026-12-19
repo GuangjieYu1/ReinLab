@@ -26,7 +26,7 @@ import { ApiFailure } from "../api/errors";
  */
 
 export const BASIS = ["checked_fact", "source_claim", "inference", "observation"] as const;
-const MAX_EVIDENCE_PER_SUBMISSION = 20;
+const MAX_EVIDENCE_PER_SUBMISSION = 40;
 const MAX_TEXT = 8000;
 
 const str = (value: unknown): string | null =>

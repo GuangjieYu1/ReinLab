@@ -2309,6 +2309,255 @@ async function fetchJsonFromUrl(
   return { status: response.status, data, bytes: response.bytes, finalUrl: response.finalUrl, chain: response.chain };
 }
 
+async function validateGitRepoHtmlFallback(
+  parsed: { owner: string; repo: string },
+  raw: string,
+  urlPath: string,
+  deps: PreflightDeps,
+  input: PreflightRequest,
+  parentId: string | null,
+  apiStatus: number,
+): Promise<PreflightOutcome> {
+  const htmlUrl = `https://github.com/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+  let pageResponse: { status: number; bytes: Buffer; finalUrl: string; chain: PublicFetchHop[] };
+  try {
+    pageResponse = await transportOf(deps, parentId)(htmlUrl, {
+      maxBytes: 2 * 1024 * 1024,
+      timeoutMs: 20_000,
+      headers: {
+        accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "user-agent": "Mozilla/5.0 (compatible; ReinLabPreflight/2.0)",
+      },
+    });
+  } catch (error) {
+    if (isGuardError(error)) throw error;
+    return failure("git_repo", urlPath, "not_repository", {
+      url: raw,
+      stage: "github_html_fallback",
+      status: apiStatus,
+      providerError: true,
+      reason: String((error as Error)?.message ?? error).slice(0, 200),
+    });
+  }
+  if (pageResponse.status === 404) {
+    return failure("git_repo", urlPath, "not_repository", {
+      url: raw,
+      stage: "github_html_fallback",
+      status: 404,
+      reason: "github_repository_not_found",
+    });
+  }
+  if (pageResponse.status < 200 || pageResponse.status >= 300 || !pageResponse.bytes.length) {
+    return failure("git_repo", urlPath, "not_repository", {
+      url: raw,
+      stage: "github_html_fallback",
+      status: pageResponse.status,
+      providerError: true,
+      reason: `github_html_returned_${pageResponse.status}`,
+    });
+  }
+  const html = pageResponse.bytes.toString("utf8");
+  const resolved = parseGitHubRepo(pageResponse.finalUrl) ?? parsed;
+  const fullName = `${resolved.owner}/${resolved.repo}`;
+  const canonicalHtmlUrl = `https://github.com/${fullName}`;
+
+  const escapedOwner = resolved.owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedRepo = resolved.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let defaultBranch = "main";
+  const branchMatch =
+    html.match(/"defaultBranch"\s*:\s*"([^"\\]{1,120})"/) ??
+    html.match(new RegExp(`href="/${escapedOwner}/${escapedRepo}/(?:blob|tree)/([^/"?#]+)/`, "i"));
+  if (branchMatch?.[1]) {
+    try {
+      defaultBranch = decodeURIComponent(branchMatch[1]);
+    } catch {
+      defaultBranch = branchMatch[1];
+    }
+  }
+  const oidMatch = html.match(/"currentOid"\s*:\s*"([a-f0-9]{40})"/i);
+  const commitSha = oidMatch?.[1] ?? defaultBranch;
+
+  const licenseMatch =
+    html.match(/([A-Z0-9][A-Za-z0-9._-]{1,32})\s+license\b/) ??
+    html.match(/"licenseInfo"\s*:\s*\{[^}]*"spdxId"\s*:\s*"([^"]+)"/);
+  const license =
+    licenseMatch?.[1] && licenseMatch[1] !== "NOASSERTION" ? licenseMatch[1] : null;
+
+  const entryMap = new Map<string, { path: string; type: "tree" | "blob" }>();
+  const itemJsonRe = /"name"\s*:\s*"([^"\\]{1,200})"\s*,\s*"path"\s*:\s*"([^"\\]{1,260})"\s*,\s*"contentType"\s*:\s*"(file|directory)"/g;
+  for (const m of html.matchAll(itemJsonRe)) {
+    const p = m[2]!;
+    if (!p || isExcludedRepoPath(p)) continue;
+    entryMap.set(p, { path: p, type: m[3] === "directory" ? "tree" : "blob" });
+  }
+  const linkRe = new RegExp(
+    `href="/${escapedOwner}/${escapedRepo}/(blob|tree)/[^/"?#]+/([^"?#]+)"`,
+    "gi",
+  );
+  for (const m of html.matchAll(linkRe)) {
+    const kind = m[1]?.toLowerCase() === "tree" ? "tree" : "blob";
+    let p = m[2] ?? "";
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      // ignore malformed percent encoding
+    }
+    p = p.replace(/^\/+|\/+$/g, "");
+    if (!p || isExcludedRepoPath(p)) continue;
+    if (!entryMap.has(p)) entryMap.set(p, { path: p, type: kind });
+  }
+
+  const filteredTree = [...entryMap.values()].slice(0, 500).map((entry) => ({
+    path: entry.path,
+    type: entry.type,
+    sha: "",
+    ...(entry.type === "blob"
+      ? { url: `https://github.com/${fullName}/blob/${commitSha}/${entry.path}` }
+      : {}),
+  }));
+  const projectFileRe =
+    /(^|\/)(pyproject\.toml|setup\.py|setup\.cfg|package\.json|Cargo\.toml|go\.mod|Makefile|CMakeLists\.txt|requirements\.txt|environment\.yml)$/i;
+  const sourceFiles = filteredTree.filter(
+    (entry) =>
+      entry.type === "blob" && (SOURCE_EXT_RE.test(entry.path) || projectFileRe.test(entry.path)),
+  );
+  const sourceItems = filteredTree
+    .filter((entry) => {
+      if (entry.type === "blob")
+        return SOURCE_EXT_RE.test(entry.path) || projectFileRe.test(entry.path);
+      const lower = entry.path.toLowerCase();
+      if (DOC_ONLY_DIRS.has(lower)) return false;
+      return !/^(readme|license|licence|changelog|contributing|notice|authors|code_of_conduct|\.github)/i.test(
+        lower,
+      );
+    })
+    .slice(0, 200)
+    .map((entry) => ({
+      ...entry,
+      kind: entry.type === "tree" ? "source_dir" : "source_file",
+      locator: `${fullName}@${commitSha}:${entry.path}`,
+    }));
+
+  const fetchedAt = (deps.now?.() ?? new Date()).toISOString();
+  if (sourceItems.length === 0 && filteredTree.length === 0) {
+    return failure("git_repo", urlPath, "no_source_tree", {
+      url: raw,
+      canonicalRepo: fullName,
+      repoUrl: canonicalHtmlUrl,
+      defaultBranch,
+      stage: "github_html_fallback",
+      reason: "no_locatable_source_items_in_html",
+    });
+  }
+
+  const snippets: Array<{ path: string; startLine: number; endLine: number; text: string }> = [];
+  const rawCandidates = [
+    ...sourceFiles.slice(0, 3).map((e) => e.path),
+    ...filteredTree
+      .filter((e) => e.type === "blob" && /^readme/i.test(e.path))
+      .slice(0, 1)
+      .map((e) => e.path),
+  ].slice(0, 3);
+  for (const relPath of rawCandidates) {
+    const encodedPath = relPath.split("/").map(encodeURIComponent).join("/");
+    try {
+      const rawResponse = await transportOf(deps, parentId)(
+        `https://raw.githubusercontent.com/${fullName}/${encodeURIComponent(defaultBranch)}/${encodedPath}`,
+        { maxBytes: 128 * 1024, timeoutMs: 12_000 },
+      );
+      if (rawResponse.status < 200 || rawResponse.status >= 300 || !rawResponse.bytes.length) continue;
+      const lines = rawResponse.bytes.toString("utf8").replace(/\r\n?/g, "\n").split("\n").slice(0, 100);
+      const text = lines.join("\n").slice(0, 12_000);
+      if (!text.trim()) continue;
+      snippets.push({
+        path: relPath,
+        startLine: 1,
+        endLine: Math.max(1, lines.length),
+        text,
+      });
+    } catch (error) {
+      if (isGuardError(error)) throw error;
+    }
+  }
+
+  const effectiveSourceItems = sourceItems.length
+    ? sourceItems
+    : filteredTree.slice(0, 50).map((entry) => ({
+        ...entry,
+        kind: entry.type === "tree" ? "source_dir" : "source_file",
+        locator: `${fullName}@${commitSha}:${entry.path}`,
+      }));
+
+  const meta = {
+    provider: "github",
+    fallback: "github_html",
+    apiRateLimitStatus: apiStatus,
+    canonicalRepo: fullName,
+    repoUrl: canonicalHtmlUrl,
+    defaultBranch,
+    commitSha,
+    license,
+    fetchedAt,
+    sourceFileCount: sourceFiles.length,
+    sourceItemCount: effectiveSourceItems.length,
+    treeTruncated: true,
+  };
+  const treeSnapshot = {
+    provider: "github",
+    fallback: "github_html",
+    canonicalRepo: fullName,
+    commitSha,
+    defaultBranch,
+    truncated: true,
+    entries: filteredTree,
+    sourceItems: effectiveSourceItems,
+  };
+  const metaBytes = Buffer.from(JSON.stringify(meta, null, 2), "utf8");
+  const treeBytes = Buffer.from(JSON.stringify(treeSnapshot), "utf8");
+  const snippetBytes = Buffer.from(JSON.stringify(snippets), "utf8");
+  try {
+    const primary = await storeProbeAsset(deps, input, metaBytes, {
+      mimeType: "application/json",
+      ext: "json",
+    });
+    const files = await saveProbeFiles(deps, input, primary, {
+      meta: metaBytes,
+      tree: treeBytes,
+      snippets: snippetBytes,
+    });
+    return success(
+      "git_repo",
+      urlPath,
+      {
+        url: raw,
+        canonicalRepo: fullName,
+        repoUrl: canonicalHtmlUrl,
+        defaultBranch,
+        commitSha,
+        license,
+        sourceItemCount: effectiveSourceItems.length,
+        sourceFileCount: sourceFiles.length,
+        fallback: "github_html",
+        files,
+      },
+      {
+        ...meta,
+        requested: { owner: parsed.owner, repo: parsed.repo },
+        topLevelCount: filteredTree.length,
+        snippetCount: snippets.length,
+      },
+    );
+  } catch (error) {
+    if (isGuardError(error)) throw error;
+    return failure("git_repo", urlPath, "not_repository", {
+      url: raw,
+      canonicalRepo: fullName,
+      stage: "store_fallback",
+      reason: String((error as Error)?.message ?? error).slice(0, 180),
+    });
+  }
+}
+
 async function validateGitRepo(input: PreflightRequest, deps: PreflightDeps): Promise<PreflightOutcome> {
   const urlPath = pathOf(input, "url", "url");
   const raw = typeof input.url === "string" ? input.url.trim() : "";
@@ -2351,6 +2600,17 @@ async function validateGitRepo(input: PreflightRequest, deps: PreflightDeps): Pr
       reason: "github_repository_not_found",
     });
   }
+  if (repoResponse.status === 403 || repoResponse.status === 429) {
+    return validateGitRepoHtmlFallback(
+      parsed,
+      raw,
+      urlPath,
+      deps,
+      input,
+      parentId,
+      repoResponse.status,
+    );
+  }
   if (repoResponse.status < 200 || repoResponse.status >= 300 || !repoResponse.data)
     return failure("git_repo", urlPath, "not_repository", {
       url: raw,
@@ -2385,6 +2645,17 @@ async function validateGitRepo(input: PreflightRequest, deps: PreflightDeps): Pr
       providerError: true,
       reason: String((error as Error)?.message ?? error).slice(0, 180),
     });
+  }
+  if (commitResponse.status === 403 || commitResponse.status === 429) {
+    return validateGitRepoHtmlFallback(
+      parsed,
+      raw,
+      urlPath,
+      deps,
+      input,
+      parentId,
+      commitResponse.status,
+    );
   }
   if (commitResponse.status < 200 || commitResponse.status >= 300 || !commitResponse.data)
     return failure("git_repo", urlPath, "not_repository", {
@@ -2426,6 +2697,17 @@ async function validateGitRepo(input: PreflightRequest, deps: PreflightDeps): Pr
       providerError: true,
       reason: String((error as Error)?.message ?? error).slice(0, 180),
     });
+  }
+  if (treeResponse.status === 403 || treeResponse.status === 429) {
+    return validateGitRepoHtmlFallback(
+      parsed,
+      raw,
+      urlPath,
+      deps,
+      input,
+      parentId,
+      treeResponse.status,
+    );
   }
   if (treeResponse.status < 200 || treeResponse.status >= 300 || !treeResponse.data)
     return failure("git_repo", urlPath, "no_source_tree", {

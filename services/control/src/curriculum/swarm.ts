@@ -182,7 +182,7 @@ export function curriculumDeliverySchema(): JsonSchema {
       },
       syllabi: {
         type: "array",
-        maxItems: 12,
+        maxItems: 24,
         items: {
           type: "object",
           additionalProperties: false,
@@ -192,7 +192,7 @@ export function curriculumDeliverySchema(): JsonSchema {
             course: { type: "string", minLength: 1, maxLength: 200 },
             modules: {
               type: "array",
-              maxItems: 16,
+              maxItems: 20,
               items: { type: "string", maxLength: 160 },
             },
             url: { type: "string", maxLength: 800 },
@@ -201,7 +201,7 @@ export function curriculumDeliverySchema(): JsonSchema {
       },
       materials: {
         type: "array",
-        maxItems: 32,
+        maxItems: 120,
         items: {
           type: "object",
           additionalProperties: false,
@@ -242,7 +242,7 @@ export function curriculumDeliverySchema(): JsonSchema {
       },
       moduleAlignment: {
         type: "array",
-        maxItems: 16,
+        maxItems: 24,
         items: {
           type: "object",
           additionalProperties: false,
@@ -252,7 +252,7 @@ export function curriculumDeliverySchema(): JsonSchema {
             levelTag: { type: "string", enum: ["L1", "L2", "L3"] },
             materialKeys: {
               type: "array",
-              maxItems: 12,
+              maxItems: 24,
               items: { type: "string", maxLength: 60 },
             },
             notes: { type: "string", maxLength: 400 },
@@ -261,7 +261,7 @@ export function curriculumDeliverySchema(): JsonSchema {
       },
       knownPitfalls: {
         type: "array",
-        maxItems: 16,
+        maxItems: 36,
         items: {
           type: "object",
           additionalProperties: false,
@@ -348,27 +348,27 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
     interactionPolicy: "autonomous",
     ...(targets ? { targets } : {}),
     coverageDimensions: [
-      { id: "syllabi", label: DIMENSION_LABELS.syllabi, minVerified: 1 },
-      { id: "core_texts", label: DIMENSION_LABELS.core_texts, minVerified: 1 },
-      { id: "video_lectures", label: DIMENSION_LABELS.video_lectures, minVerified: 1 },
-      { id: "code_corpus", label: DIMENSION_LABELS.code_corpus, minVerified: 1 },
-      { id: "exam_archive", label: DIMENSION_LABELS.exam_archive, minVerified: 1 },
-      { id: "pedagogy_pitfalls", label: DIMENSION_LABELS.pedagogy_pitfalls, minVerified: 1 },
+      { id: "syllabi", label: DIMENSION_LABELS.syllabi, minVerified: 3 },
+      { id: "core_texts", label: DIMENSION_LABELS.core_texts, minVerified: 3 },
+      { id: "video_lectures", label: DIMENSION_LABELS.video_lectures, minVerified: 2 },
+      { id: "code_corpus", label: DIMENSION_LABELS.code_corpus, minVerified: 2 },
+      { id: "exam_archive", label: DIMENSION_LABELS.exam_archive, minVerified: 2 },
+      { id: "pedagogy_pitfalls", label: DIMENSION_LABELS.pedagogy_pitfalls, minVerified: 2 },
     ],
     assetRequirements: [
       {
         id: "req_pdf_textbook",
         kind: "direct_pdf",
-        minCount: 1,
-        maxCount: 6,
+        minCount: 4,
+        maxCount: 24,
         dimensionId: "core_texts",
         tag: "textbook",
       },
       {
         id: "req_web_syllabus",
         kind: "readable_webpage",
-        minCount: 1,
-        maxCount: 6,
+        minCount: 3,
+        maxCount: 16,
         dimensionId: "syllabi",
         minChars: 800,
         tag: "syllabus",
@@ -376,8 +376,8 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
       {
         id: "req_video_course",
         kind: "captioned_video",
-        minCount: 1,
-        maxCount: 4,
+        minCount: 4,
+        maxCount: 16,
         dimensionId: "video_lectures",
         requireCaptions: true,
         tag: "lecture",
@@ -385,22 +385,22 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
       {
         id: "req_git_repo",
         kind: "git_repo",
-        minCount: 1,
-        maxCount: 4,
+        minCount: 4,
+        maxCount: 16,
         dimensionId: "code_corpus",
         tag: "repo",
       },
       {
         id: "req_exam_archive",
         kind: "readable_webpage",
-        minCount: 1,
-        maxCount: 4,
+        minCount: 3,
+        maxCount: 16,
         dimensionId: "exam_archive",
         minChars: 800,
         tag: "exam_archive",
       },
     ],
-    budget: { rounds: 4, minutes: 20, maxConcurrent: 4, maxCny: 12 },
+    budget: { rounds: 6, minutes: 60, maxConcurrent: 4, maxCny: 30 },
     deliverySchema: curriculumDeliverySchema(),
   };
   return validateSwarmContract(raw);
@@ -1495,7 +1495,7 @@ export class CurriculumSwarmService {
       const data = cr.data;
       const rawMaterials = Array.isArray(data.materials) ? data.materials : [];
       const parsedMaterials: MaterialItem[] = [];
-      for (let i = 0; i < Math.min(rawMaterials.length, 32); i += 1) {
+      for (let i = 0; i < Math.min(rawMaterials.length, 120); i += 1) {
         const entry = rawMaterials[i];
         if (!isRecord(entry)) continue;
         const item = parseMaterialFromDelivery(entry, i, cr, manifest);
@@ -1503,13 +1503,13 @@ export class CurriculumSwarmService {
       }
 
       const syllabi: SyllabusEntry[] = (Array.isArray(data.syllabi) ? data.syllabi : [])
-        .slice(0, 12)
+        .slice(0, 24)
         .filter(isRecord)
         .map((entry, index) => ({
           id: `S${index + 1}`,
           university: text(entry.university, 120),
           course: text(entry.course, 200),
-          modules: stringList(entry.modules, 16, 160),
+          modules: stringList(entry.modules, 20, 160),
           url: isHttpUrl(entry.url) ? text(entry.url, 800) : "",
         }))
         .filter((s) => s.course);
@@ -1528,14 +1528,14 @@ export class CurriculumSwarmService {
       const moduleAlignment: ModuleAlignmentItem[] = (
         Array.isArray(data.moduleAlignment) ? data.moduleAlignment : []
       )
-        .slice(0, 16)
+        .slice(0, 24)
         .filter(isRecord)
         .map((entry) => ({
           moduleTitle: text(entry.moduleTitle, 160),
           ...(entry.levelTag && ["L1", "L2", "L3"].includes(String(entry.levelTag))
             ? { levelTag: String(entry.levelTag) as Difficulty }
             : {}),
-          materialKeys: stringList(entry.materialKeys, 12, 60),
+          materialKeys: stringList(entry.materialKeys, 24, 60),
           ...(entry.notes ? { notes: text(entry.notes, 400) } : {}),
         }))
         .filter((m) => m.moduleTitle);
@@ -1543,7 +1543,7 @@ export class CurriculumSwarmService {
       const knownPitfalls: KnownPitfallItem[] = (
         Array.isArray(data.knownPitfalls) ? data.knownPitfalls : []
       )
-        .slice(0, 16)
+        .slice(0, 36)
         .filter(isRecord)
         .map((entry) => ({
           topic: text(entry.topic, 120),

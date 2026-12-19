@@ -13,7 +13,7 @@ import { noteToDossier } from "../src/dossier/service";
 import { KernelAuth } from "../src/kernel/auth";
 import { KernelService } from "../src/kernel/service";
 import { SwarmService } from "../src/swarm/service";
-import { SwarmDriver } from "../src/swarm/driver";
+import { MAX_ACTION_RETRIES, SwarmDriver } from "../src/swarm/driver";
 import { configureDocumentStore, storeDocument } from "../src/sensing/documents";
 import { configureArchiveStore } from "../src/swarm/archive";
 import { backfillOnce, settleAndFreeze } from "../src/swarm/delivery";
@@ -1421,12 +1421,14 @@ it("v2 瞬错有限退避重试，单队员失败不拖死整队", async () => {
     expect(await retryRows()).toHaveLength(1);
     await swarm.onTurnEnd(f.account, runId, "failed", "503");
     expect(await retryRows()).toHaveLength(1); // 有在途重试不重复入队
-    await f.admin.query(
-      "update swarm_action set state='done' where account_id=$1 and run_id=$2 and key like 'retry:%'",
-      [f.account, runId],
-    );
-    await swarm.onTurnEnd(f.account, runId, "failed", "503");
-    expect(await retryRows()).toHaveLength(2);
+    for (let nextAttempt = 2; nextAttempt <= MAX_ACTION_RETRIES; nextAttempt += 1) {
+      await f.admin.query(
+        "update swarm_action set state='done' where account_id=$1 and run_id=$2 and key like 'retry:%'",
+        [f.account, runId],
+      );
+      await swarm.onTurnEnd(f.account, runId, "failed", "503");
+      expect(await retryRows()).toHaveLength(nextAttempt);
+    }
     await f.admin.query(
       "update swarm_action set state='done' where account_id=$1 and run_id=$2 and key like 'retry:%'",
       [f.account, runId],
@@ -1435,7 +1437,7 @@ it("v2 瞬错有限退避重试，单队员失败不拖死整队", async () => {
     snap = await swarm.snapshot(f.account, runId);
     expect(snap.run.state).toBe("failed");
     expect(snap.run.stateReason).toContain("连续重试仍失败");
-    expect(await retryRows()).toHaveLength(2);
+    expect(await retryRows()).toHaveLength(MAX_ACTION_RETRIES);
     expect(submits).toHaveLength(0);
 
     // 单个队员失败只标它自己，运行和其余队员继续。
@@ -1696,8 +1698,8 @@ it("v2 核心动作致命失败/重试耗尽通过 onActionFailed 落终态，�
     const exhausted = await insertV2Run(f, { state: "running", round: 1, limitRounds: 4 });
     await f.admin.query(
       `insert into swarm_action(account_id,run_id,key,kind,payload,state,attempt)
-       values($1,$2,'advance:v1:r1','advance','{}'::jsonb,'pending',2)`,
-      [f.account, exhausted.runId],
+       values($1,$2,'advance:v1:r1','advance','{}'::jsonb,'pending',$3)`,
+      [f.account, exhausted.runId, MAX_ACTION_RETRIES],
     );
     const exhaustedDriver = new SwarmDriver({
       db: f.db,
@@ -2658,6 +2660,125 @@ it("第三批：收尾兜底抽取只发一次、预算拒绝走本地兜底", a
     );
     expect(budgetActions.rows.some((row) => row.key === "finish:freeze")).toBe(true);
     void budgetSwarm;
+  } finally {
+    await f.close();
+  }
+}, 120_000);
+
+it("v2 深研 discovery 达标后触发整案 Critic 审查门禁（防早停、禁自审、退回修订与通过收尾）", async () => {
+  const f = await kernelFixture();
+  try {
+    const { kernel } = fakeSwarmKernel();
+    const swarm = new SwarmService({
+      db: f.db,
+      kernel: kernel as never,
+      model: "deepseek-v4-flash",
+    });
+    const contract = v2Contract({
+      mode: "discovery",
+      targets: undefined,
+      coverageDimensions: [{ id: "original", label: "原件", minVerified: 1 }],
+      assetRequirements: [],
+      budget: { rounds: 6, minutes: 60, maxConcurrent: 4, maxCny: 30 },
+      deliverySchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["summary"],
+        properties: { summary: { type: "string" } },
+      },
+    });
+    const { runId } = await insertV2Run(f, {
+      round: 1,
+      limitRounds: 6,
+      limitMinutes: 60,
+      activeMs: 60_000,
+      contract,
+    });
+    await insertDualVerifiedClaim(f, swarm, runId, {
+      targetId: undefined,
+      dimensionIds: ["original"],
+      text: "核心材料原件已核实",
+    });
+
+    // 1) Round 1 已达标但未交草稿且无整案 Critic 审查 -> 不早停，切 cross 并要求交草稿+整案审查
+    await swarm.onTurnEnd(f.account, runId, "completed");
+    let snap = await swarm.snapshot(f.account, runId);
+    expect(snap.run.state).toBe("running");
+    expect(snap.run.round).toBe(2);
+    expect(snap.run.phase).toBe("cross");
+
+    // 2) 负责人提交第 1 版草稿；负责人不能自审
+    const claimRow = (
+      await f.admin.query(
+        "select id, version from swarm_claim where account_id=$1 and run_id=$2 limit 1",
+        [f.account, runId],
+      )
+    ).rows[0];
+    const d1 = await swarm.deliverContractResult(f.account, runId, {
+      data: { summary: "核心材料原件已核实" },
+      bindings: [
+        {
+          pointer: "/summary",
+          from: "claim.text",
+          targetId: null,
+          claimId: claimRow.id,
+          claimVersion: claimRow.version,
+        },
+      ],
+    });
+    expect(d1.accepted).toBe(true);
+    expect(d1.draftVersion).toBe(1);
+    await expect(
+      swarm.reviewDelivery(f.account, runId, {
+        member: "lead",
+        verdict: "approved",
+        summary: "自审",
+      }),
+    ).rejects.toMatchObject({ code: "REVIEWER_ROLE_REQUIRED" });
+
+    // 3) 独立 Critic 读整案草稿并退回修订 -> onTurnEnd 继续留在 running 进第 3 轮修订
+    const draftView = await swarm.queryResearch(f.account, runId, {
+      member: "critic",
+      include: "draft",
+    });
+    expect(draftView.mode).toBe("draft");
+    expect(draftView.draftVersion).toBe(1);
+    const rev1 = await swarm.reviewDelivery(f.account, runId, {
+      member: "critic",
+      verdict: "revise",
+      summary: "深度不足，缺代码仓与习题解析",
+      issues: [{ severity: "major", area: "广度缺口", detail: "缺回测代码仓", suggestion: "补充 vectorbt/backtrader" }],
+    });
+    expect(rev1.reviseCount).toBe(1);
+    expect(rev1.approvedLatest).toBe(false);
+    await swarm.onTurnEnd(f.account, runId, "completed");
+    snap = await swarm.snapshot(f.account, runId);
+    expect(snap.run.state).toBe("running");
+    expect(snap.run.round).toBe(3);
+
+    // 4) 负责人提交 v2 修订版，Critic 审过 approved -> onTurnEnd 正常转 finishing 收尾
+    const d2 = await swarm.deliverContractResult(f.account, runId, {
+      data: { summary: "核心材料原件已核实" },
+      bindings: [
+        {
+          pointer: "/summary",
+          from: "claim.text",
+          targetId: null,
+          claimId: claimRow.id,
+          claimVersion: claimRow.version,
+        },
+      ],
+    });
+    expect(d2.draftVersion).toBe(2);
+    const rev2 = await swarm.reviewDelivery(f.account, runId, {
+      member: "critic",
+      verdict: "approved",
+      summary: "已补齐全部缺口，结构自洽",
+    });
+    expect(rev2.approvedLatest).toBe(true);
+    await swarm.onTurnEnd(f.account, runId, "completed");
+    snap = await swarm.snapshot(f.account, runId);
+    expect(snap.run.state).toBe("finishing");
   } finally {
     await f.close();
   }

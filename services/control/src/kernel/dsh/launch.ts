@@ -443,7 +443,7 @@ export async function materializeLaunch(
             // 由 DSH 自己重发同一条请求，不用我们伪造一句「请重发」冒充用户说话。
             "    retryPolicy:",
             "      mode: normal",
-            "      maxRetries: 2",
+            "      maxRetries: 4",
             "      retryableCodes:",
             "        - EMPTY_RESPONSE",
             "        - RATE_LIMIT",

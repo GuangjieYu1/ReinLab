@@ -105,9 +105,9 @@ export async function cancelPendingActions(
 export type ErrorClass = "fatal" | "transient";
 
 const FATAL_STATUSES = new Set([401, 402, 403]);
-/** 每动作最多重试 2 次（首次失败后最多 2 次退避重试）。 */
-export const MAX_ACTION_RETRIES = 2;
-const RETRY_BACKOFF_MS = [2000, 4000] as const;
+/** 每动作最多重试 5 次（总退避约 2 分钟，扛住上游网关/模型瞬时抖动）。 */
+export const MAX_ACTION_RETRIES = 5;
+export const RETRY_BACKOFF_MS = [3_000, 8_000, 15_000, 30_000, 60_000] as const;
 const MAX_JITTER_MS = 500;
 
 type ErrorInfo = {
