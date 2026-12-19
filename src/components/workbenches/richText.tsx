@@ -73,7 +73,12 @@ export function RichBlocks({ text }: { text: string }) {
     }
     const para: string[] = [];
     while (i < lines.length && lines[i].trim() && !/^\s*\|/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !/^\s*([-*]|\d+[.)、])\s+/.test(lines[i])) para.push(lines[i++]);
-    out.push(<p key={k++}><RichText text={para.join('\n')} /></p>);
+    const joined = para.join('\n');
+    if (/!\[[^\]]*\]\(photo:[\w-]+\)/.test(joined)) {
+      out.push(<div key={k++} className="rt-p"><RichText text={joined} /></div>);
+    } else {
+      out.push(<p key={k++}><RichText text={joined} /></p>);
+    }
   }
   return <>{out}</>;
 }

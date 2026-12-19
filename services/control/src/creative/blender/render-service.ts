@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp, { type OverlayOptions } from 'sharp';
-import { fallbackClothColor, type Shot, type StageObstacle, type V3 } from '@reinlab/contracts';
+import { fallbackClothColor, type Shot, type StageObstacle, type V3, type WaypointInput } from '@reinlab/contracts';
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { appendEvents } from '../events';
@@ -30,7 +30,7 @@ const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RENDER_SHOT_PY = join(HERE, 'render_shot.py');
 
-export const RENDER_TIMEOUT_MS = 180_000;
+export const RENDER_TIMEOUT_MS = 300_000;
 export const MAX_RENDER_MP4_BYTES = 64 * 1024 * 1024;
 
 export type BlenderRenderDeps = {
@@ -127,8 +127,8 @@ export async function renderShotWithBlender(
   }
 
   const outputMode = input.output ?? 'video';
-  // 视频预演对齐 WebGL 预演档位（960x540 · 16fps · 4 samples，约 15–25s/镜）；单帧校验图保留 1280x720 · 16 samples
-  const fps = Math.max(12, Math.min(30, input.fps ?? (outputMode === 'video' ? 16 : 24)));
+  // 视频预演对齐 WebGL 预演档位（960x540 · 12fps · 4 samples，10s 长镜约 60–120s）；单帧校验图保留 1280x720 · 16 samples
+  const fps = Math.max(12, Math.min(30, input.fps ?? (outputMode === 'video' ? 12 : 24)));
   const width = Math.max(320, Math.min(1920, input.width ?? (outputMode === 'video' ? 960 : 1280)));
   const height = Math.max(180, Math.min(1080, input.height ?? (outputMode === 'video' ? 540 : 720)));
 
@@ -176,7 +176,7 @@ export async function renderShotWithBlender(
       color: [number, number, number];
       at: [number, number, number];
       to: [number, number, number] | null;
-      waypoints: V3[] | null;
+      waypoints: WaypointInput[] | null;
       facing: number;
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
@@ -374,7 +374,7 @@ export async function renderShotWithBlender(
       });
 
       if (execRes.timedOut) {
-        throw new ApiFailure('BLENDER_RENDER_TIMEOUT', 504, 'Blender 镜头渲染超过 180 秒超时，已终止。');
+        throw new ApiFailure('BLENDER_RENDER_TIMEOUT', 504, `Blender 镜头渲染超过 ${Math.round(RENDER_TIMEOUT_MS / 1000)} 秒超时，已终止。`);
       }
       const parsed = parseResultJson(execRes.stdout);
       if (execRes.exitCode !== 0 || !parsed || parsed.ok !== true) {
@@ -627,12 +627,13 @@ export type ShotContactSheetResult = {
   mime: 'image/jpeg';
   width: number;
   height: number;
+  warnings: string[];
 };
 
 /**
  * 零费快速三帧自检条（0% 起帧 / 50% 中段 / 100% 落帧）：
- * 单次 Blender 进程仅渲 3 帧 640×360 EEVEE（~2–4 秒），横向拼成 1920×388 标注图并落盘，
- * 供解语花视觉检查走位/机位是否穿模遮挡，也可直接展示在聊天里给作者看。
+ * 与正式 renderShotWithBlender 完全同源（同步识别 Kimodo ownsRootMotion 与公共库运镜，绝不“自检与预演两张皮”），
+ * 单次 Blender 进程仅渲 3 帧 640×360 EEVEE（~3 秒），横向拼成 1920×388 标注图落盘。
  */
 export async function renderShotContactSheet(
   deps: BlenderRenderDeps,
@@ -658,18 +659,48 @@ export async function renderShotContactSheet(
       throw new ApiFailure('BLENDER_SCENE_NOT_FOUND', 409, '该镜头所在地点还没有 Blender 3D 场景。');
     }
     const blendFile = await readImage(client, { account: input.account, fileId: bs.blendFileId });
+    const warnings: string[] = [];
     let vaultCamKeys: VaultCamKeyLike[] | null = null;
     if (shot.camera.vaultCameraId && deps.vaultRoot) {
       const camAsset = await getVaultAsset(client, { account: input.account, id: shot.camera.vaultCameraId }).catch(() => null);
       if (camAsset && camAsset.content.type === 'camera' && Array.isArray(camAsset.content.keys)) {
         vaultCamKeys = camAsset.content.keys as VaultCamKeyLike[];
+        if (shot.camera.followEntityId) {
+          warnings.push(`当前镜头仍绑定公共库运镜「${camAsset.name}」，会与跟随模式叠加；若只要跟随请将 camera.vaultCameraId 设为 "" 或 null。`);
+        }
       }
     }
-    const castEntries = shot.cast.map((member, idx) => {
+    const castEntries: {
+      entityId: string;
+      name: string;
+      heightM: number;
+      color: [number, number, number];
+      at: V3;
+      to: V3 | null;
+      waypoints: WaypointInput[] | null;
+      facing: number;
+      pose: 'stand' | 'sit' | 'walk';
+      ownsRootMotion: boolean;
+      kimodoGlbSrc?: string;
+    }[] = [];
+    for (let idx = 0; idx < shot.cast.length; idx += 1) {
+      const member = shot.cast[idx]!;
       const person = state.document.entities.find((e) => e.id === member.entityId);
       const heightM = person?.person?.body?.heightM ?? 1.68;
       const rgb = fallbackClothColor(member.entityId, idx);
-      return {
+      let ownsRootMotion = false;
+      let kimodoGlbSrc: string | undefined;
+      if (member.motionVaultId && deps.vaultRoot) {
+        const mAsset = await getVaultAsset(client, { account: input.account, id: member.motionVaultId }).catch(() => null);
+        if (mAsset && mAsset.content.type === 'motion' && mAsset.content.motion.engine === 'kimodo') {
+          ownsRootMotion = true;
+          kimodoGlbSrc = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
+          if (member.waypoints?.length || member.to) {
+            warnings.push(`人物「${person?.name ?? member.entityId}」仍绑定 Kimodo 动作「${mAsset.name}」（自带根位移，会忽略 waypoints/to）；若需沿多拐点长距离行走，请在 save_stage 里把该人物 motionVaultId 设为 "" 或 null。`);
+          }
+        }
+      }
+      castEntries.push({
         entityId: member.entityId,
         name: person?.name ?? `Actor_${idx + 1}`,
         heightM,
@@ -679,15 +710,17 @@ export async function renderShotContactSheet(
         waypoints: member.waypoints ?? null,
         facing: member.facing,
         pose: member.pose ?? 'stand',
-        ownsRootMotion: false,
-      };
-    });
+        ownsRootMotion,
+        ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
+      });
+    }
     return {
       shot,
       blendBytes: new Uint8Array(blendFile.bytes),
       vaultCamKeys,
       castEntries,
       stageObstacles: (bs.stageMeta?.obstacles ?? null) as StageObstacle[] | null,
+      warnings,
     };
   });
 
@@ -719,21 +752,33 @@ export async function renderShotContactSheet(
         frozen.stageObstacles,
       );
       const cameraFrames = pick3(fullCam);
-      const specCast = frozen.castEntries.map((c) => {
+      const specCast = [];
+      for (let i = 0; i < frozen.castEntries.length; i += 1) {
+        const c = frozen.castEntries[i]!;
+        let motion: Record<string, unknown> = { kind: 'mannequin' };
+        if (c.kimodoGlbSrc) {
+          const localGlb = join(workDir, `kimodo_${i}.glb`);
+          try {
+            await copyFile(c.kimodoGlbSrc, localGlb);
+            motion = { kind: 'kimodo', glbPath: localGlb };
+          } catch {
+            motion = { kind: 'mannequin' };
+          }
+        }
         const fullDoll = sampleDollFrames(
           { at: c.at, to: c.to, waypoints: c.waypoints, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
           frozen.shot.durationSec,
           16,
         );
-        return {
+        specCast.push({
           name: c.name,
           heightM: c.heightM,
           color: c.color,
           pose: c.pose,
-          motion: { kind: 'mannequin' },
+          motion,
           frames: pick3(fullDoll),
-        };
-      });
+        });
+      }
 
       await writeFile(
         specPath,
@@ -810,5 +855,6 @@ export async function renderShotContactSheet(
     mime: 'image/jpeg',
     width: outW,
     height: outH,
+    warnings: frozen.warnings,
   };
 }

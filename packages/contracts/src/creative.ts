@@ -988,7 +988,22 @@ export type StageMeta = {
   obstacles: StageObstacle[];
   landmarks: StageLandmark[];
   source: 'llm' | 'auto_bounds';
+  /** 切顶正交俯视平面图（带 2m 坐标网格与地标标号）文件 ID。 */
+  mapFileId?: string | null;
+  /** 视觉模型读俯视图总结出的安全走廊与主展区文字导览（缓存，避免重复读图）。 */
+  mapSummary?: string | null;
 };
+
+/** 走位停驻/看展点：既支持纯坐标 V3，也支持带停顿秒数与注视点（看展品）的对象。 */
+export type WaypointStop = {
+  at: V3;
+  /** 走到此点时转头看向的目标位置（Three.js [x, y, z] 米，如某座展台/展柜）。 */
+  lookAt?: V3 | null;
+  /** 在此点停留观看的秒数（默认 0，建议 0.8–2.0s）。 */
+  pauseSec?: number | null;
+};
+
+export type WaypointInput = V3 | WaypointStop;
 
 export type BlenderSceneMeta = {
   blendFileId: string;
@@ -1087,8 +1102,8 @@ export type Shot = {
     facing: number;
     pose: 'stand' | 'sit' | 'walk';
     to?: V3 | null;
-    /** 多点平滑走位拐点（含起终点或中间拐点，Three.js [x, y, z] 米）；有 waypoints 时优先沿曲线走，支持自然绕拐角。 */
-    waypoints?: V3[] | null;
+    /** 多点平滑走位拐点（支持纯 V3 或带停顿/看展点的 WaypointStop）；有 waypoints 时优先沿曲线走并在停驻点转头观看。 */
+    waypoints?: WaypointInput[] | null;
     /** 公共库动作；缺键是旧数据，null 是显式解绑。 */
     motionVaultId?: string | null;
     /** 45：公共库人物参考图覆盖；UUID = 指定 04 人物，'none' = 明确不传，null/缺省 = 自动（01 立绘 → 04 钉入同名人物）。 */

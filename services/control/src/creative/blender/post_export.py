@@ -858,6 +858,107 @@ def extract_stage_meta(scene, hero_min, hero_max, space_type="outdoor"):
     }
 
 
+def render_topdown_floorplan(scene, hero_min, hero_max, out_jpg, space_type="indoor"):
+    """快速渲染一张切顶正交俯视平面图（960×720, 2 samples, ~1s），返回 Three.js 精确坐标映射参数。"""
+    dx = max(4.0, hero_max[0] - hero_min[0])
+    dy = max(4.0, hero_max[1] - hero_min[1])
+    dz = max(2.0, hero_max[2] - hero_min[2])
+    cx = (hero_min[0] + hero_max[0]) * 0.5
+    cy = (hero_min[1] + hero_max[1]) * 0.5
+
+    W, H = 960, 720
+    aspect = float(W) / float(H)
+    ortho_scale = max(dx, dy * aspect) * 1.12
+
+    cam_data = bpy.data.cameras.new("__REINLAB_TOPDOWN_CAM__")
+    cam_data.type = "ORTHO"
+    cam_data.sensor_fit = "HORIZONTAL"
+    cam_data.ortho_scale = ortho_scale
+    cam_data.clip_start = 0.1
+    cam_data.clip_end = max(500.0, dz * 20.0)
+    cam_obj = bpy.data.objects.new("__REINLAB_TOPDOWN_CAM__", cam_data)
+    scene.collection.objects.link(cam_obj)
+    cam_obj.location = Vector((cx, cy, hero_max[2] + max(40.0, dz * 2.5)))
+    cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+
+    prev_cam = scene.camera
+    prev_world = scene.world
+    hidden_ceil = []
+    temp_world = None
+    try:
+        # 室内自动隐藏屋顶/天花封盖，让地面走廊与展台一览无余
+        if space_type == "indoor":
+            ceil_cut = hero_min[2] + dz * 0.68
+            keep_tokens = ("ptero", "dino", "trex", "fossil", "skeleton", "exhibit", "wing", "ship", "boat", "船", "展品", "展柜", "展台")
+            ceil_tokens = ("ceil", "roof", "canopy", "soffit", "顶", "天花", "屋面", "穹顶", "肋梁", "吊顶")
+            for o in scene.objects:
+                if o.type != "MESH" or o.hide_render or o.name.startswith("__REINLAB_"):
+                    continue
+                low = o.name.lower()
+                if any(k in low for k in keep_tokens):
+                    continue
+                pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+                oz_min = min(p.z for p in pts)
+                oz_max = max(p.z for p in pts)
+                ox_span = max(p.x for p in pts) - min(p.x for p in pts)
+                oy_span = max(p.y for p in pts) - min(p.y for p in pts)
+                is_top_shell = oz_min >= ceil_cut or (
+                    any(k in low for k in ceil_tokens)
+                    and oz_max >= ceil_cut
+                    and max(ox_span, oy_span) > min(dx, dy) * 0.3
+                )
+                if is_top_shell:
+                    o.hide_render = True
+                    hidden_ceil.append(o)
+
+        # 俯视图临时补中性环境光，防止暗展厅看不清通道边界
+        temp_world = bpy.data.worlds.new("__REINLAB_TOPDOWN_WORLD__")
+        temp_world.use_nodes = True
+        bg = temp_world.node_tree.nodes.get("Background")
+        if bg:
+            bg.inputs[0].default_value = (0.52, 0.55, 0.60, 1.0)
+            bg.inputs[1].default_value = 0.85
+        scene.world = temp_world
+
+        scene.camera = cam_obj
+        scene.render.engine = pick_eevee_engine()
+        scene.render.resolution_x = W
+        scene.render.resolution_y = H
+        scene.render.resolution_percentage = 100
+        scene.render.film_transparent = False
+        scene.render.image_settings.file_format = "JPEG"
+        scene.render.image_settings.quality = 85
+        scene.render.filepath = out_jpg
+        if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = 2
+        bpy.ops.render.render(write_still=True)
+
+        return {
+            "width": W,
+            "height": H,
+            "centerThree": [round(float(cx), 3), round(float(-cy), 3)],
+            "viewW": round(float(ortho_scale), 3),
+            "viewH": round(float(ortho_scale / aspect), 3),
+        }
+    except Exception:
+        return None
+    finally:
+        scene.camera = prev_cam
+        scene.world = prev_world
+        for o in hidden_ceil:
+            o.hide_render = False
+        try:
+            bpy.data.objects.remove(cam_obj, do_unlink=True)
+            bpy.data.cameras.remove(cam_data, do_unlink=True)
+        except Exception:
+            pass
+        if temp_world is not None:
+            try:
+                bpy.data.worlds.remove(temp_world, do_unlink=True)
+            except Exception:
+                pass
+
+
 def main():
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
@@ -874,7 +975,14 @@ def main():
         hero_min, hero_max = hero_focus_bounds(scene, min_b, max_b)
         bounds_three = bounds_to_three(hero_min, hero_max)
         stage_meta = extract_stage_meta(scene, hero_min, hero_max, space_type=args.space_type)
-        print("__REINLAB_RESULT__" + json.dumps({"ok": True, "bounds": bounds_three, "stageMeta": stage_meta}, ensure_ascii=False))
+        topdown_path = os.path.join(args.out_dir, "topdown.jpg")
+        topdown_meta = render_topdown_floorplan(scene, hero_min, hero_max, topdown_path, space_type=args.space_type)
+        print("__REINLAB_RESULT__" + json.dumps({
+            "ok": True,
+            "bounds": bounds_three,
+            "stageMeta": stage_meta,
+            "topdownMeta": topdown_meta,
+        }, ensure_ascii=False))
         return
 
     if args.mode == "create":

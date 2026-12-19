@@ -160,7 +160,7 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。
 - 共创节奏与成本直觉（由你自主判断，不设死板步骤）：手上的工具天然有成本阶梯——文字/设定/小说（零费秒出）→ 单张画风/概念试画（generate_concept_preview，约 ¥0.2–0.3）与人物立绘（generate_portrait）→ Blender 3D 建景与零费预演 → Seedance 视频出片（¥2.5–5+）。作者抛来新脑洞（如剧情转折、奇幻画面）或吐槽画风不对时，优先用最轻的方式先对焦（比如先写一段小说描写、或顺手提议出一张低成本试画看感觉，满意后再顺势往建景和拍视频推进）；回复里可用 ![画面说明](photo:<fileId>) 把刚生成的试画直接贴出来给作者看。任何拿不准的地方（想要什么画风、情绪、视角，或要不要进入下一步花钱），直接自然地问作者，不要替作者硬拍板。
-- 3D 空间走位、运镜套用与视觉自检（按需自由组合）：要让人物拐弯走且不穿模时，可先用 read_stage_space 看当前场地的可通行区、刚体障碍（rigid）与地标坐标，再在 save_stage 里设 cast[].autoAvoid=true（或手动给 waypoints 拐点）并配 camera.followMode="chase"（拐弯跟拍，相机自动防穿墙）；作者提到套用 04 拆解过的参考镜头（如「把昨天拆的诺兰镜头用在这里」）时，用 retarget_reference_shot 自动按当前房间大小和刚体障碍缩放重映射；调好镜头不确定有没有穿模或遮挡时，用 preview_shot_frames 零费快渲 0%/50%/100% 三帧自检条亲眼确认后再微调或展示给作者。`,
+- 3D 空间走位、运镜套用与视觉自检（按需自由组合）：要排 3D 走位与机位时，直接调 read_stage_space（会给出带米制网格的切顶俯视平面图、畅通走廊坐标、刚体障碍与地标），不要用慢速全页 look 去翻 3D 场景。排长距离绕障走位时在 save_stage 里写 cast[].waypoints（支持纯坐标 [x,0,z]，也支持带看展停顿的对象 { at:[x,0,z], lookAt:[展品x,1.4,展品z], pauseSec:1.2 } 让主角走到每个展点停下转头看展品）或设 autoAvoid=true，并配 camera.followMode="chase"（拐弯与看展同步跟拍，机位高度优先自然人眼电影感 eye.y≈1.55–1.75m、target.y≈1.35–1.45m，不要动辄拉到 2.5m 以上监控式俯拍）；更新已有镜头时保留原中文 action 描述（不改就别传 action）。套用 04 拆解镜头用 retarget_reference_shot；改完用 preview_shot_frames 零费快渲三帧自检（一般 1–3 轮微调即可收口，不要陷入几十轮重复微调），满意后再重录 3D 预演。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -879,8 +879,8 @@ const TOOL_SAVE_STAGE: ToolDef = {
                 eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
                 target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
                 end: {
-                  type: ['object', 'null'] as unknown as string,
-                  description: '可选：落幅机位 { eye, target }，用于从起幅平缓运镜到落幅；null 清空',
+                  type: 'object',
+                  description: '可选：落幅机位 { eye, target }，用于从起幅平缓运镜到落幅；传空对象 {} 清空落幅',
                   properties: {
                     eye: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
                     target: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
@@ -888,10 +888,10 @@ const TOOL_SAVE_STAGE: ToolDef = {
                   additionalProperties: false,
                 },
                 fov: { type: 'number' },
-                vaultCameraId: { type: ['string', 'null'] as unknown as string },
-                followEntityId: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物 entityId；null 取消跟随' },
-                followName: { type: ['string', 'null'] as unknown as string, description: '镜头跟随的人物名（没给 followEntityId 时按名字解析）' },
-                followMode: { type: ['string', 'null'] as unknown as string, description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人；chase = 拐弯跟拍（随人物转弯平滑跟随）' },
+                vaultCameraId: { type: 'string', description: '公共库运镜 vaultId；传 "" 或 "none" 解绑' },
+                followEntityId: { type: 'string', description: '镜头跟随的人物 entityId；传 "" 解绑' },
+                followName: { type: 'string', description: '镜头跟随的人物名（没给 followEntityId 时按名字解析）' },
+                followMode: { type: 'string', description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人；chase = 拐弯跟拍（随人物转弯与看展平滑跟随）；传 "" 清除' },
               },
               additionalProperties: false,
             },
@@ -903,16 +903,25 @@ const TOOL_SAVE_STAGE: ToolDef = {
                   entityId: { type: 'string' },
                   name: { type: 'string', description: '人物名；没给 entityId 时按名字解析' },
                   at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '人物脚下位置 [x,z] 或 [x,y,z]' },
-                  to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3 },
+                  to: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '终点坐标 [x,z] 或 [x,y,z]；传空数组 [] 清空走位' },
                   waypoints: {
-                    type: ['array', 'null'] as unknown as string,
-                    description: '可选：中间拐点坐标数组 [[x,z], ...] 或 [[x,y,z], ...]，人物将沿 at→waypoints→to 平滑拐弯行走；null 清空',
-                    items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3 },
+                    type: 'array',
+                    description: '可选：中间拐点/看展停驻点数组，每项为 { at:[x,0,z], lookAt?:[展品x,1.4,展品z], pauseSec?:1.2 }（走到该点停顿并转头观看展品）；传空数组 [] 清空',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '停驻/拐点地面坐标 [x,0,z]' },
+                        lookAt: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 3, description: '可选：在此点转头看向的展品坐标 [x,1.4,z]' },
+                        pauseSec: { type: 'number', description: '可选：停顿观看秒数（建议 0.8–1.5）' },
+                      },
+                      required: ['at'],
+                      additionalProperties: false,
+                    },
                   },
                   autoAvoid: { type: 'boolean', description: 'true 时自动根据场地的刚体障碍（stageMeta）在 at→to 之间规划避障拐点 waypoints' },
                   facing: { type: 'number' },
                   pose: { type: 'string', enum: ['stand', 'sit', 'walk'] },
-                  motionVaultId: { type: ['string', 'null'] as unknown as string },
+                  motionVaultId: { type: 'string', description: '公共库动作 vaultId；传 "" 或 "none" 解绑' },
                 },
                 additionalProperties: false,
               },

@@ -115,4 +115,28 @@ describe('stage-nav & blender chase/waypoints', () => {
     expect(finalCamThree[0]).toBeCloseTo(1, 0);
     expect(finalCamThree[2]).toBeCloseTo(0, 0);
   });
+
+  it('sampleWaypointPose pauses at WaypointStop and turns toward lookAt exhibit before continuing', () => {
+    // 从西 (-4,0,0) 走到东 (+4,0,0)，在中点 (0,0,0) 停顿 2 秒转头看向北侧展台 (0, 1.4, -3)（朝向 0°）
+    const doll = {
+      at: [-4, 0, 0] as V3,
+      waypoints: [{ at: [0, 0, 0] as V3, lookAt: [0, 1.4, -3] as V3, pauseSec: 2.0 }],
+      to: [4, 0, 0] as V3,
+      facing: 90,
+      ownsRootMotion: false,
+    };
+    const pWalk1 = sampleWaypointPose(doll, 0.15, 10);
+    expect(pWalk1.walking).toBe(true);
+    expect(Math.abs(pWalk1.yawDeg - 90)).toBeLessThan(10); // 向东走 (+X = 90°)
+
+    const pPause = sampleWaypointPose(doll, 0.46, 10);
+    expect(pPause.walking).toBe(false);
+    expect(pPause.pos[0]).toBeCloseTo(0, 1);
+    expect(Math.abs(pPause.yawDeg)).toBeLessThan(12); // 停下时转头看北侧展品 (-Z = 0°)
+
+    const pWalk2 = sampleWaypointPose(doll, 0.75, 10);
+    expect(pWalk2.walking).toBe(true);
+    expect(pWalk2.pos[0]).toBeGreaterThan(0.5);
+    expect(Math.abs(pWalk2.yawDeg - 90)).toBeLessThan(15); // 继续向东走
+  });
 });

@@ -14,7 +14,7 @@ import type { BlenderStatus } from '@reinlab/contracts';
 const execFileAsync = promisify(execFile);
 
 let cached: { at: number; bin: string | null; status: BlenderStatus } | null = null;
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 300_000;
 
 export function clearBlenderProbeCache(): void {
   cached = null;
@@ -81,13 +81,13 @@ export async function probeBlender(force = false): Promise<{ bin: string | null;
       canRender: false,
       reason: '本机未检测到 Blender（可安装 Blender 或设置 REINLAB_BLENDER_BIN）。旧白模与已有代理不受影响。',
     };
-    cached = { at: Date.now(), bin: null, status };
+    // 不缓存瞬时探测失败，避免 GPU 繁忙刚超时后 60 秒内所有渲染都被假失败拦截
     return { bin: null, status };
   }
 
   try {
     const { stdout: verOut } = await execFileAsync(bin, ['--version'], {
-      timeout: 8000,
+      timeout: 15_000,
       env: cleanBlenderEnv('/tmp'),
     });
     const verMatch = /Blender\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)/i.exec(verOut);
@@ -104,7 +104,7 @@ export async function probeBlender(force = false): Promise<{ bin: string | null;
     const { stdout: capOut } = await execFileAsync(
       bin,
       ['--background', '--factory-startup', '--disable-autoexec', '--python-expr', probeExpr],
-      { timeout: 15_000, env: cleanBlenderEnv('/tmp') },
+      { timeout: 25_000, env: cleanBlenderEnv('/tmp') },
     );
     const markerLine = capOut
       .split(/\r?\n/)
@@ -167,7 +167,7 @@ export async function probeBlender(force = false): Promise<{ bin: string | null;
       canRender: false,
       reason: `Blender 探测失败：${String((err as Error)?.message ?? err).slice(0, 160)}`,
     };
-    cached = { at: Date.now(), bin: null, status };
+    // 不缓存瞬时探测失败，避免 GPU 繁忙刚超时后 60 秒内所有渲染都被假失败拦截
     return { bin: null, status };
   }
 }

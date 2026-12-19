@@ -11,6 +11,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
 import type { BlenderSceneBounds, StageMeta, V3 } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
 import { validateBlenderScript } from './guard';
@@ -405,16 +406,126 @@ function parseStageMeta(raw: unknown): StageMeta | null {
     obstacles,
     landmarks,
     source: obj.source === 'llm' ? 'llm' : 'auto_bounds',
+    ...(typeof obj.mapFileId === 'string' && obj.mapFileId.trim() ? { mapFileId: obj.mapFileId.trim() } : {}),
+    ...(typeof obj.mapSummary === 'string' && obj.mapSummary.trim() ? { mapSummary: obj.mapSummary.trim() } : {}),
   };
 }
 
-/** 从已有 .blend 文件快速提取 stageMeta 与 bounds（<1 秒，不重导 GLB 也不渲染）。 */
+type TopdownMeta = {
+  width: number;
+  height: number;
+  centerThree: [number, number];
+  viewW: number;
+  viewH: number;
+};
+
+/** 在 Blender 切顶俯视图上叠加 Three.js 米制 2m/4m 网格、四向方位与地标编号。 */
+async function annotateTopdownFloorplan(
+  rawJpeg: Buffer,
+  meta: TopdownMeta,
+  stageMeta: StageMeta | null,
+): Promise<Buffer> {
+  const W = meta.width;
+  const H = meta.height;
+  const [cx, cz] = meta.centerThree;
+  const minX = cx - meta.viewW / 2;
+  const maxX = cx + meta.viewW / 2;
+  const minZ = cz - meta.viewH / 2;
+  const maxZ = cz + meta.viewH / 2;
+  const toPx = (x: number) => ((x - minX) / meta.viewW) * W;
+  const toPy = (z: number) => ((z - minZ) / meta.viewH) * H;
+  const step = meta.viewW > 40 ? 4 : meta.viewW > 18 ? 2 : 1;
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const lines: string[] = [];
+  for (let x = Math.ceil(minX / step) * step; x <= maxX; x += step) {
+    const px = toPx(x).toFixed(1);
+    const isAxis = Math.abs(x) < 1e-4;
+    lines.push(
+      `<line x1="${px}" y1="0" x2="${px}" y2="${H}" stroke="${isAxis ? 'rgba(255,180,70,0.65)' : 'rgba(255,255,255,0.28)'}" stroke-width="${isAxis ? 1.5 : 1}" />`,
+    );
+    lines.push(
+      `<text x="${Number(px) + 3}" y="16" fill="#fef08a" font-family="Menlo,monospace" font-size="12" font-weight="700">X=${x}</text>`,
+      `<text x="${Number(px) + 3}" y="${H - 6}" fill="#fef08a" font-family="Menlo,monospace" font-size="12" font-weight="700">X=${x}</text>`,
+    );
+  }
+  for (let z = Math.ceil(minZ / step) * step; z <= maxZ; z += step) {
+    const py = toPy(z).toFixed(1);
+    const isAxis = Math.abs(z) < 1e-4;
+    lines.push(
+      `<line x1="0" y1="${py}" x2="${W}" y2="${py}" stroke="${isAxis ? 'rgba(255,180,70,0.65)' : 'rgba(255,255,255,0.28)'}" stroke-width="${isAxis ? 1.5 : 1}" />`,
+    );
+    lines.push(
+      `<text x="6" y="${Number(py) - 3}" fill="#93c5fd" font-family="Menlo,monospace" font-size="12" font-weight="700">Z=${z}</text>`,
+      `<text x="${W - 56}" y="${Number(py) - 3}" fill="#93c5fd" font-family="Menlo,monospace" font-size="12" font-weight="700">Z=${z}</text>`,
+    );
+  }
+  // 标注主要刚体障碍轮廓（半透明红虚线）+ 地标编号（橙圆点）
+  const rigid = (stageMeta?.obstacles ?? []).filter((o) => o.physics === 'rigid').slice(0, 20);
+  for (const o of rigid) {
+    const x1 = toPx(o.min[0]);
+    const x2 = toPx(o.max[0]);
+    const y1 = toPy(o.min[2]);
+    const y2 = toPy(o.max[2]);
+    const rw = Math.max(2, x2 - x1);
+    const rh = Math.max(2, y2 - y1);
+    lines.push(
+      `<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="rgba(239,68,68,0.12)" stroke="rgba(248,113,113,0.75)" stroke-width="1.2" stroke-dasharray="4,3" />`,
+    );
+  }
+  const landmarks = (stageMeta?.landmarks ?? []).slice(0, 12);
+  landmarks.forEach((l, idx) => {
+    const px = toPx(l.at[0]);
+    const py = toPy(l.at[2]);
+    if (px < 10 || px > W - 10 || py < 10 || py > H - 10) return;
+    lines.push(
+      `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="10" fill="#f97316" stroke="#ffffff" stroke-width="1.5" />`,
+      `<text x="${px.toFixed(1)}" y="${(py + 4).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-family="Menlo,sans-serif" font-size="11" font-weight="700">${idx + 1}</text>`,
+    );
+  });
+  // 四向方位标 + 网格说明
+  lines.push(
+    `<rect x="${W / 2 - 70}" y="22" width="140" height="22" rx="4" fill="rgba(15,23,42,0.8)" />`,
+    `<text x="${W / 2}" y="37" text-anchor="middle" fill="#f8fafc" font-family="PingFang SC,sans-serif" font-size="12" font-weight="700">北 (-Z) · 网格 ${step}m</text>`,
+    `<rect x="${W / 2 - 42}" y="${H - 42}" width="84" height="20" rx="4" fill="rgba(15,23,42,0.8)" />`,
+    `<text x="${W / 2}" y="${H - 28}" text-anchor="middle" fill="#f8fafc" font-family="PingFang SC,sans-serif" font-size="12" font-weight="700">南 (+Z)</text>`,
+    `<rect x="8" y="${H / 2 - 11}" width="56" height="22" rx="4" fill="rgba(15,23,42,0.8)" />`,
+    `<text x="36" y="${H / 2 + 4}" text-anchor="middle" fill="#f8fafc" font-family="PingFang SC,sans-serif" font-size="12" font-weight="700">西 (-X)</text>`,
+    `<rect x="${W - 64}" y="${H / 2 - 11}" width="56" height="22" rx="4" fill="rgba(15,23,42,0.8)" />`,
+    `<text x="${W - 36}" y="${H / 2 + 4}" text-anchor="middle" fill="#f8fafc" font-family="PingFang SC,sans-serif" font-size="12" font-weight="700">东 (+X)</text>`,
+  );
+  const svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${lines.join('')}</svg>`;
+  const annotated = await sharp(rawJpeg, { failOn: 'none' })
+    .composite([{ input: Buffer.from(svg), left: 0, top: 0 }])
+    .jpeg({ quality: 86 })
+    .toBuffer();
+
+  if (!landmarks.length) return annotated;
+  const legendH = 26 + Math.ceil(landmarks.length / 3) * 18;
+  let lsvg = `<svg width="${W}" height="${H + legendH}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0f172a"/>`;
+  lsvg += `<text x="12" y="${H + 18}" fill="#94a3b8" font-family="PingFang SC,sans-serif" font-size="12" font-weight="600">红虚框=刚体障碍（勿穿行）｜橙点地标（Three.js [x,z] 米）：</text>`;
+  landmarks.forEach((l, idx) => {
+    const col = idx % 3;
+    const row = Math.floor(idx / 3);
+    const lx = 12 + col * 316;
+    const ly = H + 36 + row * 18;
+    const label = `${idx + 1}. ${l.name.slice(0, 16)} (${l.at[0]}, ${l.at[2]})`;
+    lsvg += `<text x="${lx}" y="${ly}" fill="#f8fafc" font-family="PingFang SC,Menlo,sans-serif" font-size="11">${esc(label)}</text>`;
+  });
+  lsvg += '</svg>';
+  return sharp(Buffer.from(lsvg))
+    .composite([{ input: annotated, left: 0, top: 0 }])
+    .jpeg({ quality: 86 })
+    .toBuffer();
+}
+
+/** 从已有 .blend 文件快速提取 stageMeta、bounds 与带坐标网格的切顶俯视图（~2 秒，不重导 GLB）。 */
 export async function extractBlendStageMeta(
   blendBytes: Uint8Array,
   spaceType: ResolvedSpaceType = 'indoor',
-): Promise<{ stageMeta: StageMeta | null; bounds: { min: V3; max: V3 } | null }> {
+): Promise<{ stageMeta: StageMeta | null; bounds: { min: V3; max: V3 } | null; topdownMapJpeg: Buffer | null }> {
   const { bin, status } = await probeBlender();
-  if (!bin || !status.available) return { stageMeta: null, bounds: null };
+  if (!bin || !status.available) return { stageMeta: null, bounds: null, topdownMapJpeg: null };
   return enqueueBlenderJob(async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-meta-'));
     try {
@@ -427,21 +538,36 @@ export async function extractBlendStageMeta(
         driverScript: POST_EXPORT_PY,
         driverArgs: ['--mode', 'extract_meta', '--base-blend', basePath, '--out-dir', outDir, '--space-type', spaceType],
         workDir,
-        timeoutMs: 30_000,
+        timeoutMs: 45_000,
       });
       const marker = '__REINLAB_RESULT__';
       const line = result.stdout.split(/\r?\n/).reverse().find((l) => l.startsWith(marker));
-      if (!line) return { stageMeta: null, bounds: null };
-      const parsed = JSON.parse(line.slice(marker.length)) as { ok?: boolean; stageMeta?: unknown; bounds?: unknown };
-      if (!parsed.ok) return { stageMeta: null, bounds: null };
+      if (!line) return { stageMeta: null, bounds: null, topdownMapJpeg: null };
+      const parsed = JSON.parse(line.slice(marker.length)) as {
+        ok?: boolean;
+        stageMeta?: unknown;
+        bounds?: unknown;
+        topdownMeta?: TopdownMeta | null;
+      };
+      if (!parsed.ok) return { stageMeta: null, bounds: null, topdownMapJpeg: null };
       const b = parsed.bounds as { min?: unknown; max?: unknown } | undefined;
       const bounds =
         b && Array.isArray(b.min) && b.min.length === 3 && Array.isArray(b.max) && b.max.length === 3
           ? { min: [Number(b.min[0]), Number(b.min[1]), Number(b.min[2])] as V3, max: [Number(b.max[0]), Number(b.max[1]), Number(b.max[2])] as V3 }
           : null;
-      return { stageMeta: parseStageMeta(parsed.stageMeta), bounds };
+      const stageMeta = parseStageMeta(parsed.stageMeta);
+      let topdownMapJpeg: Buffer | null = null;
+      if (parsed.topdownMeta) {
+        try {
+          const raw = await readFile(join(outDir, 'topdown.jpg'));
+          topdownMapJpeg = await annotateTopdownFloorplan(raw, parsed.topdownMeta, stageMeta);
+        } catch {
+          topdownMapJpeg = null;
+        }
+      }
+      return { stageMeta, bounds, topdownMapJpeg };
     } catch {
-      return { stageMeta: null, bounds: null };
+      return { stageMeta: null, bounds: null, topdownMapJpeg: null };
     } finally {
       await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
     }

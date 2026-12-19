@@ -1834,52 +1834,106 @@ async function ensurePlaceStageMeta(
   ctx: CompanionToolContext,
   world: Awaited<ReturnType<typeof loadWorld>>,
   place: NonNullable<Awaited<ReturnType<typeof resolveStagePlace>>>,
+  opts: { needMap?: boolean } = {},
 ): Promise<{
   stageMeta: StageMeta | null;
   bounds: { min: V3; max: V3 } | null;
   room: { outline: [number, number][]; height: number } | null;
   extractedNow: boolean;
+  topdownBase64: string | null;
 }> {
   const placeDetail = place.place;
   if (!placeDetail) {
-    return { stageMeta: null, bounds: null, room: null, extractedNow: false };
+    return { stageMeta: null, bounds: null, room: null, extractedNow: false, topdownBase64: null };
   }
   const bs = placeDetail.blenderScene ?? null;
   const room = placeDetail.room ?? null;
   if (!bs) {
-    return { stageMeta: null, bounds: null, room, extractedNow: false };
+    return { stageMeta: null, bounds: null, room, extractedNow: false, topdownBase64: null };
   }
-  if (bs.stageMeta) {
-    return { stageMeta: bs.stageMeta, bounds: bs.bounds ?? null, room, extractedNow: false };
+  const hasMap = Boolean(bs.stageMeta?.mapFileId);
+  if (bs.stageMeta && (!opts.needMap || hasMap)) {
+    let topdownBase64: string | null = null;
+    if (opts.needMap && bs.stageMeta.mapFileId) {
+      try {
+        const img = await readImage(ctx.client, { account: ctx.account, fileId: bs.stageMeta.mapFileId });
+        topdownBase64 = img.bytes.toString('base64');
+      } catch {
+        topdownBase64 = null;
+      }
+    }
+    return { stageMeta: bs.stageMeta, bounds: bs.bounds ?? null, room, extractedNow: false, topdownBase64 };
   }
   try {
     const file = await readImage(ctx.client, { account: ctx.account, fileId: bs.blendFileId });
     const spaceType =
       room || /展厅|大厅|馆内|室内|序厅|走廊|教室|书房|卧室|客厅|餐厅/.test(place.name) ? 'indoor' : 'outdoor';
     const extracted = await extractBlendStageMeta(new Uint8Array(file.bytes), spaceType);
-    if (extracted.stageMeta) {
+    const baseMeta = extracted.stageMeta ?? bs.stageMeta ?? null;
+    if (baseMeta) {
+      let mapFileId = baseMeta.mapFileId ?? null;
+      let mapSummary = baseMeta.mapSummary ?? null;
+      let topdownBase64: string | null = null;
+      if (extracted.topdownMapJpeg) {
+        topdownBase64 = extracted.topdownMapJpeg.toString('base64');
+        const saved = await saveImage(ctx.client, {
+          account: ctx.account,
+          dossier: ctx.dossier,
+          bytes: new Uint8Array(extracted.topdownMapJpeg),
+          mime: 'image/jpeg',
+          width: 960,
+          height: 820,
+        }).catch(() => null);
+        if (saved) mapFileId = saved.fileId;
+        if (!mapSummary && ctx.vault.vision) {
+          try {
+            const vis = await visionChat(ctx.vault.vision, {
+              content: [
+                {
+                  type: 'text',
+                  text: `这是一张带米制坐标网格（X 东西向、Z 南北向，单位米，红虚框=刚体展台/墙柱，橙色圆点=地标编号）的「${place.name}」切顶俯视平面图。请用 4–6 行极简中文直接给出可供导演排人物长走位的空间导览：1) 哪几条地面走廊完全畅通、大致 X/Z 坐标范围（避开红框与展台）；2) 沿走廊从一端到另一端依次能看到哪几个核心展品/展柜（标出展品名与大约 [x, z] 坐标，供人物停驻 lookAt）；3) 推荐的一条不穿模从头走到尾的安全走位坐标序列（3–5 个关键坐标点）。只读图上清晰可见的走廊与刻度，绝不编造。`,
+                },
+                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${topdownBase64}` } },
+              ],
+              maxTokens: 420,
+              temperature: 0.1,
+              timeoutMs: 35_000,
+              noThink: true,
+            });
+            if (vis.text.trim()) mapSummary = vis.text.trim();
+          } catch {
+            // 视觉读平面图可选
+          }
+        }
+      }
+      const nextMeta: StageMeta = {
+        ...baseMeta,
+        ...(mapFileId ? { mapFileId } : {}),
+        ...(mapSummary ? { mapSummary } : {}),
+      };
       const nextBs = {
         ...bs,
         ...(extracted.bounds ? { bounds: extracted.bounds } : {}),
-        stageMeta: extracted.stageMeta,
+        stageMeta: nextMeta,
       };
       await applyBatch(ctx.client, ctx.account, ctx.dossier, {
         baseRevision: world.revision,
         actor: 'agent',
-        note: `自动提取 ${place.name} 的可通行区与物理障碍元数据`,
+        note: `自动提取 ${place.name} 的俯视网格图与物理障碍元数据`,
         ops: [{ op: 'entity.update', id: place.id, patch: { place: { ...placeDetail, blenderScene: nextBs } } }],
       }).catch(() => undefined);
       return {
-        stageMeta: extracted.stageMeta,
+        stageMeta: nextMeta,
         bounds: extracted.bounds ?? bs.bounds ?? null,
         room,
         extractedNow: true,
+        topdownBase64,
       };
     }
   } catch {
     // 忽略懒提取失败，退回 bounds/room
   }
-  return { stageMeta: null, bounds: bs.bounds ?? null, room, extractedNow: false };
+  return { stageMeta: bs.stageMeta ?? null, bounds: bs.bounds ?? null, room, extractedNow: false, topdownBase64: null };
 }
 
 async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
@@ -1888,7 +1942,7 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
   if (!place || !place.place) {
     return { ok: false, text: '找不到要查看空间结构的地点（请传 placeName 或 placeId）。', refs: [] };
   }
-  const { stageMeta, bounds, room, extractedNow } = await ensurePlaceStageMeta(ctx, world, place);
+  const { stageMeta, bounds, room, extractedNow, topdownBase64 } = await ensurePlaceStageMeta(ctx, world, place, { needMap: true });
   const lines: string[] = [
     `地点「${place.name}」（placeId=${place.id}，${place.place.blenderScene ? `Blender v${place.place.blenderScene.version}` : '网页白模'}）空间结构（Three.js 米制 [x, y, z]）：`,
   ];
@@ -1907,7 +1961,13 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
     );
   }
   if (stageMeta) {
-    lines.push(`- 空间标注来源：${stageMeta.source === 'llm' ? '建景时自标注' : '从 3D 网格自动解析'}${extractedNow ? '（刚补齐并已保存）' : ''}`);
+    lines.push(`- 空间标注来源：${stageMeta.source === 'llm' ? '建景时自标注' : '从 3D 网格自动解析'}${extractedNow ? '（已生成俯视坐标图并缓存）' : ''}`);
+    if (stageMeta.mapFileId) {
+      lines.push(`![${place.name} 切顶俯视平面图（带米制网格）](photo:${stageMeta.mapFileId})`);
+    }
+    if (stageMeta.mapSummary) {
+      lines.push('【俯视平面图·畅通走廊与展品导览】', stageMeta.mapSummary);
+    }
     if (stageMeta.walkableZones.length) {
       lines.push(`- 可通行区（${stageMeta.walkableZones.length}）：`);
       for (const z of stageMeta.walkableZones.slice(0, 6)) {
@@ -1919,7 +1979,7 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
     const rigid = stageMeta.obstacles.filter((o) => o.physics === 'rigid');
     const soft = stageMeta.obstacles.filter((o) => o.physics === 'soft');
     lines.push(`- 刚体障碍 rigid（不可穿过，相机自动弹簧臂防穿墙，共 ${rigid.length} 处）：`);
-    for (const o of rigid.slice(0, 14)) {
+    for (const o of rigid.slice(0, 12)) {
       lines.push(`  · ${o.name}：min=${JSON.stringify(o.min)} max=${JSON.stringify(o.max)}`);
     }
     if (soft.length) {
@@ -1934,12 +1994,15 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
   } else {
     lines.push('- 当前暂无详细障碍清单，可直接按房间/模型范围规划走位。');
   }
-  lines.push('提示：save_stage 里设 cast[].autoAvoid=true 可自动绕过 rigid 障碍生成多拐点 waypoints；camera.followMode="chase" 支持拐弯跟拍。');
+  lines.push(
+    '【导演排镜提示】1) 优先人眼电影感跟拍机位（eye.y ≈ 1.55–1.75m，target.y ≈ 1.35–1.45m，fov ≈ 48–56°，机位放在主角身后 2.0–3.2m 畅通走廊上），避免 >2.2m 监控式俯拍；2) 若要主角在沿途展览点停下来看展品，在 save_stage 的 cast[].waypoints 里直接写 { "at": [x,0,z], "lookAt": [展品x,1.4,展品z], "pauseSec": 1.2 }；3) camera.followMode="chase" 支持拐弯及看展同步跟拍。',
+  );
   return {
     ok: true,
     text: lines.join('\n'),
     refs: [{ kind: 'entity', id: place.id }],
-    step: `读空间结构：${place.name}`,
+    step: `读空间与俯视图：${place.name}`,
+    ...(topdownBase64 ? { image: { mime: 'image/jpeg', base64: topdownBase64 } } : {}),
   };
 }
 
@@ -2113,9 +2176,10 @@ async function previewShotFramesTool(ctx: CompanionToolContext, input: Record<st
     }
   }
 
+  const warnBlock = res.warnings.length ? `\n【配置冲突警告】\n- ${res.warnings.join('\n- ')}` : '';
   return {
     ok: true,
-    text: `已渲染「镜 ${res.shotN}」三帧快速自检条（0% 起帧 / 50% 中段 / 100% 落帧，零费）：\n![镜 ${res.shotN} 三帧自检](photo:${res.fileId})${visualCheck}\n若画面有穿模、遮挡或构图偏差，可用 save_stage 调整后重看；满意后可直接回复给作者（可贴出上面的 photo 链接）或录完整预演。`,
+    text: `已渲染「镜 ${res.shotN}」三帧快速自检条（0% 起帧 / 50% 中段 / 100% 落帧，零费，与正式 3D 预演完全同源）：\n![镜 ${res.shotN} 三帧自检](photo:${res.fileId})${warnBlock}${visualCheck}\n若画面有穿模、遮挡或构图偏差，可用 save_stage 调整后重看；满意后可直接回复给作者（可贴出上面的 photo 链接）或录完整预演。`,
     refs: [{ kind: 'scene', workId: shot.workId, sceneId: shot.sceneId }],
     step: `三帧自检：镜 ${res.shotN}`,
     image: { mime: res.mime, base64: res.base64 },

@@ -7,7 +7,7 @@
  * - fov（垂直角，度）→ Blender HORIZONTAL sensor fit（sensor_width=36mm）焦距 lens（mm）
  */
 
-import type { StageObstacle, V3 } from '@reinlab/contracts';
+import type { StageObstacle, V3, WaypointInput } from '@reinlab/contracts';
 import { springArmEye } from '../stage-nav';
 
 const DEG = Math.PI / 180;
@@ -130,79 +130,190 @@ const segYawDeg = (a: V3, b: V3, fallback: number): number => {
   return Math.hypot(dx, dz) > 0.04 ? (Math.atan2(dx, -dz) * 180) / Math.PI : fallback;
 };
 
-/** 组装人物走位折线（起点 at → 可选 waypoints → 终点 to），去重近邻点。 */
-export function buildDollPath(input: {
+export type NormalizedStop = {
+  at: V3;
+  lookAt: V3 | null;
+  pauseSec: number;
+};
+
+/** 解析 WaypointInput（兼容纯 V3 与 { at, lookAt, pauseSec }）。 */
+export function waypointPosOf(wp: WaypointInput): V3 | null {
+  if (Array.isArray(wp) && wp.length >= 3) return [wp[0], wp[1], wp[2]];
+  if (wp && typeof wp === 'object' && 'at' in wp && Array.isArray(wp.at) && wp.at.length >= 3) {
+    return [wp.at[0], wp.at[1], wp.at[2]];
+  }
+  return null;
+}
+
+/** 组装人物走位停驻序列（起点 at → 可选 waypoints（含看展停顿） → 终点 to），去重近邻点。 */
+export function buildDollStops(input: {
   at: V3;
   to?: V3 | null;
-  waypoints?: V3[] | null;
+  waypoints?: WaypointInput[] | null;
   ownsRootMotion?: boolean;
-}): V3[] {
+}): NormalizedStop[] {
   const atGround: V3 = [input.at[0], input.at[1] ?? 0, input.at[2]];
-  if (input.ownsRootMotion) return [atGround];
-  const raw: V3[] = [atGround];
-  const push = (pt: V3) => {
+  if (input.ownsRootMotion) return [{ at: atGround, lookAt: null, pauseSec: 0 }];
+  const stops: NormalizedStop[] = [{ at: atGround, lookAt: null, pauseSec: 0 }];
+  const push = (pt: V3, lookAt: V3 | null, pauseSec: number) => {
     const p: V3 = [pt[0], pt[1] ?? atGround[1], pt[2]];
-    const prev = raw[raw.length - 1]!;
-    if (Math.hypot(p[0] - prev[0], p[2] - prev[2]) > 0.04) raw.push(p);
+    const prev = stops[stops.length - 1]!;
+    if (Math.hypot(p[0] - prev.at[0], p[2] - prev.at[2]) > 0.04) {
+      stops.push({ at: p, lookAt, pauseSec: Math.max(0, Math.min(4, pauseSec)) });
+    } else if (lookAt || pauseSec > 0) {
+      if (lookAt) prev.lookAt = lookAt;
+      if (pauseSec > prev.pauseSec) prev.pauseSec = Math.max(0, Math.min(4, pauseSec));
+    }
   };
   if (Array.isArray(input.waypoints) && input.waypoints.length) {
     for (const wp of input.waypoints) {
-      if (Array.isArray(wp) && wp.length >= 3) push([wp[0], wp[1], wp[2]]);
+      if (Array.isArray(wp)) {
+        if (wp.length >= 3) push([wp[0], wp[1], wp[2]], null, 0);
+      } else if (wp && typeof wp === 'object' && Array.isArray(wp.at) && wp.at.length >= 3) {
+        const lookAt =
+          Array.isArray(wp.lookAt) && wp.lookAt.length >= 3
+            ? ([wp.lookAt[0], wp.lookAt[1], wp.lookAt[2]] as V3)
+            : null;
+        const pauseSec =
+          typeof wp.pauseSec === 'number' && Number.isFinite(wp.pauseSec)
+            ? wp.pauseSec
+            : lookAt
+              ? 1.0
+              : 0;
+        push([wp.at[0], wp.at[1], wp.at[2]], lookAt, pauseSec);
+      }
     }
   }
-  if (input.to) push(input.to);
-  return raw;
+  if (input.to) push(input.to, null, 0);
+  return stops;
+}
+
+/** 兼容导出：返回走位折线坐标列表。 */
+export function buildDollPath(input: {
+  at: V3;
+  to?: V3 | null;
+  waypoints?: WaypointInput[] | null;
+  ownsRootMotion?: boolean;
+}): V3[] {
+  return buildDollStops(input).map((s) => s.at);
 }
 
 /**
- * 统一人物位姿采样（Three.js 坐标系，支持直线 at→to 与多拐点平滑转向 waypoints）。
+ * 统一人物位姿采样（Three.js 坐标系，支持直线 at→to、多拐点平滑转向 waypoints，以及停驻看展 lookAt + pauseSec）。
  * sampleDollFrames 与 sampleShotCameraFrames（含 chase 拐弯跟拍）共享此函数。
  */
 export function sampleWaypointPose(
-  input: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing: number; ownsRootMotion?: boolean },
+  input: { at: V3; to?: V3 | null; waypoints?: WaypointInput[] | null; facing: number; ownsRootMotion?: boolean },
   tRaw: number,
+  durationSec = 6,
 ): { pos: V3; yawDeg: number; walking: boolean } {
   const t = Math.max(0, Math.min(1, tRaw));
-  const pts = buildDollPath(input);
-  if (pts.length < 2) {
-    return { pos: pts[0]!, yawDeg: input.facing, walking: false };
+  const stops = buildDollStops(input);
+  if (stops.length < 2) {
+    return { pos: stops[0]!.at, yawDeg: input.facing, walking: false };
   }
-  const cum: number[] = [0];
+  const segLens: number[] = [];
   const segYaws: number[] = [];
-  for (let i = 0; i < pts.length - 1; i += 1) {
-    const a = pts[i]!;
-    const b = pts[i + 1]!;
-    cum.push(cum[i]! + Math.hypot(b[0] - a[0], b[2] - a[2]));
+  let totalLen = 0;
+  for (let i = 0; i < stops.length - 1; i += 1) {
+    const a = stops[i]!.at;
+    const b = stops[i + 1]!.at;
+    const l = Math.hypot(b[0] - a[0], b[2] - a[2]);
+    segLens.push(l);
     segYaws.push(segYawDeg(a, b, input.facing));
+    totalLen += l;
   }
-  const totalLen = cum[cum.length - 1]!;
   if (totalLen <= 0.05) {
-    return { pos: pts[0]!, yawDeg: input.facing, walking: false };
+    return { pos: stops[0]!.at, yawDeg: input.facing, walking: false };
   }
-  const walkEnd = pts.length > 2 ? 0.78 : 0.7;
-  const turnEnd = pts.length > 2 ? 0.92 : 0.85;
-  const lastPt = pts[pts.length - 1]!;
-  const lastYaw = segYaws[segYaws.length - 1] ?? input.facing;
 
-  if (t <= walkEnd) {
-    const u = smoothstep(t / walkEnd);
-    const dist = u * totalLen;
-    let seg = 0;
-    while (seg < segYaws.length - 1 && cum[seg + 1]! < dist) seg += 1;
-    const segLen = Math.max(1e-6, cum[seg + 1]! - cum[seg]!);
-    const localU = Math.max(0, Math.min(1, (dist - cum[seg]!) / segLen));
-    const pos = lerp3(pts[seg]!, pts[seg + 1]!, localU);
+  const hasStops = stops.some((s) => s.pauseSec > 0.05);
+  const walkEnd = stops.length > 2 ? (hasStops ? 0.92 : 0.78) : 0.7;
+  const turnEnd = stops.length > 2 ? (hasStops ? 0.98 : 0.92) : 0.85;
+  const lastPt = stops[stops.length - 1]!.at;
+  const lastStop = stops[stops.length - 1]!;
+  const lastLookYaw = lastStop.lookAt ? segYawDeg(lastStop.at, lastStop.lookAt, input.facing) : null;
+  const lastYaw = lastLookYaw ?? segYaws[segYaws.length - 1] ?? input.facing;
+
+  // 若无停顿点，保持原连续平滑弧长推进（完全兼容现有直线/多拐点单测）
+  if (!hasStops) {
+    const cum: number[] = [0];
+    for (const l of segLens) cum.push(cum[cum.length - 1]! + l);
+    if (t <= walkEnd) {
+      const u = smoothstep(t / walkEnd);
+      const dist = u * totalLen;
+      let seg = 0;
+      while (seg < segYaws.length - 1 && cum[seg + 1]! < dist) seg += 1;
+      const segLen = Math.max(1e-6, cum[seg + 1]! - cum[seg]!);
+      const localU = Math.max(0, Math.min(1, (dist - cum[seg]!) / segLen));
+      const pos = lerp3(stops[seg]!.at, stops[seg + 1]!.at, localU);
+      let yaw = segYaws[seg]!;
+      if (seg < segYaws.length - 1 && localU > 0.75) {
+        yaw = lerpDeg(yaw, segYaws[seg + 1]!, ((localU - 0.75) / 0.25) * 0.5);
+      } else if (seg > 0 && localU < 0.25) {
+        yaw = lerpDeg(segYaws[seg - 1]!, yaw, 0.5 + (localU / 0.25) * 0.5);
+      }
+      return { pos, yawDeg: yaw, walking: true };
+    }
+    if (t <= turnEnd) {
+      const u = smoothstep((t - walkEnd) / (turnEnd - walkEnd));
+      return { pos: lastPt, yawDeg: lerpDeg(lastYaw, input.facing, u), walking: false };
+    }
+    return { pos: lastPt, yawDeg: input.facing, walking: false };
+  }
+
+  // 带展览点停顿的时间轴：将 [0, walkEnd] 按比例分给各段行走 + 各停驻点看展
+  const safeDur = Math.max(2, durationSec);
+  const rawPauseTotal = stops.reduce((acc, s) => acc + s.pauseSec, 0);
+  const maxPauseTotal = safeDur * walkEnd * 0.48;
+  const pauseScale = rawPauseTotal > maxPauseTotal ? maxPauseTotal / rawPauseTotal : 1;
+  const pauseFracs = stops.map((s) => (s.pauseSec * pauseScale) / safeDur);
+  const totalPauseFrac = pauseFracs.reduce((a, b) => a + b, 0);
+  const walkBudget = Math.max(0.15, walkEnd - totalPauseFrac);
+
+  type Span =
+    | { kind: 'pause'; stopIdx: number; t0: number; t1: number }
+    | { kind: 'walk'; segIdx: number; t0: number; t1: number };
+  const spans: Span[] = [];
+  let cursor = 0;
+  for (let i = 0; i < stops.length; i += 1) {
+    const pf = pauseFracs[i]!;
+    if (pf > 1e-4) {
+      spans.push({ kind: 'pause', stopIdx: i, t0: cursor, t1: cursor + pf });
+      cursor += pf;
+    }
+    if (i < segLens.length) {
+      const wf = walkBudget * (segLens[i]! / totalLen);
+      spans.push({ kind: 'walk', segIdx: i, t0: cursor, t1: cursor + wf });
+      cursor += wf;
+    }
+  }
+
+  if (t <= cursor) {
+    const active = spans.find((sp) => t >= sp.t0 && t <= sp.t1 + 1e-6) ?? spans[spans.length - 1]!;
+    const u = active.t1 > active.t0 ? Math.max(0, Math.min(1, (t - active.t0) / (active.t1 - active.t0))) : 1;
+    if (active.kind === 'pause') {
+      const st = stops[active.stopIdx]!;
+      const inYaw = active.stopIdx > 0 ? segYaws[active.stopIdx - 1]! : segYaws[0] ?? input.facing;
+      const outYaw = active.stopIdx < segYaws.length ? segYaws[active.stopIdx]! : input.facing;
+      const watchYaw = st.lookAt ? segYawDeg(st.at, st.lookAt, inYaw) : outYaw;
+      let yaw = watchYaw;
+      if (u < 0.25) yaw = lerpDeg(inYaw, watchYaw, smoothstep(u / 0.25));
+      else if (u > 0.78 && active.stopIdx < segYaws.length) yaw = lerpDeg(watchYaw, outYaw, smoothstep((u - 0.78) / 0.22));
+      return { pos: st.at, yawDeg: yaw, walking: false };
+    }
+    const seg = active.segIdx;
+    const pos = lerp3(stops[seg]!.at, stops[seg + 1]!.at, smoothstep(u));
     let yaw = segYaws[seg]!;
-    // 拐角前后 25% 平滑过渡朝向，避免 90° 硬折
-    if (seg < segYaws.length - 1 && localU > 0.75) {
-      yaw = lerpDeg(yaw, segYaws[seg + 1]!, ((localU - 0.75) / 0.25) * 0.5);
-    } else if (seg > 0 && localU < 0.25) {
-      yaw = lerpDeg(segYaws[seg - 1]!, yaw, 0.5 + (localU / 0.25) * 0.5);
+    if (seg < segYaws.length - 1 && pauseFracs[seg + 1]! <= 1e-4 && u > 0.75) {
+      yaw = lerpDeg(yaw, segYaws[seg + 1]!, ((u - 0.75) / 0.25) * 0.5);
+    } else if (seg > 0 && pauseFracs[seg]! <= 1e-4 && u < 0.25) {
+      yaw = lerpDeg(segYaws[seg - 1]!, yaw, 0.5 + (u / 0.25) * 0.5);
     }
     return { pos, yawDeg: yaw, walking: true };
   }
   if (t <= turnEnd) {
-    const u = smoothstep((t - walkEnd) / (turnEnd - walkEnd));
+    const u = smoothstep((t - cursor) / Math.max(1e-4, turnEnd - cursor));
     return { pos: lastPt, yawDeg: lerpDeg(lastYaw, input.facing, u), walking: false };
   }
   return { pos: lastPt, yawDeg: input.facing, walking: false };
@@ -225,7 +336,7 @@ export function sampleShotCameraFrames(
   vaultCamKeys?: VaultCamKeyLike[] | null,
   fps = 24,
   aspect = 16 / 9,
-  followDoll?: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing?: number; ownsRootMotion?: boolean } | null,
+  followDoll?: { at: V3; to?: V3 | null; waypoints?: WaypointInput[] | null; facing?: number; ownsRootMotion?: boolean } | null,
   obstacles?: StageObstacle[] | null,
 ): BlenderCameraFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
@@ -243,6 +354,7 @@ export function sampleShotCameraFrames(
         ownsRootMotion: Boolean(followDoll.ownsRootMotion),
       },
       t,
+      durationSec,
     );
   };
   const followStart = followPoseAt(0);
@@ -331,7 +443,7 @@ export type DollFrame = {
  * - 否则：支持直线 at→to 与多拐点平滑转向 waypoints。
  */
 export function sampleDollFrames(
-  input: { at: V3; to?: V3 | null; waypoints?: V3[] | null; facing: number; ownsRootMotion: boolean },
+  input: { at: V3; to?: V3 | null; waypoints?: WaypointInput[] | null; facing: number; ownsRootMotion: boolean },
   durationSec: number,
   fps = 24,
 ): DollFrame[] {
@@ -343,11 +455,16 @@ export function sampleDollFrames(
       {
         at: [input.at[0], 0, input.at[2]],
         to: input.to ? [input.to[0], 0, input.to[2]] : null,
-        waypoints: input.waypoints?.map((w) => [w[0], 0, w[2]] as V3) ?? null,
+        waypoints: input.waypoints?.map((w) =>
+          Array.isArray(w)
+            ? ([w[0], 0, w[2]] as V3)
+            : { ...w, at: [w.at[0], 0, w.at[2]] as V3 },
+        ) ?? null,
         facing: input.facing,
         ownsRootMotion: input.ownsRootMotion,
       },
       t,
+      durationSec,
     );
     out.push({
       location: threeToBlender(pose.pos),

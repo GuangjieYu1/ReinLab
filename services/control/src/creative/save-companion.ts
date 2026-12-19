@@ -15,6 +15,7 @@ import type {
   Shot,
   StageMeta,
   V3,
+  WaypointInput,
   Whitebox,
   WhiteboxPrim,
   WorldSaveReceipt,
@@ -550,11 +551,38 @@ function shotCoordinateIssues(
   return issues;
 }
 
+const parseWaypointInput = (value: unknown, field: string): WaypointInput => {
+  if (Array.isArray(value)) return point2or3(value, field);
+  if (value && typeof value === 'object' && 'at' in value) {
+    const obj = value as { at?: unknown; lookAt?: unknown; pauseSec?: unknown };
+    const at = point2or3(obj.at, `${field}.at`);
+    const lookAt =
+      obj.lookAt === undefined || obj.lookAt === null ? null : point2or3(obj.lookAt, `${field}.lookAt`);
+    const pauseSec =
+      obj.pauseSec === undefined || obj.pauseSec === null
+        ? lookAt
+          ? 1.0
+          : null
+        : Number.isFinite(Number(obj.pauseSec))
+          ? Math.max(0, Math.min(4, Number(obj.pauseSec)))
+          : null;
+    return {
+      at,
+      ...(lookAt ? { lookAt } : {}),
+      ...(pauseSec !== null ? { pauseSec } : {}),
+    };
+  }
+  throw new ApiFailure('SAVE_STAGE_INVALID', 400, `${field} 要是坐标 [x,z]/[x,y,z] 或 { at, lookAt?, pauseSec? }。`);
+};
+
+const PLACEHOLDER_ACTION_RE = /^(update|edit|modify|patch|更新|修改|调整)$/i;
+
 function resolveCast(
   document: { entities: { id: string; kind: string; name: string; aliases?: string[] }[] },
   raw: NonNullable<NonNullable<SaveStageInput['shots']>[number]['cast']> | undefined,
   existing: Shot | undefined,
-  stageSpace?: { stageMeta?: StageMeta | null; bounds?: { min: V3; max: V3 } | null },
+  stageSpace?: { stageMeta?: StageMeta | null; bounds?: { min: V3; max: V3 } | null; kimodoIds?: Set<string> },
+  notes?: string[],
 ): Shot['cast'] {
   return (raw ?? []).map((member, index) => {
     let entityId = text(member.entityId);
@@ -575,12 +603,17 @@ function resolveCast(
       | 'walk';
     const kept = existing?.cast.find((item) => item.entityId === entityId);
     const at = point2or3(member.at ?? kept?.at ?? [0, 0, 0], `cast[${index}].at`);
-    const to = member.to === undefined ? kept?.to ?? null : member.to === null ? null : point2or3(member.to, `cast[${index}].to`);
-    let waypoints: V3[] | null | undefined;
+    const to =
+      member.to === undefined
+        ? kept?.to ?? null
+        : member.to === null || (Array.isArray(member.to) && member.to.length === 0)
+          ? null
+          : point2or3(member.to, `cast[${index}].to`);
+    let waypoints: WaypointInput[] | null | undefined;
     if (member.waypoints === null) {
       waypoints = null;
     } else if (Array.isArray(member.waypoints)) {
-      const parsed = member.waypoints.map((wp, wi) => point2or3(wp, `cast[${index}].waypoints[${wi}]`));
+      const parsed = member.waypoints.map((wp, wi) => parseWaypointInput(wp, `cast[${index}].waypoints[${wi}]`));
       waypoints = parsed.length ? parsed : null;
     } else if (member.to === null) {
       waypoints = null;
@@ -590,6 +623,20 @@ function resolveCast(
     } else if (kept?.waypoints !== undefined) {
       waypoints = kept.waypoints;
     }
+    const hasPathOverride =
+      (Array.isArray(waypoints) && waypoints.length > 0) || member.autoAvoid === true;
+    const keptMotionId = kept?.motionVaultId ?? null;
+    const rawMotion = member.motionVaultId;
+    const clearMotionExplicit = rawMotion === null || rawMotion === '' || rawMotion === 'none';
+    const clearStaleKimodo =
+      rawMotion === undefined &&
+      hasPathOverride &&
+      Boolean(keptMotionId) &&
+      Boolean(stageSpace?.kimodoIds?.has(keptMotionId!));
+    if (clearStaleKimodo) {
+      const personName = document.entities.find((e) => e.id === entityId)?.name ?? entityId;
+      notes?.push(`已自动解绑「${personName}」的旧 Kimodo 原地根位移资产，以免覆盖本次多拐点长走位`);
+    }
     return {
       entityId,
       assetVersionId: kept?.assetVersionId ?? null,
@@ -598,13 +645,13 @@ function resolveCast(
       pose,
       to,
       ...(waypoints !== undefined ? { waypoints } : {}),
-      ...(member.motionVaultId === undefined
-        ? kept?.motionVaultId !== undefined
-          ? { motionVaultId: kept.motionVaultId }
-          : {}
-        : member.motionVaultId === null
-          ? { motionVaultId: null }
-          : { motionVaultId: String(member.motionVaultId) }),
+      ...(clearStaleKimodo || clearMotionExplicit
+        ? { motionVaultId: null }
+        : rawMotion === undefined
+          ? kept?.motionVaultId !== undefined
+            ? { motionVaultId: kept.motionVaultId }
+            : {}
+          : { motionVaultId: String(rawMotion) }),
     };
   });
 }
@@ -702,6 +749,7 @@ export async function saveStage(
     : (((document.whiteboxes ?? []) as Whitebox[])
         .filter((box) => box.placeId === place.id)
         .reduce((latest, box) => Math.max(latest, box.version), 0));
+  const stageNotes: string[] = [];
   if (shotInputs.length) {
     const room = place.place?.room ?? null;
     const blenderScene = place.place?.blenderScene ?? null;
@@ -711,9 +759,22 @@ export async function saveStage(
         409,
         `「${place.name}」还没有房间轮廓或 Blender 3D 场景，先给这间房定尺寸或建 3D 场景，再摆镜头。`,
       );
+    const candidateMotionIds = new Set<string>();
+    for (const s of existingShots) {
+      for (const m of s.cast) if (m.motionVaultId) candidateMotionIds.add(m.motionVaultId);
+    }
+    const kimodoIds = new Set<string>();
+    if (candidateMotionIds.size) {
+      const rows = await client.query<{ id: string }>(
+        `select id from vault_asset where account_id=$1 and id = any($2::uuid[]) and type='motion' and payload->'motion'->>'engine'='kimodo'`,
+        [account, [...candidateMotionIds]],
+      );
+      for (const r of rows.rows) kimodoIds.add(r.id);
+    }
     const stageSpace = {
       stageMeta: blenderScene?.stageMeta ?? null,
       bounds: blenderScene?.bounds ?? null,
+      kimodoIds,
     };
     const resolveFollowEntityId = (cam: {
       followEntityId?: string | null;
@@ -730,10 +791,10 @@ export async function saveStage(
       return undefined;
     };
     const resolveFollowMode = (cam: {
-      followMode?: 'track' | 'look' | 'chase' | null;
+      followMode?: 'track' | 'look' | 'chase' | '' | null;
     }): 'track' | 'look' | 'chase' | null | undefined => {
       if (cam.followMode === undefined) return undefined;
-      if (cam.followMode === null) return null;
+      if (cam.followMode === null || cam.followMode === '') return null;
       if (cam.followMode === 'track' || cam.followMode === 'look' || cam.followMode === 'chase') return cam.followMode;
       throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look'、'chase' 或 null。");
     };
@@ -742,7 +803,7 @@ export async function saveStage(
       index: number,
     ): { eye: V3; target: V3 } | null | undefined => {
       if (cam.end === undefined) return undefined;
-      if (cam.end === null) return null;
+      if (cam.end === null || (typeof cam.end === 'object' && cam.end.eye === undefined && cam.end.target === undefined)) return null;
       return {
         eye: point3(cam.end.eye, `shots[${index}].camera.end.eye`),
         target: point3(cam.end.target, `shots[${index}].camera.end.target`),
@@ -759,23 +820,41 @@ export async function saveStage(
         if (item.n !== undefined) patch.n = Number(item.n);
         if (item.durationSec !== undefined)
           patch.durationSec = Math.min(10, Math.max(4, Number(item.durationSec) || 5));
-        if (item.action !== undefined) patch.action = text(item.action);
+        if (item.action !== undefined) {
+          const nextAction = text(item.action);
+          if (nextAction && (!existing.action || !PLACEHOLDER_ACTION_RE.test(nextAction))) {
+            patch.action = nextAction;
+          }
+        }
         if (camera) {
           const followEntityId = resolveFollowEntityId(camera);
           const followMode = resolveFollowMode(camera);
           const end = resolveCamEnd(camera, index);
+          const rawVaultCam = camera.vaultCameraId;
+          const clearVaultCamExplicit = rawVaultCam === null || rawVaultCam === '' || rawVaultCam === 'none';
+          const autoClearVaultCam =
+            rawVaultCam === undefined &&
+            Boolean(existing.camera.vaultCameraId) &&
+            (followMode === 'chase' || Boolean(followEntityId) || Boolean(end));
+          if (autoClearVaultCam) {
+            stageNotes.push(`镜 ${existing.n} 已自动解绑旧公共库运镜，避免覆盖本次新机位/跟拍`);
+          }
           patch.camera = {
             ...existing.camera,
             ...(camera.eye !== undefined ? { eye: point3(camera.eye, `shots[${index}].camera.eye`) } : {}),
             ...(camera.target !== undefined ? { target: point3(camera.target, `shots[${index}].camera.target`) } : {}),
             ...(end !== undefined ? { end } : {}),
             ...(camera.fov !== undefined ? { fov: Number(camera.fov) } : {}),
-            ...(camera.vaultCameraId !== undefined ? { vaultCameraId: camera.vaultCameraId } : {}),
+            ...(autoClearVaultCam || clearVaultCamExplicit
+              ? { vaultCameraId: null }
+              : rawVaultCam !== undefined
+                ? { vaultCameraId: rawVaultCam }
+                : {}),
             ...(followEntityId !== undefined ? { followEntityId } : {}),
             ...(followMode !== undefined ? { followMode } : {}),
           };
         }
-        if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing, stageSpace);
+        if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing, stageSpace, stageNotes);
         ops.push({ op: 'shot.update', id, patch });
         touchedShotIds.add(id);
         validationShots.push({
@@ -920,6 +999,7 @@ export async function saveStage(
     .sort((a, b) => a.n - b.n)
     .map((shot) => `镜 ${shot.n}（shotId=${shot.id}）`)
     .join('、');
+  const noteLine = stageNotes.length ? `\n【自动防冲突处理】${stageNotes.join('；')}。` : '';
   return {
     receipt,
     text: [
@@ -928,7 +1008,7 @@ export async function saveStage(
     ]
       .filter(Boolean)
       .join('；')
-      .concat('。作者点「撤销」可整轮撤回。'),
+      .concat(`。${noteLine}作者点「撤销」可整轮撤回。`),
     refs,
     step: `落盘：${summary}`,
   };

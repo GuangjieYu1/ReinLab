@@ -442,7 +442,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   useEffect(() => { draftRef.current = null; }, [sel]);
   const edit = (f: (s: Shot) => Shot) => { const base = draftRef.current && draftRef.current.id === shot?.id ? draftRef.current : shot; if (!base) return; const next = f(base); draftRef.current = next; setDraft(next); };
   const moveDoll = (id: string, p: V3, which: 'at' | 'to' = 'at') => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? (which === 'to' ? { ...c, to: p, pose: 'walk' as const } : { ...c, at: p }) : c) }));
-  const moveWaypoint = (id: string, index: number, p: V3) => edit(s => ({ ...s, cast: s.cast.map(c => { if (c.entityId !== id) return c; const wps = [...(c.waypoints ?? [])]; wps[index] = p; return { ...c, waypoints: wps, pose: 'walk' as const }; }) }));
+  const moveWaypoint = (id: string, index: number, p: V3) => edit(s => ({ ...s, cast: s.cast.map(c => { if (c.entityId !== id) return c; const wps = [...(c.waypoints ?? [])]; const cur = wps[index]; wps[index] = cur && !Array.isArray(cur) ? { ...cur, at: p } : p; return { ...c, waypoints: wps, pose: 'walk' as const }; }) }));
   const moveCam = (which: 'eye' | 'target' | 'end', p: V3) => edit(s => { const c = s.camera; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : which === 'target' ? { ...c, target: p } : { ...c, end: c.end ? { ...c.end, eye: p } : null } }; });
   // 家具：拖动与滑杆都写进同一份临时变换（ref 同步、state 驱动重绘），松手提交一次 whitebox.prim.update，只带改过的字段
   const editPrim = (id: string, patch: Omit<PrimEdit, 'id'>) => { const base = primDraft.current?.id === id ? primDraft.current : { id }; const next = { ...base, ...patch }; primDraft.current = next; setPrimMove(next); };
@@ -833,7 +833,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 const addWaypoint = () => {
                   const rad = (c.facing * Math.PI) / 180;
                   const to: V3 = c.to ?? [r2(c.at[0] + Math.sin(rad) * 3.2), c.at[1], r2(c.at[2] - Math.cos(rad) * 3.2)];
-                  const prev = c.waypoints?.length ? c.waypoints[c.waypoints.length - 1]! : c.at;
+                  const lastWp = c.waypoints?.length ? c.waypoints[c.waypoints.length - 1]! : null;
+                  const prev: V3 = lastWp ? (Array.isArray(lastWp) ? lastWp : lastWp.at) : c.at;
                   const dx = to[0] - prev[0], dz = to[2] - prev[2], len = Math.hypot(dx, dz) || 1;
                   const side = 0.8;
                   const mid: V3 = [r2((prev[0] + to[0]) / 2 + (dz / len) * side), c.at[1], r2((prev[2] + to[2]) / 2 - (dx / len) * side)];
