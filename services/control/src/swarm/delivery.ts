@@ -2258,7 +2258,13 @@ export async function deliverContractResult(
   account: string,
   runId: string,
   input: unknown,
-): Promise<{ accepted: true; draftVersion: number; schemaErrors: string[] }> {
+): Promise<{
+  accepted: true;
+  draftVersion: number;
+  schemaErrors: string[];
+  criticReviewStatus?: "pending" | "approved";
+  nextAction?: string;
+}> {
   const rt = requireRuntime();
   return rt.database.withAccount(account, async (client) => {
     const row = (
@@ -2362,6 +2368,39 @@ export async function deliverContractResult(
       "update swarm_run set delivery_draft=$3::jsonb, updated_at=now() where account_id=$1 and run_id=$2",
       [account, runId, JSON.stringify(nextRoot)],
     );
+    const deepDiscovery =
+      contract.mode === "discovery" && Number(row.limit_rounds ?? 0) >= 3;
+    if (deepDiscovery && schemaErrors.length === 0) {
+      const reviews = Array.isArray(nextRoot.reviews) ? nextRoot.reviews : [];
+      const latestByReviewer = new Map<string, string>();
+      for (const rawRev of reviews) {
+        if (!isPlainObject(rawRev)) continue;
+        if (
+          (rawRev.role === "critic" || rawRev.role === "verifier") &&
+          Number(rawRev.draftVersion ?? 0) >= draftVersion &&
+          typeof rawRev.member === "string"
+        ) {
+          latestByReviewer.set(rawRev.member, String(rawRev.verdict ?? ""));
+        }
+      }
+      const verdicts = [...latestByReviewer.values()];
+      const approved = verdicts.includes("approved") && !verdicts.includes("revise");
+      if (!approved) {
+        return {
+          accepted: true as const,
+          draftVersion,
+          schemaErrors,
+          criticReviewStatus: "pending" as const,
+          nextAction: `第 v${draftVersion} 版结构化草稿已暂存，但整案 Critic 系统审查尚未通过。请立刻用 send_message 通知独立反驳者（critic）调用 research_query(include="draft") 通读第 v${draftVersion} 版草稿，审查广度与深度缺口（直链 PDF、开源代码栈、带字幕视频、真题与官方解析、学科迷思反例）、时长/先修自洽性与付费材料渗漏，并调用 research_review_delivery(verdict="revise"|"approved", summary, issues) 给出正式裁决；若收到 revise，请先补齐缺口并再次调用 research_deliver 提交新版草稿，审查通过后再提交终版成稿。`,
+        };
+      }
+      return {
+        accepted: true as const,
+        draftVersion,
+        schemaErrors,
+        criticReviewStatus: "approved" as const,
+      };
+    }
     return { accepted: true as const, draftVersion, schemaErrors };
   });
 }

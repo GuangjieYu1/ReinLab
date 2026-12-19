@@ -589,6 +589,7 @@ describe("web-tools-proxy / SensingBus：一次读取、探索守卫与软水位
       member?: string;
       role?: string;
       routeId?: string | null;
+      domainReadLimit?: number;
       softWatermark?: () => { reached: boolean; code?: string; message?: string; remaining?: Record<string, unknown> };
     } = {},
   ) {
@@ -596,6 +597,7 @@ describe("web-tools-proxy / SensingBus：一次读取、探索守卫与软水位
       {
         database: f.db,
         web: core,
+        ...(options.domainReadLimit !== undefined ? { domainReadLimit: options.domainReadLimit } : {}),
         ...(options.softWatermark ? { softWatermark: options.softWatermark } : {}),
       },
       {
@@ -663,7 +665,7 @@ describe("web-tools-proxy / SensingBus：一次读取、探索守卫与软水位
       const run = await insertPolicyRun(f, { state: "running", round: 1, limitRounds: 4, limitMinutes: 30, maxCny: 5 });
       const counter = { calls: 0 };
       const core = sensingCore(counter);
-      const bus = busFor(f, run, core);
+      const bus = busFor(f, run, core, { domainReadLimit: 8 });
 
       for (let i = 0; i < 8; i += 1) {
         const result = await bus.webSearch({ query: `search-${i}` });
@@ -689,7 +691,7 @@ describe("web-tools-proxy / SensingBus：一次读取、探索守卫与软水位
 
       // 换一个 run 测试抓取域名：8 次新抓取后拒绝第 9 个，CAS 精读仍开放且不计入域名额度。
       const readRun = await insertPolicyRun(f, { state: "running", round: 1, limitRounds: 4, limitMinutes: 30, maxCny: 5 });
-      const readBus = busFor(f, readRun, core);
+      const readBus = busFor(f, readRun, core, { domainReadLimit: 8 });
       let firstDocId = "";
       for (let i = 0; i < 8; i += 1) {
         const doc = await readBus.webFetch({ url: `https://docs.example.com/page-${i}` });

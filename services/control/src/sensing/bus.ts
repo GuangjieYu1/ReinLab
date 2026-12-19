@@ -68,15 +68,41 @@ import {
   type PreflightResult,
 } from "./preflight";
 
-export const DEFAULT_DOMAIN_READ_LIMIT = 8;
-export const STRUCTURED_API_DOMAIN_READ_LIMIT = 32;
-export const VERIFIER_RESERVED_READS = 4;
-export const SOURCED_DEEP_LINK_RESERVED_READS = 1;
+export const DEFAULT_DOMAIN_READ_LIMIT = 32;
+export const STRUCTURED_API_DOMAIN_READ_LIMIT = 120;
+export const VERIFIER_RESERVED_READS = 8;
+export const SOURCED_DEEP_LINK_RESERVED_READS = 4;
 const STRUCTURED_API_DOMAINS = new Set([
   "restapi.amap.com",
   "api.openrouteservice.org",
   "nominatim.openstreetmap.org",
   "api.open-meteo.com",
+  // 搜索与多仓库/学术开放课/视频平台：单次深研会在同一宿主下查几十个不同课程、仓库或检索词
+  "web_search",
+  "public-search",
+  "api.tavily.com",
+  "google.serper.dev",
+  "api.github.com",
+  "github.com",
+  "raw.githubusercontent.com",
+  "www.youtube.com",
+  "youtube.com",
+  "youtu.be",
+  "ocw.mit.edu",
+  "oyc.yale.edu",
+  "arxiv.org",
+  "export.arxiv.org",
+  "openstax.org",
+  "assets.openstax.org",
+  "web.stanford.edu",
+  "see.stanford.edu",
+  "cs229.stanford.edu",
+  "quantecon.org",
+  "python.quantecon.org",
+  "intro.quantecon.org",
+  "www.coursera.org",
+  "www.sec.gov",
+  "fred.stlouisfed.org",
 ]);
 
 export type GuardReasonCode =
@@ -1113,7 +1139,11 @@ export class SensingBus {
       }), failure.code, failure.message, { parentId, details: failure.extra ?? {} });
       throw failure;
     }
-    const reserved = await this.reserveDomain(this.deps.web.providerHost || "web_search", this.provenanceOf(input));
+    const searchHost = this.deps.web.providerHost || "web_search";
+    const reserved = await this.reserveDomain(
+      this.deps.domainReadLimit !== undefined ? searchHost : "web_search",
+      this.provenanceOf(input),
+    );
     if (!reserved.allowed) {
       const message = `域名 ${this.deps.web.providerHost || "web_search"} 本次运行的新读额度已用完（${reserved.guard.limit} 次）。`;
       await this.failReceipt("web_search", normalizedKey, reserved.guard, "DOMAIN_READ_LIMIT", message, { parentId });
