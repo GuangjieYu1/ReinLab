@@ -7,6 +7,8 @@ import type { VaultSummary } from '../../../../../packages/contracts/src/vault';
 import BenchFrame from '../../BenchFrame';
 import type { BenchProps } from '../../WorkbenchStudio';
 import { KIND_ZH as KIND_ZH_DOCK, type AssetAt, type AtOption, type DockHandoff } from '../../AgentDock';
+import { PhotoRef } from '../../richText';
+import { fileUrl } from './PersonLook';
 import type { CompanionCanvas, CreativeAdapter, CreativeStreamEvent } from './adapter';
 import type { CanvasTarget, FocusPatch } from './embed';
 import LiveWorld from './LiveWorld';
@@ -261,6 +263,7 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
       </div>
       <aside className="cr-shell-dock" aria-label="解语花">
         {autoErr && <p className="cw-ad-err" role="alert">{autoErr}</p>}
+        <PhotoRef.Provider value={id => fileUrl(`/v1/creative/assets/files/${id}`)}>
         <CreativeAssistant adapter={adapter} modes={['creative_companion']} initialMode="creative_companion" onUpdate={bump}
           companion={{ canvas, label: ctxLabel,
             autonomy, autonomyBusy: autoBusy, onAutonomyMode: m => void setMode(m),
@@ -270,6 +273,7 @@ export default function CreativeCompanionShell({ adapter: raw, file, reduced, ch
               else if (id !== autoRunId.current) { autoRunId.current = id; void refreshAutonomy(id); }
             } }}
           assetAt={assetAt} handoff={handoff} onHandoffConsumed={consume} commandOptions={commands} />
+        </PhotoRef.Provider>
       </aside>
     </div>
   </BenchFrame>;

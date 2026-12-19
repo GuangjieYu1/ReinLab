@@ -5098,4 +5098,38 @@ describe("49 托管：模式 B/A 花钱闸门与 04 全工具", () => {
     expect(state.approvals).toHaveLength(1);
     expect(state.approvals[0]).toMatchObject({ tool: "vault_decompose_video", status: "pending" });
   });
+
+  it("generate_concept_preview：模式 B 弹确认卡、模式 A 自动生成试画并返回内联 photo 标记，可选收入地点参考墙", async () => {
+    const runB = await insertRun();
+    await call(runB, "save_world", {
+      entities: [
+        { kind: "person", name: "阿青", look: "二十余岁，青衫" },
+        { kind: "place", name: "暗室", level: "room", room: { widthM: 5, depthM: 6, heightM: 3 } },
+      ],
+    });
+    const pending = await call(runB, "generate_concept_preview", {
+      title: "巨龙腾空概念帧",
+      prompt: "主角化身青色巨龙从海博馆上空飞向渤海湾",
+      style: "国风水墨写实电影质感",
+    });
+    expect(pending.ok).toBe(true);
+    expect(pending.text).toContain("花钱确认卡");
+
+    const runA = await insertRun(auto(5));
+    imageCost = { value: 0.25, known: true };
+    const generated = await call(runA, "generate_concept_preview", {
+      title: "暗室氛围试画",
+      prompt: "阿青在雨夜暗室中回身望向窗外",
+      style: "胶片暗调悬疑感",
+      referenceEntityName: "阿青",
+      placeName: "暗室",
+      saveToPlaceRefs: true,
+    });
+    expect(generated.ok).toBe(true);
+    expect(generated.text).toMatch(/!\[暗室氛围试画\]\(photo:[0-9a-f]{40}\)/);
+    expect(generated.text).toContain("已收入地点「暗室」参考墙");
+    const worldSnap = (await (await tapi(`/v1/creative/worlds/${dossier}`)).json()) as any;
+    const roomPlace = worldSnap.entities.find((e: any) => e.name === "暗室");
+    expect(roomPlace?.place?.refs?.some((r: any) => r.role === "concept_preview")).toBe(true);
+  });
 });

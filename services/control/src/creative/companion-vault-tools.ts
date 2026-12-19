@@ -27,7 +27,7 @@ import { importPolyHaven, searchLocal, searchWeb, type PolyHavenDeps } from './v
 import { createDecomposition, estimateDecompositionV2, readDecomposition, startDecomposition, type DecomposeDeps } from './vault/decompose';
 import { KIMODO_SKELETONS, kimodoMotionOf, kimodoUnavailableMessage, randomSeed, validateKimodoPlan, type KimodoRunner } from './vault/kimodo';
 import { visionChat, type VisionConfig, type VisionPart } from './breakdown-vlm';
-import { readImage } from './image/store';
+import { readImage, saveImage } from './image/store';
 import type { VideoDeps } from './video/pipeline';
 import { applyBatch, loadWorld } from './service';
 import { startAssetVersion, runAssetVersion, readAsset } from './asset-service';
@@ -109,7 +109,7 @@ const ZERO_FEE = new Set([
   'record_scene_previews',
   'cut_scene',
 ]);
-const PAID = new Set(['vault_decompose_video', 'generate_portrait', 'vault_turnaround', 'generate_take']);
+const PAID = new Set(['vault_decompose_video', 'generate_portrait', 'generate_concept_preview', 'vault_turnaround', 'generate_take']);
 
 export const isCompanionVaultTool = (name: string): boolean => ZERO_FEE.has(name) || PAID.has(name);
 
@@ -675,6 +675,22 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
       args: { ...input, tracks, motionEngine: engine },
     };
   }
+  if (tool === 'generate_concept_preview') {
+    const prompt = str(input.prompt);
+    if (!prompt) throw new ApiFailure('INVALID_INPUT', 400, '要给出试画的画面描述（prompt）。');
+    const ratio = str(input.aspectRatio) || '16:9';
+    const [w, h] = ratio === '1:1' ? [1536, 1536] : ratio === '9:16' ? [1152, 2048] : [2048, 1152];
+    const hasRef = Boolean(str(input.referenceEntityName));
+    const estimate = imagePriceOf({ width: w, height: h, references: hasRef ? 1 : 0 });
+    const title = str(input.title) || '画风/概念试画';
+    return {
+      tool,
+      title: `生成试画《${title}》`,
+      detail: `画面：${prompt.slice(0, 90)}${str(input.style) ? `；试画画风：${str(input.style).slice(0, 50)}` : ''}；预计最高 ¥${estimate.value.toFixed(2)}`,
+      estimatedMaxCny: estimate.value,
+      args: input,
+    };
+  }
   if (tool === 'generate_portrait') {
     const name = str(input.entityName);
     if (!name) throw new ApiFailure('INVALID_INPUT', 400, '要指定人物名字（entityName）。');
@@ -739,11 +755,136 @@ const paidSpecOf = async (ctx: CompanionToolContext, tool: string, input: Record
 };
 
 async function executePaid(ctx: CompanionToolContext, tool: string, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  if (tool === 'generate_concept_preview') return executeConceptPreview(ctx, input);
   if (tool === 'generate_portrait') return executePortrait(ctx, input);
   if (tool === 'vault_turnaround') return executeTurnaround(ctx, input);
   if (tool === 'vault_decompose_video') return executeDecompose(ctx, input);
   if (tool === 'generate_take') return executeTake(ctx, input);
   return { ok: false, text: '没有这个花钱工具。', refs: [] };
+}
+
+async function executeConceptPreview(
+  ctx: CompanionToolContext,
+  input: Record<string, unknown>,
+): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {
+  const provider = ctx.vault.imageProvider;
+  if (!provider?.available()) return { ok: false, text: '出图的平台还没配好（缺 ARK_API_KEY），试画暂时出不了。', refs: [] };
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接没接上，试画暂时出不了。', refs: [] };
+
+  const prompt = str(input.prompt);
+  if (!prompt) return { ok: false, text: '缺少试画画面描述（prompt）。', refs: [] };
+  const title = str(input.title) || '概念试画';
+  const styleOverride = str(input.style);
+  const ratio = str(input.aspectRatio) || '16:9';
+  const [w, h] = ratio === '1:1' ? [1536, 1536] : ratio === '9:16' ? [1152, 2048] : [2048, 1152];
+  const size = `${w}x${h}`;
+  const refEntityName = str(input.referenceEntityName);
+  const placeNameOrId = str(input.placeName) || str(input.placeId);
+  const saveToPlaceRefs = input.saveToPlaceRefs === true;
+
+  const { worldStyle, reference, refEntityId, targetPlace } = await ctx.db.withAccountSnapshot(ctx.account, async (client) => {
+    const state = await loadWorld(client, ctx.account, ctx.dossier);
+    let refImg: { bytes: Uint8Array; mime: string } | null = null;
+    let refId: string | null = null;
+    if (refEntityName) {
+      const entity = state.document.entities.find(
+        (e) => e.id === refEntityName || e.name === refEntityName || (e.aliases ?? []).includes(refEntityName),
+      );
+      if (entity) {
+        refId = entity.id;
+        const portraitUrl = entity.person?.portrait?.url;
+        const fileId = portraitUrl ? portraitUrl.split('/').pop() ?? '' : '';
+        if (fileId) {
+          const loaded = await readImage(client, { account: ctx.account, fileId }).catch(() => null);
+          if (loaded) refImg = { bytes: loaded.bytes, mime: loaded.mime };
+        }
+      }
+    }
+    const foundPlace = placeNameOrId
+      ? state.document.entities.find(
+          (e) => e.kind === 'place' && (e.id === placeNameOrId || e.name === placeNameOrId || (e.aliases ?? []).includes(placeNameOrId)),
+        ) ?? null
+      : null;
+    return {
+      worldStyle: state.document.artStyle?.trim() || '',
+      reference: refImg,
+      refEntityId: refId,
+      targetPlace: foundPlace ? { id: foundPlace.id, name: foundPlace.name } : null,
+    };
+  });
+
+  const activeStyle = styleOverride || worldStyle;
+  const fullPrompt = [
+    prompt,
+    activeStyle ? `画风与质感：${activeStyle}` : '',
+    reference ? '保持参考图人物的五官、发型与核心服饰特征。' : '',
+    '电影概念关键帧，构图完整，无文字水印、无边框。',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  ctx.onProgress?.(`正在生成试画《${title}》…`, 0.3);
+  const quote = imagePriceOf({ width: w, height: h, references: reference ? 1 : 0 });
+  const output = await provider.generate({ prompt: fullPrompt, size, ...(reference ? { reference } : {}) });
+  ctx.onProgress?.('试画已返回，正在保存到本档案…', 0.85);
+
+  const saved = await ctx.db.withAccount(ctx.account, async (client) => {
+    const file = await saveImage(client, {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      bytes: output.bytes,
+      mime: output.mime,
+      width: output.width ?? w,
+      height: output.height ?? h,
+    });
+    let attachedPlaceName: string | null = null;
+    if (saveToPlaceRefs && targetPlace) {
+      const state = await loadWorld(client, ctx.account, ctx.dossier, { lock: true });
+      const nextDoc = structuredClone(state.document);
+      const placeEntity = nextDoc.entities.find((e) => e.id === targetPlace.id && e.kind === 'place');
+      if (placeEntity?.place) {
+        placeEntity.place.refs = [
+          ...(placeEntity.place.refs ?? []),
+          {
+            id: `ref_${randomUUID().slice(0, 12)}`,
+            fileId: file.fileId,
+            url: file.url,
+            kind: 'photo',
+            source: 'upload',
+            title,
+            caption: `${title}${styleOverride ? `（试画画风：${styleOverride.slice(0, 40)}）` : ''}`,
+            role: 'concept_preview',
+            width: output.width ?? w,
+            height: output.height ?? h,
+            createdAt: new Date().toISOString(),
+          },
+        ];
+        const nextRev = state.revision + 1;
+        await client.query(
+          'update creative_world set document=$1, revision=$2, updated_at=now() where account_id=$3 and dossier_id=$4',
+          [JSON.stringify(nextDoc), nextRev, ctx.account, ctx.dossier],
+        );
+        await appendEvents(client, { account: ctx.account, dossier: ctx.dossier }, [
+          { type: 'creative.world', data: { revision: nextRev, kind: 'concept_preview_ref', placeId: targetPlace.id } },
+        ]);
+        attachedPlaceName = targetPlace.name;
+      }
+    }
+    return { ...file, attachedPlaceName };
+  });
+
+  const refs: BoardRef[] = [];
+  if (refEntityId) refs.push({ kind: 'entity', id: refEntityId });
+  if (targetPlace) refs.push({ kind: 'entity', id: targetPlace.id });
+
+  return {
+    ok: true,
+    text: `已生成试画《${title}》（fileId=${saved.fileId}，url=${saved.url}${saved.attachedPlaceName ? `，已收入地点「${saved.attachedPlaceName}」参考墙` : ''}）。请在回复里直接贴出 ![${title}](photo:${saved.fileId}) 让作者看图定感觉。`,
+    refs,
+    resultSummary: `试画：${title}`,
+    cost: output.cost ?? quote,
+    step: `试画：${title}`,
+  };
 }
 
 async function executePortrait(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<{ ok?: boolean; text: string; refs?: BoardRef[]; resultSummary?: string; cost?: CreativeCny | null; step?: string }> {

@@ -158,7 +158,8 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 绑镜头资产、录预演或出片时，可直接传 save_stage 返回的 shotId，也可直接传「镜 1」这类序号；作者想「整场一起录预演 → 出草稿 → 拼成片」时，依次调 record_scene_previews（零费）→ generate_take（可传 allShots:true 或 shotIds[] 批量出片并自动选片）→ cut_scene（零费拼成片）。
 - 作者说「这里 / 这个场景 / 这里的实景参考」时，以本轮消息头部「作者正在看：」里的当前选中地点/镜头为准，不要沿用前几轮讨论过的其他地点。
 - 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
-- 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。`,
+- 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。
+- 共创节奏与成本直觉（由你自主判断，不设死板步骤）：手上的工具天然有成本阶梯——文字/设定/小说（零费秒出）→ 单张画风/概念试画（generate_concept_preview，约 ¥0.2–0.3）与人物立绘（generate_portrait）→ Blender 3D 建景与零费预演 → Seedance 视频出片（¥2.5–5+）。作者抛来新脑洞（如剧情转折、奇幻画面）或吐槽画风不对时，优先用最轻的方式先对焦（比如先写一段小说描写、或顺手提议出一张低成本试画看感觉，满意后再顺势往建景和拍视频推进）；回复里可用 ![画面说明](photo:<fileId>) 把刚生成的试画直接贴出来给作者看。任何拿不准的地方（想要什么画风、情绪、视角，或要不要进入下一步花钱），直接自然地问作者，不要替作者硬拍板。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -301,7 +302,7 @@ const TOOL_LABEL: Record<string, string> = {
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
   blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', inspect_place_refs: '看实景参考',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
-  vault_decompose_video: '拆解视频', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
+  vault_decompose_video: '拆解视频', generate_concept_preview: '概念试画', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
 
 const TOOL_SUGGEST_NEXT_STEP: ToolDef = {
@@ -1042,6 +1043,25 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         motionEngine: { type: 'string', enum: ['kimodo', 'mesh2motion'] },
       },
       required: ['sourceName', 'tracks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'generate_concept_preview',
+    description:
+      '花钱工具（约 ¥0.2–0.3/张）：生成单张画风试画或剧情概念关键帧，用来低成本验证画风、氛围、场景构图或奇幻桥段（例如换一种画风试看效果，或画一帧「主角化身巨龙飞过海博馆」的概念图）。返回 fileId，回复里写 ![标题](photo:<fileId>) 即可直接把图展示在聊天里给作者看；满意时可设为 saveToPlaceRefs:true 收入地点参考墙。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '要画的画面内容（主体、动作、环境、光影、景别）' },
+        title: { type: 'string', description: '可选：简短标题（如「水墨写实画风试画」「巨龙腾空概念帧」）' },
+        style: { type: 'string', description: '可选：试画专用画风（不填则继承当前世界画风；想试新画风但先不改世界设定时填这里）' },
+        aspectRatio: { type: 'string', enum: ['16:9', '1:1', '9:16'], description: '可选：画幅，默认 16:9' },
+        referenceEntityName: { type: 'string', description: '可选：要保持长相一致的人物名（会自动读取其现有立绘作参考）' },
+        placeName: { type: 'string', description: '可选：关联地点名或地点 ID' },
+        saveToPlaceRefs: { type: 'boolean', description: '可选：true 时同时把试画收入该地点的实景/概念参考墙，默认 false' },
+      },
+      required: ['prompt'],
       additionalProperties: false,
     },
   },
@@ -2445,6 +2465,7 @@ export async function runTool(
     case 'record_scene_previews':
     case 'cut_scene':
     case 'vault_decompose_video':
+    case 'generate_concept_preview':
     case 'generate_portrait':
     case 'vault_turnaround':
     case 'generate_take': {
@@ -2996,6 +3017,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   record_scene_previews: 360_000,
   cut_scene: 120_000,
   vault_decompose_video: 1_200_000,
+  generate_concept_preview: 600_000,
   generate_portrait: 600_000,
   vault_turnaround: 300_000,
   generate_take: 1_200_000,
