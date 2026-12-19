@@ -462,6 +462,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   };
   /** 一次拖动 / 一次滑杆操作结束：只提交一项 op。 */
   const commit = () => {
+    yawDist.current = null;
     if (commitPrim()) return;
     const d = draftRef.current; if (!d || isGhost(d.id)) return; draftRef.current = null;
     void act(async () => {
@@ -471,6 +472,15 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   };
   // 连续微调：每个输入事件同步写 draft，下一帧主视口与 PiP 一起重画
   const camY = (which: 'eye' | 'target', y: number) => edit(s => { const c = s.camera, v = which === 'eye' ? c.eye : c.target, p: V3 = [v[0], r2(y), v[2]]; return { ...s, camera: which === 'eye' ? { ...c, eye: p } : { ...c, target: p } }; });
+  const yawDist = useRef<number | null>(null);
+  const camYaw = (deg: number) => edit(s => {
+    const c = s.camera, dx = c.target[0] - c.eye[0], dz = c.target[2] - c.eye[2];
+    const dist = yawDist.current ?? Math.max(0.5, Math.hypot(dx, dz));
+    yawDist.current = dist;
+    const rad = (((deg % 360) + 360) % 360) * Math.PI / 180;
+    const target: V3 = [r2(c.eye[0] + Math.sin(rad) * dist), c.target[1], r2(c.eye[2] - Math.cos(rad) * dist)];
+    return { ...s, camera: { ...c, target } };
+  });
   const camFov = (fov: number) => edit(s => ({ ...s, camera: { ...s.camera, fov: Math.round(fov) } }));
   const shotDuration = (sec: number) => edit(s => ({ ...s, durationSec: Math.min(10, Math.max(4, Math.round(sec))) }));
   const castFacing = (id: string, f: number) => edit(s => ({ ...s, cast: s.cast.map(c => c.entityId === id ? { ...c, facing: Math.round(f) % 360 } : c) }));
@@ -783,6 +793,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
               <Tune label="镜头时长" value={shot.durationSec} min={4} max={10} step={1} unit=" 秒" hint={`480p 约 ¥${(shot.durationSec * 0.565).toFixed(1)}`} disabled={lock} onLive={shotDuration} onDone={commit} />
               <Tune label="机位高度" value={cam.eye[1]} min={.2} max={Math.max(.5, h - .1)} step={.05} unit=" m" disabled={lock} onLive={v => camY('eye', v)} onDone={commit} />
               <Tune label="看向高度" value={cam.target[1]} min={0} max={h} step={.05} unit=" m" disabled={lock} onLive={v => camY('target', v)} onDone={commit} />
+              {(() => {
+                const yawDeg = Math.round((((Math.atan2(cam.target[0] - cam.eye[0], -(cam.target[2] - cam.eye[2])) * 180) / Math.PI) + 360) % 360);
+                const lookLocked = Boolean(followId && followMode === 'look');
+                return <Tune label="左右朝向" value={yawDeg} min={0} max={359} step={1} unit="°" hint={lookLocked ? '盯人中' : '左← →右'} disabled={lock || lookLocked} onLive={camYaw} onDone={commit} />;
+              })()}
               <Tune label="视场角" value={cam.fov} min={20} max={75} step={1} unit="°" hint={lensHint(cam.fov)} disabled={lock} onLive={camFov} onDone={commit} />
               <label className="lv-inline"><span>运镜</span><select className="lv-inline-sel" value={camId} disabled={lock} onChange={e => setCam(e.target.value)}>
                 <option value="">默认（起止机位）</option>
