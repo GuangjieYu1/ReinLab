@@ -166,7 +166,7 @@ async function workOf(client: Client, account: string, dossier: string) {
   return { state: "running", runId: run.id };
 }
 
-async function summaryOf(client: Client, account: string, row: any) {
+export async function summaryOf(client: Client, account: string, row: any) {
   const counts = await artifactCounts(client, account, row.id);
   const pending = await one(
     client,

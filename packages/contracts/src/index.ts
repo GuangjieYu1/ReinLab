@@ -637,6 +637,7 @@ export type BrowserSession = {
   accountId: string;
 };
 export type * from './dossier';
+export type { Research } from './research-case';
 export type * from './explore';
 export type * from './swarm';
 export type * from './creative';

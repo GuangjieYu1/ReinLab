@@ -18,6 +18,7 @@ import InboxHost, { INBOX_REFRESH } from '../inbox/InboxHost';
 import { liveBackend } from '../../data/research-live';
 import { liveInboxAdapter } from '../../data/inbox-live';
 import DossierMenu from '../dossier/DossierMenu';
+import ResearchCaseSidebar from './research/ResearchCaseSidebar';
 import ConfirmDialog from '../dossier/ConfirmDialog';
 import DossierEmpty from '../dossier/DossierEmpty';
 import AssistDock from '../dossier/AssistDock';
@@ -31,7 +32,7 @@ const NativeCourse = lazy(() => import('../classroom/native/NativeCourse'));
 /** 外壳交给工作台的三样东西：返回 Files、工作台标识（转场的落点）、档案切换。工作台把它们放进自己的头部。 */
 export interface BenchChrome { back: ReactNode; logo: ReactNode; file: ReactNode }
 /** file：示例内容的序号（mock 档案沿用原来的 4 份示例）；dossier：当前真实档案；resume / onPosition：续上次的工作面与位置。 */
-export interface BenchProps { file: number; reduced: boolean; chrome: BenchChrome; dossier?: Dossier | null; resume?: ResumePoint | null; onPosition?: (p: ResumePoint) => void; onNewDossier?: (kind: 'reading' | 'topic') => Promise<void> }
+export interface BenchProps { file: number; reduced: boolean; chrome: BenchChrome; dossier?: Dossier | null; resume?: ResumePoint | null; onPosition?: (p: ResumePoint) => void; onNewDossier?: (kind: 'reading' | 'topic') => Promise<void>; onSwitchDossier?: (id: string) => void }
 
 const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 /** 已迁到新设计、自己画头部的工作台；其余暂用一条细条承载外壳的三样东西。 */
@@ -116,7 +117,7 @@ export default function WorkbenchStudio() {
       else { setCourse(a.open.courseId); const url = new URL(window.location.href); url.searchParams.set('course', a.open.courseId); window.history.replaceState(null, '', url.pathname + url.search); }
     }
   };
-  const create = async () => { const d = await dossiers().create({ bench }); switchTo(d.id); };
+  const create = async () => { const d = await dossiers().create({ bench, ...(bench === 'research' ? { kind: 'topic' as const } : {}) }); switchTo(d.id); };
   // 课程成果：在原生课程播放器里打开（沿用已有进度）；关掉回到档案。
   const [course, setCourse] = useState<string | null>(() => new URLSearchParams(window.location.search).get('course'));
   const closeCourse = () => { setCourse(null); const url = new URL(window.location.href); url.searchParams.delete('course'); window.history.replaceState(null, '', url.pathname + url.search); };
@@ -159,7 +160,9 @@ export default function WorkbenchStudio() {
     logo: <span className="wb-crumb-logo" title={info.title}><Logo key={bench} workbench={info} still={reduced} /></span>,
     file: <><div className="wb-file" ref={menuRef}>
       <button className="wb-crumb-file" aria-expanded={menu} aria-haspopup="dialog" onClick={() => setMenu(v => !v)}><em>{dossier ? fileNo(file) : '—'}</em><span>{dossier?.title ?? (status === 'loading' ? '读取中…' : `选择${FILE_NOUN[bench]}`)}</span><b>▾</b></button>
-      {menu && <DossierMenu bench={bench} noun={FILE_NOUN[bench]} current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} onOpenArtifact={openArtifact} />}
+      {menu && (liveBackend && bench === 'research'
+        ? <ResearchCaseSidebar current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} />
+        : <DossierMenu bench={bench} noun={FILE_NOUN[bench]} current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} onOpenArtifact={openArtifact} />)}
     </div>{/* 收件箱：每个工作台都能打开（真实模式接 live 适配器）；创作台避免被跨档案历史弹窗遮挡画布，仅在顶栏保留红点入口 */}
     <InboxHost autoOpen={liveBackend && bench !== 'creative'} adapter={liveBackend ? liveInboxAdapter : undefined} />{liveBackend && <SettingsButton />}</>,
   };
@@ -171,7 +174,7 @@ export default function WorkbenchStudio() {
     </header>}
     <div className="wb-body" key={`${bench}:${dossierId ?? file}`}>
       {status === 'ready' && dossier && !isDemoBench(CODES[bench])
-        ? <Bench file={file} reduced={reduced} chrome={chrome} dossier={dossier} resume={dossier.resume} onPosition={onPosition} onNewDossier={dossiers().kind === 'live' ? async kind => { const d = await dossiers().create({ bench, kind }); switchTo(d.id); } : undefined} />
+        ? <Bench file={file} reduced={reduced} chrome={chrome} dossier={dossier} resume={dossier.resume} onPosition={onPosition} onSwitchDossier={switchTo} onNewDossier={dossiers().kind === 'live' ? async kind => { const d = await dossiers().create({ bench, kind }); switchTo(d.id); } : undefined} />
         : <ShellFrame chrome={chrome} title={info.title}>
             {status === 'loading' ? null
               : status === 'ready' && dossier ? <div className="wb-assist">

@@ -2420,3 +2420,348 @@ export async function publishArchive(action: SwarmAction): Promise<void> {
   await cleanupActiveSources(account, runId, inspected.frozen);
   void committed;
 }
+
+// ── 废料（junk）安全列举 / 流式打开（55a §4） ─────────────────────────
+
+const STRICT_LOWER_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const STRICT_LOWER_SHA_RE = /^[0-9a-f]{64}$/;
+
+export type JunkListItem = {
+  junkId: string;
+  name: string;
+  reason: JunkEntry["reason"];
+  sha256: string;
+  bytes: number;
+  downloadable: boolean;
+};
+
+type JunkScope = {
+  account: string;
+  physicalDossierId: string;
+  runId: string;
+};
+
+function strictLowerUuid(value: unknown, message: string): string {
+  if (typeof value !== "string" || !STRICT_LOWER_UUID_RE.test(value))
+    throw new ApiFailure("INVALID_INPUT", 400, message);
+  return value;
+}
+
+function parseJunkScope(
+  account: unknown,
+  physicalDossierId: unknown,
+  runId: unknown,
+): JunkScope {
+  return {
+    account: strictLowerUuid(account, "账户标识必须是小写 UUID。"),
+    physicalDossierId: strictLowerUuid(physicalDossierId, "物理档案标识必须是小写 UUID。"),
+    runId: strictLowerUuid(runId, "运行标识必须是小写 UUID。"),
+  };
+}
+
+function junkIdOf(input: {
+  runId: string;
+  archiveKey: string;
+  originalKey: string;
+  sha256: string;
+}): string {
+  return createHash("sha256")
+    .update(canonicalContractJson([input.runId, input.archiveKey, input.originalKey, input.sha256]))
+    .digest("hex");
+}
+
+function safeJunkBasename(originalKey: string, sha256: string): string {
+  const parts = String(originalKey ?? "")
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  const raw = parts[parts.length - 1] ?? "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[<>:"|?*]/g, "_")
+    .trim()
+    .slice(0, 120);
+  if (!cleaned || cleaned === "." || cleaned === "..") return `junk-${sha256.slice(0, 12)}`;
+  return cleaned;
+}
+
+type JunkContext = {
+  account: string;
+  physicalDossierId: string;
+  runId: string;
+  version: number;
+  dossierId: string;
+  archiveRoot: string;
+  frozenJunk: JunkEntry[];
+};
+
+function parsedFrozen(rawFrozen: unknown): Record<string, unknown> {
+  let frozen: unknown = rawFrozen;
+  if (typeof rawFrozen === "string") {
+    try {
+      frozen = JSON.parse(rawFrozen);
+    } catch {
+      throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "冻结记录损坏。");
+    }
+  }
+  if (!isPlainRecord(frozen))
+    throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "冻结记录损坏。");
+  return frozen;
+}
+
+/**
+ * 按「会话账户 → 物理研究档案 → 物理 run → 已发布交付版本」查权。
+ * 路径只从受信根、UUID 与 hash 拼出，originalKey 绝不用于文件系统。
+ */
+async function loadPublishedJunkContexts(
+  scope: JunkScope,
+  deliveryVersion?: number,
+): Promise<JunkContext[]> {
+  const deps = archiveDeps();
+  const { account, physicalDossierId, runId } = scope;
+  const rows = await deps.database.withAccount(account, async (client) => {
+    const dossier = (
+      await client.query(
+        "select id, bench from dossier where account_id=$1 and id=$2",
+        [account, physicalDossierId],
+      )
+    ).rows[0] as { id?: string; bench?: string } | undefined;
+    if (!dossier?.id || String(dossier.id) !== physicalDossierId)
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "找不到这份研究档案。");
+    const run = (
+      await client.query(
+        "select dossier_id from swarm_run where account_id=$1 and run_id=$2",
+        [account, runId],
+      )
+    ).rows[0] as { dossier_id?: string } | undefined;
+    if (!run?.dossier_id || String(run.dossier_id) !== physicalDossierId)
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "找不到这次运行。");
+    const caseRow = (
+      await client.query(
+        "select dossier_id from research_case where account_id=$1 and dossier_id=$2",
+        [account, physicalDossierId],
+      )
+    ).rows[0] as { dossier_id?: string } | undefined;
+    if (!caseRow?.dossier_id)
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "找不到对应的研究案卷。");
+    const deliveries = deliveryVersion !== undefined
+      ? (
+          await client.query(
+            `select version, frozen, pack_key, junk_key, archive_state
+               from swarm_delivery
+              where account_id=$1 and run_id=$2 and version=$3`,
+            [account, runId, deliveryVersion],
+          )
+        ).rows
+      : (
+          await client.query(
+            `select version, frozen, pack_key, junk_key, archive_state
+               from swarm_delivery
+              where account_id=$1 and run_id=$2 and archive_state='published'
+              order by version desc`,
+            [account, runId],
+          )
+        ).rows;
+    if (!deliveries.length)
+      throw new ApiFailure("PACK_NOT_FOUND", 404, "找不到待发布的交付版本。");
+    const out: Array<{
+      version: number;
+      junk: JunkEntry[];
+    }> = [];
+    for (const rawDelivery of deliveries as Array<Record<string, unknown>>) {
+      const version = assertVersion(Number(rawDelivery.version));
+      if (String(rawDelivery.archive_state) !== "published")
+        throw new ApiFailure("PACK_NOT_FOUND", 404, "证据包尚未发布。");
+      if (String(rawDelivery.pack_key) !== packBaseKey(physicalDossierId, runId, version))
+        throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "交付记录里的包键与账本不一致。");
+      if (String(rawDelivery.junk_key) !== junkBaseKey(physicalDossierId, runId))
+        throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "交付记录里的废料键与账本不一致。");
+      const frozen = parsedFrozen(rawDelivery.frozen);
+      const junk = Array.isArray(frozen.junk) ? (frozen.junk as JunkEntry[]) : [];
+      out.push({ version, junk });
+    }
+    return out;
+  });
+  const archiveRoot = accountRoot(deps.kernelHome, account);
+  return rows.map((row) => ({
+    account,
+    physicalDossierId,
+    runId,
+    version: row.version,
+    dossierId: physicalDossierId,
+    archiveRoot,
+    frozenJunk: row.junk,
+  }));
+}
+
+type MatchedJunk = {
+  entry: JunkEntry;
+  junkId: string;
+  name: string;
+  downloadable: boolean;
+  expectedArchiveKey: string;
+};
+
+async function readJunkIntersection(ctx: JunkContext): Promise<MatchedJunk[]> {
+  const junkBase = junkBaseKey(ctx.physicalDossierId, ctx.runId);
+  let manifestBytes: Buffer | null = null;
+  try {
+    manifestBytes = await readRelativeBuffer(
+      ctx.archiveRoot,
+      `${junkBase}/manifest.json`,
+      { allowHardLinks: true },
+    );
+  } catch (error) {
+    if (error instanceof ApiFailure && error.code === "ARCHIVE_MISSING") return [];
+    if (error instanceof ApiFailure && error.code === "ARCHIVE_PATH_FORBIDDEN") throw error;
+    if (error instanceof ApiFailure && error.code === "ARCHIVE_CONFIG_INVALID") throw error;
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(manifestBytes.toString("utf8"));
+  } catch {
+    throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "废料清单不是有效 JSON。");
+  }
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.entries))
+    throw new ApiFailure("ARCHIVE_MANIFEST_INVALID", 503, "废料清单结构不符合要求。");
+  const manifestEntries = parsed.entries.filter(isPlainRecord) as Array<Record<string, unknown>>;
+  const keyOf = (entry: { archiveKey?: unknown; originalKey?: unknown; sha256?: unknown }) =>
+    `${String(entry.archiveKey ?? "")}\u0000${String(entry.originalKey ?? "")}\u0000${String(entry.sha256 ?? "")}`;
+  const manifestByKey = new Map<string, Record<string, unknown>>();
+  for (const entry of manifestEntries) {
+    if (typeof entry.runId === "string" && entry.runId !== ctx.runId) continue;
+    manifestByKey.set(keyOf(entry), entry);
+  }
+  const out: MatchedJunk[] = [];
+  for (const frozen of ctx.frozenJunk) {
+    if (!isPlainRecord(frozen)) continue;
+    const archiveKey = String(frozen.archiveKey ?? "");
+    const originalKey = String(frozen.originalKey ?? "");
+    const sha256 = String(frozen.sha256 ?? "");
+    if (!STRICT_LOWER_SHA_RE.test(sha256)) continue;
+    const manifestEntry = manifestByKey.get(keyOf(frozen));
+    if (!manifestEntry) continue;
+    if (
+      typeof manifestEntry.sha256 === "string" &&
+      manifestEntry.sha256 !== sha256
+    )
+      continue;
+    if (
+      manifestEntry.bytes !== undefined &&
+      Number(manifestEntry.bytes) !== Number(frozen.bytes)
+    )
+      continue;
+    const bytes = Number(frozen.bytes);
+    if (!Number.isSafeInteger(bytes) || bytes < 0) continue;
+    const reason = String(frozen.reason ?? "") as JunkEntry["reason"];
+    if (!["unreferenced", "falsified", "temporary", "shared"].includes(reason)) continue;
+    const expectedArchiveKey = `${junkBase}/blobs/${sha256}`;
+    const downloadable = reason !== "shared" && archiveKey === expectedArchiveKey;
+    const junkId = junkIdOf({ runId: ctx.runId, archiveKey, originalKey, sha256 });
+    out.push({
+      entry: { ...frozen, reason, bytes } as JunkEntry,
+      junkId,
+      name: safeJunkBasename(originalKey, sha256),
+      downloadable,
+      expectedArchiveKey,
+    });
+  }
+  return out;
+}
+
+/**
+ * 列出指定已发布交付版本的废料：只返回 frozen.junk 与
+ * junk/RSCH-{物理dossierId}/{runId}/manifest.json 条目的交集。
+ */
+export async function listJunk(
+  account: string,
+  physicalDossierId: string,
+  runId: string,
+  deliveryVersion: number,
+): Promise<JunkListItem[]> {
+  const scope = parseJunkScope(account, physicalDossierId, runId);
+  if (
+    typeof deliveryVersion !== "number" ||
+    !Number.isSafeInteger(deliveryVersion) ||
+    deliveryVersion < 1
+  )
+    throw new ApiFailure("INVALID_INPUT", 400, "交付版本号必须是正整数。");
+  const contexts = await loadPublishedJunkContexts(scope, deliveryVersion);
+  const entries = await readJunkIntersection(contexts[0]!);
+  return entries.map(({ entry, junkId, name, downloadable }) => ({
+    junkId,
+    name,
+    reason: entry.reason,
+    sha256: entry.sha256,
+    bytes: entry.bytes,
+    downloadable,
+  }));
+}
+
+/**
+ * 打开一条可下载废料：校验 junkId 为 64 位小写 hex，按已发布冻结记录定位
+ * archiveKey 严格等于 junkBaseKey + /blobs/ + sha256 的对象，逐级拒绝符号链接，
+ * O_NOFOLLOW 打开同一 fd 流式校验 SHA256 后从 offset 0 流式响应。
+ */
+export async function openJunk(
+  account: string,
+  physicalDossierId: string,
+  runId: string,
+  junkId: string,
+): Promise<{
+  body: ReadableStream<Uint8Array>;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  name: string;
+}> {
+  const scope = parseJunkScope(account, physicalDossierId, runId);
+  if (typeof junkId !== "string" || !STRICT_LOWER_SHA_RE.test(junkId))
+    throw new ApiFailure("INVALID_INPUT", 400, "废料编号必须是 64 位小写十六进制。");
+  const contexts = await loadPublishedJunkContexts(scope);
+  let ctx: JunkContext | null = null;
+  let found: MatchedJunk | null = null;
+  for (const candidate of contexts) {
+    const entries = await readJunkIntersection(candidate);
+    const matched = entries.find((entry) => entry.junkId === junkId) ?? null;
+    if (matched) {
+      ctx = candidate;
+      found = matched;
+      break;
+    }
+  }
+  if (!ctx || !found) throw new ApiFailure("RESOURCE_NOT_FOUND", 404, "废料不存在。");
+  if (found.entry.reason === "shared")
+    throw new ApiFailure("ARCHIVE_CONFLICT", 409, "共享废料只保留归档引用，不提供下载。");
+  if (found.entry.archiveKey !== found.expectedArchiveKey)
+    throw new ApiFailure("ARCHIVE_PATH_FORBIDDEN", 403, "废料归档路径不合法。");
+  const relKey = `${junkBaseKey(ctx.physicalDossierId, ctx.runId)}/blobs/${found.entry.sha256}`;
+  const abs = path.resolve(ctx.archiveRoot, relKey);
+  if (!abs.startsWith(ctx.archiveRoot + path.sep))
+    throw new ApiFailure("ARCHIVE_PATH_FORBIDDEN", 403, "废料路径越界。");
+  let opened: Awaited<ReturnType<typeof openRegularNoFollow>>;
+  try {
+    opened = await openRegularNoFollow(ctx.archiveRoot, abs, {
+      allowHardLinks: true,
+      bufferLimit: 0,
+    });
+  } catch (error) {
+    if (error instanceof ApiFailure && error.code === "ARCHIVE_MISSING")
+      throw new ApiFailure("RESOURCE_NOT_FOUND", 404, "废料文件不存在。");
+    throw error;
+  }
+  if (opened.size !== found.entry.bytes || opened.sha256 !== found.entry.sha256) {
+    await opened.handle.close().catch(() => undefined);
+    throw new ApiFailure("ARCHIVE_CONFLICT", 409, "废料文件摘要或大小不符，保留现场。");
+  }
+  const stream = opened.handle.createReadStream({ autoClose: true, start: 0 });
+  const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+  return {
+    body,
+    mime: "application/octet-stream",
+    bytes: opened.size,
+    sha256: opened.sha256,
+    name: found.name,
+  };
+}

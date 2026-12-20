@@ -714,7 +714,62 @@ export function capabilityUnavailable(capability: string): never {
   );
 }
 
-export function planFromContract(contract: SwarmContract): SwarmPlan {
+function normalizeBlueprintRoutes(
+  contract: SwarmContract,
+  raw: unknown,
+): SwarmRoutePlan[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return null;
+  const seenIds = new Set<string>();
+  const normalized: SwarmRoutePlan[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) return null;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    const idea = typeof entry.idea === "string" ? entry.idea.trim() : "";
+    const differsBy = typeof entry.differsBy === "string" ? entry.differsBy.trim() : "";
+    if (!id || id.length > 100 || seenIds.has(id)) return null;
+    if (!title || title.length > 200) return null;
+    if (!idea || idea.length > 2000) return null;
+    if (!differsBy || differsBy.length > 500) return null;
+    let targetId: string | null | undefined;
+    if (entry.targetId === null || entry.targetId === undefined) targetId = entry.targetId;
+    else if (typeof entry.targetId === "string" && entry.targetId.trim() && entry.targetId.length <= 200)
+      targetId = entry.targetId.trim();
+    else return null;
+    seenIds.add(id);
+    normalized.push({
+      id,
+      title,
+      idea,
+      differsBy,
+      ...(targetId !== undefined ? { targetId } : {}),
+    });
+  }
+  if (contract.mode === "discovery") {
+    if (normalized.length < 2) return null;
+    // discovery 至少两条独立路线（不同路线名与差异说明）。
+    const independent = new Set(
+      normalized.map((route) => `${route.title}\u0000${route.differsBy}`),
+    );
+    if (independent.size < 2) return null;
+    return normalized;
+  }
+  const targetIds = new Set((contract.targets ?? []).map((target) => target.targetId));
+  if (!targetIds.size) return null;
+  const covered = new Set<string>();
+  for (const route of normalized) {
+    if (typeof route.targetId !== "string" || !targetIds.has(route.targetId)) return null;
+    covered.add(route.targetId);
+  }
+  // 其他模式按 targetId 覆盖全部目标。
+  for (const targetId of targetIds) if (!covered.has(targetId)) return null;
+  return normalized;
+}
+
+export function planFromContract(
+  contract: SwarmContract,
+  blueprintRoutes?: SwarmRoutePlan[] | null,
+): SwarmPlan {
   const autonomous = (contract.interactionPolicy ?? "autonomous") === "autonomous";
   const limits = { rounds: contract.budget.rounds, minutes: contract.budget.minutes };
   const dimensionLabels = new Map(
@@ -778,6 +833,9 @@ export function planFromContract(contract: SwarmContract): SwarmPlan {
         ? `审计目标：${targets.map((target) => `${target.targetId} ${target.label}`).join("；")}`
         : `补充目标缺口：${targets.map((target) => `${target.targetId} ${target.label}`).join("；")}`;
   }
+
+  const providedRoutes = normalizeBlueprintRoutes(contract, blueprintRoutes);
+  if (providedRoutes) routes = providedRoutes;
 
   const qualityCriteria = [
     ...contract.coverageDimensions.map(

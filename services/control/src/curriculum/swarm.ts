@@ -1044,6 +1044,8 @@ export class CurriculumSwarmService {
                   contract: runInput.contract ?? validated,
                   autoPlan: true,
                   enqueueStart: false,
+                  requireFresh: runInput.requireFresh,
+                  blueprintRoutes: runInput.blueprintRoutes,
                 },
               );
               return { runId: created.runId };
