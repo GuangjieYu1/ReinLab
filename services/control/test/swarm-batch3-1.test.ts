@@ -23,7 +23,11 @@ import { SwarmDriver } from "../src/swarm/driver";
 import { buildAuditClaimsContract, draftSwarmContract } from "../src/swarm/contract-drafter";
 import { KernelAuth } from "../src/kernel/auth";
 import { SwarmService } from "../src/swarm/service";
-import { configureDeliveryRuntime, maybeExtractDeliveryBeforeFreeze } from "../src/swarm/delivery";
+import {
+  configureDeliveryRuntime,
+  deliverContractResult,
+  maybeExtractDeliveryBeforeFreeze,
+} from "../src/swarm/delivery";
 import { kernelFixture } from "./kernel-fixture";
 
 function minimalPdfBytes(text: string): Buffer {
@@ -795,6 +799,149 @@ describe("Swarm v2 Batch 3.1", () => {
       expect(saved?.draft?.data?.places?.[0]?.media).toEqual([
         { evidenceId: doc.id, caption: "合法实拍" },
       ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      await f.close();
+    }
+  });
+
+  it("deliverContractResult 支持省略 bindings 自动补齐且仍拦截伪造 URL；1 条测试桩不阻断冻结前自动抽取", async () => {
+    const f = await kernelFixture();
+    const home = mkdtempSync(path.join(tmpdir(), "reinlab-b3-autobind-"));
+    try {
+      const db = f.db;
+      configureDocumentStore({ database: db, kernelHome: home });
+      let extractPayload: { data: unknown; bindings: unknown[] } | null = null;
+      const swarm = new SwarmService({
+        db,
+        kernel: {
+          isLive: () => false,
+          submit: vi.fn(async () => ({ ok: true })),
+          cancel: vi.fn(async () => undefined),
+          sendInbox: vi.fn(async () => ({ ok: true })),
+        } as any,
+        extractDelivery: async () => extractPayload as any,
+      });
+      const created = await db.withAccount(f.account, (client) =>
+        swarm.createRun(client, f.account, f.dossier, "自动补齐 bindings 与替换测试桩", {
+          contract: {
+            version: 2,
+            mode: "discovery",
+            interactionPolicy: "autonomous",
+            question: "自动补齐 bindings 与替换测试桩",
+            coverageDimensions: [{ id: "d1", label: "大纲", minVerified: 1 }],
+            assetRequirements: [],
+            budget: { rounds: 2, minutes: 20, maxConcurrent: 2, maxCny: 5 },
+            deliverySchema: {
+              type: "object",
+              required: ["summary", "materials"],
+              properties: {
+                summary: { type: "string" },
+                materials: {
+                  type: "array",
+                  minItems: 1,
+                  items: {
+                    type: "object",
+                    required: ["title", "url"],
+                    properties: {
+                      title: { type: "string" },
+                      url: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          driverVersion: 2,
+        }),
+      );
+      const runId = created.runId;
+      const doc1 = await storeDocument({
+        account: f.account,
+        runId,
+        url: "https://ocw.mit.edu/courses/15-401/",
+        finalUrl: "https://ocw.mit.edu/courses/15-401/",
+        title: "MIT 15.401",
+        pageType: "article",
+        markdown: "MIT Finance Theory I syllabus.",
+        httpStatus: 200,
+      });
+      const doc2 = await storeDocument({
+        account: f.account,
+        runId,
+        url: "https://oyc.yale.edu/economics/econ-252",
+        finalUrl: "https://oyc.yale.edu/economics/econ-252",
+        title: "Yale ECON 252",
+        pageType: "article",
+        markdown: "Yale Financial Markets syllabus.",
+        httpStatus: 200,
+      });
+      await swarm.submitResearch(f.account, runId, {
+        kind: "claim",
+        member: "lead",
+        submissionId: `sub-${randomUUID()}`,
+        dimensionIds: ["d1"],
+        claim: { text: "MIT 15.401 与 Yale ECON 252 均为公开名校大纲", basis: "checked_fact" },
+        evidence: [
+          {
+            docId: doc1.id,
+            source: { kind: "web", title: "MIT 15.401", ref: "https://ocw.mit.edu/courses/15-401/" },
+            locator: { section: "正文", quote: "Finance Theory I" },
+            access: "full_text",
+            how: "宿主抓取",
+          },
+          {
+            docId: doc2.id,
+            source: { kind: "web", title: "Yale ECON 252", ref: "https://oyc.yale.edu/economics/econ-252" },
+            locator: { section: "正文", quote: "Financial Markets" },
+            access: "full_text",
+            how: "宿主抓取",
+          },
+        ],
+      });
+      // 1) 省略 bindings 但含伪造 URL -> 仍被严格拦截
+      await expect(
+        deliverContractResult(f.account, runId, {
+          data: {
+            summary: "含伪造网址",
+            materials: [{ title: "Fake", url: "https://fake.invalid/never-fetched" }],
+          },
+        }),
+      ).rejects.toMatchObject({ status: 422, code: "BINDING_INVALID" });
+
+      // 2) 省略 bindings 且全部是真实抓取 URL -> 宿主自动补齐绑定并 0 schemaErrors 接受（故意交 1 条测试桩）
+      const stubRes = await deliverContractResult(f.account, runId, {
+        data: {
+          summary: "binding probe test record",
+          materials: [{ title: "MIT 15.401", url: "https://ocw.mit.edu/courses/15-401/" }],
+        },
+      });
+      expect(stubRes.accepted).toBe(true);
+      expect(stubRes.schemaErrors).toEqual([]);
+
+      // 3) 冻结前自动抽取应识破测试桩并用完整 2 条交付覆写
+      extractPayload = {
+        data: {
+          summary: "已整合 2 门名校大纲",
+          materials: [
+            { title: "MIT 15.401", url: "https://ocw.mit.edu/courses/15-401/" },
+            { title: "Yale ECON 252", url: "https://oyc.yale.edu/economics/econ-252" },
+          ],
+        },
+        bindings: [],
+      };
+      const replaced = await db.withAccount(f.account, (client) =>
+        maybeExtractDeliveryBeforeFreeze(client, f.account, runId),
+      );
+      expect(replaced).toBe(true);
+      const saved = (
+        await f.admin.query("select delivery_draft from swarm_run where account_id=$1 and run_id=$2", [
+          f.account,
+          runId,
+        ])
+      ).rows[0].delivery_draft;
+      expect(saved?.draft?.data?.summary).toBe("已整合 2 门名校大纲");
+      expect(saved?.draft?.data?.materials).toHaveLength(2);
     } finally {
       rmSync(home, { recursive: true, force: true });
       await f.close();

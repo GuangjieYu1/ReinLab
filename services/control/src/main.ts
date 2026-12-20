@@ -319,37 +319,68 @@ async function magpieChatJson(input: {
 }): Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }> {
   const timeout = AbortSignal.timeout(120_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
-  const response = await fetch(`${magpieBaseUrl}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    signal,
-    body: JSON.stringify({
-      model: magpieModel,
-      max_tokens: input.maxTokens ?? 8192,
-      temperature: 0,
-      thinking: { type: "disabled" },
-      messages: [
-        { role: "system", content: input.system },
-        { role: "user", content: input.user },
-      ],
-    }),
-  });
+  const postOnce = async (withResponseFormat: boolean) =>
+    fetch(`${magpieBaseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal,
+      body: JSON.stringify({
+        model: magpieModel,
+        max_tokens: input.maxTokens ?? 8192,
+        temperature: 0,
+        thinking: { type: "disabled" },
+        ...(withResponseFormat ? { response_format: { type: "json_object" } } : {}),
+        messages: [
+          { role: "system", content: input.system },
+          { role: "user", content: input.user },
+        ],
+      }),
+    });
+  let response = await postOnce(true);
+  if (!response.ok && response.status === 400) {
+    const errText = await response.text().catch(() => "");
+    if (/response_format|json_object/i.test(errText)) {
+      response = await postOnce(false);
+    } else {
+      throw new Error(`magpie ${response.status}${errText ? ": " + errText.slice(0, 200) : ""}`);
+    }
+  }
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).slice(0, 200);
     throw new Error(`magpie ${response.status}${detail ? ": " + detail : ""}`);
   }
   const payload = (await response.json().catch(() => ({}))) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
+    choices?: Array<{ message?: { content?: string | null }; finish_reason?: string | null }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number; input_tokens?: number; output_tokens?: number };
   };
   const raw = String(payload?.choices?.[0]?.message?.content ?? "");
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
   const jsonText = (fenced?.[1] ?? raw).trim();
-  let parsed: unknown = jsonText;
+  let parsed: unknown = null;
   try {
     parsed = JSON.parse(jsonText);
   } catch {
-    // 交给上层校验判定不可用，不循环修。
+    // 容错提取最外层 {...} JSON 对象，防止模型在前后附带说明文字导致静默返回 null。
+    const firstBrace = jsonText.indexOf("{");
+    const lastBrace = jsonText.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(jsonText.slice(firstBrace, lastBrace + 1));
+      } catch {
+        parsed = null;
+      }
+    }
+    if (parsed === null) {
+      console.warn(
+        "[magpieChatJson] json_parse_failed",
+        JSON.stringify({
+          finishReason: payload?.choices?.[0]?.finish_reason ?? null,
+          rawLen: raw.length,
+          preview: raw.slice(0, 240),
+        }),
+      );
+      parsed = jsonText;
+    }
   }
   const inputTokens = payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens;
   const outputTokens = payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens;

@@ -419,8 +419,8 @@ export class SwarmDriver {
       round: number;
     }> = [];
     const claimed = await this.db.withAccount(account, async (client) => {
-      // 硬时限巡检：单回合耗时超过 limit_minutes 时主动切 finishing 并排收尾与 60s 兜底，
-      // 不必被动苦等长回合自然返回。
+      // 硬时限巡检：单回合耗时超过 limit_minutes 时主动切 finishing 并排收尾与 240s（4 分钟）宽限兜底，
+      // 不必被动苦等长回合自然返回，同时给足负责人组装完整结构化交付与成稿的时间。
       const expired = (
         await client.query(
           `select run_id, plan_version, round, limit_minutes, active_ms, active_since
@@ -445,7 +445,7 @@ export class SwarmDriver {
         const runId = String(row.run_id);
         const planVersion = Number(row.plan_version ?? 1);
         const round = Number(row.round ?? 1);
-        const deadline = new Date(this.nowMs() + 60_000);
+        const deadline = new Date(this.nowMs() + 240_000);
         const updated = await client.query(
           `update swarm_run
               set state='finishing', finish_reason='limit', finish_deadline=$3,

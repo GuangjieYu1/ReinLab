@@ -536,13 +536,12 @@ export function apply(ctx, config) {
       defineTool({
         name: "research_deliver",
         description:
-          "提交结构化契约交付草稿 {data, bindings}：data 按契约 deliverySchema 组装；每条事实叶子用 binding 指向黑板当前 claim/evidence/probe 或宿主测量，禁止手填来源、坐标或伪造 URL。服务端预校验失败返回 BINDING_INVALID 路径并保留上次合法草稿。",
+          "提交结构化契约交付草稿 {data, bindings?}：data 按契约 deliverySchema 一次性完整组装（禁止交 1 条测试桩探路）；bindings 可省略或只写重点，宿主会自动按 URL / targetId / probeId 补齐未覆盖字段的指针绑定，但仍严格校验所有 URL/坐标/凭证均来自真实抓取与探针。服务端预校验失败返回 BINDING_INVALID 路径并保留上次合法草稿。",
         parameters: {
-          data: { description: "按 deliverySchema 组装的 JSON 交付对象。" },
+          data: { description: "按 deliverySchema 组装的完整 JSON 交付对象。" },
           bindings: {
             type: "array",
-            required: true,
-            description: "交付字段到凭证的绑定列表；pointer 相对 data（RFC6901），* 会展开为实际数组下标。",
+            description: "可选。交付字段到凭证的绑定列表（省略或留空时由宿主自动按 URL/targetId/probeId 补齐）；pointer 相对 data（RFC6901），* 会展开为实际数组下标。",
             items: {
               type: "object",
               properties: {

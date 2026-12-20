@@ -2457,7 +2457,7 @@ export class SwarmService {
           });
           return { cancelKernel: false, finishing: false };
         }
-        const deadline = new Date(now.getTime() + Math.min(60_000, remainingMs));
+        const deadline = new Date(now.getTime() + 240_000);
         await client.query(
           `update swarm_run set state='finishing', finish_reason=$3, finish_deadline=$4,
              state_reason=$5, active_since=coalesce(active_since, now()), updated_at=now()
@@ -3801,7 +3801,7 @@ export class SwarmService {
           )
         ).rowCount;
         if (!alreadyFresh) {
-          const deadline = new Date(Date.now() + 90_000);
+          const deadline = new Date(Date.now() + 180_000);
           await client.query(
             `update swarm_run
                 set finish_deadline=$3,
@@ -3852,7 +3852,7 @@ export class SwarmService {
           spent > 0 &&
           spent < maxCny - 0.05;
         if (reserveBudgetHit) {
-          const deadline = new Date(Date.now() + 60_000);
+          const deadline = new Date(Date.now() + 240_000);
           await client.query(
             `update swarm_run
                 set state='finishing', finish_reason='limit', finish_deadline=$3,
@@ -4277,7 +4277,7 @@ export class SwarmService {
         await consume();
         return;
       }
-      const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+      const deadline = new Date(Date.now() + 240_000);
       await client.query(
         `update swarm_run
             set state='finishing', phase=$6, finish_reason=$3, finish_deadline=$4,
@@ -4321,8 +4321,7 @@ export class SwarmService {
     const near = soft.reached;
     // 已经在 near_limit 跑过一次收尾轮次，不再继续派发普通研究轮次，直接转 finishing 冻结已有成果。
     if (near && row.state === "near_limit") {
-      const remainingMs = Math.max(0, Number(row.limit_minutes) * 60_000 - active);
-      const deadline = new Date(Date.now() + Math.min(60_000, Math.max(15_000, remainingMs)));
+      const deadline = new Date(Date.now() + 240_000);
       await client.query(
         `update swarm_run
             set state='finishing', phase=$4, finish_reason='limit', finish_deadline=$3,
@@ -4677,7 +4676,7 @@ export class SwarmService {
             await this.emitRun(client, account, runId);
             return;
           }
-          const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+          const deadline = new Date(Date.now() + 240_000);
           const finishReason = answered ? "answered" : allBlocked ? "all_blocked" : "limit";
           await client.query(
             `update swarm_run set state='finishing', phase=$6, finish_reason=$3,
@@ -7956,7 +7955,7 @@ export class SwarmService {
                 finishing: true,
               };
             } else {
-              const deadline = new Date(Date.now() + Math.min(60_000, remainingMs));
+              const deadline = new Date(Date.now() + 240_000);
               await client.query(
                 `update swarm_run
                     set state='finishing', finish_reason='answered', finish_deadline=$3,
@@ -8388,7 +8387,7 @@ function kickoffPrompt(plan: SwarmPlan | null): string {
     "候选结论由反驳者（critic）和核实者（verifier）独立审阅（research_review_claim），双方可并行审阅、互不阻塞；核实者只需自己用 web_fetch 或 sense_doc_section 读过原文，宿主会自动关联读取回执。注意：v2 严格双轨门禁下，核实者验过的主张会先停在 awaiting_refute，反驳者（critic）除了对有问题的结论提交 kind='refute', verdict='upheld'，对审阅后无异议的结论也必须逐条提交 kind='refute', verdict='rejected' 放行，它们才会正式晋升为 verified！",
     "只把东西写进自己的 notes.md 不算交付——黑板和任务板都要动，页面才看得见；问题和求助也用 research_submit 发。",
     "写结论与成稿时：正文引用公开原始材料用 [原文](真实公开原始 URL)，出处行与附录再列 claim/evidence UUID；禁止本机路径和未观察链接。",
-    "有契约时在交叉阶段先按 deliverySchema 用 research_deliver 交结构化草稿 data 与记录级 bindings（按材料条目绑定来源即可），然后必须安排独立反驳者（critic）用 research_query(include=\"draft\") 通读整份草稿并调用 research_review_delivery 给出系统级审查意见（审深度、广度、内部自洽、时长/先修逻辑与付费/未核实渗漏）；被退回（revise）时先补齐缺口再交修订版，审查通过后再收尾交成稿。",
+    "有契约时先按 deliverySchema 用 research_deliver 直接一次性提交完整的结构化草稿 data（不要交 1 条测试桩探路！bindings 可留空或只填重点，宿主会自动按 URL / targetId / probeId 补齐全部指针绑定，仍严格校验每个 URL 与坐标来自真实抓取/探针），然后必须安排独立反驳者（critic）用 research_query(include=\"draft\") 通读整份草稿并调用 research_review_delivery 给出系统级审查意见（审深度、广度、内部自洽、时长/先修逻辑与付费/未核实渗漏）；被退回（revise）时先补齐缺口再交修订版，审查通过后再收尾交成稿。",
     "discovery 前两轮各自独立探索，持久屏障跨过后才互相借鉴；audit/supplement 起步交叉；短约在最后独立交付后同轮 cross。",
     `这次额度是 ${rounds} 轮、${plan?.limits.minutes ?? MIN_MINUTES} 分钟。用 wait_agent 收齐产出，不要停下来等用户。`,
     "队员要用 research_files 在 team/<队员名>/ 里写自己的记录（目录会自己建出来）；不要读写别人的目录。",
@@ -8408,7 +8407,7 @@ function finishPrompt(row: RunRow): string {
     "现在进入收尾阶段：不要再新增任务、检索或用 bash 探索新网址。",
     `收尾原因：${row.finish_reason ?? "到达额度或用户要求结束"}。${deadline ? `收尾截止：${deadline}。` : ""}`,
     "请立刻把已核实和已读取的候选结论与出处写进黑板（research_submit / research_review_claim）。",
-    "随后调用 research_deliver 提交符合 deliverySchema 的结构化结果 data 与记录级 bindings，再调用 research_narrative 提交完整成稿（narrative）。",
+    "随后立刻调用 research_deliver 一次性提交包含全部已核实与候选材料的完整结构化结果 data（bindings 可留空由宿主按 URL/targetId/probeId 自动补齐），再调用 research_narrative 提交完整成稿（narrative）。",
     "正文引用公开原始材料写 [原文](真实公开原始 URL)，出处行与附录列 claim/evidence ID；禁止本机路径和未观察链接。",
     "还没核实的结论照实标成候选或缺口，不要伪装成已核实；写完就结束这一轮。",
   ].join("\n");
