@@ -316,8 +316,12 @@ async function magpieChatJson(input: {
   user: string;
   signal?: AbortSignal;
   maxTokens?: number;
-}): Promise<{ json: unknown; usage?: { inputTokens: number; outputTokens: number } }> {
-  const timeout = AbortSignal.timeout(120_000);
+}): Promise<{
+  json: unknown;
+  finishReason?: string | null;
+  usage?: { inputTokens: number; outputTokens: number };
+}> {
+  const timeout = AbortSignal.timeout(240_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
   const postOnce = async (withResponseFormat: boolean) =>
     fetch(`${magpieBaseUrl}/v1/chat/completions`, {
@@ -382,13 +386,14 @@ async function magpieChatJson(input: {
       parsed = jsonText;
     }
   }
+  const finishReason = payload?.choices?.[0]?.finish_reason ?? null;
   const inputTokens = payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens;
   const outputTokens = payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens;
   const usage =
     typeof inputTokens === "number" && typeof outputTokens === "number"
       ? { inputTokens, outputTokens }
       : undefined;
-  return { json: parsed, ...(usage ? { usage } : {}) };
+  return { json: parsed, finishReason, ...(usage ? { usage } : {}) };
 }
 const swarmExtractCandidatesViaMagpie = async (input: {
   text: string;
@@ -424,58 +429,72 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   documents?: unknown[];
   narrative: string | null;
 }) => {
-  const claims = input.claims.slice(0, 250).map((raw) => {
+  const claims = input.claims.slice(0, 150).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
     return {
       id: row.id,
       version: row.version,
-      text: row.text,
+      text: typeof row.text === "string" ? row.text.slice(0, 280) : row.text,
       status: row.status,
       targetId: row.target_id ?? row.targetId ?? null,
       dimensionIds: row.dimension_ids ?? row.dimensionIds ?? [],
-      scope: row.scope ?? null,
-      conditions: row.conditions ?? [],
-      validWindow: row.valid_window ?? row.validWindow ?? null,
     };
   });
-  const evidence = input.evidence.slice(0, 250).map((raw) => {
+  const evidence = input.evidence.slice(0, 150).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
+    const src = (row.source ?? {}) as Record<string, any>;
+    const loc = (row.locator ?? {}) as Record<string, any>;
     return {
       id: row.id,
-      source: row.source,
-      locator: row.locator,
-      access: row.access,
-      how: row.how,
+      source: {
+        kind: src.kind,
+        title: typeof src.title === "string" ? src.title.slice(0, 120) : undefined,
+        ref: src.ref,
+      },
+      quote: typeof loc.quote === "string" ? loc.quote.slice(0, 160) : undefined,
       docId: row.doc_id ?? row.docId ?? null,
       probeId: row.probe_id ?? row.probeId ?? null,
     };
   });
-  // 只把已通过质检的探针送给抽取器，并裁掉大文件树/正文数组避免撑爆上下文。
+  // 只把已通过质检的探针送给抽取器，并精简为关键摘要字段，避免大对象撑爆模型上下文。
   const probes = input.probes
     .filter((raw) => Boolean((raw as Record<string, unknown> | null)?.passed === true))
-    .slice(0, 160)
+    .slice(0, 140)
     .map((raw) => {
       const row = (raw ?? {}) as Record<string, any>;
-      const measurements = (row.measurements ?? {}) as Record<string, unknown>;
-      const { files: _files, tree: _tree, snippets: _snippets, sourceItems: _items, ...publicMeasurements } =
-        measurements;
+      const measurements = (row.measurements ?? {}) as Record<string, any>;
       const canonicalRepo =
-        typeof publicMeasurements.canonicalRepo === "string" &&
-        /^[^/\s]+\/[^/\s]+$/.test(publicMeasurements.canonicalRepo.trim())
-          ? publicMeasurements.canonicalRepo.trim()
+        typeof measurements.canonicalRepo === "string" &&
+        /^[^/\s]+\/[^/\s]+$/.test(measurements.canonicalRepo.trim())
+          ? measurements.canonicalRepo.trim()
           : null;
+      const url =
+        measurements.finalUrl ??
+        measurements.url ??
+        measurements.sourceUrl ??
+        (canonicalRepo ? `https://github.com/${canonicalRepo}` : null);
       return {
         id: row.id,
         passed: true,
         targetKey: row.target_key ?? row.targetKey ?? null,
         requirementId: row.requirement_id ?? row.requirementId ?? null,
         measurements: {
-          ...publicMeasurements,
-          ...(canonicalRepo ? { repoUrl: `https://github.com/${canonicalRepo}` } : {}),
+          ...(url ? { url } : {}),
+          ...(measurements.sourceUrl ? { sourceUrl: measurements.sourceUrl } : {}),
+          ...(measurements.finalUrl ? { finalUrl: measurements.finalUrl } : {}),
+          ...(measurements.landingUrl ? { landingUrl: measurements.landingUrl } : {}),
+          ...(typeof measurements.title === "string" ? { title: measurements.title.slice(0, 120) } : {}),
+          ...(canonicalRepo ? { canonicalRepo, repoUrl: `https://github.com/${canonicalRepo}` } : {}),
+          ...(measurements.license ? { license: measurements.license } : {}),
+          ...(measurements.pageCount ?? measurements.pages ? { pages: measurements.pageCount ?? measurements.pages } : {}),
+          ...(measurements.wgs84 ? { wgs84: measurements.wgs84 } : {}),
+          ...(measurements.poiId ? { poiId: measurements.poiId } : {}),
+          ...(measurements.width && measurements.height ? { width: measurements.width, height: measurements.height } : {}),
+          ...(measurements.hasCaptions !== undefined ? { hasCaptions: measurements.hasCaptions } : {}),
         },
       };
     });
-  const items = (input.items ?? []).slice(0, 200).map((item) => ({
+  const items = (input.items ?? []).slice(0, 140).map((item) => ({
     itemId: item.itemId,
     kind: item.kind,
     targetId: item.targetId ?? null,
@@ -487,14 +506,13 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     finalUrl: item.finalUrl ?? null,
     landingUrl: item.landingUrl ?? null,
     mime: item.mime,
-    measurements: item.measurements ?? {},
   }));
-  const documents = (input.documents ?? []).slice(0, 160).map((raw) => {
+  const documents = (input.documents ?? []).slice(0, 140).map((raw) => {
     const row = (raw ?? {}) as Record<string, any>;
     return {
       docId: row.doc_id ?? row.docId ?? null,
       url: row.final_url ?? row.url_key ?? null,
-      title: typeof row.title === "string" ? row.title.slice(0, 200) : null,
+      title: typeof row.title === "string" ? row.title.slice(0, 140) : null,
       pageType: row.page_type ?? row.pageType ?? null,
     };
   });
@@ -539,15 +557,30 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     items,
     documents,
     allowedUrls,
-    narrative: input.narrative ? input.narrative.slice(0, 32000) : null,
+    narrative: input.narrative ? input.narrative.slice(0, 20000) : null,
   };
-  const extracted = await magpieChatJson({
-    system:
-      "你是研究收尾交付抽取器。只根据给定契约、主张（claims）、证据（evidence）、已通过探针（probes）、Evidence Pack items、已抓取文档（documents）与正文，抽取严格符合 deliverySchema 的结构化 data 与 bindings。只输出严格 JSON：{\"data\":{...},\"bindings\":[{pointer,targetId,claimId?,claimVersion?,from,field?,evidenceIds?,probeIds?}]}。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；凡在 claims / probes（已通过探针）/ documents（已抓取网页、PDF、视频、代码仓）中出现的有效材料，应尽量完整收录到目标数组（如 materials / spots / places），不要只挑 1 条；2) data 中每一条事实字段必须被至少一条 binding 覆盖（复合对象/数组项如 /targetResults/0、/places/0、/materials/0、/spots/0 推荐直接绑定该对象指针并设 from:\"record\"，附带对应的 claimId/claimVersion/evidenceIds/probeIds；纯标量可用 claim.text/wgs84/sourceUrl/assetId/evidenceId）；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84 坐标对 [lng,lat]、assetId（即 items[].itemId）、evidenceId（即 evidence[].id）、probeId（即 probes[].id）必须一字不差从输入中复制；未核实到的可选字段请省略或置空；4) 若完全无可用事实输出 {\"data\":null,\"bindings\":[]}。",
-    user: JSON.stringify(payload),
-    maxTokens: 24576,
+  const extractSystem =
+    "你是研究收尾交付抽取器。只根据给定契约、主张（claims）、证据（evidence）、已通过探针（probes）、Evidence Pack items、已抓取文档（documents）与正文，抽取严格符合 deliverySchema 的结构化 data。只输出严格 JSON：{\"data\":{...}}（不要输出 bindings，宿主会按真实证据自动补齐全部绑定）。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；凡在 claims / probes（已通过探针）/ documents（已抓取网页、PDF、视频、代码仓）中出现的有效材料，应尽量完整收录到目标数组（如 materials / targetResults / spots / places），不要只挑 1 条；2) 控制体积防止输出截断：每条条目的说明/摘要控制在 60 字以内，不要抄写长篇原文摘录或超长 digest/toc 字段，只保留必填及高价值精简字段，确保整个 JSON 完整闭合；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84/coordinates 坐标对 [lng,lat] 必须一字不差取自已通过 geo_point 探针的 measurements.wgs84（未做过新 geo_point 探针时不要输出 geometry/coordinates，直接省略该可选字段）；所有 assetId/evidenceId/probeId 必须一字不差从输入中复制；4) 若完全无可用事实输出 {\"data\":null}。";
+  const userPayload = JSON.stringify(payload);
+  let extracted = await magpieChatJson({
+    system: extractSystem,
+    user: userPayload,
+    maxTokens: 28672,
   });
-  const parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
+  let parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
+  if (
+    (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined) &&
+    extracted.finishReason === "length"
+  ) {
+    extracted = await magpieChatJson({
+      system:
+        extractSystem +
+        "【极限紧凑模式】上次输出触发长度截断：请将每条数组项压缩至最精简必填字段（每条描述 ≤40 字、省略所有可选长文本），总数组不超过 50 条，确保 JSON 严格闭合！",
+      user: userPayload,
+      maxTokens: 28672,
+    });
+    parsed = extracted.json as { data?: unknown; bindings?: unknown } | null;
+  }
   if (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined)
     return null;
   return {

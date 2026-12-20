@@ -2107,8 +2107,20 @@ export async function buildContractResult(
         const errPtrs = (validate.errors ?? [])
           .map((e) => String(e.instancePath ?? ""))
           .filter(Boolean);
-        if (pruneBadArrayElements(finalData, errPtrs)) {
-          ok = validate(finalData);
+        let repairedAny = false;
+        for (const errPtr of errPtrs) {
+          if (repairInvalidPointer(finalData, schemaRoot, parsePointerSegmentsUnsafe(errPtr))) {
+            repairedAny = true;
+          }
+        }
+        if (repairedAny) ok = validate(finalData);
+        if (!ok) {
+          const remainingErrPtrs = (validate.errors ?? [])
+            .map((e) => String(e.instancePath ?? ""))
+            .filter(Boolean);
+          if (pruneBadArrayElements(finalData, remainingErrPtrs)) {
+            ok = validate(finalData);
+          }
         }
       }
       if (!ok) {
@@ -2196,35 +2208,39 @@ function repairInvalidPointer(
   segments: string[],
 ): boolean {
   if (!segments.length) return false;
-  const schema = schemaAtPath(schemaRoot, segments);
-  const required = schemaIsRequired(schemaRoot, segments);
-  const parentSegments = segments.slice(0, -1);
-  const last = segments.at(-1) as string;
-  const parent = parentSegments.length ? readPointerValue(data, parentSegments) : data;
-  if (isPlainObject(parent) && hasOwn(parent, last)) {
-    if (!required) {
-      delete parent[last];
-      return true;
+  // 从坏叶子向上查找最近的可删/可置空可选对象属性（如 /targetResults/0/stopPatch/geometry/coordinates
+  // -> 删除可选的 geometry，完整保留 targetResults[0]）；遇到数组边界时停止，交给 pruneBadArrayElements。
+  for (let len = segments.length; len >= 1; len -= 1) {
+    const cur = segments.slice(0, len);
+    const parentSegments = cur.slice(0, -1);
+    const last = cur.at(-1) as string;
+    const parent = parentSegments.length ? readPointerValue(data, parentSegments) : data;
+    if (Array.isArray(parent)) {
+      const index = Number(last);
+      if (Number.isSafeInteger(index) && index >= 0 && index < parent.length) {
+        if (schemaAllowsNull(schemaAtPath(schemaRoot, cur))) {
+          parent[index] = null;
+          return true;
+        }
+      }
+      break;
     }
-    if (schemaAllowsNull(schema)) {
-      parent[last] = null;
-      return true;
-    }
-    if (schema && (schema.type === "array" || schema.items) && Array.isArray(parent[last])) {
-      parent[last] = [];
-      return true;
-    }
-    return false;
-  }
-  if (Array.isArray(parent)) {
-    const index = Number(last);
-    if (Number.isSafeInteger(index) && index >= 0 && index < parent.length) {
+    if (isPlainObject(parent) && hasOwn(parent, last)) {
+      const schema = schemaAtPath(schemaRoot, cur);
+      const required = schemaIsRequired(schemaRoot, cur);
+      if (!required) {
+        delete parent[last];
+        return true;
+      }
       if (schemaAllowsNull(schema)) {
-        parent[index] = null;
+        parent[last] = null;
+        return true;
+      }
+      if (schema && (schema.type === "array" || schema.items) && Array.isArray(parent[last])) {
+        parent[last] = [];
         return true;
       }
     }
-    return false;
   }
   return false;
 }
@@ -3009,7 +3025,7 @@ export async function maybeExtractDeliveryBeforeFreeze(
       seq,
     };
     const items = await collectDraftItemsForRun(client, account, runId, contract, version);
-    const timeoutMs = rt.extractTimeoutMs ?? 120_000;
+    const timeoutMs = rt.extractTimeoutMs ?? 240_000;
     const extracted = await withHardTimeout(
       rt.extractDelivery({
         account,
