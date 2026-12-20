@@ -1881,6 +1881,28 @@ export async function buildContractResult(
       if (typeof raw === "string") for (const url of matchedUrls(raw)) credentialUrls.add(url);
     }
   }
+  // 本次运行通过宿主机真探针（passed=true）的地理坐标与资产 URL 同样属于本轮一手观测凭证，
+  // 避免记录绑定了同目标其他探针或主结论时，合法探针坐标被误判为无凭证。
+  const runPassedProbes = (
+    await client.query(
+      `select id, measurements from swarm_probe
+        where account_id=$1 and run_id=$2 and passed=true limit 200`,
+      [cut.account, cut.runId],
+    )
+  ).rows as Array<{ id?: string; measurements?: unknown }>;
+  for (const rp of runPassedProbes) {
+    if (typeof rp.id === "string" && rp.id.trim()) credentialIds.probeId.add(rp.id.trim());
+    const m = parseJsonObj(rp.measurements);
+    if (isCoordinatePair(m.wgs84)) credentialCoords.push(m.wgs84 as [number, number]);
+    if (isCoordinatePair(m.rawCoords)) credentialCoords.push(m.rawCoords as [number, number]);
+    for (const key of ["url", "sourceUrl", "finalUrl", "landingUrl", "pageUrl", "htmlUrl", "repoUrl"]) {
+      const raw = m[key];
+      if (typeof raw === "string") for (const url of matchedUrls(raw)) credentialUrls.add(url);
+    }
+    if (typeof m.canonicalRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.canonicalRepo.trim())) {
+      credentialUrls.add(tryNormalizeUrlValue(`https://github.com/${m.canonicalRepo.trim()}`));
+    }
+  }
   // 仅在非宽松草稿校验且有显式禁用键时拦截；宽松冻结改为记录级溯源，不再因普通描述叶子未单独绑定而删数据。
   for (const forbiddenPointer of forbidden) {
     const segs = parsePointerSegmentsUnsafe(forbiddenPointer);
@@ -2727,16 +2749,42 @@ function autoCompleteDeliveryBindings(input: {
           )
           .map((p) => String(p.id))
       : passedProbeIds;
-    const evList = matchedEvidences.length ? matchedEvidences : allEvidenceIds.slice(0, 6);
-    const probeList = matchedProbes.length
-      ? matchedProbes
-      : targetProbes.length
-        ? targetProbes.slice(0, 6)
-        : passedProbeIds.slice(0, 6);
+    const bindingTargetId = fallbackTarget(preferredTarget ?? matchedClaim?.target_id);
+    // 严格遵守 buildContractResult 约束：
+    // 1) 若绑定了 claimId，所附 evidenceIds 必须 100% 属于该 claim 当前版（绝不混入别的 claim 的 evidence）；
+    // 2) 非 discovery 模式下，所附 probeIds 必须属于同一 targetId 或 __global__（绝不跨 target 混绑）。
+    const claimEvs = matchedClaim
+      ? (claimEvidenceMap.get(`${matchedClaim.id}:${matchedClaim.version}`) ?? [])
+      : [];
+    const claimEvSet = new Set(claimEvs);
+    const evList = matchedClaim
+      ? (() => {
+          const matchedOwn = matchedEvidences.filter((id) => claimEvSet.has(id));
+          return matchedOwn.length ? matchedOwn : claimEvs.slice(0, 24);
+        })()
+      : matchedEvidences.length
+        ? matchedEvidences
+        : allEvidenceIds.slice(0, 6);
+    const probeAllowedForTarget = (probeId: string): boolean => {
+      if (!bindingTargetId) return true;
+      const p = probeRows.find((row) => String(row.id) === probeId);
+      if (!p) return false;
+      const tk = String(p.target_key ?? "");
+      return tk === bindingTargetId || tk === "__global__";
+    };
+    const scopedMatchedProbes = matchedProbes.filter(probeAllowedForTarget);
+    const scopedTargetProbes = targetProbes.filter(probeAllowedForTarget);
+    const probeList = scopedMatchedProbes.length
+      ? scopedMatchedProbes
+      : scopedTargetProbes.length
+        ? scopedTargetProbes.slice(0, 6)
+        : bindingTargetId
+          ? []
+          : passedProbeIds.slice(0, 6);
     if (!matchedClaim && probeList.length === 0 && evList.length === 0) return null;
     return {
       pointer,
-      targetId: fallbackTarget(preferredTarget ?? matchedClaim?.target_id),
+      targetId: bindingTargetId,
       ...(matchedClaim
         ? { claimId: String(matchedClaim.id), claimVersion: Number(matchedClaim.version ?? 1) }
         : {}),
