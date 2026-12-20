@@ -142,6 +142,13 @@ export function mountCurriculumRuntime(rootEl: HTMLElement, opts: CurriculumMoun
     if (destroyed || !S.project) return;
     if (S.step === 4) { renderV04Stage(); renderTutorBody(); if (S.examOpen) renderExam(); }
   });
+  onDoc('click', (ev: Event) => {
+    if (destroyed || !S.tutorHistoryOpen) return;
+    const t = ev.target as HTMLElement | null;
+    if (t?.closest?.('#curr-tutor-thbar')) return;
+    S.tutorHistoryOpen = false;
+    renderTutorThreadBar();
+  });
 
 
 // ── 全局状态 ──────────────────────────────────────────────────────────────────
@@ -158,6 +165,9 @@ const S = {
   tutorMode: 'qa',
   tutorPersona: null,    // 04：platonic | direct | drill（null → 读侧写 preferredStyle）
   tutorHistory: [],      // {role,text}[]
+  tutorThreadId: null,   // 04：当前活跃伴学对话线程 id
+  tutorHistoryOpen: false, // 04：伴学历史对话抽屉展开态
+  tutorShowAll: false,   // 04：单线程超长时是否展开全部消息
   swarmPollTimer: null,
   healthTimer: null,
   genPollTimers: {},     // nodeId+lessonNo → timer
@@ -657,7 +667,7 @@ function resetProjectUi() {
   const nodes = S.project?.nodes || [];
   S.nodeId = (nodes.find(n => n.status === 'learning' && (n.lessons || []).length) || nodes.find(n => n.status === 'learning') || nodes[0])?.id || null;
   S.lessonIdx = null; S.lessonPage = 0;
-  S.tutorHistory = []; S.tutorNode = null;
+  S.tutorHistory = []; S.tutorNode = null; S.tutorThreadId = null; S.tutorHistoryOpen = false; S.tutorShowAll = false;
   S.bpChanged = new Set(); S.bpDirty = false;
   S.examOpen = false; S.theater = false;
   if (S.genQueue) S.genQueue.stop = true;
@@ -3557,6 +3567,123 @@ function syncShellFlags() {
   app.dataset.exam = S.step === 4 && S.examOpen ? '1' : '0';
 }
 
+function tutorThreadsOf(p, nodeId) {
+  const list = Array.isArray(p?.tutorThreads?.[nodeId]) ? p.tutorThreads[nodeId] : [];
+  if (list.length) return list;
+  const legacy = Array.isArray(p?.tutor?.[nodeId]) ? p.tutor[nodeId] : [];
+  if (!legacy.length) return [];
+  const firstUser = legacy.find(m => m.role === 'user');
+  const rawTitle = String(firstUser?.content || '').replace(/^\/[^\s]+\s*/g, '').replace(/\s+/g, ' ').trim();
+  return [{
+    id: `th-legacy-${nodeId}`,
+    title: rawTitle ? (rawTitle.length > 28 ? `${rawTitle.slice(0, 28)}…` : rawTitle) : '历史对话',
+    lessonNo: firstUser?.lessonNo || '',
+    createdAt: legacy[0]?.at || '',
+    updatedAt: legacy[legacy.length - 1]?.at || '',
+    turns: legacy,
+  }];
+}
+
+function mapTutorTurns(turns) {
+  return (turns || []).map(m => ({
+    role: m.role === 'user' ? 'user' : 'ai',
+    text: m.content,
+    lessonNo: m.lessonNo,
+    slidePage: m.slidePage,
+    whiteboard: m.whiteboard || null,
+    anatomy: m.anatomy || null,
+    teaching: m.role === 'assistant' ? (m.teaching || null) : null,
+    at: m.at || '',
+  }));
+}
+
+function hydrateTutorForNode(p, nodeId) {
+  const threads = tutorThreadsOf(p, nodeId);
+  const activeId = p?.activeTutorThread?.[nodeId];
+  const active = threads.find(th => th.id === activeId) || threads[0] || null;
+  S.tutorThreadId = active?.id || null;
+  S.tutorShowAll = false;
+  S.tutorHistoryOpen = false;
+  S.tutorHistory = active ? mapTutorTurns(active.turns) : mapTutorTurns(p?.tutor?.[nodeId] || []);
+}
+
+function renderTutorThreadBarHtml(p, n) {
+  const threads = tutorThreadsOf(p, n.id);
+  const active = threads.find(th => th.id === S.tutorThreadId) || threads[0] || null;
+  const title = active?.title || '新对话';
+  const count = threads.length;
+  const listHtml = S.tutorHistoryOpen ? `
+    <div class="curr-mt-thpop" id="curr-mt-thpop" role="menu">
+      <div class="curr-mt-thpop-hd"><span>本单元历史对话（${count}）</span><small>JSONL + 主档双落盘 · 永不丢失</small></div>
+      ${count ? `<div class="curr-mt-thlist">${threads.map(th => {
+        const turns = th.turns || [];
+        const rounds = Math.ceil(turns.filter(t => t.role === 'user').length || turns.length / 2);
+        const hasWb = turns.some(t => t.whiteboard);
+        const isAct = active && th.id === active.id;
+        return `<button type="button" class="curr-mt-thitem" data-thid="${esc(th.id)}" data-on="${isAct ? 1 : 0}" role="menuitem">
+          <span class="curr-mt-thname">${isAct ? '● ' : ''}${esc(th.title || '新对话')}</span>
+          <small>${th.lessonNo ? `L${esc(th.lessonNo)} · ` : ''}${rounds} 轮${hasWb ? ' · 白板' : ''}${th.updatedAt ? ` · ${fmtDate(th.updatedAt).slice(5)} ${fmtTime(th.updatedAt)}` : ''}</small>
+        </button>`;
+      }).join('')}</div>` : '<p class="curr-mt-thempty">尚无历史对话，发问后会自动归档。</p>'}
+    </div>` : '';
+  return `<div class="curr-mt-thbar">
+    <button type="button" class="curr-mt-thbtn" id="curr-tutor-hist" aria-expanded="${S.tutorHistoryOpen ? 'true' : 'false'}" title="切换本单元历史伴学会话">
+      <span class="curr-mt-thtitle">${esc(title)}</span>
+      <small>历史${count ? ` (${count})` : ''} ▾</small>
+    </button>
+    <button type="button" class="curr-mt-newbtn" id="curr-tutor-new" title="开启干净新对话（旧对话自动保留，长期侧写不丢）">+ 新对话</button>
+    ${listHtml}
+  </div>`;
+}
+
+function renderTutorThreadBar() {
+  const host = $('#curr-tutor-thbar');
+  const p = S.project;
+  const n = curNode();
+  if (!host || !p || !n) return;
+  host.innerHTML = renderTutorThreadBarHtml(p, n);
+  $('#curr-tutor-hist', host)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    S.tutorHistoryOpen = !S.tutorHistoryOpen;
+    renderTutorThreadBar();
+  });
+  $('#curr-tutor-new', host)?.addEventListener('click', async () => {
+    if (S.tutorBusy) { toast('导师正在回答上一问'); return; }
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor/threads`, {
+        lessonNo: S.lessonIdx || undefined,
+      });
+      if (r.project) S.project = r.project;
+      tutorSpeakStop();
+      hydrateTutorForNode(S.project || p, n.id);
+      opts.onOpenWhiteboard?.(null);
+      renderTutorThreadBar();
+      renderTutorBody();
+      $('#curr-tutor-ta')?.focus();
+      toast('已开启新对话，旧对话已保存在历史中', 'ok');
+    } catch (err) {
+      toast(`新建对话失败：${err.message}`, 'error');
+    }
+  });
+  $$('[data-thid]', host).forEach(btn => btn.addEventListener('click', async () => {
+    if (S.tutorBusy) { toast('导师正在回答上一问'); return; }
+    const tid = btn.dataset.thid;
+    if (!tid) return;
+    if (tid === S.tutorThreadId) { S.tutorHistoryOpen = false; renderTutorThreadBar(); return; }
+    try {
+      const r = await api('PUT', `/api/projects/${p.id}/nodes/${n.id}/tutor/threads/${encodeURIComponent(tid)}/activate`);
+      if (r.project) S.project = r.project;
+      tutorSpeakStop();
+      hydrateTutorForNode(S.project || p, n.id);
+      opts.onOpenWhiteboard?.(null);
+      renderTutorThreadBar();
+      renderTutorBody();
+    } catch (err) {
+      toast(`切换对话失败：${err.message}`, 'error');
+    }
+  }));
+}
+
 function renderV04() {
   const v = $('#curr-v04');
   if (!v) return;
@@ -3573,16 +3700,7 @@ function renderV04() {
   if (S.tutorNode !== n.id) {
     tutorSpeakStop();
     S.tutorNode = n.id;
-    S.tutorHistory = (p.tutor?.[n.id] || []).slice(-20).map(m => ({
-      role: m.role === 'user' ? 'user' : 'ai',
-      text: m.content,
-      lessonNo: m.lessonNo,
-      slidePage: m.slidePage,
-      whiteboard: m.whiteboard || null,
-      anatomy: m.anatomy || null,
-      teaching: m.role === 'assistant' ? (m.teaching || null) : null,
-      at: m.at || '',
-    }));
+    hydrateTutorForNode(p, n.id);
     opts.onOpenWhiteboard?.(null);
     opts.onOpenAnatomy?.(null);
   }
@@ -3599,6 +3717,7 @@ function renderV04() {
           <button class="curr-lp-badge" id="curr-lp-badge" data-open-profile="profile" title="学习者侧写、Hermes 后台画像与对话落盘">${MT_ICON.file}<span>侧写 · <b>${lpDiff(p)}</b></span></button>
           <button class="curr-mt-tog" id="curr-tutor-tog" title="收起伴学" aria-label="收起伴学">${MT_ICON.collapse}</button></div>
         <div class="curr-mt-refs" id="curr-tutor-mounts">${tutorMountsHtml(p, n)}</div>
+        <div id="curr-tutor-thbar"></div>
       </header>
       <div class="curr-mt-body" id="curr-tutor-body"></div>
       <div class="curr-mt-foot">
@@ -3618,6 +3737,7 @@ function renderV04() {
     </aside>`;
 
   renderLessonsPanel();
+  renderTutorThreadBar();
   renderTutorBody();
 
   $('#curr-tutor-tog', v)?.addEventListener('click', () => setTutorCollapsed(true));
@@ -5170,16 +5290,22 @@ function askTutor(mode, message, quote) {
 function renderTutorBody() {
   const body = $('#curr-tutor-body');
   if (!body) return;
-  const empty = S.tutorHistory.length === 0;
+  const total = S.tutorHistory.length;
+  const empty = total === 0;
   body.dataset.empty = empty ? '1' : '0';
   const chips = $('#curr-mt-chips');
   if (chips) chips.hidden = empty;
+  const startIdx = !S.tutorShowAll && total > 24 ? total - 24 : 0;
+  const hiddenCount = startIdx;
+  const foldHtml = hiddenCount > 0
+    ? `<div class="curr-mt-fold"><button type="button" id="curr-mt-showall">展开更早 ${hiddenCount} 条对话（共 ${total} 条已落盘）</button></div>`
+    : '';
   body.innerHTML = (empty
     ? `<div class="curr-mt-empty">
         <p>在页边写下疑问，或在幻灯片上划选一句话直接问导师。</p>
         <ol>${MT_STARTERS.map(q => `<li><button data-q="${esc(q)}">${esc(q)}</button></li>`).join('')}</ol>
       </div>`
-    : S.tutorHistory.map((m, i) => m.role === 'sys' ? `
+    : foldHtml + S.tutorHistory.slice(startIdx).map((m, relIdx) => { const i = startIdx + relIdx; return m.role === 'sys' ? `
       <div class="curr-mt-sync" role="note"><span>— 已自动同步检查点 · 原始对话已落盘 —</span></div>` : m.role === 'user' ? `
       <div class="curr-mt-q"><b aria-hidden="true">Q</b>
         <div>${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>${m.meta ? `<small>${esc(m.meta)}</small>` : ''}` : `<p>${esc(String(m.text).replace(/\s*（当前正在看第[^）]*）\s*$/, ''))}</p>`}</div>
@@ -5213,10 +5339,14 @@ function renderTutorBody() {
               <button type="button" class="curr-an-open" data-ti="${i}">打开互动原理机 ↗</button>
             </div>
           </div>` : ''}
-      </article>`).join('')) +
+      </article>`; }).join('')) +
     `<div id="curr-tutor-typing" ${S.tutorBusy && !S.tutorHistory[S.tutorHistory.length - 1]?.streaming ? '' : 'hidden'}>
       <article class="curr-mt-a"><header><span>导师正在批注…</span></header>
       <div class="curr-chat-typing"><i></i><i></i><i></i></div></article></div>`;
+  $('#curr-mt-showall', body)?.addEventListener('click', () => {
+    S.tutorShowAll = true;
+    renderTutorBody();
+  });
   body.scrollTop = body.scrollHeight;
 }
 
@@ -5601,6 +5731,7 @@ async function sendTutor(preset, quote, boardContext) {
       ...(slash.mode ? { mode: TUTOR_MODE_API[slash.mode] || 'read' } : {}),
       ...(slash.persona ? { persona: slash.persona } : {}),
       ...(slash.whiteboard ? { forceWhiteboard: true } : {}),
+      ...(S.tutorThreadId ? { threadId: S.tutorThreadId } : {}),
       lessonNo: S.lessonIdx,
       slidePage,
       selectedQuote: quote || undefined,
@@ -5638,6 +5769,9 @@ async function sendTutor(preset, quote, boardContext) {
       : await api('POST', `/api/projects/${p.id}/nodes/${n.id}/tutor`, payload);
 
     if (r.project && S.project?.id === r.project.id) { S.project = r.project; syncProfileBadges(); }
+    if (r.threadId) S.tutorThreadId = r.threadId;
+    else if (S.project?.activeTutorThread?.[n.id]) S.tutorThreadId = S.project.activeTutorThread[n.id];
+    renderTutorThreadBar();
     const wb = r.whiteboard || null;
     const savedTurns = r.project?.tutor?.[n.id] || [];
     const lastSavedAi = [...savedTurns].reverse().find((t) => t.role === 'assistant');

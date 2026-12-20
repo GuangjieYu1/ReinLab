@@ -3908,3 +3908,48 @@
   margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(20, 20, 20, 0.16);
 }
 .curr-ap-supp small { font-size: 11px; color: #666; }
+
+/* ── 04 伴学多会话线程条与历史抽屉（极简莱茵档案风） ── */
+.curr-mt-thbar {
+  position: relative; display: flex; align-items: center; gap: 6px;
+  margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(20, 20, 20, 0.14);
+}
+.curr-mt-thbtn {
+  flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 3px 8px; font-size: 11px; text-align: left; cursor: pointer;
+  border: 1px solid rgba(20, 20, 20, 0.16); background: rgba(255, 252, 245, 0.9); color: #1a1a1a;
+}
+.curr-mt-thbtn:hover { border-color: #1a1a1a; }
+.curr-mt-thtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.curr-mt-thbtn small { flex-shrink: 0; color: #666; font-size: 10px; }
+.curr-mt-newbtn {
+  flex-shrink: 0; padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+  border: 1px solid #1a1a1a; background: #1a1a1a; color: #fbf8f1;
+}
+.curr-mt-newbtn:hover { background: #c94a2b; border-color: #c94a2b; }
+.curr-mt-thpop {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
+  border: 1px solid #1a1a1a; background: #fbf8f1; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
+  max-height: 260px; display: flex; flex-direction: column;
+}
+.curr-mt-thpop-hd {
+  display: flex; align-items: center; justify-content: space-between; padding: 6px 8px;
+  font-size: 10px; border-bottom: 1px solid rgba(20, 20, 20, 0.12); background: #f3ede0; color: #333;
+}
+.curr-mt-thpop-hd small { color: #5f6f52; font-weight: 600; }
+.curr-mt-thlist { overflow-y: auto; display: flex; flex-direction: column; }
+.curr-mt-thitem {
+  display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; text-align: left; cursor: pointer;
+  border: 0; border-bottom: 1px solid rgba(20, 20, 20, 0.08); background: transparent; color: #1a1a1a;
+}
+.curr-mt-thitem:hover { background: rgba(201, 74, 43, 0.08); }
+.curr-mt-thitem[data-on="1"] { background: #f3ede0; }
+.curr-mt-thname { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.curr-mt-thitem small { font-size: 10px; color: #666; }
+.curr-mt-thempty { margin: 0; padding: 10px; font-size: 11px; color: #777; }
+.curr-mt-fold { text-align: center; padding: 6px 0 10px; }
+.curr-mt-fold button {
+  font-size: 11px; padding: 4px 10px; cursor: pointer; color: #444;
+  border: 1px dashed rgba(20, 20, 20, 0.25); background: rgba(255, 252, 245, 0.8);
+}
+.curr-mt-fold button:hover { border-color: #1a1a1a; color: #111; }

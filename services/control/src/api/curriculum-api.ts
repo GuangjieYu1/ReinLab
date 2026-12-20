@@ -509,6 +509,45 @@ export function registerCurriculumApi(
 
   // ── 04 伴学、侧写与监考 ───────────────────────────────────────────────
   app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor/threads",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await c.req.json().catch(() => ({}));
+      const rec =
+        typeof body === "object" && body !== null && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : {};
+      return c.json(
+        await learning.createTutorThread(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          { title: rec.title, lessonNo: rec.lessonNo },
+        ),
+      );
+    },
+  );
+
+  app.put(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor/threads/:threadId/activate",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      return c.json(
+        await learning.selectTutorThread(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
+          c.req.param("threadId"),
+        ),
+      );
+    },
+  );
+
+  app.post(
     "/v1/curriculum/dossiers/:id/nodes/:nodeId/tutor",
     async (c) => {
       const accountId = c.get("accountId");

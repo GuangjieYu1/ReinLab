@@ -805,6 +805,15 @@ export interface TutorTurn {
   usage?: ModelUsage;
 }
 
+export interface TutorThread {
+  id: string;
+  title: string;
+  lessonNo?: string;
+  createdAt: string;
+  updatedAt: string;
+  turns: TutorTurn[];
+}
+
 export interface LearnerProfile {
   priorLevel: PriorLevel;
   priorSummary: string;
@@ -869,6 +878,10 @@ export interface CurriculumProject {
   map: CurriculumMap | null;
   nodes: CurriculumNode[];
   tutor: Record<string, TutorTurn[]>;
+  /** 按单元保存的伴学多会话线程（无损迁移旧 tutor[nodeId]）。 */
+  tutorThreads?: Record<string, TutorThread[]>;
+  /** 按单元记录当前激活的伴学会话 ID。 */
+  activeTutorThread?: Record<string, string>;
   /** 按单元保存的 Anatomy 互动原理剖面机，刷新不丢。 */
   anatomies?: Record<string, TutorAnatomyArtifact[]>;
   /** 按单元保存的 Game-Anything 实战闯关微游戏，刷新不丢。 */
@@ -896,6 +909,7 @@ export interface TranscriptEntry {
   ts?: string;
   projectId?: string;
   nodeId?: string;
+  threadId?: string;
   lessonNo?: string;
   slidePage?: number | null;
   persona?: string;
@@ -1629,6 +1643,53 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
   };
 }
 
+export function tutorThreadTitleFromText(raw: string, fallback = "新对话"): string {
+  const cleaned = String(raw ?? "")
+    .replace(/^\/[^\s]+\s*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > 32 ? `${cleaned.slice(0, 32)}…` : cleaned;
+}
+
+/**
+ * 确保某单元存在多会话结构：若存在旧版单轨 tutor[nodeId] 则无损迁移为第 1 个历史会话。
+ * 返回该单元会话数组与当前激活会话（可能为 null，表示尚未开启任何对话）。
+ */
+export function ensureNodeTutorThreads(
+  project: CurriculumProject,
+  nodeId: string,
+): { threads: TutorThread[]; active: TutorThread | null } {
+  project.tutorThreads ??= {};
+  project.activeTutorThread ??= {};
+  const existing = project.tutorThreads[nodeId];
+  const legacyTurns = Array.isArray(project.tutor?.[nodeId]) ? project.tutor[nodeId] : [];
+  if (!Array.isArray(existing) || existing.length === 0) {
+    if (legacyTurns.length > 0) {
+      const firstUser = legacyTurns.find((t) => t.role === "user");
+      const createdAt = legacyTurns[0]?.at || nowIso();
+      const updatedAt = legacyTurns[legacyTurns.length - 1]?.at || createdAt;
+      const legacyThread: TutorThread = {
+        id: `th-legacy-${nodeId}`,
+        title: tutorThreadTitleFromText(firstUser?.content ?? "", "历史对话"),
+        ...(firstUser?.lessonNo ? { lessonNo: firstUser.lessonNo } : {}),
+        createdAt,
+        updatedAt,
+        turns: legacyTurns.slice(),
+      };
+      project.tutorThreads[nodeId] = [legacyThread];
+      project.activeTutorThread[nodeId] = legacyThread.id;
+      return { threads: project.tutorThreads[nodeId], active: legacyThread };
+    }
+    project.tutorThreads[nodeId] = [];
+    return { threads: project.tutorThreads[nodeId], active: null };
+  }
+  const activeId = project.activeTutorThread[nodeId];
+  const active = existing.find((th) => th.id === activeId) ?? existing[0] ?? null;
+  if (active) project.activeTutorThread[nodeId] = active.id;
+  return { threads: existing, active };
+}
+
 /**
  * 把磁盘/导入得到的 JSON 补成当前 schema。保留未知字段，避免导入时丢数据。
  * 调用方负责确认 raw 是对象；这里只做结构性兜底。
@@ -1641,17 +1702,46 @@ export function normalizeProject(
   const base = createInitialProject(dossierId, text(record.subject, 120));
   const clarifyRaw = isRecord(record.clarify) ? record.clarify : {};
   const tutor: Record<string, TutorTurn[]> = {};
+  const normTurn = (turn: Record<string, unknown>): TutorTurn => ({
+    ...(turn as unknown as TutorTurn),
+    role: turn.role === "assistant" ? "assistant" : "user",
+    content: typeof turn.content === "string" ? turn.content : "",
+    at: text(turn.at, 40) || nowIso(),
+  });
   if (isRecord(record.tutor)) {
     for (const [nodeId, turns] of Object.entries(record.tutor)) {
       if (!Array.isArray(turns)) continue;
-      tutor[nodeId] = turns
+      tutor[nodeId] = turns.filter(isRecord).map(normTurn);
+    }
+  }
+  const tutorThreads: Record<string, TutorThread[]> = {};
+  if (isRecord(record.tutorThreads)) {
+    for (const [nodeId, list] of Object.entries(record.tutorThreads)) {
+      if (!Array.isArray(list)) continue;
+      const parsed = list
         .filter(isRecord)
-        .map((turn) => ({
-          ...(turn as unknown as TutorTurn),
-          role: turn.role === "assistant" ? "assistant" : "user",
-          content: typeof turn.content === "string" ? turn.content : "",
-          at: text(turn.at, 40) || nowIso(),
-        }));
+        .slice(0, 24)
+        .map((th, idx) => {
+          const turns = Array.isArray(th.turns) ? th.turns.filter(isRecord).map(normTurn) : [];
+          const createdAt = text(th.createdAt, 40) || turns[0]?.at || nowIso();
+          const updatedAt = text(th.updatedAt, 40) || turns[turns.length - 1]?.at || createdAt;
+          return {
+            id: text(th.id, 80) || `th-${nodeId}-${idx + 1}`,
+            title: text(th.title, 80) || "新对话",
+            ...(th.lessonNo ? { lessonNo: text(th.lessonNo, 8) } : {}),
+            createdAt,
+            updatedAt,
+            turns,
+          } satisfies TutorThread;
+        });
+      if (parsed.length) tutorThreads[nodeId] = parsed;
+    }
+  }
+  const activeTutorThread: Record<string, string> = {};
+  if (isRecord(record.activeTutorThread)) {
+    for (const [nodeId, tid] of Object.entries(record.activeTutorThread)) {
+      const cleaned = text(tid, 80);
+      if (cleaned) activeTutorThread[nodeId] = cleaned;
     }
   }
   const exams: Record<string, CurriculumExamRecord> = {};
@@ -1760,6 +1850,8 @@ export function normalizeProject(
       ? record.nodes.map((node, index) => normalizeNode(node, index))
       : [],
     tutor,
+    ...(Object.keys(tutorThreads).length ? { tutorThreads } : {}),
+    ...(Object.keys(activeTutorThread).length ? { activeTutorThread } : {}),
     ...(isRecord(record.anatomies)
       ? { anatomies: record.anatomies as Record<string, TutorAnatomyArtifact[]> }
       : {}),

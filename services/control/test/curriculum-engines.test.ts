@@ -1026,4 +1026,185 @@ describe("teaching director", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("OpenMAIC 同时合并本地书摘与视频/教材/代码锚点，并优先前置本节 [Mxx] 视频字幕", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-openmaic-merge-"));
+    try {
+      const { store } = await seedProject(dir, true);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.materials.push(
+          {
+            id: "M04",
+            type: "textbook",
+            title: "Corporate Finance",
+            source: "Berk & DeMarzo",
+            url: "https://example.com/corp-fin.pdf",
+            needsUpload: false,
+            status: "kept",
+            reason: "教材",
+          },
+          {
+            id: "M17",
+            type: "video",
+            title: "MIT 15.401 Lecture 1",
+            source: "MIT OCW",
+            url: "https://www.youtube.com/watch?v=HdHlfiOAJyE",
+            needsUpload: false,
+            status: "kept",
+            reason: "公开课视频",
+          },
+        );
+        const u1 = p.nodes[0]!;
+        u1.boundMaterials = ["M01", "M02", "M04", "M17"];
+        u1.lessons[0]!.anchor = "[M17] Ses 1: Introduction and Course Overview 视频段落";
+        u1.anchors = {
+          nodeId: "U1",
+          extractedAt: "2026-12-20T00:00:00Z",
+          textbookAnchors: [
+            {
+              id: "tb_m04",
+              materialId: "M04",
+              sourceTitle: "Corporate Finance",
+              url: "https://example.com/corp-fin.pdf",
+              sectionTitle: "Ch 1 Valuation",
+              pageRange: [12, 15],
+              verbatimExcerpt: "Law of One Price governs arbitrage-free valuation.",
+              symbolTable: {},
+            },
+          ],
+          videoAnchors: [
+            {
+              id: "vid_m17",
+              materialId: "M17",
+              sourceTitle: "MIT 15.401 Lecture 1",
+              videoId: "HdHlfiOAJyE",
+              url: "https://www.youtube.com/watch?v=HdHlfiOAJyE&t=120s",
+              startSec: 120,
+              endSec: 260,
+              keyTakeaway: "金融定价归结为未来现金流、时间价值与风险贴现三件事",
+              transcriptSnippet: "Finance is about valuing cash flows across time under uncertainty.",
+            },
+          ],
+          repoAnchors: [
+            {
+              id: "repo_m02",
+              materialId: "M02",
+              repo: "sagemath/sage",
+              filePath: "finance/npv.py",
+              url: "https://github.com/sagemath/sage/blob/main/finance/npv.py",
+              lineRange: [1, 20],
+              verbatimCode: "def npv(rate, cfs): return sum(cf / ((1 + rate) ** t) for t, cf in enumerate(cfs))",
+              symbolNotes: "NPV",
+            },
+          ],
+          warnings: [],
+        };
+      });
+
+      let postedBody: Record<string, unknown> | null = null;
+      const openmaic = createOpenmaicService({
+        store,
+        background: false,
+        fetch: async (_url, init) => {
+          postedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ success: true, jobId: "job-merge-1", status: "queued" }),
+          };
+        },
+      });
+
+      const gen = await openmaic.start(ACCOUNT_ID, DOSSIER_ID, "U1", 1);
+      expect(gen.status).toBe("queued");
+      const pdfText = String((postedBody?.pdfContent as { text?: string } | undefined)?.text ?? "");
+      const reqText = String(postedBody?.requirement ?? "");
+      // 同时包含本地书摘 M01、视频字幕 M17、教材锚点 M04 与代码锚点 M02
+      expect(pdfText).toContain("Book of Proof");
+      expect(pdfText).toContain("MIT 15.401 Lecture 1");
+      expect(pdfText).toContain("02:00–04:20");
+      expect(pdfText).toContain("valuing cash flows across time");
+      expect(pdfText).toContain("Law of One Price");
+      expect(pdfText).toContain("def npv(rate, cfs)");
+      // 本节 anchor 点名的 [M17] 视频应排在非点名的 [M04] 教材与 [M02] 代码前面
+      expect(pdfText.indexOf("[M17]")).toBeGreaterThan(-1);
+      expect(pdfText.indexOf("[M04]")).toBeGreaterThan(-1);
+      expect(pdfText.indexOf("[M17]")).toBeLessThan(pdfText.indexOf("[M04]"));
+      expect(reqText).toContain("pdfContent");
+      expect(reqText).toContain("[Mxx]");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("伴学多对话线程：旧记录无损迁移、新建隔离上下文、JSONL 带 threadId、切回历史完整恢复", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-tutor-threads-"));
+    try {
+      const { store } = await seedProject(dir);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        ensureLearnerProfile(p).recurringBlindSpots = ["现值折现率混淆"];
+        p.tutor.U1 = [
+          { role: "user", content: "旧问题：为什么量词不能交换？", at: "2026-12-19T10:00:00Z" },
+          { role: "assistant", content: "旧回答：交换量词会改变依赖方向。", at: "2026-12-19T10:00:05Z" },
+        ];
+      });
+
+      const seenPrompts: string[] = [];
+      const models = {
+        callLLM: async (opts: { messages?: Array<{ role: string; content: string }> }) => {
+          seenPrompts.push(JSON.stringify(opts.messages ?? []));
+          return {
+            content: "新线程回复：现值就是把未来现金流按折现率折回今天。",
+            model: "deepseek-v4.1-flash",
+            provider: "opencode-go",
+            usage: "unknown" as const,
+          };
+        },
+      } as unknown as ModelService;
+
+      const learning = createCurriculumLearning({ store, models });
+
+      // 1. 新建对话：旧 2 条无损迁入 th-legacy-U1，新建空白线程并成为活跃线程
+      const created1 = await learning.createTutorThread(ACCOUNT_ID, DOSSIER_ID, "U1", { lessonNo: "02" });
+      expect(created1.thread.turns).toEqual([]);
+      expect(created1.threads.length).toBe(2);
+      const legacy = created1.threads.find((t) => t.id === "th-legacy-U1");
+      expect(legacy?.turns.length).toBe(2);
+      expect(legacy?.title).toContain("旧问题");
+      expect(created1.project.tutor.U1).toEqual([]);
+
+      // 2. 活跃线程仍为空时重复新建：直接复用，不制造空线程垃圾
+      const created2 = await learning.createTutorThread(ACCOUNT_ID, DOSSIER_ID, "U1", { lessonNo: "02" });
+      expect(created2.thread.id).toBe(created1.thread.id);
+      expect(created2.threads.length).toBe(2);
+
+      // 3. 在新线程提问：LLM 上下文不含旧线程内容，自动命名并带 threadId 写 JSONL，全局侧写保留
+      const asked = await learning.tutor(ACCOUNT_ID, DOSSIER_ID, "U1", {
+        message: "折现率到底代表什么机会成本？",
+        threadId: created1.thread.id,
+        lessonNo: "02",
+        opId: "op-new-thread-1",
+      });
+      expect(asked.threadId).toBe(created1.thread.id);
+      expect(seenPrompts[0]).not.toContain("旧问题：为什么量词不能交换");
+      expect(asked.project.learnerProfile?.recurringBlindSpots).toContain("现值折现率混淆");
+      const activeAfterAsk = (asked.project.tutorThreads?.U1 ?? []).find((t) => t.id === created1.thread.id);
+      expect(activeAfterAsk?.title).toContain("折现率到底代表什么");
+      expect(activeAfterAsk?.turns.length).toBe(2);
+
+      const transcript = await store.readTranscript(ACCOUNT_ID, DOSSIER_ID, 10);
+      expect(transcript.some((e) => e.threadId === created1.thread.id && e.userMsg.includes("折现率"))).toBe(true);
+
+      // 4. 切回旧线程：project.tutor.U1 完整恢复旧 2 条，新线程内容也仍在列表中
+      const switched = await learning.selectTutorThread(ACCOUNT_ID, DOSSIER_ID, "U1", "th-legacy-U1");
+      expect(switched.thread.id).toBe("th-legacy-U1");
+      expect(switched.project.activeTutorThread?.U1).toBe("th-legacy-U1");
+      expect(switched.project.tutor.U1?.length).toBe(2);
+      expect(switched.project.tutor.U1?.[0]?.content).toContain("旧问题");
+      const preservedNew = switched.threads.find((t) => t.id === created1.thread.id);
+      expect(preservedNew?.turns.length).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
