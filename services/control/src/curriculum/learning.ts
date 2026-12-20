@@ -17,12 +17,14 @@ import {
   MAX_MATERIAL_EXCERPT,
   PASS_RATIO,
   ensureLearnerProfile,
+  ensureNodeTutorThreads,
   inferDepthAndDifficulty,
   isRecord,
   normalizeSearchContract,
   nowIso,
   stringList,
   text,
+  tutorThreadTitleFromText,
   type Checkpoint,
   type CurriculumExamAttempt,
   type CurriculumExamQuestion,
@@ -42,6 +44,7 @@ import {
   type SearchContract,
   type SyllabusEntry,
   type TranscriptEntry,
+  type TutorThread,
   type TutorTurn,
   type TutorWhiteboardSpec,
 } from "./types";
@@ -306,6 +309,8 @@ export interface TutorInput {
   selectedQuote?: unknown;
   /** 当前已打开的白板摘要（用户点「按当前白板追问」时传入）。 */
   boardContext?: unknown;
+  /** 指定写入的伴学会话 ID（缺省用当前激活会话）。 */
+  threadId?: unknown;
   opId?: unknown;
 }
 
@@ -402,6 +407,8 @@ export interface TutorResult {
   teaching?: TeachingNote | null;
   /** 导师主动发起的工作台实机动作（如打开原理机/闯关/跳转幻灯片页）。 */
   action?: TutorAction | null;
+  /** 本轮写入的会话线程 ID。 */
+  threadId?: string;
   project: CurriculumPublicView;
 }
 
@@ -1494,7 +1501,14 @@ export class CurriculumLearningService {
         const profile = ensureLearnerProfile(base);
         const rawMode = text(input.mode, 20);
         const rawPersona = text(input.persona, 20) as PreferredStyle;
-        const nodeTurns = base.tutor[node.id] ?? [];
+        const requestedThreadId = text(input.threadId, 80);
+        const { threads: baseThreads, active: baseActive } = ensureNodeTutorThreads(base, node.id);
+        const chosenBaseThread =
+          (requestedThreadId ? baseThreads.find((th) => th.id === requestedThreadId) : null) ??
+          baseActive;
+        const activeThreadId =
+          chosenBaseThread?.id || `th-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+        const nodeTurns = chosenBaseThread?.turns ?? [];
         const sig = classifyUserTurn(message, lastAssistantContent(nodeTurns));
         const observed = observeTurn(profile, node.id, sig, nowIso());
         const { bound, uploads } = boundMaterials(base, node);
@@ -1583,8 +1597,8 @@ ${(() => {
 - 不要泄露考核题，也不要替用户完成验收。
 ${TUTOR_WHITEBOARD_PROMPT}
 ${TUTOR_ACTION_PROMPT}`;
-        const history = (base.tutor[node.id] ?? [])
-          .slice(-10)
+        const history = nodeTurns
+          .slice(-12)
           .map((turn) => ({ role: turn.role, content: turn.content }));
         const streamBoardId = `wb-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
         const onStream = options?.onStream;
@@ -1657,6 +1671,7 @@ ${TUTOR_ACTION_PROMPT}`;
           ts: at,
           projectId: dossierId,
           nodeId,
+          threadId: activeThreadId,
           lessonNo,
           slidePage,
           persona: personaKey,
@@ -1677,7 +1692,21 @@ ${TUTOR_ACTION_PROMPT}`;
             const target = findNode(current, nodeId);
             assertUnlocked(target);
             const currentProfile = ensureLearnerProfile(current);
-            const log = (current.tutor[nodeId] ??= []);
+            const { threads } = ensureNodeTutorThreads(current, nodeId);
+            let thread = threads.find((th) => th.id === activeThreadId) ?? null;
+            if (!thread) {
+              thread = {
+                id: activeThreadId,
+                title: tutorThreadTitleFromText(message),
+                ...(lessonNo ? { lessonNo } : {}),
+                createdAt: at,
+                updatedAt: at,
+                turns: [],
+              };
+              threads.unshift(thread);
+              if (threads.length > 24) threads.splice(24);
+            }
+            const log = thread.turns;
             log.push({
               role: "user",
               content: message,
@@ -1700,7 +1729,20 @@ ${TUTOR_ACTION_PROMPT}`;
               at,
               usage: result.usage,
             } satisfies TutorTurn);
-            if (log.length > 80) log.splice(0, log.length - 80);
+            if (log.length > 120) log.splice(0, log.length - 120);
+            if (!thread.title || thread.title === "新对话") {
+              thread.title = tutorThreadTitleFromText(message);
+            }
+            if (lessonNo && !thread.lessonNo) thread.lessonNo = lessonNo;
+            thread.updatedAt = at;
+            const idx = threads.indexOf(thread);
+            if (idx > 0) {
+              threads.splice(idx, 1);
+              threads.unshift(thread);
+            }
+            current.activeTutorThread ??= {};
+            current.activeTutorThread[nodeId] = thread.id;
+            current.tutor[nodeId] = thread.turns.slice();
             const behavior: LearningBehavior = observed.behavior;
             behavior.lastTool = whiteboard ? "whiteboard" : "";
             if (whiteboard) behavior.tools.whiteboard.offered += 1;
@@ -1746,10 +1788,98 @@ ${TUTOR_ACTION_PROMPT}`;
           usage: result.usage,
           teaching,
           ...(action ? { action } : {}),
+          threadId: activeThreadId,
           project: this.view(applied.project),
         };
       },
     );
+  }
+
+  /** 在指定单元新建一个干净的伴学会话（自动保留旧会话并无损迁移历史）。 */
+  async createTutorThread(
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    input: { title?: unknown; lessonNo?: unknown } = {},
+  ): Promise<{
+    thread: TutorThread;
+    threads: TutorThread[];
+    activeThreadId: string;
+    project: CurriculumPublicView;
+  }> {
+    const title = text(input.title, 60) || "新对话";
+    const lessonNo = input.lessonNo ? String(text(input.lessonNo, 8)).padStart(2, "0") : "";
+    const at = nowIso();
+    const created = await this.store.mutateWithResult(accountId, dossierId, (current) => {
+      const target = findNode(current, nodeId);
+      assertUnlocked(target);
+      const { threads, active } = ensureNodeTutorThreads(current, nodeId);
+      if (active && active.turns.length === 0) {
+        if (lessonNo && !active.lessonNo) active.lessonNo = lessonNo;
+        active.updatedAt = at;
+        current.activeTutorThread ??= {};
+        current.activeTutorThread[nodeId] = active.id;
+        current.tutor[nodeId] = [];
+        return active;
+      }
+      const thread: TutorThread = {
+        id: `th-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`,
+        title,
+        ...(lessonNo ? { lessonNo } : {}),
+        createdAt: at,
+        updatedAt: at,
+        turns: [],
+      };
+      threads.unshift(thread);
+      if (threads.length > 24) threads.splice(24);
+      current.activeTutorThread ??= {};
+      current.activeTutorThread[nodeId] = thread.id;
+      current.tutor[nodeId] = [];
+      return thread;
+    });
+    const view = this.view(created.project);
+    const list = view.tutorThreads?.[nodeId] ?? [created.result];
+    return {
+      thread: created.result,
+      threads: list,
+      activeThreadId: created.result.id,
+      project: view,
+    };
+  }
+
+  /** 切换指定单元的当前伴学历史会话，并同步镜像到 project.tutor[nodeId]。 */
+  async selectTutorThread(
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    threadId: string,
+  ): Promise<{
+    thread: TutorThread;
+    threads: TutorThread[];
+    activeThreadId: string;
+    project: CurriculumPublicView;
+  }> {
+    const tid = text(threadId, 80);
+    if (!tid) throw new ApiFailure("THREAD_NOT_FOUND", 404, "伴学会话不存在。");
+    const switched = await this.store.mutateWithResult(accountId, dossierId, (current) => {
+      const target = findNode(current, nodeId);
+      assertUnlocked(target);
+      const { threads } = ensureNodeTutorThreads(current, nodeId);
+      const found = threads.find((th) => th.id === tid);
+      if (!found) throw new ApiFailure("THREAD_NOT_FOUND", 404, "找不到指定的历史伴学会话。");
+      current.activeTutorThread ??= {};
+      current.activeTutorThread[nodeId] = found.id;
+      current.tutor[nodeId] = found.turns.slice();
+      return found;
+    });
+    const view = this.view(switched.project);
+    const list = view.tutorThreads?.[nodeId] ?? [switched.result];
+    return {
+      thread: switched.result,
+      threads: list,
+      activeThreadId: switched.result.id,
+      project: view,
+    };
   }
 
   // ── 教学导演：学习行为信号与主动开口 ──
@@ -1845,7 +1975,21 @@ ${TUTOR_ACTION_PROMPT}`;
       : null;
     const project = await this.store.mutate(accountId, dossierId, (current) => {
       const target = findNode(current, nodeId);
-      const log = (current.tutor[nodeId] ??= []);
+      const { threads, active } = ensureNodeTutorThreads(current, nodeId);
+      const tid = text(entry.threadId, 80) || active?.id || `th-replay-${nodeId}`;
+      let thread = threads.find((th) => th.id === tid) ?? null;
+      if (!thread) {
+        thread = {
+          id: tid,
+          title: tutorThreadTitleFromText(String(entry.userMsg ?? ""), "历史对话"),
+          ...(entry.lessonNo ? { lessonNo: String(entry.lessonNo) } : {}),
+          createdAt: at,
+          updatedAt: at,
+          turns: [],
+        };
+        threads.unshift(thread);
+      }
+      const log = thread.turns;
       const already = log.some(
         (turn) => turn.role === "user" && turn.at === at && turn.content === entry.userMsg,
       );
@@ -1873,7 +2017,11 @@ ${TUTOR_ACTION_PROMPT}`;
           at,
           usage: (entry.usage as ModelUsage | null) ?? "unknown",
         } satisfies TutorTurn);
-        if (log.length > 80) log.splice(0, log.length - 80);
+        if (log.length > 120) log.splice(0, log.length - 120);
+        thread.updatedAt = at;
+        current.activeTutorThread ??= {};
+        current.activeTutorThread[nodeId] = thread.id;
+        current.tutor[nodeId] = thread.turns.slice();
         const profile = ensureLearnerProfile(current);
         profile.updatedAt = nowIso();
       }

@@ -130,41 +130,98 @@ function lessonOf(
   return { node, lesson };
 }
 
-/** 课程台只给 OpenMAIC 保留材料与用户导入书摘的摘录，不带任何凭据。 */
-function materialExcerpts(node: CurriculumNode, materials: MaterialItem[]): string {
-  const bound = new Set(node.boundMaterials);
-  const kept = materials.filter((material) => material.status === "kept");
-  const selected = [
-    ...kept.filter((material) => bound.has(material.id)),
-    ...kept.filter((material) => !bound.has(material.id) && !!material.excerpt),
-  ];
-  return selected
-    .filter((material) => typeof material.excerpt === "string" && material.excerpt)
-    .map(
-      (material) =>
-        `【${material.id} ${material.title}】\n${String(material.excerpt).slice(0, 6_000)}`,
-    )
-    .join("\n\n")
-    .slice(0, 12_000);
+function anchorMaterialIds(anchor: string | undefined): Set<string> {
+  const out = new Set<string>();
+  const raw = String(anchor ?? "");
+  for (const m of raw.matchAll(/\b(M\d{2}[a-z]?)\b/gi)) {
+    out.add(m[1].toUpperCase());
+  }
+  return out;
 }
 
-/** 将抽取到的真实 PDF 章节与 GitHub 源码锚点压缩为 OpenMAIC pdfContent 文本。 */
-function anchorExcerpts(pack: MaterialAnchorPack | null | undefined): string {
-  if (!pack) return "";
+function fmtSecClock(sec: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+/** 课程台只给 OpenMAIC 保留材料与用户导入书摘的摘录，不带任何凭据；本节锚点材料优先置顶。 */
+function materialExcerpts(
+  node: CurriculumNode,
+  materials: MaterialItem[],
+  priorityIds: ReadonlySet<string> = new Set(),
+): { text: string; coveredIds: Set<string> } {
+  const bound = new Set(node.boundMaterials);
+  const kept = materials.filter(
+    (material) =>
+      material.status === "kept" &&
+      typeof material.excerpt === "string" &&
+      material.excerpt.trim().length > 0,
+  );
+  const rank = (m: MaterialItem) =>
+    (priorityIds.has(m.id.toUpperCase()) ? 4 : 0) + (bound.has(m.id) ? 2 : 0);
+  const selected = [...kept].sort((a, b) => rank(b) - rank(a));
+  const coveredIds = new Set<string>();
   const parts: string[] = [];
-  for (const tb of (pack.textbookAnchors ?? []).slice(0, 3)) {
+  for (const material of selected) {
+    coveredIds.add(material.id.toUpperCase());
+    parts.push(
+      `【本地书摘 [${material.id}] · ${material.title}】\n${String(material.excerpt).slice(0, 5_000)}`,
+    );
+  }
+  return { text: parts.join("\n\n").slice(0, 8_000), coveredIds };
+}
+
+/**
+ * 将抽取到的真实教材/网页正文、视频字幕切片与 GitHub 源码锚点打包为 OpenMAIC pdfContent 文本。
+ * 当前节 lesson.anchor 点名的 [Mxx] 置顶，确保三模态核心原文不会被 14,000 字上限截掉。
+ */
+function anchorExcerpts(
+  pack: MaterialAnchorPack | null | undefined,
+  priorityIds: ReadonlySet<string> = new Set(),
+  skipMaterialIds: ReadonlySet<string> = new Set(),
+): string {
+  if (!pack) return "";
+  const entries: Array<{ prio: number; text: string }> = [];
+  const prioOf = (materialId: string | undefined, base: number) =>
+    (priorityIds.has(String(materialId ?? "").toUpperCase()) ? 10 : 0) + base;
+
+  for (const tb of (pack.textbookAnchors ?? []).slice(0, 4)) {
+    if (skipMaterialIds.has(String(tb.materialId ?? "").toUpperCase())) continue;
     const pages = tb.pageRange ? ` p.${tb.pageRange[0]}-${tb.pageRange[1]}` : "";
     const sec = tb.sectionTitle ? ` · ${tb.sectionTitle}` : "";
-    parts.push(
-      `【教材锚点 ${tb.materialId} · ${tb.sourceTitle}${sec}${pages}】\n${(tb.verbatimExcerpt || "").slice(0, 3_600)}`,
-    );
+    const body = (tb.verbatimExcerpt || "").slice(0, 3_600).trim();
+    if (!body) continue;
+    entries.push({
+      prio: prioOf(tb.materialId, 3),
+      text: `【教材/讲义锚点 [${tb.materialId}] · ${tb.sourceTitle}${sec}${pages}】\n${body}`,
+    });
+  }
+  for (const vid of (pack.videoAnchors ?? []).slice(0, 3)) {
+    if (skipMaterialIds.has(String(vid.materialId ?? "").toUpperCase())) continue;
+    const snippet = (vid.transcriptSnippet || "").slice(0, 2_000).trim();
+    if (!snippet) continue;
+    const takeaway = vid.keyTakeaway ? `核心要点：${vid.keyTakeaway}\n` : "";
+    entries.push({
+      prio: prioOf(vid.materialId, 2),
+      text: `【视频字幕锚点 [${vid.materialId}] · ${vid.sourceTitle} (${fmtSecClock(vid.startSec)}–${fmtSecClock(vid.endSec)})】\n${takeaway}${snippet}`,
+    });
   }
   for (const rp of (pack.repoAnchors ?? []).slice(0, 2)) {
-    parts.push(
-      `【代码锚点 ${rp.materialId} · ${rp.repo}/${rp.filePath} L${rp.lineRange[0]}-${rp.lineRange[1]}】\n${(rp.verbatimCode || "").slice(0, 2_000)}`,
-    );
+    if (skipMaterialIds.has(String(rp.materialId ?? "").toUpperCase())) continue;
+    const code = (rp.verbatimCode || "").slice(0, 2_000).trim();
+    if (!code) continue;
+    entries.push({
+      prio: prioOf(rp.materialId, 1),
+      text: `【代码锚点 [${rp.materialId}] · ${rp.repo}/${rp.filePath} L${rp.lineRange[0]}-${rp.lineRange[1]}】\n${code}`,
+    });
   }
-  return parts.join("\n\n").slice(0, 12_000);
+  entries.sort((a, b) => b.prio - a.prio);
+  return entries
+    .map((e) => e.text)
+    .join("\n\n")
+    .slice(0, 14_000);
 }
 
 export class OpenmaicService {
@@ -312,21 +369,29 @@ export class OpenmaicService {
     ]
       .filter(Boolean)
       .join("；");
+    const priorityIds = anchorMaterialIds(lesson.anchor);
     const payload: Record<string, unknown> = {
-      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）`,
+      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）\n要求：请优先依据 pdfContent 中给出的真实教材/讲义原文、视频讲授字幕与代码片段展开讲解，尽量复用其中的真实案例、数据与符号，并在关键定义、例题或结论旁保留 [Mxx] 材料引用标号，不要脱离参考资料泛泛而谈。`,
       enableTTS: false,
       enableImageGeneration: false,
       enableVideoGeneration: false,
     };
-    let excerpts = materialExcerpts(node, project.materials);
-    if (!excerpts && this.anchors) {
-      const pack =
-        node.anchors ??
-        (await this.anchors
-          .extractNodeAnchors(accountId, dossierId, nodeId)
-          .catch(() => null));
-      excerpts = anchorExcerpts(pack);
-    }
+    const localEx = materialExcerpts(node, project.materials, priorityIds);
+    const pack =
+      node.anchors ??
+      (this.anchors
+        ? await this.anchors
+            .extractNodeAnchors(accountId, dossierId, nodeId)
+            .catch(() => null)
+        : null);
+    const anchorText = anchorExcerpts(pack, priorityIds, localEx.coveredIds);
+    const anchorFirst =
+      priorityIds.size > 0 &&
+      ![...priorityIds].some((id) => localEx.coveredIds.has(id));
+    const excerpts = (anchorFirst ? [anchorText, localEx.text] : [localEx.text, anchorText])
+      .filter(Boolean)
+      .join("\n\n")
+      .slice(0, 14_000);
     if (excerpts) payload.pdfContent = { text: excerpts, images: [] };
 
     let response: OpenmaicResponse;
