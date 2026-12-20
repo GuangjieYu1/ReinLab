@@ -3,11 +3,12 @@
  * 构建期间绝不持有 world 行锁；版本冲突回 409；任何失败保留上一版原件与代理。
  */
 
-import type { BlenderSceneMeta } from '@reinlab/contracts';
+import type { BlenderSceneMeta, CreativeOp, Shot, V3, WaypointInput } from '@reinlab/contracts';
 import type { Database } from '../../db/database';
 import { ApiFailure } from '../../api/errors';
 import { readImage, saveImage } from '../image/store';
 import { applyBatch, loadWorld } from '../service';
+import { sanitizeCastPath } from '../stage-nav';
 import { DEFAULT_PREVIEW_MAX_BYTES, runBlenderBuild, type BlenderLookdevPreset, type ResolvedSpaceType, type RunBlenderBuildInput, type RunBlenderBuildResult } from './runner';
 
 export type BlenderBuildDeps = {
@@ -257,5 +258,226 @@ export async function downloadPlaceBlend(
     }
     const file = await readImage(client, { account: input.account, fileId: scene.blendFileId });
     return { bytes: file.bytes, filename: 'scene.blend', version: scene.version };
+  });
+}
+
+const r2s = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * 零费等比校准已有 Blender 场景的真实物理比例尺（不重建几何），自动重烘 navGrid / obstacles / preview.glb / check.jpg，
+ * 并可选把该地点所有镜头的水平走位与机位坐标按同倍率等比对齐（同时保持人眼机位高度自然）。
+ */
+export async function rescalePlaceBlenderScene(
+  deps: BlenderBuildDeps,
+  input: {
+    account: string;
+    dossier: string;
+    placeId: string;
+    scaleFactor?: number;
+    targetHeightM?: number;
+    rescaleShots?: boolean;
+    spaceType?: ResolvedSpaceType;
+  },
+): Promise<{
+  revision: number;
+  blenderScene: BlenderSceneMeta;
+  scaleFactor: number;
+  beforeHeightM: number;
+  afterHeightM: number;
+  rescaledShotCount: number;
+  checkUrl: string;
+  costCny: 0;
+}> {
+  const { db } = deps;
+  const precheck = await db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier);
+    const place = state.document.entities.find((e) => e.id === input.placeId && e.kind === 'place');
+    const current = place?.place?.blenderScene ?? null;
+    if (!place || !place.place || !current) {
+      throw new ApiFailure('BLENDER_SCENE_NOT_FOUND', 404, '该地点还没有 Blender 3D 场景，无法校准比例尺。');
+    }
+    const beforeHeightM = Math.max(0.5, (current.bounds.max[1] ?? 4) - (current.bounds.min[1] ?? 0));
+    const floorY = current.bounds.min[1] ?? 0;
+    const rawK =
+      typeof input.scaleFactor === 'number' && Number.isFinite(input.scaleFactor)
+        ? input.scaleFactor
+        : typeof input.targetHeightM === 'number' && Number.isFinite(input.targetHeightM)
+          ? input.targetHeightM / beforeHeightM
+          : NaN;
+    if (!Number.isFinite(rawK) || rawK < 0.25 || rawK > 4.0) {
+      throw new ApiFailure('INVALID_INPUT', 400, '请提供有效的 scaleFactor（0.25–4.0）或 targetHeightM。');
+    }
+    if (Math.abs(rawK - 1) < 0.02) {
+      throw new ApiFailure('INVALID_INPUT', 400, `当前层高已约 ${beforeHeightM.toFixed(2)}m，无需微幅缩放。`);
+    }
+    const baseFile = await readImage(client, { account: input.account, fileId: current.blendFileId });
+    const inferredSpace: ResolvedSpaceType =
+      input.spaceType ?? (place.place.level === 'room' || place.place.level === 'floor' ? 'indoor' : 'outdoor');
+    return {
+      curVer: current.version,
+      placeName: place.name,
+      previewMaxBytes: current.previewMaxBytes || DEFAULT_PREVIEW_MAX_BYTES,
+      baseBlendBytes: new Uint8Array(baseFile.bytes),
+      scaleFactor: Math.round(rawK * 1000) / 1000,
+      beforeHeightM: r2s(beforeHeightM),
+      floorY,
+      spaceType: inferredSpace,
+    };
+  });
+
+  const executor = deps.runBuild ?? runBlenderBuild;
+  const built = await executor({
+    mode: 'rescale',
+    baseBlendBytes: precheck.baseBlendBytes,
+    scaleFactor: precheck.scaleFactor,
+    previewMaxBytes: precheck.previewMaxBytes,
+    lookdev: 'none',
+    spaceType: precheck.spaceType,
+  });
+
+  const scriptStub = new Uint8Array(
+    Buffer.from(`# Rescaled Blender scene by ${precheck.scaleFactor}x (${precheck.beforeHeightM}m -> ${(built.bounds.max[1] - built.bounds.min[1]).toFixed(2)}m)\n`, 'utf8'),
+  );
+
+  return db.withAccount(input.account, async (client) => {
+    const state = await loadWorld(client, input.account, input.dossier, { lock: true });
+    const place = state.document.entities.find((e) => e.id === input.placeId && e.kind === 'place');
+    if (!place || !place.place) {
+      throw new ApiFailure('PLACE_NOT_FOUND', 404, '这个地点在校准比例尺期间被删掉了。');
+    }
+    const curVer = place.place.blenderScene?.version ?? 0;
+    if (curVer !== precheck.curVer) {
+      throw new ApiFailure('BLENDER_VERSION_CONFLICT', 409, `校准期间该地点已被其他操作更新到 v${curVer}，本次结果未覆盖。`);
+    }
+
+    const [blendFile, glbFile, scriptFile, checkFile] = await Promise.all([
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.blendBytes, mime: 'application/octet-stream', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.previewGlbBytes, mime: 'model/gltf-binary', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: scriptStub, mime: 'text/x-python', width: null, height: null }),
+      saveImage(client, { account: input.account, dossier: input.dossier, bytes: built.checkJpgBytes, mime: 'image/jpeg', width: null, height: null }),
+    ]);
+
+    const afterHeightM = r2s(Math.max(0.5, (built.bounds.max[1] ?? 4) - (built.bounds.min[1] ?? 0)));
+    const stored: BlenderSceneMeta = {
+      blendFileId: blendFile.fileId,
+      previewGlbFileId: glbFile.fileId,
+      scriptFileId: scriptFile.fileId,
+      checkFileId: checkFile.fileId,
+      version: curVer + 1,
+      baseVersion: curVer,
+      updatedAt: new Date().toISOString(),
+      sourcePolyCount: built.sourcePolyCount,
+      previewPolyCount: built.previewPolyCount,
+      bounds: built.bounds,
+      ...(built.stageMeta ? { stageMeta: built.stageMeta } : {}),
+      previewMaxBytes: precheck.previewMaxBytes,
+      previewBytes: built.previewBytes,
+    };
+
+    const k = precheck.scaleFactor;
+    const fy = precheck.floorY;
+    const scaleGround = (p: V3): V3 => [r2s(p[0] * k), r2s(p[1]), r2s(p[2] * k)];
+    const scaleLook = (p: V3): V3 => [r2s(p[0] * k), r2s(fy + (p[1] - fy) * k), r2s(p[2] * k)];
+    // 人眼高度机位（<= 2.2m）保持自然人眼高度，高机位/俯拍才按比例升
+    const scaleCamPt = (p: V3): V3 => [
+      r2s(p[0] * k),
+      p[1] <= fy + 2.25 ? r2s(p[1]) : r2s(fy + (p[1] - fy) * k),
+      r2s(p[2] * k),
+    ];
+
+    const ops: CreativeOp[] = [
+      {
+        op: 'entity.update',
+        id: input.placeId,
+        patch: {
+          place: {
+            ...place.place,
+            ...(place.place.room ? { room: { ...place.place.room, height: r2s(Math.max(place.place.room.height, afterHeightM)) } } : {}),
+            blenderScene: stored,
+          },
+        },
+      },
+    ];
+
+    let rescaledShotCount = 0;
+    if (input.rescaleShots !== false) {
+      const placeShots = ((state.document.shots ?? []) as Shot[]).filter((s) => s.placeId === input.placeId);
+      for (const shot of placeShots) {
+        const nextCast = shot.cast.map((m) => {
+          const scaledWps: WaypointInput[] | null | undefined = m.waypoints
+            ? m.waypoints.map((wp) =>
+                Array.isArray(wp)
+                  ? scaleGround(wp)
+                  : {
+                      ...wp,
+                      at: scaleGround(wp.at),
+                      ...(wp.lookAt ? { lookAt: scaleLook(wp.lookAt) } : {}),
+                    },
+              )
+            : m.waypoints;
+          const scaledAt = scaleGround(m.at);
+          const scaledTo = m.to ? scaleGround(m.to) : null;
+          if (stored.stageMeta?.navGrid) {
+            const clean = sanitizeCastPath({
+              at: scaledAt,
+              waypoints: scaledWps ?? null,
+              to: scaledTo,
+              stageMeta: stored.stageMeta,
+              bounds: stored.bounds,
+            });
+            return {
+              ...m,
+              at: clean.at,
+              to: clean.to,
+              ...(clean.waypoints !== undefined ? { waypoints: clean.waypoints } : {}),
+            };
+          }
+          return {
+            ...m,
+            at: scaledAt,
+            ...(scaledTo ? { to: scaledTo } : {}),
+            ...(scaledWps !== undefined ? { waypoints: scaledWps } : {}),
+          };
+        });
+        const nextCam: Shot['camera'] = {
+          ...shot.camera,
+          eye: scaleCamPt(shot.camera.eye),
+          target: scaleCamPt(shot.camera.target),
+          ...(shot.camera.end
+            ? {
+                end: {
+                  eye: scaleCamPt(shot.camera.end.eye),
+                  target: scaleCamPt(shot.camera.end.target),
+                },
+              }
+            : {}),
+        };
+        ops.push({ op: 'shot.update', id: shot.id, patch: { cast: nextCast, camera: nextCam } });
+        rescaledShotCount += 1;
+      }
+    }
+
+    const dto = decorateBlenderScene(input.dossier, input.placeId, stored);
+    const outcome = await applyBatch(
+      client,
+      input.account,
+      input.dossier,
+      {
+        ops,
+        actor: 'agent',
+        note: `校准场景比例尺：${place.name} ×${k}（${precheck.beforeHeightM}m → ${afterHeightM}m，同步校准 ${rescaledShotCount} 镜）`,
+      },
+      state,
+    );
+    return {
+      revision: outcome.revision,
+      blenderScene: dto,
+      scaleFactor: k,
+      beforeHeightM: precheck.beforeHeightM,
+      afterHeightM,
+      rescaledShotCount,
+      checkUrl: dto.checkUrl!,
+      costCny: 0,
+    };
   });
 }

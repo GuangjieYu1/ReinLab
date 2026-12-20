@@ -44,7 +44,7 @@ import { deleteLibraryItem, listLibrary } from '../creative/asset-library';
 import { addAssetFileVersion, assetDossier, createAssetFolder, getAssetDetail, listAssetTree, mirrorAssetById, renameAsset, restoreAsset, setCurrentVersion, softDeleteAsset, syncPersonSelectionFromAsset, upsertAsset } from '../creative/asset-library-store';
 import type { ImageProvider } from '../creative/image/provider';
 import { cutScene, getShotTakeRefs, runTake, selectTake, startTake } from '../creative/takes';
-import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, importPlaceBlenderScene, probeBlender, renderShotWithBlender, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
+import { buildPlaceBlenderScene, downloadPlaceBlend, getBlenderGenerateJob, getSceneBlenderJob, importPlaceBlenderScene, probeBlender, renderShotWithBlender, rescalePlaceBlenderScene, startBlenderGenerateJob, startSceneBlenderRenderJob } from '../creative/blender';
 import { deleteScoutRef, getScoutJob, reassignScoutRef, startScoutUploadJob, startScoutWebJob } from '../creative/scout';
 import {
   applyLoreResearchDelegation,
@@ -1209,6 +1209,35 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
         blendBytes: bytes,
         filename: file.name || 'external.blend',
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      },
+    );
+    return c.json(result as unknown as Record<string, unknown>);
+  });
+
+  const BlenderRescaleBody = z
+    .object({
+      scaleFactor: z.number().min(0.25).max(4).optional(),
+      targetHeightM: z.number().min(1.8).max(80).optional(),
+      rescaleShots: z.boolean().optional(),
+      spaceType: z.enum(['indoor', 'outdoor']).optional(),
+    })
+    .strict();
+
+  app.post('/v1/creative/worlds/:dossierId/places/:placeId/blender/rescale', async (c) => {
+    const parsed = BlenderRescaleBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success || (parsed.data.scaleFactor === undefined && parsed.data.targetHeightM === undefined)) {
+      throw new ApiFailure('INVALID_INPUT', 400, '请提供有效的 scaleFactor 或 targetHeightM。');
+    }
+    const result = await rescalePlaceBlenderScene(
+      { db: database },
+      {
+        account: c.get('accountId'),
+        dossier: c.req.param('dossierId'),
+        placeId: c.req.param('placeId'),
+        ...(parsed.data.scaleFactor !== undefined ? { scaleFactor: parsed.data.scaleFactor } : {}),
+        ...(parsed.data.targetHeightM !== undefined ? { targetHeightM: parsed.data.targetHeightM } : {}),
+        ...(parsed.data.rescaleShots !== undefined ? { rescaleShots: parsed.data.rescaleShots } : {}),
+        ...(parsed.data.spaceType ? { spaceType: parsed.data.spaceType } : {}),
       },
     );
     return c.json(result as unknown as Record<string, unknown>);

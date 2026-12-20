@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { CameraKey, StageMeta, StageObstacle, V3 } from '@reinlab/contracts';
 import { planWalkablePath, retargetVaultCamera, sanitizeCastPath, springArmEye, summarizeCameraGrammar } from './stage-nav';
-import { blenderToThree, sampleDollFrames, sampleShotCameraFrames, sampleWaypointPose } from './blender/coords';
+import { applyCameraFraming, blenderToThree, sampleDollFrames, sampleShotCameraFrames, sampleWaypointPose } from './blender/coords';
+import { staleOf } from './shots';
 
 describe('stage-nav & blender chase/waypoints', () => {
   const centralExhibit: StageObstacle = {
@@ -132,12 +133,84 @@ describe('stage-nav & blender chase/waypoints', () => {
     const pPause = sampleWaypointPose(doll, 0.46, 10);
     expect(pPause.walking).toBe(false);
     expect(pPause.pos[0]).toBeCloseTo(0, 1);
-    expect(Math.abs(pPause.yawDeg)).toBeLessThan(12); // 停下时转头看北侧展品 (-Z = 0°)
+    // 分层表演：身体自然转向展品，头颈补足剩余转角使总视线精准对准北侧展品 (-Z = 0°)
+    expect(pPause.yawDeg).toBeLessThan(45);
+    expect(Math.abs(pPause.headYawDeg)).toBeGreaterThan(10);
+    expect(Math.abs(pPause.yawDeg + pPause.headYawDeg)).toBeLessThan(8);
 
     const pWalk2 = sampleWaypointPose(doll, 0.75, 10);
     expect(pWalk2.walking).toBe(true);
     expect(pWalk2.pos[0]).toBeGreaterThan(0.5);
     expect(Math.abs(pWalk2.yawDeg - 90)).toBeLessThan(15); // 继续向东走
+  });
+
+  it('springArmEye prefers lateral slide around narrow pillar over slamming into back of head', () => {
+    // 主角在 (0, 1.4, 0)，机位在正后方 (0, 1.5, 2.6)；背后 0.85m 处有一根 0.5m 宽窄柱子，左右通道完全畅通
+    const pillar: StageObstacle = { name: '窄柱', min: [-0.25, 0, 0.85], max: [0.25, 3.5, 1.15], physics: 'rigid' };
+    const safe = springArmEye([0, 1.5, 2.6], [0, 1.4, 0], [pillar], 0.35);
+    const dist = Math.hypot(safe[0], safe[2]);
+    // 侧滑避开柱子后仍保持舒适跟拍距离（> 1.5m）且横向偏移避开柱体
+    expect(dist).toBeGreaterThan(1.5);
+    expect(Math.abs(safe[0])).toBeGreaterThan(0.4);
+  });
+
+  it('sampleShotCameraFrames supports lead reverse-tracking, framing offset, Steadicam damping, and DOF focusDistance', () => {
+    const doll = {
+      at: [0, 0, 4] as V3,
+      waypoints: [{ at: [0, 0, 0] as V3, lookAt: [2, 2.6, 0] as V3, pauseSec: 1.5 }],
+      to: [0, 0, -4] as V3,
+      facing: 0,
+      ownsRootMotion: false,
+    };
+    // 即使初始 eye 在人物背后 (0, 1.6, 6.2)，lead 模式自动镜像到人物斜前方（Z < 4）拍正脸
+    const leadFrames = sampleShotCameraFrames(
+      {
+        eye: [0, 1.6, 6.2],
+        target: [0, 1.4, 4],
+        fov: 48,
+        followEntityId: 'p1',
+        followMode: 'lead',
+        framing: 'left_third',
+        damping: 0.72,
+      },
+      6,
+      null,
+      12,
+      16 / 9,
+      doll,
+    );
+    const startCamThree = blenderToThree(leadFrames[0]!.location);
+    expect(startCamThree[2]).toBeLessThan(3.0); // 位于人物前方（-Z 方向）
+    expect(leadFrames[0]!.focusDistance).toBeGreaterThan(1.0);
+    expect(leadFrames[0]!.focusDistance).toBeLessThan(5.0);
+
+    // 三分线构图偏移：left_third 把 target 往相机右侧移
+    const framed = applyCameraFraming([0, 1.5, 3], [0, 1.4, 0], 48, 16 / 9, 'left_third');
+    expect(framed.target[0]).toBeGreaterThan(0.3);
+
+    // 速度耦合步态 + 仰视展品 headPitchDeg > 0
+    const dFrames = sampleDollFrames(doll, 6, 12);
+    expect(dFrames[dFrames.length - 1]!.stridePhase).toBeGreaterThan(Math.PI * 4);
+    expect(dFrames.some((f) => f.headPitchDeg > 8)).toBe(true);
+  });
+
+  it('staleOf suppresses obsolete whitebox version warning when place uses blenderScene', () => {
+    const shot: any = {
+      id: 's1',
+      placeId: 'p1',
+      whiteboxVersion: 1,
+      cast: [],
+    };
+    const docWithBlender: any = {
+      entities: [{ id: 'p1', kind: 'place', name: '展厅', place: { blenderScene: { version: 2 } } }],
+      whiteboxes: [{ placeId: 'p1', version: 2, prims: [], updatedAt: '' }],
+    };
+    const docWhiteboxOnly: any = {
+      entities: [{ id: 'p1', kind: 'place', name: '展厅', place: {} }],
+      whiteboxes: [{ placeId: 'p1', version: 2, prims: [], updatedAt: '' }],
+    };
+    expect(staleOf(shot, docWithBlender, null, new Map())).toEqual([]);
+    expect(staleOf(shot, docWhiteboxOnly, null, new Map())).toEqual(['白模出了第 2 版']);
   });
 
   it('sanitizeCastPath routes around L-shaped void and snaps blocked stops on real navGrid', () => {

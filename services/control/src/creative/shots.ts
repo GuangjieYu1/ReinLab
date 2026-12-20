@@ -15,7 +15,8 @@ export function staleOf(
   selected: Map<string, AssetSelection>,
 ): string[] {
   const reasons: string[] = [];
-  const box = currentWhitebox(document, shot.placeId);
+  const place = document.entities.find((entity) => entity.id === shot.placeId && entity.kind === 'place');
+  const box = place?.place?.blenderScene ? null : currentWhitebox(document, shot.placeId);
   if (box && box.version !== shot.whiteboxVersion) reasons.push(`白模出了第 ${box.version} 版`);
   for (const member of shot.cast) {
     const current = selected.get(member.entityId);

@@ -38,6 +38,7 @@ import {
   generatePlaceBlenderScene,
   renderShotContactSheet,
   renderShotWithBlender,
+  rescalePlaceBlenderScene,
   type BlenderModelPreset,
 } from './blender';
 import { planWalkablePath, retargetVaultCamera, summarizeCameraGrammar } from './stage-nav';
@@ -113,6 +114,7 @@ const ZERO_FEE = new Set([
   'vault_quote_and_bind',
   'kimodo_synthesize',
   'blender_build_scene',
+  'blender_rescale_scene',
   'blender_render_preview',
   'scout_real_location',
   'swarm_custom_research',
@@ -2063,10 +2065,16 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
   ];
   if (bounds) {
     const sx = (bounds.max[0] - bounds.min[0]).toFixed(1);
-    const sy = (bounds.max[1] - bounds.min[1]).toFixed(1);
+    const syNum = Math.max(0.1, bounds.max[1] - bounds.min[1]);
+    const sy = syNum.toFixed(2);
     const sz = (bounds.max[2] - bounds.min[2]).toFixed(1);
+    const ratioPct = Math.round((1.68 / syNum) * 100);
+    const scaleHint =
+      syNum < 4.6
+        ? `（注意：1.68m 真人已占总高 ${ratioPct}%，展厅可能偏矮；若体感压抑可直接调 blender_rescale_scene 把目标层高校准到 5.8–6.5m，零费不重建几何）`
+        : `（1.68m 真人占总高约 ${ratioPct}%，建筑人尺度自然）`;
     lines.push(
-      `- 空间范围：X=[${bounds.min[0]}, ${bounds.max[0]}]（宽 ${sx}m），Z=[${bounds.min[2]}, ${bounds.max[2]}]（深 ${sz}m），Y=[${bounds.min[1]}, ${bounds.max[1]}]（高 ${sy}m）`,
+      `- 空间范围：X=[${bounds.min[0]}, ${bounds.max[0]}]（宽 ${sx}m），Z=[${bounds.min[2]}, ${bounds.max[2]}]（深 ${sz}m），Y=[${bounds.min[1]}, ${bounds.max[1]}]（高 ${sy}m）${scaleHint}`,
     );
   } else if (room?.outline?.length) {
     const xs = room.outline.map((p) => p[0]);
@@ -2110,7 +2118,7 @@ async function readStageSpaceTool(ctx: CompanionToolContext, input: Record<strin
     lines.push('- 当前暂无详细障碍清单，可直接按房间/模型范围规划走位。');
   }
   lines.push(
-    '【导演排镜提示】1) 优先人眼电影感跟拍机位（eye.y ≈ 1.55–1.75m，target.y ≈ 1.35–1.45m，fov ≈ 48–56°，机位放在主角身后 2.0–3.2m 畅通走廊上），避免 >2.2m 监控式俯拍；2) 若要主角在沿途展览点停下来看展品，在 save_stage 的 cast[].waypoints 里直接写 { "at": [x,0,z], "lookAt": [展品x,1.4,展品z], "pauseSec": 1.2 }；3) camera.followMode="chase" 支持拐弯及看展同步跟拍。',
+    '【导演排镜提示】1) 优先电影感人眼机位（eye.y ≈ 1.52–1.72m，target.y ≈ 1.38–1.48m，fov ≈ 45–54°）；2) 跟随模式支持 chase（背后斯坦尼康拐弯跟拍）与 lead（斜前方倒退前引拍正脸神态），可叠 framing（left_third / right_third / ots_left / ots_right）做三分线留白或过肩构图，并自带物理景深追焦；3) 沿途看展点在 cast[].waypoints 写 { "at": [x,0,z], "lookAt": [展品x,1.4,展品z], "pauseSec": 1.2 }，人物会自动预判转头并自然停顿看展。',
   );
   return {
     ok: true,
@@ -2301,6 +2309,37 @@ async function previewShotFramesTool(ctx: CompanionToolContext, input: Record<st
   };
 }
 
+async function blenderRescaleSceneTool(ctx: CompanionToolContext, input: Record<string, unknown>): Promise<CompanionToolResult> {
+  if (!ctx.db) return { ok: false, text: '控制面数据库连接未就绪，暂时无法校准场景比例尺。', refs: [] };
+  const world = await loadWorld(ctx.client, ctx.account, ctx.dossier);
+  const place = await resolveStagePlace(ctx, input, world);
+  if (!place || !place.place) {
+    return { ok: false, text: '找不到要校准比例尺的地点（请传 placeName 或 placeId）。', refs: [] };
+  }
+  const scaleFactor = typeof input.scaleFactor === 'number' && Number.isFinite(input.scaleFactor) ? input.scaleFactor : undefined;
+  const targetHeightM = typeof input.targetHeightM === 'number' && Number.isFinite(input.targetHeightM) ? input.targetHeightM : undefined;
+  if (scaleFactor === undefined && targetHeightM === undefined) {
+    return { ok: false, text: '请传 targetHeightM（目标层高米数，如 6.0）或 scaleFactor（等比倍率，如 1.4）。', refs: [] };
+  }
+  const res = await rescalePlaceBlenderScene(
+    { db: ctx.db },
+    {
+      account: ctx.account,
+      dossier: ctx.dossier,
+      placeId: place.id,
+      ...(scaleFactor !== undefined ? { scaleFactor } : {}),
+      ...(targetHeightM !== undefined ? { targetHeightM } : {}),
+      rescaleShots: input.rescaleShots !== false,
+    },
+  );
+  return {
+    ok: true,
+    text: `已将「${place.name}」的 Blender 3D 场景等比校准 ×${res.scaleFactor}（层高 ${res.beforeHeightM}m → ${res.afterHeightM}m，升至 v${res.blenderScene.version}），重新烘焙了真实 navGrid 走廊与代理模型，并同步等比校准了该地点 ${res.rescaledShotCount} 个镜头的走位与机位（零费）。`,
+    refs: [{ kind: 'entity', id: place.id }],
+    step: `校准比例尺：${place.name} → ${res.afterHeightM}m`,
+  };
+}
+
 // ── 统一入口 ─────────────────────────────────────
 
 export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { name: string; input: Record<string, unknown> }): Promise<CompanionToolResult> {
@@ -2312,6 +2351,7 @@ export async function runCompanionVaultTool(ctx: CompanionToolContext, call: { n
     if (call.name === 'vault_quote_and_bind') return await quoteAndBind(ctx, input);
     if (call.name === 'kimodo_synthesize') return await synthesizeKimodo(ctx, input);
     if (call.name === 'blender_build_scene') return await blenderBuildSceneTool(ctx, input);
+    if (call.name === 'blender_rescale_scene') return await blenderRescaleSceneTool(ctx, input);
     if (call.name === 'blender_render_preview') return await blenderRenderPreviewTool(ctx, input);
     if (call.name === 'scout_real_location') return await scoutRealLocationTool(ctx, input);
   if (call.name === 'swarm_custom_research') return await swarmCustomResearchTool(ctx, input);

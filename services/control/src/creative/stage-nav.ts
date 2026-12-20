@@ -87,8 +87,10 @@ function rayAabbHitT(origin: V3, end: V3, min: V3, max: V3): number | null {
 }
 
 /**
- * 相机防穿墙弹簧臂（Spring Arm）：从目标点（人物胸口）向机位发射射线，
- * 遇到刚体（physics === 'rigid'）障碍时把机位平滑前拉 clearanceM，避免镜头插进墙或展柜里。
+ * 相机防穿墙弹簧臂（Spring Arm + 电影侧滑避障）：
+ * 从目标点（人物胸口）向机位发射射线，遇到刚体障碍或走出 navGrid 走廊时：
+ * 1) 若直拉会贴后脑勺过近（< minComfortDist），优先尝试垂直于视线的左右侧滑候选（保留景深与呼吸感）；
+ * 2) 若侧滑均无畅通点，再沿视线安全前拉 clearanceM，绝不穿墙。
  */
 export function springArmEye(
   eye: V3,
@@ -104,47 +106,114 @@ export function springArmEye(
   const dist = Math.hypot(dx, dy, dz);
   if (dist < 0.4) return eye;
 
-  let closestT = 1;
-  if (obstacles?.length) {
-    for (const obs of obstacles) {
-      if (obs.physics !== 'rigid') continue;
-      // 跳过极矮地毯/踢脚线（不影响视线）与明显包含 target 的外框大壳
-      if (obs.max[1] < 0.35) continue;
-      const targetInside =
-        target[0] > obs.min[0] && target[0] < obs.max[0] &&
-        target[1] > obs.min[1] && target[1] < obs.max[1] &&
-        target[2] > obs.min[2] && target[2] < obs.max[2];
-      if (targetInside) continue;
-      const hit = rayAabbHitT(target, eye, obs.min, obs.max);
-      if (hit !== null && hit < closestT) closestT = hit;
-    }
-  }
-  // 真实射线 navGrid 墙体/展厅外防穿墙检查：从人眼附近沿射线走向机位，一旦跨出可通行走廊立刻前拉
-  if (navGrid && eye[1] < navGrid.floorY + 2.8) {
-    const grid = decodeNavGrid(navGrid);
-    const steps = Math.max(4, Math.ceil(dist / Math.max(0.15, navGrid.cellM * 0.5)));
-    let seenWalkable = grid.isWalkableXZ(target[0], target[2]);
-    for (let i = 1; i <= steps; i += 1) {
-      const u = i / steps;
-      const x = target[0] + dx * u;
-      const z = target[2] + dz * u;
-      const ok = grid.isWalkableXZ(x, z);
-      if (ok) {
-        seenWalkable = true;
-      } else if (seenWalkable && u < closestT) {
-        closestT = u;
-        break;
+  const grid = navGrid ? decodeNavGrid(navGrid) : null;
+  const checkRayHitT = (candEye: V3): number => {
+    const cdx = candEye[0] - target[0];
+    const cdz = candEye[2] - target[2];
+    const cdist = Math.hypot(cdx, candEye[1] - target[1], cdz);
+    if (cdist < 0.35) return 1;
+    let closest = 1;
+    if (obstacles?.length) {
+      for (const obs of obstacles) {
+        if (obs.physics !== 'rigid') continue;
+        if (obs.max[1] < 0.35) continue;
+        const targetInside =
+          target[0] > obs.min[0] && target[0] < obs.max[0] &&
+          target[1] > obs.min[1] && target[1] < obs.max[1] &&
+          target[2] > obs.min[2] && target[2] < obs.max[2];
+        if (targetInside) continue;
+        const hit = rayAabbHitT(target, candEye, obs.min, obs.max);
+        if (hit !== null && hit < closest) closest = hit;
       }
     }
+    if (navGrid && grid && candEye[1] < navGrid.floorY + 2.8) {
+      const steps = Math.max(4, Math.ceil(cdist / Math.max(0.15, navGrid.cellM * 0.5)));
+      let seenWalkable = grid.isWalkableXZ(target[0], target[2]);
+      let lastWalkableU = seenWalkable ? 0 : -1;
+      for (let i = 1; i <= steps; i += 1) {
+        const u = i / steps;
+        const ok = grid.isWalkableXZ(target[0] + cdx * u, target[2] + cdz * u);
+        if (ok) {
+          seenWalkable = true;
+          lastWalkableU = u;
+        } else if (seenWalkable && u < closest) {
+          closest = u;
+          break;
+        }
+      }
+      // 兜底：若 target 本身落展柜导致起点未见可通行格，但终点机位在墙外，强制回拉到最近可通行段
+      if (!grid.isWalkableXZ(candEye[0], candEye[2]) && closest >= 1) {
+        closest = lastWalkableU > 0 ? lastWalkableU : 0.35;
+      }
+    }
+    return closest;
+  };
+
+  const closestT = checkRayHitT(eye);
+  const eyeInWalkable = !grid || !navGrid || eye[1] >= navGrid.floorY + 2.8 || grid.isWalkableXZ(eye[0], eye[2]);
+  if (closestT >= 1 && eyeInWalkable) return eye;
+
+  const pulledDist = Math.max(0.45, dist * closestT - clearanceM);
+  // 若直接沿射线前拉会贴人物太近（< 1.4m），优先尝试左右侧滑避开窄门洞/转角墙，保留电影跟拍距离
+  const comfortMin = Math.min(1.4, dist * 0.65);
+  const horizLen = Math.hypot(dx, dz);
+  if (pulledDist < comfortMin && horizLen > 0.3) {
+    const px = -dz / horizLen;
+    const pz = dx / horizLen;
+    const latSteps = [0.55, -0.55, 1.05, -1.05, 1.55, -1.55];
+    const radialScales = [0.92, 0.78];
+    let bestCand: { pt: V3; score: number } | null = null;
+    for (const rScale of radialScales) {
+      for (const lat of latSteps) {
+        const cand: V3 = [
+          target[0] + dx * rScale + px * lat,
+          target[1] + dy * rScale,
+          target[2] + dz * rScale + pz * lat,
+        ];
+        if (grid && navGrid && cand[1] < navGrid.floorY + 2.8 && !grid.isWalkableXZ(cand[0], cand[2])) continue;
+        const hitT = checkRayHitT(cand);
+        const candDist = Math.hypot(cand[0] - target[0], cand[1] - target[1], cand[2] - target[2]);
+        const safeCandDist = hitT >= 1 ? candDist : Math.max(0.45, candDist * hitT - clearanceM);
+        if (safeCandDist >= Math.max(pulledDist + 0.35, 1.2)) {
+          const finalK = hitT >= 1 ? 1 : safeCandDist / Math.max(1e-4, candDist);
+          const resolved: V3 = [
+            r2(target[0] + (cand[0] - target[0]) * finalK),
+            r2(target[1] + (cand[1] - target[1]) * finalK),
+            r2(target[2] + (cand[2] - target[2]) * finalK),
+          ];
+          const score = safeCandDist - Math.abs(lat) * 0.25;
+          if (!bestCand || score > bestCand.score) bestCand = { pt: resolved, score };
+        }
+      }
+      if (bestCand) return bestCand.pt;
+    }
   }
-  if (closestT >= 1) return eye;
-  const safeDist = Math.max(0.45, dist * closestT - clearanceM);
-  const k = safeDist / dist;
-  return [
+
+  const k = pulledDist / dist;
+  let out: V3 = [
     r2(target[0] + dx * k),
     r2(target[1] + dy * k),
     r2(target[2] + dz * k),
   ];
+  // 最终硬保底：若缩臂后机位仍因墙厚/转角落在不可通行格内，沿射线回溯最近可通行格，确保 0 穿墙
+  if (grid && navGrid && out[1] < navGrid.floorY + 2.8 && !grid.isWalkableXZ(out[0], out[2])) {
+    let found: V3 | null = null;
+    for (let s = 12; s >= 1; s -= 1) {
+      const u = (k * s) / 12;
+      const cx = target[0] + dx * u;
+      const cz = target[2] + dz * u;
+      if (grid.isWalkableXZ(cx, cz)) {
+        found = [r2(cx), r2(target[1] + dy * u), r2(cz)];
+        break;
+      }
+    }
+    if (found) out = found;
+    else {
+      const snapped = grid.nearestWalkable([out[0], out[1], out[2]], 1.8);
+      if (snapped.snapped) out = [snapped.pt[0], out[1], snapped.pt[2]];
+    }
+  }
+  return out;
 }
 
 function pointInPoly2D(x: number, z: number, poly: [number, number][]): boolean {

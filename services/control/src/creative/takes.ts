@@ -127,18 +127,27 @@ export function lightWordsOf(input: { light?: string | null; sceneText: string; 
 
 const CAMERA_TRAVEL_RE = /前推|缓推|推近|推进|拉远|环绕|航拍|跟拍|推移|俯冲|穿梭/;
 
+const FRAMING_LABEL: Record<string, string> = {
+  left_third: '主体居左三分线构图（右侧留出展品纵深空间）',
+  right_third: '主体居右三分线构图（左侧留出展品纵深空间）',
+  ots_left: '左过肩电影跟拍构图',
+  ots_right: '右过肩电影跟拍构图',
+};
+
 const cameraMovePhrase = (
   camera: Shot['camera'],
   followName?: string | null,
 ): string | null => {
+  const frameNote = camera.framing && FRAMING_LABEL[camera.framing] ? `，${FRAMING_LABEL[camera.framing]}` : '';
   if (camera.followEntityId) {
     const who = followName || '人物';
-    if (camera.followMode === 'look') return `固定机位原地摇镜盯住${who}（绝不推近、绝不前移）`;
-    if (camera.followMode === 'chase') return `机位在${who}身后随拐弯平滑跟拍，保持相对跟随距离`;
-    return `机位跟随${who}同步平移跟拍`;
+    if (camera.followMode === 'look') return `固定机位原地摇镜盯住${who}（绝不推近、绝不前移）${frameNote}`;
+    if (camera.followMode === 'lead') return `机位在${who}斜前方倒退前引跟拍，持续捕捉人物正脸与眼神反应${frameNote}`;
+    if (camera.followMode === 'chase') return `斯坦尼康稳像机位在${who}身后随拐弯平滑跟拍，保持舒适景深距离${frameNote}`;
+    return `机位跟随${who}同步平移跟拍${frameNote}`;
   }
-  if (camera.end) return '严格按 @视频1 的起止机位平缓运镜';
-  return null;
+  if (camera.end) return `严格按 @视频1 的起止机位平缓运镜${frameNote}`;
+  return frameNote ? frameNote.slice(1) : null;
 };
 
 /** 按 §13.9 第 3 条的结构拼提示词：人偶↔人物对应、画内/画外分离、场景参考图、默认写实电影质感兜底。 */
