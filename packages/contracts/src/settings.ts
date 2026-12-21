@@ -78,8 +78,24 @@ export const UsageTotals = z.object({
 export const UsageQuery = z.object({range:z.enum(["24h","7d","30d","all"]).default("7d"),
  groupBy:z.enum(["provider","model","bench","purpose","dossier"]).default("provider")}).strict();
 export const UsageSummary = UsageTotals.extend({asOf:time, rows:z.array(UsageTotals.extend({key:z.string().nullable(), label:z.string().nullable().optional()}))});
+export const QuotaGroupWindow = z.object({
+  label: text.max(40),
+  remainingPct: z.number().finite().min(0).max(100).nullable(),
+  remainingAmount: z.number().finite().nullable().optional(),
+  limitAmount: z.number().finite().nullable().optional(),
+  unit: text.max(40).nullable().optional(),
+  resetAt: time.nullable(),
+}).strict();
+export const QuotaGroup = z.object({
+  id: text.max(80),
+  provider: text.max(40),
+  name: text.max(80),
+  plan: text.max(40).nullable().optional(),
+  windows: z.array(QuotaGroupWindow),
+}).strict();
 export const QuotaResult = z.object({status:z.enum(["ok","unknown","unsupported","failed"]),
- checkedAt:time, balances:z.array(z.object({unit:text,remaining:z.number().finite(),resetAt:time.nullable()}).strict())}).strict();
+ checkedAt:time, balances:z.array(z.object({unit:text,remaining:z.number().finite(),resetAt:time.nullable()}).strict()),
+ groups:z.array(QuotaGroup).optional()}).strict();
 export const ProviderRuntime = z.object({id:slug,enabled:z.boolean(),quota:QuotaResult.nullable(),
  headersAt:time.nullable(),remainingRequests:count.nullable(),remainingTokens:count.nullable(),
  resetRequestsAt:time.nullable(),resetTokensAt:time.nullable(),cooldownUntil:time.nullable(),
@@ -101,6 +117,8 @@ export type ProviderTestResult = z.infer<typeof ProviderTestResult>;
 export type UsageTotals = z.infer<typeof UsageTotals>;
 export type UsageQuery = z.infer<typeof UsageQuery>;
 export type UsageSummary = z.infer<typeof UsageSummary>;
+export type QuotaGroupWindow = z.infer<typeof QuotaGroupWindow>;
+export type QuotaGroup = z.infer<typeof QuotaGroup>;
 export type QuotaResult = z.infer<typeof QuotaResult>;
 export type ProviderRuntime = z.infer<typeof ProviderRuntime>;
 export type GatewayStatus = z.infer<typeof GatewayStatus>;

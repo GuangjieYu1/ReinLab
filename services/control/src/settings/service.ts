@@ -314,8 +314,8 @@ export async function discoverMagpieProvider(options: DiscoverMagpieOptions = {}
         id,
         name: id,
         contextWindow: null,
-        vision: /gpt-6|gpt-5|gpt-4o|claude|gemini|kimi|mimo|vision|vl|seed/i.test(id) && !/asr/i.test(id),
-        reasoning: /gpt-6|gpt-5|astra|sol|reason|think|pro|opus|sonnet/i.test(id),
+        vision: /deepseek-v4|gpt-6|gpt-5|gpt-4o|claude|gemini|kimi|mimo|vision|vl|seed/i.test(id) && !/asr/i.test(id),
+        reasoning: /deepseek-v4|gpt-6|gpt-5|astra|sol|reason|think|pro|opus|sonnet|r1/i.test(id),
         price: null,
       })),
     };
@@ -886,7 +886,8 @@ export async function addProviderModels(
     .filter((model) => model.id && !existing.has(model.id))
     .map((model) => ({
       id: model.id, name: model.name ?? model.id, contextWindow: null,
-      vision: /vision|vl|4o|seed|pro/i.test(model.id), reasoning: /reason|think|r1/i.test(model.id), price: null,
+      vision: /deepseek-v4|gpt-6|gpt-5|claude|gemini|kimi|mimo|vision|vl|4o|seed|pro/i.test(model.id) && !/asr/i.test(model.id),
+      reasoning: /deepseek-v4|gpt-6|gpt-5|astra|sol|reason|think|opus|sonnet|r1/i.test(model.id), price: null,
     }));
   if (!added.length) return 0;
   await client.query("update settings_provider set models=$3::jsonb, updated_at=now() where account_id=$1 and id=$2", [

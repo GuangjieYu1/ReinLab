@@ -64,48 +64,57 @@ export function IntegrationsTab({
     }
   };
 
-  const renderCard = (item: Integration) => {
+  const renderRow = (item: Integration) => {
     const meta = INT_META[item.id];
     return (
-      <article key={item.id} className="st-dep-card" data-status={item.status}>
-        <header className="st-dep-head">
-          <span className="st-status-dot" data-status={item.status} />
-          <strong>{meta.title}</strong>
-          <span className="st-status-tag" data-status={item.status}>{STATUS_LABEL[item.status]}</span>
-          <span className="st-flex-spacer" />
-          {item.id === 'chrome_cdp' && (
-            <button className="rh-btn is-solid" disabled={busyId === 'launch-chrome'} onClick={() => void launchChrome()}>
-              {busyId === 'launch-chrome' ? '拉起中…' : '一键拉起登录窗口'}
-            </button>
-          )}
-          {meta.testable && (
-            <button className="rh-btn" disabled={busyId === item.id} onClick={() => void testItem(item.id)}>
-              {busyId === item.id ? '检测中…' : '连通检测'}
-            </button>
-          )}
-        </header>
-        <p className="rh-micro">{meta.desc}</p>
-        {item.keys.length > 0 && (
-          <div className="st-key-row">
-            {item.keys.map(k => (
-              <span key={k.name} className="st-key" data-state={k.configured ? 'set' : 'missing'}>
-                {k.name}={k.configured ? (k.hint ?? '已配置') : '未配置'}
-              </span>
-            ))}
+      <article key={item.id} className="st-dep-card st-ledger-row is-col" data-status={item.status}>
+        <div className="st-ledger-top">
+          <div className="st-ledger-main">
+            <div className="st-ledger-title">
+              <span className="st-status-dot" data-status={item.status} />
+              <strong>{meta.title}</strong>
+              <span className="st-status-tag" data-status={item.status}>{STATUS_LABEL[item.status]}</span>
+            </div>
+            <p className="st-muted" style={{ margin: '2px 0 0' }}>{meta.desc}</p>
+            {item.keys.length > 0 && (
+              <div className="st-key-row">
+                {item.keys.map(k => (
+                  <span key={k.name} className="st-chip" data-tone={k.configured ? 'ok' : 'err'}>
+                    {k.name}={k.configured ? (k.hint ?? '已配置') : '未配置'}
+                  </span>
+                ))}
+              </div>
+            )}
+            {item.detail && <p className="st-dep-detail">{item.detail}</p>}
           </div>
-        )}
-        {item.detail && <p className="st-dep-detail">{item.detail}</p>}
+
+          <div className="st-row-actions">
+            {item.id === 'chrome_cdp' && (
+              <button className="st-primary-btn" disabled={busyId === 'launch-chrome'} onClick={() => void launchChrome()}>
+                {busyId === 'launch-chrome' ? '拉起中…' : '拉起登录窗口'}
+              </button>
+            )}
+            {meta.testable && (
+              <button className="st-ghost-btn" disabled={busyId === item.id} onClick={() => void testItem(item.id)}>
+                {busyId === item.id ? '检测中…' : '连通检测'}
+              </button>
+            )}
+          </div>
+        </div>
+
         {item.snippets && (
           <div className="st-snippet-box">
             <div className="st-snippet-tabs">
-              {(['codex', 'claude', 'antigravity'] as const).map(k => (
-                <button key={k} className={`rh-btn ${snippetKind === k ? 'is-solid' : ''}`} onClick={() => setSnippetKind(k)}>
-                  {k === 'codex' ? 'Codex (TOML / JSON)' : k === 'claude' ? 'Claude Code' : 'Antigravity'}
-                </button>
-              ))}
+              <div className="st-seg">
+                {(['codex', 'claude', 'antigravity'] as const).map(k => (
+                  <button key={k} className={`st-seg-btn ${snippetKind === k ? 'is-active' : ''}`} onClick={() => setSnippetKind(k)}>
+                    {k === 'codex' ? 'Codex' : k === 'claude' ? 'Claude Code' : 'Antigravity'}
+                  </button>
+                ))}
+              </div>
               <span className="st-flex-spacer" />
               <button
-                className="rh-btn"
+                className="st-ghost-btn"
                 onClick={() => {
                   void navigator.clipboard.writeText(item.snippets![snippetKind]);
                   onNotify(`已复制 ${snippetKind} 的 MCP 配置`);
@@ -124,29 +133,38 @@ export function IntegrationsTab({
   return (
     <div className="st-stack">
       <section className="st-sec">
-        <h3>
-          <b>01</b>第三方服务密钥（local.env）<small>页面仅展示配置状态与末四位，绝不读取或回传明文</small>
-        </h3>
-        <div className="st-dep-list">
-          {items.filter(i => INT_META[i.id].group === 'keys').map(renderCard)}
+        <div className="st-sec-head">
+          <div>
+            <h3>第三方服务密钥（local.env）</h3>
+            <p>仅展示配置状态与末四位，绝不读取或回传明文</p>
+          </div>
+        </div>
+        <div className="st-ledger">
+          {items.filter(i => INT_META[i.id].group === 'keys').map(renderRow)}
         </div>
       </section>
 
       <section className="st-sec">
-        <h3>
-          <b>02</b>浏览器与社媒采集<small>独立 Profile 隔离个人 Cookie，无弹窗自动采集</small>
-        </h3>
-        <div className="st-dep-list">
-          {items.filter(i => INT_META[i.id].group === 'browser').map(renderCard)}
+        <div className="st-sec-head">
+          <div>
+            <h3>浏览器与社媒采集</h3>
+            <p>独立 Profile 隔离个人 Cookie，无弹窗自动采集</p>
+          </div>
+        </div>
+        <div className="st-ledger">
+          {items.filter(i => INT_META[i.id].group === 'browser').map(renderRow)}
         </div>
       </section>
 
       <section className="st-sec">
-        <h3>
-          <b>03</b>外部 Agent 接入（Research MCP）<small>将 ReinLab 群研 v2 与智能搜索暴露为标准 MCP 工具</small>
-        </h3>
-        <div className="st-dep-list">
-          {items.filter(i => INT_META[i.id].group === 'mcp').map(renderCard)}
+        <div className="st-sec-head">
+          <div>
+            <h3>外部 Agent 接入（Research MCP）</h3>
+            <p>将 ReinLab 群研 v2 与智能搜索暴露为标准 MCP 工具</p>
+          </div>
+        </div>
+        <div className="st-ledger">
+          {items.filter(i => INT_META[i.id].group === 'mcp').map(renderRow)}
         </div>
       </section>
     </div>

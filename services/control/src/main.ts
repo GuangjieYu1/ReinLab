@@ -789,8 +789,8 @@ const settingsDeps = {
           id,
           name: id,
           contextWindow: null,
-          vision: /vision|vl|seed/i.test(id),
-          reasoning: /reason|think/i.test(id),
+          vision: /deepseek-v4|gpt-6|gpt-5|gpt-4o|claude|gemini|kimi|mimo|vision|vl|seed/i.test(id) && !/asr/i.test(id),
+          reasoning: /deepseek-v4|gpt-6|gpt-5|astra|sol|reason|think|pro|opus|sonnet|r1/i.test(id),
           price: null,
         })),
       }

@@ -6,7 +6,7 @@
  * openmaic.health / discoverMagpieProvider / getGatewayStatus），30s 短缓存、
  * 有限并发、每项独立超时；所有外部命令都用 execFile 固定参数，绝不经过 shell。
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { lstat, open, readFile, readdir, stat, writeFile, mkdir, unlink, rename } from "node:fs/promises";
@@ -1591,9 +1591,15 @@ export class InfraRegistry {
           bytes = await measurePathBytes(target, { timeoutMs: 1200 }).catch(() => null);
         }
       }
+      const buildingKey = `account-image:${ctx.stateRoot}`;
+      const isBuilding = id === "account_image" && this.builds.has(buildingKey);
       return {
         ...result,
-        detail: result.detail ? truncate(result.detail, 400) : null,
+        detail: isBuilding
+          ? "镜像正在后台重建中（约 1–3 分钟，点击「日志」查看实时进度）…"
+          : result.detail
+            ? truncate(result.detail, 400)
+            : null,
         bytes,
         checkedAt,
       };
@@ -1996,38 +2002,59 @@ export class InfraRegistry {
         );
         const docker =
           (await resolveDependency("colima_docker", this.depsOptions())).path ?? "docker";
-        const result = await this.runCommand(
-          docker,
-          [
-            "build",
-            "-f",
-            "infra/account/Dockerfile",
-            "--label",
-            `reinlab.content=${hash}`,
-            "-t",
-            "reinlab-account:local",
-            ".",
-          ],
-          {
-            cwd: this.repoRoot,
-            timeoutMs: 900_000,
-            maxBuffer: 8 * 1024 * 1024,
-            env: commandEnv({
-              home: this.home,
-              env: this.env,
-            }),
-          },
-        );
-        const tailLines = [
-          ...sanitizeLogLines(`${result.stdout}\n${result.stderr}`.split(/\r?\n/).slice(-200)),
-          `[${new Date(this.now()).toISOString()}] build exit=${result.code}`,
+        const buildArgs = [
+          "build",
+          "--progress=plain",
+          "-f",
+          "infra/account/Dockerfile",
+          "--label",
+          `reinlab.content=${hash}`,
+          "-t",
+          "reinlab-account:local",
+          ".",
         ];
-        const handle = await open(
-          logFile,
-          constants.O_WRONLY | constants.O_APPEND,
-        );
+        const buildEnv = commandEnv({
+          home: this.home,
+          env: this.env,
+        });
+        const exitCode = await new Promise<number>((resolveExit) => {
+          const child = spawn(docker, buildArgs, {
+            cwd: this.repoRoot,
+            env: buildEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let writeChain = Promise.resolve();
+          const appendChunk = (chunk: Buffer) => {
+            const lines = sanitizeLogLines(chunk.toString("utf8").split(/\r?\n/)).filter(Boolean);
+            if (!lines.length) return;
+            writeChain = writeChain.then(async () => {
+              const handle = await open(logFile, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600);
+              try {
+                await handle.writeFile(`${lines.join("\n")}\n`, "utf8");
+              } finally {
+                await handle.close();
+              }
+            }).catch(() => undefined);
+          };
+          child.stdout?.on("data", appendChunk);
+          child.stderr?.on("data", appendChunk);
+          const timer = setTimeout(() => {
+            child.kill("SIGTERM");
+          }, 900_000);
+          timer.unref?.();
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            appendChunk(Buffer.from(`spawn error: ${String(err.message ?? err)}`));
+            void writeChain.finally(() => resolveExit(1));
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            void writeChain.finally(() => resolveExit(code ?? 1));
+          });
+        });
+        const handle = await open(logFile, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600);
         try {
-          await handle.writeFile(`${tailLines.join("\n")}\n`, "utf8");
+          await handle.writeFile(`[${new Date(this.now()).toISOString()}] build exit=${exitCode}\n`, "utf8");
         } finally {
           await handle.close();
         }

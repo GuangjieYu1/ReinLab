@@ -1204,6 +1204,135 @@ const quotaResult = (
   balances: QuotaResult["balances"],
 ): QuotaResult => ({ status, checkedAt, balances });
 
+const WINDOW_LABELS: Record<string, string> = {
+  "5 hours": "5h",
+  "5h": "5h",
+  "7 days": "7d",
+  "7d": "7d",
+  month: "本月",
+  monthly: "本月",
+  credits: "积分",
+  credit: "积分",
+  daily: "今日",
+  day: "今日",
+};
+
+const PROVIDER_DISPLAY: Record<string, string> = {
+  "opencode-go": "OpenCode Go",
+  xiaomi: "Xiaomi MiMo",
+  codex: "ChatGPT / Codex",
+  claude: "Claude",
+  gemini: "Gemini",
+  deepseek: "DeepSeek",
+};
+
+const normalizeWindowLabel = (raw: unknown): string => {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!s) return "额度";
+  return WINDOW_LABELS[s.toLowerCase()] ?? s.slice(0, 24);
+};
+
+/** 将 ~/.config/magpie/quotas.json 按平台分组投影为结构化额度卡片（绝不读取/回传邮箱、凭据或原始文件）。 */
+export function parseMagpieQuotasGroups(
+  payload: unknown,
+  nowMs: number,
+): NonNullable<QuotaResult["groups"]> {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
+  const groups: NonNullable<QuotaResult["groups"]> = [];
+  for (const [rawKey, entry] of Object.entries(payload as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const q = (rec.quota && typeof rec.quota === "object" && !Array.isArray(rec.quota)
+      ? rec.quota
+      : rec) as Record<string, unknown>;
+    if (!Array.isArray(q.windows) || !q.windows.length) continue;
+    const provider =
+      typeof q.provider === "string" && q.provider.trim()
+        ? q.provider.trim().slice(0, 40)
+        : rawKey.split("/")[0]?.trim().slice(0, 40) || "magpie";
+    const explicitName = typeof q.name === "string" ? q.name.trim() : "";
+    const name = (explicitName || PROVIDER_DISPLAY[provider.toLowerCase()] || provider).slice(0, 80);
+    const plan = typeof q.plan === "string" && q.plan.trim() ? q.plan.trim().slice(0, 40) : null;
+    const windows: NonNullable<QuotaResult["groups"]>[number]["windows"] = [];
+    for (const item of q.windows) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const w = item as Record<string, unknown>;
+      const limit = finiteNumberText(w.limit);
+      const amount = finiteNumberText(w.amount);
+      const used = finiteNumberText(w.used);
+      const explicitRemaining = finiteNumberText(w.remaining ?? w.balance);
+      let remainingAmount: number | null = explicitRemaining;
+      if (remainingAmount === null && limit !== null && amount !== null) remainingAmount = Math.max(0, limit - amount);
+      else if (remainingAmount === null && limit !== null && used !== null && used > 100) remainingAmount = Math.max(0, limit - used);
+      let remainingPct: number | null = null;
+      if (limit !== null && limit > 0 && remainingAmount !== null) {
+        remainingPct = Math.max(0, Math.min(100, Number(((remainingAmount / limit) * 100).toFixed(1))));
+      } else if (used !== null && used >= 0 && used <= 100) {
+        remainingPct = Math.max(0, Math.min(100, Number((100 - used).toFixed(1))));
+      } else if (explicitRemaining !== null && (w.unit === "%" || limit === 100)) {
+        remainingPct = Math.max(0, Math.min(100, Number(explicitRemaining.toFixed(1))));
+      }
+      let resetAt: string | null = null;
+      for (const k of ["resetsAt", "resetAt"]) {
+        if (typeof w[k] === "string") {
+          const parsed = Date.parse(w[k] as string);
+          if (Number.isFinite(parsed)) {
+            resetAt = new Date(parsed).toISOString();
+            break;
+          }
+        }
+      }
+      if (!resetAt) {
+        const secs = finiteNumberText(w.resetSecs ?? w.resetSeconds);
+        if (secs !== null && secs >= 0) resetAt = new Date(nowMs + secs * 1000).toISOString();
+      }
+      const unit = typeof w.unit === "string" && w.unit.trim() ? w.unit.trim().slice(0, 40) : null;
+      if (remainingPct === null && remainingAmount === null) continue;
+      windows.push({
+        label: normalizeWindowLabel(w.name ?? w.unit),
+        remainingPct,
+        ...(remainingAmount !== null ? { remainingAmount } : {}),
+        ...(limit !== null ? { limitAmount: limit } : {}),
+        ...(unit ? { unit } : {}),
+        resetAt,
+      });
+    }
+    if (!windows.length) continue;
+    groups.push({
+      id: `${provider}:${groups.length + 1}`,
+      provider,
+      name,
+      ...(plan ? { plan } : {}),
+      windows,
+    });
+  }
+  const order = ["opencode-go", "xiaomi", "codex"];
+  groups.sort((a, b) => {
+    const ia = order.indexOf(a.provider.toLowerCase());
+    const ib = order.indexOf(b.provider.toLowerCase());
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  return groups;
+}
+
+async function readLocalMagpieQuotaSnapshot(home: string, asOfMs: number): Promise<QuotaResult | null> {
+  try {
+    const raw = await readFile(join(home, ".config/magpie/quotas.json"), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    const balances = parseMagpieQuotasSummary(parsed, asOfMs);
+    const groups = parseMagpieQuotasGroups(parsed, asOfMs);
+    if (!balances.length && !groups.length) return null;
+    return {
+      status: "ok",
+      checkedAt: new Date(asOfMs).toISOString(),
+      balances,
+      ...(groups.length ? { groups } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 const MAGPIE_QUOTA_UNIT_MAX = 40;
 
 /** 只投影 ~/.config/magpie/quotas.json 中可识别的额度数字/单位/重置时间，绝不回传文件或凭据。 */
@@ -1363,22 +1492,12 @@ export async function probeProviderQuota(
       return result;
     }
     if (kind === "external_magpie") {
-      try {
-        const raw = await readFile(join(home, ".config/magpie/quotas.json"), "utf8");
-        const parsed: unknown = JSON.parse(raw);
-        const balances = parseMagpieQuotasSummary(parsed, asOfMs);
-        const result = quotaResult(balances.length ? "ok" : "unknown", checkedAt, balances);
-        await deps.db.withAccount(account, (client) =>
-          updateRuntimeQuota(client, account, providerId, result, asOfMs),
-        );
-        return result;
-      } catch {
-        const result = quotaResult("unknown", checkedAt, []);
-        await deps.db.withAccount(account, (client) =>
-          updateRuntimeQuota(client, account, providerId, result, asOfMs),
-        );
-        return result;
-      }
+      const snap = await readLocalMagpieQuotaSnapshot(home, asOfMs);
+      const result = snap ?? quotaResult("unknown", checkedAt, []);
+      await deps.db.withAccount(account, (client) =>
+        updateRuntimeQuota(client, account, providerId, result, asOfMs),
+      );
+      return result;
     }
     const probeKind = kind as QuotaProbeKind;
     const expectedOrigin = QUOTA_ORIGINS[probeKind];
@@ -1590,6 +1709,12 @@ export async function getGatewayStatus(deps: GatewayCoreDeps, account: string): 
     ).rows;
     const usageByProvider = new Map(usageRows.map((row) => [String(row.provider), row]));
 
+    const localMagpieHome = deps.home ?? homedir();
+    let liveMagpieQuota: QuotaResult | null = null;
+    if (accesses.some((a) => a.provider.source === "external_magpie")) {
+      liveMagpieQuota = await readLocalMagpieQuotaSnapshot(localMagpieHome, asOfMs);
+    }
+
     const providers: ProviderRuntime[] = accesses.map((access) => {
       const provider = access.provider;
       const row = runtimeByProvider.get(provider.id);
@@ -1612,12 +1737,13 @@ export async function getGatewayStatus(deps: GatewayCoreDeps, account: string): 
       const cooldownMs = cooldownCandidates.length ? Math.max(...cooldownCandidates) : null;
       const dbQuotaAtMs = row?.quota_at ? Date.parse(String(row.quota_at)) : null;
       const memoryQuotaAt = memory?.quotaAt ?? null;
-      const quota =
+      const storedQuota =
         memory?.quota !== null &&
         memory?.quota !== undefined &&
         (dbQuotaAtMs === null || (memoryQuotaAt ?? 0) >= dbQuotaAtMs)
           ? memory.quota
           : parseQuotaFromDb(row?.quota);
+      const quota = provider.source === "external_magpie" && liveMagpieQuota ? liveMagpieQuota : storedQuota;
       const dbErrorAtMs = row?.error_at ? Date.parse(String(row.error_at)) : null;
       const memoryErrorAt = memory?.errorAt ?? null;
       const useMemoryError = memory?.lastError !== null && memory?.lastError !== undefined &&
