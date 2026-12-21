@@ -21,8 +21,20 @@ type Props = {
   onPickRule: (ruleId: string) => void;
   onCreateEntity: (kind: 'place' | 'person') => void;
   onGoVideo: (placeId: string) => void;
+  onSaveStyle?: (artStyle: string) => Promise<unknown> | void;
   onReload: () => Promise<unknown> | void;
 };
+
+const ART_STYLE_PRESETS: { id: string; label: string; value: string }[] = [
+  { id: 'default', label: '默认 · 实拍电影', value: '' },
+  { id: 'doc', label: '纪实人文摄影', value: '纪实人文电影摄影，35mm 胶片质感、自然环境光影、真实皮肤与织物纹理、克制低饱和电影调色' },
+  { id: 'guofeng', label: '古风工笔写意', value: '新中式古风写意电影质感，宋画设色、柔和散射光、细腻丝绸织物与典雅留白层次' },
+  { id: 'anime', label: '日系剧场版动画', value: '高品质日系剧场版动画，精致手绘赛璐璐线稿、通透光影与清澈空气透视' },
+  { id: 'cg3d', label: '国风 3D 动画', value: '高品质国风 3D 院线动画，细腻次表面皮肤与真实衣料褶皱、东方电影级布光' },
+  { id: 'scifi', label: '赛博霓虹科幻', value: '赛博朋克科幻电影摄影，变形宽银幕镜头眩光、冷青与暖霓虹对比、湿润金属与玻璃反光' },
+  { id: 'oil', label: '复古胶片油画', value: '复古 70mm 胶片与古典油画质感，伦勃朗戏剧光影、浓郁色彩层次与胶片颗粒' },
+  { id: 'epic', label: '史诗奇幻概念', value: '好莱坞奇幻史诗电影概念原画，宏大光影层次、写实材质细节与纵深大气透视' },
+];
 
 const PALETTE = ['#5e788a', '#925c4a', '#687c5c', '#80688c', '#968054', '#566c74'];
 const swatchOf = (id: string) => PALETTE[[...id].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length]!;
@@ -80,11 +92,32 @@ const PHASE_ZH: Record<string, string> = {
 
 export default function WorldBibleWall({
   adapter, snap, portraits, readOnly, hasWork,
-  onPickPlace, onFocusPlace, onPickPerson, onPickEvent, onPickRule, onCreateEntity, onGoVideo, onReload,
+  onPickPlace, onFocusPlace, onPickPerson, onPickEvent, onPickRule, onCreateEntity, onGoVideo, onSaveStyle, onReload,
 }: Props) {
   const places = snap.entities.filter(e => e.kind === 'place');
   const persons = snap.entities.filter(e => e.kind === 'person');
   const unmatched = snap.unmatched ?? [];
+
+  // ── 全片画风选择（作用于 01 立绘/定妆照、概念试画与 03 出片） ──
+  const curArtStyle = (snap.world.artStyle ?? '').trim();
+  const [styleDraft, setStyleDraft] = useState(curArtStyle);
+  const [styleBusy, setStyleBusy] = useState(false);
+  const [styleSaved, setStyleSaved] = useState(false);
+  useEffect(() => { setStyleDraft(curArtStyle); }, [curArtStyle]);
+  const applyArtStyle = async (next: string) => {
+    if (readOnly || !onSaveStyle || styleBusy) return;
+    const trimmed = next.trim();
+    if (trimmed === curArtStyle) return;
+    setStyleBusy(true);
+    setStyleSaved(false);
+    try {
+      await onSaveStyle(trimmed);
+      setStyleSaved(true);
+      window.setTimeout(() => setStyleSaved(false), 1800);
+    } finally {
+      setStyleBusy(false);
+    }
+  };
 
   // ── 采景 / 上传面板状态 ──
   const [scoutOpen, setScoutOpen] = useState(false);
@@ -645,6 +678,60 @@ export default function WorldBibleWall({
             })}
           </div>
         )}
+      </section>
+
+      {/* ── 1.5 全片画风选择（定妆照与出片共用） ── */}
+      <section className="cw-wall-sec cw-style-sec" aria-label="全片画风选择">
+        <header className="cw-wall-head">
+          <div className="cw-wall-title">
+            <span className="rh-micro">ART STYLE</span>
+            <h3>画风选择</h3>
+          </div>
+          <span className="cw-style-hint">
+            {styleBusy ? '保存中…' : styleSaved ? '已同步到立绘与出片' : '全片共用：定妆照、概念试画与 03 出片均按此画风生成'}
+          </span>
+        </header>
+        <div className="cw-style-box">
+          <div className="cw-style-presets" role="group" aria-label="预设画风">
+            {ART_STYLE_PRESETS.map(preset => {
+              const active = preset.value === '' ? !curArtStyle : curArtStyle === preset.value;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="cw-style-chip"
+                  aria-pressed={active}
+                  disabled={readOnly || styleBusy}
+                  onClick={() => { setStyleDraft(preset.value); void applyArtStyle(preset.value); }}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <form
+            className="cw-style-custom"
+            onSubmit={e => { e.preventDefault(); void applyArtStyle(styleDraft); }}
+          >
+            <input
+              type="text"
+              aria-label="自定义画风描述"
+              value={styleDraft}
+              disabled={readOnly || styleBusy}
+              onChange={e => setStyleDraft(e.target.value)}
+              placeholder="自定义画风描述（留空则使用默认实拍电影质感）"
+            />
+            {!readOnly && (
+              <button
+                type="submit"
+                className="rh-btn"
+                disabled={styleBusy || styleDraft.trim() === curArtStyle}
+              >
+                保存画风
+              </button>
+            )}
+          </form>
+        </div>
       </section>
 
       {/* ── 2. 角色与设定墙 ── */}
