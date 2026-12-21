@@ -26,6 +26,7 @@ export type ReplayDiffDrawerProps = {
   tab: 'runs' | 'diff';
   open: boolean;
   publishing: boolean;
+  canPublish?: boolean;
   onToggleOpen: () => void;
   onTabChange: (tab: 'runs' | 'diff') => void;
   onSelectRun: (runId: string) => void;
@@ -35,7 +36,7 @@ export type ReplayDiffDrawerProps = {
 
 export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
   const {
-    runs, activeRunId, replayDiff, transitions, tab, open, publishing,
+    runs, activeRunId, replayDiff, transitions, tab, open, publishing, canPublish = true,
     onToggleOpen, onTabChange, onSelectRun, onSelectTransition, onPublish,
   } = props;
 
@@ -68,7 +69,7 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
           <div className="an-gate-pill" data-tone={gateInfo.tone}>
             <b>{gateInfo.text}</b>
             <span>Golden TP {gate.goldenTpTotal - gate.goldenTpMissed}/{gate.goldenTpTotal}</span>
-            {gate.status === 'PASS' && (
+            {gate.status === 'PASS' && canPublish && (
               <button type="button" className="an-pub-mini" disabled={publishing} onClick={onPublish}>
                 {publishing ? '发布中…' : '发布新版本'}
               </button>

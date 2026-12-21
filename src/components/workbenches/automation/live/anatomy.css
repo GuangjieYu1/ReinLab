@@ -144,7 +144,7 @@
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: var(--rh-white);
+  background: #171618;
   overflow: hidden;
 }
 .an-lane-bar {
@@ -177,7 +177,7 @@
   position: absolute;
   left: 14px;
   bottom: 12px;
-  z-index: 10;
+  z-index: 8;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -218,6 +218,7 @@
 /* 节点卡片 */
 .an-node {
   width: 248px;
+  min-height: 76px;
   position: relative;
   font-family: var(--rh-f-ui);
   color: var(--rh-ink);
@@ -555,9 +556,13 @@
 .an-dock {
   border-left: 1.5px solid var(--rh-ink);
   background: var(--rh-paper);
-  display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+.an-dock-head, .an-ev-card, .an-ingest-strip, .an-dock-form {
+  flex-shrink: 0;
 }
 .an-dock-head {
   display: flex;
@@ -628,6 +633,7 @@
 .an-ingest-strip button:hover:not(:disabled) { background: var(--rh-accent); border-color: var(--rh-accent); }
 
 .an-dock-log {
+  flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
   padding: 12px;
@@ -761,12 +767,27 @@
 }
 .an-statusbar b { margin-left: auto; color: var(--rh-ink); letter-spacing: .06em; }
 .an-banner-err {
-  padding: 6px 12px;
+  position: absolute;
+  top: 34px;
+  left: 16px;
+  right: 16px;
+  z-index: 50;
+  padding: 8px 14px;
   background: var(--rh-danger-wash);
-  border-bottom: 1px solid var(--rh-danger);
+  border: 1px solid var(--rh-danger);
+  border-left: 4px solid var(--rh-danger);
+  box-shadow: 4px 4px 0 rgba(20, 18, 19, .22);
   color: var(--rh-danger);
-  font-size: 12px;
+  font-size: 12.5px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+.an-banner-err button {
+  padding: 2px 8px;
+  border: 1px solid var(--rh-danger);
+  background: var(--rh-white);
+  color: var(--rh-danger);
+  font-size: 11px;
 }

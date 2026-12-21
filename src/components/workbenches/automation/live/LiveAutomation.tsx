@@ -55,6 +55,9 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const [transitions, setTransitions] = useState<AutoTransition[]>([]);
   const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [centerSeq, setCenterSeq] = useState(0);
+  const [viewingVer, setViewingVer] = useState<number | null>(null);
+  const [viewingIr, setViewingIr] = useState<AutoFlowDetail['ir'] | null>(null);
   const [highlightEntity, setHighlightEntity] = useState<string | null>(null);
   const [lod, setLod] = useState<LodLevel>('L1_LINEAGE');
   const [nodeTraces, setNodeTraces] = useState<
@@ -129,14 +132,16 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     setSysGraph(null);
     setSysPackets([]);
     setIncident(null);
+    setViewingVer(null);
+    setViewingIr(null);
     setNodeTraces({});
 
     const dl = readDeepLink();
     try {
-      // 1. 先确保档案已在 auto_flow 中登记
+      // 1. 先加载当前档案的可写草稿元信息（不要把 ?ver=1 当成 SYS-000 只读！）
       let detail: AutoFlowDetail;
       try {
-        detail = await autoApi.getFlow(targetId, dl.ver ? { ver: dl.ver } : undefined);
+        detail = await autoApi.getFlow(targetId);
       } catch {
         await autoApi.createFlow({ existingDossierId: targetId });
         detail = await autoApi.getFlow(targetId);
@@ -145,7 +150,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       setFlow(detail);
 
       // SYS-000 只读系统脉络模式
-      if (detail.kind === 'system' || detail.slug === 'sys-000') {
+      if (detail.kind === 'system' || detail.slug === 'sys-000' || detail.readonly) {
         try {
           const topo = await autoApi.getSystemTopology({ windowSec: 900 });
           if (ac.signal.aborted) return;
@@ -163,7 +168,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       if (ac.signal.aborted) return;
       setRuns(runPage.items);
 
-      // 3. 若带站内信深链，严格按 incident + ver + run + focusNode + entity 加载，绝不回退 latest（§4.1）
+      // 3. 若带站内信深链，严格按 incident + ver + run + focusNode + entity 加载历史不可变 IR，同时保留草稿可调参/回放/发布（§4.1）
       if (dl.incident && dl.run && dl.ver && dl.focusNode && dl.entity) {
         try {
           const inc = await autoApi.getIncident(targetId, dl.incident, {
@@ -174,11 +179,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
           });
           if (ac.signal.aborted) return;
           setIncident(inc);
-          setFlow(prev => (prev ? { ...prev, ir: inc.ir } : prev));
+          setViewingVer(dl.ver);
+          setViewingIr(inc.ir);
           setActiveRunId(dl.run);
           setOverlay(inc.overlay ?? null);
           setFocusedNodeId(dl.focusNode);
           setPinnedNodeId(dl.focusNode);
+          setCenterSeq(n => n + 1);
           setHighlightEntity(dl.entity);
           setLoading(false);
           return;
@@ -291,6 +298,8 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     });
     const refreshed = await autoApi.getFlow(flow.dossierId);
     setFlow(refreshed);
+    setViewingVer(null);
+    setViewingIr(null);
     setReplayDiff(null);
     setTransitions([]);
     if (label) pushSystemTurn(`${label}（已生成草稿 rev ${res.rev}，节点布局保持锁定）。`);
@@ -435,12 +444,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     setError('');
     try {
       const now = Date.now();
-      const flightTag = `CA98${String(now).slice(-2)}`;
+      const flightNo = `MU98${String(now).slice(-2)}`;
       const flightDate = new Date(now).toISOString().slice(0, 10);
-      const entityKey = JSON.stringify([flightDate, flightTag, 'CAN-PEK']);
+      const route = 'PVG-SZX';
+      const entityKey = `${flightDate}|${route}|${flightNo}`;
       const baseBatch = `script-${now}`;
-      // 第一次越界 → PENDING，第二次越界（5 分钟后事件时间）→ 2-of-3 FIRING 并产生新站内信未读！
-      await autoApi.ingest(flow.dossierId, {
+      // 第一次越界 → PENDING，第二次越界（5 分钟后）→ 2-of-3 触发 FIRING 并产生新站内信未读！
+      const r1 = await autoApi.ingest(flow.dossierId, {
         batchId: `${baseBatch}-1`,
         records: [
           {
@@ -449,16 +459,17 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
             eventTime: new Date(now - 5 * 60_000).toISOString(),
             entityKey,
             metric: 'depart_delay_min',
-            value: 74,
+            value: 78,
             unit: 'min',
-            route: 'CAN-PEK',
+            route,
             flightDate,
-            flightNo: flightTag,
-            leadMinutes: 60,
-            rawEvidence: `ops-feed://${flightDate}/${flightTag}/t1`,
+            flightNo,
+            leadMinutes: 75,
+            rawEvidence: `ops-feed://${flightDate}/${flightNo}/t1`,
           },
         ],
       });
+      if (r1.jobId) await autoApi.pollJob(r1.jobId);
       const r2 = await autoApi.ingest(flow.dossierId, {
         batchId: `${baseBatch}-2`,
         records: [
@@ -468,13 +479,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
             eventTime: new Date(now).toISOString(),
             entityKey,
             metric: 'depart_delay_min',
-            value: 78,
+            value: 82,
             unit: 'min',
-            route: 'CAN-PEK',
+            route,
             flightDate,
-            flightNo: flightTag,
-            leadMinutes: 55,
-            rawEvidence: `ops-feed://${flightDate}/${flightTag}/t2`,
+            flightNo,
+            leadMinutes: 70,
+            rawEvidence: `ops-feed://${flightDate}/${flightNo}/t2`,
           },
         ],
       });
@@ -483,7 +494,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       const runPage = await autoApi.listRuns(flow.dossierId, { limit: 30 }).catch(() => ({ items: [], nextCursor: null }));
       setRuns(runPage.items);
       if (runPage.items[0]) await loadRunOverlay(flow.dossierId, runPage.items[0].runId);
-      pushSystemTurn(`外部脚本已推送新实体 ${flightTag} 连续两条越界观测（74 / 78 min）：第 1 点 PENDING，第 2 点 2-of-3 触发 FIRING，站内信收件箱已新增未读风险预警！`);
+      pushSystemTurn(`外部脚本已推送新实体 ${entityKey} 连续两条越界观测（78 / 82 min）：第 1 点 PENDING，第 2 点 2-of-3 触发 FIRING，站内信收件箱已新增未读风险预警！`);
     } catch (e) {
       setError(e instanceof Error ? e.message : '脚本推送触发失败');
     } finally {
@@ -491,10 +502,20 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     }
   };
 
+  const isSystemFlow = Boolean(flow?.kind === 'system' || flow?.slug === 'sys-000' || flow?.readonly);
+  const displayIr = viewingIr ?? flow?.ir ?? null;
   const isAviation =
     flow?.slug === 'aviation-risk' ||
     Boolean(flow?.ir.nodes.some(n => n.kind === 'rule_eval' && n.config?.ruleId === 'delayRisk'));
   const isEmptyDraft = Boolean(!loading && flow && !sysGraph && flow.ir.nodes.length === 0);
+  const hasDraftDelta = Boolean(flow && (flow.activeVersion === null || flow.rev > flow.activeVersion));
+  const canPublish = Boolean(
+    flow &&
+    !isSystemFlow &&
+    hasDraftDelta &&
+    replayDiff &&
+    replayDiff.releaseGate.status === 'PASS',
+  );
   const activeTap =
     popover?.kind === 'tap' ? flow?.ir.taps.find(t => t.id === popover.tapId) ?? null : null;
 
@@ -513,14 +534,16 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         <div className="an-chrome-slot">{chrome.file}</div>
 
         <div className="an-meta-strip">
-          <span className="an-ver-pill" data-readonly={flow?.readonly || undefined}>
-            {flow?.readonly
+          <span className="an-ver-pill" data-readonly={isSystemFlow || undefined}>
+            {isSystemFlow
               ? 'SYS-000 只读透视'
-              : flow?.activeVersion
-                ? `v${flow.activeVersion} · 草稿 rev ${flow.rev}`
-                : flow
-                  ? `草稿 rev ${flow.rev}`
-                  : '读取中…'}
+              : viewingVer !== null
+                ? `历史现场 v${viewingVer} · 草稿 rev ${flow?.rev ?? 1}`
+                : flow?.activeVersion
+                  ? `v${flow.activeVersion} · 草稿 rev ${flow.rev}`
+                  : flow
+                    ? `草稿 rev ${flow.rev}`
+                    : '读取中…'}
           </span>
           <span className="an-meta-info">
             {flow
@@ -542,13 +565,15 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
               <button
                 type="button"
                 className="rh-btn is-solid"
-                disabled={!flow || !replayDiff || replayDiff.releaseGate.status !== 'PASS' || busyPublish}
+                disabled={!canPublish || busyPublish}
                 title={
-                  !replayDiff
-                    ? '先跑一次历史回放对比通过门禁后才可发布'
-                    : replayDiff.releaseGate.status !== 'PASS'
-                      ? `门禁阻断：${replayDiff.releaseGate.status}`
-                      : '发布为正式版本'
+                  !hasDraftDelta
+                    ? '草稿与已发布版本一致，先调参生成新草稿后再发布'
+                    : !replayDiff
+                      ? '先跑一次历史回放对比通过门禁后才可发布'
+                      : replayDiff.releaseGate.status !== 'PASS'
+                        ? `门禁阻断：${replayDiff.releaseGate.status}`
+                        : '发布为正式版本'
                 }
                 onClick={() => void handlePublish()}
               >
@@ -620,15 +645,16 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                 </div>
               </div>
             </div>
-          ) : flow ? (
+          ) : flow && displayIr ? (
             <AnatomyCanvas
               dossierId={flow.dossierId}
-              ir={flow.ir}
+              ir={displayIr}
               sysGraph={sysGraph}
               overlay={overlay}
               reduced={reduced}
               pinnedNodeId={pinnedNodeId}
               focusedNodeId={focusedNodeId}
+              centerSeq={centerSeq}
               highlightEntity={highlightEntity}
               nodeTraces={nodeTraces}
               onPinToggle={(nid) => setPinnedNodeId(prev => (prev === nid ? null : nid))}
@@ -667,9 +693,11 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                 if (ruleNode) {
                   setFocusedNodeId(ruleNode.id);
                   setPinnedNodeId(ruleNode.id);
+                  setCenterSeq(n => n + 1);
                 }
                 void loadRunOverlay(dossierId, tr.runId);
               }}
+              canPublish={canPublish}
               onPublish={() => void handlePublish()}
             />
           )}
@@ -702,7 +730,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
 
         {/* 右侧 DSH 值班复盘与对话建流栏 */}
         <OnCallDock
-          readonly={Boolean(flow?.readonly)}
+          readonly={isSystemFlow}
           dossierTitle={flow?.title ?? dossier?.title ?? '自动化引擎'}
           incident={incident}
           turns={turns}
@@ -710,6 +738,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
           replayBusy={busyReplay}
           publishBusy={busyPublish}
           replayDiff={replayDiff}
+          canPublish={canPublish}
           isAviation={isAviation}
           ingestBusy={busyIngest}
           onQuickIngest={handleQuickIngest}

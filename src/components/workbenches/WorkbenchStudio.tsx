@@ -60,8 +60,16 @@ export default function WorkbenchStudio() {
   const [dossier, setDossier] = useState<Dossier | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'none' | 'deleted'>('loading');
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
-  // 切档案时先清掉旧档案再打开新的：工作台不能带着上一份档案的数据重新挂载（精读适配器按档案 id 建）
-  const switchTo = useCallback((id: string) => { setDossier(null); setStatus('loading'); setPlace(p => ({ ...p, dossierId: id, file: demoIndex(id, 0) })); setMenu(false); }, []);
+  // 切档案时先清掉旧档案再打开新的；若点击的正是当前已打开档案，直接关菜单避免 loading 死锁
+  const switchTo = useCallback((id: string) => {
+    setMenu(false);
+    setPlace(p => {
+      if (p.dossierId === id) return p;
+      setDossier(null);
+      setStatus('loading');
+      return { ...p, dossierId: id, file: demoIndex(id, 0) };
+    });
+  }, []);
   // 56：支持站内信 SPA 深链跳转（不整页刷新、保留内存会话；切换工作台或档案时同步 place）。
   useEffect(() => {
     const sync = () => {

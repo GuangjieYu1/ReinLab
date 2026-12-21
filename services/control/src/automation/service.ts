@@ -1236,6 +1236,20 @@ export async function publishFlowTx(
     replayBaseVersion:
       replay.base_version === null ? null : Number(replay.base_version),
   });
+  const existingRevVersion = (
+    await client.query(
+      `select version from auto_version
+        where account_id=$1 and dossier_id=$2 and rev=$3`,
+      [accountId, dossierId, input.rev],
+    )
+  ).rows[0];
+  if (existingRevVersion) {
+    throw new ApiFailure(
+      "ALREADY_PUBLISHED",
+      409,
+      `当前草稿 rev ${input.rev} 已发布为 v${existingRevVersion.version}，请先应用参数或结构变更再发布新版本。`,
+    );
+  }
   const version = (flow.activeVersion ?? 0) + 1;
   const inserted = (
     await client.query(

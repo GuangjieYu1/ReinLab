@@ -24,6 +24,7 @@ export type OnCallDockProps = {
   replayBusy: boolean;
   publishBusy: boolean;
   replayDiff: AutoReplayDiff | null;
+  canPublish?: boolean;
   onSend: (message: string) => Promise<void>;
   onApplyOps: (turnId: string, ops: AutoFlowPatchOp[]) => Promise<void>;
   onRunReplay: () => Promise<void>;
@@ -65,7 +66,7 @@ function describeOp(op: AutoFlowPatchOp): string {
 
 export default function OnCallDock(props: OnCallDockProps) {
   const {
-    readonly, dossierTitle, incident, turns, chatBusy, replayBusy, publishBusy, replayDiff,
+    readonly, dossierTitle, incident, turns, chatBusy, replayBusy, publishBusy, replayDiff, canPublish = true,
     onSend, onApplyOps, onRunReplay, onPublish, onLabelIncident, onQuickIngest, ingestBusy, isAviation,
   } = props;
 
@@ -259,7 +260,7 @@ export default function OnCallDock(props: OnCallDockProps) {
                     )}
                   </div>
                 )}
-                {replayDiff && replayDiff.releaseGate.status === 'PASS' && !readonly && (
+                {replayDiff && replayDiff.releaseGate.status === 'PASS' && canPublish && !readonly && (
                   <div className="an-adv-gate-pass">
                     <span>回放门禁 PASS（Golden TP {replayDiff.releaseGate.goldenTpTotal}/{replayDiff.releaseGate.goldenTpTotal} 全保留）</span>
                     <button type="button" className="rh-btn is-solid" disabled={publishBusy} onClick={() => void onPublish()}>

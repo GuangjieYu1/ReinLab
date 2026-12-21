@@ -1,4 +1,4 @@
-import { api, sessionGeneration } from './research-live';
+import { request, sessionGeneration } from './research-live';
 
 // 56 · AUTO 自动化引擎工作台前端 Wire DTO 与 Live 客户端（design/prd/56-automation-anatomy-engine.md §2–§7）
 
@@ -418,17 +418,20 @@ const qs = (params: Record<string, string | number | undefined | null>) => {
 const flowPath = (dossierId: string, sub = '') =>
   `/v1/automation/flows/${encodeURIComponent(dossierId)}${sub}`;
 
+const get = (path: string) => request('GET', path);
+const post = (path: string, body: unknown, key?: string) => request('POST', path, body, key);
+
 export const autoApi = {
   createFlow: (body: { title?: string; existingDossierId?: string }) =>
-    api('/v1/automation/flows', body) as Promise<{ dossierId: string; rev: number; hash: string }>,
+    post('/v1/automation/flows', body) as Promise<{ dossierId: string; rev: number; hash: string }>,
 
   ensureTemplate: (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') =>
-    api(`/v1/automation/templates/${encodeURIComponent(slug)}/ensure`, {}) as Promise<
+    post(`/v1/automation/templates/${encodeURIComponent(slug)}/ensure`, {}) as Promise<
       AutoJob | { dossierId: string; version: number; jobId?: string }
     >,
 
   getJob: (jobId: string) =>
-    api(`/v1/automation/jobs/${encodeURIComponent(jobId)}`) as Promise<AutoJob>,
+    get(`/v1/automation/jobs/${encodeURIComponent(jobId)}`) as Promise<AutoJob>,
 
   async pollJob(
     jobId: string,
@@ -463,21 +466,21 @@ export const autoApi = {
   },
 
   getFlow: (dossierId: string, params?: { ver?: number; rev?: number }) =>
-    api(flowPath(dossierId) + qs(params ?? {})) as Promise<AutoFlowDetail>,
+    get(flowPath(dossierId) + qs(params ?? {})) as Promise<AutoFlowDetail>,
 
   listVersions: (dossierId: string, params?: { cursor?: string; limit?: number }) =>
-    api(flowPath(dossierId, '/versions') + qs(params ?? {})) as Promise<
+    get(flowPath(dossierId, '/versions') + qs(params ?? {})) as Promise<
       AutoPage<{ version: number; hash: string; at: string }>
     >,
 
   listRuns: (dossierId: string, params?: { cursor?: string; limit?: number }) =>
-    api(flowPath(dossierId, '/runs') + qs(params ?? {})) as Promise<AutoPage<AutoRunSummary>>,
+    get(flowPath(dossierId, '/runs') + qs(params ?? {})) as Promise<AutoPage<AutoRunSummary>>,
 
   applyPatch: (
     dossierId: string,
     patch: { baseVersion: number | null; expectedRev: number; ops: AutoFlowPatchOp[] },
   ) =>
-    api(flowPath(dossierId, '/patches'), patch) as Promise<{
+    post(flowPath(dossierId, '/patches'), patch) as Promise<{
       rev: number;
       hash: string;
       changedIds: string[];
@@ -487,10 +490,10 @@ export const autoApi = {
   startRun: (
     dossierId: string,
     body: { mode: 'dry_run'; rev: number; sampleRunId?: string; limit?: number } | { mode: 'live'; version: number },
-  ) => api(flowPath(dossierId, '/runs'), body) as Promise<AutoJob>,
+  ) => post(flowPath(dossierId, '/runs'), body) as Promise<AutoJob>,
 
   getRun: async (dossierId: string, runId: string) => {
-    const res = (await api(flowPath(dossierId, `/runs/${encodeURIComponent(runId)}`))) as any;
+    const res = (await get(flowPath(dossierId, `/runs/${encodeURIComponent(runId)}`))) as any;
     return {
       ...res,
       overlay: normalizeOverlay(res?.overlay),
@@ -502,7 +505,7 @@ export const autoApi = {
   },
 
   ingest: (dossierId: string, body: { batchId: string; records: Record<string, unknown>[] }) =>
-    api(flowPath(dossierId, '/ingest'), body) as Promise<{
+    post(flowPath(dossierId, '/ingest'), body, body.batchId) as Promise<{
       jobId?: string;
       runId?: string;
       runIds?: string[];
@@ -517,7 +520,7 @@ export const autoApi = {
     nodeId: string,
     params?: { entityKey?: string; uid?: string; cursor?: string },
   ) =>
-    api(
+    get(
       flowPath(dossierId, `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/traces`) +
         qs(params ?? {}),
     ) as Promise<AutoPage<{ trace: AutoTraceRef; steps: AutoCellTransformStep[] }>>,
@@ -529,7 +532,7 @@ export const autoApi = {
     tapId: string,
     cursor?: string,
   ) =>
-    api(
+    get(
       flowPath(
         dossierId,
         `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/taps/${encodeURIComponent(tapId)}`,
@@ -551,7 +554,7 @@ export const autoApi = {
       evidenceRef?: string;
       expectedRevision: number;
     },
-  ) => api(flowPath(dossierId, '/labels'), body) as Promise<{ revision: number; labelEpoch: number }>,
+  ) => post(flowPath(dossierId, '/labels'), body) as Promise<{ revision: number; labelEpoch: number }>,
 
   startReplay: (
     dossierId: string,
@@ -560,10 +563,10 @@ export const autoApi = {
       baseVersion: number | null;
       target?: { runId: string; ruleId: string; entityKey: string };
     },
-  ) => api(flowPath(dossierId, '/replays'), body) as Promise<AutoJob>,
+  ) => post(flowPath(dossierId, '/replays'), body) as Promise<AutoJob>,
 
   getReplay: async (dossierId: string, diffId: string, runId?: string) => {
-    const res = (await api(flowPath(dossierId, `/replays/${encodeURIComponent(diffId)}`) + qs({ runId }))) as any;
+    const res = (await get(flowPath(dossierId, `/replays/${encodeURIComponent(diffId)}`) + qs({ runId }))) as any;
     return {
       summary: res.summary as AutoReplayDiff,
       ...(res.overlay ? { overlay: normalizeOverlay(res.overlay) ?? undefined } : {}),
@@ -575,7 +578,7 @@ export const autoApi = {
     diffId: string,
     params?: { before?: AutoVerdict; after?: AutoVerdict; cursor?: string },
   ) =>
-    api(flowPath(dossierId, `/replays/${encodeURIComponent(diffId)}/entities`) + qs(params ?? {})) as Promise<
+    get(flowPath(dossierId, `/replays/${encodeURIComponent(diffId)}/entities`) + qs(params ?? {})) as Promise<
       AutoPage<AutoTransition>
     >,
 
@@ -583,7 +586,7 @@ export const autoApi = {
     dossierId: string,
     body: { rev: number; baseVersion: number | null; diffId: string; draftHash: string },
   ) =>
-    api(flowPath(dossierId, '/publish'), body) as Promise<{
+    post(flowPath(dossierId, '/publish'), body) as Promise<{
       flowVersion: number;
       hash: string;
       publishedAt: string;
@@ -594,7 +597,7 @@ export const autoApi = {
     incidentId: string,
     params: { run: string; ver: number; focusNode: string; entity: string },
   ) => {
-    const res = (await api(flowPath(dossierId, `/incidents/${encodeURIComponent(incidentId)}`) + qs(params))) as any;
+    const res = (await get(flowPath(dossierId, `/incidents/${encodeURIComponent(incidentId)}`) + qs(params))) as any;
     return {
       ...res,
       overlay: normalizeOverlay(res?.overlay),
@@ -604,13 +607,13 @@ export const autoApi = {
   chat: (
     dossierId: string,
     body: { threadId?: string; message: string; rev: number; incidentId?: string; runId?: string },
-  ) => api(flowPath(dossierId, '/chat'), body) as Promise<AutoJob>,
+  ) => post(flowPath(dossierId, '/chat'), body) as Promise<AutoJob>,
 
   ensureSystemTopology: () =>
-    api('/v1/automation/system/ensure', {}) as Promise<{ dossierId: string }>,
+    post('/v1/automation/system/ensure', {}) as Promise<{ dossierId: string }>,
 
   getSystemTopology: async (params?: { since?: string; windowSec?: number }) => {
-    const res = (await api('/v1/automation/system/topology' + qs(params ?? {}))) as any;
+    const res = (await get('/v1/automation/system/topology' + qs(params ?? {}))) as any;
     return {
       graph: res.graph as AutoSysGraph,
       overlay: normalizeOverlay(res.overlay) as AutoCanvasOverlay,
@@ -619,5 +622,5 @@ export const autoApi = {
   },
 
   getSystemPackets: (elementId: string, cursor?: string) =>
-    api('/v1/automation/system/packets' + qs({ elementId, cursor })) as Promise<AutoPage<AutoSysPacket>>,
+    get('/v1/automation/system/packets' + qs({ elementId, cursor })) as Promise<AutoPage<AutoSysPacket>>,
 };

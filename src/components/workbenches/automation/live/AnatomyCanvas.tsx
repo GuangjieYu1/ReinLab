@@ -52,6 +52,7 @@ export type AnatomyCanvasProps = {
   reduced: boolean;
   pinnedNodeId: string | null;
   focusedNodeId: string | null;
+  centerSeq?: number;
   highlightEntity: string | null;
   nodeTraces: Record<string, { loading: boolean; items: { trace: AutoTraceRef; steps: AutoCellTransformStep[] }[] }>;
   onPinToggle: (nodeId: string) => void;
@@ -66,7 +67,7 @@ export type AnatomyCanvasProps = {
 function AnatomyCanvasInner(props: AnatomyCanvasProps) {
   const {
     dossierId, ir, sysGraph, overlay, reduced,
-    pinnedNodeId, focusedNodeId, highlightEntity, nodeTraces,
+    pinnedNodeId, focusedNodeId, centerSeq, highlightEntity, nodeTraces,
     onPinToggle, onFocusNode, onOpenSentinel, onOpenTap, onSelectEntity, onLodChange, onSelectSysElement,
   } = props;
   const rf = useReactFlow();
@@ -93,30 +94,30 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
     });
   }, [layout, dossierId, ir.nodes.length, sysGraph, rf, reduced]);
 
-  // 当通过站内信深链聚焦某个红灯节点时，平滑居中到该节点
+  // 仅当站内信深链或回放迁移显式请求居中时平滑定位到目标节点（普通点节点/点剖开 L2 不乱跳视口）
   useEffect(() => {
-    if (!focusedNodeId || !layout?.positions[focusedNodeId]) return;
+    if (!centerSeq || !focusedNodeId || !layout?.positions[focusedNodeId]) return;
     const pos = layout.positions[focusedNodeId];
     window.requestAnimationFrame(() => {
       try {
-        void rf.setCenter(pos.x + 124, pos.y + 74, { zoom: 0.96, duration: reduced ? 0 : 320 });
+        void rf.setCenter(pos.x + 124, pos.y + 110, { zoom: 0.96, duration: reduced ? 0 : 320 });
       } catch { /* ignore */ }
     });
-  }, [focusedNodeId, layout, rf, reduced]);
+  }, [centerSeq, focusedNodeId, layout, rf, reduced]);
+
+  // 离散 LOD 变化后异步通知父组件（避免在渲染/状态更新器内触发父组件 setState）
+  useEffect(() => {
+    onLodChange?.(lod);
+  }, [lod, onLodChange]);
 
   const handleViewportChange = useCallback((vp: Viewport) => {
     setZoomPct(Math.round(vp.zoom * 100));
-    setLod((prev) => {
-      const next = nextLod(prev, vp.zoom);
-      if (next !== prev) onLodChange?.(next);
-      return next;
-    });
-  }, [onLodChange]);
+    setLod((prev) => nextLod(prev, vp.zoom));
+  }, []);
 
   const jumpLod = (target: LodLevel) => {
     const z = target === 'L0_ARTERIAL' ? 0.44 : target === 'L2_OSCILLOSCOPE' ? 1.52 : 0.92;
     setLod(target);
-    onLodChange?.(target);
     try { void rf.zoomTo(z, { duration: reduced ? 0 : 220 }); } catch { /* ignore */ }
   };
 
@@ -199,12 +200,12 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
       const rows = ev?.rows;
       const hasFlow = typeof rows === 'number' && rows > 0;
       const stroke = isAlertPath
-        ? 'var(--rh-danger)'
+        ? '#ff5a45'
         : isRejected
-          ? 'var(--rh-accent)'
+          ? '#ff9233'
           : rows === null
-            ? 'var(--rh-line)'
-            : 'var(--rh-ink)';
+            ? '#6b6865'
+            : '#d8d5ce';
       const speedSec = ev?.rowsPerSec && ev.rowsPerSec > 0
         ? Math.max(0.6, 2.8 - Math.min(2.0, Math.log1p(ev.rowsPerSec) * 0.45))
         : 2.2;
@@ -273,7 +274,7 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
         onPaneClick={() => onFocusNode(null)}
         proOptions={{ hideAttribution: true }}
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--rh-line)" />
+        <Background variant={BackgroundVariant.Dots} gap={22} size={1.1} color="#3a3837" />
       </ReactFlow>
 
       {/* 左下角语义缩放与模式控制仪表 */}
