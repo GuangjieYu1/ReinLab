@@ -8,7 +8,7 @@
  */
 
 import type { StageNavGrid, StageObstacle, V3, WaypointInput } from '@reinlab/contracts';
-import { springArmEye } from '../stage-nav';
+import { decodeNavGrid, springArmEye } from '../stage-nav';
 
 const DEG = Math.PI / 180;
 const SENSOR_WIDTH_MM = 36;
@@ -437,13 +437,135 @@ export function applyCameraFraming(
 }
 
 /**
- * PRD 51 §2.4 + 商业影视运镜引擎：逐帧采样 Blender 相机轨，与前端 Viewport3.tsx `camAt` 同源。
- * 支持：
- * - followMode: 'track' | 'look' | 'chase'（背后拐弯跟拍）| 'lead'（斜前方倒退前引拍正脸）
- * - framing: 三分线留白 / 过肩构图
- * - damping: 斯坦尼康稳像惯性阻尼（平滑过弯与看展停顿，杜绝刚性绑脊柱机械感）
- * - springArmEye: 侧滑优先防穿墙
- * - focusDistance: 物理景深逐帧自动追焦
+ * 沿人物走位折线构建弧长参数化走廊轨（用于电影斯坦尼康后跟 chase 与前引倒退 lead）：
+ * - 摄影师沿人物实际走过的无穿模走廊滑行，过门洞与 90° 转角时自然顺着走廊拐弯，绝不甩 2.5m 刚性吊臂穿墙；
+ * - 人物停下转头看展品时，相机保持沉稳匀速微移并轻缓带出展品，彻底消除看展甩头眩晕。
+ */
+function buildWalkTrail(stops: NormalizedStop[]) {
+  const pts = stops.map((s) => s.at);
+  const cum: number[] = [0];
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    cum.push(cum[cum.length - 1]! + Math.hypot(b[0] - a[0], b[2] - a[2]));
+  }
+  const totalLen = cum[cum.length - 1] ?? 0;
+
+  const sampleAtArc = (s: number): { pos: V3; tangent: V3 } => {
+    if (pts.length < 2 || totalLen < 0.05) {
+      return { pos: pts[0] ?? [0, 0, 0], tangent: [0, 0, -1] };
+    }
+    if (s <= 0) {
+      const a = pts[0]!;
+      const b = pts[1]!;
+      const l = Math.max(1e-5, Math.hypot(b[0] - a[0], b[2] - a[2]));
+      const tan: V3 = [(b[0] - a[0]) / l, 0, (b[2] - a[2]) / l];
+      return {
+        pos: [a[0] + tan[0] * s, a[1], a[2] + tan[2] * s],
+        tangent: tan,
+      };
+    }
+    if (s >= totalLen) {
+      const a = pts[pts.length - 2]!;
+      const b = pts[pts.length - 1]!;
+      const l = Math.max(1e-5, Math.hypot(b[0] - a[0], b[2] - a[2]));
+      const tan: V3 = [(b[0] - a[0]) / l, 0, (b[2] - a[2]) / l];
+      const extra = s - totalLen;
+      return {
+        pos: [b[0] + tan[0] * extra, b[1], b[2] + tan[2] * extra],
+        tangent: tan,
+      };
+    }
+    let seg = 0;
+    while (seg < cum.length - 2 && cum[seg + 1]! < s) seg += 1;
+    const segLen = Math.max(1e-5, cum[seg + 1]! - cum[seg]!);
+    const u = clamp((s - cum[seg]!) / segLen, 0, 1);
+    const a = pts[seg]!;
+    const b = pts[seg + 1]!;
+    const pos = lerp3(a, b, u);
+    // 用前后各 0.35m 弦向算平滑切线，拐角处摄影师自然弧线过弯
+    const sLo = Math.max(0, s - 0.35);
+    const sHi = Math.min(totalLen, s + 0.35);
+    const ptOf = (ss: number): V3 => {
+      let k = 0;
+      while (k < cum.length - 2 && cum[k + 1]! < ss) k += 1;
+      const sl = Math.max(1e-5, cum[k + 1]! - cum[k]!);
+      return lerp3(pts[k]!, pts[k + 1]!, clamp((ss - cum[k]!) / sl, 0, 1));
+    };
+    const pLo = ptOf(sLo);
+    const pHi = ptOf(sHi);
+    const tl = Math.hypot(pHi[0] - pLo[0], pHi[2] - pLo[2]);
+    const tangent: V3 =
+      tl > 1e-4
+        ? [(pHi[0] - pLo[0]) / tl, 0, (pHi[2] - pLo[2]) / tl]
+        : [(b[0] - a[0]) / segLen, 0, (b[2] - a[2]) / segLen];
+    return { pos, tangent };
+  };
+
+  /** 把人物当前位置投影回折线累计弧长（单调近似，支持停驻与多拐点）。 */
+  const arcOfPos = (pos: V3, hintS: number): number => {
+    if (pts.length < 2 || totalLen < 0.05) return 0;
+    let bestS = clamp(hintS, 0, totalLen);
+    let bestD2 = Infinity;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i]!;
+      const b = pts[i + 1]!;
+      const vx = b[0] - a[0];
+      const vz = b[2] - a[2];
+      const len2 = vx * vx + vz * vz;
+      const u = len2 > 1e-6 ? clamp(((pos[0] - a[0]) * vx + (pos[2] - a[2]) * vz) / len2, 0, 1) : 0;
+      const px = a[0] + vx * u;
+      const pz = a[2] + vz * u;
+      const candS = cum[i]! + Math.sqrt(len2) * u;
+      const d2 = (pos[0] - px) ** 2 + (pos[2] - pz) ** 2 + (candS - hintS) ** 2 * 0.004;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestS = candS;
+      }
+    }
+    return bestS;
+  };
+
+  return { totalLen, sampleAtArc, arcOfPos };
+}
+
+/** 零相位高斯轨迹平滑（保留首尾连续并校验可通行格，彻底消除单帧跳变与机械折角）。 */
+function smoothTrajectory(
+  pts: V3[],
+  passes: number,
+  navGrid?: StageNavGrid | null,
+): V3[] {
+  if (pts.length < 3 || passes <= 0) return pts;
+  const grid = navGrid ? decodeNavGrid(navGrid) : null;
+  let cur = pts.map((p) => [p[0], p[1], p[2]] as V3);
+  for (let pass = 0; pass < passes; pass += 1) {
+    const next = cur.map((p) => [p[0], p[1], p[2]] as V3);
+    for (let i = 1; i < cur.length - 1; i += 1) {
+      const a = cur[i - 1]!;
+      const b = cur[i]!;
+      const c = cur[i + 1]!;
+      const cand: V3 = [
+        a[0] * 0.22 + b[0] * 0.56 + c[0] * 0.22,
+        a[1] * 0.22 + b[1] * 0.56 + c[1] * 0.22,
+        a[2] * 0.22 + b[2] * 0.56 + c[2] * 0.22,
+      ];
+      if (grid && navGrid && cand[1] < navGrid.floorY + 2.8 && !grid.isWalkableXZ(cand[0], cand[2])) {
+        next[i] = b;
+      } else {
+        next[i] = cand;
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * PRD 51 §2.4 + 商业影视运镜引擎（走廊轨迹斯坦尼康）：逐帧采样 Blender 相机轨，与前端 Viewport3.tsx `camAt` 同源。
+ * 核心升级：
+ * - chase（背后斯坦尼康）：摄影师沿人物实际走过的无穿模走廊轨迹尾随（s_actor - followDist），过门洞与转角丝滑顺弯不甩臂穿墙；人物看展停顿时相机沉稳缓移并柔和带出展品。
+ * - lead（前引倒退拍正脸）：摄影师沿人物前方走廊轨迹倒退滑行（s_actor + followDist）持续拍正脸神态。
+ * - 全局零相位高斯轨迹平滑 + 时序连续防穿墙弹簧臂 + 物理景深自动追焦。
  */
 export function sampleShotCameraFrames(
   camera: {
@@ -466,22 +588,19 @@ export function sampleShotCameraFrames(
 ): BlenderCameraFrame[] {
   const n = Math.max(1, Math.round(Math.max(1, durationSec) * fps));
   const keys = cleanVaultCamKeys(vaultCamKeys);
-  const out: BlenderCameraFrame[] = [];
 
-  const followPoseAt = (t: number) => {
-    if (!camera.followEntityId || !followDoll) return null;
-    return sampleWaypointPose(
-      {
-        at: [followDoll.at[0], followDoll.at[1] ?? 0, followDoll.at[2]],
-        to: followDoll.to ?? null,
-        waypoints: followDoll.waypoints ?? null,
-        facing: followDoll.facing ?? 0,
-        ownsRootMotion: Boolean(followDoll.ownsRootMotion),
-      },
-      t,
-      durationSec,
-    );
-  };
+  const followInput =
+    camera.followEntityId && followDoll
+      ? {
+          at: [followDoll.at[0], followDoll.at[1] ?? 0, followDoll.at[2]] as V3,
+          to: followDoll.to ?? null,
+          waypoints: followDoll.waypoints ?? null,
+          facing: followDoll.facing ?? 0,
+          ownsRootMotion: Boolean(followDoll.ownsRootMotion),
+        }
+      : null;
+
+  const followPoseAt = (t: number) => (followInput ? sampleWaypointPose(followInput, t, durationSec) : null);
   const followStart = followPoseAt(0);
   const followMode: 'track' | 'look' | 'chase' | 'lead' =
     camera.followMode === 'look'
@@ -492,29 +611,92 @@ export function sampleShotCameraFrames(
           ? 'lead'
           : 'track';
 
-  // lead 模式：若初始 eye 在人物背后，自动镜像到人物斜前方（2.2m 前 + 0.75m 侧）拍正脸与眼神
-  let leadRelEye0: V3 | null = null;
-  let leadRelTgt0: V3 | null = null;
-  if (followMode === 'lead' && followStart) {
-    const yaw0Rad = followStart.yawDeg * DEG;
-    const fwd0: V3 = [Math.sin(yaw0Rad), 0, -Math.cos(yaw0Rad)];
-    const right0: V3 = [Math.cos(yaw0Rad), 0, Math.sin(yaw0Rad)];
-    const rawRelEye = sub(camera.eye, followStart.pos);
-    const frontDot = rawRelEye[0] * fwd0[0] + rawRelEye[2] * fwd0[2];
-    if (frontDot > 0.35) {
-      leadRelEye0 = rawRelEye;
-      leadRelTgt0 = sub(camera.target, followStart.pos);
-    } else {
-      const distPref = clamp(Math.hypot(rawRelEye[0], rawRelEye[2]), 1.8, 3.0);
-      const eyeY = clamp(camera.eye[1], 1.35, 1.85);
-      leadRelEye0 = [
-        fwd0[0] * distPref + right0[0] * 0.72,
-        eyeY - followStart.pos[1],
-        fwd0[2] * distPref + right0[2] * 0.72,
-      ];
-      leadRelTgt0 = [0, 1.48, 0];
+  // 若有走位路径，为 chase / lead 建走廊弧长轨迹
+  const stops = followInput ? buildDollStops(followInput) : [];
+  const trail = stops.length >= 2 ? buildWalkTrail(stops) : null;
+  const hasTrailFollow = Boolean(trail && trail.totalLen > 0.3 && (followMode === 'chase' || followMode === 'lead'));
+
+  // 计算斯坦尼康理想跟拍距离与自然人眼高度（不受极远/极近初始坐标干扰）
+  const initDistRaw = followStart
+    ? Math.hypot(camera.eye[0] - followStart.pos[0], camera.eye[2] - followStart.pos[2])
+    : 2.35;
+  const followDist = clamp(initDistRaw > 0.5 ? initDistRaw : 2.35, 1.95, 2.75);
+  const camEyeY = clamp(camera.eye[1], 1.38, 2.05);
+  const camTgtY = clamp(camera.target[1], 1.22, 1.62);
+  // 轻微肩部偏置（避免叠加过多把人推向画面边缘）
+  const latBias =
+    camera.framing === 'left_third' || camera.framing === 'ots_right'
+      ? 0.22
+      : camera.framing === 'right_third' || camera.framing === 'ots_left'
+        ? -0.22
+        : followMode === 'lead'
+          ? 0.35
+          : 0.14;
+
+  // 电影走廊斯坦尼康核心：先确定 100% 畅通、不断视线、绝不瞬移的平滑机位轨 finalEyes，
+  // 再基于最终机位算黄金三分线与看展视线引导的 finalTargets，彻底消除甩臂穿墙、跨墙瞬移与主角出画。
+  const grid = navGrid ? decodeNavGrid(navGrid) : null;
+  const isEyeClear = (cand: V3, actorPos: V3, minDistM = 1.15): boolean => {
+    if (Math.hypot(cand[0] - actorPos[0], cand[2] - actorPos[2]) < minDistM) return false;
+    if (grid && navGrid && cand[1] < navGrid.floorY + 2.8) {
+      if (!grid.isWalkableXZ(cand[0], cand[2])) return false;
+      if (!grid.segmentClear(actorPos[0], actorPos[2], cand[0], cand[2])) return false;
+      return true;
+    }
+    if (!navGrid && obstacles?.length) {
+      const anchor: V3 = [actorPos[0], camTgtY, actorPos[2]];
+      const safe = springArmEye(cand, anchor, obstacles, 0.3, null);
+      if (Math.hypot(safe[0] - cand[0], safe[2] - cand[2]) > 0.25) return false;
+    }
+    return true;
+  };
+
+  // 为起止端找一个 100% 畅通且有完整视线的端位，直接拼入走廊轨首尾，实现整段单轨零接缝斯坦尼康滑行
+  const findClearEndpointEye = (basePos: V3, dirTan: V3, sign: -1 | 1): V3 => {
+    const baseDir: V3 = [dirTan[0] * sign, 0, dirTan[2] * sign];
+    const angles = [0, 18, -18, 36, -36, 55, -55, 78, -78, 105, -105, 135, -135, 165, -165];
+    const dists = [followDist, Math.max(1.85, followDist * 0.82), 1.6, 1.35];
+    for (const d of dists) {
+      for (const deg of angles) {
+        const dir = rotateYThree(baseDir, deg * DEG);
+        const cand: V3 = [basePos[0] + dir[0] * d, camEyeY, basePos[2] + dir[2] * d];
+        if (isEyeClear(cand, basePos, Math.min(1.25, d * 0.85))) return cand;
+      }
+    }
+    const fallback: V3 = [basePos[0] + baseDir[0] * 1.6, camEyeY, basePos[2] + baseDir[2] * 1.6];
+    return obstacles?.length || navGrid ? springArmEye(fallback, [basePos[0], camTgtY, basePos[2]], obstacles, 0.35, navGrid) : fallback;
+  };
+  const startTrailEye: V3 | null =
+    hasTrailFollow && trail
+      ? findClearEndpointEye(stops[0]!.at, trail.sampleAtArc(0.1).tangent, followMode === 'chase' ? -1 : 1)
+      : null;
+  const endTrailEye: V3 | null =
+    hasTrailFollow && trail
+      ? findClearEndpointEye(
+          stops[stops.length - 1]!.at,
+          trail.sampleAtArc(Math.max(0, trail.totalLen - 0.1)).tangent,
+          followMode === 'lead' ? 1 : -1,
+        )
+      : null;
+
+  // 把起幅/落幅畅通端位拼成单条连续扩展走廊轨（chase 拼在起点前，lead 拼在终点后），彻底消除起点接缝与回头穿人
+  const extStops: NormalizedStop[] = [...stops];
+  let actorArcOffset = 0;
+  if (hasTrailFollow && followMode === 'chase' && startTrailEye) {
+    const pStart: V3 = [startTrailEye[0], stops[0]!.at[1], startTrailEye[2]];
+    const d0 = Math.hypot(stops[0]!.at[0] - pStart[0], stops[0]!.at[2] - pStart[2]);
+    if (d0 > 0.4) {
+      extStops.unshift({ at: pStart, lookAt: null, pauseSec: 0 });
+      actorArcOffset = d0;
+    }
+  } else if (hasTrailFollow && followMode === 'lead' && endTrailEye) {
+    const pEnd: V3 = [endTrailEye[0], stops[stops.length - 1]!.at[1], endTrailEye[2]];
+    const d1 = Math.hypot(pEnd[0] - stops[stops.length - 1]!.at[0], pEnd[2] - stops[stops.length - 1]!.at[2]);
+    if (d1 > 0.4) {
+      extStops.push({ at: pEnd, lookAt: null, pauseSec: 0 });
     }
   }
+  const camTrail = hasTrailFollow ? buildWalkTrail(extStops) : null;
 
   let yawAlpha = 0;
   if (keys.length >= 2) {
@@ -528,19 +710,14 @@ export function sampleShotCameraFrames(
     }
   }
 
-  const dampingVal =
-    typeof camera.damping === 'number' && Number.isFinite(camera.damping)
-      ? clamp(camera.damping, 0, 1)
-      : followMode === 'chase' || followMode === 'lead'
-        ? 0.72
-        : 0;
-  const dt = 1 / Math.max(1, fps);
-  const tauEye = 0.08 + dampingVal * 0.42;
-  const tauTgt = 0.06 + dampingVal * 0.28;
-  const alphaEye = dampingVal > 0.01 ? 1 - Math.exp(-dt / tauEye) : 1;
-  const alphaTgt = dampingVal > 0.01 ? 1 - Math.exp(-dt / tauTgt) : 1;
-  let smoothEye: V3 | null = null;
-  let smoothTgt: V3 | null = null;
+  const poses: (WaypointPoseSample | null)[] = [];
+  const rawEyes: V3[] = [];
+  const baseTargets: V3[] = [];
+  const anchors: V3[] = [];
+  const focusPts: V3[] = [];
+  let arcHint = 0;
+  let prevSafeEye: V3 | null = null;
+  let smoothFollowD = followDist;
 
   for (let i = 0; i < n; i += 1) {
     const t = n > 1 ? i / (n - 1) : 0;
@@ -567,17 +744,84 @@ export function sampleShotCameraFrames(
       eye = lerp3(camera.eye, camera.end.eye, s);
       target = lerp3(camera.target, camera.end.target, s);
     }
+
     const followPose = followPoseAt(t);
+    poses.push(followPose);
     if (followPose && followStart) {
       if (followMode === 'look') {
         const nextTarget: V3 = [followPose.pos[0], target[1], followPose.pos[2]];
         if (Math.hypot(nextTarget[0] - eye[0], nextTarget[1] - eye[1], nextTarget[2] - eye[2]) > 0.05) {
           target = nextTarget;
         }
+      } else if (hasTrailFollow && trail && camTrail) {
+        const sActor = trail.arcOfPos(followPose.pos, arcHint);
+        arcHint = sActor;
+        const sActorExt = sActor + actorArcOffset;
+        const tSec = t * Math.max(1, durationSec);
+        const breathY = 0.012 * Math.sin(tSec * Math.PI * 0.9);
+        const breathLat = 0.01 * Math.sin(tSec * Math.PI * 0.55);
+
+        const evalTrailEye = (distAlong: number, latScale: number): V3 => {
+          const sCam = clamp(
+            followMode === 'chase' ? sActorExt - distAlong : sActorExt + distAlong,
+            0,
+            camTrail.totalLen,
+          );
+          const tr = camTrail.sampleAtArc(sCam);
+          const rightTan: V3 = [-tr.tangent[2], 0, tr.tangent[0]];
+          return [
+            tr.pos[0] + rightTan[0] * (latBias * latScale + breathLat),
+            camEyeY + breathY,
+            tr.pos[2] + rightTan[2] * (latBias * latScale + breathLat),
+          ];
+        };
+
+        // 沿单条扩展走廊轨找最接近理想 followDist 且对主角保持 >=1.25m 舒适景别与 100% 畅通视线的跟拍距离
+        let desiredD = followDist;
+        let chosenLatScale = 1;
+        let foundClear = false;
+        for (const frac of [1.0, 1.15, 0.88, 1.3, 0.76, 0.64]) {
+          const candD = clamp(followDist * frac, 1.35, 3.3);
+          for (const ls of [1.0, 0.4, 0.0]) {
+            const candPt = evalTrailEye(candD, ls);
+            if (isEyeClear(candPt, followPose.pos, 1.25)) {
+              desiredD = candD;
+              chosenLatScale = ls;
+              foundClear = true;
+              break;
+            }
+          }
+          if (foundClear) break;
+        }
+        const dAlpha = desiredD < smoothFollowD ? 0.28 : 0.14;
+        smoothFollowD = i === 0 ? desiredD : smoothFollowD + (desiredD - smoothFollowD) * dAlpha;
+        let candEye = evalTrailEye(smoothFollowD, chosenLatScale);
+        if (!isEyeClear(candEye, followPose.pos, 1.15)) {
+          candEye = evalTrailEye(desiredD, chosenLatScale);
+          smoothFollowD = desiredD;
+        }
+        // 发卡弯兜底：若轨迹上找不到 >=1.15m 的畅通点，沿前帧连续方向轻退半步
+        if (!isEyeClear(candEye, followPose.pos, 1.15) && prevSafeEye && isEyeClear(prevSafeEye, followPose.pos, 1.15)) {
+          candEye = prevSafeEye;
+        }
+        eye = candEye;
+
+        const baseTgt: V3 = [followPose.pos[0], followPose.pos[1] + camTgtY, followPose.pos[2]];
+        if (followPose.lookTarget) {
+          const ex = followPose.lookTarget;
+          const exDist = Math.hypot(ex[0] - baseTgt[0], ex[2] - baseTgt[2]);
+          const wLook = exDist > 0.4 ? Math.min(0.18, 0.6 / Math.max(2.0, exDist)) : 0;
+          target = [
+            baseTgt[0] + (ex[0] - baseTgt[0]) * wLook,
+            clamp(baseTgt[1] + ((ex[1] ?? baseTgt[1]) - baseTgt[1]) * wLook * 0.4, 1.15, 1.75),
+            baseTgt[2] + (ex[2] - baseTgt[2]) * wLook,
+          ];
+        } else {
+          target = baseTgt;
+        }
       } else if (followMode === 'chase') {
         const relEye = sub(eye, followStart.pos);
         const rawRelTgt = sub(target, followStart.pos);
-        // 若初始 target 偏离主角过远（>0.8m），自动回正到主角胸口高度，避免拐弯跟拍时绕空点旋转把人物甩出画面
         const relTgt: V3 =
           Math.hypot(rawRelTgt[0], rawRelTgt[2]) > 0.8
             ? [0, clamp(target[1], 1.15, 1.75) - followStart.pos[1], 0]
@@ -587,12 +831,16 @@ export function sampleShotCameraFrames(
         const rotTgt = rotateYThree(relTgt, deltaYawRad);
         eye = [followPose.pos[0] + rotEye[0], followPose.pos[1] + rotEye[1], followPose.pos[2] + rotEye[2]];
         target = [followPose.pos[0] + rotTgt[0], followPose.pos[1] + rotTgt[1], followPose.pos[2] + rotTgt[2]];
-      } else if (followMode === 'lead' && leadRelEye0 && leadRelTgt0) {
-        const deltaYawRad = -((followPose.yawDeg - followStart.yawDeg) * DEG);
-        const rotEye = rotateYThree(leadRelEye0, deltaYawRad);
-        const rotTgt = rotateYThree(leadRelTgt0, deltaYawRad);
-        eye = [followPose.pos[0] + rotEye[0], followPose.pos[1] + rotEye[1], followPose.pos[2] + rotEye[2]];
-        target = [followPose.pos[0] + rotTgt[0], followPose.pos[1] + rotTgt[1], followPose.pos[2] + rotTgt[2]];
+      } else if (followMode === 'lead') {
+        const yawRad = followPose.yawDeg * DEG;
+        const fwd: V3 = [Math.sin(yawRad), 0, -Math.cos(yawRad)];
+        const right: V3 = [Math.cos(yawRad), 0, Math.sin(yawRad)];
+        eye = [
+          followPose.pos[0] + fwd[0] * followDist + right[0] * 0.65,
+          camEyeY,
+          followPose.pos[2] + fwd[2] * followDist + right[2] * 0.65,
+        ];
+        target = [followPose.pos[0], followPose.pos[1] + 1.48, followPose.pos[2]];
       } else {
         const d: V3 = [
           followPose.pos[0] - followStart.pos[0],
@@ -604,48 +852,109 @@ export function sampleShotCameraFrames(
       }
     }
 
-    // 三分线 / 过肩构图偏移
-    if (camera.framing && camera.framing !== 'center') {
-      const framed = applyCameraFraming(eye, target, camera.fov || 45, aspect, camera.framing);
-      eye = framed.eye;
-      target = framed.target;
-    }
-
-    // 锚点：有跟随人物时用人物胸口（必在可通行走廊），否则用 target
-    const springAnchor: V3 = followPose
+    const anchor: V3 = followPose
       ? [followPose.pos[0], Math.max(1.1, target[1]), followPose.pos[2]]
       : target;
-
-    // 1) 先把理想机位做侧滑防穿墙，防止阻尼目标落在隔断墙另一侧把相机拖进墙里
-    if (obstacles?.length || navGrid) {
-      eye = springArmEye(eye, springAnchor, obstacles, 0.35, navGrid);
+    if ((obstacles?.length || navGrid) && !isEyeClear(eye, followPose ? followPose.pos : target)) {
+      eye = springArmEye(eye, anchor, obstacles, 0.35, navGrid, prevSafeEye);
     }
+    prevSafeEye = eye;
+    rawEyes.push(eye);
+    baseTargets.push(target);
+    anchors.push(anchor);
+    focusPts.push(followPose ? [followPose.pos[0], followPose.pos[1] + 1.48, followPose.pos[2]] : target);
+  }
 
-    // 2) 斯坦尼康稳像惯性阻尼（拐弯与看展停顿时像摄影师手持缓动过渡）
-    if (smoothEye === null || smoothTgt === null || dampingVal <= 0.01) {
-      smoothEye = eye;
-      smoothTgt = target;
-    } else {
-      smoothEye = lerp3(smoothEye, eye, alphaEye);
-      smoothTgt = lerp3(smoothTgt, target, alphaTgt);
-    }
-    let finalEye = smoothEye;
-    const finalTgt = smoothTgt;
-
-    // 3) 阻尼后再过一次防穿墙；若过门洞拐角时阻尼滞后撞墙，立即把安全点回写进 smoothEye 防止持续蹭墙
-    if (obstacles?.length || navGrid) {
-      const safeEye = springArmEye(finalEye, springAnchor, obstacles, 0.35, navGrid);
-      if (len(sub(safeEye, finalEye)) > 0.04) {
-        smoothEye = lerp3(smoothEye, safeEye, 0.8);
+  // 1) 对机位轨迹做全局零相位高斯平滑（逐点验证可通行且视线不断，彻底消除生硬折弯）
+  const dampingVal =
+    typeof camera.damping === 'number' && Number.isFinite(camera.damping)
+      ? clamp(camera.damping, 0, 1)
+      : followMode === 'chase' || followMode === 'lead'
+        ? 0.72
+        : 0;
+  const smoothPasses = dampingVal > 0.05 ? Math.max(4, Math.round(dampingVal * 16 * (fps / 12))) : 0;
+  let finalEyes = rawEyes.map((p) => [p[0], p[1], p[2]] as V3);
+  if (smoothPasses > 0 && finalEyes.length >= 3) {
+    for (let pass = 0; pass < smoothPasses; pass += 1) {
+      const next = finalEyes.map((p) => [p[0], p[1], p[2]] as V3);
+      for (let i = 1; i < finalEyes.length - 1; i += 1) {
+        const a = finalEyes[i - 1]!;
+        const b = finalEyes[i]!;
+        const c = finalEyes[i + 1]!;
+        const cand: V3 = [
+          a[0] * 0.24 + b[0] * 0.52 + c[0] * 0.24,
+          a[1] * 0.24 + b[1] * 0.52 + c[1] * 0.24,
+          a[2] * 0.24 + b[2] * 0.52 + c[2] * 0.24,
+        ];
+        const refPos = poses[i] ? poses[i]!.pos : anchors[i]!;
+        if (isEyeClear(cand, refPos, 0.95)) next[i] = cand;
       }
-      finalEye = safeEye;
+      finalEyes = next;
     }
+  }
 
-    // 物理景深焦点：有跟随人物时锁死人物脸/胸口距离，否则锁死 target 距离
-    const focusPt: V3 = followPose
-      ? [followPose.pos[0], followPose.pos[1] + 1.48, followPose.pos[2]]
-      : finalTgt;
-    const focusDistance = Math.max(0.5, len(sub(focusPt, finalEye)));
+  // 2) 基于最终平滑机位计算三分线/过肩构图目标并锁紧黄金构图张角，再对看向点做零相位平滑
+  const framedTargets: V3[] = [];
+  const halfHRad = Math.atan(aspect * Math.tan(((camera.fov || 45) * DEG) / 2));
+  for (let i = 0; i < n; i += 1) {
+    const fe = finalEyes[i]!;
+    let tgt = baseTargets[i]!;
+    if (camera.framing && camera.framing !== 'center') {
+      // 过肩构图仅在无墙阻挡时微偏机位，三分线构图只微偏 target 绝不破坏已验证平滑机位
+      const framed = applyCameraFraming(fe, tgt, camera.fov || 45, aspect, camera.framing);
+      tgt = framed.target;
+      if ((camera.framing === 'ots_left' || camera.framing === 'ots_right') && isEyeClear(framed.eye, poses[i]?.pos ?? anchors[i]!)) {
+        finalEyes[i] = framed.eye;
+      }
+    }
+    const fp = poses[i];
+    if (fp) {
+      const toActor: V3 = [fp.pos[0] - finalEyes[i]![0], 0, fp.pos[2] - finalEyes[i]![2]];
+      const toTgt: V3 = [tgt[0] - finalEyes[i]![0], 0, tgt[2] - finalEyes[i]![2]];
+      const la = Math.hypot(toActor[0], toActor[2]);
+      const lt = Math.hypot(toTgt[0], toTgt[2]);
+      if (la > 0.3 && lt > 0.3) {
+        const aAng = Math.atan2(toActor[0], -toActor[2]);
+        const tAng = Math.atan2(toTgt[0], -toTgt[2]);
+        let diff = tAng - aAng;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        const maxOff = halfHRad * 0.34;
+        if (Math.abs(diff) > maxOff) {
+          const clampedAng = aAng + Math.sign(diff) * maxOff;
+          tgt = [finalEyes[i]![0] + Math.sin(clampedAng) * lt, tgt[1], finalEyes[i]![2] - Math.cos(clampedAng) * lt];
+        }
+      }
+    }
+    framedTargets.push(tgt);
+  }
+  const finalTargets = smoothPasses > 0 ? smoothTrajectory(framedTargets, Math.max(4, smoothPasses), null) : framedTargets;
+
+  const out: BlenderCameraFrame[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const finalEye = finalEyes[i]!;
+    let finalTgt = finalTargets[i]!;
+    // 二次黄金构图张角保护：保证平滑后主角仍稳稳停留在黄金三分线内，不偏出画面
+    const fp = poses[i];
+    if (fp) {
+      const toActor: V3 = [fp.pos[0] - finalEye[0], 0, fp.pos[2] - finalEye[2]];
+      const toTgt: V3 = [finalTgt[0] - finalEye[0], 0, finalTgt[2] - finalEye[2]];
+      const la = Math.hypot(toActor[0], toActor[2]);
+      const lt = Math.hypot(toTgt[0], toTgt[2]);
+      if (la > 0.3 && lt > 0.3) {
+        const aAng = Math.atan2(toActor[0], -toActor[2]);
+        const tAng = Math.atan2(toTgt[0], -toTgt[2]);
+        let diff = tAng - aAng;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        const maxOff = halfHRad * 0.38;
+        if (Math.abs(diff) > maxOff) {
+          const clampedAng = aAng + Math.sign(diff) * maxOff;
+          finalTgt = [finalEye[0] + Math.sin(clampedAng) * lt, finalTgt[1], finalEye[2] - Math.cos(clampedAng) * lt];
+        }
+      }
+    }
+    const focusDistance = Math.max(0.5, len(sub(focusPts[i]!, finalEye)));
     const frame = threeCameraToBlender(finalEye, finalTgt, camera.fov || 45, aspect);
     frame.focusDistance = Math.round(focusDistance * 1000) / 1000;
     out.push(frame);

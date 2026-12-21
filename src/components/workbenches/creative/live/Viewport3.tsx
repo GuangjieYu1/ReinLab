@@ -88,7 +88,7 @@ function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null
     const cdist = Math.hypot(cdx, cdy, cdz);
     if (cdist < 0.35) return 1;
     let closest = 1;
-    if (obstacles?.length) for (const obs of obstacles) {
+    if (!navGrid && obstacles?.length) for (const obs of obstacles) {
       if (obs.physics !== 'rigid' || obs.max[1] < 0.35) continue;
       if (
         target[0] > obs.min[0] && target[0] < obs.max[0] &&

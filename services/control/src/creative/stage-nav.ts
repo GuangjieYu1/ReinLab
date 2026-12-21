@@ -98,6 +98,7 @@ export function springArmEye(
   obstacles?: StageObstacle[] | null,
   clearanceM = 0.35,
   navGrid?: StageNavGrid | null,
+  prevEye?: V3 | null,
 ): V3 {
   if (!obstacles?.length && !navGrid) return eye;
   const dx = eye[0] - target[0];
@@ -113,7 +114,8 @@ export function springArmEye(
     const cdist = Math.hypot(cdx, candEye[1] - target[1], cdz);
     if (cdist < 0.35) return 1;
     let closest = 1;
-    if (obstacles?.length) {
+    // 有真实 Blender 射线 navGrid 时完全以 navGrid 为准（合并网格的粗 AABB 会把整个 L 形/对角展厅吞成实心幽灵方块）；仅在无 navGrid 时回退粗 AABB
+    if (!navGrid && obstacles?.length) {
       for (const obs of obstacles) {
         if (obs.physics !== 'rigid') continue;
         if (obs.max[1] < 0.35) continue;
@@ -141,7 +143,6 @@ export function springArmEye(
           break;
         }
       }
-      // 兜底：若 target 本身落展柜导致起点未见可通行格，但终点机位在墙外，强制回拉到最近可通行段
       if (!grid.isWalkableXZ(candEye[0], candEye[2]) && closest >= 1) {
         closest = lastWalkableU > 0 ? lastWalkableU : 0.35;
       }
@@ -154,7 +155,7 @@ export function springArmEye(
   if (closestT >= 1 && eyeInWalkable) return eye;
 
   const pulledDist = Math.max(0.45, dist * closestT - clearanceM);
-  // 若直接沿射线前拉会贴人物太近（< 1.4m），优先尝试左右侧滑避开窄门洞/转角墙，保留电影跟拍距离
+  // 若直接沿射线前拉会贴人物太近（< 1.4m），优先尝试左右侧滑避开窄门洞/转角墙，并结合 prevEye 保持时序连续不左右乱跳
   const comfortMin = Math.min(1.4, dist * 0.65);
   const horizLen = Math.hypot(dx, dz);
   if (pulledDist < comfortMin && horizLen > 0.3) {
@@ -181,7 +182,10 @@ export function springArmEye(
             r2(target[1] + (cand[1] - target[1]) * finalK),
             r2(target[2] + (cand[2] - target[2]) * finalK),
           ];
-          const score = safeCandDist - Math.abs(lat) * 0.25;
+          const prevPenalty = prevEye
+            ? Math.hypot(resolved[0] - prevEye[0], resolved[2] - prevEye[2]) * 0.85
+            : 0;
+          const score = safeCandDist - Math.abs(lat) * 0.25 - prevPenalty;
           if (!bestCand || score > bestCand.score) bestCand = { pt: resolved, score };
         }
       }
