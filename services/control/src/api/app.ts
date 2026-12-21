@@ -35,6 +35,7 @@ import type { OpsOutcome } from "../explore/service";
 import type { MapConfig } from "../explore/map-config";
 import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
 import { registerSettingsApi } from "./settings-api";
+import { registerResearchCaseApi } from "./research-case-api";
 import { registerCurriculumApi } from "./curriculum-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
 import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
@@ -145,6 +146,15 @@ export async function createApp(options: {
   curriculum?: import("./curriculum-api").CurriculumApiOptions;
   /** 探索台群研导演简报综合模型（复用课程台 ModelService）。 */
   delegationModels?: import("../curriculum/models").ModelService;
+  /** 研究案卷工作台（55a）：定稿/资料库/自研实验室接线。 */
+  research?: {
+    kernelHome?: string;
+    magpieChatJson?: typeof import("../research/magpie").magpieChatJson;
+    labExecRunner?: import("../kernel/lab-exec").LabExecRunner;
+    dockerHost?: string;
+    wakeMasterWorker?: () => void | Promise<void>;
+    wakeAutoLabWorker?: () => void | Promise<void>;
+  };
   testOnlyRuntimeModelTransport?: (body: Buffer) => Promise<Response>;
   testOnlyClarifyModelTransport?: (body: Buffer) => Promise<Response>;
 }) {
@@ -238,7 +248,8 @@ export async function createApp(options: {
       !/^\/v1\/creative\/vault\/assets\/[^/]+$/.test(pathname) &&
       !/^\/v1\/settings\/providers\/[^/]+$/.test(pathname) &&
       !/^\/v1\/creative\/browser\/sites(\/|$)/.test(pathname) &&
-      !/^\/v1\/creative\/worlds\/[^/]+\/scout\/refs\/[^/]+$/.test(pathname)
+      !/^\/v1\/creative\/worlds\/[^/]+\/scout\/refs\/[^/]+$/.test(pathname) &&
+      !/^\/v1\/research\/skills\/[^/]+$/.test(pathname)
     )
       throw new ApiFailure("SCOPE_DENIED", 403, "危险删除操作不开放。");
     await next();
@@ -274,7 +285,11 @@ export async function createApp(options: {
   );
   registerApprovalInbox(app, database, options.kernel ? (id) => options.kernel!.isLive(id) : undefined);
   registerReports(app, database);
-  registerDossierApi(app, database);
+  registerDossierApi(app, database, {
+    onLazyMasterDirty: () => {
+      void Promise.resolve(options.research?.wakeMasterWorker?.()).catch(() => undefined);
+    },
+  });
   if (options.curriculum)
     registerCurriculumApi(app, database, options.curriculum);
   // 照片目录：默认由宿主给根目录，测试可以直接注入一个临时目录。
@@ -319,6 +334,35 @@ export async function createApp(options: {
           options.swarm!.onDriverActionFailed(action, error, kind),
       }))
     : undefined;
+  registerResearchCaseApi(app, {
+    db: database,
+    ...(options.swarm ? { swarm: options.swarm } : {}),
+    ...(options.research?.kernelHome ?? options.kernelHome
+      ? { kernelHome: options.research?.kernelHome ?? options.kernelHome }
+      : {}),
+    ...(options.research?.magpieChatJson
+      ? { magpieChatJson: options.research.magpieChatJson }
+      : {}),
+    ...(options.research?.labExecRunner
+      ? { labExecRunner: options.research.labExecRunner }
+      : {}),
+    ...(options.research?.dockerHost
+      ? { dockerHost: options.research.dockerHost }
+      : {}),
+    ...(swarmDriver
+      ? {
+          wakeDriver: async () => {
+            await swarmDriver.tick().catch(() => undefined);
+          },
+        }
+      : {}),
+    ...(options.research?.wakeMasterWorker
+      ? { wakeMasterWorker: options.research.wakeMasterWorker }
+      : {}),
+    ...(options.research?.wakeAutoLabWorker
+      ? { wakeAutoLabWorker: options.research.wakeAutoLabWorker }
+      : {}),
+  });
   // 49：04 素材 / 出图 / 出片共用同一套依赖；没配某项时工具自己说人话不可用。
   const kimodoRunner = options.creativeVault?.kimodoRunner ?? sharedKimodoRunner();
   const vaultMirrorRoot = mirrorRootOf(options.creativeVault?.mirrorRoot);

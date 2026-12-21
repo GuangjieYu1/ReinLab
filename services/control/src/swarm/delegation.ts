@@ -517,6 +517,9 @@ export type DispatchRunInput = {
   budgetCny: number;
   request: Record<string, unknown>;
   contract?: SwarmContract;
+  /** 新委托必须开全新 run：撞活跃 run 时 409 CASE_BUSY。 */
+  requireFresh?: boolean;
+  blueprintRoutes?: import("@reinlab/contracts").SwarmRoutePlan[];
 };
 
 export type DispatchDelegationResult = {
@@ -578,6 +581,8 @@ const insertRunRowInTx = async (
   account: string,
   input: DispatchRunInput,
 ): Promise<string> => {
+  if (input.requireFresh) await client.query("savepoint delegation_fresh_run");
+  try {
   const runId = randomUUID();
   const contract = input.contract;
   const autonomous =
@@ -634,7 +639,7 @@ const insertRunRowInTx = async (
       ],
     );
     if (autonomous) {
-      const generated = planFromContract(contract);
+      const generated = planFromContract(contract, input.blueprintRoutes);
       const document = {
         ...generated,
         version: 1,
@@ -701,7 +706,30 @@ const insertRunRowInTx = async (
      values($1,$2,$3,'run',$4,'control')`,
     [account, runId, input.dossierId, JSON.stringify(eventData)],
   );
+  if (input.requireFresh) await client.query("release savepoint delegation_fresh_run");
   return runId;
+  } catch (error) {
+    if (
+      input.requireFresh &&
+      typeof (error as { code?: unknown } | null)?.code === "string" &&
+      (error as { code: string }).code === "23505"
+    ) {
+      await client.query("rollback to savepoint delegation_fresh_run");
+      const open = (
+        await client.query(
+          `select run_id from swarm_run
+            where account_id=$1 and dossier_id=$2
+              and state not in ('done','partial','unresolved','cancelled','failed')
+            order by created_at desc, run_id desc limit 1`,
+          [account, input.dossierId],
+        )
+      ).rows[0] as { run_id?: string } | undefined;
+      throw new ApiFailure("CASE_BUSY", 409, "上一轮研究还没结束，请等它结束后重试。", {
+        ...(open?.run_id ? { activeRunId: String(open.run_id) } : {}),
+      });
+    }
+    throw error;
+  }
 };
 
 /**
@@ -762,8 +790,60 @@ export async function dispatchDelegation(
     const prompt = composeDelegationPrompt(request, fromBench);
     const alreadyBound = Boolean(locked.to_dossier && locked.to_run);
 
-    let researchDossierId = locked.to_dossier ? String(locked.to_dossier) : "";
-    if (!researchDossierId) {
+    const makeInfo = (researchDossierId: string, runId: string): DispatchDelegationResult => ({
+      delegationId,
+      researchDossierId,
+      runId,
+      state: "running",
+      question,
+      prompt,
+      request,
+      ...(contract ? { contract } : {}),
+      reused: alreadyBound,
+    });
+
+    // 已绑定旧委托直接幂等返回原标识/原状态：不查忙、不建新 run、不再 start。
+    if (alreadyBound) {
+      return {
+        info: makeInfo(String(locked.to_dossier), String(locked.to_run)),
+        alreadyBound: true,
+      };
+    }
+
+    const upstream = (
+      await client.query(
+        "select id, bench, title from dossier where account_id=$1 and id=$2",
+        [account, fromDossierId],
+      )
+    ).rows[0] as { id?: string; bench?: string; title?: string } | undefined;
+    if (!upstream?.id) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份源档案。");
+    if (String(upstream.bench) !== fromBench)
+      throw new ApiFailure("DELEGATION_BENCH_MISMATCH", 400, "源档案和源台对不上。");
+    const upstreamTitle = String(upstream.title ?? "");
+
+    // 跨台委托按 (account, fromBench, fromDossier) 串行取或建唯一 aggregate 根案卷。
+    await client.query(
+      "select pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':research:' || $3, 0))",
+      [account, fromBench, fromDossierId],
+    );
+    let root = (
+      await client.query(
+        `select c.dossier_id, d.deletion
+           from research_case c
+           join dossier d on d.account_id=c.account_id and d.id=c.dossier_id
+          where c.account_id=$1 and c.upstream_dossier_id=$2
+            and c.canonical_id is null
+            and c.case_kind='delegation_aggregate'
+          for update of c`,
+        [account, fromDossierId],
+      )
+    ).rows[0] as { dossier_id?: string; deletion?: string } | undefined;
+    let researchDossierId: string;
+    if (root?.dossier_id) {
+      researchDossierId = String(root.dossier_id);
+      if ((root.deletion ?? "none") !== "none")
+        throw new ApiFailure("CASE_DELETED", 410, "关联研究案卷已删除，恢复原档后再重试。");
+    } else {
       if (!callbacks.createDossier)
         throw new ApiFailure("INVALID_INPUT", 500, "缺少 createDossier 回调，无法创建目标研究档案。");
       const dossier = await callbacks.createDossier(client, account, {
@@ -774,60 +854,80 @@ export async function dispatchDelegation(
       });
       researchDossierId = normalizeCreatedId(dossier, "id");
       if (!researchDossierId) throw new Error("createDossier 未返回档案 id。");
-    }
-
-    let runId = locked.to_run ? String(locked.to_run) : "";
-    if (!runId) {
-      const openRun = (
-        await client.query(
-          `select run_id from swarm_run
-            where account_id=$1 and dossier_id=$2
-              and state not in ('done','partial','unresolved','cancelled','failed')
-            order by created_at desc limit 1`,
-          [account, researchDossierId],
-        )
-      ).rows[0] as { run_id?: unknown } | undefined;
-      if (openRun?.run_id) {
-        runId = String(openRun.run_id);
-      } else {
-        const rawBudget = (locked as DelegationRow & { budget_cny?: unknown }).budget_cny;
-        const numericBudget = Number(rawBudget ?? prepared?.budgetCny ?? 8);
-        const runInput: DispatchRunInput = {
-          dossierId: researchDossierId,
-          question,
-          prompt,
-          delegationId,
-          fromBench,
-          fromDossierId,
-          budgetCny:
-            Number.isFinite(numericBudget) && numericBudget > 0
-              ? numericBudget
-              : (contract?.budget.maxCny ?? 8),
-          request,
-          ...(contract ? { contract } : {}),
-        };
-        if (callbacks.createRun) {
-          const created = await callbacks.createRun(client, account, runInput);
-          runId = normalizeCreatedId(created, "runId");
-          if (!runId) throw new Error("createRun 未返回 runId。");
-        } else {
-          runId = await insertRunRowInTx(client, account, runInput);
-        }
-      }
-    }
-
-    if (!alreadyBound) {
-      await client.query(
-        `update delegation
-            set to_dossier=coalesce(to_dossier,$3),
-                to_run=coalesce(to_run,$4),
-                state=case when state in ('done','failed','cancelled') then state else 'running' end
-          where account_id=$1 and id=$2`,
-        [account, delegationId, researchDossierId, runId],
+      const updated = await client.query(
+        `update research_case
+            set case_kind='delegation_aggregate', upstream_bench=$3,
+                upstream_dossier_id=$4, upstream_title=$5, updated_at=now()
+          where account_id=$1 and dossier_id=$2
+          returning dossier_id`,
+        [account, researchDossierId, fromBench, fromDossierId, upstreamTitle],
       );
+      if (!updated.rowCount) {
+        await client.query(
+          `insert into research_case(account_id,dossier_id,case_kind,upstream_bench,
+             upstream_dossier_id,upstream_title) values($1,$2,'delegation_aggregate',$3,$4,$5)`,
+          [account, researchDossierId, fromBench, fromDossierId, upstreamTitle],
+        );
+      }
+      root = { dossier_id: researchDossierId, deletion: "none" };
     }
 
-    // 旧 run（driver_version=0）走同步 start 回调，不入队无用的驱动动作。
+    // 根及未删别名下有活跃未终态 run：409 CASE_BUSY + activeRunId，整笔回滚。
+    const active = (
+      await client.query(
+        `select sr.run_id
+           from swarm_run sr
+           join research_case c
+             on c.account_id=sr.account_id and c.dossier_id=sr.dossier_id
+          where sr.account_id=$1
+            and (c.dossier_id=$2 or c.canonical_id=$2)
+            and sr.state not in ('done','partial','unresolved','cancelled','failed')
+          order by sr.created_at desc, sr.run_id desc
+          limit 1`,
+        [account, researchDossierId],
+      )
+    ).rows[0] as { run_id?: string } | undefined;
+    if (active?.run_id)
+      throw new ApiFailure("CASE_BUSY", 409, "上一轮研究还没结束，请等它结束后重试。", {
+        activeRunId: String(active.run_id),
+      });
+
+    const rawBudget = (locked as DelegationRow & { budget_cny?: unknown }).budget_cny;
+    const numericBudget = Number(rawBudget ?? prepared?.budgetCny ?? 8);
+    const runInput: DispatchRunInput = {
+      dossierId: researchDossierId,
+      question,
+      prompt,
+      delegationId,
+      fromBench,
+      fromDossierId,
+      budgetCny:
+        Number.isFinite(numericBudget) && numericBudget > 0
+          ? numericBudget
+          : (contract?.budget.maxCny ?? 8),
+      request,
+      ...(contract ? { contract } : {}),
+      requireFresh: true,
+    };
+    let runId: string;
+    if (callbacks.createRun) {
+      const created = await callbacks.createRun(client, account, runInput);
+      runId = normalizeCreatedId(created, "runId");
+      if (!runId) throw new Error("createRun 未返回 runId。");
+    } else {
+      runId = await insertRunRowInTx(client, account, runInput);
+    }
+
+    await client.query(
+      `update delegation
+          set to_dossier=coalesce(to_dossier,$3),
+              to_run=coalesce(to_run,$4),
+              state=case when state in ('done','failed','cancelled') then state else 'running' end
+        where account_id=$1 and id=$2`,
+      [account, delegationId, researchDossierId, runId],
+    );
+
+    // 委托接单只在这里入队一次统一的 start 动作；旧 run（driver_version=0）走提交后 start 回调。
     const driverRow = (
       await client.query(
         "select driver_version from swarm_run where account_id=$1 and run_id=$2",
@@ -854,18 +954,7 @@ export async function dispatchDelegation(
       });
     }
 
-    const info: DispatchDelegationResult = {
-      delegationId,
-      researchDossierId,
-      runId,
-      state: "running",
-      question,
-      prompt,
-      request,
-      ...(contract ? { contract } : {}),
-      reused: alreadyBound,
-    };
-    return { info, alreadyBound };
+    return { info: makeInfo(researchDossierId, runId), alreadyBound: false };
   });
 
   if (!outcome.alreadyBound) {

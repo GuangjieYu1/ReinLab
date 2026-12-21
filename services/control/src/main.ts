@@ -13,6 +13,8 @@ import { ensureKernelAuth } from "./kernel/auth";
 import { KernelService } from "./kernel/service";
 import { SwarmService } from "./swarm/service";
 import { SwarmDriver } from "./swarm/driver";
+import { createMasterCompileWorker, notifySourcePublished } from "./research/master-compiler";
+import { createAutoLabWorker } from "./research/auto-lab";
 import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
 import { createContextualSensingBus, createKernelDispatch } from "./kernel/dispatch";
@@ -590,6 +592,9 @@ const swarmExtractDeliveryViaMagpie = async (input: {
 };
 // 群研服务先建出来：内核挂钩、工具分发和 HTTP 面都指向同一份实例。
 const swarmSensingBus = createContextualSensingBus(() => sensingBusDeps);
+let masterCompileWorker: ReturnType<typeof createMasterCompileWorker> | undefined;
+let autoLabWorker: ReturnType<typeof createAutoLabWorker> | undefined;
+const labDockerHost = config.DOCKER_HOST ?? process.env.DOCKER_HOST;
 const swarmService = new SwarmService({
   db: database,
   kernel,
@@ -605,8 +610,26 @@ const swarmService = new SwarmService({
     "deepseek-v4-flash",
   // 进程启动时刻：比它更早结束的那一轮就是上一个进程留下的（§7.4 恢复）。
   processStartedAt: Date.now(),
+  // Swarm 归档发布成功后自动消费持久通知并标脏研究定稿。
+  onDeliveryPublished: async (account, runId) => {
+    try {
+      await notifySourcePublished(database, account, "swarm", runId);
+    } finally {
+      await masterCompileWorker?.tick();
+    }
+  },
 });
 kernel.attachSwarm(swarmService);
+// 研究案卷工作台后台 worker：定稿编译（5s）与自研实验室（3s）；独立租约与优雅停止。
+masterCompileWorker = createMasterCompileWorker({ db: database, kernelHome });
+autoLabWorker = createAutoLabWorker({
+  db: database,
+  kernelHome,
+  ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
+  wakeMasterWorker: () => {
+    void masterCompileWorker?.tick();
+  },
+});
 const providerKey = localSecrets.REINLAB_MODEL_API_KEY ?? localSecrets.DEEPSEEK_API_KEY;
 const providerBaseUrl =
   localSecrets.REINLAB_MODEL_BASE_URL ?? "https://api.deepseek.com/anthropic";
@@ -1052,6 +1075,16 @@ const app = await createApp({
     game: curriculumGame,
   },
   kernelHome,
+  research: {
+    kernelHome,
+    ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
+    wakeMasterWorker: () => {
+      void masterCompileWorker?.tick();
+    },
+    wakeAutoLabWorker: () => {
+      void autoLabWorker?.tick();
+    },
+  },
   sensing: () => sensingBusDeps,
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },
@@ -1216,6 +1249,22 @@ void swarmDriver.start().catch((error) =>
     }),
   ),
 );
+void masterCompileWorker?.start().catch((error) =>
+  console.error(
+    JSON.stringify({
+      code: "MASTER_COMPILE_START_FAILED",
+      message: String((error as Error)?.message ?? error).slice(0, 160),
+    }),
+  ),
+);
+void autoLabWorker?.start().catch((error) =>
+  console.error(
+    JSON.stringify({
+      code: "AUTO_LAB_START_FAILED",
+      message: String((error as Error)?.message ?? error).slice(0, 160),
+    }),
+  ),
+);
 const server = serve(
   {
     fetch: app.fetch,
@@ -1361,6 +1410,8 @@ const shutdown = () => {
     } finally {
       clearTimeout(force);
       swarmDriver.stop();
+      masterCompileWorker?.stop();
+      autoLabWorker?.stop();
       weatherScheduler?.stop();
       curriculumOpenmaic.stop();
       curriculumSwarm.stop();

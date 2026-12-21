@@ -1,5 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import BenchFrame from '../../BenchFrame';
+import BenchFrame, { type FrameFace } from '../../BenchFrame';
 import AgentDock, { type DockEvent, type Suggestion } from '../../AgentDock';
 import Explorer, { type ExplorerSection, type ExplorerView } from '../../engineering/Explorer';
 import type { BenchChrome } from '../../WorkbenchStudio';
@@ -101,8 +101,32 @@ function useSwarm(adapter: SwarmAdapter) {
   return { view, loading, loadError, retry: () => { setLoadError(null); adapter.load().catch(e => setLoadError(errText(e))); } };
 }
 
-export default function SwarmMode({ file, reduced, chrome, modeSwitch, question, swarmAdapter }: {
-  file: number; reduced: boolean; chrome: BenchChrome; modeSwitch: ReactNode; question?: string | null; onDispatch?: (to: 'auto', text: string) => void; swarmAdapter?: SwarmAdapter;
+/** 清洗冗长契约提示词，让汇总页 / 根问题卡 / 顶栏只呈现凝练标题，完整要求放折叠详情。 */
+function formatSwarmHeadline(raw: string | null | undefined): { short: string; full: string; truncated: boolean } {
+  const full = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!full) return { short: '', full: '', truncated: false };
+  let s = full.replace(/^(?:委托|补查缺口|课程群研|研究课题)[：:\s]+/, '').trim();
+  s = s.replace(/[（(][a-z][a-z0-9_]*\.[a-z0-9_.-]+[）)]/gi, '').trim();
+  const cut = s.search(/(?:[。；;]\s*(?:需覆盖|请覆盖|要求|请重点|并输出|1[)）\.、])|[：:]\s*1[)）\.、]|需覆盖[：:]|请覆盖[：:]|[，,]\s*(?:重点从|重点核|重点查|聚焦于?|优先从?|结合|主要从|并重点|并输出|要求))/);
+  if (cut >= 6) s = s.slice(0, cut).trim();
+  s = s.replace(/[。；;：:，,\s]+$/, '').trim();
+  if (s.length > 36) {
+    const clause = s.slice(0, 36).search(/[。；;——]/);
+    if (clause >= 10) s = s.slice(0, clause).trim();
+    else s = s.slice(0, 34).replace(/[，,、\s]+$/, '').trim() + '…';
+  }
+  return { short: s || full, full, truncated: (s || full) !== full };
+}
+
+export type SwarmPrimaryNav = {
+  faces: FrameFace[];
+  active: string;
+  onSelect: (id: string) => void;
+  extraTools?: ReactNode;
+};
+
+export default function SwarmMode({ file, reduced, chrome, modeSwitch, primaryNav, question, swarmAdapter }: {
+  file: number; reduced: boolean; chrome: BenchChrome; modeSwitch: ReactNode; primaryNav?: SwarmPrimaryNav; question?: string | null; onDispatch?: (to: 'auto', text: string) => void; swarmAdapter?: SwarmAdapter;
 }) {
   const adapter = useMemo(() => swarmAdapter ?? mockSwarmAdapter(), [swarmAdapter]);
   const { view, loading, loadError, retry } = useSwarm(adapter);
@@ -174,9 +198,10 @@ export default function SwarmMode({ file, reduced, chrome, modeSwitch, question,
       : <p className="sw-empty-note">确认计划后，负责人才会建队。</p>}
   </div> }];
 
+  const barTitle = formatSwarmHeadline(snap?.plan?.question ?? run?.question);
   const bar = <header className="dv-bar sw-bar" data-busy={run?.state === 'running' || undefined}>
     <div className="dv-bar-id"><b>SWARM</b><small>群研<br />{run ? `${run.members.used}/${run.members.max} 队员` : '未开始'}</small></div>
-    <div className="sw-q"><small>QUESTION · 研究问题{snap?.plan ? ` · 计划 v${snap.plan.version}` : ''}</small><strong title={snap?.plan?.question ?? run?.question}>{snap?.plan?.question ?? run?.question ?? '还没有问题：在右边对负责人说'}</strong></div>
+    <div className="sw-q"><small>QUESTION · 研究问题{snap?.plan ? ` · 计划 v${snap.plan.version}` : ''}</small><strong title={barTitle.full || undefined}>{barTitle.short || '还没有问题：在右边对负责人说'}</strong></div>
     {run && <div className="sw-nums">
       <span><b>{String(working).padStart(2, '0')}</b><small>工作中</small></span>
       <span><b>{run.round}<em>/{run.limits.rounds}</em></b><small>轮 · {run.phase === 'independent' ? '独立' : '交叉'}</small></span>
@@ -198,9 +223,36 @@ export default function SwarmMode({ file, reduced, chrome, modeSwitch, question,
     : face === 'board' ? <Board posts={snap?.posts ?? []} claims={snap?.claims ?? []} members={roster} disabled={!run} onClaim={id => openDetail('claim', id)} onPost={t => act('留言', () => adapter.post(t))} />
     : <Synth adapter={adapter} view={view} members={roster} onClaim={id => openDetail('claim', id)} onEvidence={id => openDetail('evidence', id)} />;
 
-  return <BenchFrame code="RSCH" section="002" file={file} reduced={reduced} chrome={chrome} face={face} onFace={id => setFace(id as Face)} tools={modeSwitch}
-    faces={[{ id: 'tree', label: '任务树', en: 'TASKS', badge: delivered }, { id: 'bus', label: '通信', en: 'BUS', badge: bus.length }, { id: 'board', label: '留言板', en: 'BOARD', badge: snap?.posts.length ?? 0 }, { id: 'synth', label: '汇总', en: 'SYNTHESIS' }]}
-    strip={<>SWARM <i>·</i> {run ? RUN_ZH[run.state] : 'IDLE'} <i>·</i> {viewAt === null ? 'LIVE' : `REPLAY ${hhmm(new Date(viewAt).toISOString())}`}</>}
+  const swarmFaces: FrameFace[] = [
+    { id: 'tree', label: '任务树', en: 'TASKS', badge: delivered },
+    { id: 'bus', label: '通信', en: 'BUS', badge: bus.length },
+    { id: 'board', label: '留言板', en: 'BOARD', badge: snap?.posts.length ?? 0 },
+    { id: 'synth', label: '汇总', en: 'SYNTHESIS' },
+  ];
+
+  // 当嵌入研究案卷工作台时：左侧主导航固定为「01 定稿 / 02 群研 / 03 证据库 / 04 自研」，
+  // 群研内部四个子视图（任务树/通信/留言板/汇总）放到右侧工具区，不再左右颠倒也不再重叠。
+  const swarmSubSwitch = primaryNav ? (
+    <div className="rc-modes-wrap">
+      <div className="rc-modes" role="tablist" aria-label="群研内部视图">
+        {swarmFaces.map(f => (
+          <button key={f.id} type="button" role="tab" aria-pressed={face === f.id} aria-selected={face === f.id} onClick={() => setFace(f.id as Face)}>
+            <span>{f.label}</span>
+            {f.badge ? <em>{String(f.badge).padStart(2, '0')}</em> : null}
+          </button>
+        ))}
+      </div>
+      {primaryNav.extraTools}
+    </div>
+  ) : modeSwitch;
+
+  return <BenchFrame code="RSCH" section="002" file={file} reduced={reduced} chrome={chrome}
+    face={primaryNav ? primaryNav.active : face}
+    onFace={id => primaryNav ? primaryNav.onSelect(id) : setFace(id as Face)}
+    faces={primaryNav ? primaryNav.faces : swarmFaces}
+    tools={swarmSubSwitch}
+    shutterPolicy={primaryNav ? () => false : undefined}
+    strip={primaryNav ? undefined : <>SWARM <i>·</i> {run ? RUN_ZH[run.state] : 'IDLE'} <i>·</i> {viewAt === null ? 'LIVE' : `REPLAY ${hhmm(new Date(viewAt).toISOString())}`}</>}
     shutterLines={f => [`> face · ${f.en.toLowerCase()}`, `> bus · ${bus.length} entries`, '> ready']}
     status={<><span><i className="en-sq" />群研</span>{run ? <>
       <span data-alert={run.state === 'waiting_user' || run.state === 'awaiting_confirm' || run.state === 'awaiting_review' || undefined}>{RUN_ZH[run.state]}</span>
@@ -641,9 +693,12 @@ function TreeView({ snap, bus, busy, onMember, onStopRoute }: { snap: SwarmView[
   const Row = ({ t }: { t: SwarmTask }) => <span data-s={t.state} aria-current={sel === t.id || undefined} onClick={e => { e.stopPropagation(); setSel(t.id); }}>
     <i /><span className="sw-kid-t">{t.title}{t.blockedBy && <small className="sw-blocked">被 {t.blockedBy.taskIds.join('、') || '其他任务'} 挡住：{t.blockedBy.reason}</small>}</span>
     <small>{t.owner && <button onClick={e => { e.stopPropagation(); onMember(t.owner!); }}>{t.owner}</button>}<em className="sw-st" data-s={t.state}>{TASK_ZH[t.state]}</em></small></span>;
+  const rootTitle = formatSwarmHeadline(snap.plan?.question ?? snap.run.question);
   return <div className="sw-tree">
     <div className="sw-tree-map">
-      <div className="sw-root"><span className="rh-micro">ROOT · 根问题 · 轮 {snap.run.round}/{snap.run.limits.rounds} · {snap.run.phase === 'independent' ? '独立探索' : '交叉借鉴'}</span><b>{snap.plan?.question ?? snap.run.question}</b>
+      <div className="sw-root"><span className="rh-micro">ROOT · 根问题 · 轮 {snap.run.round}/{snap.run.limits.rounds} · {snap.run.phase === 'independent' ? '独立探索' : '交叉借鉴'}</span>
+        <b title={rootTitle.full}>{rootTitle.short}</b>
+        {rootTitle.truncated && <details className="sw-root-more"><summary>展开完整任务要求</summary><p>{rootTitle.full}</p></details>}
         {roots.map(t => <i key={t.id}>{t.title} · {TASK_ZH[t.state]}</i>)}</div>
       {(lanes.length > 0 || gm) && <section className="sw-v2-strip" aria-label="分路与缺口进度">
         {gm && <div className="sw-gm-bar">
@@ -961,12 +1016,14 @@ function Synth({ adapter, view, members, onClaim, onEvidence }: { adapter: Swarm
         <div className="syn-meta"><span>{routeTitle(c.routeId)}</span><span>{BASIS_ZH[c.basis]}</span><span>{label(c.author)}</span><span>证据 {c.evidenceIds.length}</span>{c.reviews.length > 0 && <span>审查 {c.reviews.length}</span>}
           <button className="sw-link" onClick={() => onClaim(c.id)}>看证据与审查 →</button></div>
       </details></li>; };
+  const synTitle = formatSwarmHeadline(snap.plan?.question ?? run.question);
   return <div className="sw-synth syn" ref={scroller}>
     <nav className="syn-index"><span className="rh-micro">目录</span>{sections.map(x => <button key={x.id} onClick={() => go(x.id)}>{x.zh}{x.n !== null && <small>{x.n}</small>}</button>)}</nav>
     <article className="syn-body">
       <header className="syn-head">
         <span className="rh-micro">{r ? STATE[r.state] : '阶段结果'} · {RUN_ZH[run.state]}</span>
-        <h2>{snap.plan?.question ?? run.question}</h2>
+        <h2 title={synTitle.full}>{synTitle.short}</h2>
+        {synTitle.truncated && <details className="syn-prompt-more"><summary>查看完整任务要求</summary><p>{synTitle.full}</p></details>}
         <div className="syn-stats">
           <span><b>{verified.length}</b>已核实</span><span><b>{disputed.length}</b>有争议</span><span><b>{candidates.length}</b>候选</span><span><b>{negative.length}</b>负结果</span>
           <span><b>{run.used.rounds}</b>轮</span><span><b>{dur(run.used.activeMs)}</b>活动</span><span><b>{run.used.cost.known ? `¥${(run.used.cost.value ?? 0).toFixed(2)}` : '未知'}</b>费用</span>

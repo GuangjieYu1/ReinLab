@@ -12,7 +12,11 @@ import { isSwarmCard } from '../components/inbox/SwarmCard';
 type Req = typeof request;
 const clock = () => new Date().toISOString();
 
-export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { request: Req } = { request }): SwarmAdapter {
+export function createLiveSwarmAdapter(
+  dossierId: string | undefined,
+  ports: { request: Req } = { request },
+  selectedRunId?: string | null,
+): SwarmAdapter {
   const hub = createHub();
   let runId: string | null = null;
   let source: EventSource | null = null;
@@ -21,6 +25,8 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
   let kernelAfter = 0;
   let watchers = 0;
   let downAt: number | null = null;
+  let attachGen = 0;
+  let closed = false;
   const said: DockLine[] = [];          // 本页发过的话（服务端只存包了提示词的版本，不拿来显示）
   const heard = new Map<number, DockLine>();
   const swarm = (path: string) => `/v1/swarm${path}`;
@@ -148,15 +154,21 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
   }
 
   async function attach(id: string) {
+    const gen = ++attachGen;
+    closed = false;
     source?.close(); source = null;
+    if (retry) { clearTimeout(retry); retry = null; }
+    if (poll) { clearInterval(poll); poll = null; }
     if (runId !== id) {
       kernelAfter = 0; heard.clear();
       hub.set(v => ({ ...emptyView(), dock: said.slice(), logTick: v.logTick }));
     }
     runId = id;
     const snap = await snapshot();
+    if (closed || gen !== attachGen || runId !== id) return;
     if (snap) stream(snap.cursor);
     await pollSide();
+    if (closed || gen !== attachGen || runId !== id) return;
     watchSide();
   }
 
@@ -170,18 +182,39 @@ export function createLiveSwarmAdapter(dossierId: string | undefined, ports: { r
 
   return {
     async load() {
+      const gen = ++attachGen;
+      closed = false;
       if (!dossierId) { hub.set(v => ({ ...v, error: null })); return; }
       const list = await ports.request('GET', swarm(`/dossiers/${dossierId}/runs`)).catch((e: any) => {
         throw Object.assign(Error(e?.message ?? '群研记录没有读到，请稍后重试。'), { code: e?.code });
       }) as { runs: { id: string }[] };
+      if (closed || gen !== attachGen) return;
+      if (selectedRunId) {
+        const matched = list.runs?.find(r => r.id === selectedRunId);
+        if (!matched) {
+          throw Object.assign(Error('所选群研轮次不属于当前档案，请重新选择。'), { code: 'RESOURCE_NOT_FOUND' });
+        }
+        await attach(matched.id);
+        return;
+      }
       const latest = list.runs?.[0];
       if (latest) await attach(latest.id);
     },
     subscribe(on) {
       watchers++;
+      closed = false;
       const off = hub.subscribe(on);
       // 离开群研页面（没人看）就断开事件流和轮询；再打开时 load() 重新接上
-      return () => { off(); if (--watchers === 0) { source?.close(); source = null; if (poll) clearInterval(poll); poll = null; if (retry) clearTimeout(retry); retry = null; } };
+      return () => {
+        off();
+        if (--watchers === 0) {
+          closed = true;
+          attachGen++;
+          source?.close(); source = null;
+          if (poll) clearInterval(poll); poll = null;
+          if (retry) clearTimeout(retry); retry = null;
+        }
+      };
     },
     async timeline(after) { return ports.request('GET', swarm(`/runs/${runId}/timeline?after=${after}&limit=200`)); },
     async memberLog(memberId, after) {

@@ -576,6 +576,8 @@ export function registerDelegationApi(
                 contract: runInput.contract ?? maybeContract,
                 autoPlan: true,
                 enqueueStart: false,
+                requireFresh: runInput.requireFresh,
+                blueprintRoutes: runInput.blueprintRoutes,
               },
             );
             return { runId: created.runId };
@@ -645,6 +647,8 @@ export function registerDelegationApi(
               contract: runInput.contract ?? contract,
               autoPlan: autonomous,
               enqueueStart: false,
+              requireFresh: runInput.requireFresh,
+              blueprintRoutes: runInput.blueprintRoutes,
             },
           );
           return { runId: created.runId };
@@ -1028,6 +1032,8 @@ export function registerDelegationApi(
                 contract: runInput.contract ?? contract,
                 autoPlan: true,
                 enqueueStart: false,
+                requireFresh: runInput.requireFresh,
+                blueprintRoutes: runInput.blueprintRoutes,
               },
             );
             return { runId: created.runId };

@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { Database } from "../db/database";
 import type { ApiEnv } from "./context";
 import { ApiFailure } from "./errors";
+import { ensureLazyMasterOnOpen } from "../research/cases";
 import {
   attachCourse,
   createDossier,
@@ -46,7 +47,11 @@ const body = async (c: any): Promise<Record<string, unknown>> => {
 
 const viaOf = (value: unknown): "page" | "agent" => (value === "agent" ? "agent" : "page");
 
-export function registerDossierApi(app: Hono<ApiEnv>, database: Database) {
+export function registerDossierApi(
+  app: Hono<ApiEnv>,
+  database: Database,
+  options?: { onLazyMasterDirty?: () => void },
+) {
   app.get("/v1/dossiers", (c) =>
     database.withAccount(c.get("accountId"), (client) =>
       listDossiers(client, c.get("accountId"), {
@@ -78,14 +83,22 @@ export function registerDossierApi(app: Hono<ApiEnv>, database: Database) {
     ),
   );
 
-  app.post("/v1/dossiers/:id/open", (c) =>
-    database.withAccount(c.get("accountId"), async (client) => {
-      const input = await body(c);
-      return c.json(
-        await openDossier(client, c.get("accountId"), c.req.param("id"), viaOf(input.via)),
-      );
-    }),
-  );
+  app.post("/v1/dossiers/:id/open", async (c) => {
+    const account = c.get("accountId");
+    const dossierId = c.req.param("id");
+    const input = await body(c);
+    const detail = await database.withAccount(account, (client) =>
+      openDossier(client, account, dossierId, viaOf(input.via)),
+    );
+    // 提交后懒编译：仅首次打开、无活跃版本且已有来源时标 lazy；不改原返回体、不因懒编译报错影响打开。
+    try {
+      const lazy = await ensureLazyMasterOnOpen(database, account, dossierId);
+      if (lazy.marked) options?.onLazyMasterDirty?.();
+    } catch {
+      /* ignore lazy compile trigger errors */
+    }
+    return c.json(detail);
+  });
 
   app.put("/v1/dossiers/:id/resume", (c) =>
     database.withAccount(c.get("accountId"), async (client) => {

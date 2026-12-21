@@ -12,6 +12,7 @@ import type {
   Review,
   SwarmMember,
   SwarmPlan,
+  SwarmRoutePlan,
   SwarmReport,
   SwarmRun,
   SwarmRunState,
@@ -173,6 +174,8 @@ export type SwarmDeps = {
     documents?: unknown[];
     narrative: string | null;
   }) => Promise<{ data: import("@reinlab/contracts").SwarmJson; bindings?: unknown[] } | null>;
+  /** 发布成功后安全回调（例如研究定稿 markDirty）；异常只记录日志，绝不回滚 publish。 */
+  onDeliveryPublished?: (account: string, runId: string) => Promise<unknown> | unknown;
   /** 费用预留/结算守卫（与模型代理同一个 guard）。 */
   spendGuard?: {
     reserve: (input: {
@@ -393,8 +396,54 @@ export class SwarmService {
       autoPlan?: boolean;
       /** 自动开跑时是否在这里入队 start:v1；委托接单会自己入队统一的 start 动作。 */
       enqueueStart?: boolean;
+      /** 新委托/蓝图/补洞要求全新 run：已有活跃 run 或撞唯一索引时 409 CASE_BUSY。 */
+      requireFresh?: boolean;
+      /** 蓝图预览时已校验并落库的实际路线；未传保持旧默认路线逻辑。 */
+      blueprintRoutes?: SwarmRoutePlan[];
     },
   ): Promise<{ runId: string; existing: boolean }> {
+    const requireFresh = options?.requireFresh === true;
+    const caseMembers = async (): Promise<string[]> => {
+      if (!requireFresh) return [dossierId];
+      const own = (
+        await client.query(
+          "select dossier_id, canonical_id from research_case where account_id=$1 and dossier_id=$2",
+          [account, dossierId],
+        )
+      ).rows[0] as { dossier_id?: string; canonical_id?: string | null } | undefined;
+      if (!own?.dossier_id) return [dossierId];
+      const rootId = String(own.canonical_id ?? own.dossier_id);
+      const rows = (
+        await client.query(
+          `select dossier_id from research_case
+            where account_id=$1 and (dossier_id=$2 or canonical_id=$2)`,
+          [account, rootId],
+        )
+      ).rows as Array<{ dossier_id?: string }>;
+      const members = new Set<string>([rootId, dossierId]);
+      for (const entry of rows) if (entry.dossier_id) members.add(String(entry.dossier_id));
+      return [...members];
+    };
+    const findActiveRun = async (members: string[]): Promise<string | null> => {
+      const found = (
+        await client.query(
+          `select run_id from swarm_run
+            where account_id=$1 and dossier_id = any($2::uuid[])
+              and state not in ('done','partial','unresolved','cancelled','failed')
+            order by created_at desc, run_id desc limit 1`,
+          [account, members],
+        )
+      ).rows[0] as { run_id?: string } | undefined;
+      return found?.run_id ? String(found.run_id) : null;
+    };
+    const members = await caseMembers();
+    if (requireFresh) {
+      const activeRunId = await findActiveRun(members);
+      if (activeRunId)
+        throw new ApiFailure("CASE_BUSY", 409, "上一轮研究还没结束，请等它结束后重试。", {
+          activeRunId,
+        });
+    }
     const row = (
       await client.query(
         `select sr.run_id, r.state kernel_state
@@ -421,9 +470,15 @@ export class SwarmService {
           [account, row.run_id],
         );
       } else {
+        if (requireFresh)
+          throw new ApiFailure("CASE_BUSY", 409, "上一轮研究还没结束，请等它结束后重试。", {
+            activeRunId: String(row.run_id),
+          });
         return { runId: String(row.run_id), existing: true };
       }
     }
+    if (requireFresh) await client.query("savepoint research_create_run_fresh");
+    try {
     const runId = randomUUID();
     const contract = options?.contract;
     const driverVersion = options?.driverVersion ?? (contract ? 2 : 0);
@@ -479,7 +534,7 @@ export class SwarmService {
         ],
       );
       if (autoPlan) {
-        const generated = planFromContract(contract);
+        const generated = planFromContract(contract, options?.blueprintRoutes);
         const document: SwarmPlan = {
           ...generated,
           version: 1,
@@ -517,7 +572,22 @@ export class SwarmService {
        values($1,$2,$3,'run',$4,'control')`,
       [account, runId, dossierId, JSON.stringify(await this.runOf(client, account, runId))],
     );
+    if (requireFresh) await client.query("release savepoint research_create_run_fresh");
     return { runId, existing: false };
+    } catch (error) {
+      if (
+        requireFresh &&
+        typeof (error as { code?: unknown } | null)?.code === "string" &&
+        (error as { code: string }).code === "23505"
+      ) {
+        await client.query("rollback to savepoint research_create_run_fresh");
+        const activeRunId = await findActiveRun(members);
+        throw new ApiFailure("CASE_BUSY", 409, "上一轮研究还没结束，请等它结束后重试。", {
+          ...(activeRunId ? { activeRunId } : {}),
+        });
+      }
+      throw error;
+    }
   }
 
   /** 建一条路线登记；v2 契约路线把 targetId 记在 tags 里，快照按计划路线也带出 targetId。 */
@@ -2688,6 +2758,20 @@ export class SwarmService {
     const payload = obj(action.payload);
     if (action.kind === "publish") {
       await publishArchive(action);
+      if (this.dependencies.onDeliveryPublished) {
+        try {
+          await this.dependencies.onDeliveryPublished(account, runId);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(
+            JSON.stringify({
+              code: "RESEARCH_DELIVERY_PUBLISHED_HOOK_FAILED",
+              runId,
+              message: message.slice(0, 300),
+            }),
+          );
+        }
+      }
       return { published: true };
     }
     if (action.kind === "advance" && (payload.op === "turn_end" || dispatchKey.startsWith("turn-end:"))) {

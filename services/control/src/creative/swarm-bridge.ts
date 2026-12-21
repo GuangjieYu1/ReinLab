@@ -611,6 +611,8 @@ export async function startCreativePlaceScoutSwarm(
           contract: runInput.contract ?? contract,
           autoPlan: true,
           enqueueStart: false,
+          requireFresh: runInput.requireFresh,
+          blueprintRoutes: runInput.blueprintRoutes,
         });
         return { runId: created.runId };
       },
@@ -710,6 +712,8 @@ export async function startCreativeLoreResearchSwarm(
           contract: runInput.contract ?? contract,
           autoPlan: true,
           enqueueStart: false,
+          requireFresh: runInput.requireFresh,
+          blueprintRoutes: runInput.blueprintRoutes,
         });
         return { runId: created.runId };
       },
@@ -1684,6 +1688,8 @@ export async function startCreativeCustomResearchSwarm(
             contract: runInput.contract ?? contract,
             autoPlan: true,
             enqueueStart: false,
+            requireFresh: runInput.requireFresh,
+            blueprintRoutes: runInput.blueprintRoutes,
           },
         );
         return { runId: created.runId };
