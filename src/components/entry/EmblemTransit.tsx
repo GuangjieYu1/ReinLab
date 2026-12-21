@@ -107,11 +107,16 @@ export default function EmblemTransit() {
     // 拆开的标识：外圈 + 各组部件，命令式地放进 partsHost（不触发 React 渲染）。部件图像以标识坐标 1:1 的像素尺寸栅格化。
     let ring: LogoPiece | null = null, pieces: LogoPiece[] = [];
     let ringEl: HTMLImageElement | null = null, pieceEls: HTMLImageElement[] = [];
-    const buildParts = (count: number) => {
+    const buildParts = (count: number): Promise<void> => {
       const host = partsHost.current, parts = logoParts(transit.workbench.logo, count);
-      if (!host || !parts) return;
-      const make = (p: LogoPiece) => { const img = new Image(); img.src = p.src; img.alt = ''; img.decoding = 'sync'; img.style.width = `${p.box.w}px`; img.style.height = `${p.box.h}px`; img.style.opacity = '0'; host.appendChild(img); return img; };
+      if (!host || !parts) return Promise.resolve();
+      const make = (p: LogoPiece) => { const img = new Image(); img.src = p.src; img.alt = ''; img.decoding = 'async'; img.style.width = `${p.box.w}px`; img.style.height = `${p.box.h}px`; img.style.opacity = '0'; host.appendChild(img); return img; };
       ring = parts.ring; pieces = parts.pieces; ringEl = make(ring); pieceEls = pieces.map(make);
+      const all = [ringEl, ...pieceEls].filter(Boolean) as HTMLImageElement[];
+      return Promise.race([
+        Promise.allSettled(all.map(img => img.decode().catch(() => {}))).then(() => {}),
+        new Promise<void>(r => window.setTimeout(r, 260)),
+      ]);
     };
     const placePiece = (el: HTMLElement | null, p: LogoPiece | null, r: R, opacity: number) => { if (el && p) uni(el, r, p.box.w, opacity); };
     // 部件在标识里的原位（拼成完整标识）。
@@ -140,7 +145,7 @@ export default function EmblemTransit() {
 
     if (transit.direction === 'enter') {
       const s0 = slot() ?? fallbackSlot(); // 开门前量好档案盒
-      let navigated = false, unfoldAt = 0, prepared = false, targets: R[] = [], bar: R | null = null, crumb: R | null = null;
+      let navigated = false, unfoldAt = 0, prepared = false, partsDecoded = false, lastProbe = 0, targets: R[] = [], bar: R | null = null, crumb: R | null = null;
       const startDoc = centreDoc(), E = emblemOf(startDoc);
       setPhase('leaving'); setStage('open'); setCassette(true);
       sheets.current.forEach(s => s && (s.style.opacity = '0'));
@@ -164,13 +169,14 @@ export default function EmblemTransit() {
           // 4. 中央停留：标识画完；页内切换到工作台，等它的面板就位。
           if (!prepared) placeDoc(startDoc); setVeil(1);
           if (!navigated) { navigated = true; setStage('hold'); setPhase('hold'); setCassette(false); navigate(transit.target); }
-          if (!prepared) {
+          if (!prepared && now - lastProbe >= 64) {
+            lastProbe = now;
             const found = panels(), barEl = document.querySelector('[data-wb-bar]');
             if (found.length && barEl) {
-              // 工作台已在纸面下挂好：按面板数拆开标识；每层纸设为目标面板的真实尺寸，叠在文档底框下方（被遮住），趁画面静止时完成栅格化。
+              // 工作台已在纸面下挂好：按面板数拆开标识；每层纸设为目标面板的真实尺寸，叠在文档底框下方（被遮住），趁画面静止时完成异步解码与栅格化。
               targets = found; bar = rectOf(barEl.getBoundingClientRect());
               const c = document.querySelector('.wb-crumb-logo'); crumb = c ? rectOf(c.getBoundingClientRect()) : null;
-              buildParts(targets.length);
+              void buildParts(targets.length).then(() => { partsDecoded = true; });
               const body = bodyOf(startDoc);
               targets.forEach((to, i) => { presize(sheets.current[i], to); sized(sheets.current[i], stack(body, i), 0); });
               presize(head.current, bar); sized(head.current, headOf(startDoc), 1);
@@ -178,7 +184,7 @@ export default function EmblemTransit() {
               prepared = true;
             }
           }
-          if ((t > 2650 && prepared) || t > 4500) {
+          if ((t > 2650 && prepared && partsDecoded) || t > 4500) {
             if (!prepared) { targets = [{ x: 8, y: 52, w: window.innerWidth - 16, h: window.innerHeight - 60 }]; bar = { x: 0, y: 0, w: window.innerWidth, h: 44 }; }
             unfoldAt = now; setStage('unfold'); // 不改 <html> 的 data-transit：hold 与展开期对工作台的样式要求相同，避免整页样式重算
           }

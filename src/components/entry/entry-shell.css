@@ -102,7 +102,7 @@
 
 
 /* ———— 无限档案场的浏览条（参考档案库界面：ARCHIVE / SELECT · ↑ 刻度 ↓ · ← COLUMN →） ———— */
-.entry-comparison[data-shell='entry'] .fx-nav { position:absolute; left:48px; bottom:64px; z-index:6; display:grid; grid-template-columns:auto auto auto; align-items:end; column-gap:56px; row-gap:16px; color:#141213;
+.entry-comparison[data-shell='entry'] .fx-nav { position:absolute; left:48px; bottom:52px; z-index:6; display:grid; grid-template-columns:auto auto auto; align-items:end; column-gap:44px; row-gap:12px; color:#141213;
   animation:fx-nav-in .5s var(--rh-ease-enter, cubic-bezier(.16,1,.3,1)) .2s both; }
 @keyframes fx-nav-in { from { opacity:0; transform:translateY(10px); } }
 .entry-comparison[data-shell='entry'][data-leaving] .fx-nav { opacity:0; transform:translateY(8px); transition:opacity .2s ease, transform .2s ease; }
@@ -115,7 +115,7 @@
 .fx-nav-count i { font:normal 300 26px/1 'Archivo',sans-serif; color:#9a9792; }
 .fx-nav-count em { font:normal 400 22px/1 'Archivo',sans-serif; color:#9a9792; }
 .fx-nav-rows { display:flex; align-items:center; gap:14px; }
-.fx-ticks { display:flex; align-items:center; gap:14px; padding:0 4px; }
+.fx-ticks { display:flex; align-items:center; gap:10px; padding:0 4px; }
 .fx-ticks i { width:1px; height:12px; background:#9a9792; transition:height .25s ease, background .25s ease, width .25s ease; }
 .fx-ticks i[data-on] { width:2px; height:26px; background:#ff7a1a; }
 .fx-nav-cols { display:flex; align-items:center; gap:18px; }

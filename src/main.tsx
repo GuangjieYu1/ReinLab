@@ -55,8 +55,13 @@ function Root() {
     // 先卸下旧页面，下一帧再挂上新页面：两次各自较小的提交，代替一次「卸载 + 挂载」的大提交。
     const on = () => {
       const preview = new URLSearchParams(window.location.search).get('preview');
-      startTransition(() => setNav(prev => ({ preview: '__blank', n: prev.n + 1 })));
-      requestAnimationFrame(() => requestAnimationFrame(() => startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })))));
+      // 只有全屏不透明转场纸幕盖住时才拆成「先卸后挂」，避免无遮罩跳转时闪出空白帧。
+      if (document.documentElement.dataset.transit === 'hold') {
+        startTransition(() => setNav(prev => ({ preview: '__blank', n: prev.n + 1 })));
+        requestAnimationFrame(() => requestAnimationFrame(() => startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })))));
+      } else {
+        startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })));
+      }
     };
     window.addEventListener(NAV_EVENT, on); window.addEventListener('popstate', on);
     return () => { window.removeEventListener(NAV_EVENT, on); window.removeEventListener('popstate', on); };

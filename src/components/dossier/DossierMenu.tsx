@@ -81,14 +81,18 @@ export default function DossierMenu({ bench, noun, current, onSwitch, onConfirm,
         <div className="dm-seg" role="tablist"><button aria-selected={view === 'active'} onClick={() => setView('active')}>进行中</button><button aria-selected={view === 'archived'} onClick={() => setView('archived')}>已归档</button></div>
       </div>
       {error && <p className="dm-msg">{error}</p>}
-      {items === null ? <p className="dm-empty">正在读取…</p> : items.length === 0 ? <p className="dm-empty">{q ? '没有匹配的档案' : view === 'archived' ? '没有归档的档案' : `这个工作台还没有${noun}档案`}</p>
-        : <ol>{items.map(d => <li key={d.id}><button aria-current={d.id === current?.id || undefined} onClick={() => onSwitch(d.id)}>
-          <b>{d.title}</b>
-          <small>{[when(d.lastActivityAt), d.progress, WORK[d.work.state], d.pending ? `${d.pending} 件待处理` : '', d.artifacts.total ? `${d.artifacts.total} 项成果` : ''].filter(Boolean).join(' · ')}</small>
-        </button></li>)}</ol>}
-      {creating
-        ? <form className="dm-new" onSubmit={e => { e.preventDefault(); void create(); }}><input ref={input} value={newTitle} onChange={e => setNewTitle(e.target.value)} placeholder="标题（可以先不填）" aria-label="新档案标题" /><button className="rh-btn is-solid">新建</button><button type="button" className="rh-btn" onClick={() => setCreating(false)}>取消</button></form>
-        : <button className="dm-add" onClick={() => setCreating(true)}>＋ 新建{noun}档案</button>}
+      <div className="dm-scroll">
+        {items === null ? <p className="dm-empty">正在读取…</p> : items.length === 0 ? <p className="dm-empty">{q ? '没有匹配的档案' : view === 'archived' ? '没有归档的档案' : `这个工作台还没有${noun}档案`}</p>
+          : <ol>{items.map(d => <li key={d.id}><button aria-current={d.id === current?.id || undefined} onClick={() => onSwitch(d.id)}>
+            <b>{d.title}</b>
+            <small>{[when(d.lastActivityAt), d.progress, WORK[d.work.state], d.pending ? `${d.pending} 件待处理` : '', d.artifacts.total ? `${d.artifacts.total} 项成果` : ''].filter(Boolean).join(' · ')}</small>
+          </button></li>)}</ol>}
+      </div>
+      <div className="dm-foot">
+        {creating
+          ? <form className="dm-new" onSubmit={e => { e.preventDefault(); void create(); }}><input ref={input} value={newTitle} onChange={e => setNewTitle(e.target.value)} placeholder="标题（可以先不填）" aria-label="新档案标题" /><button className="rh-btn is-solid">新建</button><button type="button" className="rh-btn" onClick={() => setCreating(false)}>取消</button></form>
+          : <button className="dm-add" onClick={() => setCreating(true)}>＋ 新建{noun}档案</button>}
+      </div>
     </section>
     {msg && <p className="dm-msg" role="alert">{msg}</p>}
   </div>;

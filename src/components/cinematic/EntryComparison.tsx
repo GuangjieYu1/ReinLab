@@ -3,7 +3,7 @@ import { navigate } from '../../nav';
 import { dossiers } from '../dossier/store';
 import type { DossierSummary, BenchId } from '../dossier/adapter';
 import { LayoutGroup, useReducedMotion } from 'motion/react';
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, ChevronLeft, ChevronRight, Play, RotateCcw, SkipForward, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, ChevronLeft, ChevronRight, Play, Plus, RotateCcw, SkipForward, X } from 'lucide-react';
 import ArchiveField, { type ArchiveFieldHandle, type FieldStatus } from './ArchiveField';
 import BootStage, { CinematicBrand, type BootStageHandle } from './BootStage';
 import { BOOT_END, DEFAULT_CELL, FILM_END, type Cell } from './timeline';
@@ -29,6 +29,8 @@ const entryDesigns: EntryDesign[] = ['matrix', 'glass', 'axis', ...ceremonyDesig
 // Size of the flying logo during the handoff into Files, in CSS pixels.
 const FLYER = 220;
 const SEAL_FLIGHT = 1150;
+// 入口 Files 列表最多展示最近 8 份档案，更早的档案在进入工作台后的顶部档案菜单里切换。
+const MAX_ENTRY_FILES = 8;
 // Workbench-first entry: the opening plays the authorization ring and hands
 // over to the chooser at 17.7 s, before the welcome panel and the Files wave.
 const RING_START = 14.48;
@@ -53,7 +55,7 @@ function returnTarget() {
   const query = new URLSearchParams(window.location.search);
   const workbench = entryWorkbenches.find(item => item.id === query.get('return'));
   if (!workbench) return null;
-  return { workbench, index: entryWorkbenches.indexOf(workbench), file: Math.min(3, Math.max(0, Number(query.get('file')) || 0)) };
+  return { workbench, index: entryWorkbenches.indexOf(workbench), file: Math.min(MAX_ENTRY_FILES - 1, Math.max(0, Number(query.get('file')) || 0)) };
 }
 
 // shell='entry' is the product entry after the pseudo login: no comparison
@@ -77,25 +79,41 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [workbenchIndex, setWorkbenchIndex] = useState(back?.index ?? 0);
   const [orbitIndex, setOrbitIndex] = useState(back?.index ?? 0);
   const [picked, setPicked] = useState<EntryWorkbench | null>(back?.workbench ?? null);
-  // 入口的 4 个档案槽：这个台最近的真实档案；不足 4 份时，剩下的槽是「＋ 新建档案」。
-  const [slots, setSlots] = useState<(DossierSummary | null)[] | null>(null);
+  // 入口档案列表：这个台最近最多 8 份真实档案；若 0 份，保留 1 个空槽方便预览，且列表底部始终有「＋ 新建档案」入口。
+  const [dossierState, setDossierState] = useState<{ items: (DossierSummary | null)[]; total: number } | null>(null);
   useEffect(() => {
-    if (!entry || !picked) { setSlots(null); return; }
-    let off = false; setSlots(null); // 换台先清空，别把上一个台的档案槽叠在新台的列表里
-    dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => { if (!off) setSlots([0, 1, 2, 3].map(i => items[i] ?? null)); }, () => { if (!off) setSlots([null, null, null, null]); });
+    if (!entry || !picked) { setDossierState(null); return; }
+    let off = false; setDossierState(null); // 换台先清空，别把上一个台的档案槽叠在新台的列表里
+    dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => {
+      if (off) return;
+      const capped = items.slice(0, MAX_ENTRY_FILES);
+      setDossierState({ items: capped.length > 0 ? capped : [null], total: items.length });
+    }, () => { if (!off) setDossierState({ items: [null], total: 0 }); });
     return () => { off = true; };
   }, [entry, picked?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const slots = dossierState?.items ?? null;
+  const totalDossiers = dossierState?.total ?? null;
   // 真实登录态：档案列表还在读时不要先露出示例档案名（京都…），先占位；读完后只用真实档案 / 空槽。
   const slotsLoading = live && !slots;
-  const view: EntryWorkbench | null = picked
-    ? { ...picked, files: (slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…', '读取中…', '读取中…', '读取中…'] : picked.files) as EntryWorkbench['files'] }
+  const view: (Omit<EntryWorkbench, 'files'> & { files: string[] }) | null = picked
+    ? { ...picked, files: slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…', '读取中…', '读取中…', '读取中…'] : [...picked.files] }
     : null;
+  const slotCount = view ? Math.max(1, view.files.length) : 4;
   /** 进入工作台的地址：真实档案带 dossier；空槽带 new=1（进去后新建）。 */
   const dossierQuery = (q: URLSearchParams, index: number) => { const d = slots?.[index]; if (d) q.set('dossier', d.id); else if (slots) q.set('new', '1'); return q; };
   const [fileIndex, setFileIndex] = useState(back?.file ?? 0);
+  const activeFileIndex = Math.min(fileIndex, Math.max(0, slotCount - 1));
+  useEffect(() => {
+    if (fileIndex >= slotCount) {
+      const clamped = Math.max(0, slotCount - 1);
+      setFileIndex(clamped);
+      setSelected(prev => ({ lane: prev.lane, row: 12 + clamped }));
+    }
+  }, [fileIndex, slotCount]);
   const [leaving, setLeaving] = useState<string | null>(null);
   const [sceneSession, setSceneSession] = useState(0);
   const [transfer, setTransfer] = useState<EntryWorkbench | null>(null);
+  const [transferInit, setTransferInit] = useState<string | null>(null);
   const [runningDemo, setRunningDemo] = useState(false);
   const [bootVisible, setBootVisible] = useState(!entry);
   // Handoff into Files: the chooser stays on screen while it fades, the field
@@ -108,6 +126,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [detailClosing, setDetailClosing] = useState(false);
   const [previewNote, setPreviewNote] = useState<string | null>(null);
   const [backFlyer, setBackFlyer] = useState<EntryWorkbench | null>(null);
+  const [backInit, setBackInit] = useState<string | null>(null);
   const [leavingFiles, setLeavingFiles] = useState(false);
   const [chooserReturning, setChooserReturning] = useState(false);
   const [openingFile, setOpeningFile] = useState(false);
@@ -173,7 +192,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     animations.current.splice(0).forEach(animation => animation.cancel());
     fieldExtracting.current = false;
     filmDone.current?.(); filmDone.current = null;
-    setTransfer(null); setRunningDemo(false);
+    setTransfer(null); setTransferInit(null); setRunningDemo(false);
     setChooserHandoff(false); setArriving(false); setSealing(false); setStamped(false);
   }, []);
   const reset = useCallback((choice: Variant = variantRef.current) => {
@@ -221,7 +240,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     const draw = (now: number) => {
       const wallDelta = previous.current === null ? 0 : Math.max(0, (now - previous.current) / 1000);
       previous.current = now;
-      if (document.hidden) { frame = requestAnimationFrame(draw); return; }
+      if (document.hidden || document.documentElement.dataset.transit === 'hold') { frame = requestAnimationFrame(draw); return; }
       const delta = Math.min(.045, wallDelta);
       elapsed.current += delta;
       const opening = stageRef.current === 'opening';
@@ -297,32 +316,33 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       const from: Quad = sourceRect
         ? rectQuad(sourceRect.x - origin.x, sourceRect.y - origin.y, sourceRect.width, sourceRect.height)
         : rectQuad(origin.width / 2 - FLYER / 2, origin.height / 2 - FLYER / 2, FLYER, FLYER);
-      if (sourceRect && source) { marked = source; source.dataset.handoffSource = 'true'; }
+      const fromMatrix = matrixFor(FLYER, FLYER, from);
       // Files arrives underneath while the chooser fades out above it.
+      // 飞行标识在首帧就带上起始矩阵，同帧隐藏原标识，避免出现左上角 (0,0) 闪烁帧。
       fieldExtracting.current = false;
-      setTransfer(workbench); setSealing(true); setArriving(fromChooser); setChooserHandoff(fromChooser);
-      // 正式入口：Files 阅读层与 128 个档案盒的内容更新放进并发渲染，标识先起飞，不抢这一帧。
+      setTransferInit(fromMatrix); setTransfer(workbench); setSealing(true); setArriving(fromChooser); setChooserHandoff(fromChooser);
+      if (sourceRect && source) { marked = source; source.dataset.handoffSource = 'true'; }
+      // 正式入口：Files 阅读层与档案盒内容更新放进并发渲染，标识先起飞，不抢这一帧。
       const toModule = () => { setPicked(workbench); setFileIndex(0); setSelected({ ...DEFAULT_CELL }); setStage('module'); };
       if (entry) startTransition(toModule); else toModule();
-      await wait(30, signal);
+      await new Promise<void>(r => requestAnimationFrame(() => r()));
+      if (signal.aborted) return;
       const flyer = transferLogo.current;
       if (!flyer) return;
       // Settle the archive camera on the selected cassette at once, so the field
       // is in place under the chooser as it fades (the old paper layer hid this).
       field.current?.update({ time: clock.current, elapsed: elapsed.current, delta: 1 / 60, film: false, detail: false, reduced: true, portrait, visible: true });
-      flyer.style.transform = matrixFor(FLYER, FLYER, from);
-      // Each frame, re-measure the seal on the selected cassette (the field is
-      // still settling) and morph the logo's corners onto it.
-      // Files 页提交（并发渲染可能晚一两帧）后先把档案场镜头一次性就位，再开始追踪印章；
-      // 否则头几帧量到的是未就位的印章位置，标识会先飞向左上角。
+      flyer.style.transform = fromMatrix;
       let settled = false;
+      let cachedSeal: Element | null = null;
       const seal = () => {
         if (stageRef.current !== 'module') return null;
         if (!settled) {
           field.current?.update({ time: clock.current, elapsed: elapsed.current, delta: 1 / 60, film: false, detail: false, reduced: true, portrait, visible: true });
           settled = true;
         }
-        const quad = markerQuad(root.current?.querySelector('.cine-cassette.selected .entry-seal') ?? null, origin);
+        if (!cachedSeal || !cachedSeal.isConnected) cachedSeal = root.current?.querySelector('.cine-cassette.selected .entry-seal') ?? null;
+        const quad = markerQuad(cachedSeal, origin);
         if (!quad) return null;
         const cx = quad.reduce((sum, [x]) => sum + x, 0) / 4, cy = quad.reduce((sum, [, y]) => sum + y, 0) / 4;
         return cx > 0 && cy > 0 && cx < origin.width && cy < origin.height ? quad : null;
@@ -350,7 +370,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     } finally {
       if (marked) delete marked.dataset.handoffSource;
       if (!signal.aborted) {
-        setTransfer(null); setChooserHandoff(false); setArriving(false); setSealing(false); setStamped(false);
+        setTransfer(null); setTransferInit(null); setChooserHandoff(false); setArriving(false); setSealing(false); setStamped(false);
         fieldExtracting.current = false;
       }
     }
@@ -377,26 +397,28 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   }
   function selectFile(index: number, extract = false, sourceCell?: Cell) {
     if (transfer || runningDemo) return;
+    const count = Math.max(1, slotCount);
+    const safeIdx = modulo(index, count);
     // 正式入口的档案场无限：从列表选档案时留在当前这一列、当前这一轮里，换到同一轮的那一格。
-    const cell = sourceCell ?? (entry ? { lane: selected.lane, row: selected.row - modulo(selected.row - 12, 4) + index } : { lane: 1, row: 12 + index });
+    const cell = sourceCell ?? (entry ? { lane: selected.lane, row: selected.row - modulo(selected.row - 12, count) + safeIdx } : { lane: 1, row: 12 + safeIdx });
     if (entry && picked) {
       const workbench = workbenchOfLane(cell.lane);
       // 换列：选中格立即移动（镜头先走），整页换成新工作台放进并发渲染，不卡住镜头。
       if (workbench !== picked) { const k = entryWorkbenches.indexOf(workbench); startTransition(() => { setPicked(workbench); setWorkbenchIndex(k); setOrbitIndex(k); }); }
     }
-    setFileIndex(index); setSelected(cell);
-    if (extract) accessFile(index);
+    setFileIndex(safeIdx); setSelected(cell);
+    if (extract) accessFile(safeIdx);
   }
-  // 无限档案场的浏览：↑↓ / 滚轮在同一列里前后移动（档案按 4 份一轮循环），←→ 换列（每一列是一个工作台，7 个工作台循环）。
+  // 无限档案场的浏览：↑↓ / 滚轮在同一列里前后移动（按当前展示档案数循环，最多 8 份），←→ 换列（7 个工作台循环）。
   function stepFile(delta: number) {
     if (stage !== 'module' || openingFile || extracting || transfer || runningDemo) return;
     const row = selected.row + delta;
-    selectFile(modulo(row - 12, 4), false, { lane: selected.lane, row });
+    selectFile(modulo(row - 12, Math.max(1, slotCount)), false, { lane: selected.lane, row });
   }
   function stepColumn(delta: number) {
     if (stage !== 'module' || openingFile || extracting || transfer || runningDemo) return;
     const lane = selected.lane + delta;
-    selectFile(modulo(selected.row - 12, 4), false, { lane, row: selected.row });
+    selectFile(0, false, { lane, row: 12 });
   }
   // 抽取档案: the curriculum file keeps its OpenMAIC handoff sheet; the other
   // five workbenches open their working page for the chosen file.
@@ -430,21 +452,37 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     }
     goWorkbench(index);
   }
-  function goWorkbench(index = fileIndex) {
+  function goWorkbench(index = activeFileIndex) {
     if (!picked) return;
     const query = dossierQuery(new URLSearchParams({ preview: 'workbench', studio: picked.id, file: String(index), from: entry ? 'entry' : variant }), index);
     if (variant === 'workbenches') query.set('design', design);
     const target = `${window.location.pathname}?${query}`;
     if (reduced) { navigate(target); return; }
-    setLeaving(`${view!.files[index]}`);
+    setLeaving(`${view!.files[index] ?? picked.title}`);
     window.setTimeout(() => navigate(target), 560);
+  }
+  /** 直接从入口 Files 面板新建一份档案并进入工作台（不受 8 份展示上限限制）。 */
+  function createNewFile() {
+    if (!picked || transfer || runningDemo || leaving) return;
+    const query = new URLSearchParams({ preview: 'workbench', studio: picked.id, file: '0', from: entry ? 'entry' : variant, new: '1' });
+    if (variant === 'workbenches') query.set('design', design);
+    const target = `${window.location.pathname}?${query}`;
+    if (entry && !reduced && !transitActive()) {
+      const seal = root.current?.querySelector('.cine-cassette.selected .entry-seal')?.getBoundingClientRect();
+      const front = root.current?.querySelector('.cine-cassette.selected .cassette-front')?.getBoundingClientRect();
+      const from = seal && seal.width > 4 ? seal : (front ?? new DOMRect(window.innerWidth / 2 - 40, window.innerHeight / 2 - 40, 80, 80));
+      startTransit({ direction: 'enter', workbench: picked, from, land: '.wb-crumb-logo', target,
+        caption: { code: SECTION_CODES[entryWorkbenches.indexOf(picked)], title: picked.title, name: '新建档案', fileNo: 'NEW' } });
+      return;
+    }
+    navigate(target);
   }
   function continueFile() {
     if (!picked) return;
     if (entry && !reduced) {
       // 进入工作台：小票插回档案盒 → 打开档案盒取出文档（见 EmblemTransit）。
       if (detailClosing || transitActive()) return;
-      const workbench = picked, file = fileIndex;
+      const workbench = picked, file = activeFileIndex;
       const query = dossierQuery(new URLSearchParams({ preview: 'workbench', studio: workbench.id, file: String(file), from: 'entry', design }), file);
       const front = root.current?.querySelector('.cine-cassette.selected .cassette-front')?.getBoundingClientRect();
       // 小票先从盒口放回档案盒，再打开档案盒取出文档。
@@ -454,11 +492,11 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         const seal = root.current?.querySelector('.cine-cassette.selected .entry-seal')?.getBoundingClientRect();
         const from = seal && seal.width > 4 ? seal : (front ?? new DOMRect(window.innerWidth / 2 - 40, window.innerHeight / 2 - 40, 80, 80));
         startTransit({ direction: 'enter', workbench, from, land: '.wb-crumb-logo', target: `${window.location.pathname}?${query}`,
-          caption: { code: SECTION_CODES[entryWorkbenches.indexOf(workbench)], title: workbench.title, name: view!.files[file], fileNo: `X—${String(file + 13).padStart(3, '0')}` } });
+          caption: { code: SECTION_CODES[entryWorkbenches.indexOf(workbench)], title: workbench.title, name: view!.files[file] ?? workbench.title, fileNo: `X—${String(file + 13).padStart(3, '0')}` } });
       }, 600);
       return;
     }
-    goWorkbench(fileIndex);
+    goWorkbench(activeFileIndex);
   }
   function closeDetail() {
     if (!entry || reduced) { setStage('module'); return; }
@@ -475,12 +513,13 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     const origin = { x: bounds?.x ?? 0, y: bounds?.y ?? 0, width: bounds?.width ?? window.innerWidth, height: bounds?.height ?? window.innerHeight };
     const from = markerQuad(root.current?.querySelector('.cine-cassette.selected .entry-seal') ?? null, origin);
     const centre = rectQuad(origin.width / 2 - FLYER / 2, origin.height / 2 - FLYER / 2, FLYER, FLYER);
-    // 1. Files 阅读层分层退场，印章上的标识抬起开始回飞。
+    // 1. Files 阅读层分层退场，印章上的标识抬起开始回飞（首帧即带起始矩阵，不闪左上角）。
+    setBackInit(from ? matrixFor(FLYER, FLYER, from) : null);
     setLeavingFiles(true); setBackFlyer(workbench);
     await new Promise(r => requestAnimationFrame(() => r(null)));
     const flyer = backLogo.current;
     if (!flyer || !from || reduced) {
-      cancel(); setPicked(null); setStage('chooser'); setWorkbenchIndex(index); setOrbitIndex(index); setLeavingFiles(false); setBackFlyer(null);
+      cancel(); setPicked(null); setStage('chooser'); setWorkbenchIndex(index); setOrbitIndex(index); setLeavingFiles(false); setBackFlyer(null); setBackInit(null);
       return;
     }
     flyer.style.transform = matrixFor(FLYER, FLYER, from);
@@ -523,7 +562,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       setWorkbenchIndex(index); setOrbitIndex(index); setChooserReturning(true); setStage('chooser');
     }
     flyer.style.opacity = '0'; setChooserReturning(false); setLeavingFiles(false);
-    window.setTimeout(() => setBackFlyer(null), 520);
+    window.setTimeout(() => { setBackFlyer(null); setBackInit(null); }, 520);
   }
   // Back out of a module's Files to where the workbench was chosen, keeping it selected.
   function leaveModule() {
@@ -544,11 +583,24 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const workbenchOfLane = (lane: number) => entryWorkbenches[modulo(laneAnchor.current + lane, WORKBENCH_COUNT)];
   const content = useMemo(() => ({
     title: picked?.title ?? '莱茵生命总档案', english: picked?.english ?? 'RHINE LAB / CENTRAL FILES',
-    nameFor: (cell: Cell) => picked
-      ? (entry ? (view && workbenchOfLane(cell.lane).id === view.id ? view : workbenchOfLane(cell.lane)) : picked).files[modulo(cell.row - 12, 4)]
-      : entryWorkbenches[modulo(cell.row - 12, WORKBENCH_COUNT)].title,
+    nameFor: (cell: Cell) => {
+      if (!picked) return entryWorkbenches[modulo(cell.row - 12, WORKBENCH_COUNT)].title;
+      const laneWb = entry ? workbenchOfLane(cell.lane) : picked;
+      const files = view && laneWb.id === view.id ? view.files : laneWb.files;
+      return files[modulo(cell.row - 12, Math.max(1, files.length))] ?? laneWb.title;
+    },
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [picked, entry]);
+  }), [picked, entry, view]);
+  // 保持稳定的 onSelect 回调引用，避免 React.memo(ArchiveField) 在转场状态切换时失效重渲染整片 3D 档案盒。
+  const onFieldSelectRef = useRef<(cell: Cell) => void>(() => {});
+  onFieldSelectRef.current = (cell: Cell) => {
+    if (stage === 'global') void openWorkbench(entryWorkbenches[modulo(cell.row - 12, WORKBENCH_COUNT)], undefined, undefined, cell);
+    if (stage === 'module') {
+      const index = modulo(cell.row - 12, Math.max(1, slotCount));
+      selectFile(index, entry ? cell.lane === selected.lane && cell.row === selected.row : index === activeFileIndex, cell);
+    }
+  };
+  const handleFieldSelect = useCallback((cell: Cell) => onFieldSelectRef.current(cell), []);
   // Selected cassette front in Files: the archive face plus the workbench seal.
   const sealFace = useMemo(() => picked ? <>
     <span className="cassette-frost" /><span className="cassette-specular" />
@@ -558,10 +610,10 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     <span className="cassette-slot" />
     <span className="cassette-screw screw-upper" /><span className="cassette-screw screw-lower" />
     <span className="cassette-etching">RHINE LAB<span>INTERNAL DATABASE</span></span>
-    <span className="cassette-serial">X—{String(entry ? modulo(selected.row - 12, 4) + 13 : selected.row + 1).padStart(3, '0')}<span>{picked.english}</span></span>
+    <span className="cassette-serial">X—{String(entry ? modulo(selected.row - 12, Math.max(1, slotCount)) + 13 : selected.row + 1).padStart(3, '0')}<span>{picked.english}</span></span>
     <span className="cassette-security-line"><i /><i /></span>
     <span className="cassette-security-tag">CONFIDENTIALITY:<b>GENERAL BUSINESS USE</b></span>
-  </> : undefined, [picked, selected.row, entry]);
+  </> : undefined, [picked, selected.row, entry, slotCount]);
   const steps = entry ? ['登录', '选择工作台', '标识转场', '模块 Files'] : variant === 'files' ? ['开场', '总 Files', '工作台标识', '模块 Files'] : ['开场', '选择工作台', '标识转场', '模块 Files'];
   const step = stage === 'opening' ? 0 : transfer ? 2 : stage === 'module' || stage === 'detail' ? 3 : 1;
   const orbitWorkbench = entryWorkbenches[orbitIndex];
@@ -620,10 +672,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       <div className="cine-fixed-stage cine-model-stage" style={{ transform: `translate(-50%,-50%) scale(${sceneScale})` }}>
         {/* This study transfers the logo rather than the archive surface.
             Keep the real 3D face outside shared layout projection. */}
-        <ArchiveField key={sceneSession} ref={field} selected={selected} content={content} sharedElementSurface="both" selectedFace={sealFace} infinite={entry} onSelect={cell => {
-          if (stage === 'global') void openWorkbench(entryWorkbenches[modulo(cell.row - 12, WORKBENCH_COUNT)], undefined, undefined, cell);
-          if (stage === 'module') { const index = modulo(cell.row - 12, 4); selectFile(index, entry ? cell.lane === selected.lane && cell.row === selected.row : index === fileIndex, cell); }
-        }} />
+        <ArchiveField key={sceneSession} ref={field} selected={selected} content={content} sharedElementSurface="both" selectedFace={sealFace} infinite={entry} onSelect={handleFieldSelect} />
       </div>
     </div>
     {stage === 'opening' && bootVisible && <div className="cine-fixed-stage cine-boot-stage" style={{ transform: `translate(-50%,-50%) scale(${scale})` }}><BootStage ref={boot} /></div>}
@@ -638,8 +687,11 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       // reading layer sits on a paper veil — ink section block, a large file
       // number, an indexed file list, and a leader line into the field.
       const global = stage === 'global', pickedIndex = picked ? entryWorkbenches.indexOf(picked) : workbenchIndex;
-      const fileNo = entry ? `X—${String(fileIndex + 13).padStart(3,'0')}` : `X—${String(selected.row + 1).padStart(3,'0')}`;
+      const fileNo = entry ? `X—${String(activeFileIndex + 13).padStart(3,'0')}` : `X—${String(selected.row + 1).padStart(3,'0')}`;
       const code = SECTION_CODES[global ? workbenchIndex : pickedIndex];
+      const totalLabel = String(slotCount).padStart(2, '0');
+      const hasMoreDossiers = entry && totalDossiers !== null && totalDossiers > MAX_ENTRY_FILES;
+      const activeFileTitle = view ? (view.files[activeFileIndex] ?? picked!.title) : currentWorkbench.title;
       return <>
       <div className="fx-veil" aria-hidden="true" />
       <div className="entry-brand"><CinematicBrand /></div>
@@ -649,12 +701,12 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       </div>
       {picked && <div className="entry-module-identity fx-identity"><div ref={cornerLogo}><Logo workbench={picked} still /></div><span><b>{SECTION_CODES[pickedIndex]}</b>{picked.title}<small>{picked.english}</small></span></div>}
       <section className="entry-file-callout fx-callout" inert={!!transfer || runningDemo}>
-        <span className="fx-eyebrow"><b>{global ? 'WORKBENCH' : picked!.fileKind}</b>ARCHIVE · {global ? `${String(workbenchIndex + 1).padStart(2,'0')} / ${countLabel}` : `${String(fileIndex + 1).padStart(2,'0')} / 04`}</span>
+        <span className="fx-eyebrow"><b>{global ? 'WORKBENCH' : picked!.fileKind}</b>ARCHIVE · {global ? `${String(workbenchIndex + 1).padStart(2,'0')} / ${countLabel}` : `${String(activeFileIndex + 1).padStart(2,'0')} / ${totalLabel}`}</span>
         <h1 key={fileNo}><small>FILE</small>{fileNo}</h1>
-        <h2 key={`${fileNo}-name`}>{global ? currentWorkbench.title : view!.files[fileIndex]}</h2>
+        <h2 key={`${fileNo}-name`} title={global ? currentWorkbench.title : activeFileTitle}>{global ? currentWorkbench.title : activeFileTitle}</h2>
         <p>{global ? currentWorkbench.description : '一份档案，一段可以继续的探索。'}</p>
         <div className="fx-meta"><span>SECTION<b>{code}</b></span><span>KIND<b>{global ? 'WORKBENCH' : picked!.fileKind}</b></span><span>ACCESS<b>{live ? 'LIVE SESSION' : 'LOCAL PREVIEW'}</b></span></div>
-        {stage !== 'detail' && <button className="entry-access fx-access" onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile()}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
+        {stage !== 'detail' && <button className="entry-access fx-access" onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile(activeFileIndex)}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
       </section>
       {global && <nav className="entry-global-directory fx-list" aria-label="总 Files 的工作台档案" inert={!!transfer || runningDemo}>
         <span className="fx-list-head"><b>WORKBENCH FILES</b>{countLabel}</span>
@@ -662,15 +714,23 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       </nav>}
       {global && <div className="entry-selection-nav fx-step" inert={!!transfer || runningDemo}><button onClick={() => selectGlobal(workbenchIndex - 1)} aria-label="上一份工作台档案"><ChevronLeft size={19} /></button><div><span>ARCHIVE / {String(workbenchIndex + 1).padStart(2,'0')} OF {countLabel}</span><strong>{currentWorkbench.title}</strong></div><button onClick={() => selectGlobal(workbenchIndex + 1)} aria-label="下一份工作台档案"><ChevronRight size={19} /></button></div>}
       {stage === 'module' && <nav className="entry-module-files fx-list" aria-label={`${picked!.title}的 Files`} inert={!!transfer || runningDemo}>
-        <span className="fx-list-head"><b>{picked!.fileKind} FILES</b>04</span>
-        {view!.files.map((name,index) => <button key={index} className={fileIndex === index ? 'active' : ''} onClick={() => selectFile(index, fileIndex === index)} title={fileIndex === index ? '再次点击抽取档案' : undefined}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
-        <button className="fx-back" onClick={leaveModule}><ArrowLeft size={14} /><b>{variant === 'workbenches' ? '返回工作台选择' : '返回总 Files'}</b><small>ESC</small></button>
+        <span className="fx-list-head"><b>{picked!.fileKind} FILES</b>{hasMoreDossiers ? `${totalLabel} / ${totalDossiers}` : (totalDossiers === 0 ? '00' : totalLabel)}</span>
+        <div className="fx-list-items">
+          {entry && totalDossiers === 0
+            ? <p className="fx-list-empty">当前工作台还没有历史档案，点击下方新建一份。</p>
+            : view!.files.map((name,index) => <button key={slots?.[index]?.id ?? index} className={activeFileIndex === index ? 'active' : ''} onClick={() => selectFile(index, activeFileIndex === index)} title={activeFileIndex === index ? `${name}（再次点击抽取档案）` : name}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
+        </div>
+        {hasMoreDossiers && <p className="fx-list-more">仅展示最近 {MAX_ENTRY_FILES} 份（共 {totalDossiers} 份）· 更早档案可在工作台顶部切换</p>}
+        <div className="fx-list-foot">
+          {entry && <button className="fx-new" onClick={createNewFile} disabled={slotsLoading}><Plus size={14} /><b>新建档案</b><small>NEW</small></button>}
+          <button className="fx-back" onClick={leaveModule}><ArrowLeft size={14} /><b>{variant === 'workbenches' ? '返回选台' : '返回总 Files'}</b><small>ESC</small></button>
+        </div>
       </nav>}
       {entry && stage === 'module' && <div className="fx-nav" inert={!!transfer || runningDemo || openingFile}>
-        <div className="fx-nav-count" aria-live="polite"><span>ARCHIVE / SELECT</span><b key={fileIndex}>{String(fileIndex + 1).padStart(2, '0')}</b><i>/</i><em>04</em></div>
+        <div className="fx-nav-count" aria-live="polite"><span>ARCHIVE / SELECT</span><b key={activeFileIndex}>{String(activeFileIndex + 1).padStart(2, '0')}</b><i>/</i><em>{totalLabel}</em></div>
         <div className="fx-nav-rows">
           <button onClick={() => stepFile(-1)} aria-label="上一份档案"><ArrowUp size={18} /></button>
-          <span className="fx-ticks" aria-hidden="true">{view!.files.map((_, k) => <i key={k} data-on={k === fileIndex || undefined} />)}</span>
+          <span className="fx-ticks" aria-hidden="true">{view!.files.map((_, k) => <i key={k} data-on={k === activeFileIndex || undefined} />)}</span>
           <button onClick={() => stepFile(1)} aria-label="下一份档案"><ArrowDown size={18} /></button>
         </div>
         <div className="fx-nav-cols">
@@ -680,28 +740,28 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         </div>
         <p className="fx-nav-keys">← → 切换列 <i>/</i> ↑ ↓ 前后档案 <i>/</i> ENTER 调阅</p>
       </div>}
-      {stage === 'detail' && entry && cardReady && <FilePreview workbench={view!} summary={slots ? slots[fileIndex] : undefined} index={fileIndex} fileNo={fileNo} code={code} closing={detailClosing} note={previewNote} origin={previewOrigin} onContinue={continueFile} onBack={closeDetail} />}
+      {stage === 'detail' && entry && cardReady && <FilePreview workbench={picked!} summary={slots ? slots[activeFileIndex] : undefined} index={activeFileIndex} fileNo={fileNo} code={code} closing={detailClosing} note={previewNote} origin={previewOrigin} onContinue={continueFile} onBack={closeDetail} />}
       {stage === 'detail' && !entry && <article className="entry-file-detail fx-detail" aria-label="档案调阅预览">
         <header><b>{code}</b><span>{picked!.fileKind} / FILE {fileNo}</span><i>×</i></header>
         <div className="fx-detail-body">
           <span className="fx-eyebrow"><b>OPENED</b>{variant === 'files' ? '经由总 Files' : '经由工作台选择'}</span>
-          <h2>{view!.files[fileIndex]}</h2>
+          <h2>{activeFileTitle}</h2>
           <p>你已从{variant === 'files' ? '总 Files' : '工作台选择'}进入{picked!.title}，<br />并调阅了这份专属档案。</p>
-          <dl><div><dt>WORKBENCH</dt><dd>{picked!.title}</dd></div><div><dt>FILE</dt><dd>{fileNo}</dd></div><div><dt>INDEX</dt><dd>{String(fileIndex + 1).padStart(2,'0')} / 04</dd></div></dl>
+          <dl><div><dt>WORKBENCH</dt><dd>{picked!.title}</dd></div><div><dt>FILE</dt><dd>{fileNo}</dd></div><div><dt>INDEX</dt><dd>{String(activeFileIndex + 1).padStart(2,'0')} / {totalLabel}</dd></div></dl>
           <span className="entry-detail-note">{picked!.id === 'curriculum' ? '这里将交接给 OpenMAIC。演示停在进入课堂之前。' : '这里将进入具体的工作现场。当前仅演示入口与档案转场。'}</span>
           <button onClick={() => setStage('module')}><ArrowLeft size={14} />返回模块 Files</button>
         </div>
       </article>}
       <FilesLeader root={root} active={!transfer && stage !== 'detail'} label={global ? code : fileNo} />
       <div className="fx-line" aria-hidden="true" data-status={extracting ? 'extracting' : undefined}>{extracting
-        ? <><b key="x">正在抽取 {fileNo} · {view!.files[fileIndex]}</b><span>EXTRACTING · UNSEALING ARCHIVE</span></>
+        ? <><b key="x">正在抽取 {fileNo} · {activeFileTitle}</b><span>EXTRACTING · UNSEALING ARCHIVE</span></>
         : <><b>{global ? '每一份档案，都通向一个工作台。' : picked!.description}</b><span>{global ? 'EVERY FILE OPENS A WORKBENCH' : `${picked!.english} · ${picked!.fileKind} ARCHIVE`}</span></>}</div>
       </>;
     })()}
 
-    {leaving && picked && <div className="fx-leave" role="status"><span><b>{SECTION_CODES[entryWorkbenches.indexOf(picked)]}</b>FILE X—{String(fileIndex + 13).padStart(3,'0')}</span><strong>{leaving}</strong><small>正在进入{picked.title}</small></div>}
-    {transfer && <div ref={transferLogo} className="entry-flyer" aria-hidden="true"><Logo workbench={transfer} still /></div>}
-    {backFlyer && <div ref={backLogo} className="entry-flyer entry-back-flyer" aria-hidden="true"><Logo workbench={backFlyer} still /></div>}
+    {leaving && picked && <div className="fx-leave" role="status"><span><b>{SECTION_CODES[entryWorkbenches.indexOf(picked)]}</b>FILE X—{String(activeFileIndex + 13).padStart(3,'0')}</span><strong>{leaving}</strong><small>正在进入{picked.title}</small></div>}
+    {transfer && <div ref={transferLogo} className="entry-flyer" style={transferInit ? { transform: transferInit } : undefined} aria-hidden="true"><Logo workbench={transfer} still /></div>}
+    {backFlyer && <div ref={backLogo} className="entry-flyer entry-back-flyer" style={backInit ? { transform: backInit } : undefined} aria-hidden="true"><Logo workbench={backFlyer} still /></div>}
     <footer className="entry-path-footer"><div aria-label="当前入口路径">{steps.map((label,index) => <span key={label} className={index === step ? 'active' : ''}>{index > 0 && <ChevronRight size={10} />}{entry && onLock && index === 0 && stage === 'chooser' ? <button className="entry-lock" onClick={onLock} title="锁定并返回登录（Esc）"><b>{label}</b><small>LOCK · ESC</small></button> : <b>{label}</b>}</span>)}</div><span className="entry-local-note">{entry ? (live ? '本地服务 · 已登录' : '本地预览 · 示例数据') : '入口预览 · 止于模块 Files'}</span></footer>
     {!entry && <a className="entry-exit" href="/workbench-logos/index.html" aria-label="返回动态 LOGO 预览"><X size={12} />LOGOS</a>}
     <div className="entry-sr-status" role="status">{stage === 'opening' ? '正在播放开场' : transfer ? `正在展开${transfer.title}` : stage === 'chooser' ? `当前选择：${orbitWorkbench.title}` : stage === 'global' ? '莱茵生命总 Files' : `${picked?.title}的${stage === 'detail' ? '档案调阅' : 'Files'}`}</div>
@@ -713,24 +773,40 @@ function FilesLeader({ root, active, label }: { root: { current: HTMLElement | n
   const line = useRef<SVGPolylineElement>(null), dot = useRef<SVGCircleElement>(null), tag = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!active) return;
-    let frame = 0;
-    const tick = () => {
-      const host = root.current, face = host?.querySelector('.cine-cassette.selected .cassette-top'), callout = host?.querySelector('.fx-callout h1');
-      if (host && face && callout && line.current && dot.current && tag.current) {
-        const h = host.getBoundingClientRect(), r = face.getBoundingClientRect(), c = callout.getBoundingClientRect();
-        if (r.width > 2) {
-          const ax = r.left - h.left + r.width / 2, ay = r.top - h.top + r.height / 2, bx = c.left - h.left - 18, by = c.top - h.top + c.height * .5;
-          const mx = Math.max(ax + 40, bx - 70);
-          line.current.setAttribute('points', `${ax.toFixed(1)},${ay.toFixed(1)} ${mx.toFixed(1)},${by.toFixed(1)} ${bx.toFixed(1)},${by.toFixed(1)}`);
-          dot.current.setAttribute('cx', ax.toFixed(1)); dot.current.setAttribute('cy', ay.toFixed(1));
-          tag.current.style.transform = `translate(${(ax + 12).toFixed(1)}px, ${(ay - 30).toFixed(1)}px)`;
+    let frame = 0, lastAt = 0, settled = 0;
+    let prev = { ax: NaN, ay: NaN, bx: NaN, by: NaN };
+    let faceEl: Element | null = null, calloutEl: Element | null = null;
+    const tick = (now: number) => {
+      if (!document.hidden && document.documentElement.dataset.transit !== 'hold') {
+        // 画面静止 6 帧后降频到 ~120ms 轮询，避免 60fps 强制布局重排拖慢 3D 渲染。
+        if (settled < 6 || now - lastAt >= 120) {
+          lastAt = now;
+          const host = root.current;
+          if (!faceEl || !faceEl.isConnected) faceEl = host?.querySelector('.cine-cassette.selected .cassette-top') ?? null;
+          if (!calloutEl || !calloutEl.isConnected) calloutEl = host?.querySelector('.fx-callout h1') ?? null;
+          if (host && faceEl && calloutEl && line.current && dot.current && tag.current) {
+            const h = host.getBoundingClientRect(), r = faceEl.getBoundingClientRect(), c = calloutEl.getBoundingClientRect();
+            if (r.width > 2) {
+              const ax = r.left - h.left + r.width / 2, ay = r.top - h.top + r.height / 2, bx = c.left - h.left - 18, by = c.top - h.top + c.height * .5;
+              if (Number.isNaN(prev.ax) || Math.abs(ax - prev.ax) >= .35 || Math.abs(ay - prev.ay) >= .35 || Math.abs(bx - prev.bx) >= .35 || Math.abs(by - prev.by) >= .35) {
+                prev = { ax, ay, bx, by };
+                settled = 0;
+                const mx = Math.max(ax + 40, bx - 70);
+                line.current.setAttribute('points', `${ax.toFixed(1)},${ay.toFixed(1)} ${mx.toFixed(1)},${by.toFixed(1)} ${bx.toFixed(1)},${by.toFixed(1)}`);
+                dot.current.setAttribute('cx', ax.toFixed(1)); dot.current.setAttribute('cy', ay.toFixed(1));
+                tag.current.style.transform = `translate(${(ax + 12).toFixed(1)}px, ${(ay - 30).toFixed(1)}px)`;
+              } else {
+                settled = Math.min(settled + 1, 10);
+              }
+            }
+          }
         }
       }
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [active, root]);
+  }, [active, root, label]);
   return <div className="fx-leader" data-active={active} aria-hidden="true">
     <svg><polyline ref={line} points="0,0 0,0" /><circle ref={dot} r={5} /></svg>
     <span ref={tag} className="fx-leader-tag">{label}</span>

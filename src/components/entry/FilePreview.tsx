@@ -18,14 +18,22 @@ type Props = {
 /** 档案盒里那张小票此刻在屏幕上的位置（slip），以及档案盒上缘的高度（lip，盒口）。 */
 export type SlipAnchor = { slip: DOMRect; lip: number };
 
-type Brief = { name: string; last: { step: number; total: number; label: string; when: string; where: string } };
+type Brief = { name: string; last: { step: number; total: number; label: string; rawLabel?: string; when: string; where: string } };
 const WORK_AT: Record<DossierSummary['work']['state'], string> = { idle: '—', running: '运行中', waiting: '等你处理', failed: '上次失败' };
+function condenseLabel(raw: string, max = 76): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max - 1).trimEnd()}…`;
+}
 function briefOf(workbench: EntryWorkbench, index: number, summary?: DossierSummary | null): Brief {
   // 示例档案（mock-）沿用原来的示例简报；真实档案用真实的最近活动和进展；空槽说明进去后新建。
   if (summary === null) return { name: '＋ 新建档案', last: { step: 0, total: 0, label: '空档案槽 · 继续工作就新建一份', when: '—', where: '—' } };
-  if (summary && !summary.id.startsWith('mock-')) return { name: summary.title, last: { step: 0, total: 0, label: summary.progress ?? (summary.intent ?? '尚未开始'), when: when(summary.lastActivityAt), where: summary.pending ? `${summary.pending} 件待处理` : WORK_AT[summary.work.state] } };
+  if (summary && !summary.id.startsWith('mock-')) {
+    const raw = summary.progress ?? (summary.intent ?? '尚未开始');
+    return { name: summary.title, last: { step: 0, total: 0, label: condenseLabel(raw), rawLabel: raw, when: when(summary.lastActivityAt), where: summary.pending ? `${summary.pending} 件待处理` : WORK_AT[summary.work.state] } };
+  }
   const brief = fileBriefs[workbench.id]?.[index];
-  return { name: workbench.files[index], last: brief?.last ?? { step: 0, total: 0, label: '尚未开始', when: '—', where: '—' } };
+  return { name: workbench.files[index] ?? workbench.title, last: brief?.last ?? { step: 0, total: 0, label: '尚未开始', when: '—', where: '—' } };
 }
 
 /** 小票的票面：页眉、档案名、上次停在哪里、进度。 */
@@ -35,7 +43,7 @@ function Ticket({ workbench, fileNo, code, b }: { workbench: EntryWorkbench; fil
     <header className="fp-head"><b aria-label={code}>{code}</b><span>FILE {fileNo}</span></header>
     <div className="fp-body">
       <span className="fp-eyebrow"><i />{workbench.fileKind}</span>
-      <h2>{b.name}</h2>
+      <h2 title={b.name}>{b.name}</h2>
       <dl className="fp-meta">
         <div><dt>STUDIO</dt><dd>{workbench.title}</dd></div>
         <div><dt>LAST</dt><dd>{last.when}</dd></div>
@@ -43,7 +51,7 @@ function Ticket({ workbench, fileNo, code, b }: { workbench: EntryWorkbench; fil
       </dl>
       <section className="fp-last" aria-label="上次进度">
         <span className="fp-last-head">LAST SESSION · 上次停在</span>
-        <strong>{last.label}</strong>
+        <strong title={last.rawLabel && last.rawLabel !== last.label ? last.rawLabel : undefined}>{last.label}</strong>
         {last.total > 0 && <div className="fp-rail" aria-label={`${last.step} / ${last.total}`}>{Array.from({ length: last.total }, (_, i) => <i key={i} className={i < last.step ? 'done' : i === last.step ? 'now' : ''} />)}<em>{last.step}/{last.total}</em></div>}
       </section>
     </div>

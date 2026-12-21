@@ -1,4 +1,4 @@
-import { forwardRef, memo, useImperativeHandle, useRef, useState, type ReactNode } from 'react';
+import { forwardRef, memo, startTransition, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { platforms } from '../../model';
 import { archiveHeight, BOOT_END, cellX, cellZ, cinematicCamera, clamp, cssCamera, DEFAULT_CELL, decryptionState, interactiveCamera, LANES, lerp, mix3, ROWS, sameCell, UNIT, type CameraPose, type Cell } from './timeline';
@@ -21,7 +21,7 @@ export type ArchiveFieldHandle = { update: (frame: FieldFrame) => FieldStatus; i
 // 格位池：有限档案场是固定的 LANES × ROWS；无限档案场用一个稍大的池，在列、行两个方向上循环复用。
 type Pool = { lanes: number; rows: number; cells: Cell[] };
 const makePool = (lanes: number, rows: number): Pool => ({ lanes, rows, cells: Array.from({ length: lanes * rows }, (_, i) => ({ lane: Math.floor(i / rows), row: i % rows })) });
-const FINITE = makePool(LANES, ROWS), ENDLESS = makePool(7, 36);
+const FINITE = makePool(LANES, ROWS), ENDLESS = makePool(7, 26);
 /** 某一格由哪个格位来画：列、行分别对池的大小取模。有限档案场里就是原来的 lane × ROWS + row。 */
 const slotOf = (pool: Pool, cell: Cell) => wrap(cell.lane, pool.lanes) * pool.rows + wrap(cell.row, pool.rows);
 const spring = (value = 0) => ({ value, velocity: 0 });
@@ -59,6 +59,18 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
   // 窗口起点：帧循环里随镜头移动更新（ref 立即生效，state 让标签在下一次渲染换上新行号——换号的格位此刻正沉在海面下）。
   const [win, setWin] = useState<Win>(() => ({ lane: windowBase(selected.lane, pool.lanes), row: windowBase(selected.row, pool.rows) }));
   const winRef = useRef(win);
+  // 首次挂载时把格位初始坐标直接写进 DOM（不放在 JSX style 里），避免后续 React 重渲染把 RAF 写好的 3D transform 冲回 y=460px 造成闪烁。
+  useLayoutEffect(() => {
+    for (let i = 0; i < pool.cells.length; i++) {
+      const el = cards.current[i];
+      if (!el || cache.current.transforms[i]) continue;
+      const c = infinite ? (i === slotOf(pool, selectedRef.current) ? selectedRef.current : cellOf(i, winRef.current)) : pool.cells[i];
+      const t = `translate3d(${(cellX(c.lane) * UNIT).toFixed(2)}px,460.00px,${(cellZ(c.row) * UNIT).toFixed(2)}px) rotateY(0.000deg)`;
+      el.style.transform = t;
+      cache.current.transforms[i] = t;
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pool]);
   /** 格位 i 此刻代表的格（无限档案场里随窗口变化）。 */
   const cellOf = (i: number, w: Win): Cell => infinite
     ? { lane: inWindow(pool.cells[i].lane, w.lane, pool.lanes), row: inWindow(pool.cells[i].row, w.row, pool.rows) }
@@ -151,7 +163,10 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
       const endless = infinite && !frame.film;
       if (endless) {
         const want = { lane: windowBase(s.lane.value, pool.lanes), row: windowBase(s.row.value, pool.rows) };
-        if (want.lane !== winRef.current.lane || want.row !== winRef.current.row) { winRef.current = want; setWin(want); }
+        if (want.lane !== winRef.current.lane || want.row !== winRef.current.row) {
+          winRef.current = want;
+          startTransition(() => setWin(want));
+        }
       }
       for (let i = 0; i < pool.cells.length; i++) {
         const el = cards.current[i];
@@ -168,7 +183,7 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
         // 窗口边缘的行与列沉入档案海：离镜头越远沉得越深，越过窗口边缘时已完全没入，格位换位不会被看见。
         let sunk = 0;
         if (endless && !active) sunk = Math.max(
-          smooth((Math.abs(c.row - s.row.value) - (pool.rows / 2 - 6)) / 5.2),
+          smooth((Math.abs(c.row - s.row.value) - (pool.rows / 2 - 4.5)) / 4.2),
           smooth((Math.abs(c.lane - s.lane.value) - (pool.lanes / 2 - 1.1)) / .9));
         height -= sunk * 7;
         height += s.lifts[i].value;
@@ -214,8 +229,7 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
           className={`cine-cassette ${sameCell(cell, selected) ? 'selected' : ''}`}
           aria-label={`${content?.title ?? platformOf(cell.lane).title} / ${content?.nameFor(cell) ?? nameFor(cell)} / 档案 ${numberOf(cell.row)}`}
           aria-pressed={sameCell(cell, selected)} tabIndex={sameCell(cell, selected) ? 0 : -1}
-          onClick={() => onSelect(cell)}
-          style={{ transform: `translate3d(${cellX(cell.lane) * UNIT}px,460px,${cellZ(cell.row) * UNIT}px)` }}>
+          onClick={() => onSelect(cell)}>
           {sameCell(cell, selected) && <span className="cassette-face cassette-back" />}
           <span className="cassette-face cassette-left" />
           {sameCell(cell, selected) && <span className="cassette-face cassette-right" />}
@@ -260,7 +274,7 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
               <span className="cassette-security-tag">CONFIDENTIALITY:<b>GENERAL BUSINESS USE</b></span>
               </>}
             </span>}
-          </> : <span className="cassette-face cassette-front"><img className="cassette-array-texture" src="/cassette-array.svg" alt="" draggable={false} /></span>}
+          </> : <span className="cassette-face cassette-front"><img className="cassette-array-texture" src="/cassette-array.svg" alt="" decoding="async" draggable={false} /></span>}
         </button>)}
       </div>
     </div>
