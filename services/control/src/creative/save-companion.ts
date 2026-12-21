@@ -489,7 +489,11 @@ export type SaveStageInput = {
       vaultCameraId?: string | null;
       followEntityId?: string | null;
       followName?: string | null;
-      followMode?: 'track' | 'look' | 'chase' | null;
+      followMode?: 'track' | 'look' | 'chase' | 'lead' | null;
+      framing?: 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right' | null;
+      damping?: number | null;
+      dof?: boolean | null;
+      fstop?: number | null;
     };
     cast?: {
       entityId?: string;
@@ -652,18 +656,18 @@ function resolveCast(
       }
     }
     const hasPathOverride =
-      (Array.isArray(finalWaypoints) && finalWaypoints.length > 0) || member.autoAvoid === true;
+      (Array.isArray(finalWaypoints) && finalWaypoints.length > 0) || Boolean(finalTo) || member.autoAvoid === true;
     const keptMotionId = kept?.motionVaultId ?? null;
     const rawMotion = member.motionVaultId;
     const clearMotionExplicit = rawMotion === null || rawMotion === '' || rawMotion === 'none';
-    const clearStaleKimodo =
+    const keepKimodoInPlace =
       rawMotion === undefined &&
       hasPathOverride &&
       Boolean(keptMotionId) &&
       Boolean(stageSpace?.kimodoIds?.has(keptMotionId!));
-    if (clearStaleKimodo) {
+    if (keepKimodoInPlace) {
       const personName = document.entities.find((e) => e.id === entityId)?.name ?? entityId;
-      notes?.push(`已自动解绑「${personName}」的旧 Kimodo 原地根位移资产，以免覆盖本次多拐点长走位`);
+      notes?.push(`保留「${personName}」的 Kimodo 动作并自动剥离水平根位移以沿本次多拐点路径行走`);
     }
     return {
       entityId,
@@ -673,7 +677,7 @@ function resolveCast(
       pose,
       to: finalTo,
       ...(finalWaypoints !== undefined ? { waypoints: finalWaypoints } : {}),
-      ...(clearStaleKimodo || clearMotionExplicit
+      ...(clearMotionExplicit
         ? { motionVaultId: null }
         : rawMotion === undefined
           ? kept?.motionVaultId !== undefined
@@ -819,12 +823,21 @@ export async function saveStage(
       return undefined;
     };
     const resolveFollowMode = (cam: {
-      followMode?: 'track' | 'look' | 'chase' | '' | null;
-    }): 'track' | 'look' | 'chase' | null | undefined => {
+      followMode?: 'track' | 'look' | 'chase' | 'lead' | '' | null;
+    }): 'track' | 'look' | 'chase' | 'lead' | null | undefined => {
       if (cam.followMode === undefined) return undefined;
       if (cam.followMode === null || cam.followMode === '') return null;
-      if (cam.followMode === 'track' || cam.followMode === 'look' || cam.followMode === 'chase') return cam.followMode;
-      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look'、'chase' 或 null。");
+      if (cam.followMode === 'track' || cam.followMode === 'look' || cam.followMode === 'chase' || cam.followMode === 'lead')
+        return cam.followMode;
+      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.followMode 只能是 'track'、'look'、'chase'、'lead' 或 null。");
+    };
+    const resolveFraming = (cam: {
+      framing?: 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right' | '' | null;
+    }): 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right' | null | undefined => {
+      if (cam.framing === undefined) return undefined;
+      if (cam.framing === null || cam.framing === '') return null;
+      if (['center', 'left_third', 'right_third', 'ots_left', 'ots_right'].includes(cam.framing)) return cam.framing;
+      throw new ApiFailure('SAVE_STAGE_INVALID', 400, "camera.framing 只能是 'center'、'left_third'、'right_third'、'ots_left'、'ots_right' 或 null。");
     };
     const resolveCamEnd = (
       cam: { end?: { eye?: unknown; target?: unknown } | null },
@@ -857,13 +870,14 @@ export async function saveStage(
         if (camera) {
           const followEntityId = resolveFollowEntityId(camera);
           const followMode = resolveFollowMode(camera);
+          const framing = resolveFraming(camera);
           const end = resolveCamEnd(camera, index);
           const rawVaultCam = camera.vaultCameraId;
           const clearVaultCamExplicit = rawVaultCam === null || rawVaultCam === '' || rawVaultCam === 'none';
           const autoClearVaultCam =
             rawVaultCam === undefined &&
             Boolean(existing.camera.vaultCameraId) &&
-            (followMode === 'chase' || Boolean(followEntityId) || Boolean(end));
+            (followMode === 'chase' || followMode === 'lead' || Boolean(followEntityId) || Boolean(end));
           if (autoClearVaultCam) {
             stageNotes.push(`镜 ${existing.n} 已自动解绑旧公共库运镜，避免覆盖本次新机位/跟拍`);
           }
@@ -880,6 +894,10 @@ export async function saveStage(
                 : {}),
             ...(followEntityId !== undefined ? { followEntityId } : {}),
             ...(followMode !== undefined ? { followMode } : {}),
+            ...(framing !== undefined ? { framing } : {}),
+            ...(camera.damping !== undefined ? { damping: camera.damping === null ? null : Math.max(0, Math.min(1, Number(camera.damping))) } : {}),
+            ...(camera.dof !== undefined ? { dof: camera.dof } : {}),
+            ...(camera.fstop !== undefined ? { fstop: camera.fstop === null ? null : Math.max(1.2, Math.min(22, Number(camera.fstop))) } : {}),
           };
         }
         if (item.cast !== undefined) patch.cast = resolveCast(document, item.cast, existing, stageSpace, stageNotes);
@@ -896,6 +914,7 @@ export async function saveStage(
         throw new ApiFailure('SAVE_STAGE_INVALID', 400, `shots[${index}] 新镜头要给 camera.eye 和 camera.target。`);
       const followEntityId = resolveFollowEntityId(item.camera);
       const followMode = resolveFollowMode(item.camera);
+      const framing = resolveFraming(item.camera);
       const end = resolveCamEnd(item.camera, index);
       const shot: Omit<Shot, 'id' | 'stale' | 'preview'> = {
         n: Number(item.n ?? existingShots.filter((row) => row.sceneId === sceneId).length + index + 1),
@@ -913,6 +932,10 @@ export async function saveStage(
           ...(item.camera.vaultCameraId !== undefined ? { vaultCameraId: item.camera.vaultCameraId } : {}),
           ...(followEntityId !== undefined ? { followEntityId } : {}),
           ...(followMode !== undefined ? { followMode } : {}),
+          ...(framing !== undefined ? { framing } : {}),
+          ...(item.camera.damping !== undefined ? { damping: item.camera.damping === null ? null : Math.max(0, Math.min(1, Number(item.camera.damping))) } : {}),
+          ...(item.camera.dof !== undefined ? { dof: item.camera.dof } : {}),
+          ...(item.camera.fstop !== undefined ? { fstop: item.camera.fstop === null ? null : Math.max(1.2, Math.min(22, Number(item.camera.fstop))) } : {}),
         },
         action: text(item.action) || '这一镜',
         dialogue: null,

@@ -49,8 +49,8 @@ const motionKey = (m?: ResolvedMotion | null) => !m ? ''
   : m.kind === 'sequence' ? `seq:${m.seq.rig}:${m.seq.steps.map(s => `${s.slug}/${s.durationSec}/${s.blendSec}/${s.speed}`).join(',')}`
   : m.kind === 'kimodo' ? `kimodo:${m.skeleton}:${m.frames}/${m.fps}:${m.url}`
   : `pose:${m.poses.length}:${m.poses[0]?.frame ?? 0}:${m.poses[m.poses.length - 1]?.frame ?? 0}`;
-/** 47：绑定 Kimodo 动作的人物自己走（真实根位移），不叠加 at → to 线性平移，避免滑步。 */
-const ownsRootMotion = (d: Doll) => d.motion?.kind === 'kimodo';
+/** 47：绑定 Kimodo 且无显式走位路径时由 Kimodo 自己驱动根位移；若已有 to/waypoints 则自动剥离水平根位移沿路径走。 */
+const ownsRootMotion = (d: Doll) => d.motion?.kind === 'kimodo' && !d.to && !(d.waypoints && d.waypoints.length > 0);
 
 /** 绕 Y 轴水平旋转向量（右手系，rad > 0 将 +Z 转往 +X）。 */
 const rotateY = (v: V3, rad: number): V3 => {
@@ -77,46 +77,99 @@ const navGridWalkable = (ng: StageNavGrid, x: number, z: number): boolean => {
   }
 };
 
-/** 相机弹簧臂防穿墙（与服务端 stage-nav.ts springArmEye 同源，支持刚体障碍与 navGrid 墙体）。 */
+/** 相机弹簧臂防穿墙 + 侧滑优先避障（与服务端 stage-nav.ts springArmEye 同源）。 */
 function springArmClient(eye: V3, target: V3, obstacles?: StageObstacle[] | null, clearanceM = 0.35, navGrid?: StageNavGrid | null): V3 {
   if (!obstacles?.length && !navGrid) return eye;
   const dx = eye[0] - target[0], dy = eye[1] - target[1], dz = eye[2] - target[2];
   const dist = Math.hypot(dx, dy, dz);
   if (dist < 0.4) return eye;
-  let closestT = 1;
-  if (obstacles?.length) for (const obs of obstacles) {
-    if (obs.physics !== 'rigid' || obs.max[1] < 0.35) continue;
-    if (
-      target[0] > obs.min[0] && target[0] < obs.max[0] &&
-      target[1] > obs.min[1] && target[1] < obs.max[1] &&
-      target[2] > obs.min[2] && target[2] < obs.max[2]
-    ) continue;
-    let tmin = 0, tmax = 1, hit = true;
-    for (let i = 0; i < 3; i++) {
-      const o = target[i], d = eye[i] - target[i], lo = obs.min[i], hi = obs.max[i];
-      if (Math.abs(d) < 1e-8) { if (o < lo || o > hi) { hit = false; break; } }
-      else {
-        let t1 = (lo - o) / d, t2 = (hi - o) / d;
-        if (t1 > t2) [t1, t2] = [t2, t1];
-        tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
-        if (tmin > tmax) { hit = false; break; }
+  const checkHit = (cand: V3): number => {
+    const cdx = cand[0] - target[0], cdy = cand[1] - target[1], cdz = cand[2] - target[2];
+    const cdist = Math.hypot(cdx, cdy, cdz);
+    if (cdist < 0.35) return 1;
+    let closest = 1;
+    if (!navGrid && obstacles?.length) for (const obs of obstacles) {
+      if (obs.physics !== 'rigid' || obs.max[1] < 0.35) continue;
+      if (
+        target[0] > obs.min[0] && target[0] < obs.max[0] &&
+        target[1] > obs.min[1] && target[1] < obs.max[1] &&
+        target[2] > obs.min[2] && target[2] < obs.max[2]
+      ) continue;
+      let tmin = 0, tmax = 1, hit = true;
+      for (let i = 0; i < 3; i++) {
+        const o = target[i], d = cand[i] - target[i], lo = obs.min[i], hi = obs.max[i];
+        if (Math.abs(d) < 1e-8) { if (o < lo || o > hi) { hit = false; break; } }
+        else {
+          let t1 = (lo - o) / d, t2 = (hi - o) / d;
+          if (t1 > t2) [t1, t2] = [t2, t1];
+          tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+          if (tmin > tmax) { hit = false; break; }
+        }
+      }
+      if (hit && tmin > 1e-4 && tmin < closest) closest = tmin;
+    }
+    if (navGrid && cand[1] < navGrid.floorY + 2.8) {
+      const steps = Math.max(4, Math.ceil(cdist / Math.max(0.15, navGrid.cellM * 0.5)));
+      let seenWalkable = navGridWalkable(navGrid, target[0], target[2]);
+      let lastOkU = seenWalkable ? 0 : -1;
+      for (let i = 1; i <= steps; i++) {
+        const u = i / steps;
+        const ok = navGridWalkable(navGrid, target[0] + cdx * u, target[2] + cdz * u);
+        if (ok) { seenWalkable = true; lastOkU = u; }
+        else if (seenWalkable && u < closest) { closest = u; break; }
+      }
+      if (!navGridWalkable(navGrid, cand[0], cand[2]) && closest >= 1) {
+        closest = lastOkU > 0 ? lastOkU : 0.35;
       }
     }
-    if (hit && tmin > 1e-4 && tmin < closestT) closestT = tmin;
-  }
-  if (navGrid && eye[1] < navGrid.floorY + 2.8) {
-    const steps = Math.max(4, Math.ceil(dist / Math.max(0.15, navGrid.cellM * 0.5)));
-    let seenWalkable = navGridWalkable(navGrid, target[0], target[2]);
-    for (let i = 1; i <= steps; i++) {
-      const u = i / steps;
-      const ok = navGridWalkable(navGrid, target[0] + dx * u, target[2] + dz * u);
-      if (ok) seenWalkable = true;
-      else if (seenWalkable && u < closestT) { closestT = u; break; }
+    return closest;
+  };
+  const closestT = checkHit(eye);
+  const eyeOk = !navGrid || eye[1] >= navGrid.floorY + 2.8 || navGridWalkable(navGrid, eye[0], eye[2]);
+  if (closestT >= 1 && eyeOk) return eye;
+  const pulledDist = Math.max(0.45, dist * closestT - clearanceM);
+  const comfortMin = Math.min(1.4, dist * 0.65);
+  const horizLen = Math.hypot(dx, dz);
+  if (pulledDist < comfortMin && horizLen > 0.3) {
+    const px = -dz / horizLen, pz = dx / horizLen;
+    let best: { pt: V3; score: number } | null = null;
+    for (const rScale of [0.92, 0.78]) {
+      for (const lat of [0.55, -0.55, 1.05, -1.05, 1.55, -1.55]) {
+        const cand: V3 = [target[0] + dx * rScale + px * lat, target[1] + dy * rScale, target[2] + dz * rScale + pz * lat];
+        if (navGrid && cand[1] < navGrid.floorY + 2.8 && !navGridWalkable(navGrid, cand[0], cand[2])) continue;
+        const hitT = checkHit(cand);
+        const candDist = Math.hypot(cand[0] - target[0], cand[1] - target[1], cand[2] - target[2]);
+        const safeCandDist = hitT >= 1 ? candDist : Math.max(0.45, candDist * hitT - clearanceM);
+        if (safeCandDist >= Math.max(pulledDist + 0.35, 1.2)) {
+          const fk = hitT >= 1 ? 1 : safeCandDist / Math.max(1e-4, candDist);
+          const resolved: V3 = [target[0] + (cand[0] - target[0]) * fk, target[1] + (cand[1] - target[1]) * fk, target[2] + (cand[2] - target[2]) * fk];
+          const score = safeCandDist - Math.abs(lat) * 0.25;
+          if (!best || score > best.score) best = { pt: resolved, score };
+        }
+      }
+      if (best) return best.pt;
     }
   }
-  if (closestT >= 1) return eye;
-  const k = Math.max(0.45, dist * closestT - clearanceM) / dist;
+  const k = pulledDist / dist;
   return [target[0] + dx * k, target[1] + dy * k, target[2] + dz * k];
+}
+
+function applyFramingClient(eye: V3, target: V3, fov: number, framing?: Cam['framing']): { eye: V3; target: V3 } {
+  if (!framing || framing === 'center') return { eye, target };
+  const fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
+  const dist = Math.hypot(fx, fy, fz), hLen = Math.hypot(fx, fz);
+  if (dist < 0.25 || hLen < 0.05) return { eye, target };
+  const rx = -fz / hLen, rz = fx / hLen;
+  const halfW = dist * (16 / 9) * Math.tan((Math.max(5, Math.min(165, fov || 45)) * Math.PI) / 360);
+  let es = 0, ts = 0;
+  if (framing === 'left_third') ts = 0.26 * halfW;
+  else if (framing === 'right_third') ts = -0.26 * halfW;
+  else if (framing === 'ots_left') { es = -0.36; ts = 0.20 * halfW; }
+  else if (framing === 'ots_right') { es = 0.36; ts = -0.20 * halfW; }
+  return {
+    eye: [eye[0] + rx * es, eye[1], eye[2] + rz * es],
+    target: [target[0] + rx * ts, target[1], target[2] + rz * ts],
+  };
 }
 
 /**
@@ -176,11 +229,35 @@ export function camAt(
       } else if (c.followMode === 'chase' && d) {
         const yaw0 = dollPose(d, 0, durationSec).yaw;
         const yawt = dollPose(d, t, durationSec).yaw;
+        const rawRelTgt = sub(target, p0);
+        const relTgt: V3 = Math.hypot(rawRelTgt[0], rawRelTgt[2]) > 0.8
+          ? [0, Math.max(1.15, Math.min(1.75, target[1])) - p0[1], 0]
+          : rawRelTgt;
         const deltaRad = -((yawt - yaw0) * Math.PI) / 180;
         const rotEye = rotateY(sub(eye, p0), deltaRad);
-        const rotTgt = rotateY(sub(target, p0), deltaRad);
+        const rotTgt = rotateY(relTgt, deltaRad);
         eye = add(pt, rotEye);
         target = add(pt, rotTgt);
+      } else if (c.followMode === 'lead' && d) {
+        const yaw0 = dollPose(d, 0, durationSec).yaw;
+        const yawt = dollPose(d, t, durationSec).yaw;
+        const yaw0Rad = (yaw0 * Math.PI) / 180;
+        const fwd0: V3 = [Math.sin(yaw0Rad), 0, -Math.cos(yaw0Rad)];
+        const right0: V3 = [Math.cos(yaw0Rad), 0, Math.sin(yaw0Rad)];
+        // 仅按 t=0 的 c.eye / c.target 判定一次前后关系，避免叠 end/运镜中途跨阈值瞬间镜像跳变
+        const rawRel = sub(c.eye, p0);
+        const frontDot = rawRel[0] * fwd0[0] + rawRel[2] * fwd0[2];
+        const baseRelEye: V3 = frontDot > 0.35
+          ? rawRel
+          : [
+              fwd0[0] * Math.max(1.8, Math.min(3.0, Math.hypot(rawRel[0], rawRel[2]))) + right0[0] * 0.72,
+              Math.max(1.35, Math.min(1.85, c.eye[1])) - p0[1],
+              fwd0[2] * Math.max(1.8, Math.min(3.0, Math.hypot(rawRel[0], rawRel[2]))) + right0[2] * 0.72,
+            ];
+        const baseRelTgt: V3 = frontDot > 0.35 ? sub(c.target, p0) : [0, 1.48, 0];
+        const deltaRad = -((yawt - yaw0) * Math.PI) / 180;
+        eye = add(pt, rotateY(baseRelEye, deltaRad));
+        target = add(pt, rotateY(baseRelTgt, deltaRad));
       } else {
         const delta = sub(pt, p0);
         eye = add(eye, delta);
@@ -188,8 +265,15 @@ export function camAt(
       }
     }
   }
+  if (c.framing && c.framing !== 'center') {
+    const framed = applyFramingClient(eye, target, c.fov || 45, c.framing);
+    eye = framed.eye;
+    target = framed.target;
+  }
   if (stageObstacles?.length || stageNavGrid) {
-    eye = springArmClient(eye, target, stageObstacles, 0.35, stageNavGrid);
+    const fPt = c.followEntityId ? (followPos?.(c.followEntityId, t) ?? (dolls?.find(x => x.id === c.followEntityId) ? dollPose(dolls.find(x => x.id === c.followEntityId)!, t, durationSec).at : null)) : null;
+    const anchor: V3 = fPt ? [fPt[0], Math.max(1.1, target[1]), fPt[2]] : target;
+    eye = springArmClient(eye, anchor, stageObstacles, 0.35, stageNavGrid);
   }
   return { eye, target, fov: c.fov };
 }
@@ -624,7 +708,8 @@ export function buildStage(sc: Scene3, o: StageOpts): Stage {
     const kimodo = d.motion?.kind === 'kimodo';
     if ((sc.catalog || kimodo) && !d.ghost) {
       const dur = sc.durationSec ?? 3;
-      const job = buildRigDoll({ catalog: sc.catalog ?? { rigs: [] }, motion: d.motion ?? null, heightM: d.heightM || 1.7, color: d.color ?? null, durationSec: dur, mode: 'stage' })
+      const stripRootXY = kimodo && !ownsRootMotion(d);
+      const job = buildRigDoll({ catalog: sc.catalog ?? { rigs: [] }, motion: d.motion ?? null, heightM: d.heightM || 1.7, color: d.color ?? null, durationSec: dur, mode: 'stage', stripRootXY })
         .then((rig: RigDoll) => {
           if (!alive) { rig.dispose(); return null; }  // 迟到的实例直接丢弃并释放引用
           track.also(() => rig.dispose());
@@ -824,7 +909,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     props.mode, props.scene.room, props.scene.durationSec, props.selPrim, !!props.scene.catalog,
     props.scene.blenderProxyUrl ?? null, props.scene.blenderVersion ?? 0, props.scene.blenderSpaceType ?? null,
     props.scene.prims.map(p => [p.id, p.kind, p.s, p.sides, p.label, p.material, p.color, p.from, p.vaultModelId ?? null, !!p.ghost, !!p.hi, !!p.ai]),
-    props.scene.dolls.map(d => [d.id, d.name, d.heightM, d.build, d.color, motionKey(d.motion), !!d.ghost, !!d.hi, !!d.ai]),
+    props.scene.dolls.map(d => [d.id, d.name, d.heightM, d.build, d.color, motionKey(d.motion), ownsRootMotion(d), !!d.ghost, !!d.hi, !!d.ai]),
     props.scene.vaultModels ?? null,
   ]);
   const fitNow = () => {

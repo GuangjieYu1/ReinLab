@@ -1132,8 +1132,16 @@ export type Shot = {
     vaultCameraId?: string | null;
     /** 镜头跟随的人物 entityId；null / 缺省为不跟随。 */
     followEntityId?: string | null;
-    /** 跟随模式：'track' = 跟拍平移（默认）；'look' = 摇镜盯人；'chase' = 背后拐弯跟拍（随人物转弯并防穿墙缩臂）。 */
-    followMode?: 'track' | 'look' | 'chase' | null;
+    /** 跟随模式：'track' = 跟拍平移（默认）；'look' = 摇镜盯人；'chase' = 背后拐弯跟拍（随人物转弯并防穿墙缩臂）；'lead' = 前引倒退跟拍（在人物斜前方拍正脸神态）。 */
+    followMode?: 'track' | 'look' | 'chase' | 'lead' | null;
+    /** 商业影视构图偏移：'center' 居中 | 'left_third' 左三分线（右侧留出展品空间）| 'right_third' 右三分线 | 'ots_left' 左过肩 | 'ots_right' 右过肩。 */
+    framing?: 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right' | null;
+    /** 斯坦尼康稳像阻尼（0 = 刚性绑定，0.72 = 电影稳像跟随手感，1 = 强惯性缓动）。 */
+    damping?: number | null;
+    /** Blender 物理景深开关（默认 true，自动追焦跟随/主人物）。 */
+    dof?: boolean | null;
+    /** Blender 物理景深光圈 f-stop（默认 4.0，越小虚化越强）。 */
+    fstop?: number | null;
   };
   /** 45：公共库场景参考图覆盖；UUID = 指定 04 场景，'none' = 明确不传，null/缺省 = 自动匹配当前地点。 */
   vaultSceneId?: string | null;

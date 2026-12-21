@@ -21,13 +21,14 @@ def parse_args():
     else:
         argv = []
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["create", "edit", "import", "extract_meta"], required=True)
+    p.add_argument("--mode", choices=["create", "edit", "import", "extract_meta", "rescale"], required=True)
     p.add_argument("--base-blend", default="")
     p.add_argument("--script", default="")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
     p.add_argument("--max-tris", type=int, default=100_000)
     p.add_argument("--max-tex", type=int, default=1024)
+    p.add_argument("--scale-factor", type=float, default=1.0)
     p.add_argument("--render-quad", action="store_true")
     p.add_argument("--lookdev", choices=["auto", "daylight", "golden", "blue_hour", "interior", "none"], default="auto")
     p.add_argument("--space-type", choices=["outdoor", "indoor"], default="outdoor")
@@ -150,13 +151,60 @@ def hero_focus_bounds(scene, fallback_min, fallback_max):
     return (cmin, cmax) if found else (fallback_min, fallback_max)
 
 
+def add_scale_reference_human(scene, fmin, fmax, space_type="outdoor"):
+    """在校验图里临时放一名 1.70m 真人比例参考剪影（渲染完毕立即删除，绝不写入 .blend / preview.glb）。"""
+    objs = []
+    mats = []
+    try:
+        cx = 0.5 * (fmin[0] + fmax[0])
+        cy = 0.5 * (fmin[1] + fmax[1])
+        dx = max(1.0, fmax[0] - fmin[0])
+        dy = max(1.0, fmax[1] - fmin[1])
+        floor_z = float(fmin[2])
+        # 室内放中心偏前清晰地面；室外放在建筑前广场附近
+        px = cx + (dx * 0.08 if space_type == "indoor" else 0.0)
+        py = cy - (dy * 0.14 if space_type == "indoor" else dy * 0.32)
+
+        mat = bpy.data.materials.new("__REINLAB_SCALE_HUMAN_MAT")
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf:
+            bsdf.inputs["Base Color"].default_value = (0.95, 0.42, 0.12, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.45
+        mats.append(mat)
+
+        def part(suffix, kind, loc, scale):
+            if kind == "sphere":
+                bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=0.5, location=(px + loc[0], py + loc[1], floor_z + loc[2]))
+            else:
+                bpy.ops.mesh.primitive_cylinder_add(vertices=12, radius=0.5, depth=1.0, location=(px + loc[0], py + loc[1], floor_z + loc[2]))
+            o = bpy.context.active_object
+            o.name = f"__REINLAB_SCALE_HUMAN_{suffix}"
+            o.scale = scale
+            o.data.materials.append(mat)
+            objs.append(o)
+
+        # 总高精确 1.70m（头顶 z=1.70）
+        part("LegL", "cyl", (-0.09, 0.0, 0.42), (0.11, 0.12, 0.84))
+        part("LegR", "cyl", (0.09, 0.0, 0.42), (0.11, 0.12, 0.84))
+        part("Torso", "cyl", (0.0, 0.0, 1.12), (0.36, 0.20, 0.58))
+        part("Head", "sphere", (0.0, 0.0, 1.59), (0.19, 0.21, 0.22))
+    except Exception:
+        pass
+    return objs, mats
+
+
 def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type="outdoor"):
     """用全精度场景与探测到的 EEVEE 拍一张 960x540 校验图；可选追加 4 视角供视觉自检（支持室外绕飞与室内切顶内部广角）。"""
     temp_objs = []
+    temp_mats = []
     temp_world = False
     hidden_ceil = []
     try:
         fmin, fmax = hero_focus_bounds(scene, min_b, max_b)
+        scale_objs, scale_mats = add_scale_reference_human(scene, fmin, fmax, space_type=space_type)
+        temp_objs.extend(scale_objs)
+        temp_mats.extend(scale_mats)
         cx = 0.5 * (fmin[0] + fmax[0])
         cy = 0.5 * (fmin[1] + fmax[1])
         cz = 0.5 * (fmin[2] + fmax[2])
@@ -367,6 +415,11 @@ def render_check_image(scene, min_b, max_b, out_jpg, quad_paths=None, space_type
                 pass
         for obj in temp_objs:
             bpy.data.objects.remove(obj, do_unlink=True)
+        for mat in temp_mats:
+            try:
+                bpy.data.materials.remove(mat, do_unlink=True)
+            except Exception:
+                pass
         if temp_world and scene.world and scene.world.name == "__REINLAB_CHECK_WORLD":
             w = scene.world
             scene.world = None
@@ -1134,7 +1187,37 @@ def main():
         bpy.context.scene.unit_settings.system = "METRIC"
         bpy.context.scene.unit_settings.scale_length = 1.0
 
-    if args.mode != "import":
+    if args.mode == "rescale":
+        k = float(args.scale_factor)
+        if not math.isfinite(k) or k < 0.25 or k > 4.0:
+            fail("INVALID_SCALE_FACTOR", f"缩放比例 {k} 超出允许范围（0.25–4.0）。")
+        scene = bpy.context.scene
+        _, rmin, rmax = evaluated_mesh_stats(scene)
+        hmin, _ = hero_focus_bounds(scene, rmin, rmax)
+        floor_z = float(hmin[2])
+        # 以 (0, 0, floor_z) 为基准对顶层对象等比缩放，确保地面贴地不变、父子层级不重复缩放
+        for obj in list(scene.objects):
+            if obj.parent is not None or obj.name.startswith("__REINLAB_"):
+                continue
+            obj.location = Vector((
+                obj.location.x * k,
+                obj.location.y * k,
+                floor_z + (obj.location.z - floor_z) * k,
+            ))
+            obj.scale = Vector((obj.scale.x * k, obj.scale.y * k, obj.scale.z * k))
+        # 点/聚/面光源按距离平方反比补偿能量（按 Light 数据块去重，避免共享数据块被连乘过曝）
+        seen_lights = set()
+        for obj in scene.objects:
+            if obj.type == "LIGHT" and obj.data and obj.data.type in {"POINT", "SPOT", "AREA"}:
+                if obj.data.as_pointer() in seen_lights:
+                    continue
+                seen_lights.add(obj.data.as_pointer())
+                try:
+                    obj.data.energy = float(obj.data.energy) * (k * k)
+                except Exception:
+                    pass
+        bpy.context.view_layer.update()
+    elif args.mode != "import":
         if not args.script or not os.path.exists(args.script):
             fail("SCRIPT_MISSING", "缺少建景 Python 脚本。")
         with open(args.script, "r", encoding="utf-8") as f:
@@ -1150,7 +1233,7 @@ def main():
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.scale_length = 1.0
-    apply_lookdev_preset(scene, "none" if args.mode == "import" else args.lookdev)
+    apply_lookdev_preset(scene, "none" if args.mode in ("import", "rescale") else args.lookdev)
 
     # 打包外部资源并保存全精度 .blend 原件
     try:

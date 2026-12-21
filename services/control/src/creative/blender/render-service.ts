@@ -180,6 +180,7 @@ export async function renderShotWithBlender(
       facing: number;
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
+      stripRootXY: boolean;
       kimodoGlbSrc?: string;
       mesh2motionPlan?: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] };
     }[] = [];
@@ -191,7 +192,9 @@ export async function renderShotWithBlender(
       const rgb = fallbackClothColor(member.entityId, idx);
       const normColor: [number, number, number] = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255];
 
+      const hasPath = Boolean(member.to || (Array.isArray(member.waypoints) && member.waypoints.length > 0));
       let ownsRootMotion = false;
+      let stripRootXY = false;
       let kimodoGlbSrc: string | undefined;
       let mesh2motionPlan: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] } | undefined;
       if (member.motionVaultId && deps.vaultRoot) {
@@ -199,7 +202,8 @@ export async function renderShotWithBlender(
         if (mAsset && mAsset.content.type === 'motion') {
           if (mAsset.content.motion.engine === 'kimodo') {
             const glbPath = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
-            ownsRootMotion = true;
+            ownsRootMotion = !hasPath;
+            stripRootXY = hasPath;
             kimodoGlbSrc = glbPath;
           } else if (mAsset.content.motion.engine === 'mesh2motion') {
             mesh2motionPlan = {
@@ -225,6 +229,7 @@ export async function renderShotWithBlender(
         facing: member.facing,
         pose: member.pose ?? 'stand',
         ownsRootMotion,
+        stripRootXY,
         ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
         ...(mesh2motionPlan ? { mesh2motionPlan } : {}),
       });
@@ -245,12 +250,13 @@ export async function renderShotWithBlender(
 
   if (frozen.shortCircuit) return frozen.shortCircuit;
 
-  // 1.5) 在数据库事务外拉取 Mesh2Motion 模型与动作段 GLB（命中本机缓存或按需拉取）
+  // 1.5) 在数据库事务外拉取 Mesh2Motion 模型与动作段 GLB（显式绑定 + 无绑定人物自动步态蒙皮兜底）
   const resolvedMeshByActor = new Map<
     number,
     { modelBytes: Uint8Array; animSteps: { bytes: Uint8Array; durationSec: number; speed: number }[] }
   >();
-  if (deps.mesh2motion && frozen.castEntries.some((c) => c.mesh2motionPlan)) {
+  let autoRigBundle: { modelBytes: Uint8Array; walkBytes: Uint8Array; idleBytes: Uint8Array | null } | null = null;
+  if (deps.mesh2motion) {
     const cat = await meshCatalog(deps.mesh2motion).catch(() => null);
     if (cat) {
       for (let i = 0; i < frozen.castEntries.length; i += 1) {
@@ -271,9 +277,37 @@ export async function renderShotWithBlender(
             animSteps.push({ bytes: new Uint8Array(af.bytes), durationSec: st.durationSec, speed: st.speed });
           }
         }
-        // 仅在至少拿到一段真实动作轨时启用蒙皮 GLB，否则回退人偶避免 T-pose 滑行
         if (animSteps.length > 0) {
           resolvedMeshByActor.set(i, { modelBytes: new Uint8Array(mf.bytes), animSteps });
+        }
+      }
+      const needsAutoRig = frozen.castEntries.some(
+        (c, i) => !c.kimodoGlbSrc && !resolvedMeshByActor.has(i) && c.pose !== 'sit',
+      );
+      if (needsAutoRig) {
+        const humanRig = cat.rigs.find((r) => r.rig === 'human');
+        const modelRel = humanRig?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+        const walkClip =
+          humanRig?.clips.find((a) => a.slug === 'walking' || a.slug === 'walk') ??
+          humanRig?.clips.find((a) => /walk/i.test(a.slug));
+        const idleClip =
+          humanRig?.clips.find((a) => a.slug === 'idle-subtle' || a.slug === 'idle') ??
+          humanRig?.clips.find((a) => /idle/i.test(a.slug));
+        if (modelRel && walkClip) {
+          const walkRel = walkClip.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          const idleRel = idleClip?.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          const [mf, wf, idf] = await Promise.all([
+            meshFile(deps.mesh2motion, modelRel).catch(() => null),
+            meshFile(deps.mesh2motion, walkRel).catch(() => null),
+            idleRel ? meshFile(deps.mesh2motion, idleRel).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (mf?.bytes && wf?.bytes) {
+            autoRigBundle = {
+              modelBytes: new Uint8Array(mf.bytes),
+              walkBytes: new Uint8Array(wf.bytes),
+              idleBytes: idf?.bytes ? new Uint8Array(idf.bytes) : null,
+            };
+          }
         }
       }
     }
@@ -302,6 +336,20 @@ export async function renderShotWithBlender(
         frozen.stageNavGrid,
       );
 
+      let autoModelPath = '';
+      let autoWalkPath = '';
+      let autoIdlePath = '';
+      if (autoRigBundle) {
+        autoModelPath = join(workDir, 'auto_human.glb');
+        autoWalkPath = join(workDir, 'auto_walk.glb');
+        await writeFile(autoModelPath, autoRigBundle.modelBytes);
+        await writeFile(autoWalkPath, autoRigBundle.walkBytes);
+        if (autoRigBundle.idleBytes) {
+          autoIdlePath = join(workDir, 'auto_idle.glb');
+          await writeFile(autoIdlePath, autoRigBundle.idleBytes);
+        }
+      }
+
       const specCast = [];
       for (let i = 0; i < frozen.castEntries.length; i += 1) {
         const c = frozen.castEntries[i]!;
@@ -310,7 +358,7 @@ export async function renderShotWithBlender(
           const localGlb = join(workDir, `kimodo_${i}.glb`);
           try {
             await copyFile(c.kimodoGlbSrc, localGlb);
-            motion = { kind: 'kimodo', glbPath: localGlb };
+            motion = { kind: 'kimodo', glbPath: localGlb, stripRootXY: c.stripRootXY };
           } catch {
             motion = { kind: 'mannequin' };
           }
@@ -326,6 +374,13 @@ export async function renderShotWithBlender(
             animSteps.push({ glbPath: animPath, durationSec: st.durationSec, speed: st.speed });
           }
           motion = { kind: 'glb', glbPath: localGlb, animSteps };
+        } else if (autoModelPath && c.pose !== 'sit') {
+          motion = {
+            kind: 'auto_rig',
+            glbPath: autoModelPath,
+            walkGlbPath: autoWalkPath,
+            ...(autoIdlePath ? { idleGlbPath: autoIdlePath } : {}),
+          };
         }
         specCast.push({
           name: c.name,
@@ -349,6 +404,9 @@ export async function renderShotWithBlender(
         width,
         height,
         samples: input.samples ?? (input.engine === 'cycles' ? 16 : outputMode === 'video' ? 4 : 16),
+        dof: frozen.shot.camera.dof !== false,
+        fstop: typeof frozen.shot.camera.fstop === 'number' ? frozen.shot.camera.fstop : 4.0,
+        motionBlur: outputMode === 'video',
         cameraFrames,
         cast: specCast,
       };
@@ -683,22 +741,36 @@ export async function renderShotContactSheet(
       facing: number;
       pose: 'stand' | 'sit' | 'walk';
       ownsRootMotion: boolean;
+      stripRootXY: boolean;
       kimodoGlbSrc?: string;
+      mesh2motionPlan?: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] };
     }[] = [];
     for (let idx = 0; idx < shot.cast.length; idx += 1) {
       const member = shot.cast[idx]!;
       const person = state.document.entities.find((e) => e.id === member.entityId);
       const heightM = person?.person?.body?.heightM ?? 1.68;
       const rgb = fallbackClothColor(member.entityId, idx);
+      const hasPath = Boolean(member.to || (Array.isArray(member.waypoints) && member.waypoints.length > 0));
       let ownsRootMotion = false;
+      let stripRootXY = false;
       let kimodoGlbSrc: string | undefined;
+      let mesh2motionPlan: { rig: 'human' | 'dragon'; steps: { slug: string; durationSec: number; speed: number }[] } | undefined;
       if (member.motionVaultId && deps.vaultRoot) {
         const mAsset = await getVaultAsset(client, { account: input.account, id: member.motionVaultId }).catch(() => null);
-        if (mAsset && mAsset.content.type === 'motion' && mAsset.content.motion.engine === 'kimodo') {
-          ownsRootMotion = true;
-          kimodoGlbSrc = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
-          if (member.waypoints?.length || member.to) {
-            warnings.push(`人物「${person?.name ?? member.entityId}」仍绑定 Kimodo 动作「${mAsset.name}」（自带根位移，会忽略 waypoints/to）；若需沿多拐点长距离行走，请在 save_stage 里把该人物 motionVaultId 设为 "" 或 null。`);
+        if (mAsset && mAsset.content.type === 'motion') {
+          if (mAsset.content.motion.engine === 'kimodo') {
+            ownsRootMotion = !hasPath;
+            stripRootXY = hasPath;
+            kimodoGlbSrc = join(assetDirOf(deps.vaultRoot, input.account, mAsset.id), mAsset.content.motion.entryPath);
+          } else if (mAsset.content.motion.engine === 'mesh2motion') {
+            mesh2motionPlan = {
+              rig: mAsset.content.motion.rig,
+              steps: mAsset.content.motion.steps.map((s) => ({
+                slug: s.slug,
+                durationSec: s.durationSec,
+                speed: s.speed,
+              })),
+            };
           }
         }
       }
@@ -713,7 +785,9 @@ export async function renderShotContactSheet(
         facing: member.facing,
         pose: member.pose ?? 'stand',
         ownsRootMotion,
+        stripRootXY,
         ...(kimodoGlbSrc ? { kimodoGlbSrc } : {}),
+        ...(mesh2motionPlan ? { mesh2motionPlan } : {}),
       });
     }
     return {
@@ -729,10 +803,70 @@ export async function renderShotContactSheet(
 
   const W = 640;
   const H = 360;
+  const SHEET_FPS = 12;
   const pick3 = <T>(arr: T[]): T[] => {
     if (arr.length <= 3) return arr;
     return [arr[0]!, arr[Math.floor((arr.length - 1) / 2)]!, arr[arr.length - 1]!];
   };
+
+  // 与 renderShotWithBlender 同源解析 Mesh2Motion 显式绑定与自动蒙皮
+  const resolvedMeshByActor = new Map<
+    number,
+    { modelBytes: Uint8Array; animSteps: { bytes: Uint8Array; durationSec: number; speed: number }[] }
+  >();
+  let autoRigBundle: { modelBytes: Uint8Array; walkBytes: Uint8Array; idleBytes: Uint8Array | null } | null = null;
+  if (deps.mesh2motion) {
+    const cat = await meshCatalog(deps.mesh2motion).catch(() => null);
+    if (cat) {
+      for (let i = 0; i < frozen.castEntries.length; i += 1) {
+        const plan = frozen.castEntries[i]?.mesh2motionPlan;
+        if (!plan) continue;
+        const rigInfo = cat.rigs.find((r) => r.rig === plan.rig);
+        const modelRel = rigInfo?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+        if (!rigInfo || !modelRel) continue;
+        const mf = await meshFile(deps.mesh2motion, modelRel).catch(() => null);
+        if (!mf?.bytes) continue;
+        const animSteps: { bytes: Uint8Array; durationSec: number; speed: number }[] = [];
+        for (const st of plan.steps) {
+          const clipInfo = rigInfo.clips.find((a) => a.slug === st.slug);
+          const clipRel = clipInfo?.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          if (!clipRel) continue;
+          const af = await meshFile(deps.mesh2motion, clipRel).catch(() => null);
+          if (af?.bytes) animSteps.push({ bytes: new Uint8Array(af.bytes), durationSec: st.durationSec, speed: st.speed });
+        }
+        if (animSteps.length > 0) resolvedMeshByActor.set(i, { modelBytes: new Uint8Array(mf.bytes), animSteps });
+      }
+      const needsAutoRig = frozen.castEntries.some(
+        (c, i) => !c.kimodoGlbSrc && !resolvedMeshByActor.has(i) && c.pose !== 'sit',
+      );
+      if (needsAutoRig) {
+        const humanRig = cat.rigs.find((r) => r.rig === 'human');
+        const modelRel = humanRig?.modelUrl.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+        const walkClip =
+          humanRig?.clips.find((a) => a.slug === 'walking' || a.slug === 'walk') ??
+          humanRig?.clips.find((a) => /walk/i.test(a.slug));
+        const idleClip =
+          humanRig?.clips.find((a) => a.slug === 'idle-subtle' || a.slug === 'idle') ??
+          humanRig?.clips.find((a) => /idle/i.test(a.slug));
+        if (modelRel && walkClip) {
+          const walkRel = walkClip.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          const idleRel = idleClip?.url.replace(/^\/v1\/creative\/mesh2motion\/files\//, '');
+          const [mf, wf, idf] = await Promise.all([
+            meshFile(deps.mesh2motion, modelRel).catch(() => null),
+            meshFile(deps.mesh2motion, walkRel).catch(() => null),
+            idleRel ? meshFile(deps.mesh2motion, idleRel).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (mf?.bytes && wf?.bytes) {
+            autoRigBundle = {
+              modelBytes: new Uint8Array(mf.bytes),
+              walkBytes: new Uint8Array(wf.bytes),
+              idleBytes: idf?.bytes ? new Uint8Array(idf.bytes) : null,
+            };
+          }
+        }
+      }
+    }
+  }
 
   const sheetBuf = await enqueueBlenderJob(async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'reinlab-blender-sheet-'));
@@ -749,13 +883,26 @@ export async function renderShotContactSheet(
         frozen.shot.camera,
         frozen.shot.durationSec,
         frozen.vaultCamKeys,
-        16,
+        SHEET_FPS,
         W / H,
         followEntry,
         frozen.stageObstacles,
         frozen.stageNavGrid,
       );
       const cameraFrames = pick3(fullCam);
+      let autoModelPath = '';
+      let autoWalkPath = '';
+      let autoIdlePath = '';
+      if (autoRigBundle) {
+        autoModelPath = join(workDir, 'auto_human.glb');
+        autoWalkPath = join(workDir, 'auto_walk.glb');
+        await writeFile(autoModelPath, autoRigBundle.modelBytes);
+        await writeFile(autoWalkPath, autoRigBundle.walkBytes);
+        if (autoRigBundle.idleBytes) {
+          autoIdlePath = join(workDir, 'auto_idle.glb');
+          await writeFile(autoIdlePath, autoRigBundle.idleBytes);
+        }
+      }
       const specCast = [];
       for (let i = 0; i < frozen.castEntries.length; i += 1) {
         const c = frozen.castEntries[i]!;
@@ -764,15 +911,34 @@ export async function renderShotContactSheet(
           const localGlb = join(workDir, `kimodo_${i}.glb`);
           try {
             await copyFile(c.kimodoGlbSrc, localGlb);
-            motion = { kind: 'kimodo', glbPath: localGlb };
+            motion = { kind: 'kimodo', glbPath: localGlb, stripRootXY: c.stripRootXY };
           } catch {
             motion = { kind: 'mannequin' };
           }
+        } else if (resolvedMeshByActor.has(i)) {
+          const rm = resolvedMeshByActor.get(i)!;
+          const localGlb = join(workDir, `mesh_${i}.glb`);
+          await writeFile(localGlb, rm.modelBytes);
+          const animSteps = [];
+          for (let j = 0; j < rm.animSteps.length; j += 1) {
+            const st = rm.animSteps[j]!;
+            const animPath = join(workDir, `mesh_${i}_anim_${j}.glb`);
+            await writeFile(animPath, st.bytes);
+            animSteps.push({ glbPath: animPath, durationSec: st.durationSec, speed: st.speed });
+          }
+          motion = { kind: 'glb', glbPath: localGlb, animSteps };
+        } else if (autoModelPath && c.pose !== 'sit') {
+          motion = {
+            kind: 'auto_rig',
+            glbPath: autoModelPath,
+            walkGlbPath: autoWalkPath,
+            ...(autoIdlePath ? { idleGlbPath: autoIdlePath } : {}),
+          };
         }
         const fullDoll = sampleDollFrames(
           { at: c.at, to: c.to, waypoints: c.waypoints, facing: c.facing, ownsRootMotion: c.ownsRootMotion },
           frozen.shot.durationSec,
-          16,
+          SHEET_FPS,
         );
         specCast.push({
           name: c.name,
@@ -790,10 +956,13 @@ export async function renderShotContactSheet(
           engine: 'eevee',
           output: 'video',
           stillFrame: 1,
-          fps: 16,
+          fps: SHEET_FPS,
           width: W,
           height: H,
           samples: 4,
+          dof: frozen.shot.camera.dof !== false,
+          fstop: typeof frozen.shot.camera.fstop === 'number' ? frozen.shot.camera.fstop : 4.0,
+          motionBlur: false,
           cameraFrames,
           cast: specCast,
         }),

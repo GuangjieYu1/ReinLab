@@ -391,9 +391,31 @@ function validateShotVaultBindings(shot: { cast?: Shot['cast']; camera?: Shot['c
     shot.camera?.followMode !== null &&
     shot.camera.followMode !== 'track' &&
     shot.camera.followMode !== 'look' &&
-    shot.camera.followMode !== 'chase'
+    shot.camera.followMode !== 'chase' &&
+    shot.camera.followMode !== 'lead'
   ) {
-    throw fail('INVALID_INPUT', 400, "camera.followMode 只能是 'track'、'look'、'chase' 或 null。");
+    throw fail('INVALID_INPUT', 400, "camera.followMode 只能是 'track'、'look'、'chase'、'lead' 或 null。");
+  }
+  if (
+    shot.camera?.framing !== undefined &&
+    shot.camera?.framing !== null &&
+    !['center', 'left_third', 'right_third', 'ots_left', 'ots_right'].includes(shot.camera.framing)
+  ) {
+    throw fail('INVALID_INPUT', 400, "camera.framing 只能是 'center'、'left_third'、'right_third'、'ots_left'、'ots_right' 或 null。");
+  }
+  if (
+    shot.camera?.damping !== undefined &&
+    shot.camera?.damping !== null &&
+    (!Number.isFinite(Number(shot.camera.damping)) || Number(shot.camera.damping) < 0 || Number(shot.camera.damping) > 1)
+  ) {
+    throw fail('INVALID_INPUT', 400, 'camera.damping 必须在 0 到 1 之间。');
+  }
+  if (
+    shot.camera?.fstop !== undefined &&
+    shot.camera?.fstop !== null &&
+    (!Number.isFinite(Number(shot.camera.fstop)) || Number(shot.camera.fstop) < 1.2 || Number(shot.camera.fstop) > 22)
+  ) {
+    throw fail('INVALID_INPUT', 400, 'camera.fstop 必须在 1.2 到 22 之间。');
   }
   validateOptionalUuidOrNone(shot.vaultSceneId, 'vaultSceneId');
   if (shot.sceneRefId !== undefined && shot.sceneRefId !== null) {

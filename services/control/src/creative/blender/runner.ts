@@ -43,9 +43,11 @@ export type BlenderSpaceType = 'auto' | 'indoor' | 'outdoor';
 export type ResolvedSpaceType = 'indoor' | 'outdoor';
 
 export type RunBlenderBuildInput = {
-  mode: 'create' | 'edit' | 'import';
+  mode: 'create' | 'edit' | 'import' | 'rescale';
   script?: string;
   baseBlendBytes?: Uint8Array | null;
+  /** rescale 模式等比缩放倍率（0.25–4.0）。 */
+  scaleFactor?: number;
   previewMaxBytes?: number;
   previewMaxTris?: number;
   previewMaxTex?: number;
@@ -163,15 +165,15 @@ function parseDriverResult(stdout: string): Record<string, unknown> | null {
 }
 
 export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunBlenderBuildResult> {
-  if (input.mode !== 'import') {
+  if (input.mode !== 'import' && input.mode !== 'rescale') {
     await validateBlenderScript(input.script ?? '');
   }
   const { bin, status } = await probeBlender();
   if (!bin || !status.available || !status.canBuild) {
     throw new ApiFailure('BLENDER_UNAVAILABLE', 503, status.reason || '本机未配置可用的 Blender。');
   }
-  if ((input.mode === 'edit' || input.mode === 'import') && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
-    throw new ApiFailure('BASE_BLEND_MISSING', 409, input.mode === 'import' ? '请上传有效的 .blend 原件。' : '编辑模式需要先有已发布的 Blender 原件。');
+  if ((input.mode === 'edit' || input.mode === 'import' || input.mode === 'rescale') && (!input.baseBlendBytes || input.baseBlendBytes.byteLength === 0)) {
+    throw new ApiFailure('BASE_BLEND_MISSING', 409, input.mode === 'import' ? '请上传有效的 .blend 原件。' : '该操作需要先有已发布的 Blender 原件。');
   }
   if (input.mode === 'import' && input.baseBlendBytes) {
     if (input.baseBlendBytes.byteLength > MAX_BLEND_BYTES) {
@@ -199,12 +201,12 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
     try {
       let scriptPath = '';
       const outDir = join(workDir, 'out');
-      if (input.mode !== 'import') {
+      if (input.mode !== 'import' && input.mode !== 'rescale') {
         scriptPath = join(workDir, 'user_scene.py');
         await writeFile(scriptPath, input.script ?? '', 'utf8');
       }
       let basePath = '';
-      if ((input.mode === 'edit' || input.mode === 'import') && input.baseBlendBytes) {
+      if ((input.mode === 'edit' || input.mode === 'import' || input.mode === 'rescale') && input.baseBlendBytes) {
         basePath = join(workDir, 'base.blend');
         await writeFile(basePath, input.baseBlendBytes);
       }
@@ -228,9 +230,10 @@ export async function runBlenderBuild(input: RunBlenderBuildInput): Promise<RunB
           '--max-tex',
           String(maxTex),
           '--lookdev',
-          input.lookdev ?? (input.mode === 'import' ? 'none' : 'auto'),
+          input.lookdev ?? (input.mode === 'import' || input.mode === 'rescale' ? 'none' : 'auto'),
           '--space-type',
           input.spaceType ?? 'outdoor',
+          ...(input.mode === 'rescale' && typeof input.scaleFactor === 'number' ? ['--scale-factor', String(input.scaleFactor)] : []),
           ...(input.renderQuad ? ['--render-quad'] : []),
         ],
         workDir,

@@ -630,6 +630,7 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
                   if (onNavigate) onNavigate({ face: 'video', placeId: pid });
                   else setFace('video');
                 }}
+                onSaveStyle={v => send([{ op: 'world.set', patch: { artStyle: v || null } }])}
                 onReload={() => reload()}
               />
             </div>

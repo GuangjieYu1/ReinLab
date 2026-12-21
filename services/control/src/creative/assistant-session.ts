@@ -160,7 +160,7 @@ const ROLE_PROMPT: Record<CreativeRole, string> = {
 - 查看某地点的实景参考图或检查群研采景进度时，直接调 inspect_place_refs（直读原图几秒出建筑结构/材质拆解），不要用慢速全页 look 去翻参考墙或轮询采景。
 - 作者说「撤销」时说明回复下的撤销会整轮撤回；不要自己编撤销结果。
 - 共创节奏与成本直觉（由你自主判断，不设死板步骤）：手上的工具天然有成本阶梯——文字/设定/小说（零费秒出）→ 单张画风/概念试画（generate_concept_preview，约 ¥0.2–0.3）与人物立绘（generate_portrait）→ Blender 3D 建景与零费预演 → Seedance 视频出片（¥2.5–5+）。作者抛来新脑洞（如剧情转折、奇幻画面）或吐槽画风不对时，优先用最轻的方式先对焦（比如先写一段小说描写、或顺手提议出一张低成本试画看感觉，满意后再顺势往建景和拍视频推进）；回复里可用 ![画面说明](photo:<fileId>) 把刚生成的试画直接贴出来给作者看。任何拿不准的地方（想要什么画风、情绪、视角，或要不要进入下一步花钱），直接自然地问作者，不要替作者硬拍板。
-- 3D 空间走位、运镜套用与视觉自检（按需自由组合）：要排 3D 走位与机位时，直接调 read_stage_space（会给出带米制网格的切顶俯视平面图、畅通走廊坐标、刚体障碍与地标），不要用慢速全页 look 去翻 3D 场景。排长距离绕障走位时在 save_stage 里写 cast[].waypoints（支持纯坐标 [x,0,z]，也支持带看展停顿的对象 { at:[x,0,z], lookAt:[展品x,1.4,展品z], pauseSec:1.2 } 让主角走到每个展点停下转头看展品）或设 autoAvoid=true，并配 camera.followMode="chase"（拐弯与看展同步跟拍，机位高度优先自然人眼电影感 eye.y≈1.55–1.75m、target.y≈1.35–1.45m，不要动辄拉到 2.5m 以上监控式俯拍）；更新已有镜头时保留原中文 action 描述（不改就别传 action）。套用 04 拆解镜头用 retarget_reference_shot；改完用 preview_shot_frames 零费快渲三帧自检（一般 1–3 轮微调即可收口，不要陷入几十轮重复微调），满意后再重录 3D 预演。`,
+- 3D 空间走位、比例尺、电影运镜与视觉自检（按需自由组合）：排 3D 走位与机位时直接调 read_stage_space（含切顶俯视平面图、走廊坐标、层高与人高比例）；若展厅模型层高明显偏矮（如 1.68m 人物占总高近半），可先调零费 blender_rescale_scene(placeName, targetHeightM) 一键拉正建筑比例尺并同步校准镜头。排长走位在 save_stage 写 cast[].waypoints（支持 { at:[x,0,z], lookAt:[展品x,1.4,展品z], pauseSec:1.2 } 让主角预判转头停驻看展）或 autoAvoid=true；机位支持 followMode="chase"（背后斯坦尼康稳像拐弯跟拍）或 "lead"（斜前方倒退前引拍正脸神态），可配 framing="left_third"|"right_third"|"ots_left"|"ots_right" 做三分线留白/过肩构图，并自带物理景深追焦（机位高度优先自然人眼 eye.y≈1.52–1.72m）；更新已有镜头时保留原中文 action 描述。套用 04 拆解镜头用 retarget_reference_shot；改完用 preview_shot_frames 零费快渲三帧自检，满意后再重录 3D 预演。`,
 };
 
 const TOOLS_WEB: ToolDef[] = [
@@ -301,7 +301,7 @@ const TOOL_LABEL: Record<string, string> = {
   list_assets: '列素材', delete_asset: '删素材',
   vault_browse: '查公共素材', vault_import_model: '导入 CC0 模型', vault_pull_video: '拉参考视频',
   vault_quote_and_bind: '引用并绑定', kimodo_synthesize: '本机合成动作',
-  blender_build_scene: 'Blender 建景', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', swarm_custom_research: '立定制契约群研', inspect_place_refs: '看实景参考',
+  blender_build_scene: 'Blender 建景', blender_rescale_scene: '校准 3D 比例尺', blender_render_preview: 'Blender 渲染预演', scout_real_location: '派群研采景', swarm_custom_research: '立定制契约群研', inspect_place_refs: '看实景参考',
   record_scene_previews: '录本场预演', cut_scene: '拼成片',
   vault_decompose_video: '拆解视频', generate_concept_preview: '概念试画', generate_portrait: '出立绘', vault_turnaround: '出三视图', generate_take: '镜头出片',
 };
@@ -891,7 +891,11 @@ const TOOL_SAVE_STAGE: ToolDef = {
                 vaultCameraId: { type: 'string', description: '公共库运镜 vaultId；传 "" 或 "none" 解绑' },
                 followEntityId: { type: 'string', description: '镜头跟随的人物 entityId；传 "" 解绑' },
                 followName: { type: 'string', description: '镜头跟随的人物名（没给 followEntityId 时按名字解析）' },
-                followMode: { type: 'string', description: 'track = 跟拍平移（默认）；look = 定点摇镜盯人；chase = 拐弯跟拍（随人物转弯与看展平滑跟随）；传 "" 清除' },
+                followMode: { type: 'string', description: 'track = 跟拍平移；look = 定点摇镜盯人；chase = 背后斯坦尼康拐弯跟拍；lead = 斜前方倒退前引拍正脸；传 "" 清除' },
+                framing: { type: 'string', description: '商业影视构图偏移：center 居中 | left_third 左三分线（右侧留展品）| right_third 右三分线 | ots_left 左过肩 | ots_right 右过肩；传 "" 清除' },
+                damping: { type: 'number', description: '斯坦尼康稳像阻尼 0–1（默认 chase/lead 为 0.72，越接近 1 越柔滑）' },
+                dof: { type: 'boolean', description: 'Blender 物理景深自动追焦开关（默认 true）' },
+                fstop: { type: 'number', description: '物理景深光圈 f-stop（1.2–22，默认 4.0，越小背景虚化越强）' },
               },
               additionalProperties: false,
             },
@@ -1128,6 +1132,22 @@ const TOOLS_COMPANION_VAULT: ToolDef[] = [
         mode: { type: 'string', enum: ['create', 'edit'], description: '手写 script 时有效：create 新建；edit 增量修改' },
         expectedVersion: { type: 'number', description: '可选：乐观锁期望版本号' },
         script: { type: 'string', description: '可选：直接提供的纯 bpy/bmesh Python 脚本；不填则自动委托专用建景大模型生成' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blender_rescale_scene',
+    description:
+      '零费：按真实物理尺度等比校准已有 Blender 3D 场景的层高与体量（不重建几何，约 10–20 秒完成），自动重烘 navGrid 走廊、更新网页低模 preview.glb，并同步等比对齐该地点所有镜头的水平走位与机位（同时保留人眼机位高度）。适用于人物在展厅里显得顶到天花板或比例偏小时一键拉正建筑尺度。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        placeId: { type: 'string', description: '地点 id 或地点名（不填默认当前左画布选中地点）' },
+        placeName: { type: 'string', description: '按地点名查找地点' },
+        targetHeightM: { type: 'number', description: '目标建筑总高度（米，例如博物馆主展厅 5.8–6.8）' },
+        scaleFactor: { type: 'number', description: '或直接指定等比倍率（0.25–4.0，例如 1.4）' },
+        rescaleShots: { type: 'boolean', description: '是否同步等比校准该地点所有镜头的走位与机位（默认 true）' },
       },
       additionalProperties: false,
     },
@@ -2555,6 +2575,7 @@ export async function runTool(
     case 'vault_quote_and_bind':
     case 'kimodo_synthesize':
     case 'blender_build_scene':
+    case 'blender_rescale_scene':
     case 'blender_render_preview':
     case 'scout_real_location':
     case 'swarm_custom_research':
@@ -3111,6 +3132,7 @@ export const CREATIVE_TOOL_TIMEOUTS: Record<string, number> = {
   vault_quote_and_bind: 90_000,
   kimodo_synthesize: 600_000,
   blender_build_scene: 360_000,
+  blender_rescale_scene: 240_000,
   blender_render_preview: 360_000,
   scout_real_location: 60_000,
   swarm_custom_research: 60_000,

@@ -11,7 +11,7 @@ import sys
 import traceback
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 
 def parse_args():
@@ -55,21 +55,36 @@ def make_material(name, rgb, roughness=0.45):
     return mat
 
 
+def set_smooth(obj):
+    if obj and obj.type == "MESH" and obj.data:
+        try:
+            for poly in obj.data.polygons:
+                poly.use_smooth = True
+        except Exception:
+            pass
+
+
 def build_mannequin(scene, name, height_m, rgb, pose="stand"):
-    """干净的人体比例人偶（立绘衣色 + 肤色头手 + 深色鞋），带行走摆臂支持。"""
+    """14 关节电影预演关节人偶（分节骨盆/脊柱/胸廓风衣/头颈发型/双节膝肘四肢），支持速度耦合步态与独立预判转头 LookAt。"""
     root = bpy.data.objects.new(f"__RL_CAST_{name}", None)
     scene.collection.objects.link(root)
 
     s = max(0.8, min(2.4, float(height_m))) / 1.70
-    cloth_mat = make_material(f"__RL_CLOTH_{name}", rgb, 0.55)
-    skin_mat = make_material(f"__RL_SKIN_{name}", (0.87, 0.74, 0.65), 0.50)
-    dark_mat = make_material(f"__RL_PANT_{name}", (0.14, 0.16, 0.20), 0.65)
+    cloth_mat = make_material(f"__RL_CLOTH_{name}", rgb, 0.52)
+    coat_dark = (max(0.04, rgb[0] * 0.72), max(0.04, rgb[1] * 0.72), max(0.04, rgb[2] * 0.72))
+    coat_mat = make_material(f"__RL_COAT_{name}", coat_dark, 0.58)
+    skin_mat = make_material(f"__RL_SKIN_{name}", (0.88, 0.75, 0.65), 0.48)
+    hair_mat = make_material(f"__RL_HAIR_{name}", (0.10, 0.09, 0.11), 0.55)
+    dark_mat = make_material(f"__RL_PANT_{name}", (0.14, 0.16, 0.21), 0.62)
+    shoe_mat = make_material(f"__RL_SHOE_{name}", (0.09, 0.09, 0.10), 0.45)
 
-    def add_part(pname, kind, loc, scale, mat, parent=root):
+    def add_mesh(pname, kind, loc, scale, mat, parent, rot=(0.0, 0.0, 0.0)):
         if kind == "sphere":
-            bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=0.5, location=(0, 0, 0))
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=18, ring_count=12, radius=0.5, location=(0, 0, 0))
         elif kind == "cyl":
-            bpy.ops.mesh.primitive_cylinder_add(vertices=16, radius=0.5, depth=1.0, location=(0, 0, 0))
+            bpy.ops.mesh.primitive_cylinder_add(vertices=18, radius=0.5, depth=1.0, location=(0, 0, 0))
+        elif kind == "cone":
+            bpy.ops.mesh.primitive_cone_add(vertices=18, radius1=0.5, radius2=0.38, depth=1.0, location=(0, 0, 0))
         else:
             bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
         obj = bpy.context.active_object
@@ -77,36 +92,69 @@ def build_mannequin(scene, name, height_m, rgb, pose="stand"):
         obj.parent = parent
         obj.location = (loc[0] * s, loc[1] * s, loc[2] * s)
         obj.scale = (scale[0] * s, scale[1] * s, scale[2] * s)
+        obj.rotation_euler = rot
         obj.data.materials.append(mat)
+        set_smooth(obj)
         return obj
 
-    sit_drop = -0.36 if pose == "sit" else 0.0
-    # 躯干（风衣/上衣）
-    add_part("Torso", "cyl", (0, 0, 1.15 + sit_drop), (0.36, 0.22, 0.58), cloth_mat)
-    # 下摆/大衣下段
-    add_part("Coat", "cyl", (0, 0, 0.76 + sit_drop), (0.38, 0.24, 0.34), cloth_mat)
-    # 头 + 颈
-    add_part("Head", "sphere", (0, 0, 1.58 + sit_drop), (0.20, 0.22, 0.24), skin_mat)
-    # 腿 + 臂（父在关节空物体以便行走时自然摆动）
-    limbs = {}
+    def add_joint(jname, loc, parent):
+        j = bpy.data.objects.new(f"__RL_{name}_{jname}", None)
+        j.parent = parent
+        j.location = (loc[0] * s, loc[1] * s, loc[2] * s)
+        scene.collection.objects.link(j)
+        return j
+
+    sit_drop = -0.38 if pose == "sit" else 0.0
+    pelvis = add_joint("Pelvis", (0.0, 0.0, 0.90 + sit_drop), root)
+    add_mesh("PelvisMesh", "sphere", (0.0, 0.0, 0.0), (0.31, 0.20, 0.18), dark_mat, pelvis)
+    # 风衣下摆（挂骨盆，随步伐微摆）
+    add_mesh("CoatHem", "cone", (0.0, 0.0, -0.15), (0.39, 0.25, 0.34), coat_mat, pelvis)
+
+    # 脊柱与胸廓（独立接收 torsoTwistDeg 与呼吸微动）
+    spine = add_joint("Spine", (0.0, 0.0, 0.08), pelvis)
+    add_mesh("Waist", "cyl", (0.0, 0.0, 0.10), (0.28, 0.19, 0.22), cloth_mat, spine)
+    add_mesh("Chest", "sphere", (0.0, 0.01, 0.30), (0.38, 0.23, 0.34), cloth_mat, spine)
+    add_mesh("Collar", "cyl", (0.0, 0.0, 0.46), (0.16, 0.15, 0.07), coat_mat, spine)
+
+    # 颈与头（独立接收 headYawDeg / headPitchDeg 预判看展）
+    neck = add_joint("Neck", (0.0, 0.01, 0.49), spine)
+    add_mesh("NeckCyl", "cyl", (0.0, 0.0, 0.05), (0.105, 0.105, 0.11), skin_mat, neck)
+    head = add_joint("HeadJoint", (0.0, 0.0, 0.11), neck)
+    add_mesh("Cranium", "sphere", (0.0, 0.01, 0.08), (0.175, 0.205, 0.225), skin_mat, head)
+    # 发型廓形（后脑与头顶深色短发/长发感，让正背面一眼可辨）
+    add_mesh("HairCap", "sphere", (0.0, -0.025, 0.105), (0.188, 0.210, 0.205), hair_mat, head)
+    add_mesh("HairBack", "sphere", (0.0, -0.075, 0.03), (0.155, 0.11, 0.17), hair_mat, head)
+    # 鼻梁前向微凸（Blender +Y 为正面）
+    add_mesh("Nose", "sphere", (0.0, 0.105, 0.065), (0.032, 0.042, 0.040), skin_mat, head)
+
+    joints = {"pelvis": pelvis, "spine": spine, "neck": neck, "head": head}
     for side, sx in (("L", -1.0), ("R", 1.0)):
-        hip = bpy.data.objects.new(f"__RL_{name}_Hip{side}", None)
-        hip.parent = root
-        hip.location = (sx * 0.10 * s, 0, (0.82 + sit_drop) * s)
-        scene.collection.objects.link(hip)
-        add_part(f"Leg{side}", "cyl", (0, 0, -0.40), (0.12, 0.13, 0.80), dark_mat, parent=hip)
+        # 髋 -> 大腿 -> 膝 -> 小腿 + 鞋
+        hip = add_joint(f"Hip{side}", (sx * 0.095, 0.0, -0.03), pelvis)
+        add_mesh(f"Thigh{side}", "cyl", (0.0, 0.0, -0.21), (0.135, 0.145, 0.42), dark_mat, hip)
+        add_mesh(f"KneeCap{side}", "sphere", (0.0, 0.0, -0.42), (0.115, 0.12, 0.115), dark_mat, hip)
+        knee = add_joint(f"Knee{side}", (0.0, 0.0, -0.42), hip)
+        add_mesh(f"Shin{side}", "cyl", (0.0, 0.0, -0.20), (0.105, 0.115, 0.40), dark_mat, knee)
+        add_mesh(f"Shoe{side}", "sphere", (0.0, 0.045, -0.415), (0.10, 0.23, 0.085), shoe_mat, knee)
         if pose == "sit":
-            hip.rotation_euler = (math.radians(82), 0, 0)
-        limbs[f"leg_{side}"] = hip
+            hip.rotation_euler = (math.radians(86), 0.0, 0.0)
+            knee.rotation_euler = (math.radians(-84), 0.0, 0.0)
+        joints[f"hip_{side}"] = hip
+        joints[f"knee_{side}"] = knee
 
-        sh = bpy.data.objects.new(f"__RL_{name}_Sh{side}", None)
-        sh.parent = root
-        sh.location = (sx * 0.23 * s, 0, (1.36 + sit_drop) * s)
-        scene.collection.objects.link(sh)
-        add_part(f"Arm{side}", "cyl", (0, 0, -0.28), (0.09, 0.09, 0.56), cloth_mat, parent=sh)
-        limbs[f"arm_{side}"] = sh
+        # 肩 -> 上臂 -> 肘 -> 前臂 + 手
+        sh = add_joint(f"Sh{side}", (sx * 0.215, 0.0, 0.40), spine)
+        add_mesh(f"Deltoid{side}", "sphere", (0.0, 0.0, -0.01), (0.115, 0.115, 0.115), cloth_mat, sh)
+        add_mesh(f"UpperArm{side}", "cyl", (0.0, 0.0, -0.15), (0.092, 0.095, 0.29), cloth_mat, sh)
+        elbow = add_joint(f"Elbow{side}", (0.0, 0.0, -0.29), sh)
+        add_mesh(f"ElbowBall{side}", "sphere", (0.0, 0.0, 0.0), (0.082, 0.082, 0.082), cloth_mat, elbow)
+        add_mesh(f"ForeArm{side}", "cyl", (0.0, 0.0, -0.135), (0.078, 0.080, 0.26), cloth_mat, elbow)
+        add_mesh(f"Hand{side}", "sphere", (0.0, 0.01, -0.28), (0.068, 0.085, 0.095), skin_mat, elbow)
+        elbow.rotation_euler = (math.radians(14), 0.0, 0.0)
+        joints[f"sh_{side}"] = sh
+        joints[f"elbow_{side}"] = elbow
 
-    return root, limbs
+    return root, joints, s, (0.90 + sit_drop) * s
 
 
 def rescale_new_actions(before_actions, total_frames):
@@ -142,10 +190,97 @@ def rescale_new_actions(before_actions, total_frames):
         fc.update()
 
 
-def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
+def iter_action_fcurves(act):
+    fcs = getattr(act, "fcurves", None)
+    if fcs is not None:
+        return list(fcs)
+    out = []
+    if hasattr(act, "layers"):
+        for layer in act.layers:
+            for strip in getattr(layer, "strips", []):
+                for bag in getattr(strip, "channelbags", []):
+                    out.extend(getattr(bag, "fcurves", []))
+    return out
+
+
+def strip_kimodo_root_xy(top_nodes):
+    """仅剥离 Kimodo 顶层根节点的水平 (X, Y) 物体位移动画，绝不误伤子关节局部位置，保留竖直 Z 起伏与所有关节旋转。"""
+    for node in top_nodes:
+        ad = getattr(node, "animation_data", None)
+        act = ad.action if ad else None
+        if not act:
+            continue
+        for fc in iter_action_fcurves(act):
+            if fc.data_path == "location" and fc.array_index in (0, 1):
+                if not fc.keyframe_points:
+                    continue
+                v0 = fc.keyframe_points[0].co.y
+                for kp in fc.keyframe_points:
+                    kp.co.y = v0
+                    kp.handle_left.y = v0
+                    kp.handle_right.y = v0
+                fc.update()
+
+
+def strip_armature_root_xy(act, arm_obj):
+    """仅剥离蒙皮骨架根骨骼的水平（世界 X/Y）位移，按骨骼 rest 矩阵把位移投回骨骼局部空间，精准保留竖直 Z 起伏且不伤子骨。"""
+    if not act or not arm_obj or arm_obj.type != "ARMATURE":
+        return
+    fcs = iter_action_fcurves(act)
+    # 按 pose.bones["name"].location 分组，只处理最顶层带位移动画的根骨
+    by_bone = {}
+    for fc in fcs:
+        m = re.match(r'^pose\.bones\["(.+)"\]\.location$', fc.data_path)
+        if not m:
+            continue
+        bname = m.group(1)
+        by_bone.setdefault(bname, {})[fc.array_index] = fc
+    if not by_bone:
+        return
+    # 挑深度最浅的动画根骨（parent is None 或祖先深度最小）
+    def bone_depth(bname):
+        b = arm_obj.data.bones.get(bname)
+        d = 0
+        while b and b.parent:
+            d += 1
+            b = b.parent
+        return d
+    root_bname = min(by_bone.keys(), key=bone_depth)
+    axis_fcs = by_bone[root_bname]
+    if not all(ax in axis_fcs for ax in (0, 1, 2)):
+        return
+    bone = arm_obj.data.bones.get(root_bname)
+    if not bone:
+        return
+    # 骨骼局部 -> 骨架世界（Z-up）旋转阵（忽略平移，仅做方向投影）
+    rot_to_world = (arm_obj.matrix_world.to_3x3() @ bone.matrix_local.to_3x3()).normalized()
+    rot_to_local = rot_to_world.inverted()
+    f0, f1, f2 = axis_fcs[0], axis_fcs[1], axis_fcs[2]
+    n_kps = min(len(f0.keyframe_points), len(f1.keyframe_points), len(f2.keyframe_points))
+    if n_kps < 2:
+        return
+    v0 = Vector((f0.keyframe_points[0].co.y, f1.keyframe_points[0].co.y, f2.keyframe_points[0].co.y))
+    for k in range(n_kps):
+        vk = Vector((f0.keyframe_points[k].co.y, f1.keyframe_points[k].co.y, f2.keyframe_points[k].co.y))
+        dw = rot_to_world @ (vk - v0)
+        # 清掉世界水平 (dw.x, dw.y)，保留竖直步态起伏 dw.z
+        v_clean = v0 + (rot_to_local @ Vector((0.0, 0.0, dw.z)))
+        for ax, fc in ((0, f0), (1, f1), (2, f2)):
+            kp = fc.keyframe_points[k]
+            delta = v_clean[ax] - kp.co.y
+            kp.co.y = v_clean[ax]
+            kp.handle_left.y += delta
+            kp.handle_right.y += delta
+    f0.update()
+    f1.update()
+    f2.update()
+
+
+def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames, strip_root_xy=False):
     """
     PRD 51 §3：导入 Kimodo SOMA/G1 GLB（节点父子树动画，无 mesh/skin），
     自动校正高度、扣首帧水平根位移并落地 Z=0，按镜头时长重映射关键帧，给所有关节与骨段生成可见躯干/肢体网格。
+    当 strip_root_xy=True 时仅剥离顶层根节点水平位移，让真实动作自然叠加在防穿模 waypoints 走位上。
     """
     before = set(scene.objects)
     before_actions = set(bpy.data.actions)
@@ -158,6 +293,8 @@ def build_kimodo_rig(scene, name, glb_path, height_m, rgb, total_frames):
     # 找顶层导入节点
     imp_set = set(imported)
     top_nodes = [o for o in imported if o.parent not in imp_set]
+    if strip_root_xy:
+        strip_kimodo_root_xy(top_nodes)
 
     # 在第 1 帧评估静止/首帧关节世界坐标，计算高度、最低脚底 Z 与左右关节朝向校准
     scene.frame_set(1)
@@ -284,17 +421,17 @@ def build_skinned_glb_rig(scene, name, glb_path, height_m, rgb, total_frames, fp
             else:
                 track = ad.nla_tracks.new()
                 track.name = f"__RL_M2M_{name}"
-                cursor = 1.0
+                cursor = 1
                 for act, st in loaded_steps:
-                    span_f = max(2.0, float(st.get("durationSec", 1.5)) * float(fps))
-                    strip = track.strips.new(act.name, int(round(cursor)), act)
+                    step_f = max(2, int(round(float(st.get("durationSec", 1.5)) * float(fps))))
+                    strip = track.strips.new(act.name, cursor, act)
                     if hasattr(strip, "action_slot") and getattr(act, "slots", None):
                         strip.action_slot = act.slots[0]
-                    orig_len = max(1.0, strip.action_frame_end - strip.action_frame_start)
+                    orig_len = max(1.0, float(strip.action_frame_end - strip.action_frame_start))
                     spd = max(0.1, float(st.get("speed", 1.0)))
-                    strip.scale = max(0.05, (span_f / orig_len) / spd)
-                    strip.frame_end = cursor + span_f
-                    cursor += span_f
+                    strip.scale = max(0.05, (float(step_f) / orig_len) / spd)
+                    strip.frame_end = float(cursor + step_f)
+                    cursor += step_f
         else:
             # 指定了动作段但无有效动作轨：清理模型并回退到人偶避免静态 T-pose 滑行
             for o in imported:
@@ -333,6 +470,199 @@ def build_skinned_glb_rig(scene, name, glb_path, height_m, rgb, total_frames, fp
         if o.type == "MESH" and not o.data.materials:
             o.data.materials.append(cloth_mat)
     return outer_root
+
+
+def build_auto_locomotion_rig(scene, name, glb_path, walk_glb_path, idle_glb_path, height_m, rgb, doll_frames, fps):
+    """
+    自动将 Mesh2Motion 真实蒙皮人形（human/model.glb）按双轨 NLA（底层全时长 idle + 上层 walk 区间交叉淡入淡出）驱动，
+    绝不出现首帧或切点回落 T-pose，并精确剥离根骨水平位移保留竖直步态起伏。
+    """
+    if not doll_frames:
+        return None
+    before = set(scene.objects)
+    bpy.ops.import_scene.gltf(filepath=glb_path)
+    imported = [o for o in scene.objects if o not in before]
+    if not imported:
+        return None
+    target_arm = next((o for o in imported if o.type == "ARMATURE"), None)
+    if not target_arm:
+        for o in imported:
+            bpy.data.objects.remove(o, do_unlink=True)
+        return None
+
+    def load_clip_action(apath):
+        if not apath or not os.path.exists(apath):
+            return None
+        b_objs = set(scene.objects)
+        b_acts = set(bpy.data.actions)
+        try:
+            bpy.ops.import_scene.gltf(filepath=apath)
+        except Exception:
+            return None
+        new_acts = [a for a in bpy.data.actions if a not in b_acts]
+        for tmp_o in [o for o in scene.objects if o not in b_objs]:
+            bpy.data.objects.remove(tmp_o, do_unlink=True)
+        if not new_acts:
+            return None
+        strip_armature_root_xy(new_acts[0], target_arm)
+        return new_acts[0]
+
+    walk_act = load_clip_action(walk_glb_path)
+    idle_act = load_clip_action(idle_glb_path) or walk_act
+    if not walk_act and not idle_act:
+        for o in imported:
+            bpy.data.objects.remove(o, do_unlink=True)
+        return None
+    walk_act = walk_act or idle_act
+
+    # 双轨 NLA：底层铺满全镜头 idle（永远兜底，杜绝 T-pose），上层只在 walking 区间叠放 walk 并平滑交叉淡入淡出
+    ad = target_arm.animation_data_create()
+    n_frames = len(doll_frames)
+    base_scale = float(fps) / 24.0
+
+    idle_track = ad.nla_tracks.new()
+    idle_track.name = f"__RL_IDLE_{name}"
+    idle_strip = idle_track.strips.new(idle_act.name, 1, idle_act)
+    if hasattr(idle_strip, "action_slot") and getattr(idle_act, "slots", None):
+        idle_strip.action_slot = idle_act.slots[0]
+    idle_orig = max(1.0, float(idle_strip.action_frame_end - idle_strip.action_frame_start))
+    idle_strip.scale = max(0.2, base_scale)
+    idle_strip.repeat = max(1.0, (float(n_frames) + 2.0) / max(1.0, idle_orig * idle_strip.scale))
+    idle_strip.frame_end = float(n_frames + 1)
+    idle_strip.blend_in = 0.0
+    idle_strip.blend_out = 0.0
+
+    walk_runs = []
+    i = 0
+    while i < n_frames:
+        if not bool(doll_frames[i].get("walking")):
+            i += 1
+            continue
+        j = i + 1
+        while j < n_frames and bool(doll_frames[j].get("walking")):
+            j += 1
+        avg_spd = sum(float(doll_frames[k].get("speedMps", 1.0)) for k in range(i, j)) / max(1, j - i)
+        walk_runs.append((i + 1, j, avg_spd))
+        i = j
+
+    if walk_runs:
+        walk_track = ad.nla_tracks.new()
+        walk_track.name = f"__RL_WALK_{name}"
+        for f_start, f_end, avg_spd in walk_runs:
+            span = max(1, f_end - f_start + 1)
+            strip = walk_track.strips.new(walk_act.name, int(f_start), walk_act)
+            if hasattr(strip, "action_slot") and getattr(walk_act, "slots", None):
+                strip.action_slot = walk_act.slots[0]
+            orig_len = max(1.0, float(strip.action_frame_end - strip.action_frame_start))
+            spd_factor = max(0.55, min(1.8, avg_spd / 1.15))
+            strip.scale = max(0.2, base_scale / spd_factor)
+            cycle_len = max(1.0, orig_len * strip.scale)
+            strip.repeat = max(1.0, float(span) / cycle_len)
+            strip.frame_end = float(f_start + span)
+            # 首帧/末帧不淡出（保持与底层完整姿态），只在镜头内部的走↔停过渡做 3 帧柔和 cross-fade
+            strip.blend_in = 0.0 if f_start <= 1 else min(3.0, span * 0.25)
+            strip.blend_out = 0.0 if f_end >= n_frames else min(3.0, span * 0.25)
+
+    imp_set = set(imported)
+    top_nodes = [o for o in imported if o.parent not in imp_set]
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+
+    min_z, max_z = float("inf"), float("-inf")
+    for o in imported:
+        if o.type == "MESH":
+            for corner in o.bound_box:
+                w = o.matrix_world @ Vector(corner)
+                if w.z < min_z: min_z = w.z
+                if w.z > max_z: max_z = w.z
+    raw_h = (max_z - min_z) if max_z > min_z else 1.70
+    scale_k = float(height_m) / raw_h if raw_h > 0.2 else 1.0
+
+    outer_root = bpy.data.objects.new(f"__RL_AUTORIG_OUTER_{name}", None)
+    scene.collection.objects.link(outer_root)
+    norm_root = bpy.data.objects.new(f"__RL_AUTORIG_NORM_{name}", None)
+    norm_root.parent = outer_root
+    norm_root.rotation_euler = (0.0, 0.0, math.pi)
+    norm_root.scale = (scale_k, scale_k, scale_k)
+    norm_root.location = (0.0, 0.0, -min_z * scale_k if math.isfinite(min_z) else 0.0)
+    scene.collection.objects.link(norm_root)
+
+    cloth_mat = make_material(f"__RL_ACLOTH_{name}", rgb, 0.56)
+    for top in top_nodes:
+        top.parent = norm_root
+    for o in imported:
+        if o.type == "MESH":
+            set_smooth(o)
+            # 替换 Mesh2Motion 默认解剖肌理贴图为统一角色衣色哑光材质，电影预演观感更干净自然
+            o.data.materials.clear()
+            o.data.materials.append(cloth_mat)
+    bpy.context.view_layer.update()
+    return outer_root, target_arm
+
+
+def apply_armature_head_lookat(arm_obj, doll_frames):
+    """在蒙皮骨架上叠加一条 COMBINE 模式四元数 NLA 轨，按骨骼 rest 矩阵把世界偏航/俯仰精确映射到头/颈局部四元数，兼容行走动画。"""
+    if not arm_obj or arm_obj.type != "ARMATURE" or not arm_obj.pose or not doll_frames:
+        return
+    head_pb = None
+    neck_pb = None
+    for pb in arm_obj.pose.bones:
+        low = pb.name.lower()
+        if "head" in low and head_pb is None:
+            head_pb = pb
+        elif "neck" in low and neck_pb is None:
+            neck_pb = pb
+    if head_pb is None and neck_pb is None:
+        return
+    has_look = any(abs(float(df.get("headYawDeg", 0))) > 1.0 or abs(float(df.get("headPitchDeg", 0))) > 1.0 for df in doll_frames)
+    if not has_look:
+        return
+    try:
+        bpy.context.view_layer.update()
+        # 计算每个骨骼局部空间中对应的角色世界轴（角色面朝 Blender +Y，右=+X，上=+Z）
+        def bone_axes(pb):
+            world_m = (arm_obj.matrix_world.to_3x3() @ pb.bone.matrix_local.to_3x3()).normalized()
+            inv_m = world_m.inverted()
+            yaw_axis = (inv_m @ Vector((0.0, 0.0, 1.0))).normalized()
+            pitch_axis = (inv_m @ Vector((1.0, 0.0, 0.0))).normalized()
+            return yaw_axis, pitch_axis
+
+        axes_map = {}
+        for pb in (neck_pb, head_pb):
+            if pb:
+                pb.rotation_mode = "QUATERNION"
+                axes_map[pb.name] = bone_axes(pb)
+
+        ad = arm_obj.animation_data_create()
+        look_act = bpy.data.actions.new(f"__RL_LOOKAT_{arm_obj.name}")
+        prev_action = ad.action
+        ad.action = look_act
+        for i, df in enumerate(doll_frames):
+            f_no = i + 1
+            hy = math.radians(float(df.get("headYawDeg", 0.0)))
+            hp = math.radians(float(df.get("headPitchDeg", 0.0)))
+            pairs = []
+            if neck_pb and head_pb:
+                pairs = [(neck_pb, 0.35), (head_pb, 0.65)]
+            elif head_pb:
+                pairs = [(head_pb, 1.0)]
+            elif neck_pb:
+                pairs = [(neck_pb, 1.0)]
+            for pb, w in pairs:
+                y_ax, p_ax = axes_map[pb.name]
+                # 右转=-hy 绕世界+Z；抬头=+hp 绕世界+X
+                q = Quaternion(y_ax, -hy * w) @ Quaternion(p_ax, hp * w)
+                pb.rotation_quaternion = q
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=f_no)
+        ad.action = prev_action
+        look_track = ad.nla_tracks.new()
+        look_track.name = f"__RL_LOOKAT_TRK_{arm_obj.name}"
+        st = look_track.strips.new(look_act.name, 1, look_act)
+        if hasattr(st, "action_slot") and getattr(look_act, "slots", None):
+            st.action_slot = look_act.slots[0]
+        st.blend_type = "COMBINE"
+    except Exception:
+        pass
 
 
 def main():
@@ -385,6 +715,11 @@ def main():
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
 
+    use_dof = bool(spec.get("dof", True))
+    fstop = max(1.2, min(22.0, float(spec.get("fstop", 4.0))))
+    if use_dof:
+        cam_data.dof.use_dof = True
+        cam_data.dof.aperture_fstop = fstop
     for i, cf in enumerate(cam_frames):
         frame_no = i + 1
         loc = cf["location"]
@@ -396,8 +731,11 @@ def main():
         cam_obj.keyframe_insert(data_path="location", frame=frame_no)
         cam_obj.keyframe_insert(data_path="rotation_quaternion", frame=frame_no)
         cam_data.keyframe_insert(data_path="lens", frame=frame_no)
+        if use_dof and cf.get("focusDistance") is not None:
+            cam_data.dof.focus_distance = max(0.4, float(cf["focusDistance"]))
+            cam_data.dof.keyframe_insert(data_path="focus_distance", frame=frame_no)
 
-    # 2) 导入演员与动作（Kimodo GLB / 蒙皮 GLB / 比例人偶）
+    # 2) 导入演员与动作（Kimodo GLB / 蒙皮 GLB / 自动 Mesh2Motion 蒙皮 / 14 关节人偶）
     for idx, member in enumerate(spec.get("cast", [])):
         name = f"P{idx}_{member.get('name', 'Actor')}"
         height_m = float(member.get("heightM", 1.68))
@@ -407,10 +745,20 @@ def main():
         pose = member.get("pose", "stand")
 
         root = None
-        limbs = None
+        joints = None
+        mannequin_scale = 1.0
+        pelvis_base_z = 0.90
         if motion.get("kind") == "kimodo" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):
             try:
-                root = build_kimodo_rig(scene, name, motion["glbPath"], height_m, rgb, total_frames)
+                root = build_kimodo_rig(
+                    scene,
+                    name,
+                    motion["glbPath"],
+                    height_m,
+                    rgb,
+                    total_frames,
+                    strip_root_xy=bool(motion.get("stripRootXY", False)),
+                )
             except Exception:
                 root = None
         elif motion.get("kind") == "glb" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):
@@ -427,9 +775,27 @@ def main():
                 )
             except Exception:
                 root = None
+        elif motion.get("kind") == "auto_rig" and motion.get("glbPath") and os.path.exists(motion["glbPath"]):
+            try:
+                res_auto = build_auto_locomotion_rig(
+                    scene,
+                    name,
+                    motion["glbPath"],
+                    motion.get("walkGlbPath"),
+                    motion.get("idleGlbPath"),
+                    height_m,
+                    rgb,
+                    doll_frames,
+                    fps,
+                )
+                if res_auto:
+                    root, auto_arm = res_auto
+                    apply_armature_head_lookat(auto_arm, doll_frames)
+            except Exception:
+                root = None
 
         if root is None:
-            root, limbs = build_mannequin(scene, name, height_m, rgb, pose=pose)
+            root, joints, mannequin_scale, pelvis_base_z = build_mannequin(scene, name, height_m, rgb, pose=pose)
 
         for i, df in enumerate(doll_frames):
             frame_no = i + 1
@@ -438,26 +804,75 @@ def main():
             root.rotation_euler = (0.0, 0.0, float(df["rotZ"]))
             root.keyframe_insert(data_path="location", frame=frame_no)
             root.keyframe_insert(data_path="rotation_euler", frame=frame_no)
-            if limbs:
-                if df.get("walking"):
-                    phase = (i / float(fps)) * 2.0 * math.pi * 1.4
-                    swing = math.radians(24.0) * math.sin(phase)
-                    limbs["leg_L"].rotation_euler = (swing, 0, 0)
-                    limbs["leg_R"].rotation_euler = (-swing, 0, 0)
-                    limbs["arm_L"].rotation_euler = (-swing * 0.7, 0, 0)
-                    limbs["arm_R"].rotation_euler = (swing * 0.7, 0, 0)
-                else:
-                    leg_rest = math.radians(82) if pose == "sit" else 0.0
-                    limbs["leg_L"].rotation_euler = (leg_rest, 0, 0)
-                    limbs["leg_R"].rotation_euler = (leg_rest, 0, 0)
-                    limbs["arm_L"].rotation_euler = (0, 0, 0)
-                    limbs["arm_R"].rotation_euler = (0, 0, 0)
-                for lb in limbs.values():
-                    lb.keyframe_insert(data_path="rotation_euler", frame=frame_no)
+            if joints:
+                t_sec = i / float(max(1, fps))
+                speed = float(df.get("speedMps", 1.0 if df.get("walking") else 0.0))
+                amp = min(1.0, speed / 0.78) if df.get("walking") else 0.0
+                phase = float(df.get("stridePhase", t_sec * 2.0 * math.pi * 1.25))
+                s_p = math.sin(phase)
+                c_p = math.cos(phase)
 
-    # 3) 配置渲染引擎并输出
+                # 骨盆垂直步态微起伏 + 自然呼吸，零木桩感
+                bob = (0.024 * abs(s_p) * amp + 0.004 * math.sin(t_sec * 2.1)) * mannequin_scale
+                sway_roll = math.radians(2.8) * s_p * amp
+                joints["pelvis"].location = (0.0, 0.0, pelvis_base_z + bob)
+                joints["pelvis"].rotation_euler = (-math.radians(3.0) * amp, sway_roll, 0.0)
+                joints["pelvis"].keyframe_insert(data_path="location", frame=frame_no)
+                joints["pelvis"].keyframe_insert(data_path="rotation_euler", frame=frame_no)
+
+                # 上身微转 + 反向肩摆（行走微前倾为负 X）
+                torso_twist = -math.radians(float(df.get("torsoTwistDeg", 0.0)))
+                shoulder_counter = math.radians(5.0) * s_p * amp
+                joints["spine"].rotation_euler = (-math.radians(2.5) * amp + math.radians(0.8) * math.sin(t_sec * 2.1), 0.0, torso_twist + shoulder_counter)
+                joints["spine"].keyframe_insert(data_path="rotation_euler", frame=frame_no)
+
+                # 独立头颈预判看展（Blender +Z 绕轴：右转=-yaw；仰头=+pitch）
+                hy = -math.radians(float(df.get("headYawDeg", 0.0)))
+                hp = math.radians(float(df.get("headPitchDeg", 0.0)))
+                joints["neck"].rotation_euler = (hp * 0.4, 0.0, hy * 0.4)
+                joints["head"].rotation_euler = (hp * 0.6, 0.0, hy * 0.6)
+                joints["neck"].keyframe_insert(data_path="rotation_euler", frame=frame_no)
+                joints["head"].keyframe_insert(data_path="rotation_euler", frame=frame_no)
+
+                if pose == "sit":
+                    joints["hip_L"].rotation_euler = (math.radians(86), 0.0, 0.0)
+                    joints["hip_R"].rotation_euler = (math.radians(86), 0.0, 0.0)
+                    joints["knee_L"].rotation_euler = (math.radians(-84), 0.0, 0.0)
+                    joints["knee_R"].rotation_euler = (math.radians(-84), 0.0, 0.0)
+                    joints["sh_L"].rotation_euler = (math.radians(10), 0.0, 0.0)
+                    joints["sh_R"].rotation_euler = (math.radians(10), 0.0, 0.0)
+                    joints["elbow_L"].rotation_euler = (math.radians(35), 0.0, 0.0)
+                    joints["elbow_R"].rotation_euler = (math.radians(35), 0.0, 0.0)
+                else:
+                    hip_l = math.radians(26.0) * s_p * amp
+                    hip_r = -hip_l
+                    # 摆动腿迈步前摆（cos(phase)>0 时左腿前摆）自然屈膝，落地支撑腿稳固微伸直
+                    knee_l = -math.radians(42.0) * max(0.0, c_p) * amp - math.radians(4.0) * amp
+                    knee_r = -math.radians(42.0) * max(0.0, -c_p) * amp - math.radians(4.0) * amp
+                    sh_l = -math.radians(20.0) * s_p * amp
+                    sh_r = math.radians(20.0) * s_p * amp
+                    elb_l = math.radians(12.0 + 18.0 * max(0.0, -s_p) * amp)
+                    elb_r = math.radians(12.0 + 18.0 * max(0.0, s_p) * amp)
+                    joints["hip_L"].rotation_euler = (hip_l, 0.0, 0.0)
+                    joints["hip_R"].rotation_euler = (hip_r, 0.0, 0.0)
+                    joints["knee_L"].rotation_euler = (knee_l, 0.0, 0.0)
+                    joints["knee_R"].rotation_euler = (knee_r, 0.0, 0.0)
+                    joints["sh_L"].rotation_euler = (sh_l, math.radians(-4), 0.0)
+                    joints["sh_R"].rotation_euler = (sh_r, math.radians(4), 0.0)
+                    joints["elbow_L"].rotation_euler = (elb_l, 0.0, 0.0)
+                    joints["elbow_R"].rotation_euler = (elb_r, 0.0, 0.0)
+                for k_j in ("hip_L", "hip_R", "knee_L", "knee_R", "sh_L", "sh_R", "elbow_L", "elbow_R"):
+                    joints[k_j].keyframe_insert(data_path="rotation_euler", frame=frame_no)
+
+    # 3) 配置渲染引擎、轻度电影运动模糊（仅高帧率启用，12fps 预演禁用避免拖影糊掉展品）并输出
     engine = pick_engine(spec.get("engine", "eevee"))
     scene.render.engine = engine
+    if output_mode == "video" and bool(spec.get("motionBlur", True)) and fps >= 20:
+        try:
+            scene.render.use_motion_blur = True
+            scene.render.motion_blur_shutter = 0.16
+        except Exception:
+            pass
     if hasattr(scene, "eevee"):
         if hasattr(scene.eevee, "taa_render_samples"):
             scene.eevee.taa_render_samples = int(spec.get("samples", 4 if output_mode == "video" else 16))

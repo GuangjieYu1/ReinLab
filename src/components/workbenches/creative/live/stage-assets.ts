@@ -193,7 +193,7 @@ const TORSO_RE = /^(chest|spine|spine1|spine2|torso|torso_link|waist|waist_pitch
  */
 export async function buildKimodoDoll(o: {
   motion: { kind: 'kimodo'; skeleton: Skeleton; url: string; frames: number; fps: number };
-  heightM: number; color?: RGB | null; mode?: 'stage' | 'vault';
+  heightM: number; color?: RGB | null; mode?: 'stage' | 'vault'; stripRootXY?: boolean;
 }): Promise<KimodoDoll> {
   const gltf = await acquireGltf(o.motion.url);
   const url = o.motion.url;
@@ -287,13 +287,19 @@ export async function buildKimodoDoll(o: {
     const align = new THREE.Group(); align.add(shift);
     const root = new THREE.Group(); root.add(align);
     align.quaternion.copy(yaw).multiply(upFix);
-    if ((o.mode ?? 'stage') === 'stage') {
-      const rootNode = joints[0]?.parent === inner ? joints[0] : null;
-      if (rootNode) {
-        const p0 = rootNode.position.clone();
-        if (upAxis === 'z') shift.position.set(-p0.x, -p0.y, 0); else shift.position.set(-p0.x, 0, -p0.z);
-      }
+    const rootNode = joints[0]?.parent === inner ? joints[0] : null;
+    if ((o.mode ?? 'stage') === 'stage' && rootNode) {
+      const p0 = rootNode.position.clone();
+      if (upAxis === 'z') shift.position.set(-p0.x, -p0.y, 0); else shift.position.set(-p0.x, 0, -p0.z);
     }
+    const setTWithStrip = (t: number) => {
+      setT(t);
+      if (o.stripRootXY && rootNode) {
+        if (upAxis === 'z') shift.position.set(-rootNode.position.x, -rootNode.position.y, 0);
+        else shift.position.set(-rootNode.position.x, 0, -rootNode.position.z);
+      }
+    };
+    setTWithStrip(0);
     // 统一按中立身形 span 缩放到 heightM，再按首帧最低点设一次地面基准（保留跳跃与下蹲起伏）
     align.scale.setScalar((o.heightM || 1.7) / span);
     root.updateMatrixWorld(true);
@@ -306,16 +312,16 @@ export async function buildKimodoDoll(o: {
     const rootJoint = joints[0] ?? null;
     let p0: THREE.Vector3 | null = null;
     for (let i = 0; i <= STEPS; i++) {
-      setT(i / STEPS); root.updateMatrixWorld(true);
+      setTWithStrip(i / STEPS); root.updateMatrixWorld(true);
       for (const j of joints) range.expandByPoint(j.getWorldPosition(new THREE.Vector3()));
       if (rootJoint) {
         const w = rootJoint.getWorldPosition(new THREE.Vector3());
         if (!p0) p0 = w.clone();
-        rootSamples.push([w.x - p0.x, 0, w.z - p0.z]);
+        rootSamples.push(o.stripRootXY ? [0, 0, 0] : [w.x - p0.x, 0, w.z - p0.z]);
       }
     }
     const rootOffsetAt = (t: number): V3 => {
-      if (rootSamples.length < 2) return [0, 0, 0];
+      if (o.stripRootXY || rootSamples.length < 2) return [0, 0, 0];
       const f = clamp01(t) * (rootSamples.length - 1);
       const i0 = Math.min(rootSamples.length - 1, Math.floor(f));
       const i1 = Math.min(rootSamples.length - 1, i0 + 1);
@@ -323,7 +329,7 @@ export async function buildKimodoDoll(o: {
       const a = rootSamples[i0], b = rootSamples[i1];
       return [a[0] + (b[0] - a[0]) * u, 0, a[2] + (b[2] - a[2]) * u];
     };
-    const sample = (d: Drive) => { setT(d.t); };
+    const sample = (d: Drive) => { setTWithStrip(d.t); };
     sample({ t: 0, walk: 0, sitting: false });
     return {
       root, heightM: o.heightM, range, sample, rootOffsetAt,
@@ -373,9 +379,10 @@ const pickSlug = (clips: { slug: string }[], want: string) =>
 export async function buildRigDoll(o: {
   catalog: Catalog; motion?: ResolvedMotion | null; rig?: Rig; heightM: number; color?: RGB | null; durationSec: number;
   /** 47 Kimodo：'stage' 归零首帧根位移（03），'vault' 保留完整根轨迹（04）。 */ mode?: 'stage' | 'vault';
+  /** 有显式 waypoints/to 时剥离 Kimodo 水平根位移，让动作与路径共存。 */ stripRootXY?: boolean;
 }): Promise<RigDoll> {
   // 47：本机 Kimodo 动作自带骨架 GLB，不走 Mesh2Motion 目录与 stripRootMotion
-  if (o.motion?.kind === 'kimodo') return buildKimodoDoll({ motion: o.motion, heightM: o.heightM, color: o.color, mode: o.mode });
+  if (o.motion?.kind === 'kimodo') return buildKimodoDoll({ motion: o.motion, heightM: o.heightM, color: o.color, mode: o.mode, stripRootXY: o.stripRootXY });
   const want: Rig = o.motion?.kind === 'sequence' ? o.motion.seq.rig : o.rig ?? 'human';
   const rigEntry = o.catalog.rigs.find(r => r.rig === want);
   if (!rigEntry) throw new Error(`目录里没有 ${want} 骨架。`);

@@ -757,11 +757,18 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
             const camId = cam.vaultCameraId ?? '', camBind = camId ? bound[camId] : undefined, camWarn = bindWarn(camBind, '起止机位');
             const setCam = (v: string) => bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...cam, vaultCameraId: v || null } } }]));
             const followId = cam.followEntityId && shot.cast.some(c => c.entityId === cam.followEntityId) ? cam.followEntityId : '';
-            const followMode: 'track' | 'look' | 'chase' = cam.followMode === 'look' ? 'look' : cam.followMode === 'chase' ? 'chase' : 'track';
+            const followMode: 'track' | 'look' | 'chase' | 'lead' =
+              cam.followMode === 'look' ? 'look' : cam.followMode === 'chase' ? 'chase' : cam.followMode === 'lead' ? 'lead' : 'track';
+            const framingMode: 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right' =
+              cam.framing === 'left_third' || cam.framing === 'right_third' || cam.framing === 'ots_left' || cam.framing === 'ots_right'
+                ? cam.framing
+                : 'center';
             const followCast = followId ? shot.cast.find(c => c.entityId === followId) ?? null : null;
             const followMotion = followCast ? motionOf(followCast.motionVaultId) : null;
-            const setFollow = (entityId: string, mode: 'track' | 'look' | 'chase' = followMode) =>
+            const setFollow = (entityId: string, mode: 'track' | 'look' | 'chase' | 'lead' = followMode) =>
               bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...cam, followEntityId: entityId || null, followMode: entityId ? mode : null } } }]));
+            const setFraming = (framing: 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right') =>
+              bind(() => ops([{ op: 'shot.update', id: shot.id, patch: { camera: { ...cam, framing: framing === 'center' ? null : framing } } }]));
             const aimAtFollow = () => {
               if (!followCast) return;
               const hm = person(followCast.entityId)?.person?.body?.heightM ?? 1.7;
@@ -814,13 +821,21 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                 <option value="">{shot.cast.length ? '不跟随' : '不跟随（先加人物）'}</option>
                 {shot.cast.map(c => <option key={c.entityId} value={c.entityId}>{person(c.entityId)?.name ?? '未知'}</option>)}
               </select>{followId && <>
-                <select className="lv-inline-sel" aria-label="跟随方式" value={followMode} disabled={lock} onChange={e => setFollow(followId, e.target.value as 'track' | 'look' | 'chase')}>
+                <select className="lv-inline-sel" aria-label="跟随方式" value={followMode} disabled={lock} onChange={e => setFollow(followId, e.target.value as 'track' | 'look' | 'chase' | 'lead')}>
                   <option value="track">跟拍平移</option>
                   <option value="chase">拐弯跟拍</option>
+                  <option value="lead">前引拍正脸</option>
                   <option value="look">摇镜盯人</option>
                 </select>
-                {(followMode === 'track' || followMode === 'chase') && <button type="button" className="cw-link" title="把镜头看向点对准该人物" disabled={lock} onClick={aimAtFollow}>对准</button>}
+                {(followMode === 'track' || followMode === 'chase' || followMode === 'lead') && <button type="button" className="cw-link" title="把镜头看向点对准该人物" disabled={lock} onClick={aimAtFollow}>对准</button>}
               </>}</div>
+              <label className="lv-inline"><span>构图</span><select className="lv-inline-sel" aria-label="构图偏移" value={framingMode} disabled={lock} onChange={e => setFraming(e.target.value as 'center' | 'left_third' | 'right_third' | 'ots_left' | 'ots_right')}>
+                <option value="center">居中</option>
+                <option value="left_third">左三分（右侧留展品）</option>
+                <option value="right_third">右三分（左侧留展品）</option>
+                <option value="ots_left">左过肩</option>
+                <option value="ots_right">右过肩</option>
+              </select></label>
               {followCast && !followCast.to && followMotion?.kind !== 'kimodo' && (
                 <small className="cw-muted">该人物尚未设走位终点（Shift+拖人物，或 <button type="button" className="cw-link" disabled={lock} onClick={addQuickWalk}>+ 向前走 3m</button>）</small>
               )}
