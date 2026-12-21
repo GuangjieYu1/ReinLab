@@ -38,12 +38,22 @@ const spread = (r: R, e: R, p: number): R => { const cx = e.x + e.w / 2, cy = e.
 
 /** 工作台上的面板（文档里的每一层纸各对应一块）。 */
 function panels(): R[] {
+  const body = document.querySelector('.wb-body');
+  const bodyRect = body ? rectOf(body.getBoundingClientRect()) : null;
+  const bodyArea = bodyRect ? Math.max(1, bodyRect.w * bodyRect.h) : 0;
   // 工作台可以用 data-wb-panel 标出自己的主要模块（例如工程台的目录 / 编辑区 / 助手），标识就按这些模块拆开。
   const marked = [...document.querySelectorAll('[data-wb-panel]')].map(e => rectOf(e.getBoundingClientRect())).filter(r => r.w > 40 && r.h > 30);
-  if (marked.length) return marked.slice(0, 6);
-  const body = document.querySelector('.wb-body');
-  if (!body) return [];
-  return [...body.querySelectorAll(':scope > * > *')].map(e => rectOf(e.getBoundingClientRect())).filter(r => r.w > 120 && r.h > 30).slice(0, 6);
+  const pick = marked.length
+    ? marked.slice(0, 6)
+    : body
+      ? [...body.querySelectorAll(':scope > * > *')].map(e => rectOf(e.getBoundingClientRect())).filter(r => r.w > 120 && r.h > 30).slice(0, 6)
+      : [];
+  // 如果只匹配到很窄的单侧条（例如空态/壳子页），退回到整块 .wb-body，避免收拢/展开时出现孤立细长白条。
+  const covered = pick.reduce((sum, r) => sum + r.w * r.h, 0);
+  if (bodyRect && bodyRect.w > 120 && bodyRect.h > 80 && (pick.length === 0 || covered < bodyArea * .42)) {
+    return [bodyRect];
+  }
+  return pick;
 }
 type Slot = { box: R };
 /** 档案盒（选中、已抽出的那一只）在屏幕上的范围；以盒内机芯为准，开门时它不随门转动。 */
@@ -244,7 +254,7 @@ export default function EmblemTransit() {
           if (pieces.length) { uni(emblem.current, E, EMBLEM, 1); setDisc(clamp((t - 760) / 240)); }
           fit(frameEl.current, target, clamp((t - 720) / 240));
           uni(cover.current, target, DOC_W, clamp((t - 820) / 260));
-          setVeil(clamp((t - 160) / 460));
+          setVeil(clamp(t / 220));
         } else if (!carryAt) {
           showParts = pieces.length > 0;
           placeDoc(target); setVeil(1);

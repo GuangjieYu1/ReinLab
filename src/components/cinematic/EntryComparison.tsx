@@ -79,24 +79,50 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [workbenchIndex, setWorkbenchIndex] = useState(back?.index ?? 0);
   const [orbitIndex, setOrbitIndex] = useState(back?.index ?? 0);
   const [picked, setPicked] = useState<EntryWorkbench | null>(back?.workbench ?? null);
-  // 入口档案列表：这个台最近最多 8 份真实档案；若 0 份，保留 1 个空槽方便预览，且列表底部始终有「＋ 新建档案」入口。
-  const [dossierState, setDossierState] = useState<{ items: (DossierSummary | null)[]; total: number } | null>(null);
+  // 入口档案列表：按工作台缓存最近最多 8 份真实档案，换列/选台时零「读取中…」闪烁。
+  const dossierCache = useRef(new Map<string, { benchId: string; items: (DossierSummary | null)[]; total: number }>());
+  const pickedIdRef = useRef<string | null>(picked?.id ?? null);
+  pickedIdRef.current = picked?.id ?? null;
+  const [dossierState, setDossierState] = useState<{ benchId: string; items: (DossierSummary | null)[]; total: number } | null>(null);
+  // 真实登录态进入入口时后台预热 7 个工作台的档案摘要，切列或进入 Files 时瞬间就位。
+  useEffect(() => {
+    if (!entry || !live) return;
+    let off = false;
+    for (const wb of entryWorkbenches) {
+      if (dossierCache.current.has(wb.id)) continue;
+      void dossiers().list(wb.id as BenchId, { via: 'user' }).then(items => {
+        if (off) return;
+        const capped = items.slice(0, MAX_ENTRY_FILES);
+        const pack = { benchId: wb.id, items: capped.length > 0 ? capped : [null], total: items.length };
+        dossierCache.current.set(wb.id, pack);
+        if (pickedIdRef.current === wb.id) setDossierState(cur => (cur?.benchId === wb.id ? cur : pack));
+      }, () => {});
+    }
+    return () => { off = true; };
+  }, [entry, live]);
   useEffect(() => {
     if (!entry || !picked) { setDossierState(null); return; }
-    let off = false; setDossierState(null); // 换台先清空，别把上一个台的档案槽叠在新台的列表里
+    let off = false;
+    const cached = dossierCache.current.get(picked.id);
+    if (cached) setDossierState(cached);
+    else setDossierState(null);
     dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => {
       if (off) return;
       const capped = items.slice(0, MAX_ENTRY_FILES);
-      setDossierState({ items: capped.length > 0 ? capped : [null], total: items.length });
-    }, () => { if (!off) setDossierState({ items: [null], total: 0 }); });
+      const pack = { benchId: picked.id, items: capped.length > 0 ? capped : [null], total: items.length };
+      dossierCache.current.set(picked.id, pack);
+      setDossierState(pack);
+    }, () => { if (!off && !cached) setDossierState({ benchId: picked.id, items: [null], total: 0 }); });
     return () => { off = true; };
   }, [entry, picked?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const slots = dossierState?.items ?? null;
-  const totalDossiers = dossierState?.total ?? null;
+  // 渲染期同步读取缓存，换台或从选台进入 Files 的第 0 帧直接拿到真实档案与准确总数，彻底消除 01/04 和「读取中…」闪帧。
+  const activeDossierState = picked ? (dossierState?.benchId === picked.id ? dossierState : dossierCache.current.get(picked.id) ?? null) : null;
+  const slots = activeDossierState?.items ?? null;
+  const totalDossiers = activeDossierState?.total ?? null;
   // 真实登录态：档案列表还在读时不要先露出示例档案名（京都…），先占位；读完后只用真实档案 / 空槽。
   const slotsLoading = live && !slots;
   const view: (Omit<EntryWorkbench, 'files'> & { files: string[] }) | null = picked
-    ? { ...picked, files: slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…', '读取中…', '读取中…', '读取中…'] : [...picked.files] }
+    ? { ...picked, files: slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…'] : [...picked.files] }
     : null;
   const slotCount = view ? Math.max(1, view.files.length) : 4;
   /** 进入工作台的地址：真实档案带 dossier；空槽带 new=1（进去后新建）。 */
@@ -161,7 +187,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     window.addEventListener(TRANSIT_END, reveal, { once: true });
     return () => window.removeEventListener(TRANSIT_END, reveal);
   }, [returnTransit]);
-  const [returnArrive, setReturnArrive] = useState(entry && !!back);
+  const [returnArrive, setReturnArrive] = useState(entry && !!back && !returnTransit);
   const backLogo = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const field = useRef<ArchiveFieldHandle>(null);
@@ -257,11 +283,12 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       // Keep the archival backdrop still while the logo selector is active.
       // Only the selected emblem needs to animate in this view.
       if (stageRef.current !== 'chooser' || !chooserRendered.current) {
-        fieldStatus.current = field.current?.update({ time: clock.current, elapsed: elapsed.current, delta,
+        const atChooser = stageRef.current === 'chooser';
+        fieldStatus.current = field.current?.update({ time: clock.current, elapsed: elapsed.current, delta: atChooser ? 1 / 60 : delta,
           film: opening, detail: stageRef.current === 'detail' || fieldExtracting.current,
-          reduced, portrait, visible: !opening || clock.current >= BOOT_END }) ?? null;
+          reduced: reduced || atChooser, portrait, visible: !opening || clock.current >= BOOT_END }) ?? null;
         if (waitExtract.current && stageRef.current === 'detail' && (fieldStatus.current?.detail ?? 0) > .72) { waitExtract.current = false; onExtracted.current(); }
-        chooserRendered.current = stageRef.current === 'chooser';
+        chooserRendered.current = atChooser;
       }
       frame = requestAnimationFrame(draw);
     };
@@ -321,10 +348,13 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       // 飞行标识在首帧就带上起始矩阵，同帧隐藏原标识，避免出现左上角 (0,0) 闪烁帧。
       fieldExtracting.current = false;
       setTransferInit(fromMatrix); setTransfer(workbench); setSealing(true); setArriving(fromChooser); setChooserHandoff(fromChooser);
+      if (fromChooser) {
+        // 选台舞台在 280ms 淡出后立即卸载，释放 Mobius 4K canvas 显存，避免与 3D 档案场争抢 GPU 瓦片预算。
+        window.setTimeout(() => { if (!signal.aborted) setChooserHandoff(false); }, 320);
+      }
       if (sourceRect && source) { marked = source; source.dataset.handoffSource = 'true'; }
-      // 正式入口：Files 阅读层与档案盒内容更新放进并发渲染，标识先起飞，不抢这一帧。
-      const toModule = () => { setPicked(workbench); setFileIndex(0); setSelected({ ...DEFAULT_CELL }); setStage('module'); };
-      if (entry) startTransition(toModule); else toModule();
+      // 立即提交 Files 舞台（ArchiveField 已 memo 化 + 档案已预热缓存），确保首帧即可量到 .entry-seal 落点，避免并发推迟导致飞标丢目标。
+      setPicked(workbench); setFileIndex(0); setSelected({ ...DEFAULT_CELL }); setStage('module');
       await new Promise<void>(r => requestAnimationFrame(() => r()));
       if (signal.aborted) return;
       const flyer = transferLogo.current;
@@ -675,6 +705,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         <ArchiveField key={sceneSession} ref={field} selected={selected} content={content} sharedElementSurface="both" selectedFace={sealFace} infinite={entry} onSelect={handleFieldSelect} />
       </div>
     </div>
+    {entry && <div className="es-field-veil" aria-hidden="true" />}
     {stage === 'opening' && bootVisible && <div className="cine-fixed-stage cine-boot-stage" style={{ transform: `translate(-50%,-50%) scale(${scale})` }}><BootStage ref={boot} /></div>}
     {!entry && stage === 'opening' && <div className="entry-opening-note"><span>RHINE LAB / ACCESS SEQUENCE</span><button onClick={() => { clock.current = FILM_END; setStage(landing(variant)); filmDone.current?.(); filmDone.current = null; }}><SkipForward size={13} />跳过开场，比较入口</button></div>}
 
@@ -752,7 +783,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
           <button onClick={() => setStage('module')}><ArrowLeft size={14} />返回模块 Files</button>
         </div>
       </article>}
-      <FilesLeader root={root} active={!transfer && stage !== 'detail'} label={global ? code : fileNo} />
+      <FilesLeader root={root} active={!transfer && !leavingFiles && !openingFile && stage !== 'detail'} label={global ? code : fileNo} />
       <div className="fx-line" aria-hidden="true" data-status={extracting ? 'extracting' : undefined}>{extracting
         ? <><b key="x">正在抽取 {fileNo} · {activeFileTitle}</b><span>EXTRACTING · UNSEALING ARCHIVE</span></>
         : <><b>{global ? '每一份档案，都通向一个工作台。' : picked!.description}</b><span>{global ? 'EVERY FILE OPENS A WORKBENCH' : `${picked!.english} · ${picked!.fileKind} ARCHIVE`}</span></>}</div>

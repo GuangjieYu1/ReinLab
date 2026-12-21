@@ -200,10 +200,15 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
           const sy = 540 + (px * m[1] + py * m[5] + z * m[9] + m[13]) / denominator;
           minX = Math.min(minX, sx); maxX = Math.max(maxX, sx); minY = Math.min(minY, sy); maxY = Math.max(maxY, sy);
         }
-        const visibility = active || sunk < .97 && maxX > -250 && minX < 2170 && maxY > -180 && minY < 1260 ? 'visible' : 'hidden';
-        if (cache.current.visibility[i] !== visibility) { el.style.visibility = visibility; cache.current.visibility[i] = visibility; }
-        if (visibility === 'hidden') continue;
-        const transform = `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,${z.toFixed(2)}px) rotateY(${angle.toFixed(3)}deg)`;
+        const visible = active || sunk < .97 && maxX > -60 && minX < 1980 && maxY > -60 && minY < 1140;
+        const disp = visible ? '' : 'none';
+        if (cache.current.visibility[i] !== disp) { el.style.display = disp; cache.current.visibility[i] = disp; }
+        if (!visible) continue;
+        // 非选中磁带按 0.5px 量化坐标，避免静止或微幅波纹时每帧亚像素重排拖拽 GPU 合成器。
+        const tx = active ? x.toFixed(2) : (Math.round(x * 2) / 2).toFixed(1);
+        const ty = active ? y.toFixed(2) : (Math.round(y * 2) / 2).toFixed(1);
+        const tz = active ? z.toFixed(2) : (Math.round(z * 2) / 2).toFixed(1);
+        const transform = angle === 0 ? `translate3d(${tx}px,${ty}px,${tz}px)` : `translate3d(${tx}px,${ty}px,${tz}px) rotateY(${angle.toFixed(2)}deg)`;
         if (cache.current.transforms[i] !== transform) { el.style.transform = transform; cache.current.transforms[i] = transform; }
         if (active) {
           const clarity = (scan.clarity * clamp(s.lifts[i].value / .4)).toFixed(3), line = scanLine.toFixed(3);
@@ -274,7 +279,7 @@ const ArchiveField = memo(forwardRef<ArchiveFieldHandle, {
               <span className="cassette-security-tag">CONFIDENTIALITY:<b>GENERAL BUSINESS USE</b></span>
               </>}
             </span>}
-          </> : <span className="cassette-face cassette-front"><img className="cassette-array-texture" src="/cassette-array.svg" alt="" decoding="async" draggable={false} /></span>}
+          </> : <span className="cassette-face cassette-front" />}
         </button>)}
       </div>
     </div>
