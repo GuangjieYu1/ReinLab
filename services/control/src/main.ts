@@ -7,7 +7,7 @@ import pg from "pg";
 import nodeProcess from "node:process";
 import { createApp, createSwarmSpendGuard, createSwarmWebToolsPolicy } from "./api/app";
 import { Database } from "./db/database";
-import { readLocalLoginAlias } from "./local-login";
+import { readLocalLoginAliases } from "./local-login";
 import { mkdir, rm, statfs, writeFile } from "node:fs/promises";
 import { ensureKernelAuth } from "./kernel/auth";
 import { KernelService } from "./kernel/service";
@@ -1162,8 +1162,8 @@ const app = await createApp({
   ...(creativeRoute ? { creativeRouteInference: creativeRoute } : {}),
   session: config.SUPABASE_ANON_KEY
     ? { url: config.SUPABASE_URL, anonKey: config.SUPABASE_ANON_KEY,
-        usernameAlias: config.PROVISIONER_DRIVER === 'docker'
-          ? readLocalLoginAlias(path.join(path.dirname(nodeProcess.env.REINLAB_RUNTIME_CONFIG_FILE!), 'login-alias.env'))
+        usernameAliases: config.PROVISIONER_DRIVER === 'docker'
+          ? readLocalLoginAliases(path.dirname(nodeProcess.env.REINLAB_RUNTIME_CONFIG_FILE!))
           : undefined }
     : undefined,
   pricing: pricingFromEnvironment(config),

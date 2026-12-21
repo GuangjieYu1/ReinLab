@@ -33,6 +33,7 @@ export type SessionPort = {
   anonKey: string;
   transport?: typeof fetch;
   usernameAlias?: z.infer<typeof LocalLoginAlias>;
+  usernameAliases?: z.infer<typeof LocalLoginAlias>[];
 };
 
 /**
@@ -65,9 +66,12 @@ export function registerSession(
     )
       throw Error("SESSION_CONFIG_INVALID");
   }
-  const alias =
-    identity?.usernameAlias && LocalLoginAlias.parse(identity.usernameAlias);
-  if (alias && (base!.protocol !== "http:" || base!.hostname !== "127.0.0.1"))
+  const rawAliases = [
+    ...(identity?.usernameAliases ?? []),
+    ...(identity?.usernameAlias ? [identity.usernameAlias] : []),
+  ];
+  const aliases = rawAliases.map((entry) => LocalLoginAlias.parse(entry));
+  if (aliases.length > 0 && (base!.protocol !== "http:" || base!.hostname !== "127.0.0.1"))
     throw Error("SESSION_CONFIG_INVALID");
 
   app.use(
@@ -118,11 +122,11 @@ export function registerSession(
       throw new ApiFailure("INVALID_INPUT", 400, "登录参数无效。");
     let accountId: string;
     try {
-      const email = Email.safeParse(parsed.data.email).success
-        ? parsed.data.email
-        : alias?.username === parsed.data.email
-          ? alias.email
-          : undefined;
+      const isEmail = Email.safeParse(parsed.data.email).success;
+      const matchedAlias = isEmail
+        ? undefined
+        : aliases.find((entry) => entry.username === parsed.data.email);
+      const email = isEmail ? parsed.data.email : matchedAlias?.email;
       if (!email) throw Error();
       const r = await (identity.transport ?? fetch)(
         new URL("/auth/v1/token?grant_type=password", base),
@@ -145,10 +149,7 @@ export function registerSession(
       if (text.length > 65536) throw Error();
       const value = Session.parse(JSON.parse(text));
       // 本机用户名映射必须命中原账户，不能被上游换成别的账户。
-      if (
-        !Email.safeParse(parsed.data.email).success &&
-        value.user.id !== alias?.accountId
-      )
+      if (!isEmail && value.user.id !== matchedAlias?.accountId)
         throw Error();
       accountId = value.user.id;
     } catch {
