@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BenchProps } from '../../WorkbenchStudio';
-import { NAV_EVENT } from '../../../../nav';
+import { NAV_EVENT, navigate } from '../../../../nav';
 import { INBOX_REFRESH } from '../../../inbox/InboxHost';
 import {
   autoApi,
@@ -76,11 +76,14 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busyDry, setBusyDry] = useState(false);
+  const [busyLiveRun, setBusyLiveRun] = useState(false);
   const [busyReplay, setBusyReplay] = useState(false);
   const [busyPublish, setBusyPublish] = useState(false);
   const [busyChat, setBusyChat] = useState(false);
   const [busyTemplate, setBusyTemplate] = useState<string | null>(null);
   const [busyIngest, setBusyIngest] = useState(false);
+  const [tplMenuOpen, setTplMenuOpen] = useState(false);
+  const [sysCursor, setSysCursor] = useState<string | undefined>(undefined);
   const [deepLinkTick, setDeepLinkTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -156,6 +159,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
           if (ac.signal.aborted) return;
           setSysGraph(topo.graph);
           setOverlay(topo.overlay);
+          if (topo.overlay?.mode === 'live_sys_topology') setSysCursor(topo.overlay.cursor);
         } catch (e) {
           setError(e instanceof Error ? e.message : '全平台脉络暂时不可用');
         }
@@ -218,6 +222,28 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     return () => abortRef.current?.abort();
   }, [dossierId, deepLinkTick, refreshFlow]);
 
+  // SYS-000 活体脉冲每 5 秒增量刷新（仅可见时轮询）
+  useEffect(() => {
+    if (!sysGraph) return;
+    let alive = true;
+    const t = window.setInterval(() => {
+      if (document.hidden || !alive) return;
+      void autoApi
+        .getSystemTopology({ since: sysCursor, windowSec: 900 })
+        .then((topo) => {
+          if (!alive) return;
+          setSysGraph(topo.graph);
+          setOverlay(topo.overlay);
+          if (topo.overlay?.mode === 'live_sys_topology') setSysCursor(topo.overlay.cursor);
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [sysGraph, sysCursor]);
+
   // L2 示波器懒加载步级真实数值（单节点钉选或全局 L2 时）
   const fetchTracesForNode = useCallback(
     async (nodeId: string, entity?: string | null) => {
@@ -246,6 +272,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
 
   // 动作：一键安装模板
   const handleEnsureTemplate = async (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') => {
+    setTplMenuOpen(false);
     setBusyTemplate(slug);
     setError('');
     try {
@@ -273,6 +300,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
 
   // 动作：进入 SYS-000 只读全平台脉络
   const handleOpenSystemTopology = async () => {
+    setTplMenuOpen(false);
     setBusyTemplate('sys-000');
     setError('');
     try {
@@ -329,6 +357,30 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       setError(e instanceof Error ? e.message : '沙箱试跑失败');
     } finally {
       setBusyDry(false);
+    }
+  };
+
+  // 动作：立即实跑（拉取真实 OpenSky / HN+arXiv / 运营表数据）
+  const handleLiveRun = async () => {
+    if (!flow || flow.readonly || !flow.activeVersion || busyLiveRun) return;
+    setBusyLiveRun(true);
+    setError('');
+    try {
+      const job = await autoApi.startRun(flow.dossierId, { mode: 'live', version: flow.activeVersion });
+      const done = await autoApi.pollJob(job.jobId);
+      if (done.state === 'failed') {
+        throw new Error(done.issues?.[0]?.message ?? '实跑未完成');
+      }
+      const rid = done.runId ?? done.result?.runId;
+      window.dispatchEvent(new Event(INBOX_REFRESH));
+      const runPage = await autoApi.listRuns(flow.dossierId, { limit: 30 }).catch(() => ({ items: [], nextCursor: null }));
+      setRuns(runPage.items);
+      if (rid) await loadRunOverlay(flow.dossierId, rid);
+      pushSystemTurn(`已触发一次正式实跑（v${flow.activeVersion}），切面已更新为最新真实运行快照。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '实跑失败');
+    } finally {
+      setBusyLiveRun(false);
     }
   };
 
@@ -554,8 +606,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         </div>
 
         <div className="an-top-actions">
-          {!flow?.readonly && (
+          {!isSystemFlow && (
             <>
+              {flow?.activeVersion && (
+                <button type="button" className="rh-btn is-accent" disabled={!flow || busyLiveRun || isEmptyDraft} onClick={() => void handleLiveRun()}>
+                  {busyLiveRun ? '拉取实跑…' : '立即实跑'}
+                </button>
+              )}
               <button type="button" className="rh-btn" disabled={!flow || busyDry || isEmptyDraft} onClick={() => void handleDryRun()}>
                 {busyDry ? '试跑中…' : '沙箱试跑'}
               </button>
@@ -581,24 +638,36 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
               </button>
             </>
           )}
-          <button
-            type="button"
-            className="rh-btn is-ghost"
-            disabled={busyTemplate !== null}
-            onClick={() => void handleEnsureTemplate('aviation-risk')}
-            title="打开或一键初始化航空运行与收益风控监测档案"
-          >
-            {busyTemplate === 'aviation-risk' ? '初始化航空基准…' : '航空风控样板'}
-          </button>
-          <button
-            type="button"
-            className="rh-btn is-ghost"
-            disabled={busyTemplate !== null}
-            onClick={() => void handleOpenSystemTopology()}
-            title="切换至常驻只读 SYS-000 全平台活体脉络"
-          >
-            SYS-000
-          </button>
+          <div className="an-tpl-drop">
+            <button
+              type="button"
+              className="rh-btn is-ghost"
+              disabled={busyTemplate !== null}
+              onClick={() => setTplMenuOpen(v => !v)}
+            >
+              {busyTemplate ? '初始化中…' : '活体样板 ▾'}
+            </button>
+            {tplMenuOpen && (
+              <div className="an-tpl-menu" role="menu">
+                <button type="button" onClick={() => void handleOpenSystemTopology()}>
+                  <b>SYS-000 · 全平台活体脉络</b>
+                  <small>常驻只读 · 透视跨工作台真实流转</small>
+                </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('aviation-risk')}>
+                  <b>航空运行与收益风控监测</b>
+                  <small>本地时序库 + 2 Golden TP + 站内信误报复盘</small>
+                </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('opensky')}>
+                  <b>空域实时雷达态势流 (OpenSky)</b>
+                  <small>合法公开 ADS-B 航班实时轨迹与急降监测</small>
+                </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('ai-pulse')}>
+                  <b>AI 前沿情报与舆情波动流</b>
+                  <small>HN + arXiv 实时抓取 · 聚合防丢哨兵 & Side-Tap 示范</small>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -626,21 +695,41 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                     type="button"
                     className="an-tpl-btn"
                     disabled={busyTemplate !== null}
-                    onClick={() => void handleEnsureTemplate('aviation-risk')}
+                    onClick={() => void handleOpenSystemTopology()}
                   >
-                    <em>BATCH 1 · 完整闭环</em>
-                    <b>航空运行与收益风控监测</b>
-                    <small>真实写入时序表 + 28 日基线 + 2 条 Golden TP + 1 条未读站内信误报复盘 + 外部脚本实时触发</small>
+                    <em>常驻只读透视</em>
+                    <b>SYS-000 · ReinLab 全平台脉络</b>
+                    <small>实时映射 RSCH / CURR / EXPL / CRTV / AUTO 跨台真实流转与事件包，点击可直跳源档案</small>
                   </button>
                   <button
                     type="button"
                     className="an-tpl-btn"
                     disabled={busyTemplate !== null}
-                    onClick={() => void handleOpenSystemTopology()}
+                    onClick={() => void handleEnsureTemplate('aviation-risk')}
                   >
-                    <em>只读常驻透视</em>
-                    <b>SYS-000 · ReinLab 全平台脉络</b>
-                    <small>实时映射 RSCH / CURR / EXPL / CRTV 跨台流转与真实事件包，点击可直跳源档案</small>
+                    <em>风控复盘闭环</em>
+                    <b>航空运行与收益风控监测</b>
+                    <small>本地时序表 + 28 日基线 + 2 Golden TP + 站内信误报深链 + 历史回放门禁</small>
+                  </button>
+                  <button
+                    type="button"
+                    className="an-tpl-btn"
+                    disabled={busyTemplate !== null}
+                    onClick={() => void handleEnsureTemplate('opensky')}
+                  >
+                    <em>公开雷达实景</em>
+                    <b>空域实时雷达态势流 (OpenSky)</b>
+                    <small>直连公开 ADS-B 实时拉取天上在飞航班轨迹、空域密度与急降异常</small>
+                  </button>
+                  <button
+                    type="button"
+                    className="an-tpl-btn"
+                    disabled={busyTemplate !== null}
+                    onClick={() => void handleEnsureTemplate('ai-pulse')}
+                  >
+                    <em>防丢哨兵 & 旁路示范</em>
+                    <b>AI 前沿情报与舆情波动流</b>
+                    <small>实时采集 HN + arXiv 最新动态，在聚合口触发黄灯哨兵并一键挂载 Side-Tap 存原帖</small>
                   </button>
                 </div>
               </div>
@@ -718,7 +807,17 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                         <td><code>{p.bench}</code></td>
                         <td><code>{p.action}</code></td>
                         <td>{p.summary}</td>
-                        <td>{p.href ? <a href={p.href}>打开档案 ↗</a> : '—'}</td>
+                        <td>
+                          {p.href ? (
+                            <button
+                              type="button"
+                              className="an-mini-btn"
+                              onClick={() => navigate(p.href!)}
+                            >
+                              打开档案 ↗
+                            </button>
+                          ) : '—'}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

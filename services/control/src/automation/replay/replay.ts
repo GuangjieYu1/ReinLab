@@ -33,8 +33,9 @@ export type FrozenManifest = {
     schemaHash: string;
     rawRefs: string[];
     normalizedRefs: string[];
-    status: "ok" | "missing";
+    status: string;
   }[];
+  publicSources?: Array<Record<string, unknown>>;
   baselines: { dataset: string; asOf: string | null; maxAgeSec: number }[];
   windowStateRef: string;
   fsmBeforeRef: string;
@@ -382,6 +383,31 @@ export type ExecuteReplayInput = {
   writeCohortCas?: boolean;
 };
 
+function publicSummaries(
+  manifest: FrozenManifest,
+): Record<string, Record<string, unknown>> | null {
+  if (!Array.isArray(manifest.publicSources) || !manifest.publicSources.length) return null;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const raw of manifest.publicSources) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as Record<string, unknown>;
+    const key =
+      typeof entry.datasetKey === "string"
+        ? entry.datasetKey
+        : typeof entry.connector === "string"
+          ? `public:${entry.connector}`
+          : null;
+    if (!key) continue;
+    const { requests, rawBody, ...summary } = entry;
+    void rawBody;
+    out[key] = {
+      ...summary,
+      requestCount: Array.isArray(requests) ? requests.length : 0,
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export async function executeReplay(input: ExecuteReplayInput): Promise<ReplayExecutionResult> {
   const snapshot = await loadCohortSnapshot(input.db, input.account, input.dossierId, input.target ?? null);
   const labelMap = new Map<string, EffectiveLabel>();
@@ -447,6 +473,9 @@ export async function executeReplay(input: ExecuteReplayInput): Promise<ReplayEx
         deliverNotification: () => false,
         programs,
         python: pythonRuntime,
+        ...(publicSummaries(manifest)
+          ? { publicSources: publicSummaries(manifest) }
+          : {}),
       });
       if (original.summaryHash !== archived.summaryHash)
         missing.push(`SUMMARY_MISMATCH:${run.runId}`);
@@ -468,6 +497,9 @@ export async function executeReplay(input: ExecuteReplayInput): Promise<ReplayEx
         deliverNotification: () => false,
         programs,
         python: pythonRuntime,
+        ...(publicSummaries(manifest)
+          ? { publicSources: publicSummaries(manifest) }
+          : {}),
       });
     } catch (error) {
       candidateError = messageOf(error);

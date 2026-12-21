@@ -22,6 +22,7 @@ import {
   createReplayRequestTx,
   createRunRequestTx,
   ensureAviationTemplateTx,
+  ensurePublicTemplateTx,
   getFlowDetail,
   getJob,
   getReplaySummary,
@@ -39,6 +40,12 @@ import {
 } from "../automation/service";
 import { CasStore, registerCasFile } from "../automation/trace/cas";
 import { loadIncidentContext } from "../automation/assistant/bundle";
+import {
+  ensureSystemTopologyTx,
+  getSystemPackets,
+  getSystemTopology,
+} from "../automation/system/topology";
+import { isPublicTemplateSlug } from "../automation/templates/public-templates";
 import { programHashOf, validateProgramSource } from "../automation/engine/python";
 import {
   canonicalJson,
@@ -273,20 +280,41 @@ export function registerAutomationApi(
 
   app.post("/v1/automation/templates/:slug/ensure", async (c) => {
     const slug = c.req.param("slug");
-    if (slug === "opensky" || slug === "ai-pulse")
-      throw new ApiFailure(
-        "TEMPLATE_NOT_AVAILABLE",
-        501,
-        "公开源模板将在 Batch 2 启用。",
-      );
-    if (slug !== "aviation-risk")
+    if (slug !== "aviation-risk" && !isPublicTemplateSlug(slug))
       throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "找不到该内建模板。");
     const response = await mutate(c, db, EmptySchema, async (client) => {
-      const result = await ensureAviationTemplateTx(client, c.get("accountId"));
-      return { status: result.status, body: result.body };
+      const result = isPublicTemplateSlug(slug)
+        ? await ensurePublicTemplateTx(client, c.get("accountId"), slug)
+        : await ensureAviationTemplateTx(client, c.get("accountId"));
+      return { status: result.status, body: result.body as any };
     });
     if (response.status === 202) notifyWake(deps);
     return response;
+  });
+
+  // ── SYS-000 常驻只读全平台脉络 ───────────────────────────────
+  app.post("/v1/automation/system/ensure", (c) =>
+    mutate(c, db, EmptySchema, async (client) => {
+      const result = await ensureSystemTopologyTx(client, c.get("accountId"));
+      return { status: 200, body: result };
+    }),
+  );
+
+  app.get("/v1/automation/system/topology", async (c) => {
+    const result = await getSystemTopology(db, c.get("accountId"), {
+      since: c.req.query("since"),
+      windowSec: c.req.query("windowSec"),
+    });
+    return c.json(result);
+  });
+
+  app.get("/v1/automation/system/packets", async (c) => {
+    const result = await getSystemPackets(db, c.get("accountId"), {
+      elementId: c.req.query("elementId"),
+      cursor: c.req.query("cursor"),
+      limit: c.req.query("limit"),
+    });
+    return c.json(result);
   });
 
   app.get("/v1/automation/jobs/:jobId", async (c) => {

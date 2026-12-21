@@ -1,4 +1,5 @@
 import { Automation } from "@reinlab/contracts";
+import { datasetKeyForConnector } from "../connectors/public-feeds";
 import { ApiFailure } from "../../api/errors";
 import { canonicalJson, hashCanonical } from "../common";
 import { evaluateExpr, truthOf, validateExpr } from "./expr";
@@ -127,6 +128,8 @@ export type EngineInput = {
   programs?: Record<string, string>;
   python?: PythonSandboxRuntime;
   limits?: { maxRows?: number };
+  /** 公开源抓取元数据（按 dataset key），用于节点 coverage / health 标注与暂停告警可视化。 */
+  publicSources?: Record<string, Record<string, unknown>>;
 };
 
 export function sourceRecordUid(dataset: string, sourceKey: string, revision: number): string {
@@ -465,6 +468,7 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
     let errors = 0;
     const rejectedCount = { value: 0 };
     let edgeCounts: EngineNodeResult["edgeCounts"] = {};
+    let sourceCoverage: Record<string, unknown> | null = null;
 
     const setEdgeCounts = (outCount: number, rejectedCountValue: number) => {
       const outgoing = ir.edges.filter((e) => e.from === node.id);
@@ -474,8 +478,19 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
       }
     };
 
-    if (node.kind === "source_table") {
-      const dataset = input.datasets[node.config.dataset] ?? [];
+    if (node.kind === "source_table" || node.kind === "source_http") {
+      const datasetKey =
+        node.kind === "source_table"
+          ? node.config.dataset
+          : datasetKeyForConnector(node.config.connector);
+      const dataset = input.datasets[datasetKey] ?? [];
+      if (node.kind === "source_http") {
+        const statusInfo =
+          input.publicSources?.[datasetKey] ??
+          input.publicSources?.[node.config.connector] ??
+          null;
+        if (statusInfo) sourceCoverage = { ...statusInfo };
+      }
       const fields = node.config.fields;
       const schema = new Map(fields.map((f) => [f.id, f]));
       outputSchema = schema;
@@ -516,11 +531,11 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
         };
       });
       inRows = outRowsList.length;
-    } else if (node.kind === "source_http" || node.kind === "source_sys_events") {
+    } else if (node.kind === "source_sys_events") {
       throw new ApiFailure(
         "SOURCE_NOT_ENABLED",
         501,
-        "公开源与系统源连接器在 Batch 2 启用。",
+        "系统事件源仅供系统投影，不参与可执行流程。",
       );
     } else if (node.kind === "filter") {
       const config = node.config;
@@ -607,7 +622,7 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
           list.push(row);
           groups.set(key, list);
         }
-        const keepSet = new Set<string>();
+        const keepSet = new Set<AutomationRow>();
         const dedupRejected: AutomationRow[] = [];
         const conflicting: { field: string; uid: string }[] = [];
         for (const group of groups.values()) {
@@ -617,9 +632,9 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
             return a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0;
           });
           const chosen = keep === "first" ? sorted[0]! : sorted[sorted.length - 1]!;
-          keepSet.add(chosen.uid);
+          keepSet.add(chosen);
           for (const row of group) {
-            if (row.uid === chosen.uid) continue;
+            if (row === chosen) continue;
             const fields = [...inputSchema.keys()].filter((f) => !f.startsWith("tmp_"));
             const differing = fields.filter(
               (f) => canonicalJson(row.values[f] ?? null) !== canonicalJson(chosen.values[f] ?? null),
@@ -636,7 +651,7 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
             if (differing.length) addReasons(row.uid, ["dedup_conflict"]);
           }
         }
-        finalKept = kept.filter((r) => keepSet.has(r.uid));
+        finalKept = kept.filter((r) => keepSet.has(r));
         rejected.push(...dedupRejected);
         if (conflicting.length) {
           const byField = new Map<string, { count: number; samples: string[] }>();
@@ -1245,8 +1260,21 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
       reasonsByUid,
       memberCountByUid,
     });
+    const sourceStatusPaused =
+      node.kind === "source_http" &&
+      sourceCoverage !== null &&
+      typeof sourceCoverage.status === "string" &&
+      sourceCoverage.status !== "ok";
     const health: EngineNodeResult["health"] =
-      errors > 0 || sentinels.some((s) => !s.suppressed) ? "warning" : "ok";
+      errors > 0 ||
+      sourceStatusPaused ||
+      node.kind === "source_http"
+        ? errors > 0 || sourceStatusPaused || sentinels.some((s) => !s.suppressed)
+          ? "warning"
+          : "ok"
+        : sentinels.some((s) => !s.suppressed)
+          ? "warning"
+          : "ok";
     nodeResults.push({
       nodeId: node.id,
       kind: node.kind,
@@ -1254,7 +1282,12 @@ export async function executeFlow(input: EngineInput): Promise<EngineResult> {
       sketch,
       sentinels,
       edgeCounts,
-      coverage: { inRows, outRows: outRowsList.length, rejected: rejectedRows.length },
+      coverage: {
+        inRows,
+        outRows: outRowsList.length,
+        rejected: rejectedRows.length,
+        ...(sourceCoverage ? { sourceStatus: sourceCoverage } : {}),
+      },
       traces,
       inRows,
       outRows: outRowsList.length,

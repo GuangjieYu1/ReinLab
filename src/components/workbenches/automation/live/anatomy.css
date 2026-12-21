@@ -72,6 +72,32 @@
 }
 .an-top-actions .rh-btn { height: 30px; padding: 0 10px; font-size: 11.5px; }
 .an-top-actions .rh-btn:disabled { opacity: .4; cursor: not-allowed; }
+.an-tpl-drop { position: relative; }
+.an-tpl-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 70;
+  width: 286px;
+  background: var(--rh-white);
+  border: 1.5px solid var(--rh-ink);
+  box-shadow: 6px 6px 0 var(--rh-ink);
+  display: grid;
+}
+.an-tpl-menu button {
+  text-align: left;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--rh-line-2);
+  background: transparent;
+  display: grid;
+  gap: 3px;
+}
+.an-tpl-menu button:last-child { border-bottom: 0; }
+.an-tpl-menu button:hover { background: var(--rh-ink); color: var(--rh-paper); }
+.an-tpl-menu button:hover small { color: #b5b2ac; }
+.an-tpl-menu b { font: 700 12px/1.25 var(--rh-f-ui); }
+.an-tpl-menu small { font: 400 10.5px/1.3 var(--rh-f-mono); color: var(--rh-ink-3); }
 
 /* 主工作区：中间切面 + 下方时间轴 + 右侧 DSH 复盘栏 */
 .an-main {

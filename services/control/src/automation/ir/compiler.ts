@@ -2,6 +2,7 @@ import { Automation } from "@reinlab/contracts";
 import { ApiFailure } from "../../api/errors";
 import { canonicalJson, hashCanonical } from "../common";
 import { deepClone } from "../common";
+import { validateCronUtc } from "../worker/cron";
 
 export type Lane = "ingest" | "clean" | "analyze" | "aggregate" | "alert";
 export const LANE_ORDER: Lane[] = ["ingest", "clean", "analyze", "aggregate", "alert"];
@@ -140,8 +141,6 @@ export function validateFlowIr(input: Automation.FlowIR): FlowValidation {
       hard.push(emptyIssue("SINK_HAS_OUTPUT", "alert_sink 不能有出边。", { nodeId: node.id }));
     if (lane !== "ingest" && incoming.length === 0)
       soft.push(emptyIssue("MISSING_INPUT", "节点缺少输入连接。", { nodeId: node.id }));
-    if (incoming.length > 1)
-      soft.push(emptyIssue("MULTI_INPUT", "多入需要显式同结构并流（首版按边 ID 合并）。", { nodeId: node.id }));
     if (node.kind === "rule_eval") {
       if (ruleIds.has(node.config.ruleId))
         hard.push(
@@ -162,9 +161,9 @@ export function validateFlowIr(input: Automation.FlowIR): FlowValidation {
           }),
         );
     }
-    if (node.kind === "source_http" || node.kind === "source_sys_events")
+    if (node.kind === "source_sys_events")
       soft.push(
-        emptyIssue("SOURCE_NOT_ENABLED", "公开源与系统源在 Batch 2 才启用。", {
+        emptyIssue("SOURCE_NOT_ENABLED", "系统事件源仅供系统投影，不参与可执行流程。", {
           nodeId: node.id,
         }),
       );
@@ -194,6 +193,28 @@ export function validateFlowIr(input: Automation.FlowIR): FlowValidation {
         measures.add(m.as);
       }
     }
+  }
+  let cronTriggers = 0;
+  for (const trigger of ir.triggers) {
+    if (trigger.kind !== "cron") continue;
+    cronTriggers += 1;
+    if (cronTriggers > 1) {
+      hard.push(
+        emptyIssue(
+          "DUPLICATE_CRON_TRIGGER",
+          "同一条流程只允许一个 cron 触发器（auto_schedule 每流程一行）。",
+        ),
+      );
+      continue;
+    }
+    const cron = validateCronUtc(trigger.utc);
+    if (!cron.ok)
+      hard.push(
+        emptyIssue(
+          "CRON_INVALID",
+          `Cron 表达式不合法：${cron.error ?? trigger.utc}`,
+        ),
+      );
   }
   for (const tap of ir.taps) {
     if (!nodeById.has(tap.nodeId))
@@ -264,7 +285,7 @@ export function compileForExecution(ir: Automation.FlowIR): string[] {
       issues: validation.hard,
     });
   const complete = validation.soft.filter((issue) =>
-    ["MISSING_INPUT", "MULTI_INPUT", "MISSING_SINK", "RULE_SINK_INVALID", "UNREACHABLE_NODE"].includes(
+    ["MISSING_INPUT", "MISSING_SINK", "RULE_SINK_INVALID", "UNREACHABLE_NODE"].includes(
       issue.code,
     ),
   );

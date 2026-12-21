@@ -35,6 +35,7 @@ import {
   assertFlowWritable,
   getRevisionRow,
   loadFlowContext,
+  syncFlowScheduleTx,
   type RevisionRow,
 } from "../service";
 import {
@@ -51,6 +52,25 @@ import {
   leadBucketOf,
   packTimeseriesRows,
 } from "../templates/aviation-pack";
+import {
+  combinePublicFeedStatuses,
+  datasetKeyForConnector,
+  fetchPublicFeed,
+  type PublicConnector,
+  type PublicFeedOptions,
+  type PublicFeedRecord,
+  type PublicFeedRequest,
+  type PublicFeedResult,
+  type PublicFetchLike,
+  type PublicFetchStatus,
+} from "../connectors/public-feeds";
+import { publicTemplateBySlug, isPublicTemplateSlug } from "../templates/public-templates";
+import {
+  dueSlotsUntil,
+  nextCronSlot,
+  parseCron,
+  slotKeyOf,
+} from "./cron";
 import { loadIncidentContext, referenceTextForBundle } from "../assistant/bundle";
 import {
   BUNDLE_MAX_UTF8_BYTES,
@@ -75,6 +95,8 @@ export type AutomationWorkerDeps = {
   dockerHost?: string;
   pollMs?: number;
   leaseMs?: number;
+  publicFetch?: PublicFetchLike;
+  publicFeedOptions?: PublicFeedOptions;
   logger?: (entry: Record<string, unknown>) => void;
 };
 
@@ -103,7 +125,11 @@ type WorkerContext = {
   leaseMs: number;
   tapWriter: SideTapWriter;
   log: (entry: Record<string, unknown>) => void;
+  publicFetch?: PublicFetchLike;
+  publicFeedOptions?: PublicFeedOptions;
 };
+
+type Row = Record<string, any>;
 
 type TimeseriesDbRow = {
   dataset: string;
@@ -181,6 +207,8 @@ function sourceDatasetsForIr(ir: Automation.FlowIR): Set<string> {
   const sets = new Set<string>();
   for (const node of ir.nodes) {
     if (node.kind === "source_table") sets.add(node.config.dataset);
+    if (node.kind === "source_http")
+      sets.add(datasetKeyForConnector(node.config.connector));
   }
   return sets;
 }
@@ -200,6 +228,8 @@ function schemasForIr(ir: Automation.FlowIR): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const node of ir.nodes) {
     if (node.kind === "source_table") out[node.config.dataset] = node.config.fields;
+    if (node.kind === "source_http")
+      out[datasetKeyForConnector(node.config.connector)] = node.config.fields;
     if (node.kind === "lookup_baseline" && out[node.config.dataset] === undefined) {
       out[node.config.dataset] = {
         kind: "lookup_baseline",
@@ -384,6 +414,241 @@ async function loadPrograms(
   return programs;
 }
 
+type PublicManifestRequest = PublicFeedRequest & { rawRef?: string; rawBody?: string };
+
+type PublicManifestSnapshot = {
+  connector: PublicConnector;
+  datasetKey: string;
+  status: PublicFetchStatus;
+  fetchedAt: string;
+  sourceAt: string | null;
+  httpStatus: number | null;
+  latencyMs: number;
+  retryAfterSec?: number;
+  failures: string[];
+  coverage: Record<string, unknown>;
+  recordsCount: number;
+  effectiveRecords: number;
+  requests: PublicManifestRequest[];
+  rawRefs: string[];
+};
+
+type PreparedPublicSources = {
+  datasetKey: string;
+  datasets: Record<string, DatasetRecord[]>;
+  snapshots: PublicManifestSnapshot[];
+  summaries: Record<string, Record<string, unknown>>;
+  summaryByConnector: Record<string, Record<string, unknown>>;
+  rawFiles: CasPutResult[];
+  issues: Automation.Issue[];
+  overallStatus: PublicFetchStatus | null;
+};
+
+function publicRecordToDataset(record: PublicFeedRecord, datasetKey: string): DatasetRecord {
+  return {
+    dataset: datasetKey,
+    sourceKey: record.sourceKey,
+    revision: record.revision,
+    eventTime: record.eventTime,
+    availableAt: record.availableAt,
+    entityKey: record.entityKey,
+    metric: record.metric,
+    value: record.value,
+    unit: record.unit,
+    payload: record.payload,
+    contentHash: record.contentHash,
+    uid: sourceRecordUid(datasetKey, record.sourceKey, record.revision),
+  };
+}
+
+function summarizePublicSnapshot(snapshot: PublicManifestSnapshot): Record<string, unknown> {
+  return {
+    connector: snapshot.connector,
+    datasetKey: snapshot.datasetKey,
+    status: snapshot.status,
+    fetchedAt: snapshot.fetchedAt,
+    sourceAt: snapshot.sourceAt,
+    httpStatus: snapshot.httpStatus,
+    latencyMs: snapshot.latencyMs,
+    ...(snapshot.retryAfterSec !== undefined ? { retryAfterSec: snapshot.retryAfterSec } : {}),
+    failures: snapshot.failures.slice(0, 20),
+    coverage: snapshot.coverage,
+    recordsCount: snapshot.recordsCount,
+    effectiveRecords: snapshot.effectiveRecords,
+    requestCount: snapshot.requests.length,
+    requests: snapshot.requests.map((req) => {
+      const { rawBody: _rawBody, ...rest } = req;
+      return rest;
+    }),
+  };
+}
+
+function sourceConnectorsOfIr(ir: Automation.FlowIR): Array<{ connector: PublicConnector; nodeIds: string[] }> {
+  const map = new Map<PublicConnector, string[]>();
+  for (const node of ir.nodes) {
+    if (node.kind !== "source_http") continue;
+    const list = map.get(node.config.connector) ?? [];
+    list.push(node.id);
+    map.set(node.config.connector, list);
+  }
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([connector, nodeIds]) => ({ connector, nodeIds }));
+}
+
+async function preparePublicSources(
+  ctx: WorkerContext,
+  accountId: string,
+  ir: Automation.FlowIR,
+  cas: CasStore,
+): Promise<PreparedPublicSources> {
+  const connectors = sourceConnectorsOfIr(ir);
+  const slice: PreparedPublicSources = {
+    datasetKey: "",
+    datasets: {},
+    snapshots: [],
+    summaries: {},
+    summaryByConnector: {},
+    rawFiles: [],
+    issues: [],
+    overallStatus: connectors.length ? "ok" : null,
+  };
+  if (!connectors.length) return slice;
+  const results: PublicFeedResult[] = [];
+  for (const entry of connectors) {
+    const result = await fetchPublicFeed(entry.connector, {
+      ...(ctx.publicFeedOptions ?? {}),
+      ...(ctx.publicFetch ? { fetch: ctx.publicFetch } : {}),
+    });
+    results.push(result);
+    const datasetKey = datasetKeyForConnector(entry.connector);
+    const requests: PublicManifestRequest[] = [];
+    const rawRefs: string[] = [];
+    for (const req of result.requests) {
+      const copy: PublicManifestRequest = { ...req };
+      if (req.ok && req.bodyText !== undefined) {
+        const written = await cas.putRawText(req.bodyText);
+        copy.rawRef = written.hash;
+        copy.rawBody = req.bodyText;
+        rawRefs.push(written.hash);
+        slice.rawFiles.push(written);
+      }
+      requests.push(copy);
+    }
+    const snapshot: PublicManifestSnapshot = {
+      connector: entry.connector,
+      datasetKey,
+      status: result.status,
+      fetchedAt: result.fetchedAt,
+      sourceAt: result.sourceAt,
+      httpStatus: result.httpStatus,
+      latencyMs: result.latencyMs,
+      ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
+      failures: result.failures,
+      coverage: result.coverage,
+      recordsCount: result.records.length,
+      effectiveRecords: result.status === "ok" ? result.records.length : 0,
+      requests,
+      rawRefs,
+    };
+    slice.snapshots.push(snapshot);
+    slice.datasets[datasetKey] =
+      result.status === "ok"
+        ? result.records.map((record) => publicRecordToDataset(record, datasetKey))
+        : [];
+    const summary = summarizePublicSnapshot(snapshot);
+    slice.summaries[datasetKey] = summary;
+    slice.summaryByConnector[entry.connector] = summary;
+    if (result.status !== "ok") {
+      const nodeId = entry.nodeIds[0];
+      slice.issues.push({
+        code:
+          result.status === "partial"
+            ? "PUBLIC_SOURCE_PARTIAL"
+            : result.status === "stale"
+              ? "PUBLIC_SOURCE_STALE"
+              : "PUBLIC_SOURCE_FAILED",
+        ...(nodeId ? { nodeId } : {}),
+        message: `公开源 ${entry.connector} 状态 ${result.status}：${(result.failures[0] ?? "无可用响应").slice(0, 700)}`,
+        retryable: true,
+      });
+    }
+  }
+  slice.overallStatus = combinePublicFeedStatuses(results.map((result) => result.status));
+  return slice;
+}
+
+function preparedFromManifest(manifest: FrozenManifest): PreparedPublicSources {
+  const snapshots = (Array.isArray(manifest.publicSources)
+    ? manifest.publicSources
+    : []) as unknown as PublicManifestSnapshot[];
+  const slice: PreparedPublicSources = {
+    datasetKey: "",
+    datasets: {},
+    snapshots,
+    summaries: {},
+    summaryByConnector: {},
+    rawFiles: [],
+    issues: [],
+    overallStatus: null,
+  };
+  if (!snapshots.length) return slice;
+  const statuses: PublicFetchStatus[] = [];
+  for (const snapshot of snapshots) {
+    if (!snapshot || typeof snapshot !== "object") continue;
+    const normalized: PublicManifestSnapshot = {
+      connector: snapshot.connector,
+      datasetKey: snapshot.datasetKey ?? datasetKeyForConnector(snapshot.connector),
+      status: snapshot.status ?? "failed",
+      fetchedAt: snapshot.fetchedAt ?? manifest.asOf,
+      sourceAt: snapshot.sourceAt ?? null,
+      httpStatus: snapshot.httpStatus ?? null,
+      latencyMs: Number(snapshot.latencyMs ?? 0),
+      ...(snapshot.retryAfterSec !== undefined ? { retryAfterSec: snapshot.retryAfterSec } : {}),
+      failures: Array.isArray(snapshot.failures) ? snapshot.failures : [],
+      coverage:
+        snapshot.coverage && typeof snapshot.coverage === "object"
+          ? (snapshot.coverage as Record<string, unknown>)
+          : {},
+      recordsCount: Number(snapshot.recordsCount ?? 0),
+      effectiveRecords: Number(snapshot.effectiveRecords ?? 0),
+      requests: Array.isArray(snapshot.requests)
+        ? (snapshot.requests as PublicManifestRequest[])
+        : [],
+      rawRefs: Array.isArray(snapshot.rawRefs) ? snapshot.rawRefs : [],
+    };
+    statuses.push(normalized.status);
+    const summary = summarizePublicSnapshot(normalized);
+    slice.summaries[normalized.datasetKey] = summary;
+    slice.summaryByConnector[normalized.connector] = summary;
+    if (normalized.status !== "ok") {
+      slice.issues.push({
+        code:
+          normalized.status === "partial"
+            ? "PUBLIC_SOURCE_PARTIAL"
+            : normalized.status === "stale"
+              ? "PUBLIC_SOURCE_STALE"
+              : "PUBLIC_SOURCE_FAILED",
+        message: `公开源 ${normalized.connector} 状态 ${normalized.status}（冻结输入）`,
+        retryable: true,
+      });
+    }
+  }
+  slice.overallStatus = statuses.length ? combinePublicFeedStatuses(statuses) : null;
+  return slice;
+}
+
+function publicExtraFromPrepared(
+  prepared: PreparedPublicSources | null,
+): Record<string, unknown> {
+  if (!prepared || prepared.overallStatus === null) return {};
+  return {
+    source_status: prepared.overallStatus,
+    sourceStatus: prepared.overallStatus,
+    source_statuses: prepared.summaryByConnector,
+  };
+}
+
 function buildFrozenManifest(input: {
   accountId: string;
   dossierId: string;
@@ -395,11 +660,42 @@ function buildFrozenManifest(input: {
   fsmBefore: Record<string, AlertStateSnapshot>;
   programs: Record<string, string>;
   runtime: PythonSandboxRuntime;
+  publicSources?: PublicManifestSnapshot[];
 }): FrozenManifest {
   const schemas = schemasForIr(input.ir);
-  const datasetNames = [...new Set([...datasetsForIr(input.ir), ...Object.keys(input.datasets)])].sort();
+  const publicByDataset = new Map(
+    (input.publicSources ?? []).map((snapshot) => [snapshot.datasetKey, snapshot]),
+  );
+  const datasetNames = [
+    ...new Set([
+      ...datasetsForIr(input.ir),
+      ...Object.keys(input.datasets),
+      ...[...publicByDataset.keys()],
+    ]),
+  ].sort();
   const sources: FrozenManifest["sources"] = datasetNames.map((dataset) => {
     const records = input.datasets[dataset] ?? [];
+    const snapshot = publicByDataset.get(dataset);
+    if (snapshot) {
+      return {
+        sourceId: dataset,
+        queryHash: hashCanonical({
+          v: 1,
+          accountId: input.accountId,
+          dossierId: input.dossierId,
+          dataset,
+          asOf: input.asOf,
+          connector: snapshot.connector,
+        }),
+        observedAt: snapshot.fetchedAt,
+        watermark: snapshot.sourceAt,
+        schemaHash: hashCanonical(schemas[dataset] ?? { dataset }),
+        rawRefs: snapshot.rawRefs,
+        normalizedRefs:
+          snapshot.status === "ok" ? [hashCanonical(records)] : [],
+        status: snapshot.status,
+      };
+    }
     const watermark = records.length
       ? records.reduce((max, r) => (r.availableAt > max ? r.availableAt : max), records[0]!.availableAt)
       : null;
@@ -429,6 +725,7 @@ function buildFrozenManifest(input: {
     engineDigest: hashCanonical({ engine: "reinlab-automation-deterministic-engine-v1" }),
     irHash: hashCanonical(input.ir),
     sources,
+    ...(input.publicSources ? { publicSources: input.publicSources as unknown as Array<Record<string, unknown>> } : {}),
     baselines: baselinesForIr(input.ir).map((entry) => ({
       dataset: entry.dataset,
       asOf: input.asOf,
@@ -538,6 +835,8 @@ type PersistRunResultInput = {
   flowVersion: number;
   expected: { rev: number; irHash: string; version: number | null; mode: string };
   requireActiveVersion: boolean;
+  runIssues?: Automation.Issue[];
+  publicRawFiles?: CasPutResult[];
   job?: { jobId: string; generation: string; resultExtra?: Record<string, unknown> } | null;
 };
 
@@ -602,6 +901,14 @@ async function persistRunResultTx(
       ownerId: runId,
       slot: `${nodeId}:trace`,
       expiresAt: daysFromNow(14),
+    });
+  }
+  for (let index = 0; index < (input.publicRawFiles ?? []).length; index += 1) {
+    await registerCasFile(client, accountId, input.publicRawFiles![index]!, {
+      ownerType: "run",
+      ownerId: runId,
+      slot: `public-source:${index}`,
+      expiresAt: daysFromNow(90),
     });
   }
 
@@ -738,10 +1045,17 @@ async function persistRunResultTx(
   const updatedRun = await client.query(
     `update auto_run
         set state='succeeded', input_manifest_cas=$4, result_cas=$5,
-            issues='[]'::jsonb, ended_at=now()
+            issues=$6::jsonb, ended_at=now()
       where account_id=$1 and dossier_id=$2 and run_id=$3
         and state in ('queued','running','failed')`,
-    [accountId, dossierId, runId, artifacts.manifestCas.hash, artifacts.resultCas.hash],
+    [
+      accountId,
+      dossierId,
+      runId,
+      artifacts.manifestCas.hash,
+      artifacts.resultCas.hash,
+      JSON.stringify(input.runIssues ?? []),
+    ],
   );
   if (!updatedRun.rowCount)
     throw new ApiFailure("RUN_NOT_FOUND", 409, "运行状态已变化，无法写回结果。");
@@ -768,6 +1082,11 @@ async function persistRunResultTx(
     );
     if (!updatedJob.rowCount)
       throw new ApiFailure("JOB_LEASE_LOST", 409, "任务租约已被接管，结果拒绝提交。");
+    await client.query(
+      `update auto_schedule set active_job_id=null
+        where account_id=$1 and active_job_id=$2`,
+      [accountId, input.job.jobId],
+    );
   }
 }
 
@@ -830,7 +1149,7 @@ async function failClaimedJob(
     await ctx.db.withAccount(accountId, async (client) => {
       const row = (
         await client.query(
-          `select state,generation,lease_until,kind,payload
+          `select state,generation,lease_until,kind,payload,attempt
              from auto_job
             where account_id=$1 and job_id=$2
             for update`,
@@ -844,23 +1163,46 @@ async function failClaimedJob(
       )
         return;
       if (row.lease_until && new Date(row.lease_until).getTime() <= Date.now()) return;
+      const payload = (row.payload ?? {}) as Record<string, unknown>;
+      const runId = payloadRunId(payload);
+      const retryable = issues.some((issue) => issue.retryable);
+      const attempt = Number(row.attempt ?? 0);
+      if (retryable && attempt <= 3) {
+        const backoffSec = [30, 120, 600][Math.min(2, Math.max(0, attempt - 1))]!;
+        await client.query(
+          `update auto_job
+              set state='queued', issues=$3::jsonb, result=null, lease_until=null,
+                  next_at=now() + ($4::int * interval '1 second')
+            where account_id=$1 and job_id=$2`,
+          [accountId, claim.jobId, JSON.stringify(issues), backoffSec],
+        );
+        if (runId) {
+          await client.query(
+            `update auto_run set state='queued', issues=$4::jsonb
+              where account_id=$1 and dossier_id=$2 and run_id=$3
+                and state in ('queued','running')`,
+            [accountId, claim.dossierId, runId, JSON.stringify(issues)],
+          );
+        }
+        ctx.log({
+          code: "AUTOMATION_JOB_RETRY_SCHEDULED",
+          accountId,
+          jobId: claim.jobId,
+          backoffSec,
+        });
+        return;
+      }
       await client.query(
         `update auto_job
             set state='failed', issues=$3::jsonb, result=null, lease_until=null
           where account_id=$1 and job_id=$2`,
         [accountId, claim.jobId, JSON.stringify(issues)],
       );
-      const payload = (row.payload ?? {}) as Record<string, unknown>;
-      const runId = payloadRunId(payload);
-      if (runId) {
-        await client.query(
-          `update auto_run
-              set state='failed', issues=$4::jsonb, ended_at=now()
-            where account_id=$1 and dossier_id=$2 and run_id=$3
-              and state in ('queued','running')`,
-          [accountId, claim.dossierId, runId, JSON.stringify(issues)],
-        );
-      }
+      await client.query(
+        `update auto_schedule set active_job_id=null
+          where account_id=$1 and active_job_id=$2`,
+        [accountId, claim.jobId],
+      );
       if (String(row.kind) === "replay_diff") {
         const diffId = payloadDiffId(payload);
         if (diffId) {
@@ -1172,6 +1514,302 @@ async function insertTransitionsTx(
   }
 }
 
+async function handlePublicTemplateEnsure(
+  ctx: WorkerContext,
+  accountId: string,
+  claim: ClaimedJob,
+  slug: string,
+): Promise<void> {
+  const dossierId = claim.dossierId;
+  const def = publicTemplateBySlug(slug);
+  if (!def) throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "找不到该内建公开源模板。");
+  if (
+    claim.payload.packId !== def.packId ||
+    claim.payload.templateDigest !== def.templateDigest
+  )
+    throw new ApiFailure("TEMPLATE_DIGEST_MISMATCH", 422, "公开源模板摘要与安装请求不一致。");
+  const cas = casFor(ctx, accountId);
+  const checked = await ctx.db.withAccountSnapshot(accountId, async (client) => {
+    const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: false });
+    const revision = await getRevisionRow(client, accountId, dossierId, 1);
+    if (flow.kind !== "template" || flow.slug !== slug)
+      throw new ApiFailure("TEMPLATE_CONTEXT_INVALID", 422, "安装上下文不是公开源模板流程。");
+    if (
+      !revision ||
+      revision.hash !== def.templateDigest ||
+      hashCanonical(revision.ir) !== def.templateDigest
+    )
+      throw new ApiFailure("TEMPLATE_DIGEST_MISMATCH", 422, "模板 v1 修订与固定摘要不一致。");
+    return { activeVersion: flow.activeVersion };
+  });
+  if (checked.activeVersion !== null) {
+    await withOwnedJobTx(ctx, accountId, claim, async (client) => {
+      const updated = await client.query(
+        `update auto_job
+            set state='succeeded', result=$4::jsonb, issues='[]'::jsonb, lease_until=null
+          where account_id=$1 and job_id=$2 and generation=$3::bigint and state='running'`,
+        [
+          accountId,
+          claim.jobId,
+          claim.generation,
+          JSON.stringify({ dossierId, version: checked.activeVersion }),
+        ],
+      );
+      if (!updated.rowCount)
+        throw new ApiFailure("JOB_LEASE_LOST", 409, "任务租约已被接管，结果拒绝提交。");
+    });
+    return;
+  }
+  const runId = uuidFromSeed(
+    `public-template:${dossierId}:${slug}:${def.templateDigest}`,
+  );
+  const ensured = await ctx.db.withAccount(accountId, async (client) => {
+    const flowRow = (
+      await client.query(
+        `select active_version,head_rev from auto_flow
+          where account_id=$1 and dossier_id=$2 for update`,
+        [accountId, dossierId],
+      )
+    ).rows[0];
+    if (!flowRow) throw new ApiFailure("FLOW_NOT_FOUND", 404, "模板流程不存在。");
+    if (flowRow.active_version !== null)
+      return {
+        alreadyActive: true,
+        activeVersion: Number(flowRow.active_version),
+        runId,
+        seed: "",
+        asOf: new Date().toISOString(),
+        state: "succeeded",
+        manifestCas: null as string | null,
+      };
+    let row = (
+      await client.query(
+        `select run_id,run_seq,seed,as_of,state,input_manifest_cas
+           from auto_run
+          where account_id=$1 and dossier_id=$2 and run_id=$3 for update`,
+        [accountId, dossierId, runId],
+      )
+    ).rows[0];
+    if (!row) {
+      const seqRow = (
+        await client.query(
+          `update auto_flow set next_run_seq=next_run_seq+1
+            where account_id=$1 and dossier_id=$2 returning next_run_seq`,
+          [accountId, dossierId],
+        )
+      ).rows[0];
+      const runSeq = Number(seqRow.next_run_seq);
+      const seed = hashCanonical({ accountId, dossierId, runId, runSeq });
+      const asOf = new Date().toISOString();
+      await client.query(
+        `insert into auto_run(account_id,run_id,dossier_id,run_seq,job_id,mode,version,
+           rev,ir_hash,seed,as_of,state,issues)
+         values($1,$2,$3,$4,$5,'bootstrap',null,1,$6,$7,$8::timestamptz,'running','[]'::jsonb)`,
+        [
+          accountId,
+          runId,
+          dossierId,
+          runSeq,
+          claim.jobId,
+          def.templateDigest,
+          seed,
+          asOf,
+        ],
+      );
+      row = {
+        run_id: runId,
+        run_seq: runSeq,
+        seed,
+        as_of: asOf,
+        state: "running",
+        input_manifest_cas: null,
+      };
+    } else if (String(row.state) !== "succeeded") {
+      await client.query(
+        `update auto_run
+            set state='running', job_id=$4, issues='[]'::jsonb, ended_at=null
+          where account_id=$1 and dossier_id=$2 and run_id=$3
+            and state in ('queued','running','failed')`,
+        [accountId, dossierId, runId, claim.jobId],
+      );
+      row.state = "running";
+    }
+    return {
+      alreadyActive: false,
+      activeVersion: null as number | null,
+      runId,
+      seed: String(row.seed),
+      asOf: isoOf(row.as_of),
+      state: String(row.state),
+      manifestCas: row.input_manifest_cas ? String(row.input_manifest_cas) : null,
+    };
+  });
+
+  if (ensured.alreadyActive) {
+    await withOwnedJobTx(ctx, accountId, claim, async (client) => {
+      const updated = await client.query(
+        `update auto_job
+            set state='succeeded', result=$4::jsonb, issues='[]'::jsonb, lease_until=null
+          where account_id=$1 and job_id=$2 and generation=$3::bigint and state='running'`,
+        [
+          accountId,
+          claim.jobId,
+          claim.generation,
+          JSON.stringify({ dossierId, version: ensured.activeVersion }),
+        ],
+      );
+      if (!updated.rowCount)
+        throw new ApiFailure("JOB_LEASE_LOST", 409, "任务租约已被接管，结果拒绝提交。");
+    });
+    return;
+  }
+
+  let preparedPublic: PreparedPublicSources | null = null;
+  let engineResult: EngineResult | null = null;
+  if (ensured.state === "succeeded") {
+    if (ensured.manifestCas) {
+      try {
+        const manifest = await cas.getJson<FrozenManifest>(ensured.manifestCas);
+        preparedPublic = preparedFromManifest(manifest);
+      } catch {
+        preparedPublic = null;
+      }
+    }
+  } else {
+    preparedPublic = await preparePublicSources(ctx, accountId, def.ir, cas);
+    const runtime = pythonRuntimeFor(ctx);
+    const fsmBefore = await loadFsmBefore(ctx.db, accountId, dossierId, "live");
+    const manifest = buildFrozenManifest({
+      accountId,
+      dossierId,
+      ir: def.ir,
+      asOf: ensured.asOf,
+      runSeed: ensured.seed,
+      datasets: preparedPublic.datasets,
+      newObservationIds: null,
+      fsmBefore,
+      programs: {},
+      runtime,
+      ...(preparedPublic.snapshots.length
+        ? { publicSources: preparedPublic.snapshots }
+        : {}),
+    });
+    engineResult = await executeFlow({
+      ir: def.ir,
+      runId: ensured.runId,
+      runSeed: ensured.seed,
+      asOf: ensured.asOf,
+      namespace: "live",
+      datasets: preparedPublic.datasets,
+      newObservationIds: null,
+      fsmBefore,
+      effectiveSuppressions: def.ir.suppressedSentinels,
+      deliverNotification:
+        preparedPublic.overallStatus !== null && preparedPublic.overallStatus !== "ok"
+          ? () => false
+          : () => true,
+      programs: {},
+      python: runtime,
+      ...(Object.keys(preparedPublic.summaries).length
+        ? { publicSources: preparedPublic.summaries }
+        : {}),
+    });
+    const artifacts = await writeRunArtifacts(cas, ensured.runId, manifest, engineResult);
+    await withOwnedJobTx(ctx, accountId, claim, async (client) => {
+      await persistRunResultTx(client, {
+        accountId,
+        dossierId,
+        runId: ensured.runId,
+        ir: def.ir,
+        engineResult: engineResult!,
+        artifacts,
+        persistNamespace: "live",
+        flowVersion: 1,
+        expected: {
+          rev: 1,
+          irHash: def.templateDigest,
+          version: null,
+          mode: "bootstrap",
+        },
+        requireActiveVersion: false,
+        runIssues: preparedPublic!.issues,
+        ...(preparedPublic!.rawFiles.length
+          ? { publicRawFiles: preparedPublic!.rawFiles }
+          : {}),
+        job: null,
+      });
+    });
+  }
+
+  let publishedAt = new Date().toISOString();
+  let finalizedVersion = 1;
+  await withOwnedJobTx(ctx, accountId, claim, async (client) => {
+    const flowRow = (
+      await client.query(
+        `select active_version,head_rev from auto_flow
+          where account_id=$1 and dossier_id=$2 for update`,
+        [accountId, dossierId],
+      )
+    ).rows[0];
+    if (!flowRow) throw new ApiFailure("FLOW_NOT_FOUND", 404, "模板流程不存在。");
+    let version = flowRow.active_version === null ? null : Number(flowRow.active_version);
+    if (version === null) {
+      const inserted = (
+        await client.query(
+          `insert into auto_version(account_id,dossier_id,version,rev,hash,diff_id)
+           values($1,$2,1,1,$3,null) returning published_at`,
+          [accountId, dossierId, def.templateDigest],
+        )
+      ).rows[0];
+      publishedAt = isoOf(inserted.published_at);
+      await client.query(
+        `update auto_flow
+            set active_version=1, head_rev=greatest(head_rev,1)
+          where account_id=$1 and dossier_id=$2`,
+        [accountId, dossierId],
+      );
+      version = 1;
+      await syncFlowScheduleTx(client, accountId, dossierId, def.ir, publishedAt);
+    }
+    finalizedVersion = version;
+    const jobResult = {
+      dossierId,
+      version,
+      runId: ensured.runId,
+      templateSlug: slug,
+      packId: def.packId,
+      ...(engineResult
+        ? {
+            summaryHash: engineResult.summaryHash,
+            rowCount: engineResult.rowCount,
+            taps: engineResult.tapCaptures.length,
+            ...(engineResult.tapCaptures.length
+              ? {
+                  tapTargets: engineResult.tapCaptures.map((tap) => ({
+                    nodeId: tap.nodeId,
+                    tapId: tap.tapId,
+                  })),
+                }
+              : {}),
+          }
+        : {}),
+      ...publicExtraFromPrepared(preparedPublic),
+    };
+    const updated = await client.query(
+      `update auto_job
+          set state='succeeded', result=$4::jsonb, issues='[]'::jsonb, lease_until=null
+        where account_id=$1 and job_id=$2 and generation=$3::bigint and state='running'`,
+      [accountId, claim.jobId, claim.generation, JSON.stringify(jobResult)],
+    );
+    if (!updated.rowCount)
+      throw new ApiFailure("JOB_LEASE_LOST", 409, "任务租约已被接管，结果拒绝提交。");
+  });
+  void finalizedVersion;
+  void publishedAt;
+  if (engineResult?.tapCaptures.length)
+    await enqueueTapCaptures(ctx.tapWriter, accountId, ensured.runId, engineResult.tapCaptures);
+}
+
 async function handleTemplateEnsure(
   ctx: WorkerContext,
   accountId: string,
@@ -1180,8 +1818,12 @@ async function handleTemplateEnsure(
   const payload = claim.payload;
   const dossierId = claim.dossierId;
   const slug = String(payload.slug ?? "");
+  if (isPublicTemplateSlug(slug)) {
+    await handlePublicTemplateEnsure(ctx, accountId, claim, slug);
+    return;
+  }
   if (slug !== "aviation-risk")
-    throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "Batch 1 仅支持 aviation-risk 模板。");
+    throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "找不到该内建模板。");
   const pack = built_in_aviation_scenario_v1;
   if (
     payload.packId !== pack.id ||
@@ -1450,7 +2092,8 @@ async function handleRun(
     const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: false });
     const runRow = (
       await client.query(
-        `select run_id,dossier_id,run_seq,job_id,mode,version,rev,ir_hash,seed,as_of,state
+        `select run_id,dossier_id,run_seq,job_id,mode,version,rev,ir_hash,seed,as_of,state,
+                input_manifest_cas
            from auto_run
           where account_id=$1 and dossier_id=$2 and run_id=$3`,
         [accountId, dossierId, runId],
@@ -1501,6 +2144,14 @@ async function handleRun(
   let newObservationIds: string[] | null = null;
   let fsmBefore: Record<string, AlertStateSnapshot> = {};
   let programs: Record<string, string> = {};
+  let preparedPublic: PreparedPublicSources | null = null;
+  const hasPublicSources = revision.ir.nodes.some((node) => node.kind === "source_http");
+  const attachFreshPublicSources = async (): Promise<void> => {
+    if (!hasPublicSources) return;
+    preparedPublic = await preparePublicSources(ctx, accountId, revision.ir, cas);
+    for (const [key, rows] of Object.entries(preparedPublic.datasets))
+      datasets[key] = rows;
+  };
   const sampleRunId =
     isDry && typeof payload.sampleRunId === "string" && isUuid(payload.sampleRunId)
       ? payload.sampleRunId
@@ -1534,6 +2185,7 @@ async function handleRun(
       newObservationIds = sampleManifest.frozenInputs.newObservationIds;
       fsmBefore = sampleManifest.frozenInputs.fsmBefore;
       programs = { ...sampleManifest.frozenInputs.programs };
+      preparedPublic = preparedFromManifest(sampleManifest);
     } else {
       const limit = typeof payload.limit === "number" ? payload.limit : 200;
       datasets = await loadDatasets(
@@ -1545,58 +2197,73 @@ async function handleRun(
         { limit, sourceDatasets },
       );
       programs = await loadPrograms(ctx.db, accountId, dossierId, cas);
+      await attachFreshPublicSources();
     }
   } else {
-    const limit = isDry && typeof payload.limit === "number" ? payload.limit : undefined;
-    datasets = await loadDatasets(
-      ctx.db,
-      accountId,
-      dossierId,
-      datasetsForIr(revision.ir),
-      asOf,
-      { ...(limit ? { limit } : {}), sourceDatasets },
-    );
-    if (isDry) {
-      fsmBefore = {};
+    const existingManifestCas =
+      runRow.input_manifest_cas ? String(runRow.input_manifest_cas) : null;
+    if (existingManifestCas) {
+      // 冻结后重试：严格沿用原 manifest，不再访问最新表或外网。
+      const frozenManifest = await cas.getJson<FrozenManifest>(existingManifestCas);
+      asOf = frozenManifest.asOf;
+      datasets = sliceFrozenDatasets(frozenManifest.frozenInputs.datasets, sourceDatasets);
+      newObservationIds = frozenManifest.frozenInputs.newObservationIds;
+      fsmBefore = frozenManifest.frozenInputs.fsmBefore;
+      programs = { ...frozenManifest.frozenInputs.programs };
+      preparedPublic = preparedFromManifest(frozenManifest);
     } else {
-      fsmBefore = await loadFsmBefore(ctx.db, accountId, dossierId, "live");
-    }
-    programs = await loadPrograms(ctx.db, accountId, dossierId, cas);
-    if (isIngest) {
-      const fromPayload = Array.isArray(payload.observationKeys)
-        ? (payload.observationKeys as unknown[])
-            .map((entry) => {
-              if (!entry || typeof entry !== "object") return null;
-              const rec = entry as { uid?: unknown; sourceKey?: unknown; revision?: unknown };
-              if (typeof rec.uid === "string" && /^[0-9a-f]{64}$/.test(rec.uid)) return rec.uid;
-              if (typeof rec.sourceKey === "string" && typeof rec.revision === "number")
-                return sourceRecordUid("aviation_flight_ops", rec.sourceKey, rec.revision);
-              return null;
-            })
-            .filter((uid): uid is string => Boolean(uid))
-        : [];
-      if (fromPayload.length) {
-        newObservationIds = [...new Set(fromPayload)];
+      const limit = isDry && typeof payload.limit === "number" ? payload.limit : undefined;
+      datasets = await loadDatasets(
+        ctx.db,
+        accountId,
+        dossierId,
+        datasetsForIr(revision.ir),
+        asOf,
+        { ...(limit ? { limit } : {}), sourceDatasets },
+      );
+      if (isDry) {
+        fsmBefore = {};
       } else {
-        const keys = await ctx.db.withAccountSnapshot(accountId, async (client) => {
-          const rows = (
-            await client.query(
-              `select dataset,source_key,revision from auto_timeseries_record
-                where account_id=$1 and dossier_id=$2 and ingest_run_id=$3
-                order by source_key,revision`,
-              [accountId, dossierId, runId],
-            )
-          ).rows;
-          return rows.map((row) =>
-            sourceRecordUid(
-              String(row.dataset),
-              String(row.source_key),
-              Number(row.revision),
-            ),
-          );
-        });
-        newObservationIds = [...new Set(keys)];
+        fsmBefore = await loadFsmBefore(ctx.db, accountId, dossierId, "live");
       }
+      programs = await loadPrograms(ctx.db, accountId, dossierId, cas);
+      if (isIngest) {
+        const fromPayload = Array.isArray(payload.observationKeys)
+          ? (payload.observationKeys as unknown[])
+              .map((entry) => {
+                if (!entry || typeof entry !== "object") return null;
+                const rec = entry as { uid?: unknown; sourceKey?: unknown; revision?: unknown };
+                if (typeof rec.uid === "string" && /^[0-9a-f]{64}$/.test(rec.uid)) return rec.uid;
+                if (typeof rec.sourceKey === "string" && typeof rec.revision === "number")
+                  return sourceRecordUid("aviation_flight_ops", rec.sourceKey, rec.revision);
+                return null;
+              })
+              .filter((uid): uid is string => Boolean(uid))
+          : [];
+        if (fromPayload.length) {
+          newObservationIds = [...new Set(fromPayload)];
+        } else {
+          const keys = await ctx.db.withAccountSnapshot(accountId, async (client) => {
+            const rows = (
+              await client.query(
+                `select dataset,source_key,revision from auto_timeseries_record
+                  where account_id=$1 and dossier_id=$2 and ingest_run_id=$3
+                  order by source_key,revision`,
+                [accountId, dossierId, runId],
+              )
+            ).rows;
+            return rows.map((row) =>
+              sourceRecordUid(
+                String(row.dataset),
+                String(row.source_key),
+                Number(row.revision),
+              ),
+            );
+          });
+          newObservationIds = [...new Set(keys)];
+        }
+      }
+      await attachFreshPublicSources();
     }
   }
 
@@ -1612,6 +2279,9 @@ async function handleRun(
     fsmBefore,
     programs,
     runtime,
+    ...(preparedPublic?.snapshots?.length
+      ? { publicSources: preparedPublic.snapshots }
+      : {}),
   });
   const engineResult = await executeFlow({
     ir: revision.ir,
@@ -1623,9 +2293,18 @@ async function handleRun(
     newObservationIds,
     fsmBefore,
     effectiveSuppressions: revision.ir.suppressedSentinels,
-    deliverNotification: isDry ? () => false : () => true,
+    deliverNotification:
+      isDry ||
+      (preparedPublic !== null &&
+        preparedPublic.overallStatus !== null &&
+        preparedPublic.overallStatus !== "ok")
+        ? () => false
+        : () => true,
     programs,
     python: runtime,
+    ...(preparedPublic?.summaries && Object.keys(preparedPublic.summaries).length
+      ? { publicSources: preparedPublic.summaries }
+      : {}),
   });
   const artifacts = await writeRunArtifacts(cas, runId, manifest, engineResult);
   await withOwnedJobTx(ctx, accountId, claim, async (client) => {
@@ -1645,12 +2324,23 @@ async function handleRun(
         mode: String(runRow.mode),
       },
       requireActiveVersion: !isDry,
+      runIssues: preparedPublic?.issues ?? [],
+      ...(preparedPublic?.rawFiles?.length ? { publicRawFiles: preparedPublic.rawFiles } : {}),
       job: {
         jobId: claim.jobId,
         generation: claim.generation,
-        resultExtra: isIngest
-          ? { accepted: newObservationIds?.length ?? 0 }
-          : {},
+        resultExtra: {
+          ...(isIngest ? { accepted: newObservationIds?.length ?? 0 } : {}),
+          ...publicExtraFromPrepared(preparedPublic),
+          ...(typeof payload.slot === "string" ? { slot: payload.slot } : {}),
+          ...(typeof payload.scheduledSlot === "string"
+            ? { scheduledSlot: payload.scheduledSlot }
+            : {}),
+          ...(typeof payload.skipped === "number" ? { skipped: payload.skipped } : {}),
+          ...(typeof payload.gapSeconds === "number"
+            ? { gapSeconds: payload.gapSeconds }
+            : {}),
+        },
       },
     });
     if (isIngest) {
@@ -2138,8 +2828,8 @@ export function createAutomationWorker(
   options: AutomationWorkerDeps,
 ): AutomationWorker {
   const db = options.db;
-  const pollMs = options.pollMs ?? 1000;
-  const leaseMs = options.leaseMs ?? 60_000;
+  const pollMs = options.pollMs ?? 15_000;
+  const leaseMs = options.leaseMs ?? 90_000;
   const log =
     options.logger ??
     ((entry: Record<string, unknown>) => console.error(JSON.stringify(entry)));
@@ -2154,6 +2844,8 @@ export function createAutomationWorker(
     ...(options.magpieChatJson ? { magpieChatJson: options.magpieChatJson } : {}),
     ...(options.labExecRunner ? { labExecRunner: options.labExecRunner } : {}),
     ...(options.dockerHost ? { dockerHost: options.dockerHost } : {}),
+    ...(options.publicFetch ? { publicFetch: options.publicFetch } : {}),
+    ...(options.publicFeedOptions ? { publicFeedOptions: options.publicFeedOptions } : {}),
     leaseMs,
     tapWriter,
     log,
@@ -2223,6 +2915,291 @@ export function createAutomationWorker(
     });
   };
 
+  const processDueSchedules = async (accountId: string): Promise<void> => {
+    await db.withAccount(accountId, async (client) => {
+      const dueRows = (
+        await client.query(
+          `select s.dossier_id,s.utc,s.enabled,s.next_at,s.last_slot,s.generation,s.active_job_id,
+                  f.active_version,f.kind,f.readonly,f.slug,d.deletion
+             from auto_schedule s
+             join auto_flow f
+               on f.account_id=s.account_id and f.dossier_id=s.dossier_id
+             join dossier d
+               on d.account_id=s.account_id and d.id=s.dossier_id
+            where s.account_id=$1 and s.enabled and s.next_at is not null and s.next_at <= now()
+            order by s.next_at asc, s.dossier_id asc
+            for update of s skip locked`,
+          [accountId],
+        )
+      ).rows as Row[];
+      for (const schedule of dueRows) {
+        const dossierId = String(schedule.dossier_id);
+        const disable = async (reason: string) => {
+          await client.query(
+            `update auto_schedule
+                set enabled=false, next_at=null, active_job_id=null, lease_until=null
+              where account_id=$1 and dossier_id=$2`,
+            [accountId, dossierId],
+          );
+          log({ code: "AUTOMATION_CRON_DISABLED", accountId, dossierId, reason });
+        };
+        const flowKind = String(schedule.kind ?? "user");
+        if (
+          flowKind === "system" ||
+          Boolean(schedule.readonly) ||
+          schedule.slug === "sys-000" ||
+          String(schedule.deletion ?? "none") !== "none"
+        ) {
+          await disable("FLOW_READONLY_OR_DELETED");
+          continue;
+        }
+        if (schedule.active_version === null || schedule.active_version === undefined) {
+          await disable("FLOW_NOT_PUBLISHED");
+          continue;
+        }
+        const versionRow = (
+          await client.query(
+            `select v.version,v.rev,v.hash,rev.ir
+               from auto_version v
+               join auto_revision rev
+                 on rev.account_id=v.account_id and rev.dossier_id=v.dossier_id
+                and rev.rev=v.rev
+              where v.account_id=$1 and v.dossier_id=$2 and v.version=$3`,
+            [accountId, dossierId, Number(schedule.active_version)],
+          )
+        ).rows[0];
+        if (!versionRow) {
+          await disable("ACTIVE_VERSION_MISSING");
+          continue;
+        }
+        const ir = versionRow.ir as Automation.FlowIR;
+        const cronTrigger = ir.triggers.find(
+          (trigger): trigger is Extract<Automation.Trigger, { kind: "cron" }> =>
+            trigger.kind === "cron",
+        );
+        if (!cronTrigger || !cronTrigger.enabled) {
+          await disable("CRON_TRIGGER_DISABLED");
+          continue;
+        }
+        let spec;
+        try {
+          spec = parseCron(cronTrigger.utc);
+        } catch {
+          await disable("CRON_INVALID");
+          continue;
+        }
+        if (cronTrigger.utc !== String(schedule.utc)) {
+          const next = nextCronSlot(spec, new Date());
+          await client.query(
+            `update auto_schedule
+                set utc=$3, next_at=$4::timestamptz, last_slot=null
+              where account_id=$1 and dossier_id=$2`,
+            [accountId, dossierId, cronTrigger.utc, next ? next.toISOString() : null],
+          );
+          continue;
+        }
+        const now = new Date();
+        const nextAt = new Date(schedule.next_at);
+        const due = dueSlotsUntil(spec, nextAt, now);
+        if (!due.latest) {
+          const next = nextCronSlot(spec, now);
+          if (!next) {
+            await disable("CRON_NEVER_MATCHES");
+            continue;
+          }
+          await client.query(
+            `update auto_schedule set next_at=$3::timestamptz
+              where account_id=$1 and dossier_id=$2`,
+            [accountId, dossierId, next.toISOString()],
+          );
+          continue;
+        }
+        const latest = due.latest;
+        const slotKey = slotKeyOf(latest);
+        const skipped = Math.max(0, due.count - 1);
+        const gapSeconds = Math.max(
+          0,
+          Math.floor((now.getTime() - nextAt.getTime()) / 1000),
+        );
+        const nextAfter = nextCronSlot(spec, now);
+        const version = Number(versionRow.version);
+        const rev = Number(versionRow.rev);
+        const hash = String(versionRow.hash);
+        const activeJobs = (
+          await client.query(
+            `select job_id,kind,state,slot,payload,created_at
+               from auto_job
+              where account_id=$1 and dossier_id=$2
+                and ((kind='cron' and state in ('queued','running'))
+                  or (kind in ('run','ingest_run') and state in ('queued','running')))
+              order by created_at asc, job_id asc
+              for update`,
+            [accountId, dossierId],
+          )
+        ).rows as Row[];
+        const queuedCron = activeJobs.filter(
+          (row) => String(row.kind) === "cron" && String(row.state) === "queued",
+        );
+        const runningLive = activeJobs.filter((row) => String(row.state) === "running");
+        let chosenJobId: string | null =
+          schedule.active_job_id ? String(schedule.active_job_id) : null;
+        let acted = false;
+        const existingSlot = (
+          await client.query(
+            `select job_id,state from auto_job
+              where account_id=$1 and dossier_id=$2 and kind='cron' and slot=$3
+              limit 1`,
+            [accountId, dossierId, slotKey],
+          )
+        ).rows[0];
+        if (queuedCron.length > 0) {
+          const target = queuedCron[queuedCron.length - 1]!;
+          const oldSlot =
+            typeof target.slot === "string"
+              ? target.slot
+              : typeof (target.payload as Row)?.slot === "string"
+                ? String((target.payload as Row).slot)
+                : null;
+          const oldPayload = (target.payload ?? {}) as Row;
+          let extraSkipped = skipped;
+          if (oldSlot && oldSlot !== slotKey) extraSkipped += 1;
+          if (existingSlot && String(existingSlot.job_id) !== String(target.job_id)) {
+            extraSkipped += 1;
+            await client.query(
+              `update auto_job set payload=$3::jsonb
+                where account_id=$1 and job_id=$2`,
+              [
+                accountId,
+                target.job_id,
+                JSON.stringify({
+                  ...oldPayload,
+                  skipped: Number(oldPayload.skipped ?? 0) + extraSkipped,
+                }),
+              ],
+            );
+          } else {
+            await client.query(
+              `update auto_job
+                  set slot=$3,
+                      payload=$4::jsonb,
+                      next_at=now()
+                where account_id=$1 and job_id=$2`,
+              [
+                accountId,
+                target.job_id,
+                slotKey,
+                JSON.stringify({
+                  ...oldPayload,
+                  slot: slotKey,
+                  scheduledSlot: latest.toISOString(),
+                  skipped: Number(oldPayload.skipped ?? 0) + extraSkipped,
+                  gapSeconds,
+                  ...(runningLive.length
+                    ? {
+                        mergedBehind: runningLive
+                          .map((r) => String(r.job_id))
+                          .slice(0, 4),
+                      }
+                    : {}),
+                }),
+              ],
+            );
+          }
+          chosenJobId = String(target.job_id);
+          acted = true;
+        } else if (existingSlot) {
+          const state = String(existingSlot.state);
+          if (state === "queued" || state === "running")
+            chosenJobId = String(existingSlot.job_id);
+          acted = true;
+        } else {
+          const jobId = randomUUID();
+          const runId = randomUUID();
+          const seqRow = (
+            await client.query(
+              `update auto_flow set next_run_seq=next_run_seq+1
+                where account_id=$1 and dossier_id=$2 returning next_run_seq`,
+              [accountId, dossierId],
+            )
+          ).rows[0];
+          const runSeq = Number(seqRow.next_run_seq);
+          const seed = hashCanonical({ accountId, dossierId, runId, runSeq });
+          const asOf = new Date().toISOString();
+          const payload = {
+            runId,
+            mode: "live",
+            version,
+            rev,
+            slot: slotKey,
+            scheduledSlot: latest.toISOString(),
+            skipped,
+            gapSeconds,
+            ...(runningLive.length
+              ? { mergedBehind: runningLive.map((r) => String(r.job_id)).slice(0, 4) }
+              : {}),
+          };
+          await client.query(
+            `insert into auto_job(account_id,job_id,dossier_id,kind,payload,state,slot,next_at)
+             values($1,$2,$3,'cron',$4::jsonb,'queued',$5,now())`,
+            [accountId, jobId, dossierId, JSON.stringify(payload), slotKey],
+          );
+          await client.query(
+            `insert into auto_run(account_id,run_id,dossier_id,run_seq,job_id,mode,version,
+               rev,ir_hash,seed,as_of,state,issues)
+             values($1,$2,$3,$4,$5,'live',$6,$7,$8,$9,$10::timestamptz,'queued','[]'::jsonb)`,
+            [
+              accountId,
+              runId,
+              dossierId,
+              runSeq,
+              jobId,
+              version,
+              rev,
+              hash,
+              seed,
+              asOf,
+            ],
+          );
+          chosenJobId = jobId;
+          acted = true;
+        }
+        if (!nextAfter) {
+          await disable("CRON_NEVER_MATCHES");
+          continue;
+        }
+        await client.query(
+          `update auto_schedule
+              set utc=$3,
+                  last_slot=$4,
+                  next_at=$5::timestamptz,
+                  generation=generation+1,
+                  active_job_id=$6,
+                  lease_until=null
+            where account_id=$1 and dossier_id=$2`,
+          [
+            accountId,
+            dossierId,
+            cronTrigger.utc,
+            slotKey,
+            nextAfter.toISOString(),
+            chosenJobId,
+          ],
+        );
+        log({
+          code: "AUTOMATION_CRON_SCANNED",
+          accountId,
+          dossierId,
+          slot: slotKey,
+          skipped,
+          gapSeconds,
+          acted,
+          queuedJobs: queuedCron.length,
+          runningJobs: runningLive.length,
+        });
+      }
+    });
+  };
+
   const processAccount = async (accountId: string): Promise<void> => {
     for (let guard = 0; guard < 1000; guard += 1) {
       if (stopped) return;
@@ -2242,7 +3219,11 @@ export function createAutomationWorker(
       try {
         if (claimed.kind === "template_ensure")
           await handleTemplateEnsure(ctx, accountId, claimed);
-        else if (claimed.kind === "run" || claimed.kind === "ingest_run")
+        else if (
+          claimed.kind === "run" ||
+          claimed.kind === "ingest_run" ||
+          claimed.kind === "cron"
+        )
           await handleRun(ctx, accountId, claimed);
         else if (claimed.kind === "replay_diff")
           await handleReplay(ctx, accountId, claimed);
@@ -2277,6 +3258,16 @@ export function createAutomationWorker(
       return;
     }
     for (const accountId of accounts) {
+      if (stopped) return;
+      try {
+        await processDueSchedules(accountId);
+      } catch (error) {
+        log({
+          code: "AUTOMATION_CRON_SCAN_FAILED",
+          accountId,
+          message: messageOf(error).slice(0, 200),
+        });
+      }
       if (stopped) return;
       await processAccount(accountId);
     }

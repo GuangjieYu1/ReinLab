@@ -27,6 +27,12 @@ import {
 } from "./replay/replay";
 import { createDossier } from "../dossier/service";
 import { weekdayOfDate, leadBucketOf, built_in_aviation_scenario_v1 } from "./templates/aviation-pack";
+import { nextCronSlot } from "./worker/cron";
+import {
+  publicTemplateBySlug,
+  type PublicTemplateDefinition,
+  type PublicTemplateSlug,
+} from "./templates/public-templates";
 
 export type FlowContext = {
   accountId: string;
@@ -121,8 +127,12 @@ export async function loadFlowContext(
 }
 
 export function assertFlowWritable(flow: FlowContext): void {
-  if (flow.kind === "system" || flow.readonly)
-    throw new ApiFailure("FLOW_READONLY", 403, "系统拓扑为只读，不能修改。");
+  if (flow.kind === "system" || flow.readonly || flow.slug === "sys-000")
+    throw new ApiFailure(
+      "READONLY_SYSTEM_FLOW",
+      403,
+      "SYS-000 全平台脉络为常驻只读系统流，禁止修改、归档或删除。",
+    );
 }
 
 export async function getRevisionRow(
@@ -215,6 +225,7 @@ export async function createAutomationFlowTx(
       lock: true,
       createFlow: true,
     });
+    assertFlowWritable(existing);
     dossierId = existing.dossierId;
     status = 200;
     const rev = await ensureInitialRevision(client, accountId, existing);
@@ -240,6 +251,8 @@ export async function createAutomationFlowTx(
 export type FlowDetailResponse = {
   dossierId: string;
   title: string;
+  kind: "user" | "template" | "system";
+  slug: string | null;
   readonly: boolean;
   activeVersion: number | null;
   rev: number;
@@ -308,6 +321,8 @@ export async function getFlowDetail(
     return {
       dossierId,
       title: flow.title,
+      kind: flow.kind,
+      slug: flow.slug,
       readonly,
       activeVersion: flow.activeVersion,
       rev: revRow.rev,
@@ -316,15 +331,15 @@ export async function getFlowDetail(
       ir: revRow.ir,
       issues,
       capabilities: {
-        dryRun: true,
-        replay: true,
-        publish: true,
-        labels: true,
-        ingest: true,
-        chat: true,
-        execution: true,
-        cron: false,
-        system: false,
+        dryRun: !readonly,
+        replay: !readonly,
+        publish: !readonly,
+        labels: !readonly,
+        ingest: !readonly,
+        chat: !readonly,
+        execution: !readonly,
+        cron: !readonly && flow.activeVersion !== null,
+        system: flow.kind === "system",
       },
     };
   });
@@ -1167,6 +1182,53 @@ export function parseStoredGate(raw: unknown): Automation.ReleaseGate {
   };
 }
 
+export async function syncFlowScheduleTx(
+  client: pg.PoolClient,
+  accountId: string,
+  dossierId: string,
+  ir: Automation.FlowIR,
+  publishedAt: string,
+): Promise<void> {
+  const cronTrigger = ir.triggers.find(
+    (trigger): trigger is Extract<Automation.Trigger, { kind: "cron" }> => trigger.kind === "cron",
+  );
+  const existing = (
+    await client.query(
+      `select enabled,utc from auto_schedule where account_id=$1 and dossier_id=$2`,
+      [accountId, dossierId],
+    )
+  ).rows[0];
+  if (!cronTrigger) {
+    if (existing) {
+      await client.query(
+        `update auto_schedule
+            set enabled=false, next_at=null, active_job_id=null, lease_until=null
+          where account_id=$1 and dossier_id=$2`,
+        [accountId, dossierId],
+      );
+    }
+    return;
+  }
+  const enabled = Boolean(cronTrigger.enabled);
+  const baseTime = new Date(publishedAt);
+  const next = enabled ? nextCronSlot(cronTrigger.utc, baseTime) : null;
+  await client.query(
+    `insert into auto_schedule(account_id,dossier_id,utc,enabled,next_at)
+     values($1,$2,$3,$4,$5::timestamptz)
+     on conflict(account_id,dossier_id) do update
+       set utc=excluded.utc,
+           enabled=excluded.enabled,
+           next_at=excluded.next_at,
+           last_slot=case
+             when auto_schedule.enabled is distinct from excluded.enabled
+               or auto_schedule.utc is distinct from excluded.utc then null
+             else auto_schedule.last_slot end,
+           active_job_id=case when excluded.enabled then auto_schedule.active_job_id else null end,
+           lease_until=case when excluded.enabled then auto_schedule.lease_until else null end`,
+    [accountId, dossierId, cronTrigger.utc, enabled, next ? next.toISOString() : null],
+  );
+}
+
 export async function publishFlowTx(
   client: pg.PoolClient,
   accountId: string,
@@ -1261,6 +1323,13 @@ export async function publishFlowTx(
   await client.query(
     `update auto_flow set active_version=$3 where account_id=$1 and dossier_id=$2`,
     [accountId, dossierId, version],
+  );
+  await syncFlowScheduleTx(
+    client,
+    accountId,
+    dossierId,
+    revision.ir,
+    isoOfDate(inserted.published_at),
   );
   return {
     status: 201,
@@ -1519,6 +1588,123 @@ export async function ensureAviationTemplateTx(
         packId: pack.id,
         templateDigest: pack.templateDigest,
         packDigest: pack.packDigest,
+      }),
+    ],
+  );
+  return {
+    status: 202,
+    body: { jobId, dossierId, state: "queued" },
+  };
+}
+
+export async function ensurePublicTemplateTx(
+  client: pg.PoolClient,
+  accountId: string,
+  slug: PublicTemplateSlug,
+): Promise<{
+  status: 200 | 202;
+  body:
+    | { dossierId: string; version: number }
+    | { jobId: string; dossierId: string; state: "queued" };
+}> {
+  const def: PublicTemplateDefinition | null = publicTemplateBySlug(slug);
+  if (!def) throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "找不到该内建模板。");
+  await client.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+    `auto-template:${accountId}:${slug}`,
+  ]);
+  const existing = (
+    await client.query(
+      `select f.dossier_id,f.active_version,f.head_rev,d.title
+         from auto_flow f join dossier d on d.account_id=f.account_id and d.id=f.dossier_id
+        where f.account_id=$1 and f.slug=$2`,
+      [accountId, slug],
+    )
+  ).rows[0];
+  if (existing) {
+    if (existing.active_version !== null) {
+      return {
+        status: 200,
+        body: {
+          dossierId: String(existing.dossier_id),
+          version: Number(existing.active_version),
+        },
+      };
+    }
+    const pending = (
+      await client.query(
+        `select job_id from auto_job
+          where account_id=$1 and dossier_id=$2 and kind='template_ensure'
+            and state in ('queued','running')
+          order by created_at desc limit 1`,
+        [accountId, existing.dossier_id],
+      )
+    ).rows[0];
+    if (pending) {
+      return {
+        status: 202,
+        body: {
+          jobId: String(pending.job_id),
+          dossierId: String(existing.dossier_id),
+          state: "queued",
+        },
+      };
+    }
+  }
+  let dossierId: string;
+  if (!existing) {
+    const dossier = await createDossier(
+      client,
+      accountId,
+      {
+        bench: "automation",
+        title: def.title,
+        kind: "workspace",
+        intent: def.intent,
+      },
+      "page",
+    );
+    dossierId = String(dossier.id);
+    await client.query(
+      `insert into auto_flow(account_id,dossier_id,kind,slug,head_rev)
+       values($1,$2,'template',$3,1)
+       on conflict(account_id,dossier_id) do update
+         set kind='template',slug=excluded.slug,head_rev=greatest(auto_flow.head_rev,1)`,
+      [accountId, dossierId, slug],
+    );
+    await client.query(
+      `insert into auto_revision(account_id,dossier_id,rev,base_version,ops,ir,hash)
+       values($1,$2,1,null,'[]'::jsonb,$3::jsonb,$4)
+       on conflict(account_id,dossier_id,rev) do nothing`,
+      [accountId, dossierId, JSON.stringify(def.ir), def.templateDigest],
+    );
+  } else {
+    dossierId = String(existing.dossier_id);
+    if (Number(existing.head_rev) === 0) {
+      await client.query(
+        `update auto_flow set head_rev=1,kind='template',slug=$3
+          where account_id=$1 and dossier_id=$2`,
+        [accountId, dossierId, slug],
+      );
+      await client.query(
+        `insert into auto_revision(account_id,dossier_id,rev,base_version,ops,ir,hash)
+         values($1,$2,1,null,'[]'::jsonb,$3::jsonb,$4)
+         on conflict(account_id,dossier_id,rev) do nothing`,
+        [accountId, dossierId, JSON.stringify(def.ir), def.templateDigest],
+      );
+    }
+  }
+  const jobId = randomUUID();
+  await client.query(
+    `insert into auto_job(account_id,job_id,dossier_id,kind,payload,state)
+     values($1,$2,$3,'template_ensure',$4::jsonb,'queued')`,
+    [
+      accountId,
+      jobId,
+      dossierId,
+      JSON.stringify({
+        slug,
+        packId: def.packId,
+        templateDigest: def.templateDigest,
       }),
     ],
   );

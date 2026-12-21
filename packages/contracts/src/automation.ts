@@ -984,6 +984,8 @@ export namespace Automation {
   export type FlowDetail = {
     dossierId: U
     title: string
+    kind?: 'user' | 'template' | 'system'
+    slug?: string | null
     readonly: boolean
     activeVersion: number | null
     rev: number
@@ -1015,4 +1017,76 @@ export namespace Automation {
       evidenceRef: Hash,
     })
     .strict()
+
+  export type SystemNode = {
+    id: string
+    kind: string
+    title: string
+    dossierId?: U
+    bench?: string
+  }
+  export const SystemNode = z
+    .object({
+      id: z.string().min(1).max(300),
+      kind: z.string().min(1).max(64),
+      title: z.string().max(300),
+      dossierId: U.optional(),
+      bench: z.string().max(40).optional(),
+    })
+    .passthrough()
+  export type SystemEdge = {
+    id: string
+    from: string
+    to: string
+    kind: string
+  }
+  export const SystemEdge = z
+    .object({
+      id: z.string().min(1).max(300),
+      from: z.string().min(1).max(300),
+      to: z.string().min(1).max(300),
+      kind: z.string().min(1).max(64),
+    })
+    .passthrough()
+  export type SystemGraph = { nodes: SystemNode[]; edges: SystemEdge[] }
+  export const SystemGraph = z
+    .object({ nodes: z.array(SystemNode), edges: z.array(SystemEdge) })
+    .strict()
+  export type Packet = {
+    id: string
+    kind: string
+    at: T
+    sourceTable: string
+    sourceKey: string
+    action: string
+    state?: string
+    dossierId: U
+    bench: string
+    runId?: U
+    summary: string
+    href?: string
+  }
+  export const Packet = z
+    .object({
+      id: z.string().min(1).max(300),
+      kind: z.string().min(1).max(64),
+      at: T,
+      sourceTable: z.string().min(1).max(64),
+      sourceKey: z.string().min(1).max(300),
+      action: z.string().min(1).max(120),
+      state: z.string().max(120).optional(),
+      dossierId: U,
+      bench: z.string().min(1).max(40),
+      runId: U.optional(),
+      summary: z.string().max(1000),
+      href: z.string().min(1).max(2000).optional(),
+    })
+    .strict()
+  export type SystemTopologyResponse = {
+    graph: SystemGraph
+    overlay: CanvasExecutionOverlay
+    reset: boolean
+    upserts?: Array<SystemNode | SystemEdge>
+    removedIds?: string[]
+  }
 }
