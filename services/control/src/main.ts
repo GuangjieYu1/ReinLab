@@ -15,6 +15,8 @@ import { SwarmService } from "./swarm/service";
 import { SwarmDriver } from "./swarm/driver";
 import { createMasterCompileWorker, notifySourcePublished } from "./research/master-compiler";
 import { createAutoLabWorker } from "./research/auto-lab";
+import { createAutomationWorker } from "./automation/worker/worker";
+import type { MagpieJsonPort } from "./automation/assistant/oncall";
 import { createHarnessFactory, resolveDshModule } from "./kernel/dsh/harness";
 import { localAccountPort } from "./kernel/local-account";
 import { createContextualSensingBus, createKernelDispatch } from "./kernel/dispatch";
@@ -318,12 +320,14 @@ async function magpieChatJson(input: {
   user: string;
   signal?: AbortSignal;
   maxTokens?: number;
+  timeoutMs?: number;
+  temperature?: number;
 }): Promise<{
   json: unknown;
   finishReason?: string | null;
   usage?: { inputTokens: number; outputTokens: number };
 }> {
-  const timeout = AbortSignal.timeout(240_000);
+  const timeout = AbortSignal.timeout(input.timeoutMs ?? 240_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
   const postOnce = async (withResponseFormat: boolean) =>
     fetch(`${magpieBaseUrl}/v1/chat/completions`, {
@@ -333,7 +337,7 @@ async function magpieChatJson(input: {
       body: JSON.stringify({
         model: magpieModel,
         max_tokens: input.maxTokens ?? 8192,
-        temperature: 0,
+        temperature: input.temperature ?? 0,
         thinking: { type: "disabled" },
         ...(withResponseFormat ? { response_format: { type: "json_object" } } : {}),
         messages: [
@@ -594,6 +598,16 @@ const swarmExtractDeliveryViaMagpie = async (input: {
 const swarmSensingBus = createContextualSensingBus(() => sensingBusDeps);
 let masterCompileWorker: ReturnType<typeof createMasterCompileWorker> | undefined;
 let autoLabWorker: ReturnType<typeof createAutoLabWorker> | undefined;
+let automationWorker: ReturnType<typeof createAutomationWorker> | undefined;
+const automationMagpiePort: MagpieJsonPort = (args) =>
+  magpieChatJson({
+    system: args.system ?? "",
+    user: args.user,
+    ...(args.signal ? { signal: args.signal } : {}),
+    ...(args.maxTokens ? { maxTokens: args.maxTokens } : {}),
+    ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),
+    ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
+  });
 const labDockerHost = config.DOCKER_HOST ?? process.env.DOCKER_HOST;
 const swarmService = new SwarmService({
   db: database,
@@ -629,6 +643,12 @@ autoLabWorker = createAutoLabWorker({
   wakeMasterWorker: () => {
     void masterCompileWorker?.tick();
   },
+});
+automationWorker = createAutomationWorker({
+  db: database,
+  kernelHome,
+  magpieChatJson: automationMagpiePort,
+  ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
 });
 const providerKey = localSecrets.REINLAB_MODEL_API_KEY ?? localSecrets.DEEPSEEK_API_KEY;
 const providerBaseUrl =
@@ -1085,6 +1105,14 @@ const app = await createApp({
       void autoLabWorker?.tick();
     },
   },
+  automation: {
+    kernelHome,
+    ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
+    magpieChatJson: automationMagpiePort,
+    wake: () => {
+      void automationWorker?.tick();
+    },
+  },
   sensing: () => sensingBusDeps,
   // 网图入档用的是同一个存放目录（createApp 里的 exploreStorage）。
   kernelTools: { auth: kernelAuth, dispatch: kernelDispatch, bookEngine },
@@ -1265,6 +1293,14 @@ void autoLabWorker?.start().catch((error) =>
     }),
   ),
 );
+void automationWorker?.start().catch((error) =>
+  console.error(
+    JSON.stringify({
+      code: "AUTOMATION_START_FAILED",
+      message: String((error as Error)?.message ?? error).slice(0, 160),
+    }),
+  ),
+);
 const server = serve(
   {
     fetch: app.fetch,
@@ -1412,6 +1448,7 @@ const shutdown = () => {
       swarmDriver.stop();
       masterCompileWorker?.stop();
       autoLabWorker?.stop();
+      automationWorker?.stop();
       weatherScheduler?.stop();
       curriculumOpenmaic.stop();
       curriculumSwarm.stop();

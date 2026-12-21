@@ -1,0 +1,798 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BenchProps } from '../../WorkbenchStudio';
+import { NAV_EVENT } from '../../../../nav';
+import { INBOX_REFRESH } from '../../../inbox/InboxHost';
+import {
+  autoApi,
+  type AutoCanvasOverlay,
+  type AutoCellTransformStep,
+  type AutoFlowDetail,
+  type AutoFlowPatchOp,
+  type AutoIncidentDetail,
+  type AutoReplayDiff,
+  type AutoRunSummary,
+  type AutoSentinelView,
+  type AutoSysGraph,
+  type AutoSysPacket,
+  type AutoTraceRef,
+  type AutoTransition,
+} from '../../../../data/automation-live';
+import AnatomyCanvas from './AnatomyCanvas';
+import type { LodLevel } from './AnatomyNode';
+import SentinelTapPopover from './SentinelTapPopover';
+import ReplayDiffDrawer from './ReplayDiffDrawer';
+import OnCallDock, { type ChatTurn } from './OnCallDock';
+import './anatomy.css';
+
+function nowClock() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function readDeepLink() {
+  const sp = new URLSearchParams(window.location.search);
+  return {
+    run: sp.get('run') || null,
+    ver: sp.get('ver') ? Number(sp.get('ver')) : null,
+    focusNode: sp.get('focusNode') || null,
+    entity: sp.get('entity') || null,
+    incident: sp.get('incident') || null,
+    lod: sp.get('lod') || null,
+    panel: sp.get('panel') || null,
+  };
+}
+
+export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossier }: BenchProps) {
+  const dossierId = dossier?.id ?? '';
+  const [flow, setFlow] = useState<AutoFlowDetail | null>(null);
+  const [sysGraph, setSysGraph] = useState<AutoSysGraph | null>(null);
+  const [sysPackets, setSysPackets] = useState<AutoSysPacket[]>([]);
+  const [runs, setRuns] = useState<AutoRunSummary[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [overlay, setOverlay] = useState<AutoCanvasOverlay | null>(null);
+  const [incident, setIncident] = useState<AutoIncidentDetail | null>(null);
+  const [replayDiff, setReplayDiff] = useState<AutoReplayDiff | null>(null);
+  const [transitions, setTransitions] = useState<AutoTransition[]>([]);
+  const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [highlightEntity, setHighlightEntity] = useState<string | null>(null);
+  const [lod, setLod] = useState<LodLevel>('L1_LINEAGE');
+  const [nodeTraces, setNodeTraces] = useState<
+    Record<string, { loading: boolean; items: { trace: AutoTraceRef; steps: AutoCellTransformStep[] }[] }>
+  >({});
+  const [deckTab, setDeckTab] = useState<'runs' | 'diff'>('runs');
+  const [deckOpen, setDeckOpen] = useState(true);
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [threadId, setThreadId] = useState<string | undefined>(undefined);
+  const [popover, setPopover] = useState<
+    | { kind: 'sentinel'; nodeId: string; sentinel: AutoSentinelView }
+    | { kind: 'tap'; nodeId: string; tapId: string }
+    | null
+  >(null);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busyDry, setBusyDry] = useState(false);
+  const [busyReplay, setBusyReplay] = useState(false);
+  const [busyPublish, setBusyPublish] = useState(false);
+  const [busyChat, setBusyChat] = useState(false);
+  const [busyTemplate, setBusyTemplate] = useState<string | null>(null);
+  const [busyIngest, setBusyIngest] = useState(false);
+  const [deepLinkTick, setDeepLinkTick] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Esc 取消单节点钉选 L2（§6）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (popover) setPopover(null);
+        else if (pinnedNodeId) setPinnedNodeId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [popover, pinnedNodeId]);
+
+  useEffect(() => {
+    const onNav = () => setDeepLinkTick(n => n + 1);
+    window.addEventListener(NAV_EVENT, onNav);
+    window.addEventListener('popstate', onNav);
+    return () => {
+      window.removeEventListener(NAV_EVENT, onNav);
+      window.removeEventListener('popstate', onNav);
+    };
+  }, []);
+
+  const pushSystemTurn = useCallback((text: string) => {
+    setTurns(list => [...list, { id: `sys-${Date.now()}-${Math.random()}`, role: 'system', text, at: nowClock() }]);
+  }, []);
+
+  const loadRunOverlay = useCallback(async (id: string, runId: string) => {
+    try {
+      const detail = await autoApi.getRun(id, runId);
+      setActiveRunId(runId);
+      setOverlay(detail.overlay ?? null);
+      setNodeTraces({});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '读取运行切面失败');
+    }
+  }, []);
+
+  // 主加载：打开档案 + 解析站内信深链（版本锁定！）
+  const refreshFlow = useCallback(async (targetId: string) => {
+    if (!targetId) return;
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setLoading(true);
+    setError('');
+    setSysGraph(null);
+    setSysPackets([]);
+    setIncident(null);
+    setNodeTraces({});
+
+    const dl = readDeepLink();
+    try {
+      // 1. 先确保档案已在 auto_flow 中登记
+      let detail: AutoFlowDetail;
+      try {
+        detail = await autoApi.getFlow(targetId, dl.ver ? { ver: dl.ver } : undefined);
+      } catch {
+        await autoApi.createFlow({ existingDossierId: targetId });
+        detail = await autoApi.getFlow(targetId);
+      }
+      if (ac.signal.aborted) return;
+      setFlow(detail);
+
+      // SYS-000 只读系统脉络模式
+      if (detail.kind === 'system' || detail.slug === 'sys-000') {
+        try {
+          const topo = await autoApi.getSystemTopology({ windowSec: 900 });
+          if (ac.signal.aborted) return;
+          setSysGraph(topo.graph);
+          setOverlay(topo.overlay);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : '全平台脉络暂时不可用');
+        }
+        setLoading(false);
+        return;
+      }
+
+      // 2. 拉运行时间轴
+      const runPage = await autoApi.listRuns(targetId, { limit: 30 }).catch(() => ({ items: [], nextCursor: null }));
+      if (ac.signal.aborted) return;
+      setRuns(runPage.items);
+
+      // 3. 若带站内信深链，严格按 incident + ver + run + focusNode + entity 加载，绝不回退 latest（§4.1）
+      if (dl.incident && dl.run && dl.ver && dl.focusNode && dl.entity) {
+        try {
+          const inc = await autoApi.getIncident(targetId, dl.incident, {
+            run: dl.run,
+            ver: dl.ver,
+            focusNode: dl.focusNode,
+            entity: dl.entity,
+          });
+          if (ac.signal.aborted) return;
+          setIncident(inc);
+          setFlow(prev => (prev ? { ...prev, ir: inc.ir } : prev));
+          setActiveRunId(dl.run);
+          setOverlay(inc.overlay ?? null);
+          setFocusedNodeId(dl.focusNode);
+          setPinnedNodeId(dl.focusNode);
+          setHighlightEntity(dl.entity);
+          setLoading(false);
+          return;
+        } catch (e) {
+          setError(e instanceof Error ? e.message : '深链版本或现场校验未通过');
+        }
+      }
+
+      // 4. 否则加载最近一次运行（优先异常或最新实跑/基准跑）
+      const pick = runPage.items.find(r => (r.alertCount ?? 0) > 0) ?? runPage.items[0];
+      if (pick) {
+        const rd = await autoApi.getRun(targetId, pick.runId).catch(() => null);
+        if (!ac.signal.aborted && rd) {
+          setActiveRunId(pick.runId);
+          setOverlay(rd.overlay ?? null);
+        }
+      } else {
+        setActiveRunId(null);
+        setOverlay(null);
+      }
+    } catch (e) {
+      if (!ac.signal.aborted) setError(e instanceof Error ? e.message : '加载自动化档案失败');
+    } finally {
+      if (!ac.signal.aborted) setLoading(false);
+    }
+  }, [dossier?.title]);
+
+  useEffect(() => {
+    void refreshFlow(dossierId);
+    return () => abortRef.current?.abort();
+  }, [dossierId, deepLinkTick, refreshFlow]);
+
+  // L2 示波器懒加载步级真实数值（单节点钉选或全局 L2 时）
+  const fetchTracesForNode = useCallback(
+    async (nodeId: string, entity?: string | null) => {
+      if (!dossierId || !activeRunId || !nodeId) return;
+      setNodeTraces(prev => ({ ...prev, [nodeId]: { loading: true, items: prev[nodeId]?.items ?? [] } }));
+      try {
+        const page = await autoApi.getNodeTraces(dossierId, activeRunId, nodeId, entity ? { entityKey: entity } : undefined);
+        setNodeTraces(prev => ({ ...prev, [nodeId]: { loading: false, items: page.items ?? [] } }));
+      } catch {
+        setNodeTraces(prev => ({ ...prev, [nodeId]: { loading: false, items: [] } }));
+      }
+    },
+    [dossierId, activeRunId],
+  );
+
+  useEffect(() => {
+    if (!activeRunId || !flow) return;
+    if (pinnedNodeId) {
+      void fetchTracesForNode(pinnedNodeId, highlightEntity);
+    } else if (lod === 'L2_OSCILLOSCOPE') {
+      for (const n of flow.ir.nodes.slice(0, 8)) {
+        if (!nodeTraces[n.id]) void fetchTracesForNode(n.id, highlightEntity);
+      }
+    }
+  }, [pinnedNodeId, lod, activeRunId, highlightEntity, flow, fetchTracesForNode]);
+
+  // 动作：一键安装模板
+  const handleEnsureTemplate = async (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') => {
+    setBusyTemplate(slug);
+    setError('');
+    try {
+      const res = await autoApi.ensureTemplate(slug);
+      let targetDossierId = 'dossierId' in res ? res.dossierId : undefined;
+      if ('jobId' in res && res.jobId) {
+        const done = await autoApi.pollJob(res.jobId);
+        if (done.state === 'failed') {
+          throw new Error(done.issues?.[0]?.message ?? '模板初始化失败');
+        }
+        targetDossierId = done.result?.dossierId ?? done.dossierId ?? targetDossierId;
+      }
+      window.dispatchEvent(new Event(INBOX_REFRESH));
+      if (targetDossierId && targetDossierId !== dossierId && onSwitchDossier) {
+        onSwitchDossier(targetDossierId);
+      } else if (targetDossierId) {
+        await refreshFlow(targetDossierId);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '模板初始化未完成');
+    } finally {
+      setBusyTemplate(null);
+    }
+  };
+
+  // 动作：进入 SYS-000 只读全平台脉络
+  const handleOpenSystemTopology = async () => {
+    setBusyTemplate('sys-000');
+    setError('');
+    try {
+      const { dossierId: sysId } = await autoApi.ensureSystemTopology();
+      if (sysId && sysId !== dossierId && onSwitchDossier) onSwitchDossier(sysId);
+      else await refreshFlow(sysId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '全平台脉络暂未就绪');
+    } finally {
+      setBusyTemplate(null);
+    }
+  };
+
+  // 动作：应用语义补丁（保证布局稳定不跳动）
+  const applyOps = async (ops: AutoFlowPatchOp[], label?: string) => {
+    if (!flow || flow.readonly) return;
+    setError('');
+    const latest = await autoApi.getFlow(flow.dossierId);
+    const res = await autoApi.applyPatch(flow.dossierId, {
+      baseVersion: latest.baseVersion,
+      expectedRev: latest.rev,
+      ops,
+    });
+    const refreshed = await autoApi.getFlow(flow.dossierId);
+    setFlow(refreshed);
+    setReplayDiff(null);
+    setTransitions([]);
+    if (label) pushSystemTurn(`${label}（已生成草稿 rev ${res.rev}，节点布局保持锁定）。`);
+  };
+
+  // 动作：沙箱试跑（Dry-run）
+  const handleDryRun = async () => {
+    if (!flow || flow.readonly || busyDry) return;
+    setBusyDry(true);
+    setError('');
+    try {
+      const job = await autoApi.startRun(flow.dossierId, {
+        mode: 'dry_run',
+        rev: flow.rev,
+        ...(activeRunId ? { sampleRunId: activeRunId } : {}),
+        limit: 200,
+      });
+      const done = await autoApi.pollJob(job.jobId);
+      if (done.state === 'failed') {
+        throw new Error(done.issues?.[0]?.message ?? '试跑失败');
+      }
+      const rid = done.runId ?? done.result?.runId;
+      const runPage = await autoApi.listRuns(flow.dossierId, { limit: 30 }).catch(() => ({ items: [], nextCursor: null }));
+      setRuns(runPage.items);
+      if (rid) await loadRunOverlay(flow.dossierId, rid);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '沙箱试跑失败');
+    } finally {
+      setBusyDry(false);
+    }
+  };
+
+  // 动作：历史回放对比（Shadow Replay Diff & Release Gate）
+  const handleReplay = async () => {
+    if (!flow || flow.readonly || busyReplay) return;
+    setBusyReplay(true);
+    setError('');
+    try {
+      const latest = await autoApi.getFlow(flow.dossierId);
+      setFlow(latest);
+      const job = await autoApi.startReplay(flow.dossierId, {
+        rev: latest.rev,
+        baseVersion: latest.activeVersion,
+        ...(incident
+          ? {
+              target: {
+                runId: incident.report.runId,
+                ruleId: incident.report.ruleId,
+                entityKey: incident.report.entityKey,
+              },
+            }
+          : {}),
+      });
+      const done = await autoApi.pollJob(job.jobId);
+      if (done.state === 'failed') throw new Error(done.issues?.[0]?.message ?? '回放任务失败');
+      const diffId = done.diffId ?? done.result?.diffId;
+      if (!diffId) throw new Error('回放未返回 diffId');
+      const rep = await autoApi.getReplay(flow.dossierId, diffId, incident?.report.runId ?? activeRunId ?? undefined);
+      setReplayDiff(rep.summary);
+      if (rep.overlay) setOverlay(rep.overlay);
+      const ent = await autoApi.getReplayEntities(flow.dossierId, diffId).catch(() => ({ items: [], nextCursor: null }));
+      setTransitions(ent.items);
+      setDeckTab('diff');
+      setDeckOpen(true);
+      const g = rep.summary.releaseGate;
+      pushSystemTurn(
+        g.status === 'PASS'
+          ? `历史回放通过（PASS）：共重放 ${rep.summary.runCount} 次冻结运行，Golden TP ${g.goldenTpTotal}/${g.goldenTpTotal} 全部保留，可安全发布新版本。`
+          : `历史回放门禁阻断（${g.status}）：Golden TP 漏报 ${g.goldenTpMissed}/${g.goldenTpTotal}${g.missing.length ? `；缺失：${g.missing.join('、')}` : ''}。发布已锁定，请调整规则。`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '历史回放失败');
+    } finally {
+      setBusyReplay(false);
+    }
+  };
+
+  // 动作：发布新版本（严格由服务端校验 Release Gate PASS）
+  const handlePublish = async () => {
+    if (!flow || !replayDiff || busyPublish) return;
+    setBusyPublish(true);
+    setError('');
+    try {
+      const res = await autoApi.publish(flow.dossierId, {
+        rev: flow.rev,
+        baseVersion: flow.activeVersion,
+        diffId: replayDiff.diffId,
+        draftHash: flow.hash,
+      });
+      const refreshed = await autoApi.getFlow(flow.dossierId);
+      setFlow(refreshed);
+      pushSystemTurn(`已发布正式版本 v${res.flowVersion}（哈希 ${res.hash.slice(0, 10)}），线上运行与脚本触发将按新版本执行。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '发布被门禁阻断');
+    } finally {
+      setBusyPublish(false);
+    }
+  };
+
+  // 动作：与右侧 DSH 对话建流 / 复盘调参
+  const handleChat = async (message: string) => {
+    if (!flow || flow.readonly || busyChat) return;
+    setBusyChat(true);
+    setError('');
+    setTurns(list => [...list, { id: `u-${Date.now()}`, role: 'user', text: message, at: nowClock() }]);
+    try {
+      const latest = await autoApi.getFlow(flow.dossierId);
+      setFlow(latest);
+      const job = await autoApi.chat(flow.dossierId, {
+        threadId,
+        message,
+        rev: latest.rev,
+        ...(incident ? { incidentId: incident.report.incidentId } : {}),
+        ...(activeRunId ? { runId: activeRunId } : {}),
+      });
+      const done = await autoApi.pollJob(job.jobId);
+      if (done.state === 'failed') throw new Error(done.issues?.[0]?.message ?? 'DSH 对话失败');
+      const r = done.result ?? {};
+      if (r.threadId) setThreadId(r.threadId);
+      const advice = r.advice;
+      const text =
+        advice?.summary ||
+        (advice?.claims?.length ? advice.claims.map((c: any) => c.text).join('\n') : null) ||
+        '已收到诊断结果，请查看下方证据与补丁提案。';
+      setTurns(list => [
+        ...list,
+        { id: `a-${Date.now()}`, role: 'assistant', text, advice, at: nowClock() },
+      ]);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'DSH 暂时不可用，仍可手动调参与回放';
+      setError(msg);
+      pushSystemTurn(msg);
+    } finally {
+      setBusyChat(false);
+    }
+  };
+
+  // 动作：模拟外部脚本连续推送 2 条越界航班观测触发新预警
+  const handleQuickIngest = async () => {
+    if (!flow || busyIngest) return;
+    setBusyIngest(true);
+    setError('');
+    try {
+      const now = Date.now();
+      const flightTag = `CA98${String(now).slice(-2)}`;
+      const flightDate = new Date(now).toISOString().slice(0, 10);
+      const entityKey = JSON.stringify([flightDate, flightTag, 'CAN-PEK']);
+      const baseBatch = `script-${now}`;
+      // 第一次越界 → PENDING，第二次越界（5 分钟后事件时间）→ 2-of-3 FIRING 并产生新站内信未读！
+      await autoApi.ingest(flow.dossierId, {
+        batchId: `${baseBatch}-1`,
+        records: [
+          {
+            sourceKey: `${baseBatch}-obs-1`,
+            revision: 1,
+            eventTime: new Date(now - 5 * 60_000).toISOString(),
+            entityKey,
+            metric: 'depart_delay_min',
+            value: 74,
+            unit: 'min',
+            route: 'CAN-PEK',
+            flightDate,
+            flightNo: flightTag,
+            leadMinutes: 60,
+            rawEvidence: `ops-feed://${flightDate}/${flightTag}/t1`,
+          },
+        ],
+      });
+      const r2 = await autoApi.ingest(flow.dossierId, {
+        batchId: `${baseBatch}-2`,
+        records: [
+          {
+            sourceKey: `${baseBatch}-obs-2`,
+            revision: 1,
+            eventTime: new Date(now).toISOString(),
+            entityKey,
+            metric: 'depart_delay_min',
+            value: 78,
+            unit: 'min',
+            route: 'CAN-PEK',
+            flightDate,
+            flightNo: flightTag,
+            leadMinutes: 55,
+            rawEvidence: `ops-feed://${flightDate}/${flightTag}/t2`,
+          },
+        ],
+      });
+      if (r2.jobId) await autoApi.pollJob(r2.jobId);
+      window.dispatchEvent(new Event(INBOX_REFRESH));
+      const runPage = await autoApi.listRuns(flow.dossierId, { limit: 30 }).catch(() => ({ items: [], nextCursor: null }));
+      setRuns(runPage.items);
+      if (runPage.items[0]) await loadRunOverlay(flow.dossierId, runPage.items[0].runId);
+      pushSystemTurn(`外部脚本已推送新实体 ${flightTag} 连续两条越界观测（74 / 78 min）：第 1 点 PENDING，第 2 点 2-of-3 触发 FIRING，站内信收件箱已新增未读风险预警！`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '脚本推送触发失败');
+    } finally {
+      setBusyIngest(false);
+    }
+  };
+
+  const isAviation =
+    flow?.slug === 'aviation-risk' ||
+    Boolean(flow?.ir.nodes.some(n => n.kind === 'rule_eval' && n.config?.ruleId === 'delayRisk'));
+  const isEmptyDraft = Boolean(!loading && flow && !sysGraph && flow.ir.nodes.length === 0);
+  const activeTap =
+    popover?.kind === 'tap' ? flow?.ir.taps.find(t => t.id === popover.tapId) ?? null : null;
+
+  return (
+    <div className="an-shell rh rh-grain" data-bench="AUTO" data-motion={reduced ? 'reduce' : undefined}>
+      {/* 顶栏 */}
+      <header className="an-topbar" data-wb-bar>
+        <div className="an-brand">
+          {chrome.back}
+          {chrome.logo}
+          <div className="an-brand-code">
+            <b>AUTO</b>
+            <small>ANATOMY ENGINE</small>
+          </div>
+        </div>
+        <div className="an-chrome-slot">{chrome.file}</div>
+
+        <div className="an-meta-strip">
+          <span className="an-ver-pill" data-readonly={flow?.readonly || undefined}>
+            {flow?.readonly
+              ? 'SYS-000 只读透视'
+              : flow?.activeVersion
+                ? `v${flow.activeVersion} · 草稿 rev ${flow.rev}`
+                : flow
+                  ? `草稿 rev ${flow.rev}`
+                  : '读取中…'}
+          </span>
+          <span className="an-meta-info">
+            {flow
+              ? `${flow.ir.nodes.length} 节点 · ${flow.ir.edges.length} 管道 · ${(flow.ir.taps ?? []).length} 旁路`
+              : ''}
+            {overlay?.asOf ? ` · 数据时刻 ${new Date(overlay.asOf).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}` : ''}
+          </span>
+        </div>
+
+        <div className="an-top-actions">
+          {!flow?.readonly && (
+            <>
+              <button type="button" className="rh-btn" disabled={!flow || busyDry || isEmptyDraft} onClick={() => void handleDryRun()}>
+                {busyDry ? '试跑中…' : '沙箱试跑'}
+              </button>
+              <button type="button" className="rh-btn" disabled={!flow || busyReplay || isEmptyDraft} onClick={() => void handleReplay()}>
+                {busyReplay ? '回放中…' : '历史回放对比'}
+              </button>
+              <button
+                type="button"
+                className="rh-btn is-solid"
+                disabled={!flow || !replayDiff || replayDiff.releaseGate.status !== 'PASS' || busyPublish}
+                title={
+                  !replayDiff
+                    ? '先跑一次历史回放对比通过门禁后才可发布'
+                    : replayDiff.releaseGate.status !== 'PASS'
+                      ? `门禁阻断：${replayDiff.releaseGate.status}`
+                      : '发布为正式版本'
+                }
+                onClick={() => void handlePublish()}
+              >
+                {busyPublish ? '发布中…' : '发布版本'}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="rh-btn is-ghost"
+            disabled={busyTemplate !== null}
+            onClick={() => void handleEnsureTemplate('aviation-risk')}
+            title="打开或一键初始化航空运行与收益风控监测档案"
+          >
+            {busyTemplate === 'aviation-risk' ? '初始化航空基准…' : '航空风控样板'}
+          </button>
+          <button
+            type="button"
+            className="rh-btn is-ghost"
+            disabled={busyTemplate !== null}
+            onClick={() => void handleOpenSystemTopology()}
+            title="切换至常驻只读 SYS-000 全平台活体脉络"
+          >
+            SYS-000
+          </button>
+        </div>
+      </header>
+
+      {/* 主工作区 */}
+      <div className="an-main">
+        <div className="an-stage-col">
+          {error && (
+            <div className="an-banner-err" role="alert">
+              <span>{error}</span>
+              <button type="button" onClick={() => setError('')}>关闭</button>
+            </div>
+          )}
+
+          {loading ? (
+            <div className="an-empty-stage"><p>正在装配活体引擎切面…</p></div>
+          ) : isEmptyDraft ? (
+            <div className="an-empty-stage">
+              <div className="an-empty-card">
+                <h2>自动化活体引擎切面</h2>
+                <p>
+                  这里不手拖节点、不做审批表单。你可以直接在右侧跟 DSH 对话生成你的第一条监控流，或一键初始化预置实跑样板——体验「滚轮三层语义缩放 · L2 真实数值链 · 旁路存证 · 站内信预警深链 · 历史回放零漏报门禁」。
+                </p>
+                <div className="an-tpl-grid">
+                  <button
+                    type="button"
+                    className="an-tpl-btn"
+                    disabled={busyTemplate !== null}
+                    onClick={() => void handleEnsureTemplate('aviation-risk')}
+                  >
+                    <em>BATCH 1 · 完整闭环</em>
+                    <b>航空运行与收益风控监测</b>
+                    <small>真实写入时序表 + 28 日基线 + 2 条 Golden TP + 1 条未读站内信误报复盘 + 外部脚本实时触发</small>
+                  </button>
+                  <button
+                    type="button"
+                    className="an-tpl-btn"
+                    disabled={busyTemplate !== null}
+                    onClick={() => void handleOpenSystemTopology()}
+                  >
+                    <em>只读常驻透视</em>
+                    <b>SYS-000 · ReinLab 全平台脉络</b>
+                    <small>实时映射 RSCH / CURR / EXPL / CRTV 跨台流转与真实事件包，点击可直跳源档案</small>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : flow ? (
+            <AnatomyCanvas
+              dossierId={flow.dossierId}
+              ir={flow.ir}
+              sysGraph={sysGraph}
+              overlay={overlay}
+              reduced={reduced}
+              pinnedNodeId={pinnedNodeId}
+              focusedNodeId={focusedNodeId}
+              highlightEntity={highlightEntity}
+              nodeTraces={nodeTraces}
+              onPinToggle={(nid) => setPinnedNodeId(prev => (prev === nid ? null : nid))}
+              onFocusNode={setFocusedNodeId}
+              onOpenSentinel={(nid, s) => setPopover({ kind: 'sentinel', nodeId: nid, sentinel: s })}
+              onOpenTap={(nid, tid) => setPopover({ kind: 'tap', nodeId: nid, tapId: tid })}
+              onSelectEntity={(ent) => setHighlightEntity(ent)}
+              onLodChange={setLod}
+              onSelectSysElement={async (elementId) => {
+                try {
+                  const p = await autoApi.getSystemPackets(elementId);
+                  setSysPackets(p.items ?? []);
+                } catch { /* ignore */ }
+              }}
+            />
+          ) : null}
+
+          {!sysGraph && (
+            <ReplayDiffDrawer
+              runs={runs}
+              activeRunId={activeRunId}
+              replayDiff={replayDiff}
+              transitions={transitions}
+              tab={deckTab}
+              open={deckOpen}
+              publishing={busyPublish}
+              onToggleOpen={() => setDeckOpen(v => !v)}
+              onTabChange={setDeckTab}
+              onSelectRun={(rid) => {
+                setIncident(null);
+                void loadRunOverlay(dossierId, rid);
+              }}
+              onSelectTransition={(tr) => {
+                setHighlightEntity(tr.entityKey);
+                const ruleNode = flow?.ir.nodes.find(n => n.kind === 'rule_eval' && n.config?.ruleId === tr.ruleId);
+                if (ruleNode) {
+                  setFocusedNodeId(ruleNode.id);
+                  setPinnedNodeId(ruleNode.id);
+                }
+                void loadRunOverlay(dossierId, tr.runId);
+              }}
+              onPublish={() => void handlePublish()}
+            />
+          )}
+
+          {sysGraph && sysPackets.length > 0 && (
+            <section className="an-deck" data-open>
+              <header className="an-deck-bar">
+                <strong>真实跨台数据包（{sysPackets.length} 条）</strong>
+                <button type="button" className="an-deck-toggle" onClick={() => setSysPackets([])}>收起</button>
+              </header>
+              <div className="an-deck-body">
+                <table className="an-diff-table">
+                  <thead><tr><th>时间</th><th>工作台</th><th>动作</th><th>摘要</th><th>直达</th></tr></thead>
+                  <tbody>
+                    {sysPackets.map(p => (
+                      <tr key={p.id}>
+                        <td><code>{p.at.slice(11, 19)}</code></td>
+                        <td><code>{p.bench}</code></td>
+                        <td><code>{p.action}</code></td>
+                        <td>{p.summary}</td>
+                        <td>{p.href ? <a href={p.href}>打开档案 ↗</a> : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* 右侧 DSH 值班复盘与对话建流栏 */}
+        <OnCallDock
+          readonly={Boolean(flow?.readonly)}
+          dossierTitle={flow?.title ?? dossier?.title ?? '自动化引擎'}
+          incident={incident}
+          turns={turns}
+          chatBusy={busyChat}
+          replayBusy={busyReplay}
+          publishBusy={busyPublish}
+          replayDiff={replayDiff}
+          isAviation={isAviation}
+          ingestBusy={busyIngest}
+          onQuickIngest={handleQuickIngest}
+          onSend={handleChat}
+          onApplyOps={async (turnId, ops) => {
+            await applyOps(ops, '已应用 DSH 补丁提案');
+            setTurns(list => list.map(t => (t.id === turnId ? { ...t, applied: true } : t)));
+          }}
+          onRunReplay={handleReplay}
+          onPublish={handlePublish}
+          onLabelIncident={
+            incident && flow
+              ? async (label, reason) => {
+                  await autoApi.addLabel(flow.dossierId, {
+                    runId: incident.report.runId,
+                    ruleId: incident.report.ruleId,
+                    entityKey: incident.report.entityKey,
+                    label,
+                    reason,
+                    expectedRevision: 0,
+                  });
+                  pushSystemTurn(`已将实体 ${incident.report.entityKey} 标注为 ${label === 'fp' ? '误报 (FP)' : '真实风险 (Golden TP)'}，后续回放门禁将纳入此事实。`);
+                }
+              : undefined
+          }
+        />
+      </div>
+
+      {/* 哨兵 / Side-Tap 弹窗 */}
+      {popover && flow && (
+        <SentinelTapPopover
+          dossierId={flow.dossierId}
+          runId={activeRunId}
+          readonly={flow.readonly}
+          mode={
+            popover.kind === 'sentinel'
+              ? {
+                  kind: 'sentinel',
+                  nodeId: popover.nodeId,
+                  sentinel: popover.sentinel,
+                  existingTap: flow.ir.taps.find(
+                    t => t.nodeId === popover.nodeId && t.at === popover.sentinel.recommendedAt,
+                  ),
+                }
+              : {
+                  kind: 'tap',
+                  nodeId: popover.nodeId,
+                  tap: activeTap ?? {
+                    id: popover.tapId,
+                    nodeId: popover.nodeId,
+                    at: 'pre_aggregate',
+                    columns: [],
+                    ttlDays: 7,
+                  },
+                }
+          }
+          onClose={() => setPopover(null)}
+          onAttachTap={async (nid, s) => {
+            const tapId = `tap_${nid}_${s.recommendedAt}`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 60);
+            await applyOps(
+              [{ op: 'attachTap', tap: { id: tapId, nodeId: nid, at: s.recommendedAt, columns: [], ttlDays: 7 } }],
+              `已在节点 ${nid} 挂载旁路支管 ${tapId}`,
+            );
+          }}
+          onToggleSuppress={async (s) => {
+            await applyOps(
+              [{ op: s.suppressed ? 'unsuppress' : 'suppress', key: s.key }],
+              s.suppressed ? `已恢复节点 ${s.key.nodeId} 哨兵提示` : `已忽略节点 ${s.key.nodeId} 的 ${s.key.code} 提示`,
+            );
+          }}
+          onDetachTap={async (tapId) => {
+            await applyOps([{ op: 'detachTap', id: tapId }], `已拆除旁路支管 ${tapId}`);
+          }}
+        />
+      )}
+
+      {/* 状态条 */}
+      <footer className="an-statusbar">
+        <span>LOD · {lod}</span>
+        <span>MODE · {overlay?.mode ?? 'IDLE'}</span>
+        {highlightEntity && <span>ENTITY · {highlightEntity}</span>}
+        <b>POWERED BY RHINE LAB · AUTO ANATOMY v1</b>
+      </footer>
+    </div>
+  );
+}

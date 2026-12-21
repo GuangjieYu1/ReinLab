@@ -37,6 +37,7 @@ import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
 import { registerSettingsApi } from "./settings-api";
 import { registerResearchCaseApi } from "./research-case-api";
 import { registerCurriculumApi } from "./curriculum-api";
+import { registerAutomationApi } from "./automation-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
 import { monthlyBudgetSnapshot, currentPeriod } from "../budget";
 import { mirrorRootOf, vaultRootOf } from "../creative/vault/files";
@@ -146,6 +147,14 @@ export async function createApp(options: {
   curriculum?: import("./curriculum-api").CurriculumApiOptions;
   /** 探索台群研导演简报综合模型（复用课程台 ModelService）。 */
   delegationModels?: import("../curriculum/models").ModelService;
+  /** 56：自动化引擎（AUTO）API 依赖；worker 由 main.ts 启停，这里只注入读 CAS 与唤醒。 */
+  automation?: {
+    kernelHome?: string;
+    magpieChatJson?: import("../automation/assistant/oncall").MagpieJsonPort;
+    labExecRunner?: import("../kernel/lab-exec").LabExecRunner;
+    dockerHost?: string;
+    wake?: () => void | Promise<void>;
+  };
   /** 研究案卷工作台（55a）：定稿/资料库/自研实验室接线。 */
   research?: {
     kernelHome?: string;
@@ -285,6 +294,23 @@ export async function createApp(options: {
   );
   registerApprovalInbox(app, database, options.kernel ? (id) => options.kernel!.isLive(id) : undefined);
   registerReports(app, database);
+  {
+    const automationKernelHome = options.automation?.kernelHome ?? options.kernelHome;
+    const automationMagpie =
+      options.automation?.magpieChatJson ?? options.research?.magpieChatJson;
+    const automationLabRunner =
+      options.automation?.labExecRunner ?? options.research?.labExecRunner;
+    const automationDockerHost =
+      options.automation?.dockerHost ?? options.research?.dockerHost;
+    registerAutomationApi(app, {
+      db: database,
+      ...(automationKernelHome ? { kernelHome: automationKernelHome } : {}),
+      ...(automationMagpie ? { magpieChatJson: automationMagpie } : {}),
+      ...(automationLabRunner ? { labExecRunner: automationLabRunner } : {}),
+      ...(automationDockerHost ? { dockerHost: automationDockerHost } : {}),
+      ...(options.automation?.wake ? { wake: options.automation.wake } : {}),
+    });
+  }
   registerDossierApi(app, database, {
     onLazyMasterDirty: () => {
       void Promise.resolve(options.research?.wakeMasterWorker?.()).catch(() => undefined);

@@ -31,6 +31,8 @@
     "@excalidraw/excalidraw": "^0.18.1",
     "@openmaic/dsl": "^0.11.2",
     "@openmaic/renderer": "^0.1.11",
+    "@xyflow/react": "^13.1.0",
+    "elkjs": "^0.12.2",
     "lucide-react": "^0.468.0",
     "maplibre-gl": "^5.24.0",
     "motion": "^12.0.0",

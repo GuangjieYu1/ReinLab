@@ -1,0 +1,754 @@
+/**
+ * 56 · AUTO 自动化引擎工作台 HTTP API（Batch 1）。
+ *
+ * 全部读写复用 automation/service 与 worker 的持久化结果：写请求走 mutate
+ * （Idempotency-Key、同源、CSRF、回执），读接口走 withAccountSnapshot。
+ */
+import { randomUUID } from "node:crypto";
+import type { Hono } from "hono";
+import { z } from "zod";
+import { Automation } from "@reinlab/contracts";
+import type { Database } from "../db/database";
+import type { LabExecRunner } from "../kernel/lab-exec";
+import type { MagpieJsonPort } from "../automation/assistant/oncall";
+import { ApiFailure, denied } from "./errors";
+import { mutate, type ApiEnv } from "./context";
+import {
+  buildExecutionOverlay,
+  applyFlowPatchTx,
+  assertFlowWritable,
+  createAutomationFlowTx,
+  createLabelTx,
+  createReplayRequestTx,
+  createRunRequestTx,
+  ensureAviationTemplateTx,
+  getFlowDetail,
+  getJob,
+  getReplaySummary,
+  getRevisionRow,
+  getRunDetail,
+  ingestObservationsTx,
+  listFlowRuns,
+  listFlowVersions,
+  listNodeTraces,
+  listReplayEntities,
+  loadFlowContext,
+  publishFlowTx,
+  queryBaseline,
+  readTap,
+} from "../automation/service";
+import { CasStore, registerCasFile } from "../automation/trace/cas";
+import { loadIncidentContext } from "../automation/assistant/bundle";
+import { programHashOf, validateProgramSource } from "../automation/engine/python";
+import {
+  canonicalJson,
+  isUuid,
+  isoOf,
+  sha256Hex,
+} from "../automation/common";
+
+export type AutomationApiDependencies = {
+  db: Database;
+  kernelHome?: string;
+  magpieChatJson?: MagpieJsonPort;
+  labExecRunner?: LabExecRunner;
+  dockerHost?: string;
+  wake?: () => void | Promise<void>;
+};
+
+const CreateFlowSchema = z.union([
+  z.object({ title: z.string().trim().min(1).max(200) }).strict(),
+  z.object({ existingDossierId: Automation.U }).strict(),
+]);
+const EmptySchema = z.object({}).strict();
+const RunStartSchema = z.union([
+  z
+    .object({
+      mode: z.literal("dry_run"),
+      rev: z.number().int().min(1),
+      sampleRunId: Automation.U.optional(),
+      limit: z.number().int().min(1).max(1000).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("live"),
+      version: z.number().int().min(1),
+    })
+    .strict(),
+]);
+const ReplayStartSchema = z
+  .object({
+    rev: z.number().int().min(1),
+    baseVersion: z.number().int().min(1).nullable(),
+    target: z
+      .object({
+        runId: Automation.U,
+        ruleId: Automation.Id,
+        entityKey: z.string().min(1).max(160),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+const PublishSchema = z
+  .object({
+    rev: z.number().int().min(1),
+    baseVersion: z.number().int().min(1).nullable(),
+    diffId: Automation.U,
+    draftHash: Automation.Hash,
+  })
+  .strict();
+const LabelSchema = z
+  .object({
+    runId: Automation.U,
+    ruleId: Automation.Id,
+    entityKey: z.string().min(1).max(160),
+    label: z.enum(["golden_tp", "fp", "positive", "negative"]),
+    reason: z.string().min(1).max(1000),
+    evidenceRef: Automation.Hash.optional(),
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+const ProgramSchema = z.object({ source: z.string() }).strict();
+const ChatSchema = z
+  .object({
+    threadId: Automation.U.optional(),
+    message: z.string().trim().min(1).max(8000),
+    rev: z.number().int().min(1),
+    incidentId: Automation.U.optional(),
+    runId: Automation.U.optional(),
+  })
+  .strict();
+
+function notifyWake(deps: AutomationApiDependencies): void {
+  if (!deps.wake) return;
+  try {
+    const pending = deps.wake();
+    if (
+      pending &&
+      typeof (pending as Promise<unknown>).catch === "function"
+    )
+      void (pending as Promise<unknown>).catch(() => undefined);
+  } catch {
+    /* wake 只加速，失败由轮询恢复 */
+  }
+}
+
+function casOf(deps: AutomationApiDependencies, accountId: string): CasStore | null {
+  if (!deps.kernelHome) return null;
+  return new CasStore(deps.kernelHome, accountId);
+}
+
+type OverlayBuildResult = {
+  overlay: Automation.CanvasExecutionOverlay;
+  ir: Automation.FlowIR;
+  meta: {
+    asOf: string;
+    seq: number;
+    irHash: string;
+    flowVersion: number;
+    rev: number;
+    mode: string;
+  };
+};
+
+async function loadRunOverlay(
+  db: Database,
+  cas: CasStore | null,
+  accountId: string,
+  dossierId: string,
+  runId: string,
+  options: { flowVersion?: number } = {},
+): Promise<OverlayBuildResult> {
+  if (!isUuid(runId)) throw denied();
+  const data = await db.withAccountSnapshot(accountId, async (client) => {
+    const row = (
+      await client.query(
+        `select r.run_id,r.dossier_id,r.run_seq,r.mode,r.version,r.rev,r.ir_hash,
+                r.as_of,r.issues,rev.ir
+           from auto_run r
+           left join auto_revision rev
+             on rev.account_id=r.account_id and rev.dossier_id=r.dossier_id
+            and rev.rev=r.rev
+          where r.account_id=$1 and r.dossier_id=$2 and r.run_id=$3`,
+        [accountId, dossierId, runId],
+      )
+    ).rows[0];
+    if (!row) throw denied();
+    const stats = (
+      await client.query(
+        `select node_id,health,sketch,sentinels,edge_counts,coverage,trace_index_cas
+           from auto_node_stats
+          where account_id=$1 and run_id=$2 order by node_id`,
+        [accountId, runId],
+      )
+    ).rows;
+    const taps = (
+      await client.query(
+        `select node_id,tap_id,state,dropped_rows,manifest_cas,expires_at
+           from auto_tap
+          where account_id=$1 and run_id=$2 order by node_id,tap_id`,
+        [accountId, runId],
+      )
+    ).rows;
+    return { row, stats, taps };
+  });
+  const { row, stats, taps } = data;
+  const ir = (row.ir ?? Automation.EMPTY_IR) as Automation.FlowIR;
+  const flowVersion = Math.max(
+    1,
+    options.flowVersion ??
+      (row.version === null || row.version === undefined ? 1 : Number(row.version)),
+  );
+  const traceCounts: Record<string, number> = {};
+  if (cas) {
+    for (const stat of stats) {
+      const hash = stat.trace_index_cas ? String(stat.trace_index_cas) : null;
+      if (!hash) continue;
+      try {
+        const index = await cas.getJson<{ entries?: unknown[] }>(hash);
+        traceCounts[String(stat.node_id)] = Array.isArray(index.entries)
+          ? index.entries.length
+          : 0;
+      } catch {
+        traceCounts[String(stat.node_id)] = 0;
+      }
+    }
+  }
+  const asOf = isoOf(row.as_of);
+  const seq = Number(row.run_seq ?? 0);
+  const mode: Automation.CanvasExecutionOverlay["mode"] =
+    String(row.mode) === "dry_run"
+      ? { mode: "dry_run", runId, rev: Number(row.rev) }
+      : { mode: "historical_run", runId, flowVersion };
+  const issues = Array.isArray(row.issues) ? (row.issues as Automation.Issue[]) : [];
+  const overlay = buildExecutionOverlay({
+    dossierId,
+    ir,
+    irHash: String(row.ir_hash),
+    asOf,
+    seq,
+    statsRows: stats.map((entry) => ({ ...entry, nodeId: entry.node_id })),
+    tapRows: taps.map((entry) => ({
+      ...entry,
+      nodeId: entry.node_id,
+      tapId: entry.tap_id,
+    })),
+    mode,
+    issues,
+    traceCounts,
+  });
+  return {
+    overlay,
+    ir,
+    meta: {
+      asOf,
+      seq,
+      irHash: String(row.ir_hash),
+      flowVersion,
+      rev: Number(row.rev),
+      mode: String(row.mode),
+    },
+  };
+}
+
+export function registerAutomationApi(
+  app: Hono<ApiEnv>,
+  deps: AutomationApiDependencies,
+): void {
+  const db = deps.db;
+
+  // ── 流程与模板 ───────────────────────────────────────────────
+  app.post("/v1/automation/flows", (c) =>
+    mutate(c, db, CreateFlowSchema, async (client, input) => {
+      const result = await createAutomationFlowTx(
+        client,
+        c.get("accountId"),
+        input,
+      );
+      return { status: result.status, body: result.body };
+    }),
+  );
+
+  app.post("/v1/automation/templates/:slug/ensure", async (c) => {
+    const slug = c.req.param("slug");
+    if (slug === "opensky" || slug === "ai-pulse")
+      throw new ApiFailure(
+        "TEMPLATE_NOT_AVAILABLE",
+        501,
+        "公开源模板将在 Batch 2 启用。",
+      );
+    if (slug !== "aviation-risk")
+      throw new ApiFailure("TEMPLATE_NOT_FOUND", 404, "找不到该内建模板。");
+    const response = await mutate(c, db, EmptySchema, async (client) => {
+      const result = await ensureAviationTemplateTx(client, c.get("accountId"));
+      return { status: result.status, body: result.body };
+    });
+    if (response.status === 202) notifyWake(deps);
+    return response;
+  });
+
+  app.get("/v1/automation/jobs/:jobId", async (c) => {
+    const job = await getJob(db, c.get("accountId"), c.req.param("jobId"));
+    return c.json(job);
+  });
+
+  app.get("/v1/automation/flows/:dossierId", async (c) => {
+    const detail = await getFlowDetail(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      { ver: c.req.query("ver"), rev: c.req.query("rev") },
+    );
+    return c.json(detail);
+  });
+
+  app.get("/v1/automation/flows/:dossierId/versions", async (c) => {
+    const page = await listFlowVersions(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
+    );
+    return c.json(page);
+  });
+
+  app.get("/v1/automation/flows/:dossierId/runs", async (c) => {
+    const page = await listFlowRuns(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
+    );
+    return c.json(page);
+  });
+
+  app.post("/v1/automation/flows/:dossierId/patches", (c) =>
+    mutate(c, db, Automation.Patch, async (client, input) => {
+      const result = await applyFlowPatchTx(
+        client,
+        c.get("accountId"),
+        c.req.param("dossierId"),
+        input,
+      );
+      return { status: 200, body: result };
+    }),
+  );
+
+  app.post("/v1/automation/flows/:dossierId/programs", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const raw = await c.req.json().catch(() => {
+      throw new ApiFailure("INVALID_INPUT", 400, "请求不是有效的JSON。");
+    });
+    const parsed = ProgramSchema.safeParse(raw);
+    if (!parsed.success)
+      throw new ApiFailure("INVALID_INPUT", 400, "请求字段不符合要求，请检查输入。");
+    validateProgramSource(parsed.data.source);
+    const programHash = programHashOf(parsed.data.source);
+    const cas = casOf(deps, accountId);
+    if (!cas)
+      throw new ApiFailure("CAS_UNAVAILABLE", 503, "缺少 CAS 存储根。");
+    const written = await cas.putRawText(parsed.data.source);
+    if (written.hash !== programHash)
+      throw new ApiFailure("CAS_CORRUPTED", 503, "程序源码摘要校验失败。");
+    return mutate(c, db, ProgramSchema, async (client, input) => {
+      const flow = await loadFlowContext(client, accountId, dossierId, {
+        createFlow: false,
+      });
+      assertFlowWritable(flow);
+      await registerCasFile(client, accountId, written, {
+        ownerType: "program",
+        ownerId: dossierId,
+        slot: `program:${programHash}`,
+        pinned: true,
+      });
+      void input;
+      return { status: 201, body: { programHash } };
+    });
+  });
+
+  app.post("/v1/automation/flows/:dossierId/runs", async (c) => {
+    const response = await mutate(c, db, RunStartSchema, async (client, input) => {
+      const result = await createRunRequestTx(
+        client,
+        c.get("accountId"),
+        c.req.param("dossierId"),
+        input,
+      );
+      return { status: result.status, body: result.body };
+    });
+    if (response.status === 202) notifyWake(deps);
+    return response;
+  });
+
+  app.get("/v1/automation/flows/:dossierId/runs/:runId", async (c) => {
+    const accountId = c.get("accountId");
+    const cas = casOf(deps, accountId);
+    const detail = await getRunDetail(
+      db,
+      cas,
+      accountId,
+      c.req.param("dossierId"),
+      c.req.param("runId"),
+    );
+    return c.json(detail);
+  });
+
+  app.get(
+    "/v1/automation/flows/:dossierId/runs/:runId/nodes/:nodeId/traces",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const cas = casOf(deps, accountId);
+      const page = await listNodeTraces(
+        db,
+        cas,
+        accountId,
+        c.req.param("dossierId"),
+        c.req.param("runId"),
+        c.req.param("nodeId"),
+        {
+          entityKey: c.req.query("entityKey"),
+          uid: c.req.query("uid"),
+          cursor: c.req.query("cursor"),
+          limit: c.req.query("limit"),
+        },
+      );
+      return c.json(page);
+    },
+  );
+
+  app.get(
+    "/v1/automation/flows/:dossierId/runs/:runId/nodes/:nodeId/taps/:tapId",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const cas = casOf(deps, accountId);
+      const result = await readTap(
+        db,
+        cas,
+        accountId,
+        c.req.param("dossierId"),
+        c.req.param("runId"),
+        c.req.param("nodeId"),
+        c.req.param("tapId"),
+        { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
+      );
+      return c.json(result);
+    },
+  );
+
+  app.post("/v1/automation/flows/:dossierId/ingest", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const idempotencyKey = c.req.header("Idempotency-Key") ?? "";
+    const response = await mutate(
+      c,
+      db,
+      Automation.IngestRequest,
+      async (client, input) => {
+        const result = await ingestObservationsTx(
+          client,
+          accountId,
+          dossierId,
+          input,
+          idempotencyKey,
+        );
+        return { status: result.status, body: result.body as any };
+      },
+    );
+    if (response.status === 202) notifyWake(deps);
+    return response;
+  });
+
+  app.get("/v1/automation/flows/:dossierId/baselines", async (c) => {
+    const result = await queryBaseline(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      {
+        metric: c.req.query("metric"),
+        route: c.req.query("route"),
+        at: c.req.query("at"),
+        leadMinutes: c.req.query("leadMinutes"),
+        leadBucket: c.req.query("leadBucket"),
+        flightDate: c.req.query("flightDate"),
+      },
+    );
+    return c.json(result as any);
+  });
+
+  // ── 标注 / 回放 / 发布 ───────────────────────────────────────
+  app.post("/v1/automation/flows/:dossierId/labels", (c) =>
+    mutate(c, db, LabelSchema, async (client, input) => {
+      const evidenceRef =
+        input.evidenceRef ??
+        sha256Hex(
+          canonicalJson({
+            runId: input.runId,
+            ruleId: input.ruleId,
+            entityKey: input.entityKey,
+            label: input.label,
+            reason: input.reason,
+          }),
+        );
+      const result = await createLabelTx(
+        client,
+        c.get("accountId"),
+        c.req.param("dossierId"),
+        {
+          runId: input.runId,
+          ruleId: input.ruleId,
+          entityKey: input.entityKey,
+          label: input.label,
+          reason: input.reason,
+          evidenceRef,
+          ...(input.expectedRevision !== undefined
+            ? { expectedRevision: input.expectedRevision }
+            : {}),
+        },
+      );
+      return { status: result.status, body: result.body };
+    }),
+  );
+
+  app.post("/v1/automation/flows/:dossierId/replays", async (c) => {
+    const response = await mutate(
+      c,
+      db,
+      ReplayStartSchema,
+      async (client, input) => {
+        const result = await createReplayRequestTx(
+          client,
+          c.get("accountId"),
+          c.req.param("dossierId"),
+          input,
+        );
+        return { status: result.status, body: result.body };
+      },
+    );
+    if (response.status === 202) notifyWake(deps);
+    return response;
+  });
+
+  app.get("/v1/automation/flows/:dossierId/replays/:diffId", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const diffId = c.req.param("diffId");
+    const summaryRes = await getReplaySummary(
+      db,
+      accountId,
+      dossierId,
+      diffId,
+    );
+    const summary = summaryRes.summary;
+    const meta = await db.withAccountSnapshot(accountId, async (client) => {
+      const replay = (
+        await client.query(
+          `select r.rev,r.draft_hash,r.base_version,rev.ir,
+                  r.gate->'targetKey'->>'runId' target_run_id
+             from auto_replay r
+             join auto_revision rev
+               on rev.account_id=r.account_id and rev.dossier_id=r.dossier_id
+              and rev.rev=r.rev
+            where r.account_id=$1 and r.dossier_id=$2 and r.diff_id=$3`,
+          [accountId, dossierId, diffId],
+        )
+      ).rows[0];
+      if (!replay) throw denied();
+      const transitionRuns = (
+        await client.query(
+          `select distinct run_id from auto_transition
+            where account_id=$1 and diff_id=$2 order by run_id`,
+          [accountId, diffId],
+        )
+      ).rows.map((row) => String(row.run_id));
+      return {
+        rev: Number(replay.rev),
+        draftHash: String(replay.draft_hash),
+        candidateIr: replay.ir as Automation.FlowIR,
+        targetRunId:
+          typeof replay.target_run_id === "string" ? replay.target_run_id : null,
+        transitionRuns,
+      };
+    });
+    let runId = c.req.query("runId");
+    const allowed = new Set(meta.transitionRuns);
+    if (meta.targetRunId) allowed.add(meta.targetRunId);
+    if (!runId || !isUuid(runId) || !allowed.has(runId)) {
+      runId =
+        meta.targetRunId && allowed.has(meta.targetRunId)
+          ? meta.targetRunId
+          : meta.transitionRuns[0];
+    }
+    if (!runId) return c.json({ summary });
+    const cas = casOf(deps, accountId);
+    const before = await loadRunOverlay(db, cas, accountId, dossierId, runId);
+    const after = buildExecutionOverlay({
+      dossierId,
+      ir: meta.candidateIr,
+      irHash: meta.draftHash,
+      asOf: before.meta.asOf,
+      seq: before.meta.seq,
+      statsRows: [],
+      tapRows: [],
+      mode: { mode: "dry_run", runId, rev: meta.rev },
+      issues: [],
+    });
+    const overlay: Record<string, unknown> = {
+      schemaVersion: 1,
+      dossierId,
+      irHash: meta.draftHash,
+      asOf: before.meta.asOf,
+      seq: before.meta.seq,
+      nodes: after.nodes,
+      edges: after.edges,
+      issues: [],
+      mode: {
+        mode: "replay_diff",
+        runId,
+        diffId,
+        beforeHash: before.meta.irHash,
+        afterHash: meta.draftHash,
+        beforeNodes: before.overlay.nodes,
+        beforeEdges: before.overlay.edges,
+        summary,
+      },
+    };
+    return c.json({ summary, overlay });
+  });
+
+  app.get(
+    "/v1/automation/flows/:dossierId/replays/:diffId/entities",
+    async (c) => {
+      const page = await listReplayEntities(
+        db,
+        c.get("accountId"),
+        c.req.param("dossierId"),
+        c.req.param("diffId"),
+        {
+          before: c.req.query("before"),
+          after: c.req.query("after"),
+          cursor: c.req.query("cursor"),
+          limit: c.req.query("limit"),
+        },
+      );
+      return c.json(page);
+    },
+  );
+
+  app.post("/v1/automation/flows/:dossierId/publish", (c) =>
+    mutate(c, db, PublishSchema, async (client, input) => {
+      const result = await publishFlowTx(
+        client,
+        c.get("accountId"),
+        c.req.param("dossierId"),
+        input,
+      );
+      return { status: result.status, body: result.body };
+    }),
+  );
+
+  // ── 事件证据与值班对话 ───────────────────────────────────────
+  app.get(
+    "/v1/automation/flows/:dossierId/incidents/:incidentId",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = c.req.param("dossierId");
+      const cas = casOf(deps, accountId);
+      if (!cas)
+        throw new ApiFailure("CAS_UNAVAILABLE", 503, "缺少 CAS 存储根。");
+      const context = await loadIncidentContext({
+        db,
+        cas,
+        account: accountId,
+        dossierId,
+        incidentId: c.req.param("incidentId"),
+        query: {
+          run: c.req.query("run"),
+          ver: c.req.query("ver"),
+          focusNode: c.req.query("focusNode"),
+          entity: c.req.query("entity"),
+        },
+      });
+      const built = await loadRunOverlay(
+        db,
+        cas,
+        accountId,
+        dossierId,
+        context.runId,
+        { flowVersion: context.flowVersion },
+      );
+      return c.json({
+        report: context.report,
+        bundle: context.bundle,
+        overlay: built.overlay,
+        ir: context.ir,
+        issues: context.issues,
+      });
+    },
+  );
+
+  app.post("/v1/automation/flows/:dossierId/chat", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const response = await mutate(c, db, ChatSchema, async (client, input) => {
+      const flow = await loadFlowContext(client, accountId, dossierId, {
+        lock: true,
+        createFlow: false,
+      });
+      assertFlowWritable(flow);
+      const revision = await getRevisionRow(client, accountId, dossierId, input.rev);
+      if (!revision)
+        throw new ApiFailure("REVISION_NOT_FOUND", 404, "找不到对话绑定的修订。");
+      if (input.incidentId) {
+        const incident = await client.query(
+          `select 1 from auto_incident
+            where account_id=$1 and dossier_id=$2 and incident_id=$3`,
+          [accountId, dossierId, input.incidentId],
+        );
+        if (!incident.rowCount) throw denied();
+      }
+      if (input.runId) {
+        const run = await client.query(
+          `select 1 from auto_run
+            where account_id=$1 and dossier_id=$2 and run_id=$3`,
+          [accountId, dossierId, input.runId],
+        );
+        if (!run.rowCount) throw denied();
+      }
+      if (input.threadId) {
+        const existing = await client.query(
+          `select distinct dossier_id from auto_message
+            where account_id=$1 and thread_id=$2`,
+          [accountId, input.threadId],
+        );
+        if (
+          existing.rowCount &&
+          existing.rows.some((row) => String(row.dossier_id) !== dossierId)
+        )
+          throw denied();
+      }
+      const jobId = randomUUID();
+      const threadId = input.threadId ?? randomUUID();
+      const payload = {
+        threadId,
+        message: input.message,
+        rev: input.rev,
+        ...(input.incidentId ? { incidentId: input.incidentId } : {}),
+        ...(input.runId ? { runId: input.runId } : {}),
+      };
+      await client.query(
+        `insert into auto_job(account_id,job_id,dossier_id,kind,payload,state)
+         values($1,$2,$3,'chat',$4::jsonb,'queued')`,
+        [accountId, jobId, dossierId, JSON.stringify(payload)],
+      );
+      return {
+        status: 202,
+        body: { jobId, dossierId, state: "queued" },
+      };
+    });
+    if (response.status === 202) notifyWake(deps);
+    return response;
+  });
+}

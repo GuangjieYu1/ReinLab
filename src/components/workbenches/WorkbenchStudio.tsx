@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Logo from '../cinematic/WorkbenchLogo';
 import { startTransit, transitActive } from '../entry/transitStore';
-import { navigate } from '../../nav';
+import { NAV_EVENT, navigate } from '../../nav';
 import { BENCHES, CODES, FILE_NOUN, benchInfo, fileNo, type BenchId } from './benches';
 import ResearchBench from '../../data/ResearchStudioData';
 import EngineeringBench from './engineering/EngineeringBench';
@@ -62,6 +62,20 @@ export default function WorkbenchStudio() {
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   // 切档案时先清掉旧档案再打开新的：工作台不能带着上一份档案的数据重新挂载（精读适配器按档案 id 建）
   const switchTo = useCallback((id: string) => { setDossier(null); setStatus('loading'); setPlace(p => ({ ...p, dossierId: id, file: demoIndex(id, 0) })); setMenu(false); }, []);
+  // 56：支持站内信 SPA 深链跳转（不整页刷新、保留内存会话；切换工作台或档案时同步 place）。
+  useEffect(() => {
+    const sync = () => {
+      const next = initial();
+      setPlace(prev => {
+        if (prev.bench === next.bench && prev.dossierId === next.dossierId && prev.file === next.file) return prev;
+        if (prev.dossierId !== next.dossierId || prev.bench !== next.bench) { setDossier(null); setStatus('loading'); }
+        return next;
+      });
+    };
+    window.addEventListener(NAV_EVENT, sync);
+    window.addEventListener('popstate', sync);
+    return () => { window.removeEventListener(NAV_EVENT, sync); window.removeEventListener('popstate', sync); };
+  }, []);
 
   // 从入口的空槽进来（new=1）：用户点了「继续工作」就是明确要新建，建一份空档案；创建期间阻止 resume 抢跑落回旧档案。
   const wantsNew = useRef(new URLSearchParams(window.location.search).get('new') === '1');

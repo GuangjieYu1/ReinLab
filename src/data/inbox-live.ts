@@ -1,4 +1,4 @@
-import type { InboxReport, InboxAdapter, InboxPromotion, InboxQuestion, InboxAsk, PromotionItem, EvidenceView } from '../components/inbox/inboxTypes';
+import type { InboxReport, InboxReportFeed, InboxRiskReport, InboxAdapter, InboxPromotion, InboxQuestion, InboxAsk, PromotionItem, EvidenceView } from '../components/inbox/inboxTypes';
 import { api, decide, inbox, sessionGeneration } from './research-live';
 import { isInboxSwarmCard } from '../components/inbox/SwarmCard';
 
@@ -48,22 +48,76 @@ export function createLiveInboxAdapter(ports: Ports = { api, decide, inbox, gene
     current();
     return [...promotions.values()].find(p => p.items.some(i => field === 'evidence' ? i.evidence.includes(ref) : i.supersedes === ref));
   };
+  const parseRisk = (v: unknown): InboxRiskReport | null => {
+    if (!object(v) || v.kind !== 'automation_risk') return null;
+    if (
+      typeof v.id !== 'string' || typeof v.incidentId !== 'string' || typeof v.runId !== 'string' ||
+      typeof v.dossierId !== 'string' || typeof v.nodeId !== 'string' || typeof v.ruleId !== 'string' ||
+      typeof v.entityKey !== 'string' || typeof v.title !== 'string' || typeof v.href !== 'string' ||
+      typeof v.flowVersion !== 'number' || typeof v.score !== 'number' || typeof v.threshold !== 'number'
+    ) return null;
+    return {
+      kind: 'automation_risk',
+      id: v.id,
+      incidentId: v.incidentId,
+      runId: v.runId,
+      dossierId: v.dossierId,
+      dossierTitle: typeof v.dossierTitle === 'string' ? v.dossierTitle : '自动化流程',
+      flowVersion: v.flowVersion,
+      nodeId: v.nodeId,
+      ruleId: v.ruleId,
+      entityKey: v.entityKey,
+      severity: v.severity === 'critical' ? 'critical' : 'warning',
+      title: v.title,
+      score: v.score,
+      threshold: v.threshold,
+      unit: typeof v.unit === 'string' ? v.unit : '',
+      at: typeof v.at === 'string' ? v.at : '',
+      readAt: typeof v.readAt === 'string' ? v.readAt : null,
+      href: v.href,
+    };
+  };
+  const fetchReportFeed = async (cursor?: string): Promise<InboxReportFeed> => {
+    const expected = ports.generation();
+    const path = cursor ? `/v1/reports?riskCursor=${encodeURIComponent(cursor)}` : "/v1/reports";
+    const value = await ports.api(path);
+    if (expected !== ports.generation()) throw unavailable();
+    const list = Array.isArray(value?.items) ? value.items : [];
+    const STATE: Record<string, InboxReport["state"]> = { completed: "completed", interrupted: "interrupted", failed: "failed", cancelled: "cancelled" };
+    const mappedItems = list.map((r: any): InboxReport => {
+      const layers = Number(r.produced?.layers ?? 0), findings = Number(r.produced?.findings ?? 0);
+      const at = r.endedAt ? new Date(r.endedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+      return {
+        id: String(r.runId), runId: String(r.runId),
+        title: `精读${r.state === "completed" ? "完成" : "结束"}：${r.dossierTitle ?? "未命名档案"}${layers ? `（讲解 ${layers} 层、发现 ${findings} 张）` : ""}`,
+        state: STATE[r.state] ?? "failed", reason: r.reason ?? undefined, artifacts: layers + findings, at,
+        source: { bench: "research", dossierId: String(r.dossierId), dossierTitle: String(r.dossierTitle ?? ""), runId: String(r.runId), roleId: "research-read" },
+      };
+    });
+    const rawRisks = Array.isArray(value?.risks) ? value.risks : [];
+    const risks = rawRisks.map(parseRisk).filter((r: InboxRiskReport | null): r is InboxRiskReport => r !== null);
+    const unreadRiskCount = typeof value?.unreadRiskCount === 'number' && Number.isFinite(value.unreadRiskCount) ? value.unreadRiskCount : risks.filter((r: InboxRiskReport) => !r.readAt).length;
+    const nextRiskCursor = typeof value?.nextRiskCursor === 'string' ? value.nextRiskCursor : null;
+    return { items: mappedItems, risks, unreadRiskCount, nextRiskCursor };
+  };
   return {
     // 任务报告：GET /v1/reports（只读，结束了的任务；不需要批准）
     async reports() {
-      const value = await ports.api("/v1/reports");
-      const list = Array.isArray(value?.items) ? value.items : [];
-      const STATE: Record<string, InboxReport["state"]> = { completed: "completed", interrupted: "interrupted", failed: "failed", cancelled: "cancelled" };
-      return list.map((r: any): InboxReport => {
-        const layers = Number(r.produced?.layers ?? 0), findings = Number(r.produced?.findings ?? 0);
-        const at = r.endedAt ? new Date(r.endedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
-        return {
-          id: String(r.runId), runId: String(r.runId),
-          title: `精读${r.state === "completed" ? "完成" : "结束"}：${r.dossierTitle ?? "未命名档案"}${layers ? `（讲解 ${layers} 层、发现 ${findings} 张）` : ""}`,
-          state: STATE[r.state] ?? "failed", reason: r.reason ?? undefined, artifacts: layers + findings, at,
-          source: { bench: "research", dossierId: String(r.dossierId), dossierTitle: String(r.dossierTitle ?? ""), runId: String(r.runId), roleId: "research-read" },
-        };
-      });
+      const feed = await fetchReportFeed();
+      return feed.items;
+    },
+    async reportFeed(cursor) {
+      return fetchReportFeed(cursor);
+    },
+    async markRiskRead(id) {
+      const expected = ports.generation();
+      const res = await ports.api(`/v1/reports/${encodeURIComponent(id)}/read`, {});
+      if (expected !== ports.generation()) throw unavailable();
+      return {
+        id: String(res?.id ?? id),
+        readAt: String(res?.readAt ?? new Date().toISOString()),
+        unreadRiskCount: typeof res?.unreadRiskCount === 'number' ? res.unreadRiskCount : 0,
+      };
     },
     async load() {
       const expected = ports.generation();
