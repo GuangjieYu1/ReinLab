@@ -598,9 +598,11 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                     : '读取中…'}
           </span>
           <span className="an-meta-info">
-            {flow
-              ? `${flow.ir.nodes.length} 节点 · ${flow.ir.edges.length} 管道 · ${(flow.ir.taps ?? []).length} 旁路`
-              : ''}
+            {sysGraph
+              ? `${sysGraph.nodes.length} 节点 · ${sysGraph.edges.length} 管道 · 实时跨台投影`
+              : flow
+                ? `${flow.ir.nodes.length} 节点 · ${flow.ir.edges.length} 管道 · ${(flow.ir.taps ?? []).length} 旁路`
+                : ''}
             {overlay?.asOf ? ` · 数据时刻 ${new Date(overlay.asOf).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}` : ''}
           </span>
         </div>

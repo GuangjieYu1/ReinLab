@@ -17,6 +17,7 @@ export type AnatomyNodeData = {
   spec: AutoNodeSpec;
   view?: AutoNodeView | null;
   beforeView?: AutoNodeView | null;
+  nodeIssues?: string[];
   taps: AutoTap[];
   lod: LodLevel;
   pinned: boolean;
@@ -124,7 +125,7 @@ function MiniTrend({ points }: { points: (number | null)[] }) {
 
 function AnatomyNodeComponent({ data }: NodeProps) {
   const d = data as unknown as AnatomyNodeData;
-  const { spec, view, beforeView, taps, lod, pinned, focused, isGhost, isReplayDiff, highlightEntity, traces, tracesLoading } = d;
+  const { spec, view, beforeView, nodeIssues, taps, lod, pinned, focused, isGhost, isReplayDiff, highlightEntity, traces, tracesLoading } = d;
   const lane = LANE_OF_KIND[spec.kind] ?? 'analyze';
   const laneMeta = LANE_META[lane];
   const health = view?.health && view.health !== 'idle' ? view.health : (beforeView?.health ?? view?.health ?? 'idle');
@@ -187,6 +188,11 @@ function AnatomyNodeComponent({ data }: NodeProps) {
           </header>
 
           {summary && <div className="an-rule-line" title={summary}>{summary}</div>}
+          {nodeIssues && nodeIssues.length > 0 && (
+            <div className="an-issue-line" title={nodeIssues.join('；')}>
+              ! {nodeIssues[0]}
+            </div>
+          )}
 
           <div className="an-stats">
             <div className="an-stat-nums">

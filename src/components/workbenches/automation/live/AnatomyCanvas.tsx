@@ -155,10 +155,14 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
     return specs.map((spec) => {
       const pos = layout.positions[spec.id] ?? { x: 40, y: 80 };
       const tr = nodeTraces[spec.id];
+      const nodeIssues = (overlay?.issues ?? [])
+        .filter(i => i.nodeId === spec.id)
+        .map(i => i.message);
       const data: AnatomyNodeData = {
         spec,
         view: viewMap.get(spec.id) ?? null,
         beforeView: beforeViewMap.get(spec.id) ?? null,
+        nodeIssues,
         taps: (ir.taps ?? []).filter(t => t.nodeId === spec.id),
         lod,
         pinned: pinnedNodeId === spec.id,
