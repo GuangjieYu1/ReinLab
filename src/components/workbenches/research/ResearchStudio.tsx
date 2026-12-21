@@ -224,50 +224,51 @@ function LiveResearchCaseStudio({
     return props.swarmAdapter;
   }, [createSwarmAdapter, activeRunTargetDossier, activeRunId, props.swarmAdapter]);
 
+  const upstreamPill = detail?.upstream ? (
+    <button
+      type="button"
+      className="rc-up-pill"
+      disabled={!detail.upstream.available}
+      title={
+        detail.upstream.available
+          ? `返回上游 ${CODES[detail.upstream.bench]} 项目：${detail.upstream.title}`
+          : "上游项目已删除或不可访问"
+      }
+      onClick={() => {
+        if (detail.upstream?.available) navigate(upstreamBenchHref(detail.upstream));
+      }}
+    >
+      <em>{CODES[detail.upstream.bench]}</em>
+      <span>{detail.upstream.title}</span>
+      <i>↗</i>
+    </button>
+  ) : null;
+
   const modeSwitch = (
-    <div className="rc-modes" role="group" aria-label="研究案卷工作面">
-      {CASE_TABS.map((t) => (
-        <button
-          key={t.id}
-          type="button"
-          aria-pressed={face === t.id}
-          onClick={() => switchFace(t.id)}
-        >
-          <b>{t.en}</b>
-          <span>{t.label}</span>
-          {t.id === "master" && detail?.activeMasterVersion ? <em>v{detail.activeMasterVersion}</em> : null}
-          {t.id === "swarm" && detail?.runs.length ? <em>{detail.runs.length}</em> : null}
-        </button>
-      ))}
+    <div className="rc-modes-wrap">
+      {upstreamPill}
+      <div className="rc-modes" role="group" aria-label="研究案卷工作面">
+        {CASE_TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            aria-pressed={face === t.id}
+            onClick={() => switchFace(t.id)}
+          >
+            <b>{t.en}</b>
+            <span>{t.label}</span>
+            {t.id === "master" && detail?.activeMasterVersion ? <em>v{detail.activeMasterVersion}</em> : null}
+            {t.id === "swarm" && detail?.runs.length ? <em>{detail.runs.length}</em> : null}
+          </button>
+        ))}
+      </div>
     </div>
   );
-
-  const upstreamBar = detail?.upstream ? (
-    <div className="rc-upstream-bar">
-      <div className="rc-upstream-info">
-        <i className="rc-bench-tag">{CODES[detail.upstream.bench]}</i>
-        <span>跨台关联案卷 · 上游项目：</span>
-        <strong>{detail.upstream.title}</strong>
-        {!detail.upstream.available && <small className="rc-muted">（上游项目已删除或不可访问）</small>}
-      </div>
-      <button
-        type="button"
-        className="rh-btn"
-        disabled={!detail.upstream.available}
-        onClick={() => {
-          if (detail.upstream?.available) navigate(upstreamBenchHref(detail.upstream));
-        }}
-      >
-        返回上游项目 ↗
-      </button>
-    </div>
-  ) : null;
 
   // 兼容旧 ?mode=read 深链（仅当显式指定 URL 参数时才渲染，顶栏不露 READ）
   if (face === "read") {
     return (
       <div className="rc-shell">
-        {upstreamBar}
         <div className="rc-shell-body">
           <ReadMode
             key={`read-${dossierId}`}
@@ -294,7 +295,6 @@ function LiveResearchCaseStudio({
     const isAliasHistorical = Boolean(selectedRun && detail && selectedRun.dossierId !== detail.dossier.id);
     return (
       <div className="rc-shell">
-        {upstreamBar}
         {runs.length > 1 && (
           <div className="rc-run-strip" role="navigation" aria-label="本案卷群研轮次切换">
             <span className="rh-micro">RUNS · {runs.length}</span>
@@ -336,7 +336,7 @@ function LiveResearchCaseStudio({
     );
   }
 
-  // Tab 1（定稿）/ Tab 3（证据库）/ Tab 4（自研）共用莱茵生命 BenchFrame 外壳
+  // Tab 1（定稿）/ Tab 3（证据库）/ Tab 4（自研）共用莱茵生命 BenchFrame 外壳（零多余顶部行）
   const sectionNo = face === "master" ? "001" : face === "vault" ? "003" : "004";
   const frameFaces = CASE_TABS.map((t) => ({
     id: t.id,
@@ -353,7 +353,6 @@ function LiveResearchCaseStudio({
 
   return (
     <div className="rc-shell">
-      {upstreamBar}
       <div className="rc-shell-body">
         <BenchFrame
           code="RSCH"
@@ -364,8 +363,9 @@ function LiveResearchCaseStudio({
           face={face}
           onFace={(id) => switchFace(id as CaseFace)}
           faces={frameFaces}
+          tools={upstreamPill}
           strip={
-            detail?.activeMasterVersion ? (
+            !upstreamPill && detail?.activeMasterVersion ? (
               <>
                 MASTER V{detail.activeMasterVersion}
                 {isCompiling ? (

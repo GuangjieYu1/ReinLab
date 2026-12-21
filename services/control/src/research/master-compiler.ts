@@ -1389,6 +1389,23 @@ export type SerializedMasterContent = {
   disputesAndUnknowns: Research.Gap[];
 };
 
+/** 将原始任务提示词压缩为报刊/研报风格的精炼标题（10–30 字，剥离「委托：」、英文契约后缀与长指令）。 */
+export function sanitizeEditorialTitle(raw: unknown): string {
+  let s = plainText(raw);
+  if (!s) return "";
+  s = s.replace(/^(?:委托|补查缺口|课程群研|研究课题)[：:\s]+/, "").trim();
+  s = s.replace(/[（(][a-z][a-z0-9_]*\.[a-z0-9_.-]+[）)]/gi, "").trim();
+  const cut = s.search(/(?:[。；;]\s*(?:需覆盖|请覆盖|要求|请重点|并输出|1[)）\.、])|[：:]\s*1[)）\.、]|需覆盖[：:]|请覆盖[：:]|[，,]\s*(?:重点从|重点核|重点查|聚焦于?|优先从?|结合|主要从|并重点|并输出|要求))/);
+  if (cut >= 6) s = s.slice(0, cut).trim();
+  s = s.replace(/[。；;：:，,\s]+$/, "").trim();
+  if (s.length > 36) {
+    const clause = s.slice(0, 36).search(/[。；;——]/);
+    if (clause >= 10) s = s.slice(0, clause).trim();
+    else s = s.slice(0, 34).replace(/[，,、\s]+$/, "").trim() + "…";
+  }
+  return s;
+}
+
 export function serializeMasterContent(input: {
   title: string;
   formatLabel: string;
@@ -1399,7 +1416,7 @@ export function serializeMasterContent(input: {
   engine: "magpie" | "template";
   restoredFrom?: number;
 }): SerializedMasterContent {
-  const titles = plainText(input.title).slice(0, 200) || "研究定稿";
+  const titles = sanitizeEditorialTitle(input.title) || plainText(input.title).slice(0, 80) || "研究定稿";
   const formatLabel = plainText(input.formatLabel).slice(0, 80) || "调研报告";
   const citations: Research.Citation[] = [];
   const groupToId = new Map<string, string>();
@@ -2237,9 +2254,9 @@ export async function compileMasterContent(input: {
   const registry = buildSourceRegistry(sources);
   const forcedGaps = collectForcedGaps(sources, previousMaster);
   const titleFallback =
-    plainText(blueprint?.title) ||
-    plainText(previousMaster?.title) ||
-    plainText(sources.fusableRuns[0]?.question) ||
+    sanitizeEditorialTitle(blueprint?.title) ||
+    sanitizeEditorialTitle(previousMaster?.title) ||
+    sanitizeEditorialTitle(sources.fusableRuns[0]?.question) ||
     "研究定稿";
   const formatLabel =
     plainText(blueprint?.formatLabel) ||
@@ -2253,7 +2270,7 @@ export async function compileMasterContent(input: {
       const payload = modelInputFor(sources, registry, blueprint, previousMaster);
       const response = await fn({
         system:
-          "你是研究案卷定稿编译器。只根据给定的来源键与来源材料写作，禁止编造来源、数字、URL 或外部事实；材料里没有的内容不要写。输出严格 JSON 对象：{\"title\":string,\"sections\":[{\"heading\":string,\"paragraphs\":[{\"text\":string,\"sourceKeys\":string[]}]}],\"changeSummary\":string[],\"disputesAndUnknowns\":[{\"kind\":\"dispute\"|\"unknown\",\"text\":string,\"sourceKeys\":string[]}]}。章节顺序必须与蓝图章节一致；每个段落只能引用提供过的来源键，数字必须能在所引来源文本中逐字找到；未核实/争议材料只能写进 disputesAndUnknowns，绝不能当已核实事实。",
+          "你是研究案卷定稿编译器。只根据给定的来源键与来源材料写作，禁止编造来源、数字、URL 或外部事实；材料里没有的内容不要写。输出严格 JSON 对象：{\"title\":string,\"sections\":[{\"heading\":string,\"paragraphs\":[{\"text\":string,\"sourceKeys\":string[]}]}],\"changeSummary\":string[],\"disputesAndUnknowns\":[{\"kind\":\"dispute\"|\"unknown\",\"text\":string,\"sourceKeys\":string[]}]}。title 必须是 10–26 字的精炼新闻/研报标题（WSJ/财新体例，绝不照抄任务指令或括号内英文契约名）；章节顺序必须与蓝图章节一致；每个段落只能引用提供过的来源键，数字必须能在所引来源文本中逐字找到；未核实/争议材料只能写进 disputesAndUnknowns，绝不能当已核实事实。",
         user: JSON.stringify(payload).slice(0, 120_000),
         maxTokens: 8192,
       });

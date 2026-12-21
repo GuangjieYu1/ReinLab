@@ -1,6 +1,7 @@
-// 研究台 Tab 1：定稿（Master Deliverable，55-redesign + 55a §2 & §6）。
-// 默认干净阅读视图（不贴刺眼的顶部横幅）；右上角轻按钮提供：版本选择/回退、变更摘要轻展开、正文红绿 Diff、.md/.docx/.zip 导出、+新行动。
-// 正文行内锚点带精确 domId（v{ver}-{secId}-{pId}-{cid}-{occ}），点击侧滑证据抽屉；文末固定「争议与未知边界」支持一键「补查此项」。
+// 研究台 Tab 1：定稿（WSJ / NYT 社论研报版式，55-redesign + 55a §2 & §6）。
+// 1. 工具栏默认收起为报头右上角轻按钮（点击「工具 ▾」再展开版本/变更摘要/Diff/导出/重编/新行动）；
+// 2. 自动提炼精炼报刊主标题 + 导语 Deck（绝不把 200 字原始提示词硬塞进 H1）；
+// 3. 左侧固定目录与速览栏 + 核心提要卡 + 正文与「适用条件/范围」元信息分层排版 + 精确行内引文穿透与逐段红绿 Diff。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Research } from "../../../../packages/contracts/src/index";
 import {
@@ -19,11 +20,77 @@ const TRIGGER_ZH: Record<Research.Trigger, string> = {
 };
 
 const ANCHOR_SPLIT = /(\[\^[A-Za-z0-9_-]+\])/g;
+const INITIAL_GAP_LIMIT = 5;
 
-function fmtTime(iso: string): string {
+function fmtDateCN(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** 清洗冗长的原始群研提示词为报刊风格主标题，保证 H1 永远凝练好看。 */
+function formatEditorialHeadline(raw: string, upstreamTitle?: string | null): string {
+  let s = raw.replace(/\s+/g, " ").trim();
+  s = s.replace(/^(?:委托|补查缺口|课程群研|研究课题)[：:\s]+/, "").trim();
+  s = s.replace(/[（(][a-z][a-z0-9_]*\.[a-z0-9_.-]+[）)]/gi, "").trim();
+  const cut = s.search(/(?:[。；;]\s*(?:需覆盖|请覆盖|要求|请重点|并输出|1[)）\.、])|[：:]\s*1[)）\.、]|需覆盖[：:]|请覆盖[：:]|[，,]\s*(?:重点从|重点核|重点查|聚焦于?|优先从?|结合|主要从|并重点|并输出|要求))/);
+  if (cut >= 6) s = s.slice(0, cut).trim();
+  s = s.replace(/[。；;：:，,\s]+$/, "").trim();
+  if (s.length > 34) {
+    const clause = s.slice(0, 34).search(/[。；;——]/);
+    if (clause >= 10) s = s.slice(0, clause).trim();
+    else s = s.slice(0, 32).replace(/[，,、\s]+$/, "").trim() + "…";
+  }
+  if (!s && upstreamTitle) return upstreamTitle;
+  return s || "研究定稿";
+}
+
+/** 把段落末尾的「适用条件：…」「范围：…」拆成低调的元信息角注，让主文干净易读。 */
+function splitParagraphMeta(text: string): { main: string; meta: string[] } {
+  const idx = text.search(/(?:^|[\s。；;])(?:适用条件|范围)[：:]/);
+  if (idx < 12) return { main: text, meta: [] };
+  const main = text.slice(0, idx).replace(/[\s]+$/, "");
+  const tail = text.slice(idx).trim();
+  const chips: string[] = [];
+  const condMatch = tail.match(/适用条件[：:]\s*([\s\S]*?)(?=\s+范围[：:]|$)/);
+  const scopeMatch = tail.match(/范围[：:]\s*([\s\S]*)$/);
+  if (condMatch?.[1]?.trim()) chips.push(`适用条件 · ${condMatch[1].trim()}`);
+  if (scopeMatch?.[1]?.trim()) chips.push(`适用范围 · ${scopeMatch[1].trim()}`);
+  if (!chips.length) return { main: text, meta: [] };
+  return { main: main || text, meta: chips };
+}
+
+/** 从首节正文自动提炼 1 句导语（Deck）与最多 3 条 5 秒速读核心提要。 */
+function extractEditorialSummary(sections: Research.Section[]): {
+  deck: string | null;
+  takeaways: string[];
+} {
+  const bodySections = sections.filter(
+    (s, i, arr) => !(i === arr.length - 1 && s.heading === "争议与未知边界"),
+  );
+  const firstParas = bodySections[0]?.paragraphs ?? [];
+  const cleanFirstSentence = (raw: string, maxLen: number) => {
+    const { main } = splitParagraphMeta(raw);
+    const cleaned = main.replace(/\[\^[A-Za-z0-9_-]+\]/g, "").replace(/\s+/g, " ").trim();
+    if (!cleaned || cleaned === "暂无可核实依据") return "";
+    const endIdx = cleaned.search(/[。！？]/);
+    const sent = endIdx >= 12 && endIdx <= maxLen ? cleaned.slice(0, endIdx + 1) : cleaned;
+    return sent.length > maxLen ? sent.slice(0, maxLen - 1).replace(/[，,、；;\s]+$/, "") + "…" : sent;
+  };
+
+  const takeaways: string[] = [];
+  for (const p of firstParas) {
+    const line = cleanFirstSentence(p.text, 108);
+    if (line && !takeaways.includes(line)) takeaways.push(line);
+    if (takeaways.length >= 3) break;
+  }
+  const deck = takeaways.length < 2 ? takeaways[0] ?? null : null;
+  return { deck, takeaways: takeaways.length >= 2 ? takeaways : [] };
+}
+
+function shortCitLabel(cid: string): string {
+  const m = cid.match(/^c(\d+)$/i);
+  return m ? m[1] : cid;
 }
 
 export default function MasterDeliverableView({
@@ -57,7 +124,8 @@ export default function MasterDeliverableView({
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
 
-  // 轻按钮状态：变更摘要（行内展开，非弹窗）与正文红绿 Diff
+  // 工具栏默认最小化收起，点击再展开
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [diffOn, setDiffOn] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -67,6 +135,7 @@ export default function MasterDeliverableView({
   const [restoring, setRestoring] = useState(false);
   const [supBusy, setSupBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [allGapsOpen, setAllGapsOpen] = useState(false);
 
   // 证据穿透侧抽屉
   const [drawerCit, setDrawerCit] = useState<{
@@ -100,12 +169,10 @@ export default function MasterDeliverableView({
     [client, dossierId],
   );
 
-  // 初始挂载或版本号 / appliedSeq 更新时加载
   useEffect(() => {
     void loadMasterData(selectedVersion);
   }, [loadMasterData, selectedVersion, detail.appliedSeq, detail.activeMasterVersion]);
 
-  // 关闭导出菜单（外部点击 / Esc）
   useEffect(() => {
     if (!exportOpen) return;
     const onDown = (e: MouseEvent | KeyboardEvent) => {
@@ -123,7 +190,6 @@ export default function MasterDeliverableView({
     };
   }, [exportOpen]);
 
-  // 处理从「证据库」反向跳转来的 (version, domId)
   useEffect(() => {
     if (!jumpTarget) return;
     setDiffOn(false);
@@ -145,7 +211,6 @@ export default function MasterDeliverableView({
     return () => window.clearTimeout(timer);
   }, [jumpTarget, reading?.master?.version, onJumpConsumed]);
 
-  // 点击引文锚点 → 加载侧抽屉中对应的 Vault 条目
   const openCitationDrawer = async (cit: Research.Citation, version: number) => {
     setDrawerCit({ citation: cit, version });
     setDrawerEntries([]);
@@ -185,7 +250,11 @@ export default function MasterDeliverableView({
       setNotice("已提交重新整编任务，后台完成后将自动刷新定稿。");
       await onDetailRefresh();
     } catch (e: any) {
-      setNotice(e?.code === "NO_SOURCES" ? "当前案卷还没有已发布的群研或实验来源，先发起一次研究行动吧。" : e?.message ?? "触发编译失败。");
+      setNotice(
+        e?.code === "NO_SOURCES"
+          ? "当前案卷还没有已发布的群研或实验来源，先发起一次研究行动吧。"
+          : e?.message ?? "触发编译失败。",
+      );
     } finally {
       setCompilingManual(false);
     }
@@ -272,7 +341,27 @@ export default function MasterDeliverableView({
     );
   }, [diffOn, canDiff, master, reading?.previousMarkdown, reading?.previousCitations]);
 
-  // 无定稿且无任何来源（全新空案卷）→ 直接呈现 /Skill 对话定题入口
+  const bodySections = useMemo(() => {
+    if (!master) return [];
+    return master.structuredData.sections.filter(
+      (sec, idx, arr) => !(idx === arr.length - 1 && sec.heading === "争议与未知边界"),
+    );
+  }, [master]);
+
+  const disputeSec = useMemo(() => {
+    if (!master) return null;
+    const last = master.structuredData.sections[master.structuredData.sections.length - 1];
+    return last?.heading === "争议与未知边界" ? last : null;
+  }, [master]);
+
+  const editorial = useMemo(() => {
+    if (!master) return { headline: "", deck: null as string | null, takeaways: [] as string[] };
+    const headline = formatEditorialHeadline(master.title, detail.upstream?.title);
+    const { deck, takeaways } = extractEditorialSummary(master.structuredData.sections);
+    return { headline, deck, takeaways };
+  }, [master, detail.upstream?.title]);
+
+  // 全新空案卷 → 直接呈现 /Skill 对话定题入口
   if (!loading && !master && !detail.hasSources && !isCompiling) {
     return (
       <div className="rc-master-empty">
@@ -293,7 +382,8 @@ export default function MasterDeliverableView({
   };
 
   const renderParagraph = (secId: string, p: Research.Section["paragraphs"][number], ver: number): ReactNode => {
-    const parts = p.text.split(ANCHOR_SPLIT);
+    const { main, meta } = splitParagraphMeta(p.text);
+    const parts = main.split(ANCHOR_SPLIT);
     let occurrence = 0;
     const hasInlineAnchor = parts.some((t) => /^\[\^[A-Za-z0-9_-]+\]$/.test(t));
 
@@ -310,15 +400,14 @@ export default function MasterDeliverableView({
           id={domId}
           type="button"
           className={`rc-anchor${highlightedDomId === domId ? " is-flash" : ""}`}
-          title={cit.label}
+          title={`[${cid}] ${cit.label}`}
           onClick={() => void openCitationDrawer(cit, ver)}
         >
-          [{cid}]
+          {shortCitLabel(cid)}
         </button>
       );
     });
 
-    // master-compiler 生成的段落把纯文本放 text、引文放 citationIds：按与 vault.ts 完全一致的 occurrence 计数生成 domId
     if (!hasInlineAnchor && p.citationIds.length > 0) {
       for (const cid of p.citationIds) {
         occurrence += 1;
@@ -330,19 +419,26 @@ export default function MasterDeliverableView({
             id={domId}
             type="button"
             className={`rc-anchor${highlightedDomId === domId ? " is-flash" : ""}`}
-            title={cit.label}
+            title={`[${cid}] ${cit.label}`}
             onClick={() => void openCitationDrawer(cit, ver)}
           >
-            [{cid}]
+            {shortCitLabel(cid)}
           </button>,
         );
       }
     }
 
     return (
-      <p key={p.id} id={`v${ver}-${secId}-${p.id}`} className="rc-para">
-        {nodes}
-      </p>
+      <div key={p.id} id={`v${ver}-${secId}-${p.id}`} className="rc-para-block">
+        <p className="rc-para">{nodes}</p>
+        {meta.length > 0 && (
+          <div className="rc-para-meta">
+            {meta.map((line, i) => (
+              <span key={i}>{line}</span>
+            ))}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -362,132 +458,132 @@ export default function MasterDeliverableView({
           title={`${isOld ? `旧版 v${targetVer}` : `v${targetVer}`} · ${cit.label}`}
           onClick={() => void openCitationDrawer(cit, targetVer)}
         >
-          [{cid}]
+          {shortCitLabel(cid)}
         </button>
       );
     });
   };
 
+  const scrollToId = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const visibleGaps =
+    master && !allGapsOpen && master.disputesAndUnknowns.length > INITIAL_GAP_LIMIT
+      ? master.disputesAndUnknowns.slice(0, INITIAL_GAP_LIMIT)
+      : master?.disputesAndUnknowns ?? [];
+
   return (
     <div className="rc-master-shell">
       <div className="rc-master-main">
-        {/* 顶栏轻控条：保持默认干净阅读，不放吵闹横幅 */}
-        <header className="rc-master-bar">
-          <div className="rc-master-bar-left">
-            {master ? (
-              <>
-                <span className="rc-fmt-pill">{master.formatLabel || "研究定稿"}</span>
-                {heads.length > 0 && (
-                  <select
-                    className="rc-ver-select"
-                    aria-label="选择定稿版本"
-                    value={selectedVersion === "active" ? String(master.version) : String(selectedVersion)}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setSelectedVersion(v === detail.activeMasterVersion ? "active" : v);
-                      setDiffOn(false);
-                    }}
-                  >
-                    {heads.map((h) => (
-                      <option key={h.version} value={h.version}>
-                        v{h.version}
-                        {h.version === detail.activeMasterVersion ? "（当前）" : ""} · {TRIGGER_ZH[h.triggerKind]}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {detail.activeMasterVersion && master.version !== detail.activeMasterVersion && (
-                  <button
-                    type="button"
-                    className="rh-btn"
-                    disabled={restoring}
-                    onClick={() => void handleRestore()}
-                  >
-                    {restoring ? "回退中…" : `恢复 v${master.version} 为当前稿`}
-                  </button>
-                )}
-              </>
-            ) : (
-              <span className="rh-micro">MASTER DELIVERABLE</span>
-            )}
-            {isCompiling && (
-              <span className="rc-compiling-pill" role="status">
-                <i />
-                正在自动整编新版定稿…
-              </span>
-            )}
-          </div>
+        {/* 仅在用户点击「工具 ▾」展开时显示完整操作栏（默认完全隐藏，零空间占用） */}
+        {toolsOpen && (
+          <header className="rc-master-bar rc-master-bar-drawer" aria-label="定稿操作工具栏">
+            <div className="rc-master-bar-left">
+              {master && heads.length > 0 && (
+                <select
+                  className="rc-ver-select"
+                  aria-label="选择定稿版本"
+                  value={selectedVersion === "active" ? String(master.version) : String(selectedVersion)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setSelectedVersion(v === detail.activeMasterVersion ? "active" : v);
+                    setDiffOn(false);
+                  }}
+                >
+                  {heads.map((h) => (
+                    <option key={h.version} value={h.version}>
+                      v{h.version}
+                      {h.version === detail.activeMasterVersion ? "（当前）" : ""} · {TRIGGER_ZH[h.triggerKind]}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {master && detail.activeMasterVersion && master.version !== detail.activeMasterVersion && (
+                <button
+                  type="button"
+                  className="rh-btn"
+                  disabled={restoring}
+                  onClick={() => void handleRestore()}
+                >
+                  {restoring ? "回退中…" : `恢复 v${master.version}`}
+                </button>
+              )}
+            </div>
 
-          <div className="rc-master-bar-right">
-            {master && (
-              <>
-                <button
-                  type="button"
-                  className={`rh-btn${summaryOpen ? " is-solid" : ""}`}
-                  aria-expanded={summaryOpen}
-                  onClick={() => setSummaryOpen((v) => !v)}
-                >
-                  变更摘要
-                </button>
-                <button
-                  type="button"
-                  className={`rh-btn${diffOn ? " is-solid" : ""}`}
-                  aria-pressed={diffOn}
-                  disabled={!canDiff}
-                  title={canDiff ? `对比 v${master.fromVersion} → v${master.version} 正文增删` : "v1 首版暂无上一版本可对比"}
-                  onClick={() => setDiffOn((v) => !v)}
-                >
-                  正文对比（Diff）
-                </button>
-                <div className="rc-export-wrap" ref={exportMenuRef}>
+            <div className="rc-master-bar-right">
+              {master && (
+                <>
                   <button
                     type="button"
-                    className="rh-btn"
-                    disabled={Boolean(exporting)}
-                    aria-expanded={exportOpen}
-                    onClick={() => setExportOpen((v) => !v)}
+                    className={`rh-btn${summaryOpen ? " is-solid" : ""}`}
+                    aria-expanded={summaryOpen}
+                    onClick={() => setSummaryOpen((v) => !v)}
                   >
-                    {exporting ? "导出中…" : "导出 ▾"}
+                    变更摘要
                   </button>
-                  {exportOpen && (
-                    <div className="rc-export-menu" role="menu">
-                      <button type="button" role="menuitem" onClick={() => void handleExport("docx")}>
-                        <b>Word 正式文档（.docx）</b>
-                        <small>原生公文/研报排版，支持 Word 直接打开</small>
-                      </button>
-                      <button type="button" role="menuitem" onClick={() => void handleExport("bundle")}>
-                        <b>正文 + 证据链双件包（.zip）</b>
-                        <small>内含 正文.docx + 证据链附录.md（零废料零密钥）</small>
-                      </button>
-                      <button type="button" role="menuitem" onClick={() => void handleExport("md")}>
-                        <b>Markdown 纯文本（.md）</b>
-                        <small>UTF-8 正文与文末脚注定义</small>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-            {detail.hasSources && (
+                  <button
+                    type="button"
+                    className={`rh-btn${diffOn ? " is-solid" : ""}`}
+                    aria-pressed={diffOn}
+                    disabled={!canDiff}
+                    title={canDiff ? `对比 v${master.fromVersion} → v${master.version} 正文增删` : "v1 首版暂无上一版本可对比"}
+                    onClick={() => setDiffOn((v) => !v)}
+                  >
+                    正文对比（Diff）
+                  </button>
+                  <div className="rc-export-wrap" ref={exportMenuRef}>
+                    <button
+                      type="button"
+                      className="rh-btn"
+                      disabled={Boolean(exporting)}
+                      aria-expanded={exportOpen}
+                      onClick={() => setExportOpen((v) => !v)}
+                    >
+                      {exporting ? "导出中…" : "导出 ▾"}
+                    </button>
+                    {exportOpen && (
+                      <div className="rc-export-menu" role="menu">
+                        <button type="button" role="menuitem" onClick={() => void handleExport("docx")}>
+                          <b>Word 正式文档（.docx）</b>
+                          <small>原生公文/研报排版，支持 Word 直接打开</small>
+                        </button>
+                        <button type="button" role="menuitem" onClick={() => void handleExport("bundle")}>
+                          <b>正文 + 证据链双件包（.zip）</b>
+                          <small>内含 正文.docx + 证据链附录.md（零废料零密钥）</small>
+                        </button>
+                        <button type="button" role="menuitem" onClick={() => void handleExport("md")}>
+                          <b>Markdown 纯文本（.md）</b>
+                          <small>UTF-8 正文与文末脚注定义</small>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+              {detail.hasSources && (
+                <button
+                  type="button"
+                  className="rh-btn"
+                  disabled={compilingManual || isCompiling}
+                  onClick={() => void handleManualCompile()}
+                >
+                  {compilingManual ? "提交中…" : "重新整编"}
+                </button>
+              )}
               <button
                 type="button"
-                className="rh-btn"
-                disabled={compilingManual || isCompiling}
-                onClick={() => void handleManualCompile()}
-                title="依据当前所有已发布群研与自研结果重新整编一版定稿"
+                className={`rh-btn${composerOpen ? " is-solid" : ""}`}
+                onClick={() => setComposerOpen((v) => !v)}
               >
-                {compilingManual ? "提交中…" : "重新整编"}
+                {composerOpen ? "收起新行动" : "＋ 新研究行动"}
               </button>
-            )}
-            <button
-              type="button"
-              className={`rh-btn${composerOpen ? " is-solid" : ""}`}
-              onClick={() => setComposerOpen((v) => !v)}
-            >
-              {composerOpen ? "收起新行动" : "＋ 新研究行动"}
-            </button>
-          </div>
-        </header>
+              <button type="button" className="rc-bar-close" onClick={() => setToolsOpen(false)} title="收起工具栏">
+                收起 ▴
+              </button>
+            </div>
+          </header>
+        )}
 
         {notice && (
           <div className="rc-notice" role="status">
@@ -498,14 +594,13 @@ export default function MasterDeliverableView({
           </div>
         )}
 
-        {/* 轻展开的变更摘要（非弹窗，只在用户点击「变更摘要」时出现） */}
         {master && summaryOpen && (
           <section className="rc-summary-box" aria-label="本版变更摘要">
             <header>
               <span className="rh-micro">
                 CHANGE SUMMARY · v{master.version}
                 {master.fromVersion ? ` ← v${master.fromVersion}` : "（首版）"} · {TRIGGER_ZH[master.triggerKind]} ·{" "}
-                {fmtTime(master.createdAt)}
+                {fmtDateCN(master.createdAt)}
               </span>
               {master.structuredData.restoredFrom && (
                 <em>由 v{master.structuredData.restoredFrom} 回退生成</em>
@@ -540,7 +635,7 @@ export default function MasterDeliverableView({
           </div>
         )}
 
-        {/* 正文主区 */}
+        {/* WSJ / NYT 报刊式阅读主舞台 */}
         <div className="rc-master-scroll">
           {loading && !master ? (
             <div className="rc-empty-state">
@@ -574,170 +669,288 @@ export default function MasterDeliverableView({
               )}
             </div>
           ) : (
-            <article className="rc-paper" data-diff={diffOn || undefined}>
-              <header className="rc-paper-head">
-                <div className="rc-paper-kicker">
-                  <span>{master.formatLabel}</span>
-                  <span>v{master.version}</span>
-                  <span>{fmtTime(master.createdAt)}</span>
-                  <span>
-                    来源 {master.sourceRunIds.length} 项 · 引用 {master.citations.length} 处
-                  </span>
+            <div className="rc-ed-layout">
+              {/* 左侧固定社论导览与速览栏 */}
+              <aside className="rc-ed-rail" aria-label="报告目录与速览">
+                <div className="rc-ed-rail-card">
+                  <span className="rc-ed-kicker">IN THIS REPORT</span>
+                  <nav className="rc-ed-toc">
+                    {bodySections.map((sec, idx) => (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        onClick={() => scrollToId(`v${master.version}-${sec.id}`)}
+                      >
+                        <em>{String(idx + 1).padStart(2, "0")}</em>
+                        <span>{sec.heading}</span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        scrollToId(
+                          disputeSec
+                            ? `v${master.version}-${disputeSec.id}`
+                            : `v${master.version}-gaps`,
+                        )
+                      }
+                    >
+                      <em>{String(bodySections.length + 1).padStart(2, "0")}</em>
+                      <span>争议与未知边界</span>
+                    </button>
+                  </nav>
                 </div>
-                <h1>{master.title}</h1>
-              </header>
 
-              {diffOn && diffBlocks ? (
-                <div className="rc-diff-body" aria-label="正文版本对比视图">
-                  <div className="rc-diff-legend">
-                    <span>
-                      正在对比 <b>v{master.fromVersion}</b> → <b>v{master.version}</b>
-                    </span>
-                    <del>红色划掉为上一版删去内容</del>
-                    <ins>绿色底纹为本版新增内容</ins>
-                  </div>
-                  <div className="rc-paper-sections">
-                    {diffBlocks
-                      .filter(
-                        (sec, idx, arr) =>
-                          !(idx === arr.length - 1 && sec.heading === "争议与未知边界" && sec.status === "equal"),
-                      )
-                      .map((sec, sIdx) => (
-                        <section key={`${sIdx}-${sec.heading}`} className="rc-section" data-diff-status={sec.status}>
-                          {sec.heading && (
-                            <h2>
-                              {sec.status === "delete" ? (
-                                <del className="rc-del">{sec.heading}</del>
-                              ) : sec.status === "insert" ? (
-                                <ins className="rc-ins">{sec.heading}</ins>
-                              ) : (
-                                sec.heading
-                              )}
-                            </h2>
-                          )}
-                          {sec.paragraphs.map((p, pIdx) => (
-                            <p key={pIdx} className="rc-para">
-                              {p.segments.map((seg, idx) =>
-                                seg.type === "delete" ? (
-                                  <del key={idx} className="rc-del">
-                                    {renderDiffText(seg.text, true)}
-                                  </del>
-                                ) : seg.type === "insert" ? (
-                                  <ins key={idx} className="rc-ins">
-                                    {renderDiffText(seg.text, false)}
-                                  </ins>
-                                ) : (
-                                  <span key={idx}>{renderDiffText(seg.text, false)}</span>
-                                ),
-                              )}
-                            </p>
-                          ))}
-                        </section>
-                      ))}
-                  </div>
+                <div className="rc-ed-rail-card rc-ed-stats">
+                  <span className="rc-ed-kicker">AT A GLANCE</span>
+                  <dl>
+                    <div>
+                      <dt>版本</dt>
+                      <dd>v{master.version}</dd>
+                    </div>
+                    <div>
+                      <dt>一手来源</dt>
+                      <dd>{master.sourceRunIds.length}</dd>
+                    </div>
+                    <div>
+                      <dt>文内引证</dt>
+                      <dd>{master.citations.length}</dd>
+                    </div>
+                    <div>
+                      <dt>未决边界</dt>
+                      <dd>{master.disputesAndUnknowns.length}</dd>
+                    </div>
+                  </dl>
                 </div>
-              ) : (
-                <div className="rc-paper-sections">
-                  {master.structuredData.sections
-                    .filter(
-                      (sec, idx, arr) =>
-                        !(idx === arr.length - 1 && sec.heading === "争议与未知边界"),
-                    )
-                    .map((sec) => (
+              </aside>
+
+              {/* 中央报刊正文栏 */}
+              <article className="rc-ed-article" data-diff={diffOn || undefined}>
+                <header className="rc-ed-masthead">
+                  <div className="rc-ed-eyebrow">
+                    <div className="rc-ed-eyebrow-left">
+                      <span className="rc-ed-section-tag">{master.formatLabel || "研究定稿"}</span>
+                      <span className="rc-ed-dot">·</span>
+                      <time>{fmtDateCN(master.createdAt)}</time>
+                      {isCompiling && (
+                        <span className="rc-compiling-pill" role="status">
+                          <i />
+                          整编中…
+                        </span>
+                      )}
+                    </div>
+                    <div className="rc-ed-eyebrow-right">
+                      {diffOn && (
+                        <button
+                          type="button"
+                          className="rc-ed-mini-btn is-active"
+                          onClick={() => setDiffOn(false)}
+                        >
+                          退出 Diff 对比
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`rc-ed-mini-btn${toolsOpen ? " is-active" : ""}`}
+                        aria-expanded={toolsOpen}
+                        onClick={() => setToolsOpen((v) => !v)}
+                      >
+                        v{master.version} · {toolsOpen ? "收起工具 ▴" : "工具 ▾"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <h1 className="rc-ed-headline" title={master.title}>
+                    {editorial.headline}
+                  </h1>
+
+                  {editorial.deck && <p className="rc-ed-deck">{editorial.deck}</p>}
+
+                  <div className="rc-ed-byline">
+                    <span>{TRIGGER_ZH[master.triggerKind]}</span>
+                    <span>·</span>
+                    <span>聚合 {master.sourceRunIds.length} 项研究来源</span>
+                    <span>·</span>
+                    <span>{master.citations.length} 处可穿透引证</span>
+                    {master.disputesAndUnknowns.length > 0 && (
+                      <>
+                        <span>·</span>
+                        <span>{master.disputesAndUnknowns.length} 项待核边界</span>
+                      </>
+                    )}
+                  </div>
+                </header>
+
+                {/* 核心提要卡（非 Diff 模式且有 2 条以上要点时呈现，5 秒一目了然） */}
+                {!diffOn && editorial.takeaways.length >= 2 && (
+                  <section className="rc-ed-brief" aria-label="核心提要">
+                    <span className="rc-ed-kicker">KEY TAKEAWAYS · 核心提要</span>
+                    <ul>
+                      {editorial.takeaways.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+
+                {diffOn && diffBlocks ? (
+                  <div className="rc-diff-body" aria-label="正文版本对比视图">
+                    <div className="rc-diff-legend">
+                      <span>
+                        正在对比 <b>v{master.fromVersion}</b> → <b>v{master.version}</b>
+                      </span>
+                      <del>红色划掉为上一版删去内容</del>
+                      <ins>绿色底纹为本版新增内容</ins>
+                    </div>
+                    <div className="rc-paper-sections">
+                      {diffBlocks
+                        .filter(
+                          (sec, idx, arr) =>
+                            !(idx === arr.length - 1 && sec.heading === "争议与未知边界" && sec.status === "equal"),
+                        )
+                        .map((sec, sIdx) => (
+                          <section key={`${sIdx}-${sec.heading}`} className="rc-section" data-diff-status={sec.status}>
+                            {sec.heading && (
+                              <header className="rc-sec-head">
+                                <span className="rc-sec-no">{String(sIdx + 1).padStart(2, "0")}</span>
+                                <h2>
+                                  {sec.status === "delete" ? (
+                                    <del className="rc-del">{sec.heading}</del>
+                                  ) : sec.status === "insert" ? (
+                                    <ins className="rc-ins">{sec.heading}</ins>
+                                  ) : (
+                                    sec.heading
+                                  )}
+                                </h2>
+                              </header>
+                            )}
+                            {sec.paragraphs.map((p, pIdx) => (
+                              <p key={pIdx} className="rc-para">
+                                {p.segments.map((seg, idx) =>
+                                  seg.type === "delete" ? (
+                                    <del key={idx} className="rc-del">
+                                      {renderDiffText(seg.text, true)}
+                                    </del>
+                                  ) : seg.type === "insert" ? (
+                                    <ins key={idx} className="rc-ins">
+                                      {renderDiffText(seg.text, false)}
+                                    </ins>
+                                  ) : (
+                                    <span key={idx}>{renderDiffText(seg.text, false)}</span>
+                                  ),
+                                )}
+                              </p>
+                            ))}
+                          </section>
+                        ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rc-paper-sections">
+                    {bodySections.map((sec, sIdx) => (
                       <section key={sec.id} id={`v${master.version}-${sec.id}`} className="rc-section">
-                        <h2>{sec.heading}</h2>
+                        <header className="rc-sec-head">
+                          <span className="rc-sec-no">{String(sIdx + 1).padStart(2, "0")}</span>
+                          <h2>{sec.heading}</h2>
+                        </header>
                         {sec.paragraphs.map((p) => renderParagraph(sec.id, p, master.version))}
                       </section>
                     ))}
-                </div>
-              )}
+                  </div>
+                )}
 
-              {/* 固定末节：争议与未知边界 + 一键补查此项（复用尾部 section 的精确 domId） */}
-              {(() => {
-                const lastSec = master.structuredData.sections[master.structuredData.sections.length - 1];
-                const disputeSec = lastSec?.heading === "争议与未知边界" ? lastSec : null;
-                return (
-                  <section
-                    className="rc-gaps"
-                    id={disputeSec ? `v${master.version}-${disputeSec.id}` : undefined}
-                    aria-label="争议与未知边界"
-                  >
-                    <header>
-                      <div>
-                        <span className="rh-micro">DISPUTES &amp; UNKNOWN BOUNDARIES</span>
-                        <h2>争议与未知边界</h2>
-                      </div>
-                      <small>
-                        {master.disputesAndUnknowns.length > 0
-                          ? `共 ${master.disputesAndUnknowns.length} 项未决项，可逐条发起定向补查（Supplement）`
-                          : "当前版本无未解决的显性争议或未知缺口"}
-                      </small>
-                    </header>
-                    {master.disputesAndUnknowns.length > 0 && (
-                      <ol className="rc-gap-list">
-                        {master.disputesAndUnknowns.map((g, gi) => {
-                          const dp = disputeSec?.paragraphs[gi];
-                          return (
-                            <li key={g.id} data-kind={g.kind}>
-                              <div className="rc-gap-content">
-                                <span className={`rc-gap-tag is-${g.kind}`}>
-                                  {g.kind === "dispute" ? "存在争议" : "尚未查实"}
-                                </span>
-                                <p>
-                                  {g.text}
-                                  {disputeSec &&
-                                    dp?.citationIds.map((cid, ci) => {
-                                      const domId = domIdFor(master.version, disputeSec.id, dp.id, cid, ci + 1);
-                                      const cit = citationMap.get(cid) ?? { id: cid, sourceKeys: [], label: cid };
-                                      return (
-                                        <button
-                                          key={domId}
-                                          id={domId}
-                                          type="button"
-                                          className={`rc-anchor${highlightedDomId === domId ? " is-flash" : ""}`}
-                                          title={cit.label}
-                                          onClick={() => void openCitationDrawer(cit, master.version)}
-                                        >
-                                          [{cid}]
-                                        </button>
-                                      );
-                                    })}
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                className="rh-btn"
-                                disabled={Boolean(supBusy)}
-                                onClick={() => void handleSupplement(g)}
-                              >
-                                {supBusy === g.id ? "启动补查…" : "补查此项 →"}
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ol>
-                    )}
-                  </section>
-                );
-              })()}
+                {/* 固定末节：争议与未知边界（默认展示前 5 条，支持展开全部与一键补查） */}
+                <section
+                  className="rc-gaps"
+                  id={disputeSec ? `v${master.version}-${disputeSec.id}` : `v${master.version}-gaps`}
+                  aria-label="争议与未知边界"
+                >
+                  <header>
+                    <div>
+                      <span className="rc-ed-kicker">DISPUTES &amp; UNKNOWN BOUNDARIES</span>
+                      <h2>争议与未知边界</h2>
+                    </div>
+                    <small>
+                      {master.disputesAndUnknowns.length > 0
+                        ? `共 ${master.disputesAndUnknowns.length} 项，可逐条定向补查（Supplement）`
+                        : "当前版本无未解决的显性争议或未知缺口"}
+                    </small>
+                  </header>
+                  {visibleGaps.length > 0 && (
+                    <ol className="rc-gap-list">
+                      {visibleGaps.map((g, gi) => {
+                        const dp = disputeSec?.paragraphs[gi];
+                        return (
+                          <li key={g.id} data-kind={g.kind}>
+                            <div className="rc-gap-content">
+                              <span className={`rc-gap-tag is-${g.kind}`}>
+                                {g.kind === "dispute" ? "存在争议" : "尚未查实"}
+                              </span>
+                              <p>
+                                {g.text}
+                                {disputeSec &&
+                                  dp?.citationIds.map((cid, ci) => {
+                                    const domId = domIdFor(master.version, disputeSec.id, dp.id, cid, ci + 1);
+                                    const cit = citationMap.get(cid) ?? { id: cid, sourceKeys: [], label: cid };
+                                    return (
+                                      <button
+                                        key={domId}
+                                        id={domId}
+                                        type="button"
+                                        className={`rc-anchor${highlightedDomId === domId ? " is-flash" : ""}`}
+                                        title={`[${cid}] ${cit.label}`}
+                                        onClick={() => void openCitationDrawer(cit, master.version)}
+                                      >
+                                        {shortCitLabel(cid)}
+                                      </button>
+                                    );
+                                  })}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              className="rh-btn"
+                              disabled={Boolean(supBusy)}
+                              onClick={() => void handleSupplement(g)}
+                            >
+                              {supBusy === g.id ? "启动补查…" : "补查此项 →"}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  )}
+                  {master.disputesAndUnknowns.length > INITIAL_GAP_LIMIT && (
+                    <button
+                      type="button"
+                      className="rc-gaps-more"
+                      onClick={() => setAllGapsOpen((v) => !v)}
+                    >
+                      {allGapsOpen
+                        ? "收起其余争议与未知项 ▴"
+                        : `展开其余 ${master.disputesAndUnknowns.length - INITIAL_GAP_LIMIT} 项争议与未知边界 ▾`}
+                    </button>
+                  )}
+                </section>
 
-              {master.citations.length > 0 && (
-                <footer className="rc-paper-refs">
-                  <span className="rh-micro">SOURCES · 文内溯源锚点（点击查看原证据）</span>
-                  <ol>
-                    {master.citations.map((c) => (
-                      <li key={c.id}>
-                        <button type="button" onClick={() => void openCitationDrawer(c, master.version)}>
-                          <b>[{c.id}]</b>
-                          <span>{c.label}</span>
-                          <small>{c.sourceKeys.length} 条底层来源</small>
-                        </button>
-                      </li>
-                    ))}
-                  </ol>
-                </footer>
-              )}
-            </article>
+                {master.citations.length > 0 && (
+                  <footer className="rc-paper-refs">
+                    <span className="rc-ed-kicker">NOTES &amp; SOURCES · 文内引证索引（点击穿透核验）</span>
+                    <ol>
+                      {master.citations.map((c) => (
+                        <li key={c.id}>
+                          <button type="button" onClick={() => void openCitationDrawer(c, master.version)}>
+                            <b>[{shortCitLabel(c.id)}]</b>
+                            <span>{c.label}</span>
+                            <small>{c.sourceKeys.length} 条来源</small>
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  </footer>
+                )}
+              </article>
+            </div>
           )}
         </div>
       </div>
@@ -749,7 +962,7 @@ export default function MasterDeliverableView({
             <div>
               <span className="rh-micro">PROVENANCE · v{drawerCit.version}</span>
               <h3>
-                [{drawerCit.citation.id}] {drawerCit.citation.label}
+                [{shortCitLabel(drawerCit.citation.id)}] {drawerCit.citation.label}
               </h3>
             </div>
             <button type="button" className="rh-btn" onClick={() => setDrawerCit(null)}>
