@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Settings } from 'lucide-react';
 import type { GatewayStatus, ModelSettings, UsageQuery, UsageSummary } from '../../../packages/contracts/src/settings';
@@ -62,6 +62,7 @@ export default function SettingsPanel({
   const [infraDenied, setInfraDenied] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
+  const bodyRef = useRef<HTMLElement | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
     if (isError) {
@@ -140,6 +141,8 @@ export default function SettingsPanel({
 
   useEffect(() => {
     setError('');
+    setNote('');
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [tab]);
 
   useEffect(() => {
@@ -192,7 +195,7 @@ export default function SettingsPanel({
           ))}
         </nav>
 
-        <main className="st-body">
+        <main className="st-body" ref={bodyRef}>
           {modelData?.fallback && (
             <p className="st-warn" role="status">
               后端新版设置接口尚未就绪：当前处于兼容只读模式。

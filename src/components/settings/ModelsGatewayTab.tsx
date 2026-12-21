@@ -159,7 +159,20 @@ function ProviderTelemetry({
       <div className="st-gw-meta">
         {rt?.quota && rt.quota.balances.length > 0 && (
           <span className="st-pill is-ok">
-            余额 {rt.quota.balances.map(b => `${b.remaining.toFixed(2)} ${b.unit}`).join(' · ')}
+            余额{' '}
+            {rt.quota.balances
+              .map(b => {
+                const v =
+                  Math.abs(b.remaining) >= 1_000_000
+                    ? `${(b.remaining / 1_000_000).toFixed(2)}M`
+                    : Math.abs(b.remaining) >= 10_000
+                      ? `${(b.remaining / 1_000).toFixed(1)}K`
+                      : Number.isInteger(b.remaining)
+                        ? String(b.remaining)
+                        : b.remaining.toFixed(2);
+                return `${v} ${b.unit}`;
+              })
+              .join(' · ')}
           </span>
         )}
         {rt?.quota && rt.quota.status !== 'ok' && (

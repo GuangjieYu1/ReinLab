@@ -197,9 +197,11 @@ export function DepsInfraTab({
                   <div className="st-dep-meta">
                     <div>
                       <span>版本 / 基线</span>
-                      <code>
+                      <code title={dep.pinnedRef ?? undefined}>
                         {dep.detectedVersion ?? '—'}
-                        {dep.pinnedRef ? `（基线 ${dep.pinnedRef}）` : ''}
+                        {dep.pinnedRef
+                          ? `（基线 ${/^[0-9a-f]{20,}$/i.test(dep.pinnedRef) ? dep.pinnedRef.slice(0, 12) : dep.pinnedRef}）`
+                          : ''}
                       </code>
                     </div>
                     <div>

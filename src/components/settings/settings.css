@@ -419,6 +419,9 @@
   gap: 2px;
   min-width: 0;
 }
+.st-dep-meta code {
+  overflow-wrap: anywhere;
+}
 .st-dep-meta > div > span:first-child {
   font: 500 10px/1 var(--rh-f-mono);
   color: var(--rh-ink-4);
