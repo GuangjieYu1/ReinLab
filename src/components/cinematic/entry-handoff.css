@@ -31,12 +31,12 @@
 
 .entry-comparison[data-arriving="true"] .entry-field-viewport { animation:entry-field-arrive 1.4s cubic-bezier(.16,.8,.2,1) both; }
 @keyframes entry-field-arrive { from { opacity:0; transform:scale(1.18) translateY(2.5%); } }
-.entry-comparison[data-arriving="true"] :is(.entry-brand,.entry-files-heading,.entry-file-callout,.entry-module-files,.entry-module-identity) { animation:entry-ui-arrive .7s var(--arrive,.55s) cubic-bezier(.22,1,.36,1) both; }
-.entry-comparison[data-arriving="true"] .entry-files-heading { --arrive:.65s; }
-.entry-comparison[data-arriving="true"] .entry-file-callout { --arrive:.75s; }
-.entry-comparison[data-arriving="true"] .entry-module-files { --arrive:.8s; }
-.entry-comparison[data-arriving="true"] .entry-module-identity { --arrive:.95s; }
-@keyframes entry-ui-arrive { from { opacity:0; transform:translateY(14px); } }
+.entry-comparison[data-arriving="true"] :is(.entry-brand,.entry-files-heading,.entry-file-callout,.entry-module-files,.entry-module-identity) { animation:entry-ui-arrive .52s var(--arrive,.24s) cubic-bezier(.22,1,.36,1) both; }
+.entry-comparison[data-arriving="true"] .entry-files-heading { --arrive:.22s; }
+.entry-comparison[data-arriving="true"] .entry-file-callout { --arrive:.28s; }
+.entry-comparison[data-arriving="true"] .entry-module-files { --arrive:.32s; }
+.entry-comparison[data-arriving="true"] .entry-module-identity { --arrive:.38s; }
+@keyframes entry-ui-arrive { from { opacity:0; transform:translateY(10px); } }
 
 @media(prefers-reduced-motion:reduce) {
   .entry-chooser-shell, .entry-flyer, .entry-seal { transition:none; }

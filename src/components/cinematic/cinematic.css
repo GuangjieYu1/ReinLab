@@ -16,9 +16,12 @@
   transform-origin: center; pointer-events: none;
 }
 .cine-scene-viewport { position: absolute; inset: 0; overflow: hidden; }
-.cine-model-stage { transform-style: preserve-3d; pointer-events: none; transition: transform 1.2s cubic-bezier(.22,1,.36,1); }
-.cine-field { position: absolute; inset: 0; transform-style: preserve-3d; }
-.cine-projection { position: absolute; left: 960px; top: 540px; width: 0; height: 0; perspective-origin: 0 0; perspective: 20000px; transform-style: preserve-3d; }
+.cine-model-stage { pointer-events: none; transition: transform 1.2s cubic-bezier(.22,1,.36,1); }
+.cine-field { position: absolute; inset: 0; pointer-events: auto; isolation: isolate; }
+.cine-canvas { position: absolute; inset: 0; width: 1920px; height: 1080px; pointer-events: none; display: block; }
+.cine-canvas-back { z-index: 1; }
+.cine-projection { position: absolute; left: 960px; top: 540px; width: 0; height: 0; z-index: 2; perspective-origin: 0 0; perspective: 20000px; transform-style: preserve-3d; }
+.cine-canvas-front { z-index: 3; }
 .cine-camera { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; transform-origin: 0 0; will-change: transform; }
 .cine-cassette {
   position: absolute; left: 0; top: 0; width: 0; height: 0; padding: 0; border: 0;
@@ -61,8 +64,9 @@
 .cassette-security-tag { position: absolute; top: 156px; left: 192px; padding: 7px 10px; text-align: left; color: #2c2d24; background: #f1ecdfc9; font-size: 7px; letter-spacing: 1px; opacity: var(--cassette-scan); transform: translateZ(1px); pointer-events: none; }.cassette-security-tag b { display: block; font-size: 9px; margin-top: 4px; }
 .cine-cassette.selected .cassette-front { border-color: #fffaf0; }
 .cine-cassette.selected:focus-visible .cassette-border { outline: 2px solid #c4a36d; }
-.cine-ground-shadow { position: absolute; left: 90px; top: 850px; width: 1630px; height: 290px; background: radial-gradient(ellipse, #847d6540, transparent 68%); filter: blur(28px); transform: rotate(-11deg); pointer-events: none; }
-.cine-atmosphere { position: absolute; inset: -1px; pointer-events: none; background: linear-gradient(180deg, #e8e5e170, transparent 30%, transparent 78%, #e8e5e1c9), radial-gradient(ellipse at 47% 42%, transparent 48%, #e8e5e166 83%, #e8e5e1 110%); }
+.cine-ground-shadow { position: absolute; left: 90px; top: 850px; width: 1630px; height: 290px; z-index: 0; background: radial-gradient(ellipse, #847d6540, transparent 68%); filter: blur(28px); transform: rotate(-11deg); pointer-events: none; }
+.cine-atmosphere { position: absolute; inset: -1px; z-index: 4; pointer-events: none; background: linear-gradient(180deg, #e8e5e170, transparent 30%, transparent 78%, #e8e5e1c9), radial-gradient(ellipse at 47% 42%, transparent 48%, #e8e5e166 83%, #e8e5e1 110%); }
+.cinema-experience[data-mode="film"] .cine-field,
 .cinema-experience[data-mode="film"] .cine-cassette { pointer-events: none; }
 
 /* Frame-driven opening. These elements are in the original 1920 × 1080 space. */

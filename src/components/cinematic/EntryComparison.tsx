@@ -783,7 +783,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
           <button onClick={() => setStage('module')}><ArrowLeft size={14} />返回模块 Files</button>
         </div>
       </article>}
-      <FilesLeader root={root} active={!transfer && !leavingFiles && !openingFile && stage !== 'detail'} label={global ? code : fileNo} />
+      <FilesLeader root={root} active={!transfer && !leavingFiles && !openingFile && stage !== 'detail'} label={global ? code : fileNo} trackKey={`${selected.lane}:${selected.row}`} />
       <div className="fx-line" aria-hidden="true" data-status={extracting ? 'extracting' : undefined}>{extracting
         ? <><b key="x">正在抽取 {fileNo} · {activeFileTitle}</b><span>EXTRACTING · UNSEALING ARCHIVE</span></>
         : <><b>{global ? '每一份档案，都通向一个工作台。' : picked!.description}</b><span>{global ? 'EVERY FILE OPENS A WORKBENCH' : `${picked!.english} · ${picked!.fileKind} ARCHIVE`}</span></>}</div>
@@ -800,7 +800,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
 }
 
 /** A leader line from the selected cassette in the archive field to the file callout. */
-function FilesLeader({ root, active, label }: { root: { current: HTMLElement | null }; active: boolean; label: string }) {
+function FilesLeader({ root, active, label, trackKey }: { root: { current: HTMLElement | null }; active: boolean; label: string; trackKey: string }) {
   const line = useRef<SVGPolylineElement>(null), dot = useRef<SVGCircleElement>(null), tag = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!active) return;
@@ -809,11 +809,11 @@ function FilesLeader({ root, active, label }: { root: { current: HTMLElement | n
     let faceEl: Element | null = null, calloutEl: Element | null = null;
     const tick = (now: number) => {
       if (!document.hidden && document.documentElement.dataset.transit !== 'hold') {
-        // 画面静止 6 帧后降频到 ~120ms 轮询，避免 60fps 强制布局重排拖慢 3D 渲染。
+        // 画面静止 6 帧后降频到 ~120ms 轮询，避免 60fps 强制布局重排。
         if (settled < 6 || now - lastAt >= 120) {
           lastAt = now;
           const host = root.current;
-          if (!faceEl || !faceEl.isConnected) faceEl = host?.querySelector('.cine-cassette.selected .cassette-top') ?? null;
+          if (!faceEl || !faceEl.isConnected || !faceEl.closest('.cine-cassette.selected')) faceEl = host?.querySelector('.cine-cassette.selected .cassette-top') ?? null;
           if (!calloutEl || !calloutEl.isConnected) calloutEl = host?.querySelector('.fx-callout h1') ?? null;
           if (host && faceEl && calloutEl && line.current && dot.current && tag.current) {
             const h = host.getBoundingClientRect(), r = faceEl.getBoundingClientRect(), c = calloutEl.getBoundingClientRect();
@@ -837,7 +837,7 @@ function FilesLeader({ root, active, label }: { root: { current: HTMLElement | n
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [active, root, label]);
+  }, [active, root, label, trackKey]);
   return <div className="fx-leader" data-active={active} aria-hidden="true">
     <svg><polyline ref={line} points="0,0 0,0" /><circle ref={dot} r={5} /></svg>
     <span ref={tag} className="fx-leader-tag">{label}</span>
