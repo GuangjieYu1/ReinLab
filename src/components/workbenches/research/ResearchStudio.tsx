@@ -288,7 +288,14 @@ function LiveResearchCaseStudio({
     );
   }
 
-  // Tab 2：群研（SwarmMode.tsx 零改动，外层仅挂轻量化多轮切换栏）
+  const frameFaces = CASE_TABS.map((t) => ({
+    id: t.id,
+    label: t.label,
+    en: t.en,
+    badge: t.id === "swarm" && detail?.runs.length ? detail.runs.length : undefined,
+  }));
+
+  // Tab 2：群研（主导航始终固定在顶栏左侧「01 定稿 / 02 群研 / 03 证据库 / 04 自研」，群研内部四视图放到右侧）
   if (face === "swarm") {
     const runs = detail?.runs ?? [];
     const swarmKey = `${activeRunTargetDossier}:${activeRunId ?? "latest"}`;
@@ -327,6 +334,12 @@ function LiveResearchCaseStudio({
             reduced={props.reduced}
             chrome={props.chrome}
             modeSwitch={modeSwitch}
+            primaryNav={{
+              faces: frameFaces,
+              active: "swarm",
+              onSelect: (id) => switchFace(id as CaseFace),
+              extraTools: upstreamPill,
+            }}
             question={swarmQuestion}
             swarmAdapter={swarmAdapter}
             onDispatch={() => switchFace("lab")}
@@ -338,12 +351,6 @@ function LiveResearchCaseStudio({
 
   // Tab 1（定稿）/ Tab 3（证据库）/ Tab 4（自研）共用莱茵生命 BenchFrame 外壳（零多余顶部行）
   const sectionNo = face === "master" ? "001" : face === "vault" ? "003" : "004";
-  const frameFaces = CASE_TABS.map((t) => ({
-    id: t.id,
-    label: t.label,
-    en: t.en,
-    badge: t.id === "swarm" && detail?.runs.length ? detail.runs.length : undefined,
-  }));
 
   const statusText = detail
     ? `${detail.caseKind === "delegation_aggregate" ? "跨台关联案卷" : "独立研究案卷"} · ${
