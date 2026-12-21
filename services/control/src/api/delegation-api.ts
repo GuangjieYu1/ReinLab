@@ -68,7 +68,10 @@ export type DelegationApiExtras = {
   exploreStorage?: ExploreStorage;
   publishExplore?: (account: string, outcome: OpsOutcome) => void;
   driver?: SwarmDriver;
-  draftContractLlm?: (input: { system: string; user: string }) => Promise<{ json: unknown }>;
+  draftContractLlm?: (
+    input: { system: string; user: string; maxTokens?: number },
+    context?: import("../research/magpie").MagpieChatContext,
+  ) => Promise<{ json: unknown }>;
 };
 
 export type ExploreSwarmBridge = {
@@ -981,7 +984,18 @@ export function registerDelegationApi(
               maxCny: Math.max(2, Math.min(40, Number(input.maxCny ?? 18))),
             },
           },
-          { callLlmJson: extras?.draftContractLlm },
+          {
+            callLlmJson: extras?.draftContractLlm
+              ? (args) =>
+                  extras.draftContractLlm!(args, {
+                    account: input.account,
+                    dossier: input.dossierId ?? null,
+                    bench: "research",
+                    role: "assist",
+                    purpose: "research_json",
+                  })
+              : undefined,
+          },
         );
         contract = drafted.contract;
         contractSource = drafted.source;

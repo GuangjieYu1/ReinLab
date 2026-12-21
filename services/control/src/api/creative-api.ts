@@ -1277,7 +1277,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   app.post('/v1/creative/worlds/:dossierId/shots/:shotId/blender/render', async (c) => {
     const parsed = BlenderShotRenderBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, 'Blender 镜头渲染参数不符合要求。');
-    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { vaultCacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
     const result = await renderShotWithBlender(
       {
         db: database,
@@ -1310,7 +1310,7 @@ export function registerCreativeApi(app: Hono<ApiEnv>, database: Database, optio
   app.post('/v1/creative/worlds/:dossierId/scenes/:sceneId/blender/render', async (c) => {
     const parsed = BlenderSceneRenderBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new ApiFailure('INVALID_INPUT', 400, '整场 Blender 渲染参数需提供 workId。');
-    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { cacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
+    const mesh2motion = options.vault?.mesh2motion ?? (options.vault?.mirrorRoot ? { vaultCacheRoot: join(options.vault.mirrorRoot, 'mesh2motion') } : undefined);
     const started = await startSceneBlenderRenderJob(
       {
         db: database,

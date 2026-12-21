@@ -2,11 +2,27 @@ import type pg from "pg";
 import { ApiFailure } from "../api/errors";
 
 /** 用途：计划编排 / 读图 / 天气判断 / 天气调整。后台调用没有 run。 */
-export type UsagePurpose = "planning" | "vision" | "weather_judge" | "weather_adjust" | "creative_route" | "creative_import" | "creative_generate" | "creative_advisor" | "creative_scan" | "creative_assistant" | "creative_judge" | "creative_image";
+export type UsagePurpose =
+  | "planning"
+  | "vision"
+  | "weather_judge"
+  | "weather_adjust"
+  | "creative_route"
+  | "creative_import"
+  | "creative_generate"
+  | "creative_advisor"
+  | "creative_scan"
+  | "creative_assistant"
+  | "creative_judge"
+  | "creative_image"
+  | "provider_test"
+  | "research_json"
+  | "curriculum_chat";
 
 export type UsageRecord = {
   account: string;
-  dossier: string;
+  /** 课程台、供应商测通、研究轻量 JSON 等账户级调用没有档案。 */
+  dossier: string | null;
   /** 后台检查这类调用没有运行记录。 */
   run: string | null;
   purpose?: UsagePurpose | null;

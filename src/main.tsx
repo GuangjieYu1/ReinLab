@@ -14,6 +14,7 @@ const RhineSpecimen = lazy(() => import('./components/rhine/RhineSpecimen'));
 const RhineEntry = lazy(() => import('./components/entry/RhineEntry'));
 const EmblemTransit = lazy(() => import('./components/entry/EmblemTransit'));
 const InboxPreview = lazy(() => import('./components/inbox/InboxPreview'));
+const SettingsPanel = lazy(() => import('./components/settings/SettingsPanel'));
 const OfflineFieldPage = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage'));
 const OfflinePacksList = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage').then(m => ({ default: m.OfflinePacksList })));
 
@@ -21,6 +22,7 @@ const OfflinePacksList = lazy(() => import('./components/workbenches/explore/liv
 function Page({ preview }: { preview: string | null }) {
   if (preview === '__blank') return null;
   if (preview === 'field-offline') return <Suspense fallback={null}><OfflineFieldPage /></Suspense>;
+  if (preview === 'settings') return <Suspense fallback={null}><SettingsPanel standalone onClose={() => { window.location.search = '?preview=entry'; }} /></Suspense>;
   return preview === 'workbench'
     ? <Suspense fallback={null}><WorkbenchStudio /></Suspense>
     : preview === 'template' || preview === 'rhine'

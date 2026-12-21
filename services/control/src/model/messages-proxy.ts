@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
+import type { Database } from "../db/database";
 import { normalizeProviderBase } from "../settings/service";
+import { recordRateLimitHeaders } from "../settings/gateway";
+import type { UsagePurpose } from "../run/usage";
 
 /** Normalized per-request provider usage; `null` means the provider omitted it. */
 export type NormalizedUsage = {
@@ -26,7 +29,7 @@ export type RecordedUsage = {
   dossier: string;
   run: string;
   /** 这一请求的用途：带图就是读图，否则按计划编排。 */
-  purpose?: "planning" | "vision" | "weather_judge" | "weather_adjust" | null;
+  purpose?: UsagePurpose | null;
   provider: string;
   model: string;
   known: boolean;
@@ -102,13 +105,15 @@ export type MessagesProxyDependencies = {
   providerKey: string;
   /** 设置页的供应商解析：按 run 的型号选供应商、解密 key、带价格。 */
   resolve?: (input: { account: string; run: string; model: string }) => Promise<{
-    api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null;
+    api: string; baseURL: string; apiKey: string | null; modelId: string; providerId?: string; price: { input: number; output: number; cacheRead: number | null } | null; session?: string | null;
   } | null>;
   provider?: string;
   /** 有的网关（opencodego）要求带会话 id 才路由。 */
   providerSession?: string;
   /** 费用预留/结算钩子：不传时完全保持旧行为。 */
   spendGuard?: ModelSpendGuard;
+  /** 运行时状态快照写入（收到上游响应立即记录限流/冷却）。 */
+  gateway?: { db: Database; now?: () => Date | number };
 };
 
 export const tokenOf = (request: Request) => {
@@ -251,7 +256,7 @@ export function registerMessagesProxy(
         JSON.stringify({ code: "MODEL_BODY_FIELDS_DROPPED", fields: dropped.slice(0, 8) }),
       );
     let model = typeof parsed.model === "string" ? parsed.model : "";
-    let resolved: { api: string; baseURL: string; apiKey: string | null; modelId: string; price: { input: number; output: number; cacheRead: number | null } | null; session?: string | null } | null = null;
+    let resolved: { api: string; baseURL: string; apiKey: string | null; modelId: string; providerId?: string; price: { input: number; output: number; cacheRead: number | null } | null; session?: string | null } | null = null;
     if (dependencies.resolve) {
       try {
         resolved = await dependencies.resolve({ account: claims.account, run: claims.run, model });
@@ -264,6 +269,20 @@ export function registerMessagesProxy(
         { error: "MODEL_PROTOCOL_UNSUPPORTED", message: "这个供应商的协议内核还接不了（目前只支持 anthropic-messages）。" },
         400,
       );
+    const effectiveProvider = resolved?.providerId ?? dependencies.provider ?? "deepseek-official";
+    const recordUpstreamHeaders = async (account: string, response: Response) => {
+      if (!dependencies.gateway) return;
+      await recordRateLimitHeaders(
+        {
+          db: dependencies.gateway.db,
+          account,
+          ...(dependencies.gateway.now ? { now: dependencies.gateway.now } : {}),
+        },
+        effectiveProvider,
+        response.status,
+        response.headers,
+      ).catch(() => undefined);
+    };
     if (resolved) {
       model = resolved.modelId;
       parsed.model = resolved.modelId;
@@ -358,7 +377,7 @@ export function registerMessagesProxy(
         "content-type": "application/json",
         "accept": c.req.header("accept") ?? "text/event-stream",
         "anthropic-version": c.req.header("anthropic-version") ?? "2023-06-01",
-        "x-api-key": providerKey,
+        ...(providerKey ? { "x-api-key": providerKey } : {}),
         ...(resolved?.session ?? dependencies.providerSession
           ? { "x-opencode-session": resolved?.session ?? dependencies.providerSession ?? "" }
           : {}),
@@ -375,6 +394,7 @@ export function registerMessagesProxy(
       for (let attempt = 0; attempt <= delays.length; attempt += 1) {
         try {
           const response = await dependencies.forward(upstream.clone());
+          await recordUpstreamHeaders(claims.account, response);
           if (response.status < 500 && response.status !== 429) return response;
           if (response.status === 429) {
             const retryAfter = Number(response.headers.get("retry-after") ?? "");
@@ -435,7 +455,7 @@ export function registerMessagesProxy(
       const text = await response.text();
       const usage = extractUsage(text);
       const cost = costFrom(resolved?.price ?? null, usage);
-      await recordUsage(dependencies, claims, model, usage, purpose, cost);
+      await recordUsage(dependencies, claims, effectiveProvider, model, usage, purpose, cost);
       if (response.ok) await settleGuard(usage, cost);
       else await releaseGuard();
       return new Response(text, { status: response.status, headers });
@@ -473,7 +493,7 @@ export function registerMessagesProxy(
         // 先结算预留再落 usage_record，避免对端在收到 message_stop 后立刻 cancel() 抢跑把真实调用记成 unknown。
         if (response.ok) await settleGuard(usage, cost);
         else await releaseGuard();
-        await recordUsage(dependencies, claims, model, usage, purpose, cost);
+        await recordUsage(dependencies, claims, effectiveProvider, model, usage, purpose, cost);
       },
     });
     const relayed = response.body.pipeThrough(transform).pipeThrough(
@@ -560,6 +580,7 @@ export function registerMessagesProxy(
 async function recordUsage(
   dependencies: MessagesProxyDependencies,
   claims: { account: string; dossier: string; run: string },
+  provider: string,
   model: string,
   usage: NormalizedUsage | undefined,
   purpose: "planning" | "vision" | null = null,
@@ -570,7 +591,7 @@ async function recordUsage(
     dossier: claims.dossier,
     run: claims.run,
     purpose,
-    provider: dependencies.provider ?? "deepseek-official",
+    provider,
     model,
     known: usage !== undefined,
     inputTokens: usage?.inputTokens ?? null,

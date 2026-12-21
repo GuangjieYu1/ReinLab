@@ -1,4 +1,4 @@
-/** 设置页 · 模型（design/prd/39-settings-models-brief.md §4）。 */
+/** 设置页 · 模型与内置模型网关（design/prd/56a-settings-infra-gateway-arch.md §5）。 */
 import type { Hono } from "hono";
 import type { JsonValue } from "@reinlab/contracts";
 import { z } from "zod";
@@ -7,8 +7,9 @@ import {
   ProviderCreate,
   ProviderPatch,
   RoleModelPut,
+  UsageQuery,
 } from "@reinlab/contracts";
-import { mutate } from "./context";
+import { mutate, mutateExternal } from "./context";
 import { ApiFailure } from "./errors";
 import type { Database } from "../db/database";
 import {
@@ -23,18 +24,55 @@ import {
   testProvider,
   type SettingsDeps,
 } from "../settings/service";
+import {
+  getGatewayStatus,
+  getUsageSummary,
+  probeProviderQuota,
+  type GatewayRuntimeOptions,
+} from "../settings/gateway";
 
 export function registerSettingsApi(
   app: Hono<any>,
-  dependencies: { db: Database; settings: SettingsDeps },
+  dependencies: { db: Database; settings: SettingsDeps; gateway?: GatewayRuntimeOptions },
 ) {
   const { db, settings } = dependencies;
+  const gatewayDeps = {
+    db,
+    settings,
+    ...(dependencies.gateway ?? {}),
+  };
 
   app.get("/v1/settings/models", (c) =>
     db.withAccount(c.get("accountId"), async (client) => {
       const body = await modelSettings(client, c.get("accountId"), settings);
       return c.json(body as unknown as Record<string, unknown>);
     }),
+  );
+
+  app.get("/v1/settings/gateway/status", async (c) => {
+    const status = await getGatewayStatus(gatewayDeps, c.get("accountId"));
+    return c.json(status as unknown as Record<string, unknown>);
+  });
+
+  app.get("/v1/settings/usage/summary", async (c) => {
+    const parsed = UsageQuery.safeParse({
+      range: c.req.query("range") || undefined,
+      groupBy: c.req.query("groupBy") || undefined,
+    });
+    if (!parsed.success) throw new ApiFailure("INVALID_INPUT", 400, "用量查询参数无效。");
+    const summary = await getUsageSummary(gatewayDeps, c.get("accountId"), parsed.data);
+    return c.json(summary as unknown as Record<string, unknown>);
+  });
+
+  app.post("/v1/settings/providers/:id/quota", (c) =>
+    mutateExternal(c, db, z.object({}).strict(), async () => ({
+      status: 200 as const,
+      body: (await probeProviderQuota(
+        gatewayDeps,
+        c.get("accountId"),
+        c.req.param("id"),
+      )) as unknown as JsonValue,
+    })),
   );
 
   app.post("/v1/settings/providers", (c) =>
@@ -80,7 +118,8 @@ export function registerSettingsApi(
   app.post("/v1/settings/providers/:id/test", (c) =>
     mutate(c, db, z.object({ model: z.string().min(1).max(160) }).strict(), async (client, input) => {
       const providerId = c.req.param("id");
-      const modelRef = input.model.includes("/") ? input.model.slice(input.model.indexOf("/") + 1) : input.model;
+      const prefix = `${providerId}/`;
+      const modelRef = input.model.startsWith(prefix) ? input.model.slice(prefix.length) : input.model;
       return { status: 200 as const, body: (await testProvider(client, c.get("accountId"), settings, providerId, modelRef)) as unknown as JsonValue };
     }),
   );

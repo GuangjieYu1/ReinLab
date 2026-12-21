@@ -2204,15 +2204,24 @@ async function runClaimedLab(
       let proposalRaw: unknown = null;
       let modelErrorCode: string | null = null;
       try {
-        const response = await ctx.chatJson({
-          system:
-            "你是自研实验的代码优化助手。根据目标、指标方向、基线/最佳指标与当前 src/ 源码，提出一轮可验证的代码修改。只输出严格 JSON 对象：{\"hypothesis\":string,\"files\":[{\"path\":string,\"beforeHash\":string,\"content\":string}]}。限制：只允许修改 src/ 下已存在的 .py/.js/.mjs 文件；最多 8 个文件且总内容不超过 128 KiB；beforeHash 必须是当前文件内容的 SHA-256；禁止修改或新增 eval.py/eval.mjs、seed.json、data/ files；禁止安装依赖、改变评测命令或输出格式；hypothesis 用一两句话说明假设。",
-          user: JSON.stringify(modelPrompt),
-          maxTokens: 4096,
-          temperature: 0,
-          timeoutMs: Math.max(1000, Math.min(30_000, leftMs)),
-          ...(controller.signal ? { signal: controller.signal } : {}),
-        });
+        const response = await ctx.chatJson(
+          {
+            system:
+              "你是自研实验的代码优化助手。根据目标、指标方向、基线/最佳指标与当前 src/ 源码，提出一轮可验证的代码修改。只输出严格 JSON 对象：{\"hypothesis\":string,\"files\":[{\"path\":string,\"beforeHash\":string,\"content\":string}]}。限制：只允许修改 src/ 下已存在的 .py/.js/.mjs 文件；最多 8 个文件且总内容不超过 128 KiB；beforeHash 必须是当前文件内容的 SHA-256；禁止修改或新增 eval.py/eval.mjs、seed.json、data/ files；禁止安装依赖、改变评测命令或输出格式；hypothesis 用一两句话说明假设。",
+            user: JSON.stringify(modelPrompt),
+            maxTokens: 4096,
+            temperature: 0,
+            timeoutMs: Math.max(1000, Math.min(30_000, leftMs)),
+            ...(controller.signal ? { signal: controller.signal } : {}),
+          },
+          {
+            account,
+            dossier: typeof claimed.dossier_id === "string" ? claimed.dossier_id : null,
+            bench: "research",
+            role: "assist",
+            purpose: "research_json",
+          },
+        );
         proposalRaw =
           response && typeof response === "object" && "json" in response
             ? (response as { json?: unknown }).json

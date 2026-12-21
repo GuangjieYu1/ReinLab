@@ -158,6 +158,8 @@ export type SwarmDeps = {
   sensingBus?: SensingBus;
   /** 收尾兜底的单次无工具模型抽取（main.ts 注入真实模型通道）。 */
   extractCandidates?: (input: {
+    account?: string;
+    dossier?: string | null;
     text: string;
     evidence: Evidence[];
     signal: AbortSignal;

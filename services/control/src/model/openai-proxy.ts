@@ -6,7 +6,9 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { KernelAuth } from "../kernel/auth";
+import type { Database } from "../db/database";
 import { normalizeProviderBase } from "../settings/service";
+import { recordRateLimitHeaders } from "../settings/gateway";
 
 export type OpenAiSpendGuard = {
   reserve: (input: {
@@ -61,11 +63,12 @@ function estimateOpenAiReservation(
 export type OpenAiProxyDeps = {
   auth: KernelAuth;
   now: () => number;
-  resolve: (input: { account: string; run: string; model: string }) => Promise<{
+  resolve: (input: { account: string; run: string; model: string; protocol?: "openai-responses" | "openai-chat" }) => Promise<{
     api: string;
     baseURL: string;
     apiKey: string | null;
     modelId: string;
+    providerId?: string;
     price: { input: number; output: number; cacheRead: number | null } | null;
     session?: string | null;
   } | null>;
@@ -77,6 +80,8 @@ export type OpenAiProxyDeps = {
   }) => Promise<void>;
   /** 费用预留/结算钩子：不传时完全保持旧行为。 */
   spendGuard?: OpenAiSpendGuard;
+  /** 运行时状态快照写入（收到上游响应立即记录限流/冷却）。 */
+  gateway?: { db: Database; now?: () => Date | number };
 };
 
 const tokenOf = (request: Request) => {
@@ -143,11 +148,15 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       return c.json({ error: { code: "BODY_INVALID", message: "请求体不是 JSON。" } }, 400);
     }
     const requested = typeof parsed.model === "string" ? parsed.model : "";
-    const resolved = await deps.resolve({ account: claims.account, run: claims.run, model: requested }).catch(() => null);
+    const resolved = await deps.resolve({
+      account: claims.account,
+      run: claims.run,
+      model: requested,
+      protocol: kind === "responses" ? "openai-responses" : "openai-chat",
+    }).catch(() => null);
     if (!resolved) return c.json({ error: { code: "MODEL_NOT_FOUND", message: "这个型号没有可用的供应商。" } }, 400);
     if (resolved.api !== "openai-responses" && resolved.api !== "openai-chat")
       return c.json({ error: { code: "MODEL_PROTOCOL_UNSUPPORTED", message: `这个供应商是 ${resolved.api}，不能走 OpenAI 代理。` } }, 400);
-    if (!resolved.apiKey) return c.json({ error: { code: "PROVIDER_KEY_MISSING", message: "这个供应商没有可用的 key。" } }, 503);
     const body = JSON.stringify({ ...parsed, model: resolved.modelId });
     const guard = deps.spendGuard;
     const requestKey = guard ? `model:${randomUUID()}` : "";
@@ -236,7 +245,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       headers: {
         "content-type": "application/json",
         accept: c.req.header("accept") ?? "text/event-stream",
-        authorization: `Bearer ${resolved.apiKey}`,
+        ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
         ...(resolved.session ? { "x-opencode-session": resolved.session } : {}),
       },
       signal: c.req.raw.signal,
@@ -247,6 +256,20 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
     } catch (error) {
       await releaseGuard();
       return c.json({ error: { code: "MODEL_UPSTREAM_UNAVAILABLE", message: String((error as Error).message).slice(0, 200) } }, 503);
+    }
+    const recordedProvider =
+      resolved.providerId ?? (resolved.api === "openai-responses" ? "openai-responses" : "openai-chat");
+    if (deps.gateway) {
+      await recordRateLimitHeaders(
+        {
+          db: deps.gateway.db,
+          account: claims.account,
+          ...(deps.gateway.now ? { now: deps.gateway.now } : {}),
+        },
+        recordedProvider,
+        response.status,
+        response.headers,
+      ).catch(() => undefined);
     }
     if (!response.ok) await releaseGuard();
     const headers = new Headers();
@@ -264,7 +287,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
       const cost = usage ? costOf(resolved.price, usage) : null;
       await deps.record({
         account: claims.account, dossier: claims.dossier, run: claims.run,
-        provider: resolved.api === "openai-responses" ? "openai-responses" : "openai-chat",
+        provider: recordedProvider,
         model: resolved.modelId, known: Boolean(usage),
         inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
         cacheReadTokens: usage?.cacheReadTokens ?? null, cacheWriteTokens: null,
@@ -302,7 +325,7 @@ export function registerOpenAiProxy(app: Hono<any>, deps: OpenAiProxyDeps) {
         else await releaseGuard();
         await deps.record({
           account: claims.account, dossier: claims.dossier, run: claims.run,
-          provider: resolved.api === "openai-responses" ? "openai-responses" : "openai-chat",
+          provider: recordedProvider,
           model: resolved.modelId, known: Boolean(usage),
           inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
           cacheReadTokens: usage?.cacheReadTokens ?? null, cacheWriteTokens: null,

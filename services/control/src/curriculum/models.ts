@@ -13,6 +13,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { readRuntimeConfiguration } from "../configuration";
 import { ApiFailure } from "../api/errors";
+import type { ModelEntry, ProviderApi } from "@reinlab/contracts";
+import { buildGatewayRequest, parseGatewayResponseBody } from "../settings/gateway";
 import {
   CURRICULUM_BUDGET_CNY,
   isRecord,
@@ -135,6 +137,7 @@ export interface ModelTransportResponse {
   status: number;
   text: () => Promise<string>;
   body?: ReadableStream<Uint8Array> | null;
+  headers?: Headers;
 }
 
 export type ModelTransport = (
@@ -202,6 +205,61 @@ export interface ModelService {
   probeMagpie: () => Promise<boolean>;
 }
 
+export type CurriculumGatewayCandidate = {
+  ref: string;
+  providerId: string;
+  modelId: string;
+  providerLabel: string;
+  modelName?: string;
+  api: ProviderApi;
+  baseURL: string;
+  apiKey: string | null;
+  session?: string | null;
+  price: ModelEntry["price"];
+  vision: boolean;
+  source?: string;
+};
+
+export type CurriculumGatewaySelection = {
+  ref?: string | null;
+  bench?: string;
+  role?: string | null;
+  needVision?: boolean;
+  preferStrong?: boolean;
+  preferFastInteractive?: boolean;
+};
+
+export type CurriculumGateway = {
+  catalog: (accountId: string) => Promise<{
+    defaultRef: string | null;
+    entries: CurriculumGatewayCandidate[];
+  }>;
+  resolve: (
+    accountId: string,
+    selection: CurriculumGatewaySelection,
+  ) => Promise<CurriculumGatewayCandidate[]>;
+  record?: (input: {
+    account: string;
+    dossier: string | null;
+    run: string | null;
+    provider: string;
+    model: string;
+    known: boolean;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    cacheReadTokens: number | null;
+    cacheWriteTokens: number | null;
+    costCny: string | null;
+    purpose: "curriculum_chat";
+  }) => Promise<void>;
+  onResponseHeaders?: (input: {
+    account: string;
+    providerId: string;
+    status: number;
+    headers: Headers;
+  }) => Promise<void> | void;
+};
+
 export interface ModelServiceOptions {
   kernelHome: string;
   envFile?: string;
@@ -213,6 +271,8 @@ export interface ModelServiceOptions {
   now?: () => Date;
   /** false 时 getHealth/selectModel 不探测网关（单元测试用）。 */
   probe?: boolean;
+  /** 生产装配注入：从全局设置/内置网关列目录与解析路由（按角色）。 */
+  gateway?: CurriculumGateway;
 }
 
 interface InternalModel {
@@ -225,6 +285,7 @@ interface InternalModel {
   key: string;
   session: string;
   isLocalGateway: boolean;
+  gateway?: CurriculumGatewayCandidate;
 }
 
 interface LedgerReservation {
@@ -376,6 +437,52 @@ export function createModelService(options: ModelServiceOptions): ModelService {
   const magpieKey = secrets.MAGPIE_API_KEY ?? "";
   const deepseekKey = secrets.DEEPSEEK_API_KEY ?? "";
   const gatewaySession = secrets.REINLAB_MODEL_SESSION ?? "";
+  const gateway = options.gateway;
+  let gatewayEntries: InternalModel[] = [];
+  let gatewayDefaultRef: string | null = null;
+  let gatewayLoadedFor: string | null = null;
+  let gatewayLoadedAt = 0;
+  let gatewayInFlight: Promise<void> | null = null;
+
+  const gatewayInternal = (entry: CurriculumGatewayCandidate): InternalModel => ({
+    id: entry.ref,
+    provider: entry.providerId,
+    providerLabel: entry.providerLabel || entry.providerId,
+    model: entry.modelId,
+    apiModel: entry.modelId,
+    url: entry.baseURL,
+    key: entry.apiKey ?? "",
+    session: entry.session ?? "",
+    isLocalGateway: entry.source === "external_magpie",
+    gateway: entry,
+  });
+
+  const refreshGatewayCatalog = async (accountId: string, force = false): Promise<void> => {
+    if (!gateway) return;
+    if (!force && gatewayLoadedFor === accountId && Date.now() - gatewayLoadedAt < 5_000) return;
+    if (gatewayInFlight) {
+      await gatewayInFlight.catch(() => undefined);
+      if (!force && gatewayLoadedFor === accountId) return;
+    }
+    gatewayInFlight = (async () => {
+      try {
+        const result = await gateway.catalog(accountId);
+        gatewayDefaultRef = result.defaultRef ?? null;
+        gatewayEntries = result.entries.map(gatewayInternal);
+      } catch {
+        gatewayEntries = [];
+        gatewayDefaultRef = null;
+      } finally {
+        gatewayLoadedFor = accountId;
+        gatewayLoadedAt = Date.now();
+      }
+    })();
+    try {
+      await gatewayInFlight;
+    } finally {
+      gatewayInFlight = null;
+    }
+  };
 
   let magpieReady = false;
   let magpieCheckedAt = 0;
@@ -422,7 +529,7 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     ];
   };
 
-  const catalog = (): InternalModel[] => {
+  const legacyCatalog = (): InternalModel[] => {
     const entries: InternalModel[] = MAGPIE_FALLBACK_MODELS.map(magpieEntry);
     const seen = new Set(entries.map((entry) => entry.id));
     for (const entry of discovered) {
@@ -438,8 +545,15 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     return entries;
   };
 
-  const available = (entry: InternalModel): boolean =>
-    entry.isLocalGateway ? magpieReady : !!entry.key;
+  const catalog = (): InternalModel[] => {
+    if (gateway) return gatewayEntries;
+    return legacyCatalog();
+  };
+
+  const available = (entry: InternalModel): boolean => {
+    if (entry.gateway) return true;
+    return entry.isLocalGateway ? magpieReady : !!entry.key;
+  };
 
   const publicModels = (selectedId: string): PublicModelCatalogItem[] =>
     catalog().map((entry) => ({
@@ -451,6 +565,11 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     }));
 
   const probeMagpie = async (force = false): Promise<boolean> => {
+    if (process.env.REINLAB_DISABLE_MAGPIE === "1") {
+      magpieReady = false;
+      magpieCheckedAt = Date.now();
+      return false;
+    }
     if (!probeEnabled) return magpieReady;
     if (!force && Date.now() - magpieCheckedAt < 5_000) return magpieReady;
     if (magpieProbe) return magpieProbe;
@@ -678,10 +797,13 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     entry: InternalModel | null;
     ledger: Ledger;
   }> => {
+    if (gateway) await refreshGatewayCatalog(accountId);
     const ledger = await loadLedger(accountId, sessionId);
     const entries = catalog();
     const selected =
-      entries.find((entry) => entry.id === ledger.modelId) ?? entries[0] ?? null;
+      entries.find((entry) => entry.id === ledger.modelId) ??
+      (gatewayDefaultRef ? entries.find((entry) => entry.id === gatewayDefaultRef) : undefined) ??
+      entries[0] ?? null;
     return { entry: selected, ledger };
   };
 
@@ -772,12 +894,524 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     });
   };
 
+  /** 切换候选时在会话锁内一次性调整预留（先释放旧预留再按新候选峰值价重算）。 */
+  const rebookBudget = async (
+    previous: BudgetReservation,
+    accountId: string,
+    sessionId: string,
+    cny: number,
+    purpose?: string,
+  ): Promise<BudgetReservation> => {
+    const requested = roundCny(nonNegative(cny));
+    return withLedger(accountId, sessionId, (ledger) => {
+      const held = ledger.reservations[previous.id];
+      const transferred = held ? nonNegative(held.cny) : 0;
+      const spent = nonNegative(ledger.spentCny);
+      const unknown = nonNegative(ledger.estUnknownCny);
+      const reservedOthers = Math.max(0, sumReserved(ledger) - transferred);
+      if (
+        !Number.isFinite(requested) ||
+        requested < 0 ||
+        spent + unknown + reservedOthers + requested > budgetCny + 1e-9
+      )
+        throw new ApiFailure(
+          "BUDGET_EXCEEDED",
+          402,
+          `本会话模型费用已达硬上限 ¥${budgetCny.toFixed(1)}，拒绝继续调用。`,
+        );
+      if (held) delete ledger.reservations[previous.id];
+      const id = randomUUID();
+      ledger.reservations[id] = {
+        cny: requested,
+        at: now().toISOString(),
+        purpose: purpose ? text(purpose, 120) : undefined,
+      };
+      return { id, accountId, sessionId, cny: requested, purpose };
+    });
+  };
+
+  const callLLMWithGateway = async <T = unknown>(
+    accountId: string,
+    sessionId: string,
+    system: string,
+    messages: ChatMessage[],
+    callOptions: CallLLMOptions,
+  ): Promise<CallLLMResult<T>> => {
+    if (!gateway)
+      throw new ApiFailure("MODEL_NOT_CONFIGURED", 503, "未配置全局模型网关。");
+    const ledger = await loadLedger(accountId, sessionId);
+    const purposeTag = text(callOptions.purpose, 120);
+    const role = /^exam-(generate|grade)/i.test(purposeTag) ? "examiner" : "lecturer";
+    const routes = await gateway.resolve(accountId, {
+      ...(ledger.modelId ? { ref: ledger.modelId } : {}),
+      bench: "curriculum",
+      role,
+      needVision: false,
+      ...(callOptions.preferStrong ? { preferStrong: true } : {}),
+      ...(callOptions.preferFastInteractive ? { preferFastInteractive: true } : {}),
+    });
+    if (!routes.length)
+      throw new ApiFailure(
+        "MODEL_NOT_CONFIGURED",
+        503,
+        "未找到可用的模型供应商，请先在设置中启用供应商并配置默认/角色模型。",
+      );
+
+    const requestedMax = Math.max(
+      1,
+      Math.min(65_536, Math.floor(callOptions.maxTokens ?? 2_400)),
+    );
+    const wantJson = !!callOptions.json;
+    const wantStream = typeof callOptions.onDelta === "function" && !wantJson;
+    const transportCall = callOptions.transport ?? transport;
+    const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+      ...(system ? [{ role: "system" as const, content: system }] : []),
+      ...messages,
+    ];
+
+    const estimateReservation = (
+      candidate: CurriculumGatewayCandidate,
+      maxTokens: number,
+    ): number => {
+      const promptBytes = Buffer.byteLength(`${system}\n${JSON.stringify(messages)}`, "utf8");
+      const promptTokens = Math.max(1, Math.ceil(promptBytes / 2));
+      const rate =
+        candidate.price ?? {
+          input: pricing.inputPerM,
+          output: pricing.outputPerM,
+          cacheRead: null,
+        };
+      const computed =
+        (promptTokens * rate.input + maxTokens * rate.output) / 1_000_000;
+      const requested = Math.max(
+        nonNegative(callOptions.reserveCny),
+        computed * (wantJson ? 2 : 1),
+      );
+      if (!Number.isFinite(requested) || requested < 0)
+        throw new ApiFailure("BUDGET_INVALID", 400, "预留金额不合法。");
+      return requested;
+    };
+
+    const costOfCandidate = (
+      candidate: CurriculumGatewayCandidate,
+      usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number | null } | null,
+    ): { number: number; text: string } | null => {
+      if (!usage) return null;
+      const rate =
+        candidate.price ?? {
+          input: pricing.inputPerM,
+          output: pricing.outputPerM,
+          cacheRead: null,
+        };
+      const cost =
+        (usage.inputTokens * rate.input +
+          usage.outputTokens * rate.output +
+          (usage.cacheReadTokens ?? 0) * (rate.cacheRead ?? 0)) /
+        1_000_000;
+      if (!Number.isFinite(cost) || cost < 0) return null;
+      const rounded = Number(cost.toFixed(6));
+      return { number: rounded, text: rounded.toFixed(6) };
+    };
+
+    const readStream = async (
+      response: ModelTransportResponse,
+      candidate: CurriculumGatewayCandidate,
+    ): Promise<{
+      content: string;
+      usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number | null } | null;
+      finishReason: string | null;
+    }> => {
+      const stream = response.body;
+      if (!stream || typeof stream.getReader !== "function") {
+        const raw = await response.text();
+        const parsed = parseGatewayResponseBody(candidate.api, raw);
+        return {
+          content: parsed.text,
+          usage: parsed.usage
+            ? {
+                inputTokens: parsed.usage.inputTokens,
+                outputTokens: parsed.usage.outputTokens,
+                cacheReadTokens: parsed.usage.cacheReadTokens ?? null,
+              }
+            : null,
+          finishReason: parsed.finishReason,
+        };
+      }
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let content = "";
+      let finishReason: string | null = null;
+      let usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number | null } | null = null;
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        let chunk: unknown;
+        try {
+          chunk = JSON.parse(payload);
+        } catch {
+          return;
+        }
+        if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) return;
+        const record = chunk as Record<string, any>;
+        if (record.usage && typeof record.usage === "object") {
+          try {
+            const parsedChunk = parseGatewayResponseBody(
+              "openai-chat",
+              JSON.stringify({ choices: [], usage: record.usage }),
+            );
+            if (parsedChunk.usage)
+              usage = {
+                inputTokens: parsedChunk.usage.inputTokens,
+                outputTokens: parsedChunk.usage.outputTokens,
+                cacheReadTokens: parsedChunk.usage.cacheReadTokens ?? null,
+              };
+          } catch {
+            /* ignore malformed usage chunk */
+          }
+        }
+        const choices = Array.isArray(record.choices) ? record.choices : [];
+        const first = choices[0];
+        if (first && typeof first === "object") {
+          if (typeof first.finish_reason === "string") finishReason = first.finish_reason;
+          const deltaContent = first.delta?.content;
+          if (typeof deltaContent === "string" && deltaContent) {
+            content += deltaContent;
+            callOptions.onDelta?.(deltaContent);
+          }
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buf += decoder.decode(value, { stream: !done });
+          let idx = buf.indexOf("\n");
+          while (idx !== -1) {
+            processLine(buf.slice(0, idx));
+            buf = buf.slice(idx + 1);
+            idx = buf.indexOf("\n");
+          }
+        }
+        if (done) break;
+      }
+      if (buf.trim()) processLine(buf);
+      return { content, usage, finishReason };
+    };
+
+    let activeReservation: BudgetReservation | null = null;
+    let resolvedReservation = false;
+    let attempts = 0;
+    let lastError: unknown = null;
+    try {
+      for (let index = 0; index < routes.length && attempts < 2; index += 1) {
+        const candidate = routes[index]!;
+        const effectiveMax =
+          candidate.source === "external_magpie"
+            ? Math.max(requestedMax, 24_576)
+            : requestedMax;
+        const requestedCny = estimateReservation(candidate, effectiveMax);
+        const purpose = callOptions.purpose ?? "chat";
+        if (!activeReservation) {
+          activeReservation = await reserveBudget(accountId, {
+            cny: requestedCny,
+            sessionId,
+            purpose,
+          });
+        } else {
+          activeReservation = await rebookBudget(
+            activeReservation,
+            accountId,
+            sessionId,
+            requestedCny,
+            purpose,
+          );
+        }
+        const request = buildGatewayRequest(
+          {
+            api: candidate.api,
+            baseURL: candidate.baseURL,
+            apiKey: candidate.apiKey,
+            session: candidate.session ?? null,
+            modelId: candidate.modelId,
+          },
+          {
+            messages: chatMessages,
+            maxOutputTokens: effectiveMax,
+            temperature:
+              typeof callOptions.temperature === "number"
+                ? callOptions.temperature
+                : 0.4,
+            responseFormat: wantJson,
+            stream: wantStream && candidate.api === "openai-chat",
+          },
+        );
+        const headers = {
+          ...request.headers,
+          connection: "close",
+          "user-agent": USER_AGENT,
+        };
+        const signal = callOptions.signal ?? AbortSignal.timeout(180_000);
+        attempts += 1;
+        let response: ModelTransportResponse;
+        try {
+          response = await transportCall(request.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(request.body),
+            signal,
+          });
+        } catch (error) {
+          lastError = error;
+          if (callOptions.signal?.aborted || isAbortError(error)) {
+            await settleBudget(activeReservation, { usageKnown: false });
+            resolvedReservation = true;
+            const reason = isAbortError(error)
+              ? "超时"
+              : scrub(
+                  (error as { cause?: { code?: unknown } })?.cause?.code ??
+                    (error as Error)?.message ??
+                    error,
+                );
+            throw new ApiFailure(
+              "MODEL_UNREACHABLE",
+              502,
+              `${candidate.providerLabel}（${candidate.modelId}）不可达（${reason || "网络错误"}）。`,
+            );
+          }
+          const more = index + 1 < routes.length && attempts < 2;
+          if (more) continue;
+          await releaseBudget(activeReservation);
+          resolvedReservation = true;
+          const reason = scrub(
+            (error as { cause?: { code?: unknown } })?.cause?.code ??
+              (error as Error)?.message ??
+              error,
+          );
+          throw new ApiFailure(
+            "MODEL_UNREACHABLE",
+            502,
+            `${candidate.providerLabel}（${candidate.modelId}）不可达（${reason || "网络错误"}）。`,
+          );
+        }
+        if (response.headers && gateway.onResponseHeaders) {
+          try {
+            await gateway.onResponseHeaders({
+              account: accountId,
+              providerId: candidate.providerId,
+              status: response.status,
+              headers: response.headers,
+            });
+          } catch {
+            /* 限流快照失败不影响调用 */
+          }
+        }
+        if (response.status === 429) {
+          await response.body?.cancel?.().catch(() => undefined);
+          const more = index + 1 < routes.length && attempts < 2;
+          if (more) continue;
+          await releaseBudget(activeReservation);
+          resolvedReservation = true;
+          throw new ApiFailure(
+            "MODEL_ERROR",
+            502,
+            `${candidate.providerLabel}（${candidate.modelId}）返回 429 限流。`,
+          );
+        }
+        if (!response.ok) {
+          const raw = await response.text().catch(() => "");
+          let parsedError: ReturnType<typeof parseGatewayResponseBody> | null = null;
+          try {
+            parsedError = parseGatewayResponseBody(candidate.api, raw);
+          } catch {
+            parsedError = null;
+          }
+          const usage = parsedError?.usage
+            ? {
+                inputTokens: parsedError.usage.inputTokens,
+                outputTokens: parsedError.usage.outputTokens,
+                cacheReadTokens: parsedError.usage.cacheReadTokens ?? null,
+              }
+            : null;
+          const cost = costOfCandidate(candidate, usage);
+          if (usage && cost) {
+            await settleBudget(activeReservation, {
+              costCny: cost.number,
+              usageKnown: true,
+              promptTokens: usage.inputTokens,
+              completionTokens: usage.outputTokens,
+            });
+          } else if (response.status >= 500) {
+            await settleBudget(activeReservation, { usageKnown: false });
+          } else {
+            await releaseBudget(activeReservation);
+          }
+          resolvedReservation = true;
+          if (gateway.record) {
+            await gateway
+              .record({
+                account: accountId,
+                dossier: null,
+                run: null,
+                provider: candidate.providerId,
+                model: candidate.modelId,
+                known: usage !== null,
+                inputTokens: usage?.inputTokens ?? null,
+                outputTokens: usage?.outputTokens ?? null,
+                cacheReadTokens: usage?.cacheReadTokens ?? null,
+                cacheWriteTokens: null,
+                costCny: cost?.text ?? null,
+                purpose: "curriculum_chat",
+              })
+              .catch(() => undefined);
+          }
+          const message = scrub(raw.slice(0, 200));
+          throw new ApiFailure(
+            "MODEL_ERROR",
+            response.status === 401 ? 503 : 502,
+            `${candidate.providerLabel}（${candidate.modelId}）返回 ${response.status}${message ? `：${message}` : ""}`,
+          );
+        }
+
+        let content: string;
+        let usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number | null } | null;
+        let finishReason: string | null;
+        try {
+          if (wantStream && candidate.api === "openai-chat" && response.body) {
+            const streamed = await readStream(response, candidate);
+            content = streamed.content;
+            usage = streamed.usage;
+            finishReason = streamed.finishReason;
+          } else {
+            const raw = await response.text();
+            const parsed = parseGatewayResponseBody(candidate.api, raw);
+            content = parsed.text;
+            usage = parsed.usage
+              ? {
+                  inputTokens: parsed.usage.inputTokens,
+                  outputTokens: parsed.usage.outputTokens,
+                  cacheReadTokens: parsed.usage.cacheReadTokens ?? null,
+                }
+              : null;
+            finishReason = parsed.finishReason;
+            if (wantStream) callOptions.onDelta?.(content);
+          }
+        } catch (error) {
+          await settleBudget(activeReservation, { usageKnown: false });
+          resolvedReservation = true;
+          if (gateway.record) {
+            await gateway
+              .record({
+                account: accountId,
+                dossier: null,
+                run: null,
+                provider: candidate.providerId,
+                model: candidate.modelId,
+                known: false,
+                inputTokens: null,
+                outputTokens: null,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                costCny: null,
+                purpose: "curriculum_chat",
+              })
+              .catch(() => undefined);
+          }
+          if (isAbortError(error) || callOptions.signal?.aborted)
+            throw new ApiFailure(
+              "MODEL_UNREACHABLE",
+              502,
+              `${candidate.providerLabel}（${candidate.modelId}）不可达（超时）。`,
+            );
+          throw new ApiFailure(
+            "MODEL_BAD_RESPONSE",
+            502,
+            `${candidate.providerLabel}（${candidate.modelId}）没有返回合法响应。`,
+          );
+        }
+        void finishReason;
+        const usageKnown = usage !== null;
+        const cost = costOfCandidate(candidate, usage);
+        if (usageKnown && cost) {
+          await settleBudget(activeReservation, {
+            costCny: cost.number,
+            usageKnown: true,
+            promptTokens: usage!.inputTokens,
+            completionTokens: usage!.outputTokens,
+          });
+        } else if (usageKnown) {
+          await settleBudget(activeReservation, { usageKnown: false });
+        } else {
+          await settleBudget(activeReservation, { usageKnown: false });
+        }
+        resolvedReservation = true;
+        if (gateway.record) {
+          await gateway
+            .record({
+              account: accountId,
+              dossier: null,
+              run: null,
+              provider: candidate.providerId,
+              model: candidate.modelId,
+              known: usageKnown,
+              inputTokens: usage?.inputTokens ?? null,
+              outputTokens: usage?.outputTokens ?? null,
+              cacheReadTokens: usage?.cacheReadTokens ?? null,
+              cacheWriteTokens: null,
+              costCny: cost?.text ?? null,
+              purpose: "curriculum_chat",
+            })
+            .catch(() => undefined);
+        }
+        const modelUsage: ModelUsage = usageKnown
+          ? { prompt: usage!.inputTokens, completion: usage!.outputTokens }
+          : "unknown";
+        if (!wantJson) {
+          return {
+            content: content as T,
+            usage: modelUsage,
+            model: candidate.ref,
+            provider: candidate.providerId,
+            costCny: cost?.number ?? null,
+            usageKnown,
+          };
+        }
+        const parsedJson = parseJsonLoose(content);
+        if (parsedJson === null)
+          throw new ApiFailure(
+            "MODEL_BAD_JSON",
+            502,
+            `模型（${candidate.modelId} · ${purposeTag || "chat"}）没有返回可解析的 JSON，请重试。`,
+          );
+        return {
+          content: parsedJson as T,
+          usage: modelUsage,
+          model: candidate.ref,
+          provider: candidate.providerId,
+          costCny: cost?.number ?? null,
+          usageKnown,
+        };
+      }
+      if (lastError instanceof ApiFailure) throw lastError;
+      throw new ApiFailure(
+        "MODEL_UNREACHABLE",
+        502,
+        "所有候选模型均不可用。",
+      );
+    } finally {
+      if (activeReservation && !resolvedReservation)
+        await releaseBudget(activeReservation).catch(() => {});
+    }
+  };
+
   const getHealth = async (
     accountId: string,
     sessionId = DEFAULT_SESSION,
   ): Promise<ModelHealth> => {
     assertAccount(accountId);
     const session = normalizeSession(sessionId);
+    if (gateway) await refreshGatewayCatalog(accountId);
     await probeMagpie();
     const { entry, ledger } = await selectedModel(accountId, session);
     const view = ledgerView(ledger, budgetCny);
@@ -823,6 +1457,7 @@ export function createModelService(options: ModelServiceOptions): ModelService {
   }> => {
     assertAccount(accountId);
     const session = normalizeSession(sessionId);
+    if (gateway) await refreshGatewayCatalog(accountId, true);
     await probeMagpie();
     const id = text(modelId, 200);
     const entries = catalog();
@@ -894,6 +1529,9 @@ export function createModelService(options: ModelServiceOptions): ModelService {
       : [];
     if (!messages.length)
       throw new ApiFailure("MODEL_MESSAGES_EMPTY", 400, "缺少要发送给模型的消息。");
+
+    if (gateway)
+      return callLLMWithGateway<T>(accountId, sessionId, system, messages, callOptions);
 
     const { entry: baseEntry } = await selectedModel(accountId, sessionId);
     let entry = baseEntry;

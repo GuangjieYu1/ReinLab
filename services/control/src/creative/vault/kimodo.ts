@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { randomInt, randomUUID } from 'node:crypto';
 import type { KimodoMotion, KimodoStatus, Segment, Skeleton } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
+import { resolveDependency } from '../../infra/deps-config';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 /** services/control/src/creative/vault → 仓库根（不依赖启动 cwd）。 */
@@ -26,7 +27,16 @@ export const KIMODO_MOTION_FILES: Record<Skeleton, string> = {
   g1: 'models/kimodo-g1-rp-v1-f32.gguf',
 };
 
-export const defaultKimodoDir = (): string => process.env.REINLAB_KIMODO_DIR?.trim() || join(REPO_ROOT, 'experiments/kimodo.cpp');
+/** 统一走 deps.json → REINLAB_KIMODO_DIR → vendor/kimodo.cpp → 历史仓库目录。 */
+export const defaultKimodoDir = async (): Promise<string> => {
+  try {
+    const resolved = await resolveDependency('kimodo');
+    if (resolved.path) return resolved.path;
+  } catch {
+    /* 配置文件损坏时退回旧解析，保证业务侧仍可访问历史目录 */
+  }
+  return process.env.REINLAB_KIMODO_DIR?.trim() || join(REPO_ROOT, 'experiments/kimodo.cpp');
+};
 export const defaultKimodoBin = (dir: string): string => process.env.REINLAB_KIMODO_BIN?.trim() || join(dir, 'build/release/kmd-generate');
 
 export type KimodoPaths = {
@@ -37,7 +47,7 @@ export type KimodoPaths = {
   motions: Record<Skeleton, string>;
 };
 
-export function kimodoPathsOf(dir = defaultKimodoDir(), bin?: string): KimodoPaths {
+export function kimodoPathsOf(dir: string, bin?: string): KimodoPaths {
   const base = resolve(dir);
   return {
     dir: base,
@@ -410,8 +420,8 @@ export type KimodoProbe = {
   textOk: boolean;
 };
 
-export async function probeKimodo(dir = defaultKimodoDir(), bin?: string): Promise<KimodoProbe> {
-  const paths = kimodoPathsOf(dir, bin);
+export async function probeKimodo(dir?: string, bin?: string): Promise<KimodoProbe> {
+  const paths = kimodoPathsOf(dir ?? (await defaultKimodoDir()), bin);
   const [binOk, text, tokenizer] = await Promise.all([executable(paths.bin), readable(paths.text), readable(paths.tokenizer)]);
   const textOk = text && tokenizer;
   const common = !binOk
@@ -490,7 +500,9 @@ const decodedF32 = (bytes: Uint8Array): Float32Array => {
 type LineWaiter = { resolve: (line: string) => void; reject: (error: unknown) => void };
 
 class KimodoWorker implements KimodoRunner {
-  private readonly paths: KimodoPaths;
+  private paths: KimodoPaths | null = null;
+  private readonly explicitDir?: string;
+  private readonly explicitBin?: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly switchTimeoutMs: number;
@@ -508,7 +520,8 @@ class KimodoWorker implements KimodoRunner {
   private stderrTail = '';
 
   constructor(options: KimodoRunnerOptions = {}) {
-    this.paths = kimodoPathsOf(options.dir ?? defaultKimodoDir(), options.bin);
+    if (options.dir) this.explicitDir = options.dir;
+    if (options.bin) this.explicitBin = options.bin;
     this.env = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? (Number(process.env.REINLAB_KIMODO_TIMEOUT_MS) || 15 * 60_000);
     this.switchTimeoutMs = options.switchTimeoutMs ?? 5_000;
@@ -516,8 +529,18 @@ class KimodoWorker implements KimodoRunner {
     process.once('exit', () => this.dispose());
   }
 
+  private async resolvePaths(): Promise<KimodoPaths> {
+    if (this.explicitDir) {
+      this.paths ??= kimodoPathsOf(this.explicitDir, this.explicitBin);
+      return this.paths;
+    }
+    this.paths = kimodoPathsOf(await defaultKimodoDir(), this.explicitBin);
+    return this.paths;
+  }
+
   async status(): Promise<KimodoStatus> {
-    const probe = await probeKimodo(this.paths.dir, this.paths.bin);
+    const paths = await this.resolvePaths();
+    const probe = await probeKimodo(paths.dir, paths.bin);
     return {
       availableSkeletons: probe.availableSkeletons,
       worker: this.switching ? 'switching' : this.busy > 0 ? 'busy' : this.child ? 'idle' : 'stopped',
@@ -640,14 +663,16 @@ class KimodoWorker implements KimodoRunner {
       if (!gone) throw new ApiFailure('KIMODO_UNAVAILABLE', 503, kimodoUnavailableMessage(skeleton, '上一个 worker 未能退出'));
       this.stuck = null;
     }
-    const probe = await probeKimodo(this.paths.dir, this.paths.bin);
+    const paths = await this.resolvePaths();
+    this.paths = paths;
+    const probe = await probeKimodo(paths.dir, paths.bin);
     if (!probe.availableSkeletons.includes(skeleton))
       throw new ApiFailure('KIMODO_UNAVAILABLE', 503, kimodoUnavailableMessage(skeleton, probe.reasons[skeleton]));
     this.switching = true;
     try {
       await this.stopWorker();
-      const proc = spawn(this.paths.bin, ['--server', this.paths.motions[skeleton], this.paths.text], {
-        cwd: this.paths.dir,
+      const proc = spawn(paths.bin, ['--server', paths.motions[skeleton], paths.text], {
+        cwd: paths.dir,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           ...process.env,
