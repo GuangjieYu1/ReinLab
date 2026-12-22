@@ -1,83 +1,100 @@
 /* ==========================================================================
-   RHINE LAB · X-RAY TELEMETRY COCKPIT (莱茵生命 · 数据通透光导操作台)
-   融合：
-   - 莱茵生命视觉基因 (#ff7a1a 信号橙 / #c2f63a 酸性绿 / #f04832 朱红 / 精密工程标尺)
-   - 小红书参考灵感：MEDUSA-05 多仪表面板与风险雷达 + Claude Fable 3D 球核/蒙特卡洛扇形 +
-     Cromma 机械步进轨 + UI Moments 细腻动效
-   - 数据通透（Entity X-Ray）：任选一架航班/实体的真实数值贯穿全管网与液柱标签实时透视
+   AUTO OPERATIONS COCKPIT · DUAL MASTER THEMES
+   1. [data-optics='rhine']     : 莱茵生命 · 克制高级版（瑞士建筑制图 / 温暖纸白 / 碳黑细线 / 克制莱茵橙）
+   2. [data-optics='wandering'] : 流浪地球 · MOSS/UEG 军工领航版（深空钛黑 / 等离子冰蓝 / 警示琥珀 / MOSS 猩红核心 / 切角 HUD / 扫描线）
    ========================================================================== */
 
+/* ── THEME 1: 莱茵生命 · 克制高级版（RHINE LAB ARCHITECTURAL RESTRAINT） ── */
 .rc-shell,
-.rc-shell[data-optics='darkroom'] {
-  --rc-bg: #08090c;
-  --rc-bg-2: #0e1015;
-  --rc-floor-radial: radial-gradient(ellipse 68% 60% at 54% 56%, rgba(255, 122, 26, 0.085), rgba(12, 14, 19, 0.88) 58%, rgba(7, 8, 11, 0.99) 100%);
-  --rc-glass: rgba(15, 18, 24, 0.74);
-  --rc-glass-strong: rgba(18, 21, 28, 0.90);
-  --rc-glass-hover: rgba(25, 29, 39, 0.94);
-  --rc-rail-bg: rgba(11, 13, 18, 0.88);
-  --rc-ink: #f1efe9;
-  --rc-ink-2: #c9c5bc;
-  --rc-ink-3: #86827a;
-  --rc-ink-4: #56534e;
-  --rc-border: rgba(241, 239, 233, 0.11);
-  --rc-border-strong: rgba(241, 239, 233, 0.24);
-  --rc-rim: rgba(255, 255, 255, 0.07);
-  --rc-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
-  --rc-shadow-active: 0 0 34px rgba(255, 122, 26, 0.36), 0 0 0 1px rgba(255, 122, 26, 0.86);
-  --rc-grid-dot: rgba(241, 239, 233, 0.10);
-  --rc-grid-line: rgba(241, 239, 233, 0.036);
-  --rc-pipe-glass: rgba(255, 255, 255, 0.055);
-  --rc-pipe-wall: rgba(255, 255, 255, 0.13);
-  --rc-pipe-core: rgba(255, 255, 255, 0.17);
-  --rc-orange: #ff7a1a;
-  --rc-orange-wash: rgba(255, 122, 26, 0.16);
-  --rc-lime: #c2f63a;
-  --rc-lime-wash: rgba(194, 246, 58, 0.14);
-  --rc-danger: #f04832;
-  --rc-danger-wash: rgba(240, 72, 50, 0.18);
-  --rc-emerald: #10b981;
-  --rc-emerald-wash: rgba(16, 185, 129, 0.16);
-  --rc-chip-bg: rgba(255, 255, 255, 0.045);
-  --rc-chart-bg: rgba(9, 10, 14, 0.78);
-  --rc-scroll-thumb: rgba(241, 239, 233, 0.18);
-  color-scheme: dark;
+.rc-shell[data-optics='rhine'] {
+  --rc-bg: #efede8;
+  --rc-bg-2: #e6e3dc;
+  --rc-floor-radial: radial-gradient(ellipse 78% 68% at 54% 52%, rgba(251, 250, 247, 0.94), rgba(239, 237, 232, 0.72) 66%, rgba(227, 224, 217, 0.85) 100%);
+  --rc-glass: rgba(252, 251, 248, 0.88);
+  --rc-glass-strong: #fbfaf7;
+  --rc-glass-hover: #ffffff;
+  --rc-rail-bg: #f5f3ee;
+  --rc-ink: #171514;
+  --rc-ink-2: #3d3936;
+  --rc-ink-3: #706b65;
+  --rc-ink-4: #9d9890;
+  --rc-border: rgba(23, 21, 20, 0.12);
+  --rc-border-strong: rgba(23, 21, 20, 0.28);
+  --rc-rim: rgba(255, 255, 255, 0.95);
+  --rc-shadow: 0 2px 10px rgba(23, 21, 20, 0.045);
+  --rc-shadow-active: 0 8px 24px rgba(224, 96, 20, 0.14), 0 0 0 1px #e06014;
+  --rc-grid-dot: rgba(23, 21, 20, 0.12);
+  --rc-grid-line: rgba(23, 21, 20, 0.04);
+  --rc-pipe-glass: rgba(255, 255, 255, 0.86);
+  --rc-pipe-wall: rgba(23, 21, 20, 0.14);
+  --rc-pipe-core: rgba(23, 21, 20, 0.20);
+  --rc-accent: #e06014;
+  --rc-accent-2: #f08834;
+  --rc-accent-wash: rgba(224, 96, 20, 0.10);
+  --rc-signal: #2b7a57;
+  --rc-signal-wash: rgba(43, 122, 87, 0.11);
+  --rc-danger: #c43625;
+  --rc-danger-wash: rgba(196, 54, 37, 0.10);
+  --rc-emerald: #2b7a57;
+  --rc-emerald-wash: rgba(43, 122, 87, 0.10);
+  --rc-chip-bg: rgba(23, 21, 20, 0.04);
+  --rc-chart-bg: #f3f1ec;
+  --rc-ticker-bg: #171514;
+  --rc-ticker-ink: #e9e6df;
+  --rc-payload-bg: #171514;
+  --rc-payload-border: #e06014;
+  --rc-payload-ink: #fbfaf7;
+  --rc-bloom-op: 0.18;
+  --rc-aura-fill: rgba(224, 96, 20, 0.10);
+  --rc-hydrated: rgba(224, 96, 20, 0.20);
+  --rc-scroll-thumb: rgba(23, 21, 20, 0.18);
+  color-scheme: light;
 }
 
-.rc-shell[data-optics='crystal'] {
-  --rc-bg: #f3f1ec;
-  --rc-bg-2: #e9e6df;
-  --rc-floor-radial: radial-gradient(ellipse 72% 62% at 54% 54%, rgba(255, 255, 255, 0.94), rgba(240, 238, 232, 0.68) 62%, rgba(226, 223, 215, 0.84) 100%);
-  --rc-glass: rgba(255, 255, 255, 0.72);
-  --rc-glass-strong: rgba(255, 255, 255, 0.88);
-  --rc-glass-hover: rgba(255, 255, 255, 0.96);
-  --rc-rail-bg: rgba(248, 246, 241, 0.86);
-  --rc-ink: #141213;
-  --rc-ink-2: #3a3735;
-  --rc-ink-3: #6c6863;
-  --rc-ink-4: #98948e;
-  --rc-border: rgba(20, 18, 19, 0.13);
-  --rc-border-strong: rgba(20, 18, 19, 0.30);
-  --rc-rim: rgba(255, 255, 255, 0.95);
-  --rc-shadow: 0 8px 22px rgba(20, 18, 19, 0.07);
-  --rc-shadow-active: 0 12px 32px rgba(255, 122, 26, 0.24), 0 0 0 1px rgba(255, 122, 26, 0.7);
-  --rc-grid-dot: rgba(20, 18, 19, 0.12);
-  --rc-grid-line: rgba(20, 18, 19, 0.045);
-  --rc-pipe-glass: rgba(255, 255, 255, 0.82);
-  --rc-pipe-wall: rgba(20, 18, 19, 0.16);
-  --rc-pipe-core: rgba(20, 18, 19, 0.22);
-  --rc-orange: #ff7a1a;
-  --rc-orange-wash: rgba(255, 122, 26, 0.13);
-  --rc-lime: #72a800;
-  --rc-lime-wash: rgba(194, 246, 58, 0.28);
-  --rc-danger: #d6402b;
-  --rc-danger-wash: rgba(214, 64, 43, 0.13);
-  --rc-emerald: #059669;
-  --rc-emerald-wash: rgba(5, 150, 105, 0.13);
-  --rc-chip-bg: rgba(20, 18, 19, 0.045);
-  --rc-chart-bg: rgba(243, 241, 236, 0.84);
-  --rc-scroll-thumb: rgba(20, 18, 19, 0.18);
-  color-scheme: light;
+/* ── THEME 2: 流浪地球 · UEG / 550W-MOSS 领航员硬核军工 HUD ────────── */
+.rc-shell[data-optics='wandering'] {
+  --rc-bg: #04070d;
+  --rc-bg-2: #080e1a;
+  --rc-floor-radial: radial-gradient(ellipse 68% 60% at 55% 58%, rgba(0, 216, 255, 0.095), rgba(7, 13, 24, 0.90) 56%, rgba(3, 6, 11, 0.99) 100%);
+  --rc-glass: rgba(10, 18, 32, 0.78);
+  --rc-glass-strong: rgba(12, 22, 38, 0.92);
+  --rc-glass-hover: rgba(17, 30, 52, 0.96);
+  --rc-rail-bg: rgba(7, 13, 24, 0.92);
+  --rc-ink: #e8f4ff;
+  --rc-ink-2: #a8c7e2;
+  --rc-ink-3: #6382a0;
+  --rc-ink-4: #3c546e;
+  --rc-border: rgba(0, 216, 255, 0.18);
+  --rc-border-strong: rgba(0, 216, 255, 0.38);
+  --rc-rim: rgba(126, 249, 255, 0.12);
+  --rc-shadow: 0 12px 32px rgba(0, 0, 0, 0.65), inset 0 0 24px rgba(0, 216, 255, 0.04);
+  --rc-shadow-active: 0 0 34px rgba(0, 216, 255, 0.36), 0 0 0 1px #00d8ff;
+  --rc-grid-dot: rgba(0, 216, 255, 0.14);
+  --rc-grid-line: rgba(0, 216, 255, 0.05);
+  --rc-pipe-glass: rgba(0, 216, 255, 0.06);
+  --rc-pipe-wall: rgba(0, 216, 255, 0.22);
+  --rc-pipe-core: rgba(0, 216, 255, 0.24);
+  --rc-accent: #00d8ff;
+  --rc-accent-2: #ffb300;
+  --rc-accent-wash: rgba(0, 216, 255, 0.15);
+  --rc-signal: #ffb300;
+  --rc-signal-wash: rgba(255, 179, 0, 0.16);
+  --rc-danger: #ff2a3c;
+  --rc-danger-wash: rgba(255, 42, 60, 0.18);
+  --rc-emerald: #00e5a0;
+  --rc-emerald-wash: rgba(0, 229, 160, 0.15);
+  --rc-chip-bg: rgba(0, 216, 255, 0.06);
+  --rc-chart-bg: rgba(5, 10, 19, 0.85);
+  --rc-ticker-bg: #060b14;
+  --rc-ticker-ink: #bfe6ff;
+  --rc-payload-bg: #050b16;
+  --rc-payload-border: #00d8ff;
+  --rc-payload-ink: #7ef9ff;
+  --rc-bloom-op: 0.68;
+  --rc-aura-fill: rgba(0, 216, 255, 0.24);
+  --rc-hydrated: rgba(0, 216, 255, 0.28);
+  --rc-scroll-thumb: rgba(0, 216, 255, 0.28);
+  color-scheme: dark;
 }
 
 .rc-shell {
@@ -90,8 +107,25 @@
   font-variant-numeric: tabular-nums;
   position: relative;
   overflow: hidden;
-  transition: background-color 220ms ease, color 220ms ease;
+  transition: background-color 240ms ease, color 240ms ease;
 }
+
+/* 流浪地球专属：极细战术 CRT 扫描线叠层 */
+.rc-shell[data-optics='wandering']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(0, 216, 255, 0.022) 0px,
+    rgba(0, 216, 255, 0.022) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
 .rc-shell *,
 .rc-shell *::before,
 .rc-shell *::after {
@@ -115,6 +149,9 @@
   z-index: 30;
   min-width: 0;
 }
+.rc-shell[data-optics='wandering'] .rc-topbar {
+  box-shadow: 0 1px 0 rgba(0, 216, 255, 0.25), inset 0 -1px 16px rgba(0, 216, 255, 0.08);
+}
 .rc-brand {
   display: flex;
   align-items: center;
@@ -123,10 +160,25 @@
   border-right: 1px solid var(--rc-border);
   flex-shrink: 0;
 }
-.rc-shell[data-optics='darkroom'] .wb-crumb-logo { filter: invert(1) brightness(1.1); }
+.rc-shell[data-optics='wandering'] .wb-crumb-logo {
+  filter: invert(1) sepia(1) saturate(4) hue-rotate(165deg) brightness(1.1);
+}
 .rc-brand-tag { display: grid; line-height: 1; gap: 2px; }
-.rc-brand-tag b { font: 800 13px/1 var(--rh-f-display, 'Archivo', sans-serif); font-stretch: 120%; letter-spacing: .05em; color: var(--rc-ink); }
-.rc-brand-tag small { font: 500 7.5px/1 var(--rh-f-mono, monospace); letter-spacing: .14em; color: var(--rc-ink-4); }
+.rc-brand-tag b {
+  font: 800 13px/1 var(--rh-f-display, 'Archivo', sans-serif);
+  font-stretch: 120%;
+  letter-spacing: .06em;
+  color: var(--rc-ink);
+}
+.rc-shell[data-optics='wandering'] .rc-brand-tag b {
+  color: #00d8ff;
+  text-shadow: 0 0 12px rgba(0, 216, 255, 0.45);
+}
+.rc-brand-tag small {
+  font: 500 7.5px/1 var(--rh-f-mono, monospace);
+  letter-spacing: .14em;
+  color: var(--rc-ink-3);
+}
 
 .rc-chrome-slot {
   display: flex;
@@ -146,7 +198,7 @@
   color: var(--rc-ink) !important;
   height: 27px;
 }
-.rc-chrome-slot .wb-crumb-file em { background: var(--rc-orange-wash) !important; color: var(--rc-orange) !important; }
+.rc-chrome-slot .wb-crumb-file em { background: var(--rc-accent-wash) !important; color: var(--rc-accent) !important; }
 
 .rc-serial {
   display: inline-flex;
@@ -159,26 +211,38 @@
   letter-spacing: .07em;
   white-space: nowrap;
 }
-.rc-serial i { width: 6px; height: 6px; background: #c2f63a; box-shadow: 0 0 8px #c2f63a; animation: rc-blink 1.5s steps(2) infinite; }
-.rc-serial[data-emergency] { background: var(--rc-danger); color: #fff; }
+.rc-shell[data-optics='wandering'] .rc-serial {
+  background: rgba(0, 216, 255, 0.12);
+  border: 1px solid #00d8ff;
+  color: #7ef9ff;
+}
+.rc-serial i { width: 6px; height: 6px; background: var(--rc-signal); animation: rc-blink 1.5s steps(2) infinite; }
+.rc-shell[data-optics='wandering'] .rc-serial i { background: #ff2a3c; box-shadow: 0 0 8px #ff2a3c; }
+.rc-serial[data-emergency] { background: var(--rc-danger) !important; border-color: var(--rc-danger) !important; color: #fff !important; }
 
 .rc-seg { display: inline-flex; border: 1px solid var(--rc-border-strong); background: var(--rc-glass); }
 .rc-seg button {
   height: 25px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 0;
   border-right: 1px solid var(--rc-border);
   background: transparent;
-  font: 600 10px/1 var(--rh-f-ui, sans-serif);
+  font: 600 10.5px/1 var(--rh-f-ui, sans-serif);
   color: var(--rc-ink-3);
   white-space: nowrap;
+  transition: all 140ms;
 }
 .rc-seg button:last-child { border-right: 0; }
 .rc-seg button[aria-pressed='true'] { background: var(--rc-ink); color: var(--rc-bg); }
-.rc-seg button[aria-pressed='true']::before { content: '▪ '; color: var(--rc-orange); }
-.rc-seg.is-mono button { font-family: var(--rh-f-mono, monospace); padding: 0 6px; }
+.rc-seg button[aria-pressed='true']::before { content: '▪ '; color: var(--rc-accent); }
+.rc-shell[data-optics='wandering'] .rc-seg button[aria-pressed='true'] {
+  background: #00d8ff;
+  color: #04070d;
+  font-weight: 700;
+}
+.rc-shell[data-optics='wandering'] .rc-seg button[aria-pressed='true']::before { color: #04070d; }
+.rc-seg.is-mono button { font-family: var(--rh-f-mono, monospace); font-size: 10px; padding: 0 6px; }
 .rc-seg.is-mono button[aria-pressed='true']::before { content: ''; }
-.rc-seg.is-mono button[aria-pressed='true'] { color: #c2f63a; background: #141213; }
 
 .rc-top-spacer { flex: 1; min-width: 4px; }
 .rc-transport { display: inline-flex; align-items: center; gap: 5px; }
@@ -197,18 +261,37 @@
 }
 .rc-btn:hover { background: var(--rc-glass-hover); border-color: var(--rc-ink); transform: translateY(-1px); }
 .rc-btn.is-solid { background: var(--rc-ink); color: var(--rc-bg); border-color: var(--rc-ink); }
-.rc-btn.is-orange { background: var(--rc-orange); border-color: var(--rc-orange); color: #141213; font-weight: 700; box-shadow: 0 0 14px rgba(255, 122, 26, 0.35); }
-.rc-btn.is-danger { background: var(--rc-danger); border-color: var(--rc-danger); color: #fff; font-weight: 700; box-shadow: 0 0 14px rgba(240, 72, 50, 0.35); }
+.rc-btn.is-orange {
+  background: var(--rc-accent);
+  border-color: var(--rc-accent);
+  color: #fbfaf7;
+  font-weight: 700;
+}
+.rc-shell[data-optics='wandering'] .rc-btn.is-orange {
+  background: #ffb300;
+  border-color: #ffb300;
+  color: #05080f;
+  box-shadow: 0 0 14px rgba(255, 179, 0, 0.38);
+}
+.rc-btn.is-danger {
+  background: var(--rc-danger);
+  border-color: var(--rc-danger);
+  color: #fff;
+  font-weight: 700;
+}
+.rc-shell[data-optics='wandering'] .rc-btn.is-danger {
+  box-shadow: 0 0 16px rgba(255, 42, 60, 0.45);
+}
 
-/* ── 顶部实时滚动遥测跑马灯（MEDUSA / Claude Fable 标志性实时感） ─── */
+/* ── 顶部实时滚动遥测跑马灯 ───────────────────────────────────────── */
 .rc-ticker {
   display: flex;
   align-items: center;
   overflow: hidden;
   border-bottom: 1px solid var(--rc-border-strong);
-  background: linear-gradient(90deg, var(--rc-orange-wash), var(--rc-bg-2) 18%, var(--rc-bg-2) 82%, var(--rc-danger-wash));
+  background: var(--rc-ticker-bg);
   font: 600 9.5px/1 var(--rh-f-mono, monospace);
-  color: var(--rc-ink-2);
+  color: var(--rc-ticker-ink);
   position: relative;
 }
 .rc-ticker-badge {
@@ -218,11 +301,15 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: var(--rc-orange);
-  color: #141213;
+  background: var(--rc-accent);
+  color: #fbfaf7;
   font-weight: 800;
-  letter-spacing: .08em;
+  letter-spacing: .09em;
   z-index: 2;
+}
+.rc-shell[data-optics='wandering'] .rc-ticker-badge {
+  background: repeating-linear-gradient(-45deg, #ffb300 0 6px, #e09900 6px 12px);
+  color: #04070d;
 }
 .rc-ticker-track {
   display: flex;
@@ -233,16 +320,17 @@
   animation: rc-marquee 26s linear infinite;
 }
 .rc-ticker-item { display: inline-flex; align-items: center; gap: 6px; }
-.rc-ticker-item b { color: var(--rc-ink); }
-.rc-ticker-item em { font-style: normal; color: var(--rc-orange); }
-.rc-ticker-item em.is-bad { color: var(--rc-danger); }
-.rc-ticker-item em.is-lime { color: var(--rc-lime); }
+.rc-ticker-item b { color: #ffffff; }
+.rc-ticker-item em { font-style: normal; color: var(--rc-accent-2); }
+.rc-ticker-item em.is-bad { color: #ff5b5b; }
+.rc-ticker-item em.is-lime { color: #7ef9ff; }
+.rc-shell[data-optics='rhine'] .rc-ticker-item em.is-lime { color: #8fe3b8; }
 
-/* ── 主操作台：左（实体 X-Ray 透视表 + 侧边流式图谱）+ 右（流体主台 + 底部 4 联专业仪表舱） ── */
+/* ── 主驾驶舱布局 ────────────────────────────────────────────────── */
 .rc-body {
   min-height: 0;
   display: grid;
-  grid-template-columns: 332px minmax(0, 1fr);
+  grid-template-columns: 330px minmax(0, 1fr);
 }
 
 /* ── 左侧：数据通透实体选择器 + 流式图谱推流 ──────────────────────── */
@@ -270,10 +358,9 @@
   color: var(--rc-ink);
   white-space: nowrap;
 }
-.rc-panel-head strong span { color: var(--rc-orange); margin-right: 5px; }
+.rc-panel-head strong span { color: var(--rc-accent); margin-right: 5px; }
 .rc-panel-head small { font: 600 9px/1 var(--rh-f-mono, monospace); color: var(--rc-ink-3); white-space: nowrap; }
 
-/* 实体透视表（点击任意航班 → 全管网所有工位瞬间切换透视该航班的真实数值！） */
 .rc-xray-table {
   border-bottom: 1px solid var(--rc-border-strong);
   padding: 6px 8px;
@@ -297,38 +384,22 @@
 }
 .rc-xray-row:hover { border-color: var(--rc-border-strong); background: var(--rc-glass-hover); }
 .rc-xray-row[aria-current='true'] {
-  border-color: var(--rc-orange);
-  background: var(--rc-orange-wash);
+  border-color: var(--rc-accent);
+  background: var(--rc-accent-wash);
   color: var(--rc-ink);
-  box-shadow: inset 3px 0 0 var(--rc-orange);
+  box-shadow: inset 3px 0 0 var(--rc-accent);
 }
 .rc-xray-row b { color: var(--rc-ink); }
 .rc-xray-row .is-bad { color: var(--rc-danger); font-weight: 700; }
 .rc-xray-row .is-ok { color: var(--rc-emerald); }
-.rc-xray-pill {
-  padding: 2px 4.5px;
-  font-size: 8.5px;
-  border: 1px solid var(--rc-border);
-  background: var(--rc-chip-bg);
-}
+.rc-xray-pill { padding: 2px 4.5px; font-size: 8.5px; border: 1px solid var(--rc-border); background: var(--rc-chip-bg); }
 .rc-xray-pill.is-fire { background: var(--rc-danger); border-color: var(--rc-danger); color: #fff; }
-.rc-xray-pill.is-suppr { background: #141213; border-color: rgba(194, 246, 58, 0.5); color: #c2f63a; }
-.rc-xray-pill.is-ok { color: var(--rc-emerald); border-color: rgba(16, 185, 129, 0.45); }
+.rc-xray-pill.is-suppr { background: var(--rc-ink); border-color: var(--rc-ink); color: var(--rc-bg); }
+.rc-shell[data-optics='wandering'] .rc-xray-pill.is-suppr { background: rgba(255, 179, 0, 0.16); border-color: #ffb300; color: #ffb300; }
+.rc-xray-pill.is-ok { color: var(--rc-emerald); border-color: var(--rc-emerald); }
 
-/* 流式图谱推流区 */
-.rc-feed-wrap {
-  min-height: 0;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.rc-feed-list {
-  min-height: 0;
-  overflow-y: auto;
-  padding: 8px 9px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
+.rc-feed-wrap { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.rc-feed-list { min-height: 0; overflow-y: auto; padding: 8px 9px 14px; display: flex; flex-direction: column; gap: 8px; }
 .rc-feed-card {
   position: relative;
   background: var(--rc-glass);
@@ -338,10 +409,13 @@
   flex-shrink: 0;
   animation: rc-feed-slide 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
+/* 流浪地球卡片右下切角军工造型 */
+.rc-shell[data-optics='wandering'] .rc-feed-card {
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
+}
 .rc-feed-card[data-latest] {
   background: var(--rc-glass-strong);
-  border-color: var(--rc-orange);
-  box-shadow: 0 6px 22px rgba(255, 122, 26, 0.18);
+  border-color: var(--rc-accent);
 }
 .rc-feed-card[data-latest]::before {
   content: '';
@@ -350,12 +424,12 @@
   right: 0;
   top: 0;
   height: 2px;
-  background: linear-gradient(90deg, transparent, var(--rc-orange), #c2f63a, transparent);
+  background: linear-gradient(90deg, transparent, var(--rc-accent), var(--rc-signal), transparent);
   animation: rc-scan-wipe 420ms linear both;
   z-index: 6;
   pointer-events: none;
 }
-.rc-feed-card[data-old] { opacity: 0.8; }
+.rc-feed-card[data-old] { opacity: 0.82; }
 .rc-feed-card[data-old]:hover { opacity: 1; }
 .rc-feed-head {
   display: flex;
@@ -366,9 +440,10 @@
   background: var(--rc-chip-bg);
   cursor: pointer;
 }
-.rc-feed-card[data-latest] .rc-feed-head { background: linear-gradient(90deg, var(--rc-orange-wash), transparent); }
+.rc-feed-card[data-latest] .rc-feed-head { background: linear-gradient(90deg, var(--rc-accent-wash), transparent); }
 .rc-feed-tag { padding: 2px 5px; background: var(--rc-ink); color: var(--rc-bg); font: 700 8px/1 var(--rh-f-mono, monospace); }
-.rc-feed-card[data-latest] .rc-feed-tag { background: var(--rc-orange); color: #141213; }
+.rc-feed-card[data-latest] .rc-feed-tag { background: var(--rc-accent); color: #fbfaf7; }
+.rc-shell[data-optics='wandering'] .rc-feed-card[data-latest] .rc-feed-tag { color: #04070d; }
 .rc-feed-card[data-alert] .rc-feed-tag { background: var(--rc-danger); color: #fff; }
 .rc-feed-head strong { flex: 1; font: 700 11px/1.2 var(--rh-f-ui, sans-serif); color: var(--rc-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rc-feed-time { font: 500 8.5px/1 var(--rh-f-mono, monospace); color: var(--rc-ink-3); }
@@ -377,12 +452,12 @@
   margin: 0;
   padding: 4px 7px;
   background: var(--rc-chip-bg);
-  border-left: 2.5px solid var(--rc-orange);
+  border-left: 2.5px solid var(--rc-accent);
   font: 500 10px/1.45 var(--rh-f-ui, sans-serif);
   color: var(--rc-ink-2);
 }
 
-/* ── 右侧主驾驶舱：二维流体管网 + 3D 球核（主视野） + 底部 4 联专业仪表舱 ── */
+/* ── 右侧主驾驶舱 ────────────────────────────────────────────────── */
 .rc-main {
   min-height: 0;
   min-width: 0;
@@ -421,68 +496,47 @@
   color: var(--rc-ink-3);
   z-index: 5;
 }
-.rc-xray-banner {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--rc-ink);
-}
-.rc-xray-banner b {
-  padding: 2px 6px;
-  background: var(--rc-orange);
-  color: #141213;
-  font-weight: 800;
-}
+.rc-xray-banner { display: inline-flex; align-items: center; gap: 6px; color: var(--rc-ink); }
+.rc-xray-banner b { padding: 2px 6px; background: var(--rc-accent); color: #fbfaf7; font-weight: 800; }
+.rc-shell[data-optics='wandering'] .rc-xray-banner b { color: #04070d; }
 .rc-ruler-legend { display: inline-flex; align-items: center; gap: 10px; }
 .rc-leg-item { display: inline-flex; align-items: center; gap: 4px; }
-.rc-leg-item i { display: inline-block; width: 12px; height: 2.5px; background: var(--rc-orange); }
-.rc-leg-item i.is-skip { background: repeating-linear-gradient(90deg, var(--rc-ink) 0 4px, transparent 4px 7px); }
+.rc-leg-item i { display: inline-block; width: 12px; height: 2.5px; background: var(--rc-accent); }
+.rc-leg-item i.is-skip { background: repeating-linear-gradient(90deg, var(--rc-signal) 0 4px, transparent 4px 7px); }
 .rc-leg-item i.is-jump { background: repeating-linear-gradient(90deg, var(--rc-danger) 0 5px, transparent 5px 8px); }
 .rc-leg-item i.is-tap { background: var(--rc-emerald); }
 
-.rc-stage {
-  position: absolute;
-  inset: 24px 0 0 0;
-  width: 100%;
-  height: calc(100% - 24px);
-  z-index: 2;
-}
+.rc-stage { position: absolute; inset: 24px 0 0 0; width: 100%; height: calc(100% - 24px); z-index: 2; }
 
-/* SVG 管网 + 3D 球核 + 跟随流体的数据实值标签 */
+/* ── SVG 管网层 ──────────────────────────────────────────────────── */
 .rc-pipes-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
-.rc-pipe-outer { fill: none; stroke: var(--rc-pipe-wall); stroke-width: 12; stroke-linecap: round; stroke-linejoin: round; }
-.rc-pipe-cavity { fill: none; stroke: var(--rc-pipe-glass); stroke-width: 8.5; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-outer { fill: none; stroke: var(--rc-pipe-wall); stroke-width: 11.5; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-cavity { fill: none; stroke: var(--rc-pipe-glass); stroke-width: 8; stroke-linecap: round; stroke-linejoin: round; }
 .rc-pipe-guide { fill: none; stroke: var(--rc-pipe-core); stroke-width: 1; stroke-dasharray: 2 5; stroke-linejoin: round; }
-.rc-pipe-hydrated { fill: none; stroke: rgba(255, 122, 26, 0.28); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
-.rc-pipe-bloom { fill: none; stroke: #ff7a1a; stroke-width: 11; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
-.rc-pipe-bloom.is-jump { stroke: #f04832; stroke-width: 12; }
-.rc-pipe-bloom.is-bypass { stroke: #10b981; stroke-width: 10; }
-.rc-pipe-bloom.is-skip { stroke: #c2f63a; stroke-width: 8; }
-.rc-pipe-liquid { fill: none; stroke: url(#rc-grad-orange); stroke-width: 4.8; stroke-linecap: round; stroke-linejoin: round; }
-.rc-pipe-liquid-core { fill: none; stroke: #fff7e0; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-hydrated { fill: none; stroke: var(--rc-hydrated); stroke-width: 4.6; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-bloom { fill: none; stroke: var(--rc-accent); stroke-width: 11; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
+.rc-pipe-bloom.is-jump { stroke: var(--rc-danger); stroke-width: 12; }
+.rc-pipe-bloom.is-bypass { stroke: var(--rc-emerald); stroke-width: 10; }
+.rc-pipe-bloom.is-skip { stroke: var(--rc-signal); stroke-width: 8; }
+.rc-pipe-liquid { fill: none; stroke: url(#rc-grad-main); stroke-width: 4.6; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-liquid-core { fill: none; stroke: #ffffff; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .rc-pipe-skip { fill: none; stroke: var(--rc-pipe-wall); stroke-width: 1.8; stroke-dasharray: 5 5; stroke-linejoin: round; }
-.rc-pipe-skip-liquid { fill: none; stroke: #c2f63a; stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round; }
-.rc-pipe-jump { fill: none; stroke: rgba(240, 72, 50, 0.28); stroke-width: 2; stroke-dasharray: 6 5; stroke-linejoin: round; }
-.rc-pipe-jump-liquid { fill: none; stroke: url(#rc-grad-red); stroke-width: 4.8; stroke-linecap: round; stroke-linejoin: round; }
-.rc-pipe-bypass { fill: none; stroke: rgba(16, 185, 129, 0.26); stroke-width: 2; stroke-dasharray: 4 4; stroke-linejoin: round; }
-.rc-pipe-bypass-liquid { fill: none; stroke: url(#rc-grad-emerald); stroke-width: 4.2; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-skip-liquid { fill: none; stroke: var(--rc-signal); stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-jump { fill: none; stroke: var(--rc-danger); stroke-opacity: 0.28; stroke-width: 2; stroke-dasharray: 6 5; stroke-linejoin: round; }
+.rc-pipe-jump-liquid { fill: none; stroke: url(#rc-grad-jump); stroke-width: 4.8; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-bypass { fill: none; stroke: var(--rc-emerald); stroke-opacity: 0.28; stroke-width: 2; stroke-dasharray: 4 4; stroke-linejoin: round; }
+.rc-pipe-bypass-liquid { fill: none; stroke: url(#rc-grad-bypass); stroke-width: 4.2; stroke-linecap: round; stroke-linejoin: round; }
 .rc-svg-label { font: 700 8.5px/1 var(--rh-f-mono, monospace); fill: var(--rc-ink-3); letter-spacing: .07em; }
 .rc-svg-label.is-jump { fill: var(--rc-danger); }
 .rc-svg-label.is-tap { fill: var(--rc-emerald); }
 .rc-prism-spin { transform-box: fill-box; transform-origin: center; animation: rc-slow-spin 16s linear infinite; }
+.rc-moss-spin { transform-box: fill-box; transform-origin: center; animation: rc-slow-spin 36s linear infinite; }
+.rc-moss-spin-rev { transform-box: fill-box; transform-origin: center; animation: rc-slow-spin 48s linear infinite reverse; }
 
-/* 跟随流体前沿的实时数据实值标签（数据通透核心！） */
-.rc-payload-tag rect {
-  fill: #141213;
-  stroke: #ff7a1a;
-  stroke-width: 1.2;
-}
-.rc-payload-tag text {
-  font: 700 8.5px/1 var(--rh-f-mono, monospace);
-  fill: #c2f63a;
-}
+.rc-payload-tag rect { fill: var(--rc-payload-bg); stroke: var(--rc-payload-border); stroke-width: 1.2; }
+.rc-payload-tag text { font: 700 8.5px/1 var(--rh-f-mono, monospace); fill: var(--rc-payload-ink); }
 
-/* ── 工位微型数据仪器卡（每个工位内嵌实时微图 + 选中实体的 X-Ray 实时数值！） ── */
+/* ── 工位反应仓（莱茵克制建筑方盒 vs 流浪地球切角战术 HUD） ──────── */
 .rc-station {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -490,13 +544,17 @@
   min-width: 170px;
   max-width: 218px;
   background: var(--rc-glass);
-  backdrop-filter: blur(16px) saturate(145%);
+  backdrop-filter: blur(14px);
   border: 1px solid var(--rc-border-strong);
   padding: 7px 9px 6px;
   box-shadow: var(--rc-shadow), inset 0 1px 0 var(--rc-rim);
   z-index: 6;
   cursor: pointer;
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms, box-shadow 200ms;
+}
+/* 流浪地球军工 45° 切角 HUD 轮廓 */
+.rc-shell[data-optics='wandering'] .rc-station {
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
 }
 .rc-station::before,
 .rc-station::after {
@@ -509,21 +567,25 @@
 }
 .rc-station::before { top: -1px; left: -1px; border-top: 2px solid var(--rc-ink); border-left: 2px solid var(--rc-ink); }
 .rc-station::after { bottom: -1px; right: -1px; border-bottom: 2px solid var(--rc-ink); border-right: 2px solid var(--rc-ink); }
+.rc-shell[data-optics='wandering'] .rc-station::before { border-color: #00d8ff; }
+.rc-shell[data-optics='wandering'] .rc-station::after { border-color: #ffb300; }
+
 .rc-station:hover { transform: translate(-50%, calc(-50% - 2px)); background: var(--rc-glass-hover); z-index: 12; }
 .rc-station[data-computing='true'] {
   background: var(--rc-glass-strong);
-  border-color: var(--rc-orange);
+  border-color: var(--rc-accent);
   box-shadow: var(--rc-shadow-active);
   transform: translate(-50%, calc(-50% - 2px));
   z-index: 16;
 }
 .rc-station[data-computing='true']::before,
-.rc-station[data-computing='true']::after { border-color: var(--rc-orange); width: 10px; height: 10px; }
-.rc-station[data-alert] { border-color: rgba(240, 72, 50, 0.58); }
+.rc-station[data-computing='true']::after { border-color: var(--rc-accent); width: 10px; height: 10px; }
+.rc-station[data-alert] { border-color: rgba(196, 54, 37, 0.52); }
+.rc-shell[data-optics='wandering'] .rc-station[data-alert] { border-color: rgba(255, 42, 60, 0.72); }
 .rc-station[data-alert]::before,
 .rc-station[data-alert]::after { border-color: var(--rc-danger); }
 .rc-station[data-tap-vault] { width: 15.8%; min-width: 144px; max-width: 172px; border-style: dashed; }
-.rc-station[data-tap-vault][data-open] { border-style: solid; border-color: rgba(16, 185, 129, 0.65); }
+.rc-station[data-tap-vault][data-open] { border-style: solid; border-color: var(--rc-emerald); }
 .rc-station[data-tap-vault][data-open]::before,
 .rc-station[data-tap-vault][data-open]::after { border-color: var(--rc-emerald); }
 
@@ -532,26 +594,27 @@
   position: absolute;
   inset: 0 auto 0 0;
   width: 0%;
-  background: linear-gradient(90deg, rgba(255, 122, 26, 0.04), rgba(255, 122, 26, 0.22) 85%, rgba(194, 246, 58, 0.36));
-  border-right: 1.5px solid var(--rc-orange);
+  background: linear-gradient(90deg, transparent, var(--rc-accent-wash) 85%, var(--rc-signal-wash));
+  border-right: 1.5px solid var(--rc-accent);
   opacity: 0;
 }
 .rc-station[data-computing='true'] .rc-chamber-fill { opacity: 1; }
 .rc-compute-bar { position: absolute; left: 0; right: 0; top: 0; height: 2px; overflow: hidden; z-index: 2; }
-.rc-compute-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--rc-orange), #c2f63a); }
-.rc-ripple { position: absolute; inset: -5px; border: 1.5px solid var(--rc-orange); opacity: 0; pointer-events: none; }
+.rc-compute-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--rc-accent), var(--rc-signal)); }
+.rc-ripple { position: absolute; inset: -5px; border: 1.5px solid var(--rc-accent); opacity: 0; pointer-events: none; }
 .rc-station[data-computing='true'] .rc-ripple { animation: rc-ripple-out 560ms ease-out both; }
 
 .rc-st-content { position: relative; z-index: 1; display: grid; gap: 4px; }
 .rc-st-head { display: flex; align-items: center; gap: 5px; }
 .rc-st-no { background: var(--rc-ink); color: var(--rc-bg); font: 700 9px/1 var(--rh-f-mono, monospace); padding: 2px 4.5px; }
-.rc-station[data-computing='true'] .rc-st-no { background: var(--rc-orange); color: #141213; }
-.rc-station[data-alert] .rc-st-no { background: var(--rc-danger); color: #fff; }
-.rc-station[data-tap-vault][data-open] .rc-st-no { background: var(--rc-emerald); color: #fff; }
+.rc-shell[data-optics='wandering'] .rc-st-no { background: rgba(0, 216, 255, 0.16); color: #7ef9ff; border: 1px solid rgba(0, 216, 255, 0.5); }
+.rc-station[data-computing='true'] .rc-st-no { background: var(--rc-accent); color: #fbfaf7; border-color: var(--rc-accent); }
+.rc-shell[data-optics='wandering'] .rc-station[data-computing='true'] .rc-st-no { color: #04070d; }
+.rc-station[data-alert] .rc-st-no { background: var(--rc-danger); color: #fff; border-color: var(--rc-danger); }
+.rc-station[data-tap-vault][data-open] .rc-st-no { background: var(--rc-emerald); color: #fff; border-color: var(--rc-emerald); }
 .rc-st-title { flex: 1; min-width: 0; font: 700 11px/1.15 var(--rh-f-ui, sans-serif); color: var(--rc-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rc-st-kind { font: 600 7.5px/1 var(--rh-f-mono, monospace); padding: 1.5px 4px; border: 1px solid var(--rc-border); color: var(--rc-ink-3); }
 
-/* 节点内嵌 X-Ray 透视数据行（一眼看透该航班在当前节点的真实运算态！） */
 .rc-st-xray {
   display: flex;
   align-items: center;
@@ -563,21 +626,16 @@
   font: 600 9.5px/1.1 var(--rh-f-mono, monospace);
   color: var(--rc-ink-2);
 }
-.rc-st-xray b { color: var(--rc-lime); font-weight: 700; }
+.rc-st-xray b { color: var(--rc-emerald); font-weight: 700; }
 .rc-st-xray b.is-bad { color: var(--rc-danger); }
-.rc-st-xray b.is-orange { color: var(--rc-orange); }
+.rc-st-xray b.is-orange { color: var(--rc-accent); }
 
-/* 节点内嵌微型数据条（比例条 / 频谱 / 投票灯） */
-.rc-st-viz {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
+.rc-st-viz { display: flex; align-items: center; gap: 5px; }
 .rc-mini-bars { flex: 1; display: flex; gap: 2px; height: 8px; align-items: end; }
 .rc-mini-bars i { flex: 1; background: var(--rc-ink-4); display: block; }
-.rc-mini-bars i.is-orange { background: var(--rc-orange); }
+.rc-mini-bars i.is-orange { background: var(--rc-accent); }
 .rc-mini-bars i.is-bad { background: var(--rc-danger); }
-.rc-mini-bars i.is-lime { background: #c2f63a; }
+.rc-mini-bars i.is-lime { background: var(--rc-emerald); }
 .rc-st-badge {
   padding: 1.5px 4.5px;
   border: 1px solid var(--rc-border);
@@ -586,12 +644,13 @@
   font: 600 8.5px/1 var(--rh-f-mono, monospace);
   white-space: nowrap;
 }
-.rc-station[data-computing='true'] .rc-st-badge { background: var(--rc-orange); border-color: var(--rc-orange); color: #141213; }
+.rc-station[data-computing='true'] .rc-st-badge { background: var(--rc-accent); border-color: var(--rc-accent); color: #fbfaf7; }
+.rc-shell[data-optics='wandering'] .rc-station[data-computing='true'] .rc-st-badge { color: #04070d; }
 
-/* ── 底部 4 联专业仪表舱（MEDUSA 风险雷达 + Kalman 扇形带 + 实时日志 + 交互门禁） ── */
+/* ── 底部 4 联专业仪表舱 ──────────────────────────────────────────── */
 .rc-cockpit {
   display: grid;
-  grid-template-columns: 1.02fr 1.32fr 1.18fr 1.05fr;
+  grid-template-columns: 1.05fr 1.32fr 1.18fr 1.02fr;
   border-top: 1px solid var(--rc-border-strong);
   background: var(--rc-glass-strong);
   z-index: 10;
@@ -618,22 +677,11 @@
   color: var(--rc-ink-3);
 }
 .rc-mod-h b { color: var(--rc-ink); }
-.rc-mod-h em { font-style: normal; color: var(--rc-orange); }
+.rc-mod-h em { font-style: normal; color: var(--rc-accent); }
 .rc-mod-h em.is-bad { color: var(--rc-danger); }
 
-.rc-radar-wrap {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  min-height: 0;
-}
-.rc-radar-list {
-  display: grid;
-  gap: 4px;
-  font: 600 9px/1.1 var(--rh-f-mono, monospace);
-  color: var(--rc-ink-3);
-}
+.rc-radar-wrap { display: grid; grid-template-columns: 112px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 0; }
+.rc-radar-list { display: grid; gap: 3px; font: 600 8.8px/1.1 var(--rh-f-mono, monospace); color: var(--rc-ink-3); }
 .rc-radar-list div { display: flex; justify-content: space-between; gap: 4px; }
 .rc-radar-list b { color: var(--rc-ink); }
 .rc-radar-list b.is-bad { color: var(--rc-danger); }
@@ -661,22 +709,13 @@
   text-overflow: ellipsis;
 }
 .rc-log-line time { color: var(--rc-ink-4); }
-.rc-log-line b { color: var(--rc-orange); }
+.rc-log-line b { color: var(--rc-accent); }
 .rc-log-line[data-sev='bad'] b,
 .rc-log-line[data-sev='bad'] span { color: var(--rc-danger); }
 .rc-log-line[data-sev='ok'] b { color: var(--rc-emerald); }
 
-.rc-ctrl-box {
-  display: grid;
-  align-content: space-between;
-  gap: 6px;
-}
-.rc-ring-row {
-  display: grid;
-  grid-template-columns: 62px minmax(0, 1fr);
-  align-items: center;
-  gap: 9px;
-}
+.rc-ctrl-box { display: grid; align-content: space-between; gap: 6px; }
+.rc-ring-row { display: grid; grid-template-columns: 62px minmax(0, 1fr); align-items: center; gap: 9px; }
 .rc-ring-kpi { display: grid; gap: 3px; font: 600 9.5px/1.2 var(--rh-f-mono, monospace); color: var(--rc-ink-3); }
 .rc-ring-kpi strong { font: 800 13px/1 var(--rh-f-display, 'Archivo', sans-serif); color: var(--rc-ink); }
 .rc-ring-kpi em { font-style: normal; color: var(--rc-emerald); }
@@ -687,7 +726,7 @@
   position: absolute;
   inset: 24px 0 0 0;
   z-index: 45;
-  background: rgba(8, 9, 12, 0.45);
+  background: rgba(8, 10, 16, 0.48);
   backdrop-filter: blur(6px);
   display: grid;
   place-items: center;
@@ -698,12 +737,16 @@
   background: var(--rc-glass-strong);
   backdrop-filter: blur(24px);
   border: 2px solid var(--rc-danger);
-  box-shadow: 0 24px 64px rgba(240, 72, 50, 0.34);
+  box-shadow: 0 24px 64px rgba(214, 64, 43, 0.34);
   overflow: hidden;
 }
 .rc-em-stripe { height: 6px; background: repeating-linear-gradient(-45deg, var(--rc-danger) 0 10px, #141213 10px 20px); }
+.rc-shell[data-optics='wandering'] .rc-em-stripe {
+  height: 8px;
+  background: repeating-linear-gradient(-45deg, #ffb300 0 10px, #04070d 10px 20px);
+}
 .rc-em-head { display: flex; align-items: center; gap: 9px; padding: 9px 14px; background: var(--rc-danger); color: #fff; }
-.rc-em-badge { padding: 3px 6px; background: #141213; color: #c2f63a; font: 700 9.5px/1 var(--rh-f-mono, monospace); }
+.rc-em-badge { padding: 3px 6px; background: #141213; color: #ffb300; font: 700 9.5px/1 var(--rh-f-mono, monospace); }
 .rc-em-head strong { flex: 1; font: 800 13px/1.2 var(--rh-f-display, 'Archivo', sans-serif); }
 .rc-em-body { padding: 13px 15px; display: grid; gap: 10px; }
 .rc-em-summary { margin: 0; padding: 7px 10px; background: var(--rc-danger-wash); border-left: 3px solid var(--rc-danger); font-size: 11.5px; line-height: 1.5; color: var(--rc-ink); }
@@ -714,7 +757,7 @@
 .rc-chart-svg { width: 100%; display: block; }
 .rc-tree-node { fill: var(--rc-glass-strong); stroke: var(--rc-border-strong); stroke-width: 1.2; }
 .rc-tree-node.is-root { fill: var(--rc-ink); stroke: var(--rc-ink); }
-.rc-tree-node.is-hot { fill: var(--rc-orange-wash); stroke: var(--rc-orange); stroke-width: 1.4; }
+.rc-tree-node.is-hot { fill: var(--rc-accent-wash); stroke: var(--rc-accent); stroke-width: 1.4; }
 .rc-tree-node.is-bad { fill: var(--rc-danger-wash); stroke: var(--rc-danger); stroke-width: 1.4; }
 .rc-tree-txt { font: 600 9px/1 var(--rh-f-mono, monospace); fill: var(--rc-ink); }
 .rc-tree-txt.is-inv { fill: var(--rc-bg); }
@@ -723,7 +766,7 @@
 .rc-xray-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .rc-xray-chip { padding: 2.5px 5px; border: 1px solid var(--rc-border-strong); background: var(--rc-glass); color: var(--rc-ink); font: 600 9px/1.1 var(--rh-f-mono, monospace); }
 .rc-xray-chip.is-bad { background: var(--rc-danger); border-color: var(--rc-danger); color: #fff; }
-.rc-xray-arr { font: 700 9px/1 var(--rh-f-mono, monospace); color: var(--rc-orange); }
+.rc-xray-arr { font: 700 9px/1 var(--rh-f-mono, monospace); color: var(--rc-accent); }
 
 .rc-vote-table { display: grid; gap: 4px; }
 .rc-vote-row { display: grid; grid-template-columns: 58px 1fr auto; align-items: center; gap: 5px; font: 600 9px/1 var(--rh-f-mono, monospace); color: var(--rc-ink); }
@@ -731,17 +774,18 @@
 .rc-vote-slot { padding: 3px 2px; text-align: center; border: 1px solid var(--rc-border); background: var(--rc-glass); font-size: 8.5px; color: var(--rc-ink-3); }
 .rc-vote-slot.is-hit { background: var(--rc-danger); border-color: var(--rc-danger); color: #fff; }
 .rc-vote-slot.is-ok { background: #141213; color: #c2f63a; border-color: rgba(194, 246, 58, 0.45); }
+.rc-shell[data-optics='wandering'] .rc-vote-slot.is-ok { background: rgba(0, 216, 255, 0.14); color: #7ef9ff; border-color: rgba(0, 216, 255, 0.45); }
 .rc-vote-res { padding: 2px 4px; border: 1px solid var(--rc-border-strong); font-size: 8px; }
 .rc-vote-res.is-fire { background: var(--rc-danger); color: #fff; border-color: var(--rc-danger); }
 .rc-vote-res.is-ok { background: var(--rc-chip-bg); color: var(--rc-ink-2); }
 
-.rc-valve-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border: 1px solid var(--rc-orange); background: var(--rc-orange-wash); }
+.rc-valve-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border: 1px solid var(--rc-accent); background: var(--rc-accent-wash); }
 .rc-valve-bar.is-open { background: var(--rc-emerald-wash); border-color: var(--rc-emerald); }
 .rc-valve-bar span { font: 600 9.5px/1.2 var(--rh-f-mono, monospace); color: var(--rc-ink); }
 
 .rc-knob-box { display: grid; gap: 5px; padding: 6px 8px; border: 1px solid var(--rc-border-strong); background: var(--rc-chart-bg); }
 .rc-knob-row { display: flex; align-items: center; gap: 7px; font: 600 10px/1 var(--rh-f-mono, monospace); color: var(--rc-ink); }
-.rc-knob-row input[type='range'] { flex: 1; accent-color: var(--rc-orange); }
+.rc-knob-row input[type='range'] { flex: 1; accent-color: var(--rc-accent); }
 .rc-knob-res { display: flex; justify-content: space-between; font: 600 9.5px/1 var(--rh-f-mono, monospace); color: var(--rc-ink-3); }
 .rc-knob-res b { color: var(--rc-ink); }
 .rc-knob-res em { font-style: normal; color: var(--rc-danger); }
@@ -759,6 +803,7 @@
   color: var(--rc-ink-3);
 }
 .rc-statusbar b { margin-left: auto; color: var(--rc-ink); letter-spacing: .1em; }
+.rc-shell[data-optics='wandering'] .rc-statusbar b { color: #00d8ff; }
 
 @keyframes rc-blink { 50% { opacity: 0.25; } }
 @keyframes rc-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }

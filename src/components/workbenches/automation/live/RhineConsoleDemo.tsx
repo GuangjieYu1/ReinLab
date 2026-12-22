@@ -361,8 +361,8 @@ function ChartBody({
   if (node.chartKind === 'waterfall') {
     const bars = [
       { label: '入站', val: '39', y: 14, h: 66, fill: 'var(--rc-ink)' },
-      { label: '去重', val: '-2', y: 14, h: 12, fill: '#ff7a1a' },
-      { label: '缺键', val: '-1', y: 26, h: 8, fill: '#f04832' },
+      { label: '去重', val: '-2', y: 14, h: 12, fill: 'var(--rc-accent)' },
+      { label: '缺键', val: '-1', y: 26, h: 8, fill: 'var(--rc-danger)' },
       { label: '有效', val: '36', y: 22, h: 58, fill: 'var(--rc-ink)', accent: true },
     ];
     return (
@@ -374,7 +374,7 @@ function ChartBody({
             return (
               <g key={b.label}>
                 <rect x={x} y={b.y} width="48" height={b.h} fill={b.fill} stroke="var(--rc-border-strong)" />
-                {b.accent && <rect x={x} y={b.y} width="48" height="4" fill="#c2f63a" />}
+                {b.accent && <rect x={x} y={b.y} width="48" height="4" fill="var(--rc-signal)" />}
                 <text x={x + 24} y={b.y - 4} textAnchor="middle" className="rc-tree-txt">{b.val}</text>
                 <text x={x + 24} y="92" textAnchor="middle" className="rc-tree-sub">{b.label}</text>
               </g>
@@ -390,11 +390,11 @@ function ChartBody({
         <svg className="rc-chart-svg" viewBox="0 0 320 98">
           <polygon points="24,46 80,40 136,44 192,36 248,42 304,40 304,76 248,78 192,74 136,77 80,75 24,78" fill="var(--rc-chip-bg)" />
           <polyline points="24,62 80,58 136,60 192,55 248,59 304,58" fill="none" stroke="var(--rc-ink-3)" strokeDasharray="4 3" />
-          <polyline points="24,64 80,54 136,50 192,18 248,52 288,12 304,44" fill="none" stroke="#ff7a1a" strokeWidth="2.2" />
-          <circle cx="192" cy="18" r="3.8" fill="#f04832" />
-          <text x="192" y="11" textAnchor="middle" className="rc-tree-txt" fill="#f04832">CA1301 42m</text>
-          <circle cx="288" cy="12" r="3.8" fill="#f04832" />
-          <text x="278" y="8" textAnchor="middle" className="rc-tree-txt" fill="#f04832">MU9802 46m</text>
+          <polyline points="24,64 80,54 136,50 192,18 248,52 288,12 304,44" fill="none" stroke="var(--rc-accent)" strokeWidth="2.2" />
+          <circle cx="192" cy="18" r="3.8" fill="var(--rc-danger)" />
+          <text x="192" y="11" textAnchor="middle" className="rc-tree-txt" fill="var(--rc-danger)">CA1301 42m</text>
+          <circle cx="288" cy="12" r="3.8" fill="var(--rc-danger)" />
+          <text x="278" y="8" textAnchor="middle" className="rc-tree-txt" fill="var(--rc-danger)">MU9802 46m</text>
         </svg>
       </div>
     );
@@ -411,9 +411,9 @@ function ChartBody({
         <svg className="rc-chart-svg" viewBox="0 0 320 66">
           <line x1="10" y1="56" x2="310" y2="56" stroke="var(--rc-border-strong)" />
           {bins.map((v, i) => (
-            <rect key={i} x={18 + i * 32} y={56 - v * 4.5} width="24" height={v * 4.5} fill={i >= 6 ? '#f04832' : i >= 4 ? '#ff7a1a' : 'var(--rc-ink)'} />
+            <rect key={i} x={18 + i * 32} y={56 - v * 4.5} width="24" height={v * 4.5} fill={i >= 6 ? 'var(--rc-danger)' : i >= 4 ? 'var(--rc-accent)' : 'var(--rc-ink)'} />
           ))}
-          <line x1="205" y1="4" x2="205" y2="58" stroke="#f04832" strokeWidth="1.5" strokeDasharray="3 2" />
+          <line x1="205" y1="4" x2="205" y2="58" stroke="var(--rc-danger)" strokeWidth="1.5" strokeDasharray="3 2" />
         </svg>
       </div>
     );
@@ -427,10 +427,10 @@ function ChartBody({
           <text x="160" y="14" textAnchor="middle" className="rc-tree-txt is-inv">A+B 汇流方差 100%</text>
           <rect x="10" y="46" width="92" height="46" className="rc-tree-node is-bad" />
           <text x="56" y="60" textAnchor="middle" className="rc-tree-txt">PVG 流控</text>
-          <text x="56" y="79" textAnchor="middle" fontWeight="800" fontSize="14" fill="#f04832">52%</text>
+          <text x="56" y="79" textAnchor="middle" fontWeight="800" fontSize="14" fill="var(--rc-danger)">52%</text>
           <rect x="114" y="46" width="92" height="46" className="rc-tree-node is-hot" />
           <text x="160" y="60" textAnchor="middle" className="rc-tree-txt">CAN 雷雨</text>
-          <text x="160" y="79" textAnchor="middle" fontWeight="800" fontSize="14" fill="#ff7a1a">26%</text>
+          <text x="160" y="79" textAnchor="middle" fontWeight="800" fontSize="14" fill="var(--rc-accent)">26%</text>
           <rect x="218" y="46" width="92" height="46" className="rc-tree-node" />
           <text x="264" y="60" textAnchor="middle" className="rc-tree-txt">常规波动</text>
           <text x="264" y="79" textAnchor="middle" fontWeight="800" fontSize="14" fill="var(--rc-ink-2)">22%</text>
@@ -491,7 +491,14 @@ function ChartBody({
 
 export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineConsoleDemoProps) {
   const [scenario, setScenario] = useState<ScenarioId>('aviation');
-  const [optics, setOptics] = useState<'darkroom' | 'crystal'>('darkroom');
+  const [optics, setOptics] = useState<'rhine' | 'wandering'>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('skin') === 'wandering' ? 'wandering' : 'rhine';
+    } catch {
+      return 'rhine';
+    }
+  });
+  const isWandering = optics === 'wandering';
   const [selectedEntityId, setSelectedEntityId] = useState<string>('MU9802');
   const [playing, setPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<number>(1);
@@ -646,7 +653,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
           liqEl.style.strokeDasharray = `${segLen} ${totalLen + 20}`;
           liqEl.style.strokeDashoffset = `${offset}`;
           if (bloomEl) {
-            bloomEl.style.opacity = '0.56';
+            bloomEl.style.opacity = isWandering ? '0.66' : '0.20';
             bloomEl.style.strokeDasharray = `${segLen} ${totalLen + 20}`;
             bloomEl.style.strokeDashoffset = `${offset}`;
           }
@@ -812,7 +819,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
 
     rafId = window.requestAnimationFrame(step);
     return () => window.cancelAnimationFrame(rafId);
-  }, [reduced, pushToFeed, appendLog]);
+  }, [reduced, pushToFeed, appendLog, isWandering]);
 
   const fpCount = threshold <= 32 ? 1 : 0;
   const tpCount = threshold <= 41 ? 2 : 1;
@@ -827,15 +834,17 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
           {chrome.back}
           {chrome.logo}
           <div className="rc-brand-tag">
-            <b>AUTO · COCKPIT</b>
-            <small>RHINE LAB X-RAY</small>
+            <b>{isWandering ? 'UEG · MOSS 550W' : 'AUTO · RHINE'}</b>
+            <small>{isWandering ? 'PLANETARY NAV HUD' : 'RHINE LAB INSTRUMENT'}</small>
           </div>
         </div>
         <div className="rc-chrome-slot">{chrome.file}</div>
 
         <span className="rc-serial" data-emergency={emergencyOpen || undefined}>
           <i />
-          {emergencyOpen ? 'EMERGENCY · FIRING' : `WAVE #${batchNo} · ${NODES[activeNodeId].no}`}
+          {emergencyOpen
+            ? (isWandering ? 'RED ALERT · MOSS' : 'EMERGENCY · FIRING')
+            : (isWandering ? `UEG-550W · ${NODES[activeNodeId].no}` : `RL-W${batchNo} · ${NODES[activeNodeId].no}`)}
         </span>
 
         <div className="rc-seg" role="group" aria-label="演示管网">
@@ -843,9 +852,9 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
           <button type="button" aria-pressed={scenario === 'radar'} onClick={() => setScenario('radar')}>空域雷达</button>
         </div>
 
-        <div className="rc-seg" role="group" aria-label="光学材质模式">
-          <button type="button" aria-pressed={optics === 'darkroom'} onClick={() => setOptics('darkroom')}>暗室</button>
-          <button type="button" aria-pressed={optics === 'crystal'} onClick={() => setOptics('crystal')}>晶体</button>
+        <div className="rc-seg" role="group" aria-label="视觉主题风格">
+          <button type="button" aria-pressed={optics === 'rhine'} onClick={() => setOptics('rhine')}>莱茵生命</button>
+          <button type="button" aria-pressed={optics === 'wandering'} onClick={() => setOptics('wandering')}>流浪地球</button>
         </div>
 
         <div className="rc-top-spacer" />
@@ -867,9 +876,9 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
         </div>
       </header>
 
-      {/* 实时滚动遥测跑马灯（MEDUSA / Claude Fable 标志性数据通透带） */}
+      {/* 实时滚动遥测跑马灯 */}
       <div className="rc-ticker" aria-label="实时遥测跑马灯">
-        <span className="rc-ticker-badge">● LIVE FEED</span>
+        <span className="rc-ticker-badge">{isWandering ? '/// UEG 550W LIVE' : '▪ RHINE TELEMETRY'}</span>
         <div className="rc-ticker-track">
           {[0, 1].map(dup => (
             <div key={dup} style={{ display: 'inline-flex', gap: 24 }}>
@@ -969,60 +978,87 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               <svg className="rc-pipes-svg" viewBox="0 0 1120 600" preserveAspectRatio="none">
                 <defs>
                   <filter id="rc-bloom" x="-25%" y="-25%" width="150%" height="150%">
-                    <feGaussianBlur stdDeviation="5" />
+                    <feGaussianBlur stdDeviation={isWandering ? '5.5' : '3'} />
                   </filter>
                   <filter id="rc-aura-blur" x="-60%" y="-60%" width="220%" height="220%">
                     <feGaussianBlur stdDeviation="36" />
                   </filter>
-                  <linearGradient id="rc-grad-orange" x1="0%" y1="0%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#ff5500" />
-                    <stop offset="55%" stopColor="#ff7a1a" />
-                    <stop offset="100%" stopColor="#ffcb47" />
+                  <linearGradient id="rc-grad-main" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor={isWandering ? '#0066ff' : '#c74c0c'} />
+                    <stop offset="55%" stopColor={isWandering ? '#00d8ff' : '#e06014'} />
+                    <stop offset="100%" stopColor={isWandering ? '#a8fbff' : '#f59c42'} />
                   </linearGradient>
-                  <linearGradient id="rc-grad-red" x1="0%" y1="0%" x2="0%" y2="100%">
-                    <stop offset="0%" stopColor="#ff7a1a" />
-                    <stop offset="60%" stopColor="#f04832" />
-                    <stop offset="100%" stopColor="#ff2e4c" />
+                  <linearGradient id="rc-grad-jump" x1="0%" y1="0%" x2="0%" y2="100%">
+                    <stop offset="0%" stopColor={isWandering ? '#ffb300' : '#e06014'} />
+                    <stop offset="60%" stopColor={isWandering ? '#ff2a3c' : '#c43625'} />
+                    <stop offset="100%" stopColor={isWandering ? '#ff0033' : '#a82214'} />
                   </linearGradient>
-                  <linearGradient id="rc-grad-emerald" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#059669" />
-                    <stop offset="100%" stopColor="#c2f63a" />
+                  <linearGradient id="rc-grad-bypass" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor={isWandering ? '#00e5a0' : '#2b7a57'} />
+                    <stop offset="100%" stopColor={isWandering ? '#00d8ff' : '#58a882'} />
                   </linearGradient>
                 </defs>
 
                 {/* 跟随流体前沿滑行的地面光晕 */}
-                <circle ref={spotAuraRef} cx="134" cy="86" r="90" fill="rgba(255, 122, 26, 0.24)" filter="url(#rc-aura-blur)" style={{ opacity: 0 }} />
+                <circle
+                  ref={spotAuraRef}
+                  cx="134"
+                  cy="86"
+                  r="90"
+                  fill={isWandering ? 'rgba(0, 216, 255, 0.24)' : 'rgba(224, 96, 20, 0.11)'}
+                  filter="url(#rc-aura-blur)"
+                  style={{ opacity: 0 }}
+                />
 
-                {/* 中心 3D 旋转莱茵数据球核（Claude Fable 灵感 × 莱茵生命几何！） */}
-                <g aria-label="3D 莱茵数据核心球">
-                  <circle cx="618" cy="412" r="88" fill="none" stroke="rgba(255, 122, 26, 0.16)" strokeWidth="1" strokeDasharray="4 8" />
-                  <circle cx="618" cy="412" r="72" fill="rgba(255, 122, 26, 0.04)" stroke="rgba(241, 239, 233, 0.12)" strokeWidth="1" />
-                  {/* 极细光导引线连接球核与上下 4 个中枢工位 */}
-                  <line x1="618" y1="340" x2="850" y2="300" stroke="rgba(255, 122, 26, 0.16)" strokeDasharray="2 4" />
-                  <line x1="618" y1="340" x2="380" y2="300" stroke="rgba(255, 122, 26, 0.16)" strokeDasharray="2 4" />
-                  <line x1="618" y1="484" x2="314" y2="524" stroke="rgba(194, 246, 58, 0.18)" strokeDasharray="2 4" />
-                  <line x1="618" y1="484" x2="896" y2="524" stroke="rgba(240, 72, 50, 0.22)" strokeDasharray="2 4" />
-                  {/* 3D 球面晶格连线 */}
+                {/* 中心 3D 旋转数据球核：莱茵克制星仪线框 vs 流浪地球 MOSS 猩红光眼 + 方位刻度环！ */}
+                <g aria-label="3D 数据核心球">
+                  {/* 外围方位刻度环 */}
+                  <g transform="translate(618, 412)">
+                    <circle r="92" fill="none" stroke={isWandering ? 'rgba(0, 216, 255, 0.24)' : 'rgba(23, 21, 20, 0.12)'} strokeWidth="1" strokeDasharray={isWandering ? '8 6 2 6' : '3 7'} className="rc-moss-spin" />
+                    <circle r="76" fill={isWandering ? 'rgba(0, 216, 255, 0.045)' : 'rgba(23, 21, 20, 0.02)'} stroke={isWandering ? 'rgba(255, 179, 0, 0.28)' : 'rgba(23, 21, 20, 0.16)'} strokeWidth="1" strokeDasharray={isWandering ? '22 12' : 'none'} className="rc-moss-spin-rev" />
+                    {isWandering && (
+                      <>
+                        {/* 流浪地球 550W MOSS 标志性中心猩红光瞳！ */}
+                        <circle r="19" fill="rgba(255, 42, 60, 0.14)" stroke="#ff2a3c" strokeWidth="1.2" />
+                        <circle r="9" fill="#ff2a3c" opacity="0.88" />
+                        <circle r="3.5" fill="#fff0f2" />
+                        <text x="0" y="-98" textAnchor="middle" fontSize="8" fill="#00d8ff" fontFamily="IBM Plex Mono, monospace" letterSpacing="1.5">000° N · 550W</text>
+                        <text x="104" y="3" textAnchor="start" fontSize="8" fill="#ffb300" fontFamily="IBM Plex Mono, monospace">090°</text>
+                        <text x="-104" y="3" textAnchor="end" fontSize="8" fill="#ffb300" fontFamily="IBM Plex Mono, monospace">270°</text>
+                      </>
+                    )}
+                  </g>
+                  <line x1="618" y1="340" x2="850" y2="300" stroke={isWandering ? 'rgba(0, 216, 255, 0.20)' : 'rgba(23, 21, 20, 0.12)'} strokeDasharray="2 4" />
+                  <line x1="618" y1="340" x2="380" y2="300" stroke={isWandering ? 'rgba(0, 216, 255, 0.20)' : 'rgba(23, 21, 20, 0.12)'} strokeDasharray="2 4" />
+                  <line x1="618" y1="484" x2="314" y2="524" stroke={isWandering ? 'rgba(255, 179, 0, 0.22)' : 'rgba(23, 21, 20, 0.12)'} strokeDasharray="2 4" />
+                  <line x1="618" y1="484" x2="896" y2="524" stroke={isWandering ? 'rgba(255, 42, 60, 0.26)' : 'rgba(196, 54, 37, 0.18)'} strokeDasharray="2 4" />
                   {SPHERE_EDGES.map((_, idx) => (
                     <line
                       key={`se-${idx}`}
                       ref={el => { sphereEdgeRefs.current[idx] = el; }}
                       x1="618" y1="412" x2="618" y2="412"
-                      stroke="#ff7a1a"
-                      strokeWidth="0.9"
+                      stroke={isWandering ? '#00d8ff' : '#3d3936'}
+                      strokeWidth={isWandering ? '0.95' : '0.75'}
                     />
                   ))}
-                  {/* 3D 球面实时实体粒子（2 颗红灯异常粒子 + 橙绿遥测粒子） */}
                   {SPHERE_PTS.map((p, idx) => (
                     <circle
                       key={`sp-${idx}`}
                       ref={el => { sphereNodeRefs.current[idx] = el; }}
                       cx="618" cy="412" r="2.5"
-                      fill={p.hot === 'bad' ? '#f04832' : p.hot === 'orange' ? '#ff7a1a' : p.hot === 'lime' ? '#c2f63a' : '#9a9690'}
+                      fill={
+                        p.hot === 'bad'
+                          ? (isWandering ? '#ff2a3c' : '#c43625')
+                          : p.hot === 'orange'
+                            ? (isWandering ? '#ffb300' : '#e06014')
+                            : p.hot === 'lime'
+                              ? (isWandering ? '#00d8ff' : '#2b7a57')
+                              : (isWandering ? '#6382a0' : '#86817a')
+                      }
                     />
                   ))}
-                  <text x="618" y="502" textAnchor="middle" className="rc-svg-label">
-                    CORE FIELD · 39 ENTITIES · 2 ANOMALIES
+                  <text x="618" y="514" textAnchor="middle" className="rc-svg-label">
+                    {isWandering ? '550W MOSS CORE · 39 NODES · 2 CRITICAL' : 'RHINE CALIBRATION SPHERE · 39 ENTITIES · 2 ANOMALIES'}
                   </text>
                 </g>
 
@@ -1039,7 +1075,13 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                           : 'rc-pipe-liquid';
                   const bloomCls = `rc-pipe-bloom ${edge.kind !== 'main' ? `is-${edge.kind}` : ''}`;
                   const dropColor =
-                    edge.kind === 'jump' ? '#f04832' : edge.kind === 'bypass' ? '#10b981' : edge.kind === 'skip' ? '#c2f63a' : '#ff7a1a';
+                    edge.kind === 'jump'
+                      ? (isWandering ? '#ff2a3c' : '#c43625')
+                      : edge.kind === 'bypass'
+                        ? (isWandering ? '#00e5a0' : '#2b7a57')
+                        : edge.kind === 'skip'
+                          ? (isWandering ? '#ffb300' : '#2b7a57')
+                          : (isWandering ? '#00d8ff' : '#e06014');
                   return (
                     <g key={key}>
                       {edge.kind === 'main' && (
@@ -1077,14 +1119,14 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
 
                 {/* 光学棱镜分支/汇流栓 */}
                 <g transform="translate(520, 86)">
-                  <rect x="-7.5" y="-7.5" width="15" height="15" fill="none" stroke="#ff7a1a" strokeWidth="1.2" className="rc-prism-spin" />
-                  <circle r="4" fill="#141213" stroke="#c2f63a" strokeWidth="1.3" />
+                  <rect x="-7.5" y="-7.5" width="15" height="15" fill="none" stroke={isWandering ? '#00d8ff' : '#e06014'} strokeWidth="1.2" className="rc-prism-spin" />
+                  <circle r="4" fill={isWandering ? '#04070d' : '#171514'} stroke={isWandering ? '#ffb300' : '#e06014'} strokeWidth="1.3" />
                 </g>
                 <text x="520" y="69" textAnchor="middle" className="rc-svg-label">FORK ⑂</text>
 
                 <g transform="translate(1062, 214)">
-                  <rect x="-7.5" y="-7.5" width="15" height="15" fill="none" stroke="#ff7a1a" strokeWidth="1.2" className="rc-prism-spin" />
-                  <circle r="4" fill="#141213" stroke="#c2f63a" strokeWidth="1.3" />
+                  <rect x="-7.5" y="-7.5" width="15" height="15" fill="none" stroke={isWandering ? '#00d8ff' : '#e06014'} strokeWidth="1.2" className="rc-prism-spin" />
+                  <circle r="4" fill={isWandering ? '#04070d' : '#171514'} stroke={isWandering ? '#ffb300' : '#e06014'} strokeWidth="1.3" />
                 </g>
                 <text x="1044" y="242" textAnchor="end" className="rc-svg-label">R1 MERGE ↴</text>
 
@@ -1199,11 +1241,11 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                   <polygon
                     ref={radarPolyRef}
                     points="56,18 90,36 78,68 56,96 22,74 24,36"
-                    fill="rgba(240, 72, 50, 0.24)"
-                    stroke="#ff7a1a"
+                    fill={isWandering ? 'rgba(0, 216, 255, 0.22)' : 'rgba(224, 96, 20, 0.16)'}
+                    stroke={isWandering ? '#00d8ff' : '#e06014'}
                     strokeWidth="1.6"
                   />
-                  <circle cx="56" cy="56" r="2.2" fill="#c2f63a" />
+                  <circle cx="56" cy="56" r="2.2" fill={isWandering ? '#ff2a3c' : '#171514'} />
                 </svg>
                 <div className="rc-radar-list">
                   <div><span>延误强度</span><b className="is-bad">86%</b></div>
@@ -1225,17 +1267,14 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               <svg className="rc-fan-svg" viewBox="0 0 320 112" preserveAspectRatio="none">
                 <defs>
                   <linearGradient id="rc-fan-g" x1="0" y1="0" x2="1" y2="0">
-                    <stop offset="0%" stopColor="#ff7a1a" stopOpacity="0.06" />
-                    <stop offset="100%" stopColor="#ff7a1a" stopOpacity="0.28" />
+                    <stop offset="0%" stopColor={isWandering ? '#00d8ff' : '#e06014'} stopOpacity="0.06" />
+                    <stop offset="100%" stopColor={isWandering ? '#00d8ff' : '#e06014'} stopOpacity="0.26" />
                   </linearGradient>
                 </defs>
-                {/* 扇形置信区间 */}
                 <polygon points="16,74 110,60 254,18 254,100 110,84 16,74" fill="url(#rc-fan-g)" />
-                <polygon points="16,74 110,66 254,38 254,84 110,78 16,74" fill="rgba(194, 246, 58, 0.10)" />
-                <line x1="16" y1="36" x2="254" y2="36" stroke="#f04832" strokeDasharray="3 3" strokeWidth="1" />
-                {/* 60fps 实时模拟曲线 */}
-                <polyline ref={fanCurveRef} points="16,74 254,40" fill="none" stroke="#ff7a1a" strokeWidth="2.1" />
-                {/* 右侧概率分布横柱（Claude Fable 经典右下角直方图！） */}
+                <polygon points="16,74 110,66 254,38 254,84 110,78 16,74" fill={isWandering ? 'rgba(255, 179, 0, 0.14)' : 'rgba(43, 122, 87, 0.10)'} />
+                <line x1="16" y1="36" x2="254" y2="36" stroke={isWandering ? '#ff2a3c' : '#c43625'} strokeDasharray="3 3" strokeWidth="1" />
+                <polyline ref={fanCurveRef} points="16,74 254,40" fill="none" stroke={isWandering ? '#00d8ff' : '#e06014'} strokeWidth="2.1" />
                 {[12, 24, 42, 54, 46, 28, 16, 8].map((w, idx) => (
                   <rect
                     key={idx}
@@ -1243,8 +1282,14 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                     y={14 + idx * 11}
                     width={w}
                     height="8"
-                    fill={idx < 2 ? '#f04832' : idx < 4 ? '#ff7a1a' : '#10b981'}
-                    opacity="0.85"
+                    fill={
+                      idx < 2
+                        ? (isWandering ? '#ff2a3c' : '#c43625')
+                        : idx < 4
+                          ? (isWandering ? '#ffb300' : '#e06014')
+                          : (isWandering ? '#00d8ff' : '#2b7a57')
+                    }
+                    opacity="0.86"
                   />
                 ))}
                 <text x="20" y="31" className="rc-tree-sub" fill="#f04832">THRESHOLD {threshold}m</text>
@@ -1281,7 +1326,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                     <circle
                       cx="30" cy="30" r="24"
                       fill="none"
-                      stroke={tpCount === 2 ? '#c2f63a' : '#f04832'}
+                      stroke={tpCount === 2 ? (isWandering ? '#00d8ff' : '#2b7a57') : (isWandering ? '#ff2a3c' : '#c43625')}
                       strokeWidth="4.5"
                       strokeDasharray={ringCirc}
                       strokeDashoffset={ringCirc * (1 - ringPct / 100)}
@@ -1314,10 +1359,10 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
       </div>
 
       <footer className="rc-statusbar">
-        <span>RHINE LAB X-RAY TELEMETRY COCKPIT</span>
+        <span>{isWandering ? 'UEG · 550W MOSS AUTOMATION NAVIGATOR' : 'RHINE LAB · ARCHITECTURAL TELEMETRY INSTRUMENT'}</span>
         <span>TRACKING: {entity.id} ({entity.route})</span>
-        <span>WAVE #{batchNo} · 60FPS HYDRO-FLOW + 3D GEODESIC CORE</span>
-        <b>POWERED BY RHINE LAB · AUTO</b>
+        <span>WAVE #{batchNo} · 60FPS HYDRO-FLOW + 3D CORE</span>
+        <b>{isWandering ? 'UNITED EARTH GOVERNMENT // 550W' : 'POWERED BY RHINE LAB · AUTO'}</b>
       </footer>
     </div>
   );
