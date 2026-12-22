@@ -49,7 +49,7 @@ function entryHref(bench?: BenchId, file?: number) {
 function initial(): { bench: BenchId; file: number; dossierId: string | null } {
   const q = new URLSearchParams(window.location.search);
   const bench = (BENCHES as string[]).includes(q.get('studio') ?? '') ? q.get('studio') as BenchId : 'research';
-  const file = Math.min(3, Math.max(0, Number(q.get('file') ?? 0) || 0));
+  const file = Math.min(7, Math.max(0, Number(q.get('file') ?? 0) || 0));
   return { bench, file, dossierId: q.get('dossier') };
 }
 /** mock 档案 id 形如 mock-<台>-<序号>：序号就是原来的示例内容。 */
@@ -71,7 +71,7 @@ export default function WorkbenchStudio() {
     wantsNew.current = false;
     creatingNew.current = true;
     const url = new URL(window.location.href); url.searchParams.delete('new'); window.history.replaceState(null, '', url.pathname + url.search);
-    void dossiers().create({ bench }).then(
+    void dossiers().create({ bench, ...(bench === 'research' ? { kind: 'topic' as const } : {}) }).then(
       d => { creatingNew.current = false; switchTo(d.id); },
       () => { creatingNew.current = false; setStatus('none'); },
     );
@@ -136,11 +136,11 @@ export default function WorkbenchStudio() {
     const logo = event.currentTarget.ownerDocument.querySelector('.wb-crumb-logo')?.getBoundingClientRect();
     if (!toFiles || reduced || !logo || transitActive()) { navigate(href); return; }
     startTransit({ direction: 'return', workbench: info, from: logo, land: '.cine-cassette.selected .entry-seal', target: href,
-      caption: { code: CODES[bench], title: info.title, name: dossier?.title ?? info.files[file], fileNo: fileNo(file) } });
+      caption: { code: CODES[bench], title: info.title, name: dossier?.title ?? info.files[file] ?? info.title, fileNo: fileNo(file) } });
   }
 
   useEffect(() => {
-    document.title = `${info.title} · ${dossier?.title ?? info.files[file]} — ReinLab`;
+    document.title = `${info.title} · ${dossier?.title ?? info.files[file] ?? info.title} — ReinLab`;
     const url = new URL(window.location.href); url.searchParams.set('studio', bench); url.searchParams.set('file', String(file));
     if (dossierId) url.searchParams.set('dossier', dossierId); else url.searchParams.delete('dossier');
     window.history.replaceState(null, '', url.pathname + url.search);

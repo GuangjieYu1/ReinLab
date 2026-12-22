@@ -7,7 +7,7 @@ import pg from "pg";
 import nodeProcess from "node:process";
 import { createApp, createSwarmSpendGuard, createSwarmWebToolsPolicy } from "./api/app";
 import { Database } from "./db/database";
-import { readLocalLoginAlias } from "./local-login";
+import { readLocalLoginAliases } from "./local-login";
 import { mkdir, rm, statfs, writeFile } from "node:fs/promises";
 import { ensureKernelAuth } from "./kernel/auth";
 import { KernelService } from "./kernel/service";
@@ -27,6 +27,19 @@ import { registerMessagesProxy } from "./model/messages-proxy";
 import { registerOpenAiProxy } from "./model/openai-proxy";
 import { recordUsage } from "./run/usage";
 import { resolveRunModel } from "./settings/service";
+import {
+  callGatewayChat,
+  listGatewayCatalog,
+  recordRateLimitHeaders,
+  resolveRouteWithFallback,
+  type GatewayBudgetGuard,
+  type GatewayRoute,
+} from "./settings/gateway";
+import {
+  createMagpieChatJson,
+  magpieChatJson,
+  MagpieUnavailableError,
+} from "./research/magpie";
 import { readRuntimeConfiguration } from "./configuration";
 import { mapConfigFrom } from "./explore/map-config";
 import { localExploreStorage } from "./explore/storage";
@@ -304,100 +317,14 @@ const swarmSpendGuard = createSwarmSpendGuard(database, {
       0.02,
   ),
 });
-// 本机 Magpie 辅助抽取通道（54c §1）：只调本机 /v1/chat/completions，零费用；
-// 绝不回落到付费 https://api.deepseek.com。密钥只留在进程内存。
-const magpieBaseUrl = String(
-  config.REINLAB_MAGPIE_BASE_URL ??
-    localSecrets.REINLAB_MAGPIE_BASE_URL ??
-    process.env.REINLAB_MAGPIE_BASE_URL ??
-    "http://127.0.0.1:3425",
-).replace(/\/+$/, "");
-const magpieModel = config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash";
-async function magpieChatJson(input: {
-  system: string;
-  user: string;
-  signal?: AbortSignal;
-  maxTokens?: number;
-}): Promise<{
-  json: unknown;
-  finishReason?: string | null;
-  usage?: { inputTokens: number; outputTokens: number };
-}> {
-  const timeout = AbortSignal.timeout(240_000);
-  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
-  const postOnce = async (withResponseFormat: boolean) =>
-    fetch(`${magpieBaseUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      signal,
-      body: JSON.stringify({
-        model: magpieModel,
-        max_tokens: input.maxTokens ?? 8192,
-        temperature: 0,
-        thinking: { type: "disabled" },
-        ...(withResponseFormat ? { response_format: { type: "json_object" } } : {}),
-        messages: [
-          { role: "system", content: input.system },
-          { role: "user", content: input.user },
-        ],
-      }),
-    });
-  let response = await postOnce(true);
-  if (!response.ok && response.status === 400) {
-    const errText = await response.text().catch(() => "");
-    if (/response_format|json_object/i.test(errText)) {
-      response = await postOnce(false);
-    } else {
-      throw new Error(`magpie ${response.status}${errText ? ": " + errText.slice(0, 200) : ""}`);
-    }
-  }
-  if (!response.ok) {
-    const detail = (await response.text().catch(() => "")).slice(0, 200);
-    throw new Error(`magpie ${response.status}${detail ? ": " + detail : ""}`);
-  }
-  const payload = (await response.json().catch(() => ({}))) as {
-    choices?: Array<{ message?: { content?: string | null }; finish_reason?: string | null }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number; input_tokens?: number; output_tokens?: number };
-  };
-  const raw = String(payload?.choices?.[0]?.message?.content ?? "");
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
-  const jsonText = (fenced?.[1] ?? raw).trim();
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    // 容错提取最外层 {...} JSON 对象，防止模型在前后附带说明文字导致静默返回 null。
-    const firstBrace = jsonText.indexOf("{");
-    const lastBrace = jsonText.lastIndexOf("}");
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      try {
-        parsed = JSON.parse(jsonText.slice(firstBrace, lastBrace + 1));
-      } catch {
-        parsed = null;
-      }
-    }
-    if (parsed === null) {
-      console.warn(
-        "[magpieChatJson] json_parse_failed",
-        JSON.stringify({
-          finishReason: payload?.choices?.[0]?.finish_reason ?? null,
-          rawLen: raw.length,
-          preview: raw.slice(0, 240),
-        }),
-      );
-      parsed = jsonText;
-    }
-  }
-  const finishReason = payload?.choices?.[0]?.finish_reason ?? null;
-  const inputTokens = payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens;
-  const outputTokens = payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens;
-  const usage =
-    typeof inputTokens === "number" && typeof outputTokens === "number"
-      ? { inputTokens, outputTokens }
-      : undefined;
-  return { json: parsed, finishReason, ...(usage ? { usage } : {}) };
-}
+// 研究台模型 JSON 出口：由下方装配的 researchChatJson 经内置网关路由（运行时解析，
+// 兼容 worker 在 settingsDeps 构造前创建）。不再直连写死的 127.0.0.1:3425。
+let researchChatJson: typeof magpieChatJson = magpieChatJson;
+const researchModelFn: typeof magpieChatJson = (input, context) =>
+  researchChatJson(input, context);
 const swarmExtractCandidatesViaMagpie = async (input: {
+  account?: string;
+  dossier?: string | null;
   text: string;
   evidence: import("@reinlab/contracts").Evidence[];
   signal: AbortSignal;
@@ -413,12 +340,21 @@ const swarmExtractCandidatesViaMagpie = async (input: {
     sourceLevel: entry.sourceLevel ?? null,
     sourceCriterion: entry.sourceCriterion ?? null,
   }));
-  return magpieChatJson({
+  const args = {
     system:
       "你是研究收尾抽取器。只根据给定文本与证据目录抽取可复核候选，不调用工具、不编造来源。只输出严格 JSON：{\"candidates\":[{taskId,targetId,dimensionIds,text,scope,conditions,validWindow,evidenceIds,locator}]}。evidenceIds 只能从目录 ID 中选择；没有合格候选就输出 {\"candidates\":[]}。",
     user: JSON.stringify({ text: input.text.slice(0, 70000), evidence: catalog }),
     signal: input.signal,
-  });
+  };
+  if (input.account)
+    return researchChatJson(args, {
+      account: input.account,
+      dossier: input.dossier ?? null,
+      bench: "research",
+      role: "assist",
+      purpose: "research_json",
+    });
+  return magpieChatJson(args);
 };
 const swarmExtractDeliveryViaMagpie = async (input: {
   account: string;
@@ -564,7 +500,16 @@ const swarmExtractDeliveryViaMagpie = async (input: {
   const extractSystem =
     "你是研究收尾交付抽取器。只根据给定契约、主张（claims）、证据（evidence）、已通过探针（probes）、Evidence Pack items、已抓取文档（documents）与正文，抽取严格符合 deliverySchema 的结构化 data。只输出严格 JSON：{\"data\":{...}}（不要输出 bindings，宿主会按真实证据自动补齐全部绑定）。规则：1) data 必须严格满足 contract.deliverySchema 的所有 required 字段、类型与枚举；凡在 claims / probes（已通过探针）/ documents（已抓取网页、PDF、视频、代码仓）中出现的有效材料，应尽量完整收录到目标数组（如 materials / targetResults / spots / places），不要只挑 1 条；2) 控制体积防止输出截断：每条条目的说明/摘要控制在 60 字以内，不要抄写长篇原文摘录或超长 digest/toc 字段，只保留必填及高价值精简字段，确保整个 JSON 完整闭合；3) data 中出现的任何 URL 必须一字不差取自 allowedUrls（绝不从 narrative 中摘录不在 allowedUrls 中的 URL，也绝不编造）；所有 wgs84/coordinates 坐标对 [lng,lat] 必须一字不差取自已通过 geo_point 探针的 measurements.wgs84（未做过新 geo_point 探针时不要输出 geometry/coordinates，直接省略该可选字段）；所有 assetId/evidenceId/probeId 必须一字不差从输入中复制；4) 若完全无可用事实输出 {\"data\":null}。";
   const userPayload = JSON.stringify(payload);
-  let extracted = await magpieChatJson({
+  const callJson = (args: { system: string; user: string; maxTokens?: number }) =>
+    researchChatJson(args, {
+      account: input.account,
+      run: input.runId,
+      dossier: null,
+      bench: "research",
+      role: "assist",
+      purpose: "research_json",
+    });
+  let extracted = await callJson({
     system: extractSystem,
     user: userPayload,
     maxTokens: 28672,
@@ -574,7 +519,7 @@ const swarmExtractDeliveryViaMagpie = async (input: {
     (!parsed || typeof parsed !== "object" || parsed.data === null || parsed.data === undefined) &&
     extracted.finishReason === "length"
   ) {
-    extracted = await magpieChatJson({
+    extracted = await callJson({
       system:
         extractSystem +
         "【极限紧凑模式】上次输出触发长度截断：请将每条数组项压缩至最精简必填字段（每条描述 ≤40 字、省略所有可选长文本），总数组不超过 50 条，确保 JSON 严格闭合！",
@@ -621,10 +566,15 @@ const swarmService = new SwarmService({
 });
 kernel.attachSwarm(swarmService);
 // 研究案卷工作台后台 worker：定稿编译（5s）与自研实验室（3s）；独立租约与优雅停止。
-masterCompileWorker = createMasterCompileWorker({ db: database, kernelHome });
+masterCompileWorker = createMasterCompileWorker({
+  db: database,
+  kernelHome,
+  magpieChatJson: researchModelFn,
+});
 autoLabWorker = createAutoLabWorker({
   db: database,
   kernelHome,
+  magpieChatJson: researchModelFn,
   ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
   wakeMasterWorker: () => {
     void masterCompileWorker?.tick();
@@ -637,7 +587,7 @@ const providerBaseUrl =
 const providerSession = localSecrets.REINLAB_MODEL_SESSION ?? "";
 // 记账里的 provider 跟着网关走：官方是 deepseek-official，换网关就写网关名。
 const providerLabel = providerBaseUrl.includes("opencode.ai") ? "opencodego" : "deepseek-official";
-if (realModels && (!providerKey || /[\r\n]/.test(providerKey)))
+if (realModels && providerKey && /[\r\n]/.test(providerKey))
   throw Error("LOCAL_MODEL_KEY_UNAVAILABLE");
 // 峰值费率（每百万 token）：配了就能在花之前估一次，没配就照实说估不了。
 const reviewPricing = (() => {
@@ -821,6 +771,10 @@ const settingsModelIds = (config.REINLAB_KERNEL_MODELS ?? "deepseek-v4.1-flash")
   .split(",")
   .map((item) => item.trim())
   .filter(Boolean);
+const explicitMagpieBaseUrl =
+  localSecrets.REINLAB_MAGPIE_BASE_URL ??
+  process.env.REINLAB_MAGPIE_BASE_URL ??
+  null;
 const settingsDeps = {
   secretsKey: localSecrets.REINLAB_SECRETS_KEY ?? null,
   local: providerKey
@@ -835,15 +789,83 @@ const settingsDeps = {
           id,
           name: id,
           contextWindow: null,
-          vision: /vision|vl|seed/i.test(id),
-          reasoning: /reason|think/i.test(id),
+          vision: /deepseek-v4|gpt-6|gpt-5|gpt-4o|claude|gemini|kimi|mimo|vision|vl|seed/i.test(id) && !/asr/i.test(id),
+          reasoning: /deepseek-v4|gpt-6|gpt-5|astra|sol|reason|think|pro|opus|sonnet|r1/i.test(id),
           price: null,
         })),
       }
     : null,
+  ...(explicitMagpieBaseUrl ? { magpieBaseURL: explicitMagpieBaseUrl } : {}),
 };
 
 settingsDepsRef.current = settingsDeps;
+const gatewayCoreDeps = {
+  db: database,
+  settings: settingsDeps,
+  home: homedir(),
+};
+const researchBudgetGuard: GatewayBudgetGuard = {
+  reserve: async (input) => {
+    if (!input.run || !input.dossier) return { allowed: true, skipped: true };
+    return swarmSpendGuard.reserve({
+      ...input,
+      dossier: input.dossier,
+      run: input.run,
+    });
+  },
+  settle: async (input) => {
+    if (!input.run || !input.dossier) return { skipped: true };
+    return swarmSpendGuard.settle({
+      ...input,
+      dossier: input.dossier,
+      run: input.run,
+    });
+  },
+  release: async (input) => {
+    if (!input.run || !input.dossier) return { skipped: true };
+    return swarmSpendGuard.release({
+      ...input,
+      dossier: input.dossier,
+      run: input.run,
+    });
+  },
+};
+const researchChatJsonImpl = createMagpieChatJson(async (input, context) => {
+  if (!context?.account)
+    throw new MagpieUnavailableError("缺少账户上下文，无法经内置网关调用模型。");
+  const result = await callGatewayChat(
+    {
+      ...gatewayCoreDeps,
+      account: context.account,
+      bench: context.bench ?? "research",
+      role: context.role ?? "assist",
+      dossier: context.dossier ?? null,
+      run: context.run ?? null,
+      purpose: context.purpose ?? "research_json",
+      budgetGuard: researchBudgetGuard,
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+    {
+      messages: [
+        ...(input.system ? [{ role: "system" as const, content: input.system }] : []),
+        { role: "user" as const, content: input.user },
+      ],
+      maxOutputTokens: input.maxTokens ?? 8192,
+      temperature: input.temperature ?? 0,
+      responseFormat: input.responseFormat,
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    },
+  );
+  return {
+    text: result.text,
+    finishReason: result.finishReason,
+    usage: result.usage
+      ? { inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens }
+      : null,
+  };
+});
+researchChatJson = researchChatJsonImpl;
 
 // 47：本机 Kimodo 常驻 worker；API 与拆解共用，退出时由 shutdown 回收。
 const kimodoRunner = createKimodoRunner();
@@ -851,6 +873,20 @@ const kimodoRunner = createKimodoRunner();
 // 48：课程台。正文/转录在 kernelHome 下，模型、预算、预览、TTS、OpenMAIC 和
 // 群研都复用同一批进程内服务；createApp 只负责路由映射。
 const curriculumStore = createCurriculumStore(kernelHome);
+const curriculumGatewayCandidate = (route: GatewayRoute) => ({
+  ref: route.ref,
+  providerId: route.providerId,
+  modelId: route.modelId,
+  providerLabel: route.providerLabel,
+  modelName: route.modelName,
+  api: route.api,
+  baseURL: route.baseURL,
+  apiKey: route.apiKey,
+  session: route.session,
+  price: route.price,
+  vision: route.vision,
+  source: route.source,
+});
 const curriculumModels = createModelService({
   kernelHome,
   secrets: localSecrets,
@@ -862,6 +898,68 @@ const curriculumModels = createModelService({
         },
       }
     : {}),
+  gateway: {
+    catalog: async (accountId) => {
+      const catalog = await listGatewayCatalog(gatewayCoreDeps, accountId);
+      return {
+        defaultRef: catalog.defaultRef,
+        entries: catalog.entries.map(curriculumGatewayCandidate),
+      };
+    },
+    resolve: async (accountId, selection) => {
+      const routes = await resolveRouteWithFallback(
+        {
+          ...gatewayCoreDeps,
+          account: accountId,
+          bench: selection.bench ?? "curriculum",
+          role: selection.role ?? "lecturer",
+          purpose: "curriculum_chat",
+        },
+        {
+          ...(selection.ref ? { ref: selection.ref } : {}),
+          bench: selection.bench ?? "curriculum",
+          role: selection.role ?? "lecturer",
+          needVision: selection.needVision ?? false,
+        },
+      );
+      let ordered = routes;
+      if (selection.preferFastInteractive) {
+        const fast = routes.filter((route) =>
+          /haiku|mimo.*flash|gpt-6\.2-sol|flash|mini/i.test(route.modelId),
+        );
+        ordered = [...fast, ...routes.filter((route) => !fast.includes(route))];
+      } else if (selection.preferStrong && routes[0] && /flash/i.test(routes[0].modelId)) {
+        const strong = routes.filter((route) =>
+          /gpt-6\.2-sol|kimi-k3\.1-pro|mimo-v2\.6-pro|astra|pro|reason/i.test(route.modelId),
+        );
+        ordered = [...strong, ...routes.filter((route) => !strong.includes(route))];
+      }
+      return ordered.map(curriculumGatewayCandidate);
+    },
+    record: async (input) => {
+      await database.withAccount(input.account, (client) =>
+        recordUsage(client, {
+          account: input.account,
+          dossier: input.dossier,
+          run: input.run,
+          purpose: "curriculum_chat",
+          provider: input.provider,
+          model: input.model,
+          known: input.known,
+          inputTokens: input.inputTokens,
+          outputTokens: input.outputTokens,
+          cacheReadTokens: input.cacheReadTokens,
+          cacheWriteTokens: input.cacheWriteTokens,
+          costCny: input.costCny,
+        }),
+      );
+    },
+    onResponseHeaders: async ({ account, providerId, status, headers }) => {
+      await recordRateLimitHeaders({ db: database, account }, providerId, status, headers).catch(
+        () => undefined,
+      );
+    },
+  },
 });
 const curriculumMediaFactory = createCurriculumMedia();
 const curriculumPreview = curriculumMediaFactory.createPreviewService();
@@ -1004,6 +1102,24 @@ sensingBusDeps = {
   },
 };
 
+const infraDbPort = (() => {
+  for (const raw of [config.DATABASE_URL_APP, process.env.DATABASE_URL_APP]) {
+    if (!raw) continue;
+    try {
+      const port = Number(new URL(raw).port);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+    } catch {
+      /* ignore */
+    }
+  }
+  return 54322;
+})();
+const infraStateRoot =
+  process.env.REINLAB_LOCAL_STATE_DIR?.trim() ||
+  (process.env.REINLAB_RUNTIME_CONFIG_FILE
+    ? path.dirname(process.env.REINLAB_RUNTIME_CONFIG_FILE)
+    : path.join(homedir(), ".local/state/reinlab"));
+
 const app = await createApp({
   pool,
   ...(importExtraction ? { creativeImport: importExtraction } : {}),
@@ -1046,8 +1162,8 @@ const app = await createApp({
   ...(creativeRoute ? { creativeRouteInference: creativeRoute } : {}),
   session: config.SUPABASE_ANON_KEY
     ? { url: config.SUPABASE_URL, anonKey: config.SUPABASE_ANON_KEY,
-        usernameAlias: config.PROVISIONER_DRIVER === 'docker'
-          ? readLocalLoginAlias(path.join(path.dirname(nodeProcess.env.REINLAB_RUNTIME_CONFIG_FILE!), 'login-alias.env'))
+        usernameAliases: config.PROVISIONER_DRIVER === 'docker'
+          ? readLocalLoginAliases(path.dirname(nodeProcess.env.REINLAB_RUNTIME_CONFIG_FILE!))
           : undefined }
     : undefined,
   pricing: pricingFromEnvironment(config),
@@ -1056,7 +1172,7 @@ const app = await createApp({
   kernel,
   swarm: swarmService,
   swarmDriver,
-  draftContractLlm: (args) => magpieChatJson(args),
+  draftContractLlm: (args, context) => researchChatJson(args, context),
   delegationModels: curriculumModels,
   curriculum: {
     store: curriculumStore,
@@ -1075,8 +1191,16 @@ const app = await createApp({
     game: curriculumGame,
   },
   kernelHome,
+  gateway: { home: homedir() },
+  infra: {
+    home: homedir(),
+    stateRoot: infraStateRoot,
+    dbPort: infraDbPort,
+    cwd: process.cwd(),
+  },
   research: {
     kernelHome,
+    magpieChatJson: researchModelFn,
     ...(labDockerHost ? { dockerHost: labDockerHost } : {}),
     wakeMasterWorker: () => {
       void masterCompileWorker?.tick();
@@ -1106,85 +1230,35 @@ const app = await createApp({
       : undefined,
   },
 });
-if (realModels && providerKey) {
+if (realModels) {
   // The kernel's model egress: run token in, host-held key out. One usage row
   // per provider request; nothing else writes this request's usage.
   registerMessagesProxy(app, {
     auth: kernelAuth,
     forward: (request: Request) => fetch(request, { redirect: "error" }),
     record: async (usage) => {
-      // Cost from the configured per-million rates; without rates it stays
-      // unknown instead of inventing a number.
-      // 费率：优先用 REINLAB_MODEL_* 覆盖（换网关后按网关费率），否则用配置里的峰值费率估算。
-      const inRate = Number(
-        config.REINLAB_MODEL_INPUT_CNY_PER_MILLION ??
-          config.MODEL_INPUT_CNY_PER_MILLION ??
-          Number.NaN,
-      );
-      const outRate = Number(
-        config.REINLAB_MODEL_OUTPUT_CNY_PER_MILLION ??
-          config.MODEL_OUTPUT_CNY_PER_MILLION ??
-          Number.NaN,
-      );
-      // 缓存读单价（¥/百万 token）：命中缓存的 token 比输入便宜，默认 0.02，可配。
-      const cacheRate = Number(
-        config.REINLAB_MODEL_CACHE_READ_CNY_PER_MILLION ??
-          config.MODEL_CACHE_READ_CNY_PER_MILLION ??
-          0.02,
-      );
-      let cost: string | null = usage.costCny ?? null;
-      if (
-        cost === null &&
-        usage.known &&
-        Number.isFinite(inRate) &&
-        Number.isFinite(outRate) &&
-        usage.inputTokens !== null &&
-        usage.outputTokens !== null
-      )
-        cost = (
-          (usage.inputTokens * inRate +
-            usage.outputTokens * outRate +
-            (usage.cacheReadTokens ?? 0) * (Number.isFinite(cacheRate) ? cacheRate : 0)) /
-          1_000_000
-        ).toFixed(6);
       await database.withAccount(usage.account, async (client) => {
-        await recordUsage(client, { ...usage, reasoningTokens: null, costCny: cost });
+        await recordUsage(client, { ...usage, reasoningTokens: null });
         // 花了多少就记到这份档案本月的账上：可用额度会真的变少，不用人去盯用量表。
-        await recordSpend(client, { account: usage.account, dossier: usage.dossier, costCny: cost }).catch(
-          () => undefined,
-        );
+        // 费用只取网关/代理按实际供应商价格算出的值，不跨供应商套用 main.ts 默认单价。
+        await recordSpend(client, {
+          account: usage.account,
+          dossier: usage.dossier,
+          costCny: usage.costCny,
+        }).catch(() => undefined);
       });
     },
-    // 按用户 2026-11-01 的要求：不设上限拦截（只记账，不拒绝调用）。
     now: () => Math.floor(Date.now() / 1000),
     providerBaseUrl,
-    providerKey,
+    providerKey: providerKey ?? "",
     // 设置页：按 run 选的型号挑供应商、带价格（key 解密只在进程内）。
     resolve: async ({ account, run }) => {
-      const resolved = await database.withAccount(account, (client) =>
-        resolveRunModel(client, account, run, settingsDeps),
-      ).catch(() => null);
-      if (!resolved) return null;
-      return {
-        api: resolved.api,
-        baseURL: resolved.baseURL,
-        apiKey: resolved.apiKey,
-        modelId: resolved.modelId,
-        price: resolved.price,
-        session: resolved.session,
-      };
-    },
-    // 记账里的 provider 跟着网关走（官方 deepseek-official / 网关 opencodego）。
-    provider: providerLabel,
-    ...(providerSession ? { providerSession } : {}),
-    spendGuard: swarmSpendGuard,
-  });
-  registerOpenAiProxy(app, {
-    auth: kernelAuth,
-    now: () => Math.floor(Date.now() / 1000),
-    resolve: async ({ account, run, model }) => {
       const resolved = await database
-        .withAccount(account, (client) => resolveRunModel(client, account, run, settingsDeps))
+        .withAccountSnapshot(account, (client) =>
+          resolveRunModel(client, account, run, settingsDeps, {
+            protocol: "anthropic-messages",
+          }),
+        )
         .catch(() => null);
       if (!resolved) return null;
       return {
@@ -1192,6 +1266,35 @@ if (realModels && providerKey) {
         baseURL: resolved.baseURL,
         apiKey: resolved.apiKey,
         modelId: resolved.modelId,
+        providerId: resolved.providerId,
+        price: resolved.price,
+        session: resolved.session,
+      };
+    },
+    // 历史兜底 provider 标签；实际 providerId 取 resolve 结果。
+    provider: providerLabel,
+    ...(providerSession ? { providerSession } : {}),
+    spendGuard: swarmSpendGuard,
+    gateway: { db: database, now: () => Date.now() },
+  });
+  registerOpenAiProxy(app, {
+    auth: kernelAuth,
+    now: () => Math.floor(Date.now() / 1000),
+    resolve: async ({ account, run, protocol }) => {
+      const resolved = await database
+        .withAccountSnapshot(account, (client) =>
+          resolveRunModel(client, account, run, settingsDeps, {
+            ...(protocol ? { protocol } : {}),
+          }),
+        )
+        .catch(() => null);
+      if (!resolved) return null;
+      return {
+        api: resolved.api,
+        baseURL: resolved.baseURL,
+        apiKey: resolved.apiKey,
+        modelId: resolved.modelId,
+        providerId: resolved.providerId,
         price: resolved.price,
         session: resolved.session,
       };
@@ -1206,6 +1309,7 @@ if (realModels && providerKey) {
       });
     },
     spendGuard: swarmSpendGuard,
+    gateway: { db: database, now: () => Date.now() },
   });
 }
 // Search / Fetch API：内核的 web_search / web_fetch 走这里；默认零费用公网通道，

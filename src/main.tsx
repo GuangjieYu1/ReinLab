@@ -14,6 +14,7 @@ const RhineSpecimen = lazy(() => import('./components/rhine/RhineSpecimen'));
 const RhineEntry = lazy(() => import('./components/entry/RhineEntry'));
 const EmblemTransit = lazy(() => import('./components/entry/EmblemTransit'));
 const InboxPreview = lazy(() => import('./components/inbox/InboxPreview'));
+const SettingsPanel = lazy(() => import('./components/settings/SettingsPanel'));
 const OfflineFieldPage = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage'));
 const OfflinePacksList = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage').then(m => ({ default: m.OfflinePacksList })));
 
@@ -21,6 +22,7 @@ const OfflinePacksList = lazy(() => import('./components/workbenches/explore/liv
 function Page({ preview }: { preview: string | null }) {
   if (preview === '__blank') return null;
   if (preview === 'field-offline') return <Suspense fallback={null}><OfflineFieldPage /></Suspense>;
+  if (preview === 'settings') return <Suspense fallback={null}><SettingsPanel standalone onClose={() => { window.location.search = '?preview=entry'; }} /></Suspense>;
   return preview === 'workbench'
     ? <Suspense fallback={null}><WorkbenchStudio /></Suspense>
     : preview === 'template' || preview === 'rhine'
@@ -53,8 +55,13 @@ function Root() {
     // 先卸下旧页面，下一帧再挂上新页面：两次各自较小的提交，代替一次「卸载 + 挂载」的大提交。
     const on = () => {
       const preview = new URLSearchParams(window.location.search).get('preview');
-      startTransition(() => setNav(prev => ({ preview: '__blank', n: prev.n + 1 })));
-      requestAnimationFrame(() => requestAnimationFrame(() => startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })))));
+      // 只有全屏不透明转场纸幕盖住时才拆成「先卸后挂」，避免无遮罩跳转时闪出空白帧。
+      if (document.documentElement.dataset.transit === 'hold') {
+        startTransition(() => setNav(prev => ({ preview: '__blank', n: prev.n + 1 })));
+        requestAnimationFrame(() => requestAnimationFrame(() => startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })))));
+      } else {
+        startTransition(() => setNav(prev => ({ preview, n: prev.n + 1 })));
+      }
     };
     window.addEventListener(NAV_EVENT, on); window.addEventListener('popstate', on);
     return () => { window.removeEventListener(NAV_EVENT, on); window.removeEventListener('popstate', on); };

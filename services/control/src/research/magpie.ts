@@ -27,6 +27,41 @@ export type MagpieChatJsonResult = {
   raw?: string;
 };
 
+export type MagpieChatContext = {
+  account: string;
+  dossier?: string | null;
+  run?: string | null;
+  bench?: string;
+  role?: string | null;
+  purpose?: import("../run/usage").UsagePurpose;
+};
+
+export type MagpieGatewayRunInput = {
+  system?: string;
+  user: string;
+  maxTokens: number;
+  temperature: number;
+  responseFormat: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+};
+
+export type MagpieGatewayRunResult = {
+  text: string;
+  finishReason?: string | null;
+  usage?: { inputTokens: number; outputTokens: number } | null;
+};
+
+export type MagpieGatewayRun = (
+  input: MagpieGatewayRunInput,
+  context?: MagpieChatContext,
+) => Promise<MagpieGatewayRunResult>;
+
+export type MagpieChatJson = (
+  input: MagpieChatJsonInput,
+  context?: MagpieChatContext,
+) => Promise<MagpieChatJsonResult>;
+
 export class MagpieUnavailableError extends Error {
   constructor(
     message: string,
@@ -133,86 +168,117 @@ function combinedSignal(input: MagpieChatJsonInput): AbortSignal {
   return input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
 }
 
-/**
- * 调一次本机 Magpie 并返回解析后的 JSON。`response_format` 被上游拒绝（400 且提到
- * json_object/response_format）时，去掉 response_format 重试一次；其它错误直接抛出，
- * 由调用方走确定性兜底，绝不换供应商。
- */
-export async function magpieChatJson(
-  input: MagpieChatJsonInput,
-): Promise<MagpieChatJsonResult> {
-  const signal = combinedSignal(input);
-  const messages: Array<{ role: "system" | "user"; content: string }> = [];
-  if (input.system !== undefined && input.system !== "")
-    messages.push({ role: "system", content: input.system });
-  messages.push({ role: "user", content: String(input.user ?? "") });
+const isResponseFormatRejected = (error: unknown): boolean => {
+  const status = (error as { status?: unknown })?.status;
+  const message = error instanceof Error ? error.message : String(error);
+  const mentions = /response_format|json_object/i.test(message);
+  if (typeof status === "number") {
+    if (status === 400) return mentions;
+    if (status === 422 || status === 501) return true;
+    return mentions && status >= 400;
+  }
+  return mentions;
+};
 
-  const postOnce = async (withResponseFormat: boolean): Promise<Response> => {
-    return fetch(MAGPIE_CHAT_COMPLETIONS_URL, {
+/**
+ * 把任意模型调用（内置网关 / 本机 Magpie）包装成研究台统一的 JSON 调用：
+ * 保留 response_format 被拒时去格式重试、JSON 修复与 MagpieUnavailableError。
+ */
+export function createMagpieChatJson(run: MagpieGatewayRun): MagpieChatJson {
+  return async (input, context) => {
+    const maxTokens = input.maxTokens ?? 8192;
+    const temperature = input.temperature ?? 0;
+    const attempt = async (responseFormat: boolean): Promise<MagpieGatewayRunResult> => {
+      try {
+        return await run(
+          {
+            ...(input.system !== undefined ? { system: input.system } : {}),
+            user: String(input.user ?? ""),
+            maxTokens,
+            temperature,
+            responseFormat,
+            ...(input.signal ? { signal: input.signal } : {}),
+            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          },
+          context,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const status =
+          typeof (error as { status?: unknown })?.status === "number"
+            ? ((error as { status: number }).status)
+            : undefined;
+        throw new MagpieUnavailableError(message.slice(0, 300), status);
+      }
+    };
+    let result: MagpieGatewayRunResult;
+    try {
+      result = await attempt(true);
+    } catch (error) {
+      if (!(error instanceof MagpieUnavailableError) || !isResponseFormatRejected(error)) throw error;
+      try {
+        result = await attempt(false);
+      } catch (retryError) {
+        throw retryError;
+      }
+    }
+    const raw = contentToText(result.text ?? "");
+    const json = parseMagpieJsonContent(raw);
+    const usage =
+      result.usage &&
+      typeof result.usage.inputTokens === "number" &&
+      typeof result.usage.outputTokens === "number"
+        ? { inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens }
+        : undefined;
+    return {
+      json,
+      finishReason: result.finishReason ?? null,
+      ...(usage ? { usage } : {}),
+      raw,
+    };
+  };
+}
+
+async function directMagpieRun(input: MagpieGatewayRunInput): Promise<MagpieGatewayRunResult> {
+  if (process.env.REINLAB_DISABLE_MAGPIE === "1")
+    throw new MagpieUnavailableError("本机 Magpie 已被禁用。");
+  const messages: Array<{ role: "system" | "user"; content: string }> = [];
+  if (input.system !== undefined && input.system !== "") messages.push({ role: "system", content: input.system });
+  messages.push({ role: "user", content: String(input.user ?? "") });
+  const signal = combinedSignal({
+    user: input.user,
+    ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+  });
+  let response: Response;
+  try {
+    response = await fetch(MAGPIE_CHAT_COMPLETIONS_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
       redirect: "error",
       signal,
       body: JSON.stringify({
         model: MAGPIE_MODEL,
-        max_tokens: input.maxTokens ?? 8192,
-        temperature: input.temperature ?? 0,
+        max_tokens: input.maxTokens,
+        temperature: input.temperature,
         thinking: { type: "disabled" },
-        ...(withResponseFormat ? { response_format: { type: "json_object" } } : {}),
+        ...(input.responseFormat ? { response_format: { type: "json_object" } } : {}),
         messages,
       }),
     });
-  };
-
-  let response: Response;
-  try {
-    response = await postOnce(true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new MagpieUnavailableError(`Magpie 不可用：${message.slice(0, 200)}`);
   }
-
-  if (!response.ok && response.status === 400) {
-    const errText = await response.text().catch(() => "");
-    if (/response_format|json_object/i.test(errText)) {
-      try {
-        response = await postOnce(false);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new MagpieUnavailableError(`Magpie 不可用：${message.slice(0, 200)}`);
-      }
-    } else {
-      throw new MagpieUnavailableError(
-        `Magpie ${response.status}${errText ? ": " + errText.slice(0, 200) : ""}`,
-        response.status,
-      );
-    }
-  }
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    // 某些兼容实现用 422/501 报不支持 response_format：同样降级重试一次。
-    if ([422, 501].includes(response.status) || /response_format|json_object/i.test(detail)) {
-      try {
-        response = await postOnce(false);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new MagpieUnavailableError(`Magpie 不可用：${message.slice(0, 200)}`);
-      }
-    }
-    if (!response.ok) {
-      const text = (response === undefined ? detail : (await response.text().catch(() => "")) || detail).slice(0, 200);
-      throw new MagpieUnavailableError(
-        `Magpie ${response.status}${text ? ": " + text : ""}`,
-        response.status,
-      );
-    }
+    const detail = (await response.text().catch(() => "")).slice(0, 200);
+    throw new MagpieUnavailableError(
+      `Magpie ${response.status}${detail ? ": " + detail : ""}`,
+      response.status,
+    );
   }
-
   let payload: {
-    choices?: Array<{
-      message?: { content?: unknown };
-      finish_reason?: string | null;
-    }>;
+    choices?: Array<{ message?: { content?: unknown }; finish_reason?: string | null }>;
     usage?: {
       prompt_tokens?: number;
       completion_tokens?: number;
@@ -226,21 +292,27 @@ export async function magpieChatJson(
     throw new MagpieUnavailableError("Magpie 响应不是有效 JSON。");
   }
   const raw = contentToText(payload?.choices?.[0]?.message?.content ?? "");
-  const json = parseMagpieJsonContent(raw);
-  const finishReason = payload?.choices?.[0]?.finish_reason ?? null;
   const inputTokens = payload?.usage?.prompt_tokens ?? payload?.usage?.input_tokens;
   const outputTokens = payload?.usage?.completion_tokens ?? payload?.usage?.output_tokens;
   const usage =
     typeof inputTokens === "number" && typeof outputTokens === "number"
       ? { inputTokens, outputTokens }
-      : undefined;
+      : null;
   return {
-    json,
-    finishReason,
-    ...(usage ? { usage } : {}),
-    raw,
+    text: raw,
+    finishReason: payload?.choices?.[0]?.finish_reason ?? null,
+    usage,
   };
 }
+
+const defaultMagpieChatJson = createMagpieChatJson(directMagpieRun);
+
+/**
+ * 调一次研究 JSON 通道。默认只连本机 Magpie；生产装配经 createMagpieChatJson
+ * 注入绑定账户的内置网关调用函数（无 Magpie 时自动路由到已启用供应商）。
+ */
+export const magpieChatJson: MagpieChatJson = (input, context) =>
+  defaultMagpieChatJson(input, context);
 
 /** 兼容别名：部分调用方按 `callMagpieJson` 引用。 */
 export const callMagpieJson = magpieChatJson;

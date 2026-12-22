@@ -84,11 +84,14 @@ export type SwarmApiDependencies = {
   /** 持久驱动：确认计划或干预入队后立刻唤醒一拍，读接口不触碰它。 */
   driver?: import("../swarm/driver").SwarmDriver;
   /** 本机零费用 Magpie JSON 通道（用于 create_contract 定制契约；缺省走确定性契约）。 */
-  draftContractLlm?: (args: {
-    system: string;
-    user: string;
-    maxTokens?: number;
-  }) => Promise<{ json: unknown }>;
+  draftContractLlm?: (
+    args: {
+      system: string;
+      user: string;
+      maxTokens?: number;
+    },
+    context?: import("../research/magpie").MagpieChatContext,
+  ) => Promise<{ json: unknown }>;
 };
 
 /**
@@ -620,7 +623,18 @@ export function registerSwarmApi(app: Hono<ApiEnv>, dependencies: SwarmApiDepend
       });
     }
     const drafted = await draftSwarmContract(body as ContractDraftInput, {
-      ...(dependencies.draftContractLlm ? { callLlmJson: dependencies.draftContractLlm } : {}),
+      ...(dependencies.draftContractLlm
+        ? {
+            callLlmJson: (args) =>
+              dependencies.draftContractLlm!(args, {
+                account: c.get("accountId"),
+                dossier: null,
+                bench: "research",
+                role: "assist",
+                purpose: "research_json",
+              }),
+          }
+        : {}),
     });
     return c.json({
       ...drafted,

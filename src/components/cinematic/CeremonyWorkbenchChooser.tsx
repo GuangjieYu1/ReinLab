@@ -96,7 +96,7 @@ export default function CeremonyWorkbenchChooser({ design, selected, reduced, lo
   // returning：从 Files 返回时不重播开场，直接以就位状态出现，由入口的回飞标识接上。
   const [phase, setPhase] = useState<Phase>(reduced || returning ? 'idle' : 'intro');
   const returnedAtMount = useRef(returning);
-  const [introIndex, setIntroIndex] = useState(selected);
+  const [introIndex, setIntroIndex] = useState(returning ? -1 : selected);
   const previous = useRef(selected);
   const drag = useRef<{ x: number; y: number } | null>(null);
   const wheel = useRef(0);
@@ -642,7 +642,7 @@ function QuantumScene({ selected, phase, reduced, logoDelay, pick, enter }: Scen
  * close, a gold pulse running the strands. Departure: the strands unravel and
  * scatter, the chosen card comes forward for the handoff. */
 type Vec3 = [number, number, number];
-const MB = { a: 600, lift: 200, width: 200, logo: 62, bulge: 0, strands: 60, steps: 300, focal: 1400 };
+const MB = { a: 600, lift: 200, width: 200, logo: 62, bulge: 0, strands: 36, steps: 180, focal: 1400 };
 // The sections sit along the loop, spread evenly over the two lobes and kept
 // away from the crossing at t = π/2 and 3π/2.
 const MB_T = (() => {
@@ -730,15 +730,18 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
         }
       }
     };
-    const chunk = 8;
+    const chunk = 10;
     const draw = (now: number) => {
       // 切换工作台 / StrictMode 重挂载时 ref 可能已经卸下：这一帧直接跳过，别对 null 设属性。
       if (!back.current || !front.current) { frame = requestAnimationFrame(draw); return; }
       const { selected: current, phase: stage, reduced: still } = live.current;
-      if (start < 0) start = now;
+      if (start < 0) {
+        // 从 Files 返回（挂载即 idle）时直接落在就位 3D 丝带状态，不再重播 3 秒扁平黑线开场。
+        if (stage !== 'intro') { start = now - 4200; cam = mbShot(current); }
+        else start = now;
+      }
       const t = still ? 99 : (now - start) / 1000, dt = last < 0 ? 0 : Math.min(.05, (now - last) / 1000); last = now;
-      const box = element.getBoundingClientRect(), want = Math.max(1, Math.min(1.5, box.width * (window.devicePixelRatio || 1) / 1920)); // 1.5× 已足够清晰，像素量比 2× 少 44%
-      if (Math.abs(want - ratio) > .05) { ratio = want; for (const c of [a.canvas, b.canvas]) { c.width = Math.round(1920 * ratio); c.height = Math.round(1080 * ratio); } }
+      if (ratio !== 1) { ratio = 1; for (const c of [a.canvas, b.canvas]) { c.width = 1920; c.height = 1080; } }
       // Opening: the ring gives way to a small black square, which leads a
       // heavy stroke round the ∞ (the flat mark); the mark then greys out as
       // the strand ribbon sweeps along it, widens and twists into 3D.

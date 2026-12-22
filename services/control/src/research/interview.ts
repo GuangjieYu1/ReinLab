@@ -815,19 +815,28 @@ export async function runInterviewTurn(
   let model: Record<string, unknown> | null = null;
   try {
     const fn = modelFnOf(depsObject);
-    const response = await fn({
-      system: buildInterviewSystemPrompt(),
-      user: buildInterviewUserPrompt({
-        brief: previous.brief ?? "",
-        messages: previous.messages,
-        message: rawMessage,
-        skill,
-        mode,
-        gaps,
-        materialRefs,
-      }),
-      maxTokens: 2048,
-    });
+    const response = await fn(
+      {
+        system: buildInterviewSystemPrompt(),
+        user: buildInterviewUserPrompt({
+          brief: previous.brief ?? "",
+          messages: previous.messages,
+          message: rawMessage,
+          skill,
+          mode,
+          gaps,
+          materialRefs,
+        }),
+        maxTokens: 2048,
+      },
+      {
+        account,
+        dossier: resolved.rootDossierId,
+        bench: "research",
+        role: "assist",
+        purpose: "research_json",
+      },
+    );
     let json: unknown = response;
     if (response && typeof response === "object" && "json" in response)
       json = (response as { json?: unknown }).json;

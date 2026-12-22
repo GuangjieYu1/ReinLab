@@ -262,6 +262,7 @@ export default function ResearchCaseSidebar({
         </div>
         {error && <p className="dm-msg">{error}</p>}
 
+        <div className="dm-scroll">
         {view === "archived" ? (
           archivedRows === null ? (
             <p className="dm-empty">正在读取…</p>
@@ -361,7 +362,9 @@ export default function ResearchCaseSidebar({
             </div>
           </div>
         )}
+        </div>
 
+        <div className="dm-foot">
         {creating ? (
           <form
             className="dm-new"
@@ -387,6 +390,7 @@ export default function ResearchCaseSidebar({
             ＋ 新建研究课题
           </button>
         )}
+        </div>
       </section>
       {msg && (
         <p className="dm-msg" role="alert">

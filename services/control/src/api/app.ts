@@ -35,6 +35,7 @@ import type { OpsOutcome } from "../explore/service";
 import type { MapConfig } from "../explore/map-config";
 import { registerKernelTools, type KernelToolCall } from "./kernel-tools";
 import { registerSettingsApi } from "./settings-api";
+import { registerInfraApi } from "./infra-api";
 import { registerResearchCaseApi } from "./research-case-api";
 import { registerCurriculumApi } from "./curriculum-api";
 import { pricingFromEnvironment, type PricingService } from "../budget/pricing";
@@ -64,16 +65,23 @@ export async function createApp(options: {
   kernelModels?: string[];
   /** 设置页 · 模型（供应商/key/价格/默认与各助手型号）。 */
   settings?: import("../settings/service").SettingsDeps;
+  /** 网关运行时依赖（时钟/取数注入；缺省用系统时钟与真实 fetch）。 */
+  gateway?: import("../settings/gateway").GatewayRuntimeOptions;
+  /** 主机依赖注册表 / 外部集成 / 存储清理注入（design/prd/56a §5）。 */
+  infra?: Omit<Partial<import("./infra-api").InfraApiOptions>, "db">;
   /** 群研的研究服务；没有就整个群研读写面不挂。 */
   swarm?: import("../swarm/service").SwarmService;
   /** 群研持久驱动；确认/干预/接单后唤醒一拍，读接口不触碰。 */
   swarmDriver?: SwarmDriver;
   /** 本机零费用 Magpie JSON 通道（用于 create_contract 定制契约）。 */
-  draftContractLlm?: (args: {
-    system: string;
-    user: string;
-    maxTokens?: number;
-  }) => Promise<{ json: unknown }>;
+  draftContractLlm?: (
+    args: {
+      system: string;
+      user: string;
+      maxTokens?: number;
+    },
+    context?: import("../research/magpie").MagpieChatContext,
+  ) => Promise<{ json: unknown }>;
   kernelTools?: {
     auth: import("../kernel/auth").KernelAuth;
     dispatch: (call: KernelToolCall) => Promise<unknown>;
@@ -369,7 +377,7 @@ export async function createApp(options: {
   const companionVault: CompanionVaultDeps = {
     root: vaultRootOf(options.creativeVault?.root),
     mirrorRoot: vaultMirrorRoot,
-    mesh2motion: options.creativeVault?.mesh2motion ?? { cacheRoot: join(vaultMirrorRoot, "mesh2motion") },
+    mesh2motion: options.creativeVault?.mesh2motion ?? { vaultCacheRoot: join(vaultMirrorRoot, "mesh2motion") },
     ...(options.creativeVault?.vision ? { vision: options.creativeVault.vision } : {}),
     ...(options.creativeVision ? { vision: options.creativeVision } : {}),
     ...(options.creativeVault?.polyhaven ? { polyhaven: options.creativeVault.polyhaven } : {}),
@@ -440,7 +448,19 @@ export async function createApp(options: {
     throw denied();
   });
   if (options.settings)
-    registerSettingsApi(app, { db: database, settings: options.settings });
+    registerSettingsApi(app, {
+      db: database,
+      settings: options.settings,
+      ...(options.gateway ? { gateway: options.gateway } : {}),
+    });
+  // 主机级基础设施：依赖注册表/基线、外部集成、存储清理（权限由 REINLAB_INFRA_ADMIN_ACCOUNT_ID 控制）。
+  registerInfraApi(app, {
+    db: database,
+    ...(options.settings ? { settings: options.settings } : {}),
+    ...(options.gateway ? { gateway: options.gateway } : {}),
+    ...(options.kernelHome ? { kernelHome: options.kernelHome } : {}),
+    ...(options.infra ?? {}),
+  });
 
   // 创作台会话（顾问/写作助手）也走这条路由，所以没有内核服务时照样要挂上。
   if (options.kernel || options.creativeWriter || options.creativeAdvisor)

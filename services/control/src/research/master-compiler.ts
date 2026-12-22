@@ -2544,12 +2544,21 @@ async function processClaimedCase(
       return row ? parseMasterRow(row) : null;
     });
   }
+  const boundChatJson: typeof magpieChatJson = (input, context) =>
+    chatJson(input, {
+      account,
+      dossier: claim.rootDossierId,
+      bench: "research",
+      role: "assist",
+      purpose: "research_json",
+      ...(context ?? {}),
+    });
   const compiled = await compileMasterContent({
     sources,
     blueprint: blueprintOf(claim.deliverableBlueprint),
     previousMaster,
     trigger: claim.trigger,
-    chatJson,
+    chatJson: boundChatJson,
   });
   await writeCompiledMaster(db, account, claim, compiled);
 }

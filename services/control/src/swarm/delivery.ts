@@ -111,6 +111,8 @@ export type DeliveryRuntime = {
   };
   dossierOf?: (client: Client, account: string, runId: string) => Promise<string | null>;
   extractCandidates?: (input: {
+    account?: string;
+    dossier?: string | null;
     text: string;
     evidence: Evidence[];
     signal: AbortSignal;
@@ -4459,6 +4461,8 @@ export async function backfillOnce(
           let extracted: { json: unknown; usage?: { inputTokens: number; outputTokens: number } };
           try {
             extracted = await rt.extractCandidates({
+              account,
+              dossier: prepared.dossierId,
               text: catalog.text,
               evidence: catalog.evidence,
               signal: controller.signal,

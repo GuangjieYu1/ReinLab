@@ -7,9 +7,11 @@
  */
 
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Catalog, Rig, Sequence } from '@reinlab/contracts';
 import { ApiFailure } from '../../api/errors';
+import { resolveDependency, type DepsConfigOptions } from '../../infra/deps-config';
 import { safeFetch, UpstreamFailure, type Lookup } from './net';
 
 export const MESH2MOTION_COMMIT = '2609e0345371763c4c390f751d79021285da04b1';
@@ -37,8 +39,57 @@ export type Mesh2MotionDeps = {
   transport?: typeof fetch;
   lookup?: Lookup;
   cacheRoot?: string;
+  /** 生产装配的兜底缓存目录（当前 vault mirror 下的 mesh2motion）；仍让位给 deps.json/env/vendor。 */
+  vaultCacheRoot?: string;
   upstreamBase?: string;
 };
+
+export type Mesh2MotionCacheOptions = DepsConfigOptions & {
+  explicit?: string | null;
+  vaultCacheRoot?: string;
+};
+
+/**
+ * 缓存根目录解析：调用者显式 cacheRoot > deps.json > REINLAB_MESH2MOTION_DIR >
+ * REINLAB_VENDOR_ROOT/mesh2motion > 当前 vault cacheRoot。
+ */
+export async function resolveMesh2MotionCacheRoot(
+  options: Mesh2MotionCacheOptions = {},
+): Promise<string> {
+  const explicit = options.explicit?.trim();
+  if (explicit) return resolve(explicit);
+  const home = options.home ?? homedir();
+  const env = options.env ?? process.env;
+  try {
+    const resolved = await resolveDependency('mesh2motion', {
+      ...(options.home !== undefined ? { home: options.home } : {}),
+      env,
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.repoRoot ? { repoRoot: options.repoRoot } : {}),
+      legacy: false,
+    });
+    if (resolved.path) {
+      if (resolved.explicit && !resolved.exists)
+        throw new ApiFailure('MESH2MOTION_PATH_MISSING', 503, `Mesh2Motion 配置路径不存在：${resolved.path}`);
+      return resolve(resolved.path);
+    }
+  } catch (error) {
+    if (error instanceof ApiFailure) throw error;
+    /* 配置文件损坏时继续走 vault 兜底，不阻断素材库 */
+  }
+  const fallback = options.vaultCacheRoot?.trim();
+  if (fallback && isAbsolute(fallback)) return resolve(fallback);
+  if (fallback) return resolve(fallback);
+  const mirror = env.REINLAB_VAULT_MIRROR?.trim() || join(home, 'ReinLab素材/_公共资产库');
+  return resolve(join(mirror, 'mesh2motion'));
+}
+
+async function effectiveCacheRoot(deps: Mesh2MotionDeps): Promise<string> {
+  return resolveMesh2MotionCacheRoot({
+    ...(deps.cacheRoot !== undefined ? { explicit: deps.cacheRoot } : {}),
+    ...(deps.vaultCacheRoot !== undefined ? { vaultCacheRoot: deps.vaultCacheRoot } : {}),
+  });
+}
 
 type LoadedClip = { slug: string; file: string; durationSec: number; loop: boolean; tags: string[] };
 type Loaded = {
@@ -50,8 +101,7 @@ const RIGS: Rig[] = ['human', 'dragon'];
 
 const loadRaw = async (deps: Mesh2MotionDeps): Promise<UpstreamManifest> => {
   if (deps.manifest) return deps.manifest as UpstreamManifest;
-  const cacheRoot = deps.cacheRoot;
-  if (!cacheRoot) throw new ApiFailure('UPSTREAM_FAILED', 502, 'Mesh2Motion 缓存目录没配置。');
+  const cacheRoot = await effectiveCacheRoot(deps);
   const manifestPath = join(cacheRoot, 'manifest.json');
   try {
     return JSON.parse(await readFile(manifestPath, 'utf8')) as UpstreamManifest;
@@ -193,8 +243,8 @@ export async function meshFile(deps: Mesh2MotionDeps, relativePath: string): Pro
   const path = String(relativePath ?? '');
   if (!loaded.files.has(path) || !/^(human|dragon)\/(model|skeleton)\.glb$|^(human|dragon)\/animations\/[a-zA-Z0-9._-]+\.glb$/.test(path))
     throw new ApiFailure('FILE_NOT_FOUND', 404, '这个 Mesh2Motion 文件不在固定清单内。');
-  if (!deps.cacheRoot) throw new ApiFailure('UPSTREAM_FAILED', 502, 'Mesh2Motion 缓存目录没配置。');
-  const target = join(deps.cacheRoot, ...path.split('/'));
+  const cacheRoot = await effectiveCacheRoot(deps);
+  const target = join(cacheRoot, ...path.split('/'));
   try {
     const info = await stat(target);
     if (info.isFile() && info.size > 1000) return { path: target, bytes: await readFile(target) };

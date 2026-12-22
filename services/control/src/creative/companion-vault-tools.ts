@@ -1032,7 +1032,7 @@ async function executeDecompose(ctx: CompanionToolContext, input: Record<string,
     root: ctx.vault.root,
     mirrorRoot: ctx.vault.mirrorRoot,
     vision: ctx.vault.vision,
-    mesh2motion: { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') },
+    mesh2motion: { vaultCacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') },
     downloadDir: folderOf(ctx.vault.download ?? {}),
     ...(ctx.vault.kimodoRunner ? { kimodoRunner: ctx.vault.kimodoRunner } : {}),
   };
@@ -1220,7 +1220,7 @@ async function recordScenePreviews(ctx: CompanionToolContext, input: Record<stri
 
   const blenderEngine: 'eevee' | 'cycles' = input.engine === 'cycles' ? 'cycles' : 'eevee';
   const blenderOutput: 'video' | 'still' = input.output === 'still' ? 'still' : 'video';
-  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
+  const mesh2motion = ctx.vault.mesh2motion ?? { vaultCacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
   const blenderDone: string[] = [];
   const blenderFailed: string[] = [];
   for (const shot of blenderShots) {
@@ -1394,7 +1394,7 @@ async function blenderRenderPreviewTool(ctx: CompanionToolContext, input: Record
   const output = input.output === 'still' ? 'still' : 'video';
   const force = input.force === true;
 
-  const mesh2motion = ctx.vault.mesh2motion ?? { cacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
+  const mesh2motion = ctx.vault.mesh2motion ?? { vaultCacheRoot: join(ctx.vault.mirrorRoot, 'mesh2motion') };
   if (input.shotId) {
     const targets = resolveTargetShots(world.document, { shotId: input.shotId, workId: input.workId, sceneId: input.sceneId }, ctx.context);
     const shot = targets[0]!;

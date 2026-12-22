@@ -10,6 +10,7 @@ import { constants as fsConstants } from 'node:fs';
 import { platform, arch } from 'node:os';
 import { promisify } from 'node:util';
 import type { BlenderStatus } from '@reinlab/contracts';
+import { resolveDependency } from '../../infra/deps-config';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,26 +31,14 @@ const isExecutable = async (p: string): Promise<string | null> => {
 };
 
 export async function resolveBlenderBin(): Promise<string | null> {
-  const candidates: string[] = [];
-  const envBin = process.env.REINLAB_BLENDER_BIN?.trim();
-  if (envBin) candidates.push(envBin);
-  if (platform() === 'darwin') {
-    candidates.push('/Applications/Blender.app/Contents/MacOS/Blender');
-    candidates.push('/opt/homebrew/bin/blender');
-    candidates.push('/usr/local/bin/blender');
-  }
-  for (const c of candidates) {
-    const resolved = await isExecutable(c);
-    if (resolved) return resolved;
-  }
   try {
-    const { stdout } = await execFileAsync('which', ['blender'], { timeout: 3000 });
-    const found = stdout.trim().split(/\r?\n/)[0];
-    if (found) return await isExecutable(found);
+    // 统一优先级：deps.json 覆写 > REINLAB_BLENDER_BIN > 历史路径 / PATH。
+    const resolved = await resolveDependency('blender');
+    if (!resolved.path || !resolved.exists) return null;
+    return await isExecutable(resolved.path);
   } catch {
-    /* not on PATH */
+    return null;
   }
-  return null;
 }
 
 export function cleanBlenderEnv(workDir: string): Record<string, string> {

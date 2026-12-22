@@ -251,7 +251,9 @@ export function registerVaultApi(app: Hono<ApiEnv>, database: Database, options:
   const mirrorRoot = mirrorRootOf(options.mirrorRoot);
   const meshDeps: Mesh2MotionDeps = {
     ...options.mesh2motion,
-    cacheRoot: options.mesh2motion?.cacheRoot ?? join(mirrorRoot, 'mesh2motion'),
+    ...(options.mesh2motion?.cacheRoot
+      ? {}
+      : { vaultCacheRoot: join(mirrorRoot, 'mesh2motion') }),
   };
   const downloadDeps: DownloadDeps = options.download ?? {};
   const downloadFolder = folderOf(downloadDeps);

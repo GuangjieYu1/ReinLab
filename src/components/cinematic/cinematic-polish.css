@@ -1,6 +1,6 @@
 /* Only the focused cassette receives layered optics; the array shares one baked texture. */
 .cassette-array-texture { display: block; width: 100%; height: 100%; pointer-events: none; user-select: none; }
-.cine-cassette:not(.selected) .cassette-front { background: #e8e4db; box-shadow: none; border-color: #f9f6e9; }
+.cine-cassette:not(.selected) .cassette-front { background: #e8e4db url('/cassette-array.svg') center / 100% 100% no-repeat; box-shadow: none; border-color: #f9f6e9; }
 .cine-cassette.selected .cassette-front { background: linear-gradient(125deg, #fffef417, #e8dfc909 52%, #b6ac9520); box-shadow: inset 0 0 0 2px #fffdf078, inset 0 0 0 5px #b9b29d38; }
 .cassette-mechanism { position: absolute; left: -250px; top: -370px; width: 500px; height: 370px; display: block; transform: translateZ(2px); backface-visibility: hidden; }
 .cassette-mechanism > img { display: block; width: 100%; height: 100%; pointer-events: none; }
@@ -19,7 +19,7 @@
 .cassette-etching { text-shadow: 0 1px #ffffe887; }.cassette-serial { color: #747a67; }
 .cine-ground-shadow { filter: none; background: radial-gradient(ellipse, #847d652c, transparent 67%); }
 .cine-drawing-logo, .cine-welcome, .cine-whiteout { will-change: transform, opacity; }
-.cine-cassette { will-change: transform; }
+.cine-cassette.selected { will-change: transform; }
 .cine-boot-background > svg { will-change: transform; filter: none; }
 
 /* A real form, but deliberately no authentication service or credential persistence. */
