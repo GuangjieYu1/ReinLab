@@ -541,7 +541,7 @@
   z-index: 2;
 }
 
-/* SVG 管网层 */
+/* SVG 管网层（60fps 流体水流质感） */
 .rc-pipes-svg {
   position: absolute;
   inset: 0;
@@ -550,15 +550,51 @@
   pointer-events: none;
   z-index: 2;
 }
-.rc-pipe-casing { fill: none; stroke: rgba(20, 18, 19, 0.12); stroke-width: 11; stroke-linejoin: round; }
-.rc-pipe-core { fill: none; stroke: var(--rh-ink-3, #6b6865); stroke-width: 2; stroke-linejoin: round; }
-.rc-pipe-lit { fill: none; stroke: var(--rh-accent, #ff7a1a); stroke-width: 3.2; stroke-linejoin: round; }
-.rc-pipe-skip { fill: none; stroke: rgba(20, 18, 19, 0.35); stroke-width: 1.8; stroke-dasharray: 5 5; stroke-linejoin: round; }
-.rc-pipe-skip.is-active { stroke: var(--rh-ink, #141213); stroke-width: 2.6; }
-.rc-pipe-jump { fill: none; stroke: rgba(214, 64, 43, 0.36); stroke-width: 2; stroke-dasharray: 7 5; stroke-linejoin: round; }
-.rc-pipe-jump.is-active { stroke: var(--rh-danger, #d6402b); stroke-width: 3.2; filter: drop-shadow(0 0 6px rgba(214, 64, 43, 0.45)); }
-.rc-pipe-bypass { fill: none; stroke: rgba(107, 104, 101, 0.45); stroke-width: 2; stroke-dasharray: 4 4; stroke-linejoin: round; }
-.rc-pipe-bypass.is-open { stroke: #059669; stroke-width: 2.8; stroke-dasharray: 8 5; }
+.rc-pipe-casing { fill: none; stroke: rgba(20, 18, 19, 0.11); stroke-width: 12; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-core { fill: none; stroke: rgba(107, 104, 101, 0.55); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-hydrated { fill: none; stroke: rgba(255, 122, 26, 0.34); stroke-width: 4.5; stroke-linecap: round; stroke-linejoin: round; }
+.rc-pipe-liquid {
+  fill: none;
+  stroke: var(--rh-accent, #ff7a1a);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 6px rgba(255, 122, 26, 0.65));
+}
+.rc-pipe-liquid-core {
+  fill: none;
+  stroke: #fff3d6;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.9;
+}
+.rc-pipe-skip { fill: none; stroke: rgba(20, 18, 19, 0.28); stroke-width: 1.8; stroke-dasharray: 5 5; stroke-linejoin: round; }
+.rc-pipe-skip-liquid {
+  fill: none;
+  stroke: var(--rh-ink, #141213);
+  stroke-width: 3.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rc-pipe-jump { fill: none; stroke: rgba(214, 64, 43, 0.28); stroke-width: 2; stroke-dasharray: 7 5; stroke-linejoin: round; }
+.rc-pipe-jump-liquid {
+  fill: none;
+  stroke: var(--rh-danger, #d6402b);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 7px rgba(214, 64, 43, 0.72));
+}
+.rc-pipe-bypass { fill: none; stroke: rgba(107, 104, 101, 0.35); stroke-width: 2; stroke-dasharray: 4 4; stroke-linejoin: round; }
+.rc-pipe-bypass-liquid {
+  fill: none;
+  stroke: #059669;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 6px rgba(5, 150, 105, 0.55));
+}
 .rc-svg-label { font: 700 9px/1 var(--rh-f-mono, monospace); fill: var(--rh-ink-3, #6b6865); letter-spacing: .06em; }
 .rc-svg-label.is-jump { fill: var(--rh-danger, #d6402b); }
 .rc-svg-label.is-tap { fill: #059669; }
@@ -604,6 +640,17 @@
   transform-origin: top left;
 }
 .rc-station:hover { transform: translate(calc(-50% - 2px), calc(-50% - 2px)); z-index: 12; }
+.rc-station[data-computing='true'] {
+  border-color: var(--rh-accent, #ff7a1a);
+  box-shadow: 0 0 0 1.5px var(--rh-accent, #ff7a1a), 0 10px 26px rgba(255, 122, 26, 0.28);
+  transform: translate(calc(-50% - 2px), calc(-50% - 2px));
+  z-index: 16;
+}
+.rc-station[data-computing='true']::before { background: var(--rh-accent-wash, #ffeadb); border-color: var(--rh-accent, #ff7a1a); }
+.rc-station[data-computing='true']::after { background: var(--rh-accent, #ff7a1a); border-color: var(--rh-accent, #ff7a1a); }
+.rc-station[data-computed='true']:not([data-computing='true']) {
+  border-color: var(--rh-ink, #141213);
+}
 .rc-station[data-active] {
   border-color: var(--rh-accent, #ff7a1a);
   box-shadow: 0 0 0 1px var(--rh-accent, #ff7a1a), 0 8px 22px rgba(255, 122, 26, 0.22);
@@ -612,6 +659,10 @@
 .rc-station[data-active]::before { background: var(--rh-accent-wash, #ffeadb); border-color: var(--rh-accent, #ff7a1a); }
 .rc-station[data-active]::after { background: var(--rh-accent, #ff7a1a); border-color: var(--rh-accent, #ff7a1a); }
 .rc-station[data-alert] { border-color: var(--rh-danger, #d6402b); }
+.rc-station[data-alert][data-computing='true'] {
+  border-color: var(--rh-danger, #d6402b);
+  box-shadow: 0 0 0 2px var(--rh-danger, #d6402b), 0 10px 28px rgba(214, 64, 43, 0.34);
+}
 .rc-station[data-tap-vault] {
   width: 16%;
   min-width: 148px;
@@ -623,6 +674,73 @@
   border-style: solid;
   border-color: #059669;
   background: #effbf5;
+}
+
+/* 节点内部流体注入与计算充能条（60fps 直接由 ref 驱动 width） */
+.rc-compute-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  background: transparent;
+  overflow: hidden;
+  pointer-events: none;
+}
+.rc-compute-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--rh-accent, #ff7a1a), var(--rh-signal, #c2f63a));
+}
+.rc-station[data-alert] .rc-compute-fill {
+  background: linear-gradient(90deg, var(--rh-danger, #d6402b), var(--rh-accent, #ff7a1a));
+}
+.rc-station[data-tap-vault] .rc-compute-fill {
+  background: linear-gradient(90deg, #059669, var(--rh-signal, #c2f63a));
+}
+/* 水流撞击节点时向外扩散的脉冲圈 */
+.rc-ripple {
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid var(--rh-accent, #ff7a1a);
+  opacity: 0;
+  pointer-events: none;
+}
+.rc-station[data-computing='true'] .rc-ripple {
+  animation: rc-ripple-out 560ms var(--rh-ease-enter, ease-out) both;
+}
+.rc-station[data-alert][data-computing='true'] .rc-ripple {
+  border-color: var(--rh-danger, #d6402b);
+}
+.rc-station[data-computing='true'] .rc-st-no {
+  background: var(--rh-accent, #ff7a1a);
+  color: var(--rh-ink, #141213);
+}
+.rc-station[data-computing='true'] .rc-st-badge {
+  background: var(--rh-accent, #ff7a1a);
+  border-color: var(--rh-ink, #141213);
+  color: var(--rh-ink, #141213);
+}
+
+/* 流速档位选择 */
+.rc-speed-seg {
+  display: inline-flex;
+  border: 1px solid var(--rh-ink, #141213);
+  background: var(--rh-white, #fbfbf9);
+}
+.rc-speed-seg button {
+  height: 28px;
+  padding: 0 7px;
+  border: 0;
+  border-right: 1px solid var(--rh-line, #c9c6c0);
+  background: transparent;
+  font: 600 10px/1 var(--rh-f-mono, monospace);
+  color: var(--rh-ink-3, #6b6865);
+}
+.rc-speed-seg button:last-child { border-right: 0; }
+.rc-speed-seg button[aria-pressed='true'] {
+  background: var(--rh-ink, #141213);
+  color: var(--rh-signal, #c2f63a);
 }
 
 .rc-aperture-ring {
@@ -860,6 +978,10 @@
   100% { top: 100%; opacity: 0; }
 }
 @keyframes rc-heat-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
+@keyframes rc-ripple-out {
+  0% { transform: scale(0.98); opacity: 0.9; }
+  100% { transform: scale(1.07, 1.18); opacity: 0; }
+}
 
 .rc-shell[data-motion='reduce'] *,
 .rc-shell[data-motion='reduce'] *::before,

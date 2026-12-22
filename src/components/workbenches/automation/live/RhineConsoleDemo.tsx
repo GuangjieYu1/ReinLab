@@ -11,6 +11,21 @@ interface RhineConsoleDemoProps {
 type ScenarioId = 'aviation' | 'radar';
 type NodeId = 'n1' | 'n2' | 'n3a' | 'n3b' | 'n4a' | 'n4b' | 'n5' | 'n6' | 'tap' | 'n7' | 'n8';
 
+type EdgeKey =
+  | 'e_1_2'
+  | 'e_2_3a'
+  | 'e_2_3b'
+  | 'e_2_7_skip'
+  | 'e_3a_4a'
+  | 'e_3b_4b'
+  | 'e_4a_5_merge'
+  | 'e_4b_5_merge'
+  | 'e_4a_8_jump'
+  | 'e_5_6'
+  | 'e_6_tap_bypass'
+  | 'e_6_7_turn'
+  | 'e_7_8';
+
 interface StationNode {
   id: NodeId;
   no: string;
@@ -27,61 +42,79 @@ interface StationNode {
   insight: string;
   alert?: boolean;
   isTapVault?: boolean;
+  /** 流体波前抵达触发计算的连续时间窗口 [startSec, endSec]（总循环周期 CYCLE_SEC） */
+  tComputeStart: number;
+  tComputeEnd: number;
+  /** 是否在计算完成瞬间推入左侧流式图谱栏 */
+  emitFeed?: boolean;
 }
 
-/** 一次波前推进阶段：每个阶段从上一组节点沿着对应管道“一次性”行进到下一组节点，绝不 A→B 反复循环！ */
-interface WaveStage {
-  stageIdx: number;
-  label: string;
-  activeNodes: NodeId[];
-  /** 本拍一次性行进的管道 key（每个粒子只走 0→1 一遍即抵达！） */
-  transitEdges: EdgeKey[];
-  /** 抵达后推入左侧流式图谱栏的节点 */
-  pushFeedNode: NodeId;
-  /** 仅真正紧急事态才触发主屏紧急弹窗 */
-  triggersEmergency?: boolean;
+interface EdgeSpec {
+  d: string;
+  kind: 'main' | 'skip' | 'jump' | 'bypass';
+  /** 流体前沿从起点流出与抵达终点的时间（秒） */
+  tStart: number;
+  tEnd: number;
+  /** 流体拖尾长度占管长比例（如 0.48 代表一段柔顺发光液柱流过） */
+  ribbonRatio: number;
 }
 
-type EdgeKey =
-  | 'e_1_2'
-  | 'e_2_3a'
-  | 'e_2_3b'
-  | 'e_2_7_skip'
-  | 'e_3a_4a'
-  | 'e_3b_4b'
-  | 'e_4a_5_merge'
-  | 'e_4b_5_merge'
-  | 'e_4a_8_jump'
-  | 'e_5_6'
-  | 'e_6_tap_bypass'
-  | 'e_6_7_turn'
-  | 'e_7_8';
+const CYCLE_SEC = 11.4;
 
-// 1120 × 600 精密二维多拓扑管网坐标（分支 Fork + 聚合 Merge + 旁路 Bypass + 跳跃 Skip/Express Jump + 蛇形折返）
-const EDGE_PATHS: Record<EdgeKey, { d: string; kind: 'main' | 'skip' | 'jump' | 'bypass' }> = {
-  // Deck 1 主干：01 -> 02
-  e_1_2: { d: 'M 134 102 L 380 102', kind: 'main' },
-  // 02 分支 Fork：拆成上支路 A（延误）与下支路 B（收益）
-  e_2_3a: { d: 'M 380 102 L 498 102 Q 524 102 524 76 L 524 72 Q 524 56 546 56 L 694 56', kind: 'main' },
-  e_2_3b: { d: 'M 380 102 L 498 102 Q 524 102 524 128 L 524 156 Q 524 174 546 174 L 694 174', kind: 'main' },
-  // 低险快通跳跃 Skip：02 直接垂直下跳到 07（跳过中间重算子）
-  e_2_7_skip: { d: 'M 380 102 L 222 102 Q 198 102 198 128 L 198 486 Q 198 516 226 516 L 325 516', kind: 'skip' },
-  // 并行双支路推进：03A -> 04A & 03B -> 04B
-  e_3a_4a: { d: 'M 694 56 L 940 56', kind: 'main' },
-  e_3b_4b: { d: 'M 694 174 L 940 174', kind: 'main' },
-  // 右侧 U-Turn 汇流聚合 Merge：04A 与 04B 在右侧弯管汇合后右→左进入 05
-  e_4a_5_merge: { d: 'M 940 56 L 1038 56 Q 1064 56 1064 82 L 1064 294 Q 1064 320 1038 320 L 795 320', kind: 'main' },
-  e_4b_5_merge: { d: 'M 940 174 L 1038 174 Q 1064 174 1064 200 L 1064 294 Q 1064 320 1038 320 L 795 320', kind: 'main' },
-  // 高危急诊跳跃 Express Jump：04A 探测极端偏离时沿最外侧急诊轨直跳 08！
-  e_4a_8_jump: { d: 'M 940 56 L 1072 56 Q 1098 56 1098 84 L 1098 488 Q 1098 516 1070 516 L 850 516', kind: 'jump' },
-  // Deck 2 反向折返：05 -> 06
-  e_5_6: { d: 'M 795 320 L 426 320', kind: 'main' },
-  // 06 旁路分流 Bypass：向下分流至冷存旁路库 TAP-01
-  e_6_tap_bypass: { d: 'M 426 320 L 426 420 L 570 420', kind: 'bypass' },
-  // 左侧 U-Turn 折返：06 绕左侧弯管向下进入 07
-  e_6_7_turn: { d: 'M 426 320 L 78 320 Q 52 320 52 346 L 52 490 Q 52 516 78 516 L 325 516', kind: 'main' },
-  // Deck 3 终段：07 -> 08
-  e_7_8: { d: 'M 325 516 L 850 516', kind: 'main' },
+// 1120 × 600 精密二维多拓扑管网 + 连续无停顿水流时间表（数据如水流般连续注入、分支、汇流、旁路、跳跃、触发计算！）
+const EDGE_SPECS: Record<EdgeKey, EdgeSpec> = {
+  e_1_2: {
+    d: 'M 134 102 L 380 102',
+    kind: 'main', tStart: 0.45, tEnd: 1.25, ribbonRatio: 0.55,
+  },
+  e_2_3a: {
+    d: 'M 380 102 L 498 102 Q 524 102 524 76 L 524 72 Q 524 56 546 56 L 694 56',
+    kind: 'main', tStart: 1.75, tEnd: 2.75, ribbonRatio: 0.50,
+  },
+  e_2_3b: {
+    d: 'M 380 102 L 498 102 Q 524 102 524 128 L 524 156 Q 524 174 546 174 L 694 174',
+    kind: 'main', tStart: 1.75, tEnd: 2.80, ribbonRatio: 0.50,
+  },
+  e_2_7_skip: {
+    d: 'M 380 102 L 222 102 Q 198 102 198 128 L 198 486 Q 198 516 226 516 L 325 516',
+    kind: 'skip', tStart: 1.85, tEnd: 4.35, ribbonRatio: 0.34,
+  },
+  e_3a_4a: {
+    d: 'M 694 56 L 940 56',
+    kind: 'main', tStart: 3.25, tEnd: 4.05, ribbonRatio: 0.56,
+  },
+  e_3b_4b: {
+    d: 'M 694 174 L 940 174',
+    kind: 'main', tStart: 3.30, tEnd: 4.10, ribbonRatio: 0.56,
+  },
+  e_4a_5_merge: {
+    d: 'M 940 56 L 1038 56 Q 1064 56 1064 82 L 1064 294 Q 1064 320 1038 320 L 795 320',
+    kind: 'main', tStart: 4.55, tEnd: 5.95, ribbonRatio: 0.44,
+  },
+  e_4b_5_merge: {
+    d: 'M 940 174 L 1038 174 Q 1064 174 1064 200 L 1064 294 Q 1064 320 1038 320 L 795 320',
+    kind: 'main', tStart: 4.60, tEnd: 5.95, ribbonRatio: 0.46,
+  },
+  e_4a_8_jump: {
+    d: 'M 940 56 L 1072 56 Q 1098 56 1098 84 L 1098 488 Q 1098 516 1070 516 L 850 516',
+    kind: 'jump', tStart: 4.60, tEnd: 6.75, ribbonRatio: 0.36,
+  },
+  e_5_6: {
+    d: 'M 795 320 L 426 320',
+    kind: 'main', tStart: 6.45, tEnd: 7.35, ribbonRatio: 0.54,
+  },
+  e_6_tap_bypass: {
+    d: 'M 426 320 L 426 420 L 570 420',
+    kind: 'bypass', tStart: 7.85, tEnd: 8.65, ribbonRatio: 0.56,
+  },
+  e_6_7_turn: {
+    d: 'M 426 320 L 78 320 Q 52 320 52 346 L 52 490 Q 52 516 78 516 L 325 516',
+    kind: 'main', tStart: 7.85, tEnd: 9.25, ribbonRatio: 0.44,
+  },
+  e_7_8: {
+    d: 'M 325 516 L 850 516',
+    kind: 'main', tStart: 9.75, tEnd: 10.65, ribbonRatio: 0.52,
+  },
 };
 
 const AVIATION_NODES: Record<NodeId, StationNode> = {
@@ -89,79 +122,90 @@ const AVIATION_NODES: Record<NodeId, StationNode> = {
     id: 'n1', no: '01', title: '航班与收益源接入', shortName: '源流接入', kindTag: 'INGEST',
     xPct: 12, yPct: 17, metricLabel: '入站', metricValue: '39 行/拍', subText: '2 路源表 · 实时',
     chartKind: 'tree_split', chartTitle: '源数据实时分流树 (39条)',
-    insight: '入站观测立刻按业务域拆树：延误流 35 条（3 条主力干线），收益流 4 条，PVG-SZX 干线流量显著抬头。',
+    insight: '水流一经入站立刻按业务域拆树：延误流 35 条（3 条主力干线），收益流 4 条，PVG-SZX 流量抬头。',
+    tComputeStart: 0.0, tComputeEnd: 0.48, emitFeed: true,
   },
   n2: {
     id: 'n2', no: '02', title: '清洗对齐 & 分流闸', shortName: '清洗分流', kindTag: 'FORK',
     xPct: 34, yPct: 17, metricLabel: '留存', metricValue: '92.3%', subText: '拆双支路 + 快通',
     chartKind: 'waterfall', chartTitle: '清洗损耗瀑布 & 三路分发',
-    insight: '拦截 3 条脏记录后分三路路由：延误流进上支路 A，收益流进下支路 B，正常心跳经左侧 SKIP 快通线直达仲裁。',
+    insight: '滤除 3 条脏记录后水流立即一分为三：延误支路 A、收益支路 B，以及左侧 SKIP 低险快通线。',
+    tComputeStart: 1.22, tComputeEnd: 1.78, emitFeed: true,
   },
   n3a: {
     id: 'n3a', no: '03A', title: '28日延误基线', shortName: '延误基线', kindTag: 'BRANCH A',
     xPct: 62, yPct: 9.5, metricLabel: 'P50 基线', metricValue: '14.0m', subText: 'P90 上界 26m',
     chartKind: 'band', chartTitle: '28日延误置信带 vs 实时突刺',
-    insight: '阴影带为 28 日同期 P10–P90 包络；MU9802 (46m) 与 CA1301 (42m) 明显击穿历史 90 分位上界。',
+    insight: '阴影带为 28 日 P10–P90 包络；MU9802 (46m) 与 CA1301 (42m) 击穿历史 90 分位上界。',
+    tComputeStart: 2.72, tComputeEnd: 3.28, emitFeed: true,
   },
   n3b: {
     id: 'n3b', no: '03B', title: '航线收益基线', shortName: '收益基线', kindTag: 'BRANCH B',
     xPct: 62, yPct: 29, metricLabel: 'RASK 基线', metricValue: '0.46 元', subText: '并行支路 B',
     chartKind: 'yield_bar', chartTitle: '并行支路 B · 航线座公里收益对照',
-    insight: '与延误支路并发运行：PEK-SHA 与 PVG-SZX 收益保持稳健，CAN-PEK 受备降影响出现 -9.2% 收益折损。',
+    insight: '与延误支路并发计算：PEK-SHA 与 PVG-SZX 稳健，CAN-PEK 受备降影响折损 -9.2%。',
+    tComputeStart: 2.78, tComputeEnd: 3.32, emitFeed: false,
   },
   n4a: {
     id: 'n4a', no: '04A', title: '延误偏离算子', shortName: '延误算子', kindTag: 'JUMP SRC',
     xPct: 84, yPct: 9.5, metricLabel: '峰值偏离', metricValue: '+32.0m', subText: '触发急诊直通跳线',
     chartKind: 'xray_hist', chartTitle: '数值变形链 + 偏离频谱分布',
-    insight: 'MU9802 (46m−14m=+32m) 越界且接近极值，系统同步沿最外侧红虚线 JUMP 轨向出口发送高危预通告！',
+    insight: 'MU9802 (46m−14m=+32m) 越界触发极值，水流分出一道朱红急诊流沿右侧 JUMP 轨直奔出口！',
     alert: true,
+    tComputeStart: 4.02, tComputeEnd: 4.58, emitFeed: true,
   },
   n4b: {
     id: 'n4b', no: '04B', title: 'RASK 偏离算子', shortName: '收益算子', kindTag: 'BRANCH B',
     xPct: 84, yPct: 29, metricLabel: '最大折损', metricValue: '-9.2%', subText: '汇入 R1 弯管',
     chartKind: 'yield_bar', chartTitle: '收益偏离评分与汇流准备',
-    insight: '收益侧未触及硬红线，但作为上下文权重随 R1 右侧弯管与延误支路重新汇流聚合。',
+    insight: '收益侧未触红线，但作为上下文权重随 R1 右弯管与延误流无缝汇合。',
+    tComputeStart: 4.08, tComputeEnd: 4.62, emitFeed: false,
   },
   n5: {
     id: 'n5', no: '05', title: '双路汇流归因聚合', shortName: '汇流归因', kindTag: 'MERGE',
     xPct: 71, yPct: 53.5, metricLabel: '主因收敛', metricValue: '78% 集中', subText: 'A+B 汇流 · 右→左',
     chartKind: 'attr_tree', chartTitle: '延误+收益双路根因归因树',
-    insight: '双支路在 R1 弯管合流后建树归因：52% 源于 PVG 华东流控，26% 源于 CAN 雷雨备降，绝非孤立偶发。',
+    insight: '两股支流在 R1 汇合后触发归因树计算：52% 源于 PVG 流控，26% 源于 CAN 雷雨备降。',
+    tComputeStart: 5.92, tComputeEnd: 6.48, emitFeed: true,
   },
   n6: {
     id: 'n6', no: '06', title: '信息防丢哨兵阀', shortName: '哨兵旁路', kindTag: 'BYPASS',
     xPct: 38, yPct: 53.5, metricLabel: '列裁剪', metricValue: '丢 21/35', subText: '向下分流旁路库',
     chartKind: 'sentinel_valve', chartTitle: '聚合口列丢失审计 & 旁路开关',
-    insight: '聚合口裁剪了明细列 gate_change_reason（丢 60%）；点击下方开关即可把明细沿绿色旁路支管实时导入 TAP-01。',
+    insight: '聚合口裁剪了 gate_change_reason（丢 60%）；开启旁路阀后，一股绿色支流实时分流进 TAP-01 冷库。',
     alert: true,
+    tComputeStart: 7.32, tComputeEnd: 7.88, emitFeed: true,
   },
   tap: {
     id: 'tap', no: 'TAP', title: '旁路冷存库', shortName: '旁路冷存', kindTag: 'VAULT',
-    xPct: 51, yPct: 70, metricLabel: '旁路存证', metricValue: '待开启', subText: '零侵入原始快照',
+    xPct: 51, yPct: 70, metricLabel: '旁路存证', metricValue: '21 行已存', subText: '零侵入原始快照',
     chartKind: 'sentinel_valve', chartTitle: 'TAP-01 旁路存证冷库状态',
-    insight: '旁路支管与主干完全解耦，即便开启全量明细存档也不增加主链路延迟。',
+    insight: '旁路支管与主干解耦，原始明细随绿色支流实时落盘，不拖慢主干流速。',
     isTapVault: true,
+    tComputeStart: 8.62, tComputeEnd: 9.15, emitFeed: false,
   },
   n7: {
     id: 'n7', no: '07', title: '2/3 滑动窗口仲裁', shortName: '窗口仲裁', kindTag: 'FSM',
     xPct: 29, yPct: 86, metricLabel: '消峰拦截', metricValue: '拦 1 误报', subText: '接主干 + SKIP 快通',
     chartKind: 'fsm_votes', chartTitle: '2/3 滑窗状态机投票矩阵',
-    insight: 'CZ3109 单拍毛刺被静默消峰；MU9802 与 CA1301 连续两拍命中阈值，正式满足 FIRING 升级条件。',
+    insight: '主干与 SKIP 快通流汇入仲裁器：CZ3109 单拍毛刺被消峰，MU9802 / CA1301 满足 2/3 FIRING。',
+    tComputeStart: 9.22, tComputeEnd: 9.78, emitFeed: true,
   },
   n8: {
     id: 'n8', no: '08', title: '站内紧急风控出口', shortName: '紧急出口', kindTag: 'ALERT',
     xPct: 76, yPct: 86, metricLabel: '紧急触发', metricValue: '2 条红灯', subText: '主干 + JUMP 汇聚',
     chartKind: 'knob_alert', chartTitle: '紧急事态处置 & 阈值门禁试算',
-    insight: '主干仲裁与右侧 JUMP 急诊线在此汇合确认：触发主屏紧急事态拦截，支持在线调参并校验 Golden TP 零漏报。',
+    insight: '主干水流与右侧 JUMP 急诊流最终汇合：确认 2 条紧急预警，可随时调参验证门禁。',
     alert: true,
+    tComputeStart: 10.62, tComputeEnd: 11.20, emitFeed: true,
   },
 };
 
 const RADAR_OVERRIDES: Partial<Record<NodeId, Partial<StationNode>>> = {
   n1: { title: 'ADS-B 空域雷达接入', shortName: '雷达接入', metricValue: '142 架次', chartTitle: '空域目标扇区分流树 (142架)' },
   n2: { title: '航迹去噪 & 扇区分流', shortName: '航迹分流', metricValue: '96.5%', chartTitle: '信号去噪瀑布 & 三路分发' },
-  n3a: { title: '垂直剖面基线对齐', shortName: '剖面基线', metricValue: '-9.5 m/s', chartTitle: '24h 垂直速度包络 vs 急降落点' },
-  n3b: { title: '走廊密度基线对齐', shortName: '密度基线', metricValue: '84% 负荷', chartTitle: '并行支路 B · 扇区密度对照' },
+  n3a: { title: '垂直剖面基线', shortName: '剖面基线', metricValue: '-9.5 m/s', chartTitle: '24h 垂直速度包络 vs 急降落点' },
+  n3b: { title: '走廊密度基线', shortName: '密度基线', metricValue: '84% 负荷', chartTitle: '并行支路 B · 扇区密度对照' },
   n4a: { title: '急降率偏离算子', shortName: '急降算子', metricValue: '-14.8 m/s', chartTitle: '下降率变形链 + 急降频谱' },
   n4b: { title: '终端盘旋密度算子', shortName: '盘旋算子', metricValue: '+18% 拥挤', chartTitle: '终端区负荷偏离评分' },
   n5: { title: '空域态势汇流归因', shortName: '态势归因', metricValue: '64% ZSPD', chartTitle: '空域异常双路归因树' },
@@ -170,58 +214,14 @@ const RADAR_OVERRIDES: Partial<Record<NodeId, Partial<StationNode>>> = {
   n8: { title: '空域紧急态势出口', shortName: '紧急态势', metricValue: '2 条红灯', chartTitle: '空域紧急态势 & 灵敏度旋钮' },
 };
 
-// 8 拍真实单次推进波前（每拍走 1 次，包含分支并发、聚合汇流、快通跳跃、旁路分流与急诊直通）
-const WAVE_STAGES: WaveStage[] = [
-  { stageIdx: 0, label: '01 源流接入', activeNodes: ['n1'], transitEdges: [], pushFeedNode: 'n1' },
-  { stageIdx: 1, label: '02 清洗与三路分流', activeNodes: ['n2'], transitEdges: ['e_1_2'], pushFeedNode: 'n2' },
-  {
-    stageIdx: 2,
-    label: '03A/03B 双支路并发 + SKIP 快通',
-    activeNodes: ['n3a', 'n3b'],
-    transitEdges: ['e_2_3a', 'e_2_3b', 'e_2_7_skip'],
-    pushFeedNode: 'n3a',
-  },
-  {
-    stageIdx: 3,
-    label: '04A/04B 双算子并发（高危触发 JUMP）',
-    activeNodes: ['n4a', 'n4b'],
-    transitEdges: ['e_3a_4a', 'e_3b_4b'],
-    pushFeedNode: 'n4a',
-  },
-  {
-    stageIdx: 4,
-    label: '05 右弯管 R1 双路汇流聚合 + 急诊 JUMP 直通',
-    activeNodes: ['n5'],
-    transitEdges: ['e_4a_5_merge', 'e_4b_5_merge', 'e_4a_8_jump'],
-    pushFeedNode: 'n5',
-  },
-  {
-    stageIdx: 5,
-    label: '06 哨兵检测 + 旁路分流 TAP-01',
-    activeNodes: ['n6', 'tap'],
-    transitEdges: ['e_5_6', 'e_6_tap_bypass'],
-    pushFeedNode: 'n6',
-  },
-  {
-    stageIdx: 6,
-    label: '07 左弯管 L2 折返 → 2/3 窗口仲裁',
-    activeNodes: ['n7'],
-    transitEdges: ['e_6_7_turn'],
-    pushFeedNode: 'n7',
-  },
-  {
-    stageIdx: 7,
-    label: '08 紧急风控出口 · 2/3 FIRING',
-    activeNodes: ['n8'],
-    transitEdges: ['e_7_8'],
-    pushFeedNode: 'n8',
-    triggersEmergency: true,
-  },
-];
+const ALL_EDGE_KEYS = Object.keys(EDGE_SPECS) as EdgeKey[];
+const ALL_BOARD_NODES: NodeId[] = ['n1', 'n2', 'n3a', 'n3b', 'n4a', 'n4b', 'n5', 'n6', 'tap', 'n7', 'n8'];
+const RAIL_NODES: NodeId[] = ['n1', 'n2', 'n3a', 'n3b', 'n4a', 'n4b', 'n5', 'n6', 'n7', 'n8'];
 
 interface FeedItem {
   seq: number;
   nodeId: NodeId;
+  batchNo: number;
   clock: string;
 }
 
@@ -498,23 +498,45 @@ function ChartBody({
 
 export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineConsoleDemoProps) {
   const [scenario, setScenario] = useState<ScenarioId>('aviation');
-  const [stageIdx, setStageIdx] = useState<number>(0);
-  /** 严格单次行进相位：'transit'（950ms 粒子从 A→B 只走一遍）→ 'dwell'（到达点亮并推入左侧流式图谱） */
-  const [phase, setPhase] = useState<'transit' | 'dwell'>('dwell');
-  const [transitKey, setTransitKey] = useState<number>(1);
   const [playing, setPlaying] = useState<boolean>(true);
+  const [speed, setSpeed] = useState<number>(1);
   const [valveOpen, setValveOpen] = useState<boolean>(true);
   const [threshold, setThreshold] = useState<number>(35);
   const [emergencyOpen, setEmergencyOpen] = useState<boolean>(false);
-  const [feed, setFeed] = useState<FeedItem[]>(() => [{ seq: 1, nodeId: 'n1', clock: clockNow() }]);
-  const seqRef = useRef<number>(1);
-  const stageIdxRef = useRef<number>(0);
-  const transitTimerRef = useRef<number | null>(null);
-  stageIdxRef.current = stageIdx;
+  const [batchNo, setBatchNo] = useState<number>(101);
+  const [activeNodeId, setActiveNodeId] = useState<NodeId>('n1');
+  const [routeFlags, setRouteFlags] = useState({ fork: false, merge: false, jump: false });
+  const [feed, setFeed] = useState<FeedItem[]>(() => [{ seq: 1, nodeId: 'n1', batchNo: 101, clock: clockNow() }]);
 
-  useEffect(() => () => {
-    if (transitTimerRef.current !== null) window.clearTimeout(transitTimerRef.current);
-  }, []);
+  // 60fps 零卡顿流体引擎 Refs（绝不每帧 setState！）
+  const simTimeRef = useRef<number>(0);
+  const batchNoRef = useRef<number>(101);
+  const seqRef = useRef<number>(1);
+  const firedInCycleRef = useRef<Set<NodeId>>(new Set(['n1']));
+  const emergencyAckedRef = useRef<boolean>(false);
+  const valveOpenRef = useRef<boolean>(valveOpen);
+  const playingRef = useRef<boolean>(playing);
+  const speedRef = useRef<number>(speed);
+  const emergencyOpenRef = useRef<boolean>(emergencyOpen);
+
+  valveOpenRef.current = valveOpen;
+  playingRef.current = playing;
+  speedRef.current = speed;
+  emergencyOpenRef.current = emergencyOpen;
+
+  // SVG 管道 & 液柱 & 液滴前端 DOM Refs
+  const basePathRefs = useRef<Partial<Record<EdgeKey, SVGPathElement | null>>>({});
+  const liquidPathRefs = useRef<Partial<Record<EdgeKey, SVGPathElement | null>>>({});
+  const corePathRefs = useRef<Partial<Record<EdgeKey, SVGPathElement | null>>>({});
+  const hydratedPathRefs = useRef<Partial<Record<EdgeKey, SVGPathElement | null>>>({});
+  const dropletRefs = useRef<Partial<Record<EdgeKey, SVGGElement | null>>>({});
+  const pathLenCacheRef = useRef<Partial<Record<EdgeKey, number>>>({});
+
+  // 节点卡片与内部计算充能条 Refs
+  const stationRefs = useRef<Partial<Record<NodeId, HTMLDivElement | null>>>({});
+  const fillBarRefs = useRef<Partial<Record<NodeId, HTMLDivElement | null>>>({});
+  const badgeRefs = useRef<Partial<Record<NodeId, HTMLSpanElement | null>>>({});
+  const oscLineRef = useRef<SVGPolylineElement | null>(null);
 
   const nodes = useMemo(() => {
     if (scenario === 'aviation') return AVIATION_NODES;
@@ -525,101 +547,199 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
     return out;
   }, [scenario]);
 
-  const stage = WAVE_STAGES[stageIdx] ?? WAVE_STAGES[0];
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
 
-  const pushToFeed = useCallback((nodeId: NodeId) => {
+  const pushToFeed = useCallback((nodeId: NodeId, bNo: number) => {
     seqRef.current += 1;
     const nextSeq = seqRef.current;
     const now = clockNow();
     setFeed(prev => {
-      if (prev[0]?.nodeId === nodeId) {
+      if (prev[0]?.nodeId === nodeId && prev[0]?.batchNo === bNo) {
         return [{ ...prev[0], clock: now }, ...prev.slice(1)];
       }
-      return [{ seq: nextSeq, nodeId, clock: now }, ...prev].slice(0, 12);
+      return [{ seq: nextSeq, nodeId, batchNo: bNo, clock: now }, ...prev].slice(0, 14);
     });
   }, []);
 
-  // 推进到指定 stage：先一次性走管（transit 950ms，只走 1 遍！），抵达后再点亮节点并推入左侧图谱流
-  const advanceTo = useCallback((nextIdx: number, allowEmergency: boolean) => {
-    if (transitTimerRef.current !== null) {
-      window.clearTimeout(transitTimerRef.current);
-      transitTimerRef.current = null;
-    }
-    const target = WAVE_STAGES[nextIdx] ?? WAVE_STAGES[0];
-    setStageIdx(nextIdx);
-    if (target.transitEdges.length > 0 && !reduced) {
-      setPhase('transit');
-      setTransitKey(k => k + 1);
-      transitTimerRef.current = window.setTimeout(() => {
-        transitTimerRef.current = null;
-        setPhase('dwell');
-        pushToFeed(target.pushFeedNode);
-        if (allowEmergency && target.triggersEmergency) {
-          setEmergencyOpen(true);
-          setPlaying(false);
-        }
-      }, 940);
-    } else {
-      setPhase('dwell');
-      pushToFeed(target.pushFeedNode);
-      if (allowEmergency && target.triggersEmergency) {
-        setEmergencyOpen(true);
-        setPlaying(false);
-      }
-    }
-  }, [pushToFeed, reduced]);
+  // 手动注入一股新数据水流（立刻从 ST-01 起跑！）
+  const injectFreshWave = useCallback(() => {
+    simTimeRef.current = 0;
+    batchNoRef.current += 1;
+    const nextB = batchNoRef.current;
+    setBatchNo(nextB);
+    firedInCycleRef.current = new Set();
+    setRouteFlags({ fork: false, merge: false, jump: false });
+    setEmergencyOpen(false);
+    setPlaying(true);
+  }, []);
 
-  // 自动循环播放（每 3.0s 推进 1 拍；紧急弹窗弹出时自动暂停等待处置）
+  // 点击任意工位：立刻把水流定位到该节点即将触发计算的前 0.05s，感受水流撞击触发计算！
+  const jumpToNode = useCallback((id: NodeId) => {
+    const nd = nodesRef.current[id];
+    simTimeRef.current = Math.max(0, nd.tComputeStart);
+    firedInCycleRef.current.delete(id);
+    setActiveNodeId(id);
+    pushToFeed(id, batchNoRef.current);
+  }, [pushToFeed]);
+
+  // 核心 60fps 流体驱动循环：水流平滑充满管道 → 抵达节点触发充能计算 → 无缝泄入下一段管道！
   useEffect(() => {
-    if (!playing || emergencyOpen) return;
-    const timer = window.setInterval(() => {
-      const next = (stageIdxRef.current + 1) % WAVE_STAGES.length;
-      advanceTo(next, true);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [playing, emergencyOpen, advanceTo]);
+    if (reduced) return;
+    let rafId = 0;
+    let lastTs = performance.now();
 
-  // 点击任意工位：立即跳至对应阶段，并把该节点的专属图谱推到左侧流顶部（不弹主屏，除非点到 ST-08 紧急触发）
-  const focusNode = (id: NodeId) => {
-    setPlaying(false);
-    const matchedStage = WAVE_STAGES.findIndex(s => s.activeNodes.includes(id));
-    if (matchedStage >= 0) setStageIdx(matchedStage);
-    setPhase('dwell');
-    pushToFeed(id);
-  };
+    const step = (nowTs: number) => {
+      const dt = Math.min(0.05, (nowTs - lastTs) / 1000);
+      lastTs = nowTs;
 
-  // 计算哪些边已经点亮（所有历史拍的 transitEdges）
-  const litEdges = useMemo(() => {
-    const set = new Set<EdgeKey>();
-    for (let i = 0; i <= stageIdx; i++) {
-      for (const e of WAVE_STAGES[i].transitEdges) {
-        if (e === 'e_6_tap_bypass' && !valveOpen) continue;
-        set.add(e);
+      if (playingRef.current && !emergencyOpenRef.current) {
+        simTimeRef.current += dt * speedRef.current;
+        if (simTimeRef.current >= CYCLE_SEC) {
+          simTimeRef.current -= CYCLE_SEC;
+          batchNoRef.current += 1;
+          setBatchNo(batchNoRef.current);
+          firedInCycleRef.current = new Set();
+          setRouteFlags({ fork: false, merge: false, jump: false });
+        }
       }
-    }
-    return set;
-  }, [stageIdx, valveOpen]);
 
-  // 当前正在“单次行进”的边（仅在 phase === 'transit' 存在 950ms，绝对只走一遍！）
-  const activeTransitEdges = useMemo(() => {
-    if (phase !== 'transit') return [] as EdgeKey[];
-    return stage.transitEdges.filter(e => !(e === 'e_6_tap_bypass' && !valveOpen));
-  }, [phase, stage.transitEdges, valveOpen]);
+      const t = simTimeRef.current;
+      const curNodes = nodesRef.current;
 
-  const oscPoints = useMemo(() => {
-    const arr = [42, 36, 44, 38, 32, 26, 35, 42, 20, 14, 30, 36, 24, 16, 32, 40, 28, 22, 34, 38];
-    return arr.map((_, i) => `${(i / (arr.length - 1)) * 240},${arr[(i + stageIdx) % arr.length]}`).join(' ');
-  }, [stageIdx]);
+      // 1) 更新所有管道的 60fps 连续液柱与前沿液滴
+      for (const key of ALL_EDGE_KEYS) {
+        const spec = EDGE_SPECS[key];
+        const baseEl = basePathRefs.current[key];
+        const liqEl = liquidPathRefs.current[key];
+        const coreEl = corePathRefs.current[key];
+        const hydEl = hydratedPathRefs.current[key];
+        const dropEl = dropletRefs.current[key];
+        if (!baseEl || !liqEl) continue;
+
+        let totalLen = pathLenCacheRef.current[key];
+        if (!totalLen) {
+          totalLen = baseEl.getTotalLength();
+          pathLenCacheRef.current[key] = totalLen;
+        }
+
+        const disabled = key === 'e_6_tap_bypass' && !valveOpenRef.current;
+        const dur = spec.tEnd - spec.tStart;
+        const ribbonDur = dur * spec.ribbonRatio;
+        const rawHead = (t - spec.tStart) / dur;
+        const rawTail = (t - (spec.tStart + ribbonDur)) / dur;
+        const headP = Math.max(0, Math.min(1, rawHead));
+        const tailP = Math.max(0, Math.min(1, rawTail));
+        const hasLiquid = !disabled && t >= spec.tStart && tailP < 0.995;
+
+        if (hydEl) {
+          hydEl.style.opacity = !disabled && t >= spec.tEnd ? '1' : '0';
+        }
+
+        if (hasLiquid) {
+          const segLen = Math.max(2, (headP - tailP) * totalLen);
+          const offset = -tailP * totalLen;
+          liqEl.style.opacity = '1';
+          liqEl.style.strokeDasharray = `${segLen} ${totalLen + 20}`;
+          liqEl.style.strokeDashoffset = `${offset}`;
+          if (coreEl) {
+            coreEl.style.opacity = '0.88';
+            coreEl.style.strokeDasharray = `${Math.max(2, segLen * 0.7)} ${totalLen + 20}`;
+            coreEl.style.strokeDashoffset = `${-(Math.max(tailP, headP - (headP - tailP) * 0.7)) * totalLen}`;
+          }
+          if (dropEl) {
+            if (headP > 0.01 && headP < 0.99) {
+              const pt = baseEl.getPointAtLength(headP * totalLen);
+              dropEl.setAttribute('transform', `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`);
+              dropEl.style.opacity = '1';
+            } else {
+              dropEl.style.opacity = '0';
+            }
+          }
+        } else {
+          liqEl.style.opacity = '0';
+          if (coreEl) coreEl.style.opacity = '0';
+          if (dropEl) dropEl.style.opacity = '0';
+        }
+      }
+
+      // 2) 更新每个工位的流体撞击 → 实时计算充能进度条与完成推图
+      for (const nid of ALL_BOARD_NODES) {
+        const nd = curNodes[nid];
+        const stEl = stationRefs.current[nid];
+        const barEl = fillBarRefs.current[nid];
+        const bdgEl = badgeRefs.current[nid];
+        if (!stEl || !barEl) continue;
+
+        const disabledTap = nid === 'tap' && !valveOpenRef.current;
+        const isComputing = !disabledTap && t >= nd.tComputeStart && t <= nd.tComputeEnd;
+        const isComputed = !disabledTap && t > nd.tComputeEnd;
+
+        if (isComputing) {
+          const pct = Math.min(100, Math.max(0, ((t - nd.tComputeStart) / (nd.tComputeEnd - nd.tComputeStart)) * 100));
+          stEl.setAttribute('data-computing', 'true');
+          stEl.removeAttribute('data-computed');
+          barEl.style.width = `${pct.toFixed(1)}%`;
+          if (bdgEl) bdgEl.textContent = `⚡ 计算 ${Math.round(pct)}%`;
+        } else if (isComputed) {
+          stEl.removeAttribute('data-computing');
+          stEl.setAttribute('data-computed', 'true');
+          barEl.style.width = '100%';
+          if (bdgEl) bdgEl.textContent = nid === 'tap' ? '✓ 已冷存' : '✓ 已输出';
+        } else {
+          stEl.removeAttribute('data-computing');
+          stEl.removeAttribute('data-computed');
+          barEl.style.width = '0%';
+          if (bdgEl) bdgEl.textContent = '待水流注入';
+        }
+
+        // 水流刚完成计算瞬间：一次性推图到左侧流式栏 + 更新顶部路由指示灯
+        if (!disabledTap && t >= nd.tComputeStart + 0.12 && !firedInCycleRef.current.has(nid)) {
+          firedInCycleRef.current.add(nid);
+          setActiveNodeId(nid);
+          if (nid === 'n2') setRouteFlags(f => (f.fork ? f : { ...f, fork: true }));
+          if (nid === 'n4a') setRouteFlags(f => (f.jump ? f : { ...f, jump: true }));
+          if (nid === 'n5') setRouteFlags(f => (f.merge ? f : { ...f, merge: true }));
+          if (nd.emitFeed) {
+            pushToFeed(nid, batchNoRef.current);
+          }
+          // 仅在第一轮流抵 08 紧急出口且用户尚未处置过时，自动弹出主屏紧急拦截一次；后续水流顺滑不打断！
+          if (nid === 'n8' && !emergencyAckedRef.current) {
+            emergencyAckedRef.current = true;
+            setEmergencyOpen(true);
+          }
+        }
+      }
+
+      // 3) 顶部 01 实时信号示波连续 60fps 流动
+      if (oscLineRef.current) {
+        const pts: string[] = [];
+        for (let i = 0; i <= 28; i++) {
+          const x = (i / 28) * 240;
+          const phase = t * 2.4 + i * 0.45;
+          const spike = Math.pow(Math.max(0, Math.sin(phase * 0.65)), 5) * 22;
+          const y = 39 - Math.sin(phase) * 7 - spike;
+          pts.push(`${x.toFixed(1)},${Math.max(8, Math.min(52, y)).toFixed(1)}`);
+        }
+        oscLineRef.current.setAttribute('points', pts.join(' '));
+      }
+
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [reduced, pushToFeed]);
 
   const heatCells = useMemo(() => {
     const base = [0, 1, 2, 1, 3, 2, 1, 0, 1, 2, 4, 3, 2, 1, 1, 2, 0, 1, 2, 4, 3, 1, 0, 1];
-    return base.map((v, idx) => ((idx + stageIdx) % 11 === 0 ? Math.min(4, v + 1) : v));
-  }, [stageIdx]);
+    const shift = ALL_BOARD_NODES.indexOf(activeNodeId);
+    return base.map((v, idx) => ((idx + shift) % 11 === 0 ? Math.min(4, v + 1) : v));
+  }, [activeNodeId]);
 
   const fpCount = threshold <= 32 ? 1 : 0;
   const tpCount = threshold <= 41 ? 2 : 1;
-  const orderedStationList: NodeId[] = ['n1', 'n2', 'n3a', 'n3b', 'n4a', 'n4b', 'n5', 'n6', 'n7', 'n8'];
-  const allBoardNodes: NodeId[] = ['n1', 'n2', 'n3a', 'n3b', 'n4a', 'n4b', 'n5', 'n6', 'tap', 'n7', 'n8'];
+  const activeNode = nodes[activeNodeId] ?? nodes.n1;
 
   return (
     <div className="rc-shell rh-grain" data-motion={reduced ? 'reduce' : undefined}>
@@ -637,21 +757,21 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
 
         <span className="rc-serial" data-emergency={emergencyOpen || undefined}>
           <i />
-          {emergencyOpen ? 'EMERGENCY · FIRING' : `STAGE 0${stageIdx + 1}/08`}
+          {emergencyOpen ? 'EMERGENCY · FIRING' : `WAVE #${batchNo} · ${activeNode.no}`}
         </span>
 
         <div className="rc-scenario-seg" role="group" aria-label="演示管网">
           <button
             type="button"
             aria-pressed={scenario === 'aviation'}
-            onClick={() => { setScenario('aviation'); setEmergencyOpen(false); advanceTo(0, false); }}
+            onClick={() => { setScenario('aviation'); emergencyAckedRef.current = true; injectFreshWave(); }}
           >
             航空运行风控台
           </button>
           <button
             type="button"
             aria-pressed={scenario === 'radar'}
-            onClick={() => { setScenario('radar'); setEmergencyOpen(false); advanceTo(0, false); }}
+            onClick={() => { setScenario('radar'); emergencyAckedRef.current = true; injectFreshWave(); }}
           >
             ADS-B 空域雷达台
           </button>
@@ -668,43 +788,27 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               setPlaying(p => !p);
             }}
           >
-            {playing ? '❚❚ 暂停流转' : '▶ 启动流转'}
+            {playing ? '❚❚ 暂停水流' : '▶ 继续水流'}
           </button>
-          <button
-            type="button"
-            className="rc-btn"
-            onClick={() => {
-              setPlaying(false);
-              setEmergencyOpen(false);
-              advanceTo((stageIdx - 1 + WAVE_STAGES.length) % WAVE_STAGES.length, false);
-            }}
-          >
-            ← 上一步
+          <button type="button" className="rc-btn" onClick={injectFreshWave} title="立刻从 01 注入一批全新数据水流">
+            💧 注入新波次
           </button>
-          <button
-            type="button"
-            className="rc-btn"
-            onClick={() => {
-              setPlaying(false);
-              setEmergencyOpen(false);
-              advanceTo((stageIdx + 1) % WAVE_STAGES.length, true);
-            }}
-          >
-            下一步 →
-          </button>
+          <div className="rc-speed-seg" role="group" aria-label="水流速度">
+            {[0.6, 1, 1.8].map(s => (
+              <button key={s} type="button" aria-pressed={speed === s} onClick={() => setSpeed(s)}>
+                {s}x
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="rc-btn is-danger"
             onClick={() => {
-              setPlaying(false);
-              setStageIdx(7);
-              setPhase('dwell');
-              pushToFeed('n8');
               setEmergencyOpen(true);
+              pushToFeed('n8', batchNoRef.current);
             }}
-            title="立即触发主屏紧急事态拦截弹窗"
           >
-            ▲ 模拟紧急事态
+            ▲ 紧急事态
           </button>
           {onExitDemo && (
             <button type="button" className="rc-btn" onClick={onExitDemo}>
@@ -714,27 +818,26 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
         </div>
       </header>
 
-      {/* 主操作台：左侧流式图谱抽屉 + 右侧(看板 + 无遮挡二维多拓扑管网) */}
+      {/* 主操作台 */}
       <div className="rc-body">
-        {/* 左侧：流式图谱洞察栏（常规节点顺次推入，绝不遮挡主画布） */}
+        {/* 左侧：流式图谱洞察栏 */}
         <aside className="rc-stream" aria-label="左侧流式图谱推流">
           <header className="rc-stream-head">
             <strong>STREAMING CHARTS · 侧边图谱流</strong>
-            <small>{feed.length} 帧已记录</small>
+            <small>WAVE #{batchNo} · {feed.length} 帧</small>
           </header>
 
           <div className="rc-rail-strip" role="group" aria-label="工位快速定位">
-            {orderedStationList.map(nid => {
+            {RAIL_NODES.map(nid => {
               const nd = nodes[nid];
-              const isActive = stage.activeNodes.includes(nid);
               return (
                 <button
                   key={nid}
                   type="button"
                   className="rc-rail-btn"
-                  data-active={isActive || undefined}
+                  data-active={activeNodeId === nid || undefined}
                   data-alert={nd.alert || undefined}
-                  onClick={() => focusNode(nid)}
+                  onClick={() => jumpToNode(nid)}
                 >
                   <span>{nd.no}</span>
                   <small>{nd.shortName}</small>
@@ -755,10 +858,10 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                   data-old={!isLatest || undefined}
                   data-alert={nd.alert || undefined}
                 >
-                  <header className="rc-feed-head" onClick={() => focusNode(item.nodeId)}>
+                  <header className="rc-feed-head" onClick={() => jumpToNode(item.nodeId)}>
                     <span className="rc-feed-tag">{nd.no} · {nd.kindTag}</span>
                     <strong>{nd.chartTitle}</strong>
-                    <span className="rc-feed-time">{item.clock}</span>
+                    <span className="rc-feed-time">#{item.batchNo} {item.clock}</span>
                   </header>
                   <div className="rc-feed-body">
                     <p className="rc-feed-insight">{nd.insight}</p>
@@ -777,7 +880,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
           </div>
         </aside>
 
-        {/* 右侧：顶部 4 联实时看板 + 无遮挡二维多路径蛇形管网 */}
+        {/* 右侧：顶部 4 联实时看板 + 60fps 连续流体二维多拓扑管网 */}
         <div className="rc-main">
           <section className="rc-kpis" aria-label="实时态势仪表看板">
             <div className="rc-kpi">
@@ -788,11 +891,11 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               <svg className="rc-osc-svg" viewBox="0 0 240 58" preserveAspectRatio="none">
                 <line x1="0" y1="20" x2="240" y2="20" stroke="#c9c6c0" strokeDasharray="3 3" strokeWidth="1" />
                 <line x1="0" y1="40" x2="240" y2="40" stroke="#c9c6c0" strokeDasharray="3 3" strokeWidth="1" />
-                <polyline points={oscPoints} fill="none" stroke="#ff7a1a" strokeWidth="2" />
+                <polyline ref={oscLineRef} points="0,38 240,38" fill="none" stroke="#ff7a1a" strokeWidth="2.1" />
                 <line x1="0" y1="15" x2="240" y2="15" stroke="#d6402b" strokeWidth="1" strokeDasharray="2 2" />
               </svg>
               <div className="rc-kpi-foot">
-                <span>WAVEFRONT {phase === 'transit' ? 'IN-TRANSIT' : 'LOCKED'}</span>
+                <span>HYDRO-FLOW · {playing ? `${speed}x LIVE` : 'PAUSED'}</span>
                 <em>阈线 {threshold}m</em>
               </div>
             </div>
@@ -846,11 +949,11 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                 <b>4 通道</b>
               </div>
               <div className="rc-topo-stats">
-                <div className="rc-topo-pill" data-on={stageIdx >= 2 || undefined}>
+                <div className="rc-topo-pill" data-on={routeFlags.fork || undefined}>
                   <span>FORK</span>
                   <b>A+B</b>
                 </div>
-                <div className="rc-topo-pill" data-on={stageIdx >= 4 || undefined}>
+                <div className="rc-topo-pill" data-on={routeFlags.merge || undefined}>
                   <span>MERGE</span>
                   <b>R1</b>
                 </div>
@@ -858,23 +961,23 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                   <span>TAP</span>
                   <b>{valveOpen ? 'OPEN' : 'OFF'}</b>
                 </div>
-                <div className="rc-topo-pill" data-on={stageIdx >= 4 ? 'danger' : undefined}>
+                <div className="rc-topo-pill" data-on={routeFlags.jump ? 'danger' : undefined}>
                   <span>JUMP</span>
-                  <b>{stageIdx >= 4 ? 'FIRED' : 'READY'}</b>
+                  <b>{routeFlags.jump ? 'FIRED' : 'READY'}</b>
                 </div>
               </div>
               <div className="rc-kpi-foot">
-                <span>SERPENTINE + MULTI-PATH</span>
-                <em>{stage.label.slice(0, 12)}</em>
+                <span>ACTIVE NODE</span>
+                <em>{activeNode.no} {activeNode.shortName}</em>
               </div>
             </div>
           </section>
 
-          {/* 全视野无遮挡：二维分支/聚合/旁路/跳跃蛇形管网 */}
-          <section className="rc-floor" aria-label="二维多拓扑蛇形管网">
+          {/* 全视野无遮挡：60fps 连续流体二维多拓扑管网 */}
+          <section className="rc-floor" aria-label="二维流体多拓扑管网">
             <div className="rc-watermark">RHINE LAB · CIRCUIT</div>
             <div className="rc-ruler-top">
-              <span>MULTI-PATH 2D CIRCUIT // FORK (A/B) → MERGE (R1) → BYPASS (TAP) → TURN (L2) → COMMIT</span>
+              <span>CONTINUOUS HYDRO-FLOW // 数据流过管道 → 触发节点充能计算 → 顺流泄入下游并推图至左栏</span>
               <div className="rc-ruler-legend">
                 <span className="rc-leg-item"><i />主干流</span>
                 <span className="rc-leg-item"><i className="is-skip" />低险快通 SKIP</span>
@@ -885,30 +988,17 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
 
             <div className="rc-stage">
               <svg className="rc-pipes-svg" viewBox="0 0 1120 600" preserveAspectRatio="none">
-                {/* 底层管道外壳与基线 */}
-                {(Object.entries(EDGE_PATHS) as [EdgeKey, { d: string; kind: string }][]).map(([key, edge]) => {
-                  const isLit = litEdges.has(key);
-                  if (edge.kind === 'main') {
-                    return (
-                      <g key={key}>
-                        <path d={edge.d} className="rc-pipe-casing" />
-                        <path d={edge.d} className={isLit ? 'rc-pipe-lit' : 'rc-pipe-core'} />
-                      </g>
-                    );
-                  }
-                  if (edge.kind === 'skip') {
-                    return <path key={key} d={edge.d} className={`rc-pipe-skip ${isLit ? 'is-active' : ''}`} />;
-                  }
-                  if (edge.kind === 'jump') {
-                    return <path key={key} d={edge.d} className={`rc-pipe-jump ${isLit ? 'is-active' : ''}`} />;
-                  }
-                  return <path key={key} d={edge.d} className={`rc-pipe-bypass ${valveOpen ? 'is-open' : ''}`} />;
-                })}
-
-                {/* 单次行进信号粒子（repeatCount="1"！每拍从起点到终点只走一遍，绝不反复循环！） */}
-                {!reduced && activeTransitEdges.map(key => {
-                  const edge = EDGE_PATHS[key];
-                  const fill =
+                {ALL_EDGE_KEYS.map(key => {
+                  const edge = EDGE_SPECS[key];
+                  const liqCls =
+                    edge.kind === 'jump'
+                      ? 'rc-pipe-jump-liquid'
+                      : edge.kind === 'bypass'
+                        ? 'rc-pipe-bypass-liquid'
+                        : edge.kind === 'skip'
+                          ? 'rc-pipe-skip-liquid'
+                          : 'rc-pipe-liquid';
+                  const dropColor =
                     edge.kind === 'jump'
                       ? '#d6402b'
                       : edge.kind === 'bypass'
@@ -917,13 +1007,51 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                           ? '#141213'
                           : '#ff7a1a';
                   return (
-                    <g key={`pkt-${transitKey}-${key}`}>
-                      <circle r="6.5" fill={fill} stroke="#141213" strokeWidth="1.5">
-                        <animateMotion dur="0.92s" repeatCount="1" fill="freeze" path={edge.d} />
-                      </circle>
-                      <circle r="2.6" fill="#c2f63a">
-                        <animateMotion dur="0.92s" repeatCount="1" fill="freeze" path={edge.d} />
-                      </circle>
+                    <g key={key}>
+                      {edge.kind === 'main' && <path d={edge.d} className="rc-pipe-casing" />}
+                      <path
+                        ref={el => { basePathRefs.current[key] = el; }}
+                        d={edge.d}
+                        className={
+                          edge.kind === 'main'
+                            ? 'rc-pipe-core'
+                            : edge.kind === 'skip'
+                              ? 'rc-pipe-skip'
+                              : edge.kind === 'jump'
+                                ? 'rc-pipe-jump'
+                                : 'rc-pipe-bypass'
+                        }
+                      />
+                      {/* 水流流过后的淡橙湿润余辉 */}
+                      {edge.kind === 'main' && (
+                        <path
+                          ref={el => { hydratedPathRefs.current[key] = el; }}
+                          d={edge.d}
+                          className="rc-pipe-hydrated"
+                          style={{ opacity: 0 }}
+                        />
+                      )}
+                      {/* 60fps 实时流动液柱 */}
+                      <path
+                        ref={el => { liquidPathRefs.current[key] = el; }}
+                        d={edge.d}
+                        className={liqCls}
+                        style={{ opacity: 0 }}
+                      />
+                      {/* 液柱内部高光水芯 */}
+                      {edge.kind === 'main' && (
+                        <path
+                          ref={el => { corePathRefs.current[key] = el; }}
+                          d={edge.d}
+                          className="rc-pipe-liquid-core"
+                          style={{ opacity: 0 }}
+                        />
+                      )}
+                      {/* 精确贴合前沿的液滴光头 */}
+                      <g ref={el => { dropletRefs.current[key] = el; }} style={{ opacity: 0 }}>
+                        <circle r="6" fill={dropColor} stroke="#141213" strokeWidth="1.4" />
+                        <circle r="2.4" fill="#c2f63a" />
+                      </g>
                     </g>
                   );
                 })}
@@ -943,23 +1071,25 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                 <text x="580" y="504" textAnchor="middle" className="rc-svg-label">COMMIT 终裁 →</text>
               </svg>
 
-              {/* 11 个二维空间工位（含双支路 + 旁路冷存库） */}
-              {allBoardNodes.map(nid => {
+              {/* 11 个响应式工位反应仓（水流抵达时内部充能条 0→100% 瞬间触发计算！） */}
+              {ALL_BOARD_NODES.map(nid => {
                 const nd = nodes[nid];
-                const isActive = stage.activeNodes.includes(nid) && phase === 'dwell';
                 const tapDynamicVal = nid === 'tap' ? (valveOpen ? '21 行已存' : '阀已关闭') : nd.metricValue;
                 return (
                   <div
                     key={nid}
+                    ref={el => { stationRefs.current[nid] = el; }}
                     className="rc-station"
                     style={{ left: `${nd.xPct}%`, top: `${nd.yPct}%` }}
-                    data-active={isActive || undefined}
                     data-alert={nd.alert || undefined}
                     data-tap-vault={nd.isTapVault || undefined}
                     data-open={nd.isTapVault && valveOpen || undefined}
-                    onClick={() => focusNode(nid)}
+                    onClick={() => jumpToNode(nid)}
                   >
-                    {isActive && <span className="rc-aperture-ring" aria-hidden="true" />}
+                    <div className="rc-compute-bar">
+                      <div ref={el => { fillBarRefs.current[nid] = el; }} className="rc-compute-fill" />
+                    </div>
+                    <span className="rc-ripple" aria-hidden="true" />
                     <div className="rc-st-head">
                       <span className="rc-st-no">{nd.no}</span>
                       <span className="rc-st-title">{nd.title}</span>
@@ -971,14 +1101,14 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                     </div>
                     <div className="rc-st-foot">
                       <span>{nd.subText}</span>
-                      <span className="rc-st-badge">{isActive ? '● 推图至左栏' : '点看图谱'}</span>
+                      <span ref={el => { badgeRefs.current[nid] = el; }} className="rc-st-badge">待水流注入</span>
                     </div>
                   </div>
                 );
               })}
             </div>
 
-            {/* 仅在紧急事态（EMERGENCY）时弹出主屏拦截处置卡！ */}
+            {/* 仅在紧急事态（EMERGENCY）时弹出主屏拦截处置卡 */}
             {emergencyOpen && (
               <div className="rc-emergency-backdrop" role="dialog" aria-modal="true" aria-label="紧急事态主屏拦截">
                 <div className="rc-emergency-card">
@@ -993,7 +1123,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                   </header>
                   <div className="rc-em-body">
                     <p className="rc-em-summary">
-                      主干 2/3 滑动窗口仲裁与右侧 <b>JUMP 急诊跳线</b> 同时汇聚告警：常规节点的分析图谱已自动归入左侧流式栏，仅此类需要人工介入的红色紧急事态才会拦截主屏。你可直接在此试调阈值或确认放行。
+                      主干 2/3 窗口水流与右侧 <b>JUMP 急诊流</b> 汇聚确认越界；确认处置后，主水流将继续无阻滞循环运行，常规图谱持续流式推入左侧栏。
                     </p>
                     <ChartBody
                       node={nodes.n7}
@@ -1016,21 +1146,22 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                         type="button"
                         className="rc-btn"
                         onClick={() => {
+                          emergencyAckedRef.current = true;
                           setEmergencyOpen(false);
                         }}
                       >
-                        收起至左侧图谱流
+                        收起至左侧流
                       </button>
                       <button
                         type="button"
                         className="rc-btn is-orange"
                         onClick={() => {
+                          emergencyAckedRef.current = true;
                           setEmergencyOpen(false);
-                          advanceTo(0, false);
                           setPlaying(true);
                         }}
                       >
-                        确认处置并开始下一轮巡航 →
+                        确认处置 · 恢复持续水流 →
                       </button>
                     </div>
                   </div>
@@ -1042,9 +1173,9 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
       </div>
 
       <footer className="rc-statusbar">
-        <span>RHINE LAB OPERATIONS CONSOLE v2</span>
-        <span>TOPOLOGY: FORK · MERGE · BYPASS · SKIP · JUMP</span>
-        <span>STREAM: LEFT FEED (NON-BLOCKING) · EMERGENCY ONLY ON MAIN STAGE</span>
+        <span>RHINE LAB HYDRO-FLOW CONSOLE</span>
+        <span>WAVE #{batchNo} · SPEED {speed}x</span>
+        <span>FLOW → COMPUTE → EMIT STREAMING CHART</span>
         <b>POWERED BY RHINE LAB · AUTO</b>
       </footer>
     </div>
