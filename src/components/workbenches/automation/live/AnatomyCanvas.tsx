@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
-  MarkerType,
+  BaseEdge,
+  EdgeLabelRenderer,
   ReactFlow,
   ReactFlowProvider,
+  getBezierPath,
   useReactFlow,
   type Edge,
+  type EdgeProps,
   type Node,
   type Viewport,
 } from '@xyflow/react';
@@ -24,7 +27,102 @@ import {
 import { AnatomyNode, type AnatomyNodeData, type LodLevel } from './AnatomyNode';
 import { computeAnatomyLayout, computeSysTopologyLayout, type LayoutResult } from './elkLayout';
 
+type EnergyEdgeData = {
+  tone: 'cyan' | 'emerald' | 'amber' | 'danger' | 'idle';
+  rows: number | null;
+  hasFlow: boolean;
+  speedSec: number;
+  reduced: boolean;
+  isL0: boolean;
+  isRejected: boolean;
+};
+
+/** 发光贝塞尔能量管道 + 流动光珠（灵感来自 Kalman Fable & MEDUSA-05） */
+const EnergyFlowEdge = memo(function EnergyFlowEdge(props: EdgeProps) {
+  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data } = props;
+  const d = (data ?? {}) as unknown as EnergyEdgeData;
+  const [edgePath, labelX, labelY] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+    curvature: 0.32,
+  });
+
+  const tone = d.tone ?? 'cyan';
+  const strokeVar =
+    tone === 'danger'
+      ? 'var(--au-danger)'
+      : tone === 'amber'
+        ? 'var(--au-amber)'
+        : tone === 'emerald'
+          ? 'var(--au-ok)'
+          : tone === 'idle'
+            ? 'var(--au-edge-idle)'
+            : 'var(--au-cyan)';
+
+  const coreWidth = d.isL0 ? 2.4 : tone === 'danger' ? 2.2 : 1.6;
+  const showPulse = Boolean(d.hasFlow && !d.reduced && tone !== 'idle');
+  const dur = `${(d.speedSec || 2.4).toFixed(2)}s`;
+
+  return (
+    <g className="an-edge-g" data-tone={tone}>
+      {/* 外层微光辉晕 */}
+      {tone !== 'idle' && (
+        <path
+          d={edgePath}
+          fill="none"
+          stroke={strokeVar}
+          strokeWidth={coreWidth + 5.5}
+          strokeOpacity={0.14}
+          strokeLinecap="round"
+        />
+      )}
+      {/* 精密主芯 */}
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        style={{
+          stroke: strokeVar,
+          strokeWidth: coreWidth,
+          strokeDasharray: tone === 'idle' ? '4 5' : d.isRejected ? '6 4' : undefined,
+          strokeOpacity: tone === 'idle' ? 0.55 : 0.9,
+        }}
+      />
+      {/* 流动能量光珠 */}
+      {showPulse && (
+        <>
+          <circle r="5.2" fill={strokeVar} opacity="0.26">
+            <animateMotion dur={dur} repeatCount="indefinite" path={edgePath} />
+          </circle>
+          <circle r="2.4" fill={strokeVar}>
+            <animateMotion dur={dur} repeatCount="indefinite" path={edgePath} />
+          </circle>
+        </>
+      )}
+      {d.rows !== null && d.rows !== undefined && (
+        <EdgeLabelRenderer>
+          <div
+            className="an-edge-badge nodrag nopan"
+            data-tone={tone}
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              pointerEvents: 'none',
+            }}
+          >
+            {d.rows}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </g>
+  );
+});
+
 const NODE_TYPES = { anatomy: AnatomyNode };
+const EDGE_TYPES = { energy: EnergyFlowEdge };
 
 /** 56 §6：施密特触发器 LOD 迟滞阈值（防滚轮跨边界抖动重挂载） */
 function nextLod(current: LodLevel, zoom: number): LodLevel {
@@ -38,7 +136,6 @@ function nextLod(current: LodLevel, zoom: number): LodLevel {
     if (zoom < 1.30) return 'L1_LINEAGE';
     return 'L2_OSCILLOSCOPE';
   }
-  // current === 'L1_LINEAGE'
   if (zoom < 0.50) return 'L0_ARTERIAL';
   if (zoom > 1.40) return 'L2_OSCILLOSCOPE';
   return 'L1_LINEAGE';
@@ -50,6 +147,7 @@ export type AnatomyCanvasProps = {
   sysGraph?: AutoSysGraph | null;
   overlay: AutoCanvasOverlay | null;
   reduced: boolean;
+  theme: 'obsidian' | 'parchment';
   pinnedNodeId: string | null;
   focusedNodeId: string | null;
   centerSeq?: number;
@@ -66,7 +164,7 @@ export type AnatomyCanvasProps = {
 
 function AnatomyCanvasInner(props: AnatomyCanvasProps) {
   const {
-    dossierId, ir, sysGraph, overlay, reduced,
+    dossierId, ir, sysGraph, overlay, reduced, theme,
     pinnedNodeId, focusedNodeId, centerSeq, highlightEntity, nodeTraces,
     onPinToggle, onFocusNode, onOpenSentinel, onOpenTap, onSelectEntity, onLodChange, onSelectSysElement,
   } = props;
@@ -83,29 +181,26 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
     return () => { alive = false; };
   }, [dossierId, ir, sysGraph]);
 
-  // 仅首次进入某档案时 fitView，改参/改状态绝不乱跳视口（§6）
   useEffect(() => {
     if (!layout) return;
     const key = `${dossierId}:${sysGraph ? 'sys' : ir.nodes.length > 0 ? 'ready' : 'empty'}`;
     if (fittedKey.current === key) return;
     fittedKey.current = key;
     window.requestAnimationFrame(() => {
-      try { void rf.fitView({ padding: 0.16, maxZoom: 1.05, duration: reduced ? 0 : 260 }); } catch { /* ignore */ }
+      try { void rf.fitView({ padding: 0.16, maxZoom: 1.0, duration: reduced ? 0 : 280 }); } catch { /* ignore */ }
     });
   }, [layout, dossierId, ir.nodes.length, sysGraph, rf, reduced]);
 
-  // 仅当站内信深链或回放迁移显式请求居中时平滑定位到目标节点（普通点节点/点剖开 L2 不乱跳视口）
   useEffect(() => {
     if (!centerSeq || !focusedNodeId || !layout?.positions[focusedNodeId]) return;
     const pos = layout.positions[focusedNodeId];
     window.requestAnimationFrame(() => {
       try {
-        void rf.setCenter(pos.x + 124, pos.y + 110, { zoom: 0.96, duration: reduced ? 0 : 320 });
+        void rf.setCenter(pos.x + 134, pos.y + 110, { zoom: 0.94, duration: reduced ? 0 : 340 });
       } catch { /* ignore */ }
     });
   }, [centerSeq, focusedNodeId, layout, rf, reduced]);
 
-  // 离散 LOD 变化后异步通知父组件（避免在渲染/状态更新器内触发父组件 setState）
   useEffect(() => {
     onLodChange?.(lod);
   }, [lod, onLodChange]);
@@ -116,9 +211,9 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
   }, []);
 
   const jumpLod = (target: LodLevel) => {
-    const z = target === 'L0_ARTERIAL' ? 0.44 : target === 'L2_OSCILLOSCOPE' ? 1.52 : 0.92;
+    const z = target === 'L0_ARTERIAL' ? 0.44 : target === 'L2_OSCILLOSCOPE' ? 1.52 : 0.90;
     setLod(target);
-    try { void rf.zoomTo(z, { duration: reduced ? 0 : 220 }); } catch { /* ignore */ }
+    try { void rf.zoomTo(z, { duration: reduced ? 0 : 240 }); } catch { /* ignore */ }
   };
 
   const viewMap = useMemo(() => {
@@ -183,12 +278,12 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
         data,
         draggable: false,
         selectable: true,
-        zIndex: pinnedNodeId === spec.id ? 60 : focusedNodeId === spec.id ? 20 : 1,
+        zIndex: pinnedNodeId === spec.id ? 95 : focusedNodeId === spec.id ? 25 : 2,
       };
     });
   }, [
     layout, ir.nodes, ir.taps, sysGraph, viewMap, beforeViewMap, lod,
-    pinnedNodeId, focusedNodeId, highlightEntity, nodeTraces, overlay?.mode,
+    pinnedNodeId, focusedNodeId, highlightEntity, nodeTraces, overlay?.mode, overlay?.issues,
     onPinToggle, onOpenSentinel, onOpenTap, onSelectEntity,
   ]);
 
@@ -199,37 +294,37 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
     return raw.map((e) => {
       const ev = edgeViewMap.get(e.id);
       const tgtHealth = viewMap.get(e.to)?.health;
-      const isAlertPath = tgtHealth === 'critical' || tgtHealth === 'warning';
       const isRejected = e.port === 'rejected';
-      const rows = ev?.rows;
+      const rows = ev?.rows ?? null;
       const hasFlow = typeof rows === 'number' && rows > 0;
-      const stroke = isAlertPath
-        ? '#ff5a45'
-        : isRejected
-          ? '#ff9233'
-          : rows === null
-            ? '#6b6865'
-            : '#d8d5ce';
+      const tone: EnergyEdgeData['tone'] =
+        tgtHealth === 'critical'
+          ? 'danger'
+          : isRejected || tgtHealth === 'warning'
+            ? 'amber'
+            : rows === null
+              ? 'idle'
+              : tgtHealth === 'ok'
+                ? 'emerald'
+                : 'cyan';
       const speedSec = ev?.rowsPerSec && ev.rowsPerSec > 0
-        ? Math.max(0.6, 2.8 - Math.min(2.0, Math.log1p(ev.rowsPerSec) * 0.45))
-        : 2.2;
+        ? Math.max(0.85, 2.8 - Math.min(1.8, Math.log1p(ev.rowsPerSec) * 0.45))
+        : 2.4;
+      const edgeData: EnergyEdgeData = {
+        tone,
+        rows,
+        hasFlow,
+        speedSec,
+        reduced,
+        isL0: lod === 'L0_ARTERIAL',
+        isRejected,
+      };
       return {
         id: e.id,
         source: e.from,
         target: e.to,
-        type: 'smoothstep',
-        animated: !reduced && hasFlow,
-        label: rows !== null && rows !== undefined ? `${rows}` : undefined,
-        labelStyle: { fontFamily: 'var(--rh-f-mono)', fontSize: 10, fill: 'var(--rh-ink-2)', fontWeight: 600 },
-        labelBgStyle: { fill: 'var(--rh-white)', stroke: 'var(--rh-line)', strokeWidth: 1 },
-        labelBgPadding: [4, 2] as [number, number],
-        style: {
-          stroke,
-          strokeWidth: lod === 'L0_ARTERIAL' ? 2.4 : isAlertPath ? 2.2 : 1.5,
-          strokeDasharray: rows === null ? '4 4' : isRejected ? '6 3' : undefined,
-          animationDuration: `${speedSec.toFixed(2)}s`,
-        },
-        markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: stroke },
+        type: 'energy',
+        data: edgeData,
       };
     });
   }, [ir.edges, sysGraph, edgeViewMap, viewMap, lod, reduced]);
@@ -238,21 +333,25 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
     overlay?.mode === 'replay_diff'
       ? `回放对比 · v${overlay.summary.baseVersion ?? '—'} → 草稿`
       : overlay?.mode === 'historical_run'
-        ? `历史运行回放 · v${overlay.flowVersion}`
+        ? `历史运行 · v${overlay.flowVersion}`
         : overlay?.mode === 'live_sys_topology'
-          ? 'SYS-000 全平台只读脉络'
+          ? 'SYS-000 实时拓扑'
           : overlay?.mode === 'dry_run'
             ? `样本试跑 · rev ${overlay.rev}`
-            : '静态拓扑草稿';
+            : '拓扑草稿';
+
+  const lodIdx = lod === 'L0_ARTERIAL' ? 0 : lod === 'L1_LINEAGE' ? 1 : 2;
 
   return (
     <div className="an-canvas-wrap" data-lod={lod}>
-      {/* 顶部五泳道标尺提示条 */}
+      {/* 精密五泳道标尺带 */}
       {!sysGraph && ir.nodes.length > 0 && (
         <div className="an-lane-bar" aria-hidden="true">
           {(['ingest', 'clean', 'analyze', 'aggregate', 'alert'] as const).map((lane) => (
             <span key={lane}>
-              <b>{LANE_META[lane].no}</b> {LANE_META[lane].label} <small>{LANE_META[lane].en}</small>
+              <b>{LANE_META[lane].no}</b>
+              <em>{LANE_META[lane].label}</em>
+              <small>{LANE_META[lane].en}</small>
             </span>
           ))}
         </div>
@@ -262,6 +361,7 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
         nodes={rfNodes}
         edges={rfEdges}
         nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={true}
@@ -278,12 +378,18 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
         onPaneClick={() => onFocusNode(null)}
         proOptions={{ hideAttribution: true }}
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1.1} color="#3a3837" />
+        <Background
+          variant={BackgroundVariant.Dots}
+          gap={24}
+          size={1.15}
+          color={theme === 'obsidian' ? 'rgba(148, 163, 184, 0.14)' : 'rgba(28, 25, 23, 0.12)'}
+        />
       </ReactFlow>
 
-      {/* 左下角语义缩放与模式控制仪表 */}
+      {/* 悬浮玻璃态 Notch Slider 语义缩放控制仪 */}
       <div className="an-hud">
-        <div className="an-lod-seg" role="group" aria-label="语义缩放层级">
+        <div className="an-lod-seg" role="group" aria-label="语义缩放层级" style={{ '--lod-idx': lodIdx } as any}>
+          <span className="an-lod-thumb" aria-hidden="true" />
           <button type="button" aria-pressed={lod === 'L0_ARTERIAL'} onClick={() => jumpLod('L0_ARTERIAL')}>L0 全景</button>
           <button type="button" aria-pressed={lod === 'L1_LINEAGE'} onClick={() => jumpLod('L1_LINEAGE')}>L1 血缘</button>
           <button type="button" aria-pressed={lod === 'L2_OSCILLOSCOPE'} onClick={() => jumpLod('L2_OSCILLOSCOPE')}>L2 示波</button>
@@ -292,11 +398,14 @@ function AnatomyCanvasInner(props: AnatomyCanvasProps) {
         <button
           type="button"
           className="an-fit-btn"
-          onClick={() => void rf.fitView({ padding: 0.16, maxZoom: 1.05, duration: reduced ? 0 : 220 })}
+          onClick={() => void rf.fitView({ padding: 0.16, maxZoom: 1.0, duration: reduced ? 0 : 240 })}
         >
           适配视野
         </button>
-        <span className="an-mode-pill" data-mode={overlay?.mode ?? 'idle'}>{modeLabel}</span>
+        <span className="an-mode-pill" data-mode={overlay?.mode ?? 'idle'}>
+          <i className="an-mode-dot" />
+          {modeLabel}
+        </span>
       </div>
     </div>
   );

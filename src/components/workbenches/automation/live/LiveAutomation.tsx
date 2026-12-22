@@ -83,6 +83,17 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const [busyTemplate, setBusyTemplate] = useState<string | null>(null);
   const [busyIngest, setBusyIngest] = useState(false);
   const [tplMenuOpen, setTplMenuOpen] = useState(false);
+  const [theme, setTheme] = useState<'obsidian' | 'parchment'>(() => {
+    try {
+      return window.localStorage.getItem('reinlab:auto-theme') === 'parchment' ? 'parchment' : 'obsidian';
+    } catch {
+      return 'obsidian';
+    }
+  });
+  const toggleTheme = (next: 'obsidian' | 'parchment') => {
+    setTheme(next);
+    try { window.localStorage.setItem('reinlab:auto-theme', next); } catch { /* ignore */ }
+  };
   const [sysCursor, setSysCursor] = useState<string | undefined>(undefined);
   const [deepLinkTick, setDeepLinkTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -572,58 +583,68 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     popover?.kind === 'tap' ? flow?.ir.taps.find(t => t.id === popover.tapId) ?? null : null;
 
   return (
-    <div className="an-shell rh rh-grain" data-bench="AUTO" data-motion={reduced ? 'reduce' : undefined}>
-      {/* 顶栏 */}
+    <div
+      className="an-shell rh"
+      data-bench="AUTO"
+      data-auto-theme={theme}
+      data-motion={reduced ? 'reduce' : undefined}
+    >
+      {/* 顶栏：一体遥测指挥带 */}
       <header className="an-topbar" data-wb-bar>
         <div className="an-brand">
           {chrome.back}
           {chrome.logo}
           <div className="an-brand-code">
             <b>AUTO</b>
-            <small>ANATOMY ENGINE</small>
+            <small>ANATOMY · TELEMETRY</small>
           </div>
         </div>
         <div className="an-chrome-slot">{chrome.file}</div>
 
         <div className="an-meta-strip">
           <span className="an-ver-pill" data-readonly={isSystemFlow || undefined}>
+            <i className="an-live-dot" />
             {isSystemFlow
               ? 'SYS-000 只读透视'
               : viewingVer !== null
-                ? `历史现场 v${viewingVer} · 草稿 rev ${flow?.rev ?? 1}`
+                ? `历史现场 v${viewingVer} · rev ${flow?.rev ?? 1}`
                 : flow?.activeVersion
-                  ? `v${flow.activeVersion} · 草稿 rev ${flow.rev}`
+                  ? `v${flow.activeVersion} · rev ${flow.rev}`
                   : flow
                     ? `草稿 rev ${flow.rev}`
                     : '读取中…'}
           </span>
           <span className="an-meta-info">
             {sysGraph
-              ? `${sysGraph.nodes.length} 节点 · ${sysGraph.edges.length} 管道 · 实时跨台投影`
+              ? `${sysGraph.nodes.length} 节点 · ${sysGraph.edges.length} 管道`
               : flow
-                ? `${flow.ir.nodes.length} 节点 · ${flow.ir.edges.length} 管道 · ${(flow.ir.taps ?? []).length} 旁路`
+                ? `${flow.ir.nodes.length} 节点 · ${flow.ir.edges.length} 管道${(flow.ir.taps ?? []).length > 0 ? ` · ${(flow.ir.taps ?? []).length} 旁路` : ''}`
                 : ''}
-            {overlay?.asOf ? ` · 数据时刻 ${new Date(overlay.asOf).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}` : ''}
           </span>
         </div>
 
         <div className="an-top-actions">
+          {/* 主题一键切换（暗房遥测 / 精密制图） */}
+          <div className="an-theme-seg" role="group" aria-label="界面材质主题">
+            <button type="button" aria-pressed={theme === 'obsidian'} onClick={() => toggleTheme('obsidian')} title="黑曜石暗房遥测（MEDUSA / Kalman 风格）">暗房</button>
+            <button type="button" aria-pressed={theme === 'parchment'} onClick={() => toggleTheme('parchment')} title="精密制图暖白（Cromma 风格）">制图</button>
+          </div>
           {!isSystemFlow && (
             <>
               {flow?.activeVersion && (
-                <button type="button" className="rh-btn is-accent" disabled={!flow || busyLiveRun || isEmptyDraft} onClick={() => void handleLiveRun()}>
+                <button type="button" className="an-btn is-accent" disabled={!flow || busyLiveRun || isEmptyDraft} onClick={() => void handleLiveRun()}>
                   {busyLiveRun ? '拉取实跑…' : '立即实跑'}
                 </button>
               )}
-              <button type="button" className="rh-btn" disabled={!flow || busyDry || isEmptyDraft} onClick={() => void handleDryRun()}>
+              <button type="button" className="an-btn" disabled={!flow || busyDry || isEmptyDraft} onClick={() => void handleDryRun()}>
                 {busyDry ? '试跑中…' : '沙箱试跑'}
               </button>
-              <button type="button" className="rh-btn" disabled={!flow || busyReplay || isEmptyDraft} onClick={() => void handleReplay()}>
-                {busyReplay ? '回放中…' : '历史回放对比'}
+              <button type="button" className="an-btn" disabled={!flow || busyReplay || isEmptyDraft} onClick={() => void handleReplay()}>
+                {busyReplay ? '回放中…' : '回放对比'}
               </button>
               <button
                 type="button"
-                className="rh-btn is-solid"
+                className="an-btn is-primary"
                 disabled={!canPublish || busyPublish}
                 title={
                   !hasDraftDelta
@@ -643,11 +664,11 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
           <div className="an-tpl-drop">
             <button
               type="button"
-              className="rh-btn is-ghost"
+              className="an-btn is-ghost"
               disabled={busyTemplate !== null}
               onClick={() => setTplMenuOpen(v => !v)}
             >
-              {busyTemplate ? '初始化中…' : '活体样板 ▾'}
+              {busyTemplate ? '初始化中…' : '样板 ▾'}
             </button>
             {tplMenuOpen && (
               <div className="an-tpl-menu" role="menu">
@@ -743,6 +764,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
               sysGraph={sysGraph}
               overlay={overlay}
               reduced={reduced}
+              theme={theme}
               pinnedNodeId={pinnedNodeId}
               focusedNodeId={focusedNodeId}
               centerSeq={centerSeq}

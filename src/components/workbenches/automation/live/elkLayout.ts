@@ -16,10 +16,10 @@ export type LayoutResult = {
   topologySig: string;
 };
 
-const NODE_W = 248;
-const NODE_H = 148;
-const LANE_GAP = 108;
-const ROW_GAP = 54;
+const NODE_W = 268;
+const NODE_H = 166;
+const LANE_GAP = 128;
+const ROW_GAP = 64;
 
 const elk = new ELK();
 const layoutCache = new Map<string, LayoutResult>();

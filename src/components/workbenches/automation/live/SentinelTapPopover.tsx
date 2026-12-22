@@ -90,6 +90,9 @@ export default function SentinelTapPopover(props: SentinelPopoverProps) {
               <span>丢失比 <b>{mode.sentinel.count} / {mode.sentinel.denominator}</b></span>
               <span>建议挂点 <code>{mode.sentinel.recommendedAt}</code></span>
             </div>
+            <div className="an-loss-meter" aria-hidden="true">
+              <i style={{ width: `${Math.min(100, Math.round((mode.sentinel.count / Math.max(1, mode.sentinel.denominator)) * 100))}%` }} />
+            </div>
             <p className="an-pop-why">{mode.sentinel.why}</p>
             {mode.sentinel.sampleUids.length > 0 && (
               <div className="an-pop-samples">

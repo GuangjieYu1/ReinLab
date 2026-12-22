@@ -8,14 +8,14 @@ const GATE_LABEL: Record<string, { text: string; tone: 'ok' | 'bad' | 'warn' }> 
   PASS: { text: '门禁通过 · 可发布', tone: 'ok' },
   BLOCKED_TP_REGRESSION: { text: '硬阻断 · 漏掉历史真实风险 (Golden TP)', tone: 'bad' },
   BLOCKED_INCOMPLETE: { text: '阻断 · 存在缺失输入或不确定结果', tone: 'warn' },
-  STALE: { text: '回放已过期 · 草稿或标注已变化，请重跑回放', tone: 'warn' },
+  STALE: { text: '回放已过期 · 请重跑回放', tone: 'warn' },
 };
 
 const MODE_BADGE: Record<string, string> = {
-  live: '实跑',
-  bootstrap: '历史基准',
-  dry_run: '试跑',
-  shadow: '回放',
+  live: 'LIVE',
+  bootstrap: 'BASE',
+  dry_run: 'DRY',
+  shadow: 'DIFF',
 };
 
 export type ReplayDiffDrawerProps = {
@@ -53,7 +53,8 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
             aria-selected={tab === 'runs'}
             onClick={() => { onTabChange('runs'); if (!open) onToggleOpen(); }}
           >
-            运行时间轴 <em>{runs.length}</em>
+            <span>运行步进轨</span>
+            <em>{runs.length}</em>
           </button>
           <button
             type="button"
@@ -61,14 +62,16 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
             aria-selected={tab === 'diff'}
             onClick={() => { onTabChange('diff'); if (!open) onToggleOpen(); }}
           >
-            回放对比 & 发布门禁 {gate && <i className="an-gate-dot" data-tone={gateInfo?.tone} />}
+            <span>回放对比 & 发布门禁</span>
+            {gate && <i className="an-gate-dot" data-tone={gateInfo?.tone} />}
           </button>
         </div>
 
         {gate && gateInfo && (
           <div className="an-gate-pill" data-tone={gateInfo.tone}>
+            <i className="an-gate-dot" data-tone={gateInfo.tone} />
             <b>{gateInfo.text}</b>
-            <span>Golden TP {gate.goldenTpTotal - gate.goldenTpMissed}/{gate.goldenTpTotal}</span>
+            <span>TP {gate.goldenTpTotal - gate.goldenTpMissed}/{gate.goldenTpTotal}</span>
             {gate.status === 'PASS' && canPublish && (
               <button type="button" className="an-pub-mini" disabled={publishing} onClick={onPublish}>
                 {publishing ? '发布中…' : '发布新版本'}
@@ -86,30 +89,33 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
         <div className="an-deck-body">
           {tab === 'runs' ? (
             runs.length === 0 ? (
-              <p className="an-deck-empty">还没有运行记录。点击顶部「沙箱试跑」或通过脚本推送数据启动第一次执行。</p>
+              <p className="an-deck-empty">还没有运行记录。点击顶部「沙箱试跑」或推送数据启动第一次执行。</p>
             ) : (
-              <div className="an-run-strip">
-                {runs.map((r) => {
+              /* Cromma-Code 灵感：精密机械琴键步进轨 */
+              <div className="an-seq-strip" role="listbox" aria-label="历史运行时间轴">
+                {runs.map((r, idx) => {
                   const hasAlert = (r.alertCount ?? 0) > 0;
                   const t = r.asOf || r.startedAt;
-                  const labelTime = t ? new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+                  const hm = t ? new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+                  const keyNo = String(runs.length - idx).padStart(2, '0');
                   return (
                     <button
                       key={r.runId}
                       type="button"
-                      className="an-run-card"
+                      className="an-seq-key"
                       aria-current={r.runId === activeRunId || undefined}
                       data-alert={hasAlert || undefined}
-                      data-state={r.state}
+                      data-mode={r.mode}
                       onClick={() => onSelectRun(r.runId)}
                     >
-                      <div className="an-run-card-top">
-                        <span>{MODE_BADGE[r.mode] ?? r.mode}</span>
-                        <code>{r.flowVersion !== null ? `v${r.flowVersion}` : `rev ${r.rev}`}</code>
-                        {hasAlert && <em className="an-run-alert">警 {r.alertCount}</em>}
+                      <span className="an-seq-led" />
+                      <div className="an-seq-top">
+                        <em>{MODE_BADGE[r.mode] ?? r.mode}</em>
+                        <code>{r.flowVersion !== null ? `v${r.flowVersion}` : `r${r.rev}`}</code>
                       </div>
-                      <b>{r.runSeq ? `#${r.runSeq}` : r.runId.slice(0, 8)}</b>
-                      <small>{labelTime}</small>
+                      <b className="an-seq-id">{r.runSeq ? `#${r.runSeq}` : keyNo}</b>
+                      <small>{hm}</small>
+                      {hasAlert && <span className="an-seq-alert">! {r.alertCount}</span>}
                     </button>
                   );
                 })}
@@ -126,7 +132,7 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
                     const bad = m.before === 'TP' && m.after === 'FN';
                     return (
                       <span key={idx} className="an-mat-cell" data-good={good || undefined} data-bad={bad || undefined}>
-                        <code>{m.before}→{m.after}</code>
+                        <code>{m.before} → {m.after}</code>
                         <b>{m.count}</b>
                       </span>
                     );
@@ -162,7 +168,7 @@ export default function ReplayDiffDrawer(props: ReplayDiffDrawerProps) {
                           <td><code>{tr.entityKey}</code></td>
                           <td><code>{tr.ruleId}</code></td>
                           <td><span className="an-verdict">{tr.before} → {tr.after}</span></td>
-                          <td>{tr.oldScore ?? '—'} → <b>{tr.newScore ?? '—'}</b></td>
+                          <td className="an-tabular">{tr.oldScore ?? '—'} → <b>{tr.newScore ?? '—'}</b></td>
                           <td>{tr.why}</td>
                         </tr>
                       );
