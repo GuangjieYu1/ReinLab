@@ -22,6 +22,7 @@ import type { LodLevel } from './AnatomyNode';
 import SentinelTapPopover from './SentinelTapPopover';
 import ReplayDiffDrawer from './ReplayDiffDrawer';
 import OnCallDock, { type ChatTurn } from './OnCallDock';
+import RhineConsoleDemo from './RhineConsoleDemo';
 import './anatomy.css';
 
 function nowClock() {
@@ -88,6 +89,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       return window.localStorage.getItem('reinlab:auto-theme') === 'parchment' ? 'parchment' : 'obsidian';
     } catch {
       return 'obsidian';
+    }
+  });
+  const [consoleDemo, setConsoleDemo] = useState<boolean>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('demo') === 'console';
+    } catch {
+      return false;
     }
   });
   const toggleTheme = (next: 'obsidian' | 'parchment') => {
@@ -582,6 +590,16 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const activeTap =
     popover?.kind === 'tap' ? flow?.ir.taps.find(t => t.id === popover.tapId) ?? null : null;
 
+  if (consoleDemo) {
+    return (
+      <RhineConsoleDemo
+        chrome={chrome}
+        reduced={reduced}
+        onExitDemo={() => setConsoleDemo(false)}
+      />
+    );
+  }
+
   return (
     <div
       className="an-shell rh"
@@ -624,6 +642,14 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         </div>
 
         <div className="an-top-actions">
+          <button
+            type="button"
+            className="an-btn is-accent"
+            onClick={() => setConsoleDemo(true)}
+            title="打开莱茵生命二维蛇形管道操作台 Demo（带看板与节点自动弹图）"
+          >
+            操作台 Demo
+          </button>
           {/* 主题一键切换（暗房遥测 / 精密制图） */}
           <div className="an-theme-seg" role="group" aria-label="界面材质主题">
             <button type="button" aria-pressed={theme === 'obsidian'} onClick={() => toggleTheme('obsidian')} title="黑曜石暗房遥测（MEDUSA / Kalman 风格）">暗房</button>
