@@ -826,23 +826,23 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
             aria-pressed={scenario === 'aviation'}
             onClick={() => { setScenario('aviation'); emergencyAckedRef.current = true; injectFreshWave(); }}
           >
-            航空风控台
+            航空风控
           </button>
           <button
             type="button"
             aria-pressed={scenario === 'radar'}
             onClick={() => { setScenario('radar'); emergencyAckedRef.current = true; injectFreshWave(); }}
           >
-            空域雷达台
+            空域雷达
           </button>
         </div>
 
         <div className="rc-seg" role="group" aria-label="光学材质模式">
           <button type="button" aria-pressed={optics === 'crystal'} onClick={() => setOptics('crystal')}>
-            白昼晶体
+            晶体
           </button>
           <button type="button" aria-pressed={optics === 'darkroom'} onClick={() => setOptics('darkroom')}>
-            暗室光导
+            暗室
           </button>
         </div>
 
@@ -857,10 +857,10 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               setPlaying(p => !p);
             }}
           >
-            {playing ? '❚❚ 暂停水流' : '▶ 继续水流'}
+            {playing ? '❚❚ 暂停' : '▶ 流转'}
           </button>
           <button type="button" className="rc-btn" onClick={injectFreshWave} title="立刻从 01 注入一批全新数据水流">
-            💧 注入新波次
+            💧 注入
           </button>
           <div className="rc-seg is-mono" role="group" aria-label="水流速度">
             {[0.6, 1, 1.8].map(s => (
@@ -877,11 +877,11 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
               pushToFeed('n8', batchNoRef.current);
             }}
           >
-            ▲ 紧急事态
+            ▲ 紧急
           </button>
           {onExitDemo && (
             <button type="button" className="rc-btn" onClick={onExitDemo}>
-              引擎视图
+              引擎
             </button>
           )}
         </div>
@@ -892,8 +892,8 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
         {/* 左侧：流式图谱洞察栏 */}
         <aside className="rc-stream" aria-label="左侧流式图谱推流">
           <header className="rc-stream-head">
-            <strong>STREAMING CHARTS · 侧边图谱流</strong>
-            <small>WAVE #{batchNo} · {feed.length} 帧</small>
+            <strong>▪ 图谱推流 · STREAM</strong>
+            <small>#{batchNo} · {feed.length} 帧</small>
           </header>
 
           <div className="rc-rail-strip" role="group" aria-label="工位快速定位">

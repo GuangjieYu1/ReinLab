@@ -276,23 +276,18 @@
   background: var(--rc-glass-strong);
 }
 .rc-stream-head strong {
-  font: 800 11.5px/1 var(--rh-f-display, 'Archivo', sans-serif);
-  letter-spacing: .08em;
+  font: 800 11px/1 var(--rh-f-display, 'Archivo', sans-serif);
+  letter-spacing: .06em;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   color: var(--rc-ink);
-}
-.rc-stream-head strong::before {
-  content: '';
-  width: 7px;
-  height: 7px;
-  background: var(--rc-orange);
-  box-shadow: 0 0 10px var(--rc-orange);
+  white-space: nowrap;
 }
 .rc-stream-head small {
   font: 600 9.5px/1 var(--rh-f-mono, monospace);
   color: var(--rc-orange);
+  white-space: nowrap;
 }
 
 /* 顶部 10 工位微光导航矩阵 */
@@ -967,7 +962,7 @@
 .rc-vote-slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; }
 .rc-vote-slot { padding: 3.5px 2px; text-align: center; border: 1px solid var(--rc-border); background: var(--rc-glass); font-size: 9px; color: var(--rc-ink-3); }
 .rc-vote-slot.is-hit { background: var(--rc-danger); border-color: var(--rc-danger); color: #fff; }
-.rc-vote-slot.is-ok { background: var(--rc-ink); color: var(--rc-lime-bright); border-color: var(--rc-ink); }
+.rc-vote-slot.is-ok { background: #141213; color: #c2f63a; border-color: rgba(194, 246, 58, 0.45); }
 .rc-vote-res { padding: 2.5px 4.5px; border: 1px solid var(--rc-border-strong); font-size: 8.5px; }
 .rc-vote-res.is-fire { background: var(--rc-danger); color: #fff; border-color: var(--rc-danger); }
 .rc-vote-res.is-ok { background: var(--rc-chip-bg); color: var(--rc-ink-2); }
