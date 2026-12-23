@@ -58,9 +58,9 @@ const TEMPLATE_BUTTONS: ReadonlyArray<{
   slug: 'opensky' | 'ai-pulse' | 'aviation-risk';
   label: string;
 }> = [
-  { slug: 'opensky', label: '✈ 空域雷达' },
-  { slug: 'ai-pulse', label: '📰 舆情情报' },
-  { slug: 'aviation-risk', label: '🛫 航空风控' },
+  { slug: 'opensky', label: '✈ 空域' },
+  { slug: 'ai-pulse', label: '📰 舆情' },
+  { slug: 'aviation-risk', label: '🛫 风控' },
 ];
 
 const THEME_BUTTONS: ReadonlyArray<{
@@ -365,12 +365,21 @@ const CenterpieceHost = memo(function CenterpieceHost({
     [conductor],
   );
 
+  const cavityTitle =
+    blueprint.centerpiece.kind === 'FORCE_CONSTELLATION' && blueprint.centerpiece.title.length > 8
+      ? '主题传播星网'
+      : blueprint.centerpiece.title;
+  const cavitySub =
+    cavity.w >= 320
+      ? blueprint.centerpiece.subtitle || blueprint.centerpiece.kind
+      : undefined;
+
   return (
     <CockpitFrame
       variant="cavity"
       attention="hero"
-      title={blueprint.centerpiece.title}
-      subtitle={blueprint.centerpiece.subtitle || blueprint.centerpiece.kind}
+      title={cavityTitle}
+      subtitle={cavitySub}
       className="cp-cavity-host"
       style={{
         left: `${cavity.x}px`,
@@ -538,6 +547,9 @@ const EmergencyIntercept = memo(function EmergencyIntercept({
 
   if (!alert || dismissedId === alert.id) return null;
 
+  const friendlyEntity =
+    frame?.entities.find(e => e.entityKey === alert.entityKey)?.label || alert.entityKey;
+
   return (
     <div
       className="cp-emergency-strip"
@@ -548,7 +560,7 @@ const EmergencyIntercept = memo(function EmergencyIntercept({
       <span className="cp-emergency-badge">CRITICAL</span>
       <strong className="cp-emergency-headline">{alert.headline}</strong>
       <span className="cp-emergency-meta cp-tabular">
-        {alert.entityKey} @ {alert.nodeId} · {alert.metricLabel}
+        {friendlyEntity} @ {alert.nodeId} · {alert.metricLabel}
       </span>
       <span className="cp-emergency-detail">{alert.detail}</span>
       <div className="cp-emergency-actions">
@@ -778,6 +790,24 @@ export default function CockpitStage({
     return map;
   }, [stageIr.taps]);
 
+  const stepOrderByNodeId = useMemo(() => {
+    const map = new Map<string, number>();
+    const backbone = layout.nodeList.filter(n => !n.isSideTap);
+    // Prefer layout-engine's explicit topological `stepOrder` when available; fall back to rank/subTrack topological order
+    const sorted = [...backbone].sort((a, b) => {
+      const aStep = (a as { stepOrder?: number }).stepOrder;
+      const bStep = (b as { stepOrder?: number }).stepOrder;
+      if (typeof aStep === 'number' && typeof bStep === 'number') return aStep - bStep;
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return a.subTrack - b.subTrack;
+    });
+    sorted.forEach((box, idx) => {
+      const explicit = (box as { stepOrder?: number }).stepOrder;
+      map.set(box.nodeId, typeof explicit === 'number' ? explicit : idx + 1);
+    });
+    return map;
+  }, [layout]);
+
   const archetype: CockpitThemeArchetype = blueprint?.theme.archetype ?? 'rhine';
   const density = blueprint?.theme.density ?? 'balanced';
   const paletteVars = useMemo(
@@ -968,6 +998,7 @@ export default function CockpitStage({
                   const spec = nodeSpecById.get(box.nodeId);
                   const tap = box.tapId ? tapById.get(box.tapId) : undefined;
                   const binding = blueprint?.nodeBindings[box.nodeId];
+                  const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
                   const label = box.isSideTap
                     ? `TAP · ${tap?.at ?? box.tapAt ?? 'vault'}`
                     : spec?.title ?? box.nodeId;
@@ -975,7 +1006,7 @@ export default function CockpitStage({
                     <FlowNodeCard
                       key={box.nodeId}
                       nodeId={box.nodeId}
-                      indexNo={String(idx + 1).padStart(2, '0')}
+                      indexNo={String(stepNo).padStart(2, '0')}
                       title={label}
                       nodeSpec={spec}
                       attention={binding?.attention ?? box.tier}

@@ -462,9 +462,47 @@ describe('computeSerpentineLayout', () => {
             p.waypoints[p.waypoints.length - 1],
             `${c.name} pipe ${p.id}`,
           );
+          // Turnaround pipes must keep comfortable right/left viewport clearance so capsules never clip
+          if (p.isUTurn) {
+            for (const wp of p.waypoints) {
+              expect(wp.x, `${c.name} pipe ${p.id} right clearance`).toBeLessThanOrEqual(vp.width - 30);
+              expect(wp.x, `${c.name} pipe ${p.id} left clearance`).toBeGreaterThanOrEqual(30);
+            }
+          }
         }
       }
     }
+  });
+
+  it('exposes deterministic 1-based topological stepOrder following actual data flow (sources -> sinks)', () => {
+    const vp: LayoutViewport = { width: 1120, height: 600 };
+
+    // OpenSky: 01 -> 02 -> 03 (top L->R) -> 04 -> 05 -> 06 (bottom R->L)
+    const opensky = computeSerpentineLayout(OPENSKY_IR, vp, { aspectRatio: 'square', density: 'war_room' });
+    expect(opensky.nodes['openskySource'].stepOrder).toBe(1);
+    expect(opensky.nodes['cleanStates'].stepOrder).toBe(2);
+    expect(opensky.nodes['deriveStates'].stepOrder).toBe(3);
+    expect(opensky.nodes['airspaceSummary'].stepOrder).toBe(4);
+    expect(opensky.nodes['descentRisk'].stepOrder).toBe(5);
+    expect(opensky.nodes['sinkRadar'].stepOrder).toBe(6);
+    // Bottom row flows R->L: step 04 sits to the right of step 06
+    expect(opensky.nodes['airspaceSummary'].x).toBeGreaterThan(opensky.nodes['sinkRadar'].x);
+    expect(opensky.nodeList.map((n) => n.stepOrder)).toEqual([1, 2, 3, 4, 5, 6]);
+
+    // AI-Pulse: parallel sources (1, 2) -> cleans (3, 4) -> topicAgg (5) -> risk (6) -> sink (7)
+    const aiPulse = computeSerpentineLayout(AI_PULSE_IR, vp, { aspectRatio: 'square', density: 'editorial_calm' });
+    expect(aiPulse.nodes['topicAgg'].stepOrder).toBe(5);
+    expect(aiPulse.nodes['aiPulseRisk'].stepOrder).toBe(6);
+    expect(aiPulse.nodes['sinkPulse'].stepOrder).toBe(7);
+    expect(aiPulse.nodes['topicAgg'].x).toBeGreaterThan(aiPulse.nodes['sinkPulse'].x);
+
+    // Every non-back DAG edge in aviation-risk strictly increases stepOrder
+    const aviation = computeSerpentineLayout(AVIATION_RISK_IR, vp, { aspectRatio: 'wide', density: 'balanced' });
+    expect(aviation.nodes['sourceFlight'].stepOrder).toBe(1);
+    for (const edge of AVIATION_RISK_IR.edges) {
+      expect(aviation.nodes[edge.from].stepOrder).toBeLessThan(aviation.nodes[edge.to].stepOrder);
+    }
+    expect(aviation.nodeList.map((n) => n.stepOrder)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
   });
 
   it('guarantees literally 0px backbone displacement when adding or removing Side-Taps', () => {

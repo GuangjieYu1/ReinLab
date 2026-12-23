@@ -2205,15 +2205,24 @@ async function loadCockpitContextTx(
   const datasets: Record<string, DatasetRecord[]> = {};
   if (datasetNames.length > 0) {
     const rows = (
-      await client.query(
-        `select dataset,source_key,revision,event_time,available_at,entity_key,metric,value,unit,payload,content_hash
-           from auto_timeseries_record
-          where account_id=$1 and dossier_id=$2 and dataset = any($3::text[])
-            and available_at <= $4::timestamptz
-          order by event_time asc, source_key asc, revision asc
-          limit 20000`,
-        [accountId, dossierId, datasetNames, asOf],
-      )
+      clockMode === "replay"
+        ? await client.query(
+            `select dataset,source_key,revision,event_time,available_at,entity_key,metric,value,unit,payload,content_hash
+               from auto_timeseries_record
+              where account_id=$1 and dossier_id=$2 and dataset = any($3::text[])
+                and available_at <= $4::timestamptz
+              order by event_time asc, source_key asc, revision asc
+              limit 20000`,
+            [accountId, dossierId, datasetNames, asOf],
+          )
+        : await client.query(
+            `select dataset,source_key,revision,event_time,available_at,entity_key,metric,value,unit,payload,content_hash
+               from auto_timeseries_record
+              where account_id=$1 and dossier_id=$2 and dataset = any($3::text[])
+              order by event_time asc, source_key asc, revision asc
+              limit 20000`,
+            [accountId, dossierId, datasetNames],
+          )
     ).rows;
     for (const row of rows) {
       const ds = String(row.dataset);

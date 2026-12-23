@@ -58,8 +58,8 @@ export default function ForceConstellation({
     return () => window.cancelAnimationFrame(rafId);
   }, [reduced]);
 
-  const cx = 150;
-  const cy = 126;
+  const cx = 132;
+  const cy = 104;
   const satellites = data.satellites.slice(0, 12);
   const maxWeight = Math.max(1, ...satellites.map(s => s.weight));
   const centerColor = polarityColor(data.centerNode.polarity, data.centerNode.polarity < -0.25 ? 'critical' : 'ok', pal);
@@ -67,11 +67,11 @@ export default function ForceConstellation({
   const positioned = satellites.map((sat, idx) => {
     const count = Math.max(1, satellites.length);
     const angle = -Math.PI / 2 + (idx / count) * Math.PI * 2 + (idx % 2 === 0 ? 0.14 : -0.06);
-    const orbitRx = 82 - Math.min(1, Math.max(0, sat.linkStrength)) * 16 + (idx % 2) * 14;
-    const orbitRy = 66 - Math.min(1, Math.max(0, sat.linkStrength)) * 12 + (idx % 2) * 11;
+    const orbitRx = 90 - Math.min(1, Math.max(0, sat.linkStrength)) * 14 + (idx % 2) * 10;
+    const orbitRy = 74 - Math.min(1, Math.max(0, sat.linkStrength)) * 10 + (idx % 2) * 8;
     const x = cx + Math.cos(angle) * orbitRx;
     const y = cy + Math.sin(angle) * orbitRy;
-    const r = 10 + (sat.weight / maxWeight) * 8;
+    const r = 14 + (sat.weight / maxWeight) * 8;
     return { sat, x, y, r };
   });
 
@@ -82,15 +82,15 @@ export default function ForceConstellation({
     <div className="cp-centerpiece cp-force-constellation">
       <svg
         className="cp-centerpiece-svg"
-        viewBox="0 0 300 256"
+        viewBox="0 0 264 218"
         role="img"
         aria-label={data.centerNode.label || 'Force Constellation Graph'}
       >
         {/* Concentric propagation reference rings */}
-        <circle cx={cx} cy={cy} r="94" fill="none" stroke={pal.borderSubtle} strokeDasharray="3 5" />
-        <circle cx={cx} cy={cy} r="60" fill="none" stroke={centerColor} strokeOpacity="0.24" strokeDasharray="5 4" />
-        <circle ref={pulseRef} cx={cx} cy={cy} r="44" fill="none" stroke={centerColor} strokeWidth="1.5" opacity="0.45" />
-        <circle ref={pulse2Ref} cx={cx} cy={cy} r="72" fill="none" stroke={pal.accentSecondary} strokeWidth="1.1" opacity="0.28" />
+        <circle cx={cx} cy={cy} r="96" fill="none" stroke={pal.borderSubtle} strokeDasharray="3 5" />
+        <circle cx={cx} cy={cy} r="62" fill="none" stroke={centerColor} strokeOpacity="0.26" strokeDasharray="5 4" />
+        <circle ref={pulseRef} cx={cx} cy={cy} r="44" fill="none" stroke={centerColor} strokeWidth="1.6" opacity="0.45" />
+        <circle ref={pulse2Ref} cx={cx} cy={cy} r="72" fill="none" stroke={pal.accentSecondary} strokeWidth="1.2" opacity="0.28" />
 
         {/* Links */}
         {positioned.map(({ sat, x, y }) => {
@@ -152,18 +152,18 @@ export default function ForceConstellation({
                 x={x}
                 y={y - 1}
                 textAnchor="middle"
-                fontSize="7.4"
+                fontSize="8.2"
                 fontWeight="700"
                 fill={pal.textPrimary}
                 fontFamily="var(--cp-font-mono, monospace)"
               >
-                {sat.label.slice(0, 9)}
+                {sat.label.slice(0, 10)}
               </text>
               <text
                 x={x}
-                y={y + 8}
+                y={y + 8.5}
                 textAnchor="middle"
-                fontSize="6.6"
+                fontSize="7"
                 fill={color}
                 fontFamily="var(--cp-font-mono, monospace)"
               >
@@ -178,13 +178,13 @@ export default function ForceConstellation({
           style={{ cursor: onSelectEntity ? 'pointer' : 'default' }}
           onClick={() => onSelectEntity?.(data.centerNode.id)}
         >
-          <circle cx={cx} cy={cy} r="30" fill={pal.bgSurface} stroke={centerColor} strokeWidth="2.2" />
-          <circle cx={cx} cy={cy} r="25" fill={centerColor} fillOpacity="0.10" />
+          <circle cx={cx} cy={cy} r="31" fill={pal.bgSurface} stroke={centerColor} strokeWidth="2.4" />
+          <circle cx={cx} cy={cy} r="26" fill={centerColor} fillOpacity="0.12" />
           <text
             x={cx}
             y={cy - 4}
             textAnchor="middle"
-            fontSize="8.8"
+            fontSize="9.4"
             fontWeight="800"
             fill={pal.textPrimary}
             fontFamily="var(--cp-font-display, sans-serif)"
@@ -195,7 +195,7 @@ export default function ForceConstellation({
             x={cx}
             y={cy + 9}
             textAnchor="middle"
-            fontSize="7.6"
+            fontSize="8"
             fontWeight="700"
             fill={centerColor}
             fontFamily="var(--cp-font-mono, monospace)"
@@ -206,9 +206,9 @@ export default function ForceConstellation({
 
         <text
           x={cx}
-          y={248}
+          y={211}
           textAnchor="middle"
-          fontSize="8"
+          fontSize="8.2"
           fontWeight="700"
           fill={pal.textSecondary}
           fontFamily="var(--cp-font-mono, monospace)"

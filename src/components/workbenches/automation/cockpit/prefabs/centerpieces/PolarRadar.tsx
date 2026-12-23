@@ -40,7 +40,7 @@ export default function PolarRadar({
       last = now;
       deg = (deg + dt * (rpmRef.current * 6)) % 360;
       if (sweepRef.current) {
-        sweepRef.current.setAttribute('transform', `translate(150, 128) rotate(${deg.toFixed(2)})`);
+        sweepRef.current.setAttribute('transform', `translate(140, 114) rotate(${deg.toFixed(2)})`);
       }
       rafId = window.requestAnimationFrame(step);
     };
@@ -48,20 +48,25 @@ export default function PolarRadar({
     return () => window.cancelAnimationFrame(rafId);
   }, [reduced]);
 
-  const cx = 150;
-  const cy = 128;
-  const outerR = 94;
+  const cx = 140;
+  const cy = 114;
+  const outerR = 90;
   const ringLabels = data.rangeRings.length > 0 ? data.rangeRings.slice(0, 3) : ['33%', '66%', '100%'];
   const ringRadii = ringLabels.map((_, i) => Math.round(((i + 1) / ringLabels.length) * outerR));
   const targets = data.targets.slice(0, 28);
+  const alertCount = data.targets.filter(t => t.status === 'critical' || t.status === 'warn').length;
+  const footerText =
+    alertCount > 0 && (!data.headlineMetric || /\b0\s*ALERT/i.test(data.headlineMetric))
+      ? `${data.targets.length} TRACKS · ${alertCount} ALERT`
+      : data.headlineMetric || `${data.targets.length} TRACKS · ${alertCount} ALERT`;
 
   return (
     <div className="cp-centerpiece cp-polar-radar">
       <svg
         className="cp-centerpiece-svg"
-        viewBox="0 0 300 256"
+        viewBox="0 0 280 234"
         role="img"
-        aria-label={data.headlineMetric || 'Polar Radar Scope'}
+        aria-label={footerText}
       >
         <defs>
           <radialGradient id={`cp-radar-bg-${uid}`} cx="50%" cy="50%" r="50%">
@@ -228,15 +233,15 @@ export default function PolarRadar({
         {/* Bottom metric readout */}
         <text
           x={cx}
-          y={248}
+          y={227}
           textAnchor="middle"
-          fontSize="8.2"
+          fontSize="8.4"
           fontWeight="700"
-          fill={pal.accentPrimary}
+          fill={alertCount > 0 ? pal.statusWarn : pal.accentPrimary}
           fontFamily="var(--cp-font-mono, monospace)"
           letterSpacing="0.06em"
         >
-          {(data.headlineMetric || `${targets.length} TARGETS`).slice(0, 48)}
+          {footerText.slice(0, 48)}
         </text>
       </svg>
     </div>

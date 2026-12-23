@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { AutoNodeSpec, AutomationCockpit } from '../../../../../data/automation-live';
 import {
   useNodeXRay,
@@ -119,6 +119,13 @@ const FlowNodeCard = memo(function FlowNodeCard({
   }, [conductor, nodeId]);
 
   const { nodeFrame, entityValue, lod, isHovered, selectedEntityKey } = snap;
+  const selectedEntityLabel = useMemo(() => {
+    if (!selectedEntityKey) return null;
+    const active = conductor.getActiveFrame();
+    const hit = active?.entities.find(e => e.entityKey === selectedEntityKey);
+    return hit?.label || selectedEntityKey;
+  }, [conductor, selectedEntityKey, nodeFrame]);
+
   const effectiveAttention: CockpitAttention =
     nodeFrame?.health === 'critical' || entityValue?.status === 'critical'
       ? 'critical'
@@ -185,6 +192,7 @@ const FlowNodeCard = memo(function FlowNodeCard({
         <span className="cp-node-title" title={title}>
           {title}
         </span>
+        {lod === 'internals' && <span className="cp-node-kind-pill">{kindTag}</span>}
         <span className="cp-node-lamp" data-tone={healthTone} title={`Health: ${nodeFrame?.health ?? 'idle'}`} />
       </div>
 
@@ -207,11 +215,11 @@ const FlowNodeCard = memo(function FlowNodeCard({
             data-status={entityValue?.status ?? 'ok'}
             data-pulsed={pulseKey > 0 ? 'true' : undefined}
           >
-            <span className="cp-node-xray-key" title={selectedEntityKey ?? undefined}>
+            <span className="cp-node-xray-key" title={selectedEntityLabel ?? selectedEntityKey ?? undefined}>
               {isSideTap
                 ? tapLabel || 'SIDE-TAP VAULT'
-                : selectedEntityKey
-                  ? selectedEntityKey.slice(0, 14)
+                : selectedEntityLabel
+                  ? selectedEntityLabel.slice(0, 14)
                   : nodeFrame?.heroSub || 'FLOW'}
             </span>
             <b className="cp-node-xray-val cp-tabular">
@@ -233,15 +241,9 @@ const FlowNodeCard = memo(function FlowNodeCard({
         </div>
       )}
 
-      {/* LOD 3: INTERNALS (近景) */}
+      {/* LOD 3: INTERNALS (近景) — compact zero-clipping layout inside box.h */}
       {lod === 'internals' && (
         <div className="cp-node-internals">
-          <div className="cp-node-int-top">
-            <span className="cp-node-kind-pill">{kindTag}</span>
-            <span className="cp-node-rows cp-tabular">
-              {inRows}→{outRows}
-            </span>
-          </div>
           {nodeFrame?.internals.exprPreview ? (
             <code className="cp-node-expr" title={nodeFrame.internals.exprPreview}>
               {nodeFrame.internals.exprPreview}
@@ -251,14 +253,21 @@ const FlowNodeCard = memo(function FlowNodeCard({
               {nodeFrame?.internals.summary || nodeSpec?.inspect || title}
             </p>
           )}
-          {nodeFrame && nodeFrame.internals.sampleKv.length > 0 && (
+          {nodeFrame && nodeFrame.internals.sampleKv.length > 0 ? (
             <div className="cp-node-kv">
-              {nodeFrame.internals.sampleKv.slice(0, 3).map((pair, idx) => (
+              {nodeFrame.internals.sampleKv.slice(0, 2).map((pair, idx) => (
                 <div key={`${pair.k}-${idx}`} className="cp-node-kv-row" title={`${pair.k}: ${pair.v}`}>
                   <span>{pair.k}</span>
                   <b className="cp-tabular">{pair.v}</b>
                 </div>
               ))}
+            </div>
+          ) : (
+            <div className="cp-node-kv">
+              <div className="cp-node-kv-row">
+                <span>ROWS</span>
+                <b className="cp-tabular">{inRows}→{outRows}</b>
+              </div>
             </div>
           )}
         </div>

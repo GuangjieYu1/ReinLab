@@ -992,7 +992,7 @@ export class HydroCanvasEngine {
         if (!text) continue;
 
         sampleLut(pipe.lutXY, pipe.lutAngle, t, this.sampleHead);
-        const boxW = this.capTextWidth[i] + CAPSULE_PAD_X * 2 + 7;
+        const boxW = Math.ceil(this.capTextWidth[i]) + CAPSULE_PAD_X * 2 + 10;
         const boxH = CAPSULE_HEIGHT;
 
         // Offset gently above/perpendicular to the pipe so the liquid core remains visible
@@ -1005,10 +1005,10 @@ export class HydroCanvasEngine {
         // Clamp inside logical stage bounds so capsules never clip off-canvas
         const halfW = boxW * 0.5;
         const halfH = boxH * 0.5;
-        if (cx - halfW < 6) cx = 6 + halfW;
-        else if (cx + halfW > logicalW - 6) cx = logicalW - 6 - halfW;
-        if (cy - halfH < 6) cy = 6 + halfH;
-        else if (cy + halfH > logicalH - 6) cy = logicalH - 6 - halfH;
+        if (cx - halfW < 10) cx = 10 + halfW;
+        else if (cx + halfW > logicalW - 10) cx = logicalW - 10 - halfW;
+        if (cy - halfH < 8) cy = 8 + halfH;
+        else if (cy + halfH > logicalH - 8) cy = logicalH - 8 - halfH;
 
         const rx = cx - halfW;
         const ry = cy - halfH;

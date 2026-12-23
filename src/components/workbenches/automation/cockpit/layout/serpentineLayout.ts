@@ -78,6 +78,8 @@ export interface SerpentineNodeBox extends AutomationCockpit.LayoutNodeBox {
   h: number;
   band: SerpentineBand;
   rank: number;
+  /** 1-based deterministic topological execution order (sources = 1, sinks = N). */
+  stepOrder: number;
   subTrack: number;
   subTrackCount: number;
   isSideTap: boolean;
@@ -708,10 +710,12 @@ function layoutHorizontalBand(
   band: 'top_lr' | 'bottom_rl',
   rankIndices: readonly number[],
   graph: BackboneGraph,
+  stepOrderOf: ReadonlyMap<string, number>,
   viewport: LayoutViewport,
   cavity: CavityRect,
   metrics: DensityMetrics,
   rowIndex: number,
+  rightPadOverride?: number,
   previousLayout?: SerpentineLayoutResult,
 ): { boxes: SerpentineNodeBox[]; rowBand: AutomationCockpit.LayoutRowBand } {
   const direction: 'ltr' | 'rtl' = band === 'top_lr' ? 'ltr' : 'rtl';
@@ -720,7 +724,7 @@ function layoutHorizontalBand(
   const availH = Math.max(40, yMax - yMin);
 
   const xMin = metrics.outerPadX;
-  const xMax = viewport.width - metrics.outerPadX;
+  const xMax = viewport.width - (rightPadOverride ?? metrics.outerPadX);
   const availW = Math.max(120, xMax - xMin);
 
   const cols = rankIndices.length;
@@ -816,12 +820,18 @@ function layoutHorizontalBand(
         lane: k > 1 ? 'branch' : 'main',
         band,
         rank: rankIdx,
+        stepOrder: stepOrderOf.get(nodeId) ?? 1,
         subTrack: subIdx,
         subTrackCount: k,
         isSideTap: false,
       });
     });
   });
+
+  // Order rowBand.nodeIds in topological flow order (ascending stepOrder)
+  const flowSortedIds = [...boxes]
+    .sort((a, b) => a.stepOrder - b.stepOrder)
+    .map((b) => b.nodeId);
 
   return {
     boxes,
@@ -830,7 +840,7 @@ function layoutHorizontalBand(
       direction,
       y: round2(yMin),
       height: round2(availH),
-      nodeIds: rowNodeIds,
+      nodeIds: flowSortedIds.length > 0 ? flowSortedIds : rowNodeIds,
     },
   };
 }
@@ -839,10 +849,12 @@ function layoutVerticalFlankBand(
   band: 'right_tb' | 'left_bt',
   rankIndices: readonly number[],
   graph: BackboneGraph,
+  stepOrderOf: ReadonlyMap<string, number>,
   viewport: LayoutViewport,
   cavity: CavityRect,
   metrics: DensityMetrics,
   rowIndex: number,
+  rightPadOverride?: number,
   previousLayout?: SerpentineLayoutResult,
 ): { boxes: SerpentineNodeBox[]; rowBand: AutomationCockpit.LayoutRowBand } {
   const direction: 'ltr' | 'rtl' = band === 'right_tb' ? 'ltr' : 'rtl';
@@ -851,7 +863,8 @@ function layoutVerticalFlankBand(
   const availH = Math.max(60, yMax - yMin);
 
   const xMin = band === 'right_tb' ? cavity.keepOut.x + cavity.keepOut.w : metrics.outerPadX;
-  const xMax = band === 'right_tb' ? viewport.width - metrics.outerPadX : cavity.keepOut.x;
+  const xMax =
+    band === 'right_tb' ? viewport.width - (rightPadOverride ?? metrics.outerPadX) : cavity.keepOut.x;
   const availW = Math.max(96, xMax - xMin);
 
   if (rankIndices.length === 0) {
@@ -944,6 +957,7 @@ function layoutVerticalFlankBand(
           lane: k > 1 ? 'branch' : 'main',
           band,
           rank: rankIdx,
+          stepOrder: stepOrderOf.get(nodeId) ?? 1,
           subTrack: subIdx,
           subTrackCount: k,
           isSideTap: false,
@@ -1007,12 +1021,17 @@ function layoutVerticalFlankBand(
         lane: entry.subCount > 1 ? 'branch' : 'main',
         band,
         rank: entry.rankIdx,
+        stepOrder: stepOrderOf.get(entry.nodeId) ?? 1,
         subTrack: entry.subIdx,
         subTrackCount: entry.subCount,
         isSideTap: false,
       });
     });
   }
+
+  const flowSortedIds = [...boxes]
+    .sort((a, b) => a.stepOrder - b.stepOrder)
+    .map((b) => b.nodeId);
 
   return {
     boxes,
@@ -1021,7 +1040,7 @@ function layoutVerticalFlankBand(
       direction,
       y: round2(yMin),
       height: round2(availH),
-      nodeIds: rowNodeIds,
+      nodeIds: flowSortedIds.length > 0 ? flowSortedIds : rowNodeIds,
     },
   };
 }
@@ -1031,6 +1050,7 @@ function layoutVerticalFlankBand(
 function attachSideTapSpurs(
   taps: NonNullable<LayoutFlowIR['taps']>,
   backboneNodes: Record<string, SerpentineNodeBox>,
+  backboneCount: number,
   viewport: LayoutViewport,
   cavity: CavityRect,
   metrics: DensityMetrics,
@@ -1188,6 +1208,7 @@ function attachSideTapSpurs(
       lane: 'side',
       band: 'tap_spur',
       rank: host.rank,
+      stepOrder: backboneCount + placed.length + 1,
       subTrack: k,
       subTrackCount: 1,
       isSideTap: true,
@@ -1229,15 +1250,16 @@ function routeMainPipe(
   cavity: CavityRect,
   laneIdx: number,
 ): { waypoints: Point2D[]; isUTurn: boolean; junctionPoint?: Point2D } {
-  const gutterPad = Math.max(12, Math.min(22, cavity.margin * 0.75));
+  const gutterPad = Math.max(14, Math.min(22, cavity.margin * 0.78));
+  const edgeClearance = 34;
   const rightGutterX = clamp(
-    Math.max(from.x + from.w, to.x + to.w, cavity.keepOut.x + cavity.keepOut.w) + gutterPad + laneIdx * 8,
+    Math.max(from.x + from.w, to.x + to.w, cavity.keepOut.x + cavity.keepOut.w) + gutterPad + laneIdx * 10,
     cavity.keepOut.x + cavity.keepOut.w + 8,
-    viewport.width - 10,
+    viewport.width - edgeClearance,
   );
   const leftGutterX = clamp(
-    Math.min(from.x, to.x, cavity.keepOut.x) - gutterPad - laneIdx * 8,
-    10,
+    Math.min(from.x, to.x, cavity.keepOut.x) - gutterPad - laneIdx * 10,
+    edgeClearance,
     cavity.keepOut.x - 8,
   );
 
@@ -1652,11 +1674,26 @@ export function computeSerpentineLayout(
   const graph = buildTopologicalLayers(ir);
   const backboneSignature = computeBackboneSignature(ir);
 
+  // Compute deterministic 1-based topological execution order (sources = 1, sinks = N)
+  const stepOrderOf = new Map<string, number>();
+  let nextStepOrder = 1;
+  for (const rankIds of graph.ranks) {
+    for (const id of rankIds) {
+      stepOrderOf.set(id, nextStepOrder++);
+    }
+  }
+
   // Stage 4: Fold Backbone Ranks Around Cavity + 1D-VPSC Spacing
   const assignment = assignRanksToBands(graph.ranks, graph.nodeIds.length, previousLayout);
   const backboneNodes: Record<string, SerpentineNodeBox> = {};
   const backboneList: SerpentineNodeBox[] = [];
   const rows: AutomationCockpit.LayoutRowBand[] = [];
+
+  // Reserve comfortable right-edge turnaround corridor so U-turn pipes & moving capsules never clip
+  const rightTurnPad =
+    assignment.shape === 'u_shape' && assignment.bandRanks.bottom_rl.length > 0
+      ? Math.max(metrics.outerPadX, 74)
+      : Math.max(metrics.outerPadX, 44);
 
   const bandSequence: Array<Exclude<SerpentineBand, 'tap_spur'>> = [
     'top_lr',
@@ -1675,20 +1712,24 @@ export function computeSerpentineLayout(
             band,
             rankIndices,
             graph,
+            stepOrderOf,
             safeViewport,
             cavity,
             metrics,
             rowIndex,
+            rightTurnPad,
             previousLayout,
           )
         : layoutVerticalFlankBand(
             band,
             rankIndices,
             graph,
+            stepOrderOf,
             safeViewport,
             cavity,
             metrics,
             rowIndex,
+            rightTurnPad,
             previousLayout,
           );
 
@@ -1699,8 +1740,18 @@ export function computeSerpentineLayout(
     }
   }
 
+  // Sort backbone nodes in strict topological execution order (01 -> 02 -> ... -> N)
+  backboneList.sort((a, b) => a.stepOrder - b.stepOrder);
+
   // Stage 5: Re-Attach Side-Taps AFTER Backbone is 100% Frozen (Guaranteed 0px Backbone Displacement)
-  const tapBoxes = attachSideTapSpurs(ir.taps ?? [], backboneNodes, safeViewport, cavity, metrics);
+  const tapBoxes = attachSideTapSpurs(
+    ir.taps ?? [],
+    backboneNodes,
+    graph.nodeIds.length,
+    safeViewport,
+    cavity,
+    metrics,
+  );
   const allNodes: Record<string, SerpentineNodeBox> = { ...backboneNodes };
   for (const tb of tapBoxes) {
     allNodes[tb.nodeId] = tb;

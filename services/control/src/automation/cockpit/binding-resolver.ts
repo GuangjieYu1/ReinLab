@@ -130,34 +130,64 @@ function pickLatestRowPerEntity(
   return byEntity;
 }
 
+function friendlyEntityLabel(
+  entityKey: string,
+  labelMap: Map<string, string>,
+): string {
+  const mapped = labelMap.get(entityKey);
+  if (mapped && mapped.trim()) return mapped.trim();
+  if (entityKey.includes("|")) {
+    const parts = entityKey
+      .split("|")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1]!;
+  }
+  return entityKey;
+}
+
 function evalStatusFromRow(
   row: AutomationRow,
   severityField: string,
   domainHint: AutomationCockpit.DomainHint,
   ruleThreshold?: { op: "gt" | "lt"; value: number },
 ): AutomationCockpit.StatusLevel {
-  if (row.values.hit === true || row.values.rule_state === "OPEN" || row.values.rule_state === "ESCALATED") {
+  if (
+    row.values.hit === true ||
+    row.values.rule_state === "OPEN" ||
+    row.values.rule_state === "ESCALATED"
+  ) {
     return "critical";
   }
+
+  // Evaluate airspace descent-rate severity BEFORE generic rapidDescent warn flag
+  if (domainHint === "airspace_geo") {
+    const descentRate =
+      numOrNull(row.values.descentRateMps) ??
+      (() => {
+        const vr = numOrNull(row.values.verticalRate);
+        return vr !== null && vr < 0 ? Math.abs(vr) : null;
+      })();
+    if (descentRate !== null) {
+      if (descentRate >= 10) return "critical";
+      if (descentRate >= 5) return "warn";
+    }
+  }
+
+  const score = numOrNull(row.values[severityField]);
+  if (score !== null && ruleThreshold) {
+    const breached =
+      ruleThreshold.op === "gt" ? score >= ruleThreshold.value : score <= ruleThreshold.value;
+    if (breached) return "critical";
+    const nearBand =
+      ruleThreshold.op === "gt"
+        ? score >= ruleThreshold.value * 0.78
+        : score <= ruleThreshold.value * 1.22;
+    if (nearBand) return "warn";
+  }
+
   if (row.values.near === true || row.values.rapidDescent === true) {
     return "warn";
-  }
-  const score = numOrNull(row.values[severityField]);
-  if (score !== null) {
-    if (domainHint === "airspace_geo") {
-      if (severityField === "descentRateMps" && score >= 10) return "critical";
-      if (severityField === "descentRateMps" && score >= 5) return "warn";
-    }
-    if (ruleThreshold) {
-      const breached =
-        ruleThreshold.op === "gt" ? score >= ruleThreshold.value : score <= ruleThreshold.value;
-      if (breached) return "critical";
-      const nearBand =
-        ruleThreshold.op === "gt"
-          ? score >= ruleThreshold.value * 0.78
-          : score <= ruleThreshold.value * 1.22;
-      if (nearBand) return "warn";
-    }
   }
   return "ok";
 }
@@ -277,6 +307,14 @@ function buildPolarRadarData(input: {
     const velVal = numOrNull(p.row.values[velField]);
     const hdgVal = numOrNull(p.row.values[hdgField]);
     const country = p.row.values.originCountry ? String(p.row.values.originCountry) : undefined;
+    const rowStatus = evalStatusFromRow(p.row, "descentRateMps", "airspace_geo");
+    const entityStatus = statusByKey.get(p.id) ?? "ok";
+    const status: AutomationCockpit.StatusLevel =
+      rowStatus === "critical" || entityStatus === "critical"
+        ? "critical"
+        : rowStatus === "warn" || entityStatus === "warn"
+          ? "warn"
+          : "ok";
     return {
       id: p.id,
       label,
@@ -286,7 +324,7 @@ function buildPolarRadarData(input: {
       ...(altVal !== null ? { altLabel: formatScalar(altVal, altUnit) } : {}),
       ...(velVal !== null ? { velocityLabel: formatScalar(velVal, velUnit) } : {}),
       ...(hdgVal !== null ? { headingDeg: round2(hdgVal) } : {}),
-      status: statusByKey.get(p.id) ?? "ok",
+      status,
     };
   });
 
@@ -297,13 +335,13 @@ function buildPolarRadarData(input: {
     targets[0]?.id ??
     null;
 
-  const criticalCount = targets.filter((t) => t.status === "critical").length;
+  const alertCount = targets.filter((t) => t.status === "critical" || t.status === "warn").length;
   return {
     targets,
     rangeRings: ["25 NM", "50 NM", "100 NM", "150 NM"],
     lockedId,
     sweepRpm: 12,
-    headlineMetric: `${targets.length} TRACKS · ${criticalCount} ALERT`,
+    headlineMetric: `${targets.length} TRACKS · ${alertCount} ALERT`,
     subtitle: "CENTRAL EUROPE SECTOR",
     focusedEntityId: focusedEntityKey,
   };
@@ -583,13 +621,15 @@ function buildDockPayload(input: {
       : 0;
 
     const statusByKey = new Map(entities.map((e) => [e.entityKey, e.status]));
+    const labelByKey = new Map(entities.map((e) => [e.entityKey, e.label]));
     const items: AutomationCockpit.RankedDeviationItem[] = [];
     for (const [ek, row] of latestByKey.entries()) {
       const val = numOrNull(row.values[valField]);
       if (val === null) continue;
       const base = baseField ? numOrNull(row.values[baseField]) : round2(meanVal);
       const deviation = round2(base !== null ? val - base : val);
-      const label = row.values[labelField] ? String(row.values[labelField]).trim() : ek;
+      const rawLabel = row.values[labelField] ? String(row.values[labelField]).trim() : "";
+      const label = rawLabel || friendlyEntityLabel(ek, labelByKey);
       items.push({
         id: ek,
         entityKey: ek,
@@ -601,8 +641,21 @@ function buildDockPayload(input: {
         status: statusByKey.get(ek) ?? "ok",
       });
     }
-    items.sort((a, b) => Math.abs(b.deviation) - Math.abs(a.deviation));
+    const sevWeight = (s: AutomationCockpit.StatusLevel) =>
+      s === "critical" ? 2 : s === "warn" ? 1 : 0;
+    items.sort((a, b) => {
+      const sw = sevWeight(b.status) - sevWeight(a.status);
+      if (sw !== 0) return sw;
+      return Math.abs(b.deviation) - Math.abs(a.deviation);
+    });
     const top = items.slice(0, 12);
+    if (focusedEntityKey && !top.some((i) => i.entityKey === focusedEntityKey)) {
+      const focusedItem = items.find((i) => i.entityKey === focusedEntityKey);
+      if (focusedItem) {
+        if (top.length >= 12) top[top.length - 1] = focusedItem;
+        else top.push(focusedItem);
+      }
+    }
     const maxAbsDeviation = Math.max(0.01, ...top.map((i) => Math.abs(i.deviation)));
 
     return {
@@ -692,28 +745,34 @@ function buildDockPayload(input: {
   }
 
   // EVENT_LOG_WATERFALL
+  const labelByKey = new Map(entities.map((e) => [e.entityKey, e.label]));
   const events: AutomationCockpit.EventWaterfallItem[] = [];
   for (const notif of engineResult.notifications) {
+    const friendly = friendlyEntityLabel(notif.entityKey, labelByKey);
+    const metricText = `${round2(notif.score)}${notif.unit ? ` ${notif.unit}` : ""}`;
     events.push({
       id: `notif-${notif.incidentId}-${notif.observationId.slice(0, 8)}`,
       ts: notif.at,
       nodeId: notif.nodeId,
       entityKey: notif.entityKey,
-      title: notif.title,
-      detail: `Rule ${notif.ruleId} triggered (dev=${round2(notif.deviation)})`,
-      metricLabel: `${round2(notif.score)}${notif.unit ? ` ${notif.unit}` : ""}`,
+      title: `${friendly} · ${notif.ruleId}`,
+      detail: `${friendly} triggered ${notif.ruleId} (score ${metricText}, dev=${round2(notif.deviation)})`,
+      metricLabel: metricText,
       status: "critical",
     });
   }
   for (const outcome of engineResult.outcomes) {
     if (events.length >= 20) break;
+    const friendly = friendlyEntityLabel(outcome.entityKey, labelByKey);
     events.push({
       id: `out-${outcome.nodeId}-${outcome.entityKey}`,
       ts: outcome.decisionAt,
       nodeId: outcome.nodeId,
       entityKey: outcome.entityKey,
-      title: `${outcome.ruleId} · ${outcome.entityKey}`,
-      detail: outcome.hit ? "Rule threshold breached" : "Evaluated within safe envelope",
+      title: `${friendly} · ${outcome.ruleId}`,
+      detail: outcome.hit
+        ? `${friendly} breached rule threshold`
+        : `${friendly} evaluated within safe envelope`,
       ...(outcome.score !== null ? { metricLabel: `${round2(outcome.score)}` } : {}),
       status: outcome.hit ? "critical" : "ok",
     });
@@ -977,6 +1036,7 @@ export function projectCockpitFrame(input: {
   }
 
   // ── 3. EdgePayloads ─────────────────────────────────────────────────────
+  const labelByEntityKey = new Map(entities.map((e) => [e.entityKey, e.label]));
   const edgePayloads: Record<string, AutomationCockpit.EdgePayloadFrame> = {};
   for (const edge of ir.edges) {
     const srcOut = engineResult.outputsByNode[edge.from];
@@ -989,28 +1049,30 @@ export function projectCockpitFrame(input: {
         : srcBinding?.xrayBinding.kind === "entity_col"
           ? srcBinding.xrayBinding.field
           : keyField;
-    const capsuleLabel =
-      srcBinding?.capsuleBinding?.kind === "edge_payload"
-        ? srcBinding.capsuleBinding.label
-        : undefined;
 
-    const capsules: AutomationCockpit.EdgeCapsule[] = [];
+    const rawCapsules: AutomationCockpit.EdgeCapsule[] = [];
     const seen = new Set<string>();
-    for (const row of rows) {
-      if (capsules.length >= 6) break;
+    // Walk newest-first so most recent observations win, then sort by severity (critical -> warn -> ok)
+    for (let idx = rows.length - 1; idx >= 0; idx -= 1) {
+      const row = rows[idx]!;
       const ekRaw =
         row.values[keyField] ?? row.values.entityKey ?? row.values.topic ?? row.values.icao24 ?? row.uid.slice(0, 8);
       const ek = String(ekRaw);
       if (seen.has(ek)) continue;
       seen.add(ek);
       const valText = formatScalar(row.values[capsuleField]);
+      const friendly = friendlyEntityLabel(ek, labelByEntityKey);
       const severity = evalStatusFromRow(row, capsuleField, profile.detectedDomainHint);
-      capsules.push({
+      rawCapsules.push({
         entityKey: ek,
-        text: capsuleLabel ? `${capsuleLabel}: ${valText}` : valText,
+        text: friendly !== valText ? `${friendly} · ${valText}` : valText,
         severity,
       });
     }
+    const capSev = (s: AutomationCockpit.StatusLevel) =>
+      s === "critical" ? 2 : s === "warn" ? 1 : 0;
+    rawCapsules.sort((a, b) => capSev(b.severity) - capSev(a.severity));
+    const capsules = rawCapsules.slice(0, 6);
 
     const toHealth = nodeFrames[edge.to]?.health;
     const severity: AutomationCockpit.StatusLevel =
@@ -1092,14 +1154,15 @@ export function projectCockpitFrame(input: {
     }
   }
   for (const outcome of engineResult.outcomes.filter((o) => o.hit)) {
+    const friendly = friendlyEntityLabel(outcome.entityKey, labelByEntityKey);
     streamDiagnostics.push({
       id: `diag-rule-${outcome.nodeId}-${outcome.entityKey}`,
       ts: outcome.decisionAt,
       nodeId: outcome.nodeId,
       entityKey: outcome.entityKey,
       severity: "warn",
-      title: `规则命中 · ${outcome.ruleId}`,
-      detail: `实体 ${outcome.entityKey} 得分 ${outcome.score ?? "—"} 越过规则阈值。`,
+      title: `规则命中 · ${friendly}`,
+      detail: `${friendly} (${outcome.ruleId}) 得分 ${outcome.score ?? "—"} 越过规则阈值。`,
     });
   }
 
@@ -1107,14 +1170,16 @@ export function projectCockpitFrame(input: {
   let emergencyAlert: AutomationCockpit.EmergencyAlert | null = null;
   const firstNotif = engineResult.notifications[0];
   if (firstNotif) {
+    const friendly = friendlyEntityLabel(firstNotif.entityKey, labelByEntityKey);
+    const metricLabel = `${round2(firstNotif.score)}${firstNotif.unit ? ` ${firstNotif.unit}` : ""}`;
     emergencyAlert = {
       id: `emg-${firstNotif.incidentId}`,
       ts: firstNotif.at,
       nodeId: firstNotif.nodeId,
       entityKey: firstNotif.entityKey,
-      headline: threshold?.headline ?? firstNotif.title,
-      detail: `规则 ${firstNotif.ruleId} 对实体 ${firstNotif.entityKey} 触发告警，实测 ${round2(firstNotif.score)}${firstNotif.unit ? ` ${firstNotif.unit}` : ""} 超过阈值 ${firstNotif.rule.threshold}。`,
-      metricLabel: `${round2(firstNotif.score)}${firstNotif.unit ? ` ${firstNotif.unit}` : ""}`,
+      headline: `${threshold?.headline ?? firstNotif.ruleId} · ${friendly}`,
+      detail: `规则 ${firstNotif.ruleId} 对 ${friendly} 触发告警，实测 ${metricLabel} 超过阈值 ${firstNotif.rule.threshold}。`,
+      metricLabel,
       actionHint: "点击锁定实体开启全链路 X-Ray 透视",
     };
   } else if (threshold) {
@@ -1133,13 +1198,14 @@ export function projectCockpitFrame(input: {
           breachedRow.values.airspace ??
           "target",
       );
+      const friendly = friendlyEntityLabel(ek, labelByEntityKey);
       emergencyAlert = {
         id: `emg-${threshold.nodeId}-${ek}`,
         ts: asOf,
         nodeId: threshold.nodeId,
         entityKey: ek,
-        headline: threshold.headline,
-        detail: `节点 ${threshold.nodeId} 字段 ${threshold.field}=${round2(v)} 突破应急阈值 ${threshold.op === "gt" ? ">" : "<"} ${threshold.value}。`,
+        headline: `${threshold.headline} · ${friendly}`,
+        detail: `${friendly} 在节点 ${threshold.nodeId} 字段 ${threshold.field}=${round2(v)} 突破应急阈值 ${threshold.op === "gt" ? ">" : "<"} ${threshold.value}。`,
         metricLabel: `${round2(v)}`,
         actionHint: "检查上下游节点透视值并确认是否调整阈值",
       };

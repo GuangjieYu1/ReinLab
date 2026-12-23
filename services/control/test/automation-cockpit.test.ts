@@ -57,8 +57,21 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     if (openskyFrame.centerpieceData.kind === "POLAR_RADAR") {
       expect(openskyFrame.centerpieceData.data.targets.length).toBeGreaterThanOrEqual(5);
       expect(openskyFrame.centerpieceData.data.lockedId).toBeTruthy();
+      const alertTargets = openskyFrame.centerpieceData.data.targets.filter(
+        (t) => t.status === "critical" || t.status === "warn",
+      );
+      expect(alertTargets.length).toBeGreaterThanOrEqual(2);
+      expect(openskyFrame.centerpieceData.data.targets.some((t) => t.status === "critical")).toBe(
+        true,
+      );
+      expect(openskyFrame.centerpieceData.data.headlineMetric).toContain(
+        `${alertTargets.length} ALERT`,
+      );
     }
     expect(openskyFrame.dockData).toHaveLength(4);
+    // Edge capsules display friendly callsign labels (e.g. SWR188) instead of raw ICAO24
+    const firstOpenSkyCapsules = openskyFrame.edgePayloads["e-derive-summary"]?.capsules ?? [];
+    expect(firstOpenSkyCapsules.some((c) => c.text.includes("SWR188"))).toBe(true);
 
     // 2. AI Pulse -> editorial + FORCE_CONSTELLATION
     const pulseProf = await profileFlowExecution({
@@ -127,6 +140,16 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     }
     expect(aviationFrame.dockData).toHaveLength(4);
     expect(aviationFrame.emergencyAlert).not.toBeNull();
+    // Friendly flightNo labels (not raw composite date|route|flight keys) in emergencyAlert and EventLogWaterfall
+    expect(aviationFrame.emergencyAlert!.detail).not.toContain("|");
+    expect(aviationFrame.emergencyAlert!.headline).not.toContain("|");
+    const waterfall = aviationFrame.dockData.find((d) => d.kind === "EVENT_LOG_WATERFALL");
+    expect(waterfall).toBeDefined();
+    if (waterfall && waterfall.kind === "EVENT_LOG_WATERFALL") {
+      expect(waterfall.data.items.length).toBeGreaterThan(0);
+      expect(waterfall.data.items.every((item) => !item.title.includes("|"))).toBe(true);
+      expect(waterfall.data.items.some((item) => /MU\d+|CZ\d+|3U\d+/.test(item.title))).toBe(true);
+    }
   });
 
   it("rejects hallucinated nodeId, field, and edgeId via closed-schema validator", async () => {
@@ -575,6 +598,23 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     expect(compileRes.status).toBe(200);
     const compileBody = await compileRes.json();
     expect(compileBody.cached).toBe(true);
+
+    // 2b. POST /compile with forceRecompile: true bypasses cache cleanly
+    const recompileRes = await app.request(
+      `/v1/automation/flows/${dossierId}/cockpit/compile`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": `recompile-${randomUUID()}`,
+        },
+        body: JSON.stringify({ forceRecompile: true }),
+      },
+    );
+    expect(recompileRes.status).toBe(200);
+    const recompileBody = await recompileRes.json();
+    expect(recompileBody.cached).toBe(false);
+    expect(recompileBody.blueprint.theme.archetype).toBe("atc");
 
     // 3. PATCH /blueprint updates theme & density cleanly
     const patchRes = await app.request(

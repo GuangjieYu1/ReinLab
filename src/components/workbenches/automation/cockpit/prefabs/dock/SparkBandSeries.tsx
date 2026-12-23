@@ -135,7 +135,7 @@ export default function SparkBandSeries({
           />
         )}
 
-        {/* Breach threshold line */}
+        {/* Breach threshold line with non-overlapping left-edge pill */}
         {threshY !== null && (
           <g>
             <line
@@ -147,18 +147,36 @@ export default function SparkBandSeries({
               strokeWidth="1.2"
               strokeDasharray="3 3"
             />
-            <text
-              x={w - padR - 2}
-              y={Math.max(10, threshY - 3)}
-              textAnchor="end"
-              fontSize="7.2"
-              fontWeight="700"
-              fill={pal.statusCritical}
-              fontFamily="var(--cp-font-mono, monospace)"
-            >
-              TH {data.breachThreshold}
-              {data.unit ?? ''}
-            </text>
+            {(() => {
+              const label = `TH ${data.breachThreshold}${data.unit ?? ''}`;
+              const pillW = Math.max(36, label.length * 5.2 + 8);
+              const pillY = Math.max(2, threshY - 11);
+              return (
+                <>
+                  <rect
+                    x={padL + 1}
+                    y={pillY}
+                    width={pillW}
+                    height="10.5"
+                    fill={pal.bgSurface}
+                    fillOpacity="0.92"
+                    stroke={pal.statusCritical}
+                    strokeWidth="0.8"
+                  />
+                  <text
+                    x={padL + 5}
+                    y={pillY + 8}
+                    textAnchor="start"
+                    fontSize="7"
+                    fontWeight="700"
+                    fill={pal.statusCritical}
+                    fontFamily="var(--cp-font-mono, monospace)"
+                  >
+                    {label}
+                  </text>
+                </>
+              );
+            })()}
           </g>
         )}
 
