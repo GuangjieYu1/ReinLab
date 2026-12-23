@@ -639,6 +639,7 @@ export type BrowserSession = {
 export type * from './dossier';
 export type { Research } from './research-case';
 export { Automation } from './automation';
+export * from './automation-cockpit';
 export type * from './explore';
 export type * from './swarm';
 export type * from './creative';

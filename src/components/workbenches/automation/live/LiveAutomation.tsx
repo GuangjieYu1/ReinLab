@@ -23,6 +23,7 @@ import SentinelTapPopover from './SentinelTapPopover';
 import ReplayDiffDrawer from './ReplayDiffDrawer';
 import OnCallDock, { type ChatTurn } from './OnCallDock';
 import RhineConsoleDemo from './RhineConsoleDemo';
+import CockpitStage from '../cockpit/CockpitStage';
 import './anatomy.css';
 
 function nowClock() {
@@ -98,6 +99,13 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       return false;
     }
   });
+  const [viewMode, setViewMode] = useState<'cockpit' | 'anatomy'>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('view') === 'anatomy' ? 'anatomy' : 'cockpit';
+    } catch {
+      return 'cockpit';
+    }
+  });
   const toggleTheme = (next: 'obsidian' | 'parchment') => {
     setTheme(next);
     try { window.localStorage.setItem('reinlab:auto-theme', next); } catch { /* ignore */ }
@@ -119,7 +127,16 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   }, [popover, pinnedNodeId]);
 
   useEffect(() => {
-    const onNav = () => setDeepLinkTick(n => n + 1);
+    const onNav = () => {
+      setDeepLinkTick(n => n + 1);
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        setConsoleDemo(sp.get('demo') === 'console');
+        setViewMode(sp.get('view') === 'anatomy' ? 'anatomy' : 'cockpit');
+      } catch {
+        /* ignore */
+      }
+    };
     window.addEventListener(NAV_EVENT, onNav);
     window.addEventListener('popstate', onNav);
     return () => {
@@ -600,6 +617,62 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     );
   }
 
+  const onCallDockProps = {
+    readonly: isSystemFlow,
+    dossierTitle: flow?.title ?? dossier?.title ?? '自动化引擎',
+    incident,
+    turns,
+    chatBusy: busyChat,
+    replayBusy: busyReplay,
+    publishBusy: busyPublish,
+    replayDiff,
+    canPublish,
+    isAviation,
+    ingestBusy: busyIngest,
+    onQuickIngest: handleQuickIngest,
+    onSend: handleChat,
+    onApplyOps: async (turnId: string, ops: AutoFlowPatchOp[]) => {
+      await applyOps(ops, '已应用 DSH 补丁提案');
+      setTurns(list => list.map(t => (t.id === turnId ? { ...t, applied: true } : t)));
+    },
+    onRunReplay: handleReplay,
+    onPublish: handlePublish,
+    onLabelIncident:
+      incident && flow
+        ? async (label: 'fp' | 'golden_tp', reason: string) => {
+            await autoApi.addLabel(flow.dossierId, {
+              runId: incident.report.runId,
+              ruleId: incident.report.ruleId,
+              entityKey: incident.report.entityKey,
+              label,
+              reason,
+              expectedRevision: 0,
+            });
+            pushSystemTurn(`已将实体 ${incident.report.entityKey} 标注为 ${label === 'fp' ? '误报 (FP)' : '真实风险 (Golden TP)'}，后续回放门禁将纳入此事实。`);
+          }
+        : undefined,
+  };
+
+  if (viewMode === 'cockpit' && !loading && flow && !isSystemFlow && !isEmptyDraft && !sysGraph) {
+    return (
+      <CockpitStage
+        chrome={chrome}
+        dossierId={flow.dossierId}
+        flow={flow}
+        activeRunId={activeRunId}
+        reduced={reduced}
+        busyTemplate={busyTemplate}
+        busyLiveRun={busyLiveRun}
+        onEnsureTemplate={handleEnsureTemplate}
+        onLiveRun={handleLiveRun}
+        onOpenLegacyAnatomy={() => setViewMode('anatomy')}
+        onOpenConsoleDemo={() => setConsoleDemo(true)}
+        onCallDockProps={onCallDockProps}
+        initialOpenAi={Boolean(incident)}
+      />
+    );
+  }
+
   return (
     <div
       className="an-shell rh"
@@ -642,9 +715,19 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         </div>
 
         <div className="an-top-actions">
+          {!isSystemFlow && !isEmptyDraft && (
+            <button
+              type="button"
+              className="an-btn is-accent"
+              onClick={() => setViewMode('cockpit')}
+              title="返回游戏引擎级实时运行驾驶舱"
+            >
+              驾驶舱视图
+            </button>
+          )}
           <button
             type="button"
-            className="an-btn is-accent"
+            className="an-btn"
             onClick={() => setConsoleDemo(true)}
             title="打开莱茵生命二维蛇形管道操作台 Demo（带看板与节点自动弹图）"
           >

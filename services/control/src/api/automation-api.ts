@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { Automation } from "@reinlab/contracts";
+import { Automation, AutomationCockpit } from "@reinlab/contracts";
 import type { Database } from "../db/database";
 import type { LabExecRunner } from "../kernel/lab-exec";
 import type { MagpieJsonPort } from "../automation/assistant/oncall";
@@ -17,12 +17,14 @@ import {
   buildExecutionOverlay,
   applyFlowPatchTx,
   assertFlowWritable,
+  compileFlowCockpitTx,
   createAutomationFlowTx,
   createLabelTx,
   createReplayRequestTx,
   createRunRequestTx,
   ensureAviationTemplateTx,
   ensurePublicTemplateTx,
+  getFlowCockpitFrame,
   getFlowDetail,
   getJob,
   getReplaySummary,
@@ -34,6 +36,7 @@ import {
   listNodeTraces,
   listReplayEntities,
   loadFlowContext,
+  patchFlowCockpitBlueprintTx,
   publishFlowTx,
   queryBaseline,
   readTap,
@@ -779,4 +782,57 @@ export function registerAutomationApi(
     if (response.status === 202) notifyWake(deps);
     return response;
   });
+
+  // ── Operations Cockpit Factory (Phase 1) ─────────────────────
+  app.post("/v1/automation/flows/:dossierId/cockpit/compile", (c) =>
+    mutate(
+      c,
+      db,
+      AutomationCockpit.CompileCockpitRequest,
+      async (client, input) => {
+        const result = await compileFlowCockpitTx(
+          client,
+          c.get("accountId"),
+          c.req.param("dossierId"),
+          input,
+          { kernelHome: deps.kernelHome },
+        );
+        return { status: 200, body: result as any };
+      },
+    ),
+  );
+
+  app.get("/v1/automation/flows/:dossierId/cockpit/frame", async (c) => {
+    const result = await getFlowCockpitFrame(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      {
+        runId: c.req.query("runId"),
+        entityKey: c.req.query("entityKey"),
+        ver: c.req.query("ver"),
+        rev: c.req.query("rev"),
+      },
+      { kernelHome: deps.kernelHome },
+    );
+    return c.json(result as any);
+  });
+
+  app.patch("/v1/automation/flows/:dossierId/cockpit/blueprint", (c) =>
+    mutate(
+      c,
+      db,
+      AutomationCockpit.PatchBlueprintRequest,
+      async (client, input) => {
+        const result = await patchFlowCockpitBlueprintTx(
+          client,
+          c.get("accountId"),
+          c.req.param("dossierId"),
+          input,
+          { kernelHome: deps.kernelHome },
+        );
+        return { status: 200, body: result as any };
+      },
+    ),
+  );
 }

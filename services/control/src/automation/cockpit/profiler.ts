@@ -1,0 +1,682 @@
+/**
+ * Flow profiler for Operations Cockpit Factory.
+ * Executes FlowIR deterministically through existing `executeFlow` against real dataset records
+ * (with graceful template/snapshot fallback when external public feeds have not yet landed in DB)
+ * and infers per-node ColumnProfiles + SemanticRoles + DomainHint.
+ */
+import { Automation, AutomationCockpit } from "@reinlab/contracts";
+import { hashCanonical, type AutomationRow } from "../common";
+import {
+  executeFlow,
+  sourceRecordUid,
+  type DatasetRecord,
+  type EngineResult,
+} from "../engine/engine";
+import { compileForExecution } from "../ir/compiler";
+import {
+  datasetKeyForConnector,
+  standardizeOpenSky,
+  type PublicConnector,
+} from "../connectors/public-feeds";
+import {
+  built_in_aviation_scenario_v1,
+  packTimeseriesRows,
+} from "../templates/aviation-pack";
+
+export type ProfileExecutionOutput = {
+  profile: AutomationCockpit.DryRunProfile;
+  engineResult: EngineResult;
+  datasets: Record<string, DatasetRecord[]>;
+  asOf: string;
+  runId: string;
+};
+
+function percentile(sorted: number[], p: number): number | null {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+function round4(v: number): number {
+  return Math.round(v * 10_000) / 10_000;
+}
+
+function inferDtype(
+  fieldDef: Automation.Field | undefined,
+  values: Automation.Scalar[],
+): AutomationCockpit.ColumnDtype {
+  if (fieldDef) return fieldDef.type;
+  const nonNull = values.filter((v) => v !== null && v !== undefined);
+  if (!nonNull.length) return "unknown";
+  if (nonNull.every((v) => typeof v === "boolean")) return "bool";
+  if (nonNull.every((v) => typeof v === "number")) {
+    return nonNull.every((v) => Number.isInteger(v)) ? "int" : "float";
+  }
+  if (
+    nonNull.every(
+      (v) =>
+        typeof v === "string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v) &&
+        !Number.isNaN(Date.parse(v)),
+    )
+  ) {
+    return "timestamp";
+  }
+  return "text";
+}
+
+function inferSemanticRole(
+  fieldId: string,
+  dtype: AutomationCockpit.ColumnDtype,
+  fieldDef?: Automation.Field,
+): AutomationCockpit.SemanticRole {
+  const lower = fieldId.toLowerCase();
+
+  // Geo / Airspace roles
+  if (lower === "latitude" || lower === "lat" || lower.endsWith("_lat")) return "geo_lat";
+  if (lower === "longitude" || lower === "lon" || lower === "lng" || lower.endsWith("_lon")) {
+    return "geo_lon";
+  }
+  if (lower.includes("altitude") || lower === "alt" || lower === "altitudekm") return "altitude";
+  if (lower.includes("track") || lower.includes("heading") || lower.includes("bearing") || lower === "hdg") {
+    return "heading";
+  }
+  if (
+    lower === "velocity" ||
+    lower.includes("speed") ||
+    lower.includes("verticalrate") ||
+    lower.includes("descentrate") ||
+    lower.includes("climb")
+  ) {
+    return "velocity";
+  }
+
+  // Social / Editorial / Sentiment roles
+  if (lower.includes("polarity") || lower.includes("sentiment")) return "polarity";
+  if (lower === "topic" || lower.includes("topic_") || lower.includes("category") || lower.includes("tag")) {
+    return "topic_tag";
+  }
+  if (lower === "source" || lower.includes("platform") || lower.includes("channel")) {
+    return "source_platform";
+  }
+
+  // Risk / Baseline / Anomaly roles
+  if (lower.includes("baseline")) return "baseline";
+  if (lower.includes("deviation") || lower.includes("delta") || lower.includes("diff")) {
+    return "deviation";
+  }
+  if (
+    fieldDef?.role === "anomaly_score" ||
+    lower.includes("anomaly") ||
+    lower === "score" ||
+    lower.endsWith("_score") ||
+    lower === "rapiddescent"
+  ) {
+    return "anomaly_score";
+  }
+  if (
+    lower === "rule_state" ||
+    lower === "state" ||
+    lower === "status" ||
+    lower === "hit" ||
+    lower === "near" ||
+    lower === "recover" ||
+    lower === "onground" ||
+    lower === "fresh" ||
+    lower === "positionvalid"
+  ) {
+    return "status_enum";
+  }
+
+  // Declared roles from FlowIR Field
+  if (fieldDef?.role === "entity_id") return "entity_id";
+  if (fieldDef?.role === "event_time") return "event_time";
+  if (fieldDef?.role === "raw_evidence") return "raw_evidence";
+  if (fieldDef?.role === "metric") return "metric";
+
+  // Heuristic fallbacks by name/type
+  if (
+    lower === "entitykey" ||
+    lower === "entity_id" ||
+    lower === "icao24" ||
+    lower === "flightno" ||
+    lower === "callsign"
+  ) {
+    return "entity_id";
+  }
+  if (
+    dtype === "timestamp" ||
+    lower.includes("time") ||
+    lower === "end" ||
+    lower === "ts" ||
+    lower.endsWith("at")
+  ) {
+    return "event_time";
+  }
+  if (lower.includes("evidence") || lower === "title" || lower === "canonicalurl" || lower === "url") {
+    return "raw_evidence";
+  }
+  if (dtype === "float" || dtype === "int") return "metric";
+  return "status_enum";
+}
+
+function buildColumnProfile(
+  fieldId: string,
+  fieldDef: Automation.Field | undefined,
+  rows: AutomationRow[],
+): AutomationCockpit.ColumnProfile {
+  const rawValues = rows.map((r) => r.values[fieldId] ?? null);
+  const dtype = inferDtype(fieldDef, rawValues);
+  const semanticRole = inferSemanticRole(fieldId, dtype, fieldDef);
+
+  let nulls = 0;
+  const nums: number[] = [];
+  const freq = new Map<string, number>();
+
+  for (const v of rawValues) {
+    if (v === null || v === undefined || v === "") {
+      nulls += 1;
+      continue;
+    }
+    if (typeof v === "number" && Number.isFinite(v)) {
+      nums.push(v);
+    }
+    const key = String(v).slice(0, 120);
+    freq.set(key, (freq.get(key) ?? 0) + 1);
+  }
+
+  nums.sort((a, b) => a - b);
+  const topValues = [...freq.entries()]
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+    .slice(0, 8)
+    .map(([value, count]) => ({ value, count }));
+
+  return {
+    fieldId,
+    dtype,
+    ...(fieldDef?.unit ? { unit: fieldDef.unit } : {}),
+    semanticRole,
+    stats: {
+      min: nums.length ? round4(nums[0]!) : null,
+      max: nums.length ? round4(nums[nums.length - 1]!) : null,
+      p50: nums.length ? round4(percentile(nums, 50)!) : null,
+      p95: nums.length ? round4(percentile(nums, 95)!) : null,
+      nullRatio: rows.length ? round4(nulls / rows.length) : 0,
+      distinctCount: freq.size,
+      topValues,
+    },
+  };
+}
+
+function inferNodeSchemas(ir: Automation.FlowIR): Map<string, Map<string, Automation.Field>> {
+  const schemas = new Map<string, Map<string, Automation.Field>>();
+  let order: string[];
+  try {
+    order = compileForExecution(ir);
+  } catch {
+    order = ir.nodes.map((n) => n.id);
+  }
+  const nodeById = new Map(ir.nodes.map((n) => [n.id, n]));
+
+  for (const nodeId of order) {
+    const node = nodeById.get(nodeId);
+    if (!node) continue;
+    const inEdges = ir.edges
+      .filter((e) => e.to === nodeId)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const inputSchema = new Map<string, Automation.Field>();
+    for (const edge of inEdges) {
+      const upstream = schemas.get(edge.from);
+      if (upstream) {
+        for (const [k, f] of upstream) {
+          if (!inputSchema.has(k)) inputSchema.set(k, f);
+        }
+      }
+    }
+
+    if (node.kind === "source_table" || node.kind === "source_http") {
+      schemas.set(nodeId, new Map(node.config.fields.map((f) => [f.id, f])));
+    } else if (node.kind === "source_sys_events") {
+      schemas.set(
+        nodeId,
+        new Map<string, Automation.Field>([
+          ["entityKey", { id: "entityKey", type: "text", nullable: false, role: "entity_id" }],
+          ["eventTime", { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" }],
+          ["value", { id: "value", type: "float", nullable: false, role: "metric" }],
+        ]),
+      );
+    } else if (node.kind === "filter" || node.kind === "alert_sink") {
+      schemas.set(nodeId, new Map(inputSchema));
+    } else if (node.kind === "derive") {
+      const next = new Map(inputSchema);
+      for (const assign of node.config.assign) {
+        next.set(assign.as.id, assign.as);
+      }
+      schemas.set(nodeId, next);
+    } else if (node.kind === "lookup_baseline") {
+      const next = new Map(inputSchema);
+      next.set(node.config.as, {
+        id: node.config.as,
+        type: "float",
+        nullable: true,
+      });
+      schemas.set(nodeId, next);
+    } else if (node.kind === "group_agg" || node.kind === "window_agg") {
+      const next = new Map<string, Automation.Field>();
+      for (const key of node.config.keys) {
+        next.set(key, inputSchema.get(key) ?? { id: key, type: "text", nullable: true });
+      }
+      for (const m of node.config.measures) {
+        const base = m.col ? inputSchema.get(m.col) : undefined;
+        next.set(m.as, {
+          id: m.as,
+          type: m.fn === "count" || m.fn === "distinct_count" ? "int" : base?.type ?? "float",
+          nullable: m.fn !== "count" && m.fn !== "distinct_count",
+          ...(base?.unit ? { unit: base.unit } : {}),
+          role: "metric",
+        });
+      }
+      if (node.kind === "window_agg") {
+        next.set("end", { id: "end", type: "timestamp", nullable: false, role: "event_time" });
+      } else {
+        const timeField =
+          [...inputSchema.values()].find((f) => f.role === "event_time")?.id ?? "eventTime";
+        next.set(
+          timeField,
+          inputSchema.get(timeField) ?? {
+            id: timeField,
+            type: "timestamp",
+            nullable: true,
+            role: "event_time",
+          },
+        );
+      }
+      schemas.set(nodeId, next);
+    } else if (node.kind === "rule_eval") {
+      const next = new Map(inputSchema);
+      const scoreUnit =
+        "col" in node.config.score ? inputSchema.get(node.config.score.col)?.unit : undefined;
+      next.set("score", {
+        id: "score",
+        type: "float",
+        nullable: true,
+        role: "anomaly_score",
+        ...(scoreUnit ? { unit: scoreUnit } : {}),
+      });
+      next.set("hit", { id: "hit", type: "bool", nullable: true });
+      next.set("near", { id: "near", type: "bool", nullable: true });
+      next.set("recover", { id: "recover", type: "bool", nullable: true });
+      next.set("deviation", { id: "deviation", type: "float", nullable: true });
+      next.set("rule_state", { id: "rule_state", type: "text", nullable: false });
+      schemas.set(nodeId, next);
+    } else if (node.kind === "python_sandbox") {
+      schemas.set(nodeId, new Map(node.config.outputs.map((f) => [f.id, f])));
+    }
+  }
+  return schemas;
+}
+
+function detectDomainHint(
+  ir: Automation.FlowIR,
+  nodeProfiles: Record<string, AutomationCockpit.NodeProfile>,
+): AutomationCockpit.DomainHint {
+  if (ir.nodes.some((n) => n.kind === "source_sys_events")) return "system_topology";
+
+  const roles = new Set<AutomationCockpit.SemanticRole>();
+  const connectors = new Set<string>();
+  const fieldIds = new Set<string>();
+
+  for (const node of ir.nodes) {
+    if (node.kind === "source_http") connectors.add(node.config.connector);
+  }
+  for (const prof of Object.values(nodeProfiles)) {
+    for (const col of prof.columns) {
+      roles.add(col.semanticRole);
+      fieldIds.add(col.fieldId.toLowerCase());
+    }
+  }
+
+  // 1. Airspace / Geo radar
+  if (
+    connectors.has("opensky") ||
+    (roles.has("geo_lat") && roles.has("geo_lon")) ||
+    (roles.has("altitude") && roles.has("heading"))
+  ) {
+    return "airspace_geo";
+  }
+
+  // 2. Social / Editorial / Intelligence feed
+  if (
+    connectors.has("hn") ||
+    connectors.has("arxiv") ||
+    (roles.has("topic_tag") && roles.has("source_platform")) ||
+    (roles.has("topic_tag") && fieldIds.has("canonicalurl"))
+  ) {
+    return "social_sentiment";
+  }
+
+  // 3. Risk / Baseline / Anomaly timeseries
+  const hasExplicitBaselineOrRisk =
+    roles.has("baseline") ||
+    ir.nodes.some((n) => n.kind === "lookup_baseline") ||
+    [...fieldIds].some(
+      (f) =>
+        f.includes("rask") ||
+        f.includes("yield") ||
+        f.includes("loadfactor") ||
+        f.includes("delay_score") ||
+        f.includes("revenue_score") ||
+        f.includes("anomaly_score") ||
+        f.includes("baseline"),
+    );
+  if (hasExplicitBaselineOrRisk) {
+    return "risk_timeseries";
+  }
+
+  return "generic";
+}
+
+function detectPrimaryEntityKeyField(
+  ir: Automation.FlowIR,
+  nodeProfiles: Record<string, AutomationCockpit.NodeProfile>,
+): string | null {
+  for (const node of ir.nodes) {
+    if (node.kind === "source_table" || node.kind === "source_http") {
+      const explicit = node.config.fields.find((f) => f.role === "entity_id");
+      if (explicit) return explicit.id;
+    }
+  }
+  for (const prof of Object.values(nodeProfiles)) {
+    const col = prof.columns.find((c) => c.semanticRole === "entity_id");
+    if (col) return col.fieldId;
+  }
+  for (const prof of Object.values(nodeProfiles)) {
+    const col = prof.columns.find((c) => c.semanticRole === "topic_tag");
+    if (col) return col.fieldId;
+  }
+  return null;
+}
+
+/**
+ * Seed realistic schema-exact records ONLY when a template dataset has no rows yet
+ * (e.g., offline / rate-limited external public feed or fresh dry-run compilation).
+ */
+function fallbackRecordsForConnector(connector: PublicConnector, asOf: string): DatasetRecord[] {
+  const nowMs = new Date(asOf).getTime();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  if (connector === "opensky") {
+    const states = [
+      ["4b1801", "SWR188  ", "Switzerland", nowSec - 8, nowSec - 6, 8.549, 47.458, 9850, false, 238, 62, -13.4, null, 10120, "1001", false, 0],
+      ["3c6442", "DLH412  ", "Germany", nowSec - 12, nowSec - 9, 9.182, 47.691, 10680, false, 254, 148, -2.1, null, 10940, "1002", false, 0],
+      ["394a11", "AFR728  ", "France", nowSec - 15, nowSec - 11, 6.421, 46.512, 8420, false, 226, 215, -11.2, null, 8680, "1003", false, 0],
+      ["440891", "AUA294  ", "Austria", nowSec - 18, nowSec - 14, 10.112, 47.184, 9120, false, 241, 294, 4.8, null, 9380, "1004", false, 0],
+      ["300512", "ITY604  ", "Italy", nowSec - 22, nowSec - 19, 8.912, 46.014, 7250, false, 212, 18, -6.4, null, 7490, "1005", false, 0],
+      ["406b29", "BAW716  ", "United Kingdom", nowSec - 26, nowSec - 21, 7.218, 47.332, 11250, false, 261, 112, 0.3, null, 11520, "1006", false, 0],
+      ["48455c", "KLM195  ", "Netherlands", nowSec - 30, nowSec - 25, 7.892, 46.885, 6420, false, 198, 332, -8.7, null, 6680, "1007", false, 0],
+      ["4b199a", "EZY48Q  ", "Switzerland", nowSec - 35, nowSec - 31, 6.109, 46.238, 3240, false, 162, 245, -4.2, null, 3410, "1008", false, 0],
+    ];
+    const standardized = standardizeOpenSky({
+      payload: { time: nowSec, states },
+      fetchedAt: asOf,
+      observedAtMs: nowMs,
+    });
+    return standardized.records.map((r) => ({
+      ...r,
+      uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+    }));
+  }
+
+  if (connector === "hn") {
+    const items = [
+      { id: 421001, title: "Show HN: Deterministic Spec Compiler for Operations Dashboards", topic: "ai-systems", score: 184, url: "https://news.ycombinator.com/item?id=421001", offsetMin: 12 },
+      { id: 421002, title: "Evaluating Latency-Bounded Inference Kernels on Apple Silicon", topic: "llm-inference", score: 142, url: "https://news.ycombinator.com/item?id=421002", offsetMin: 24 },
+      { id: 421003, title: "Zero-Hallucination Schema Guards in Agentic Control Loops", topic: "ai-systems", score: 96, url: "https://news.ycombinator.com/item?id=421003", offsetMin: 38 },
+      { id: 421004, title: "Streaming Telemetry Compaction with Bounded Ring Buffers", topic: "systems", score: 78, url: "https://news.ycombinator.com/item?id=421004", offsetMin: 55 },
+      { id: 421005, title: "Open Weights Reasoning Benchmarks: Reproducibility Audit", topic: "llm-inference", score: 215, url: "https://news.ycombinator.com/item?id=421005", offsetMin: 71 },
+      { id: 421006, title: "Why Visual Telemetry Beats Static Alert Emails in Incident Triage", topic: "ai-systems", score: 128, url: "https://news.ycombinator.com/item?id=421006", offsetMin: 90 },
+    ];
+    const dataset = datasetKeyForConnector("hn");
+    return items.map((item) => {
+      const eventTime = new Date(nowMs - item.offsetMin * 60_000).toISOString();
+      const sourceKey = `hn:${item.id}`;
+      const payload = {
+        source: "hn",
+        topic: item.topic,
+        canonicalUrl: item.url,
+        title: item.title,
+        raw_evidence: JSON.stringify({ id: item.id, title: item.title, score: item.score }),
+      };
+      const contentHash = hashCanonical({ dataset, sourceKey, revision: 1, value: item.score, payload });
+      return {
+        dataset,
+        sourceKey,
+        revision: 1,
+        eventTime,
+        availableAt: asOf,
+        entityKey: sourceKey,
+        metric: "hn_score",
+        value: item.score,
+        unit: "points",
+        payload,
+        contentHash,
+        uid: sourceRecordUid(dataset, sourceKey, 1),
+      };
+    });
+  }
+
+  // arxiv
+  const papers = [
+    { id: "2612.04101", title: "Closed-Set Structured Decoding for Mission-Critical Telemetry UI", topic: "cs.AI", score: 1, offsetMin: 18 },
+    { id: "2612.04102", title: "Causal Anomaly Attribution over Multi-Stage Streaming DAGs", topic: "cs.LG", score: 1, offsetMin: 33 },
+    { id: "2612.04103", title: "Hybrid Control-Plane Compilation with Formal Invariants", topic: "cs.AI", score: 1, offsetMin: 49 },
+    { id: "2612.04104", title: "Temporal Drift Calibration in Operational Risk Forecasting", topic: "cs.LG", score: 1, offsetMin: 64 },
+    { id: "2612.04105", title: "Multi-Agent Swarm Coordination Under Strict Token Budgets", topic: "cs.AI", score: 1, offsetMin: 82 },
+    { id: "2612.04106", title: "Perceptual Color Gamut Guarantees for High-Density Cockpits", topic: "cs.AI", score: 1, offsetMin: 104 },
+  ];
+  const dataset = datasetKeyForConnector("arxiv");
+  return papers.map((p) => {
+    const eventTime = new Date(nowMs - p.offsetMin * 60_000).toISOString();
+    const sourceKey = `arxiv:${p.id}`;
+    const canonicalUrl = `https://arxiv.org/abs/${p.id}`;
+    const payload = {
+      source: "arxiv",
+      topic: p.topic,
+      canonicalUrl,
+      title: p.title,
+      raw_evidence: JSON.stringify({ id: p.id, title: p.title, url: canonicalUrl }),
+    };
+    const contentHash = hashCanonical({ dataset, sourceKey, revision: 1, value: p.score, payload });
+    return {
+      dataset,
+      sourceKey,
+      revision: 1,
+      eventTime,
+      availableAt: asOf,
+      entityKey: sourceKey,
+      metric: "papers",
+      value: p.score,
+      unit: "paper",
+      payload,
+      contentHash,
+      uid: sourceRecordUid(dataset, sourceKey, 1),
+    };
+  });
+}
+
+export function buildFallbackDatasetsForIr(
+  ir: Automation.FlowIR,
+  existing: Record<string, DatasetRecord[]> = {},
+  asOf = new Date().toISOString(),
+): Record<string, DatasetRecord[]> {
+  const datasets: Record<string, DatasetRecord[]> = {};
+  for (const [k, list] of Object.entries(existing)) {
+    datasets[k] = [...list];
+  }
+
+  let aviationRowsCache: DatasetRecord[] | null = null;
+  const loadAviationPack = (): DatasetRecord[] => {
+    if (aviationRowsCache) return aviationRowsCache;
+    const raw = packTimeseriesRows(built_in_aviation_scenario_v1);
+    aviationRowsCache = raw.map((r) => ({
+      dataset: r.dataset,
+      sourceKey: r.sourceKey,
+      revision: r.revision,
+      eventTime: r.eventTime,
+      availableAt: r.availableAt,
+      entityKey: r.entityKey,
+      metric: r.metric,
+      value: r.value,
+      unit: r.unit,
+      payload: r.payload,
+      contentHash: r.contentHash,
+      uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+    }));
+    return aviationRowsCache;
+  };
+
+  for (const node of ir.nodes) {
+    if (node.kind === "source_table" || node.kind === "lookup_baseline") {
+      const ds = node.config.dataset;
+      if ((datasets[ds]?.length ?? 0) === 0 && ds.startsWith("aviation_")) {
+        const rows = loadAviationPack().filter((r) => r.dataset === ds);
+        if (rows.length > 0) datasets[ds] = rows;
+      }
+    } else if (node.kind === "source_http") {
+      const ds = datasetKeyForConnector(node.config.connector);
+      if ((datasets[ds]?.length ?? 0) === 0) {
+        datasets[ds] = fallbackRecordsForConnector(node.config.connector, asOf);
+      }
+    }
+  }
+
+  return datasets;
+}
+
+export async function profileFlowExecution(input: {
+  ir: Automation.FlowIR;
+  datasets?: Record<string, DatasetRecord[]>;
+  asOf?: string;
+  runId?: string;
+  flowDigest?: string;
+  engineResult?: EngineResult;
+  allowFallbackSeeds?: boolean;
+}): Promise<ProfileExecutionOutput> {
+  const ir = input.ir;
+  const asOf = input.asOf ?? new Date().toISOString();
+  const flowDigest = input.flowDigest ?? hashCanonical(ir);
+  const runId = input.runId ?? `cockpit-dry-${flowDigest.slice(0, 12)}`;
+
+  const datasets =
+    input.allowFallbackSeeds === false
+      ? { ...(input.datasets ?? {}) }
+      : buildFallbackDatasetsForIr(ir, input.datasets ?? {}, asOf);
+
+  const hasExecutableNodes =
+    ir.nodes.length > 0 && !ir.nodes.some((n) => n.kind === "source_sys_events");
+
+  let engineResult: EngineResult;
+  if (input.engineResult) {
+    engineResult = input.engineResult;
+  } else if (hasExecutableNodes) {
+    try {
+      engineResult = await executeFlow({
+        ir,
+        runId,
+        runSeed: hashCanonical({ runId, flowDigest }),
+        asOf,
+        namespace: "cockpit_dry_run",
+        datasets,
+        newObservationIds: null,
+        fsmBefore: {},
+        effectiveSuppressions: ir.suppressedSentinels,
+        deliverNotification: () => true,
+      });
+    } catch {
+      // Partial / incomplete draft flows still profile their declared schemas gracefully
+      engineResult = {
+        nodes: [],
+        outputsByNode: {},
+        outcomes: [],
+        notifications: [],
+        incidents: [],
+        resolvedIncidents: [],
+        tapCaptures: [],
+        fsmAfter: {},
+        summaryHash: flowDigest,
+        rowCount: 0,
+      };
+    }
+  } else {
+    engineResult = {
+      nodes: [],
+      outputsByNode: {},
+      outcomes: [],
+      notifications: [],
+      incidents: [],
+      resolvedIncidents: [],
+      tapCaptures: [],
+      fsmAfter: {},
+      summaryHash: flowDigest,
+      rowCount: 0,
+    };
+  }
+
+  const schemas = inferNodeSchemas(ir);
+  const resultByNode = new Map(engineResult.nodes.map((n) => [n.nodeId, n]));
+  const tapsByNode = new Map<string, number>();
+  for (const tap of ir.taps) {
+    tapsByNode.set(tap.nodeId, (tapsByNode.get(tap.nodeId) ?? 0) + 1);
+  }
+  const outDegreeByNode = new Map<string, number>();
+  for (const edge of ir.edges) {
+    outDegreeByNode.set(edge.from, (outDegreeByNode.get(edge.from) ?? 0) + 1);
+  }
+
+  const nodeProfiles: Record<string, AutomationCockpit.NodeProfile> = {};
+
+  for (const node of ir.nodes) {
+    const schema = schemas.get(node.id) ?? new Map<string, Automation.Field>();
+    const outRows = engineResult.outputsByNode[node.id]?.out ?? [];
+    const rejectedRows = engineResult.outputsByNode[node.id]?.rejected ?? [];
+    const nodeRes = resultByNode.get(node.id);
+
+    const fieldOrder = new Set<string>([...schema.keys()]);
+    for (const row of outRows.slice(0, 64)) {
+      for (const k of Object.keys(row.values)) {
+        if (!k.startsWith("tmp_")) fieldOrder.add(k);
+      }
+    }
+
+    const columns: AutomationCockpit.ColumnProfile[] = [];
+    for (const fieldId of fieldOrder) {
+      columns.push(buildColumnProfile(fieldId, schema.get(fieldId), outRows));
+    }
+
+    nodeProfiles[node.id] = {
+      nodeId: node.id,
+      kind: node.kind,
+      title: node.title,
+      columns,
+      inRows: nodeRes?.inRows ?? outRows.length,
+      outRows: nodeRes?.outRows ?? outRows.length,
+      rejectedRows: nodeRes?.rejected ?? rejectedRows.length,
+      hasBranch: (outDegreeByNode.get(node.id) ?? 0) > 1,
+      hasSideTap: (tapsByNode.get(node.id) ?? 0) > 0,
+      hasAlertRule: node.kind === "rule_eval" || node.kind === "alert_sink",
+    };
+  }
+
+  const detectedDomainHint = detectDomainHint(ir, nodeProfiles);
+  const entityKeyField = detectPrimaryEntityKeyField(ir, nodeProfiles);
+
+  const profile = AutomationCockpit.DryRunProfile.parse({
+    flowDigest,
+    sampledAt: asOf,
+    entityKeyField,
+    detectedDomainHint,
+    nodes: nodeProfiles,
+  });
+
+  return { profile, engineResult, datasets, asOf, runId };
+}

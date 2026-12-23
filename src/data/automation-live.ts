@@ -1,4 +1,7 @@
 import { request, sessionGeneration } from './research-live';
+import type { AutomationCockpit } from '../../packages/contracts/src/automation-cockpit';
+
+export type { AutomationCockpit };
 
 // 56 · AUTO 自动化引擎工作台前端 Wire DTO 与 Live 客户端（design/prd/56-automation-anatomy-engine.md §2–§7）
 
@@ -420,6 +423,7 @@ const flowPath = (dossierId: string, sub = '') =>
 
 const get = (path: string) => request('GET', path);
 const post = (path: string, body: unknown, key?: string) => request('POST', path, body, key);
+const patch = (path: string, body: unknown, key?: string) => request('PATCH', path, body, key);
 
 export const autoApi = {
   createFlow: (body: { title?: string; existingDossierId?: string }) =>
@@ -623,4 +627,19 @@ export const autoApi = {
 
   getSystemPackets: (elementId: string, cursor?: string) =>
     get('/v1/automation/system/packets' + qs({ elementId, cursor })) as Promise<AutoPage<AutoSysPacket>>,
+
+  compileCockpit: (dossierId: string, body?: AutomationCockpit.CompileCockpitRequest) =>
+    post(flowPath(dossierId, '/cockpit/compile'), body ?? {}) as Promise<AutomationCockpit.CompileCockpitResponse>,
+
+  getCockpitFrame: (
+    dossierId: string,
+    params?: { runId?: string; entityKey?: string; ver?: number; rev?: number },
+  ) =>
+    get(flowPath(dossierId, '/cockpit/frame') + qs(params ?? {})) as Promise<AutomationCockpit.CockpitFrameResponse>,
+
+  patchCockpitBlueprint: (dossierId: string, body: AutomationCockpit.PatchBlueprintRequest) =>
+    patch(flowPath(dossierId, '/cockpit/blueprint'), body) as Promise<{
+      blueprint: AutomationCockpit.CockpitBlueprint;
+      profile: AutomationCockpit.DryRunProfile;
+    }>,
 };

@@ -1,0 +1,984 @@
+/**
+ * Deterministic Operations Cockpit Blueprint Compiler.
+ * Compiles (FlowIR, DryRunProfile, options) into a closed-schema-validated CockpitBlueprint
+ * with zero-hallucination bindings and contrast-guaranteed ResolvedPalette.
+ */
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { Automation, AutomationCockpit } from "@reinlab/contracts";
+import { hashCanonical } from "../common";
+import { defaultThemeForArchetype, derivePalette } from "./color-engine";
+import { assertBlueprintClosed } from "./closed-schema";
+
+export type CompileBlueprintOptions = AutomationCockpit.CompileCockpitRequest & {
+  title?: string;
+  subtitle?: string;
+};
+
+type NodeCol = AutomationCockpit.ColumnProfile;
+type NodeProf = AutomationCockpit.NodeProfile;
+
+function domainDefaults(domain: AutomationCockpit.DomainHint): {
+  archetype: AutomationCockpit.ThemeArchetype;
+  centerpieceKind: AutomationCockpit.CenterpieceKind;
+  aspectRatio: "square" | "wide";
+  subtitle: string;
+} {
+  switch (domain) {
+    case "airspace_geo":
+      return {
+        archetype: "atc",
+        centerpieceKind: "POLAR_RADAR",
+        aspectRatio: "square",
+        subtitle: "空域实时态势与航迹矢量监测",
+      };
+    case "social_sentiment":
+      return {
+        archetype: "editorial",
+        centerpieceKind: "FORCE_CONSTELLATION",
+        aspectRatio: "square",
+        subtitle: "多源情报共振与主题热度脉络",
+      };
+    case "risk_timeseries":
+      return {
+        archetype: "rhine",
+        centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE",
+        aspectRatio: "wide",
+        subtitle: "多维基线偏离与时序风控遥测",
+      };
+    case "system_topology":
+      return {
+        archetype: "wandering",
+        centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE",
+        aspectRatio: "wide",
+        subtitle: "全平台系统脉络与运行健康监测",
+      };
+    case "generic":
+    default:
+      return {
+        archetype: "rhine",
+        centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE",
+        aspectRatio: "wide",
+        subtitle: "实时数据流剖析与多维指标态势",
+      };
+  }
+}
+
+function findCol(
+  prof: NodeProf | undefined,
+  predicate: (col: NodeCol) => boolean,
+): NodeCol | undefined {
+  return prof?.columns.find(predicate);
+}
+
+function findColByName(prof: NodeProf | undefined, names: string[]): NodeCol | undefined {
+  if (!prof) return undefined;
+  const lowerMap = new Map(prof.columns.map((c) => [c.fieldId.toLowerCase(), c]));
+  for (const name of names) {
+    const hit = lowerMap.get(name.toLowerCase());
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function findColByRole(
+  prof: NodeProf | undefined,
+  roles: AutomationCockpit.SemanticRole[],
+): NodeCol | undefined {
+  if (!prof) return undefined;
+  for (const role of roles) {
+    const hit = prof.columns.find((c) => c.semanticRole === role);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function pickPrimaryEntityNode(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+): { node: NodeProf; keyCol: NodeCol } {
+  const profiles = ir.nodes
+    .map((n) => profile.nodes[n.id])
+    .filter((p): p is NodeProf => Boolean(p && p.columns.length > 0));
+
+  if (!profiles.length) {
+    throw new Error("Cannot compile CockpitBlueprint for flow with zero profiled nodes.");
+  }
+
+  // Domain-specific preference for richest entity granularity:
+  if (profile.detectedDomainHint === "airspace_geo") {
+    // Prefer derive/filter node that still has per-aircraft geo + velocity columns
+    const geoRich = profiles
+      .filter(
+        (p) =>
+          p.columns.some((c) => c.semanticRole === "geo_lat") &&
+          p.columns.some((c) => c.semanticRole === "geo_lon"),
+      )
+      .sort((a, b) => b.columns.length - a.columns.length)[0];
+    if (geoRich) {
+      const keyCol =
+        findColByRole(geoRich, ["entity_id"]) ??
+        findColByName(geoRich, ["icao24", "callsign", "entityKey"]) ??
+        geoRich.columns[0]!;
+      return { node: geoRich, keyCol };
+    }
+  }
+
+  if (profile.detectedDomainHint === "social_sentiment") {
+    // Prefer rule_eval or group_agg keyed by topic so X-Ray aligns across all multi-source nodes
+    const topicRule = profiles.find(
+      (p) =>
+        (p.kind === "rule_eval" || p.kind === "group_agg") &&
+        p.columns.some((c) => c.semanticRole === "topic_tag"),
+    );
+    if (topicRule) {
+      const keyCol = findColByRole(topicRule, ["topic_tag", "entity_id"]) ?? topicRule.columns[0]!;
+      return { node: topicRule, keyCol };
+    }
+  }
+
+  if (profile.detectedDomainHint === "risk_timeseries") {
+    // Prefer first rule_eval node that retains entity_id + score + baseline/metric
+    const riskRule = profiles.find(
+      (p) =>
+        p.kind === "rule_eval" &&
+        p.columns.some((c) => c.semanticRole === "entity_id") &&
+        p.outRows > 0,
+    );
+    if (riskRule) {
+      const keyCol = findColByRole(riskRule, ["entity_id"]) ?? riskRule.columns[0]!;
+      return { node: riskRule, keyCol };
+    }
+    const deriveRisk = profiles.find(
+      (p) =>
+        p.kind === "derive" &&
+        p.columns.some((c) => c.semanticRole === "entity_id") &&
+        p.outRows > 0,
+    );
+    if (deriveRisk) {
+      const keyCol = findColByRole(deriveRisk, ["entity_id"]) ?? deriveRisk.columns[0]!;
+      return { node: deriveRisk, keyCol };
+    }
+  }
+
+  // Generic fallback: prefer downstream derive/rule/filter/source with entity_id & non-zero rows
+  const ranked = [...profiles].sort((a, b) => {
+    const scoreOf = (p: NodeProf) => {
+      let s = 0;
+      if (p.outRows > 0) s += 10;
+      if (p.columns.some((c) => c.semanticRole === "entity_id")) s += 8;
+      if (p.kind === "rule_eval") s += 5;
+      if (p.kind === "derive") s += 4;
+      if (p.kind === "group_agg" || p.kind === "window_agg") s += 3;
+      s += Math.min(4, p.columns.length / 4);
+      return s;
+    };
+    return scoreOf(b) - scoreOf(a);
+  });
+  const best = ranked[0]!;
+  const keyCol =
+    findColByRole(best, ["entity_id", "topic_tag"]) ??
+    (profile.entityKeyField ? findColByName(best, [profile.entityKeyField]) : undefined) ??
+    best.columns[0]!;
+  return { node: best, keyCol };
+}
+
+function pickBestNumericCol(prof: NodeProf, irNode?: Automation.NodeSpec): NodeCol | undefined {
+  if (irNode?.inspect) {
+    const inspected = prof.columns.find((c) => c.fieldId === irNode.inspect);
+    if (inspected && (inspected.dtype === "float" || inspected.dtype === "int")) return inspected;
+  }
+  const preferredRoles: AutomationCockpit.SemanticRole[] = [
+    "anomaly_score",
+    "deviation",
+    "velocity",
+    "altitude",
+    "metric",
+    "baseline",
+  ];
+  for (const role of preferredRoles) {
+    const hit = prof.columns.find(
+      (c) =>
+        c.semanticRole === role &&
+        (c.dtype === "float" || c.dtype === "int") &&
+        c.fieldId !== "revision",
+    );
+    if (hit) return hit;
+  }
+  return prof.columns.find(
+    (c) => (c.dtype === "float" || c.dtype === "int") && c.fieldId !== "revision",
+  );
+}
+
+function pickBestXrayCol(prof: NodeProf, irNode?: Automation.NodeSpec): NodeCol {
+  if (prof.kind === "rule_eval") {
+    const score = findColByName(prof, ["score", "deviation", "rule_state"]);
+    if (score) return score;
+  }
+  if (prof.kind === "lookup_baseline") {
+    const base = findColByRole(prof, ["baseline"]);
+    if (base) return base;
+  }
+  const num = pickBestNumericCol(prof, irNode);
+  if (num) return num;
+  return (
+    findColByRole(prof, ["status_enum", "topic_tag", "entity_id", "raw_evidence"]) ??
+    prof.columns[0]!
+  );
+}
+
+function labelForField(fieldId: string): string {
+  const dict: Record<string, string> = {
+    icao24: "ICAO24",
+    callsign: "呼号",
+    originCountry: "注册国",
+    velocity: "地速",
+    speedKmh: "速度",
+    geoAltitude: "高度",
+    altitudeKm: "高度(km)",
+    verticalRate: "升降率",
+    descentRateMps: "下降率",
+    trueTrack: "航向",
+    rapidDescent: "急降",
+    topic: "主题",
+    postCount: "热度帖数",
+    uniqueUrls: "独立信源",
+    meanValue: "均值评分",
+    source: "来源",
+    title: "标题",
+    entityKey: "实体",
+    route: "航线",
+    flightNo: "航班号",
+    value: "实测值",
+    depart_delay_min: "实测延误",
+    baseline_delay_min: "28日基线",
+    delay_score: "偏离分",
+    net_rask_cny: "收益RASK",
+    baseline_net_rask: "收益基线",
+    revenue_score: "收益偏离",
+    score: "规则评分",
+    deviation: "超限偏离",
+    rule_state: "告警态",
+    hit: "触发",
+  };
+  return dict[fieldId] ?? fieldId;
+}
+
+function buildEntityTable(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+  primaryNode: NodeProf,
+  keyCol: NodeCol,
+): AutomationCockpit.EntityTableSpec {
+  const irNode = ir.nodes.find((n) => n.id === primaryNode.nodeId);
+  const labelCol =
+    findColByName(primaryNode, ["callsign", "flightNo", "topic", "title", "route"]) ?? keyCol;
+
+  const candidateCols: NodeCol[] = [];
+  const addCol = (col: NodeCol | undefined, allowLabelDup = false) => {
+    if (!col) return;
+    if (!allowLabelDup && col.fieldId === labelCol.fieldId) return;
+    if (candidateCols.some((c) => c.fieldId === col.fieldId)) return;
+    candidateCols.push(col);
+  };
+
+  if (profile.detectedDomainHint === "airspace_geo") {
+    addCol(findColByName(primaryNode, ["originCountry"]));
+    addCol(findColByName(primaryNode, ["altitudeKm", "geoAltitude"]));
+    addCol(findColByName(primaryNode, ["speedKmh", "velocity"]));
+    addCol(findColByName(primaryNode, ["descentRateMps", "verticalRate"]));
+    addCol(findColByName(primaryNode, ["trueTrack"]));
+  } else if (profile.detectedDomainHint === "social_sentiment") {
+    addCol(findColByName(primaryNode, ["postCount", "score", "value"]));
+    addCol(findColByName(primaryNode, ["uniqueUrls"]));
+    addCol(findColByName(primaryNode, ["meanValue"]));
+    addCol(findColByName(primaryNode, ["rule_state", "source"]));
+  } else if (profile.detectedDomainHint === "risk_timeseries") {
+    addCol(findColByName(primaryNode, ["route"]));
+    addCol(findColByName(primaryNode, ["depart_delay_min", "value"]));
+    addCol(findColByName(primaryNode, ["baseline_delay_min", "baseline_net_rask"]));
+    addCol(findColByName(primaryNode, ["score", "delay_score", "deviation"]));
+    addCol(findColByName(primaryNode, ["rule_state"]));
+  } else {
+    addCol(pickBestNumericCol(primaryNode, irNode));
+    for (const col of primaryNode.columns) {
+      if (candidateCols.length >= 5) break;
+      if (
+        col.fieldId !== "rawEvidence" &&
+        col.fieldId !== "raw_evidence" &&
+        col.fieldId !== "availableAt" &&
+        col.fieldId !== "sourceKey"
+      ) {
+        addCol(col);
+      }
+    }
+  }
+
+  if (candidateCols.length === 0) addCol(keyCol, true);
+
+  const columns: AutomationCockpit.EntityTableColumn[] = candidateCols.slice(0, 6).map((col) => ({
+    id: col.fieldId,
+    label: labelForField(col.fieldId),
+    binding: {
+      kind: "entity_col",
+      nodeId: primaryNode.nodeId,
+      field: col.fieldId,
+      ...(col.unit ? { format: col.unit } : {}),
+    },
+    align: col.dtype === "float" || col.dtype === "int" ? "right" : "left",
+  }));
+
+  const severityCol =
+    findColByName(primaryNode, [
+      "score",
+      "descentRateMps",
+      "delay_score",
+      "revenue_score",
+      "postCount",
+      "deviation",
+    ]) ??
+    pickBestNumericCol(primaryNode, irNode) ??
+    keyCol;
+
+  const sortCol =
+    columns.find((c) => c.id === severityCol.fieldId) ??
+    columns.find((c) => c.align === "right") ??
+    columns[0]!;
+
+  const tableTitle =
+    profile.detectedDomainHint === "airspace_geo"
+      ? "实时目标清单"
+      : profile.detectedDomainHint === "social_sentiment"
+        ? "活跃主题榜单"
+        : profile.detectedDomainHint === "risk_timeseries"
+          ? "监测实体矩阵"
+          : "实体态势表";
+
+  return {
+    title: tableTitle,
+    entityKeyBinding: {
+      kind: "entity_col",
+      nodeId: primaryNode.nodeId,
+      field: keyCol.fieldId,
+    },
+    labelField: labelCol.fieldId,
+    columns,
+    severityBinding: {
+      kind: "entity_col",
+      nodeId: primaryNode.nodeId,
+      field: severityCol.fieldId,
+      ...(severityCol.unit ? { format: severityCol.unit } : {}),
+    },
+    defaultSort: {
+      columnId: sortCol.id,
+      direction: "desc",
+    },
+  };
+}
+
+function buildNodeBindings(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+): Record<string, AutomationCockpit.NodeBindingSpec> {
+  const out: Record<string, AutomationCockpit.NodeBindingSpec> = {};
+  const firstOutgoingEdgeByNode = new Map<string, Automation.Edge>();
+  for (const edge of ir.edges) {
+    if (edge.port === "out" && !firstOutgoingEdgeByNode.has(edge.from)) {
+      firstOutgoingEdgeByNode.set(edge.from, edge);
+    }
+  }
+
+  for (const node of ir.nodes) {
+    const prof = profile.nodes[node.id];
+    if (!prof || prof.columns.length === 0) continue;
+
+    const xrayCol = pickBestXrayCol(prof, node);
+    const numCol = pickBestNumericCol(prof, node);
+
+    let attention: AutomationCockpit.AttentionTier = "flow";
+    if (node.kind === "rule_eval") attention = "critical";
+    else if (node.kind === "derive" || node.kind === "group_agg" || node.kind === "window_agg") {
+      attention = "hero";
+    } else if (node.kind === "lookup_baseline") attention = "reference";
+    else if (node.kind === "alert_sink") attention = "critical";
+
+    let heroMetric: AutomationCockpit.BindingExpr;
+    if (node.kind === "rule_eval") {
+      heroMetric = { kind: "node_metric", nodeId: node.id, metric: "breach_count" };
+    } else if (node.kind === "filter") {
+      heroMetric = { kind: "node_metric", nodeId: node.id, metric: "drop_rate" };
+    } else if (numCol && (node.kind === "derive" || node.kind === "group_agg" || node.kind === "window_agg" || node.kind === "lookup_baseline")) {
+      heroMetric = { kind: "node_metric", nodeId: node.id, metric: "p95", field: numCol.fieldId };
+    } else {
+      heroMetric = { kind: "node_metric", nodeId: node.id, metric: "out_rows" };
+    }
+
+    const outEdge = firstOutgoingEdgeByNode.get(node.id);
+    const capsuleBinding: AutomationCockpit.BindingExpr | undefined = outEdge
+      ? {
+          kind: "edge_payload",
+          edgeId: outEdge.id,
+          field: xrayCol.fieldId,
+          label: labelForField(xrayCol.fieldId),
+        }
+      : undefined;
+
+    out[node.id] = {
+      attention,
+      heroMetric,
+      xrayBinding: {
+        kind: "entity_col",
+        nodeId: node.id,
+        field: xrayCol.fieldId,
+        ...(xrayCol.unit ? { format: xrayCol.unit } : {}),
+      },
+      ...(capsuleBinding ? { capsuleBinding } : {}),
+    };
+  }
+
+  return out;
+}
+
+function buildCenterpiece(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+  primaryNode: NodeProf,
+  keyCol: NodeCol,
+  kind: AutomationCockpit.CenterpieceKind,
+  aspectRatio: "square" | "wide",
+): AutomationCockpit.CenterpieceSpec {
+  const irNode = ir.nodes.find((n) => n.id === primaryNode.nodeId);
+
+  if (kind === "POLAR_RADAR") {
+    const bindings: Record<string, AutomationCockpit.BindingExpr> = {
+      entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+    };
+    const labelCol = findColByName(primaryNode, ["callsign", "flightNo", "entityKey"]) ?? keyCol;
+    bindings.label = { kind: "entity_col", nodeId: primaryNode.nodeId, field: labelCol.fieldId };
+
+    const latCol = findColByRole(primaryNode, ["geo_lat"]);
+    const lonCol = findColByRole(primaryNode, ["geo_lon"]);
+    const altCol = findColByRole(primaryNode, ["altitude"]);
+    const velCol = findColByName(primaryNode, ["velocity", "speedKmh"]) ?? findColByRole(primaryNode, ["velocity"]);
+    const hdgCol = findColByRole(primaryNode, ["heading"]);
+    const anomCol =
+      findColByName(primaryNode, ["descentRateMps", "verticalRate", "rapidDescent", "score"]) ??
+      findColByRole(primaryNode, ["anomaly_score"]);
+
+    if (latCol) bindings.lat = { kind: "entity_col", nodeId: primaryNode.nodeId, field: latCol.fieldId };
+    if (lonCol) bindings.lon = { kind: "entity_col", nodeId: primaryNode.nodeId, field: lonCol.fieldId };
+    if (altCol) {
+      bindings.altitude = {
+        kind: "entity_col",
+        nodeId: primaryNode.nodeId,
+        field: altCol.fieldId,
+        ...(altCol.unit ? { format: altCol.unit } : {}),
+      };
+    }
+    if (velCol) {
+      bindings.velocity = {
+        kind: "entity_col",
+        nodeId: primaryNode.nodeId,
+        field: velCol.fieldId,
+        ...(velCol.unit ? { format: velCol.unit } : {}),
+      };
+    }
+    if (hdgCol) bindings.heading = { kind: "entity_col", nodeId: primaryNode.nodeId, field: hdgCol.fieldId };
+    if (anomCol) bindings.anomaly = { kind: "entity_col", nodeId: primaryNode.nodeId, field: anomCol.fieldId };
+
+    return {
+      kind,
+      aspectRatio,
+      title: "空域极坐标雷达态势",
+      subtitle: "实时航迹方位 · 速度矢量 · 急降告警锁定",
+      bindings,
+    };
+  }
+
+  if (kind === "FORCE_CONSTELLATION") {
+    const bindings: Record<string, AutomationCockpit.BindingExpr> = {
+      topic: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+    };
+    const scoreCol =
+      findColByName(primaryNode, ["score", "postCount", "meanValue", "value"]) ??
+      pickBestNumericCol(primaryNode, irNode) ??
+      keyCol;
+    bindings.score = { kind: "entity_col", nodeId: primaryNode.nodeId, field: scoreCol.fieldId };
+
+    const countCol = findColByName(primaryNode, ["postCount", "uniqueUrls"]);
+    if (countCol) {
+      bindings.count = { kind: "entity_col", nodeId: primaryNode.nodeId, field: countCol.fieldId };
+    }
+
+    // Bind source platform & title from upstream source/clean nodes if available
+    const sourceNode = ir.nodes
+      .map((n) => profile.nodes[n.id])
+      .find(
+        (p): p is NodeProf =>
+          Boolean(
+            p &&
+              p.columns.some((c) => c.semanticRole === "source_platform") &&
+              p.columns.some((c) => c.semanticRole === "topic_tag"),
+          ),
+      );
+    if (sourceNode) {
+      const platCol = findColByRole(sourceNode, ["source_platform"]);
+      const titleCol = findColByName(sourceNode, ["title", "raw_evidence"]);
+      if (platCol) {
+        bindings.platform = { kind: "entity_col", nodeId: sourceNode.nodeId, field: platCol.fieldId };
+      }
+      if (titleCol) {
+        bindings.detail = { kind: "entity_col", nodeId: sourceNode.nodeId, field: titleCol.fieldId };
+      }
+    }
+
+    return {
+      kind,
+      aspectRatio,
+      title: "主题情报星群力场",
+      subtitle: "多平台信源聚合 · 热度权重 · 焦点联动冲击波",
+      bindings,
+    };
+  }
+
+  // MULTI_AXIS_TELEMETRY_SCOPE
+  const bindings: Record<string, AutomationCockpit.BindingExpr> = {
+    entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+  };
+  const scoreCol =
+    findColByName(primaryNode, ["score", "delay_score", "revenue_score", "deviation"]) ??
+    pickBestNumericCol(primaryNode, irNode) ??
+    keyCol;
+  bindings.score = {
+    kind: "entity_col",
+    nodeId: primaryNode.nodeId,
+    field: scoreCol.fieldId,
+    ...(scoreCol.unit ? { format: scoreCol.unit } : {}),
+  };
+  const metricCol = findColByName(primaryNode, ["depart_delay_min", "value", "net_rask_cny"]);
+  if (metricCol) {
+    bindings.metric = {
+      kind: "entity_col",
+      nodeId: primaryNode.nodeId,
+      field: metricCol.fieldId,
+      ...(metricCol.unit ? { format: metricCol.unit } : {}),
+    };
+  }
+  const baseCol = findColByRole(primaryNode, ["baseline"]);
+  if (baseCol) {
+    bindings.baseline = {
+      kind: "entity_col",
+      nodeId: primaryNode.nodeId,
+      field: baseCol.fieldId,
+      ...(baseCol.unit ? { format: baseCol.unit } : {}),
+    };
+  }
+  const statusCol = findColByName(primaryNode, ["rule_state", "hit"]);
+  if (statusCol) {
+    bindings.status = { kind: "entity_col", nodeId: primaryNode.nodeId, field: statusCol.fieldId };
+  }
+
+  return {
+    kind,
+    aspectRatio,
+    title: "多维遥测态势示波器",
+    subtitle: "基线偏离 · 规则阈限 · 实体健康剖面",
+    bindings,
+  };
+}
+
+function buildDockSlots(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+  primaryNode: NodeProf,
+  keyCol: NodeCol,
+): [
+  AutomationCockpit.DockSlotSpec,
+  AutomationCockpit.DockSlotSpec,
+  AutomationCockpit.DockSlotSpec,
+  AutomationCockpit.DockSlotSpec,
+] {
+  const irNode = ir.nodes.find((n) => n.id === primaryNode.nodeId);
+  const timeCol =
+    findColByRole(primaryNode, ["event_time"]) ??
+    findColByName(primaryNode, ["eventTime", "positionTime", "end"]) ??
+    primaryNode.columns[0]!;
+  const numCol =
+    findColByName(primaryNode, [
+      "score",
+      "delay_score",
+      "descentRateMps",
+      "postCount",
+      "velocity",
+      "value",
+    ]) ??
+    pickBestNumericCol(primaryNode, irNode) ??
+    keyCol;
+  const baselineCol = findColByRole(primaryNode, ["baseline"]);
+  const labelCol =
+    findColByName(primaryNode, ["callsign", "flightNo", "topic", "route"]) ?? keyCol;
+
+  const ruleNode =
+    ir.nodes
+      .map((n) => profile.nodes[n.id])
+      .find((p): p is NodeProf => Boolean(p && p.kind === "rule_eval" && p.columns.length > 0)) ??
+    primaryNode;
+  const ruleCol =
+    findColByName(ruleNode, ["score", "rule_state", "hit"]) ?? ruleNode.columns[0]!;
+
+  // Slot 1: SPARK_BAND_SERIES
+  const sparkSlot: AutomationCockpit.DockSlotSpec = {
+    slotId: "dock-spark",
+    kind: "SPARK_BAND_SERIES",
+    title: `${labelForField(numCol.fieldId)} 时序包络`,
+    subtitle: baselineCol ? `对照 ${labelForField(baselineCol.fieldId)}` : "实时序列轨迹",
+    bindings: {
+      series: {
+        kind: "series_col",
+        nodeId: primaryNode.nodeId,
+        xField: timeCol.fieldId,
+        yField: numCol.fieldId,
+        ...(baselineCol ? { baselineField: baselineCol.fieldId } : {}),
+        groupBy: keyCol.fieldId,
+      },
+    },
+  };
+
+  // Slot 2: RANKED_DEVIATION_BAR
+  const rankedSlot: AutomationCockpit.DockSlotSpec = {
+    slotId: "dock-ranked",
+    kind: "RANKED_DEVIATION_BAR",
+    title: `${labelForField(numCol.fieldId)} 偏离排行`,
+    subtitle: "按相对基线/均值偏离排序",
+    bindings: {
+      entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+      label: { kind: "entity_col", nodeId: primaryNode.nodeId, field: labelCol.fieldId },
+      value: {
+        kind: "entity_col",
+        nodeId: primaryNode.nodeId,
+        field: numCol.fieldId,
+        ...(numCol.unit ? { format: numCol.unit } : {}),
+      },
+      ...(baselineCol
+        ? {
+            baseline: {
+              kind: "entity_col",
+              nodeId: primaryNode.nodeId,
+              field: baselineCol.fieldId,
+              ...(baselineCol.unit ? { format: baselineCol.unit } : {}),
+            },
+          }
+        : {}),
+    },
+  };
+
+  // Slot 3: DISTRIBUTION_HISTO_HEAT
+  const distCol =
+    findColByName(primaryNode, ["velocity", "depart_delay_min", "postCount", "score", "value"]) ??
+    numCol;
+  const distSlot: AutomationCockpit.DockSlotSpec = {
+    slotId: "dock-dist",
+    kind: "DISTRIBUTION_HISTO_HEAT",
+    title: `${labelForField(distCol.fieldId)} 分布热谱`,
+    subtitle: "P50 / P95 分位与实体落点",
+    bindings: {
+      metric: {
+        kind: "entity_col",
+        nodeId: primaryNode.nodeId,
+        field: distCol.fieldId,
+        ...(distCol.unit ? { format: distCol.unit } : {}),
+      },
+      entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+    },
+  };
+
+  // Slot 4: EVENT_LOG_WATERFALL
+  const eventsSlot: AutomationCockpit.DockSlotSpec = {
+    slotId: "dock-events",
+    kind: "EVENT_LOG_WATERFALL",
+    title: "流式事件与规则触发瀑布",
+    subtitle: "最新触发 · 哨兵诊断 · 关键跃迁",
+    bindings: {
+      ruleMetric: { kind: "node_metric", nodeId: ruleNode.nodeId, metric: "breach_count" },
+      signal: { kind: "entity_col", nodeId: ruleNode.nodeId, field: ruleCol.fieldId },
+    },
+  };
+
+  return [sparkSlot, rankedSlot, distSlot, eventsSlot];
+}
+
+function buildAlertRouting(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+): AutomationCockpit.AlertRoutingSpec {
+  const ruleNodes = ir.nodes.filter(
+    (n): n is Extract<Automation.NodeSpec, { kind: "rule_eval" }> =>
+      n.kind === "rule_eval" && Boolean(profile.nodes[n.id]),
+  );
+
+  const streamRuleNodeIds = ruleNodes.map((n) => n.id);
+  const firstRule = ruleNodes[0];
+  let emergencyThreshold: AutomationCockpit.EmergencyThreshold | undefined;
+  if (firstRule) {
+    const prof = profile.nodes[firstRule.id]!;
+    const scoreField = prof.columns.find((c) => c.fieldId === "score")
+      ? "score"
+      : prof.columns[0]?.fieldId;
+    if (scoreField) {
+      emergencyThreshold = {
+        nodeId: firstRule.id,
+        field: scoreField,
+        op: firstRule.config.direction === "high" ? "gt" : "lt",
+        value: firstRule.config.threshold,
+        headline: `${firstRule.title} 越界告警`,
+      };
+    }
+  }
+
+  return {
+    streamRuleNodeIds,
+    ...(emergencyThreshold ? { emergencyThreshold } : {}),
+  };
+}
+
+export function compileCockpitBlueprint(input: {
+  ir: Automation.FlowIR;
+  profile: AutomationCockpit.DryRunProfile;
+  options?: CompileBlueprintOptions;
+}): AutomationCockpit.CockpitBlueprint {
+  const { ir, profile, options } = input;
+  const defaults = domainDefaults(profile.detectedDomainHint);
+  const archetype = options?.preferTheme ?? defaults.archetype;
+  const themeDefaults = defaultThemeForArchetype(archetype);
+  const polarity = options?.polarity ?? themeDefaults.polarity;
+  const density = options?.density ?? themeDefaults.density;
+  const motion = options?.motion ?? themeDefaults.motion;
+  const accentMood = options?.accentMood;
+
+  const resolvedPalette = derivePalette({
+    archetype,
+    polarity,
+    ...(accentMood ? { accentMood } : {}),
+  });
+
+  const { node: primaryNode, keyCol } = pickPrimaryEntityNode(ir, profile);
+  const entityTable = buildEntityTable(ir, profile, primaryNode, keyCol);
+  const nodeBindings = buildNodeBindings(ir, profile);
+  const centerpiece = buildCenterpiece(
+    ir,
+    profile,
+    primaryNode,
+    keyCol,
+    defaults.centerpieceKind,
+    defaults.aspectRatio,
+  );
+  const dockSlots = buildDockSlots(ir, profile, primaryNode, keyCol);
+  const alertRouting = buildAlertRouting(ir, profile);
+
+  const blueprintId = `bp_${hashCanonical({
+    cacheVersion: BLUEPRINT_CACHE_VERSION,
+    flowDigest: profile.flowDigest,
+    archetype,
+    polarity,
+    accentMood: accentMood ?? null,
+    density,
+    motion,
+  }).slice(0, 24)}`;
+
+  const candidate: AutomationCockpit.CockpitBlueprint = {
+    schemaVersion: 1,
+    blueprintId,
+    flowDigest: profile.flowDigest,
+    title: options?.title?.trim() || ir.nodes[0]?.title || "Operations Cockpit",
+    subtitle: options?.subtitle?.trim() || defaults.subtitle,
+    theme: {
+      archetype,
+      polarity,
+      ...(accentMood ? { accentMood } : {}),
+      density,
+      motion,
+      resolvedPalette,
+    },
+    entityTable,
+    nodeBindings,
+    centerpiece,
+    dockSlots,
+    alertRouting,
+  };
+
+  return assertBlueprintClosed(candidate, profile, ir);
+}
+
+export function applyBlueprintPatch(input: {
+  blueprint: AutomationCockpit.CockpitBlueprint;
+  patch: AutomationCockpit.PatchBlueprintRequest;
+  profile: AutomationCockpit.DryRunProfile;
+  ir: Automation.FlowIR;
+}): AutomationCockpit.CockpitBlueprint {
+  const { blueprint, patch, profile, ir } = input;
+
+  const nextArchetype = patch.theme?.archetype ?? blueprint.theme.archetype;
+  const switchedArchetype =
+    patch.theme?.archetype !== undefined && patch.theme.archetype !== blueprint.theme.archetype;
+  const archDefaults = defaultThemeForArchetype(nextArchetype);
+
+  const nextPolarity =
+    patch.theme?.polarity ?? (switchedArchetype ? archDefaults.polarity : blueprint.theme.polarity);
+  const nextDensity =
+    patch.theme?.density ?? (switchedArchetype ? archDefaults.density : blueprint.theme.density);
+  const nextMotion =
+    patch.theme?.motion ?? (switchedArchetype ? archDefaults.motion : blueprint.theme.motion);
+  const nextAccentMood =
+    patch.theme?.accentMood === null
+      ? undefined
+      : patch.theme?.accentMood !== undefined
+        ? patch.theme.accentMood
+        : blueprint.theme.accentMood;
+
+  const resolvedPalette = derivePalette({
+    archetype: nextArchetype,
+    polarity: nextPolarity,
+    ...(nextAccentMood ? { accentMood: nextAccentMood } : {}),
+  });
+
+  const nextDockSlots = [...blueprint.dockSlots] as [
+    AutomationCockpit.DockSlotSpec,
+    AutomationCockpit.DockSlotSpec,
+    AutomationCockpit.DockSlotSpec,
+    AutomationCockpit.DockSlotSpec,
+  ];
+  if (patch.dockSlots) {
+    for (const slotPatch of patch.dockSlots) {
+      const idx = nextDockSlots.findIndex((s) => s.slotId === slotPatch.slotId);
+      if (idx >= 0) {
+        const prev = nextDockSlots[idx]!;
+        nextDockSlots[idx] = {
+          slotId: prev.slotId,
+          kind: slotPatch.kind,
+          title: slotPatch.title ?? prev.title,
+          ...(slotPatch.subtitle !== undefined
+            ? { subtitle: slotPatch.subtitle }
+            : prev.subtitle
+              ? { subtitle: prev.subtitle }
+              : {}),
+          bindings: slotPatch.bindings ?? prev.bindings,
+        };
+      }
+    }
+  }
+
+  const nextCenterpiece: AutomationCockpit.CenterpieceSpec = patch.centerpiece
+    ? {
+        kind: patch.centerpiece.kind ?? blueprint.centerpiece.kind,
+        aspectRatio: patch.centerpiece.aspectRatio ?? blueprint.centerpiece.aspectRatio,
+        title: patch.centerpiece.title ?? blueprint.centerpiece.title,
+        ...(patch.centerpiece.subtitle !== undefined
+          ? { subtitle: patch.centerpiece.subtitle }
+          : blueprint.centerpiece.subtitle
+            ? { subtitle: blueprint.centerpiece.subtitle }
+            : {}),
+        bindings: patch.centerpiece.bindings ?? blueprint.centerpiece.bindings,
+      }
+    : blueprint.centerpiece;
+
+  const updated: AutomationCockpit.CockpitBlueprint = {
+    ...blueprint,
+    title: patch.title ?? blueprint.title,
+    subtitle: patch.subtitle ?? blueprint.subtitle,
+    theme: {
+      archetype: nextArchetype,
+      polarity: nextPolarity,
+      ...(nextAccentMood ? { accentMood: nextAccentMood } : {}),
+      density: nextDensity,
+      motion: nextMotion,
+      resolvedPalette,
+    },
+    centerpiece: nextCenterpiece,
+    dockSlots: nextDockSlots,
+  };
+
+  return assertBlueprintClosed(updated, profile, ir);
+}
+
+// ── Lightweight in-memory + optional file cache keyed by (accountId, dossierId, flowDigest, version) ──
+
+const BLUEPRINT_CACHE_VERSION = "v2";
+const memoryBlueprintCache = new Map<string, AutomationCockpit.CockpitBlueprint>();
+
+function cacheKey(accountId: string, dossierId: string, flowDigest: string): string {
+  return `${BLUEPRINT_CACHE_VERSION}:${accountId}:${dossierId}:${flowDigest}`;
+}
+
+function cacheFilePath(
+  kernelHome: string,
+  accountId: string,
+  dossierId: string,
+  flowDigest: string,
+): string {
+  const safeAccount = accountId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const safeDossier = dossierId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const safeDigest = flowDigest.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+  return join(
+    kernelHome,
+    "cockpit-blueprints",
+    safeAccount,
+    `${safeDossier}_${safeDigest}_${BLUEPRINT_CACHE_VERSION}.json`,
+  );
+}
+
+export async function loadCachedBlueprint(input: {
+  accountId: string;
+  dossierId: string;
+  flowDigest: string;
+  kernelHome?: string;
+}): Promise<AutomationCockpit.CockpitBlueprint | null> {
+  const key = cacheKey(input.accountId, input.dossierId, input.flowDigest);
+  const mem = memoryBlueprintCache.get(key);
+  if (mem) return mem;
+  if (!input.kernelHome) return null;
+  try {
+    const file = cacheFilePath(
+      input.kernelHome,
+      input.accountId,
+      input.dossierId,
+      input.flowDigest,
+    );
+    const raw = await readFile(file, "utf8");
+    const parsed = AutomationCockpit.CockpitBlueprint.safeParse(JSON.parse(raw));
+    if (parsed.success) {
+      memoryBlueprintCache.set(key, parsed.data);
+      return parsed.data;
+    }
+  } catch {
+    /* cache miss */
+  }
+  return null;
+}
+
+export async function saveCachedBlueprint(input: {
+  accountId: string;
+  dossierId: string;
+  flowDigest: string;
+  blueprint: AutomationCockpit.CockpitBlueprint;
+  kernelHome?: string;
+}): Promise<void> {
+  const key = cacheKey(input.accountId, input.dossierId, input.flowDigest);
+  memoryBlueprintCache.set(key, input.blueprint);
+  if (!input.kernelHome) return;
+  try {
+    const file = cacheFilePath(
+      input.kernelHome,
+      input.accountId,
+      input.dossierId,
+      input.flowDigest,
+    );
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(input.blueprint, null, 2), "utf8");
+  } catch {
+    /* non-fatal file cache failure */
+  }
+}
+
+export function clearCockpitBlueprintCache(): void {
+  memoryBlueprintCache.clear();
+}

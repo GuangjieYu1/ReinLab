@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { randomUUID } from "node:crypto";
-import { Automation } from "@reinlab/contracts";
+import { Automation, AutomationCockpit } from "@reinlab/contracts";
 import type { Database } from "../db/database";
 import { ApiFailure, denied } from "../api/errors";
 import {
@@ -33,6 +33,17 @@ import {
   type PublicTemplateDefinition,
   type PublicTemplateSlug,
 } from "./templates/public-templates";
+import { datasetKeyForConnector } from "./connectors/public-feeds";
+import { sourceRecordUid, type DatasetRecord } from "./engine/engine";
+import { profileFlowExecution } from "./cockpit/profiler";
+import { validateBlueprintClosed } from "./cockpit/closed-schema";
+import {
+  applyBlueprintPatch,
+  compileCockpitBlueprint,
+  loadCachedBlueprint,
+  saveCachedBlueprint,
+} from "./cockpit/compiler";
+import { projectCockpitFrame } from "./cockpit/binding-resolver";
 
 export type FlowContext = {
   accountId: string;
@@ -2077,4 +2088,337 @@ export function observationRowUid(input: {
 
 export function normalizeEntityKeyForStorage(value: string): string {
   return value.trim();
+}
+
+// ── Operations Cockpit Factory helpers (compile / frame / patch) ──────────
+
+function datasetKeysForIr(ir: Automation.FlowIR): string[] {
+  const keys = new Set<string>();
+  for (const node of ir.nodes) {
+    if (node.kind === "source_table" || node.kind === "lookup_baseline") {
+      keys.add(node.config.dataset);
+    } else if (node.kind === "source_http") {
+      keys.add(datasetKeyForConnector(node.config.connector));
+    }
+  }
+  return [...keys].sort();
+}
+
+async function loadCockpitContextTx(
+  client: pg.PoolClient,
+  accountId: string,
+  dossierId: string,
+  query: { runId?: string; ver?: string; rev?: string } = {},
+): Promise<{
+  title: string;
+  ir: Automation.FlowIR;
+  flowDigest: string;
+  asOf: string;
+  runId: string;
+  clockMode: "live" | "replay";
+  datasets: Record<string, DatasetRecord[]>;
+}> {
+  const parsePosInt = (raw: string | undefined, name: string): number | undefined => {
+    if (raw === undefined || raw === "") return undefined;
+    if (!/^[1-9]\d*$/.test(raw))
+      throw new ApiFailure("INVALID_INPUT", 400, `${name} 必须是正整数。`);
+    return Number(raw);
+  };
+  const ver = parsePosInt(query.ver, "ver");
+  const revWanted = parsePosInt(query.rev, "rev");
+  if (ver !== undefined && revWanted !== undefined) {
+    throw new ApiFailure("INVALID_INPUT", 400, "ver 与 rev 不能同时指定。");
+  }
+
+  const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: true });
+  let ir: Automation.FlowIR;
+  let flowDigest: string;
+  let asOf = new Date().toISOString();
+  let runId: string;
+  let clockMode: "live" | "replay" = "live";
+
+  if (query.runId) {
+    if (!isUuid(query.runId)) throw denied();
+    const runRow = (
+      await client.query(
+        `select r.run_id,r.ir_hash,r.as_of,rev.ir
+           from auto_run r
+           left join auto_revision rev
+             on rev.account_id=r.account_id and rev.dossier_id=r.dossier_id and rev.rev=r.rev
+          where r.account_id=$1 and r.dossier_id=$2 and r.run_id=$3`,
+        [accountId, dossierId, query.runId],
+      )
+    ).rows[0];
+    if (!runRow) throw denied();
+    ir = (runRow.ir ?? Automation.EMPTY_IR) as Automation.FlowIR;
+    flowDigest = String(runRow.ir_hash ?? hashCanonical(ir));
+    asOf = isoOfDate(runRow.as_of);
+    runId = String(runRow.run_id);
+    clockMode = "replay";
+  } else {
+    let revRow: RevisionRow | null = null;
+    if (ver !== undefined) {
+      const row = (
+        await client.query(
+          `select v.rev,v.hash,rev.ir
+             from auto_version v
+             join auto_revision rev
+               on rev.account_id=v.account_id and rev.dossier_id=v.dossier_id and rev.rev=v.rev
+            where v.account_id=$1 and v.dossier_id=$2 and v.version=$3`,
+          [accountId, dossierId, ver],
+        )
+      ).rows[0];
+      if (!row) throw new ApiFailure("VERSION_NOT_FOUND", 404, "找不到该流程版本。");
+      revRow = {
+        rev: Number(row.rev),
+        baseVersion: ver > 1 ? ver - 1 : null,
+        ops: [],
+        ir: row.ir as Automation.FlowIR,
+        hash: String(row.hash),
+        createdAt: asOf,
+      };
+    } else if (revWanted !== undefined) {
+      revRow = await getRevisionRow(client, accountId, dossierId, revWanted);
+      if (!revRow) throw new ApiFailure("REVISION_NOT_FOUND", 404, "找不到该草稿修订。");
+    } else if (flow.headRev > 0) {
+      revRow = await getRevisionRow(client, accountId, dossierId, flow.headRev);
+    }
+    ir = revRow?.ir ?? Automation.EMPTY_IR;
+    flowDigest = revRow?.hash ?? hashCanonical(ir);
+    const latestRun = (
+      await client.query(
+        `select run_id,as_of from auto_run
+          where account_id=$1 and dossier_id=$2 and state='succeeded'
+          order by run_seq desc limit 1`,
+        [accountId, dossierId],
+      )
+    ).rows[0];
+    if (latestRun) {
+      runId = String(latestRun.run_id);
+      asOf = isoOfDate(latestRun.as_of);
+    } else {
+      runId = `cockpit-dry-${flowDigest.slice(0, 12)}`;
+    }
+  }
+
+  const datasetNames = datasetKeysForIr(ir);
+  const datasets: Record<string, DatasetRecord[]> = {};
+  if (datasetNames.length > 0) {
+    const rows = (
+      await client.query(
+        `select dataset,source_key,revision,event_time,available_at,entity_key,metric,value,unit,payload,content_hash
+           from auto_timeseries_record
+          where account_id=$1 and dossier_id=$2 and dataset = any($3::text[])
+            and available_at <= $4::timestamptz
+          order by event_time asc, source_key asc, revision asc
+          limit 20000`,
+        [accountId, dossierId, datasetNames, asOf],
+      )
+    ).rows;
+    for (const row of rows) {
+      const ds = String(row.dataset);
+      const sourceKey = String(row.source_key);
+      const revision = Number(row.revision);
+      const payload =
+        row.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
+          ? (row.payload as Record<string, unknown>)
+          : {};
+      const list = datasets[ds] ?? [];
+      list.push({
+        dataset: ds,
+        sourceKey,
+        revision,
+        eventTime: isoOfDate(row.event_time),
+        availableAt: isoOfDate(row.available_at),
+        entityKey: String(row.entity_key),
+        metric: String(row.metric),
+        value: Number(row.value),
+        unit: String(row.unit),
+        payload,
+        contentHash: String(row.content_hash),
+        uid: sourceRecordUid(ds, sourceKey, revision),
+      });
+      datasets[ds] = list;
+    }
+  }
+
+  return {
+    title: flow.title,
+    ir,
+    flowDigest,
+    asOf,
+    runId,
+    clockMode,
+    datasets,
+  };
+}
+
+export async function compileFlowCockpitTx(
+  client: pg.PoolClient,
+  accountId: string,
+  dossierId: string,
+  input: AutomationCockpit.CompileCockpitRequest,
+  options: { kernelHome?: string } = {},
+): Promise<AutomationCockpit.CompileCockpitResponse> {
+  const ctx = await loadCockpitContextTx(client, accountId, dossierId);
+  if (ctx.ir.nodes.length === 0) {
+    throw new ApiFailure("FLOW_EMPTY", 422, "空流程无法编译驾驶舱蓝图。");
+  }
+  const profiled = await profileFlowExecution({
+    ir: ctx.ir,
+    datasets: ctx.datasets,
+    asOf: ctx.asOf,
+    runId: ctx.runId,
+    flowDigest: ctx.flowDigest,
+  });
+
+  const hasExplicitOverride = Boolean(
+    input.forceRecompile ||
+      input.preferTheme ||
+      input.polarity ||
+      input.accentMood ||
+      input.density ||
+      input.motion,
+  );
+  if (!hasExplicitOverride) {
+    const cached = await loadCachedBlueprint({
+      accountId,
+      dossierId,
+      flowDigest: ctx.flowDigest,
+      kernelHome: options.kernelHome,
+    });
+    if (cached && validateBlueprintClosed(cached, profiled.profile, ctx.ir).ok) {
+      return { blueprint: cached, profile: profiled.profile, cached: true };
+    }
+  }
+
+  const blueprint = compileCockpitBlueprint({
+    ir: ctx.ir,
+    profile: profiled.profile,
+    options: {
+      ...input,
+      title: ctx.title,
+    },
+  });
+  await saveCachedBlueprint({
+    accountId,
+    dossierId,
+    flowDigest: ctx.flowDigest,
+    blueprint,
+    kernelHome: options.kernelHome,
+  });
+  return { blueprint, profile: profiled.profile, cached: false };
+}
+
+export async function getFlowCockpitFrame(
+  db: Database,
+  accountId: string,
+  dossierId: string,
+  query: { runId?: string; entityKey?: string; ver?: string; rev?: string },
+  options: { kernelHome?: string } = {},
+): Promise<AutomationCockpit.CockpitFrameResponse> {
+  const ctx = await db.withAccountSnapshot(accountId, (client) =>
+    loadCockpitContextTx(client, accountId, dossierId, query),
+  );
+  if (ctx.ir.nodes.length === 0) {
+    throw new ApiFailure("FLOW_EMPTY", 422, "空流程暂无驾驶舱遥测帧。");
+  }
+  const profiled = await profileFlowExecution({
+    ir: ctx.ir,
+    datasets: ctx.datasets,
+    asOf: ctx.asOf,
+    runId: ctx.runId,
+    flowDigest: ctx.flowDigest,
+  });
+
+  let blueprint = await loadCachedBlueprint({
+    accountId,
+    dossierId,
+    flowDigest: ctx.flowDigest,
+    kernelHome: options.kernelHome,
+  });
+  if (!blueprint || !validateBlueprintClosed(blueprint, profiled.profile, ctx.ir).ok) {
+    blueprint = compileCockpitBlueprint({
+      ir: ctx.ir,
+      profile: profiled.profile,
+      options: { title: ctx.title },
+    });
+    await saveCachedBlueprint({
+      accountId,
+      dossierId,
+      flowDigest: ctx.flowDigest,
+      blueprint,
+      kernelHome: options.kernelHome,
+    });
+  }
+
+  const frame = projectCockpitFrame({
+    ir: ctx.ir,
+    profile: profiled.profile,
+    blueprint,
+    engineResult: profiled.engineResult,
+    asOf: profiled.asOf,
+    runId: profiled.runId,
+    focusedEntityKey: query.entityKey?.trim() || null,
+    clockMode: ctx.clockMode,
+  });
+
+  return {
+    blueprint,
+    profile: profiled.profile,
+    frame,
+    ir: ctx.ir,
+  };
+}
+
+export async function patchFlowCockpitBlueprintTx(
+  client: pg.PoolClient,
+  accountId: string,
+  dossierId: string,
+  patch: AutomationCockpit.PatchBlueprintRequest,
+  options: { kernelHome?: string } = {},
+): Promise<{
+  blueprint: AutomationCockpit.CockpitBlueprint;
+  profile: AutomationCockpit.DryRunProfile;
+}> {
+  const ctx = await loadCockpitContextTx(client, accountId, dossierId);
+  if (ctx.ir.nodes.length === 0) {
+    throw new ApiFailure("FLOW_EMPTY", 422, "空流程无法更新驾驶舱蓝图。");
+  }
+  const profiled = await profileFlowExecution({
+    ir: ctx.ir,
+    datasets: ctx.datasets,
+    asOf: ctx.asOf,
+    runId: ctx.runId,
+    flowDigest: ctx.flowDigest,
+  });
+
+  let current = await loadCachedBlueprint({
+    accountId,
+    dossierId,
+    flowDigest: ctx.flowDigest,
+    kernelHome: options.kernelHome,
+  });
+  if (!current || !validateBlueprintClosed(current, profiled.profile, ctx.ir).ok) {
+    current = compileCockpitBlueprint({
+      ir: ctx.ir,
+      profile: profiled.profile,
+      options: { title: ctx.title },
+    });
+  }
+
+  const updated = applyBlueprintPatch({
+    blueprint: current,
+    patch,
+    profile: profiled.profile,
+    ir: ctx.ir,
+  });
+  await saveCachedBlueprint({
+    accountId,
+    dossierId,
+    flowDigest: ctx.flowDigest,
+    blueprint: updated,
+    kernelHome: options.kernelHome,
+  });
+  return { blueprint: updated, profile: profiled.profile };
 }

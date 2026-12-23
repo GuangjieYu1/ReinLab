@@ -1,0 +1,221 @@
+import { useId } from 'react';
+import type { AutomationCockpit } from '../../../../../../data/automation-live';
+
+export interface SparkBandSeriesProps {
+  data: AutomationCockpit.SparkBandData;
+  theme: AutomationCockpit.CockpitTheme;
+  selectedEntityKey: string | null;
+  onSelectEntity?: (entityKey: string) => void;
+}
+
+export default function SparkBandSeries({
+  data,
+  theme,
+  selectedEntityKey,
+  onSelectEntity,
+}: SparkBandSeriesProps) {
+  const uid = useId().replace(/:/g, '');
+  const pal = theme.resolvedPalette;
+  const focused = selectedEntityKey ?? data.focusedEntityId ?? null;
+  const series = data.series;
+
+  if (!series || series.length === 0) {
+    return (
+      <div className="cp-dock-empty">
+        <span>{data.currentLabel || '—'}</span>
+        <small>等待序列采样数据</small>
+      </div>
+    );
+  }
+
+  const allVals: number[] = [];
+  for (const pt of series) {
+    allVals.push(pt.value);
+    if (typeof pt.baseline === 'number') allVals.push(pt.baseline);
+    if (typeof pt.upper === 'number') allVals.push(pt.upper);
+    if (typeof pt.lower === 'number') allVals.push(pt.lower);
+  }
+  if (typeof data.breachThreshold === 'number') allVals.push(data.breachThreshold);
+
+  const rawMin = Math.min(...allVals);
+  const rawMax = Math.max(...allVals);
+  const span = Math.max(1e-6, rawMax - rawMin);
+  const pad = span * 0.14;
+  const minV = rawMin - pad;
+  const maxV = rawMax + pad;
+
+  const w = 300;
+  const h = 98;
+  const padL = 8;
+  const padR = 8;
+  const padT = 10;
+  const padB = 14;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const xOf = (idx: number) =>
+    series.length === 1 ? padL + plotW / 2 : padL + (idx / (series.length - 1)) * plotW;
+  const yOf = (v: number) => padT + (1 - (v - minV) / (maxV - minV)) * plotH;
+
+  const linePts = series.map((pt, i) => `${xOf(i).toFixed(1)},${yOf(pt.value).toFixed(1)}`).join(' ');
+  const areaPts = `${padL},${padT + plotH} ${linePts} ${xOf(series.length - 1).toFixed(1)},${padT + plotH}`;
+
+  const hasBaseline = series.some(pt => typeof pt.baseline === 'number');
+  const baselinePts = hasBaseline
+    ? series
+        .map((pt, i) => {
+          const bv = typeof pt.baseline === 'number' ? pt.baseline : pt.value;
+          return `${xOf(i).toFixed(1)},${yOf(bv).toFixed(1)}`;
+        })
+        .join(' ')
+    : null;
+
+  const hasBand = series.some(pt => typeof pt.upper === 'number' && typeof pt.lower === 'number');
+  const bandPoly = hasBand
+    ? [
+        ...series.map((pt, i) => `${xOf(i).toFixed(1)},${yOf(pt.upper ?? pt.value).toFixed(1)}`),
+        ...[...series]
+          .reverse()
+          .map((pt, revI) => {
+            const origI = series.length - 1 - revI;
+            return `${xOf(origI).toFixed(1)},${yOf(pt.lower ?? pt.value).toFixed(1)}`;
+          }),
+      ].join(' ')
+    : null;
+
+  const threshY = typeof data.breachThreshold === 'number' ? yOf(data.breachThreshold) : null;
+
+  return (
+    <div className="cp-dock-body cp-spark-band">
+      <div className="cp-dock-kpi-strip">
+        <strong className="cp-tabular">{data.currentLabel}</strong>
+        {data.deltaLabel && <span className="cp-dock-delta">{data.deltaLabel}</span>}
+        {data.unit && <em className="cp-dock-unit">{data.unit}</em>}
+      </div>
+
+      <svg className="cp-dock-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+        <defs>
+          <linearGradient id={`cp-sb-fill-${uid}`} x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stopColor={pal.accentPrimary} stopOpacity="0.26" />
+            <stop offset="100%" stopColor={pal.accentPrimary} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+
+        {/* Horizontal gridlines */}
+        {[0.25, 0.5, 0.75].map(frac => {
+          const gy = padT + plotH * frac;
+          return (
+            <line
+              key={frac}
+              x1={padL}
+              y1={gy}
+              x2={w - padR}
+              y2={gy}
+              stroke={pal.borderSubtle}
+              strokeDasharray="2 3"
+            />
+          );
+        })}
+
+        {/* Confidence / baseline envelope */}
+        {bandPoly ? (
+          <polygon points={bandPoly} fill={pal.accentSecondary} fillOpacity="0.14" />
+        ) : (
+          <polygon points={areaPts} fill={`url(#cp-sb-fill-${uid})`} />
+        )}
+
+        {/* Baseline polyline */}
+        {baselinePts && (
+          <polyline
+            points={baselinePts}
+            fill="none"
+            stroke={pal.textMuted}
+            strokeWidth="1.2"
+            strokeDasharray="4 3"
+          />
+        )}
+
+        {/* Breach threshold line */}
+        {threshY !== null && (
+          <g>
+            <line
+              x1={padL}
+              y1={threshY}
+              x2={w - padR}
+              y2={threshY}
+              stroke={pal.statusCritical}
+              strokeWidth="1.2"
+              strokeDasharray="3 3"
+            />
+            <text
+              x={w - padR - 2}
+              y={Math.max(10, threshY - 3)}
+              textAnchor="end"
+              fontSize="7.2"
+              fontWeight="700"
+              fill={pal.statusCritical}
+              fontFamily="var(--cp-font-mono, monospace)"
+            >
+              TH {data.breachThreshold}
+              {data.unit ?? ''}
+            </text>
+          </g>
+        )}
+
+        {/* Main series line */}
+        <polyline
+          points={linePts}
+          fill="none"
+          stroke={pal.accentPrimary}
+          strokeWidth="2"
+          strokeLinejoin="round"
+        />
+
+        {/* Points: breaches + selected entity */}
+        {series.map((pt, idx) => {
+          const px = xOf(idx);
+          const py = yOf(pt.value);
+          const isSel = Boolean(focused && pt.entityKey && pt.entityKey === focused);
+          const isBreach =
+            typeof data.breachThreshold === 'number' && pt.value >= data.breachThreshold;
+          if (!isSel && !isBreach && series.length > 14 && idx !== series.length - 1) return null;
+          return (
+            <g
+              key={`${pt.ts}-${idx}`}
+              style={{ cursor: pt.entityKey && onSelectEntity ? 'pointer' : 'default' }}
+              onClick={() => pt.entityKey && onSelectEntity?.(pt.entityKey)}
+            >
+              {isSel && (
+                <circle
+                  cx={px}
+                  cy={py}
+                  r="6.5"
+                  fill="none"
+                  stroke={pal.statusWarn}
+                  strokeWidth="1.3"
+                  strokeDasharray="2 2"
+                />
+              )}
+              <circle
+                cx={px}
+                cy={py}
+                r={isSel ? 3.8 : isBreach ? 3.3 : 2.3}
+                fill={isBreach ? pal.statusCritical : isSel ? pal.statusWarn : pal.accentPrimary}
+                stroke={pal.bgSurface}
+                strokeWidth="1"
+              />
+            </g>
+          );
+        })}
+
+        {/* First & Last axis labels */}
+        <text x={padL} y={h - 2} fontSize="7" fill={pal.textMuted} fontFamily="var(--cp-font-mono, monospace)">
+          {series[0]?.label.slice(0, 12)}
+        </text>
+        <text x={w - padR} y={h - 2} textAnchor="end" fontSize="7" fill={pal.textMuted} fontFamily="var(--cp-font-mono, monospace)">
+          {series[series.length - 1]?.label.slice(0, 12)}
+        </text>
+      </svg>
+    </div>
+  );
+}
