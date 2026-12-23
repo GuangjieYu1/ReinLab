@@ -97,6 +97,98 @@
   color-scheme: dark;
 }
 
+/* ── THEME 3: 空管雷达 · 航电夜航荧光绿（ATC AVIONICS RADAR） ──────── */
+.rc-shell[data-optics='atc'] {
+  --rc-bg: #030a08;
+  --rc-bg-2: #06130f;
+  --rc-floor-radial: radial-gradient(ellipse 68% 60% at 55% 58%, rgba(0, 255, 136, 0.085), rgba(4, 15, 11, 0.90) 56%, rgba(2, 7, 5, 0.99) 100%);
+  --rc-glass: rgba(6, 18, 14, 0.80);
+  --rc-glass-strong: rgba(8, 22, 17, 0.93);
+  --rc-glass-hover: rgba(12, 30, 24, 0.96);
+  --rc-rail-bg: rgba(4, 13, 10, 0.92);
+  --rc-ink: #dcfce7;
+  --rc-ink-2: #9ad8b8;
+  --rc-ink-3: #578f74;
+  --rc-ink-4: #325746;
+  --rc-border: rgba(0, 255, 136, 0.18);
+  --rc-border-strong: rgba(0, 255, 136, 0.36);
+  --rc-rim: rgba(0, 255, 136, 0.10);
+  --rc-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
+  --rc-shadow-active: 0 0 30px rgba(0, 255, 136, 0.32), 0 0 0 1px #00ff88;
+  --rc-grid-dot: rgba(0, 255, 136, 0.14);
+  --rc-grid-line: rgba(0, 255, 136, 0.05);
+  --rc-pipe-glass: rgba(0, 255, 136, 0.055);
+  --rc-pipe-wall: rgba(0, 255, 136, 0.22);
+  --rc-pipe-core: rgba(0, 255, 136, 0.22);
+  --rc-accent: #00ff88;
+  --rc-accent-2: #00d8ff;
+  --rc-accent-wash: rgba(0, 255, 136, 0.14);
+  --rc-signal: #ffb300;
+  --rc-signal-wash: rgba(255, 179, 0, 0.16);
+  --rc-danger: #ff3b4e;
+  --rc-danger-wash: rgba(255, 59, 78, 0.18);
+  --rc-emerald: #00d8ff;
+  --rc-emerald-wash: rgba(0, 216, 255, 0.15);
+  --rc-chip-bg: rgba(0, 255, 136, 0.06);
+  --rc-chart-bg: rgba(3, 10, 8, 0.86);
+  --rc-ticker-bg: #040d0a;
+  --rc-ticker-ink: #b9f5d8;
+  --rc-payload-bg: #030a08;
+  --rc-payload-border: #00ff88;
+  --rc-payload-ink: #00ff88;
+  --rc-bloom-op: 0.54;
+  --rc-aura-fill: rgba(0, 255, 136, 0.20);
+  --rc-hydrated: rgba(0, 255, 136, 0.24);
+  --rc-scroll-thumb: rgba(0, 255, 136, 0.28);
+  color-scheme: dark;
+}
+
+/* ── THEME 4: 情报舆情 · 暖象牙编辑室与信号红青（EDITORIAL INTEL） ──── */
+.rc-shell[data-optics='editorial'] {
+  --rc-bg: #f6f2e8;
+  --rc-bg-2: #ede7da;
+  --rc-floor-radial: radial-gradient(ellipse 78% 68% at 54% 52%, rgba(255, 253, 248, 0.96), rgba(245, 240, 229, 0.78) 66%, rgba(235, 228, 213, 0.88) 100%);
+  --rc-glass: rgba(255, 253, 248, 0.92);
+  --rc-glass-strong: #fffdf8;
+  --rc-glass-hover: #ffffff;
+  --rc-rail-bg: #f9f6ee;
+  --rc-ink: #1b1817;
+  --rc-ink-2: #423c38;
+  --rc-ink-3: #756c64;
+  --rc-ink-4: #a3998f;
+  --rc-border: rgba(27, 24, 23, 0.14);
+  --rc-border-strong: rgba(27, 24, 23, 0.34);
+  --rc-rim: rgba(255, 255, 255, 0.95);
+  --rc-shadow: 0 2px 8px rgba(27, 24, 23, 0.05);
+  --rc-shadow-active: 0 8px 22px rgba(217, 56, 30, 0.16), 0 0 0 1.5px #d9381e;
+  --rc-grid-dot: rgba(27, 24, 23, 0.10);
+  --rc-grid-line: rgba(27, 24, 23, 0.045);
+  --rc-pipe-glass: rgba(255, 253, 248, 0.92);
+  --rc-pipe-wall: rgba(27, 24, 23, 0.18);
+  --rc-pipe-core: rgba(27, 24, 23, 0.22);
+  --rc-accent: #d9381e;
+  --rc-accent-2: #d97706;
+  --rc-accent-wash: rgba(217, 56, 30, 0.10);
+  --rc-signal: #0d7a6c;
+  --rc-signal-wash: rgba(13, 122, 108, 0.12);
+  --rc-danger: #c81e1e;
+  --rc-danger-wash: rgba(200, 30, 30, 0.11);
+  --rc-emerald: #0d7a6c;
+  --rc-emerald-wash: rgba(13, 122, 108, 0.11);
+  --rc-chip-bg: rgba(27, 24, 23, 0.045);
+  --rc-chart-bg: #f4efe3;
+  --rc-ticker-bg: #1b1817;
+  --rc-ticker-ink: #f2ece0;
+  --rc-payload-bg: #1b1817;
+  --rc-payload-border: #d9381e;
+  --rc-payload-ink: #fffdf8;
+  --rc-bloom-op: 0.16;
+  --rc-aura-fill: rgba(217, 56, 30, 0.09);
+  --rc-hydrated: rgba(217, 56, 30, 0.18);
+  --rc-scroll-thumb: rgba(27, 24, 23, 0.20);
+  color-scheme: light;
+}
+
 .rc-shell {
   height: 100%;
   display: grid;
@@ -162,6 +254,50 @@
 }
 .rc-shell[data-optics='wandering'] .wb-crumb-logo {
   filter: invert(1) sepia(1) saturate(4) hue-rotate(165deg) brightness(1.1);
+}
+.rc-shell[data-optics='atc'] .wb-crumb-logo {
+  filter: invert(1) sepia(1) saturate(5) hue-rotate(105deg) brightness(1.15);
+}
+.rc-shell[data-optics='atc'] .rc-brand-tag b {
+  color: #00ff88;
+  text-shadow: 0 0 10px rgba(0, 255, 136, 0.4);
+}
+.rc-shell[data-optics='atc'] .rc-seg button[aria-pressed='true'] {
+  background: #00ff88;
+  color: #030a08;
+  font-weight: 700;
+}
+.rc-shell[data-optics='atc'] .rc-seg button[aria-pressed='true']::before { color: #030a08; }
+.rc-shell[data-optics='atc'] .rc-btn.is-orange {
+  background: #00ff88;
+  border-color: #00ff88;
+  color: #030a08;
+}
+.rc-shell[data-optics='atc'] .rc-ticker-badge {
+  background: #00ff88;
+  color: #030a08;
+}
+.rc-shell[data-optics='atc'] .rc-station[data-computing='true'] .rc-st-no,
+.rc-shell[data-optics='atc'] .rc-station[data-computing='true'] .rc-st-badge,
+.rc-shell[data-optics='atc'] .rc-feed-card[data-latest] .rc-feed-tag,
+.rc-shell[data-optics='atc'] .rc-xray-banner b {
+  color: #030a08;
+}
+.rc-shell[data-optics='editorial'] .rc-brand-tag b,
+.rc-shell[data-optics='editorial'] .rc-st-title,
+.rc-shell[data-optics='editorial'] .rc-feed-head strong {
+  font-family: var(--rh-f-read, 'Noto Serif SC', Georgia, serif);
+  letter-spacing: 0.01em;
+}
+.rc-shell[data-optics='editorial'] .rc-station {
+  border-top: 2.5px solid var(--rc-ink);
+}
+.rc-shell[data-optics='editorial'] .rc-station[data-alert] {
+  border-top-color: var(--rc-danger);
+}
+.rc-shell[data-optics='editorial'] .rc-station::before,
+.rc-shell[data-optics='editorial'] .rc-station::after {
+  display: none;
 }
 .rc-brand-tag { display: grid; line-height: 1; gap: 2px; }
 .rc-brand-tag b {
