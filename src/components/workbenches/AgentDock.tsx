@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Mobius } from '../rhine/RhineMark';
 import { SignalDot } from '../rhine/primitives';
+import { useMagnetic } from '../rhine/micro';
 import { RichBlocks } from './richText';
 import type { KernelCommand } from '../../../packages/contracts/src/asset';
 import './agent-dock.css';
@@ -213,6 +214,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
   const filteredAssets = atOptions.filter(a => !atQuery || a.name.includes(atQuery));
   const atMenu = atQuery !== null && (filteredAssets.length > 0 || !!assetAt?.loadError || !!atNote);
   const filteredCmds = [...(commandOptions ?? [])].sort((x, y) => (x.kind === 'workflow' ? 0 : 1) - (y.kind === 'workflow' ? 0 : 1)).filter(c => !slashQuery || c.label.includes(slashQuery) || c.hint?.includes(slashQuery) || c.keys?.some((k: string) => k.includes(slashQuery!)));
+  const sendDisabled = !draft.trim() || pinning || handing;
+  const sendMag = useMagnetic<HTMLButtonElement>({ maxPx: 3, disabled: sendDisabled });
   return (
     <aside className="ad rh-panel" data-wb-panel aria-label={`${name} · Agent 坞`}>
       {/* 一行头部：身份块 + 名字 · 计划进度（点开看阶段）+ 宿主控件 + 状态 + 放大 */}
@@ -225,17 +228,17 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         <SignalDot state={busy ? 'wait' : 'on'} label={busy ? '工作中' : '在线'} />
         <button className="ad-wide" onClick={toggleWide} aria-pressed={wide} title={wide ? '还原' : '放大到半屏'}>{wide ? '⤡' : '⤢'}</button>
       </header>
-      {planOpen && <section className="ad-plan">
+      {planOpen && <section className="ad-plan rh-pop-in">
         <span className="rh-micro ad-target">{target}</span>
         <div className="rh-rail" aria-hidden="true">{plan.stages.map((_, i) => <i key={i} className={i < plan.current ? 'is-done' : i === plan.current ? 'is-now' : ''} />)}</div>
-        <ol className="ad-plan-list">{plan.stages.map((s, i) => <li key={s} data-state={i < plan.current ? 'done' : i === plan.current ? 'now' : undefined}><em>{String(i + 1).padStart(2, '0')}</em>{s}</li>)}</ol>
+        <ol className="ad-plan-list rh-step-track">{plan.stages.map((s, i) => <li key={s} data-state={i < plan.current ? 'done' : i === plan.current ? 'now' : undefined} data-current={i === plan.current ? 'true' : undefined}><i className="rh-step-node ad-plan-node" data-current={i === plan.current ? 'true' : undefined} aria-hidden="true" /><em>{String(i + 1).padStart(2, '0')}</em>{s}</li>)}</ol>
       </section>}
 
       {loop && <div className="ad-loop"><Mobius stages={loop.stages} current={loop.current} running width={200} /></div>}
 
       <div className="ad-stream" ref={list} aria-live="polite">
         {events.map(e => <Event key={e.id} e={e} />)}
-        {busy && <div className="ad-typing"><i /><i /><i /></div>}
+        {busy && <div className="ad-typing rh-dots" role="status" aria-label="助手正在处理"><i /><i /><i /></div>}
       </div>
 
       {suggestions.length > 0 && <div className="ad-suggest" role="group" aria-label="建议动作">
@@ -272,7 +275,7 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
       <form className="ad-input" onSubmit={submit}>
         <textarea ref={input} value={draft} onChange={e => handleChange(e.target.value)} placeholder={placeholder} rows={2}
           onKeyDown={handleKey} />
-        {atMenu && <div className="ad-pop" role="listbox" aria-label="点名素材" aria-busy={pinning || undefined}>
+        {atMenu && <div className="ad-pop rh-pop-in rh-stagger" role="listbox" aria-label="点名素材" aria-busy={pinning || undefined}>
           {filteredAssets.slice(0, 8).map(a => <button key={a.key} type="button" role="option" aria-selected={false} disabled={pinning} onClick={() => void pickAsset(a)}>
             <b>{a.name}</b><small data-vault={a.vaultId ? true : undefined}>{a.tag}</small></button>)}
           {pinning && <p className="ad-pop-note" role="status">正在引用到当前档案…</p>}
@@ -281,10 +284,10 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
         </div>}
         {!atMenu && atNote && <p className="ad-pop-note ad-at-note" role="alert">{atNote}</p>}
         {retry && !handing && <p className="ad-pop-note ad-at-note" role="alert">计划没发出去，已留在输入框。<button type="button" className="ad-pop-retry" disabled={busy || pinning} onClick={() => void autoSend(retry)}>重试</button></p>}
-        {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop" role="listbox" aria-label="命令菜单">
+        {slashQuery !== null && filteredCmds.length > 0 && <div className="ad-pop rh-pop-in rh-stagger" role="listbox" aria-label="命令菜单">
           {filteredCmds.slice(0, 10).map(c => <button key={c.id} type="button" role="option" aria-selected={false} onClick={() => pickCommand(c)}><b>{c.label}</b><small>{c.hint}{c.costCny != null ? ` · 约¥${c.costCny}` : ''}</small></button>)}
         </div>}
-        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid" disabled={!draft.trim() || pinning || handing} title={pinning ? '正在引用素材，稍等' : handing ? '正在发送计划' : undefined}>发送</button></div>
+        <div><span className="rh-micro ad-foot">{footnote ?? '@ 引用对象 · / 调用动作 · 写入需审批'}</span><button type="submit" className="rh-btn is-solid rh-magnetic" {...sendMag.magneticProps} disabled={sendDisabled} title={pinning ? '正在引用素材，稍等' : handing ? '正在发送计划' : undefined}>发送</button></div>
       </form>
     </aside>
   );
@@ -293,16 +296,8 @@ export default function AgentDock({ name, target, plan, suggestions, events, bus
 function Event({ e }: { e: DockEvent }) {
   if (e.kind === 'user') return <div className="ad-msg is-user rh-enter"><span className="ad-who">你</span><p>{e.text}</p><time className="rh-micro">{e.at}</time></div>;
   if (e.kind === 'agent') return <div className="ad-msg is-agent rh-enter"><span className="ad-who">AI</span><div className="ad-rich">{typeof e.text === 'string' ? <RichBlocks text={e.text} /> : e.text}</div><time className="rh-micro">{e.at}</time></div>;
-  if (e.kind === 'think') return (
-    <details className="ad-think rh-enter"><summary><span className="ad-tool-k">▸</span>思考<time className="rh-micro">点开看</time></summary><small>{e.text}</small></details>
-  );
-  if (e.kind === 'tool') return (
-    <details className="ad-tool rh-enter" data-state={e.state}>
-      <summary><span className="ad-tool-k">▸</span><code>{e.action}</code><span>{e.label}</span>
-        <em>{e.state === 'running' ? '运行中' : e.state === 'failed' ? '失败' : `${((e.ms ?? 0) / 1000).toFixed(1)}s`}</em></summary>
-      {e.detail && <small>{e.detail}</small>}
-    </details>
-  );
+  if (e.kind === 'think') return <ThinkAccordion text={e.text} />;
+  if (e.kind === 'tool') return <ToolAccordion e={e} />;
   if (e.kind === 'approval') return (
     <div className="ad-approval rh-approval rh-enter" data-state={e.state}>
       <span className="rh-micro">{e.state === 'pending' ? '待审批' : '审批'} · {RISK_LABEL[e.risk]}</span>
@@ -322,4 +317,43 @@ function Event({ e }: { e: DockEvent }) {
   </div>;
   if (e.kind === 'note') return <div className="ad-note rh-enter" role="note"><span>·</span>{e.text}<time className="rh-micro">{e.at}</time></div>;
   return <div className="ad-card rh-enter">{e.body}</div>;
+}
+
+function ThinkAccordion({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="ad-think rh-acc rh-enter" data-open={open ? 'true' : undefined}>
+      <button type="button" className="ad-acc-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <span className="ad-tool-k rh-acc-chev" aria-hidden="true">▸</span>
+        <span>思考</span>
+        <time className="rh-micro">{open ? '收起' : '点开看'}</time>
+      </button>
+      <div className="rh-acc-body" data-open={open ? 'true' : undefined}>
+        <div className="ad-acc-inner"><small>{text}</small></div>
+      </div>
+    </div>
+  );
+}
+
+function ToolAccordion({ e }: { e: Extract<DockEvent, { kind: 'tool' }> }) {
+  const [open, setOpen] = useState(false);
+  const hasDetail = Boolean(e.detail);
+  return (
+    <div className="ad-tool rh-acc rh-enter" data-state={e.state} data-open={open ? 'true' : undefined}>
+      <button type="button" className="ad-acc-head" aria-expanded={hasDetail ? open : false} disabled={!hasDetail} onClick={() => hasDetail && setOpen(v => !v)}>
+        <span className="ad-tool-k rh-acc-chev" aria-hidden="true">▸</span>
+        <code>{e.action}</code>
+        <span>{e.label}</span>
+        <em>
+          {e.state === 'running' ? <><span className="rh-qring is-accent ad-tool-ring" aria-hidden="true" />运行中</> : e.state === 'failed' ? '失败' : `${((e.ms ?? 0) / 1000).toFixed(1)}s`}
+        </em>
+      </button>
+      {hasDetail && (
+        <div className="rh-acc-body" data-open={open ? 'true' : undefined}>
+          <div className="ad-acc-inner"><small>{e.detail}</small></div>
+        </div>
+      )}
+      {e.state === 'running' && <span className="rh-sweep ad-tool-sweep" aria-hidden="true" />}
+    </div>
+  );
 }

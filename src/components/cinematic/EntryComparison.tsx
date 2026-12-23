@@ -20,6 +20,7 @@ import './entry-handoff.css';
 import './files-editorial.css';
 import FilePreview, { type SlipAnchor } from '../entry/FilePreview';
 import { startTransit, transitActive, TRANSIT_END } from '../entry/transitStore';
+import { useMagnetic } from '../rhine/micro';
 import '../entry/entry-shell.css';
 
 type Variant = 'files' | 'workbenches';
@@ -212,6 +213,10 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const sceneScale = portrait && stage !== 'opening' ? Math.max(size.width / 1920, size.height / 1080) * .76 : scale;
   const landing = (choice: Variant): Stage => choice === 'files' ? 'global' : 'chooser';
   const currentWorkbench = picked ?? entryWorkbenches[workbenchIndex];
+  const accessMagnetic = useMagnetic<HTMLButtonElement>({
+    maxPx: 4,
+    disabled: reduced || !!transfer || runningDemo || slotsLoading,
+  });
 
   const cancel = useCallback(() => {
     control.current?.abort(); control.current = null;
@@ -737,7 +742,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         <h2 key={`${fileNo}-name`} title={global ? currentWorkbench.title : activeFileTitle}>{global ? currentWorkbench.title : activeFileTitle}</h2>
         <p>{global ? currentWorkbench.description : '一份档案，一段可以继续的探索。'}</p>
         <div className="fx-meta"><span>SECTION<b>{code}</b></span><span>KIND<b>{global ? 'WORKBENCH' : picked!.fileKind}</b></span><span>ACCESS<b>{live ? 'LIVE SESSION' : 'LOCAL PREVIEW'}</b></span></div>
-        {stage !== 'detail' && <button className="entry-access fx-access" onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile(activeFileIndex)}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
+        {stage !== 'detail' && <button className="entry-access fx-access rh-magnetic" {...accessMagnetic.magneticProps} onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile(activeFileIndex)}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
       </section>
       {global && <nav className="entry-global-directory fx-list" aria-label="总 Files 的工作台档案" inert={!!transfer || runningDemo}>
         <span className="fx-list-head"><b>WORKBENCH FILES</b>{countLabel}</span>
@@ -746,7 +751,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       {global && <div className="entry-selection-nav fx-step" inert={!!transfer || runningDemo}><button onClick={() => selectGlobal(workbenchIndex - 1)} aria-label="上一份工作台档案"><ChevronLeft size={19} /></button><div><span>ARCHIVE / {String(workbenchIndex + 1).padStart(2,'0')} OF {countLabel}</span><strong>{currentWorkbench.title}</strong></div><button onClick={() => selectGlobal(workbenchIndex + 1)} aria-label="下一份工作台档案"><ChevronRight size={19} /></button></div>}
       {stage === 'module' && <nav className="entry-module-files fx-list" aria-label={`${picked!.title}的 Files`} inert={!!transfer || runningDemo}>
         <span className="fx-list-head"><b>{picked!.fileKind} FILES</b>{hasMoreDossiers ? `${totalLabel} / ${totalDossiers}` : (totalDossiers === 0 ? '00' : totalLabel)}</span>
-        <div className="fx-list-items">
+        <div key={picked!.id} className="fx-list-items rh-stagger">
           {entry && totalDossiers === 0
             ? <p className="fx-list-empty">当前工作台还没有历史档案，点击下方新建一份。</p>
             : view!.files.map((name,index) => <button key={slots?.[index]?.id ?? index} className={activeFileIndex === index ? 'active' : ''} onClick={() => selectFile(index, activeFileIndex === index)} title={activeFileIndex === index ? `${name}（再次点击抽取档案）` : name}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}

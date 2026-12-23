@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { BenchChrome } from './WorkbenchStudio';
 import { isDemoBench } from '../../backendMode';
+import { useSlidingBar } from '../rhine/micro';
 import '../../styles/rhine.css';
 import './engineering/engineering.css';
 import './engineering/motion.css';
@@ -24,13 +25,8 @@ export default function BenchFrame({ code, section, faces, face, onFace, chrome,
   const first = useRef(face);
   const policy = useRef(shutterPolicy); policy.current = shutterPolicy;
   useEffect(() => { if (face !== first.current) { first.current = face; if (policy.current?.(face) !== false) setShutter(n => n + 1); } }, [face]);
-  // 面签下的指示条：滑到当前面。
-  const tabs = useRef<HTMLDivElement>(null), bar = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    const on = tabs.current?.querySelector<HTMLElement>('[aria-selected="true"]'), el = bar.current;
-    if (!on || !el) return;
-    el.style.width = `${on.offsetWidth}px`; el.style.transform = `translateX(${on.offsetLeft}px)`;
-  }, [face]);
+  // 面签下的指示条：弹性滑到当前面（首帧无闪烁，随尺寸与字体自动重测）。
+  const { containerRef: tabs, barRef: bar } = useSlidingBar<HTMLDivElement>([face, faces.length]);
   return <div className="en rh rh-grain" data-bench={code} data-demo={demo || undefined} data-motion={reduced ? 'reduce' : undefined} data-file={file}>
     <div className="en-faces" data-wb-bar>
       {chrome.back}
@@ -39,7 +35,7 @@ export default function BenchFrame({ code, section, faces, face, onFace, chrome,
       <div className="en-tabs" role="tablist" aria-label="工作台的面" ref={tabs}>
         <span className="en-tabs-bar" ref={bar} aria-hidden="true" />
         {faces.map((f, i) => <button key={f.id} role="tab" aria-selected={f.id === face} data-locked={f.locked || undefined} onClick={() => onFace(f.id)}>
-          <b>{String(i + 1).padStart(2, '0')}</b><span>{f.label}<small>{f.en}</small></span>{f.locked ? <em className="en-lock">锁</em> : f.badge ? <em>{String(f.badge).padStart(2, '0')}</em> : null}
+          <b>{String(i + 1).padStart(2, '0')}</b><span>{f.label}<small>{f.en}</small></span>{f.locked ? <em className="en-lock">锁</em> : f.badge ? <em key={f.badge} className="rh-badge-pop">{String(f.badge).padStart(2, '0')}</em> : null}
         </button>)}
       </div>
       {strip && <span className="en-strip rh-micro">{strip}</span>}

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CopyButton } from '../rhine/micro';
 import type {
   GatewayStatus,
   ModelEntry,
@@ -360,7 +361,7 @@ export function ModelsGatewayTab({
 
   return (
     <div className="st-stack">
-      <div className="st-kpi-bar">
+      <div className="st-kpi-bar rh-stagger">
         <div className="st-kpi">
           <span>内置轻量网关</span>
           <b className="st-kpi-val">
@@ -403,7 +404,7 @@ export function ModelsGatewayTab({
           </div>
         </div>
 
-        <div className="st-prov-list">
+        <div className="st-prov-list rh-stagger">
           {settings.providers.map(p => {
             const rt = rtById.get(p.id);
             const isSynthetic = p.source !== 'account';
@@ -473,7 +474,10 @@ export function ModelsGatewayTab({
                   </div>
                 </header>
 
-                <div className="st-card-suburl">{p.baseURL}</div>
+                <div className="st-card-suburl">
+                  <code>{p.baseURL}</code>
+                  {p.baseURL && <CopyButton text={p.baseURL} label="复制" copiedLabel="已复制" size="sm" aria-label={`复制 ${p.label} 地址`} />}
+                </div>
 
                 <ProviderTelemetry
                   provider={p}
@@ -488,74 +492,77 @@ export function ModelsGatewayTab({
                   }
                 />
 
-                <div className="st-models-wrap">
+                <div className="st-models-wrap rh-acc" data-open={isOpen ? 'true' : undefined}>
                   <button
                     className="st-collapse-bar"
                     type="button"
+                    aria-expanded={isOpen}
                     onClick={() => setExpanded(prev => ({ ...prev, [p.id]: !isOpen }))}
                   >
                     <span>
                       模型清单 · <b>{p.models.length}</b> 个
                     </span>
-                    <small>{isOpen ? '收起 ▴' : '展开型号与测通 ▾'}</small>
+                    <small className="st-collapse-lbl">{isOpen ? '收起' : '展开型号与测通'} <span className="rh-acc-chev is-down" aria-hidden="true">▾</span></small>
                   </button>
 
-                  {isOpen && (
-                    <table className="st-table">
-                      <thead>
-                        <tr>
-                          <th>型号</th>
-                          <th>能力</th>
-                          <th>价格 ¥/M tok（入 / 出 / 缓存）</th>
-                          <th style={{ width: 84 }} />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {p.models.map(m => (
-                          <tr key={m.id}>
-                            <td>
-                              <code>{m.id}</code>
-                              {m.name !== m.id && <small>{m.name}</small>}
-                            </td>
-                            <td>
-                              <div className="st-caps">
-                                {m.reasoning && <span className="st-cap">思考</span>}
-                                {m.vision && <span className="st-cap is-vision">看图</span>}
-                                {!m.reasoning && !m.vision && <span className="st-cap is-muted">文本</span>}
-                              </div>
-                            </td>
-                            <td>
-                              {m.price ? (
-                                <span className="st-mono">
-                                  {m.price.input} / {m.price.output}
-                                  {m.price.cacheRead !== null ? ` / ${m.price.cacheRead}` : ''}
-                                </span>
-                              ) : (
-                                <span className="st-muted">未填（记未知）</span>
-                              )}
-                            </td>
-                            <td style={{ textAlign: 'right' }}>
-                              {!fallback && (p.keyState === 'set' || p.source === 'external_magpie') && (
-                                <button
-                                  className="st-ghost-btn"
-                                  disabled={busyId === `test:${p.id}:${m.id}`}
-                                  onClick={() =>
-                                    void act(`test:${p.id}:${m.id}`, async () => {
-                                      const t = await api.testProvider(p.id, m.id);
-                                      if (!t.ok) throw new Error(`${m.id} 测通失败：${t.error ?? '未知原因'}`);
-                                      return `${p.label} / ${m.id} 连通 · ${t.ms} ms`;
-                                    })
-                                  }
-                                >
-                                  {busyId === `test:${p.id}:${m.id}` ? '…' : '测通'}
-                                </button>
-                              )}
-                            </td>
+                  <div className="rh-acc-body" data-open={isOpen ? 'true' : undefined}>
+                    <div>
+                      <table className="st-table">
+                        <thead>
+                          <tr>
+                            <th>型号</th>
+                            <th>能力</th>
+                            <th>价格 ¥/M tok（入 / 出 / 缓存）</th>
+                            <th style={{ width: 84 }} />
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
+                        </thead>
+                        <tbody>
+                          {p.models.map(m => (
+                            <tr key={m.id}>
+                              <td>
+                                <code>{m.id}</code>
+                                {m.name !== m.id && <small>{m.name}</small>}
+                              </td>
+                              <td>
+                                <div className="st-caps">
+                                  {m.reasoning && <span className="st-cap">思考</span>}
+                                  {m.vision && <span className="st-cap is-vision">看图</span>}
+                                  {!m.reasoning && !m.vision && <span className="st-cap is-muted">文本</span>}
+                                </div>
+                              </td>
+                              <td>
+                                {m.price ? (
+                                  <span className="st-mono">
+                                    {m.price.input} / {m.price.output}
+                                    {m.price.cacheRead !== null ? ` / ${m.price.cacheRead}` : ''}
+                                  </span>
+                                ) : (
+                                  <span className="st-muted">未填（记未知）</span>
+                                )}
+                              </td>
+                              <td style={{ textAlign: 'right' }}>
+                                {!fallback && (p.keyState === 'set' || p.source === 'external_magpie') && (
+                                  <button
+                                    className="st-ghost-btn"
+                                    disabled={busyId === `test:${p.id}:${m.id}`}
+                                    onClick={() =>
+                                      void act(`test:${p.id}:${m.id}`, async () => {
+                                        const t = await api.testProvider(p.id, m.id);
+                                        if (!t.ok) throw new Error(`${m.id} 测通失败：${t.error ?? '未知原因'}`);
+                                        return `${p.label} / ${m.id} 连通 · ${t.ms} ms`;
+                                      })
+                                    }
+                                  >
+                                    {busyId === `test:${p.id}:${m.id}` ? '…' : '测通'}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
                 </div>
               </article>
             );
@@ -575,7 +582,7 @@ export function ModelsGatewayTab({
         </div>
 
         {rolesOpen && (
-          <div className="st-role-grid">
+          <div className="st-role-grid rh-stagger">
             {benches.map(bench => (
               <div key={bench} className="st-panel">
                 <div className="st-panel-title">{BENCH_LABEL[bench] ?? bench}</div>
@@ -811,7 +818,7 @@ function ProviderForm({
 
   return (
     <div className="st-modal-scrim" onClick={e => { if (e.target === e.currentTarget) onCancel(); }}>
-      <div className="st-form" role="dialog" aria-label={initial ? `编辑供应商 ${initial.label}` : '添加供应商'}>
+      <div className="st-form rh-pop-in" role="dialog" aria-label={initial ? `编辑供应商 ${initial.label}` : '添加供应商'}>
         <h3>{initial ? `${isSynthetic ? '策略与定价' : '编辑供应商'} · ${initial.label}` : '添加供应商'}</h3>
         {formErr && <p className="st-err" role="alert">{formErr}</p>}
         <div className="st-grid">

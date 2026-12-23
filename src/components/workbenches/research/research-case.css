@@ -128,22 +128,27 @@
 .rc-master-main {
   flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
 }
+.rc-tools-acc {
+  flex: none; position: relative; z-index: 20;
+  transition: grid-template-rows 300ms var(--rh-ease-snap, cubic-bezier(.16,1,.3,1)), opacity 200ms ease;
+}
+.rc-tools-acc[data-open="true"][data-menu-open="true"] > .rc-tools-acc-inner { overflow: visible; }
+.rc-summary-acc { flex: none; }
 .rc-master-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   padding: 7px 20px; border-bottom: 1px solid var(--rh-line); background: var(--rh-paper);
 }
-.rc-master-bar-drawer {
-  animation: rc-slide-in .16s ease-out;
-}
-@keyframes rc-slide-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
+.rc-bar-copy {
+  height: 31px; padding: 0 11px; border-color: var(--rh-ink);
+  font: 500 12px/1 var(--rh-f-ui); letter-spacing: 0;
 }
 .rc-bar-close {
   border: 0; background: none; padding: 4px 6px; cursor: pointer;
   font: 500 11.5px/1 var(--rh-f-ui); color: var(--rh-ink-4);
+  transition: color .15s, transform 180ms var(--rh-ease-elastic, cubic-bezier(.2,.9,.34,1.16));
 }
 .rc-bar-close:hover { color: var(--rh-ink); }
+.rc-bar-close:active { transform: scale(.94); transition-duration: var(--rh-d-press, 45ms); }
 .rc-master-bar-left,
 .rc-master-bar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rc-fmt-pill {
@@ -259,11 +264,13 @@
 .rc-ed-dot { opacity: .45; }
 .rc-ed-eyebrow-right { display: flex; align-items: center; gap: 6px; }
 .rc-ed-mini-btn {
+  display: inline-flex; align-items: center; gap: 5px;
   height: 24px; padding: 0 9px; border: 1px solid var(--rh-line); background: var(--rh-white);
   color: var(--rh-ink-3); font: 500 11px/1 var(--rh-f-mono); cursor: pointer;
-  transition: border-color .15s, color .15s, background .15s;
+  transition: border-color .15s, color .15s, background .15s, transform 180ms var(--rh-ease-elastic, cubic-bezier(.2,.9,.34,1.16));
 }
 .rc-ed-mini-btn:hover { border-color: var(--rh-ink); color: var(--rh-ink); }
+.rc-ed-mini-btn:active { transform: scale(.96); transition-duration: var(--rh-d-press, 45ms); transition-timing-function: var(--rh-ease-press, cubic-bezier(.2,.8,.2,1)); }
 .rc-ed-mini-btn.is-active { background: var(--rh-ink); border-color: var(--rh-ink); color: var(--rh-paper); }
 
 .rc-ed-headline {

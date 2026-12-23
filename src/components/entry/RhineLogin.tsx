@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RhineMark } from '../rhine/RhineMark';
 import type { CeremonyDesign } from '../cinematic/CeremonyWorkbenchChooser';
 import { appendAccessLog, formatTime, readAccessLog, type AccessEntry } from './accessLog';
@@ -64,6 +64,9 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
   const [verdict, setVerdict] = useState<null | boolean>(null);
   const [waited, setWaited] = useState(false);
   const [error, setError] = useState('');
+  const [shakeSeq, setShakeSeq] = useState(0);
+  const [shaking, setShaking] = useState(false);
+  const focusAfterShake = useRef<'id' | 'key' | null>(null);
   const [log, setLog] = useState<AccessEntry[]>(readAccessLog);
   const canvas = useRef<HTMLCanvasElement>(null);
   const motion = useRef({ yaw: 0, pitch: 0, tYaw: 0, tPitch: 0, speed: 1, signal: 0, alert: 0, exitAt: 0, arriveAt: 0 });
@@ -129,7 +132,7 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
       return () => cancelAnimationFrame(id);
     }
     if (phase === 'arrive') { const id = setTimeout(() => { setPhase('locked'); onArrived?.(); }, ARRIVE_MS); return () => clearTimeout(id); }
-    if (phase === 'denied') { const id = setTimeout(() => { setPhase('locked'); setKey(''); }, reduced ? 1200 : DENY_MS); return () => clearTimeout(id); }
+    if (phase === 'denied') { const id = setTimeout(() => { setPhase('locked'); setKey(''); setShaking(false); }, reduced ? 1200 : DENY_MS); return () => clearTimeout(id); }
     if (phase === 'verifying') { const id = setTimeout(() => setWaited(true), reduced ? 0 : VERIFY_MS); return () => clearTimeout(id); }
     if (phase === 'confirmed') {
       const id = setTimeout(() => { motion.current.exitAt = performance.now(); setPhase('exit'); onExit(); }, reduced ? 0 : CONFIRM_MS);
@@ -137,22 +140,43 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
     }
   }, [phase, reduced, onExit, onArrived]);
 
-  // 核验收尾：被拒立即封锁；通过要等核验画面播完。
+  // 核验收尾：被拒立即封锁并触发阻尼横抖；通过要等核验画面播完。
   useEffect(() => {
     if (phase !== 'verifying' || verdict === null) return;
-    if (!verdict) { setPhase('denied'); return; }
+    if (!verdict) {
+      focusAfterShake.current = null;
+      setShaking(true);
+      setShakeSeq(n => n + 1);
+      setPhase('denied');
+      return;
+    }
     if (waited) setPhase('confirmed');
   }, [phase, verdict, waited]);
 
+  // 重复错误触发 key 重播 .rh-shake 时在绘制前同步恢复对应输入框焦点，避免失焦。
+  useLayoutEffect(() => {
+    if (!shakeSeq || phase !== 'locked') return;
+    const which = focusAfterShake.current;
+    if (!which) return;
+    focusAfterShake.current = null;
+    (which === 'id' ? idInput : input).current?.focus();
+  }, [shakeSeq, phase]);
+
   useEffect(() => { if (phase === 'locked') (auth.identity && !identity ? idInput : input).current?.focus(); }, [phase, compact]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function triggerShake(target: 'id' | 'key') {
+    focusAfterShake.current = target;
+    setShaking(true);
+    setShakeSeq(n => n + 1);
+  }
 
   function submit(event: FormEvent) {
     event.preventDefault();
     if (phase !== 'locked') return;
-    if (auth.identity && !identity.trim()) { setError(`请输入${auth.identity.label}`); idInput.current?.focus(); return; }
-    if (!key.trim()) { setError('请输入授权口令'); input.current?.focus(); return; }
+    if (auth.identity && !identity.trim()) { setError(`请输入${auth.identity.label}`); triggerShake('id'); return; }
+    if (!key.trim()) { setError('请输入授权口令'); triggerShake('key'); return; }
     const length = key.trim().length;
-    setError(''); setVerdict(null); setWaited(false); setPhase('verifying');
+    setError(''); setShaking(false); setVerdict(null); setWaited(false); setPhase('verifying');
     let reason = '';
     auth.verify(identity.trim(), key).catch((e: unknown) => { reason = e instanceof Error ? e.message : ''; return false; }).then(ok => {
       setLog(appendAccessLog({ at: Date.now(), result: ok ? 'granted' : 'denied', length }));
@@ -175,21 +199,38 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
   const count = String(attempts).padStart(2, '0');
 
   const form = (
-    <form className="rl-auth" onSubmit={submit} noValidate>
+    <form key={shakeSeq} className={`rl-auth${shaking ? ' rh-shake' : ''}`} data-error={error || denied ? 'true' : undefined} onSubmit={submit} onAnimationEnd={e => { if (e.target === e.currentTarget) setShaking(false); }} noValidate>
       {auth.identity && <>
         <div className="rl-auth-head"><span className="rh-micro">Identity · {auth.identity.label}</span></div>
         <div className="rl-auth-bar rl-auth-id">
           <label className="rh-sr" htmlFor="rl-id">{auth.identity.label}</label>
           <input id="rl-id" ref={idInput} type={auth.identity.type} autoComplete="username" spellCheck={false} placeholder={auth.identity.placeholder} value={identity} disabled={busy || denied}
-            onChange={e => { setIdentity(e.target.value); if (error) setError(''); }} />
+            onChange={e => { setIdentity(e.target.value); if (error) setError(''); if (shaking) setShaking(false); }} />
         </div>
       </>}
       <div className="rl-auth-head"><span className="rh-micro">Authorization key</span><span className="rh-micro">Attempt · {count}</span></div>
       <div className="rl-auth-bar">
         <label className="rh-sr" htmlFor="rl-key">授权口令</label>
         <input id="rl-key" ref={input} type="password" autoComplete="off" spellCheck={false} placeholder={auth.keyPlaceholder} value={key} disabled={busy || denied}
-          aria-invalid={!!error} aria-describedby="rl-key-help" onChange={e => { setKey(e.target.value); if (error) setError(''); }} />
-        <button type="submit" disabled={busy || denied}>{phase === 'verifying' ? 'VERIFYING' : phase === 'confirmed' || phase === 'exit' ? 'GRANTED' : 'REQUEST'}<span aria-hidden="true">→</span></button>
+          aria-invalid={!!error} aria-describedby="rl-key-help" onChange={e => { setKey(e.target.value); if (error) setError(''); if (shaking) setShaking(false); }} />
+        <button type="submit" disabled={busy || denied} data-verifying={phase === 'verifying' || undefined}>
+          {phase === 'verifying' ? (
+            <>
+              <span className="rh-qring rl-submit-qring" aria-hidden="true" />
+              <span>VERIFYING</span>
+            </>
+          ) : phase === 'confirmed' || phase === 'exit' ? (
+            <>
+              <span>GRANTED</span>
+              <span aria-hidden="true">✓</span>
+            </>
+          ) : (
+            <>
+              <span>REQUEST</span>
+              <span className="rl-submit-arrow" aria-hidden="true">→</span>
+            </>
+          )}
+        </button>
       </div>
       <div id="rl-key-help" className={`rl-auth-help${error ? ' is-error' : ''}`}>{error || auth.hint}</div>
     </form>

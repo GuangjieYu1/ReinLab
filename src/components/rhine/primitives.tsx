@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react';
+import { useSlidingBar } from './micro';
 
 export function PanelHeader({ no, title, micro, actions, onExpand }: { no: string; title: string; micro: string; actions?: ReactNode; onExpand?: () => void }) {
   return (
@@ -16,8 +17,10 @@ export function PanelHeader({ no, title, micro, actions, onExpand }: { no: strin
 export type IndexTab = { id: string; label: string; count?: number };
 
 export function IndexTabs({ tabs, value, onChange, label }: { tabs: IndexTab[]; value: string; onChange: (id: string) => void; label: string }) {
+  const { containerRef, barRef, ready } = useSlidingBar<HTMLDivElement>([value, tabs.length]);
   return (
-    <div className="rh-tabs" role="tablist" aria-label={label}>
+    <div ref={containerRef} className="rh-tabs" data-sliding="true" role="tablist" aria-label={label}>
+      <span ref={barRef} className="rh-tabs-bar" data-ready={ready ? 'true' : 'false'} aria-hidden="true" />
       {tabs.map((t, i) => (
         <button key={t.id} role="tab" className="rh-tab" aria-selected={t.id === value} onClick={() => onChange(t.id)}>
           <b>{String(i + 1).padStart(2, '0')}</b>{t.label}{t.count ? <span className="rh-count">{t.count}</span> : null}
@@ -27,8 +30,9 @@ export function IndexTabs({ tabs, value, onChange, label }: { tabs: IndexTab[]; 
   );
 }
 
-export function SignalDot({ state = 'off', label }: { state?: 'on' | 'wait' | 'bad' | 'off'; label?: string }) {
-  return <span className={`rh-dot${state === 'off' ? '' : ` is-${state}`}`} role={label ? 'img' : undefined} aria-label={label} />;
+export function SignalDot({ state = 'off', label, pulse = true }: { state?: 'on' | 'wait' | 'bad' | 'off'; label?: string; pulse?: boolean }) {
+  const showPulse = pulse && (state === 'on' || state === 'wait');
+  return <span className={`rh-dot${state === 'off' ? '' : ` is-${state}`}${showPulse ? ' rh-pulse-ring' : ''}`} data-pulse={pulse ? undefined : 'false'} role={label ? 'img' : undefined} aria-label={label} />;
 }
 
 export function Ghost({ text, size, style, fill }: { text: string; size: number; style?: CSSProperties; fill?: boolean }) {

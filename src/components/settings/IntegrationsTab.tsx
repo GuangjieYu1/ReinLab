@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CopyButton, useSlidingBar } from '../rhine/micro';
 import type { DepStatus, Integration, IntegrationId } from '../../../packages/contracts/src/infra';
 import type { SettingsAdapter } from '../../data/settings-live';
 
@@ -22,6 +23,46 @@ const STATUS_LABEL: Record<DepStatus, string> = {
   error: '异常',
 };
 
+function SnippetBox({
+  snippets,
+  onNotify,
+}: {
+  snippets: NonNullable<Integration['snippets']>;
+  onNotify: (msg: string, isError?: boolean) => void;
+}) {
+  const [snippetKind, setSnippetKind] = useState<'codex' | 'claude' | 'antigravity'>('codex');
+  const seg = useSlidingBar<HTMLDivElement>([snippetKind]);
+  return (
+    <div className="st-snippet-box">
+      <div className="st-snippet-tabs">
+        <div className="st-seg" role="tablist" aria-label="客户端配置" ref={seg.containerRef} data-sliding="true">
+          <span className="rh-slide-bar st-seg-bar" ref={seg.barRef} aria-hidden="true" />
+          {(['codex', 'claude', 'antigravity'] as const).map(k => (
+            <button
+              key={k}
+              role="tab"
+              aria-selected={snippetKind === k}
+              className={`st-seg-btn ${snippetKind === k ? 'is-active' : ''}`}
+              onClick={() => setSnippetKind(k)}
+            >
+              {k === 'codex' ? 'Codex' : k === 'claude' ? 'Claude Code' : 'Antigravity'}
+            </button>
+          ))}
+        </div>
+        <span className="st-flex-spacer" />
+        <CopyButton
+          text={snippets[snippetKind]}
+          label="复制配置"
+          copiedLabel="已复制"
+          size="sm"
+          onCopied={() => onNotify(`已复制 ${snippetKind} 的 MCP 配置`)}
+        />
+      </div>
+      <pre className="st-log-box">{snippets[snippetKind]}</pre>
+    </div>
+  );
+}
+
 export function IntegrationsTab({
   api,
   items,
@@ -36,7 +77,6 @@ export function IntegrationsTab({
   onNotify: (msg: string, isError?: boolean) => void;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [snippetKind, setSnippetKind] = useState<'codex' | 'claude' | 'antigravity'>('codex');
 
   const testItem = async (id: IntegrationId) => {
     setBusyId(id);
@@ -102,30 +142,7 @@ export function IntegrationsTab({
           </div>
         </div>
 
-        {item.snippets && (
-          <div className="st-snippet-box">
-            <div className="st-snippet-tabs">
-              <div className="st-seg">
-                {(['codex', 'claude', 'antigravity'] as const).map(k => (
-                  <button key={k} className={`st-seg-btn ${snippetKind === k ? 'is-active' : ''}`} onClick={() => setSnippetKind(k)}>
-                    {k === 'codex' ? 'Codex' : k === 'claude' ? 'Claude Code' : 'Antigravity'}
-                  </button>
-                ))}
-              </div>
-              <span className="st-flex-spacer" />
-              <button
-                className="st-ghost-btn"
-                onClick={() => {
-                  void navigator.clipboard.writeText(item.snippets![snippetKind]);
-                  onNotify(`已复制 ${snippetKind} 的 MCP 配置`);
-                }}
-              >
-                复制配置
-              </button>
-            </div>
-            <pre className="st-log-box">{item.snippets[snippetKind]}</pre>
-          </div>
-        )}
+        {item.snippets && <SnippetBox snippets={item.snippets} onNotify={onNotify} />}
       </article>
     );
   };
@@ -139,7 +156,7 @@ export function IntegrationsTab({
             <p>仅展示配置状态与末四位，绝不读取或回传明文</p>
           </div>
         </div>
-        <div className="st-ledger">
+        <div className="st-ledger rh-stagger">
           {items.filter(i => INT_META[i.id].group === 'keys').map(renderRow)}
         </div>
       </section>
@@ -151,7 +168,7 @@ export function IntegrationsTab({
             <p>独立 Profile 隔离个人 Cookie，无弹窗自动采集</p>
           </div>
         </div>
-        <div className="st-ledger">
+        <div className="st-ledger rh-stagger">
           {items.filter(i => INT_META[i.id].group === 'browser').map(renderRow)}
         </div>
       </section>
@@ -163,7 +180,7 @@ export function IntegrationsTab({
             <p>将 ReinLab 群研 v2 与智能搜索暴露为标准 MCP 工具</p>
           </div>
         </div>
-        <div className="st-ledger">
+        <div className="st-ledger rh-stagger">
           {items.filter(i => INT_META[i.id].group === 'mcp').map(renderRow)}
         </div>
       </section>

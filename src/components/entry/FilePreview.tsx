@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
 import type { EntryWorkbench } from '../cinematic/entryWorkbenches';
 import { fileBriefs } from './fileBriefs';
 import type { DossierSummary } from '../dossier/adapter';
 import { when } from '../dossier/store';
+import { useMagnetic, useTiltCard } from '../rhine/micro';
 import './file-preview.css';
 
 type Props = {
@@ -64,6 +65,10 @@ function Ticket({ workbench, fileNo, code, b }: { workbench: EntryWorkbench; fil
 export default function FilePreview({ workbench, index, summary, fileNo, code, closing, note, instant = false, origin = null, onContinue, onBack }: Props) {
   const card = useRef<HTMLElement>(null), lipLight = useRef<HTMLElement>(null);
   const grown = !!origin && !instant;
+  // 取出动画进行中禁止 3D 倾斜；动画结束后取消 WAAPI fill 占用，把 transform 控制权平稳交还给 CSS .rh-tilt。
+  const [entering, setEntering] = useState(grown);
+  const tilt = useTiltCard<HTMLElement>({ maxDeg: 3.5, disabled: closing || entering });
+  const goMagnetic = useMagnetic<HTMLButtonElement>({ maxPx: 3.5, disabled: closing || entering });
   // 以落点为基准的几何：盒里的位置 G、刚越过盒口的位置 U、落点 F。transform-origin 为中心。
   const path = () => {
     const el = card.current; if (!el || !origin) return null;
@@ -84,8 +89,8 @@ export default function FilePreview({ workbench, index, summary, fileNo, code, c
     };
   };
   useLayoutEffect(() => {
-    if (!grown) return;
-    const p = path(); if (!p || !card.current) return;
+    if (!grown) { setEntering(false); return; }
+    const p = path(); if (!p || !card.current) { setEntering(false); return; }
     // 取出：捏住上缘（提起一点）→ 竖直提出盒口 → 沿弧线落到右边、略过一点 → 摆正。
     const a = card.current.animate([
       { ...p.inBox, easing: 'cubic-bezier(.3,.7,.4,1)' },
@@ -95,7 +100,13 @@ export default function FilePreview({ workbench, index, summary, fileNo, code, c
       { ...p.rest, offset: 1 },
     ], { duration: 1100, fill: 'both' });
     const b = lipLight.current?.animate([{ opacity: 0, transform: 'scaleX(.2)' }, { opacity: 1, transform: 'scaleX(1)', offset: .14 }, { opacity: 1, offset: .38 }, { opacity: 0 }], { duration: 1100, easing: 'ease-out', fill: 'both' });
-    return () => { a.cancel(); b?.cancel(); };
+    let active = true;
+    void a.finished.then(() => {
+      if (!active) return;
+      a.cancel();
+      setEntering(false);
+    }, () => {});
+    return () => { active = false; a.cancel(); b?.cancel(); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   // 抽出后把焦点交给「继续工作」：原来的 ACCESS FILE 按钮已卸下，焦点不落回 body，Esc 与回车都能直接用。
@@ -115,12 +126,12 @@ export default function FilePreview({ workbench, index, summary, fileNo, code, c
   return (
     <div className="fp-pin">
       <i ref={lipLight} className="fp-lip" aria-hidden="true" />
-      <article ref={card} className="fp" data-closing={closing} data-instant={instant || undefined} data-grown={grown || undefined} aria-label={`档案小票：${b.name}`}>
+      <article ref={card} className="fp rh-tilt" {...tilt.tiltProps} data-closing={closing} data-instant={instant || undefined} data-grown={grown || undefined} aria-label={`档案小票：${b.name}`}>
         <Ticket workbench={workbench} fileNo={fileNo} code={code} b={b} />
         <button className="fp-close" onClick={onBack} aria-label="关闭档案小票">×</button>
         {note && <p className="fp-note" role="status">{note}</p>}
         <div className="fp-actions">
-          <button className="fp-go" onClick={onContinue}><span>{workbench.id === 'curriculum' ? '进入课程台' : '继续工作'}</span><ArrowRight size={14} /></button>
+          <button className="fp-go rh-magnetic" {...goMagnetic.magneticProps} onClick={onContinue}><span>{workbench.id === 'curriculum' ? '进入课程台' : '继续工作'}</span><ArrowRight size={14} /></button>
           <button className="fp-back" onClick={onBack} aria-label="返回 Files（Esc）"><ArrowLeft size={13} />放回 · ESC</button>
         </div>
         <i className="fp-barcode" aria-hidden="true" />
