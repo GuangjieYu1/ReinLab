@@ -986,7 +986,7 @@ export default function RhineConsoleDemo({ chrome, reduced, onExitDemo }: RhineC
                 <text x="226" y="220" textAnchor="start" className="rc-svg-label">⇣ SKIP 快通</text>
                 <text x="1088" y="388" textAnchor="end" className="rc-svg-label is-jump">⇣ JUMP 急诊</text>
                 <text x="368" y="384" textAnchor="end" className="rc-svg-label is-tap">BYPASS 旁路 ↳</text>
-                <text x="62" y="424" textAnchor="start" className="rc-svg-label">↳ L2 折返</text>
+                <text x="64" y="486" textAnchor="start" className="rc-svg-label">↳ L2 折返</text>
               </svg>
 
               {/* 11 个工位反应仓 */}

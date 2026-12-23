@@ -359,14 +359,17 @@
 .rc-seg { display: inline-flex; border: 1px solid var(--rc-border-strong); background: var(--rc-glass); }
 .rc-seg button {
   height: 25px;
-  padding: 0 9px;
+  padding: 0 7px;
   border: 0;
   border-right: 1px solid var(--rc-border);
   background: transparent;
-  font: 600 10.5px/1 var(--rh-f-ui, sans-serif);
+  font: 600 10px/1 var(--rh-f-ui, sans-serif);
   color: var(--rc-ink-3);
   white-space: nowrap;
   transition: all 140ms;
+}
+@media (max-width: 1560px) {
+  .rc-serial { display: none; }
 }
 .rc-seg button:last-child { border-right: 0; }
 .rc-seg button[aria-pressed='true'] { background: var(--rc-ink); color: var(--rc-bg); }
@@ -809,9 +812,11 @@
   justify-content: space-between;
   gap: 6px;
   font: 700 9.5px/1 var(--rh-f-mono, monospace);
-  letter-spacing: .07em;
+  letter-spacing: .05em;
   color: var(--rc-ink-3);
+  white-space: nowrap;
 }
+.rc-mod-h span { overflow: hidden; text-overflow: ellipsis; }
 .rc-mod-h b { color: var(--rc-ink); }
 .rc-mod-h em { font-style: normal; color: var(--rc-accent); }
 .rc-mod-h em.is-bad { color: var(--rc-danger); }

@@ -205,7 +205,7 @@ export function DomainBottomCockpit({
         {/* 01 垂直高度下降剖面图 */}
         <div className="rc-mod">
           <div className="rc-mod-h">
-            <span>01 VERTICAL PROFILE · 垂直下降剖面</span>
+            <span>01 VERTICAL · 垂直下降剖面</span>
             <em className="is-bad">CCA981 −14.8m/s</em>
           </div>
           <svg className="rc-fan-svg" viewBox="0 0 300 112" preserveAspectRatio="none">
@@ -264,7 +264,7 @@ export function DomainBottomCockpit({
         {/* 04 急降率告警门限控制 */}
         <div className="rc-mod">
           <div className="rc-mod-h">
-            <span>04 TCAS THRESHOLD · 急降告警门限</span>
+            <span>04 TCAS · 急降告警门限</span>
             <em>{tpHit === 2 ? 'NOMINAL' : 'MISS'}</em>
           </div>
           <div className="rc-ctrl-box">
@@ -304,7 +304,7 @@ export function DomainBottomCockpit({
         {/* 01 正负面情绪双极潮汐图（0 轴上下镜像！） */}
         <div className="rc-mod">
           <div className="rc-mod-h">
-            <span>01 SENTIMENT TIDE · 正负面情绪双极潮汐</span>
+            <span>01 SENTIMENT · 情绪双极潮汐</span>
             <em className="is-bad">负 74%</em>
           </div>
           <svg className="rc-fan-svg" viewBox="0 0 300 112" preserveAspectRatio="none">
@@ -321,7 +321,7 @@ export function DomainBottomCockpit({
         {/* 02 突发热词爆发矩 */}
         <div className="rc-mod">
           <div className="rc-mod-h">
-            <span>02 KEYWORD BURST · 突发热词爆发矩</span>
+            <span>02 KEYWORD · 突发热词矩阵</span>
             <em>6 TERMS</em>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gridTemplateRows: '1fr 1fr', gap: 5 }}>
@@ -365,7 +365,7 @@ export function DomainBottomCockpit({
         {/* 04 舆情热度预警阈值 */}
         <div className="rc-mod">
           <div className="rc-mod-h">
-            <span>04 CRISIS GATE · 舆情热度预警线</span>
+            <span>04 CRISIS GATE · 舆情预警线</span>
             <em>{tpHit === 2 ? 'SENSITIVE' : 'RELAXED'}</em>
           </div>
           <div className="rc-ctrl-box">
