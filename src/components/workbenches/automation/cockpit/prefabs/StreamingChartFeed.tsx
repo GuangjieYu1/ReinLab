@@ -1,37 +1,41 @@
-import { memo, useEffect, useId, useRef, useState } from 'react';
-import type { AutoFlowIR, AutomationCockpit } from '../../../../../data/automation-live';
+import { memo, useId } from 'react';
+import type { AutomationCockpit } from '../../../../../data/automation-live';
 import {
-  useCockpitFrame,
+  usePopupFeed,
+  type PopupAlertItem,
   type XRayConductor,
 } from '../runtime/xrayConductor';
 
 export interface StreamingChartFeedProps {
   conductor: XRayConductor;
-  ir: AutoFlowIR;
   stepOrderByNodeId: Map<string, number>;
-  isPausedRef: { current: boolean };
-  reduced?: boolean;
   onFocusNode: (nodeId: string) => void;
 }
 
-interface FeedCardEntry {
-  uid: string;
-  seq: number;
-  clock: string;
-  item: AutomationCockpit.StreamDiagnosticItem;
-  isPopIn: boolean;
+const SENTINEL_RE = /sentinel|drop|旁路|丢弃|裁剪|漏斗|归并|防丢/i;
+const CRIT_RE = /critical|crit|急降|越界|越限|危机|红灯|严重|breach|alert/i;
+
+function classifyAlertTone(item: PopupAlertItem): 'critical' | 'warn' | 'sentinel' {
+  const text = `${item.title} ${item.detail}`;
+  if (SENTINEL_RE.test(text) && item.chartKind === 'waterfall') return 'sentinel';
+  if (
+    item.formulaSteps?.some(s => s.tone === 'critical') ||
+    CRIT_RE.test(text)
+  ) {
+    return 'critical';
+  }
+  if (SENTINEL_RE.test(text)) return 'sentinel';
+  return 'warn';
 }
 
-const MAX_FEED_CARDS = 10;
-const POPIN_THROTTLE_MS = 2900;
-
-function nowClock(): string {
-  const d = new Date();
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+function alertToneLabel(tone: 'critical' | 'warn' | 'sentinel'): string {
+  if (tone === 'critical') return 'CRIT';
+  if (tone === 'sentinel') return 'SENTINEL';
+  return 'WARN';
 }
 
 function shortClock(ts: string | null | undefined): string {
-  if (!ts) return nowClock();
+  if (!ts) return '--:--:--';
   const m = ts.match(/T(\d{2}:\d{2}:\d{2})/);
   return m ? m[1] : ts.slice(0, 8);
 }
@@ -309,260 +313,50 @@ function WaterfallChart({
   );
 }
 
-function buildSynthesizedCardForNode(
-  nodeId: string,
-  frame: AutomationCockpit.CockpitFrame,
-  ir: AutoFlowIR,
-  stepOrderByNodeId: Map<string, number>,
-  selectedEntityKey: string | null,
-): AutomationCockpit.StreamDiagnosticItem | null {
-  const nf = frame.nodeFrames[nodeId];
-  if (!nf) return null;
-  const spec = ir.nodes.find(n => n.id === nodeId);
-  const title = spec?.title || nodeId;
-  const stepNo = String(stepOrderByNodeId.get(nodeId) ?? 1).padStart(2, '0');
-  const entity =
-    (selectedEntityKey ? frame.entities.find(e => e.entityKey === selectedEntityKey) : null) ??
-    frame.entities[0] ??
-    null;
-  const entVal = entity ? nf.entityValues[entity.entityKey] : null;
-  const dropped = Math.max(0, nf.inRows - nf.outRows);
-  const isCritical = nf.health === 'critical' || entVal?.status === 'critical';
-  const isWarn = nf.health === 'warning' || entVal?.status === 'warn';
-
-  if (dropped > 0 && nf.inRows > 0) {
-    return {
-      id: `live-${nodeId}-${Date.now()}`,
-      ts: new Date().toISOString(),
-      nodeId,
-      ...(entity ? { entityKey: entity.entityKey } : {}),
-      severity: isCritical || isWarn ? 'warn' : 'info',
-      stepTag: `${stepNo} · ${title.slice(0, 8)}`,
-      title: `${title} · 分流漏斗`,
-      detail: `${nf.inRows} 条入站，过滤/归并 ${dropped} 条，保留 ${nf.outRows} 条${entity && entVal ? ` · ${entity.label}: ${entVal.display}` : ''}`,
-      chartKind: 'waterfall',
-      formulaSteps: [
-        { label: `入站 ${nf.inRows}`, tone: 'neutral' },
-        { label: `-${dropped} 过滤`, tone: dropped > nf.outRows ? 'warn' : 'accent' },
-        { label: `${nf.outRows} 输出`, tone: isCritical ? 'critical' : 'accent' },
-      ],
-      waterfallBars: [
-        { label: '入站', value: nf.inRows, tone: 'neutral' },
-        { label: '过滤', value: -dropped, tone: 'warn' },
-        { label: '输出', value: nf.outRows, tone: isCritical ? 'critical' : 'ok' },
-      ],
-    };
-  }
-
-  const series = nf.sparkline.length >= 3 ? nf.sparkline : [nf.inRows, nf.outRows, Math.max(1, nf.outRows)];
-  const useTrend = nf.internals.kind === 'derive' || nf.internals.kind === 'lookup_baseline';
-
-  return {
-    id: `live-${nodeId}-${Date.now()}`,
-    ts: new Date().toISOString(),
-    nodeId,
-    ...(entity ? { entityKey: entity.entityKey } : {}),
-    severity: isCritical || isWarn ? 'warn' : 'info',
-    stepTag: `${stepNo} · ${title.slice(0, 8)}`,
-    title: `${title} · 实时算子切面`,
-    detail: `${nf.internals.summary || title}${entity && entVal ? ` · ${entity.label}: ${entVal.display}` : ` · ${nf.heroValue}`}`,
-    miniSeries: series,
-    chartKind: useTrend ? 'trend' : 'spectrum',
-    thresholdNorm: isCritical ? 0.68 : 0.78,
-    formulaSteps: [
-      { label: entity ? entity.label : nf.internals.kind.toUpperCase(), tone: 'neutral' },
-      { label: entVal ? entVal.display : nf.heroValue, tone: isCritical ? 'critical' : isWarn ? 'warn' : 'accent' },
-      { label: `${nf.outRows} 行`, tone: 'neutral' },
-    ],
-  };
-}
-
+/**
+ * Event-Driven Anomaly & Warning Pop-ups Feed (`异常与预警推流 · ALERT POP-UPS`).
+ *
+ * Subscribes strictly to `usePopupFeed(conductor)` populated by backend SSE
+ * `frame.popupAlerts` (zero fake routine timer spam; pops ONLY real rule breaches,
+ * escalations, metric spikes, and sentinel drops).
+ */
 export const StreamingChartFeed = memo(function StreamingChartFeed({
   conductor,
-  ir,
   stepOrderByNodeId,
-  isPausedRef,
-  reduced = false,
   onFocusNode,
 }: StreamingChartFeedProps) {
-  const frame = useCockpitFrame(conductor);
-  const [cards, setCards] = useState<FeedCardEntry[]>([]);
-  const [seqCount, setSeqCount] = useState<number>(0);
-  const [hoverPaused, setHoverPaused] = useState<boolean>(false);
-
-  const hoverRef = useRef<boolean>(false);
-  const seqRef = useRef<number>(0);
-  const lastPopTsRef = useRef<number>(0);
-  const lastNodeIdRef = useRef<string>('');
-  const diagCycleRef = useRef<number>(0);
-  const lastFlowKeyRef = useRef<string>('');
-  const frameRef = useRef<AutomationCockpit.CockpitFrame | null>(frame);
-  const irRef = useRef<AutoFlowIR>(ir);
-  const stepMapRef = useRef<Map<string, number>>(stepOrderByNodeId);
-
-  frameRef.current = frame;
-  irRef.current = ir;
-  stepMapRef.current = stepOrderByNodeId;
-
-  // Seed 3 rich initial cards whenever flow switches or first frame arrives
-  useEffect(() => {
-    if (!frame) return;
-    const flowKey = `${frame.flowDigest}:${frame.runId}`;
-    if (lastFlowKeyRef.current === flowKey && cards.length > 0) return;
-    lastFlowKeyRef.current = flowKey;
-
-    const initialDiags = frame.streamDiagnostics.slice(0, 4);
-    const seeded: FeedCardEntry[] = [];
-    for (const item of initialDiags) {
-      seqRef.current += 1;
-      seeded.push({
-        uid: `seed-${seqRef.current}-${item.id}`,
-        seq: seqRef.current,
-        clock: shortClock(item.ts),
-        item,
-        isPopIn: false,
-      });
-    }
-
-    // Ensure at least 3 rich cards on initial load even if backend sent fewer diagnostics
-    if (seeded.length < 3) {
-      const usedNodes = new Set(seeded.map(c => c.item.nodeId));
-      for (const nodeId of Object.keys(frame.nodeFrames)) {
-        if (seeded.length >= 3) break;
-        if (usedNodes.has(nodeId)) continue;
-        const synth = buildSynthesizedCardForNode(
-          nodeId,
-          frame,
-          irRef.current,
-          stepMapRef.current,
-          conductor.getSelectedEntity(),
-        );
-        if (synth) {
-          seqRef.current += 1;
-          seeded.push({
-            uid: `seed-${seqRef.current}-${nodeId}`,
-            seq: seqRef.current,
-            clock: nowClock(),
-            item: synth,
-            isPopIn: false,
-          });
-          usedNodes.add(nodeId);
-        }
-      }
-    }
-
-    setCards(seeded.slice(0, MAX_FEED_CARDS));
-    setSeqCount(seqRef.current);
-    lastPopTsRef.current = performance.now();
-    lastNodeIdRef.current = seeded[0]?.item.nodeId ?? '';
-  }, [frame, conductor, cards.length]);
-
-  // Subscribe to real 60fps Canvas 2D liquid node excitations -> pop in fresh real chart card!
-  useEffect(() => {
-    const pushForNode = (excitedNodeId: string) => {
-      if (hoverRef.current || isPausedRef.current) return;
-      const curFrame = frameRef.current;
-      if (!curFrame) return;
-
-      const now = performance.now();
-      if (now - lastPopTsRef.current < POPIN_THROTTLE_MS) return;
-
-      // Avoid repeating identical top node back-to-back when other diagnostics exist
-      let targetItem: AutomationCockpit.StreamDiagnosticItem | null = null;
-      const matching = curFrame.streamDiagnostics.filter(d => d.nodeId === excitedNodeId);
-      if (matching.length > 0 && excitedNodeId !== lastNodeIdRef.current) {
-        targetItem = matching[diagCycleRef.current % matching.length];
-      } else if (curFrame.streamDiagnostics.length > 0 && excitedNodeId === lastNodeIdRef.current) {
-        const nextDiag = curFrame.streamDiagnostics[diagCycleRef.current % curFrame.streamDiagnostics.length];
-        if (nextDiag.nodeId !== lastNodeIdRef.current) {
-          targetItem = nextDiag;
-        }
-      }
-
-      if (!targetItem) {
-        targetItem = buildSynthesizedCardForNode(
-          excitedNodeId,
-          curFrame,
-          irRef.current,
-          stepMapRef.current,
-          conductor.getSelectedEntity(),
-        );
-      }
-      if (!targetItem && curFrame.streamDiagnostics.length > 0) {
-        targetItem = curFrame.streamDiagnostics[diagCycleRef.current % curFrame.streamDiagnostics.length];
-      }
-      if (!targetItem) return;
-
-      lastPopTsRef.current = now;
-      lastNodeIdRef.current = targetItem.nodeId;
-      diagCycleRef.current += 1;
-      seqRef.current += 1;
-      const nextSeq = seqRef.current;
-      const entry: FeedCardEntry = {
-        uid: `pop-${nextSeq}-${targetItem.nodeId}`,
-        seq: nextSeq,
-        clock: nowClock(),
-        item: targetItem,
-        isPopIn: true,
-      };
-      setSeqCount(nextSeq);
-      setCards(prev => [entry, ...prev].slice(0, MAX_FEED_CARDS));
-    };
-
-    const unsub = conductor.subscribeNodeExcite(ev => {
-      pushForNode(ev.nodeId);
-    });
-
-    // Gentle fallback heartbeat if reduced-motion suppresses excitation callbacks
-    const fallbackTimer = reduced
-      ? window.setInterval(() => {
-          const curFrame = frameRef.current;
-          if (!curFrame || curFrame.streamDiagnostics.length === 0) return;
-          const next = curFrame.streamDiagnostics[diagCycleRef.current % curFrame.streamDiagnostics.length];
-          if (next) pushForNode(next.nodeId);
-        }, 3600)
-      : null;
-
-    return () => {
-      unsub();
-      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
-    };
-  }, [conductor, isPausedRef, reduced]);
+  const popupFeed = usePopupFeed(conductor);
+  const { items, latestSeq } = popupFeed;
 
   return (
     <section
       className="cp-left-section cp-feed-section"
-      aria-label="Streaming Charts Feed"
-      onMouseEnter={() => {
-        hoverRef.current = true;
-        setHoverPaused(true);
-      }}
-      onMouseLeave={() => {
-        hoverRef.current = false;
-        setHoverPaused(false);
-      }}
+      aria-label="异常与预警推流 Alert Pop-ups"
     >
       <header className="cp-panel-head">
         <strong className="cp-feed-heading">
-          <i className="cp-live-pulse-dot" aria-hidden="true" />
-          STREAMING CHARTS · 图谱推流
+          <i className="cp-live-pulse-dot is-alert" aria-hidden="true" />
+          异常与预警推流 · ALERT POP-UPS
         </strong>
-        <small className="cp-tabular" data-feed-seq={seqCount}>
-          {hoverPaused ? '悬停已暂定 · ' : ''}#{seqCount} · {cards.length} 帧
-        </small>
+        <span className="cp-feed-meta-right">
+          <em className="cp-feed-policy-pill">仅触发异常/预警</em>
+          <small className="cp-tabular" data-feed-seq={latestSeq}>
+            #{latestSeq}
+          </small>
+        </span>
       </header>
 
       <div className="cp-feed-list">
-        {cards.length === 0 ? (
-          <div className="cp-dock-empty">
-            <span>WAITING STREAM</span>
-            <small>等待液流触发节点分析卡片</small>
+        {items.length === 0 ? (
+          <div className="cp-dock-empty cp-feed-calm">
+            <span>当前管网平稳 · 0 条新预警</span>
+            <small>仅在规则越界、指标突变或哨兵告警时实时弹出</small>
           </div>
         ) : (
-          cards.map((entry, idx) => {
-            const { item } = entry;
+          items.map((item, idx) => {
             const isLatest = idx === 0;
-            const stepNo = stepMapRef.current.get(item.nodeId);
+            const alertTone = classifyAlertTone(item);
+            const stepNo = stepOrderByNodeId.get(item.nodeId);
             const stepBadge =
               item.stepTag ||
               `${stepNo ? String(stepNo).padStart(2, '0') : '00'} · ${item.nodeId.slice(0, 8)}`;
@@ -576,11 +370,12 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
 
             return (
               <article
-                key={entry.uid}
+                key={`${item.popSeq}-${item.id}`}
                 className="cp-feed-card"
                 data-latest={isLatest || undefined}
                 data-old={!isLatest || undefined}
-                data-popin={entry.isPopIn && isLatest ? 'true' : undefined}
+                data-popin={item.isNew ? 'true' : undefined}
+                data-alert-tone={alertTone}
                 data-sev={item.severity}
                 onClick={() => {
                   if (item.entityKey) conductor.selectEntity(item.entityKey);
@@ -588,9 +383,12 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
                 }}
               >
                 <header className="cp-feed-head">
+                  <span className="cp-alert-level-pill" data-tone={alertTone}>
+                    {alertToneLabel(alertTone)}
+                  </span>
                   <span className="cp-feed-tag">{stepBadge}</span>
                   <strong title={item.title}>{item.title}</strong>
-                  <time className="cp-feed-time cp-tabular">{entry.clock}</time>
+                  <time className="cp-feed-time cp-tabular">{shortClock(item.poppedAt || item.ts)}</time>
                 </header>
 
                 <div className="cp-feed-body">

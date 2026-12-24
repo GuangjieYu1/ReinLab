@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { AutomationCockpit } from '../../../../../../data/automation-live';
 
 export interface EventLogWaterfallProps {
@@ -23,6 +24,23 @@ export default function EventLogWaterfall({
   const pal = theme.resolvedPalette;
   const focused = selectedEntityKey ?? data.focusedEntityId ?? null;
   const items = data.items;
+  const seenIdsRef = useRef<Set<string>>(new Set());
+  const initializedRef = useRef<boolean>(false);
+
+  const freshIds = new Set<string>();
+  if (initializedRef.current) {
+    for (const item of items) {
+      if (!seenIdsRef.current.has(item.id)) freshIds.add(item.id);
+    }
+  }
+
+  useEffect(() => {
+    initializedRef.current = true;
+    for (const item of items) seenIdsRef.current.add(item.id);
+    if (seenIdsRef.current.size > 200) {
+      seenIdsRef.current = new Set(items.map(it => it.id));
+    }
+  }, [items]);
 
   if (!items || items.length === 0) {
     return (
@@ -51,6 +69,7 @@ export default function EventLogWaterfall({
             className="cp-log-row"
             data-status={item.status}
             data-selected={isSel || undefined}
+            data-fresh={freshIds.has(item.id) ? 'true' : undefined}
             role={clickable ? 'button' : undefined}
             tabIndex={clickable ? 0 : undefined}
             onClick={() => item.entityKey && onSelectEntity?.(item.entityKey)}

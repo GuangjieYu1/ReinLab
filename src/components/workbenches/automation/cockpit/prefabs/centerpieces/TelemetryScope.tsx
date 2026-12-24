@@ -232,6 +232,7 @@ export default function TelemetryScope({
 
         {/* Multi-axis live telemetry envelope */}
         <polygon
+          className="cp-svg-smooth"
           points={polyPoints}
           fill={anyBreach ? pal.statusCritical : pal.accentPrimary}
           fillOpacity={isWandering ? 0.2 : 0.14}
@@ -294,7 +295,7 @@ export default function TelemetryScope({
               onClick={() => ax.entityKey && onSelectEntity?.(ax.entityKey)}
             >
               <line x1={cx} y1={cy} x2={cx + Math.cos(a) * polyR} y2={cy + Math.sin(a) * polyR} stroke={pal.borderSubtle} strokeWidth="0.7" />
-              <circle cx={vx} cy={vy} r={isSel ? 4.4 : ax.breach ? 3.8 : 3} fill={dotColor} stroke={pal.bgCanvas} strokeWidth="1" />
+              <circle className="cp-svg-smooth" cx={vx} cy={vy} r={isSel ? 4.4 : ax.breach ? 3.8 : 3} fill={dotColor} stroke={pal.bgCanvas} strokeWidth="1" />
               <text
                 x={lx}
                 y={ly}

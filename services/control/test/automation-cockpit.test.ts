@@ -13,6 +13,11 @@ import {
 } from "../src/automation/cockpit/compiler";
 import { validateBlueprintClosed } from "../src/automation/cockpit/closed-schema";
 import { projectCockpitFrame } from "../src/automation/cockpit/binding-resolver";
+import {
+  advanceCockpitLiveTick,
+  clearCockpitLiveSessions,
+  createCockpitLiveSession,
+} from "../src/automation/cockpit/live-stream";
 import { sourceRecordUid, type DatasetRecord } from "../src/automation/engine/engine";
 import { hashCanonical } from "../src/automation/common";
 import { registerAutomationApi } from "../src/api/automation-api";
@@ -680,5 +685,153 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     expect(badPatchRes.status).toBe(422);
     const badPatchBody = await badPatchRes.json();
     expect(badPatchBody.code).toBe("BLUEPRINT_CLOSED_SCHEMA_VIOLATION");
+
+    // 5. GET /cockpit/stream returns SSE init + frame events and aborts cleanly
+    clearCockpitLiveSessions();
+    const ac = new AbortController();
+    const sseRes = await app.request(
+      `/v1/automation/flows/${dossierId}/cockpit/stream?intervalMs=1000`,
+      { signal: ac.signal },
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (let i = 0; i < 6 && (!buf.includes("event: init") || !buf.includes("event: frame")); i += 1) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+    ac.abort();
+    await reader.cancel().catch(() => undefined);
+    expect(buf).toContain("event: init");
+    expect(buf).toContain("event: frame");
+    expect(buf).toContain('"streamStatus":"live_stream"');
+    expect(buf).toContain('"tickSeq":1');
+  });
+
+  it("advances 3 real executeFlow ticks for opensky, ai-pulse, and aviation-risk with moving KPIs and event-driven popupAlerts", async () => {
+    clearCockpitBlueprintCache();
+    clearCockpitLiveSessions();
+
+    const baseTimeMs = Date.parse("2026-12-24T14:20:00.000Z");
+
+    // 1. OpenSky: aircraft move on PolarRadar, SparkBandSeries shifts, popupAlerts only warn/anomaly
+    const skySession = await createCockpitLiveSession({
+      accountId: "acc-live",
+      dossierId: "dos-opensky",
+      title: OPENSKY_TEMPLATE.title,
+      ir: OPENSKY_TEMPLATE.ir,
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    const skyT1 = await advanceCockpitLiveTick(skySession, {
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    const skyT2 = await advanceCockpitLiveTick(skySession, {
+      asOf: new Date(baseTimeMs + 3000).toISOString(),
+    });
+    const skyT3 = await advanceCockpitLiveTick(skySession, {
+      asOf: new Date(baseTimeMs + 6000).toISOString(),
+    });
+
+    expect(skyT1.tickSeq).toBe(1);
+    expect(skyT2.tickSeq).toBe(2);
+    expect(skyT3.tickSeq).toBe(3);
+    expect(skyT3.frame.streamStatus).toBe("live_stream");
+
+    const skySpark1 = skyT1.frame.dockData.find((d) => d.kind === "SPARK_BAND_SERIES");
+    const skySpark3 = skyT3.frame.dockData.find((d) => d.kind === "SPARK_BAND_SERIES");
+    expect(skySpark1?.kind).toBe("SPARK_BAND_SERIES");
+    expect(skySpark3?.kind).toBe("SPARK_BAND_SERIES");
+    if (skySpark1?.kind === "SPARK_BAND_SERIES" && skySpark3?.kind === "SPARK_BAND_SERIES") {
+      expect(skySpark3.data.series.length).toBe(skySpark1.data.series.length + 2);
+      expect(skySpark3.data.series.at(-1)!.ts).not.toBe(skySpark1.data.series.at(-1)!.ts);
+    }
+    if (
+      skyT1.frame.centerpieceData.kind === "POLAR_RADAR" &&
+      skyT3.frame.centerpieceData.kind === "POLAR_RADAR"
+    ) {
+      const moved = skyT3.frame.centerpieceData.data.targets.some((t3) => {
+        const t1 = skyT1.frame.centerpieceData.kind === "POLAR_RADAR"
+          ? skyT1.frame.centerpieceData.data.targets.find((x) => x.id === t3.id)
+          : undefined;
+        return (
+          t1 &&
+          (t1.angleDeg !== t3.angleDeg ||
+            t1.radiusNorm !== t3.radiusNorm ||
+            t1.velocityLabel !== t3.velocityLabel)
+        );
+      });
+      expect(moved).toBe(true);
+    }
+    for (const tick of [skyT1, skyT2, skyT3]) {
+      expect(Array.isArray(tick.frame.popupAlerts)).toBe(true);
+      expect(tick.frame.popupAlerts!.every((a) => a.severity === "warn")).toBe(true);
+    }
+
+    // 2. AI Pulse: ForceConstellation weights/polarity evolve & SparkBandSeries advances
+    const pulseSession = await createCockpitLiveSession({
+      accountId: "acc-live",
+      dossierId: "dos-pulse",
+      title: AI_PULSE_TEMPLATE.title,
+      ir: AI_PULSE_TEMPLATE.ir,
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    const pulseT1 = await advanceCockpitLiveTick(pulseSession, {
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    const pulseT2 = await advanceCockpitLiveTick(pulseSession, {
+      asOf: new Date(baseTimeMs + 3000).toISOString(),
+    });
+    const pulseT3 = await advanceCockpitLiveTick(pulseSession, {
+      asOf: new Date(baseTimeMs + 6000).toISOString(),
+    });
+    expect(pulseT3.tickSeq).toBe(3);
+    if (
+      pulseT1.frame.centerpieceData.kind === "FORCE_CONSTELLATION" &&
+      pulseT3.frame.centerpieceData.kind === "FORCE_CONSTELLATION"
+    ) {
+      const sig1 = pulseT1.frame.centerpieceData.data.satellites
+        .map((s) => `${s.id}:${s.weight}`)
+        .sort()
+        .join(",");
+      const sig3 = pulseT3.frame.centerpieceData.data.satellites
+        .map((s) => `${s.id}:${s.weight}`)
+        .sort()
+        .join(",");
+      expect(sig3).not.toBe(sig1);
+    }
+    expect(pulseT2.frame.popupAlerts!.every((a) => a.severity === "warn")).toBe(true);
+
+    // 3. Aviation Risk: RankedDeviationBar & SparkBandSeries update across ticks
+    const avSession = await createCockpitLiveSession({
+      accountId: "acc-live",
+      dossierId: "dos-aviation",
+      title: "航空运行与收益风控监测",
+      ir: AVIATION_TEMPLATE_IR,
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    const avT1 = await advanceCockpitLiveTick(avSession, {
+      asOf: new Date(baseTimeMs).toISOString(),
+    });
+    await advanceCockpitLiveTick(avSession, {
+      asOf: new Date(baseTimeMs + 3000).toISOString(),
+    });
+    const avT3 = await advanceCockpitLiveTick(avSession, {
+      asOf: new Date(baseTimeMs + 6000).toISOString(),
+    });
+    expect(avT3.tickSeq).toBe(3);
+    const avRanked1 = avT1.frame.dockData.find((d) => d.kind === "RANKED_DEVIATION_BAR");
+    const avRanked3 = avT3.frame.dockData.find((d) => d.kind === "RANKED_DEVIATION_BAR");
+    if (
+      avRanked1?.kind === "RANKED_DEVIATION_BAR" &&
+      avRanked3?.kind === "RANKED_DEVIATION_BAR"
+    ) {
+      const r1 = avRanked1.data.items.map((i) => `${i.id}:${i.value}`).join(",");
+      const r3 = avRanked3.data.items.map((i) => `${i.id}:${i.value}`).join(",");
+      expect(r3).not.toBe(r1);
+    }
+    expect(avT3.frame.popupAlerts!.every((a) => a.severity === "warn")).toBe(true);
   });
 });

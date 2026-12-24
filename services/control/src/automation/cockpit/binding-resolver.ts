@@ -516,6 +516,15 @@ function buildTelemetryScopeData(input: {
   };
 }
 
+export type RollingKpiPoint = {
+  ts: string;
+  value: number;
+  baseline?: number | null;
+  breach?: boolean;
+  label?: string;
+  entityKey?: string;
+};
+
 function buildDockPayload(input: {
   slot: AutomationCockpit.DockSlotSpec;
   blueprint: AutomationCockpit.CockpitBlueprint;
@@ -524,8 +533,18 @@ function buildDockPayload(input: {
   entities: AutomationCockpit.CockpitEntityRow[];
   focusedEntityKey: string | null;
   asOf: string;
+  rollingSeries?: RollingKpiPoint[];
 }): AutomationCockpit.DockSlotPayload {
-  const { slot, blueprint, profile, engineResult, entities, focusedEntityKey, asOf } = input;
+  const {
+    slot,
+    blueprint,
+    profile,
+    engineResult,
+    entities,
+    focusedEntityKey,
+    asOf,
+    rollingSeries,
+  } = input;
 
   if (slot.kind === "SPARK_BAND_SERIES") {
     const seriesBinding = Object.values(slot.bindings).find(
@@ -542,30 +561,55 @@ function buildDockPayload(input: {
       focusedEntityKey && groupBy
         ? rows.filter((r) => String(r.values[groupBy] ?? "") === focusedEntityKey)
         : rows;
-    const sourceRows = filteredRows.length > 0 ? filteredRows : rows;
+    const useRolling =
+      Array.isArray(rollingSeries) &&
+      rollingSeries.length >= 2 &&
+      (!focusedEntityKey || filteredRows.length < 3);
 
     const points: AutomationCockpit.SparkBandPoint[] = [];
-    for (let i = 0; i < sourceRows.length && points.length < 40; i += 1) {
-      const row = sourceRows[i]!;
-      const y = numOrNull(row.values[yField]);
-      if (y === null) continue;
-      const rawX = row.values[xField];
-      const ts = typeof rawX === "string" ? rawX : asOf;
-      const baseVal = baseField ? numOrNull(row.values[baseField]) : null;
-      const ek = groupBy && row.values[groupBy] ? String(row.values[groupBy]) : undefined;
-      points.push({
-        ts,
-        label: ts.length >= 16 ? ts.slice(5, 16).replace("T", " ") : `#${i + 1}`,
-        value: round2(y),
-        ...(baseVal !== null
-          ? {
-              baseline: round2(baseVal),
-              upper: round2(baseVal * 1.25),
-              lower: round2(baseVal * 0.75),
-            }
-          : {}),
-        ...(ek ? { entityKey: ek } : {}),
-      });
+    if (useRolling && rollingSeries) {
+      for (const pt of rollingSeries.slice(-24)) {
+        const baseVal = pt.baseline ?? null;
+        points.push({
+          ts: pt.ts,
+          label:
+            pt.label ??
+            (pt.ts.length >= 19 ? pt.ts.slice(11, 19) : pt.ts.slice(0, 12)),
+          value: round2(pt.value),
+          ...(baseVal !== null
+            ? {
+                baseline: round2(baseVal),
+                upper: round2(baseVal * 1.25),
+                lower: round2(baseVal * 0.75),
+              }
+            : {}),
+          ...(pt.entityKey ? { entityKey: pt.entityKey } : {}),
+        });
+      }
+    } else {
+      const sourceRows = filteredRows.length > 0 ? filteredRows : rows;
+      for (let i = 0; i < sourceRows.length && points.length < 40; i += 1) {
+        const row = sourceRows[i]!;
+        const y = numOrNull(row.values[yField]);
+        if (y === null) continue;
+        const rawX = row.values[xField];
+        const ts = typeof rawX === "string" ? rawX : asOf;
+        const baseVal = baseField ? numOrNull(row.values[baseField]) : null;
+        const ek = groupBy && row.values[groupBy] ? String(row.values[groupBy]) : undefined;
+        points.push({
+          ts,
+          label: ts.length >= 16 ? ts.slice(5, 16).replace("T", " ") : `#${i + 1}`,
+          value: round2(y),
+          ...(baseVal !== null
+            ? {
+                baseline: round2(baseVal),
+                upper: round2(baseVal * 1.25),
+                lower: round2(baseVal * 0.75),
+              }
+            : {}),
+          ...(ek ? { entityKey: ek } : {}),
+        });
+      }
     }
 
     const colProf = profile.nodes[nodeId]?.columns.find((c) => c.fieldId === yField);
@@ -585,7 +629,7 @@ function buildDockPayload(input: {
         ...(delta !== null ? { deltaLabel: `${delta >= 0 ? "+" : ""}${delta}` } : {}),
         series: points,
         breachThreshold:
-          threshold && threshold.nodeId === nodeId && threshold.field === yField
+          threshold && (threshold.nodeId === nodeId || useRolling)
             ? threshold.value
             : null,
         focusedEntityId: focusedEntityKey,
@@ -828,6 +872,10 @@ export function projectCockpitFrame(input: {
   runId: string;
   focusedEntityKey?: string | null;
   clockMode?: "live" | "replay";
+  rollingSeries?: RollingKpiPoint[];
+  tickSeq?: number;
+  streamStatus?: AutomationCockpit.StreamStatus;
+  popupAlerts?: AutomationCockpit.StreamDiagnosticItem[];
 }): AutomationCockpit.CockpitFrame {
   const { ir, profile, blueprint, engineResult, asOf, runId } = input;
   const focusedEntityKey = input.focusedEntityKey ?? null;
@@ -1119,6 +1167,7 @@ export function projectCockpitFrame(input: {
       entities,
       focusedEntityKey,
       asOf,
+      rollingSeries: input.rollingSeries,
     }),
   ) as [
     AutomationCockpit.DockSlotPayload,
@@ -1605,17 +1654,27 @@ export function projectCockpitFrame(input: {
     });
   }
 
+  const streamStatus: AutomationCockpit.StreamStatus =
+    input.streamStatus ?? (clockMode === "replay" ? "replay" : "snapshot");
+  const defaultPopups =
+    input.popupAlerts !== undefined
+      ? input.popupAlerts
+      : streamDiagnostics.filter((d) => d.severity === "warn").slice(0, 3);
+
   return AutomationCockpit.CockpitFrame.parse({
     flowDigest: profile.flowDigest,
     runId,
     asOf,
     clockMode,
+    ...(input.tickSeq !== undefined ? { tickSeq: input.tickSeq } : {}),
+    streamStatus,
     entities,
     nodeFrames,
     edgePayloads,
     centerpieceData,
     dockData,
     streamDiagnostics: streamDiagnostics.slice(0, 24),
+    popupAlerts: defaultPopups,
     emergencyAlert,
     tickerBadge,
     tickerItems,

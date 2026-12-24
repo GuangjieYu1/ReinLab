@@ -1,7 +1,21 @@
-import { request, sessionGeneration } from './research-live';
+import { readEventStream, request, sessionGeneration } from './research-live';
 import type { AutomationCockpit } from '../../packages/contracts/src/automation-cockpit';
 
 export type { AutomationCockpit };
+
+export type CockpitStreamStatus = 'connecting' | 'live' | 'error' | 'closed';
+
+export interface CockpitStreamInitPayload {
+  blueprint: AutomationCockpit.CockpitBlueprint;
+  profile: AutomationCockpit.DryRunProfile;
+  ir: AutoFlowIR;
+}
+
+export interface CockpitStreamHandlers {
+  onInit?: (payload: CockpitStreamInitPayload) => void;
+  onFrame: (frame: AutomationCockpit.CockpitFrame) => void;
+  onStatus?: (status: CockpitStreamStatus, detail?: string) => void;
+}
 
 // 56 · AUTO 自动化引擎工作台前端 Wire DTO 与 Live 客户端（design/prd/56-automation-anatomy-engine.md §2–§7）
 
@@ -642,4 +656,122 @@ export const autoApi = {
       blueprint: AutomationCockpit.CockpitBlueprint;
       profile: AutomationCockpit.DryRunProfile;
     }>,
+
+  subscribeCockpitStream: (
+    dossierId: string,
+    opts: { runId?: string; entityKey?: string; ver?: number; rev?: number; signal?: AbortSignal } | undefined,
+    handlers: CockpitStreamHandlers,
+  ): (() => void) => {
+    const ac = new AbortController();
+    const externalSignal = opts?.signal;
+    const onExternalAbort = () => ac.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ac.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const path =
+      flowPath(dossierId, '/cockpit/stream') +
+      qs({
+        runId: opts?.runId,
+        entityKey: opts?.entityKey,
+        ver: opts?.ver,
+        rev: opts?.rev,
+      });
+
+    let lastEventId = 0;
+    const retryDelays = [1500, 3000, 5000];
+    let retryStep = 0;
+
+    const dispatchBlock = (rawBlock: string) => {
+      if (!rawBlock.trim()) return;
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of rawBlock.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        const colon = rawLine.indexOf(':');
+        const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+        let value = colon === -1 ? '' : rawLine.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') eventName = value;
+        else if (field === 'data') dataLines.push(value);
+        else if (field === 'id') {
+          const parsedId = Number(value);
+          if (Number.isFinite(parsedId)) lastEventId = parsedId;
+        }
+      }
+      if (dataLines.length === 0) return;
+      const payloadStr = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(payloadStr);
+        if (eventName === 'init') {
+          handlers.onInit?.(parsed as CockpitStreamInitPayload);
+        } else if (eventName === 'frame' || eventName === 'message') {
+          handlers.onFrame(parsed as AutomationCockpit.CockpitFrame);
+        }
+      } catch {
+        // Ignore malformed partial SSE chunk cleanly
+      }
+    };
+
+    const run = async () => {
+      while (!ac.signal.aborted) {
+        handlers.onStatus?.('connecting');
+        try {
+          const res = await readEventStream(path, ac.signal, lastEventId);
+          if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          retryStep = 0;
+          handlers.onStatus?.('live');
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (!ac.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const parts = buffer.split(/\r?\n\r?\n/);
+            buffer = parts.pop() ?? '';
+            for (const block of parts) {
+              dispatchBlock(block);
+            }
+          }
+          if (buffer.trim()) dispatchBlock(buffer);
+        } catch (err) {
+          if (ac.signal.aborted) break;
+          const msg = err instanceof Error ? err.message : 'SSE 连接中断';
+          handlers.onStatus?.('error', msg);
+        }
+
+        if (ac.signal.aborted) break;
+        const waitMs = retryDelays[Math.min(retryStep, retryDelays.length - 1)];
+        retryStep += 1;
+        await new Promise<void>(resolve => {
+          const t = window.setTimeout(resolve, waitMs);
+          ac.signal.addEventListener(
+            'abort',
+            () => {
+              window.clearTimeout(t);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+      handlers.onStatus?.('closed');
+    };
+
+    void run();
+
+    return () => {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      ac.abort();
+    };
+  },
 };

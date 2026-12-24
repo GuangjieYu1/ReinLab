@@ -12,6 +12,7 @@ import {
   type AutoFlowDetail,
   type AutoFlowIR,
   type AutomationCockpit,
+  type CockpitStreamInitPayload,
 } from '../../../../data/automation-live';
 import OnCallDock, { type OnCallDockProps } from '../live/OnCallDock';
 import {
@@ -23,6 +24,7 @@ import {
   useClockState,
   useCockpitFrame,
   useCreateXRayConductor,
+  useLiveStreamState,
   useLod,
   useSelectedEntity,
   type CockpitLod,
@@ -284,7 +286,7 @@ const HydroCanvasHost = memo(function HydroCanvasHost({
   );
 });
 
-// ── Left Upper: Entity X-Ray Table ─────────────────────────────────────────
+// ── Left Upper: Entity X-Ray Table (with live metric change shimmer!) ──────
 const LeftEntityTable = memo(function LeftEntityTable({
   blueprint,
   conductor,
@@ -297,6 +299,44 @@ const LeftEntityTable = memo(function LeftEntityTable({
   const entities = frame?.entities ?? [];
   const cols = blueprint.entityTable.columns.slice(0, 3);
   const gridCols = `minmax(72px, 1.2fr) ${cols.map(() => 'minmax(44px, 0.85fr)').join(' ')} auto`;
+
+  // Track previous rendered values per (entityKey, colId) so changing cells flash cleanly
+  const prevMapRef = useRef<Map<string, string>>(new Map());
+  const flashTickRef = useRef<number>(0);
+  const changedKeys = new Set<string>();
+  const initializedRef = useRef<boolean>(false);
+
+  if (initializedRef.current && entities.length > 0) {
+    for (const row of entities) {
+      const statusKey = `${row.entityKey}:__status`;
+      if (prevMapRef.current.get(statusKey) !== undefined && prevMapRef.current.get(statusKey) !== row.status) {
+        changedKeys.add(statusKey);
+      }
+      for (const col of cols) {
+        const ck = `${row.entityKey}:${col.id}`;
+        const formatted = formatCellValue(row.cells[col.id]);
+        const prevVal = prevMapRef.current.get(ck);
+        if (prevVal !== undefined && prevVal !== formatted) {
+          changedKeys.add(ck);
+        }
+      }
+    }
+    if (changedKeys.size > 0) flashTickRef.current += 1;
+  }
+
+  useEffect(() => {
+    const nextMap = new Map<string, string>();
+    for (const row of entities) {
+      nextMap.set(`${row.entityKey}:__status`, row.status);
+      for (const col of cols) {
+        nextMap.set(`${row.entityKey}:${col.id}`, formatCellValue(row.cells[col.id]));
+      }
+    }
+    prevMapRef.current = nextMap;
+    if (entities.length > 0) initializedRef.current = true;
+  }, [entities, cols]);
+
+  const flashSeq = flashTickRef.current;
 
   return (
     <section className="cp-left-section" aria-label={blueprint.entityTable.title}>
@@ -327,6 +367,7 @@ const LeftEntityTable = memo(function LeftEntityTable({
         ) : (
           entities.map(row => {
             const isSel = selectedKey === row.entityKey;
+            const statusFlashed = changedKeys.has(`${row.entityKey}:__status`);
             return (
               <button
                 key={row.entityKey}
@@ -340,16 +381,26 @@ const LeftEntityTable = memo(function LeftEntityTable({
                 <span className="cp-entity-cell is-primary" title={row.sublabel ? `${row.label} · ${row.sublabel}` : row.label}>
                   {row.label}
                 </span>
-                {cols.map(col => (
-                  <span
-                    key={col.id}
-                    className={`cp-entity-cell cp-tabular${col.align === 'right' ? ' is-right' : ''}`}
-                    title={formatCellValue(row.cells[col.id])}
-                  >
-                    {formatCellValue(row.cells[col.id])}
-                  </span>
-                ))}
-                <span className="cp-status-pill" data-status={row.status}>
+                {cols.map(col => {
+                  const formatted = formatCellValue(row.cells[col.id]);
+                  const flashed = changedKeys.has(`${row.entityKey}:${col.id}`);
+                  return (
+                    <span
+                      key={flashed ? `${col.id}-${flashSeq}` : col.id}
+                      className={`cp-entity-cell cp-tabular${col.align === 'right' ? ' is-right' : ''}`}
+                      data-flash={flashed ? 'true' : undefined}
+                      title={formatted}
+                    >
+                      {formatted}
+                    </span>
+                  );
+                })}
+                <span
+                  key={statusFlashed ? `st-${flashSeq}` : 'st'}
+                  className="cp-status-pill"
+                  data-status={row.status}
+                  data-flash={statusFlashed ? 'true' : undefined}
+                >
                   {row.status === 'critical' ? 'CRIT' : row.status === 'warn' ? 'WARN' : 'OK'}
                 </span>
               </button>
@@ -458,35 +509,110 @@ const BottomDockBar = memo(function BottomDockBar({
   );
 });
 
-// ── Stage Top Ruler: Tracked Entity X-Ray Banner + Hydro Speed/Pause + Legend ──
+// ── Isolated Backend SSE Live Stream Controller (0 extra Canvas re-renders!) ──
+const LiveStreamConnector = memo(function LiveStreamConnector({
+  dossierId,
+  activeRunId,
+  streamNonce,
+  conductor,
+  onStreamInit,
+  onStreamError,
+}: {
+  dossierId: string;
+  activeRunId: string | null;
+  streamNonce: number;
+  conductor: XRayConductor;
+  onStreamInit: (payload: CockpitStreamInitPayload) => void;
+  onStreamError: (msg: string) => void;
+}) {
+  const clock = useClockState(conductor);
+  const liveState = useLiveStreamState(conductor);
+  const isPaused = liveState.streamStatus === 'paused';
+  const shouldConnect = Boolean(dossierId && clock.clockMode === 'live' && !isPaused);
+
+  useEffect(() => {
+    if (!shouldConnect) return;
+
+    let fellBack = false;
+    const stop = autoApi.subscribeCockpitStream(
+      dossierId,
+      { ...(activeRunId ? { runId: activeRunId } : {}) },
+      {
+        onInit: payload => {
+          onStreamInit(payload);
+        },
+        onFrame: frame => {
+          conductor.pushLiveFrame(frame);
+        },
+        onStatus: (status, detail) => {
+          if (status === 'connecting') {
+            conductor.setStreamStatus('connecting');
+          } else if (status === 'live') {
+            conductor.setStreamStatus('live');
+          } else if (status === 'error') {
+            conductor.setStreamStatus('error');
+            // If initial SSE failed before any frame arrived, fall back cleanly to one-shot snapshot
+            if (!fellBack && !conductor.getLiveFrame()) {
+              fellBack = true;
+              void autoApi
+                .getCockpitFrame(dossierId, { ...(activeRunId ? { runId: activeRunId } : {}) })
+                .then(res => {
+                  onStreamInit({
+                    blueprint: res.blueprint,
+                    profile: res.profile,
+                    ir: res.ir as AutoFlowIR,
+                  });
+                  conductor.pushLiveFrame(res.frame);
+                  conductor.seedPopups(res.frame.streamDiagnostics);
+                })
+                .catch(e => {
+                  onStreamError(e instanceof Error ? e.message : detail || '实时流连接失败');
+                });
+            }
+          }
+        },
+      },
+    );
+
+    return () => {
+      stop();
+    };
+  }, [shouldConnect, dossierId, activeRunId, streamNonce, conductor, onStreamInit, onStreamError]);
+
+  return null;
+});
+
+// ── Stage Top Ruler: Live Stream Pulse + Entity X-Ray + Hydro Speed/Pause + Legend ──
 const SPEED_PRESETS = [0.6, 1, 1.8] as const;
 
 const StageRuler = memo(function StageRuler({
   conductor,
   hydroControlRef,
-  feedPausedRef,
 }: {
   conductor: XRayConductor;
   hydroControlRef: { current: HydroControlBridge };
-  feedPausedRef: { current: boolean };
 }) {
   const frame = useCockpitFrame(conductor);
   const selectedKey = useSelectedEntity(conductor);
   const clock = useClockState(conductor);
-  const [paused, setPaused] = useState(false);
+  const live = useLiveStreamState(conductor);
   const [speed, setSpeed] = useState<number>(1);
+  const paused = live.streamStatus === 'paused';
+
   const entity = useMemo(
     () => frame?.entities.find(e => e.entityKey === selectedKey) ?? null,
     [frame, selectedKey],
   );
 
   const togglePaused = () => {
-    setPaused(prev => {
-      const next = !prev;
-      feedPausedRef.current = next;
-      hydroControlRef.current.setPaused(next);
-      return next;
-    });
+    const nextPaused = !paused;
+    hydroControlRef.current.setPaused(nextPaused);
+    if (nextPaused) {
+      conductor.setStreamStatus('paused');
+    } else {
+      if (clock.clockMode === 'replay') conductor.setClockMode('live');
+      conductor.setStreamStatus('connecting');
+    }
   };
 
   const changeSpeed = (s: number) => {
@@ -496,6 +622,19 @@ const StageRuler = memo(function StageRuler({
 
   return (
     <div className="cp-stage-ruler">
+      <span
+        className="cp-live-stream-pill"
+        data-status={clock.clockMode === 'replay' ? 'replay' : live.streamStatus}
+        data-tick-seq={live.tickSeq}
+      >
+        <i aria-hidden="true" />
+        {clock.clockMode === 'replay'
+          ? `REPLAY · ${clock.replayIndex + 1}/${Math.max(1, clock.historyLength)}`
+          : paused
+            ? `PAUSED · 帧 #${live.tickSeq}`
+            : `LIVE · 帧 #${Math.max(1, live.tickSeq)} · 后端实时联动`}
+      </span>
+
       <span className="cp-xray-banner">
         X-RAY <b>{entity ? entity.label : selectedKey || 'ALL ENTITIES'}</b>
         {entity?.sublabel ? ` · ${entity.sublabel}` : ''}
@@ -504,7 +643,7 @@ const StageRuler = memo(function StageRuler({
 
       {clock.clockMode === 'replay' && clock.historyLength > 1 && (
         <div className="cp-replay-bar">
-          <span>REPLAY</span>
+          <span>回放</span>
           <input
             type="range"
             min={0}
@@ -518,7 +657,7 @@ const StageRuler = memo(function StageRuler({
         </div>
       )}
 
-      {/* Imperative Hydro Flow Speed & Pause Controls (0 extra Canvas React renders!) */}
+      {/* Imperative Hydro Flow + SSE Pause & Speed Controls (0 extra Canvas React renders!) */}
       <div className="cp-ruler-transport" role="group" aria-label="液流速度与暂停">
         <button
           type="button"
@@ -698,7 +837,7 @@ export default function CockpitStage({
   const [error, setError] = useState<string>('');
   const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const feedPausedRef = useRef<boolean>(false);
+  const [streamNonce, setStreamNonce] = useState<number>(0);
   const hydroControlRef = useRef<HydroControlBridge>({
     setPaused: p => {
       hydroControlRef.current.paused = p;
@@ -753,7 +892,53 @@ export default function CockpitStage({
     return () => el.removeEventListener('wheel', onWheel);
   }, [conductor, blueprint !== null]);
 
-  // Fetch compiled cockpit blueprint + real telemetry frame
+  // Handle SSE `event: init` without causing redundant re-renders when unchanged
+  const handleStreamInit = useCallback((payload: CockpitStreamInitPayload) => {
+    setError('');
+    setLoading(false);
+    setBlueprint(prev => {
+      if (
+        prev &&
+        prev.blueprintId === payload.blueprint.blueprintId &&
+        prev.theme.archetype === payload.blueprint.theme.archetype &&
+        prev.theme.density === payload.blueprint.theme.density
+      ) {
+        return prev;
+      }
+      return payload.blueprint;
+    });
+    setStageIr(prev => {
+      if (
+        prev.nodes.length === payload.ir.nodes.length &&
+        prev.edges.length === payload.ir.edges.length &&
+        (prev.taps?.length ?? 0) === (payload.ir.taps?.length ?? 0) &&
+        prev.nodes.every((n, i) => n.id === payload.ir.nodes[i]?.id)
+      ) {
+        return prev;
+      }
+      return payload.ir;
+    });
+  }, []);
+
+  const handleStreamError = useCallback((msg: string) => {
+    setError(msg);
+    setLoading(false);
+  }, []);
+
+  // Reset layout & stream state cleanly when switching dossier
+  useEffect(() => {
+    prevLayoutRef.current = undefined;
+    setSelectedNodeId(null);
+    setLoading(true);
+    setError('');
+    conductor.clear();
+    if (hydroControlRef.current.paused) {
+      hydroControlRef.current.setPaused(false);
+    }
+    conductor.setStreamStatus('connecting');
+  }, [dossierId, conductor]);
+
+  // Fetch compiled cockpit snapshot on manual run / recompile
   const loadCockpitFrame = useCallback(
     async (opts?: { silent?: boolean }) => {
       if (!dossierId) return;
@@ -765,7 +950,7 @@ export default function CockpitStage({
         });
         setBlueprint(res.blueprint);
         setStageIr(res.ir as AutoFlowIR);
-        conductor.pushFrame(res.frame);
+        conductor.pushLiveFrame(res.frame);
       } catch (e) {
         setError(e instanceof Error ? e.message : '加载驾驶舱帧失败');
       } finally {
@@ -775,24 +960,7 @@ export default function CockpitStage({
     [dossierId, activeRunId, conductor],
   );
 
-  useEffect(() => {
-    prevLayoutRef.current = undefined;
-    setSelectedNodeId(null);
-    void loadCockpitFrame();
-  }, [loadCockpitFrame]);
-
-  // Gentle live polling while visible & in LIVE mode to accumulate replay frames
-  useEffect(() => {
-    if (!dossierId) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      if (conductor.getClockState().clockMode !== 'live') return;
-      void loadCockpitFrame({ silent: true });
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [dossierId, conductor, loadCockpitFrame]);
-
-  // Recompile blueprint on demand
+  // Recompile blueprint on demand & reconnect SSE with fresh blueprint
   const handleRecompile = useCallback(async () => {
     if (!dossierId || busyCompile) return;
     setBusyCompile(true);
@@ -801,6 +969,7 @@ export default function CockpitStage({
       const compiled = await autoApi.compileCockpit(dossierId, { forceRecompile: true });
       setBlueprint(compiled.blueprint);
       await loadCockpitFrame({ silent: true });
+      setStreamNonce(n => n + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : '重新编译蓝图失败');
     } finally {
@@ -808,7 +977,7 @@ export default function CockpitStage({
     }
   }, [dossierId, busyCompile, loadCockpitFrame]);
 
-  // Real live run followed by fresh cockpit frame fetch
+  // Real live run followed by fresh cockpit frame push
   const handleRunAndRefresh = useCallback(async () => {
     await onLiveRun();
     await loadCockpitFrame({ silent: true });
@@ -891,6 +1060,15 @@ export default function CockpitStage({
 
   return (
     <XRayConductorProvider conductor={conductor}>
+      {/* Isolated real-time backend SSE stream manager (0 extra Canvas renders!) */}
+      <LiveStreamConnector
+        dossierId={dossierId}
+        activeRunId={activeRunId}
+        streamNonce={streamNonce}
+        conductor={conductor}
+        onStreamInit={handleStreamInit}
+        onStreamError={handleStreamError}
+      />
       <div
         className="ck-root cp-shell"
         data-cockpit-theme={archetype}
@@ -1020,10 +1198,7 @@ export default function CockpitStage({
             )}
             <StreamingChartFeed
               conductor={conductor}
-              ir={stageIr}
               stepOrderByNodeId={stepOrderByNodeId}
-              isPausedRef={feedPausedRef}
-              reduced={reduced}
               onFocusNode={nid => setSelectedNodeId(nid)}
             />
           </aside>
@@ -1034,7 +1209,6 @@ export default function CockpitStage({
               <StageRuler
                 conductor={conductor}
                 hydroControlRef={hydroControlRef}
-                feedPausedRef={feedPausedRef}
               />
 
               {/* Emergency-Only Main-Screen Intercept (slim flex-flow strip above viewport -> 0 node occlusion) */}

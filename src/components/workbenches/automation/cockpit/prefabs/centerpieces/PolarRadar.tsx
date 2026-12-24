@@ -156,7 +156,7 @@ export default function PolarRadar({
           <line x1="0" y1="0" x2="0" y2={-(outerR - 1)} stroke={pal.accentPrimary} strokeWidth="1.6" />
         </g>
 
-        {/* Plotted targets */}
+        {/* Plotted targets — smooth transform glide as backend lat/lon/heading updates */}
         {targets.map(target => {
           const rad = ((target.angleDeg - 90) * Math.PI) / 180;
           const dist = Math.max(0.1, Math.min(0.92, target.radiusNorm)) * outerR;
@@ -167,8 +167,8 @@ export default function PolarRadar({
           const headingRad = (((target.headingDeg ?? (target.angleDeg + 120)) - 90) * Math.PI) / 180;
           const vx = Math.cos(headingRad) * 11;
           const vy = Math.sin(headingRad) * 11;
-          const alignLeft = x > cx + 48;
-          const tx = alignLeft ? x - 8 : x + 8;
+          const alignLeft = x > cx + 44;
+          const tx = alignLeft ? -8 : 8;
           const anchor = alignLeft ? 'end' : 'start';
           const detail = target.altLabel || target.velocityLabel || target.sublabel || '';
 
@@ -176,15 +176,19 @@ export default function PolarRadar({
             <g
               key={target.id}
               className="cp-radar-blip"
-              style={{ cursor: onSelectEntity ? 'pointer' : 'default' }}
+              style={{
+                cursor: onSelectEntity ? 'pointer' : 'default',
+                transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
+                transition: reduced ? undefined : 'transform 900ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }}
               onClick={() => onSelectEntity?.(target.id)}
             >
-              <line x1={x} y1={y} x2={x + vx} y2={y + vy} stroke={color} strokeWidth="1.2" opacity="0.72" />
+              <line x1={0} y1={0} x2={vx} y2={vy} stroke={color} strokeWidth="1.2" opacity="0.72" />
               {isSel && (
                 <>
                   <rect
-                    x={x - 9}
-                    y={y - 9}
+                    x={-9}
+                    y={-9}
                     width="18"
                     height="18"
                     fill="none"
@@ -192,12 +196,12 @@ export default function PolarRadar({
                     strokeWidth="1.4"
                     strokeDasharray="3 2"
                   />
-                  <circle cx={x} cy={y} r="13" fill="none" stroke={pal.statusWarn} strokeOpacity="0.35" strokeWidth="1" />
+                  <circle cx={0} cy={0} r="13" fill="none" stroke={pal.statusWarn} strokeOpacity="0.35" strokeWidth="1" />
                 </>
               )}
               <circle
-                cx={x}
-                cy={y}
+                cx={0}
+                cy={0}
                 r={isSel ? 4.4 : target.status === 'critical' ? 3.8 : 3.1}
                 fill={color}
                 stroke={pal.bgCanvas}
@@ -205,7 +209,7 @@ export default function PolarRadar({
               />
               <text
                 x={tx}
-                y={y - 2}
+                y={-2}
                 textAnchor={anchor}
                 fontSize="8"
                 fontWeight="700"
@@ -217,7 +221,7 @@ export default function PolarRadar({
               {detail && (
                 <text
                   x={tx}
-                  y={y + 7}
+                  y={7}
                   textAnchor={anchor}
                   fontSize="6.8"
                   fill={pal.textSecondary}

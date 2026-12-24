@@ -82,6 +82,7 @@ export default function DistributionHistoHeat({
               return (
                 <g key={`${bin.label}-${idx}`}>
                   <rect
+                    className="cp-histo-bar"
                     x={x}
                     y={y}
                     width={barW}

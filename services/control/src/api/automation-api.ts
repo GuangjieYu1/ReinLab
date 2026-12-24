@@ -36,6 +36,7 @@ import {
   listNodeTraces,
   listReplayEntities,
   loadFlowContext,
+  openFlowCockpitStream,
   patchFlowCockpitBlueprintTx,
   publishFlowTx,
   queryBaseline,
@@ -816,6 +817,114 @@ export function registerAutomationApi(
       { kernelHome: deps.kernelHome },
     );
     return c.json(result as any);
+  });
+
+  app.get("/v1/automation/flows/:dossierId/cockpit/stream", async (c) => {
+    const rawInterval = Number(c.req.query("intervalMs") ?? 3000);
+    const intervalMs = Number.isFinite(rawInterval)
+      ? Math.min(15_000, Math.max(1000, Math.round(rawInterval)))
+      : 3000;
+
+    const live = await openFlowCockpitStream(
+      db,
+      c.get("accountId"),
+      c.req.param("dossierId"),
+      {
+        entityKey: c.req.query("entityKey"),
+        ver: c.req.query("ver"),
+        rev: c.req.query("rev"),
+      },
+      { kernelHome: deps.kernelHome },
+    );
+
+    const encoder = new TextEncoder();
+    const signal = c.req.raw.signal;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let inFlight = false;
+    let stopped = false;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const cleanup = () => {
+          if (stopped) return;
+          stopped = true;
+          if (timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+          live.close();
+          try {
+            controller.close();
+          } catch {
+            /* stream already closed */
+          }
+        };
+
+        const sendEvent = (event: string, data: unknown) => {
+          if (stopped) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          } catch {
+            cleanup();
+          }
+        };
+
+        signal?.addEventListener("abort", cleanup, { once: true });
+
+        // Send immediate init + tick 1 frame
+        sendEvent("init", {
+          blueprint: live.initialTick.blueprint,
+          profile: live.initialTick.profile,
+          ir: live.session.ir,
+        });
+        sendEvent("frame", live.initialTick.frame);
+
+        timer = setInterval(() => {
+          if (stopped || inFlight) return;
+          inFlight = true;
+          void live
+            .nextTick()
+            .then((tick) => {
+              if (!stopped) sendEvent("frame", tick.frame);
+            })
+            .catch(() => {
+              if (!stopped) {
+                try {
+                  controller.enqueue(encoder.encode(`: heartbeat\n\n`));
+                } catch {
+                  cleanup();
+                }
+              }
+            })
+            .finally(() => {
+              inFlight = false;
+            });
+        }, intervalMs);
+        (timer as { unref?: () => void }).unref?.();
+      },
+      cancel() {
+        if (!stopped) {
+          stopped = true;
+          if (timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+          live.close();
+        }
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
   });
 
   app.patch("/v1/automation/flows/:dossierId/cockpit/blueprint", (c) =>

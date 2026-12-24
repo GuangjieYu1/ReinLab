@@ -605,7 +605,12 @@ export class HydroCanvasEngine {
       }
     }
 
-    // Rebuild floating payload capsules pool & pre-measure text widths (zero measureText in rAF!)
+    // Update floating payload capsules in-place when pipe slot matches so 3s live SSE ticks
+    // refresh text/severity smoothly without teleporting gliding capsules back to t=0!
+    const prevCapActive = new Uint8Array(this.capActive);
+    const prevCapPipe = new Int16Array(this.capPipeIndex);
+    const prevCapT = new Float32Array(this.capTPos);
+
     this.capActive.fill(0);
     this.capsuleTexts = [];
     const ctx = this.ctx;
@@ -631,9 +636,12 @@ export class HydroCanvasEngine {
         this.capsuleTexts.push(text);
         const measured = ctx ? ctx.measureText(text).width : text.length * 5.6;
 
+        const keepPos = prevCapActive[capSlot] === 1 && prevCapPipe[capSlot] === pi;
         this.capActive[capSlot] = 1;
         this.capPipeIndex[capSlot] = pi;
-        this.capTPos[capSlot] = (0.18 + c * 0.46 + ((pi * 0.23) % 0.3)) % 0.92;
+        this.capTPos[capSlot] = keepPos
+          ? prevCapT[capSlot]
+          : (0.18 + c * 0.46 + ((pi * 0.23) % 0.3)) % 0.92;
         this.capSpeed[capSlot] = Math.max(0.08, Math.min(0.65, 92 / pipe.totalLength));
         this.capSeverityCode[capSlot] = severityToCode(cap.severity);
         this.capAlpha[capSlot] = 1;
@@ -654,9 +662,12 @@ export class HydroCanvasEngine {
         this.capsuleTexts.push(text);
         const measured = ctx ? ctx.measureText(text).width : text.length * 5.6;
 
+        const keepPos = prevCapActive[capSlot] === 1 && prevCapPipe[capSlot] === pi;
         this.capActive[capSlot] = 1;
         this.capPipeIndex[capSlot] = pi;
-        this.capTPos[capSlot] = (0.22 + ((pi * 0.29) % 0.55)) % 0.92;
+        this.capTPos[capSlot] = keepPos
+          ? prevCapT[capSlot]
+          : (0.22 + ((pi * 0.29) % 0.55)) % 0.92;
         this.capSpeed[capSlot] = Math.max(0.08, Math.min(0.55, 86 / pipe.totalLength));
         this.capSeverityCode[capSlot] = severityToCode(ev?.status ?? ent.status);
         this.capAlpha[capSlot] = 1;

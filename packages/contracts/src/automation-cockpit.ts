@@ -695,18 +695,24 @@ export namespace AutomationCockpit {
     .strict()
   export type EmergencyAlert = z.infer<typeof EmergencyAlert>
 
+  export const StreamStatus = z.enum(['snapshot', 'live_stream', 'replay'])
+  export type StreamStatus = z.infer<typeof StreamStatus>
+
   export const CockpitFrame = z
     .object({
       flowDigest: z.string().min(1).max(128),
       runId: z.string().min(1).max(128),
       asOf: z.string().datetime({ offset: true }),
       clockMode: z.enum(['live', 'replay']),
+      tickSeq: z.number().int().min(1).optional(),
+      streamStatus: StreamStatus.optional(),
       entities: z.array(CockpitEntityRow),
       nodeFrames: z.record(NodeFrame),
       edgePayloads: z.record(EdgePayloadFrame),
       centerpieceData: CenterpiecePayload,
       dockData: z.tuple([DockSlotPayload, DockSlotPayload, DockSlotPayload, DockSlotPayload]),
       streamDiagnostics: z.array(StreamDiagnosticItem),
+      popupAlerts: z.array(StreamDiagnosticItem).optional(),
       emergencyAlert: EmergencyAlert.nullable(),
       tickerBadge: z.string().min(1).max(48).optional(),
       tickerItems: z.array(TickerItem).optional(),

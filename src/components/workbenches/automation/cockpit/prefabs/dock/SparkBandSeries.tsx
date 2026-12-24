@@ -84,12 +84,38 @@ export default function SparkBandSeries({
     : null;
 
   const threshY = typeof data.breachThreshold === 'number' ? yOf(data.breachThreshold) : null;
+  const lastIdx = series.length - 1;
+  const lastPt = series[lastIdx];
+  const prevPt = series.length > 1 ? series[lastIdx - 1] : null;
+  const computedDelta =
+    data.deltaLabel ||
+    (prevPt
+      ? (() => {
+          const diff = lastPt.value - prevPt.value;
+          const sign = diff > 0 ? '+' : '';
+          return `${sign}${Math.abs(diff) >= 10 ? diff.toFixed(0) : diff.toFixed(1)}`;
+        })()
+      : undefined);
+  const lastX = xOf(lastIdx);
+  const lastY = yOf(lastPt.value);
+  const lastBreach =
+    typeof data.breachThreshold === 'number' && lastPt.value >= data.breachThreshold;
 
   return (
     <div className="cp-dock-body cp-spark-band">
       <div className="cp-dock-kpi-strip">
-        <strong className="cp-tabular">{data.currentLabel}</strong>
-        {data.deltaLabel && <span className="cp-dock-delta">{data.deltaLabel}</span>}
+        <span className="cp-dock-live-lead">
+          <i className="cp-dock-live-dot" aria-hidden="true" />
+          <strong className="cp-tabular">{data.currentLabel}</strong>
+        </span>
+        {computedDelta && (
+          <span
+            className="cp-dock-delta cp-tabular"
+            data-neg={computedDelta.startsWith('-') ? 'true' : undefined}
+          >
+            {computedDelta}
+          </span>
+        )}
         {data.unit && <em className="cp-dock-unit">{data.unit}</em>}
       </div>
 
@@ -119,14 +145,15 @@ export default function SparkBandSeries({
 
         {/* Confidence / baseline envelope */}
         {bandPoly ? (
-          <polygon points={bandPoly} fill={pal.accentSecondary} fillOpacity="0.14" />
+          <polygon className="cp-svg-smooth" points={bandPoly} fill={pal.accentSecondary} fillOpacity="0.14" />
         ) : (
-          <polygon points={areaPts} fill={`url(#cp-sb-fill-${uid})`} />
+          <polygon className="cp-svg-smooth" points={areaPts} fill={`url(#cp-sb-fill-${uid})`} />
         )}
 
         {/* Baseline polyline */}
         {baselinePts && (
           <polyline
+            className="cp-svg-smooth"
             points={baselinePts}
             fill="none"
             stroke={pal.textMuted}
@@ -182,6 +209,7 @@ export default function SparkBandSeries({
 
         {/* Main series line */}
         <polyline
+          className="cp-svg-smooth"
           points={linePts}
           fill="none"
           stroke={pal.accentPrimary}
@@ -191,12 +219,13 @@ export default function SparkBandSeries({
 
         {/* Points: breaches + selected entity */}
         {series.map((pt, idx) => {
+          if (idx === lastIdx) return null;
           const px = xOf(idx);
           const py = yOf(pt.value);
           const isSel = Boolean(focused && pt.entityKey && pt.entityKey === focused);
           const isBreach =
             typeof data.breachThreshold === 'number' && pt.value >= data.breachThreshold;
-          if (!isSel && !isBreach && series.length > 14 && idx !== series.length - 1) return null;
+          if (!isSel && !isBreach && series.length > 14) return null;
           return (
             <g
               key={`${pt.ts}-${idx}`}
@@ -215,6 +244,7 @@ export default function SparkBandSeries({
                 />
               )}
               <circle
+                className="cp-svg-smooth"
                 cx={px}
                 cy={py}
                 r={isSel ? 3.8 : isBreach ? 3.3 : 2.3}
@@ -225,6 +255,35 @@ export default function SparkBandSeries({
             </g>
           );
         })}
+
+        {/* Glowing pulsing live leading head dot at rightmost latest timestamp */}
+        <g
+          className="cp-live-head"
+          style={{
+            transform: `translate(${lastX.toFixed(1)}px, ${lastY.toFixed(1)}px)`,
+            transition: 'transform 420ms cubic-bezier(0.22, 1, 0.36, 1)',
+            cursor: lastPt.entityKey && onSelectEntity ? 'pointer' : 'default',
+          }}
+          onClick={() => lastPt.entityKey && onSelectEntity?.(lastPt.entityKey)}
+        >
+          <circle
+            className="cp-live-head-ring"
+            cx={0}
+            cy={0}
+            r="6.5"
+            fill="none"
+            stroke={lastBreach ? pal.statusCritical : pal.accentPrimary}
+            strokeWidth="1.4"
+          />
+          <circle
+            cx={0}
+            cy={0}
+            r="3.4"
+            fill={lastBreach ? pal.statusCritical : pal.accentPrimary}
+            stroke={pal.bgSurface}
+            strokeWidth="1.2"
+          />
+        </g>
 
         {/* First & Last axis labels */}
         <text x={padL} y={h - 2} fontSize="7" fill={pal.textMuted} fontFamily="var(--cp-font-mono, monospace)">

@@ -99,6 +99,7 @@ export default function ForceConstellation({
           return (
             <line
               key={`link-${sat.id}`}
+              className="cp-svg-smooth"
               x1={cx}
               y1={cy}
               x2={x}
@@ -119,13 +120,17 @@ export default function ForceConstellation({
             <g
               key={sat.id}
               className="cp-constellation-node"
-              style={{ cursor: onSelectEntity ? 'pointer' : 'default' }}
+              style={{
+                cursor: onSelectEntity ? 'pointer' : 'default',
+                transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
+                transition: reduced ? undefined : 'transform 680ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }}
               onClick={() => onSelectEntity?.(sat.id)}
             >
               {isSel && (
                 <circle
-                  cx={x}
-                  cy={y}
+                  cx={0}
+                  cy={0}
                   r={r + 5}
                   fill="none"
                   stroke={pal.accentPrimary}
@@ -134,23 +139,25 @@ export default function ForceConstellation({
                 />
               )}
               <circle
-                cx={x}
-                cy={y}
+                className="cp-svg-smooth"
+                cx={0}
+                cy={0}
                 r={r}
                 fill={pal.bgElevated}
                 stroke={color}
                 strokeWidth={isSel ? 2.2 : 1.5}
               />
               <circle
-                cx={x}
-                cy={y}
+                className="cp-svg-smooth"
+                cx={0}
+                cy={0}
                 r={Math.max(2, r - 3)}
                 fill={color}
                 fillOpacity={isSel ? 0.22 : 0.12}
               />
               <text
-                x={x}
-                y={y - 1}
+                x={0}
+                y={-1}
                 textAnchor="middle"
                 fontSize="8.2"
                 fontWeight="700"
@@ -160,8 +167,8 @@ export default function ForceConstellation({
                 {sat.label.slice(0, 10)}
               </text>
               <text
-                x={x}
-                y={y + 8.5}
+                x={0}
+                y={8.5}
                 textAnchor="middle"
                 fontSize="7"
                 fill={color}

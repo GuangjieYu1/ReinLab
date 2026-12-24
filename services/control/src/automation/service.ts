@@ -44,6 +44,13 @@ import {
   saveCachedBlueprint,
 } from "./cockpit/compiler";
 import { projectCockpitFrame } from "./cockpit/binding-resolver";
+import {
+  acquireCockpitLiveSession,
+  advanceCockpitLiveTick,
+  releaseCockpitLiveSession,
+  type CockpitLiveSession,
+  type LiveTickResult,
+} from "./cockpit/live-stream";
 
 export type FlowContext = {
   accountId: string;
@@ -2430,4 +2437,65 @@ export async function patchFlowCockpitBlueprintTx(
     kernelHome: options.kernelHome,
   });
   return { blueprint: updated, profile: profiled.profile };
+}
+
+export async function openFlowCockpitStream(
+  db: Database,
+  accountId: string,
+  dossierId: string,
+  query: { entityKey?: string; ver?: string; rev?: string },
+  options: { kernelHome?: string } = {},
+): Promise<{
+  session: CockpitLiveSession;
+  initialTick: LiveTickResult;
+  nextTick: () => Promise<LiveTickResult>;
+  close: () => void;
+}> {
+  const ctx = await db.withAccountSnapshot(accountId, (client) =>
+    loadCockpitContextTx(client, accountId, dossierId, query),
+  );
+  if (ctx.ir.nodes.length === 0) {
+    throw new ApiFailure("FLOW_EMPTY", 422, "空流程无法开启实时驾驶舱流。");
+  }
+  const focusedEntityKey = query.entityKey?.trim() || null;
+  const session = await acquireCockpitLiveSession({
+    accountId,
+    dossierId,
+    title: ctx.title,
+    ir: ctx.ir,
+    flowDigest: ctx.flowDigest,
+    datasets: ctx.datasets,
+    asOf: new Date().toISOString(),
+    kernelHome: options.kernelHome,
+  });
+  const initialTick = await advanceCockpitLiveTick(session, {
+    focusedEntityKey,
+    kernelHome: options.kernelHome,
+  });
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    releaseCockpitLiveSession(session);
+  };
+
+  const nextTick = async (): Promise<LiveTickResult> => {
+    let freshDbDatasets: Record<string, DatasetRecord[]> | undefined;
+    try {
+      const latest = await db.withAccountSnapshot(accountId, (client) =>
+        loadCockpitContextTx(client, accountId, dossierId, query),
+      );
+      freshDbDatasets = latest.datasets;
+    } catch {
+      /* keep evolving existing session datasets if transient DB read fails */
+    }
+    return advanceCockpitLiveTick(session, {
+      focusedEntityKey,
+      freshDbDatasets,
+      kernelHome: options.kernelHome,
+    });
+  };
+
+  return { session, initialTick, nextTick, close };
 }

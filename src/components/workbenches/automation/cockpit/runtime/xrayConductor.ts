@@ -10,8 +10,20 @@ import type { AutomationCockpit } from '../../../../../../packages/contracts/src
 
 export type CockpitClockMode = 'live' | 'replay';
 export type CockpitLod = 'overview' | 'xray' | 'internals';
+export type LiveStreamStatus = 'idle' | 'connecting' | 'live' | 'paused' | 'replay' | 'error';
 
 export const HISTORY_RING_CAPACITY = 60;
+export const POPUP_FEED_CAPACITY = 16;
+export const POPUP_DEDUP_WINDOW_MS = 10_000;
+
+/**
+ * Forward-compatible CockpitFrame shape carrying optional backend SSE stream metadata.
+ */
+export type LiveCockpitFrame = AutomationCockpit.CockpitFrame & {
+  tickSeq?: number;
+  streamStatus?: 'snapshot' | 'live_stream' | 'replay';
+  popupAlerts?: AutomationCockpit.StreamDiagnosticItem[];
+};
 
 export interface ClockStateSnapshot {
   clockMode: CockpitClockMode;
@@ -20,6 +32,23 @@ export interface ClockStateSnapshot {
   canReplay: boolean;
   asOf: string | null;
   runId: string | null;
+}
+
+export interface LiveStreamStateSnapshot {
+  streamStatus: LiveStreamStatus;
+  tickSeq: number;
+  historyCount: number;
+}
+
+export type PopupAlertItem = AutomationCockpit.StreamDiagnosticItem & {
+  popSeq: number;
+  poppedAt: string;
+  isNew: boolean;
+};
+
+export interface PopupFeedSnapshot {
+  items: readonly PopupAlertItem[];
+  latestSeq: number;
 }
 
 export interface NodeXRaySnapshot {
@@ -32,7 +61,7 @@ export interface NodeXRaySnapshot {
 }
 
 export interface HydroConductorSignal {
-  frame: AutomationCockpit.CockpitFrame | null;
+  frame: LiveCockpitFrame | null;
   selectedEntityKey: string | null;
   hoveredNodeId: string | null;
   clockMode: CockpitClockMode;
@@ -55,6 +84,19 @@ export interface CanvasRenderStats {
 type Listener = () => void;
 type HydroListener = (signal: HydroConductorSignal) => void;
 type ExciteListener = (ev: NodeExciteEvent) => void;
+
+const ALERT_SIGNAL_RE =
+  /sentinel|breach|alert|critical|anomaly|drop|warn|escalat|越限|告警|异常|预警|旁路|丢弃|裁剪/i;
+
+function isRealAlertDiagnostic(item: AutomationCockpit.StreamDiagnosticItem): boolean {
+  const sev = item.severity as string;
+  if (sev === 'warn' || sev === 'critical') return true;
+  return ALERT_SIGNAL_RE.test(`${item.title} ${item.detail}`);
+}
+
+function popupDedupKey(item: AutomationCockpit.StreamDiagnosticItem): string {
+  return `${item.nodeId}|${item.entityKey ?? ''}|${item.title}`;
+}
 
 // ── 3-Level Semantic Zoom Hysteresis Helper ────────────────────────────────
 const ZOOM_MIN = 0.55;
@@ -105,12 +147,12 @@ export function defaultZoomForLod(lod: CockpitLod): number {
  *
  * Uses topic-scoped subscriptions and referentially cached snapshots so React 19
  * `useSyncExternalStore` hooks re-render ONLY the affected slices (e.g. clicking
- * an entity row updates subscribed nodes/dock without re-rendering the Canvas
- * stage or static SVG pipe shell).
+ * an entity row or receiving live SSE frames updates subscribed nodes/dock/popups
+ * without re-rendering the Canvas stage or static SVG pipe shell).
  */
 export class XRayConductor {
-  private liveFrame: AutomationCockpit.CockpitFrame | null = null;
-  private historyFrames: AutomationCockpit.CockpitFrame[] = [];
+  private liveFrame: LiveCockpitFrame | null = null;
+  private historyFrames: LiveCockpitFrame[] = [];
   private clockMode: CockpitClockMode = 'live';
   private replayIndex = 0;
   private selectedEntityKey: string | null = null;
@@ -118,12 +160,21 @@ export class XRayConductor {
   private lod: CockpitLod = 'xray';
   private zoomScale = 1.0;
 
+  // Live SSE stream state & event-driven anomaly/warning pop-up feed
+  private streamStatus: LiveStreamStatus = 'idle';
+  private tickSeq = 0;
+  private popupFeed: PopupAlertItem[] = [];
+  private popupSeqCounter = 0;
+  private readonly popupDedupTimes = new Map<string, number>();
+
   // Topic-scoped React subscriber sets
   private readonly frameListeners = new Set<Listener>();
   private readonly entityListeners = new Set<Listener>();
   private readonly hoverListeners = new Set<Listener>();
   private readonly lodListeners = new Set<Listener>();
   private readonly clockListeners = new Set<Listener>();
+  private readonly liveStreamListeners = new Set<Listener>();
+  private readonly popupListeners = new Set<Listener>();
   private readonly nodeListeners = new Map<string, Set<Listener>>();
 
   // Non-React imperative listeners (Canvas 2D Hydro Kernel, DOM excitation pulses)
@@ -132,6 +183,8 @@ export class XRayConductor {
 
   // Cached referentially stable snapshots for useSyncExternalStore
   private clockSnapshot: ClockStateSnapshot;
+  private liveStreamSnapshot: LiveStreamStateSnapshot;
+  private popupFeedSnapshot: PopupFeedSnapshot;
   private readonly nodeSnapshots = new Map<string, NodeXRaySnapshot>();
 
   // Steady-state Canvas React render telemetry (must remain 0 renders/sec at steady state)
@@ -141,7 +194,7 @@ export class XRayConductor {
   constructor(initial?: {
     lod?: CockpitLod;
     selectedEntityKey?: string | null;
-    frame?: AutomationCockpit.CockpitFrame | null;
+    frame?: LiveCockpitFrame | null;
   }) {
     if (initial?.lod) {
       this.lod = initial.lod;
@@ -151,6 +204,8 @@ export class XRayConductor {
       this.selectedEntityKey = initial.selectedEntityKey;
     }
     this.clockSnapshot = this.buildClockSnapshot();
+    this.liveStreamSnapshot = this.buildLiveStreamSnapshot();
+    this.popupFeedSnapshot = { items: [], latestSeq: 0 };
     if (initial?.frame) {
       this.pushFrame(initial.frame);
     }
@@ -158,7 +213,7 @@ export class XRayConductor {
 
   // ── Read APIs ───────────────────────────────────────────────────────────
 
-  public getActiveFrame(): AutomationCockpit.CockpitFrame | null {
+  public getActiveFrame(): LiveCockpitFrame | null {
     if (this.clockMode === 'replay' && this.historyFrames.length > 0) {
       const idx = Math.max(0, Math.min(this.historyFrames.length - 1, this.replayIndex));
       return this.historyFrames[idx] ?? this.liveFrame;
@@ -166,16 +221,24 @@ export class XRayConductor {
     return this.liveFrame;
   }
 
-  public getLiveFrame(): AutomationCockpit.CockpitFrame | null {
+  public getLiveFrame(): LiveCockpitFrame | null {
     return this.liveFrame;
   }
 
-  public getHistoryFrames(): readonly AutomationCockpit.CockpitFrame[] {
+  public getHistoryFrames(): readonly LiveCockpitFrame[] {
     return this.historyFrames;
   }
 
   public getClockState(): ClockStateSnapshot {
     return this.clockSnapshot;
+  }
+
+  public getLiveStreamState(): LiveStreamStateSnapshot {
+    return this.liveStreamSnapshot;
+  }
+
+  public getPopupFeed(): PopupFeedSnapshot {
+    return this.popupFeedSnapshot;
   }
 
   public getSelectedEntity(): string | null {
@@ -247,28 +310,39 @@ export class XRayConductor {
 
   // ── Mutation APIs ───────────────────────────────────────────────────────
 
+  public setStreamStatus(status: LiveStreamStatus): void {
+    if (this.streamStatus === status) return;
+    this.streamStatus = status;
+    this.refreshLiveStreamSnapshotAndNotify();
+  }
+
   /**
-   * Pushes a fresh telemetry snapshot into the live slot and 60-frame replay ring buffer.
-   * Automatically selects the first entity if none is selected (or the previously selected
-   * entity no longer exists in a newly switched flow).
+   * Pushes a one-shot telemetry snapshot (e.g. initial `/cockpit/frame` fetch)
+   * into the live slot and 60-frame replay ring buffer.
    */
-  public pushFrame(frame: AutomationCockpit.CockpitFrame): void {
+  public pushFrame(frame: LiveCockpitFrame): void {
     const prevFlowDigest = this.liveFrame?.flowDigest;
+    const switchedFlow = Boolean(prevFlowDigest && prevFlowDigest !== frame.flowDigest);
     const prevActive = this.getActiveFrame();
     this.liveFrame = frame;
 
-    // Reset ring buffer if switched to a different flow topology
-    if (prevFlowDigest && prevFlowDigest !== frame.flowDigest) {
+    if (switchedFlow) {
       this.historyFrames = [frame];
       this.clockMode = 'live';
       this.replayIndex = 0;
+      this.tickSeq = typeof frame.tickSeq === 'number' && frame.tickSeq > 0 ? frame.tickSeq : 0;
+      this.resetPopupsInternal();
     } else {
+      if (typeof frame.tickSeq === 'number' && frame.tickSeq > this.tickSeq) {
+        this.tickSeq = frame.tickSeq;
+      }
       const last = this.historyFrames[this.historyFrames.length - 1];
       const isDuplicate =
         last &&
         last.runId === frame.runId &&
         last.asOf === frame.asOf &&
-        last.flowDigest === frame.flowDigest;
+        last.flowDigest === frame.flowDigest &&
+        last.tickSeq === frame.tickSeq;
       if (isDuplicate) {
         this.historyFrames[this.historyFrames.length - 1] = frame;
       } else {
@@ -284,25 +358,17 @@ export class XRayConductor {
       }
     }
 
-    // Keep selectedEntityKey valid when switching flows or bootstrapping
-    let entityChanged = false;
-    if (frame.entities.length > 0) {
-      const stillPresent =
-        this.selectedEntityKey !== null &&
-        frame.entities.some((e) => e.entityKey === this.selectedEntityKey);
-      if (!stillPresent) {
-        this.selectedEntityKey = frame.entities[0].entityKey;
-        entityChanged = true;
-      }
-    } else if (this.selectedEntityKey !== null && prevFlowDigest !== frame.flowDigest) {
-      this.selectedEntityKey = null;
-      entityChanged = true;
+    // Seed real alert popups if snapshot carried explicit popupAlerts and feed is currently empty
+    if (Array.isArray(frame.popupAlerts) && frame.popupAlerts.length > 0 && this.popupFeed.length === 0) {
+      this.seedPopups(frame.popupAlerts);
     }
 
+    const entityChanged = this.reconcileSelectedEntity(frame, switchedFlow);
     const nextActive = this.getActiveFrame();
     const activeChanged = nextActive !== prevActive;
 
     this.refreshClockSnapshotAndNotify();
+    this.refreshLiveStreamSnapshotAndNotify();
     if (entityChanged) {
       this.emitListeners(this.entityListeners);
     }
@@ -315,6 +381,124 @@ export class XRayConductor {
     this.emitHydro();
   }
 
+  /**
+   * Pushes a live backend SSE tick frame into the 60-frame history ring buffer.
+   * - Updates `tickSeq`, `streamStatus`, `frame` subscribers, and imperative `hydro`
+   *   subscribers (0 extra React renders of `<canvas>`).
+   * - Prepends ONLY real `frame.popupAlerts` (deduplicating identical `(nodeId, entityKey, title)`
+   *   within 10s so calm ticks never spam the pop-up feed).
+   * - While `clockMode === 'replay'`, buffers the frame into history without hijacking `replayIndex`!
+   */
+  public pushLiveFrame(frame: LiveCockpitFrame): void {
+    const prevFlowDigest = this.liveFrame?.flowDigest;
+    const switchedFlow = Boolean(prevFlowDigest && prevFlowDigest !== frame.flowDigest);
+    const prevActive = this.getActiveFrame();
+    this.liveFrame = frame;
+
+    if (switchedFlow) {
+      this.historyFrames = [frame];
+      this.clockMode = 'live';
+      this.replayIndex = 0;
+      this.tickSeq =
+        typeof frame.tickSeq === 'number' && frame.tickSeq > 0 ? frame.tickSeq : 1;
+      this.resetPopupsInternal();
+    } else {
+      this.tickSeq =
+        typeof frame.tickSeq === 'number' && frame.tickSeq > 0
+          ? Math.max(this.tickSeq, frame.tickSeq)
+          : this.tickSeq + 1;
+
+      const last = this.historyFrames[this.historyFrames.length - 1];
+      const isDuplicate =
+        last &&
+        last.flowDigest === frame.flowDigest &&
+        last.runId === frame.runId &&
+        last.asOf === frame.asOf &&
+        last.tickSeq !== undefined &&
+        frame.tickSeq !== undefined &&
+        last.tickSeq === frame.tickSeq;
+
+      if (isDuplicate) {
+        this.historyFrames[this.historyFrames.length - 1] = frame;
+      } else {
+        this.historyFrames.push(frame);
+        if (this.historyFrames.length > HISTORY_RING_CAPACITY) {
+          const overflow = this.historyFrames.length - HISTORY_RING_CAPACITY;
+          this.historyFrames.splice(0, overflow);
+          this.replayIndex = Math.max(0, this.replayIndex - overflow);
+        }
+      }
+
+      // Only advance replayIndex when in live mode — never hijack user's replay cursor!
+      if (this.clockMode === 'live') {
+        this.replayIndex = Math.max(0, this.historyFrames.length - 1);
+      }
+    }
+
+    if (this.clockMode === 'live' && this.streamStatus !== 'paused') {
+      this.streamStatus = 'live';
+    }
+
+    // Event-driven anomaly / warning pop-ups: ingest ONLY when frame.popupAlerts is non-empty
+    if (Array.isArray(frame.popupAlerts) && frame.popupAlerts.length > 0) {
+      this.ingestLivePopups(frame.popupAlerts, frame.asOf);
+    }
+
+    const entityChanged = this.reconcileSelectedEntity(frame, switchedFlow);
+    const nextActive = this.getActiveFrame();
+    const activeChanged = nextActive !== prevActive;
+
+    this.refreshClockSnapshotAndNotify();
+    this.refreshLiveStreamSnapshotAndNotify();
+    if (entityChanged) {
+      this.emitListeners(this.entityListeners);
+    }
+    if (activeChanged || entityChanged) {
+      this.refreshAllNodeSnapshotsAndNotify();
+    }
+    if (activeChanged) {
+      this.emitListeners(this.frameListeners);
+    }
+    // Always notify imperative HydroCanvasEngine when live view changed (zero React canvas renders)
+    if (activeChanged || entityChanged) {
+      this.emitHydro();
+    }
+  }
+
+  /**
+   * Seeds the pop-up alert feed on initial snapshot load, keeping ONLY real
+   * anomaly / warning / critical / sentinel items.
+   */
+  public seedPopups(items: readonly AutomationCockpit.StreamDiagnosticItem[]): void {
+    const filtered = items.filter(isRealAlertDiagnostic);
+    const nowMs = Date.now();
+    const seen = new Set<string>();
+    const seeded: PopupAlertItem[] = [];
+
+    for (let i = 0; i < filtered.length && seeded.length < POPUP_FEED_CAPACITY; i++) {
+      const item = filtered[i];
+      const key = popupDedupKey(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.popupDedupTimes.set(key, nowMs);
+      this.popupSeqCounter += 1;
+      seeded.push({
+        ...item,
+        popSeq: this.popupSeqCounter,
+        poppedAt: item.ts || new Date(nowMs).toISOString(),
+        isNew: i === 0,
+      });
+    }
+
+    this.popupFeed = seeded;
+    this.refreshPopupSnapshotAndNotify();
+  }
+
+  public clearPopups(): void {
+    if (this.popupFeed.length === 0 && this.popupDedupTimes.size === 0) return;
+    this.resetPopupsInternal();
+  }
+
   public clear(): void {
     this.liveFrame = null;
     this.historyFrames = [];
@@ -322,7 +506,11 @@ export class XRayConductor {
     this.replayIndex = 0;
     this.selectedEntityKey = null;
     this.hoveredNodeId = null;
+    this.streamStatus = 'idle';
+    this.tickSeq = 0;
+    this.resetPopupsInternal();
     this.refreshClockSnapshotAndNotify();
+    this.refreshLiveStreamSnapshotAndNotify();
     this.refreshAllNodeSnapshotsAndNotify();
     this.emitListeners(this.entityListeners);
     this.emitListeners(this.hoverListeners);
@@ -390,6 +578,7 @@ export class XRayConductor {
       this.replayIndex = Math.max(0, Math.min(this.historyFrames.length - 1, this.replayIndex));
     }
     this.refreshClockSnapshotAndNotify();
+    this.refreshLiveStreamSnapshotAndNotify();
     if (this.getActiveFrame() !== prevActive) {
       this.refreshAllNodeSnapshotsAndNotify();
       this.emitListeners(this.frameListeners);
@@ -406,6 +595,7 @@ export class XRayConductor {
     this.clockMode = 'replay';
     this.replayIndex = clamped;
     this.refreshClockSnapshotAndNotify();
+    this.refreshLiveStreamSnapshotAndNotify();
     if (this.getActiveFrame() !== prevActive) {
       this.refreshAllNodeSnapshotsAndNotify();
       this.emitListeners(this.frameListeners);
@@ -470,6 +660,20 @@ export class XRayConductor {
     };
   };
 
+  public subscribeLiveStream = (listener: Listener): (() => void) => {
+    this.liveStreamListeners.add(listener);
+    return () => {
+      this.liveStreamListeners.delete(listener);
+    };
+  };
+
+  public subscribePopupFeed = (listener: Listener): (() => void) => {
+    this.popupListeners.add(listener);
+    return () => {
+      this.popupListeners.delete(listener);
+    };
+  };
+
   public subscribeNode = (nodeId: string, listener: Listener): (() => void) => {
     let set = this.nodeListeners.get(nodeId);
     if (!set) {
@@ -500,7 +704,75 @@ export class XRayConductor {
     };
   };
 
-  // ── Internal Snapshot Helpers ───────────────────────────────────────────
+  // ── Internal Snapshot & Dedup Helpers ───────────────────────────────────
+
+  private reconcileSelectedEntity(frame: LiveCockpitFrame, switchedFlow: boolean): boolean {
+    if (frame.entities.length > 0) {
+      const stillPresent =
+        this.selectedEntityKey !== null &&
+        frame.entities.some((e) => e.entityKey === this.selectedEntityKey);
+      if (!stillPresent) {
+        this.selectedEntityKey = frame.entities[0].entityKey;
+        return true;
+      }
+    } else if (this.selectedEntityKey !== null && switchedFlow) {
+      this.selectedEntityKey = null;
+      return true;
+    }
+    return false;
+  }
+
+  private ingestLivePopups(
+    alerts: readonly AutomationCockpit.StreamDiagnosticItem[],
+    frameAsOf?: string,
+  ): void {
+    const nowMs = Date.now();
+    // Prune expired dedup keys
+    for (const [k, ts] of this.popupDedupTimes) {
+      if (nowMs - ts > POPUP_DEDUP_WINDOW_MS) {
+        this.popupDedupTimes.delete(k);
+      }
+    }
+
+    const incoming: PopupAlertItem[] = [];
+    for (let i = 0; i < alerts.length; i++) {
+      const item = alerts[i];
+      const key = popupDedupKey(item);
+      const lastSeen = this.popupDedupTimes.get(key);
+      if (lastSeen !== undefined && nowMs - lastSeen < POPUP_DEDUP_WINDOW_MS) {
+        continue;
+      }
+      this.popupDedupTimes.set(key, nowMs);
+      this.popupSeqCounter += 1;
+      incoming.push({
+        ...item,
+        popSeq: this.popupSeqCounter,
+        poppedAt: item.ts || frameAsOf || new Date(nowMs).toISOString(),
+        isNew: true,
+      });
+    }
+
+    if (incoming.length === 0) return;
+
+    const agedExisting = this.popupFeed.map((p) => (p.isNew ? { ...p, isNew: false } : p));
+    this.popupFeed = [...incoming, ...agedExisting].slice(0, POPUP_FEED_CAPACITY);
+    this.refreshPopupSnapshotAndNotify();
+  }
+
+  private resetPopupsInternal(): void {
+    this.popupFeed = [];
+    this.popupDedupTimes.clear();
+    this.refreshPopupSnapshotAndNotify();
+  }
+
+  private refreshPopupSnapshotAndNotify(): void {
+    const latestSeq = this.popupFeed.length > 0 ? this.popupFeed[0].popSeq : 0;
+    this.popupFeedSnapshot = {
+      items: this.popupFeed,
+      latestSeq,
+    };
+    this.emitListeners(this.popupListeners);
+  }
 
   private buildClockSnapshot(): ClockStateSnapshot {
     const active = this.getActiveFrame();
@@ -528,6 +800,30 @@ export class XRayConductor {
     }
     this.clockSnapshot = next;
     this.emitListeners(this.clockListeners);
+  }
+
+  private buildLiveStreamSnapshot(): LiveStreamStateSnapshot {
+    const effectiveStatus: LiveStreamStatus =
+      this.clockMode === 'replay' ? 'replay' : this.streamStatus;
+    return {
+      streamStatus: effectiveStatus,
+      tickSeq: this.tickSeq,
+      historyCount: this.historyFrames.length,
+    };
+  }
+
+  private refreshLiveStreamSnapshotAndNotify(): void {
+    const next = this.buildLiveStreamSnapshot();
+    const prev = this.liveStreamSnapshot;
+    if (
+      prev.streamStatus === next.streamStatus &&
+      prev.tickSeq === next.tickSeq &&
+      prev.historyCount === next.historyCount
+    ) {
+      return;
+    }
+    this.liveStreamSnapshot = next;
+    this.emitListeners(this.liveStreamListeners);
   }
 
   private buildNodeSnapshot(nodeId: string): NodeXRaySnapshot {
@@ -613,7 +909,7 @@ export function XRayConductorProvider({
 export function useCreateXRayConductor(initial?: {
   lod?: CockpitLod;
   selectedEntityKey?: string | null;
-  frame?: AutomationCockpit.CockpitFrame | null;
+  frame?: LiveCockpitFrame | null;
 }): XRayConductor {
   const ref = useRef<XRayConductor | null>(null);
   if (!ref.current) {
@@ -667,9 +963,27 @@ export function useClockState(explicit?: XRayConductor): ClockStateSnapshot {
   );
 }
 
+export function useLiveStreamState(explicit?: XRayConductor): LiveStreamStateSnapshot {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribeLiveStream,
+    () => conductor.getLiveStreamState(),
+    () => conductor.getLiveStreamState(),
+  );
+}
+
+export function usePopupFeed(explicit?: XRayConductor): PopupFeedSnapshot {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribePopupFeed,
+    () => conductor.getPopupFeed(),
+    () => conductor.getPopupFeed(),
+  );
+}
+
 export function useCockpitFrame(
   explicit?: XRayConductor,
-): AutomationCockpit.CockpitFrame | null {
+): LiveCockpitFrame | null {
   const conductor = useXRayConductor(explicit);
   return useSyncExternalStore(
     conductor.subscribeFrame,
