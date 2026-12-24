@@ -730,7 +730,8 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
         }
       }
     };
-    const chunk = 10;
+    // chunk = 9 divides MB.steps (180) evenly AND aligns exactly with the center crossing at j = 45 (t = π/2).
+    const chunk = 9;
     const draw = (now: number) => {
       // 切换工作台 / StrictMode 重挂载时 ref 可能已经卸下：这一帧直接跳过，别对 null 设属性。
       if (!back.current || !front.current) { frame = requestAnimationFrame(draw); return; }
@@ -743,9 +744,10 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
       const t = still ? 99 : (now - start) / 1000, dt = last < 0 ? 0 : Math.min(.05, (now - last) / 1000); last = now;
       if (ratio !== 1) { ratio = 1; for (const c of [a.canvas, b.canvas]) { c.width = 1920; c.height = 1080; } }
       // Opening: the ring gives way to a small black square, which leads a
-      // heavy stroke round the ∞ (the flat mark); the mark then greys out as
-      // the strand ribbon sweeps along it, widens and twists into 3D.
-      const morph = 1, width = MB.logo + (MB.width - MB.logo) * ease3((t - 2.25) / .85), twist = ease3((t - 2.35) / 1.05);
+      // heavy stroke cleanly around the closed ∞; the mark then greys out as
+      // the woven Möbius ribbon (always half-twisted so the j=0/180 seam never
+      // tears open) sweeps cleanly around it and widens into 3D.
+      const morph = 1, width = MB.logo + (MB.width - MB.logo) * ease3((t - 2.25) / .85), twist = 1;
       const sweep = still ? 1 : ease3((t - 1.85) / 1.05);
       build(morph, width, twist);
       // Camera: rest on the ring, then fly to the chosen section; parallax from the pointer.
@@ -772,18 +774,18 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
       // occlude each other where the figure eight crosses.
       const pieces: { j: number; depth: number }[] = [];
       for (let j = 0; j < MB.steps; j += chunk) {
-        const mid = Math.min(MB.steps, j + chunk / 2), centre = (MB.strands >> 1) * count + mid;
+        const mid = Math.min(MB.steps, j + (chunk >> 1)), centre = (MB.strands >> 1) * count + mid;
         pieces.push({ j, depth: projected[centre * 3 + 2] });
       }
       pieces.sort((x, y) => y.depth - x.depth);
       for (const c of [a, b]) { c.setTransform(ratio, 0, 0, ratio, 0, 0); c.clearRect(0, 0, 1920, 1080); c.lineCap = 'round'; c.lineJoin = 'round'; }
       const focus = view.dist, appear = 1 - q;
       if (!still && t < 2.6) {
-        // The flat mark: square head, heavy stroke, cross bar; greys out under the ribbon.
+        // The flat mark: square head, full closed ∞ loop, cross bar; greys out under the ribbon.
         const draw = ease3((t - .78) / .82), fade = t < 1.9 ? 1 : Math.max(0, 1 - (t - 1.9) / .7);
         const tone = Math.round(29 + (196 - 29) * Math.min(1, Math.max(0, (t - 1.75) / .5)));
         const ink = (alpha: number) => `rgba(${tone},${tone + 4},${tone - 3},${(alpha * fade).toFixed(3)})`;
-        const span = Math.PI * 2 - .62, start = Math.PI / 2;
+        const span = Math.PI * 2, start = Math.PI / 2;
         const at = (u: number) => project(mbCentre(u, 1), view);
         if (t >= .32 && t < .8) {
           const k2 = ease3((t - .32) / .46), c = at(start), size = MB.logo * k2;
@@ -791,10 +793,12 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
         }
         if (draw > 0) {
           const head = start + span * draw;
-          b.lineCap = 'butt'; b.lineJoin = 'round'; b.strokeStyle = ink(1); b.lineWidth = MB.logo * at(start).scale;
+          b.lineCap = draw >= .999 ? 'round' : 'butt'; b.lineJoin = 'round'; b.strokeStyle = ink(1); b.lineWidth = MB.logo * at(start).scale;
           b.beginPath();
           for (let u = start; u <= head; u += .015) { const r = at(u); if (u === start) b.moveTo(r.x, r.y); else b.lineTo(r.x, r.y); }
-          const h = at(head); b.lineTo(h.x, h.y); b.stroke();
+          const h = at(head); b.lineTo(h.x, h.y);
+          if (draw >= .999) b.closePath();
+          b.stroke();
           if (draw > .48) {
             const c = at(start), len = 74 * Math.min(1, (draw - .48) / .2);
             b.lineWidth = MB.logo * .62; b.beginPath(); b.moveTo(c.x - len * .55, c.y + len * .55); b.lineTo(c.x + len * .55, c.y - len * .55); b.stroke();
@@ -810,29 +814,34 @@ function MobiusScene({ selected, phase, reduced, logoDelay, pick, enter }: Scene
           b.lineCap = 'round';
         }
       }
-      const pulse = (t * .5) % 1, end = (j: number) => Math.min(MB.steps, j + chunk);
+      const pulse = (t * .5) % 1, limit = sweep < 1 ? Math.round(sweep * MB.steps) : MB.steps;
       for (const { j, depth } of pieces) {
-        const mid = Math.min(MB.steps, j + chunk / 2);
-        // During the opening the ribbon sweeps in along the mark, from the crossing.
-        if (sweep < 1 && ((mid / MB.steps * Math.PI * 2 - Math.PI / 2 + Math.PI * 4) % (Math.PI * 2)) / (Math.PI * 2) > sweep) continue;
+        const pieceEnd = Math.min(MB.steps, j + chunk);
+        // During the opening the ribbon sweeps smoothly around from the crossing at j = 45 (t = π/2) and closes back onto j = 45.
+        const relStart = ((j - 45) % MB.steps + MB.steps) % MB.steps;
+        if (sweep < 1 && relStart >= limit) continue;
+        const segEnd = sweep < 1 ? Math.min(pieceEnd, j + Math.max(1, limit - relStart)) : pieceEnd;
+        const mid = (j + segEnd) >> 1;
         const ctx = depth > focus + 330 ? a : b, fog = Math.max(.35, Math.min(1, 1.4 - (depth - focus) / 1300));
         if (width > 8 && q < .2) {
           // Paper fill between the two edge strands.
           const light = shade[(MB.strands >> 1) * count + mid], tone = Math.round(198 + 54 * light);
           ctx.fillStyle = ctx.strokeStyle = `rgba(${tone},${tone - 1},${tone - 8},${appear.toFixed(3)})`; ctx.lineWidth = 1;
           ctx.beginPath();
-          for (let s2 = j; s2 <= end(j); s2++) { const o = s2 * 3; if (s2 === j) ctx.moveTo(projected[o], projected[o + 1]); else ctx.lineTo(projected[o], projected[o + 1]); }
-          for (let s2 = end(j); s2 >= j; s2--) { const o = ((MB.strands - 1) * count + s2) * 3; ctx.lineTo(projected[o], projected[o + 1]); }
+          for (let s2 = j; s2 <= segEnd; s2++) { const o = s2 * 3; if (s2 === j) ctx.moveTo(projected[o], projected[o + 1]); else ctx.lineTo(projected[o], projected[o + 1]); }
+          for (let s2 = segEnd; s2 >= j; s2--) { const o = ((MB.strands - 1) * count + s2) * 3; ctx.lineTo(projected[o], projected[o + 1]); }
           ctx.closePath(); ctx.fill(); ctx.stroke();
         }
         const along = mid / MB.steps, glow = Math.max(0, 1 - Math.abs(((along - pulse + 1.5) % 1) - .5) * 12);
         for (let i = 0; i < MB.strands; i++) {
-          const edge = i === 0 || i === MB.strands - 1, light = shade[i * count + mid];
+          // Symmetric strand index ensures every strand matches its mirror across the half-twisted j = 0 / MB.steps Möbius seam.
+          const sym = Math.min(i, MB.strands - 1 - i);
+          const edge = sym === 0, light = shade[i * count + mid];
           if (edge) { ctx.strokeStyle = `rgba(29,33,26,${(.9 * fog * appear).toFixed(3)})`; ctx.lineWidth = 1.6; }
-          else if (glow > .04 && i % 6 === 3) { ctx.strokeStyle = `rgba(166,139,88,${(glow * .9 * appear).toFixed(3)})`; ctx.lineWidth = 1.1; }
-          else { const tone = Math.round(48 + 150 * light); ctx.strokeStyle = `rgba(${tone},${tone + 3},${tone - 8},${((i % 3 ? .5 : .85) * fog * appear).toFixed(3)})`; ctx.lineWidth = i % 3 ? .6 : .85; }
+          else if (glow > .04 && sym % 6 === 3) { ctx.strokeStyle = `rgba(166,139,88,${(glow * .9 * appear).toFixed(3)})`; ctx.lineWidth = 1.1; }
+          else { const tone = Math.round(48 + 150 * light); ctx.strokeStyle = `rgba(${tone},${tone + 3},${tone - 8},${((sym % 3 ? .5 : .85) * fog * appear).toFixed(3)})`; ctx.lineWidth = sym % 3 ? .6 : .85; }
           ctx.beginPath();
-          for (let s2 = j; s2 <= end(j); s2++) { const o = (i * count + s2) * 3; if (s2 === j) ctx.moveTo(projected[o], projected[o + 1]); else ctx.lineTo(projected[o], projected[o + 1]); }
+          for (let s2 = j; s2 <= segEnd; s2++) { const o = (i * count + s2) * 3; if (s2 === j) ctx.moveTo(projected[o], projected[o + 1]); else ctx.lineTo(projected[o], projected[o + 1]); }
           ctx.stroke();
         }
       }

@@ -429,8 +429,9 @@
 .ap3-orbit-line { border:1.5px solid #1d211a55; }
 .ap3-index { background:var(--gold); box-shadow:0 0 0 7px #a68b5840; }
 .ap3-sat { background:#f6f4ee; border:1.5px solid #1d211a; box-shadow:0 14px 28px #1d211a22; opacity:.85; }
-.ap3-sat[data-current="true"] { background:#1d211a; border-color:var(--gold); opacity:1; }
-.ap3-sat[data-current="true"] .ceremony-emblem { filter:invert(1) brightness(1.08); }
+.ap3-sat[data-current="true"] { background:#fbfbf9; border:2px solid var(--gold); opacity:1;
+  box-shadow:0 0 0 4px color-mix(in srgb, var(--gold) 22%, transparent), 0 18px 34px #14121348; }
+.ap3-sat[data-current="true"] .ceremony-emblem { filter:none; }
 .ap3-sat > .ap3-label { display:flex; gap:6px; align-items:baseline; color:#2f3826; font-size:13px; letter-spacing:.06em; }
 .ap3-sat > .ap3-label b { padding:2px 6px; background:#1d211a; color:#f4f1e8; font-family:'DM Sans',sans-serif; font-weight:800; font-size:14px; }
 .ap3-sat[data-current="true"] > .ap3-label b { background:var(--gold); }
