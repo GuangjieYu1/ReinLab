@@ -130,6 +130,26 @@ function pickLatestRowPerEntity(
   return byEntity;
 }
 
+function compactCapsuleLabel(label: string, maxChars = 8): string {
+  const clean = label.trim();
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
+function friendlyTapSummary(tap: Automation.Tap, hostNode?: Automation.NodeSpec): string {
+  const lower = tap.id.toLowerCase();
+  if (lower.includes("baidu")) return "百度热榜冷存";
+  if (lower.includes("bili")) return "B站互动快照";
+  if (lower.includes("hn")) return "HN原帖冷存";
+  if (lower.includes("arxiv")) return "论文原文冷存";
+  if (tap.at === "rejected_rows") return "过滤分流冷存";
+  if (tap.at === "pre_aggregate") return "聚合前明细快照";
+  if (tap.at === "pre_overwrite") return "改写前证据快照";
+  if (hostNode?.title) return `${compactCapsuleLabel(hostNode.title, 7)}快照`;
+  return "原始证据旁路";
+}
+
 function friendlyEntityLabel(
   entityKey: string,
   labelMap: Map<string, string>,
@@ -380,7 +400,33 @@ function buildForceConstellationData(input: {
   }
 
   const maxScore = Math.max(1, ...entities.map((e) => Math.abs(e.score ?? 1)));
-  const satellites: AutomationCockpit.ForceConstellationSatellite[] = entities.slice(0, 18).map((e) => {
+  // Sort by weight/impact descending and cap strictly at top 7 satellites (avoiding label hairballs)
+  const rankedEntities = [...entities].sort((a, b) => {
+    const scoreDiff = Math.abs(b.score ?? 0) - Math.abs(a.score ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return a.entityKey.localeCompare(b.entityKey);
+  });
+  const topEntities: AutomationCockpit.CockpitEntityRow[] = [];
+  const pickedKeys = new Set<string>();
+  // Guarantee top representative from each active platform if <= 3 platforms exist, then fill to 7 by weight
+  const seenPlatforms = new Set<string>();
+  for (const e of rankedEntities) {
+    const plat = (e.cells.platform ? String(e.cells.platform) : e.sublabel) ?? "";
+    if (plat && !seenPlatforms.has(plat) && topEntities.length < 3) {
+      seenPlatforms.add(plat);
+      topEntities.push(e);
+      pickedKeys.add(e.entityKey);
+    }
+  }
+  for (const e of rankedEntities) {
+    if (topEntities.length >= 7) break;
+    if (pickedKeys.has(e.entityKey)) continue;
+    topEntities.push(e);
+    pickedKeys.add(e.entityKey);
+  }
+  topEntities.sort((a, b) => Math.abs(b.score ?? 0) - Math.abs(a.score ?? 0));
+
+  const satellites: AutomationCockpit.ForceConstellationSatellite[] = topEntities.map((e) => {
     const score = e.score ?? 1;
     const normWeight = Math.min(1, Math.max(0.18, Math.abs(score) / maxScore));
     const platforms = platformsByTopic.get(e.entityKey);
@@ -1096,6 +1142,35 @@ export function projectCockpitFrame(input: {
     };
   }
 
+  // Expose friendly Side-Tap vault frames (`tap:<tapId>`) so FlowNodeCard renders readable Chinese summaries
+  for (const tap of ir.taps) {
+    const tapNodeId = `tap:${tap.id}`;
+    const hostNode = ir.nodes.find((n) => n.id === tap.nodeId);
+    const hostFrame = nodeFrames[tap.nodeId];
+    const capture = engineResult.tapCaptures.find((c) => c.tapId === tap.id);
+    const capturedRows = capture?.rows.length ?? hostFrame?.outRows ?? 0;
+    const summary = friendlyTapSummary(tap, hostNode);
+    nodeFrames[tapNodeId] = {
+      nodeId: tapNodeId,
+      health: capturedRows > 0 ? "ok" : "idle",
+      heroValue: `${capturedRows}`,
+      heroSub: `${tap.ttlDays}d 冷存`,
+      inRows: capturedRows,
+      outRows: capturedRows,
+      sparkline: hostFrame?.sparkline.slice(-8) ?? [],
+      entityValues: hostFrame?.entityValues ?? {},
+      internals: {
+        kind: "side_tap",
+        summary,
+        exprPreview: `TAP(${tap.nodeId} · ${tap.columns.slice(0, 3).join(", ")})`,
+        sampleKv: [
+          { k: "载体", v: summary },
+          { k: "保留", v: `${tap.ttlDays} 天 · ${capturedRows} 行` },
+        ],
+      },
+    };
+  }
+
   // ── 3. EdgePayloads ─────────────────────────────────────────────────────
   const labelByEntityKey = new Map(entities.map((e) => [e.entityKey, e.label]));
   const edgePayloads: Record<string, AutomationCockpit.EdgePayloadFrame> = {};
@@ -1123,10 +1198,11 @@ export function projectCockpitFrame(input: {
       seen.add(ek);
       const valText = formatScalar(row.values[capsuleField]);
       const friendly = friendlyEntityLabel(ek, labelByEntityKey);
+      const shortLabel = compactCapsuleLabel(friendly, 8);
       const severity = evalStatusFromRow(row, capsuleField, profile.detectedDomainHint);
       rawCapsules.push({
         entityKey: ek,
-        text: friendly !== valText ? `${friendly} · ${valText}` : valText,
+        text: shortLabel !== valText ? `${shortLabel} · ${valText}` : shortLabel,
         severity,
       });
     }
@@ -1548,20 +1624,20 @@ export function projectCockpitFrame(input: {
     tickerItems.push(item);
   };
 
-  // 8a. Active notifications / critical rule breaches first
+  // 8a. Active notifications / critical rule breaches first (stable id by node+entity)
   for (const notif of engineResult.notifications.slice(0, 3)) {
-    const friendly = friendlyEntityLabel(notif.entityKey, labelByEntityKey);
+    const friendly = compactCapsuleLabel(friendlyEntityLabel(notif.entityKey, labelByEntityKey), 12);
     const valStr = `${round2(notif.score)}${notif.unit ? ` ${notif.unit}` : ""}`;
     pushTicker({
-      id: `tk-notif-${notif.incidentId}`,
+      id: `tk-notif-${notif.nodeId}-${notif.entityKey}`,
       tag: "CRIT",
-      text: `${friendly} · ${notif.ruleId} ${valStr} (阈值 ${notif.rule.threshold})`,
+      text: `${friendly} · ${valStr} (阈值 ${notif.rule.threshold})`,
       severity: "critical",
       entityKey: notif.entityKey,
     });
   }
 
-  // 8b. Priority entities (critical -> warn -> top ok) with real metrics
+  // 8b. Priority entities (critical -> warn -> top ok) with concise labels
   const primaryCol = blueprint.entityTable.columns[0];
   const scoreColUnit =
     blueprint.entityTable.severityBinding.kind === "entity_col"
@@ -1577,11 +1653,12 @@ export function projectCockpitFrame(input: {
     const sevTag = ent.status === "critical" ? "CRIT" : ent.status === "warn" ? "WARN" : "TRACK";
     const scoreText =
       ent.score !== null ? formatScalar(ent.score, scoreColUnit) : primaryCol ? String(ent.cells[primaryCol.id] ?? "—") : "OK";
-    const sub = ent.sublabel ? ` · ${ent.sublabel}` : "";
+    const shortName = compactCapsuleLabel(ent.label, 12);
+    const sub = ent.sublabel ? ` · ${compactCapsuleLabel(ent.sublabel, 8)}` : "";
     pushTicker({
       id: `tk-ent-${ent.entityKey}`,
       tag: sevTag,
-      text: `${ent.label}${sub} · ${scoreText}`,
+      text: `${shortName}${sub} · ${scoreText}`,
       severity: ent.status,
       entityKey: ent.entityKey,
     });
@@ -1597,7 +1674,7 @@ export function projectCockpitFrame(input: {
       pushTicker({
         id: `tk-drop-${node.id}`,
         tag: "DROP",
-        text: `${node.title} 分流 ${nr!.rejected}/${nr!.inRows} · 保留 ${nr!.outRows}`,
+        text: `${compactCapsuleLabel(node.title, 10)} 分流 ${nr!.rejected}/${nr!.inRows}`,
         severity: "warn",
       });
     } else if (
@@ -1616,7 +1693,7 @@ export function projectCockpitFrame(input: {
       pushTicker({
         id: `tk-node-${node.id}`,
         tag,
-        text: `${node.title} · ${nf.heroValue}${nf.heroSub ? ` (${nf.heroSub})` : ""}`,
+        text: `${compactCapsuleLabel(node.title, 10)} · ${nf.heroValue}${nf.heroSub ? ` (${nf.heroSub})` : ""}`,
         severity: nf.health === "critical" ? "critical" : nf.health === "warning" ? "warn" : "info",
       });
     }
@@ -1634,9 +1711,9 @@ export function projectCockpitFrame(input: {
         const source = typeof row.values.source === "string" ? row.values.source.toUpperCase() : "FEED";
         if (!title) continue;
         pushTicker({
-          id: `tk-headline-${row.uid.slice(0, 12)}`,
+          id: `tk-headline-${node.id}-${topic.slice(0, 16) || row.uid.slice(0, 8)}`,
           tag: source,
-          text: `${topic ? `[${topic}] ` : ""}${title.slice(0, 68)}`,
+          text: compactCapsuleLabel(title, 22),
           severity: "info",
           ...(topic ? { entityKey: topic } : {}),
         });
@@ -1649,7 +1726,7 @@ export function projectCockpitFrame(input: {
     pushTicker({
       id: "tk-taps",
       tag: "TAP",
-      text: `${ir.taps.length} 路 Side-Tap 旁路留存激活 · 采样帧 ${runId.slice(0, 8)}`,
+      text: `${ir.taps.length} 路 Side-Tap 原文冷存激活`,
       severity: "info",
     });
   }
@@ -1661,11 +1738,28 @@ export function projectCockpitFrame(input: {
     pushTicker({
       id: `tk-ent-extra-${ent.entityKey}`,
       tag: "OK",
-      text: `${ent.label}${ent.sublabel ? ` · ${ent.sublabel}` : ""} · ${scoreText}`,
+      text: `${compactCapsuleLabel(ent.label, 12)}${ent.sublabel ? ` · ${compactCapsuleLabel(ent.sublabel, 8)}` : ""} · ${scoreText}`,
       severity: ent.status,
       entityKey: ent.entityKey,
     });
   }
+
+  // Deterministic ordering by category tier + stable id so live marquee updates never shuffle jarring items
+  const tickerTier = (id: string) =>
+    id.startsWith("tk-notif-")
+      ? 0
+      : id.startsWith("tk-ent-")
+        ? 1
+        : id.startsWith("tk-drop-") || id.startsWith("tk-node-")
+          ? 2
+          : id.startsWith("tk-taps")
+            ? 3
+            : 4;
+  tickerItems.sort((a, b) => {
+    const dt = tickerTier(a.id) - tickerTier(b.id);
+    if (dt !== 0) return dt;
+    return a.id.localeCompare(b.id);
+  });
 
   const streamStatus: AutomationCockpit.StreamStatus =
     input.streamStatus ?? (clockMode === "replay" ? "replay" : "snapshot");

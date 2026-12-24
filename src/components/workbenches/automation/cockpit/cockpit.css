@@ -296,9 +296,10 @@
 .cp-ticker-badge i {
   width: 6px;
   height: 6px;
+  border-radius: 50%;
   background: currentColor;
   display: inline-block;
-  animation: cp-live-blink 1.4s steps(2) infinite;
+  animation: cp-calm-breathe 3.2s ease-in-out infinite;
 }
 
 [data-cockpit-theme='atc'] .cp-ticker-badge {
@@ -337,11 +338,7 @@
   align-items: center;
   white-space: nowrap;
   will-change: transform;
-  animation: cp-marquee 30s linear infinite;
-}
-
-.cp-ticker:hover .cp-ticker-track {
-  animation-play-state: paused;
+  transform: translate3d(0px, 0, 0);
 }
 
 .cp-ticker-group {
@@ -576,10 +573,11 @@
 .cp-live-pulse-dot {
   width: 6px;
   height: 6px;
+  border-radius: 50%;
   background: var(--ck-accent);
   display: inline-block;
   flex-shrink: 0;
-  animation: cp-live-blink 1.4s steps(2) infinite;
+  animation: cp-calm-breathe 3.2s ease-in-out infinite;
 }
 .cp-live-pulse-dot.is-alert {
   background: var(--ck-sev-critical);
@@ -887,9 +885,10 @@
 .cp-live-stream-pill i {
   width: 5.5px;
   height: 5.5px;
+  border-radius: 50%;
   background: currentColor;
   display: inline-block;
-  animation: cp-live-blink 1.3s steps(2) infinite;
+  animation: cp-calm-breathe 3.2s ease-in-out infinite;
 }
 .cp-live-stream-pill[data-status='paused'] {
   border-color: var(--ck-sev-warn);
@@ -1505,7 +1504,7 @@
   background: var(--ck-sev-ok);
   display: inline-block;
   flex-shrink: 0;
-  animation: cp-live-blink 1.4s steps(2) infinite;
+  animation: cp-calm-breathe 3.2s ease-in-out infinite;
 }
 .cp-dock-delta {
   color: var(--ck-accent);
@@ -1551,6 +1550,7 @@
   flex-shrink: 0;
   width: 100%;
   border: 1px solid transparent;
+  border-left: 2.5px solid transparent;
   background: transparent;
   padding: 2.5px 4px;
   display: grid;
@@ -1561,12 +1561,14 @@
   color: var(--ck-ink-secondary);
   text-align: left;
   cursor: pointer;
+  transition: background-color 140ms, border-color 140ms;
 }
 .cp-ranked-row:hover {
   background: var(--ck-bg-chip);
 }
 .cp-ranked-row[data-selected='true'] {
-  border-color: var(--ck-accent);
+  border-color: var(--ck-border-strong);
+  border-left-color: var(--ck-accent);
   background: var(--ck-accent-wash);
   color: var(--ck-ink-primary);
 }
@@ -1579,12 +1581,14 @@
   height: 7px;
   background: var(--ck-bg-well);
   border: 1px solid var(--ck-border-subtle);
+  border-radius: 2px;
   display: block;
   overflow: hidden;
 }
 .cp-ranked-fill {
   display: block;
   height: 100%;
+  border-radius: 0 3px 3px 0;
   transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1), background-color 320ms ease;
 }
 .cp-ranked-val {
@@ -1606,12 +1610,30 @@
   font-weight: 700;
 }
 .cp-dist-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   white-space: nowrap;
   color: var(--ck-ink-muted);
-  font-size: 8.5px;
+  font-size: 8px;
 }
-.cp-dist-stats b {
+.cp-stat-pill {
+  font-style: normal;
+  padding: 1.5px 4.5px;
+  border: 1px solid var(--ck-border-subtle);
+  background: var(--ck-bg-chip);
   color: var(--ck-ink-secondary);
+  font-weight: 700;
+}
+.cp-dist-hover-tip {
+  font: 600 8.5px/1.1 var(--ck-font-mono);
+  color: var(--ck-accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-dist-hover-tip b {
+  color: var(--ck-ink-primary);
 }
 .cp-heat-grid {
   flex: 1;
@@ -1661,9 +1683,17 @@
   grid-template-columns: 46px auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 5px;
-  padding: 2px 3px;
+  padding: 2px 4px 2px 5px;
+  border-left: 2.5px solid var(--ck-sev-ok);
   color: var(--ck-ink-secondary);
   cursor: pointer;
+  transition: background-color 140ms;
+}
+.cp-log-row[data-status='warn'] {
+  border-left-color: var(--ck-sev-warn);
+}
+.cp-log-row[data-status='critical'] {
+  border-left-color: var(--ck-sev-critical);
 }
 .cp-log-row:hover {
   background: var(--ck-bg-chip);
@@ -1863,12 +1893,9 @@
   0% { box-shadow: 0 0 0 2px var(--ck-accent); }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
-@keyframes cp-marquee {
-  from { transform: translateX(0); }
-  to { transform: translateX(-50%); }
-}
-@keyframes cp-live-blink {
-  50% { opacity: 0.28; }
+@keyframes cp-calm-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.56; }
 }
 @keyframes ck-card-popin {
   0% {
@@ -1889,8 +1916,7 @@
 }
 @keyframes ck-cell-flash {
   0% {
-    background-color: var(--ck-accent-wash);
-    color: var(--ck-ink-primary);
+    background-color: color-mix(in srgb, var(--ck-accent) 16%, transparent);
   }
   100% {
     background-color: transparent;

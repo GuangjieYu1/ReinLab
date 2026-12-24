@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useMemo, useRef } from 'react';
 import type { AutomationCockpit } from '../../../../../../data/automation-live';
 
 export interface PolarRadarProps {
@@ -60,6 +60,42 @@ export default function PolarRadar({
       ? `${data.targets.length} TRACKS · ${alertCount} ALERT`
       : data.headlineMetric || `${data.targets.length} TRACKS · ${alertCount} ALERT`;
 
+  // Lightweight label collision repulsion so nearby callsigns never pile on top of each other
+  const placedTargets = useMemo(() => {
+    const items = targets.map(target => {
+      const rad = ((target.angleDeg - 90) * Math.PI) / 180;
+      const dist = Math.max(0.1, Math.min(0.9, target.radiusNorm)) * outerR;
+      const x = cx + Math.cos(rad) * dist;
+      const y = cy + Math.sin(rad) * dist;
+      const alignLeft = x > cx + 44;
+      const lx = alignLeft ? x - 8 : x + 8;
+      const ly = y - 2;
+      return { target, x, y, lx, ly, alignLeft };
+    });
+
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < items.length; i++) {
+        for (let j = i + 1; j < items.length; j++) {
+          const a = items[i];
+          const b = items[j];
+          const dx = Math.abs(a.lx - b.lx);
+          const dy = Math.abs(a.ly - b.ly);
+          if (dx < 36 && dy < 15) {
+            const push = (15 - dy) * 0.55;
+            if (a.ly <= b.ly) {
+              a.ly -= push;
+              b.ly += push;
+            } else {
+              a.ly += push;
+              b.ly -= push;
+            }
+          }
+        }
+      }
+    }
+    return items;
+  }, [targets, cx, cy, outerR]);
+
   return (
     <div className="cp-centerpiece cp-polar-radar">
       <svg
@@ -113,11 +149,13 @@ export default function PolarRadar({
           </g>
         ))}
 
-        {/* Azimuth ticks every 30 deg */}
-        {Array.from({ length: 12 }, (_, idx) => {
-          const deg = idx * 30;
+        {/* Azimuth ticks every 15 deg (major ticks at cardinal 0/90/180/270) */}
+        {Array.from({ length: 24 }, (_, idx) => {
+          const deg = idx * 15;
           const rad = ((deg - 90) * Math.PI) / 180;
-          const inner = deg % 90 === 0 ? outerR - 7 : outerR - 4;
+          const isCardinal = deg % 90 === 0;
+          const isMajor = deg % 30 === 0;
+          const inner = isCardinal ? outerR - 8 : isMajor ? outerR - 5 : outerR - 3;
           return (
             <line
               key={`tick-${deg}`}
@@ -126,8 +164,8 @@ export default function PolarRadar({
               x2={cx + Math.cos(rad) * outerR}
               y2={cy + Math.sin(rad) * outerR}
               stroke={pal.accentPrimary}
-              strokeOpacity={deg % 90 === 0 ? 0.55 : 0.28}
-              strokeWidth={deg % 90 === 0 ? 1.2 : 0.8}
+              strokeOpacity={isCardinal ? 0.65 : isMajor ? 0.34 : 0.18}
+              strokeWidth={isCardinal ? 1.3 : 0.8}
             />
           );
         })}
@@ -156,21 +194,18 @@ export default function PolarRadar({
           <line x1="0" y1="0" x2="0" y2={-(outerR - 1)} stroke={pal.accentPrimary} strokeWidth="1.6" />
         </g>
 
-        {/* Plotted targets — smooth transform glide as backend lat/lon/heading updates */}
-        {targets.map(target => {
-          const rad = ((target.angleDeg - 90) * Math.PI) / 180;
-          const dist = Math.max(0.1, Math.min(0.92, target.radiusNorm)) * outerR;
-          const x = cx + Math.cos(rad) * dist;
-          const y = cy + Math.sin(rad) * dist;
+        {/* Plotted targets — smooth transform glide + collision-repelled callsigns */}
+        {placedTargets.map(({ target, x, y, lx, ly, alignLeft }) => {
           const isSel = locked !== null && target.id === locked;
           const color = statusColor(target.status, pal);
           const headingRad = (((target.headingDeg ?? (target.angleDeg + 120)) - 90) * Math.PI) / 180;
           const vx = Math.cos(headingRad) * 11;
           const vy = Math.sin(headingRad) * 11;
-          const alignLeft = x > cx + 44;
-          const tx = alignLeft ? -8 : 8;
+          const dxLabel = lx - x;
+          const dyLabel = ly - y;
           const anchor = alignLeft ? 'end' : 'start';
           const detail = target.altLabel || target.velocityLabel || target.sublabel || '';
+          const displaced = Math.abs(dyLabel + 2) > 4;
 
           return (
             <g
@@ -183,7 +218,19 @@ export default function PolarRadar({
               }}
               onClick={() => onSelectEntity?.(target.id)}
             >
+              <title>{`${target.label}${detail ? ` · ${detail}` : ''}`}</title>
               <line x1={0} y1={0} x2={vx} y2={vy} stroke={color} strokeWidth="1.2" opacity="0.72" />
+              {displaced && (
+                <line
+                  x1={0}
+                  y1={0}
+                  x2={dxLabel * 0.78}
+                  y2={dyLabel}
+                  stroke={color}
+                  strokeOpacity="0.38"
+                  strokeWidth="0.7"
+                />
+              )}
               {isSel && (
                 <>
                   <rect
@@ -208,8 +255,8 @@ export default function PolarRadar({
                 strokeWidth="1"
               />
               <text
-                x={tx}
-                y={-2}
+                x={dxLabel}
+                y={dyLabel}
                 textAnchor={anchor}
                 fontSize="8"
                 fontWeight="700"
@@ -220,10 +267,10 @@ export default function PolarRadar({
               </text>
               {detail && (
                 <text
-                  x={tx}
-                  y={7}
+                  x={dxLabel}
+                  y={dyLabel + 8.5}
                   textAnchor={anchor}
-                  fontSize="6.8"
+                  fontSize="6.7"
                   fill={pal.textSecondary}
                   fontFamily="var(--cp-font-mono, monospace)"
                 >

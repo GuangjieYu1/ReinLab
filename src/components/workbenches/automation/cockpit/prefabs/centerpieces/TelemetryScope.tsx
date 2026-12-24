@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import type { AutomationCockpit } from '../../../../../../data/automation-live';
 
 export interface TelemetryScopeProps {
@@ -39,6 +39,7 @@ export default function TelemetryScope({
   onSelectEntity,
   reduced = false,
 }: TelemetryScopeProps) {
+  const uid = useId().replace(/:/g, '');
   const nodeRefs = useRef<(SVGCircleElement | null)[]>([]);
   const edgeRefs = useRef<(SVGLineElement | null)[]>([]);
   const outerRingRef = useRef<SVGCircleElement | null>(null);
@@ -154,6 +155,20 @@ export default function TelemetryScope({
         role="img"
         aria-label={data.headlineMetric || 'Multi-Axis Telemetry Scope'}
       >
+        <defs>
+          <filter id={`ts-glow-${uid}`} x="-25%" y="-25%" width="150%" height="150%">
+            <feGaussianBlur stdDeviation="2.2" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+          <radialGradient id={`ts-moss-iris-${uid}`} cx="38%" cy="34%" r="65%">
+            <stop offset="0%" stopColor="#fff3f5" stopOpacity="0.95" />
+            <stop offset="32%" stopColor="#ff2a3c" stopOpacity="0.9" />
+            <stop offset="100%" stopColor="#6b0010" stopOpacity="0.88" />
+          </radialGradient>
+        </defs>
         {/* Outer rotating calibration rings */}
         <circle
           ref={outerRingRef}
@@ -235,29 +250,41 @@ export default function TelemetryScope({
           className="cp-svg-smooth"
           points={polyPoints}
           fill={anyBreach ? pal.statusCritical : pal.accentPrimary}
-          fillOpacity={isWandering ? 0.2 : 0.14}
+          fillOpacity={isWandering ? 0.22 : 0.15}
           stroke={anyBreach ? pal.statusCritical : pal.accentPrimary}
-          strokeWidth="1.7"
+          strokeWidth="1.8"
+          filter={`url(#ts-glow-${uid})`}
         />
 
         {/* Wandering Earth 550W MOSS Crimson Core vs Swiss Rhine Calibration Hub */}
         {isWandering ? (
           <g>
-            <circle cx={cx} cy={cy} r="22" fill="rgba(255, 42, 60, 0.14)" stroke={pal.statusCritical} strokeWidth="1.2" />
-            <circle cx={cx} cy={cy} r="12" fill={pal.statusCritical} opacity="0.82" />
-            <circle cx={cx} cy={cy} r="4" fill="#fff0f2" />
+            <circle cx={cx} cy={cy} r="23" fill="rgba(255, 42, 60, 0.13)" stroke={pal.statusCritical} strokeWidth="1.1" />
+            <circle cx={cx} cy={cy} r="17" fill="none" stroke="rgba(255, 179, 0, 0.45)" strokeWidth="0.9" strokeDasharray="3 3" />
+            <circle cx={cx} cy={cy} r="11.5" fill={`url(#ts-moss-iris-${uid})`} stroke="#ff6b78" strokeWidth="0.8" />
+            <circle cx={cx - 3} cy={cy - 3} r="2.2" fill="#ffffff" opacity="0.88" />
             <text x={cx} y={cy - 96} textAnchor="middle" fontSize="7.5" fill={pal.accentPrimary} fontFamily="var(--cp-font-mono, monospace)">
-              000° · 550W CORE
+              000° · 550W MOSS CORE
             </text>
           </g>
         ) : (
           <g>
-            <circle cx={cx} cy={cy} r="20" fill={pal.bgSurface} fillOpacity="0.92" stroke={scoreColor} strokeWidth="1.6" />
+            <circle cx={cx} cy={cy} r="22" fill={pal.bgSurface} fillOpacity="0.95" stroke={pal.borderStrong} strokeWidth="1" />
+            <circle
+              cx={cx}
+              cy={cy}
+              r="18.5"
+              fill="none"
+              stroke={scoreColor}
+              strokeWidth="2.2"
+              strokeDasharray={`${Math.round((Math.max(0, Math.min(100, data.healthScore)) / 100) * 116)} 116`}
+              transform={`rotate(-90 ${cx} ${cy})`}
+            />
             <text
               x={cx}
               y={cy + 2}
               textAnchor="middle"
-              fontSize="11"
+              fontSize="11.5"
               fontWeight="800"
               fill={pal.textPrimary}
               fontFamily="var(--cp-font-mono, monospace)"

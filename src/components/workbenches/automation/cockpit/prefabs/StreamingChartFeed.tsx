@@ -336,10 +336,10 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
       <header className="cp-panel-head">
         <strong className="cp-feed-heading">
           <i className="cp-live-pulse-dot is-alert" aria-hidden="true" />
-          异常与预警推流 · ALERT POP-UPS
+          异常预警推流
         </strong>
         <span className="cp-feed-meta-right">
-          <em className="cp-feed-policy-pill">同图覆盖 · ≤3 槽</em>
+          <em className="cp-feed-policy-pill">≤3 槽覆盖</em>
           <small className="cp-tabular" data-feed-seq={latestSeq}>
             #{latestSeq}
           </small>

@@ -38,6 +38,7 @@ import {
   type CockpitThemeArchetype,
 } from './theme/CockpitFrame';
 import FlowNodeCard from './prefabs/FlowNodeCard';
+import MarqueeTicker from './prefabs/MarqueeTicker';
 import StreamingChartFeed from './prefabs/StreamingChartFeed';
 import { renderCenterpiecePrefab, renderDockPrefab } from './prefabs/registry';
 import './cockpit.css';
@@ -98,6 +99,21 @@ function formatCellValue(v: string | number | null | undefined): string {
   return String(v);
 }
 
+function resolveFriendlyTapTitle(tapId?: string, tapAt?: string): string {
+  const id = (tapId || '').toLowerCase();
+  if (id.includes('baidu')) return '百度热榜冷存';
+  if (id.includes('bili')) return 'B站互动快照';
+  if (id.includes('hn') || id.includes('arxiv')) return '原帖冷存';
+  if (tapAt === 'pre_aggregate') return '聚合前冷存';
+  if (tapAt === 'rejected_rows') return '过滤样本库';
+  if (tapAt === 'pre_overwrite') return '覆写前快照';
+  return '原始证据旁路';
+}
+
+function resolveFriendlyTapSub(ttlDays?: number): string {
+  return ttlDays ? `${ttlDays}天存证` : '旁路存证';
+}
+
 // ── L1 Static SVG Pipe Casing (0 re-renders on tick / entity click!) ───────
 const StaticPipeLayer = memo(function StaticPipeLayer({
   layout,
@@ -144,77 +160,6 @@ interface HydroControlBridge {
   paused: boolean;
   speed: number;
 }
-
-// ── Top Live Scrolling Marquee Ticker Ribbon (100% Real Frame Data) ────────
-const LiveTickerRibbon = memo(function LiveTickerRibbon({
-  conductor,
-}: {
-  conductor: XRayConductor;
-}) {
-  const frame = useCockpitFrame(conductor);
-
-  const items: AutomationCockpit.TickerItem[] = useMemo(() => {
-    if (frame?.tickerItems && frame.tickerItems.length > 0) return frame.tickerItems;
-    if (!frame || frame.entities.length === 0) return [];
-    return frame.entities.slice(0, 8).map((ent, idx) => ({
-      id: `fallback-${ent.entityKey}-${idx}`,
-      tag: ent.status === 'critical' ? 'CRIT' : ent.status === 'warn' ? 'WARN' : 'TRACK',
-      text: `${ent.label}${ent.sublabel ? ` · ${ent.sublabel}` : ''}`,
-      severity: ent.status === 'critical' ? 'critical' : ent.status === 'warn' ? 'warn' : 'ok',
-      entityKey: ent.entityKey,
-    }));
-  }, [frame]);
-
-  const badge = frame?.tickerBadge || 'FLOW LIVE';
-
-  return (
-    <div className="cp-ticker" aria-label="实时遥测跑马灯">
-      <span className="cp-ticker-badge">
-        <i aria-hidden="true" />
-        {badge}
-      </span>
-      <div className="cp-ticker-viewport">
-        {items.length === 0 ? (
-          <div className="cp-ticker-empty">正在接入实时遥测流…</div>
-        ) : (
-          <div className="cp-ticker-track">
-            {[0, 1].map(dup => (
-              <div key={dup} className="cp-ticker-group" aria-hidden={dup === 1 || undefined}>
-                {items.map(item => {
-                  const clickable = Boolean(item.entityKey);
-                  const content = (
-                    <>
-                      <em className="cp-ticker-tag" data-sev={item.severity}>
-                        {item.tag}
-                      </em>
-                      <span className="cp-ticker-text">{item.text}</span>
-                      <span className="cp-ticker-sep" aria-hidden="true">///</span>
-                    </>
-                  );
-                  return clickable ? (
-                    <button
-                      key={`${dup}-${item.id}`}
-                      type="button"
-                      className="cp-ticker-item is-clickable"
-                      tabIndex={dup === 1 ? -1 : 0}
-                      onClick={() => item.entityKey && conductor.selectEntity(item.entityKey)}
-                    >
-                      {content}
-                    </button>
-                  ) : (
-                    <span key={`${dup}-${item.id}`} className="cp-ticker-item">
-                      {content}
-                    </span>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
 
 // ── L3 Native 60fps HydroCanvas Host (0 re-renders on entity click / tick!) ─
 const HydroCanvasHost = memo(function HydroCanvasHost({
@@ -1180,8 +1125,8 @@ export default function CockpitStage({
           </div>
         </header>
 
-        {/* Top Live Scrolling Marquee Ticker Ribbon */}
-        <LiveTickerRibbon conductor={conductor} />
+        {/* Zero-Flicker rAF Live Marquee Ticker Ribbon */}
+        <MarqueeTicker conductor={conductor} reduced={reduced} />
 
         {/* Main Cockpit Body */}
         <div className="cp-body">
@@ -1261,7 +1206,7 @@ export default function CockpitStage({
                   const binding = blueprint?.nodeBindings[box.nodeId];
                   const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
                   const label = box.isSideTap
-                    ? `TAP · ${tap?.at ?? box.tapAt ?? 'vault'}`
+                    ? resolveFriendlyTapTitle(box.tapId, tap?.at ?? box.tapAt)
                     : spec?.title ?? box.nodeId;
                   return (
                     <FlowNodeCard
@@ -1272,7 +1217,7 @@ export default function CockpitStage({
                       nodeSpec={spec}
                       attention={binding?.attention ?? box.tier}
                       isSideTap={box.isSideTap}
-                      tapLabel={tap ? `${tap.ttlDays}d · ${tap.at}` : box.tapAt}
+                      tapLabel={box.isSideTap ? resolveFriendlyTapSub(tap?.ttlDays) : undefined}
                       x={box.x}
                       y={box.y}
                       width={box.w}

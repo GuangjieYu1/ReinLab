@@ -108,8 +108,67 @@ const SEV_CRITICAL = 2;
 const TWO_PI = Math.PI * 2;
 const CAPSULE_FONT = "600 9px 'IBM Plex Mono', ui-monospace, monospace";
 const CAPSULE_HEIGHT = 17;
-const CAPSULE_PAD_X = 6;
+const CAPSULE_PAD_X = 5;
+const CAPSULE_MAX_WIDTH = 132;
+const CAPSULE_CHROME_W = CAPSULE_PAD_X * 2 + 10;
+const CAPSULE_MAX_TEXT_WIDTH = CAPSULE_MAX_WIDTH - CAPSULE_CHROME_W;
 const RIBBON_SEGMENTS = 14;
+
+/**
+ * Fits capsule text strictly within `CAPSULE_MAX_TEXT_WIDTH` using `ctx.measureText`
+ * (called ONLY on frame updates, never in the 60fps animation loop).
+ */
+function fitCapsuleText(
+  ctx: CanvasRenderingContext2D | null,
+  raw: string,
+): { text: string; width: number } {
+  const cleaned = raw.trim();
+  if (!cleaned) return { text: '', width: 0 };
+
+  if (!ctx) {
+    // Headless / fallback width estimate (CJK chars ~9.5px, ASCII ~5.6px)
+    let acc = 0;
+    let out = '';
+    for (let i = 0; i < cleaned.length; i++) {
+      const code = cleaned.charCodeAt(i);
+      const cw = code > 0x2e7f ? 9.5 : 5.6;
+      if (acc + cw > CAPSULE_MAX_TEXT_WIDTH - 8) {
+        return { text: `${out}…`, width: Math.min(CAPSULE_MAX_TEXT_WIDTH, acc + 8) };
+      }
+      acc += cw;
+      out += cleaned[i];
+    }
+    return { text: out, width: acc };
+  }
+
+  const fullW = ctx.measureText(cleaned).width;
+  if (fullW <= CAPSULE_MAX_TEXT_WIDTH) {
+    return { text: cleaned, width: fullW };
+  }
+
+  const ellipsis = '…';
+  const ellipsisW = ctx.measureText(ellipsis).width;
+  const budget = Math.max(12, CAPSULE_MAX_TEXT_WIDTH - ellipsisW);
+
+  let lo = 1;
+  let hi = cleaned.length - 1;
+  let best = 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const w = ctx.measureText(cleaned.slice(0, mid)).width;
+    if (w <= budget) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const truncated = `${cleaned.slice(0, best).trimEnd()}${ellipsis}`;
+  return {
+    text: truncated,
+    width: Math.min(CAPSULE_MAX_TEXT_WIDTH, ctx.measureText(truncated).width),
+  };
+}
 
 function hashEntityKey(key: string | null | undefined): number {
   if (!key) return 0;
@@ -631,10 +690,10 @@ export class HydroCanvasEngine {
 
       for (let c = 0; c < count && capSlot < MAX_CAPSULES; c++) {
         const cap = capsules[c];
-        const text = cap.text.length > 26 ? `${cap.text.slice(0, 25)}…` : cap.text;
+        const fitted = fitCapsuleText(ctx, cap.text);
+        if (!fitted.text) continue;
         const textIdx = this.capsuleTexts.length;
-        this.capsuleTexts.push(text);
-        const measured = ctx ? ctx.measureText(text).width : text.length * 5.6;
+        this.capsuleTexts.push(fitted.text);
 
         const keepPos = prevCapActive[capSlot] === 1 && prevCapPipe[capSlot] === pi;
         this.capActive[capSlot] = 1;
@@ -647,7 +706,7 @@ export class HydroCanvasEngine {
         this.capAlpha[capSlot] = 1;
         this.capEntityHash[capSlot] = hashEntityKey(cap.entityKey);
         this.capTextIndex[capSlot] = textIdx;
-        this.capTextWidth[capSlot] = measured;
+        this.capTextWidth[capSlot] = fitted.width;
         capSlot++;
       }
 
@@ -657,10 +716,10 @@ export class HydroCanvasEngine {
         const toFrame = frame.nodeFrames[pipe.toNodeId];
         const ev = toFrame?.entityValues[ent.entityKey];
         const rawText = ev ? `${ent.label} · ${ev.display}` : ent.label;
-        const text = rawText.length > 26 ? `${rawText.slice(0, 25)}…` : rawText;
+        const fitted = fitCapsuleText(ctx, rawText);
+        if (!fitted.text) continue;
         const textIdx = this.capsuleTexts.length;
-        this.capsuleTexts.push(text);
-        const measured = ctx ? ctx.measureText(text).width : text.length * 5.6;
+        this.capsuleTexts.push(fitted.text);
 
         const keepPos = prevCapActive[capSlot] === 1 && prevCapPipe[capSlot] === pi;
         this.capActive[capSlot] = 1;
@@ -673,7 +732,7 @@ export class HydroCanvasEngine {
         this.capAlpha[capSlot] = 1;
         this.capEntityHash[capSlot] = hashEntityKey(ent.entityKey);
         this.capTextIndex[capSlot] = textIdx;
-        this.capTextWidth[capSlot] = measured;
+        this.capTextWidth[capSlot] = fitted.width;
         capSlot++;
       }
     }
@@ -867,72 +926,72 @@ export class HydroCanvasEngine {
         ctx.stroke();
         ctx.restore();
       } else if (pipe.track === 'jump') {
-        // Urgent red strobe pulse hugging inner cavity moat
-        const strobe = reduced ? 0.78 : 0.62 + 0.38 * Math.sin(this.simTime * 11 + this.pktPhase[i]);
+        // Urgent restrained crimson pulse hugging inner cavity moat (no harsh rapid strobe)
+        const pulse = reduced ? 0.84 : 0.72 + 0.28 * Math.sin(this.simTime * 4.2 + this.pktPhase[i]);
         this.strokeLutSegment(ctx, pipe, t0, t1);
         ctx.strokeStyle = trackColor;
-        ctx.lineWidth = 11;
-        ctx.globalAlpha = Math.min(0.85, (glowAlpha + 0.22) * strobe * entityDim);
+        ctx.lineWidth = 8.5;
+        ctx.globalAlpha = Math.min(0.58, (glowAlpha * 0.72 + 0.14) * pulse * entityDim);
         ctx.stroke();
 
-        ctx.lineWidth = 4.5;
-        ctx.globalAlpha = 0.95 * strobe * entityDim;
+        ctx.lineWidth = 3.8;
+        ctx.globalAlpha = 0.92 * pulse * entityDim;
         ctx.stroke();
 
-        // Hot core
+        // Crisp luminous core
         const coreStart = t0 + (t1 - t0) * 0.35;
         this.strokeLutSegment(ctx, pipe, coreStart, t1);
         ctx.strokeStyle = '#ffe4e6';
-        ctx.lineWidth = 1.6;
-        ctx.globalAlpha = 0.92 * strobe * entityDim;
+        ctx.lineWidth = 1.3;
+        ctx.globalAlpha = 0.88 * pulse * entityDim;
         ctx.stroke();
       } else if (pipe.track === 'side_tap') {
-        // Amber archive drops gliding down side-tap spur
+        // Amber archive drops gliding cleanly down side-tap spur
         this.strokeLutSegment(ctx, pipe, t0, t1);
         ctx.strokeStyle = trackColor;
-        ctx.lineWidth = 3.2;
-        ctx.globalAlpha = 0.78 * entityDim;
+        ctx.lineWidth = 2.8;
+        ctx.globalAlpha = 0.76 * entityDim;
         ctx.stroke();
 
         sampleLut(pipe.lutXY, pipe.lutAngle, t1, this.sampleHead);
         ctx.beginPath();
-        ctx.arc(this.sampleHead.x, this.sampleHead.y, 3.6, 0, TWO_PI);
+        ctx.arc(this.sampleHead.x, this.sampleHead.y, 3.0, 0, TWO_PI);
         ctx.fillStyle = trackColor;
-        ctx.globalAlpha = 0.95 * entityDim;
+        ctx.globalAlpha = 0.92 * entityDim;
         ctx.fill();
       } else {
-        // Main / Fork / Merge continuous 3-layer laminar hydro ribbon
+        // Main / Fork / Merge surgical 3-layer laminar hydro ribbon (sleek for dense 17-node loops)
         this.strokeLutSegment(ctx, pipe, t0, t1);
 
-        // Layer A: soft outer bloom
+        // Layer A: soft restrained outer glow (prevents muddy bleed on parallel tracks)
         if (glowAlpha > 0.04) {
           ctx.strokeStyle = trackColor;
-          ctx.lineWidth = isSelectedEntity ? 13 : 10.5;
-          ctx.globalAlpha = glowAlpha * (isSelectedEntity ? 1.15 : 0.85) * entityDim;
+          ctx.lineWidth = isSelectedEntity ? 10.5 : 8.0;
+          ctx.globalAlpha = glowAlpha * (isSelectedEntity ? 0.78 : 0.54) * entityDim;
           ctx.stroke();
         }
 
-        // Layer B: saturated laminar fluid body
+        // Layer B: crisp saturated laminar fluid body
         ctx.strokeStyle = trackColor;
-        ctx.lineWidth = isSelectedEntity ? 5.2 : 4.2;
-        ctx.globalAlpha = 0.92 * entityDim;
+        ctx.lineWidth = isSelectedEntity ? 4.4 : 3.4;
+        ctx.globalAlpha = 0.90 * entityDim;
         ctx.stroke();
 
-        // Layer C: bright laminar core on leading 58%
-        const coreT0 = t0 + (t1 - t0) * 0.42;
+        // Layer C: surgical laminar specular sheen on leading 56%
+        const coreT0 = t0 + (t1 - t0) * 0.44;
         this.strokeLutSegment(ctx, pipe, coreT0, t1);
         ctx.strokeStyle = this.palette.trackMainCore;
-        ctx.lineWidth = isSelectedEntity ? 1.9 : 1.45;
-        ctx.globalAlpha = 0.88 * entityDim;
+        ctx.lineWidth = isSelectedEntity ? 1.55 : 1.15;
+        ctx.globalAlpha = 0.86 * entityDim;
         ctx.stroke();
 
         // Leading droplet head bead
         if (headT > 0.02 && headT < 0.99) {
           sampleLut(pipe.lutXY, pipe.lutAngle, t1, this.sampleHead);
           ctx.beginPath();
-          ctx.arc(this.sampleHead.x, this.sampleHead.y, isSelectedEntity ? 3.8 : 2.9, 0, TWO_PI);
+          ctx.arc(this.sampleHead.x, this.sampleHead.y, isSelectedEntity ? 3.2 : 2.35, 0, TWO_PI);
           ctx.fillStyle = this.palette.trackMainCore;
-          ctx.globalAlpha = 0.96 * entityDim;
+          ctx.globalAlpha = 0.94 * entityDim;
           ctx.fill();
         }
       }
@@ -973,6 +1032,43 @@ export class HydroCanvasEngine {
     }
   }
 
+  private traceCapsulePath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+  ): void {
+    ctx.beginPath();
+    if (this.archetype === 'atc' || this.archetype === 'wandering') {
+      // Tactical 45° chamfered HUD pill (top-right & bottom-left)
+      const c = 4;
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w - c, y);
+      ctx.lineTo(x + w, y + c);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x + c, y + h);
+      ctx.lineTo(x, y + h - c);
+      ctx.closePath();
+    } else if (this.archetype === 'rhine') {
+      // Subtle 2.5px precision rounded technical pill
+      const r = 2.5;
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    } else {
+      // Editorial crisp architectural rectangle
+      ctx.rect(x, y, w, h);
+    }
+  }
+
   private renderCapsules(
     ctx: CanvasRenderingContext2D,
     logicalW: number,
@@ -983,7 +1079,10 @@ export class HydroCanvasEngine {
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
 
-    // Draw dimmed non-selected capsules first, then highlighted entity capsules on top
+    const isHud = this.archetype === 'atc' || this.archetype === 'wandering';
+    const isEditorial = this.archetype === 'editorial';
+
+    // Draw calm non-selected capsules first, then crisp highlighted X-Ray entity capsules on top
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < MAX_CAPSULES; i++) {
         if (!this.capActive[i]) continue;
@@ -996,24 +1095,27 @@ export class HydroCanvasEngine {
         if (!pipe) continue;
 
         const t = this.capTPos[i];
-        if (t < 0.05 || t > 0.94) continue;
+        if (t < 0.06 || t > 0.94) continue;
 
         const textIdx = this.capTextIndex[i];
         const text = this.capsuleTexts[textIdx];
         if (!text) continue;
 
         sampleLut(pipe.lutXY, pipe.lutAngle, t, this.sampleHead);
-        const boxW = Math.ceil(this.capTextWidth[i]) + CAPSULE_PAD_X * 2 + 10;
+        const boxW = Math.min(
+          CAPSULE_MAX_WIDTH,
+          Math.ceil(this.capTextWidth[i]) + CAPSULE_CHROME_W,
+        );
         const boxH = CAPSULE_HEIGHT;
 
-        // Offset gently above/perpendicular to the pipe so the liquid core remains visible
+        // Offset gently perpendicular/above the pipe so the laminar liquid core stays unobstructed
         const nx = -Math.sin(this.sampleHead.angle);
         const ny = Math.cos(this.sampleHead.angle);
-        const offsetMag = ny > 0 ? -15 : 15;
-        let cx = this.sampleHead.x + nx * offsetMag * 0.35;
-        let cy = this.sampleHead.y - 14;
+        const offsetMag = ny > 0 ? -14 : 14;
+        let cx = this.sampleHead.x + nx * offsetMag * 0.32;
+        let cy = this.sampleHead.y - 13;
 
-        // Clamp inside logical stage bounds so capsules never clip off-canvas
+        // Clamp strictly inside logical stage bounds so capsules never clip off-canvas
         const halfW = boxW * 0.5;
         const halfH = boxH * 0.5;
         if (cx - halfW < 10) cx = 10 + halfW;
@@ -1021,8 +1123,8 @@ export class HydroCanvasEngine {
         if (cy - halfH < 8) cy = 8 + halfH;
         else if (cy + halfH > logicalH - 8) cy = logicalH - 8 - halfH;
 
-        const rx = cx - halfW;
-        const ry = cy - halfH;
+        const rx = Math.round(cx - halfW);
+        const ry = Math.round(cy - halfH);
 
         const sev = this.capSeverityCode[i];
         const borderColor =
@@ -1034,31 +1136,55 @@ export class HydroCanvasEngine {
                 ? this.palette.accent
                 : this.palette.capsuleBorder;
 
-        const alpha = hasEntityLock ? (isSelected ? 1.0 : 0.28) : 0.94;
-        ctx.globalAlpha = alpha;
+        // Calm low-energy translucent backdrop when another entity is locked in X-Ray
+        const alpha = hasEntityLock ? (isSelected ? 1.0 : 0.46) : 0.92;
 
-        // Highlight halo for locked X-Ray entity
-        if (isSelected && this.palette.glowAlpha > 0.1) {
+        // Subtle outer glow halo ONLY for locked X-Ray entity
+        if (isSelected) {
+          this.traceCapsulePath(ctx, rx - 1.5, ry - 1.5, boxW + 3, boxH + 3);
           ctx.fillStyle = borderColor;
-          ctx.globalAlpha = Math.min(0.32, this.palette.glowAlpha * 0.45);
-          ctx.fillRect(rx - 2, ry - 2, boxW + 4, boxH + 4);
-          ctx.globalAlpha = alpha;
+          ctx.globalAlpha = isHud
+            ? Math.min(0.28, this.palette.glowAlpha * 0.45)
+            : 0.16;
+          ctx.fill();
         }
 
-        // Crisp capsule fill & 1px border
+        // Glass-refined backdrop fill
+        this.traceCapsulePath(ctx, rx, ry, boxW, boxH);
         ctx.fillStyle = this.palette.capsuleBg;
-        ctx.fillRect(rx, ry, boxW, boxH);
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = isSelected ? 1.5 : 1.0;
-        ctx.strokeRect(rx + 0.5, ry + 0.5, boxW - 1, boxH - 1);
+        ctx.globalAlpha = isSelected ? 0.97 : alpha * (isHud ? 0.86 : 0.88);
+        ctx.fill();
 
-        // Status indicator square on left edge
+        // Crisp 1px/1.4px perimeter border
+        ctx.strokeStyle = isSelected || !hasEntityLock ? borderColor : this.palette.borderStrong;
+        ctx.lineWidth = isSelected ? 1.4 : 0.95;
+        ctx.globalAlpha = alpha;
+        ctx.stroke();
+
+        // Top subtle specular rim highlight on selected capsule
+        if (isSelected) {
+          ctx.beginPath();
+          ctx.moveTo(rx + 2, ry + 1);
+          ctx.lineTo(rx + boxW - (isHud ? 5 : 2), ry + 1);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 0.75;
+          ctx.globalAlpha = isHud ? 0.24 : 0.35;
+          ctx.stroke();
+        }
+
+        // Left status indicator (2.5px editorial rule vs crisp 3.5x5 HUD/Swiss pip)
         ctx.fillStyle = borderColor;
-        ctx.fillRect(rx + 4, ry + (boxH - 5) * 0.5, 4, 5);
+        ctx.globalAlpha = alpha;
+        if (isEditorial) {
+          ctx.fillRect(rx, ry, 2.5, boxH);
+        } else {
+          ctx.fillRect(rx + 4, ry + (boxH - 5) * 0.5, 3.5, 5);
+        }
 
         // Crisp monospace payload text
         ctx.fillStyle = this.palette.capsuleInk;
-        ctx.fillText(text, rx + 11, cy + 0.5);
+        ctx.globalAlpha = alpha;
+        ctx.fillText(text, rx + (isEditorial ? 7 : 10), ry + boxH * 0.5 + 0.5);
       }
     }
   }

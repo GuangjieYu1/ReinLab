@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { AutomationCockpit } from '../../../../../../data/automation-live';
 
 export interface DistributionHistoHeatProps {
@@ -11,6 +12,7 @@ export default function DistributionHistoHeat({
   data,
   theme,
 }: DistributionHistoHeatProps) {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const pal = theme.resolvedPalette;
   const bins = data.bins;
 
@@ -24,20 +26,33 @@ export default function DistributionHistoHeat({
   }
 
   const useHeatTiles = bins.length <= 6;
+  const hoveredBin = hoveredIdx !== null && bins[hoveredIdx] ? bins[hoveredIdx] : null;
+  const fmtBound = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 
   return (
     <div className="cp-dock-body cp-dist-heat">
       <div className="cp-dock-kpi-strip">
-        <span className="cp-dist-field">{data.fieldLabel}</span>
-        <span className="cp-dist-stats cp-tabular">
-          <b>P50</b> {data.p50Label} · <b>P95</b> {data.p95Label}
-        </span>
+        {hoveredBin ? (
+          <span className="cp-dist-hover-tip cp-tabular">
+            <b>{hoveredBin.label}</b> [{fmtBound(hoveredBin.min)}–{fmtBound(hoveredBin.max)}
+            {data.unit ?? ''}] · {hoveredBin.count} ({Math.round(hoveredBin.ratio * 100)}%)
+          </span>
+        ) : (
+          <>
+            <span className="cp-dist-field">{data.fieldLabel}</span>
+            <span className="cp-dist-stats cp-tabular">
+              <em className="cp-stat-pill">P50 {data.p50Label}</em>
+              <em className="cp-stat-pill">P95 {data.p95Label}</em>
+            </span>
+          </>
+        )}
       </div>
 
       {useHeatTiles ? (
         <div className="cp-heat-grid">
           {bins.map((bin, idx) => {
             const isHot = Boolean(bin.highlighted || data.focusedBinIndex === idx);
+            const isHover = hoveredIdx === idx;
             const tone =
               isHot || bin.ratio >= 0.72
                 ? pal.statusCritical
@@ -49,9 +64,13 @@ export default function DistributionHistoHeat({
                 key={`${bin.label}-${idx}`}
                 className="cp-heat-tile"
                 data-highlighted={isHot || undefined}
+                data-hovered={isHover || undefined}
+                onMouseEnter={() => setHoveredIdx(idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                title={`${bin.label} [${fmtBound(bin.min)}–${fmtBound(bin.max)}${data.unit ?? ''}]: ${bin.count} (${Math.round(bin.ratio * 100)}%)`}
                 style={{
-                  borderColor: isHot ? tone : pal.borderSubtle,
-                  background: `color-mix(in srgb, ${tone} ${Math.round(8 + bin.ratio * 24)}%, ${pal.bgSurface})`,
+                  borderColor: isHover || isHot ? tone : pal.borderSubtle,
+                  background: `color-mix(in srgb, ${tone} ${Math.round((isHover ? 16 : 8) + bin.ratio * 24)}%, ${pal.bgSurface})`,
                 }}
               >
                 <b className="cp-heat-label">{bin.label}</b>
@@ -63,7 +82,12 @@ export default function DistributionHistoHeat({
           })}
         </div>
       ) : (
-        <svg className="cp-dock-svg" viewBox="0 0 300 90" preserveAspectRatio="none">
+        <svg
+          className="cp-dock-svg"
+          viewBox="0 0 300 90"
+          preserveAspectRatio="none"
+          onMouseLeave={() => setHoveredIdx(null)}
+        >
           <line x1="6" y1="74" x2="294" y2="74" stroke={pal.borderStrong} strokeWidth="1" />
           {(() => {
             const maxRatio = Math.max(0.01, ...bins.map(b => b.ratio));
@@ -71,6 +95,7 @@ export default function DistributionHistoHeat({
             const barW = Math.max(4, step - 4);
             return bins.map((bin, idx) => {
               const isHot = Boolean(bin.highlighted || data.focusedBinIndex === idx);
+              const isHover = hoveredIdx === idx;
               const h = Math.max(4, (bin.ratio / maxRatio) * 60);
               const x = 8 + idx * step;
               const y = 74 - h;
@@ -80,17 +105,24 @@ export default function DistributionHistoHeat({
                   ? pal.statusWarn
                   : pal.accentPrimary;
               return (
-                <g key={`${bin.label}-${idx}`}>
+                <g
+                  key={`${bin.label}-${idx}`}
+                  style={{ cursor: 'crosshair' }}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                >
+                  <title>{`${bin.label} [${fmtBound(bin.min)}–${fmtBound(bin.max)}${data.unit ?? ''}]: ${bin.count} (${Math.round(bin.ratio * 100)}%)`}</title>
+                  <rect x={x - 1} y={10} width={barW + 2} height={64} fill="transparent" />
                   <rect
                     className="cp-histo-bar"
                     x={x}
                     y={y}
                     width={barW}
                     height={h}
+                    rx="1.8"
                     fill={fill}
-                    fillOpacity={isHot ? 0.96 : 0.42 + (bin.ratio / maxRatio) * 0.46}
-                    stroke={isHot ? pal.textPrimary : 'none'}
-                    strokeWidth={isHot ? 1 : 0}
+                    fillOpacity={isHover || isHot ? 1 : 0.44 + (bin.ratio / maxRatio) * 0.44}
+                    stroke={isHover || isHot ? pal.textPrimary : 'none'}
+                    strokeWidth={isHover || isHot ? 1 : 0}
                   />
                   {idx % Math.max(1, Math.ceil(bins.length / 4)) === 0 && (
                     <text
@@ -98,7 +130,7 @@ export default function DistributionHistoHeat({
                       y="86"
                       textAnchor="middle"
                       fontSize="6.8"
-                      fill={pal.textMuted}
+                      fill={isHover ? pal.textPrimary : pal.textMuted}
                       fontFamily="var(--cp-font-mono, monospace)"
                     >
                       {bin.label.slice(0, 8)}

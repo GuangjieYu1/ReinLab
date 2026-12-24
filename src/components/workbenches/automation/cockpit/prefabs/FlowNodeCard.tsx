@@ -132,6 +132,17 @@ const FlowNodeCard = memo(function FlowNodeCard({
       : attention;
 
   const healthTone = healthToDot(nodeFrame?.health);
+  const rawSummary = nodeFrame?.internals.summary?.trim() || '';
+  const hasFriendlySummary =
+    Boolean(rawSummary) && !/^(post_output|pre_aggregate|rejected_rows|pre_overwrite|tap[:_])/i.test(rawSummary);
+  const displayTitle = isSideTap && hasFriendlySummary ? rawSummary : title;
+  const displayTapSub = isSideTap
+    ? tapLabel && !/post_output|pre_aggregate|rejected_rows|pre_overwrite/i.test(tapLabel)
+      ? tapLabel
+      : hasFriendlySummary
+        ? rawSummary
+        : '旁路冷存'
+    : tapLabel;
   const kindTag = isSideTap
     ? 'TAP'
     : (nodeFrame?.internals.kind || nodeSpec?.kind || 'node')
@@ -194,21 +205,21 @@ const FlowNodeCard = memo(function FlowNodeCard({
         <span className="cp-node-no" data-tone={isSideTap ? 'tap' : healthTone}>
           {isSideTap ? 'TAP' : indexNo}
         </span>
-        <span className="cp-node-title" title={title}>
-          {title}
+        <span className="cp-node-title" title={displayTitle}>
+          {displayTitle}
         </span>
-        {lod === 'internals' && <span className="cp-node-kind-pill">{kindTag}</span>}
+        {lod === 'internals' && !isMicroTap && <span className="cp-node-kind-pill">{kindTag}</span>}
         <span className="cp-node-lamp" data-tone={healthTone} title={`Health: ${nodeFrame?.health ?? 'idle'}`} />
       </div>
 
       {/* Micro Side-Tap vault (e.g. 104x36px in 15+ node war_room layout) */}
       {isMicroTap ? (
         <div className="cp-micro-tap-row">
-          <span className="cp-node-xray-key" title={tapLabel || title}>
-            {tapLabel || 'VAULT'}
+          <span className="cp-node-xray-key" title={displayTapSub || displayTitle}>
+            {displayTapSub || '旁路冷存'}
           </span>
           <em className="cp-node-xray-badge" data-status="ok">
-            TAP
+            冷存
           </em>
         </div>
       ) : (
@@ -217,7 +228,7 @@ const FlowNodeCard = memo(function FlowNodeCard({
           {lod === 'overview' && (
             <div className="cp-node-overview">
               <strong className="cp-node-hero cp-tabular">
-                {isSideTap ? tapLabel || nodeFrame?.heroValue || 'ARCHIVE' : nodeFrame?.heroValue || '—'}
+                {isSideTap ? displayTapSub || '旁路冷存' : nodeFrame?.heroValue || '—'}
               </strong>
               <span className="cp-node-kind-pill">{kindTag}</span>
             </div>
@@ -234,7 +245,7 @@ const FlowNodeCard = memo(function FlowNodeCard({
               >
                 <span className="cp-node-xray-key" title={selectedEntityLabel ?? selectedEntityKey ?? undefined}>
                   {isSideTap
-                    ? tapLabel || 'SIDE-TAP VAULT'
+                    ? displayTapSub || '旁路冷存'
                     : selectedEntityLabel
                       ? selectedEntityLabel.slice(0, 14)
                       : nodeFrame?.heroSub || 'FLOW'}

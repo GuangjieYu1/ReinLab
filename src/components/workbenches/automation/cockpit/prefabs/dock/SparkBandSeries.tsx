@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, useState, type MouseEvent } from 'react';
 import type { AutomationCockpit } from '../../../../../../data/automation-live';
 
 export interface SparkBandSeriesProps {
@@ -15,6 +15,7 @@ export default function SparkBandSeries({
   onSelectEntity,
 }: SparkBandSeriesProps) {
   const uid = useId().replace(/:/g, '');
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const pal = theme.resolvedPalette;
   const focused = selectedEntityKey ?? data.focusedEntityId ?? null;
   const series = data.series;
@@ -101,6 +102,19 @@ export default function SparkBandSeries({
   const lastBreach =
     typeof data.breachThreshold === 'number' && lastPt.value >= data.breachThreshold;
 
+  const handleMouseMove = (e: MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || series.length === 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * w;
+    const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+    const idx = Math.round(frac * (series.length - 1));
+    setHoverIdx(idx);
+  };
+
+  const hoveredPt = hoverIdx !== null && series[hoverIdx] ? series[hoverIdx] : null;
+  const hoveredX = hoverIdx !== null ? xOf(hoverIdx) : 0;
+  const hoveredY = hoveredPt ? yOf(hoveredPt.value) : 0;
+
   return (
     <div className="cp-dock-body cp-spark-band">
       <div className="cp-dock-kpi-strip">
@@ -119,7 +133,13 @@ export default function SparkBandSeries({
         {data.unit && <em className="cp-dock-unit">{data.unit}</em>}
       </div>
 
-      <svg className="cp-dock-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+      <svg
+        className="cp-dock-svg"
+        viewBox={`0 0 ${w} ${h}`}
+        preserveAspectRatio="none"
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
         <defs>
           <linearGradient id={`cp-sb-fill-${uid}`} x1="0%" y1="0%" x2="0%" y2="100%">
             <stop offset="0%" stopColor={pal.accentPrimary} stopOpacity="0.26" />
@@ -284,6 +304,65 @@ export default function SparkBandSeries({
             strokeWidth="1.2"
           />
         </g>
+
+        {/* Interactive hover crosshair & exact timestamp/value tooltip */}
+        {hoveredPt && (
+          <g className="cp-spark-tooltip" pointerEvents="none">
+            <line
+              x1={hoveredX}
+              y1={padT}
+              x2={hoveredX}
+              y2={padT + plotH}
+              stroke={pal.accentPrimary}
+              strokeOpacity="0.55"
+              strokeWidth="1"
+              strokeDasharray="2 2"
+            />
+            <circle
+              cx={hoveredX}
+              cy={hoveredY}
+              r="3.8"
+              fill={pal.accentPrimary}
+              stroke={pal.bgSurface}
+              strokeWidth="1.2"
+            />
+            {(() => {
+              const valStr = Number.isInteger(hoveredPt.value)
+                ? String(hoveredPt.value)
+                : hoveredPt.value.toFixed(1);
+              const tipText = `${hoveredPt.label.slice(0, 10)} · ${valStr}${data.unit ?? ''}`;
+              const boxW = Math.min(138, Math.max(66, tipText.length * 4.8 + 10));
+              const boxX = Math.max(padL, Math.min(w - padR - boxW, hoveredX - boxW / 2));
+              const boxY = hoveredY > padT + 22 ? hoveredY - 19 : Math.min(padT + plotH - 15, hoveredY + 7);
+              return (
+                <>
+                  <rect
+                    x={boxX}
+                    y={boxY}
+                    width={boxW}
+                    height="13.5"
+                    rx="2"
+                    fill={pal.bgElevated}
+                    fillOpacity="0.96"
+                    stroke={pal.accentPrimary}
+                    strokeWidth="0.9"
+                  />
+                  <text
+                    x={boxX + boxW / 2}
+                    y={boxY + 9.5}
+                    textAnchor="middle"
+                    fontSize="7"
+                    fontWeight="700"
+                    fill={pal.textPrimary}
+                    fontFamily="var(--cp-font-mono, monospace)"
+                  >
+                    {tipText}
+                  </text>
+                </>
+              );
+            })()}
+          </g>
+        )}
 
         {/* First & Last axis labels */}
         <text x={padL} y={h - 2} fontSize="7" fill={pal.textMuted} fontFamily="var(--cp-font-mono, monospace)">

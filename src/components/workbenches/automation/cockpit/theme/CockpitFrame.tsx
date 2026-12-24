@@ -75,7 +75,7 @@ export const THEME_DEFAULT_PALETTES: Record<CockpitThemeArchetype, CockpitThemeP
     capsuleBg: '#171514',
     capsuleBorder: '#e06014',
     capsuleInk: '#fbfaf7',
-    glowAlpha: 0.18,
+    glowAlpha: 0.16,
   },
   atc: {
     bgCanvas: '#030a08',
@@ -105,7 +105,7 @@ export const THEME_DEFAULT_PALETTES: Record<CockpitThemeArchetype, CockpitThemeP
     capsuleBg: '#030a08',
     capsuleBorder: '#00ff88',
     capsuleInk: '#00ff88',
-    glowAlpha: 0.56,
+    glowAlpha: 0.48,
   },
   editorial: {
     bgCanvas: '#f6f2e8',
@@ -165,7 +165,7 @@ export const THEME_DEFAULT_PALETTES: Record<CockpitThemeArchetype, CockpitThemeP
     capsuleBg: '#050b16',
     capsuleBorder: '#00d8ff',
     capsuleInk: '#7ef9ff',
-    glowAlpha: 0.66,
+    glowAlpha: 0.50,
   },
 };
 
@@ -277,7 +277,9 @@ export function resolveCockpitPalette(
 
   const defaultCapsuleBg = dark ? bgCanvas : inkPrimary;
   const defaultCapsuleInk = dark ? accent : bgPanelStrong;
-  const defaultGlowAlpha = dark ? Math.max(0.48, base.glowAlpha) : Math.min(0.18, base.glowAlpha);
+  const defaultGlowAlpha = dark
+    ? Math.min(0.52, Math.max(0.42, base.glowAlpha))
+    : Math.min(0.16, base.glowAlpha);
 
   return {
     bgCanvas,
@@ -353,11 +355,11 @@ export function paletteToCssVars(
     (dark ? withAlpha(p.accent, 0.055) : withAlpha(p.inkPrimary, 0.045));
   const gridDot = dark ? withAlpha(p.accent, 0.15) : withAlpha(p.inkPrimary, 0.12);
   const shadowPanel = dark
-    ? '0 12px 30px rgba(0, 0, 0, 0.62)'
-    : '0 2px 10px rgba(23, 21, 20, 0.045)';
+    ? '0 8px 24px rgba(0, 0, 0, 0.56)'
+    : '0 1px 2px rgba(23, 21, 20, 0.04), 0 6px 18px rgba(23, 21, 20, 0.045)';
   const shadowActive = dark
-    ? `0 0 28px ${withAlpha(p.accent, 0.32)}, 0 0 0 1px ${p.accent}`
-    : `0 8px 22px ${withAlpha(p.accent, 0.15)}, 0 0 0 1px ${p.accent}`;
+    ? `0 0 22px ${withAlpha(p.accent, 0.24)}, 0 0 0 1px ${p.accent}`
+    : `0 6px 20px ${withAlpha(p.accent, 0.13)}, 0 0 0 1px ${p.accent}`;
 
   return {
     colorScheme: dark ? 'dark' : 'light',
