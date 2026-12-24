@@ -594,12 +594,12 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
           <div className="cr-work"><small>{worldView === 'wall' ? 'WORLD · 资产定妆墙' : 'WORLD · 地理地图'}</small><strong>《{title}》</strong><span>{snap ? `${places.length} 个地点 · ${persons.length} 位人物 · ${snap.events.length} 条事件` : '载入中…'}</span></div>
           {snap && <div className="cw-bar-acts">
             <div className="cw-view-seg" role="group" aria-label="世界观视图">
-              <button aria-pressed={worldView === 'wall'} onClick={() => setWorldView('wall')}>定妆墙</button>
-              <button aria-pressed={worldView === 'map'} onClick={() => { setWorldView('map'); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>地理地图</button>
+              <button data-tour-tab="crtv-world-wall" aria-pressed={worldView === 'wall'} onClick={() => setWorldView('wall')}>定妆墙</button>
+              <button data-tour-tab="crtv-world-map" aria-pressed={worldView === 'map'} onClick={() => { setWorldView('map'); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>地理地图</button>
             </div>
             {works.length > 0 && <select className="cw-aswork" aria-label="按作品看" value={asWork ?? ''} onChange={e => { setViewing(null); setAsWork(e.target.value || null); setSel(null); }}><option value="">看草稿（共享世界观）</option>{works.map(w => <option key={w.id} value={w.id}>按《{w.title}》看</option>)}</select>}
             {/* 50：嵌入时右栏默认收起，这个低调开关按需展开（检查 / 待确认 / 细节） */}
-            {embedded && <button className="rh-btn cw-side-toggle" aria-pressed={sideOpen} onClick={() => setSideOpen(v => !v)}
+            {embedded && <button className="rh-btn cw-side-toggle" data-tour-action="crtv-side-toggle" aria-pressed={sideOpen} onClick={() => setSideOpen(v => !v)}
               title={sideOpen ? '收起检查与细节，把宽度还给世界视图' : '展开检查、待确认与实体细节'}>
               检查 / 细节{hard + sus > 0 && <em data-sev={hard ? 'hard' : 'suspect'}>{hard + sus}</em>}
             </button>}
@@ -660,10 +660,10 @@ export default function LiveWorld({ adapter, file, reduced, chrome, dossier, emb
       </section>
       {sideOpen && <aside className="cw-side" aria-label="检查与待确认">
         <nav className="cw-tabs" role="tablist">
-          <button role="tab" aria-selected={tab === 'check'} onClick={() => setTab('check')}>检查<em data-sev={hard ? 'hard' : sus ? 'suspect' : undefined}>{hard + sus || ''}</em></button>
-          <button role="tab" aria-selected={tab === 'props'} onClick={() => setTab('props')}>待确认<em>{pending || ''}</em></button>
-          <button role="tab" aria-selected={tab === 'detail'} onClick={() => setTab('detail')} disabled={!sel}>详情</button>
-          <button role="tab" aria-selected={tab === 'impact'} onClick={() => setTab('impact')}>影响</button>
+          <button role="tab" data-tour-tab="crtv-side-check" aria-selected={tab === 'check'} onClick={() => setTab('check')}>检查<em data-sev={hard ? 'hard' : sus ? 'suspect' : undefined}>{hard + sus || ''}</em></button>
+          <button role="tab" data-tour-tab="crtv-side-props" aria-selected={tab === 'props'} onClick={() => setTab('props')}>待确认<em>{pending || ''}</em></button>
+          <button role="tab" data-tour-tab="crtv-side-detail" aria-selected={tab === 'detail'} onClick={() => setTab('detail')} disabled={!sel}>详情</button>
+          <button role="tab" data-tour-tab="crtv-side-impact" aria-selected={tab === 'impact'} onClick={() => setTab('impact')}>影响</button>
           {!embedded && <button role="tab" aria-selected={tab === 'assistant'} onClick={() => setTab('assistant')}>顾问</button>}
           {selAsset && <button role="tab" aria-selected={tab === 'asset'} onClick={() => setTab('asset')}>素材</button>}
           {form && <button role="tab" aria-selected={tab === 'form'} onClick={() => setTab('form')}>编辑</button>}

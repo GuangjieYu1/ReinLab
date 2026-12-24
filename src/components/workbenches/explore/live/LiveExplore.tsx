@@ -818,7 +818,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       onSave={async p => { await adapter.saveProfile(p); setProfiles(await adapter.profiles()); }} onDelete={async id => { await adapter.deleteProfile(id); setProfiles(await adapter.profiles()); }} /> },
   ] : [
     { id: 'stops', title: '停留点', count: plan.stops.length, grow: true, body: <div className="ex-list">
-      {confirmed.map(s => <button key={s.id} aria-current={s.id === sel || undefined} onClick={() => setSel(s.id)}><em>{labels[s.id]}</em><span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · {s.window ? `${hm(dateToLocal(s.window.start, s.day, tz))}` : '时段未定'}</small></span></button>)}
+      {confirmed.map((s, idx) => <button key={s.id} data-tour-action={`expl-stop-${idx}`} aria-current={s.id === sel || undefined} onClick={() => setSel(s.id)}><em>{labels[s.id]}</em><span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · {s.window ? `${hm(dateToLocal(s.window.start, s.day, tz))}` : '时段未定'}</small></span></button>)}
       {candidates.length > 0 && <small className="exl-xp-sub">候选 · {candidates.length}</small>}
       {candidates.map(s => <button key={s.id} data-cand aria-current={s.id === sel || undefined} onClick={() => setSel(s.id)}><em>{labels[s.id]}</em><span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · 候选</small></span></button>)}
       {plan.stops.length === 0 && <p className="dm-empty">还没有停留点。在右边和助手说说想去哪拍、什么时候、想要什么感觉。</p>}
@@ -902,7 +902,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       <li data-alert={rainy.length > 0 || undefined} title={plan.state === 'ready' && weather?.nextCheckAt ? `下次天气检查：${new Date(weather.nextCheckAt).toLocaleString('zh-CN', { hour12: false })}` : undefined}>
         <small>降水风险</small><b>{weather?.state === 'out_of_range' ? '未进入预报' : rainy.length ? `${hm(dateToLocal(rainy[0].at, day, tz))} ${rainy[0].precipProb}%` : weather?.state === 'ok' ? '低' : '未知'}</b></li>
     </ul>
-    <div className="ex-seg"><button aria-pressed={view === 'map'} onClick={() => setView('map')}>地图</button><button aria-pressed={view === 'doc'} onClick={() => setView('doc')}>计划书</button></div>
+    <div className="ex-seg"><button data-tour-tab="expl-view-map" aria-pressed={view === 'map'} onClick={() => setView('map')}>地图</button><button data-tour-tab="expl-view-doc" aria-pressed={view === 'doc'} onClick={() => setView('doc')}>计划书</button></div>
     {plan.state === 'draft' && <button className="ex-go" disabled={plan.stops.length === 0} onClick={() => void confirmAll()}><i />确认整份计划</button>}
     <button className="rh-btn exl-usage-btn" onClick={() => { setShowUsage(v => !v); adapter.usage().then(setUsage, () => setUsage(null)); }}>用量</button>
   </header>;
@@ -933,7 +933,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
         <button type="submit" className="exl-search-go" disabled={!q.trim()}>搜索</button>
         {found && <ul>{found.length === 0 ? <li className="dm-empty">没找到</li> : found.map((f, i) => <li key={i}><button type="button" onClick={() => { setRehearsing(false); setPop(null); setFocus(v => ({ at: f.at, n: (v?.n ?? 0) + 1, place: { name: f.name, address: f.address, source: f.source.name } })); setFound(null); }}><b>{f.name}</b><small>{f.address ?? ''} · {f.source.name}</small></button></li>)}</ul>}
       </form>
-      {plan.stops.length > 0 && <button type="button" className={rehearsing ? 'rh-btn is-solid exl-rehearse-trigger is-on' : 'rh-btn exl-rehearse-trigger'} title={rehearsing ? '停止地图预演（Esc）' : '在地图上顺次聚焦、缩放与环绕运镜遍历全部停留点'} onClick={() => { if (!rehearsing) { setSel(null); setPop(null); setFollowing(false); setFound(null); } setRehearsing(v => !v); }}>{rehearsing ? '■ 停止预演' : '▶ 预演'}</button>}
+      {plan.stops.length > 0 && <button type="button" data-tour-action="expl-rehearse" className={rehearsing ? 'rh-btn is-solid exl-rehearse-trigger is-on' : 'rh-btn exl-rehearse-trigger'} title={rehearsing ? '停止地图预演（Esc）' : '在地图上顺次聚焦、缩放与环绕运镜遍历全部停留点'} onClick={() => { if (!rehearsing) { setSel(null); setPop(null); setFollowing(false); setFound(null); } setRehearsing(v => !v); }}>{rehearsing ? '■ 停止预演' : '▶ 预演'}</button>}
       {!following && !rehearsing && <button className="rh-btn is-solid" onClick={() => setFollowing(true)}>跟随助手</button>}
       {x.snap.canvas.length > 0 && !rehearsing && <button className="rh-btn" title="撤回最近一笔画布改动（包括助手画的）" onClick={() => void x.run([{ op: 'canvas.undo' }])}>撤回草图</button>}
     </div>
@@ -1016,7 +1016,7 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       : <div className="ex-center exl-spotpick">
         <header><b>机位</b><span>选一个停留点，看构图、光线和白模</span></header>
         {plan.stops.length > 0
-          ? <div className="exl-spotcards">{plan.stops.map(s => <button key={s.id} onClick={() => setSel(s.id)}>
+          ? <div className="exl-spotcards">{plan.stops.map((s, idx) => <button key={s.id} data-tour-action={`expl-spot-card-${idx}`} onClick={() => setSel(s.id)}>
             <em>{labels[s.id]}</em>
             <span><b>{s.name}</b><small>{KIND_TEXT[s.kind]} · {s.state === 'candidate' ? '候选' : '已确认'} · {s.window ? hm(dateToLocal(s.window.start, s.day, tz)) : '时段未定'}</small></span>
             <i aria-hidden="true">→</i>

@@ -13,10 +13,6 @@ import AutomationBench from './automation/AutomationStudio';
 import DataBench from './data/DataStudio';
 import ExplorationBench from '../../data/ExploreStudioData';
 import CurriculumBench from '../../data/CurriculumStudioData';
-import CourseStudio from './course/CourseStudio';
-import ResearchStudio from './research/ResearchStudio';
-import CreativeStudio from './creative/CreativeStudio';
-import ExploreStudio from './explore/ExploreStudio';
 import { isTourDemoMode, useTourState } from '../../tour/tourStore';
 import './workbench-shell.css';
 import InboxHost, { INBOX_REFRESH } from '../inbox/InboxHost';
@@ -160,9 +156,17 @@ export default function WorkbenchStudio() {
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
   }, [menu]);
 
-  const Bench = tourDemo
-    ? { curriculum: CourseStudio, research: ResearchStudio, engineering: EngineeringBench, creative: CreativeStudio, automation: AutomationBench, data: DataBench, exploration: ExploreStudio }[bench]
-    : { curriculum: CurriculumBench, research: ResearchBench, engineering: EngineeringBench, creative: CreativeBench, automation: AutomationBench, data: DataBench, exploration: ExplorationBench }[bench];
+  // 导览演示模式下四台旗舰（CURR / RSCH / EXPL / CRTV）均经 *StudioData 挂载最新真实界面 + 内存 10× 回放适配器；
+  // ENGR / AUTO / DATA 保持既有静态演示工作台。
+  const Bench = {
+    curriculum: CurriculumBench,
+    research: ResearchBench,
+    engineering: EngineeringBench,
+    creative: CreativeBench,
+    automation: AutomationBench,
+    data: DataBench,
+    exploration: ExplorationBench,
+  }[bench];
 
   // 工作台之间的切换在入口的「选择工作台」里完成，这里不再放台签；外壳只留返回、标识、档案切换。
   const chrome: BenchChrome = {

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { navigate } from '../nav';
 import { TourAudioEngine } from './audio';
+import { resetTourReplay, triggerTourReplay } from './demoData';
 import {
   getActAtTime,
   getSubtitleAtTime,
@@ -115,12 +116,52 @@ function findButtonByText(text: string, scope?: string): HTMLElement | null {
   return null;
 }
 
+function isInteractive(el: HTMLElement): boolean {
+  if (!isVisible(el)) return false;
+  if ((el as HTMLButtonElement).disabled) return false;
+  if (el.getAttribute('aria-disabled') === 'true') return false;
+  if (el.dataset.locked === 'true') return false;
+  return true;
+}
+
 function findTabByLabel(label: string): HTMLElement | null {
-  const tabs = Array.from(document.querySelectorAll<HTMLElement>('.en-tabs [role="tab"], [role="tab"]'));
-  for (const el of tabs) {
-    if (!isVisible(el)) continue;
-    if (el.dataset.locked === 'true') continue;
+  const primaryTabs = Array.from(document.querySelectorAll<HTMLElement>('.en-tabs [role="tab"]'));
+  for (const el of primaryTabs) {
+    if (!isInteractive(el)) continue;
     if ((el.textContent ?? '').includes(label)) return el;
+  }
+  const otherTabs = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]'));
+  for (const el of otherTabs) {
+    if (!isInteractive(el)) continue;
+    if ((el.textContent ?? '').includes(label)) return el;
+  }
+  return null;
+}
+
+function findTourTarget(
+  target: string,
+  fallbackLabel?: string,
+  fallbackSelector?: string,
+): { el: HTMLElement; kind: 'tab' | 'action' } | null {
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(target)
+    : target.replace(/["\\]/g, '\\$&');
+  const tabEl = document.querySelector<HTMLElement>(`[data-tour-tab="${escaped}"]`);
+  if (tabEl && isInteractive(tabEl)) return { el: tabEl, kind: 'tab' };
+
+  const actionEl = document.querySelector<HTMLElement>(`[data-tour-action="${escaped}"]`);
+  if (actionEl && isInteractive(actionEl)) return { el: actionEl, kind: 'action' };
+
+  if (fallbackLabel) {
+    const tab = findTabByLabel(fallbackLabel);
+    if (tab) return { el: tab, kind: 'tab' };
+  }
+
+  if (fallbackSelector) {
+    const all = Array.from(document.querySelectorAll<HTMLElement>(fallbackSelector));
+    for (const el of all) {
+      if (isInteractive(el)) return { el, kind: 'action' };
+    }
   }
   return null;
 }
@@ -556,9 +597,60 @@ export function TourDirector() {
           return;
         }
 
+        case 'replay': {
+          playSfx(action.sfx ?? 'extract');
+          triggerTourReplay(action.bench);
+          if (action.beaconLabel) {
+            const beaconEl = await waitForElement(
+              () => {
+                if (action.beaconSelector) {
+                  const hit = document.querySelector<HTMLElement>(action.beaconSelector);
+                  if (isVisible(hit)) return hit;
+                }
+                const fallback = document.querySelector<HTMLElement>('.en-tabs [role="tab"][aria-selected="true"], .en-id');
+                return isVisible(fallback) ? fallback : null;
+              },
+              800,
+              signal,
+            );
+            if (beaconEl && !signal.aborted) {
+              pulseTourBeacon(beaconEl, action.beaconLabel);
+            }
+          }
+          return;
+        }
+
+        case 'click-tour': {
+          const matched: { kind: 'tab' | 'action' } = { kind: 'action' };
+          const el = await waitForElement(
+            () => {
+              const found = findTourTarget(action.target, action.fallbackLabel, action.fallbackSelector);
+              if (!found) return null;
+              matched.kind = found.kind;
+              return found.el;
+            },
+            2400,
+            signal,
+          );
+          if (!el || signal.aborted) return;
+          if (
+            action.skipIfSelected &&
+            (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true')
+          ) {
+            return;
+          }
+          pulseTourBeacon(el, action.beaconLabel ?? action.fallbackLabel ?? action.target);
+          playSfx(action.sfx ?? (matched.kind === 'tab' ? 'shutter' : 'click'));
+          el.click();
+          return;
+        }
+
         case 'click-tab': {
           const tab = await waitForElement(() => findTabByLabel(action.label), 2400, signal);
           if (!tab || signal.aborted) return;
+          if (action.skipIfSelected && tab.getAttribute('aria-selected') === 'true') {
+            return;
+          }
           pulseTourBeacon(tab, action.beaconLabel ?? action.label);
           audio.sfxShutter();
           tab.click();
@@ -617,6 +709,9 @@ export function TourDirector() {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
       audio.stop();
+      if (state.phase === 'idle') {
+        resetTourReplay();
+      }
       firedCuesRef.current.clear();
       firedVoRef.current.clear();
       endedRef.current = false;
@@ -648,6 +743,7 @@ export function TourDirector() {
     if (isFreshRestart) {
       lastRestartSeqRef.current = state.restartSeq;
       if (seekReq) lastSeekSeqRef.current = seekReq.seq;
+      resetTourReplay();
       firedCuesRef.current.clear();
       firedVoRef.current.clear();
       endedRef.current = false;

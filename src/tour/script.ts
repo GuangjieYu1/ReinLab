@@ -47,7 +47,23 @@ export type TourCueAction =
       beaconLabel?: string;
       sfx?: 'click' | 'shutter' | 'extract';
     }
-  | { type: 'click-tab'; label: string; beaconLabel?: string }
+  | {
+      type: 'replay';
+      bench: 'curriculum' | 'research' | 'exploration' | 'creative';
+      beaconLabel?: string;
+      beaconSelector?: string;
+      sfx?: 'click' | 'shutter' | 'extract';
+    }
+  | {
+      type: 'click-tour';
+      target: string;
+      fallbackLabel?: string;
+      fallbackSelector?: string;
+      beaconLabel?: string;
+      sfx?: 'click' | 'shutter' | 'extract';
+      skipIfSelected?: boolean;
+    }
+  | { type: 'click-tab'; label: string; beaconLabel?: string; skipIfSelected?: boolean }
   | {
       type: 'click-button';
       text: string;
@@ -250,16 +266,43 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
       {
-        atSec: 5.8,
-        action: { type: 'click-button', text: '只修失败项', beaconLabel: 'PATCH FAILS', sfx: 'click' },
+        atSec: 1.6,
+        action: {
+          type: 'replay',
+          bench: 'curriculum',
+          beaconLabel: '10× SCOUT REPLAY',
+          beaconSelector: '.en-tabs [aria-selected="true"]',
+          sfx: 'extract',
+        },
       },
       {
-        atSec: 10.6,
-        action: { type: 'click-tab', label: '学习', beaconLabel: '02 LEARN' },
+        atSec: 7.6,
+        action: {
+          type: 'click-tour',
+          target: 'curr-step03',
+          fallbackLabel: '技能地图',
+          beaconLabel: '03 SKILL MAP',
+          sfx: 'shutter',
+        },
       },
       {
-        atSec: 14.2,
-        action: { type: 'click-button', text: '解释这一页', beaconLabel: 'UNIT CONTEXT', sfx: 'click' },
+        atSec: 11.8,
+        action: {
+          type: 'click-tour',
+          target: 'curr-step04',
+          fallbackLabel: '深度学习',
+          beaconLabel: '04 DEEP LEARN',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 15.4,
+        action: {
+          type: 'click',
+          selector: '#curr-open-exam',
+          beaconLabel: '05 EXAM GATE',
+          sfx: 'click',
+        },
       },
     ],
   },
@@ -306,19 +349,47 @@ export const TOUR_ACTS: readonly TourAct[] = [
           sfx: 'shutter',
         },
       },
-      { atSec: 4.8, action: { type: 'click-tab', label: '动画', beaconLabel: '02 LAB' } },
       {
-        atSec: 8.4,
-        action: { type: 'click-button', text: '多头注意力', beaconLabel: 'MULTI-HEAD', sfx: 'click' },
-      },
-      { atSec: 10.9, action: { type: 'click-tab', label: '复现', beaconLabel: '03 REPRO' } },
-      {
-        atSec: 14.3,
+        atSec: 1.4,
         action: {
-          type: 'click-button',
-          text: '群研',
-          scope: '.rs-modes',
-          beaconLabel: 'SWARM MODE',
+          type: 'click-tour',
+          target: 'rsch-swarm',
+          fallbackLabel: '群研',
+          beaconLabel: '02 SWARM',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 2.4,
+        action: {
+          type: 'replay',
+          bench: 'research',
+          beaconLabel: '10× SWARM REPLAY',
+          beaconSelector: '.en-tabs [aria-selected="true"]',
+          sfx: 'extract',
+        },
+      },
+      {
+        atSec: 6.2,
+        action: { type: 'click-tab', label: '通信', beaconLabel: 'SWARM BUS' },
+      },
+      {
+        atSec: 9.8,
+        action: {
+          type: 'click-tour',
+          target: 'rsch-master',
+          fallbackLabel: '定稿',
+          beaconLabel: '01 MASTER',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 15.2,
+        action: {
+          type: 'click-tour',
+          target: 'rsch-vault',
+          fallbackLabel: '证据库',
+          beaconLabel: '03 VAULT',
           sfx: 'shutter',
         },
       },
@@ -416,18 +487,31 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
       {
-        atSec: 4.5,
-        action: { type: 'click-button', text: '年表', scope: '.cr-seg', beaconLabel: 'TIMELINE', sfx: 'click' },
+        atSec: 0.6,
+        action: { type: 'click-tab', label: '世界', beaconLabel: '01 WORLD', skipIfSelected: true },
       },
       {
-        atSec: 7.4,
-        action: { type: 'click-button', text: '地图', scope: '.cr-seg', beaconLabel: 'WORLD MAP', sfx: 'click' },
+        atSec: 1.6,
+        action: {
+          type: 'replay',
+          bench: 'creative',
+          beaconLabel: '10× STUDIO REPLAY',
+          beaconSelector: '.en-tabs [aria-selected="true"]',
+          sfx: 'extract',
+        },
       },
-      { atSec: 10.2, action: { type: 'click-tab', label: '小说', beaconLabel: '02 NOVEL' } },
       {
-        atSec: 13.6,
-        action: { type: 'click-button', text: '节拍板', scope: '.cr-seg', beaconLabel: 'BEAT BOARD', sfx: 'click' },
+        atSec: 4.2,
+        action: {
+          type: 'click-tour',
+          target: 'crtv-world-map',
+          beaconLabel: 'WORLD MAP',
+          sfx: 'click',
+        },
       },
+      { atSec: 7.4, action: { type: 'click-tab', label: '正文', beaconLabel: '02 STORY' } },
+      { atSec: 11.2, action: { type: 'click-tab', label: '分镜', beaconLabel: '03 STORYBOARD' } },
+      { atSec: 14.8, action: { type: 'click-tab', label: '素材', beaconLabel: '04 VAULT' } },
     ],
   },
 
@@ -521,9 +605,28 @@ export const TOUR_ACTS: readonly TourAct[] = [
           sfx: 'shutter',
         },
       },
-      { atSec: 5.0, action: { type: 'click-tab', label: '机位', beaconLabel: '02 SPOT 2.5D' } },
-      { atSec: 9.4, action: { type: 'click-tab', label: '现场', beaconLabel: '03 FIELD' } },
-      { atSec: 13.1, action: { type: 'click-tab', label: '回顾', beaconLabel: '04 REVIEW' } },
+      {
+        atSec: 1.6,
+        action: {
+          type: 'replay',
+          bench: 'exploration',
+          beaconLabel: '10× ROUTE REPLAY',
+          beaconSelector: '.en-tabs [aria-selected="true"]',
+          sfx: 'extract',
+        },
+      },
+      {
+        atSec: 7.6,
+        action: {
+          type: 'click-tour',
+          target: 'expl-stop-0',
+          fallbackSelector: '.ex-list button',
+          beaconLabel: '港东五街 · SPOT',
+          sfx: 'click',
+        },
+      },
+      { atSec: 10.2, action: { type: 'click-tab', label: '机位', beaconLabel: '02 SPOT DETAILS' } },
+      { atSec: 14.2, action: { type: 'click-tab', label: '现场', beaconLabel: '03 FIELD' } },
     ],
   },
 

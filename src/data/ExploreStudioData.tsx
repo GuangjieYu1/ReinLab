@@ -3,10 +3,11 @@ import ExploreStudio from "../components/workbenches/explore/ExploreStudio";
 import LiveExplore from "../components/workbenches/explore/live/LiveExplore";
 import { createMemoryExploreAdapter } from "../components/workbenches/explore/live/memoryAdapter";
 import type { BenchProps } from "../components/workbenches/WorkbenchStudio";
-import { liveBackend } from "./research-live";
+import { isTourDemoMode, useTourState } from "../tour/tourStore";
+import { getTourExploreAdapter } from "../tour/demoData";
+import { liveBackend, currentAccountId } from "./research-live";
 import { createLiveExploreAdapter } from "./explore-live";
 import FieldPage from "../components/workbenches/explore/live/field/FieldPage";
-import { currentAccountId } from "./research-live";
 import {
   applyDelegationToPlan,
   decideDelegation,
@@ -21,23 +22,32 @@ import {
 } from "./delegation-live";
 
 /**
- * 探索台：真实模式接控制面（每份档案一个适配器）；演示模式仍是京都示例。
- * 演示模式下加 ?explore=memory 可以看真实界面的本地内存版（真实地图，不连后端、不调模型）。
+ * 探索台：
+ * - 导览演示模式（isTourDemoMode）：挂载最新 LiveExplore + 大连冬季海岸线旅拍零网络内存回放适配器（绝不触发后端 /v1/approvals 或 SSE）；
+ * - 真实模式（liveBackend）：接控制面（每份档案一个适配器）；
+ * - 非导览 mock 模式：保留京都示例（?explore=memory 可看本地内存版）。
  */
 export default function ExploreStudioData(props: BenchProps) {
+  useTourState();
+  const tourDemo = isTourDemoMode();
   const dossierId = props.dossier?.id;
-  const memory = !liveBackend && new URLSearchParams(window.location.search).get("explore") === "memory";
+  const memory = !tourDemo && !liveBackend && new URLSearchParams(window.location.search).get("explore") === "memory";
+
   const adapter = useMemo(
-    () => (liveBackend && dossierId ? createLiveExploreAdapter(dossierId) : memory ? createMemoryExploreAdapter() : undefined),
-    [dossierId, memory]
+    () =>
+      tourDemo
+        ? getTourExploreAdapter(dossierId ?? "mock-exploration-0")
+        : liveBackend && dossierId
+          ? createLiveExploreAdapter(dossierId)
+          : memory
+            ? createMemoryExploreAdapter()
+            : undefined,
+    [tourDemo, dossierId, memory],
   );
-  if (!adapter) return <ExploreStudio {...props} />;
-  // 手机：工作台三栏放不下，直接进全屏现场（09-explore-v2.md：手机 / iPad 各一套）
-  if (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches && props.dossier)
-    return <FieldPage adapter={adapter} title={props.dossier.title} dossierId={props.dossier.id} accountId={currentAccountId() ?? ""} />;
+
   const onDelegate = useMemo(
     () =>
-      liveBackend && dossierId
+      !tourDemo && liveBackend && dossierId
         ? (
             question: string,
             background: string,
@@ -67,11 +77,12 @@ export default function ExploreStudioData(props: BenchProps) {
               href: researchHref(r.researchDossierId),
             }))
         : undefined,
-    [dossierId],
+    [tourDemo, dossierId],
   );
+
   const delegationApi = useMemo(
     () =>
-      liveBackend && dossierId
+      !tourDemo && liveBackend && dossierId
         ? {
             list: () => listDelegations(dossierId),
             adopt: (id: string, resultVersion?: number) => decideDelegation(id, "adopt", resultVersion),
@@ -83,7 +94,24 @@ export default function ExploreStudioData(props: BenchProps) {
             href: researchHref,
           }
         : undefined,
-    [dossierId],
+    [tourDemo, dossierId],
   );
-  return <LiveExplore key={dossierId ?? "memory"} {...props} adapter={adapter} onDelegate={onDelegate} delegationApi={delegationApi} />;
+
+  if (!adapter) return <ExploreStudio {...props} />;
+  const demoDossier =
+    tourDemo && props.dossier ? { ...props.dossier, title: "大连冬季海岸线旅拍" } : props.dossier;
+  // 手机：工作台三栏放不下，直接进全屏现场（09-explore-v2.md：手机 / iPad 各一套）
+  if (!tourDemo && typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches && props.dossier)
+    return <FieldPage adapter={adapter} title={props.dossier.title} dossierId={props.dossier.id} accountId={currentAccountId() ?? ""} />;
+
+  return (
+    <LiveExplore
+      key={tourDemo ? `tour-${dossierId ?? "expl"}` : (dossierId ?? "memory")}
+      {...props}
+      dossier={demoDossier}
+      adapter={adapter}
+      onDelegate={onDelegate}
+      delegationApi={delegationApi}
+    />
+  );
 }
