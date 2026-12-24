@@ -89,5 +89,12 @@
 .en-tabs button[aria-selected='true'] > b::after { content:''; display:inline-block; width:6px; height:6px; margin-left:4px; background:var(--rh-accent); vertical-align:top; }
 .en-pulse-base { fill:none; stroke:var(--rh-line); stroke-width:1; }
 .en-tabs button em.en-lock { background:none; border-color:var(--rh-ink-4); color:var(--rh-ink-4); } .en-tabs button[data-locked] > b, .en-tabs button[data-locked] > span { opacity:.45; }
+/* 面签指示条：升级为 UI Moments 弹簧过冲滑移 + 首帧无闪烁 */
+.en-tabs-bar { transition:transform 380ms var(--rh-ease-spring), width 320ms var(--rh-ease-snap); will-change:transform, width; }
+.en-tabs-bar[data-ready='false'] { transition:none; }
+.en-tabs button { transition:background var(--rh-dur-1), transform 180ms var(--rh-ease-elastic); }
+.en-tabs button:active:not(:disabled) { transform:scale(.97); transition-duration:var(--rh-d-press); transition-timing-function:var(--rh-ease-press); }
+.wb .en-faces > .wb-back { transition:color var(--rh-dur-1), background var(--rh-dur-1), transform 180ms var(--rh-ease-elastic); }
+.wb .en-faces > .wb-back:active { transform:scale(.94); transition-duration:var(--rh-d-press); transition-timing-function:var(--rh-ease-press); }
 /* 工作区外层不可被滚动：浏览器把焦点元素滚进视野时，不会再连带把整个工作区横向挤偏 */
 .en-stage, .en-face, .en-face > * { overflow:clip; }

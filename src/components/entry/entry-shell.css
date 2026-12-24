@@ -71,6 +71,28 @@
 .entry-comparison[data-shell='entry'] .entry-path-footer > div > span.active { color:#141213; }
 .entry-comparison[data-shell='entry'] .entry-path-footer b { font-size:10.5px; }
 .entry-comparison[data-shell='entry'] .entry-path-footer .active b { color:#141213; font-weight:500; }
+.entry-comparison[data-shell='entry'] .entry-footer-right { display:flex; align-items:center; gap:14px; }
+.entry-comparison[data-shell='entry'] .entry-tour-trigger {
+  border:1px solid color-mix(in srgb, #9a9792 48%, transparent);
+  background:transparent;
+  color:#6b6865;
+  font:400 10px/1 'IBM Plex Mono',monospace;
+  letter-spacing:.12em;
+  text-transform:uppercase;
+  padding:4px 8px;
+  opacity:.54;
+  cursor:pointer;
+  pointer-events:auto;
+  transition:opacity .22s ease, color .22s ease, border-color .22s ease, background-color .22s ease;
+}
+.entry-comparison[data-shell='entry'] .entry-tour-trigger:hover,
+.entry-comparison[data-shell='entry'] .entry-tour-trigger:focus-visible {
+  opacity:1;
+  color:#ff7a1a;
+  border-color:#ff7a1a;
+  background:color-mix(in srgb, #ff7a1a 6%, transparent);
+  outline:none;
+}
 .entry-comparison[data-shell='entry'] .entry-local-note { font-size:10.5px; letter-spacing:.1em; padding-right:0; }
 
 /* Files → 选台：选台不重播开场，以就位状态浮现；回飞的标识落地前，选台上的同一枚标识先隐去 */
@@ -113,8 +135,10 @@
   animation:fx-nav-in .5s var(--rh-ease-enter, cubic-bezier(.16,1,.3,1)) .2s both; }
 @keyframes fx-nav-in { from { opacity:0; transform:translateY(10px); } }
 .entry-comparison[data-shell='entry'][data-leaving] .fx-nav { opacity:0; transform:translateY(8px); transition:opacity .2s ease, transform .2s ease; }
-.fx-nav button { display:grid; place-items:center; width:44px; height:44px; padding:0; border:0; background:transparent; color:#141213; cursor:pointer; transition:background .2s ease, color .2s ease; }
+.fx-nav button { display:grid; place-items:center; width:44px; height:44px; padding:0; border:0; background:transparent; color:#141213; cursor:pointer;
+  transition:background .2s ease, color .2s ease, transform 180ms var(--rh-ease-elastic, cubic-bezier(.2,.9,.34,1.16)); }
 .fx-nav button:hover { background:#141213; color:#f0eeea; }
+.fx-nav button:active:not(:disabled) { transform:scale(.92); transition-duration:var(--rh-d-press, 45ms); transition-timing-function:var(--rh-ease-press, cubic-bezier(.2,.8,.2,1)); }
 .fx-nav-count { display:grid; grid-template-columns:auto auto auto; align-items:baseline; column-gap:12px; }
 .fx-nav-count span { grid-column:1 / -1; margin-bottom:10px; font:400 10.5px/1 'IBM Plex Mono',monospace; letter-spacing:.14em; color:#6b6865; }
 .fx-nav-count b { font:400 54px/.9 'Archivo',sans-serif; font-stretch:112%; letter-spacing:-.02em; animation:fx-count-in .24s var(--rh-ease-enter, cubic-bezier(.16,1,.3,1)) both; }
@@ -123,8 +147,9 @@
 .fx-nav-count em { font:normal 400 22px/1 'Archivo',sans-serif; color:#9a9792; }
 .fx-nav-rows { display:flex; align-items:center; gap:14px; }
 .fx-ticks { display:flex; align-items:center; gap:10px; padding:0 4px; }
-.fx-ticks i { width:1px; height:12px; background:#9a9792; transition:height .25s ease, background .25s ease, width .25s ease; }
-.fx-ticks i[data-on] { width:2px; height:26px; background:#ff7a1a; }
+.fx-ticks i { width:1px; height:12px; background:#9a9792; transform-origin:center;
+  transition:height 340ms var(--rh-ease-spring, cubic-bezier(.3,1.45,.5,1)), background 200ms ease, width 260ms var(--rh-ease-spring, cubic-bezier(.3,1.45,.5,1)), transform 340ms var(--rh-ease-spring, cubic-bezier(.3,1.45,.5,1)); }
+.fx-ticks i[data-on] { width:2px; height:26px; background:#ff7a1a; transform:translateY(-2px); }
 .fx-nav-cols { display:flex; align-items:center; gap:18px; }
 .fx-nav-cols div { display:grid; gap:6px; min-width:150px; }
 .fx-nav-cols small { font:400 10px/1 'IBM Plex Mono',monospace; letter-spacing:.14em; color:#6b6865; }

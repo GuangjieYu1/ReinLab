@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Settings } from 'lucide-react';
 import type { GatewayStatus, ModelSettings, UsageQuery, UsageSummary } from '../../../packages/contracts/src/settings';
@@ -63,6 +63,57 @@ export default function SettingsPanel({
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const bodyRef = useRef<HTMLElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  const navBarRef = useRef<HTMLSpanElement | null>(null);
+  const navReadyRef = useRef(false);
+
+  const measureNav = useCallback(() => {
+    const container = navRef.current;
+    const bar = navBarRef.current;
+    if (!container || !bar) return;
+    const active = container.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!active) {
+      bar.style.opacity = '0';
+      return;
+    }
+    const top = active.offsetParent === container
+      ? active.offsetTop
+      : active.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    const height = active.offsetHeight || active.getBoundingClientRect().height;
+    bar.style.opacity = '1';
+    bar.style.height = `${height}px`;
+    bar.style.transform = `translate3d(0, ${top}px, 0)`;
+  }, []);
+
+  useLayoutEffect(() => {
+    const bar = navBarRef.current;
+    if (bar && !navReadyRef.current) bar.dataset.ready = 'false';
+    measureNav();
+    if (!navReadyRef.current) {
+      const raf = window.requestAnimationFrame(() => {
+        navReadyRef.current = true;
+        if (navBarRef.current) navBarRef.current.dataset.ready = 'true';
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [tab, measureNav]);
+
+  useEffect(() => {
+    const container = navRef.current;
+    if (!container) return;
+    let cancelled = false;
+    const ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => { if (!cancelled) measureNav(); })
+      : null;
+    ro?.observe(container);
+    const onResize = () => { if (!cancelled) measureNav(); };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+    };
+  }, [measureNav]);
 
   const notify = useCallback((msg: string, isError = false) => {
     if (isError) {
@@ -165,7 +216,7 @@ export default function SettingsPanel({
   const currentTab = TABS.find(t => t.id === tab)!;
 
   const panel = (
-    <section className={`ibx st ${standalone ? 'st-standalone' : ''}`} role="dialog" aria-modal={!standalone} aria-label="系统设置总控">
+    <section className={`ibx st ${standalone ? 'st-standalone' : 'rh-pop-in'}`} role="dialog" aria-modal={!standalone} aria-label="系统设置总控">
       <header className="ibx-head">
         <span className="ibx-mark">SET</span>
         <div className="ibx-title">
@@ -178,10 +229,13 @@ export default function SettingsPanel({
       </header>
 
       <div className="st-shell">
-        <nav className="st-nav" aria-label="设置分区">
+        <nav className="st-nav" ref={navRef} role="tablist" aria-orientation="vertical" aria-label="设置分区" data-sliding="true">
+          <span className="st-nav-slider" ref={navBarRef} aria-hidden="true" />
           {TABS.map(item => (
             <button
               key={item.id}
+              role="tab"
+              aria-selected={tab === item.id}
               className={`st-nav-item ${tab === item.id ? 'is-active' : ''}`}
               onClick={() => setTab(item.id)}
             >
@@ -190,7 +244,7 @@ export default function SettingsPanel({
                 <span>{item.label}</span>
                 <small>{item.sub}</small>
               </div>
-              {item.id === 'deps' && issueCount > 0 && <em className="st-nav-badge">{issueCount}</em>}
+              {item.id === 'deps' && issueCount > 0 && <em key={issueCount} className="st-nav-badge rh-badge-pop">{issueCount}</em>}
             </button>
           ))}
         </nav>
@@ -204,61 +258,63 @@ export default function SettingsPanel({
           {error && <p className="st-err" role="alert">{error}</p>}
           {note && <p className="st-note" role="status">{note}</p>}
 
-          {tab === 'models' &&
-            (!modelData ? (
-              <p className="rh-micro">读取模型与网关配置中…</p>
-            ) : (
-              <ModelsGatewayTab
-                api={api}
-                settings={modelData.settings}
-                gateway={gateway}
-                fallback={modelData.fallback}
-                onRefresh={loadModels}
-                onNotify={notify}
+          <div key={tab} className="st-tab-panel">
+            {tab === 'models' &&
+              (!modelData ? (
+                <p className="rh-micro">读取模型与网关配置中…</p>
+              ) : (
+                <ModelsGatewayTab
+                  api={api}
+                  settings={modelData.settings}
+                  gateway={gateway}
+                  fallback={modelData.fallback}
+                  onRefresh={loadModels}
+                  onNotify={notify}
+                />
+              ))}
+
+            {tab === 'deps' &&
+              (infraDenied ? (
+                <p className="st-warn">{infraDenied}</p>
+              ) : !deps ? (
+                <p className="rh-micro">体检 17 项本地与开源依赖中…</p>
+              ) : (
+                <DepsInfraTab api={api} deps={deps} onReload={loadDeps} onNotify={notify} />
+              ))}
+
+            {tab === 'integrations' &&
+              (infraDenied ? (
+                <p className="st-warn">{infraDenied}</p>
+              ) : !integrations ? (
+                <p className="rh-micro">读取外围集成与密钥状态中…</p>
+              ) : (
+                <IntegrationsTab
+                  api={api}
+                  items={integrations}
+                  onReload={loadIntegrations}
+                  onUpdateItem={updated =>
+                    setIntegrations(prev => (prev ? prev.map(item => (item.id === updated.id ? updated : item)) : [updated]))
+                  }
+                  onNotify={notify}
+                />
+              ))}
+
+            {tab === 'usage' && (
+              <UsageTab
+                usage={usage}
+                query={usageQuery}
+                loading={usageLoading}
+                onChangeQuery={q => setUsageQuery(q)}
               />
-            ))}
+            )}
 
-          {tab === 'deps' &&
-            (infraDenied ? (
-              <p className="st-warn">{infraDenied}</p>
-            ) : !deps ? (
-              <p className="rh-micro">体检 17 项本地与开源依赖中…</p>
-            ) : (
-              <DepsInfraTab api={api} deps={deps} onReload={loadDeps} onNotify={notify} />
-            ))}
-
-          {tab === 'integrations' &&
-            (infraDenied ? (
-              <p className="st-warn">{infraDenied}</p>
-            ) : !integrations ? (
-              <p className="rh-micro">读取外围集成与密钥状态中…</p>
-            ) : (
-              <IntegrationsTab
-                api={api}
-                items={integrations}
-                onReload={loadIntegrations}
-                onUpdateItem={updated =>
-                  setIntegrations(prev => (prev ? prev.map(item => (item.id === updated.id ? updated : item)) : [updated]))
-                }
-                onNotify={notify}
-              />
-            ))}
-
-          {tab === 'usage' && (
-            <UsageTab
-              usage={usage}
-              query={usageQuery}
-              loading={usageLoading}
-              onChangeQuery={q => setUsageQuery(q)}
-            />
-          )}
-
-          {tab === 'storage' &&
-            (infraDenied ? (
-              <p className="st-warn">{infraDenied}</p>
-            ) : (
-              <StorageTab api={api} storage={storage} onReload={loadStorage} onNotify={notify} />
-            ))}
+            {tab === 'storage' &&
+              (infraDenied ? (
+                <p className="st-warn">{infraDenied}</p>
+              ) : (
+                <StorageTab api={api} storage={storage} onReload={loadStorage} onNotify={notify} />
+              ))}
+          </div>
         </main>
       </div>
     </section>

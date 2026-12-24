@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CopyButton, HoldButton, useSlidingBar } from '../rhine/micro';
 import type { UsageQuery, UsageSummary } from '../../../packages/contracts/src/settings';
 import type { CleanInput, StorageView } from '../../../packages/contracts/src/infra';
 import type { SettingsAdapter } from '../../data/settings-live';
@@ -45,13 +46,19 @@ export function UsageTab({
   loading: boolean;
   onChangeQuery: (q: UsageQuery) => void;
 }) {
+  const rangeSeg = useSlidingBar<HTMLDivElement>([query.range]);
+  const groupSeg = useSlidingBar<HTMLDivElement>([query.groupBy]);
+
   return (
     <div className="st-stack">
       <div className="st-toolbar">
-        <div className="st-seg">
+        <div className="st-seg" role="tablist" aria-label="时间范围" ref={rangeSeg.containerRef} data-sliding="true">
+          <span className="rh-slide-bar st-seg-bar" ref={rangeSeg.barRef} aria-hidden="true" />
           {(['24h', '7d', '30d', 'all'] as const).map(r => (
             <button
               key={r}
+              role="tab"
+              aria-selected={query.range === r}
               className={`st-seg-btn ${query.range === r ? 'is-active' : ''}`}
               onClick={() => onChangeQuery({ ...query, range: r })}
             >
@@ -59,10 +66,13 @@ export function UsageTab({
             </button>
           ))}
         </div>
-        <div className="st-seg">
+        <div className="st-seg" role="tablist" aria-label="汇总维度" ref={groupSeg.containerRef} data-sliding="true">
+          <span className="rh-slide-bar st-seg-bar" ref={groupSeg.barRef} aria-hidden="true" />
           {(['provider', 'model', 'bench', 'purpose', 'dossier'] as const).map(g => (
             <button
               key={g}
+              role="tab"
+              aria-selected={query.groupBy === g}
               className={`st-seg-btn ${query.groupBy === g ? 'is-active' : ''}`}
               onClick={() => onChangeQuery({ ...query, groupBy: g })}
             >
@@ -78,7 +88,7 @@ export function UsageTab({
         <p className="st-muted">暂无用量数据。</p>
       ) : (
         <>
-          <div className="st-kpi-bar">
+          <div className="st-kpi-bar rh-stagger">
             <div className="st-kpi">
               <span>已知花费</span>
               <b>{fmtCny(usage.totalCostCny, usage.unknownCalls)}</b>
@@ -162,8 +172,7 @@ export function StorageTab({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
 
-  const clean = async (kind: CleanInput['kind'], label: string) => {
-    if (!confirm(`确认安全清理「${label}」？仅清理当前账号已结束任务的临时文件，绝不会触碰 junk 留档、资产库或用户目录。`)) return;
+  const clean = async (kind: CleanInput['kind']) => {
     setBusy(kind);
     try {
       const res = await api.cleanStorage(kind);
@@ -181,11 +190,14 @@ export function StorageTab({
 
   return (
     <div className="st-stack">
-      <div className="st-kpi-bar">
+      <div className="st-kpi-bar rh-stagger">
         <div className="st-kpi">
           <span>部署模式</span>
           <b>{storage.mode === 'local_mac' ? '本机 macOS 开发态' : '无头服务器模式'}</b>
-          <small>{storage.cwd}</small>
+          <div className="st-path-copy">
+            <small>{storage.cwd}</small>
+            <CopyButton text={storage.cwd} label="复制" copiedLabel="已复制" size="sm" aria-label="复制运行目录路径" />
+          </div>
         </div>
         <div className="st-kpi">
           <span>本地数据库端口</span>
@@ -202,7 +214,7 @@ export function StorageTab({
           </div>
           <button className="st-ghost-btn" onClick={() => void onReload()}>重新扫描</button>
         </div>
-        <div className="st-ledger">
+        <div className="st-ledger rh-stagger">
           {storage.directories.map(dir => {
             const meta = DIR_LABELS[dir.id] ?? { label: dir.id };
             const pct = dir.bytes ? Math.max(1.5, Math.round((dir.bytes / maxBytes) * 100)) : 0;
@@ -217,7 +229,10 @@ export function StorageTab({
                 <div className="st-bar">
                   <i style={{ width: `${pct}%` }} />
                 </div>
-                <code className="st-path">{dir.path}</code>
+                <div className="st-path-copy">
+                  <code className="st-path">{dir.path}</code>
+                  <CopyButton text={dir.path} label="复制" copiedLabel="已复制" size="sm" aria-label={`复制 ${meta.label} 路径`} />
+                </div>
               </div>
             );
           })}
@@ -228,24 +243,30 @@ export function StorageTab({
         <div className="st-sec-head">
           <div>
             <h3>安全临时缓存清理</h3>
-            <p>严格限定已完成任务的临时/预览目录；绝不触碰 junk 留档、研究证据与素材库</p>
+            <p>严格限定已完成任务的临时/预览目录；绝不触碰 junk 留档、研究证据与素材库 · 按住 0.8 秒确认执行</p>
           </div>
         </div>
         <div className="st-clean-row">
-          <button
-            className="st-ghost-btn"
+          <HoldButton
+            variant="danger"
+            duration={800}
             disabled={busy !== null}
-            onClick={() => void clean('completed_temp', '已完成任务临时文件')}
+            holdingLabel="按住确认清理…"
+            aria-label="按住 0.8 秒清理已完成任务临时文件"
+            onConfirm={() => void clean('completed_temp')}
           >
-            {busy === 'completed_temp' ? '清理中…' : '清理已完成任务临时文件'}
-          </button>
-          <button
-            className="st-ghost-btn"
+            {busy === 'completed_temp' ? '清理中…' : '按住清理已完成任务临时文件'}
+          </HoldButton>
+          <HoldButton
+            variant="danger"
+            duration={800}
             disabled={busy !== null}
-            onClick={() => void clean('completed_preview', '已完成任务预览缓存')}
+            holdingLabel="按住确认清理…"
+            aria-label="按住 0.8 秒清理预览缓存"
+            onConfirm={() => void clean('completed_preview')}
           >
-            {busy === 'completed_preview' ? '清理中…' : '清理预览缓存'}
-          </button>
+            {busy === 'completed_preview' ? '清理中…' : '按住清理预览缓存'}
+          </HoldButton>
         </div>
       </section>
     </div>

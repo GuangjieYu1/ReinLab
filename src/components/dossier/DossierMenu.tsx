@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Artifact, BenchId, Confirmation, Dossier, DossierSummary } from './adapter';
 import { DossierError } from './adapter';
 import { dossiers, useBenchDossiers, when } from './store';
+import { useSlidingBar } from '../rhine/micro';
 import './dossier.css';
 
 const WORK: Record<DossierSummary['work']['state'], string> = { idle: '', running: '运行中', waiting: '等你处理', failed: '上次失败' };
@@ -29,6 +30,7 @@ export default function DossierMenu({ bench, noun, current, onSwitch, onConfirm,
   const pickCourse = () => run(async () => setPicking(await dossiers().courses()));
   const attach = (courseId: string) => current && run(async () => { await dossiers().attachCourse(current.id, courseId); setPicking(null); setArts(await dossiers().artifacts(current.id)); });
   const input = useRef<HTMLInputElement>(null);
+  const seg = useSlidingBar<HTMLDivElement>([view]);
 
   useEffect(() => { if (current) dossiers().artifacts(current.id).then(setArts, () => setArts([])); else setArts(null); }, [current?.id, current?.version]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (editing || creating) input.current?.focus(); }, [editing, creating]);
@@ -47,7 +49,7 @@ export default function DossierMenu({ bench, noun, current, onSwitch, onConfirm,
     setCreating(false); setNewTitle(''); onSwitch(d.id);
   });
 
-  return <div className="dm" role="dialog" aria-label={`${noun}档案`}>
+  return <div className="dm rh-pop-in" role="dialog" aria-label={`${noun}档案`}>
     {current && <section className="dm-cur">
       <span className="rh-micro">当前档案 · {LIFE[current.lifecycle]}{WORK[current.work.state] && ` · ${WORK[current.work.state]}`}</span>
       {editing === 'title'
@@ -78,12 +80,16 @@ export default function DossierMenu({ bench, noun, current, onSwitch, onConfirm,
     <section className="dm-list">
       <div className="dm-tools">
         <input value={q} onChange={e => setQ(e.target.value)} placeholder={`搜索${noun}`} aria-label={`搜索${noun}`} />
-        <div className="dm-seg" role="tablist"><button aria-selected={view === 'active'} onClick={() => setView('active')}>进行中</button><button aria-selected={view === 'archived'} onClick={() => setView('archived')}>已归档</button></div>
+        <div className="dm-seg" role="tablist" ref={seg.containerRef} data-sliding="true">
+          <span className="rh-slide-bar" ref={seg.barRef} aria-hidden="true" />
+          <button aria-selected={view === 'active'} onClick={() => setView('active')}>进行中</button>
+          <button aria-selected={view === 'archived'} onClick={() => setView('archived')}>已归档</button>
+        </div>
       </div>
       {error && <p className="dm-msg">{error}</p>}
       <div className="dm-scroll">
         {items === null ? <p className="dm-empty">正在读取…</p> : items.length === 0 ? <p className="dm-empty">{q ? '没有匹配的档案' : view === 'archived' ? '没有归档的档案' : `这个工作台还没有${noun}档案`}</p>
-          : <ol>{items.map(d => <li key={d.id}><button aria-current={d.id === current?.id || undefined} onClick={() => onSwitch(d.id)}>
+          : <ol key={view} className="rh-stagger">{items.map(d => <li key={d.id}><button aria-current={d.id === current?.id || undefined} onClick={() => onSwitch(d.id)}>
             <b>{d.title}</b>
             <small>{[when(d.lastActivityAt), d.progress, WORK[d.work.state], d.pending ? `${d.pending} 件待处理` : '', d.artifacts.total ? `${d.artifacts.total} 项成果` : ''].filter(Boolean).join(' · ')}</small>
           </button></li>)}</ol>}

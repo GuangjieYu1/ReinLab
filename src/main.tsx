@@ -7,6 +7,9 @@ import { liveBackend, restoreSession, sessionState, subscribeSession } from './d
 import { liveEntryAuth } from './data/entry-live';
 import { liveInboxAdapter } from './data/inbox-live';
 import InboxHost from './components/inbox/InboxHost';
+import TourDirector from './tour/Director';
+import TourOverlay from './tour/TourOverlay';
+import { isTourDemoMode, startTour, useTourState } from './tour/tourStore';
 import './styles.css';
 
 const WorkbenchStudio = lazy(() => import('./components/workbenches/WorkbenchStudio'));
@@ -18,8 +21,13 @@ const SettingsPanel = lazy(() => import('./components/settings/SettingsPanel'));
 const OfflineFieldPage = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage'));
 const OfflinePacksList = lazy(() => import('./components/workbenches/explore/live/field/OfflineFieldPage').then(m => ({ default: m.OfflinePacksList })));
 
+// URL 带 ?tour=1 时首帧即切入隔离示例导览（音频解锁门禁），不闪登录恢复或离线页。
+if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('tour') === '1') {
+  startTour({ fromGesture: false });
+}
+
 // 正式产品：入口（默认）→ 工作台。演示区：?preview=rhine（设计语言样张）、?preview=inbox（收件箱 mock 预览）。
-function Page({ preview }: { preview: string | null }) {
+function Page({ preview, tourDemo }: { preview: string | null; tourDemo: boolean }) {
   if (preview === '__blank') return null;
   if (preview === 'field-offline') return <Suspense fallback={null}><OfflineFieldPage /></Suspense>;
   if (preview === 'settings') return <Suspense fallback={null}><SettingsPanel standalone onClose={() => { window.location.search = '?preview=entry'; }} /></Suspense>;
@@ -28,17 +36,19 @@ function Page({ preview }: { preview: string | null }) {
     : preview === 'template' || preview === 'rhine'
     ? <Suspense fallback={<div role="status" style={{ padding: 30 }}>正在展开工作台设计模板…</div>}><RhineSpecimen /></Suspense>
     : preview === 'inbox'
-    ? <Suspense fallback={null}>{liveBackend ? <InboxHost autoOpen adapter={liveInboxAdapter} /> : <InboxPreview />}</Suspense>
-    : <Suspense fallback={null}><RhineEntry auth={liveBackend ? liveEntryAuth : new URLSearchParams(window.location.search).get('auth') === 'live' ? previewLiveAuth : undefined} /></Suspense>;
+    ? <Suspense fallback={null}>{liveBackend && !tourDemo ? <InboxHost autoOpen adapter={liveInboxAdapter} /> : <InboxPreview />}</Suspense>
+    : <Suspense fallback={null}><RhineEntry auth={tourDemo ? undefined : liveBackend ? liveEntryAuth : new URLSearchParams(window.location.search).get('auth') === 'live' ? previewLiveAuth : undefined} /></Suspense>;
 }
 
 // 登录会话（地基第 5 项）：先用 Cookie 恢复登录再决定显示什么，不先闪登录页。
 // 连不上服务时给一个可重试的提示，不当成退出。
 void restoreSession();
 function SessionGate({ children }: { children: React.ReactNode }) {
+  useTourState();
+  const tourDemo = isTourDemoMode();
   const state = useSyncExternalStore(subscribeSession, sessionState, sessionState);
-  // 离线现场不经过登录恢复（数据全在本设备离线包里；锁定由页面自己检查）
-  if (!liveBackend || new URLSearchParams(window.location.search).get('preview') === 'field-offline') return <>{children}</>;
+  // 导览示例模式与离线现场不经过登录恢复（数据全在本地示例 / 离线包里，不依赖后端服务）
+  if (tourDemo || !liveBackend || new URLSearchParams(window.location.search).get('preview') === 'field-offline') return <>{children}</>;
   if (state === 'restoring') return <div role="status" className="rh-micro" style={{ position: 'fixed', inset: 'auto 0 24px', textAlign: 'center', opacity: 0.6 }}>正在恢复登录…</div>;
   if (state === 'offline') return <div role="alert" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', gap: 12, alignContent: 'center' }}>
     <b>连不上本地服务</b><span className="rh-micro">登录没有丢，恢复连接后会自动继续</span>
@@ -47,8 +57,10 @@ function SessionGate({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-// 页内导航时按地址重新挂载页面；转场层常驻在页面之外，跨页面不中断。
+// 页内导航时按地址重新挂载页面；转场层与导览导演/字幕层常驻在页面之外，跨页面不中断。
 function Root() {
+  useTourState();
+  const tourDemo = isTourDemoMode();
   const [nav, setNav] = useState(() => ({ preview: new URLSearchParams(window.location.search).get('preview'), n: 0 }));
   useEffect(() => {
     // 新页面的挂载放进并发渲染：转场层里的标识与刻度环继续流畅转动，不被一次大渲染卡住。
@@ -68,12 +80,17 @@ function Root() {
   }, []);
   const withTransit = nav.preview !== 'rhine' && nav.preview !== 'template' && nav.preview !== 'inbox';
   const entry = nav.preview === null || nav.preview === 'entry' || nav.preview === '__blank' || nav.preview === 'field-offline';
-  return <SessionGate>
-    {liveBackend && !entry
-      ? <LiveSessionBoundary><Page key={nav.n} preview={nav.preview} /></LiveSessionBoundary>
-      : <Page key={nav.n} preview={nav.preview} />}
-    {withTransit && <Suspense fallback={null}><EmblemTransit /></Suspense>}
-  </SessionGate>;
+  const pageKey = `${nav.n}:${tourDemo ? 'demo' : 'real'}`;
+  return <>
+    <SessionGate>
+      {liveBackend && !tourDemo && !entry
+        ? <LiveSessionBoundary><Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} /></LiveSessionBoundary>
+        : <Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} />}
+      {withTransit && <Suspense fallback={null}><EmblemTransit /></Suspense>}
+    </SessionGate>
+    <TourDirector />
+    <TourOverlay />
+  </>;
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><Root /></React.StrictMode>);

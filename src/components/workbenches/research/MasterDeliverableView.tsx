@@ -10,6 +10,7 @@ import {
 } from "../../../data/research-case-live";
 import { diffMarkdownSections } from "./masterDiff";
 import SkillComposer from "./SkillComposer";
+import { CopyButton } from "../../rhine/micro";
 
 const TRIGGER_ZH: Record<Research.Trigger, string> = {
   swarm: "群研自动融合",
@@ -476,114 +477,137 @@ export default function MasterDeliverableView({
   return (
     <div className="rc-master-shell">
       <div className="rc-master-main">
-        {/* 仅在用户点击「工具 ▾」展开时显示完整操作栏（默认完全隐藏，零空间占用） */}
-        {toolsOpen && (
-          <header className="rc-master-bar rc-master-bar-drawer" aria-label="定稿操作工具栏">
-            <div className="rc-master-bar-left">
-              {master && heads.length > 0 && (
-                <select
-                  className="rc-ver-select"
-                  aria-label="选择定稿版本"
-                  value={selectedVersion === "active" ? String(master.version) : String(selectedVersion)}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setSelectedVersion(v === detail.activeMasterVersion ? "active" : v);
-                    setDiffOn(false);
-                  }}
-                >
-                  {heads.map((h) => (
-                    <option key={h.version} value={h.version}>
-                      v{h.version}
-                      {h.version === detail.activeMasterVersion ? "（当前）" : ""} · {TRIGGER_ZH[h.triggerKind]}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {master && detail.activeMasterVersion && master.version !== detail.activeMasterVersion && (
-                <button
-                  type="button"
-                  className="rh-btn"
-                  disabled={restoring}
-                  onClick={() => void handleRestore()}
-                >
-                  {restoring ? "回退中…" : `恢复 v${master.version}`}
-                </button>
-              )}
-            </div>
+        {/* 顶部报告操作工具栏：默认收起（0fr），点击「工具 ▾」以弹性手风琴平滑展开 */}
+        <div
+          className="rh-acc-body rc-tools-acc"
+          data-open={toolsOpen ? "true" : undefined}
+          data-menu-open={exportOpen ? "true" : undefined}
+          aria-hidden={!toolsOpen}
+          inert={!toolsOpen}
+        >
+          <div className="rc-tools-acc-inner">
+            <header className="rc-master-bar" aria-label="定稿操作工具栏">
+              <div className="rc-master-bar-left">
+                {master && heads.length > 0 && (
+                  <select
+                    className="rc-ver-select"
+                    aria-label="选择定稿版本"
+                    value={selectedVersion === "active" ? String(master.version) : String(selectedVersion)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setSelectedVersion(v === detail.activeMasterVersion ? "active" : v);
+                      setDiffOn(false);
+                    }}
+                  >
+                    {heads.map((h) => (
+                      <option key={h.version} value={h.version}>
+                        v{h.version}
+                        {h.version === detail.activeMasterVersion ? "（当前）" : ""} · {TRIGGER_ZH[h.triggerKind]}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {master && detail.activeMasterVersion && master.version !== detail.activeMasterVersion && (
+                  <button
+                    type="button"
+                    className="rh-btn"
+                    disabled={restoring}
+                    onClick={() => void handleRestore()}
+                  >
+                    {restoring ? "回退中…" : `恢复 v${master.version}`}
+                  </button>
+                )}
+              </div>
 
-            <div className="rc-master-bar-right">
-              {master && (
-                <>
-                  <button
-                    type="button"
-                    className={`rh-btn${summaryOpen ? " is-solid" : ""}`}
-                    aria-expanded={summaryOpen}
-                    onClick={() => setSummaryOpen((v) => !v)}
-                  >
-                    变更摘要
-                  </button>
-                  <button
-                    type="button"
-                    className={`rh-btn${diffOn ? " is-solid" : ""}`}
-                    aria-pressed={diffOn}
-                    disabled={!canDiff}
-                    title={canDiff ? `对比 v${master.fromVersion} → v${master.version} 正文增删` : "v1 首版暂无上一版本可对比"}
-                    onClick={() => setDiffOn((v) => !v)}
-                  >
-                    正文对比（Diff）
-                  </button>
-                  <div className="rc-export-wrap" ref={exportMenuRef}>
+              <div className="rc-master-bar-right">
+                {master && (
+                  <>
                     <button
                       type="button"
-                      className="rh-btn"
-                      disabled={Boolean(exporting)}
-                      aria-expanded={exportOpen}
-                      onClick={() => setExportOpen((v) => !v)}
+                      className={`rh-btn${summaryOpen ? " is-solid" : ""}`}
+                      aria-expanded={summaryOpen}
+                      onClick={() => setSummaryOpen((v) => !v)}
                     >
-                      {exporting ? "导出中…" : "导出 ▾"}
+                      变更摘要
                     </button>
-                    {exportOpen && (
-                      <div className="rc-export-menu" role="menu">
-                        <button type="button" role="menuitem" onClick={() => void handleExport("docx")}>
-                          <b>Word 正式文档（.docx）</b>
-                          <small>原生公文/研报排版，支持 Word 直接打开</small>
-                        </button>
-                        <button type="button" role="menuitem" onClick={() => void handleExport("bundle")}>
-                          <b>正文 + 证据链双件包（.zip）</b>
-                          <small>内含 正文.docx + 证据链附录.md（零废料零密钥）</small>
-                        </button>
-                        <button type="button" role="menuitem" onClick={() => void handleExport("md")}>
-                          <b>Markdown 纯文本（.md）</b>
-                          <small>UTF-8 正文与文末脚注定义</small>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-              {detail.hasSources && (
+                    <button
+                      type="button"
+                      className={`rh-btn${diffOn ? " is-solid" : ""}`}
+                      aria-pressed={diffOn}
+                      disabled={!canDiff}
+                      title={canDiff ? `对比 v${master.fromVersion} → v${master.version} 正文增删` : "v1 首版暂无上一版本可对比"}
+                      onClick={() => setDiffOn((v) => !v)}
+                    >
+                      正文对比（Diff）
+                    </button>
+                    <CopyButton
+                      text={master.markdown}
+                      label="复制 Markdown"
+                      copiedLabel="已复制"
+                      className="rc-bar-copy"
+                      title="复制定稿 Markdown 纯文本"
+                    />
+                    <div className="rc-export-wrap" ref={exportMenuRef}>
+                      <button
+                        type="button"
+                        className="rh-btn"
+                        disabled={Boolean(exporting)}
+                        aria-expanded={exportOpen}
+                        onClick={() => setExportOpen((v) => !v)}
+                      >
+                        {exporting ? "导出中…" : "导出 ▾"}
+                      </button>
+                      {exportOpen && (
+                        <div className="rc-export-menu rh-pop-in" role="menu">
+                          <button type="button" role="menuitem" onClick={() => void handleExport("docx")}>
+                            <b>Word 正式文档（.docx）</b>
+                            <small>原生公文/研报排版，支持 Word 直接打开</small>
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => void handleExport("bundle")}>
+                            <b>正文 + 证据链双件包（.zip）</b>
+                            <small>内含 正文.docx + 证据链附录.md（零废料零密钥）</small>
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => void handleExport("md")}>
+                            <b>Markdown 纯文本（.md）</b>
+                            <small>UTF-8 正文与文末脚注定义</small>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+                {detail.hasSources && (
+                  <button
+                    type="button"
+                    className="rh-btn"
+                    disabled={compilingManual || isCompiling}
+                    onClick={() => void handleManualCompile()}
+                  >
+                    {compilingManual ? "提交中…" : "重新整编"}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="rh-btn"
-                  disabled={compilingManual || isCompiling}
-                  onClick={() => void handleManualCompile()}
+                  className={`rh-btn${composerOpen ? " is-solid" : ""}`}
+                  onClick={() => setComposerOpen((v) => !v)}
                 >
-                  {compilingManual ? "提交中…" : "重新整编"}
+                  {composerOpen ? "收起新行动" : "＋ 新研究行动"}
                 </button>
-              )}
-              <button
-                type="button"
-                className={`rh-btn${composerOpen ? " is-solid" : ""}`}
-                onClick={() => setComposerOpen((v) => !v)}
-              >
-                {composerOpen ? "收起新行动" : "＋ 新研究行动"}
-              </button>
-              <button type="button" className="rc-bar-close" onClick={() => setToolsOpen(false)} title="收起工具栏">
-                收起 ▴
-              </button>
-            </div>
-          </header>
-        )}
+                <button
+                  type="button"
+                  className="rc-bar-close"
+                  onClick={() => {
+                    setExportOpen(false);
+                    setToolsOpen(false);
+                  }}
+                  title="收起工具栏"
+                >
+                  收起 ▴
+                </button>
+              </div>
+            </header>
+          </div>
+        </div>
 
         {notice && (
           <div className="rc-notice" role="status">
@@ -594,28 +618,37 @@ export default function MasterDeliverableView({
           </div>
         )}
 
-        {master && summaryOpen && (
-          <section className="rc-summary-box" aria-label="本版变更摘要">
-            <header>
-              <span className="rh-micro">
-                CHANGE SUMMARY · v{master.version}
-                {master.fromVersion ? ` ← v${master.fromVersion}` : "（首版）"} · {TRIGGER_ZH[master.triggerKind]} ·{" "}
-                {fmtDateCN(master.createdAt)}
-              </span>
-              {master.structuredData.restoredFrom && (
-                <em>由 v{master.structuredData.restoredFrom} 回退生成</em>
-              )}
-            </header>
-            {master.changeSummary.length > 0 ? (
-              <ul>
-                {master.changeSummary.map((line, i) => (
-                  <li key={i}>{line}</li>
-                ))}
-              </ul>
-            ) : (
-              <p>本版为首版成稿，汇总当前已核实来源生成。</p>
-            )}
-          </section>
+        {master && (
+          <div
+            className="rh-acc-body rc-summary-acc"
+            data-open={summaryOpen ? "true" : undefined}
+            aria-hidden={!summaryOpen}
+            inert={!summaryOpen}
+          >
+            <div>
+              <section className="rc-summary-box" aria-label="本版变更摘要">
+                <header>
+                  <span className="rh-micro">
+                    CHANGE SUMMARY · v{master.version}
+                    {master.fromVersion ? ` ← v${master.fromVersion}` : "（首版）"} · {TRIGGER_ZH[master.triggerKind]} ·{" "}
+                    {fmtDateCN(master.createdAt)}
+                  </span>
+                  {master.structuredData.restoredFrom && (
+                    <em>由 v{master.structuredData.restoredFrom} 回退生成</em>
+                  )}
+                </header>
+                {master.changeSummary.length > 0 ? (
+                  <ul>
+                    {master.changeSummary.map((line, i) => (
+                      <li key={i}>{line}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>本版为首版成稿，汇总当前已核实来源生成。</p>
+                )}
+              </section>
+            </div>
+          </div>
         )}
 
         {composerOpen && (
@@ -753,9 +786,15 @@ export default function MasterDeliverableView({
                         type="button"
                         className={`rc-ed-mini-btn${toolsOpen ? " is-active" : ""}`}
                         aria-expanded={toolsOpen}
-                        onClick={() => setToolsOpen((v) => !v)}
+                        onClick={() => {
+                          setToolsOpen((v) => {
+                            if (v) setExportOpen(false);
+                            return !v;
+                          });
+                        }}
                       >
-                        v{master.version} · {toolsOpen ? "收起工具 ▴" : "工具 ▾"}
+                        <span>v{master.version} · {toolsOpen ? "收起工具" : "工具"}</span>
+                        <span className="rh-acc-chev is-down" data-open={toolsOpen ? "true" : undefined} aria-hidden="true">▾</span>
                       </button>
                     </div>
                   </div>

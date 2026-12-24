@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "bpm": 112.0,
+  "beatSec": 0.535714,
+  "barSec": 2.142857,
+  "bgm": {
+    "durationSec": 205.714,
+    "bytes": 2469243,
+    "bitRate": 96026,
+    "url": "/tour/bgm.mp3",
+    "bpm": 112.0,
+    "bars": 96
+  },
+  "voiceovers": {
+    "vo-01": {
+      "durationSec": 13.608,
+      "bytes": 82042,
+      "bitRate": 48231,
+      "id": "vo-01",
+      "url": "/tour/vo-01.mp3",
+      "act": 1,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system, where seven specialized workbenches share one archive, one memory, and one disciplined design language."
+    },
+    "vo-02": {
+      "durationSec": 13.92,
+      "bytes": 83923,
+      "bitRate": 48231,
+      "id": "vo-02",
+      "url": "/tour/vo-02.mp3",
+      "act": 2,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Every workflow begins at the Möbius selector. Orbit across seven departments, step into the three-dimensional archive field, extract dossier X zero one three, and descend directly into live execution."
+    },
+    "vo-03": {
+      "durationSec": 15.216,
+      "bytes": 91760,
+      "bitRate": 48243,
+      "id": "vo-03",
+      "url": "/tour/vo-03.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section one: Curriculum Studio. Self-directed mastery built on gated preparation pipelines and independent review. Patch only what fails, verify every source, then enter the classroom with unit-scoped memory."
+    },
+    "vo-04": {
+      "durationSec": 16.392,
+      "bytes": 98813,
+      "bitRate": 48225,
+      "id": "vo-04",
+      "url": "/tour/vo-04.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section two: Research Workbench. Dissect foundational papers layer by layer, manipulate live attention geometry, verify reproducible baselines, and dispatch multi-agent swarms or autonomous experiment loops—every claim anchored to evidence."
+    },
+    "vo-05": {
+      "durationSec": 16.992,
+      "bytes": 102418,
+      "bitRate": 48219,
+      "id": "vo-05",
+      "url": "/tour/vo-05.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section three: Engineering Studio. One dossier, one Git repository, four synchronized faces: Requirements, Development, Testing, and Ontology. Every issue, commit, test case, and architectural concept stays traceable."
+    },
+    "vo-06": {
+      "durationSec": 14.784,
+      "bytes": 89095,
+      "bitRate": 48211,
+      "id": "vo-06",
+      "url": "/tour/vo-06.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section four: Creative Studio. Build a living canon first—entity graphs, timelines, and continuity audits—then draft manuscripts against world rules and hand scene beats straight into visual storyboards."
+    },
+    "vo-07": {
+      "durationSec": 14.832,
+      "bytes": 89409,
+      "bitRate": 48224,
+      "id": "vo-07",
+      "url": "/tour/vo-07.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section five: Automation Studio. Turn plain-language routines and visual node graphs into reliable background operations, complete with live telemetry, self-healing diagnostics, and human approval before any write."
+    },
+    "vo-08": {
+      "durationSec": 14.016,
+      "bytes": 84550,
+      "bitRate": 48259,
+      "id": "vo-08",
+      "url": "/tour/vo-08.mp3",
+      "act": 8,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section six: Exploration Studio. Compute true solar azimuth across vector maps, preview shadows in studio models, replan schedules on location when weather shifts, and map every frame back for review."
+    },
+    "vo-09": {
+      "durationSec": 13.44,
+      "bytes": 81102,
+      "bitRate": 48275,
+      "id": "vo-09",
+      "url": "/tour/vo-09.mp3",
+      "act": 9,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Section seven: Data Engineering Lab. Ask questions to branch visual data threads, inspect derived tables and charts, and govern every model, budget, and connector through one unified gateway."
+    },
+    "vo-10a": {
+      "durationSec": 12.984,
+      "bytes": 78437,
+      "bitRate": 48328,
+      "id": "vo-10a",
+      "url": "/tour/vo-10a.mp3",
+      "act": 10,
+      "role": "security",
+      "voice": "en-US-AriaNeural",
+      "text": "Cross-checking authorization key. Warning: archive X zero zero zero is classified. Illicit access detected. Permission denied. Returning to public channel."
+    },
+    "vo-10b": {
+      "durationSec": 8.16,
+      "bytes": 49441,
+      "bitRate": 48471,
+      "id": "vo-10b",
+      "url": "/tour/vo-10b.mp3",
+      "act": 10,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Precision without clutter. Add knowledge. Subtract limits. Welcome to ReinLab."
+    }
+  },
+  "totalBytes": 3400233,
+  "totalMB": 3.243
+}

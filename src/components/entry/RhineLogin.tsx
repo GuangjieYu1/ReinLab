@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RhineMark } from '../rhine/RhineMark';
 import type { CeremonyDesign } from '../cinematic/CeremonyWorkbenchChooser';
 import { appendAccessLog, formatTime, readAccessLog, type AccessEntry } from './accessLog';
 import { drawRibbon } from './ribbon';
 import { mockEntryAuth, type EntryAuth } from './entryAuth';
+import { startTour, TOUR_LOGIN_EVENT, type TourLoginEventDetail } from '../../tour/tourStore';
 
 // 核验交给 EntryAuth（mock：任意 4 位以上口令；live：邮箱 + 密码）。被拒时整个场景原地进入「警示封锁」，2.6 秒后恢复。
 const DENY_MS = 2600;
@@ -60,10 +61,17 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
   const [phase, setPhase] = useState<Phase>(arriving && !reduced ? 'arrive-start' : 'locked');
   const [key, setKey] = useState('');
   const [identity, setIdentity] = useState('');
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
   // 核验结果与最短核验时长分开：两者都到了才放行，网络再快也播完核验画面，再慢也不提前放行。
   const [verdict, setVerdict] = useState<null | boolean>(null);
   const [waited, setWaited] = useState(false);
   const [error, setError] = useState('');
+  const [shakeSeq, setShakeSeq] = useState(0);
+  const [shaking, setShaking] = useState(false);
+  const focusAfterShake = useRef<'id' | 'key' | null>(null);
   const [log, setLog] = useState<AccessEntry[]>(readAccessLog);
   const canvas = useRef<HTMLCanvasElement>(null);
   const motion = useRef({ yaw: 0, pitch: 0, tYaw: 0, tPitch: 0, speed: 1, signal: 0, alert: 0, exitAt: 0, arriveAt: 0 });
@@ -129,7 +137,7 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
       return () => cancelAnimationFrame(id);
     }
     if (phase === 'arrive') { const id = setTimeout(() => { setPhase('locked'); onArrived?.(); }, ARRIVE_MS); return () => clearTimeout(id); }
-    if (phase === 'denied') { const id = setTimeout(() => { setPhase('locked'); setKey(''); }, reduced ? 1200 : DENY_MS); return () => clearTimeout(id); }
+    if (phase === 'denied') { const id = setTimeout(() => { setPhase('locked'); setKey(''); setShaking(false); }, reduced ? 1200 : DENY_MS); return () => clearTimeout(id); }
     if (phase === 'verifying') { const id = setTimeout(() => setWaited(true), reduced ? 0 : VERIFY_MS); return () => clearTimeout(id); }
     if (phase === 'confirmed') {
       const id = setTimeout(() => { motion.current.exitAt = performance.now(); setPhase('exit'); onExit(); }, reduced ? 0 : CONFIRM_MS);
@@ -137,32 +145,85 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
     }
   }, [phase, reduced, onExit, onArrived]);
 
-  // 核验收尾：被拒立即封锁；通过要等核验画面播完。
+  // 核验收尾：被拒立即封锁并触发阻尼横抖；通过要等核验画面播完。
   useEffect(() => {
     if (phase !== 'verifying' || verdict === null) return;
-    if (!verdict) { setPhase('denied'); return; }
+    if (!verdict) {
+      focusAfterShake.current = null;
+      setShaking(true);
+      setShakeSeq(n => n + 1);
+      setPhase('denied');
+      return;
+    }
     if (waited) setPhase('confirmed');
   }, [phase, verdict, waited]);
 
+  // 重复错误触发 key 重播 .rh-shake 时在绘制前同步恢复对应输入框焦点，避免失焦。
+  useLayoutEffect(() => {
+    if (!shakeSeq || phase !== 'locked') return;
+    const which = focusAfterShake.current;
+    if (!which) return;
+    focusAfterShake.current = null;
+    (which === 'id' ? idInput : input).current?.focus();
+  }, [shakeSeq, phase]);
+
   useEffect(() => { if (phase === 'locked') (auth.identity && !identity ? idInput : input).current?.focus(); }, [phase, compact]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (phase !== 'locked') return;
-    if (auth.identity && !identity.trim()) { setError(`请输入${auth.identity.label}`); idInput.current?.focus(); return; }
-    if (!key.trim()) { setError('请输入授权口令'); input.current?.focus(); return; }
-    const length = key.trim().length;
-    setError(''); setVerdict(null); setWaited(false); setPhase('verifying');
+  function triggerShake(target: 'id' | 'key') {
+    focusAfterShake.current = target;
+    setShaking(true);
+    setShakeSeq(n => n + 1);
+  }
+
+  function submitCredentials(idRaw: string, keyRaw: string) {
+    if (phaseRef.current !== 'locked') return;
+    if (auth.identity && !idRaw.trim()) { setError(`请输入${auth.identity.label}`); triggerShake('id'); return; }
+    if (!keyRaw.trim()) { setError('请输入授权口令'); triggerShake('key'); return; }
+    const length = keyRaw.trim().length;
+    setError(''); setShaking(false); setVerdict(null); setWaited(false); setPhase('verifying');
     let reason = '';
-    auth.verify(identity.trim(), key).catch((e: unknown) => { reason = e instanceof Error ? e.message : ''; return false; }).then(ok => {
+    auth.verify(idRaw.trim(), keyRaw).catch((e: unknown) => { reason = e instanceof Error ? e.message : ''; return false; }).then(ok => {
       setLog(appendAccessLog({ at: Date.now(), result: ok ? 'granted' : 'denied', length }));
       // live 照实说是哪种没过：账号密码不对，还是连不上服务
       if (!ok && auth.kind === 'live') setError(reason ? `核验未通过：${reason}` : '核验未通过：请核对邮箱和密码');
-      if (ok) setKey('');
+      if (ok) { keyRef.current = ''; setKey(''); }
       setVerdict(ok);
       // 核验画面相对平静，趁这时挂上下一页最重的部分（档案场），交接时就不卡。
       if (ok) onVerify?.();
     });
+  }
+
+  const submitCredentialsRef = useRef(submitCredentials);
+  submitCredentialsRef.current = submitCredentials;
+
+  // 允许导览 Director 在独立示例模式下驱动受控输入框并触发真实解锁动效。
+  useEffect(() => {
+    const onTourLogin = (event: Event) => {
+      const detail = (event as CustomEvent<TourLoginEventDetail>).detail;
+      if (!detail) return;
+      if (detail.identity !== undefined) {
+        identityRef.current = detail.identity;
+        setIdentity(detail.identity);
+        setError('');
+        setShaking(false);
+      }
+      if (detail.key !== undefined) {
+        keyRef.current = detail.key;
+        setKey(detail.key);
+        setError('');
+        setShaking(false);
+      }
+      if (detail.submit) {
+        submitCredentialsRef.current(identityRef.current, keyRef.current);
+      }
+    };
+    window.addEventListener(TOUR_LOGIN_EVENT, onTourLogin);
+    return () => window.removeEventListener(TOUR_LOGIN_EVENT, onTourLogin);
+  }, []);
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    submitCredentials(identity, key);
   }
 
   const hh = String(now.getHours()).padStart(2, '0'), mm = String(now.getMinutes()).padStart(2, '0');
@@ -175,21 +236,38 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
   const count = String(attempts).padStart(2, '0');
 
   const form = (
-    <form className="rl-auth" onSubmit={submit} noValidate>
+    <form key={shakeSeq} className={`rl-auth${shaking ? ' rh-shake' : ''}`} data-error={error || denied ? 'true' : undefined} onSubmit={submit} onAnimationEnd={e => { if (e.target === e.currentTarget) setShaking(false); }} noValidate>
       {auth.identity && <>
         <div className="rl-auth-head"><span className="rh-micro">Identity · {auth.identity.label}</span></div>
         <div className="rl-auth-bar rl-auth-id">
           <label className="rh-sr" htmlFor="rl-id">{auth.identity.label}</label>
-          <input id="rl-id" ref={idInput} type={auth.identity.type} autoComplete="username" spellCheck={false} placeholder={auth.identity.placeholder} value={identity} disabled={busy || denied}
-            onChange={e => { setIdentity(e.target.value); if (error) setError(''); }} />
+          <input id="rl-id" data-tour-login-user ref={idInput} type={auth.identity.type} autoComplete="username" spellCheck={false} placeholder={auth.identity.placeholder} value={identity} disabled={busy || denied}
+            onChange={e => { setIdentity(e.target.value); if (error) setError(''); if (shaking) setShaking(false); }} />
         </div>
       </>}
       <div className="rl-auth-head"><span className="rh-micro">Authorization key</span><span className="rh-micro">Attempt · {count}</span></div>
       <div className="rl-auth-bar">
         <label className="rh-sr" htmlFor="rl-key">授权口令</label>
-        <input id="rl-key" ref={input} type="password" autoComplete="off" spellCheck={false} placeholder={auth.keyPlaceholder} value={key} disabled={busy || denied}
-          aria-invalid={!!error} aria-describedby="rl-key-help" onChange={e => { setKey(e.target.value); if (error) setError(''); }} />
-        <button type="submit" disabled={busy || denied}>{phase === 'verifying' ? 'VERIFYING' : phase === 'confirmed' || phase === 'exit' ? 'GRANTED' : 'REQUEST'}<span aria-hidden="true">→</span></button>
+        <input id="rl-key" data-tour-login-pass ref={input} type="password" autoComplete="off" spellCheck={false} placeholder={auth.keyPlaceholder} value={key} disabled={busy || denied}
+          aria-invalid={!!error} aria-describedby="rl-key-help" onChange={e => { setKey(e.target.value); if (error) setError(''); if (shaking) setShaking(false); }} />
+        <button type="submit" data-tour-login-submit disabled={busy || denied} data-verifying={phase === 'verifying' || undefined}>
+          {phase === 'verifying' ? (
+            <>
+              <span className="rh-qring rl-submit-qring" aria-hidden="true" />
+              <span>VERIFYING</span>
+            </>
+          ) : phase === 'confirmed' || phase === 'exit' ? (
+            <>
+              <span>GRANTED</span>
+              <span aria-hidden="true">✓</span>
+            </>
+          ) : (
+            <>
+              <span>REQUEST</span>
+              <span className="rl-submit-arrow" aria-hidden="true">→</span>
+            </>
+          )}
+        </button>
       </div>
       <div id="rl-key-help" className={`rl-auth-help${error ? ' is-error' : ''}`}>{error || auth.hint}</div>
     </form>
@@ -238,6 +316,15 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
             {form}
           </div>
           <p className="rl-status" role="status">{status}</p>
+          <button
+            type="button"
+            className="rl-tour-trigger rl-tour-trigger-compact rh-micro"
+            data-tour-trigger="login"
+            onClick={() => startTour({ fromGesture: true })}
+            title="启动 3 分钟产品导览（独立示例账号，不影响真实数据）"
+          >
+            DEMO · ACCESS TOUR
+          </button>
         </div>
       ) : (
         <div className="rl-stage" style={{ transform: `translate(-50%, -50%) scale(${scale})` }}>
@@ -297,7 +384,18 @@ export default function RhineLogin({ reduced, design, arriving = false, onVerify
           <p className="rl-status" role="status"><b>{status}</b><span className="rh-micro">{statusEn}</span></p>
           <div className="rl-foot">
             <span className="rl-foot-section">{denied ? 'Defense section · lockdown' : 'Archive · sealed section'}</span>
-            <span className="rh-micro rl-foot-ops"><span>● Hibernate</span><span>● Reboot</span><span>● Shutdown</span><span>● Audio</span></span>
+            <span className="rh-micro rl-foot-ops">
+              <span>● Hibernate</span><span>● Reboot</span><span>● Shutdown</span><span>● Audio</span>
+              <button
+                type="button"
+                className="rl-tour-trigger"
+                data-tour-trigger="login"
+                onClick={() => startTour({ fromGesture: true })}
+                title="启动 3 分钟产品导览（独立示例账号，不影响真实数据）"
+              >
+                DEMO · ACCESS TOUR
+              </button>
+            </span>
             <span className="rh-micro">Powered by <b>Rhine Lab</b> —</span>
           </div>
         </div>

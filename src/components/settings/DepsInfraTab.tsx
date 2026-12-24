@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { CopyButton } from '../rhine/micro';
 import type {
   DepAction,
   DepConfig,
@@ -193,7 +194,7 @@ export function DepsInfraTab({
                 <p>{meta.desc}</p>
               </div>
             </div>
-            <div className="st-ledger">
+            <div className="st-ledger rh-stagger">
               {rows.map(dep => {
                 const pinnedShort =
                   dep.pinnedRef && /^[0-9a-f]{20,}$/i.test(dep.pinnedRef)
@@ -215,7 +216,12 @@ export function DepsInfraTab({
                         {dep.bytes !== null && <span className="st-size">{fmtBytes(dep.bytes)}</span>}
                       </div>
                       <div className="st-ledger-sub">
-                        {dep.resolvedPath && <code className="st-path">{dep.resolvedPath}</code>}
+                        {dep.resolvedPath && (
+                          <span className="st-path-copy">
+                            <code className="st-path">{dep.resolvedPath}</code>
+                            <CopyButton text={dep.resolvedPath} label="复制" copiedLabel="已复制" size="sm" aria-label={`复制 ${DEP_NAME[dep.id] ?? dep.id} 路径`} />
+                          </span>
+                        )}
                         {dep.detail && <span className="st-detail-inline">{dep.detail}</span>}
                       </div>
                       {dep.repairHint && dep.status !== 'ready' && (
@@ -248,7 +254,7 @@ export function DepsInfraTab({
 
       {logs && (
         <div className="st-modal-scrim" onClick={e => { if (e.target === e.currentTarget) setLogs(null); }}>
-          <div className="st-form" role="dialog" aria-label="组件日志">
+          <div className="st-form rh-pop-in" role="dialog" aria-label="组件日志">
             <h3>日志 · {DEP_NAME[logs.id] ?? logs.id}</h3>
             <pre className="st-log-box">{logs.lines.length ? logs.lines.join('\n') : '（暂无日志输出）'}</pre>
             <footer>
@@ -269,20 +275,17 @@ export function DepsInfraTab({
 
       {baseline && (
         <div className="st-modal-scrim" onClick={e => { if (e.target === e.currentTarget) setBaseline(null); }}>
-          <div className="st-form" role="dialog" aria-label="稳定基线快照">
+          <div className="st-form rh-pop-in" role="dialog" aria-label="稳定基线快照">
             <h3>稳定基线快照（Schema v{baseline.schemaVersion}）</h3>
             <p className="st-muted">供外置版本维护 Agent 对比升级兼容性 · 生成于 {baseline.generatedAt}</p>
             <pre className="st-log-box">{JSON.stringify(baseline, null, 2)}</pre>
             <footer>
-              <button
-                className="st-ghost-btn"
-                onClick={() => {
-                  void navigator.clipboard.writeText(JSON.stringify(baseline, null, 2));
-                  onNotify('已复制稳定基线 JSON 到剪贴板');
-                }}
-              >
-                复制 JSON
-              </button>
+              <CopyButton
+                text={() => JSON.stringify(baseline, null, 2)}
+                label="复制 JSON"
+                copiedLabel="已复制"
+                onCopied={() => onNotify('已复制稳定基线 JSON 到剪贴板')}
+              />
               <button
                 className="st-ghost-btn"
                 onClick={() => {
@@ -359,7 +362,7 @@ function DepConfigForm({
 
   return (
     <div className="st-modal-scrim" onClick={e => { if (e.target === e.currentTarget) onCancel(); }}>
-      <div className="st-form" role="dialog" aria-label={`配置 ${DEP_NAME[dep.id]}`}>
+      <div className="st-form rh-pop-in" role="dialog" aria-label={`配置 ${DEP_NAME[dep.id]}`}>
         <h3>配置 · {DEP_NAME[dep.id]}</h3>
         <p className="st-muted">
           写入 <code>~/.config/reinlab/deps.json</code>。当前解析：<code>{dep.resolvedPath ?? '—'}</code>
