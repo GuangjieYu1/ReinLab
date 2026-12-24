@@ -21,6 +21,7 @@ import './files-editorial.css';
 import FilePreview, { type SlipAnchor } from '../entry/FilePreview';
 import { startTransit, transitActive, TRANSIT_END } from '../entry/transitStore';
 import { useMagnetic } from '../rhine/micro';
+import { isTourDemoMode, startTour, useTourState } from '../../tour/tourStore';
 import '../entry/entry-shell.css';
 
 type Variant = 'files' | 'workbenches';
@@ -63,6 +64,9 @@ function returnTarget() {
 // chrome, straight into the chooser with the design picked by the caller.
 export default function EntryComparison({ shell = 'study', initialDesign, hold = false, onLock, live = false }: { shell?: 'study' | 'entry'; initialDesign?: CeremonyDesign; hold?: boolean; onLock?: () => void; live?: boolean } = {}) {
   const entry = shell === 'entry';
+  const tour = useTourState();
+  const tourDemo = isTourDemoMode();
+  const tourRunning = tour.phase === 'playing' || tour.phase === 'paused';
   const [back] = useState(returnTarget);
   // 从工作台返回时，上一页留下的档案页在这里收拢回档案预览卡。
   // 从工作台经标识转场返回：标识会飞回档案盒的印章，之后档案小票再从档案盒里抽出、放到它右边。
@@ -673,6 +677,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       if (Math.abs(w.sum) < 40 || now - w.at < 110) return;
       w.at = now; const dir = Math.sign(w.sum); w.sum = 0; stepFile(dir);
     }} onKeyDown={event => {
+      if (tourRunning && event.key === 'Escape') return;
       if (transfer || runningDemo) return;
       if (entry && stage === 'module' && event.key.startsWith('Arrow')) {
         // 方向键不会激活按钮：焦点停在按钮上时也照常浏览档案场。
@@ -742,7 +747,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         <h2 key={`${fileNo}-name`} title={global ? currentWorkbench.title : activeFileTitle}>{global ? currentWorkbench.title : activeFileTitle}</h2>
         <p>{global ? currentWorkbench.description : '一份档案，一段可以继续的探索。'}</p>
         <div className="fx-meta"><span>SECTION<b>{code}</b></span><span>KIND<b>{global ? 'WORKBENCH' : picked!.fileKind}</b></span><span>ACCESS<b>{live ? 'LIVE SESSION' : 'LOCAL PREVIEW'}</b></span></div>
-        {stage !== 'detail' && <button className="entry-access fx-access rh-magnetic" {...accessMagnetic.magneticProps} onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile(activeFileIndex)}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
+        {stage !== 'detail' && <button className="entry-access fx-access rh-magnetic" data-tour-access-file {...accessMagnetic.magneticProps} onClick={() => global ? void openWorkbench(currentWorkbench) : accessFile(activeFileIndex)}><span>{global ? 'ACCESS WORKBENCH' : 'ACCESS FILE'}</span><small>{global ? '调阅工作台' : picked!.id === 'curriculum' ? '抽取档案' : '抽取档案 · 进入工作现场'}</small><ArrowRight size={17} /></button>}
       </section>
       {global && <nav className="entry-global-directory fx-list" aria-label="总 Files 的工作台档案" inert={!!transfer || runningDemo}>
         <span className="fx-list-head"><b>WORKBENCH FILES</b>{countLabel}</span>
@@ -754,7 +759,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
         <div key={picked!.id} className="fx-list-items rh-stagger">
           {entry && totalDossiers === 0
             ? <p className="fx-list-empty">当前工作台还没有历史档案，点击下方新建一份。</p>
-            : view!.files.map((name,index) => <button key={slots?.[index]?.id ?? index} className={activeFileIndex === index ? 'active' : ''} onClick={() => selectFile(index, activeFileIndex === index)} title={activeFileIndex === index ? `${name}（再次点击抽取档案）` : name}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
+            : view!.files.map((name,index) => <button key={slots?.[index]?.id ?? index} data-tour-file-item={index} className={activeFileIndex === index ? 'active' : ''} onClick={() => selectFile(index, activeFileIndex === index)} title={activeFileIndex === index ? `${name}（再次点击抽取档案）` : name}><i /><em>{String(index + 1).padStart(2,'0')}</em><b>{name}</b><small>X—{String(index + 13).padStart(3,'0')}</small><ArrowUpRight size={14} /></button>)}
         </div>
         {hasMoreDossiers && <p className="fx-list-more">仅展示最近 {MAX_ENTRY_FILES} 份（共 {totalDossiers} 份）· 更早档案可在工作台顶部切换</p>}
         <div className="fx-list-foot">
@@ -798,7 +803,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     {leaving && picked && <div className="fx-leave" role="status"><span><b>{SECTION_CODES[entryWorkbenches.indexOf(picked)]}</b>FILE X—{String(activeFileIndex + 13).padStart(3,'0')}</span><strong>{leaving}</strong><small>正在进入{picked.title}</small></div>}
     {transfer && <div ref={transferLogo} className="entry-flyer" style={transferInit ? { transform: transferInit } : undefined} aria-hidden="true"><Logo workbench={transfer} still /></div>}
     {backFlyer && <div ref={backLogo} className="entry-flyer entry-back-flyer" style={backInit ? { transform: backInit } : undefined} aria-hidden="true"><Logo workbench={backFlyer} still /></div>}
-    <footer className="entry-path-footer"><div aria-label="当前入口路径">{steps.map((label,index) => <span key={label} className={index === step ? 'active' : ''}>{index > 0 && <ChevronRight size={10} />}{entry && onLock && index === 0 && stage === 'chooser' ? <button className="entry-lock" onClick={onLock} title="锁定并返回登录（Esc）"><b>{label}</b><small>LOCK · ESC</small></button> : <b>{label}</b>}</span>)}</div><span className="entry-local-note">{entry ? (live ? '本地服务 · 已登录' : '本地预览 · 示例数据') : '入口预览 · 止于模块 Files'}</span></footer>
+    <footer className="entry-path-footer"><div aria-label="当前入口路径">{steps.map((label,index) => <span key={label} className={index === step ? 'active' : ''}>{index > 0 && <ChevronRight size={10} />}{entry && onLock && index === 0 && stage === 'chooser' ? <button className="entry-lock" onClick={onLock} title="锁定并返回登录（Esc）"><b>{label}</b><small>LOCK · ESC</small></button> : <b>{label}</b>}</span>)}</div><div className="entry-footer-right">{entry && !tourRunning && <button type="button" className="entry-tour-trigger" data-tour-trigger="entry" onClick={() => startTour({ fromGesture: true })} title="启动 3 分钟产品导览（独立示例账号，不影响真实数据）">DEMO · TOUR</button>}<span className="entry-local-note">{entry ? (tourDemo ? '示例账号 · 独立隔离' : live ? '本地服务 · 已登录' : '本地预览 · 示例数据') : '入口预览 · 止于模块 Files'}</span></div></footer>
     {!entry && <a className="entry-exit" href="/workbench-logos/index.html" aria-label="返回动态 LOGO 预览"><X size={12} />LOGOS</a>}
     <div className="entry-sr-status" role="status">{stage === 'opening' ? '正在播放开场' : transfer ? `正在展开${transfer.title}` : stage === 'chooser' ? `当前选择：${orbitWorkbench.title}` : stage === 'global' ? '莱茵生命总 Files' : `${picked?.title}的${stage === 'detail' ? '档案调阅' : 'Files'}`}</div>
   </main></LayoutGroup>;

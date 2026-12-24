@@ -4,6 +4,7 @@ import './rhine-login.css';
 import RhineLogin, { LOGIN_EXIT_MS, LOGIN_HANDOFF_MS } from './RhineLogin';
 import type { CeremonyDesign } from '../cinematic/CeremonyWorkbenchChooser';
 import { mockEntryAuth, type EntryAuth } from './entryAuth';
+import { isTourDemoMode, startTour } from '../../tour/tourStore';
 
 const EntryComparison = lazy(() => import('../cinematic/EntryComparison'));
 
@@ -13,12 +14,19 @@ const randomDesign = () => DESIGNS[Math.floor(Math.random() * DESIGNS.length)];
 
 function pickDesign(): CeremonyDesign {
   const asked = new URLSearchParams(window.location.search).get('design') as CeremonyDesign | null;
-  return asked && DESIGNS.includes(asked) ? asked : randomDesign();
+  if (asked && DESIGNS.includes(asked)) return asked;
+  if (isTourDemoMode()) return 'mobius';
+  return randomDesign();
 }
 
-/** 常驻品牌：登录、选台、Files 共用同一个，转场时不动，作为视线的锚点。 */
+/** 常驻品牌：登录、选台、Files 共用同一个，转场时不动，作为视线的锚点。双击可启动独立示例账号导览。 */
 function RhineBrand() {
-  return <div className="rb" aria-label="Rhine Lab Synthesize Information Analysis OS">
+  return <div
+    className="rb"
+    data-tour-brand-trigger
+    aria-label="Rhine Lab Synthesize Information Analysis OS"
+    onDoubleClick={() => startTour({ fromGesture: true })}
+  >
     <strong>RHINE LAB</strong><span>SYNTHESIZE INFORMATION</span><em>ANALYSIS<b>OS</b></em>
   </div>;
 }

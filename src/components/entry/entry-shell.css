@@ -71,6 +71,28 @@
 .entry-comparison[data-shell='entry'] .entry-path-footer > div > span.active { color:#141213; }
 .entry-comparison[data-shell='entry'] .entry-path-footer b { font-size:10.5px; }
 .entry-comparison[data-shell='entry'] .entry-path-footer .active b { color:#141213; font-weight:500; }
+.entry-comparison[data-shell='entry'] .entry-footer-right { display:flex; align-items:center; gap:14px; }
+.entry-comparison[data-shell='entry'] .entry-tour-trigger {
+  border:1px solid color-mix(in srgb, #9a9792 48%, transparent);
+  background:transparent;
+  color:#6b6865;
+  font:400 10px/1 'IBM Plex Mono',monospace;
+  letter-spacing:.12em;
+  text-transform:uppercase;
+  padding:4px 8px;
+  opacity:.54;
+  cursor:pointer;
+  pointer-events:auto;
+  transition:opacity .22s ease, color .22s ease, border-color .22s ease, background-color .22s ease;
+}
+.entry-comparison[data-shell='entry'] .entry-tour-trigger:hover,
+.entry-comparison[data-shell='entry'] .entry-tour-trigger:focus-visible {
+  opacity:1;
+  color:#ff7a1a;
+  border-color:#ff7a1a;
+  background:color-mix(in srgb, #ff7a1a 6%, transparent);
+  outline:none;
+}
 .entry-comparison[data-shell='entry'] .entry-local-note { font-size:10.5px; letter-spacing:.1em; padding-right:0; }
 
 /* Files → 选台：选台不重播开场，以就位状态浮现；回飞的标识落地前，选台上的同一枚标识先隐去 */

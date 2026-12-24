@@ -13,9 +13,14 @@ import AutomationBench from './automation/AutomationStudio';
 import DataBench from './data/DataStudio';
 import ExplorationBench from '../../data/ExploreStudioData';
 import CurriculumBench from '../../data/CurriculumStudioData';
+import CourseStudio from './course/CourseStudio';
+import ResearchStudio from './research/ResearchStudio';
+import CreativeStudio from './creative/CreativeStudio';
+import ExploreStudio from './explore/ExploreStudio';
+import { isTourDemoMode, useTourState } from '../../tour/tourStore';
 import './workbench-shell.css';
 import InboxHost, { INBOX_REFRESH } from '../inbox/InboxHost';
-import { liveBackend } from '../../data/research-live';
+import { liveBackend, sessionState } from '../../data/research-live';
 import { liveInboxAdapter } from '../../data/inbox-live';
 import DossierMenu from '../dossier/DossierMenu';
 import ResearchCaseSidebar from './research/ResearchCaseSidebar';
@@ -56,6 +61,9 @@ function initial(): { bench: BenchId; file: number; dossierId: string | null } {
 const demoIndex = (id: string | null, fallback: number) => { const m = id?.match(/^mock-[a-z]+-([0-3])$/); return m ? Number(m[1]) : fallback; };
 
 export default function WorkbenchStudio() {
+  const tour = useTourState();
+  const tourDemo = isTourDemoMode();
+  const tourPlaying = tour.phase === 'playing' || tour.phase === 'paused';
   const [{ bench, file, dossierId }, setPlace] = useState(initial);
   const [dossier, setDossier] = useState<Dossier | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'none' | 'deleted'>('loading');
@@ -152,7 +160,9 @@ export default function WorkbenchStudio() {
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
   }, [menu]);
 
-  const Bench = { curriculum: CurriculumBench, research: ResearchBench, engineering: EngineeringBench, creative: CreativeBench, automation: AutomationBench, data: DataBench, exploration: ExplorationBench }[bench];
+  const Bench = tourDemo
+    ? { curriculum: CourseStudio, research: ResearchStudio, engineering: EngineeringBench, creative: CreativeStudio, automation: AutomationBench, data: DataBench, exploration: ExploreStudio }[bench]
+    : { curriculum: CurriculumBench, research: ResearchBench, engineering: EngineeringBench, creative: CreativeBench, automation: AutomationBench, data: DataBench, exploration: ExplorationBench }[bench];
 
   // 工作台之间的切换在入口的「选择工作台」里完成，这里不再放台签；外壳只留返回、标识、档案切换。
   const chrome: BenchChrome = {
@@ -160,11 +170,11 @@ export default function WorkbenchStudio() {
     logo: <span className="wb-crumb-logo" title={info.title}><Logo key={bench} workbench={info} still={reduced} /></span>,
     file: <><div className="wb-file" ref={menuRef}>
       <button className="wb-crumb-file" aria-expanded={menu} aria-haspopup="dialog" onClick={() => setMenu(v => !v)}><em>{dossier ? fileNo(file) : '—'}</em><span>{dossier?.title ?? (status === 'loading' ? '读取中…' : `选择${FILE_NOUN[bench]}`)}</span><b>▾</b></button>
-      {menu && (liveBackend && bench === 'research'
+      {menu && (liveBackend && !tourDemo && bench === 'research'
         ? <ResearchCaseSidebar current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} />
         : <DossierMenu bench={bench} noun={FILE_NOUN[bench]} current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} onOpenArtifact={openArtifact} />)}
-    </div>{/* 收件箱：每个工作台都能打开（真实模式接 live 适配器）；创作台避免被跨档案历史弹窗遮挡画布，仅在顶栏保留红点入口 */}
-    <InboxHost autoOpen={liveBackend && bench !== 'creative'} adapter={liveBackend ? liveInboxAdapter : undefined} />{liveBackend && <SettingsButton />}</>,
+    </div>{/* 收件箱：每个工作台都能打开（真实模式接 live 适配器）；创作台与导览模式避免跨档案历史弹窗遮挡画布 */}
+    <InboxHost autoOpen={liveBackend && !tourDemo && !tourPlaying && bench !== 'creative'} adapter={liveBackend && !tourDemo ? liveInboxAdapter : undefined} />{liveBackend && (!tourDemo || sessionState() === 'active') && <SettingsButton />}</>,
   };
   const own = OWN_HEADER.includes(bench);
   return <main className={`wb wb-${bench}`} data-reduced={reduced || undefined} data-own-header={own || undefined}>
@@ -173,14 +183,14 @@ export default function WorkbenchStudio() {
       <span className="wb-status"><i />LOCAL PREVIEW<small>示例数据 · 不连接模型</small></span>
     </header>}
     <div className="wb-body" key={`${bench}:${dossierId ?? file}`}>
-      {status === 'ready' && dossier && !isDemoBench(CODES[bench])
-        ? <Bench file={file} reduced={reduced} chrome={chrome} dossier={dossier} resume={dossier.resume} onPosition={onPosition} onSwitchDossier={switchTo} onNewDossier={dossiers().kind === 'live' ? async kind => { const d = await dossiers().create({ bench, kind }); switchTo(d.id); } : undefined} />
+      {status === 'ready' && dossier && (tourDemo || !isDemoBench(CODES[bench]))
+        ? <Bench file={file} reduced={reduced} chrome={chrome} dossier={dossier} resume={dossier.resume} onPosition={onPosition} onSwitchDossier={switchTo} onNewDossier={!tourDemo && dossiers().kind === 'live' ? async kind => { const d = await dossiers().create({ bench, kind }); switchTo(d.id); } : undefined} />
         : <ShellFrame chrome={chrome} title={info.title}>
             {status === 'loading' ? null
               : status === 'ready' && dossier ? <div className="wb-assist">
                   <DossierEmpty mode="shell" title={CODES[bench]} noun={FILE_NOUN[bench]} dossier={dossier} onOpenMenu={() => setMenu(true)} />
                   {/* 档案助手：这个台的专业能力没接入，但档案可以和侧边 Agent 一起管理（D4） */}
-                  {backendMode === 'live' && bench !== 'research' && <AssistDock key={dossier.id} dossier={dossier} onOpen={o => openArtifact({ id: '', dossierId: o.to === 'dossier' ? o.dossierId : dossier.id, kind: o.to === 'course' ? 'course' : 'file', title: '', runId: null, version: 0, createdAt: '', status: 'available', open: o })} />}
+                  {backendMode === 'live' && !tourDemo && bench !== 'research' && <AssistDock key={dossier.id} dossier={dossier} onOpen={o => openArtifact({ id: '', dossierId: o.to === 'dossier' ? o.dossierId : dossier.id, kind: o.to === 'course' ? 'course' : 'file', title: '', runId: null, version: 0, createdAt: '', status: 'available', open: o })} />}
                 </div>
               : <DossierEmpty mode={status === 'deleted' ? 'deleted' : 'none'} title={CODES[bench]} noun={FILE_NOUN[bench]} onCreate={() => void create()} onOpenMenu={() => setMenu(true)} />}
           </ShellFrame>}
