@@ -13,7 +13,8 @@ export type CockpitLod = 'overview' | 'xray' | 'internals';
 export type LiveStreamStatus = 'idle' | 'connecting' | 'live' | 'paused' | 'replay' | 'error';
 
 export const HISTORY_RING_CAPACITY = 60;
-export const POPUP_FEED_CAPACITY = 16;
+export const MAX_POPUP_SLOTS = 3;
+export const POPUP_FEED_CAPACITY = MAX_POPUP_SLOTS;
 export const POPUP_DEDUP_WINDOW_MS = 10_000;
 
 /**
@@ -41,6 +42,8 @@ export interface LiveStreamStateSnapshot {
 }
 
 export type PopupAlertItem = AutomationCockpit.StreamDiagnosticItem & {
+  slotKey: string;
+  updateCount: number;
   popSeq: number;
   poppedAt: string;
   isNew: boolean;
@@ -94,8 +97,15 @@ function isRealAlertDiagnostic(item: AutomationCockpit.StreamDiagnosticItem): bo
   return ALERT_SIGNAL_RE.test(`${item.title} ${item.detail}`);
 }
 
+function resolvePopupSlotKey(item: AutomationCockpit.StreamDiagnosticItem): string {
+  const raw = (item as { chartKind?: string }).chartKind;
+  if (raw === 'spectrum' || raw === 'trend' || raw === 'waterfall') return raw;
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  return 'trend';
+}
+
 function popupDedupKey(item: AutomationCockpit.StreamDiagnosticItem): string {
-  return `${item.nodeId}|${item.entityKey ?? ''}|${item.title}`;
+  return `${item.nodeId}|${item.entityKey ?? ''}|${item.title}|${item.detail}`;
 }
 
 // ── 3-Level Semantic Zoom Hysteresis Helper ────────────────────────────────
@@ -467,30 +477,32 @@ export class XRayConductor {
 
   /**
    * Seeds the pop-up alert feed on initial snapshot load, keeping ONLY real
-   * anomaly / warning / critical / sentinel items.
+   * anomaly / warning / critical / sentinel items, strictly bounded to at most
+   * `MAX_POPUP_SLOTS` (1 card per unique `chartKind` slot).
    */
   public seedPopups(items: readonly AutomationCockpit.StreamDiagnosticItem[]): void {
     const filtered = items.filter(isRealAlertDiagnostic);
     const nowMs = Date.now();
-    const seen = new Set<string>();
-    const seeded: PopupAlertItem[] = [];
+    const bySlot = new Map<string, PopupAlertItem>();
 
-    for (let i = 0; i < filtered.length && seeded.length < POPUP_FEED_CAPACITY; i++) {
+    for (let i = 0; i < filtered.length; i++) {
       const item = filtered[i];
-      const key = popupDedupKey(item);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      this.popupDedupTimes.set(key, nowMs);
+      const slotKey = resolvePopupSlotKey(item);
+      if (bySlot.has(slotKey)) continue;
+      if (bySlot.size >= MAX_POPUP_SLOTS) break;
+      this.popupDedupTimes.set(popupDedupKey(item), nowMs);
       this.popupSeqCounter += 1;
-      seeded.push({
+      bySlot.set(slotKey, {
         ...item,
+        slotKey,
+        updateCount: 1,
         popSeq: this.popupSeqCounter,
         poppedAt: item.ts || new Date(nowMs).toISOString(),
-        isNew: i === 0,
+        isNew: bySlot.size === 0,
       });
     }
 
-    this.popupFeed = seeded;
+    this.popupFeed = Array.from(bySlot.values());
     this.refreshPopupSnapshotAndNotify();
   }
 
@@ -734,8 +746,11 @@ export class XRayConductor {
       }
     }
 
-    const incoming: PopupAlertItem[] = [];
-    for (let i = 0; i < alerts.length; i++) {
+    const nextFeed = this.popupFeed.map((p) => (p.isNew ? { ...p, isNew: false } : p));
+    let changed = false;
+
+    // Process from lowest to highest priority so alerts[0] bubbles cleanly to index 0
+    for (let i = alerts.length - 1; i >= 0; i--) {
       const item = alerts[i];
       const key = popupDedupKey(item);
       const lastSeen = this.popupDedupTimes.get(key);
@@ -743,19 +758,31 @@ export class XRayConductor {
         continue;
       }
       this.popupDedupTimes.set(key, nowMs);
+      const slotKey = resolvePopupSlotKey(item);
+      const existingIdx = nextFeed.findIndex((p) => p.slotKey === slotKey);
       this.popupSeqCounter += 1;
-      incoming.push({
+
+      const updated: PopupAlertItem = {
         ...item,
+        slotKey,
+        updateCount: existingIdx >= 0 ? nextFeed[existingIdx].updateCount + 1 : 1,
         popSeq: this.popupSeqCounter,
         poppedAt: item.ts || frameAsOf || new Date(nowMs).toISOString(),
         isNew: true,
-      });
+      };
+
+      if (existingIdx >= 0) {
+        nextFeed.splice(existingIdx, 1);
+      }
+      nextFeed.unshift(updated);
+      if (nextFeed.length > MAX_POPUP_SLOTS) {
+        nextFeed.length = MAX_POPUP_SLOTS;
+      }
+      changed = true;
     }
 
-    if (incoming.length === 0) return;
-
-    const agedExisting = this.popupFeed.map((p) => (p.isNew ? { ...p, isNew: false } : p));
-    this.popupFeed = [...incoming, ...agedExisting].slice(0, POPUP_FEED_CAPACITY);
+    if (!changed) return;
+    this.popupFeed = nextFeed;
     this.refreshPopupSnapshotAndNotify();
   }
 

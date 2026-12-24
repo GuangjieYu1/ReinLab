@@ -339,7 +339,7 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
           异常与预警推流 · ALERT POP-UPS
         </strong>
         <span className="cp-feed-meta-right">
-          <em className="cp-feed-policy-pill">仅触发异常/预警</em>
+          <em className="cp-feed-policy-pill">同图覆盖 · ≤3 槽</em>
           <small className="cp-tabular" data-feed-seq={latestSeq}>
             #{latestSeq}
           </small>
@@ -370,8 +370,11 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
 
             return (
               <article
-                key={`${item.popSeq}-${item.id}`}
+                key={item.slotKey}
                 className="cp-feed-card"
+                data-slot-key={item.slotKey}
+                data-pop-seq={item.popSeq}
+                data-update-count={item.updateCount}
                 data-latest={isLatest || undefined}
                 data-old={!isLatest || undefined}
                 data-popin={item.isNew ? 'true' : undefined}
@@ -382,12 +385,23 @@ export const StreamingChartFeed = memo(function StreamingChartFeed({
                   onFocusNode(item.nodeId);
                 }}
               >
+                {/* Lightweight in-place overwrite flash overlay keyed by popSeq (never unmounts outer card!) */}
+                <span key={item.popSeq} className="cp-feed-overwrite-flash" aria-hidden="true" />
+
                 <header className="cp-feed-head">
                   <span className="cp-alert-level-pill" data-tone={alertTone}>
                     {alertToneLabel(alertTone)}
                   </span>
                   <span className="cp-feed-tag">{stepBadge}</span>
                   <strong title={item.title}>{item.title}</strong>
+                  {item.updateCount > 1 && (
+                    <span
+                      className="cp-feed-overwrite-badge cp-tabular"
+                      title={`同类型图表已原地覆盖更新 ${item.updateCount} 次`}
+                    >
+                      ×{item.updateCount}
+                    </span>
+                  )}
                   <time className="cp-feed-time cp-tabular">{shortClock(item.poppedAt || item.ts)}</time>
                 </header>
 
