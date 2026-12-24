@@ -1,139 +1,150 @@
 {
-  "version": 1,
+  "version": 3,
   "bpm": 112.0,
   "beatSec": 0.535714,
   "barSec": 2.142857,
   "bgm": {
-    "durationSec": 205.714,
-    "bytes": 2469243,
+    "durationSec": 244.286,
+    "bytes": 2932237,
     "bitRate": 96026,
     "url": "/tour/bgm.mp3",
     "bpm": 112.0,
-    "bars": 96
+    "bars": 114
   },
   "voiceovers": {
     "vo-01": {
-      "durationSec": 13.608,
-      "bytes": 82042,
-      "bitRate": 48231,
+      "durationSec": 14.592,
+      "bytes": 87998,
+      "bitRate": 48244,
       "id": "vo-01",
       "url": "/tour/vo-01.mp3",
       "act": 1,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system, where seven specialized workbenches share one archive, one memory, and one disciplined design language."
+      "text": "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—where intelligence works inside specialized laboratories, bound by one archive, one memory, and one disciplined craft."
     },
     "vo-02": {
-      "durationSec": 13.92,
-      "bytes": 83923,
-      "bitRate": 48231,
+      "durationSec": 14.616,
+      "bytes": 88155,
+      "bitRate": 48251,
       "id": "vo-02",
       "url": "/tour/vo-02.mp3",
       "act": 2,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Every workflow begins at the Möbius selector. Orbit across seven departments, step into the three-dimensional archive field, extract dossier X zero one three, and descend directly into live execution."
+      "text": "Every mission begins at the Möbius selector. Orbit across seven laboratories, lock onto Research, step into the three-dimensional archive field—extract dossier X zero one three, and descend straight into live execution."
     },
-    "vo-03": {
-      "durationSec": 15.216,
-      "bytes": 91760,
-      "bitRate": 48243,
-      "id": "vo-03",
-      "url": "/tour/vo-03.mp3",
+    "vo-03a": {
+      "durationSec": 18.408,
+      "bytes": 110881,
+      "bitRate": 48188,
+      "id": "vo-03a",
+      "url": "/tour/vo-03a.mp3",
       "act": 3,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section one: Curriculum Studio. Self-directed mastery built on gated preparation pipelines and independent review. Patch only what fails, verify every source, then enter the classroom with unit-scoped memory."
+      "text": "Laboratory one: Research. Watch a real policy inquiry—youth gaming regulation—compile into a publication-grade Master Deliverable, ready to refine and export. Step behind the manuscript into the Swarm that forged it, every claim anchored to the Evidence Vault and review board."
     },
-    "vo-04": {
-      "durationSec": 16.392,
-      "bytes": 98813,
-      "bitRate": 48225,
-      "id": "vo-04",
-      "url": "/tour/vo-04.mp3",
+    "vo-03b": {
+      "durationSec": 19.584,
+      "bytes": 117935,
+      "bitRate": 48176,
+      "id": "vo-03b",
+      "url": "/tour/vo-03b.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Now switch to a live cross-bench delegation: building a university-grade syllabus on global airline fare engines. On the left, a full specialist team—Lead, Researchers, Critic, and Verifier. Inside the Communication Bus, watch agents debate and verify every source before it reaches the Vault."
+    },
+    "vo-04a": {
+      "durationSec": 16.848,
+      "bytes": 101477,
+      "bitRate": 48184,
+      "id": "vo-04a",
+      "url": "/tour/vo-04a.mp3",
       "act": 4,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section two: Research Workbench. Dissect foundational papers layer by layer, manipulate live attention geometry, verify reproducible baselines, and dispatch multi-agent swarms or autonomous experiment loops—every claim anchored to evidence."
+      "text": "Laboratory two: Curriculum Studio. Open the archive shelf: Probability, Macroeconomics, Molecular Biology, Quantitative Trading, airline fare rules, and Ancient Sumerian. Standard degrees or rare niche mastery—ReinLab builds both."
     },
-    "vo-05": {
-      "durationSec": 16.992,
-      "bytes": 102418,
-      "bitRate": 48219,
-      "id": "vo-05",
-      "url": "/tour/vo-05.mp3",
+    "vo-04b": {
+      "durationSec": 15.144,
+      "bytes": 91290,
+      "bitRate": 48224,
+      "id": "vo-04b",
+      "url": "/tour/vo-04b.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Step inside Ancient Sumerian. Lock the syllabus contract, dispatch a swarm to gather verified textbooks, chart dependencies on a live Skill Map, enter Deep Learning inside an interactive classroom, and prove true mastery at the Exam Gate."
+    },
+    "vo-05a": {
+      "durationSec": 25.608,
+      "bytes": 154140,
+      "bitRate": 48153,
+      "id": "vo-05a",
+      "url": "/tour/vo-05a.mp3",
       "act": 5,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section three: Engineering Studio. One dossier, one Git repository, four synchronized faces: Requirements, Development, Testing, and Ontology. Every issue, commit, test case, and architectural concept stays traceable."
+      "text": "Laboratory three: Creative Studio. We open a real production: a promotional film for the National Maritime Museum of China. Anchor measured scale in World, shape beats in Script, then step onto a live 3D Storyboard stage. Grab the museum model and orbit the halls in real time—inspect Shot Six as Lin Xi walks the Maritime Hall, then jump to Shot Eight and pose her directly on set."
+    },
+    "vo-05b": {
+      "durationSec": 16.032,
+      "bytes": 96619,
+      "bitRate": 48213,
+      "id": "vo-05b",
+      "url": "/tour/vo-05b.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Inside the Creative Vault, cinema craft becomes modular intelligence. ReinLab decomposes motion, acting performance, and camera choreography into reusable directorial building blocks—ready to inspect, recombine, and carry into any future scene."
     },
     "vo-06": {
-      "durationSec": 14.784,
-      "bytes": 89095,
-      "bitRate": 48211,
+      "durationSec": 24.504,
+      "bytes": 147557,
+      "bitRate": 48173,
       "id": "vo-06",
       "url": "/tour/vo-06.mp3",
       "act": 6,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section four: Creative Studio. Build a living canon first—entity graphs, timelines, and continuity audits—then draft manuscripts against world rules and hand scene beats straight into visual storyboards."
+      "text": "Laboratory four: Exploration Studio—where intelligence meets the physical world. Here stands a real winter coastal shoot in Dalian: Xinghai Square on December sixteenth, backed by fifty-four reference photographs, solar azimuth curves, and wind windows. Engage Live Rehearsal—watch the camera sweep across the shoreline, previewing every vantage point and beam of light before you pack a lens."
     },
     "vo-07": {
-      "durationSec": 14.832,
-      "bytes": 89409,
-      "bitRate": 48224,
+      "durationSec": 30.432,
+      "bytes": 182979,
+      "bitRate": 48101,
       "id": "vo-07",
       "url": "/tour/vo-07.mp3",
       "act": 7,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section five: Automation Studio. Turn plain-language routines and visual node graphs into reliable background operations, complete with live telemetry, self-healing diagnostics, and human approval before any write."
+      "text": "Laboratory five: Engineering Platform—built for real multi-repository production. Inside the Smart Cultural Tourism platform, open the Architecture Map to inspect every connected service at once. Lock decisions in Plan, drive autonomous implementation in Build, run real browser checks in Verify, and audit every branch and commit in Repo. Five laboratories—research, learning, creation, fieldwork, and engineering—running as one unified operating system."
     },
-    "vo-08": {
-      "durationSec": 14.016,
-      "bytes": 84550,
-      "bitRate": 48259,
-      "id": "vo-08",
-      "url": "/tour/vo-08.mp3",
+    "vo-08a": {
+      "durationSec": 5.952,
+      "bytes": 36119,
+      "bitRate": 48547,
+      "id": "vo-08a",
+      "url": "/tour/vo-08a.mp3",
       "act": 8,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Section six: Exploration Studio. Compute true solar azimuth across vector maps, preview shadows in studio models, replan schedules on location when weather shifts, and map every frame back for review."
+      "text": "Five laboratories online. Two more converging: Automation and Data."
     },
-    "vo-09": {
-      "durationSec": 13.44,
-      "bytes": 81102,
-      "bitRate": 48275,
-      "id": "vo-09",
-      "url": "/tour/vo-09.mp3",
-      "act": 9,
-      "role": "narrator",
-      "voice": "en-GB-RyanNeural",
-      "text": "Section seven: Data Engineering Lab. Ask questions to branch visual data threads, inspect derived tables and charts, and govern every model, budget, and connector through one unified gateway."
-    },
-    "vo-10a": {
-      "durationSec": 12.984,
-      "bytes": 78437,
-      "bitRate": 48328,
-      "id": "vo-10a",
-      "url": "/tour/vo-10a.mp3",
-      "act": 10,
+    "vo-08b": {
+      "durationSec": 8.04,
+      "bytes": 48658,
+      "bitRate": 48415,
+      "id": "vo-08b",
+      "url": "/tour/vo-08b.mp3",
+      "act": 8,
       "role": "security",
       "voice": "en-US-AriaNeural",
-      "text": "Cross-checking authorization key. Warning: archive X zero zero zero is classified. Illicit access detected. Permission denied. Returning to public channel."
-    },
-    "vo-10b": {
-      "durationSec": 8.16,
-      "bytes": 49441,
-      "bitRate": 48471,
-      "id": "vo-10b",
-      "url": "/tour/vo-10b.mp3",
-      "act": 10,
-      "role": "narrator",
-      "voice": "en-GB-RyanNeural",
-      "text": "Precision without clutter. Add knowledge. Subtract limits. Welcome to ReinLab."
+      "text": "Signal suspended. Sector zero six Automation, sector zero seven Data. Next chapter pending."
     }
   },
-  "totalBytes": 3400233,
-  "totalMB": 3.243
+  "totalBytes": 4196045,
+  "totalMB": 4.002
 }

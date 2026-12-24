@@ -173,7 +173,7 @@ export default function WorkbenchStudio() {
     back: <a className="wb-back" onClick={e => leaveTo(e, true)} href={entryHref(bench, file)} title={`返回 ${CODES[bench]} Files`} aria-label={`返回 ${CODES[bench]} Files`}>←</a>,
     logo: <span className="wb-crumb-logo" title={info.title}><Logo key={bench} workbench={info} still={reduced} /></span>,
     file: <><div className="wb-file" ref={menuRef}>
-      <button className="wb-crumb-file" aria-expanded={menu} aria-haspopup="dialog" onClick={() => setMenu(v => !v)}><em>{dossier ? fileNo(file) : '—'}</em><span>{dossier?.title ?? (status === 'loading' ? '读取中…' : `选择${FILE_NOUN[bench]}`)}</span><b>▾</b></button>
+      <button className="wb-crumb-file" data-tour-action="dossier-menu" aria-expanded={menu} aria-haspopup="dialog" onClick={() => setMenu(v => !v)}><em>{dossier ? fileNo(file) : '—'}</em><span>{dossier?.title ?? (status === 'loading' ? '读取中…' : `选择${FILE_NOUN[bench]}`)}</span><b>▾</b></button>
       {menu && (liveBackend && !tourDemo && bench === 'research'
         ? <ResearchCaseSidebar current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} />
         : <DossierMenu bench={bench} noun={FILE_NOUN[bench]} current={dossier} onSwitch={switchTo} onConfirm={c => { setConfirm(c); setMenu(false); }} onOpenArtifact={openArtifact} />)}

@@ -1,8 +1,10 @@
 /**
- * ReinLab Cinematic Walkthrough — Master Script & 112 BPM Beat-Locked Timeline
+ * ReinLab Cinematic Walkthrough v3 — 8-Act Promo Film Script & 112 BPM Beat-Locked Timeline
  *
  * All VO durations are measured from the generated neural audio in `public/tour/`
- * (see `public/tour/manifest.json`). Total runtime: 184.286s (86.0 bars @ 112 BPM).
+ * (see `public/tour/manifest.json`). Total runtime: 238.929s (111.5 bars @ 112 BPM, ~3m 59s),
+ * ending on an unresolved Open-Jaw cliffhanger (`act-08-open-jaw`) so future `AUTO` and `DATA`
+ * acts can splice cleanly into `TOUR_ACTS` before the closing hook.
  */
 
 import type { LockdownStage } from './tourStore';
@@ -11,8 +13,30 @@ export const TOUR_BPM = 112;
 export const TOUR_BEAT_SEC = 60 / TOUR_BPM;
 export const TOUR_BAR_SEC = TOUR_BEAT_SEC * 4;
 export const TOUR_BGM_URL = '/tour/bgm.mp3';
+export const TOUR_SHOWCASE_IDS_URL = '/tour/showcase-ids.json';
 
 export type TourVoiceRole = 'narrator' | 'security';
+export type TourLockdownStage = LockdownStage | 'open-jaw';
+
+export type TourShowcaseKey =
+  | 'rschProposal'
+  | 'rschAtpco'
+  | 'currFeatured'
+  | 'crtvMuseum'
+  | 'explDalian'
+  | 'engrTourism';
+
+export type TourVaultCategory = 'motion' | 'performance' | 'camera';
+
+export type TourSfxKind =
+  | 'click'
+  | 'key'
+  | 'shutter'
+  | 'extract'
+  | 'glitch'
+  | 'resolve'
+  | 'orbit'
+  | 'open-jaw-cut';
 
 export interface TourSubtitle {
   /** Offset in seconds relative to this act's startSec. */
@@ -35,8 +59,33 @@ export interface TourVoClip {
 }
 
 export type TourCueAction =
-  | { type: 'lockdown'; stage: LockdownStage; progress?: number }
+  | { type: 'lockdown'; stage: TourLockdownStage; progress?: number }
   | { type: 'navigate'; search: string; sfx?: 'click' | 'shutter' | 'extract' }
+  | {
+      type: 'navigate-showcase';
+      key: TourShowcaseKey;
+      face?: string;
+      sfx?: 'click' | 'shutter' | 'extract';
+    }
+  | { type: 'open-dossier-menu'; beaconLabel?: string }
+  | { type: 'close-dossier-menu' }
+  | {
+      type: 'orbit-3d';
+      selector?: string;
+      dx: number;
+      dy: number;
+      durationMs?: number;
+      beaconLabel?: string;
+    }
+  | { type: 'select-shot'; shotNumber: number; beaconLabel?: string }
+  | { type: 'operate-character'; durationMs?: number; deltaDeg?: number; beaconLabel?: string }
+  | {
+      type: 'inspect-vault';
+      category: TourVaultCategory;
+      titleMatch?: string;
+      beaconLabel?: string;
+    }
+  | { type: 'scroll-panel'; selector: string; toRatio: number; durationMs?: number }
   | { type: 'login-type'; field: 'identity' | 'key'; value: string; durationMs?: number }
   | { type: 'login-submit' }
   | { type: 'key'; key: string; repeat?: number; intervalMs?: number }
@@ -74,7 +123,7 @@ export type TourCueAction =
   | { type: 'open-settings'; beaconLabel?: string }
   | { type: 'close-settings' }
   | { type: 'audio-muffle'; muffled: boolean; durationSec?: number }
-  | { type: 'sfx'; kind: 'click' | 'key' | 'shutter' | 'extract' | 'glitch' | 'resolve' }
+  | { type: 'sfx'; kind: TourSfxKind }
   | { type: 'vo'; url: string; role: TourVoiceRole };
 
 export interface TourCue {
@@ -85,17 +134,17 @@ export interface TourCue {
 
 export interface TourAct {
   id: string;
-  /** 1-indexed act number (1..10). */
+  /** 1-indexed act number (1..8). */
   num: number;
-  /** Short Rhine code shown in top-right stepper (e.g. ACCESS, CURR, RSCH, LOCKDOWN). */
+  /** Short Rhine code shown in top-right stepper (e.g. ACCESS, RSCH, CURR, OPEN JAW). */
   code: string;
   /** Chinese display label. */
   label: string;
-  /** English subtitle / section title. */
+  /** English chapter banner / section title. */
   en: string;
   /** Absolute timeline start time in seconds. */
   startSec: number;
-  /** Exact act duration in seconds (aligned to 112 BPM half-bar grid). */
+  /** Exact act duration in seconds (aligned to 112 BPM half-bar / bar grid). */
   durationSec: number;
   /** Primary VO MP3 URL for this act. */
   voUrl: string;
@@ -103,7 +152,7 @@ export interface TourAct {
   voDelaySec: number;
   /** Exact measured duration of primary VO in seconds. */
   voDurationSec: number;
-  /** Full list of VO clips in this act (Act 10 has security vo-10a + finale vo-10b). */
+  /** Full list of VO clips in this act. */
   voClips: TourVoClip[];
   /** Bilingual subtitles timed relative to act startSec. */
   subtitles: TourSubtitle[];
@@ -120,18 +169,18 @@ export const TOUR_ACTS: readonly TourAct[] = [
     num: 1,
     code: 'ACCESS',
     label: '身份接入',
-    en: 'OS BOOT & CREDENTIAL ACCESS',
+    en: 'OS BOOT // CREDENTIAL ACCESS',
     startSec: 0.0,
     durationSec: 16.071,
     voUrl: '/tour/vo-01.mp3',
-    voDelaySec: 1.5,
-    voDurationSec: 13.608,
+    voDelaySec: 1.0,
+    voDurationSec: 14.592,
     voClips: [
-      { id: 'vo-01', url: '/tour/vo-01.mp3', atSec: 1.5, durationSec: 13.608, role: 'narrator' },
+      { id: 'vo-01', url: '/tour/vo-01.mp3', atSec: 1.0, durationSec: 14.592, role: 'narrator' },
     ],
     subtitles: [
       {
-        atSec: 1.5,
+        atSec: 1.0,
         endSec: 7.4,
         en: 'Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—',
         zh: '欢迎来到 ReinLab LLC。ReinLab 是一套面向个人的 AI 研究与创作操作系统——',
@@ -139,9 +188,9 @@ export const TOUR_ACTS: readonly TourAct[] = [
       },
       {
         atSec: 7.4,
-        endSec: 15.2,
-        en: 'where seven specialized workbenches share one archive, one memory, and one disciplined design language.',
-        zh: '七座专业工作台共享同一档案库、同一套记忆，以及克制精密的工业设计语言。',
+        endSec: 15.6,
+        en: 'where intelligence works inside specialized laboratories, bound by one archive, one memory, and one disciplined craft.',
+        zh: '让智能驻留于各司其职的专业实验室之中，由同一档案库、同一套记忆与克制精密的工艺紧密联结。',
         voice: 'narrator',
       },
     ],
@@ -150,133 +199,309 @@ export const TOUR_ACTS: readonly TourAct[] = [
       { atSec: 0.15, action: { type: 'navigate', search: '?preview=login' } },
       { atSec: 2.1, action: { type: 'lockdown', stage: 'none' } },
       {
-        atSec: 3.6,
-        action: { type: 'login-type', field: 'identity', value: 'DEMO · VISITOR-01', durationMs: 1450 },
+        atSec: 3.3,
+        action: { type: 'login-type', field: 'identity', value: 'JakeMiler', durationMs: 1150 },
       },
       {
-        atSec: 6.1,
-        action: { type: 'login-type', field: 'key', value: 'RHINE-DEMO-01', durationMs: 950 },
+        atSec: 5.3,
+        action: { type: 'login-type', field: 'key', value: 'RHINE-SHOWCASE', durationMs: 900 },
       },
-      { atSec: 8.6, action: { type: 'login-submit' } },
+      { atSec: 7.5, action: { type: 'login-submit' } },
       {
-        atSec: 11.4,
+        atSec: 10.6,
         action: { type: 'navigate', search: '?preview=entry&design=mobius', sfx: 'extract' },
       },
     ],
   },
 
   // =========================================================================
-  // ACT 02 · ARCHIVE (16.071s – 33.214s | 8.0 bars)
+  // ACT 02 · ARCHIVE (16.071s – 32.143s | 7.5 bars)
   // =========================================================================
   {
     id: 'act-02-archive',
     num: 2,
     code: 'ARCHIVE',
     label: '莫比乌斯档案',
-    en: 'MÖBIUS CHOOSER & 3D ARCHIVE FIELD',
+    en: 'MÖBIUS SELECTOR // 3D ARCHIVE FIELD',
     startSec: 16.071,
-    durationSec: 17.143,
+    durationSec: 16.072,
     voUrl: '/tour/vo-02.mp3',
     voDelaySec: 0.8,
-    voDurationSec: 13.92,
+    voDurationSec: 14.616,
     voClips: [
-      { id: 'vo-02', url: '/tour/vo-02.mp3', atSec: 0.8, durationSec: 13.92, role: 'narrator' },
+      { id: 'vo-02', url: '/tour/vo-02.mp3', atSec: 0.8, durationSec: 14.616, role: 'narrator' },
     ],
     subtitles: [
       {
         atSec: 0.8,
-        endSec: 6.9,
-        en: 'Every workflow begins at the Möbius selector. Orbit across seven departments,',
-        zh: '每一项工作都始于莫比乌斯选择器。在七大部门之间环轨巡航，',
+        endSec: 7.4,
+        en: 'Every mission begins at the Möbius selector. Orbit across seven laboratories, lock onto Research,',
+        zh: '每一项任务都始于莫比乌斯选择器。在七座实验室之间环轨巡航，锁定实验研究台，',
         voice: 'narrator',
       },
       {
-        atSec: 6.9,
-        endSec: 15.0,
-        en: 'step into the three-dimensional archive field, extract dossier X—013, and descend directly into live execution.',
+        atSec: 7.4,
+        endSec: 15.5,
+        en: 'step into the three-dimensional archive field—extract dossier X—013, and descend straight into live execution.',
         zh: '步入三维档案场，抽取编号 X—013 案卷，径直切入实时执行界面。',
         voice: 'narrator',
       },
     ],
     cues: [
       { atSec: 0.0, action: { type: 'navigate', search: '?preview=entry&design=mobius' } },
-      { atSec: 1.6, action: { type: 'key', key: 'ArrowRight', repeat: 2, intervalMs: 950 } },
-      { atSec: 4.1, action: { type: 'key', key: 'ArrowLeft', repeat: 2, intervalMs: 650 } },
+      // Index 0 = CURR -> +2 = ENGR -> -1 = RSCH (index 1)
+      { atSec: 1.4, action: { type: 'key', key: 'ArrowRight', repeat: 2, intervalMs: 850 } },
+      { atSec: 3.5, action: { type: 'key', key: 'ArrowLeft', repeat: 1, intervalMs: 650 } },
       {
-        atSec: 6.0,
+        atSec: 5.4,
         action: {
           type: 'navigate',
-          search: '?preview=files&studio=curriculum&from=entry&design=mobius',
+          search: '?preview=files&studio=research&from=entry&design=mobius',
           sfx: 'shutter',
         },
       },
-      { atSec: 8.6, action: { type: 'key', key: 'ArrowDown', repeat: 1, intervalMs: 600 } },
-      { atSec: 9.8, action: { type: 'key', key: 'ArrowUp', repeat: 1, intervalMs: 600 } },
+      { atSec: 7.8, action: { type: 'key', key: 'ArrowDown', repeat: 1, intervalMs: 550 } },
+      { atSec: 8.9, action: { type: 'key', key: 'ArrowUp', repeat: 1, intervalMs: 550 } },
       {
-        atSec: 11.1,
+        atSec: 10.2,
         action: { type: 'click', selector: '.fx-access', beaconLabel: 'EXTRACT X—013', sfx: 'extract' },
       },
       {
-        atSec: 14.3,
-        action: { type: 'click', selector: '.fp-go', beaconLabel: 'ENTER CURR', sfx: 'shutter' },
+        atSec: 13.6,
+        action: { type: 'click', selector: '.fp-go', beaconLabel: 'ENTER RSCH', sfx: 'shutter' },
       },
     ],
   },
 
   // =========================================================================
-  // ACT 03 · CURR (33.214s – 51.428s | 8.5 bars)
+  // ACT 03 · RSCH — RESEARCH LABORATORY (32.143s – 75.000s | 20.0 bars)
+  // Two Real Flagship Cases:
+  //   Part A: 未成年人网络游戏防沉迷政策提案选题 (Master Deliverable -> Export -> Swarm -> Board -> Vault)
+  //   Part B: ATPCO 国际运价与规则引擎 (Swarm Roster -> Live 02 通信 Bus -> Board -> Vault)
   // =========================================================================
   {
-    id: 'act-03-curr',
+    id: 'act-03-rsch',
     num: 3,
-    code: 'CURR',
-    label: '01 学科课程',
-    en: 'SECTION 01 · CURRICULUM STUDIO',
-    startSec: 33.214,
-    durationSec: 18.214,
-    voUrl: '/tour/vo-03.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 15.216,
+    code: 'RSCH',
+    label: '01 实验研究',
+    en: 'SECTION 01 // RESEARCH LABORATORY',
+    startSec: 32.143,
+    durationSec: 42.857,
+    voUrl: '/tour/vo-03a.mp3',
+    voDelaySec: 0.8,
+    voDurationSec: 18.408,
     voClips: [
-      { id: 'vo-03', url: '/tour/vo-03.mp3', atSec: 0.9, durationSec: 15.216, role: 'narrator' },
+      { id: 'vo-03a', url: '/tour/vo-03a.mp3', atSec: 0.8, durationSec: 18.408, role: 'narrator' },
+      { id: 'vo-03b', url: '/tour/vo-03b.mp3', atSec: 21.0, durationSec: 19.584, role: 'narrator' },
     ],
     subtitles: [
       {
-        atSec: 0.9,
-        endSec: 8.2,
-        en: 'Section one: Curriculum Studio. Self-directed mastery built on gated preparation pipelines and independent review.',
-        zh: '第一部门：学科课程工作室。基于门禁备课流水线与独立审查机制的自学闭环。',
+        atSec: 0.8,
+        endSec: 10.4,
+        en: 'Laboratory one: Research. Watch a real policy inquiry—youth gaming regulation—compile into a publication-grade Master Deliverable, ready to refine and export.',
+        zh: '第一实验室：实验研究台。看一份真实政策课题「未成年人网络游戏防沉迷提案」如何整编为出版级定稿报告，随时修订与一键导出。',
         voice: 'narrator',
       },
       {
-        atSec: 8.2,
-        endSec: 16.4,
-        en: 'Patch only what fails, verify every source, then enter the classroom with unit-scoped memory.',
-        zh: '每轮只修失败项、核验每一份教材来源，再进入按单元隔离记忆的互动课堂。',
+        atSec: 10.4,
+        endSec: 19.3,
+        en: 'Step behind the manuscript into the Swarm that forged it, every claim anchored to the Evidence Vault and review board.',
+        zh: '退回成品幕后，直击锻造它的多智能体群研现场——每条论断皆直连证据库与复核留言板。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 21.0,
+        endSec: 31.4,
+        en: 'Now switch to a live cross-bench delegation: building a university-grade syllabus on global airline fare engines. On the left, a full specialist team—Lead, Researchers, Critic, and Verifier.',
+        zh: '切换至跨台真实委托「ATPCO 国际运价与规则引擎」大学级课程建库。左侧是完整专家编队：主控、研究员、批评者与核验官。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 31.4,
+        endSec: 40.7,
+        en: 'Inside the Communication Bus, watch agents debate and verify every source before it reaches the Vault.',
+        zh: '进入实时通信总线，看智能体之间公开交锋、质疑假设并逐条核验信源，方准写入证据库。',
+        voice: 'narrator',
+      },
+    ],
+    cues: [
+      // Part A: Policy Proposal Master Deliverable -> Toolbar & Export -> Swarm -> Board -> Vault
+      {
+        atSec: 0.0,
+        action: { type: 'navigate-showcase', key: 'rschProposal', face: 'master', sfx: 'shutter' },
+      },
+      {
+        atSec: 2.2,
+        action: { type: 'scroll-panel', selector: '.rc-master-scroll', toRatio: 0.36, durationMs: 3000 },
+      },
+      {
+        atSec: 5.8,
+        action: {
+          type: 'click',
+          selector: '.rc-ed-mini-btn',
+          beaconLabel: 'PUBLISH TOOLBAR',
+          sfx: 'click',
+        },
+      },
+      {
+        atSec: 7.4,
+        action: {
+          type: 'click-button',
+          text: '导出',
+          scope: '.rc-master-bar',
+          beaconLabel: 'EXPORT DOCX / ZIP',
+          sfx: 'click',
+        },
+      },
+      {
+        atSec: 10.6,
+        action: {
+          type: 'click-tour',
+          target: 'rsch-swarm',
+          fallbackLabel: '群研',
+          beaconLabel: '02 SWARM',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 13.8,
+        action: { type: 'click-tab', label: '留言板', beaconLabel: '03 REVIEW BOARD' },
+      },
+      {
+        atSec: 16.4,
+        action: {
+          type: 'click-tour',
+          target: 'rsch-vault',
+          fallbackLabel: '证据库',
+          beaconLabel: '03 EVIDENCE VAULT',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 17.6,
+        action: { type: 'scroll-panel', selector: '.rc-vault-scroll', toRatio: 0.38, durationMs: 1800 },
+      },
+
+      // Part B: ATPCO Cross-Bench Delegation -> Swarm Roster -> Live 02 通信 Bus -> Board -> Vault
+      {
+        atSec: 20.2,
+        action: { type: 'navigate-showcase', key: 'rschAtpco', face: 'swarm', sfx: 'extract' },
+      },
+      {
+        atSec: 25.0,
+        action: { type: 'click-tab', label: '通信', beaconLabel: '02 LIVE BUS' },
+      },
+      {
+        atSec: 26.6,
+        action: { type: 'scroll-panel', selector: '.sw-log ol', toRatio: 0.45, durationMs: 4200 },
+      },
+      {
+        atSec: 31.4,
+        action: { type: 'scroll-panel', selector: '.sw-log ol', toRatio: 0.88, durationMs: 3600 },
+      },
+      {
+        atSec: 35.8,
+        action: { type: 'click-tab', label: '留言板', beaconLabel: '03 BOARD' },
+      },
+      {
+        atSec: 38.6,
+        action: {
+          type: 'click-tour',
+          target: 'rsch-vault',
+          fallbackLabel: '证据库',
+          beaconLabel: '03 EVIDENCE VAULT',
+          sfx: 'shutter',
+        },
+      },
+      {
+        atSec: 39.8,
+        action: { type: 'scroll-panel', selector: '.rc-vault-scroll', toRatio: 0.42, durationMs: 2000 },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // ACT 04 · CURR — CURRICULUM STUDIO (75.000s – 109.286s | 16.0 bars)
+  // 6-Course Shelf (Canonical + Niche/Ancient) + Ancient Sumerian 01->02->03->04->05
+  // =========================================================================
+  {
+    id: 'act-04-curr',
+    num: 4,
+    code: 'CURR',
+    label: '02 学科课程',
+    en: 'SECTION 02 // CURRICULUM STUDIO',
+    startSec: 75.0,
+    durationSec: 34.286,
+    voUrl: '/tour/vo-04a.mp3',
+    voDelaySec: 0.6,
+    voDurationSec: 16.848,
+    voClips: [
+      { id: 'vo-04a', url: '/tour/vo-04a.mp3', atSec: 0.6, durationSec: 16.848, role: 'narrator' },
+      { id: 'vo-04b', url: '/tour/vo-04b.mp3', atSec: 18.1, durationSec: 15.144, role: 'narrator' },
+    ],
+    subtitles: [
+      {
+        atSec: 0.6,
+        endSec: 11.4,
+        en: 'Laboratory two: Curriculum Studio. Open the archive shelf: Probability, Macroeconomics, Molecular Biology, Quantitative Trading, airline fare rules, and Ancient Sumerian.',
+        zh: '第二实验室：学科课程台。展开六门真实课程架：数理统计、宏观经济、分子细胞生物，与量化交易、ATPCO 国际运价、古苏美尔语并列。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 11.4,
+        endSec: 17.6,
+        en: 'Standard degrees or rare niche mastery—ReinLab builds both.',
+        zh: '无论是大学经典学科，还是冷门专精领域与失传古语——ReinLab 都能系统建课。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 18.1,
+        endSec: 26.2,
+        en: 'Step inside Ancient Sumerian. Lock the syllabus contract, dispatch a swarm to gather verified textbooks, chart dependencies on a live Skill Map,',
+        zh: '走进《古苏美尔语》全流程：锁定学习契约、派发群研核验藏书、在技能地图中排布知识依赖，',
+        voice: 'narrator',
+      },
+      {
+        atSec: 26.2,
+        endSec: 33.4,
+        en: 'enter Deep Learning inside an interactive classroom, and prove true mastery at the Exam Gate.',
+        zh: '步入互动式深度学习课堂，并在考场门禁中完成真正的掌握度验证。',
         voice: 'narrator',
       },
     ],
     cues: [
       {
         atSec: 0.0,
+        action: { type: 'navigate-showcase', key: 'currFeatured', sfx: 'shutter' },
+      },
+      {
+        atSec: 2.4,
+        action: { type: 'open-dossier-menu', beaconLabel: '06 COURSES SHELF' },
+      },
+      { atSec: 17.2, action: { type: 'close-dossier-menu' } },
+      {
+        atSec: 18.0,
         action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=curriculum&file=0&from=entry&design=mobius',
+          type: 'click-tour',
+          target: 'curr-step01',
+          fallbackLabel: '澄清与契约',
+          beaconLabel: '01 CONTRACT',
+          sfx: 'shutter',
+          skipIfSelected: true,
+        },
+      },
+      {
+        atSec: 20.8,
+        action: {
+          type: 'click-tour',
+          target: 'curr-step02',
+          fallbackLabel: '群研与藏书',
+          beaconLabel: '02 SCOUT & BOOKS',
           sfx: 'shutter',
         },
       },
       {
-        atSec: 1.6,
-        action: {
-          type: 'replay',
-          bench: 'curriculum',
-          beaconLabel: '10× SCOUT REPLAY',
-          beaconSelector: '.en-tabs [aria-selected="true"]',
-          sfx: 'extract',
-        },
-      },
-      {
-        atSec: 7.6,
+        atSec: 24.2,
         action: {
           type: 'click-tour',
           target: 'curr-step03',
@@ -286,7 +511,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
       {
-        atSec: 11.8,
+        atSec: 27.6,
         action: {
           type: 'click-tour',
           target: 'curr-step04',
@@ -296,7 +521,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
       {
-        atSec: 15.4,
+        atSec: 31.0,
         action: {
           type: 'click',
           selector: '#curr-open-exam',
@@ -308,451 +533,339 @@ export const TOUR_ACTS: readonly TourAct[] = [
   },
 
   // =========================================================================
-  // ACT 04 · RSCH (51.428s – 70.714s | 9.0 bars)
+  // ACT 05 · CRTV — CREATIVE STUDIO (109.286s – 156.429s | 22.0 bars)
+  // 天津国家海洋博物馆宣传片 — Live 3D Orbit + Shot 6 Lin Xi + Shot 8 Live Pose + 04 Vault
   // =========================================================================
   {
-    id: 'act-04-rsch',
-    num: 4,
-    code: 'RSCH',
-    label: '02 实验研究',
-    en: 'SECTION 02 · RESEARCH WORKBENCH',
-    startSec: 51.428,
-    durationSec: 19.286,
-    voUrl: '/tour/vo-04.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 16.392,
+    id: 'act-05-crtv',
+    num: 5,
+    code: 'CRTV',
+    label: '03 视觉创作',
+    en: 'SECTION 03 // CREATIVE STUDIO',
+    startSec: 109.286,
+    durationSec: 47.143,
+    voUrl: '/tour/vo-05a.mp3',
+    voDelaySec: 0.8,
+    voDurationSec: 25.608,
     voClips: [
-      { id: 'vo-04', url: '/tour/vo-04.mp3', atSec: 0.9, durationSec: 16.392, role: 'narrator' },
+      { id: 'vo-05a', url: '/tour/vo-05a.mp3', atSec: 0.8, durationSec: 25.608, role: 'narrator' },
+      { id: 'vo-05b', url: '/tour/vo-05b.mp3', atSec: 28.8, durationSec: 16.032, role: 'narrator' },
     ],
     subtitles: [
       {
-        atSec: 0.9,
-        endSec: 8.8,
-        en: 'Section two: Research Workbench. Dissect foundational papers layer by layer, manipulate live attention geometry,',
-        zh: '第二部门：实验研究工作台。逐层拆解经典论文，交互演示注意力几何与机理，',
+        atSec: 0.8,
+        endSec: 9.8,
+        en: 'Laboratory three: Creative Studio. We open a real production: a promotional film for the National Maritime Museum of China. Anchor measured scale in World, shape beats in Script,',
+        zh: '第三实验室：视觉创作台。打开真实制作项目《天津国家海洋博物馆宣传片》：在世界观中锁定展厅实测尺度，在正文中打磨剧本节拍，',
         voice: 'narrator',
-      },
-      {
-        atSec: 8.8,
-        endSec: 17.5,
-        en: 'verify reproducible baselines, and dispatch multi-agent swarms or autonomous experiment loops—every claim anchored to evidence.',
-        zh: '核验最小复现基线，并派发多智能体群研或自研循环——每条论断皆有证据可溯。',
-        voice: 'narrator',
-      },
-    ],
-    cues: [
-      {
-        atSec: 0.0,
-        action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=research&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
-        },
-      },
-      {
-        atSec: 1.4,
-        action: {
-          type: 'click-tour',
-          target: 'rsch-swarm',
-          fallbackLabel: '群研',
-          beaconLabel: '02 SWARM',
-          sfx: 'shutter',
-        },
-      },
-      {
-        atSec: 2.4,
-        action: {
-          type: 'replay',
-          bench: 'research',
-          beaconLabel: '10× SWARM REPLAY',
-          beaconSelector: '.en-tabs [aria-selected="true"]',
-          sfx: 'extract',
-        },
-      },
-      {
-        atSec: 6.2,
-        action: { type: 'click-tab', label: '通信', beaconLabel: 'SWARM BUS' },
       },
       {
         atSec: 9.8,
-        action: {
-          type: 'click-tour',
-          target: 'rsch-master',
-          fallbackLabel: '定稿',
-          beaconLabel: '01 MASTER',
-          sfx: 'shutter',
-        },
-      },
-      {
-        atSec: 15.2,
-        action: {
-          type: 'click-tour',
-          target: 'rsch-vault',
-          fallbackLabel: '证据库',
-          beaconLabel: '03 VAULT',
-          sfx: 'shutter',
-        },
-      },
-    ],
-  },
-
-  // =========================================================================
-  // ACT 05 · ENGR (70.714s – 90.000s | 9.0 bars)
-  // =========================================================================
-  {
-    id: 'act-05-engr',
-    num: 5,
-    code: 'ENGR',
-    label: '03 工程开发',
-    en: 'SECTION 03 · ENGINEERING STUDIO',
-    startSec: 70.714,
-    durationSec: 19.286,
-    voUrl: '/tour/vo-05.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 16.992,
-    voClips: [
-      { id: 'vo-05', url: '/tour/vo-05.mp3', atSec: 0.9, durationSec: 16.992, role: 'narrator' },
-    ],
-    subtitles: [
-      {
-        atSec: 0.9,
-        endSec: 9.6,
-        en: 'Section three: Engineering Studio. One dossier, one Git repository, four synchronized faces: Requirements, Development, Testing, and Ontology.',
-        zh: '第三部门：工程开发台。一份档案对应一座 Git 仓库，需求、开发、测试、本体四面联动。',
+        endSec: 18.2,
+        en: 'then step onto a live 3D Storyboard stage. Grab the museum model and orbit the halls in real time—',
+        zh: '随后踏入实时三维分镜舞台——直接抓取展厅白模自由环绕检视空间结构，',
         voice: 'narrator',
+      },
+      {
+        atSec: 18.2,
+        endSec: 26.5,
+        en: 'inspect Shot Six as Lin Xi walks the Maritime Hall, then jump to Shot Eight and pose her directly on set.',
+        zh: '检视第六镜「林汐」漫步中华海洋文明展厅的调度路线，再切至第八镜，像导演一样现场实时精调角色朝向与站位。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 28.8,
+        endSec: 36.8,
+        en: 'Inside the Creative Vault, cinema craft becomes modular intelligence. ReinLab decomposes motion, acting performance, and camera choreography',
+        zh: '步入公共素材库，影视工业技艺化作可复用智能积木：ReinLab 将动作、表演与运镜逐项拆解，',
+        voice: 'narrator',
+      },
+      {
+        atSec: 36.8,
+        endSec: 45.0,
+        en: 'into reusable directorial building blocks—ready to inspect, recombine, and carry into any future scene.',
+        zh: '沉淀为可检视、可重组、可跨项目直接带入新镜头的导演级资产。',
+        voice: 'narrator',
+      },
+    ],
+    cues: [
+      {
+        atSec: 0.0,
+        action: { type: 'navigate-showcase', key: 'crtvMuseum', sfx: 'shutter' },
+      },
+      {
+        atSec: 0.8,
+        action: { type: 'click-tab', label: '世界', beaconLabel: '01 WORLD SCALE', skipIfSelected: true },
+      },
+      {
+        atSec: 5.8,
+        action: { type: 'click-tab', label: '正文', beaconLabel: '02 SCRIPT' },
       },
       {
         atSec: 9.6,
-        endSec: 18.1,
-        en: 'Every issue, commit, test case, and architectural concept stays traceable.',
-        zh: '从需求到提交、从测试用例到系统本体，完整追溯链贯穿始终。',
-        voice: 'narrator',
+        action: { type: 'click-tab', label: '分镜', beaconLabel: '03 LIVE 3D STAGE' },
       },
-    ],
-    cues: [
       {
-        atSec: 0.0,
+        atSec: 12.6,
         action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=engineering&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
+          type: 'orbit-3d',
+          selector: '.lv-canvas',
+          dx: 265,
+          dy: -42,
+          durationMs: 2600,
+          beaconLabel: 'LIVE 3D ORBIT',
         },
       },
-      { atSec: 5.5, action: { type: 'click-tab', label: '开发', beaconLabel: '02 DEVELOPMENT' } },
-      { atSec: 10.4, action: { type: 'click-tab', label: '测试', beaconLabel: '03 TESTING' } },
-      { atSec: 14.5, action: { type: 'click-tab', label: '本体', beaconLabel: '04 ONTOLOGY' } },
+      {
+        atSec: 15.8,
+        action: {
+          type: 'orbit-3d',
+          selector: '.lv-canvas',
+          dx: -165,
+          dy: 26,
+          durationMs: 1850,
+        },
+      },
+      {
+        atSec: 18.2,
+        action: { type: 'select-shot', shotNumber: 6, beaconLabel: 'SHOT 06 · 林汐' },
+      },
+      {
+        atSec: 22.0,
+        action: { type: 'select-shot', shotNumber: 8, beaconLabel: 'SHOT 08 · 发现之旅' },
+      },
+      {
+        atSec: 23.3,
+        action: {
+          type: 'operate-character',
+          durationMs: 3600,
+          deltaDeg: 52,
+          beaconLabel: 'LIVE ACTOR POSE',
+        },
+      },
+      {
+        atSec: 28.0,
+        action: { type: 'click-tab', label: '素材', beaconLabel: '04 CREATIVE VAULT' },
+      },
+      {
+        atSec: 30.8,
+        action: {
+          type: 'inspect-vault',
+          category: 'motion',
+          titleMatch: '林汐·展厅漫步仰望',
+          beaconLabel: 'VAULT · 动作 MOTION',
+        },
+      },
+      {
+        atSec: 36.2,
+        action: {
+          type: 'inspect-vault',
+          category: 'performance',
+          titleMatch: '西装男子凝视转场复切',
+          beaconLabel: 'VAULT · 表演 ACTING',
+        },
+      },
+      {
+        atSec: 41.4,
+        action: {
+          type: 'inspect-vault',
+          category: 'camera',
+          titleMatch: '镜头 1 · 水上科幻拱门通道',
+          beaconLabel: 'VAULT · 运镜 CAMERA',
+        },
+      },
     ],
   },
 
   // =========================================================================
-  // ACT 06 · CRTV (90.000s – 107.143s | 8.0 bars)
+  // ACT 06 · EXPL — EXPLORATION STUDIO (156.429s – 188.571s | 15.0 bars)
+  // 星海广场 · 12月16日 — 54 Real Photos + Stops + Live ▶ 预演 Flythrough
   // =========================================================================
   {
-    id: 'act-06-crtv',
+    id: 'act-06-expl',
     num: 6,
-    code: 'CRTV',
-    label: '04 视觉创作',
-    en: 'SECTION 04 · CREATIVE STUDIO',
-    startSec: 90.0,
-    durationSec: 17.143,
-    voUrl: '/tour/vo-06.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 14.784,
-    voClips: [
-      { id: 'vo-06', url: '/tour/vo-06.mp3', atSec: 0.9, durationSec: 14.784, role: 'narrator' },
-    ],
-    subtitles: [
-      {
-        atSec: 0.9,
-        endSec: 8.4,
-        en: 'Section four: Creative Studio. Build a living canon first—entity graphs, timelines, and continuity audits—',
-        zh: '第四部门：创作工作台。先立活体世界观——关系图、年表与设定矛盾审计，',
-        voice: 'narrator',
-      },
-      {
-        atSec: 8.4,
-        endSec: 16.0,
-        en: 'then draft manuscripts against world rules and hand scene beats straight into visual storyboards.',
-        zh: '再对照设定撰写正文，并将章节节拍无缝交接至分镜与视觉工作面。',
-        voice: 'narrator',
-      },
-    ],
-    cues: [
-      {
-        atSec: 0.0,
-        action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=creative&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
-        },
-      },
-      {
-        atSec: 0.6,
-        action: { type: 'click-tab', label: '世界', beaconLabel: '01 WORLD', skipIfSelected: true },
-      },
-      {
-        atSec: 1.6,
-        action: {
-          type: 'replay',
-          bench: 'creative',
-          beaconLabel: '10× STUDIO REPLAY',
-          beaconSelector: '.en-tabs [aria-selected="true"]',
-          sfx: 'extract',
-        },
-      },
-      {
-        atSec: 4.2,
-        action: {
-          type: 'click-tour',
-          target: 'crtv-world-map',
-          beaconLabel: 'WORLD MAP',
-          sfx: 'click',
-        },
-      },
-      { atSec: 7.4, action: { type: 'click-tab', label: '正文', beaconLabel: '02 STORY' } },
-      { atSec: 11.2, action: { type: 'click-tab', label: '分镜', beaconLabel: '03 STORYBOARD' } },
-      { atSec: 14.8, action: { type: 'click-tab', label: '素材', beaconLabel: '04 VAULT' } },
-    ],
-  },
-
-  // =========================================================================
-  // ACT 07 · AUTO (107.143s – 124.286s | 8.0 bars)
-  // =========================================================================
-  {
-    id: 'act-07-auto',
-    num: 7,
-    code: 'AUTO',
-    label: '05 自动化',
-    en: 'SECTION 05 · AUTOMATION STUDIO',
-    startSec: 107.143,
-    durationSec: 17.143,
-    voUrl: '/tour/vo-07.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 14.832,
-    voClips: [
-      { id: 'vo-07', url: '/tour/vo-07.mp3', atSec: 0.9, durationSec: 14.832, role: 'narrator' },
-    ],
-    subtitles: [
-      {
-        atSec: 0.9,
-        endSec: 8.2,
-        en: 'Section five: Automation Studio. Turn plain-language routines and visual node graphs into reliable background operations,',
-        zh: '第五部门：自动化工作台。将自然语言例程与可视化节点图转化为稳健的后台流水线，',
-        voice: 'narrator',
-      },
-      {
-        atSec: 8.2,
-        endSec: 16.0,
-        en: 'complete with live telemetry, self-healing diagnostics, and human approval before any write.',
-        zh: '内置实时常驻看板、故障自愈诊断，以及每次外部写入前的人工确认门禁。',
-        voice: 'narrator',
-      },
-    ],
-    cues: [
-      {
-        atSec: 0.0,
-        action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=automation&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
-        },
-      },
-      { atSec: 4.9, action: { type: 'click-tab', label: '节点', beaconLabel: '02 GRAPH' } },
-      { atSec: 9.2, action: { type: 'click-tab', label: '运行', beaconLabel: '04 RUNS' } },
-      { atSec: 13.0, action: { type: 'click-tab', label: '维护', beaconLabel: '05 MAINTAIN' } },
-    ],
-  },
-
-  // =========================================================================
-  // ACT 08 · EXPL (124.286s – 141.429s | 8.0 bars)
-  // =========================================================================
-  {
-    id: 'act-08-expl',
-    num: 8,
     code: 'EXPL',
-    label: '06 规划探索',
-    en: 'SECTION 06 · EXPLORATION STUDIO',
-    startSec: 124.286,
-    durationSec: 17.143,
-    voUrl: '/tour/vo-08.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 14.016,
+    label: '04 规划探索',
+    en: 'SECTION 04 // EXPLORATION STUDIO',
+    startSec: 156.429,
+    durationSec: 32.142,
+    voUrl: '/tour/vo-06.mp3',
+    voDelaySec: 0.8,
+    voDurationSec: 24.504,
     voClips: [
-      { id: 'vo-08', url: '/tour/vo-08.mp3', atSec: 0.9, durationSec: 14.016, role: 'narrator' },
+      { id: 'vo-06', url: '/tour/vo-06.mp3', atSec: 0.8, durationSec: 24.504, role: 'narrator' },
     ],
     subtitles: [
       {
-        atSec: 0.9,
-        endSec: 7.9,
-        en: 'Section six: Exploration Studio. Compute true solar azimuth across vector maps, preview shadows in studio models,',
-        zh: '第六部门：规划探索台。在矢量地图上实时计算真实太阳方位，以 2.5D 白模预演光影，',
+        atSec: 0.8,
+        endSec: 13.4,
+        en: 'Laboratory four: Exploration Studio—where intelligence meets the physical world. Here stands a real winter coastal shoot in Dalian: Xinghai Square on December sixteenth, backed by fifty-four reference photographs, solar azimuth curves, and wind windows.',
+        zh: '第四实验室：规划探索台——让智能走入真实地理世界。眼前是一份真实大连冬日海景拍摄计划「星海广场 · 12月16日」，汇集 54 张参考实拍、真实太阳方位曲线与风场窗口。',
         voice: 'narrator',
       },
       {
-        atSec: 7.9,
-        endSec: 15.2,
-        en: 'replan schedules on location when weather shifts, and map every frame back for review.',
-        zh: '天气突变时现场即时重排，拍毕将每张成片落回地图完成复盘。',
+        atSec: 13.4,
+        endSec: 25.4,
+        en: 'Engage Live Rehearsal—watch the camera sweep across the shoreline, previewing every vantage point and beam of light before you pack a lens.',
+        zh: '点击启动实时地图预演——镜头沿海岸线顺次掠过每一处机位，在出发前便把光影与视角尽收眼底。',
         voice: 'narrator',
       },
     ],
     cues: [
       {
         atSec: 0.0,
-        action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=exploration&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
-        },
+        action: { type: 'navigate-showcase', key: 'explDalian', sfx: 'shutter' },
       },
       {
-        atSec: 1.6,
-        action: {
-          type: 'replay',
-          bench: 'exploration',
-          beaconLabel: '10× ROUTE REPLAY',
-          beaconSelector: '.en-tabs [aria-selected="true"]',
-          sfx: 'extract',
-        },
-      },
-      {
-        atSec: 7.6,
+        atSec: 5.6,
         action: {
           type: 'click-tour',
           target: 'expl-stop-0',
           fallbackSelector: '.ex-list button',
-          beaconLabel: '港东五街 · SPOT',
+          beaconLabel: '星海广场 · SPOT 01',
           sfx: 'click',
         },
       },
-      { atSec: 10.2, action: { type: 'click-tab', label: '机位', beaconLabel: '02 SPOT DETAILS' } },
-      { atSec: 14.2, action: { type: 'click-tab', label: '现场', beaconLabel: '03 FIELD' } },
+      {
+        atSec: 10.0,
+        action: {
+          type: 'click-tour',
+          target: 'expl-stop-1',
+          fallbackSelector: '.ex-list button',
+          beaconLabel: 'COASTAL SPOT 02',
+          sfx: 'click',
+        },
+      },
+      {
+        atSec: 15.0,
+        action: {
+          type: 'click-tour',
+          target: 'expl-rehearse',
+          fallbackSelector: '.exl-rehearse-trigger',
+          beaconLabel: '▶ LIVE REHEARSAL',
+          sfx: 'extract',
+        },
+      },
+      // Stylish mid-preview stop after ~15.5s of live coastal camera flythrough (including 5s pure music swell)
+      {
+        atSec: 30.6,
+        action: {
+          type: 'click-tour',
+          target: 'expl-rehearse',
+          fallbackSelector: '.exl-rehearse-trigger',
+          beaconLabel: 'STOP PREVIEW',
+          sfx: 'click',
+        },
+      },
     ],
   },
 
   // =========================================================================
-  // ACT 09 · DATA (141.429s – 157.500s | 7.5 bars)
+  // ACT 07 · ENGR — ENGINEERING PLATFORM (188.571s – 222.857s | 16.0 bars)
+  // 智慧文旅多仓平台 — LiveEngineering 01 地图 -> 02 拍板 -> 03 落地 -> 04 验收 -> 05 仓库
   // =========================================================================
   {
-    id: 'act-09-data',
-    num: 9,
-    code: 'DATA',
-    label: '07 数据分析',
-    en: 'SECTION 07 · DATA LAB & MODEL GATEWAY',
-    startSec: 141.429,
-    durationSec: 16.071,
-    voUrl: '/tour/vo-09.mp3',
-    voDelaySec: 0.9,
-    voDurationSec: 13.44,
+    id: 'act-07-engr',
+    num: 7,
+    code: 'ENGR',
+    label: '05 工程开发',
+    en: 'SECTION 05 // ENGINEERING PLATFORM',
+    startSec: 188.571,
+    durationSec: 34.286,
+    voUrl: '/tour/vo-07.mp3',
+    voDelaySec: 0.8,
+    voDurationSec: 30.432,
     voClips: [
-      { id: 'vo-09', url: '/tour/vo-09.mp3', atSec: 0.9, durationSec: 13.44, role: 'narrator' },
+      { id: 'vo-07', url: '/tour/vo-07.mp3', atSec: 0.8, durationSec: 30.432, role: 'narrator' },
     ],
     subtitles: [
       {
-        atSec: 0.9,
-        endSec: 7.8,
-        en: 'Section seven: Data Engineering Lab. Ask questions to branch visual data threads, inspect derived tables and charts,',
-        zh: '第七部门：数据工程实验台。以自然语言提问分叉数据线程，即时派生图表与代码，',
+        atSec: 0.8,
+        endSec: 11.2,
+        en: 'Laboratory five: Engineering Platform—built for real multi-repository production. Inside the Smart Cultural Tourism platform, open the Architecture Map to inspect every connected service at once.',
+        zh: '第五实验室：工程开发平台——为真实多仓软件生产而生。打开「智慧文旅多仓平台」，先在 01 地图中总览跨仓库服务全景架构。',
         voice: 'narrator',
       },
       {
-        atSec: 7.8,
-        endSec: 14.6,
-        en: 'and govern every model, budget, and connector through one unified gateway.',
-        zh: '并通过统一设置与模型网关集中治理所有模型、预算与连接器。',
+        atSec: 11.2,
+        endSec: 23.6,
+        en: 'Lock decisions in Plan, drive autonomous implementation in Build, run real browser checks in Verify, and audit every branch and commit in Repo.',
+        zh: '在 02 拍板冻结技术方案，在 03 落地推进工程实现，在 04 验收实机巡检浏览器页面，并在 05 仓库审计每一条分支与提交。',
+        voice: 'narrator',
+      },
+      {
+        atSec: 23.6,
+        endSec: 31.3,
+        en: 'Five laboratories—research, learning, creation, fieldwork, and engineering—running as one unified operating system.',
+        zh: '研究、学习、创作、探索、工程——五座实验室，此刻已作为同一套操作系统协同运转。',
         voice: 'narrator',
       },
     ],
     cues: [
       {
         atSec: 0.0,
-        action: {
-          type: 'navigate',
-          search: '?preview=workbench&studio=data&file=0&from=entry&design=mobius',
-          sfx: 'shutter',
-        },
+        action: { type: 'navigate-showcase', key: 'engrTourism', face: '01', sfx: 'shutter' },
       },
-      {
-        atSec: 4.4,
-        action: { type: 'click', selector: '.dft-hints button', beaconLabel: 'DATA AGENT', sfx: 'click' },
-      },
-      { atSec: 9.8, action: { type: 'open-settings', beaconLabel: 'UNIFIED GATEWAY' } },
-      { atSec: 14.6, action: { type: 'close-settings' } },
+      { atSec: 11.2, action: { type: 'click-tab', label: '拍板', beaconLabel: '02 PLAN & SPECS' } },
+      { atSec: 15.4, action: { type: 'click-tab', label: '落地', beaconLabel: '03 LIVE BUILD' } },
+      { atSec: 19.6, action: { type: 'click-tab', label: '验收', beaconLabel: '04 LIVE VERIFY' } },
+      { atSec: 24.2, action: { type: 'click-tab', label: '仓库', beaconLabel: '05 MULTI-REPO' } },
     ],
   },
 
   // =========================================================================
-  // ACT 10 · LOCKDOWN & FINALE (157.500s – 184.286s | 12.5 bars)
+  // ACT 08 · OPEN JAW — 戛然而止半开口收尾 (222.857s – 238.929s | 7.5 bars)
+  // Probes 06 AUTO & 07 DATA -> RGB Glitch -> Obsidian #080808 Wireframe ∞ + 440Hz Muffle
+  // -> Unresolved Bar 111.0 Downbeat Cut (sfx: 'open-jaw-cut' @ 15.000s)!
   // =========================================================================
   {
-    id: 'act-10-lockdown',
-    num: 10,
-    code: 'X—000',
-    label: '机密封锁 · 终章',
-    en: 'CLASSIFIED ARCHIVE & FINALE',
-    startSec: 157.5,
-    durationSec: 26.786,
-    voUrl: '/tour/vo-10a.mp3',
-    voDelaySec: 1.4,
-    voDurationSec: 12.984,
+    id: 'act-08-open-jaw',
+    num: 8,
+    code: 'OPEN JAW',
+    label: '06·07 信号待续',
+    en: 'SIGNAL SUSPENDED // 06 AUTO · 07 DATA',
+    startSec: 222.857,
+    durationSec: 16.072,
+    voUrl: '/tour/vo-08a.mp3',
+    voDelaySec: 0.3,
+    voDurationSec: 5.952,
     voClips: [
-      { id: 'vo-10a', url: '/tour/vo-10a.mp3', atSec: 1.4, durationSec: 12.984, role: 'security' },
-      { id: 'vo-10b', url: '/tour/vo-10b.mp3', atSec: 16.4, durationSec: 8.16, role: 'narrator' },
+      { id: 'vo-08a', url: '/tour/vo-08a.mp3', atSec: 0.3, durationSec: 5.952, role: 'narrator' },
+      { id: 'vo-08b', url: '/tour/vo-08b.mp3', atSec: 6.9, durationSec: 8.04, role: 'security' },
     ],
     subtitles: [
       {
-        atSec: 1.4,
-        endSec: 5.2,
-        en: 'Cross-checking authorization key...',
-        zh: '正在核验授权密钥……',
-        voice: 'security',
-      },
-      {
-        atSec: 5.2,
-        endSec: 10.6,
-        en: 'WARNING: Archive X—000 is classified. Illicit access detected.',
-        zh: '警告：编号 X—000 档案属于最高机密。检测到非法访问。',
-        voice: 'security',
-      },
-      {
-        atSec: 10.6,
-        endSec: 14.6,
-        en: 'Permission denied. Returning to public channel.',
-        zh: '权限已拒绝。正在返回公共通道。',
-        voice: 'security',
-      },
-      {
-        atSec: 16.4,
-        endSec: 20.6,
-        en: 'Precision without clutter. Add knowledge. Subtract limits.',
-        zh: '精密而不繁杂。增益所知，消减边界。',
+        atSec: 0.3,
+        endSec: 6.25,
+        en: 'Five laboratories online. Two more converging: Automation and Data.',
+        zh: '五座实验室已上线。另有两座正在汇合：自动化与数据分析。',
         voice: 'narrator',
       },
       {
-        atSec: 20.6,
-        endSec: 25.0,
-        en: 'Welcome to ReinLab.',
-        zh: '欢迎来到 ReinLab。',
-        voice: 'narrator',
+        atSec: 6.9,
+        endSec: 11.4,
+        en: 'SIGNAL SUSPENDED — Sector 06 Automation, Sector 07 Data.',
+        zh: '信号暂悬——06 自动化部门、07 数据分析部门正在接入。',
+        voice: 'security',
+      },
+      {
+        atSec: 11.4,
+        endSec: 15.0,
+        en: 'NEXT CHAPTER PENDING...',
+        zh: '下一章节，敬请待续……',
+        voice: 'security',
       },
     ],
     cues: [
-      { atSec: 0.0, action: { type: 'close-settings' } },
-      { atSec: 0.1, action: { type: 'lockdown', stage: 'probing', progress: 18 } },
-      { atSec: 1.4, action: { type: 'lockdown', stage: 'probing', progress: 52 } },
-      { atSec: 2.9, action: { type: 'lockdown', stage: 'probing', progress: 87 } },
-      { atSec: 3.85, action: { type: 'sfx', kind: 'glitch' } },
-      { atSec: 3.85, action: { type: 'lockdown', stage: 'glitch' } },
-      { atSec: 4.35, action: { type: 'audio-muffle', muffled: true, durationSec: 0.35 } },
-      { atSec: 4.35, action: { type: 'lockdown', stage: 'lockdown' } },
-      { atSec: 14.55, action: { type: 'audio-muffle', muffled: false, durationSec: 0.45 } },
-      { atSec: 14.55, action: { type: 'sfx', kind: 'resolve' } },
-      { atSec: 14.55, action: { type: 'lockdown', stage: 'dissolve' } },
-      {
-        atSec: 15.1,
-        action: { type: 'navigate', search: '?preview=entry&design=mobius' },
-      },
-      { atSec: 16.0, action: { type: 'lockdown', stage: 'finale' } },
+      { atSec: 0.0, action: { type: 'lockdown', stage: 'probing', progress: 22 } },
+      { atSec: 2.0, action: { type: 'lockdown', stage: 'probing', progress: 58 } },
+      { atSec: 4.2, action: { type: 'lockdown', stage: 'probing', progress: 88 } },
+      { atSec: 6.2, action: { type: 'sfx', kind: 'glitch' } },
+      { atSec: 6.2, action: { type: 'lockdown', stage: 'glitch' } },
+      { atSec: 6.7, action: { type: 'audio-muffle', muffled: true, durationSec: 0.35 } },
+      { atSec: 6.7, action: { type: 'lockdown', stage: 'open-jaw' } },
+      // Abrupt unresolved cliffhanger shear right on Bar 111.0 downbeat (237.857s)
+      { atSec: 15.0, action: { type: 'sfx', kind: 'open-jaw-cut' } },
     ],
   },
 ];

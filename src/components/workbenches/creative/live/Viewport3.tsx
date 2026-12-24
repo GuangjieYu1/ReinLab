@@ -1240,7 +1240,7 @@ export const Viewport3 = forwardRef<ViewportHandle, {
     o.dist = Math.max(minDist, Math.min(maxDist, o.dist * Math.exp(step)));
     request();
   };
-  return <div ref={host} className="lv-canvas" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口">
+  return <div ref={host} className="lv-canvas" data-tour-viewport="3d" data-mode={props.mode} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel} onContextMenu={e => e.preventDefault()} aria-label="白模视口">
     <canvas ref={overlay} className="lv-labels" aria-hidden="true" />
     {/* 45：右下 16:9 机位监视器。画面由同一 WebGL 画布第二遍绘制，这个框只量矩形、放按钮、拦截指针（不挪动舞台） */}
     {props.mode === 'editor' && props.cam && <div ref={pipEl} className="lv-pip" data-open={pipOpen ? '1' : undefined}

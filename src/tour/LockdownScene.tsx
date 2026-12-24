@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import {
   exitDemoMode,
+  isTourLiveShowcase,
   restartTour,
   takeOverDemo,
   type LockdownStage,
@@ -12,11 +13,24 @@ interface Props {
   reduced: boolean;
 }
 
+const ONLINE_LABS = [
+  { num: '01', code: 'RSCH', label: '研究实验室' },
+  { num: '02', code: 'CURR', label: '学科课程' },
+  { num: '03', code: 'CRTV', label: '视觉创作' },
+  { num: '04', code: 'EXPL', label: '规划探索' },
+  { num: '05', code: 'ENGR', label: '工程平台' },
+] as const;
+
+const PENDING_LABS = [
+  { num: '06', code: 'AUTO', name: 'AUTOMATION', zh: '自动化工作台', status: 'CONVERGING // STANDING BY' },
+  { num: '07', code: 'DATA', name: 'ANALYTICS', zh: '数据工程实验台', status: 'CONVERGING // STANDING BY' },
+] as const;
+
 /**
  * Full-viewport Canvas2D rotating 3D glowing orange wireframe Möbius infinity (`∞`).
- * Drawn on obsidian `#080808` during Act 10 Lockdown ("RESTRICTED ARCHIVE · X—000").
+ * Drawn on obsidian `#080808` during Lockdown & Act 08 Open-Jaw Cliffhanger.
  */
-function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
+function LockdownMobiusCanvas({ reduced, openJaw = false }: { reduced: boolean; openJaw?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -26,7 +40,7 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
     if (!ctx) return;
 
     let raf = 0;
-    let start = performance.now();
+    const start = performance.now();
 
     const resize = () => {
       const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -40,30 +54,26 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
     window.addEventListener('resize', resize);
 
     // Parametric 3D twisted figure-8 (lemniscate Möbius ribbon)
-    // u in [0, 2*PI], v in [-1, 1]
     const sample = (u: number, v: number, rx: number, ry: number, rz: number) => {
       const su = Math.sin(u);
       const cu = Math.cos(u);
       const denom = 1 + su * su;
-      // Lemniscate of Bernoulli in X-Y plane + gentle figure-8 Z elevation
-      const cx = (cu / denom) * 2.15;
-      const cy = ((su * cu) / denom) * 1.95;
-      const cz = Math.sin(2 * u) * 0.34;
+      const cx = (cu / denom) * 2.18;
+      const cy = ((su * cu) / denom) * 1.98;
+      const cz = Math.sin(2 * u) * 0.36;
 
-      // Tangent approximation for clean ribbon frame
       const du = 0.002;
       const su2 = Math.sin(u + du);
       const cu2 = Math.cos(u + du);
       const d2 = 1 + su2 * su2;
-      const tx = (cu2 / d2) * 2.15 - cx;
-      const ty = ((su2 * cu2) / d2) * 1.95 - cy;
-      const tz = Math.sin(2 * (u + du)) * 0.34 - cz;
+      const tx = (cu2 / d2) * 2.18 - cx;
+      const ty = ((su2 * cu2) / d2) * 1.98 - cy;
+      const tz = Math.sin(2 * (u + du)) * 0.36 - cz;
       const tLen = Math.hypot(tx, ty, tz) || 1;
       const ntx = tx / tLen;
       const nty = ty / tLen;
       const ntz = tz / tLen;
 
-      // Binormal from up vector (0, 0, 1)
       let bx = -nty;
       let by = ntx;
       let bz = 0;
@@ -72,16 +82,14 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
       by /= bLen;
       bz /= bLen;
 
-      // Normal = T x B
       const nx = nty * bz - ntz * by;
       const ny = ntz * bx - ntx * bz;
       const nz = ntx * by - nty * bx;
 
-      // Half-twist across the infinity loop
       const twist = u * 1.5;
       const ct = Math.cos(twist);
       const st = Math.sin(twist);
-      const width = 0.28;
+      const width = 0.29;
       const ox = (bx * ct + nx * st) * v * width;
       const oy = (by * ct + ny * st) * v * width;
       const oz = (bz * ct + nz * st) * v * width;
@@ -90,7 +98,6 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
       let y = cy + oy;
       let z = cz + oz;
 
-      // 3D rotation (Y -> X -> Z)
       const cyr = Math.cos(ry);
       const syr = Math.sin(ry);
       const x1 = x * cyr + z * syr;
@@ -116,17 +123,20 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
       const h = canvas.clientHeight || window.innerHeight;
       ctx.clearRect(0, 0, w, h);
 
-      // Subtle architectural radial vignette + faint drafting grid
-      const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
-      grad.addColorStop(0, 'rgba(255, 122, 26, 0.11)');
-      grad.addColorStop(0.55, 'rgba(255, 122, 26, 0.025)');
+      // Center slightly higher on open-jaw so the wireframe ∞ crowns the cliffhanger card
+      const cyCenter = openJaw ? h * 0.44 : h * 0.5;
+
+      // Subtle architectural radial vignette
+      const grad = ctx.createRadialGradient(w * 0.5, cyCenter, 24, w * 0.5, cyCenter, Math.max(w, h) * 0.68);
+      grad.addColorStop(0, openJaw ? 'rgba(255, 122, 26, 0.16)' : 'rgba(255, 122, 26, 0.11)');
+      grad.addColorStop(0.5, 'rgba(255, 122, 26, 0.032)');
       grad.addColorStop(1, 'rgba(8, 8, 8, 0)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
 
-      // Precision drafting crosshairs
+      // Precision drafting grid
       ctx.save();
-      ctx.strokeStyle = 'rgba(255, 122, 26, 0.08)';
+      ctx.strokeStyle = 'rgba(255, 122, 26, 0.075)';
       ctx.lineWidth = 1;
       const step = 64;
       for (let gx = (w * 0.5) % step; gx < w; gx += step) {
@@ -135,7 +145,7 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
         ctx.lineTo(gx, h);
         ctx.stroke();
       }
-      for (let gy = (h * 0.5) % step; gy < h; gy += step) {
+      for (let gy = cyCenter % step; gy < h; gy += step) {
         ctx.beginPath();
         ctx.moveTo(0, gy);
         ctx.lineTo(w, gy);
@@ -143,24 +153,22 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
       }
       ctx.restore();
 
-      // Rotating wireframe Möbius ∞
-      const scale = Math.min(w, h) * 0.255;
+      const scale = Math.min(w, h) * (openJaw ? 0.28 : 0.255);
       const persp = 5.4;
-      const rx = 0.34 + Math.sin(t * 0.55) * 0.22;
-      const ry = t * 0.42;
-      const rz = Math.sin(t * 0.28) * 0.12;
+      const rx = 0.34 + Math.sin(t * 0.52) * 0.2;
+      const ry = t * (openJaw ? 0.32 : 0.42);
+      const rz = Math.sin(t * 0.26) * 0.1;
 
       const project = (p: { x: number; y: number; z: number }) => {
         const k = persp / (persp - p.z);
         return {
           px: w * 0.5 + p.x * scale * k,
-          py: h * 0.5 + p.y * scale * k,
+          py: cyCenter + p.y * scale * k,
           z: p.z,
           k,
         };
       };
 
-      // Longitudinal wireframe rails
       const U_STEPS = 128;
       const RAILS = [-1, -0.5, 0, 0.5, 1];
       ctx.save();
@@ -177,54 +185,61 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
         }
         ctx.closePath();
         ctx.strokeStyle = isEdge
-          ? 'rgba(255, 132, 36, 0.92)'
+          ? 'rgba(255, 134, 38, 0.94)'
           : isCenter
-            ? 'rgba(255, 186, 118, 0.58)'
-            : 'rgba(255, 122, 26, 0.34)';
-        ctx.lineWidth = isEdge ? 1.85 : isCenter ? 1.15 : 0.85;
+            ? 'rgba(255, 192, 128, 0.62)'
+            : 'rgba(255, 122, 26, 0.35)';
+        ctx.lineWidth = isEdge ? 1.9 : isCenter ? 1.15 : 0.85;
         ctx.shadowColor = '#ff7a1a';
-        ctx.shadowBlur = isEdge ? 14 : 6;
+        ctx.shadowBlur = isEdge ? 16 : 6;
         ctx.stroke();
       }
 
-      // Cross-sectional ribs
       const RIBS = 48;
       ctx.shadowBlur = 4;
       for (let i = 0; i < RIBS; i++) {
         const u = (i / RIBS) * Math.PI * 2;
         const p0 = project(sample(u, -1, rx, ry, rz));
         const p1 = project(sample(u, 1, rx, ry, rz));
-        const depthAlpha = Math.max(0.14, Math.min(0.62, 0.34 + (p0.z + p1.z) * 0.14));
+        const depthAlpha = Math.max(0.14, Math.min(0.64, 0.36 + (p0.z + p1.z) * 0.14));
         ctx.beginPath();
         ctx.moveTo(p0.px, p0.py);
         ctx.lineTo(p1.px, p1.py);
         ctx.strokeStyle = `rgba(255, 122, 26, ${depthAlpha.toFixed(2)})`;
-        ctx.lineWidth = i % 4 === 0 ? 1.15 : 0.7;
+        ctx.lineWidth = i % 4 === 0 ? 1.2 : 0.7;
         ctx.stroke();
       }
 
-      // Orbiting signal pulses riding the Möbius loop
-      const PULSE_COUNT = 5;
+      // Orbiting signal pulses
+      const PULSE_COUNT = openJaw ? 7 : 5;
       for (let p = 0; p < PULSE_COUNT; p++) {
-        const u = ((t * 0.9 + (p / PULSE_COUNT) * Math.PI * 2) % (Math.PI * 2));
+        const u = (t * 0.85 + (p / PULSE_COUNT) * Math.PI * 2) % (Math.PI * 2);
         const pt = project(sample(u, p % 2 === 0 ? 1 : -1, rx, ry, rz));
         ctx.beginPath();
         ctx.arc(pt.px, pt.py, 3.2 * pt.k, 0, Math.PI * 2);
-        ctx.fillStyle = '#fff3e6';
+        ctx.fillStyle = '#fff5ea';
         ctx.shadowColor = '#ff7a1a';
-        ctx.shadowBlur = 18;
+        ctx.shadowBlur = 20;
         ctx.fill();
       }
 
-      // Outer calibration ring
-      const ringR = Math.min(w, h) * 0.41;
+      // Dual counter-rotating calibration arcs
+      const ringR = Math.min(w, h) * 0.42;
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = 'rgba(255, 122, 26, 0.16)';
+      ctx.strokeStyle = 'rgba(255, 122, 26, 0.18)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 8]);
       ctx.beginPath();
-      ctx.arc(w * 0.5, h * 0.5, ringR, t * 0.15, t * 0.15 + Math.PI * 1.72);
+      ctx.arc(w * 0.5, cyCenter, ringR, t * 0.14, t * 0.14 + Math.PI * 1.65);
       ctx.stroke();
+
+      if (openJaw) {
+        ctx.strokeStyle = 'rgba(255, 122, 26, 0.1)';
+        ctx.setLineDash([2, 14]);
+        ctx.beginPath();
+        ctx.arc(w * 0.5, cyCenter, ringR * 1.14, -t * 0.09, -t * 0.09 + Math.PI * 1.35);
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
       ctx.restore();
 
@@ -238,13 +253,14 @@ function LockdownMobiusCanvas({ reduced }: { reduced: boolean }) {
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', resize);
     };
-  }, [reduced]);
+  }, [reduced, openJaw]);
 
   return <canvas ref={canvasRef} className="tl-canvas" aria-hidden="true" />;
 }
 
 export default function LockdownScene({ stage, probeProgress, reduced }: Props) {
   if (stage === 'none') return null;
+  const liveShowcase = isTourLiveShowcase();
 
   if (stage === 'boot') {
     return (
@@ -259,11 +275,11 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
             <span className="tl-g4">∞</span>
           </div>
           <div className="tl-boot-sub rh-mono">
-            <span>GUIDED ARCHIVE WALKTHROUGH</span>
+            <span>{liveShowcase ? 'LIVE CAPABILITY SHOWCASE' : 'GUIDED ARCHIVE WALKTHROUGH'}</span>
             <i>·</i>
-            <span>DEMO · VISITOR-01</span>
+            <span>{liveShowcase ? 'ACCOUNT · JAKEMILER' : 'DEMO · VISITOR-01'}</span>
             <i>·</i>
-            <span>ISOLATED SESSION</span>
+            <span>{liveShowcase ? 'REAL STACK ONLINE' : 'ISOLATED SESSION'}</span>
           </div>
         </div>
       </div>
@@ -286,16 +302,16 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
         <div className="tl-probe-card">
           <div className="tl-probe-head rh-mono">
             <span className="tl-probe-dot" />
-            <b>RESTRICTED CHANNEL</b>
-            <span>CLEARANCE CHECK</span>
+            <b>NEXT SECTORS DETECTED</b>
+            <span>06 AUTO · 07 DATA</span>
           </div>
-          <div className="tl-probe-title rh-mono">ACCESSING ARCHIVE · X—000 · CLASSIFIED</div>
+          <div className="tl-probe-title rh-mono">PROBING CONVERGING SECTORS · 06 AUTO / 07 DATA</div>
           <div className="tl-probe-bar">
             <i style={{ width: `${pct}%` }} />
           </div>
           <div className="tl-probe-meta rh-mono">
-            <span>CROSS-CHECKING AUTHORIZATION KEY</span>
-            <b>PROCESSING {pct}%</b>
+            <span>FIVE LABORATORIES ONLINE · TWO CONVERGING</span>
+            <b>SYNCING {pct}%</b>
           </div>
         </div>
       </div>
@@ -310,9 +326,125 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
         <div className="tl-glitch-slice tl-s1" aria-hidden="true" />
         <div className="tl-glitch-slice tl-s2" aria-hidden="true" />
         <div className="tl-glitch-stamp rh-mono">
-          <span>ERR // 0x403 · ARCHIVE X—000</span>
-          <b>SECURITY INTERRUPT</b>
+          <span>SIGNAL // 06 AUTO · 07 DATA</span>
+          <b>TRANSMISSION CUT</b>
         </div>
+      </div>
+    );
+  }
+
+  // Act 08 · Open-Jaw Cliffhanger (戛然而止 · 半开口收尾)
+  if (stage === 'open-jaw') {
+    return (
+      <div
+        className="tl-root tl-open-jaw"
+        data-tour-open-jaw="true"
+        data-reduced={reduced || undefined}
+        role="dialog"
+        aria-modal="false"
+        aria-label="ReinLab 信号暂停 · 下一章待续"
+      >
+        <LockdownMobiusCanvas reduced={reduced} openJaw />
+        <div className="tl-lockdown-scan" aria-hidden="true" />
+        <div className="tl-oj-scanpulse" aria-hidden="true" />
+
+        <div className="tl-tel tl-tel-tl rh-mono" aria-hidden="true">
+          <b>RHINE LAB // TRANSMISSION HOLD</b>
+          <span>ONLINE // 01 RSCH · 02 CURR · 03 CRTV · 04 EXPL · 05 ENGR</span>
+          <span>FILTER // LOWPASS 440 HZ · SIGNAL SUSPENDED</span>
+        </div>
+
+        <div className="tl-tel tl-tel-bl rh-mono" aria-hidden="true">
+          <span>OPERATOR // {liveShowcase ? 'JAKEMILER (LIVE STACK)' : 'DEMO · VISITOR-01'}</span>
+          <span>QUEUE // 06 AUTO · 07 DATA</span>
+          <span>STATUS // NEXT CHAPTER PENDING...</span>
+        </div>
+
+        <section className="tl-oj-panel" aria-label="Signal Suspended — Next Chapter Pending">
+          <div className="tl-oj-eyebrow rh-mono">
+            <span className="tl-oj-live">
+              <i aria-hidden="true" />
+              SIGNAL SUSPENDED // NEXT CHAPTER PENDING
+            </span>
+            <b>5 / 7 ONLINE</b>
+          </div>
+
+          <div className="tl-oj-headline">
+            <h1 className="rh-display">REINLAB · ANALYSIS OS</h1>
+            <p className="tl-oj-sub">
+              <span>五座实验室已上线，两座新部门正在汇入——</span>
+              <em className="rh-mono">TO BE CONTINUED</em>
+            </p>
+          </div>
+
+          <div className="tl-oj-online rh-mono" aria-label="Online Laboratories">
+            {ONLINE_LABS.map((lab) => (
+              <span key={lab.code} className="tl-oj-chip">
+                <b>{lab.num}</b>
+                <strong>{lab.code}</strong>
+                <small>{lab.label}</small>
+              </span>
+            ))}
+          </div>
+
+          <div className="tl-oj-divider rh-mono" aria-hidden="true">
+            <i />
+            <span>CONVERGING SECTORS // AWAITING HANDSHAKE</span>
+            <i />
+          </div>
+
+          <div className="tl-oj-pending" aria-label="Pending Next Sections">
+            {PENDING_LABS.map((sec, idx) => (
+              <div
+                key={sec.code}
+                className="tl-oj-ghost"
+                data-tour-pending-sector={sec.code.toLowerCase()}
+                style={{ animationDelay: `${idx * 240}ms` }}
+              >
+                <div className="tl-oj-ghost-head rh-mono">
+                  <span className="tl-oj-bracket">
+                    [{sec.num} · {sec.code} — {sec.name}]
+                  </span>
+                  <i className="tl-oj-ghost-dot" aria-hidden="true" />
+                </div>
+                <div className="tl-oj-ghost-meta">
+                  <span>{sec.zh}</span>
+                  <small className="rh-mono">{sec.status}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <nav className="tl-oj-dock" aria-label="导览后续操作">
+          <button
+            type="button"
+            className="tl-oj-btn tl-oj-btn-primary"
+            data-tour-finale-takeover="true"
+            onClick={() => takeOverDemo()}
+          >
+            <span>{liveShowcase ? '接管探索 JakeMiler' : '接管示例账号'}</span>
+            <small className="rh-mono">TAKE OVER</small>
+          </button>
+          <button
+            type="button"
+            className="tl-oj-btn"
+            data-tour-finale-replay="true"
+            onClick={() => restartTour()}
+          >
+            <span>重播导览</span>
+            <small className="rh-mono">REPLAY</small>
+          </button>
+          <button
+            type="button"
+            className="tl-oj-btn tl-oj-btn-ghost"
+            data-tour-finale-exit="true"
+            onClick={() => exitDemoMode()}
+          >
+            <span>退出</span>
+            <small className="rh-mono">EXIT</small>
+          </button>
+        </nav>
       </div>
     );
   }
@@ -331,7 +463,7 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
 
         <div className="tl-tel tl-tel-bl rh-mono" aria-hidden="true">
           <span>FILTER // LOWPASS 440 HZ</span>
-          <span>VISITOR // DEMO · VISITOR-01</span>
+          <span>VISITOR // {liveShowcase ? 'JAKEMILER' : 'DEMO · VISITOR-01'}</span>
           <span>ACTION // REDIRECT TO PUBLIC CHANNEL</span>
         </div>
 
@@ -378,14 +510,14 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
     );
   }
 
-  // stage === 'finale'
+  // stage === 'finale' (kept for mock fallback compatibility)
   return (
     <div className="tl-root tl-finale" data-reduced={reduced || undefined} role="dialog" aria-modal="false" aria-label="ReinLab 导览结束">
       <div className="tl-finale-grid" aria-hidden="true" />
       <article className="tl-finale-card">
         <div className="tl-finale-eyebrow rh-mono">
           <span>RHINE LAB LLC. · GUIDED TOUR COMPLETE</span>
-          <b>DEMO · VISITOR-01</b>
+          <b>{liveShowcase ? 'JAKEMILER' : 'DEMO · VISITOR-01'}</b>
         </div>
         <div className="tl-finale-mark" aria-hidden="true">
           <span className="tl-fm-sym">＋</span>
@@ -413,8 +545,8 @@ export default function LockdownScene({ stage, probeProgress, reduced }: Props) 
             data-tour-finale-takeover="true"
             onClick={() => takeOverDemo()}
           >
-            <span>接管示例账号自由体验</span>
-            <small className="rh-mono">EXPLORE DEMO</small>
+            <span>{liveShowcase ? '接管探索 JakeMiler' : '接管示例账号自由体验'}</span>
+            <small className="rh-mono">TAKE OVER</small>
           </button>
           <button
             type="button"

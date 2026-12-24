@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import LockdownScene from './LockdownScene';
-import { TOUR_ACTS } from './script';
+import { TOUR_ACTS, TOUR_TOTAL_SEC } from './script';
 import {
   confirmGateStart,
   exitDemoMode,
+  isTourLiveShowcase,
   restartTour,
   skipToAct,
   takeOverDemo,
@@ -12,8 +13,6 @@ import {
   useTourState,
 } from './tourStore';
 import './tour.css';
-
-const ACT_SHORT = TOUR_ACTS.map((a) => ({ code: a.code, label: a.label }));
 
 function useReducedMotionPref(): boolean {
   const [reduced, setReduced] = useState(() =>
@@ -39,24 +38,34 @@ function fmtClock(sec: number): string {
 export function TourOverlay() {
   const state = useTourState();
   const reduced = useReducedMotionPref();
+  const liveShowcase = isTourLiveShowcase();
 
   if (state.phase === 'idle') return null;
+
+  const actList = TOUR_ACTS;
+  const approxMin = Math.max(1, Math.round((TOUR_TOTAL_SEC / 60) * 10) / 10);
 
   if (state.phase === 'gate') {
     return (
       <div className="to-gate" role="dialog" aria-modal="true" aria-label="ReinLab 导览启动">
         <div className="to-gate-card">
           <div className="to-gate-eyebrow">
-            <span>REINLAB LLC · GUIDED ARCHIVE TOUR</span>
-            <b>~3 MIN · WITH AUDIO</b>
+            <span>{liveShowcase ? 'REINLAB LLC · LIVE CAPABILITY FILM' : 'REINLAB LLC · GUIDED ARCHIVE TOUR'}</span>
+            <b>~{approxMin} MIN · WITH AUDIO</b>
           </div>
           <h1 className="to-gate-title">REINLAB · ANALYSIS OS</h1>
-          <p className="to-gate-desc">
-            即将进入隔离的示例账号 <strong>DEMO · VISITOR-01</strong>，由导览导演实时驾驶 ReinLab 全线 7 个工作台（零真实 API 调用，不改动你的本地数据）。
-          </p>
+          {liveShowcase ? (
+            <p className="to-gate-desc">
+              即将使用独立演示账户 <strong>JakeMiler</strong> 接入真实在线本地栈，由导览导演实机演示五大上线实验室（研究 · 课程 · 创作 3D · 探索预演 · 工程多仓）并预告下一章，绝不改动主账号数据。
+            </p>
+          ) : (
+            <p className="to-gate-desc">
+              即将进入隔离的示例账号 <strong>DEMO · VISITOR-01</strong>，由导览导演实时驾驶 ReinLab 全线工作台（零真实 API 调用，不改动你的本地数据）。
+            </p>
+          )}
           <div className="to-gate-meta">
-            <span><b>10</b>ACTS</span>
-            <span><b>07</b>WORKBENCHES</span>
+            <span><b>{String(actList.length).padStart(2, '0')}</b>ACTS</span>
+            <span><b>{liveShowcase ? '05 LIVE' : '07'}</b>{liveShowcase ? '+ 02 PENDING' : 'WORKBENCHES'}</span>
             <span><b>112 BPM</b>AUDIO + VO</span>
             <span><b>ESC</b>随时接管</span>
           </div>
@@ -67,7 +76,7 @@ export function TourOverlay() {
               data-tour-gate-start="true"
               onClick={() => confirmGateStart()}
             >
-              <span>▶ 启动导览</span>
+              <span>▶ 启动实机导览</span>
             </button>
             <button
               type="button"
@@ -85,10 +94,10 @@ export function TourOverlay() {
 
   if (state.phase === 'handoff') {
     return (
-      <aside className="to-handoff" role="status" aria-label="示例账号自由体验模式">
+      <aside className="to-handoff" role="status" aria-label={liveShowcase ? 'JakeMiler 实机自由体验模式' : '示例账号自由体验模式'}>
         <span className="to-handoff-id">
           <i aria-hidden="true" />
-          DEMO · VISITOR-01
+          {liveShowcase ? 'LIVE · JAKEMILER' : 'DEMO · VISITOR-01'}
         </span>
         <button
           type="button"
@@ -103,7 +112,7 @@ export function TourOverlay() {
           data-tour-handoff-exit="true"
           onClick={() => exitDemoMode()}
         >
-          退出示例账号
+          {liveShowcase ? '返回入口' : '退出示例账号'}
         </button>
       </aside>
     );
@@ -112,11 +121,16 @@ export function TourOverlay() {
   const isDark =
     state.lockdown === 'probing' ||
     state.lockdown === 'glitch' ||
-    state.lockdown === 'lockdown';
-  const actMeta = ACT_SHORT[state.actIndex] ?? { code: state.actCode, label: state.actLabel };
+    state.lockdown === 'lockdown' ||
+    state.lockdown === 'open-jaw';
+  const actMeta = actList[state.actIndex] ?? { code: state.actCode, label: state.actLabel };
   const actNo = String(state.actIndex + 1).padStart(2, '0');
-  const nextAct = Math.min(state.totalActs - 1, state.actIndex + 1);
-  const canNext = state.actIndex < state.totalActs - 1;
+  const totalActs = actList.length;
+  const nextAct = Math.min(totalActs - 1, state.actIndex + 1);
+  const canNext = state.actIndex < totalActs - 1;
+  const showBanner =
+    Boolean(state.banner) &&
+    state.lockdown === 'none';
 
   return (
     <>
@@ -132,12 +146,16 @@ export function TourOverlay() {
           className="tour-beacon"
           aria-hidden="true"
           style={{
-            left: `${state.beacon.x - 4}px`,
-            top: `${state.beacon.y - 4}px`,
-            width: `${state.beacon.width + 8}px`,
-            height: `${state.beacon.height + 8}px`,
+            left: `${state.beacon.x - 5}px`,
+            top: `${state.beacon.y - 5}px`,
+            width: `${state.beacon.width + 10}px`,
+            height: `${state.beacon.height + 10}px`,
           }}
         >
+          <i className="tb-c tb-tl" />
+          <i className="tb-c tb-tr" />
+          <i className="tb-c tb-bl" />
+          <i className="tb-c tb-br" />
           {state.beacon.label && <span className="tour-beacon-tag">{state.beacon.label}</span>}
         </div>
       )}
@@ -153,6 +171,23 @@ export function TourOverlay() {
           <i /><i /><i /><i />
         </div>
 
+        {showBanner && state.banner && (
+          <div
+            key={state.banner.seq}
+            className="to-banner"
+            data-tour-banner="true"
+            aria-hidden="true"
+          >
+            <div className="to-banner-kicker rh-mono">
+              <i />
+              <b>SECTION {state.banner.num}</b>
+              <span>// {state.banner.code}</span>
+            </div>
+            <div className="to-banner-en rh-display">{state.banner.titleEn}</div>
+            <div className="to-banner-zh">{state.banner.titleZh}</div>
+          </div>
+        )}
+
         <nav className="to-bar" aria-label="导览控制条">
           <div className="to-act-now" data-tour-act-readout="true">
             <i className="to-rec-dot" aria-hidden="true" />
@@ -162,9 +197,9 @@ export function TourOverlay() {
           </div>
 
           <div className="to-steps" role="group" aria-label="导览章节">
-            {ACT_SHORT.map((item, idx) => (
+            {actList.map((item, idx) => (
               <button
-                key={item.code}
+                key={item.id}
                 type="button"
                 className="to-step"
                 aria-current={idx === state.actIndex ? 'step' : undefined}
@@ -214,10 +249,10 @@ export function TourOverlay() {
               type="button"
               className="to-esc-btn"
               data-tour-ctrl="takeover"
-              title="停止导览并在示例账号中自由体验 (Esc)"
+              title={liveShowcase ? '停止导览并接管探索 JakeMiler (Esc)' : '停止导览并在示例账号中自由体验 (Esc)'}
               onClick={() => takeOverDemo()}
             >
-              ESC · 接管体验
+              {liveShowcase ? 'ESC · 接管探索' : 'ESC · 接管体验'}
             </button>
           </div>
         </nav>
