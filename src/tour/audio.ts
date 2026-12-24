@@ -1,12 +1,12 @@
 /**
- * ReinLab Cinematic Walkthrough v3 — Web Audio API Engine
+ * ReinLab Cinematic Walkthrough v4 (Director's Cut) — Web Audio API Engine
  *
  * Manages:
  *  - Master tour clock synchronized to AudioContext.currentTime (zero drift vs VO/BGM)
- *  - 112 BPM D Dorian Rhine-Lab cinematic promo score (~244.3s, /tour/custom-bgm.mp3 -> /tour/bgm.mp3 -> procedural fallback)
+ *  - 112 BPM D Dorian Rhine-Lab Director's Cut score (~325.7s, /tour/custom-bgm.mp3 -> /tour/bgm.mp3 -> procedural fallback)
  *  - Smooth low-pass filter sweep (18 kHz <-> 440 Hz over 0.35s) for Act 08 Open-Jaw signal suspension
- *  - Per-act neural VO playback with automatic BGM ducking (0.38 speaking -> 0.78 idle)
- *  - Architectural & cinema-grade Web Audio SFX (click, key, shutter, extract, glitch, resolve, 3D orbit whoosh, open-jaw cut)
+ *  - Composable BGM ducking: automatic VO ducking (0.38 speaking -> 0.78 idle) + explicit live-media `setDuck(gain, fadeMs)`
+ *  - Architectural & cinema-grade Web Audio SFX (click, key, shutter, extract, transit, tear, glitch, resolve, 3D orbit whoosh, open-jaw cut)
  */
 
 const BGM_DUCK_SPEAKING = 0.38;
@@ -60,6 +60,8 @@ export class TourAudioEngine {
   private paused = false;
   private muted = false;
   private muffled = false;
+  private voSpeaking = false;
+  private externalDuckGain: number | null = null;
 
   // Master timeline clock (seconds from start of walkthrough)
   private timelineBaseSec = 0;
@@ -210,6 +212,10 @@ export class TourAudioEngine {
     return this.muffled;
   }
 
+  getDuckGain(): number | null {
+    return this.externalDuckGain;
+  }
+
   private syncAnchors(timelineSec: number): void {
     this.timelineBaseSec = Math.max(0, timelineSec);
     this.ctxAnchorSec = this.ctx ? this.ctx.currentTime : 0;
@@ -327,16 +333,41 @@ export class TourAudioEngine {
     this.bgmUsingProcedural = false;
   }
 
-  private setDucking(speaking: boolean): void {
+  private resolveTargetBgmGain(): number {
+    const voTarget = this.voSpeaking ? BGM_DUCK_SPEAKING : BGM_DUCK_IDLE;
+    if (this.externalDuckGain === null) return voTarget;
+    return this.voSpeaking ? Math.min(voTarget, this.externalDuckGain) : this.externalDuckGain;
+  }
+
+  private applyBgmDuck(rampSec: number): void {
     const ctx = this.ctx;
     const gain = this.bgmDuckGain;
     if (!ctx || !gain) return;
     const now = ctx.currentTime;
-    const target = speaking ? BGM_DUCK_SPEAKING : BGM_DUCK_IDLE;
-    const ramp = speaking ? 0.16 : 0.34;
+    const target = this.resolveTargetBgmGain();
+    const ramp = Math.max(0.02, rampSec);
     gain.gain.cancelScheduledValues(now);
     gain.gain.setValueAtTime(gain.gain.value, now);
     gain.gain.linearRampToValueAtTime(target, now + ramp);
+  }
+
+  private setDucking(speaking: boolean): void {
+    this.voSpeaking = speaking;
+    this.applyBgmDuck(speaking ? 0.16 : 0.34);
+  }
+
+  /**
+   * Explicitly ducks BGM for live in-app media (e.g. CURR `朗读本页` TTS, CRTV Shot 08 video,
+   * ENGR architecture explainer MP4) without conflicting with automatic VO ducking.
+   * Pass `null` (or >= 0.78) to smoothly release back to automatic VO/idle gain.
+   */
+  setDuck(gain: number | null, fadeMs = 260): void {
+    if (gain === null || !Number.isFinite(gain) || gain >= BGM_DUCK_IDLE) {
+      this.externalDuckGain = null;
+    } else {
+      this.externalDuckGain = Math.max(0, gain);
+    }
+    this.applyBgmDuck(Math.max(20, fadeMs) / 1000);
   }
 
   /**
@@ -478,6 +509,7 @@ export class TourAudioEngine {
   /** Jump master clock and BGM seamlessly to `sec`. Director re-triggers VO for the target act. */
   seek(sec: number): void {
     const target = Math.max(0, sec);
+    this.externalDuckGain = null;
     this.stopVoice();
     this.syncAnchors(target);
 
@@ -506,6 +538,7 @@ export class TourAudioEngine {
     this.voToken++;
     this.stopVoiceSourceOnly();
     this.activeVoUrl = null;
+    this.externalDuckGain = null;
     this.setDucking(false);
   }
 
@@ -807,6 +840,99 @@ export class TourAudioEngine {
     sg.connect(out);
     shimmer.start(now);
     shimmer.stop(now + dur + 0.04);
+  }
+
+  /** Spatial ArchiveField inter-lab cassette-extraction & EmblemTransit glide. */
+  sfxTransit(durationSec = 0.72): void {
+    const r = this.readyForSfx();
+    if (!r) return;
+    const { ctx, out, now } = r;
+    const dur = Math.max(0.35, Math.min(1.6, durationSec));
+
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const p = i / len;
+      data[i] = (Math.random() * 2 - 1) * (Math.sin(p * Math.PI) ** 1.4);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 3.0;
+    bp.frequency.setValueAtTime(520, now);
+    bp.frequency.exponentialRampToValueAtTime(2600, now + dur * 0.55);
+    bp.frequency.exponentialRampToValueAtTime(840, now + dur);
+
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.0008, now);
+    ng.gain.linearRampToValueAtTime(0.14, now + dur * 0.32);
+    ng.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+    noise.connect(bp);
+    bp.connect(ng);
+    ng.connect(out);
+    noise.start(now);
+    noise.stop(now + dur + 0.03);
+
+    // Rising glass fifth (D5 -> A5) marking cassette lock-in
+    const tones = [
+      { freq: 587.33, delay: 0.04 },
+      { freq: 880.0, delay: 0.16 },
+    ];
+    for (const t of tones) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(t.freq, now + t.delay);
+      gain.gain.setValueAtTime(0.0008, now + t.delay);
+      gain.gain.linearRampToValueAtTime(0.11, now + t.delay + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + t.delay + 0.34);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(now + t.delay);
+      osc.stop(now + t.delay + 0.36);
+    }
+  }
+
+  /** Crisp 350ms paper-seal perforation tear for Act 04 `05 考场` exam packet unsealing. */
+  sfxTear(): void {
+    const r = this.readyForSfx();
+    if (!r) return;
+    const { ctx, out, now } = r;
+    const dur = 0.34;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const p = i / len;
+      // Micro-perforation stutter modulation + crisp paper fibers
+      const rip = 0.55 + 0.45 * Math.sin(p * Math.PI * 26);
+      const env = Math.min(1, p / 0.08) * Math.pow(1 - p, 0.75);
+      data[i] = (Math.random() * 2 - 1) * rip * env;
+    }
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'bandpass';
+    hp.Q.value = 1.4;
+    hp.frequency.setValueAtTime(1650, now);
+    hp.frequency.exponentialRampToValueAtTime(4200, now + dur * 0.7);
+    hp.frequency.exponentialRampToValueAtTime(2400, now + dur);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.24, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    noise.connect(hp);
+    hp.connect(g);
+    g.connect(out);
+    noise.start(now);
+    noise.stop(now + dur + 0.02);
   }
 
   /**

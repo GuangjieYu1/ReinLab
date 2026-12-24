@@ -21,8 +21,21 @@ import './files-editorial.css';
 import FilePreview, { type SlipAnchor } from '../entry/FilePreview';
 import { startTransit, transitActive, TRANSIT_END } from '../entry/transitStore';
 import { useMagnetic } from '../rhine/micro';
-import { isTourDemoMode, startTour, useTourState } from '../../tour/tourStore';
+import { isTourDemoMode, startTour, TOUR_ENTRY_EVENT, useTourState, type TourEntryEventDetail } from '../../tour/tourStore';
+import { currentAccountId } from '../../data/research-live';
 import '../entry/entry-shell.css';
+
+type DossierCacheEntry = { benchId: string; items: (DossierSummary | null)[]; total: number };
+const moduleDossierCache = new Map<string, DossierCacheEntry>();
+let moduleDossierCacheAccount = '';
+function getDossierCache(): Map<string, DossierCacheEntry> {
+  const acct = `${currentAccountId() ?? ''}:${isTourDemoMode() ? 'demo' : 'live'}`;
+  if (acct !== moduleDossierCacheAccount) {
+    moduleDossierCache.clear();
+    moduleDossierCacheAccount = acct;
+  }
+  return moduleDossierCache;
+}
 
 type Variant = 'files' | 'workbenches';
 type Stage = 'opening' | 'global' | 'chooser' | 'module' | 'detail';
@@ -51,13 +64,21 @@ function wait(ms: number, signal: AbortSignal) {
   });
 }
 
-// A workbench page links back with ?return=<workbench>&file=<n>; Files then
+// A workbench page links back with ?return=<workbench>&file=<n>[&dossier=<id>]; Files then
 // opens on that workbench's module list with the file selected, no opening.
 function returnTarget() {
   const query = new URLSearchParams(window.location.search);
   const workbench = entryWorkbenches.find(item => item.id === query.get('return'));
   if (!workbench) return null;
-  return { workbench, index: entryWorkbenches.indexOf(workbench), file: Math.min(MAX_ENTRY_FILES - 1, Math.max(0, Number(query.get('file')) || 0)) };
+  const dossier = query.get('dossier')?.trim() || undefined;
+  let file = Math.min(MAX_ENTRY_FILES - 1, Math.max(0, Number(query.get('file')) || 0));
+  if (dossier) {
+    const cached = getDossierCache().get(workbench.id);
+    const hit = cached?.items.findIndex(d => d?.id === dossier) ?? -1;
+    if (hit >= 0) file = hit;
+  }
+  const tourTransit = query.get('tourTransit') === '1';
+  return { workbench, index: entryWorkbenches.indexOf(workbench), file, dossier, tourTransit };
 }
 
 // shell='entry' is the product entry after the pseudo login: no comparison
@@ -70,7 +91,7 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [back] = useState(returnTarget);
   // 从工作台返回时，上一页留下的档案页在这里收拢回档案预览卡。
   // 从工作台经标识转场返回：标识会飞回档案盒的印章，之后档案小票再从档案盒里抽出、放到它右边。
-  const [returnTransit] = useState(() => entry && !!back && transitActive());
+  const [returnTransit] = useState(() => entry && !!back && !back.tourTransit && transitActive());
   const initialVariant = entry || new URLSearchParams(window.location.search).get('variant') === 'workbenches' ? 'workbenches' : 'files';
   const reduced = !!useReducedMotion();
   const [variant, setVariant] = useState<Variant>(initialVariant);
@@ -84,22 +105,26 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const [workbenchIndex, setWorkbenchIndex] = useState(back?.index ?? 0);
   const [orbitIndex, setOrbitIndex] = useState(back?.index ?? 0);
   const [picked, setPicked] = useState<EntryWorkbench | null>(back?.workbench ?? null);
-  // 入口档案列表：按工作台缓存最近最多 8 份真实档案，换列/选台时零「读取中…」闪烁。
-  const dossierCache = useRef(new Map<string, { benchId: string; items: (DossierSummary | null)[]; total: number }>());
+  // 入口档案列表：模块级缓存最近最多 8 份真实档案（按账号隔离），跨工作台返回重挂与换列时零「读取中…」闪烁。
+  const dossierCache = getDossierCache();
   const pickedIdRef = useRef<string | null>(picked?.id ?? null);
   pickedIdRef.current = picked?.id ?? null;
-  const [dossierState, setDossierState] = useState<{ benchId: string; items: (DossierSummary | null)[]; total: number } | null>(null);
+  const pendingReturnDossierRef = useRef<string | null>(back?.dossier ?? null);
+  const [dossierState, setDossierState] = useState<DossierCacheEntry | null>(() =>
+    back?.workbench ? (dossierCache.get(back.workbench.id) ?? null) : null,
+  );
   // 真实登录态进入入口时后台预热 7 个工作台的档案摘要，切列或进入 Files 时瞬间就位。
   useEffect(() => {
     if (!entry || !live) return;
     let off = false;
+    const cache = getDossierCache();
     for (const wb of entryWorkbenches) {
-      if (dossierCache.current.has(wb.id)) continue;
+      if (cache.has(wb.id)) continue;
       void dossiers().list(wb.id as BenchId, { via: 'user' }).then(items => {
         if (off) return;
         const capped = items.slice(0, MAX_ENTRY_FILES);
         const pack = { benchId: wb.id, items: capped.length > 0 ? capped : [null], total: items.length };
-        dossierCache.current.set(wb.id, pack);
+        cache.set(wb.id, pack);
         if (pickedIdRef.current === wb.id) setDossierState(cur => (cur?.benchId === wb.id ? cur : pack));
       }, () => {});
     }
@@ -108,20 +133,21 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   useEffect(() => {
     if (!entry || !picked) { setDossierState(null); return; }
     let off = false;
-    const cached = dossierCache.current.get(picked.id);
+    const cache = getDossierCache();
+    const cached = cache.get(picked.id);
     if (cached) setDossierState(cached);
     else setDossierState(null);
     dossiers().list(picked.id as BenchId, { via: 'user' }).then(items => {
       if (off) return;
       const capped = items.slice(0, MAX_ENTRY_FILES);
       const pack = { benchId: picked.id, items: capped.length > 0 ? capped : [null], total: items.length };
-      dossierCache.current.set(picked.id, pack);
+      cache.set(picked.id, pack);
       setDossierState(pack);
     }, () => { if (!off && !cached) setDossierState({ benchId: picked.id, items: [null], total: 0 }); });
     return () => { off = true; };
   }, [entry, picked?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // 渲染期同步读取缓存，换台或从选台进入 Files 的第 0 帧直接拿到真实档案与准确总数，彻底消除 01/04 和「读取中…」闪帧。
-  const activeDossierState = picked ? (dossierState?.benchId === picked.id ? dossierState : dossierCache.current.get(picked.id) ?? null) : null;
+  const activeDossierState = picked ? (dossierState?.benchId === picked.id ? dossierState : dossierCache.get(picked.id) ?? null) : null;
   const slots = activeDossierState?.items ?? null;
   const totalDossiers = activeDossierState?.total ?? null;
   // 真实登录态：档案列表还在读时不要先露出示例档案名（京都…），先占位；读完后只用真实档案 / 空槽。
@@ -141,6 +167,17 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
       setSelected(prev => ({ lane: prev.lane, row: 12 + clamped }));
     }
   }, [fileIndex, slotCount]);
+  // 若 ?return=<studio>&dossier=<id> 到达时该工作台档案刚加载完，自动对齐到对应档案槽位。
+  useEffect(() => {
+    const targetId = pendingReturnDossierRef.current;
+    if (!targetId || !picked || !back || picked.id !== back.workbench.id || !slots) return;
+    pendingReturnDossierRef.current = null;
+    const hit = slots.findIndex(d => d?.id === targetId);
+    if (hit >= 0) {
+      setFileIndex(hit);
+      setSelected(prev => ({ lane: prev.lane, row: 12 + hit }));
+    }
+  }, [picked?.id, slots, back]); // eslint-disable-line react-hooks/exhaustive-deps
   const [leaving, setLeaving] = useState<string | null>(null);
   const [sceneSession, setSceneSession] = useState(0);
   const [transfer, setTransfer] = useState<EntryWorkbench | null>(null);
@@ -257,7 +294,11 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   }, [returnArrive]);
   useEffect(() => {
     if (!back) return;
-    const url = new URL(window.location.href); url.searchParams.delete('return'); url.searchParams.delete('file');
+    const url = new URL(window.location.href);
+    url.searchParams.delete('return');
+    url.searchParams.delete('file');
+    url.searchParams.delete('dossier');
+    url.searchParams.delete('tourTransit');
     window.history.replaceState(null, '', `${url.pathname}${url.search}`);
   }, [back]);
   useEffect(() => {
@@ -668,7 +709,121 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
     return root.current?.querySelector<HTMLElement>(`.file-workbench-mark[data-workbench="${id}"]`) ?? root.current?.querySelector<HTMLElement>(`[data-workbench="${id}"]`);
   }
 
-  return <LayoutGroup id="entry-comparison"><main ref={root} className={`cinema-experience entry-comparison ${reduced ? 'cine-reduced' : ''}`} data-stage={stage} data-variant={variant} data-design={design} data-transferring={!!transfer} data-arriving={arriving} data-sealing={sealing} data-stamped={stamped} data-shell={shell} data-live={live || undefined} data-slots-loading={slotsLoading || undefined} data-leaving={leavingFiles ? 'files' : openingFile ? 'list' : undefined} data-from-detail={fromDetail || undefined} data-extracting={extracting || undefined} data-slip-out={cardReady || undefined} data-return-arrive={returnArrive || undefined} tabIndex={-1}
+  /** Tour 跨实验室快速直抽：直接从 3D ArchiveField 切列并选定档案盒触发 EmblemTransit，跳过小票二次确认。 */
+  const tourCmdRef = useRef<(detail: TourEntryEventDetail) => void>(() => {});
+  tourCmdRef.current = (detail) => {
+    if (!entry || stage !== 'module' || !picked) return;
+    if (detail.cmd === 'step-column') {
+      if (openingFile || extracting || transfer || runningDemo) return;
+      const lane = selected.lane + detail.delta;
+      const nextWb = workbenchOfLane(lane);
+      const nextIdx = entryWorkbenches.indexOf(nextWb);
+      setPicked(nextWb);
+      setWorkbenchIndex(nextIdx);
+      setOrbitIndex(nextIdx);
+      setFileIndex(0);
+      setSelected({ lane, row: 12 });
+      return;
+    }
+    if (detail.cmd === 'switch-bench') {
+      if (openingFile || extracting || transfer || runningDemo) return;
+      const targetWb = entryWorkbenches.find(w => w.id === detail.studio);
+      if (!targetWb) return;
+      const fromIdx = entryWorkbenches.indexOf(picked);
+      const toIdx = entryWorkbenches.indexOf(targetWb);
+      let delta = modulo(toIdx - fromIdx, WORKBENCH_COUNT);
+      if (delta > Math.floor(WORKBENCH_COUNT / 2)) delta -= WORKBENCH_COUNT;
+      const lane = selected.lane + delta;
+      const cachedItems = getDossierCache().get(targetWb.id)?.items ?? null;
+      const hit = detail.dossierId && cachedItems ? cachedItems.findIndex(d => d?.id === detail.dossierId) : -1;
+      const idx = hit >= 0 ? hit : 0;
+      const targetCell = { lane, row: 12 + idx };
+      setPicked(targetWb);
+      setWorkbenchIndex(toIdx);
+      setOrbitIndex(toIdx);
+      setFileIndex(idx);
+      setSelected(targetCell);
+      field.current?.pulse?.(targetCell);
+      return;
+    }
+    if (detail.cmd === 'select-dossier') {
+      const items = slots ?? getDossierCache().get(picked.id)?.items ?? null;
+      const hit = items ? items.findIndex(d => d?.id === detail.dossierId) : -1;
+      if (hit >= 0) {
+        const count = Math.max(1, slotCount);
+        const targetRow = selected.row - modulo(selected.row - 12, count) + hit;
+        const targetCell = { lane: selected.lane, row: targetRow };
+        selectFile(hit, false, targetCell);
+        field.current?.pulse?.(targetCell);
+      } else {
+        field.current?.pulse?.(selected);
+      }
+      detail.onDone?.(hit);
+      return;
+    }
+    if (detail.cmd === 'direct-enter') {
+      if (transfer || runningDemo || leaving || transitActive()) return;
+      const items = slots ?? getDossierCache().get(picked.id)?.items ?? null;
+      const hit = detail.dossierId && items ? items.findIndex(d => d?.id === detail.dossierId) : -1;
+      const idx = hit >= 0 ? hit : activeFileIndex;
+      if (hit >= 0 && hit !== activeFileIndex) {
+        selectFile(hit, false);
+      }
+      field.current?.pulse?.(selected);
+      const query = new URLSearchParams({
+        preview: 'workbench',
+        studio: picked.id,
+        file: String(idx),
+        from: 'entry',
+        design,
+      });
+      if (detail.dossierId) {
+        query.set('dossier', detail.dossierId);
+      } else {
+        dossierQuery(query, idx);
+      }
+      if (detail.extraParams) {
+        for (const [k, v] of Object.entries(detail.extraParams)) {
+          if (v) query.set(k, v);
+        }
+      }
+      const target = `${window.location.pathname}?${query.toString()}`;
+      if (reduced) {
+        navigate(target);
+        return;
+      }
+      const seal = root.current?.querySelector('.cine-cassette.selected .entry-seal')?.getBoundingClientRect();
+      const front = root.current?.querySelector('.cine-cassette.selected .cassette-front')?.getBoundingClientRect();
+      const from = seal && seal.width > 4 ? seal : (front ?? new DOMRect(window.innerWidth / 2 - 40, window.innerHeight / 2 - 40, 80, 80));
+      const matchedSummary = detail.dossierId ? items?.find(d => d?.id === detail.dossierId) : items?.[idx];
+      const fileName = matchedSummary?.title ?? detail.titleFallback ?? view?.files[idx] ?? picked.title;
+      const fileNo = `X—${String(idx + 13).padStart(3, '0')}`;
+      startTransit({
+        direction: 'enter',
+        workbench: picked,
+        from,
+        land: '.wb-crumb-logo',
+        target,
+        caption: {
+          code: SECTION_CODES[entryWorkbenches.indexOf(picked)],
+          title: picked.title,
+          name: fileName,
+          fileNo,
+        },
+      });
+    }
+  };
+  useEffect(() => {
+    if (!entry) return;
+    const onTourCmd = (e: Event) => {
+      const detail = (e as CustomEvent<TourEntryEventDetail>).detail;
+      if (detail) tourCmdRef.current(detail);
+    };
+    window.addEventListener(TOUR_ENTRY_EVENT, onTourCmd);
+    return () => window.removeEventListener(TOUR_ENTRY_EVENT, onTourCmd);
+  }, [entry]);
+
+  return <LayoutGroup id="entry-comparison"><main ref={root} className={`cinema-experience entry-comparison ${reduced ? 'cine-reduced' : ''}`} data-stage={stage} data-variant={variant} data-design={design} data-picked-bench={picked?.id} data-transferring={!!transfer} data-arriving={arriving} data-sealing={sealing} data-stamped={stamped} data-shell={shell} data-live={live || undefined} data-slots-loading={slotsLoading || undefined} data-leaving={leavingFiles ? 'files' : openingFile ? 'list' : undefined} data-from-detail={fromDetail || undefined} data-extracting={extracting || undefined} data-slip-out={cardReady || undefined} data-return-arrive={returnArrive || undefined} tabIndex={-1}
     aria-label={entry ? 'ReinLab 入口' : 'ReinLab 两种入口演示'} onWheel={event => {
       // 滚轮在同一列里前后移动：累计到一格的量才走一格，连续滚动时每 110ms 至多一格。
       if (!entry || stage !== 'module') return;

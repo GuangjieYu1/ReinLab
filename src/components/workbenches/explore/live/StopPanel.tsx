@@ -195,7 +195,7 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api, mapCfg }: 
       {stop.kind === 'area' && <button className="rh-btn" aria-pressed={pick === 'area'} onClick={() => { setOpen(true); setPick(p => p === 'area' ? null : 'area'); }}>{stop.areaRef ? '换片区参考点' : '选片区参考点'}</button>}
       {stop.kind === 'area' && !stop.areaRef && <small className="exw-warn">片区要先选一个参考点才算得出受光</small>}
     </div>
-    {!open ? <button className="rh-btn" onClick={() => setOpen(true)}>打开白模</button>
+    {!open ? <button className="rh-btn" data-tour-action="expl-open-whitebox" onClick={() => setOpen(true)}>打开白模</button>
       : err ? <p className="dm-msg">{err} <button className="dm-link" onClick={() => load(true)}>再取一次</button></p>
       : !scene ? <p><em>正在取周边建筑… {waited}s{waited >= 5 ? '（第一次取密集城区要半分钟以上，之后会快）' : ''}</em></p>
       : <SafeBox fallback={e => <p className="dm-msg">白模没能加载：{e.message}</p>}><Suspense fallback={<p><em>正在加载白模…</em></p>}>

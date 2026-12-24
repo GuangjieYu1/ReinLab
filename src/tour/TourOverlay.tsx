@@ -150,6 +150,7 @@ export function TourOverlay() {
             top: `${state.beacon.y - 5}px`,
             width: `${state.beacon.width + 10}px`,
             height: `${state.beacon.height + 10}px`,
+            animationDuration: `${Math.max(400, state.beacon.durationMs)}ms`,
           }}
         >
           <i className="tb-c tb-tl" />

@@ -35,6 +35,7 @@ export interface TourBeacon {
   width: number;
   height: number;
   label?: string;
+  durationMs: number;
   seq: number;
 }
 
@@ -54,6 +55,7 @@ export interface ShowcaseIds {
   currAtpco?: string;
   currMathStat?: string;
   currSumerian?: string;
+  currSumerianSwarmId?: string;
   currQuant?: string;
   currMacro?: string;
   currBio?: string;
@@ -61,8 +63,12 @@ export interface ShowcaseIds {
   currFeatured?: string;
   crtvMuseum: string;
   explDalian: string;
+  explStop0Id?: string;
   engrTourism: string;
   engrProjectId: string;
+  engrChangeId?: string;
+  engrTaskId?: string;
+  engrVerifyCardId?: string;
   [key: string]: unknown;
 }
 
@@ -96,6 +102,31 @@ export interface TourLoginEventDetail {
   submit?: boolean;
 }
 
+/** Custom event dispatched by Director.tsx to focus/extract a 3D ArchiveField cassette directly in EntryComparison. */
+export const TOUR_ENTRY_EVENT = 'rhine:tour-entry-cmd';
+
+export type TourEntryEventDetail =
+  | {
+      cmd: 'step-column';
+      delta: 1 | -1;
+    }
+  | {
+      cmd: 'switch-bench';
+      studio: string;
+      dossierId?: string;
+    }
+  | {
+      cmd: 'select-dossier';
+      dossierId: string;
+      onDone?: (slotIndex: number) => void;
+    }
+  | {
+      cmd: 'direct-enter';
+      dossierId?: string;
+      extraParams?: Record<string, string>;
+      titleFallback?: string;
+    };
+
 const DEFAULT_SHOWCASE_ACCOUNT_ID = 'e301c349-5854-4f83-b307-7b578bcfe779';
 
 const defaultTourMode = (): TourMode => (liveBackend ? 'live-showcase' : 'mock-demo');
@@ -110,7 +141,7 @@ const INITIAL_STATE: TourState = {
   actCode: 'ACCESS',
   actLabel: '身份接入',
   elapsedSec: 0,
-  totalSec: 236,
+  totalSec: 322.5,
   muted: false,
   subtitle: null,
   lockdown: 'none',
@@ -514,6 +545,7 @@ export function pulseTourBeacon(el: Element | null, label?: string, durationMs =
       width: r.width,
       height: r.height,
       label,
+      durationMs,
       seq,
     },
   });

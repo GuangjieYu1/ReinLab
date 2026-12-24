@@ -1,126 +1,170 @@
 {
-  "version": 3,
+  "version": 4,
   "bpm": 112.0,
   "beatSec": 0.535714,
   "barSec": 2.142857,
   "bgm": {
-    "durationSec": 244.286,
-    "bytes": 2932237,
-    "bitRate": 96026,
+    "durationSec": 330.0,
+    "bytes": 3960730,
+    "bitRate": 96017,
     "url": "/tour/bgm.mp3",
     "bpm": 112.0,
-    "bars": 114
+    "bars": 154
   },
   "voiceovers": {
     "vo-01": {
-      "durationSec": 14.592,
-      "bytes": 87998,
-      "bitRate": 48244,
+      "durationSec": 12.936,
+      "bytes": 78124,
+      "bitRate": 48314,
       "id": "vo-01",
       "url": "/tour/vo-01.mp3",
       "act": 1,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—where intelligence works inside specialized laboratories, bound by one archive, one memory, and one disciplined craft."
+      "text": "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—where intelligence works inside specialized labs, bound by one archive and one disciplined craft."
     },
     "vo-02": {
-      "durationSec": 14.616,
-      "bytes": 88155,
-      "bitRate": 48251,
+      "durationSec": 13.968,
+      "bytes": 84237,
+      "bitRate": 48245,
       "id": "vo-02",
       "url": "/tour/vo-02.mp3",
       "act": 2,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Every mission begins at the Möbius selector. Orbit across seven laboratories, lock onto Research, step into the three-dimensional archive field—extract dossier X zero one three, and descend straight into live execution."
+      "text": "Every mission begins at the Möbius selector. Orbit across seven laboratories, lock onto Research, step into the three-dimensional archive field—extract dossier X zero one three, and drop straight into the swarm."
     },
     "vo-03a": {
-      "durationSec": 18.408,
-      "bytes": 110881,
-      "bitRate": 48188,
+      "durationSec": 26.664,
+      "bytes": 160410,
+      "bitRate": 48127,
       "id": "vo-03a",
       "url": "/tour/vo-03a.mp3",
       "act": 3,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Laboratory one: Research. Watch a real policy inquiry—youth gaming regulation—compile into a publication-grade Master Deliverable, ready to refine and export. Step behind the manuscript into the Swarm that forged it, every claim anchored to the Evidence Vault and review board."
+      "text": "Laboratory one: Research. Don't ask one chatbot for a guess—hand a real policy question, youth gaming regulation, to a Lead AI with a hard budget ceiling. On the left, a six-role swarm deploys: researchers, Critic, and Verifier. Inside the Communication Bus, two hundred sixty-four messages debate, refute, and verify every claim—locking decisions on the Board and distilling verified findings under budget."
     },
     "vo-03b": {
-      "durationSec": 19.584,
-      "bytes": 117935,
-      "bitRate": 48176,
+      "durationSec": 15.048,
+      "bytes": 90819,
+      "bitRate": 48282,
       "id": "vo-03b",
       "url": "/tour/vo-03b.mp3",
       "act": 3,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Now switch to a live cross-bench delegation: building a university-grade syllabus on global airline fare engines. On the left, a full specialist team—Lead, Researchers, Critic, and Verifier. Inside the Communication Bus, watch agents debate and verify every source before it reaches the Vault."
+      "text": "Now step into Master Deliverable. Refine the formal policy proposal with AI—click any inline citation to flash its provenance on the spot. Finally, open the Evidence Vault: every paragraph maps one-to-one to auditable sources."
     },
     "vo-04a": {
-      "durationSec": 16.848,
-      "bytes": 101477,
-      "bitRate": 48184,
+      "durationSec": 33.024,
+      "bytes": 198653,
+      "bitRate": 48123,
       "id": "vo-04a",
       "url": "/tour/vo-04a.mp3",
       "act": 4,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Laboratory two: Curriculum Studio. Open the archive shelf: Probability, Macroeconomics, Molecular Biology, Quantitative Trading, airline fare rules, and Ancient Sumerian. Standard degrees or rare niche mastery—ReinLab builds both."
+      "text": "Back to the 3D archive: pull Ancient Sumerian in Curriculum Studio. Clarify and master literally any subject. On the shelf, canonical degrees—Statistics, Macroeconomics, Molecular Biology—stand beside niche domains: Quant Trading, airline fares, and Ancient Sumerian. Type a goal in Contract to build a charter. In Library, three experts align top syllabi with open books, YouTube, and GitHub—plus Research Swarm dispatch. Chart the Skill Map, enter Deep Learning, and listen aloud."
     },
     "vo-04b": {
-      "durationSec": 15.144,
-      "bytes": 91290,
-      "bitRate": 48224,
+      "durationSec": 19.968,
+      "bytes": 120286,
+      "bitRate": 48191,
       "id": "vo-04b",
       "url": "/tour/vo-04b.mp3",
       "act": 4,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Step inside Ancient Sumerian. Lock the syllabus contract, dispatch a swarm to gather verified textbooks, chart dependencies on a live Skill Map, enter Deep Learning inside an interactive classroom, and prove true mastery at the Exam Gate."
+      "text": "Stuck on a passage? Ask your Companion Tutor to draw it. Live whiteboard strokes sketch the intuition, interactive anatomy machines test the grammar, and practice games drill real cuneiform. Flexible learning, strict verification: unseal the Exam Packet when ready, while Hermes continuously profiles how you learn."
     },
     "vo-05a": {
-      "durationSec": 25.608,
-      "bytes": 154140,
-      "bitRate": 48153,
+      "durationSec": 27.768,
+      "bytes": 166992,
+      "bitRate": 48110,
       "id": "vo-05a",
       "url": "/tour/vo-05a.mp3",
       "act": 5,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Laboratory three: Creative Studio. We open a real production: a promotional film for the National Maritime Museum of China. Anchor measured scale in World, shape beats in Script, then step onto a live 3D Storyboard stage. Grab the museum model and orbit the halls in real time—inspect Shot Six as Lin Xi walks the Maritime Hall, then jump to Shot Eight and pose her directly on set."
+      "text": "Back through the archive to Creative Studio: a promotional film for the National Maritime Museum of China. End blind diffusion gacha—manage assets and build one-to-one 3D sets to slash video cost. Brief your companion in World, scout halls with a swarm, and lock beats in Script. On the 3D Storyboard, orbit real Blender architecture live. In Shot Six, preview Lin Xi, live-tune her heading, and re-preview on set."
     },
     "vo-05b": {
-      "durationSec": 16.032,
-      "bytes": 96619,
-      "bitRate": 48213,
+      "durationSec": 9.384,
+      "bytes": 56808,
+      "bitRate": 48429,
       "id": "vo-05b",
       "url": "/tour/vo-05b.mp3",
       "act": 5,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Inside the Creative Vault, cinema craft becomes modular intelligence. ReinLab decomposes motion, acting performance, and camera choreography into reusable directorial building blocks—ready to inspect, recombine, and carry into any future scene."
+      "text": "Watch Shot Eight: first the 3D pre-vis video—now cut straight to the final rendered film. Exact one-to-one framing, zero lottery."
     },
-    "vo-06": {
-      "durationSec": 24.504,
-      "bytes": 147557,
-      "bitRate": 48173,
-      "id": "vo-06",
-      "url": "/tour/vo-06.mp3",
+    "vo-05c": {
+      "durationSec": 18.0,
+      "bytes": 108530,
+      "bitRate": 48235,
+      "id": "vo-05c",
+      "url": "/tour/vo-05c.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Inside the curated Creative Vault, decompose any clip into reusable craft—characters, scenes, camera moves, twenty-four-frame acting beats, and motions like Lin Xi's museum walk. One click sends them straight to Video Director: your character, your scene, their camera and performance."
+    },
+    "vo-06a": {
+      "durationSec": 23.352,
+      "bytes": 140504,
+      "bitRate": 48134,
+      "id": "vo-06a",
+      "url": "/tour/vo-06a.mp3",
       "act": 6,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Laboratory four: Exploration Studio—where intelligence meets the physical world. Here stands a real winter coastal shoot in Dalian: Xinghai Square on December sixteenth, backed by fifty-four reference photographs, solar azimuth curves, and wind windows. Engage Live Rehearsal—watch the camera sweep across the shoreline, previewing every vantage point and beam of light before you pack a lens."
+      "text": "Across the archive to Exploration Studio: a real winter coastal shoot in Dalian. Ask your Travel Companion to search Xiaohongshu for vantage points and wind-sheltered routes. In Spots, open the real 3D building whitebox: sweep the sun from morning brightness to golden hour and dusk, drop into camera view, and dial yaw and pitch to frame the coastline before you pack a lens."
     },
-    "vo-07": {
-      "durationSec": 30.432,
-      "bytes": 182979,
-      "bitRate": 48101,
-      "id": "vo-07",
-      "url": "/tour/vo-07.mp3",
+    "vo-06b": {
+      "durationSec": 16.248,
+      "bytes": 97872,
+      "bitRate": 48189,
+      "id": "vo-06b",
+      "url": "/tour/vo-06b.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Carry the offline kit on your phone to shoot and log notes on site. Back home, Review brings together your photographs, plan-versus-actual timeline, and illustrated travelogue. Finally, launch Live Rehearsal—and fly the entire shoreline before dawn."
+    },
+    "vo-07a": {
+      "durationSec": 12.744,
+      "bytes": 76870,
+      "bitRate": 48254,
+      "id": "vo-07a",
+      "url": "/tour/vo-07a.mp3",
       "act": 7,
       "role": "narrator",
       "voice": "en-GB-RyanNeural",
-      "text": "Laboratory five: Engineering Platform—built for real multi-repository production. Inside the Smart Cultural Tourism platform, open the Architecture Map to inspect every connected service at once. Lock decisions in Plan, drive autonomous implementation in Build, run real browser checks in Verify, and audit every branch and commit in Repo. Five laboratories—research, learning, creation, fieldwork, and engineering—running as one unified operating system."
+      "text": "Final archive transit: Engineering Platform, built for multi-repository production. Across twenty-six live repos, sweep the Architecture Map to light up call chains—and play the architecture explainer."
+    },
+    "vo-07b": {
+      "durationSec": 16.824,
+      "bytes": 101477,
+      "bitRate": 48253,
+      "id": "vo-07b",
+      "url": "/tour/vo-07b.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Drill into live AST dependencies in CodeGraph and nineteen system Iron Laws. In Plan, report a UI bug and attach a real screenshot—DSH Lead diagnoses Change zero thirteen, plans the fix, and drives task TSK two thirty-one cleanly through Build."
+    },
+    "vo-07c": {
+      "durationSec": 16.224,
+      "bytes": 97872,
+      "bitRate": 48260,
+      "id": "vo-07c",
+      "url": "/tour/vo-07c.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "en-GB-RyanNeural",
+      "text": "Now watch Verify. Write tests in plain natural language—ReinLab logs into the live admin console automatically, drives the real browser with spotlight telemetry, captures live traffic, and seals a green pass. Five labs, one operating system."
     },
     "vo-08a": {
       "durationSec": 5.952,
@@ -145,6 +189,6 @@
       "text": "Signal suspended. Sector zero six Automation, sector zero seven Data. Next chapter pending."
     }
   },
-  "totalBytes": 4196045,
-  "totalMB": 4.002
+  "totalBytes": 5624961,
+  "totalMB": 5.364
 }

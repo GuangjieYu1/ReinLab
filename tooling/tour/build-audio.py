@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Build all audio assets for the ReinLab Cinematic Walkthrough v3 (8-Act Promo Film).
+"""Build all audio assets for the ReinLab Cinematic Walkthrough v4 (Director's Cut).
 
 Generates:
-  - public/tour/vo-01.mp3                         (Act 01 ACCESS — Narrator, en-GB-RyanNeural)
-  - public/tour/vo-02.mp3                         (Act 02 ARCHIVE — Narrator, en-GB-RyanNeural)
-  - public/tour/vo-03a.mp3, public/tour/vo-03b.mp3 (Act 03 RSCH — Policy Proposal + ATPCO Swarm Bus)
-  - public/tour/vo-04a.mp3, public/tour/vo-04b.mp3 (Act 04 CURR — 6-Course Shelf + End-to-End Learning Loop)
-  - public/tour/vo-05a.mp3, public/tour/vo-05b.mp3 (Act 05 CRTV — Maritime Museum 3D Stage + Creative Vault)
-  - public/tour/vo-06.mp3                         (Act 06 EXPL — Dalian Coastal Shoot + Live Route Preview)
-  - public/tour/vo-07.mp3                         (Act 07 ENGR — Multi-Repo Engineering Platform)
-  - public/tour/vo-08a.mp3                        (Act 08 OPEN JAW — Narrator convergence hook)
-  - public/tour/vo-08b.mp3                        (Act 08 OPEN JAW — System signal interruption, en-US-AriaNeural 380-3200Hz)
-  - public/tour/bgm.mp3                           (112 BPM D Dorian Rhine-Lab cinematic promo score, 114 bars = ~244.3s)
-  - public/tour/manifest.json                     (Measured ffprobe durations, levels, BPM, and act metadata)
+  - public/tour/vo-01.mp3                          (Act 01 ACCESS — Narrator, en-GB-RyanNeural)
+  - public/tour/vo-02.mp3                          (Act 02 ARCHIVE — Narrator, en-GB-RyanNeural)
+  - public/tour/vo-03a.mp3, public/tour/vo-03b.mp3 (Act 03 RSCH — Swarm Bus/Board/Synth -> Master Draft -> Evidence Vault)
+  - public/tour/vo-04a.mp3, public/tour/vo-04b.mp3 (Act 04 CURR — Archive Transit, 6-Course Shelf, 01-04 Read-Aloud -> Companion/Exam/Hermes)
+  - public/tour/vo-05a.mp3, vo-05b.mp3, vo-05c.mp3 (Act 05 CRTV — World/Script/3D/Shot 6 -> Shot 8 Pre-vis vs Final -> Curated Vault)
+  - public/tour/vo-06a.mp3, public/tour/vo-06b.mp3 (Act 06 EXPL — Companion/3D Whitebox -> Field/Review/Live Rehearsal Swell)
+  - public/tour/vo-07a.mp3, vo-07b.mp3, vo-07c.mp3 (Act 07 ENGR — Arch Map/Video -> CodeGraph/Iron Laws/Plan/Build -> Live Verify)
+  - public/tour/vo-08a.mp3                         (Act 08 OPEN JAW — Narrator convergence hook)
+  - public/tour/vo-08b.mp3                         (Act 08 OPEN JAW — System signal interruption, en-US-AriaNeural 380-3200Hz)
+  - public/tour/bgm.mp3                            (112 BPM D Dorian Rhine-Lab Director's Cut score, 152 bars = ~325.7s)
+  - public/tour/manifest.json                      (Measured ffprobe durations, levels, BPM, and act metadata)
 
 Run with:
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py
@@ -51,12 +51,12 @@ VO_CLIPS = [
         "act": 1,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-2%",
+        "rate": "+1%",
         "pitch": "-2Hz",
         "text": (
             "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—"
-            "where intelligence works inside specialized laboratories, "
-            "bound by one archive, one memory, and one disciplined craft."
+            "where intelligence works inside specialized labs, "
+            "bound by one archive and one disciplined craft."
         ),
     },
     {
@@ -64,12 +64,12 @@ VO_CLIPS = [
         "act": 2,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+0%",
         "pitch": "-2Hz",
         "text": (
             "Every mission begins at the Möbius selector. Orbit across seven laboratories, "
             "lock onto Research, step into the three-dimensional archive field—"
-            "extract dossier X zero one three, and descend straight into live execution."
+            "extract dossier X zero one three, and drop straight into the swarm."
         ),
     },
     {
@@ -77,13 +77,14 @@ VO_CLIPS = [
         "act": 3,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+3%",
         "pitch": "-2Hz",
         "text": (
-            "Laboratory one: Research. Watch a real policy inquiry—youth gaming regulation—"
-            "compile into a publication-grade Master Deliverable, ready to refine and export. "
-            "Step behind the manuscript into the Swarm that forged it, "
-            "every claim anchored to the Evidence Vault and review board."
+            "Laboratory one: Research. Don't ask one chatbot for a guess—"
+            "hand a real policy question, youth gaming regulation, to a Lead AI with a hard budget ceiling. "
+            "On the left, a six-role swarm deploys: researchers, Critic, and Verifier. "
+            "Inside the Communication Bus, two hundred sixty-four messages debate, refute, and verify every claim—"
+            "locking decisions on the Board and distilling verified findings under budget."
         ),
     },
     {
@@ -91,12 +92,12 @@ VO_CLIPS = [
         "act": 3,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+2%",
         "pitch": "-2Hz",
         "text": (
-            "Now switch to a live cross-bench delegation: building a university-grade syllabus "
-            "on global airline fare engines. On the left, a full specialist team—Lead, Researchers, Critic, and Verifier. "
-            "Inside the Communication Bus, watch agents debate and verify every source before it reaches the Vault."
+            "Now step into Master Deliverable. Refine the formal policy proposal with AI—"
+            "click any inline citation to flash its provenance on the spot. "
+            "Finally, open the Evidence Vault: every paragraph maps one-to-one to auditable sources."
         ),
     },
     {
@@ -104,12 +105,16 @@ VO_CLIPS = [
         "act": 4,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "+2%",
+        "rate": "+4%",
         "pitch": "-2Hz",
         "text": (
-            "Laboratory two: Curriculum Studio. Open the archive shelf: Probability, Macroeconomics, "
-            "Molecular Biology, Quantitative Trading, airline fare rules, and Ancient Sumerian. "
-            "Standard degrees or rare niche mastery—ReinLab builds both."
+            "Back to the 3D archive: pull Ancient Sumerian in Curriculum Studio. "
+            "Clarify and master literally any subject. "
+            "On the shelf, canonical degrees—Statistics, Macroeconomics, Molecular Biology—"
+            "stand beside niche domains: Quant Trading, airline fares, and Ancient Sumerian. "
+            "Type a goal in Contract to build a charter. "
+            "In Library, three experts align top syllabi with open books, YouTube, and GitHub—plus Research Swarm dispatch. "
+            "Chart the Skill Map, enter Deep Learning, and listen aloud."
         ),
     },
     {
@@ -117,12 +122,14 @@ VO_CLIPS = [
         "act": 4,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "+0%",
+        "rate": "+3%",
         "pitch": "-2Hz",
         "text": (
-            "Step inside Ancient Sumerian. Lock the syllabus contract, dispatch a swarm to gather verified textbooks, "
-            "chart dependencies on a live Skill Map, enter Deep Learning inside an interactive classroom, "
-            "and prove true mastery at the Exam Gate."
+            "Stuck on a passage? Ask your Companion Tutor to draw it. "
+            "Live whiteboard strokes sketch the intuition, interactive anatomy machines test the grammar, "
+            "and practice games drill real cuneiform. "
+            "Flexible learning, strict verification: unseal the Exam Packet when ready, "
+            "while Hermes continuously profiles how you learn."
         ),
     },
     {
@@ -130,16 +137,14 @@ VO_CLIPS = [
         "act": 5,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+3%",
         "pitch": "-2Hz",
         "text": (
-            "Laboratory three: Creative Studio. We open a real production: "
-            "a promotional film for the National Maritime Museum of China. "
-            "Anchor measured scale in World, shape beats in Script, "
-            "then step onto a live 3D Storyboard stage. "
-            "Grab the museum model and orbit the halls in real time—"
-            "inspect Shot Six as Lin Xi walks the Maritime Hall, "
-            "then jump to Shot Eight and pose her directly on set."
+            "Back through the archive to Creative Studio: a promotional film for the National Maritime Museum of China. "
+            "End blind diffusion gacha—manage assets and build one-to-one 3D sets to slash video cost. "
+            "Brief your companion in World, scout halls with a swarm, and lock beats in Script. "
+            "On the 3D Storyboard, orbit real Blender architecture live. "
+            "In Shot Six, preview Lin Xi, live-tune her heading, and re-preview on set."
         ),
     },
     {
@@ -147,42 +152,94 @@ VO_CLIPS = [
         "act": 5,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+2%",
         "pitch": "-2Hz",
         "text": (
-            "Inside the Creative Vault, cinema craft becomes modular intelligence. "
-            "ReinLab decomposes motion, acting performance, and camera choreography "
-            "into reusable directorial building blocks—ready to inspect, recombine, and carry into any future scene."
+            "Watch Shot Eight: first the 3D pre-vis video—"
+            "now cut straight to the final rendered film. "
+            "Exact one-to-one framing, zero lottery."
         ),
     },
     {
-        "id": "vo-06",
+        "id": "vo-05c",
+        "act": 5,
+        "role": "narrator",
+        "voice": NARRATOR_VOICE,
+        "rate": "+4%",
+        "pitch": "-2Hz",
+        "text": (
+            "Inside the curated Creative Vault, decompose any clip into reusable craft—"
+            "characters, scenes, camera moves, twenty-four-frame acting beats, "
+            "and motions like Lin Xi's museum walk. "
+            "One click sends them straight to Video Director: your character, your scene, their camera and performance."
+        ),
+    },
+    {
+        "id": "vo-06a",
         "act": 6,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+1%",
         "pitch": "-2Hz",
         "text": (
-            "Laboratory four: Exploration Studio—where intelligence meets the physical world. "
-            "Here stands a real winter coastal shoot in Dalian: Xinghai Square on December sixteenth, "
-            "backed by fifty-four reference photographs, solar azimuth curves, and wind windows. "
-            "Engage Live Rehearsal—watch the camera sweep across the shoreline, "
-            "previewing every vantage point and beam of light before you pack a lens."
+            "Across the archive to Exploration Studio: a real winter coastal shoot in Dalian. "
+            "Ask your Travel Companion to search Xiaohongshu for vantage points and wind-sheltered routes. "
+            "In Spots, open the real 3D building whitebox: sweep the sun from morning brightness to golden hour and dusk, "
+            "drop into camera view, and dial yaw and pitch to frame the coastline before you pack a lens."
         ),
     },
     {
-        "id": "vo-07",
+        "id": "vo-06b",
+        "act": 6,
+        "role": "narrator",
+        "voice": NARRATOR_VOICE,
+        "rate": "+0%",
+        "pitch": "-2Hz",
+        "text": (
+            "Carry the offline kit on your phone to shoot and log notes on site. "
+            "Back home, Review brings together your photographs, plan-versus-actual timeline, and illustrated travelogue. "
+            "Finally, launch Live Rehearsal—and fly the entire shoreline before dawn."
+        ),
+    },
+    {
+        "id": "vo-07a",
         "act": 7,
         "role": "narrator",
         "voice": NARRATOR_VOICE,
-        "rate": "-1%",
+        "rate": "+4%",
         "pitch": "-2Hz",
         "text": (
-            "Laboratory five: Engineering Platform—built for real multi-repository production. "
-            "Inside the Smart Cultural Tourism platform, open the Architecture Map to inspect every connected service at once. "
-            "Lock decisions in Plan, drive autonomous implementation in Build, "
-            "run real browser checks in Verify, and audit every branch and commit in Repo. "
-            "Five laboratories—research, learning, creation, fieldwork, and engineering—running as one unified operating system."
+            "Final archive transit: Engineering Platform, built for multi-repository production. "
+            "Across twenty-six live repos, sweep the Architecture Map to light up call chains—"
+            "and play the architecture explainer."
+        ),
+    },
+    {
+        "id": "vo-07b",
+        "act": 7,
+        "role": "narrator",
+        "voice": NARRATOR_VOICE,
+        "rate": "+2%",
+        "pitch": "-2Hz",
+        "text": (
+            "Drill into live AST dependencies in CodeGraph and nineteen system Iron Laws. "
+            "In Plan, report a UI bug and attach a real screenshot—"
+            "DSH Lead diagnoses Change zero thirteen, plans the fix, "
+            "and drives task TSK two thirty-one cleanly through Build."
+        ),
+    },
+    {
+        "id": "vo-07c",
+        "act": 7,
+        "role": "narrator",
+        "voice": NARRATOR_VOICE,
+        "rate": "+4%",
+        "pitch": "-2Hz",
+        "text": (
+            "Now watch Verify. Write tests in plain natural language—"
+            "ReinLab logs into the live admin console automatically, drives the real browser with spotlight telemetry, "
+            "captures live traffic, and seals a green pass. "
+            "Five labs, one operating system."
         ),
     },
     {
@@ -240,7 +297,11 @@ def probe_audio(path: Path) -> dict:
     }
 
 
-def build_voiceovers(tmp_dir: Path, only_ids: set[str] | None = None, prev_vo: dict[str, dict] | None = None) -> dict[str, dict]:
+def build_voiceovers(
+    tmp_dir: Path,
+    only_ids: set[str] | None = None,
+    prev_vo: dict[str, dict] | None = None,
+) -> dict[str, dict]:
     expected_files = {f"{clip['id']}.mp3" for clip in VO_CLIPS}
     # Clean stale vo-*.mp3 files from previous versions without touching bgm.mp3 or showcase-ids.json
     for stale in OUT_DIR.glob("vo-*.mp3"):
@@ -333,7 +394,18 @@ def build_voiceovers(tmp_dir: Path, only_ids: set[str] | None = None, prev_vo: d
 
 
 # ---------------------------------------------------------------------------
-# 112 BPM Rhine-Lab Cinematic Promo Score Generator (~244.3s / 114 bars)
+# 112 BPM Rhine-Lab Director's Cut Score Generator (154 bars = 330.000s)
+#
+# Beat-locked Act downbeats (exact integer bars @ 2.142857s/bar):
+#   Act 01 ACCESS   : Bar   0 ..   7  (  0.000s –  15.000s,  7 bars = 15.000s)
+#   Act 02 ARCHIVE  : Bar   7 ..  14  ( 15.000s –  30.000s,  7 bars = 15.000s)
+#   Act 03 RSCH     : Bar  14 ..  36  ( 30.000s –  77.143s, 22 bars = 47.143s)
+#   Act 04 CURR     : Bar  36 ..  64  ( 77.143s – 137.143s, 28 bars = 60.000s) [Bars 36-38: 3D Archive Transit]
+#   Act 05 CRTV     : Bar  64 ..  93  (137.143s – 199.286s, 29 bars = 62.143s) [Bars 64-66: 3D Archive Transit]
+#   Act 06 EXPL     : Bar  93 .. 116  (199.286s – 248.571s, 23 bars = 49.285s) [Bars 93-95: 3D Archive Transit]
+#   Act 07 ENGR     : Bar 116 .. 143  (248.571s – 306.429s, 27 bars = 57.858s) [Bars 116-118: 3D Archive Transit]
+#   Act 08 OPEN JAW : Bar 143 .. 150.5(306.429s – 322.500s,7.5 bars = 16.071s) [Bar 150.0 = open-jaw-cut]
+#   Safety Tail     : Bar 150.5..154  (322.500s – 330.000s, >= TOUR_TOTAL_SEC + 7.5s)
 # ---------------------------------------------------------------------------
 
 def midi_to_hz(midi: float) -> float:
@@ -364,7 +436,6 @@ def add_stereo(buf: np.ndarray, start_idx: int, sig: np.ndarray, pan: float = 0.
 def make_kick(sr: int) -> np.ndarray:
     dur = 0.29
     t = np.arange(int(sr * dur), dtype=np.float64) / sr
-    # Tight cinema punch sweep 145 Hz -> 44 Hz
     f_end = 44.0
     f_span = 101.0
     tau_f = 0.026
@@ -377,15 +448,12 @@ def make_kick(sr: int) -> np.ndarray:
 
 
 def make_clap_snare(sr: int, rng: np.random.Generator) -> np.ndarray:
-    """Crisp minimalist electronic backbeat snap/snare for propulsive promo build."""
     dur = 0.145
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     noise = rng.standard_normal(n)
-    # 1st-order highpass + slight smoothing for crisp mid-high transient
     bp = np.diff(noise, n=1, prepend=[0.0])
     bp = 0.65 * bp + 0.35 * np.roll(bp, 1)
-    # Tight double-transient architectural snap
     env = (
         np.exp(-t / 0.032)
         + 0.45 * np.exp(-np.maximum(0.0, t - 0.011) / 0.022) * (t >= 0.011)
@@ -424,13 +492,11 @@ def make_rim(sr: int) -> np.ndarray:
 
 
 def make_impact_boom(sr: int) -> np.ndarray:
-    """Clean cinematic sub-boom landing on major Act chapter transitions."""
     dur = 1.45
     t = np.arange(int(sr * dur), dtype=np.float64) / sr
     f = 42.0 + 68.0 * np.exp(-t / 0.09)
     phase = 2.0 * np.pi * np.cumsum(f) / sr
     sub = np.sin(phase) * np.exp(-t / 0.48)
-    # Subtle warm fifth shimmer
     fifth = np.sin(2.0 * np.pi * 110.0 * t) * np.exp(-t / 0.28) * 0.22
     att = np.minimum(1.0, t / 0.008)
     rel = np.minimum(1.0, np.maximum(0.0, (dur - t) / 0.12))
@@ -438,13 +504,11 @@ def make_impact_boom(sr: int) -> np.ndarray:
 
 
 def make_riser(sr: int, rng: np.random.Generator, dur: float) -> np.ndarray:
-    """Smooth stereo filtered breath + rising harmonic swell into Act transitions."""
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     p = t / max(0.001, dur)
     noise_l = rng.standard_normal(n)
     noise_r = rng.standard_normal(n)
-    # Rising band shimmer via amplitude-modulated highpassed noise + gliding D harmonic
     hp_l = np.diff(noise_l, n=1, prepend=[0.0])
     hp_r = np.diff(noise_r, n=1, prepend=[0.0])
     env = (p ** 2.4) * np.minimum(1.0, np.maximum(0.0, (dur - t) / 0.04))
@@ -454,6 +518,31 @@ def make_riser(sr: int, rng: np.random.Generator, dur: float) -> np.ndarray:
     out = np.zeros((n, 2), dtype=np.float64)
     out[:, 0] = (hp_l * 0.14 + tone * 0.55) * env
     out[:, 1] = (hp_r * 0.14 + tone * 0.55) * env
+    return out.astype(np.float32)
+
+
+def make_archive_shimmer(sr: int, dur: float) -> np.ndarray:
+    """Spatial glass-chord transit shimmer for 3D ArchiveField jumps between laboratories."""
+    n = int(sr * dur)
+    t = np.arange(n, dtype=np.float64) / sr
+    p = t / max(0.001, dur)
+    env = np.sin(p * np.pi) ** 1.3
+    # Open D-A-E-F# crystalline glide sweeping left -> right
+    freqs = [293.66, 440.0, 659.25, 880.0]
+    out = np.zeros((n, 2), dtype=np.float64)
+    pan_l = np.cos(p * math.pi * 0.5)
+    pan_r = np.sin(p * math.pi * 0.5)
+    for idx, f in enumerate(freqs):
+        w = 1.0 / (1.0 + idx * 0.35)
+        sig = np.sin(2.0 * np.pi * f * (1.0 + 0.004 * np.sin(2.0 * np.pi * 2.2 * t)) * t)
+        if idx % 2 == 0:
+            out[:, 0] += sig * w * (0.35 + 0.65 * pan_l)
+            out[:, 1] += sig * w * (0.35 + 0.65 * pan_r)
+        else:
+            out[:, 0] += sig * w * (0.35 + 0.65 * pan_r)
+            out[:, 1] += sig * w * (0.35 + 0.65 * pan_l)
+    out[:, 0] *= env * 0.24
+    out[:, 1] *= env * 0.24
     return out.astype(np.float32)
 
 
@@ -489,7 +578,6 @@ def make_glass_pluck(sr: int, midi: float, dur: float, shimmer: float = 1.0) -> 
 
 
 def make_motif_bell(sr: int, midi: float, dur: float) -> np.ndarray:
-    """Signature ReinLab glass-Rhodes motif note with gentle lyrical sustain."""
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     f = midi_to_hz(midi)
@@ -504,7 +592,6 @@ def make_motif_bell(sr: int, midi: float, dur: float) -> np.ndarray:
 
 
 def make_pad_chord(sr: int, midis: list[float], dur: float, warmth: float = 0.65, width: float = 1.0) -> np.ndarray:
-    """Lush cinematic stereo chorus-detuned pad + subtle string-like upper harmonics."""
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     out = np.zeros((n, 2), dtype=np.float64)
@@ -522,7 +609,6 @@ def make_pad_chord(sr: int, midis: list[float], dur: float, warmth: float = 0.65
         fr = f * (1.0 + detune)
         mod_l = 0.34 * warmth * np.exp(-t / 1.1) * np.sin(2.0 * np.pi * (fl * 2.0) * t)
         mod_r = 0.34 * warmth * np.exp(-t / 1.1) * np.sin(2.0 * np.pi * (fr * 2.0) * t)
-        # Richer cinematic harmonic bloom (fundamental + 2nd + soft 3rd)
         vl = (
             np.sin(2.0 * np.pi * fl * t + mod_l)
             + 0.22 * warmth * np.sin(2.0 * np.pi * (fl * 2.0) * t)
@@ -544,7 +630,6 @@ def make_pad_chord(sr: int, midis: list[float], dur: float, warmth: float = 0.65
 
 
 def make_sub_drone(sr: int, midi: float, dur: float) -> np.ndarray:
-    """Deep cinematic architectural sub-pad for Act 01 boot and Act 08 cliffhanger tension."""
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     f = midi_to_hz(midi)
@@ -556,7 +641,6 @@ def make_sub_drone(sr: int, midi: float, dur: float) -> np.ndarray:
 
 
 def apply_ping_pong_delay(sig: np.ndarray, sr: int, beat_sec: float, feedback: float = 0.35, wet: float = 0.32) -> np.ndarray:
-    """Tempo-synced dotted-eighth (L) & quarter (R) stereo delay for spacious lab telemetry."""
     d_l = int(round(beat_sec * 0.75 * sr))
     d_r = int(round(beat_sec * 1.0 * sr))
     out = sig.copy().astype(np.float64)
@@ -580,11 +664,25 @@ def apply_ping_pong_delay(sig: np.ndarray, sr: int, beat_sec: float, feedback: f
     return out.astype(np.float32)
 
 
+# Beat-locked v4 Act boundary bars (keep synchronized with src/tour/script.ts)
+ACT_BARS = {
+    "access": (0, 7),      # 0.000s – 15.000s
+    "archive": (7, 14),    # 15.000s – 30.000s
+    "rsch": (14, 36),      # 30.000s – 77.143s
+    "curr": (36, 64),      # 77.143s – 137.143s
+    "crtv": (64, 93),      # 137.143s – 199.286s
+    "expl": (93, 116),     # 199.286s – 248.571s
+    "engr": (116, 143),    # 248.571s – 306.429s
+    "open_jaw": (143, 150),# 306.429s – 321.429s (Bar 150.0 = open-jaw-cut, ends 150.5 = 322.500s)
+}
+TOTAL_BGM_BARS = 154  # 330.000s (>= TOUR_TOTAL_SEC + 7.5s)
+
+
 def build_bgm(tmp_dir: Path) -> dict:
-    total_bars = 114  # 114 bars @ 112 BPM = 244.286s (~245s)
+    total_bars = TOTAL_BGM_BARS
     total_sec = total_bars * BAR_SEC
-    print(f"[BGM] Composing 112 BPM D Dorian cinematic promo score ({total_bars} bars = {total_sec:.2f}s)...")
-    rng = np.random.default_rng(11220263)
+    print(f"[BGM] Composing 112 BPM D Dorian Director's Cut score ({total_bars} bars = {total_sec:.2f}s)...")
+    rng = np.random.default_rng(11220264)
     total_samples = int(round(total_sec * SAMPLE_RATE))
 
     drums_bus = np.zeros((total_samples, 2), dtype=np.float32)
@@ -600,79 +698,83 @@ def build_bgm(tmp_dir: Path) -> dict:
     boom = make_impact_boom(SAMPLE_RATE)
     riser_1bar = make_riser(SAMPLE_RATE, rng, BAR_SEC)
     riser_2bar = make_riser(SAMPLE_RATE, rng, BAR_SEC * 2.0)
+    archive_shimmer = make_archive_shimmer(SAMPLE_RATE, BAR_SEC * 2.2)
 
     # D Dorian harmonic palettes sculpted for each Act's dramatic color
-    # Tuple: (bass_root_midi, chord_midis, arp_midis)
     prog_boot = [
-        (38, [50, 57, 60, 64, 69], [74, 69, 65, 64, 69, 72, 69, 65]),  # Dm9 architectural open
-        (36, [48, 55, 60, 62, 67], [72, 67, 64, 62, 67, 74, 72, 67]),  # C6/9
-        (34, [46, 53, 57, 62, 65], [74, 69, 65, 62, 69, 70, 69, 65]),  # Bbmaj7
-        (33, [45, 52, 57, 60, 64], [72, 67, 64, 60, 67, 71, 67, 64]),  # Am7
+        (38, [50, 57, 60, 64, 69], [74, 69, 65, 64, 69, 72, 69, 65]),
+        (36, [48, 55, 60, 62, 67], [72, 67, 64, 62, 67, 74, 72, 67]),
+        (34, [46, 53, 57, 62, 65], [74, 69, 65, 62, 69, 70, 69, 65]),
+        (33, [45, 52, 57, 60, 64], [72, 67, 64, 60, 67, 71, 67, 64]),
     ]
     prog_rsch = [
-        (38, [50, 57, 60, 64, 65], [74, 69, 65, 64, 69, 72, 69, 65]),  # Dm9
-        (43, [50, 55, 59, 62, 65], [74, 71, 67, 65, 71, 74, 72, 69]),  # G13 (classic Dorian lift!)
-        (36, [48, 55, 60, 62, 64], [72, 67, 64, 62, 67, 74, 72, 67]),  # C6/9
-        (33, [45, 52, 55, 60, 64], [72, 67, 64, 60, 67, 71, 67, 64]),  # Am7
+        (38, [50, 57, 60, 64, 65], [74, 69, 65, 64, 69, 72, 69, 65]),
+        (43, [50, 55, 59, 62, 65], [74, 71, 67, 65, 71, 74, 72, 69]),
+        (36, [48, 55, 60, 62, 64], [72, 67, 64, 62, 67, 74, 72, 67]),
+        (33, [45, 52, 55, 60, 64], [72, 67, 64, 60, 67, 71, 67, 64]),
     ]
     prog_curr = [
-        (38, [50, 57, 60, 64, 69], [77, 74, 69, 65, 72, 74, 76, 72]),  # Dm9 bright
-        (41, [53, 57, 60, 64, 67], [76, 72, 69, 67, 72, 76, 74, 72]),  # Fmaj9
-        (43, [50, 55, 59, 62, 67], [79, 74, 71, 67, 74, 76, 74, 71]),  # G6/9 Dorian sparkle
-        (36, [48, 55, 60, 64, 67], [76, 72, 67, 64, 72, 74, 72, 67]),  # Cmaj9
+        (38, [50, 57, 60, 64, 69], [77, 74, 69, 65, 72, 74, 76, 72]),
+        (41, [53, 57, 60, 64, 67], [76, 72, 69, 67, 72, 76, 74, 72]),
+        (43, [50, 55, 59, 62, 67], [79, 74, 71, 67, 74, 76, 74, 71]),
+        (36, [48, 55, 60, 64, 67], [76, 72, 67, 64, 72, 74, 72, 67]),
     ]
     prog_crtv = [
-        (38, [50, 57, 60, 64, 69], [77, 74, 69, 64, 72, 74, 76, 72]),  # Dm9 grand
-        (34, [46, 53, 57, 62, 69], [77, 74, 69, 65, 70, 74, 77, 74]),  # Bbmaj9 wide cinema
-        (36, [48, 55, 60, 64, 69], [76, 72, 67, 64, 72, 74, 79, 76]),  # C6/9 soaring
-        (43, [50, 55, 58, 62, 67], [74, 70, 67, 62, 70, 74, 76, 72]),  # Gm9 -> lift back to Dm
+        (38, [50, 57, 60, 64, 69], [77, 74, 69, 64, 72, 74, 76, 72]),
+        (34, [46, 53, 57, 62, 69], [77, 74, 69, 65, 70, 74, 77, 74]),
+        (36, [48, 55, 60, 64, 69], [76, 72, 67, 64, 72, 74, 79, 76]),
+        (43, [50, 55, 58, 62, 67], [74, 70, 67, 62, 70, 74, 76, 72]),
     ]
     prog_expl = [
-        (34, [46, 53, 57, 62, 69], [74, 69, 65, 62, 69, 74, 77, 74]),  # Bbmaj9 coastal sunset
-        (36, [48, 55, 60, 62, 67], [76, 72, 67, 64, 72, 74, 76, 72]),  # C6/9 horizon
-        (38, [50, 57, 60, 64, 69], [77, 74, 69, 65, 74, 76, 74, 69]),  # Dm9
-        (41, [53, 57, 60, 64, 67], [76, 72, 69, 65, 72, 76, 74, 72]),  # Fmaj9
+        (34, [46, 53, 57, 62, 69], [74, 69, 65, 62, 69, 74, 77, 74]),
+        (36, [48, 55, 60, 62, 67], [76, 72, 67, 64, 72, 74, 76, 72]),
+        (38, [50, 57, 60, 64, 69], [77, 74, 69, 65, 74, 76, 74, 69]),
+        (41, [53, 57, 60, 64, 67], [76, 72, 69, 65, 72, 76, 74, 72]),
     ]
     prog_engr = [
-        (38, [50, 57, 60, 64, 65], [74, 69, 65, 64, 74, 72, 69, 65]),  # Dm9 driving
-        (43, [50, 55, 59, 62, 65], [76, 71, 67, 65, 74, 71, 67, 65]),  # G13 industrial drive
-        (36, [48, 55, 60, 62, 64], [74, 72, 67, 64, 72, 74, 76, 72]),  # C6/9
-        (33, [45, 52, 57, 62, 64], [74, 69, 64, 62, 72, 69, 67, 64]),  # A7sus4 propel
+        (38, [50, 57, 60, 64, 65], [74, 69, 65, 64, 74, 72, 69, 65]),
+        (43, [50, 55, 59, 62, 65], [76, 71, 67, 65, 74, 71, 67, 65]),
+        (36, [48, 55, 60, 62, 64], [74, 72, 67, 64, 72, 74, 76, 72]),
+        (33, [45, 52, 57, 62, 64], [74, 69, 64, 62, 72, 69, 67, 64]),
     ]
     prog_cliff = [
-        (38, [50, 57, 62, 64], [69, 65, 64, 62, 69, 65, 64, 60]),      # Dm(add9) tense pedal
-        (38, [50, 56, 62, 65], [69, 65, 62, 60, 68, 65, 62, 57]),      # Dm(b5) ominous
-        (33, [45, 52, 57, 62, 64], [74, 69, 64, 62, 74, 69, 67, 64]),  # A7sus4 unresolved tension
-        (33, [45, 52, 56, 62, 64], [74, 68, 64, 62, 74, 68, 64, 62]),  # A7(b9) cliffhanger suspend
+        (38, [50, 57, 62, 64], [69, 65, 64, 62, 69, 65, 64, 60]),
+        (38, [50, 56, 62, 65], [69, 65, 62, 60, 68, 65, 62, 57]),
+        (33, [45, 52, 57, 62, 64], [74, 69, 64, 62, 74, 69, 67, 64]),
+        (33, [45, 52, 56, 62, 64], [74, 68, 64, 62, 74, 68, 64, 62]),
     ]
 
-    # Signature 4-note ReinLab motif (D5, F5, A5, E5) woven sparsely in melodic showcase peaks
     motif_notes = [74, 77, 81, 76]
-    # Unresolved motif fragment for Act 08 (D5, F5, A5 -> hanging on Ab5/G#5 tension!)
     motif_cliff = [74, 77, 81, 80]
-
     sixteenth = BEAT_SEC / 4.0
 
-    # Deep opening drone (Bars 0-8) and Act 08 cliffhanger drone (Bars 103-114)
-    add_stereo(bass_bus, 0, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 8.0), pan=0.0, gain=0.22)
-    cliff_start_idx = int(round(103.5 * BAR_SEC * SAMPLE_RATE))
-    add_stereo(bass_bus, cliff_start_idx, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 10.5), pan=0.0, gain=0.28)
+    # Deep opening drone (Bars 0-7) and Act 08 cliffhanger drone (Bars 142.5-154)
+    add_stereo(bass_bus, 0, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 7.0), pan=0.0, gain=0.22)
+    cliff_start_idx = int(round(142.5 * BAR_SEC * SAMPLE_RATE))
+    add_stereo(bass_bus, cliff_start_idx, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 11.5), pan=0.0, gain=0.28)
 
-    # Cinematic risers and impact booms at major Act boundaries
+    # Cinematic risers, impact booms & spatial 3D ArchiveField transit shimmers on exact Act downbeats
     transition_bars = [
-        (15, False),   # Act 02 -> Act 03 RSCH
-        (35, False),   # Act 03 -> Act 04 CURR
-        (51, True),    # Act 04 -> Act 05 CRTV (grand 2-bar riser!)
-        (73, False),   # Act 05 -> Act 06 EXPL
-        (88, True),    # Act 06 -> Act 07 ENGR (2-bar drive riser!)
-        (104, False),  # Act 07 -> Act 08 OPEN JAW (cliffhanger entry!)
+        (14, False, False),   # Act 02 -> Act 03 RSCH
+        (36, False, True),    # Act 03 -> Act 04 CURR (3D ArchiveField jump!)
+        (64, True, True),     # Act 04 -> Act 05 CRTV (grand 2-bar riser + 3D ArchiveField jump!)
+        (93, False, True),    # Act 05 -> Act 06 EXPL (3D ArchiveField jump!)
+        (116, True, True),    # Act 06 -> Act 07 ENGR (2-bar drive riser + 3D ArchiveField jump!)
+        (143, False, False),  # Act 07 -> Act 08 OPEN JAW (cliffhanger entry!)
     ]
-    for tbar, long_rise in transition_bars:
+    pre_transition_set = {tbar for tbar, _, _ in transition_bars}
+
+    for tbar, long_rise, is_archive_jump in transition_bars:
         r_dur = 2 if long_rise else 1
         r_idx = int(round((tbar - r_dur) * BAR_SEC * SAMPLE_RATE))
         add_stereo(fx_bus, r_idx, riser_2bar if long_rise else riser_1bar, gain=0.22 if long_rise else 0.17)
         b_idx = int(round(tbar * BAR_SEC * SAMPLE_RATE))
-        add_stereo(fx_bus, b_idx, boom, pan=0.0, gain=0.38 if tbar in (51, 88, 104) else 0.28)
+        add_stereo(fx_bus, b_idx, boom, pan=0.0, gain=0.38 if tbar in (64, 116, 143) else 0.28)
+        if is_archive_jump:
+            # Spatial shimmer during the 2-bar 3D ArchiveField cassette extraction -> studio unfold downbeat (+2.5 bars)
+            add_stereo(fx_bus, b_idx, archive_shimmer, gain=0.58)
+            land_idx = int(round((tbar + 2.5) * BAR_SEC * SAMPLE_RATE))
+            add_stereo(fx_bus, land_idx, boom, pan=0.0, gain=0.20)
 
     kick_bars_for_sidechain: list[int] = []
 
@@ -680,13 +782,13 @@ def build_bgm(tmp_dir: Path) -> dict:
         bar_t = bar * BAR_SEC
         bar_idx = int(round(bar_t * SAMPLE_RATE))
 
-        # Section choreography matched to the 8-Act promo film arc
-        if bar < 8:
-            section = "access"      # Act 01 ACCESS (0..17.1s)
+        # Section choreography matched to exact v4 8-Act Director's Cut timeline
+        if bar < 7:
+            section = "access"
             prog = prog_boot
-            kick_on = bar >= 4
+            kick_on = bar >= 3
             snare_on = False
-            bass_on = bar >= 4
+            bass_on = bar >= 3
             arp_on = False
             rim_on = False
             motif_on = False
@@ -694,105 +796,111 @@ def build_bgm(tmp_dir: Path) -> dict:
             pad_warmth = 0.52
             pad_width = 0.85
             bass_bright = 0.36
-        elif bar < 15:
-            section = "archive"     # Act 02 ARCHIVE (17.1..32.1s)
+        elif bar < 14:
+            section = "archive"
             prog = prog_boot
             kick_on = True
             snare_on = False
             bass_on = True
-            arp_on = bar >= 11
-            rim_on = bar >= 13
+            arp_on = bar >= 10
+            rim_on = bar >= 12
             motif_on = False
             pad_gain = 0.31
             pad_warmth = 0.58
             pad_width = 0.95
             bass_bright = 0.52
-        elif bar < 35:
-            section = "rsch"        # Act 03 RSCH (32.1..75.0s, Case 1 + Case 2 ATPCO Swarm)
+        elif bar < 36:
+            section = "rsch"
             prog = prog_rsch
             kick_on = True
-            snare_on = bar >= 25    # Snare snaps in when Case 2 ATPCO Swarm Bus accelerates!
+            snare_on = bar >= 20   # Snaps in as 264-msg Communication Bus accelerates!
             bass_on = True
             arp_on = True
             rim_on = (bar % 4) >= 1
-            motif_on = bar in (19, 27)
+            motif_on = bar in (18, 28)
             pad_gain = 0.31
             pad_warmth = 0.62
             pad_width = 1.0
-            bass_bright = 0.64 if bar >= 25 else 0.56
-        elif bar < 51:
-            section = "curr"        # Act 04 CURR (75.0..109.3s)
+            bass_bright = 0.65 if bar >= 20 else 0.55
+        elif bar < 64:
+            section = "curr"
             prog = prog_curr
-            kick_on = True
-            snare_on = bar >= 43
-            bass_on = True
+            in_transit = bar < 38
+            kick_on = not in_transit  # Clean spatial breath across 3D ArchiveField transit!
+            snare_on = bar >= 48
+            bass_on = bar >= 37
             arp_on = True
-            rim_on = True
-            motif_on = bar in (39, 47)
+            rim_on = bar >= 38
+            motif_on = bar in (42, 56)
             pad_gain = 0.34
             pad_warmth = 0.72
-            pad_width = 1.1
-            bass_bright = 0.60
-        elif bar < 73:
-            section = "crtv"        # Act 05 CRTV (109.3..156.4s — CINEMATIC PEAK!)
+            pad_width = 1.12
+            bass_bright = 0.58
+        elif bar < 93:
+            section = "crtv"
             prog = prog_crtv
-            kick_on = bar != 51     # Dramatic breath on bar 51 impact, then full launch!
-            snare_on = bar >= 55
-            bass_on = True
+            in_transit = bar < 66
+            kick_on = not in_transit
+            snare_on = bar >= 72   # Builds into 3D Storyboard & Shot 8 Pre-vis / Final Film!
+            bass_on = bar >= 65
             arp_on = True
-            rim_on = True
-            motif_on = bar in (55, 63, 69)
+            rim_on = bar >= 66
+            motif_on = bar in (70, 79, 87)
             pad_gain = 0.38
             pad_warmth = 0.80
             pad_width = 1.25
             bass_bright = 0.72
-        elif bar < 88:
-            section = "expl"        # Act 06 EXPL (156.4..188.6s — Coastal Horizon + Live Rehearsal!)
+        elif bar < 116:
+            section = "expl"
             prog = prog_expl
-            kick_on = bar >= 75     # 2-bar horizon breath on entry, then soaring coastal glide!
-            snare_on = bar >= 81    # Swells during live `▶ 预演` flythrough!
-            bass_on = bar >= 74
+            in_transit = bar < 95
+            # Soaring coastal swell during 01 计划 ▶ 预演 flythrough (Bars 111..115)!
+            is_coastal_swell = bar >= 111
+            kick_on = not in_transit
+            snare_on = bar >= 107
+            bass_on = bar >= 94
             arp_on = True
-            rim_on = bar >= 77
-            motif_on = bar in (79, 83, 85)
-            pad_gain = 0.40         # Lush wide horizon swell
-            pad_warmth = 0.82
-            pad_width = 1.3
-            bass_bright = 0.58
-        elif bar < 104:
-            section = "engr"        # Act 07 ENGR (188.6..222.9s — Industrial Precision Overdrive!)
+            rim_on = bar >= 97
+            motif_on = bar in (101, 111, 113)
+            pad_gain = 0.44 if is_coastal_swell else 0.38
+            pad_warmth = 0.86 if is_coastal_swell else 0.78
+            pad_width = 1.35 if is_coastal_swell else 1.25
+            bass_bright = 0.62 if is_coastal_swell else 0.56
+        elif bar < 143:
+            section = "engr"
             prog = prog_engr
-            kick_on = True
-            snare_on = True
-            bass_on = True
+            in_transit = bar < 118
+            kick_on = not in_transit
+            snare_on = bar >= 120
+            bass_on = bar >= 117
             arp_on = True
-            rim_on = True
-            motif_on = bar in (92, 98)
+            rim_on = bar >= 118
+            motif_on = bar in (125, 136)
             pad_gain = 0.34
             pad_warmth = 0.68
             pad_width = 1.15
             bass_bright = 0.78
-        elif bar < 111:
-            section = "open_jaw"    # Act 08 OPEN JAW (222.9..237.9s — Tense Cliffhanger Cadence!)
+        elif bar < 150:
+            section = "open_jaw"
             prog = prog_cliff
             kick_on = True
             snare_on = False
             bass_on = True
-            arp_on = bar < 107      # Drops out when 440Hz muffle hits -> stark sub-pulse!
+            arp_on = bar < 146  # Drops out when 440Hz muffle hits -> stark sub-pulse!
             rim_on = True
-            motif_on = bar == 108
+            motif_on = bar == 147
             pad_gain = 0.36
             pad_warmth = 0.56
             pad_width = 0.9
             bass_bright = 0.48
         else:
-            section = "cliff_tail"  # Safety dark unresolved pulse (237.9..244.3s)
+            section = "cliff_tail"
             prog = prog_cliff
             kick_on = False
             snare_on = False
             bass_on = False
             arp_on = False
-            rim_on = bar < 113
+            rim_on = bar < 153
             motif_on = False
             pad_gain = 0.24
             pad_warmth = 0.42
@@ -811,27 +919,27 @@ def build_bgm(tmp_dir: Path) -> dict:
             pad = make_pad_chord(SAMPLE_RATE, chord_notes, pad_dur, warmth=pad_warmth, width=pad_width)
             add_stereo(melodic_bus, bar_idx, pad, gain=pad_gain)
 
-        # Sparse signature ReinLab 4-note motif phrase (2 bars)
+        # Sparse signature ReinLab 4-note motif phrase
         if motif_on:
             seq = motif_cliff if section == "open_jaw" else motif_notes
             offsets = [0, 3, 6, 10]
             for idx_m, st in enumerate(offsets):
                 m_idx = int(round((bar_t + st * sixteenth) * SAMPLE_RATE))
                 bell = make_motif_bell(SAMPLE_RATE, seq[idx_m], BEAT_SEC * 1.45)
-                add_stereo(melodic_bus, m_idx, bell, pan=-0.22 if idx_m % 2 == 0 else 0.22, gain=0.14)
+                add_stereo(melodic_bus, m_idx, bell, pan=-0.22 if idx_m % 2 == 0 else 0.22, gain=0.145)
 
         # 16th-note grid per bar
         for step in range(16):
             st_idx = int(round((bar_t + step * sixteenth) * SAMPLE_RATE))
 
-            # Four-on-the-floor precision kick (clean turnaround breath right before transitions)
+            # Four-on-the-floor precision kick (clean breath before transitions)
             if kick_on and step in (0, 4, 8, 12):
-                is_pre_transition = (bar + 1) in (15, 35, 51, 73, 88, 104)
+                is_pre_transition = (bar + 1) in pre_transition_set
                 if not (is_pre_transition and step == 12):
                     g = 0.58 if section in ("crtv", "engr") else (0.40 if section == "access" else 0.54)
                     add_stereo(drums_bus, st_idx, kick, pan=0.0, gain=g)
 
-            # Crisp electronic backbeat snap on beats 2 & 4 during peak energy sections
+            # Crisp electronic backbeat snap on beats 2 & 4
             if snare_on and step in (4, 12):
                 g = 0.24 if section in ("crtv", "engr") else 0.18
                 add_stereo(drums_bus, st_idx, snare, pan=0.04 if step == 4 else -0.04, gain=g)
@@ -913,7 +1021,6 @@ def build_bgm(tmp_dir: Path) -> dict:
         wf.writeframes(pcm16.tobytes())
 
     out_path = OUT_DIR / "bgm.mp3"
-    # Master with sub-rumble filter, gentle vocal pocket carve @ 2.3kHz, glue comp, and -18 LUFS loudnorm
     af = (
         "highpass=f=28,"
         "equalizer=f=2300:t=q:w=1.0:g=-2.4,"
@@ -949,7 +1056,7 @@ def build_bgm(tmp_dir: Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v3 audio assets.")
+    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v4 (Director's Cut) audio assets.")
     parser.add_argument("--vo-only", action="store_true", help="Rebuild only neural VO clips and update manifest.json")
     parser.add_argument("--bgm-only", action="store_true", help="Rebuild only bgm.mp3 and update manifest.json")
     parser.add_argument("--clips", type=str, default="", help="Comma-separated VO clip IDs to rebuild (implies --vo-only)")
@@ -974,7 +1081,7 @@ def main() -> None:
 
     total_bytes = bgm_meta["bytes"] + sum(v["bytes"] for v in vo_meta.values())
     manifest = {
-        "version": 3,
+        "version": 4,
         "bpm": BPM,
         "beatSec": round(BEAT_SEC, 6),
         "barSec": round(BAR_SEC, 6),
