@@ -143,14 +143,14 @@ export namespace Automation {
     })
     .strict()
   export type SourceHttpConfig = {
-    connector: 'opensky' | 'hn' | 'arxiv'
+    connector: 'opensky' | 'hn' | 'arxiv' | 'baidu_hot' | 'bilibili_hot'
     region?: Id
     topic?: Id
     fields: Field[]
   }
   export const SourceHttpConfig = z
     .object({
-      connector: z.enum(['opensky', 'hn', 'arxiv']),
+      connector: z.enum(['opensky', 'hn', 'arxiv', 'baidu_hot', 'bilibili_hot']),
       region: Id.optional(),
       topic: Id.optional(),
       fields: z.array(Field).min(1).max(128),

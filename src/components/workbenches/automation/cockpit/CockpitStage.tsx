@@ -11,6 +11,7 @@ import {
   autoApi,
   type AutoFlowDetail,
   type AutoFlowIR,
+  type AutoTemplateSlug,
   type AutomationCockpit,
   type CockpitStreamInitPayload,
 } from '../../../../data/automation-live';
@@ -49,7 +50,7 @@ export interface CockpitStageProps {
   reduced: boolean;
   busyTemplate: string | null;
   busyLiveRun: boolean;
-  onEnsureTemplate: (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') => Promise<void>;
+  onEnsureTemplate: (slug: AutoTemplateSlug) => Promise<void>;
   onLiveRun: () => Promise<void>;
   onOpenLegacyAnatomy: () => void;
   onOpenConsoleDemo?: () => void;
@@ -58,12 +59,13 @@ export interface CockpitStageProps {
 }
 
 const TEMPLATE_BUTTONS: ReadonlyArray<{
-  slug: 'opensky' | 'ai-pulse' | 'aviation-risk';
+  slug: AutoTemplateSlug;
   label: string;
 }> = [
   { slug: 'opensky', label: '✈ 空域' },
   { slug: 'ai-pulse', label: '📰 舆情' },
   { slug: 'aviation-risk', label: '🛫 风控' },
+  { slug: 'bettafish-radar', label: '🐟 微舆真流' },
 ];
 
 const THEME_BUTTONS: ReadonlyArray<{
@@ -376,6 +378,7 @@ const LeftEntityTable = memo(function LeftEntityTable({
                 aria-selected={isSel}
                 className="cp-entity-row"
                 style={{ gridTemplateColumns: gridCols }}
+                title={`${row.label}${row.sublabel ? ` · ${row.sublabel}` : ''}`}
                 onClick={() => conductor.selectEntity(row.entityKey)}
               >
                 <span className="cp-entity-cell is-primary" title={row.sublabel ? `${row.label} · ${row.sublabel}` : row.label}>

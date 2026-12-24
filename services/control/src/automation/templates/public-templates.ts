@@ -4,7 +4,7 @@
 import { Automation } from "@reinlab/contracts";
 import { hashCanonical } from "../common";
 
-export type PublicTemplateSlug = "opensky" | "ai-pulse";
+export type PublicTemplateSlug = "opensky" | "ai-pulse" | "bettafish-radar";
 
 export type PublicTemplateDefinition = {
   slug: PublicTemplateSlug;
@@ -54,6 +54,28 @@ const FEED_FIELDS: Automation.Field[] = [
   { id: "value", type: "float", nullable: false, role: "metric" },
   { id: "unit", type: "text", nullable: false },
   { id: "title", type: "text", nullable: true },
+  { id: "raw_evidence", type: "text", nullable: false, role: "raw_evidence" },
+];
+
+const BETTAFISH_FIELDS: Automation.Field[] = [
+  { id: "entityKey", type: "text", nullable: false, role: "entity_id" },
+  { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" },
+  { id: "availableAt", type: "timestamp", nullable: false },
+  { id: "sourceKey", type: "text", nullable: false },
+  { id: "revision", type: "int", nullable: false },
+  { id: "source", type: "text", nullable: false },
+  { id: "platform", type: "text", nullable: false },
+  { id: "topic", type: "text", nullable: false },
+  { id: "title", type: "text", nullable: true },
+  { id: "canonicalUrl", type: "text", nullable: false },
+  { id: "metric", type: "text", nullable: false },
+  { id: "value", type: "float", nullable: false, role: "metric" },
+  { id: "unit", type: "text", nullable: false },
+  { id: "heatScore", type: "float", nullable: true, role: "metric", unit: "pts" },
+  { id: "controversyScore", type: "float", nullable: true, role: "anomaly_score", unit: "pts" },
+  { id: "viewCount", type: "int", nullable: true },
+  { id: "replyCount", type: "int", nullable: true },
+  { id: "danmakuCount", type: "int", nullable: true },
   { id: "raw_evidence", type: "text", nullable: false, role: "raw_evidence" },
 ];
 
@@ -354,12 +376,280 @@ function buildAiPulse(): PublicTemplateDefinition {
   };
 }
 
+function bettafishRadarIr(): Automation.FlowIR {
+  return Automation.FlowIR.parse({
+    schemaVersion: 1,
+    nodes: [
+      // Layer 0: 3 parallel real live sources
+      {
+        id: "baiduSource",
+        kind: "source_http",
+        title: "百度实时热搜源",
+        config: { connector: "baidu_hot", topic: "baidu", fields: BETTAFISH_FIELDS },
+        inspect: "heatScore",
+      },
+      {
+        id: "biliSource",
+        kind: "source_http",
+        title: "B站全网热门源",
+        config: { connector: "bilibili_hot", topic: "bilibili", fields: BETTAFISH_FIELDS },
+        inspect: "heatScore",
+      },
+      {
+        id: "hnSource",
+        kind: "source_http",
+        title: "HN全球科技热帖源",
+        config: { connector: "hn", topic: "hn", fields: BETTAFISH_FIELDS },
+        inspect: "heatScore",
+      },
+      // Layer 1: 3 parallel clean/filter (+ 2 Side-Taps attached to cleanBaidu & cleanBili)
+      {
+        id: "cleanBaidu",
+        kind: "filter",
+        title: "百度热榜去重降噪",
+        config: {
+          where: { fn: "gte", args: [{ col: "heatScore" }, { lit: 20 }] },
+          near: { score: { col: "heatScore" }, cut: 85, margin: 6 },
+          dedup: { keys: ["canonicalUrl"], orderBy: "eventTime", keep: "last" },
+        },
+        inspect: "heatScore",
+      },
+      {
+        id: "cleanBili",
+        kind: "filter",
+        title: "B站互动密度清洗",
+        config: {
+          where: { fn: "gte", args: [{ col: "heatScore" }, { lit: 20 }] },
+          near: { score: { col: "controversyScore" }, cut: 44, margin: 6 },
+          dedup: { keys: ["canonicalUrl"], orderBy: "eventTime", keep: "last" },
+        },
+        inspect: "controversyScore",
+      },
+      {
+        id: "cleanHn",
+        kind: "filter",
+        title: "HN规范URL去重",
+        config: {
+          where: { fn: "gte", args: [{ col: "value" }, { lit: 0 }] },
+          dedup: { keys: ["canonicalUrl"], orderBy: "eventTime", keep: "last" },
+        },
+        inspect: "heatScore",
+      },
+      // Layer 2: 4 parallel BettaFish × TrendRadar engines
+      {
+        id: "queryEngine",
+        kind: "derive",
+        title: "Query引擎·词元归一化",
+        config: {
+          assign: [
+            {
+              as: { id: "normHeat", type: "float", nullable: true, unit: "pts", role: "metric" },
+              expr: { fn: "coalesce", args: [{ col: "heatScore" }, { col: "value" }] },
+            },
+            {
+              as: { id: "polarIndex", type: "float", nullable: true, unit: "pts", role: "anomaly_score" },
+              expr: { fn: "coalesce", args: [{ col: "controversyScore" }, { lit: 40 }] },
+            },
+          ],
+        },
+        inspect: "normHeat",
+      },
+      {
+        id: "mediaEngine",
+        kind: "derive",
+        title: "Media引擎·弹幕极化烈度",
+        config: {
+          assign: [
+            {
+              as: { id: "normHeat", type: "float", nullable: true, unit: "pts", role: "metric" },
+              expr: { fn: "coalesce", args: [{ col: "heatScore" }, { lit: 50 }] },
+            },
+            {
+              as: { id: "polarIndex", type: "float", nullable: true, unit: "pts", role: "anomaly_score" },
+              expr: {
+                fn: "mul",
+                args: [{ fn: "coalesce", args: [{ col: "controversyScore" }, { lit: 50 }] }, { lit: 1.05 }],
+              },
+            },
+          ],
+        },
+        inspect: "polarIndex",
+      },
+      {
+        id: "insightEngine",
+        kind: "group_agg",
+        title: "Insight引擎·基线突刺倍率",
+        config: {
+          keys: ["topic", "platform"],
+          measures: [
+            { as: "normHeat", fn: "max", col: "heatScore" },
+            { as: "polarIndex", fn: "max", col: "controversyScore" },
+            { as: "viewCount", fn: "sum", col: "viewCount" },
+          ],
+        },
+        inspect: "normHeat",
+      },
+      {
+        id: "trendRanker",
+        kind: "derive",
+        title: "TrendRadar·权重综合热度",
+        config: {
+          assign: [
+            {
+              as: { id: "topic", type: "text", nullable: false },
+              expr: { fn: "coalesce", args: [{ col: "title" }, { col: "topic" }] },
+            },
+            {
+              as: { id: "normHeat", type: "float", nullable: true, unit: "pts", role: "metric" },
+              expr: { fn: "coalesce", args: [{ col: "heatScore" }, { col: "value" }] },
+            },
+            {
+              as: { id: "polarIndex", type: "float", nullable: true, unit: "pts", role: "anomaly_score" },
+              expr: { fn: "coalesce", args: [{ col: "controversyScore" }, { lit: 35 }] },
+            },
+          ],
+        },
+        inspect: "normHeat",
+      },
+      // Layer 3: Forum merge + MiroFish fusion
+      {
+        id: "forumMerge",
+        kind: "group_agg",
+        title: "Forum引擎·多源观点归因",
+        config: {
+          keys: ["topic", "platform"],
+          measures: [
+            { as: "maxHeat", fn: "max", col: "normHeat" },
+            { as: "maxPolar", fn: "max", col: "polarIndex" },
+            { as: "signalCount", fn: "count" },
+            { as: "totalViews", fn: "sum", col: "viewCount" },
+          ],
+        },
+        inspect: "maxHeat",
+      },
+      {
+        id: "miroFusion",
+        kind: "group_agg",
+        title: "MiroFish·爆发势能合分",
+        config: {
+          keys: ["topic"],
+          measures: [
+            { as: "fusionHeat", fn: "max", col: "maxHeat" },
+            { as: "crisisIndex", fn: "max", col: "maxPolar" },
+            { as: "sourceSpread", fn: "sum", col: "signalCount" },
+            { as: "totalViews", fn: "sum", col: "totalViews" },
+            { as: "platform", fn: "last", col: "platform" },
+          ],
+        },
+        inspect: "fusionHeat",
+      },
+      // Layer 4: Dual risk rules
+      {
+        id: "heatBurstRule",
+        kind: "rule_eval",
+        title: "全网热度突刺规则",
+        config: {
+          ruleId: "bettaHeatBurst",
+          entity: ["topic"],
+          time: "eventTime",
+          score: { col: "fusionHeat" },
+          direction: "high",
+          threshold: 86,
+          recover: 70,
+          nearMargin: 6,
+          policy: FAST_POLICY,
+        },
+        inspect: "score",
+      },
+      {
+        id: "crisisPolarRule",
+        kind: "rule_eval",
+        title: "争议极化危机规则",
+        config: {
+          ruleId: "bettaCrisisPolar",
+          entity: ["topic"],
+          time: "eventTime",
+          score: { col: "maxPolar" },
+          direction: "high",
+          threshold: 64,
+          recover: 44,
+          nearMargin: 6,
+          policy: FAST_POLICY,
+        },
+        inspect: "score",
+      },
+      // Layer 5: Crisis dispatch sink
+      {
+        id: "crisisDispatch",
+        kind: "alert_sink",
+        title: "站内舆情危机投递",
+        config: { channel: "inbox" },
+      },
+    ],
+    edges: [
+      { id: "e-baidu-clean", from: "baiduSource", to: "cleanBaidu", port: "out" },
+      { id: "e-bili-clean", from: "biliSource", to: "cleanBili", port: "out" },
+      { id: "e-hn-clean", from: "hnSource", to: "cleanHn", port: "out" },
+      { id: "e-cleanBaidu-query", from: "cleanBaidu", to: "queryEngine", port: "out" },
+      { id: "e-cleanBili-media", from: "cleanBili", to: "mediaEngine", port: "out" },
+      { id: "e-cleanBili-insight", from: "cleanBili", to: "insightEngine", port: "out" },
+      { id: "e-cleanHn-trend", from: "cleanHn", to: "trendRanker", port: "out" },
+      { id: "e-query-forum", from: "queryEngine", to: "forumMerge", port: "out" },
+      { id: "e-media-forum", from: "mediaEngine", to: "forumMerge", port: "out" },
+      { id: "e-insight-forum", from: "insightEngine", to: "forumMerge", port: "out" },
+      { id: "e-trend-forum", from: "trendRanker", to: "forumMerge", port: "out" },
+      { id: "e-forum-miro", from: "forumMerge", to: "miroFusion", port: "out" },
+      { id: "e-miro-heatRule", from: "miroFusion", to: "heatBurstRule", port: "out" },
+      { id: "e-forum-crisisRule", from: "forumMerge", to: "crisisPolarRule", port: "out" },
+      { id: "e-heatRule-sink", from: "heatBurstRule", to: "crisisDispatch", port: "out" },
+      { id: "e-crisisRule-sink", from: "crisisPolarRule", to: "crisisDispatch", port: "out" },
+    ],
+    triggers: [
+      { kind: "manual" },
+      { kind: "cron", utc: "*/15 * * * *", enabled: true },
+    ],
+    taps: [
+      {
+        id: "tapBaiduRaw",
+        nodeId: "cleanBaidu",
+        at: "post_output",
+        columns: ["topic", "platform", "heatScore", "controversyScore", "canonicalUrl"],
+        ttlDays: 7,
+      },
+      {
+        id: "tapBiliRaw",
+        nodeId: "cleanBili",
+        at: "post_output",
+        columns: ["topic", "platform", "heatScore", "controversyScore", "viewCount", "replyCount"],
+        ttlDays: 7,
+      },
+    ],
+    suppressedSentinels: [],
+  });
+}
+
+function buildBettafishRadar(): PublicTemplateDefinition {
+  const ir = bettafishRadarIr();
+  return {
+    slug: "bettafish-radar",
+    packId: "public_bettafish_radar_v1",
+    title: "微舆 × TrendRadar · 15节点全网真舆情",
+    intent: "百度实时热搜 + B站全网热门 + HackerNews 15节点多引擎真实舆情危机监测",
+    description:
+      "复刻 BettaFish 微舆 + TrendRadar 架构：3 路真实活体信源并行采集，2 路 Side-Tap 原文留存，4 引擎（Query/Media/Insight/TrendRadar）分轨打分，经 Forum 归因与 MiroFish 势能合分触发双风控规则。",
+    templateDigest: hashCanonical(ir),
+    ir,
+  };
+}
+
 export const OPENSKY_TEMPLATE = buildOpenSky();
 export const AI_PULSE_TEMPLATE = buildAiPulse();
+export const BETTAFISH_RADAR_TEMPLATE = buildBettafishRadar();
 
 export const PUBLIC_TEMPLATES: Record<PublicTemplateSlug, PublicTemplateDefinition> = {
   opensky: OPENSKY_TEMPLATE,
   "ai-pulse": AI_PULSE_TEMPLATE,
+  "bettafish-radar": BETTAFISH_RADAR_TEMPLATE,
 };
 
 export function publicTemplateBySlug(slug: string): PublicTemplateDefinition | null {
@@ -367,5 +657,5 @@ export function publicTemplateBySlug(slug: string): PublicTemplateDefinition | n
 }
 
 export function isPublicTemplateSlug(slug: string): slug is PublicTemplateSlug {
-  return slug === "opensky" || slug === "ai-pulse";
+  return slug === "opensky" || slug === "ai-pulse" || slug === "bettafish-radar";
 }

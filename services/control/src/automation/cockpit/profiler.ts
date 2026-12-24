@@ -15,6 +15,7 @@ import {
 import { compileForExecution } from "../ir/compiler";
 import {
   datasetKeyForConnector,
+  fetchBettafishLiveDatasets,
   standardizeOpenSky,
   type PublicConnector,
 } from "../connectors/public-feeds";
@@ -349,6 +350,8 @@ function detectDomainHint(
   if (
     connectors.has("hn") ||
     connectors.has("arxiv") ||
+    connectors.has("baidu_hot") ||
+    connectors.has("bilibili_hot") ||
     (roles.has("topic_tag") && roles.has("source_platform")) ||
     (roles.has("topic_tag") && fieldIds.has("canonicalurl"))
   ) {
@@ -427,6 +430,92 @@ function fallbackRecordsForConnector(connector: PublicConnector, asOf: string): 
     }));
   }
 
+  if (connector === "baidu_hot") {
+    const items = [
+      { rank: 1, word: "全网实时热榜联调监测样本", heat: 93, controv: 74, views: 4_850_000 },
+      { rank: 2, word: "多源舆情热度突刺规则回溯", heat: 84, controv: 61, views: 3_120_000 },
+      { rank: 3, word: "跨平台词元归因与危机分级", heat: 76, controv: 49, views: 2_240_000 },
+      { rank: 4, word: "实时热搜榜单波动基线观测", heat: 68, controv: 38, views: 1_560_000 },
+    ];
+    const dataset = datasetKeyForConnector("baidu_hot");
+    return items.map((item, idx) => {
+      const eventTime = new Date(nowMs - idx * 30_000).toISOString();
+      const sourceKey = `baidu:${item.rank}:${item.word.slice(0, 12)}`;
+      const canonicalUrl = `https://www.baidu.com/s?wd=${encodeURIComponent(item.word)}`;
+      const payload = {
+        source: "baidu_hot",
+        platform: "百度热搜",
+        topic: item.word,
+        title: item.word,
+        canonicalUrl,
+        heatScore: item.heat,
+        controversyScore: item.controv,
+        viewCount: item.views,
+        replyCount: Math.round(item.views * 0.004),
+        danmakuCount: 0,
+        raw_evidence: JSON.stringify({ rank: item.rank, word: item.word, url: canonicalUrl }),
+      };
+      const contentHash = hashCanonical({ dataset, sourceKey, heat: item.heat, payload });
+      return {
+        dataset,
+        sourceKey,
+        revision: 1,
+        eventTime,
+        availableAt: asOf,
+        entityKey: sourceKey,
+        metric: "heatScore",
+        value: item.heat,
+        unit: "pts",
+        payload,
+        contentHash,
+        uid: sourceRecordUid(dataset, sourceKey, 1),
+      };
+    });
+  }
+
+  if (connector === "bilibili_hot") {
+    const items = [
+      { bvid: "BV1fallb01", title: "B站高弹幕争议热点离线兜底样本", heat: 89, controv: 78, views: 1_820_000, reply: 9400, danmaku: 4200 },
+      { bvid: "BV1fallb02", title: "科技评测长视频互动密度监测", heat: 81, controv: 56, views: 940_000, reply: 3200, danmaku: 1850 },
+      { bvid: "BV1fallb03", title: "热门分区飙升榜基线观察", heat: 72, controv: 36, views: 520_000, reply: 1100, danmaku: 640 },
+      { bvid: "BV1fallb04", title: "长尾创作互动平稳流样本", heat: 64, controv: 29, views: 310_000, reply: 520, danmaku: 310 },
+    ];
+    const dataset = datasetKeyForConnector("bilibili_hot");
+    return items.map((item, idx) => {
+      const eventTime = new Date(nowMs - idx * 35_000).toISOString();
+      const sourceKey = `bili:${item.bvid}`;
+      const canonicalUrl = `https://www.bilibili.com/video/${item.bvid}`;
+      const payload = {
+        source: "bilibili_hot",
+        platform: "B站热门",
+        topic: item.title,
+        title: item.title,
+        canonicalUrl,
+        heatScore: item.heat,
+        controversyScore: item.controv,
+        viewCount: item.views,
+        replyCount: item.reply,
+        danmakuCount: item.danmaku,
+        raw_evidence: JSON.stringify({ bvid: item.bvid, title: item.title, view: item.views }),
+      };
+      const contentHash = hashCanonical({ dataset, sourceKey, heat: item.heat, payload });
+      return {
+        dataset,
+        sourceKey,
+        revision: 1,
+        eventTime,
+        availableAt: asOf,
+        entityKey: sourceKey,
+        metric: "heatScore",
+        value: item.heat,
+        unit: "pts",
+        payload,
+        contentHash,
+        uid: sourceRecordUid(dataset, sourceKey, 1),
+      };
+    });
+  }
+
   if (connector === "hn") {
     const items = [
       { id: 421001, title: "Show HN: Deterministic Spec Compiler for Operations Dashboards", topic: "ai-systems", score: 184, url: "https://news.ycombinator.com/item?id=421001", offsetMin: 12 },
@@ -440,11 +529,19 @@ function fallbackRecordsForConnector(connector: PublicConnector, asOf: string): 
     return items.map((item) => {
       const eventTime = new Date(nowMs - item.offsetMin * 60_000).toISOString();
       const sourceKey = `hn:${item.id}`;
+      const heatScore = Math.round(Math.min(96, 44 + Math.log10(item.score + 10) * 22) * 100) / 100;
+      const controversyScore = Math.round(Math.min(82, 28 + (item.score % 45)) * 100) / 100;
       const payload = {
         source: "hn",
+        platform: "HackerNews",
         topic: item.topic,
         canonicalUrl: item.url,
         title: item.title,
+        heatScore,
+        controversyScore,
+        viewCount: item.score * 210,
+        replyCount: Math.round(item.score * 0.42),
+        danmakuCount: 0,
         raw_evidence: JSON.stringify({ id: item.id, title: item.title, score: item.score }),
       };
       const contentHash = hashCanonical({ dataset, sourceKey, revision: 1, value: item.score, payload });
@@ -553,6 +650,46 @@ export function buildFallbackDatasetsForIr(
   return datasets;
 }
 
+export function hasBettafishConnectors(ir: Automation.FlowIR): boolean {
+  return ir.nodes.some(
+    (n) =>
+      n.kind === "source_http" &&
+      (n.config.connector === "baidu_hot" || n.config.connector === "bilibili_hot"),
+  );
+}
+
+export async function hydrateLiveBettafishDatasets(
+  ir: Automation.FlowIR,
+  existing: Record<string, DatasetRecord[]> = {},
+  options: { forceRefresh?: boolean } = {},
+): Promise<Record<string, DatasetRecord[]>> {
+  const merged: Record<string, DatasetRecord[]> = {};
+  for (const [k, list] of Object.entries(existing)) merged[k] = [...list];
+  if (!hasBettafishConnectors(ir)) return merged;
+
+  const missingAny = ir.nodes.some(
+    (n) =>
+      n.kind === "source_http" &&
+      (merged[datasetKeyForConnector(n.config.connector)]?.length ?? 0) === 0,
+  );
+  if (!missingAny && !options.forceRefresh) return merged;
+
+  try {
+    const live = await fetchBettafishLiveDatasets({ forceRefresh: options.forceRefresh });
+    for (const [dsKey, recs] of Object.entries(live)) {
+      if ((merged[dsKey]?.length ?? 0) === 0 || options.forceRefresh) {
+        merged[dsKey] = recs.map((r) => ({
+          ...r,
+          uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+        }));
+      }
+    }
+  } catch {
+    /* graceful fallback handled by buildFallbackDatasetsForIr */
+  }
+  return merged;
+}
+
 export async function profileFlowExecution(input: {
   ir: Automation.FlowIR;
   datasets?: Record<string, DatasetRecord[]>;
@@ -561,16 +698,22 @@ export async function profileFlowExecution(input: {
   flowDigest?: string;
   engineResult?: EngineResult;
   allowFallbackSeeds?: boolean;
+  allowLiveFetch?: boolean;
 }): Promise<ProfileExecutionOutput> {
   const ir = input.ir;
   const asOf = input.asOf ?? new Date().toISOString();
   const flowDigest = input.flowDigest ?? hashCanonical(ir);
   const runId = input.runId ?? `cockpit-dry-${flowDigest.slice(0, 12)}`;
 
+  let baseDatasets = { ...(input.datasets ?? {}) };
+  if (input.allowLiveFetch !== false && hasBettafishConnectors(ir)) {
+    baseDatasets = await hydrateLiveBettafishDatasets(ir, baseDatasets);
+  }
+
   const datasets =
     input.allowFallbackSeeds === false
-      ? { ...(input.datasets ?? {}) }
-      : buildFallbackDatasetsForIr(ir, input.datasets ?? {}, asOf);
+      ? baseDatasets
+      : buildFallbackDatasetsForIr(ir, baseDatasets, asOf);
 
   const hasExecutableNodes =
     ir.nodes.length > 0 && !ir.nodes.some((n) => n.kind === "source_sys_events");

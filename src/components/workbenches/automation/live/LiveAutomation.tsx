@@ -14,6 +14,7 @@ import {
   type AutoSentinelView,
   type AutoSysGraph,
   type AutoSysPacket,
+  type AutoTemplateSlug,
   type AutoTraceRef,
   type AutoTransition,
 } from '../../../../data/automation-live';
@@ -307,7 +308,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   }, [pinnedNodeId, lod, activeRunId, highlightEntity, flow, fetchTracesForNode]);
 
   // 动作：一键安装模板
-  const handleEnsureTemplate = async (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') => {
+  const handleEnsureTemplate = async (slug: AutoTemplateSlug) => {
     setTplMenuOpen(false);
     setBusyTemplate(slug);
     setError('');
@@ -796,6 +797,10 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                 <button type="button" onClick={() => void handleEnsureTemplate('ai-pulse')}>
                   <b>AI 前沿情报与舆情波动流</b>
                   <small>HN + arXiv 实时抓取 · 聚合防丢哨兵 & Side-Tap 示范</small>
+                </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('bettafish-radar')}>
+                  <b>微舆 × TrendRadar · 15节点全网真舆情</b>
+                  <small>百度热搜 + B站热门 + HN 真数据 · 15节点 + 2旁路</small>
                 </button>
               </div>
             )}

@@ -171,10 +171,60 @@ const AVIATION_RISK_IR: LayoutFlowIR = {
   taps: [],
 };
 
+/** Exact real BettaFish × TrendRadar 15-backbone-node + 2-Side-Tap topology */
+const BETTAFISH_RADAR_IR: LayoutFlowIR = {
+  nodes: [
+    // Layer 0: 3 parallel real live sources
+    { id: 'baiduSource', kind: 'source_http', title: '百度实时热搜源' },
+    { id: 'biliSource', kind: 'source_http', title: 'B站全网热门源' },
+    { id: 'hnSource', kind: 'source_http', title: 'HN全球科技热帖源' },
+    // Layer 1: 3 parallel clean/filter
+    { id: 'cleanBaidu', kind: 'filter', title: '百度热榜去重降噪' },
+    { id: 'cleanBili', kind: 'filter', title: 'B站互动密度清洗' },
+    { id: 'cleanHn', kind: 'filter', title: 'HN规范URL去重' },
+    // Layer 2: 4 parallel BettaFish × TrendRadar engines
+    { id: 'queryEngine', kind: 'derive', title: 'Query引擎·跨源词元归一化' },
+    { id: 'mediaEngine', kind: 'derive', title: 'Media引擎·弹幕评论极化烈度' },
+    { id: 'insightEngine', kind: 'derive', title: 'Insight引擎·平台基线突刺倍率' },
+    { id: 'trendRanker', kind: 'derive', title: 'TrendRadar·权重综合热度' },
+    // Layer 3: Forum merge
+    { id: 'forumMerge', kind: 'group_agg', title: 'Forum引擎·多源观点碰撞归因' },
+    // Layer 4: MiroFish fusion
+    { id: 'miroFusion', kind: 'derive', title: '爆发势能与争议合分' },
+    // Layer 5: Dual risk rules
+    { id: 'heatBurstRule', kind: 'rule_eval', title: '全网热度突刺规则' },
+    { id: 'crisisPolarRule', kind: 'rule_eval', title: '争议极化危机规则' },
+    // Layer 6: Sink
+    { id: 'crisisDispatch', kind: 'alert_sink', title: '站内舆情危机投递' },
+  ],
+  edges: [
+    { id: 'e-baidu-clean', from: 'baiduSource', to: 'cleanBaidu', port: 'out' },
+    { id: 'e-bili-clean', from: 'biliSource', to: 'cleanBili', port: 'out' },
+    { id: 'e-hn-clean', from: 'hnSource', to: 'cleanHn', port: 'out' },
+    { id: 'e-cleanBaidu-query', from: 'cleanBaidu', to: 'queryEngine', port: 'out' },
+    { id: 'e-cleanBili-media', from: 'cleanBili', to: 'mediaEngine', port: 'out' },
+    { id: 'e-cleanBili-insight', from: 'cleanBili', to: 'insightEngine', port: 'out' },
+    { id: 'e-cleanHn-trend', from: 'cleanHn', to: 'trendRanker', port: 'out' },
+    { id: 'e-query-forum', from: 'queryEngine', to: 'forumMerge', port: 'out' },
+    { id: 'e-media-forum', from: 'mediaEngine', to: 'forumMerge', port: 'out' },
+    { id: 'e-insight-forum', from: 'insightEngine', to: 'forumMerge', port: 'out' },
+    { id: 'e-trend-forum', from: 'trendRanker', to: 'forumMerge', port: 'out' },
+    { id: 'e-forum-miro', from: 'forumMerge', to: 'miroFusion', port: 'out' },
+    { id: 'e-miro-heatRule', from: 'miroFusion', to: 'heatBurstRule', port: 'out' },
+    { id: 'e-forum-crisisRule', from: 'forumMerge', to: 'crisisPolarRule', port: 'out' },
+    { id: 'e-heatRule-sink', from: 'heatBurstRule', to: 'crisisDispatch', port: 'out' },
+    { id: 'e-crisisRule-sink', from: 'crisisPolarRule', to: 'crisisDispatch', port: 'out' },
+  ],
+  taps: [
+    { id: 'tapBaiduRaw', nodeId: 'cleanBaidu', at: 'post_output', columns: ['topic', 'platform'] },
+    { id: 'tapBiliRaw', nodeId: 'cleanBili', at: 'post_output', columns: ['topic', 'danmakuCount'] },
+  ],
+};
+
 // ── Shared Strict Invariant Checker ─────────────────────────────────────────
 
 function assertLayoutInvariants(layout: SerpentineLayoutResult, label: string): void {
-  const { cavity, nodeList, pipes } = layout;
+  const { cavity, nodeList, pipes, viewport } = layout;
 
   // 1. Cavity is strictly positive and centered inside viewport
   expect(cavity.w, `${label}: cavity width`).toBeGreaterThan(100);
@@ -182,9 +232,13 @@ function assertLayoutInvariants(layout: SerpentineLayoutResult, label: string): 
   expect(cavity.x, `${label}: cavity x`).toBeGreaterThan(0);
   expect(cavity.y, `${label}: cavity y`).toBeGreaterThan(0);
 
-  // 2. Zero node-box overlap with cavity (backbone nodes strictly outside cavity.keepOut too)
+  // 2. Zero node-box overlap with cavity + strictly within viewport bounds
   for (const n of nodeList) {
     const box = { x: n.x, y: n.y, w: n.w, h: n.h };
+    expect(n.x, `${label}: node ${n.nodeId} left bound`).toBeGreaterThanOrEqual(0);
+    expect(n.y, `${label}: node ${n.nodeId} top bound`).toBeGreaterThanOrEqual(0);
+    expect(n.x + n.w, `${label}: node ${n.nodeId} right bound`).toBeLessThanOrEqual(viewport.width + 0.01);
+    expect(n.y + n.h, `${label}: node ${n.nodeId} bottom bound`).toBeLessThanOrEqual(viewport.height + 0.01);
     expect(
       rectsOverlap(box, cavity, -0.01),
       `${label}: node ${n.nodeId} overlaps cavity`,
@@ -589,6 +643,72 @@ describe('computeSerpentineLayout', () => {
     // Surviving nodes stay in their previous bands
     for (const orig of OPENSKY_IR.nodes) {
       expect(next.nodes[orig.id].band).toBe(prev.nodes[orig.id].band);
+    }
+  });
+
+  it('handles 15-backbone-node + 2-Side-Tap bettafish-radar DAG cleanly at 1144x588 and 1060x540', () => {
+    const denseViewports: LayoutViewport[] = [
+      { width: 1144, height: 588 },
+      { width: 1060, height: 540 },
+    ];
+
+    for (const vp of denseViewports) {
+      const pref: CavityPreference = { aspectRatio: 'square', density: 'war_room' };
+      const withTaps = computeSerpentineLayout(BETTAFISH_RADAR_IR, vp, pref);
+      const withoutTaps = computeSerpentineLayout({ ...BETTAFISH_RADAR_IR, taps: [] }, vp, pref);
+
+      // 15 backbone + 2 Side-Tap virtual nodes = 17 rendered boxes
+      expect(withTaps.nodeList).toHaveLength(17);
+      expect(withoutTaps.nodeList).toHaveLength(15);
+      expect(withTaps.shape).toBe('full_loop');
+
+      // 0 pairwise node overlaps (including Side-Taps), 0 cavity overlaps, strictly within viewport
+      assertLayoutInvariants(withTaps, `bettafish-17@${vp.width}x${vp.height}`);
+      assertLayoutInvariants(withoutTaps, `bettafish-15@${vp.width}x${vp.height}`);
+
+      // Verify clean topological stepOrder 1..15 on all backbone nodes & strictly increasing along edges
+      const backboneBoxes = withTaps.nodeList.filter((n) => !n.isSideTap);
+      expect(backboneBoxes.map((n) => n.stepOrder)).toEqual(
+        Array.from({ length: 15 }, (_, i) => i + 1),
+      );
+      for (const edge of BETTAFISH_RADAR_IR.edges) {
+        expect(withTaps.nodes[edge.from].stepOrder).toBeLessThan(withTaps.nodes[edge.to].stepOrder);
+      }
+
+      // Verify readable node heights (>= 50px) and clean cavity proportions
+      for (const n of backboneBoxes) {
+        expect(n.h, `${n.nodeId} height@${vp.width}x${vp.height}`).toBeGreaterThanOrEqual(50);
+        expect(n.w, `${n.nodeId} width@${vp.width}x${vp.height}`).toBeGreaterThanOrEqual(136);
+      }
+
+      // Verify literally 0px backbone displacement when adding/removing the 2 Side-Taps
+      expect(withTaps.backboneSignature).toBe(withoutTaps.backboneSignature);
+      for (const n of BETTAFISH_RADAR_IR.nodes) {
+        const a = withoutTaps.nodes[n.id];
+        const b = withTaps.nodes[n.id];
+        expect(b.x - a.x).toBe(0);
+        expect(b.y - a.y).toBe(0);
+        expect(b.w - a.w).toBe(0);
+        expect(b.h - a.h).toBe(0);
+        expect(b.band).toBe(a.band);
+      }
+
+      // Verify both Side-Taps and their synthetic side_tap pipes exist with valid LUTs
+      expect(withTaps.nodes['tap:tapBaiduRaw']?.isSideTap).toBe(true);
+      expect(withTaps.nodes['tap:tapBiliRaw']?.isSideTap).toBe(true);
+      expect(withTaps.edges['tap-edge:tapBaiduRaw']?.track).toBe('side_tap');
+      expect(withTaps.edges['tap-edge:tapBiliRaw']?.track).toBe('side_tap');
+
+      for (const p of withTaps.pipes) {
+        assertLutAccuracyAndUniformity(
+          p.lutXY,
+          p.lutAngle,
+          p.totalLength,
+          p.waypoints[0],
+          p.waypoints[p.waypoints.length - 1],
+          `bettafish@${vp.width}x${vp.height} pipe ${p.id}`,
+        );
+      }
     }
   });
 

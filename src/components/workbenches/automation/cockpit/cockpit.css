@@ -67,7 +67,7 @@
   display: grid;
   gap: 2px;
   line-height: 1;
-  max-width: 112px;
+  max-width: 98px;
 }
 
 .cp-brand-title b {
@@ -114,10 +114,10 @@
 }
 
 .cp-chrome-slot .wb-crumb-file {
-  max-width: 184px;
-  padding: 0 7px !important;
-  gap: 5px !important;
-  font-size: 11px !important;
+  max-width: 152px;
+  padding: 0 6px !important;
+  gap: 4px !important;
+  font-size: 10.5px !important;
   overflow: hidden;
 }
 
@@ -188,12 +188,12 @@
 
 .cp-seg button {
   height: 24px;
-  padding: 0 5.5px;
+  padding: 0 5px;
   border: 0;
   border-right: 1px solid var(--ck-border-subtle);
   background: transparent;
   color: var(--ck-ink-muted);
-  font: 600 9.5px/1 var(--ck-font-ui);
+  font: 600 9px/1 var(--ck-font-ui);
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms, color 120ms;
@@ -228,11 +228,11 @@
 
 .cp-btn {
   height: 24px;
-  padding: 0 6.5px;
+  padding: 0 5.5px;
   border: 1px solid var(--ck-border-strong);
   background: var(--ck-bg-panel);
   color: var(--ck-ink-primary);
-  font: 600 9.5px/1 var(--ck-font-mono);
+  font: 600 9px/1 var(--ck-font-mono);
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -1144,6 +1144,48 @@
   padding: 3px 6px;
   gap: 2px;
   overflow: hidden;
+}
+
+.cp-flow-node[data-compact='true'] {
+  padding: 2.5px 5px;
+  gap: 1.5px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-no {
+  padding: 1px 3.5px;
+  font-size: 7.5px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-title {
+  font-size: 9px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-hero {
+  font-size: 12.5px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-xray-strip {
+  padding: 1.5px 4px;
+  font-size: 7.8px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-bars {
+  height: 5px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-expr {
+  font-size: 7px;
+  padding: 0.5px 3px;
+}
+.cp-flow-node[data-compact='true'] .cp-node-kv-row {
+  font-size: 6.8px;
+}
+
+.cp-flow-node[data-micro-tap='true'] {
+  padding: 2px 4.5px;
+  gap: 1px;
+}
+.cp-micro-tap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  font: 600 7.2px/1 var(--ck-font-mono);
+  min-width: 0;
 }
 
 .cp-flow-node[data-tap='true'] {

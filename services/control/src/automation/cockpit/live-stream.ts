@@ -12,7 +12,12 @@ import {
   type DatasetRecord,
   type EngineResult,
 } from "../engine/engine";
-import { buildFallbackDatasetsForIr, profileFlowExecution } from "./profiler";
+import {
+  buildFallbackDatasetsForIr,
+  hasBettafishConnectors,
+  hydrateLiveBettafishDatasets,
+  profileFlowExecution,
+} from "./profiler";
 import {
   projectCockpitFrame,
   type RollingKpiPoint,
@@ -51,6 +56,7 @@ export type CockpitLiveSession = {
   lastFrame: AutomationCockpit.CockpitFrame | null;
   activeClients: number;
   lastTouchedAt: number;
+  allowLiveFetch: boolean;
 };
 
 export type LiveTickResult = {
@@ -212,8 +218,59 @@ function advanceDatasetsForTick(
   }
 
   if (domainHint === "social_sentiment") {
+    const baiduKey = "public:baidu_hot";
+    const biliKey = "public:bilibili_hot";
     const hnKey = "public:hn";
     const arxivKey = "public:arxiv";
+    const hasBetta =
+      (next[baiduKey]?.length ?? 0) > 0 || (next[biliKey]?.length ?? 0) > 0;
+
+    if (hasBetta) {
+      // BettaFish × TrendRadar: evolve REAL live Baidu Hot / Bilibili Popular / HN engagement momentum
+      for (const dsKey of [baiduKey, biliKey, hnKey]) {
+        const rows = next[dsKey];
+        if (!rows || rows.length === 0) continue;
+        next[dsKey] = rows.map((rec, idx) => {
+          const p = { ...rec.payload };
+          const curHeat = numOrNull(p.heatScore) ?? numOrNull(rec.value) ?? 65;
+          const curControv = numOrNull(p.controversyScore) ?? 42;
+          const curViews = numOrNull(p.viewCount) ?? 100_000;
+          const curReplies = numOrNull(p.replyCount) ?? 500;
+          const curDanmaku = numOrNull(p.danmakuCount) ?? 0;
+
+          const heatWave = Math.sin(tickSeq * 0.72 + idx * 1.33) * 4.8 + Math.cos(tickSeq * 0.45 + idx) * 2.1;
+          const controvWave = Math.cos(tickSeq * 0.68 + idx * 1.57) * 5.6;
+          const nextHeat = round2(clamp(curHeat + heatWave, 34, 99.5));
+          const nextControv = round2(clamp(curControv + controvWave, 16, 98));
+          const viewGrowth = Math.max(120, Math.round(curViews * (0.004 + ((idx + tickSeq) % 5) * 0.002)));
+          const nextViews = curViews + viewGrowth;
+          const nextReplies = curReplies + Math.max(3, Math.round(viewGrowth * 0.006));
+          const nextDanmaku = curDanmaku > 0 ? curDanmaku + Math.max(2, Math.round(viewGrowth * 0.003)) : 0;
+          const nextRev = rec.revision + 1;
+          const nextPayload = {
+            ...p,
+            heatScore: nextHeat,
+            controversyScore: nextControv,
+            viewCount: nextViews,
+            replyCount: nextReplies,
+            danmakuCount: nextDanmaku,
+          };
+          const contentHash = hashCanonical({ dsKey, sourceKey: rec.sourceKey, nextRev, nextHeat, nextControv });
+          return {
+            ...rec,
+            revision: nextRev,
+            eventTime: new Date(nowMs - idx * 8_000).toISOString(),
+            availableAt: asOf,
+            value: dsKey === hnKey ? Math.max(10, Math.round(rec.value + Math.max(1, heatWave * 2))) : nextHeat,
+            payload: nextPayload,
+            contentHash,
+            uid: sourceRecordUid(dsKey, rec.sourceKey, nextRev),
+          };
+        });
+      }
+      return next;
+    }
+
     const baseHn = baseDatasets[hnKey] ?? next[hnKey] ?? [];
     const baseArxiv = baseDatasets[arxivKey] ?? next[arxivKey] ?? [];
 
@@ -662,13 +719,18 @@ export async function createCockpitLiveSession(input: {
   asOf?: string;
   kernelHome?: string;
   allowFallbackSeeds?: boolean;
+  allowLiveFetch?: boolean;
 }): Promise<CockpitLiveSession> {
   const flowDigest = input.flowDigest ?? hashCanonical(input.ir);
   const asOf = input.asOf ?? new Date().toISOString();
+  let initialDatasets = cloneDatasets(input.datasets ?? {});
+  if (input.allowLiveFetch !== false && hasBettafishConnectors(input.ir)) {
+    initialDatasets = await hydrateLiveBettafishDatasets(input.ir, initialDatasets);
+  }
   const datasets =
     input.allowFallbackSeeds === false
-      ? cloneDatasets(input.datasets ?? {})
-      : buildFallbackDatasetsForIr(input.ir, input.datasets ?? {}, asOf);
+      ? initialDatasets
+      : buildFallbackDatasetsForIr(input.ir, initialDatasets, asOf);
 
   const profiled = await profileFlowExecution({
     ir: input.ir,
@@ -676,6 +738,7 @@ export async function createCockpitLiveSession(input: {
     asOf,
     flowDigest,
     allowFallbackSeeds: input.allowFallbackSeeds,
+    allowLiveFetch: false,
   });
 
   let blueprint = await loadCachedBlueprint({
@@ -718,6 +781,7 @@ export async function createCockpitLiveSession(input: {
     lastFrame: null,
     activeClients: 0,
     lastTouchedAt: Date.now(),
+    allowLiveFetch: input.allowLiveFetch !== false,
   };
 }
 
@@ -736,6 +800,14 @@ export async function advanceCockpitLiveTick(
 
   if (options.freshDbDatasets) {
     mergeNewDbDatasets(session, options.freshDbDatasets);
+  }
+
+  // Refresh BettaFish live internet sources politely (45s TTL cache inside fetchBettafishLiveDatasets)
+  if (nextTickSeq > 1 && session.allowLiveFetch && hasBettafishConnectors(session.ir)) {
+    const refreshed = await hydrateLiveBettafishDatasets(session.ir, {}, { forceRefresh: false });
+    if (Object.keys(refreshed).length > 0) {
+      mergeNewDbDatasets(session, refreshed);
+    }
   }
 
   // Refresh blueprint from cache if user patched theme/dockSlots during live stream

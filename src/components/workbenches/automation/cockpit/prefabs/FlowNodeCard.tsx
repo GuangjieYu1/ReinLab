@@ -142,6 +142,9 @@ const FlowNodeCard = memo(function FlowNodeCard({
 
   const inRows = nodeFrame?.inRows ?? 0;
   const outRows = nodeFrame?.outRows ?? 0;
+  const isCompact = height <= 62;
+  const isUltraCompact = height <= 56;
+  const isMicroTap = isSideTap && height <= 44;
   const progressPct =
     typeof entityValue?.progress === 'number'
       ? Math.round(Math.max(0, Math.min(1, entityValue.progress)) * 100)
@@ -157,6 +160,8 @@ const FlowNodeCard = memo(function FlowNodeCard({
       active={selected || isHovered}
       className="cp-flow-node"
       data-lod={lod}
+      data-compact={isCompact ? 'true' : undefined}
+      data-micro-tap={isMicroTap ? 'true' : undefined}
       data-tap={isSideTap ? 'true' : undefined}
       data-node-id={nodeId}
       style={{
@@ -196,81 +201,97 @@ const FlowNodeCard = memo(function FlowNodeCard({
         <span className="cp-node-lamp" data-tone={healthTone} title={`Health: ${nodeFrame?.health ?? 'idle'}`} />
       </div>
 
-      {/* LOD 1: OVERVIEW (远景) */}
-      {lod === 'overview' && (
-        <div className="cp-node-overview">
-          <strong className="cp-node-hero cp-tabular">
-            {isSideTap ? tapLabel || nodeFrame?.heroValue || 'ARCHIVE' : nodeFrame?.heroValue || '—'}
-          </strong>
-          <span className="cp-node-kind-pill">{kindTag}</span>
+      {/* Micro Side-Tap vault (e.g. 104x36px in 15+ node war_room layout) */}
+      {isMicroTap ? (
+        <div className="cp-micro-tap-row">
+          <span className="cp-node-xray-key" title={tapLabel || title}>
+            {tapLabel || 'VAULT'}
+          </span>
+          <em className="cp-node-xray-badge" data-status="ok">
+            TAP
+          </em>
         </div>
-      )}
-
-      {/* LOD 2: XRAY (中景 · 默认) */}
-      {lod === 'xray' && (
-        <div className="cp-node-xray-body">
-          <div
-            key={pulseKey}
-            className="cp-node-xray-strip"
-            data-status={entityValue?.status ?? 'ok'}
-            data-pulsed={pulseKey > 0 ? 'true' : undefined}
-          >
-            <span className="cp-node-xray-key" title={selectedEntityLabel ?? selectedEntityKey ?? undefined}>
-              {isSideTap
-                ? tapLabel || 'SIDE-TAP VAULT'
-                : selectedEntityLabel
-                  ? selectedEntityLabel.slice(0, 14)
-                  : nodeFrame?.heroSub || 'FLOW'}
-            </span>
-            <b className="cp-node-xray-val cp-tabular">
-              {entityValue ? entityValue.display : nodeFrame?.heroValue || '—'}
-            </b>
-            {entityValue && (
-              <em className="cp-node-xray-badge" data-status={entityValue.status}>
-                {statusBadgeLabel(entityValue.status)}
-              </em>
-            )}
-          </div>
-
-          <div className="cp-node-meta-row">
-            <MiniSparkline values={nodeFrame?.sparkline ?? []} />
-            <span className="cp-node-rows cp-tabular">
-              {isSideTap ? 'BYPASS' : `${inRows}→${outRows}`}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* LOD 3: INTERNALS (近景) — compact zero-clipping layout inside box.h */}
-      {lod === 'internals' && (
-        <div className="cp-node-internals">
-          {nodeFrame?.internals.exprPreview ? (
-            <code className="cp-node-expr" title={nodeFrame.internals.exprPreview}>
-              {nodeFrame.internals.exprPreview}
-            </code>
-          ) : (
-            <p className="cp-node-summary" title={nodeFrame?.internals.summary || nodeSpec?.inspect || title}>
-              {nodeFrame?.internals.summary || nodeSpec?.inspect || title}
-            </p>
-          )}
-          {nodeFrame && nodeFrame.internals.sampleKv.length > 0 ? (
-            <div className="cp-node-kv">
-              {nodeFrame.internals.sampleKv.slice(0, 2).map((pair, idx) => (
-                <div key={`${pair.k}-${idx}`} className="cp-node-kv-row" title={`${pair.k}: ${pair.v}`}>
-                  <span>{pair.k}</span>
-                  <b className="cp-tabular">{pair.v}</b>
-                </div>
-              ))}
+      ) : (
+        <>
+          {/* LOD 1: OVERVIEW (远景) */}
+          {lod === 'overview' && (
+            <div className="cp-node-overview">
+              <strong className="cp-node-hero cp-tabular">
+                {isSideTap ? tapLabel || nodeFrame?.heroValue || 'ARCHIVE' : nodeFrame?.heroValue || '—'}
+              </strong>
+              <span className="cp-node-kind-pill">{kindTag}</span>
             </div>
-          ) : (
-            <div className="cp-node-kv">
-              <div className="cp-node-kv-row">
-                <span>ROWS</span>
-                <b className="cp-tabular">{inRows}→{outRows}</b>
+          )}
+
+          {/* LOD 2: XRAY (中景 · 默认) */}
+          {lod === 'xray' && (
+            <div className="cp-node-xray-body">
+              <div
+                key={pulseKey}
+                className="cp-node-xray-strip"
+                data-status={entityValue?.status ?? 'ok'}
+                data-pulsed={pulseKey > 0 ? 'true' : undefined}
+              >
+                <span className="cp-node-xray-key" title={selectedEntityLabel ?? selectedEntityKey ?? undefined}>
+                  {isSideTap
+                    ? tapLabel || 'SIDE-TAP VAULT'
+                    : selectedEntityLabel
+                      ? selectedEntityLabel.slice(0, 14)
+                      : nodeFrame?.heroSub || 'FLOW'}
+                </span>
+                <b className="cp-node-xray-val cp-tabular">
+                  {entityValue ? entityValue.display : nodeFrame?.heroValue || '—'}
+                </b>
+                {entityValue && (
+                  <em className="cp-node-xray-badge" data-status={entityValue.status}>
+                    {statusBadgeLabel(entityValue.status)}
+                  </em>
+                )}
               </div>
+
+              {!isUltraCompact && (
+                <div className="cp-node-meta-row">
+                  <MiniSparkline values={nodeFrame?.sparkline ?? []} />
+                  <span className="cp-node-rows cp-tabular">
+                    {isSideTap ? 'BYPASS' : `${inRows}→${outRows}`}
+                  </span>
+                </div>
+              )}
             </div>
           )}
-        </div>
+
+          {/* LOD 3: INTERNALS (近景) — compact zero-clipping layout inside box.h */}
+          {lod === 'internals' && (
+            <div className="cp-node-internals">
+              {nodeFrame?.internals.exprPreview ? (
+                <code className="cp-node-expr" title={nodeFrame.internals.exprPreview}>
+                  {nodeFrame.internals.exprPreview}
+                </code>
+              ) : (
+                <p className="cp-node-summary" title={nodeFrame?.internals.summary || nodeSpec?.inspect || title}>
+                  {nodeFrame?.internals.summary || nodeSpec?.inspect || title}
+                </p>
+              )}
+              {!isSideTap && nodeFrame && nodeFrame.internals.sampleKv.length > 0 ? (
+                <div className="cp-node-kv">
+                  {nodeFrame.internals.sampleKv.slice(0, isCompact ? 1 : 2).map((pair, idx) => (
+                    <div key={`${pair.k}-${idx}`} className="cp-node-kv-row" title={`${pair.k}: ${pair.v}`}>
+                      <span>{pair.k}</span>
+                      <b className="cp-tabular">{pair.v}</b>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="cp-node-kv">
+                  <div className="cp-node-kv-row">
+                    <span>{isSideTap ? 'VAULT' : 'ROWS'}</span>
+                    <b className="cp-tabular">{isSideTap ? tapLabel || 'BYPASS' : `${inRows}→${outRows}`}</b>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </>
       )}
     </CockpitFrame>
   );

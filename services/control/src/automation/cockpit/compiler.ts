@@ -126,11 +126,18 @@ function pickPrimaryEntityNode(
 
   if (profile.detectedDomainHint === "social_sentiment") {
     // Prefer rule_eval or group_agg keyed by topic so X-Ray aligns across all multi-source nodes
-    const topicRule = profiles.find(
-      (p) =>
-        (p.kind === "rule_eval" || p.kind === "group_agg") &&
-        p.columns.some((c) => c.semanticRole === "topic_tag"),
-    );
+    const topicRule =
+      profiles.find(
+        (p) =>
+          p.kind === "rule_eval" &&
+          p.columns.some((c) => c.semanticRole === "topic_tag") &&
+          p.columns.some((c) => c.fieldId === "fusionHeat" || c.fieldId === "postCount"),
+      ) ??
+      profiles.find(
+        (p) =>
+          (p.kind === "rule_eval" || p.kind === "group_agg") &&
+          p.columns.some((c) => c.semanticRole === "topic_tag"),
+      );
     if (topicRule) {
       const keyCol = findColByRole(topicRule, ["topic_tag", "entity_id"]) ?? topicRule.columns[0]!;
       return { node: topicRule, keyCol };
@@ -241,6 +248,17 @@ function labelForField(fieldId: string): string {
     trueTrack: "航向",
     rapidDescent: "急降",
     topic: "主题",
+    platform: "平台",
+    fusionHeat: "势能热度",
+    crisisIndex: "极化危机",
+    sourceSpread: "多源覆盖",
+    totalViews: "声量/播放",
+    heatScore: "热度分",
+    controversyScore: "争议度",
+    normHeat: "归一热度",
+    polarIndex: "极化指数",
+    maxHeat: "峰值热度",
+    maxPolar: "峰值极化",
     postCount: "热度帖数",
     uniqueUrls: "独立信源",
     meanValue: "均值评分",
@@ -289,9 +307,10 @@ function buildEntityTable(
     addCol(findColByName(primaryNode, ["descentRateMps", "verticalRate"]));
     addCol(findColByName(primaryNode, ["trueTrack"]));
   } else if (profile.detectedDomainHint === "social_sentiment") {
-    addCol(findColByName(primaryNode, ["postCount", "score", "value"]));
-    addCol(findColByName(primaryNode, ["uniqueUrls"]));
-    addCol(findColByName(primaryNode, ["meanValue"]));
+    addCol(findColByName(primaryNode, ["platform"]));
+    addCol(findColByName(primaryNode, ["fusionHeat", "postCount", "score", "value"]));
+    addCol(findColByName(primaryNode, ["crisisIndex", "uniqueUrls"]));
+    addCol(findColByName(primaryNode, ["totalViews", "meanValue"]));
     addCol(findColByName(primaryNode, ["rule_state", "source"]));
   } else if (profile.detectedDomainHint === "risk_timeseries") {
     addCol(findColByName(primaryNode, ["route"]));
@@ -330,6 +349,7 @@ function buildEntityTable(
 
   const severityCol =
     findColByName(primaryNode, [
+      "fusionHeat",
       "score",
       "descentRateMps",
       "delay_score",
@@ -751,7 +771,8 @@ export function compileCockpitBlueprint(input: {
   const archetype = options?.preferTheme ?? defaults.archetype;
   const themeDefaults = defaultThemeForArchetype(archetype);
   const polarity = options?.polarity ?? themeDefaults.polarity;
-  const density = options?.density ?? themeDefaults.density;
+  const density =
+    options?.density ?? (ir.nodes.length >= 13 ? "war_room" : themeDefaults.density);
   const motion = options?.motion ?? themeDefaults.motion;
   const accentMood = options?.accentMood;
 
@@ -902,7 +923,7 @@ export function applyBlueprintPatch(input: {
 
 // ── Lightweight in-memory + optional file cache keyed by (accountId, dossierId, flowDigest, version) ──
 
-const BLUEPRINT_CACHE_VERSION = "v2";
+const BLUEPRINT_CACHE_VERSION = "v3";
 const memoryBlueprintCache = new Map<string, AutomationCockpit.CockpitBlueprint>();
 
 function cacheKey(accountId: string, dossierId: string, flowDigest: string): string {

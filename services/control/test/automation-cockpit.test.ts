@@ -3,7 +3,16 @@ import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { Automation, AutomationCockpit } from "@reinlab/contracts";
 import { AVIATION_TEMPLATE_IR } from "../src/automation/templates/aviation-pack";
-import { AI_PULSE_TEMPLATE, OPENSKY_TEMPLATE } from "../src/automation/templates/public-templates";
+import {
+  AI_PULSE_TEMPLATE,
+  BETTAFISH_RADAR_TEMPLATE,
+  OPENSKY_TEMPLATE,
+} from "../src/automation/templates/public-templates";
+import {
+  parseBaiduHotRecords,
+  parseBilibiliHotRecords,
+} from "../src/automation/connectors/public-feeds";
+import { compileForExecution } from "../src/automation/ir/compiler";
 import { derivePalette, wcagContrastRatio } from "../src/automation/cockpit/color-engine";
 import { profileFlowExecution } from "../src/automation/cockpit/profiler";
 import {
@@ -833,5 +842,161 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       expect(r3).not.toBe(r1);
     }
     expect(avT3.frame.popupAlerts!.every((a) => a.severity === "warn")).toBe(true);
+  });
+
+  it("compiles and streams the 15-node + 2 Side-Tap bettafish-radar workflow with real connector parsers", async () => {
+    clearCockpitBlueprintCache();
+    clearCockpitLiveSessions();
+
+    // 1. Validate 15 backbone nodes + 2 Side-Taps & IR execution order
+    expect(BETTAFISH_RADAR_TEMPLATE.ir.nodes).toHaveLength(15);
+    expect(BETTAFISH_RADAR_TEMPLATE.ir.taps).toHaveLength(2);
+    const execOrder = compileForExecution(BETTAFISH_RADAR_TEMPLATE.ir);
+    expect(execOrder).toHaveLength(15);
+
+    // 2. Verify Baidu Hot & Bilibili Popular real JSON payload parsers
+    const nowIso = "2026-12-25T00:55:00.000Z";
+    const baiduParsed = parseBaiduHotRecords(
+      {
+        data: {
+          cards: [
+            {
+              content: [
+                {
+                  content: [
+                    { isTop: true, word: "置顶公告", url: "https://m.baidu.com/s?word=top" },
+                    {
+                      isTop: false,
+                      index: 1,
+                      word: "国内机票价格大跳水",
+                      hotTag: "3",
+                      newHotName: "热",
+                      url: "https://m.baidu.com/s?word=flight",
+                    },
+                    {
+                      isTop: false,
+                      index: 2,
+                      word: "1.6万亿增量市场来了",
+                      hotTag: "0",
+                      url: "https://m.baidu.com/s?word=market",
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      nowIso,
+    );
+    expect(baiduParsed).toHaveLength(2);
+    expect(baiduParsed[0]!.payload.platform).toBe("百度热搜");
+    expect(baiduParsed[0]!.payload.topic).toBe("国内机票价格大跳水");
+    expect(Number(baiduParsed[0]!.payload.heatScore)).toBeGreaterThanOrEqual(85);
+    expect(Number(baiduParsed[0]!.payload.controversyScore)).toBeGreaterThanOrEqual(60);
+
+    const biliParsed = parseBilibiliHotRecords(
+      {
+        data: {
+          list: [
+            {
+              bvid: "BV1cSUDzQEVo",
+              title: "年度动画巡礼高燃名场面",
+              tname: "综合",
+              owner: { name: "特效小哥studio" },
+              stat: { view: 1_104_451, danmaku: 2195, reply: 6394, like: 107_692, share: 26_690 },
+            },
+            {
+              bvid: "BV1lowControv",
+              title: "舒缓自然风景航拍纪录片",
+              tname: "记录",
+              owner: { name: "航拍君" },
+              stat: { view: 420_000, danmaku: 180, reply: 260, like: 18_000, share: 900 },
+            },
+          ],
+        },
+      },
+      nowIso,
+    );
+    expect(biliParsed).toHaveLength(2);
+    expect(biliParsed[0]!.payload.platform).toBe("B站热门");
+    expect(Number(biliParsed[0]!.payload.heatScore)).toBeGreaterThan(75);
+    expect(Number(biliParsed[0]!.payload.controversyScore)).toBeGreaterThan(
+      Number(biliParsed[1]!.payload.controversyScore),
+    );
+
+    // 3. Profile, compile & project with parsed real records (offline-safe via allowLiveFetch: false)
+    const datasets: Record<string, DatasetRecord[]> = {
+      "public:baidu_hot": baiduParsed.map((r) => ({
+        ...r,
+        uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+      })),
+      "public:bilibili_hot": biliParsed.map((r) => ({
+        ...r,
+        uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+      })),
+    };
+
+    const profiled = await profileFlowExecution({
+      ir: BETTAFISH_RADAR_TEMPLATE.ir,
+      datasets,
+      asOf: nowIso,
+      allowLiveFetch: false,
+    });
+    expect(profiled.profile.detectedDomainHint).toBe("social_sentiment");
+    expect(Object.keys(profiled.profile.nodes)).toHaveLength(15);
+
+    const bp = compileCockpitBlueprint({
+      ir: BETTAFISH_RADAR_TEMPLATE.ir,
+      profile: profiled.profile,
+      options: { title: BETTAFISH_RADAR_TEMPLATE.title },
+    });
+    expect(bp.theme.archetype).toBe("editorial");
+    expect(bp.theme.density).toBe("war_room");
+    expect(bp.centerpiece.kind).toBe("FORCE_CONSTELLATION");
+
+    const frame = projectCockpitFrame({
+      ir: BETTAFISH_RADAR_TEMPLATE.ir,
+      profile: profiled.profile,
+      blueprint: bp,
+      engineResult: profiled.engineResult,
+      asOf: nowIso,
+      runId: profiled.runId,
+    });
+    expect(Object.keys(frame.nodeFrames)).toHaveLength(15);
+    expect(frame.entities.some((e) => e.label === "国内机票价格大跳水")).toBe(true);
+    expect(frame.entities.some((e) => e.label === "年度动画巡礼高燃名场面")).toBe(true);
+    expect(frame.tickerBadge).toBe("WIRE LIVE");
+    expect((frame.tickerItems ?? []).length).toBeGreaterThanOrEqual(8);
+    expect(frame.centerpieceData.kind).toBe("FORCE_CONSTELLATION");
+    if (frame.centerpieceData.kind === "FORCE_CONSTELLATION") {
+      expect(frame.centerpieceData.data.centerNode.label).toBe("微舆 × TrendRadar");
+      expect(frame.centerpieceData.data.satellites.some((s) => s.platform === "百度热搜")).toBe(true);
+      expect(frame.centerpieceData.data.satellites.some((s) => s.platform === "B站热门")).toBe(true);
+    }
+
+    // 4. Advance 3 live SSE ticks cleanly
+    const session = await createCockpitLiveSession({
+      accountId: "acc-betta",
+      dossierId: "dos-betta",
+      title: BETTAFISH_RADAR_TEMPLATE.title,
+      ir: BETTAFISH_RADAR_TEMPLATE.ir,
+      datasets,
+      asOf: nowIso,
+      allowLiveFetch: false,
+    });
+    const t1 = await advanceCockpitLiveTick(session, { asOf: nowIso });
+    await advanceCockpitLiveTick(session, { asOf: "2026-12-25T00:55:03.000Z" });
+    const t3 = await advanceCockpitLiveTick(session, { asOf: "2026-12-25T00:55:06.000Z" });
+    expect(t3.tickSeq).toBe(3);
+    expect(Object.keys(t3.frame.nodeFrames)).toHaveLength(15);
+    if (
+      t1.frame.centerpieceData.kind === "FORCE_CONSTELLATION" &&
+      t3.frame.centerpieceData.kind === "FORCE_CONSTELLATION"
+    ) {
+      const s1 = t1.frame.centerpieceData.data.satellites.map((s) => `${s.id}:${s.weight}`).join(",");
+      const s3 = t3.frame.centerpieceData.data.satellites.map((s) => `${s.id}:${s.weight}`).join(",");
+      expect(s3).not.toBe(s1);
+    }
   });
 });

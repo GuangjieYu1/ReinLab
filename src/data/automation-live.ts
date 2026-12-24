@@ -439,11 +439,13 @@ const get = (path: string) => request('GET', path);
 const post = (path: string, body: unknown, key?: string) => request('POST', path, body, key);
 const patch = (path: string, body: unknown, key?: string) => request('PATCH', path, body, key);
 
+export type AutoTemplateSlug = 'aviation-risk' | 'opensky' | 'ai-pulse' | 'bettafish-radar';
+
 export const autoApi = {
   createFlow: (body: { title?: string; existingDossierId?: string }) =>
     post('/v1/automation/flows', body) as Promise<{ dossierId: string; rev: number; hash: string }>,
 
-  ensureTemplate: (slug: 'aviation-risk' | 'opensky' | 'ai-pulse') =>
+  ensureTemplate: (slug: AutoTemplateSlug) =>
     post(`/v1/automation/templates/${encodeURIComponent(slug)}/ensure`, {}) as Promise<
       AutoJob | { dossierId: string; version: number; jobId?: string }
     >,

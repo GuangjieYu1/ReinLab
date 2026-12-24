@@ -8,7 +8,13 @@
  */
 import { canonicalJson, hashCanonical } from "../common";
 
-export const PUBLIC_CONNECTORS = ["opensky", "hn", "arxiv"] as const;
+export const PUBLIC_CONNECTORS = [
+  "opensky",
+  "hn",
+  "arxiv",
+  "baidu_hot",
+  "bilibili_hot",
+] as const;
 export type PublicConnector = (typeof PUBLIC_CONNECTORS)[number];
 export type PublicFetchStatus = "ok" | "stale" | "partial" | "failed";
 
@@ -16,6 +22,8 @@ export const PUBLIC_FEED_HOSTS: Record<PublicConnector, string> = {
   opensky: "opensky-network.org",
   hn: "hacker-news.firebaseio.com",
   arxiv: "export.arxiv.org",
+  baidu_hot: "top.baidu.com",
+  bilibili_hot: "api.bilibili.com",
 };
 
 export const OPENSKY_BBOX = {
@@ -27,9 +35,14 @@ export const OPENSKY_BBOX = {
 export const OPENSKY_URL =
   `https://opensky-network.org/api/states/all?lamin=${OPENSKY_BBOX.lamin}&lomin=${OPENSKY_BBOX.lomin}&lamax=${OPENSKY_BBOX.lamax}&lomax=${OPENSKY_BBOX.lomax}`;
 export const HN_NEWSTORIES_URL = "https://hacker-news.firebaseio.com/v0/newstories.json";
+export const HN_TOPSTORIES_URL = "https://hacker-news.firebaseio.com/v0/topstories.json";
 export const HN_ITEM_URL_PREFIX = "https://hacker-news.firebaseio.com/v0/item/";
 export const ARXIV_URL =
   "https://export.arxiv.org/api/query?search_query=cat:cs.AI+OR+cat:cs.LG&sortBy=submittedDate&sortOrder=descending&max_results=12";
+export const BAIDU_HOT_URL =
+  "https://top.baidu.com/api/board?platform=wise&tab=realtime";
+export const BILIBILI_HOT_URL =
+  "https://api.bilibili.com/x/web-interface/popular?ps=15&pn=1";
 
 export const DEFAULT_TIMEOUT_MS = 8_000;
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -635,8 +648,15 @@ function parseHackerNewsItem(
   const timeSec = finiteOrNull(item.time) ?? Math.floor(Date.parse(fetchedAt) / 1000);
   const eventTime = new Date(timeSec * 1000).toISOString();
   const points = finiteOrNull(item.score) ?? finiteOrNull(item.descendants) ?? 0;
+  const descendants = finiteOrNull(item.descendants) ?? 0;
   const author = typeof item.by === "string" ? item.by : null;
-  const rawEvidence = JSON.stringify({ title, url, points: finiteOrNull(item.score) ?? 0, author }).slice(0, 2000);
+  const heatScore = Math.round(
+    Math.min(99, Math.max(38, 42 + Math.log10(Math.max(1, points + 10)) * 22 + Math.min(12, descendants * 0.12))) * 100,
+  ) / 100;
+  const controversyScore = Math.round(
+    Math.min(96, Math.max(18, 22 + (descendants / Math.max(points, 10)) * 42 + (descendants > 40 ? 18 : 0))) * 100,
+  ) / 100;
+  const rawEvidence = JSON.stringify({ title, url, points: finiteOrNull(item.score) ?? 0, descendants, author }).slice(0, 2000);
   return makeRecord({
     connector: "hn",
     sourceKey: `hn:${id}`,
@@ -648,15 +668,221 @@ function parseHackerNewsItem(
     unit: "points",
     payload: {
       source: "hn",
+      platform: "HackerNews",
       title,
       canonicalUrl: url,
       topic: "hn",
+      heatScore,
+      controversyScore,
+      viewCount: Math.max(100, Math.round(points * 180 + descendants * 65)),
+      replyCount: Math.max(0, Math.round(descendants)),
+      danmakuCount: 0,
       raw_evidence: rawEvidence,
       points: finiteOrNull(item.score),
       author,
       hnId: id,
     },
   });
+}
+
+export function parseBaiduHotRecords(
+  payload: unknown,
+  fetchedAt: string,
+  limit = 12,
+): PublicFeedRecord[] {
+  const root = payload as Record<string, any> | null;
+  const card = root?.data?.cards?.[0];
+  const rawList: unknown[] =
+    (Array.isArray(card?.content?.[0]?.content) ? card.content[0].content : null) ??
+    (Array.isArray(card?.content) ? card.content : []);
+  const out: PublicFeedRecord[] = [];
+  const fetchedMs = Date.parse(fetchedAt) || Date.now();
+  const nonPinned = rawList.filter(
+    (entry) => entry && typeof entry === "object" && (entry as any).isTop !== true,
+  );
+  const items = (nonPinned.length > 0 ? nonPinned : rawList).slice(0, Math.max(1, limit));
+
+  const maxRawScore = Math.max(
+    1,
+    ...items
+      .map((entry) => Number((entry as any)?.hotScore ?? Number.NaN))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  );
+
+  items.forEach((rawEntry, idx) => {
+    if (!rawEntry || typeof rawEntry !== "object") return;
+    const item = rawEntry as Record<string, any>;
+    const word = String(item.word ?? item.query ?? "").trim();
+    if (!word) return;
+    const rank = finiteOrNull(item.index) ?? idx + 1;
+    const desc = typeof item.desc === "string" ? item.desc.trim() : "";
+    const rawScore = Number(item.hotScore ?? Number.NaN);
+    const hotTag = String(item.hotTag ?? "0");
+    const hotName = typeof item.newHotName === "string" ? item.newHotName.trim() : "";
+    const isSurging = hotTag === "3" || hotTag === "1" || /爆|沸|热|新/.test(hotName);
+
+    const heatScore =
+      Number.isFinite(rawScore) && rawScore > 0
+        ? Math.round(Math.min(99, Math.max(40, 48 + (rawScore / maxRawScore) * 50)) * 100) / 100
+        : Math.round(
+            Math.min(99, Math.max(42, 95 - (rank - 1) * 3.6 + (isSurging ? 4.5 : 0))) * 100,
+          ) / 100;
+
+    const urgencyBoost = /[！!？?]|跳水|大跌|大涨|突发|回应|争议|首次|曝光|翻车|崩/.test(word)
+      ? 14
+      : 0;
+    const controversyScore =
+      Math.round(
+        Math.min(
+          96,
+          Math.max(
+            24,
+            34 + (isSurging ? 26 : 0) + urgencyBoost + Math.max(0, 14 - rank * 1.4),
+          ),
+        ) * 100,
+      ) / 100;
+
+    const viewCount =
+      Number.isFinite(rawScore) && rawScore > 0
+        ? Math.round(rawScore)
+        : Math.round(heatScore * 54_000);
+    const replyCount = Math.max(120, Math.round(viewCount * (controversyScore / 9500)));
+    const rawUrl =
+      typeof item.url === "string" && item.url.trim()
+        ? item.url.trim()
+        : `https://www.baidu.com/s?wd=${encodeURIComponent(word)}`;
+    const canonicalUrl = canonicalizeHttpsUrl(rawUrl);
+    const topic = word.slice(0, 32);
+    const eventTime = new Date(fetchedMs - idx * 15_000).toISOString();
+    const rawEvidence = JSON.stringify({
+      rank,
+      word,
+      desc: desc.slice(0, 180),
+      hotTag,
+      hotName,
+      url: canonicalUrl,
+    }).slice(0, 2000);
+
+    out.push(
+      makeRecord({
+        connector: "baidu_hot",
+        sourceKey: `baidu:${rank}:${word.slice(0, 20)}`,
+        eventTime,
+        availableAt: fetchedAt,
+        entityKey: `baidu:${rank}:${word.slice(0, 24)}`,
+        metric: "heatScore",
+        value: heatScore,
+        unit: "pts",
+        payload: {
+          source: "baidu_hot",
+          platform: "百度热搜",
+          topic,
+          title: word,
+          desc,
+          rank,
+          hotTag,
+          hotName,
+          canonicalUrl,
+          heatScore,
+          controversyScore,
+          viewCount,
+          replyCount,
+          danmakuCount: 0,
+          raw_evidence: rawEvidence,
+        },
+      }),
+    );
+  });
+  return out;
+}
+
+export function parseBilibiliHotRecords(
+  payload: unknown,
+  fetchedAt: string,
+  limit = 12,
+): PublicFeedRecord[] {
+  const root = payload as Record<string, any> | null;
+  const rawList: unknown[] = Array.isArray(root?.data?.list) ? root.data.list : [];
+  const out: PublicFeedRecord[] = [];
+  const fetchedMs = Date.parse(fetchedAt) || Date.now();
+
+  rawList.slice(0, Math.max(1, limit)).forEach((rawEntry, idx) => {
+    if (!rawEntry || typeof rawEntry !== "object") return;
+    const item = rawEntry as Record<string, any>;
+    const bvid = String(item.bvid ?? "").trim();
+    const title = String(item.title ?? "").trim();
+    if (!bvid || !title) return;
+    const tname = typeof item.tname === "string" ? item.tname.trim() : "综合";
+    const ownerName = typeof item.owner?.name === "string" ? item.owner.name.trim() : "";
+    const stat = (item.stat && typeof item.stat === "object" ? item.stat : {}) as Record<
+      string,
+      unknown
+    >;
+    const viewCount = Math.max(0, Math.round(finiteOrNull(stat.view) ?? 0));
+    const replyCount = Math.max(0, Math.round(finiteOrNull(stat.reply) ?? 0));
+    const danmakuCount = Math.max(0, Math.round(finiteOrNull(stat.danmaku) ?? 0));
+    const likeCount = Math.max(0, Math.round(finiteOrNull(stat.like) ?? 0));
+    const shareCount = Math.max(0, Math.round(finiteOrNull(stat.share) ?? 0));
+
+    // Real 0-100 heat score from views + likes + shares (balanced 48..96 alongside Baidu Hot)
+    const viewNorm = Math.log10(Math.max(100, viewCount)) - 2; // 10k->2, 100k->3, 1M->4, 10M->5
+    const likeRatio = likeCount / Math.max(viewCount, 1);
+    const heatScore =
+      Math.round(
+        Math.min(
+          96,
+          Math.max(44, 34 + viewNorm * 11.8 + Math.min(10, likeRatio * 72) + Math.min(5, shareCount / 6000)),
+        ) * 100,
+      ) / 100;
+
+    // Real controversy / polarization density from (reply + danmaku) / view
+    const interactionPerK = ((replyCount * 3 + danmakuCount) / Math.max(viewCount, 1)) * 1000;
+    const controversyScore =
+      Math.round(Math.min(98, Math.max(18, 22 + interactionPerK * 2.4)) * 100) / 100;
+
+    const canonicalUrl = `https://www.bilibili.com/video/${bvid}`;
+    const topic = title.slice(0, 32);
+    const eventTime = new Date(fetchedMs - idx * 20_000).toISOString();
+    const rawEvidence = JSON.stringify({
+      bvid,
+      title,
+      tname,
+      owner: ownerName,
+      view: viewCount,
+      reply: replyCount,
+      danmaku: danmakuCount,
+      like: likeCount,
+    }).slice(0, 2000);
+
+    out.push(
+      makeRecord({
+        connector: "bilibili_hot",
+        sourceKey: `bili:${bvid}`,
+        eventTime,
+        availableAt: fetchedAt,
+        entityKey: `bili:${bvid}`,
+        metric: "heatScore",
+        value: heatScore,
+        unit: "pts",
+        payload: {
+          source: "bilibili_hot",
+          platform: "B站热门",
+          topic,
+          title,
+          tname,
+          owner: ownerName,
+          canonicalUrl,
+          heatScore,
+          controversyScore,
+          viewCount,
+          replyCount,
+          danmakuCount,
+          raw_evidence: rawEvidence,
+        },
+      }),
+    );
+  });
+  return out;
 }
 
 type ArxivEntry = {
@@ -1004,6 +1230,76 @@ async function fetchArxiv(options: PublicFeedOptions, now: () => number, fetch: 
   return result;
 }
 
+async function fetchBaiduHot(
+  options: PublicFeedOptions,
+  now: () => number,
+  fetch: PublicFetchLike,
+): Promise<PublicFeedResult> {
+  const startedAt = now();
+  const result = baseResult("baidu_hot", now, startedAt);
+  const req = await requestUrl("baidu_hot", BAIDU_HOT_URL, { ...options, now, fetch });
+  if (!req.ok || req.bodyText === undefined) {
+    return finalizeFailure(result, req, now, req.error ?? "FETCH_FAILED");
+  }
+  result.requests.push(req);
+  result.httpStatus = req.statusCode;
+  result.latencyMs = req.latencyMs;
+  result.sourceAt = new Date(now()).toISOString();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(req.bodyText);
+  } catch {
+    result.status = "failed";
+    result.failures.push("PARSE_ERROR:baidu_hot");
+    result.coverage = { error: "PARSE_ERROR", httpStatus: req.statusCode };
+    return result;
+  }
+  const records = parseBaiduHotRecords(parsed, new Date(now()).toISOString(), 12);
+  result.status = records.length > 0 ? "ok" : "failed";
+  result.records = records;
+  result.coverage = {
+    entries: records.length,
+    platform: "百度热搜",
+    fetchedAt: new Date(now()).toISOString(),
+  };
+  return result;
+}
+
+async function fetchBilibiliHot(
+  options: PublicFeedOptions,
+  now: () => number,
+  fetch: PublicFetchLike,
+): Promise<PublicFeedResult> {
+  const startedAt = now();
+  const result = baseResult("bilibili_hot", now, startedAt);
+  const req = await requestUrl("bilibili_hot", BILIBILI_HOT_URL, { ...options, now, fetch });
+  if (!req.ok || req.bodyText === undefined) {
+    return finalizeFailure(result, req, now, req.error ?? "FETCH_FAILED");
+  }
+  result.requests.push(req);
+  result.httpStatus = req.statusCode;
+  result.latencyMs = req.latencyMs;
+  result.sourceAt = new Date(now()).toISOString();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(req.bodyText);
+  } catch {
+    result.status = "failed";
+    result.failures.push("PARSE_ERROR:bilibili_hot");
+    result.coverage = { error: "PARSE_ERROR", httpStatus: req.statusCode };
+    return result;
+  }
+  const records = parseBilibiliHotRecords(parsed, new Date(now()).toISOString(), 12);
+  result.status = records.length > 0 ? "ok" : "failed";
+  result.records = records;
+  result.coverage = {
+    entries: records.length,
+    platform: "B站热门",
+    fetchedAt: new Date(now()).toISOString(),
+  };
+  return result;
+}
+
 export async function fetchPublicFeed(
   connector: PublicConnector,
   options: PublicFeedOptions = {},
@@ -1014,6 +1310,8 @@ export async function fetchPublicFeed(
     if (connector === "opensky") return await fetchOpenSky(options, now, fetch);
     if (connector === "hn") return await fetchHackerNews(options, now, fetch);
     if (connector === "arxiv") return await fetchArxiv(options, now, fetch);
+    if (connector === "baidu_hot") return await fetchBaiduHot(options, now, fetch);
+    if (connector === "bilibili_hot") return await fetchBilibiliHot(options, now, fetch);
     throw new Error(`unknown connector: ${String(connector)}`);
   } catch (error) {
     const startedAt = now();
@@ -1024,6 +1322,72 @@ export async function fetchPublicFeed(
     result.coverage = { error: reason, trajectoryCoverage: "unknown" };
     return result;
   }
+}
+
+const BETTAFISH_CACHE_TTL_MS = 45_000;
+let bettafishCache: {
+  fetchedAtMs: number;
+  datasets: Record<string, PublicFeedRecord[]>;
+} | null = null;
+
+export function clearBettafishLiveCache(): void {
+  bettafishCache = null;
+}
+
+/**
+ * Polite 45s cached parallel live fetcher for BettaFish × TrendRadar:
+ * fetches Baidu Hot + Bilibili Popular + HN Top/New concurrently with 6s per-source timeout.
+ * Partial failure of 1 source never blocks the remaining 2 live sources.
+ */
+export async function fetchBettafishLiveDatasets(
+  options: PublicFeedOptions & { forceRefresh?: boolean } = {},
+): Promise<Record<string, PublicFeedRecord[]>> {
+  const now = options.now ?? (() => Date.now());
+  const nowMs = now();
+  if (
+    !options.forceRefresh &&
+    bettafishCache &&
+    nowMs - bettafishCache.fetchedAtMs < BETTAFISH_CACHE_TTL_MS
+  ) {
+    return bettafishCache.datasets;
+  }
+
+  const perSourceOpts: PublicFeedOptions = {
+    ...options,
+    timeoutMs: options.timeoutMs ?? 6_000,
+    hnLimit: options.hnLimit ?? 8,
+    hnConcurrency: options.hnConcurrency ?? 4,
+  };
+
+  const [baiduRes, biliRes, hnRes] = await Promise.allSettled([
+    fetchPublicFeed("baidu_hot", perSourceOpts),
+    fetchPublicFeed("bilibili_hot", perSourceOpts),
+    fetchPublicFeed("hn", perSourceOpts),
+  ]);
+
+  const datasets: Record<string, PublicFeedRecord[]> = {};
+  if (baiduRes.status === "fulfilled" && baiduRes.value.records.length > 0) {
+    datasets[datasetKeyForConnector("baidu_hot")] = baiduRes.value.records;
+  }
+  if (biliRes.status === "fulfilled" && biliRes.value.records.length > 0) {
+    datasets[datasetKeyForConnector("bilibili_hot")] = biliRes.value.records;
+  }
+  if (hnRes.status === "fulfilled" && hnRes.value.records.length > 0) {
+    // Use real HN story titles as topic for BettaFish cross-platform constellation
+    datasets[datasetKeyForConnector("hn")] = hnRes.value.records.map((rec) => ({
+      ...rec,
+      payload: {
+        ...rec.payload,
+        platform: "HackerNews",
+        topic: String(rec.payload.title ?? rec.entityKey).slice(0, 32),
+      },
+    }));
+  }
+
+  if (Object.keys(datasets).length > 0) {
+    bettafishCache = { fetchedAtMs: nowMs, datasets };
+  }
+  return datasets;
 }
 
 export function combinePublicFeedStatuses(statuses: PublicFetchStatus[]): PublicFetchStatus {

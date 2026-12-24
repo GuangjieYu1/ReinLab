@@ -218,9 +218,43 @@ function reserveCentralCavity(
   viewport: LayoutViewport,
   pref: CavityPreference,
   metrics: DensityMetrics,
+  highDensityHints?: { isHighDensity: boolean; maxRankWidth: number },
 ): CavityRect {
   const W = Math.max(480, viewport.width);
   const H = Math.max(320, viewport.height);
+  const isHighDensity = highDensityHints?.isHighDensity ?? false;
+  const maxRankWidth = highDensityHints?.maxRankWidth ?? 1;
+
+  if (isHighDensity) {
+    // High-density 13+ node flows: keep cavity prominent (~224–250px) while guaranteeing
+    // enough vertical top/bottom corridor height for 3-high parallel stacks and wide flanks for 2x2 quads.
+    const margin = H >= 560 ? 14 : 12;
+    const outerY = H >= 560 ? 8 : 6;
+    const neededCorridorH = maxRankWidth >= 3 ? (H >= 570 ? 172 : 162) : 132;
+    const maxCavityH = Math.max(136, H - 2 * (outerY + margin + neededCorridorH));
+    const h = Math.round(clamp(H * 0.34, 144, maxCavityH));
+
+    const targetW = pref.aspectRatio === 'wide' ? clamp(h * 1.38, 224, 255) : clamp(h * 1.24, 220, 248);
+    const maxCavityW = Math.max(180, Math.min(255, W - 2 * (24 + margin + 320)));
+    const w = Math.round(clamp(targetW, 210, Math.max(210, maxCavityW)));
+
+    const x = Math.round((W - w) * 0.5);
+    const y = Math.round((H - h) * 0.5);
+
+    return {
+      x,
+      y,
+      w,
+      h,
+      margin,
+      keepOut: {
+        x: x - margin,
+        y: y - margin,
+        w: w + margin * 2,
+        h: h + margin * 2,
+      },
+    };
+  }
 
   const margin = Math.round(
     clamp(Math.min(metrics.cavityMargin, Math.min(W, H) * 0.042), 14, 30),
@@ -667,11 +701,22 @@ function assignRanksToBands(
         const botN = sumRange(s2, s3);
         const leftN = sumRange(s3, R);
 
+        // Wide parallel ranks (>= 4 nodes) belong in vertical flanks (2x2 quad grids) rather than
+        // vertical stacking inside thin horizontal top/bottom bands.
+        let wideHorizontalPenalty = 0;
+        for (let i = 0; i < s1; i++) {
+          if (rankSizes[i] >= 4) wideHorizontalPenalty += (rankSizes[i] - 3) * 6.5;
+        }
+        for (let i = s2; i < s3; i++) {
+          if (rankSizes[i] >= 4) wideHorizontalPenalty += (rankSizes[i] - 3) * 6.5;
+        }
+
         const balanceCost =
           Math.abs(topN - targetTop) +
           Math.abs(rightN - targetRight) * 1.15 +
           Math.abs(botN - targetBot) +
-          Math.abs(leftN - targetLeft) * 1.15;
+          Math.abs(leftN - targetLeft) * 1.15 +
+          wideHorizontalPenalty;
 
         let mCost = 0;
         for (let i = 0; i < s1; i++) mCost += mentalPenalty(i, 'top_lr');
@@ -788,11 +833,13 @@ function layoutHorizontalBand(
     const cx = round2(projectedX[colPos]);
     const ids = graph.ranks[rankIdx];
     const k = ids.length;
-    const subGap = k > 1 ? clamp(Math.floor((availH - k * 46) / (k - 1)), 6, metrics.minGapY) : 0;
+    const minSubGap = k >= 3 ? 5 : 6;
+    const subGap =
+      k > 1 ? clamp(Math.floor((availH - k * 52) / (k - 1)), minSubGap, metrics.minGapY) : 0;
     const nodeH =
       k === 1
-        ? Math.min(metrics.baseNodeH, Math.max(36, Math.floor(availH - 6)))
-        : Math.min(metrics.baseNodeH, Math.max(34, Math.floor((availH - (k - 1) * subGap - 4) / k)));
+        ? Math.min(metrics.baseNodeH, Math.max(36, Math.floor(availH - 4)))
+        : Math.min(metrics.baseNodeH, Math.max(34, Math.floor((availH - (k - 1) * subGap - 2) / k)));
     const totalStackH = k * nodeH + (k - 1) * subGap;
     const startY = yMin + (availH - totalStackH) * 0.5;
 
@@ -878,16 +925,77 @@ function layoutVerticalFlankBand(
   const screenOrderRanks = band === 'right_tb' ? [...rankIndices] : [...rankIndices].reverse();
   const maxSubInBand = Math.max(...screenOrderRanks.map((r) => graph.ranks[r].length));
 
-  // Decide whether multi-node ranks split horizontally side-by-side or stack vertically
+  // Decide layout geometry inside flank:
+  // (a) 2-column x N-row symmetrical grid when a single wide parallel rank (3+ nodes) occupies the flank
+  // (b) Horizontal sub-columns when availW fits all parallel nodes side-by-side
+  // (c) Vertical 1D-VPSC fallback for narrow viewports
   const minSubColW = 104;
   const subColGap = 10;
+  const useFlankQuadGrid =
+    screenOrderRanks.length === 1 &&
+    maxSubInBand >= 3 &&
+    availW >= 2 * 116 + 14 &&
+    availH >= Math.ceil(maxSubInBand / 2) * 48 + (Math.ceil(maxSubInBand / 2) - 1) * 8;
   const canSplitHorizontally =
-    maxSubInBand === 1 || availW >= maxSubInBand * minSubColW + (maxSubInBand - 1) * subColGap;
+    !useFlankQuadGrid &&
+    (maxSubInBand === 1 || availW >= maxSubInBand * minSubColW + (maxSubInBand - 1) * subColGap);
 
   const boxes: SerpentineNodeBox[] = [];
   const rowNodeIds: string[] = [];
 
-  if (canSplitHorizontally) {
+  if (useFlankQuadGrid) {
+    const rankIdx = screenOrderRanks[0];
+    const ids = graph.ranks[rankIdx];
+    const k = ids.length;
+    const gridCols = 2;
+    const gridRows = Math.ceil(k / gridCols);
+    const colGap = clamp(Math.floor((availW - gridCols * metrics.baseNodeW) * 0.35), 12, 22);
+    const rowGap = clamp(Math.floor((availH - gridRows * metrics.baseNodeH) * 0.35), 10, 20);
+    const nodeW = Math.min(metrics.baseNodeW, Math.max(108, Math.floor((availW - (gridCols - 1) * colGap - 6) / gridCols)));
+    const nodeH = Math.min(metrics.baseNodeH, Math.max(44, Math.floor((availH - (gridRows - 1) * rowGap - 6) / gridRows)));
+
+    const totalGridW = gridCols * nodeW + (gridCols - 1) * colGap;
+    const totalGridH = gridRows * nodeH + (gridRows - 1) * rowGap;
+    const startX = xMin + (availW - totalGridW) * 0.5;
+    const startY = yMin + (availH - totalGridH) * 0.5;
+
+    ids.forEach((nodeId, idx) => {
+      const meta = graph.nodeMap.get(nodeId)!;
+      const gRow = Math.floor(idx / gridCols);
+      const gCol = idx % gridCols;
+      const rowItemCount = gRow === gridRows - 1 ? k - gRow * gridCols : gridCols;
+      const rowOffsetX = rowItemCount < gridCols ? ((gridCols - rowItemCount) * (nodeW + colGap)) * 0.5 : 0;
+
+      const x = round2(startX + rowOffsetX + gCol * (nodeW + colGap));
+      const y = round2(startY + gRow * (nodeH + rowGap));
+      const cx = round2(x + nodeW * 0.5);
+      const cy = round2(y + nodeH * 0.5);
+      rowNodeIds.push(nodeId);
+      boxes.push({
+        id: nodeId,
+        nodeId,
+        row: rowIndex,
+        col: idx,
+        direction,
+        x,
+        y,
+        width: nodeW,
+        height: nodeH,
+        w: nodeW,
+        h: nodeH,
+        cx,
+        cy,
+        tier: attentionTierOf(meta.kind, false),
+        lane: 'branch',
+        band,
+        rank: rankIdx,
+        stepOrder: stepOrderOf.get(nodeId) ?? 1,
+        subTrack: idx,
+        subTrackCount: k,
+        isSideTap: false,
+      });
+    });
+  } else if (canSplitHorizontally) {
     const slotCount = screenOrderRanks.length;
     let gapY = metrics.minGapY;
     let nodeH = Math.min(metrics.baseNodeH, Math.floor((availH - (slotCount - 1) * gapY) / slotCount));
@@ -1064,8 +1172,8 @@ function attachSideTapSpurs(
     h: n.h,
   }));
 
-  const tapW = Math.round(clamp(metrics.baseNodeW * 0.7, 92, 122));
-  const tapH = Math.round(clamp(metrics.baseNodeH * 0.62, 34, 44));
+  const tapW = Math.round(clamp(metrics.baseNodeW * (backboneCount >= 13 ? 0.66 : 0.7), 90, 120));
+  const tapH = Math.round(clamp(metrics.baseNodeH * (backboneCount >= 13 ? 0.62 : 0.62), 34, 42));
   const spurGap = 10;
   const clearance = 6;
   const cavityCx = cavity.x + cavity.w * 0.5;
@@ -1665,14 +1773,35 @@ export function computeSerpentineLayout(
     width: Math.max(480, Math.round(viewport.width)),
     height: Math.max(320, Math.round(viewport.height)),
   };
-  const metrics = DENSITY_METRICS[density];
 
-  // Stage 1: Reserve Central Hero Cavity FIRST
-  const cavity = reserveCentralCavity(safeViewport, { aspectRatio, density }, metrics);
-
-  // Stage 2 & 3: Strip Side-Taps & Build Cycle-Safe Topological Layers on Backbone ONLY
+  // Stage 1A: Strip Side-Taps & Build Cycle-Safe Topological Layers on Backbone ONLY
+  // (Strictly independent of `ir.taps` -> preserves literal 0px backbone displacement!)
   const graph = buildTopologicalLayers(ir);
   const backboneSignature = computeBackboneSignature(ir);
+  const isHighDensity = graph.nodeIds.length >= 13;
+  const maxRankWidth = Math.max(1, ...graph.ranks.map((r) => r.length));
+
+  const baseMetrics = DENSITY_METRICS[density];
+  const metrics: DensityMetrics = isHighDensity
+    ? {
+        outerPadX: Math.min(baseMetrics.outerPadX, 24),
+        outerPadY: safeViewport.height >= 560 ? 8 : 6,
+        baseNodeW: Math.min(baseMetrics.baseNodeW, 158),
+        baseNodeH: Math.min(baseMetrics.baseNodeH, 58),
+        minGapX: Math.min(baseMetrics.minGapX, 14),
+        minGapY: Math.min(baseMetrics.minGapY, 8),
+        cavityScale: baseMetrics.cavityScale,
+        cavityMargin: safeViewport.height >= 560 ? 14 : 12,
+      }
+    : baseMetrics;
+
+  // Stage 1B: Reserve Central Hero Cavity FIRST (before any node or pipe coordinates are placed)
+  const cavity = reserveCentralCavity(
+    safeViewport,
+    { aspectRatio, density },
+    metrics,
+    { isHighDensity, maxRankWidth },
+  );
 
   // Compute deterministic 1-based topological execution order (sources = 1, sinks = N)
   const stepOrderOf = new Map<string, number>();
@@ -1693,7 +1822,19 @@ export function computeSerpentineLayout(
   const rightTurnPad =
     assignment.shape === 'u_shape' && assignment.bandRanks.bottom_rl.length > 0
       ? Math.max(metrics.outerPadX, 74)
-      : Math.max(metrics.outerPadX, 44);
+      : isHighDensity
+        ? Math.max(metrics.outerPadX, 28)
+        : Math.max(metrics.outerPadX, 44);
+
+  // When a high-density flow has a 2-column top_lr feeding a populated right_tb quad flank,
+  // keep top_lr aligned left of the right flank so transitions into right_tb are clean L-bends
+  // and side-tap spurs have ample breathing room on the top corridor.
+  const topRightPad =
+    isHighDensity &&
+    assignment.bandRanks.top_lr.length === 2 &&
+    assignment.bandRanks.right_tb.length > 0
+      ? Math.max(rightTurnPad, Math.round(safeViewport.width - (cavity.keepOut.x + cavity.keepOut.w)))
+      : rightTurnPad;
 
   const bandSequence: Array<Exclude<SerpentineBand, 'tap_spur'>> = [
     'top_lr',
@@ -1717,7 +1858,7 @@ export function computeSerpentineLayout(
             cavity,
             metrics,
             rowIndex,
-            rightTurnPad,
+            band === 'top_lr' ? topRightPad : rightTurnPad,
             previousLayout,
           )
         : layoutVerticalFlankBand(

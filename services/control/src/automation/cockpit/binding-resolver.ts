@@ -364,7 +364,11 @@ function buildForceConstellationData(input: {
       for (const row of rows) {
         const topic = row.values.topic ? String(row.values.topic) : null;
         if (!topic) continue;
-        const source = row.values.source ? String(row.values.source) : node.id;
+        const source = row.values.platform
+          ? String(row.values.platform)
+          : row.values.source
+            ? String(row.values.source)
+            : node.id;
         const set = platformsByTopic.get(topic) ?? new Set<string>();
         set.add(source);
         platformsByTopic.set(topic, set);
@@ -376,11 +380,13 @@ function buildForceConstellationData(input: {
   }
 
   const maxScore = Math.max(1, ...entities.map((e) => Math.abs(e.score ?? 1)));
-  const satellites: AutomationCockpit.ForceConstellationSatellite[] = entities.slice(0, 24).map((e) => {
+  const satellites: AutomationCockpit.ForceConstellationSatellite[] = entities.slice(0, 18).map((e) => {
     const score = e.score ?? 1;
     const normWeight = Math.min(1, Math.max(0.18, Math.abs(score) / maxScore));
     const platforms = platformsByTopic.get(e.entityKey);
-    const platform = platforms && platforms.size ? [...platforms].join("+") : "stream";
+    const platform =
+      (e.cells.platform ? String(e.cells.platform) : null) ??
+      (platforms && platforms.size ? [...platforms].join("+") : e.sublabel ?? "stream");
     // Polarity in [-1, 1]: critical spikes pull negative/hot (-0.6..-0.95), healthy steady topics stay positive (+0.2..+0.8)
     const polarity =
       e.status === "critical"
@@ -401,6 +407,9 @@ function buildForceConstellationData(input: {
     };
   });
 
+  const isBettafish = ir.nodes.some(
+    (n) => n.id === "miroFusion" || n.id === "baiduSource" || n.id === "biliSource",
+  );
   const totalPosts = satellites.reduce((s, x) => s + x.weight, 0);
   const avgPolarity = satellites.length
     ? round2(satellites.reduce((s, x) => s + x.polarity, 0) / satellites.length)
@@ -411,9 +420,11 @@ function buildForceConstellationData(input: {
 
   return {
     centerNode: {
-      id: "hub-intelligence",
-      label: "AI Pulse Hub",
-      scoreLabel: `${Math.round(totalPosts)} signals · ${satellites.length} topics`,
+      id: isBettafish ? "hub-bettafish" : "hub-intelligence",
+      label: isBettafish ? "微舆 × TrendRadar" : "AI Pulse Hub",
+      scoreLabel: isBettafish
+        ? `${satellites.length} 真热词 · 3 平台`
+        : `${Math.round(totalPosts)} signals · ${satellites.length} topics`,
       polarity: Math.max(-1, Math.min(1, avgPolarity)),
     },
     satellites,
@@ -901,13 +912,15 @@ export function projectCockpitFrame(input: {
     const rawLabel = latest.values[blueprint.entityTable.labelField];
     const label = rawLabel ? String(rawLabel).trim() : entityKey;
     const sublabel =
-      latest.values.route
-        ? String(latest.values.route)
-        : latest.values.originCountry
-          ? String(latest.values.originCountry)
-          : latest.values.source
-            ? String(latest.values.source)
-            : undefined;
+      latest.values.platform
+        ? String(latest.values.platform)
+        : latest.values.route
+          ? String(latest.values.route)
+          : latest.values.originCountry
+            ? String(latest.values.originCountry)
+            : latest.values.source
+              ? String(latest.values.source)
+              : undefined;
     const score = numOrNull(latest.values[severityField]);
     const status = evalStatusFromRow(
       latest,
