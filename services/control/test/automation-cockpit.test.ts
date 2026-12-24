@@ -72,6 +72,14 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     // Edge capsules display friendly callsign labels (e.g. SWR188) instead of raw ICAO24
     const firstOpenSkyCapsules = openskyFrame.edgePayloads["e-derive-summary"]?.capsules ?? [];
     expect(firstOpenSkyCapsules.some((c) => c.text.includes("SWR188"))).toBe(true);
+    // Ticker & rich streaming diagnostic chart cards (spectrum + trend + waterfall)
+    expect(openskyFrame.tickerBadge).toBe("ADS-B LIVE");
+    expect((openskyFrame.tickerItems ?? []).length).toBeGreaterThanOrEqual(8);
+    expect(openskyFrame.tickerItems!.some((t) => t.text.includes("SWR188"))).toBe(true);
+    const openskyKinds = new Set(openskyFrame.streamDiagnostics.map((d) => d.chartKind));
+    expect(openskyKinds.has("spectrum")).toBe(true);
+    expect(openskyKinds.has("trend")).toBe(true);
+    expect(openskyKinds.has("waterfall")).toBe(true);
 
     // 2. AI Pulse -> editorial + FORCE_CONSTELLATION
     const pulseProf = await profileFlowExecution({
@@ -104,6 +112,12 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       expect(pulseFrame.centerpieceData.data.satellites.length).toBeGreaterThanOrEqual(3);
     }
     expect(pulseFrame.dockData).toHaveLength(4);
+    expect(pulseFrame.tickerBadge).toBe("WIRE LIVE");
+    expect((pulseFrame.tickerItems ?? []).length).toBeGreaterThanOrEqual(8);
+    const pulseKinds = new Set(pulseFrame.streamDiagnostics.map((d) => d.chartKind));
+    expect(pulseKinds.has("spectrum")).toBe(true);
+    expect(pulseKinds.has("trend")).toBe(true);
+    expect(pulseKinds.has("waterfall")).toBe(true);
 
     // 3. Aviation Risk -> rhine + MULTI_AXIS_TELEMETRY_SCOPE
     const aviationProf = await profileFlowExecution({
@@ -150,6 +164,16 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       expect(waterfall.data.items.every((item) => !item.title.includes("|"))).toBe(true);
       expect(waterfall.data.items.some((item) => /MU\d+|CZ\d+|3U\d+/.test(item.title))).toBe(true);
     }
+    expect(aviationFrame.tickerBadge).toBe("OPS LIVE");
+    expect((aviationFrame.tickerItems ?? []).length).toBeGreaterThanOrEqual(8);
+    expect(aviationFrame.tickerItems!.some((t) => /MU\d+|CZ\d+|3U\d+/.test(t.text))).toBe(true);
+    const aviationKinds = new Set(aviationFrame.streamDiagnostics.map((d) => d.chartKind));
+    expect(aviationKinds.has("spectrum")).toBe(true);
+    expect(aviationKinds.has("trend")).toBe(true);
+    expect(aviationKinds.has("waterfall")).toBe(true);
+    const aviationTrend = aviationFrame.streamDiagnostics.find((d) => d.chartKind === "trend");
+    expect((aviationTrend?.baselineSeries ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((aviationTrend?.formulaSteps ?? []).length).toBeGreaterThanOrEqual(2);
   });
 
   it("rejects hallucinated nodeId, field, and edgeId via closed-schema validator", async () => {

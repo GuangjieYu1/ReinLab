@@ -35,6 +35,7 @@ import {
   type CockpitThemeArchetype,
 } from './theme/CockpitFrame';
 import FlowNodeCard from './prefabs/FlowNodeCard';
+import StreamingChartFeed from './prefabs/StreamingChartFeed';
 import { renderCenterpiecePrefab, renderDockPrefab } from './prefabs/registry';
 import './cockpit.css';
 
@@ -133,17 +134,97 @@ const StaticPipeLayer = memo(function StaticPipeLayer({
   );
 });
 
+interface HydroControlBridge {
+  setPaused: (paused: boolean) => void;
+  setSpeed: (speed: number) => void;
+  paused: boolean;
+  speed: number;
+}
+
+// ── Top Live Scrolling Marquee Ticker Ribbon (100% Real Frame Data) ────────
+const LiveTickerRibbon = memo(function LiveTickerRibbon({
+  conductor,
+}: {
+  conductor: XRayConductor;
+}) {
+  const frame = useCockpitFrame(conductor);
+
+  const items: AutomationCockpit.TickerItem[] = useMemo(() => {
+    if (frame?.tickerItems && frame.tickerItems.length > 0) return frame.tickerItems;
+    if (!frame || frame.entities.length === 0) return [];
+    return frame.entities.slice(0, 8).map((ent, idx) => ({
+      id: `fallback-${ent.entityKey}-${idx}`,
+      tag: ent.status === 'critical' ? 'CRIT' : ent.status === 'warn' ? 'WARN' : 'TRACK',
+      text: `${ent.label}${ent.sublabel ? ` · ${ent.sublabel}` : ''}`,
+      severity: ent.status === 'critical' ? 'critical' : ent.status === 'warn' ? 'warn' : 'ok',
+      entityKey: ent.entityKey,
+    }));
+  }, [frame]);
+
+  const badge = frame?.tickerBadge || 'FLOW LIVE';
+
+  return (
+    <div className="cp-ticker" aria-label="实时遥测跑马灯">
+      <span className="cp-ticker-badge">
+        <i aria-hidden="true" />
+        {badge}
+      </span>
+      <div className="cp-ticker-viewport">
+        {items.length === 0 ? (
+          <div className="cp-ticker-empty">正在接入实时遥测流…</div>
+        ) : (
+          <div className="cp-ticker-track">
+            {[0, 1].map(dup => (
+              <div key={dup} className="cp-ticker-group" aria-hidden={dup === 1 || undefined}>
+                {items.map(item => {
+                  const clickable = Boolean(item.entityKey);
+                  const content = (
+                    <>
+                      <em className="cp-ticker-tag" data-sev={item.severity}>
+                        {item.tag}
+                      </em>
+                      <span className="cp-ticker-text">{item.text}</span>
+                      <span className="cp-ticker-sep" aria-hidden="true">///</span>
+                    </>
+                  );
+                  return clickable ? (
+                    <button
+                      key={`${dup}-${item.id}`}
+                      type="button"
+                      className="cp-ticker-item is-clickable"
+                      tabIndex={dup === 1 ? -1 : 0}
+                      onClick={() => item.entityKey && conductor.selectEntity(item.entityKey)}
+                    >
+                      {content}
+                    </button>
+                  ) : (
+                    <span key={`${dup}-${item.id}`} className="cp-ticker-item">
+                      {content}
+                    </span>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 // ── L3 Native 60fps HydroCanvas Host (0 re-renders on entity click / tick!) ─
 const HydroCanvasHost = memo(function HydroCanvasHost({
   layout,
   theme,
   conductor,
   reduced,
+  hydroControlRef,
 }: {
   layout: SerpentineLayoutResult;
   theme: AutomationCockpit.CockpitTheme;
   conductor: XRayConductor;
   reduced: boolean;
+  hydroControlRef: { current: HydroControlBridge };
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<HydroCanvasEngine | null>(null);
@@ -159,10 +240,23 @@ const HydroCanvasHost = memo(function HydroCanvasHost({
       palette: theme.resolvedPalette,
       motionFeel: theme.motion,
       reducedMotion: reduced,
+      speedMultiplier: hydroControlRef.current.speed,
       conductor,
     });
     engineRef.current = engine;
     engine.setLayout(layout);
+    engine.setPaused(hydroControlRef.current.paused);
+    engine.setSpeed(hydroControlRef.current.speed);
+
+    hydroControlRef.current.setPaused = (p: boolean) => {
+      hydroControlRef.current.paused = p;
+      engine.setPaused(p);
+    };
+    hydroControlRef.current.setSpeed = (s: number) => {
+      hydroControlRef.current.speed = s;
+      engine.setSpeed(s);
+    };
+
     return () => {
       engine.destroy();
       engineRef.current = null;
@@ -259,85 +353,6 @@ const LeftEntityTable = memo(function LeftEntityTable({
                   {row.status === 'critical' ? 'CRIT' : row.status === 'warn' ? 'WARN' : 'OK'}
                 </span>
               </button>
-            );
-          })
-        )}
-      </div>
-    </section>
-  );
-});
-
-// ── Left Lower: Non-Blocking Streaming Diagnostic Drawer ───────────────────
-const LeftDiagnosticsDrawer = memo(function LeftDiagnosticsDrawer({
-  conductor,
-  onFocusNode,
-}: {
-  conductor: XRayConductor;
-  onFocusNode: (nodeId: string) => void;
-}) {
-  const frame = useCockpitFrame(conductor);
-  const items = frame?.streamDiagnostics ?? [];
-
-  return (
-    <section className="cp-left-section" aria-label="Streaming Diagnostics">
-      <header className="cp-panel-head">
-        <strong>
-          <span>▪</span>STREAMING DIAGNOSTICS
-        </strong>
-        <small className="cp-tabular">{items.length} SIGNALS</small>
-      </header>
-      <div className="cp-diag-list">
-        {items.length === 0 ? (
-          <div className="cp-dock-empty">
-            <span>ALL NOMINAL</span>
-            <small>非阻塞流式诊断待命中</small>
-          </div>
-        ) : (
-          items.map(item => {
-            const series = item.miniSeries ?? [];
-            const sparkPts =
-              series.length > 1
-                ? (() => {
-                    const min = Math.min(...series);
-                    const max = Math.max(...series);
-                    const span = Math.max(1e-6, max - min);
-                    return series
-                      .map((v, i) => {
-                        const x = (i / (series.length - 1)) * 220;
-                        const y = 20 - ((v - min) / span) * 16;
-                        return `${x.toFixed(1)},${y.toFixed(1)}`;
-                      })
-                      .join(' ');
-                  })()
-                : null;
-
-            return (
-              <article
-                key={item.id}
-                className="cp-diag-card"
-                data-sev={item.severity}
-                onClick={() => {
-                  if (item.entityKey) conductor.selectEntity(item.entityKey);
-                  onFocusNode(item.nodeId);
-                }}
-              >
-                <div className="cp-diag-head">
-                  <span className="cp-diag-node">{item.nodeId.slice(0, 10)}</span>
-                  <strong title={item.title}>{item.title}</strong>
-                  <time className="cp-tabular">{shortClock(item.ts)}</time>
-                </div>
-                <p className="cp-diag-detail">{item.detail}</p>
-                {sparkPts && (
-                  <svg className="cp-diag-spark" viewBox="0 0 220 22" preserveAspectRatio="none" aria-hidden="true">
-                    <polyline
-                      points={sparkPts}
-                      fill="none"
-                      stroke={item.severity === 'warn' ? 'var(--ck-sev-warn)' : 'var(--ck-accent)'}
-                      strokeWidth="1.5"
-                    />
-                  </svg>
-                )}
-              </article>
             );
           })
         )}
@@ -443,19 +458,41 @@ const BottomDockBar = memo(function BottomDockBar({
   );
 });
 
-// ── Stage Top Ruler: Tracked Entity X-Ray Banner + Replay Scrubber ─────────
+// ── Stage Top Ruler: Tracked Entity X-Ray Banner + Hydro Speed/Pause + Legend ──
+const SPEED_PRESETS = [0.6, 1, 1.8] as const;
+
 const StageRuler = memo(function StageRuler({
   conductor,
+  hydroControlRef,
+  feedPausedRef,
 }: {
   conductor: XRayConductor;
+  hydroControlRef: { current: HydroControlBridge };
+  feedPausedRef: { current: boolean };
 }) {
   const frame = useCockpitFrame(conductor);
   const selectedKey = useSelectedEntity(conductor);
   const clock = useClockState(conductor);
+  const [paused, setPaused] = useState(false);
+  const [speed, setSpeed] = useState<number>(1);
   const entity = useMemo(
     () => frame?.entities.find(e => e.entityKey === selectedKey) ?? null,
     [frame, selectedKey],
   );
+
+  const togglePaused = () => {
+    setPaused(prev => {
+      const next = !prev;
+      feedPausedRef.current = next;
+      hydroControlRef.current.setPaused(next);
+      return next;
+    });
+  };
+
+  const changeSpeed = (s: number) => {
+    setSpeed(s);
+    hydroControlRef.current.setSpeed(s);
+  };
 
   return (
     <div className="cp-stage-ruler">
@@ -480,6 +517,30 @@ const StageRuler = memo(function StageRuler({
           </span>
         </div>
       )}
+
+      {/* Imperative Hydro Flow Speed & Pause Controls (0 extra Canvas React renders!) */}
+      <div className="cp-ruler-transport" role="group" aria-label="液流速度与暂停">
+        <button
+          type="button"
+          className={`cp-ruler-btn${paused ? ' is-paused' : ''}`}
+          aria-pressed={paused}
+          onClick={togglePaused}
+        >
+          {paused ? '▶ 播放' : '❚❚ 暂停'}
+        </button>
+        <div className="cp-ruler-speed">
+          {SPEED_PRESETS.map(s => (
+            <button
+              key={s}
+              type="button"
+              aria-pressed={speed === s}
+              onClick={() => changeSpeed(s)}
+            >
+              {s}x
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="cp-ruler-legend">
         <span className="cp-leg-item"><i />MAIN</span>
@@ -637,6 +698,17 @@ export default function CockpitStage({
   const [error, setError] = useState<string>('');
   const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const feedPausedRef = useRef<boolean>(false);
+  const hydroControlRef = useRef<HydroControlBridge>({
+    setPaused: p => {
+      hydroControlRef.current.paused = p;
+    },
+    setSpeed: s => {
+      hydroControlRef.current.speed = s;
+    },
+    paused: false,
+    speed: 1,
+  });
 
   // Measure the 2D Serpentine viewport with ResizeObserver
   const stageViewportRef = useRef<HTMLDivElement | null>(null);
@@ -927,9 +999,12 @@ export default function CockpitStage({
           </div>
         </header>
 
+        {/* Top Live Scrolling Marquee Ticker Ribbon */}
+        <LiveTickerRibbon conductor={conductor} />
+
         {/* Main Cockpit Body */}
         <div className="cp-body">
-          {/* Left Column: Entity X-Ray Table + Non-Blocking Diagnostics */}
+          {/* Left Column: Entity X-Ray Table + Animated Streaming Charts Feed */}
           <aside className="cp-left">
             {blueprint ? (
               <LeftEntityTable blueprint={blueprint} conductor={conductor} />
@@ -943,8 +1018,12 @@ export default function CockpitStage({
                 <div className="cp-dock-empty">加载中…</div>
               </section>
             )}
-            <LeftDiagnosticsDrawer
+            <StreamingChartFeed
               conductor={conductor}
+              ir={stageIr}
+              stepOrderByNodeId={stepOrderByNodeId}
+              isPausedRef={feedPausedRef}
+              reduced={reduced}
               onFocusNode={nid => setSelectedNodeId(nid)}
             />
           </aside>
@@ -952,7 +1031,11 @@ export default function CockpitStage({
           {/* Right Main Stage + Bottom 4-Slot Dock */}
           <div className="cp-main">
             <section className="cp-floor ck-floor-texture" aria-label="2D Serpentine Operations Stage">
-              <StageRuler conductor={conductor} />
+              <StageRuler
+                conductor={conductor}
+                hydroControlRef={hydroControlRef}
+                feedPausedRef={feedPausedRef}
+              />
 
               {/* Emergency-Only Main-Screen Intercept (slim flex-flow strip above viewport -> 0 node occlusion) */}
               <EmergencyIntercept
@@ -980,6 +1063,7 @@ export default function CockpitStage({
                     theme={blueprint.theme}
                     conductor={conductor}
                     reduced={reduced}
+                    hydroControlRef={hydroControlRef}
                   />
                 )}
 

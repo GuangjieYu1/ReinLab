@@ -627,6 +627,40 @@ export namespace AutomationCockpit {
     .strict()
   export type EdgePayloadFrame = z.infer<typeof EdgePayloadFrame>
 
+  export const TickerSeverity = z.enum(['ok', 'info', 'warn', 'critical'])
+  export type TickerSeverity = z.infer<typeof TickerSeverity>
+
+  export const TickerItem = z
+    .object({
+      id: z.string().min(1),
+      tag: z.string().min(1).max(40),
+      text: z.string().min(1).max(240),
+      severity: TickerSeverity,
+      entityKey: z.string().min(1).optional(),
+    })
+    .strict()
+  export type TickerItem = z.infer<typeof TickerItem>
+
+  export const DiagnosticChartKind = z.enum(['spectrum', 'trend', 'waterfall'])
+  export type DiagnosticChartKind = z.infer<typeof DiagnosticChartKind>
+
+  export const DiagnosticFormulaStep = z
+    .object({
+      label: z.string().min(1).max(80),
+      tone: z.enum(['neutral', 'accent', 'warn', 'critical']).optional(),
+    })
+    .strict()
+  export type DiagnosticFormulaStep = z.infer<typeof DiagnosticFormulaStep>
+
+  export const DiagnosticWaterfallBar = z
+    .object({
+      label: z.string().min(1).max(48),
+      value: z.number().finite(),
+      tone: z.enum(['ok', 'warn', 'critical', 'neutral']),
+    })
+    .strict()
+  export type DiagnosticWaterfallBar = z.infer<typeof DiagnosticWaterfallBar>
+
   export const StreamDiagnosticItem = z
     .object({
       id: z.string().min(1),
@@ -637,6 +671,12 @@ export namespace AutomationCockpit {
       title: z.string(),
       detail: z.string(),
       miniSeries: z.array(z.number().finite()).optional(),
+      chartKind: DiagnosticChartKind.optional(),
+      stepTag: z.string().min(1).max(64).optional(),
+      formulaSteps: z.array(DiagnosticFormulaStep).max(8).optional(),
+      thresholdNorm: z.number().finite().min(0).max(1).optional(),
+      baselineSeries: z.array(z.number().finite()).optional(),
+      waterfallBars: z.array(DiagnosticWaterfallBar).max(6).optional(),
     })
     .strict()
   export type StreamDiagnosticItem = z.infer<typeof StreamDiagnosticItem>
@@ -668,6 +708,8 @@ export namespace AutomationCockpit {
       dockData: z.tuple([DockSlotPayload, DockSlotPayload, DockSlotPayload, DockSlotPayload]),
       streamDiagnostics: z.array(StreamDiagnosticItem),
       emergencyAlert: EmergencyAlert.nullable(),
+      tickerBadge: z.string().min(1).max(48).optional(),
+      tickerItems: z.array(TickerItem).optional(),
     })
     .strict()
   export type CockpitFrame = z.infer<typeof CockpitFrame>

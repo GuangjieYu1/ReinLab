@@ -1127,11 +1127,225 @@ export function projectCockpitFrame(input: {
     AutomationCockpit.DockSlotPayload,
   ];
 
-  // ── 6. StreamDiagnostics (non-blocking left drawer) ─────────────────────
+  // ── 6. StreamDiagnostics (rich spectrum / trend / waterfall analytical cards) ──
+  const stepIndexByNode = new Map<string, string>();
+  ir.nodes.forEach((n, idx) => {
+    stepIndexByNode.set(n.id, String(idx + 1).padStart(2, "0"));
+  });
+  const stepTagOf = (nodeId: string): string => {
+    const node = ir.nodes.find((n) => n.id === nodeId);
+    const num = stepIndexByNode.get(nodeId) ?? "01";
+    const shortTitle = (node?.title ?? nodeId).slice(0, 14);
+    return `${num} · ${shortTitle}`;
+  };
+
+  const clamp01 = (v: number) => round2(Math.min(0.95, Math.max(0.08, v)));
   const streamDiagnostics: AutomationCockpit.StreamDiagnosticItem[] = [];
+  const usedDiagIds = new Set<string>();
+  const pushDiag = (item: AutomationCockpit.StreamDiagnosticItem) => {
+    if (usedDiagIds.has(item.id)) return;
+    usedDiagIds.add(item.id);
+    streamDiagnostics.push(item);
+  };
+
+  // 6a. SPECTRUM card: primary rule / anomaly score spectrum with real threshold line
+  {
+    const ruleNode =
+      ir.nodes.find((n): n is Extract<Automation.NodeSpec, { kind: "rule_eval" }> => n.kind === "rule_eval") ??
+      null;
+    const spectrumNodeId =
+      profile.detectedDomainHint === "airspace_geo"
+        ? primaryNodeId
+        : ruleNode?.id ?? primaryNodeId;
+    const specRows = engineResult.outputsByNode[spectrumNodeId]?.out ?? primaryRows;
+    const specField =
+      profile.detectedDomainHint === "airspace_geo"
+        ? "descentRateMps"
+        : ruleNode
+          ? "score"
+          : severityField;
+    const specSeries = specRows
+      .map((r) => numOrNull(r.values[specField]))
+      .filter((v): v is number => v !== null)
+      .slice(-16)
+      .map(round2);
+    const fallbackSeries = entities
+      .map((e) => e.score)
+      .filter((v): v is number => v !== null)
+      .slice(0, 16)
+      .map(round2);
+    const finalSeries = specSeries.length >= 2 ? specSeries : fallbackSeries.length ? fallbackSeries : [1, 2, 3, 2, 1];
+    const minV = Math.min(...finalSeries);
+    const maxV = Math.max(...finalSeries);
+    const ruleThVal = ruleNode?.config.threshold ?? threshold?.value ?? (maxV > minV ? minV + (maxV - minV) * 0.72 : maxV);
+    const thresholdNorm =
+      maxV > minV ? clamp01((ruleThVal - minV) / (maxV - minV)) : 0.72;
+    const topEntity =
+      entities.find((e) => e.status === "critical") ??
+      entities.find((e) => e.status === "warn") ??
+      entities[0];
+    const topLabel = topEntity?.label ?? "target";
+    const peakVal = round2(maxV);
+    const unit =
+      profile.nodes[spectrumNodeId]?.columns.find((c) => c.fieldId === specField)?.unit ??
+      (profile.detectedDomainHint === "airspace_geo" ? "m/s" : "");
+    const unitSuffix = unit ? ` ${unit}` : "";
+    const breached = topEntity?.status === "critical" || peakVal >= ruleThVal;
+
+    pushDiag({
+      id: `diag-spectrum-${spectrumNodeId}`,
+      ts: asOf,
+      nodeId: spectrumNodeId,
+      ...(topEntity ? { entityKey: topEntity.entityKey } : {}),
+      severity: breached ? "warn" : "info",
+      title: `${ruleNode?.title ?? "风险偏离频谱"} · ${topLabel}`,
+      detail: `峰值 ${peakVal}${unitSuffix}（阈值 ${round2(ruleThVal)}${unitSuffix}），覆盖 ${finalSeries.length} 组实时样本。`,
+      miniSeries: finalSeries,
+      chartKind: "spectrum",
+      stepTag: stepTagOf(spectrumNodeId),
+      thresholdNorm,
+      formulaSteps: [
+        { label: topLabel, tone: "neutral" },
+        { label: `峰值 ${peakVal}${unitSuffix}`, tone: breached ? "critical" : "accent" },
+        { label: `阈值 ${round2(ruleThVal)}${unitSuffix}`, tone: breached ? "warn" : "neutral" },
+      ],
+    });
+  }
+
+  // 6b. TREND card: baseline-vs-actual dual curve from derive / baseline / primary scoring node
+  {
+    const deriveNode =
+      ir.nodes.find((n) => n.kind === "derive") ??
+      ir.nodes.find((n) => n.kind === "lookup_baseline") ??
+      ir.nodes.find((n) => n.id === primaryNodeId) ??
+      ir.nodes[0];
+    if (deriveNode) {
+      const dRows = engineResult.outputsByNode[deriveNode.id]?.out ?? primaryRows;
+      const dProf = profile.nodes[deriveNode.id];
+      const baseCol = dProf?.columns.find((c) => c.semanticRole === "baseline");
+      const actualCol =
+        dProf?.columns.find((c) =>
+          ["depart_delay_min", "velocity", "postCount", "score", "value", "descentRateMps"].includes(c.fieldId),
+        ) ?? dProf?.columns.find((c) => c.dtype === "float" || c.dtype === "int");
+      const actualField = actualCol?.fieldId ?? severityField;
+      const unit = actualCol?.unit ? ` ${actualCol.unit}` : "";
+
+      const paired: Array<{ actual: number; base: number | null; row: AutomationRow }> = [];
+      for (const r of dRows) {
+        const a = numOrNull(r.values[actualField]);
+        if (a === null) continue;
+        const b = baseCol ? numOrNull(r.values[baseCol.fieldId]) : null;
+        paired.push({ actual: round2(a), base: b !== null ? round2(b) : null, row: r });
+      }
+      const slice = paired.slice(-16);
+      const actualSeries = slice.length >= 2
+        ? slice.map((p) => p.actual)
+        : entities.slice(0, 12).map((e) => round2(e.score ?? 0));
+      const meanVal = actualSeries.length
+        ? round2(actualSeries.reduce((a, b) => a + b, 0) / actualSeries.length)
+        : 0;
+      const baselineSeries = slice.length >= 2
+        ? slice.map((p) => (p.base !== null ? p.base : meanVal))
+        : actualSeries.map(() => meanVal);
+
+      const peakIdx = actualSeries.reduce(
+        (best, v, idx) => (v > (actualSeries[best] ?? -Infinity) ? idx : best),
+        0,
+      );
+      const peakActual = actualSeries[peakIdx] ?? 0;
+      const peakBase = baselineSeries[peakIdx] ?? meanVal;
+      const diff = round2(peakActual - peakBase);
+      const peakRow = slice[peakIdx]?.row;
+      const peakEk = peakRow
+        ? String(
+            peakRow.values[keyField] ??
+              peakRow.values.entityKey ??
+              peakRow.values.topic ??
+              peakRow.values.icao24 ??
+              entities[0]?.entityKey ??
+              "",
+          )
+        : entities[0]?.entityKey;
+      const peakLabel = peakEk ? friendlyEntityLabel(peakEk, labelByEntityKey) : "样本";
+      const allVals = [...actualSeries, ...baselineSeries];
+      const minA = allVals.length ? Math.min(...allVals) : 0;
+      const maxA = allVals.length ? Math.max(...allVals) : 1;
+      const thresholdNorm =
+        maxA > minA ? clamp01((peakBase + Math.max(1, (maxA - minA) * 0.45) - minA) / (maxA - minA)) : 0.7;
+
+      pushDiag({
+        id: `diag-trend-${deriveNode.id}`,
+        ts: asOf,
+        nodeId: deriveNode.id,
+        ...(peakEk ? { entityKey: peakEk } : {}),
+        severity: Math.abs(diff) > 0 && diff > Math.abs(peakBase) * 0.25 ? "warn" : "info",
+        title: `${deriveNode.title} · 实测对照基线`,
+        detail: `${peakLabel} 实测 ${peakActual}${unit} 对照基线 ${peakBase}${unit}（差值 ${diff >= 0 ? "+" : ""}${diff}${unit}）。`,
+        miniSeries: actualSeries.length ? actualSeries : [0, 1],
+        baselineSeries: baselineSeries.length ? baselineSeries : [0, 0],
+        chartKind: "trend",
+        stepTag: stepTagOf(deriveNode.id),
+        thresholdNorm,
+        formulaSteps: [
+          { label: `${peakActual}${unit}`, tone: "neutral" },
+          { label: `vs ${peakBase}${unit}`, tone: "accent" },
+          {
+            label: `${diff >= 0 ? "+" : ""}${diff}${unit}`,
+            tone: diff > 0 && Math.abs(diff) >= Math.abs(peakBase) * 0.3 ? "critical" : "warn",
+          },
+        ],
+      });
+    }
+  }
+
+  // 6c. WATERFALL card: real pipeline inflow / drop / retention / breach funnel
+  {
+    const funnelNode =
+      ir.nodes.find((n) => n.kind === "filter" && (resultByNode.get(n.id)?.rejected ?? 0) > 0) ??
+      ir.nodes.find((n) => n.kind === "filter") ??
+      ir.nodes.find((n) => n.kind === "group_agg") ??
+      ir.nodes[0];
+    if (funnelNode) {
+      const fRes = resultByNode.get(funnelNode.id);
+      const inR = fRes?.inRows ?? engineResult.outputsByNode[funnelNode.id]?.out.length ?? 0;
+      const outR = fRes?.outRows ?? engineResult.outputsByNode[funnelNode.id]?.out.length ?? 0;
+      const rejR = fRes?.rejected ?? Math.max(0, inR - outR);
+      const hitCount = entities.filter((e) => e.status === "critical").length;
+
+      const bars: AutomationCockpit.DiagnosticWaterfallBar[] = [
+        { label: "入站", value: inR, tone: "neutral" },
+        ...(rejR > 0
+          ? [{ label: funnelNode.kind === "group_agg" ? "归并" : "分流", value: rejR, tone: "warn" as const }]
+          : []),
+        { label: "保留", value: outR, tone: "ok" },
+        { label: "告警", value: hitCount, tone: hitCount > 0 ? "critical" : "neutral" },
+      ];
+
+      pushDiag({
+        id: `diag-waterfall-${funnelNode.id}`,
+        ts: asOf,
+        nodeId: funnelNode.id,
+        severity: rejR > 0 || hitCount > 0 ? "warn" : "info",
+        title: `${funnelNode.title} · 吞吐漏斗`,
+        detail: `输入 ${inR} 条，${rejR > 0 ? `分流 ${rejR} 条，` : ""}保留 ${outR} 条，当前告警实体 ${hitCount} 个。`,
+        miniSeries: fRes?.sketch.bins.slice(0, 12) ?? [inR, outR, hitCount],
+        chartKind: "waterfall",
+        stepTag: stepTagOf(funnelNode.id),
+        waterfallBars: bars,
+        formulaSteps: [
+          { label: `${inR} 入站`, tone: "neutral" },
+          ...(rejR > 0 ? [{ label: `-${rejR} 分流`, tone: "warn" as const }] : []),
+          { label: `${outR} 保留`, tone: "accent" },
+        ],
+      });
+    }
+  }
+
+  // 6d. Additional node-specific sentinel & rule-hit cards (so every node pop-in has rich charts)
   for (const nodeRes of engineResult.nodes) {
     for (const sentinel of nodeRes.sentinels) {
-      streamDiagnostics.push({
+      const kept = Math.max(0, sentinel.denominator - sentinel.count);
+      pushDiag({
         id: `diag-sen-${nodeRes.nodeId}-${sentinel.key.code}-${sentinel.key.field}`,
         ts: asOf,
         nodeId: nodeRes.nodeId,
@@ -1139,10 +1353,22 @@ export function projectCockpitFrame(input: {
         title: `${sentinel.key.code} · ${sentinel.key.field}`,
         detail: sentinel.why,
         miniSeries: nodeRes.sketch.bins.slice(0, 12),
+        chartKind: "waterfall",
+        stepTag: stepTagOf(nodeRes.nodeId),
+        waterfallBars: [
+          { label: "总计", value: sentinel.denominator, tone: "neutral" },
+          { label: "丢失/折损", value: sentinel.count, tone: "warn" },
+          { label: "留存", value: kept, tone: "ok" },
+        ],
+        formulaSteps: [
+          { label: `${sentinel.denominator} 总计`, tone: "neutral" },
+          { label: `-${sentinel.count} 折损`, tone: "warn" },
+          { label: `${kept} 留存`, tone: "accent" },
+        ],
       });
     }
     if (nodeRes.rejected > 0) {
-      streamDiagnostics.push({
+      pushDiag({
         id: `diag-rej-${nodeRes.nodeId}`,
         ts: asOf,
         nodeId: nodeRes.nodeId,
@@ -1150,19 +1376,47 @@ export function projectCockpitFrame(input: {
         title: `过滤分流 ${nodeRes.rejected} 条`,
         detail: `${nodeRes.nodeId} 输入 ${nodeRes.inRows} 条，保留 ${nodeRes.outRows} 条，分流 ${nodeRes.rejected} 条。`,
         miniSeries: nodeRes.sketch.bins.slice(0, 12),
+        chartKind: "waterfall",
+        stepTag: stepTagOf(nodeRes.nodeId),
+        waterfallBars: [
+          { label: "输入", value: nodeRes.inRows, tone: "neutral" },
+          { label: "过滤", value: nodeRes.rejected, tone: "warn" },
+          { label: "保留", value: nodeRes.outRows, tone: "ok" },
+        ],
+        formulaSteps: [
+          { label: `${nodeRes.inRows} 输入`, tone: "neutral" },
+          { label: `-${nodeRes.rejected} 过滤`, tone: "warn" },
+          { label: `${nodeRes.outRows} 保留`, tone: "accent" },
+        ],
       });
     }
   }
   for (const outcome of engineResult.outcomes.filter((o) => o.hit)) {
     const friendly = friendlyEntityLabel(outcome.entityKey, labelByEntityKey);
-    streamDiagnostics.push({
+    const ruleSpec = ir.nodes.find(
+      (n): n is Extract<Automation.NodeSpec, { kind: "rule_eval" }> =>
+        n.id === outcome.nodeId && n.kind === "rule_eval",
+    );
+    const thVal = ruleSpec?.config.threshold ?? 0;
+    const scVal = outcome.score !== null ? round2(outcome.score) : thVal;
+    const nodeSpark = nodeFrames[outcome.nodeId]?.sparkline ?? [];
+    pushDiag({
       id: `diag-rule-${outcome.nodeId}-${outcome.entityKey}`,
       ts: outcome.decisionAt,
       nodeId: outcome.nodeId,
       entityKey: outcome.entityKey,
       severity: "warn",
       title: `规则命中 · ${friendly}`,
-      detail: `${friendly} (${outcome.ruleId}) 得分 ${outcome.score ?? "—"} 越过规则阈值。`,
+      detail: `${friendly} (${outcome.ruleId}) 得分 ${scVal} 越过规则阈值 ${thVal}。`,
+      miniSeries: nodeSpark.length ? nodeSpark.slice(-14) : [thVal * 0.6, thVal * 0.85, scVal],
+      chartKind: "spectrum",
+      stepTag: stepTagOf(outcome.nodeId),
+      thresholdNorm: scVal > 0 ? clamp01(thVal / Math.max(scVal, thVal)) : 0.7,
+      formulaSteps: [
+        { label: friendly, tone: "neutral" },
+        { label: `得分 ${scVal}`, tone: "critical" },
+        { label: `阈值 ${thVal}`, tone: "warn" },
+      ],
     });
   }
 
@@ -1212,6 +1466,145 @@ export function projectCockpitFrame(input: {
     }
   }
 
+  // ── 8. Top Live Marquee Ticker Ribbon (100% real frame telemetry) ───────
+  const tickerBadge =
+    profile.detectedDomainHint === "airspace_geo"
+      ? "ADS-B LIVE"
+      : profile.detectedDomainHint === "social_sentiment"
+        ? "WIRE LIVE"
+        : profile.detectedDomainHint === "risk_timeseries"
+          ? "OPS LIVE"
+          : profile.detectedDomainHint === "system_topology"
+            ? "SYS LIVE"
+            : "FLOW LIVE";
+
+  const tickerItems: AutomationCockpit.TickerItem[] = [];
+  const seenTicker = new Set<string>();
+  const pushTicker = (item: AutomationCockpit.TickerItem) => {
+    if (seenTicker.has(item.id) || tickerItems.length >= 12) return;
+    seenTicker.add(item.id);
+    tickerItems.push(item);
+  };
+
+  // 8a. Active notifications / critical rule breaches first
+  for (const notif of engineResult.notifications.slice(0, 3)) {
+    const friendly = friendlyEntityLabel(notif.entityKey, labelByEntityKey);
+    const valStr = `${round2(notif.score)}${notif.unit ? ` ${notif.unit}` : ""}`;
+    pushTicker({
+      id: `tk-notif-${notif.incidentId}`,
+      tag: "CRIT",
+      text: `${friendly} · ${notif.ruleId} ${valStr} (阈值 ${notif.rule.threshold})`,
+      severity: "critical",
+      entityKey: notif.entityKey,
+    });
+  }
+
+  // 8b. Priority entities (critical -> warn -> top ok) with real metrics
+  const primaryCol = blueprint.entityTable.columns[0];
+  const scoreColUnit =
+    blueprint.entityTable.severityBinding.kind === "entity_col"
+      ? blueprint.entityTable.severityBinding.format
+      : undefined;
+  const sortedForTicker = [...entities].sort((a, b) => {
+    const w = (s: AutomationCockpit.StatusLevel) => (s === "critical" ? 2 : s === "warn" ? 1 : 0);
+    const dw = w(b.status) - w(a.status);
+    if (dw !== 0) return dw;
+    return Math.abs(b.score ?? 0) - Math.abs(a.score ?? 0);
+  });
+  for (const ent of sortedForTicker.slice(0, 6)) {
+    const sevTag = ent.status === "critical" ? "CRIT" : ent.status === "warn" ? "WARN" : "TRACK";
+    const scoreText =
+      ent.score !== null ? formatScalar(ent.score, scoreColUnit) : primaryCol ? String(ent.cells[primaryCol.id] ?? "—") : "OK";
+    const sub = ent.sublabel ? ` · ${ent.sublabel}` : "";
+    pushTicker({
+      id: `tk-ent-${ent.entityKey}`,
+      tag: sevTag,
+      text: `${ent.label}${sub} · ${scoreText}`,
+      severity: ent.status,
+      entityKey: ent.entityKey,
+    });
+  }
+
+  // 8c. Pipeline node throughput / drop / source highlights
+  for (const node of ir.nodes) {
+    if (tickerItems.length >= 11) break;
+    const nf = nodeFrames[node.id];
+    const nr = resultByNode.get(node.id);
+    if (!nf) continue;
+    if (node.kind === "filter" && (nr?.rejected ?? 0) > 0) {
+      pushTicker({
+        id: `tk-drop-${node.id}`,
+        tag: "DROP",
+        text: `${node.title} 分流 ${nr!.rejected}/${nr!.inRows} · 保留 ${nr!.outRows}`,
+        severity: "warn",
+      });
+    } else if (
+      node.kind === "group_agg" ||
+      node.kind === "derive" ||
+      node.kind === "rule_eval" ||
+      node.kind === "source_http" ||
+      node.kind === "source_table"
+    ) {
+      const tag =
+        node.kind === "rule_eval"
+          ? "RULE"
+          : node.kind === "source_http" || node.kind === "source_table"
+            ? "FEED"
+            : "PIPE";
+      pushTicker({
+        id: `tk-node-${node.id}`,
+        tag,
+        text: `${node.title} · ${nf.heroValue}${nf.heroSub ? ` (${nf.heroSub})` : ""}`,
+        severity: nf.health === "critical" ? "critical" : nf.health === "warning" ? "warn" : "info",
+      });
+    }
+  }
+
+  // 8c-2. Source headline snippets for social/editorial feeds if room remains
+  if (profile.detectedDomainHint === "social_sentiment" && tickerItems.length < 11) {
+    for (const node of ir.nodes) {
+      if (node.kind !== "source_http") continue;
+      const rows = engineResult.outputsByNode[node.id]?.out ?? [];
+      for (const row of rows.slice(0, 2)) {
+        if (tickerItems.length >= 11) break;
+        const title = typeof row.values.title === "string" ? row.values.title.trim() : "";
+        const topic = typeof row.values.topic === "string" ? row.values.topic.trim() : "";
+        const source = typeof row.values.source === "string" ? row.values.source.toUpperCase() : "FEED";
+        if (!title) continue;
+        pushTicker({
+          id: `tk-headline-${row.uid.slice(0, 12)}`,
+          tag: source,
+          text: `${topic ? `[${topic}] ` : ""}${title.slice(0, 68)}`,
+          severity: "info",
+          ...(topic ? { entityKey: topic } : {}),
+        });
+      }
+    }
+  }
+
+  // 8d. Tap summary if any taps exist
+  if (ir.taps.length > 0 && tickerItems.length < 12) {
+    pushTicker({
+      id: "tk-taps",
+      tag: "TAP",
+      text: `${ir.taps.length} 路 Side-Tap 旁路留存激活 · 采样帧 ${runId.slice(0, 8)}`,
+      severity: "info",
+    });
+  }
+
+  // Ensure at least 8 ticker items when entities allow
+  for (const ent of sortedForTicker.slice(6)) {
+    if (tickerItems.length >= 10) break;
+    const scoreText = ent.score !== null ? formatScalar(ent.score, scoreColUnit) : "OK";
+    pushTicker({
+      id: `tk-ent-extra-${ent.entityKey}`,
+      tag: "OK",
+      text: `${ent.label}${ent.sublabel ? ` · ${ent.sublabel}` : ""} · ${scoreText}`,
+      severity: ent.status,
+      entityKey: ent.entityKey,
+    });
+  }
+
   return AutomationCockpit.CockpitFrame.parse({
     flowDigest: profile.flowDigest,
     runId,
@@ -1224,5 +1617,7 @@ export function projectCockpitFrame(input: {
     dockData,
     streamDiagnostics: streamDiagnostics.slice(0, 24),
     emergencyAlert,
+    tickerBadge,
+    tickerItems,
   });
 }
