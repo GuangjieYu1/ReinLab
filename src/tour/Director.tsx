@@ -11,9 +11,14 @@ import {
   TOUR_ALL_VO_URLS_BY_LANG,
   TOUR_BGM_URL,
   TOUR_TOTAL_SEC,
+  type TourAutoRevealConfig,
+  type TourBlankSlateSpec,
   type TourCueAction,
+  type TourRevealGroup,
   type TourSfxKind,
   type TourShowcaseKey,
+  type TourStageCurtainConfig,
+  type TourStageCurtainId,
   type TourStudioId,
   type TourVaultCategory,
   type TourVoClip,
@@ -32,6 +37,7 @@ import {
   setCameraFocus,
   setTourLoginUnlocked,
   showChapterBanner,
+  subscribeTourState,
   takeOverDemo,
   togglePause,
   TOUR_ENTRY_EVENT,
@@ -242,6 +248,629 @@ function dispatchTourLogin(detail: TourLoginEventDetail): void {
 
 function dispatchTourEntry(detail: TourEntryEventDetail): void {
   window.dispatchEvent(new CustomEvent<TourEntryEventDetail>(TOUR_ENTRY_EVENT, { detail }));
+}
+
+// ---------------------------------------------------------------------------
+// Walkthrough v5.2: Zero-Flash Stage Curtain + Progressive Emergence Engine
+// 100% Non-Destructive (ZERO DB writes, ZERO LLM calls, Atomic Instant Restore)
+// ---------------------------------------------------------------------------
+
+const CURTAIN_CLASSES = [
+  'tour-curtain-hidden',
+  'tour-curtain-chat-mask',
+  'tour-curtain-collapse',
+  'tour-emerge-in',
+  'tour-emerge-orange',
+  'tour-arrival-flash',
+  'tour-curtain-host',
+  'tour-stream-fresh',
+] as const;
+
+interface ActiveStageCurtain {
+  config: TourStageCurtainConfig;
+  observer: MutationObserver;
+  safetyTimer: number;
+  hosts: Set<HTMLElement>;
+  inPass: boolean;
+}
+
+let curtainEpoch = 0;
+const activeCurtains = new Map<TourStageCurtainId, ActiveStageCurtain>();
+const activeAutoObservers = new Set<MutationObserver>();
+const activeCurtainTimers = new Set<number>();
+
+function trackCurtainTimer(fn: () => void, ms: number): number {
+  const id = window.setTimeout(() => {
+    activeCurtainTimers.delete(id);
+    fn();
+  }, ms);
+  activeCurtainTimers.add(id);
+  return id;
+}
+
+function createBlankSlateElement(spec: TourBlankSlateSpec, curtainId: TourStageCurtainId): HTMLElement {
+  const root = document.createElement('div');
+  root.className = `tour-blank-slate${spec.compact ? ' is-compact' : ''}`;
+  root.setAttribute('data-tour-ephemeral', 'true');
+  root.setAttribute('data-tour-curtain-plate', curtainId);
+
+  const plate = document.createElement('div');
+  plate.className = 'tour-bs-plate';
+
+  const kicker = document.createElement('div');
+  kicker.className = 'tour-bs-kicker';
+  const dot = document.createElement('i');
+  dot.setAttribute('aria-hidden', 'true');
+  kicker.appendChild(dot);
+  kicker.appendChild(document.createTextNode(spec.kicker));
+
+  const title = document.createElement('h4');
+  title.className = 'tour-bs-title';
+  title.textContent = spec.title;
+
+  const desc = document.createElement('p');
+  desc.className = 'tour-bs-desc';
+  desc.textContent = spec.desc;
+
+  plate.appendChild(kicker);
+  plate.appendChild(title);
+  plate.appendChild(desc);
+
+  if (spec.tags && spec.tags.length > 0) {
+    const tagsWrap = document.createElement('div');
+    tagsWrap.className = 'tour-bs-tags';
+    for (const tag of spec.tags) {
+      const span = document.createElement('span');
+      span.textContent = tag;
+      tagsWrap.appendChild(span);
+    }
+    plate.appendChild(tagsWrap);
+  }
+
+  root.appendChild(plate);
+  return root;
+}
+
+function createMiniStandbyElement(text: string, curtainId: TourStageCurtainId): HTMLElement {
+  const bar = document.createElement('div');
+  bar.className = 'tour-blank-slate-mini';
+  bar.setAttribute('data-tour-ephemeral', 'true');
+  bar.setAttribute('data-tour-curtain-plate', curtainId);
+  const dot = document.createElement('i');
+  dot.setAttribute('aria-hidden', 'true');
+  bar.appendChild(dot);
+  bar.appendChild(document.createTextNode(text));
+  return bar;
+}
+
+function createStreamStandbyElement(text: string, curtainId: TourStageCurtainId): HTMLElement {
+  const bar = document.createElement('div');
+  bar.className = 'tour-stream-standby';
+  bar.setAttribute('data-tour-ephemeral', 'true');
+  bar.setAttribute('data-tour-curtain-stream-plate', curtainId);
+  const dot = document.createElement('i');
+  dot.setAttribute('aria-hidden', 'true');
+  bar.appendChild(dot);
+  bar.appendChild(document.createTextNode(text));
+  return bar;
+}
+
+function applyCurtainDomMask(entry: ActiveStageCurtain): void {
+  if (entry.inPass || typeof document === 'undefined') return;
+  entry.inPass = true;
+  const { config } = entry;
+
+  try {
+    for (const sel of config.hideSelectors) {
+      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+        if (el.getAttribute('data-tour-ephemeral') === 'true') return;
+        el.classList.add('tour-curtain-hidden');
+      });
+    }
+
+    if (config.collapseSelectors) {
+      for (const sel of config.collapseSelectors) {
+        document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+          if (el.getAttribute('data-tour-ephemeral') === 'true') return;
+          el.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+        });
+      }
+    }
+
+    if (config.maskStreamSelectors) {
+      for (const sel of config.maskStreamSelectors) {
+        document.querySelectorAll<HTMLElement>(sel).forEach((stream) => {
+          stream.classList.add('tour-stream-fresh');
+          Array.from(stream.children).forEach((child) => {
+            if (!(child instanceof HTMLElement)) return;
+            if (child.getAttribute('data-tour-ephemeral') === 'true') return;
+            child.classList.add('tour-curtain-hidden', 'tour-curtain-chat-mask');
+          });
+          if (
+            config.streamStandbyText &&
+            !stream.querySelector('[data-tour-ephem-role], [data-tour-curtain-stream-plate]')
+          ) {
+            stream.appendChild(createStreamStandbyElement(config.streamStandbyText, config.id));
+          }
+        });
+      }
+    }
+
+    if (config.blankSlate) {
+      const existingPlate = document.querySelector<HTMLElement>(
+        `[data-tour-curtain-plate="${config.id}"].tour-blank-slate`,
+      );
+      if (!existingPlate) {
+        const host = document.querySelector<HTMLElement>(config.blankSlate.hostSelector);
+        if (host) {
+          if (!host.classList.contains('sw-body')) {
+            host.classList.add('tour-curtain-host');
+            entry.hosts.add(host);
+          }
+          host.appendChild(createBlankSlateElement(config.blankSlate, config.id));
+        }
+      }
+
+      if (config.blankSlate.secondaryHostSelector && config.blankSlate.secondaryText) {
+        const existingMini = document.querySelector<HTMLElement>(
+          `[data-tour-curtain-plate="${config.id}"].tour-blank-slate-mini`,
+        );
+        if (!existingMini) {
+          const secHost = document.querySelector<HTMLElement>(config.blankSlate.secondaryHostSelector);
+          if (secHost) {
+            secHost.prepend(createMiniStandbyElement(config.blankSlate.secondaryText, config.id));
+          }
+        }
+      }
+    }
+  } finally {
+    entry.inPass = false;
+  }
+}
+
+function disarmSingleCurtainObserver(id: TourStageCurtainId): ActiveStageCurtain | null {
+  const existing = activeCurtains.get(id) ?? null;
+  if (!existing) return null;
+  try {
+    existing.observer.disconnect();
+  } catch {
+    /* ignore */
+  }
+  window.clearTimeout(existing.safetyTimer);
+  activeCurtainTimers.delete(existing.safetyTimer);
+  activeCurtains.delete(id);
+  return existing;
+}
+
+/**
+ * Arms a zero-flash Stage Curtain for a lab canvas/stream BEFORE React paints finished items.
+ * Combines document-level CSS rules (`html[data-tour-curtain-<id>="armed"]`) with a scoped
+ * `MutationObserver` + `.tour-curtain-hidden` tagging + Rhine Lab `.tour-blank-slate` plate.
+ */
+function armStageCurtain(config: TourStageCurtainConfig): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  disarmSingleCurtainObserver(config.id);
+
+  document.documentElement.removeAttribute(`data-tour-chat-mask-${config.id}`);
+  document.documentElement.setAttribute(`data-tour-curtain-${config.id}`, 'armed');
+
+  const entry: ActiveStageCurtain = {
+    config,
+    observer: null as unknown as MutationObserver,
+    safetyTimer: 0,
+    hosts: new Set<HTMLElement>(),
+    inPass: false,
+  };
+
+  entry.observer = new MutationObserver(() => {
+    applyCurtainDomMask(entry);
+  });
+
+  // Immediate synchronous pass catches already-mounted DOM with zero flash
+  applyCurtainDomMask(entry);
+  entry.observer.observe(document.body, { childList: true, subtree: true });
+
+  // Safety auto-disconnect ceiling prevents any leaked MutationObserver
+  const maxMs = Math.max(4000, config.maxArmedMs ?? 18000);
+  entry.safetyTimer = trackCurtainTimer(() => {
+    if (activeCurtains.get(config.id) === entry) {
+      disarmSingleCurtainObserver(config.id);
+    }
+  }, maxMs);
+
+  activeCurtains.set(config.id, entry);
+}
+
+function dissolveCurtainPlates(id: TourStageCurtainId, hosts?: Set<HTMLElement>): void {
+  if (typeof document === 'undefined') return;
+  const plates = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      `[data-tour-curtain-plate="${id}"], [data-tour-curtain-stream-plate="${id}"]`,
+    ),
+  );
+  if (plates.length === 0) {
+    hosts?.forEach((h) => h.classList.remove('tour-curtain-host'));
+    return;
+  }
+  plates.forEach((p) => p.classList.add('is-dissolving'));
+  trackCurtainTimer(() => {
+    plates.forEach((p) => {
+      try {
+        p.remove();
+      } catch {
+        /* ignore */
+      }
+    });
+    hosts?.forEach((h) => {
+      if (h.isConnected) h.classList.remove('tour-curtain-host');
+    });
+  }, 185);
+}
+
+async function staggerRevealElements(
+  elements: HTMLElement[],
+  opts: {
+    staggerMs: number;
+    maxStaggerItems?: number;
+    fromEnd?: boolean;
+    sfx?: 'key' | 'click';
+    orangePulse?: boolean;
+  },
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+  myEpoch: number,
+): Promise<void> {
+  const unique = elements.filter((el, idx) => el.isConnected && elements.indexOf(el) === idx);
+  if (unique.length === 0) return;
+
+  const limit = opts.maxStaggerItems ?? unique.length;
+  let toStagger: HTMLElement[];
+  let instantOthers: HTMLElement[];
+
+  if (opts.fromEnd && unique.length > limit) {
+    instantOthers = unique.slice(0, unique.length - limit);
+    toStagger = unique.slice(unique.length - limit);
+    // Unhide earlier scrollback immediately so scroll height stays consistent while latest items pop in
+    for (const el of instantOthers) {
+      el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
+    }
+  } else if (unique.length > limit) {
+    toStagger = unique.slice(0, limit);
+    instantOthers = unique.slice(limit);
+  } else {
+    toStagger = unique;
+    instantOthers = [];
+  }
+
+  for (let i = 0; i < toStagger.length; i++) {
+    if (signal.aborted || myEpoch !== curtainEpoch) return;
+    const el = toStagger[i];
+    if (!el.isConnected) continue;
+
+    el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
+    // Force reflow so the emergence keyframe always plays crisply
+    void el.offsetWidth;
+    el.classList.add('tour-emerge-in');
+    if (opts.orangePulse) el.classList.add('tour-emerge-orange');
+
+    if (opts.sfx === 'click') audio.sfxClick();
+    else if (opts.sfx === 'key') audio.sfxKey();
+
+    trackCurtainTimer(() => {
+      if (el.isConnected) {
+        el.classList.remove('tour-emerge-in', 'tour-emerge-orange');
+      }
+    }, 720);
+
+    if (i < toStagger.length - 1 && opts.staggerMs > 0) {
+      if (!(await sleep(opts.staggerMs, signal))) return;
+      if (myEpoch !== curtainEpoch) return;
+    }
+  }
+
+  if (!opts.fromEnd && instantOthers.length > 0 && !signal.aborted && myEpoch === curtainEpoch) {
+    for (const el of instantOthers) {
+      if (el.isConnected) {
+        el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
+      }
+    }
+  }
+}
+
+/**
+ * Dissolves the Rhine Lab blank-slate standby plate (180ms) and progressively materializes
+ * real DOM items group-by-group right after `↵ ENTER` + `LIVE ACK`.
+ */
+async function revealStageCurtain(
+  id: TourStageCurtainId,
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+  opts?: { delayMs?: number },
+): Promise<void> {
+  if (typeof document === 'undefined') return;
+  const myEpoch = curtainEpoch;
+  const entry = activeCurtains.get(id);
+
+  if (!entry) {
+    document.documentElement.removeAttribute(`data-tour-curtain-${id}`);
+    dissolveCurtainPlates(id);
+    return;
+  }
+
+  const { config, hosts } = entry;
+
+  // Final synchronous sweep ensures every mounted element carries `.tour-curtain-hidden` BEFORE removing CSS scope
+  applyCurtainDomMask(entry);
+  disarmSingleCurtainObserver(id);
+
+  if (config.keepChatMasked !== false && config.maskStreamSelectors?.length) {
+    document.documentElement.setAttribute(`data-tour-chat-mask-${id}`, 'active');
+  } else if (config.maskStreamSelectors?.length) {
+    for (const sel of config.maskStreamSelectors) {
+      document.querySelectorAll<HTMLElement>(sel).forEach((s) => s.classList.remove('tour-stream-fresh'));
+    }
+  }
+
+  document.documentElement.removeAttribute(`data-tour-curtain-${id}`);
+  dissolveCurtainPlates(id, hosts);
+
+  const startDelay = opts?.delayMs ?? config.revealStartDelayMs ?? 180;
+  if (startDelay > 0) {
+    if (!(await sleep(startDelay, signal)) || myEpoch !== curtainEpoch) return;
+  }
+
+  // Unhide instant-reveal auxiliary elements (e.g. group headings / stats strip)
+  if (config.instantRevealSelectors) {
+    for (const sel of config.instantRevealSelectors) {
+      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+        el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
+        el.classList.add('tour-emerge-in');
+        trackCurtainTimer(() => {
+          if (el.isConnected) el.classList.remove('tour-emerge-in');
+        }, 560);
+      });
+    }
+  }
+
+  // Launch configured stagger groups (overlapping cleanly via per-group `delayBeforeMs`)
+  const groups: TourRevealGroup[] = config.revealGroups ?? [];
+  if (groups.length > 0) {
+    await Promise.all(
+      groups.map(async (g) => {
+        if (g.delayBeforeMs && g.delayBeforeMs > 0) {
+          if (!(await sleep(g.delayBeforeMs, signal)) || myEpoch !== curtainEpoch) return;
+        }
+        const matched = Array.from(document.querySelectorAll<HTMLElement>(g.selector)).filter(
+          (el) => el.getAttribute('data-tour-ephemeral') !== 'true',
+        );
+        await staggerRevealElements(
+          matched,
+          {
+            staggerMs: g.staggerMs,
+            maxStaggerItems: g.maxStaggerItems,
+            fromEnd: g.fromEnd,
+            sfx: g.sfx,
+            orangePulse: g.orangePulse,
+          },
+          audio,
+          signal,
+          myEpoch,
+        );
+      }),
+    );
+  }
+
+  // Safety sweep: ensure no non-chat hidden item in `hideSelectors` / `collapseSelectors` remains stuck hidden
+  if (!signal.aborted && myEpoch === curtainEpoch) {
+    for (const sel of [...config.hideSelectors, ...(config.collapseSelectors ?? [])]) {
+      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+        if (el.classList.contains('tour-curtain-chat-mask')) return;
+        el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+      });
+    }
+    if (config.keepChatMasked === false && config.maskStreamSelectors) {
+      for (const sel of config.maskStreamSelectors) {
+        document.querySelectorAll<HTMLElement>(sel).forEach((stream) => {
+          stream.classList.remove('tour-stream-fresh');
+          Array.from(stream.children).forEach((ch) => {
+            if (ch instanceof HTMLElement) {
+              ch.classList.remove('tour-curtain-hidden', 'tour-curtain-chat-mask');
+            }
+          });
+          stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' });
+        });
+      }
+    }
+  }
+}
+
+/**
+ * Zero-flash auto-stagger reveal for newly mounted tab views (RSCH `02 通信` bus rows,
+ * CURR `02 群研与藏书` 3 experts, ENGR `02 拍板` CHG-013 spec, ENGR `03 落地` 8 execution log rows).
+ */
+function armAndAutoReveal(
+  cfg: TourAutoRevealConfig,
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+  scopeRoot?: ParentNode | null,
+): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  const myEpoch = curtainEpoch;
+  const queryRoot = (): ParentNode =>
+    scopeRoot && (!(scopeRoot instanceof Node) || scopeRoot.isConnected) ? scopeRoot : document;
+
+  const maskMatched = (): HTMLElement[] => {
+    const items = Array.from(queryRoot().querySelectorAll<HTMLElement>(cfg.selector)).filter(
+      (el) => el.getAttribute('data-tour-ephemeral') !== 'true',
+    );
+    for (const el of items) {
+      el.classList.add('tour-curtain-hidden');
+    }
+    return items;
+  };
+
+  let revealed = false;
+  const obs = new MutationObserver(() => {
+    if (revealed || myEpoch !== curtainEpoch || signal.aborted) return;
+    const found = maskMatched();
+    if (found.length > 0) {
+      revealed = true;
+      // Wait 1 short tick so React commits all sibling items in the same list before staggering
+      trackCurtainTimer(() => {
+        if (myEpoch !== curtainEpoch || signal.aborted) {
+          obs.disconnect();
+          activeAutoObservers.delete(obs);
+          return;
+        }
+        const batch = maskMatched();
+        obs.disconnect();
+        activeAutoObservers.delete(obs);
+        void staggerRevealElements(
+          batch,
+          {
+            staggerMs: cfg.staggerMs,
+            maxStaggerItems: cfg.maxStaggerItems,
+            sfx: cfg.sfx,
+            orangePulse: cfg.orangePulse,
+          },
+          audio,
+          signal,
+          myEpoch,
+        );
+      }, 36);
+    }
+  });
+
+  activeAutoObservers.add(obs);
+  obs.observe(document.body, { childList: true, subtree: true });
+
+  // Safety timeout: disconnect cleanly and unhide if target view never mounted
+  trackCurtainTimer(() => {
+    if (!revealed) {
+      revealed = true;
+      obs.disconnect();
+      activeAutoObservers.delete(obs);
+      queryRoot()
+        .querySelectorAll<HTMLElement>(cfg.selector)
+        .forEach((el) => el.classList.remove('tour-curtain-hidden'));
+    }
+  }, Math.max(1500, cfg.waitTimeoutMs ?? 4500));
+}
+
+/**
+ * Atomic, guaranteed synchronous cleanup of EVERY active Stage Curtain, MutationObserver,
+ * emergence animation class, chat mask, and ephemeral blank-slate/ghost node.
+ * Called unconditionally on ESC Takeover, Exit, Seek, Pause-reset, Act switch, and Unmount.
+ */
+function clearAllStageCurtains(opts?: { preservePreloginFrame?: boolean }): void {
+  curtainEpoch++;
+
+  for (const [, entry] of activeCurtains) {
+    try {
+      entry.observer.disconnect();
+    } catch {
+      /* ignore */
+    }
+    window.clearTimeout(entry.safetyTimer);
+  }
+  activeCurtains.clear();
+
+  for (const obs of activeAutoObservers) {
+    try {
+      obs.disconnect();
+    } catch {
+      /* ignore */
+    }
+  }
+  activeAutoObservers.clear();
+
+  for (const tid of activeCurtainTimers) {
+    window.clearTimeout(tid);
+  }
+  activeCurtainTimers.clear();
+
+  if (typeof document === 'undefined') return;
+
+  const html = document.documentElement;
+  for (const attr of Array.from(html.attributes)) {
+    if (attr.name.startsWith('data-tour-curtain-') || attr.name.startsWith('data-tour-chat-mask-')) {
+      html.removeAttribute(attr.name);
+    }
+  }
+
+  const classSelector = CURTAIN_CLASSES.map((c) => `.${c}`).join(', ');
+  document.querySelectorAll<HTMLElement>(classSelector).forEach((el) => {
+    el.classList.remove(...CURTAIN_CLASSES);
+  });
+
+  const ephemSel = opts?.preservePreloginFrame
+    ? '[data-tour-ephemeral="true"]:not([data-tour-prelogin-frame="true"])'
+    : '[data-tour-ephemeral="true"]';
+  document.querySelectorAll(ephemSel).forEach((node) => {
+    try {
+      node.remove();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+// One-shot handoff Inbox guard: when ESC / Takeover flips `tourPlaying` from true -> false,
+// `WorkbenchStudio`'s `<InboxHost autoOpen={!tourPlaying} />` may immediately auto-pop
+// `.ibx-scrim` ("上线时待批准") over the newly taken-over workspace. Dismiss that single
+// auto-open cleanly while preserving normal manual `收件箱` clicks afterward.
+let handoffInboxCleanup: (() => void) | null = null;
+
+function clearHandoffInboxDismissGuard(): void {
+  if (handoffInboxCleanup) {
+    const fn = handoffInboxCleanup;
+    handoffInboxCleanup = null;
+    fn();
+  }
+}
+
+function armHandoffInboxDismissGuard(windowMs = 1500): void {
+  clearHandoffInboxDismissGuard();
+  if (typeof document === 'undefined' || !document.body) return;
+
+  const tryDismissOnce = (): boolean => {
+    const btn = document.querySelector<HTMLButtonElement>('.ibx-scrim button.ibx-later');
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  };
+
+  if (tryDismissOnce()) return;
+
+  const obs = new MutationObserver(() => {
+    if (tryDismissOnce()) {
+      clearHandoffInboxDismissGuard();
+    }
+  });
+
+  const onManualInboxClick = (e: Event) => {
+    const target = e.target as Element | null;
+    if (target?.closest('.ibx-open')) {
+      clearHandoffInboxDismissGuard();
+    }
+  };
+
+  const timer = window.setTimeout(() => {
+    clearHandoffInboxDismissGuard();
+  }, windowMs);
+
+  handoffInboxCleanup = () => {
+    window.clearTimeout(timer);
+    try {
+      obs.disconnect();
+    } catch {
+      /* ignore */
+    }
+    document.removeEventListener('pointerdown', onManualInboxClick, true);
+  };
+
+  obs.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('pointerdown', onManualInboxClick, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +1243,15 @@ async function performSimulateChatTurn(
         );
       }
 
+      // Remove any fresh-session standby banner right as operator hits Enter
+      liveStream.querySelectorAll('[data-tour-curtain-stream-plate]').forEach((n) => {
+        try {
+          n.remove();
+        } catch {
+          /* ignore */
+        }
+      });
+
       appendEphemeralChatBubble(liveStream, {
         kind: 'user',
         senderLabel: 'OPERATOR',
@@ -635,45 +1273,85 @@ async function performSimulateChatTurn(
       }
     }
 
-    // 4. Hold ~900ms so the viewer unmistakably reads the reply
-    const replyHoldMs = (action.reactionHoldMs ?? 1400) < 900 ? 840 : 920;
+    // Trigger progressive Blank-Slate -> Real Data Emergence right after `↵ ENTER` + `LIVE ACK`!
+    let revealPromise: Promise<void> | null = null;
+    if (action.revealCurtainId) {
+      const isFastTutor = (action.reactionHoldMs ?? 1400) < 900;
+      revealPromise = revealStageCurtain(action.revealCurtainId, audio, signal, {
+        delayMs: isFastTutor ? 100 : 420,
+      });
+    }
+
+    // 4. Hold briefly so the viewer unmistakably reads the reply before camera pulls back to reveal emergence
+    const replyHoldMs = action.revealCurtainId
+      ? (action.reactionHoldMs ?? 1400) < 900
+        ? 540
+        : 600
+      : (action.reactionHoldMs ?? 1400) < 900
+        ? 840
+        : 920;
     if (!(await sleep(replyHoldMs, signal))) return;
     if (signal.aborted) return;
 
-    // 5. Smoothly pull camera lens back to `scale = 1` and spotlight `reactionSelector`
-    if (action.reactionSelector) {
-      const reactEl = await waitForElement(
-        () => {
-          const all = Array.from(document.querySelectorAll<HTMLElement>(action.reactionSelector!));
-          const vis = all.filter(isVisible);
-          return vis.find(isInViewport) ?? vis[0] ?? null;
-        },
-        1800,
-        signal,
-      );
-      if (reactEl && !signal.aborted) {
-        if (!isInViewport(reactEl)) {
-          reactEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          if (!(await sleep(140, signal))) return;
+    // 5. Smoothly pull camera lens back to `scale = 1` and spotlight `reactionSelector` (or multi-panel union)
+    if (action.reactionSelector || action.reactionHighlightSelectors?.length) {
+      let focusRect: CameraFocusRect | null = null;
+
+      if (action.reactionHighlightSelectors && action.reactionHighlightSelectors.length > 0) {
+        const rects: CameraFocusRect[] = [];
+        for (const sel of action.reactionHighlightSelectors) {
+          const hit = Array.from(document.querySelectorAll<HTMLElement>(sel)).find(isVisible);
+          if (hit) rects.push(getUnscaledRect(hit));
         }
-        if (reactEl.isConnected && !signal.aborted) {
-          myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(reactEl), {
-            scale: 1,
-            dim: 0.42,
-            label: action.reactionLabel ?? 'LIVE RESPONSE',
-          });
-          audio.sfxExtract();
-          const holdMs = Math.max(600, action.reactionHoldMs ?? 1500);
-          if (await sleep(holdMs, signal)) {
-            if (myCamGen === cameraFocusGen && !signal.aborted) {
-              resetCameraFocus();
-            }
+        if (rects.length > 0) {
+          const minL = Math.min(...rects.map((r) => r.left));
+          const minT = Math.min(...rects.map((r) => r.top));
+          const maxR = Math.max(...rects.map((r) => r.left + r.width));
+          const maxB = Math.max(...rects.map((r) => r.top + r.height));
+          focusRect = { left: minL, top: minT, width: maxR - minL, height: maxB - minT };
+        }
+      }
+
+      if (!focusRect && action.reactionSelector) {
+        const reactEl = await waitForElement(
+          () => {
+            const all = Array.from(document.querySelectorAll<HTMLElement>(action.reactionSelector!));
+            const vis = all.filter(isVisible);
+            return vis.find(isInViewport) ?? vis[0] ?? null;
+          },
+          1800,
+          signal,
+        );
+        if (reactEl && !signal.aborted) {
+          if (!isInViewport(reactEl)) {
+            reactEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            if (!(await sleep(140, signal))) return;
           }
-          return;
+          if (reactEl.isConnected && !signal.aborted) {
+            focusRect = getUnscaledRect(reactEl);
+          }
         }
+      }
+
+      if (focusRect && !signal.aborted) {
+        myCamGen = applyCameraFocusOnUnscaledRect(focusRect, {
+          scale: 1,
+          dim: action.revealCurtainId ? 0.34 : 0.42,
+          label: action.reactionLabel ?? 'LIVE RESPONSE',
+        });
+        audio.sfxExtract();
+        const holdMs = Math.max(600, action.reactionHoldMs ?? 1500);
+        if (await sleep(holdMs, signal)) {
+          if (myCamGen === cameraFocusGen && !signal.aborted) {
+            resetCameraFocus();
+          }
+        }
+        if (revealPromise) await revealPromise;
+        return;
       }
     }
 
+    if (revealPromise) await revealPromise;
     if (myCamGen === cameraFocusGen && !signal.aborted) {
       resetCameraFocus();
     }
@@ -687,10 +1365,15 @@ async function performSimulateChatTurn(
 }
 
 /**
- * ENGR `03 落地` Post-Dispatch Task Flow (`engr-build-flow`):
- * Demonstrates how `TSK-231` flows after `02 拍板` through a sleek ephemeral
- * 4-stage Task Lifecycle Progression Ribbon while stepping through the real
- * right/bottom inspector tabs (`阶段轨迹` -> `Git Diff` -> `执行日志`) and spotlighting `04 验收 →`.
+ * ENGR `03 落地` Post-Dispatch Live Kanban Task Flow (`engr-build-flow`):
+ * - Hides the static Lane 3 `TSK-231` card initially and injects an ephemeral live-flowing
+ *   `TSK-231` card inside Lane 1 (`01 执行中 · CODING & GATES`).
+ * - Advances the 4-stage lifecycle ribbon + Lane 1 card status pill & orange progress bar
+ *   (`QUEUED 18%` -> `CODING · 3 VUE FILES 58%` -> `BUILD H5 PASS 92%`) while opening
+ *   real `阶段轨迹` & `Git Diff` below.
+ * - At Stage 4 (`04 READY`), removes the Lane 1 ghost card, restores Lane 1 empty state,
+ *   emerges the REAL `TSK-231` card (`100%` + `04 验收 →`) into Lane 3 (`03 待验收`) with
+ *   a Rhine-orange arrival flash, and progressively stagger-reveals the real 8 `执行日志` rows!
  */
 async function performEngrBuildFlow(
   action: Extract<TourCueAction, { type: 'engr-build-flow' }>,
@@ -700,6 +1383,7 @@ async function performEngrBuildFlow(
   const ids = await loadShowcaseIds();
   if (signal.aborted) return;
   const targetTaskId = action.taskId || ids?.engrTaskId || 'TSK-231';
+  const targetChangeId = ids?.engrChangeId || 'CHG-013';
 
   const board = await waitForElement(
     () => {
@@ -711,16 +1395,139 @@ async function performEngrBuildFlow(
   );
   if (!board || signal.aborted) return;
 
-  // Ensure target task card (`TSK-231`) is selected so bottom inspector loads its real trace/diff/logs
-  const findTaskCard = (): HTMLElement | null => {
-    const cards = Array.from(board.querySelectorAll<HTMLElement>('article.enlive-card')).filter(isVisible);
+  // Locate Lane 1 (`01 执行中`) & Lane 3 (`03 待验收`) and the real `TSK-231` card (even while curtain-collapsed!)
+  const lane1Head = board.querySelector<HTMLElement>('section.enlive-lane:nth-child(1) .enlive-lane-head');
+  const lane3Head = board.querySelector<HTMLElement>('section.enlive-lane:nth-child(3) .enlive-lane-head');
+  const lane1RealEm = lane1Head?.querySelector<HTMLElement>('em:not([data-tour-ephemeral="true"])') ?? null;
+  const lane3RealEm = lane3Head?.querySelector<HTMLElement>('em:not([data-tour-ephemeral="true"])') ?? null;
+  const lane1Body = board.querySelector<HTMLElement>('section.enlive-lane:nth-child(1) .enlive-lane-body');
+  const lane3Body = board.querySelector<HTMLElement>('section.enlive-lane:nth-child(3) .enlive-lane-body');
+
+  const findRealTaskCard = (): HTMLElement | null => {
+    const cards = Array.from(
+      board.querySelectorAll<HTMLElement>('article.enlive-card:not([data-tour-ephemeral="true"])'),
+    );
     return cards.find((c) => (c.textContent ?? '').includes(targetTaskId)) ?? cards[0] ?? null;
   };
-  const taskCard = await waitForElement(findTaskCard, 2500, signal);
-  if (taskCard && taskCard.dataset.active !== 'true' && !signal.aborted) {
-    taskCard.click();
-    if (!(await sleep(180, signal))) return;
+  const realTaskCard = await waitForElement(findRealTaskCard, 2500, signal);
+  if (realTaskCard && realTaskCard.dataset.active !== 'true' && !signal.aborted) {
+    realTaskCard.click();
+    if (!(await sleep(140, signal))) return;
   }
+
+  // Ensure static Lane 3 card & Lane 1 `.xp-empty` are collapsed cleanly even if jumped mid-act
+  const lane1Empty = lane1Body?.querySelector<HTMLElement>('.xp-empty:not([data-tour-ephemeral="true"])') ?? null;
+  if (realTaskCard) realTaskCard.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+  if (lane1Empty) lane1Empty.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+
+  // Ephemerally reflect `01` in Lane 1 header and `00` in Lane 3 header while `TSK-231` flows in Lane 1
+  const lane1LiveEm = document.createElement('em');
+  lane1LiveEm.className = 'tour-lane-count-live';
+  lane1LiveEm.setAttribute('data-tour-ephemeral', 'true');
+  lane1LiveEm.textContent = '01';
+  const lane3ZeroEm = document.createElement('em');
+  lane3ZeroEm.setAttribute('data-tour-ephemeral', 'true');
+  lane3ZeroEm.textContent = '00';
+  if (lane1Head && lane1RealEm) {
+    lane1RealEm.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+    lane1Head.appendChild(lane1LiveEm);
+  }
+  if (lane3Head && lane3RealEm) {
+    lane3RealEm.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+    lane3Head.appendChild(lane3ZeroEm);
+  }
+
+  // Extract authentic title & repo badges from real `TSK-231` card so Lane 1 ghost mirrors real data 1:1
+  const realTitle =
+    realTaskCard?.querySelector('.enlive-card-title')?.textContent?.trim() ||
+    '商品发布页右侧出界修复';
+  const realRepoBadges = realTaskCard
+    ? Array.from(realTaskCard.querySelectorAll<HTMLElement>('.enlive-card-top .enlive-badge'))
+        .map((b) => (b.textContent ?? '').trim())
+        .filter((txt) => txt && txt !== targetTaskId && txt !== targetChangeId)
+        .slice(0, 1)
+    : ['admin-h5'];
+
+  // Build ephemeral live-flowing `TSK-231` card inside Lane 1 (`01 执行中 · CODING & GATES`)
+  const ghostCard = document.createElement('article');
+  ghostCard.className = 'enlive-card rh-working tour-ghost-task';
+  ghostCard.setAttribute('data-tour-ephemeral', 'true');
+  ghostCard.setAttribute('data-tour-ghost-task', targetTaskId);
+  ghostCard.setAttribute('data-active', 'true');
+
+  const gTop = document.createElement('div');
+  gTop.className = 'enlive-card-top';
+  const bId = document.createElement('span');
+  bId.className = 'enlive-badge is-ink';
+  bId.textContent = targetTaskId;
+  const bChg = document.createElement('span');
+  bChg.className = 'enlive-badge is-accent';
+  bChg.textContent = targetChangeId;
+  gTop.appendChild(bId);
+  gTop.appendChild(bChg);
+  for (const rn of realRepoBadges) {
+    const bRepo = document.createElement('span');
+    bRepo.className = 'enlive-badge';
+    bRepo.textContent = rn;
+    gTop.appendChild(bRepo);
+  }
+
+  const gStatusRow = document.createElement('div');
+  gStatusRow.className = 'tour-ghost-status-row';
+  const gPill = document.createElement('span');
+  gPill.className = 'tour-ghost-pill';
+  const gPillDot = document.createElement('i');
+  gPillDot.setAttribute('aria-hidden', 'true');
+  const gPillTxt = document.createElement('span');
+  gPillTxt.textContent = 'QUEUED';
+  gPill.appendChild(gPillDot);
+  gPill.appendChild(gPillTxt);
+  const gPct = document.createElement('b');
+  gPct.className = 'tour-ghost-pct';
+  gPct.textContent = '18%';
+  gStatusRow.appendChild(gPill);
+  gStatusRow.appendChild(gPct);
+
+  const gTitle = document.createElement('div');
+  gTitle.className = 'enlive-card-title';
+  gTitle.textContent = realTitle;
+
+  const gProg = document.createElement('div');
+  gProg.className = 'enlive-progress';
+  const gProgFill = document.createElement('div');
+  gProgFill.style.width = '18%';
+  gProg.appendChild(gProgFill);
+
+  const gFoot = document.createElement('div');
+  gFoot.className = 'tour-ghost-foot';
+  gFoot.textContent = '已签收 CHG-013，正在分配隔离工作树…';
+
+  ghostCard.appendChild(gTop);
+  ghostCard.appendChild(gStatusRow);
+  ghostCard.appendChild(gTitle);
+  ghostCard.appendChild(gProg);
+  ghostCard.appendChild(gFoot);
+
+  const lane3Wait = document.createElement('div');
+  lane3Wait.className = 'xp-empty tour-lane3-wait';
+  lane3Wait.setAttribute('data-tour-ephemeral', 'true');
+  lane3Wait.textContent = `${targetTaskId} 正在 01 执行中 · 自检通过后流转至此`;
+
+  if (lane1Body) lane1Body.appendChild(ghostCard);
+  if (lane3Body) lane3Body.appendChild(lane3Wait);
+
+  const updateGhostCard = (opts: { pill: string; pct: number; summary: string; pass?: boolean }) => {
+    if (lane1Body && !ghostCard.isConnected) lane1Body.appendChild(ghostCard);
+    gPillTxt.textContent = opts.pill;
+    if (opts.pass) gPill.dataset.stage = 'pass';
+    else delete gPill.dataset.stage;
+    gProgFill.style.width = `${opts.pct}%`;
+    gFoot.textContent = opts.summary;
+    gPct.textContent = `${opts.pct}%`;
+    ghostCard.classList.remove('is-stage-pulse');
+    void ghostCard.offsetWidth;
+    ghostCard.classList.add('is-stage-pulse');
+  };
 
   // Mount sleek ephemeral Task Lifecycle Progression Ribbon directly above `.enlive-board`
   const STAGES = [
@@ -745,7 +1552,7 @@ async function performEngrBuildFlow(
   headLeft.appendChild(document.createTextNode('BLUEPRINT POST-DISPATCH LIFECYCLE // 任务流转'));
   const headTask = document.createElement('span');
   headTask.className = 'ttf-head-task';
-  headTask.textContent = `${targetTaskId} // ${ids?.engrChangeId || 'CHG-013'} · 7ac11f23 (3 Vue files +70/-11)`;
+  headTask.textContent = `${targetTaskId} // ${targetChangeId} · 7ac11f23 (3 Vue files +70/-11)`;
   head.appendChild(headLeft);
   head.appendChild(headTask);
 
@@ -787,99 +1594,165 @@ async function performEngrBuildFlow(
 
   board.parentElement?.insertBefore(ribbon, board);
 
-  const totalMs = Math.max(4200, action.durationMs ?? 7600);
+  const totalMs = Math.max(4200, action.durationMs ?? 7400);
   const stepBudget = Math.floor(totalMs / 4);
+  const inspectorEl =
+    board.nextElementSibling instanceof HTMLElement ? board.nextElementSibling : null;
 
   const clickInspectorTab = (label: string): HTMLElement | null => {
-    const inspector = board.nextElementSibling instanceof HTMLElement ? board.nextElementSibling : board.parentElement;
-    const btns = Array.from((inspector ?? document).querySelectorAll<HTMLElement>('.enlive-bar-right > button'));
+    const root = inspectorEl ?? board.parentElement ?? document;
+    const btns = Array.from(root.querySelectorAll<HTMLElement>('.enlive-bar-right > button'));
     const hit = btns.find((b) => isInteractive(b) && (b.textContent ?? '').trim() === label) ?? null;
     if (hit) hit.click();
     return hit;
   };
 
-  const getInspectorScroll = (): HTMLElement | null => {
-    const inspector = board.nextElementSibling instanceof HTMLElement ? board.nextElementSibling : board.parentElement;
-    const el = (inspector ?? document).querySelector<HTMLElement>('.enlive-scroll');
-    return el && isVisible(el) ? el : null;
+  const restoreRealLane3Card = () => {
+    try { ghostCard.remove(); } catch { /* ignore */ }
+    try { lane3Wait.remove(); } catch { /* ignore */ }
+    try { lane1LiveEm.remove(); } catch { /* ignore */ }
+    try { lane3ZeroEm.remove(); } catch { /* ignore */ }
+    if (lane1RealEm && lane1RealEm.isConnected) {
+      lane1RealEm.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+    }
+    if (lane3RealEm && lane3RealEm.isConnected) {
+      lane3RealEm.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+    }
+    if (action.revealCurtainId) {
+      disarmSingleCurtainObserver(action.revealCurtainId);
+      document.documentElement.removeAttribute(`data-tour-curtain-${action.revealCurtainId}`);
+    } else {
+      disarmSingleCurtainObserver('engr-build');
+      document.documentElement.removeAttribute('data-tour-curtain-engr-build');
+    }
+    if (lane1Empty && lane1Empty.isConnected) {
+      lane1Empty.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+    }
+    const cardToReveal = realTaskCard?.isConnected ? realTaskCard : findRealTaskCard();
+    if (cardToReveal) {
+      cardToReveal.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+      void cardToReveal.offsetWidth;
+      cardToReveal.classList.add('tour-emerge-in', 'tour-arrival-flash');
+      trackCurtainTimer(() => {
+        if (cardToReveal.isConnected) {
+          cardToReveal.classList.remove('tour-emerge-in', 'tour-arrival-flash');
+        }
+      }, 960);
+    }
+  };
+
+  const unionRectOf = (els: Array<HTMLElement | null>): CameraFocusRect => {
+    const rects = els.filter((e): e is HTMLElement => Boolean(e && isVisible(e))).map(getUnscaledRect);
+    if (rects.length === 0) return getUnscaledRect(board);
+    const minL = Math.min(...rects.map((r) => r.left));
+    const minT = Math.min(...rects.map((r) => r.top));
+    const maxR = Math.max(...rects.map((r) => r.left + r.width));
+    const maxB = Math.max(...rects.map((r) => r.top + r.height));
+    return { left: minL, top: minT, width: maxR - minL, height: maxB - minT };
   };
 
   let myCamGen = 0;
+  let restoredToLane3 = false;
   try {
-    // Stage 01: Dispatched -> Spotlight 3-lane Kanban (`执行中 / 阻塞 / 待验收`)
-    myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(board), {
+    // Stage 01: Dispatched -> `TSK-231` live in Lane 1 (`QUEUED · 18%`)
+    myCamGen = applyCameraFocusOnUnscaledRect(unionRectOf([ribbon, board]), {
       scale: 1,
-      dim: 0.42,
-      label: action.beaconLabel ?? '01 DISPATCHED · 3-LANE KANBAN',
+      dim: 0.28,
+      label: action.beaconLabel ?? '01 DISPATCHED · TSK-231 IN LANE 01',
     });
     audio.sfxClick();
-    if (!(await sleep(Math.round(stepBudget * 0.9), signal))) return;
+    if (!(await sleep(Math.round(stepBudget * 0.78), signal))) return;
 
-    // Stage 02: Running -> Click `阶段轨迹` & spotlight real milestones
+    // Stage 02: Running -> Lane 1 advances (`CODING · 3 VUE FILES · 58%`) + open `阶段轨迹` below!
     setStage(1);
+    updateGhostCard({
+      pill: 'CODING · 3 VUE FILES',
+      pct: 58,
+      summary: 'DSH 隔离分支改码：3 个 Vue 视图 (+70/-11)',
+    });
     const traceBtn = clickInspectorTab('阶段轨迹');
     if (traceBtn) pulseTourBeacon(traceBtn, '阶段轨迹 · 3 MILESTONES', 900);
     audio.sfxClick();
-    if (!(await sleep(160, signal))) return;
-    const tracePane = getInspectorScroll();
-    if (tracePane && !signal.aborted) {
-      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(tracePane), {
-        scale: 1.14,
-        dim: 0.44,
-        label: '02 RUNNING · 阶段轨迹 (8% → 38% → 100%)',
-      });
-    }
-    if (!(await sleep(Math.max(700, Math.round(stepBudget * 0.95) - 160), signal))) return;
+    // Frame ribbon + 3-lane board + inspector cleanly with zero label overlap
+    myCamGen = applyCameraFocusOnUnscaledRect(unionRectOf([ribbon, board, inspectorEl]), {
+      scale: 1,
+      dim: 0.26,
+      label: '02 RUNNING · CODING 3 VUE FILES (58%)',
+    });
+    if (!(await sleep(Math.max(950, Math.round(stepBudget * 0.96)), signal))) return;
 
-    // Stage 03: Build Pass -> Click `Git Diff` (brief inspect) then rich dwell on `执行日志` (8 real lifecycle steps!)
+    // Stage 03: Build Pass -> Lane 1 advances (`BUILD H5 PASS · 92%`) + open `Git Diff` below!
     setStage(2);
+    updateGhostCard({
+      pill: 'BUILD H5 PASS',
+      pct: 92,
+      summary: 'build_h5 自检零报错 · 7ac11f23 待推测试服',
+      pass: true,
+    });
     const diffBtn = clickInspectorTab('Git Diff');
     if (diffBtn) pulseTourBeacon(diffBtn, 'GIT DIFF · 7ac11f23', 800);
     audio.sfxShutter();
-    if (!(await sleep(200, signal))) return;
-    const diffPane = getInspectorScroll();
-    if (diffPane && !signal.aborted) {
-      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(diffPane), {
-        scale: 1.14,
-        dim: 0.44,
-        label: '03 BUILD PASS · GIT DIFF (7ac11f23 · +70/-11)',
-      });
-    }
-    if (!(await sleep(Math.max(650, Math.round(stepBudget * 0.72) - 200), signal))) return;
+    myCamGen = applyCameraFocusOnUnscaledRect(unionRectOf([ribbon, board, inspectorEl]), {
+      scale: 1,
+      dim: 0.26,
+      label: '03 BUILD PASS · GIT DIFF (+70/-11 · 92%)',
+    });
+    if (!(await sleep(Math.max(820, Math.round(stepBudget * 0.8)), signal))) return;
 
-    // Stage 04: Ready for UAT -> Click `执行日志` (8 real lifecycle logs: plan-confirm -> dsh_code -> build_h5 -> to_test), then spotlight `04 验收 →`!
+    // Stage 04: Ready for UAT -> Lane 1 ghost removed, REAL `TSK-231` card emerges in Lane 3 (`100%` + `04 验收 →`)
+    // AND real 8 `执行日志` rows stream in progressively (`120ms` each)!
     setStage(3);
-    const logsBtn = clickInspectorTab('执行日志');
-    if (logsBtn) pulseTourBeacon(logsBtn, '执行日志 · 8 LIFECYCLE STEPS', 950);
-    audio.sfxClick();
-    if (!(await sleep(180, signal))) return;
-    const logsPane = getInspectorScroll();
-    if (logsPane && !signal.aborted) {
-      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(logsPane), {
-        scale: 1.12,
-        dim: 0.44,
-        label: '04 READY · 执行日志 (dsh_code → build_h5 → to_test)',
-      });
+    restoreRealLane3Card();
+    restoredToLane3 = true;
+    audio.sfxExtract();
+
+    // Release spotlight dimmer so BOTH Lane 3 arrived card & streaming `执行日志` are crystal clear
+    if (myCamGen === cameraFocusGen) {
+      resetCameraFocus();
     }
-    if (!(await sleep(Math.max(780, Math.round(stepBudget * 0.72)), signal))) return;
+
+    // Arm zero-flash stagger reveal on the 8 real `执行日志` rows right BEFORE clicking `执行日志`
+    const logStaggerMs = action.logStaggerMs ?? 120;
+    armAndAutoReveal(
+      {
+        selector: '.enlive-scroll > div > div:not(.xp-empty)',
+        staggerMs: logStaggerMs,
+        maxStaggerItems: 10,
+        sfx: 'key',
+        orangePulse: true,
+        waitTimeoutMs: 2200,
+      },
+      audio,
+      signal,
+      inspectorEl,
+    );
+
+    const logsBtn = clickInspectorTab('执行日志');
+    if (logsBtn) pulseTourBeacon(logsBtn, '执行日志 · LIVE STREAMING TELEMETRY', 1100);
+    audio.sfxClick();
+
+    // Let all 8 log rows visibly pour in (~960ms) before spotlighting `04 验收 →`
+    if (!(await sleep(Math.max(1050, logStaggerMs * 8 + 160), signal))) return;
     if (signal.aborted) return;
 
     const verifyJumpBtn =
       findButtonByText('04 验收', '.enlive-board') ??
       findTabByLabel('验收', '.en-tabs');
     if (verifyJumpBtn && !signal.aborted) {
-      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(verifyJumpBtn), {
-        scale: 1,
-        dim: 0.42,
-        label: '04 READY · 推测试服待验收 → 04 验收',
-      });
-      pulseTourBeacon(verifyJumpBtn, '04 验收 →', 1200);
-      audio.sfxExtract();
-      await sleep(Math.max(650, Math.round(stepBudget * 0.62)), signal);
+      pulseTourBeacon(verifyJumpBtn, '04 验收 → READY', 1400);
+      audio.sfxResolve();
+      await sleep(Math.max(700, Math.round(stepBudget * 0.6)), signal);
     }
   } finally {
+    if (!restoredToLane3) {
+      restoreRealLane3Card();
+    }
     if (signal.aborted) {
-      try { ribbon.remove(); } catch { /* ignore */ }
+      try {
+        ribbon.remove();
+      } catch {
+        /* ignore */
+      }
       resetCameraFocus();
     } else if (myCamGen === cameraFocusGen) {
       resetCameraFocus();
@@ -2525,7 +3398,7 @@ async function performEngrPlanDemo(
       resetCameraFocus();
     }
 
-    // 4. Switch selector to real `CHG-013` revealing real screenshot, 3-col brief, and right-side `DSH 主控`
+    // 4. Switch selector to real `CHG-013` and progressively stagger-reveal its spec sections & `DSH 主控` messages!
     const selectEl = await waitForElement(
       () => {
         const sel = document.querySelector<HTMLSelectElement>('.enlive-bar select.en-live-tool-select');
@@ -2534,17 +3407,36 @@ async function performEngrPlanDemo(
       2600,
       signal,
     );
+    let dshRevealPromise: Promise<void> | null = null;
     if (selectEl && selectEl instanceof HTMLSelectElement && !signal.aborted) {
       const hasOpt = Array.from(selectEl.options).some((o) => o.value === targetChangeId);
       const chosen = hasOpt
         ? targetChangeId
         : Array.from(selectEl.options).find((o) => o.value && o.value !== '__new__')?.value;
       if (chosen) {
+        // Zero-flash auto-stagger on `CHG-013` spec sections as React renders them
+        armAndAutoReveal(
+          {
+            selector: '.enlive-scroll .rh-panel figure, .enlive-scroll .rh-panel .rh-card, .enlive-scroll > div > .rh-card',
+            staggerMs: 120,
+            maxStaggerItems: 8,
+            sfx: 'key',
+            orangePulse: true,
+            waitTimeoutMs: 2600,
+          },
+          audio,
+          signal,
+        );
         pulseTourBeacon(selectEl, `SELECT ${chosen}`, 900);
         audio.sfxShutter();
         setNativeSelectValue(selectEl, chosen);
-        if (!(await sleep(360, signal))) return;
+        if (action.revealCurtainId) {
+          dshRevealPromise = revealStageCurtain(action.revealCurtainId, audio, signal, { delayMs: 220 });
+        }
+        if (!(await sleep(320, signal))) return;
       }
+    } else if (action.revealCurtainId) {
+      dshRevealPromise = revealStageCurtain(action.revealCurtainId, audio, signal, { delayMs: 80 });
     }
 
     // Spotlight real CHG-013 card + right-side DSH Master transcript
@@ -2555,12 +3447,13 @@ async function performEngrPlanDemo(
     if (chgPanel && isVisible(chgPanel) && !signal.aborted) {
       myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(chgPanel), {
         scale: 1,
-        dim: 0.4,
+        dim: 0.36,
         label: `${targetChangeId} · REAL SPEC & SCREENSHOT`,
       });
       if (!(await sleep(halfMs, signal))) return;
     }
 
+    if (dshRevealPromise) await dshRevealPromise;
     const dshDock = document.querySelector<HTMLElement>('.enlive-dock-col, aside.ad');
     if (dshDock && isVisible(dshDock) && !signal.aborted) {
       const dshStream = dshDock.querySelector<HTMLElement>('.ad-stream');
@@ -2574,7 +3467,7 @@ async function performEngrPlanDemo(
       }
       myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(dshDock), {
         scale: 1,
-        dim: 0.4,
+        dim: 0.36,
         label: action.beaconLabel ?? 'DSH 主控 · DECISION & DISPATCH',
       });
       audio.sfxExtract();
@@ -2777,12 +3670,44 @@ export function TourDirector() {
     return next.signal;
   };
 
-  // Dispose audio engine on unmount
+  // Synchronous tourStore watcher: guarantees instant atomic curtain cleanup on Takeover/Exit/Seek/Pause/Restart
+  useEffect(() => {
+    let prevPhase = getTourState().phase;
+    let prevSeekSeq = getTourState().seekRequest?.seq ?? 0;
+    let prevRestartSeq = getTourState().restartSeq;
+    return subscribeTourState(() => {
+      const cur = getTourState();
+      const nextSeekSeq = cur.seekRequest?.seq ?? 0;
+      const enteringHandoffFromTour =
+        (prevPhase === 'playing' || prevPhase === 'paused') && cur.phase === 'handoff';
+      const leavingHandoff = prevPhase === 'handoff' && cur.phase !== 'handoff';
+      const shouldClean =
+        (cur.phase !== prevPhase &&
+          (cur.phase === 'handoff' || cur.phase === 'idle' || cur.phase === 'gate' || cur.phase === 'paused')) ||
+        nextSeekSeq !== prevSeekSeq ||
+        cur.restartSeq !== prevRestartSeq;
+      prevPhase = cur.phase;
+      prevSeekSeq = nextSeekSeq;
+      prevRestartSeq = cur.restartSeq;
+      if (shouldClean) {
+        clearAllStageCurtains();
+      }
+      if (enteringHandoffFromTour) {
+        armHandoffInboxDismissGuard();
+      } else if (leavingHandoff) {
+        clearHandoffInboxDismissGuard();
+      }
+    });
+  }, []);
+
+  // Dispose audio engine & all stage curtains on unmount
   useEffect(() => {
     return () => {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
       clearCameraFocusSafe();
+      clearAllStageCurtains();
+      clearHandoffInboxDismissGuard();
       cleanupTourEphemeralDom();
       audioRef.current?.dispose();
       audioRef.current = null;
@@ -2834,6 +3759,8 @@ export function TourDirector() {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
+        clearAllStageCurtains();
+        clearCameraFocusSafe();
         if (current.phase === 'gate') {
           exitDemoMode();
         } else if (current.phase === 'playing' || current.phase === 'paused') {
@@ -4007,6 +4934,7 @@ export function TourDirector() {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
       clearCameraFocusSafe();
+      clearAllStageCurtains();
       cleanupTourEphemeralDom();
       audio.stop();
       if (state.phase === 'idle') {
@@ -4024,6 +4952,7 @@ export function TourDirector() {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
       clearCameraFocusSafe();
+      clearAllStageCurtains();
       cleanupTourEphemeralDom();
       audio.stop();
       return;
@@ -4033,6 +4962,7 @@ export function TourDirector() {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
       clearCameraFocusSafe();
+      clearAllStageCurtains();
       audio.pause();
       return;
     }
@@ -4046,6 +4976,7 @@ export function TourDirector() {
     if (isFreshRestart) {
       lastRestartSeqRef.current = state.restartSeq;
       if (seekReq) lastSeekSeqRef.current = seekReq.seq;
+      clearAllStageCurtains();
       resetTourReplay();
       firedCuesRef.current.clear();
       firedVoRef.current.clear();
@@ -4060,6 +4991,7 @@ export function TourDirector() {
       void audio.start(0);
     } else if (isNewSeek && seekReq) {
       lastSeekSeqRef.current = seekReq.seq;
+      clearAllStageCurtains();
       const targetAct = TOUR_ACTS[seekReq.actIndex] ?? TOUR_ACTS[0];
       firedCuesRef.current.clear();
       firedVoRef.current.clear();
@@ -4111,18 +5043,19 @@ export function TourDirector() {
 
     const tick = () => {
       if (signal.aborted) return;
+      // Dismiss any auto-opened Inbox approval modal so it never obscures the active walkthrough
+      const inboxLater = document.querySelector<HTMLElement>('.ibx-scrim button.ibx-later');
+      if (inboxLater && isInteractive(inboxLater)) {
+        inboxLater.click();
+      }
       const t = audio.getCurrentTime();
       const { act, index, localSec } = getActAtTime(t);
 
-      // Clean camera & ephemeral chat/ribbon nodes on Act transitions (preserve in-flight offscreen prelogin iframe)
+      // Clean camera, stage curtains & ephemeral chat/ribbon nodes on Act transitions (preserve offscreen prelogin iframe)
       if (index !== lastActIdxRef.current) {
         clearCameraFocusSafe();
         if (lastActIdxRef.current >= 0) {
-          document
-            .querySelectorAll('[data-tour-ephemeral="true"]:not([data-tour-prelogin-frame="true"])')
-            .forEach((el) => {
-              try { el.remove(); } catch { /* ignore */ }
-            });
+          clearAllStageCurtains({ preservePreloginFrame: true });
         }
         if (index >= 1 && index < TOUR_ACTS.length - 1) {
           showChapterBanner(
@@ -4151,11 +5084,17 @@ export function TourDirector() {
         }
       }
 
-      // Fire any newly reached DOM / audio choreography cues
+      // Fire any newly reached DOM / audio choreography cues (arming zero-flash curtains synchronously BEFORE cue runs!)
       act.cues.forEach((cue, ci) => {
         const key = `${act.id}:${ci}`;
         if (!firedCuesRef.current.has(key) && localSec >= cue.atSec) {
           firedCuesRef.current.add(key);
+          if (cue.armCurtain) {
+            armStageCurtain(cue.armCurtain);
+          }
+          if (cue.autoReveal) {
+            armAndAutoReveal(cue.autoReveal, audio, signal);
+          }
           void executeCue(cue.action, index, signal);
         }
       });

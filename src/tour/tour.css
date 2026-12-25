@@ -2184,6 +2184,454 @@
   box-shadow: 0 0 8px #ff7a1a;
 }
 
+/* ============================================================================
+ * Walkthrough v5.2 — Zero-Flash Stage Curtain, Blank-Slate Standby Plates,
+ * Progressive Staggered Emergence, and ENGR 03 Live Kanban Task Flow
+ * ========================================================================== */
+
+/* ── 1. Zero-Flash Armed Curtain Rules (active on 0ms React first paint) ── */
+html[data-tour-curtain-rsch-swarm='armed'] .sw-roster .sw-roster-group button:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-roster .sw-roster-group > .rh-micro:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-tree .sw-root:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-tree .sw-v2-strip:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-tree .sw-subs > .sw-sub:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-tree .sw-thread:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-reason:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-bar .sw-nums:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-swarm='armed'] .sw-bar .sw-q strong:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-dials:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-bpfield:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-dos-annot:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-dos-memo:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter #curr-dos-seal:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-bp-actions:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-tutor='armed'] #curr-tutor-mounts > button:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw-wall-grid article.cw-wall-card:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .ex-list button:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .ex-list .exl-xp-sub:not([data-tour-ephemeral='true']) {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Zero-flash pre-existing chat stream masking & ENGR 03 static Lane 3 hide */
+html[data-tour-curtain-rsch-swarm='armed'] .sw aside.ad .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-chat-mask-rsch-swarm='active'] .sw aside.ad .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-chat-scroll > *:not([data-tour-ephemeral='true']),
+html[data-tour-chat-mask-curr-v01='active'] #curr-chat-scroll > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-tutor='armed'] #curr-tutor-body > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] aside.cr-shell-dock .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-chat-mask-crtv-world='active'] aside.cr-shell-dock .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .exl-dock .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-chat-mask-expl-plan='active'] .exl-dock .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-engr-plan='armed'] .enlive-dock-col .ad-stream > *:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-engr-build='armed'] .enlive-board > section.enlive-lane:nth-child(3) article.enlive-card:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-engr-build='armed'] .enlive-board > section.enlive-lane:nth-child(1) .xp-empty:not([data-tour-ephemeral='true']) {
+  display: none !important;
+}
+
+/* Individual element-level curtain classes applied by MutationObserver & stripped on reveal / cleanup */
+.tour-curtain-hidden {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.tour-curtain-hidden.tour-curtain-chat-mask,
+.tour-curtain-hidden.tour-curtain-collapse {
+  display: none !important;
+}
+
+/* Keep ephemeral Operator + AI Live ACK bubbles positioned cleanly inside the lower camera-focus frame */
+.tour-stream-fresh {
+  justify-content: flex-end !important;
+  align-content: end !important;
+}
+
+/* Temporarily establish relative positioning context on blank-slate hosts without layout shift */
+.tour-curtain-host {
+  position: relative !important;
+  min-height: 240px;
+}
+
+/* ── 2. Crisp Rhine Lab Blank-Slate Standby Plate (.tour-blank-slate) ──── */
+.tour-blank-slate {
+  position: absolute;
+  inset: 12px;
+  z-index: 25;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background:
+    linear-gradient(to right, rgba(20, 18, 19, 0.038) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(20, 18, 19, 0.038) 1px, transparent 1px),
+    rgba(251, 251, 249, 0.96);
+  background-size: 28px 28px, 28px 28px, 100% 100%;
+  border: 1px dashed rgba(20, 18, 19, 0.28);
+  pointer-events: none;
+  animation: tour-bs-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.sw-body > .tour-blank-slate {
+  inset: 0;
+  border: 0;
+}
+
+.tour-blank-slate.is-dissolving {
+  animation: tour-bs-out 180ms cubic-bezier(0.4, 0, 1, 1) forwards !important;
+}
+
+.tour-bs-plate {
+  position: relative;
+  width: min(420px, 100%);
+  padding: 18px 20px 16px;
+  background: #fbfbf9;
+  border: 1px solid #141213;
+  border-left: 3.5px solid #ff7a1a;
+  box-shadow: 0 12px 32px rgba(20, 18, 19, 0.09);
+  display: grid;
+  gap: 8px;
+}
+
+.tour-bs-kicker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #6b6865;
+}
+
+.tour-bs-kicker i {
+  width: 6px;
+  height: 6px;
+  background: #ff7a1a;
+  box-shadow: 0 0 8px rgba(255, 122, 26, 0.65);
+  animation: to-pulse 1.5s ease-in-out infinite;
+}
+
+.tour-bs-title {
+  margin: 0;
+  font-family: var(--rh-f-display, 'Archivo', sans-serif);
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1.1;
+  text-transform: uppercase;
+  color: #141213;
+}
+
+.tour-bs-desc {
+  margin: 0;
+  font-family: var(--rh-f-ui, 'DM Sans', 'Noto Sans SC', sans-serif);
+  font-size: 13px;
+  line-height: 1.55;
+  color: #3a3837;
+}
+
+.tour-bs-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.tour-bs-tags span {
+  padding: 2px 7px;
+  border: 1px solid rgba(20, 18, 19, 0.18);
+  background: #f0eeea;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  color: #3a3837;
+}
+
+/* Compact variant for narrow Explorer stop lists (220–260px) */
+.tour-blank-slate.is-compact {
+  inset: 6px;
+  padding: 10px;
+  align-content: start;
+}
+
+.tour-blank-slate.is-compact .tour-bs-plate {
+  padding: 12px 12px 11px;
+  gap: 6px;
+}
+
+.tour-blank-slate.is-compact .tour-bs-title {
+  font-size: 13.5px;
+  letter-spacing: 0.04em;
+}
+
+.tour-blank-slate.is-compact .tour-bs-desc {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tour-blank-slate.is-compact .tour-bs-tags span {
+  font-size: 8.5px;
+  padding: 2px 5px;
+}
+
+/* Minimal inline standby indicators for left roster & masked chat streams */
+.tour-blank-slate-mini {
+  margin: 10px 10px 6px;
+  padding: 9px 11px;
+  border: 1px dashed rgba(20, 18, 19, 0.28);
+  border-left: 3px solid #ff7a1a;
+  background: #f7f5f0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  color: #4c4946;
+  animation: tour-bs-in 180ms ease both;
+}
+
+.tour-blank-slate-mini i {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: #ff7a1a;
+  animation: to-pulse 1.4s ease-in-out infinite;
+}
+
+.tour-blank-slate-mini.is-dissolving {
+  animation: tour-bs-out 180ms ease forwards !important;
+}
+
+.tour-stream-standby {
+  margin: auto 0 6px;
+  padding: 9px 12px;
+  border: 1px dashed rgba(20, 18, 19, 0.24);
+  border-left: 3px solid #ff7a1a;
+  background: rgba(251, 251, 249, 0.92);
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: #5b5854;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: tour-bs-in 180ms ease both;
+}
+
+.tour-stream-standby i {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: #ff7a1a;
+  animation: to-pulse 1.5s ease-in-out infinite;
+}
+
+.tour-stream-standby.is-dissolving {
+  animation: tour-bs-out 160ms ease forwards !important;
+}
+
+@keyframes tour-bs-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes tour-bs-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.98); }
+}
+
+/* ── 3. Progressive Staggered Emergence Animation (.tour-emerge-in) ─────── */
+.tour-emerge-in {
+  animation: tour-emerge-pop 440ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+.tour-emerge-in.tour-emerge-orange {
+  animation: tour-emerge-pop 440ms cubic-bezier(0.16, 1, 0.3, 1) both,
+             tour-emerge-ring 680ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+.tour-arrival-flash {
+  animation: tour-arrival-pop 520ms cubic-bezier(0.16, 1, 0.3, 1) both,
+             tour-arrival-glow 920ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+@keyframes tour-emerge-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tour-emerge-ring {
+  0% {
+    box-shadow: 0 0 0 1.5px #ff7a1a, 0 0 22px rgba(255, 122, 26, 0.38);
+    outline: 1.5px solid rgba(255, 122, 26, 0.85);
+    outline-offset: -1px;
+  }
+  55% {
+    box-shadow: 0 0 0 1px rgba(255, 122, 26, 0.45), 0 0 14px rgba(255, 122, 26, 0.2);
+    outline: 1px solid rgba(255, 122, 26, 0.45);
+    outline-offset: 0;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    outline: 1px solid transparent;
+    outline-offset: 0;
+  }
+}
+
+@keyframes tour-arrival-pop {
+  0% {
+    opacity: 0;
+    transform: translateX(-22px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes tour-arrival-glow {
+  0% {
+    border-color: #ff7a1a;
+    box-shadow: inset 4px 0 0 #ff7a1a, 0 0 0 2px #ff7a1a, 0 10px 30px rgba(255, 122, 26, 0.4);
+    background-color: #fff6ed;
+  }
+  60% {
+    border-color: #ff7a1a;
+    box-shadow: inset 3.5px 0 0 #ff7a1a, 0 0 18px rgba(255, 122, 26, 0.22);
+    background-color: #fffaf5;
+  }
+  100% {
+    box-shadow: inset 3px 0 0 #ff7a1a;
+  }
+}
+
+/* ── 4. ENGR 03 Build Live-Flowing Lane 1 Ghost Task Card ───────────────── */
+.tour-ghost-task {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border-color: #ff7a1a !important;
+  border-left: 3.5px solid #ff7a1a !important;
+  background: #fffaf5 !important;
+  box-shadow: 0 8px 24px rgba(255, 122, 26, 0.16);
+  animation: tour-emerge-pop 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-ghost-task > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tour-ghost-task .enlive-card-title {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tour-ghost-task.is-stage-pulse {
+  animation: tour-emerge-ring 560ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-ghost-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tour-ghost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 7px;
+  background: #141213;
+  border: 1px solid #ff7a1a;
+  color: #ffb066;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tour-ghost-pill i {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #ff7a1a;
+  box-shadow: 0 0 8px #ff7a1a;
+  animation: to-pulse 1s ease-in-out infinite;
+}
+
+.tour-ghost-pill[data-stage='pass'] {
+  background: #e9f5d0;
+  border-color: #6b9e1f;
+  color: #254106;
+}
+
+.tour-ghost-pill[data-stage='pass'] i {
+  background: #6b9e1f;
+  box-shadow: 0 0 8px rgba(107, 158, 31, 0.7);
+}
+
+.tour-ghost-pct {
+  flex: none;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  color: #c95200;
+}
+
+.tour-ghost-task .enlive-progress {
+  height: 5px;
+  background: rgba(20, 18, 19, 0.1);
+}
+
+.tour-ghost-task .enlive-progress > div {
+  background: linear-gradient(90deg, #ff7a1a, #ffb066);
+  transition: width 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: 0 0 10px rgba(255, 122, 26, 0.45);
+}
+
+.tour-ghost-foot {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #3a3837;
+  overflow-wrap: anywhere;
+}
+
+.enlive-lane-head em.tour-lane-count-live {
+  background: #ff7a1a !important;
+  color: #141213 !important;
+  box-shadow: 0 0 10px rgba(255, 122, 26, 0.45);
+}
+
+.tour-lane3-wait {
+  border: 1px dashed rgba(255, 122, 26, 0.45) !important;
+  background: rgba(255, 122, 26, 0.04) !important;
+  color: #6b6865 !important;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  padding: 18px 12px;
+  text-align: center;
+}
+
 /* ── Reduced motion safety ──────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   .tour-camera-stage,
@@ -2201,6 +2649,16 @@
   .tour-ephem-msg,
   .tour-task-flow-ribbon,
   .ttf-head-left i,
+  .tour-blank-slate,
+  .tour-blank-slate-mini,
+  .tour-blank-slate-mini i,
+  .tour-stream-standby,
+  .tour-stream-standby i,
+  .tour-bs-kicker i,
+  .tour-emerge-in,
+  .tour-arrival-flash,
+  .tour-ghost-task,
+  .tour-ghost-pill i,
   .tl-boot,
   .tl-probing,
   .tl-lockdown,

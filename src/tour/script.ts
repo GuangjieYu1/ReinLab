@@ -85,6 +85,73 @@ export interface TourVoClip {
   role: TourVoiceRole;
 }
 
+export type TourStageCurtainId =
+  | 'rsch-swarm'
+  | 'curr-v01'
+  | 'curr-tutor'
+  | 'crtv-world'
+  | 'expl-plan'
+  | 'engr-plan'
+  | 'engr-build';
+
+export interface TourRevealGroup {
+  selector: string;
+  staggerMs: number;
+  delayBeforeMs?: number;
+  maxStaggerItems?: number;
+  /** Reveal from the tail of the list (e.g. latest chat messages) while unhiding earlier history immediately. */
+  fromEnd?: boolean;
+  sfx?: 'key' | 'click';
+  orangePulse?: boolean;
+}
+
+export interface TourBlankSlateSpec {
+  hostSelector: string;
+  kicker: string;
+  title: string;
+  desc: string;
+  tags?: string[];
+  compact?: boolean;
+  /** Optional secondary compact plate (e.g. RSCH left roster standby indicator). */
+  secondaryHostSelector?: string;
+  secondaryText?: string;
+}
+
+export interface TourStageCurtainConfig {
+  id: TourStageCurtainId;
+  /** Selectors hidden with `.tour-curtain-hidden` while armed (zero flash). */
+  hideSelectors: string[];
+  /** Selectors collapsed (`display: none`) while armed (e.g. Lane 3 static card & Lane 1 empty state). */
+  collapseSelectors?: string[];
+  /** Chat stream containers whose pre-existing children are masked while armed. */
+  maskStreamSelectors?: string[];
+  /** Optional subtle standby line inside masked chat stream before `↵ ENTER`. */
+  streamStandbyText?: string;
+  /** Keep pre-existing chat history masked after reveal until Act switch / Takeover / Exit (default true). */
+  keepChatMasked?: boolean;
+  /** Optional Rhine Lab blank-slate standby plate rendered inside empty canvas while armed. */
+  blankSlate?: TourBlankSlateSpec;
+  /** Ordered/parallel staggered emergence groups triggered by `revealStageCurtain(id)`. */
+  revealGroups?: TourRevealGroup[];
+  /** Selectors unhidden immediately (no stagger) at reveal start. */
+  instantRevealSelectors?: string[];
+  /** Delay (ms) after `LIVE ACK` before starting staggered emergence (default 220). */
+  revealStartDelayMs?: number;
+  /** Safety auto-disconnect ceiling for the curtain MutationObserver (ms, default 18000). */
+  maxArmedMs?: number;
+}
+
+export interface TourAutoRevealConfig {
+  /** Selectors to zero-flash hide on tab/view mount, then stagger-reveal automatically. */
+  selector: string;
+  staggerMs: number;
+  maxStaggerItems?: number;
+  sfx?: 'key' | 'click';
+  orangePulse?: boolean;
+  /** Max time (ms) to wait for items to mount before timing out cleanly (default 4500). */
+  waitTimeoutMs?: number;
+}
+
 export type TourCueAction =
   | { type: 'lockdown'; stage: TourLockdownStage; progress?: number }
   | { type: 'navigate'; search: string; sfx?: TourSfxKind }
@@ -123,8 +190,12 @@ export type TourCueAction =
       zoomScale?: number;
       goalBadge?: string;
       reactionSelector?: string;
+      /** Optional multi-selector union for post-reply spotlight framing (e.g. RSCH roster + center task tree). */
+      reactionHighlightSelectors?: string[];
       reactionLabel?: string;
       reactionHoldMs?: number;
+      /** Stage curtain ID revealed progressively right after `↵ ENTER` + `LIVE ACK`. */
+      revealCurtainId?: TourStageCurtainId;
     }
   /**
    * Silent offscreen pre-login into `/t/eng2_d2fecb68/admin/` via loopback auto-login-credentials
@@ -144,6 +215,10 @@ export type TourCueAction =
       taskId?: string;
       durationMs?: number;
       beaconLabel?: string;
+      /** Optional stage curtain ID armed on `03 落地` mount for Lane 1 -> Lane 3 live flow. */
+      revealCurtainId?: TourStageCurtainId;
+      /** Per-row stagger interval (ms) when streaming the real `执行日志` rows. */
+      logStaggerMs?: number;
     }
   /**
    * Inter-lab 3D ArchiveField transition (~4.5–5.0s, zero loading flash):
@@ -307,6 +382,8 @@ export type TourCueAction =
       composeMs?: number;
       inspectChangeMs?: number;
       beaconLabel?: string;
+      /** Optional stage curtain ID revealed progressively when switching to `CHG-013`. */
+      revealCurtainId?: TourStageCurtainId;
     }
   /**
    * ENGR `04 验收` live visible automated browser test:
@@ -367,6 +444,10 @@ export interface TourCue {
   /** Offset in seconds relative to this act's startSec. */
   atSec: number;
   action: TourCueAction;
+  /** Optional zero-flash Stage Curtain armed synchronously right before this cue runs. */
+  armCurtain?: TourStageCurtainConfig;
+  /** Optional quick auto-stagger emergence fired once target items mount after this cue. */
+  autoReveal?: TourAutoRevealConfig;
 }
 
 export interface TourAct {
@@ -614,6 +695,55 @@ export const TOUR_ACTS: readonly TourAct[] = [
     cues: [
       {
         atSec: 0.0,
+        armCurtain: {
+          id: 'rsch-swarm',
+          hideSelectors: [
+            '.sw-roster .sw-roster-group button',
+            '.sw-roster .sw-roster-group > .rh-micro',
+            '.sw-tree .sw-root',
+            '.sw-tree .sw-v2-strip',
+            '.sw-tree .sw-subs > .sw-sub',
+            '.sw-tree .sw-thread',
+            '.sw-reason',
+            '.sw-bar .sw-nums',
+            '.sw-bar .sw-q strong',
+          ],
+          maskStreamSelectors: ['.sw aside.ad .ad-stream'],
+          streamStandbyText: 'NEW SESSION // 等待向负责人 AI 下达调研课题与预算',
+          keepChatMasked: true,
+          blankSlate: {
+            hostSelector: '.sw-body',
+            kicker: 'RL-RSCH // ARCHIVE STANDBY',
+            title: 'SWARM STANDBY',
+            desc: '等待向负责人 AI 下达调研课题与预算',
+            tags: ['0/6 SEATS IDLE', 'BUDGET LOCK READY', 'AWAITING BRIEF'],
+            secondaryHostSelector: '.sw-roster',
+            secondaryText: '0/6 席位待命 · 等待建队',
+          },
+          instantRevealSelectors: [
+            '.sw-bar .sw-nums',
+            '.sw-bar .sw-q strong',
+            '.sw-reason',
+            '.sw-roster .sw-roster-group > .rh-micro',
+          ],
+          revealGroups: [
+            {
+              selector: '.sw-roster .sw-roster-group button',
+              staggerMs: 100,
+              delayBeforeMs: 40,
+              sfx: 'click',
+              orangePulse: true,
+            },
+            {
+              selector: '.sw-tree .sw-root, .sw-tree .sw-v2-strip, .sw-tree .sw-subs > .sw-sub, .sw-tree .sw-thread',
+              staggerMs: 180,
+              delayBeforeMs: 140,
+              sfx: 'key',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 180,
+        },
         action: { type: 'navigate-showcase', key: 'rschProposal', face: 'swarm', sfx: 'shutter' },
       },
       // Cinema Zoom into Lead AI composer -> type -> ↵ ENTER -> instant reply -> pull back to 6-role roster!
@@ -630,12 +760,21 @@ export const TOUR_ACTS: readonly TourAct[] = [
           zoomScale: 1.25,
           goalBadge: 'GOAL // 下达调研任务与预算',
           reactionSelector: '.sw-roster',
-          reactionLabel: '6-ROLE SWARM · 六席编队即刻启动',
+          reactionHighlightSelectors: ['.sw-roster', '.sw-center'],
+          reactionLabel: '6-ROLE SWARM · 六席编队与任务树即刻启动',
           reactionHoldMs: 2100,
+          revealCurtainId: 'rsch-swarm',
         },
       },
       {
         atSec: 11.4,
+        autoReveal: {
+          selector: 'aside.sw-log ol > li',
+          staggerMs: 45,
+          maxStaggerItems: 16,
+          sfx: 'key',
+          orangePulse: true,
+        },
         action: {
           type: 'click-tab',
           label: '通信',
@@ -840,6 +979,46 @@ export const TOUR_ACTS: readonly TourAct[] = [
     cues: [
       {
         atSec: 0.0,
+        armCurtain: {
+          id: 'curr-v01',
+          hideSelectors: [
+            '#curr-v01 .curr-charter .curr-dials',
+            '#curr-v01 .curr-charter .curr-bpfield',
+            '#curr-v01 .curr-charter .curr-dos-annot',
+            '#curr-v01 .curr-charter .curr-dos-memo',
+            '#curr-v01 .curr-charter #curr-dos-seal',
+            '#curr-v01 .curr-charter .curr-bp-actions',
+          ],
+          maskStreamSelectors: ['#curr-chat-scroll'],
+          streamStandbyText: 'NEW SESSION // 学习顾问待命 · 等待输入学习目标',
+          keepChatMasked: true,
+          blankSlate: {
+            hostSelector: '#curr-v01 .curr-charter #curr-bp-scroll',
+            kicker: 'RL-CURR // FORM RL-01B',
+            title: 'CHARTER STANDBY',
+            desc: '等待输入学习目标以生成学习契约',
+            tags: ['6 SECTIONS READY', 'SYLLABUS PENDING'],
+          },
+          instantRevealSelectors: ['#curr-v01 .curr-charter .curr-dials', '#curr-v01 .curr-charter .curr-dos-annot'],
+          revealGroups: [
+            {
+              selector: '#curr-v01 .curr-charter .curr-bpfield',
+              staggerMs: 140,
+              delayBeforeMs: 40,
+              sfx: 'key',
+              orangePulse: true,
+            },
+            {
+              selector: '#curr-v01 .curr-charter #curr-dos-seal, #curr-v01 .curr-charter .curr-dos-memo, #curr-v01 .curr-charter .curr-bp-actions',
+              staggerMs: 120,
+              delayBeforeMs: 880,
+              sfx: 'click',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 180,
+          maxArmedMs: 22000,
+        },
         action: {
           type: 'archive-transit',
           fromStudio: 'research',
@@ -881,12 +1060,20 @@ export const TOUR_ACTS: readonly TourAct[] = [
           zoomScale: 1.24,
           goalBadge: 'GOAL // 输入目标生成学习契约',
           reactionSelector: '#curr-v01 .curr-charter',
-          reactionLabel: 'LIVE SYLLABUS CHARTER · 契约弹出',
+          reactionLabel: 'LIVE SYLLABUS CHARTER · 契约逐项落盘',
           reactionHoldMs: 1800,
+          revealCurtainId: 'curr-v01',
         },
       },
       {
         atSec: 18.6,
+        autoReveal: {
+          selector: '#curr-v02 .curr-persp .curr-persp-card',
+          staggerMs: 85,
+          maxStaggerItems: 6,
+          sfx: 'click',
+          orangePulse: true,
+        },
         action: {
           type: 'click',
           selector: '#bp-go02',
@@ -949,6 +1136,32 @@ export const TOUR_ACTS: readonly TourAct[] = [
       // `04 深度学习`: LIVE `朗读本页` (3.6s inside 4.24s VO silence + smooth BGM duck to 0.16!)
       {
         atSec: 32.4,
+        armCurtain: {
+          id: 'curr-tutor',
+          hideSelectors: ['#curr-tutor-mounts > button'],
+          maskStreamSelectors: ['#curr-tutor-body'],
+          streamStandbyText: 'COMPANION STANDBY // 随时提问召唤板书图解与原理机',
+          keepChatMasked: false,
+          revealGroups: [
+            {
+              selector: '#curr-tutor-body > *:not([data-tour-ephemeral="true"])',
+              staggerMs: 65,
+              maxStaggerItems: 4,
+              fromEnd: true,
+              sfx: 'key',
+              orangePulse: true,
+            },
+            {
+              selector: '#curr-tutor-mounts > button',
+              staggerMs: 85,
+              delayBeforeMs: 80,
+              sfx: 'click',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 100,
+          maxArmedMs: 14000,
+        },
         action: {
           type: 'click-tour',
           target: 'curr-step04',
@@ -991,6 +1204,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           reactionSelector: '#curr-tutor-mounts',
           reactionLabel: '板书 · 原理机 · 泥板游戏',
           reactionHoldMs: 700,
+          revealCurtainId: 'curr-tutor',
         },
       },
       {
@@ -1108,6 +1322,38 @@ export const TOUR_ACTS: readonly TourAct[] = [
     cues: [
       {
         atSec: 0.0,
+        armCurtain: {
+          id: 'crtv-world',
+          hideSelectors: ['.cw-wall-grid article.cw-wall-card'],
+          maskStreamSelectors: ['aside.cr-shell-dock .ad-stream'],
+          streamStandbyText: 'NEW SESSION // 解语花待命 · 等待下达实景建景指令',
+          keepChatMasked: true,
+          blankSlate: {
+            hostSelector: 'section.cw-wall-sec[aria-label="场景空间墙"] .cw-wall-grid, .cw-wall-sec .cw-wall-grid, .cw-wall-sec',
+            kicker: 'RL-CRTV // SET BIBLE',
+            title: 'WORLD STANDBY',
+            desc: '等待向解语花下达实景建景指令',
+            tags: ['1:1 BLENDER SETS', 'ZERO GACHA', 'AWAITING BRIEF'],
+          },
+          revealGroups: [
+            {
+              selector: 'section.cw-wall-sec[aria-label="场景空间墙"] .cw-wall-grid article.cw-wall-card',
+              staggerMs: 135,
+              delayBeforeMs: 40,
+              sfx: 'key',
+              orangePulse: true,
+            },
+            {
+              selector: '.cw-wall-grid article.cw-wall-card',
+              staggerMs: 90,
+              delayBeforeMs: 420,
+              sfx: 'click',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 180,
+          maxArmedMs: 16000,
+        },
         action: {
           type: 'archive-transit',
           fromStudio: 'curriculum',
@@ -1134,8 +1380,9 @@ export const TOUR_ACTS: readonly TourAct[] = [
           zoomScale: 1.24,
           goalBadge: 'GOAL // 下达 1:1 三维搭景指令',
           reactionSelector: '.cw-wall-grid',
-          reactionLabel: '1:1 BLENDER HALLS · 展厅矩阵就绪',
+          reactionLabel: '1:1 BLENDER HALLS · 展厅矩阵逐座生成',
           reactionHoldMs: 1400,
+          revealCurtainId: 'crtv-world',
         },
       },
       {
@@ -1386,6 +1633,33 @@ export const TOUR_ACTS: readonly TourAct[] = [
     cues: [
       {
         atSec: 0.0,
+        armCurtain: {
+          id: 'expl-plan',
+          hideSelectors: ['.ex-list button', '.ex-list .exl-xp-sub'],
+          maskStreamSelectors: ['.exl-dock .ad-stream'],
+          streamStandbyText: 'NEW SESSION // 旅拍搭档待命 · 等待输入行程想法',
+          keepChatMasked: true,
+          blankSlate: {
+            hostSelector: '.ex-list',
+            kicker: 'RL-EXPL // STOPS',
+            title: 'ITINERARY STANDBY',
+            desc: '等待向旅拍搭档输入行程想法',
+            tags: ['0 STOPS', 'AWAITING ROUTE'],
+            compact: true,
+          },
+          revealGroups: [
+            {
+              selector: '.ex-list button, .ex-list .exl-xp-sub',
+              staggerMs: 105,
+              maxStaggerItems: 14,
+              delayBeforeMs: 40,
+              sfx: 'key',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 180,
+          maxArmedMs: 16000,
+        },
         action: {
           type: 'archive-transit',
           fromStudio: 'creative',
@@ -1411,8 +1685,9 @@ export const TOUR_ACTS: readonly TourAct[] = [
           zoomScale: 1.24,
           goalBadge: 'GOAL // 搜索小红书机位与避风路线',
           reactionSelector: '.ex-list',
-          reactionLabel: '34 XIAOHONGSHU SPOTS · 已就绪',
+          reactionLabel: '34 XIAOHONGSHU SPOTS · 机位逐点落图',
           reactionHoldMs: 1300,
+          revealCurtainId: 'expl-plan',
         },
       },
       {
@@ -1688,6 +1963,25 @@ export const TOUR_ACTS: readonly TourAct[] = [
       // `02 拍板` + `DSH 主控` (composer + screenshot preview -> CHG-013 & DSH transcript)
       {
         atSec: 27.0,
+        armCurtain: {
+          id: 'engr-plan',
+          hideSelectors: [],
+          maskStreamSelectors: ['.enlive-dock-col .ad-stream'],
+          streamStandbyText: 'DSH LEAD STANDBY // 等待提交新需求与实机截图',
+          keepChatMasked: false,
+          revealGroups: [
+            {
+              selector: '.enlive-dock-col .ad-stream > *:not([data-tour-ephemeral="true"])',
+              staggerMs: 85,
+              maxStaggerItems: 6,
+              fromEnd: true,
+              sfx: 'key',
+              orangePulse: true,
+            },
+          ],
+          revealStartDelayMs: 60,
+          maxArmedMs: 12000,
+        },
         action: { type: 'click-tab', label: '拍板', beaconLabel: '02 拍板 · SPEC & SCREENSHOT' },
       },
       {
@@ -1700,12 +1994,22 @@ export const TOUR_ACTS: readonly TourAct[] = [
           composeMs: 3800,
           inspectChangeMs: 4200,
           beaconLabel: 'CHG-013 · DSH 主控',
+          revealCurtainId: 'engr-plan',
         },
       },
 
       // `03 落地`: explicit post-dispatch task state flow (`已派发 -> 执行中 -> 改码自检 -> 待验收` + 阶段轨迹 / Git Diff / 执行日志)
       {
         atSec: 36.8,
+        armCurtain: {
+          id: 'engr-build',
+          hideSelectors: [],
+          collapseSelectors: [
+            '.enlive-board > section.enlive-lane:nth-child(3) article.enlive-card:not([data-tour-ephemeral="true"])',
+            '.enlive-board > section.enlive-lane:nth-child(1) .xp-empty:not([data-tour-ephemeral="true"])',
+          ],
+          maxArmedMs: 12000,
+        },
         action: { type: 'click-tab', label: '落地', beaconLabel: '03 落地 · TSK-231' },
       },
       {
@@ -1715,6 +2019,8 @@ export const TOUR_ACTS: readonly TourAct[] = [
           taskId: 'TSK-231',
           durationMs: 7400,
           beaconLabel: 'TSK-231 · 任务状态流转',
+          revealCurtainId: 'engr-build',
+          logStaggerMs: 120,
         },
       },
 
