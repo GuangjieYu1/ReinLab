@@ -31,6 +31,7 @@ const PENDING_LABS = [
     jaName: 'オートメーション',
     zh: '自动化工作台',
     status: 'CONVERGING // STANDING BY',
+    zhStatus: '正在汇入 // 接入待命',
     jaStatus: '接続待機 // STANDBY',
   },
   {
@@ -38,8 +39,9 @@ const PENDING_LABS = [
     code: 'DATA',
     name: 'ANALYTICS',
     jaName: 'データ解析',
-    zh: '数据工程实验台',
+    zh: '数据工程台',
     status: 'CONVERGING // STANDING BY',
+    zhStatus: '正在汇入 // 接入待命',
     jaStatus: '接続待機 // STANDBY',
   },
 ] as const;
@@ -276,9 +278,10 @@ function LockdownMobiusCanvas({ reduced, openJaw = false }: { reduced: boolean; 
   return <canvas ref={canvasRef} className="tl-canvas" aria-hidden="true" />;
 }
 
-export default function LockdownScene({ stage, probeProgress, reduced, lang = 'en' }: Props) {
+export default function LockdownScene({ stage, probeProgress, reduced, lang = 'zh' }: Props) {
   if (stage === 'none') return null;
   const liveShowcase = isTourLiveShowcase();
+  const isZh = lang === 'zh';
   const isJa = lang === 'ja';
 
   if (stage === 'boot') {
@@ -321,13 +324,15 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
         <div className="tl-probe-card">
           <div className="tl-probe-head rh-mono">
             <span className="tl-probe-dot" />
-            <b>{isJa ? '次期セクション検知' : 'NEXT SECTORS DETECTED'}</b>
+            <b>{isJa ? '次期セクション検知' : isZh ? '发现待汇入部门' : 'NEXT SECTORS DETECTED'}</b>
             <span>06 AUTO · 07 DATA</span>
           </div>
           <div className="tl-probe-title rh-mono">
             {isJa
               ? '接続待機セクション走査中 · 06 AUTO / 07 DATA'
-              : 'PROBING CONVERGING SECTORS · 06 AUTO / 07 DATA'}
+              : isZh
+                ? '正在探测汇入部门 · 06 AUTO / 07 DATA'
+                : 'PROBING CONVERGING SECTORS · 06 AUTO / 07 DATA'}
           </div>
           <div className="tl-probe-bar">
             <i style={{ width: `${pct}%` }} />
@@ -336,7 +341,9 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
             <span>
               {isJa
                 ? '5 ラボ稼働中 · 2 セクション統合待機'
-                : 'FIVE LABORATORIES ONLINE · TWO CONVERGING'}
+                : isZh
+                  ? '五座实验室已上线 · 两座新部门待命汇入'
+                  : 'FIVE LABORATORIES ONLINE · TWO CONVERGING'}
             </span>
             <b>SYNCING {pct}%</b>
           </div>
@@ -354,7 +361,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
         <div className="tl-glitch-slice tl-s2" aria-hidden="true" />
         <div className="tl-glitch-stamp rh-mono">
           <span>SIGNAL // 06 AUTO · 07 DATA</span>
-          <b>{isJa ? '信号遮断 // CUT' : 'TRANSMISSION CUT'}</b>
+          <b>{isJa ? '信号遮断 // CUT' : isZh ? '信号中断 // CUT' : 'TRANSMISSION CUT'}</b>
         </div>
       </div>
     );
@@ -377,15 +384,15 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
         <div className="tl-oj-scanpulse" aria-hidden="true" />
 
         <div className="tl-tel tl-tel-tl rh-mono" aria-hidden="true">
-          <b>{isJa ? 'RHINE LAB // 信号保留・待機' : 'RHINE LAB // TRANSMISSION HOLD'}</b>
+          <b>{isJa ? 'RHINE LAB // 信号保留・待機' : isZh ? 'RHINE LAB // 信号保留 · 待续' : 'RHINE LAB // TRANSMISSION HOLD'}</b>
           <span>ONLINE // 01 RSCH · 02 CURR · 03 CRTV · 04 EXPL · 05 ENGR</span>
-          <span>{isJa ? 'FILTER // LOWPASS 440 HZ · 通信保留中' : 'FILTER // LOWPASS 440 HZ · SIGNAL SUSPENDED'}</span>
+          <span>{isJa ? 'FILTER // LOWPASS 440 HZ · 通信保留中' : isZh ? 'FILTER // LOWPASS 440 HZ · 通信已挂起' : 'FILTER // LOWPASS 440 HZ · SIGNAL SUSPENDED'}</span>
         </div>
 
         <div className="tl-tel tl-tel-bl rh-mono" aria-hidden="true">
           <span>OPERATOR // {liveShowcase ? 'JAKEMILER (LIVE STACK)' : 'DEMO · VISITOR-01'}</span>
           <span>QUEUE // 06 AUTO · 07 DATA</span>
-          <span>{isJa ? 'STATUS // 次章、接続待機中…' : 'STATUS // NEXT CHAPTER PENDING...'}</span>
+          <span>{isJa ? 'STATUS // 次章、接続待機中…' : isZh ? 'STATUS // 下一章 · 接入待命…' : 'STATUS // NEXT CHAPTER PENDING...'}</span>
         </div>
 
         <section className="tl-oj-panel" aria-label="Signal Suspended — Next Chapter Pending">
@@ -394,7 +401,9 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
               <i aria-hidden="true" />
               {isJa
                 ? '信号保留 // 次章待機中 — NEXT CHAPTER PENDING'
-                : 'SIGNAL SUSPENDED // NEXT CHAPTER PENDING'}
+                : isZh
+                  ? '信号保留 // 下一章待续 — NEXT CHAPTER PENDING'
+                  : 'SIGNAL SUSPENDED // NEXT CHAPTER PENDING'}
             </span>
             <b>5 / 7 ONLINE</b>
           </div>
@@ -407,7 +416,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
                   ? '五座实验室已上线 · 5 ラボ稼働中、2 セクション接続待機——'
                   : '五座实验室已上线，两座新部门正在汇入——'}
               </span>
-              <em className="rh-mono">{isJa ? '次章、待機 // TO BE CONTINUED' : 'TO BE CONTINUED'}</em>
+              <em className="rh-mono">{isJa ? '次章、待機 // TO BE CONTINUED' : isZh ? '未完待续 // TO BE CONTINUED' : 'TO BE CONTINUED'}</em>
             </p>
           </div>
 
@@ -426,7 +435,9 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
             <span>
               {isJa
                 ? '統合待機セクション // 06 AUTO · 07 DATA — AWAITING HANDSHAKE'
-                : 'CONVERGING SECTORS // AWAITING HANDSHAKE'}
+                : isZh
+                  ? '正在汇入的新部门 // 06 AUTO · 07 DATA — 接入待命'
+                  : 'CONVERGING SECTORS // AWAITING HANDSHAKE'}
             </span>
             <i />
           </div>
@@ -447,7 +458,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
                 </div>
                 <div className="tl-oj-ghost-meta">
                   <span>{sec.zh}</span>
-                  <small className="rh-mono">{isJa ? sec.jaStatus : sec.status}</small>
+                  <small className="rh-mono">{isJa ? sec.jaStatus : isZh ? sec.zhStatus : sec.status}</small>
                 </div>
               </div>
             ))}
@@ -462,7 +473,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
             onClick={() => takeOverDemo()}
           >
             <span>{liveShowcase ? '接管探索 JakeMiler' : '接管示例账号'}</span>
-            <small className="rh-mono">{isJa ? '操作引継' : 'TAKE OVER'}</small>
+            <small className="rh-mono">{isJa ? '操作引継' : isZh ? '自由接管' : 'TAKE OVER'}</small>
           </button>
           <button
             type="button"
@@ -471,7 +482,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
             onClick={() => restartTour()}
           >
             <span>重播导览</span>
-            <small className="rh-mono">{isJa ? 'リプレイ' : 'REPLAY'}</small>
+            <small className="rh-mono">{isJa ? 'リプレイ' : isZh ? '重新播放' : 'REPLAY'}</small>
           </button>
           <button
             type="button"
@@ -480,7 +491,7 @@ export default function LockdownScene({ stage, probeProgress, reduced, lang = 'e
             onClick={() => exitDemoMode()}
           >
             <span>退出</span>
-            <small className="rh-mono">{isJa ? '終了' : 'EXIT'}</small>
+            <small className="rh-mono">{isJa ? '終了' : isZh ? '返回入口' : 'EXIT'}</small>
           </button>
         </nav>
       </div>

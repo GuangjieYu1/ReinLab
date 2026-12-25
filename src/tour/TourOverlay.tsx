@@ -45,9 +45,18 @@ export function TourOverlay() {
 
   const actList = TOUR_ACTS;
   const approxMin = Math.max(1, Math.round((TOUR_TOTAL_SEC / 60) * 10) / 10);
+  const isZh = state.lang === 'zh';
+  const isEn = state.lang === 'en';
   const isJa = state.lang === 'ja';
 
   if (state.phase === 'gate') {
+    const startLabel = isZh
+      ? '▶ 启动实机导览（中文 · 红皇后）'
+      : isJa
+        ? '▶ 启动实机导览（日本語 · EVA）'
+        : '▶ 启动实机导览（EN · RED QUEEN）';
+    const audioMeta = isZh ? 'ZH 红皇后' : isJa ? 'JA EVA + ZH' : 'EN RED QUEEN';
+
     return (
       <div className="to-gate" role="dialog" aria-modal="true" aria-label="ReinLab 导览启动">
         <div className="to-gate-card">
@@ -67,18 +76,29 @@ export function TourOverlay() {
           )}
 
           <div className="to-gate-lang-row">
-            <span className="to-gate-lang-k rh-mono">VOICE CHANNEL // 播报声线</span>
+            <span className="to-gate-lang-k rh-mono">VOICE CHANNEL // 三语播报声线</span>
             <div className="to-gate-lang" role="group" aria-label="旁白语言切换" data-tour-gate-lang="true">
               <button
                 type="button"
                 className="to-gate-lang-btn"
+                data-tour-lang="zh"
+                aria-pressed={isZh}
+                onClick={() => setTourLang('zh')}
+              >
+                <i aria-hidden="true" />
+                <b>中文 · 红皇后</b>
+                <small className="rh-mono">RED QUEEN · ZH</small>
+              </button>
+              <button
+                type="button"
+                className="to-gate-lang-btn"
                 data-tour-lang="en"
-                aria-pressed={!isJa}
+                aria-pressed={isEn}
                 onClick={() => setTourLang('en')}
               >
                 <i aria-hidden="true" />
-                <b>EN · 女声</b>
-                <small className="rh-mono">SONIA · COLD</small>
+                <b>EN · RED QUEEN</b>
+                <small className="rh-mono">COLD · BRITISH</small>
               </button>
               <button
                 type="button"
@@ -88,7 +108,7 @@ export function TourOverlay() {
                 onClick={() => setTourLang('ja')}
               >
                 <i aria-hidden="true" />
-                <b>日本語 · EVA 播报</b>
+                <b>日本語 · EVA</b>
                 <small className="rh-mono">NERV · NANAMI</small>
               </button>
             </div>
@@ -97,7 +117,7 @@ export function TourOverlay() {
           <div className="to-gate-meta">
             <span><b>{String(actList.length).padStart(2, '0')}</b>ACTS</span>
             <span><b>{liveShowcase ? '05 LIVE' : '07'}</b>{liveShowcase ? '+ 02 PENDING' : 'WORKBENCHES'}</span>
-            <span><b>112 BPM</b>{isJa ? 'JA EVA + ZH' : 'EN VO + ZH'}</span>
+            <span><b>112 BPM</b>{audioMeta}</span>
             <span><b>ESC</b>随时接管</span>
           </div>
           <div className="to-gate-actions">
@@ -107,7 +127,7 @@ export function TourOverlay() {
               data-tour-gate-start="true"
               onClick={() => confirmGateStart()}
             >
-              <span>{isJa ? '▶ 启动实机导览（日本語 EVA）' : '▶ 启动实机导览'}</span>
+              <span>{startLabel}</span>
             </button>
             <button
               type="button"
@@ -366,13 +386,23 @@ export function TourOverlay() {
             >
               {state.muted ? '✕♪' : '♪'}
             </button>
-            <div className="to-lang-seg" role="group" aria-label="语言切换 EN / 日語" data-tour-ctrl="lang">
+            <div className="to-lang-seg" role="group" aria-label="语言切换 中 / EN / 日" data-tour-ctrl="lang">
+              <button
+                type="button"
+                className="to-lang-btn"
+                data-tour-lang="zh"
+                aria-pressed={isZh}
+                title="切换中文红皇后冷峻女声 (中文)"
+                onClick={() => setTourLang('zh')}
+              >
+                中
+              </button>
               <button
                 type="button"
                 className="to-lang-btn"
                 data-tour-lang="en"
-                aria-pressed={!isJa}
-                title="切换英文冷峻女声 (EN)"
+                aria-pressed={isEn}
+                title="切换英文红皇后冷峻女声 (EN)"
                 onClick={() => setTourLang('en')}
               >
                 EN
@@ -410,7 +440,7 @@ export function TourOverlay() {
               data-tour-subtitle="true"
             >
               <p className="to-subs-zh">{state.subtitle.zh}</p>
-              <p className="to-subs-en" data-lang={state.lang} lang={state.lang}>
+              <p className="to-subs-en" data-lang={state.lang} lang={isJa ? 'ja' : 'en'}>
                 {secondarySubtitle}
               </p>
             </div>

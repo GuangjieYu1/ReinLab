@@ -251,7 +251,8 @@ function dispatchTourEntry(detail: TourEntryEventDetail): void {
 }
 
 // ---------------------------------------------------------------------------
-// Walkthrough v5.2: Zero-Flash Stage Curtain + Progressive Emergence Engine
+// Walkthrough v6: Zero-Flash Stage Curtain, Blank-Title Masking, EXPL Virgin
+// Map & Synced Pin Pop-Up, RSCH Live Bus/Board, CURR Cross-Bench & Skill Map
 // 100% Non-Destructive (ZERO DB writes, ZERO LLM calls, Atomic Instant Restore)
 // ---------------------------------------------------------------------------
 
@@ -264,6 +265,15 @@ const CURTAIN_CLASSES = [
   'tour-arrival-flash',
   'tour-curtain-host',
   'tour-stream-fresh',
+  'tour-title-snap',
+  'tour-bus-live',
+  'tour-node-active',
+  'tour-edge-hot',
+  'tour-bus-msg-in',
+  'tour-board-pop',
+  'tour-sm-hidden',
+  'tour-sm-node-pop',
+  'tour-sm-edge-draw',
 ] as const;
 
 interface ActiveStageCurtain {
@@ -275,9 +285,674 @@ interface ActiveStageCurtain {
 }
 
 let curtainEpoch = 0;
+let orbit3dAbort: AbortController | null = null;
+let operateCharAbort: AbortController | null = null;
+let explRehearseAbort: AbortController | null = null;
 const activeCurtains = new Map<TourStageCurtainId, ActiveStageCurtain>();
 const activeAutoObservers = new Set<MutationObserver>();
 const activeCurtainTimers = new Set<number>();
+
+// ── Blank-Title Masking & Atomic Restoration ─────────────────────────────────
+const maskedTitleEls = new Map<
+  HTMLElement,
+  { origText: string; fakeText: string; curtainId: TourStageCurtainId }
+>();
+
+function recoverBreadcrumbTitleFromDocTitle(): string | null {
+  if (typeof document === 'undefined') return null;
+  const raw = (document.title || '').replace(/\s*—\s*ReinLab\s*$/, '').trim();
+  const parts = raw.split('·').map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = parts.slice(1).join(' · ').trim();
+    if (candidate && candidate !== '读取中…' && candidate !== '载入中…') return candidate;
+  }
+  return null;
+}
+
+function applyBlankTitleMask(
+  el: HTMLElement | null,
+  fakeText: string,
+  curtainId: TourStageCurtainId,
+): void {
+  if (!el || !el.isConnected) return;
+  const cur = (el.textContent ?? '').trim();
+  const isPlaceholder =
+    !cur || cur === '读取中…' || cur === '载入中…' || cur === fakeText || cur.includes('未命名新建');
+  const existing = maskedTitleEls.get(el);
+  if (existing) {
+    if (!isPlaceholder) {
+      existing.origText = cur;
+      el.dataset.tourOrigText = cur;
+    }
+    existing.fakeText = fakeText;
+    existing.curtainId = curtainId;
+  } else {
+    let orig = isPlaceholder ? '' : cur;
+    if (!orig && el.closest('.wb-crumb-file')) {
+      orig = recoverBreadcrumbTitleFromDocTitle() ?? cur;
+    }
+    maskedTitleEls.set(el, { origText: orig, fakeText, curtainId });
+    if (orig) el.dataset.tourOrigText = orig;
+  }
+  el.dataset.tourBlankTitle = 'true';
+  if ((el.textContent ?? '') !== fakeText) {
+    el.textContent = fakeText;
+  }
+}
+
+function restoreMaskedTitles(
+  curtainId?: TourStageCurtainId,
+  opts?: { flash?: boolean },
+): void {
+  const toRestore = Array.from(maskedTitleEls.entries()).filter(
+    ([, info]) => !curtainId || info.curtainId === curtainId,
+  );
+  for (const [el, info] of toRestore) {
+    maskedTitleEls.delete(el);
+    if (!el.isConnected) continue;
+    let orig = info.origText || el.dataset.tourOrigText || '';
+    if ((!orig || orig === '读取中…' || orig === '载入中…') && el.closest('.wb-crumb-file')) {
+      orig = recoverBreadcrumbTitleFromDocTitle() ?? orig;
+    }
+    if (orig) {
+      el.textContent = orig;
+    }
+    delete el.dataset.tourOrigText;
+    delete el.dataset.tourBlankTitle;
+    if (opts?.flash) {
+      el.classList.remove('tour-title-snap');
+      void el.offsetWidth;
+      el.classList.add('tour-title-snap');
+      trackCurtainTimer(() => {
+        if (el.isConnected) el.classList.remove('tour-title-snap');
+      }, 820);
+    }
+  }
+}
+
+// ── EXPL Zero-Spoil MapLibre Layer Masking & Synchronized 1-to-1 Pin Pop-Up ──
+const EXPL_MAP_MASK_LAYERS = [
+  'stop-pt',
+  'stop-no',
+  'stop-name',
+  'route',
+  'route-mid-badge',
+  'area-fill',
+  'area-line',
+  'area-line-c',
+  'sun-line',
+  'sun-fov',
+  'cv-line',
+  'cv-fill',
+  'cv-note',
+  'cv-dot',
+  'cv-head',
+] as const;
+
+const EXPL_STOP_LAYERS = ['stop-pt', 'stop-no', 'stop-name'] as const;
+
+interface ExploreGeoFeature {
+  geometry?: { type?: string; coordinates?: unknown };
+  properties?: { id?: string; label?: string; name?: string; state?: string };
+}
+
+interface ExploreMapLike {
+  getLayer(id: string): unknown;
+  getSource(id: string): {
+    _data?: { features?: ExploreGeoFeature[] };
+    serialize?: () => { data?: { features?: ExploreGeoFeature[] } };
+  } | undefined;
+  setLayoutProperty(layerId: string, name: string, value: unknown): void;
+  setFilter(layerId: string, filter: unknown): void;
+  project(lngLat: [number, number]): { x: number; y: number };
+  on(type: string, fn: () => void): void;
+  off(type: string, fn: () => void): void;
+}
+
+interface ExploreMapMaskState {
+  map: ExploreMapLike | null;
+  container: HTMLElement | null;
+  armed: boolean;
+  pollTimer: number | null;
+  styleHandler: (() => void) | null;
+  syncHandler: (() => void) | null;
+  poppedPins: Array<{ el: HTMLElement; coord: [number, number] }>;
+}
+
+let exploreMapMask: ExploreMapMaskState | null = null;
+
+function isExploreMapLike(obj: unknown): obj is ExploreMapLike {
+  if (!obj || typeof obj !== 'object') return false;
+  const m = obj as Record<string, unknown>;
+  return (
+    typeof m.getLayer === 'function' &&
+    typeof m.getSource === 'function' &&
+    typeof m.setLayoutProperty === 'function' &&
+    typeof m.setFilter === 'function' &&
+    typeof m.project === 'function' &&
+    typeof m.on === 'function' &&
+    typeof m.off === 'function'
+  );
+}
+
+function findExploreMapInstance(container: HTMLElement | null): ExploreMapLike | null {
+  if (!container) return null;
+  const candidates = [container, container.parentElement].filter((x): x is HTMLElement => Boolean(x));
+  for (const node of candidates) {
+    const fiberKey = Object.keys(node).find(
+      (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'),
+    );
+    if (!fiberKey) continue;
+    let fiber = (node as unknown as Record<string, unknown>)[fiberKey] as
+      | { memoizedState?: unknown; return?: unknown }
+      | null
+      | undefined;
+    for (let depth = 0; depth < 8 && fiber; depth++) {
+      let hook = fiber.memoizedState as { memoizedState?: unknown; next?: unknown } | null | undefined;
+      for (let step = 0; step < 32 && hook; step++) {
+        const val = hook.memoizedState as { current?: unknown } | null | undefined;
+        if (val && typeof val === 'object' && isExploreMapLike(val.current)) {
+          return val.current;
+        }
+        hook = hook.next as { memoizedState?: unknown; next?: unknown } | null | undefined;
+      }
+      fiber = fiber.return as { memoizedState?: unknown; return?: unknown } | null | undefined;
+    }
+  }
+  return null;
+}
+
+function safeGetLayer(map: ExploreMapLike | null | undefined, id: string): boolean {
+  if (!map) return false;
+  try {
+    return Boolean(map.getLayer(id));
+  } catch {
+    return false;
+  }
+}
+
+function setExploreLayersVisibility(map: ExploreMapLike, layers: readonly string[], vis: 'visible' | 'none'): void {
+  for (const id of layers) {
+    try {
+      if (safeGetLayer(map, id)) {
+        map.setLayoutProperty(id, 'visibility', vis);
+      }
+    } catch {
+      /* ignore during style transition */
+    }
+  }
+}
+
+interface ExploreStopCoordItem {
+  label: string;
+  name: string;
+  state: string;
+  coord: [number, number];
+}
+
+function readExploreStopsFromFiber(container: HTMLElement | null): ExploreStopCoordItem[] {
+  if (!container) return [];
+  const candidates = [container, container.parentElement].filter((x): x is HTMLElement => Boolean(x));
+  for (const node of candidates) {
+    const fiberKey = Object.keys(node).find(
+      (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'),
+    );
+    if (!fiberKey) continue;
+    let fiber = (node as unknown as Record<string, unknown>)[fiberKey] as
+      | { memoizedProps?: unknown; return?: unknown }
+      | null
+      | undefined;
+    for (let depth = 0; depth < 8 && fiber; depth++) {
+      const props = fiber.memoizedProps as
+        | {
+            plan?: {
+              stops?: Array<{
+                id?: string;
+                name?: string;
+                state?: string;
+                window?: { start?: string };
+                geometry?: { type?: string; coordinates?: unknown };
+              }>;
+            };
+          }
+        | null
+        | undefined;
+      const stops = props?.plan?.stops;
+      if (Array.isArray(stops) && stops.length > 0) {
+        const confirmed = stops
+          .filter((s) => s.state === 'confirmed')
+          .sort((a, b) => (a.window?.start ?? '~').localeCompare(b.window?.start ?? '~'));
+        const candidatesList = stops.filter((s) => s.state === 'candidate');
+        const labelMap = new Map<string, string>();
+        confirmed.forEach((s, i) => {
+          if (s.id) labelMap.set(s.id, String(i + 1));
+        });
+        candidatesList.forEach((s, i) => {
+          if (s.id) labelMap.set(s.id, String.fromCharCode(65 + (i % 26)));
+        });
+
+        const ordered = [...confirmed, ...candidatesList];
+        const out: ExploreStopCoordItem[] = [];
+        for (let idx = 0; idx < ordered.length; idx++) {
+          const s = ordered[idx];
+          const geom = s.geometry;
+          let coord: [number, number] | null = null;
+          if (geom?.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
+            const c = geom.coordinates as number[];
+            if (Number.isFinite(c[0]) && Number.isFinite(c[1])) coord = [c[0], c[1]];
+          } else if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates) && Array.isArray(geom.coordinates[0])) {
+            const ring = geom.coordinates[0] as number[][];
+            const n = Math.max(1, ring.length - 1);
+            let sx = 0;
+            let sy = 0;
+            for (let k = 0; k < n; k++) {
+              sx += Number(ring[k]?.[0] ?? 0);
+              sy += Number(ring[k]?.[1] ?? 0);
+            }
+            if (Number.isFinite(sx) && Number.isFinite(sy)) coord = [sx / n, sy / n];
+          }
+          if (!coord) continue;
+          out.push({
+            label: (s.id && labelMap.get(s.id)) || String(idx + 1),
+            name: String(s.name ?? ''),
+            state: String(s.state ?? 'confirmed'),
+            coord,
+          });
+        }
+        if (out.length > 0) return out;
+      }
+      fiber = fiber.return as { memoizedProps?: unknown; return?: unknown } | null | undefined;
+    }
+  }
+  return [];
+}
+
+function readExploreStopFeatures(map: ExploreMapLike, container: HTMLElement | null): ExploreStopCoordItem[] {
+  const fromFiber = readExploreStopsFromFiber(container);
+  if (fromFiber.length > 0) return fromFiber;
+
+  const out: ExploreStopCoordItem[] = [];
+  try {
+    const src = map.getSource('stops');
+    const fc = src?._data ?? src?.serialize?.()?.data;
+    const feats = Array.isArray(fc?.features) ? fc.features : [];
+    for (const f of feats) {
+      if (f?.geometry?.type !== 'Point' || !Array.isArray(f.geometry.coordinates)) continue;
+      const coords = f.geometry.coordinates as number[];
+      if (coords.length < 2 || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue;
+      out.push({
+        label: String(f.properties?.label ?? ''),
+        name: String(f.properties?.name ?? ''),
+        state: String(f.properties?.state ?? 'confirmed'),
+        coord: [coords[0], coords[1]],
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
+function clearExplorePoppedPinsOnly(): void {
+  if (!exploreMapMask) return;
+  if (exploreMapMask.map && exploreMapMask.syncHandler) {
+    try {
+      exploreMapMask.map.off('move', exploreMapMask.syncHandler);
+    } catch {
+      /* ignore */
+    }
+    exploreMapMask.syncHandler = null;
+  }
+  for (const p of exploreMapMask.poppedPins) {
+    try {
+      p.el.remove();
+    } catch {
+      /* ignore */
+    }
+  }
+  exploreMapMask.poppedPins = [];
+}
+
+function clearExploreMapMask(): void {
+  const st = exploreMapMask;
+  if (!st) return;
+  exploreMapMask = null;
+  st.armed = false;
+  if (st.pollTimer !== null) {
+    window.clearInterval(st.pollTimer);
+    st.pollTimer = null;
+  }
+  if (st.map) {
+    if (st.styleHandler) {
+      try {
+        st.map.off('styledata', st.styleHandler);
+        st.map.off('style.load', st.styleHandler);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (st.syncHandler) {
+      try {
+        st.map.off('move', st.syncHandler);
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const id of EXPL_STOP_LAYERS) {
+      try {
+        if (safeGetLayer(st.map, id)) st.map.setFilter(id, null);
+      } catch {
+        /* ignore */
+      }
+    }
+    setExploreLayersVisibility(st.map, EXPL_MAP_MASK_LAYERS, 'visible');
+  }
+  for (const p of st.poppedPins) {
+    try {
+      p.el.remove();
+    } catch {
+      /* ignore */
+    }
+  }
+  document.querySelectorAll('.tour-expl-map-veil, .tour-expl-pin-pop').forEach((n) => {
+    try {
+      n.remove();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+function armExploreMapMask(): void {
+  if (typeof document === 'undefined') return;
+  clearExploreMapMask();
+  const st: ExploreMapMaskState = {
+    map: null,
+    container: null,
+    armed: true,
+    pollTimer: null,
+    styleHandler: null,
+    syncHandler: null,
+    poppedPins: [],
+  };
+  exploreMapMask = st;
+
+  const ensureVeil = (box: HTMLElement) => {
+    if (!box.querySelector('.tour-expl-map-veil')) {
+      const veil = document.createElement('div');
+      veil.className = 'tour-expl-map-veil';
+      veil.setAttribute('data-tour-ephemeral', 'true');
+      veil.setAttribute('aria-hidden', 'true');
+      box.appendChild(veil);
+    }
+  };
+
+  const liftVeil = (box: HTMLElement | null) => {
+    if (!box) return;
+    box.querySelectorAll<HTMLElement>('.tour-expl-map-veil').forEach((v) => {
+      v.classList.add('is-clear');
+      trackCurtainTimer(() => {
+        try {
+          v.remove();
+        } catch {
+          /* ignore */
+        }
+      }, 240);
+    });
+  };
+
+  const tryMask = () => {
+    if (!st.armed || exploreMapMask !== st) return;
+    try {
+      const box = document.querySelector<HTMLElement>('.exl-map');
+      if (!box) return;
+      st.container = box;
+      const found = findExploreMapInstance(box);
+      if (!found) {
+        ensureVeil(box);
+        return;
+      }
+      if (found !== st.map) {
+        if (st.map && st.styleHandler) {
+          try {
+            st.map.off('style.load', st.styleHandler);
+            st.map.off('styledata', st.styleHandler);
+          } catch {
+            /* ignore */
+          }
+        }
+        st.map = found;
+        ensureVeil(box);
+        const handler = () => {
+          if (st.armed && exploreMapMask === st && st.map && safeGetLayer(st.map, 'stop-pt')) {
+            setExploreLayersVisibility(st.map, EXPL_MAP_MASK_LAYERS, 'none');
+            liftVeil(st.container);
+          }
+        };
+        st.styleHandler = handler;
+        try {
+          found.on('style.load', handler);
+          found.on('styledata', handler);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (st.map && safeGetLayer(st.map, 'stop-pt')) {
+        setExploreLayersVisibility(st.map, EXPL_MAP_MASK_LAYERS, 'none');
+        liftVeil(box);
+      }
+    } catch {
+      /* ignore while MapLibre style is initializing */
+    }
+  };
+
+  tryMask();
+  st.pollTimer = window.setInterval(tryMask, 80);
+  trackCurtainTimer(() => {
+    if (st.pollTimer !== null) {
+      window.clearInterval(st.pollTimer);
+      st.pollTimer = null;
+    }
+  }, 14000);
+}
+
+async function revealExploreMapSynced(
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+  myEpoch: number,
+): Promise<void> {
+  const st = exploreMapMask;
+  if (st) {
+    st.armed = false;
+    if (st.pollTimer !== null) {
+      window.clearInterval(st.pollTimer);
+      st.pollTimer = null;
+    }
+    if (st.map && st.styleHandler) {
+      try {
+        st.map.off('style.load', st.styleHandler);
+        st.map.off('styledata', st.styleHandler);
+      } catch {
+        /* ignore */
+      }
+      st.styleHandler = null;
+    }
+  }
+  document.querySelectorAll('.tour-expl-map-veil').forEach((v) => {
+    try {
+      v.remove();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  const mapBox = st?.container?.isConnected ? st.container : document.querySelector<HTMLElement>('.exl-map');
+  const map = findExploreMapInstance(mapBox) ?? st?.map ?? null;
+  if (st && map) st.map = map;
+  if (st && mapBox) st.container = mapBox;
+
+  const stopFeatures = map ? readExploreStopFeatures(map, mapBox) : readExploreStopsFromFiber(mapBox);
+  const featByLabel = new Map(stopFeatures.map((f) => [f.label, f]));
+  const featByName = new Map(stopFeatures.map((f) => [f.name, f]));
+
+  const leftButtons = Array.from(
+    document.querySelectorAll<HTMLElement>('.ex-list button:not([data-tour-ephemeral="true"])'),
+  );
+  const candHeading = document.querySelector<HTMLElement>('.ex-list .exl-xp-sub');
+  const domMarkers = Array.from(
+    document.querySelectorAll<HTMLElement>('.exl-map .maplibregl-marker:not([data-tour-ephemeral="true"])'),
+  );
+
+  // Keep routes/badges hidden during 1-to-1 pin pop-up and set stop layers to empty match filter
+  const revealedLabels: string[] = [];
+  if (map) {
+    setExploreLayersVisibility(map, EXPL_MAP_MASK_LAYERS, 'none');
+    for (const id of EXPL_STOP_LAYERS) {
+      try {
+        if (safeGetLayer(map, id)) {
+          map.setFilter(id, ['==', ['get', 'label'], '__TOUR_NONE__']);
+          map.setLayoutProperty(id, 'visibility', 'visible');
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const syncPins = () => {
+    if (!map || !exploreMapMask) return;
+    for (const item of exploreMapMask.poppedPins) {
+      if (!item.el.isConnected) continue;
+      try {
+        const pt = map.project(item.coord);
+        item.el.style.left = `${Math.round(pt.x)}px`;
+        item.el.style.top = `${Math.round(pt.y)}px`;
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  if (map && st && !st.syncHandler) {
+    st.syncHandler = syncPins;
+    try {
+      map.on('move', syncPins);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  let candHeadingShown = false;
+  for (let i = 0; i < leftButtons.length; i++) {
+    if (signal.aborted || myEpoch !== curtainEpoch) return;
+    const btn = leftButtons[i];
+    if (!btn.isConnected) continue;
+
+    const isCand = btn.hasAttribute('data-cand');
+    if (isCand && !candHeadingShown && candHeading) {
+      candHeadingShown = true;
+      candHeading.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+      candHeading.classList.add('tour-emerge-in');
+    }
+
+    // 1. Pop left stop row `i`
+    btn.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+    void btn.offsetWidth;
+    btn.classList.add('tour-emerge-in', 'tour-emerge-orange');
+    trackCurtainTimer(() => {
+      if (btn.isConnected) btn.classList.remove('tour-emerge-in', 'tour-emerge-orange');
+    }, 760);
+
+    // 2. Simultaneously pop center map marker `i` (WebGL filter + spring-bouncing Rhine marker + halo!)
+    const lbl = btn.querySelector('em')?.textContent?.trim() || String(i + 1);
+    const stopName = btn.querySelector('b')?.textContent?.trim() || '';
+    revealedLabels.push(lbl);
+
+    if (map) {
+      for (const id of EXPL_STOP_LAYERS) {
+        try {
+          if (safeGetLayer(map, id)) {
+            map.setFilter(id, ['match', ['get', 'label'], [...revealedLabels], true, false]);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const matchedDomMarker =
+      domMarkers.find((m) => (m.textContent ?? '').trim() === lbl) ?? domMarkers[i];
+    if (matchedDomMarker && matchedDomMarker.isConnected) {
+      matchedDomMarker.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+      matchedDomMarker.classList.add('tour-emerge-in', 'tour-emerge-orange');
+    }
+
+    const feat = featByLabel.get(lbl) ?? featByName.get(stopName) ?? stopFeatures[i];
+    if (feat && map && mapBox && mapBox.isConnected) {
+      try {
+        const pt = map.project(feat.coord);
+        const pin = document.createElement('div');
+        pin.className = 'maplibregl-marker tour-expl-pin-pop';
+        pin.setAttribute('data-tour-ephemeral', 'true');
+        pin.setAttribute('data-tour-pin-label', lbl);
+        pin.setAttribute('data-state', isCand ? 'candidate' : 'confirmed');
+        pin.style.left = `${Math.round(pt.x)}px`;
+        pin.style.top = `${Math.round(pt.y)}px`;
+
+        const halo = document.createElement('i');
+        halo.className = 'tour-pin-halo';
+        halo.setAttribute('aria-hidden', 'true');
+        const core = document.createElement('span');
+        core.className = 'tour-pin-core';
+        core.textContent = lbl;
+        pin.appendChild(halo);
+        pin.appendChild(core);
+        if (!isCand && stopName && i < 6) {
+          const tag = document.createElement('span');
+          tag.className = 'tour-pin-tag';
+          tag.textContent = stopName.slice(0, 10);
+          pin.appendChild(tag);
+        }
+        mapBox.appendChild(pin);
+        st?.poppedPins.push({ el: pin, coord: feat.coord });
+      } catch {
+        /* ignore projection errors */
+      }
+    }
+
+    if (isCand) audio.sfxKey();
+    else audio.sfxClick();
+
+    if (i < leftButtons.length - 1) {
+      if (!(await sleep(130, signal)) || myEpoch !== curtainEpoch) return;
+    }
+  }
+
+  // 3. Reveal route lines, leg badges, areas, sun lines & clear stop filters cleanly
+  if (map && !signal.aborted && myEpoch === curtainEpoch) {
+    for (const id of EXPL_STOP_LAYERS) {
+      try {
+        if (safeGetLayer(map, id)) map.setFilter(id, null);
+      } catch {
+        /* ignore */
+      }
+    }
+    setExploreLayersVisibility(map, EXPL_MAP_MASK_LAYERS, 'visible');
+  }
+
+  // 4. Stagger-reveal bottom timeline stop chips
+  if (!signal.aborted && myEpoch === curtainEpoch) {
+    const timelineChips = Array.from(
+      document.querySelectorAll<HTMLElement>('.dl-spots .dl-spot:not([data-tour-ephemeral="true"])'),
+    );
+    await staggerRevealElements(
+      timelineChips,
+      { staggerMs: 55, maxStaggerItems: 10, sfx: 'key', orangePulse: true },
+      audio,
+      signal,
+      myEpoch,
+    );
+  }
+}
 
 function trackCurtainTimer(fn: () => void, ms: number): number {
   const id = window.setTimeout(() => {
@@ -361,6 +1036,38 @@ function applyCurtainDomMask(entry: ActiveStageCurtain): void {
   const { config } = entry;
 
   try {
+    // v6 Blank-Title Masking (breadcrumb + workbench header)
+    const blankTitle = config.blankTitle;
+    if (blankTitle) {
+      const crumbSpan = document.querySelector<HTMLElement>('.wb-crumb-file > span');
+      applyBlankTitleMask(crumbSpan, `${blankTitle} · NEW`, config.id);
+
+      if (config.id === 'curr-v01') {
+        const subj = document.querySelector<HTMLElement>('#curr-v01 .curr-charter-subj');
+        applyBlankTitleMask(subj, `${blankTitle} · DRAFT`, config.id);
+      }
+      if (config.id === 'expl-plan') {
+        const exStrong = document.querySelector<HTMLElement>('.ex-head .ex-title strong');
+        applyBlankTitleMask(exStrong, blankTitle, config.id);
+        const exStatusTitle = document.querySelector<HTMLElement>(
+          '[data-bench="EXPL"] .en-statusbar > span:first-of-type',
+        );
+        if (exStatusTitle) {
+          applyBlankTitleMask(exStatusTitle, blankTitle, config.id);
+        }
+      }
+    }
+    if (config.maskWorldTitle || (config.id === 'crtv-world' && blankTitle)) {
+      const wStrong = document.querySelector<HTMLElement>('.cr-work strong');
+      const wSpan = document.querySelector<HTMLElement>('.cr-work span');
+      const statusTitle = document.querySelector<HTMLElement>('[data-bench="CRTV"] .en-statusbar > span:first-of-type');
+      applyBlankTitleMask(wStrong, `《${blankTitle || '未命名新建项目'}》`, config.id);
+      applyBlankTitleMask(wSpan, '0 个地点 · 0 位人物 · 0 条事件', config.id);
+      if (statusTitle && (statusTitle.textContent ?? '').includes('《')) {
+        applyBlankTitleMask(statusTitle, `《${blankTitle || '未命名新建项目'}》`, config.id);
+      }
+    }
+
     for (const sel of config.hideSelectors) {
       document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
         if (el.getAttribute('data-tour-ephemeral') === 'true') return;
@@ -468,7 +1175,11 @@ function armStageCurtain(config: TourStageCurtainConfig): void {
 
   // Immediate synchronous pass catches already-mounted DOM with zero flash
   applyCurtainDomMask(entry);
-  entry.observer.observe(document.body, { childList: true, subtree: true });
+  entry.observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+  if (config.maskMapMarkers || config.id === 'expl-plan') {
+    armExploreMapMask();
+  }
 
   // Safety auto-disconnect ceiling prevents any leaked MutationObserver
   const maxMs = Math.max(4000, config.maxArmedMs ?? 18000);
@@ -613,6 +1324,7 @@ async function revealStageCurtain(
 
   document.documentElement.removeAttribute(`data-tour-curtain-${id}`);
   dissolveCurtainPlates(id, hosts);
+  restoreMaskedTitles(id, { flash: true });
 
   const startDelay = opts?.delayMs ?? config.revealStartDelayMs ?? 180;
   if (startDelay > 0) {
@@ -620,21 +1332,63 @@ async function revealStageCurtain(
   }
 
   // Unhide instant-reveal auxiliary elements (e.g. group headings / stats strip)
-  if (config.instantRevealSelectors) {
-    for (const sel of config.instantRevealSelectors) {
-      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
-        el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
-        el.classList.add('tour-emerge-in');
-        trackCurtainTimer(() => {
-          if (el.isConnected) el.classList.remove('tour-emerge-in');
-        }, 560);
-      });
-    }
+  const extraInstant: string[] = [];
+  if (id === 'curr-v01') extraInstant.push('#curr-v01 .curr-charter-meta');
+  if (id === 'expl-plan') extraInstant.push('.ex-head .ex-title span', '.ex-head .ex-facts');
+  if (id === 'crtv-world') {
+    extraInstant.push('.cw .xp .xp-sec > header button em', '.cw-wall-head h3 em', '.cw-wall-strip');
+  }
+  for (const sel of [...(config.instantRevealSelectors ?? []), ...extraInstant]) {
+    document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+      el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
+      el.classList.add('tour-emerge-in');
+      trackCurtainTimer(() => {
+        if (el.isConnected) el.classList.remove('tour-emerge-in');
+      }, 560);
+    });
   }
 
-  // Launch configured stagger groups (overlapping cleanly via per-group `delayBeforeMs`)
-  const groups: TourRevealGroup[] = config.revealGroups ?? [];
-  if (groups.length > 0) {
+  const isSyncedExploreMap = Boolean(config.maskMapMarkers || id === 'expl-plan');
+  const groups: TourRevealGroup[] = [...(config.revealGroups ?? [])];
+  if (id === 'crtv-world' && !groups.some((g) => g.selector.includes('.xp-row'))) {
+    groups.unshift({
+      selector: '.cw .xp .dv-xp-list button, .cw .xp .xp-tree .xp-row',
+      staggerMs: 70,
+      delayBeforeMs: 30,
+      maxStaggerItems: 12,
+      sfx: 'key',
+      orangePulse: true,
+    });
+  }
+
+  if (isSyncedExploreMap) {
+    const otherGroups = groups.filter((g) => !g.selector.includes('.ex-list'));
+    await Promise.all([
+      revealExploreMapSynced(audio, signal, myEpoch),
+      ...otherGroups.map(async (g) => {
+        if (g.delayBeforeMs && g.delayBeforeMs > 0) {
+          if (!(await sleep(g.delayBeforeMs, signal)) || myEpoch !== curtainEpoch) return;
+        }
+        const matched = Array.from(document.querySelectorAll<HTMLElement>(g.selector)).filter(
+          (el) => el.getAttribute('data-tour-ephemeral') !== 'true',
+        );
+        await staggerRevealElements(
+          matched,
+          {
+            staggerMs: g.staggerMs,
+            maxStaggerItems: g.maxStaggerItems,
+            fromEnd: g.fromEnd,
+            sfx: g.sfx,
+            orangePulse: g.orangePulse,
+          },
+          audio,
+          signal,
+          myEpoch,
+        );
+      }),
+    ]);
+  } else if (groups.length > 0) {
+    // Launch configured stagger groups (overlapping cleanly via per-group `delayBeforeMs`)
     await Promise.all(
       groups.map(async (g) => {
         if (g.delayBeforeMs && g.delayBeforeMs > 0) {
@@ -764,6 +1518,12 @@ function armAndAutoReveal(
  */
 function clearAllStageCurtains(opts?: { preservePreloginFrame?: boolean }): void {
   curtainEpoch++;
+  orbit3dAbort?.abort();
+  orbit3dAbort = null;
+  operateCharAbort?.abort();
+  operateCharAbort = null;
+  explRehearseAbort?.abort();
+  explRehearseAbort = null;
 
   for (const [, entry] of activeCurtains) {
     try {
@@ -791,9 +1551,16 @@ function clearAllStageCurtains(opts?: { preservePreloginFrame?: boolean }): void
 
   if (typeof document === 'undefined') return;
 
+  restoreMaskedTitles(undefined, { flash: false });
+  clearExploreMapMask();
+
   const html = document.documentElement;
   for (const attr of Array.from(html.attributes)) {
-    if (attr.name.startsWith('data-tour-curtain-') || attr.name.startsWith('data-tour-chat-mask-')) {
+    if (
+      attr.name.startsWith('data-tour-curtain-') ||
+      attr.name.startsWith('data-tour-chat-mask-') ||
+      attr.name === 'data-tour-skillmap-mask'
+    ) {
       html.removeAttribute(attr.name);
     }
   }
@@ -801,6 +1568,14 @@ function clearAllStageCurtains(opts?: { preservePreloginFrame?: boolean }): void
   const classSelector = CURTAIN_CLASSES.map((c) => `.${c}`).join(', ');
   document.querySelectorAll<HTMLElement>(classSelector).forEach((el) => {
     el.classList.remove(...CURTAIN_CLASSES);
+  });
+
+  document.querySelectorAll<SVGElement>('#curr-map-svg path, #curr-map-svg circle, #curr-ev-svg *').forEach((el) => {
+    el.classList.remove('tour-sm-hidden', 'tour-sm-edge-draw');
+    if (el instanceof SVGPathElement) {
+      el.style.removeProperty('stroke-dasharray');
+      el.style.removeProperty('stroke-dashoffset');
+    }
   });
 
   const ephemSel = opts?.preservePreloginFrame
@@ -879,6 +1654,7 @@ function armHandoffInboxDismissGuard(windowMs = 1500): void {
 // ---------------------------------------------------------------------------
 
 function resolveClipDuration(clip: TourVoClip, lang: TourLang): number {
+  if (lang === 'zh') return clip.zhDurationSec;
   return lang === 'ja' ? clip.jaDurationSec : clip.durationSec;
 }
 
@@ -1294,12 +2070,19 @@ async function performSimulateChatTurn(
     if (signal.aborted) return;
 
     // 5. Smoothly pull camera lens back to `scale = 1` and spotlight `reactionSelector` (or multi-panel union)
-    if (action.reactionSelector || action.reactionHighlightSelectors?.length) {
+    const effectiveHighlightSelectors =
+      action.reactionHighlightSelectors && action.reactionHighlightSelectors.length > 0
+        ? action.reactionHighlightSelectors
+        : action.revealCurtainId === 'expl-plan'
+          ? ['.ex-list', '.exl-map']
+          : undefined;
+
+    if (action.reactionSelector || effectiveHighlightSelectors?.length) {
       let focusRect: CameraFocusRect | null = null;
 
-      if (action.reactionHighlightSelectors && action.reactionHighlightSelectors.length > 0) {
+      if (effectiveHighlightSelectors && effectiveHighlightSelectors.length > 0) {
         const rects: CameraFocusRect[] = [];
-        for (const sel of action.reactionHighlightSelectors) {
+        for (const sel of effectiveHighlightSelectors) {
           const hit = Array.from(document.querySelectorAll<HTMLElement>(sel)).find(isVisible);
           if (hit) rects.push(getUnscaledRect(hit));
         }
@@ -2435,6 +3218,7 @@ async function performOrbit3d(
   try {
     await new Promise<void>((resolve) => {
       const t0 = performance.now();
+      let lastEmitAt = t0 - 100;
       let raf = 0;
       const onAbort = () => {
         cancelAnimationFrame(raf);
@@ -2449,11 +3233,14 @@ async function performOrbit3d(
           return;
         }
         const p = Math.min(1, (now - t0) / dur);
-        const e = easeInOutCubic(p);
-        const arcY = Math.sin(p * Math.PI) * 12;
-        lastX = startX + dx * e;
-        lastY = startY + dy * e + arcY;
-        target.dispatchEvent(makeEvt('pointermove', lastX, lastY, 1));
+        if (p >= 1 || now - lastEmitAt >= 65) {
+          const e = easeInOutCubic(p);
+          const arcY = Math.sin(p * Math.PI) * 12;
+          lastX = startX + dx * e;
+          lastY = startY + dy * e + arcY;
+          target.dispatchEvent(makeEvt('pointermove', lastX, lastY, 1));
+          lastEmitAt = now;
+        }
 
         if (p < 1) {
           raf = requestAnimationFrame(step);
@@ -2471,153 +3258,431 @@ async function performOrbit3d(
   }
 }
 
+function findTuneSliderByLabel(labelText: string): HTMLInputElement | null {
+  const labels = Array.from(document.querySelectorAll<HTMLLabelElement>('aside.lv-side label.lv-tune'));
+  for (const lbl of labels) {
+    const head = (lbl.querySelector('span')?.textContent ?? '').trim();
+    if (!head.startsWith(labelText)) continue;
+    const inp = lbl.querySelector<HTMLInputElement>('input[type="range"]');
+    if (inp && isVisible(inp) && !inp.disabled) return inp;
+  }
+  return null;
+}
+
+/** Smoothly sweeps a 0..359° circular angle range slider across continuous signed degree offsets (no jump across 0°/360°!). */
+async function smoothSweepAngleSlider(
+  slider: HTMLInputElement,
+  originDeg: number,
+  offsetWaypoints: number[],
+  totalMs: number,
+  signal: AbortSignal,
+  minIntervalMs = 80,
+): Promise<void> {
+  if (offsetWaypoints.length < 2 || signal.aborted || !slider.isConnected) return;
+  const segments = offsetWaypoints.length - 1;
+  const dur = Math.max(300, totalMs);
+  const throttle = Math.max(16, minIntervalMs);
+  const wrap = (deg: number) => ((Math.round(deg) % 360) + 360) % 360;
+
+  let lastApplied = Number(slider.value);
+  await new Promise<void>((resolve) => {
+    const t0 = performance.now();
+    let lastEmitAt = t0;
+    let raf = 0;
+    const onAbort = () => {
+      cancelAnimationFrame(raf);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const tick = (now: number) => {
+      if (signal.aborted || !slider.isConnected) {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+        return;
+      }
+      const globalP = Math.min(1, (now - t0) / dur);
+      if (globalP >= 1 || now - lastEmitAt >= throttle) {
+        const scaled = globalP * segments;
+        const segIdx = Math.min(segments - 1, Math.floor(scaled));
+        const localP = globalP >= 1 ? 1 : scaled - segIdx;
+        const fromOff = offsetWaypoints[segIdx];
+        const toOff = offsetWaypoints[segIdx + 1];
+        const cur = wrap(originDeg + fromOff + (toOff - fromOff) * easeInOutCubic(localP));
+        if (cur !== lastApplied) {
+          lastApplied = cur;
+          setNativeFieldValue(slider, String(cur));
+          lastEmitAt = now;
+        }
+      }
+      if (globalP < 1) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }
+    };
+    raf = requestAnimationFrame(tick);
+  });
+}
+
 /**
- * CRTV Shot 06 live operator choreography:
- * Optional brief 3D `▶ 预演`, then reset to 0s, open `精调参数`, smoothly sweep actor `朝向`
- * slider in the 3D stage + 16:9 PiP monitor, and cleanly restore the original heading.
+ * Drives EXPL extended coastal rehearsal (`▶ 预演`) smoothly across >= 3-4 distinct stops
+ * (`TARGET 01 → 02 → 03 → 04`) within the ~14.6s rehearsal window by advancing once each stop's
+ * confirmation card has dwelled cleanly (~1.95s) after arrival.
+ */
+async function driveExploreRehearsalStops(
+  audio: TourAudioEngine,
+  parentSignal: AbortSignal,
+): Promise<void> {
+  explRehearseAbort?.abort();
+  const ctrl = new AbortController();
+  explRehearseAbort = ctrl;
+  const onParentAbort = () => ctrl.abort();
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  const sig = ctrl.signal;
+
+  const startedAt = performance.now();
+  const MAX_DRIVE_MS = 14200;
+  let lastTarget = '';
+  let targetSeenAt = 0;
+  let advances = 0;
+  let skippedOverview = false;
+
+  try {
+    while (!sig.aborted && performance.now() - startedAt < MAX_DRIVE_MS) {
+      if (!(await sleep(140, sig))) return;
+      const elapsed = performance.now() - startedAt;
+      const trigger = document.querySelector<HTMLElement>('[data-tour-action="expl-rehearse"], .exl-rehearse-trigger');
+      if (trigger && !trigger.classList.contains('is-on') && elapsed > 1200) {
+        return;
+      }
+
+      const cardTarget =
+        document.querySelector<HTMLElement>('aside.exl-mi-card .exl-mi-code span')?.textContent?.trim() ?? '';
+
+      // Exit `overview` smoothly after ~850ms via LiveMap's built-in ArrowRight handler (saves ~2.2s)
+      if (!cardTarget && !skippedOverview && elapsed >= 850) {
+        skippedOverview = true;
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        continue;
+      }
+      if (!cardTarget) continue;
+
+      if (cardTarget !== lastTarget) {
+        lastTarget = cardTarget;
+        targetSeenAt = performance.now();
+        continue;
+      }
+
+      if (advances < 4 && performance.now() - targetSeenAt >= 1050) {
+        const nextBtn = document.querySelector<HTMLButtonElement>(
+          'aside.exl-mi-card .exl-mi-nav button[title*="下一站"]',
+        );
+        if (nextBtn && !nextBtn.disabled && isInteractive(nextBtn)) {
+          advances++;
+          targetSeenAt = performance.now() + 99999; // wait for next target label before counting again
+          audio.sfxClick();
+          nextBtn.click();
+        }
+      }
+    }
+  } finally {
+    parentSignal.removeEventListener('abort', onParentAbort);
+    if (explRehearseAbort === ctrl) explRehearseAbort = null;
+  }
+}
+
+/**
+ * CRTV Shot 06 live operator choreography (Walkthrough v6 dramatic left-stage + 16:9 PiP fix):
+ * Stays directly in `编辑视角` @ 0s (skips `previewFirstMs` when `animateCameraControls: true` so it NEVER
+ * spills past `@31.6s select-shot 8`), frames the full exhibition hall + orange camera frustum + actor via
+ * `看全部` (`vp.current.fit()`) + crisp orbit, opens `精调参数`, and visibly sweeps ALL FIVE real LiveVideo sliders:
+ *   1. `机位高度` (vertical boom)
+ *   2. `看向高度` (vertical tilt)
+ *   3. `左右朝向` (horizontal pan)
+ *   4. `视场角` (telephoto ↔ wide zoom)
+ *   5. Character `朝向` (+135° spin)
+ * Restores all touched sliders atomically in `finally` ONLY if still on the same shot (zero cross-shot leak!).
  */
 async function performOperateCharacter(
-  opts: { durationMs: number; deltaDeg: number; previewFirstMs?: number; beaconLabel?: string },
+  opts: {
+    durationMs: number;
+    deltaDeg: number;
+    previewFirstMs?: number;
+    animateCameraControls?: boolean;
+    cameraHeightRange?: [number, number];
+    lookHeightRange?: [number, number];
+    fovRange?: [number, number];
+    beaconLabel?: string;
+  },
   audio: TourAudioEngine,
   signal: AbortSignal,
 ): Promise<void> {
-  // Optional brief 3D preview (`▶ 预演`) before resetting to 0s and live-tuning
-  if (opts.previewFirstMs && opts.previewFirstMs > 0) {
+  operateCharAbort?.abort();
+  const localCtrl = new AbortController();
+  operateCharAbort = localCtrl;
+  const onParentAbort = () => localCtrl.abort();
+  signal.addEventListener('abort', onParentAbort, { once: true });
+  const opSig = localCtrl.signal;
+
+  const runCameraControls = opts.animateCameraControls !== false;
+  // Tie hard deadline to Act 5's `@31.6s select-shot 8` boundary when in Act 5 (or `opts.durationMs`),
+  // guaranteeing Shot 6 always completes & closes >= 1.2s BEFORE Shot 8!
+  const tourNow = getTourState();
+  const actLocalSec =
+    tourNow.actCode === 'CRTV' ? Math.max(0, tourNow.elapsedSec - 150) : null;
+  const maxAllowedMs =
+    runCameraControls && actLocalSec !== null && actLocalSec < 30.6
+      ? Math.max(3600, Math.min(7200, Math.round((30.6 - actLocalSec) * 1000)))
+      : Math.min(Math.max(4000, opts.durationMs), 6400);
+  const hardDeadline = performance.now() + maxAllowedMs;
+  const msLeft = () => Math.max(0, hardDeadline - performance.now());
+
+  const getActiveShotKey = (): string | null => {
+    const activeLi =
+      document.querySelector<HTMLElement>('.lv-shots li[data-on="true"]') ??
+      document.querySelector<HTMLElement>('.lv-shots li button[aria-current="true"]')?.closest<HTMLElement>('li') ??
+      null;
+    const placeSel = document.querySelector<HTMLSelectElement>('select.lv-place-sel')?.selectedOptions?.[0]?.textContent?.trim() ?? '';
+    return activeLi?.getAttribute('data-tour-shot') ?? (placeSel || null);
+  };
+
+  // Optional brief 3D preview ONLY for non-camera-control legacy cues; skip when `animateCameraControls` is true
+  // so Shot 6 stays locked in `编辑视角` @ 0s and completes all 5 sweeps well before `@31.6s select-shot 8`!
+  if (!runCameraControls && opts.previewFirstMs && opts.previewFirstMs > 0) {
     const playBtn = await waitForElement(
       () => {
         const btns = Array.from(document.querySelectorAll<HTMLElement>('.lv-bar button.rh-btn'));
         return btns.find((b) => isInteractive(b) && (b.textContent ?? '').trim() === '▶ 预演') ?? null;
       },
-      1600,
-      signal,
+      1400,
+      opSig,
     );
-    if (playBtn && !signal.aborted) {
-      pulseTourBeacon(playBtn, '3D PREVIEW', Math.min(1400, opts.previewFirstMs));
+    if (playBtn && !opSig.aborted) {
+      pulseTourBeacon(playBtn, '3D PREVIEW', Math.min(1200, opts.previewFirstMs));
       audio.sfxClick();
       playBtn.click();
-      await sleep(opts.previewFirstMs, signal);
-      // Pause playback cleanly if still running
+      await sleep(opts.previewFirstMs, opSig);
       const pauseBtn = Array.from(document.querySelectorAll<HTMLElement>('.lv-bar button.rh-btn')).find(
         (b) => isInteractive(b) && (b.textContent ?? '').trim() === '暂停',
       );
       if (pauseBtn) pauseBtn.click();
-      if (signal.aborted) return;
-      await sleep(100, signal);
+      if (opSig.aborted) return;
+      await sleep(80, opSig);
+    }
+  }
+
+  // Wait for Shot 6 (`中华海洋文明`) to finish switching BEFORE framing or grabbing sliders
+  // (avoids racing with `@21.8s select-shot 6` when Shot 1 GLB was still settling!)
+  if (runCameraControls && !opSig.aborted) {
+    await waitForElement(
+      () => {
+        const sel = document.querySelector<HTMLSelectElement>('select.lv-place-sel');
+        const txt = sel?.selectedOptions?.[0]?.textContent ?? '';
+        if (txt.includes('中华海洋文明')) return sel;
+        const shot6Active = document.querySelector<HTMLElement>('.lv-shots li[data-tour-shot="6"][data-on="true"]');
+        return shot6Active;
+      },
+      1600,
+      opSig,
+    );
+    if (opSig.aborted) {
+      signal.removeEventListener('abort', onParentAbort);
+      if (operateCharAbort === localCtrl) operateCharAbort = null;
+      return;
     }
   }
 
   ensureCreative3dEditorMode();
 
-  // Open embedded inspector drawer (`精调参数`) if closed
+  // Open embedded inspector drawer (`精调参数`) immediately if closed
   const inspectorBtn = await waitForElement(
     () => {
       const tagged = document.querySelector<HTMLElement>('[data-tour-action="crtv-inspector"]');
       if (tagged && isInteractive(tagged)) return tagged;
       return findButtonByText('精调参数', '.lv-bar');
     },
-    1800,
-    signal,
+    1600,
+    opSig,
   );
-  if (inspectorBtn && inspectorBtn.getAttribute('aria-pressed') !== 'true') {
-    pulseTourBeacon(inspectorBtn, 'INSPECTOR', 800);
+  if (inspectorBtn && inspectorBtn.getAttribute('aria-pressed') !== 'true' && !opSig.aborted) {
+    pulseTourBeacon(inspectorBtn, 'INSPECTOR', 600);
     audio.sfxClick();
     inspectorBtn.click();
-    if (!(await sleep(220, signal))) return;
+    if (!(await sleep(140, opSig))) return;
   }
 
-  // If preview scrubber is not at 0s, click "回到 0s 编辑" so sliders unlock
+  // Ensure `编辑视角` + `0s` so BOTH main 3D stage AND 16:9 PiP are visible and sliders are unlocked
+  ensureCreative3dEditorMode();
   const resetZeroBtn = document.querySelector<HTMLElement>('.lv-lockhint button');
-  if (resetZeroBtn && isInteractive(resetZeroBtn)) {
+  if (resetZeroBtn && isInteractive(resetZeroBtn) && !opSig.aborted) {
     resetZeroBtn.click();
-    if (!(await sleep(140, signal))) return;
+    if (!(await sleep(90, opSig))) return;
   }
 
-  const slider = await waitForElement(
-    () => {
-      const candidates = [
-        document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cast-facing"]'),
-        document.querySelector<HTMLInputElement>('aside.lv-side .lv-tunerow input[type="range"]'),
-        document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-yaw"]'),
-        document.querySelector<HTMLInputElement>('aside.lv-side .lv-tunes input[type="range"]'),
-      ];
-      for (const el of candidates) {
-        if (el && isVisible(el) && !el.disabled) return el;
+  // Frame the full Shot 6 exhibition hall + orange camera frustum + actor via fast `看全部` (`vp.current.fit()`)
+  // (avoids burning ~2s on pointer-drag orbit in software WebGL so all 5 sliders sweep crisply!)
+  if (runCameraControls && !opSig.aborted && msLeft() > 3600) {
+    const moreBtn = document.querySelector<HTMLElement>('.lv-more button[aria-label="更多操作"]');
+    if (moreBtn && isInteractive(moreBtn)) {
+      moreBtn.click();
+      if (await sleep(50, opSig)) {
+        const fitBtn = Array.from(document.querySelectorAll<HTMLElement>('.lv-more-menu button[role="menuitem"]')).find(
+          (b) => isInteractive(b) && (b.textContent ?? '').includes('看全部'),
+        );
+        if (fitBtn) {
+          fitBtn.click();
+          await sleep(60, opSig);
+        } else if (moreBtn.getAttribute('aria-expanded') === 'true') {
+          moreBtn.click();
+        }
       }
-      return null;
+    }
+  }
+
+  // Wait for inspector range sliders to mount (capped to remaining deadline)
+  await waitForElement(
+    () => {
+      const anyRange = document.querySelector<HTMLInputElement>('aside.lv-side .lv-tunes input[type="range"]');
+      return anyRange && isVisible(anyRange) && !anyRange.disabled ? anyRange : null;
     },
-    2600,
-    signal,
+    Math.min(1400, Math.max(350, msLeft() - 1000)),
+    opSig,
   );
-  if (!slider || !(slider instanceof HTMLInputElement) || signal.aborted) return;
+  if (opSig.aborted || msLeft() < 550) {
+    signal.removeEventListener('abort', onParentAbort);
+    if (operateCharAbort === localCtrl) operateCharAbort = null;
+    return;
+  }
 
-  const row = slider.closest<HTMLElement>('.lv-tunerow, .lv-tune') ?? slider;
-  row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  if (!(await sleep(160, signal))) return;
-  if (signal.aborted || !slider.isConnected) return;
+  const startShotKey = getActiveShotKey();
 
-  pulseTourBeacon(row, opts.beaconLabel ?? 'LIVE ACTOR POSE', Math.min(2800, opts.durationMs));
-  audio.sfxClick();
+  const camHeightSlider = findTuneSliderByLabel('机位高度');
+  const lookHeightSlider = findTuneSliderByLabel('看向高度');
+  const camYawSlider =
+    (document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-yaw"]') &&
+    isVisible(document.querySelector('input[type="range"][data-tour-tune="cam-yaw"]')) &&
+    !document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-yaw"]')!.disabled
+      ? document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-yaw"]')
+      : null) ?? findTuneSliderByLabel('左右朝向');
+  const camFovSlider =
+    (document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-fov"]') &&
+    isVisible(document.querySelector('input[type="range"][data-tour-tune="cam-fov"]')) &&
+    !document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-fov"]')!.disabled
+      ? document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cam-fov"]')
+      : null) ?? findTuneSliderByLabel('视场角');
+  const castFacingSlider = (() => {
+    const candidates = [
+      document.querySelector<HTMLInputElement>('input[type="range"][data-tour-tune="cast-facing"]'),
+      document.querySelector<HTMLInputElement>('aside.lv-side .lv-tunerow input[type="range"]'),
+    ];
+    return candidates.find((el) => el && isVisible(el) && !el.disabled) ?? null;
+  })();
 
-  const minVal = Number(slider.min || '0');
-  const maxVal = Number(slider.max || '359');
-  const isAngle = maxVal >= 359 && minVal === 0;
-  const originVal = Number(slider.value) || 0;
-  const swing = Math.max(20, Math.abs(opts.deltaDeg));
-  const dur = Math.max(1200, opts.durationMs);
+  const touched: Array<{ slider: HTMLInputElement; origin: string }> = [];
+  const remember = (slider: HTMLInputElement | null): number | null => {
+    if (!slider || !slider.isConnected) return null;
+    if (!touched.some((t) => t.slider === slider)) {
+      touched.push({ slider, origin: slider.value });
+    }
+    return Number(slider.value) || 0;
+  };
 
-  const clampOrWrap = (v: number) => {
-    if (isAngle) return ((Math.round(v) % 360) + 360) % 360;
-    return Math.round(Math.max(minVal, Math.min(maxVal, v)));
+  const clampRange = (
+    slider: HTMLInputElement,
+    range: [number, number] | undefined,
+    fallbackLoFrac: number,
+    fallbackHiFrac: number,
+  ) => {
+    const min = slider.min !== '' ? Number(slider.min) : 0;
+    const max = slider.max !== '' ? Number(slider.max) : 3;
+    const span = Math.max(0.1, max - min);
+    const lo = range ? Math.max(min, Math.min(max, range[0])) : min + span * fallbackLoFrac;
+    const hi = range ? Math.max(min, Math.min(max, range[1])) : min + span * fallbackHiFrac;
+    return [lo, hi] as const;
+  };
+
+  const allocSeg = (phasesRemaining: number) => {
+    const avail = Math.max(0, msLeft() - 180);
+    if (avail < 280) return 0;
+    return Math.max(460, Math.min(1250, Math.floor(avail / Math.max(1, phasesRemaining))));
   };
 
   try {
-    await new Promise<void>((resolve) => {
-      const t0 = performance.now();
-      let raf = 0;
-      let lastApplied = originVal;
+    if (runCameraControls) {
+      // Phase 1: Cinema Crane Boom (`机位高度`) + Vertical Tilt (`看向高度`) TOGETHER
+      if ((camHeightSlider || lookHeightSlider) && !opSig.aborted) {
+        const segMs = allocSeg(3);
+        if (segMs > 0) {
+          const jobs: Promise<void>[] = [];
+          if (camHeightSlider) {
+            const orig = remember(camHeightSlider)!;
+            const [lo, hi] = clampRange(camHeightSlider, opts.cameraHeightRange, 0.14, 0.96);
+            const row = camHeightSlider.closest<HTMLElement>('.lv-tune') ?? camHeightSlider;
+            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            pulseTourBeacon(row, '机位高度 + 看向高度 · BOOM & TILT', segMs);
+            jobs.push(smoothSweepRange(camHeightSlider, [orig, hi, Math.max(lo, orig + 0.85)], segMs, opSig, 150));
+          }
+          if (lookHeightSlider) {
+            const orig = remember(lookHeightSlider)!;
+            const [lo, hi] = clampRange(lookHeightSlider, opts.lookHeightRange, 0.12, 0.95);
+            jobs.push(smoothSweepRange(lookHeightSlider, [orig, hi, Math.min(lo, 1.0)], segMs, opSig, 150));
+          }
+          audio.sfxOrbitWhoosh(0.8);
+          await Promise.all(jobs);
+        }
+      }
 
-      const onAbort = () => {
-        cancelAnimationFrame(raf);
-        resolve();
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      const step = (now: number) => {
-        if (signal.aborted || !slider.isConnected) {
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-          return;
+      // Phase 2: Horizontal Pan (`左右朝向`) + Telephoto↔Wide Zoom (`视场角`) TOGETHER
+      if ((camYawSlider || camFovSlider) && !opSig.aborted) {
+        const segMs = allocSeg(2);
+        if (segMs > 0) {
+          const jobs: Promise<void>[] = [];
+          if (camYawSlider) {
+            const orig = remember(camYawSlider)!;
+            const row = camYawSlider.closest<HTMLElement>('.lv-tune') ?? camYawSlider;
+            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            pulseTourBeacon(row, '左右朝向 + 视场角 · PAN & ZOOM', segMs);
+            jobs.push(smoothSweepAngleSlider(camYawSlider, orig, [0, 68, -58], segMs, opSig, 150));
+          }
+          if (camFovSlider) {
+            const orig = remember(camFovSlider)!;
+            const [lo, hi] = clampRange(camFovSlider, opts.fovRange ?? [24, 66], 0.1, 0.92);
+            jobs.push(smoothSweepRange(camFovSlider, [orig, lo, hi], segMs, opSig, 150));
+          }
+          audio.sfxShutter();
+          await Promise.all(jobs);
         }
-        const p = Math.min(1, (now - t0) / dur);
-        let offset = 0;
-        if (p < 0.42) {
-          offset = swing * easeInOutCubic(p / 0.42);
-        } else if (p < 0.78) {
-          const u = easeInOutCubic((p - 0.42) / 0.36);
-          offset = swing + (-swing * 1.55) * u;
-        } else {
-          const u = easeInOutCubic((p - 0.78) / 0.22);
-          offset = -swing * 0.55 * (1 - u);
-        }
-        const next = clampOrWrap(originVal + offset);
-        if (next !== lastApplied) {
-          lastApplied = next;
-          setNativeFieldValue(slider, String(next));
-        }
-        if (p < 1) {
-          raf = requestAnimationFrame(step);
-        } else {
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        }
-      };
-      raf = requestAnimationFrame(step);
-    });
-  } finally {
-    if (slider.isConnected) {
-      setNativeFieldValue(slider, String(originVal));
+      }
     }
-    // Close inspector drawer cleanly after Shot 06 tune so Shot 08 mounts at full stage width (no WebGL resize stall during video switch!)
+
+    // Phase 3: Bold character `朝向` spin (+135° default)
+    if (castFacingSlider && !opSig.aborted) {
+      const segMs = runCameraControls ? allocSeg(1) : Math.max(800, msLeft() - 180);
+      if (segMs > 0) {
+        const orig = remember(castFacingSlider)!;
+        const row = castFacingSlider.closest<HTMLElement>('.lv-tunerow, .lv-tune') ?? castFacingSlider;
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const swing = Math.max(115, Math.abs(opts.deltaDeg || 135));
+        pulseTourBeacon(row, opts.beaconLabel ?? '人物朝向 · +135°', segMs);
+        audio.sfxClick();
+        await smoothSweepAngleSlider(castFacingSlider, orig, [0, swing, -swing * 0.35], segMs, opSig, 150);
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', onParentAbort);
+    if (operateCharAbort === localCtrl) operateCharAbort = null;
+    // Restore touched sliders ONLY if we are still on the exact same shot (NEVER clobber Shot 8!)
+    const stillSameShot = !startShotKey || getActiveShotKey() === startShotKey;
+    if (stillSameShot) {
+      for (const { slider, origin } of touched) {
+        if (slider.isConnected && slider.value !== origin) {
+          setNativeFieldValue(slider, origin);
+        }
+      }
+    }
+    // Close inspector drawer cleanly after Shot 06 tune so Shot 08 mounts at full stage width
     const closeInspector = document.querySelector<HTMLElement>('button.cw-side-close[aria-label="收起精调参数"]');
     if (closeInspector && isInteractive(closeInspector)) {
       closeInspector.click();
@@ -2771,10 +3836,10 @@ async function performCurrReadAloud(
 }
 
 /**
- * CURR `04 深度学习` Companion Tutor choreography (zero LLM wait):
- * Types prompt into `#curr-tutor-ta` (no submit) -> opens pre-staged Whiteboard, clicks `重放板书`,
- * then snaps via `⚡ 立即画完` so the full diagram displays cleanly -> opens Anatomy -> opens Game,
- * all finishing strictly within the ~10.8s wall-clock budget BEFORE `05 考场` opens at 50.6s.
+ * CURR `04 深度学习` Companion Tutor choreography (Walkthrough v6 unhurried pacing):
+ * Opens pre-staged Whiteboard -> clicks `▶ 重放板书` and lets Excalidraw visibly draw live strokes
+ * for ~2.5s before snapping `⚡ 立即画完` -> holds completed diagram -> opens Interactive Principle
+ * Machine (`互动原理机`) for ~3.5s -> opens Practice Game -> closes cleanly.
  */
 async function performCurrCompanionDemo(
   action: Extract<TourCueAction, { type: 'curr-companion-demo' }>,
@@ -2783,8 +3848,17 @@ async function performCurrCompanionDemo(
 ): Promise<void> {
   const startedAt = performance.now();
   const hasPrompt = Boolean(action.promptText && action.promptText.trim().length > 0);
-  // v5 Act 04: `42.8s -> 50.8s` (8.0s window after `simulate-chat-turn`; finish >= 0.6s early!)
-  const HARD_BUDGET_MS = hasPrompt ? 10400 : 7400;
+  const wbDrawMs = Math.max(1800, action.whiteboardDrawMs ?? 2550);
+  const wbFinishHoldMs = Math.max(1200, action.whiteboardHoldMs ?? 1900);
+  const anatHoldMs = Math.max(2400, action.anatomyHoldMs ?? 3500);
+  const gameHoldMs = Math.max(1500, action.gameHoldMs ?? 2200);
+  const HARD_BUDGET_MS =
+    (hasPrompt ? (action.typeDurationMs ?? 1150) + 600 : 0) +
+    wbDrawMs +
+    wbFinishHoldMs +
+    anatHoldMs +
+    gameHoldMs +
+    3600;
   const remaining = () => Math.max(0, HARD_BUDGET_MS - (performance.now() - startedAt));
   const closeActivePanel = () => {
     const closeBtn = document.querySelector<HTMLElement>('section.curr-wb-panel .curr-wb-close');
@@ -2804,20 +3878,20 @@ async function performCurrCompanionDemo(
       if (signal.aborted) return;
     }
 
-    // 2. Pre-staged Whiteboard (`打开板书 ↗` -> `▶ 重放板书` live strokes -> `⚡ 立即画完` full diagram -> close)
+    // 2. Pre-staged Whiteboard (`打开板书 ↗` -> `▶ 重放板书` ~2.5s live strokes -> `⚡ 立即画完` -> hold)
     const wbBtn = await waitForElement(
       () => {
         const all = Array.from(document.querySelectorAll<HTMLElement>('#curr-tutor-body button.curr-wb-open'));
         const visible = all.filter((b) => isInteractive(b));
         return visible[visible.length - 1] ?? null;
       },
-      2200,
+      2600,
       signal,
     );
     if (wbBtn && !signal.aborted && remaining() > 2600) {
       wbBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
       if (!(await sleep(100, signal))) return;
-      pulseTourBeacon(wbBtn, 'WHITEBOARD', 800);
+      pulseTourBeacon(wbBtn, 'WHITEBOARD', 850);
       audio.sfxExtract();
       wbBtn.click();
 
@@ -2826,39 +3900,38 @@ async function performCurrCompanionDemo(
           const el = document.querySelector<HTMLElement>('section.curr-wb-panel:not(.curr-an-panel):not(.curr-gm-panel)');
           return isVisible(el) ? el : null;
         },
-        2200,
+        2600,
         signal,
       );
       if (wbPanel && !signal.aborted) {
-        const wbHold = Math.min(2650, action.whiteboardHoldMs ?? 2650);
         const replayBtn = await waitForElement(
           () => findButtonByText('重放板书', 'section.curr-wb-panel'),
-          1100,
+          1400,
           signal,
         );
         if (replayBtn && !signal.aborted) {
-          pulseTourBeacon(replayBtn, '▶ 重放板书 · STROKES', 1100);
+          pulseTourBeacon(replayBtn, '▶ 重放板书 · LIVE STROKES', wbDrawMs);
           audio.sfxClick();
           replayBtn.click();
-          // Let live stroke animation draw for ~1.1s, then click `⚡ 立即画完` so viewer sees full completed diagram!
-          if (!(await sleep(1100, signal))) return;
+          // Let Excalidraw visibly draw live strokes (~2.5s) before snapping to completed diagram!
+          if (!(await sleep(wbDrawMs, signal))) return;
           const finishNowBtn = findButtonByText('立即画完', 'section.curr-wb-panel');
           if (finishNowBtn && isInteractive(finishNowBtn) && !signal.aborted) {
-            pulseTourBeacon(wbPanel, 'WHITEBOARD · COMPLETE DIAGRAM', Math.max(1000, wbHold - 1100));
+            pulseTourBeacon(wbPanel, 'WHITEBOARD · COMPLETE DIAGRAM', wbFinishHoldMs);
             audio.sfxClick();
             finishNowBtn.click();
           }
-          if (!(await sleep(Math.max(1150, wbHold - 1100), signal))) return;
+          if (!(await sleep(wbFinishHoldMs, signal))) return;
         } else {
-          pulseTourBeacon(wbPanel, 'INTERACTIVE WHITEBOARD', wbHold);
-          if (!(await sleep(wbHold, signal))) return;
+          pulseTourBeacon(wbPanel, 'INTERACTIVE WHITEBOARD', wbDrawMs + wbFinishHoldMs);
+          if (!(await sleep(wbDrawMs + wbFinishHoldMs, signal))) return;
         }
         closeActivePanel();
-        if (!(await sleep(160, signal))) return;
+        if (!(await sleep(180, signal))) return;
       }
     }
 
-    // 3. Pre-staged Interactive Anatomy Machine (`⚙ 原理机`)
+    // 3. Pre-staged Interactive Principle Machine (`⚙ 原理机`, ~3.5s unobstructed visibility!)
     const anatBtn = await waitForElement(
       () => {
         const tray = document.querySelector<HTMLElement>('#curr-tutor-mounts button.curr-mt-anat-btn');
@@ -2866,14 +3939,14 @@ async function performCurrCompanionDemo(
         const inline = document.querySelector<HTMLElement>('#curr-tutor-body button.curr-an-open');
         return inline && isInteractive(inline) ? inline : null;
       },
-      2000,
+      2200,
       signal,
     );
     if (anatBtn && !signal.aborted && remaining() > 2200) {
-      pulseTourBeacon(anatBtn, '互动原理机 · ANATOMY', 800);
+      pulseTourBeacon(anatBtn, '互动原理机 · ANATOMY', 850);
       audio.sfxExtract();
       anatBtn.click();
-      if (!(await sleep(140, signal))) return;
+      if (!(await sleep(160, signal))) return;
 
       const pop = document.querySelector<HTMLElement>('#curr-mt-anat-pop');
       if (pop && !pop.hidden) {
@@ -2886,15 +3959,15 @@ async function performCurrCompanionDemo(
           const el = document.querySelector<HTMLElement>('section.curr-an-panel, section.curr-wb-panel');
           return isVisible(el) ? el : null;
         },
-        1800,
+        2200,
         signal,
       );
       if (anPanel && !signal.aborted) {
-        const hold = Math.min(2050, action.anatomyHoldMs ?? 2050, Math.max(900, remaining() - 2400));
+        const hold = Math.min(anatHoldMs, Math.max(1800, remaining() - gameHoldMs - 400));
         pulseTourBeacon(anPanel, '互动原理机 · LIVE MACHINE', hold);
         if (!(await sleep(hold, signal))) return;
         closeActivePanel();
-        if (!(await sleep(160, signal))) return;
+        if (!(await sleep(180, signal))) return;
       }
     }
 
@@ -2904,11 +3977,11 @@ async function performCurrCompanionDemo(
         const el = document.querySelector<HTMLElement>('#curr-tutor-mounts button.curr-mt-game-btn');
         return el && isInteractive(el) ? el : null;
       },
-      1800,
+      2000,
       signal,
     );
     if (gameBtn && !signal.aborted && remaining() > 900) {
-      pulseTourBeacon(gameBtn, '练习游戏 · CUNEIFORM DRILL', 800);
+      pulseTourBeacon(gameBtn, '练习游戏 · CUNEIFORM DRILL', 850);
       audio.sfxExtract();
       gameBtn.click();
 
@@ -2917,11 +3990,11 @@ async function performCurrCompanionDemo(
           const el = document.querySelector<HTMLElement>('section.curr-gm-panel, section.curr-wb-panel');
           return isVisible(el) ? el : null;
         },
-        1800,
+        2000,
         signal,
       );
       if (gmPanel && !signal.aborted) {
-        const hold = Math.min(2050, action.gameHoldMs ?? 2050, Math.max(850, remaining() - 200));
+        const hold = Math.min(gameHoldMs, Math.max(1000, remaining() - 200));
         pulseTourBeacon(gmPanel, '泥板转写解码工坊 · GAME', hold);
         if (!(await sleep(hold, signal))) return;
         closeActivePanel();
@@ -2931,6 +4004,652 @@ async function performCurrCompanionDemo(
     const ta = document.querySelector<HTMLTextAreaElement>('#curr-tutor-ta');
     if (ta && ta.isConnected) setNativeFieldValue(ta, '');
     closeActivePanel();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Walkthrough v6 New Performers:
+//  - `rsch-bus-animate` (animated constellation + flowing SVG arcs + growing log)
+//  - `rsch-board-pop` (Audit Board cards popping one-by-one across columns)
+//  - `curr-swarm-peek` (CURR -> RSCH Sumerian Swarm brief jump -> back to CURR 02)
+//  - `curr-skillmap-reveal` (5-node Skill Map U1..U5 + animated SVG connectors)
+// ---------------------------------------------------------------------------
+
+/** Animates an ephemeral glowing orange telemetry spark gliding along an SVG `<path>`. */
+function animateSvgEdgeSpark(
+  busEl: HTMLElement,
+  pathEl: SVGPathElement,
+  durationMs: number,
+  signal: AbortSignal,
+): void {
+  if (!busEl.isConnected || !pathEl.isConnected || signal.aborted) return;
+  let totalLen = 0;
+  try {
+    totalLen = pathEl.getTotalLength();
+  } catch {
+    return;
+  }
+  if (!Number.isFinite(totalLen) || totalLen < 8) return;
+
+  const spark = document.createElement('span');
+  spark.className = 'tour-bus-spark';
+  spark.setAttribute('data-tour-ephemeral', 'true');
+  spark.setAttribute('aria-hidden', 'true');
+  busEl.appendChild(spark);
+
+  const t0 = performance.now();
+  let raf = 0;
+  const cleanup = () => {
+    cancelAnimationFrame(raf);
+    try {
+      spark.remove();
+    } catch {
+      /* ignore */
+    }
+  };
+  const onAbort = () => cleanup();
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  const step = (now: number) => {
+    if (signal.aborted || !busEl.isConnected || !pathEl.isConnected) {
+      signal.removeEventListener('abort', onAbort);
+      cleanup();
+      return;
+    }
+    const p = Math.min(1, (now - t0) / Math.max(120, durationMs));
+    try {
+      const pt = pathEl.getPointAtLength(totalLen * easeInOutCubic(p));
+      spark.style.left = `${pt.x.toFixed(1)}px`;
+      spark.style.top = `${pt.y.toFixed(1)}px`;
+      spark.style.opacity = p > 0.88 ? String((1 - p) / 0.12) : '1';
+    } catch {
+      signal.removeEventListener('abort', onAbort);
+      cleanup();
+      return;
+    }
+    if (p < 1) {
+      raf = requestAnimationFrame(step);
+    } else {
+      signal.removeEventListener('abort', onAbort);
+      cleanup();
+    }
+  };
+  raf = requestAnimationFrame(step);
+}
+
+/** RSCH `02 通信` live constellation node cycling, flowing SVG edges, and progressively growing message log. */
+async function performRschBusAnimate(
+  opts: { durationMs?: number; revealCount?: number; beaconLabel?: string },
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  const myEpoch = curtainEpoch;
+  document.documentElement.setAttribute('data-tour-curtain-rsch-bus', 'armed');
+
+  try {
+    if (!document.querySelector('.sw-bus')) {
+      const busTab = findTabByLabel('通信', '.rc-modes');
+      if (busTab && isInteractive(busTab) && busTab.getAttribute('aria-selected') !== 'true') {
+        audio.sfxShutter();
+        busTab.click();
+      }
+    }
+
+    const busEl = await waitForElement(
+      () => {
+        const el = document.querySelector<HTMLElement>('.sw-bus');
+        return el && isVisible(el) ? el : null;
+      },
+      3800,
+      signal,
+    );
+    if (!busEl || signal.aborted || myEpoch !== curtainEpoch) return;
+
+    const logList = await waitForElement(
+      () => {
+        const ol = document.querySelector<HTMLElement>('aside.sw-log ol');
+        return ol && isVisible(ol) && ol.querySelectorAll('li').length > 0 ? ol : null;
+      },
+      2800,
+      signal,
+    );
+
+    const allMsgs = logList
+      ? Array.from(logList.querySelectorAll<HTMLElement>(':scope > li:not(.sw-none)'))
+      : [];
+    for (const li of allMsgs) {
+      li.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+    }
+    document.documentElement.removeAttribute('data-tour-curtain-rsch-bus');
+
+    busEl.classList.add('tour-bus-live');
+    if (opts.beaconLabel) {
+      pulseTourBeacon(busEl, opts.beaconLabel, 1400);
+    }
+
+    // Order constellation nodes: LEAD -> Researchers -> Critic -> Verifier -> BOARD
+    const allNodes = Array.from(busEl.querySelectorAll<HTMLElement>('.sw-node')).filter(isVisible);
+    const rankOf = (n: HTMLElement): number => {
+      if (n.dataset.role === 'lead') return 0;
+      if (n.dataset.role === 'researcher') return 1;
+      if (n.dataset.role === 'critic') return 2;
+      if (n.dataset.role === 'verifier') return 3;
+      if (n.classList.contains('is-board')) return 4;
+      return 5;
+    };
+    const orderedNodes = allNodes.sort((a, b) => rankOf(a) - rankOf(b));
+    const edgeGroups = Array.from(busEl.querySelectorAll<SVGGElement>('svg.sw-edges g.sw-edge'));
+
+    const totalDur = Math.max(3000, opts.durationMs ?? 5200);
+    const revealCount = Math.min(allMsgs.length, Math.max(8, opts.revealCount ?? 15));
+    const msgIntervalMs = Math.max(190, Math.min(300, Math.floor((totalDur * 0.78) / Math.max(1, revealCount))));
+
+    // Loop A: Step-highlight constellation nodes + light up SVG edges + launch glowing SVG sparks
+    const constellationLoop = (async () => {
+      if (orderedNodes.length === 0) return;
+      const stepMs = Math.max(360, Math.min(580, Math.floor(totalDur / Math.max(orderedNodes.length, 6))));
+      const deadline = performance.now() + totalDur;
+      let idx = 0;
+
+      while (!signal.aborted && myEpoch === curtainEpoch && performance.now() < deadline - 160) {
+        for (const n of orderedNodes) n.classList.remove('tour-node-active');
+        for (const eg of edgeGroups) eg.classList.remove('tour-edge-hot');
+
+        const activeNode = orderedNodes[idx % orderedNodes.length];
+        if (activeNode?.isConnected) {
+          activeNode.classList.add('tour-node-active');
+        }
+
+        if (edgeGroups.length > 0) {
+          const hotCount = Math.min(3, edgeGroups.length);
+          for (let k = 0; k < hotCount; k++) {
+            const eg = edgeGroups[(idx * 2 + k) % edgeGroups.length];
+            if (!eg?.isConnected) continue;
+            eg.classList.add('tour-edge-hot');
+            const path = eg.querySelector<SVGPathElement>('path');
+            if (path && k < 2) {
+              animateSvgEdgeSpark(busEl, path, Math.max(320, stepMs - 40), signal);
+            }
+          }
+        }
+
+        idx++;
+        if (!(await sleep(stepMs, signal))) return;
+      }
+    })();
+
+    // Loop B: Progressively grow the message list item by item (~200ms per message)
+    const msgGrowthLoop = (async () => {
+      if (!logList || allMsgs.length === 0) return;
+      logList.scrollTop = 0;
+      for (let i = 0; i < revealCount; i++) {
+        if (signal.aborted || myEpoch !== curtainEpoch) return;
+        const li = allMsgs[i];
+        if (!li?.isConnected) continue;
+        li.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+        void li.offsetWidth;
+        li.classList.add('tour-bus-msg-in');
+        if (i % 2 === 0) audio.sfxKey();
+        if (i >= 5 && logList.isConnected) {
+          logList.scrollTo({ top: Math.max(0, li.offsetTop - logList.clientHeight * 0.65), behavior: 'smooth' });
+        }
+        trackCurtainTimer(() => {
+          if (li.isConnected) li.classList.remove('tour-bus-msg-in');
+        }, 760);
+        if (i < revealCount - 1) {
+          if (!(await sleep(msgIntervalMs, signal))) return;
+        }
+      }
+      // Unhide remaining historical messages cleanly below the fold so scrolling still works
+      if (!signal.aborted && myEpoch === curtainEpoch) {
+        for (let i = revealCount; i < allMsgs.length; i++) {
+          if (allMsgs[i]?.isConnected) {
+            allMsgs[i].classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
+          }
+        }
+      }
+    })();
+
+    await Promise.all([constellationLoop, msgGrowthLoop]);
+  } finally {
+    document.documentElement.removeAttribute('data-tour-curtain-rsch-bus');
+    document.querySelectorAll<HTMLElement>('.sw-bus').forEach((el) => el.classList.remove('tour-bus-live'));
+    document.querySelectorAll<HTMLElement>('.sw-node.tour-node-active').forEach((n) => n.classList.remove('tour-node-active'));
+    document.querySelectorAll<SVGElement>('.sw-edge.tour-edge-hot').forEach((g) => g.classList.remove('tour-edge-hot'));
+    document.querySelectorAll('.tour-bus-spark').forEach((s) => {
+      try { s.remove(); } catch { /* ignore */ }
+    });
+    document.querySelectorAll<HTMLElement>('aside.sw-log ol > li').forEach((li) => {
+      li.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-bus-msg-in');
+    });
+  }
+}
+
+/** RSCH `03 留言板` one-by-one card pop-up across all 4 board columns. */
+async function performRschBoardPop(
+  opts: { durationMs?: number; staggerMs?: number; beaconLabel?: string },
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  const myEpoch = curtainEpoch;
+  document.documentElement.setAttribute('data-tour-curtain-rsch-board', 'armed');
+
+  try {
+    if (!document.querySelector('.sw-board')) {
+      const boardTab = findTabByLabel('留言板', '.rc-modes');
+      if (boardTab && isInteractive(boardTab) && boardTab.getAttribute('aria-selected') !== 'true') {
+        audio.sfxShutter();
+        boardTab.click();
+      }
+    }
+
+    const boardEl = await waitForElement(
+      () => {
+        const el = document.querySelector<HTMLElement>('.sw-board .sw-cols');
+        return el && isVisible(el) && el.querySelectorAll('section ol > li:not(.sw-none)').length > 0 ? el : null;
+      },
+      3800,
+      signal,
+    );
+    if (!boardEl || signal.aborted || myEpoch !== curtainEpoch) return;
+
+    // Collect cards interleaved across the 4 columns so every column visibly populates together
+    const cols = Array.from(boardEl.querySelectorAll<HTMLElement>(':scope > section')).map((sec) =>
+      Array.from(sec.querySelectorAll<HTMLElement>('ol > li:not(.sw-none)')),
+    );
+    const ordered: HTMLElement[] = [];
+    const maxLen = Math.max(0, ...cols.map((c) => c.length));
+    for (let r = 0; r < maxLen; r++) {
+      for (const col of cols) {
+        if (col[r]) ordered.push(col[r]);
+      }
+    }
+
+    for (const card of ordered) {
+      card.classList.add('tour-curtain-hidden');
+    }
+    document.documentElement.removeAttribute('data-tour-curtain-rsch-board');
+
+    if (opts.beaconLabel) {
+      pulseTourBeacon(boardEl, opts.beaconLabel, 1400);
+    }
+
+    const stagger = Math.max(90, opts.staggerMs ?? 150);
+    const maxStagger = Math.min(ordered.length, 16);
+    for (let i = 0; i < maxStagger; i++) {
+      if (signal.aborted || myEpoch !== curtainEpoch) return;
+      const card = ordered[i];
+      if (!card.isConnected) continue;
+      card.classList.remove('tour-curtain-hidden');
+      void card.offsetWidth;
+      card.classList.add('tour-board-pop');
+      if (card.classList.contains('sw-claim')) audio.sfxClick();
+      else audio.sfxKey();
+      trackCurtainTimer(() => {
+        if (card.isConnected) card.classList.remove('tour-board-pop');
+      }, 720);
+      if (i < maxStagger - 1) {
+        if (!(await sleep(stagger, signal))) return;
+      }
+    }
+
+    for (let i = maxStagger; i < ordered.length; i++) {
+      if (ordered[i]?.isConnected) ordered[i].classList.remove('tour-curtain-hidden');
+    }
+  } finally {
+    document.documentElement.removeAttribute('data-tour-curtain-rsch-board');
+    document.querySelectorAll<HTMLElement>('.sw-board .sw-cols section ol > li').forEach((el) => {
+      el.classList.remove('tour-curtain-hidden', 'tour-board-pop');
+    });
+  }
+}
+
+/**
+ * CURR Cross-Bench RSCH Swarm Peek (`curr-swarm-peek`):
+ * Briefly dispatches into `currSumerianSwarmId` (`e555b2c4-...`) on RSCH Swarm with a sleek
+ * Rhine telemetry strip, runs a live ~2.5s roster/lane gathering pulse, and navigates cleanly
+ * right back to CURR `02 群研与藏书` where the 3 experts + syllabi + books/PDF/video/GitHub emerge!
+ */
+async function performCurrSwarmPeek(
+  opts: { durationMs?: number; returnFace?: string; beaconLabel?: string },
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  const myEpoch = curtainEpoch;
+  if (!liveBackend || !isTourLiveShowcase()) return;
+  const ids = await loadShowcaseIds();
+  if (signal.aborted || myEpoch !== curtainEpoch) return;
+
+  const swarmDossierId = ids?.currSumerianSwarmId;
+  const currDossierId =
+    new URLSearchParams(window.location.search).get('dossier') ||
+    resolveShowcaseDossierId(ids, 'currFeatured');
+  if (!swarmDossierId || !currDossierId) return;
+
+  // Mount sleek ephemeral cross-bench telemetry strip
+  const strip = document.createElement('div');
+  strip.className = 'tour-crossbench-strip';
+  strip.setAttribute('data-tour-ephemeral', 'true');
+  strip.setAttribute('data-tour-crossbench', 'true');
+  const dot = document.createElement('i');
+  dot.setAttribute('aria-hidden', 'true');
+  const kicker = document.createElement('b');
+  kicker.textContent = 'CROSS-BENCH DISPATCH //';
+  const msg = document.createElement('span');
+  msg.textContent = '研究台全网采集《古苏美尔语》名校大纲、开源教材、视频与代码语料…';
+  strip.appendChild(dot);
+  strip.appendChild(kicker);
+  strip.appendChild(msg);
+  document.body.appendChild(strip);
+
+  const totalDur = Math.max(3600, opts.durationMs ?? 4400);
+  const swarmHoldMs = Math.max(2100, Math.min(2800, Math.round(totalDur * 0.62)));
+
+  try {
+    // 1. Navigate cleanly to RSCH Sumerian Swarm (`e555b2c4-...`)
+    audio.sfxTransit();
+    const toRschQ = new URLSearchParams({
+      preview: 'workbench',
+      studio: 'research',
+      file: '0',
+      from: 'entry',
+      design: 'mobius',
+      dossier: swarmDossierId,
+      mode: 'swarm',
+    });
+    navigate(`${window.location.pathname}?${toRschQ.toString()}`);
+
+    const swarmRoot = await waitForElement(
+      () => {
+        const rosterBtns = document.querySelectorAll<HTMLElement>('.sw-roster button');
+        const treeCard = document.querySelector<HTMLElement>('.sw-tree .sw-root, .sw-tree .sw-lane, .sw-tree .sw-sub');
+        return rosterBtns.length > 0 && treeCard && isVisible(treeCard) ? treeCard : null;
+      },
+      3200,
+      signal,
+    );
+
+    if (swarmRoot && !signal.aborted && myEpoch === curtainEpoch) {
+      // Run rapid live roster + task/lane pulse so viewer sees real Sumerian gathering in RSCH!
+      const rosterBtns = Array.from(document.querySelectorAll<HTMLElement>('.sw-roster button')).filter(isVisible);
+      const taskCards = Array.from(
+        document.querySelectorAll<HTMLElement>('.sw-tree .sw-lane, .sw-tree .sw-sub'),
+      ).filter(isVisible);
+      const pulseTargets = [...rosterBtns.slice(0, 4), ...taskCards.slice(0, 4)];
+
+      const swBar = document.querySelector<HTMLElement>('.sw-bar, .sw-center');
+      if (swBar && isVisible(swBar)) {
+        pulseTourBeacon(swBar, opts.beaconLabel ?? 'CROSS-BENCH · RSCH SUMERIAN SWARM', Math.min(1800, swarmHoldMs));
+      }
+
+      const startAt = performance.now();
+      for (let i = 0; i < pulseTargets.length; i++) {
+        if (signal.aborted || myEpoch !== curtainEpoch) return;
+        if (performance.now() - startAt >= swarmHoldMs - 260) break;
+        const el = pulseTargets[i];
+        if (el?.isConnected) {
+          el.classList.remove('tour-emerge-in', 'tour-emerge-orange');
+          void el.offsetWidth;
+          el.classList.add('tour-emerge-in', 'tour-emerge-orange');
+          audio.sfxKey();
+          trackCurtainTimer(() => {
+            if (el.isConnected) el.classList.remove('tour-emerge-in', 'tour-emerge-orange');
+          }, 680);
+        }
+        if (!(await sleep(240, signal))) return;
+      }
+
+      const rem = swarmHoldMs - (performance.now() - startAt);
+      if (rem > 120) {
+        if (!(await sleep(rem, signal))) return;
+      }
+    } else {
+      if (!(await sleep(1600, signal))) return;
+    }
+
+    if (signal.aborted || myEpoch !== curtainEpoch) return;
+
+    // 2. Update strip & navigate cleanly RIGHT BACK to CURR `02 群研与藏书`
+    kicker.textContent = 'DELIVERED → CURR 02 //';
+    msg.textContent = '已带回 8 份名校大纲、开源教材、视频与语料，正在汇入《古苏美尔语》群研藏书…';
+    audio.sfxExtract();
+    if (!(await sleep(280, signal))) return;
+    if (signal.aborted || myEpoch !== curtainEpoch) return;
+
+    const toCurrQ = new URLSearchParams({
+      preview: 'workbench',
+      studio: 'curriculum',
+      file: '0',
+      from: 'entry',
+      design: 'mobius',
+      dossier: currDossierId,
+    });
+    navigate(`${window.location.pathname}?${toCurrQ.toString()}`);
+
+    // Wait for LiveCurriculum step02 rail tab and select `02 群研与藏书` with progressive emergence!
+    const normalizedReturnFace =
+      opts.returnFace && /^0[1-4]$/.test(opts.returnFace)
+        ? `curr-step${opts.returnFace}`
+        : opts.returnFace || 'curr-step02';
+    const step02Btn = await waitForElement(
+      () => findTourTarget(normalizedReturnFace, '群研与藏书')?.el ?? null,
+      4200,
+      signal,
+    );
+    if (step02Btn && !signal.aborted && myEpoch === curtainEpoch) {
+      const v02Selector =
+        '#curr-v02 .curr-persp article.curr-seat, #curr-v02 .curr-persp .curr-persp-card, #curr-v02 .curr-library .curr-shelf';
+      const alreadyOnStep02 = step02Btn.getAttribute('aria-pressed') === 'true';
+      const existingV02Items = Array.from(document.querySelectorAll<HTMLElement>(v02Selector));
+      if (alreadyOnStep02 && existingV02Items.length > 0) {
+        for (const el of existingV02Items) el.classList.add('tour-curtain-hidden');
+        await staggerRevealElements(
+          existingV02Items,
+          { staggerMs: 110, maxStaggerItems: 10, sfx: 'click', orangePulse: true },
+          audio,
+          signal,
+          myEpoch,
+        );
+      } else {
+        armAndAutoReveal(
+          {
+            selector: v02Selector,
+            staggerMs: 110,
+            maxStaggerItems: 10,
+            sfx: 'click',
+            orangePulse: true,
+            waitTimeoutMs: 3200,
+          },
+          audio,
+          signal,
+        );
+        if (!alreadyOnStep02) {
+          audio.sfxShutter();
+          step02Btn.click();
+        }
+        await sleep(420, signal);
+      }
+    }
+  } finally {
+    strip.classList.add('is-dissolving');
+    trackCurtainTimer(() => {
+      try {
+        strip.remove();
+      } catch {
+        /* ignore */
+      }
+    }, 220);
+  }
+}
+
+/**
+ * CURR `03 技能地图` 5-Node Progressive Emergence (`curr-skillmap-reveal`):
+ * Zero-flash masks all 5 `.curr-node` cards + SVG connectors (`#curr-map-svg`, `#curr-ev-svg`),
+ * then progressively pops `U1 -> connector -> U2 -> connector -> U3 -> connector -> U4 -> connector -> U5`
+ * with animated SVG line draw-in, then clicks `U1` to highlight sliced books & corpora in `#curr-inspector`!
+ */
+async function performCurrSkillmapReveal(
+  opts: { durationMs?: number; nodeStaggerMs?: number; clickNodeId?: string; beaconLabel?: string },
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  const myEpoch = curtainEpoch;
+  document.documentElement.setAttribute('data-tour-skillmap-mask', 'armed');
+
+  try {
+    // Open `03 技能地图` if not already active
+    const v03 = document.querySelector<HTMLElement>('#curr-v03');
+    if (!v03 || v03.hidden) {
+      const step03 = await waitForElement(
+        () => findTourTarget('curr-step03', '技能地图')?.el ?? null,
+        3500,
+        signal,
+      );
+      if (step03 && !signal.aborted) {
+        audio.sfxShutter();
+        step03.click();
+      }
+    }
+
+    // Wait for all 5 `.curr-node` cards AND `#curr-map-svg` edge paths to mount
+    const mapStage = await waitForElement(
+      () => {
+        const st = document.querySelector<HTMLElement>('#curr-map-stage');
+        if (!st || !isVisible(st)) return null;
+        const nodes = st.querySelectorAll('.curr-node');
+        const paths = st.querySelectorAll('#curr-map-svg path.curr-cord, #curr-map-svg path.curr-trace, #curr-map-svg path.curr-trail');
+        return nodes.length > 0 && paths.length > 0 ? st : null;
+      },
+      4200,
+      signal,
+    );
+    if (!mapStage || signal.aborted || myEpoch !== curtainEpoch) return;
+
+    // Sort 5 unit nodes U1..U5
+    const nodes = Array.from(mapStage.querySelectorAll<HTMLElement>('#curr-map-nodes .curr-node')).sort((a, b) => {
+      const na = parseInt((a.dataset.nid || '').replace(/\D+/g, ''), 10);
+      const nb = parseInt((b.dataset.nid || '').replace(/\D+/g, ''), 10);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+      return 0;
+    });
+
+    const primaryPaths = Array.from(
+      mapStage.querySelectorAll<SVGPathElement>(
+        '#curr-map-svg path.curr-cord, #curr-map-svg path.curr-trace, #curr-map-svg path.curr-trail',
+      ),
+    );
+    const extraSvgEls = Array.from(
+      mapStage.querySelectorAll<SVGElement>(
+        '#curr-map-svg .curr-cord-sh, #curr-map-svg .curr-cord-coil, #curr-map-svg .curr-trace-sh, #curr-map-svg .curr-trace-flow, #curr-map-svg .curr-via, #curr-map-svg .curr-via-hole, #curr-map-svg .curr-trail-mile',
+      ),
+    );
+    const evSvgEls = Array.from(mapStage.querySelectorAll<SVGElement>('#curr-ev-svg *'));
+    const inspector = document.querySelector<HTMLElement>('#curr-inspector');
+
+    // Tag everything `.tour-sm-hidden` synchronously BEFORE removing CSS mask
+    for (const nd of nodes) nd.classList.add('tour-sm-hidden');
+    for (const p of primaryPaths) {
+      p.classList.add('tour-sm-hidden');
+      try {
+        const len = Math.max(24, p.getTotalLength());
+        p.style.strokeDasharray = `${len}`;
+        p.style.strokeDashoffset = `${len}`;
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const ex of extraSvgEls) ex.classList.add('tour-sm-hidden');
+    for (const ev of evSvgEls) ev.classList.add('tour-sm-hidden');
+    if (inspector) inspector.classList.add('tour-sm-hidden');
+
+    document.documentElement.removeAttribute('data-tour-skillmap-mask');
+    if (opts.beaconLabel) {
+      pulseTourBeacon(mapStage, opts.beaconLabel, 1400);
+    }
+
+    const stagger = Math.max(200, opts.nodeStaggerMs ?? 280);
+    const halfStagger = Math.round(stagger * 0.55);
+
+    // Pop U1 -> connector -> U2 -> connector -> U3 -> connector -> U4 -> connector -> U5
+    for (let i = 0; i < nodes.length; i++) {
+      if (signal.aborted || myEpoch !== curtainEpoch) return;
+      const nd = nodes[i];
+      if (nd?.isConnected) {
+        nd.classList.remove('tour-sm-hidden');
+        void nd.offsetWidth;
+        nd.classList.add('tour-sm-node-pop');
+        audio.sfxClick();
+        trackCurtainTimer(() => {
+          if (nd.isConnected) nd.classList.remove('tour-sm-node-pop');
+        }, 780);
+      }
+
+      if (i < nodes.length - 1) {
+        if (!(await sleep(halfStagger, signal)) || myEpoch !== curtainEpoch) return;
+
+        // Draw SVG connector `i` linking U(i+1) -> U(i+2)
+        const edgePath = primaryPaths[i];
+        if (edgePath?.isConnected) {
+          edgePath.classList.remove('tour-sm-hidden');
+          edgePath.classList.add('tour-sm-edge-draw');
+          // Reveal matching shadow path if immediately preceding sibling
+          const prevSib = edgePath.previousElementSibling;
+          if (prevSib && (prevSib.classList.contains('curr-cord-sh') || prevSib.classList.contains('curr-trace-sh'))) {
+            prevSib.classList.remove('tour-sm-hidden');
+          }
+          void edgePath.getBoundingClientRect();
+          edgePath.style.strokeDashoffset = '0';
+          audio.sfxKey();
+        }
+        if (!(await sleep(Math.max(120, stagger - halfStagger), signal)) || myEpoch !== curtainEpoch) return;
+      }
+    }
+
+    // Restore native stroke styling, evidence web threads & right inspector panel
+    for (const p of primaryPaths) {
+      p.classList.remove('tour-sm-hidden', 'tour-sm-edge-draw');
+      p.style.removeProperty('stroke-dasharray');
+      p.style.removeProperty('stroke-dashoffset');
+    }
+    for (const ex of extraSvgEls) ex.classList.remove('tour-sm-hidden');
+    for (const ev of evSvgEls) ev.classList.remove('tour-sm-hidden');
+    if (inspector && inspector.isConnected) {
+      inspector.classList.remove('tour-sm-hidden');
+      inspector.classList.add('tour-emerge-in');
+      trackCurtainTimer(() => {
+        if (inspector.isConnected) inspector.classList.remove('tour-emerge-in');
+      }, 640);
+    }
+
+    if (!(await sleep(220, signal)) || myEpoch !== curtainEpoch) return;
+
+    // Click U1 (or requested node) so `#curr-inspector` clearly shows sliced books & corpora bound to Stage 1!
+    const targetId = opts.clickNodeId || 'U1';
+    const targetNode =
+      nodes.find((n) => n.dataset.nid === targetId) ??
+      nodes[0];
+    if (targetNode && isInteractive(targetNode) && !signal.aborted) {
+      pulseTourBeacon(targetNode, `${targetNode.dataset.nid || 'U1'} · UNIT BINDINGS`, 1100);
+      audio.sfxExtract();
+      targetNode.click();
+      if (!(await sleep(220, signal))) return;
+      const liveInsp = document.querySelector<HTMLElement>('#curr-inspector');
+      if (liveInsp && isVisible(liveInsp) && !signal.aborted) {
+        pulseTourBeacon(liveInsp, `${targetNode.dataset.nid || 'U1'} · 书籍与语料切片挂载`, 2200);
+      }
+    }
+  } finally {
+    document.documentElement.removeAttribute('data-tour-skillmap-mask');
+    document.querySelectorAll<HTMLElement>('#curr-map-nodes .curr-node, #curr-inspector').forEach((el) => {
+      el.classList.remove('tour-sm-hidden', 'tour-sm-node-pop');
+    });
+    document.querySelectorAll<SVGElement>('#curr-map-svg path, #curr-map-svg circle, #curr-ev-svg *').forEach((el) => {
+      el.classList.remove('tour-sm-hidden', 'tour-sm-edge-draw');
+      if (el instanceof SVGPathElement) {
+        el.style.removeProperty('stroke-dasharray');
+        el.style.removeProperty('stroke-dashoffset');
+      }
+    });
   }
 }
 
@@ -3617,6 +5336,19 @@ async function performEngrVerifyRun(
     }
 
     if (!signal.aborted) {
+      // Allow live Vue admin matrix (`加价规则`) a brief settle beat after replay completes so cells render cleanly
+      const settleDeadline = performance.now() + 1600;
+      while (!signal.aborted && performance.now() < settleDeadline) {
+        let stillLoading = false;
+        try {
+          const bodyTxt = iframe.contentDocument?.body?.innerText ?? '';
+          stillLoading = bodyTxt.includes('加载中');
+        } catch {
+          break;
+        }
+        if (!stillLoading) break;
+        if (!(await sleep(150, signal))) return;
+      }
       const refreshedCard = findTargetCard();
       const passBadge = refreshedCard?.querySelector<HTMLElement>('.enlive-badge.is-ok') ?? refreshedCard;
       if (passBadge && isVisible(passBadge)) {
@@ -3726,7 +5458,7 @@ export function TourDirector() {
     }
   }, [state.phase]);
 
-  // Hot-switch Dual-Language (`EN | 日語`) seamlessly mid-playback without losing BGM position!
+  // Hot-switch Tri-Language (`中文 | EN | 日語`) seamlessly mid-playback without losing BGM position!
   useEffect(() => {
     const audio = audioRef.current;
     if (audio) {
@@ -4494,30 +6226,48 @@ export function TourDirector() {
         }
 
         case 'orbit-3d': {
-          ensureCreative3dEditorMode();
-          const selector = action.selector ?? '[data-tour-viewport="3d"], .lv-canvas';
-          const viewport = await waitForElement(
-            () => {
-              const el =
-                document.querySelector<HTMLElement>(selector) ??
-                document.querySelector<HTMLElement>('[data-tour-viewport="3d"], .lv-canvas');
-              return isVisible(el) ? el : null;
-            },
-            4500,
-            signal,
-          );
-          if (!viewport || signal.aborted) return;
-          ensureCreative3dEditorMode();
-          const durMs = action.durationMs ?? 2200;
-          audio.sfxOrbitWhoosh(Math.min(2.4, durMs / 1000));
-          if (action.beaconLabel) {
-            pulseTourBeacon(viewport, action.beaconLabel, Math.min(2200, durMs));
+          orbit3dAbort?.abort();
+          const oCtrl = new AbortController();
+          orbit3dAbort = oCtrl;
+          const onParentAbort = () => oCtrl.abort();
+          signal.addEventListener('abort', onParentAbort, { once: true });
+          const durMs = Math.min(action.durationMs ?? 1500, 1500);
+          const hardKill = window.setTimeout(() => oCtrl.abort(), durMs + 350);
+
+          try {
+            ensureCreative3dEditorMode();
+            const selector = action.selector ?? '[data-tour-viewport="3d"], .lv-canvas';
+            const viewport = await waitForElement(
+              () => {
+                const el =
+                  document.querySelector<HTMLElement>(selector) ??
+                  document.querySelector<HTMLElement>('[data-tour-viewport="3d"], .lv-canvas');
+                return isVisible(el) ? el : null;
+              },
+              1200,
+              oCtrl.signal,
+            );
+            if (!viewport || oCtrl.signal.aborted) return;
+            ensureCreative3dEditorMode();
+            audio.sfxOrbitWhoosh(Math.min(1.8, durMs / 1000));
+            if (action.beaconLabel) {
+              pulseTourBeacon(viewport, action.beaconLabel, Math.min(1500, durMs));
+            }
+            await performOrbit3d(viewport, action.dx, action.dy, durMs, oCtrl.signal);
+          } finally {
+            window.clearTimeout(hardKill);
+            signal.removeEventListener('abort', onParentAbort);
+            if (orbit3dAbort === oCtrl) orbit3dAbort = null;
           }
-          await performOrbit3d(viewport, action.dx, action.dy, durMs, signal);
           return;
         }
 
         case 'select-shot': {
+          // Immediately cancel any active orbit-3d or Shot 06 slider tune so Shot 06 opens promptly & never spills into Shot 08!
+          orbit3dAbort?.abort();
+          orbit3dAbort = null;
+          operateCharAbort?.abort();
+          operateCharAbort = null;
           const num = action.shotNumber;
           const padded = String(num).padStart(2, '0');
           const shotBtn = await waitForElement(
@@ -4549,9 +6299,13 @@ export function TourDirector() {
         case 'operate-character': {
           await performOperateCharacter(
             {
-              durationMs: action.durationMs ?? 3200,
-              deltaDeg: action.deltaDeg ?? 42,
+              durationMs: action.durationMs ?? 5200,
+              deltaDeg: action.deltaDeg ?? 135,
               previewFirstMs: action.previewFirstMs,
+              animateCameraControls: action.animateCameraControls,
+              cameraHeightRange: action.cameraHeightRange,
+              lookHeightRange: action.lookHeightRange,
+              fovRange: action.fovRange,
               beaconLabel: action.beaconLabel,
             },
             audio,
@@ -4841,6 +6595,9 @@ export function TourDirector() {
         }
 
         case 'click-tour': {
+          if (action.target === 'expl-rehearse') {
+            clearExplorePoppedPinsOnly();
+          }
           const matched: { kind: 'tab' | 'action' } = { kind: 'action' };
           const el = await waitForElement(
             () => {
@@ -4859,9 +6616,26 @@ export function TourDirector() {
           ) {
             return;
           }
+          // Pre-arm zero-flash mask before switching into CURR `03 技能地图` so nodes never flash before `curr-skillmap-reveal`
+          if (action.target === 'curr-step03') {
+            document.documentElement.setAttribute('data-tour-skillmap-mask', 'armed');
+            trackCurtainTimer(() => {
+              document.documentElement.removeAttribute('data-tour-skillmap-mask');
+            }, 3500);
+          }
+          const isExplRehearse = action.target === 'expl-rehearse';
+          const isStoppingExplRehearse =
+            isExplRehearse && (el.classList.contains('is-on') || (el.textContent ?? '').includes('停止'));
+          if (isStoppingExplRehearse) {
+            explRehearseAbort?.abort();
+            explRehearseAbort = null;
+          }
           pulseTourBeacon(el, action.beaconLabel ?? action.fallbackLabel ?? action.target);
           playSfx(action.sfx ?? (matched.kind === 'tab' ? 'shutter' : 'click'));
           el.click();
+          if (isExplRehearse && !isStoppingExplRehearse) {
+            void driveExploreRehearsalStops(audio, signal);
+          }
           return;
         }
 
@@ -4870,6 +6644,18 @@ export function TourDirector() {
           if (!tab || signal.aborted) return;
           if (action.skipIfSelected && tab.getAttribute('aria-selected') === 'true') {
             return;
+          }
+          // Pre-arm zero-flash mask before entering RSCH `02 通信` / `03 留言板` so list/cards never flash before animated reveal
+          if (action.scope === '.rc-modes' && action.label === '通信') {
+            document.documentElement.setAttribute('data-tour-curtain-rsch-bus', 'armed');
+            trackCurtainTimer(() => {
+              document.documentElement.removeAttribute('data-tour-curtain-rsch-bus');
+            }, 3500);
+          } else if (action.scope === '.rc-modes' && action.label === '留言板') {
+            document.documentElement.setAttribute('data-tour-curtain-rsch-board', 'armed');
+            trackCurtainTimer(() => {
+              document.documentElement.removeAttribute('data-tour-curtain-rsch-board');
+            }, 3500);
           }
           pulseTourBeacon(tab, action.beaconLabel ?? action.label);
           audio.sfxShutter();
@@ -4918,6 +6704,29 @@ export function TourDirector() {
           }
           return;
         }
+
+        case 'rsch-bus-animate': {
+          await performRschBusAnimate(action, audio, signal);
+          return;
+        }
+
+        case 'rsch-board-pop': {
+          await performRschBoardPop(action, audio, signal);
+          return;
+        }
+
+        case 'curr-swarm-peek': {
+          await performCurrSwarmPeek(action, audio, signal);
+          return;
+        }
+
+        case 'curr-skillmap-reveal': {
+          await performCurrSkillmapReveal(action, audio, signal);
+          return;
+        }
+
+        default:
+          return;
       }
     } catch {
       // Defensive: never throw or freeze the tour timeline on transient DOM states

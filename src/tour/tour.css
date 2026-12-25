@@ -460,7 +460,7 @@
 
 .to-gate-card {
   position: relative;
-  width: min(500px, 100%);
+  width: min(580px, 100%);
   padding: 28px 30px 26px;
   background: #fbfbf9;
   border: 1px solid #141213;
@@ -1805,7 +1805,7 @@
 
 .to-gate-lang {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -1814,7 +1814,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  padding: 9px 12px 9px 13px;
+  padding: 9px 10px 9px 11px;
   border: 1px solid #c9c6c0;
   background: #f5f3ef;
   color: #3a3837;
@@ -2205,10 +2205,47 @@ html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-dos-annot
 html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-dos-memo:not([data-tour-ephemeral='true']),
 html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter #curr-dos-seal:not([data-tour-ephemeral='true']),
 html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-bp-actions:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-curr-v01='armed'] #curr-v01 .curr-charter .curr-charter-meta:not([data-tour-ephemeral='true']),
 html[data-tour-curtain-curr-tutor='armed'] #curr-tutor-mounts > button:not([data-tour-ephemeral='true']),
 html[data-tour-curtain-crtv-world='armed'] .cw-wall-grid article.cw-wall-card:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw-wall-head h3 em:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw-wall-strip:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw .xp .dv-xp-list button:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw .xp .xp-tree .xp-row:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-crtv-world='armed'] .cw .xp .xp-sec > header button em:not([data-tour-ephemeral='true']),
 html[data-tour-curtain-expl-plan='armed'] .ex-list button:not([data-tour-ephemeral='true']),
-html[data-tour-curtain-expl-plan='armed'] .ex-list .exl-xp-sub:not([data-tour-ephemeral='true']) {
+html[data-tour-curtain-expl-plan='armed'] .ex-list .exl-xp-sub:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .ex-head .ex-title span:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .ex-head .ex-facts:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] [data-bench='EXPL'] .xp .xp-sec > header button em:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] [data-bench='EXPL'] .en-strip:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] [data-bench='EXPL'] .en-statusbar > span:not(:first-of-type):not(.en-pulse),
+html[data-tour-curtain-expl-plan='armed'] .dl-spots .dl-spot:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-expl-plan='armed'] .exl-map .maplibregl-marker:not([data-tour-ephemeral='true']),
+html[data-tour-curtain-rsch-board='armed'] .sw-board .sw-cols section ol > li:not(.sw-none):not([data-tour-ephemeral='true']) {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Zero-flash RSCH 02 Bus message list & CURR 03 Skill Map masking */
+html[data-tour-curtain-rsch-bus='armed'] aside.sw-log ol > li:not([data-tour-ephemeral='true']) {
+  display: none !important;
+}
+
+html[data-tour-skillmap-mask='armed'] #curr-map-nodes .curr-node,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-cord,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-cord-sh,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-cord-coil,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-trace,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-trace-sh,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-trace-flow,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-via,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-via-hole,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-trail,
+html[data-tour-skillmap-mask='armed'] #curr-map-svg .curr-trail-mile,
+html[data-tour-skillmap-mask='armed'] #curr-ev-svg *,
+html[data-tour-skillmap-mask='armed'] #curr-inspector {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
@@ -2632,6 +2669,339 @@ html[data-tour-curtain-engr-build='armed'] .enlive-board > section.enlive-lane:n
   text-align: center;
 }
 
+/* ============================================================================
+ * Walkthrough v6 — Tri-Lang Polish, Blank-Title Snap, RSCH Live Bus/Board,
+ * CURR Cross-Bench Peek & 5-Node Skill Map, EXPL Synchronized Map Pins
+ * ========================================================================== */
+
+/* Subtle restrained English sub-caption when Chinese Red Queen is primary */
+.to-subs[data-lang='zh'] .to-subs-zh {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.to-subs[data-lang='zh'] .to-subs-en {
+  font-size: 10px;
+  color: rgba(240, 238, 234, 0.56);
+  letter-spacing: 0.07em;
+}
+
+/* ── Blank-Title Styling & Orange Materialization Snap ──────────────────── */
+[data-tour-blank-title='true'] {
+  color: #7c7771 !important;
+  font-style: normal;
+  letter-spacing: 0.03em;
+}
+
+.tour-title-snap {
+  animation: tour-title-snap-flash 780ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+@keyframes tour-title-snap-flash {
+  0% {
+    color: #ff7a1a;
+    text-shadow: 0 0 14px rgba(255, 122, 26, 0.55);
+    background-color: rgba(255, 122, 26, 0.22);
+    box-shadow: 0 0 0 2px rgba(255, 122, 26, 0.72);
+  }
+  55% {
+    color: #c95200;
+    background-color: rgba(255, 122, 26, 0.08);
+    box-shadow: 0 0 0 1px rgba(255, 122, 26, 0.32);
+  }
+  100% {
+    text-shadow: none;
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+
+/* ── RSCH 02 通信: Live Animated Constellation, Flowing SVG Arcs & Growing Log ── */
+.sw-bus.tour-bus-live svg.sw-edges .sw-edge path {
+  opacity: 0.86 !important;
+  stroke-dasharray: 8 5 !important;
+  animation: tour-bus-edge-flow 0.8s linear infinite !important;
+}
+
+.sw-bus.tour-bus-live svg.sw-edges .sw-edge.tour-edge-hot path {
+  opacity: 1 !important;
+  stroke: #ff7a1a !important;
+  stroke-width: 3.4px !important;
+  stroke-dasharray: 9 5 !important;
+  animation: tour-bus-edge-flow 0.45s linear infinite !important;
+  filter: drop-shadow(0 0 6px rgba(255, 122, 26, 0.8));
+}
+
+.sw-bus.tour-bus-live svg.sw-edges .sw-edge.tour-edge-hot .sw-edge-n rect {
+  stroke: #ff7a1a !important;
+  fill: #fff6ed !important;
+}
+
+.sw-bus.tour-bus-live svg.sw-edges .sw-edge.tour-edge-hot .sw-edge-n text {
+  fill: #c95200 !important;
+}
+
+@keyframes tour-bus-edge-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -28; }
+}
+
+.sw-node.tour-node-active {
+  border-color: #ff7a1a !important;
+  box-shadow:
+    0 0 0 3px rgba(255, 122, 26, 0.92),
+    0 0 0 8px rgba(255, 122, 26, 0.28),
+    0 0 24px rgba(255, 122, 26, 0.55) !important;
+  z-index: 6 !important;
+  transform: translate(-50%, -50%) scale(1.09) !important;
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 220ms ease !important;
+}
+
+.tour-bus-spark {
+  position: absolute;
+  z-index: 7;
+  width: 11px;
+  height: 11px;
+  margin-left: -5.5px;
+  margin-top: -5.5px;
+  border-radius: 50%;
+  background: #fff7ef;
+  border: 2px solid #ff7a1a;
+  box-shadow: 0 0 12px 3px rgba(255, 122, 26, 0.85);
+  pointer-events: none;
+}
+
+.tour-bus-msg-in {
+  animation:
+    tour-bus-msg-slide 300ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    tour-bus-msg-flash 680ms ease both !important;
+}
+
+@keyframes tour-bus-msg-slide {
+  0% {
+    opacity: 0;
+    transform: translateX(14px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes tour-bus-msg-flash {
+  0% {
+    background-color: rgba(255, 122, 26, 0.24);
+    box-shadow: inset 3.5px 0 0 #ff7a1a;
+  }
+  60% {
+    background-color: rgba(255, 122, 26, 0.08);
+    box-shadow: inset 2.5px 0 0 rgba(255, 122, 26, 0.55);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+
+/* ── RSCH 03 留言板: Spring Pop Cards One by One ────────────────────────── */
+.tour-board-pop {
+  animation:
+    tour-board-card-pop 420ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    tour-emerge-ring 680ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+@keyframes tour-board-card-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.92);
+  }
+  68% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ── CURR Cross-Bench RSCH Swarm Telemetry Strip ────────────────────────── */
+.tour-crossbench-strip {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9885;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(760px, calc(100vw - 48px));
+  padding: 9px 16px;
+  background: rgba(16, 15, 16, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 122, 26, 0.65);
+  border-left: 4px solid #ff7a1a;
+  color: #fbfbf9;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35), 0 0 24px rgba(255, 122, 26, 0.22);
+  animation: tour-ephem-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-crossbench-strip i {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: #ff7a1a;
+  box-shadow: 0 0 10px #ff7a1a;
+  animation: to-pulse 1s ease-in-out infinite;
+}
+
+.tour-crossbench-strip b {
+  color: #ffb066;
+  font-weight: 700;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.tour-crossbench-strip span {
+  font-family: var(--rh-f-ui, 'DM Sans', 'Noto Sans SC', sans-serif);
+  font-weight: 500;
+  color: #f4f2ec;
+}
+
+.tour-crossbench-strip.is-dissolving {
+  animation: tour-bs-out 200ms ease forwards !important;
+}
+
+/* ── CURR 03 技能地图: 5-Node Progressive Emergence + SVG Link Draw-In ──── */
+.tour-sm-hidden {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.tour-sm-node-pop {
+  animation:
+    tour-sm-node-in 480ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    tour-emerge-ring 760ms cubic-bezier(0.16, 1, 0.3, 1) both !important;
+}
+
+@keyframes tour-sm-node-in {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.88);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.025);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tour-sm-edge-draw {
+  transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease !important;
+  filter: drop-shadow(0 0 4px rgba(255, 122, 26, 0.55));
+}
+
+/* ── EXPL Virgin Map Veil & Synchronized 1-to-1 Pin Pop-Up ──────────────── */
+.tour-expl-map-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  pointer-events: none;
+  background:
+    linear-gradient(to right, rgba(20, 18, 19, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(20, 18, 19, 0.04) 1px, transparent 1px),
+    rgba(246, 244, 239, 0.88);
+  background-size: 32px 32px, 32px 32px, 100% 100%;
+  transition: opacity 220ms ease;
+}
+
+.tour-expl-map-veil.is-clear {
+  opacity: 0;
+}
+
+.tour-expl-pin-pop {
+  position: absolute;
+  z-index: 16;
+  pointer-events: none;
+  margin-left: -16px;
+  margin-top: -16px;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  animation: tour-pin-bounce 460ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-expl-pin-pop .tour-pin-core {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #141213;
+  border: 2.5px solid #ff7a1a;
+  color: #fbfbf9;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 4px 14px rgba(255, 122, 26, 0.45), 0 0 0 2px rgba(251, 251, 249, 0.85);
+}
+
+.tour-expl-pin-pop[data-state='candidate'] .tour-pin-core {
+  background: #fbfbf9;
+  border-color: #ff7a1a;
+  color: #141213;
+}
+
+.tour-expl-pin-pop .tour-pin-halo {
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+  border: 2px solid #ff7a1a;
+  background: rgba(255, 122, 26, 0.2);
+  animation: tour-pin-halo-pulse 860ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.tour-expl-pin-pop .tour-pin-tag {
+  position: absolute;
+  left: 34px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px 7px;
+  background: rgba(20, 18, 19, 0.88);
+  border-left: 2px solid #ff7a1a;
+  color: #fbfbf9;
+  font-family: var(--rh-f-ui, 'DM Sans', 'Noto Sans SC', sans-serif);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+}
+
+@keyframes tour-pin-bounce {
+  0% { opacity: 0; transform: scale(0); }
+  58% { opacity: 1; transform: scale(1.26); }
+  80% { opacity: 1; transform: scale(0.94); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes tour-pin-halo-pulse {
+  0% { opacity: 0.95; transform: scale(0.55); }
+  100% { opacity: 0; transform: scale(2.1); }
+}
+
 /* ── Reduced motion safety ──────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   .tour-camera-stage,
@@ -2659,6 +3029,15 @@ html[data-tour-curtain-engr-build='armed'] .enlive-board > section.enlive-lane:n
   .tour-arrival-flash,
   .tour-ghost-task,
   .tour-ghost-pill i,
+  .tour-title-snap,
+  .tour-bus-msg-in,
+  .tour-board-pop,
+  .tour-crossbench-strip,
+  .tour-crossbench-strip i,
+  .tour-sm-node-pop,
+  .tour-expl-pin-pop,
+  .tour-expl-pin-pop .tour-pin-halo,
+  .sw-bus.tour-bus-live svg.sw-edges .sw-edge path,
   .tl-boot,
   .tl-probing,
   .tl-lockdown,

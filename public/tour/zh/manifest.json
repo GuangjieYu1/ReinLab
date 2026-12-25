@@ -1,0 +1,188 @@
+{
+  "version": 6,
+  "lang": "zh",
+  "persona": "Red Queen Studio Broadcast",
+  "bpm": 112.0,
+  "beatSec": 0.535714,
+  "barSec": 2.142857,
+  "voiceovers": {
+    "vo-01": {
+      "durationSec": 11.433,
+      "bytes": 69033,
+      "bitRate": 48304,
+      "id": "vo-01",
+      "url": "/tour/zh/vo-01.mp3",
+      "act": 1,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "欢迎接入 ReinLab。个人人工智能研究与创作操作系统已就绪——智能在各司其职的实验室中独立运转，归于同一座档案库。"
+    },
+    "vo-02": {
+      "durationSec": 11.649,
+      "bytes": 70287,
+      "bitRate": 48269,
+      "id": "vo-02",
+      "url": "/tour/zh/vo-02.mp3",
+      "act": 2,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "七座专业实验室归于同一档案库——深度调研、学科建课、影视创作、外拍勘景与多仓工程，各自拥有独立演进的专属空间。"
+    },
+    "vo-03a": {
+      "durationSec": 30.729,
+      "bytes": 184860,
+      "bitRate": 48126,
+      "id": "vo-03a",
+      "url": "/tour/zh/vo-03a.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "为完成一项不容有失的深度调研——设好预算，由多智能体团队自主调研、交叉审计，交付句句可溯源的定稿报告。向负责人 AI 下达未成年人网游防沉迷政策与预算上限后，六席专职研究员逐一上线、拆解任务并同步投入检索。切入通信总线，智能体之间的实时消息流逐条生长、交叉质询；审计留言板将核验结论逐条弹出落盘，最终在预算红线内汇总可信发现。"
+    },
+    "vo-03b": {
+      "durationSec": 12.249,
+      "bytes": 73892,
+      "bitRate": 48259,
+      "id": "vo-03b",
+      "url": "/tour/zh/vo-03b.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "进入定稿页面，协作精修正式报告，点击任一行内引文即可直达原文出处。切入证据库，每一段论述都与可审计的原始信源一一对应。"
+    },
+    "vo-04a": {
+      "durationSec": 35.241,
+      "bytes": 211975,
+      "bitRate": 48120,
+      "id": "vo-04a",
+      "url": "/tour/zh/vo-04a.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "为从零建立一门学科的系统认知——任选课题，全网聚课、灵活互动学透，再以考场与测写严格验收。从空白新课起步，输入目标，《古苏美尔语》与学习契约即刻生成。即刻派往研究台全网采集，带回名校大纲、开源教材、视频与代码语料，汇入群研藏书。技能地图自动拆解为五个递进单元，将前序书籍、大纲与语料切块，逐阶挂载到每个学习节点。进入深度学习，先厘清本节构词难点，随后聆听本页朗读。"
+    },
+    "vo-04b": {
+      "durationSec": 24.897,
+      "bytes": 149908,
+      "bitRate": 48169,
+      "id": "vo-04b",
+      "url": "/tour/zh/vo-04b.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "遇到晦涩概念时，直接在页边向伴学助手发问。助手展开互动白板，一笔一划实时绘制结构板书，让复杂语法直观呈现；随后打开互动原理机，亲手拨动参数验证动词对齐规律，再经楔形文字泥板工坊实战巩固。最终进入考场撕封严考，由 Hermes 测写师持续沉淀个人能力画像。"
+    },
+    "vo-05a": {
+      "durationSec": 29.169,
+      "bytes": 175456,
+      "bitRate": 48121,
+      "id": "vo-05a",
+      "url": "/tour/zh/vo-05a.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "为拍摄一部高可控的宣传片或影视短片——用 1:1 三维搭景预演与素材拆解，告别抽卡，精准可控地生成成片。从空白项目输入海洋博物馆需求，项目标题与 1:1 展厅矩阵即刻展开，并联动群研采景。剧本锁定节拍后进入三维分镜：环绕实寸建筑，实时调节机位高度、看向高度、视场角与角色朝向，主舞台与 16 比 9 画面同步联动。"
+    },
+    "vo-05b": {
+      "durationSec": 8.337,
+      "bytes": 50539,
+      "bitRate": 48496,
+      "id": "vo-05b",
+      "url": "/tour/zh/vo-05b.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "直接对照三维预演视频与最终成片——构图、景别与走位 1:1 严丝合缝，所见即所得。"
+    },
+    "vo-05c": {
+      "durationSec": 11.553,
+      "bytes": 69817,
+      "bitRate": 48345,
+      "id": "vo-05c",
+      "url": "/tour/zh/vo-05c.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "进入素材库，从互联网找到任意参考视频，即可一键拆解为独立的人物、场景、运镜、表演节拍与动作资产，直接带回分镜复用。"
+    },
+    "vo-06a": {
+      "durationSec": 26.721,
+      "bytes": 160723,
+      "bitRate": 48118,
+      "id": "vo-06a",
+      "url": "/tour/zh/vo-06a.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "为完成一次高质量的旅行与商业外拍——搜集真实机位、进三维白模预演光影构图，一站打通出发勘景与归来回顾。从空白规划与空地图输入大连外拍诉求，名称落定，左侧行程与地图坐标点逐一同步弹出。调用网络公开地理与建筑数据实时构建现场三维白模，还原当地真实光照与楼影，切入机位视角模拟实拍构图。"
+    },
+    "vo-06b": {
+      "durationSec": 12.633,
+      "bytes": 76243,
+      "bitRate": 48281,
+      "id": "vo-06b",
+      "url": "/tour/zh/vo-06b.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "现场勘景支持离线带走与实地记录，归来回顾汇集实拍画廊与图文游记。最后启动海岸线实景预演，沿机位航线逐站掠过整片冬海。"
+    },
+    "vo-07a": {
+      "durationSec": 15.489,
+      "bytes": 93327,
+      "bitRate": 48202,
+      "id": "vo-07a",
+      "url": "/tour/zh/vo-07a.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "为实现真实多仓软件的全自动化开发——看透跨仓架构、让主控拍板改码，并用自然语言驱动真机自动化验收。面对二十六座代码仓，全景架构图点亮跨仓调用链，并配套讲解视频。"
+    },
+    "vo-07b": {
+      "durationSec": 19.953,
+      "bytes": 120129,
+      "bitRate": 48164,
+      "id": "vo-07b",
+      "url": "/tour/zh/vo-07b.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "代码图谱呈现跨仓依赖。创建需求时将缺陷与变更截图直接写入需求单，智能体自动识别画面、判断根因、制定计划并实施代码改动。任务落地中，任务沿队列、执行至待验收实时流转，轨迹、差异与日志逐行可查。"
+    },
+    "vo-07c": {
+      "durationSec": 14.601,
+      "bytes": 87998,
+      "bitRate": 48214,
+      "id": "vo-07c",
+      "url": "/tour/zh/vo-07c.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "在验收页面已预登录的真实管理后台与编辑矩阵中，自然语言测试卡实机驱动浏览器、捕获真实接口流量，并落盘绿色通过标记。五座实验室，同一套操作系统。"
+    },
+    "vo-08a": {
+      "durationSec": 12.225,
+      "bytes": 73735,
+      "bitRate": 48251,
+      "id": "vo-08a",
+      "url": "/tour/zh/vo-08a.mp3",
+      "act": 8,
+      "role": "narrator",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "五座实验室已上线。另有两座正在汇合：自动化工作台，将高频业务固化为自主工作流；数据工程台，将业务数据沉淀为可追溯的决策依据。"
+    },
+    "vo-08b": {
+      "durationSec": 7.906,
+      "bytes": 47874,
+      "bitRate": 48443,
+      "id": "vo-08b",
+      "url": "/tour/zh/vo-08b.mp3",
+      "act": 8,
+      "role": "security",
+      "voice": "zh-CN-XiaoyiNeural",
+      "text": "信号暂悬。自动化工作台、数据工程台——连接待命中。下一章，敬请待续。"
+    }
+  },
+  "totalBytes": 1715796,
+  "totalMB": 1.636
+}

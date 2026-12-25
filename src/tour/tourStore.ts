@@ -8,11 +8,12 @@ import {
   restoreSession,
   subscribeSession,
 } from '../data/research-live';
+import { TOUR_TOTAL_SEC } from './script';
 import { navigate } from '../nav';
 
 export type TourPhase = 'idle' | 'gate' | 'playing' | 'paused' | 'handoff';
 export type TourMode = 'live-showcase' | 'mock-demo';
-export type TourLang = 'en' | 'ja';
+export type TourLang = 'zh' | 'en' | 'ja';
 
 export type LockdownStage =
   | 'none'
@@ -163,10 +164,11 @@ const DEFAULT_SHOWCASE_ACCOUNT_ID = 'e301c349-5854-4f83-b307-7b578bcfe779';
 const defaultTourMode = (): TourMode => (liveBackend ? 'live-showcase' : 'mock-demo');
 
 export function detectInitialTourLang(): TourLang {
-  if (typeof window === 'undefined') return 'en';
+  if (typeof window === 'undefined') return 'zh';
   const raw = (new URLSearchParams(window.location.search).get('lang') ?? '').trim().toLowerCase();
+  if (raw === 'en' || raw === 'en-gb' || raw === 'en-us') return 'en';
   if (raw === 'ja' || raw === 'jp' || raw === 'ja-jp') return 'ja';
-  return 'en';
+  return 'zh';
 }
 
 const INITIAL_STATE: TourState = {
@@ -179,7 +181,7 @@ const INITIAL_STATE: TourState = {
   actCode: 'ACCESS',
   actLabel: '身份接入',
   elapsedSec: 0,
-  totalSec: 313.929,
+  totalSec: TOUR_TOTAL_SEC,
   muted: false,
   lang: detectInitialTourLang(),
   subtitle: null,
@@ -426,7 +428,7 @@ export function cleanupTourEphemeralDom(): void {
 }
 
 export function setTourLang(lang: TourLang): void {
-  const normalized: TourLang = lang === 'ja' ? 'ja' : 'en';
+  const normalized: TourLang = lang === 'en' ? 'en' : lang === 'ja' ? 'ja' : 'zh';
   if (state.lang === normalized) return;
   setState({ lang: normalized });
 }

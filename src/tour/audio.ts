@@ -1,9 +1,9 @@
 /**
- * ReinLab Cinematic Walkthrough v5 (Dual-Language Female + Cinema Focus) — Web Audio API Engine
+ * ReinLab Cinematic Walkthrough v6 (Tri-Language Red Queen Female + Cinema Focus) — Web Audio API Engine
  *
  * Manages:
  *  - Master tour clock synchronized to AudioContext.currentTime (zero drift vs VO/BGM)
- *  - Dual-language VO switching (`en` Cold Professional Female <-> `ja` EVA NERV Female) via `setLang()`
+ *  - Tri-language VO switching (`zh` Red Queen <-> `en` Red Queen <-> `ja` EVA NERV) via `setLang()`
  *    without ever interrupting or resetting BGM
  *  - 112 BPM D Dorian Rhine-Lab score (/tour/custom-bgm.mp3 -> /tour/bgm.mp3 -> procedural fallback)
  *  - Smooth low-pass filter sweep (18 kHz <-> 440 Hz over 0.35s) for Act 08 Open-Jaw signal suspension
@@ -23,15 +23,12 @@ const BGM_BPM = 112;
 const BGM_BEAT_SEC = 60 / BGM_BPM;
 
 function mapVoUrlForLang(url: string, lang: TourLang): string {
-  if (lang === 'ja') {
-    if (url.startsWith('/tour/ja/')) return url;
-    if (url.startsWith('/tour/vo-')) return url.replace('/tour/', '/tour/ja/');
-    return url;
-  }
-  if (url.startsWith('/tour/ja/')) {
-    return url.replace('/tour/ja/', '/tour/');
-  }
-  return url;
+  const match = /^\/tour\/(?:(?:zh|ja)\/)?(vo-[^/]+\.mp3)$/.exec(url);
+  if (!match) return url;
+  const file = match[1];
+  if (lang === 'zh') return `/tour/zh/${file}`;
+  if (lang === 'ja') return `/tour/ja/${file}`;
+  return `/tour/${file}`;
 }
 
 type AudioCtxCtor = typeof AudioContext;
@@ -79,7 +76,7 @@ export class TourAudioEngine {
   private paused = false;
   private muted = false;
   private muffled = false;
-  private lang: TourLang = 'en';
+  private lang: TourLang = 'zh';
   private voSpeaking = false;
   private externalDuckGain: number | null = null;
 
@@ -92,7 +89,7 @@ export class TourAudioEngine {
     this.bgmUrl = opts.bgmUrl ?? '/tour/bgm.mp3';
     this.customBgmUrl = opts.customBgmUrl ?? '/tour/custom-bgm.mp3';
     this.muted = opts.muted ?? false;
-    this.lang = opts.lang ?? 'en';
+    this.lang = opts.lang ?? 'zh';
   }
 
   /** Lazily create and wire the Web Audio graph. Safe to call multiple times. */
@@ -206,7 +203,7 @@ export class TourAudioEngine {
   }
 
   /**
-   * Hot-switches the active VO language pack (`en` <-> `ja`), preloads the target VO URLs,
+   * Hot-switches the active VO language pack (`zh` <-> `en` <-> `ja`), preloads the target VO URLs,
    * and seamlessly swaps any currently speaking VO clip at its current offset WITHOUT
    * ever resetting or interrupting BGM or the master timeline clock.
    */
@@ -430,7 +427,7 @@ export class TourAudioEngine {
   /**
    * Play a voiceover MP3 clip, automatically ducking BGM while speaking.
    * Safe if called repeatedly on seek; cancels any prior VO cleanly.
-   * Automatically maps `/tour/vo-*.mp3` <-> `/tour/ja/vo-*.mp3` to match active `lang`.
+   * Automatically maps `/tour/vo-*.mp3` <-> `/tour/zh/vo-*.mp3` <-> `/tour/ja/vo-*.mp3` to match active `lang`.
    */
   async playVoice(url: string, offsetSec = 0): Promise<void> {
     this.ensureContext();

@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Build all audio assets for ReinLab Cinematic Walkthrough v5 (Dual-Language Female + 112 BPM Score).
+"""Build all audio assets for ReinLab Cinematic Walkthrough v6 (Tri-Language Red Queen Female + 112 BPM Score).
 
-Generates:
-  - English Female Pack (public/tour/vo-*.mp3 + public/tour/manifest.json):
-      * Narrator : en-GB-SoniaNeural (crisp, cool, composed British studio chain, -16 LUFS)
+Generates 49 MP3s + 3 manifest.json files:
+  - Simplified Chinese Red Queen Pack (public/tour/zh/vo-*.mp3 + public/tour/zh/manifest.json):
+      * Narrator : zh-CN-XiaoyiNeural (ice-cold Red Queen Studio Broadcast chain, -16 LUFS)
+      * System   : zh-CN-XiaoyiNeural (420-3100Hz cold system-core bandpass, -16 LUFS)
+  - English Red Queen Pack (public/tour/vo-*.mp3 + public/tour/manifest.json):
+      * Narrator : en-US-EmmaMultilingualNeural (Copilot HD neural + Red Queen Studio Broadcast chain, -16 LUFS)
       * System   : en-US-AriaNeural (380-3200Hz cold transmission bandpass, -16 LUFS)
   - Japanese EVA NERV Operator Pack (public/tour/ja/vo-*.mp3 + public/tour/ja/manifest.json):
-      * Operator : ja-JP-NanamiNeural (dry clinical MAGI/NERV broadcast chain, -16 LUFS)
+      * Operator : ja-JP-NanamiNeural (dry zero-reverb MAGI/NERV broadcast chain, -16 LUFS)
       * Bridge PA: ja-JP-NanamiNeural (420-3100Hz surgical PA bandpass + crisp radio squelch, -16 LUFS)
   - Score (public/tour/bgm.mp3):
-      * 112 BPM D Dorian Rhine-Lab score aligned to exact v5 beat-locked Act downbeats.
+      * 112 BPM D Dorian Rhine-Lab score aligned to exact v6 beat-locked Act downbeats (170 bars = 364.286s).
 
 Run with:
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --vo-only
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --bgm-only
+  /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --lang zh
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --lang en
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --lang ja
 """
@@ -27,12 +31,14 @@ import json
 import math
 import subprocess
 import tempfile
+import time
 import wave
 from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "public" / "tour"
+ZH_OUT_DIR = OUT_DIR / "zh"
 JA_OUT_DIR = OUT_DIR / "ja"
 EDGE_TTS = "/Users/guangjieyu/miniconda3/bin/edge-tts"
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
@@ -43,7 +49,11 @@ BEAT_SEC = 60.0 / BPM
 BAR_SEC = BEAT_SEC * 4.0
 SAMPLE_RATE = 44100
 
-EN_NARRATOR_VOICE = "en-GB-SoniaNeural"
+ZH_NARRATOR_VOICE = "zh-CN-XiaoyiNeural"
+ZH_SECURITY_VOICE = "zh-CN-XiaoyiNeural"
+# Note: edge-tts silently maps en-GB-SoniaNeural/LibbyNeural/MaisieNeural identically to en-GB-HollieNeural.
+# en-US-EmmaMultilingualNeural (2nd-gen HD neural) + Red Queen Studio EQ delivers zero-AI crisp restraint.
+EN_NARRATOR_VOICE = "en-US-EmmaMultilingualNeural"
 EN_SECURITY_VOICE = "en-US-AriaNeural"
 JA_NARRATOR_VOICE = "ja-JP-NanamiNeural"
 JA_SECURITY_VOICE = "ja-JP-NanamiNeural"
@@ -53,13 +63,22 @@ VO_CLIPS = [
         "id": "vo-01",
         "act": 1,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-2Hz",
+            "text": (
+                "欢迎接入 ReinLab。个人人工智能研究与创作操作系统已就绪——"
+                "智能在各司其职的实验室中独立运转，归于同一座档案库。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+3%",
-            "pitch": "-1Hz",
+            "rate": "+5%",
+            "pitch": "-2Hz",
             "text": (
-                "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—"
-                "intelligence operating inside specialized labs, unified under one archive."
+                "Welcome to ReinLab. A personal AI research and creation operating system—"
+                "specialized intelligence operating inside dedicated labs, unified under one archive."
             ),
         },
         "ja": {
@@ -67,8 +86,8 @@ VO_CLIPS = [
             "rate": "+9%",
             "pitch": "-1Hz",
             "text": (
-                "ReinLab LLC へようこそ。ReinLab は、個人向けの AI 研究・創造オペレーティングシステム。"
-                "専門ラボごとに知能を配置し、単一アーカイブで統合します。"
+                "ReinLab へ接続。個人向け AI 研究・創造オペレーティングシステム起動——"
+                "専門ラボごとに知能を配置し、単一アーカイブで統合する。"
             ),
         },
     },
@@ -76,12 +95,23 @@ VO_CLIPS = [
         "id": "vo-02",
         "act": 2,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+7%",
+            "pitch": "-2Hz",
+            "text": (
+                "七座专业实验室归于同一档案库——深度调研、学科建课、影视创作、外拍勘景与多仓工程，"
+                "各自拥有独立演进的专属空间。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+4%",
-            "pitch": "-1Hz",
+            "rate": "+5%",
+            "pitch": "-2Hz",
             "text": (
-                "Seven specialized laboratories, unified under one archive—each inquiry, discipline, film, journey, and codebase in its own dedicated workspace."
+                "Seven specialized laboratories under one unified archive—"
+                "research, curriculum, cinema, field exploration, and software engineering, "
+                "each evolving inside its own dedicated workspace."
             ),
         },
         "ja": {
@@ -89,7 +119,8 @@ VO_CLIPS = [
             "rate": "+11%",
             "pitch": "-1Hz",
             "text": (
-                "単一アーカイブで統合された七つの専門ラボ。調査、学習、映像、探索、開発が専用の知能環境で稼働する。"
+                "単一アーカイブに統合された七つの専門ラボ。"
+                "調査、学習、映像、探索、開発がそれぞれの専用知能環境で独立稼働する。"
             ),
         },
     },
@@ -97,14 +128,28 @@ VO_CLIPS = [
         "id": "vo-03a",
         "act": 3,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+12%",
+            "pitch": "-2Hz",
+            "text": (
+                "为完成一项不容有失的深度调研——设好预算，由多智能体团队自主调研、交叉审计，交付句句可溯源的定稿报告。"
+                "向负责人 AI 下达未成年人网游防沉迷政策与预算上限后，六席专职研究员逐一上线、拆解任务并同步投入检索。"
+                "切入通信总线，智能体之间的实时消息流逐条生长、交叉质询；"
+                "审计留言板将核验结论逐条弹出落盘，最终在预算红线内汇总可信发现。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+7%",
-            "pitch": "-1Hz",
+            "rate": "+10%",
+            "pitch": "-2Hz",
             "text": (
-                "To deliver high-stakes deep research without blind spots: set a budget, let a multi-agent team investigate and cross-audit autonomously, and output a traceable report. "
-                "A youth gaming policy brief and budget cap dispatch to Lead AI; six specialist agents mobilize instantly. "
-                "Across the Communication Bus, two hundred sixty-four messages debate and verify claims, locking Audit Board conclusions under budget."
+                "To deliver high-stakes deep research without blind spots: set a budget, "
+                "let a multi-agent team investigate and cross-audit autonomously, and deliver a fully traceable final report. "
+                "Once a youth gaming policy brief and budget cap reach Lead AI, six specialist researchers come online one by one, "
+                "decomposing tasks and launching parallel inquiry. "
+                "Across the Communication Bus, live agent traffic streams and grows message by message "
+                "while Audit Board rulings pop into place one by one—converging verified findings strictly within budget."
             ),
         },
         "ja": {
@@ -112,9 +157,9 @@ VO_CLIPS = [
             "rate": "+16%",
             "pitch": "-1Hz",
             "text": (
-                "失敗の許されない徹底調査のため、予算上限の下でマルチエージェントが自律調査と相互監査を実行し、全論拠を追跡可能な報告を出力する。"
-                "群研ワークスペースで未成年ネットゲーム対策と予算を統括 AI へ下達、六席編成が即応。"
-                "通信バス二百六十四件の検証を経て、監査ボードへ結論を記録、予算内で要旨を統合。"
+                "失敗の許されない徹底調査のため、予算上限の下でマルチエージェントが自律調査と相互監査を実行し、全論拠を追跡可能な定稿報告を出力する。"
+                "未成年ネットゲーム対策と予算上限を統括 AI へ下達すると、六席の専門研究員が順次起動し作業を開始。"
+                "通信バスでは対話ログがリアルタイムに伸び続け、監査ボードの検証結論が順次ポップアップして予算内で要旨を統合する。"
             ),
         },
     },
@@ -122,13 +167,22 @@ VO_CLIPS = [
         "id": "vo-03b",
         "act": 3,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+7%",
+            "pitch": "-2Hz",
+            "text": (
+                "进入定稿页面，协作精修正式报告，点击任一行内引文即可直达原文出处。"
+                "切入证据库，每一段论述都与可审计的原始信源一一对应。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
-            "pitch": "-1Hz",
+            "rate": "+6%",
+            "pitch": "-2Hz",
             "text": (
-                "On the Final Deliverable page, AI refines the manuscript while inline citations reveal exact provenance. "
-                "In the Evidence Vault, every paragraph aligns one-to-one with primary sources."
+                "On the Final Deliverable page, AI refines the formal report while every inline citation opens exact source provenance. "
+                "Inside the Evidence Vault, every paragraph maps one-to-one against auditable primary sources."
             ),
         },
         "ja": {
@@ -136,8 +190,8 @@ VO_CLIPS = [
             "rate": "+14%",
             "pitch": "-1Hz",
             "text": (
-                "最終稿ページで正式報告を精査し、文中引用から原文出典を即座に照合。"
-                "証拠アーカイブでは全段落が一次ソースと一対一で対応。"
+                "定稿ページで正式報告を精査し、文中引用から原文出典を即座に照合。"
+                "証拠アーカイブでは全段落が一次ソースと一対一で対応する。"
             ),
         },
     },
@@ -145,27 +199,41 @@ VO_CLIPS = [
         "id": "vo-04a",
         "act": 4,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+12%",
+            "pitch": "-2Hz",
+            "text": (
+                "为从零建立一门学科的系统认知——任选课题，全网聚课、灵活互动学透，再以考场与测写严格验收。"
+                "从空白新课起步，输入目标，《古苏美尔语》与学习契约即刻生成。"
+                "即刻派往研究台全网采集，带回名校大纲、开源教材、视频与代码语料，汇入群研藏书。"
+                "技能地图自动拆解为五个递进单元，将前序书籍、大纲与语料切块，逐阶挂载到每个学习节点。"
+                "进入深度学习，先厘清本节构词难点，随后聆听本页朗读。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+7%",
-            "pitch": "-1Hz",
+            "rate": "+11%",
+            "pitch": "-2Hz",
             "text": (
-                "To build systematic mastery of any discipline from zero: gather global courses, learn interactively, and verify with strict exams and profiling. "
-                "The shelf spans Statistics alongside Quant Trading, ATPCO airfares, and Ancient Sumerian. "
-                "Goal Clarification turns a target into a structured charter. "
-                "The Research Library unites three experts across world syllabi, open PDFs, YouTube, GitHub, and research dispatches. "
-                "Beyond the Skill Map, Deep Learning begins with live narration."
+                "To build systematic mastery of any discipline from zero: gather global courses, "
+                "learn interactively, and verify with strict exams and profiling. "
+                "Starting from a blank new course, entering a goal creates Ancient Sumerian and its charter. "
+                "A cross-bench Research swarm gathers world syllabi, open textbooks, videos, and code corpora into the Research Library. "
+                "Next, the Skill Map unpacks five progressive units, mounting sliced books and syllabi onto each node. "
+                "In Deep Learning, core cuneiform structure is framed before live narration."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+15%",
+            "rate": "+20%",
             "pitch": "-1Hz",
             "text": (
-                "ゼロから一分野の体系的知見を築くため、世界中の教材を集約し柔軟に対話学習、試験と測写で厳格に検証する。"
-                "数理統計などの王道学科からクオンツ取引、ATPCO 運賃、古シュメール語まで網羅。"
-                "目標定義で学習計画を構造化し、資料ライブラリでは三名の専門家が名門シラバス、公開 PDF、YouTube、GitHub、研究連携を統合。"
-                "スキルマップを経て、深層学習の本文朗読が始まる。"
+                "ゼロから一分野の体系的知見を築くため、全網教材を集約し対話学習、試験と測写で厳格に検証する。"
+                "白紙の新規コースへ目標を入力すると古シュメール語と学習契約が即座に生成。"
+                "直ちに研究ラボへ派発し、名門シラバス、公開教材、映像、コード語料を群研蔵書へ集約。"
+                "スキルマップは五つの漸進ユニットを自動分解し、前段の書籍や語料を各ノードへ順次接続。"
+                "深層学習で本節の課題を整理し、本文朗読へ進む。"
             ),
         },
     },
@@ -173,22 +241,37 @@ VO_CLIPS = [
         "id": "vo-04b",
         "act": 4,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-2Hz",
+            "text": (
+                "遇到晦涩概念时，直接在页边向伴学助手发问。"
+                "助手展开互动白板，一笔一划实时绘制结构板书，让复杂语法直观呈现；"
+                "随后打开互动原理机，亲手拨动参数验证动词对齐规律，再经楔形文字泥板工坊实战巩固。"
+                "最终进入考场撕封严考，由 Hermes 测写师持续沉淀个人能力画像。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
-            "pitch": "-1Hz",
+            "rate": "+5%",
+            "pitch": "-2Hz",
             "text": (
-                "When a passage stalls, the Companion Tutor renders complete whiteboard diagrams, interactive grammar machines, and cuneiform tablet drills. "
-                "Mastery concludes in the Exam Room—unsealing a strict test packet while Hermes profiles learning patterns."
+                "Whenever a concept stalls, question the Companion Tutor right beside the text. "
+                "The Whiteboard opens and draws structural diagrams live stroke by stroke, turning dense grammar clear; "
+                "next, the Interactive Principle Machine lets rules be manipulated directly, followed by hands-on cuneiform tablet drills. "
+                "Mastery concludes in the Exam Room—unsealing a strict test packet while Hermes continuously profiles learning patterns."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+13%",
             "pitch": "-1Hz",
             "text": (
-                "疑問点は伴走チューターが完全な板書図解、対話型原理機、楔形文字タブレット演習で可視化。"
-                "仕上げに試験室で封印試験を検証し、エルメスが学習特性を記録する。"
+                "難解な概念に詰まれば、即座に伴走チューターへ質問。"
+                "ホワイトボードが開き構造図をリアルタイムに一筆ずつ描画し、複雑な文法を可視化する。"
+                "続いて対話型原理機で規則を直接検証し、楔形文字タブレット演習で定着。"
+                "最後は試験室で厳格な封印試験を受け、エルメスが学習特性を記録し続ける。"
             ),
         },
     },
@@ -196,24 +279,36 @@ VO_CLIPS = [
         "id": "vo-05a",
         "act": 5,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+12%",
+            "pitch": "-2Hz",
+            "text": (
+                "为拍摄一部高可控的宣传片或影视短片——用 1:1 三维搭景预演与素材拆解，告别抽卡，精准可控地生成成片。"
+                "从空白项目输入海洋博物馆需求，项目标题与 1:1 展厅矩阵即刻展开，并联动群研采景。"
+                "剧本锁定节拍后进入三维分镜：环绕实寸建筑，实时调节机位高度、看向高度、视场角与角色朝向，主舞台与 16 比 9 画面同步联动。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
-            "pitch": "-1Hz",
+            "rate": "+9%",
+            "pitch": "-2Hz",
             "text": (
-                "To shoot a controllable promo film or short: stage one-to-one 3D sets and decompose craft, ending gacha for precise final video. "
-                "In World and Sets for the National Maritime Museum film, a one-to-one brief activates exhibition halls and swarm scouting. "
-                "Script locks narrative beats. On the 3D Storyboard, live Blender architecture orbits while configuring shot pre-visualization and adjusting character orientation."
+                "To shoot a controllable promo film or short: stage one-to-one 3D sets and decompose craft, "
+                "leaving gacha behind for exact final video. "
+                "From a blank project, the maritime museum brief materializes the title, exhibition halls, and swarm scouting. "
+                "After Script locks beats, 3D Storyboard orbits real architecture while tuning camera height, "
+                "look-at height, field of view, and character orientation live—moving both stage and monitor together."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+15%",
+            "rate": "+20%",
             "pitch": "-1Hz",
             "text": (
-                "高精度に制御された映像制作のため、一対一三次元セットと素材分解でガチャ依存を排し狙い通りに出力する。"
-                "天津国家海洋博物館の世界観・セットでは、建築指示により展示ホール群と群研ロケ調査が即応。"
-                "脚本で展開を確定し、3D絵コンテで実寸 Blender 空間を周回——ショットのプリビズを設定しキャラクターの向きを調整する。"
+                "高精度な映像制作のため、一対一三次元セットと素材分解でガチャ依存を排し狙い通りに本編を生成する。"
+                "白紙プロジェクトへ海洋博物館の要件を入力すると、題名と展示ホール群が即座に立ち上がり群研ロケ調査も連携。"
+                "脚本確定後、三次元絵コンテで実寸空間を周回し、カメラ高さ、注視高さ、画角、人物の向きをリアルタイム調整——主舞台と監視画面が同期して動く。"
             ),
         },
     },
@@ -221,12 +316,21 @@ VO_CLIPS = [
         "id": "vo-05b",
         "act": 5,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-2Hz",
+            "text": (
+                "直接对照三维预演视频与最终成片——构图、景别与走位 1:1 严丝合缝，所见即所得。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
             "rate": "+5%",
-            "pitch": "-1Hz",
+            "pitch": "-2Hz",
             "text": (
-                "Compare the 3D pre-vis video directly against the final rendered film—exact one-to-one framing and blocking, zero guesswork."
+                "Compare the 3D pre-vis video directly against the final rendered film—"
+                "framing, scale, and blocking match one-to-one with zero guesswork."
             ),
         },
         "ja": {
@@ -234,7 +338,7 @@ VO_CLIPS = [
             "rate": "+13%",
             "pitch": "-1Hz",
             "text": (
-                "3Dプリビズ映像と最終本編を直接比較。構図も動線も一対一で完全に一致する。"
+                "三次元プリビズ映像と最終本編を直接比較。構図もスケールも動線も一対一で完全に一致する。"
             ),
         },
     },
@@ -242,12 +346,22 @@ VO_CLIPS = [
         "id": "vo-05c",
         "act": 5,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+7%",
+            "pitch": "-2Hz",
+            "text": (
+                "进入素材库，从互联网找到任意参考视频，即可一键拆解为独立的人物、场景、运镜、表演节拍与动作资产，直接带回分镜复用。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
             "rate": "+6%",
-            "pitch": "-1Hz",
+            "pitch": "-2Hz",
             "text": (
-                "In the Asset Vault, footage decomposes into characters, scenes, camera paths, twenty-four-frame acting beats, and character walk motions—ready for video direction."
+                "Inside the Asset Vault, any reference video found across the internet decomposes in one click "
+                "into reusable characters, scenes, camera paths, acting beats, and motion assets—"
+                "carried straight back into storyboards."
             ),
         },
         "ja": {
@@ -255,7 +369,8 @@ VO_CLIPS = [
             "rate": "+13%",
             "pitch": "-1Hz",
             "text": (
-                "アセット庫で参考映像を人物、背景、カメラワーク、二十四フレーム演技、キャラクター歩行モーションへ分解し、そのまま映像演出へ再利用できる。"
+                "アセット庫では、インターネット上の任意の参考映像をワンクリックで人物、背景、カメラワーク、演技ビート、動作アセットへ分解し、"
+                "そのまま絵コンテへ持ち帰り再利用できる。"
             ),
         },
     },
@@ -263,24 +378,36 @@ VO_CLIPS = [
         "id": "vo-06a",
         "act": 6,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+13%",
+            "pitch": "-2Hz",
+            "text": (
+                "为完成一次高质量的旅行与商业外拍——搜集真实机位、进三维白模预演光影构图，一站打通出发勘景与归来回顾。"
+                "从空白规划与空地图输入大连外拍诉求，名称落定，左侧行程与地图坐标点逐一同步弹出。"
+                "调用网络公开地理与建筑数据实时构建现场三维白模，还原当地真实光照与楼影，切入机位视角模拟实拍构图。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
-            "pitch": "-1Hz",
+            "rate": "+12%",
+            "pitch": "-2Hz",
             "text": (
-                "To execute a high-craft travel or location shoot: collect real spots, rehearse lighting in a 3D whitebox, and unite scouting with review. "
-                "On Dalian's winter coast, Itinerary pairs the Travel Companion with Xiaohongshu spots and sheltered routes. "
-                "In Vantage Spots and 3D Whitebox, sweeping solar time reveals light shifts while camera view refines yaw and pitch."
+                "To execute a high-craft travel or commercial shoot: collect real spots, rehearse lighting in a 3D whitebox, "
+                "and unite scouting with review. "
+                "From a blank itinerary and empty map, a Dalian shoot brief snaps in the title while stops and map markers pop up together. "
+                "Public geographic and architectural data builds a real-time 3D whitebox, simulating local sunlight, shadows, "
+                "and camera framing before departure."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+15%",
+            "rate": "+22%",
             "pitch": "-1Hz",
             "text": (
-                "高品質な旅撮影や商業ロケのため、実在スポット収集と三次元白模型の事前検証でロケハンから振り返りまで一貫統合する。"
-                "大連の冬海岸の行程計画で、旅拍パートナーが小紅書スポットと防風ルートを即座に編成。"
-                "ロケ地・3D白模型で太陽時刻の明暗を走査し、カメラ視点から方位と仰角を事前調整。"
+                "高品質な旅撮影と商業ロケのため、実在スポット収集と三次元白模型の検証で勘景から振り返りまで一貫統合。"
+                "白紙の行程と空の地図に大連の要件を入力すると、題名が確定し行程と地図ピンが連動して順次出現。"
+                "公開地理・建築データから三次元白模型を即時構築し、現地の光と影を再現、カメラ視点で実写構図を検証する。"
             ),
         },
     },
@@ -288,12 +415,22 @@ VO_CLIPS = [
         "id": "vo-06b",
         "act": 6,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-2Hz",
+            "text": (
+                "现场勘景支持离线带走与实地记录，归来回顾汇集实拍画廊与图文游记。"
+                "最后启动海岸线实景预演，沿机位航线逐站掠过整片冬海。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
-            "pitch": "-1Hz",
+            "rate": "+5%",
+            "pitch": "-2Hz",
             "text": (
-                "Field Kit supports offline capture and notes. Post-Shoot Review unifies photos and travelogue. Finally, aerial rehearsal glides across the coastline."
+                "Field Kit supports offline capture and on-site notes, while Post-Shoot Review unifies raw photography and travelogue. "
+                "Finally, live aerial rehearsal glides steadily across the coastline from stop to stop."
             ),
         },
         "ja": {
@@ -302,7 +439,7 @@ VO_CLIPS = [
             "pitch": "-1Hz",
             "text": (
                 "現場キットがオフライン記録を支え、振り返りで実写ギャラリーと紀行を統合。"
-                "最後は海岸線上空のライブ・リハーサルへ。"
+                "最後は海岸線ライブ・リハーサルを起動し、各スポット上空を滑らかに巡航する。"
             ),
         },
     },
@@ -310,22 +447,32 @@ VO_CLIPS = [
         "id": "vo-07a",
         "act": 7,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+13%",
+            "pitch": "-2Hz",
+            "text": (
+                "为实现真实多仓软件的全自动化开发——看透跨仓架构、让主控拍板改码，并用自然语言驱动真机自动化验收。"
+                "面对二十六座代码仓，全景架构图点亮跨仓调用链，并配套讲解视频。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+7%",
-            "pitch": "-1Hz",
+            "rate": "+10%",
+            "pitch": "-2Hz",
             "text": (
-                "To automate multi-repo software development: map cross-repo architecture, let Lead decide and ship code, and run natural-language verification. "
-                "Across twenty-six Smart Tourism repos, Architecture Map lights up call chains alongside an Explainer Video."
+                "To automate multi-repo software development: map cross-repo architecture, "
+                "let Lead decide and ship code, and run natural-language verification. "
+                "Across twenty-six Smart Tourism repos, Architecture Map lights up call chains beside an Explainer Video."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+15%",
+            "rate": "+18%",
             "pitch": "-1Hz",
             "text": (
                 "実運用マルチリポジトリ開発の全自動化のため、横断構造可視化、主控による実装、自然言語自動検証を統合。"
-                "二十六リポジトリの全体構成図が呼び出し連鎖を点灯し、構成解説映像を生成。"
+                "二十六リポジトリの構成図が呼び出し連鎖を点灯し解説映像を再生する。"
             ),
         },
     },
@@ -333,24 +480,35 @@ VO_CLIPS = [
         "id": "vo-07b",
         "act": 7,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+13%",
+            "pitch": "-2Hz",
+            "text": (
+                "代码图谱呈现跨仓依赖。"
+                "创建需求时将缺陷与变更截图直接写入需求单，智能体自动识别画面、判断根因、制定计划并实施代码改动。"
+                "任务落地中，任务沿队列、执行至待验收实时流转，轨迹、差异与日志逐行可查。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
-            "pitch": "-1Hz",
+            "rate": "+9%",
+            "pitch": "-2Hz",
             "text": (
-                "CodeGraph maps AST dependencies alongside nineteen System Iron Laws. "
-                "On the Decision Board, a layout defect brief and live screenshot route to DSH Lead for diagnosis. "
-                "In Task Execution, the dispatched fix flows from queued and running through code build to ready-for-verification—with stage traces, Git Diff, and logs."
+                "CodeGraph maps cross-repo AST dependencies. "
+                "On the Decision Board, writing a change screenshot directly into the requirement "
+                "lets the agent recognize the defect, diagnose root cause, plan, and implement code changes automatically. "
+                "In Task Execution, tasks flow live from queued to verification with traces, Git Diff, and streaming logs."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+15%",
+            "rate": "+20%",
             "pitch": "-1Hz",
             "text": (
-                "コードグラフが AST 依存を可視化し、十九のシステム鉄則が品質を防衛。"
-                "仕様決定で画面崩れと実機スクショを受け、DSH 主控が原因を特定し修正を指令。"
-                "実装フローでは派発タスクが待機、実行、ビルド、検証待ちへ遷移する全工程を段階軌跡、Git Diff、実行ログで追跡。"
+                "コードグラフが横断依存を可視化。"
+                "仕様決定で変更スクショを要件票へ直接書き込むと、エージェントが画面を認識し原因判断、計画、コード修正を自律実行。"
+                "実装ボードで待機から検証待ちへ遷移し、軌跡、差分、ログを追跡する。"
             ),
         },
     },
@@ -358,13 +516,22 @@ VO_CLIPS = [
         "id": "vo-07c",
         "act": 7,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+7%",
+            "pitch": "-2Hz",
+            "text": (
+                "在验收页面已预登录的真实管理后台与编辑矩阵中，自然语言测试卡实机驱动浏览器、捕获真实接口流量，"
+                "并落盘绿色通过标记。五座实验室，同一套操作系统。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
             "rate": "+6%",
-            "pitch": "-1Hz",
+            "pitch": "-2Hz",
             "text": (
-                "On the Verification Page, inside the authenticated admin editing workspace, "
-                "a natural-language test card drives the real browser with step telemetry, captures live traffic, and seals a green pass. "
+                "On the Verification Page, inside the pre-authenticated real admin editing workspace, "
+                "a natural-language test card drives the live browser, captures real network traffic, and seals a green pass. "
                 "Five laboratories, one operating system."
             ),
         },
@@ -373,8 +540,8 @@ VO_CLIPS = [
             "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "検証ページでは、認証済みの実稼働管理編集画面上で自然言語テストカードが実ブラウザを自動駆動。"
-                "ステップ計測と実通信ログを捕捉し緑の通過を確定。五つのラボ、単一のオペレーティングシステム。"
+                "検証ページでは、認証済みの実稼働管理編集画面上で自然言語テストカードが実ブラウザを自動駆動し、"
+                "実通信ログを捕捉して緑の通過を確定する。五つのラボ、単一のオペレーティングシステム。"
             ),
         },
     },
@@ -382,18 +549,27 @@ VO_CLIPS = [
         "id": "vo-08a",
         "act": 8,
         "role": "narrator",
+        "zh": {
+            "voice": ZH_NARRATOR_VOICE,
+            "rate": "+12%",
+            "pitch": "-2Hz",
+            "text": (
+                "五座实验室已上线。另有两座正在汇合：自动化工作台，将高频业务固化为自主工作流；"
+                "数据工程台，将业务数据沉淀为可追溯的决策依据。"
+            ),
+        },
         "en": {
             "voice": EN_NARRATOR_VOICE,
             "rate": "+7%",
-            "pitch": "-1Hz",
+            "pitch": "-2Hz",
             "text": (
-                "Five labs online. Two converging: Automation, turning repeat work into autonomous workflows—"
+                "Five labs online. Two converging: Automation, turning repeat operations into autonomous workflows—"
                 "and Data, turning operational data into traceable decisions."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+17%",
+            "rate": "+20%",
             "pitch": "-1Hz",
             "text": (
                 "五つのラボ稼働中。残る二部門が接続待機。"
@@ -405,6 +581,14 @@ VO_CLIPS = [
         "id": "vo-08b",
         "act": 8,
         "role": "security",
+        "zh": {
+            "voice": ZH_SECURITY_VOICE,
+            "rate": "+8%",
+            "pitch": "-3Hz",
+            "text": (
+                "信号暂悬。自动化工作台、数据工程台——连接待命中。下一章，敬请待续。"
+            ),
+        },
         "en": {
             "voice": EN_SECURITY_VOICE,
             "rate": "+10%",
@@ -428,6 +612,20 @@ VO_CLIPS = [
 def run(cmd: list[str]) -> str:
     res = subprocess.run(cmd, check=True, capture_output=True, text=True)
     return res.stdout
+
+
+def run_edge_tts_with_retry(cmd: list[str], attempts: int = 3) -> None:
+    last_err: Exception | None = None
+    for i in range(attempts):
+        try:
+            run(cmd)
+            return
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if i < attempts - 1:
+                time.sleep(1.2 * (i + 1))
+    if last_err is not None:
+        raise last_err
 
 
 def probe_audio(path: Path) -> dict:
@@ -461,7 +659,6 @@ def make_nerv_squelch_wav(path: Path, dur_sec: float = 0.055, tail: bool = False
     n = int(round(dur_sec * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     noise = rng.standard_normal(n)
-    # Band-limited crisp static burst
     bp = np.diff(noise, n=1, prepend=[0.0])
     bp = 0.55 * bp + 0.45 * np.roll(bp, 1)
     if tail:
@@ -479,15 +676,35 @@ def make_nerv_squelch_wav(path: Path, dur_sec: float = 0.055, tail: bool = False
         wf.writeframes(pcm16.tobytes())
 
 
+# Red Queen Studio Broadcast ffmpeg filter chain:
+# Zero warm room reverb, razor-clean 135Hz highpass, -1.8dB low-mid de-mud, +2.4dB 3.1kHz surgical presence,
+# steady 4.2:1 compression, and ultra-subtle 9ms micro-metallic holographic sheen normalized to -16 LUFS.
+RED_QUEEN_NARRATOR_AF = (
+    "highpass=f=135,"
+    "equalizer=f=240:t=q:w=1.2:g=-1.8,"
+    "equalizer=f=3100:t=q:w=1.4:g=2.4,"
+    "acompressor=threshold=-20dB:ratio=4.2:attack=5:release=60,"
+    "aecho=0.92:0.95:9:0.11,"
+    "loudnorm=I=-16:TP=-1.5:LRA=6"
+)
+
+
 def build_voiceovers_for_lang(
     lang: str,
     tmp_dir: Path,
     only_ids: set[str] | None = None,
     prev_vo: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
-    out_dir = OUT_DIR if lang == "en" else JA_OUT_DIR
+    if lang == "zh":
+        out_dir = ZH_OUT_DIR
+        url_prefix = "/tour/zh"
+    elif lang == "ja":
+        out_dir = JA_OUT_DIR
+        url_prefix = "/tour/ja"
+    else:
+        out_dir = OUT_DIR
+        url_prefix = "/tour"
     out_dir.mkdir(parents=True, exist_ok=True)
-    url_prefix = "/tour" if lang == "en" else "/tour/ja"
 
     expected_files = {f"{clip['id']}.mp3" for clip in VO_CLIPS}
     for stale in out_dir.glob("vo-*.mp3"):
@@ -517,7 +734,7 @@ def build_voiceovers_for_lang(
 
         raw_path = tmp_dir / f"{lang}-{cid}.raw.mp3"
         print(f"[VO:{lang}] Synthesizing {cid} ({spec['voice']} {spec['rate']} {spec['pitch']})...")
-        run(
+        run_edge_tts_with_retry(
             [
                 EDGE_TTS,
                 "--voice",
@@ -531,7 +748,37 @@ def build_voiceovers_for_lang(
             ]
         )
 
-        if lang == "en":
+        if lang == "zh":
+            if clip["role"] == "security":
+                af = (
+                    "highpass=f=420,lowpass=f=3100,"
+                    "equalizer=f=1700:t=q:w=1.6:g=4.2,"
+                    "acompressor=threshold=-19dB:ratio=4.8:attack=4:release=50:makeup=2.0,"
+                    "aecho=0.90:0.94:10:0.13,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=5"
+                )
+            else:
+                af = RED_QUEEN_NARRATOR_AF
+            run(
+                [
+                    FFMPEG,
+                    "-y",
+                    "-i",
+                    str(raw_path),
+                    "-af",
+                    af,
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "48k",
+                    str(out_path),
+                ]
+            )
+        elif lang == "en":
             if clip["role"] == "security":
                 af = (
                     "highpass=f=380,lowpass=f=3200,"
@@ -540,12 +787,7 @@ def build_voiceovers_for_lang(
                     "loudnorm=I=-16:TP=-1.5:LRA=6"
                 )
             else:
-                af = (
-                    "highpass=f=95,"
-                    "equalizer=f=3000:t=q:w=1.4:g=1.8,"
-                    "acompressor=threshold=-19dB:ratio=2.8:attack=8:release=95,"
-                    "loudnorm=I=-16:TP=-1.5:LRA=7"
-                )
+                af = RED_QUEEN_NARRATOR_AF
             run(
                 [
                     FFMPEG,
@@ -653,7 +895,7 @@ def build_voiceovers_for_lang(
         return cid, meta
 
     raw_results: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(synth_one, clip) for clip in VO_CLIPS]
         for fut in as_completed(futs):
             cid, meta = fut.result()
@@ -664,21 +906,21 @@ def build_voiceovers_for_lang(
 
 
 # ---------------------------------------------------------------------------
-# 112 BPM Rhine-Lab v5 Score Generator
+# 112 BPM Rhine-Lab v6 Score Generator
 # Beat-locked Act downbeats (synchronized with src/tour/script.ts)
 # ---------------------------------------------------------------------------
 
 ACT_BARS = {
-    "access": (0, 7),        #   0.000s –  15.000s ( 7 bars)
-    "archive": (7, 13),      #  15.000s –  27.857s ( 6 bars)
-    "rsch": (13, 32),        #  27.857s –  68.571s (19 bars)
-    "curr": (32, 59),        #  68.571s – 126.429s (27 bars)
-    "crtv": (59, 84),        # 126.429s – 180.000s (25 bars)
-    "expl": (84, 105),       # 180.000s – 225.000s (21 bars)
-    "engr": (105, 135),      # 225.000s – 289.286s (30 bars)
-    "open_jaw": (135, 146),  # 289.286s – 312.857s (Bar 146.0 = open-jaw-cut, ends 146.5 = 313.929s)
+    "access": (0, 7),         #   0.000s –  15.000s ( 7 bars)
+    "archive": (7, 13),       #  15.000s –  27.857s ( 6 bars)
+    "rsch": (13, 35),         #  27.857s –  75.000s (22 bars, 47.143s)
+    "curr": (35, 70),         #  75.000s – 150.000s (35 bars, 75.000s)
+    "crtv": (70, 98),         # 150.000s – 210.000s (28 bars, 60.000s)
+    "expl": (98, 125),        # 210.000s – 267.857s (27 bars, 57.857s)
+    "engr": (125, 154),       # 267.857s – 330.000s (29 bars, 62.143s)
+    "open_jaw": (154, 165),   # 330.000s – 353.571s (Bar 165.0 = open-jaw-cut, ends 165.5 = 354.643s)
 }
-TOTAL_BGM_BARS = 150  # 321.429s (>= TOUR_TOTAL_SEC + 7.50s)
+TOTAL_BGM_BARS = 170  # 364.286s (>= TOUR_TOTAL_SEC + 9.64s)
 
 
 def midi_to_hz(midi: float) -> float:
@@ -795,7 +1037,7 @@ def make_riser(sr: int, rng: np.random.Generator, dur: float) -> np.ndarray:
 
 
 def make_archive_shimmer(sr: int, dur: float) -> np.ndarray:
-    """Spatial glass-chord transit shimmer for 3D ArchiveField jumps between laboratories."""
+    """Spatial glass-chord transit shimmer for ArchiveField jumps between laboratories."""
     n = int(sr * dur)
     t = np.arange(n, dtype=np.float64) / sr
     p = t / max(0.001, dur)
@@ -939,8 +1181,8 @@ def apply_ping_pong_delay(sig: np.ndarray, sr: int, beat_sec: float, feedback: f
 def build_bgm(tmp_dir: Path) -> dict:
     total_bars = TOTAL_BGM_BARS
     total_sec = total_bars * BAR_SEC
-    print(f"[BGM] Composing 112 BPM D Dorian v5 score ({total_bars} bars = {total_sec:.2f}s)...")
-    rng = np.random.default_rng(11220265)
+    print(f"[BGM] Composing 112 BPM D Dorian v6 score ({total_bars} bars = {total_sec:.2f}s)...")
+    rng = np.random.default_rng(11220266)
     total_samples = int(round(total_sec * SAMPLE_RATE))
 
     drums_bus = np.zeros((total_samples, 2), dtype=np.float32)
@@ -1027,12 +1269,12 @@ def build_bgm(tmp_dir: Path) -> dict:
     )
 
     transition_bars = [
-        (b_rsch_s, False, False),  # Act 02 -> Act 03 RSCH
-        (b_curr_s, False, True),   # Act 03 -> Act 04 CURR (3D ArchiveField jump)
-        (b_crtv_s, True, True),    # Act 04 -> Act 05 CRTV (grand 2-bar riser + 3D ArchiveField jump)
-        (b_expl_s, False, True),   # Act 05 -> Act 06 EXPL (3D ArchiveField jump)
-        (b_engr_s, True, True),    # Act 06 -> Act 07 ENGR (2-bar drive riser + 3D ArchiveField jump)
-        (b_oj_s, False, False),    # Act 07 -> Act 08 OPEN JAW
+        (b_rsch_s, False, False),
+        (b_curr_s, False, True),
+        (b_crtv_s, True, True),
+        (b_expl_s, False, True),
+        (b_engr_s, True, True),
+        (b_oj_s, False, False),
     ]
     pre_transition_set = {tbar for tbar, _, _ in transition_bars}
 
@@ -1088,7 +1330,7 @@ def build_bgm(tmp_dir: Path) -> dict:
             bass_on = True
             arp_on = True
             rim_on = (bar % 4) >= 1
-            motif_on = rel in (4, 13)
+            motif_on = rel in (5, 14)
             pad_gain = 0.31
             pad_warmth = 0.62
             pad_width = 1.0
@@ -1099,11 +1341,11 @@ def build_bgm(tmp_dir: Path) -> dict:
             rel = bar - b_curr_s
             in_transit = rel < 2
             kick_on = not in_transit
-            snare_on = rel >= 11
+            snare_on = rel >= 13
             bass_on = rel >= 1
             arp_on = True
             rim_on = rel >= 2
-            motif_on = rel in (6, 18)
+            motif_on = rel in (7, 16, 25)
             pad_gain = 0.34
             pad_warmth = 0.72
             pad_width = 1.12
@@ -1114,11 +1356,11 @@ def build_bgm(tmp_dir: Path) -> dict:
             rel = bar - b_crtv_s
             in_transit = rel < 2
             kick_on = not in_transit
-            snare_on = rel >= 7
+            snare_on = rel >= 8
             bass_on = rel >= 1
             arp_on = True
             rim_on = rel >= 2
-            motif_on = rel in (5, 13, 20)
+            motif_on = rel in (6, 15, 22)
             pad_gain = 0.38
             pad_warmth = 0.80
             pad_width = 1.25
@@ -1128,18 +1370,18 @@ def build_bgm(tmp_dir: Path) -> dict:
             prog = prog_expl
             rel = bar - b_expl_s
             in_transit = rel < 2
-            # Soaring coastal swell during 01 计划 ▶ 预演 flythrough (last 4 bars of EXPL!)
-            is_coastal_swell = bar >= (b_expl_e - 4)
+            # Rich soaring coastal swell across the extended 14.5s `▶ 预演` flythrough (last 7 bars of EXPL!)
+            is_coastal_swell = bar >= (b_expl_e - 7)
             kick_on = not in_transit
-            snare_on = rel >= 12
+            snare_on = rel >= 13
             bass_on = rel >= 1
             arp_on = True
             rim_on = rel >= 3
-            motif_on = rel in (6, (b_expl_e - b_expl_s) - 4, (b_expl_e - b_expl_s) - 2)
-            pad_gain = 0.44 if is_coastal_swell else 0.38
-            pad_warmth = 0.86 if is_coastal_swell else 0.78
-            pad_width = 1.35 if is_coastal_swell else 1.25
-            bass_bright = 0.62 if is_coastal_swell else 0.56
+            motif_on = rel in (7, (b_expl_e - b_expl_s) - 7, (b_expl_e - b_expl_s) - 4, (b_expl_e - b_expl_s) - 2)
+            pad_gain = 0.45 if is_coastal_swell else 0.38
+            pad_warmth = 0.88 if is_coastal_swell else 0.78
+            pad_width = 1.38 if is_coastal_swell else 1.25
+            bass_bright = 0.64 if is_coastal_swell else 0.56
         elif bar < b_engr_e:
             section = "engr"
             prog = prog_engr
@@ -1162,7 +1404,7 @@ def build_bgm(tmp_dir: Path) -> dict:
             kick_on = True
             snare_on = False
             bass_on = True
-            arp_on = rel < 6  # Drops out right at Bar 141 (~12.86s) when 440Hz muffle hits
+            arp_on = rel < 6  # Drops out right at Bar 160 (~12.86s) when 440Hz muffle hits
             rim_on = True
             motif_on = rel == 7
             pad_gain = 0.36
@@ -1319,29 +1561,44 @@ def build_bgm(tmp_dir: Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v5 dual-language audio assets.")
+    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v6 tri-language audio assets.")
     parser.add_argument("--vo-only", action="store_true", help="Rebuild only neural VO clips and update manifests")
     parser.add_argument("--bgm-only", action="store_true", help="Rebuild only bgm.mp3 and update manifests")
-    parser.add_argument("--lang", choices=["all", "en", "ja"], default="all", help="Which VO language pack(s) to build")
+    parser.add_argument(
+        "--lang",
+        choices=["all", "zh", "en", "ja"],
+        default="all",
+        help="Which VO language pack(s) to build",
+    )
     parser.add_argument("--clips", type=str, default="", help="Comma-separated VO clip IDs to rebuild (implies --vo-only)")
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ZH_OUT_DIR.mkdir(parents=True, exist_ok=True)
     JA_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    zh_manifest_path = ZH_OUT_DIR / "manifest.json"
     en_manifest_path = OUT_DIR / "manifest.json"
     ja_manifest_path = JA_OUT_DIR / "manifest.json"
 
+    prev_zh = json.loads(zh_manifest_path.read_text(encoding="utf-8")) if zh_manifest_path.exists() else {}
     prev_en = json.loads(en_manifest_path.read_text(encoding="utf-8")) if en_manifest_path.exists() else {}
     prev_ja = json.loads(ja_manifest_path.read_text(encoding="utf-8")) if ja_manifest_path.exists() else {}
     only_ids = {s.strip() for s in args.clips.split(",") if s.strip()} if args.clips else None
 
-    with tempfile.TemporaryDirectory(prefix="reinlab-tour-audio-v5-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reinlab-tour-audio-v6-") as tmp:
         tmp_dir = Path(tmp)
         if args.bgm_only:
+            zh_vo = prev_zh.get("voiceovers", {})
             en_vo = prev_en.get("voiceovers", {})
             ja_vo = prev_ja.get("voiceovers", {})
             bgm_meta = build_bgm(tmp_dir)
         elif args.vo_only or only_ids is not None:
+            zh_vo = (
+                build_voiceovers_for_lang("zh", tmp_dir, only_ids=only_ids, prev_vo=prev_zh.get("voiceovers"))
+                if args.lang in ("all", "zh")
+                else prev_zh.get("voiceovers", {})
+            )
             en_vo = (
                 build_voiceovers_for_lang("en", tmp_dir, only_ids=only_ids, prev_vo=prev_en.get("voiceovers"))
                 if args.lang in ("all", "en")
@@ -1354,24 +1611,44 @@ def main() -> None:
             )
             bgm_meta = prev_en.get("bgm") or (probe_audio(OUT_DIR / "bgm.mp3") if (OUT_DIR / "bgm.mp3").exists() else {})
         else:
+            zh_vo = build_voiceovers_for_lang("zh", tmp_dir) if args.lang in ("all", "zh") else prev_zh.get("voiceovers", {})
             en_vo = build_voiceovers_for_lang("en", tmp_dir) if args.lang in ("all", "en") else prev_en.get("voiceovers", {})
             ja_vo = build_voiceovers_for_lang("ja", tmp_dir) if args.lang in ("all", "ja") else prev_ja.get("voiceovers", {})
             bgm_meta = build_bgm(tmp_dir)
 
-    # Cross-link jaUrl and jaDurationSec into the primary EN manifest for single-source tooling verification
+    # Cross-link zhUrl/zhDurationSec and jaUrl/jaDurationSec into primary manifest for single-source verification
     merged_en_vo: dict[str, dict] = {}
     for cid, meta in en_vo.items():
         entry = dict(meta)
+        zh_entry = zh_vo.get(cid)
+        if zh_entry:
+            entry["zhUrl"] = zh_entry["url"]
+            entry["zhDurationSec"] = zh_entry["durationSec"]
         ja_entry = ja_vo.get(cid)
         if ja_entry:
             entry["jaUrl"] = ja_entry["url"]
             entry["jaDurationSec"] = ja_entry["durationSec"]
         merged_en_vo[cid] = entry
 
+    zh_total_bytes = sum(v.get("bytes", 0) for v in zh_vo.values())
+    zh_manifest = {
+        "version": 6,
+        "lang": "zh",
+        "persona": "Red Queen Studio Broadcast",
+        "bpm": BPM,
+        "beatSec": round(BEAT_SEC, 6),
+        "barSec": round(BAR_SEC, 6),
+        "voiceovers": zh_vo,
+        "totalBytes": zh_total_bytes,
+        "totalMB": round(zh_total_bytes / (1024 * 1024), 3),
+    }
+    zh_manifest_path.write_text(json.dumps(zh_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     ja_total_bytes = sum(v.get("bytes", 0) for v in ja_vo.values())
     ja_manifest = {
-        "version": 5,
+        "version": 6,
         "lang": "ja",
+        "persona": "EVA NERV Operator",
         "bpm": BPM,
         "beatSec": round(BEAT_SEC, 6),
         "barSec": round(BAR_SEC, 6),
@@ -1383,30 +1660,33 @@ def main() -> None:
 
     en_total_bytes = bgm_meta.get("bytes", 0) + sum(v.get("bytes", 0) for v in merged_en_vo.values())
     en_manifest = {
-        "version": 5,
+        "version": 6,
         "lang": "en",
+        "persona": "Red Queen Studio Broadcast",
         "bpm": BPM,
         "beatSec": round(BEAT_SEC, 6),
         "barSec": round(BAR_SEC, 6),
         "bgm": bgm_meta,
+        "zhManifestUrl": "/tour/zh/manifest.json",
         "jaManifestUrl": "/tour/ja/manifest.json",
         "voiceovers": merged_en_vo,
         "totalBytes": en_total_bytes,
         "totalMB": round(en_total_bytes / (1024 * 1024), 3),
-        "combinedTotalMB": round((en_total_bytes + ja_total_bytes) / (1024 * 1024), 3),
+        "combinedTotalMB": round((en_total_bytes + zh_total_bytes + ja_total_bytes) / (1024 * 1024), 3),
     }
     en_manifest_path.write_text(json.dumps(en_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    print("\n[SUMMARY] Dual-Language Measured Durations (EN vs JA):")
+    print("\n[SUMMARY] Tri-Language Measured Durations (ZH vs EN vs JA):")
     for clip in VO_CLIPS:
         cid = clip["id"]
+        d_zh = zh_vo.get(cid, {}).get("durationSec", 0.0)
         d_en = merged_en_vo.get(cid, {}).get("durationSec", 0.0)
         d_ja = ja_vo.get(cid, {}).get("durationSec", 0.0)
-        print(f"  {cid:<7} | EN={d_en:6.3f}s | JA={d_ja:6.3f}s | MAX={max(d_en, d_ja):6.3f}s | diff={d_ja - d_en:+6.3f}s")
+        print(f"  {cid:<7} | ZH={d_zh:6.3f}s | EN={d_en:6.3f}s | JA={d_ja:6.3f}s | MAX={max(d_zh, d_en, d_ja):6.3f}s")
 
     print(
-        f"[DONE] Wrote {en_manifest_path.relative_to(ROOT)} & {ja_manifest_path.relative_to(ROOT)} "
-        f"(EN+BGM: {en_manifest['totalMB']:.2f} MB, JA: {ja_manifest['totalMB']:.2f} MB, Total: {en_manifest['combinedTotalMB']:.2f} MB)"
+        f"[DONE] Wrote {zh_manifest_path.relative_to(ROOT)}, {en_manifest_path.relative_to(ROOT)} & {ja_manifest_path.relative_to(ROOT)} "
+        f"(ZH: {zh_manifest['totalMB']:.2f} MB, EN+BGM: {en_manifest['totalMB']:.2f} MB, JA: {ja_manifest['totalMB']:.2f} MB, Total: {en_manifest['combinedTotalMB']:.2f} MB)"
     )
 
 
