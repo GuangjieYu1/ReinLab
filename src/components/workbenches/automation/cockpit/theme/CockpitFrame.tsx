@@ -425,6 +425,15 @@ export function paletteToCssVars(
     '--ck-select-glow': dark
       ? `0 0 0 2px ${withAlpha(p.accent, 0.42)}, 0 0 22px ${withAlpha(p.accent, 0.24)}`
       : `0 0 0 2px ${withAlpha(p.accent, 0.32)}, 0 6px 18px ${withAlpha(p.accent, 0.15)}`,
+    '--ck-macro-bezel': dark ? withAlpha(p.accent, 0.52) : withAlpha(p.inkPrimary, 0.38),
+    '--ck-macro-header-bg': dark ? withAlpha(p.accent, 0.095) : withAlpha(p.inkPrimary, 0.055),
+    '--ck-enclosure-border': withAlpha(p.accent, 0.48),
+    '--ck-enclosure-bg': withAlpha(p.accent, dark ? 0.05 : 0.042),
+    '--ck-enclosure-label': p.accent,
+    '--ck-minimap-bg': dark
+      ? withAlpha(blendRgb(p.bgCanvas, p.bgSurface, 0.4), 0.92)
+      : withAlpha(p.bgPanelStrong, 0.95),
+    '--ck-minimap-viewport': withAlpha(p.accent, 0.24),
   } as CSSProperties;
 }
 

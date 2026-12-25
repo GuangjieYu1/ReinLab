@@ -78,6 +78,7 @@ interface BakedPipe {
   toNodeId: string;
   toNodeIndex: number;
   track: HydroTrackKind;
+  isMacroArtery: boolean;
   lutXY: Float32Array;
   lutAngle: Float32Array;
   totalLength: number;
@@ -354,6 +355,7 @@ export class HydroCanvasEngine {
 
     this.logicalWidth = layout.viewport?.width ?? layout.width ?? this.cssWidth;
     this.logicalHeight = layout.viewport?.height ?? layout.height ?? this.cssHeight;
+    this.syncCanvasBackingSize();
 
     const rawNodes: readonly HydroNodeBoxInput[] = Array.isArray(layout.nodes)
       ? layout.nodes
@@ -397,6 +399,9 @@ export class HydroCanvasEngine {
       const toNodeId = p.to ?? p.target ?? '';
       const edgeId = p.edgeId ?? p.id ?? `${fromNodeId}->${toNodeId}#${i}`;
       const track = normalizeTrack(p.track ?? p.kind);
+      const isMacroArtery =
+        edgeId.startsWith('edge:macro:') ||
+        (fromNodeId.startsWith('macro:') && toNodeId.startsWith('macro:'));
 
       this.pipes.push({
         edgeId,
@@ -404,6 +409,7 @@ export class HydroCanvasEngine {
         toNodeId,
         toNodeIndex: this.nodeIndexById.get(toNodeId) ?? -1,
         track,
+        isMacroArtery,
         lutXY: p.lutXY,
         lutAngle: p.lutAngle,
         totalLength,
@@ -548,9 +554,17 @@ export class HydroCanvasEngine {
 
   private syncCanvasBackingSize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || 1));
-    const h = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || 1));
-    const dpr = typeof window !== 'undefined' ? Math.min(2.5, window.devicePixelRatio || 1) : 1;
+    // Prefer unscaled clientWidth/Height so CSS-transformed L2 micro pan worlds keep exact 1:1 resolution
+    const w = Math.max(
+      1,
+      Math.round(this.canvas.clientWidth || this.logicalWidth || rect.width || 1),
+    );
+    const h = Math.max(
+      1,
+      Math.round(this.canvas.clientHeight || this.logicalHeight || rect.height || 1),
+    );
+    const maxDpr = w * h > 1_600_000 ? 1.5 : 2.25;
+    const dpr = typeof window !== 'undefined' ? Math.min(maxDpr, window.devicePixelRatio || 1) : 1;
 
     if (w !== this.cssWidth || h !== this.cssHeight || dpr !== this.dpr) {
       this.cssWidth = w;
@@ -602,7 +616,9 @@ export class HydroCanvasEngine {
             ? 56
             : pipe.track === 'side_tap'
               ? 28
-              : Math.min(130, Math.max(46, pipe.totalLength * 0.34));
+              : pipe.isMacroArtery
+                ? Math.min(168, Math.max(62, pipe.totalLength * 0.42))
+                : Math.min(130, Math.max(46, pipe.totalLength * 0.34));
 
       const normSpeed = Math.max(0.12, Math.min(1.8, basePxPerSec / pipe.totalLength));
       const normLen = Math.max(0.08, Math.min(0.62, ribbonPx / pipe.totalLength));
@@ -1009,38 +1025,52 @@ export class HydroCanvasEngine {
         ctx.globalAlpha = 0.92 * entityDim;
         ctx.fill();
       } else {
-        // Main / Fork / Merge surgical 3-layer laminar hydro ribbon (sleek for dense 17-node loops)
+        // Main / Fork / Merge surgical 3-layer laminar hydro ribbon (bolder arterial conduit for Macro L0)
+        const isArtery = pipe.isMacroArtery;
         this.strokeLutSegment(ctx, pipe, t0, t1);
 
-        // Layer A: soft restrained outer glow (prevents muddy bleed on parallel tracks)
+        // Layer A: soft restrained outer glow (prevents muddy bleed on dense parallel tracks)
         if (glowAlpha > 0.04) {
           ctx.strokeStyle = trackColor;
-          ctx.lineWidth = isSelectedEntity ? 10.5 : 8.0;
-          ctx.globalAlpha = glowAlpha * (isSelectedEntity ? 0.78 : 0.54) * entityDim;
+          ctx.lineWidth = isArtery
+            ? isSelectedEntity ? 14.0 : 11.5
+            : isSelectedEntity ? 10.5 : 8.0;
+          ctx.globalAlpha =
+            glowAlpha * (isArtery ? 0.72 : isSelectedEntity ? 0.78 : 0.54) * entityDim;
           ctx.stroke();
         }
 
-        // Layer B: crisp saturated laminar fluid body
+        // Layer B: crisp saturated laminar fluid body (5.0px monumental arterial flow on L0 macro)
         ctx.strokeStyle = trackColor;
-        ctx.lineWidth = isSelectedEntity ? 4.4 : 3.4;
-        ctx.globalAlpha = 0.90 * entityDim;
+        ctx.lineWidth = isArtery
+          ? isSelectedEntity ? 5.8 : 5.0
+          : isSelectedEntity ? 4.4 : 3.4;
+        ctx.globalAlpha = (isArtery ? 0.94 : 0.90) * entityDim;
         ctx.stroke();
 
         // Layer C: surgical laminar specular sheen on leading 56%
         const coreT0 = t0 + (t1 - t0) * 0.44;
         this.strokeLutSegment(ctx, pipe, coreT0, t1);
         ctx.strokeStyle = coreColor;
-        ctx.lineWidth = isSelectedEntity ? 1.55 : 1.15;
-        ctx.globalAlpha = 0.88 * entityDim;
+        ctx.lineWidth = isArtery
+          ? isSelectedEntity ? 2.1 : 1.75
+          : isSelectedEntity ? 1.55 : 1.15;
+        ctx.globalAlpha = 0.90 * entityDim;
         ctx.stroke();
 
         // Leading droplet head bead
         if (headT > 0.02 && headT < 0.99) {
           sampleLut(pipe.lutXY, pipe.lutAngle, t1, this.sampleHead);
           ctx.beginPath();
-          ctx.arc(this.sampleHead.x, this.sampleHead.y, isSelectedEntity ? 3.2 : 2.35, 0, TWO_PI);
+          ctx.arc(
+            this.sampleHead.x,
+            this.sampleHead.y,
+            isArtery ? (isSelectedEntity ? 4.0 : 3.2) : (isSelectedEntity ? 3.2 : 2.35),
+            0,
+            TWO_PI,
+          );
           ctx.fillStyle = coreColor;
-          ctx.globalAlpha = 0.95 * entityDim;
+          ctx.globalAlpha = 0.96 * entityDim;
           ctx.fill();
         }
       }

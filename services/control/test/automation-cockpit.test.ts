@@ -6,6 +6,7 @@ import { AVIATION_TEMPLATE_IR } from "../src/automation/templates/aviation-pack"
 import {
   AI_PULSE_TEMPLATE,
   BETTAFISH_RADAR_TEMPLATE,
+  CACHE_AUDIT_MESH_TEMPLATE,
   MODEL_EVAL_ARENA_TEMPLATE,
   OPENSKY_TEMPLATE,
 } from "../src/automation/templates/public-templates";
@@ -1984,5 +1985,105 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     expect(new Set(latSnapshots).size).toBeGreaterThanOrEqual(3);
     expect(waitSnapshots.every((v) => v >= 0)).toBe(true);
     expect(latSnapshots.every((v) => v >= 0)).toBe(true);
+  });
+
+  it("compiles 34-node cache-audit-mesh (30 backbone + 4 taps) into 6 semantic subsystems S01..S06, isolates private orders, streams live ticks, and auto-partitions all >=6-node flows", async () => {
+    clearCockpitLiveSessions();
+    const ir = CACHE_AUDIT_MESH_TEMPLATE.ir;
+    expect(ir.nodes.length).toBe(30);
+    expect(ir.taps.length).toBe(4);
+    expect(ir.nodes.length + ir.taps.length).toBe(34);
+    expect(() => compileForExecution(ir)).not.toThrow();
+    expect((await validateCandidateForExecution(ir)).ok).toBe(true);
+
+    const profiled = await profileFlowExecution({
+      ir,
+      asOf: "2026-12-26T02:10:00.000Z",
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({
+      ir,
+      profile: profiled.profile,
+      options: { title: CACHE_AUDIT_MESH_TEMPLATE.title },
+    });
+    expect(bp.theme.archetype).toBe("wandering");
+    expect(bp.theme.polarity).toBe("dark");
+    expect(bp.theme.density).toBe("war_room");
+    expect(bp.centerpiece.kind).toBe("MULTI_AXIS_TELEMETRY_SCOPE");
+    expect(validateBlueprintClosed(bp, profiled.profile, ir).ok).toBe(true);
+
+    // Exact 6 semantic subsystems S01..S06 covering all 30 backbone nodes + 4 taps
+    expect(bp.subsystems?.length).toBe(6);
+    expect(bp.subsystems!.map((s) => s.id)).toEqual([
+      "sub-ingress",
+      "sub-cache",
+      "sub-queue",
+      "sub-vllm",
+      "sub-inspect",
+      "sub-govern",
+    ]);
+    expect(bp.subsystems!.map((s) => s.code)).toEqual(["S01", "S02", "S03", "S04", "S05", "S06"]);
+    expect(bp.subsystems!.reduce((sum, s) => sum + s.nodeIds.length, 0)).toBe(30);
+    expect(bp.subsystems!.reduce((sum, s) => sum + (s.tapIds?.length ?? 0), 0)).toBe(4);
+
+    // Project frame: 9 active public entities + 1 private order isolated in tapPrivateAudit
+    const frame = projectCockpitFrame({
+      ir,
+      profile: profiled.profile,
+      blueprint: bp,
+      engineResult: profiled.engineResult,
+      asOf: profiled.asOf,
+      runId: profiled.runId,
+    });
+    expect(frame.tickerBadge).toBe("MESH LIVE");
+    expect(frame.entities.length).toBe(9);
+    expect(frame.entities.some((e) => e.status === "critical")).toBe(true);
+    expect(frame.entities.some((e) => e.status === "ok")).toBe(true);
+    expect(frame.nodeFrames["tap:tapPrivateAudit"]?.internals.summary).toBe("私有审计隔离库");
+    expect(frame.nodeFrames["tap:tapPrivateAudit"]?.outRows).toBe(1);
+    expect(frame.nodeFrames["tap:tapIntakeRaw"]?.internals.summary).toBe("未消费流水冷存");
+    expect(frame.nodeFrames["tap:tapColdBucket"]?.internals.summary).toBe("7天低频观察桶");
+    expect(frame.nodeFrames["tap:tapProposalSnap"]?.internals.summary).toBe("建议单归档快照");
+
+    // Live SSE ticks keep all 9 public entities alive while continuously evolving waitMs
+    const session = await createCockpitLiveSession({
+      accountId: "acct-mesh",
+      dossierId: "dossier-mesh-34",
+      title: CACHE_AUDIT_MESH_TEMPLATE.title,
+      ir,
+      flowDigest: hashCanonical(ir),
+      datasets: {},
+      asOf: "2026-12-26T02:10:00.000Z",
+    });
+    const peakScores: number[] = [];
+    for (let tick = 1; tick <= 3; tick += 1) {
+      const res = await advanceCockpitLiveTick(session);
+      expect(res.frame.entities.length).toBe(9);
+      const top = res.frame.entities.find((e) => e.entityKey === "REQ-A-DINING");
+      expect(top?.score).toBeTypeOf("number");
+      peakScores.push(top!.score!);
+    }
+    expect(new Set(peakScores).size).toBeGreaterThanOrEqual(2);
+
+    // Generic subsystem auto-partitioning for other >= 6-node templates
+    for (const tmplIr of [
+      BETTAFISH_RADAR_TEMPLATE.ir,
+      MODEL_EVAL_ARENA_TEMPLATE.ir,
+      AVIATION_TEMPLATE_IR,
+      OPENSKY_TEMPLATE.ir,
+      AI_PULSE_TEMPLATE.ir,
+    ]) {
+      const p = await profileFlowExecution({
+        ir: tmplIr,
+        asOf: "2026-12-26T02:10:00.000Z",
+        allowLiveFetch: false,
+      });
+      const b = compileCockpitBlueprint({ ir: tmplIr, profile: p.profile });
+      expect(b.subsystems?.length).toBeGreaterThanOrEqual(3);
+      expect(b.subsystems!.length).toBeLessThanOrEqual(6);
+      const totalAssigned = b.subsystems!.reduce((sum, s) => sum + s.nodeIds.length, 0);
+      expect(totalAssigned).toBe(tmplIr.nodes.length);
+      expect(validateBlueprintClosed(b, p.profile, tmplIr).ok).toBe(true);
+    }
   });
 });

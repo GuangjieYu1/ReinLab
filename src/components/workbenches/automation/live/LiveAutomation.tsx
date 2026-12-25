@@ -1122,6 +1122,10 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                   <b>大模型串行多槽评测竞技场</b>
                   <small>12节点 + 2旁路 · 模型A/B/C 串行评测 · 绿PASS/红FAIL实时流</small>
                 </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('cache-audit-mesh')}>
+                  <b>多设备推理 × 分层缓存 × 04 巡检治理（34节点）</b>
+                  <small>30主干 + 4旁路 · 6 子系统分层语义缩放 · Redis 缓存 / 老化排队 / 治理闭环</small>
+                </button>
               </div>
             )}
           </div>

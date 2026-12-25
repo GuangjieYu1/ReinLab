@@ -10,9 +10,35 @@ import type { AutomationCockpit } from '../../../../../../packages/contracts/src
 
 export type CockpitClockMode = 'live' | 'replay';
 export type CockpitLod = 'overview' | 'xray' | 'internals';
+export type SemanticZoomTier = 'L0_MACRO' | 'L1_FOCUS' | 'L2_MICRO';
 export type LiveStreamStatus = 'idle' | 'connecting' | 'live' | 'paused' | 'replay' | 'error';
 export type NodeSelectionOrigin = 'single' | 'marquee' | null;
 export type StageInteractionTool = 'pointer' | 'marquee';
+
+export interface SemanticZoomSnapshot {
+  zoomTier: SemanticZoomTier;
+  expandedSubsystemIds: readonly string[];
+}
+
+export interface MicroCameraState {
+  panX: number;
+  panY: number;
+  scale: number;
+}
+
+export interface MicroCameraBounds {
+  minPanX: number;
+  maxPanX: number;
+  minPanY: number;
+  maxPanY: number;
+}
+
+export interface SemanticWheelGestureInput {
+  deltaY: number;
+  ctrlKey: boolean;
+  hoveredSubsystemId?: string | null;
+  fallbackSubsystemId?: string | null;
+}
 
 export const HISTORY_RING_CAPACITY = 60;
 export const MAX_POPUP_SLOTS = 3;
@@ -96,6 +122,13 @@ export interface CanvasRenderStats {
 type Listener = () => void;
 type HydroListener = (signal: HydroConductorSignal) => void;
 type ExciteListener = (ev: NodeExciteEvent) => void;
+type MicroCameraListener = (camera: MicroCameraState) => void;
+
+const WHEEL_TIER_THRESHOLD = 90;
+const PINCH_TIER_THRESHOLD = 32;
+const TIER_SWITCH_COOLDOWN_MS = 280;
+const MICRO_SCALE_MIN = 0.5;
+const MICRO_SCALE_MAX = 1.6;
 
 const ALERT_SIGNAL_RE =
   /sentinel|breach|alert|critical|anomaly|drop|warn|escalat|越限|告警|异常|预警|旁路|丢弃|裁剪/i;
@@ -184,6 +217,17 @@ export class XRayConductor {
   private selectionOrigin: NodeSelectionOrigin = null;
   private interactionTool: StageInteractionTool = 'pointer';
 
+  // Hierarchical Semantic Zoom (L0 Macro <-> L1 Focus <-> L2 Micro) & 2D Pan Camera
+  private zoomTier: SemanticZoomTier = 'L2_MICRO';
+  private expandedSubsystemIds: string[] = [];
+  private lastFocusedSubsystemId: string | null = null;
+  private zoomEnergy = 0;
+  private lastTierSwitchAt = 0;
+  private flowNodeCount = 0;
+  private configuredFlowDigest: string | null = null;
+  private microCamera: MicroCameraState = { panX: 0, panY: 0, scale: 1 };
+  private microCameraBounds: MicroCameraBounds | null = null;
+
   // Live SSE stream state & event-driven anomaly/warning pop-up feed
   private streamStatus: LiveStreamStatus = 'idle';
   private tickSeq = 0;
@@ -201,17 +245,25 @@ export class XRayConductor {
   private readonly popupListeners = new Set<Listener>();
   private readonly selectedNodesListeners = new Set<Listener>();
   private readonly interactionToolListeners = new Set<Listener>();
+  private readonly semanticZoomListeners = new Set<Listener>();
+  private readonly microCameraStoreListeners = new Set<Listener>();
   private readonly nodeListeners = new Map<string, Set<Listener>>();
 
-  // Non-React imperative listeners (Canvas 2D Hydro Kernel, DOM excitation pulses)
+  // Non-React imperative listeners (Canvas 2D Hydro Kernel, DOM excitation pulses, 60fps pan camera)
   private readonly hydroListeners = new Set<HydroListener>();
   private readonly exciteListeners = new Set<ExciteListener>();
+  private readonly imperativeCameraListeners = new Set<MicroCameraListener>();
 
   // Cached referentially stable snapshots for useSyncExternalStore
   private clockSnapshot: ClockStateSnapshot;
   private liveStreamSnapshot: LiveStreamStateSnapshot;
   private popupFeedSnapshot: PopupFeedSnapshot;
   private selectedNodesSnapshot: SelectedNodesSnapshot = { nodeIds: [], origin: null };
+  private semanticZoomSnapshot: SemanticZoomSnapshot = {
+    zoomTier: 'L2_MICRO',
+    expandedSubsystemIds: [],
+  };
+  private microCameraSnapshot: MicroCameraState = { panX: 0, panY: 0, scale: 1 };
   private readonly nodeSnapshots = new Map<string, NodeXRaySnapshot>();
 
   // Steady-state Canvas React render telemetry (must remain 0 renders/sec at steady state)
@@ -290,6 +342,14 @@ export class XRayConductor {
 
   public getZoomScale(): number {
     return this.zoomScale;
+  }
+
+  public getSemanticZoom(): SemanticZoomSnapshot {
+    return this.semanticZoomSnapshot;
+  }
+
+  public getMicroCamera(): MicroCameraState {
+    return this.microCameraSnapshot;
   }
 
   public getNodeXRay(nodeId: string): NodeXRaySnapshot {
@@ -548,9 +608,16 @@ export class XRayConductor {
     this.hoveredNodeId = null;
     this.streamStatus = 'idle';
     this.tickSeq = 0;
+    this.configuredFlowDigest = null;
+    this.flowNodeCount = 0;
+    this.lastFocusedSubsystemId = null;
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt = 0;
     this.resetPopupsInternal();
     this.applySelectedNodesInternal([], null, false);
     this.setInteractionTool('pointer');
+    this.applySemanticZoomInternal('L2_MICRO', []);
+    this.resetMicroCamera();
     this.refreshClockSnapshotAndNotify();
     this.refreshLiveStreamSnapshotAndNotify();
     this.refreshAllNodeSnapshotsAndNotify();
@@ -558,6 +625,232 @@ export class XRayConductor {
     this.emitListeners(this.hoverListeners);
     this.emitListeners(this.frameListeners);
     this.emitHydro();
+  }
+
+  // ── Hierarchical Semantic Zoom & 2D Micro Camera Controls ───────────────
+
+  /**
+   * Configures smart default zoom tier for a loaded flow:
+   * - Mega flows (>= 20 nodes): defaults to `L0_MACRO` (6-subsystem overview)
+   * - Standard flows (<= 19 nodes): defaults to `L2_MICRO` (unfolded X-Ray view)
+   * Pass `flowDigest` so repeated live SSE frames on the same flow never override user zoom.
+   */
+  public configureDefaultZoomForFlow(
+    nodeCount: number,
+    defaultSubsystemId?: string | null,
+    flowDigest?: string | null,
+  ): SemanticZoomTier {
+    if (flowDigest && this.configuredFlowDigest === flowDigest) {
+      return this.zoomTier;
+    }
+    this.configuredFlowDigest = flowDigest ?? null;
+    this.flowNodeCount = Math.max(0, Math.floor(nodeCount));
+    this.lastFocusedSubsystemId = defaultSubsystemId ?? null;
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt = 0;
+
+    const targetTier: SemanticZoomTier = this.flowNodeCount >= 20 ? 'L0_MACRO' : 'L2_MICRO';
+    this.applySemanticZoomInternal(targetTier, []);
+    this.syncLodInternal(targetTier === 'L0_MACRO' ? 'overview' : 'xray');
+    this.resetMicroCamera();
+    return this.zoomTier;
+  }
+
+  /**
+   * Handles Mouse Wheel + Mac Trackpad Pinch gestures with strict polarity & hysteresis:
+   * - Trackpad Pinch (`ctrlKey === true`): `deltaY < 0` (spread) => EXPAND (+1); `deltaY > 0` (pinch) => MERGE (-1)
+   * - Mouse Wheel (`ctrlKey === false`): `deltaY > 0` (scroll DOWN) => EXPAND (+1); `deltaY < 0` (scroll UP) => MERGE (-1)
+   */
+  public applySemanticWheelGesture(input: SemanticWheelGestureInput): SemanticZoomTier {
+    if (!Number.isFinite(input.deltaY) || input.deltaY === 0) {
+      return this.zoomTier;
+    }
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastTierSwitchAt < TIER_SWITCH_COOLDOWN_MS) {
+      this.zoomEnergy = 0;
+      return this.zoomTier;
+    }
+
+    // Positive signedDelta => EXPAND toward L2_MICRO; Negative => MERGE toward L0_MACRO
+    const signedDelta = input.ctrlKey ? -input.deltaY : input.deltaY;
+    const threshold = input.ctrlKey ? PINCH_TIER_THRESHOLD : WHEEL_TIER_THRESHOLD;
+
+    // Reset accumulator immediately when user reverses direction
+    if (this.zoomEnergy !== 0 && Math.sign(this.zoomEnergy) !== Math.sign(signedDelta)) {
+      this.zoomEnergy = 0;
+    }
+    this.zoomEnergy += signedDelta;
+
+    if (Math.abs(this.zoomEnergy) < threshold) {
+      return this.zoomTier;
+    }
+
+    const direction: 1 | -1 = this.zoomEnergy > 0 ? 1 : -1;
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt = now;
+
+    if (direction === 1) {
+      // EXPAND toward Micro
+      if (this.zoomTier === 'L0_MACRO') {
+        const focusId =
+          input.hoveredSubsystemId ||
+          input.fallbackSubsystemId ||
+          this.lastFocusedSubsystemId ||
+          null;
+        if (focusId) this.lastFocusedSubsystemId = focusId;
+        this.applySemanticZoomInternal('L1_FOCUS', focusId ? [focusId] : []);
+        this.syncLodInternal('xray');
+        return this.zoomTier;
+      }
+      if (this.zoomTier === 'L1_FOCUS') {
+        // Mouse wheel down while hovering a DIFFERENT collapsed subsystem drills into that subsystem
+        if (
+          !input.ctrlKey &&
+          input.hoveredSubsystemId &&
+          !this.expandedSubsystemIds.includes(input.hoveredSubsystemId)
+        ) {
+          this.lastFocusedSubsystemId = input.hoveredSubsystemId;
+          this.applySemanticZoomInternal('L1_FOCUS', [input.hoveredSubsystemId]);
+          this.syncLodInternal('xray');
+          return this.zoomTier;
+        }
+        // Otherwise expand into full L2_MICRO
+        this.applySemanticZoomInternal('L2_MICRO', this.expandedSubsystemIds);
+        this.syncLodInternal('internals');
+        return this.zoomTier;
+      }
+      // Already at L2_MICRO: ensure internals LOD if large flow
+      if (this.flowNodeCount >= 18 && this.lod !== 'internals') {
+        this.syncLodInternal('internals');
+      }
+      return this.zoomTier;
+    }
+
+    // MERGE toward Macro (direction === -1)
+    if (this.zoomTier === 'L2_MICRO') {
+      const focusId =
+        input.hoveredSubsystemId ||
+        this.lastFocusedSubsystemId ||
+        this.expandedSubsystemIds[0] ||
+        input.fallbackSubsystemId ||
+        null;
+      if (focusId) this.lastFocusedSubsystemId = focusId;
+      this.applySemanticZoomInternal('L1_FOCUS', focusId ? [focusId] : []);
+      this.syncLodInternal('xray');
+      return this.zoomTier;
+    }
+    if (this.zoomTier === 'L1_FOCUS') {
+      this.applySemanticZoomInternal('L0_MACRO', []);
+      this.syncLodInternal('overview');
+      return this.zoomTier;
+    }
+    return this.zoomTier;
+  }
+
+  public setZoomTier(
+    tier: SemanticZoomTier,
+    focusSubsystemId?: string | null,
+  ): void {
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    if (tier === 'L0_MACRO') {
+      this.applySemanticZoomInternal('L0_MACRO', []);
+      this.syncLodInternal('overview');
+      return;
+    }
+    if (tier === 'L1_FOCUS') {
+      const target =
+        focusSubsystemId ??
+        this.expandedSubsystemIds[0] ??
+        this.lastFocusedSubsystemId ??
+        null;
+      if (target) this.lastFocusedSubsystemId = target;
+      this.applySemanticZoomInternal('L1_FOCUS', target ? [target] : []);
+      this.syncLodInternal('xray');
+      return;
+    }
+    // L2_MICRO
+    if (focusSubsystemId) this.lastFocusedSubsystemId = focusSubsystemId;
+    this.applySemanticZoomInternal('L2_MICRO', this.expandedSubsystemIds);
+    this.syncLodInternal('internals');
+  }
+
+  public expandSubsystem(subsystemId: string): void {
+    const id = subsystemId.trim();
+    if (!id) return;
+    this.lastFocusedSubsystemId = id;
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.applySemanticZoomInternal('L1_FOCUS', [id]);
+    this.syncLodInternal('xray');
+  }
+
+  public collapseSubsystem(subsystemId: string): void {
+    const remaining = this.expandedSubsystemIds.filter((id) => id !== subsystemId);
+    this.zoomEnergy = 0;
+    this.lastTierSwitchAt =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (remaining.length === 0) {
+      this.applySemanticZoomInternal('L0_MACRO', []);
+      this.syncLodInternal('overview');
+    } else {
+      this.applySemanticZoomInternal('L1_FOCUS', remaining);
+    }
+  }
+
+  public collapseAllToMacro(): void {
+    this.setZoomTier('L0_MACRO');
+    this.resetMicroCamera();
+  }
+
+  public setMicroCameraBounds(bounds: MicroCameraBounds | null): void {
+    this.microCameraBounds = bounds;
+    if (bounds) {
+      this.setMicroCamera(this.microCamera.panX, this.microCamera.panY, this.microCamera.scale);
+    }
+  }
+
+  public setMicroCamera(panX: number, panY: number, scale?: number): void {
+    const nextScale = Number.isFinite(scale)
+      ? Math.max(MICRO_SCALE_MIN, Math.min(MICRO_SCALE_MAX, scale as number))
+      : this.microCamera.scale;
+    let nx = Number.isFinite(panX) ? panX : this.microCamera.panX;
+    let ny = Number.isFinite(panY) ? panY : this.microCamera.panY;
+
+    if (this.microCameraBounds) {
+      const b = this.microCameraBounds;
+      nx = Math.max(b.minPanX, Math.min(b.maxPanX, nx));
+      ny = Math.max(b.minPanY, Math.min(b.maxPanY, ny));
+    }
+
+    if (
+      Math.abs(nx - this.microCamera.panX) < 0.05 &&
+      Math.abs(ny - this.microCamera.panY) < 0.05 &&
+      Math.abs(nextScale - this.microCamera.scale) < 0.001
+    ) {
+      return;
+    }
+
+    this.microCamera = { panX: nx, panY: ny, scale: nextScale };
+    this.microCameraSnapshot = { panX: nx, panY: ny, scale: nextScale };
+
+    // Notify imperative 60fps transform listeners first (0 React re-renders during drag-pan!)
+    for (const cb of this.imperativeCameraListeners) {
+      cb(this.microCameraSnapshot);
+    }
+    this.emitListeners(this.microCameraStoreListeners);
+  }
+
+  public panMicroCameraBy(dx: number, dy: number): void {
+    this.setMicroCamera(this.microCamera.panX + dx, this.microCamera.panY + dy);
+  }
+
+  public resetMicroCamera(panX = 0, panY = 0, scale = 1): void {
+    this.setMicroCamera(panX, panY, scale);
   }
 
   public selectSingleNode(nodeId: string, additive = false): void {
@@ -778,6 +1071,31 @@ export class XRayConductor {
     };
   };
 
+  public subscribeSemanticZoom = (listener: Listener): (() => void) => {
+    this.semanticZoomListeners.add(listener);
+    return () => {
+      this.semanticZoomListeners.delete(listener);
+    };
+  };
+
+  public subscribeMicroCameraStore = (listener: Listener): (() => void) => {
+    this.microCameraStoreListeners.add(listener);
+    return () => {
+      this.microCameraStoreListeners.delete(listener);
+    };
+  };
+
+  /**
+   * Imperative 60fps camera subscription for zero-React-render CSS `translate3d` panning.
+   */
+  public subscribeMicroCamera = (listener: MicroCameraListener): (() => void) => {
+    this.imperativeCameraListeners.add(listener);
+    listener(this.microCameraSnapshot);
+    return () => {
+      this.imperativeCameraListeners.delete(listener);
+    };
+  };
+
   public subscribeNode = (nodeId: string, listener: Listener): (() => void) => {
     let set = this.nodeListeners.get(nodeId);
     if (!set) {
@@ -943,6 +1261,34 @@ export class XRayConductor {
     }
     this.liveStreamSnapshot = next;
     this.emitListeners(this.liveStreamListeners);
+  }
+
+  private applySemanticZoomInternal(
+    nextTier: SemanticZoomTier,
+    nextExpanded: readonly string[],
+  ): void {
+    const sameTier = this.zoomTier === nextTier;
+    const sameExpanded =
+      this.expandedSubsystemIds.length === nextExpanded.length &&
+      this.expandedSubsystemIds.every((id, idx) => id === nextExpanded[idx]);
+    if (sameTier && sameExpanded) return;
+
+    this.zoomTier = nextTier;
+    this.expandedSubsystemIds = [...nextExpanded];
+    this.semanticZoomSnapshot = {
+      zoomTier: nextTier,
+      expandedSubsystemIds: [...nextExpanded],
+    };
+    this.emitListeners(this.semanticZoomListeners);
+  }
+
+  private syncLodInternal(nextLod: CockpitLod): void {
+    this.zoomScale = defaultZoomForLod(nextLod);
+    if (this.lod === nextLod) return;
+    this.lod = nextLod;
+    this.emitListeners(this.lodListeners);
+    this.refreshAllNodeSnapshotsAndNotify();
+    this.emitHydro();
   }
 
   private applySelectedNodesInternal(
@@ -1148,6 +1494,24 @@ export function useInteractionTool(explicit?: XRayConductor): StageInteractionTo
     conductor.subscribeInteractionTool,
     () => conductor.getInteractionTool(),
     () => conductor.getInteractionTool(),
+  );
+}
+
+export function useSemanticZoom(explicit?: XRayConductor): SemanticZoomSnapshot {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribeSemanticZoom,
+    () => conductor.getSemanticZoom(),
+    () => conductor.getSemanticZoom(),
+  );
+}
+
+export function useMicroCamera(explicit?: XRayConductor): MicroCameraState {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribeMicroCameraStore,
+    () => conductor.getMicroCamera(),
+    () => conductor.getMicroCamera(),
   );
 }
 

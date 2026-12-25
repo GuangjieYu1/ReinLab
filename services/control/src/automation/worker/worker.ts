@@ -64,7 +64,12 @@ import {
   type PublicFetchLike,
   type PublicFetchStatus,
 } from "../connectors/public-feeds";
-import { publicTemplateBySlug, isPublicTemplateSlug } from "../templates/public-templates";
+import {
+  buildInitialCacheAuditMeshRecords,
+  CACHE_AUDIT_MESH_DATASET,
+  isPublicTemplateSlug,
+  publicTemplateBySlug,
+} from "../templates/public-templates";
 import { buildInitialEvalArenaRecords, EVAL_ARENA_DATASET } from "../cockpit/eval-runner";
 import { profileFlowExecution } from "../cockpit/profiler";
 import { compileCockpitBlueprint } from "../cockpit/compiler";
@@ -1684,15 +1689,20 @@ async function handlePublicTemplateEnsure(
     }
   } else {
     preparedPublic = await preparePublicSources(ctx, accountId, def.ir, cas);
-    if (slug === "model-eval-arena") {
-      const initialEvalRows = buildInitialEvalArenaRecords(ensured.asOf, 1);
-      preparedPublic.datasets[EVAL_ARENA_DATASET] = initialEvalRows;
+    if (slug === "model-eval-arena" || slug === "cache-audit-mesh") {
+      const initialSeedRows =
+        slug === "cache-audit-mesh"
+          ? buildInitialCacheAuditMeshRecords(ensured.asOf, 1)
+          : buildInitialEvalArenaRecords(ensured.asOf, 1);
+      const seedDs =
+        slug === "cache-audit-mesh" ? CACHE_AUDIT_MESH_DATASET : EVAL_ARENA_DATASET;
+      preparedPublic.datasets[seedDs] = initialSeedRows;
       await ctx.db.withAccount(accountId, async (client) => {
         await insertTimeseriesRows(
           client,
           accountId,
           dossierId,
-          initialEvalRows.map((r) => ({
+          initialSeedRows.map((r) => ({
             dataset: r.dataset,
             sourceKey: r.sourceKey,
             revision: r.revision,

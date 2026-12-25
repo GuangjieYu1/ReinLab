@@ -7,6 +7,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Automation, AutomationCockpit } from "@reinlab/contracts";
 import { hashCanonical } from "../common";
+import { compileForExecution, laneOf } from "../ir/compiler";
 import { defaultThemeForArchetype, derivePalette } from "./color-engine";
 import { assertBlueprintClosed } from "./closed-schema";
 
@@ -911,6 +912,272 @@ export function isEvalArenaFlow(ir: Automation.FlowIR): boolean {
   );
 }
 
+export function isCacheAuditMeshFlow(ir: Automation.FlowIR): boolean {
+  return ir.nodes.some(
+    (n) =>
+      n.id === "deviceGateway" ||
+      (n.kind === "source_table" && n.config.dataset === "haibo_cache_mesh"),
+  );
+}
+
+const LANE_SUBSYSTEM_TITLES: Record<string, string> = {
+  ingest: "接入采集",
+  clean: "清洗分流",
+  analyze: "特征研判",
+  aggregate: "聚合归因",
+  alert: "规则告警",
+};
+
+/**
+ * Deterministically partitions ANY FlowIR with >= 6 nodes into 3–6 semantic subsystems
+ * for pure-frontend Hierarchical Semantic Zoom (L0 Macro <-> L1 Focus <-> L2 Micro).
+ */
+export function buildBlueprintSubsystems(
+  ir: Automation.FlowIR,
+  _profile: AutomationCockpit.DryRunProfile,
+): AutomationCockpit.BlueprintSubsystem[] | undefined {
+  if (ir.nodes.length < 6) return undefined;
+
+  const nodeIdSet = new Set(ir.nodes.map((n) => n.id));
+  const tapsByNode = new Map<string, string[]>();
+  for (const tap of ir.taps) {
+    const list = tapsByNode.get(tap.nodeId) ?? [];
+    list.push(tap.id);
+    tapsByNode.set(tap.nodeId, list);
+  }
+  const collectTaps = (ids: string[]): string[] => {
+    const out: string[] = [];
+    for (const id of ids) {
+      for (const tid of tapsByNode.get(id) ?? []) out.push(tid);
+    }
+    return out;
+  };
+
+  // Exact 6-subsystem semantic blueprint for the 34-node Cache Audit Mesh benchmark
+  if (isCacheAuditMeshFlow(ir)) {
+    const meshGroups: Array<{
+      id: string;
+      code: string;
+      title: string;
+      description: string;
+      nodeIds: string[];
+    }> = [
+      {
+        id: "sub-ingress",
+        code: "S01",
+        title: "多端接入与安全隔离",
+        description: "微信H5/扫码/Web多端接入、私有NO_CACHE闸门与问法归一",
+        nodeIds: [
+          "deviceGateway",
+          "privateSafetyGate",
+          "sessionIsolate",
+          "sseWaitStart",
+          "queryNormalize",
+        ],
+      },
+      {
+        id: "sub-cache",
+        code: "S02",
+        title: "Redis 分层公共缓存",
+        description: "知识库版本命名空间、L1精确/L2同义命中与30ms秒回",
+        nodeIds: [
+          "kbNamespaceBind",
+          "redisL1Lookup",
+          "redisL2Synonym",
+          "cacheFastReply",
+          "cacheHitStats",
+        ],
+      },
+      {
+        id: "sub-queue",
+        code: "S03",
+        title: "老化排队与并发合并",
+        description: "Singleflight并发合并、P2队列、0.5s老化巡视与>=4s提权P0",
+        nodeIds: [
+          "missQueueEntry",
+          "singleflightMerge",
+          "priorityP2Queue",
+          "agingPatrol",
+          "p0Escalation",
+        ],
+      },
+      {
+        id: "sub-vllm",
+        code: "S04",
+        title: "vLLM 推理与工具链",
+        description: "GPU推理派发、知识库/地图只读工具、流式生成与UNCONSUMED落池",
+        nodeIds: [
+          "vllmSlotAssign",
+          "kbMapToolCall",
+          "vllmStreamInfer",
+          "replyDesensitize",
+          "intakeAsyncPool",
+        ],
+      },
+      {
+        id: "sub-inspect",
+        code: "S05",
+        title: "04 巡检聚类与消费",
+        description: "三条件水位触发、SCANNING认领、AI语义聚类核验与CONSUMED确认",
+        nodeIds: [
+          "waterlineTrigger",
+          "batchClaimScan",
+          "aiSemanticCluster",
+          "kbOriginVerify",
+          "consumeAckDone",
+        ],
+      },
+      {
+        id: "sub-govern",
+        code: "S06",
+        title: "治理回写与版本闭环",
+        description: "建议单收益排序、04人工批准、Redis回写与红线告警闭环",
+        nodeIds: [
+          "proposalRanker",
+          "opsApprovalGate",
+          "redisWriteback",
+          "agingHotAlertRule",
+          "governAlertSink",
+        ],
+      },
+    ];
+    const assigned = new Set<string>();
+    const result: AutomationCockpit.BlueprintSubsystem[] = [];
+    meshGroups.forEach((g, idx) => {
+      const present = g.nodeIds.filter((id) => nodeIdSet.has(id));
+      if (!present.length) return;
+      present.forEach((id) => assigned.add(id));
+      const taps = collectTaps(present);
+      result.push({
+        id: g.id,
+        code: g.code,
+        title: g.title,
+        description: g.description,
+        order: idx + 1,
+        nodeIds: present,
+        ...(taps.length ? { tapIds: taps } : {}),
+      });
+    });
+    // Include any user-added extra nodes cleanly into the last subsystem so every node belongs to a subsystem
+    const leftover = ir.nodes.map((n) => n.id).filter((id) => !assigned.has(id));
+    if (leftover.length && result.length > 0) {
+      const last = result[result.length - 1]!;
+      last.nodeIds = [...last.nodeIds, ...leftover];
+      const extraTaps = collectTaps(leftover);
+      if (extraTaps.length) {
+        last.tapIds = [...new Set([...(last.tapIds ?? []), ...extraTaps])];
+      }
+    }
+    return result.length ? result : undefined;
+  }
+
+  // Generic topological lane-based partitioning for EVERY FlowIR with >= 6 nodes
+  let topoOrder: string[];
+  try {
+    topoOrder = compileForExecution(ir);
+  } catch {
+    topoOrder = ir.nodes.map((n) => n.id);
+  }
+  const nodeById = new Map(ir.nodes.map((n) => [n.id, n]));
+  const orderedNodes = topoOrder
+    .map((id) => nodeById.get(id))
+    .filter((n): n is Automation.NodeSpec => Boolean(n));
+
+  type RawBucket = { lane: string; title: string; nodeIds: string[] };
+  const laneBuckets: RawBucket[] = [];
+  for (const node of orderedNodes) {
+    const lane = laneOf(node.kind);
+    const last = laneBuckets[laneBuckets.length - 1];
+    if (last && last.lane === lane) {
+      last.nodeIds.push(node.id);
+    } else {
+      laneBuckets.push({
+        lane,
+        title: LANE_SUBSYSTEM_TITLES[lane] ?? "数据流水",
+        nodeIds: [node.id],
+      });
+    }
+  }
+
+  // Split overly large single-lane buckets (e.g. long 8+ derive chain) into balanced <= 5-node subsystems
+  const balanced: RawBucket[] = [];
+  for (const b of laneBuckets) {
+    if (b.nodeIds.length <= 6) {
+      balanced.push(b);
+      continue;
+    }
+    const chunkCount = Math.min(4, Math.ceil(b.nodeIds.length / 5));
+    const chunkSize = Math.ceil(b.nodeIds.length / chunkCount);
+    for (let c = 0; c < chunkCount; c += 1) {
+      const slice = b.nodeIds.slice(c * chunkSize, (c + 1) * chunkSize);
+      if (!slice.length) continue;
+      balanced.push({
+        lane: b.lane,
+        title: `${b.title} · 段${c + 1}`,
+        nodeIds: slice,
+      });
+    }
+  }
+
+  // Cap at 6 subsystems by merging smallest adjacent buckets if > 6
+  while (balanced.length > 6) {
+    let bestIdx = 0;
+    let bestCombined = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < balanced.length - 1; i += 1) {
+      const combined = balanced[i]!.nodeIds.length + balanced[i + 1]!.nodeIds.length;
+      if (combined < bestCombined) {
+        bestCombined = combined;
+        bestIdx = i;
+      }
+    }
+    const left = balanced[bestIdx]!;
+    const right = balanced[bestIdx + 1]!;
+    const mergedTitle =
+      left.title === right.title ? left.title : `${left.title.split(" · ")[0]}与${right.title.split(" · ")[0]}`;
+    balanced.splice(bestIdx, 2, {
+      lane: left.lane,
+      title: mergedTitle,
+      nodeIds: [...left.nodeIds, ...right.nodeIds],
+    });
+  }
+
+  // If fewer than 3 buckets on a >= 6 node flow, split the largest bucket so L0 Macro has 3-6 subsystems
+  while (balanced.length < 3 && orderedNodes.length >= 6) {
+    let maxIdx = 0;
+    for (let i = 1; i < balanced.length; i += 1) {
+      if (balanced[i]!.nodeIds.length > balanced[maxIdx]!.nodeIds.length) maxIdx = i;
+    }
+    const target = balanced[maxIdx]!;
+    if (target.nodeIds.length < 3) break;
+    const mid = Math.ceil(target.nodeIds.length / 2);
+    balanced.splice(
+      maxIdx,
+      1,
+      { lane: target.lane, title: `${target.title} · 上游`, nodeIds: target.nodeIds.slice(0, mid) },
+      { lane: target.lane, title: `${target.title} · 下游`, nodeIds: target.nodeIds.slice(mid) },
+    );
+  }
+
+  return balanced.map((b, idx) => {
+    const code = `S${String(idx + 1).padStart(2, "0")}`;
+    const taps = collectTaps(b.nodeIds);
+    const firstTitle = nodeById.get(b.nodeIds[0]!)?.title ?? "";
+    const lastTitle = nodeById.get(b.nodeIds[b.nodeIds.length - 1]!)?.title ?? "";
+    return {
+      id: `sub-${b.lane}-${idx + 1}`,
+      code,
+      title: b.title,
+      description:
+        firstTitle && lastTitle && firstTitle !== lastTitle
+          ? `${firstTitle} → ${lastTitle}`
+          : firstTitle || b.title,
+      order: idx + 1,
+      nodeIds: b.nodeIds,
+      ...(taps.length ? { tapIds: taps } : {}),
+    };
+  });
+}
+
 export function compileCockpitBlueprint(input: {
   ir: Automation.FlowIR;
   profile: AutomationCockpit.DryRunProfile;
@@ -918,14 +1185,22 @@ export function compileCockpitBlueprint(input: {
 }): AutomationCockpit.CockpitBlueprint {
   const { ir, profile, options } = input;
   const evalArena = isEvalArenaFlow(ir);
-  const defaults = evalArena
+  const cacheMesh = isCacheAuditMeshFlow(ir);
+  const defaults = cacheMesh
     ? {
-        archetype: "atc" as AutomationCockpit.ThemeArchetype,
+        archetype: "wandering" as AutomationCockpit.ThemeArchetype,
         centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE" as AutomationCockpit.CenterpieceKind,
         aspectRatio: "wide" as const,
-        subtitle: "串行多模型评测竞技场 · PASS/FAIL 实时观测",
+        subtitle: "多设备推理 × Redis 分层缓存 × 04 巡检治理（34节点）",
       }
-    : domainDefaults(profile.detectedDomainHint);
+    : evalArena
+      ? {
+          archetype: "atc" as AutomationCockpit.ThemeArchetype,
+          centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE" as AutomationCockpit.CenterpieceKind,
+          aspectRatio: "wide" as const,
+          subtitle: "串行多模型评测竞技场 · PASS/FAIL 实时观测",
+        }
+      : domainDefaults(profile.detectedDomainHint);
   const archetype = options?.preferTheme ?? defaults.archetype;
   const themeDefaults = defaultThemeForArchetype(archetype);
   const polarity = options?.polarity ?? themeDefaults.polarity;
@@ -953,6 +1228,7 @@ export function compileCockpitBlueprint(input: {
   );
   const dockSlots = buildDockSlots(ir, profile, primaryNode, keyCol);
   const alertRouting = buildAlertRouting(ir, profile);
+  const subsystems = buildBlueprintSubsystems(ir, profile);
 
   const blueprintId = `bp_${hashCanonical({
     cacheVersion: BLUEPRINT_CACHE_VERSION,
@@ -983,6 +1259,7 @@ export function compileCockpitBlueprint(input: {
     centerpiece,
     dockSlots,
     alertRouting,
+    ...(subsystems ? { subsystems } : {}),
   };
 
   return assertBlueprintClosed(candidate, profile, ir);
@@ -1124,7 +1401,7 @@ export function applyBlueprintPatch(input: {
 
 // ── Lightweight in-memory + optional file cache keyed by (accountId, dossierId, flowDigest, version) ──
 
-const BLUEPRINT_CACHE_VERSION = "v6";
+const BLUEPRINT_CACHE_VERSION = "v7";
 const memoryBlueprintCache = new Map<string, AutomationCockpit.CockpitBlueprint>();
 
 function cacheKey(accountId: string, dossierId: string, flowDigest: string): string {

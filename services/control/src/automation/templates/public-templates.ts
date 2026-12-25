@@ -3,8 +3,14 @@
  */
 import { Automation } from "@reinlab/contracts";
 import { hashCanonical } from "../common";
+import { sourceRecordUid, type DatasetRecord } from "../engine/engine";
 
-export type PublicTemplateSlug = "opensky" | "ai-pulse" | "bettafish-radar" | "model-eval-arena";
+export type PublicTemplateSlug =
+  | "opensky"
+  | "ai-pulse"
+  | "bettafish-radar"
+  | "model-eval-arena"
+  | "cache-audit-mesh";
 
 export type PublicTemplateDefinition = {
   slug: PublicTemplateSlug;
@@ -893,16 +899,832 @@ function buildModelEvalArena(): PublicTemplateDefinition {
   };
 }
 
+export const CACHE_AUDIT_MESH_DATASET = "haibo_cache_mesh";
+
+const CACHE_AUDIT_MESH_FIELDS: Automation.Field[] = [
+  { id: "entityKey", type: "text", nullable: false, role: "entity_id" },
+  { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" },
+  { id: "requestId", type: "text", nullable: false },
+  { id: "device", type: "text", nullable: false },
+  { id: "queryText", type: "text", nullable: false },
+  { id: "label", type: "text", nullable: false },
+  { id: "sublabel", type: "text", nullable: false },
+  { id: "isPrivate", type: "int", nullable: false },
+  { id: "turnIndex", type: "int", nullable: false },
+  { id: "cacheHit", type: "int", nullable: false },
+  { id: "cacheLatencyMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+  { id: "waitMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+  { id: "queueDepth", type: "int", nullable: false, role: "metric" },
+  { id: "unconsumedCount", type: "int", nullable: false, role: "metric" },
+  { id: "clusterHits", type: "int", nullable: false, role: "metric" },
+  { id: "kbVersion", type: "text", nullable: false },
+  { id: "gpuSavedMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+  { id: "raw_evidence", type: "text", nullable: false, role: "raw_evidence" },
+];
+
+export function buildInitialCacheAuditMeshRecords(
+  asOf = new Date().toISOString(),
+  revision = 1,
+): DatasetRecord[] {
+  const baseMs = Date.parse(asOf) || Date.now();
+  const seeds = [
+    {
+      entityKey: "REQ-A-DINING",
+      requestId: "REQ-A-DINING",
+      device: "微信H5·手机A",
+      queryText: "海博馆哪能吃饭",
+      label: "手机A·海博馆哪能吃饭",
+      sublabel: "P0提权·排队4.3s",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 4280,
+      waitMs: 4280,
+      queueDepth: 19,
+      unconsumedCount: 118,
+      clusterHits: 16,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 0,
+    },
+    {
+      entityKey: "REQ-B-FLOOR",
+      requestId: "REQ-B-FLOOR",
+      device: "安卓扫码·手机B",
+      queryText: "餐厅在几楼",
+      label: "手机B·餐厅在几楼",
+      sublabel: "高频聚类·14次/h",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 3820,
+      waitMs: 3820,
+      queueDepth: 15,
+      unconsumedCount: 112,
+      clusterHits: 14,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 420,
+    },
+    {
+      entityKey: "REQ-C-ORDER",
+      requestId: "REQ-C-ORDER",
+      device: "Web终端·电脑C",
+      queryText: "查我的门票私有订单",
+      label: "电脑C·查私有订单",
+      sublabel: "NO_CACHE·私有直通",
+      isPrivate: 1,
+      turnIndex: 2,
+      cacheHit: 0,
+      cacheLatencyMs: 180,
+      waitMs: 180,
+      queueDepth: 1,
+      unconsumedCount: 0,
+      clusterHits: 1,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 0,
+    },
+    {
+      entityKey: "REQ-D-L2HIT",
+      requestId: "REQ-D-L2HIT",
+      device: "微信H5·手机D",
+      queryText: "馆里餐厅在几楼",
+      label: "手机D·馆里餐厅在几楼",
+      sublabel: "L2同义缓存·28ms秒回",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 1,
+      cacheLatencyMs: 28,
+      waitMs: 28,
+      queueDepth: 0,
+      unconsumedCount: 64,
+      clusterHits: 22,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 2850,
+    },
+    {
+      entityKey: "REQ-E-CLOSE",
+      requestId: "REQ-E-CLOSE",
+      device: "安卓扫码·手机E",
+      queryText: "今天临时闭馆吗",
+      label: "手机E·突发闭馆通知",
+      sublabel: "突发热点·Singleflight",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 4650,
+      waitMs: 4650,
+      queueDepth: 24,
+      unconsumedCount: 136,
+      clusterHits: 28,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 0,
+    },
+    {
+      entityKey: "REQ-F-PARK",
+      requestId: "REQ-F-PARK",
+      device: "微信H5·手机F",
+      queryText: "停车场收费标准",
+      label: "手机F·停车场收费标准",
+      sublabel: "P2排队中·3.05s",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 3050,
+      waitMs: 3050,
+      queueDepth: 11,
+      unconsumedCount: 84,
+      clusterHits: 9,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 310,
+    },
+    {
+      entityKey: "REQ-G-WHEEL",
+      requestId: "REQ-G-WHEEL",
+      device: "安卓扫码·手机G",
+      queryText: "轮椅哪里租借",
+      label: "手机G·轮椅哪里租借",
+      sublabel: "7天冷观察桶·低频",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 920,
+      waitMs: 920,
+      queueDepth: 4,
+      unconsumedCount: 42,
+      clusterHits: 2,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 0,
+    },
+    {
+      entityKey: "REQ-H-TICKET",
+      requestId: "REQ-H-TICKET",
+      device: "Web终端·手机H",
+      queryText: "暑期票价改版失效复核",
+      label: "手机H·票价改版失效复核",
+      sublabel: "KB版本失效·待复核",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 3620,
+      waitMs: 3620,
+      queueDepth: 14,
+      unconsumedCount: 105,
+      clusterHits: 12,
+      kbVersion: "kb-v2026.11-stale",
+      gpuSavedMs: 0,
+    },
+    {
+      entityKey: "REQ-I-NURSE",
+      requestId: "REQ-I-NURSE",
+      device: "微信H5·手机I",
+      queryText: "母婴室在几楼",
+      label: "手机I·母婴室位置",
+      sublabel: "L1精确缓存·18ms秒回",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 1,
+      cacheLatencyMs: 18,
+      waitMs: 18,
+      queueDepth: 0,
+      unconsumedCount: 38,
+      clusterHits: 31,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 3120,
+    },
+    {
+      entityKey: "REQ-J-AUDIO",
+      requestId: "REQ-J-AUDIO",
+      device: "安卓扫码·手机J",
+      queryText: "讲解器押金多少",
+      label: "手机J·讲解器押金",
+      sublabel: "待巡检流水·UNCONSUMED",
+      isPrivate: 0,
+      turnIndex: 1,
+      cacheHit: 0,
+      cacheLatencyMs: 1340,
+      waitMs: 1340,
+      queueDepth: 6,
+      unconsumedCount: 72,
+      clusterHits: 5,
+      kbVersion: "kb-v2026.12",
+      gpuSavedMs: 0,
+    },
+  ];
+
+  return seeds.map((row, idx) => {
+    const eventTime = new Date(baseMs - (seeds.length - idx) * 6_000).toISOString();
+    const sourceKey = `seed:${CACHE_AUDIT_MESH_DATASET}:${row.entityKey}`;
+    const payload: Record<string, unknown> = {
+      ...row,
+      raw_evidence: JSON.stringify({
+        req: row.requestId,
+        device: row.device,
+        query: row.queryText,
+        waitMs: row.waitMs,
+        cacheHit: row.cacheHit,
+        isPrivate: row.isPrivate,
+      }),
+    };
+    return {
+      dataset: CACHE_AUDIT_MESH_DATASET,
+      sourceKey,
+      revision,
+      eventTime,
+      availableAt: asOf,
+      entityKey: row.entityKey,
+      metric: "waitMs",
+      value: row.waitMs,
+      unit: "ms",
+      payload,
+      contentHash: hashCanonical({ sourceKey, revision, waitMs: row.waitMs }),
+      uid: sourceRecordUid(CACHE_AUDIT_MESH_DATASET, sourceKey, revision),
+    };
+  });
+}
+
+function cacheAuditMeshIr(): Automation.FlowIR {
+  const backboneIds = [
+    "deviceGateway",
+    "privateSafetyGate",
+    "sessionIsolate",
+    "sseWaitStart",
+    "queryNormalize",
+    "kbNamespaceBind",
+    "redisL1Lookup",
+    "redisL2Synonym",
+    "cacheFastReply",
+    "cacheHitStats",
+    "missQueueEntry",
+    "singleflightMerge",
+    "priorityP2Queue",
+    "agingPatrol",
+    "p0Escalation",
+    "vllmSlotAssign",
+    "kbMapToolCall",
+    "vllmStreamInfer",
+    "replyDesensitize",
+    "intakeAsyncPool",
+    "waterlineTrigger",
+    "batchClaimScan",
+    "aiSemanticCluster",
+    "kbOriginVerify",
+    "consumeAckDone",
+    "proposalRanker",
+    "opsApprovalGate",
+    "redisWriteback",
+    "agingHotAlertRule",
+    "governAlertSink",
+  ];
+  const edges = backboneIds.slice(0, -1).map((from, idx) => ({
+    id: `e-mesh-${String(idx + 1).padStart(2, "0")}`,
+    from,
+    to: backboneIds[idx + 1]!,
+    port: "out" as const,
+  }));
+
+  return Automation.FlowIR.parse({
+    schemaVersion: 1,
+    nodes: [
+      // ── S01 多端接入与安全隔离 (5 backbone + 1 TAP) ────────────────────
+      {
+        id: "deviceGateway",
+        kind: "source_table",
+        title: "多设备接入网关",
+        config: {
+          dataset: CACHE_AUDIT_MESH_DATASET,
+          fields: CACHE_AUDIT_MESH_FIELDS,
+          lookbackSec: 86_400,
+        },
+        inspect: "waitMs",
+      },
+      {
+        id: "privateSafetyGate",
+        kind: "filter",
+        title: "私有/订单 NO_CACHE 安全闸门",
+        config: {
+          where: { fn: "eq", args: [{ col: "isPrivate" }, { lit: 0 }] },
+          near: { score: { col: "waitMs" }, cut: 3500, margin: 600 },
+          dedup: { keys: ["entityKey"], orderBy: "eventTime", keep: "last" },
+        },
+        inspect: "waitMs",
+      },
+      {
+        id: "sessionIsolate",
+        kind: "derive",
+        title: "独立会话与设备隔离",
+        config: {
+          assign: [
+            {
+              as: { id: "singleTurnPublic", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "lt", args: [{ col: "turnIndex" }, { lit: 2 }] }, { lit: 1 }, { lit: 0 }],
+              },
+            },
+          ],
+        },
+        inspect: "waitMs",
+      },
+      {
+        id: "sseWaitStart",
+        kind: "derive",
+        title: "SSE 首字等待计时启动",
+        config: {
+          assign: [
+            {
+              as: { id: "sseBudgetGapMs", type: "float", nullable: false, unit: "ms" },
+              expr: { fn: "sub", args: [{ col: "waitMs" }, { lit: 50 }] },
+            },
+          ],
+        },
+        inspect: "sseBudgetGapMs",
+      },
+      {
+        id: "queryNormalize",
+        kind: "derive",
+        title: "公共问法归一化与脱敏",
+        config: {
+          assign: [
+            {
+              as: { id: "normQuery", type: "text", nullable: false },
+              expr: { fn: "trim", args: [{ fn: "lower", args: [{ col: "queryText" }] }] },
+            },
+          ],
+        },
+        inspect: "waitMs",
+      },
+
+      // ── S02 Redis 分层公共缓存 (5 backbone) ────────────────────────────
+      {
+        id: "kbNamespaceBind",
+        kind: "derive",
+        title: "工作区与知识库版本命名空间",
+        config: {
+          assign: [
+            {
+              as: { id: "kbStaleFlag", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "kbVersion" }, { lit: "kb-v2026.12" }] }, { lit: 0 }, { lit: 1 }],
+              },
+            },
+          ],
+        },
+        inspect: "cacheLatencyMs",
+      },
+      {
+        id: "redisL1Lookup",
+        kind: "derive",
+        title: "Redis L1 精确归一查找 (<5ms)",
+        config: {
+          assign: [
+            {
+              as: { id: "l1HitMs", type: "float", nullable: false, unit: "ms" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "lte", args: [{ col: "cacheLatencyMs" }, { lit: 20 }] }, { col: "cacheLatencyMs" }, { lit: 0 }],
+              },
+            },
+          ],
+        },
+        inspect: "cacheLatencyMs",
+      },
+      {
+        id: "redisL2Synonym",
+        kind: "derive",
+        title: "Redis L2 同义问法路由 (<15ms)",
+        config: {
+          assign: [
+            {
+              as: { id: "l2SynonymScore", type: "float", nullable: false, unit: "pts" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "cacheHit" }, { lit: 1 }] }, { lit: 96 }, { lit: 42 }],
+              },
+            },
+          ],
+        },
+        inspect: "l2SynonymScore",
+      },
+      {
+        id: "cacheFastReply",
+        kind: "derive",
+        title: "命中 30ms 秒回与 0 GPU 分流",
+        config: {
+          assign: [
+            {
+              as: { id: "zeroGpuBypass", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "lte", args: [{ col: "cacheLatencyMs" }, { lit: 50 }] }, { lit: 1 }, { lit: 0 }],
+              },
+            },
+          ],
+        },
+        inspect: "cacheLatencyMs",
+      },
+      {
+        id: "cacheHitStats",
+        kind: "derive",
+        title: "Redis 原子 HINCRBY 节算统计",
+        config: {
+          assign: [
+            {
+              as: { id: "savedComputePts", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: { fn: "add", args: [{ col: "gpuSavedMs" }, { fn: "mul", args: [{ col: "clusterHits" }, { lit: 18 }] }] },
+            },
+          ],
+        },
+        inspect: "savedComputePts",
+      },
+
+      // ── S03 老化排队与并发合并 (5 backbone) ────────────────────────────
+      {
+        id: "missQueueEntry",
+        kind: "derive",
+        title: "未命中新热点与长尾入队",
+        config: {
+          assign: [
+            {
+              as: { id: "queueLoadRatio", type: "float", nullable: false, role: "metric", unit: "pts" },
+              expr: { fn: "mul", args: [{ col: "queueDepth" }, { lit: 4 }] },
+            },
+          ],
+        },
+        inspect: "queueLoadRatio",
+      },
+      {
+        id: "singleflightMerge",
+        kind: "derive",
+        title: "Singleflight 同秒同题并发合并",
+        config: {
+          assign: [
+            {
+              as: { id: "mergedWaiters", type: "float", nullable: false, role: "metric" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "gte", args: [{ col: "clusterHits" }, { lit: 10 }] }, { col: "clusterHits" }, { lit: 1 }],
+              },
+            },
+          ],
+        },
+        inspect: "mergedWaiters",
+      },
+      {
+        id: "priorityP2Queue",
+        kind: "derive",
+        title: "P2 常规队列与排队位次估算",
+        config: {
+          assign: [
+            {
+              as: { id: "estSlotWaitMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: { fn: "mul", args: [{ col: "queueDepth" }, { lit: 195 }] },
+            },
+          ],
+        },
+        inspect: "estSlotWaitMs",
+      },
+      {
+        id: "agingPatrol",
+        kind: "derive",
+        title: "0.5s 队列老化巡视器",
+        config: {
+          assign: [
+            {
+              as: { id: "agingHeadroomMs", type: "float", nullable: false, role: "anomaly_score", unit: "ms" },
+              expr: { fn: "sub", args: [{ col: "waitMs" }, { lit: 4000 }] },
+            },
+          ],
+        },
+        inspect: "agingHeadroomMs",
+      },
+      {
+        id: "p0Escalation",
+        kind: "derive",
+        title: "等待 >=4s 提权 P0 防饿死",
+        config: {
+          assign: [
+            {
+              as: { id: "priorityTier", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "gte", args: [{ col: "waitMs" }, { lit: 4000 }] }, { lit: 0 }, { lit: 2 }],
+              },
+            },
+          ],
+        },
+        inspect: "waitMs",
+      },
+
+      // ── S04 vLLM 推理与工具链 (5 backbone + 1 TAP) ─────────────────────
+      {
+        id: "vllmSlotAssign",
+        kind: "derive",
+        title: "vLLM GPU 推理槽位派发",
+        config: {
+          assign: [
+            {
+              as: { id: "gpuSlotCostMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "cacheHit" }, { lit: 1 }] }, { lit: 0 }, { fn: "mul", args: [{ col: "waitMs" }, { lit: 0.62 }] }],
+              },
+            },
+          ],
+        },
+        inspect: "gpuSlotCostMs",
+      },
+      {
+        id: "kbMapToolCall",
+        kind: "derive",
+        title: "知识库与室内地图只读调用",
+        config: {
+          assign: [
+            {
+              as: { id: "toolRecallScore", type: "float", nullable: false, unit: "pts" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "kbStaleFlag" }, { lit: 1 }] }, { lit: 62 }, { lit: 94 }],
+              },
+            },
+          ],
+        },
+        inspect: "toolRecallScore",
+      },
+      {
+        id: "vllmStreamInfer",
+        kind: "derive",
+        title: "vLLM 流式吐字生成",
+        config: {
+          assign: [
+            {
+              as: { id: "ttftMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: { fn: "add", args: [{ col: "cacheLatencyMs" }, { lit: 120 }] },
+            },
+          ],
+        },
+        inspect: "ttftMs",
+      },
+      {
+        id: "replyDesensitize",
+        kind: "derive",
+        title: "回答脱敏与引用版本标注",
+        config: {
+          assign: [
+            {
+              as: { id: "citationValid", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "kbStaleFlag" }, { lit: 0 }] }, { lit: 1 }, { lit: 0 }],
+              },
+            },
+          ],
+        },
+        inspect: "waitMs",
+      },
+      {
+        id: "intakeAsyncPool",
+        kind: "derive",
+        title: "异步落盘待巡检流水池 UNCONSUMED",
+        config: {
+          assign: [
+            {
+              as: { id: "poolWaterlinePct", type: "float", nullable: false, role: "metric", unit: "%" },
+              expr: { fn: "mul", args: [{ col: "unconsumedCount" }, { lit: 1 }] },
+            },
+          ],
+        },
+        inspect: "poolWaterlinePct",
+      },
+
+      // ── S05 04 巡检聚类与消费 (5 backbone + 1 TAP) ─────────────────────
+      {
+        id: "waterlineTrigger",
+        kind: "derive",
+        title: "三条件水位触发 (100条/10次/2h)",
+        config: {
+          assign: [
+            {
+              as: { id: "inspectTriggered", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [
+                  {
+                    fn: "or",
+                    args: [
+                      { fn: "gte", args: [{ col: "unconsumedCount" }, { lit: 100 }] },
+                      { fn: "gte", args: [{ col: "clusterHits" }, { lit: 10 }] },
+                    ],
+                  },
+                  { lit: 1 },
+                  { lit: 0 },
+                ],
+              },
+            },
+          ],
+        },
+        inspect: "unconsumedCount",
+      },
+      {
+        id: "batchClaimScan",
+        kind: "derive",
+        title: "游标认领批次加锁 SCANNING",
+        config: {
+          assign: [
+            {
+              as: { id: "scanBatchLoad", type: "float", nullable: false, role: "metric" },
+              expr: { fn: "add", args: [{ col: "unconsumedCount" }, { col: "clusterHits" }] },
+            },
+          ],
+        },
+        inspect: "scanBatchLoad",
+      },
+      {
+        id: "aiSemanticCluster",
+        kind: "derive",
+        title: "字面归并 + 04 AI 语义聚类",
+        config: {
+          assign: [
+            {
+              as: { id: "clusterDensity", type: "float", nullable: false, role: "metric", unit: "hits" },
+              expr: { fn: "mul", args: [{ col: "clusterHits" }, { lit: 1.5 }] },
+            },
+          ],
+        },
+        inspect: "clusterDensity",
+      },
+      {
+        id: "kbOriginVerify",
+        kind: "derive",
+        title: "核对知识库原文与一致性打分",
+        config: {
+          assign: [
+            {
+              as: { id: "kbConsistencyScore", type: "float", nullable: false, role: "metric", unit: "pts" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "kbStaleFlag" }, { lit: 1 }] }, { lit: 58 }, { lit: 95 }],
+              },
+            },
+          ],
+        },
+        inspect: "kbConsistencyScore",
+      },
+      {
+        id: "consumeAckDone",
+        kind: "derive",
+        title: "批次消费确认 CONSUMED 防重扫",
+        config: {
+          assign: [
+            {
+              as: { id: "ackLagMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: { fn: "mul", args: [{ col: "unconsumedCount" }, { lit: 6.5 }] },
+            },
+          ],
+        },
+        inspect: "ackLagMs",
+      },
+
+      // ── S06 治理回写与版本闭环 (5 backbone + 1 TAP) ────────────────────
+      {
+        id: "proposalRanker",
+        kind: "derive",
+        title: "入缓存建议单省算收益排序",
+        config: {
+          assign: [
+            {
+              as: { id: "proposalRoiScore", type: "float", nullable: false, role: "metric", unit: "pts" },
+              expr: {
+                fn: "add",
+                args: [
+                  { fn: "mul", args: [{ col: "clusterHits" }, { lit: 3 }] },
+                  { fn: "div", args: [{ col: "waitMs" }, { lit: 120 }] },
+                ],
+              },
+            },
+          ],
+        },
+        inspect: "proposalRoiScore",
+      },
+      {
+        id: "opsApprovalGate",
+        kind: "derive",
+        title: "04 人工批准与黑名单拦截",
+        config: {
+          assign: [
+            {
+              as: { id: "approvalReady", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [{ fn: "gte", args: [{ col: "kbConsistencyScore" }, { lit: 80 }] }, { lit: 1 }, { lit: 0 }],
+              },
+            },
+          ],
+        },
+        inspect: "proposalRoiScore",
+      },
+      {
+        id: "redisWriteback",
+        kind: "derive",
+        title: "受控回写 Redis 与同义词生效",
+        config: {
+          assign: [
+            {
+              as: { id: "projectedHitMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              expr: {
+                fn: "if",
+                args: [{ fn: "eq", args: [{ col: "approvalReady" }, { lit: 1 }] }, { lit: 28 }, { col: "waitMs" }],
+              },
+            },
+          ],
+        },
+        inspect: "projectedHitMs",
+      },
+      {
+        id: "agingHotAlertRule",
+        kind: "rule_eval",
+        title: "队列 >=4s 提权与高热越界红线",
+        config: {
+          ruleId: "cacheMeshAgingHot",
+          entity: ["entityKey"],
+          time: "eventTime",
+          score: { col: "waitMs" },
+          direction: "high",
+          threshold: 3500,
+          recover: 1500,
+          nearMargin: 600,
+          policy: FAST_POLICY,
+        },
+        inspect: "score",
+      },
+      {
+        id: "governAlertSink",
+        kind: "alert_sink",
+        title: "04 治理告警与版本失效提醒",
+        config: { channel: "inbox" },
+      },
+    ],
+    edges,
+    triggers: [{ kind: "manual" }],
+    taps: [
+      {
+        id: "tapPrivateAudit",
+        nodeId: "privateSafetyGate",
+        at: "rejected_rows",
+        columns: ["requestId", "device", "queryText", "isPrivate", "turnIndex"],
+        ttlDays: 30,
+      },
+      {
+        id: "tapIntakeRaw",
+        nodeId: "intakeAsyncPool",
+        at: "post_output",
+        columns: ["requestId", "queryText", "waitMs", "unconsumedCount", "kbVersion"],
+        ttlDays: 14,
+      },
+      {
+        id: "tapColdBucket",
+        nodeId: "aiSemanticCluster",
+        at: "post_output",
+        columns: ["requestId", "queryText", "clusterHits", "clusterDensity"],
+        ttlDays: 7,
+      },
+      {
+        id: "tapProposalSnap",
+        nodeId: "proposalRanker",
+        at: "post_output",
+        columns: ["requestId", "queryText", "proposalRoiScore", "kbVersion"],
+        ttlDays: 30,
+      },
+    ],
+    suppressedSentinels: [],
+  });
+}
+
+function buildCacheAuditMesh(): PublicTemplateDefinition {
+  const ir = cacheAuditMeshIr();
+  return {
+    slug: "cache-audit-mesh",
+    packId: "public_cache_audit_mesh_v1",
+    title: "多设备推理 × 分层缓存 × 04 巡检治理（34节点）",
+    intent: "6 大语义子系统（30主干 + 4 Side-Tap = 34节点）：多端安全隔离 → Redis L1/L2 → 老化排队+Singleflight → vLLM推理 → 04 巡检聚类 → 治理回写闭环",
+    description:
+      "真实 34 节点复杂工业架构基准：天然支持 L0 宏观 6 舱总览、L1 单舱剖开聚焦与 L2 34 节点微观漫游，覆盖缓存秒回、私有直通隔离、>=4s 提权 P0、热点聚类消费与 KB 版本失效复核。",
+    templateDigest: hashCanonical(ir),
+    ir,
+  };
+}
+
 export const OPENSKY_TEMPLATE = buildOpenSky();
 export const AI_PULSE_TEMPLATE = buildAiPulse();
 export const BETTAFISH_RADAR_TEMPLATE = buildBettafishRadar();
 export const MODEL_EVAL_ARENA_TEMPLATE = buildModelEvalArena();
+export const CACHE_AUDIT_MESH_TEMPLATE = buildCacheAuditMesh();
 
 export const PUBLIC_TEMPLATES: Record<PublicTemplateSlug, PublicTemplateDefinition> = {
   opensky: OPENSKY_TEMPLATE,
   "ai-pulse": AI_PULSE_TEMPLATE,
   "bettafish-radar": BETTAFISH_RADAR_TEMPLATE,
   "model-eval-arena": MODEL_EVAL_ARENA_TEMPLATE,
+  "cache-audit-mesh": CACHE_AUDIT_MESH_TEMPLATE,
 };
 
 export function publicTemplateBySlug(slug: string): PublicTemplateDefinition | null {
@@ -914,6 +1736,7 @@ export function isPublicTemplateSlug(slug: string): slug is PublicTemplateSlug {
     slug === "opensky" ||
     slug === "ai-pulse" ||
     slug === "bettafish-radar" ||
-    slug === "model-eval-arena"
+    slug === "model-eval-arena" ||
+    slug === "cache-audit-mesh"
   );
 }

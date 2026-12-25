@@ -712,6 +712,37 @@ describe('computeSerpentineLayout', () => {
     }
   });
 
+  it('lays out 34-node (30 backbone + 4 Side-Tap) L2 virtual circuit cleanly at 2080x1160', () => {
+    const chain30 = makeChainIR(30);
+    const megaIR: LayoutFlowIR = {
+      ...chain30,
+      taps: [
+        { id: 't1', nodeId: 'n3', at: 'rejected_rows', columns: ['raw'] },
+        { id: 't2', nodeId: 'n15', at: 'post_output', columns: ['raw'] },
+        { id: 't3', nodeId: 'n22', at: 'post_output', columns: ['raw'] },
+        { id: 't4', nodeId: 'n27', at: 'post_output', columns: ['raw'] },
+      ],
+    };
+    const layout = computeSerpentineLayout(
+      megaIR,
+      { width: 2080, height: 1160 },
+      { aspectRatio: 'square', density: 'war_room' },
+    );
+    expect(layout.nodeList).toHaveLength(34);
+    expect(layout.viewport).toEqual({ width: 2080, height: 1160 });
+    assertLayoutInvariants(layout, '34-node-L2@2080x1160');
+    for (const p of layout.pipes) {
+      assertLutAccuracyAndUniformity(
+        p.lutXY,
+        p.lutAngle,
+        p.totalLength,
+        p.waypoints[0],
+        p.waypoints[p.waypoints.length - 1],
+        `34-node-L2 pipe ${p.id}`,
+      );
+    }
+  });
+
   it('handles cyclic graphs and empty IR safely without throwing or looping infinitely', () => {
     const empty = computeSerpentineLayout({ nodes: [], edges: [], taps: [] }, { width: 960, height: 500 });
     expect(empty.nodeList).toHaveLength(0);

@@ -199,6 +199,27 @@ export function buildClosedBlueprintSchema(
         checkFieldExists(index, et.nodeId, et.field, ["alertRouting", "emergencyThreshold", "field"], ctx);
       }
     }
+
+    // 6. subsystems (optional hierarchical zoom partitions)
+    if (bp.subsystems) {
+      const tapIdSet = ir ? new Set(ir.taps.map((t) => t.id)) : null;
+      bp.subsystems.forEach((sub, sIdx) => {
+        sub.nodeIds.forEach((nodeId, nIdx) => {
+          checkNodeExists(index, nodeId, ["subsystems", sIdx, "nodeIds", nIdx], ctx);
+        });
+        if (tapIdSet && sub.tapIds) {
+          sub.tapIds.forEach((tapId, tIdx) => {
+            if (!tapIdSet.has(tapId)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["subsystems", sIdx, "tapIds", tIdx],
+                message: `Unknown tapId "${tapId}" not present in FlowIR.taps.`,
+              });
+            }
+          });
+        }
+      });
+    }
   });
 }
 

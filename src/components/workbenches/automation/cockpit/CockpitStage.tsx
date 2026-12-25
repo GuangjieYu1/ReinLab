@@ -21,6 +21,12 @@ import {
   type SerpentineLayoutResult,
 } from './layout/serpentineLayout';
 import {
+  computeSubsystemEnclosures,
+  foldCockpitTopology,
+  type FoldedCockpitGraph,
+  type SubsystemDef,
+} from './layout/topologyFold';
+import {
   XRayConductorProvider,
   useClockState,
   useCockpitFrame,
@@ -30,7 +36,9 @@ import {
   useLod,
   useSelectedEntity,
   useSelectedNodes,
-  type CockpitLod,
+  useSemanticZoom,
+  type MicroCameraState,
+  type SemanticZoomTier,
   type XRayConductor,
 } from './runtime/xrayConductor';
 import { HydroCanvasEngine } from './runtime/hydroCanvas';
@@ -40,6 +48,8 @@ import {
   type CockpitThemeArchetype,
 } from './theme/CockpitFrame';
 import FlowNodeCard from './prefabs/FlowNodeCard';
+import MacroClusterCard from './prefabs/MacroClusterCard';
+import MicroMiniMap from './prefabs/MicroMiniMap';
 import MarqueeTicker from './prefabs/MarqueeTicker';
 import StreamingChartFeed from './prefabs/StreamingChartFeed';
 import { renderCenterpiecePrefab, renderDockPrefab } from './prefabs/registry';
@@ -104,6 +114,7 @@ const TEMPLATE_BUTTONS: ReadonlyArray<{
   { slug: 'aviation-risk', label: '🛫 风控' },
   { slug: 'bettafish-radar', label: '🐟 微舆' },
   { slug: 'model-eval-arena', label: '🧪 评测' },
+  { slug: 'cache-audit-mesh', label: '🏛 34节点' },
 ];
 
 const THEME_BUTTONS: ReadonlyArray<{
@@ -116,10 +127,10 @@ const THEME_BUTTONS: ReadonlyArray<{
   { archetype: 'wandering', label: '流浪地球' },
 ];
 
-const LOD_BUTTONS: ReadonlyArray<{ lod: CockpitLod; label: string }> = [
-  { lod: 'overview', label: '远景' },
-  { lod: 'xray', label: '中景' },
-  { lod: 'internals', label: '近景' },
+const ZOOM_TIER_BUTTONS: ReadonlyArray<{ tier: SemanticZoomTier; label: string; title: string }> = [
+  { tier: 'L0_MACRO', label: '宏观', title: 'L0 宏观总览：将子系统折叠为架构超节点（鼠标上滚 / 双指捏合）' },
+  { tier: 'L1_FOCUS', label: '聚焦', title: 'L1 聚焦剖开：保留其他子系统折叠，仅剖开焦点子系统内部节点' },
+  { tier: 'L2_MICRO', label: '微观', title: 'L2 微观漫游：展开全部节点与 FlowIR 规则细节，支持拖拽平移（鼠标下滚 / 双指张开）' },
 ];
 
 function shortClock(ts: string | null | undefined): string {
@@ -138,6 +149,10 @@ function formatCellValue(v: string | number | null | undefined): string {
 
 function resolveFriendlyTapTitle(tapId?: string, tapAt?: string): string {
   const id = (tapId || '').toLowerCase();
+  if (id.includes('private') || id.includes('audit')) return '私有审计隔离库';
+  if (id.includes('intake')) return '未消费流水冷存';
+  if (id.includes('cold') || id.includes('bucket')) return '7天低频观察桶';
+  if (id.includes('proposal')) return '建议单归档快照';
   if (id.includes('fail')) return '错题冷存库';
   if (id.includes('judge')) return '裁判依据冷存';
   if (id.includes('baidu')) return '百度热榜冷存';
@@ -159,10 +174,12 @@ const StaticPipeLayer = memo(function StaticPipeLayer({
 }: {
   layout: SerpentineLayoutResult;
 }) {
+  const vw = layout.viewport?.width || layout.width;
+  const vh = layout.viewport?.height || layout.height;
   return (
     <svg
       className="cp-pipes-svg"
-      viewBox={`0 0 ${layout.width} ${layout.height}`}
+      viewBox={`0 0 ${vw} ${vh}`}
       preserveAspectRatio="none"
       aria-hidden="true"
     >
@@ -176,14 +193,17 @@ const StaticPipeLayer = memo(function StaticPipeLayer({
         if (pipe.track === 'side_tap') {
           return <path key={pipe.id} d={pipe.svgPath} className="cp-pipe-tap" />;
         }
+        const isArtery =
+          pipe.id.startsWith('edge:macro:') ||
+          (pipe.from.startsWith('macro:') && pipe.to.startsWith('macro:'));
         return (
-          <g key={pipe.id}>
+          <g key={pipe.id} className={isArtery ? 'is-macro-artery' : undefined}>
             <path d={pipe.svgPath} className="cp-pipe-outer" />
             <path d={pipe.svgPath} className="cp-pipe-cavity" />
             <path d={pipe.svgPath} className="cp-pipe-guide" />
             {pipe.junctionPoint && (
               <g transform={`translate(${pipe.junctionPoint.x}, ${pipe.junctionPoint.y})`}>
-                <circle r="4" fill="var(--ck-bg-canvas)" stroke="var(--ck-accent)" strokeWidth="1.3" />
+                <circle r={isArtery ? '5' : '4'} fill="var(--ck-bg-canvas)" stroke="var(--ck-accent)" strokeWidth="1.4" />
               </g>
             )}
           </g>
@@ -200,25 +220,58 @@ interface HydroControlBridge {
   speed: number;
 }
 
-// ── L3 Native 60fps HydroCanvas Host (0 re-renders on entity click / tick!) ─
+interface FoldedHydroMeta {
+  stageIr: AutoFlowIR;
+  subsystems?: readonly SubsystemDef[];
+  tier: SemanticZoomTier;
+  expandedSubsystemIds: readonly string[];
+}
+
+// ── L3 Native 60fps HydroCanvas Host (0 re-renders on entity click / tick / pan!) ─
 const HydroCanvasHost = memo(function HydroCanvasHost({
   layout,
   theme,
   conductor,
   reduced,
   hydroControlRef,
+  foldedMetaRef,
 }: {
   layout: SerpentineLayoutResult;
   theme: AutomationCockpit.CockpitTheme;
   conductor: XRayConductor;
   reduced: boolean;
   hydroControlRef: { current: HydroControlBridge };
+  foldedMetaRef: { current: FoldedHydroMeta };
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<HydroCanvasEngine | null>(null);
 
   // Track steady-state Canvas React renders via conductor telemetry counter
   const renderCount = conductor.recordCanvasRender();
+
+  const syncMacroHydroFrame = useCallback(
+    (
+      engine: HydroCanvasEngine,
+      frame: AutomationCockpit.CockpitFrame | null,
+      selectedEntityKey: string | null,
+    ) => {
+      const meta = foldedMetaRef.current;
+      if (!frame || meta.tier === 'L2_MICRO') return;
+      const liveFolded = foldCockpitTopology(meta.stageIr, meta.subsystems, frame, {
+        tier: meta.tier,
+        expandedSubsystemIds: meta.expandedSubsystemIds,
+        selectedEntityKey,
+      });
+      engine.setFrame({
+        ...frame,
+        edgePayloads: {
+          ...frame.edgePayloads,
+          ...liveFolded.virtualEdgePayloads,
+        },
+      });
+    },
+    [foldedMetaRef],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -235,6 +288,11 @@ const HydroCanvasHost = memo(function HydroCanvasHost({
     engine.setLayout(layout);
     engine.setPaused(hydroControlRef.current.paused);
     engine.setSpeed(hydroControlRef.current.speed);
+    syncMacroHydroFrame(engine, conductor.getActiveFrame(), conductor.getSelectedEntity());
+
+    const unsubMacroHydro = conductor.subscribeHydro(signal => {
+      syncMacroHydroFrame(engine, signal.frame, signal.selectedEntityKey);
+    });
 
     hydroControlRef.current.setPaused = (p: boolean) => {
       hydroControlRef.current.paused = p;
@@ -246,6 +304,7 @@ const HydroCanvasHost = memo(function HydroCanvasHost({
     };
 
     return () => {
+      unsubMacroHydro();
       engine.destroy();
       engineRef.current = null;
     };
@@ -254,8 +313,11 @@ const HydroCanvasHost = memo(function HydroCanvasHost({
   }, [conductor]);
 
   useEffect(() => {
-    engineRef.current?.setLayout(layout);
-  }, [layout]);
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setLayout(layout);
+    syncMacroHydroFrame(engine, conductor.getActiveFrame(), conductor.getSelectedEntity());
+  }, [layout, conductor, syncMacroHydroFrame]);
 
   useEffect(() => {
     engineRef.current?.setThemeColors(theme.resolvedPalette, theme.archetype);
@@ -580,9 +642,13 @@ const SPEED_PRESETS = [0.6, 1, 1.8] as const;
 const StageRuler = memo(function StageRuler({
   conductor,
   hydroControlRef,
+  folded,
+  isVirtualPanWorld,
 }: {
   conductor: XRayConductor;
   hydroControlRef: { current: HydroControlBridge };
+  folded: FoldedCockpitGraph;
+  isVirtualPanWorld: boolean;
 }) {
   const frame = useCockpitFrame(conductor);
   const selectedKey = useSelectedEntity(conductor);
@@ -590,6 +656,7 @@ const StageRuler = memo(function StageRuler({
   const live = useLiveStreamState(conductor);
   const tool = useInteractionTool(conductor);
   const selectedNodes = useSelectedNodes(conductor);
+  const zoom = useSemanticZoom(conductor);
   const [speed, setSpeed] = useState<number>(1);
   const paused = live.streamStatus === 'paused';
 
@@ -597,6 +664,21 @@ const StageRuler = memo(function StageRuler({
     () => frame?.entities.find(e => e.entityKey === selectedKey) ?? null,
     [frame, selectedKey],
   );
+
+  const depthText = useMemo(() => {
+    const subCount = folded.subsystems.length;
+    const rawTotal = folded.totalRawNodes;
+    if (zoom.zoomTier === 'L0_MACRO') {
+      return `L0 宏观 · ${subCount} 舱/${rawTotal} 节点 · 下滚/双指张开剖开`;
+    }
+    if (zoom.zoomTier === 'L1_FOCUS') {
+      const codes = folded.expandedSubsystemIds
+        .map(id => folded.subsystems.find(s => s.id === id)?.code ?? id)
+        .join('+');
+      return `L1 聚焦 · 已剖开 ${codes || '焦点舱'} (${folded.visibleNodes}/${rawTotal})`;
+    }
+    return `L2 微观漫游 · ${rawTotal} 节点${isVirtualPanWorld ? ' · 拖拽平移' : ''}`;
+  }, [zoom.zoomTier, folded, isVirtualPanWorld]);
 
   const togglePaused = () => {
     const nextPaused = !paused;
@@ -626,7 +708,11 @@ const StageRuler = memo(function StageRuler({
           ? `REPLAY · ${clock.replayIndex + 1}/${Math.max(1, clock.historyLength)}`
           : paused
             ? `PAUSED · 帧 #${live.tickSeq}`
-            : `LIVE · 帧 #${Math.max(1, live.tickSeq)} · 后端实时联动`}
+            : `LIVE · 帧 #${Math.max(1, live.tickSeq)}`}
+      </span>
+
+      <span className="cp-depth-pill" data-zoom-tier={zoom.zoomTier} title={depthText}>
+        {depthText}
       </span>
 
       <span className="cp-xray-banner">
@@ -713,11 +799,15 @@ const StageRuler = memo(function StageRuler({
 const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
   stageRef,
   layout,
+  folded,
+  isVirtualPanWorld,
   conductor,
   onSelectionDone,
 }: {
   stageRef: { current: HTMLDivElement | null };
   layout: SerpentineLayoutResult;
+  folded: FoldedCockpitGraph;
+  isVirtualPanWorld: boolean;
   conductor: XRayConductor;
   onSelectionDone: () => void;
 }) {
@@ -725,6 +815,10 @@ const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
   const rectElRef = useRef<HTMLDivElement | null>(null);
   const layoutRef = useRef<SerpentineLayoutResult>(layout);
   layoutRef.current = layout;
+  const foldedRef = useRef<FoldedCockpitGraph>(folded);
+  foldedRef.current = folded;
+  const virtualRef = useRef<boolean>(isVirtualPanWorld);
+  virtualRef.current = isVirtualPanWorld;
 
   useEffect(() => {
     const stageEl = stageRef.current;
@@ -762,9 +856,16 @@ const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
       if (e.button !== 0) return;
       const inMarquee = conductor.getInteractionTool() === 'marquee' || e.shiftKey;
       if (!inMarquee) {
-        // Clicking bare stage background clears spatial selection
+        // Clicking bare stage background clears spatial selection (when not panning virtual world)
         const target = e.target as HTMLElement | null;
-        if (!target?.closest('.cp-flow-node') && !target?.closest('.cp-cavity-host')) {
+        if (
+          !virtualRef.current &&
+          !target?.closest('.cp-flow-node') &&
+          !target?.closest('.cp-macro-card') &&
+          !target?.closest('.cp-cavity-host') &&
+          !target?.closest('.cp-minimap') &&
+          !target?.closest('.cp-sub-enclosure-head')
+        ) {
           conductor.clearNodeSelection();
         }
         return;
@@ -791,11 +892,13 @@ const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
       if (!dragging) return;
       dragging = false;
       if (rectElRef.current) rectElRef.current.style.display = 'none';
-      const rx1 = Math.min(startX, curX);
-      const ry1 = Math.min(startY, curY);
-      const rx2 = Math.max(startX, curX);
-      const ry2 = Math.max(startY, curY);
-      if (rx2 - rx1 < 6 && ry2 - ry1 < 6) {
+      const cam = virtualRef.current ? conductor.getMicroCamera() : { panX: 0, panY: 0, scale: 1 };
+      const safeScale = Math.max(0.25, cam.scale || 1);
+      const rx1 = (Math.min(startX, curX) - cam.panX) / safeScale;
+      const ry1 = (Math.min(startY, curY) - cam.panY) / safeScale;
+      const rx2 = (Math.max(startX, curX) - cam.panX) / safeScale;
+      const ry2 = (Math.max(startY, curY) - cam.panY) / safeScale;
+      if (Math.abs(curX - startX) < 6 && Math.abs(curY - startY) < 6) {
         if (conductor.getInteractionTool() === 'marquee') {
           conductor.setInteractionTool('pointer');
         }
@@ -804,7 +907,13 @@ const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
       const hits: string[] = [];
       for (const box of layoutRef.current.nodeList) {
         if (box.x < rx2 && box.x + box.w > rx1 && box.y < ry2 && box.y + box.h > ry1) {
-          hits.push(box.nodeId);
+          if (box.isMacroCluster) {
+            const subId = box.subsystemId || box.nodeId.replace(/^macro:/, '');
+            const cluster = foldedRef.current.macroClusters[subId];
+            if (cluster) hits.push(...cluster.childNodeIds);
+          } else {
+            hits.push(box.nodeId);
+          }
         }
       }
       conductor.selectNodeRegion(hits);
@@ -917,17 +1026,36 @@ const CockpitAiDrawer = memo(function CockpitAiDrawer({
   );
 });
 
-// ── Topbar LOD & Clock Controls (isolated subscribers) ─────────────────────
-const LodControls = memo(function LodControls({ conductor }: { conductor: XRayConductor }) {
-  const lod = useLod(conductor);
+// ── Topbar Semantic Zoom & Clock Controls (isolated subscribers) ──────────
+const ZoomTierControls = memo(function ZoomTierControls({
+  conductor,
+  disabled,
+  onPickFallbackSubsystem,
+}: {
+  conductor: XRayConductor;
+  disabled?: boolean;
+  onPickFallbackSubsystem: () => string | null;
+}) {
+  const zoom = useSemanticZoom(conductor);
   return (
-    <div className="cp-seg" role="group" aria-label="语义缩放层级">
-      {LOD_BUTTONS.map(item => (
+    <div className="cp-seg" role="group" aria-label="分层语义缩放层级">
+      {ZOOM_TIER_BUTTONS.map(item => (
         <button
-          key={item.lod}
+          key={item.tier}
           type="button"
-          aria-pressed={lod === item.lod}
-          onClick={() => conductor.setLod(item.lod)}
+          data-zoom-btn={item.tier}
+          aria-pressed={zoom.zoomTier === item.tier}
+          disabled={disabled}
+          title={item.title}
+          onClick={() => {
+            if (item.tier === 'L1_FOCUS') {
+              conductor.setZoomTier('L1_FOCUS', onPickFallbackSubsystem());
+            } else if (item.tier === 'L0_MACRO') {
+              conductor.collapseAllToMacro();
+            } else {
+              conductor.setZoomTier('L2_MICRO');
+            }
+          }}
         >
           {item.label}
         </button>
@@ -1017,21 +1145,27 @@ const EmergencyIntercept = memo(function EmergencyIntercept({
 const CockpitStatusBar = memo(function CockpitStatusBar({
   blueprint,
   layout,
+  totalRawNodes,
   conductor,
 }: {
   blueprint: AutomationCockpit.CockpitBlueprint;
   layout: SerpentineLayoutResult;
+  totalRawNodes: number;
   conductor: XRayConductor;
 }) {
   const lod = useLod(conductor);
+  const zoom = useSemanticZoom(conductor);
   const selectedKey = useSelectedEntity(conductor);
   const clock = useClockState(conductor);
 
   return (
     <footer className="cp-statusbar">
       <span>THEME · {blueprint.theme.archetype.toUpperCase()}</span>
+      <span>ZOOM · {zoom.zoomTier}</span>
       <span>LOD · {lod.toUpperCase()}</span>
-      <span>SHAPE · {layout.shape.toUpperCase()} ({layout.nodeList.length} NODES)</span>
+      <span>
+        SHAPE · {layout.shape.toUpperCase()} ({layout.nodeList.length}/{totalRawNodes} NODES)
+      </span>
       <span>MODE · {clock.clockMode.toUpperCase()}</span>
       {selectedKey && <span>X-RAY · {selectedKey}</span>}
       <b>REINLAB AUTO · GAME-ENGINE COCKPIT v1</b>
@@ -1059,7 +1193,10 @@ export default function CockpitStage({
   onCallDockProps,
   initialOpenAi = false,
 }: CockpitStageProps) {
-  const conductor = useCreateXRayConductor({ lod: 'xray' });
+  const conductor = useCreateXRayConductor({
+    lod: flow.ir.nodes.length >= 20 ? 'overview' : 'xray',
+  });
+  const semanticZoom = useSemanticZoom(conductor);
   const [blueprint, setBlueprint] = useState<AutomationCockpit.CockpitBlueprint | null>(null);
   const [stageIr, setStageIr] = useState<AutoFlowIR>(flow.ir);
   const [loading, setLoading] = useState<boolean>(flow.ir.nodes.length > 0);
@@ -1076,6 +1213,17 @@ export default function CockpitStage({
   const isEvalArena =
     flow.slug === 'model-eval-arena' ||
     stageIr.nodes.some(n => n.kind === 'source_table' && n.config?.dataset === 'eval_arena_cases');
+
+  // Measure the 2D Serpentine viewport with ResizeObserver
+  const stageViewportRef = useRef<HTMLDivElement | null>(null);
+  const panLayerRef = useRef<HTMLDivElement | null>(null);
+  const hoveredSubRef = useRef<string | null>(null);
+  const prevTierRef = useRef<SemanticZoomTier | null>(null);
+  const prevLayoutRef = useRef<SerpentineLayoutResult | undefined>(undefined);
+  const [viewport, setViewport] = useState<{ width: number; height: number }>({
+    width: 1080,
+    height: 520,
+  });
 
   // Esc cancels marquee tool or clears spatial node selection
   useEffect(() => {
@@ -1101,14 +1249,6 @@ export default function CockpitStage({
     speed: 1,
   });
 
-  // Measure the 2D Serpentine viewport with ResizeObserver
-  const stageViewportRef = useRef<HTMLDivElement | null>(null);
-  const [viewport, setViewport] = useState<{ width: number; height: number }>({
-    width: 1080,
-    height: 520,
-  });
-  const prevLayoutRef = useRef<SerpentineLayoutResult | undefined>(undefined);
-
   useEffect(() => {
     const el = stageViewportRef.current;
     if (!el) return;
@@ -1131,18 +1271,13 @@ export default function CockpitStage({
     return () => ro.disconnect();
   }, [blueprint !== null, hasNodes]);
 
-  // Wheel zoom over the serpentine stage -> 3-level LOD with hysteresis
+  // Configure smart default zoom tier once per dossier/node-count (mega >=20 -> L0_MACRO, <=19 -> L2_MICRO)
   useEffect(() => {
-    const el = stageViewportRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) < 2) return;
-      e.preventDefault();
-      conductor.applyZoomDelta(e.deltaY);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [conductor, blueprint !== null, hasNodes]);
+    if (!hasNodes || stageIr.nodes.length === 0) return;
+    const digest = `${dossierId}:${stageIr.nodes.length}`;
+    const fallbackSub = blueprint?.subsystems?.[0]?.id ?? null;
+    conductor.configureDefaultZoomForFlow(stageIr.nodes.length, fallbackSub, digest);
+  }, [conductor, dossierId, hasNodes, stageIr.nodes.length, blueprint?.subsystems]);
 
   // Handle SSE `event: init` without causing redundant re-renders when unchanged
   const handleStreamInit = useCallback((payload: CockpitStreamInitPayload) => {
@@ -1190,6 +1325,9 @@ export default function CockpitStage({
   // Reset layout & stream state cleanly ONLY when switching dossier (never on same-dossier AI turns!)
   useEffect(() => {
     prevLayoutRef.current = undefined;
+    prevTierRef.current = null;
+    prevVirtualRef.current = false;
+    hoveredSubRef.current = null;
     setBlueprint(null);
     setStageIr(flow.ir);
     setLoading(flow.ir.nodes.length > 0);
@@ -1286,24 +1424,309 @@ export default function CockpitStage({
     [dossierId, blueprint, busyPatch],
   );
 
-  // Compute 2D serpentine pipe layout with mental-map preservation
+  // Pure-Frontend Hierarchical Topology Folding (zero React re-renders on live SSE ticks!)
+  const folded = useMemo(
+    () =>
+      foldCockpitTopology(stageIr, blueprint?.subsystems, null, {
+        tier: semanticZoom.zoomTier,
+        expandedSubsystemIds: semanticZoom.expandedSubsystemIds,
+      }),
+    [stageIr, blueprint?.subsystems, semanticZoom.zoomTier, semanticZoom.expandedSubsystemIds],
+  );
+
+  const foldedMetaRef = useRef<FoldedHydroMeta>({
+    stageIr,
+    subsystems: blueprint?.subsystems,
+    tier: semanticZoom.zoomTier,
+    expandedSubsystemIds: semanticZoom.expandedSubsystemIds,
+  });
+  foldedMetaRef.current = {
+    stageIr,
+    subsystems: blueprint?.subsystems,
+    tier: semanticZoom.zoomTier,
+    expandedSubsystemIds: semanticZoom.expandedSubsystemIds,
+  };
+
+  // Pick the most salient subsystem (highest live critCount -> warnCount -> first subsystem) for Focus fallback
+  const pickFallbackSubsystemId = useCallback((): string | null => {
+    const subs = folded.subsystems;
+    if (subs.length === 0) return null;
+    const liveFrame = conductor.getActiveFrame();
+    if (!liveFrame) return subs[0].id;
+    let bestId = subs[0].id;
+    let bestScore = -1;
+    for (const sub of subs) {
+      let score = 0;
+      for (const nid of sub.nodeIds) {
+        const h = liveFrame.nodeFrames[nid]?.health;
+        if (h === 'critical') score += 100;
+        else if (h === 'warning') score += 10;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = sub.id;
+      }
+    }
+    return bestId;
+  }, [folded.subsystems, conductor]);
+
+  // Compute 2D serpentine pipe layout with mental-map preservation inside each zoom tier
   const layout = useMemo(() => {
     const aspectRatio = blueprint?.centerpiece.aspectRatio ?? 'square';
     const density = blueprint?.theme.density ?? 'balanced';
+    const prev =
+      prevTierRef.current === semanticZoom.zoomTier ? prevLayoutRef.current : undefined;
+    prevTierRef.current = semanticZoom.zoomTier;
     const next = computeSerpentineLayout(
-      stageIr,
+      folded.virtualIr,
       viewport,
-      aspectRatio,
-      density,
-      prevLayoutRef.current,
+      {
+        aspectRatio,
+        density,
+        nodeToSubsystem: folded.nodeToSubsystem,
+      },
+      prev,
     );
     prevLayoutRef.current = next;
     return next;
-  }, [stageIr, viewport, blueprint?.centerpiece.aspectRatio, blueprint?.theme.density]);
+  }, [
+    folded,
+    viewport,
+    blueprint?.centerpiece.aspectRatio,
+    blueprint?.theme.density,
+    semanticZoom.zoomTier,
+  ]);
+
+  const enclosures = useMemo(
+    () => computeSubsystemEnclosures(layout, folded),
+    [layout, folded],
+  );
+
+  const isVirtualPanWorld =
+    semanticZoom.zoomTier === 'L2_MICRO' &&
+    (layout.viewport.width > viewport.width + 8 ||
+      layout.viewport.height > viewport.height + 8);
+  const isVirtualPanWorldRef = useRef<boolean>(isVirtualPanWorld);
+  isVirtualPanWorldRef.current = isVirtualPanWorld;
+
+  const centerMicroCamera = useCallback(() => {
+    if (!isVirtualPanWorld) {
+      conductor.resetMicroCamera(0, 0, 1);
+      return;
+    }
+    const focusEnc = enclosures.find(e =>
+      semanticZoom.expandedSubsystemIds.includes(e.subsystemId),
+    );
+    const targetCx = focusEnc
+      ? focusEnc.x + focusEnc.w * 0.5
+      : layout.cavity.x + layout.cavity.w * 0.5;
+    const targetCy = focusEnc
+      ? focusEnc.y + focusEnc.h * 0.5
+      : layout.cavity.y + layout.cavity.h * 0.5;
+    conductor.resetMicroCamera(
+      viewport.width * 0.5 - targetCx,
+      viewport.height * 0.5 - targetCy,
+      1,
+    );
+  }, [
+    isVirtualPanWorld,
+    conductor,
+    enclosures,
+    semanticZoom.expandedSubsystemIds,
+    layout.cavity,
+    viewport.width,
+    viewport.height,
+  ]);
+
+  // Keep L2 virtual camera bounds synced & auto-center on entering virtual pan mode
+  const prevVirtualRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!isVirtualPanWorld) {
+      conductor.setMicroCameraBounds(null);
+      conductor.resetMicroCamera(0, 0, 1);
+      if (panLayerRef.current) {
+        panLayerRef.current.style.transform = 'translate3d(0px, 0px, 0)';
+      }
+      prevVirtualRef.current = false;
+      return;
+    }
+    conductor.setMicroCameraBounds({
+      minPanX: Math.min(0, viewport.width - layout.viewport.width),
+      maxPanX: 0,
+      minPanY: Math.min(0, viewport.height - layout.viewport.height),
+      maxPanY: 0,
+    });
+    if (!prevVirtualRef.current) {
+      prevVirtualRef.current = true;
+      centerMicroCamera();
+    }
+  }, [
+    isVirtualPanWorld,
+    conductor,
+    viewport.width,
+    viewport.height,
+    layout.viewport.width,
+    layout.viewport.height,
+    centerMicroCamera,
+  ]);
+
+  // 60fps Imperative CSS GPU Transform sync for L2 pan world (0 React re-renders during drag!)
+  useEffect(() => {
+    const applyTransform = (cam: MicroCameraState) => {
+      const el = panLayerRef.current;
+      if (!el) return;
+      if (!isVirtualPanWorldRef.current) {
+        el.style.transform = 'translate3d(0px, 0px, 0)';
+        return;
+      }
+      el.style.transform = `translate3d(${Math.round(cam.panX)}px, ${Math.round(cam.panY)}px, 0) scale(${cam.scale})`;
+    };
+    applyTransform(conductor.getMicroCamera());
+    return conductor.subscribeMicroCamera(applyTransform);
+  }, [conductor, hasNodes]);
+
+  // Silky Mouse Wheel + Mac Trackpad Pinch + Safari Gesture -> 3-Tier Semantic Zoom
+  useEffect(() => {
+    const el = stageViewportRef.current;
+    if (!el || !hasNodes) return;
+
+    const resolveHoveredSubsystem = (clientX?: number, clientY?: number, target?: EventTarget | null) => {
+      const targetEl = target as HTMLElement | null;
+      const direct = targetEl?.closest?.('[data-subsystem-id]') as HTMLElement | null;
+      if (direct) return direct.getAttribute('data-subsystem-id');
+      if (hoveredSubRef.current) return hoveredSubRef.current;
+      if (
+        typeof clientX === 'number' &&
+        typeof clientY === 'number' &&
+        (clientX !== 0 || clientY !== 0) &&
+        typeof document.elementsFromPoint === 'function'
+      ) {
+        const stack = document.elementsFromPoint(clientX, clientY);
+        for (const node of stack) {
+          const hit = (node as HTMLElement).closest?.('[data-subsystem-id]') as HTMLElement | null;
+          if (hit) return hit.getAttribute('data-subsystem-id');
+        }
+      }
+      return null;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 1 && !e.ctrlKey) return;
+      e.preventDefault();
+      const hoveredSubsystemId = resolveHoveredSubsystem(e.clientX, e.clientY, e.target);
+      conductor.applySemanticWheelGesture({
+        deltaY: e.deltaY,
+        ctrlKey: e.ctrlKey,
+        hoveredSubsystemId,
+        fallbackSubsystemId: pickFallbackSubsystemId(),
+      });
+    };
+
+    let safariTriggered = false;
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      safariTriggered = false;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const scale = (e as Event & { scale?: number }).scale ?? 1;
+      if (safariTriggered) return;
+      if (scale > 1.08) {
+        safariTriggered = true;
+        conductor.applySemanticWheelGesture({
+          deltaY: -45,
+          ctrlKey: true,
+          hoveredSubsystemId: hoveredSubRef.current,
+          fallbackSubsystemId: pickFallbackSubsystemId(),
+        });
+      } else if (scale < 0.92) {
+        safariTriggered = true;
+        conductor.applySemanticWheelGesture({
+          deltaY: 45,
+          ctrlKey: true,
+          hoveredSubsystemId: hoveredSubRef.current,
+          fallbackSubsystemId: pickFallbackSubsystemId(),
+        });
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('gesturestart', onGestureStart, { passive: false });
+    el.addEventListener('gesturechange', onGestureChange, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('gesturestart', onGestureStart);
+      el.removeEventListener('gesturechange', onGestureChange);
+    };
+  }, [conductor, hasNodes, pickFallbackSubsystemId]);
+
+  // 60fps Zero-Render Pointer Drag-Pan in L2_MICRO Virtual World
+  useEffect(() => {
+    const el = stageViewportRef.current;
+    if (!el || !hasNodes) return;
+
+    let panning = false;
+    let moved = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0 || !isVirtualPanWorldRef.current) return;
+      if (conductor.getInteractionTool() !== 'pointer' || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest('button, input, a, .cp-minimap, .cp-flow-node, .cp-macro-card, .cp-cavity-host')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      panning = true;
+      moved = false;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      el.setAttribute('data-panning', 'true');
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!panning) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      conductor.panMicroCameraBy(dx, dy);
+    };
+
+    const endPan = () => {
+      if (!panning) return;
+      panning = false;
+      el.removeAttribute('data-panning');
+      if (!moved) {
+        conductor.clearNodeSelection();
+      }
+    };
+
+    el.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', endPan);
+    window.addEventListener('pointercancel', endPan);
+    return () => {
+      el.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', endPan);
+      window.removeEventListener('pointercancel', endPan);
+    };
+  }, [conductor, hasNodes]);
 
   const nodeSpecById = useMemo(() => {
     const map = new Map<string, AutoFlowIR['nodes'][number]>();
     for (const n of stageIr.nodes) map.set(n.id, n);
+    return map;
+  }, [stageIr.nodes]);
+
+  const childTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of stageIr.nodes) map.set(n.id, n.title || n.id);
     return map;
   }, [stageIr.nodes]);
 
@@ -1315,21 +1738,43 @@ export default function CockpitStage({
 
   const stepOrderByNodeId = useMemo(() => {
     const map = new Map<string, number>();
-    const backbone = layout.nodeList.filter(n => !n.isSideTap);
-    // Prefer layout-engine's explicit topological `stepOrder` when available; fall back to rank/subTrack topological order
+    stageIr.nodes.forEach((n, idx) => {
+      map.set(n.id, idx + 1);
+    });
+    const backbone = layout.nodeList.filter(n => !n.isSideTap && !n.isMacroCluster);
     const sorted = [...backbone].sort((a, b) => {
-      const aStep = (a as { stepOrder?: number }).stepOrder;
-      const bStep = (b as { stepOrder?: number }).stepOrder;
-      if (typeof aStep === 'number' && typeof bStep === 'number') return aStep - bStep;
+      if (typeof a.stepOrder === 'number' && typeof b.stepOrder === 'number') {
+        return a.stepOrder - b.stepOrder;
+      }
       if (a.rank !== b.rank) return a.rank - b.rank;
       return a.subTrack - b.subTrack;
     });
     sorted.forEach((box, idx) => {
-      const explicit = (box as { stepOrder?: number }).stepOrder;
-      map.set(box.nodeId, typeof explicit === 'number' ? explicit : idx + 1);
+      if (semanticZoom.zoomTier === 'L2_MICRO') {
+        map.set(box.nodeId, typeof box.stepOrder === 'number' ? box.stepOrder : idx + 1);
+      }
     });
     return map;
-  }, [layout]);
+  }, [stageIr.nodes, layout, semanticZoom.zoomTier]);
+
+  const handleHoverSubsystem = useCallback((subId: string | null) => {
+    hoveredSubRef.current = subId;
+  }, []);
+
+  const handleExpandSubsystem = useCallback(
+    (subId: string) => {
+      conductor.expandSubsystem(subId);
+    },
+    [conductor],
+  );
+
+  const handleSelectSubsystemNodes = useCallback(
+    (childNodeIds: readonly string[]) => {
+      conductor.selectNodeRegion(childNodeIds);
+      if (childNodeIds.length > 0) setAiOpen(true);
+    },
+    [conductor],
+  );
 
   const archetype: CockpitThemeArchetype = blueprint?.theme.archetype ?? 'rhine';
   const density = blueprint?.theme.density ?? 'balanced';
@@ -1356,6 +1801,7 @@ export default function CockpitStage({
         className="ck-root cp-shell"
         data-cockpit-theme={archetype}
         data-density={density}
+        data-zoom-tier={semanticZoom.zoomTier}
         data-motion={reduced ? 'reduce' : undefined}
         style={paletteVars}
       >
@@ -1429,8 +1875,12 @@ export default function CockpitStage({
             ))}
           </div>
 
-          {/* 3-Level Semantic Zoom (LOD) */}
-          <LodControls conductor={conductor} />
+          {/* 3-Tier Hierarchical Semantic Zoom (Macro / Focus / Micro) */}
+          <ZoomTierControls
+            conductor={conductor}
+            disabled={!hasNodes}
+            onPickFallbackSubsystem={pickFallbackSubsystemId}
+          />
 
           <div className="cp-top-spacer" />
 
@@ -1567,6 +2017,8 @@ export default function CockpitStage({
                   <StageRuler
                     conductor={conductor}
                     hydroControlRef={hydroControlRef}
+                    folded={folded}
+                    isVirtualPanWorld={isVirtualPanWorld}
                   />
 
                   {/* Emergency-Only Main-Screen Intercept (slim flex-flow strip above viewport -> 0 node occlusion) */}
@@ -1584,69 +2036,167 @@ export default function CockpitStage({
                     </div>
                   )}
 
-                  <div ref={stageViewportRef} className="cp-stage-viewport">
-                    {/* L1 Static SVG Pipe Casing (memoized) */}
-                    <StaticPipeLayer layout={layout} />
-
-                    {/* L3 Native 60fps Canvas 2D Hydro-Flow Kernel (0 React re-renders) */}
-                    {blueprint && (
-                      <HydroCanvasHost
-                        layout={layout}
-                        theme={blueprint.theme}
-                        conductor={conductor}
-                        reduced={reduced}
-                        hydroControlRef={hydroControlRef}
-                      />
-                    )}
-
-                    {/* Central Hero Cavity hosting Centerpiece Prefab */}
-                    {blueprint && (
-                      <CenterpieceHost
-                        blueprint={blueprint}
-                        conductor={conductor}
-                        cavity={layout.cavity}
-                        reduced={reduced}
-                      />
-                    )}
-
-                    {/* Positioned 3-Level Semantic Zoom FlowNodeCards */}
-                    {layout.nodeList.map((box, idx) => {
-                      const spec = nodeSpecById.get(box.nodeId);
-                      const tap = box.tapId ? tapById.get(box.tapId) : undefined;
-                      const binding = blueprint?.nodeBindings[box.nodeId];
-                      const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
-                      const label = box.isSideTap
-                        ? resolveFriendlyTapTitle(box.tapId, tap?.at ?? box.tapAt)
-                        : spec?.title ?? box.nodeId;
-                      return (
-                        <FlowNodeCard
-                          key={box.nodeId}
-                          nodeId={box.nodeId}
-                          indexNo={String(stepNo).padStart(2, '0')}
-                          title={label}
-                          nodeSpec={spec}
-                          attention={binding?.attention ?? box.tier}
-                          isSideTap={box.isSideTap}
-                          tapLabel={box.isSideTap ? resolveFriendlyTapSub(tap?.ttlDays) : undefined}
-                          x={box.x}
-                          y={box.y}
-                          width={box.w}
-                          height={box.h}
-                          conductor={conductor}
-                          onClick={(nid, shiftKey) => {
-                            conductor.selectSingleNode(nid, shiftKey);
-                            if (conductor.getSelectedNodes().nodeIds.length > 0) {
-                              setAiOpen(true);
+                  <div
+                    ref={stageViewportRef}
+                    className={`cp-stage-viewport${isVirtualPanWorld ? ' is-pannable' : ''}`}
+                    data-zoom-tier={semanticZoom.zoomTier}
+                    data-virtual-pan={isVirtualPanWorld ? 'true' : undefined}
+                  >
+                    <div
+                      ref={panLayerRef}
+                      className={`cp-micro-world${isVirtualPanWorld ? ' is-virtual' : ''}`}
+                      style={
+                        isVirtualPanWorld
+                          ? {
+                              width: `${layout.viewport.width}px`,
+                              height: `${layout.viewport.height}px`,
                             }
+                          : { width: '100%', height: '100%' }
+                      }
+                    >
+                      {/* L1 Static SVG Pipe Casing (memoized) */}
+                      <StaticPipeLayer layout={layout} />
+
+                      {/* Subsystem Architectural Enclosure Brackets (L1 Focus & L2 Micro zone bands) */}
+                      {enclosures.map((enc, encIdx) => (
+                        <div
+                          key={`${enc.subsystemId}:${encIdx}`}
+                          className={`cp-sub-enclosure${
+                            semanticZoom.zoomTier === 'L1_FOCUS'
+                              ? ' is-focused ck-fission-in'
+                              : ' is-micro'
+                          }`}
+                          data-enclosure-id={enc.subsystemId}
+                          data-subsystem-id={enc.subsystemId}
+                          style={{
+                            left: `${enc.x}px`,
+                            top: `${enc.y}px`,
+                            width: `${enc.w}px`,
+                            height: `${enc.h}px`,
                           }}
+                        >
+                          <div className="cp-sub-enclosure-head">
+                            <span className="cp-sub-enclosure-code">{enc.code}</span>
+                            <strong title={enc.title}>{enc.title}</strong>
+                            <small className="cp-tabular">
+                              {semanticZoom.zoomTier === 'L1_FOCUS' ? '已剖开 ' : ''}
+                              {enc.childCount} 节点
+                              {enc.tapCount > 0 ? `+${enc.tapCount}T` : ''}
+                            </small>
+                            {semanticZoom.zoomTier === 'L1_FOCUS' && (
+                              <button
+                                type="button"
+                                className="cp-sub-enclosure-close"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  conductor.collapseSubsystem(enc.subsystemId);
+                                }}
+                                title="收拢回宏观子系统舱"
+                              >
+                                收拢 ×
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* L3 Native 60fps Canvas 2D Hydro-Flow Kernel (0 React re-renders) */}
+                      {blueprint && (
+                        <HydroCanvasHost
+                          layout={layout}
+                          theme={blueprint.theme}
+                          conductor={conductor}
+                          reduced={reduced}
+                          hydroControlRef={hydroControlRef}
+                          foldedMetaRef={foldedMetaRef}
                         />
-                      );
-                    })}
+                      )}
+
+                      {/* Central Hero Cavity hosting Centerpiece Prefab */}
+                      {blueprint && (
+                        <CenterpieceHost
+                          blueprint={blueprint}
+                          conductor={conductor}
+                          cavity={layout.cavity}
+                          reduced={reduced}
+                        />
+                      )}
+
+                      {/* Positioned Macro Super-Node Chassis OR 3-Level Semantic Zoom FlowNodeCards */}
+                      {layout.nodeList.map((box, idx) => {
+                        if (box.isMacroCluster) {
+                          const subId = box.subsystemId || box.nodeId.replace(/^macro:/, '');
+                          const cluster = folded.macroClusters[subId];
+                          if (!cluster) return null;
+                          return (
+                            <MacroClusterCard
+                              key={box.nodeId}
+                              cluster={cluster}
+                              childTitleById={childTitleById}
+                              x={box.x}
+                              y={box.y}
+                              width={box.w}
+                              height={box.h}
+                              conductor={conductor}
+                              onHoverSubsystem={handleHoverSubsystem}
+                              onExpandSubsystem={handleExpandSubsystem}
+                              onSelectSubsystemNodes={handleSelectSubsystemNodes}
+                            />
+                          );
+                        }
+
+                        const spec = nodeSpecById.get(box.nodeId);
+                        const tap = box.tapId ? tapById.get(box.tapId) : undefined;
+                        const binding = blueprint?.nodeBindings[box.nodeId];
+                        const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
+                        const label = box.isSideTap
+                          ? resolveFriendlyTapTitle(box.tapId, tap?.at ?? box.tapAt)
+                          : spec?.title ?? box.nodeId;
+                        return (
+                          <FlowNodeCard
+                            key={box.nodeId}
+                            nodeId={box.nodeId}
+                            indexNo={String(stepNo).padStart(2, '0')}
+                            title={label}
+                            nodeSpec={spec}
+                            attention={binding?.attention ?? box.tier}
+                            isSideTap={box.isSideTap}
+                            tapLabel={box.isSideTap ? resolveFriendlyTapSub(tap?.ttlDays) : undefined}
+                            x={box.x}
+                            y={box.y}
+                            width={box.w}
+                            height={box.h}
+                            conductor={conductor}
+                            onClick={(nid, shiftKey) => {
+                              conductor.selectSingleNode(nid, shiftKey);
+                              if (conductor.getSelectedNodes().nodeIds.length > 0) {
+                                setAiOpen(true);
+                              }
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {/* Pure-SVG Architectural Mini-Map HUD (L2_MICRO large virtual world only) */}
+                    {isVirtualPanWorld && blueprint && (
+                      <MicroMiniMap
+                        layout={layout}
+                        enclosures={enclosures}
+                        viewportWidth={viewport.width}
+                        viewportHeight={viewport.height}
+                        conductor={conductor}
+                        onResetCamera={centerMicroCamera}
+                        onCollapseToMacro={() => conductor.collapseAllToMacro()}
+                      />
+                    )}
 
                     {/* 60fps Imperative Marquee Box-Select Overlay */}
                     <StageMarqueeOverlay
                       stageRef={stageViewportRef}
                       layout={layout}
+                      folded={folded}
+                      isVirtualPanWorld={isVirtualPanWorld}
                       conductor={conductor}
                       onSelectionDone={() => setAiOpen(true)}
                     />
@@ -1687,7 +2237,12 @@ export default function CockpitStage({
 
         {/* Bottom Status Bar */}
         {blueprint ? (
-          <CockpitStatusBar blueprint={blueprint} layout={layout} conductor={conductor} />
+          <CockpitStatusBar
+            blueprint={blueprint}
+            layout={layout}
+            totalRawNodes={folded.totalRawNodes}
+            conductor={conductor}
+          />
         ) : isEmptyDraft ? (
           <footer className="cp-statusbar">
             <span>MODE · NL FACTORY</span>

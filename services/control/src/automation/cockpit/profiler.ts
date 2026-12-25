@@ -26,6 +26,10 @@ import {
   packTimeseriesRows,
 } from "../templates/aviation-pack";
 import { buildInitialEvalArenaRecords, EVAL_ARENA_DATASET } from "./eval-runner";
+import {
+  buildInitialCacheAuditMeshRecords,
+  CACHE_AUDIT_MESH_DATASET,
+} from "../templates/public-templates";
 
 export type ProfileExecutionOutput = {
   profile: AutomationCockpit.DryRunProfile;
@@ -638,7 +642,9 @@ export function buildFallbackDatasetsForIr(
   for (const node of ir.nodes) {
     if (node.kind === "source_table" || node.kind === "lookup_baseline") {
       const ds = node.config.dataset;
-      if ((datasets[ds]?.length ?? 0) === 0 && ds === EVAL_ARENA_DATASET) {
+      if ((datasets[ds]?.length ?? 0) === 0 && ds === CACHE_AUDIT_MESH_DATASET) {
+        datasets[ds] = buildInitialCacheAuditMeshRecords(asOf);
+      } else if ((datasets[ds]?.length ?? 0) === 0 && ds === EVAL_ARENA_DATASET) {
         datasets[ds] = buildInitialEvalArenaRecords(asOf);
       } else if ((datasets[ds]?.length ?? 0) === 0 && ds.startsWith("aviation_")) {
         const rows = loadAviationPack().filter((r) => r.dataset === ds);

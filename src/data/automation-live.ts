@@ -574,7 +574,8 @@ export type AutoTemplateSlug =
   | 'opensky'
   | 'ai-pulse'
   | 'bettafish-radar'
-  | 'model-eval-arena';
+  | 'model-eval-arena'
+  | 'cache-audit-mesh';
 
 export const autoApi = {
   createFlow: (body: string | { title?: string; existingDossierId?: string }) =>

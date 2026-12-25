@@ -38,8 +38,8 @@
 .cp-topbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 8px 0 6px;
+  gap: 3px;
+  padding: 0 6px 0 5px;
   background: var(--ck-bg-panel-strong);
   border-bottom: 1px solid var(--ck-border-strong);
   z-index: 30;
@@ -50,8 +50,8 @@
 .cp-brand {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding-right: 6px;
+  gap: 4px;
+  padding-right: 5px;
   border-right: 1px solid var(--ck-border-subtle);
   flex-shrink: 0;
 }
@@ -67,7 +67,7 @@
   display: grid;
   gap: 2px;
   line-height: 1;
-  max-width: 76px;
+  max-width: 64px;
 }
 
 .cp-brand-title b {
@@ -95,8 +95,8 @@
 .cp-chrome-slot {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-right: 8px;
+  gap: 4px;
+  padding-right: 6px;
   border-right: 1px solid var(--ck-border-subtle);
   flex-shrink: 0;
   overflow: visible;
@@ -114,10 +114,10 @@
 }
 
 .cp-chrome-slot .wb-crumb-file {
-  max-width: 118px;
-  padding: 0 5px !important;
-  gap: 4px !important;
-  font-size: 10px !important;
+  max-width: 98px;
+  padding: 0 4px !important;
+  gap: 3px !important;
+  font-size: 9.5px !important;
   overflow: hidden;
 }
 
@@ -188,12 +188,12 @@
 
 .cp-seg button {
   height: 24px;
-  padding: 0 4.5px;
+  padding: 0 4px;
   border: 0;
   border-right: 1px solid var(--ck-border-subtle);
   background: transparent;
   color: var(--ck-ink-muted);
-  font: 600 9px/1 var(--ck-font-ui);
+  font: 600 8.8px/1 var(--ck-font-ui);
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms, color 120ms;
@@ -222,17 +222,17 @@
 .cp-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
 .cp-btn {
   height: 24px;
-  padding: 0 5.5px;
+  padding: 0 5px;
   border: 1px solid var(--ck-border-strong);
   background: var(--ck-bg-panel);
   color: var(--ck-ink-primary);
-  font: 600 9px/1 var(--ck-font-mono);
+  font: 600 8.8px/1 var(--ck-font-mono);
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -1070,6 +1070,384 @@
   text-align: center;
   line-height: 1.5;
   color: var(--ck-ink-secondary);
+}
+
+/* ============================================================================
+   HIERARCHICAL SEMANTIC ZOOM (L0 MACRO · L1 FOCUS ENCLOSURES · L2 MICRO PAN)
+   Pure DOM + SVG + Canvas 2D — ZERO WebGL!
+   ============================================================================ */
+
+.cp-depth-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--ck-enclosure-border, var(--ck-border-strong));
+  background: var(--ck-enclosure-bg, var(--ck-bg-chip));
+  color: var(--ck-enclosure-label, var(--ck-ink-primary));
+  font: 700 8.5px/1 var(--ck-font-mono);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 310px;
+  flex-shrink: 1;
+}
+.cp-depth-pill[data-zoom-tier='L0_MACRO'] {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.cp-depth-pill[data-zoom-tier='L2_MICRO'] {
+  border-color: var(--ck-sev-ok);
+  color: var(--ck-sev-ok);
+}
+
+.cp-stage-viewport.is-pannable {
+  cursor: grab;
+  user-select: none;
+}
+.cp-stage-viewport.is-pannable[data-panning='true'] {
+  cursor: grabbing;
+}
+
+.cp-micro-world {
+  position: relative;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.cp-micro-world.is-virtual {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* ── Macro Super-Node Architectural Chassis (L0 & L1 collapsed peers) ────── */
+.cp-macro-card {
+  position: absolute !important;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0 !important;
+  overflow: hidden;
+  border: 1.5px solid var(--ck-macro-bezel, var(--ck-border-strong)) !important;
+  box-shadow:
+    inset 0 0 0 1px var(--ck-border-subtle),
+    var(--ck-shadow-panel);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.cp-macro-card:hover {
+  border-color: var(--ck-accent) !important;
+  box-shadow:
+    inset 0 0 0 1px var(--ck-accent-wash),
+    0 0 0 1px var(--ck-accent),
+    var(--ck-shadow-panel);
+  z-index: 16;
+}
+.cp-macro-card[data-selected='true'] {
+  border-color: var(--ck-select-ring, var(--ck-accent)) !important;
+  box-shadow:
+    0 0 0 2px var(--ck-select-ring, var(--ck-accent)),
+    var(--ck-select-glow, 0 0 18px rgba(224, 96, 20, 0.25)) !important;
+  z-index: 18;
+}
+
+.cp-macro-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 5px 4px 6px;
+  background: var(--ck-macro-header-bg, var(--ck-bg-well));
+  border-bottom: 1px solid var(--ck-border-subtle);
+  min-width: 0;
+}
+.cp-macro-code {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4.5px;
+  background: var(--ck-accent);
+  color: var(--ck-accent-ink);
+  font: 800 8.5px/1 var(--ck-font-mono);
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.cp-macro-code[data-tone='critical'] {
+  background: var(--ck-sev-critical);
+  color: #fff;
+}
+.cp-macro-code[data-tone='warn'] {
+  background: var(--ck-sev-warn);
+  color: #111;
+}
+.cp-macro-title {
+  flex: 1;
+  min-width: 0;
+  font: 700 10.5px/1.15 var(--ck-font-heading);
+  color: var(--ck-ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-macro-count {
+  padding: 1.5px 4px;
+  border: 1px solid var(--ck-border-subtle);
+  background: var(--ck-bg-panel);
+  color: var(--ck-ink-secondary);
+  font: 600 8px/1 var(--ck-font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-macro-drill-btn {
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 1px solid var(--ck-border-strong);
+  background: var(--ck-bg-panel-strong);
+  color: var(--ck-accent);
+  font: 800 11px/1 var(--ck-font-mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms, color 120ms, border-color 120ms;
+}
+.cp-macro-drill-btn:hover {
+  background: var(--ck-accent);
+  border-color: var(--ck-accent);
+  color: var(--ck-accent-ink);
+}
+
+.cp-macro-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px 2px;
+  min-width: 0;
+}
+.cp-macro-leds {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.cp-macro-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  background: var(--ck-ink-muted);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+}
+.cp-macro-led[data-tone='ok'] {
+  background: var(--ck-sev-ok);
+  box-shadow: 0 0 5px var(--ck-sev-ok);
+}
+.cp-macro-led[data-tone='warn'] {
+  background: var(--ck-sev-warn);
+  box-shadow: 0 0 5px var(--ck-sev-warn);
+}
+.cp-macro-led[data-tone='critical'] {
+  background: var(--ck-sev-critical);
+  box-shadow: 0 0 7px var(--ck-sev-critical);
+}
+
+.cp-macro-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.cp-macro-crit-badge {
+  padding: 1.5px 4px;
+  background: var(--ck-sev-critical);
+  color: #fff;
+  font: 800 7.8px/1 var(--ck-font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-macro-hero {
+  font: 800 11px/1 var(--ck-font-mono);
+  color: var(--ck-ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 78px;
+}
+
+.cp-macro-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 2px 6px 4px;
+  min-width: 0;
+}
+.cp-macro-xray {
+  flex: 1;
+  min-width: 0;
+  font: 600 8.5px/1.15 var(--ck-font-mono);
+  color: var(--ck-ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-macro-xray[data-status='critical'] {
+  color: var(--ck-sev-critical);
+}
+.cp-macro-xray[data-status='warn'] {
+  color: var(--ck-sev-warn);
+}
+.cp-macro-hint {
+  font-style: normal;
+  font: 600 7.5px/1 var(--ck-font-mono);
+  color: var(--ck-ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.cp-macro-card[data-tight='true'] .cp-macro-head {
+  padding: 3px 4px 3px 5px;
+}
+.cp-macro-card[data-tight='true'] .cp-macro-mid {
+  padding: 2px 5px 1px;
+}
+.cp-macro-card[data-tight='true'] .cp-macro-foot {
+  padding: 1px 5px 3px;
+}
+
+/* ── Subsystem Architectural Enclosure Brackets (L1 Focus & L2 Micro) ────── */
+.cp-sub-enclosure {
+  position: absolute;
+  z-index: 3;
+  border: 1.5px dashed var(--ck-enclosure-border, var(--ck-accent));
+  background: var(--ck-enclosure-bg, rgba(224, 96, 20, 0.05));
+  pointer-events: none;
+}
+.cp-sub-enclosure.is-micro {
+  border-width: 1px;
+  opacity: 0.82;
+}
+.cp-sub-enclosure-head {
+  position: absolute;
+  top: 2px;
+  left: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  background: var(--ck-bg-panel-strong);
+  border: 1px solid var(--ck-enclosure-border, var(--ck-border-strong));
+  color: var(--ck-enclosure-label, var(--ck-ink-primary));
+  font: 700 8.5px/1.1 var(--ck-font-mono);
+  pointer-events: auto;
+  z-index: 9;
+  max-width: calc(100% - 12px);
+}
+.is-macro-artery .cp-pipe-outer {
+  stroke-width: 14;
+}
+.is-macro-artery .cp-pipe-cavity {
+  stroke-width: 8.5;
+}
+.cp-sub-enclosure-code {
+  padding: 1px 4px;
+  background: var(--ck-enclosure-border, var(--ck-accent));
+  color: var(--ck-accent-ink, #fff);
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.cp-sub-enclosure-head strong {
+  font-family: var(--ck-font-heading);
+  color: var(--ck-ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-sub-enclosure-head small {
+  color: var(--ck-ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-sub-enclosure-close {
+  margin-left: 2px;
+  padding: 1.5px 5px;
+  border: 1px solid var(--ck-border-strong);
+  background: var(--ck-bg-panel);
+  color: var(--ck-ink-primary);
+  font: 700 8px/1 var(--ck-font-mono);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cp-sub-enclosure-close:hover {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent);
+  color: var(--ck-accent-ink);
+}
+
+/* ── Pure-SVG Architectural Mini-Map HUD (L2_MICRO bottom-right) ─────────── */
+.cp-minimap {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 26;
+  width: 178px;
+  padding: 4px 5px 5px;
+  background: var(--ck-minimap-bg, var(--ck-bg-panel-strong));
+  border: 1px solid var(--ck-border-strong);
+  box-shadow: var(--ck-shadow-panel);
+  backdrop-filter: blur(8px);
+  display: grid;
+  gap: 4px;
+  user-select: none;
+}
+.cp-minimap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font: 700 8px/1 var(--ck-font-mono);
+  color: var(--ck-ink-secondary);
+}
+.cp-minimap-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.cp-minimap-actions button {
+  height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--ck-border-strong);
+  background: var(--ck-bg-panel);
+  color: var(--ck-ink-primary);
+  font: 700 7.5px/1 var(--ck-font-mono);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cp-minimap-actions button:hover {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.cp-minimap-actions button.is-macro {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-wash);
+  color: var(--ck-accent);
+}
+.cp-minimap-svg {
+  display: block;
+  width: 168px;
+  height: 96px;
+  background: var(--ck-bg-canvas);
+  cursor: crosshair;
+}
+.cp-minimap-lens {
+  pointer-events: none;
 }
 
 /* ── Spatial Marquee Box-Select & Node Selection Ring ────────────────────── */

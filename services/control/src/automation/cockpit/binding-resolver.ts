@@ -139,6 +139,10 @@ function compactCapsuleLabel(label: string, maxChars = 8): string {
 
 function friendlyTapSummary(tap: Automation.Tap, hostNode?: Automation.NodeSpec): string {
   const lower = tap.id.toLowerCase();
+  if (lower.includes("privateaudit") || lower.includes("private")) return "私有审计隔离库";
+  if (lower.includes("intakeraw") || lower.includes("intake")) return "未消费流水冷存";
+  if (lower.includes("coldbucket") || lower.includes("cold")) return "7天低频观察桶";
+  if (lower.includes("proposalsnap") || lower.includes("proposal")) return "建议单归档快照";
   if (lower.includes("failcase") || lower.includes("fail")) return "错题冷存库";
   if (lower.includes("judge") || lower.includes("trace")) return "裁判依据冷存";
   if (lower.includes("baidu")) return "百度热榜冷存";
@@ -1644,20 +1648,25 @@ export function projectCockpitFrame(input: {
   }
 
   // ── 8. Top Live Marquee Ticker Ribbon (100% real frame telemetry) ───────
+  const isCacheMesh = ir.nodes.some(
+    (n) => n.id === "deviceGateway" || (n.kind === "source_table" && n.config.dataset === "haibo_cache_mesh"),
+  );
   const isEvalArena = ir.nodes.some(
     (n) => n.id === "evalSuiteSource" || (n.kind === "source_table" && n.config.dataset === "eval_arena_cases"),
   );
-  const tickerBadge = isEvalArena
-    ? "EVAL LIVE"
-    : profile.detectedDomainHint === "airspace_geo"
-      ? "ADS-B LIVE"
-      : profile.detectedDomainHint === "social_sentiment"
-        ? "WIRE LIVE"
-        : profile.detectedDomainHint === "risk_timeseries"
-          ? "OPS LIVE"
-          : profile.detectedDomainHint === "system_topology"
-            ? "SYS LIVE"
-            : "FLOW LIVE";
+  const tickerBadge = isCacheMesh
+    ? "MESH LIVE"
+    : isEvalArena
+      ? "EVAL LIVE"
+      : profile.detectedDomainHint === "airspace_geo"
+        ? "ADS-B LIVE"
+        : profile.detectedDomainHint === "social_sentiment"
+          ? "WIRE LIVE"
+          : profile.detectedDomainHint === "risk_timeseries"
+            ? "OPS LIVE"
+            : profile.detectedDomainHint === "system_topology"
+              ? "SYS LIVE"
+              : "FLOW LIVE";
 
   const tickerItems: AutomationCockpit.TickerItem[] = [];
   const seenTicker = new Set<string>();

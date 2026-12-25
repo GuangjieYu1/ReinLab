@@ -95,6 +95,15 @@
   --ck-select-ring: #e06014;
   --ck-select-glow: 0 0 0 2px rgba(224, 96, 20, 0.34), 0 6px 20px rgba(224, 96, 20, 0.16);
 
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(23, 21, 20, 0.36);
+  --ck-macro-header-bg: rgba(23, 21, 20, 0.055);
+  --ck-enclosure-border: rgba(224, 96, 20, 0.48);
+  --ck-enclosure-bg: rgba(224, 96, 20, 0.045);
+  --ck-enclosure-label: #b84a0b;
+  --ck-minimap-bg: rgba(251, 250, 247, 0.94);
+  --ck-minimap-viewport: rgba(224, 96, 20, 0.24);
+
   /* Micro-texture grid */
   --ck-grid-dot: rgba(23, 21, 20, 0.13);
   --ck-grid-line: rgba(23, 21, 20, 0.045);
@@ -211,6 +220,15 @@
   --ck-select-ring: #00ff88;
   --ck-select-glow: 0 0 0 2px rgba(0, 255, 136, 0.42), 0 0 22px rgba(0, 255, 136, 0.24);
 
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(0, 255, 136, 0.52);
+  --ck-macro-header-bg: rgba(0, 255, 136, 0.09);
+  --ck-enclosure-border: rgba(0, 255, 136, 0.46);
+  --ck-enclosure-bg: rgba(0, 255, 136, 0.045);
+  --ck-enclosure-label: #00ff88;
+  --ck-minimap-bg: rgba(4, 13, 10, 0.92);
+  --ck-minimap-viewport: rgba(0, 255, 136, 0.22);
+
   --ck-grid-dot: rgba(0, 255, 136, 0.15);
   --ck-grid-line: rgba(0, 255, 136, 0.055);
 
@@ -301,6 +319,15 @@
   --ck-select-ring: #d9381e;
   --ck-select-glow: 0 0 0 2px rgba(217, 56, 30, 0.30), 0 6px 18px rgba(217, 56, 30, 0.14);
 
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(27, 24, 23, 0.44);
+  --ck-macro-header-bg: rgba(27, 24, 23, 0.055);
+  --ck-enclosure-border: rgba(217, 56, 30, 0.44);
+  --ck-enclosure-bg: rgba(217, 56, 30, 0.038);
+  --ck-enclosure-label: #b92d17;
+  --ck-minimap-bg: rgba(255, 253, 248, 0.95);
+  --ck-minimap-viewport: rgba(217, 56, 30, 0.22);
+
   --ck-grid-dot: rgba(27, 24, 23, 0.09);
   --ck-grid-line: rgba(27, 24, 23, 0.045);
 
@@ -389,6 +416,15 @@
   --ck-marquee-border: rgba(0, 216, 255, 0.88);
   --ck-select-ring: #00d8ff;
   --ck-select-glow: 0 0 0 2px rgba(0, 216, 255, 0.44), 0 0 24px rgba(0, 216, 255, 0.28);
+
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(0, 216, 255, 0.54);
+  --ck-macro-header-bg: rgba(0, 216, 255, 0.095);
+  --ck-enclosure-border: rgba(0, 216, 255, 0.48);
+  --ck-enclosure-bg: rgba(0, 216, 255, 0.05);
+  --ck-enclosure-label: #7ef9ff;
+  --ck-minimap-bg: rgba(6, 12, 24, 0.92);
+  --ck-minimap-viewport: rgba(0, 216, 255, 0.24);
 
   --ck-grid-dot: rgba(0, 216, 255, 0.14);
   --ck-grid-line: rgba(0, 216, 255, 0.055);
@@ -894,7 +930,7 @@
   flex: 1;
 }
 
-/* ── CALM BREATHE MOTION PRIMITIVE (NO HARSH BLINKING) ────────────────────── */
+/* ── CALM BREATHE & GPU FISSION/MERGE MOTION PRIMITIVES ───────────────────── */
 @keyframes ck-calm-breathe {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.65; }
@@ -902,6 +938,22 @@
 
 .ck-breathe {
   animation: ck-calm-breathe var(--ck-breathe-duration, 3.4s) ease-in-out infinite;
+}
+
+@keyframes ck-fission-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ck-fission-in {
+  animation: ck-fission-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
 }
 
 /* ── REDUCED MOTION DISCIPLINE ────────────────────────────────────────────── */

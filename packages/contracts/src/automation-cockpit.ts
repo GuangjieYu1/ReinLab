@@ -316,6 +316,19 @@ export namespace AutomationCockpit {
     .strict()
   export type AlertRoutingSpec = z.infer<typeof AlertRoutingSpec>
 
+  export const BlueprintSubsystem = z
+    .object({
+      id: z.string().min(1).max(128),
+      code: z.string().min(1).max(16),
+      title: z.string().min(1).max(120),
+      description: z.string().max(300).optional(),
+      order: z.number().int().min(1).max(32),
+      nodeIds: z.array(z.string().min(1).max(128)).min(1),
+      tapIds: z.array(z.string().min(1).max(128)).optional(),
+    })
+    .strict()
+  export type BlueprintSubsystem = z.infer<typeof BlueprintSubsystem>
+
   export const CockpitBlueprint = z
     .object({
       schemaVersion: SchemaVersion,
@@ -329,6 +342,7 @@ export namespace AutomationCockpit {
       centerpiece: CenterpieceSpec,
       dockSlots: z.tuple([DockSlotSpec, DockSlotSpec, DockSlotSpec, DockSlotSpec]),
       alertRouting: AlertRoutingSpec,
+      subsystems: z.array(BlueprintSubsystem).optional(),
     })
     .strict()
   export type CockpitBlueprint = z.infer<typeof CockpitBlueprint>

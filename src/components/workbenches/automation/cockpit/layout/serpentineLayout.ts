@@ -31,9 +31,16 @@ export interface LayoutViewport {
   height: number;
 }
 
+export const MICRO_VIRTUAL_VIEWPORT: LayoutViewport = {
+  width: 2080,
+  height: 1160,
+};
+
 export interface CavityPreference {
   aspectRatio: CavityAspectRatio;
   density: LayoutDensity;
+  /** Optional node -> subsystem mapping (used in L1_FOCUS & L2_MICRO to keep subsystem children contiguous). */
+  nodeToSubsystem?: Record<string, string>;
 }
 
 /** Structural FlowIR input compatible with both @reinlab/contracts Automation.FlowIR and frontend AutoFlowIR. */
@@ -83,6 +90,10 @@ export interface SerpentineNodeBox extends AutomationCockpit.LayoutNodeBox {
   subTrack: number;
   subTrackCount: number;
   isSideTap: boolean;
+  /** True when this box represents a collapsed `macro:<subsystemId>` super-node. */
+  isMacroCluster: boolean;
+  /** Subsystem ID owning this macro cluster or child node, when known. */
+  subsystemId?: string;
   hostNodeId?: string;
   tapId?: string;
   tapAt?: string;
@@ -218,15 +229,69 @@ function reserveCentralCavity(
   viewport: LayoutViewport,
   pref: CavityPreference,
   metrics: DensityMetrics,
-  highDensityHints?: { isHighDensity: boolean; maxRankWidth: number },
+  hints?: { isHighDensity: boolean; isMicroMega: boolean; isPureMacro: boolean; maxRankWidth: number },
 ): CavityRect {
   const W = Math.max(480, viewport.width);
   const H = Math.max(320, viewport.height);
-  const isHighDensity = highDensityHints?.isHighDensity ?? false;
-  const maxRankWidth = highDensityHints?.maxRankWidth ?? 1;
+  const isHighDensity = hints?.isHighDensity ?? false;
+  const isMicroMega = hints?.isMicroMega ?? false;
+  const isPureMacro = hints?.isPureMacro ?? false;
+  const maxRankWidth = hints?.maxRankWidth ?? 1;
+
+  if (isMicroMega) {
+    // Expanded L2 Micro virtual circuit canvas (e.g. 2080x1160): prominent centerpiece
+    // surrounded by generous 360px upper/lower decks and 800px left/right flanks.
+    const margin = 28;
+    const h = Math.round(clamp(H * 0.26, 240, 320));
+    const w = Math.round(
+      pref.aspectRatio === 'wide' ? clamp(h * 1.32, 320, 420) : clamp(h * 1.14, 280, 360),
+    );
+    const x = Math.round((W - w) * 0.5);
+    const y = Math.round((H - h) * 0.5);
+    return {
+      x,
+      y,
+      w,
+      h,
+      margin,
+      keepOut: {
+        x: x - margin,
+        y: y - margin,
+        w: w + margin * 2,
+        h: h + margin * 2,
+      },
+    };
+  }
+
+  if (isPureMacro) {
+    // L0 Macro (4-6 super-nodes): spacious hero centerpiece with generous macro card corridors
+    const margin = Math.round(clamp(Math.min(W, H) * 0.04, 18, 28));
+    const maxCavityH = Math.max(140, H - 2 * (metrics.outerPadY + margin + 96));
+    const h = Math.round(clamp(H * 0.38, 160, Math.min(248, maxCavityH)));
+    const w = Math.round(
+      pref.aspectRatio === 'wide'
+        ? clamp(h * 1.44, 210, Math.min(340, W * 0.36))
+        : clamp(h * 1.14, 190, Math.min(280, W * 0.28)),
+    );
+    const x = Math.round((W - w) * 0.5);
+    const y = Math.round((H - h) * 0.5);
+    return {
+      x,
+      y,
+      w,
+      h,
+      margin,
+      keepOut: {
+        x: x - margin,
+        y: y - margin,
+        w: w + margin * 2,
+        h: h + margin * 2,
+      },
+    };
+  }
 
   if (isHighDensity) {
-    // High-density 13+ node flows: keep cavity prominent (~224–250px) while guaranteeing
+    // High-density 13–18 node flows: keep cavity prominent (~224–250px) while guaranteeing
     // enough vertical top/bottom corridor height for 3-high parallel stacks and wide flanks for 2x2 quads.
     const margin = H >= 560 ? 14 : 12;
     const outerY = H >= 560 ? 8 : 6;
@@ -572,6 +637,11 @@ function assignRanksToBands(
   ranks: readonly string[][],
   totalNodes: number,
   previousLayout?: SerpentineLayoutResult,
+  options?: {
+    isMixedFocus?: boolean;
+    isMicroMega?: boolean;
+    nodeToSubsystem?: Record<string, string>;
+  },
 ): BandAssignment {
   const R = ranks.length;
   const empty: BandAssignment['bandRanks'] = {
@@ -606,6 +676,125 @@ function assignRanksToBands(
     for (let i = a; i < b; i++) s += rankSizes[i];
     return s;
   };
+
+  // Determine per-rank cluster key for atomic L1_FOCUS expanded-subsystem keeping & L2 subsystem alignment
+  const isMixedFocus = options?.isMixedFocus ?? false;
+  const isMicroMega = options?.isMicroMega ?? false;
+  const nodeToSub = options?.nodeToSubsystem;
+
+  const rankIsMacro = ranks.map((r) => r.every((id) => id.startsWith('macro:')));
+  const rankClusterKey = ranks.map((r, idx) => {
+    if (rankIsMacro[idx]) return `macro:${r[0]}`;
+    const sub = nodeToSub?.[r[0]];
+    if (sub) return `sub:${sub}`;
+    return isMixedFocus ? 'expanded:default' : `rank:${idx}`;
+  });
+
+  // Special Focus+Context L1 partitioning: keep every expanded subsystem's children atomically
+  // in ONE dedicated band so its SubsystemEnclosure never splits across a corner or touches macros!
+  if (isMixedFocus && R >= 3) {
+    const bandSlicePenalty = (a: number, b: number): number => {
+      if (a >= b) return 0;
+      let hasMacro = false;
+      let hasExpanded = false;
+      for (let i = a; i < b; i++) {
+        if (rankIsMacro[i]) hasMacro = true;
+        else hasExpanded = true;
+      }
+      // Strongly prefer isolating expanded subsystem children in their own clean band
+      return hasMacro && hasExpanded ? 48 : 0;
+    };
+
+    const splitCutPenalty = (cut: number): number => {
+      if (cut <= 0 || cut >= R) return 0;
+      if (!rankIsMacro[cut - 1] && !rankIsMacro[cut] && rankClusterKey[cut - 1] === rankClusterKey[cut]) {
+        return 1000; // never split an expanded subsystem across two bands
+      }
+      return 0;
+    };
+
+    let bestChoice: { shape: 'c_shape' | 'full_loop'; cuts: number[]; cost: number } = {
+      shape: 'c_shape',
+      cuts: [1, Math.min(2, R - 1)],
+      cost: Infinity,
+    };
+
+    // Evaluate 3-band C-shape partitions
+    for (let s1 = 1; s1 <= R - 2; s1++) {
+      for (let s2 = s1 + 1; s2 <= R - 1; s2++) {
+        const topN = sumRange(0, s1);
+        const rightN = sumRange(s1, s2);
+        const botN = sumRange(s2, R);
+        const rightOnlyMacro = Array.from({ length: s2 - s1 }, (_, k) => rankIsMacro[s1 + k]).every(Boolean);
+        // If right flank holds only macros, keep it to <= 2 macros so they don't stack too tight
+        const macroFlankPenalty = rightOnlyMacro && rightN > 2 ? (rightN - 2) * 12 : 0;
+        const cost =
+          splitCutPenalty(s1) +
+          splitCutPenalty(s2) +
+          bandSlicePenalty(0, s1) +
+          bandSlicePenalty(s1, s2) +
+          bandSlicePenalty(s2, R) +
+          macroFlankPenalty +
+          Math.abs(topN - totalNodes * 0.36) * 0.9 +
+          Math.abs(rightN - totalNodes * 0.28) * 0.8 +
+          Math.abs(botN - totalNodes * 0.36) * 0.9;
+        if (cost < bestChoice.cost) {
+          bestChoice = { shape: 'c_shape', cuts: [s1, s2], cost };
+        }
+      }
+    }
+
+    // Evaluate 4-band full_loop partitions (ideal when S05 or S06 is expanded!)
+    if (R >= 4) {
+      for (let s1 = 1; s1 <= R - 3; s1++) {
+        for (let s2 = s1 + 1; s2 <= R - 2; s2++) {
+          for (let s3 = s2 + 1; s3 <= R - 1; s3++) {
+            const topN = sumRange(0, s1);
+            const rightN = sumRange(s1, s2);
+            const botN = sumRange(s2, s3);
+            const leftN = sumRange(s3, R);
+            const rightOnlyMacro = Array.from({ length: s2 - s1 }, (_, k) => rankIsMacro[s1 + k]).every(Boolean);
+            const leftOnlyMacro = Array.from({ length: R - s3 }, (_, k) => rankIsMacro[s3 + k]).every(Boolean);
+            const macroFlankPenalty =
+              (rightOnlyMacro && rightN > 2 ? (rightN - 2) * 12 : 0) +
+              (leftOnlyMacro && leftN > 2 ? (leftN - 2) * 12 : 0);
+            const cost =
+              splitCutPenalty(s1) +
+              splitCutPenalty(s2) +
+              splitCutPenalty(s3) +
+              bandSlicePenalty(0, s1) +
+              bandSlicePenalty(s1, s2) +
+              bandSlicePenalty(s2, s3) +
+              bandSlicePenalty(s3, R) +
+              macroFlankPenalty +
+              Math.abs(topN - totalNodes * 0.32) * 0.9 +
+              Math.abs(rightN - totalNodes * 0.20) * 0.8 +
+              Math.abs(botN - totalNodes * 0.32) * 0.9 +
+              Math.abs(leftN - totalNodes * 0.16) * 0.8 +
+              0.4; // slight tie-breaker for simpler C-shape when equal
+            if (cost < bestChoice.cost) {
+              bestChoice = { shape: 'full_loop', cuts: [s1, s2, s3], cost };
+            }
+          }
+        }
+      }
+    }
+
+    if (bestChoice.shape === 'c_shape') {
+      const [s1, s2] = bestChoice.cuts;
+      for (let i = 0; i < s1; i++) empty.top_lr.push(i);
+      for (let i = s1; i < s2; i++) empty.right_tb.push(i);
+      for (let i = s2; i < R; i++) empty.bottom_rl.push(i);
+      return { shape: 'c_shape', bandRanks: empty };
+    } else {
+      const [s1, s2, s3] = bestChoice.cuts;
+      for (let i = 0; i < s1; i++) empty.top_lr.push(i);
+      for (let i = s1; i < s2; i++) empty.right_tb.push(i);
+      for (let i = s2; i < s3; i++) empty.bottom_rl.push(i);
+      for (let i = s3; i < R; i++) empty.left_bt.push(i);
+      return { shape: 'full_loop', bandRanks: empty };
+    }
+  }
 
   // 1-7 backbone nodes -> U-shape (top_lr -> bottom_rl)
   if (totalNodes <= 7 || R === 2) {
@@ -686,16 +875,22 @@ function assignRanksToBands(
   let bestS2 = 2;
   let bestS3 = 3;
   let bestCost = Infinity;
-  const targetTop = totalNodes * 0.34;
-  const targetRight = totalNodes * 0.16;
-  const targetBot = totalNodes * 0.34;
-  const targetLeft = totalNodes * 0.16;
+  const targetTop = totalNodes * (isMicroMega ? 0.33 : 0.34);
+  const targetRight = totalNodes * (isMicroMega ? 0.17 : 0.16);
+  const targetBot = totalNodes * (isMicroMega ? 0.33 : 0.34);
+  const targetLeft = totalNodes * (isMicroMega ? 0.17 : 0.16);
+  const maxFlankRanks = isMicroMega ? Math.max(6, Math.ceil(R * 0.28)) : 3;
+
+  const subBoundaryPenalty = (cut: number): number => {
+    if (!nodeToSub || cut <= 0 || cut >= R) return 0;
+    return rankClusterKey[cut - 1] === rankClusterKey[cut] ? 12 : 0;
+  };
 
   for (let s1 = 1; s1 <= R - 3; s1++) {
     for (let s2 = s1 + 1; s2 <= R - 2; s2++) {
-      if (s2 - s1 > 3) continue;
+      if (s2 - s1 > maxFlankRanks) continue;
       for (let s3 = s2 + 1; s3 <= R - 1; s3++) {
-        if (R - s3 > 3) continue;
+        if (R - s3 > maxFlankRanks) continue;
         const topN = sumRange(0, s1);
         const rightN = sumRange(s1, s2);
         const botN = sumRange(s2, s3);
@@ -716,7 +911,10 @@ function assignRanksToBands(
           Math.abs(rightN - targetRight) * 1.15 +
           Math.abs(botN - targetBot) +
           Math.abs(leftN - targetLeft) * 1.15 +
-          wideHorizontalPenalty;
+          wideHorizontalPenalty +
+          subBoundaryPenalty(s1) +
+          subBoundaryPenalty(s2) +
+          subBoundaryPenalty(s3);
 
         let mCost = 0;
         for (let i = 0; i < s1; i++) mCost += mentalPenalty(i, 'top_lr');
@@ -751,6 +949,11 @@ function attentionTierOf(kind: string, isSideTap: boolean): AutomationCockpit.At
   return 'flow';
 }
 
+function subsystemIdOf(nodeId: string, nodeToSubsystem?: Record<string, string>): string | undefined {
+  if (nodeId.startsWith('macro:')) return nodeId.slice('macro:'.length);
+  return nodeToSubsystem?.[nodeId];
+}
+
 function layoutHorizontalBand(
   band: 'top_lr' | 'bottom_rl',
   rankIndices: readonly number[],
@@ -762,9 +965,21 @@ function layoutHorizontalBand(
   rowIndex: number,
   rightPadOverride?: number,
   previousLayout?: SerpentineLayoutResult,
+  bandCtx?: {
+    isPureMacro: boolean;
+    isMixedFocus: boolean;
+    isMicroMega: boolean;
+    nodeToSubsystem?: Record<string, string>;
+  },
 ): { boxes: SerpentineNodeBox[]; rowBand: AutomationCockpit.LayoutRowBand } {
   const direction: 'ltr' | 'rtl' = band === 'top_lr' ? 'ltr' : 'rtl';
-  const yMin = band === 'top_lr' ? metrics.outerPadY : cavity.keepOut.y + cavity.keepOut.h;
+  const hasExpandedInBand =
+    Boolean(bandCtx?.isMixedFocus) &&
+    rankIndices.some((r) => graph.ranks[r].some((id) => !id.startsWith('macro:')));
+  const enclosureTopReserve = hasExpandedInBand ? 20 : 0;
+  const yMin =
+    (band === 'top_lr' ? metrics.outerPadY : cavity.keepOut.y + cavity.keepOut.h) +
+    enclosureTopReserve;
   const yMax = band === 'top_lr' ? cavity.keepOut.y : viewport.height - metrics.outerPadY;
   const availH = Math.max(40, yMax - yMin);
 
@@ -780,23 +995,112 @@ function layoutHorizontalBand(
     };
   }
 
-  // Adaptive node width so all columns fit cleanly inside [xMin, xMax]
-  let gapX = metrics.minGapX;
-  let nodeW = Math.min(metrics.baseNodeW, Math.floor((availW - (cols - 1) * gapX) / cols));
-  if (nodeW < 92) {
-    gapX = Math.max(8, Math.floor((availW - cols * 92) / Math.max(1, cols - 1)));
-    nodeW = Math.max(64, Math.floor((availW - (cols - 1) * gapX) / cols));
+  const macroW = bandCtx?.isPureMacro ? 196 : 186;
+  const macroH = bandCtx?.isPureMacro ? 80 : 72;
+
+  // Multi-row snake wrapping for mega L2 horizontal decks when >11 sequential columns wouldn't fit 1 row
+  const maxColsInOneRow = bandCtx?.isMicroMega
+    ? Math.max(8, Math.floor((availW + 16) / (metrics.baseNodeW + 16)))
+    : cols;
+  if (bandCtx?.isMicroMega && cols > maxColsInOneRow && availH >= 2 * metrics.baseNodeH + 36) {
+    const subRowCount = availH >= 3 * metrics.baseNodeH + 52 && cols > maxColsInOneRow * 2 ? 3 : 2;
+    const perRow = Math.ceil(cols / subRowCount);
+    const subRowGap = clamp(Math.floor((availH - subRowCount * metrics.baseNodeH) / (subRowCount + 1)), 18, 48);
+    const totalH = subRowCount * metrics.baseNodeH + (subRowCount - 1) * subRowGap;
+    const startY = yMin + (availH - totalH) * 0.5;
+    const boxes: SerpentineNodeBox[] = [];
+    const rowNodeIds: string[] = [];
+
+    for (let sr = 0; sr < subRowCount; sr++) {
+      const slice = rankIndices.slice(sr * perRow, (sr + 1) * perRow);
+      if (slice.length === 0) continue;
+      // Snake direction alternates per sub-row
+      const goLtr = band === 'top_lr' ? sr % 2 === 0 : sr % 2 === 1;
+      const ordered = goLtr ? slice : [...slice].reverse();
+      const rowY = round2(startY + sr * (metrics.baseNodeH + subRowGap));
+      const c = ordered.length;
+      const w = Math.min(metrics.baseNodeW, Math.floor((availW - (c - 1) * 16) / c));
+      const stepX = c === 1 ? 0 : (availW - w) / (c - 1);
+
+      ordered.forEach((rankIdx, idx) => {
+        const ids = graph.ranks[rankIdx];
+        const k = ids.length;
+        const cx = round2(c === 1 ? (xMin + xMax) * 0.5 : xMin + w * 0.5 + idx * stepX);
+        const x = round2(cx - w * 0.5);
+        const h = k === 1 ? metrics.baseNodeH : Math.max(44, Math.floor((metrics.baseNodeH * 1.15) / k));
+        ids.forEach((nodeId, subIdx) => {
+          const meta = graph.nodeMap.get(nodeId)!;
+          const y = round2(rowY + subIdx * (h + 4));
+          const cy = round2(y + h * 0.5);
+          const isMacro = nodeId.startsWith('macro:');
+          const subId = subsystemIdOf(nodeId, bandCtx?.nodeToSubsystem);
+          rowNodeIds.push(nodeId);
+          boxes.push({
+            id: nodeId,
+            nodeId,
+            row: rowIndex,
+            col: idx,
+            direction: goLtr ? 'ltr' : 'rtl',
+            x,
+            y,
+            width: w,
+            height: h,
+            w,
+            h,
+            cx,
+            cy,
+            tier: attentionTierOf(meta.kind, false),
+            lane: k > 1 ? 'branch' : 'main',
+            band,
+            rank: rankIdx,
+            stepOrder: stepOrderOf.get(nodeId) ?? 1,
+            subTrack: subIdx,
+            subTrackCount: k,
+            isSideTap: false,
+            isMacroCluster: isMacro,
+            ...(subId ? { subsystemId: subId } : {}),
+          });
+        });
+      });
+    }
+
+    const flowSortedIds = [...boxes].sort((a, b) => a.stepOrder - b.stepOrder).map((b) => b.nodeId);
+    return {
+      boxes,
+      rowBand: {
+        row: rowIndex,
+        direction,
+        y: round2(yMin),
+        height: round2(availH),
+        nodeIds: flowSortedIds.length > 0 ? flowSortedIds : rowNodeIds,
+      },
+    };
   }
 
   // Order ranks left-to-right on screen: top_lr is ascending, bottom_rl is descending
   const screenOrderRanks = band === 'top_lr' ? [...rankIndices] : [...rankIndices].reverse();
 
+  // Compute per-column widths (macro super-nodes get generous macroW; regular nodes get baseNodeW)
+  const colIsMacro = screenOrderRanks.map((r) => graph.ranks[r].every((id) => id.startsWith('macro:')));
+  const rawWidths = colIsMacro.map((m) => (m ? macroW : metrics.baseNodeW));
+  let gapX = metrics.minGapX;
+  const rawSumW = rawWidths.reduce((s, v) => s + v, 0);
+  const maxAllowedW = availW - (cols - 1) * gapX;
+  let scaleW = rawSumW > maxAllowedW && rawSumW > 0 ? maxAllowedW / rawSumW : 1;
+  if (scaleW < 0.62 && cols > 1) {
+    gapX = Math.max(8, Math.floor((availW - rawSumW * 0.62) / (cols - 1)));
+    scaleW = Math.min(1, Math.max(0.45, (availW - (cols - 1) * gapX) / rawSumW));
+  }
+  const colWidths = rawWidths.map((w) => Math.max(64, Math.floor(w * scaleW)));
+
   // Compute ideal evenly-spaced centers along X, blended with previousLayout anchors if surviving
+  const totalColW = colWidths.reduce((s, v) => s + v, 0);
+  const uniformGap = cols > 1 ? Math.max(gapX, (availW - totalColW) / (cols - 1)) : 0;
+  let accX = xMin;
   const vpscItems: VpscItem[] = screenOrderRanks.map((rankIdx, colPos) => {
-    const uniformX =
-      cols === 1
-        ? (xMin + xMax) * 0.5
-        : xMin + nodeW * 0.5 + (colPos / (cols - 1)) * (availW - nodeW);
+    const w = colWidths[colPos];
+    const uniformX = cols === 1 ? (xMin + xMax) * 0.5 : accX + w * 0.5;
+    accX += w + uniformGap;
 
     const ids = graph.ranks[rankIdx];
     let prevSum = 0;
@@ -813,13 +1117,13 @@ function layoutHorizontalBand(
 
     const desired =
       prevCnt > 0
-        ? clamp(prevSum / prevCnt, xMin + nodeW * 0.5, xMax - nodeW * 0.5)
+        ? clamp(prevSum / prevCnt, xMin + w * 0.5, xMax - w * 0.5)
         : uniformX;
 
     return {
       id: `rank:${rankIdx}`,
       desired,
-      size: nodeW,
+      size: w,
       weight: prevCnt > 0 ? 2.2 : 1.0,
     };
   });
@@ -831,15 +1135,18 @@ function layoutHorizontalBand(
 
   screenOrderRanks.forEach((rankIdx, colPos) => {
     const cx = round2(projectedX[colPos]);
+    const nodeW = colWidths[colPos];
     const ids = graph.ranks[rankIdx];
     const k = ids.length;
+    const isRankMacro = colIsMacro[colPos];
+    const targetH = isRankMacro ? macroH : metrics.baseNodeH;
     const minSubGap = k >= 3 ? 5 : 6;
     const subGap =
       k > 1 ? clamp(Math.floor((availH - k * 52) / (k - 1)), minSubGap, metrics.minGapY) : 0;
     const nodeH =
       k === 1
-        ? Math.min(metrics.baseNodeH, Math.max(36, Math.floor(availH - 4)))
-        : Math.min(metrics.baseNodeH, Math.max(34, Math.floor((availH - (k - 1) * subGap - 2) / k)));
+        ? Math.min(targetH, Math.max(36, Math.floor(availH - 4)))
+        : Math.min(targetH, Math.max(34, Math.floor((availH - (k - 1) * subGap - 2) / k)));
     const totalStackH = k * nodeH + (k - 1) * subGap;
     const startY = yMin + (availH - totalStackH) * 0.5;
 
@@ -848,6 +1155,8 @@ function layoutHorizontalBand(
       const y = round2(startY + subIdx * (nodeH + subGap));
       const x = round2(cx - nodeW * 0.5);
       const cy = round2(y + nodeH * 0.5);
+      const isMacro = nodeId.startsWith('macro:');
+      const subId = subsystemIdOf(nodeId, bandCtx?.nodeToSubsystem);
       rowNodeIds.push(nodeId);
       boxes.push({
         id: nodeId,
@@ -871,6 +1180,8 @@ function layoutHorizontalBand(
         subTrack: subIdx,
         subTrackCount: k,
         isSideTap: false,
+        isMacroCluster: isMacro,
+        ...(subId ? { subsystemId: subId } : {}),
       });
     });
   });
@@ -903,9 +1214,19 @@ function layoutVerticalFlankBand(
   rowIndex: number,
   rightPadOverride?: number,
   previousLayout?: SerpentineLayoutResult,
+  bandCtx?: {
+    isPureMacro: boolean;
+    isMixedFocus: boolean;
+    isMicroMega: boolean;
+    nodeToSubsystem?: Record<string, string>;
+  },
 ): { boxes: SerpentineNodeBox[]; rowBand: AutomationCockpit.LayoutRowBand } {
   const direction: 'ltr' | 'rtl' = band === 'right_tb' ? 'ltr' : 'rtl';
-  const yMin = cavity.keepOut.y;
+  const hasExpandedInBand =
+    Boolean(bandCtx?.isMixedFocus) &&
+    rankIndices.some((r) => graph.ranks[r].some((id) => !id.startsWith('macro:')));
+  const enclosureTopReserve = hasExpandedInBand ? 22 : 0;
+  const yMin = cavity.keepOut.y + enclosureTopReserve;
   const yMax = cavity.keepOut.y + cavity.keepOut.h;
   const availH = Math.max(60, yMax - yMin);
 
@@ -924,11 +1245,13 @@ function layoutVerticalFlankBand(
   // Top-to-bottom on screen: right_tb is ascending rank, left_bt is descending rank
   const screenOrderRanks = band === 'right_tb' ? [...rankIndices] : [...rankIndices].reverse();
   const maxSubInBand = Math.max(...screenOrderRanks.map((r) => graph.ranks[r].length));
+  const totalInBand = screenOrderRanks.reduce((s, r) => s + graph.ranks[r].length, 0);
 
   // Decide layout geometry inside flank:
   // (a) 2-column x N-row symmetrical grid when a single wide parallel rank (3+ nodes) occupies the flank
-  // (b) Horizontal sub-columns when availW fits all parallel nodes side-by-side
-  // (c) Vertical 1D-VPSC fallback for narrow viewports
+  // (b) Multi-column 2D serpentine snake when 3+ sequential ranks occupy a wide flank (L1_FOCUS S03 / L2_MICRO S03 & S06!)
+  // (c) Horizontal sub-columns when availW fits all parallel nodes side-by-side
+  // (d) Vertical 1D-VPSC fallback for narrow viewports
   const minSubColW = 104;
   const subColGap = 10;
   const useFlankQuadGrid =
@@ -936,8 +1259,16 @@ function layoutVerticalFlankBand(
     maxSubInBand >= 3 &&
     availW >= 2 * 116 + 14 &&
     availH >= Math.ceil(maxSubInBand / 2) * 48 + (Math.ceil(maxSubInBand / 2) - 1) * 8;
+  const useFlankSnake =
+    !useFlankQuadGrid &&
+    screenOrderRanks.length >= 3 &&
+    totalInBand >= 3 &&
+    availW >= 2 * 134 + 14 &&
+    (availH < screenOrderRanks.length * 58 + (screenOrderRanks.length - 1) * 10 ||
+      Boolean(bandCtx?.isMicroMega));
   const canSplitHorizontally =
     !useFlankQuadGrid &&
+    !useFlankSnake &&
     (maxSubInBand === 1 || availW >= maxSubInBand * minSubColW + (maxSubInBand - 1) * subColGap);
 
   const boxes: SerpentineNodeBox[] = [];
@@ -970,6 +1301,8 @@ function layoutVerticalFlankBand(
       const y = round2(startY + gRow * (nodeH + rowGap));
       const cx = round2(x + nodeW * 0.5);
       const cy = round2(y + nodeH * 0.5);
+      const isMacro = nodeId.startsWith('macro:');
+      const subId = subsystemIdOf(nodeId, bandCtx?.nodeToSubsystem);
       rowNodeIds.push(nodeId);
       boxes.push({
         id: nodeId,
@@ -993,12 +1326,96 @@ function layoutVerticalFlankBand(
         subTrack: idx,
         subTrackCount: k,
         isSideTap: false,
+        isMacroCluster: isMacro,
+        ...(subId ? { subsystemId: subId } : {}),
+      });
+    });
+  } else if (useFlankSnake) {
+    // 2D serpentine snake inside a wide flank (e.g. L1_FOCUS S03 5-node 2x3 snake or L2_MICRO 5-node 3x2 snake)
+    const flowNodes: Array<{ nodeId: string; rankIdx: number; subIdx: number; subCount: number }> = [];
+    for (const rankIdx of rankIndices) {
+      const ids = graph.ranks[rankIdx];
+      ids.forEach((nodeId, subIdx) => {
+        flowNodes.push({ nodeId, rankIdx, subIdx, subCount: ids.length });
+      });
+    }
+    const k = flowNodes.length;
+    const canFit3Cols = availW >= 3 * metrics.baseNodeW + 2 * 20 && k >= 4;
+    const snakeCols = canFit3Cols ? Math.min(3, Math.ceil(k / 2)) : 2;
+    const snakeRows = Math.ceil(k / snakeCols);
+
+    const colGap = clamp(Math.floor((availW - snakeCols * metrics.baseNodeW) / (snakeCols + 1)), 12, 36);
+    const rowGap = clamp(Math.floor((availH - snakeRows * metrics.baseNodeH) / (snakeRows + 1)), 8, 36);
+    const nodeW = Math.min(
+      metrics.baseNodeW,
+      Math.max(122, Math.floor((availW - (snakeCols - 1) * colGap - 8) / snakeCols)),
+    );
+    const nodeH = Math.min(
+      metrics.baseNodeH,
+      Math.max(44, Math.floor((availH - (snakeRows - 1) * rowGap - 6) / snakeRows)),
+    );
+
+    const totalGridW = snakeCols * nodeW + (snakeCols - 1) * colGap;
+    const totalGridH = snakeRows * nodeH + (snakeRows - 1) * rowGap;
+    const startX = xMin + (availW - totalGridW) * 0.5;
+    const startY = yMin + (availH - totalGridH) * 0.5;
+
+    flowNodes.forEach((entry, flowIdx) => {
+      const meta = graph.nodeMap.get(entry.nodeId)!;
+      const stepRow = Math.floor(flowIdx / snakeCols);
+      const posInRow = flowIdx % snakeCols;
+      const gRow = band === 'right_tb' ? stepRow : snakeRows - 1 - stepRow;
+
+      // Snake horizontal progression per row:
+      // - right_tb with >=3 cols (L2): start top-right -> flow left -> snake back right at bottom
+      // - right_tb with 2 cols (L1): start top-left -> flow right -> snake back left
+      // - left_bt: start bottom-left -> flow right -> snake back left going upward
+      const startRight = band === 'right_tb' && snakeCols >= 3;
+      const rowGoesRight = startRight ? stepRow % 2 === 1 : stepRow % 2 === 0;
+      const gCol = rowGoesRight ? posInRow : snakeCols - 1 - posInRow;
+
+      const x = round2(startX + gCol * (nodeW + colGap));
+      const y = round2(startY + gRow * (nodeH + rowGap));
+      const cx = round2(x + nodeW * 0.5);
+      const cy = round2(y + nodeH * 0.5);
+      const isMacro = entry.nodeId.startsWith('macro:');
+      const subId = subsystemIdOf(entry.nodeId, bandCtx?.nodeToSubsystem);
+      rowNodeIds.push(entry.nodeId);
+      boxes.push({
+        id: entry.nodeId,
+        nodeId: entry.nodeId,
+        row: rowIndex,
+        col: flowIdx,
+        direction: rowGoesRight ? 'ltr' : 'rtl',
+        x,
+        y,
+        width: nodeW,
+        height: nodeH,
+        w: nodeW,
+        h: nodeH,
+        cx,
+        cy,
+        tier: attentionTierOf(meta.kind, false),
+        lane: entry.subCount > 1 ? 'branch' : 'main',
+        band,
+        rank: entry.rankIdx,
+        stepOrder: stepOrderOf.get(entry.nodeId) ?? 1,
+        subTrack: entry.subIdx,
+        subTrackCount: entry.subCount,
+        isSideTap: false,
+        isMacroCluster: isMacro,
+        ...(subId ? { subsystemId: subId } : {}),
       });
     });
   } else if (canSplitHorizontally) {
     const slotCount = screenOrderRanks.length;
+    const isBandPureMacro = screenOrderRanks.every((r) =>
+      graph.ranks[r].every((id) => id.startsWith('macro:')),
+    );
+    const targetH = isBandPureMacro ? 74 : metrics.baseNodeH;
+    const targetW = isBandPureMacro ? 186 : metrics.baseNodeW;
     let gapY = metrics.minGapY;
-    let nodeH = Math.min(metrics.baseNodeH, Math.floor((availH - (slotCount - 1) * gapY) / slotCount));
+    let nodeH = Math.min(targetH, Math.floor((availH - (slotCount - 1) * gapY) / slotCount));
     if (nodeH < 44) {
       gapY = Math.max(6, Math.floor((availH - slotCount * 44) / Math.max(1, slotCount - 1)));
       nodeH = Math.max(34, Math.floor((availH - (slotCount - 1) * gapY) / slotCount));
@@ -1036,8 +1453,8 @@ function layoutVerticalFlankBand(
       const k = ids.length;
       const nodeW =
         k === 1
-          ? Math.min(metrics.baseNodeW, Math.floor(availW - 4))
-          : Math.min(metrics.baseNodeW, Math.floor((availW - (k - 1) * subColGap - 4) / k));
+          ? Math.min(targetW, Math.floor(availW - 4))
+          : Math.min(targetW, Math.floor((availW - (k - 1) * subColGap - 4) / k));
       const totalStackW = k * nodeW + (k - 1) * subColGap;
       const startX = xMin + (availW - totalStackW) * 0.5;
 
@@ -1046,6 +1463,8 @@ function layoutVerticalFlankBand(
         const x = round2(startX + subIdx * (nodeW + subColGap));
         const y = round2(cy - nodeH * 0.5);
         const cx = round2(x + nodeW * 0.5);
+        const isMacro = nodeId.startsWith('macro:');
+        const subId = subsystemIdOf(nodeId, bandCtx?.nodeToSubsystem);
         rowNodeIds.push(nodeId);
         boxes.push({
           id: nodeId,
@@ -1069,6 +1488,8 @@ function layoutVerticalFlankBand(
           subTrack: subIdx,
           subTrackCount: k,
           isSideTap: false,
+          isMacroCluster: isMacro,
+          ...(subId ? { subsystemId: subId } : {}),
         });
       });
     });
@@ -1110,6 +1531,8 @@ function layoutVerticalFlankBand(
       const cy = round2(projectedY[idx]);
       const x = round2(cx - nodeW * 0.5);
       const y = round2(cy - nodeH * 0.5);
+      const isMacro = entry.nodeId.startsWith('macro:');
+      const subId = subsystemIdOf(entry.nodeId, bandCtx?.nodeToSubsystem);
       rowNodeIds.push(entry.nodeId);
       boxes.push({
         id: entry.nodeId,
@@ -1133,6 +1556,8 @@ function layoutVerticalFlankBand(
         subTrack: entry.subIdx,
         subTrackCount: entry.subCount,
         isSideTap: false,
+        isMacroCluster: isMacro,
+        ...(subId ? { subsystemId: subId } : {}),
       });
     });
   }
@@ -1320,6 +1745,8 @@ function attachSideTapSpurs(
       subTrack: k,
       subTrackCount: 1,
       isSideTap: true,
+      isMacroCluster: false,
+      ...(host.subsystemId ? { subsystemId: host.subsystemId } : {}),
       hostNodeId: tap.nodeId,
       tapId: tap.id,
       tapAt: tap.at,
@@ -1373,29 +1800,47 @@ function routeMainPipe(
 
   // Case 1: Same horizontal band (top_lr -> top_lr)
   if (from.band === 'top_lr' && to.band === 'top_lr') {
+    if (Math.abs(from.cy - to.cy) < 4) {
+      if (from.x + from.w <= to.x - 2) {
+        return { waypoints: [portPoint(from, 'right'), portPoint(to, 'left')], isUTurn: false };
+      }
+      if (to.x + to.w <= from.x - 2) {
+        return { waypoints: [portPoint(from, 'left'), portPoint(to, 'right')], isUTurn: false };
+      }
+    }
     const start = portPoint(from, 'right');
     const end = portPoint(to, 'left');
     if (start.x <= end.x - 2) {
-      if (Math.abs(start.y - end.y) < 1.5) {
-        return { waypoints: [start, end], isUTurn: false };
-      }
       const midX = round2((start.x + end.x) * 0.5);
       return {
         waypoints: [start, { x: midX, y: start.y }, { x: midX, y: end.y }, end],
         isUTurn: false,
         junctionPoint: { x: midX, y: round2((start.y + end.y) * 0.5) },
       };
+    }
+    // Multi-row horizontal snake transition (top_lr sub-row down to next sub-row)
+    if (from.y + from.h <= to.y - 2) {
+      const sb = portPoint(from, 'bottom');
+      const et = portPoint(to, 'top');
+      if (Math.abs(sb.x - et.x) < 2) return { waypoints: [sb, et], isUTurn: false };
+      const midY = round2((sb.y + et.y) * 0.5);
+      return { waypoints: [sb, { x: sb.x, y: midY }, { x: et.x, y: midY }, et], isUTurn: false };
     }
   }
 
   // Case 2: Same horizontal band (bottom_rl -> bottom_rl)
   if (from.band === 'bottom_rl' && to.band === 'bottom_rl') {
+    if (Math.abs(from.cy - to.cy) < 4) {
+      if (to.x + to.w <= from.x - 2) {
+        return { waypoints: [portPoint(from, 'left'), portPoint(to, 'right')], isUTurn: false };
+      }
+      if (from.x + from.w <= to.x - 2) {
+        return { waypoints: [portPoint(from, 'right'), portPoint(to, 'left')], isUTurn: false };
+      }
+    }
     const start = portPoint(from, 'left');
     const end = portPoint(to, 'right');
     if (start.x >= end.x + 2) {
-      if (Math.abs(start.y - end.y) < 1.5) {
-        return { waypoints: [start, end], isUTurn: false };
-      }
       const midX = round2((start.x + end.x) * 0.5);
       return {
         waypoints: [start, { x: midX, y: start.y }, { x: midX, y: end.y }, end],
@@ -1403,14 +1848,29 @@ function routeMainPipe(
         junctionPoint: { x: midX, y: round2((start.y + end.y) * 0.5) },
       };
     }
+    if (from.y + from.h <= to.y - 2) {
+      const sb = portPoint(from, 'bottom');
+      const et = portPoint(to, 'top');
+      if (Math.abs(sb.x - et.x) < 2) return { waypoints: [sb, et], isUTurn: false };
+      const midY = round2((sb.y + et.y) * 0.5);
+      return { waypoints: [sb, { x: sb.x, y: midY }, { x: et.x, y: midY }, et], isUTurn: false };
+    }
   }
 
-  // Case 3: Same vertical flank (right_tb -> right_tb)
+  // Case 3: Same vertical flank (right_tb -> right_tb, incl. 2D flank snake)
   if (from.band === 'right_tb' && to.band === 'right_tb') {
+    if (Math.abs(from.cy - to.cy) < 4) {
+      if (from.x + from.w <= to.x - 2) {
+        return { waypoints: [portPoint(from, 'right'), portPoint(to, 'left')], isUTurn: false };
+      }
+      if (to.x + to.w <= from.x - 2) {
+        return { waypoints: [portPoint(from, 'left'), portPoint(to, 'right')], isUTurn: false };
+      }
+    }
     const start = portPoint(from, 'bottom');
     const end = portPoint(to, 'top');
     if (start.y <= end.y - 2) {
-      if (Math.abs(start.x - end.x) < 1.5) {
+      if (Math.abs(start.x - end.x) < 2) {
         return { waypoints: [start, end], isUTurn: false };
       }
       const midY = round2((start.y + end.y) * 0.5);
@@ -1422,12 +1882,20 @@ function routeMainPipe(
     }
   }
 
-  // Case 4: Same vertical flank (left_bt -> left_bt)
+  // Case 4: Same vertical flank (left_bt -> left_bt, incl. 2D flank snake)
   if (from.band === 'left_bt' && to.band === 'left_bt') {
+    if (Math.abs(from.cy - to.cy) < 4) {
+      if (from.x + from.w <= to.x - 2) {
+        return { waypoints: [portPoint(from, 'right'), portPoint(to, 'left')], isUTurn: false };
+      }
+      if (to.x + to.w <= from.x - 2) {
+        return { waypoints: [portPoint(from, 'left'), portPoint(to, 'right')], isUTurn: false };
+      }
+    }
     const start = portPoint(from, 'top');
     const end = portPoint(to, 'bottom');
     if (start.y >= end.y + 2) {
-      if (Math.abs(start.x - end.x) < 1.5) {
+      if (Math.abs(start.x - end.x) < 2) {
         return { waypoints: [start, end], isUTurn: false };
       }
       const midY = round2((start.y + end.y) * 0.5);
@@ -1514,6 +1982,14 @@ function routeMainPipe(
         return { waypoints: pts, isUTurn: false, junctionPoint: { x: endB.x, y: startL.y } };
       }
     }
+    if (from.cx <= cavity.keepOut.x) {
+      const startT = portPoint(from, 'top');
+      const midY = round2((startT.y + endB.y) * 0.5);
+      const pts: Point2D[] = [startT, { x: startT.x, y: midY }, { x: endB.x, y: midY }, endB];
+      if (!polylineIntersectsRect(pts, cavity, 2)) {
+        return { waypoints: pts, isUTurn: false, junctionPoint: { x: endB.x, y: midY } };
+      }
+    }
     const endL = portPoint(to, 'left');
     return {
       waypoints: [startL, { x: leftGutterX, y: startL.y }, { x: leftGutterX, y: endL.y }, endL],
@@ -1530,6 +2006,14 @@ function routeMainPipe(
       const pts: Point2D[] = [startT, { x: startT.x, y: endL.y }, endL];
       if (!polylineIntersectsRect(pts, cavity, 2)) {
         return { waypoints: pts, isUTurn: false, junctionPoint: { x: startT.x, y: endL.y } };
+      }
+    }
+    if (to.cx <= cavity.keepOut.x) {
+      const endB = portPoint(to, 'bottom');
+      const midY = round2((startT.y + endB.y) * 0.5);
+      const pts: Point2D[] = [startT, { x: startT.x, y: midY }, { x: endB.x, y: midY }, endB];
+      if (!polylineIntersectsRect(pts, cavity, 2)) {
+        return { waypoints: pts, isUTurn: false, junctionPoint: { x: endB.x, y: midY } };
       }
     }
     const startL = portPoint(from, 'left');
@@ -1746,11 +2230,13 @@ export function computeSerpentineLayout(
   // (ir, viewport, aspectRatio?, density?, prevLayout?) calling conventions cleanly.
   let aspectRatio: CavityAspectRatio = 'square';
   let density: LayoutDensity = 'balanced';
+  let nodeToSubsystem: Record<string, string> | undefined;
   let previousLayout: SerpentineLayoutResult | undefined = previousLayoutArg;
 
   if (typeof cavityPrefOrAspect === 'object' && cavityPrefOrAspect !== null) {
     aspectRatio = cavityPrefOrAspect.aspectRatio ?? 'square';
     density = cavityPrefOrAspect.density ?? 'balanced';
+    nodeToSubsystem = cavityPrefOrAspect.nodeToSubsystem;
     if (densityOrPrev && typeof densityOrPrev === 'object') {
       previousLayout = densityOrPrev;
     }
@@ -1769,38 +2255,81 @@ export function computeSerpentineLayout(
     }
   }
 
-  const safeViewport: LayoutViewport = {
-    width: Math.max(480, Math.round(viewport.width)),
-    height: Math.max(320, Math.round(viewport.height)),
-  };
-
   // Stage 1A: Strip Side-Taps & Build Cycle-Safe Topological Layers on Backbone ONLY
   // (Strictly independent of `ir.taps` -> preserves literal 0px backbone displacement!)
   const graph = buildTopologicalLayers(ir);
   const backboneSignature = computeBackboneSignature(ir);
-  const isHighDensity = graph.nodeIds.length >= 13;
+  const hasMacroNodes = graph.nodeIds.some((id) => id.startsWith('macro:'));
+  const isPureMacro = hasMacroNodes && graph.nodeIds.every((id) => id.startsWith('macro:'));
+  const isMixedFocus = hasMacroNodes && !isPureMacro;
+  const isMicroMega = !hasMacroNodes && graph.nodeIds.length >= 19;
+  const isHighDensity = !hasMacroNodes && !isMicroMega && graph.nodeIds.length >= 13;
   const maxRankWidth = Math.max(1, ...graph.ranks.map((r) => r.length));
 
-  const baseMetrics = DENSITY_METRICS[density];
-  const metrics: DensityMetrics = isHighDensity
+  // Auto-expand L2 Micro virtual canvas for 19+ backbone nodes so 20–40 node circuits stay spacious & readable
+  const safeViewport: LayoutViewport = isMicroMega
     ? {
-        outerPadX: Math.min(baseMetrics.outerPadX, 24),
-        outerPadY: safeViewport.height >= 560 ? 8 : 6,
-        baseNodeW: Math.min(baseMetrics.baseNodeW, 158),
-        baseNodeH: Math.min(baseMetrics.baseNodeH, 58),
-        minGapX: Math.min(baseMetrics.minGapX, 14),
-        minGapY: Math.min(baseMetrics.minGapY, 8),
-        cavityScale: baseMetrics.cavityScale,
-        cavityMargin: safeViewport.height >= 560 ? 14 : 12,
+        width: Math.max(MICRO_VIRTUAL_VIEWPORT.width, Math.round(viewport.width)),
+        height: Math.max(MICRO_VIRTUAL_VIEWPORT.height, Math.round(viewport.height)),
       }
-    : baseMetrics;
+    : {
+        width: Math.max(480, Math.round(viewport.width)),
+        height: Math.max(320, Math.round(viewport.height)),
+      };
+
+  const baseMetrics = DENSITY_METRICS[density];
+  const metrics: DensityMetrics = isMicroMega
+    ? {
+        outerPadX: 44,
+        outerPadY: 36,
+        baseNodeW: 168,
+        baseNodeH: 68,
+        minGapX: 22,
+        minGapY: 18,
+        cavityScale: 1.0,
+        cavityMargin: 28,
+      }
+    : isPureMacro
+      ? {
+          outerPadX: Math.max(baseMetrics.outerPadX, 42),
+          outerPadY: Math.max(baseMetrics.outerPadY, 24),
+          baseNodeW: 196,
+          baseNodeH: 80,
+          minGapX: Math.max(baseMetrics.minGapX, 28),
+          minGapY: Math.max(baseMetrics.minGapY, 16),
+          cavityScale: 1.0,
+          cavityMargin: 24,
+        }
+      : isMixedFocus
+        ? {
+            outerPadX: Math.min(baseMetrics.outerPadX, 26),
+            outerPadY: 14,
+            baseNodeW: 158,
+            baseNodeH: 56,
+            minGapX: 14,
+            minGapY: 10,
+            cavityScale: 0.94,
+            cavityMargin: 16,
+          }
+        : isHighDensity
+          ? {
+              outerPadX: Math.min(baseMetrics.outerPadX, 24),
+              outerPadY: safeViewport.height >= 560 ? 8 : 6,
+              baseNodeW: Math.min(baseMetrics.baseNodeW, 158),
+              baseNodeH: Math.min(baseMetrics.baseNodeH, 58),
+              minGapX: Math.min(baseMetrics.minGapX, 14),
+              minGapY: Math.min(baseMetrics.minGapY, 8),
+              cavityScale: baseMetrics.cavityScale,
+              cavityMargin: safeViewport.height >= 560 ? 14 : 12,
+            }
+          : baseMetrics;
 
   // Stage 1B: Reserve Central Hero Cavity FIRST (before any node or pipe coordinates are placed)
   const cavity = reserveCentralCavity(
     safeViewport,
-    { aspectRatio, density },
+    { aspectRatio, density, nodeToSubsystem },
     metrics,
-    { isHighDensity, maxRankWidth },
+    { isHighDensity, isMicroMega, isPureMacro, maxRankWidth },
   );
 
   // Compute deterministic 1-based topological execution order (sources = 1, sinks = N)
@@ -1813,7 +2342,11 @@ export function computeSerpentineLayout(
   }
 
   // Stage 4: Fold Backbone Ranks Around Cavity + 1D-VPSC Spacing
-  const assignment = assignRanksToBands(graph.ranks, graph.nodeIds.length, previousLayout);
+  const assignment = assignRanksToBands(graph.ranks, graph.nodeIds.length, previousLayout, {
+    isMixedFocus,
+    isMicroMega,
+    nodeToSubsystem,
+  });
   const backboneNodes: Record<string, SerpentineNodeBox> = {};
   const backboneList: SerpentineNodeBox[] = [];
   const rows: AutomationCockpit.LayoutRowBand[] = [];
@@ -1822,9 +2355,11 @@ export function computeSerpentineLayout(
   const rightTurnPad =
     assignment.shape === 'u_shape' && assignment.bandRanks.bottom_rl.length > 0
       ? Math.max(metrics.outerPadX, 74)
-      : isHighDensity
-        ? Math.max(metrics.outerPadX, 28)
-        : Math.max(metrics.outerPadX, 44);
+      : isMicroMega
+        ? 44
+        : isHighDensity || isMixedFocus
+          ? Math.max(metrics.outerPadX, 28)
+          : Math.max(metrics.outerPadX, 44);
 
   // When a high-density flow has a 2-column top_lr feeding a populated right_tb quad flank,
   // keep top_lr aligned left of the right flank so transitions into right_tb are clean L-bends
@@ -1835,6 +2370,13 @@ export function computeSerpentineLayout(
     assignment.bandRanks.right_tb.length > 0
       ? Math.max(rightTurnPad, Math.round(safeViewport.width - (cavity.keepOut.x + cavity.keepOut.w)))
       : rightTurnPad;
+
+  const bandCtx = {
+    isPureMacro,
+    isMixedFocus,
+    isMicroMega,
+    nodeToSubsystem,
+  };
 
   const bandSequence: Array<Exclude<SerpentineBand, 'tap_spur'>> = [
     'top_lr',
@@ -1860,6 +2402,7 @@ export function computeSerpentineLayout(
             rowIndex,
             band === 'top_lr' ? topRightPad : rightTurnPad,
             previousLayout,
+            bandCtx,
           )
         : layoutVerticalFlankBand(
             band,
@@ -1872,6 +2415,7 @@ export function computeSerpentineLayout(
             rowIndex,
             rightTurnPad,
             previousLayout,
+            bandCtx,
           );
 
     rows.push(result.rowBand);
