@@ -4,6 +4,7 @@ import { NAV_EVENT, navigate } from '../../../../nav';
 import { INBOX_REFRESH } from '../../../inbox/InboxHost';
 import {
   autoApi,
+  type AutoAdvice,
   type AutoCanvasOverlay,
   type AutoCellTransformStep,
   type AutoFlowDetail,
@@ -83,6 +84,10 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const [busyReplay, setBusyReplay] = useState(false);
   const [busyPublish, setBusyPublish] = useState(false);
   const [busyChat, setBusyChat] = useState(false);
+  const [busyCreate, setBusyCreate] = useState(false);
+  const [applyingTurnId, setApplyingTurnId] = useState<string | null>(null);
+  const [autoAssemble, setAutoAssemble] = useState<boolean>(true);
+  const [cockpitRefreshSeq, setCockpitRefreshSeq] = useState<number>(0);
   const [busyTemplate, setBusyTemplate] = useState<string | null>(null);
   const [busyIngest, setBusyIngest] = useState(false);
   const [tplMenuOpen, setTplMenuOpen] = useState(false);
@@ -255,6 +260,11 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   }, [dossier?.title]);
 
   useEffect(() => {
+    setTurns([]);
+    setThreadId(undefined);
+    setReplayDiff(null);
+    setTransitions([]);
+    setApplyingTurnId(null);
     void refreshFlow(dossierId);
     return () => abortRef.current?.abort();
   }, [dossierId, deepLinkTick, refreshFlow]);
@@ -488,6 +498,103 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     }
   };
 
+  // 动作：1-click 创建全新 0 节点自然语言操控台档案
+  const handleCreateNewFlow = async () => {
+    if (busyCreate) return;
+    setBusyCreate(true);
+    setError('');
+    try {
+      const created = await autoApi.createFlow('新建自动化操控台');
+      if (created.dossierId && onSwitchDossier) {
+        onSwitchDossier(created.dossierId);
+      } else if (created.dossierId) {
+        await refreshFlow(created.dossierId);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '新建自动化操控台失败');
+    } finally {
+      setBusyCreate(false);
+    }
+  };
+
+  // 动作：统一双轨装配提案（FlowIR 语义补丁 + 私有种子表 + 蓝图重编译/视觉覆盖 + 操控台热刷新）
+  const applyChatProposal = async (turnId: string, advice: AutoAdvice, isAuto = false) => {
+    if (!flow || flow.readonly) return;
+    setApplyingTurnId(turnId);
+    setError('');
+    try {
+      let currentFlow = flow;
+      if (advice.ops && advice.ops.length > 0) {
+        const latest = await autoApi.getFlow(flow.dossierId);
+        await autoApi.applyPatch(flow.dossierId, {
+          baseVersion: latest.baseVersion,
+          expectedRev: latest.rev,
+          ops: advice.ops,
+        });
+        currentFlow = await autoApi.getFlow(flow.dossierId);
+        setFlow(currentFlow);
+        setViewingVer(null);
+        setViewingIr(null);
+        setReplayDiff(null);
+        setTransitions([]);
+      }
+
+      if (advice.seedDataset && advice.seedDataset.rows && advice.seedDataset.rows.length > 0) {
+        await autoApi.seedCockpitTable(currentFlow.dossierId, advice.seedDataset);
+      }
+
+      const bp = advice.blueprintPatch;
+      if (currentFlow.ir.nodes.length > 0) {
+        await autoApi.compileCockpit(currentFlow.dossierId, {
+          forceRecompile: true,
+          ...(bp?.archetype ? { preferTheme: bp.archetype } : {}),
+          ...(bp?.polarity ? { polarity: bp.polarity } : {}),
+          ...(bp?.accentMood ? { accentMood: bp.accentMood } : {}),
+          ...(bp?.density ? { density: bp.density } : {}),
+          ...(bp?.motion ? { motion: bp.motion } : {}),
+        });
+
+        if (bp) {
+          const themePatch =
+            bp.archetype || bp.polarity || bp.accentMood || bp.density || bp.motion
+              ? {
+                  ...(bp.archetype ? { archetype: bp.archetype } : {}),
+                  ...(bp.polarity ? { polarity: bp.polarity } : {}),
+                  ...(bp.accentMood ? { accentMood: bp.accentMood } : {}),
+                  ...(bp.density ? { density: bp.density } : {}),
+                  ...(bp.motion ? { motion: bp.motion } : {}),
+                }
+              : undefined;
+
+          await autoApi.patchCockpitBlueprint(currentFlow.dossierId, {
+            ...(bp.title ? { title: bp.title } : {}),
+            ...(bp.subtitle ? { subtitle: bp.subtitle } : {}),
+            ...(themePatch ? { theme: themePatch } : {}),
+            ...(bp.centerpieceKind ? { centerpieceKind: bp.centerpieceKind } : {}),
+            ...(bp.dockKinds && bp.dockKinds.length > 0 ? { dockKinds: bp.dockKinds } : {}),
+          });
+        }
+      }
+
+      setTurns(list =>
+        list.map(t =>
+          t.id === turnId
+            ? { ...t, applied: true, autoApplied: isAuto, applyError: undefined }
+            : t,
+        ),
+      );
+      setCockpitRefreshSeq(n => n + 1);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '自动装配提案失败';
+      setError(msg);
+      setTurns(list =>
+        list.map(t => (t.id === turnId ? { ...t, applyError: msg } : t)),
+      );
+    } finally {
+      setApplyingTurnId(null);
+    }
+  };
+
   // 动作：与右侧 DSH 对话建流 / 复盘调参
   const handleChat = async (message: string) => {
     if (!flow || flow.readonly || busyChat) return;
@@ -504,19 +611,34 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         ...(incident ? { incidentId: incident.report.incidentId } : {}),
         ...(activeRunId ? { runId: activeRunId } : {}),
       });
-      const done = await autoApi.pollJob(job.jobId);
+      const done = await autoApi.pollJob(job.jobId, { maxWaitMs: 140_000 });
       if (done.state === 'failed') throw new Error(done.issues?.[0]?.message ?? 'DSH 对话失败');
       const r = done.result ?? {};
       if (r.threadId) setThreadId(r.threadId);
-      const advice = r.advice;
+      const advice = r.advice as AutoAdvice | undefined;
       const text =
+        advice?.reply ||
         advice?.summary ||
-        (advice?.claims?.length ? advice.claims.map((c: any) => c.text).join('\n') : null) ||
-        '已收到诊断结果，请查看下方证据与补丁提案。';
+        (advice?.claims?.length ? advice.claims.map((c: { text: string }) => c.text).join('\n') : null) ||
+        '已收到编排结果，请查看下方管道与蓝图提案。';
+      const turnId = `a-${Date.now()}`;
       setTurns(list => [
         ...list,
-        { id: `a-${Date.now()}`, role: 'assistant', text, advice, at: nowClock() },
+        { id: turnId, role: 'assistant', text, advice, at: nowClock() },
       ]);
+
+      const shouldAutoAssemble =
+        !incident &&
+        autoAssemble &&
+        Boolean(
+          advice &&
+            ((advice.ops && advice.ops.length > 0) ||
+              advice.blueprintPatch ||
+              (advice.seedDataset && advice.seedDataset.rows.length > 0)),
+        );
+      if (shouldAutoAssemble && advice) {
+        await applyChatProposal(turnId, advice, true);
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'DSH 暂时不可用，仍可手动调参与回放';
       setError(msg);
@@ -628,6 +750,9 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     publishBusy: busyPublish,
     replayDiff,
     canPublish,
+    autoAssemble: incident ? false : autoAssemble,
+    applyingTurnId,
+    onToggleAutoAssemble: incident ? undefined : setAutoAssemble,
     isAviation,
     ingestBusy: busyIngest,
     onQuickIngest: handleQuickIngest,
@@ -635,6 +760,10 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     onApplyOps: async (turnId: string, ops: AutoFlowPatchOp[]) => {
       await applyOps(ops, '已应用 DSH 补丁提案');
       setTurns(list => list.map(t => (t.id === turnId ? { ...t, applied: true } : t)));
+      setCockpitRefreshSeq(n => n + 1);
+    },
+    onApplyProposal: async (turnId: string, advice: AutoAdvice) => {
+      await applyChatProposal(turnId, advice, false);
     },
     onRunReplay: handleReplay,
     onPublish: handlePublish,
@@ -654,22 +783,25 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         : undefined,
   };
 
-  if (viewMode === 'cockpit' && !loading && flow && !isSystemFlow && !isEmptyDraft && !sysGraph) {
+  if (viewMode === 'cockpit' && !loading && flow && !isSystemFlow && !sysGraph) {
     return (
       <CockpitStage
         chrome={chrome}
         dossierId={flow.dossierId}
         flow={flow}
         activeRunId={activeRunId}
+        cockpitRefreshSeq={cockpitRefreshSeq}
         reduced={reduced}
         busyTemplate={busyTemplate}
         busyLiveRun={busyLiveRun}
+        busyCreate={busyCreate}
+        onCreateNewFlow={handleCreateNewFlow}
         onEnsureTemplate={handleEnsureTemplate}
         onLiveRun={handleLiveRun}
         onOpenLegacyAnatomy={() => setViewMode('anatomy')}
         onOpenConsoleDemo={() => setConsoleDemo(true)}
         onCallDockProps={onCallDockProps}
-        initialOpenAi={Boolean(incident)}
+        initialOpenAi={Boolean(incident || isEmptyDraft)}
       />
     );
   }

@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   type AutoAdvice,
+  type AutoBlueprintPatch,
   type AutoFlowPatchOp,
   type AutoIncidentDetail,
   type AutoReplayDiff,
@@ -12,6 +13,8 @@ export type ChatTurn = {
   text: string;
   advice?: AutoAdvice;
   applied?: boolean;
+  autoApplied?: boolean;
+  applyError?: string;
   at: string;
 };
 
@@ -25,8 +28,12 @@ export type OnCallDockProps = {
   publishBusy: boolean;
   replayDiff: AutoReplayDiff | null;
   canPublish?: boolean;
+  autoAssemble?: boolean;
+  applyingTurnId?: string | null;
+  onToggleAutoAssemble?: (next: boolean) => void;
   onSend: (message: string) => Promise<void>;
   onApplyOps: (turnId: string, ops: AutoFlowPatchOp[]) => Promise<void>;
+  onApplyProposal?: (turnId: string, advice: AutoAdvice) => Promise<void>;
   onRunReplay: () => Promise<void>;
   onPublish: () => Promise<void>;
   onLabelIncident?: (label: 'fp' | 'golden_tp', reason: string) => Promise<void>;
@@ -34,6 +41,35 @@ export type OnCallDockProps = {
   ingestBusy?: boolean;
   isAviation?: boolean;
 };
+
+const ARCHETYPE_LABELS: Record<string, string> = {
+  atc: '航电荧光绿',
+  editorial: '暖象牙编辑室',
+  rhine: '莱茵精密白',
+  wandering: '流浪地球暗黑',
+};
+
+const CENTERPIECE_LABELS: Record<string, string> = {
+  POLAR_RADAR: '极坐标雷达',
+  FORCE_CONSTELLATION: '传播星网',
+  MULTI_AXIS_TELEMETRY_SCOPE: '多维示波器',
+};
+
+const DENSITY_LABELS: Record<string, string> = {
+  war_room: '高密战情室',
+  balanced: '均衡操控',
+  editorial_calm: '编辑室舒朗',
+};
+
+function describeBlueprintPatch(bp: AutoBlueprintPatch): string {
+  const parts: string[] = [];
+  if (bp.archetype) parts.push(`皮肤 → ${ARCHETYPE_LABELS[bp.archetype] ?? bp.archetype}`);
+  if (bp.centerpieceKind) parts.push(`中枢 → ${CENTERPIECE_LABELS[bp.centerpieceKind] ?? bp.centerpieceKind}`);
+  if (bp.density) parts.push(`密度 → ${DENSITY_LABELS[bp.density] ?? bp.density}`);
+  if (bp.title) parts.push(`标题 → ${bp.title}`);
+  if (bp.dockKinds && bp.dockKinds.length > 0) parts.push(`底部舱 → ${bp.dockKinds.length} 槽`);
+  return parts.join(' · ') || '视觉蓝图微调';
+}
 
 function describeOp(op: AutoFlowPatchOp): string {
   switch (op.op) {
@@ -66,15 +102,42 @@ function describeOp(op: AutoFlowPatchOp): string {
 
 export default function OnCallDock(props: OnCallDockProps) {
   const {
-    readonly, dossierTitle, incident, turns, chatBusy, replayBusy, publishBusy, replayDiff, canPublish = true,
-    onSend, onApplyOps, onRunReplay, onPublish, onLabelIncident, onQuickIngest, ingestBusy, isAviation,
+    readonly,
+    dossierTitle,
+    incident,
+    turns,
+    chatBusy,
+    replayBusy,
+    publishBusy,
+    replayDiff,
+    canPublish = true,
+    autoAssemble = true,
+    applyingTurnId = null,
+    onToggleAutoAssemble,
+    onSend,
+    onApplyOps,
+    onApplyProposal,
+    onRunReplay,
+    onPublish,
+    onLabelIncident,
+    onQuickIngest,
+    ingestBusy,
+    isAviation,
   } = props;
 
   const [input, setInput] = useState('');
   const [labelBusy, setLabelBusy] = useState(false);
   const [labeledAs, setLabeledAs] = useState<string | null>(null);
+  const [expandedOps, setExpandedOps] = useState<Record<string, boolean>>({});
+  const logRef = useRef<HTMLDivElement | null>(null);
 
   const bundle = incident?.bundle ?? null;
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [turns.length, chatBusy, applyingTurnId]);
 
   const submit = async () => {
     const text = input.trim();
@@ -90,9 +153,9 @@ export default function OnCallDock(props: OnCallDockProps) {
         '把阈值调到 40 试试看会不会漏掉历史真实风险',
       ]
     : [
-        '帮我解释这条数据流每个阶段在做什么',
-        '在汇总前检查有没有丢失明细，建议怎么加旁路存证',
-        '新建一条数据监控流：接收时序指标、对照基线算偏离、2/3 窗口越界发站内预警',
+        '搭建一个10+节点的全网实时舆情操控台：抓取百度热搜+B站热门+HN，挂7天冷存旁路，并行分析热度突刺与极化预警，用暖象牙编辑室+传播星网',
+        '帮我新建一个深圳冷链仓库温湿度实时风控台：8个冷库、过滤异常、超4度告警，用航电荧光绿+多维示波器',
+        '把当前界面换成流浪地球暗黑风格，并解释各阶段规则',
       ];
 
   const handleLabel = async (label: 'fp' | 'golden_tp') => {
@@ -113,10 +176,24 @@ export default function OnCallDock(props: OnCallDockProps) {
     <aside className="an-dock" aria-label="DSH 编排与值班复盘助手">
       <header className="an-dock-head">
         <span className="an-dock-tag">{incident ? 'ON-CALL' : 'DSH'}</span>
-        <div>
-          <strong>{incident ? '值班复盘 · 证据优先诊断' : '对话建流 & 调参搭档'}</strong>
-          <small>{dossierTitle} · Magpie v4.1-flash</small>
+        <div className="an-dock-head-info">
+          <strong>{incident ? '值班复盘 · 证据优先诊断' : '自然语言编排 · 操控台工场'}</strong>
+          <small>{dossierTitle} · DeepSeek V4.1 Flash</small>
         </div>
+        {!readonly && !incident && onToggleAutoAssemble && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoAssemble}
+            className="an-auto-toggle"
+            data-on={autoAssemble ? 'true' : undefined}
+            onClick={() => onToggleAutoAssemble(!autoAssemble)}
+            title="开启后，AI 返回可执行管道或蓝图方案时自动装配并热更新操控台"
+          >
+            <i aria-hidden="true" />
+            <span>自动装配草稿</span>
+          </button>
+        )}
       </header>
 
       {/* 值班现场结构化证据摘要（从站内信深链点入时自动装配） */}
@@ -185,7 +262,7 @@ export default function OnCallDock(props: OnCallDockProps) {
       )}
 
       {/* 对话流 */}
-      <div className="an-dock-log">
+      <div ref={logRef} className="an-dock-log">
         {turns.length === 0 && (
           <div className="an-dock-welcome">
             <p>
@@ -193,7 +270,7 @@ export default function OnCallDock(props: OnCallDockProps) {
                 ? '当前为只读全平台活体脉络（SYS-000）。点击左侧任意节点或管道可查看真实跨台事件包并直跳源档案。'
                 : incident
                   ? '我已挂载本次红灯运行的精确数值链与历史基线。你可以直接问我这是真风险还是误报，或让我给出规则调整方案并用历史运行回放验证。'
-                  : '告诉我你要监控什么数据、按什么规则判断异常，我直接把语义补丁编译到左侧切面里。'}
+                  : '告诉我你想监控的数据源（百度热搜 / B站 / HN / arXiv / OpenSky 或自定义私有表）、规则与视觉风格，我将实时编排可执行 DAG 并热装配操控台。'}
             </p>
             {!readonly && (
               <div className="an-quick-list">
@@ -207,47 +284,140 @@ export default function OnCallDock(props: OnCallDockProps) {
           </div>
         )}
 
-        {turns.map((t) => (
-          <div key={t.id} className="an-turn" data-role={t.role}>
-            <div className="an-turn-h">
-              <span>{t.role === 'user' ? '你' : t.role === 'system' ? '系统' : 'DSH'}</span>
-              <time>{t.at}</time>
-            </div>
-            <p className="an-turn-text">{t.text}</p>
+        {turns.map((t) => {
+          const advice = t.advice;
+          const primaryText = advice?.reply || t.text;
+          const hasProposal = Boolean(
+            advice &&
+              ((advice.ops && advice.ops.length > 0) ||
+                advice.blueprintPatch ||
+                (advice.seedDataset && advice.seedDataset.rows.length > 0)),
+          );
+          const isApplying = applyingTurnId === t.id;
+          const opsExpanded = Boolean(expandedOps[t.id]);
+          const shownOps = advice?.ops ? (opsExpanded ? advice.ops : advice.ops.slice(0, 6)) : [];
+          const hiddenCount = advice?.ops ? Math.max(0, advice.ops.length - shownOps.length) : 0;
 
-            {t.advice && (
-              <div className="an-advice">
-                {t.advice.claims.length > 0 && (
-                  <ul className="an-claims">
-                    {t.advice.claims.map((c, idx) => (
-                      <li key={idx}>
-                        <span>{c.text}</span>
-                        {c.evidenceIds.length > 0 && (
-                          <em>{c.evidenceIds.map(e => `[${e}]`).join(' ')}</em>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {t.advice.missing.length > 0 && (
-                  <p className="an-adv-miss">待核实 / 缺口：{t.advice.missing.join('；')}</p>
-                )}
-                {t.advice.ops.length > 0 && (
-                  <div className="an-adv-ops">
-                    <small>提议的语义补丁（{t.advice.ops.length} 项）</small>
-                    <ul>
-                      {t.advice.ops.map((op, i) => <li key={i}><code>{describeOp(op)}</code></li>)}
+          return (
+            <div key={t.id} className="an-turn" data-role={t.role}>
+              <div className="an-turn-h">
+                <span>{t.role === 'user' ? '你' : t.role === 'system' ? '系统' : 'DeepSeek V4.1'}</span>
+                <time>{t.at}</time>
+              </div>
+              <p className="an-turn-text">{primaryText}</p>
+
+              {advice && (
+                <div className="an-advice">
+                  {/* Clarifying questions as 1-click quick-reply pills */}
+                  {advice.questions && advice.questions.length > 0 && !readonly && (
+                    <div className="an-questions">
+                      <small>快速回复</small>
+                      <div className="an-question-list">
+                        {advice.questions.slice(0, 4).map((q, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            className="an-question-pill"
+                            disabled={chatBusy}
+                            onClick={() => void onSend(q)}
+                          >
+                            {q}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Claims (only show separately if distinct from primary reply text) */}
+                  {advice.claims.length > 0 && (incident || !advice.reply) && (
+                    <ul className="an-claims">
+                      {advice.claims.map((c, idx) => (
+                        <li key={idx}>
+                          <span>{c.text}</span>
+                          {c.evidenceIds.length > 0 && (
+                            <em>{c.evidenceIds.map(e => `[${e}]`).join(' ')}</em>
+                          )}
+                        </li>
+                      ))}
                     </ul>
-                    {!readonly && (
-                      <div className="an-adv-btns">
+                  )}
+
+                  {advice.missing.length > 0 && (
+                    <p className="an-adv-miss">待核实 / 缺口：{advice.missing.join('；')}</p>
+                  )}
+
+                  {/* Visual blueprint patch summary */}
+                  {advice.blueprintPatch && (
+                    <div className="an-bp-summary">
+                      <b>视觉蓝图</b>
+                      <span>{describeBlueprintPatch(advice.blueprintPatch)}</span>
+                    </div>
+                  )}
+
+                  {/* Seed dataset summary */}
+                  {advice.seedDataset && advice.seedDataset.rows.length > 0 && (
+                    <div className="an-seed-badge">
+                      <b>预置观测数据</b>
+                      <span>
+                        {advice.seedDataset.dataset} · {advice.seedDataset.rows.length} 条 {advice.seedDataset.metric} ({advice.seedDataset.unit})
+                      </span>
+                    </div>
+                  )}
+
+                  {/* FlowIR patch ops */}
+                  {advice.ops.length > 0 && (
+                    <div className="an-adv-ops">
+                      <small>语义管道补丁（{advice.ops.length} 项）</small>
+                      <ul>
+                        {shownOps.map((op, i) => (
+                          <li key={i}>
+                            <code>{describeOp(op)}</code>
+                          </li>
+                        ))}
+                      </ul>
+                      {hiddenCount > 0 && (
                         <button
                           type="button"
-                          className="rh-btn is-accent"
-                          disabled={t.applied}
-                          onClick={() => void onApplyOps(t.id, t.advice!.ops)}
+                          className="an-ops-more"
+                          onClick={() => setExpandedOps(prev => ({ ...prev, [t.id]: true }))}
                         >
-                          {t.applied ? '已应用到草稿 ✓' : '应用提案到草稿'}
+                          展开其余 {hiddenCount} 项补丁 ▾
                         </button>
+                      )}
+                    </div>
+                  )}
+
+                  {t.applyError && <p className="an-adv-miss">装配异常：{t.applyError}</p>}
+
+                  {hasProposal && !readonly && (
+                    <div className="an-adv-btns">
+                      <button
+                        type="button"
+                        className="rh-btn is-accent"
+                        disabled={isApplying || (Boolean(t.applied) && !t.applyError)}
+                        onClick={() => {
+                          if (onApplyProposal) void onApplyProposal(t.id, advice);
+                          else void onApplyOps(t.id, advice.ops);
+                        }}
+                      >
+                        {isApplying
+                          ? '正在装配到操控台…'
+                          : t.applied
+                            ? t.autoApplied
+                              ? '已自动装配到操控台 ✓'
+                              : '已应用到操控台 ✓'
+                            : '应用提案到操控台'}
+                      </button>
+                      {t.applied && onApplyProposal && !isApplying && (
+                        <button
+                          type="button"
+                          className="rh-btn"
+                          onClick={() => void onApplyProposal(t.id, advice)}
+                        >
+                          重新应用
+                        </button>
+                      )}
+                      {incident && (
                         <button
                           type="button"
                           className="rh-btn"
@@ -256,23 +426,26 @@ export default function OnCallDock(props: OnCallDockProps) {
                         >
                           {replayBusy ? '回放中…' : '执行历史回放验证'}
                         </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {replayDiff && replayDiff.releaseGate.status === 'PASS' && canPublish && !readonly && (
-                  <div className="an-adv-gate-pass">
-                    <span>回放门禁 PASS（Golden TP {replayDiff.releaseGate.goldenTpTotal}/{replayDiff.releaseGate.goldenTpTotal} 全保留）</span>
-                    <button type="button" className="rh-btn is-solid" disabled={publishBusy} onClick={() => void onPublish()}>
-                      {publishBusy ? '发布中…' : '确认发布新版本'}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ))}
-        {chatBusy && <p className="an-dock-busy">DSH 正在结合真实证据分析并构造语义补丁…</p>}
+                      )}
+                    </div>
+                  )}
+
+                  {replayDiff && replayDiff.releaseGate.status === 'PASS' && canPublish && !readonly && (
+                    <div className="an-adv-gate-pass">
+                      <span>回放门禁 PASS（Golden TP {replayDiff.releaseGate.goldenTpTotal}/{replayDiff.releaseGate.goldenTpTotal} 全保留）</span>
+                      <button type="button" className="rh-btn is-solid" disabled={publishBusy} onClick={() => void onPublish()}>
+                        {publishBusy ? '发布中…' : '确认发布新版本'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {chatBusy && (
+          <p className="an-dock-busy">DeepSeek V4.1 Flash 正在编排管道并校验编译…</p>
+        )}
       </div>
 
       {/* 输入框 */}
@@ -288,7 +461,11 @@ export default function OnCallDock(props: OnCallDockProps) {
             rows={2}
             value={input}
             disabled={chatBusy}
-            placeholder={incident ? '问为什么报警，或说“把延误阈值调到 35 跑回放”' : '描述数据流规则或调参想法…'}
+            placeholder={
+              incident
+                ? '问为什么报警，或说“把延误阈值调到 35 跑回放”'
+                : '描述你想搭建或修改的监控管道、预警规则与视觉风格…'
+            }
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -297,7 +474,9 @@ export default function OnCallDock(props: OnCallDockProps) {
               }
             }}
           />
-          <button type="submit" disabled={chatBusy || !input.trim()}>发送</button>
+          <button type="submit" disabled={chatBusy || !input.trim()}>
+            发送
+          </button>
         </form>
       )}
     </aside>

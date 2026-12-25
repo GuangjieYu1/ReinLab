@@ -14,8 +14,8 @@ import {
 } from "../engine/engine";
 import {
   buildFallbackDatasetsForIr,
-  hasBettafishConnectors,
-  hydrateLiveBettafishDatasets,
+  hasAnyHttpConnectors,
+  hydrateLiveHttpDatasets,
   profileFlowExecution,
 } from "./profiler";
 import {
@@ -414,14 +414,20 @@ function advanceDatasetsForTick(
     return next;
   }
 
-  // Generic flow: gently evolve numeric values on latest records so KPI window reflects live execution
+  // Generic / private source_table flow: smoothly evolve numeric fields so KPIs & rules animate live
   for (const [dsKey, rows] of Object.entries(next)) {
     next[dsKey] = rows.map((rec, idx) => {
-      const nextVal = round2(rec.value * (1 + Math.sin(tickSeq * 0.7 + idx * 1.1) * 0.06));
+      const span = Math.max(0.45, Math.abs(rec.value) * 0.09);
+      const nextVal = round2(rec.value + Math.sin(tickSeq * 0.72 + idx * 1.17) * span);
       const nextRev = rec.revision + 1;
       const nextPayload = { ...rec.payload };
       if (rec.metric && typeof nextPayload[rec.metric] === "number") {
         nextPayload[rec.metric] = nextVal;
+      }
+      for (const [pk, pv] of Object.entries(nextPayload)) {
+        if (pk === rec.metric || pk === "revision" || pk === "baseline" || typeof pv !== "number") continue;
+        const pSpan = Math.max(0.3, Math.abs(pv) * 0.04);
+        nextPayload[pk] = round2(pv + Math.cos(tickSeq * 0.58 + idx * 1.3) * pSpan);
       }
       const contentHash = hashCanonical({ dsKey, sourceKey: rec.sourceKey, nextRev, nextVal });
       return {
@@ -723,9 +729,10 @@ export async function createCockpitLiveSession(input: {
 }): Promise<CockpitLiveSession> {
   const flowDigest = input.flowDigest ?? hashCanonical(input.ir);
   const asOf = input.asOf ?? new Date().toISOString();
+  const allowLiveFetch = input.allowLiveFetch ?? (process.env.VITEST ? false : true);
   let initialDatasets = cloneDatasets(input.datasets ?? {});
-  if (input.allowLiveFetch !== false && hasBettafishConnectors(input.ir)) {
-    initialDatasets = await hydrateLiveBettafishDatasets(input.ir, initialDatasets);
+  if (allowLiveFetch && hasAnyHttpConnectors(input.ir)) {
+    initialDatasets = await hydrateLiveHttpDatasets(input.ir, initialDatasets);
   }
   const datasets =
     input.allowFallbackSeeds === false
@@ -802,9 +809,9 @@ export async function advanceCockpitLiveTick(
     mergeNewDbDatasets(session, options.freshDbDatasets);
   }
 
-  // Refresh BettaFish live internet sources politely (45s TTL cache inside fetchBettafishLiveDatasets)
-  if (nextTickSeq > 1 && session.allowLiveFetch && hasBettafishConnectors(session.ir)) {
-    const refreshed = await hydrateLiveBettafishDatasets(session.ir, {}, { forceRefresh: false });
+  // Refresh live internet sources politely (45s TTL cache inside hydrateLiveHttpDatasets)
+  if (nextTickSeq > 1 && session.allowLiveFetch && hasAnyHttpConnectors(session.ir)) {
+    const refreshed = await hydrateLiveHttpDatasets(session.ir, {}, { forceRefresh: false });
     if (Object.keys(refreshed).length > 0) {
       mergeNewDbDatasets(session, refreshed);
     }
@@ -972,6 +979,16 @@ export function releaseCockpitLiveSession(session: CockpitLiveSession): void {
   session.activeClients = Math.max(0, session.activeClients - 1);
   session.lastTouchedAt = Date.now();
   sweepIdleSessions();
+}
+
+export function invalidateCockpitLiveSessionsForDossier(
+  accountId: string,
+  dossierId: string,
+): void {
+  const prefix = `${accountId}:${dossierId}:`;
+  for (const key of liveSessions.keys()) {
+    if (key.startsWith(prefix)) liveSessions.delete(key);
+  }
 }
 
 export function clearCockpitLiveSessions(): void {

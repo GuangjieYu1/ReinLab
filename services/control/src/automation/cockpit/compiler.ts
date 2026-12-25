@@ -125,13 +125,33 @@ function pickPrimaryEntityNode(
   }
 
   if (profile.detectedDomainHint === "social_sentiment") {
-    // Prefer rule_eval or group_agg keyed by topic so X-Ray aligns across all multi-source nodes
+    const hasVaryingNum = (p: NodeProf) => {
+      const irN = ir.nodes.find((n) => n.id === p.nodeId);
+      const top = rankNumericColumns(p, irN, ir)[0];
+      return Boolean(top && !isConstantNumeric(top));
+    };
+    // Prefer rule_eval or group_agg keyed by topic that ACTUALLY has non-constant numeric metrics!
     const topicRule =
       profiles.find(
         (p) =>
           p.kind === "rule_eval" &&
           p.columns.some((c) => c.semanticRole === "topic_tag") &&
-          p.columns.some((c) => c.fieldId === "fusionHeat" || c.fieldId === "postCount"),
+          p.outRows > 0 &&
+          hasVaryingNum(p),
+      ) ??
+      profiles.find(
+        (p) =>
+          p.kind === "group_agg" &&
+          p.columns.some((c) => c.semanticRole === "topic_tag") &&
+          p.outRows > 0 &&
+          hasVaryingNum(p),
+      ) ??
+      profiles.find(
+        (p) =>
+          (p.kind === "derive" || p.kind === "filter" || p.kind === "source_http") &&
+          p.columns.some((c) => c.semanticRole === "topic_tag") &&
+          p.outRows > 0 &&
+          hasVaryingNum(p),
       ) ??
       profiles.find(
         (p) =>
@@ -190,43 +210,83 @@ function pickPrimaryEntityNode(
   return { node: best, keyCol };
 }
 
-function pickBestNumericCol(prof: NodeProf, irNode?: Automation.NodeSpec): NodeCol | undefined {
-  if (irNode?.inspect) {
-    const inspected = prof.columns.find((c) => c.fieldId === irNode.inspect);
-    if (inspected && (inspected.dtype === "float" || inspected.dtype === "int")) return inspected;
+function ruleScoreFieldsOf(ir?: Automation.FlowIR): Set<string> {
+  const out = new Set<string>();
+  if (!ir) return out;
+  for (const n of ir.nodes) {
+    if (n.kind === "rule_eval" && "col" in n.config.score) {
+      out.add(n.config.score.col);
+    }
   }
-  const preferredRoles: AutomationCockpit.SemanticRole[] = [
-    "anomaly_score",
-    "deviation",
-    "velocity",
-    "altitude",
-    "metric",
-    "baseline",
-  ];
-  for (const role of preferredRoles) {
-    const hit = prof.columns.find(
-      (c) =>
-        c.semanticRole === role &&
-        (c.dtype === "float" || c.dtype === "int") &&
-        c.fieldId !== "revision",
-    );
-    if (hit) return hit;
-  }
-  return prof.columns.find(
-    (c) => (c.dtype === "float" || c.dtype === "int") && c.fieldId !== "revision",
-  );
+  return out;
 }
 
-function pickBestXrayCol(prof: NodeProf, irNode?: Automation.NodeSpec): NodeCol {
+function isConstantNumeric(col: NodeCol): boolean {
+  if (col.stats.distinctCount <= 1) return true;
+  if (col.stats.min !== null && col.stats.max !== null && col.stats.max === col.stats.min) {
+    return true;
+  }
+  return false;
+}
+
+function rankNumericColumns(
+  prof: NodeProf,
+  irNode?: Automation.NodeSpec,
+  ir?: Automation.FlowIR,
+): NodeCol[] {
+  const ruleFields = ruleScoreFieldsOf(ir);
+  const numericCols = prof.columns.filter(
+    (c) => (c.dtype === "float" || c.dtype === "int") && c.fieldId !== "revision",
+  );
+  const weightOf = (col: NodeCol): number => {
+    let w = 0;
+    const lower = col.fieldId.toLowerCase();
+    const constant = isConstantNumeric(col);
+    if (!constant) w += 65;
+    else w -= 75;
+    if (ruleFields.has(col.fieldId)) w += 90;
+    if (col.fieldId === "score" && prof.kind === "rule_eval") w += 70;
+    if (irNode?.inspect && col.fieldId === irNode.inspect) w += 35;
+    if (col.semanticRole === "anomaly_score") w += 26;
+    else if (col.semanticRole === "deviation") w += 24;
+    else if (col.semanticRole === "velocity") w += 20;
+    else if (col.semanticRole === "metric") w += 15;
+    else if (col.semanticRole === "altitude") w += 12;
+    else if (col.semanticRole === "baseline") w += 8;
+
+    if (/heat|score|polar|crisis|temp|delay|rask|rate|delta|dev|index|ratio|humid/.test(lower)) {
+      w += 20;
+    }
+    if (/^(rowcount|count|signalcount|sourcespread)$/.test(lower) || lower.endsWith("count")) {
+      w -= 35;
+    }
+    return w;
+  };
+  return [...numericCols].sort((a, b) => weightOf(b) - weightOf(a));
+}
+
+function pickBestNumericCol(
+  prof: NodeProf,
+  irNode?: Automation.NodeSpec,
+  ir?: Automation.FlowIR,
+): NodeCol | undefined {
+  return rankNumericColumns(prof, irNode, ir)[0];
+}
+
+function pickBestXrayCol(
+  prof: NodeProf,
+  irNode?: Automation.NodeSpec,
+  ir?: Automation.FlowIR,
+): NodeCol {
   if (prof.kind === "rule_eval") {
     const score = findColByName(prof, ["score", "deviation", "rule_state"]);
-    if (score) return score;
+    if (score && !isConstantNumeric(score)) return score;
   }
   if (prof.kind === "lookup_baseline") {
     const base = findColByRole(prof, ["baseline"]);
     if (base) return base;
   }
-  const num = pickBestNumericCol(prof, irNode);
+  const num = pickBestNumericCol(prof, irNode, ir);
   if (num) return num;
   return (
     findColByRole(prof, ["status_enum", "topic_tag", "entity_id", "raw_evidence"]) ??
@@ -290,15 +350,22 @@ function buildEntityTable(
 ): AutomationCockpit.EntityTableSpec {
   const irNode = ir.nodes.find((n) => n.id === primaryNode.nodeId);
   const labelCol =
-    findColByName(primaryNode, ["callsign", "flightNo", "topic", "title", "route"]) ?? keyCol;
+    findColByName(primaryNode, ["callsign", "flightNo", "label", "name", "topic", "title", "route"]) ??
+    keyCol;
+
+  const excludedEntityFields = new Set<string>([labelCol.fieldId, keyCol.fieldId]);
+  if (labelCol.fieldId === "topic" || keyCol.fieldId === "topic") excludedEntityFields.add("title");
+  if (labelCol.fieldId === "title" || keyCol.fieldId === "title") excludedEntityFields.add("topic");
 
   const candidateCols: NodeCol[] = [];
   const addCol = (col: NodeCol | undefined, allowLabelDup = false) => {
     if (!col) return;
-    if (!allowLabelDup && col.fieldId === labelCol.fieldId) return;
+    if (!allowLabelDup && excludedEntityFields.has(col.fieldId)) return;
     if (candidateCols.some((c) => c.fieldId === col.fieldId)) return;
     candidateCols.push(col);
   };
+
+  const rankedNums = rankNumericColumns(primaryNode, irNode, ir);
 
   if (profile.detectedDomainHint === "airspace_geo") {
     addCol(findColByName(primaryNode, ["originCountry"]));
@@ -307,19 +374,19 @@ function buildEntityTable(
     addCol(findColByName(primaryNode, ["descentRateMps", "verticalRate"]));
     addCol(findColByName(primaryNode, ["trueTrack"]));
   } else if (profile.detectedDomainHint === "social_sentiment") {
-    addCol(findColByName(primaryNode, ["platform"]));
-    addCol(findColByName(primaryNode, ["fusionHeat", "postCount", "score", "value"]));
-    addCol(findColByName(primaryNode, ["crisisIndex", "uniqueUrls"]));
-    addCol(findColByName(primaryNode, ["totalViews", "meanValue"]));
-    addCol(findColByName(primaryNode, ["rule_state", "source"]));
+    addCol(findColByName(primaryNode, ["platform", "source"]));
+    for (const col of rankedNums.slice(0, 3)) addCol(col);
+    addCol(findColByName(primaryNode, ["rule_state"]));
   } else if (profile.detectedDomainHint === "risk_timeseries") {
-    addCol(findColByName(primaryNode, ["route"]));
+    addCol(findColByName(primaryNode, ["route", "sublabel", "region"]));
     addCol(findColByName(primaryNode, ["depart_delay_min", "value"]));
     addCol(findColByName(primaryNode, ["baseline_delay_min", "baseline_net_rask"]));
-    addCol(findColByName(primaryNode, ["score", "delay_score", "deviation"]));
+    for (const col of rankedNums.slice(0, 2)) addCol(col);
     addCol(findColByName(primaryNode, ["rule_state"]));
   } else {
-    addCol(pickBestNumericCol(primaryNode, irNode));
+    addCol(findColByName(primaryNode, ["sublabel", "region", "zone", "platform"]));
+    for (const col of rankedNums.slice(0, 3)) addCol(col);
+    addCol(findColByName(primaryNode, ["rule_state"]));
     for (const col of primaryNode.columns) {
       if (candidateCols.length >= 5) break;
       if (
@@ -347,7 +414,9 @@ function buildEntityTable(
     align: col.dtype === "float" || col.dtype === "int" ? "right" : "left",
   }));
 
+  const bestNumCol = rankedNums[0];
   const severityCol =
+    (bestNumCol && !isConstantNumeric(bestNumCol) ? bestNumCol : undefined) ??
     findColByName(primaryNode, [
       "fusionHeat",
       "score",
@@ -357,7 +426,7 @@ function buildEntityTable(
       "postCount",
       "deviation",
     ]) ??
-    pickBestNumericCol(primaryNode, irNode) ??
+    bestNumCol ??
     keyCol;
 
   const sortCol =
@@ -412,8 +481,8 @@ function buildNodeBindings(
     const prof = profile.nodes[node.id];
     if (!prof || prof.columns.length === 0) continue;
 
-    const xrayCol = pickBestXrayCol(prof, node);
-    const numCol = pickBestNumericCol(prof, node);
+    const xrayCol = pickBestXrayCol(prof, node, ir);
+    const numCol = pickBestNumericCol(prof, node, ir);
 
     let attention: AutomationCockpit.AttentionTier = "flow";
     if (node.kind === "rule_eval") attention = "critical";
@@ -607,6 +676,56 @@ function buildCenterpiece(
   };
 }
 
+function pickBestVaryingMetricAcrossFlow(
+  ir: Automation.FlowIR,
+  profile: AutomationCockpit.DryRunProfile,
+  primaryNode: NodeProf,
+  primaryKeyCol: NodeCol,
+): { node: NodeProf; keyCol: NodeCol; metricCol: NodeCol; ranked: NodeCol[] } {
+  const irPrimary = ir.nodes.find((n) => n.id === primaryNode.nodeId);
+  const primaryRanked = rankNumericColumns(primaryNode, irPrimary, ir);
+  if (primaryRanked[0] && !isConstantNumeric(primaryRanked[0])) {
+    return {
+      node: primaryNode,
+      keyCol: primaryKeyCol,
+      metricCol: primaryRanked[0],
+      ranked: primaryRanked,
+    };
+  }
+  // Search ALL profiled nodes (preferring derive -> group_agg -> rule_eval -> filter -> source) for a real non-constant numeric column!
+  const kindOrder: Record<string, number> = {
+    rule_eval: 5,
+    group_agg: 4,
+    derive: 3,
+    filter: 2,
+    source_http: 1,
+    source_table: 1,
+  };
+  const candidates = ir.nodes
+    .map((n) => ({ irNode: n, prof: profile.nodes[n.id] }))
+    .filter((x): x is { irNode: Automation.NodeSpec; prof: NodeProf } =>
+      Boolean(x.prof && x.prof.outRows > 0),
+    )
+    .sort((a, b) => (kindOrder[b.prof.kind] ?? 0) - (kindOrder[a.prof.kind] ?? 0));
+
+  for (const { irNode, prof } of candidates) {
+    const ranked = rankNumericColumns(prof, irNode, ir);
+    if (ranked[0] && !isConstantNumeric(ranked[0])) {
+      const kc =
+        findColByName(prof, [primaryKeyCol.fieldId]) ??
+        findColByRole(prof, ["topic_tag", "entity_id"]) ??
+        prof.columns[0]!;
+      return { node: prof, keyCol: kc, metricCol: ranked[0], ranked };
+    }
+  }
+  return {
+    node: primaryNode,
+    keyCol: primaryKeyCol,
+    metricCol: primaryRanked[0] ?? primaryKeyCol,
+    ranked: primaryRanked,
+  };
+}
+
 function buildDockSlots(
   ir: Automation.FlowIR,
   profile: AutomationCockpit.DryRunProfile,
@@ -618,31 +737,26 @@ function buildDockSlots(
   AutomationCockpit.DockSlotSpec,
   AutomationCockpit.DockSlotSpec,
 ] {
-  const irNode = ir.nodes.find((n) => n.id === primaryNode.nodeId);
+  const chosen = pickBestVaryingMetricAcrossFlow(ir, profile, primaryNode, keyCol);
+  const dockNode = chosen.node;
+  const dockKeyCol = chosen.keyCol;
+  const rankedNums = chosen.ranked;
+  const numCol = chosen.metricCol;
+
   const timeCol =
-    findColByRole(primaryNode, ["event_time"]) ??
-    findColByName(primaryNode, ["eventTime", "positionTime", "end"]) ??
-    primaryNode.columns[0]!;
-  const numCol =
-    findColByName(primaryNode, [
-      "score",
-      "delay_score",
-      "descentRateMps",
-      "postCount",
-      "velocity",
-      "value",
-    ]) ??
-    pickBestNumericCol(primaryNode, irNode) ??
-    keyCol;
-  const baselineCol = findColByRole(primaryNode, ["baseline"]);
+    findColByRole(dockNode, ["event_time"]) ??
+    findColByName(dockNode, ["eventTime", "positionTime", "end"]) ??
+    dockNode.columns[0]!;
+  const baselineCol = findColByRole(dockNode, ["baseline"]);
   const labelCol =
-    findColByName(primaryNode, ["callsign", "flightNo", "topic", "route"]) ?? keyCol;
+    findColByName(dockNode, ["callsign", "flightNo", "label", "name", "topic", "route"]) ??
+    dockKeyCol;
 
   const ruleNode =
     ir.nodes
       .map((n) => profile.nodes[n.id])
       .find((p): p is NodeProf => Boolean(p && p.kind === "rule_eval" && p.columns.length > 0)) ??
-    primaryNode;
+    dockNode;
   const ruleCol =
     findColByName(ruleNode, ["score", "rule_state", "hit"]) ?? ruleNode.columns[0]!;
 
@@ -655,11 +769,11 @@ function buildDockSlots(
     bindings: {
       series: {
         kind: "series_col",
-        nodeId: primaryNode.nodeId,
+        nodeId: dockNode.nodeId,
         xField: timeCol.fieldId,
         yField: numCol.fieldId,
         ...(baselineCol ? { baselineField: baselineCol.fieldId } : {}),
-        groupBy: keyCol.fieldId,
+        groupBy: dockKeyCol.fieldId,
       },
     },
   };
@@ -671,11 +785,11 @@ function buildDockSlots(
     title: `${labelForField(numCol.fieldId)} 偏离排行`,
     subtitle: "按相对基线/均值偏离排序",
     bindings: {
-      entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
-      label: { kind: "entity_col", nodeId: primaryNode.nodeId, field: labelCol.fieldId },
+      entity: { kind: "entity_col", nodeId: dockNode.nodeId, field: dockKeyCol.fieldId },
+      label: { kind: "entity_col", nodeId: dockNode.nodeId, field: labelCol.fieldId },
       value: {
         kind: "entity_col",
-        nodeId: primaryNode.nodeId,
+        nodeId: dockNode.nodeId,
         field: numCol.fieldId,
         ...(numCol.unit ? { format: numCol.unit } : {}),
       },
@@ -683,7 +797,7 @@ function buildDockSlots(
         ? {
             baseline: {
               kind: "entity_col",
-              nodeId: primaryNode.nodeId,
+              nodeId: dockNode.nodeId,
               field: baselineCol.fieldId,
               ...(baselineCol.unit ? { format: baselineCol.unit } : {}),
             },
@@ -693,8 +807,18 @@ function buildDockSlots(
   };
 
   // Slot 3: DISTRIBUTION_HISTO_HEAT
+  const nonConstNamedDist = findColByName(dockNode, [
+    "velocity",
+    "depart_delay_min",
+    "fusionHeat",
+    "crisisIndex",
+    "postCount",
+    "score",
+    "value",
+  ]);
   const distCol =
-    findColByName(primaryNode, ["velocity", "depart_delay_min", "postCount", "score", "value"]) ??
+    (nonConstNamedDist && !isConstantNumeric(nonConstNamedDist) ? nonConstNamedDist : undefined) ??
+    rankedNums.find((c) => c.fieldId !== numCol.fieldId && !isConstantNumeric(c)) ??
     numCol;
   const distSlot: AutomationCockpit.DockSlotSpec = {
     slotId: "dock-dist",
@@ -704,11 +828,11 @@ function buildDockSlots(
     bindings: {
       metric: {
         kind: "entity_col",
-        nodeId: primaryNode.nodeId,
+        nodeId: dockNode.nodeId,
         field: distCol.fieldId,
         ...(distCol.unit ? { format: distCol.unit } : {}),
       },
-      entity: { kind: "entity_col", nodeId: primaryNode.nodeId, field: keyCol.fieldId },
+      entity: { kind: "entity_col", nodeId: dockNode.nodeId, field: dockKeyCol.fieldId },
     },
   };
 
@@ -862,45 +986,88 @@ export function applyBlueprintPatch(input: {
     ...(nextAccentMood ? { accentMood: nextAccentMood } : {}),
   });
 
+  const { node: primaryNode, keyCol } = pickPrimaryEntityNode(ir, profile);
+  const canonicalDocks = buildDockSlots(ir, profile, primaryNode, keyCol);
+  const canonicalDockByKind = new Map(canonicalDocks.map((s) => [s.kind, s]));
+
   const nextDockSlots = [...blueprint.dockSlots] as [
     AutomationCockpit.DockSlotSpec,
     AutomationCockpit.DockSlotSpec,
     AutomationCockpit.DockSlotSpec,
     AutomationCockpit.DockSlotSpec,
   ];
+  if (patch.dockKinds && patch.dockKinds.length > 0) {
+    patch.dockKinds.slice(0, 4).forEach((kind, idx) => {
+      const prev = nextDockSlots[idx]!;
+      const template = canonicalDockByKind.get(kind);
+      nextDockSlots[idx] = {
+        slotId: prev.slotId,
+        kind,
+        title: template?.title ?? prev.title,
+        ...(template?.subtitle
+          ? { subtitle: template.subtitle }
+          : prev.subtitle
+            ? { subtitle: prev.subtitle }
+            : {}),
+        bindings: template?.bindings ?? prev.bindings,
+      };
+    });
+  }
   if (patch.dockSlots) {
     for (const slotPatch of patch.dockSlots) {
       const idx = nextDockSlots.findIndex((s) => s.slotId === slotPatch.slotId);
       if (idx >= 0) {
         const prev = nextDockSlots[idx]!;
+        const kindChanged = slotPatch.kind !== prev.kind;
+        const template = canonicalDockByKind.get(slotPatch.kind);
         nextDockSlots[idx] = {
           slotId: prev.slotId,
           kind: slotPatch.kind,
-          title: slotPatch.title ?? prev.title,
+          title: slotPatch.title ?? (kindChanged ? template?.title ?? prev.title : prev.title),
           ...(slotPatch.subtitle !== undefined
             ? { subtitle: slotPatch.subtitle }
-            : prev.subtitle
-              ? { subtitle: prev.subtitle }
-              : {}),
-          bindings: slotPatch.bindings ?? prev.bindings,
+            : kindChanged && template?.subtitle
+              ? { subtitle: template.subtitle }
+              : prev.subtitle
+                ? { subtitle: prev.subtitle }
+                : {}),
+          bindings:
+            slotPatch.bindings ?? (kindChanged ? template?.bindings ?? prev.bindings : prev.bindings),
         };
       }
     }
   }
 
-  const nextCenterpiece: AutomationCockpit.CenterpieceSpec = patch.centerpiece
-    ? {
-        kind: patch.centerpiece.kind ?? blueprint.centerpiece.kind,
-        aspectRatio: patch.centerpiece.aspectRatio ?? blueprint.centerpiece.aspectRatio,
-        title: patch.centerpiece.title ?? blueprint.centerpiece.title,
-        ...(patch.centerpiece.subtitle !== undefined
-          ? { subtitle: patch.centerpiece.subtitle }
-          : blueprint.centerpiece.subtitle
-            ? { subtitle: blueprint.centerpiece.subtitle }
-            : {}),
-        bindings: patch.centerpiece.bindings ?? blueprint.centerpiece.bindings,
-      }
-    : blueprint.centerpiece;
+  const requestedCenterpieceKind =
+    patch.centerpiece?.kind ?? patch.centerpieceKind ?? blueprint.centerpiece.kind;
+  const centerpieceKindChanged = requestedCenterpieceKind !== blueprint.centerpiece.kind;
+  const defaultAspectForKind: "square" | "wide" =
+    requestedCenterpieceKind === "MULTI_AXIS_TELEMETRY_SCOPE" ? "wide" : "square";
+
+  let nextCenterpiece: AutomationCockpit.CenterpieceSpec = blueprint.centerpiece;
+  if (patch.centerpiece || patch.centerpieceKind) {
+    const compiledForKind = centerpieceKindChanged
+      ? buildCenterpiece(
+          ir,
+          profile,
+          primaryNode,
+          keyCol,
+          requestedCenterpieceKind,
+          patch.centerpiece?.aspectRatio ?? defaultAspectForKind,
+        )
+      : blueprint.centerpiece;
+    nextCenterpiece = {
+      kind: requestedCenterpieceKind,
+      aspectRatio: patch.centerpiece?.aspectRatio ?? compiledForKind.aspectRatio,
+      title: patch.centerpiece?.title ?? compiledForKind.title,
+      ...(patch.centerpiece?.subtitle !== undefined
+        ? { subtitle: patch.centerpiece.subtitle }
+        : compiledForKind.subtitle
+          ? { subtitle: compiledForKind.subtitle }
+          : {}),
+      bindings: patch.centerpiece?.bindings ?? compiledForKind.bindings,
+    };
+  }
 
   const updated: AutomationCockpit.CockpitBlueprint = {
     ...blueprint,
@@ -923,7 +1090,7 @@ export function applyBlueprintPatch(input: {
 
 // ── Lightweight in-memory + optional file cache keyed by (accountId, dossierId, flowDigest, version) ──
 
-const BLUEPRINT_CACHE_VERSION = "v3";
+const BLUEPRINT_CACHE_VERSION = "v5";
 const memoryBlueprintCache = new Map<string, AutomationCockpit.CockpitBlueprint>();
 
 function cacheKey(accountId: string, dossierId: string, flowDigest: string): string {

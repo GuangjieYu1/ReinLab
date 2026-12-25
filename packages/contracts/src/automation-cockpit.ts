@@ -830,6 +830,7 @@ export namespace AutomationCockpit {
         })
         .strict()
         .optional(),
+      centerpieceKind: CenterpieceKind.optional(),
       centerpiece: z
         .object({
           kind: CenterpieceKind.optional(),
@@ -840,10 +841,14 @@ export namespace AutomationCockpit {
         })
         .strict()
         .optional(),
+      dockKinds: z.array(DockWidgetKind).min(1).max(4).optional(),
       dockSlots: z.array(PatchDockSlot).min(1).max(4).optional(),
     })
     .strict()
   export type PatchBlueprintRequest = z.infer<typeof PatchBlueprintRequest>
+
+  export const SeedCockpitDatasetRequest = Automation.AdviceSeedDataset
+  export type SeedCockpitDatasetRequest = z.infer<typeof SeedCockpitDatasetRequest>
 
   export const CompileCockpitResponse = z
     .object({

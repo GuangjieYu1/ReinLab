@@ -41,6 +41,7 @@ import {
   publishFlowTx,
   queryBaseline,
   readTap,
+  seedFlowCockpitDatasetTx,
 } from "../automation/service";
 import { CasStore, registerCasFile } from "../automation/trace/cas";
 import { loadIncidentContext } from "../automation/assistant/bundle";
@@ -939,6 +940,23 @@ export function registerAutomationApi(
           c.req.param("dossierId"),
           input,
           { kernelHome: deps.kernelHome },
+        );
+        return { status: 200, body: result as any };
+      },
+    ),
+  );
+
+  app.post("/v1/automation/flows/:dossierId/cockpit/seed", (c) =>
+    mutate(
+      c,
+      db,
+      AutomationCockpit.SeedCockpitDatasetRequest,
+      async (client, input) => {
+        const result = await seedFlowCockpitDatasetTx(
+          client,
+          c.get("accountId"),
+          c.req.param("dossierId"),
+          input,
         );
         return { status: 200, body: result as any };
       },

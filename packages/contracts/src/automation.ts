@@ -919,11 +919,92 @@ export namespace Automation {
     })
     .strict()
 
+  export type AdviceBlueprintPatch = {
+    title?: string
+    subtitle?: string
+    archetype?: 'atc' | 'editorial' | 'rhine' | 'wandering'
+    polarity?: 'dark' | 'light'
+    accentMood?: 'emerald_radar' | 'vermilion_press' | 'rhine_amber' | 'moss_crimson' | 'ice_cyan'
+    density?: 'war_room' | 'balanced' | 'editorial_calm'
+    motion?: 'relay_step' | 'hydro_glide' | 'crisp_spring'
+    centerpieceKind?: 'POLAR_RADAR' | 'FORCE_CONSTELLATION' | 'MULTI_AXIS_TELEMETRY_SCOPE'
+    dockKinds?: ('SPARK_BAND_SERIES' | 'RANKED_DEVIATION_BAR' | 'DISTRIBUTION_HISTO_HEAT' | 'EVENT_LOG_WATERFALL')[]
+  }
+  export const AdviceBlueprintPatch = z
+    .object({
+      title: z.string().min(1).max(200).optional(),
+      subtitle: z.string().min(1).max(300).optional(),
+      archetype: z.enum(['atc', 'editorial', 'rhine', 'wandering']).optional(),
+      polarity: z.enum(['dark', 'light']).optional(),
+      accentMood: z
+        .enum(['emerald_radar', 'vermilion_press', 'rhine_amber', 'moss_crimson', 'ice_cyan'])
+        .optional(),
+      density: z.enum(['war_room', 'balanced', 'editorial_calm']).optional(),
+      motion: z.enum(['relay_step', 'hydro_glide', 'crisp_spring']).optional(),
+      centerpieceKind: z
+        .enum(['POLAR_RADAR', 'FORCE_CONSTELLATION', 'MULTI_AXIS_TELEMETRY_SCOPE'])
+        .optional(),
+      dockKinds: z
+        .array(
+          z.enum([
+            'SPARK_BAND_SERIES',
+            'RANKED_DEVIATION_BAR',
+            'DISTRIBUTION_HISTO_HEAT',
+            'EVENT_LOG_WATERFALL',
+          ]),
+        )
+        .min(1)
+        .max(4)
+        .optional(),
+    })
+    .strict()
+
+  export type AdviceSeedRow = {
+    entityKey: string
+    label?: string
+    sublabel?: string
+    value: number
+    baseline?: number
+    extra?: Record<string, string | number | boolean>
+  }
+  export type AdviceSeedDataset = {
+    dataset: Id
+    metric: string
+    unit: string
+    rows: AdviceSeedRow[]
+  }
+  export const AdviceSeedDataset = z
+    .object({
+      dataset: Id,
+      metric: z.string().min(1).max(128),
+      unit: z.string().min(1).max(64),
+      rows: z
+        .array(
+          z
+            .object({
+              entityKey: z.string().min(1).max(160),
+              label: z.string().min(1).max(160).optional(),
+              sublabel: z.string().min(1).max(160).optional(),
+              value: z.number().finite(),
+              baseline: z.number().finite().optional(),
+              extra: z.record(z.union([z.string(), z.number().finite(), z.boolean()])).optional(),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(128),
+    })
+    .strict()
+
   export type Advice = {
     claims: { text: string; evidenceIds: Id[] }[]
     missing: string[]
     ops: FlowPatchOp[]
     tool?: { name: 'run_replay_diff'; targetRunId: U }
+    reply?: string
+    questions?: string[]
+    blueprintPatch?: AdviceBlueprintPatch
+    seedDataset?: AdviceSeedDataset
   }
   export const Advice = z
     .object({
@@ -946,6 +1027,10 @@ export namespace Automation {
         })
         .strict()
         .optional(),
+      reply: z.string().min(1).max(4000).optional(),
+      questions: z.array(z.string().min(1).max(240)).max(4).optional(),
+      blueprintPatch: AdviceBlueprintPatch.optional(),
+      seedDataset: AdviceSeedDataset.optional(),
     })
     .strict()
 

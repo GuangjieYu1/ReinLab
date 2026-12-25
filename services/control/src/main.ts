@@ -318,6 +318,7 @@ const magpieModel = config.REINLAB_KERNEL_MODEL ?? "deepseek-v4.1-flash";
 async function magpieChatJson(input: {
   system: string;
   user: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
   signal?: AbortSignal;
   maxTokens?: number;
   timeoutMs?: number;
@@ -329,6 +330,15 @@ async function magpieChatJson(input: {
 }> {
   const timeout = AbortSignal.timeout(input.timeoutMs ?? 240_000);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+  const historyMessages = (input.history ?? [])
+    .filter(
+      (m): m is { role: "user" | "assistant"; content: string } =>
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim().length > 0,
+    )
+    .slice(-12)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 6000) }));
   const postOnce = async (withResponseFormat: boolean) =>
     fetch(`${magpieBaseUrl}/v1/chat/completions`, {
       method: "POST",
@@ -342,6 +352,7 @@ async function magpieChatJson(input: {
         ...(withResponseFormat ? { response_format: { type: "json_object" } } : {}),
         messages: [
           { role: "system", content: input.system },
+          ...historyMessages,
           { role: "user", content: input.user },
         ],
       }),
@@ -603,6 +614,7 @@ const automationMagpiePort: MagpieJsonPort = (args) =>
   magpieChatJson({
     system: args.system ?? "",
     user: args.user,
+    ...(args.history?.length ? { history: args.history } : {}),
     ...(args.signal ? { signal: args.signal } : {}),
     ...(args.maxTokens ? { maxTokens: args.maxTokens } : {}),
     ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),

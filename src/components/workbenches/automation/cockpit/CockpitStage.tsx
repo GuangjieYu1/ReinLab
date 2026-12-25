@@ -48,9 +48,12 @@ export interface CockpitStageProps {
   dossierId: string;
   flow: AutoFlowDetail;
   activeRunId: string | null;
+  cockpitRefreshSeq?: number;
   reduced: boolean;
   busyTemplate: string | null;
   busyLiveRun: boolean;
+  busyCreate?: boolean;
+  onCreateNewFlow?: () => Promise<void>;
   onEnsureTemplate: (slug: AutoTemplateSlug) => Promise<void>;
   onLiveRun: () => Promise<void>;
   onOpenLegacyAnatomy: () => void;
@@ -58,6 +61,35 @@ export interface CockpitStageProps {
   onCallDockProps: OnCallDockProps;
   initialOpenAi?: boolean;
 }
+
+const NL_STARTER_CARDS: ReadonlyArray<{
+  badge: string;
+  title: string;
+  desc: string;
+  prompt: string;
+}> = [
+  {
+    badge: '10+ 节点 · 真实公网流',
+    title: '全网真舆情编辑室操控台',
+    desc: '同时抓取百度热搜 + B站热门 + Hacker News，挂载 7 天原始冷存旁路，并行分析热度突刺与评论极化并汇总预警。',
+    prompt:
+      '帮我搭建一个至少10个节点的全网实时舆情与热点监控操控台，同时抓取百度热搜、B站热门和Hacker News，清洗去重并给百度和B站挂7天原始冷存旁路，再并行分析热度突刺与评论极化，最后汇总触发危机预警，视觉用暖象牙编辑室风格，中枢用传播星网',
+  },
+  {
+    badge: 'ADS-B 实时雷达 · 航电绿',
+    title: '欧洲实时空域航电雷达台',
+    desc: '直连 OpenSky 公开 ADS-B 实时轨迹，计算爬升/急降速率，过滤干扰并锁定急降告警航班。',
+    prompt:
+      '帮我搭建一个欧洲实时空域航电雷达操控台，接入OpenSky实时航班数据，过滤无效坐标并衍生计算急降速率与高度层，急降超过10m/s触发站内告警，用航电荧光绿深色风格，中枢用极坐标雷达',
+  },
+  {
+    badge: '私有业务表 · 立即种数',
+    title: '深圳冷链仓库温湿度私有风控台',
+    desc: '自定义 8 座冷库传感器私域表，过滤异常噪声并对照 4℃ 红线计算偏离度，自动生成种子观测立即运行。',
+    prompt:
+      '帮我新建一个深圳冷链物流温湿度实时风控台，监控8个冷库的温度和湿度，先过滤异常值再计算偏离度，温度超过4度触发站内告警，用航电荧光绿深色风格，中枢用多维示波器',
+  },
+];
 
 const TEMPLATE_BUTTONS: ReadonlyArray<{
   slug: AutoTemplateSlug;
@@ -461,6 +493,7 @@ const BottomDockBar = memo(function BottomDockBar({
 const LiveStreamConnector = memo(function LiveStreamConnector({
   dossierId,
   activeRunId,
+  hasNodes,
   streamNonce,
   conductor,
   onStreamInit,
@@ -468,6 +501,7 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
 }: {
   dossierId: string;
   activeRunId: string | null;
+  hasNodes: boolean;
   streamNonce: number;
   conductor: XRayConductor;
   onStreamInit: (payload: CockpitStreamInitPayload) => void;
@@ -476,7 +510,7 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
   const clock = useClockState(conductor);
   const liveState = useLiveStreamState(conductor);
   const isPaused = liveState.streamStatus === 'paused';
-  const shouldConnect = Boolean(dossierId && clock.clockMode === 'live' && !isPaused);
+  const shouldConnect = Boolean(dossierId && hasNodes && clock.clockMode === 'live' && !isPaused);
 
   useEffect(() => {
     if (!shouldConnect) return;
@@ -497,10 +531,13 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
             conductor.setStreamStatus('connecting');
           } else if (status === 'live') {
             conductor.setStreamStatus('live');
+          } else if (status === 'closed') {
+            if (!hasNodes) conductor.setStreamStatus('idle');
           } else if (status === 'error') {
             conductor.setStreamStatus('error');
-            // If initial SSE failed before any frame arrived, fall back cleanly to one-shot snapshot
-            if (!fellBack && !conductor.getLiveFrame()) {
+            // Never hammer snapshot fallback on 4xx (e.g. 422 empty flow) or when flow has no nodes
+            const isClientErr = Boolean(detail && /^HTTP 4\d\d\b/.test(detail));
+            if (hasNodes && !isClientErr && !fellBack && !conductor.getLiveFrame()) {
               fellBack = true;
               void autoApi
                 .getCockpitFrame(dossierId, { ...(activeRunId ? { runId: activeRunId } : {}) })
@@ -767,9 +804,12 @@ export default function CockpitStage({
   dossierId,
   flow,
   activeRunId,
+  cockpitRefreshSeq = 0,
   reduced,
   busyTemplate,
   busyLiveRun,
+  busyCreate = false,
+  onCreateNewFlow,
   onEnsureTemplate,
   onLiveRun,
   onOpenLegacyAnatomy,
@@ -779,13 +819,17 @@ export default function CockpitStage({
   const conductor = useCreateXRayConductor({ lod: 'xray' });
   const [blueprint, setBlueprint] = useState<AutomationCockpit.CockpitBlueprint | null>(null);
   const [stageIr, setStageIr] = useState<AutoFlowIR>(flow.ir);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(flow.ir.nodes.length > 0);
   const [busyCompile, setBusyCompile] = useState<boolean>(false);
   const [busyPatch, setBusyPatch] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
-  const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi);
+  const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi || flow.ir.nodes.length === 0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [streamNonce, setStreamNonce] = useState<number>(0);
+  const hasNodes =
+    flow.dossierId === dossierId &&
+    flow.ir.nodes.length > 0 &&
+    stageIr.nodes.length > 0;
   const hydroControlRef = useRef<HydroControlBridge>({
     setPaused: p => {
       hydroControlRef.current.paused = p;
@@ -825,7 +869,7 @@ export default function CockpitStage({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [blueprint !== null]);
+  }, [blueprint !== null, hasNodes]);
 
   // Wheel zoom over the serpentine stage -> 3-level LOD with hysteresis
   useEffect(() => {
@@ -838,7 +882,7 @@ export default function CockpitStage({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [conductor, blueprint !== null]);
+  }, [conductor, blueprint !== null, hasNodes]);
 
   // Handle SSE `event: init` without causing redundant re-renders when unchanged
   const handleStreamInit = useCallback((payload: CockpitStreamInitPayload) => {
@@ -873,20 +917,38 @@ export default function CockpitStage({
     setLoading(false);
   }, []);
 
-  // Reset layout & stream state cleanly when switching dossier
+  // Keep stageIr synced when parent flow updates (e.g. 0 nodes -> 12 nodes via AI chat)
+  useEffect(() => {
+    setStageIr(flow.ir);
+    if (flow.ir.nodes.length === 0) {
+      setBlueprint(null);
+      setLoading(false);
+      setAiOpen(true);
+    }
+  }, [flow.ir]);
+
+  // Reset layout & stream state cleanly ONLY when switching dossier (never on same-dossier AI turns!)
   useEffect(() => {
     prevLayoutRef.current = undefined;
     setSelectedNodeId(null);
-    setLoading(true);
+    setBlueprint(null);
+    setStageIr(flow.ir);
+    setLoading(flow.ir.nodes.length > 0);
     setError('');
     conductor.clear();
     if (hydroControlRef.current.paused) {
       hydroControlRef.current.setPaused(false);
     }
-    conductor.setStreamStatus('connecting');
+    if (flow.ir.nodes.length === 0) {
+      setAiOpen(true);
+      conductor.setStreamStatus('idle');
+    } else {
+      conductor.setStreamStatus('connecting');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dossierId, conductor]);
 
-  // Fetch compiled cockpit snapshot on manual run / recompile
+  // Fetch compiled cockpit snapshot on manual run / recompile / AI auto-assemble
   const loadCockpitFrame = useCallback(
     async (opts?: { silent?: boolean }) => {
       if (!dossierId) return;
@@ -907,6 +969,17 @@ export default function CockpitStage({
     },
     [dossierId, activeRunId, conductor],
   );
+
+  // Hot-reload compiled blueprint, frame, layout (mental-map preserved), and SSE stream after AI proposal applies!
+  useEffect(() => {
+    if (cockpitRefreshSeq <= 0 || !dossierId || flow.ir.nodes.length === 0) return;
+    setStageIr(flow.ir);
+    void loadCockpitFrame({ silent: Boolean(blueprint) }).then(() => {
+      conductor.setStreamStatus('connecting');
+      setStreamNonce(n => n + 1);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cockpitRefreshSeq]);
 
   // Recompile blueprint on demand & reconnect SSE with fresh blueprint
   const handleRecompile = useCallback(async () => {
@@ -1012,6 +1085,7 @@ export default function CockpitStage({
       <LiveStreamConnector
         dossierId={dossierId}
         activeRunId={activeRunId}
+        hasNodes={hasNodes}
         streamNonce={streamNonce}
         conductor={conductor}
         onStreamInit={handleStreamInit}
@@ -1050,7 +1124,18 @@ export default function CockpitStage({
             </span>
           )}
 
-          {/* Quick real-template switcher */}
+          {/* Quick 1-click new empty NL dossier + real-template switcher */}
+          {onCreateNewFlow && (
+            <button
+              type="button"
+              className="cp-btn is-primary"
+              disabled={busyCreate}
+              onClick={() => void onCreateNewFlow()}
+              title="新建 0 节点空白自动化操控台，用自然语言向 DeepSeek V4.1 Flash 描述即可编译生成"
+            >
+              {busyCreate ? '新建中…' : '＋ 新建'}
+            </button>
+          )}
           <div className="cp-seg" role="group" aria-label="实时业务流模板">
             {TEMPLATE_BUTTONS.map(tpl => (
               <button
@@ -1151,101 +1236,140 @@ export default function CockpitStage({
             />
           </aside>
 
-          {/* Right Main Stage + Bottom 4-Slot Dock */}
-          <div className="cp-main">
-            <section className="cp-floor ck-floor-texture" aria-label="2D Serpentine Operations Stage">
-              <StageRuler
-                conductor={conductor}
-                hydroControlRef={hydroControlRef}
-              />
-
-              {/* Emergency-Only Main-Screen Intercept (slim flex-flow strip above viewport -> 0 node occlusion) */}
-              <EmergencyIntercept
-                conductor={conductor}
-                onOpenAi={() => setAiOpen(true)}
-              />
-
-              {error && (
-                <div className="cp-error-strip" role="alert">
-                  <span>{error}</span>
-                  <button type="button" className="cp-btn" onClick={() => setError('')}>
-                    关闭
-                  </button>
+          {/* Right Main Stage + Bottom 4-Slot Dock (or NL Cockpit Factory Waiting Deck when 0 nodes) */}
+          <div className="cp-main" data-empty={!hasNodes ? 'true' : undefined}>
+            {!hasNodes ? (
+              <section
+                className="cp-nl-waiting-deck ck-floor-texture"
+                data-drawer-open={aiOpen ? 'true' : undefined}
+                aria-label="自然语言操控台制造工场"
+              >
+                <div className="cp-nl-waiting-inner">
+                  <span className="cp-nl-kicker">REINLAB AUTO · NATURAL-LANGUAGE COCKPIT FACTORY</span>
+                  <h1 className="cp-nl-heading">自然语言操控台制造工场 · DeepSeek V4.1 Flash</h1>
+                  <p className="cp-nl-sub">
+                    在右侧 AI 助理中用自然语言描述你想监控的数据源、分析算子、冷存旁路与告警红线（支持百度热搜 / B站热门 / HN / arXiv / OpenSky 真实公网流，或任意自定义私有业务表），系统将实时编译可执行 DAG、自动匹配视觉主题并启动 60fps 实时操控台。
+                  </p>
+                  <div className="cp-nl-starter-grid">
+                    {NL_STARTER_CARDS.map((card, idx) => (
+                      <button
+                        key={card.title}
+                        type="button"
+                        className="cp-nl-starter-card"
+                        disabled={onCallDockProps.chatBusy}
+                        onClick={() => {
+                          setAiOpen(true);
+                          void onCallDockProps.onSend(card.prompt);
+                        }}
+                      >
+                        <span className="cp-nl-starter-badge">
+                          0{idx + 1} · {card.badge}
+                        </span>
+                        <strong>{card.title}</strong>
+                        <small>{card.desc}</small>
+                        <em className="cp-nl-starter-cta">一键发给 DeepSeek V4.1 Flash 编排 →</em>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              )}
-
-              <div ref={stageViewportRef} className="cp-stage-viewport">
-                {/* L1 Static SVG Pipe Casing (memoized) */}
-                <StaticPipeLayer layout={layout} />
-
-                {/* L3 Native 60fps Canvas 2D Hydro-Flow Kernel (0 React re-renders) */}
-                {blueprint && (
-                  <HydroCanvasHost
-                    layout={layout}
-                    theme={blueprint.theme}
+              </section>
+            ) : (
+              <>
+                <section className="cp-floor ck-floor-texture" aria-label="2D Serpentine Operations Stage">
+                  <StageRuler
                     conductor={conductor}
-                    reduced={reduced}
                     hydroControlRef={hydroControlRef}
                   />
-                )}
 
-                {/* Central Hero Cavity hosting Centerpiece Prefab */}
-                {blueprint && (
-                  <CenterpieceHost
-                    blueprint={blueprint}
+                  {/* Emergency-Only Main-Screen Intercept (slim flex-flow strip above viewport -> 0 node occlusion) */}
+                  <EmergencyIntercept
                     conductor={conductor}
-                    cavity={layout.cavity}
-                    reduced={reduced}
+                    onOpenAi={() => setAiOpen(true)}
                   />
-                )}
 
-                {/* Positioned 3-Level Semantic Zoom FlowNodeCards */}
-                {layout.nodeList.map((box, idx) => {
-                  const spec = nodeSpecById.get(box.nodeId);
-                  const tap = box.tapId ? tapById.get(box.tapId) : undefined;
-                  const binding = blueprint?.nodeBindings[box.nodeId];
-                  const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
-                  const label = box.isSideTap
-                    ? resolveFriendlyTapTitle(box.tapId, tap?.at ?? box.tapAt)
-                    : spec?.title ?? box.nodeId;
-                  return (
-                    <FlowNodeCard
-                      key={box.nodeId}
-                      nodeId={box.nodeId}
-                      indexNo={String(stepNo).padStart(2, '0')}
-                      title={label}
-                      nodeSpec={spec}
-                      attention={binding?.attention ?? box.tier}
-                      isSideTap={box.isSideTap}
-                      tapLabel={box.isSideTap ? resolveFriendlyTapSub(tap?.ttlDays) : undefined}
-                      x={box.x}
-                      y={box.y}
-                      width={box.w}
-                      height={box.h}
-                      selected={selectedNodeId === box.nodeId}
-                      conductor={conductor}
-                      onClick={nid => setSelectedNodeId(prev => (prev === nid ? null : nid))}
-                    />
-                  );
-                })}
+                  {error && (
+                    <div className="cp-error-strip" role="alert">
+                      <span>{error}</span>
+                      <button type="button" className="cp-btn" onClick={() => setError('')}>
+                        关闭
+                      </button>
+                    </div>
+                  )}
 
-                {loading && !blueprint && (
-                  <div className="cp-stage-loading">正在编译运行驾驶舱与流体管网…</div>
-                )}
-              </div>
-            </section>
+                  <div ref={stageViewportRef} className="cp-stage-viewport">
+                    {/* L1 Static SVG Pipe Casing (memoized) */}
+                    <StaticPipeLayer layout={layout} />
 
-            {/* Bottom 4-Slot Prefab Dock */}
-            {blueprint ? (
-              <BottomDockBar blueprint={blueprint} conductor={conductor} />
-            ) : (
-              <section className="cp-dock-grid">
-                {[0, 1, 2, 3].map(i => (
-                  <div key={i} className="cp-dock-empty">
-                    SLOT 0{i + 1}
+                    {/* L3 Native 60fps Canvas 2D Hydro-Flow Kernel (0 React re-renders) */}
+                    {blueprint && (
+                      <HydroCanvasHost
+                        layout={layout}
+                        theme={blueprint.theme}
+                        conductor={conductor}
+                        reduced={reduced}
+                        hydroControlRef={hydroControlRef}
+                      />
+                    )}
+
+                    {/* Central Hero Cavity hosting Centerpiece Prefab */}
+                    {blueprint && (
+                      <CenterpieceHost
+                        blueprint={blueprint}
+                        conductor={conductor}
+                        cavity={layout.cavity}
+                        reduced={reduced}
+                      />
+                    )}
+
+                    {/* Positioned 3-Level Semantic Zoom FlowNodeCards */}
+                    {layout.nodeList.map((box, idx) => {
+                      const spec = nodeSpecById.get(box.nodeId);
+                      const tap = box.tapId ? tapById.get(box.tapId) : undefined;
+                      const binding = blueprint?.nodeBindings[box.nodeId];
+                      const stepNo = stepOrderByNodeId.get(box.nodeId) ?? idx + 1;
+                      const label = box.isSideTap
+                        ? resolveFriendlyTapTitle(box.tapId, tap?.at ?? box.tapAt)
+                        : spec?.title ?? box.nodeId;
+                      return (
+                        <FlowNodeCard
+                          key={box.nodeId}
+                          nodeId={box.nodeId}
+                          indexNo={String(stepNo).padStart(2, '0')}
+                          title={label}
+                          nodeSpec={spec}
+                          attention={binding?.attention ?? box.tier}
+                          isSideTap={box.isSideTap}
+                          tapLabel={box.isSideTap ? resolveFriendlyTapSub(tap?.ttlDays) : undefined}
+                          x={box.x}
+                          y={box.y}
+                          width={box.w}
+                          height={box.h}
+                          selected={selectedNodeId === box.nodeId}
+                          conductor={conductor}
+                          onClick={nid => setSelectedNodeId(prev => (prev === nid ? null : nid))}
+                        />
+                      );
+                    })}
+
+                    {loading && !blueprint && (
+                      <div className="cp-stage-loading">正在编译运行驾驶舱与流体管网…</div>
+                    )}
                   </div>
-                ))}
-              </section>
+                </section>
+
+                {/* Bottom 4-Slot Prefab Dock */}
+                {blueprint ? (
+                  <BottomDockBar blueprint={blueprint} conductor={conductor} />
+                ) : (
+                  <section className="cp-dock-grid">
+                    {[0, 1, 2, 3].map(i => (
+                      <div key={i} className="cp-dock-empty">
+                        SLOT 0{i + 1}
+                      </div>
+                    ))}
+                  </section>
+                )}
+              </>
             )}
           </div>
 

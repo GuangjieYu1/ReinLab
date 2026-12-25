@@ -330,6 +330,34 @@ export type AutoOnCallBundle = {
   truncated: boolean;
 };
 
+export type AutoBlueprintPatch = {
+  title?: string;
+  subtitle?: string;
+  archetype?: AutomationCockpit.ThemeArchetype;
+  polarity?: AutomationCockpit.ThemePolarity;
+  accentMood?: string;
+  density?: AutomationCockpit.ThemeDensity;
+  motion?: AutomationCockpit.ThemeMotion;
+  centerpieceKind?: AutomationCockpit.CenterpieceKind;
+  dockKinds?: AutomationCockpit.DockWidgetKind[];
+};
+
+export type AutoSeedDatasetRow = {
+  entityKey: string;
+  label?: string;
+  sublabel?: string;
+  value: number;
+  baseline?: number;
+  extra?: Record<string, string | number | boolean>;
+};
+
+export type AutoSeedDataset = {
+  dataset: string;
+  metric: string;
+  unit: string;
+  rows: AutoSeedDatasetRow[];
+};
+
 export type AutoAdvice = {
   claims: { text: string; evidenceIds: string[] }[];
   missing: string[];
@@ -337,6 +365,10 @@ export type AutoAdvice = {
   tool?: { name: 'run_replay_diff'; targetRunId: string };
   summary?: string;
   degraded?: boolean;
+  reply?: string;
+  questions?: string[];
+  blueprintPatch?: AutoBlueprintPatch;
+  seedDataset?: AutoSeedDataset;
 };
 
 export type AutoRiskReport = {
@@ -442,8 +474,12 @@ const patch = (path: string, body: unknown, key?: string) => request('PATCH', pa
 export type AutoTemplateSlug = 'aviation-risk' | 'opensky' | 'ai-pulse' | 'bettafish-radar';
 
 export const autoApi = {
-  createFlow: (body: { title?: string; existingDossierId?: string }) =>
-    post('/v1/automation/flows', body) as Promise<{ dossierId: string; rev: number; hash: string }>,
+  createFlow: (body: string | { title?: string; existingDossierId?: string }) =>
+    post('/v1/automation/flows', typeof body === 'string' ? { title: body } : body) as Promise<{
+      dossierId: string;
+      rev: number;
+      hash: string;
+    }>,
 
   ensureTemplate: (slug: AutoTemplateSlug) =>
     post(`/v1/automation/templates/${encodeURIComponent(slug)}/ensure`, {}) as Promise<
@@ -653,10 +689,22 @@ export const autoApi = {
   ) =>
     get(flowPath(dossierId, '/cockpit/frame') + qs(params ?? {})) as Promise<AutomationCockpit.CockpitFrameResponse>,
 
-  patchCockpitBlueprint: (dossierId: string, body: AutomationCockpit.PatchBlueprintRequest) =>
+  patchCockpitBlueprint: (
+    dossierId: string,
+    body: AutomationCockpit.PatchBlueprintRequest & {
+      centerpieceKind?: AutomationCockpit.CenterpieceKind;
+      dockKinds?: AutomationCockpit.DockWidgetKind[];
+    },
+  ) =>
     patch(flowPath(dossierId, '/cockpit/blueprint'), body) as Promise<{
       blueprint: AutomationCockpit.CockpitBlueprint;
       profile: AutomationCockpit.DryRunProfile;
+    }>,
+
+  seedCockpitTable: (dossierId: string, seedDataset: AutoSeedDataset) =>
+    post(flowPath(dossierId, '/cockpit/seed'), seedDataset) as Promise<{
+      inserted: number;
+      dataset: string;
     }>,
 
   subscribeCockpitStream: (
@@ -725,6 +773,14 @@ export const autoApi = {
         try {
           const res = await readEventStream(path, ac.signal, lastEventId);
           if (!res.ok || !res.body) {
+            if (res.status >= 400 && res.status < 500) {
+              if (res.status === 422) {
+                handlers.onStatus?.('closed', `HTTP ${res.status}`);
+              } else {
+                handlers.onStatus?.('error', `HTTP ${res.status}`);
+              }
+              break;
+            }
             throw new Error(`HTTP ${res.status}`);
           }
           retryStep = 0;

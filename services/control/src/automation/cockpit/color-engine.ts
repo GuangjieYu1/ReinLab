@@ -150,6 +150,11 @@ const NAMED_ACCENT_MOODS: Record<string, string> = {
   gold: "#eab308",
   cobalt: "#3b82f6",
   lime: "#84cc16",
+  emerald_radar: "#00ff88",
+  vermilion_press: "#c2410c",
+  rhine_amber: "#e06014",
+  moss_crimson: "#ef4444",
+  ice_cyan: "#22d3ee",
 };
 
 type BasePaletteTokens = {

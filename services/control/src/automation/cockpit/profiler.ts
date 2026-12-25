@@ -16,8 +16,10 @@ import { compileForExecution } from "../ir/compiler";
 import {
   datasetKeyForConnector,
   fetchBettafishLiveDatasets,
+  fetchPublicFeed,
   standardizeOpenSky,
   type PublicConnector,
+  type PublicFeedRecord,
 } from "../connectors/public-feeds";
 import {
   built_in_aviation_scenario_v1,
@@ -638,6 +640,8 @@ export function buildFallbackDatasetsForIr(
       if ((datasets[ds]?.length ?? 0) === 0 && ds.startsWith("aviation_")) {
         const rows = loadAviationPack().filter((r) => r.dataset === ds);
         if (rows.length > 0) datasets[ds] = rows;
+      } else if (node.kind === "source_table" && (datasets[ds]?.length ?? 0) === 0) {
+        datasets[ds] = synthesizeStarterRecordsForTable(node, ir, asOf);
       }
     } else if (node.kind === "source_http") {
       const ds = datasetKeyForConnector(node.config.connector);
@@ -650,6 +654,123 @@ export function buildFallbackDatasetsForIr(
   return datasets;
 }
 
+/**
+ * Deterministically synthesize realistic starter DatasetRecord[] for any custom private
+ * `source_table` node that has 0 stored rows yet, matching all declared fields and rule thresholds.
+ */
+function synthesizeStarterRecordsForTable(
+  node: Extract<Automation.NodeSpec, { kind: "source_table" }>,
+  ir: Automation.FlowIR,
+  asOf: string,
+): DatasetRecord[] {
+  const ds = node.config.dataset;
+  const fields = node.config.fields;
+  const nowMs = new Date(asOf).getTime();
+  const titleHint = `${node.title} ${ds} ${fields.map((f) => f.id).join(" ")}`.toLowerCase();
+
+  // Detect rule threshold to ensure starter records include both safe & breaching examples
+  const firstRule = ir.nodes.find(
+    (n): n is Extract<Automation.NodeSpec, { kind: "rule_eval" }> => n.kind === "rule_eval",
+  );
+  const threshold = firstRule?.config.threshold ?? 50;
+  const direction = firstRule?.config.direction ?? "high";
+
+  const isColdChain =
+    /cold|temp|冷链|冷库|温度|温湿|chill|fridge/.test(titleHint);
+  const isServer = /server|cpu|mem|latency|node|cluster|机房|节点|服务/.test(titleHint);
+
+  const entityDefs = isColdChain
+    ? [
+        { key: "SZ-COLD-01", label: "深圳冷库-01", sub: "南山冷链中心", offset: 1.4 },
+        { key: "SZ-COLD-02", label: "深圳冷库-02", sub: "前海生鲜仓", offset: 0.7 },
+        { key: "SZ-COLD-03", label: "深圳冷库-03", sub: "宝安医药库", offset: -0.3 },
+        { key: "SZ-COLD-04", label: "深圳冷库-04", sub: "盐田港冷链", offset: -1.1 },
+        { key: "SZ-COLD-05", label: "深圳冷库-05", sub: "龙岗冷鲜库", offset: -1.5 },
+        { key: "SZ-COLD-06", label: "深圳冷库-06", sub: "坪山生物仓", offset: -1.8 },
+        { key: "SZ-COLD-07", label: "深圳冷库-07", sub: "光明冻品仓", offset: -0.6 },
+        { key: "SZ-COLD-08", label: "深圳冷库-08", sub: "福田保税库", offset: 0.2 },
+      ]
+    : isServer
+      ? Array.from({ length: 8 }, (_, i) => ({
+          key: `SRV-0${i + 1}`,
+          label: `集群节点-0${i + 1}`,
+          sub: i < 4 ? "华东可用区A" : "华南可用区B",
+          offset: (2 - i) * Math.max(2, Math.abs(threshold) * 0.14),
+        }))
+      : Array.from({ length: 8 }, (_, i) => ({
+          key: `${ds.slice(0, 8).toUpperCase()}-0${i + 1}`,
+          label: `${node.title.slice(0, 8)}-0${i + 1}`,
+          sub: "实时监测单元",
+          offset: (2 - i) * Math.max(1.5, Math.abs(threshold) * 0.15),
+        }));
+
+  const primaryMetricField =
+    fields.find((f) => f.role === "metric" && (f.type === "float" || f.type === "int")) ??
+    fields.find((f) => (f.type === "float" || f.type === "int") && f.id !== "revision");
+  const metricName = primaryMetricField?.id ?? "value";
+  const metricUnit = primaryMetricField?.unit ?? (isColdChain ? "℃" : "pts");
+
+  return entityDefs.map((ent, idx) => {
+    const eventTime = new Date(nowMs - (entityDefs.length - idx) * 20_000).toISOString();
+    const rawVal =
+      direction === "high"
+        ? round4(threshold + ent.offset)
+        : round4(threshold - ent.offset);
+    const val = primaryMetricField?.type === "int" ? Math.round(rawVal) : round4(rawVal);
+
+    const payload: Record<string, unknown> = {
+      label: ent.label,
+      sublabel: ent.sub,
+      entityKey: ent.key,
+      [metricName]: val,
+    };
+    for (const f of fields) {
+      if (payload[f.id] !== undefined) continue;
+      const lower = f.id.toLowerCase();
+      if (f.role === "entity_id" || lower === "entitykey" || lower === "warehouse" || lower === "warehouse_id") {
+        payload[f.id] = ent.key;
+      } else if (lower.includes("name") || lower === "label" || lower === "title" || lower === "topic") {
+        payload[f.id] = ent.label;
+      } else if (lower.includes("region") || lower.includes("zone") || lower.includes("location") || lower.includes("site") || lower === "platform") {
+        payload[f.id] = ent.sub;
+      } else if (f.role === "event_time" || f.type === "timestamp") {
+        payload[f.id] = eventTime;
+      } else if (lower.includes("humid") || lower.includes("湿")) {
+        payload[f.id] = round4(52 + ((idx * 7) % 24));
+      } else if (lower.includes("baseline") || lower.includes("target") || lower.includes("ref")) {
+        payload[f.id] = round4(direction === "high" ? threshold * 0.65 : threshold * 1.35);
+      } else if (f.type === "float") {
+        payload[f.id] = val;
+      } else if (f.type === "int") {
+        payload[f.id] = Math.round(val);
+      } else if (f.type === "bool") {
+        payload[f.id] = idx < 2;
+      } else if (f.role === "raw_evidence") {
+        payload[f.id] = JSON.stringify({ entity: ent.label, metric: metricName, value: val });
+      } else {
+        payload[f.id] = ent.label;
+      }
+    }
+
+    const sourceKey = `starter:${ds}:${ent.key}`;
+    const contentHash = hashCanonical({ ds, sourceKey, val, payload });
+    return {
+      dataset: ds,
+      sourceKey,
+      revision: 1,
+      eventTime,
+      availableAt: asOf,
+      entityKey: ent.key,
+      metric: metricName,
+      value: val,
+      unit: metricUnit,
+      payload,
+      contentHash,
+      uid: sourceRecordUid(ds, sourceKey, 1),
+    };
+  });
+}
+
 export function hasBettafishConnectors(ir: Automation.FlowIR): boolean {
   return ir.nodes.some(
     (n) =>
@@ -658,37 +779,89 @@ export function hasBettafishConnectors(ir: Automation.FlowIR): boolean {
   );
 }
 
-export async function hydrateLiveBettafishDatasets(
+export function hasAnyHttpConnectors(ir: Automation.FlowIR): boolean {
+  return ir.nodes.some((n) => n.kind === "source_http");
+}
+
+const SINGLE_CONNECTOR_CACHE_TTL_MS = 45_000;
+const singleConnectorCache = new Map<
+  PublicConnector,
+  { fetchedAtMs: number; records: PublicFeedRecord[] }
+>();
+
+export async function hydrateLiveHttpDatasets(
   ir: Automation.FlowIR,
   existing: Record<string, DatasetRecord[]> = {},
   options: { forceRefresh?: boolean } = {},
 ): Promise<Record<string, DatasetRecord[]>> {
   const merged: Record<string, DatasetRecord[]> = {};
   for (const [k, list] of Object.entries(existing)) merged[k] = [...list];
-  if (!hasBettafishConnectors(ir)) return merged;
+  if (!hasAnyHttpConnectors(ir)) return merged;
 
-  const missingAny = ir.nodes.some(
-    (n) =>
-      n.kind === "source_http" &&
-      (merged[datasetKeyForConnector(n.config.connector)]?.length ?? 0) === 0,
-  );
-  if (!missingAny && !options.forceRefresh) return merged;
+  const connectorsNeeded = new Set<PublicConnector>();
+  for (const node of ir.nodes) {
+    if (node.kind !== "source_http") continue;
+    const ds = datasetKeyForConnector(node.config.connector);
+    if (options.forceRefresh || (merged[ds]?.length ?? 0) === 0) {
+      connectorsNeeded.add(node.config.connector);
+    }
+  }
+  if (connectorsNeeded.size === 0) return merged;
 
-  try {
-    const live = await fetchBettafishLiveDatasets({ forceRefresh: options.forceRefresh });
-    for (const [dsKey, recs] of Object.entries(live)) {
-      if ((merged[dsKey]?.length ?? 0) === 0 || options.forceRefresh) {
-        merged[dsKey] = recs.map((r) => ({
+  // Fast-path parallel BettaFish fetcher when baidu_hot or bilibili_hot is present
+  if (connectorsNeeded.has("baidu_hot") || connectorsNeeded.has("bilibili_hot")) {
+    try {
+      const live = await fetchBettafishLiveDatasets({ forceRefresh: options.forceRefresh });
+      for (const [dsKey, recs] of Object.entries(live)) {
+        if ((merged[dsKey]?.length ?? 0) === 0 || options.forceRefresh) {
+          merged[dsKey] = recs.map((r) => ({
+            ...r,
+            uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+          }));
+        }
+      }
+      connectorsNeeded.delete("baidu_hot");
+      connectorsNeeded.delete("bilibili_hot");
+      if (merged[datasetKeyForConnector("hn")]?.length) connectorsNeeded.delete("hn");
+    } catch {
+      /* fall through to individual connector / fallback */
+    }
+  }
+
+  // Hydrate any remaining source_http connectors (opensky / hn / arxiv) with 45s polite cache
+  const nowMs = Date.now();
+  await Promise.allSettled(
+    [...connectorsNeeded].map(async (connector) => {
+      const dsKey = datasetKeyForConnector(connector);
+      const cached = singleConnectorCache.get(connector);
+      if (
+        !options.forceRefresh &&
+        cached &&
+        nowMs - cached.fetchedAtMs < SINGLE_CONNECTOR_CACHE_TTL_MS &&
+        cached.records.length > 0
+      ) {
+        merged[dsKey] = cached.records.map((r) => ({
+          ...r,
+          uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
+        }));
+        return;
+      }
+      const res = await fetchPublicFeed(connector, { timeoutMs: 4_500, hnLimit: 8, hnConcurrency: 4 });
+      // Cache both positive and negative (empty/failed) results for 45s so slow/down feeds never stall repeated frames
+      singleConnectorCache.set(connector, { fetchedAtMs: nowMs, records: res.records });
+      if (res.records.length > 0) {
+        merged[dsKey] = res.records.map((r) => ({
           ...r,
           uid: sourceRecordUid(r.dataset, r.sourceKey, r.revision),
         }));
       }
-    }
-  } catch {
-    /* graceful fallback handled by buildFallbackDatasetsForIr */
-  }
+    }),
+  );
+
   return merged;
 }
+
+export const hydrateLiveBettafishDatasets = hydrateLiveHttpDatasets;
 
 export async function profileFlowExecution(input: {
   ir: Automation.FlowIR;
@@ -705,9 +878,11 @@ export async function profileFlowExecution(input: {
   const flowDigest = input.flowDigest ?? hashCanonical(ir);
   const runId = input.runId ?? `cockpit-dry-${flowDigest.slice(0, 12)}`;
 
+  const allowLiveFetch =
+    input.allowLiveFetch ?? (process.env.VITEST ? false : true);
   let baseDatasets = { ...(input.datasets ?? {}) };
-  if (input.allowLiveFetch !== false && hasBettafishConnectors(ir)) {
-    baseDatasets = await hydrateLiveBettafishDatasets(ir, baseDatasets);
+  if (allowLiveFetch && hasAnyHttpConnectors(ir)) {
+    baseDatasets = await hydrateLiveHttpDatasets(ir, baseDatasets);
   }
 
   const datasets =

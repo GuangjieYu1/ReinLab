@@ -13,6 +13,10 @@ import {
   parseBilibiliHotRecords,
 } from "../src/automation/connectors/public-feeds";
 import { compileForExecution } from "../src/automation/ir/compiler";
+import {
+  sanitizeModelOutput,
+  validateCandidateForExecution,
+} from "../src/automation/assistant/oncall";
 import { derivePalette, wcagContrastRatio } from "../src/automation/cockpit/color-engine";
 import { profileFlowExecution } from "../src/automation/cockpit/profiler";
 import {
@@ -42,6 +46,7 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     const openskyProf = await profileFlowExecution({
       ir: OPENSKY_TEMPLATE.ir,
       asOf: "2026-12-23T12:00:00.000Z",
+      allowLiveFetch: false,
     });
     expect(openskyProf.profile.detectedDomainHint).toBe("airspace_geo");
     const openskyBp = compileCockpitBlueprint({
@@ -99,6 +104,7 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     const pulseProf = await profileFlowExecution({
       ir: AI_PULSE_TEMPLATE.ir,
       asOf: "2026-12-23T12:00:00.000Z",
+      allowLiveFetch: false,
     });
     expect(pulseProf.profile.detectedDomainHint).toBe("social_sentiment");
     const pulseBp = compileCockpitBlueprint({
@@ -581,7 +587,16 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
           };
         }
         if (s.includes("from auto_run") || s.includes("from auto_timeseries_record")) {
+          if (s.includes("coalesce(max(revision)")) {
+            return { rows: [{ rev: 0 }], rowCount: 1 };
+          }
           return { rows: [], rowCount: 0 };
+        }
+        if (s.includes("delete from auto_timeseries_record") || s.includes("do update set")) {
+          throw new Error("permission denied for table auto_timeseries_record");
+        }
+        if (s.includes("insert into auto_timeseries_record")) {
+          return { rows: [], rowCount: 1 };
         }
         return { rows: [], rowCount: 0 };
       },
@@ -611,15 +626,24 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
 
     // 1. GET /frame auto-compiles when blueprint not yet cached
     const frameRes = await app.request(
-      `/v1/automation/flows/${dossierId}/cockpit/frame?entityKey=4b1801`,
+      `/v1/automation/flows/${dossierId}/cockpit/frame`,
     );
     expect(frameRes.status).toBe(200);
     const frameBody = await frameRes.json();
     expect(frameBody.blueprint.theme.archetype).toBe("atc");
     expect(frameBody.blueprint.centerpiece.kind).toBe("POLAR_RADAR");
     expect(frameBody.frame.entities.length).toBeGreaterThanOrEqual(5);
-    expect(frameBody.frame.centerpieceData.data.lockedId).toBe("4b1801");
+    expect(frameBody.frame.centerpieceData.data.lockedId).toBeTruthy();
     expect(frameBody.ir.nodes.length).toBe(OPENSKY_TEMPLATE.ir.nodes.length);
+
+    // 1b. GET /frame?entityKey=<realEntity> locks that exact entity on PolarRadar
+    const targetId = frameBody.frame.entities[1]!.entityKey;
+    const lockedRes = await app.request(
+      `/v1/automation/flows/${dossierId}/cockpit/frame?entityKey=${encodeURIComponent(targetId)}`,
+    );
+    expect(lockedRes.status).toBe(200);
+    const lockedBody = await lockedRes.json();
+    expect(lockedBody.frame.centerpieceData.data.lockedId).toBe(targetId);
 
     // 2. POST /compile hits cache when no overrides
     const compileRes = await app.request(
@@ -718,6 +742,27 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     expect(buf).toContain("event: frame");
     expect(buf).toContain('"streamStatus":"live_stream"');
     expect(buf).toContain('"tickSeq":1');
+
+    // 6. POST /cockpit/seed succeeds using strictly append-only SELECT + INSERT (no DELETE / DO UPDATE)
+    const seedRes = await app.request(`/v1/automation/flows/${dossierId}/cockpit/seed`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `seed-${randomUUID()}`,
+      },
+      body: JSON.stringify({
+        dataset: "sz_coldchain",
+        metric: "tempC",
+        unit: "℃",
+        rows: [
+          { entityKey: "SZ-01", label: "深圳冷库-01", value: 5.2, baseline: 2.0 },
+          { entityKey: "SZ-02", label: "深圳冷库-02", value: 1.9, baseline: 2.0 },
+        ],
+      }),
+    });
+    expect(seedRes.status).toBe(200);
+    const seedBody = await seedRes.json();
+    expect(seedBody.inserted).toBe(2);
   });
 
   it("advances 3 real executeFlow ticks for opensky, ai-pulse, and aviation-risk with moving KPIs and event-driven popupAlerts", async () => {
@@ -733,6 +778,7 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       title: OPENSKY_TEMPLATE.title,
       ir: OPENSKY_TEMPLATE.ir,
       asOf: new Date(baseTimeMs).toISOString(),
+      allowLiveFetch: false,
     });
     const skyT1 = await advanceCockpitLiveTick(skySession, {
       asOf: new Date(baseTimeMs).toISOString(),
@@ -786,6 +832,7 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       title: AI_PULSE_TEMPLATE.title,
       ir: AI_PULSE_TEMPLATE.ir,
       asOf: new Date(baseTimeMs).toISOString(),
+      allowLiveFetch: false,
     });
     const pulseT1 = await advanceCockpitLiveTick(pulseSession, {
       asOf: new Date(baseTimeMs).toISOString(),
@@ -963,14 +1010,22 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       asOf: nowIso,
       runId: profiled.runId,
     });
-    expect(Object.keys(frame.nodeFrames)).toHaveLength(15);
+    // 15 backbone nodes + 2 Side-Tap frames = 17
+    expect(Object.keys(frame.nodeFrames)).toHaveLength(17);
+    expect(frame.nodeFrames["tap:tapBaiduRaw"]?.internals.summary).toBe("百度热榜冷存");
+    expect(frame.nodeFrames["tap:tapBiliRaw"]?.internals.summary).toBe("B站互动快照");
     expect(frame.entities.some((e) => e.label === "国内机票价格大跳水")).toBe(true);
     expect(frame.entities.some((e) => e.label === "年度动画巡礼高燃名场面")).toBe(true);
+    // Concise capsules (<= 22 chars) so pills never clutter the 17-node stage
+    const allCapsules = Object.values(frame.edgePayloads).flatMap((ep) => ep.capsules);
+    expect(allCapsules.length).toBeGreaterThan(0);
+    expect(allCapsules.every((c) => Array.from(c.text).length <= 22)).toBe(true);
     expect(frame.tickerBadge).toBe("WIRE LIVE");
     expect((frame.tickerItems ?? []).length).toBeGreaterThanOrEqual(8);
     expect(frame.centerpieceData.kind).toBe("FORCE_CONSTELLATION");
     if (frame.centerpieceData.kind === "FORCE_CONSTELLATION") {
       expect(frame.centerpieceData.data.centerNode.label).toBe("微舆 × TrendRadar");
+      expect(frame.centerpieceData.data.satellites.length).toBeLessThanOrEqual(7);
       expect(frame.centerpieceData.data.satellites.some((s) => s.platform === "百度热搜")).toBe(true);
       expect(frame.centerpieceData.data.satellites.some((s) => s.platform === "B站热门")).toBe(true);
     }
@@ -989,7 +1044,7 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     await advanceCockpitLiveTick(session, { asOf: "2026-12-25T00:55:03.000Z" });
     const t3 = await advanceCockpitLiveTick(session, { asOf: "2026-12-25T00:55:06.000Z" });
     expect(t3.tickSeq).toBe(3);
-    expect(Object.keys(t3.frame.nodeFrames)).toHaveLength(15);
+    expect(Object.keys(t3.frame.nodeFrames)).toHaveLength(17);
     if (
       t1.frame.centerpieceData.kind === "FORCE_CONSTELLATION" &&
       t3.frame.centerpieceData.kind === "FORCE_CONSTELLATION"
@@ -997,6 +1052,416 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
       const s1 = t1.frame.centerpieceData.data.satellites.map((s) => `${s.id}:${s.weight}`).join(",");
       const s3 = t3.frame.centerpieceData.data.satellites.map((s) => `${s.id}:${s.weight}`).join(",");
       expect(s3).not.toBe(s1);
+    }
+  });
+
+  it("normalizes DeepSeek V4.1 Flash quirks, preserves reply/blueprintPatch/seedDataset, and hot-swaps centerpieceKind & dockKinds", async () => {
+    // 1. Forgiving normalization of snake_case ops, string expressions, unsafe recover, flat connect/tap
+    const rawFromFlash = {
+      reply: "已为您构建深圳冷链 5 节点温湿度风控流水线，超过 4℃ 将触发站内告警，并切换为航电荧光绿深色风格。",
+      questions: [],
+      claims: [{ text: "冷链温度阈值为 4℃，恢复线为 2.5℃，共监测 8 个冷库。", evidenceIds: [] }],
+      missing: [],
+      ops: [
+        {
+          op: "add_node",
+          id: "coldSrc",
+          kind: "source_table",
+          title: "深圳冷库传感器表",
+          config: {
+            dataset: "sz_coldchain",
+            fields: [
+              { id: "entityKey", type: "string", role: "entity_id" },
+              { id: "eventTime", type: "datetime", role: "event_time" },
+              { id: "label", type: "string" },
+              { id: "tempC", type: "number", unit: "℃", role: "metric" },
+              { id: "humidity", type: "number", unit: "%" },
+            ],
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "cleanTemp",
+            kind: "filter",
+            title: "异常读数过滤",
+            config: { where: "tempC > -40 && tempC < 60" },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "deriveDev",
+            kind: "derive",
+            title: "温差偏离计算",
+            config: {
+              assign: [
+                { as: { id: "tempDelta", type: "float", unit: "℃" }, expr: "tempC - 2" },
+              ],
+            },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "tempRule",
+            kind: "rule_eval",
+            title: "超4度冷链红线",
+            config: {
+              score: "tempC",
+              direction: "above",
+              threshold: 4,
+              recover: 5, // deliberately invalid (> threshold) -> normalizer clamps to safe side!
+            },
+          },
+        },
+        { op: "addNode", node: { id: "tempSink", kind: "alert_sink", title: "站内告警" } },
+        { op: "connect", from: "coldSrc", to: "cleanTemp" },
+        { op: "connect", from: "cleanTemp", to: "deriveDev" },
+        { op: "connect", from: "deriveDev", to: "tempRule" },
+        { op: "connect", from: "tempRule", to: "tempSink" },
+        { op: "attach_tap", id: "tapColdRaw", nodeId: "cleanTemp", ttlDays: 7 },
+      ],
+      blueprintPatch: {
+        title: "深圳冷链物流实时风控台",
+        archetype: "atc",
+        polarity: "dark",
+        accentMood: "emerald_radar",
+        centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE",
+        dockKinds: [
+          "SPARK_BAND_SERIES",
+          "RANKED_DEVIATION_BAR",
+          "DISTRIBUTION_HISTO_HEAT",
+          "EVENT_LOG_WATERFALL",
+        ],
+      },
+      seedDataset: {
+        dataset: "sz_coldchain",
+        metric: "tempC",
+        unit: "℃",
+        rows: [
+          { entityKey: "SZ-01", label: "深圳冷库-01", sublabel: "南山", value: 5.4, baseline: 2.0, extra: { humidity: 66 } },
+          { entityKey: "SZ-02", label: "深圳冷库-02", sublabel: "前海", value: 2.1, baseline: 2.0, extra: { humidity: 58 } },
+          { entityKey: "SZ-03", label: "深圳冷库-03", sublabel: "宝安", value: 4.8, baseline: 2.0, extra: { humidity: 71 } },
+          { entityKey: "SZ-04", label: "深圳冷库-04", sublabel: "盐田", value: 1.6, baseline: 2.0, extra: { humidity: 55 } },
+        ],
+      },
+    };
+
+    const sanitized = sanitizeModelOutput({
+      raw: rawFromFlash,
+      currentIr: Automation.EMPTY_IR,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+    expect(sanitized.validationErrors).toEqual([]);
+    expect(sanitized.candidateIr).not.toBeNull();
+    expect(sanitized.advice.reply).toContain("深圳冷链");
+    expect(sanitized.advice.claims).toHaveLength(1);
+    expect(sanitized.advice.blueprintPatch?.archetype).toBe("atc");
+    expect(sanitized.advice.blueprintPatch?.centerpieceKind).toBe("MULTI_AXIS_TELEMETRY_SCOPE");
+    expect(sanitized.advice.seedDataset?.rows).toHaveLength(4);
+
+    // Compiler + dry-run executeFlow check succeeds cleanly!
+    const execCheck = await validateCandidateForExecution(
+      sanitized.candidateIr!,
+      sanitized.advice.seedDataset,
+    );
+    expect(execCheck.ok).toBe(true);
+
+    // 2. Profile custom source_table with starter synthesis (no DB needed) & hot-swap centerpieceKind/dockKinds
+    const profiled = await profileFlowExecution({
+      ir: sanitized.candidateIr!,
+      asOf: "2026-12-25T11:00:00.000Z",
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({
+      ir: sanitized.candidateIr!,
+      profile: profiled.profile,
+      options: { title: "深圳冷链物流实时风控台", preferTheme: "atc" },
+    });
+    expect(bp.theme.archetype).toBe("atc");
+
+    const swapped = applyBlueprintPatch({
+      blueprint: bp,
+      patch: {
+        title: "深圳冷链 · 星座视图",
+        centerpieceKind: "FORCE_CONSTELLATION",
+        dockKinds: [
+          "RANKED_DEVIATION_BAR",
+          "SPARK_BAND_SERIES",
+          "EVENT_LOG_WATERFALL",
+          "DISTRIBUTION_HISTO_HEAT",
+        ],
+      },
+      profile: profiled.profile,
+      ir: sanitized.candidateIr!,
+    });
+    expect(swapped.title).toBe("深圳冷链 · 星座视图");
+    expect(swapped.centerpiece.kind).toBe("FORCE_CONSTELLATION");
+    expect(swapped.dockSlots.map((s) => s.kind)).toEqual([
+      "RANKED_DEVIATION_BAR",
+      "SPARK_BAND_SERIES",
+      "EVENT_LOG_WATERFALL",
+      "DISTRIBUTION_HISTO_HEAT",
+    ]);
+    expect(validateBlueprintClosed(swapped, profiled.profile, sanitized.candidateIr!).ok).toBe(true);
+
+    const frame = projectCockpitFrame({
+      ir: sanitized.candidateIr!,
+      profile: profiled.profile,
+      blueprint: swapped,
+      engineResult: profiled.engineResult,
+      asOf: profiled.asOf,
+      runId: profiled.runId,
+    });
+    expect(frame.entities.length).toBeGreaterThanOrEqual(4);
+    expect(frame.centerpieceData.kind).toBe("FORCE_CONSTELLATION");
+  });
+
+  it("auto-rewires diamond DUPLICATE_UID_CONFLICT merges and avoids constant rowCount=1 in custom group_agg docks", async () => {
+    // Deliberately construct a diamond merge: cleanBili -> deriveA & deriveB -> mergeAgg -> ruleA & ruleB -> sharedSink
+    const diamondOps = {
+      reply: "菱形汇聚自愈回归测试",
+      ops: [
+        {
+          op: "addNode",
+          node: {
+            id: "biliSrc",
+            kind: "source_http",
+            title: "B站热门源",
+            config: { connector: "bilibili_hot", fields: [] },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "cleanBili",
+            kind: "filter",
+            title: "B站清洗",
+            config: { where: "heatScore >= 20" },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "deriveHeat",
+            kind: "derive",
+            title: "热度派生",
+            config: { assign: [{ as: { id: "heatIdx", type: "float" }, expr: "heatScore" }] },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "derivePolar",
+            kind: "derive",
+            title: "极化派生",
+            config: { assign: [{ as: { id: "polarIdx", type: "float" }, expr: "controversyScore" }] },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "mergeAgg",
+            kind: "group_agg",
+            title: "话题归因",
+            config: {
+              keys: ["topic"],
+              measures: [
+                { as: "rowCount", fn: "count" },
+                { as: "maxHeat", fn: "max", col: "heatIdx" },
+                { as: "maxPolar", fn: "max", col: "polarIdx" },
+                { as: "platform", fn: "last", col: "platform" },
+              ],
+            },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "heatRule",
+            kind: "rule_eval",
+            title: "热度规则",
+            config: {
+              ruleId: "dHeatRule",
+              entity: ["topic"],
+              time: "eventTime",
+              score: "maxHeat",
+              direction: "high",
+              threshold: 85,
+              recover: 70,
+            },
+          },
+        },
+        {
+          op: "addNode",
+          node: {
+            id: "polarRule",
+            kind: "rule_eval",
+            title: "极化规则",
+            config: {
+              ruleId: "dPolarRule",
+              entity: ["topic"],
+              time: "eventTime",
+              score: "maxPolar",
+              direction: "high",
+              threshold: 65,
+              recover: 45,
+            },
+          },
+        },
+        { op: "addNode", node: { id: "sharedSink", kind: "alert_sink", title: "告警终端" } },
+        { op: "connect", from: "biliSrc", to: "cleanBili" },
+        { op: "connect", from: "cleanBili", to: "deriveHeat" },
+        { op: "connect", from: "cleanBili", to: "derivePolar" },
+        { op: "connect", from: "deriveHeat", to: "mergeAgg" },
+        { op: "connect", from: "derivePolar", to: "mergeAgg" },
+        { op: "connect", from: "mergeAgg", to: "heatRule" },
+        { op: "connect", from: "mergeAgg", to: "polarRule" },
+        { op: "connect", from: "heatRule", to: "sharedSink" },
+        { op: "connect", from: "polarRule", to: "sharedSink" },
+      ],
+    };
+
+    const san = sanitizeModelOutput({
+      raw: diamondOps,
+      currentIr: Automation.EMPTY_IR,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+    expect(san.validationErrors).toEqual([]);
+    expect(san.candidateIr).not.toBeNull();
+
+    // Must execute cleanly with ZERO DUPLICATE_UID_CONFLICT!
+    const execCheck = await validateCandidateForExecution(san.candidateIr!);
+    expect(execCheck.ok).toBe(true);
+
+    // Profile & compile: verify entities > 0, no duplicate topic column, and dock avoids constant rowCount=1
+    const prof = await profileFlowExecution({
+      ir: san.candidateIr!,
+      asOf: "2026-12-25T11:10:00.000Z",
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({
+      ir: san.candidateIr!,
+      profile: prof.profile,
+    });
+    expect(bp.entityTable.columns.some((c) => c.id === "topic" || c.id === bp.entityTable.labelField)).toBe(false);
+    const sparkSlot = bp.dockSlots.find((s) => s.kind === "SPARK_BAND_SERIES")!;
+    const sparkBinding = sparkSlot.bindings.series;
+    expect(sparkBinding?.kind).toBe("series_col");
+    if (sparkBinding?.kind === "series_col") {
+      expect(sparkBinding.yField).not.toBe("rowCount");
+    }
+    const rankedSlot = bp.dockSlots.find((s) => s.kind === "RANKED_DEVIATION_BAR")!;
+    const rankedBinding = rankedSlot.bindings.value;
+    if (rankedBinding?.kind === "entity_col") {
+      expect(rankedBinding.field).not.toBe("rowCount");
+    }
+
+    const frame = projectCockpitFrame({
+      ir: san.candidateIr!,
+      profile: prof.profile,
+      blueprint: bp,
+      engineResult: prof.engineResult,
+      asOf: prof.asOf,
+      runId: prof.runId,
+    });
+    expect(frame.entities.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("rejects rule_eval missing upstream column & constant-only group_agg, parses compact exprs, and falls back to varying upstream metric", async () => {
+    // 1. Compact no-space arithmetic expression "tempC-2" & "tempC>=4" normalizes cleanly
+    const compactSan = sanitizeModelOutput({
+      raw: {
+        reply: "冷链测试",
+        ops: [
+          {
+            op: "addNode",
+            node: {
+              id: "src1",
+              kind: "source_table",
+              title: "冷库源",
+              config: {
+                dataset: "cold_ds",
+                fields: [
+                  { id: "entityKey", type: "text", role: "entity_id" },
+                  { id: "eventTime", type: "timestamp", role: "event_time" },
+                  { id: "tempC", type: "float", role: "metric", unit: "℃" },
+                ],
+              },
+            },
+          },
+          { op: "addNode", node: { id: "flt1", kind: "filter", title: "过滤", config: { where: "tempC>-30&&tempC<50" } } },
+          { op: "addNode", node: { id: "drv1", kind: "derive", title: "温差", config: { assign: [{ as: { id: "deltaT", type: "float" }, expr: "tempC-2" }] } } },
+          { op: "addNode", node: { id: "rul1", kind: "rule_eval", title: "超4度", config: { score: "tempC", direction: "high", threshold: 4, recover: 2 } } },
+          { op: "addNode", node: { id: "snk1", kind: "alert_sink", title: "投递" } },
+          { op: "connect", from: "src1", to: "flt1" },
+          { op: "connect", from: "flt1", to: "drv1" },
+          { op: "connect", from: "drv1", to: "rul1" },
+          { op: "connect", from: "rul1", to: "snk1" },
+        ],
+      },
+      currentIr: Automation.EMPTY_IR,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+    expect(compactSan.validationErrors).toEqual([]);
+    expect((await validateCandidateForExecution(compactSan.candidateIr!)).ok).toBe(true);
+
+    // 2. group_agg emitting ONLY rowCount=1 with rule_eval referencing missing maxHeat -> rejected by validateCandidateForExecution
+    const badAggSan = sanitizeModelOutput({
+      raw: {
+        reply: "坏聚合测试",
+        ops: [
+          { op: "addNode", node: { id: "bSrc", kind: "source_http", title: "B站", config: { connector: "bilibili_hot", fields: [] } } },
+          {
+            op: "addNode",
+            node: {
+              id: "badAgg",
+              kind: "group_agg",
+              title: "坏聚合",
+              config: { keys: ["topic"], measures: [{ as: "rowCount", fn: "count" }] },
+            },
+          },
+          {
+            op: "addNode",
+            node: {
+              id: "badRule",
+              kind: "rule_eval",
+              title: "坏规则",
+              config: { ruleId: "badR", entity: ["topic"], time: "eventTime", score: "maxHeat", direction: "high", threshold: 85, recover: 65 },
+            },
+          },
+          { op: "addNode", node: { id: "bSink", kind: "alert_sink", title: "告警" } },
+          { op: "connect", from: "bSrc", to: "badAgg" },
+          { op: "connect", from: "badAgg", to: "badRule" },
+          { op: "connect", from: "badRule", to: "bSink" },
+        ],
+      },
+      currentIr: Automation.EMPTY_IR,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+    expect(badAggSan.candidateIr).not.toBeNull();
+    const check = await validateCandidateForExecution(badAggSan.candidateIr!);
+    expect(check.ok).toBe(false);
+    if (!check.ok) {
+      expect(check.errors.some((e) => e.includes("RULE_SCORE_COLUMN_MISSING"))).toBe(true);
+      expect(check.errors.some((e) => e.includes("GROUP_AGG_ONLY_CONSTANT_COUNT"))).toBe(true);
+    }
+
+    // 3. Even on that badAgg flow, compiler cross-node fallback picks varying heatScore from bSrc instead of constant rowCount=1
+    const prof = await profileFlowExecution({
+      ir: badAggSan.candidateIr!,
+      asOf: "2026-12-25T12:05:00.000Z",
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({ ir: badAggSan.candidateIr!, profile: prof.profile });
+    const spark = bp.dockSlots.find((s) => s.kind === "SPARK_BAND_SERIES")!;
+    if (spark.bindings.series?.kind === "series_col") {
+      expect(spark.bindings.series.yField).not.toBe("rowCount");
     }
   });
 });

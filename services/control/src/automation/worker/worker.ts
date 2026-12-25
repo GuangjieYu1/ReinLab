@@ -80,8 +80,11 @@ import {
   designSystemPrompt,
   incidentSystemPrompt,
   sanitizeModelOutput,
+  validateCandidateForExecution,
+  type MagpieChatTurn,
   type MagpieJsonPort,
 } from "../assistant/oncall";
+import { loadCachedBlueprint } from "../cockpit/compiler";
 import type { AlertStateSnapshot } from "../alerts/fsm";
 
 const DAY_MS = 86_400_000;
@@ -2693,18 +2696,76 @@ async function handleChat(
       }
     }
   } else {
+    // Load multi-turn conversation memory (last 10 turns) for this thread
+    const historyRows = await ctx.db.withAccountSnapshot(accountId, async (client) => {
+      const res = await client.query(
+        `select role, content
+           from auto_message
+          where account_id=$1 and thread_id=$2
+          order by seq desc
+          limit 10`,
+        [accountId, threadId],
+      );
+      return res.rows.reverse();
+    });
+    const history: MagpieChatTurn[] = [];
+    for (const row of historyRows) {
+      const role = row.role === "assistant" ? "assistant" : "user";
+      const content = (row.content ?? {}) as Record<string, unknown>;
+      if (role === "user") {
+        const msg = typeof content.message === "string" ? content.message.trim() : "";
+        if (msg) history.push({ role: "user", content: msg.slice(0, 2000) });
+      } else {
+        const prevAdvice = (content.advice ?? {}) as Record<string, unknown>;
+        const summary =
+          typeof prevAdvice.reply === "string" && prevAdvice.reply.trim()
+            ? prevAdvice.reply.trim()
+            : JSON.stringify({
+                opsCount: Array.isArray(prevAdvice.ops) ? prevAdvice.ops.length : 0,
+                blueprintPatch: prevAdvice.blueprintPatch ?? null,
+                missing: prevAdvice.missing ?? [],
+              });
+        history.push({ role: "assistant", content: summary.slice(0, 2000) });
+      }
+    }
+
+    const cachedBp = await loadCachedBlueprint({
+      accountId,
+      dossierId,
+      flowDigest: revision.hash,
+      kernelHome: ctx.kernelHome,
+    });
+    const currentBlueprintSummary = cachedBp
+      ? {
+          title: cachedBp.title,
+          subtitle: cachedBp.subtitle,
+          archetype: cachedBp.theme.archetype,
+          polarity: cachedBp.theme.polarity,
+          density: cachedBp.theme.density,
+          motion: cachedBp.theme.motion,
+          centerpieceKind: cachedBp.centerpiece.kind,
+          dockKinds: cachedBp.dockSlots.map((s) => s.kind),
+        }
+      : null;
+
     const designReferenceText = canonicalJson({
       ir: revision.ir,
       message,
     });
+    const designUserPayload = JSON.stringify({
+      rev: revision.rev,
+      message,
+      ir: revision.ir,
+      currentBlueprint: currentBlueprintSummary,
+    });
+
     const model = await callMagpieAdvice({
       magpieChatJson: ctx.magpieChatJson,
       system: designSystemPrompt(),
-      user: JSON.stringify({
-        rev: revision.rev,
-        message,
-        ir: revision.ir,
-      }),
+      user: designUserPayload,
+      history,
+      maxTokens: 8192,
+      timeoutMs: 90_000,
     });
     usage = usageFromModel(model.usage);
     if (model.degraded) {
@@ -2716,12 +2777,75 @@ async function handleChat(
         ops: [],
       };
     } else {
-      const sanitized = sanitizeModelOutput({
+      let sanitized = sanitizeModelOutput({
         raw: model.raw,
         currentIr: revision.ir,
         bundleInfo: null,
         designReferenceText,
       });
+
+      // Compiler + Dry-Run Executor validation + up to 2-shot self-healing repair loop
+      let repairErrors: string[] = [...sanitized.validationErrors];
+      if (sanitized.candidateIr) {
+        const execCheck = await validateCandidateForExecution(
+          sanitized.candidateIr,
+          sanitized.advice.seedDataset,
+        );
+        if (!execCheck.ok) {
+          repairErrors.push(...execCheck.errors);
+        }
+      }
+
+      let lastRawOutput = model.raw;
+      for (let attempt = 0; attempt < 2 && repairErrors.length > 0 && ctx.magpieChatJson; attempt += 1) {
+        const repairUserPayload = JSON.stringify({
+          originalRequest: message,
+          currentIr: revision.ir,
+          currentBlueprint: currentBlueprintSummary,
+          previousRawOutput: lastRawOutput,
+          compilerErrors: repairErrors.slice(0, 12),
+          instruction:
+            "你刚才输出的 ops 触发了上述编译器/运行期错误。请严格按泳道顺序、无 DUPLICATE_UID_CONFLICT（不要把同源分叉的两条 derive/rule_eval 汇回同一节点，改为顺序串联 deriveA→deriveB 或独立 alert_sink）、合法 FlowPatchOp 规则修正后，重新输出完整的合法 JSON（包含 reply、ops、blueprintPatch、seedDataset）。reply 请面向用户直接说明最终构建完成的方案，无需提及内部编译报错或修正过程。",
+        });
+        const repairedModel = await callMagpieAdvice({
+          magpieChatJson: ctx.magpieChatJson,
+          system: designSystemPrompt(),
+          user: repairUserPayload,
+          history,
+          maxTokens: 8192,
+          timeoutMs: 90_000,
+        });
+        if (repairedModel.usage) {
+          usage = {
+            inputTokens: (usage.inputTokens ?? 0) + (repairedModel.usage.inputTokens ?? 0),
+            outputTokens: (usage.outputTokens ?? 0) + (repairedModel.usage.outputTokens ?? 0),
+            known: true,
+          };
+        }
+        if (repairedModel.degraded) break;
+        lastRawOutput = repairedModel.raw;
+        const reSanitized = sanitizeModelOutput({
+          raw: repairedModel.raw,
+          currentIr: revision.ir,
+          bundleInfo: null,
+          designReferenceText,
+        });
+        const nextErrors: string[] = [...reSanitized.validationErrors];
+        if (reSanitized.candidateIr) {
+          const reExec = await validateCandidateForExecution(
+            reSanitized.candidateIr,
+            reSanitized.advice.seedDataset,
+          );
+          if (!reExec.ok) nextErrors.push(...reExec.errors);
+        }
+        if (nextErrors.length === 0 || nextErrors.length < repairErrors.length) {
+          sanitized = reSanitized;
+          repairErrors = nextErrors;
+        } else {
+          repairErrors = nextErrors;
+        }
+      }
+
       advice = sanitized.advice;
       if (sanitized.validOps.length)
         preview = {

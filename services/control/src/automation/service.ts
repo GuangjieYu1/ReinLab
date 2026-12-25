@@ -47,6 +47,7 @@ import { projectCockpitFrame } from "./cockpit/binding-resolver";
 import {
   acquireCockpitLiveSession,
   advanceCockpitLiveTick,
+  invalidateCockpitLiveSessionsForDossier,
   releaseCockpitLiveSession,
   type CockpitLiveSession,
   type LiveTickResult,
@@ -2256,6 +2257,22 @@ async function loadCockpitContextTx(
       });
       datasets[ds] = list;
     }
+    // Keep only the latest revision for append-only synthetic seed:* rows so re-seeding replaces cleanly
+    for (const [ds, list] of Object.entries(datasets)) {
+      const latestSeedRev = new Map<string, number>();
+      for (const rec of list) {
+        if (!rec.sourceKey.startsWith("seed:")) continue;
+        const prev = latestSeedRev.get(rec.sourceKey) ?? -1;
+        if (rec.revision > prev) latestSeedRev.set(rec.sourceKey, rec.revision);
+      }
+      if (latestSeedRev.size > 0) {
+        datasets[ds] = list.filter(
+          (rec) =>
+            !rec.sourceKey.startsWith("seed:") ||
+            latestSeedRev.get(rec.sourceKey) === rec.revision,
+        );
+      }
+    }
   }
 
   return {
@@ -2498,4 +2515,93 @@ export async function openFlowCockpitStream(
   };
 
   return { session, initialTick, nextTick, close };
+}
+
+export async function seedFlowCockpitDatasetTx(
+  client: pg.PoolClient,
+  accountId: string,
+  dossierId: string,
+  input: AutomationCockpit.SeedCockpitDatasetRequest,
+): Promise<{ dataset: string; inserted: number }> {
+  const flow = await loadFlowContext(client, accountId, dossierId, {
+    lock: true,
+    createFlow: false,
+  });
+  assertFlowWritable(flow);
+
+  const nowMs = Date.now();
+  const availableAt = new Date(nowMs).toISOString();
+  let inserted = 0;
+
+  // auto_timeseries_record grants SELECT + INSERT only (append-only under reinlab_app RLS):
+  // increment revision cleanly instead of DELETE / UPDATE!
+  const maxRevRow = (
+    await client.query(
+      `select coalesce(max(revision), 0)::int rev
+         from auto_timeseries_record
+        where account_id=$1 and dossier_id=$2 and dataset=$3`,
+      [accountId, dossierId, input.dataset],
+    )
+  ).rows[0];
+  const nextRevision = Number(maxRevRow?.rev ?? 0) + 1;
+
+  for (let idx = 0; idx < input.rows.length; idx += 1) {
+    const row = input.rows[idx]!;
+    const eventTime = new Date(nowMs - (input.rows.length - idx) * 15_000).toISOString();
+    const sourceKey = `seed:${input.dataset}:${row.entityKey}`;
+    const payload: Record<string, unknown> = {
+      ...(row.extra ?? {}),
+      entityKey: row.entityKey,
+      [input.metric]: row.value,
+      ...(row.label ? { label: row.label, name: row.label } : {}),
+      ...(row.sublabel ? { sublabel: row.sublabel, region: row.sublabel } : {}),
+      ...(row.baseline !== undefined ? { baseline: row.baseline } : {}),
+      rawEvidence: JSON.stringify({
+        entity: row.label ?? row.entityKey,
+        metric: input.metric,
+        value: row.value,
+        unit: input.unit,
+      }),
+      raw_evidence: JSON.stringify({
+        entity: row.label ?? row.entityKey,
+        metric: input.metric,
+        value: row.value,
+        unit: input.unit,
+      }),
+    };
+    const contentHash = hashCanonical({
+      dataset: input.dataset,
+      sourceKey,
+      revision: nextRevision,
+      value: row.value,
+      payload,
+    });
+    await client.query(
+      `insert into auto_timeseries_record(
+         account_id,dossier_id,dataset,source_key,revision,
+         event_time,available_at,entity_key,metric,value,unit,payload,content_hash,ingest_run_id
+       )
+       values($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8,$9,$10,$11,$12::jsonb,$13,null)
+       on conflict(account_id,dossier_id,dataset,source_key,revision) do nothing`,
+      [
+        accountId,
+        dossierId,
+        input.dataset,
+        sourceKey,
+        nextRevision,
+        eventTime,
+        availableAt,
+        row.entityKey,
+        input.metric,
+        row.value,
+        input.unit,
+        JSON.stringify(payload),
+        contentHash,
+      ],
+    );
+    inserted += 1;
+  }
+
+  invalidateCockpitLiveSessionsForDossier(accountId, dossierId);
+  return { dataset: input.dataset, inserted };
 }
