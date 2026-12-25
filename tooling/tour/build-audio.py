@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-"""Build all audio assets for the ReinLab Cinematic Walkthrough v4 (Director's Cut).
+"""Build all audio assets for ReinLab Cinematic Walkthrough v5 (Dual-Language Female + 112 BPM Score).
 
 Generates:
-  - public/tour/vo-01.mp3                          (Act 01 ACCESS — Narrator, en-GB-RyanNeural)
-  - public/tour/vo-02.mp3                          (Act 02 ARCHIVE — Narrator, en-GB-RyanNeural)
-  - public/tour/vo-03a.mp3, public/tour/vo-03b.mp3 (Act 03 RSCH — Swarm Bus/Board/Synth -> Master Draft -> Evidence Vault)
-  - public/tour/vo-04a.mp3, public/tour/vo-04b.mp3 (Act 04 CURR — Archive Transit, 6-Course Shelf, 01-04 Read-Aloud -> Companion/Exam/Hermes)
-  - public/tour/vo-05a.mp3, vo-05b.mp3, vo-05c.mp3 (Act 05 CRTV — World/Script/3D/Shot 6 -> Shot 8 Pre-vis vs Final -> Curated Vault)
-  - public/tour/vo-06a.mp3, public/tour/vo-06b.mp3 (Act 06 EXPL — Companion/3D Whitebox -> Field/Review/Live Rehearsal Swell)
-  - public/tour/vo-07a.mp3, vo-07b.mp3, vo-07c.mp3 (Act 07 ENGR — Arch Map/Video -> CodeGraph/Iron Laws/Plan/Build -> Live Verify)
-  - public/tour/vo-08a.mp3                         (Act 08 OPEN JAW — Narrator convergence hook)
-  - public/tour/vo-08b.mp3                         (Act 08 OPEN JAW — System signal interruption, en-US-AriaNeural 380-3200Hz)
-  - public/tour/bgm.mp3                            (112 BPM D Dorian Rhine-Lab Director's Cut score, 152 bars = ~325.7s)
-  - public/tour/manifest.json                      (Measured ffprobe durations, levels, BPM, and act metadata)
+  - English Female Pack (public/tour/vo-*.mp3 + public/tour/manifest.json):
+      * Narrator : en-GB-SoniaNeural (crisp, cool, composed British studio chain, -16 LUFS)
+      * System   : en-US-AriaNeural (380-3200Hz cold transmission bandpass, -16 LUFS)
+  - Japanese EVA NERV Operator Pack (public/tour/ja/vo-*.mp3 + public/tour/ja/manifest.json):
+      * Operator : ja-JP-NanamiNeural (dry clinical MAGI/NERV broadcast chain, -16 LUFS)
+      * Bridge PA: ja-JP-NanamiNeural (420-3100Hz surgical PA bandpass + crisp radio squelch, -16 LUFS)
+  - Score (public/tour/bgm.mp3):
+      * 112 BPM D Dorian Rhine-Lab score aligned to exact v5 beat-locked Act downbeats.
 
 Run with:
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --vo-only
   /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --bgm-only
+  /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --lang en
+  /Users/guangjieyu/miniconda3/bin/python tooling/tour/build-audio.py --lang ja
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import subprocess
@@ -33,6 +33,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "public" / "tour"
+JA_OUT_DIR = OUT_DIR / "ja"
 EDGE_TTS = "/Users/guangjieyu/miniconda3/bin/edge-tts"
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/bin/ffprobe"
@@ -42,227 +43,399 @@ BEAT_SEC = 60.0 / BPM
 BAR_SEC = BEAT_SEC * 4.0
 SAMPLE_RATE = 44100
 
-NARRATOR_VOICE = "en-GB-RyanNeural"
-SECURITY_VOICE = "en-US-AriaNeural"
+EN_NARRATOR_VOICE = "en-GB-SoniaNeural"
+EN_SECURITY_VOICE = "en-US-AriaNeural"
+JA_NARRATOR_VOICE = "ja-JP-NanamiNeural"
+JA_SECURITY_VOICE = "ja-JP-NanamiNeural"
 
 VO_CLIPS = [
     {
         "id": "vo-01",
         "act": 1,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+1%",
-        "pitch": "-2Hz",
-        "text": (
-            "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—"
-            "where intelligence works inside specialized labs, "
-            "bound by one archive and one disciplined craft."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+3%",
+            "pitch": "-1Hz",
+            "text": (
+                "Welcome to ReinLab LLC. ReinLab is a personal AI research and creation operating system—"
+                "intelligence operating inside specialized labs, unified under one archive."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+9%",
+            "pitch": "-1Hz",
+            "text": (
+                "ReinLab LLC へようこそ。ReinLab は、個人向けの AI 研究・創造オペレーティングシステム。"
+                "専門ラボごとに知能を配置し、単一アーカイブで統合します。"
+            ),
+        },
     },
     {
         "id": "vo-02",
         "act": 2,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+0%",
-        "pitch": "-2Hz",
-        "text": (
-            "Every mission begins at the Möbius selector. Orbit across seven laboratories, "
-            "lock onto Research, step into the three-dimensional archive field—"
-            "extract dossier X zero one three, and drop straight into the swarm."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "Start at the Möbius selector. Orbit seven labs, enter the 3D archive, "
+                "pull dossier X zero one three, and enter Research."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+11%",
+            "pitch": "-1Hz",
+            "text": (
+                "メビウス・セレクター起動。7ラボを周回し、三次元アーカイブから案巻 X ゼロ一三を抽出。リサーチ台へ展開。"
+            ),
+        },
     },
     {
         "id": "vo-03a",
         "act": 3,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+3%",
-        "pitch": "-2Hz",
-        "text": (
-            "Laboratory one: Research. Don't ask one chatbot for a guess—"
-            "hand a real policy question, youth gaming regulation, to a Lead AI with a hard budget ceiling. "
-            "On the left, a six-role swarm deploys: researchers, Critic, and Verifier. "
-            "Inside the Communication Bus, two hundred sixty-four messages debate, refute, and verify every claim—"
-            "locking decisions on the Board and distilling verified findings under budget."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "To deliver high-stakes research without blind spots: set a budget, "
+                "let a multi-agent team investigate and cross-audit, and output a fully traceable report. "
+                "I send youth gaming policy and a budget cap to Lead AI; six specialist agents launch on the left. "
+                "Across the Bus, two hundred sixty-four messages debate and verify every claim, "
+                "locking audit notes on the Board and distilling results under budget."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+12%",
+            "pitch": "-1Hz",
+            "text": (
+                "失敗の許されない徹底調査を完遂するため、予算を定め、自律調査と相互監査で全論拠を追跡可能な報告を出力。"
+                "未成年ネットゲーム対策と予算を統括 AI へ下達、左の6席編成が即応。"
+                "通信バス264件の論戦と検証を経て、監査ボードへ記録、予算内で統合。"
+            ),
+        },
     },
     {
         "id": "vo-03b",
         "act": 3,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+2%",
-        "pitch": "-2Hz",
-        "text": (
-            "Now step into Master Deliverable. Refine the formal policy proposal with AI—"
-            "click any inline citation to flash its provenance on the spot. "
-            "Finally, open the Evidence Vault: every paragraph maps one-to-one to auditable sources."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+4%",
+            "pitch": "-1Hz",
+            "text": (
+                "In Master Deliverable, refine the draft and click any inline citation for instant provenance. "
+                "Open Evidence Vault: every paragraph maps one-to-one to verified sources."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+11%",
+            "pitch": "-1Hz",
+            "text": (
+                "01 定稿で報告を精査し、文中引用から原文出典を即座に照合。"
+                "03 証拠庫では全段落が一次ソースと一対一対応。"
+            ),
+        },
     },
     {
         "id": "vo-04a",
         "act": 4,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+4%",
-        "pitch": "-2Hz",
-        "text": (
-            "Back to the 3D archive: pull Ancient Sumerian in Curriculum Studio. "
-            "Clarify and master literally any subject. "
-            "On the shelf, canonical degrees—Statistics, Macroeconomics, Molecular Biology—"
-            "stand beside niche domains: Quant Trading, airline fares, and Ancient Sumerian. "
-            "Type a goal in Contract to build a charter. "
-            "In Library, three experts align top syllabi with open books, YouTube, and GitHub—plus Research Swarm dispatch. "
-            "Chart the Skill Map, enter Deep Learning, and listen aloud."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "To build systematic mastery of any discipline from zero: pick a subject, gather global courses, "
+                "learn interactively, and verify with exams and profiling. "
+                "Via the 3D archive, pull Ancient Sumerian—sitting beside Statistics, Quant Trading, and ATPCO fares. "
+                "Enter a goal in Contract to issue a charter. "
+                "In Library, three experts merge world syllabi, open PDFs, YouTube, GitHub, and Research dispatch. "
+                "Map skills, enter Deep Learning, and listen aloud."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "ゼロから一分野の体系的知見を築くため、教材集約、対話学習、試験と測写で厳格に検証。"
+                "三次元アーカイブから『古シュメール語』を抽出。数理統計からクオンツ、ATPCO運賃、古シュメール語まで網羅。"
+                "01契約で目標入力し計画生成。02蔵書で3席会審、名門大綱、PDF、YouTube、GitHub、研究台連携を集約。"
+                "03地図を経て04学習へ、本文朗読を再生。"
+            ),
+        },
     },
     {
         "id": "vo-04b",
         "act": 4,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+3%",
-        "pitch": "-2Hz",
-        "text": (
-            "Stuck on a passage? Ask your Companion Tutor to draw it. "
-            "Live whiteboard strokes sketch the intuition, interactive anatomy machines test the grammar, "
-            "and practice games drill real cuneiform. "
-            "Flexible learning, strict verification: unseal the Exam Packet when ready, "
-            "while Hermes continuously profiles how you learn."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "Stalled on a passage, I prompt the Companion Tutor—rendering a full whiteboard diagram, "
+                "interactive grammar machine, and cuneiform tablet drill. "
+                "At mastery, I unseal the Exam Packet while Hermes profiles how I learn."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+11%",
+            "pitch": "-1Hz",
+            "text": (
+                "疑問点は伴走チューターへ質問。完全な板書図解、対話型原理機、楔形文字タブレット演習を即時展開。"
+                "仕上げに05 試験袋を開封検証し、エルメスが学習特性を記録。"
+            ),
+        },
     },
     {
         "id": "vo-05a",
         "act": 5,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+3%",
-        "pitch": "-2Hz",
-        "text": (
-            "Back through the archive to Creative Studio: a promotional film for the National Maritime Museum of China. "
-            "End blind diffusion gacha—manage assets and build one-to-one 3D sets to slash video cost. "
-            "Brief your companion in World, scout halls with a swarm, and lock beats in Script. "
-            "On the 3D Storyboard, orbit real Blender architecture live. "
-            "In Shot Six, preview Lin Xi, live-tune her heading, and re-preview on set."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "To direct a controllable promo film: stage one-to-one 3D sets and decompose craft, "
+                "ending gacha for precise video. "
+                "Through the archive, open the National Maritime Museum film. "
+                "Brief Jieyuhua in World—exhibition halls and swarm scouting light up instantly. "
+                "Lock Script, orbit real Blender architecture in Storyboard, then preview Shot Six and tune Lin Xi's heading."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "高精度に制御された映像を制作するため、1対1三次元セットと素材分解でガチャを脱却、狙い通りに出力。"
+                "アーカイブ経由で『天津国家海洋博物館』へ。01世界で解語花へ1対1構築を指示、展示ホールと群研調査が即応。"
+                "02脚本を確定し、03絵コンテで実寸Blender空間を周回、カット06で林汐の向きを調整。"
+            ),
+        },
     },
     {
         "id": "vo-05b",
         "act": 5,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+2%",
-        "pitch": "-2Hz",
-        "text": (
-            "Watch Shot Eight: first the 3D pre-vis video—"
-            "now cut straight to the final rendered film. "
-            "Exact one-to-one framing, zero lottery."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "Shot Eight: 3D pre-vis video first—now the final rendered film. Exact one-to-one framing."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+13%",
+            "pitch": "-1Hz",
+            "text": (
+                "カット08。三次元プレビズ映像、続いて採用済み本編。構図・動線、1対1で完全一致。"
+            ),
+        },
     },
     {
         "id": "vo-05c",
         "act": 5,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+4%",
-        "pitch": "-2Hz",
-        "text": (
-            "Inside the curated Creative Vault, decompose any clip into reusable craft—"
-            "characters, scenes, camera moves, twenty-four-frame acting beats, "
-            "and motions like Lin Xi's museum walk. "
-            "One click sends them straight to Video Director: your character, your scene, their camera and performance."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "In the curated Vault, decompose clips into characters, scenes, camera moves, "
+                "twenty-four-frame acting beats, and motions—then send them to Video Director in one click."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+11%",
+            "pitch": "-1Hz",
+            "text": (
+                "04 厳選素材庫で人物、背景、カメラワーク、24フレーム演技、モーションへ分解。"
+                "ワンクリックでビデオ監督へ転送。"
+            ),
+        },
     },
     {
         "id": "vo-06a",
         "act": 6,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+1%",
-        "pitch": "-2Hz",
-        "text": (
-            "Across the archive to Exploration Studio: a real winter coastal shoot in Dalian. "
-            "Ask your Travel Companion to search Xiaohongshu for vantage points and wind-sheltered routes. "
-            "In Spots, open the real 3D building whitebox: sweep the sun from morning brightness to golden hour and dusk, "
-            "drop into camera view, and dial yaw and pitch to frame the coastline before you pack a lens."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "To execute a high-craft travel or location shoot: collect real spots, "
+                "preview lighting in a 3D whitebox, and bridge scouting with review. "
+                "In Dalian's winter coast, I brief my Travel Companion—Xiaohongshu spots and sheltered routes pop up instantly. "
+                "In Spots, open the 3D whitebox, sweep sunlight from noon to dusk, switch to camera view, and tune yaw and pitch."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "高品質な旅撮影や商業ロケのため、実在スポット収集と三次元ホワイトモデル検証でロケハンから振り返りまで統合。"
+                "大連「星海広場・12月16日」へ。旅拍パートナーへ要望送信、小紅書スポットと防風ルートが即応。"
+                "02機位でホワイトモデル起動、太陽時刻で明暗を走査、カメラ視点で方位と仰角を調整。"
+            ),
+        },
     },
     {
         "id": "vo-06b",
         "act": 6,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+0%",
-        "pitch": "-2Hz",
-        "text": (
-            "Carry the offline kit on your phone to shoot and log notes on site. "
-            "Back home, Review brings together your photographs, plan-versus-actual timeline, and illustrated travelogue. "
-            "Finally, launch Live Rehearsal—and fly the entire shoreline before dawn."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+5%",
+            "pitch": "-1Hz",
+            "text": (
+                "Carry the offline kit in Field to shoot and log notes. "
+                "Gather photos and travelogue in Review. "
+                "Back in Plan, launch Live Rehearsal and fly the coastline."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+11%",
+            "pitch": "-1Hz",
+            "text": (
+                "03 現場でオフライン携帯記録、帰還後は04 振り返りで写真と紀行を統合。"
+                "計画へ戻りプレビュー再生——海岸線上空を滑空。"
+            ),
+        },
     },
     {
         "id": "vo-07a",
         "act": 7,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+4%",
-        "pitch": "-2Hz",
-        "text": (
-            "Final archive transit: Engineering Platform, built for multi-repository production. "
-            "Across twenty-six live repos, sweep the Architecture Map to light up call chains—"
-            "and play the architecture explainer."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "To automate multi-repo software development: see every cross-repo call chain, "
+                "let Lead decide and ship code, and run natural-language browser verification. "
+                "Across twenty-six Smart Tourism repos, sweep Architecture Map—and play the explainer."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "実運用マルチリポジトリ開発の全自動化のため、横断構造の可視化、主控による実装、自然言語自動検証を統合。"
+                "26リポジトリ『スマート観光』の01マップで呼び出し連鎖を点灯、解説動画を再生。"
+            ),
+        },
     },
     {
         "id": "vo-07b",
         "act": 7,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+2%",
-        "pitch": "-2Hz",
-        "text": (
-            "Drill into live AST dependencies in CodeGraph and nineteen system Iron Laws. "
-            "In Plan, report a UI bug and attach a real screenshot—"
-            "DSH Lead diagnoses Change zero thirteen, plans the fix, "
-            "and drives task TSK two thirty-one cleanly through Build."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "Check CodeGraph AST dependencies and nineteen Iron Laws. "
+                "In Plan, report a UI bug with a screenshot and hit Enter—DSH Lead diagnoses Change zero thirteen. "
+                "In Build, track task TSK two thirty-one advancing from queued and running to build and ready-to-verify, "
+                "with stage trace, Git Diff, and logs."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "CodeGraphのAST依存と19の鉄則を確認。"
+                "02決定で画面崩れとスクショを送信、DSH主控がCHG-013を裁定。"
+                "03実装ではタスクTSK 231の待機・実行・修正ビルド・検証待ちへの遷移を、段階軌跡、Git Diff、実行ログで追跡。"
+            ),
+        },
     },
     {
         "id": "vo-07c",
         "act": 7,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+4%",
-        "pitch": "-2Hz",
-        "text": (
-            "Now watch Verify. Write tests in plain natural language—"
-            "ReinLab logs into the live admin console automatically, drives the real browser with spotlight telemetry, "
-            "captures live traffic, and seals a green pass. "
-            "Five labs, one operating system."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "In Verify, inside the live authenticated admin editing workspace, "
+                "a natural-language test card drives the real browser with step telemetry, captures live traffic, and seals a green pass. "
+                "Five labs, one operating system."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+14%",
+            "pitch": "-1Hz",
+            "text": (
+                "04検証。認証済みの実稼働管理編集画面にて、自然言語テストカードが実ブラウザを自動駆動。"
+                "ステップ計測と実通信ログを捕捉し緑の通過を確定。5ラボ、単一OS。"
+            ),
+        },
     },
     {
         "id": "vo-08a",
         "act": 8,
         "role": "narrator",
-        "voice": NARRATOR_VOICE,
-        "rate": "+0%",
-        "pitch": "-2Hz",
-        "text": (
-            "Five laboratories online. Two more converging: Automation and Data."
-        ),
+        "en": {
+            "voice": EN_NARRATOR_VOICE,
+            "rate": "+6%",
+            "pitch": "-1Hz",
+            "text": (
+                "Five labs online. Two converging: Automation, turning repeat work into autonomous workflows—"
+                "and Data, turning signals into traceable decisions."
+            ),
+        },
+        "ja": {
+            "voice": JA_NARRATOR_VOICE,
+            "rate": "+16%",
+            "pitch": "-1Hz",
+            "text": (
+                "5ラボ稼働中。残る2部門、接続待機。"
+                "06オートメーション——反復業務の自律化。"
+                "07データ——業務データの意思決定基盤化。"
+            ),
+        },
     },
     {
         "id": "vo-08b",
         "act": 8,
         "role": "security",
-        "voice": SECURITY_VOICE,
-        "rate": "+10%",
-        "pitch": "-4Hz",
-        "text": (
-            "Signal suspended. Sector zero six Automation, sector zero seven Data. Next chapter pending."
-        ),
+        "en": {
+            "voice": EN_SECURITY_VOICE,
+            "rate": "+12%",
+            "pitch": "-3Hz",
+            "text": (
+                "Signal suspended. Sector zero six Automation, sector zero seven Data. Next chapter pending."
+            ),
+        },
+        "ja": {
+            "voice": JA_SECURITY_VOICE,
+            "rate": "+14%",
+            "pitch": "-2Hz",
+            "text": (
+                "信号保留。セクション 06 オートメーション、セクション 07 データ——接続待機中。次章、待機。"
+            ),
+        },
     },
 ]
 
@@ -297,116 +470,231 @@ def probe_audio(path: Path) -> dict:
     }
 
 
-def build_voiceovers(
+def make_nerv_squelch_wav(path: Path, dur_sec: float = 0.055, tail: bool = False) -> None:
+    """Synthesize a crisp surgical NERV bridge PA intercom squelch chirp/burst."""
+    rng = np.random.default_rng(707 if tail else 505)
+    n = int(round(dur_sec * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    noise = rng.standard_normal(n)
+    # Band-limited crisp static burst
+    bp = np.diff(noise, n=1, prepend=[0.0])
+    bp = 0.55 * bp + 0.45 * np.roll(bp, 1)
+    if tail:
+        env = np.minimum(1.0, t / 0.004) * np.exp(-t / 0.018)
+        tone = np.sin(2.0 * np.pi * (1780.0 - 520.0 * (t / dur_sec)) * t) * 0.22
+    else:
+        env = np.minimum(1.0, t / 0.003) * np.exp(-t / 0.015)
+        tone = np.sin(2.0 * np.pi * (1420.0 + 760.0 * (t / dur_sec)) * t) * 0.30
+    sig = np.tanh((bp * 0.22 + tone) * env * 1.4) * 0.28
+    pcm16 = np.clip(sig * 32767.0, -32768.0, 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm16.tobytes())
+
+
+def build_voiceovers_for_lang(
+    lang: str,
     tmp_dir: Path,
     only_ids: set[str] | None = None,
     prev_vo: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
+    out_dir = OUT_DIR if lang == "en" else JA_OUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    url_prefix = "/tour" if lang == "en" else "/tour/ja"
+
     expected_files = {f"{clip['id']}.mp3" for clip in VO_CLIPS}
-    # Clean stale vo-*.mp3 files from previous versions without touching bgm.mp3 or showcase-ids.json
-    for stale in OUT_DIR.glob("vo-*.mp3"):
+    for stale in out_dir.glob("vo-*.mp3"):
         if stale.name not in expected_files:
-            print(f"[VO] Removing stale clip {stale.name}")
+            print(f"[VO:{lang}] Removing stale clip {stale.name}")
             stale.unlink()
 
-    results: dict[str, dict] = {}
-    for clip in VO_CLIPS:
+    squelch_in = tmp_dir / "nerv_sq_in.wav"
+    squelch_out = tmp_dir / "nerv_sq_out.wav"
+    if lang == "ja":
+        make_nerv_squelch_wav(squelch_in, dur_sec=0.048, tail=False)
+        make_nerv_squelch_wav(squelch_out, dur_sec=0.058, tail=True)
+
+    def synth_one(clip: dict) -> tuple[str, dict]:
         cid = clip["id"]
-        out_path = OUT_DIR / f"{cid}.mp3"
+        spec = clip[lang]
+        out_path = out_dir / f"{cid}.mp3"
         if only_ids is not None and cid not in only_ids and out_path.exists():
             meta = dict((prev_vo or {}).get(cid) or probe_audio(out_path))
             meta["id"] = cid
-            meta["url"] = f"/tour/{cid}.mp3"
+            meta["url"] = f"{url_prefix}/{cid}.mp3"
             meta["act"] = clip["act"]
             meta["role"] = clip["role"]
-            meta["voice"] = clip["voice"]
-            meta["text"] = clip["text"]
-            results[cid] = meta
-            continue
+            meta["voice"] = spec["voice"]
+            meta["text"] = spec["text"]
+            return cid, meta
 
-        raw_path = tmp_dir / f"{cid}.raw.mp3"
-
-        print(f"[VO] Synthesizing {cid} ({clip['voice']})...")
+        raw_path = tmp_dir / f"{lang}-{cid}.raw.mp3"
+        print(f"[VO:{lang}] Synthesizing {cid} ({spec['voice']} {spec['rate']} {spec['pitch']})...")
         run(
             [
                 EDGE_TTS,
                 "--voice",
-                clip["voice"],
-                f"--rate={clip['rate']}",
-                f"--pitch={clip['pitch']}",
+                spec["voice"],
+                f"--rate={spec['rate']}",
+                f"--pitch={spec['pitch']}",
                 "--text",
-                clip["text"],
+                spec["text"],
                 "--write-media",
                 str(raw_path),
             ]
         )
 
-        if clip["role"] == "security":
-            # Cold facility signal-interruption bandpass (380-3200Hz) + tight intercom compression
-            af = (
-                "highpass=f=380,lowpass=f=3200,"
-                "equalizer=f=1500:t=q:w=1.8:g=4.5,"
-                "acompressor=threshold=-18dB:ratio=4.5:attack=4:release=55:makeup=2,"
-                "loudnorm=I=-15:TP=-1.5:LRA=6"
+        if lang == "en":
+            if clip["role"] == "security":
+                af = (
+                    "highpass=f=380,lowpass=f=3200,"
+                    "equalizer=f=1550:t=q:w=1.8:g=4.2,"
+                    "acompressor=threshold=-18dB:ratio=4.5:attack=4:release=55:makeup=2,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=6"
+                )
+            else:
+                af = (
+                    "highpass=f=95,"
+                    "equalizer=f=3000:t=q:w=1.4:g=1.8,"
+                    "acompressor=threshold=-19dB:ratio=2.8:attack=8:release=95,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=7"
+                )
+            run(
+                [
+                    FFMPEG,
+                    "-y",
+                    "-i",
+                    str(raw_path),
+                    "-af",
+                    af,
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "48k",
+                    str(out_path),
+                ]
             )
-            bitrate = "48k"
         else:
-            # Warm, authoritative documentary promo broadcast polish
-            af = (
-                "highpass=f=75,"
-                "equalizer=f=210:t=q:w=1.2:g=1.5,"
-                "equalizer=f=3250:t=q:w=1.4:g=1.6,"
-                "acompressor=threshold=-19dB:ratio=2.5:attack=10:release=110,"
-                "loudnorm=I=-15:TP=-1.5:LRA=8"
-            )
-            bitrate = "48k"
-
-        run(
-            [
-                FFMPEG,
-                "-y",
-                "-i",
-                str(raw_path),
-                "-af",
-                af,
-                "-ar",
-                "44100",
-                "-ac",
-                "1",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                bitrate,
-                str(out_path),
-            ]
-        )
+            if clip["role"] == "security":
+                mid_wav = tmp_dir / f"ja-{cid}.pa.wav"
+                af = (
+                    "highpass=f=420,lowpass=f=3100,"
+                    "equalizer=f=1750:t=q:w=1.6:g=4.4,"
+                    "acompressor=threshold=-19dB:ratio=5.0:attack=4:release=50:makeup=2.2,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=5"
+                )
+                run(
+                    [
+                        FFMPEG,
+                        "-y",
+                        "-i",
+                        str(raw_path),
+                        "-af",
+                        af,
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "1",
+                        str(mid_wav),
+                    ]
+                )
+                run(
+                    [
+                        FFMPEG,
+                        "-y",
+                        "-i",
+                        str(squelch_in),
+                        "-i",
+                        str(mid_wav),
+                        "-i",
+                        str(squelch_out),
+                        "-filter_complex",
+                        "[0:a][1:a][2:a]concat=n=3:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=5[out]",
+                        "-map",
+                        "[out]",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "48k",
+                        str(out_path),
+                    ]
+                )
+            else:
+                af = (
+                    "highpass=f=145,"
+                    "equalizer=f=240:t=q:w=1.2:g=-1.5,"
+                    "equalizer=f=3300:t=q:w=1.4:g=2.4,"
+                    "acompressor=threshold=-20dB:ratio=3.5:attack=6:release=80:makeup=1.5,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=6"
+                )
+                run(
+                    [
+                        FFMPEG,
+                        "-y",
+                        "-i",
+                        str(raw_path),
+                        "-af",
+                        af,
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "48k",
+                        str(out_path),
+                    ]
+                )
 
         meta = probe_audio(out_path)
         meta["id"] = cid
-        meta["url"] = f"/tour/{cid}.mp3"
+        meta["url"] = f"{url_prefix}/{cid}.mp3"
         meta["act"] = clip["act"]
         meta["role"] = clip["role"]
-        meta["voice"] = clip["voice"]
-        meta["text"] = clip["text"]
-        results[cid] = meta
-        print(f"     -> {out_path.name}: {meta['durationSec']:.3f}s ({meta['bytes'] / 1024:.1f} KB)")
+        meta["voice"] = spec["voice"]
+        meta["text"] = spec["text"]
+        print(f"     -> {out_path.relative_to(ROOT)}: {meta['durationSec']:.3f}s ({meta['bytes'] / 1024:.1f} KB)")
+        return cid, meta
+
+    raw_results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(synth_one, clip) for clip in VO_CLIPS]
+        for fut in as_completed(futs):
+            cid, meta = fut.result()
+            raw_results[cid] = meta
+
+    results: dict[str, dict] = {clip["id"]: raw_results[clip["id"]] for clip in VO_CLIPS}
     return results
 
 
 # ---------------------------------------------------------------------------
-# 112 BPM Rhine-Lab Director's Cut Score Generator (154 bars = 330.000s)
-#
-# Beat-locked Act downbeats (exact integer bars @ 2.142857s/bar):
-#   Act 01 ACCESS   : Bar   0 ..   7  (  0.000s –  15.000s,  7 bars = 15.000s)
-#   Act 02 ARCHIVE  : Bar   7 ..  14  ( 15.000s –  30.000s,  7 bars = 15.000s)
-#   Act 03 RSCH     : Bar  14 ..  36  ( 30.000s –  77.143s, 22 bars = 47.143s)
-#   Act 04 CURR     : Bar  36 ..  64  ( 77.143s – 137.143s, 28 bars = 60.000s) [Bars 36-38: 3D Archive Transit]
-#   Act 05 CRTV     : Bar  64 ..  93  (137.143s – 199.286s, 29 bars = 62.143s) [Bars 64-66: 3D Archive Transit]
-#   Act 06 EXPL     : Bar  93 .. 116  (199.286s – 248.571s, 23 bars = 49.285s) [Bars 93-95: 3D Archive Transit]
-#   Act 07 ENGR     : Bar 116 .. 143  (248.571s – 306.429s, 27 bars = 57.858s) [Bars 116-118: 3D Archive Transit]
-#   Act 08 OPEN JAW : Bar 143 .. 150.5(306.429s – 322.500s,7.5 bars = 16.071s) [Bar 150.0 = open-jaw-cut]
-#   Safety Tail     : Bar 150.5..154  (322.500s – 330.000s, >= TOUR_TOTAL_SEC + 7.5s)
+# 112 BPM Rhine-Lab v5 Score Generator
+# Beat-locked Act downbeats (synchronized with src/tour/script.ts)
 # ---------------------------------------------------------------------------
+
+ACT_BARS = {
+    "access": (0, 7),        #   0.000s –  15.000s ( 7 bars)
+    "archive": (7, 13),      #  15.000s –  27.857s ( 6 bars)
+    "rsch": (13, 32),        #  27.857s –  68.571s (19 bars)
+    "curr": (32, 59),        #  68.571s – 126.429s (27 bars)
+    "crtv": (59, 84),        # 126.429s – 180.000s (25 bars)
+    "expl": (84, 105),       # 180.000s – 225.000s (21 bars)
+    "engr": (105, 135),      # 225.000s – 289.286s (30 bars)
+    "open_jaw": (135, 146),  # 289.286s – 312.857s (Bar 146.0 = open-jaw-cut, ends 146.5 = 313.929s)
+}
+TOTAL_BGM_BARS = 150  # 321.429s (>= TOUR_TOTAL_SEC + 7.50s)
+
 
 def midi_to_hz(midi: float) -> float:
     return 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
@@ -527,7 +815,6 @@ def make_archive_shimmer(sr: int, dur: float) -> np.ndarray:
     t = np.arange(n, dtype=np.float64) / sr
     p = t / max(0.001, dur)
     env = np.sin(p * np.pi) ** 1.3
-    # Open D-A-E-F# crystalline glide sweeping left -> right
     freqs = [293.66, 440.0, 659.25, 880.0]
     out = np.zeros((n, 2), dtype=np.float64)
     pan_l = np.cos(p * math.pi * 0.5)
@@ -664,25 +951,11 @@ def apply_ping_pong_delay(sig: np.ndarray, sr: int, beat_sec: float, feedback: f
     return out.astype(np.float32)
 
 
-# Beat-locked v4 Act boundary bars (keep synchronized with src/tour/script.ts)
-ACT_BARS = {
-    "access": (0, 7),      # 0.000s – 15.000s
-    "archive": (7, 14),    # 15.000s – 30.000s
-    "rsch": (14, 36),      # 30.000s – 77.143s
-    "curr": (36, 64),      # 77.143s – 137.143s
-    "crtv": (64, 93),      # 137.143s – 199.286s
-    "expl": (93, 116),     # 199.286s – 248.571s
-    "engr": (116, 143),    # 248.571s – 306.429s
-    "open_jaw": (143, 150),# 306.429s – 321.429s (Bar 150.0 = open-jaw-cut, ends 150.5 = 322.500s)
-}
-TOTAL_BGM_BARS = 154  # 330.000s (>= TOUR_TOTAL_SEC + 7.5s)
-
-
 def build_bgm(tmp_dir: Path) -> dict:
     total_bars = TOTAL_BGM_BARS
     total_sec = total_bars * BAR_SEC
-    print(f"[BGM] Composing 112 BPM D Dorian Director's Cut score ({total_bars} bars = {total_sec:.2f}s)...")
-    rng = np.random.default_rng(11220264)
+    print(f"[BGM] Composing 112 BPM D Dorian v5 score ({total_bars} bars = {total_sec:.2f}s)...")
+    rng = np.random.default_rng(11220265)
     total_samples = int(round(total_sec * SAMPLE_RATE))
 
     drums_bus = np.zeros((total_samples, 2), dtype=np.float32)
@@ -700,7 +973,6 @@ def build_bgm(tmp_dir: Path) -> dict:
     riser_2bar = make_riser(SAMPLE_RATE, rng, BAR_SEC * 2.0)
     archive_shimmer = make_archive_shimmer(SAMPLE_RATE, BAR_SEC * 2.2)
 
-    # D Dorian harmonic palettes sculpted for each Act's dramatic color
     prog_boot = [
         (38, [50, 57, 60, 64, 69], [74, 69, 65, 64, 69, 72, 69, 65]),
         (36, [48, 55, 60, 62, 67], [72, 67, 64, 62, 67, 74, 72, 67]),
@@ -748,19 +1020,34 @@ def build_bgm(tmp_dir: Path) -> dict:
     motif_cliff = [74, 77, 81, 80]
     sixteenth = BEAT_SEC / 4.0
 
-    # Deep opening drone (Bars 0-7) and Act 08 cliffhanger drone (Bars 142.5-154)
-    add_stereo(bass_bus, 0, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 7.0), pan=0.0, gain=0.22)
-    cliff_start_idx = int(round(142.5 * BAR_SEC * SAMPLE_RATE))
-    add_stereo(bass_bus, cliff_start_idx, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * 11.5), pan=0.0, gain=0.28)
+    b_acc_s, b_acc_e = ACT_BARS["access"]
+    b_arc_s, b_arc_e = ACT_BARS["archive"]
+    b_rsch_s, b_rsch_e = ACT_BARS["rsch"]
+    b_curr_s, b_curr_e = ACT_BARS["curr"]
+    b_crtv_s, b_crtv_e = ACT_BARS["crtv"]
+    b_expl_s, b_expl_e = ACT_BARS["expl"]
+    b_engr_s, b_engr_e = ACT_BARS["engr"]
+    b_oj_s, b_oj_e = ACT_BARS["open_jaw"]
 
-    # Cinematic risers, impact booms & spatial 3D ArchiveField transit shimmers on exact Act downbeats
+    # Deep opening drone and Act 08 cliffhanger drone
+    add_stereo(bass_bus, 0, make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * float(b_acc_e)), pan=0.0, gain=0.22)
+    cliff_start_bar = max(0.0, b_oj_s - 0.5)
+    cliff_start_idx = int(round(cliff_start_bar * BAR_SEC * SAMPLE_RATE))
+    add_stereo(
+        bass_bus,
+        cliff_start_idx,
+        make_sub_drone(SAMPLE_RATE, 26, BAR_SEC * float(total_bars - cliff_start_bar)),
+        pan=0.0,
+        gain=0.28,
+    )
+
     transition_bars = [
-        (14, False, False),   # Act 02 -> Act 03 RSCH
-        (36, False, True),    # Act 03 -> Act 04 CURR (3D ArchiveField jump!)
-        (64, True, True),     # Act 04 -> Act 05 CRTV (grand 2-bar riser + 3D ArchiveField jump!)
-        (93, False, True),    # Act 05 -> Act 06 EXPL (3D ArchiveField jump!)
-        (116, True, True),    # Act 06 -> Act 07 ENGR (2-bar drive riser + 3D ArchiveField jump!)
-        (143, False, False),  # Act 07 -> Act 08 OPEN JAW (cliffhanger entry!)
+        (b_rsch_s, False, False),  # Act 02 -> Act 03 RSCH
+        (b_curr_s, False, True),   # Act 03 -> Act 04 CURR (3D ArchiveField jump)
+        (b_crtv_s, True, True),    # Act 04 -> Act 05 CRTV (grand 2-bar riser + 3D ArchiveField jump)
+        (b_expl_s, False, True),   # Act 05 -> Act 06 EXPL (3D ArchiveField jump)
+        (b_engr_s, True, True),    # Act 06 -> Act 07 ENGR (2-bar drive riser + 3D ArchiveField jump)
+        (b_oj_s, False, False),    # Act 07 -> Act 08 OPEN JAW
     ]
     pre_transition_set = {tbar for tbar, _, _ in transition_bars}
 
@@ -769,9 +1056,8 @@ def build_bgm(tmp_dir: Path) -> dict:
         r_idx = int(round((tbar - r_dur) * BAR_SEC * SAMPLE_RATE))
         add_stereo(fx_bus, r_idx, riser_2bar if long_rise else riser_1bar, gain=0.22 if long_rise else 0.17)
         b_idx = int(round(tbar * BAR_SEC * SAMPLE_RATE))
-        add_stereo(fx_bus, b_idx, boom, pan=0.0, gain=0.38 if tbar in (64, 116, 143) else 0.28)
+        add_stereo(fx_bus, b_idx, boom, pan=0.0, gain=0.38 if tbar in (b_crtv_s, b_engr_s, b_oj_s) else 0.28)
         if is_archive_jump:
-            # Spatial shimmer during the 2-bar 3D ArchiveField cassette extraction -> studio unfold downbeat (+2.5 bars)
             add_stereo(fx_bus, b_idx, archive_shimmer, gain=0.58)
             land_idx = int(round((tbar + 2.5) * BAR_SEC * SAMPLE_RATE))
             add_stereo(fx_bus, land_idx, boom, pan=0.0, gain=0.20)
@@ -782,13 +1068,12 @@ def build_bgm(tmp_dir: Path) -> dict:
         bar_t = bar * BAR_SEC
         bar_idx = int(round(bar_t * SAMPLE_RATE))
 
-        # Section choreography matched to exact v4 8-Act Director's Cut timeline
-        if bar < 7:
+        if bar < b_acc_e:
             section = "access"
             prog = prog_boot
-            kick_on = bar >= 3
+            kick_on = bar >= (b_acc_s + 2)
             snare_on = False
-            bass_on = bar >= 3
+            bass_on = bar >= (b_acc_s + 2)
             arp_on = False
             rim_on = False
             motif_on = False
@@ -796,99 +1081,105 @@ def build_bgm(tmp_dir: Path) -> dict:
             pad_warmth = 0.52
             pad_width = 0.85
             bass_bright = 0.36
-        elif bar < 14:
+        elif bar < b_arc_e:
             section = "archive"
             prog = prog_boot
             kick_on = True
             snare_on = False
             bass_on = True
-            arp_on = bar >= 10
-            rim_on = bar >= 12
+            arp_on = bar >= (b_arc_s + 2)
+            rim_on = bar >= (b_arc_s + 4)
             motif_on = False
             pad_gain = 0.31
             pad_warmth = 0.58
             pad_width = 0.95
             bass_bright = 0.52
-        elif bar < 36:
+        elif bar < b_rsch_e:
             section = "rsch"
             prog = prog_rsch
+            rel = bar - b_rsch_s
             kick_on = True
-            snare_on = bar >= 20   # Snaps in as 264-msg Communication Bus accelerates!
+            snare_on = rel >= 5
             bass_on = True
             arp_on = True
             rim_on = (bar % 4) >= 1
-            motif_on = bar in (18, 28)
+            motif_on = rel in (4, 13)
             pad_gain = 0.31
             pad_warmth = 0.62
             pad_width = 1.0
-            bass_bright = 0.65 if bar >= 20 else 0.55
-        elif bar < 64:
+            bass_bright = 0.65 if rel >= 5 else 0.55
+        elif bar < b_curr_e:
             section = "curr"
             prog = prog_curr
-            in_transit = bar < 38
-            kick_on = not in_transit  # Clean spatial breath across 3D ArchiveField transit!
-            snare_on = bar >= 48
-            bass_on = bar >= 37
+            rel = bar - b_curr_s
+            in_transit = rel < 2
+            kick_on = not in_transit
+            snare_on = rel >= 11
+            bass_on = rel >= 1
             arp_on = True
-            rim_on = bar >= 38
-            motif_on = bar in (42, 56)
+            rim_on = rel >= 2
+            motif_on = rel in (6, 18)
             pad_gain = 0.34
             pad_warmth = 0.72
             pad_width = 1.12
             bass_bright = 0.58
-        elif bar < 93:
+        elif bar < b_crtv_e:
             section = "crtv"
             prog = prog_crtv
-            in_transit = bar < 66
+            rel = bar - b_crtv_s
+            in_transit = rel < 2
             kick_on = not in_transit
-            snare_on = bar >= 72   # Builds into 3D Storyboard & Shot 8 Pre-vis / Final Film!
-            bass_on = bar >= 65
+            snare_on = rel >= 7
+            bass_on = rel >= 1
             arp_on = True
-            rim_on = bar >= 66
-            motif_on = bar in (70, 79, 87)
+            rim_on = rel >= 2
+            motif_on = rel in (5, 13, 20)
             pad_gain = 0.38
             pad_warmth = 0.80
             pad_width = 1.25
             bass_bright = 0.72
-        elif bar < 116:
+        elif bar < b_expl_e:
             section = "expl"
             prog = prog_expl
-            in_transit = bar < 95
-            # Soaring coastal swell during 01 计划 ▶ 预演 flythrough (Bars 111..115)!
-            is_coastal_swell = bar >= 111
+            rel = bar - b_expl_s
+            in_transit = rel < 2
+            # Soaring coastal swell during 01 计划 ▶ 预演 flythrough (last 4 bars of EXPL!)
+            is_coastal_swell = bar >= (b_expl_e - 4)
             kick_on = not in_transit
-            snare_on = bar >= 107
-            bass_on = bar >= 94
+            snare_on = rel >= 12
+            bass_on = rel >= 1
             arp_on = True
-            rim_on = bar >= 97
-            motif_on = bar in (101, 111, 113)
+            rim_on = rel >= 3
+            motif_on = rel in (6, (b_expl_e - b_expl_s) - 4, (b_expl_e - b_expl_s) - 2)
             pad_gain = 0.44 if is_coastal_swell else 0.38
             pad_warmth = 0.86 if is_coastal_swell else 0.78
             pad_width = 1.35 if is_coastal_swell else 1.25
             bass_bright = 0.62 if is_coastal_swell else 0.56
-        elif bar < 143:
+        elif bar < b_engr_e:
             section = "engr"
             prog = prog_engr
-            in_transit = bar < 118
+            rel = bar - b_engr_s
+            in_transit = rel < 2
             kick_on = not in_transit
-            snare_on = bar >= 120
-            bass_on = bar >= 117
+            snare_on = rel >= 4
+            bass_on = rel >= 1
             arp_on = True
-            rim_on = bar >= 118
-            motif_on = bar in (125, 136)
+            rim_on = rel >= 2
+            motif_on = rel in (9, 20)
             pad_gain = 0.34
             pad_warmth = 0.68
             pad_width = 1.15
             bass_bright = 0.78
-        elif bar < 150:
+        elif bar < b_oj_e:
             section = "open_jaw"
             prog = prog_cliff
+            rel = bar - b_oj_s
             kick_on = True
             snare_on = False
             bass_on = True
-            arp_on = bar < 146  # Drops out when 440Hz muffle hits -> stark sub-pulse!
+            arp_on = rel < 6  # Drops out right at Bar 141 (~12.86s) when 440Hz muffle hits
             rim_on = True
-            motif_on = bar == 147
+            motif_on = rel == 7
             pad_gain = 0.36
             pad_warmth = 0.56
             pad_width = 0.9
@@ -900,7 +1191,7 @@ def build_bgm(tmp_dir: Path) -> dict:
             snare_on = False
             bass_on = False
             arp_on = False
-            rim_on = bar < 153
+            rim_on = bar < (b_oj_e + 3)
             motif_on = False
             pad_gain = 0.24
             pad_warmth = 0.42
@@ -913,13 +1204,11 @@ def build_bgm(tmp_dir: Path) -> dict:
         chord_idx = (bar // 2) % len(prog)
         bass_root, chord_notes, arp_notes = prog[chord_idx]
 
-        # 2-bar lush cinematic pad chord triggered on even bars
         if bar % 2 == 0:
             pad_dur = BAR_SEC * 2.0 + 0.16
             pad = make_pad_chord(SAMPLE_RATE, chord_notes, pad_dur, warmth=pad_warmth, width=pad_width)
             add_stereo(melodic_bus, bar_idx, pad, gain=pad_gain)
 
-        # Sparse signature ReinLab 4-note motif phrase
         if motif_on:
             seq = motif_cliff if section == "open_jaw" else motif_notes
             offsets = [0, 3, 6, 10]
@@ -928,23 +1217,19 @@ def build_bgm(tmp_dir: Path) -> dict:
                 bell = make_motif_bell(SAMPLE_RATE, seq[idx_m], BEAT_SEC * 1.45)
                 add_stereo(melodic_bus, m_idx, bell, pan=-0.22 if idx_m % 2 == 0 else 0.22, gain=0.145)
 
-        # 16th-note grid per bar
         for step in range(16):
             st_idx = int(round((bar_t + step * sixteenth) * SAMPLE_RATE))
 
-            # Four-on-the-floor precision kick (clean breath before transitions)
             if kick_on and step in (0, 4, 8, 12):
                 is_pre_transition = (bar + 1) in pre_transition_set
                 if not (is_pre_transition and step == 12):
                     g = 0.58 if section in ("crtv", "engr") else (0.40 if section == "access" else 0.54)
                     add_stereo(drums_bus, st_idx, kick, pan=0.0, gain=g)
 
-            # Crisp electronic backbeat snap on beats 2 & 4
             if snare_on and step in (4, 12):
                 g = 0.24 if section in ("crtv", "engr") else 0.18
                 add_stereo(drums_bus, st_idx, snare, pan=0.04 if step == 4 else -0.04, gain=g)
 
-            # Swiss clockwork 16th hi-hats
             if section != "cliff_tail":
                 if step % 4 == 2:
                     g = 0.19 if section in ("crtv", "engr", "expl") else (0.10 if section == "access" else 0.16)
@@ -957,11 +1242,9 @@ def build_bgm(tmp_dir: Path) -> dict:
                     g = 0.058 if section in ("rsch", "crtv", "engr") else 0.036
                     add_stereo(drums_bus, st_idx, hat_c, pan=0.08 if step % 4 == 1 else -0.08, gain=g)
 
-            # Minimalist laboratory rim / telemetry tick
             if rim_on and step in (3, 11) and (bar % 2 == 1 or step == 11 or section == "open_jaw"):
                 add_stereo(drums_bus, st_idx, rim, pan=-0.30 if step == 3 else 0.30, gain=0.115)
 
-            # Propulsive syncopated D Dorian bass ostinato
             if bass_on:
                 bass_steps = (0, 2, 3, 6, 8, 10, 11, 14) if section == "engr" else (0, 3, 6, 8, 11, 14)
                 if step in bass_steps:
@@ -975,7 +1258,6 @@ def build_bgm(tmp_dir: Path) -> dict:
                     bn = make_bass_note(SAMPLE_RATE, note_midi, dur, brightness=bass_bright)
                     add_stereo(bass_bus, st_idx, bn, pan=0.0, gain=vel)
 
-            # Glassy Rhine telemetry pluck arpeggio (clean center pocket for narrator)
             if arp_on and step in (0, 3, 6, 10, 12):
                 a_note = arp_notes[(step + bar) % len(arp_notes)]
                 shimmer = 1.15 if section in ("crtv", "expl", "engr") else 0.92
@@ -984,10 +1266,8 @@ def build_bgm(tmp_dir: Path) -> dict:
                 g = 0.145 if section in ("crtv", "expl", "engr") else 0.115
                 add_stereo(melodic_bus, st_idx, pluck, pan=pan, gain=g)
 
-    # Spacious tempo-synced stereo delay on melodic bus
     melodic_wet = apply_ping_pong_delay(melodic_bus, SAMPLE_RATE, BEAT_SEC, feedback=0.36, wet=0.32)
 
-    # Musical sidechain ducking on bass & melodic buses when kick hits
     sc_env = np.ones(total_samples, dtype=np.float32)
     duck_len = int(round(0.145 * SAMPLE_RATE))
     duck_curve = 1.0 - 0.28 * np.exp(-np.arange(duck_len, dtype=np.float32) / (0.044 * SAMPLE_RATE))
@@ -1001,13 +1281,11 @@ def build_bgm(tmp_dir: Path) -> dict:
 
     mix = drums_bus + fx_bus + (bass_bus * sc_env[:, None]) + (melodic_wet * sc_env[:, None])
 
-    # Crisp anti-click fade-in (15ms) and fade-out (60ms)
     fi = int(0.015 * SAMPLE_RATE)
     fo = int(0.060 * SAMPLE_RATE)
     mix[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
     mix[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
 
-    # Soft analog-style saturation & headroom normalize before ffmpeg mastering
     mix = np.tanh(mix * 1.08)
     peak = float(np.max(np.abs(mix))) or 1.0
     mix = (mix / peak) * 0.85
@@ -1056,43 +1334,95 @@ def build_bgm(tmp_dir: Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v4 (Director's Cut) audio assets.")
-    parser.add_argument("--vo-only", action="store_true", help="Rebuild only neural VO clips and update manifest.json")
-    parser.add_argument("--bgm-only", action="store_true", help="Rebuild only bgm.mp3 and update manifest.json")
+    parser = argparse.ArgumentParser(description="Build ReinLab Walkthrough v5 dual-language audio assets.")
+    parser.add_argument("--vo-only", action="store_true", help="Rebuild only neural VO clips and update manifests")
+    parser.add_argument("--bgm-only", action="store_true", help="Rebuild only bgm.mp3 and update manifests")
+    parser.add_argument("--lang", choices=["all", "en", "ja"], default="all", help="Which VO language pack(s) to build")
     parser.add_argument("--clips", type=str, default="", help="Comma-separated VO clip IDs to rebuild (implies --vo-only)")
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    manifest_path = OUT_DIR / "manifest.json"
-    prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    JA_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    en_manifest_path = OUT_DIR / "manifest.json"
+    ja_manifest_path = JA_OUT_DIR / "manifest.json"
+
+    prev_en = json.loads(en_manifest_path.read_text(encoding="utf-8")) if en_manifest_path.exists() else {}
+    prev_ja = json.loads(ja_manifest_path.read_text(encoding="utf-8")) if ja_manifest_path.exists() else {}
     only_ids = {s.strip() for s in args.clips.split(",") if s.strip()} if args.clips else None
 
-    with tempfile.TemporaryDirectory(prefix="reinlab-tour-audio-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reinlab-tour-audio-v5-") as tmp:
         tmp_dir = Path(tmp)
         if args.bgm_only:
-            vo_meta = prev_manifest.get("voiceovers", {})
+            en_vo = prev_en.get("voiceovers", {})
+            ja_vo = prev_ja.get("voiceovers", {})
             bgm_meta = build_bgm(tmp_dir)
         elif args.vo_only or only_ids is not None:
-            vo_meta = build_voiceovers(tmp_dir, only_ids=only_ids, prev_vo=prev_manifest.get("voiceovers"))
-            bgm_meta = prev_manifest.get("bgm") or probe_audio(OUT_DIR / "bgm.mp3")
+            en_vo = (
+                build_voiceovers_for_lang("en", tmp_dir, only_ids=only_ids, prev_vo=prev_en.get("voiceovers"))
+                if args.lang in ("all", "en")
+                else prev_en.get("voiceovers", {})
+            )
+            ja_vo = (
+                build_voiceovers_for_lang("ja", tmp_dir, only_ids=only_ids, prev_vo=prev_ja.get("voiceovers"))
+                if args.lang in ("all", "ja")
+                else prev_ja.get("voiceovers", {})
+            )
+            bgm_meta = prev_en.get("bgm") or (probe_audio(OUT_DIR / "bgm.mp3") if (OUT_DIR / "bgm.mp3").exists() else {})
         else:
-            vo_meta = build_voiceovers(tmp_dir)
+            en_vo = build_voiceovers_for_lang("en", tmp_dir) if args.lang in ("all", "en") else prev_en.get("voiceovers", {})
+            ja_vo = build_voiceovers_for_lang("ja", tmp_dir) if args.lang in ("all", "ja") else prev_ja.get("voiceovers", {})
             bgm_meta = build_bgm(tmp_dir)
 
-    total_bytes = bgm_meta["bytes"] + sum(v["bytes"] for v in vo_meta.values())
-    manifest = {
-        "version": 4,
+    # Cross-link jaUrl and jaDurationSec into the primary EN manifest for single-source tooling verification
+    merged_en_vo: dict[str, dict] = {}
+    for cid, meta in en_vo.items():
+        entry = dict(meta)
+        ja_entry = ja_vo.get(cid)
+        if ja_entry:
+            entry["jaUrl"] = ja_entry["url"]
+            entry["jaDurationSec"] = ja_entry["durationSec"]
+        merged_en_vo[cid] = entry
+
+    ja_total_bytes = sum(v.get("bytes", 0) for v in ja_vo.values())
+    ja_manifest = {
+        "version": 5,
+        "lang": "ja",
+        "bpm": BPM,
+        "beatSec": round(BEAT_SEC, 6),
+        "barSec": round(BAR_SEC, 6),
+        "voiceovers": ja_vo,
+        "totalBytes": ja_total_bytes,
+        "totalMB": round(ja_total_bytes / (1024 * 1024), 3),
+    }
+    ja_manifest_path.write_text(json.dumps(ja_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    en_total_bytes = bgm_meta.get("bytes", 0) + sum(v.get("bytes", 0) for v in merged_en_vo.values())
+    en_manifest = {
+        "version": 5,
+        "lang": "en",
         "bpm": BPM,
         "beatSec": round(BEAT_SEC, 6),
         "barSec": round(BAR_SEC, 6),
         "bgm": bgm_meta,
-        "voiceovers": vo_meta,
-        "totalBytes": total_bytes,
-        "totalMB": round(total_bytes / (1024 * 1024), 3),
+        "jaManifestUrl": "/tour/ja/manifest.json",
+        "voiceovers": merged_en_vo,
+        "totalBytes": en_total_bytes,
+        "totalMB": round(en_total_bytes / (1024 * 1024), 3),
+        "combinedTotalMB": round((en_total_bytes + ja_total_bytes) / (1024 * 1024), 3),
     }
+    en_manifest_path.write_text(json.dumps(en_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[DONE] Wrote {manifest_path.relative_to(ROOT)} (total audio footprint: {manifest['totalMB']:.2f} MB)")
+    print("\n[SUMMARY] Dual-Language Measured Durations (EN vs JA):")
+    for clip in VO_CLIPS:
+        cid = clip["id"]
+        d_en = merged_en_vo.get(cid, {}).get("durationSec", 0.0)
+        d_ja = ja_vo.get(cid, {}).get("durationSec", 0.0)
+        print(f"  {cid:<7} | EN={d_en:6.3f}s | JA={d_ja:6.3f}s | MAX={max(d_en, d_ja):6.3f}s | diff={d_ja - d_en:+6.3f}s")
+
+    print(
+        f"[DONE] Wrote {en_manifest_path.relative_to(ROOT)} & {ja_manifest_path.relative_to(ROOT)} "
+        f"(EN+BGM: {en_manifest['totalMB']:.2f} MB, JA: {ja_manifest['totalMB']:.2f} MB, Total: {en_manifest['combinedTotalMB']:.2f} MB)"
+    )
 
 
 if __name__ == "__main__":

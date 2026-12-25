@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { type CSSProperties, useEffect, useState } from 'react';
 import LockdownScene from './LockdownScene';
 import { TOUR_ACTS, TOUR_TOTAL_SEC } from './script';
 import {
@@ -6,6 +6,7 @@ import {
   exitDemoMode,
   isTourLiveShowcase,
   restartTour,
+  setTourLang,
   skipToAct,
   takeOverDemo,
   toggleMute,
@@ -44,6 +45,7 @@ export function TourOverlay() {
 
   const actList = TOUR_ACTS;
   const approxMin = Math.max(1, Math.round((TOUR_TOTAL_SEC / 60) * 10) / 10);
+  const isJa = state.lang === 'ja';
 
   if (state.phase === 'gate') {
     return (
@@ -63,10 +65,39 @@ export function TourOverlay() {
               即将进入隔离的示例账号 <strong>DEMO · VISITOR-01</strong>，由导览导演实时驾驶 ReinLab 全线工作台（零真实 API 调用，不改动你的本地数据）。
             </p>
           )}
+
+          <div className="to-gate-lang-row">
+            <span className="to-gate-lang-k rh-mono">VOICE CHANNEL // 播报声线</span>
+            <div className="to-gate-lang" role="group" aria-label="旁白语言切换" data-tour-gate-lang="true">
+              <button
+                type="button"
+                className="to-gate-lang-btn"
+                data-tour-lang="en"
+                aria-pressed={!isJa}
+                onClick={() => setTourLang('en')}
+              >
+                <i aria-hidden="true" />
+                <b>EN · 女声</b>
+                <small className="rh-mono">SONIA · COLD</small>
+              </button>
+              <button
+                type="button"
+                className="to-gate-lang-btn"
+                data-tour-lang="ja"
+                aria-pressed={isJa}
+                onClick={() => setTourLang('ja')}
+              >
+                <i aria-hidden="true" />
+                <b>日本語 · EVA 播报</b>
+                <small className="rh-mono">NERV · NANAMI</small>
+              </button>
+            </div>
+          </div>
+
           <div className="to-gate-meta">
             <span><b>{String(actList.length).padStart(2, '0')}</b>ACTS</span>
             <span><b>{liveShowcase ? '05 LIVE' : '07'}</b>{liveShowcase ? '+ 02 PENDING' : 'WORKBENCHES'}</span>
-            <span><b>112 BPM</b>AUDIO + VO</span>
+            <span><b>112 BPM</b>{isJa ? 'JA EVA + ZH' : 'EN VO + ZH'}</span>
             <span><b>ESC</b>随时接管</span>
           </div>
           <div className="to-gate-actions">
@@ -76,7 +107,7 @@ export function TourOverlay() {
               data-tour-gate-start="true"
               onClick={() => confirmGateStart()}
             >
-              <span>▶ 启动实机导览</span>
+              <span>{isJa ? '▶ 启动实机导览（日本語 EVA）' : '▶ 启动实机导览'}</span>
             </button>
             <button
               type="button"
@@ -132,13 +163,101 @@ export function TourOverlay() {
     Boolean(state.banner) &&
     state.lockdown === 'none';
 
+  const cam = state.cameraFocus;
+  const showSpotlight = Boolean(cam.active && cam.rect && state.lockdown === 'none');
+  const spotRect = cam.rect;
+
+  // Smart subtitle lateral dock so zoomed bottom-right composers or bottom-left panels are NEVER blocked!
+  let subShift: 'left' | 'right' | undefined;
+  if (showSpotlight && spotRect && typeof window !== 'undefined') {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (spotRect.top + spotRect.height > vh - 140) {
+      if (spotRect.left > vw * 0.42) subShift = 'left';
+      else if (spotRect.left + spotRect.width < vw * 0.58) subShift = 'right';
+    }
+  }
+
+  const secondarySubtitle = state.subtitle
+    ? (isJa ? (state.subtitle.ja || state.subtitle.en) : state.subtitle.en)
+    : '';
+
   return (
     <>
       <LockdownScene
         stage={state.lockdown}
         probeProgress={state.probeProgress}
         reduced={reduced}
+        lang={state.lang}
       />
+
+      {showSpotlight && spotRect && (
+        <div
+          className="tour-spotlight-mask"
+          data-tour-spotlight="true"
+          aria-hidden="true"
+          style={
+            {
+              '--ts-dim': `rgba(14, 13, 12, ${Math.max(0, Math.min(0.82, cam.dim || 0.48))})`,
+            } as CSSProperties
+          }
+        >
+          <div
+            className="ts-panel ts-top"
+            style={{ top: 0, left: 0, right: 0, height: `${Math.max(0, spotRect.top)}px` }}
+          />
+          <div
+            className="ts-panel ts-bottom"
+            style={{
+              top: `${spotRect.top + spotRect.height}px`,
+              left: 0,
+              right: 0,
+              bottom: 0,
+            }}
+          />
+          <div
+            className="ts-panel ts-left"
+            style={{
+              top: `${spotRect.top}px`,
+              left: 0,
+              width: `${Math.max(0, spotRect.left)}px`,
+              height: `${spotRect.height}px`,
+            }}
+          />
+          <div
+            className="ts-panel ts-right"
+            style={{
+              top: `${spotRect.top}px`,
+              left: `${spotRect.left + spotRect.width}px`,
+              right: 0,
+              height: `${spotRect.height}px`,
+            }}
+          />
+          <div
+            className="ts-frame"
+            style={{
+              left: `${spotRect.left}px`,
+              top: `${spotRect.top}px`,
+              width: `${spotRect.width}px`,
+              height: `${spotRect.height}px`,
+            }}
+          >
+            <i className="ts-c ts-tl" />
+            <i className="ts-c ts-tr" />
+            <i className="ts-c ts-bl" />
+            <i className="ts-c ts-br" />
+            {cam.label && (
+              <span
+                className="ts-tag rh-mono"
+                data-below={spotRect.top < 38 ? 'true' : undefined}
+              >
+                <em aria-hidden="true" />
+                {cam.label}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {state.beacon && (
         <div
@@ -167,6 +286,7 @@ export function TourOverlay() {
         data-paused={state.phase === 'paused' || undefined}
         data-dark={isDark || undefined}
         data-lockdown={state.lockdown}
+        data-lang={state.lang}
       >
         <div className="to-crops" aria-hidden="true">
           <i /><i /><i /><i />
@@ -246,6 +366,28 @@ export function TourOverlay() {
             >
               {state.muted ? '✕♪' : '♪'}
             </button>
+            <div className="to-lang-seg" role="group" aria-label="语言切换 EN / 日語" data-tour-ctrl="lang">
+              <button
+                type="button"
+                className="to-lang-btn"
+                data-tour-lang="en"
+                aria-pressed={!isJa}
+                title="切换英文冷峻女声 (EN)"
+                onClick={() => setTourLang('en')}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                className="to-lang-btn"
+                data-tour-lang="ja"
+                aria-pressed={isJa}
+                title="切换日语 EVA 播报女声 (日本語)"
+                onClick={() => setTourLang('ja')}
+              >
+                日
+              </button>
+            </div>
             <button
               type="button"
               className="to-esc-btn"
@@ -259,15 +401,18 @@ export function TourOverlay() {
         </nav>
 
         {state.subtitle && state.lockdown !== 'finale' && (
-          <div className="to-subs-wrap" aria-live="polite">
+          <div className="to-subs-wrap" data-sub-shift={subShift} aria-live="polite">
             <div
-              key={`${state.subtitle.en}|${state.subtitle.zh}`}
+              key={`${state.lang}|${secondarySubtitle}|${state.subtitle.zh}`}
               className="to-subs"
               data-voice={state.subtitle.voice ?? 'narrator'}
+              data-lang={state.lang}
               data-tour-subtitle="true"
             >
               <p className="to-subs-zh">{state.subtitle.zh}</p>
-              <p className="to-subs-en">{state.subtitle.en}</p>
+              <p className="to-subs-en" data-lang={state.lang} lang={state.lang}>
+                {secondarySubtitle}
+              </p>
             </div>
           </div>
         )}

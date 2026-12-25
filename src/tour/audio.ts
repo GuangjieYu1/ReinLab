@@ -1,13 +1,19 @@
 /**
- * ReinLab Cinematic Walkthrough v4 (Director's Cut) — Web Audio API Engine
+ * ReinLab Cinematic Walkthrough v5 (Dual-Language Female + Cinema Focus) — Web Audio API Engine
  *
  * Manages:
  *  - Master tour clock synchronized to AudioContext.currentTime (zero drift vs VO/BGM)
- *  - 112 BPM D Dorian Rhine-Lab Director's Cut score (~325.7s, /tour/custom-bgm.mp3 -> /tour/bgm.mp3 -> procedural fallback)
+ *  - Dual-language VO switching (`en` Cold Professional Female <-> `ja` EVA NERV Female) via `setLang()`
+ *    without ever interrupting or resetting BGM
+ *  - 112 BPM D Dorian Rhine-Lab score (/tour/custom-bgm.mp3 -> /tour/bgm.mp3 -> procedural fallback)
  *  - Smooth low-pass filter sweep (18 kHz <-> 440 Hz over 0.35s) for Act 08 Open-Jaw signal suspension
  *  - Composable BGM ducking: automatic VO ducking (0.38 speaking -> 0.78 idle) + explicit live-media `setDuck(gain, fadeMs)`
- *  - Architectural & cinema-grade Web Audio SFX (click, key, shutter, extract, transit, tear, glitch, resolve, 3D orbit whoosh, open-jaw cut)
+ *  - Architectural & cinema-grade Web Audio SFX (click, key, enter, shutter, extract, transit, tear, glitch, resolve, 3D orbit whoosh, open-jaw cut)
  */
+
+import { TOUR_ALL_VO_URLS_BY_LANG, type TourLang } from './script';
+
+export type { TourLang };
 
 const BGM_DUCK_SPEAKING = 0.38;
 const BGM_DUCK_IDLE = 0.78;
@@ -15,6 +21,18 @@ const FILTER_OPEN_HZ = 18000;
 const FILTER_MUFFLED_HZ = 440;
 const BGM_BPM = 112;
 const BGM_BEAT_SEC = 60 / BGM_BPM;
+
+function mapVoUrlForLang(url: string, lang: TourLang): string {
+  if (lang === 'ja') {
+    if (url.startsWith('/tour/ja/')) return url;
+    if (url.startsWith('/tour/vo-')) return url.replace('/tour/', '/tour/ja/');
+    return url;
+  }
+  if (url.startsWith('/tour/ja/')) {
+    return url.replace('/tour/ja/', '/tour/');
+  }
+  return url;
+}
 
 type AudioCtxCtor = typeof AudioContext;
 
@@ -28,6 +46,7 @@ export interface TourAudioOptions {
   bgmUrl?: string;
   customBgmUrl?: string;
   muted?: boolean;
+  lang?: TourLang;
 }
 
 export class TourAudioEngine {
@@ -60,6 +79,7 @@ export class TourAudioEngine {
   private paused = false;
   private muted = false;
   private muffled = false;
+  private lang: TourLang = 'en';
   private voSpeaking = false;
   private externalDuckGain: number | null = null;
 
@@ -72,6 +92,7 @@ export class TourAudioEngine {
     this.bgmUrl = opts.bgmUrl ?? '/tour/bgm.mp3';
     this.customBgmUrl = opts.customBgmUrl ?? '/tour/custom-bgm.mp3';
     this.muted = opts.muted ?? false;
+    this.lang = opts.lang ?? 'en';
   }
 
   /** Lazily create and wire the Web Audio graph. Safe to call multiple times. */
@@ -164,13 +185,49 @@ export class TourAudioEngine {
   }
 
   /** Preload BGM and optionally a list of VO URLs ahead of playback. */
-  async preload(voUrls: string[] = []): Promise<void> {
+  async preload(voUrls: readonly string[] = []): Promise<void> {
     this.ensureContext();
+    const urls = voUrls.length > 0 ? voUrls : TOUR_ALL_VO_URLS_BY_LANG[this.lang];
     const tasks: Promise<unknown>[] = [this.loadBgm()];
-    for (const url of voUrls) {
+    for (const url of urls) {
       tasks.push(this.loadVoiceBuffer(url));
     }
     await Promise.allSettled(tasks);
+  }
+
+  /** Preload VO track URLs only (without re-touching BGM). */
+  async preloadVoices(voUrls: readonly string[]): Promise<void> {
+    this.ensureContext();
+    await Promise.allSettled(voUrls.map((url) => this.loadVoiceBuffer(url)));
+  }
+
+  getLang(): TourLang {
+    return this.lang;
+  }
+
+  /**
+   * Hot-switches the active VO language pack (`en` <-> `ja`), preloads the target VO URLs,
+   * and seamlessly swaps any currently speaking VO clip at its current offset WITHOUT
+   * ever resetting or interrupting BGM or the master timeline clock.
+   */
+  setLang(lang: TourLang, preloadUrls?: readonly string[]): void {
+    const prevLang = this.lang;
+    this.lang = lang;
+    const urlsToPreload = preloadUrls ?? TOUR_ALL_VO_URLS_BY_LANG[lang];
+    void this.preloadVoices(urlsToPreload);
+
+    if (prevLang === lang || !this.activeVoUrl) return;
+
+    const nextUrl = mapVoUrlForLang(this.activeVoUrl, lang);
+    if (nextUrl === this.activeVoUrl) return;
+
+    if (this.playing && !this.paused && this.voSource) {
+      const elapsedInClip = Math.max(0, this.getCurrentTime() - this.activeVoStartTimelineSec);
+      void this.playVoice(nextUrl, elapsedInClip);
+    } else {
+      // Paused or awaiting resume: update target URL so resume() continues in the new language
+      this.activeVoUrl = nextUrl;
+    }
   }
 
   private loadVoiceBuffer(url: string): Promise<AudioBuffer | null> {
@@ -373,21 +430,25 @@ export class TourAudioEngine {
   /**
    * Play a voiceover MP3 clip, automatically ducking BGM while speaking.
    * Safe if called repeatedly on seek; cancels any prior VO cleanly.
+   * Automatically maps `/tour/vo-*.mp3` <-> `/tour/ja/vo-*.mp3` to match active `lang`.
    */
   async playVoice(url: string, offsetSec = 0): Promise<void> {
     this.ensureContext();
     await this.resumeContextIfNeeded();
 
+    const resolvedUrl = mapVoUrlForLang(url, this.lang);
     const token = ++this.voToken;
     this.stopVoiceSourceOnly();
 
-    const buf = await this.loadVoiceBuffer(url);
+    const buf = await this.loadVoiceBuffer(resolvedUrl);
     if (!buf || token !== this.voToken || !this.playing || this.paused) {
       return;
     }
 
     const clampedOffset = Math.max(0, offsetSec);
     if (clampedOffset >= buf.duration - 0.05) {
+      this.activeVoUrl = null;
+      this.setDucking(false);
       return;
     }
 
@@ -400,7 +461,7 @@ export class TourAudioEngine {
     src.connect(voGain);
 
     this.voSource = src;
-    this.activeVoUrl = url;
+    this.activeVoUrl = resolvedUrl;
     this.activeVoStartTimelineSec = this.getCurrentTime() - clampedOffset;
     this.activeVoDurationSec = buf.duration;
 
@@ -598,7 +659,7 @@ export class TourAudioEngine {
     osc.stop(now + 0.032);
   }
 
-  /** Subtle mechanical keystroke tap for Act 01 live credential typing. */
+  /** Subtle mechanical keystroke tap for live typing. */
   sfxKey(): void {
     const r = this.readyForSfx();
     if (!r) return;
@@ -617,6 +678,61 @@ export class TourAudioEngine {
     gain.connect(out);
     osc.start(now);
     osc.stop(now + 0.024);
+  }
+
+  /**
+   * Crisp tactile mechanical Enter key bottom-out + soft Rhine-Lab digital confirmation ping
+   * for `simulate-chat-turn` (`↵ ENTER · SENT`).
+   */
+  sfxEnter(): void {
+    const r = this.readyForSfx();
+    if (!r) return;
+    const { ctx, out, now } = r;
+
+    // 1. Deeper tactile mechanical Enter keycap thock (340Hz -> 92Hz)
+    const thock = ctx.createOscillator();
+    const thockGain = ctx.createGain();
+    thock.type = 'triangle';
+    thock.frequency.setValueAtTime(340, now);
+    thock.frequency.exponentialRampToValueAtTime(92, now + 0.032);
+    thockGain.gain.setValueAtTime(0.24, now);
+    thockGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.042);
+    thock.connect(thockGain);
+    thockGain.connect(out);
+    thock.start(now);
+    thock.stop(now + 0.046);
+
+    // 2. Crisp mechanical stem click transient (2150Hz -> 760Hz)
+    const click = ctx.createOscillator();
+    const clickGain = ctx.createGain();
+    click.type = 'sine';
+    click.frequency.setValueAtTime(2150, now);
+    click.frequency.exponentialRampToValueAtTime(760, now + 0.014);
+    clickGain.gain.setValueAtTime(0.14, now);
+    clickGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.018);
+    click.connect(clickGain);
+    clickGain.connect(out);
+    click.start(now);
+    click.stop(now + 0.022);
+
+    // 3. Soft digital send confirmation ping (A5 -> D6 rising architectural interval)
+    const pings = [
+      { freq: 880.0, delay: 0.028, peak: 0.095, dur: 0.14 },
+      { freq: 1174.66, delay: 0.068, peak: 0.085, dur: 0.18 },
+    ];
+    for (const p of pings) {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(p.freq, now + p.delay);
+      g.gain.setValueAtTime(0.0008, now + p.delay);
+      g.gain.linearRampToValueAtTime(p.peak, now + p.delay + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + p.delay + p.dur);
+      osc.connect(g);
+      g.connect(out);
+      osc.start(now + p.delay);
+      osc.stop(now + p.delay + p.dur + 0.02);
+    }
   }
 
   /** Precision mechanical shutter sweep (BenchFrame orange face transition). */

@@ -12,6 +12,7 @@ import { navigate } from '../nav';
 
 export type TourPhase = 'idle' | 'gate' | 'playing' | 'paused' | 'handoff';
 export type TourMode = 'live-showcase' | 'mock-demo';
+export type TourLang = 'en' | 'ja';
 
 export type LockdownStage =
   | 'none'
@@ -25,9 +26,37 @@ export type LockdownStage =
 
 export interface SubtitleLine {
   en: string;
+  ja?: string;
   zh: string;
   voice?: 'narrator' | 'security';
 }
+
+export interface CameraFocusRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface CameraFocusState {
+  active: boolean;
+  scale: number;
+  tx: number;
+  ty: number;
+  rect: CameraFocusRect | null;
+  dim: number;
+  label: string | null;
+}
+
+export const INITIAL_CAMERA_FOCUS: CameraFocusState = {
+  active: false,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  rect: null,
+  dim: 0,
+  label: null,
+};
 
 export interface TourBeacon {
   x: number;
@@ -84,9 +113,11 @@ export interface TourState {
   elapsedSec: number;
   totalSec: number;
   muted: boolean;
+  lang: TourLang;
   subtitle: SubtitleLine | null;
   lockdown: LockdownStage;
   probeProgress: number;
+  cameraFocus: CameraFocusState;
   beacon: TourBeacon | null;
   banner: TourBanner | null;
   seekRequest: { actIndex: number; seq: number } | null;
@@ -131,6 +162,13 @@ const DEFAULT_SHOWCASE_ACCOUNT_ID = 'e301c349-5854-4f83-b307-7b578bcfe779';
 
 const defaultTourMode = (): TourMode => (liveBackend ? 'live-showcase' : 'mock-demo');
 
+export function detectInitialTourLang(): TourLang {
+  if (typeof window === 'undefined') return 'en';
+  const raw = (new URLSearchParams(window.location.search).get('lang') ?? '').trim().toLowerCase();
+  if (raw === 'ja' || raw === 'jp' || raw === 'ja-jp') return 'ja';
+  return 'en';
+}
+
 const INITIAL_STATE: TourState = {
   phase: 'idle',
   tourMode: defaultTourMode(),
@@ -141,11 +179,13 @@ const INITIAL_STATE: TourState = {
   actCode: 'ACCESS',
   actLabel: '身份接入',
   elapsedSec: 0,
-  totalSec: 322.5,
+  totalSec: 313.929,
   muted: false,
+  lang: detectInitialTourLang(),
   subtitle: null,
   lockdown: 'none',
   probeProgress: 0,
+  cameraFocus: { ...INITIAL_CAMERA_FOCUS },
   beacon: null,
   banner: null,
   seekRequest: null,
@@ -373,17 +413,57 @@ export const tourLiveEntryAuth: EntryAuth = {
   subscribe: subscribeSession,
 };
 
-export function startTour(opts?: { fromGesture?: boolean; mode?: TourMode }): void {
+/** Removes every non-destructive ephemeral tour node from the DOM immediately. */
+export function cleanupTourEphemeralDom(): void {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('[data-tour-ephemeral="true"]').forEach((node) => {
+    try {
+      node.remove();
+    } catch {
+      /* ignore detached node */
+    }
+  });
+}
+
+export function setTourLang(lang: TourLang): void {
+  const normalized: TourLang = lang === 'ja' ? 'ja' : 'en';
+  if (state.lang === normalized) return;
+  setState({ lang: normalized });
+}
+
+export function setCameraFocus(patch: Partial<CameraFocusState>): void {
+  setState({
+    cameraFocus: {
+      ...state.cameraFocus,
+      ...patch,
+    },
+  });
+}
+
+export function resetCameraFocus(): void {
+  const cur = state.cameraFocus;
+  if (!cur.active && cur.scale === 1 && cur.tx === 0 && cur.ty === 0 && cur.rect === null && cur.dim === 0 && cur.label === null) {
+    return;
+  }
+  setState({
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
+  });
+}
+
+export function startTour(opts?: { fromGesture?: boolean; mode?: TourMode; lang?: TourLang }): void {
   const fromGesture = opts?.fromGesture ?? false;
   const tourMode: TourMode = opts?.mode ?? defaultTourMode();
+  const lang: TourLang = opts?.lang ?? (state.phase === 'idle' ? detectInitialTourLang() : state.lang);
   clearBeaconTimer();
   clearBannerTimer();
+  cleanupTourEphemeralDom();
   if (tourMode === 'live-showcase') {
     void loadShowcaseIds();
   }
   setState({
     phase: fromGesture ? 'playing' : 'gate',
     tourMode,
+    lang,
     demoAccount: true,
     loginUnlocked: false,
     actIndex: 0,
@@ -393,6 +473,7 @@ export function startTour(opts?: { fromGesture?: boolean; mode?: TourMode }): vo
     subtitle: null,
     lockdown: 'none',
     probeProgress: 0,
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
     beacon: null,
     banner: null,
     seekRequest: null,
@@ -406,10 +487,12 @@ export function confirmGateStart(): void {
     startTour({ fromGesture: true });
     return;
   }
+  cleanupTourEphemeralDom();
   setState({
     phase: 'playing',
     demoAccount: true,
     loginUnlocked: false,
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
     restartSeq: state.restartSeq + 1,
   });
 }
@@ -418,6 +501,7 @@ export function confirmGateStart(): void {
 export function takeOverDemo(): void {
   clearBeaconTimer();
   clearBannerTimer();
+  cleanupTourEphemeralDom();
   setState({
     phase: 'handoff',
     demoAccount: true,
@@ -425,6 +509,7 @@ export function takeOverDemo(): void {
     subtitle: null,
     lockdown: 'none',
     probeProgress: 0,
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
     beacon: null,
     banner: null,
     seekRequest: null,
@@ -435,11 +520,14 @@ export function takeOverDemo(): void {
 export function exitDemoMode(): void {
   clearBeaconTimer();
   clearBannerTimer();
+  cleanupTourEphemeralDom();
   setState({
     ...INITIAL_STATE,
     tourMode: defaultTourMode(),
     muted: state.muted,
+    lang: state.lang,
     loginUnlocked: true,
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
     restartSeq: state.restartSeq + 1,
   });
   if (typeof window !== 'undefined') {
@@ -449,7 +537,10 @@ export function exitDemoMode(): void {
 
 export function pauseTour(): void {
   if (state.phase !== 'playing') return;
-  setState({ phase: 'paused' });
+  setState({
+    phase: 'paused',
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
+  });
 }
 
 export function resumeTour(): void {
@@ -475,6 +566,7 @@ export function skipToAct(actIndex: number): void {
   const clamped = Math.max(0, Math.min(Math.max(1, state.totalActs) - 1, Math.floor(actIndex)));
   clearBeaconTimer();
   clearBannerTimer();
+  cleanupTourEphemeralDom();
   setState({
     phase: 'playing',
     demoAccount: true,
@@ -483,6 +575,7 @@ export function skipToAct(actIndex: number): void {
     subtitle: null,
     lockdown: 'none',
     probeProgress: 0,
+    cameraFocus: { ...INITIAL_CAMERA_FOCUS },
     beacon: null,
     banner: null,
     seekRequest: { actIndex: clamped, seq: ++seekSeq },
@@ -490,7 +583,7 @@ export function skipToAct(actIndex: number): void {
 }
 
 export function restartTour(): void {
-  startTour({ fromGesture: true, mode: state.tourMode });
+  startTour({ fromGesture: true, mode: state.tourMode, lang: state.lang });
 }
 
 /** Internal updater for Director.tsx to push synchronized clock, subtitle, and lockdown state. */
@@ -572,6 +665,10 @@ if (typeof window !== 'undefined') {
     pauseTour,
     resumeTour,
     toggleMute,
+    setLang: setTourLang,
+    getLang: () => getTourState().lang,
+    resetCameraFocus,
+    cleanupEphemeral: cleanupTourEphemeralDom,
     skipToAct,
     restartTour,
   };

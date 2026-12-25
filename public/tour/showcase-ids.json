@@ -368,6 +368,8 @@
   "engrChangeTitle": "商品发布页右侧出界修复",
   "engrTaskId": "TSK-231",
   "engrVerifyCardId": "TC-TOUR-01",
-  "engrVerifyCardTitle": "管理员登录后进入商品候选列表并按关键词检索核验列表加载",
-  "engrVerifySurfaceId": "admin"
+  "engrVerifyCardTitle": "进入商品发布页与加价规则编辑矩阵核验零右侧出界与交互控件",
+  "engrVerifySurfaceId": "admin",
+  "engrVerifyTargetRoute": "/pages/product/publish",
+  "engrVerifyEditRoute": "/pages/product/markup"
 }

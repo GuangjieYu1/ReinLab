@@ -6,8 +6,9 @@ import { resetTourReplay, triggerTourReplay } from './demoData';
 import {
   getActAtTime,
   getSubtitleAtTime,
+  getVoUrlForLang,
   TOUR_ACTS,
-  TOUR_ALL_VO_URLS,
+  TOUR_ALL_VO_URLS_BY_LANG,
   TOUR_BGM_URL,
   TOUR_TOTAL_SEC,
   type TourCueAction,
@@ -15,8 +16,10 @@ import {
   type TourShowcaseKey,
   type TourStudioId,
   type TourVaultCategory,
+  type TourVoClip,
 } from './script';
 import {
+  cleanupTourEphemeralDom,
   ensureShowcaseSession,
   exitDemoMode,
   getTourState,
@@ -24,14 +27,18 @@ import {
   loadShowcaseIds,
   patchTourState,
   pulseTourBeacon,
+  resetCameraFocus,
   resolveShowcaseDossierId,
+  setCameraFocus,
   setTourLoginUnlocked,
   showChapterBanner,
   takeOverDemo,
   togglePause,
   TOUR_ENTRY_EVENT,
   TOUR_LOGIN_EVENT,
+  type CameraFocusRect,
   type TourEntryEventDetail,
+  type TourLang,
   type TourLoginEventDetail,
   useTourState,
 } from './tourStore';
@@ -235,6 +242,973 @@ function dispatchTourLogin(detail: TourLoginEventDetail): void {
 
 function dispatchTourEntry(detail: TourEntryEventDetail): void {
   window.dispatchEvent(new CustomEvent<TourEntryEventDetail>(TOUR_ENTRY_EVENT, { detail }));
+}
+
+// ---------------------------------------------------------------------------
+// Walkthrough v5: Cinema Camera Focus, `↵ ENTER` Ephemeral Chat Loop,
+// ENGR `03 落地` Task Flow Ribbon, and Offscreen ENGR `04 验收` Pre-Login
+// ---------------------------------------------------------------------------
+
+function resolveClipDuration(clip: TourVoClip, lang: TourLang): number {
+  return lang === 'ja' ? clip.jaDurationSec : clip.durationSec;
+}
+
+let cameraFocusGen = 0;
+
+/** Reads the exact instantaneous live GPU transform matrix on `#tour-camera-stage` (accurate even mid-transition!). */
+function getLiveStageMatrix(): { scale: number; tx: number; ty: number } {
+  const stage = document.getElementById('tour-camera-stage');
+  if (!stage) return { scale: 1, tx: 0, ty: 0 };
+  const tf = window.getComputedStyle(stage).transform;
+  if (!tf || tf === 'none') return { scale: 1, tx: 0, ty: 0 };
+  try {
+    const m = new DOMMatrixReadOnly(tf);
+    const scale = Number.isFinite(m.a) && m.a > 0.1 ? m.a : 1;
+    const tx = Number.isFinite(m.e) ? m.e : 0;
+    const ty = Number.isFinite(m.f) ? m.f : 0;
+    return { scale, tx, ty };
+  } catch {
+    return { scale: 1, tx: 0, ty: 0 };
+  }
+}
+
+/** Converts an element's current bounding rect back into exact unscaled (`1.0x`) stage viewport coordinates. */
+function getUnscaledRect(el: Element): CameraFocusRect {
+  const raw = el.getBoundingClientRect();
+  const { scale, tx, ty } = getLiveStageMatrix();
+  return {
+    left: (raw.left - tx) / scale,
+    top: (raw.top - ty) / scale,
+    width: raw.width / scale,
+    height: raw.height / scale,
+  };
+}
+
+/** Computes safe clamped GPU zoom `(tx, ty, scale)` and post-transform cutout spotlight rect for an unscaled box. */
+function applyCameraFocusOnUnscaledRect(
+  uRect: CameraFocusRect,
+  opts: { scale?: number; dim?: number; label?: string | null; pad?: number },
+): number {
+  const myGen = ++cameraFocusGen;
+  const vw = window.innerWidth || 1440;
+  const vh = window.innerHeight || 860;
+  const reqScale = opts.scale ?? 1.24;
+
+  let scale = 1;
+  if (reqScale > 1.01) {
+    const maxW = uRect.width > 24 ? (vw - 48) / uRect.width : reqScale;
+    const maxH = uRect.height > 24 ? (vh - 148) / uRect.height : reqScale;
+    const fit = Math.min(maxW, maxH);
+    scale = Number(Math.max(1.06, Math.min(reqScale, fit > 1.06 ? fit : Math.min(reqScale, 1.18))).toFixed(3));
+  }
+
+  // Safe vertical framing avoids top-right HUD (topSafe=66) and bottom subtitles (bottomSafe=118)
+  const safeCenterX = vw * 0.5;
+  const safeCenterY = 66 + (vh - 66 - 118) * 0.48;
+  const rawTx = scale > 1.001 ? safeCenterX - (uRect.left + uRect.width * 0.5) * scale : 0;
+  const rawTy = scale > 1.001 ? safeCenterY - (uRect.top + uRect.height * 0.5) * scale : 0;
+
+  // Strictly clamp inside stage bounds so zero empty edges ever show
+  const minTx = Math.min(0, vw - vw * scale);
+  const minTy = Math.min(0, vh - vh * scale);
+  const tx = scale > 1.001 ? Math.round(Math.max(minTx, Math.min(0, rawTx))) : 0;
+  const ty = scale > 1.001 ? Math.round(Math.max(minTy, Math.min(0, rawTy))) : 0;
+
+  const pad = opts.pad ?? 8;
+  const rawLeft = uRect.left * scale + tx - pad;
+  const rawTop = uRect.top * scale + ty - pad;
+  const rawRight = (uRect.left + uRect.width) * scale + tx + pad;
+  const rawBottom = (uRect.top + uRect.height) * scale + ty + pad;
+
+  const left = Math.max(6, Math.min(vw - 32, Math.round(rawLeft)));
+  const top = Math.max(6, Math.min(vh - 32, Math.round(rawTop)));
+  const right = Math.max(left + 24, Math.min(vw - 6, Math.round(rawRight)));
+  const bottom = Math.max(top + 24, Math.min(vh - 6, Math.round(rawBottom)));
+
+  setCameraFocus({
+    active: true,
+    scale,
+    tx,
+    ty,
+    rect: { left, top, width: right - left, height: bottom - top },
+    dim: opts.dim ?? 0.48,
+    label: opts.label ?? null,
+  });
+  return myGen;
+}
+
+function clearCameraFocusSafe(): void {
+  ++cameraFocusGen;
+  resetCameraFocus();
+}
+
+async function performCameraFocus(
+  action: Extract<TourCueAction, { type: 'camera-focus' }>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (action.reset || !action.selector) {
+    clearCameraFocusSafe();
+    return;
+  }
+
+  const target = await waitForElement(
+    () => {
+      const all = Array.from(document.querySelectorAll<HTMLElement>(action.selector!));
+      const vis = all.filter(isVisible);
+      return vis.find(isInViewport) ?? vis[0] ?? null;
+    },
+    3800,
+    signal,
+  );
+  if (!target || signal.aborted) return;
+
+  if (!isInViewport(target)) {
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (!(await sleep(180, signal))) return;
+  }
+  if (signal.aborted || !target.isConnected) return;
+
+  const myGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(target), {
+    scale: action.scale ?? 1.24,
+    dim: action.dim ?? 0.48,
+    label: action.label ?? null,
+  });
+
+  if (action.durationMs && action.durationMs > 0) {
+    if (await sleep(action.durationMs, signal)) {
+      if (myGen === cameraFocusGen && !signal.aborted) {
+        resetCameraFocus();
+      }
+    }
+  }
+}
+
+/** Flashes a crisp Rhine-orange `↵ ENTER · SENT` keycap pill & ripple over the composer's send button. */
+function flashEnterKeycapAndRipple(anchorEl: HTMLElement): () => void {
+  const r = anchorEl.getBoundingClientRect();
+  const cx = Math.max(48, Math.min(window.innerWidth - 48, r.left + r.width * 0.5));
+  const cy = Math.max(32, Math.min(window.innerHeight - 24, r.top + r.height * 0.5));
+
+  const pill = document.createElement('div');
+  pill.className = 'tour-enter-pill';
+  pill.setAttribute('data-tour-ephemeral', 'true');
+  pill.setAttribute('data-tour-enter-pill', 'true');
+  pill.setAttribute('aria-hidden', 'true');
+  pill.style.left = `${Math.round(Math.max(82, Math.min(window.innerWidth - 82, cx)))}px`;
+  pill.style.top = `${Math.round(Math.max(24, r.top - 34))}px`;
+  const arrow = document.createTextNode('↵ ENTER ');
+  const badge = document.createElement('b');
+  badge.textContent = '· SENT';
+  pill.appendChild(arrow);
+  pill.appendChild(badge);
+  document.body.appendChild(pill);
+
+  const ripple = document.createElement('span');
+  ripple.className = 'tour-enter-ripple';
+  ripple.setAttribute('data-tour-ephemeral', 'true');
+  ripple.setAttribute('aria-hidden', 'true');
+  ripple.style.left = `${Math.round(cx)}px`;
+  ripple.style.top = `${Math.round(cy)}px`;
+  document.body.appendChild(ripple);
+
+  const cleanup = () => {
+    try { pill.remove(); } catch { /* ignore */ }
+    try { ripple.remove(); } catch { /* ignore */ }
+  };
+  const timer = window.setTimeout(cleanup, 1020);
+  return () => {
+    window.clearTimeout(timer);
+    cleanup();
+  };
+}
+
+/** Appends a styled ephemeral Rhine Lab chat bubble (`data-tour-ephemeral="true"`) into a stream container. */
+function appendEphemeralChatBubble(
+  streamEl: HTMLElement,
+  opts: { kind: 'user' | 'ai'; senderLabel: string; tagLabel: string; text: string },
+): HTMLElement {
+  const row = document.createElement('div');
+  row.className = `tour-ephem-msg ${opts.kind === 'user' ? 'is-user' : 'is-ai'}`;
+  row.setAttribute('data-tour-ephemeral', 'true');
+  row.setAttribute('data-tour-ephem-role', opts.kind);
+
+  const who = document.createElement('span');
+  who.className = 'tour-ephem-who';
+  who.textContent = opts.kind === 'user' ? 'YOU' : 'AI';
+
+  const body = document.createElement('div');
+  body.className = 'tour-ephem-body';
+
+  const meta = document.createElement('div');
+  meta.className = 'tour-ephem-meta';
+  const sender = document.createElement('span');
+  sender.textContent = opts.senderLabel;
+  const tag = document.createElement('b');
+  tag.textContent = opts.tagLabel;
+  meta.appendChild(sender);
+  meta.appendChild(tag);
+
+  const p = document.createElement('p');
+  p.textContent = opts.text;
+
+  body.appendChild(meta);
+  body.appendChild(p);
+  row.appendChild(who);
+  row.appendChild(body);
+  streamEl.appendChild(row);
+  streamEl.scrollTo({ top: streamEl.scrollHeight, behavior: 'smooth' });
+  return row;
+}
+
+/**
+ * Walkthrough v5 Simulated Human Causal Loop (`simulate-chat-turn`):
+ * 1. Zoom (`camera-focus`) into composer (+ lower stream window) with Rhine spotlight & goal badge.
+ * 2. Smoothly type `userText` into `inputSelector` (ZERO paid LLM API calls!).
+ * 3. Flash `↵ ENTER · SENT` keycap pill + send-button ripple + `audio.sfxEnter()`, clear input,
+ *    and immediately append ephemeral User + Instant AI Reply bubbles (`data-tour-ephemeral="true"`).
+ * 4. Hold ~900ms so the viewer unmistakably reads the reply, then smoothly pull back (`scale = 1`)
+ *    and spotlight `reactionSelector` (`sfxExtract`) before releasing cleanly.
+ */
+async function performSimulateChatTurn(
+  action: Extract<TourCueAction, { type: 'simulate-chat-turn' }>,
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  // Auto-open collapsed docks in EXPL or CURR 04 Companion before searching
+  if (action.inputSelector.includes('.exl-dock')) {
+    const reopen = document.querySelector<HTMLElement>('.exl-dock-rail .exl-rail-open');
+    if (reopen && isInteractive(reopen)) {
+      reopen.click();
+      if (!(await sleep(220, signal))) return;
+    }
+  }
+  if (action.inputSelector.includes('curr-tutor')) {
+    const collapsedRail = document.querySelector<HTMLElement>('#curr-tutor-panel[data-collapsed="1"] #curr-mt-rail');
+    if (collapsedRail && isInteractive(collapsedRail)) {
+      collapsedRail.click();
+      if (!(await sleep(220, signal))) return;
+    }
+  }
+
+  const field = await waitForElement(
+    () => {
+      const all = Array.from(document.querySelectorAll<HTMLElement>(action.inputSelector));
+      for (const el of all) {
+        if ((el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) && isInteractive(el)) {
+          return el;
+        }
+      }
+      return null;
+    },
+    4500,
+    signal,
+  );
+  if (!field || !(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) || signal.aborted) {
+    return;
+  }
+
+  const composerBox =
+    field.closest<HTMLElement>('form.ad-input, .curr-chat-input, .curr-mt-foot, .enlive-scroll .rh-panel') ??
+    field.parentElement ??
+    field;
+
+  const findStreamEl = (): HTMLElement | null => {
+    if (action.streamSelector) {
+      const explicit = Array.from(document.querySelectorAll<HTMLElement>(action.streamSelector)).find(isVisible);
+      if (explicit) return explicit;
+    }
+    const dockStream = field.closest('aside.ad')?.querySelector<HTMLElement>('.ad-stream');
+    if (dockStream && isVisible(dockStream)) return dockStream;
+    const fallbacks = ['#curr-chat-scroll', '#curr-tutor-body', '.enlive-dock-col .ad-stream', 'aside.ad .ad-stream'];
+    for (const sel of fallbacks) {
+      const hit = document.querySelector<HTMLElement>(sel);
+      if (hit && isVisible(hit)) return hit;
+    }
+    return null;
+  };
+
+  const streamEl = findStreamEl();
+  const uComp = getUnscaledRect(composerBox);
+  let sharedColumn = false;
+  let focusBox: CameraFocusRect = uComp;
+
+  if (streamEl) {
+    const uStream = getUnscaledRect(streamEl);
+    const overlapLeft = Math.max(uComp.left, uStream.left);
+    const overlapRight = Math.min(uComp.left + uComp.width, uStream.left + uStream.width);
+    const overlapRatio = (overlapRight - overlapLeft) / Math.max(1, Math.min(uComp.width, uStream.width));
+    const verticalGap = uComp.top - (uStream.top + uStream.height);
+    if (overlapRatio > 0.45 && verticalGap < 150 && uComp.top >= uStream.top) {
+      sharedColumn = true;
+      const desiredBottom = uComp.top + uComp.height;
+      const desiredTop = Math.max(uStream.top, desiredBottom - Math.min(400, desiredBottom - uStream.top));
+      focusBox = {
+        left: Math.min(uComp.left, uStream.left),
+        top: desiredTop,
+        width: Math.max(uComp.left + uComp.width, uStream.left + uStream.width) - Math.min(uComp.left, uStream.left),
+        height: desiredBottom - desiredTop,
+      };
+    }
+  }
+
+  let myCamGen = applyCameraFocusOnUnscaledRect(focusBox, {
+    scale: action.zoomScale ?? 1.24,
+    dim: 0.48,
+    label: action.goalBadge ?? 'GOAL // OPERATOR INPUT',
+  });
+
+  let cleanupEnterFx: (() => void) | null = null;
+  try {
+    // Allow camera lens glide to begin framing before typing starts
+    if (!(await sleep(240, signal))) return;
+    if (signal.aborted || !field.isConnected) return;
+
+    // 2. Smooth human typing into composer (native setter + input event, ZERO paid submits)
+    const chars = Array.from(action.userText);
+    const totalTypeMs = Math.max(550, action.typeDurationMs ?? 1650);
+    const stepMs = Math.max(20, Math.floor(totalTypeMs / Math.max(1, chars.length)));
+    field.focus({ preventScroll: true });
+    setNativeFieldValue(field, '');
+
+    let acc = '';
+    for (let i = 0; i < chars.length; i++) {
+      if (signal.aborted || !field.isConnected) return;
+      acc += chars[i];
+      setNativeFieldValue(field, acc);
+      if (i % 2 === 0 || stepMs >= 52) {
+        audio.sfxKey();
+      }
+      if (!(await sleep(stepMs, signal))) return;
+    }
+
+    if (!(await sleep(110, signal))) return;
+    if (signal.aborted || !field.isConnected) return;
+
+    // 3. Flash `↵ ENTER · SENT` keycap pill + click ripple + `audio.sfxEnter()`, clear input
+    const sendBtn =
+      composerBox.querySelector<HTMLElement>(
+        'button[type="submit"], button.curr-send, button.curr-mt-send, button.is-accent, button.is-solid',
+      ) ?? field;
+    cleanupEnterFx = flashEnterKeycapAndRipple(sendBtn);
+    audio.sfxEnter();
+    setNativeFieldValue(field, '');
+
+    // Immediately append ephemeral User + Instant AI Reply bubbles (180ms reveal!)
+    const liveStream = streamEl?.isConnected ? streamEl : findStreamEl();
+    if (liveStream) {
+      if (!sharedColumn) {
+        const uStream = getUnscaledRect(liveStream);
+        const tailH = Math.min(340, uStream.height);
+        myCamGen = applyCameraFocusOnUnscaledRect(
+          {
+            left: uStream.left,
+            top: uStream.top + Math.max(0, uStream.height - tailH),
+            width: uStream.width,
+            height: tailH,
+          },
+          {
+            scale: Math.min(1.22, action.zoomScale ?? 1.22),
+            dim: 0.48,
+            label: `${action.aiSenderLabel ?? 'AI'} // LIVE REPLY`,
+          },
+        );
+      }
+
+      appendEphemeralChatBubble(liveStream, {
+        kind: 'user',
+        senderLabel: 'OPERATOR',
+        tagLabel: '↵ ENTER',
+        text: action.userText,
+      });
+
+      if (!(await sleep(180, signal))) return;
+      if (signal.aborted) return;
+
+      if (liveStream.isConnected) {
+        appendEphemeralChatBubble(liveStream, {
+          kind: 'ai',
+          senderLabel: action.aiSenderLabel ?? 'REINLAB AI',
+          tagLabel: 'LIVE ACK',
+          text: action.aiReplyText,
+        });
+        audio.sfxClick();
+      }
+    }
+
+    // 4. Hold ~900ms so the viewer unmistakably reads the reply
+    const replyHoldMs = (action.reactionHoldMs ?? 1400) < 900 ? 840 : 920;
+    if (!(await sleep(replyHoldMs, signal))) return;
+    if (signal.aborted) return;
+
+    // 5. Smoothly pull camera lens back to `scale = 1` and spotlight `reactionSelector`
+    if (action.reactionSelector) {
+      const reactEl = await waitForElement(
+        () => {
+          const all = Array.from(document.querySelectorAll<HTMLElement>(action.reactionSelector!));
+          const vis = all.filter(isVisible);
+          return vis.find(isInViewport) ?? vis[0] ?? null;
+        },
+        1800,
+        signal,
+      );
+      if (reactEl && !signal.aborted) {
+        if (!isInViewport(reactEl)) {
+          reactEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          if (!(await sleep(140, signal))) return;
+        }
+        if (reactEl.isConnected && !signal.aborted) {
+          myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(reactEl), {
+            scale: 1,
+            dim: 0.42,
+            label: action.reactionLabel ?? 'LIVE RESPONSE',
+          });
+          audio.sfxExtract();
+          const holdMs = Math.max(600, action.reactionHoldMs ?? 1500);
+          if (await sleep(holdMs, signal)) {
+            if (myCamGen === cameraFocusGen && !signal.aborted) {
+              resetCameraFocus();
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    if (myCamGen === cameraFocusGen && !signal.aborted) {
+      resetCameraFocus();
+    }
+  } finally {
+    if (signal.aborted) {
+      cleanupEnterFx?.();
+      if (field.isConnected) setNativeFieldValue(field, '');
+      resetCameraFocus();
+    }
+  }
+}
+
+/**
+ * ENGR `03 落地` Post-Dispatch Task Flow (`engr-build-flow`):
+ * Demonstrates how `TSK-231` flows after `02 拍板` through a sleek ephemeral
+ * 4-stage Task Lifecycle Progression Ribbon while stepping through the real
+ * right/bottom inspector tabs (`阶段轨迹` -> `Git Diff` -> `执行日志`) and spotlighting `04 验收 →`.
+ */
+async function performEngrBuildFlow(
+  action: Extract<TourCueAction, { type: 'engr-build-flow' }>,
+  audio: TourAudioEngine,
+  signal: AbortSignal,
+): Promise<void> {
+  const ids = await loadShowcaseIds();
+  if (signal.aborted) return;
+  const targetTaskId = action.taskId || ids?.engrTaskId || 'TSK-231';
+
+  const board = await waitForElement(
+    () => {
+      const el = document.querySelector<HTMLElement>('.enlive-board');
+      return el && isVisible(el) ? el : null;
+    },
+    4500,
+    signal,
+  );
+  if (!board || signal.aborted) return;
+
+  // Ensure target task card (`TSK-231`) is selected so bottom inspector loads its real trace/diff/logs
+  const findTaskCard = (): HTMLElement | null => {
+    const cards = Array.from(board.querySelectorAll<HTMLElement>('article.enlive-card')).filter(isVisible);
+    return cards.find((c) => (c.textContent ?? '').includes(targetTaskId)) ?? cards[0] ?? null;
+  };
+  const taskCard = await waitForElement(findTaskCard, 2500, signal);
+  if (taskCard && taskCard.dataset.active !== 'true' && !signal.aborted) {
+    taskCard.click();
+    if (!(await sleep(180, signal))) return;
+  }
+
+  // Mount sleek ephemeral Task Lifecycle Progression Ribbon directly above `.enlive-board`
+  const STAGES = [
+    { code: '01 DISPATCHED · 已派发', pct: 25 },
+    { code: '02 RUNNING · DSH 隔离分支改码', pct: 52 },
+    { code: '03 BUILD PASS · 自检通过', pct: 78 },
+    { code: '04 READY · 推测试服待验收', pct: 100 },
+  ] as const;
+
+  const ribbon = document.createElement('div');
+  ribbon.className = 'tour-task-flow-ribbon';
+  ribbon.setAttribute('data-tour-ephemeral', 'true');
+  ribbon.setAttribute('data-tour-build-ribbon', 'true');
+
+  const head = document.createElement('div');
+  head.className = 'ttf-head';
+  const headLeft = document.createElement('span');
+  headLeft.className = 'ttf-head-left';
+  const dot = document.createElement('i');
+  dot.setAttribute('aria-hidden', 'true');
+  headLeft.appendChild(dot);
+  headLeft.appendChild(document.createTextNode('BLUEPRINT POST-DISPATCH LIFECYCLE // 任务流转'));
+  const headTask = document.createElement('span');
+  headTask.className = 'ttf-head-task';
+  headTask.textContent = `${targetTaskId} // ${ids?.engrChangeId || 'CHG-013'} · 7ac11f23 (3 Vue files +70/-11)`;
+  head.appendChild(headLeft);
+  head.appendChild(headTask);
+
+  const track = document.createElement('div');
+  track.className = 'ttf-track';
+  const fill = document.createElement('div');
+  fill.className = 'ttf-track-fill';
+  track.appendChild(fill);
+
+  const stepsWrap = document.createElement('div');
+  stepsWrap.className = 'ttf-steps';
+  const stepEls: HTMLElement[] = STAGES.map((st, idx) => {
+    const item = document.createElement('div');
+    item.className = 'ttf-step';
+    item.dataset.stageIdx = String(idx);
+    const sdot = document.createElement('i');
+    sdot.className = 'ttf-step-dot';
+    sdot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = st.code;
+    item.appendChild(sdot);
+    item.appendChild(txt);
+    stepsWrap.appendChild(item);
+    return item;
+  });
+
+  ribbon.appendChild(head);
+  ribbon.appendChild(track);
+  ribbon.appendChild(stepsWrap);
+
+  const setStage = (activeIdx: number) => {
+    ribbon.dataset.activeStage = String(activeIdx);
+    fill.style.width = `${STAGES[activeIdx]?.pct ?? 100}%`;
+    stepEls.forEach((el, i) => {
+      el.dataset.state = i < activeIdx ? 'done' : i === activeIdx ? 'active' : 'pending';
+    });
+  };
+  setStage(0);
+
+  board.parentElement?.insertBefore(ribbon, board);
+
+  const totalMs = Math.max(4200, action.durationMs ?? 7600);
+  const stepBudget = Math.floor(totalMs / 4);
+
+  const clickInspectorTab = (label: string): HTMLElement | null => {
+    const inspector = board.nextElementSibling instanceof HTMLElement ? board.nextElementSibling : board.parentElement;
+    const btns = Array.from((inspector ?? document).querySelectorAll<HTMLElement>('.enlive-bar-right > button'));
+    const hit = btns.find((b) => isInteractive(b) && (b.textContent ?? '').trim() === label) ?? null;
+    if (hit) hit.click();
+    return hit;
+  };
+
+  const getInspectorScroll = (): HTMLElement | null => {
+    const inspector = board.nextElementSibling instanceof HTMLElement ? board.nextElementSibling : board.parentElement;
+    const el = (inspector ?? document).querySelector<HTMLElement>('.enlive-scroll');
+    return el && isVisible(el) ? el : null;
+  };
+
+  let myCamGen = 0;
+  try {
+    // Stage 01: Dispatched -> Spotlight 3-lane Kanban (`执行中 / 阻塞 / 待验收`)
+    myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(board), {
+      scale: 1,
+      dim: 0.42,
+      label: action.beaconLabel ?? '01 DISPATCHED · 3-LANE KANBAN',
+    });
+    audio.sfxClick();
+    if (!(await sleep(Math.round(stepBudget * 0.9), signal))) return;
+
+    // Stage 02: Running -> Click `阶段轨迹` & spotlight real milestones
+    setStage(1);
+    const traceBtn = clickInspectorTab('阶段轨迹');
+    if (traceBtn) pulseTourBeacon(traceBtn, '阶段轨迹 · 3 MILESTONES', 900);
+    audio.sfxClick();
+    if (!(await sleep(160, signal))) return;
+    const tracePane = getInspectorScroll();
+    if (tracePane && !signal.aborted) {
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(tracePane), {
+        scale: 1.14,
+        dim: 0.44,
+        label: '02 RUNNING · 阶段轨迹 (8% → 38% → 100%)',
+      });
+    }
+    if (!(await sleep(Math.max(700, Math.round(stepBudget * 0.95) - 160), signal))) return;
+
+    // Stage 03: Build Pass -> Click `Git Diff` (brief inspect) then rich dwell on `执行日志` (8 real lifecycle steps!)
+    setStage(2);
+    const diffBtn = clickInspectorTab('Git Diff');
+    if (diffBtn) pulseTourBeacon(diffBtn, 'GIT DIFF · 7ac11f23', 800);
+    audio.sfxShutter();
+    if (!(await sleep(200, signal))) return;
+    const diffPane = getInspectorScroll();
+    if (diffPane && !signal.aborted) {
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(diffPane), {
+        scale: 1.14,
+        dim: 0.44,
+        label: '03 BUILD PASS · GIT DIFF (7ac11f23 · +70/-11)',
+      });
+    }
+    if (!(await sleep(Math.max(650, Math.round(stepBudget * 0.72) - 200), signal))) return;
+
+    // Stage 04: Ready for UAT -> Click `执行日志` (8 real lifecycle logs: plan-confirm -> dsh_code -> build_h5 -> to_test), then spotlight `04 验收 →`!
+    setStage(3);
+    const logsBtn = clickInspectorTab('执行日志');
+    if (logsBtn) pulseTourBeacon(logsBtn, '执行日志 · 8 LIFECYCLE STEPS', 950);
+    audio.sfxClick();
+    if (!(await sleep(180, signal))) return;
+    const logsPane = getInspectorScroll();
+    if (logsPane && !signal.aborted) {
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(logsPane), {
+        scale: 1.12,
+        dim: 0.44,
+        label: '04 READY · 执行日志 (dsh_code → build_h5 → to_test)',
+      });
+    }
+    if (!(await sleep(Math.max(780, Math.round(stepBudget * 0.72)), signal))) return;
+    if (signal.aborted) return;
+
+    const verifyJumpBtn =
+      findButtonByText('04 验收', '.enlive-board') ??
+      findTabByLabel('验收', '.en-tabs');
+    if (verifyJumpBtn && !signal.aborted) {
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(verifyJumpBtn), {
+        scale: 1,
+        dim: 0.42,
+        label: '04 READY · 推测试服待验收 → 04 验收',
+      });
+      pulseTourBeacon(verifyJumpBtn, '04 验收 →', 1200);
+      audio.sfxExtract();
+      await sleep(Math.max(650, Math.round(stepBudget * 0.62)), signal);
+    }
+  } finally {
+    if (signal.aborted) {
+      try { ribbon.remove(); } catch { /* ignore */ }
+      resetCameraFocus();
+    } else if (myCamGen === cameraFocusGen) {
+      resetCameraFocus();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bulletproof Cold-Browser Admin Auth & Offscreen Pre-Login (`04 验收`)
+// ---------------------------------------------------------------------------
+
+let engrPreloginInflight: Promise<boolean> | null = null;
+
+function isIframeElVisible(win: Window, el: Element | null, ignoreRectSize = false): el is HTMLElement {
+  if (!el || el.nodeType !== 1) return false;
+  try {
+    const cs = win.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.05) return false;
+    if (ignoreRectSize) return true;
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
+  } catch {
+    return false;
+  }
+}
+
+function findIframePasswordInput(doc: Document, win: Window, ignoreRectSize = false): HTMLInputElement | null {
+  const preferred = doc.querySelector<HTMLInputElement>('input.uni-input-input[type="password"]');
+  if (preferred && isIframeElVisible(win, preferred, ignoreRectSize)) return preferred;
+  const inputs = Array.from(doc.querySelectorAll<HTMLInputElement>('input[type="password"]'));
+  return inputs.find((el) => isIframeElVisible(win, el, ignoreRectSize)) ?? null;
+}
+
+function hasAdminAuthStorageToken(win: Window): boolean {
+  try {
+    const exact = win.localStorage.getItem('admin_console_session');
+    if (exact && exact.includes('accessToken')) {
+      const parsed = JSON.parse(exact) as { accessToken?: string };
+      if (typeof parsed?.accessToken === 'string' && parsed.accessToken.length > 10) return true;
+    }
+  } catch {
+    /* fall through */
+  }
+  try {
+    const keys = ['token', 'access_token', 'admin_token', 'uni_id_token', 'Authorization', 'auth_token'];
+    for (const k of keys) {
+      const v = win.localStorage.getItem(k);
+      if (v && v.length > 10 && v !== '{}' && v !== 'null' && v !== '""') return true;
+    }
+  } catch {
+    /* ignore storage access */
+  }
+  return false;
+}
+
+function hasAdminDashboardDom(doc: Document, win: Window): boolean {
+  const hash = win.location?.hash || '';
+  if (/login|signin/i.test(hash) || doc.title === '登录') return false;
+  if (doc.querySelector('input[type="password"]')) return false;
+  // Exact auth-ready DOM signals confirmed for `/t/eng2_d2fecb68/admin/`
+  if (doc.querySelector('.ac-topbar-title') && doc.querySelectorAll('.ac-nav-label').length > 0) {
+    return true;
+  }
+  const hasRealHashRoute =
+    hash.includes('/pages/workspace/index') ||
+    hash.includes('/pages/product/') ||
+    (hash.length > 6 && !/login|signin/i.test(hash));
+  if (!hasRealHashRoute) return false;
+  return (doc.body?.innerText || '').trim().length > 24 && hasAdminAuthStorageToken(win);
+}
+
+/**
+ * Waits up to `maxMs` specifically for EITHER:
+ *  (a) Vue-mounted `input[type="password"]` (login screen ready), OR
+ *  (b) Real authenticated admin dashboard DOM (NOT an empty Vue boot shell!).
+ */
+async function waitForAdminAuthState(
+  iframe: HTMLIFrameElement,
+  maxMs: number,
+  signal: AbortSignal,
+  opts?: { ignoreRectSize?: boolean },
+): Promise<
+  | { status: 'login'; doc: Document; win: Window; pwdInput: HTMLInputElement }
+  | { status: 'authenticated'; doc: Document; win: Window }
+  | { status: 'unknown'; doc: Document | null; win: Window | null }
+> {
+  const ignoreRect = Boolean(opts?.ignoreRectSize);
+  const deadline = performance.now() + maxMs;
+  let authConfirmTicks = 0;
+  let loginWithTokenTicks = 0;
+
+  while (!signal.aborted && performance.now() < deadline) {
+    try {
+      const doc = iframe.contentDocument;
+      const win = iframe.contentWindow;
+      if (doc && win && doc.body) {
+        const pwd = findIframePasswordInput(doc, win, ignoreRect);
+        if (pwd) {
+          authConfirmTicks = 0;
+          // If pre-login already saved a token, allow ~480ms for uni-app `#/` to auto-redirect to workspace before re-submitting
+          if (hasAdminAuthStorageToken(win) && loginWithTokenTicks < 3) {
+            loginWithTokenTicks++;
+          } else {
+            return { status: 'login', doc, win, pwdInput: pwd };
+          }
+        } else {
+          loginWithTokenTicks = 0;
+        }
+        const hash = win.location?.hash || '';
+        const onLoginHash = /login|signin/i.test(hash) || doc.title === '登录';
+        if (!pwd && !onLoginHash && doc.readyState === 'complete' && hasAdminDashboardDom(doc, win)) {
+          // Confirm across 2 consecutive polls (~260ms) so Vue boot redirect to `#/pages/login` never tricks us!
+          authConfirmTicks++;
+          if (authConfirmTicks >= 2 || hasAdminAuthStorageToken(win)) {
+            return { status: 'authenticated', doc, win };
+          }
+        } else {
+          authConfirmTicks = 0;
+        }
+      }
+    } catch {
+      /* ignore transient frame navigation */
+    }
+    if (!(await sleep(160, signal))) {
+      return { status: 'unknown', doc: null, win: null };
+    }
+  }
+
+  try {
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    if (doc && win) {
+      const pwd = findIframePasswordInput(doc, win, ignoreRect);
+      if (pwd) return { status: 'login', doc, win, pwdInput: pwd };
+      if (!/login|signin/i.test(win.location?.hash || '') && hasAdminDashboardDom(doc, win)) {
+        return { status: 'authenticated', doc, win };
+      }
+      return { status: 'unknown', doc, win };
+    }
+  } catch {
+    /* ignore */
+  }
+  return { status: 'unknown', doc: null, win: null };
+}
+
+/**
+ * Fetches loopback verify credentials (ZERO hardcoded secrets, ZERO console output),
+ * fills username & password via iframe prototype setter + input events, submits,
+ * and waits until `#/pages/login` disappears and authenticated admin dashboard mounts!
+ */
+async function autoLoginAdminIframe(
+  iframe: HTMLIFrameElement,
+  projectId: string,
+  signal: AbortSignal,
+  opts?: { visual?: boolean; ignoreRectSize?: boolean; audio?: TourAudioEngine },
+): Promise<boolean> {
+  const ignoreRect = Boolean(opts?.ignoreRectSize);
+  const visual = Boolean(opts?.visual);
+
+  try {
+    const credRes = await fetch(
+      `/engr-api/projects/${encodeURIComponent(projectId)}/verify/auto-login-credentials`,
+      {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      },
+    );
+    if (!credRes.ok || signal.aborted) return false;
+    const cred = (await credRes.json()) as {
+      available?: boolean;
+      username?: string;
+      password?: string;
+    };
+    if (!cred?.available || !cred.username || !cred.password) return false;
+
+    const curDoc = iframe.contentDocument;
+    const curWin = iframe.contentWindow;
+    if (!curDoc || !curWin) return false;
+
+    const curPwd = findIframePasswordInput(curDoc, curWin, ignoreRect);
+    if (!curPwd) {
+      return !/login|signin/i.test(curWin.location?.hash || '') && hasAdminDashboardDom(curDoc, curWin);
+    }
+
+    const curUser =
+      (curDoc.querySelector<HTMLInputElement>('input.uni-input-input[type="text"]') &&
+      isIframeElVisible(curWin, curDoc.querySelector('input.uni-input-input[type="text"]'), ignoreRect)
+        ? curDoc.querySelector<HTMLInputElement>('input.uni-input-input[type="text"]')
+        : null) ??
+      Array.from(
+        curDoc.querySelectorAll<HTMLInputElement>(
+          'input[type="text"], input[type="email"], input[type="tel"], input:not([type])',
+        ),
+      ).find((el) => el !== curPwd && isIframeElVisible(curWin, el, ignoreRect));
+
+    if (visual) {
+      pulseTourBeacon(iframe, 'AUTO-LOGIN · LIVE ADMIN', 1600);
+    }
+
+    if (curUser) {
+      curUser.focus();
+      if (visual && opts?.audio) {
+        const uChars = Array.from(cred.username);
+        const uStep = Math.max(24, Math.floor(380 / Math.max(1, uChars.length)));
+        let acc = '';
+        for (const ch of uChars) {
+          if (signal.aborted) return false;
+          acc += ch;
+          setIframeInputValue(curWin, curUser, acc);
+          opts.audio.sfxKey();
+          if (!(await sleep(uStep, signal))) return false;
+        }
+      } else {
+        setIframeInputValue(curWin, curUser, cred.username);
+      }
+    }
+
+    curPwd.focus();
+    setIframeInputValue(curWin, curPwd, cred.password);
+    if (!(await sleep(160, signal))) return false;
+
+    const exactSubmit = curDoc.querySelector<HTMLElement>('uni-button.login-submit');
+    const submitBtn =
+      (exactSubmit && isIframeElVisible(curWin, exactSubmit, ignoreRect) ? exactSubmit : null) ??
+      Array.from(
+        curDoc.querySelectorAll<HTMLElement>(
+          'button[type="submit"], button, uni-button, [role="button"], .uni-button',
+        ),
+      ).find(
+        (el) =>
+          isIframeElVisible(curWin, el, ignoreRect) &&
+          /登录|登入|Sign\s*in|Log\s*in|提交|进入/i.test(el.textContent || ''),
+      );
+
+    if (visual) opts?.audio?.sfxClick();
+    if (submitBtn) {
+      submitBtn.click();
+    } else {
+      const Evt = (curWin as unknown as { KeyboardEvent?: typeof KeyboardEvent }).KeyboardEvent ?? KeyboardEvent;
+      curPwd.dispatchEvent(new Evt('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+    }
+
+    // Wait up to 6.5s for login form to disappear AND `admin_console_session` + dashboard shell to mount
+    const loginDeadline = performance.now() + 6500;
+    while (!signal.aborted && performance.now() < loginDeadline) {
+      if (!(await sleep(200, signal))) return false;
+      try {
+        const d2 = iframe.contentDocument;
+        const w2 = iframe.contentWindow;
+        if (!d2 || !w2) continue;
+        const stillLogin =
+          /login|signin/i.test(w2.location?.hash || '') ||
+          d2.title === '登录' ||
+          Boolean(findIframePasswordInput(d2, w2, ignoreRect));
+        if (!stillLogin && hasAdminAuthStorageToken(w2) && hasAdminDashboardDom(d2, w2)) {
+          await sleep(220, signal);
+          return true;
+        }
+      } catch {
+        /* ignore during redirect */
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Silent offscreen same-origin pre-login (`engr-prelogin`) before `04 验收` ever opens:
+ * Mounts a hidden offscreen iframe (`920x700` at `left:-9999px; opacity:0; pointer-events:none`)
+ * to `/t/eng2_d2fecb68/admin/`, waits up to 9s specifically for EITHER authenticated admin shell
+ * (`.ac-topbar-title` + `.ac-nav-label` + `localStorage['admin_console_session']`) OR Vue-mounted
+ * `input.uni-input-input[type="password"]`, logs in silently if needed, and removes the iframe cleanly.
+ */
+async function performEngrPrelogin(
+  action: Extract<TourCueAction, { type: 'engr-prelogin' }>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!liveBackend || !isTourLiveShowcase() || typeof document === 'undefined') return false;
+  if (engrPreloginInflight) return engrPreloginInflight;
+  // Fast-path: if valid `admin_console_session` already exists in same-origin localStorage, skip redundant boot
+  if (hasAdminAuthStorageToken(window)) return true;
+
+  const task = (async () => {
+    const ids = await loadShowcaseIds();
+    if (signal.aborted) return false;
+    const projectId = ids?.engrProjectId || 'eng2_d2fecb68';
+    const surfaceId = action.surfaceId || 'admin';
+    const url = `/t/${encodeURIComponent(projectId)}/${encodeURIComponent(surfaceId)}/`;
+
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('data-tour-ephemeral', 'true');
+    iframe.setAttribute('data-tour-prelogin-frame', 'true');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.tabIndex = -1;
+    // Give full desktop dimensions offscreen so uni-app renders desktop login/workspace & rect checks succeed
+    iframe.style.cssText =
+      'width:920px;height:700px;position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;border:0;';
+    iframe.src = url;
+    document.body.appendChild(iframe);
+
+    try {
+      const authState = await waitForAdminAuthState(iframe, 9000, signal, { ignoreRectSize: false });
+      if (signal.aborted) return false;
+      if (authState.status === 'authenticated') return true;
+      if (authState.status === 'login') {
+        return await autoLoginAdminIframe(iframe, projectId, signal, {
+          visual: false,
+          ignoreRectSize: false,
+        });
+      }
+      return false;
+    } finally {
+      try {
+        iframe.remove();
+      } catch {
+        /* ignore */
+      }
+    }
+  })().finally(() => {
+    engrPreloginInflight = null;
+  });
+
+  engrPreloginInflight = task;
+  return task;
 }
 
 function findButtonByText(text: string, scope?: string): HTMLElement | null {
@@ -935,7 +1909,9 @@ async function performCurrCompanionDemo(
   signal: AbortSignal,
 ): Promise<void> {
   const startedAt = performance.now();
-  const HARD_BUDGET_MS = 10800; // Act 04: 38.6s -> 50.6s (12.0s window; finish >= 1.2s early!)
+  const hasPrompt = Boolean(action.promptText && action.promptText.trim().length > 0);
+  // v5 Act 04: `42.8s -> 50.8s` (8.0s window after `simulate-chat-turn`; finish >= 0.6s early!)
+  const HARD_BUDGET_MS = hasPrompt ? 10400 : 7400;
   const remaining = () => Math.max(0, HARD_BUDGET_MS - (performance.now() - startedAt));
   const closeActivePanel = () => {
     const closeBtn = document.querySelector<HTMLElement>('section.curr-wb-panel .curr-wb-close');
@@ -943,15 +1919,17 @@ async function performCurrCompanionDemo(
   };
 
   try {
-    // 1. Simulated human typing into Companion Tutor (NEVER submit)
-    await performTypeInput(
-      '#curr-tutor-ta',
-      action.promptText,
-      { durationMs: Math.min(1150, action.typeDurationMs ?? 1150), beaconLabel: '伴学助手 · COMPANION' },
-      audio,
-      signal,
-    );
-    if (signal.aborted) return;
+    // 1. Simulated human typing into Companion Tutor (skip when preceded by `simulate-chat-turn` with empty promptText)
+    if (hasPrompt) {
+      await performTypeInput(
+        '#curr-tutor-ta',
+        action.promptText,
+        { durationMs: Math.min(1150, action.typeDurationMs ?? 1150), beaconLabel: '伴学助手 · COMPANION' },
+        audio,
+        signal,
+      );
+      if (signal.aborted) return;
+    }
 
     // 2. Pre-staged Whiteboard (`打开板书 ↗` -> `▶ 重放板书` live strokes -> `⚡ 立即画完` full diagram -> close)
     const wbBtn = await waitForElement(
@@ -1477,100 +2455,150 @@ async function performEngrPlanDemo(
     }
   }
 
-  // 2. Non-destructive simulated typing into composer (NEVER submit)
+  // 2. Cinema Camera zoom onto composer + non-destructive simulated typing (NEVER submit)
   const composeMs = action.composeMs ?? 3600;
-  const typeMs = Math.max(1200, Math.round(composeMs * 0.52));
-  await performTypeInput(
-    'textarea.enlive-textarea',
-    action.draftText,
-    { durationMs: typeMs, beaconLabel: '02 拍板 · BUG REPORT' },
-    audio,
-    signal,
-  );
-  if (signal.aborted) return;
+  const typeMs = Math.max(1200, Math.round(composeMs * 0.48));
+  let myCamGen = 0;
+  const composerPanel = document.querySelector<HTMLElement>('.enlive-scroll .rh-panel');
+  if (composerPanel && isVisible(composerPanel)) {
+    myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(composerPanel), {
+      scale: 1.15,
+      dim: 0.46,
+      label: 'GOAL // 02 拍板描述缺陷并贴截图',
+    });
+  }
 
-  // 3. Visually attach local screenshot preview into EngrPlanFace file input (pure client-side FileReader; NO POST)
-  if (action.previewAssetUrl) {
-    try {
-      const res = await fetch(action.previewAssetUrl, { cache: 'force-cache' });
-      if (res.ok && !signal.aborted) {
-        const blob = await res.blob();
-        const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="image/*"]');
-        if (fileInput && typeof DataTransfer !== 'undefined') {
-          const fileName = action.previewAssetUrl.split('/').pop() || 'screenshot.png';
-          const file = new File([blob], fileName, { type: blob.type || 'image/png' });
-          const dt = new DataTransfer();
-          dt.items.add(file);
-          fileInput.files = dt.files;
-          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-          audio.sfxExtract();
-          const thumb = await waitForElement(
-            () => {
-              const img = document.querySelector<HTMLElement>('.enlive-scroll img');
-              return img && isVisible(img) ? img : null;
-            },
-            1500,
-            signal,
-          );
-          if (thumb && !signal.aborted) {
-            pulseTourBeacon(thumb, 'SCREENSHOT ATTACHED · READ_IMAGE', 1500);
+  try {
+    await performTypeInput(
+      'textarea.enlive-textarea',
+      action.draftText,
+      { durationMs: typeMs, beaconLabel: '02 拍板 · BUG REPORT' },
+      audio,
+      signal,
+    );
+    if (signal.aborted) return;
+
+    // 3. Visually attach local screenshot preview into EngrPlanFace file input (pure client-side FileReader; NO POST)
+    if (action.previewAssetUrl) {
+      try {
+        const res = await fetch(action.previewAssetUrl, { cache: 'force-cache' });
+        if (res.ok && !signal.aborted) {
+          const blob = await res.blob();
+          const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="image/*"]');
+          if (fileInput && typeof DataTransfer !== 'undefined') {
+            const fileName = action.previewAssetUrl.split('/').pop() || 'screenshot.png';
+            const file = new File([blob], fileName, { type: blob.type || 'image/png' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+            audio.sfxExtract();
+            const thumb = await waitForElement(
+              () => {
+                const img = document.querySelector<HTMLElement>('.enlive-scroll img');
+                return img && isVisible(img) ? img : null;
+              },
+              1500,
+              signal,
+            );
+            if (thumb && !signal.aborted) {
+              pulseTourBeacon(thumb, 'SCREENSHOT ATTACHED · READ_IMAGE', 1200);
+            }
+            if (!(await sleep(Math.max(700, composeMs - typeMs - 450), signal))) return;
           }
-          if (!(await sleep(Math.max(900, composeMs - typeMs), signal))) return;
         }
+      } catch {
+        /* continue cleanly to real CHG-013 */
       }
-    } catch {
-      /* continue cleanly to real CHG-013 */
     }
-  }
 
-  // 4. Switch selector to real `CHG-013` revealing real screenshot, 3-col brief, and right-side `DSH 主控`
-  const selectEl = await waitForElement(
-    () => {
-      const sel = document.querySelector<HTMLSelectElement>('.enlive-bar select.en-live-tool-select');
-      return sel && isVisible(sel) ? sel : null;
-    },
-    2600,
-    signal,
-  );
-  if (selectEl && selectEl instanceof HTMLSelectElement && !signal.aborted) {
-    const hasOpt = Array.from(selectEl.options).some((o) => o.value === targetChangeId);
-    const chosen = hasOpt
-      ? targetChangeId
-      : Array.from(selectEl.options).find((o) => o.value && o.value !== '__new__')?.value;
-    if (chosen) {
-      pulseTourBeacon(selectEl, `SELECT ${chosen}`, 900);
-      audio.sfxShutter();
-      setNativeSelectValue(selectEl, chosen);
-      if (!(await sleep(420, signal))) return;
+    // Flash `↵ ENTER · SENT` over `投入拍板 →` (ZERO actual POST /changes!) before opening real CHG-013
+    const fakeSubmitAnchor = findButtonByText('投入拍板', '.enlive-scroll') ?? document.querySelector<HTMLElement>('textarea.enlive-textarea');
+    if (fakeSubmitAnchor && !signal.aborted) {
+      flashEnterKeycapAndRipple(fakeSubmitAnchor);
+      audio.sfxEnter();
+      if (!(await sleep(340, signal))) return;
     }
-  }
 
-  // Spotlight real CHG-013 card + right-side DSH Master transcript
-  const inspectMs = action.inspectChangeMs ?? 4200;
-  const halfMs = Math.max(1200, Math.floor(inspectMs / 2));
+    // Pull lens smoothly back to 1.0x before inspecting real CHG-013 & DSH Master
+    if (myCamGen === cameraFocusGen) {
+      resetCameraFocus();
+    }
 
-  const chgPanel = document.querySelector<HTMLElement>('.enlive-scroll .rh-panel');
-  if (chgPanel && isVisible(chgPanel) && !signal.aborted) {
-    pulseTourBeacon(chgPanel, `${targetChangeId} · REAL SPEC & SCREENSHOT`, halfMs);
-    if (!(await sleep(halfMs, signal))) return;
-  }
+    // 4. Switch selector to real `CHG-013` revealing real screenshot, 3-col brief, and right-side `DSH 主控`
+    const selectEl = await waitForElement(
+      () => {
+        const sel = document.querySelector<HTMLSelectElement>('.enlive-bar select.en-live-tool-select');
+        return sel && isVisible(sel) ? sel : null;
+      },
+      2600,
+      signal,
+    );
+    if (selectEl && selectEl instanceof HTMLSelectElement && !signal.aborted) {
+      const hasOpt = Array.from(selectEl.options).some((o) => o.value === targetChangeId);
+      const chosen = hasOpt
+        ? targetChangeId
+        : Array.from(selectEl.options).find((o) => o.value && o.value !== '__new__')?.value;
+      if (chosen) {
+        pulseTourBeacon(selectEl, `SELECT ${chosen}`, 900);
+        audio.sfxShutter();
+        setNativeSelectValue(selectEl, chosen);
+        if (!(await sleep(360, signal))) return;
+      }
+    }
 
-  const dshDock = document.querySelector<HTMLElement>('.enlive-dock-col, aside.ad');
-  if (dshDock && isVisible(dshDock) && !signal.aborted) {
-    pulseTourBeacon(dshDock, action.beaconLabel ?? 'DSH 主控 · 25-TURN TRANSCRIPT', halfMs);
-    await sleep(halfMs, signal);
+    // Spotlight real CHG-013 card + right-side DSH Master transcript
+    const inspectMs = action.inspectChangeMs ?? 4200;
+    const halfMs = Math.max(1100, Math.floor(inspectMs / 2));
+
+    const chgPanel = document.querySelector<HTMLElement>('.enlive-scroll .rh-panel');
+    if (chgPanel && isVisible(chgPanel) && !signal.aborted) {
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(chgPanel), {
+        scale: 1,
+        dim: 0.4,
+        label: `${targetChangeId} · REAL SPEC & SCREENSHOT`,
+      });
+      if (!(await sleep(halfMs, signal))) return;
+    }
+
+    const dshDock = document.querySelector<HTMLElement>('.enlive-dock-col, aside.ad');
+    if (dshDock && isVisible(dshDock) && !signal.aborted) {
+      const dshStream = dshDock.querySelector<HTMLElement>('.ad-stream');
+      if (dshStream && isVisible(dshStream)) {
+        appendEphemeralChatBubble(dshStream, {
+          kind: 'ai',
+          senderLabel: 'DSH 主控',
+          tagLabel: targetChangeId,
+          text: `已读图并定位 ${targetChangeId} 根因，派发 TSK-231 进入 03 落地隔离分支改码与自检。`,
+        });
+      }
+      myCamGen = applyCameraFocusOnUnscaledRect(getUnscaledRect(dshDock), {
+        scale: 1,
+        dim: 0.4,
+        label: action.beaconLabel ?? 'DSH 主控 · DECISION & DISPATCH',
+      });
+      audio.sfxExtract();
+      await sleep(halfMs, signal);
+    }
+  } finally {
+    if (myCamGen === cameraFocusGen || signal.aborted) {
+      resetCameraFocus();
+    }
   }
 }
 
 /**
- * ENGR `04 验收` live visible automated browser test:
- * 1. Ensures target surface (`admin`) & waits for live same-origin `/t/eng2_d2fecb68/admin/` iframe.
- * 2. Expands staged natural-language card (`TC-TOUR-01` / `engrVerifyCardId`).
- * 3. If iframe is on `#/pages/login/index`, invokes existing loopback endpoint
- *    `POST /engr-api/projects/eng2_d2fecb68/verify/auto-login-credentials` (zero secrets in code,
- *    zero logging!) and visually signs into the live admin console.
- * 4. Clicks `↻ 回放` (`replayTraceOnIframe`) so `#rh-takeover-layer` visibly runs spotlight, cursor,
- *    click ripples, HUD thought readout, real `/engr-api/live-traffic`, and seals green `通过` badge!
+ * Hardened ENGR `04 验收` live visible automated browser test:
+ * 1. Awaits any in-flight offscreen `engr-prelogin` so auth token is already ready.
+ * 2. Ensures target surface (`admin`) & waits for live same-origin `/t/eng2_d2fecb68/admin/` iframe.
+ * 3. Expands staged natural-language card (`TC-TOUR-01` / `engrVerifyCardId`).
+ * 4. Waits up to 6.5s specifically for EITHER real authenticated admin shell DOM OR Vue-mounted
+ *    `input[type="password"]` (NEVER returning early on an empty Vue shell!). If unauthenticated
+ *    (e.g. cold browser direct jump to Act 07), auto-logs in via existing loopback endpoint
+ *    `POST /engr-api/projects/eng2_d2fecb68/verify/auto-login-credentials` and confirms login
+ *    screen is completely GONE!
+ * 5. Triggers `↻ 回放` (`replayTraceOnIframe`) so `#rh-takeover-layer` visibly drives the live
+ *    logged-in interactive/editing page with spotlight, cursor, live traffic, and green `通过` badge!
  */
 async function performEngrVerifyRun(
   action: Extract<TourCueAction, { type: 'engr-verify-run' }>,
@@ -1581,6 +2609,12 @@ async function performEngrVerifyRun(
   if (signal.aborted) return;
   const projectId = ids?.engrProjectId || 'eng2_d2fecb68';
   const targetCardId = action.cardId || ids?.engrVerifyCardId || 'TC-TOUR-01';
+
+  // If background `engr-prelogin` is still finishing, wait briefly so iframe inherits fresh auth token!
+  if (engrPreloginInflight) {
+    await Promise.race([engrPreloginInflight, sleep(4500, signal)]);
+    if (signal.aborted) return;
+  }
 
   // Close test-env init modal if unexpectedly open
   const modalClose = document.querySelector<HTMLElement>('.enlive-modal-backdrop .enlive-modal-head button');
@@ -1598,7 +2632,7 @@ async function performEngrVerifyRun(
     }
   }
 
-  // Wait for live iframe element & loaded same-origin document
+  // Wait for live iframe element
   const iframe = await waitForElement(
     () => {
       const el = document.querySelector<HTMLIFrameElement>('iframe.enlive-verify-iframe');
@@ -1608,30 +2642,6 @@ async function performEngrVerifyRun(
     signal,
   );
   if (!iframe || !(iframe instanceof HTMLIFrameElement) || signal.aborted) return;
-
-  const waitIframeReady = async (maxMs: number): Promise<{ doc: Document; win: Window } | null> => {
-    const deadline = performance.now() + maxMs;
-    while (!signal.aborted && performance.now() < deadline) {
-      try {
-        const doc = iframe.contentDocument;
-        const win = iframe.contentWindow;
-        if (doc && win && doc.readyState === 'complete' && doc.body && (doc.body.innerText || '').trim().length > 2) {
-          return { doc, win };
-        }
-      } catch {
-        /* ignore while loading */
-      }
-      if (!(await sleep(160, signal))) return null;
-    }
-    try {
-      if (iframe.contentDocument && iframe.contentWindow) {
-        return { doc: iframe.contentDocument, win: iframe.contentWindow };
-      }
-    } catch {
-      /* ignore */
-    }
-    return null;
-  };
 
   // Find & expand the staged natural-language card on the right while iframe settles
   const findTargetCard = (): HTMLElement | null => {
@@ -1654,112 +2664,35 @@ async function performEngrVerifyRun(
     audio.sfxClick();
   }
 
-  const ready = await waitIframeReady(6000);
+  // Bulletproof cold-browser check: wait up to 6.5s specifically for EITHER authenticated admin shell OR Vue password input!
+  const authState = await waitForAdminAuthState(iframe, 6500, signal);
   if (signal.aborted) return;
 
-  // Live Admin Auto-Login using existing loopback endpoint (zero hardcoded secrets, zero console output)
-  if (action.autoLogin !== false && ready) {
-    try {
-      const { doc, win } = ready;
-      const isVisibleInIframe = (el: Element | null): el is HTMLElement => {
-        if (!el || el.nodeType !== 1) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width <= 4 || r.height <= 4) return false;
-        const cs = win.getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05;
-      };
-      const pwdInput = Array.from(doc.querySelectorAll('input[type="password"]')).find(isVisibleInIframe) as
-        | HTMLInputElement
-        | undefined;
-      const onLoginHash = /login|signin/i.test(win.location?.hash || '');
-
-      if (pwdInput || onLoginHash) {
-        const credRes = await fetch(
-          `/engr-api/projects/${encodeURIComponent(projectId)}/verify/auto-login-credentials`,
-          {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json' },
-            body: '{}',
-          },
-        );
-        if (credRes.ok && !signal.aborted) {
-          const cred = (await credRes.json()) as {
-            available?: boolean;
-            username?: string;
-            password?: string;
-          };
-          if (cred?.available && cred.username && cred.password) {
-            const curDoc = iframe.contentDocument ?? doc;
-            const curWin = iframe.contentWindow ?? win;
-            const curPwd = Array.from(curDoc.querySelectorAll('input[type="password"]')).find(isVisibleInIframe) as
-              | HTMLInputElement
-              | undefined;
-            const curUser = Array.from(
-              curDoc.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"], input:not([type])'),
-            ).find((el) => el !== curPwd && isVisibleInIframe(el)) as HTMLInputElement | undefined;
-
-            if (curPwd) {
-              pulseTourBeacon(iframe, 'AUTO-LOGIN · LIVE ADMIN', 1600);
-              if (curUser) {
-                curUser.focus();
-                // Visually type username cleanly (masked password filled silently)
-                const uChars = Array.from(cred.username);
-                const uStep = Math.max(25, Math.floor(420 / Math.max(1, uChars.length)));
-                let acc = '';
-                for (const ch of uChars) {
-                  if (signal.aborted) return;
-                  acc += ch;
-                  setIframeInputValue(curWin, curUser, acc);
-                  audio.sfxKey();
-                  if (!(await sleep(uStep, signal))) return;
-                }
-              }
-              curPwd.focus();
-              setIframeInputValue(curWin, curPwd, cred.password);
-              if (!(await sleep(160, signal))) return;
-
-              const submitBtn = Array.from(
-                curDoc.querySelectorAll<HTMLElement>('button[type="submit"], button, uni-button, [role="button"], .uni-button'),
-              ).find((el) => isVisibleInIframe(el) && /登录|登入|Sign\s*in|Log\s*in|提交|进入/i.test(el.textContent || ''));
-
-              audio.sfxClick();
-              if (submitBtn) {
-                submitBtn.click();
-              } else {
-                const Evt = (curWin as unknown as { KeyboardEvent?: typeof KeyboardEvent }).KeyboardEvent ?? KeyboardEvent;
-                curPwd.dispatchEvent(new Evt('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-              }
-
-              // Wait up to 4.5s for live admin dashboard to mount post-login
-              const loginDeadline = performance.now() + 4500;
-              while (!signal.aborted && performance.now() < loginDeadline) {
-                if (!(await sleep(220, signal))) return;
-                try {
-                  const d2 = iframe.contentDocument;
-                  const w2 = iframe.contentWindow;
-                  const stillLogin =
-                    /login|signin/i.test(w2?.location?.hash || '') ||
-                    Array.from(d2?.querySelectorAll('input[type="password"]') ?? []).some(isVisibleInIframe);
-                  if (!stillLogin && (d2?.body?.innerText || '').trim().length > 20) {
-                    break;
-                  }
-                } catch {
-                  /* ignore during route transition */
-                }
-              }
-              await sleep(260, signal);
-            }
-          }
-        }
+  if (action.autoLogin !== false && authState.status !== 'authenticated') {
+    const loggedInOk = await autoLoginAdminIframe(iframe, projectId, signal, {
+      visual: true,
+      audio,
+    });
+    if (signal.aborted) return;
+    if (!loggedInOk) {
+      // One more quick settle check in case Vue mounted login form slightly after initial poll
+      const retryState = await waitForAdminAuthState(iframe, 2800, signal);
+      if (signal.aborted) return;
+      if (retryState.status === 'login') {
+        await autoLoginAdminIframe(iframe, projectId, signal, { visual: true, audio });
       }
-    } catch {
-      /* continue cleanly to trace replay */
     }
   }
 
   if (signal.aborted) return;
+
+  // Confirm login screen is GONE before triggering trace replay
+  const finalCheck = await waitForAdminAuthState(iframe, 2400, signal);
+  if (signal.aborted) return;
+  if (finalCheck.status === 'login' && action.autoLogin !== false) {
+    await autoLoginAdminIframe(iframe, projectId, signal, { visual: true, audio });
+    if (signal.aborted) return;
+  }
 
   // Trigger `↻ 回放` on the active test card so `replayTraceOnIframe` visibly executes with `#rh-takeover-layer`
   const activeCard = findTargetCard();
@@ -1831,6 +2764,7 @@ export function TourDirector() {
       audioRef.current = new TourAudioEngine({
         bgmUrl: TOUR_BGM_URL,
         muted: getTourState().muted,
+        lang: getTourState().lang,
       });
     }
     return audioRef.current;
@@ -1848,20 +2782,44 @@ export function TourDirector() {
     return () => {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
+      clearCameraFocusSafe();
+      cleanupTourEphemeralDom();
       audioRef.current?.dispose();
       audioRef.current = null;
     };
   }, []);
 
-  // Preload BGM + VO assets + showcase-ids.json when entering gate or playing
+  // Preload BGM + active language VO assets + showcase-ids.json when entering gate or playing
   useEffect(() => {
     if (state.phase === 'gate' || state.phase === 'playing') {
-      void getAudio().preload([...TOUR_ALL_VO_URLS]);
+      const audio = getAudio();
+      audio.setLang(state.lang, TOUR_ALL_VO_URLS_BY_LANG[state.lang]);
+      void audio.preload(TOUR_ALL_VO_URLS_BY_LANG[state.lang]);
       if (isTourLiveShowcase()) {
         void loadShowcaseIds();
       }
     }
   }, [state.phase]);
+
+  // Hot-switch Dual-Language (`EN | 日語`) seamlessly mid-playback without losing BGM position!
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      // TourAudioEngine.setLang() preloads target pack AND hot-swaps any playing VO at exact live offset!
+      audio.setLang(state.lang, TOUR_ALL_VO_URLS_BY_LANG[state.lang]);
+    }
+
+    if (state.phase !== 'playing' && state.phase !== 'paused') return;
+
+    // Immediately swap active subtitle secondary line (`EN` <-> `日本語`)
+    const curT = audio ? audio.getCurrentTime() : getTourState().elapsedSec;
+    const { act, localSec } = getActAtTime(curT);
+    const sub = getSubtitleAtTime(act, localSec);
+    lastSubKeyRef.current = sub ? `${state.lang}|${sub.en}|${sub.ja}|${sub.zh}|${sub.voice ?? ''}` : '';
+    patchTourState({
+      subtitle: sub ? { en: sub.en, ja: sub.ja, zh: sub.zh, voice: sub.voice } : null,
+    });
+  }, [state.lang]);
 
   // Keep audio engine mute state synced
   useEffect(() => {
@@ -1905,6 +2863,7 @@ export function TourDirector() {
       if (!kind) return;
       if (kind === 'click') audio.sfxClick();
       else if (kind === 'key') audio.sfxKey();
+      else if (kind === 'enter') audio.sfxEnter();
       else if (kind === 'shutter') audio.sfxShutter();
       else if (kind === 'extract') audio.sfxExtract();
       else if (kind === 'transit') audio.sfxTransit();
@@ -1917,7 +2876,30 @@ export function TourDirector() {
 
     try {
       switch (action.type) {
+        case 'camera-focus': {
+          await performCameraFocus(action, signal);
+          return;
+        }
+
+        case 'simulate-chat-turn': {
+          await performSimulateChatTurn(action, audio, signal);
+          return;
+        }
+
+        case 'engr-prelogin': {
+          void performEngrPrelogin(action, signal);
+          return;
+        }
+
+        case 'engr-build-flow': {
+          await performEngrBuildFlow(action, audio, signal);
+          return;
+        }
+
         case 'lockdown': {
+          if (action.stage !== 'none') {
+            clearCameraFocusSafe();
+          }
           if (action.stage === 'probing') {
             const p = action.progress ?? 22;
             probeTargetRef.current = p;
@@ -1952,6 +2934,7 @@ export function TourDirector() {
         }
 
         case 'archive-transit': {
+          clearCameraFocusSafe();
           const myNavSeq = ++navSeqRef.current;
 
           // Ensure any prior EmblemTransit finishes completely before returning to EntryComparison
@@ -3023,6 +4006,8 @@ export function TourDirector() {
     if (state.phase === 'idle' || state.phase === 'handoff') {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
+      clearCameraFocusSafe();
+      cleanupTourEphemeralDom();
       audio.stop();
       if (state.phase === 'idle') {
         resetTourReplay();
@@ -3038,6 +4023,8 @@ export function TourDirector() {
     if (state.phase === 'gate') {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
+      clearCameraFocusSafe();
+      cleanupTourEphemeralDom();
       audio.stop();
       return;
     }
@@ -3045,6 +4032,7 @@ export function TourDirector() {
     if (state.phase === 'paused') {
       cancelAnimationFrame(rafRef.current);
       abortRef.current?.abort();
+      clearCameraFocusSafe();
       audio.pause();
       return;
     }
@@ -3126,8 +4114,16 @@ export function TourDirector() {
       const t = audio.getCurrentTime();
       const { act, index, localSec } = getActAtTime(t);
 
-      // Fire sleek kinetic chapter banner on Act transitions (Acts 02..07)
+      // Clean camera & ephemeral chat/ribbon nodes on Act transitions (preserve in-flight offscreen prelogin iframe)
       if (index !== lastActIdxRef.current) {
+        clearCameraFocusSafe();
+        if (lastActIdxRef.current >= 0) {
+          document
+            .querySelectorAll('[data-tour-ephemeral="true"]:not([data-tour-prelogin-frame="true"])')
+            .forEach((el) => {
+              try { el.remove(); } catch { /* ignore */ }
+            });
+        }
         if (index >= 1 && index < TOUR_ACTS.length - 1) {
           showChapterBanner(
             {
@@ -3141,14 +4137,16 @@ export function TourDirector() {
         }
       }
 
-      // Fire any newly reached VO clips in this act
+      // Fire any newly reached VO clips in this act (respecting active EN / JA language!)
+      const curLang = getTourState().lang;
       for (const clip of act.voClips) {
         const key = `${act.id}:${clip.id}`;
         if (!firedVoRef.current.has(key) && localSec >= clip.atSec) {
           firedVoRef.current.add(key);
+          const clipDur = resolveClipDuration(clip, curLang);
           const lateOffset = Math.max(0, localSec - clip.atSec);
-          if (lateOffset < clip.durationSec - 0.15) {
-            void audio.playVoice(clip.url, lateOffset);
+          if (lateOffset < clipDur - 0.15) {
+            void audio.playVoice(getVoUrlForLang(clip, curLang), lateOffset);
           }
         }
       }
@@ -3175,9 +4173,9 @@ export function TourDirector() {
         }
       }
 
-      // Resolve current subtitle
+      // Resolve current subtitle (EN + JA + ZH)
       const sub = getSubtitleAtTime(act, localSec);
-      const subKey = sub ? `${sub.en}|${sub.zh}|${sub.voice ?? ''}` : '';
+      const subKey = sub ? `${curLang}|${sub.en}|${sub.ja}|${sub.zh}|${sub.voice ?? ''}` : '';
       const quarterSec = Math.floor(t * 4);
 
       if (
@@ -3196,7 +4194,7 @@ export function TourDirector() {
           totalActs: TOUR_ACTS.length,
           totalSec: TOUR_TOTAL_SEC,
           elapsedSec: Math.min(t, TOUR_TOTAL_SEC),
-          subtitle: sub ? { en: sub.en, zh: sub.zh, voice: sub.voice } : null,
+          subtitle: sub ? { en: sub.en, ja: sub.ja, zh: sub.zh, voice: sub.voice } : null,
           ...(probeUpdate !== undefined ? { probeProgress: probeUpdate } : {}),
         });
       }
@@ -3204,6 +4202,7 @@ export function TourDirector() {
       // Clean open-jaw hold at timeline end (sfxOpenJawCut already cut BGM dead at 15.0s)
       if (t >= TOUR_TOTAL_SEC && !endedRef.current) {
         endedRef.current = true;
+        clearCameraFocusSafe();
         audio.stop();
         const curLockdown = getTourState().lockdown;
         patchTourState({

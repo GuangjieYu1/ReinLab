@@ -1647,13 +1647,560 @@
   .tl-oj-pending { grid-template-columns: 1fr; }
 }
 
+/* ============================================================================
+ * Walkthrough v5 — Cinema Camera Stage, 4-Panel Spotlight Dimmer, Dual-Lang UI,
+ * `↵ ENTER` Ephemeral Chat Bubbles, and ENGR 03 Build Lifecycle Ribbon
+ * ========================================================================== */
+
+/* ── 1. Cinema Camera Stage (60fps GPU lens zoom wrapping live app root) ── */
+.tour-camera-stage {
+  width: 100%;
+  min-height: 100vh;
+  transform-origin: 0 0;
+  transition: transform 620ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-camera-stage[data-camera-stage='engaged'] {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  will-change: transform;
+}
+
+/* ── 2. Real 4-Panel Cutout Spotlight Dimmer (HUD layer, crisp 1.0x) ────── */
+.tour-spotlight-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 9840;
+  pointer-events: none;
+  animation: ts-fade-in 240ms ease;
+}
+
+.tour-spotlight-mask .ts-panel {
+  position: fixed;
+  background: var(--ts-dim, rgba(14, 13, 12, 0.48));
+  transition:
+    top 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    left 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 620ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-spotlight-mask .ts-frame {
+  position: fixed;
+  border: 1px solid rgba(255, 122, 26, 0.56);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 122, 26, 0.16),
+    0 0 28px rgba(255, 122, 26, 0.24);
+  transition:
+    top 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    left 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 620ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-spotlight-mask .ts-c {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-color: #ff7a1a;
+  border-style: solid;
+  border-width: 0;
+}
+
+.tour-spotlight-mask .ts-tl { top: -2px; left: -2px; border-top-width: 3px; border-left-width: 3px; }
+.tour-spotlight-mask .ts-tr { top: -2px; right: -2px; border-top-width: 3px; border-right-width: 3px; }
+.tour-spotlight-mask .ts-bl { bottom: -2px; left: -2px; border-bottom-width: 3px; border-left-width: 3px; }
+.tour-spotlight-mask .ts-br { bottom: -2px; right: -2px; border-bottom-width: 3px; border-right-width: 3px; }
+
+.tour-spotlight-mask .ts-tag {
+  position: absolute;
+  top: -28px;
+  left: -2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 10px 3px 8px;
+  background: rgba(14, 13, 14, 0.94);
+  border: 1px solid rgba(255, 122, 26, 0.52);
+  border-left: 3px solid #ff7a1a;
+  color: #fff3e6;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
+}
+
+.tour-spotlight-mask .ts-tag[data-below='true'] {
+  top: 8px;
+  left: 8px;
+}
+
+.tour-spotlight-mask .ts-tag em {
+  width: 6px;
+  height: 6px;
+  background: #ff7a1a;
+  box-shadow: 0 0 8px #ff7a1a;
+  flex: none;
+}
+
+@keyframes ts-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ── 3. Subtitle Lateral Collision Avoidance & Japanese Broadcast Line ──── */
+.to-subs-wrap {
+  transition: left 420ms cubic-bezier(0.22, 1, 0.36, 1), right 420ms cubic-bezier(0.22, 1, 0.36, 1), transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.to-subs-wrap[data-sub-shift='left'] {
+  left: 26px;
+  transform: none;
+  width: min(680px, calc(56vw - 24px));
+  justify-content: flex-start;
+}
+
+.to-subs-wrap[data-sub-shift='left'] .to-subs {
+  text-align: left;
+}
+
+.to-subs-wrap[data-sub-shift='right'] {
+  left: auto;
+  right: 26px;
+  transform: none;
+  width: min(680px, calc(56vw - 24px));
+  justify-content: flex-end;
+}
+
+.to-subs-wrap[data-sub-shift='right'] .to-subs {
+  text-align: left;
+}
+
+.to-subs-en[data-lang='ja'] {
+  font-family: 'Hiragino Sans', 'Noto Sans JP', 'Yu Gothic', var(--rh-f-ui, sans-serif);
+  font-size: 11.5px;
+  letter-spacing: 0.05em;
+  text-transform: none;
+  color: rgba(255, 224, 194, 0.84);
+}
+
+/* ── 4. Dual-Language Toggle (Launch Gate + Top-Right HUD Pill) ─────────── */
+.to-gate-lang-row {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.to-gate-lang-k {
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #6b6865;
+}
+
+.to-gate-lang {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.to-gate-lang-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px 9px 13px;
+  border: 1px solid #c9c6c0;
+  background: #f5f3ef;
+  color: #3a3837;
+  cursor: pointer;
+  position: relative;
+  text-align: left;
+  transition: background 160ms ease, border-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+}
+
+.to-gate-lang-btn i {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid #9a9792;
+  background: transparent;
+}
+
+.to-gate-lang-btn b {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.to-gate-lang-btn small {
+  font-size: 9.5px;
+  letter-spacing: 0.11em;
+  opacity: 0.72;
+}
+
+.to-gate-lang-btn:hover {
+  border-color: #141213;
+  color: #141213;
+}
+
+.to-gate-lang-btn[aria-pressed='true'] {
+  border-color: #141213;
+  border-left: 3px solid #ff7a1a;
+  background: #141213;
+  color: #fbfbf9;
+  box-shadow: 0 6px 16px rgba(20, 18, 19, 0.14);
+}
+
+.to-gate-lang-btn[aria-pressed='true'] i {
+  border-color: #ff7a1a;
+  background: #ff7a1a;
+  box-shadow: 0 0 8px rgba(255, 122, 26, 0.75);
+}
+
+.to-gate-lang-btn[aria-pressed='true'] small {
+  color: #ffb066;
+  opacity: 1;
+}
+
+/* Compact EN | 日 switch inside top-right HUD pill */
+.to-lang-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  border: 1px solid rgba(20, 18, 19, 0.2);
+  background: rgba(20, 18, 19, 0.04);
+  overflow: hidden;
+}
+
+.to-hud[data-dark='true'] .to-lang-seg {
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.to-lang-btn {
+  height: 100%;
+  min-width: 24px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.58;
+  transition: background 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+
+.to-lang-btn + .to-lang-btn {
+  border-left: 1px solid rgba(20, 18, 19, 0.14);
+}
+
+.to-hud[data-dark='true'] .to-lang-btn + .to-lang-btn {
+  border-left-color: rgba(255, 255, 255, 0.16);
+}
+
+.to-lang-btn:hover {
+  opacity: 1;
+  color: #ff7a1a;
+}
+
+.to-lang-btn[aria-pressed='true'] {
+  opacity: 1;
+  background: #ff7a1a;
+  color: #141213;
+}
+
+/* ── 5. `↵ ENTER · SENT` Keycap Pill, Ripple & Ephemeral Chat Bubbles ───── */
+.tour-enter-pill {
+  position: fixed;
+  z-index: 9895;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  background: #ff7a1a;
+  border: 1.5px solid #141213;
+  color: #141213;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(255, 122, 26, 0.45), 0 2px 0 #141213;
+  animation: tour-enter-pop 960ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.tour-enter-pill b {
+  font-weight: 800;
+  color: #fbfbf9;
+  background: #141213;
+  padding: 1px 5px;
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+}
+
+@keyframes tour-enter-pop {
+  0% { opacity: 0; transform: translate(-50%, 6px) scale(0.86); }
+  16% { opacity: 1; transform: translate(-50%, -4px) scale(1.04); }
+  28% { opacity: 1; transform: translate(-50%, -2px) scale(1); }
+  78% { opacity: 1; transform: translate(-50%, -5px) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -14px) scale(0.96); }
+}
+
+.tour-enter-ripple {
+  position: fixed;
+  z-index: 9894;
+  pointer-events: none;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 50%;
+  border: 2px solid #ff7a1a;
+  background: rgba(255, 122, 26, 0.24);
+  animation: tour-ripple-out 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes tour-ripple-out {
+  0% { opacity: 0.95; transform: scale(0.6); }
+  100% { opacity: 0; transform: scale(2.8); }
+}
+
+/* Ephemeral Rhine Lab chat bubbles injected into live stream containers */
+.tour-ephem-msg {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  column-gap: 10px;
+  padding: 9px 11px;
+  margin: 6px 0;
+  border: 1px solid #141213;
+  background: #fbfbf9;
+  color: #141213;
+  font-family: var(--rh-f-ui, 'DM Sans', 'Noto Sans SC', sans-serif);
+  box-shadow: 0 6px 18px rgba(20, 18, 19, 0.08);
+  animation: tour-ephem-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-ephem-msg.is-user {
+  border-left: 3px solid #141213;
+  background: #f2efe9;
+}
+
+.tour-ephem-msg.is-ai {
+  border-color: #ff7a1a;
+  border-left: 3.5px solid #ff7a1a;
+  background: #fff9f3;
+  box-shadow: 0 8px 22px rgba(255, 122, 26, 0.14);
+}
+
+.tour-ephem-who {
+  width: 32px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  border: 1px solid #141213;
+  background: #141213;
+  color: #fbfbf9;
+}
+
+.tour-ephem-msg.is-ai .tour-ephem-who {
+  border-color: #ff7a1a;
+  background: #ff7a1a;
+  color: #141213;
+}
+
+.tour-ephem-body {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.tour-ephem-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #6b6865;
+}
+
+.tour-ephem-meta b {
+  padding: 1px 5px;
+  background: rgba(20, 18, 19, 0.08);
+  color: #141213;
+  font-weight: 700;
+}
+
+.tour-ephem-msg.is-ai .tour-ephem-meta b {
+  background: rgba(255, 122, 26, 0.16);
+  color: #c95200;
+}
+
+.tour-ephem-body p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #141213;
+  overflow-wrap: anywhere;
+}
+
+@keyframes tour-ephem-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ── 6. ENGR 03 Build Ephemeral Task Lifecycle Progression Ribbon ───────── */
+.tour-task-flow-ribbon {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px 11px;
+  background: #141213;
+  border-bottom: 2px solid #ff7a1a;
+  color: #f4f2ec;
+  font-family: var(--rh-f-mono, ui-monospace, monospace);
+  box-shadow: 0 8px 24px rgba(20, 18, 19, 0.18);
+  animation: tour-ephem-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ttf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 10px;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+
+.ttf-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #ffb066;
+  font-weight: 700;
+}
+
+.ttf-head-left i {
+  width: 7px;
+  height: 7px;
+  background: #ff7a1a;
+  box-shadow: 0 0 10px #ff7a1a;
+  animation: to-pulse 1.2s ease-in-out infinite;
+}
+
+.ttf-head-task {
+  padding: 2px 7px;
+  border: 1px solid rgba(255, 122, 26, 0.55);
+  background: rgba(255, 122, 26, 0.16);
+  color: #fff3e6;
+  font-weight: 700;
+}
+
+.ttf-track {
+  height: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.ttf-track-fill {
+  height: 100%;
+  width: 25%;
+  background: linear-gradient(90deg, #ff7a1a, #ffba75);
+  box-shadow: 0 0 12px rgba(255, 122, 26, 0.7);
+  transition: width 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ttf-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ttf-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(244, 242, 236, 0.48);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  transition: border-color 220ms ease, background 220ms ease, color 220ms ease, box-shadow 220ms ease;
+}
+
+.ttf-step-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border: 1px solid currentColor;
+  background: transparent;
+}
+
+.ttf-step[data-state='done'] {
+  border-color: rgba(255, 122, 26, 0.42);
+  color: rgba(244, 242, 236, 0.86);
+}
+
+.ttf-step[data-state='done'] .ttf-step-dot {
+  border-color: #ff7a1a;
+  background: #ff7a1a;
+}
+
+.ttf-step[data-state='active'] {
+  border-color: #ff7a1a;
+  background: rgba(255, 122, 26, 0.18);
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 0 18px rgba(255, 122, 26, 0.24);
+}
+
+.ttf-step[data-state='active'] .ttf-step-dot {
+  border-color: #fff3e6;
+  background: #ff7a1a;
+  box-shadow: 0 0 8px #ff7a1a;
+}
+
 /* ── Reduced motion safety ──────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
+  .tour-camera-stage,
+  .tour-spotlight-mask .ts-panel,
+  .tour-spotlight-mask .ts-frame {
+    transition-duration: 1ms !important;
+  }
   .to-rec-dot,
   .to-subs,
   .to-banner,
   .tour-beacon,
   .tour-beacon::before,
+  .tour-enter-pill,
+  .tour-enter-ripple,
+  .tour-ephem-msg,
+  .tour-task-flow-ribbon,
+  .ttf-head-left i,
   .tl-boot,
   .tl-probing,
   .tl-lockdown,

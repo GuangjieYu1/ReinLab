@@ -98,13 +98,26 @@ function Root() {
   const withTransit = nav.preview !== 'rhine' && nav.preview !== 'template' && nav.preview !== 'inbox';
   const entry = nav.preview === null || nav.preview === 'entry' || nav.preview === '__blank' || nav.preview === 'field-offline';
   const pageKey = `${nav.n}:${tourDemo ? 'demo' : 'real'}`;
+  const cam = tour.cameraFocus;
+  const stageEngaged = tour.phase === 'playing' || tour.phase === 'paused' || cam.active;
+  const stageStyle = stageEngaged
+    ? { transform: `translate3d(${cam.tx}px, ${cam.ty}px, 0) scale(${cam.scale})` }
+    : undefined;
   return <>
-    <SessionGate>
-      {liveBackend && !tourDemo && !entry && tour.phase !== 'gate'
-        ? <LiveSessionBoundary><Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} liveShowcase={liveShowcase} /></LiveSessionBoundary>
-        : <Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} liveShowcase={liveShowcase} />}
-      {withTransit && <Suspense fallback={null}><EmblemTransit /></Suspense>}
-    </SessionGate>
+    <div
+      id="tour-camera-stage"
+      className="tour-camera-stage"
+      data-camera-stage={stageEngaged ? 'engaged' : undefined}
+      data-camera-active={cam.active ? 'true' : undefined}
+      style={stageStyle}
+    >
+      <SessionGate>
+        {liveBackend && !tourDemo && !entry && tour.phase !== 'gate'
+          ? <LiveSessionBoundary><Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} liveShowcase={liveShowcase} /></LiveSessionBoundary>
+          : <Page key={pageKey} preview={nav.preview} tourDemo={tourDemo} liveShowcase={liveShowcase} />}
+        {withTransit && <Suspense fallback={null}><EmblemTransit /></Suspense>}
+      </SessionGate>
+    </div>
     <TourDirector />
     <TourOverlay />
   </>;

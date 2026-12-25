@@ -1,0 +1,187 @@
+{
+  "version": 5,
+  "lang": "ja",
+  "bpm": 112.0,
+  "beatSec": 0.535714,
+  "barSec": 2.142857,
+  "voiceovers": {
+    "vo-01": {
+      "durationSec": 13.8,
+      "bytes": 83296,
+      "bitRate": 48287,
+      "id": "vo-01",
+      "url": "/tour/ja/vo-01.mp3",
+      "act": 1,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "ReinLab LLC へようこそ。ReinLab は、個人向けの AI 研究・創造オペレーティングシステム。専門ラボごとに知能を配置し、単一アーカイブで統合します。"
+    },
+    "vo-02": {
+      "durationSec": 10.896,
+      "bytes": 65899,
+      "bitRate": 48383,
+      "id": "vo-02",
+      "url": "/tour/ja/vo-02.mp3",
+      "act": 2,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "メビウス・セレクター起動。7ラボを周回し、三次元アーカイブから案巻 X ゼロ一三を抽出。リサーチ台へ展開。"
+    },
+    "vo-03a": {
+      "durationSec": 24.192,
+      "bytes": 145677,
+      "bitRate": 48173,
+      "id": "vo-03a",
+      "url": "/tour/ja/vo-03a.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "失敗の許されない徹底調査を完遂するため、予算を定め、自律調査と相互監査で全論拠を追跡可能な報告を出力。未成年ネットゲーム対策と予算を統括 AI へ下達、左の6席編成が即応。通信バス264件の論戦と検証を経て、監査ボードへ記録、予算内で統合。"
+    },
+    "vo-03b": {
+      "durationSec": 11.616,
+      "bytes": 70130,
+      "bitRate": 48298,
+      "id": "vo-03b",
+      "url": "/tour/ja/vo-03b.mp3",
+      "act": 3,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "01 定稿で報告を精査し、文中引用から原文出典を即座に照合。03 証拠庫では全段落が一次ソースと一対一対応。"
+    },
+    "vo-04a": {
+      "durationSec": 34.56,
+      "bytes": 207743,
+      "bitRate": 48088,
+      "id": "vo-04a",
+      "url": "/tour/ja/vo-04a.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "ゼロから一分野の体系的知見を築くため、教材集約、対話学習、試験と測写で厳格に検証。三次元アーカイブから『古シュメール語』を抽出。数理統計からクオンツ、ATPCO運賃、古シュメール語まで網羅。01契約で目標入力し計画生成。02蔵書で3席会審、名門大綱、PDF、YouTube、GitHub、研究台連携を集約。03地図を経て04学習へ、本文朗読を再生。"
+    },
+    "vo-04b": {
+      "durationSec": 15.96,
+      "bytes": 96148,
+      "bitRate": 48194,
+      "id": "vo-04b",
+      "url": "/tour/ja/vo-04b.mp3",
+      "act": 4,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "疑問点は伴走チューターへ質問。完全な板書図解、対話型原理機、楔形文字タブレット演習を即時展開。仕上げに05 試験袋を開封検証し、エルメスが学習特性を記録。"
+    },
+    "vo-05a": {
+      "durationSec": 27.984,
+      "bytes": 168403,
+      "bitRate": 48142,
+      "id": "vo-05a",
+      "url": "/tour/ja/vo-05a.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "高精度に制御された映像を制作するため、1対1三次元セットと素材分解でガチャを脱却、狙い通りに出力。アーカイブ経由で『天津国家海洋博物館』へ。01世界で解語花へ1対1構築を指示、展示ホールと群研調査が即応。02脚本を確定し、03絵コンテで実寸Blender空間を周回、カット06で林汐の向きを調整。"
+    },
+    "vo-05b": {
+      "durationSec": 10.08,
+      "bytes": 60883,
+      "bitRate": 48319,
+      "id": "vo-05b",
+      "url": "/tour/ja/vo-05b.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "カット08。三次元プレビズ映像、続いて採用済み本編。構図・動線、1対1で完全一致。"
+    },
+    "vo-05c": {
+      "durationSec": 10.824,
+      "bytes": 65428,
+      "bitRate": 48357,
+      "id": "vo-05c",
+      "url": "/tour/ja/vo-05c.mp3",
+      "act": 5,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "04 厳選素材庫で人物、背景、カメラワーク、24フレーム演技、モーションへ分解。ワンクリックでビデオ監督へ転送。"
+    },
+    "vo-06a": {
+      "durationSec": 25.944,
+      "bytes": 156178,
+      "bitRate": 48158,
+      "id": "vo-06a",
+      "url": "/tour/ja/vo-06a.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "高品質な旅撮影や商業ロケのため、実在スポット収集と三次元ホワイトモデル検証でロケハンから振り返りまで統合。大連「星海広場・12月16日」へ。旅拍パートナーへ要望送信、小紅書スポットと防風ルートが即応。02機位でホワイトモデル起動、太陽時刻で明暗を走査、カメラ視点で方位と仰角を調整。"
+    },
+    "vo-06b": {
+      "durationSec": 11.496,
+      "bytes": 69503,
+      "bitRate": 48366,
+      "id": "vo-06b",
+      "url": "/tour/ja/vo-06b.mp3",
+      "act": 6,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "03 現場でオフライン携帯記録、帰還後は04 振り返りで写真と紀行を統合。計画へ戻りプレビュー再生——海岸線上空を滑空。"
+    },
+    "vo-07a": {
+      "durationSec": 16.752,
+      "bytes": 101007,
+      "bitRate": 48236,
+      "id": "vo-07a",
+      "url": "/tour/ja/vo-07a.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "実運用マルチリポジトリ開発の全自動化のため、横断構造の可視化、主控による実装、自然言語自動検証を統合。26リポジトリ『スマート観光』の01マップで呼び出し連鎖を点灯、解説動画を再生。"
+    },
+    "vo-07b": {
+      "durationSec": 23.616,
+      "bytes": 142228,
+      "bitRate": 48180,
+      "id": "vo-07b",
+      "url": "/tour/ja/vo-07b.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "CodeGraphのAST依存と19の鉄則を確認。02決定で画面崩れとスクショを送信、DSH主控がCHG-013を裁定。03実装ではタスクTSK 231の待機・実行・修正ビルド・検証待ちへの遷移を、段階軌跡、Git Diff、実行ログで追跡。"
+    },
+    "vo-07c": {
+      "durationSec": 16.176,
+      "bytes": 97559,
+      "bitRate": 48248,
+      "id": "vo-07c",
+      "url": "/tour/ja/vo-07c.mp3",
+      "act": 7,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "04検証。認証済みの実稼働管理編集画面にて、自然言語テストカードが実ブラウザを自動駆動。ステップ計測と実通信ログを捕捉し緑の通過を確定。5ラボ、単一OS。"
+    },
+    "vo-08a": {
+      "durationSec": 11.856,
+      "bytes": 71541,
+      "bitRate": 48273,
+      "id": "vo-08a",
+      "url": "/tour/ja/vo-08a.mp3",
+      "act": 8,
+      "role": "narrator",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "5ラボ稼働中。残る2部門、接続待機。06オートメーション——反復業務の自律化。07データ——業務データの意思決定基盤化。"
+    },
+    "vo-08b": {
+      "durationSec": 9.01,
+      "bytes": 54457,
+      "bitRate": 48352,
+      "id": "vo-08b",
+      "url": "/tour/ja/vo-08b.mp3",
+      "act": 8,
+      "role": "security",
+      "voice": "ja-JP-NanamiNeural",
+      "text": "信号保留。セクション 06 オートメーション、セクション 07 データ——接続待機中。次章、待機。"
+    }
+  },
+  "totalBytes": 1656080,
+  "totalMB": 1.579
+}
