@@ -107,6 +107,9 @@ export interface TourState {
   tourMode: TourMode;
   demoAccount: boolean;
   loginUnlocked: boolean;
+  cinemaMode: boolean;
+  hideSubtitles: boolean;
+  cleanHud: boolean;
   actIndex: number;
   totalActs: number;
   actCode: string;
@@ -171,11 +174,28 @@ export function detectInitialTourLang(): TourLang {
   return 'zh';
 }
 
+function detectInitialCinemaFlags(): { cinemaMode: boolean; hideSubtitles: boolean; cleanHud: boolean } {
+  if (typeof window === 'undefined') {
+    return { cinemaMode: false, hideSubtitles: false, cleanHud: false };
+  }
+  const q = new URLSearchParams(window.location.search);
+  return {
+    cinemaMode: q.get('cinema') === '1',
+    hideSubtitles: q.get('nosub') === '1',
+    cleanHud: q.get('cleanhud') === '1',
+  };
+}
+
+const initialCinemaFlags = detectInitialCinemaFlags();
+
 const INITIAL_STATE: TourState = {
   phase: 'idle',
   tourMode: defaultTourMode(),
   demoAccount: false,
   loginUnlocked: false,
+  cinemaMode: initialCinemaFlags.cinemaMode,
+  hideSubtitles: initialCinemaFlags.hideSubtitles,
+  cleanHud: initialCinemaFlags.cleanHud,
   actIndex: 0,
   totalActs: 8,
   actCode: 'ACCESS',
@@ -195,6 +215,10 @@ const INITIAL_STATE: TourState = {
 };
 
 let state: TourState = { ...INITIAL_STATE };
+let coreSnapshot: TourState = state;
+let overlaySnapshot: TourState = state;
+let lastClockSec = -1;
+let lastProbePct = -1;
 let seekSeq = 0;
 let beaconSeq = 0;
 let bannerSeq = 0;
@@ -204,30 +228,207 @@ let showcaseIdsCache: ShowcaseIds | null = null;
 let showcaseIdsPromise: Promise<ShowcaseIds | null> | null = null;
 let showcaseLoginInflight: Promise<boolean> | null = null;
 
-const listeners = new Set<() => void>();
+const coreListeners = new Set<() => void>();
+const overlayListeners = new Set<() => void>();
+const clockListeners = new Set<(sec: number) => void>();
+const probeListeners = new Set<(progress: number) => void>();
 
-function emit() {
-  for (const fn of listeners) fn();
+function applyCameraFocusDom(cam: CameraFocusState, phase: TourPhase): void {
+  if (typeof document === 'undefined') return;
+  const stage = document.getElementById('tour-camera-stage');
+  if (!stage) return;
+  const engaged = phase === 'playing' || phase === 'paused' || cam.active;
+  if (engaged) {
+    if (stage.getAttribute('data-camera-stage') !== 'engaged') {
+      stage.setAttribute('data-camera-stage', 'engaged');
+    }
+    if (cam.active) {
+      if (stage.getAttribute('data-camera-active') !== 'true') {
+        stage.setAttribute('data-camera-active', 'true');
+      }
+    } else if (stage.hasAttribute('data-camera-active')) {
+      stage.removeAttribute('data-camera-active');
+    }
+    const tf = `translate3d(${cam.tx}px, ${cam.ty}px, 0) scale(${cam.scale})`;
+    if (stage.style.transform !== tf) {
+      stage.style.transform = tf;
+    }
+  } else {
+    if (stage.hasAttribute('data-camera-stage')) stage.removeAttribute('data-camera-stage');
+    if (stage.hasAttribute('data-camera-active')) stage.removeAttribute('data-camera-active');
+    if (stage.style.transform) stage.style.transform = '';
+  }
+}
+
+function sameSubtitle(a: SubtitleLine | null, b: SubtitleLine | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.zh === b.zh && a.en === b.en && a.ja === b.ja && a.voice === b.voice;
+}
+
+function sameCameraFocus(a: CameraFocusState, b: CameraFocusState): boolean {
+  if (a === b) return true;
+  if (
+    a.active !== b.active ||
+    a.scale !== b.scale ||
+    a.tx !== b.tx ||
+    a.ty !== b.ty ||
+    a.dim !== b.dim ||
+    a.label !== b.label
+  ) {
+    return false;
+  }
+  if (a.rect === b.rect) return true;
+  if (!a.rect || !b.rect) return false;
+  return (
+    a.rect.left === b.rect.left &&
+    a.rect.top === b.rect.top &&
+    a.rect.width === b.rect.width &&
+    a.rect.height === b.rect.height
+  );
+}
+
+function emitCore() {
+  for (const fn of coreListeners) fn();
+}
+
+function emitOverlay() {
+  for (const fn of overlayListeners) fn();
+}
+
+function emitClock(sec: number) {
+  const floored = Math.max(0, Math.floor(sec));
+  if (floored === lastClockSec) return;
+  lastClockSec = floored;
+  for (const fn of clockListeners) fn(sec);
+}
+
+function emitProbe(progress: number) {
+  const rounded = Math.max(0, Math.min(100, Math.round(progress)));
+  if (rounded === lastProbePct) return;
+  lastProbePct = rounded;
+  for (const fn of probeListeners) fn(progress);
 }
 
 function setState(patch: Partial<TourState>) {
-  state = { ...state, ...patch };
-  emit();
+  const prev = state;
+  const next = { ...prev, ...patch };
+  state = next;
+
+  const coreChanged =
+    next.phase !== prev.phase ||
+    next.tourMode !== prev.tourMode ||
+    next.demoAccount !== prev.demoAccount ||
+    next.loginUnlocked !== prev.loginUnlocked ||
+    next.cinemaMode !== prev.cinemaMode ||
+    next.hideSubtitles !== prev.hideSubtitles ||
+    next.cleanHud !== prev.cleanHud ||
+    next.lang !== prev.lang ||
+    next.muted !== prev.muted ||
+    next.seekRequest !== prev.seekRequest ||
+    next.restartSeq !== prev.restartSeq;
+
+  const cameraChanged = !sameCameraFocus(prev.cameraFocus, next.cameraFocus);
+
+  const overlayChanged =
+    coreChanged ||
+    cameraChanged ||
+    next.actIndex !== prev.actIndex ||
+    next.totalActs !== prev.totalActs ||
+    next.actCode !== prev.actCode ||
+    next.actLabel !== prev.actLabel ||
+    next.totalSec !== prev.totalSec ||
+    next.lockdown !== prev.lockdown ||
+    !sameSubtitle(prev.subtitle, next.subtitle) ||
+    next.beacon !== prev.beacon ||
+    next.banner !== prev.banner;
+
+  if (cameraChanged || next.phase !== prev.phase) {
+    applyCameraFocusDom(next.cameraFocus, next.phase);
+  }
+
+  // While playing/paused, `#tour-camera-stage` transform is applied directly to the DOM
+  // so `Root` and the mounted workbench NEVER re-render on camera zoom or subtitle ticks.
+  const shouldNotifyCore =
+    coreChanged || (cameraChanged && next.phase !== 'playing' && next.phase !== 'paused');
+
+  if (shouldNotifyCore) {
+    coreSnapshot = next;
+    emitCore();
+  }
+  if (overlayChanged) {
+    overlaySnapshot = next;
+    emitOverlay();
+  }
+  if (patch.elapsedSec !== undefined) {
+    emitClock(next.elapsedSec);
+  }
+  if (patch.probeProgress !== undefined) {
+    emitProbe(next.probeProgress);
+  }
 }
 
 export function getTourState(): TourState {
   return state;
 }
 
+function getCoreTourState(): TourState {
+  return coreSnapshot;
+}
+
+function getOverlayTourState(): TourState {
+  return overlaySnapshot;
+}
+
 export function subscribeTourState(listener: () => void): () => void {
-  listeners.add(listener);
+  coreListeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    coreListeners.delete(listener);
   };
 }
 
+export function subscribeTourOverlayState(listener: () => void): () => void {
+  overlayListeners.add(listener);
+  return () => {
+    overlayListeners.delete(listener);
+  };
+}
+
+/** Lightweight 1Hz clock channel — drives HUD MM:SS clock via DOM ref with ZERO React commits. */
+export function subscribeTourClock(listener: (sec: number) => void): () => void {
+  clockListeners.add(listener);
+  return () => {
+    clockListeners.delete(listener);
+  };
+}
+
+/** Lightweight Act 08 probing progress channel — updates probe bar via GPU scaleX ref with ZERO React commits. */
+export function subscribeTourProbe(listener: (progress: number) => void): () => void {
+  probeListeners.add(listener);
+  return () => {
+    probeListeners.delete(listener);
+  };
+}
+
+/** Silently updates master elapsed clock in place and notifies 1Hz clock ref listeners ONLY (zero React commits). */
+export function setTourElapsedSec(sec: number): void {
+  state.elapsedSec = sec;
+  emitClock(sec);
+}
+
+/** Silently updates Act 08 probe progress in place and notifies probe bar DOM ref listeners ONLY (zero React commits). */
+export function setTourProbeProgress(progress: number): void {
+  state.probeProgress = progress;
+  emitProbe(progress);
+}
+
 export function useTourState(): TourState {
-  return useSyncExternalStore(subscribeTourState, getTourState, getTourState);
+  return useSyncExternalStore(subscribeTourState, getCoreTourState, getCoreTourState);
+}
+
+/** Used exclusively by TourOverlay so HUD-only updates never re-render the app root or live workbenches. */
+export function useTourOverlayState(): TourState {
+  return useSyncExternalStore(subscribeTourOverlayState, getOverlayTourState, getOverlayTourState);
 }
 
 /** True whenever the tour is mounted (gate, playing, paused, or post-tour handoff). */
@@ -452,20 +653,38 @@ export function resetCameraFocus(): void {
   });
 }
 
-export function startTour(opts?: { fromGesture?: boolean; mode?: TourMode; lang?: TourLang }): void {
+export function startTour(opts?: {
+  fromGesture?: boolean;
+  mode?: TourMode;
+  lang?: TourLang;
+  cinemaMode?: boolean;
+  hideSubtitles?: boolean;
+  cleanHud?: boolean;
+}): void {
+  const urlFlags = detectInitialCinemaFlags();
+  const cinemaMode = opts?.cinemaMode ?? (state.phase === 'idle' ? urlFlags.cinemaMode : state.cinemaMode);
+  const hideSubtitles = opts?.hideSubtitles ?? (state.phase === 'idle' ? urlFlags.hideSubtitles : state.hideSubtitles);
+  const cleanHud = opts?.cleanHud ?? (state.phase === 'idle' ? urlFlags.cleanHud : state.cleanHud);
+  // In `?cinema=1` capture mode, bypass the Launch Gate automatically so 60fps capture starts immediately.
   const fromGesture = opts?.fromGesture ?? false;
+  const bypassGate = fromGesture || cinemaMode;
   const tourMode: TourMode = opts?.mode ?? defaultTourMode();
   const lang: TourLang = opts?.lang ?? (state.phase === 'idle' ? detectInitialTourLang() : state.lang);
   clearBeaconTimer();
   clearBannerTimer();
   cleanupTourEphemeralDom();
+  lastClockSec = -1;
+  lastProbePct = -1;
   if (tourMode === 'live-showcase') {
     void loadShowcaseIds();
   }
   setState({
-    phase: fromGesture ? 'playing' : 'gate',
+    phase: bypassGate ? 'playing' : 'gate',
     tourMode,
     lang,
+    cinemaMode,
+    hideSubtitles,
+    cleanHud,
     demoAccount: true,
     loginUnlocked: false,
     actIndex: 0,
@@ -480,6 +699,36 @@ export function startTour(opts?: { fromGesture?: boolean; mode?: TourMode; lang?
     banner: null,
     seekRequest: null,
     restartSeq: state.restartSeq + 1,
+  });
+}
+
+/** Starts Walkthrough immediately in clean 60fps Cinema mode (bypasses Launch Gate, minimal/clean HUD). */
+export function startCinema(opts?: {
+  lang?: TourLang;
+  nosub?: boolean;
+  cleanhud?: boolean;
+  mode?: TourMode;
+}): void {
+  const urlFlags = detectInitialCinemaFlags();
+  startTour({
+    fromGesture: true,
+    mode: opts?.mode,
+    lang: opts?.lang,
+    cinemaMode: true,
+    hideSubtitles: opts?.nosub ?? urlFlags.hideSubtitles,
+    cleanHud: opts?.cleanhud ?? urlFlags.cleanHud,
+  });
+}
+
+export function setCinemaFlags(opts: {
+  cinemaMode?: boolean;
+  hideSubtitles?: boolean;
+  cleanHud?: boolean;
+}): void {
+  setState({
+    ...(opts.cinemaMode !== undefined ? { cinemaMode: opts.cinemaMode } : {}),
+    ...(opts.hideSubtitles !== undefined ? { hideSubtitles: opts.hideSubtitles } : {}),
+    ...(opts.cleanHud !== undefined ? { cleanHud: opts.cleanHud } : {}),
   });
 }
 
@@ -661,6 +910,8 @@ if (typeof window !== 'undefined') {
     getShowcaseIds: getShowcaseIdsSync,
     ensureShowcaseSession,
     startTour,
+    startCinema,
+    setCinemaFlags,
     confirmGateStart,
     takeOverDemo,
     exitDemoMode,

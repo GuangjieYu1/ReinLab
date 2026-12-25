@@ -35,7 +35,9 @@ import {
   resetCameraFocus,
   resolveShowcaseDossierId,
   setCameraFocus,
+  setTourElapsedSec,
   setTourLoginUnlocked,
+  setTourProbeProgress,
   showChapterBanner,
   subscribeTourState,
   takeOverDemo,
@@ -161,24 +163,28 @@ function waitForElement(
       return;
     }
     const deadline = performance.now() + timeoutMs;
+    let lastCheck = performance.now();
     let raf = 0;
     const onAbort = () => {
       cancelAnimationFrame(raf);
       resolve(null);
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    const check = () => {
+    const check = (now: number) => {
       if (signal.aborted) return;
-      const found = finder();
-      if (found) {
-        signal.removeEventListener('abort', onAbort);
-        resolve(found);
-        return;
-      }
-      if (performance.now() >= deadline) {
-        signal.removeEventListener('abort', onAbort);
-        resolve(null);
-        return;
+      if (now - lastCheck >= 60 || now >= deadline) {
+        lastCheck = now;
+        const found = finder();
+        if (found) {
+          signal.removeEventListener('abort', onAbort);
+          resolve(found);
+          return;
+        }
+        if (now >= deadline) {
+          signal.removeEventListener('abort', onAbort);
+          resolve(null);
+          return;
+        }
       }
       raf = requestAnimationFrame(check);
     };
@@ -282,6 +288,9 @@ interface ActiveStageCurtain {
   safetyTimer: number;
   hosts: Set<HTMLElement>;
   inPass: boolean;
+  scheduled: boolean;
+  hideJoined: string;
+  collapseJoined: string;
 }
 
 let curtainEpoch = 0;
@@ -360,12 +369,14 @@ function restoreMaskedTitles(
     delete el.dataset.tourOrigText;
     delete el.dataset.tourBlankTitle;
     if (opts?.flash) {
-      el.classList.remove('tour-title-snap');
-      void el.offsetWidth;
+      if (el.classList.contains('tour-title-snap')) {
+        el.classList.remove('tour-title-snap');
+        void el.offsetWidth;
+      }
       el.classList.add('tour-title-snap');
       trackCurtainTimer(() => {
         if (el.isConnected) el.classList.remove('tour-title-snap');
-      }, 820);
+      }, 680);
     }
   }
 }
@@ -740,20 +751,28 @@ function armExploreMapMask(): void {
       if (st.map && safeGetLayer(st.map, 'stop-pt')) {
         setExploreLayersVisibility(st.map, EXPL_MAP_MASK_LAYERS, 'none');
         liftVeil(box);
+        // Stop polling immediately once MapLibre style layers are masked (`style.load` / `styledata` handle reloads!)
+        if (st.pollTimer !== null) {
+          window.clearInterval(st.pollTimer);
+          st.pollTimer = null;
+        }
+        return true;
       }
     } catch {
       /* ignore while MapLibre style is initializing */
     }
+    return false;
   };
 
-  tryMask();
-  st.pollTimer = window.setInterval(tryMask, 80);
-  trackCurtainTimer(() => {
-    if (st.pollTimer !== null) {
-      window.clearInterval(st.pollTimer);
-      st.pollTimer = null;
-    }
-  }, 14000);
+  if (!tryMask()) {
+    st.pollTimer = window.setInterval(tryMask, 80);
+    trackCurtainTimer(() => {
+      if (st.pollTimer !== null) {
+        window.clearInterval(st.pollTimer);
+        st.pollTimer = null;
+      }
+    }, 14000);
+  }
 }
 
 async function revealExploreMapSynced(
@@ -825,8 +844,7 @@ async function revealExploreMapSynced(
       if (!item.el.isConnected) continue;
       try {
         const pt = map.project(item.coord);
-        item.el.style.left = `${Math.round(pt.x)}px`;
-        item.el.style.top = `${Math.round(pt.y)}px`;
+        item.el.style.transform = `translate3d(${Math.round(pt.x)}px, ${Math.round(pt.y)}px, 0)`;
       } catch {
         /* ignore */
       }
@@ -855,8 +873,9 @@ async function revealExploreMapSynced(
     }
 
     // 1. Pop left stop row `i`
-    btn.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
-    void btn.offsetWidth;
+    const btnHadAnim = btn.classList.contains('tour-emerge-in');
+    btn.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-emerge-in', 'tour-emerge-orange');
+    if (btnHadAnim) void btn.offsetWidth;
     btn.classList.add('tour-emerge-in', 'tour-emerge-orange');
     trackCurtainTimer(() => {
       if (btn.isConnected) btn.classList.remove('tour-emerge-in', 'tour-emerge-orange');
@@ -895,23 +914,25 @@ async function revealExploreMapSynced(
         pin.setAttribute('data-tour-ephemeral', 'true');
         pin.setAttribute('data-tour-pin-label', lbl);
         pin.setAttribute('data-state', isCand ? 'candidate' : 'confirmed');
-        pin.style.left = `${Math.round(pt.x)}px`;
-        pin.style.top = `${Math.round(pt.y)}px`;
+        pin.style.transform = `translate3d(${Math.round(pt.x)}px, ${Math.round(pt.y)}px, 0)`;
 
+        const inner = document.createElement('div');
+        inner.className = 'tour-pin-inner';
         const halo = document.createElement('i');
         halo.className = 'tour-pin-halo';
         halo.setAttribute('aria-hidden', 'true');
         const core = document.createElement('span');
         core.className = 'tour-pin-core';
         core.textContent = lbl;
-        pin.appendChild(halo);
-        pin.appendChild(core);
+        inner.appendChild(halo);
+        inner.appendChild(core);
         if (!isCand && stopName && i < 6) {
           const tag = document.createElement('span');
           tag.className = 'tour-pin-tag';
           tag.textContent = stopName.slice(0, 10);
-          pin.appendChild(tag);
+          inner.appendChild(tag);
         }
+        pin.appendChild(inner);
         mapBox.appendChild(pin);
         st?.poppedPins.push({ el: pin, coord: feat.coord });
       } catch {
@@ -1068,20 +1089,18 @@ function applyCurtainDomMask(entry: ActiveStageCurtain): void {
       }
     }
 
-    for (const sel of config.hideSelectors) {
-      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+    if (entry.hideJoined) {
+      document.querySelectorAll<HTMLElement>(entry.hideJoined).forEach((el) => {
         if (el.getAttribute('data-tour-ephemeral') === 'true') return;
         el.classList.add('tour-curtain-hidden');
       });
     }
 
-    if (config.collapseSelectors) {
-      for (const sel of config.collapseSelectors) {
-        document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
-          if (el.getAttribute('data-tour-ephemeral') === 'true') return;
-          el.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
-        });
-      }
+    if (entry.collapseJoined) {
+      document.querySelectorAll<HTMLElement>(entry.collapseJoined).forEach((el) => {
+        if (el.getAttribute('data-tour-ephemeral') === 'true') return;
+        el.classList.add('tour-curtain-hidden', 'tour-curtain-collapse');
+      });
     }
 
     if (config.maskStreamSelectors) {
@@ -1167,15 +1186,45 @@ function armStageCurtain(config: TourStageCurtainConfig): void {
     safetyTimer: 0,
     hosts: new Set<HTMLElement>(),
     inPass: false,
+    scheduled: false,
+    hideJoined: config.hideSelectors.join(', '),
+    collapseJoined: config.collapseSelectors?.length ? config.collapseSelectors.join(', ') : '',
   };
 
-  entry.observer = new MutationObserver(() => {
-    applyCurtainDomMask(entry);
+  const isIgnorableMutationTarget = (node: Node | null): boolean => {
+    const el = node instanceof Element ? node : node?.parentElement;
+    if (!el) return true;
+    return Boolean(el.closest('.to-hud, .tl-root, .tour-beacon, .tour-spotlight-mask, [data-tour-ephemeral="true"]'));
+  };
+
+  entry.observer = new MutationObserver((records) => {
+    if (entry.scheduled || entry.inPass) return;
+    let relevant = false;
+    for (let i = 0; i < records.length; i++) {
+      if (!isIgnorableMutationTarget(records[i].target)) {
+        relevant = true;
+        break;
+      }
+    }
+    if (!relevant) return;
+    // Coalesce burst mutations inside the same task via microtask (still runs BEFORE browser paint -> zero flash!)
+    entry.scheduled = true;
+    queueMicrotask(() => {
+      entry.scheduled = false;
+      if (activeCurtains.get(config.id) === entry) {
+        applyCurtainDomMask(entry);
+      }
+    });
   });
 
   // Immediate synchronous pass catches already-mounted DOM with zero flash
   applyCurtainDomMask(entry);
-  entry.observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  const needsCharData = Boolean(config.blankTitle || config.maskWorldTitle);
+  entry.observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    ...(needsCharData ? { characterData: true } : {}),
+  });
 
   if (config.maskMapMarkers || config.id === 'expl-plan') {
     armExploreMapMask();
@@ -1258,9 +1307,9 @@ async function staggerRevealElements(
     const el = toStagger[i];
     if (!el.isConnected) continue;
 
-    el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask');
-    // Force reflow so the emergence keyframe always plays crisply
-    void el.offsetWidth;
+    const hadAnim = el.classList.contains('tour-emerge-in');
+    el.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse', 'tour-curtain-chat-mask', 'tour-emerge-in', 'tour-emerge-orange');
+    if (hadAnim) void el.offsetWidth;
     el.classList.add('tour-emerge-in');
     if (opts.orangePulse) el.classList.add('tour-emerge-orange');
 
@@ -1464,35 +1513,51 @@ function armAndAutoReveal(
   };
 
   let revealed = false;
-  const obs = new MutationObserver(() => {
-    if (revealed || myEpoch !== curtainEpoch || signal.aborted) return;
-    const found = maskMatched();
-    if (found.length > 0) {
-      revealed = true;
-      // Wait 1 short tick so React commits all sibling items in the same list before staggering
-      trackCurtainTimer(() => {
-        if (myEpoch !== curtainEpoch || signal.aborted) {
+  let scheduled = false;
+  const obs = new MutationObserver((records) => {
+    if (revealed || scheduled || myEpoch !== curtainEpoch || signal.aborted) return;
+    let relevant = false;
+    for (let i = 0; i < records.length; i++) {
+      const n = records[i].target;
+      const el = n instanceof Element ? n : n?.parentElement;
+      if (el && !el.closest('.to-hud, .tl-root, .tour-beacon, .tour-spotlight-mask, [data-tour-ephemeral="true"]')) {
+        relevant = true;
+        break;
+      }
+    }
+    if (!relevant) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (revealed || myEpoch !== curtainEpoch || signal.aborted) return;
+      const found = maskMatched();
+      if (found.length > 0) {
+        revealed = true;
+        // Wait 1 short tick so React commits all sibling items in the same list before staggering
+        trackCurtainTimer(() => {
+          if (myEpoch !== curtainEpoch || signal.aborted) {
+            obs.disconnect();
+            activeAutoObservers.delete(obs);
+            return;
+          }
+          const batch = maskMatched();
           obs.disconnect();
           activeAutoObservers.delete(obs);
-          return;
-        }
-        const batch = maskMatched();
-        obs.disconnect();
-        activeAutoObservers.delete(obs);
-        void staggerRevealElements(
-          batch,
-          {
-            staggerMs: cfg.staggerMs,
-            maxStaggerItems: cfg.maxStaggerItems,
-            sfx: cfg.sfx,
-            orangePulse: cfg.orangePulse,
-          },
-          audio,
-          signal,
-          myEpoch,
-        );
-      }, 36);
-    }
+          void staggerRevealElements(
+            batch,
+            {
+              staggerMs: cfg.staggerMs,
+              maxStaggerItems: cfg.maxStaggerItems,
+              sfx: cfg.sfx,
+              orangePulse: cfg.orangePulse,
+            },
+            audio,
+            signal,
+            myEpoch,
+          );
+        }, 36);
+      }
+    });
   });
 
   activeAutoObservers.add(obs);
@@ -4035,6 +4100,22 @@ function animateSvgEdgeSpark(
   spark.className = 'tour-bus-spark';
   spark.setAttribute('data-tour-ephemeral', 'true');
   spark.setAttribute('aria-hidden', 'true');
+
+  // Pre-sample path coordinates once before rAF loop (zero SVG DOM reads inside rAF!)
+  const SAMPLES = 24;
+  const ptsX = new Float32Array(SAMPLES + 1);
+  const ptsY = new Float32Array(SAMPLES + 1);
+  try {
+    for (let i = 0; i <= SAMPLES; i++) {
+      const pt = pathEl.getPointAtLength((totalLen * i) / SAMPLES);
+      ptsX[i] = pt.x;
+      ptsY[i] = pt.y;
+    }
+  } catch {
+    return;
+  }
+
+  spark.style.transform = `translate3d(${ptsX[0].toFixed(1)}px, ${ptsY[0].toFixed(1)}px, 0)`;
   busEl.appendChild(spark);
 
   const t0 = performance.now();
@@ -4051,21 +4132,20 @@ function animateSvgEdgeSpark(
   signal.addEventListener('abort', onAbort, { once: true });
 
   const step = (now: number) => {
-    if (signal.aborted || !busEl.isConnected || !pathEl.isConnected) {
+    if (signal.aborted || !busEl.isConnected) {
       signal.removeEventListener('abort', onAbort);
       cleanup();
       return;
     }
     const p = Math.min(1, (now - t0) / Math.max(120, durationMs));
-    try {
-      const pt = pathEl.getPointAtLength(totalLen * easeInOutCubic(p));
-      spark.style.left = `${pt.x.toFixed(1)}px`;
-      spark.style.top = `${pt.y.toFixed(1)}px`;
-      spark.style.opacity = p > 0.88 ? String((1 - p) / 0.12) : '1';
-    } catch {
-      signal.removeEventListener('abort', onAbort);
-      cleanup();
-      return;
+    const idxF = easeInOutCubic(p) * SAMPLES;
+    const i0 = Math.min(SAMPLES - 1, Math.floor(idxF));
+    const frac = idxF - i0;
+    const x = ptsX[i0] + (ptsX[i0 + 1] - ptsX[i0]) * frac;
+    const y = ptsY[i0] + (ptsY[i0 + 1] - ptsY[i0]) * frac;
+    spark.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    if (p > 0.88) {
+      spark.style.opacity = String((1 - p) / 0.12);
     }
     if (p < 1) {
       raf = requestAnimationFrame(step);
@@ -4182,16 +4262,16 @@ async function performRschBusAnimate(
     const msgGrowthLoop = (async () => {
       if (!logList || allMsgs.length === 0) return;
       logList.scrollTop = 0;
+      const listH = logList.clientHeight;
       for (let i = 0; i < revealCount; i++) {
         if (signal.aborted || myEpoch !== curtainEpoch) return;
         const li = allMsgs[i];
         if (!li?.isConnected) continue;
         li.classList.remove('tour-curtain-hidden', 'tour-curtain-collapse');
-        void li.offsetWidth;
         li.classList.add('tour-bus-msg-in');
         if (i % 2 === 0) audio.sfxKey();
         if (i >= 5 && logList.isConnected) {
-          logList.scrollTo({ top: Math.max(0, li.offsetTop - logList.clientHeight * 0.65), behavior: 'smooth' });
+          logList.scrollTo({ top: Math.max(0, li.offsetTop - listH * 0.65), behavior: 'smooth' });
         }
         trackCurtainTimer(() => {
           if (li.isConnected) li.classList.remove('tour-bus-msg-in');
@@ -4281,7 +4361,6 @@ async function performRschBoardPop(
       const card = ordered[i];
       if (!card.isConnected) continue;
       card.classList.remove('tour-curtain-hidden');
-      void card.offsetWidth;
       card.classList.add('tour-board-pop');
       if (card.classList.contains('sw-claim')) audio.sfxClick();
       else audio.sfxKey();
@@ -4576,7 +4655,6 @@ async function performCurrSkillmapReveal(
       const nd = nodes[i];
       if (nd?.isConnected) {
         nd.classList.remove('tour-sm-hidden');
-        void nd.offsetWidth;
         nd.classList.add('tour-sm-node-pop');
         audio.sfxClick();
         trackCurtainTimer(() => {
@@ -6850,15 +6928,22 @@ export function TourDirector() {
       void audio.start(getTourState().elapsedSec);
     }
 
+    const inboxScrims = document.getElementsByClassName('ibx-scrim');
     const tick = () => {
       if (signal.aborted) return;
-      // Dismiss any auto-opened Inbox approval modal so it never obscures the active walkthrough
-      const inboxLater = document.querySelector<HTMLElement>('.ibx-scrim button.ibx-later');
-      if (inboxLater && isInteractive(inboxLater)) {
-        inboxLater.click();
+      // O(1) live HTMLCollection guard so we never scan the whole DOM at 60Hz when no Inbox modal exists
+      if (inboxScrims.length > 0) {
+        const inboxLater = document.querySelector<HTMLElement>('.ibx-scrim button.ibx-later');
+        if (inboxLater && isInteractive(inboxLater)) {
+          inboxLater.click();
+        }
       }
       const t = audio.getCurrentTime();
+      const clampedT = Math.min(t, TOUR_TOTAL_SEC);
       const { act, index, localSec } = getActAtTime(t);
+
+      // Update live elapsedSec silently (notifies 1Hz DOM clock ref ONLY — zero React commits!)
+      setTourElapsedSec(clampedT);
 
       // Clean camera, stage curtains & ephemeral chat/ribbon nodes on Act transitions (preserve offscreen prelogin iframe)
       if (index !== lastActIdxRef.current) {
@@ -6879,9 +6964,12 @@ export function TourDirector() {
         }
       }
 
-      // Fire any newly reached VO clips in this act (respecting active EN / JA language!)
-      const curLang = getTourState().lang;
-      for (const clip of act.voClips) {
+      // Fire any newly reached VO clips in this act (respecting active ZH / EN / JA language!)
+      const curState = getTourState();
+      const curLang = curState.lang;
+      const voClips = act.voClips;
+      for (let vi = 0; vi < voClips.length; vi++) {
+        const clip = voClips[vi];
         const key = `${act.id}:${clip.id}`;
         if (!firedVoRef.current.has(key) && localSec >= clip.atSec) {
           firedVoRef.current.add(key);
@@ -6893,8 +6981,10 @@ export function TourDirector() {
         }
       }
 
-      // Fire any newly reached DOM / audio choreography cues (arming zero-flash curtains synchronously BEFORE cue runs!)
-      act.cues.forEach((cue, ci) => {
+      // Fire any newly reached DOM / audio choreography cues (zero closure allocation in 60Hz loop!)
+      const cues = act.cues;
+      for (let ci = 0; ci < cues.length; ci++) {
+        const cue = cues[ci];
         const key = `${act.id}:${ci}`;
         if (!firedCuesRef.current.has(key) && localSec >= cue.atSec) {
           firedCuesRef.current.add(key);
@@ -6906,44 +6996,31 @@ export function TourDirector() {
           }
           void executeCue(cue.action, index, signal);
         }
-      });
+      }
 
-      // Smoothly advance probing percentage while Act 08 reticle is scanning 06 AUTO / 07 DATA
-      const curState = getTourState();
-      let probeUpdate: number | undefined;
+      // Smoothly advance probing percentage directly via GPU scaleX DOM ref (zero React commits!)
       if (curState.lockdown === 'probing') {
         const target = Math.min(96, probeTargetRef.current + 7);
         if (probeDisplayRef.current < target) {
           probeDisplayRef.current = Math.min(target, probeDisplayRef.current + 0.38);
-          if (Math.round(probeDisplayRef.current) !== Math.round(curState.probeProgress)) {
-            probeUpdate = probeDisplayRef.current;
-          }
+          setTourProbeProgress(probeDisplayRef.current);
         }
       }
 
-      // Resolve current subtitle (EN + JA + ZH)
+      // Only push React overlay state when Act or Subtitle actually changes (~0.2Hz, NEVER 4Hz/60Hz!)
       const sub = getSubtitleAtTime(act, localSec);
       const subKey = sub ? `${curLang}|${sub.en}|${sub.ja}|${sub.zh}|${sub.voice ?? ''}` : '';
-      const quarterSec = Math.floor(t * 4);
 
-      if (
-        index !== lastActIdxRef.current ||
-        subKey !== lastSubKeyRef.current ||
-        quarterSec !== lastTickPublishRef.current ||
-        probeUpdate !== undefined
-      ) {
+      if (index !== lastActIdxRef.current || subKey !== lastSubKeyRef.current) {
         lastActIdxRef.current = index;
         lastSubKeyRef.current = subKey;
-        lastTickPublishRef.current = quarterSec;
         patchTourState({
           actIndex: index,
           actCode: act.code,
           actLabel: act.label,
           totalActs: TOUR_ACTS.length,
           totalSec: TOUR_TOTAL_SEC,
-          elapsedSec: Math.min(t, TOUR_TOTAL_SEC),
           subtitle: sub ? { en: sub.en, ja: sub.ja, zh: sub.zh, voice: sub.voice } : null,
-          ...(probeUpdate !== undefined ? { probeProgress: probeUpdate } : {}),
         });
       }
 
@@ -6953,8 +7030,8 @@ export function TourDirector() {
         clearCameraFocusSafe();
         audio.stop();
         const curLockdown = getTourState().lockdown;
+        setTourElapsedSec(TOUR_TOTAL_SEC);
         patchTourState({
-          elapsedSec: TOUR_TOTAL_SEC,
           subtitle: null,
           lockdown: curLockdown === 'finale' ? 'finale' : 'open-jaw',
         });

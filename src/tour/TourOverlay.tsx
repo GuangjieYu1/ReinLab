@@ -1,17 +1,19 @@
-import { type CSSProperties, useEffect, useState } from 'react';
+import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import LockdownScene from './LockdownScene';
 import { TOUR_ACTS, TOUR_TOTAL_SEC } from './script';
 import {
   confirmGateStart,
   exitDemoMode,
+  getTourState,
   isTourLiveShowcase,
   restartTour,
   setTourLang,
   skipToAct,
+  subscribeTourClock,
   takeOverDemo,
   toggleMute,
   togglePause,
-  useTourState,
+  useTourOverlayState,
 } from './tourStore';
 import './tour.css';
 
@@ -36,8 +38,21 @@ function fmtClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
+/** Direct-DOM 1Hz clock display so ticking time causes ZERO React re-renders. */
+function TourClock() {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.textContent = fmtClock(getTourState().elapsedSec);
+    return subscribeTourClock((sec) => {
+      if (ref.current) ref.current.textContent = fmtClock(sec);
+    });
+  }, []);
+  return <small ref={ref}>{fmtClock(getTourState().elapsedSec)}</small>;
+}
+
 export function TourOverlay() {
-  const state = useTourState();
+  const state = useTourOverlayState();
   const reduced = useReducedMotionPref();
   const liveShowcase = isTourLiveShowcase();
 
@@ -186,12 +201,12 @@ export function TourOverlay() {
   const cam = state.cameraFocus;
   const showSpotlight = Boolean(cam.active && cam.rect && state.lockdown === 'none');
   const spotRect = cam.rect;
+  const vw = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+  const vh = typeof window !== 'undefined' ? window.innerHeight || 860 : 860;
 
   // Smart subtitle lateral dock so zoomed bottom-right composers or bottom-left panels are NEVER blocked!
   let subShift: 'left' | 'right' | undefined;
-  if (showSpotlight && spotRect && typeof window !== 'undefined') {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+  if (showSpotlight && spotRect) {
     if (spotRect.top + spotRect.height > vh - 140) {
       if (spotRect.left > vw * 0.42) subShift = 'left';
       else if (spotRect.left + spotRect.width < vw * 0.58) subShift = 'right';
@@ -201,6 +216,15 @@ export function TourOverlay() {
   const secondarySubtitle = state.subtitle
     ? (isJa ? (state.subtitle.ja || state.subtitle.en) : state.subtitle.en)
     : '';
+  const showSubtitles = Boolean(state.subtitle && state.lockdown !== 'finale' && !state.hideSubtitles);
+
+  const spotTopH = spotRect ? Math.max(0, spotRect.top) : 0;
+  const spotBottomY = spotRect ? spotRect.top + spotRect.height : vh;
+  const spotBottomH = Math.max(0, vh - spotBottomY);
+  const spotLeftW = spotRect ? Math.max(0, spotRect.left) : 0;
+  const spotRightX = spotRect ? spotRect.left + spotRect.width : vw;
+  const spotRightW = Math.max(0, vw - spotRightX);
+  const spotH = spotRect ? Math.max(0, spotRect.height) : 0;
 
   return (
     <>
@@ -209,6 +233,7 @@ export function TourOverlay() {
         probeProgress={state.probeProgress}
         reduced={reduced}
         lang={state.lang}
+        cinemaMode={state.cinemaMode}
       />
 
       {showSpotlight && spotRect && (
@@ -224,33 +249,24 @@ export function TourOverlay() {
         >
           <div
             className="ts-panel ts-top"
-            style={{ top: 0, left: 0, right: 0, height: `${Math.max(0, spotRect.top)}px` }}
+            style={{ transform: `translate3d(0, 0, 0) scale3d(1, ${(spotTopH / vh).toFixed(5)}, 1)` }}
           />
           <div
             className="ts-panel ts-bottom"
             style={{
-              top: `${spotRect.top + spotRect.height}px`,
-              left: 0,
-              right: 0,
-              bottom: 0,
+              transform: `translate3d(0, ${spotBottomY}px, 0) scale3d(1, ${(spotBottomH / vh).toFixed(5)}, 1)`,
             }}
           />
           <div
             className="ts-panel ts-left"
             style={{
-              top: `${spotRect.top}px`,
-              left: 0,
-              width: `${Math.max(0, spotRect.left)}px`,
-              height: `${spotRect.height}px`,
+              transform: `translate3d(0, ${spotRect.top}px, 0) scale3d(${(spotLeftW / vw).toFixed(5)}, ${(spotH / vh).toFixed(5)}, 1)`,
             }}
           />
           <div
             className="ts-panel ts-right"
             style={{
-              top: `${spotRect.top}px`,
-              left: `${spotRect.left + spotRect.width}px`,
-              right: 0,
-              height: `${spotRect.height}px`,
+              transform: `translate3d(${spotRightX}px, ${spotRect.top}px, 0) scale3d(${(spotRightW / vw).toFixed(5)}, ${(spotH / vh).toFixed(5)}, 1)`,
             }}
           />
           <div
@@ -307,12 +323,16 @@ export function TourOverlay() {
         data-dark={isDark || undefined}
         data-lockdown={state.lockdown}
         data-lang={state.lang}
+        data-cinema={state.cinemaMode || undefined}
+        data-clean-hud={state.cleanHud || undefined}
       >
-        <div className="to-crops" aria-hidden="true">
-          <i /><i /><i /><i />
-        </div>
+        {!state.cleanHud && (
+          <div className="to-crops" aria-hidden="true">
+            <i /><i /><i /><i />
+          </div>
+        )}
 
-        {showBanner && state.banner && (
+        {showBanner && state.banner && !state.cleanHud && (
           <div
             key={state.banner.seq}
             className="to-banner"
@@ -329,108 +349,114 @@ export function TourOverlay() {
           </div>
         )}
 
-        <nav className="to-bar" aria-label="导览控制条">
-          <div className="to-act-now" data-tour-act-readout="true">
-            <i className="to-rec-dot" aria-hidden="true" />
-            <b>{actNo}</b>
-            <span>{state.actCode || actMeta.code}</span>
-            <small>{fmtClock(state.elapsedSec)}</small>
-          </div>
-
-          <div className="to-steps" role="group" aria-label="导览章节">
-            {actList.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                className="to-step"
-                aria-current={idx === state.actIndex ? 'step' : undefined}
-                data-past={idx < state.actIndex || undefined}
-                data-tour-step={idx}
-                title={`${String(idx + 1).padStart(2, '0')} · ${item.code} (${item.label})`}
-                onClick={() => skipToAct(idx)}
-              >
-                {String(idx + 1).padStart(2, '0')}
-              </button>
-            ))}
-          </div>
-
-          <div className="to-ctrls">
-            <button
-              type="button"
-              className="to-icon-btn"
-              data-tour-ctrl="pause"
-              title={state.phase === 'paused' ? '继续播放 (Space)' : '暂停导览 (Space)'}
-              aria-label={state.phase === 'paused' ? '继续播放' : '暂停导览'}
-              onClick={() => togglePause()}
-            >
-              {state.phase === 'paused' ? '▶' : '❚❚'}
-            </button>
-            <button
-              type="button"
-              className="to-icon-btn"
-              data-tour-ctrl="next"
-              disabled={!canNext}
-              title="下一幕"
-              aria-label="下一幕"
-              onClick={() => canNext && skipToAct(nextAct)}
-            >
-              »
-            </button>
-            <button
-              type="button"
-              className="to-icon-btn"
-              data-tour-ctrl="mute"
-              title={state.muted ? '取消静音' : '静音'}
-              aria-label={state.muted ? '取消静音' : '静音'}
-              onClick={() => toggleMute()}
-            >
-              {state.muted ? '✕♪' : '♪'}
-            </button>
-            <div className="to-lang-seg" role="group" aria-label="语言切换 中 / EN / 日" data-tour-ctrl="lang">
-              <button
-                type="button"
-                className="to-lang-btn"
-                data-tour-lang="zh"
-                aria-pressed={isZh}
-                title="切换中文红皇后冷峻女声 (中文)"
-                onClick={() => setTourLang('zh')}
-              >
-                中
-              </button>
-              <button
-                type="button"
-                className="to-lang-btn"
-                data-tour-lang="en"
-                aria-pressed={isEn}
-                title="切换英文红皇后冷峻女声 (EN)"
-                onClick={() => setTourLang('en')}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                className="to-lang-btn"
-                data-tour-lang="ja"
-                aria-pressed={isJa}
-                title="切换日语 EVA 播报女声 (日本語)"
-                onClick={() => setTourLang('ja')}
-              >
-                日
-              </button>
+        {!state.cleanHud && (
+          <nav className="to-bar" data-cinema={state.cinemaMode || undefined} aria-label="导览控制条">
+            <div className="to-act-now" data-tour-act-readout="true">
+              <i className="to-rec-dot" aria-hidden="true" />
+              <b>{actNo}</b>
+              <span>{state.actCode || actMeta.code}</span>
+              <TourClock />
             </div>
-            <button
-              type="button"
-              className="to-esc-btn"
-              data-tour-ctrl="takeover"
-              title={liveShowcase ? '停止导览并接管探索 JakeMiler (Esc)' : '停止导览并在示例账号中自由体验 (Esc)'}
-              onClick={() => takeOverDemo()}
-            >
-              {liveShowcase ? 'ESC · 接管探索' : 'ESC · 接管体验'}
-            </button>
-          </div>
-        </nav>
 
-        {state.subtitle && state.lockdown !== 'finale' && (
+            {!state.cinemaMode && (
+              <>
+                <div className="to-steps" role="group" aria-label="导览章节">
+                  {actList.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="to-step"
+                      aria-current={idx === state.actIndex ? 'step' : undefined}
+                      data-past={idx < state.actIndex || undefined}
+                      data-tour-step={idx}
+                      title={`${String(idx + 1).padStart(2, '0')} · ${item.code} (${item.label})`}
+                      onClick={() => skipToAct(idx)}
+                    >
+                      {String(idx + 1).padStart(2, '0')}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="to-ctrls">
+                  <button
+                    type="button"
+                    className="to-icon-btn"
+                    data-tour-ctrl="pause"
+                    title={state.phase === 'paused' ? '继续播放 (Space)' : '暂停导览 (Space)'}
+                    aria-label={state.phase === 'paused' ? '继续播放' : '暂停导览'}
+                    onClick={() => togglePause()}
+                  >
+                    {state.phase === 'paused' ? '▶' : '❚❚'}
+                  </button>
+                  <button
+                    type="button"
+                    className="to-icon-btn"
+                    data-tour-ctrl="next"
+                    disabled={!canNext}
+                    title="下一幕"
+                    aria-label="下一幕"
+                    onClick={() => canNext && skipToAct(nextAct)}
+                  >
+                    »
+                  </button>
+                  <button
+                    type="button"
+                    className="to-icon-btn"
+                    data-tour-ctrl="mute"
+                    title={state.muted ? '取消静音' : '静音'}
+                    aria-label={state.muted ? '取消静音' : '静音'}
+                    onClick={() => toggleMute()}
+                  >
+                    {state.muted ? '✕♪' : '♪'}
+                  </button>
+                  <div className="to-lang-seg" role="group" aria-label="语言切换 中 / EN / 日" data-tour-ctrl="lang">
+                    <button
+                      type="button"
+                      className="to-lang-btn"
+                      data-tour-lang="zh"
+                      aria-pressed={isZh}
+                      title="切换中文红皇后冷峻女声 (中文)"
+                      onClick={() => setTourLang('zh')}
+                    >
+                      中
+                    </button>
+                    <button
+                      type="button"
+                      className="to-lang-btn"
+                      data-tour-lang="en"
+                      aria-pressed={isEn}
+                      title="切换英文红皇后冷峻女声 (EN)"
+                      onClick={() => setTourLang('en')}
+                    >
+                      EN
+                    </button>
+                    <button
+                      type="button"
+                      className="to-lang-btn"
+                      data-tour-lang="ja"
+                      aria-pressed={isJa}
+                      title="切换日语 EVA 播报女声 (日本語)"
+                      onClick={() => setTourLang('ja')}
+                    >
+                      日
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="to-esc-btn"
+                    data-tour-ctrl="takeover"
+                    title={liveShowcase ? '停止导览并接管探索 JakeMiler (Esc)' : '停止导览并在示例账号中自由体验 (Esc)'}
+                    onClick={() => takeOverDemo()}
+                  >
+                    {liveShowcase ? 'ESC · 接管探索' : 'ESC · 接管体验'}
+                  </button>
+                </div>
+              </>
+            )}
+          </nav>
+        )}
+
+        {showSubtitles && state.subtitle && (
           <div className="to-subs-wrap" data-sub-shift={subShift} aria-live="polite">
             <div
               key={`${state.lang}|${secondarySubtitle}|${state.subtitle.zh}`}

@@ -39,3 +39,10 @@ package-lock.json
 
 # Claude Code 聊天记录导出（7.8MB，给 Agy 读，不入库）
 design/handoff/claude-history/
+
+# 60fps Walkthrough & Promo 导出成品与 Remotion 临时媒体/依赖（不进版本库）
+out/promo/
+tooling/tour/promo-remotion/node_modules/
+tooling/tour/promo-remotion/public/clips/
+tooling/tour/promo-remotion/public/audio/
+tooling/tour/promo-remotion/out/

@@ -152,9 +152,13 @@ export default function EntryComparison({ shell = 'study', initialDesign, hold =
   const totalDossiers = activeDossierState?.total ?? null;
   // 真实登录态：档案列表还在读时不要先露出示例档案名（京都…），先占位；读完后只用真实档案 / 空槽。
   const slotsLoading = live && !slots;
-  const view: (Omit<EntryWorkbench, 'files'> & { files: string[] }) | null = picked
-    ? { ...picked, files: slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…'] : [...picked.files] }
-    : null;
+  const view: (Omit<EntryWorkbench, 'files'> & { files: string[] }) | null = useMemo(
+    () =>
+      picked
+        ? { ...picked, files: slots ? slots.map(d => d?.title ?? '＋ 新建档案') : live ? ['读取中…'] : [...picked.files] }
+        : null,
+    [picked, slots, live],
+  );
   const slotCount = view ? Math.max(1, view.files.length) : 4;
   /** 进入工作台的地址：真实档案带 dossier；空槽带 new=1（进去后新建）。 */
   const dossierQuery = (q: URLSearchParams, index: number) => { const d = slots?.[index]; if (d) q.set('dossier', d.id); else if (slots) q.set('new', '1'); return q; };
