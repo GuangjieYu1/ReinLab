@@ -465,45 +465,45 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 02 · ARCHIVE (15.000s – 27.857s | 6.0 bars @ 112 BPM)
-  // Ultra-tight Möbius orbit -> 3D ArchiveField -> extract X—013 -> RSCH
+  // Visual-first Möbius -> 3D ArchiveField -> RSCH transit; minimal atmospheric VO
   // =========================================================================
   {
     id: 'act-02-archive',
     num: 2,
     code: 'ARCHIVE',
-    label: '莫比乌斯档案',
-    en: 'MÖBIUS SELECTOR // 3D ARCHIVE FIELD',
+    label: '统一档案库',
+    en: 'UNIFIED ARCHIVE // SPECIALIZED LABS',
     startSec: 15.0,
     durationSec: 12.857,
     voUrl: '/tour/vo-02.mp3',
     voDelaySec: 0.4,
-    voDurationSec: 9.792,
+    voDurationSec: 10.824,
     voClips: [
       {
         id: 'vo-02',
         url: '/tour/vo-02.mp3',
         jaUrl: '/tour/ja/vo-02.mp3',
         atSec: 0.4,
-        durationSec: 9.792,
-        jaDurationSec: 10.896,
+        durationSec: 10.824,
+        jaDurationSec: 10.416,
         role: 'narrator',
       },
     ],
     subtitles: [
       {
         atSec: 0.4,
-        endSec: 5.8,
-        en: 'Start at the Möbius selector. Orbit seven labs, enter the 3D archive,',
-        ja: 'メビウス・セレクター起動。7ラボを周回し、三次元アーカイブへ移行。',
-        zh: '从莫比乌斯选择器启程。环轨巡航七座实验室，步入三维档案场，',
+        endSec: 5.4,
+        en: 'Seven specialized laboratories, unified under one archive—',
+        ja: '単一アーカイブで統合された七つの専門ラボ。',
+        zh: '七座各司其职的实验室，归于同一座统一档案库——',
         voice: 'narrator',
       },
       {
-        atSec: 5.8,
+        atSec: 5.4,
         endSec: 11.4,
-        en: 'pull dossier X—013, and enter Research.',
-        ja: '案巻 X-013 を抽出し、リサーチ台へ展開。',
-        zh: '抽取 X—013 案卷，直入实验研究台。',
+        en: 'each inquiry, discipline, film, journey, and codebase in its own dedicated workspace.',
+        ja: '調査、学習、映像、探索、開発が専用の知能環境で稼働する。',
+        zh: '每一项调研、学科、影像、外拍与工程，都在专属智能环境中独立演进。',
         voice: 'narrator',
       },
     ],
@@ -535,28 +535,28 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 03 · RSCH — RESEARCH LABORATORY (27.857s – 68.571s | 19.0 bars)
-  // Opener -> Zoom+Enter+Reply to Lead AI -> 6-Role Swarm -> 264 Bus / Audit Board / Synthesis
-  // -> 01 Master Deliverable inline provenance -> 03 Evidence Vault
+  // Opener -> Lead AI swarm dispatch -> Communication Bus / Audit Board / Synthesis
+  // -> Final Deliverable inline provenance -> Evidence Vault
   // =========================================================================
   {
     id: 'act-03-rsch',
     num: 3,
     code: 'RSCH',
-    label: '01 实验研究',
-    en: 'SECTION 01 // RESEARCH LABORATORY',
+    label: '实验研究',
+    en: 'RESEARCH LABORATORY',
     startSec: 27.857,
     durationSec: 40.714,
     voUrl: '/tour/vo-03a.mp3',
     voDelaySec: 0.6,
-    voDurationSec: 25.776,
+    voDurationSec: 26.544,
     voClips: [
       {
         id: 'vo-03a',
         url: '/tour/vo-03a.mp3',
         jaUrl: '/tour/ja/vo-03a.mp3',
         atSec: 0.6,
-        durationSec: 25.776,
-        jaDurationSec: 24.192,
+        durationSec: 26.544,
+        jaDurationSec: 26.184,
         role: 'narrator',
       },
       {
@@ -564,50 +564,50 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-03b.mp3',
         jaUrl: '/tour/ja/vo-03b.mp3',
         atSec: 27.8,
-        durationSec: 11.76,
-        jaDurationSec: 11.616,
+        durationSec: 12.552,
+        jaDurationSec: 12.216,
         role: 'narrator',
       },
     ],
     subtitles: [
       {
         atSec: 0.6,
-        endSec: 9.2,
-        en: 'To deliver high-stakes research without blind spots: set a budget, let a multi-agent team investigate and cross-audit, and output a fully traceable report.',
-        ja: '失敗の許されない徹底調査を完遂するため、予算を定め、自律調査と相互監査で全論拠を追跡可能な報告を出力。',
+        endSec: 9.8,
+        en: 'To deliver high-stakes deep research without blind spots: set a budget, let a multi-agent team investigate and cross-audit autonomously, and output a traceable report.',
+        ja: '失敗の許されない徹底調査のため、予算上限の下でマルチエージェントが自律調査と相互監査を実行し、全論拠を追跡可能な報告を出力する。',
         zh: '为完成一项不容有失的深度调研——设好预算，由多智能体团队自主调研、交叉审计，交付句句可溯源的定稿报告。',
         voice: 'narrator',
       },
       {
-        atSec: 9.2,
-        endSec: 16.4,
-        en: 'I send youth gaming policy and a budget cap to Lead AI; six specialist agents launch on the left.',
-        ja: '未成年ネットゲーム対策と予算を統括 AI へ下達、左の6席編成が即応。',
-        zh: '我向右下角负责人 AI 下达「未成年人网游防沉迷政策」与预算上限，回车即获响应，左侧六席编队即刻启动。',
+        atSec: 9.8,
+        endSec: 17.6,
+        en: 'A youth gaming policy brief and budget cap dispatch to Lead AI; six specialist agents mobilize instantly.',
+        ja: '群研ワークスペースで未成年ネットゲーム対策と予算を統括 AI へ下達、六席編成が即応。',
+        zh: '在群研现场向负责人 AI 下达「未成年人网游防沉迷政策」与预算上限，六席专职编队即刻启动。',
         voice: 'narrator',
       },
       {
-        atSec: 16.4,
-        endSec: 26.4,
-        en: 'Across the Bus, 264 messages debate and verify every claim, locking audit notes on the Board and distilling results under budget.',
-        ja: '通信バス264件の論戦と検証を経て、監査ボードへ記録、予算内で統合。',
-        zh: '通信总线内 264 条消息交锋审计，留言板落盘核验结论，并在预算内汇总可信发现。',
+        atSec: 17.6,
+        endSec: 27.2,
+        en: 'Across the Communication Bus, 264 messages debate and verify claims, locking Audit Board conclusions under budget.',
+        ja: '通信バス二百六十四件の検証を経て、監査ボードへ結論を記録、予算内で要旨を統合。',
+        zh: '通信总线内 264 条消息交锋审计，审计留言板落盘核验结论，并在预算内汇总可信发现。',
         voice: 'narrator',
       },
       {
         atSec: 27.8,
-        endSec: 34.0,
-        en: 'In Master Deliverable, refine the draft and click any inline citation for instant provenance.',
-        ja: '01 定稿で報告を精査し、文中引用から原文出典を即座に照合。',
-        zh: '切入 01 定稿精修文稿，点开任一行内溯源即可核验原始出处。',
+        endSec: 34.4,
+        en: 'On the Final Deliverable page, AI refines the manuscript while inline citations reveal exact provenance.',
+        ja: '最終稿ページで正式報告を精査し、文中引用から原文出典を即座に照合。',
+        zh: '在定稿页面协作精修正式报告，任一行内引文均可即时核验原文出处。',
         voice: 'narrator',
       },
       {
-        atSec: 34.0,
-        endSec: 39.6,
-        en: 'Open Evidence Vault: every paragraph maps one-to-one to verified sources.',
-        ja: '03 証拠庫では全段落が一次ソースと一対一対応。',
-        zh: '打开 03 证据库，每段论断与原始信源逐段一一对应。',
+        atSec: 34.4,
+        endSec: 40.4,
+        en: 'In the Evidence Vault, every paragraph aligns one-to-one with primary sources.',
+        ja: '証拠アーカイブでは全段落が一次ソースと一対一で対応。',
+        zh: '证据库内，文稿的每一段论断都与可审计的原始信源一一对应。',
         voice: 'narrator',
       },
     ],
@@ -743,98 +743,97 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 04 · CURR — CURRICULUM STUDIO (68.571s – 126.429s | 27.0 bars)
-  // 3D ArchiveField transit -> 6-Course Shelf -> 01 Contract zoom+Enter+reply
-  // -> 02 Library -> 03 Skill Map -> 04 Deep Learning (4.24s LIVE Read-Aloud Silence!)
-  // -> Companion zoom+Enter+reply + WB/Anatomy/Game -> 05 Exam Tear + Hermes
+  // 3D ArchiveField transit -> 6-Course Shelf -> Goal Clarification -> Research Library
+  // -> Skill Map -> Deep Learning (Live Read-Aloud Silence!) -> Companion -> Exam Room + Hermes
   // =========================================================================
   {
     id: 'act-04-curr',
     num: 4,
     code: 'CURR',
-    label: '02 学科课程',
-    en: 'SECTION 02 // CURRICULUM STUDIO',
+    label: '学科课程',
+    en: 'CURRICULUM STUDIO',
     startSec: 68.571,
     durationSec: 57.858,
     voUrl: '/tour/vo-04a.mp3',
     voDelaySec: 0.6,
-    voDurationSec: 34.272,
+    voDurationSec: 33.888,
     voClips: [
       {
         id: 'vo-04a',
         url: '/tour/vo-04a.mp3',
         jaUrl: '/tour/ja/vo-04a.mp3',
         atSec: 0.6,
-        durationSec: 34.272,
-        jaDurationSec: 34.56,
+        durationSec: 33.888,
+        jaDurationSec: 33.048,
         role: 'narrator',
       },
-      // 4.240s zero-VO listening window (35.160s -> 39.400s) for live `朗读本页` TTS!
+      // 4.912s zero-VO listening window (34.488s -> 39.400s) preserving `35.16..39.40s` live `朗读本页` TTS!
       {
         id: 'vo-04b',
         url: '/tour/vo-04b.mp3',
         jaUrl: '/tour/ja/vo-04b.mp3',
         atSec: 39.4,
-        durationSec: 14.688,
-        jaDurationSec: 15.96,
+        durationSec: 16.224,
+        jaDurationSec: 13.704,
         role: 'narrator',
       },
     ],
     subtitles: [
       {
         atSec: 0.6,
-        endSec: 9.0,
-        en: 'To build systematic mastery of any discipline from zero: pick a subject, gather global courses, learn interactively, and verify with exams and profiling.',
-        ja: 'ゼロから一分野の体系的知見を築くため、教材集約、対話学習、試験と測写で厳格に検証。',
+        endSec: 8.8,
+        en: 'To build systematic mastery of any discipline from zero: gather global courses, learn interactively, and verify with strict exams and profiling.',
+        ja: 'ゼロから一分野の体系的知見を築くため、世界中の教材を集約し柔軟に対話学習、試験と測写で厳格に検証する。',
         zh: '为从零建立一门学科的系统认知——任选课题，全网聚课、灵活互动学透，再以考场与测写严格验收。',
         voice: 'narrator',
       },
       {
-        atSec: 9.0,
-        endSec: 16.4,
-        en: 'Via the 3D archive, pull Ancient Sumerian—sitting beside Statistics, Quant Trading, and ATPCO fares.',
-        ja: '三次元アーカイブから『古シュメール語』を抽出。数理統計からクオンツ、ATPCO 運賃、古シュメール語まで網羅。',
-        zh: '回到三维档案场抽取《古苏美尔语》：课程架横跨数理统计等经典学科，与量化交易、ATPCO 国际运价、古苏美尔语等冷门专辑。',
+        atSec: 8.8,
+        endSec: 15.8,
+        en: 'The shelf spans Statistics alongside Quant Trading, ATPCO airfares, and Ancient Sumerian.',
+        ja: '数理統計などの王道学科からクオンツ取引、ATPCO 運賃、古シュメール語まで網羅。',
+        zh: '课程体系横跨数理统计等经典学科，也涵盖量化交易、ATPCO 国际运价与古苏美尔语等冷门专辑。',
         voice: 'narrator',
       },
       {
-        atSec: 16.4,
-        endSec: 21.0,
-        en: 'Enter a goal in Contract to issue a charter.',
-        ja: '01 契約で目標を入力し計画生成。',
-        zh: '在 01 澄清输入学习目标，回车即弹出定制学习契约。',
+        atSec: 15.8,
+        endSec: 20.6,
+        en: 'Goal Clarification turns a target into a structured charter.',
+        ja: '目標定義で学習計画を構造化。',
+        zh: '目标澄清将学习诉求凝练为结构化的定制契约。',
         voice: 'narrator',
       },
       {
-        atSec: 21.0,
-        endSec: 29.8,
-        en: 'In Library, three experts merge world syllabi, open PDFs, YouTube, GitHub, and Research dispatch.',
-        ja: '02 蔵書で3席会審、名門大綱、PDF、YouTube、GitHub、研究台連携を集約。',
-        zh: '02 群研与藏书汇聚三席会审、名校大纲、开源 PDF、YouTube、GitHub 与一键跳研究台。',
+        atSec: 20.6,
+        endSec: 29.6,
+        en: 'The Research Library unites three experts across world syllabi, open PDFs, YouTube, GitHub, and research dispatches.',
+        ja: '資料ライブラリでは三名の専門家が名門シラバス、公開 PDF、YouTube、GitHub、研究連携を統合。',
+        zh: '群研藏书汇聚三席专家会审、名校大纲、开源 PDF、YouTube、GitHub 与深度研究协同。',
         voice: 'narrator',
       },
       {
-        atSec: 29.8,
-        endSec: 35.2,
-        en: 'Map skills, enter Deep Learning, and listen aloud.',
-        ja: '03 地図を経て04 学習へ、本文朗読を再生。',
-        zh: '排布 03 技能地图，步入 04 深度学习，先听本页实景朗读。',
+        atSec: 29.6,
+        endSec: 34.6,
+        en: 'Beyond the Skill Map, Deep Learning begins with live narration.',
+        ja: 'スキルマップを経て、深層学習の本文朗読が始まる。',
+        zh: '经技能地图排布脉络，深度学习课堂以本页实景朗读展开沉浸阅读。',
         voice: 'narrator',
       },
-      // 35.2s -> 39.4s: clean live `朗读本页` TTS playback window
+      // 34.6s -> 39.4s: uncluttered live `朗读本页` TTS playback window
       {
         atSec: 39.4,
-        endSec: 49.0,
-        en: 'Stalled on a passage, I prompt the Companion Tutor—rendering a full whiteboard diagram, interactive grammar machine, and cuneiform tablet drill.',
-        ja: '疑問点は伴走チューターへ質問。完全な板書図解、対話型原理機、楔形文字タブレット演習を即時展開。',
-        zh: '向伴学助手输入提问，回车即出完整板书、互动原理机与真实楔形文字泥板游戏。',
+        endSec: 48.6,
+        en: 'When a passage stalls, the Companion Tutor renders complete whiteboard diagrams, interactive grammar machines, and cuneiform tablet drills.',
+        ja: '疑問点は伴走チューターが完全な板書図解、対話型原理機、楔形文字タブレット演習で可視化。',
+        zh: '遇到晦涩难点，伴学助手即时给出完整板书图解、互动原理机与真实楔形文字泥板演练。',
         voice: 'narrator',
       },
       {
-        atSec: 49.0,
-        endSec: 55.4,
-        en: 'At mastery, I unseal the Exam Packet while Hermes profiles how I learn.',
-        ja: '仕上げに05 試験袋を開封検証し、エルメスが学習特性を記録。',
-        zh: '在 05 考场撕封验收，并由 Hermes 测写师持续刻画能力画像。',
+        atSec: 48.6,
+        endSec: 55.7,
+        en: 'Mastery concludes in the Exam Room—unsealing a strict test packet while Hermes profiles learning patterns.',
+        ja: '仕上げに試験室で封印試験を検証し、エルメスが学習特性を記録する。',
+        zh: '在考场验收撕封严考，并由 Hermes 测写师持续沉淀能力画像。',
         voice: 'narrator',
       },
     ],
@@ -984,7 +983,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           inputSelector: '#curr-tutor-ta',
           streamSelector: '#curr-tutor-body',
           userText: '这段没听懂，画图讲一下',
-          aiReplyText: '收到，已为你展开完整板书图解、互动原理机与楔形文字泥板工坊。',
+          aiReplyText: '已展开完整板书图解、互动原理机与楔形文字泥板工坊。',
           aiSenderLabel: '伴学助手',
           typeDurationMs: 1100,
           zoomScale: 1.22,
@@ -1020,29 +1019,29 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 05 · CRTV — CREATIVE STUDIO (126.429s – 180.000s | 25.0 bars)
-  // 3D ArchiveField transit -> 01 世界 (解语花 zoom+Enter+reply + halls + swarm scout)
-  // -> 02 正文 -> 03 分镜 (3D Orbit -> Shot 06 tune -> Shot 08 Pre-vis vs Final 1:1!)
-  // -> 04 素材 (Curated Vault 5 categories + `→ 视频导演`)
+  // 3D ArchiveField transit -> World & Sets -> Script
+  // -> 3D Storyboard (Live Blender Orbit -> Pre-vis & Character Orientation -> Pre-vis vs Final 1:1!)
+  // -> Asset Vault (5 craft categories + Video Director handoff)
   // =========================================================================
   {
     id: 'act-05-crtv',
     num: 5,
     code: 'CRTV',
-    label: '03 视觉创作',
-    en: 'SECTION 03 // CREATIVE STUDIO',
+    label: '视觉创作',
+    en: 'CREATIVE STUDIO',
     startSec: 126.429,
     durationSec: 53.571,
     voUrl: '/tour/vo-05a.mp3',
     voDelaySec: 0.6,
-    voDurationSec: 25.032,
+    voDurationSec: 27.936,
     voClips: [
       {
         id: 'vo-05a',
         url: '/tour/vo-05a.mp3',
         jaUrl: '/tour/ja/vo-05a.mp3',
         atSec: 0.6,
-        durationSec: 25.032,
-        jaDurationSec: 27.984,
+        durationSec: 27.936,
+        jaDurationSec: 26.664,
         role: 'narrator',
       },
       {
@@ -1050,8 +1049,8 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-05b.mp3',
         jaUrl: '/tour/ja/vo-05b.mp3',
         atSec: 29.4,
-        durationSec: 7.944,
-        jaDurationSec: 10.08,
+        durationSec: 8.616,
+        jaDurationSec: 8.304,
         role: 'narrator',
       },
       {
@@ -1059,50 +1058,50 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-05c.mp3',
         jaUrl: '/tour/ja/vo-05c.mp3',
         atSec: 40.6,
-        durationSec: 11.496,
-        jaDurationSec: 10.824,
+        durationSec: 11.136,
+        jaDurationSec: 11.448,
         role: 'narrator',
       },
     ],
     subtitles: [
       {
         atSec: 0.6,
-        endSec: 8.6,
-        en: 'To direct a controllable promo film: stage 1:1 3D sets and decompose craft, ending gacha for precise video.',
-        ja: '高精度に制御された映像を制作するため、1対1三次元セットと素材分解でガチャを脱却、狙い通りに出力。',
+        endSec: 9.0,
+        en: 'To shoot a controllable promo film or short: stage 1:1 3D sets and decompose craft, ending gacha for precise final video.',
+        ja: '高精度に制御された映像制作のため、一対一三次元セットと素材分解でガチャ依存を排し狙い通りに出力する。',
         zh: '为拍摄一部高可控的宣传片或影视短片——用 1:1 三维搭景预演与素材拆解，告别抽卡，精准可控地生成成片。',
         voice: 'narrator',
       },
       {
-        atSec: 8.6,
-        endSec: 18.0,
-        en: 'Through the archive, open the National Maritime Museum film. Brief Jieyuhua in World—exhibition halls and swarm scouting light up instantly.',
-        ja: 'アーカイブ経由で『天津国家海洋博物館』へ。01 世界で解語花へ1対1構築を指示、展示ホールと群研調査が即応。',
-        zh: '穿过档案场进入《天津国家海洋博物馆宣传片》。在 01 世界向解语花下达 1:1 搭景指令，回车响应并点亮左侧展厅与群研采景。',
+        atSec: 9.0,
+        endSec: 18.2,
+        en: 'In World and Sets for the National Maritime Museum film, a 1:1 brief activates exhibition halls and swarm scouting.',
+        ja: '天津国家海洋博物館の世界観・セットでは、建築指示により展示ホール群と群研ロケ調査が即応。',
+        zh: '在《天津国家海洋博物馆宣传片》的世界观与实景中，1:1 搭景设定同步激活展厅矩阵与群研采景。',
         voice: 'narrator',
       },
       {
-        atSec: 18.0,
+        atSec: 18.2,
         endSec: 28.6,
-        en: "Lock Script, orbit real Blender architecture in Storyboard, then preview Shot Six and tune Lin Xi's heading.",
-        ja: '02 脚本を確定し、03 絵コンテで実寸 Blender 空間を周回、カット06で林汐の向きを調整。',
-        zh: '02 正文锁定剧本；03 分镜环绕 1:1 Blender 实景，镜 06 预演并微调林汐朝向。',
+        en: 'Script locks narrative beats. On the 3D Storyboard, live Blender architecture orbits while configuring shot pre-visualization and adjusting character orientation.',
+        ja: '脚本で展開を確定し、3D絵コンテで実寸 Blender 空間を周回——ショットのプリビズを設定しキャラクターの向きを調整する。',
+        zh: '剧本正文锁定叙事节拍；在三维分镜环绕 1:1 Blender 实景，设置镜头预演并调整角色朝向。',
         voice: 'narrator',
       },
       {
         atSec: 29.4,
-        endSec: 39.5,
-        en: 'Shot Eight: 3D pre-vis video first—now the final rendered film. Exact 1:1 framing.',
-        ja: 'カット08。三次元プレビズ映像、続いて採用済み本編。構図・動線、1対1で完全一致。',
-        zh: '镜 08 对比：先播三维预演视频，再切已选成片——1:1 构图精准对应。',
+        endSec: 38.2,
+        en: 'Compare the 3D pre-vis video directly against the final rendered film—exact 1:1 framing and blocking, zero guesswork.',
+        ja: '3Dプリビズ映像と最終本編を直接比較。構図も動線も一対一で完全に一致する。',
+        zh: '对比三维预演视频与最终成片，构图与调度 1:1 精准对应，彻底告别抽卡。',
         voice: 'narrator',
       },
       {
         atSec: 40.6,
-        endSec: 52.1,
-        en: 'In the curated Vault, decompose clips into characters, scenes, camera moves, 24fps acting beats, and motions—then send them to Video Director in one click.',
-        ja: '04 厳選素材庫で人物、背景、カメラワーク、24フレーム演技、モーションへ分解。ワンクリックでビデオ監督へ転送。',
-        zh: '04 精选素材库拆解人物、场景、运镜、24 帧表演与动作，一键「→ 视频导演」带回分镜。',
+        endSec: 52.2,
+        en: 'In the Asset Vault, footage decomposes into characters, scenes, camera paths, 24fps acting beats, and character walk motions—ready for video direction.',
+        ja: 'アセット庫で参考映像を人物、背景、カメラワーク、二十四フレーム演技、キャラクター歩行モーションへ分解し、そのまま映像演出へ再利用できる。',
+        zh: '精选素材库将参考影片拆解为人物、场景、运镜、24 帧表演与角色漫步等动作资产，随时回流视频导演复用。',
         voice: 'narrator',
       },
     ],
@@ -1121,15 +1120,15 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
 
-      // `01 世界`: Zoom+Enter+Reply to `解语花` -> light up left 1:1 Blender halls!
+      // World & Sets: Zoom+Enter+Reply to `解语花` -> light up left 1:1 Blender halls!
       {
         atSec: 5.8,
         action: {
           type: 'simulate-chat-turn',
           inputSelector: 'aside.cr-shell-dock form.ad-input textarea',
           streamSelector: 'aside.cr-shell-dock .ad-stream',
-          userText: '锁定国家海洋博物馆 1:1 三维展厅尺度与林汐造型资产，拒绝抽卡式生视频。',
-          aiReplyText: '已锁定 1:1 展厅实景尺度与林汐资产设定，左侧展厅矩阵与群研采景已同步点亮。',
+          userText: '锁定国家海洋博物馆 1:1 三维展厅尺度与角色造型资产，拒绝抽卡式生视频。',
+          aiReplyText: '已锁定 1:1 展厅实景尺度与角色造型设定，展厅矩阵与群研采景已同步就绪。',
           aiSenderLabel: '解语花',
           typeDurationMs: 2100,
           zoomScale: 1.24,
@@ -1150,20 +1149,20 @@ export const TOUR_ACTS: readonly TourAct[] = [
         },
       },
 
-      // `02 正文`
+      // Script
       {
         atSec: 13.4,
-        action: { type: 'click-tab', label: '正文', beaconLabel: '02 STRUCTURED SCRIPT' },
+        action: { type: 'click-tab', label: '正文', beaconLabel: 'STRUCTURED SCRIPT' },
       },
       {
         atSec: 14.3,
         action: { type: 'scroll-panel', selector: '.nv-ms', toRatio: 0.42, durationMs: 1600 },
       },
 
-      // `03 分镜`: live 3D Blender orbit -> Shot 06 preview & live-tune -> Shot 08 dual MP4 comparison!
+      // 3D Storyboard: live Blender orbit -> Shot pre-vis & character orientation -> dual MP4 1:1 comparison!
       {
         atSec: 16.4,
-        action: { type: 'click-tab', label: '分镜', beaconLabel: '03 LIVE 3D STAGE' },
+        action: { type: 'click-tab', label: '分镜', beaconLabel: 'LIVE 3D STORYBOARD' },
       },
       {
         atSec: 17.8,
@@ -1178,7 +1177,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
       },
       {
         atSec: 20.8,
-        action: { type: 'select-shot', shotNumber: 6, beaconLabel: 'SHOT 06 · 中华海洋文明展厅' },
+        action: { type: 'select-shot', shotNumber: 6, beaconLabel: '中华海洋文明展厅 · 预演镜位' },
       },
       {
         atSec: 22.0,
@@ -1187,12 +1186,12 @@ export const TOUR_ACTS: readonly TourAct[] = [
           previewFirstMs: 1100,
           durationMs: 3400,
           deltaDeg: 38,
-          beaconLabel: 'SHOT 06 · PREVIEW & TUNE 林汐',
+          beaconLabel: '3D PRE-VIS · 调整角色朝向',
         },
       },
       {
         atSec: 28.4,
-        action: { type: 'select-shot', shotNumber: 8, beaconLabel: 'SHOT 08 · 发现之旅展厅' },
+        action: { type: 'select-shot', shotNumber: 8, beaconLabel: '发现之旅展厅 · 1:1 对比镜位' },
       },
       {
         atSec: 29.6,
@@ -1206,7 +1205,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           playMs: 4200,
           muted: true,
           duckGain: 0.22,
-          beaconLabel: 'SHOT 08 · 预演视频 (3D PRE-VIS)',
+          beaconLabel: '预演视频 (3D PRE-VIS)',
         },
       },
       {
@@ -1217,7 +1216,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           playMs: 4600,
           muted: false,
           duckGain: 0.22,
-          beaconLabel: 'SHOT 08 · 已选成片 (1:1 FINAL FILM)',
+          beaconLabel: '已选成片 (1:1 FINAL FILM)',
         },
       },
       {
@@ -1225,10 +1224,10 @@ export const TOUR_ACTS: readonly TourAct[] = [
         action: { type: 'audio-duck', gain: null, fadeMs: 280 },
       },
 
-      // `04 素材`: Video Decompose + 5 vault categories + `→ 视频导演` spotlight
+      // Asset Vault: Video Decompose + 5 vault categories + Video Director handoff
       {
         atSec: 40.2,
-        action: { type: 'click-tab', label: '素材', beaconLabel: '04 CURATED VAULT' },
+        action: { type: 'click-tab', label: '素材', beaconLabel: 'CURATED ASSET VAULT' },
       },
       {
         atSec: 41.4,
@@ -1289,7 +1288,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           type: 'inspect-vault',
           category: 'motion',
           titleMatch: '林汐·展厅漫步仰望',
-          beaconLabel: 'VAULT · 动作 林汐漫步',
+          beaconLabel: 'VAULT · 动作 角色漫步',
         },
       },
       {
@@ -1298,7 +1297,7 @@ export const TOUR_ACTS: readonly TourAct[] = [
           type: 'spotlight',
           selector: 'aside.vt-right .vt-foot .vt-carry button',
           textMatch: '视频导演',
-          beaconLabel: '→ 视频导演 · ONE-CLICK BRING-BACK',
+          beaconLabel: 'VIDEO DIRECTOR · ASSET HANDOFF',
           durationMs: 1400,
           sfx: 'extract',
         },
@@ -1308,29 +1307,28 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 06 · EXPL — EXPLORATION STUDIO (180.000s – 225.000s | 21.0 bars)
-  // 3D ArchiveField transit -> 01 计划 (旅拍搭档 zoom+Enter+reply)
-  // -> 02 机位 (Stop 0 3D Whitebox sun sweep + 机位视角 + 转向/俯仰)
-  // -> 03 现场 -> 04 回顾 -> 01 计划 ▶ 预演 (5.7s pure music coastal swell!)
+  // 3D ArchiveField transit -> Itinerary -> Vantage Spots & 3D Whitebox
+  // -> Field Kit -> Post-Shoot Review -> Aerial Shoreline Rehearsal (6.09s pure music swell!)
   // =========================================================================
   {
     id: 'act-06-expl',
     num: 6,
     code: 'EXPL',
-    label: '04 规划探索',
-    en: 'SECTION 04 // EXPLORATION STUDIO',
+    label: '规划探索',
+    en: 'EXPLORATION STUDIO',
     startSec: 180.0,
     durationSec: 45.0,
     voUrl: '/tour/vo-06a.mp3',
     voDelaySec: 0.6,
-    voDurationSec: 24.48,
+    voDurationSec: 23.664,
     voClips: [
       {
         id: 'vo-06a',
         url: '/tour/vo-06a.mp3',
         jaUrl: '/tour/ja/vo-06a.mp3',
         atSec: 0.6,
-        durationSec: 24.48,
-        jaDurationSec: 25.944,
+        durationSec: 23.664,
+        jaDurationSec: 25.152,
         role: 'narrator',
       },
       {
@@ -1338,8 +1336,8 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-06b.mp3',
         jaUrl: '/tour/ja/vo-06b.mp3',
         atSec: 27.8,
-        durationSec: 11.064,
-        jaDurationSec: 11.496,
+        durationSec: 11.112,
+        jaDurationSec: 10.008,
         role: 'narrator',
       },
     ],
@@ -1347,41 +1345,41 @@ export const TOUR_ACTS: readonly TourAct[] = [
       {
         atSec: 0.6,
         endSec: 8.6,
-        en: 'To execute a high-craft travel or location shoot: collect real spots, preview lighting in a 3D whitebox, and bridge scouting with review.',
-        ja: '高品質な旅撮影や商業ロケのため、実在スポット収集と三次元ホワイトモデル検証でロケハンから振り返りまで統合。',
+        en: 'To execute a high-craft travel or location shoot: collect real spots, rehearse lighting in a 3D whitebox, and unite scouting with review.',
+        ja: '高品質な旅撮影や商業ロケのため、実在スポット収集と三次元白模型の事前検証でロケハンから振り返りまで一貫統合する。',
         zh: '为完成一次高质量的旅行与商业外拍——搜集真实机位、进三维白模预演光影构图，一站打通出发勘景与归来回顾。',
         voice: 'narrator',
       },
       {
         atSec: 8.6,
         endSec: 16.4,
-        en: "In Dalian's winter coast, I brief my Travel Companion—Xiaohongshu spots and sheltered routes pop up instantly.",
-        ja: '大連「星海広場・12月16日」へ。旅拍パートナーへ要望送信、小紅書スポットと防風ルートが即応。',
-        zh: '切入大连冬日海岸案卷「星海广场 · 12月16日」，向旅拍搭档输入诉求，回车即弹出小红书机位与避风动线。',
+        en: "On Dalian's winter coast, Itinerary pairs the Travel Companion with Xiaohongshu spots and sheltered routes.",
+        ja: '大連の冬海岸の行程計画で、旅拍パートナーが小紅書スポットと防風ルートを即座に編成。',
+        zh: '在大连冬日海岸的行程规划中，旅拍搭档即时汇聚小红书真实机位与避风动线。',
         voice: 'narrator',
       },
       {
         atSec: 16.4,
-        endSec: 26.6,
-        en: 'In Spots, open the 3D whitebox, sweep sunlight from noon to dusk, switch to camera view, and tune yaw and pitch.',
-        ja: '02 機位でホワイトモデル起動、太陽時刻で明暗を走査、カメラ視点で方位と仰角を調整。',
-        zh: '在 02 机位打开三维白模，扫太阳时间轴看明暗变化，切机位视角精调转向与俯仰。',
+        endSec: 25.8,
+        en: 'In Vantage Spots and 3D Whitebox, sweeping solar time reveals light shifts while camera view refines yaw and pitch.',
+        ja: 'ロケ地・3D白模型で太陽時刻の明暗を走査し、カメラ視点から方位と仰角を事前調整。',
+        zh: '在机位与三维白模中扫动太阳时间轴观察明暗变化，于机位视角下精调转向与俯仰构图。',
         voice: 'narrator',
       },
       {
         atSec: 27.8,
         endSec: 34.8,
-        en: 'Carry the offline kit in Field to shoot and log notes. Gather photos and travelogue in Review.',
-        ja: '03 現場でオフライン携帯記録、帰還後は04 振り返りで写真と紀行を統合。',
-        zh: '在 03 现场离线带走与实地记录；归来后在 04 回顾汇集实拍画廊与图文游记。',
+        en: 'Field Kit supports offline capture and notes. Post-Shoot Review unifies photos and travelogue.',
+        ja: '現場キットがオフライン記録を支え、振り返りで実写ギャラリーと紀行を統合。',
+        zh: '现场勘景支持离线带走与实地记录，归来回顾汇集实拍画廊与图文游记。',
         voice: 'narrator',
       },
       {
         atSec: 34.8,
-        endSec: 39.4,
-        en: 'Back in Plan, launch Live Rehearsal and fly the coastline.',
-        ja: '計画へ戻りプレビュー再生——海岸線上空を滑空。',
-        zh: '回到计划点击「▶ 预演」，沿海岸线飞越全部机位。',
+        endSec: 39.0,
+        en: 'Finally, aerial rehearsal glides across the coastline.',
+        ja: '最後は海岸線上空のライブ・リハーサルへ。',
+        zh: '最后以实景航线预演掠过整条海岸线。',
         voice: 'narrator',
       },
     ],
@@ -1517,40 +1515,38 @@ export const TOUR_ACTS: readonly TourAct[] = [
   // =========================================================================
   // ACT 07 · ENGR — ENGINEERING PLATFORM (225.000s – 289.286s | 30.0 bars)
   // 3D ArchiveField transit + Prelogin guard @ 5.6s
-  // -> 01 地图 (26-repo call-chain sweep + 4.05s Live Explainer MP4 silence + CodeGraph + 19 Iron Laws)
-  // -> 02 拍板 (UI bug + screenshot + Enter -> CHG-013 & DSH 主控)
-  // -> 03 落地 (`engr-build-flow`: TSK-231 state progression + 阶段轨迹 / Git Diff / 执行日志)
-  // -> 04 验收 (Pre-logged-in live admin edit page + TC-TOUR-01 automated verify + green PASS!)
+  // -> Architecture Map + 4.19s Live Explainer MP4 Silence + CodeGraph + System Iron Laws
+  // -> Decision Board -> Task Execution (`engr-build-flow`) -> Verification Page (Live Edit Verify!)
   // =========================================================================
   {
     id: 'act-07-engr',
     num: 7,
     code: 'ENGR',
-    label: '05 工程开发',
-    en: 'SECTION 05 // ENGINEERING PLATFORM',
+    label: '工程开发',
+    en: 'ENGINEERING PLATFORM',
     startSec: 225.0,
     durationSec: 64.286,
     voUrl: '/tour/vo-07a.mp3',
     voDelaySec: 0.6,
-    voDurationSec: 16.488,
+    voDurationSec: 16.608,
     voClips: [
       {
         id: 'vo-07a',
         url: '/tour/vo-07a.mp3',
         jaUrl: '/tour/ja/vo-07a.mp3',
         atSec: 0.6,
-        durationSec: 16.488,
-        jaDurationSec: 16.752,
+        durationSec: 16.608,
+        jaDurationSec: 16.056,
         role: 'narrator',
       },
-      // 4.048s zero-VO listening window (17.352s -> 21.400s) for live `02 架构讲解视频` MP4!
+      // 4.192s zero-VO listening window (17.208s -> 21.400s) preserving `17.35..21.40s` live Explainer Video MP4!
       {
         id: 'vo-07b',
         url: '/tour/vo-07b.mp3',
         jaUrl: '/tour/ja/vo-07b.mp3',
         atSec: 21.4,
-        durationSec: 21.816,
-        jaDurationSec: 23.616,
+        durationSec: 22.392,
+        jaDurationSec: 23.712,
         role: 'narrator',
       },
       {
@@ -1558,8 +1554,8 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-07c.mp3',
         jaUrl: '/tour/ja/vo-07c.mp3',
         atSec: 46.4,
-        durationSec: 15.048,
-        jaDurationSec: 16.176,
+        durationSec: 15.768,
+        jaDurationSec: 16.68,
         role: 'narrator',
       },
     ],
@@ -1567,57 +1563,57 @@ export const TOUR_ACTS: readonly TourAct[] = [
       {
         atSec: 0.6,
         endSec: 9.8,
-        en: 'To automate multi-repo software development: see every cross-repo call chain, let Lead decide and ship code, and run natural-language browser verification.',
-        ja: '実運用マルチリポジトリ開発の全自動化のため、横断構造の可視化、主控による実装、自然言語自動検証を統合。',
+        en: 'To automate multi-repo software development: map cross-repo architecture, let Lead decide and ship code, and run natural-language verification.',
+        ja: '実運用マルチリポジトリ開発の全自動化のため、横断構造可視化、主控による実装、自然言語自動検証を統合。',
         zh: '为实现真实多仓软件的全自动化开发——看透跨仓架构、让主控拍板改码，并用自然语言驱动真机自动化验收。',
         voice: 'narrator',
       },
       {
         atSec: 9.8,
-        endSec: 17.4,
-        en: 'Across 26 Smart Tourism repos, sweep Architecture Map—and play the explainer.',
-        ja: '26リポジトリ『スマート観光』の01 マップで呼び出し連鎖を点灯、解説動画を再生。',
-        zh: '切入 26 仓《智慧文旅多仓平台》：在 01 地图横扫全景架构点亮调用链，实播架构讲解视频。',
+        endSec: 17.3,
+        en: 'Across 26 Smart Tourism repos, Architecture Map lights up call chains alongside an Explainer Video.',
+        ja: '二十六リポジトリの全体構成図が呼び出し連鎖を点灯し、構成解説映像を生成。',
+        zh: '面对 26 座真实代码仓构成的智慧文旅平台，全景架构图即时点亮跨仓调用链，并配套架构讲解视频。',
         voice: 'narrator',
       },
-      // 17.4s -> 21.4s: live `02 架构讲解视频` MP4 playback window
+      // 17.3s -> 21.4s: live Explainer Video MP4 playback window
       {
         atSec: 21.4,
-        endSec: 27.0,
-        en: 'Check CodeGraph AST dependencies and nineteen Iron Laws.',
-        ja: 'CodeGraph の AST 依存と19の鉄則を確認。',
-        zh: '检视 CodeGraph 跨仓依赖与 19 条系统铁律。',
+        endSec: 26.8,
+        en: 'CodeGraph maps AST dependencies alongside nineteen System Iron Laws.',
+        ja: 'コードグラフが AST 依存を可視化し、十九のシステム鉄則が品質を防衛。',
+        zh: '代码图谱呈现跨仓 AST 依赖，十九条系统铁律守护工程红线。',
         voice: 'narrator',
       },
       {
-        atSec: 27.0,
-        endSec: 36.2,
-        en: 'In Plan, report a UI bug with a screenshot and hit Enter—DSH Lead diagnoses Change zero thirteen.',
-        ja: '02 決定で画面崩れとスクショを送信、DSH 主控が CHG-013 を裁定。',
-        zh: '在 02 拍板输入界面缺陷并贴上截图，回车交由 DSH 主控决策 CHG-013。',
+        atSec: 26.8,
+        endSec: 36.0,
+        en: 'On the Decision Board, a layout defect brief and live screenshot route to DSH Lead for diagnosis.',
+        ja: '仕様決定で画面崩れと実機スクショを受け、DSH 主控が原因を特定し修正を指令。',
+        zh: '需求拍板接收界面缺陷描述与实机截图，DSH 主控即刻定位根因并派发修正。',
         voice: 'narrator',
       },
       {
-        atSec: 36.2,
+        atSec: 36.0,
         endSec: 45.2,
-        en: 'In Build, track task TSK-231 advancing from queued and running to build and ready-to-verify, with stage trace, Git Diff, and logs.',
-        ja: '03 実装ではタスク TSK-231 の待機・実行・修正ビルド・検証待ちへの遷移を、段階軌跡、Git Diff、実行ログで追跡。',
-        zh: '在 03 落地追踪 TSK-231 从已派发、执行中、改码编译到待验收的流转状态，逐项查看阶段轨迹、Git Diff 与执行日志。',
+        en: 'In Task Execution, the dispatched fix flows from queued and running through code build to ready-for-verification—with stage traces, Git Diff, and logs.',
+        ja: '実装フローでは派発タスクが待機、実行、ビルド、検証待ちへ遷移する全工程を段階軌跡、Git Diff、実行ログで追跡。',
+        zh: '在任务落地中，已派发任务沿队列、执行、改码编译至待验收一路流转，阶段轨迹、Git Diff 与执行日志全程可查。',
         voice: 'narrator',
       },
       {
         atSec: 46.4,
-        endSec: 59.0,
-        en: 'In Verify, inside the live authenticated admin editing workspace, a natural-language test card drives the real browser with step telemetry, captures live traffic, and seals a green pass.',
-        ja: '04 検証。認証済みの実稼働管理編集画面にて、自然言語テストカードが実ブラウザを自動駆動。ステップ計測と実通信ログを捕捉し緑の通過を確定。',
-        zh: '在 04 验收已就绪的真实管理后台与业务编辑页内，自然语言测试卡实机驱动浏览器、高亮步骤遥测、抓取真实流量并落盘绿色「通过」。',
+        endSec: 59.4,
+        en: 'On the Verification Page, inside the authenticated admin editing workspace, a natural-language test card drives the real browser with step telemetry, captures live traffic, and seals a green pass.',
+        ja: '検証ページでは、認証済みの実稼働管理編集画面上で自然言語テストカードが実ブラウザを自動駆動。ステップ計測と実通信ログを捕捉し緑の通過を確定。',
+        zh: '在验收页面已就绪的真实管理后台与业务编辑页内，自然语言测试卡实机驱动浏览器、高亮步骤遥测、抓取真实流量并落盘绿色「通过」。',
         voice: 'narrator',
       },
       {
-        atSec: 59.0,
-        endSec: 62.6,
-        en: 'Five labs, one operating system.',
-        ja: '5ラボ、単一 OS。',
+        atSec: 59.4,
+        endSec: 63.1,
+        en: 'Five laboratories, one operating system.',
+        ja: '五つのラボ、単一のオペレーティングシステム。',
         zh: '五座实验室，同一套操作系统。',
         voice: 'narrator',
       },
@@ -1743,28 +1739,28 @@ export const TOUR_ACTS: readonly TourAct[] = [
 
   // =========================================================================
   // ACT 08 · OPEN JAW — 戛然而止半开口收尾 (289.286s – 313.929s | 11.5 bars)
-  // 06 AUTO & 07 DATA -> Glitch -> 440Hz Muffle + Obsidian #080808 ∞
+  // Automation & Data -> Glitch -> 440Hz Muffle + Obsidian #080808 ∞
   // -> Cold System / EVA NERV Bridge PA -> Exact Bar 146.0 Downbeat Cut (312.857s)!
   // =========================================================================
   {
     id: 'act-08-open-jaw',
     num: 8,
     code: 'OPEN JAW',
-    label: '06·07 信号待续',
-    en: 'SIGNAL SUSPENDED // 06 AUTO · 07 DATA',
+    label: '信号待续',
+    en: 'SIGNAL SUSPENDED // AUTO · DATA',
     startSec: 289.286,
     durationSec: 24.643,
     voUrl: '/tour/vo-08a.mp3',
     voDelaySec: 0.3,
-    voDurationSec: 11.208,
+    voDurationSec: 11.784,
     voClips: [
       {
         id: 'vo-08a',
         url: '/tour/vo-08a.mp3',
         jaUrl: '/tour/ja/vo-08a.mp3',
         atSec: 0.3,
-        durationSec: 11.208,
-        jaDurationSec: 11.856,
+        durationSec: 11.784,
+        jaDurationSec: 12.504,
         role: 'narrator',
       },
       {
@@ -1772,38 +1768,38 @@ export const TOUR_ACTS: readonly TourAct[] = [
         url: '/tour/vo-08b.mp3',
         jaUrl: '/tour/ja/vo-08b.mp3',
         atSec: 13.5,
-        durationSec: 7.896,
-        jaDurationSec: 9.01,
+        durationSec: 7.32,
+        jaDurationSec: 8.506,
         role: 'security',
       },
     ],
     subtitles: [
       {
         atSec: 0.3,
-        endSec: 6.2,
+        endSec: 6.4,
         en: 'Five labs online. Two converging: Automation, turning repeat work into autonomous workflows—',
-        ja: '5ラボ稼働中。残る2部門、接続待機。06 オートメーション——反復業務の自律化。',
-        zh: '五座实验室已上线。另有两座正在汇合：06 自动化——为将高频业务固化为全天候自主运转的工作流；',
+        ja: '五つのラボ稼働中。残る二部門が接続待機。オートメーション部門は反復業務を自律化、',
+        zh: '五座实验室已上线。另有两座正在汇合：自动化工作台——为将高频业务固化为全天候自主运转的工作流；',
         voice: 'narrator',
       },
       {
-        atSec: 6.2,
-        endSec: 12.2,
-        en: 'and Data, turning signals into traceable decisions.',
-        ja: '07 データ——業務データの意思決定基盤化。',
-        zh: '07 数据分析——为把繁杂业务数据沉淀为可追溯的决策依据。',
+        atSec: 6.4,
+        endSec: 12.8,
+        en: 'and Data, turning operational data into traceable decisions.',
+        ja: 'データ解析部門は業務データを追跡可能な判断根拠へ。',
+        zh: '数据工程台——为把繁杂业务数据沉淀为可追溯的决策依据。',
         voice: 'narrator',
       },
       {
         atSec: 13.5,
-        endSec: 19.2,
-        en: 'SIGNAL SUSPENDED — Sector 06 Automation, Sector 07 Data.',
-        ja: '信号保留。セクション 06 オートメーション、セクション 07 データ——接続待機中。',
-        zh: '信号暂悬——06 自动化部门、07 数据分析部门连接待命中。',
+        endSec: 19.0,
+        en: 'SIGNAL SUSPENDED — Automation sector and Data sector awaiting link.',
+        ja: '信号保留。オートメーション部門、データ解析部門——接続待機中。',
+        zh: '信号暂悬——自动化工作台、数据工程台连接待命中。',
         voice: 'security',
       },
       {
-        atSec: 19.2,
+        atSec: 19.0,
         endSec: 23.5,
         en: 'NEXT CHAPTER PENDING.',
         ja: '次章、待機。',

@@ -78,11 +78,10 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
+            "rate": "+4%",
             "pitch": "-1Hz",
             "text": (
-                "Start at the Möbius selector. Orbit seven labs, enter the 3D archive, "
-                "pull dossier X zero one three, and enter Research."
+                "Seven specialized laboratories, unified under one archive—each inquiry, discipline, film, journey, and codebase in its own dedicated workspace."
             ),
         },
         "ja": {
@@ -90,7 +89,7 @@ VO_CLIPS = [
             "rate": "+11%",
             "pitch": "-1Hz",
             "text": (
-                "メビウス・セレクター起動。7ラボを周回し、三次元アーカイブから案巻 X ゼロ一三を抽出。リサーチ台へ展開。"
+                "単一アーカイブで統合された七つの専門ラボ。調査、学習、映像、探索、開発が専用の知能環境で稼働する。"
             ),
         },
     },
@@ -100,24 +99,22 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
+            "rate": "+7%",
             "pitch": "-1Hz",
             "text": (
-                "To deliver high-stakes research without blind spots: set a budget, "
-                "let a multi-agent team investigate and cross-audit, and output a fully traceable report. "
-                "I send youth gaming policy and a budget cap to Lead AI; six specialist agents launch on the left. "
-                "Across the Bus, two hundred sixty-four messages debate and verify every claim, "
-                "locking audit notes on the Board and distilling results under budget."
+                "To deliver high-stakes deep research without blind spots: set a budget, let a multi-agent team investigate and cross-audit autonomously, and output a traceable report. "
+                "A youth gaming policy brief and budget cap dispatch to Lead AI; six specialist agents mobilize instantly. "
+                "Across the Communication Bus, two hundred sixty-four messages debate and verify claims, locking Audit Board conclusions under budget."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+12%",
+            "rate": "+16%",
             "pitch": "-1Hz",
             "text": (
-                "失敗の許されない徹底調査を完遂するため、予算を定め、自律調査と相互監査で全論拠を追跡可能な報告を出力。"
-                "未成年ネットゲーム対策と予算を統括 AI へ下達、左の6席編成が即応。"
-                "通信バス264件の論戦と検証を経て、監査ボードへ記録、予算内で統合。"
+                "失敗の許されない徹底調査のため、予算上限の下でマルチエージェントが自律調査と相互監査を実行し、全論拠を追跡可能な報告を出力する。"
+                "群研ワークスペースで未成年ネットゲーム対策と予算を統括 AI へ下達、六席編成が即応。"
+                "通信バス二百六十四件の検証を経て、監査ボードへ結論を記録、予算内で要旨を統合。"
             ),
         },
     },
@@ -127,20 +124,20 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+4%",
+            "rate": "+5%",
             "pitch": "-1Hz",
             "text": (
-                "In Master Deliverable, refine the draft and click any inline citation for instant provenance. "
-                "Open Evidence Vault: every paragraph maps one-to-one to verified sources."
+                "On the Final Deliverable page, AI refines the manuscript while inline citations reveal exact provenance. "
+                "In the Evidence Vault, every paragraph aligns one-to-one with primary sources."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+11%",
+            "rate": "+14%",
             "pitch": "-1Hz",
             "text": (
-                "01 定稿で報告を精査し、文中引用から原文出典を即座に照合。"
-                "03 証拠庫では全段落が一次ソースと一対一対応。"
+                "最終稿ページで正式報告を精査し、文中引用から原文出典を即座に照合。"
+                "証拠アーカイブでは全段落が一次ソースと一対一で対応。"
             ),
         },
     },
@@ -150,26 +147,25 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
+            "rate": "+7%",
             "pitch": "-1Hz",
             "text": (
-                "To build systematic mastery of any discipline from zero: pick a subject, gather global courses, "
-                "learn interactively, and verify with exams and profiling. "
-                "Via the 3D archive, pull Ancient Sumerian—sitting beside Statistics, Quant Trading, and ATPCO fares. "
-                "Enter a goal in Contract to issue a charter. "
-                "In Library, three experts merge world syllabi, open PDFs, YouTube, GitHub, and Research dispatch. "
-                "Map skills, enter Deep Learning, and listen aloud."
+                "To build systematic mastery of any discipline from zero: gather global courses, learn interactively, and verify with strict exams and profiling. "
+                "The shelf spans Statistics alongside Quant Trading, ATPCO airfares, and Ancient Sumerian. "
+                "Goal Clarification turns a target into a structured charter. "
+                "The Research Library unites three experts across world syllabi, open PDFs, YouTube, GitHub, and research dispatches. "
+                "Beyond the Skill Map, Deep Learning begins with live narration."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "ゼロから一分野の体系的知見を築くため、教材集約、対話学習、試験と測写で厳格に検証。"
-                "三次元アーカイブから『古シュメール語』を抽出。数理統計からクオンツ、ATPCO運賃、古シュメール語まで網羅。"
-                "01契約で目標入力し計画生成。02蔵書で3席会審、名門大綱、PDF、YouTube、GitHub、研究台連携を集約。"
-                "03地図を経て04学習へ、本文朗読を再生。"
+                "ゼロから一分野の体系的知見を築くため、世界中の教材を集約し柔軟に対話学習、試験と測写で厳格に検証する。"
+                "数理統計などの王道学科からクオンツ取引、ATPCO 運賃、古シュメール語まで網羅。"
+                "目標定義で学習計画を構造化し、資料ライブラリでは三名の専門家が名門シラバス、公開 PDF、YouTube、GitHub、研究連携を統合。"
+                "スキルマップを経て、深層学習の本文朗読が始まる。"
             ),
         },
     },
@@ -179,21 +175,20 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
+            "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "Stalled on a passage, I prompt the Companion Tutor—rendering a full whiteboard diagram, "
-                "interactive grammar machine, and cuneiform tablet drill. "
-                "At mastery, I unseal the Exam Packet while Hermes profiles how I learn."
+                "When a passage stalls, the Companion Tutor renders complete whiteboard diagrams, interactive grammar machines, and cuneiform tablet drills. "
+                "Mastery concludes in the Exam Room—unsealing a strict test packet while Hermes profiles learning patterns."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+11%",
+            "rate": "+14%",
             "pitch": "-1Hz",
             "text": (
-                "疑問点は伴走チューターへ質問。完全な板書図解、対話型原理機、楔形文字タブレット演習を即時展開。"
-                "仕上げに05 試験袋を開封検証し、エルメスが学習特性を記録。"
+                "疑問点は伴走チューターが完全な板書図解、対話型原理機、楔形文字タブレット演習で可視化。"
+                "仕上げに試験室で封印試験を検証し、エルメスが学習特性を記録する。"
             ),
         },
     },
@@ -206,21 +201,19 @@ VO_CLIPS = [
             "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "To direct a controllable promo film: stage one-to-one 3D sets and decompose craft, "
-                "ending gacha for precise video. "
-                "Through the archive, open the National Maritime Museum film. "
-                "Brief Jieyuhua in World—exhibition halls and swarm scouting light up instantly. "
-                "Lock Script, orbit real Blender architecture in Storyboard, then preview Shot Six and tune Lin Xi's heading."
+                "To shoot a controllable promo film or short: stage one-to-one 3D sets and decompose craft, ending gacha for precise final video. "
+                "In World and Sets for the National Maritime Museum film, a one-to-one brief activates exhibition halls and swarm scouting. "
+                "Script locks narrative beats. On the 3D Storyboard, live Blender architecture orbits while configuring shot pre-visualization and adjusting character orientation."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "高精度に制御された映像を制作するため、1対1三次元セットと素材分解でガチャを脱却、狙い通りに出力。"
-                "アーカイブ経由で『天津国家海洋博物館』へ。01世界で解語花へ1対1構築を指示、展示ホールと群研調査が即応。"
-                "02脚本を確定し、03絵コンテで実寸Blender空間を周回、カット06で林汐の向きを調整。"
+                "高精度に制御された映像制作のため、一対一三次元セットと素材分解でガチャ依存を排し狙い通りに出力する。"
+                "天津国家海洋博物館の世界観・セットでは、建築指示により展示ホール群と群研ロケ調査が即応。"
+                "脚本で展開を確定し、3D絵コンテで実寸 Blender 空間を周回——ショットのプリビズを設定しキャラクターの向きを調整する。"
             ),
         },
     },
@@ -233,7 +226,7 @@ VO_CLIPS = [
             "rate": "+5%",
             "pitch": "-1Hz",
             "text": (
-                "Shot Eight: 3D pre-vis video first—now the final rendered film. Exact one-to-one framing."
+                "Compare the 3D pre-vis video directly against the final rendered film—exact one-to-one framing and blocking, zero guesswork."
             ),
         },
         "ja": {
@@ -241,7 +234,7 @@ VO_CLIPS = [
             "rate": "+13%",
             "pitch": "-1Hz",
             "text": (
-                "カット08。三次元プレビズ映像、続いて採用済み本編。構図・動線、1対1で完全一致。"
+                "3Dプリビズ映像と最終本編を直接比較。構図も動線も一対一で完全に一致する。"
             ),
         },
     },
@@ -251,20 +244,18 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
+            "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "In the curated Vault, decompose clips into characters, scenes, camera moves, "
-                "twenty-four-frame acting beats, and motions—then send them to Video Director in one click."
+                "In the Asset Vault, footage decomposes into characters, scenes, camera paths, twenty-four-frame acting beats, and character walk motions—ready for video direction."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+11%",
+            "rate": "+13%",
             "pitch": "-1Hz",
             "text": (
-                "04 厳選素材庫で人物、背景、カメラワーク、24フレーム演技、モーションへ分解。"
-                "ワンクリックでビデオ監督へ転送。"
+                "アセット庫で参考映像を人物、背景、カメラワーク、二十四フレーム演技、キャラクター歩行モーションへ分解し、そのまま映像演出へ再利用できる。"
             ),
         },
     },
@@ -277,20 +268,19 @@ VO_CLIPS = [
             "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "To execute a high-craft travel or location shoot: collect real spots, "
-                "preview lighting in a 3D whitebox, and bridge scouting with review. "
-                "In Dalian's winter coast, I brief my Travel Companion—Xiaohongshu spots and sheltered routes pop up instantly. "
-                "In Spots, open the 3D whitebox, sweep sunlight from noon to dusk, switch to camera view, and tune yaw and pitch."
+                "To execute a high-craft travel or location shoot: collect real spots, rehearse lighting in a 3D whitebox, and unite scouting with review. "
+                "On Dalian's winter coast, Itinerary pairs the Travel Companion with Xiaohongshu spots and sheltered routes. "
+                "In Vantage Spots and 3D Whitebox, sweeping solar time reveals light shifts while camera view refines yaw and pitch."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "高品質な旅撮影や商業ロケのため、実在スポット収集と三次元ホワイトモデル検証でロケハンから振り返りまで統合。"
-                "大連「星海広場・12月16日」へ。旅拍パートナーへ要望送信、小紅書スポットと防風ルートが即応。"
-                "02機位でホワイトモデル起動、太陽時刻で明暗を走査、カメラ視点で方位と仰角を調整。"
+                "高品質な旅撮影や商業ロケのため、実在スポット収集と三次元白模型の事前検証でロケハンから振り返りまで一貫統合する。"
+                "大連の冬海岸の行程計画で、旅拍パートナーが小紅書スポットと防風ルートを即座に編成。"
+                "ロケ地・3D白模型で太陽時刻の明暗を走査し、カメラ視点から方位と仰角を事前調整。"
             ),
         },
     },
@@ -300,21 +290,19 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+5%",
+            "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "Carry the offline kit in Field to shoot and log notes. "
-                "Gather photos and travelogue in Review. "
-                "Back in Plan, launch Live Rehearsal and fly the coastline."
+                "Field Kit supports offline capture and notes. Post-Shoot Review unifies photos and travelogue. Finally, aerial rehearsal glides across the coastline."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+11%",
+            "rate": "+12%",
             "pitch": "-1Hz",
             "text": (
-                "03 現場でオフライン携帯記録、帰還後は04 振り返りで写真と紀行を統合。"
-                "計画へ戻りプレビュー再生——海岸線上空を滑空。"
+                "現場キットがオフライン記録を支え、振り返りで実写ギャラリーと紀行を統合。"
+                "最後は海岸線上空のライブ・リハーサルへ。"
             ),
         },
     },
@@ -324,21 +312,20 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
+            "rate": "+7%",
             "pitch": "-1Hz",
             "text": (
-                "To automate multi-repo software development: see every cross-repo call chain, "
-                "let Lead decide and ship code, and run natural-language browser verification. "
-                "Across twenty-six Smart Tourism repos, sweep Architecture Map—and play the explainer."
+                "To automate multi-repo software development: map cross-repo architecture, let Lead decide and ship code, and run natural-language verification. "
+                "Across twenty-six Smart Tourism repos, Architecture Map lights up call chains alongside an Explainer Video."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "実運用マルチリポジトリ開発の全自動化のため、横断構造の可視化、主控による実装、自然言語自動検証を統合。"
-                "26リポジトリ『スマート観光』の01マップで呼び出し連鎖を点灯、解説動画を再生。"
+                "実運用マルチリポジトリ開発の全自動化のため、横断構造可視化、主控による実装、自然言語自動検証を統合。"
+                "二十六リポジトリの全体構成図が呼び出し連鎖を点灯し、構成解説映像を生成。"
             ),
         },
     },
@@ -351,20 +338,19 @@ VO_CLIPS = [
             "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "Check CodeGraph AST dependencies and nineteen Iron Laws. "
-                "In Plan, report a UI bug with a screenshot and hit Enter—DSH Lead diagnoses Change zero thirteen. "
-                "In Build, track task TSK two thirty-one advancing from queued and running to build and ready-to-verify, "
-                "with stage trace, Git Diff, and logs."
+                "CodeGraph maps AST dependencies alongside nineteen System Iron Laws. "
+                "On the Decision Board, a layout defect brief and live screenshot route to DSH Lead for diagnosis. "
+                "In Task Execution, the dispatched fix flows from queued and running through code build to ready-for-verification—with stage traces, Git Diff, and logs."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "CodeGraphのAST依存と19の鉄則を確認。"
-                "02決定で画面崩れとスクショを送信、DSH主控がCHG-013を裁定。"
-                "03実装ではタスクTSK 231の待機・実行・修正ビルド・検証待ちへの遷移を、段階軌跡、Git Diff、実行ログで追跡。"
+                "コードグラフが AST 依存を可視化し、十九のシステム鉄則が品質を防衛。"
+                "仕様決定で画面崩れと実機スクショを受け、DSH 主控が原因を特定し修正を指令。"
+                "実装フローでは派発タスクが待機、実行、ビルド、検証待ちへ遷移する全工程を段階軌跡、Git Diff、実行ログで追跡。"
             ),
         },
     },
@@ -377,18 +363,18 @@ VO_CLIPS = [
             "rate": "+6%",
             "pitch": "-1Hz",
             "text": (
-                "In Verify, inside the live authenticated admin editing workspace, "
+                "On the Verification Page, inside the authenticated admin editing workspace, "
                 "a natural-language test card drives the real browser with step telemetry, captures live traffic, and seals a green pass. "
-                "Five labs, one operating system."
+                "Five laboratories, one operating system."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+14%",
+            "rate": "+15%",
             "pitch": "-1Hz",
             "text": (
-                "04検証。認証済みの実稼働管理編集画面にて、自然言語テストカードが実ブラウザを自動駆動。"
-                "ステップ計測と実通信ログを捕捉し緑の通過を確定。5ラボ、単一OS。"
+                "検証ページでは、認証済みの実稼働管理編集画面上で自然言語テストカードが実ブラウザを自動駆動。"
+                "ステップ計測と実通信ログを捕捉し緑の通過を確定。五つのラボ、単一のオペレーティングシステム。"
             ),
         },
     },
@@ -398,21 +384,20 @@ VO_CLIPS = [
         "role": "narrator",
         "en": {
             "voice": EN_NARRATOR_VOICE,
-            "rate": "+6%",
+            "rate": "+7%",
             "pitch": "-1Hz",
             "text": (
                 "Five labs online. Two converging: Automation, turning repeat work into autonomous workflows—"
-                "and Data, turning signals into traceable decisions."
+                "and Data, turning operational data into traceable decisions."
             ),
         },
         "ja": {
             "voice": JA_NARRATOR_VOICE,
-            "rate": "+16%",
+            "rate": "+17%",
             "pitch": "-1Hz",
             "text": (
-                "5ラボ稼働中。残る2部門、接続待機。"
-                "06オートメーション——反復業務の自律化。"
-                "07データ——業務データの意思決定基盤化。"
+                "五つのラボ稼働中。残る二部門が接続待機。"
+                "オートメーション部門は反復業務を自律化、データ解析部門は業務データを追跡可能な判断根拠へ。"
             ),
         },
     },
@@ -422,18 +407,18 @@ VO_CLIPS = [
         "role": "security",
         "en": {
             "voice": EN_SECURITY_VOICE,
-            "rate": "+12%",
+            "rate": "+10%",
             "pitch": "-3Hz",
             "text": (
-                "Signal suspended. Sector zero six Automation, sector zero seven Data. Next chapter pending."
+                "Signal suspended. Automation sector and Data sector awaiting link. Next chapter pending."
             ),
         },
         "ja": {
             "voice": JA_SECURITY_VOICE,
-            "rate": "+14%",
+            "rate": "+12%",
             "pitch": "-2Hz",
             "text": (
-                "信号保留。セクション 06 オートメーション、セクション 07 データ——接続待機中。次章、待機。"
+                "信号保留。オートメーション部門、データ解析部門——接続待機中。次章、待機。"
             ),
         },
     },
