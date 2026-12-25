@@ -21,7 +21,7 @@ export interface FlowNodeCardProps {
   height: number;
   selected?: boolean;
   conductor?: XRayConductor;
-  onClick?: (nodeId: string) => void;
+  onClick?: (nodeId: string, shiftKey: boolean) => void;
 }
 
 function healthToDot(health: AutomationCockpit.NodeHealth | undefined): string {
@@ -118,7 +118,8 @@ const FlowNodeCard = memo(function FlowNodeCard({
     };
   }, [conductor, nodeId]);
 
-  const { nodeFrame, entityValue, lod, isHovered, selectedEntityKey } = snap;
+  const { nodeFrame, entityValue, lod, isHovered, isSelected: storeSelected, selectedEntityKey } = snap;
+  const isSelected = Boolean(selected || storeSelected);
   const selectedEntityLabel = useMemo(() => {
     if (!selectedEntityKey) return null;
     const active = conductor.getActiveFrame();
@@ -168,12 +169,13 @@ const FlowNodeCard = memo(function FlowNodeCard({
       ref={cardRef}
       variant="card"
       attention={effectiveAttention}
-      active={selected || isHovered}
+      active={isSelected || isHovered}
       className="cp-flow-node"
       data-lod={lod}
       data-compact={isCompact ? 'true' : undefined}
       data-micro-tap={isMicroTap ? 'true' : undefined}
       data-tap={isSideTap ? 'true' : undefined}
+      data-selected={isSelected ? 'true' : undefined}
       data-node-id={nodeId}
       style={{
         left: `${x}px`,
@@ -181,17 +183,26 @@ const FlowNodeCard = memo(function FlowNodeCard({
         width: `${width}px`,
         height: `${height}px`,
       }}
+      onPointerDown={e => {
+        if (conductor.getInteractionTool() !== 'marquee' && !e.shiftKey) {
+          e.stopPropagation();
+        }
+      }}
       onMouseEnter={() => conductor.setHoveredNode(nodeId)}
       onMouseLeave={() => {
         if (conductor.getHoveredNode() === nodeId) conductor.setHoveredNode(null);
       }}
-      onClick={() => onClick?.(nodeId)}
+      onClick={e => {
+        if (conductor.getInteractionTool() === 'marquee') return;
+        e.stopPropagation();
+        onClick?.(nodeId, e.shiftKey);
+      }}
       role="button"
       tabIndex={0}
       onKeyDown={e => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onClick?.(nodeId);
+          onClick?.(nodeId, e.shiftKey);
         }
       }}
     >

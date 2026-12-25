@@ -242,11 +242,14 @@ export class HydroCanvasEngine {
   private paused = false;
   private speedMultiplier = 1;
 
-  // Entity X-Ray & hover focus (integer hash for zero-alloc per-frame check)
+  // Entity X-Ray, spatial node selection & hover focus (zero-alloc per-frame checks)
   private selectedEntityKey: string | null = null;
   private selectedEntityHash = 0;
+  private selectedNodeIds = new Set<string>();
+  private hasSelectedNodes = false;
   private hoveredNodeId: string | null = null;
   private hoveredNodeIndex = -1;
+  private hasMixedPassFail = false;
 
   // Baked topology (updated ONLY when setLayout / setFrame is called)
   private pipes: BakedPipe[] = [];
@@ -331,6 +334,7 @@ export class HydroCanvasEngine {
     this.conductor = conductor;
     this.unsubConductor = conductor.subscribeHydro((signal) => {
       this.setSelectedEntity(signal.selectedEntityKey);
+      this.setSelectedNodes(signal.selectedNodeIds);
       this.setHoveredNode(signal.hoveredNodeId);
       if (signal.frame !== this.latestFrame) {
         this.setFrame(signal.frame);
@@ -455,6 +459,15 @@ export class HydroCanvasEngine {
 
   public getSelectedEntity(): string | null {
     return this.selectedEntityKey;
+  }
+
+  public setSelectedNodes(nodeIds: readonly string[]): void {
+    this.selectedNodeIds.clear();
+    for (let i = 0; i < nodeIds.length; i++) {
+      const id = nodeIds[i];
+      if (id) this.selectedNodeIds.add(id);
+    }
+    this.hasSelectedNodes = this.selectedNodeIds.size > 0;
   }
 
   public setHoveredNode(nodeId: string | null): void {
@@ -642,7 +655,19 @@ export class HydroCanvasEngine {
       }
     }
 
-    // Bind packet severities and associate entity hashes for X-Ray focus
+    // Detect mixed PASS (ok) vs FAIL (critical) telemetry (e.g. Model Eval Arena)
+    let sawOk = false;
+    let sawCrit = false;
+    for (let e = 0; e < frame.entities.length; e++) {
+      const st = frame.entities[e].status;
+      if (st === 'ok') sawOk = true;
+      else if (st === 'critical') sawCrit = true;
+      if (sawOk && sawCrit) break;
+    }
+    this.hasMixedPassFail = sawOk && sawCrit;
+
+    // Bind packet severities directly from per-capsule PASS/FAIL status so mixed
+    // green PASS & red FAIL droplets flow proportionally along the same pipe!
     const entityKeys = frame.entities.map((e) => e.entityKey);
     for (let s = 0; s < MAX_PACKETS; s++) {
       if (!this.pktActive[s]) continue;
@@ -651,16 +676,26 @@ export class HydroCanvasEngine {
         this.pktActive[s] = 0;
         continue;
       }
-      this.pktSeverityCode[s] = pipe.severityCode;
       const payload = frame.edgePayloads[pipe.edgeId];
       if (payload && payload.capsules.length > 0) {
         const cap = payload.capsules[s % payload.capsules.length];
         this.pktEntityHash[s] = hashEntityKey(cap.entityKey);
-        this.pktSeverityCode[s] = Math.max(pipe.severityCode, severityToCode(cap.severity));
+        this.pktSeverityCode[s] =
+          pipe.track === 'jump'
+            ? SEV_CRITICAL
+            : severityToCode(cap.severity);
       } else if (entityKeys.length > 0) {
-        this.pktEntityHash[s] = hashEntityKey(entityKeys[s % entityKeys.length]);
+        const ent = frame.entities[s % frame.entities.length];
+        this.pktEntityHash[s] = hashEntityKey(ent.entityKey);
+        this.pktSeverityCode[s] =
+          pipe.track === 'jump'
+            ? SEV_CRITICAL
+            : this.hasMixedPassFail
+              ? severityToCode(ent.status)
+              : pipe.severityCode;
       } else {
         this.pktEntityHash[s] = 0;
+        this.pktSeverityCode[s] = pipe.severityCode;
       }
     }
 
@@ -883,6 +918,11 @@ export class HydroCanvasEngine {
     // ── Pass 1: Node Excitation Halos & Ripples (drawn beneath capsules) ────
     this.renderRipples(ctx);
 
+    // ── Pass 1.5: Spatial Node-Selection Connected Pipe Highlight Halo ──────
+    if (this.hasSelectedNodes) {
+      this.renderSelectedPipeHalos(ctx, glowAlpha);
+    }
+
     // ── Pass 2: Liquid Hydro Ribbons across all 6 tracks ────────────────────
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -900,19 +940,28 @@ export class HydroCanvasEngine {
 
       const isSelectedEntity =
         hasEntityLock && this.pktEntityHash[i] === this.selectedEntityHash;
+      const isSelectedNodeEdge =
+        this.hasSelectedNodes &&
+        (this.selectedNodeIds.has(pipe.fromNodeId) ||
+          this.selectedNodeIds.has(pipe.toNodeId));
       const isHoveredEdge =
         this.hoveredNodeIndex >= 0 &&
         (pipe.toNodeIndex === this.hoveredNodeIndex ||
           pipe.fromNodeId === this.hoveredNodeId);
 
       const entityDim = hasEntityLock
-        ? isSelectedEntity || isHoveredEdge
+        ? isSelectedEntity || isHoveredEdge || isSelectedNodeEdge
           ? 1.0
-          : 0.28
-        : 1.0;
+          : 0.30
+        : this.hasSelectedNodes
+          ? isSelectedNodeEdge || isHoveredEdge
+            ? 1.0
+            : 0.42
+          : 1.0;
 
       const sevCode = this.pktSeverityCode[i];
       const trackColor = this.resolvePacketColor(pipe.track, sevCode);
+      const coreColor = this.resolveCoreColor(sevCode);
 
       if (pipe.track === 'skip') {
         // Dashed fast express pulse along outer rail
@@ -980,9 +1029,9 @@ export class HydroCanvasEngine {
         // Layer C: surgical laminar specular sheen on leading 56%
         const coreT0 = t0 + (t1 - t0) * 0.44;
         this.strokeLutSegment(ctx, pipe, coreT0, t1);
-        ctx.strokeStyle = this.palette.trackMainCore;
+        ctx.strokeStyle = coreColor;
         ctx.lineWidth = isSelectedEntity ? 1.55 : 1.15;
-        ctx.globalAlpha = 0.86 * entityDim;
+        ctx.globalAlpha = 0.88 * entityDim;
         ctx.stroke();
 
         // Leading droplet head bead
@@ -990,8 +1039,8 @@ export class HydroCanvasEngine {
           sampleLut(pipe.lutXY, pipe.lutAngle, t1, this.sampleHead);
           ctx.beginPath();
           ctx.arc(this.sampleHead.x, this.sampleHead.y, isSelectedEntity ? 3.2 : 2.35, 0, TWO_PI);
-          ctx.fillStyle = this.palette.trackMainCore;
-          ctx.globalAlpha = 0.94 * entityDim;
+          ctx.fillStyle = coreColor;
+          ctx.globalAlpha = 0.95 * entityDim;
           ctx.fill();
         }
       }
@@ -1001,6 +1050,46 @@ export class HydroCanvasEngine {
     this.renderCapsules(ctx, lw, lh, hasEntityLock);
 
     ctx.globalAlpha = 1;
+  }
+
+  private renderSelectedPipeHalos(
+    ctx: CanvasRenderingContext2D,
+    glowAlpha: number,
+  ): void {
+    const isHud = this.archetype === 'atc' || this.archetype === 'wandering';
+    const haloColor = this.palette.accent;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let pi = 0; pi < this.pipes.length; pi++) {
+      const pipe = this.pipes[pi];
+      const touchesSelection =
+        this.selectedNodeIds.has(pipe.fromNodeId) ||
+        this.selectedNodeIds.has(pipe.toNodeId);
+      if (!touchesSelection) continue;
+
+      const lut = pipe.lutXY;
+      const count = pipe.lutAngle.length;
+      if (count < 2) continue;
+
+      ctx.beginPath();
+      ctx.moveTo(lut[0], lut[1]);
+      // Stride through pre-baked LUT for crisp smooth highlight with zero allocations
+      const stride = count > 80 ? 2 : 1;
+      for (let k = stride; k < count; k += stride) {
+        ctx.lineTo(lut[k * 2], lut[k * 2 + 1]);
+      }
+      ctx.lineTo(lut[(count - 1) * 2], lut[(count - 1) * 2 + 1]);
+
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 10;
+      ctx.globalAlpha = isHud ? Math.max(0.22, glowAlpha * 0.42) : 0.16;
+      ctx.stroke();
+
+      ctx.lineWidth = 2.2;
+      ctx.globalAlpha = isHud ? 0.62 : 0.45;
+      ctx.stroke();
+    }
   }
 
   private renderRipples(ctx: CanvasRenderingContext2D): void {
@@ -1127,14 +1216,19 @@ export class HydroCanvasEngine {
         const ry = Math.round(cy - halfH);
 
         const sev = this.capSeverityCode[i];
+        const isDark = this.archetype === 'atc' || this.archetype === 'wandering';
+        const passGreen = isDark ? '#00ff88' : '#10b981';
+        const failRed = isDark ? '#ff3b4e' : '#f43f5e';
         const borderColor =
           sev === SEV_CRITICAL
-            ? this.palette.sevCritical
+            ? failRed
             : sev === SEV_WARN
               ? this.palette.sevWarn
-              : isSelected
-                ? this.palette.accent
-                : this.palette.capsuleBorder;
+              : this.hasMixedPassFail
+                ? passGreen
+                : isSelected
+                  ? this.palette.accent
+                  : this.palette.capsuleBorder;
 
         // Calm low-energy translucent backdrop when another entity is locked in X-Ray
         const alpha = hasEntityLock ? (isSelected ? 1.0 : 0.46) : 0.92;
@@ -1207,14 +1301,26 @@ export class HydroCanvasEngine {
   }
 
   private resolvePacketColor(track: HydroTrackKind, sevCode: number): string {
-    if (track === 'jump') return this.palette.trackJump;
+    const isDark = this.archetype === 'atc' || this.archetype === 'wandering';
+    const passGreen = isDark ? '#00ff88' : '#10b981';
+    const failRed = isDark ? '#ff3b4e' : '#f43f5e';
+
+    if (track === 'jump') return failRed;
     if (track === 'skip') return this.palette.trackSkip;
     if (track === 'side_tap') return this.palette.trackSideTap;
-    if (sevCode === SEV_CRITICAL) return this.palette.sevCritical;
+    if (sevCode === SEV_CRITICAL) return failRed;
     if (sevCode === SEV_WARN) return this.palette.sevWarn;
+    if (this.hasMixedPassFail && sevCode === SEV_OK) return passGreen;
     if (track === 'fork') return this.palette.trackFork;
     if (track === 'merge') return this.palette.trackMerge;
     return this.palette.trackMain;
+  }
+
+  private resolveCoreColor(sevCode: number): string {
+    if (sevCode === SEV_CRITICAL) return '#ffe4e6';
+    if (sevCode === SEV_WARN) return '#fef3c7';
+    if (this.hasMixedPassFail && sevCode === SEV_OK) return '#d1fae5';
+    return this.palette.trackMainCore;
   }
 }
 

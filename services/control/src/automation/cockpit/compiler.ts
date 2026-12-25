@@ -885,18 +885,34 @@ function buildAlertRouting(
   };
 }
 
+export function isEvalArenaFlow(ir: Automation.FlowIR): boolean {
+  return ir.nodes.some(
+    (n) =>
+      n.id === "evalSuiteSource" ||
+      (n.kind === "source_table" && n.config.dataset === "eval_arena_cases"),
+  );
+}
+
 export function compileCockpitBlueprint(input: {
   ir: Automation.FlowIR;
   profile: AutomationCockpit.DryRunProfile;
   options?: CompileBlueprintOptions;
 }): AutomationCockpit.CockpitBlueprint {
   const { ir, profile, options } = input;
-  const defaults = domainDefaults(profile.detectedDomainHint);
+  const evalArena = isEvalArenaFlow(ir);
+  const defaults = evalArena
+    ? {
+        archetype: "atc" as AutomationCockpit.ThemeArchetype,
+        centerpieceKind: "MULTI_AXIS_TELEMETRY_SCOPE" as AutomationCockpit.CenterpieceKind,
+        aspectRatio: "wide" as const,
+        subtitle: "串行多模型评测竞技场 · PASS/FAIL 实时观测",
+      }
+    : domainDefaults(profile.detectedDomainHint);
   const archetype = options?.preferTheme ?? defaults.archetype;
   const themeDefaults = defaultThemeForArchetype(archetype);
   const polarity = options?.polarity ?? themeDefaults.polarity;
   const density =
-    options?.density ?? (ir.nodes.length >= 13 ? "war_room" : themeDefaults.density);
+    options?.density ?? (ir.nodes.length >= 12 ? "war_room" : themeDefaults.density);
   const motion = options?.motion ?? themeDefaults.motion;
   const accentMood = options?.accentMood;
 
@@ -1090,7 +1106,7 @@ export function applyBlueprintPatch(input: {
 
 // ── Lightweight in-memory + optional file cache keyed by (accountId, dossierId, flowDigest, version) ──
 
-const BLUEPRINT_CACHE_VERSION = "v5";
+const BLUEPRINT_CACHE_VERSION = "v6";
 const memoryBlueprintCache = new Map<string, AutomationCockpit.CockpitBlueprint>();
 
 function cacheKey(accountId: string, dossierId: string, flowDigest: string): string {

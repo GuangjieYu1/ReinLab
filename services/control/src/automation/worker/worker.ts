@@ -65,6 +65,10 @@ import {
   type PublicFetchStatus,
 } from "../connectors/public-feeds";
 import { publicTemplateBySlug, isPublicTemplateSlug } from "../templates/public-templates";
+import { buildInitialEvalArenaRecords, EVAL_ARENA_DATASET } from "../cockpit/eval-runner";
+import { profileFlowExecution } from "../cockpit/profiler";
+import { compileCockpitBlueprint } from "../cockpit/compiler";
+import { projectCockpitFrame } from "../cockpit/binding-resolver";
 import {
   dueSlotsUntil,
   nextCronSlot,
@@ -1680,6 +1684,31 @@ async function handlePublicTemplateEnsure(
     }
   } else {
     preparedPublic = await preparePublicSources(ctx, accountId, def.ir, cas);
+    if (slug === "model-eval-arena") {
+      const initialEvalRows = buildInitialEvalArenaRecords(ensured.asOf, 1);
+      preparedPublic.datasets[EVAL_ARENA_DATASET] = initialEvalRows;
+      await ctx.db.withAccount(accountId, async (client) => {
+        await insertTimeseriesRows(
+          client,
+          accountId,
+          dossierId,
+          initialEvalRows.map((r) => ({
+            dataset: r.dataset,
+            sourceKey: r.sourceKey,
+            revision: r.revision,
+            eventTime: r.eventTime,
+            availableAt: r.availableAt,
+            entityKey: r.entityKey,
+            metric: r.metric,
+            value: r.value,
+            unit: r.unit,
+            payload: r.payload,
+            contentHash: r.contentHash,
+          })),
+          null,
+        );
+      });
+    }
     const runtime = pythonRuntimeFor(ctx);
     const fsmBefore = await loadFsmBefore(ctx.db, accountId, dossierId, "live");
     const manifest = buildFrozenManifest({
@@ -2576,6 +2605,11 @@ async function handleChat(
       : null;
   const runId =
     typeof payload.runId === "string" && isUuid(payload.runId) ? payload.runId : null;
+  const parsedSelection = Automation.SelectionContext.safeParse(payload.selectionContext);
+  const selectionContext: Automation.SelectionContext | null =
+    parsedSelection.success && parsedSelection.data.nodeIds.length > 0
+      ? parsedSelection.data
+      : null;
   const meta = await ctx.db.withAccountSnapshot(accountId, async (client) => {
     const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: false });
     assertFlowWritable(flow);
@@ -2748,15 +2782,103 @@ async function handleChat(
         }
       : null;
 
+    // Assemble Spatial Scoped Context when canvas single/marquee selectionContext is present
+    let scopedContext: Record<string, unknown> | null = null;
+    if (selectionContext && selectionContext.nodeIds.length > 0) {
+      const selectedSet = new Set(selectionContext.nodeIds);
+      const selectedTapIds = new Set(
+        selectionContext.nodeIds
+          .filter((id) => id.startsWith("tap:"))
+          .map((id) => id.slice(4)),
+      );
+      const selectedNodes = revision.ir.nodes.filter((n) => selectedSet.has(n.id));
+      const connectedEdges = revision.ir.edges.filter(
+        (e) => selectedSet.has(e.from) || selectedSet.has(e.to),
+      );
+      const attachedTaps = revision.ir.taps.filter(
+        (t) => selectedSet.has(t.nodeId) || selectedTapIds.has(t.id),
+      );
+
+      let xrayByNode: Record<string, unknown> = {};
+      try {
+        const dsNames = datasetsForIr(revision.ir);
+        const dsRows = await loadDatasets(
+          ctx.db,
+          accountId,
+          dossierId,
+          dsNames,
+          new Date().toISOString(),
+        );
+        const profiled = await profileFlowExecution({
+          ir: revision.ir,
+          datasets: dsRows,
+          flowDigest: revision.hash,
+          allowLiveFetch: false,
+        });
+        const bp =
+          cachedBp ??
+          compileCockpitBlueprint({
+            ir: revision.ir,
+            profile: profiled.profile,
+          });
+        const frame = projectCockpitFrame({
+          ir: revision.ir,
+          profile: profiled.profile,
+          blueprint: bp,
+          engineResult: profiled.engineResult,
+          asOf: profiled.asOf,
+          runId: profiled.runId,
+          focusedEntityKey: selectionContext.focusedEntityKey ?? null,
+        });
+        for (const nid of selectionContext.nodeIds) {
+          const nf = frame.nodeFrames[nid];
+          if (!nf) continue;
+          const focusVal = selectionContext.focusedEntityKey
+            ? nf.entityValues[selectionContext.focusedEntityKey] ?? null
+            : null;
+          xrayByNode[nid] = {
+            health: nf.health,
+            heroValue: nf.heroValue,
+            heroSub: nf.heroSub,
+            inRows: nf.inRows,
+            outRows: nf.outRows,
+            internals: nf.internals,
+            ...(focusVal ? { focusedEntityValue: focusVal } : {}),
+            sampleEntityValues: Object.fromEntries(
+              Object.entries(nf.entityValues).slice(0, 6),
+            ),
+          };
+        }
+      } catch {
+        /* non-fatal: keep static node specs & edges even if dry-run X-Ray fails */
+      }
+
+      scopedContext = {
+        mode: selectionContext.mode,
+        nodeIds: selectionContext.nodeIds,
+        ...(selectionContext.summary ? { summary: selectionContext.summary } : {}),
+        ...(selectionContext.focusedEntityKey
+          ? { focusedEntityKey: selectionContext.focusedEntityKey }
+          : {}),
+        selectedNodes,
+        connectedEdges,
+        attachedTaps,
+        xrayByNode,
+      };
+    }
+
     const designReferenceText = canonicalJson({
       ir: revision.ir,
       message,
+      ...(selectionContext ? { selectionContext } : {}),
     });
     const designUserPayload = JSON.stringify({
       rev: revision.rev,
       message,
       ir: revision.ir,
       currentBlueprint: currentBlueprintSummary,
+      ...(selectionContext ? { selectionContext } : {}),
+      ...(scopedContext ? { scopedContext } : {}),
     });
 
     const model = await callMagpieAdvice({
@@ -2802,6 +2924,8 @@ async function handleChat(
           originalRequest: message,
           currentIr: revision.ir,
           currentBlueprint: currentBlueprintSummary,
+          ...(selectionContext ? { selectionContext } : {}),
+          ...(scopedContext ? { scopedContext } : {}),
           previousRawOutput: lastRawOutput,
           compilerErrors: repairErrors.slice(0, 12),
           instruction:
@@ -2889,6 +3013,7 @@ async function handleChat(
       rev,
       ...(incidentId ? { incidentId } : {}),
       ...(runId ? { runId } : {}),
+      ...(selectionContext ? { selectionContext } : {}),
     };
     const assistantContent = {
       advice,

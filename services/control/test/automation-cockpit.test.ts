@@ -6,14 +6,23 @@ import { AVIATION_TEMPLATE_IR } from "../src/automation/templates/aviation-pack"
 import {
   AI_PULSE_TEMPLATE,
   BETTAFISH_RADAR_TEMPLATE,
+  MODEL_EVAL_ARENA_TEMPLATE,
   OPENSKY_TEMPLATE,
 } from "../src/automation/templates/public-templates";
+import { runSequentialModelEval } from "../src/automation/cockpit/eval-runner";
+import {
+  adoptSwarmRepo,
+  buildAutoSwarmContract,
+} from "../src/automation/cockpit/swarm-bridge";
+import { validateSwarmContract } from "../src/swarm/contract";
+import { validateProgramSource } from "../src/automation/engine/python";
 import {
   parseBaiduHotRecords,
   parseBilibiliHotRecords,
 } from "../src/automation/connectors/public-feeds";
 import { compileForExecution } from "../src/automation/ir/compiler";
 import {
+  designSystemPrompt,
   sanitizeModelOutput,
   validateCandidateForExecution,
 } from "../src/automation/assistant/oncall";
@@ -1463,5 +1472,192 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     if (spark.bindings.series?.kind === "series_col") {
       expect(spark.bindings.series.yField).not.toBe("rowCount");
     }
+  });
+
+  it("compiles 14-node model-eval-arena (12 backbone + 2 Side-Taps) with ATC dark console and vivid green/red PASS/FAIL liquid capsules", async () => {
+    const ir = MODEL_EVAL_ARENA_TEMPLATE.ir;
+    expect(ir.nodes.length).toBe(12);
+    expect(ir.taps.length).toBe(2);
+    expect(ir.nodes.length + ir.taps.length).toBe(14);
+    expect(() => compileForExecution(ir)).not.toThrow();
+
+    const execGate = await validateCandidateForExecution(ir);
+    expect(execGate.ok).toBe(true);
+
+    const profiled = await profileFlowExecution({
+      ir,
+      asOf: "2026-12-25T14:00:00.000Z",
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({
+      ir,
+      profile: profiled.profile,
+      options: { title: MODEL_EVAL_ARENA_TEMPLATE.title },
+    });
+    expect(bp.theme.archetype).toBe("atc");
+    expect(bp.theme.polarity).toBe("dark");
+    expect(bp.theme.density).toBe("war_room");
+    expect(bp.centerpiece.kind).toBe("MULTI_AXIS_TELEMETRY_SCOPE");
+    expect(validateBlueprintClosed(bp, profiled.profile, ir).ok).toBe(true);
+
+    const frame = projectCockpitFrame({
+      ir,
+      profile: profiled.profile,
+      blueprint: bp,
+      engineResult: profiled.engineResult,
+      asOf: profiled.asOf,
+      runId: profiled.runId,
+    });
+    expect(frame.tickerBadge).toBe("EVAL LIVE");
+    expect(frame.entities.some((e) => e.status === "ok")).toBe(true);
+    expect(frame.entities.some((e) => e.status === "critical")).toBe(true);
+    expect(frame.nodeFrames["tap:tapFailCases"]?.internals.summary).toBe("错题冷存库");
+    expect(frame.nodeFrames["tap:tapJudgeTrace"]?.internals.summary).toBe("裁判依据冷存");
+
+    // Pipe capsules carry BOTH vivid green PASS (ok) and crimson red FAIL (critical) droplets
+    const compareEdge = frame.edgePayloads["e-compare-rule"];
+    expect(compareEdge).toBeDefined();
+    expect(compareEdge!.capsules.some((c) => c.severity === "ok")).toBe(true);
+    expect(compareEdge!.capsules.some((c) => c.severity === "critical")).toBe(true);
+  });
+
+  it("runs sequential multi-slot eval runner with deterministic verifiers across SlotA/SlotB/SlotC", async () => {
+    const callOrder: number[] = [];
+    const fakePort = async (input: { temperature?: number; user: string }) => {
+      callOrder.push(input.temperature ?? 0);
+      // Slot B (t=0.45) simulates partial drift on CASE-02 while Slot A & C pass cleanly
+      if (input.user.includes("深圳市气象台")) {
+        return { json: { city: "深圳", tempC: 38.5, alertLevel: "RED" } };
+      }
+      if (input.user.includes("auto_runs")) {
+        if ((input.temperature ?? 0) > 0.2) {
+          return { json: { sql: "SELECT * FROM auto_runs WHERE status='FAILED'" } };
+        }
+        return {
+          json: {
+            sql: "SELECT * FROM auto_runs WHERE status='FAILED' AND latency_ms > 500 ORDER BY created_at DESC LIMIT 10",
+          },
+        };
+      }
+      return { json: { subtotal: 1020, discounted: 867, total: 885 } };
+    };
+
+    const res = await runSequentialModelEval({
+      magpieChatJson: fakePort,
+      caseLimit: 3,
+      cooldownMs: 5,
+      revision: 2,
+    });
+    expect(res.summary.mode).toBe("live_magpie");
+    expect(res.summary.totalCases).toBe(9);
+    expect(res.summary.passedCount).toBe(8);
+    expect(res.summary.failedCount).toBe(1);
+    expect(res.summary.modelSummary.length).toBe(3);
+    expect(res.records.length).toBe(9);
+    // Strict sequential slot order: 3x SlotA(0) -> 3x SlotB(0.45) -> 3x SlotC(0)
+    expect(callOrder.slice(0, 3)).toEqual([0, 0, 0]);
+    expect(callOrder.slice(3, 6)).toEqual([0.45, 0.45, 0.45]);
+    expect(callOrder.slice(6, 9)).toEqual([0, 0, 0]);
+  });
+
+  it("validates SelectionContext contract, preserves suggestSwarmScout in Advice, and compiles Swarm v2 contract + 3-mode adoption", async () => {
+    const sel = Automation.SelectionContext.parse({
+      mode: "marquee",
+      nodeIds: ["formatCodeCheck", "judgeScorer", "regressionRule"],
+      summary: "已框选 3 个裁判与风控节点",
+      focusedEntityKey: "CASE-02·SlotB",
+    });
+    expect(sel.nodeIds.length).toBe(3);
+    expect(designSystemPrompt()).toContain("selectionContext");
+    expect(designSystemPrompt()).toContain("suggestSwarmScout");
+
+    const sanitized = sanitizeModelOutput({
+      raw: {
+        reply: "建议先发起 GitHub 开源评测框架侦察，再一键采纳到操控台。",
+        ops: [],
+        suggestSwarmScout: {
+          query: "llm evaluation benchmark framework python",
+          reason: "检索高星开源 LLM 评测框架以借鉴裁判与回归门禁设计",
+        },
+      },
+      currentIr: MODEL_EVAL_ARENA_TEMPLATE.ir,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+    expect(sanitized.advice.suggestSwarmScout?.query).toBe("llm evaluation benchmark framework python");
+    expect(sanitized.advice.suggestSwarmScout?.reason).toContain("高星开源");
+
+    // Swarm v2 contract strictly passes validateSwarmContract
+    const contract = buildAutoSwarmContract({
+      topic: "LLM Evaluation Harness",
+      objective: "找出最适合接入 ReinLab AUTO 的开源评测框架",
+    });
+    const validated = validateSwarmContract(contract);
+    expect(validated.version).toBe(2);
+    expect(validated.mode).toBe("discovery");
+    expect(validated.interactionPolicy).toBe("autonomous");
+    expect(validated.assetRequirements[0]?.kind).toBe("git_repo");
+
+    // extract_script adoption validates pure Python and falls back safely if model emits forbidden `import os`
+    const adopted = await adoptSwarmRepo({
+      repoFullName: "confident-ai/deepeval",
+      repoUrl: "https://github.com/confident-ai/deepeval",
+      architectureSummary: "Deterministic metric evaluation & regression gating",
+      coreFiles: ["README.md", "deepeval/"],
+      adoptMode: "extract_script",
+      userGoal: "提取一个安全无副作用的 Python 回归评分核函数",
+      currentIr: Automation.EMPTY_IR,
+      magpieChatJson: async () => ({
+        json: {
+          reply: "已提取纯 Python 评分内核并构建监控流。",
+          pythonScript: "import os\ndef transform(rows): return rows",
+          ops: [
+            {
+              op: "addNode",
+              node: {
+                id: "evalSrc",
+                kind: "source_table",
+                title: "评测样本源",
+                config: {
+                  dataset: "deepeval_samples",
+                  lookbackSec: 3600,
+                  fields: [
+                    { id: "entityKey", type: "text", nullable: false, role: "entity_id" },
+                    { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" },
+                    { id: "value", type: "float", nullable: false, role: "metric" },
+                  ],
+                },
+              },
+            },
+            {
+              op: "addNode",
+              node: {
+                id: "evalRule",
+                kind: "rule_eval",
+                title: "回归告警",
+                config: {
+                  ruleId: "deRule",
+                  entity: ["entityKey"],
+                  time: "eventTime",
+                  score: { col: "value" },
+                  direction: "low",
+                  threshold: 75,
+                  recover: 85,
+                },
+              },
+            },
+            { op: "addNode", node: { id: "evalSink", kind: "alert_sink", title: "告警投递" } },
+            { op: "connect", from: "evalSrc", to: "evalRule" },
+            { op: "connect", from: "evalRule", to: "evalSink" },
+          ],
+        },
+      }),
+    });
+    expect(adopted.adoptMode).toBe("extract_script");
+    expect(adopted.programHash).toBeTruthy();
+    expect(adopted.scriptPreview).toBeTruthy();
+    expect(() => validateProgramSource(adopted.scriptPreview!)).not.toThrow();
+    expect(adopted.scriptPreview).not.toContain("import os");
+    expect(adopted.advice.ops.length).toBeGreaterThanOrEqual(5);
   });
 });

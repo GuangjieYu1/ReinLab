@@ -4,7 +4,7 @@
 import { Automation } from "@reinlab/contracts";
 import { hashCanonical } from "../common";
 
-export type PublicTemplateSlug = "opensky" | "ai-pulse" | "bettafish-radar";
+export type PublicTemplateSlug = "opensky" | "ai-pulse" | "bettafish-radar" | "model-eval-arena";
 
 export type PublicTemplateDefinition = {
   slug: PublicTemplateSlug;
@@ -642,14 +642,267 @@ function buildBettafishRadar(): PublicTemplateDefinition {
   };
 }
 
+const EVAL_ARENA_FIELDS: Automation.Field[] = [
+  { id: "entityKey", type: "text", nullable: false, role: "entity_id" },
+  { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" },
+  { id: "caseId", type: "text", nullable: false },
+  { id: "caseName", type: "text", nullable: false },
+  { id: "category", type: "text", nullable: false },
+  { id: "modelSlot", type: "text", nullable: false },
+  { id: "promptProfile", type: "text", nullable: false },
+  { id: "evalScore", type: "float", nullable: false, role: "metric", unit: "pts" },
+  { id: "passed", type: "int", nullable: false, role: "metric" },
+  { id: "formatOk", type: "int", nullable: false },
+  { id: "latencyMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+  { id: "judgeReason", type: "text", nullable: false },
+  { id: "modelOutput", type: "text", nullable: true },
+  { id: "raw_evidence", type: "text", nullable: false, role: "raw_evidence" },
+];
+
+function modelEvalArenaIr(): Automation.FlowIR {
+  return Automation.FlowIR.parse({
+    schemaVersion: 1,
+    nodes: [
+      // Layer 0 (ingest): 01 Eval Benchmark Suite Source
+      {
+        id: "evalSuiteSource",
+        kind: "source_table",
+        title: "测评题库源",
+        config: {
+          dataset: "eval_arena_cases",
+          fields: EVAL_ARENA_FIELDS,
+          lookbackSec: 86_400,
+        },
+        inspect: "evalScore",
+      },
+      // Layer 1 (clean): 02-05 Prompt Template + Model Gates A/B + Format Code Check (+ Side-Tap tapFailCases)
+      {
+        id: "promptTemplate",
+        kind: "filter",
+        title: "提示词模板装配",
+        config: {
+          where: { fn: "gte", args: [{ col: "evalScore" }, { lit: 0 }] },
+          dedup: { keys: ["entityKey"], orderBy: "eventTime", keep: "last" },
+        },
+        inspect: "evalScore",
+      },
+      {
+        id: "modelGateA",
+        kind: "filter",
+        title: "模型槽位A · StrictJSON 门控",
+        config: {
+          where: { fn: "gte", args: [{ col: "latencyMs" }, { lit: 0 }] },
+        },
+        inspect: "latencyMs",
+      },
+      {
+        id: "modelGateB",
+        kind: "filter",
+        title: "模型槽位B · FastZeroShot 门控",
+        config: {
+          where: { fn: "lte", args: [{ col: "evalScore" }, { lit: 100 }] },
+        },
+        inspect: "evalScore",
+      },
+      {
+        id: "formatCodeCheck",
+        kind: "filter",
+        title: "结构化格式与断言校验",
+        config: {
+          where: { fn: "gte", args: [{ col: "formatOk" }, { lit: 0 }] },
+          near: { score: { col: "evalScore" }, cut: 75, margin: 10 },
+        },
+        inspect: "evalScore",
+      },
+      // Layer 2 (analyze): 06-08 Cooldown Throttle + Model Slot C CoT + Deterministic Judge Scorer (+ Side-Tap tapJudgeTrace)
+      {
+        id: "modelSwitchCool",
+        kind: "derive",
+        title: "串行冷却切换 · 350ms 节流",
+        config: {
+          assign: [
+            {
+              as: { id: "cooldownMs", type: "int", nullable: false, unit: "ms" },
+              expr: { lit: 350 },
+            },
+            {
+              as: { id: "speedIndex", type: "float", nullable: false, role: "metric", unit: "pts" },
+              expr: {
+                fn: "sub",
+                args: [
+                  { lit: 100 },
+                  { fn: "div", args: [{ col: "latencyMs" }, { lit: 25 }] },
+                ],
+              },
+            },
+          ],
+        },
+        inspect: "speedIndex",
+      },
+      {
+        id: "modelGateC",
+        kind: "derive",
+        title: "模型槽位C · CoT 反思核验",
+        config: {
+          assign: [
+            {
+              as: { id: "passBonus", type: "float", nullable: false },
+              expr: {
+                fn: "if",
+                args: [
+                  { fn: "gte", args: [{ col: "evalScore" }, { lit: 75 }] },
+                  { lit: 5 },
+                  { lit: -10 },
+                ],
+              },
+            },
+          ],
+        },
+        inspect: "evalScore",
+      },
+      {
+        id: "judgeScorer",
+        kind: "derive",
+        title: "确定性裁判与回归偏差打分",
+        config: {
+          assign: [
+            {
+              as: { id: "scoreMargin", type: "float", nullable: false, role: "anomaly_score", unit: "pts" },
+              expr: { fn: "sub", args: [{ col: "evalScore" }, { lit: 75 }] },
+            },
+            {
+              as: { id: "failFlag", type: "int", nullable: false },
+              expr: {
+                fn: "if",
+                args: [
+                  { fn: "lt", args: [{ col: "evalScore" }, { lit: 75 }] },
+                  { lit: 1 },
+                  { lit: 0 },
+                ],
+              },
+            },
+          ],
+        },
+        inspect: "scoreMargin",
+      },
+      // Layer 3 (aggregate): 09-10 Pass Rate Aggregation + Multi-Slot Comparison
+      {
+        id: "passRateAgg",
+        kind: "group_agg",
+        title: "用例×槽位通过率聚合",
+        config: {
+          keys: ["entityKey", "caseId", "modelSlot"],
+          measures: [
+            { as: "evalScore", fn: "last", col: "evalScore" },
+            { as: "passed", fn: "min", col: "passed" },
+            { as: "avgLatencyMs", fn: "mean", col: "latencyMs" },
+            { as: "failCount", fn: "sum", col: "failFlag" },
+            { as: "caseName", fn: "last", col: "caseName" },
+            { as: "judgeReason", fn: "last", col: "judgeReason" },
+          ],
+        },
+        inspect: "evalScore",
+      },
+      {
+        id: "modelCompare",
+        kind: "group_agg",
+        title: "多模型横向对比裁决",
+        config: {
+          keys: ["entityKey"],
+          measures: [
+            { as: "evalScore", fn: "max", col: "evalScore" },
+            { as: "passed", fn: "min", col: "passed" },
+            { as: "avgLatencyMs", fn: "mean", col: "avgLatencyMs" },
+            { as: "modelSlot", fn: "last", col: "modelSlot" },
+            { as: "caseName", fn: "last", col: "caseName" },
+            { as: "judgeReason", fn: "last", col: "judgeReason" },
+          ],
+        },
+        inspect: "evalScore",
+      },
+      // Layer 4 (alert): 11-12 Regression Breach Rule + Eval Alert Sink
+      {
+        id: "regressionRule",
+        kind: "rule_eval",
+        title: "质量回归门禁规则 (<75 FAIL)",
+        config: {
+          ruleId: "evalRegression",
+          entity: ["entityKey"],
+          time: "eventTime",
+          score: { col: "evalScore" },
+          direction: "low",
+          threshold: 75,
+          recover: 85,
+          nearMargin: 8,
+          policy: FAST_POLICY,
+        },
+        inspect: "score",
+      },
+      {
+        id: "evalAlertSink",
+        kind: "alert_sink",
+        title: "评测回归告警投递",
+        config: { channel: "inbox" },
+      },
+    ],
+    edges: [
+      { id: "e-suite-prompt", from: "evalSuiteSource", to: "promptTemplate", port: "out" },
+      { id: "e-prompt-gateA", from: "promptTemplate", to: "modelGateA", port: "out" },
+      { id: "e-gateA-gateB", from: "modelGateA", to: "modelGateB", port: "out" },
+      { id: "e-gateB-format", from: "modelGateB", to: "formatCodeCheck", port: "out" },
+      { id: "e-format-cool", from: "formatCodeCheck", to: "modelSwitchCool", port: "out" },
+      { id: "e-cool-gateC", from: "modelSwitchCool", to: "modelGateC", port: "out" },
+      { id: "e-gateC-judge", from: "modelGateC", to: "judgeScorer", port: "out" },
+      { id: "e-judge-passRate", from: "judgeScorer", to: "passRateAgg", port: "out" },
+      { id: "e-passRate-compare", from: "passRateAgg", to: "modelCompare", port: "out" },
+      { id: "e-compare-rule", from: "modelCompare", to: "regressionRule", port: "out" },
+      { id: "e-rule-sink", from: "regressionRule", to: "evalAlertSink", port: "out" },
+    ],
+    triggers: [{ kind: "manual" }],
+    taps: [
+      {
+        id: "tapFailCases",
+        nodeId: "formatCodeCheck",
+        at: "post_output",
+        columns: ["caseId", "caseName", "modelSlot", "evalScore", "passed", "judgeReason"],
+        ttlDays: 14,
+      },
+      {
+        id: "tapJudgeTrace",
+        nodeId: "judgeScorer",
+        at: "post_output",
+        columns: ["caseId", "modelSlot", "evalScore", "scoreMargin", "judgeReason", "modelOutput"],
+        ttlDays: 14,
+      },
+    ],
+    suppressedSentinels: [],
+  });
+}
+
+function buildModelEvalArena(): PublicTemplateDefinition {
+  const ir = modelEvalArenaIr();
+  return {
+    slug: "model-eval-arena",
+    packId: "public_model_eval_arena_v1",
+    title: "串行多模型评测竞技场 · 14节点",
+    intent: "SlotA StrictJSON → 350ms 冷却 → SlotB FastZeroShot → SlotC CoTVerifier 串行实测与确定性裁判",
+    description:
+      "12 个主干节点 + 2 路 Side-Tap 冷存（错题冷存库 / 裁判依据冷存），真调本地 DeepSeek V4.1 Flash 串行多槽位评测，PASS(>=75) 绿液与 FAIL(<75) 红液分流可视化。",
+    templateDigest: hashCanonical(ir),
+    ir,
+  };
+}
+
 export const OPENSKY_TEMPLATE = buildOpenSky();
 export const AI_PULSE_TEMPLATE = buildAiPulse();
 export const BETTAFISH_RADAR_TEMPLATE = buildBettafishRadar();
+export const MODEL_EVAL_ARENA_TEMPLATE = buildModelEvalArena();
 
 export const PUBLIC_TEMPLATES: Record<PublicTemplateSlug, PublicTemplateDefinition> = {
   opensky: OPENSKY_TEMPLATE,
   "ai-pulse": AI_PULSE_TEMPLATE,
   "bettafish-radar": BETTAFISH_RADAR_TEMPLATE,
+  "model-eval-arena": MODEL_EVAL_ARENA_TEMPLATE,
 };
 
 export function publicTemplateBySlug(slug: string): PublicTemplateDefinition | null {
@@ -657,5 +910,10 @@ export function publicTemplateBySlug(slug: string): PublicTemplateDefinition | n
 }
 
 export function isPublicTemplateSlug(slug: string): slug is PublicTemplateSlug {
-  return slug === "opensky" || slug === "ai-pulse" || slug === "bettafish-radar";
+  return (
+    slug === "opensky" ||
+    slug === "ai-pulse" ||
+    slug === "bettafish-radar" ||
+    slug === "model-eval-arena"
+  );
 }

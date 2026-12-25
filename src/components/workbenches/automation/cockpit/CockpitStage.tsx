@@ -15,7 +15,7 @@ import {
   type AutomationCockpit,
   type CockpitStreamInitPayload,
 } from '../../../../data/automation-live';
-import OnCallDock, { type OnCallDockProps } from '../live/OnCallDock';
+import OnCallDock, { type OnCallDockProps, type SelectedNodeChip } from '../live/OnCallDock';
 import {
   computeSerpentineLayout,
   type SerpentineLayoutResult,
@@ -25,9 +25,11 @@ import {
   useClockState,
   useCockpitFrame,
   useCreateXRayConductor,
+  useInteractionTool,
   useLiveStreamState,
   useLod,
   useSelectedEntity,
+  useSelectedNodes,
   type CockpitLod,
   type XRayConductor,
 } from './runtime/xrayConductor';
@@ -52,10 +54,12 @@ export interface CockpitStageProps {
   reduced: boolean;
   busyTemplate: string | null;
   busyLiveRun: boolean;
+  busyEvalRun?: boolean;
   busyCreate?: boolean;
   onCreateNewFlow?: () => Promise<void>;
   onEnsureTemplate: (slug: AutoTemplateSlug) => Promise<void>;
   onLiveRun: () => Promise<void>;
+  onRunModelEval?: () => Promise<void>;
   onOpenLegacyAnatomy: () => void;
   onOpenConsoleDemo?: () => void;
   onCallDockProps: OnCallDockProps;
@@ -98,7 +102,8 @@ const TEMPLATE_BUTTONS: ReadonlyArray<{
   { slug: 'opensky', label: '✈ 空域' },
   { slug: 'ai-pulse', label: '📰 舆情' },
   { slug: 'aviation-risk', label: '🛫 风控' },
-  { slug: 'bettafish-radar', label: '🐟 微舆真流' },
+  { slug: 'bettafish-radar', label: '🐟 微舆' },
+  { slug: 'model-eval-arena', label: '🧪 评测' },
 ];
 
 const THEME_BUTTONS: ReadonlyArray<{
@@ -133,6 +138,8 @@ function formatCellValue(v: string | number | null | undefined): string {
 
 function resolveFriendlyTapTitle(tapId?: string, tapAt?: string): string {
   const id = (tapId || '').toLowerCase();
+  if (id.includes('fail')) return '错题冷存库';
+  if (id.includes('judge')) return '裁判依据冷存';
   if (id.includes('baidu')) return '百度热榜冷存';
   if (id.includes('bili')) return 'B站互动快照';
   if (id.includes('hn') || id.includes('arxiv')) return '原帖冷存';
@@ -567,7 +574,7 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
   return null;
 });
 
-// ── Stage Top Ruler: Live Stream Pulse + Entity X-Ray + Hydro Speed/Pause + Legend ──
+// ── Stage Top Ruler: Live Stream Pulse + Entity X-Ray + Marquee Tool + Speed/Pause + Legend ──
 const SPEED_PRESETS = [0.6, 1, 1.8] as const;
 
 const StageRuler = memo(function StageRuler({
@@ -581,6 +588,8 @@ const StageRuler = memo(function StageRuler({
   const selectedKey = useSelectedEntity(conductor);
   const clock = useClockState(conductor);
   const live = useLiveStreamState(conductor);
+  const tool = useInteractionTool(conductor);
+  const selectedNodes = useSelectedNodes(conductor);
   const [speed, setSpeed] = useState<number>(1);
   const paused = live.streamStatus === 'paused';
 
@@ -642,6 +651,30 @@ const StageRuler = memo(function StageRuler({
         </div>
       )}
 
+      {/* Spatial Marquee Box-Select Tool + Selected Node Counter */}
+      <div className="cp-ruler-select-group">
+        <button
+          type="button"
+          className={`cp-ruler-btn cp-marquee-toggle${tool === 'marquee' ? ' is-active' : ''}`}
+          data-tool="marquee"
+          aria-pressed={tool === 'marquee'}
+          onClick={() => conductor.setInteractionTool(tool === 'marquee' ? 'pointer' : 'marquee')}
+          title="框选画布节点带入右侧 AI 上下文（或按住 Shift 拖拽）"
+        >
+          ▢ 框选
+        </button>
+        {selectedNodes.nodeIds.length > 0 && (
+          <button
+            type="button"
+            className="cp-ruler-sel-pill"
+            onClick={() => conductor.clearNodeSelection()}
+            title="点击清除已选画布节点"
+          >
+            已选 {selectedNodes.nodeIds.length} ×
+          </button>
+        )}
+      </div>
+
       {/* Imperative Hydro Flow + SSE Pause & Speed Controls (0 extra Canvas React renders!) */}
       <div className="cp-ruler-transport" role="group" aria-label="液流速度与暂停">
         <button
@@ -671,6 +704,214 @@ const StageRuler = memo(function StageRuler({
         <span className="cp-leg-item"><i className="is-skip" />SKIP</span>
         <span className="cp-leg-item"><i className="is-tap" />TAP</span>
         <span className="cp-leg-item"><i className="is-jump" />JUMP</span>
+      </div>
+    </div>
+  );
+});
+
+// ── 60fps Imperative Marquee Box-Select Overlay (0 extra Canvas React renders!) ──
+const StageMarqueeOverlay = memo(function StageMarqueeOverlay({
+  stageRef,
+  layout,
+  conductor,
+  onSelectionDone,
+}: {
+  stageRef: { current: HTMLDivElement | null };
+  layout: SerpentineLayoutResult;
+  conductor: XRayConductor;
+  onSelectionDone: () => void;
+}) {
+  const tool = useInteractionTool(conductor);
+  const rectElRef = useRef<HTMLDivElement | null>(null);
+  const layoutRef = useRef<SerpentineLayoutResult>(layout);
+  layoutRef.current = layout;
+
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let curX = 0;
+    let curY = 0;
+
+    const toLocal = (e: PointerEvent) => {
+      const bounds = stageEl.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(bounds.width, e.clientX - bounds.left)),
+        y: Math.max(0, Math.min(bounds.height, e.clientY - bounds.top)),
+      };
+    };
+
+    const updateRect = () => {
+      const el = rectElRef.current;
+      if (!el) return;
+      const x1 = Math.min(startX, curX);
+      const y1 = Math.min(startY, curY);
+      const w = Math.abs(curX - startX);
+      const h = Math.abs(curY - startY);
+      el.style.display = 'block';
+      el.style.left = `${x1}px`;
+      el.style.top = `${y1}px`;
+      el.style.width = `${w}px`;
+      el.style.height = `${h}px`;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      const inMarquee = conductor.getInteractionTool() === 'marquee' || e.shiftKey;
+      if (!inMarquee) {
+        // Clicking bare stage background clears spatial selection
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest('.cp-flow-node') && !target?.closest('.cp-cavity-host')) {
+          conductor.clearNodeSelection();
+        }
+        return;
+      }
+      e.preventDefault();
+      const pt = toLocal(e);
+      dragging = true;
+      startX = pt.x;
+      startY = pt.y;
+      curX = pt.x;
+      curY = pt.y;
+      updateRect();
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!dragging) return;
+      const pt = toLocal(e);
+      curX = pt.x;
+      curY = pt.y;
+      updateRect();
+    };
+
+    const finishDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      if (rectElRef.current) rectElRef.current.style.display = 'none';
+      const rx1 = Math.min(startX, curX);
+      const ry1 = Math.min(startY, curY);
+      const rx2 = Math.max(startX, curX);
+      const ry2 = Math.max(startY, curY);
+      if (rx2 - rx1 < 6 && ry2 - ry1 < 6) {
+        if (conductor.getInteractionTool() === 'marquee') {
+          conductor.setInteractionTool('pointer');
+        }
+        return;
+      }
+      const hits: string[] = [];
+      for (const box of layoutRef.current.nodeList) {
+        if (box.x < rx2 && box.x + box.w > rx1 && box.y < ry2 && box.y + box.h > ry1) {
+          hits.push(box.nodeId);
+        }
+      }
+      conductor.selectNodeRegion(hits);
+      conductor.setInteractionTool('pointer');
+      if (hits.length > 0) onSelectionDone();
+    };
+
+    stageEl.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+
+    return () => {
+      stageEl.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+    };
+  }, [stageRef, conductor, onSelectionDone]);
+
+  return (
+    <>
+      {tool === 'marquee' && (
+        <div className="cp-marquee-cursor-hint" aria-live="polite">
+          拖拽框选画布节点带入右侧 AI 上下文（Esc 退出）
+        </div>
+      )}
+      <div
+        ref={rectElRef}
+        className="cp-marquee-rect"
+        style={{ display: 'none' }}
+        aria-hidden="true"
+      />
+    </>
+  );
+});
+
+// ── Isolated Right Slide-Over AI Drawer (subscribes to selectedNodes without re-rendering stage!) ──
+const CockpitAiDrawer = memo(function CockpitAiDrawer({
+  conductor,
+  stageIr,
+  stepOrderByNodeId,
+  onCallDockProps,
+  onClose,
+}: {
+  conductor: XRayConductor;
+  stageIr: AutoFlowIR;
+  stepOrderByNodeId: Map<string, number>;
+  onCallDockProps: OnCallDockProps;
+  onClose: () => void;
+}) {
+  const selected = useSelectedNodes(conductor);
+  const focusedEntityKey = useSelectedEntity(conductor);
+
+  const selectedNodeChips: SelectedNodeChip[] = useMemo(() => {
+    const nodeById = new Map(stageIr.nodes.map(n => [n.id, n]));
+    const tapById = new Map((stageIr.taps ?? []).map(t => [t.id, t]));
+    return selected.nodeIds.map(nid => {
+      if (nid.startsWith('tap:')) {
+        const tid = nid.slice(4);
+        const tap = tapById.get(tid);
+        return {
+          nodeId: nid,
+          indexNo: 'TAP',
+          title: resolveFriendlyTapTitle(tid, tap?.at),
+          kind: 'side_tap',
+        };
+      }
+      const spec = nodeById.get(nid);
+      const stepNo = stepOrderByNodeId.get(nid);
+      return {
+        nodeId: nid,
+        indexNo: stepNo ? String(stepNo).padStart(2, '0') : '••',
+        title: spec?.title ?? nid,
+        kind: spec?.kind ?? 'node',
+      };
+    });
+  }, [selected.nodeIds, stageIr.nodes, stageIr.taps, stepOrderByNodeId]);
+
+  const handleRemoveNode = useCallback(
+    (nodeId: string) => {
+      conductor.selectSingleNode(nodeId, true);
+    },
+    [conductor],
+  );
+
+  const handleClear = useCallback(() => {
+    conductor.clearNodeSelection();
+  }, [conductor]);
+
+  return (
+    <div className="cp-ai-drawer" role="complementary" aria-label="AI 诊断与编排抽屉">
+      <div className="cp-ai-drawer-bar">
+        <span>AI INSPECTOR · AUTO DSH</span>
+        <button type="button" className="cp-btn" onClick={onClose}>
+          收起 ✕
+        </button>
+      </div>
+      <div className="cp-ai-drawer-body">
+        <OnCallDock
+          {...onCallDockProps}
+          selectedNodes={selectedNodeChips}
+          selectionOrigin={selected.origin}
+          focusedEntityKey={focusedEntityKey}
+          onClearSelection={handleClear}
+          onRemoveSelectedNode={handleRemoveNode}
+        />
       </div>
     </div>
   );
@@ -808,10 +1049,12 @@ export default function CockpitStage({
   reduced,
   busyTemplate,
   busyLiveRun,
+  busyEvalRun = false,
   busyCreate = false,
   onCreateNewFlow,
   onEnsureTemplate,
   onLiveRun,
+  onRunModelEval,
   onOpenLegacyAnatomy,
   onCallDockProps,
   initialOpenAi = false,
@@ -824,12 +1067,28 @@ export default function CockpitStage({
   const [busyPatch, setBusyPatch] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi || flow.ir.nodes.length === 0);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [streamNonce, setStreamNonce] = useState<number>(0);
   const hasNodes =
     flow.dossierId === dossierId &&
     flow.ir.nodes.length > 0 &&
     stageIr.nodes.length > 0;
+  const isEvalArena =
+    flow.slug === 'model-eval-arena' ||
+    stageIr.nodes.some(n => n.kind === 'source_table' && n.config?.dataset === 'eval_arena_cases');
+
+  // Esc cancels marquee tool or clears spatial node selection
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (conductor.getInteractionTool() === 'marquee') {
+        conductor.setInteractionTool('pointer');
+      } else if (conductor.getSelectedNodes().nodeIds.length > 0) {
+        conductor.clearNodeSelection();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [conductor]);
   const hydroControlRef = useRef<HydroControlBridge>({
     setPaused: p => {
       hydroControlRef.current.paused = p;
@@ -930,7 +1189,6 @@ export default function CockpitStage({
   // Reset layout & stream state cleanly ONLY when switching dossier (never on same-dossier AI turns!)
   useEffect(() => {
     prevLayoutRef.current = undefined;
-    setSelectedNodeId(null);
     setBlueprint(null);
     setStageIr(flow.ir);
     setLoading(flow.ir.nodes.length > 0);
@@ -1170,10 +1428,20 @@ export default function CockpitStage({
 
           <div className="cp-top-spacer" />
 
-          {/* Clock + Run / Recompile / AI Drawer / Anatomy link */}
+          {/* Clock + Run / Eval / Recompile / AI Drawer / Anatomy link */}
           <div className="cp-actions">
             <ClockControls conductor={conductor} />
-            {flow.activeVersion && (
+            {isEvalArena && onRunModelEval ? (
+              <button
+                type="button"
+                className="cp-btn is-eval"
+                disabled={busyEvalRun}
+                onClick={() => void onRunModelEval()}
+                title="对本地 Magpie DeepSeek V4.1 Flash 执行真实 3 槽串行模型评测并刷新绿/红通过率"
+              >
+                {busyEvalRun ? '评测中…' : '▶ 实跑评测'}
+              </button>
+            ) : flow.activeVersion ? (
               <button
                 type="button"
                 className="cp-btn is-primary"
@@ -1182,7 +1450,7 @@ export default function CockpitStage({
               >
                 {busyLiveRun ? '运行中…' : '立即运行'}
               </button>
-            )}
+            ) : null}
             <button
               type="button"
               className="cp-btn"
@@ -1232,7 +1500,9 @@ export default function CockpitStage({
             <StreamingChartFeed
               conductor={conductor}
               stepOrderByNodeId={stepOrderByNodeId}
-              onFocusNode={nid => setSelectedNodeId(nid)}
+              onFocusNode={nid => {
+                conductor.selectSingleNode(nid, false);
+              }}
             />
           </aside>
 
@@ -1344,12 +1614,24 @@ export default function CockpitStage({
                           y={box.y}
                           width={box.w}
                           height={box.h}
-                          selected={selectedNodeId === box.nodeId}
                           conductor={conductor}
-                          onClick={nid => setSelectedNodeId(prev => (prev === nid ? null : nid))}
+                          onClick={(nid, shiftKey) => {
+                            conductor.selectSingleNode(nid, shiftKey);
+                            if (conductor.getSelectedNodes().nodeIds.length > 0) {
+                              setAiOpen(true);
+                            }
+                          }}
                         />
                       );
                     })}
+
+                    {/* 60fps Imperative Marquee Box-Select Overlay */}
+                    <StageMarqueeOverlay
+                      stageRef={stageViewportRef}
+                      layout={layout}
+                      conductor={conductor}
+                      onSelectionDone={() => setAiOpen(true)}
+                    />
 
                     {loading && !blueprint && (
                       <div className="cp-stage-loading">正在编译运行驾驶舱与流体管网…</div>
@@ -1373,19 +1655,15 @@ export default function CockpitStage({
             )}
           </div>
 
-          {/* Right Slide-over AI Inspector (Real AUTO DSH OnCallDock) */}
+          {/* Right Slide-over AI Inspector (Real AUTO DSH OnCallDock + Spatial Context Chips) */}
           {aiOpen && (
-            <div className="cp-ai-drawer" role="complementary" aria-label="AI 诊断与编排抽屉">
-              <div className="cp-ai-drawer-bar">
-                <span>AI INSPECTOR · AUTO DSH</span>
-                <button type="button" className="cp-btn" onClick={() => setAiOpen(false)}>
-                  收起 ✕
-                </button>
-              </div>
-              <div className="cp-ai-drawer-body">
-                <OnCallDock {...onCallDockProps} />
-              </div>
-            </div>
+            <CockpitAiDrawer
+              conductor={conductor}
+              stageIr={stageIr}
+              stepOrderByNodeId={stepOrderByNodeId}
+              onCallDockProps={onCallDockProps}
+              onClose={() => setAiOpen(false)}
+            />
           )}
         </div>
 

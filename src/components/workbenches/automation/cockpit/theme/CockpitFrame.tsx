@@ -419,6 +419,12 @@ export function paletteToCssVars(
     '--ck-capsule-ink': p.capsuleInk,
     '--ck-glow-alpha': String(p.glowAlpha),
     '--ck-aura-fill': withAlpha(p.accent, dark ? 0.20 : 0.11),
+    '--ck-marquee-bg': withAlpha(p.accent, dark ? 0.12 : 0.09),
+    '--ck-marquee-border': withAlpha(p.accent, dark ? 0.86 : 0.78),
+    '--ck-select-ring': p.accent,
+    '--ck-select-glow': dark
+      ? `0 0 0 2px ${withAlpha(p.accent, 0.42)}, 0 0 22px ${withAlpha(p.accent, 0.24)}`
+      : `0 0 0 2px ${withAlpha(p.accent, 0.32)}, 0 6px 18px ${withAlpha(p.accent, 0.15)}`,
   } as CSSProperties;
 }
 

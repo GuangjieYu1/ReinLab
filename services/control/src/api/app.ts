@@ -309,6 +309,8 @@ export async function createApp(options: {
       ...(automationLabRunner ? { labExecRunner: automationLabRunner } : {}),
       ...(automationDockerHost ? { dockerHost: automationDockerHost } : {}),
       ...(options.automation?.wake ? { wake: options.automation.wake } : {}),
+      ...(options.swarm ? { swarm: options.swarm } : {}),
+      ...(options.swarmDriver ? { swarmDriver: options.swarmDriver } : {}),
     });
   }
   registerDossierApi(app, database, {

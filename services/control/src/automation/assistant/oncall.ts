@@ -1409,6 +1409,24 @@ export function sanitizeModelOutput(input: {
   const seedDataset = !input.bundleInfo
     ? sanitizeSeedDataset(rawObj.seedDataset)
     : undefined;
+  const rawScout =
+    !input.bundleInfo &&
+    rawObj.suggestSwarmScout &&
+    typeof rawObj.suggestSwarmScout === "object" &&
+    !Array.isArray(rawObj.suggestSwarmScout)
+      ? (rawObj.suggestSwarmScout as Record<string, unknown>)
+      : null;
+  const suggestSwarmScout: Automation.AdviceSwarmScout | undefined =
+    rawScout &&
+    typeof rawScout.query === "string" &&
+    rawScout.query.trim() &&
+    typeof rawScout.reason === "string" &&
+    rawScout.reason.trim()
+      ? {
+          query: rawScout.query.trim().slice(0, 240),
+          reason: rawScout.reason.trim().slice(0, 400),
+        }
+      : undefined;
 
   const ops: Automation.FlowPatchOp[] = [];
   const rawOpsArr = Array.isArray(rawObj.ops) ? rawObj.ops : [];
@@ -1505,6 +1523,7 @@ export function sanitizeModelOutput(input: {
     ...(questions && questions.length ? { questions } : {}),
     ...(blueprintPatch ? { blueprintPatch } : {}),
     ...(seedDataset ? { seedDataset } : {}),
+    ...(suggestSwarmScout ? { suggestSwarmScout } : {}),
   };
 
   const parsed = Automation.Advice.safeParse(advice);
@@ -1693,7 +1712,15 @@ export function designSystemPrompt(): string {
   return [
     "你是 ReinLab AUTO 实时数据流与操控台首席架构师。你要把用户的自然语言需求编译成**真正可执行**的 FlowIR 补丁 (`ops`) + 操控台视觉蓝图 (`blueprintPatch`) + 必要时的私有源初始样本 (`seedDataset`)。",
     "只输出严格 JSON 对象（禁止 markdown 包裹以外的多余文本）：",
-    '{"reply":"简洁清晰的中文设计说明","questions":[],"claims":[],"missing":[],"ops":[...],"blueprintPatch":{...},"seedDataset":{...}}',
+    '{"reply":"简洁清晰的中文设计说明","questions":[],"claims":[],"missing":[],"ops":[...],"blueprintPatch":{...},"seedDataset":{...},"suggestSwarmScout":{"query":"github search keywords","reason":"为何建议群研开源侦察"}}',
+    "",
+    "【空间选区上下文（当 user payload 包含 selectionContext 与 scopedContext 时必须遵守！）】",
+    "- selectionContext 表示用户在画布上单选（mode='single'）或框选（mode='marquee'）了特定节点集合 nodeIds。",
+    "- scopedContext 提供了这些选中节点的精确 NodeSpec 配置、关联边、已挂 Side-Tap 以及实时 X-Ray 透视数值。",
+    "- 收到 selectionContext 时：你必须将修改（setParams / attachTap / addNode / connect）与诊断说明**严格聚焦在选中的 nodeIds 及其直连边上**，严禁改动、删除或重建未选中的无关节点！在 reply 里直接点名所选节点并引用它们的当前实时 X-Ray 数值。",
+    "",
+    "【群研开源侦察建议 suggestSwarmScout（可选）】",
+    "- 当用户明确提出参考、调研、找开源 GitHub 项目/框架/算法（如「帮我找 GitHub 开源项目」「调研开源评测/RAG/舆情框架」「参考开源仓库做法」）时，除给出 reply（与可选 ops）外，可附带 `suggestSwarmScout: { query: '<简洁英文 GitHub 检索词>', reason: '<一句中文说明为何推荐发起开源侦察>' }`，前端将一键拉起 GitHub 极速侦察或全量群研。",
     "",
     "【核心铁律（必须 100% 遵守，否则编译会失败）】",
     "1. 严格泳道单调递增（严禁逆泳道连边！）：",

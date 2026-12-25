@@ -139,6 +139,8 @@ function compactCapsuleLabel(label: string, maxChars = 8): string {
 
 function friendlyTapSummary(tap: Automation.Tap, hostNode?: Automation.NodeSpec): string {
   const lower = tap.id.toLowerCase();
+  if (lower.includes("failcase") || lower.includes("fail")) return "错题冷存库";
+  if (lower.includes("judge") || lower.includes("trace")) return "裁判依据冷存";
   if (lower.includes("baidu")) return "百度热榜冷存";
   if (lower.includes("bili")) return "B站互动快照";
   if (lower.includes("hn")) return "HN原帖冷存";
@@ -178,6 +180,16 @@ function evalStatusFromRow(
     row.values.rule_state === "ESCALATED"
   ) {
     return "critical";
+  }
+
+  // Model Eval Arena: explicit PASS (green ok >= 75) vs FAIL (crimson critical < 75)
+  const passedRaw = row.values.passed;
+  const evalScoreVal = numOrNull(row.values.evalScore);
+  if (passedRaw === 0 || passedRaw === false || (evalScoreVal !== null && evalScoreVal < 75)) {
+    return "critical";
+  }
+  if (passedRaw === 1 || passedRaw === true || (evalScoreVal !== null && evalScoreVal >= 75)) {
+    return "ok";
   }
 
   // Evaluate airspace descent-rate severity BEFORE generic rapidDescent warn flag
@@ -1199,23 +1211,42 @@ export function projectCockpitFrame(input: {
       const valText = formatScalar(row.values[capsuleField]);
       const friendly = friendlyEntityLabel(ek, labelByEntityKey);
       const shortLabel = compactCapsuleLabel(friendly, 8);
-      const severity = evalStatusFromRow(row, capsuleField, profile.detectedDomainHint);
+      const severity = evalStatusFromRow(
+        row,
+        capsuleField,
+        profile.detectedDomainHint,
+        threshold ? { op: threshold.op, value: threshold.value } : undefined,
+      );
       rawCapsules.push({
         entityKey: ek,
         text: shortLabel !== valText ? `${shortLabel} · ${valText}` : shortLabel,
         severity,
       });
     }
-    const capSev = (s: AutomationCockpit.StatusLevel) =>
-      s === "critical" ? 2 : s === "warn" ? 1 : 0;
-    rawCapsules.sort((a, b) => capSev(b.severity) - capSev(a.severity));
-    const capsules = rawCapsules.slice(0, 6);
+    const criticalCaps = rawCapsules.filter((c) => c.severity === "critical");
+    const warnCaps = rawCapsules.filter((c) => c.severity === "warn");
+    const okCaps = rawCapsules.filter((c) => c.severity === "ok");
+    // Balance red FAIL/critical + green PASS/ok capsules so pipes visibly carry both states when present
+    const capsules: AutomationCockpit.EdgeCapsule[] = [];
+    if (criticalCaps.length > 0 && okCaps.length > 0) {
+      for (let i = 0; i < 3; i += 1) {
+        if (criticalCaps[i]) capsules.push(criticalCaps[i]!);
+        if (okCaps[i]) capsules.push(okCaps[i]!);
+      }
+      for (const w of warnCaps) {
+        if (capsules.length >= 6) break;
+        capsules.push(w);
+      }
+    } else {
+      capsules.push(...criticalCaps, ...warnCaps, ...okCaps);
+    }
+    const finalCapsules = capsules.slice(0, 6);
 
     const toHealth = nodeFrames[edge.to]?.health;
     const severity: AutomationCockpit.StatusLevel =
-      toHealth === "critical" || capsules.some((c) => c.severity === "critical")
+      toHealth === "critical" || finalCapsules.some((c) => c.severity === "critical")
         ? "critical"
-        : toHealth === "warning" || capsules.some((c) => c.severity === "warn")
+        : toHealth === "warning" || finalCapsules.some((c) => c.severity === "warn")
           ? "warn"
           : "ok";
 
@@ -1223,7 +1254,7 @@ export function projectCockpitFrame(input: {
       edgeId: edge.id,
       flowRate: rows.length,
       severity,
-      capsules,
+      capsules: finalCapsules,
     };
   }
 
@@ -1605,8 +1636,12 @@ export function projectCockpitFrame(input: {
   }
 
   // ── 8. Top Live Marquee Ticker Ribbon (100% real frame telemetry) ───────
-  const tickerBadge =
-    profile.detectedDomainHint === "airspace_geo"
+  const isEvalArena = ir.nodes.some(
+    (n) => n.id === "evalSuiteSource" || (n.kind === "source_table" && n.config.dataset === "eval_arena_cases"),
+  );
+  const tickerBadge = isEvalArena
+    ? "EVAL LIVE"
+    : profile.detectedDomainHint === "airspace_geo"
       ? "ADS-B LIVE"
       : profile.detectedDomainHint === "social_sentiment"
         ? "WIRE LIVE"

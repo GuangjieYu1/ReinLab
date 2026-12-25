@@ -1,11 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
+import { navigate } from '../../../../nav';
 import {
   type AutoAdvice,
   type AutoBlueprintPatch,
   type AutoFlowPatchOp,
   type AutoIncidentDetail,
   type AutoReplayDiff,
+  type AutoSelectionContext,
+  type SwarmAdoptMode,
+  type SwarmScoutRepo,
+  type SwarmScoutResponse,
 } from '../../../../data/automation-live';
+
+export type SelectedNodeChip = {
+  nodeId: string;
+  indexNo: string;
+  title: string;
+  kind: string;
+};
 
 export type ChatTurn = {
   id: string;
@@ -15,6 +27,10 @@ export type ChatTurn = {
   applied?: boolean;
   autoApplied?: boolean;
   applyError?: string;
+  selectionSummary?: string;
+  scoutResult?: SwarmScoutResponse;
+  scoutQuery?: string;
+  scriptPreview?: { repoFullName: string; programHash?: string; code: string };
   at: string;
 };
 
@@ -30,10 +46,23 @@ export type OnCallDockProps = {
   canPublish?: boolean;
   autoAssemble?: boolean;
   applyingTurnId?: string | null;
+  scoutBusy?: boolean;
+  adoptingKey?: string | null;
+  selectedNodes?: SelectedNodeChip[];
+  selectionOrigin?: 'single' | 'marquee' | null;
+  focusedEntityKey?: string | null;
+  onClearSelection?: () => void;
+  onRemoveSelectedNode?: (nodeId: string) => void;
   onToggleAutoAssemble?: (next: boolean) => void;
-  onSend: (message: string) => Promise<void>;
+  onSend: (message: string, selectionContext?: AutoSelectionContext) => Promise<void>;
   onApplyOps: (turnId: string, ops: AutoFlowPatchOp[]) => Promise<void>;
   onApplyProposal?: (turnId: string, advice: AutoAdvice) => Promise<void>;
+  onScoutRepos?: (query: string, mode: 'fast_github' | 'full_swarm') => Promise<void>;
+  onAdoptRepo?: (
+    repo: SwarmScoutRepo,
+    adoptMode: SwarmAdoptMode,
+    userGoal: string,
+  ) => Promise<void>;
   onRunReplay: () => Promise<void>;
   onPublish: () => Promise<void>;
   onLabelIncident?: (label: 'fp' | 'golden_tp', reason: string) => Promise<void>;
@@ -59,6 +88,12 @@ const DENSITY_LABELS: Record<string, string> = {
   war_room: '高密战情室',
   balanced: '均衡操控',
   editorial_calm: '编辑室舒朗',
+};
+
+const ADOPT_MODE_LABELS: Record<SwarmAdoptMode, string> = {
+  inspire_ir: '① 借鉴思想',
+  extract_script: '② 抽核心脚本',
+  wrap_repo: '③ 整仓编排',
 };
 
 function describeBlueprintPatch(bp: AutoBlueprintPatch): string {
@@ -113,10 +148,19 @@ export default function OnCallDock(props: OnCallDockProps) {
     canPublish = true,
     autoAssemble = true,
     applyingTurnId = null,
+    scoutBusy = false,
+    adoptingKey = null,
+    selectedNodes = [],
+    selectionOrigin = null,
+    focusedEntityKey = null,
+    onClearSelection,
+    onRemoveSelectedNode,
     onToggleAutoAssemble,
     onSend,
     onApplyOps,
     onApplyProposal,
+    onScoutRepos,
+    onAdoptRepo,
     onRunReplay,
     onPublish,
     onLabelIncident,
@@ -129,6 +173,8 @@ export default function OnCallDock(props: OnCallDockProps) {
   const [labelBusy, setLabelBusy] = useState(false);
   const [labeledAs, setLabeledAs] = useState<string | null>(null);
   const [expandedOps, setExpandedOps] = useState<Record<string, boolean>>({});
+  const [scoutOpen, setScoutOpen] = useState(false);
+  const [scoutQuery, setScoutQuery] = useState('');
   const logRef = useRef<HTMLDivElement | null>(null);
 
   const bundle = incident?.bundle ?? null;
@@ -137,13 +183,55 @@ export default function OnCallDock(props: OnCallDockProps) {
     const el = logRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [turns.length, chatBusy, applyingTurnId]);
+  }, [turns.length, chatBusy, applyingTurnId, scoutBusy, adoptingKey]);
+
+  const buildSelectionContext = (): AutoSelectionContext | undefined => {
+    if (!selectedNodes || selectedNodes.length === 0) return undefined;
+    const mode: 'single' | 'marquee' =
+      selectionOrigin ?? (selectedNodes.length > 1 ? 'marquee' : 'single');
+    const summary =
+      selectedNodes.length === 1
+        ? `@${selectedNodes[0].indexNo} ${selectedNodes[0].title}`
+        : `@选区（${selectedNodes.length} 节点：${selectedNodes
+            .slice(0, 4)
+            .map(n => `${n.indexNo} ${n.title}`)
+            .join(' · ')}）`;
+    return {
+      mode,
+      nodeIds: selectedNodes.map(n => n.nodeId),
+      summary,
+      ...(focusedEntityKey ? { focusedEntityKey } : {}),
+    };
+  };
+
+  const sendMessage = async (rawText: string) => {
+    const text = rawText.trim();
+    if (!text || chatBusy || readonly) return;
+    await onSend(text, buildSelectionContext());
+  };
 
   const submit = async () => {
     const text = input.trim();
     if (!text || chatBusy || readonly) return;
     setInput('');
-    await onSend(text);
+    await sendMessage(text);
+  };
+
+  const handleOpenScout = () => {
+    if (!scoutOpen && !scoutQuery.trim()) {
+      const lastUser = [...turns].reverse().find(t => t.role === 'user');
+      if (lastUser?.text) {
+        setScoutQuery(lastUser.text.slice(0, 60));
+      }
+    }
+    setScoutOpen(v => !v);
+  };
+
+  const runScout = async (mode: 'fast_github' | 'full_swarm', overrideQuery?: string) => {
+    if (!onScoutRepos || scoutBusy) return;
+    const q = (overrideQuery ?? scoutQuery).trim() || 'BettaFish OR TrendRadar 舆情';
+    if (!scoutQuery.trim()) setScoutQuery(q);
+    await onScoutRepos(q, mode);
   };
 
   const quickPrompts = incident
@@ -157,6 +245,11 @@ export default function OnCallDock(props: OnCallDockProps) {
         '帮我新建一个深圳冷链仓库温湿度实时风控台：8个冷库、过滤异常、超4度告警，用航电荧光绿+多维示波器',
         '把当前界面换成流浪地球暗黑风格，并解释各阶段规则',
       ];
+
+  const scopedQuickPrompts =
+    selectedNodes.length > 1
+      ? ['解释这些节点', '优化选区结构', '给选区加旁路冷存']
+      : ['解释这个节点', '调优该节点参数', '给该节点加 7 天旁路冷存'];
 
   const handleLabel = async (label: 'fp' | 'golden_tp') => {
     if (!onLabelIncident || labelBusy) return;
@@ -180,21 +273,76 @@ export default function OnCallDock(props: OnCallDockProps) {
           <strong>{incident ? '值班复盘 · 证据优先诊断' : '自然语言编排 · 操控台工场'}</strong>
           <small>{dossierTitle} · DeepSeek V4.1 Flash</small>
         </div>
-        {!readonly && !incident && onToggleAutoAssemble && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoAssemble}
-            className="an-auto-toggle"
-            data-on={autoAssemble ? 'true' : undefined}
-            onClick={() => onToggleAutoAssemble(!autoAssemble)}
-            title="开启后，AI 返回可执行管道或蓝图方案时自动装配并热更新操控台"
-          >
-            <i aria-hidden="true" />
-            <span>自动装配草稿</span>
-          </button>
+        {!readonly && !incident && (
+          <div className="an-dock-head-controls">
+            {onScoutRepos && (
+              <button
+                type="button"
+                className="an-scout-open-btn"
+                aria-expanded={scoutOpen}
+                data-open={scoutOpen ? 'true' : undefined}
+                onClick={handleOpenScout}
+                title="搜 GitHub 真实开源仓库或派群研深度调研，并按三档吸收进操控台"
+              >
+                🔎 群研找仓
+              </button>
+            )}
+            {onToggleAutoAssemble && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoAssemble}
+                className="an-auto-toggle"
+                data-on={autoAssemble ? 'true' : undefined}
+                onClick={() => onToggleAutoAssemble(!autoAssemble)}
+                title="开启后，AI 返回可执行管道或蓝图方案时自动装配并热更新操控台"
+              >
+                <i aria-hidden="true" />
+                <span>自动装配</span>
+              </button>
+            )}
+          </div>
         )}
       </header>
+
+      {/* Inline AUTO <-> Swarm / GitHub Scout Bar */}
+      {scoutOpen && !readonly && !incident && onScoutRepos && (
+        <section className="an-scout-bar" aria-label="群研找仓与 GitHub 开源检索">
+          <div className="an-scout-input-row">
+            <input
+              type="text"
+              value={scoutQuery}
+              disabled={scoutBusy}
+              placeholder="输入开源方向（如：BettaFish OR TrendRadar 舆情 / promptfoo llm eval）"
+              onChange={e => setScoutQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void runScout('fast_github');
+                }
+              }}
+            />
+          </div>
+          <div className="an-scout-mode-row">
+            <button
+              type="button"
+              className="an-scout-action is-fast"
+              disabled={scoutBusy}
+              onClick={() => void runScout('fast_github')}
+            >
+              {scoutBusy ? '检索筛选中…' : '⚡ 极速搜 GitHub（~5s）'}
+            </button>
+            <button
+              type="button"
+              className="an-scout-action is-swarm"
+              disabled={scoutBusy}
+              onClick={() => void runScout('full_swarm')}
+            >
+              🐝 派群研深度调研（Swarm v2）
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* 值班现场结构化证据摘要（从站内信深链点入时自动装配） */}
       {incident && (
@@ -270,12 +418,12 @@ export default function OnCallDock(props: OnCallDockProps) {
                 ? '当前为只读全平台活体脉络（SYS-000）。点击左侧任意节点或管道可查看真实跨台事件包并直跳源档案。'
                 : incident
                   ? '我已挂载本次红灯运行的精确数值链与历史基线。你可以直接问我这是真风险还是误报，或让我给出规则调整方案并用历史运行回放验证。'
-                  : '告诉我你想监控的数据源（百度热搜 / B站 / HN / arXiv / OpenSky 或自定义私有表）、规则与视觉风格，我将实时编排可执行 DAG 并热装配操控台。'}
+                  : '告诉我你想监控的数据源（百度热搜 / B站 / HN / arXiv / OpenSky 或自定义私有表），也可以点击画布节点或「▢ 框选」精准圈选区域局部改流，或点右上「🔎 群研找仓」检索开源方案三档吸收。'}
             </p>
             {!readonly && (
               <div className="an-quick-list">
                 {quickPrompts.map((p) => (
-                  <button key={p} type="button" onClick={() => void onSend(p)} disabled={chatBusy}>
+                  <button key={p} type="button" onClick={() => void sendMessage(p)} disabled={chatBusy}>
                     {p}
                   </button>
                 ))}
@@ -304,10 +452,148 @@ export default function OnCallDock(props: OnCallDockProps) {
                 <span>{t.role === 'user' ? '你' : t.role === 'system' ? '系统' : 'DeepSeek V4.1'}</span>
                 <time>{t.at}</time>
               </div>
+              {t.selectionSummary && (
+                <div className="an-turn-scope-badge">{t.selectionSummary}</div>
+              )}
               <p className="an-turn-text">{primaryText}</p>
+
+              {/* Extracted Python Sandbox Script Preview */}
+              {t.scriptPreview && (
+                <div className="an-script-preview">
+                  <div className="an-script-head">
+                    <b>Python 沙箱脚本已入库</b>
+                    <span>{t.scriptPreview.repoFullName}</span>
+                    {t.scriptPreview.programHash && (
+                      <code>#{t.scriptPreview.programHash.slice(0, 10)}</code>
+                    )}
+                  </div>
+                  <pre>{t.scriptPreview.code.slice(0, 360)}</pre>
+                </div>
+              )}
+
+              {/* GitHub Scout & 3-Mode Code Adoption Decision Card */}
+              {t.scoutResult && (
+                <div className="an-scout-deck">
+                  {t.scoutResult.mode === 'full_swarm' ? (
+                    <div className="an-swarm-delegation-card">
+                      <div className="an-swarm-del-head">
+                        <span className="an-swarm-pill">SWARM v2 · {t.scoutResult.status.toUpperCase()}</span>
+                        <code>{t.scoutResult.delegationId.slice(0, 14)}</code>
+                      </div>
+                      <p>
+                        {t.scoutResult.message ||
+                          (t.scoutResult.question
+                            ? `已派发群研 Swarm v2 深度调研：${t.scoutResult.question}`
+                            : '已派发群研 Swarm v2 深度调研任务，多智能体正在检索并评测开源方案。')}
+                      </p>
+                      {t.scoutResult.researchDossierId && (
+                        <button
+                          type="button"
+                          className="an-scout-link-btn"
+                          onClick={() =>
+                            navigate(`/?preview=workbench&studio=research&dossier=${encodeURIComponent(t.scoutResult!.mode === 'full_swarm' ? t.scoutResult!.researchDossierId! : '')}`)
+                          }
+                        >
+                          打开群研档案查看进展 ↗
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="an-scout-deck-head">
+                        <strong>GitHub 开源方案筛选 &amp; 三档吸收决策卡</strong>
+                        <small>{t.scoutResult.repos.length} 个真实仓库</small>
+                      </div>
+                      <div className="an-repo-list">
+                        {t.scoutResult.repos.map(repo => (
+                          <article key={repo.fullName} className="an-repo-card">
+                            <div className="an-repo-top">
+                              <a
+                                href={repo.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="an-repo-name"
+                                title={repo.description || repo.fullName}
+                              >
+                                {repo.fullName} ↗
+                              </a>
+                              <span className="an-repo-stars cp-tabular">
+                                ★ {repo.stars.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="an-repo-meta">
+                              {repo.language && <em>{repo.language}</em>}
+                              {repo.license && <em>{repo.license}</em>}
+                              <em className="is-rec">推荐 {ADOPT_MODE_LABELS[repo.recommendedMode]}</em>
+                            </div>
+                            <p className="an-repo-arch">{repo.architectureSummary}</p>
+                            {repo.coreFiles.length > 0 && (
+                              <div className="an-repo-files">
+                                {repo.coreFiles.slice(0, 4).map(f => (
+                                  <code key={f}>{f}</code>
+                                ))}
+                              </div>
+                            )}
+                            {onAdoptRepo && (
+                              <div className="an-adopt-grid">
+                                {(
+                                  [
+                                    { mode: 'inspire_ir', label: '① 借鉴思想 · 编 FlowIR' },
+                                    { mode: 'extract_script', label: '② 抽核心脚本 · 进沙箱' },
+                                    { mode: 'wrap_repo', label: '③ 整仓编排 · 容器驱动' },
+                                  ] as const
+                                ).map(btn => {
+                                  const key = `${repo.fullName}:${btn.mode}`;
+                                  const isBusy = adoptingKey === key;
+                                  return (
+                                    <button
+                                      key={btn.mode}
+                                      type="button"
+                                      className={`an-adopt-btn${repo.recommendedMode === btn.mode ? ' is-rec' : ''}`}
+                                      disabled={Boolean(adoptingKey) || chatBusy}
+                                      onClick={() =>
+                                        void onAdoptRepo(
+                                          repo,
+                                          btn.mode,
+                                          t.scoutQuery || scoutQuery || repo.fullName,
+                                        )
+                                      }
+                                    >
+                                      {isBusy ? '正在吸收装配…' : btn.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </article>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
               {advice && (
                 <div className="an-advice">
+                  {/* Proactive Swarm/GitHub scout suggestion from V4.1 Flash */}
+                  {advice.suggestSwarmScout && !readonly && onScoutRepos && (
+                    <div className="an-scout-suggest">
+                      <span>{advice.suggestSwarmScout.reason}</span>
+                      <button
+                        type="button"
+                        className="an-scout-action is-fast"
+                        disabled={scoutBusy}
+                        onClick={() => {
+                          setScoutOpen(true);
+                          setScoutQuery(advice.suggestSwarmScout!.query);
+                          void runScout('fast_github', advice.suggestSwarmScout!.query);
+                        }}
+                      >
+                        🔎 搜 GitHub「{advice.suggestSwarmScout.query.slice(0, 24)}」
+                      </button>
+                    </div>
+                  )}
+
                   {/* Clarifying questions as 1-click quick-reply pills */}
                   {advice.questions && advice.questions.length > 0 && !readonly && (
                     <div className="an-questions">
@@ -319,7 +605,7 @@ export default function OnCallDock(props: OnCallDockProps) {
                             type="button"
                             className="an-question-pill"
                             disabled={chatBusy}
-                            onClick={() => void onSend(q)}
+                            onClick={() => void sendMessage(q)}
                           >
                             {q}
                           </button>
@@ -446,7 +732,69 @@ export default function OnCallDock(props: OnCallDockProps) {
         {chatBusy && (
           <p className="an-dock-busy">DeepSeek V4.1 Flash 正在编排管道并校验编译…</p>
         )}
+        {scoutBusy && (
+          <p className="an-dock-busy">正在实时检索 GitHub 开源仓库并由 V4.1 Flash 评估架构…</p>
+        )}
+        {adoptingKey && (
+          <p className="an-dock-busy">正在按所选吸收档位编译 FlowIR / 沙箱脚本并装配操控台…</p>
+        )}
       </div>
+
+      {/* Pinned Spatial Selection Context Bar right above chat input */}
+      {!readonly && selectedNodes.length > 0 && (
+        <div className="an-context-bar" aria-label="已选画布节点上下文">
+          <div className="an-context-top">
+            <span className="an-context-label">
+              {selectedNodes.length === 1
+                ? `@${selectedNodes[0].indexNo} ${selectedNodes[0].title}`
+                : `@选区（${selectedNodes.length} 节点）`}
+            </span>
+            {selectedNodes.length === 1 && (
+              <code className="an-context-kind">{selectedNodes[0].kind}</code>
+            )}
+            {onClearSelection && (
+              <button
+                type="button"
+                className="an-context-clear"
+                onClick={onClearSelection}
+                title="清除节点选区"
+              >
+                × 清除
+              </button>
+            )}
+          </div>
+          {selectedNodes.length > 1 && (
+            <div className="an-context-chips">
+              {selectedNodes.map(node => (
+                <span key={node.nodeId} className="an-context-chip">
+                  <b>{node.indexNo}</b> {node.title.slice(0, 12)}
+                  {onRemoveSelectedNode && (
+                    <button
+                      type="button"
+                      aria-label={`移除 ${node.title}`}
+                      onClick={() => onRemoveSelectedNode(node.nodeId)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="an-context-quick">
+            {scopedQuickPrompts.map(q => (
+              <button
+                key={q}
+                type="button"
+                disabled={chatBusy}
+                onClick={() => void sendMessage(q)}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 输入框 */}
       {!readonly && (
@@ -462,9 +810,11 @@ export default function OnCallDock(props: OnCallDockProps) {
             value={input}
             disabled={chatBusy}
             placeholder={
-              incident
-                ? '问为什么报警，或说“把延误阈值调到 35 跑回放”'
-                : '描述你想搭建或修改的监控管道、预警规则与视觉风格…'
+              selectedNodes.length > 0
+                ? `针对已选 ${selectedNodes.length} 个节点提问或定向修改（不影响选区外节点）…`
+                : incident
+                  ? '问为什么报警，或说“把延误阈值调到 35 跑回放”'
+                  : '描述你想搭建或修改的监控管道、预警规则与视觉风格…'
             }
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {

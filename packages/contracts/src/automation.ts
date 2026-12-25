@@ -996,6 +996,32 @@ export namespace Automation {
     })
     .strict()
 
+  export type SelectionContext = {
+    mode: 'single' | 'marquee'
+    nodeIds: string[]
+    summary?: string
+    focusedEntityKey?: string
+  }
+  export const SelectionContext = z
+    .object({
+      mode: z.enum(['single', 'marquee']),
+      nodeIds: z.array(z.string().min(1).max(128)).max(64),
+      summary: z.string().max(400).optional(),
+      focusedEntityKey: z.string().max(160).optional(),
+    })
+    .strict()
+
+  export type AdviceSwarmScout = {
+    query: string
+    reason: string
+  }
+  export const AdviceSwarmScout = z
+    .object({
+      query: z.string().min(1).max(240),
+      reason: z.string().min(1).max(400),
+    })
+    .strict()
+
   export type Advice = {
     claims: { text: string; evidenceIds: Id[] }[]
     missing: string[]
@@ -1005,6 +1031,7 @@ export namespace Automation {
     questions?: string[]
     blueprintPatch?: AdviceBlueprintPatch
     seedDataset?: AdviceSeedDataset
+    suggestSwarmScout?: AdviceSwarmScout
   }
   export const Advice = z
     .object({
@@ -1031,6 +1058,7 @@ export namespace Automation {
       questions: z.array(z.string().min(1).max(240)).max(4).optional(),
       blueprintPatch: AdviceBlueprintPatch.optional(),
       seedDataset: AdviceSeedDataset.optional(),
+      suggestSwarmScout: AdviceSwarmScout.optional(),
     })
     .strict()
 

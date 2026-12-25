@@ -25,6 +25,7 @@ import {
   built_in_aviation_scenario_v1,
   packTimeseriesRows,
 } from "../templates/aviation-pack";
+import { buildInitialEvalArenaRecords, EVAL_ARENA_DATASET } from "./eval-runner";
 
 export type ProfileExecutionOutput = {
   profile: AutomationCockpit.DryRunProfile;
@@ -637,7 +638,9 @@ export function buildFallbackDatasetsForIr(
   for (const node of ir.nodes) {
     if (node.kind === "source_table" || node.kind === "lookup_baseline") {
       const ds = node.config.dataset;
-      if ((datasets[ds]?.length ?? 0) === 0 && ds.startsWith("aviation_")) {
+      if ((datasets[ds]?.length ?? 0) === 0 && ds === EVAL_ARENA_DATASET) {
+        datasets[ds] = buildInitialEvalArenaRecords(asOf);
+      } else if ((datasets[ds]?.length ?? 0) === 0 && ds.startsWith("aviation_")) {
         const rows = loadAviationPack().filter((r) => r.dataset === ds);
         if (rows.length > 0) datasets[ds] = rows;
       } else if (node.kind === "source_table" && (datasets[ds]?.length ?? 0) === 0) {
@@ -911,19 +914,67 @@ export async function profileFlowExecution(input: {
         deliverNotification: () => true,
       });
     } catch {
-      // Partial / incomplete draft flows still profile their declared schemas gracefully
-      engineResult = {
-        nodes: [],
-        outputsByNode: {},
-        outcomes: [],
-        notifications: [],
-        incidents: [],
-        resolvedIncidents: [],
-        tapCaptures: [],
-        fsmAfter: {},
-        summaryHash: flowDigest,
-        rowCount: 0,
-      };
+      // If a python_sandbox node lacks Docker/CAS during dry-run preview, project via pass-through derive clone
+      if (ir.nodes.some((n) => n.kind === "python_sandbox")) {
+        try {
+          const fallbackIr: Automation.FlowIR = {
+            ...ir,
+            nodes: ir.nodes.map((n) =>
+              n.kind === "python_sandbox"
+                ? {
+                    ...n,
+                    kind: "derive" as const,
+                    config: {
+                      assign: n.config.outputs
+                        .filter((f) => f.type === "float" || f.type === "int")
+                        .slice(0, 2)
+                        .map((f) => ({ as: f, expr: { lit: 50 } })),
+                    },
+                  }
+                : n,
+            ),
+          };
+          engineResult = await executeFlow({
+            ir: fallbackIr,
+            runId,
+            runSeed: hashCanonical({ runId, flowDigest }),
+            asOf,
+            namespace: "cockpit_dry_run",
+            datasets,
+            newObservationIds: null,
+            fsmBefore: {},
+            effectiveSuppressions: ir.suppressedSentinels,
+            deliverNotification: () => true,
+          });
+        } catch {
+          engineResult = {
+            nodes: [],
+            outputsByNode: {},
+            outcomes: [],
+            notifications: [],
+            incidents: [],
+            resolvedIncidents: [],
+            tapCaptures: [],
+            fsmAfter: {},
+            summaryHash: flowDigest,
+            rowCount: 0,
+          };
+        }
+      } else {
+        // Partial / incomplete draft flows still profile their declared schemas gracefully
+        engineResult = {
+          nodes: [],
+          outputsByNode: {},
+          outcomes: [],
+          notifications: [],
+          incidents: [],
+          resolvedIncidents: [],
+          tapCaptures: [],
+          fsmAfter: {},
+          summaryHash: flowDigest,
+          rowCount: 0,
+        };
+      }
     }
   } else {
     engineResult = {

@@ -11,6 +11,14 @@ import { Automation, AutomationCockpit } from "@reinlab/contracts";
 import type { Database } from "../db/database";
 import type { LabExecRunner } from "../kernel/lab-exec";
 import type { MagpieJsonPort } from "../automation/assistant/oncall";
+import type { SwarmService } from "../swarm/service";
+import type { SwarmDriver } from "../swarm/driver";
+import {
+  dispatchDelegation,
+  getDelegation,
+  listDelegations,
+} from "../swarm/delegation";
+import { createDossier } from "../dossier/service";
 import { ApiFailure, denied } from "./errors";
 import { mutate, type ApiEnv } from "./context";
 import {
@@ -41,8 +49,15 @@ import {
   publishFlowTx,
   queryBaseline,
   readTap,
+  runFlowModelEval,
   seedFlowCockpitDatasetTx,
 } from "../automation/service";
+import {
+  adoptSwarmRepo,
+  buildAutoSwarmContract,
+  extractReposFromSwarmPayload,
+  scoutGithubRepos,
+} from "../automation/cockpit/swarm-bridge";
 import { CasStore, registerCasFile } from "../automation/trace/cas";
 import { loadIncidentContext } from "../automation/assistant/bundle";
 import {
@@ -66,6 +81,8 @@ export type AutomationApiDependencies = {
   labExecRunner?: LabExecRunner;
   dockerHost?: string;
   wake?: () => void | Promise<void>;
+  swarm?: SwarmService;
+  swarmDriver?: SwarmDriver;
 };
 
 const CreateFlowSchema = z.union([
@@ -130,6 +147,36 @@ const ChatSchema = z
     rev: z.number().int().min(1),
     incidentId: Automation.U.optional(),
     runId: Automation.U.optional(),
+    selectionContext: Automation.SelectionContext.optional(),
+  })
+  .strict();
+
+const EvalRunSchema = z
+  .object({
+    caseLimit: z.number().int().min(1).max(6).optional(),
+    promptHint: z.string().trim().max(600).optional(),
+    cooldownMs: z.number().int().min(0).max(2000).optional(),
+  })
+  .strict();
+
+const SwarmScoutSchema = z
+  .object({
+    query: z.string().trim().min(1).max(240),
+    mode: z.enum(["fast_github", "full_swarm"]).default("fast_github"),
+    objective: z.string().trim().max(600).optional(),
+    constraints: z.string().trim().max(400).optional(),
+  })
+  .strict();
+
+const SwarmAdoptSchema = z
+  .object({
+    repoFullName: z.string().trim().min(1).max(160),
+    repoUrl: z.string().trim().min(1).max(300),
+    architectureSummary: z.string().trim().max(800).default(""),
+    coreFiles: z.array(z.string().max(120)).max(24).default([]),
+    adoptMode: z.enum(["inspire_ir", "extract_script", "wrap_repo"]),
+    userGoal: z.string().trim().min(1).max(1200),
+    rev: z.number().int().min(1).optional(),
   })
   .strict();
 
@@ -770,6 +817,7 @@ export function registerAutomationApi(
         rev: input.rev,
         ...(input.incidentId ? { incidentId: input.incidentId } : {}),
         ...(input.runId ? { runId: input.runId } : {}),
+        ...(input.selectionContext ? { selectionContext: input.selectionContext } : {}),
       };
       await client.query(
         `insert into auto_job(account_id,job_id,dossier_id,kind,payload,state)
@@ -962,4 +1010,190 @@ export function registerAutomationApi(
       },
     ),
   );
+
+  // ── Real Sequential Multi-Model Eval Arena ───────────────────
+  app.post("/v1/automation/flows/:dossierId/eval/run", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsed = EvalRunSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new ApiFailure("INVALID_INPUT", 400, "评测启动参数不合法。");
+    }
+    const result = await runFlowModelEval(db, accountId, dossierId, parsed.data, {
+      magpieChatJson: deps.magpieChatJson,
+    });
+    return c.json(result as any, 200);
+  });
+
+  // ── AUTO <-> Swarm (群研) Cross-Bench Bridge & GitHub Scout ──
+  app.post("/v1/automation/flows/:dossierId/swarm/scout", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const rawBody = await c.req.json().catch(() => undefined);
+    const parsed = SwarmScoutSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new ApiFailure("INVALID_INPUT", 400, "开源侦察参数不合法，请提供非空 query。");
+    }
+    const input = parsed.data;
+    // Verify dossier access
+    await db.withAccountSnapshot(accountId, async (client) => {
+      await loadFlowContext(client, accountId, dossierId, { createFlow: false });
+    });
+
+    if (input.mode === "full_swarm") {
+      if (!deps.swarm) {
+        throw new ApiFailure("SWARM_UNAVAILABLE", 503, "当前服务未挂载群研底座，请改用 fast_github 极速侦察。");
+      }
+      const contract = buildAutoSwarmContract({
+        topic: input.query,
+        objective: input.objective,
+        constraints: input.constraints,
+      });
+      const idempotencyKey =
+        c.req.header("idempotency-key") ??
+        c.req.header("Idempotency-Key") ??
+        `auto-scout-${dossierId.slice(0, 8)}-${Date.now()}`;
+      const dispatched = await dispatchDelegation(
+        db,
+        accountId,
+        {
+          fromBench: "automation",
+          fromDossierId: dossierId,
+          question: contract.question,
+          contract,
+          idempotencyKey,
+        },
+        {
+          createDossier: async (client, acct, dossierInput) => {
+            const dossier = await createDossier(client, acct, dossierInput, "page");
+            return { id: String(dossier.id) };
+          },
+          createRun: async (client, acct, runInput) => {
+            const created = await deps.swarm!.createRun(
+              client,
+              acct,
+              runInput.dossierId,
+              runInput.question,
+              {
+                contract: runInput.contract ?? contract,
+                autoPlan: true,
+                enqueueStart: false,
+                requireFresh: runInput.requireFresh,
+                blueprintRoutes: runInput.blueprintRoutes,
+              },
+            );
+            return { runId: created.runId };
+          },
+        },
+      );
+      await deps.swarmDriver?.tick?.().catch(() => undefined);
+      const view = await getDelegation(db, accountId, dispatched.delegationId);
+      return c.json(
+        {
+          mode: "full_swarm",
+          delegationId: dispatched.delegationId,
+          runId: dispatched.runId,
+          researchDossierId: dispatched.researchDossierId,
+          status: view.runState ?? view.state ?? "running",
+          question: contract.question,
+        },
+        201,
+      );
+    }
+
+    const result = await scoutGithubRepos({
+      query: input.query,
+      magpieChatJson: deps.magpieChatJson,
+    });
+    return c.json(result as any, 200);
+  });
+
+  app.get("/v1/automation/flows/:dossierId/swarm/status", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    await db.withAccountSnapshot(accountId, async (client) => {
+      await loadFlowContext(client, accountId, dossierId, { createFlow: false });
+    });
+    const list = await listDelegations(db, accountId, dossierId);
+    const items = await Promise.all(
+      list.slice(0, 12).map(async (item) => {
+        let runState: string | null = item.runState ?? null;
+        let repos: ReturnType<typeof extractReposFromSwarmPayload> = [];
+        let reportExcerpt: string | null = null;
+        if (deps.swarm && item.runId) {
+          const snap = await deps.swarm.snapshot(accountId, item.runId).catch(() => null);
+          if (snap) {
+            runState = snap.run.state;
+            reportExcerpt = snap.report?.narrative ? snap.report.narrative.slice(0, 400) : null;
+            repos = extractReposFromSwarmPayload(
+              (snap as unknown as { contractResult?: unknown; report?: unknown }).contractResult ??
+                snap.report,
+            );
+          }
+        }
+        const reqObj = item.request ?? {};
+        const question = typeof reqObj.question === "string" ? reqObj.question : "";
+        return {
+          delegationId: item.id,
+          state: item.state,
+          runState,
+          question,
+          runId: item.runId ?? null,
+          researchDossierId: item.researchDossierId ?? null,
+          createdAt: item.createdAt,
+          repos,
+          reportExcerpt,
+        };
+      }),
+    );
+    return c.json({ dossierId, items });
+  });
+
+  app.post("/v1/automation/flows/:dossierId/swarm/adopt", async (c) => {
+    const accountId = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    const rawBody = await c.req.json().catch(() => undefined);
+    const parsed = SwarmAdoptSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new ApiFailure("INVALID_INPUT", 400, "开源仓库采纳参数不合法。");
+    }
+    const input = parsed.data;
+    const { currentIr } = await db.withAccountSnapshot(accountId, async (client) => {
+      const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: false });
+      assertFlowWritable(flow);
+      const targetRev = input.rev ?? flow.headRev;
+      const revRow = await getRevisionRow(client, accountId, dossierId, targetRev);
+      if (!revRow) {
+        throw new ApiFailure("REVISION_NOT_FOUND", 404, "找不到待采纳的目标流程修订。");
+      }
+      return { currentIr: revRow.ir };
+    });
+
+    const cas = casOf(deps, accountId);
+    const result = await adoptSwarmRepo({
+      repoFullName: input.repoFullName,
+      repoUrl: input.repoUrl,
+      architectureSummary: input.architectureSummary,
+      coreFiles: input.coreFiles,
+      adoptMode: input.adoptMode,
+      userGoal: input.userGoal,
+      currentIr,
+      magpieChatJson: deps.magpieChatJson,
+      cas,
+      registerCas: async (put) => {
+        await db.withAccount(accountId, async (client) => {
+          await registerCasFile(client, accountId, put, {
+            ownerType: "program",
+            ownerId: dossierId,
+            slot: put.hash,
+            expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+          });
+        });
+      },
+      accountId,
+      dossierId,
+    });
+    return c.json(result as any, 200);
+  });
 }

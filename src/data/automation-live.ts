@@ -358,6 +358,13 @@ export type AutoSeedDataset = {
   rows: AutoSeedDatasetRow[];
 };
 
+export type AutoSelectionContext = {
+  mode: 'single' | 'marquee';
+  nodeIds: string[];
+  summary?: string;
+  focusedEntityKey?: string;
+};
+
 export type AutoAdvice = {
   claims: { text: string; evidenceIds: string[] }[];
   missing: string[];
@@ -369,6 +376,97 @@ export type AutoAdvice = {
   questions?: string[];
   blueprintPatch?: AutoBlueprintPatch;
   seedDataset?: AutoSeedDataset;
+  suggestSwarmScout?: { query: string; reason: string };
+};
+
+export type AutoModelEvalSummary = {
+  slot: string;
+  passRate: number;
+  avgScore: number;
+  avgLatencyMs: number;
+  passed: number;
+  failed: number;
+};
+
+export type AutoModelEvalRunResponse = {
+  dossierId?: string;
+  dataset?: string;
+  revision?: number;
+  runSeq?: number;
+  mode?: string;
+  totalCases: number;
+  passedCount: number;
+  failedCount: number;
+  passRate: number;
+  durationMs?: number;
+  inserted?: number;
+  modelSummary: AutoModelEvalSummary[];
+  cases: Array<Record<string, unknown>>;
+};
+
+export type SwarmAdoptMode = 'inspire_ir' | 'extract_script' | 'wrap_repo';
+
+export type SwarmScoutRepo = {
+  fullName: string;
+  url: string;
+  stars: number;
+  license?: string | null;
+  language?: string | null;
+  description?: string | null;
+  coreFiles: string[];
+  architectureSummary: string;
+  recommendedMode: SwarmAdoptMode;
+  suggestedNodes: string[];
+};
+
+export type SwarmFastScoutResponse = {
+  scoutId: string;
+  mode: 'fast_github';
+  query: string;
+  summary: string;
+  repos: SwarmScoutRepo[];
+};
+
+export type SwarmFullScoutResponse = {
+  mode: 'full_swarm';
+  delegationId: string;
+  runId?: string;
+  researchDossierId?: string;
+  status: string;
+  question?: string;
+  message?: string;
+};
+
+export type SwarmScoutResponse = SwarmFastScoutResponse | SwarmFullScoutResponse;
+
+export type SwarmStatusDelegation = {
+  delegationId: string;
+  state?: string;
+  status?: string;
+  runState?: string;
+  question?: string;
+  runId?: string;
+  researchDossierId?: string;
+  createdAt?: string;
+  repos?: SwarmScoutRepo[];
+  reportExcerpt?: string;
+};
+
+export type SwarmAdoptRequest = {
+  repoFullName: string;
+  repoUrl: string;
+  architectureSummary: string;
+  coreFiles: string[];
+  adoptMode: SwarmAdoptMode;
+  userGoal: string;
+};
+
+export type SwarmAdoptResponse = {
+  adoptMode: SwarmAdoptMode;
+  repoFullName: string;
+  programHash?: string;
+  scriptPreview?: string;
+  advice: AutoAdvice;
 };
 
 export type AutoRiskReport = {
@@ -471,7 +569,12 @@ const get = (path: string) => request('GET', path);
 const post = (path: string, body: unknown, key?: string) => request('POST', path, body, key);
 const patch = (path: string, body: unknown, key?: string) => request('PATCH', path, body, key);
 
-export type AutoTemplateSlug = 'aviation-risk' | 'opensky' | 'ai-pulse' | 'bettafish-radar';
+export type AutoTemplateSlug =
+  | 'aviation-risk'
+  | 'opensky'
+  | 'ai-pulse'
+  | 'bettafish-radar'
+  | 'model-eval-arena';
 
 export const autoApi = {
   createFlow: (body: string | { title?: string; existingDossierId?: string }) =>
@@ -662,8 +765,34 @@ export const autoApi = {
 
   chat: (
     dossierId: string,
-    body: { threadId?: string; message: string; rev: number; incidentId?: string; runId?: string },
+    body: {
+      threadId?: string;
+      message: string;
+      rev: number;
+      incidentId?: string;
+      runId?: string;
+      selectionContext?: AutoSelectionContext;
+    },
   ) => post(flowPath(dossierId, '/chat'), body) as Promise<AutoJob>,
+
+  runModelEval: (
+    dossierId: string,
+    opts?: { caseLimit?: number; promptHint?: string },
+  ) => post(flowPath(dossierId, '/eval/run'), opts ?? {}) as Promise<AutoModelEvalRunResponse>,
+
+  scoutSwarmRepos: (
+    dossierId: string,
+    body: { query: string; mode?: 'fast_github' | 'full_swarm' },
+  ) => post(flowPath(dossierId, '/swarm/scout'), body) as Promise<SwarmScoutResponse>,
+
+  getSwarmScoutStatus: (dossierId: string) =>
+    get(flowPath(dossierId, '/swarm/status')) as Promise<{
+      dossierId?: string;
+      items: SwarmStatusDelegation[];
+    }>,
+
+  adoptSwarmRepo: (dossierId: string, body: SwarmAdoptRequest) =>
+    post(flowPath(dossierId, '/swarm/adopt'), body) as Promise<SwarmAdoptResponse>,
 
   ensureSystemTopology: () =>
     post('/v1/automation/system/ensure', {}) as Promise<{ dossierId: string }>,

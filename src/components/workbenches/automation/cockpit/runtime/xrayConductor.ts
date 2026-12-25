@@ -11,6 +11,8 @@ import type { AutomationCockpit } from '../../../../../../packages/contracts/src
 export type CockpitClockMode = 'live' | 'replay';
 export type CockpitLod = 'overview' | 'xray' | 'internals';
 export type LiveStreamStatus = 'idle' | 'connecting' | 'live' | 'paused' | 'replay' | 'error';
+export type NodeSelectionOrigin = 'single' | 'marquee' | null;
+export type StageInteractionTool = 'pointer' | 'marquee';
 
 export const HISTORY_RING_CAPACITY = 60;
 export const MAX_POPUP_SLOTS = 3;
@@ -54,18 +56,25 @@ export interface PopupFeedSnapshot {
   latestSeq: number;
 }
 
+export interface SelectedNodesSnapshot {
+  nodeIds: readonly string[];
+  origin: NodeSelectionOrigin;
+}
+
 export interface NodeXRaySnapshot {
   nodeId: string;
   nodeFrame: AutomationCockpit.NodeFrame | null;
   selectedEntityKey: string | null;
   entityValue: AutomationCockpit.NodeEntityValue | null;
   isHovered: boolean;
+  isSelected: boolean;
   lod: CockpitLod;
 }
 
 export interface HydroConductorSignal {
   frame: LiveCockpitFrame | null;
   selectedEntityKey: string | null;
+  selectedNodeIds: readonly string[];
   hoveredNodeId: string | null;
   clockMode: CockpitClockMode;
   lod: CockpitLod;
@@ -170,6 +179,11 @@ export class XRayConductor {
   private lod: CockpitLod = 'xray';
   private zoomScale = 1.0;
 
+  // Spatial node & marquee selection state
+  private selectedNodeIds: string[] = [];
+  private selectionOrigin: NodeSelectionOrigin = null;
+  private interactionTool: StageInteractionTool = 'pointer';
+
   // Live SSE stream state & event-driven anomaly/warning pop-up feed
   private streamStatus: LiveStreamStatus = 'idle';
   private tickSeq = 0;
@@ -185,6 +199,8 @@ export class XRayConductor {
   private readonly clockListeners = new Set<Listener>();
   private readonly liveStreamListeners = new Set<Listener>();
   private readonly popupListeners = new Set<Listener>();
+  private readonly selectedNodesListeners = new Set<Listener>();
+  private readonly interactionToolListeners = new Set<Listener>();
   private readonly nodeListeners = new Map<string, Set<Listener>>();
 
   // Non-React imperative listeners (Canvas 2D Hydro Kernel, DOM excitation pulses)
@@ -195,6 +211,7 @@ export class XRayConductor {
   private clockSnapshot: ClockStateSnapshot;
   private liveStreamSnapshot: LiveStreamStateSnapshot;
   private popupFeedSnapshot: PopupFeedSnapshot;
+  private selectedNodesSnapshot: SelectedNodesSnapshot = { nodeIds: [], origin: null };
   private readonly nodeSnapshots = new Map<string, NodeXRaySnapshot>();
 
   // Steady-state Canvas React render telemetry (must remain 0 renders/sec at steady state)
@@ -255,6 +272,14 @@ export class XRayConductor {
     return this.selectedEntityKey;
   }
 
+  public getSelectedNodes(): SelectedNodesSnapshot {
+    return this.selectedNodesSnapshot;
+  }
+
+  public getInteractionTool(): StageInteractionTool {
+    return this.interactionTool;
+  }
+
   public getHoveredNode(): string | null {
     return this.hoveredNodeId;
   }
@@ -279,6 +304,7 @@ export class XRayConductor {
     return {
       frame: this.getActiveFrame(),
       selectedEntityKey: this.selectedEntityKey,
+      selectedNodeIds: this.selectedNodesSnapshot.nodeIds,
       hoveredNodeId: this.hoveredNodeId,
       clockMode: this.clockMode,
       lod: this.lod,
@@ -342,6 +368,7 @@ export class XRayConductor {
       this.replayIndex = 0;
       this.tickSeq = typeof frame.tickSeq === 'number' && frame.tickSeq > 0 ? frame.tickSeq : 0;
       this.resetPopupsInternal();
+      this.applySelectedNodesInternal([], null, false);
     } else {
       if (typeof frame.tickSeq === 'number' && frame.tickSeq > this.tickSeq) {
         this.tickSeq = frame.tickSeq;
@@ -412,6 +439,7 @@ export class XRayConductor {
       this.tickSeq =
         typeof frame.tickSeq === 'number' && frame.tickSeq > 0 ? frame.tickSeq : 1;
       this.resetPopupsInternal();
+      this.applySelectedNodesInternal([], null, false);
     } else {
       this.tickSeq =
         typeof frame.tickSeq === 'number' && frame.tickSeq > 0
@@ -521,6 +549,8 @@ export class XRayConductor {
     this.streamStatus = 'idle';
     this.tickSeq = 0;
     this.resetPopupsInternal();
+    this.applySelectedNodesInternal([], null, false);
+    this.setInteractionTool('pointer');
     this.refreshClockSnapshotAndNotify();
     this.refreshLiveStreamSnapshotAndNotify();
     this.refreshAllNodeSnapshotsAndNotify();
@@ -528,6 +558,54 @@ export class XRayConductor {
     this.emitListeners(this.hoverListeners);
     this.emitListeners(this.frameListeners);
     this.emitHydro();
+  }
+
+  public selectSingleNode(nodeId: string, additive = false): void {
+    const trimmed = nodeId.trim();
+    if (!trimmed) return;
+    if (additive) {
+      const exists = this.selectedNodeIds.includes(trimmed);
+      const nextIds = exists
+        ? this.selectedNodeIds.filter((id) => id !== trimmed)
+        : [...this.selectedNodeIds, trimmed];
+      const nextOrigin: NodeSelectionOrigin =
+        nextIds.length === 0 ? null : nextIds.length > 1 ? 'marquee' : 'single';
+      this.applySelectedNodesInternal(nextIds, nextOrigin, true);
+      return;
+    }
+    // Single-click: select node (or toggle off if clicking the sole selected node again)
+    if (this.selectedNodeIds.length === 1 && this.selectedNodeIds[0] === trimmed) {
+      this.applySelectedNodesInternal([], null, true);
+      return;
+    }
+    this.applySelectedNodesInternal([trimmed], 'single', true);
+  }
+
+  public selectNodeRegion(nodeIds: readonly string[]): void {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < nodeIds.length; i++) {
+      const id = nodeIds[i].trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    this.applySelectedNodesInternal(
+      unique,
+      unique.length > 0 ? 'marquee' : null,
+      true,
+    );
+  }
+
+  public clearNodeSelection(): void {
+    if (this.selectedNodeIds.length === 0 && this.selectionOrigin === null) return;
+    this.applySelectedNodesInternal([], null, true);
+  }
+
+  public setInteractionTool(tool: StageInteractionTool): void {
+    if (this.interactionTool === tool) return;
+    this.interactionTool = tool;
+    this.emitListeners(this.interactionToolListeners);
   }
 
   public selectEntity(entityKey: string | null): void {
@@ -683,6 +761,20 @@ export class XRayConductor {
     this.popupListeners.add(listener);
     return () => {
       this.popupListeners.delete(listener);
+    };
+  };
+
+  public subscribeSelectedNodes = (listener: Listener): (() => void) => {
+    this.selectedNodesListeners.add(listener);
+    return () => {
+      this.selectedNodesListeners.delete(listener);
+    };
+  };
+
+  public subscribeInteractionTool = (listener: Listener): (() => void) => {
+    this.interactionToolListeners.add(listener);
+    return () => {
+      this.interactionToolListeners.delete(listener);
     };
   };
 
@@ -853,6 +945,37 @@ export class XRayConductor {
     this.emitListeners(this.liveStreamListeners);
   }
 
+  private applySelectedNodesInternal(
+    nextIds: string[],
+    nextOrigin: NodeSelectionOrigin,
+    emitHydroNow: boolean,
+  ): void {
+    const prevIds = this.selectedNodeIds;
+    const sameIds =
+      prevIds.length === nextIds.length &&
+      prevIds.every((id, idx) => id === nextIds[idx]);
+    if (sameIds && this.selectionOrigin === nextOrigin) return;
+
+    this.selectedNodeIds = nextIds;
+    this.selectionOrigin = nextOrigin;
+    this.selectedNodesSnapshot = {
+      nodeIds: [...nextIds],
+      origin: nextOrigin,
+    };
+
+    this.emitListeners(this.selectedNodesListeners);
+
+    // Refresh ONLY nodes whose selection state actually changed
+    const touched = new Set<string>([...prevIds, ...nextIds]);
+    for (const nodeId of touched) {
+      this.refreshSingleNodeAndNotify(nodeId);
+    }
+
+    if (emitHydroNow) {
+      this.emitHydro();
+    }
+  }
+
   private buildNodeSnapshot(nodeId: string): NodeXRaySnapshot {
     const active = this.getActiveFrame();
     const nodeFrame = active?.nodeFrames[nodeId] ?? null;
@@ -866,6 +989,7 @@ export class XRayConductor {
       selectedEntityKey: this.selectedEntityKey,
       entityValue,
       isHovered: this.hoveredNodeId === nodeId,
+      isSelected: this.selectedNodeIds.includes(nodeId),
       lod: this.lod,
     };
   }
@@ -879,6 +1003,7 @@ export class XRayConductor {
       prev.selectedEntityKey === next.selectedEntityKey &&
       prev.entityValue === next.entityValue &&
       prev.isHovered === next.isHovered &&
+      prev.isSelected === next.isSelected &&
       prev.lod === next.lod
     ) {
       return;
@@ -1005,6 +1130,24 @@ export function usePopupFeed(explicit?: XRayConductor): PopupFeedSnapshot {
     conductor.subscribePopupFeed,
     () => conductor.getPopupFeed(),
     () => conductor.getPopupFeed(),
+  );
+}
+
+export function useSelectedNodes(explicit?: XRayConductor): SelectedNodesSnapshot {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribeSelectedNodes,
+    () => conductor.getSelectedNodes(),
+    () => conductor.getSelectedNodes(),
+  );
+}
+
+export function useInteractionTool(explicit?: XRayConductor): StageInteractionTool {
+  const conductor = useXRayConductor(explicit);
+  return useSyncExternalStore(
+    conductor.subscribeInteractionTool,
+    () => conductor.getInteractionTool(),
+    () => conductor.getInteractionTool(),
   );
 }
 

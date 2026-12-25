@@ -52,6 +52,12 @@ import {
   type CockpitLiveSession,
   type LiveTickResult,
 } from "./cockpit/live-stream";
+import {
+  EVAL_ARENA_DATASET,
+  runSequentialModelEval,
+  type EvalRunSummary,
+} from "./cockpit/eval-runner";
+import type { MagpieJsonPort } from "./assistant/oncall";
 
 export type FlowContext = {
   accountId: string;
@@ -2257,20 +2263,30 @@ async function loadCockpitContextTx(
       });
       datasets[ds] = list;
     }
-    // Keep only the latest revision for append-only synthetic seed:* rows so re-seeding replaces cleanly
+    // Keep only the latest revision for append-only synthetic seed:* and eval:* rows so re-running replaces cleanly
     for (const [ds, list] of Object.entries(datasets)) {
-      const latestSeedRev = new Map<string, number>();
+      const latestTrackedRev = new Map<string, number>();
+      const isTracked = (sk: string) => sk.startsWith("seed:") || sk.startsWith("eval:");
       for (const rec of list) {
-        if (!rec.sourceKey.startsWith("seed:")) continue;
-        const prev = latestSeedRev.get(rec.sourceKey) ?? -1;
-        if (rec.revision > prev) latestSeedRev.set(rec.sourceKey, rec.revision);
+        if (!isTracked(rec.sourceKey)) continue;
+        const prev = latestTrackedRev.get(rec.sourceKey) ?? -1;
+        if (rec.revision > prev) latestTrackedRev.set(rec.sourceKey, rec.revision);
       }
-      if (latestSeedRev.size > 0) {
-        datasets[ds] = list.filter(
-          (rec) =>
-            !rec.sourceKey.startsWith("seed:") ||
-            latestSeedRev.get(rec.sourceKey) === rec.revision,
-        );
+      if (latestTrackedRev.size > 0) {
+        // For eval:* batches, also keep only records matching the latest overall eval revision
+        let maxEvalRev = -1;
+        for (const [sk, rev] of latestTrackedRev) {
+          if (sk.startsWith("eval:") && rev > maxEvalRev) maxEvalRev = rev;
+        }
+        datasets[ds] = list.filter((rec) => {
+          if (rec.sourceKey.startsWith("eval:")) {
+            return rec.revision === maxEvalRev;
+          }
+          if (rec.sourceKey.startsWith("seed:")) {
+            return latestTrackedRev.get(rec.sourceKey) === rec.revision;
+          }
+          return true;
+        });
       }
     }
   }
@@ -2604,4 +2620,81 @@ export async function seedFlowCockpitDatasetTx(
 
   invalidateCockpitLiveSessionsForDossier(accountId, dossierId);
   return { dataset: input.dataset, inserted };
+}
+
+export async function runFlowModelEval(
+  db: Database,
+  accountId: string,
+  dossierId: string,
+  input: {
+    caseLimit?: number;
+    promptHint?: string;
+    cooldownMs?: number;
+  },
+  deps: {
+    magpieChatJson?: MagpieJsonPort;
+  } = {},
+): Promise<EvalRunSummary & { dossierId: string; inserted: number }> {
+  // Verify flow exists and determine next append-only revision outside the LLM call
+  const nextRevision = await db.withAccountSnapshot(accountId, async (client) => {
+    const flow = await loadFlowContext(client, accountId, dossierId, { createFlow: false });
+    assertFlowWritable(flow);
+    const maxRevRow = (
+      await client.query(
+        `select coalesce(max(revision), 0)::int rev
+           from auto_timeseries_record
+          where account_id=$1 and dossier_id=$2 and dataset=$3`,
+        [accountId, dossierId, EVAL_ARENA_DATASET],
+      )
+    ).rows[0];
+    return Number(maxRevRow?.rev ?? 0) + 1;
+  });
+
+  const asOf = new Date().toISOString();
+  const evalResult = await runSequentialModelEval({
+    magpieChatJson: deps.magpieChatJson,
+    caseLimit: input.caseLimit,
+    promptHint: input.promptHint,
+    cooldownMs: input.cooldownMs,
+    asOf,
+    revision: nextRevision,
+  });
+
+  // Persist strictly append-only (SELECT + INSERT only under reinlab_app RLS)
+  let inserted = 0;
+  await db.withAccount(accountId, async (client) => {
+    for (const rec of evalResult.records) {
+      await client.query(
+        `insert into auto_timeseries_record(
+           account_id,dossier_id,dataset,source_key,revision,
+           event_time,available_at,entity_key,metric,value,unit,payload,content_hash,ingest_run_id
+         )
+         values($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8,$9,$10,$11,$12::jsonb,$13,null)
+         on conflict(account_id,dossier_id,dataset,source_key,revision) do nothing`,
+        [
+          accountId,
+          dossierId,
+          rec.dataset,
+          rec.sourceKey,
+          rec.revision,
+          rec.eventTime,
+          rec.availableAt,
+          rec.entityKey,
+          rec.metric,
+          rec.value,
+          rec.unit,
+          JSON.stringify(rec.payload),
+          rec.contentHash,
+        ],
+      );
+      inserted += 1;
+    }
+  });
+
+  invalidateCockpitLiveSessionsForDossier(accountId, dossierId);
+  return {
+    ...evalResult.summary,
+    dossierId,
+    inserted,
+  };
 }

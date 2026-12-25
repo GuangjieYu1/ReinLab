@@ -89,6 +89,12 @@
   --ck-aura-fill: rgba(224, 96, 20, 0.10);
   --ck-breathe-duration: 3.4s;
 
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(224, 96, 20, 0.10);
+  --ck-marquee-border: rgba(224, 96, 20, 0.78);
+  --ck-select-ring: #e06014;
+  --ck-select-glow: 0 0 0 2px rgba(224, 96, 20, 0.34), 0 6px 20px rgba(224, 96, 20, 0.16);
+
   /* Micro-texture grid */
   --ck-grid-dot: rgba(23, 21, 20, 0.13);
   --ck-grid-line: rgba(23, 21, 20, 0.045);
@@ -199,6 +205,12 @@
   --ck-glow-alpha: 0.48;
   --ck-aura-fill: rgba(0, 255, 136, 0.17);
 
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(0, 255, 136, 0.11);
+  --ck-marquee-border: rgba(0, 255, 136, 0.85);
+  --ck-select-ring: #00ff88;
+  --ck-select-glow: 0 0 0 2px rgba(0, 255, 136, 0.42), 0 0 22px rgba(0, 255, 136, 0.24);
+
   --ck-grid-dot: rgba(0, 255, 136, 0.15);
   --ck-grid-line: rgba(0, 255, 136, 0.055);
 
@@ -283,6 +295,12 @@
   --ck-glow-alpha: 0.14;
   --ck-aura-fill: rgba(217, 56, 30, 0.09);
 
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(217, 56, 30, 0.09);
+  --ck-marquee-border: rgba(217, 56, 30, 0.78);
+  --ck-select-ring: #d9381e;
+  --ck-select-glow: 0 0 0 2px rgba(217, 56, 30, 0.30), 0 6px 18px rgba(217, 56, 30, 0.14);
+
   --ck-grid-dot: rgba(27, 24, 23, 0.09);
   --ck-grid-line: rgba(27, 24, 23, 0.045);
 
@@ -365,6 +383,12 @@
   --ck-capsule-ink: #7ef9ff;
   --ck-glow-alpha: 0.50;
   --ck-aura-fill: rgba(0, 216, 255, 0.18);
+
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(0, 216, 255, 0.12);
+  --ck-marquee-border: rgba(0, 216, 255, 0.88);
+  --ck-select-ring: #00d8ff;
+  --ck-select-glow: 0 0 0 2px rgba(0, 216, 255, 0.44), 0 0 24px rgba(0, 216, 255, 0.28);
 
   --ck-grid-dot: rgba(0, 216, 255, 0.14);
   --ck-grid-line: rgba(0, 216, 255, 0.055);

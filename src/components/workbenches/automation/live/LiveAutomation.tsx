@@ -12,12 +12,15 @@ import {
   type AutoIncidentDetail,
   type AutoReplayDiff,
   type AutoRunSummary,
+  type AutoSelectionContext,
   type AutoSentinelView,
   type AutoSysGraph,
   type AutoSysPacket,
   type AutoTemplateSlug,
   type AutoTraceRef,
   type AutoTransition,
+  type SwarmAdoptMode,
+  type SwarmScoutRepo,
 } from '../../../../data/automation-live';
 import AnatomyCanvas from './AnatomyCanvas';
 import type { LodLevel } from './AnatomyNode';
@@ -85,6 +88,9 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const [busyPublish, setBusyPublish] = useState(false);
   const [busyChat, setBusyChat] = useState(false);
   const [busyCreate, setBusyCreate] = useState(false);
+  const [busyEvalRun, setBusyEvalRun] = useState(false);
+  const [busyScout, setBusyScout] = useState(false);
+  const [adoptingKey, setAdoptingKey] = useState<string | null>(null);
   const [applyingTurnId, setApplyingTurnId] = useState<string | null>(null);
   const [autoAssemble, setAutoAssemble] = useState<boolean>(true);
   const [cockpitRefreshSeq, setCockpitRefreshSeq] = useState<number>(0);
@@ -595,12 +601,21 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     }
   };
 
-  // 动作：与右侧 DSH 对话建流 / 复盘调参
-  const handleChat = async (message: string) => {
+  // 动作：与右侧 DSH 对话建流 / 复盘调参（支持画布选区上下文 selectionContext）
+  const handleChat = async (message: string, selectionContext?: AutoSelectionContext) => {
     if (!flow || flow.readonly || busyChat) return;
     setBusyChat(true);
     setError('');
-    setTurns(list => [...list, { id: `u-${Date.now()}`, role: 'user', text: message, at: nowClock() }]);
+    setTurns(list => [
+      ...list,
+      {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        text: message,
+        selectionSummary: selectionContext?.summary,
+        at: nowClock(),
+      },
+    ]);
     try {
       const latest = await autoApi.getFlow(flow.dossierId);
       setFlow(latest);
@@ -610,6 +625,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         rev: latest.rev,
         ...(incident ? { incidentId: incident.report.incidentId } : {}),
         ...(activeRunId ? { runId: activeRunId } : {}),
+        ...(selectionContext && selectionContext.nodeIds.length > 0 ? { selectionContext } : {}),
       });
       const done = await autoApi.pollJob(job.jobId, { maxWaitMs: 140_000 });
       if (done.state === 'failed') throw new Error(done.issues?.[0]?.message ?? 'DSH 对话失败');
@@ -645,6 +661,123 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       pushSystemTurn(msg);
     } finally {
       setBusyChat(false);
+    }
+  };
+
+  // 动作：实跑多模型串行评测（Model A -> 切换停顿 -> Model B -> 切换停顿 -> Model C）
+  const handleRunModelEval = async () => {
+    if (!flow || flow.readonly || busyEvalRun) return;
+    setBusyEvalRun(true);
+    setError('');
+    try {
+      const res = await autoApi.runModelEval(flow.dossierId, { caseLimit: 4 });
+      const seqLabel = res.revision ?? res.runSeq ?? 1;
+      const summaryLines = res.modelSummary
+        .map(m => `${m.slot}: ${Math.round(m.passRate * 100)}% (${m.passed}/${m.passed + m.failed}, 均分 ${m.avgScore.toFixed(1)}, ${Math.round(m.avgLatencyMs)}ms)`)
+        .join('；');
+      pushSystemTurn(
+        `实跑串行评测 #${seqLabel} 完成：共 ${res.totalCases} 项评测，通过 ${res.passedCount} / 失败 ${res.failedCount}（总通过率 ${Math.round(res.passRate * 100)}%）。${summaryLines}`,
+      );
+      setCockpitRefreshSeq(n => n + 1);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '实跑串行评测失败';
+      setError(msg);
+      pushSystemTurn(msg);
+    } finally {
+      setBusyEvalRun(false);
+    }
+  };
+
+  // 动作：AUTO <-> 群研（SWARM）GitHub 开源找仓 / 派发 Swarm v2 深度调研
+  const handleScoutRepos = async (query: string, mode: 'fast_github' | 'full_swarm') => {
+    if (!flow || flow.readonly || busyScout) return;
+    setBusyScout(true);
+    setError('');
+    setTurns(list => [
+      ...list,
+      {
+        id: `u-scout-${Date.now()}`,
+        role: 'user',
+        text: mode === 'full_swarm' ? `派群研深度调研（Swarm v2）：${query}` : `极速检索 GitHub 开源方案：${query}`,
+        at: nowClock(),
+      },
+    ]);
+    try {
+      const res = await autoApi.scoutSwarmRepos(flow.dossierId, { query, mode });
+      const text =
+        res.mode === 'fast_github'
+          ? res.summary || `已为你从 GitHub 实时筛选 ${res.repos.length} 个高相关开源仓库，请选择三档吸收方式之一装配到左侧操控台：`
+          : res.message || `已创建群研 Swarm v2 深度调研任务（${res.delegationId}）。`;
+      setTurns(list => [
+        ...list,
+        {
+          id: `a-scout-${Date.now()}`,
+          role: 'assistant',
+          text,
+          scoutResult: res,
+          scoutQuery: query,
+          at: nowClock(),
+        },
+      ]);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '检索开源方案失败';
+      setError(msg);
+      pushSystemTurn(msg);
+    } finally {
+      setBusyScout(false);
+    }
+  };
+
+  // 动作：按三档之一吸收选中的 GitHub 开源仓库并自动装配为 60fps 实时操控台
+  const handleAdoptRepo = async (
+    repo: SwarmScoutRepo,
+    adoptMode: SwarmAdoptMode,
+    userGoal: string,
+  ) => {
+    if (!flow || flow.readonly || adoptingKey) return;
+    const key = `${repo.fullName}:${adoptMode}`;
+    setAdoptingKey(key);
+    setError('');
+    try {
+      const res = await autoApi.adoptSwarmRepo(flow.dossierId, {
+        repoFullName: repo.fullName,
+        repoUrl: repo.url,
+        architectureSummary: repo.architectureSummary,
+        coreFiles: repo.coreFiles,
+        adoptMode,
+        userGoal,
+      });
+      const turnId = `a-adopt-${Date.now()}`;
+      const text =
+        res.advice.reply ||
+        res.advice.summary ||
+        `已按 ${adoptMode} 方式吸收 ${repo.fullName} 并生成可执行操控台方案。`;
+      setTurns(list => [
+        ...list,
+        {
+          id: turnId,
+          role: 'assistant',
+          text,
+          advice: res.advice,
+          ...(res.scriptPreview
+            ? {
+                scriptPreview: {
+                  repoFullName: res.repoFullName,
+                  programHash: res.programHash,
+                  code: res.scriptPreview,
+                },
+              }
+            : {}),
+          at: nowClock(),
+        },
+      ]);
+      await applyChatProposal(turnId, res.advice, true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '吸收开源仓库方案失败';
+      setError(msg);
+      pushSystemTurn(msg);
+    } finally {
+      setAdoptingKey(null);
     }
   };
 
@@ -752,11 +885,15 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     canPublish,
     autoAssemble: incident ? false : autoAssemble,
     applyingTurnId,
+    scoutBusy: busyScout,
+    adoptingKey,
     onToggleAutoAssemble: incident ? undefined : setAutoAssemble,
     isAviation,
     ingestBusy: busyIngest,
     onQuickIngest: handleQuickIngest,
     onSend: handleChat,
+    onScoutRepos: handleScoutRepos,
+    onAdoptRepo: handleAdoptRepo,
     onApplyOps: async (turnId: string, ops: AutoFlowPatchOp[]) => {
       await applyOps(ops, '已应用 DSH 补丁提案');
       setTurns(list => list.map(t => (t.id === turnId ? { ...t, applied: true } : t)));
@@ -794,10 +931,12 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         reduced={reduced}
         busyTemplate={busyTemplate}
         busyLiveRun={busyLiveRun}
+        busyEvalRun={busyEvalRun}
         busyCreate={busyCreate}
         onCreateNewFlow={handleCreateNewFlow}
         onEnsureTemplate={handleEnsureTemplate}
         onLiveRun={handleLiveRun}
+        onRunModelEval={handleRunModelEval}
         onOpenLegacyAnatomy={() => setViewMode('anatomy')}
         onOpenConsoleDemo={() => setConsoleDemo(true)}
         onCallDockProps={onCallDockProps}
@@ -933,6 +1072,10 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
                 <button type="button" onClick={() => void handleEnsureTemplate('bettafish-radar')}>
                   <b>微舆 × TrendRadar · 15节点全网真舆情</b>
                   <small>百度热搜 + B站热门 + HN 真数据 · 15节点 + 2旁路</small>
+                </button>
+                <button type="button" onClick={() => void handleEnsureTemplate('model-eval-arena')}>
+                  <b>大模型串行多槽评测竞技场</b>
+                  <small>12节点 + 2旁路 · 模型A/B/C 串行评测 · 绿PASS/红FAIL实时流</small>
                 </button>
               </div>
             )}
