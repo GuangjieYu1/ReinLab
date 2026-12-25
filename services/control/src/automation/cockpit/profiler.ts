@@ -645,6 +645,33 @@ export function buildFallbackDatasetsForIr(
         if (rows.length > 0) datasets[ds] = rows;
       } else if (node.kind === "source_table" && (datasets[ds]?.length ?? 0) === 0) {
         datasets[ds] = synthesizeStarterRecordsForTable(node, ir, asOf);
+      } else if (node.kind === "lookup_baseline" && (datasets[ds]?.length ?? 0) === 0) {
+        // Synthesize deterministic baseline lookup rows matching any upstream source_table entities
+        const srcRows = Object.values(datasets).flat().slice(0, 16);
+        const baselineRows: DatasetRecord[] = srcRows.map((sr, idx) => {
+          const payload: Record<string, unknown> = {};
+          for (const k of node.config.keys) {
+            payload[k] = sr.payload[k] ?? sr.entityKey;
+          }
+          const baseVal = round4(Math.max(1, sr.value * 0.75));
+          payload[node.config.value] = baseVal;
+          const sk = `starter-base:${ds}:${sr.entityKey}:${idx}`;
+          return {
+            dataset: ds,
+            sourceKey: sk,
+            revision: 1,
+            eventTime: sr.eventTime,
+            availableAt: asOf,
+            entityKey: sr.entityKey,
+            metric: node.config.value,
+            value: baseVal,
+            unit: sr.unit,
+            payload,
+            contentHash: hashCanonical({ ds, sk, baseVal }),
+            uid: sourceRecordUid(ds, sk, 1),
+          };
+        });
+        if (baselineRows.length > 0) datasets[ds] = baselineRows;
       }
     } else if (node.kind === "source_http") {
       const ds = datasetKeyForConnector(node.config.connector);

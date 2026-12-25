@@ -1660,4 +1660,329 @@ describe("Operations Cockpit Factory (Phase 1)", () => {
     expect(adopted.scriptPreview).not.toContain("import os");
     expect(adopted.advice.ops.length).toBeGreaterThanOrEqual(5);
   });
+
+  it("normalizes complex multi-layer DAGs: lookup_baseline fallback, ternary/!= exprs, cyclic feedback pruning, acyclic lane promotion, and continuous metric ranking", async () => {
+    const complexSan = sanitizeModelOutput({
+      raw: {
+        reply: "7 层复杂闭环管道已装配。",
+        ops: [
+          {
+            op: "addNode",
+            node: {
+              id: "ingress",
+              kind: "source_table",
+              title: "多设备接入",
+              config: {
+                dataset: "cache_req_stream",
+                fields: [
+                  { id: "entityKey", type: "string", role: "entity_id" },
+                  { id: "eventTime", type: "datetime", role: "event_time" },
+                  { id: "isPrivate", type: "int" },
+                  { id: "latencyMs", type: "number", unit: "ms", role: "metric" },
+                  { id: "waitMs", type: "number", unit: "ms", role: "metric" },
+                  { id: "status", type: "varchar", role: "invalid_custom_role" },
+                ],
+              },
+            },
+          },
+          // lookup_baseline without dataset (common LLM cache-lookup quirk) -> seamlessly promoted to derive
+          {
+            op: "addNode",
+            node: {
+              id: "redisCache",
+              kind: "lookup_baseline",
+              title: "Redis 缓存层",
+              config: { keyCol: "entityKey", baselineCol: "latencyMs", versionCol: "status" },
+            },
+          },
+          // derive with ternary, !=, and nested if(...) expression strings
+          {
+            op: "addNode",
+            node: {
+              id: "agingQueue",
+              kind: "derive",
+              title: "老化提权队列",
+              config: {
+                assign: [
+                  { as: { id: "priority", type: "int" }, expr: "waitMs >= 4000 ? 0 : 2" },
+                  { as: { id: "notConsumed", type: "bool" }, expr: "status != 'CONSUMED'" },
+                ],
+              },
+            },
+          },
+          {
+            op: "addNode",
+            node: {
+              id: "poolAgg",
+              kind: "group_agg",
+              title: "未消费水位汇聚",
+              config: {
+                keys: ["entityKey"],
+                measures: [
+                  { as: "latencyMs", fn: "max", col: "latencyMs" },
+                  { as: "waitMs", fn: "max", col: "waitMs" },
+                  { as: "isPrivate", fn: "max", col: "isPrivate" },
+                ],
+              },
+            },
+          },
+          // Intermediate rule_eval wired to a downstream derive -> promoted cleanly without orphaning
+          {
+            op: "addNode",
+            node: {
+              id: "midTrigger",
+              kind: "rule_eval",
+              title: "水位触发门",
+              config: {
+                ruleId: "midTrig",
+                entity: ["entityKey"],
+                time: "eventTime",
+                score: { col: "waitMs" },
+                direction: "high",
+                threshold: 4000,
+                recover: 2000,
+              },
+            },
+          },
+          // Post-agg derive node -> promoted monotonically to pass-through group_agg
+          {
+            op: "addNode",
+            node: {
+              id: "reviewApprove",
+              kind: "derive",
+              title: "人工审核回写",
+              config: {
+                assign: [{ as: { id: "approvedLatency", type: "float" }, expr: "latencyMs" }],
+              },
+            },
+          },
+          {
+            op: "addNode",
+            node: {
+              id: "finalRule",
+              kind: "rule_eval",
+              title: "高延迟/提权告警",
+              config: {
+                ruleId: "latRule",
+                entity: ["entityKey"],
+                time: "eventTime",
+                score: { col: "waitMs" },
+                direction: "high",
+                threshold: 4000,
+                recover: 2000,
+              },
+            },
+          },
+          { op: "addNode", node: { id: "opsSink", kind: "alert_sink", title: "站内告警" } },
+          { op: "connect", from: "ingress", to: "redisCache" },
+          { op: "connect", from: "redisCache", to: "agingQueue" },
+          { op: "connect", from: "agingQueue", to: "poolAgg" },
+          { op: "connect", from: "poolAgg", to: "midTrigger" },
+          { op: "connect", from: "midTrigger", to: "reviewApprove" },
+          { op: "connect", from: "reviewApprove", to: "finalRule" },
+          { op: "connect", from: "finalRule", to: "opsSink" },
+          // Cyclic feedback edge (opsSink -> redisCache) -> pruned cleanly without failing DAG!
+          { op: "connect", from: "opsSink", to: "redisCache" },
+          { op: "attachTap", id: "tapCacheAudit", nodeId: "redisCache", at: "post_output", columns: ["latencyMs"], ttlDays: 7 },
+        ],
+        seedDataset: {
+          dataset: "cache_req_stream",
+          metric: "latencyMs",
+          unit: "ms",
+          rows: [
+            { entityKey: "REQ-HIT-30", label: "缓存秒回", value: 30, waitMs: 10, isPrivate: 0, status: "HIT" },
+            { entityKey: "REQ-PRIV-1", label: "私有订单", value: 420, waitMs: 200, isPrivate: 1, status: "NO_CACHE" },
+            { entityKey: "REQ-P0-4500", label: "排队提权P0", value: 4800, waitMs: 4500, isPrivate: 0, status: "UNCONSUMED" },
+            { entityKey: "REQ-CONS-90", label: "已消费入库", value: 38, waitMs: 15, isPrivate: 0, status: "CONSUMED" },
+          ],
+        },
+      },
+      currentIr: Automation.EMPTY_IR,
+      bundleInfo: null,
+      designReferenceText: "",
+    });
+
+    expect(complexSan.missing).toEqual([]);
+    expect(complexSan.validationErrors).toEqual([]);
+    expect(complexSan.candidateIr).not.toBeNull();
+    expect(complexSan.candidateIr!.nodes.length).toBe(8);
+    expect(complexSan.candidateIr!.taps.length).toBe(1);
+    // Cyclic feedback edge pruned cleanly
+    expect(complexSan.candidateIr!.edges.some((e) => e.from === "opsSink" && e.to === "redisCache")).toBe(false);
+    // Top-level seed row properties preserved into extra
+    expect(complexSan.advice.seedDataset?.rows[2]?.extra?.waitMs).toBe(4500);
+    expect(complexSan.advice.seedDataset?.rows[2]?.extra?.status).toBe("UNCONSUMED");
+
+    const gate = await validateCandidateForExecution(complexSan.candidateIr!, complexSan.advice.seedDataset);
+    expect(gate.ok).toBe(true);
+
+    // Continuous latencyMs/waitMs ranked ABOVE binary 0/1 flag isPrivate in bottom docks!
+    const asOf = "2026-12-25T18:55:00.000Z";
+    const sd = complexSan.advice.seedDataset!;
+    const dsRecords: DatasetRecord[] = sd.rows.map((r, idx) => ({
+      dataset: sd.dataset,
+      sourceKey: `seed:${sd.dataset}:${r.entityKey}`,
+      revision: 1,
+      eventTime: new Date(Date.parse(asOf) - (sd.rows.length - idx) * 5000).toISOString(),
+      availableAt: asOf,
+      entityKey: r.entityKey,
+      metric: sd.metric,
+      value: r.value,
+      unit: sd.unit,
+      payload: { ...(r.extra ?? {}), entityKey: r.entityKey, [sd.metric]: r.value, label: r.label ?? r.entityKey },
+      contentHash: hashCanonical({ ek: r.entityKey, v: r.value }),
+      uid: sourceRecordUid(sd.dataset, `seed:${sd.dataset}:${r.entityKey}`, 1),
+    }));
+    const prof = await profileFlowExecution({
+      ir: complexSan.candidateIr!,
+      datasets: { [sd.dataset]: dsRecords },
+      asOf,
+      allowLiveFetch: false,
+    });
+    const bp = compileCockpitBlueprint({ ir: complexSan.candidateIr!, profile: prof.profile });
+    const sparkSlot = bp.dockSlots.find((s) => s.kind === "SPARK_BAND_SERIES")!;
+    if (sparkSlot.bindings.series?.kind === "series_col") {
+      expect(sparkSlot.bindings.series.yField).not.toBe("isPrivate");
+    }
+  });
+
+  it("preserves binary 0/1 flags and discrete filter predicates across live SSE ticks 1..4 while continuously evolving latency/wait metrics", async () => {
+    clearCockpitLiveSessions();
+    const ir = Automation.FlowIR.parse({
+      schemaVersion: 1,
+      nodes: [
+        {
+          id: "srcReq",
+          kind: "source_table",
+          title: "多设备接入源",
+          config: {
+            dataset: "cache_gate_stream",
+            lookbackSec: 3600,
+            fields: [
+              { id: "entityKey", type: "text", nullable: false, role: "entity_id" },
+              { id: "eventTime", type: "timestamp", nullable: false, role: "event_time" },
+              { id: "isPrivate", type: "int", nullable: false },
+              { id: "isOrder", type: "int", nullable: false },
+              { id: "turnIndex", type: "int", nullable: false },
+              { id: "cacheLatencyMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+              { id: "waitMs", type: "float", nullable: false, role: "metric", unit: "ms" },
+            ],
+          },
+          inspect: "waitMs",
+        },
+        {
+          id: "securityGate",
+          kind: "filter",
+          title: "安全闸门",
+          config: {
+            where: {
+              fn: "and",
+              args: [
+                { fn: "eq", args: [{ col: "isPrivate" }, { lit: 0 }] },
+                {
+                  fn: "and",
+                  args: [
+                    { fn: "eq", args: [{ col: "isOrder" }, { lit: 0 }] },
+                    { fn: "lt", args: [{ col: "turnIndex" }, { lit: 2 }] },
+                  ],
+                },
+              ],
+            },
+          },
+          inspect: "waitMs",
+        },
+        {
+          id: "waitRule",
+          kind: "rule_eval",
+          title: "排队提权规则",
+          config: {
+            ruleId: "waitP0",
+            entity: ["entityKey"],
+            time: "eventTime",
+            score: { col: "waitMs" },
+            direction: "high",
+            threshold: 4000,
+            recover: 2000,
+            nearMargin: 500,
+            policy: {
+              m: 1,
+              n: 1,
+              recoverCount: 1,
+              cooldownSec: 300,
+              flapWindowSec: 1800,
+              maxTransitions: 6,
+            },
+          },
+          inspect: "score",
+        },
+        { id: "opsSink", kind: "alert_sink", title: "站内告警", config: { channel: "inbox" } },
+      ],
+      edges: [
+        { id: "e1", from: "srcReq", to: "securityGate", port: "out" },
+        { id: "e2", from: "securityGate", to: "waitRule", port: "out" },
+        { id: "e3", from: "waitRule", to: "opsSink", port: "out" },
+      ],
+      triggers: [{ kind: "manual" }],
+      taps: [],
+      suppressedSentinels: [],
+    });
+
+    const asOf = "2026-12-25T19:12:00.000Z";
+    const rows = [
+      { ek: "REQ-HIT-1", isPrivate: 0, isOrder: 0, turnIndex: 1, cacheLatencyMs: 30, waitMs: 12 },
+      { ek: "REQ-P0-2", isPrivate: 0, isOrder: 0, turnIndex: 1, cacheLatencyMs: 4200, waitMs: 4400 },
+      { ek: "REQ-MID-3", isPrivate: 0, isOrder: 0, turnIndex: 1, cacheLatencyMs: 920, waitMs: 1100 },
+      { ek: "REQ-PRIV-4", isPrivate: 1, isOrder: 1, turnIndex: 3, cacheLatencyMs: 380, waitMs: 150 },
+    ];
+    const datasets: Record<string, DatasetRecord[]> = {
+      cache_gate_stream: rows.map((r, idx) => ({
+        dataset: "cache_gate_stream",
+        sourceKey: `seed:cache_gate_stream:${r.ek}`,
+        revision: 1,
+        eventTime: new Date(Date.parse(asOf) - (rows.length - idx) * 5000).toISOString(),
+        availableAt: asOf,
+        entityKey: r.ek,
+        metric: "waitMs",
+        value: r.waitMs,
+        unit: "ms",
+        payload: { ...r, entityKey: r.ek },
+        contentHash: hashCanonical(r),
+        uid: sourceRecordUid("cache_gate_stream", `seed:cache_gate_stream:${r.ek}`, 1),
+      })),
+    };
+
+    const session = await createCockpitLiveSession({
+      accountId: "acct-test",
+      dossierId: "dossier-filter-jitter",
+      title: "多设备缓存安全闸门流",
+      ir,
+      flowDigest: hashCanonical(ir),
+      datasets,
+      asOf,
+    });
+
+    const waitSnapshots: number[] = [];
+    const latSnapshots: number[] = [];
+    for (let tick = 1; tick <= 4; tick += 1) {
+      const res = await advanceCockpitLiveTick(session);
+      expect(res.frame.tickSeq).toBe(tick);
+      // Filter MUST keep passing all 3 non-private rows across every tick (never 0!)
+      expect(res.frame.nodeFrames.securityGate?.outRows).toBe(3);
+      expect(res.frame.entities.length).toBe(3);
+      const p0 = res.frame.entities.find((e) => e.entityKey === "REQ-P0-2");
+      expect(p0).toBeDefined();
+      expect(typeof p0!.score).toBe("number");
+      waitSnapshots.push(p0!.score!);
+      const rawRow = session.datasets.cache_gate_stream!.find((r) => r.entityKey === "REQ-P0-2")!;
+      expect(rawRow.payload.isPrivate).toBe(0);
+      expect(rawRow.payload.isOrder).toBe(0);
+      expect(rawRow.payload.turnIndex).toBe(1);
+      latSnapshots.push(Number(rawRow.payload.cacheLatencyMs));
+    }
+    // Continuous metrics visibly evolve across ticks while remaining non-negative!
+    expect(new Set(waitSnapshots).size).toBeGreaterThanOrEqual(3);
+    expect(new Set(latSnapshots).size).toBeGreaterThanOrEqual(3);
+    expect(waitSnapshots.every((v) => v >= 0)).toBe(true);
+    expect(latSnapshots.every((v) => v >= 0)).toBe(true);
+  });
 });

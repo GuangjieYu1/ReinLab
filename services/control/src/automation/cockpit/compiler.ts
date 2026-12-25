@@ -254,8 +254,26 @@ function rankNumericColumns(
     else if (col.semanticRole === "altitude") w += 12;
     else if (col.semanticRole === "baseline") w += 8;
 
-    if (/heat|score|polar|crisis|temp|delay|rask|rate|delta|dev|index|ratio|humid/.test(lower)) {
-      w += 20;
+    if (
+      /heat|score|polar|crisis|temp|delay|latency|wait|hit|rask|rate|delta|dev|index|ratio|humid|duration|queue|depth|water/.test(
+        lower,
+      )
+    ) {
+      w += 24;
+    }
+    if (col.stats.distinctCount >= 3) w += 18;
+    if (col.unit) w += 12;
+    const isBinaryIndicator =
+      /^(is|has)[a-z_]/.test(lower) ||
+      lower.endsWith("flag") ||
+      lower.endsWith("ok") ||
+      (col.stats.distinctCount <= 2 &&
+        col.stats.min !== null &&
+        col.stats.max !== null &&
+        col.stats.min >= 0 &&
+        col.stats.max <= 1);
+    if (isBinaryIndicator) {
+      w -= 45;
     }
     if (/^(rowcount|count|signalcount|sourcespread)$/.test(lower) || lower.endsWith("count")) {
       w -= 35;

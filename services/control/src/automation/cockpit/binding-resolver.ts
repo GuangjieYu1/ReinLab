@@ -1185,6 +1185,7 @@ export function projectCockpitFrame(input: {
 
   // ── 3. EdgePayloads ─────────────────────────────────────────────────────
   const labelByEntityKey = new Map(entities.map((e) => [e.entityKey, e.label]));
+  const statusByEntityKey = new Map(entities.map((e) => [e.entityKey, e.status]));
   const edgePayloads: Record<string, AutomationCockpit.EdgePayloadFrame> = {};
   for (const edge of ir.edges) {
     const srcOut = engineResult.outputsByNode[edge.from];
@@ -1211,12 +1212,19 @@ export function projectCockpitFrame(input: {
       const valText = formatScalar(row.values[capsuleField]);
       const friendly = friendlyEntityLabel(ek, labelByEntityKey);
       const shortLabel = compactCapsuleLabel(friendly, 8);
-      const severity = evalStatusFromRow(
+      const rowSev = evalStatusFromRow(
         row,
         capsuleField,
         profile.detectedDomainHint,
         threshold ? { op: threshold.op, value: threshold.value } : undefined,
       );
+      const entSev = statusByEntityKey.get(ek) ?? "ok";
+      const severity: AutomationCockpit.StatusLevel =
+        rowSev === "critical" || entSev === "critical"
+          ? "critical"
+          : rowSev === "warn" || entSev === "warn"
+            ? "warn"
+            : "ok";
       rawCapsules.push({
         entityKey: ek,
         text: shortLabel !== valText ? `${shortLabel} · ${valText}` : shortLabel,

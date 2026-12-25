@@ -1025,6 +1025,52 @@
   font: 600 9.5px/1.2 var(--ck-font-mono, monospace);
   cursor: pointer;
 }
+.an-compile-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--ck-sev-warn, #f59e0b);
+  background: var(--ck-sev-warn-wash, rgba(245, 158, 11, 0.14));
+  color: var(--ck-ink-primary, inherit);
+}
+.an-compile-warn-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.an-compile-warn-text b {
+  font: 700 11px/1.25 var(--ck-font-heading, sans-serif);
+  color: var(--ck-sev-warn, #d97706);
+}
+.an-compile-warn-text small {
+  font: 500 10px/1.35 var(--ck-font-ui, sans-serif);
+  color: var(--ck-ink-secondary, inherit);
+}
+.an-compile-warn .rh-btn.is-retry {
+  flex-shrink: 0;
+  padding: 5px 9px;
+  border: 1px solid var(--ck-sev-warn, #d97706);
+  background: var(--ck-sev-warn, #d97706);
+  color: #111;
+  font: 700 10.5px/1.1 var(--ck-font-ui, sans-serif);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.an-compile-warn .rh-btn.is-retry:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.an-compile-warn .rh-btn.is-retry:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.cp-empty-draft-note {
+  padding: 18px 12px;
+  text-align: center;
+  line-height: 1.5;
+  color: var(--ck-ink-secondary);
+}
 
 /* ── Spatial Marquee Box-Select & Node Selection Ring ────────────────────── */
 .cp-ruler-select-group {

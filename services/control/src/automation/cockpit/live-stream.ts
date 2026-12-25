@@ -124,6 +124,59 @@ export function mergeNewDbDatasets(
   return added;
 }
 
+function collectFilterAndEqCols(ir: Automation.FlowIR): Set<string> {
+  const protectedCols = new Set<string>();
+  const walk = (expr: Automation.Expr, insideFilterOrEq: boolean) => {
+    if ("col" in expr) {
+      if (insideFilterOrEq) protectedCols.add(expr.col);
+      return;
+    }
+    if ("fn" in expr) {
+      const nextFlag = insideFilterOrEq || expr.fn === "eq";
+      for (const arg of expr.args) walk(arg, nextFlag);
+    }
+  };
+  for (const node of ir.nodes) {
+    if (node.kind === "filter") {
+      walk(node.config.where, true);
+    } else if (node.kind === "derive") {
+      for (const a of node.config.assign) walk(a.expr, false);
+    } else if (node.kind === "rule_eval") {
+      walk(node.config.score, false);
+    }
+  }
+  return protectedCols;
+}
+
+function isDiscreteProtectedKey(
+  key: string,
+  baseVals: number[],
+  filterAndEqCols: Set<string>,
+  fieldTypeMap: Map<string, Automation.Field["type"]>,
+): boolean {
+  if (key === "revision" || key === "baseline") return true;
+  if (filterAndEqCols.has(key)) return true;
+  const lower = key.toLowerCase();
+  if (
+    /^(is|has)[a-z_]/.test(lower) ||
+    /(flag|ok|passed|index|tier|level|priority|version|code|type|mode)$/.test(lower)
+  ) {
+    return true;
+  }
+  if (baseVals.length > 0) {
+    const allBinary = baseVals.every((v) => v === 0 || v === 1);
+    if (allBinary) return true;
+    const allInts = baseVals.every((v) => Number.isInteger(v));
+    const distinct = new Set(baseVals);
+    const minV = Math.min(...baseVals);
+    const maxV = Math.max(...baseVals);
+    if (allInts && distinct.size <= 4 && minV >= 0 && maxV <= 10) return true;
+  }
+  const fType = fieldTypeMap.get(key);
+  if (fType === "bool") return true;
+  return false;
+}
+
 /**
  * Deterministically evolve real DatasetRecord[] by 1 tick using physical/domain dynamics
  * so `executeFlow` produces genuinely changing live KPIs and occasional real threshold crossings.
@@ -134,6 +187,7 @@ function advanceDatasetsForTick(
   domainHint: AutomationCockpit.DomainHint,
   tickSeq: number,
   asOf: string,
+  ir?: Automation.FlowIR,
 ): Record<string, DatasetRecord[]> {
   const next = cloneDatasets(datasets);
   const nowMs = new Date(asOf).getTime();
@@ -414,20 +468,88 @@ function advanceDatasetsForTick(
     return next;
   }
 
-  // Generic / private source_table flow: smoothly evolve numeric fields so KPIs & rules animate live
+  // Generic / private source_table flow: smoothly evolve continuous numeric metrics
+  // around their base values while strictly preserving binary 0/1 flags, discrete ints,
+  // and filter/equality predicate columns so filters never drop rows on Tick #2+.
+  const filterAndEqCols = ir ? collectFilterAndEqCols(ir) : new Set<string>();
+  const fieldTypeByDataset = new Map<string, Map<string, Automation.Field["type"]>>();
+  if (ir) {
+    for (const node of ir.nodes) {
+      if (node.kind === "source_table") {
+        fieldTypeByDataset.set(
+          node.config.dataset,
+          new Map(node.config.fields.map((f) => [f.id, f.type])),
+        );
+      }
+    }
+  }
+
   for (const [dsKey, rows] of Object.entries(next)) {
+    const baseRows = baseDatasets[dsKey] ?? rows;
+    const baseBySourceKey = new Map(baseRows.map((r) => [r.sourceKey, r]));
+    const fieldTypes = fieldTypeByDataset.get(dsKey) ?? new Map<string, Automation.Field["type"]>();
+
+    // Precompute per-column base numeric stats across all rows in this dataset
+    const baseNumSeries = new Map<string, number[]>();
+    const basePrimaryVals: number[] = [];
+    for (const br of baseRows) {
+      if (typeof br.value === "number" && Number.isFinite(br.value)) basePrimaryVals.push(br.value);
+      for (const [pk, pv] of Object.entries(br.payload)) {
+        if (typeof pv !== "number" || !Number.isFinite(pv)) continue;
+        const arr = baseNumSeries.get(pk) ?? [];
+        arr.push(pv);
+        baseNumSeries.set(pk, arr);
+      }
+    }
+    const primaryNonNeg = basePrimaryVals.length > 0 && basePrimaryVals.every((v) => v >= 0);
+    const primaryAllInt =
+      basePrimaryVals.length > 0 &&
+      basePrimaryVals.every((v) => Number.isInteger(v)) &&
+      (rows[0]?.metric ? fieldTypes.get(rows[0].metric) === "int" : false);
+    const primaryProtected = Boolean(
+      rows[0]?.metric &&
+        isDiscreteProtectedKey(rows[0].metric, basePrimaryVals, filterAndEqCols, fieldTypes),
+    );
+
     next[dsKey] = rows.map((rec, idx) => {
-      const span = Math.max(0.45, Math.abs(rec.value) * 0.09);
-      const nextVal = round2(rec.value + Math.sin(tickSeq * 0.72 + idx * 1.17) * span);
+      const baseRec = baseBySourceKey.get(rec.sourceKey) ?? rec;
+      const baseVal = baseRec.value;
+      let nextVal = baseVal;
+      if (!primaryProtected) {
+        const span = Math.max(0.45, Math.abs(baseVal) * 0.08);
+        let evolved = baseVal + Math.sin(tickSeq * 0.72 + idx * 1.17) * span;
+        if (primaryNonNeg) evolved = Math.max(0, evolved);
+        if (dsKey === "eval_arena_cases") {
+          evolved = baseVal >= 75 ? clamp(evolved, 75, 100) : clamp(evolved, 0, 74);
+        }
+        nextVal = primaryAllInt ? Math.round(evolved) : round2(evolved);
+      }
+
       const nextRev = rec.revision + 1;
       const nextPayload = { ...rec.payload };
       if (rec.metric && typeof nextPayload[rec.metric] === "number") {
         nextPayload[rec.metric] = nextVal;
       }
-      for (const [pk, pv] of Object.entries(nextPayload)) {
-        if (pk === rec.metric || pk === "revision" || pk === "baseline" || typeof pv !== "number") continue;
-        const pSpan = Math.max(0.3, Math.abs(pv) * 0.04);
-        nextPayload[pk] = round2(pv + Math.cos(tickSeq * 0.58 + idx * 1.3) * pSpan);
+      for (const [pk, curVal] of Object.entries(nextPayload)) {
+        if (pk === rec.metric || typeof curVal !== "number") continue;
+        const colBaseVals = baseNumSeries.get(pk) ?? [];
+        if (isDiscreteProtectedKey(pk, colBaseVals, filterAndEqCols, fieldTypes)) {
+          // Restore exact base discrete/flag value so filter predicates stay 100% deterministic
+          if (typeof baseRec.payload[pk] === "number") {
+            nextPayload[pk] = baseRec.payload[pk];
+          }
+          continue;
+        }
+        const basePv = typeof baseRec.payload[pk] === "number" ? (baseRec.payload[pk] as number) : curVal;
+        const pSpan = Math.max(0.3, Math.abs(basePv) * 0.06);
+        let evolved = basePv + Math.cos(tickSeq * 0.58 + idx * 1.3) * pSpan;
+        if (colBaseVals.length > 0 && colBaseVals.every((v) => v >= 0)) {
+          evolved = Math.max(0, evolved);
+        }
+        const isIntCol =
+          fieldTypes.get(pk) === "int" ||
+          (colBaseVals.length > 0 && colBaseVals.every((v) => Number.isInteger(v)));
+        nextPayload[pk] = isIntCol ? Math.round(evolved) : round2(evolved);
       }
       const contentHash = hashCanonical({ dsKey, sourceKey: rec.sourceKey, nextRev, nextVal });
       return {
@@ -835,6 +957,7 @@ export async function advanceCockpitLiveTick(
       session.domainHint,
       nextTickSeq,
       asOf,
+      session.ir,
     );
   }
 

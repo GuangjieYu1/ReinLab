@@ -36,6 +36,19 @@ function nowClock() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function hasOpsCompileRejection(advice?: AutoAdvice): boolean {
+  if (!advice) return false;
+  if (advice.ops && advice.ops.length > 0) return false;
+  return Boolean(
+    advice.missing?.some(
+      m =>
+        m.startsWith('OPS_') ||
+        m.includes('REJECTED') ||
+        m.includes('INVALID'),
+    ),
+  );
+}
+
 function readDeepLink() {
   const sp = new URLSearchParams(window.location.search);
   return {
@@ -271,6 +284,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
     setReplayDiff(null);
     setTransitions([]);
     setApplyingTurnId(null);
+    setCockpitRefreshSeq(0);
     void refreshFlow(dossierId);
     return () => abortRef.current?.abort();
   }, [dossierId, deepLinkTick, refreshFlow]);
@@ -526,6 +540,21 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   // 动作：统一双轨装配提案（FlowIR 语义补丁 + 私有种子表 + 蓝图重编译/视觉覆盖 + 操控台热刷新）
   const applyChatProposal = async (turnId: string, advice: AutoAdvice, isAuto = false) => {
     if (!flow || flow.readonly) return;
+    if (hasOpsCompileRejection(advice)) {
+      setTurns(list =>
+        list.map(t =>
+          t.id === turnId
+            ? {
+                ...t,
+                applied: false,
+                autoApplied: false,
+                applyError: '管道编译未通过，请点重试',
+              }
+            : t,
+        ),
+      );
+      return;
+    }
     setApplyingTurnId(turnId);
     setError('');
     try {
@@ -545,41 +574,55 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         setTransitions([]);
       }
 
+      if (currentFlow.ir.nodes.length === 0) {
+        setTurns(list =>
+          list.map(t =>
+            t.id === turnId
+              ? {
+                  ...t,
+                  applied: false,
+                  autoApplied: false,
+                  applyError: '当前草稿尚无可执行管道节点，请先生成节点或点重试',
+                }
+              : t,
+          ),
+        );
+        return;
+      }
+
       if (advice.seedDataset && advice.seedDataset.rows && advice.seedDataset.rows.length > 0) {
         await autoApi.seedCockpitTable(currentFlow.dossierId, advice.seedDataset);
       }
 
       const bp = advice.blueprintPatch;
-      if (currentFlow.ir.nodes.length > 0) {
-        await autoApi.compileCockpit(currentFlow.dossierId, {
-          forceRecompile: true,
-          ...(bp?.archetype ? { preferTheme: bp.archetype } : {}),
-          ...(bp?.polarity ? { polarity: bp.polarity } : {}),
-          ...(bp?.accentMood ? { accentMood: bp.accentMood } : {}),
-          ...(bp?.density ? { density: bp.density } : {}),
-          ...(bp?.motion ? { motion: bp.motion } : {}),
+      await autoApi.compileCockpit(currentFlow.dossierId, {
+        forceRecompile: true,
+        ...(bp?.archetype ? { preferTheme: bp.archetype } : {}),
+        ...(bp?.polarity ? { polarity: bp.polarity } : {}),
+        ...(bp?.accentMood ? { accentMood: bp.accentMood } : {}),
+        ...(bp?.density ? { density: bp.density } : {}),
+        ...(bp?.motion ? { motion: bp.motion } : {}),
+      });
+
+      if (bp) {
+        const themePatch =
+          bp.archetype || bp.polarity || bp.accentMood || bp.density || bp.motion
+            ? {
+                ...(bp.archetype ? { archetype: bp.archetype } : {}),
+                ...(bp.polarity ? { polarity: bp.polarity } : {}),
+                ...(bp.accentMood ? { accentMood: bp.accentMood } : {}),
+                ...(bp.density ? { density: bp.density } : {}),
+                ...(bp.motion ? { motion: bp.motion } : {}),
+              }
+            : undefined;
+
+        await autoApi.patchCockpitBlueprint(currentFlow.dossierId, {
+          ...(bp.title ? { title: bp.title } : {}),
+          ...(bp.subtitle ? { subtitle: bp.subtitle } : {}),
+          ...(themePatch ? { theme: themePatch } : {}),
+          ...(bp.centerpieceKind ? { centerpieceKind: bp.centerpieceKind } : {}),
+          ...(bp.dockKinds && bp.dockKinds.length > 0 ? { dockKinds: bp.dockKinds } : {}),
         });
-
-        if (bp) {
-          const themePatch =
-            bp.archetype || bp.polarity || bp.accentMood || bp.density || bp.motion
-              ? {
-                  ...(bp.archetype ? { archetype: bp.archetype } : {}),
-                  ...(bp.polarity ? { polarity: bp.polarity } : {}),
-                  ...(bp.accentMood ? { accentMood: bp.accentMood } : {}),
-                  ...(bp.density ? { density: bp.density } : {}),
-                  ...(bp.motion ? { motion: bp.motion } : {}),
-                }
-              : undefined;
-
-          await autoApi.patchCockpitBlueprint(currentFlow.dossierId, {
-            ...(bp.title ? { title: bp.title } : {}),
-            ...(bp.subtitle ? { subtitle: bp.subtitle } : {}),
-            ...(themePatch ? { theme: themePatch } : {}),
-            ...(bp.centerpieceKind ? { centerpieceKind: bp.centerpieceKind } : {}),
-            ...(bp.dockKinds && bp.dockKinds.length > 0 ? { dockKinds: bp.dockKinds } : {}),
-          });
-        }
       }
 
       setTurns(list =>
@@ -640,18 +683,19 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
       const turnId = `a-${Date.now()}`;
       setTurns(list => [
         ...list,
-        { id: turnId, role: 'assistant', text, advice, at: nowClock() },
+        { id: turnId, role: 'assistant', text, advice, sourceMessage: message, at: nowClock() },
       ]);
 
-      const shouldAutoAssemble =
-        !incident &&
-        autoAssemble &&
-        Boolean(
-          advice &&
-            ((advice.ops && advice.ops.length > 0) ||
-              advice.blueprintPatch ||
-              (advice.seedDataset && advice.seedDataset.rows.length > 0)),
-        );
+      const compileRejected = hasOpsCompileRejection(advice);
+      const hasExecutableOps = Boolean(advice?.ops && advice.ops.length > 0);
+      const hasPostNodeArtifacts = Boolean(
+        advice?.blueprintPatch ||
+          (advice?.seedDataset && advice.seedDataset.rows.length > 0),
+      );
+      const canAssemble =
+        !compileRejected &&
+        (hasExecutableOps || (latest.ir.nodes.length > 0 && hasPostNodeArtifacts));
+      const shouldAutoAssemble = !incident && autoAssemble && canAssemble;
       if (shouldAutoAssemble && advice) {
         await applyChatProposal(turnId, advice, true);
       }
@@ -876,6 +920,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
   const onCallDockProps = {
     readonly: isSystemFlow,
     dossierTitle: flow?.title ?? dossier?.title ?? '自动化引擎',
+    nodeCount: flow?.ir.nodes.length ?? 0,
     incident,
     turns,
     chatBusy: busyChat,
@@ -920,7 +965,7 @@ export default function LiveAutomation({ chrome, dossier, reduced, onSwitchDossi
         : undefined,
   };
 
-  if (viewMode === 'cockpit' && !loading && flow && !isSystemFlow && !sysGraph) {
+  if (viewMode === 'cockpit' && !loading && flow && flow.dossierId === dossierId && !isSystemFlow && !sysGraph) {
     return (
       <CockpitStage
         chrome={chrome}

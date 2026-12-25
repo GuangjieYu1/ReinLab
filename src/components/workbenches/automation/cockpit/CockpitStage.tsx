@@ -520,7 +520,7 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
   const shouldConnect = Boolean(dossierId && hasNodes && clock.clockMode === 'live' && !isPaused);
 
   useEffect(() => {
-    if (!shouldConnect) return;
+    if (!shouldConnect || !hasNodes) return;
 
     let fellBack = false;
     const stop = autoApi.subscribeCockpitStream(
@@ -569,7 +569,7 @@ const LiveStreamConnector = memo(function LiveStreamConnector({
     return () => {
       stop();
     };
-  }, [shouldConnect, dossierId, activeRunId, streamNonce, conductor, onStreamInit, onStreamError]);
+  }, [shouldConnect, hasNodes, dossierId, activeRunId, streamNonce, conductor, onStreamInit, onStreamError]);
 
   return null;
 });
@@ -1068,6 +1068,7 @@ export default function CockpitStage({
   const [error, setError] = useState<string>('');
   const [aiOpen, setAiOpen] = useState<boolean>(initialOpenAi || flow.ir.nodes.length === 0);
   const [streamNonce, setStreamNonce] = useState<number>(0);
+  const isEmptyDraft = flow.ir.nodes.length === 0;
   const hasNodes =
     flow.dossierId === dossierId &&
     flow.ir.nodes.length > 0 &&
@@ -1209,7 +1210,7 @@ export default function CockpitStage({
   // Fetch compiled cockpit snapshot on manual run / recompile / AI auto-assemble
   const loadCockpitFrame = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!dossierId) return;
+      if (!dossierId || flow.ir.nodes.length === 0) return;
       if (!opts?.silent) setLoading(true);
       setError('');
       try {
@@ -1225,7 +1226,7 @@ export default function CockpitStage({
         if (!opts?.silent) setLoading(false);
       }
     },
-    [dossierId, activeRunId, conductor],
+    [dossierId, flow.ir.nodes.length, activeRunId, conductor],
   );
 
   // Hot-reload compiled blueprint, frame, layout (mental-map preserved), and SSE stream after AI proposal applies!
@@ -1241,7 +1242,7 @@ export default function CockpitStage({
 
   // Recompile blueprint on demand & reconnect SSE with fresh blueprint
   const handleRecompile = useCallback(async () => {
-    if (!dossierId || busyCompile) return;
+    if (!dossierId || busyCompile || flow.ir.nodes.length === 0) return;
     setBusyCompile(true);
     setError('');
     try {
@@ -1254,13 +1255,15 @@ export default function CockpitStage({
     } finally {
       setBusyCompile(false);
     }
-  }, [dossierId, busyCompile, loadCockpitFrame]);
+  }, [dossierId, busyCompile, flow.ir.nodes.length, loadCockpitFrame]);
 
   // Real live run followed by fresh cockpit frame push
   const handleRunAndRefresh = useCallback(async () => {
     await onLiveRun();
-    await loadCockpitFrame({ silent: true });
-  }, [onLiveRun, loadCockpitFrame]);
+    if (flow.ir.nodes.length > 0) {
+      await loadCockpitFrame({ silent: true });
+    }
+  }, [onLiveRun, flow.ir.nodes.length, loadCockpitFrame]);
 
   // Theme skin override via real PATCH /cockpit/blueprint
   const handlePatchTheme = useCallback(
@@ -1364,7 +1367,10 @@ export default function CockpitStage({
             <div className="cp-brand-title">
               <b title={blueprint?.title || flow.title}>{blueprint?.title || flow.title}</b>
               <small title={blueprint?.subtitle}>
-                {blueprint?.subtitle || `${stageIr.nodes.length} NODES · AUTO COCKPIT`}
+                {blueprint?.subtitle ||
+                  (isEmptyDraft
+                    ? 'NL FACTORY · READY'
+                    : `${stageIr.nodes.length} NODES · AUTO COCKPIT`)}
               </small>
             </div>
           </div>
@@ -1454,7 +1460,7 @@ export default function CockpitStage({
             <button
               type="button"
               className="cp-btn"
-              disabled={busyCompile}
+              disabled={busyCompile || isEmptyDraft}
               onClick={() => void handleRecompile()}
               title="根据最新运行剖面重新编译驾驶舱蓝图"
             >
@@ -1487,6 +1493,18 @@ export default function CockpitStage({
           <aside className="cp-left">
             {blueprint ? (
               <LeftEntityTable blueprint={blueprint} conductor={conductor} />
+            ) : isEmptyDraft ? (
+              <section className="cp-left-section" aria-label="等待自然语言编排">
+                <header className="cp-panel-head">
+                  <strong>
+                    <span>▪</span>ENTITY X-RAY
+                  </strong>
+                  <small className="cp-tabular">READY</small>
+                </header>
+                <div className="cp-dock-empty cp-empty-draft-note">
+                  <span>等待自然语言编排 · 实体与指标将在装配后实时点亮</span>
+                </div>
+              </section>
             ) : (
               <section className="cp-left-section">
                 <header className="cp-panel-head">
@@ -1670,6 +1688,12 @@ export default function CockpitStage({
         {/* Bottom Status Bar */}
         {blueprint ? (
           <CockpitStatusBar blueprint={blueprint} layout={layout} conductor={conductor} />
+        ) : isEmptyDraft ? (
+          <footer className="cp-statusbar">
+            <span>MODE · NL FACTORY</span>
+            <span>NODES · 0</span>
+            <b>REINLAB AUTO · NL FACTORY READY</b>
+          </footer>
         ) : (
           <footer className="cp-statusbar">
             <span>REINLAB AUTO · COCKPIT LOADING</span>

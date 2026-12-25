@@ -24,6 +24,7 @@ export type ChatTurn = {
   role: 'user' | 'assistant' | 'system';
   text: string;
   advice?: AutoAdvice;
+  sourceMessage?: string;
   applied?: boolean;
   autoApplied?: boolean;
   applyError?: string;
@@ -37,6 +38,7 @@ export type ChatTurn = {
 export type OnCallDockProps = {
   readonly: boolean;
   dossierTitle: string;
+  nodeCount?: number;
   incident: AutoIncidentDetail | null;
   turns: ChatTurn[];
   chatBusy: boolean;
@@ -135,10 +137,35 @@ function describeOp(op: AutoFlowPatchOp): string {
   }
 }
 
+function isAdviceCompileRejected(advice?: AutoAdvice): boolean {
+  if (!advice) return false;
+  if (advice.ops && advice.ops.length > 0) return false;
+  return Boolean(
+    advice.missing?.some(
+      m =>
+        m.startsWith('OPS_') ||
+        m.includes('REJECTED') ||
+        m.includes('INVALID'),
+    ),
+  );
+}
+
+function buildCompileRetryPrompt(advice: AutoAdvice, sourceMessage?: string): string {
+  const reasons = (advice.missing ?? [])
+    .filter(m => m.startsWith('OPS_') || m.includes('REJECTED') || m.includes('INVALID'))
+    .slice(0, 4);
+  const reasonText = reasons.length > 0 ? `（${reasons.join('；')}）` : '';
+  const goalHint = sourceMessage
+    ? `原需求摘要：${sourceMessage.replace(/\s+/g, ' ').trim().slice(0, 140)}。`
+    : '';
+  return `上一步管道编译未通过${reasonText}，未生成可执行节点。请修复非法算子配置、消除悬空边或闭环边（反馈闭环改用终端告警或旁路存证），重新输出完整可通过校验的 FlowIR ops 补丁。${goalHint}`;
+}
+
 export default function OnCallDock(props: OnCallDockProps) {
   const {
     readonly,
     dossierTitle,
+    nodeCount = 0,
     incident,
     turns,
     chatBusy,
@@ -435,11 +462,16 @@ export default function OnCallDock(props: OnCallDockProps) {
         {turns.map((t) => {
           const advice = t.advice;
           const primaryText = advice?.reply || t.text;
+          const compileRejected = isAdviceCompileRejected(advice);
+          const hasOps = Boolean(advice?.ops && advice.ops.length > 0);
+          const hasPostNodeArtifacts = Boolean(
+            advice?.blueprintPatch ||
+              (advice?.seedDataset && advice.seedDataset.rows.length > 0),
+          );
           const hasProposal = Boolean(
             advice &&
-              ((advice.ops && advice.ops.length > 0) ||
-                advice.blueprintPatch ||
-                (advice.seedDataset && advice.seedDataset.rows.length > 0)),
+              !compileRejected &&
+              (hasOps || (nodeCount > 0 && hasPostNodeArtifacts)),
           );
           const isApplying = applyingTurnId === t.id;
           const opsExpanded = Boolean(expandedOps[t.id]);
@@ -673,7 +705,24 @@ export default function OnCallDock(props: OnCallDockProps) {
                     </div>
                   )}
 
-                  {t.applyError && <p className="an-adv-miss">装配异常：{t.applyError}</p>}
+                  {compileRejected && !readonly && (
+                    <div className="an-compile-warn" role="alert">
+                      <div className="an-compile-warn-text">
+                        <b>管道编译未通过，请点重试</b>
+                        <small>本次返回的管道补丁未通过校验，已跳过自动装配，操控台保持不变。</small>
+                      </div>
+                      <button
+                        type="button"
+                        className="rh-btn is-retry"
+                        disabled={chatBusy}
+                        onClick={() => void sendMessage(buildCompileRetryPrompt(advice, t.sourceMessage))}
+                      >
+                        🔄 重试生成
+                      </button>
+                    </div>
+                  )}
+
+                  {t.applyError && !compileRejected && <p className="an-adv-miss">装配异常：{t.applyError}</p>}
 
                   {hasProposal && !readonly && (
                     <div className="an-adv-btns">

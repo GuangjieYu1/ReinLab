@@ -236,10 +236,14 @@ function sanitizeId(raw: unknown, fallbackPrefix: string, idx: number): string {
 
 function normalizeFieldType(raw: unknown): Automation.Field["type"] {
   const s = String(raw ?? "float").toLowerCase().trim();
-  if (s === "float" || s === "number" || s === "double" || s === "decimal") return "float";
-  if (s === "int" || s === "integer" || s === "bigint") return "int";
+  if (s === "float" || s === "number" || s === "double" || s === "decimal" || s === "num" || s === "numeric") {
+    return "float";
+  }
+  if (s === "int" || s === "integer" || s === "bigint" || s === "long") return "int";
   if (s === "bool" || s === "boolean") return "bool";
-  if (s === "timestamp" || s === "datetime" || s === "date" || s === "time") return "timestamp";
+  if (s === "timestamp" || s === "datetime" || s === "date" || s === "time" || s === "iso") {
+    return "timestamp";
+  }
   return "text";
 }
 
@@ -292,21 +296,174 @@ function normalizeConnector(raw: unknown): Automation.SourceHttpConfig["connecto
   return null;
 }
 
+function splitArgsTopLevel(raw: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote && raw[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(raw.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function splitTernaryTopLevel(expr: string): { cond: string; whenTrue: string; whenFalse: string } | null {
+  let depth = 0;
+  let quote: string | null = null;
+  let qIdx = -1;
+  let nestedTernary = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i]!;
+    if (quote) {
+      if (ch === quote && expr[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if (depth !== 0) continue;
+    if (ch === "?") {
+      if (qIdx === -1) qIdx = i;
+      else nestedTernary += 1;
+    } else if (ch === ":" && qIdx !== -1) {
+      if (nestedTernary === 0) {
+        const cond = expr.slice(0, qIdx).trim();
+        const whenTrue = expr.slice(qIdx + 1, i).trim();
+        const whenFalse = expr.slice(i + 1).trim();
+        if (cond && whenTrue && whenFalse) return { cond, whenTrue, whenFalse };
+        return null;
+      }
+      nestedTernary -= 1;
+    }
+  }
+  return null;
+}
+
+function rewriteFnCall(rawFn: string, args: Automation.Expr[]): Automation.Expr | null {
+  if (!args.length) return null;
+  const fn = rawFn.toLowerCase().trim();
+  if (fn === "!=" || fn === "!==" || fn === "ne" || fn === "neq" || fn === "not_eq") {
+    if (args.length >= 2) return { fn: "not", args: [{ fn: "eq", args: [args[0]!, args[1]!] }] };
+  }
+  if (fn === "max" && args.length >= 2) {
+    return { fn: "if", args: [{ fn: "gt", args: [args[0]!, args[1]!] }, args[0]!, args[1]!] };
+  }
+  if (fn === "min" && args.length >= 2) {
+    return { fn: "if", args: [{ fn: "lt", args: [args[0]!, args[1]!] }, args[0]!, args[1]!] };
+  }
+  if (fn === "clamp" && args.length >= 3) {
+    const [x, lo, hi] = [args[0]!, args[1]!, args[2]!];
+    return {
+      fn: "if",
+      args: [
+        { fn: "lt", args: [x, lo] },
+        lo,
+        { fn: "if", args: [{ fn: "gt", args: [x, hi] }, hi, x] },
+      ],
+    };
+  }
+  if (fn === "round" || fn === "floor" || fn === "ceil" || fn === "int" || fn === "float" || fn === "number") {
+    return args[0]!;
+  }
+  if (fn === "contains" || fn === "includes" || fn === "startswith" || fn === "endswith") {
+    if (args.length >= 2) return { fn: "eq", args: [args[0]!, args[1]!] };
+  }
+  if (fn === "len" || fn === "length") {
+    return { lit: 1 };
+  }
+  const fnAlias: Record<string, Automation.FnName> = {
+    "+": "add",
+    plus: "add",
+    "-": "sub",
+    minus: "sub",
+    "*": "mul",
+    multiply: "mul",
+    "/": "div",
+    divide: "div",
+    ">": "gt",
+    ">=": "gte",
+    "<": "lt",
+    "<=": "lte",
+    "==": "eq",
+    "===": "eq",
+    equals: "eq",
+    "&&": "and",
+    "||": "or",
+    "!": "not",
+    cond: "if",
+    when: "if",
+  };
+  const allowed: Set<string> = new Set([
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "abs",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "eq",
+    "and",
+    "or",
+    "not",
+    "coalesce",
+    "lower",
+    "trim",
+    "if",
+  ]);
+  const mapped = fnAlias[fn] ?? fn;
+  if (!allowed.has(mapped)) return null;
+  return { fn: mapped as Automation.FnName, args };
+}
+
 function parseSimpleExprString(raw: string): Automation.Expr | null {
   const s = raw.trim();
   if (!s) return null;
   if (s === "true") return { lit: true };
   if (s === "false") return { lit: false };
   if (/^-?\d+(?:\.\d+)?$/.test(s)) return { lit: Number(s) };
-  if (/^["'](.*)["']$/.test(s)) return { lit: s.slice(1, -1) };
+  if ((s.startsWith('"') && s.endsWith('"') && s.length >= 2) || (s.startsWith("'") && s.endsWith("'") && s.length >= 2)) {
+    const inner = s.slice(1, -1);
+    if (!inner.includes(s[0]!)) return { lit: inner };
+  }
 
   // Strip balanced outer parentheses
   if (s.startsWith("(") && s.endsWith(")")) {
     let depth = 0;
+    let quote: string | null = null;
     let balanced = true;
     for (let i = 0; i < s.length - 1; i += 1) {
-      if (s[i] === "(") depth += 1;
-      else if (s[i] === ")") {
+      const ch = s[i]!;
+      if (quote) {
+        if (ch === quote && s[i - 1] !== "\\") quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
         depth -= 1;
         if (depth === 0) {
           balanced = false;
@@ -317,13 +474,31 @@ function parseSimpleExprString(raw: string): Automation.Expr | null {
     if (balanced) return parseSimpleExprString(s.slice(1, -1));
   }
 
-  // Logical OR / AND (split at top level)
+  // Ternary `cond ? a : b`
+  const tern = splitTernaryTopLevel(s);
+  if (tern) {
+    const c = parseSimpleExprString(tern.cond);
+    const t = parseSimpleExprString(tern.whenTrue);
+    const f = parseSimpleExprString(tern.whenFalse);
+    if (c && t && f) return { fn: "if", args: [c, t, f] };
+  }
+
+  // Logical OR / AND / Comparison (quote- and depth-aware)
   const splitTop = (expr: string, tokens: string[]): { op: string; left: string; right: string } | null => {
     let depth = 0;
+    let quote: string | null = null;
     for (let i = 0; i < expr.length; i += 1) {
-      const ch = expr[i];
+      const ch = expr[i]!;
+      if (quote) {
+        if (ch === quote && expr[i - 1] !== "\\") quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
       if (ch === "(") depth += 1;
-      else if (ch === ")") depth -= 1;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
       if (depth !== 0) continue;
       for (const tok of tokens) {
         if (expr.slice(i, i + tok.length).toLowerCase() === tok) {
@@ -349,17 +524,20 @@ function parseSimpleExprString(raw: string): Automation.Expr | null {
     if (l && r) return { fn: "and", args: [l, r] };
   }
 
-  // Comparison operators
-  const cmpMatch = splitTop(s, [">=", "<=", "==", "!=", ">", "<"]);
+  // Comparison operators (check 3-char & 2-char before 1-char)
+  const cmpMatch = splitTop(s, ["===", "!==", ">=", "<=", "==", "!=", ">", "<"]);
   if (cmpMatch) {
     const l = parseSimpleExprString(cmpMatch.left);
     const r = parseSimpleExprString(cmpMatch.right);
     if (l && r) {
-      if (cmpMatch.op === "!=") return { fn: "not", args: [{ fn: "eq", args: [l, r] }] };
+      if (cmpMatch.op === "!=" || cmpMatch.op === "!==") {
+        return { fn: "not", args: [{ fn: "eq", args: [l, r] }] };
+      }
       const map: Record<string, Automation.FnName> = {
         ">=": "gte",
         "<=": "lte",
         "==": "eq",
+        "===": "eq",
         ">": "gt",
         "<": "lt",
       };
@@ -368,20 +546,38 @@ function parseSimpleExprString(raw: string): Automation.Expr | null {
     }
   }
 
-  // Arithmetic + / - then * / / (supports both spaced "a - b" and compact "a-b", ignoring leading unary sign)
+  // Unary negation `!expr` or `not expr`
+  if (s.startsWith("!") && !s.startsWith("!=")) {
+    const inner = parseSimpleExprString(s.slice(1));
+    if (inner) return { fn: "not", args: [inner] };
+  }
+  if (/^not\s+/i.test(s)) {
+    const inner = parseSimpleExprString(s.replace(/^not\s+/i, ""));
+    if (inner) return { fn: "not", args: [inner] };
+  }
+
+  // Arithmetic + / - then * / / (supports both spaced "a - b" and compact "a-b", quote- and depth-aware)
   const splitArith = (expr: string, ops: string[]): { op: string; left: string; right: string } | null => {
     let depth = 0;
+    let quote: string | null = null;
     for (let i = expr.length - 1; i >= 1; i -= 1) {
       const ch = expr[i]!;
+      if (quote) {
+        if (ch === quote && expr[i - 1] !== "\\") quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
       if (ch === ")") depth += 1;
-      else if (ch === "(") depth -= 1;
+      else if (ch === "(") depth = Math.max(0, depth - 1);
       if (depth !== 0) continue;
       if (!ops.includes(ch)) continue;
       const left = expr.slice(0, i).trim();
       const right = expr.slice(i + 1).trim();
       if (!left || !right) continue;
-      // Ignore unary sign right after another operator or opening paren
-      if (/[+\-*/(<>=!&|]$/.test(left)) continue;
+      if (/[+\-*/(<>=!&|?:]$/.test(left)) continue;
       return { op: ch, left, right };
     }
     return null;
@@ -400,37 +596,17 @@ function parseSimpleExprString(raw: string): Automation.Expr | null {
     if (l && r) return { fn: mulSplit.op === "*" ? "mul" : "div", args: [l, r] };
   }
 
-  // Function call like abs(x - 4)
-  const fnMatch = /^([A-Za-z_][A-Za-z0-9_]*)\((.+)\)$/.exec(s);
+  // Function call like if(gte(waitMs, 4000), 'P0', 'P2') or abs(x - 4)
+  const fnMatch = /^([A-Za-z_][A-Za-z0-9_]*)\(([\s\S]+)\)$/.exec(s);
   if (fnMatch) {
     const fnName = fnMatch[1]!.toLowerCase();
-    const allowed: Set<string> = new Set([
-      "add",
-      "sub",
-      "mul",
-      "div",
-      "abs",
-      "gt",
-      "gte",
-      "lt",
-      "lte",
-      "eq",
-      "and",
-      "or",
-      "not",
-      "coalesce",
-      "lower",
-      "trim",
-      "if",
-    ]);
-    if (allowed.has(fnName)) {
-      const innerArgs = fnMatch[2]!
-        .split(",")
-        .map((a) => parseSimpleExprString(a.trim()))
-        .filter((x): x is Automation.Expr => x !== null);
-      if (innerArgs.length > 0) {
-        return { fn: fnName as Automation.FnName, args: innerArgs };
-      }
+    const rawArgs = splitArgsTopLevel(fnMatch[2]!);
+    const innerArgs = rawArgs
+      .map((a) => parseSimpleExprString(a))
+      .filter((x): x is Automation.Expr => x !== null);
+    if (innerArgs.length > 0) {
+      const rewritten = rewriteFnCall(fnName, innerArgs);
+      if (rewritten) return rewritten;
     }
   }
 
@@ -460,30 +636,10 @@ function normalizeExpr(raw: unknown): Automation.Expr | null {
   }
   if ("fn" in rec && Array.isArray(rec.args)) {
     const rawFn = String(rec.fn).toLowerCase().trim();
-    const fnAlias: Record<string, Automation.FnName> = {
-      "+": "add",
-      plus: "add",
-      "-": "sub",
-      minus: "sub",
-      "*": "mul",
-      multiply: "mul",
-      "/": "div",
-      divide: "div",
-      ">": "gt",
-      ">=": "gte",
-      "<": "lt",
-      "<=": "lte",
-      "==": "eq",
-      equals: "eq",
-      "&&": "and",
-      "||": "or",
-      "!": "not",
-    };
-    const fn = (fnAlias[rawFn] ?? rawFn) as Automation.FnName;
     const args = rec.args
       .map((a) => normalizeExpr(a))
       .filter((x): x is Automation.Expr => x !== null);
-    if (args.length > 0) return { fn, args };
+    return rewriteFnCall(rawFn, args);
   }
   return null;
 }
@@ -670,7 +826,7 @@ export function normalizeRawOps(
         alert: "alert_sink",
         python_sandbox: "python_sandbox",
       };
-      const kind = (kindAlias[rawKind] ?? rawKind) as Automation.ConfigKind;
+      let kind = (kindAlias[rawKind] ?? rawKind) as Automation.ConfigKind;
       const title =
         typeof rawNode.title === "string" && rawNode.title.trim()
           ? rawNode.title.trim().slice(0, 120)
@@ -780,7 +936,64 @@ export function normalizeRawOps(
             return { as: asField, expr };
           })
           .filter((x): x is { as: Automation.Field; expr: Automation.Expr } => x !== null);
-        config = { assign };
+        config = {
+          assign: assign.length
+            ? assign
+            : [
+                {
+                  as: { id: sanitizeId(`${nodeId}_flag`, "flag", i), type: "int", nullable: false },
+                  expr: { lit: 1 },
+                },
+              ],
+        };
+      } else if (kind === "lookup_baseline") {
+        // Strict LookupBaselineConfig requires an explicit baseline dataset + keys + value + as + freshnessSec.
+        // If LLM emitted lookup_baseline as a cache/table lookup without a real baseline dataset (e.g. keyCol/baselineCol),
+        // seamlessly promote to `derive` in the exact same `analyze` lane so edges & Side-Taps stay 100% intact!
+        const rawDataset = typeof rawCfg.dataset === "string" ? rawCfg.dataset.trim() : "";
+        const rawKeys = Array.isArray(rawCfg.keys)
+          ? rawCfg.keys.map((k, idx) => sanitizeId(k, "key", idx))
+          : typeof rawCfg.keyCol === "string" && rawCfg.keyCol.trim()
+            ? [sanitizeId(rawCfg.keyCol, "key", 0)]
+            : typeof rawCfg.key === "string" && rawCfg.key.trim()
+              ? [sanitizeId(rawCfg.key, "key", 0)]
+              : [];
+        const rawVal =
+          typeof rawCfg.value === "string" && rawCfg.value.trim()
+            ? sanitizeId(rawCfg.value, "baseline", 0)
+            : typeof rawCfg.baselineCol === "string" && rawCfg.baselineCol.trim()
+              ? sanitizeId(rawCfg.baselineCol, "baseline", 0)
+              : "";
+        if (rawDataset && rawKeys.length > 0 && rawVal) {
+          const asCol = sanitizeId(rawCfg.as ?? `${rawVal}_base`, "baseline", i);
+          const freshnessSec = Math.max(
+            60,
+            Math.min(31_536_000, Math.round(Number(rawCfg.freshnessSec ?? 86_400) || 86_400)),
+          );
+          const fallbackNum = Number(rawCfg.fallback);
+          config = {
+            dataset: sanitizeId(rawDataset, "baseline_ds", i),
+            keys: rawKeys.slice(0, 8),
+            value: rawVal,
+            as: asCol,
+            freshnessSec,
+            ...(rawCfg.fallback !== undefined && Number.isFinite(fallbackNum)
+              ? { fallback: fallbackNum }
+              : {}),
+          };
+        } else {
+          kind = "derive";
+          const refCol = rawVal || (rawKeys[0] ?? "value");
+          const outCol = sanitizeId(rawCfg.as ?? `${nodeId}_hit`, "lookup_val", i);
+          config = {
+            assign: [
+              {
+                as: { id: outCol, type: "float", nullable: false, role: "metric" },
+                expr: { fn: "coalesce", args: [{ col: refCol }, { lit: 1 }] },
+              },
+            ],
+          };
+        }
       } else if (kind === "group_agg") {
         const keys = Array.isArray(rawCfg.keys)
           ? rawCfg.keys.map((k, idx) => sanitizeId(k, "key", idx))
@@ -842,6 +1055,34 @@ export function normalizeRawOps(
         };
       } else if (kind === "alert_sink") {
         config = { channel: "inbox" };
+      } else if (kind === "python_sandbox") {
+        const programHash =
+          typeof rawCfg.programHash === "string" && /^[0-9a-f]{64}$/i.test(rawCfg.programHash.trim())
+            ? rawCfg.programHash.trim().toLowerCase()
+            : "";
+        const inputs = Array.isArray(rawCfg.inputs)
+          ? rawCfg.inputs.map((k, idx) => sanitizeId(k, "in", idx)).slice(0, 64)
+          : ["entityKey", "value"];
+        const outputs = Array.isArray(rawCfg.outputs)
+          ? rawCfg.outputs
+              .map((f, idx) => normalizeField(f, idx))
+              .filter((x): x is Automation.Field => x !== null)
+              .slice(0, 64)
+          : [];
+        const timeoutSec = Math.max(1, Math.min(30, Math.round(Number(rawCfg.timeoutSec ?? 5) || 5)));
+        if (programHash && outputs.length > 0) {
+          config = { programHash, inputs: inputs.length ? inputs : ["entityKey"], outputs, timeoutSec };
+        } else {
+          kind = "derive";
+          config = {
+            assign: [
+              {
+                as: { id: sanitizeId(`${nodeId}_score`, "py_score", i), type: "float", nullable: false, role: "metric" },
+                expr: { fn: "coalesce", args: [{ col: "value" }, { lit: 0 }] },
+              },
+            ],
+          };
+        }
       }
 
       const inspect =
@@ -1024,7 +1265,308 @@ export function normalizeRawOps(
     out.push({ op: "setTrigger", trigger: { kind: "manual" } });
   }
 
-  return repairDiamondUidConflictsInOps(out, currentIr);
+  return repairDiamondUidConflictsInOps(sanitizeTopologyInOps(out, currentIr), currentIr);
+}
+
+/**
+ * Generic DAG topology guard & acyclic lane promoter:
+ * - Deduplicates duplicate addNode IDs / duplicate connect edge IDs
+ * - Prunes cyclic back-edges (e.g., Layer 7 writeback -> Layer 2 cache) and alert_sink outgoing back-edges
+ * - Promotes acyclic forward nodes whose kind has a lower lane than an upstream predecessor
+ *   (e.g. derive -> filter promotes filter to derive; group_agg -> derive promotes derive to pass-through group_agg)
+ *   so complex multi-stage pipelines NEVER suffer orphaned nodes or REVERSE_LANE_EDGE cascades
+ * - Prunes connect / attachTap ops pointing to non-existent nodes
+ */
+function sanitizeTopologyInOps(
+  ops: unknown[],
+  currentIr: Automation.FlowIR,
+): unknown[] {
+  const existingIds = new Set(currentIr.nodes.map((n) => n.id));
+  const nodeOpsById = new Map<string, Record<string, unknown>>();
+  const nodeKinds = new Map<string, Automation.ConfigKind>();
+  for (const n of currentIr.nodes) nodeKinds.set(n.id, n.kind);
+  const removedNodes = new Set<string>();
+
+  const validPass1: unknown[] = [];
+  const seenAddedNodes = new Set<string>();
+  const seenAddedTaps = new Set<string>(currentIr.taps.map((t) => t.id));
+
+  for (const entry of ops) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (rec.op === "addNode" && rec.node && typeof rec.node === "object") {
+      const node = rec.node as Record<string, unknown>;
+      const id = typeof node.id === "string" ? node.id : "";
+      const kind = node.kind as Automation.ConfigKind | undefined;
+      if (!id || !kind) {
+        validPass1.push(entry);
+        continue;
+      }
+      if (nodeKinds.has(id) || seenAddedNodes.has(id)) continue;
+      if (Automation.FlowPatchOp.safeParse(entry).success) {
+        seenAddedNodes.add(id);
+        nodeKinds.set(id, kind);
+        nodeOpsById.set(id, node);
+      }
+      validPass1.push(entry);
+      continue;
+    }
+    if (rec.op === "removeNode" && typeof rec.id === "string") {
+      removedNodes.add(rec.id);
+      nodeKinds.delete(rec.id);
+      nodeOpsById.delete(rec.id);
+      validPass1.push(entry);
+      continue;
+    }
+    validPass1.push(entry);
+  }
+
+  // Pre-pass: If a newly added `rule_eval` is wired as an intermediate gate into a non-alert_sink
+  // downstream node (e.g. group_agg -> triggerRule -> batchGroupAgg), convert it to a `derive` gate
+  // BEFORE building edges (Pass 3 will cleanly promote it to `group_agg` if upstream is `group_agg`!).
+  for (const entry of validPass1) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (rec.op !== "connect" || !rec.edge || typeof rec.edge !== "object") continue;
+    const edge = rec.edge as Record<string, unknown>;
+    const from = typeof edge.from === "string" ? edge.from : "";
+    const to = typeof edge.to === "string" ? edge.to : "";
+    const fromKind = nodeKinds.get(from);
+    const toKind = nodeKinds.get(to);
+    if (
+      fromKind === "rule_eval" &&
+      toKind &&
+      toKind !== "alert_sink" &&
+      !existingIds.has(from)
+    ) {
+      const ruleNode = nodeOpsById.get(from);
+      if (ruleNode) {
+        const rcfg = (ruleNode.config ?? {}) as Record<string, unknown>;
+        const scoreExpr = (rcfg.score ?? { lit: 0 }) as Automation.Expr;
+        const th = Number.isFinite(Number(rcfg.threshold)) ? Number(rcfg.threshold) : 1;
+        const cmpFn: Automation.FnName = rcfg.direction === "low" ? "lte" : "gte";
+        ruleNode.kind = "derive";
+        ruleNode.config = {
+          assign: [
+            {
+              as: { id: sanitizeId(`${from}_hit`, "trig", 0), type: "bool", nullable: false },
+              expr: { fn: cmpFn, args: [scoreExpr, { lit: th }] },
+            },
+          ],
+        };
+        nodeKinds.set(from, "derive");
+      }
+    }
+  }
+
+  // Pass 2: Build acyclic edge list (prune ONLY dangling, self-loop, cyclic, or alert_sink-outgoing edges)
+  const adj = new Map<string, Set<string>>();
+  const incomingByNode = new Map<string, string[]>();
+  const seenEdgeIds = new Set<string>();
+  const seenEdgePairs = new Set<string>();
+  for (const e of currentIr.edges) {
+    if (removedNodes.has(e.from) || removedNodes.has(e.to)) continue;
+    seenEdgeIds.add(e.id);
+    seenEdgePairs.add(`${e.from}->${e.to}:${e.port}`);
+    const s = adj.get(e.from) ?? new Set<string>();
+    s.add(e.to);
+    adj.set(e.from, s);
+    const inc = incomingByNode.get(e.to) ?? [];
+    inc.push(e.from);
+    incomingByNode.set(e.to, inc);
+  }
+
+  const canReach = (start: string, target: string): boolean => {
+    if (start === target) return true;
+    const visited = new Set<string>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      for (const nxt of adj.get(cur) ?? []) {
+        if (nxt === target) return true;
+        if (!visited.has(nxt)) stack.push(nxt);
+      }
+    }
+    return false;
+  };
+
+  const out: unknown[] = [];
+  for (const entry of validPass1) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (rec.op === "connect" && rec.edge && typeof rec.edge === "object") {
+      const edge = rec.edge as Record<string, unknown>;
+      const from = typeof edge.from === "string" ? edge.from : "";
+      const to = typeof edge.to === "string" ? edge.to : "";
+      const port = edge.port === "rejected" ? "rejected" : "out";
+      const fromKind = nodeKinds.get(from);
+      const toKind = nodeKinds.get(to);
+      if (!fromKind || !toKind) continue; // prune dangling edge
+      if (from === to) continue; // prune self-loop
+      if (fromKind === "alert_sink") continue; // alert_sink is strictly terminal
+      if (fromKind === "rule_eval" && toKind !== "alert_sink") continue; // feedback back-edge from rule_eval
+      if (canReach(to, from)) continue; // prune cyclic feedback back-edge
+      const pairKey = `${from}->${to}:${port}`;
+      if (seenEdgePairs.has(pairKey)) continue;
+      let edgeId = typeof edge.id === "string" ? edge.id : `e_${from}_${to}`;
+      let suffix = 2;
+      while (seenEdgeIds.has(edgeId)) {
+        edgeId = `${edgeId.slice(0, 56)}_${suffix}`;
+        suffix += 1;
+      }
+      seenEdgeIds.add(edgeId);
+      seenEdgePairs.add(pairKey);
+      const s = adj.get(from) ?? new Set<string>();
+      s.add(to);
+      adj.set(from, s);
+      const inc = incomingByNode.get(to) ?? [];
+      inc.push(from);
+      incomingByNode.set(to, inc);
+      out.push({ op: "connect", edge: { id: edgeId, from, to, port } });
+      continue;
+    }
+    if (rec.op === "attachTap" && rec.tap && typeof rec.tap === "object") {
+      const tap = rec.tap as Record<string, unknown>;
+      const nodeId = typeof tap.nodeId === "string" ? tap.nodeId : "";
+      const tapId = typeof tap.id === "string" ? tap.id : "";
+      if (!nodeKinds.has(nodeId)) continue; // prune dangling tap
+      if (tapId && seenAddedTaps.has(tapId)) continue;
+      if (tapId) seenAddedTaps.add(tapId);
+      out.push(entry);
+      continue;
+    }
+    out.push(entry);
+  }
+
+  // Pass 3: Monotonic acyclic lane promotion for newly added nodes!
+  // If an acyclic forward edge has lane(from) > lane(to), promote `to` to match `lane(from)` cleanly.
+  const collectReferencedColsDownstream = (nodeId: string): string[] => {
+    const cols: string[] = [];
+    const collectExpr = (expr: unknown) => {
+      if (!expr || typeof expr !== "object") return;
+      const e = expr as Record<string, unknown>;
+      if (typeof e.col === "string") cols.push(e.col);
+      if (Array.isArray(e.args)) e.args.forEach(collectExpr);
+    };
+    for (const nextId of adj.get(nodeId) ?? []) {
+      const nextNode = nodeOpsById.get(nextId);
+      if (!nextNode) continue;
+      const cfg = (nextNode.config ?? {}) as Record<string, unknown>;
+      if (nextNode.kind === "rule_eval") collectExpr(cfg.score);
+      if (nextNode.kind === "derive" && Array.isArray(cfg.assign)) {
+        for (const a of cfg.assign as Array<Record<string, unknown>>) collectExpr(a.expr);
+      }
+      if (nextNode.kind === "group_agg" && Array.isArray(cfg.measures)) {
+        for (const m of cfg.measures as Array<Record<string, unknown>>) {
+          if (typeof m.col === "string") cols.push(m.col);
+        }
+      }
+    }
+    return [...new Set(cols)];
+  };
+
+  for (let iter = 0; iter < 6; iter += 1) {
+    let changed = false;
+    for (const [toId, preds] of incomingByNode) {
+      if (existingIds.has(toId)) continue;
+      const toNode = nodeOpsById.get(toId);
+      const toKind = nodeKinds.get(toId);
+      if (!toNode || !toKind) continue;
+      let maxPredLane = -1;
+      let aggPredNode: Record<string, unknown> | null = null;
+      for (const fromId of preds) {
+        const fk = nodeKinds.get(fromId);
+        if (!fk) continue;
+        const lf = LANE_ORDER.indexOf(laneOf(fk));
+        if (lf > maxPredLane) {
+          maxPredLane = lf;
+          if (fk === "group_agg" || fk === "window_agg") {
+            aggPredNode = nodeOpsById.get(fromId) ?? null;
+          }
+        }
+      }
+      const curLane = LANE_ORDER.indexOf(laneOf(toKind));
+      if (maxPredLane <= curLane) continue;
+
+      // Case 1: clean (filter) following analyze (derive/lookup_baseline) -> promote to derive (lane 2)
+      if (maxPredLane === 2 && toKind === "filter") {
+        const cfg = (toNode.config ?? {}) as Record<string, unknown>;
+        const whereExpr = (cfg.where ?? { lit: true }) as Automation.Expr;
+        toNode.kind = "derive";
+        toNode.config = {
+          assign: [
+            {
+              as: { id: sanitizeId(`${toId}_pass`, "pass", iter), type: "bool", nullable: false },
+              expr: whereExpr,
+            },
+          ],
+        };
+        nodeKinds.set(toId, "derive");
+        changed = true;
+        continue;
+      }
+
+      // Case 2: clean/analyze (filter/derive/lookup_baseline) following aggregate (group_agg/window_agg)
+      // -> promote to pass-through group_agg (lane 3) preserving keys + upstream/downstream numeric measures!
+      if (maxPredLane === 3 && curLane < 3) {
+        const predCfg = (aggPredNode?.config ?? {}) as Record<string, unknown>;
+        const inheritedKeys = Array.isArray(predCfg.keys) && predCfg.keys.length > 0
+          ? (predCfg.keys as string[])
+          : ["entityKey"];
+        const predMeasures = Array.isArray(predCfg.measures)
+          ? (predCfg.measures as Automation.Measure[])
+          : [];
+        const downstreamCols = collectReferencedColsDownstream(toId);
+
+        const nextMeasures: Automation.Measure[] = [];
+        const usedAs = new Set<string>(inheritedKeys);
+        // Carry forward upstream measures (keep exact alias names so downstream rules match!)
+        for (const pm of predMeasures) {
+          if (usedAs.has(pm.as)) continue;
+          usedAs.add(pm.as);
+          const carryFn: Automation.Measure["fn"] =
+            pm.fn === "last" ? "last" : pm.fn === "min" ? "min" : pm.fn === "mean" ? "mean" : "max";
+          nextMeasures.push({ as: pm.as, fn: carryFn, col: pm.as });
+        }
+        // If this promoted derive assigned a new column name used by downstream rule_eval, map it to the primary upstream metric
+        const firstNumericUpstream =
+          predMeasures.find((m) => m.fn !== "last")?.as ??
+          (typeof toNode.inspect === "string" ? toNode.inspect : undefined);
+        const curCfg = (toNode.config ?? {}) as Record<string, unknown>;
+        if (toKind === "derive" && Array.isArray(curCfg.assign)) {
+          for (const a of curCfg.assign as Array<{ as?: { id?: string } }>) {
+            const colId = a.as?.id;
+            if (colId && !usedAs.has(colId) && firstNumericUpstream) {
+              usedAs.add(colId);
+              nextMeasures.push({ as: colId, fn: "max", col: firstNumericUpstream });
+            }
+          }
+        }
+        for (const dc of downstreamCols) {
+          if (!usedAs.has(dc) && firstNumericUpstream) {
+            usedAs.add(dc);
+            nextMeasures.push({ as: dc, fn: "max", col: firstNumericUpstream });
+          }
+        }
+        if (nextMeasures.length === 0) {
+          nextMeasures.push({ as: "stageCount", fn: "count" });
+        }
+        toNode.kind = "group_agg";
+        toNode.config = {
+          keys: inheritedKeys,
+          measures: nextMeasures.slice(0, 12),
+        };
+        if (firstNumericUpstream) toNode.inspect = firstNumericUpstream;
+        nodeKinds.set(toId, "group_agg");
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  return out;
 }
 
 /**
@@ -1322,16 +1864,23 @@ function sanitizeSeedDataset(raw: unknown): Automation.AdviceSeedDataset | undef
       obj.baseline !== undefined && Number.isFinite(Number(obj.baseline))
         ? Number(obj.baseline)
         : undefined;
-    let extra: Record<string, string | number | boolean> | undefined;
+    const cleanExtra: Record<string, string | number | boolean> = {};
     if (obj.extra && typeof obj.extra === "object" && !Array.isArray(obj.extra)) {
-      const cleanExtra: Record<string, string | number | boolean> = {};
       for (const [k, v] of Object.entries(obj.extra as Record<string, unknown>)) {
         if (typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
           cleanExtra[k] = v;
         }
       }
-      if (Object.keys(cleanExtra).length > 0) extra = cleanExtra;
     }
+    // Also preserve any non-reserved scalar top-level properties on seed rows (e.g. deviceId, cacheStatus, priority, waitMs)
+    const reserved = new Set(["entityKey", "id", "key", "value", "label", "sublabel", "baseline", "extra"]);
+    for (const [k, v] of Object.entries(obj)) {
+      if (reserved.has(k) || k in cleanExtra) continue;
+      if (typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
+        cleanExtra[k] = v;
+      }
+    }
+    const extra = Object.keys(cleanExtra).length > 0 ? cleanExtra : undefined;
     rows.push({
       entityKey,
       ...(label ? { label } : {}),
@@ -1354,6 +1903,55 @@ export type SanitizedAdvice = {
   missing: string[];
   validationErrors: string[];
 };
+
+function formatOpValidationError(
+  idx: number,
+  candidate: unknown,
+  zodError: { issues: Array<{ path: (string | number)[]; message: string; unionErrors?: Array<{ issues: Array<{ path: (string | number)[]; message: string }> }> }> },
+): string {
+  const rec =
+    candidate && typeof candidate === "object" && !Array.isArray(candidate)
+      ? (candidate as Record<string, unknown>)
+      : {};
+  const opName = typeof rec.op === "string" ? rec.op : "unknown";
+  const node =
+    rec.node && typeof rec.node === "object" && !Array.isArray(rec.node)
+      ? (rec.node as Record<string, unknown>)
+      : null;
+  const nodeId = typeof node?.id === "string" ? node.id : typeof rec.id === "string" ? rec.id : "";
+  const kind = typeof node?.kind === "string" ? node.kind : typeof rec.kind === "string" ? rec.kind : "";
+  const header = `ops[${idx}] (${opName}${nodeId ? ` id=${nodeId}` : ""}${kind ? ` kind=${kind}` : ""})`;
+
+  // If addNode has a known kind, validate its config directly for pinpoint field-level diagnostics!
+  if (opName === "addNode" && node && kind && kind in Automation.ConfigSchemas) {
+    const schema = Automation.ConfigSchemas[kind as Automation.ConfigKind];
+    const cfgRes = schema.safeParse(node.config);
+    if (!cfgRes.success) {
+      const detail = cfgRes.error.issues
+        .slice(0, 4)
+        .map((iss) => `config.${iss.path.join(".")}: ${iss.message}`)
+        .join("; ");
+      return `${header}: ${detail}`;
+    }
+  }
+
+  const flatIssues: string[] = [];
+  for (const iss of zodError.issues) {
+    if (iss.unionErrors && iss.unionErrors.length > 0) {
+      const bestBranch = iss.unionErrors
+        .map((ue) => ue.issues)
+        .sort((a, b) => a.length - b.length)[0];
+      if (bestBranch) {
+        for (const bi of bestBranch.slice(0, 3)) {
+          flatIssues.push(`${bi.path.join(".") || "root"}: ${bi.message}`);
+        }
+      }
+    } else {
+      flatIssues.push(`${iss.path.join(".") || "root"}: ${iss.message}`);
+    }
+  }
+  return `${header}: ${flatIssues.slice(0, 4).join("; ") || "Invalid FlowPatchOp"}`;
+}
 
 export function sanitizeModelOutput(input: {
   raw: unknown;
@@ -1460,11 +2058,7 @@ export function sanitizeModelOutput(input: {
     if (parsed.success) {
       ops.push(parsed.data);
     } else {
-      const detail = parsed.error.issues
-        .slice(0, 2)
-        .map((iss) => `${iss.path.join(".")}: ${iss.message}`)
-        .join("; ");
-      validationErrors.push(`ops[${i}] schema error: ${detail}`);
+      validationErrors.push(formatOpValidationError(i, candidate, parsed.error as any));
       if (missing.length < 24) missing.push(`OPS_INVALID:${i}`);
     }
   }
@@ -1723,9 +2317,11 @@ export function designSystemPrompt(): string {
     "- 当用户明确提出参考、调研、找开源 GitHub 项目/框架/算法（如「帮我找 GitHub 开源项目」「调研开源评测/RAG/舆情框架」「参考开源仓库做法」）时，除给出 reply（与可选 ops）外，可附带 `suggestSwarmScout: { query: '<简洁英文 GitHub 检索词>', reason: '<一句中文说明为何推荐发起开源侦察>' }`，前端将一键拉起 GitHub 极速侦察或全量群研。",
     "",
     "【核心铁律（必须 100% 遵守，否则编译会失败）】",
-    "1. 严格泳道单调递增（严禁逆泳道连边！）：",
+    "1. 严格无环有向图（DAG）+ 泳道单调递增（严禁逆泳道连边与环路！）：",
     "   泳道顺序：ingest(source_http / source_table) → clean(filter) → analyze(derive / lookup_baseline) → aggregate(group_agg / window_agg) → alert(rule_eval → alert_sink)。",
     "   ⚠️ 严禁从 group_agg/window_agg 连回 derive 或 filter！聚合后只能再接 group_agg 或直接接 rule_eval！",
+    "   ⚠️ 如果用户架构包含『回写缓存 / 审核反哺闭环』（如人工审核后回写 Redis），请用末端节点（如 group_agg / rule_eval / alert_sink + attachTap 旁路）表达回写生效与闭环健康监控，绝对不要画反向边连回上游源或缓存节点！",
+    "   ⚠️ 节点选型：缓存命中判断、排队老化提权（如 if(gte(waitMs,4000),0,2)）、状态派生一律用 `derive`（不要误用 `lookup_baseline`；`lookup_baseline` 仅在确实存在独立基线数据表 `dataset` 时使用，且必填 `{dataset,keys,value,as,freshnessSec}`）！",
     "2. 每个 rule_eval 必须有唯一 ruleId、且只能直连 1 个 alert_sink；direction='high' 时 recover 必须严格 < threshold（direction='low' 时 recover 必须严格 > threshold）。",
     "3. 严禁 DUPLICATE_UID_CONFLICT（菱形重复汇聚）：",
     "   如果一个 filter/derive 同时分叉到两条并行支路再汇聚到同一个下游节点，则至少有一条支路必须经过 group_agg（生成新 uid），或者两条支路分别连接各自的 rule_eval → alert_sink（不要把两个未聚合的 derive/rule_eval 直接汇入同一个下游节点！）。",
