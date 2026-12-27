@@ -95,8 +95,8 @@ function resolveAsset(a: VaultAsset, type: VaultType): Bound {
  * 一次操作从按下到松手只在结束时走一次 onDone 提交。键盘调节在 keyup / blur 结束，
  * dirty 标记保证松手后的 blur 不会重复写。
  */
-function Tune({ label, value, min, max, step, unit, hint, disabled, onLive, onDone, onStart }: {
-  label: string; value: number; min: number; max: number; step: number; unit?: string; hint?: string; disabled?: boolean;
+function Tune({ label, value, min, max, step, unit, hint, disabled, tourId, onLive, onDone, onStart }: {
+  label: string; value: number; min: number; max: number; step: number; unit?: string; hint?: string; disabled?: boolean; tourId?: string;
   onLive: (v: number) => void; onDone: () => void; onStart?: () => void;
 }) {
   const dirty = useRef(false);
@@ -104,7 +104,7 @@ function Tune({ label, value, min, max, step, unit, hint, disabled, onLive, onDo
   const done = () => { if (!dirty.current) return; dirty.current = false; onDone(); };
   return <label className="lv-tune">
     <span>{label}<b>{Math.round(value * 100) / 100}{unit}</b>{hint && <em>{hint}</em>}</span>
-    <input type="range" min={min} max={max} step={step} value={Math.min(max, Math.max(min, value))} disabled={disabled}
+    <input type="range" data-tour-tune={tourId} min={min} max={max} step={step} value={Math.min(max, Math.max(min, value))} disabled={disabled}
       onPointerDown={begin} onKeyDown={begin}
       onChange={e => { begin(); dirty.current = true; onLive(+e.target.value); }}
       onPointerUp={done} onPointerCancel={done} onKeyUp={done} onBlur={done} />
@@ -239,7 +239,11 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
   useEffect(() => { void adapter.works().then(ws => {
     setWorks(ws);
     let saved: { workId?: string; sceneId?: string } = {}; try { saved = JSON.parse(localStorage.getItem(`creative-video:${snapshot.world.id}`) ?? '{}'); } catch { /* 没存过 */ }
-    setWorkId(ws.some(w => w.id === saved.workId) ? saved.workId! : ws[0]?.id ?? ''); if (saved.sceneId) setSceneId(saved.sceneId);
+    const pickedWork = ws.find(w => w.id === saved.workId) ?? ws[0];
+    setWorkId(pickedWork?.id ?? '');
+    const savedValid = saved.sceneId && pickedWork?.chapters?.some(c => c.scenes.some(x => x.id === saved.sceneId)) ? saved.sceneId : '';
+    const firstScene = pickedWork?.chapters?.[0]?.scenes?.[0]?.id ?? '';
+    if (savedValid || firstScene) setSceneId(savedValid || firstScene);
   }, e => setErr(e.message)); }, [adapter, snapshot.world.id]);
   useEffect(() => { if (!workId) return; void adapter.work(workId).then(w => { setWork(w); setSceneId(s => w.chapters.some(c => c.scenes.some(x => x.id === s)) ? s : w.chapters[0]?.scenes[0]?.id ?? ''); }, e => setErr(e.message)); }, [adapter, workId]);
   useEffect(() => { if (workId && sceneId) localStorage.setItem(`creative-video:${snapshot.world.id}`, JSON.stringify({ workId, sceneId })); }, [workId, sceneId, snapshot.world.id]);
@@ -368,8 +372,8 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
     model3d: [...new Set((wb?.prims ?? []).map(p => p.vaultModelId).filter(Boolean) as string[])],
   }), [shot?.id, shot?.cast, shot?.camera.vaultCameraId, wb?.version, wb?.prims]); // eslint-disable-line react-hooks/exhaustive-deps
   const { lists, bound, catalog, refresh: refreshBinds } = useVaultBindings(adapter, bindIds);
-  // 50：人物动作下拉的区分后缀（引擎 + 时长 / 段数）
-  const motionTags = useMotionTags(adapter, lists.motion ?? []);
+  // 50：人物动作下拉的区分后缀（引擎 + 时长 / 段数）；抽屉收起时不抢占首屏 HTTP/1.1 连接池
+  const motionTags = useMotionTags(adapter, !embedded || drawer === 'inspector' ? (lists.motion ?? []) : []);
   // 45：本次出片参考图（只在已保存镜头上取；提议镜头与拖动中不发 GET）
   const takeRefs = useTakeRefs(adapter, shot && !isGhost(shot.id) ? shot.id : null);
   // 切镜或切地点：清掉失效的家具选中态；重开镜头时重新核对绑定状态（回收站里恢复的资产能再次生效）
@@ -674,7 +678,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           {blenderScene && <span className="lv-blender-tag" title={`低模预览 · 原文件全精度（${blenderScene.sourcePolyCount.toLocaleString()} 面 / 代理 ${Math.round(blenderScene.previewBytes / 1024)} KB）`}>Blender v{blenderScene.version}</span>}
           {embedded && <>
             <button className="rh-btn lv-pill" aria-pressed={drawer === 'script'} onClick={() => setDrawer(d => d === 'script' ? null : 'script')}>剧本</button>
-            <button className="rh-btn lv-pill" aria-pressed={drawer === 'inspector'} onClick={() => setDrawer(d => d === 'inspector' ? null : 'inspector')}>精调参数{props2.length > 0 ? ` (${props2.length})` : ''}</button>
+            <button className="rh-btn lv-pill" data-tour-action="crtv-inspector" aria-pressed={drawer === 'inspector'} onClick={() => setDrawer(d => d === 'inspector' ? null : 'inspector')}>精调参数{props2.length > 0 ? ` (${props2.length})` : ''}</button>
           </>}
           <div className="lv-more" ref={moreRef}>
             <button className="rh-btn" aria-label="更多操作" aria-expanded={moreOpen} onClick={() => setMoreOpen(v => !v)}>⋯</button>
@@ -721,7 +725,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
           onRevise={text => ghostProp.runId ? adapter.sayAssistant(ghostProp.runId, text, { proposalId: ghostProp.id }).then(() => undefined) : Promise.reject(Error('这条提议不是在导演对话里交的。'))} />}
         {ghostProp && mate && <p className="lv-mate">同一轮导演还交了《{mate.title}》，一起画在上面；两条分开接受。<button className="cw-link" onClick={() => setGhostId(mate.id)}>切到那条</button></p>}
         <ol className="lv-shots" aria-label="镜头">
-          {allShots.map(s => <li key={s.id} data-id={s.id} data-sel={s.id === sel || undefined} data-ghost={isGhost(s.id) || undefined} data-hi={hiIds.has(s.id) || undefined} data-ai={aiIds.has(s.id) || undefined}>
+          {allShots.map(s => <li key={s.id} data-id={s.id} data-tour-shot={s.n} data-sel={s.id === sel || undefined} data-ghost={isGhost(s.id) || undefined} data-hi={hiIds.has(s.id) || undefined} data-ai={aiIds.has(s.id) || undefined}>
             <button onClick={() => { setSel(s.id); setTab('shot'); }}>
               {(() => { const pick = takes.find(t => t.id === s.selectedTakeId), poster = pick?.posterUrl ?? s.preview?.posterUrl; return poster ? <img src={fileUrl(poster)} alt="" /> : <span className="lv-noposter">{isGhost(s.id) ? '提议' : '未录预演'}</span>; })()}
               {(() => { const mine = takes.filter(t => t.shotId === s.id), busy = mine.find(t => t.state === 'queued' || t.state === 'generating'); const ok = mine.filter(t => t.state === 'saved').length; return mine.length ? <em className="lv-takebadge" data-busy={busy || undefined} data-fail={!busy && !ok || undefined}>{busy ? (busy.state === 'queued' ? '排队' : '出片中') : s.selectedTakeId ? '已选片' : ok ? `${ok} 条片` : '没出成'}</em> : null; })()}
@@ -808,9 +812,9 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
               {(() => {
                 const yawDeg = Math.round((((Math.atan2(cam.target[0] - cam.eye[0], -(cam.target[2] - cam.eye[2])) * 180) / Math.PI) + 360) % 360);
                 const lookLocked = Boolean(followId && followMode === 'look');
-                return <Tune label="左右朝向" value={yawDeg} min={0} max={359} step={1} unit="°" hint={lookLocked ? '盯人中' : '左← →右'} disabled={lock || lookLocked} onLive={camYaw} onDone={commit} />;
+                return <Tune label="左右朝向" tourId="cam-yaw" value={yawDeg} min={0} max={359} step={1} unit="°" hint={lookLocked ? '盯人中' : '左← →右'} disabled={lock || lookLocked} onLive={camYaw} onDone={commit} />;
               })()}
-              <Tune label="视场角" value={cam.fov} min={20} max={75} step={1} unit="°" hint={lensHint(cam.fov)} disabled={lock} onLive={camFov} onDone={commit} />
+              <Tune label="视场角" tourId="cam-fov" value={cam.fov} min={20} max={75} step={1} unit="°" hint={lensHint(cam.fov)} disabled={lock} onLive={camFov} onDone={commit} />
               <label className="lv-inline"><span>运镜</span><select className="lv-inline-sel" value={camId} disabled={lock} onChange={e => setCam(e.target.value)}>
                 <option value="">默认（起止机位）</option>
                 {(lists.camera ?? []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
@@ -863,7 +867,7 @@ export default function LiveVideo({ adapter, snapshot, onFace, dock, embedded, c
                     <button className="cw-link" title="在走位路径里加一个可拖拽拐点" disabled={lock} onClick={e => { e.stopPropagation(); addWaypoint(); }}>+ 拐点{c.waypoints?.length ? `(${c.waypoints.length})` : ''}</button>
                     {(c.to || c.waypoints?.length) && <button className="cw-link" disabled={lock} onClick={e => { e.stopPropagation(); castOp(shot.cast.map(x => x.entityId === c.entityId ? { ...x, to: null, waypoints: null, pose: 'stand' as const } : x), false); }}>去走位</button>}
                     <button className="cw-link" disabled={lock} onClick={e => { e.stopPropagation(); removeCast(c.entityId); }}>移出</button></div>
-                  <Tune label="朝向" value={c.facing} min={0} max={359} step={1} unit="°" disabled={lock} onLive={v => castFacing(c.entityId, v)} onDone={commit} />
+                  <Tune label="朝向" tourId="cast-facing" value={c.facing} min={0} max={359} step={1} unit="°" disabled={lock} onLive={v => castFacing(c.entityId, v)} onDone={commit} />
                   <div className="lv-poses">
                     <button className="cw-link" title="左转 45°" disabled={lock} onClick={() => { castFacing(c.entityId, (c.facing + 315) % 360); commit(); }}>↺</button>
                     <button className="cw-link" title="右转 45°" disabled={lock} onClick={() => { castFacing(c.entityId, (c.facing + 45) % 360); commit(); }}>↻</button>

@@ -51,8 +51,9 @@ demos/*.mp4
 experiments/
 **/__pycache__/
 
-# 宣传片/导览渲染成片与大体积素材缓存
+# 60fps Walkthrough & Promo 导出成品与 Remotion 临时媒体/依赖（不进版本库）
 out/
+tooling/tour/promo-remotion/node_modules/
 tooling/tour/promo-remotion/public/clips/
 tooling/tour/promo-remotion/public/audio/
 tooling/tour/promo-remotion/public/showdown/

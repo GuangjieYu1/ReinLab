@@ -1,0 +1,375 @@
+{
+  "accountId": "e301c349-5854-4f83-b307-7b578bcfe779",
+  "username": "JakeMiler",
+  "rschProposal": "50600bf4-328f-435f-ac89-598baecf8e08",
+  "rschAtpco": "d8eda38c-b30b-579b-889e-c2414827caca",
+  "currFeatured": "e91910ff-c0a0-5d24-afb3-68793b302963",
+  "featuredCurrKey": "currSumerian",
+  "currAtpco": "ec657ff6-e80a-542b-b1f5-0cd28bbce1f3",
+  "currMathStat": "b5c81f5c-0dea-54ce-854a-a813dc892b0d",
+  "currSumerian": "e91910ff-c0a0-5d24-afb3-68793b302963",
+  "currQuant": "929468b3-c9ed-5679-a6dd-aedda446bc1a",
+  "currMacro": "6dab4cc1-c1a8-5294-a057-743b3e858a9d",
+  "currBio": "774cdee9-3aea-5f1b-915b-4e29800bc4e4",
+  "crtvMuseum": "34dfb53f-e4b0-5f07-bcb3-942390f93fcd",
+  "explDalian": "75128f56-2750-5ee4-8f5d-22082a58c949",
+  "engrTourism": "d3ce0b07-aed2-5c3f-8dbe-8b52cbc3c3dc",
+  "engrProjectId": "eng2_d2fecb68",
+  "currCourses": [
+    {
+      "key": "currSumerian",
+      "dossierId": "e91910ff-c0a0-5d24-afb3-68793b302963",
+      "title": "古苏美尔语",
+      "subject": "古苏美尔语",
+      "materials": 12,
+      "syllabi": 8,
+      "nodes": 5,
+      "exams": 1,
+      "anatomies": 1,
+      "games": 1
+    },
+    {
+      "key": "currMathStat",
+      "dossierId": "b5c81f5c-0dea-54ce-854a-a813dc892b0d",
+      "title": "数理统计与概率论",
+      "subject": "数理统计与概率论",
+      "materials": 20,
+      "syllabi": 7,
+      "nodes": 5,
+      "exams": 1,
+      "anatomies": 0,
+      "games": 1
+    },
+    {
+      "key": "currAtpco",
+      "dossierId": "ec657ff6-e80a-542b-b1f5-0cd28bbce1f3",
+      "title": "ATPCO运价发布学习",
+      "subject": "ATPCO 国际运价与规则引擎",
+      "materials": 23,
+      "syllabi": 5,
+      "nodes": 6,
+      "exams": 0,
+      "anatomies": 0,
+      "games": 0
+    },
+    {
+      "key": "currQuant",
+      "dossierId": "929468b3-c9ed-5679-a6dd-aedda446bc1a",
+      "title": "量化交易学习",
+      "subject": "经济金融",
+      "materials": 28,
+      "syllabi": 3,
+      "nodes": 6,
+      "exams": 0,
+      "anatomies": 1,
+      "games": 0
+    },
+    {
+      "key": "currMacro",
+      "dossierId": "6dab4cc1-c1a8-5294-a057-743b3e858a9d",
+      "title": "宏观经济学与货币政策传导",
+      "subject": "宏观经济学与货币政策传导",
+      "materials": 1,
+      "syllabi": 0,
+      "nodes": 6,
+      "exams": 0,
+      "anatomies": 1,
+      "games": 1
+    },
+    {
+      "key": "currBio",
+      "dossierId": "774cdee9-3aea-5f1b-915b-4e29800bc4e4",
+      "title": "分子细胞生物学与基因调控",
+      "subject": "分子细胞生物学与基因调控",
+      "materials": 1,
+      "syllabi": 0,
+      "nodes": 6,
+      "exams": 0,
+      "anatomies": 1,
+      "games": 1
+    }
+  ],
+  "crtvShots": {
+    "shot6": {
+      "n": 6,
+      "id": "662185d8-f08c-44ff-8f2e-a5cf6f343c2d",
+      "label": "镜 06",
+      "placeId": "37d3f9ff-6e71-4dbb-b577-24e513e2e765",
+      "placeName": "中华海洋文明与天文展厅",
+      "durationSec": 10,
+      "actors": [
+        {
+          "entityId": "790d7e57-7a7a-49e0-8798-681f132a8a1c",
+          "name": "林汐",
+          "pose": "walk",
+          "facing": 180,
+          "at": [
+            6.6,
+            0,
+            5
+          ],
+          "to": [
+            -2.8,
+            0,
+            5.85
+          ],
+          "waypointsCount": 3
+        }
+      ],
+      "followMode": "chase"
+    },
+    "shot8": {
+      "n": 8,
+      "id": "149fd665-9d97-4809-bab4-0d67fccede79",
+      "label": "镜 08",
+      "placeId": "7e38f266-95d5-44be-891f-5e422347500f",
+      "placeName": "发现之旅展厅",
+      "durationSec": 7,
+      "actors": [
+        {
+          "entityId": "790d7e57-7a7a-49e0-8798-681f132a8a1c",
+          "name": "林汐",
+          "pose": "walk",
+          "facing": 96,
+          "at": [
+            -1.43,
+            0,
+            -2.8
+          ],
+          "to": [
+            8.74,
+            0,
+            -1.76
+          ],
+          "waypointsCount": 0
+        }
+      ],
+      "followMode": "look"
+    }
+  },
+  "vaultHighlights": {
+    "motion": [
+      {
+        "id": "9ce0b3e1-ccf1-4ea7-b50d-f3df1631c143",
+        "name": "林汐·展厅漫步仰望",
+        "source": "user"
+      },
+      {
+        "id": "2efd10bd-c026-4785-aa88-36a81427eb83",
+        "name": "C1 蓝西装礼帽男子 · 冷峻三段凝视",
+        "source": "decomposition"
+      },
+      {
+        "id": "5b6e0ff0-3a2a-4bcf-90dd-0d2b0ac577d2",
+        "name": "C4 街边对话男学生（背影） · 目送后插兜离去",
+        "source": "decomposition"
+      },
+      {
+        "id": "860a05cf-3292-4838-bc13-94080546b693",
+        "name": "C2 川上富江 · 搭肩话别后驻足",
+        "source": "decomposition"
+      },
+      {
+        "id": "b6d2d781-f768-462e-b73d-e71eb218e57c",
+        "name": "C3 被搭肩的男学生 · 受搭肩垂立",
+        "source": "decomposition"
+      },
+      {
+        "id": "a791a9ed-475e-4420-a46d-eaaca184c8fd",
+        "name": "C1 双马尾女生 · 双马尾女生日常互动",
+        "source": "decomposition"
+      }
+    ],
+    "performance": [
+      {
+        "id": "d17467fd-722f-4f68-a9ea-77a8168f36ef",
+        "name": "西装男子凝视转场复切",
+        "source": "decomposition"
+      },
+      {
+        "id": "63c1e5e0-c7fd-4774-84cc-6f2a9ebd42f7",
+        "name": "雨夜街市偶遇富江·书写姓名",
+        "source": "decomposition"
+      },
+      {
+        "id": "628aec47-73d6-45f3-a24f-f4bd886a3350",
+        "name": "雨夜偶遇·富江搭话",
+        "source": "decomposition"
+      },
+      {
+        "id": "2611f534-d868-4357-b72b-ebd350b44e07",
+        "name": "第一次相遇与冰美式",
+        "source": "decomposition"
+      },
+      {
+        "id": "a8850032-f39b-46a9-892e-af131588b7aa",
+        "name": "登龙起飞连续表演",
+        "source": "decomposition"
+      }
+    ],
+    "camera": [
+      {
+        "id": "0486ceb9-2bf7-457e-ae98-e019d41d7b3c",
+        "name": "镜头 1 · 水上科幻拱门通道",
+        "source": "decomposition"
+      },
+      {
+        "id": "2dff8217-c8fe-4fa6-801e-71db3137c5b9",
+        "name": "镜头 2 · 水上科幻拱门通道",
+        "source": "decomposition"
+      },
+      {
+        "id": "127c7cef-901c-4913-baa7-004d4bce261a",
+        "name": "镜头 4 · 图书馆藏书通道",
+        "source": "decomposition"
+      },
+      {
+        "id": "599a7547-be6c-4779-8ff5-50b79365b4fd",
+        "name": "镜头 2 · 夜间郊野草坪",
+        "source": "decomposition"
+      },
+      {
+        "id": "f6e9a1f6-e941-4d10-b720-72ecaaa629cf",
+        "name": "镜头 1 · 郊外开阔草坪",
+        "source": "decomposition"
+      },
+      {
+        "id": "7ef88295-22ef-4d09-b8a5-c78ddc100bb1",
+        "name": "镜头 3 · 郊外开阔草坪",
+        "source": "decomposition"
+      }
+    ],
+    "character": [
+      {
+        "id": "ed94a4f3-e01e-44a7-a43d-7d4c29ee04b7",
+        "name": "蓝西装礼帽男子",
+        "source": "decomposition"
+      },
+      {
+        "id": "c5a874cf-fdfd-4cca-a8d8-ed42a85affdb",
+        "name": "川上富江",
+        "source": "decomposition"
+      },
+      {
+        "id": "ca5f896a-ffb4-4dca-84a6-cf36fd52207c",
+        "name": "被搭肩的男学生",
+        "source": "decomposition"
+      },
+      {
+        "id": "47dda2f9-7146-4535-bedb-497e88d89f38",
+        "name": "双马尾女生",
+        "source": "decomposition"
+      },
+      {
+        "id": "fc7dd5e3-447c-47f3-b6b3-a5572b160a9e",
+        "name": "戴眼镜男生",
+        "source": "decomposition"
+      },
+      {
+        "id": "936f6752-1d65-48f1-a900-a1b8b6c77086",
+        "name": "披斗篷的年轻龙骑士",
+        "source": "decomposition"
+      }
+    ],
+    "scene": [
+      {
+        "id": "3044a5fd-90d0-4f01-b2a0-8bee6a2e1c3e",
+        "name": "水上科幻拱门通道",
+        "source": "decomposition"
+      },
+      {
+        "id": "1a396871-01f0-4aa2-a45a-0e3a826def0d",
+        "name": "郊外开阔草坪",
+        "source": "decomposition"
+      },
+      {
+        "id": "eb5bed40-fee3-40e7-8930-6115d4c4b852",
+        "name": "庄园开阔草坪",
+        "source": "decomposition"
+      },
+      {
+        "id": "95021d79-4804-4826-a845-ea7fe18f2c9b",
+        "name": "夜间郊野草坪",
+        "source": "decomposition"
+      },
+      {
+        "id": "b52a45fd-6b6f-46db-9e2a-8e8fc200c780",
+        "name": "图书馆藏书通道",
+        "source": "decomposition"
+      },
+      {
+        "id": "8768fefc-e85e-4879-9b9d-28aec35c121b",
+        "name": "暗调近景人物空间",
+        "source": "decomposition"
+      }
+    ],
+    "model3d": [
+      {
+        "id": "140b7b2a-a1b6-4be3-b05f-d28782623a4c",
+        "name": "Painted Wooden Stool",
+        "source": "polyhaven"
+      }
+    ]
+  },
+  "currSumerianSwarmId": "e555b2c4-9c30-50da-9fd6-991ba6b40cbd",
+  "currSumerianSwarmRunId": "c6a2e9ba-f2c0-5df8-9999-f87dae5c2ad3",
+  "currSumerianCurated": {
+    "perspectives": 3,
+    "syllabi": 8,
+    "keptBooks": 4,
+    "keptPdfs": 2,
+    "keptVideos": 3,
+    "keptGithub": 1,
+    "keptCorpus": 4,
+    "whiteboards": 3,
+    "anatomyTitle": "动词对齐换边机",
+    "gameTitle": "泥板转写解码工坊",
+    "examId": "Emx7ubv43",
+    "examQuestions": 3,
+    "learnerProfilePopulated": true
+  },
+  "crtvVaultCurated": {
+    "keptAssetsCount": 48,
+    "keptDecompsCount": 4,
+    "prunedAssetsTotal": 29,
+    "prunedDecompsTotal": 6,
+    "countsByType": {
+      "camera": 15,
+      "character": 6,
+      "model3d": 1,
+      "motion": 8,
+      "performance": 5,
+      "scene": 13
+    },
+    "featuredMotionId": "9ce0b3e1-ccf1-4ea7-b50d-f3df1631c143",
+    "featuredPerformanceId": "d17467fd-722f-4f68-a9ea-77a8168f36ef",
+    "featuredCharacterId": "ed94a4f3-e01e-44a7-a43d-7d4c29ee04b7",
+    "featuredSceneId": "3044a5fd-90d0-4f01-b2a0-8bee6a2e1c3e",
+    "featuredCameraId": "2dff8217-c8fe-4fa6-801e-71db3137c5b9",
+    "featuredModel3dId": "140b7b2a-a1b6-4be3-b05f-d28782623a4c"
+  },
+  "explStop0Id": "b5d3c512-0ff2-4372-9722-c6fbe8aa54f2",
+  "explReviewStaged": {
+    "photoCount": 8,
+    "eventCountOnDay": 3,
+    "travelogueRevision": 1,
+    "photoIds": [
+      "b0f3dabf-be32-5b3d-8e28-4db8f79e7d81",
+      "3567c246-1633-5ac0-bfef-91c09437b21b",
+      "1a848701-80e4-5b9e-bba3-8741920be60e",
+      "3152acd7-4b48-5af0-a235-c819a03ce17f",
+      "78affc24-9e3a-5d0e-a93f-6a281fe392fe",
+      "723611f5-f86e-5a5f-814f-8cacbe278410",
+      "23ce25e6-b7be-5017-857e-32cdeac31a53",
+      "688bedc1-af8b-53fd-b1c2-9641ffa1a05f"
+    ]
+  },
+  "engrChangeId": "CHG-013",
+  "engrChangeTitle": "商品发布页右侧出界修复",
+  "engrTaskId": "TSK-231",
+  "engrVerifyCardId": "TC-TOUR-01",
+  "engrVerifyCardTitle": "进入商品发布页与加价规则编辑矩阵核验零右侧出界与交互控件",
+  "engrVerifySurfaceId": "admin",
+  "engrVerifyTargetRoute": "/pages/product/publish",
+  "engrVerifyEditRoute": "/pages/product/markup"
+}

@@ -285,6 +285,7 @@ export default function LiveCurriculum({
       <button
         type="button"
         className="curr-frame-link"
+        data-tour-action="curr-open-research"
         onClick={() => openResearch()}
         title="站内切到研究台"
       >
@@ -349,6 +350,7 @@ export default function LiveCurriculum({
                 <button
                   key={m.id}
                   type="button"
+                  data-tour-tab={`curr-${m.id}`}
                   aria-pressed={ui.step === m.step}
                   disabled={!unlocked}
                   title={unlocked ? `0${m.step} ${m.label}` : `0${m.step} ${m.label}（未解锁）`}

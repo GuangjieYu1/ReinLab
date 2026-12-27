@@ -252,6 +252,7 @@ function LiveResearchCaseStudio({
           <button
             key={t.id}
             type="button"
+            data-tour-tab={`rsch-${t.id}`}
             aria-pressed={face === t.id}
             onClick={() => switchFace(t.id)}
           >
@@ -313,6 +314,7 @@ function LiveResearchCaseStudio({
                     key={r.id}
                     type="button"
                     className="rc-run-pill"
+                    data-tour-action="rsch-run-pill"
                     aria-current={isSel || undefined}
                     onClick={() => setSelectedRun({ runId: r.id, dossierId: r.dossierId })}
                     title={r.question}

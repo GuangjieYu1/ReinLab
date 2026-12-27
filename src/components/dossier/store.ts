@@ -15,14 +15,14 @@ export const dossiers = (): DossierAdapter =>
 
 /** 某个台的档案列表。via='user' 只在用户主动打开 / 搜索时传（服务端记一条轻量操作），自动刷新不传。 */
 export function useBenchDossiers(bench: BenchId | null, opts: { q?: string; view?: 'active' | 'archived' } = {}) {
-  useTourState();
+  const tour = useTourState();
   const tourDemo = isTourDemoMode();
   const [items, setItems] = useState<DossierSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback((via?: 'user') => {
     if (!bench) return Promise.resolve();
     return dossiers().list(bench, { ...opts, via }).then(v => { setItems(v); setError(null); }, (e: Error) => setError(e.message));
-  }, [bench, opts.q, opts.view, tourDemo]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [bench, opts.q, opts.view, tourDemo, tour.loginUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!bench) return;
     void load('user');

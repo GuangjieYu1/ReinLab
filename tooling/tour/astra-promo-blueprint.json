@@ -1,0 +1,2938 @@
+{
+  "meta": {
+    "director": "gpt-6.3-astra (high)",
+    "project": "ReinLab LLC · Analysis OS — 3-Tier × 3-Language Promo Suite",
+    "bpm": 112,
+    "beatSec": 0.535714,
+    "barSec": 2.142857,
+    "fps": 60,
+    "resolution": {
+      "width": 1920,
+      "height": 1080
+    },
+    "brandTokens": {
+      "paper": "#F4F3EF",
+      "obsidian": "#080808",
+      "ink": "#141213",
+      "orange": "#FF6A00",
+      "gridHairline": "rgba(20,18,19,0.12)"
+    },
+    "voiceArchetypes": {
+      "zh": "zh-CN-XiaoyiNeural (Red Queen Studio Broadcast)",
+      "en": "en-US-EmmaMultilingualNeural + en-US-AriaNeural Act 08 bandpass (Red Queen)",
+      "ja": "ja-JP-NanamiNeural (EVA NERV dry operator + bridge PA squelch)"
+    }
+  },
+  "full": {
+    "tier": "full",
+    "totalSec": 354.643,
+    "bars": 165.5,
+    "frames60": 21279,
+    "openJawCutSec": 353.571,
+    "acts": [
+      {
+        "id": "act-01-access",
+        "num": 1,
+        "code": "ACCESS",
+        "labelZh": "身份接入",
+        "labelEn": "OS BOOT // CREDENTIAL ACCESS",
+        "labelJa": "認証アクセス",
+        "startSec": 0.0,
+        "durationSec": 15.0,
+        "voClips": [
+          {
+            "id": "vo-01",
+            "act": 1,
+            "atSec": 0.6,
+            "maxDurationSec": 12.8,
+            "role": "narrator",
+            "zh": "欢迎接入 ReinLab。个人智能研究与创作操作系统，已就绪。七座专业实验室，独立运转，共享同一座档案库。",
+            "en": "Welcome to ReinLab. A personal AI operating system for research and creation. Seven specialized labs. One shared archive.",
+            "ja": "ReinLab、接続完了。個人向け研究・創作支援AIシステム、起動。七つの専門ラボを、単一のアーカイブに統合。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 3.0,
+            "voice": "narrator",
+            "zh": "欢迎接入 ReinLab。",
+            "en": "Welcome to ReinLab.",
+            "ja": "ReinLab、接続完了。"
+          },
+          {
+            "atSec": 3.0,
+            "endSec": 7.8,
+            "voice": "narrator",
+            "zh": "个人智能研究与创作操作系统，已就绪。",
+            "en": "A personal AI operating system for research and creation.",
+            "ja": "個人向け研究・創作支援AIシステム、起動。"
+          },
+          {
+            "atSec": 7.8,
+            "endSec": 10.3,
+            "voice": "narrator",
+            "zh": "七座专业实验室，独立运转，",
+            "en": "Seven specialized labs.",
+            "ja": "七つの専門ラボを、"
+          },
+          {
+            "atSec": 10.3,
+            "endSec": 12.6,
+            "voice": "narrator",
+            "zh": "共享同一座档案库。",
+            "en": "One shared archive.",
+            "ja": "単一のアーカイブに統合。"
+          }
+        ]
+      },
+      {
+        "id": "act-02-archive",
+        "num": 2,
+        "code": "ARCHIVE",
+        "labelZh": "统一档案库",
+        "labelEn": "UNIFIED ARCHIVE // SPECIALIZED LABS",
+        "labelJa": "統合アーカイブ",
+        "startSec": 15.0,
+        "durationSec": 12.857,
+        "voClips": [
+          {
+            "id": "vo-02",
+            "act": 2,
+            "atSec": 0.4,
+            "maxDurationSec": 12.0,
+            "role": "narrator",
+            "zh": "从一份研究报告，到一门完整课程。从电影分镜，到实地勘景，再到软件交付。每一项工作，都有专属的实验室。",
+            "en": "From research reports to complete courses. From storyboards to location scouting and software delivery. Each discipline has a dedicated laboratory.",
+            "ja": "調査報告から体系的な講座へ。絵コンテからロケハン、ソフトウェア開発まで。各分野に専用ラボを配置。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.4,
+            "endSec": 3.9,
+            "voice": "narrator",
+            "zh": "从一份研究报告，到一门完整课程。",
+            "en": "From research reports to complete courses.",
+            "ja": "調査報告から体系的な講座へ。"
+          },
+          {
+            "atSec": 3.9,
+            "endSec": 8.1,
+            "voice": "narrator",
+            "zh": "从电影分镜，到实地勘景，再到软件交付。",
+            "en": "From storyboards to location scouting and software delivery.",
+            "ja": "絵コンテからロケハン、ソフトウェア開発まで。"
+          },
+          {
+            "atSec": 8.1,
+            "endSec": 11.8,
+            "voice": "narrator",
+            "zh": "每一项工作，都有专属的实验室。",
+            "en": "Each discipline has a dedicated laboratory.",
+            "ja": "各分野に専用ラボを配置。"
+          }
+        ]
+      },
+      {
+        "id": "act-03-rsch",
+        "num": 3,
+        "code": "RSCH",
+        "labelZh": "实验研究",
+        "labelEn": "RESEARCH LABORATORY",
+        "labelJa": "研究ラボ",
+        "startSec": 27.857,
+        "durationSec": 47.143,
+        "voClips": [
+          {
+            "id": "vo-03a",
+            "act": 3,
+            "atSec": 0.6,
+            "maxDurationSec": 30.8,
+            "role": "narrator",
+            "zh": "为完成一项不容有失的深度调研——先划定预算，再让六名智能体独立调查、交叉核验，交付一份有据可查的报告。本次课题，未成年人网游防沉迷政策。研究负责人接收任务与预算上限，六席研究员依次上线，分头检索。通信总线上，各方实时交换证据，彼此质询。审计留言板逐条记录核验结论。预算之内，证据先行。",
+            "en": "To deliver a high-stakes investigation, set a firm budget. Six specialist agents investigate independently and cross-check their findings. The brief covers online gaming restrictions for minors. The lead assigns the work. Six researchers launch parallel searches. Across the Communication Bus, agents exchange evidence and challenge competing claims. The Audit Board records each verdict. Every finding must stand up to scrutiny, within budget.",
+            "ja": "失敗の許されない徹底調査には、まず予算上限を設定。六つの専門エージェントが独立して調査し、相互に検証する。対象は未成年者のオンラインゲーム依存対策。統括AIの指示で六名が並行調査を開始。通信バス上で証拠を共有し、互いの主張を検証。監査ボードに判定を記録し、予算内で調査結果を確定する。"
+          },
+          {
+            "id": "vo-03b",
+            "act": 3,
+            "atSec": 32.4,
+            "maxDurationSec": 13.4,
+            "role": "narrator",
+            "zh": "报告进入定稿，智能体协同精修。调阅任一处引文，原文出处随即呈现。证据库中，每一段论述，都能追溯到原始信源。",
+            "en": "Agents refine the final report together. Each inline citation opens the original source. Inside the Evidence Vault, every paragraph leads back to its supporting evidence.",
+            "ja": "報告書を共同で仕上げ、文中の引用から原文を照合。証拠アーカイブでは、各段落の根拠を一次資料まで追跡できる。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 4.7,
+            "voice": "narrator",
+            "zh": "为完成一项不容有失的深度调研——先划定预算，",
+            "en": "To deliver a high-stakes investigation, set a firm budget.",
+            "ja": "失敗の許されない徹底調査には、まず予算上限を設定。"
+          },
+          {
+            "atSec": 4.7,
+            "endSec": 9.8,
+            "voice": "narrator",
+            "zh": "再让六名智能体独立调查、交叉核验，交付一份有据可查的报告。",
+            "en": "Six specialist agents investigate independently and cross-check their findings.",
+            "ja": "六つの専門エージェントが独立して調査し、相互に検証する。"
+          },
+          {
+            "atSec": 9.8,
+            "endSec": 13.5,
+            "voice": "narrator",
+            "zh": "本次课题，未成年人网游防沉迷政策。",
+            "en": "The brief covers online gaming restrictions for minors.",
+            "ja": "対象は未成年者のオンラインゲーム依存対策。"
+          },
+          {
+            "atSec": 13.5,
+            "endSec": 18.5,
+            "voice": "narrator",
+            "zh": "研究负责人接收任务与预算上限，六席研究员依次上线，分头检索。",
+            "en": "The lead assigns the work. Six researchers launch parallel searches.",
+            "ja": "統括AIの指示で六名が並行調査を開始。"
+          },
+          {
+            "atSec": 18.5,
+            "endSec": 23.8,
+            "voice": "narrator",
+            "zh": "通信总线上，各方实时交换证据，彼此质询。",
+            "en": "Across the Communication Bus, agents exchange evidence and challenge competing claims.",
+            "ja": "通信バス上で証拠を共有し、互いの主張を検証。"
+          },
+          {
+            "atSec": 23.8,
+            "endSec": 26.9,
+            "voice": "narrator",
+            "zh": "审计留言板逐条记录核验结论。",
+            "en": "The Audit Board records each verdict.",
+            "ja": "監査ボードに判定を記録し、"
+          },
+          {
+            "atSec": 26.9,
+            "endSec": 30.8,
+            "voice": "narrator",
+            "zh": "预算之内，证据先行。",
+            "en": "Every finding must stand up to scrutiny, within budget.",
+            "ja": "予算内で調査結果を確定する。"
+          },
+          {
+            "atSec": 32.4,
+            "endSec": 36.0,
+            "voice": "narrator",
+            "zh": "报告进入定稿，智能体协同精修。",
+            "en": "Agents refine the final report together.",
+            "ja": "報告書を共同で仕上げ、"
+          },
+          {
+            "atSec": 36.0,
+            "endSec": 39.8,
+            "voice": "narrator",
+            "zh": "调阅任一处引文，原文出处随即呈现。",
+            "en": "Each inline citation opens the original source.",
+            "ja": "文中の引用から原文を照合。"
+          },
+          {
+            "atSec": 39.8,
+            "endSec": 45.2,
+            "voice": "narrator",
+            "zh": "证据库中，每一段论述，都能追溯到原始信源。",
+            "en": "Inside the Evidence Vault, every paragraph leads back to its supporting evidence.",
+            "ja": "証拠アーカイブでは、各段落の根拠を一次資料まで追跡できる。"
+          }
+        ]
+      },
+      {
+        "id": "act-04-curr",
+        "num": 4,
+        "code": "CURR",
+        "labelZh": "学科课程",
+        "labelEn": "CURRICULUM STUDIO",
+        "labelJa": "カリキュラム設計室",
+        "startSec": 75.0,
+        "durationSec": 75.0,
+        "voClips": [
+          {
+            "id": "vo-04a",
+            "act": 4,
+            "atSec": 0.6,
+            "maxDurationSec": 35.0,
+            "role": "narrator",
+            "zh": "为从零建立一门学科的系统认知——从一个学习目标出发，建立课程，循序研习，直至独立应考。空白课程上，写下古苏美尔语。学习契约随即生成。研究集群跨台启动，搜集名校大纲、开放教材、教学视频与代码语料，汇入课程藏书。技能地图展开五个递进单元，将教材章节与相关语料逐一对应。第一课，从构词规律开始。随后，聆听原文。",
+            "en": "To master a discipline from the ground up, start with a single learning goal. Build a course, study in sequence, then sit the exam. A blank course becomes Ancient Sumerian, complete with a learning charter. The Research Swarm gathers university syllabi, open textbooks, videos and code samples. The Skill Map connects five progressive units to their source material. The first lesson examines word structure. Then comes the reading.",
+            "ja": "一つの分野を基礎から体系的に学ぶため、目標を定め、講座を組み立て、試験で理解度を測る。白紙の講座に古代シュメール語を指定。学習計画が生成される。研究ラボと連携し、大学のシラバス、公開教材、講義映像、コード例を収集。スキルマップ上の五つの単元に教材を割り当てる。最初の課題は語の構造。続いて本文を読み上げる。"
+          },
+          {
+            "id": "vo-04b",
+            "act": 4,
+            "atSec": 44.4,
+            "maxDurationSec": 26.0,
+            "role": "narrator",
+            "zh": "遇到难解的语法，随时向页边的伴学助手提问。互动白板上，句法结构逐笔展开。拨动原理机的参数，观察动词与论元的对应关系。再进入泥板工坊，亲手练习楔形文字。最后，考场启封。独立作答。赫尔墨斯测写师持续记录能力变化，标出下一处需要突破的难点。",
+            "en": "When grammar gets difficult, the tutor is right beside the text. An Excalidraw whiteboard reveals the structure, stroke by stroke. Adjust the Interactive Principle Machine to test verb alignment. Practice cuneiform on a clay tablet. Then the Exam Room unseals the test. Hermes tracks progress and identifies the next gap in understanding.",
+            "ja": "難しい文法は、本文の横でチューターに相談。ホワイトボードに構文図が一筆ずつ描かれる。対話型シミュレーターで条件を変え、動詞の一致規則を検証。粘土板で楔形文字を練習する。試験室で問題を開封。エルメスが習熟度を記録し、次の課題を特定する。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 5.8,
+            "voice": "narrator",
+            "zh": "为从零建立一门学科的系统认知——从一个学习目标出发，",
+            "en": "To master a discipline from the ground up, start with a single learning goal.",
+            "ja": "一つの分野を基礎から体系的に学ぶため、目標を定め、"
+          },
+          {
+            "atSec": 5.8,
+            "endSec": 9.8,
+            "voice": "narrator",
+            "zh": "建立课程，循序研习，直至独立应考。",
+            "en": "Build a course, study in sequence, then sit the exam.",
+            "ja": "講座を組み立て、試験で理解度を測る。"
+          },
+          {
+            "atSec": 9.8,
+            "endSec": 14.9,
+            "voice": "narrator",
+            "zh": "空白课程上，写下古苏美尔语。学习契约随即生成。",
+            "en": "A blank course becomes Ancient Sumerian, complete with a learning charter.",
+            "ja": "白紙の講座に古代シュメール語を指定。学習計画が生成される。"
+          },
+          {
+            "atSec": 14.9,
+            "endSec": 18.0,
+            "voice": "narrator",
+            "zh": "研究集群跨台启动，搜集名校大纲、",
+            "en": "The Research Swarm gathers university syllabi,",
+            "ja": "研究ラボと連携し、大学のシラバス、"
+          },
+          {
+            "atSec": 18.0,
+            "endSec": 21.9,
+            "voice": "narrator",
+            "zh": "开放教材、教学视频与代码语料，汇入课程藏书。",
+            "en": "open textbooks, videos and code samples.",
+            "ja": "公開教材、講義映像、コード例を収集。"
+          },
+          {
+            "atSec": 21.9,
+            "endSec": 27.8,
+            "voice": "narrator",
+            "zh": "技能地图展开五个递进单元，将教材章节与相关语料逐一对应。",
+            "en": "The Skill Map connects five progressive units to their source material.",
+            "ja": "スキルマップ上の五つの単元に教材を割り当てる。"
+          },
+          {
+            "atSec": 27.8,
+            "endSec": 31.5,
+            "voice": "narrator",
+            "zh": "第一课，从构词规律开始。",
+            "en": "The first lesson examines word structure.",
+            "ja": "最初の課題は語の構造。"
+          },
+          {
+            "atSec": 31.5,
+            "endSec": 34.5,
+            "voice": "narrator",
+            "zh": "随后，聆听原文。",
+            "en": "Then comes the reading.",
+            "ja": "続いて本文を読み上げる。"
+          },
+          {
+            "atSec": 44.4,
+            "endSec": 49.3,
+            "voice": "narrator",
+            "zh": "遇到难解的语法，随时向页边的伴学助手提问。",
+            "en": "When grammar gets difficult, the tutor is right beside the text.",
+            "ja": "難しい文法は、本文の横でチューターに相談。"
+          },
+          {
+            "atSec": 49.3,
+            "endSec": 53.8,
+            "voice": "narrator",
+            "zh": "互动白板上，句法结构逐笔展开。",
+            "en": "An Excalidraw whiteboard reveals the structure, stroke by stroke.",
+            "ja": "ホワイトボードに構文図が一筆ずつ描かれる。"
+          },
+          {
+            "atSec": 53.8,
+            "endSec": 58.8,
+            "voice": "narrator",
+            "zh": "拨动原理机的参数，观察动词与论元的对应关系。",
+            "en": "Adjust the Interactive Principle Machine to test verb alignment.",
+            "ja": "対話型シミュレーターで条件を変え、動詞の一致規則を検証。"
+          },
+          {
+            "atSec": 58.8,
+            "endSec": 62.2,
+            "voice": "narrator",
+            "zh": "再进入泥板工坊，亲手练习楔形文字。",
+            "en": "Practice cuneiform on a clay tablet.",
+            "ja": "粘土板で楔形文字を練習する。"
+          },
+          {
+            "atSec": 62.2,
+            "endSec": 65.0,
+            "voice": "narrator",
+            "zh": "最后，考场启封。独立作答。",
+            "en": "Then the Exam Room unseals the test.",
+            "ja": "試験室で問題を開封。"
+          },
+          {
+            "atSec": 65.0,
+            "endSec": 70.0,
+            "voice": "narrator",
+            "zh": "赫尔墨斯测写师持续记录能力变化，标出下一处需要突破的难点。",
+            "en": "Hermes tracks progress and identifies the next gap in understanding.",
+            "ja": "エルメスが習熟度を記録し、次の課題を特定する。"
+          }
+        ]
+      },
+      {
+        "id": "act-05-crtv",
+        "num": 5,
+        "code": "CRTV",
+        "labelZh": "视觉创作",
+        "labelEn": "CREATIVE STUDIO",
+        "labelJa": "映像制作スタジオ",
+        "startSec": 150.0,
+        "durationSec": 60.0,
+        "voClips": [
+          {
+            "id": "vo-05a",
+            "act": 5,
+            "atSec": 0.6,
+            "maxDurationSec": 29.2,
+            "role": "narrator",
+            "zh": "为拍摄一部高可控的宣传片或影视短片——先在真实尺度的三维世界里，导演每一个镜头。从一份海洋博物馆的创作需求开始，展厅逐一落位，研究集群同步勘景。剧本锁定节拍，进入三维分镜。环绕实寸场景，调整机位、视线高度、视场角与角色朝向。舞台上的每一次调度，都在取景器里实时呈现。",
+            "en": "To direct a promotional film or short with precision, stage every frame at full scale in Blender. A maritime museum brief brings the exhibition halls into place as location research begins. The script sets the rhythm. In the 3D storyboard, adjust camera height, aim, field of view and character orientation. Every move on stage appears instantly in the viewfinder.",
+            "ja": "映像を狙い通りに演出するため、ブレンダーで実寸のセットを組む。海洋博物館の企画から展示室を配置し、同時にロケ調査を開始。脚本でリズムを決め、三次元の絵コンテへ。カメラの高さ、視線、画角、人物の向きを調整。演出の変更は、その場でファインダーに反映される。"
+          },
+          {
+            "id": "vo-05b",
+            "act": 5,
+            "atSec": 32.8,
+            "maxDurationSec": 8.6,
+            "role": "narrator",
+            "zh": "三维预演，最终成片。构图、景别、角色走位，逐一吻合。镜头，尽在掌控。",
+            "en": "3D previs. Final render. Framing, scale and blocking match one-to-one. The director stays in control.",
+            "ja": "プリビズと完成映像。構図、画角、人物の動線まで、一対一で一致する。"
+          },
+          {
+            "id": "vo-05c",
+            "act": 5,
+            "atSec": 43.8,
+            "maxDurationSec": 13.5,
+            "role": "narrator",
+            "zh": "互联网中的参考视频，瞬间拆解为角色、场景、运镜轨迹、表演节拍与动作资产。每一项，都能回到分镜，重新编排。",
+            "en": "The Asset Vault instantly decomposes internet reference footage into characters, scenes, camera paths, performance beats and motion assets. Each element is ready for reuse in a storyboard.",
+            "ja": "インターネット上の参考映像を、人物、場面、カメラ軌道、演技の間、動作素材へ瞬時に分解。各素材は絵コンテで再利用できる。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 5.0,
+            "voice": "narrator",
+            "zh": "为拍摄一部高可控的宣传片或影视短片——",
+            "en": "To direct a promotional film or short with precision,",
+            "ja": "映像を狙い通りに演出するため、"
+          },
+          {
+            "atSec": 5.0,
+            "endSec": 8.8,
+            "voice": "narrator",
+            "zh": "先在真实尺度的三维世界里，导演每一个镜头。",
+            "en": "stage every frame at full scale in Blender.",
+            "ja": "ブレンダーで実寸のセットを組む。"
+          },
+          {
+            "atSec": 8.8,
+            "endSec": 14.6,
+            "voice": "narrator",
+            "zh": "从一份海洋博物馆的创作需求开始，展厅逐一落位，研究集群同步勘景。",
+            "en": "A maritime museum brief brings the exhibition halls into place as location research begins.",
+            "ja": "海洋博物館の企画から展示室を配置し、同時にロケ調査を開始。"
+          },
+          {
+            "atSec": 14.6,
+            "endSec": 18.0,
+            "voice": "narrator",
+            "zh": "剧本锁定节拍，进入三维分镜。",
+            "en": "The script sets the rhythm. In the 3D storyboard,",
+            "ja": "脚本でリズムを決め、三次元の絵コンテへ。"
+          },
+          {
+            "atSec": 18.0,
+            "endSec": 23.7,
+            "voice": "narrator",
+            "zh": "环绕实寸场景，调整机位、视线高度、视场角与角色朝向。",
+            "en": "adjust camera height, aim, field of view and character orientation.",
+            "ja": "カメラの高さ、視線、画角、人物の向きを調整。"
+          },
+          {
+            "atSec": 23.7,
+            "endSec": 28.6,
+            "voice": "narrator",
+            "zh": "舞台上的每一次调度，都在取景器里实时呈现。",
+            "en": "Every move on stage appears instantly in the viewfinder.",
+            "ja": "演出の変更は、その場でファインダーに反映される。"
+          },
+          {
+            "atSec": 32.8,
+            "endSec": 35.3,
+            "voice": "narrator",
+            "zh": "三维预演，最终成片。",
+            "en": "3D previs. Final render.",
+            "ja": "プリビズと完成映像。"
+          },
+          {
+            "atSec": 35.3,
+            "endSec": 38.9,
+            "voice": "narrator",
+            "zh": "构图、景别、角色走位，逐一吻合。",
+            "en": "Framing, scale and blocking match one-to-one.",
+            "ja": "構図、画角、人物の動線まで、"
+          },
+          {
+            "atSec": 38.9,
+            "endSec": 41.1,
+            "voice": "narrator",
+            "zh": "镜头，尽在掌控。",
+            "en": "The director stays in control.",
+            "ja": "一対一で一致する。"
+          },
+          {
+            "atSec": 43.8,
+            "endSec": 47.9,
+            "voice": "narrator",
+            "zh": "互联网中的参考视频，瞬间拆解为",
+            "en": "The Asset Vault instantly decomposes internet reference footage into",
+            "ja": "インターネット上の参考映像を、"
+          },
+          {
+            "atSec": 47.9,
+            "endSec": 52.8,
+            "voice": "narrator",
+            "zh": "角色、场景、运镜轨迹、表演节拍与动作资产。",
+            "en": "characters, scenes, camera paths, performance beats and motion assets.",
+            "ja": "人物、場面、カメラ軌道、演技の間、動作素材へ瞬時に分解。"
+          },
+          {
+            "atSec": 52.8,
+            "endSec": 57.0,
+            "voice": "narrator",
+            "zh": "每一项，都能回到分镜，重新编排。",
+            "en": "Each element is ready for reuse in a storyboard.",
+            "ja": "各素材は絵コンテで再利用できる。"
+          }
+        ]
+      },
+      {
+        "id": "act-06-expl",
+        "num": 6,
+        "code": "EXPL",
+        "labelZh": "规划探索",
+        "labelEn": "EXPLORATION STUDIO",
+        "labelJa": "探索・計画スタジオ",
+        "startSec": 210.0,
+        "durationSec": 57.857,
+        "voClips": [
+          {
+            "id": "vo-06a",
+            "act": 6,
+            "atSec": 0.6,
+            "maxDurationSec": 26.8,
+            "role": "narrator",
+            "zh": "为完成一次高质量的旅行与商业外拍——出发之前，先抵达现场。以大连冬海为目的地，空白行程逐站展开，地图上的机位同步亮起。系统依据公开地理与建筑数据，实时构建三维白模。太阳沿天际移动，楼影随之延伸。切入相机视角，在出发前，确定光线与构图。",
+            "en": "To plan a travel or commercial shoot, scout the location before departure. The destination is Dalian in winter. As the itinerary takes shape, matching pins appear on the empty map. Using public geographic and building data, the system constructs a live 3D whitebox. Sunlight shifts. Shadows lengthen. From the camera position, preview the composition before arriving.",
+            "ja": "旅の撮影や商業ロケの質を高めるため、出発前に現地を下見する。目的地は冬の大連。行程に合わせ、白紙の地図に撮影地点が現れる。公開地理情報と建物データから三次元白模型を即時生成。太陽の動きに応じて影が伸びる。カメラ視点で光と構図を確認する。"
+          },
+          {
+            "id": "vo-06b",
+            "act": 6,
+            "atSec": 29.0,
+            "maxDurationSec": 12.8,
+            "role": "narrator",
+            "zh": "离线行囊，随行记录。归来之后，实拍照片与沿途见闻汇成游记。现在，沿着预定航线，掠过冬日的大连海岸。",
+            "en": "Field Kit keeps notes available offline. Review brings photographs and travel journals together. Now follow the scouting route across Dalian’s winter coastline.",
+            "ja": "現地キットでオフライン記録。帰着後、写真と記録を紀行にまとめる。航路に沿って、冬の大連の海岸線を飛行する。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 5.3,
+            "voice": "narrator",
+            "zh": "为完成一次高质量的旅行与商业外拍——出发之前，先抵达现场。",
+            "en": "To plan a travel or commercial shoot, scout the location before departure.",
+            "ja": "旅の撮影や商業ロケの質を高めるため、出発前に現地を下見する。"
+          },
+          {
+            "atSec": 5.3,
+            "endSec": 8.0,
+            "voice": "narrator",
+            "zh": "以大连冬海为目的地，",
+            "en": "The destination is Dalian in winter.",
+            "ja": "目的地は冬の大連。"
+          },
+          {
+            "atSec": 8.0,
+            "endSec": 12.6,
+            "voice": "narrator",
+            "zh": "空白行程逐站展开，地图上的机位同步亮起。",
+            "en": "As the itinerary takes shape, matching pins appear on the empty map.",
+            "ja": "行程に合わせ、白紙の地図に撮影地点が現れる。"
+          },
+          {
+            "atSec": 12.6,
+            "endSec": 18.5,
+            "voice": "narrator",
+            "zh": "系统依据公开地理与建筑数据，实时构建三维白模。",
+            "en": "Using public geographic and building data, the system constructs a live 3D whitebox.",
+            "ja": "公開地理情報と建物データから三次元白模型を即時生成。"
+          },
+          {
+            "atSec": 18.5,
+            "endSec": 21.8,
+            "voice": "narrator",
+            "zh": "太阳沿天际移动，楼影随之延伸。",
+            "en": "Sunlight shifts. Shadows lengthen.",
+            "ja": "太陽の動きに応じて影が伸びる。"
+          },
+          {
+            "atSec": 21.8,
+            "endSec": 26.5,
+            "voice": "narrator",
+            "zh": "切入相机视角，在出发前，确定光线与构图。",
+            "en": "From the camera position, preview the composition before arriving.",
+            "ja": "カメラ視点で光と構図を確認する。"
+          },
+          {
+            "atSec": 29.0,
+            "endSec": 32.1,
+            "voice": "narrator",
+            "zh": "离线行囊，随行记录。",
+            "en": "Field Kit keeps notes available offline.",
+            "ja": "現地キットでオフライン記録。"
+          },
+          {
+            "atSec": 32.1,
+            "endSec": 36.5,
+            "voice": "narrator",
+            "zh": "归来之后，实拍照片与沿途见闻汇成游记。",
+            "en": "Review brings photographs and travel journals together.",
+            "ja": "帰着後、写真と記録を紀行にまとめる。"
+          },
+          {
+            "atSec": 36.5,
+            "endSec": 41.3,
+            "voice": "narrator",
+            "zh": "现在，沿着预定航线，掠过冬日的大连海岸。",
+            "en": "Now follow the scouting route across Dalian’s winter coastline.",
+            "ja": "航路に沿って、冬の大連の海岸線を飛行する。"
+          }
+        ]
+      },
+      {
+        "id": "act-07-engr",
+        "num": 7,
+        "code": "ENGR",
+        "labelZh": "工程开发",
+        "labelEn": "ENGINEERING PLATFORM",
+        "labelJa": "エンジニアリング基盤",
+        "startSec": 267.857,
+        "durationSec": 62.143,
+        "voClips": [
+          {
+            "id": "vo-07a",
+            "act": 7,
+            "atSec": 0.6,
+            "maxDurationSec": 15.5,
+            "role": "narrator",
+            "zh": "为实现真实多仓软件的全自动化开发——先看清系统全貌。智慧旅游项目，二十六座代码仓。架构图贯通跨仓调用链，讲解影像同步展开。",
+            "en": "To automate software development across repositories, start with the architecture. Twenty-six repositories power Smart Tourism. The Architecture Map traces calls across them. The explainer follows each connection.",
+            "ja": "実用システムの複数リポジトリにまたがる開発を自動化する。まずは全体構成を把握。二十六のリポジトリを結ぶ呼び出し経路を、構成図と映像で確認する。"
+          },
+          {
+            "id": "vo-07b",
+            "act": 7,
+            "atSec": 21.6,
+            "maxDurationSec": 20.2,
+            "role": "narrator",
+            "zh": "代码图谱揭示跨仓依赖。将缺陷截图直接写入需求单。智能体自动识别异常，定位根因，制定修复方案，随即改写代码。任务从排队，到执行，再到待验收。每一步，都留下执行轨迹、代码差异与实时日志。",
+            "en": "CodeGraph reveals dependencies across repositories. Embed a defect screenshot directly in the requirement. The agent detects the fault, diagnoses its root cause, plans the fix and edits the code automatically. Tasks move from queue to execution to verification, with live traces, diffs and logs.",
+            "ja": "コードグラフで依存関係を確認。不具合のスクショを要件に直接貼り付ける。エージェントが異常を認識し、根本原因を特定。修正計画を立て、コードを自動修正する。待機、実行、検証へ。履歴、差分、ログを追跡できる。"
+          },
+          {
+            "id": "vo-07c",
+            "act": 7,
+            "atSec": 44.6,
+            "maxDurationSec": 15.4,
+            "role": "narrator",
+            "zh": "在已登录的管理后台，自然语言测试卡驱动真实浏览器，逐项验证编辑矩阵，捕获接口流量。绿色亮起，验收通过。五座实验室，同一套操作系统。",
+            "en": "A natural-language test card drives a live browser through the signed-in admin grid. It captures API traffic. The result turns green. Verification passed. Five labs. One operating system.",
+            "ja": "ログイン済みの管理画面で、自然言語のテスト指示が実ブラウザを操作。編集項目を検証し、通信を記録する。判定は緑。検証完了。五つのラボ、一つのOS。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.6,
+            "endSec": 5.8,
+            "voice": "narrator",
+            "zh": "为实现真实多仓软件的全自动化开发——先看清系统全貌。",
+            "en": "To automate software development across repositories, start with the architecture.",
+            "ja": "実用システムの複数リポジトリにまたがる開発を自動化する。まずは全体構成を把握。"
+          },
+          {
+            "atSec": 5.8,
+            "endSec": 9.2,
+            "voice": "narrator",
+            "zh": "智慧旅游项目，二十六座代码仓。",
+            "en": "Twenty-six repositories power Smart Tourism.",
+            "ja": "二十六のリポジトリを結ぶ"
+          },
+          {
+            "atSec": 9.2,
+            "endSec": 12.6,
+            "voice": "narrator",
+            "zh": "架构图贯通跨仓调用链，",
+            "en": "The Architecture Map traces calls across them.",
+            "ja": "呼び出し経路を、構成図と"
+          },
+          {
+            "atSec": 12.6,
+            "endSec": 15.6,
+            "voice": "narrator",
+            "zh": "讲解影像同步展开。",
+            "en": "The explainer follows each connection.",
+            "ja": "映像で確認する。"
+          },
+          {
+            "atSec": 21.6,
+            "endSec": 24.4,
+            "voice": "narrator",
+            "zh": "代码图谱揭示跨仓依赖。",
+            "en": "CodeGraph reveals dependencies across repositories.",
+            "ja": "コードグラフで依存関係を確認。"
+          },
+          {
+            "atSec": 24.4,
+            "endSec": 27.8,
+            "voice": "narrator",
+            "zh": "将缺陷截图直接写入需求单。",
+            "en": "Embed a defect screenshot directly in the requirement.",
+            "ja": "不具合のスクショを要件に直接貼り付ける。"
+          },
+          {
+            "atSec": 27.8,
+            "endSec": 31.6,
+            "voice": "narrator",
+            "zh": "智能体自动识别异常，定位根因，",
+            "en": "The agent detects the fault, diagnoses its root cause,",
+            "ja": "エージェントが異常を認識し、根本原因を特定。"
+          },
+          {
+            "atSec": 31.6,
+            "endSec": 34.6,
+            "voice": "narrator",
+            "zh": "制定修复方案，随即改写代码。",
+            "en": "plans the fix and edits the code automatically.",
+            "ja": "修正計画を立て、コードを自動修正する。"
+          },
+          {
+            "atSec": 34.6,
+            "endSec": 38.0,
+            "voice": "narrator",
+            "zh": "任务从排队，到执行，再到待验收。",
+            "en": "Tasks move from queue to execution to verification,",
+            "ja": "待機、実行、検証へ。"
+          },
+          {
+            "atSec": 38.0,
+            "endSec": 41.5,
+            "voice": "narrator",
+            "zh": "每一步，都留下执行轨迹、代码差异与实时日志。",
+            "en": "with live traces, diffs and logs.",
+            "ja": "履歴、差分、ログを追跡できる。"
+          },
+          {
+            "atSec": 44.6,
+            "endSec": 50.5,
+            "voice": "narrator",
+            "zh": "在已登录的管理后台，自然语言测试卡驱动真实浏览器，逐项验证编辑矩阵，",
+            "en": "A natural-language test card drives a live browser through the signed-in admin grid.",
+            "ja": "ログイン済みの管理画面で、自然言語のテスト指示が実ブラウザを操作。"
+          },
+          {
+            "atSec": 50.5,
+            "endSec": 53.3,
+            "voice": "narrator",
+            "zh": "捕获接口流量。",
+            "en": "It captures API traffic.",
+            "ja": "編集項目を検証し、通信を記録する。"
+          },
+          {
+            "atSec": 53.3,
+            "endSec": 56.3,
+            "voice": "narrator",
+            "zh": "绿色亮起，验收通过。",
+            "en": "The result turns green. Verification passed.",
+            "ja": "判定は緑。検証完了。"
+          },
+          {
+            "atSec": 56.3,
+            "endSec": 59.8,
+            "voice": "narrator",
+            "zh": "五座实验室，同一套操作系统。",
+            "en": "Five labs. One operating system.",
+            "ja": "五つのラボ、一つのOS。"
+          }
+        ]
+      },
+      {
+        "id": "act-08-open-jaw",
+        "num": 8,
+        "code": "OPEN JAW",
+        "labelZh": "信号待续",
+        "labelEn": "SIGNAL SUSPENDED // AUTO · DATA",
+        "labelJa": "通信保留",
+        "startSec": 330.0,
+        "durationSec": 24.643,
+        "voClips": [
+          {
+            "id": "vo-08a",
+            "act": 8,
+            "atSec": 0.15,
+            "maxDurationSec": 12.1,
+            "role": "narrator",
+            "zh": "五座实验室，已上线。另两座正在汇合。自动化工作台，让重复业务自主运行。数据工程台，让每一次决策，都有据可循。",
+            "en": "Five labs online. Two converging. Automation turns routine tasks into autonomous workflows. Data traces decisions back to their source.",
+            "ja": "五つのラボ、稼働中。残る二部門が合流する。自動化部門は反復業務を自律化。データ部門は判断の根拠を追跡する。"
+          },
+          {
+            "id": "vo-08b",
+            "act": 8,
+            "atSec": 13.5,
+            "maxDurationSec": 8.6,
+            "role": "security",
+            "zh": "信号暂悬。自动化工作台，数据工程台。连接待命。下一章，待续。",
+            "en": "Signal suspended. Automation and Data standing by. Next chapter pending.",
+            "ja": "通信保留。自動化部門、データ部門。接続待機。次章へ続く。"
+          }
+        ],
+        "subtitles": [
+          {
+            "atSec": 0.15,
+            "endSec": 2.5,
+            "voice": "narrator",
+            "zh": "五座实验室，已上线。",
+            "en": "Five labs online.",
+            "ja": "五つのラボ、稼働中。"
+          },
+          {
+            "atSec": 2.5,
+            "endSec": 4.4,
+            "voice": "narrator",
+            "zh": "另两座正在汇合。",
+            "en": "Two converging.",
+            "ja": "残る二部門が合流する。"
+          },
+          {
+            "atSec": 4.4,
+            "endSec": 8.0,
+            "voice": "narrator",
+            "zh": "自动化工作台，让重复业务自主运行。",
+            "en": "Automation turns routine tasks into autonomous workflows.",
+            "ja": "自動化部門は反復業務を自律化。"
+          },
+          {
+            "atSec": 8.0,
+            "endSec": 11.9,
+            "voice": "narrator",
+            "zh": "数据工程台，让每一次决策，都有据可循。",
+            "en": "Data traces decisions back to their source.",
+            "ja": "データ部門は判断の根拠を追跡する。"
+          },
+          {
+            "atSec": 13.5,
+            "endSec": 15.4,
+            "voice": "security",
+            "zh": "信号暂悬。",
+            "en": "Signal suspended.",
+            "ja": "通信保留。"
+          },
+          {
+            "atSec": 15.4,
+            "endSec": 19.4,
+            "voice": "security",
+            "zh": "自动化工作台，数据工程台。连接待命。",
+            "en": "Automation and Data standing by.",
+            "ja": "自動化部門、データ部門。接続待機。"
+          },
+          {
+            "atSec": 19.4,
+            "endSec": 21.9,
+            "voice": "security",
+            "zh": "下一章，待续。",
+            "en": "Next chapter pending.",
+            "ja": "次章へ続く。"
+          }
+        ]
+      }
+    ]
+  },
+  "hero90": {
+    "tier": "hero90",
+    "totalSec": 90.0,
+    "bars": 42.0,
+    "frames60": 5400,
+    "openJawCutSec": 88.929,
+    "musicArc": [
+      {
+        "startSec": 0.0,
+        "endSec": 8.571,
+        "bars": "0-4",
+        "energy": "Cold ignition",
+        "notes": "A distant bowed-metal fundamental emerges beneath the archive. Introduce a dry mechanical pulse at bar 2. Keep the opening category statement completely intelligible."
+      },
+      {
+        "startSec": 8.571,
+        "endSec": 18.214,
+        "bars": "4-8.5",
+        "energy": "Six minds in motion",
+        "notes": "Introduce a disciplined low kick and six interlocking percussive textures. Narrow the arrangement to a single paper transient as the citation drawer opens."
+      },
+      {
+        "startSec": 18.214,
+        "endSec": 27.857,
+        "bars": "8.5-13",
+        "energy": "Knowledge takes shape",
+        "notes": "Replace metallic percussion with dry wood and graphite textures. Let successive skill nodes expand the harmonic register. Keep the drawing strokes audible."
+      },
+      {
+        "startSec": 27.857,
+        "endSec": 38.571,
+        "bars": "13-18",
+        "energy": "Controlled tension and cinematic reveal",
+        "notes": "Build a restrained string ostinato beneath camera movement. Withdraw drums at 33.214. Suspend the rhythmic bed at 35.357. Restore the low end beneath the final image at 36.429."
+      },
+      {
+        "startSec": 38.571,
+        "endSec": 45.0,
+        "bars": "18-21",
+        "energy": "Cinema becomes material",
+        "notes": "Reassemble the pulse from five short physical transients associated with the five reusable asset families. Carry the final camera-path sound into the coastline."
+      },
+      {
+        "startSec": 45.0,
+        "endSec": 54.643,
+        "bars": "21-25.5",
+        "energy": "The physical world opens",
+        "notes": "Introduce a wider stereo field and soft low strings. Place restrained pin impacts against the pulse. Extend the harmony as shadows travel across the whitebox."
+      },
+      {
+        "startSec": 54.643,
+        "endSec": 64.286,
+        "bars": "25.5-30",
+        "energy": "Coastal apex",
+        "notes": "Release the rhythmic pressure into broad sustained strings, distant air and a controlled bass swell. Leave the final 4.286 seconds free of narration and editorial overlays."
+      },
+      {
+        "startSec": 64.286,
+        "endSec": 73.929,
+        "bars": "30-34.5",
+        "energy": "Engineering acceleration",
+        "notes": "Collapse the panoramic mix into a centered industrial downbeat. Drive the call-chain movement with tight alternating percussion. Build pressure as the defect enters the requirement."
+      },
+      {
+        "startSec": 73.929,
+        "endSec": 82.5,
+        "bars": "34.5-38.5",
+        "energy": "Execution and proof",
+        "notes": "Introduce three complementary rhythmic layers for task progression. Remove them in sequence as browser verification takes priority. Resolve with a single physical seal."
+      },
+      {
+        "startSec": 82.5,
+        "endSec": 88.929,
+        "bars": "38.5-41.5",
+        "energy": "Unauthorized convergence",
+        "notes": "Let two low mechanical frequencies approach each other. Interrupt synchronization at 84.643. Filter the score at 440Hz, isolate the security broadcast and suspend all rhythmic movement after 88.393."
+      },
+      {
+        "startSec": 88.929,
+        "endSec": 90.0,
+        "bars": "41.5-42",
+        "energy": "Severed",
+        "notes": "Cut every musical stem at the razor transient. Retain a short physical metal after-ring against pure obsidian, decaying naturally into silence before the endpoint."
+      }
+    ],
+    "scenes": [
+      {
+        "id": "access-os",
+        "index": 1,
+        "startSec": 0.0,
+        "endSec": 4.286,
+        "durationSec": 4.286,
+        "startBar": 0.0,
+        "endBar": 2.0,
+        "theme": "obsidian",
+        "eyebrow": "REINLAB LLC · ANALYSIS OS",
+        "titleZh": "个人 AI 研究与创作操作系统",
+        "titleEn": "Personal AI Research & Creation OS",
+        "titleJa": "研究と創作のためのパーソナルAI OS",
+        "purposeLineZh": "从研究到创作，所有工作汇入同一座档案馆。",
+        "purposeLineEn": "Research and creation share a single archive.",
+        "purposeLineJa": "研究と創作を、一つのアーカイブに集約。",
+        "sourceAct": "act-01-access",
+        "sourceStartSec": 9.8,
+        "sourceEndSec": 15.0,
+        "playbackRate": 1.213333,
+        "secondaryClip": null,
+        "cameraMotion": "push-in",
+        "transitionIn": "hard-cut",
+        "sfxHits": [
+          {
+            "atSec": 0.0,
+            "kind": "impact",
+            "note": "Restrained mechanical ignition with a short sub-bass tail."
+          },
+          {
+            "atSec": 1.071,
+            "kind": "orbit",
+            "note": "Fine metallic rotation following the Mobius contour."
+          },
+          {
+            "atSec": 3.75,
+            "kind": "transit",
+            "note": "The contour opens into the depth of the archive."
+          }
+        ],
+        "visualDirection": "Begin on #080808 with the archival Mobius already moving. Expose the complete ReinLab LLC · Analysis OS wordmark by 0.536 and the localized category title directly beneath it. Hold both in fixed screen coordinates through 3.750. Use a restrained axial push through the original archive entry. Let a single orange contour become the next scene's horizontal grid line."
+      },
+      {
+        "id": "archive-five",
+        "index": 2,
+        "startSec": 4.286,
+        "endSec": 8.571,
+        "durationSec": 4.285,
+        "startBar": 2.0,
+        "endBar": 4.0,
+        "theme": "paper",
+        "eyebrow": "UNIFIED ARCHIVE",
+        "titleZh": "一座档案馆，五座实验室在线",
+        "titleEn": "One Archive. Five Labs Online.",
+        "titleJa": "一つのアーカイブ、五つのラボが稼働",
+        "purposeLineZh": "研究、课程、创作、探索、工程，共用同一套工作档案。",
+        "purposeLineEn": "Research, learning, cinema, exploration and engineering share one workspace.",
+        "purposeLineJa": "研究、学習、映像制作、探索、開発を一か所に集約。",
+        "sourceAct": "act-02-archive",
+        "sourceStartSec": 15.0,
+        "sourceEndSec": 18.8,
+        "playbackRate": 0.886667,
+        "secondaryClip": null,
+        "cameraMotion": "orbit-tilt",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 4.286,
+            "kind": "transit",
+            "note": "A physical archive carriage travels into position."
+          },
+          {
+            "atSec": 6.429,
+            "kind": "resolve",
+            "note": "A single locking sound confirms the five active laboratory positions."
+          },
+          {
+            "atSec": 8.036,
+            "kind": "riser",
+            "note": "A short inward pressure rise leads toward the research network."
+          }
+        ],
+        "visualDirection": "Reveal the authentic seven-laboratory panorama on #F4F3EF. Keep RSCH, CURR, CRTV, EXPL and ENGR in full contrast. Leave AUTO and DATA visible at reduced contrast. By 5.357, establish the five active laboratory names in a compact localized rail. Hold the title through 7.500. Align the RSCH emblem with the first network node before the cut."
+      },
+      {
+        "id": "research-network",
+        "index": 3,
+        "startSec": 8.571,
+        "endSec": 15.0,
+        "durationSec": 6.429,
+        "startBar": 4.0,
+        "endBar": 7.0,
+        "theme": "obsidian",
+        "eyebrow": "RSCH · RESEARCH LABORATORY",
+        "titleZh": "六个智能体，一道预算上限",
+        "titleEn": "Six Researchers. One Spending Limit.",
+        "titleJa": "六つのAI、一つの予算上限",
+        "purposeLineZh": "限定研究经费，实时追踪分工与情报交换。",
+        "purposeLineEn": "Cap research spending and follow the exchange of findings live.",
+        "purposeLineJa": "調査費の上限を設定し、分担と情報共有をリアルタイムで把握。",
+        "sourceAct": "act-03-rsch",
+        "sourceStartSec": 39.857,
+        "sourceEndSec": 47.257,
+        "playbackRate": 1.151111,
+        "secondaryClip": {
+          "sourceAct": "act-03-rsch",
+          "sourceStartSec": 30.257,
+          "sourceEndSec": 39.257,
+          "labelZh": "研究预算上限 · ¥20",
+          "labelEn": "Research Budget Cap · ¥20",
+          "labelJa": "調査予算の上限 · ¥20"
+        },
+        "cameraMotion": "split-compare",
+        "transitionIn": "hard-cut",
+        "sfxHits": [
+          {
+            "atSec": 8.571,
+            "kind": "impact",
+            "note": "First full-frame slam with a dry steel strike."
+          },
+          {
+            "atSec": 10.714,
+            "kind": "shutter",
+            "note": "A physical latch emphasizes the budget constraint."
+          },
+          {
+            "atSec": 12.857,
+            "kind": "transit",
+            "note": "A narrow stereo movement follows the exchange between research roles."
+          },
+          {
+            "atSec": 14.464,
+            "kind": "whoosh",
+            "note": "Contract the network into a single report citation."
+          }
+        ],
+        "visualDirection": "Use the live Communication Bus as the dominant image throughout. Run the budget and team-formation footage concurrently at 1.4x inside a left third crop. Keep the verified ¥20 cap legible in the editorial rail. Expand the network to full width once all six roles are established. Follow actual message propagation and SVG edges. Isolate the final active edge against obsidian."
+      },
+      {
+        "id": "research-provenance",
+        "index": 4,
+        "startSec": 15.0,
+        "endSec": 18.214,
+        "durationSec": 3.214,
+        "startBar": 7.0,
+        "endBar": 8.5,
+        "theme": "paper",
+        "eyebrow": "RSCH · CITATION PROVENANCE",
+        "titleZh": "每条引文，都有来处",
+        "titleEn": "From Claim to Source",
+        "titleJa": "引用から原典へ",
+        "purposeLineZh": "沿报告中的引文，核对原始文献与证据。",
+        "purposeLineEn": "Inspect the primary evidence behind a cited finding.",
+        "purposeLineJa": "報告書の引用から、根拠となる原典を確認。",
+        "sourceAct": "act-03-rsch",
+        "sourceStartSec": 63.957,
+        "sourceEndSec": 66.557,
+        "playbackRate": 1.0,
+        "secondaryClip": null,
+        "cameraMotion": "push-in",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 15.0,
+            "kind": "shutter",
+            "note": "Dry paper registration at the report boundary."
+          },
+          {
+            "atSec": 16.071,
+            "kind": "transit",
+            "note": "A close drawer movement follows the provenance panel."
+          },
+          {
+            "atSec": 17.679,
+            "kind": "resolve",
+            "note": "A muted paper stop beneath the settled source record."
+          }
+        ],
+        "visualDirection": "Match the network edge to the report's inline citation. Push toward the authentic provenance drawer while retaining enough report context to establish the relationship. Finish the source playback at 17.600 and hold its final evidence frame through 18.214. Keep the citation and source record readable together."
+      },
+      {
+        "id": "curriculum-live",
+        "index": 5,
+        "startSec": 18.214,
+        "endSec": 27.857,
+        "durationSec": 9.643,
+        "startBar": 8.5,
+        "endBar": 13.0,
+        "theme": "paper",
+        "eyebrow": "CURR · CURRICULUM STUDIO",
+        "titleZh": "从零开始，学会一门学科",
+        "titleEn": "Build a Course from Zero",
+        "titleJa": "ゼロから組み立てる学習課程",
+        "purposeLineZh": "古苏美尔语课程沿五个技能节点展开，白板同步讲解。",
+        "purposeLineEn": "Follow five connected skills through a Sumerian course with live visual instruction.",
+        "purposeLineJa": "シュメール語の五つの技能を、実演付きの授業で段階的に習得。",
+        "sourceAct": "act-04-curr",
+        "sourceStartSec": 101.8,
+        "sourceEndSec": 108.6,
+        "playbackRate": 1.269333,
+        "secondaryClip": {
+          "sourceAct": "act-04-curr",
+          "sourceStartSec": 123.8,
+          "sourceEndSec": 128.4,
+          "labelZh": "实时白板讲解",
+          "labelEn": "Live Whiteboard",
+          "labelJa": "リアルタイム板書"
+        },
+        "cameraMotion": "match-cut",
+        "transitionIn": "swiss-wipe",
+        "sfxHits": [
+          {
+            "atSec": 18.214,
+            "kind": "transit",
+            "note": "A clean horizontal paper movement introduces the course."
+          },
+          {
+            "atSec": 20.357,
+            "kind": "orbit",
+            "note": "Soft mechanical articulation follows the branching skill path."
+          },
+          {
+            "atSec": 23.036,
+            "kind": "resolve",
+            "note": "A wooden stop marks the completed five-node structure."
+          },
+          {
+            "atSec": 23.571,
+            "kind": "shutter",
+            "note": "A short graphite contact begins the whiteboard passage."
+          },
+          {
+            "atSec": 27.321,
+            "kind": "resolve",
+            "note": "The final stroke leaves a small pocket of room tone."
+          }
+        ],
+        "visualDirection": "Play the complete Skill Map range from 18.214 to 23.571. Preserve the progressive U1 through U5 materialization and the visible course identity. Follow one connecting line into the first Excalidraw stroke at 23.571. Play the secondary range at 1.073333x through 27.857. Retain the original stroke order and the completed diagram. Keep the whiteboard square to the viewer."
+      },
+      {
+        "id": "cinema-control",
+        "index": 6,
+        "startSec": 27.857,
+        "endSec": 33.214,
+        "durationSec": 5.357,
+        "startBar": 13.0,
+        "endBar": 15.5,
+        "theme": "obsidian",
+        "eyebrow": "CRTV · CREATIVE STUDIO",
+        "titleZh": "先掌控镜头，再生成画面",
+        "titleEn": "Direct the Scene Before Rendering",
+        "titleJa": "生成の前に、演出を決める",
+        "purposeLineZh": "在等比例三维场景中，实时调整机位、视角和角色朝向。",
+        "purposeLineEn": "Control the camera and character inside a full-scale Blender set.",
+        "purposeLineJa": "実寸のBlender空間で、カメラと人物の向きを自在に調整。",
+        "sourceAct": "act-05-crtv",
+        "sourceStartSec": 173.0,
+        "sourceEndSec": 180.1,
+        "playbackRate": 1.325333,
+        "secondaryClip": null,
+        "cameraMotion": "orbit-tilt",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 27.857,
+            "kind": "orbit",
+            "note": "A camera-head bearing rotates into the architectural space."
+          },
+          {
+            "atSec": 29.464,
+            "kind": "transit",
+            "note": "A controlled mechanical slide accompanies the height adjustment."
+          },
+          {
+            "atSec": 31.071,
+            "kind": "shutter",
+            "note": "A lens detent marks the framing adjustment."
+          },
+          {
+            "atSec": 32.679,
+            "kind": "riser",
+            "note": "Build a brief tension toward the monitor image."
+          }
+        ],
+        "visualDirection": "Match the whiteboard perspective lines to the museum architecture. Frame the original 3D Storyboard so the actor orientation, camera controls and 16:9 monitor remain simultaneously visible. Follow the recorded height, look-at, field-of-view and character changes. Ease toward the monitor until its boundaries fill the picture. Maintain the original aspect ratio."
+      },
+      {
+        "id": "cinema-match",
+        "index": 7,
+        "startSec": 33.214,
+        "endSec": 38.571,
+        "durationSec": 5.357,
+        "startBar": 15.5,
+        "endBar": 18.0,
+        "theme": "obsidian",
+        "eyebrow": "CRTV · 1:1 FRAME MATCH",
+        "titleZh": "预演与成片，构图重合",
+        "titleEn": "The Preview Becomes the Film",
+        "titleJa": "プレビューと完成映像が一致",
+        "purposeLineZh": "同一机位、同一走位、同一构图。",
+        "purposeLineEn": "The same camera position, blocking and composition.",
+        "purposeLineJa": "カメラ位置、人物の動き、構図まで一致。",
+        "sourceAct": "act-05-crtv",
+        "sourceStartSec": 182.8,
+        "sourceEndSec": 187.2,
+        "playbackRate": 1.026667,
+        "secondaryClip": {
+          "sourceAct": "act-05-crtv",
+          "sourceStartSec": 187.6,
+          "sourceEndSec": 192.4,
+          "labelZh": "最终成片",
+          "labelEn": "Final Rendered Film",
+          "labelJa": "完成映像"
+        },
+        "cameraMotion": "match-cut",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 33.214,
+            "kind": "shutter",
+            "note": "A restrained film-gate movement introduces the pre-visualization."
+          },
+          {
+            "atSec": 35.357,
+            "kind": "transit",
+            "note": "A narrow mechanical seam moves across the registered image."
+          },
+          {
+            "atSec": 36.429,
+            "kind": "impact",
+            "note": "Deep cinematic arrival beneath the completed render with a stationary camera."
+          },
+          {
+            "atSec": 37.5,
+            "kind": "resolve",
+            "note": "A low sustained resonance holds the final composition."
+          }
+        ],
+        "visualDirection": "The signature reveal. Run both clips in synchronized normalized time from 33.214 to 37.500, with the final render at 1.12x. Begin with the full 3D Pre-Vis. Register the architectural edges and character silhouette. At 35.357 expose a vertical comparison seam, retaining identical scale and crop on both sides. Complete the 1:1 match cut at 36.429. Show the final image alone and hold its last frame from 37.500 to 38.571. No zoom, dissolve or added camera movement during the comparison."
+      },
+      {
+        "id": "cinema-assets",
+        "index": 8,
+        "startSec": 38.571,
+        "endSec": 45.0,
+        "durationSec": 6.429,
+        "startBar": 18.0,
+        "endBar": 21.0,
+        "theme": "paper",
+        "eyebrow": "CRTV · ASSET VAULT",
+        "titleZh": "一段视频，五类创作资产",
+        "titleEn": "One Video. Five Reusable Assets.",
+        "titleJa": "一本の映像から、五種類の制作素材へ",
+        "purposeLineZh": "把网络参考视频分解为角色、场景、运镜、表演与动作素材。",
+        "purposeLineEn": "Decompose online footage into characters, environments, camera paths, performance beats and motion.",
+        "purposeLineJa": "参考映像を人物、背景、カメラ軌道、演技、動作に分解。",
+        "sourceAct": "act-05-crtv",
+        "sourceStartSec": 194.8,
+        "sourceEndSec": 203.0,
+        "playbackRate": 1.275556,
+        "secondaryClip": null,
+        "cameraMotion": "push-in",
+        "transitionIn": "hard-cut",
+        "sfxHits": [
+          {
+            "atSec": 38.571,
+            "kind": "shutter",
+            "note": "A film transport stops against the reference frame."
+          },
+          {
+            "atSec": 40.179,
+            "kind": "extract",
+            "note": "A dry separation of layered film stock."
+          },
+          {
+            "atSec": 41.786,
+            "kind": "transit",
+            "note": "Five closely spaced physical placements follow the asset categories."
+          },
+          {
+            "atSec": 44.464,
+            "kind": "whoosh",
+            "note": "Carry the camera-path geometry toward the incoming map."
+          }
+        ],
+        "visualDirection": "Start on recognizable online reference footage inside the authentic Asset Vault. Follow the decomposition into reusable material. Use a fixed five-part localized editorial rail to identify character, scene, camera, performance and motion while the original footage progresses. Preserve actual asset previews. End on a camera-path contour that aligns with the next geographic route."
+      },
+      {
+        "id": "exploration-light",
+        "index": 9,
+        "startSec": 45.0,
+        "endSec": 54.643,
+        "durationSec": 9.643,
+        "startBar": 21.0,
+        "endBar": 25.5,
+        "theme": "paper",
+        "eyebrow": "EXPL · EXPLORATION STUDIO",
+        "titleZh": "出发之前，先看见现场",
+        "titleEn": "Scout the Location in Advance",
+        "titleJa": "出発前に、現地を下見する",
+        "purposeLineZh": "同步行程与地图，利用公开数据预演日照、阴影和拍摄视角。",
+        "purposeLineEn": "Map the itinerary and simulate sunlight, shadows and camera angles with public data.",
+        "purposeLineJa": "行程と地図を同期し、公開データで日照、影、撮影視点を再現。",
+        "sourceAct": "act-06-expl",
+        "sourceStartSec": 218.2,
+        "sourceEndSec": 223.0,
+        "playbackRate": 1.28,
+        "secondaryClip": {
+          "sourceAct": "act-06-expl",
+          "sourceStartSec": 225.0,
+          "sourceEndSec": 233.5,
+          "labelZh": "公开数据 · 三维白模",
+          "labelEn": "Public Data · 3D Whitebox",
+          "labelJa": "公開データ · 3D白模型"
+        },
+        "cameraMotion": "match-cut",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 45.0,
+            "kind": "transit",
+            "note": "A broad paper movement reveals the empty coastline."
+          },
+          {
+            "atSec": 46.071,
+            "kind": "impact",
+            "note": "Small tactile pin placement with minimal low-frequency weight."
+          },
+          {
+            "atSec": 48.75,
+            "kind": "orbit",
+            "note": "The flat map gives way to a spatial architectural view."
+          },
+          {
+            "atSec": 51.429,
+            "kind": "transit",
+            "note": "A subtle air movement follows the recorded shadow sweep."
+          },
+          {
+            "atSec": 54.107,
+            "kind": "riser",
+            "note": "Open the sound field toward the coastal flight."
+          }
+        ],
+        "visualDirection": "Run the virgin Dalian map and synchronized itinerary from 45.000 to 48.750. Preserve the empty starting state and the actual appearance of successive pins. Match the selected map coordinate to the public-data 3D Whitebox at 48.750. Run the secondary clip at 1.442424x through 54.643. Keep the sun movement, moving shadows and camera POV framing visible. Finish on a horizon line compatible with the flight."
+      },
+      {
+        "id": "exploration-flight",
+        "index": 10,
+        "startSec": 54.643,
+        "endSec": 64.286,
+        "durationSec": 9.643,
+        "startBar": 25.5,
+        "endBar": 30.0,
+        "theme": "obsidian",
+        "eyebrow": "EXPL · DALIAN COAST",
+        "titleZh": "沿海岸，预演整条航线",
+        "titleEn": "Rehearse the Coastal Flight",
+        "titleJa": "海岸線を飛行シミュレーション",
+        "purposeLineZh": "让地图上的路线，成为可以亲眼检验的飞行预演。",
+        "purposeLineEn": "Experience the planned route from the air before departure.",
+        "purposeLineJa": "出発前に、計画したルートを上空から確認。",
+        "sourceAct": "act-06-expl",
+        "sourceStartSec": 250.5,
+        "sourceEndSec": 263.5,
+        "playbackRate": 1.348148,
+        "secondaryClip": null,
+        "cameraMotion": "hard-cut",
+        "transitionIn": "match-cut",
+        "sfxHits": [
+          {
+            "atSec": 54.643,
+            "kind": "whoosh",
+            "note": "A wide air release marks the transition into open space."
+          },
+          {
+            "atSec": 58.929,
+            "kind": "riser",
+            "note": "Low orchestral and wind textures widen beneath the coastline."
+          },
+          {
+            "atSec": 62.143,
+            "kind": "resolve",
+            "note": "A broad harmonic release leaves the flight unobstructed."
+          },
+          {
+            "atSec": 63.75,
+            "kind": "transit",
+            "note": "The stereo field contracts toward a single point."
+          }
+        ],
+        "visualDirection": "Give the source flythrough the full canvas. Preserve the authentic aerial movement and coastline curvature without artificial banking or additional camera transforms. Keep the localized title in a quiet margin for the opening passage. Remove title, subtitle and technical markings by 60.000. Let the final two bars breathe over a clean uninterrupted flight. Cut from the geographic network to the software architecture."
+      },
+      {
+        "id": "engineering-diagnosis",
+        "index": 11,
+        "startSec": 64.286,
+        "endSec": 73.929,
+        "durationSec": 9.643,
+        "startBar": 30.0,
+        "endBar": 34.5,
+        "theme": "obsidian",
+        "eyebrow": "ENGR · ENGINEERING PLATFORM",
+        "titleZh": "从一张截图，追到跨仓库调用链",
+        "titleEn": "From a Screenshot to the Call Chain",
+        "titleJa": "不具合の画像から、リポジトリを横断する調査へ",
+        "purposeLineZh": "理解二十六个仓库的架构，将缺陷截图写入需求并规划修复。",
+        "purposeLineEn": "Understand 26 repositories and turn a defect screenshot into a repair plan.",
+        "purposeLineJa": "26のリポジトリを把握し、不具合の画像から修正計画を作成。",
+        "sourceAct": "act-07-engr",
+        "sourceStartSec": 274.3,
+        "sourceEndSec": 280.8,
+        "playbackRate": 1.348148,
+        "secondaryClip": {
+          "sourceAct": "act-07-engr",
+          "sourceStartSec": 295.0,
+          "sourceEndSec": 301.5,
+          "labelZh": "缺陷截图 → 修复计划",
+          "labelEn": "Defect Screenshot → Repair Plan",
+          "labelJa": "不具合の画像 → 修正計画"
+        },
+        "cameraMotion": "push-in",
+        "transitionIn": "hard-cut",
+        "sfxHits": [
+          {
+            "atSec": 64.286,
+            "kind": "impact",
+            "note": "Second and final full-frame slam with a compact industrial downbeat."
+          },
+          {
+            "atSec": 66.429,
+            "kind": "transit",
+            "note": "A rapid traversal follows the recorded repository arcs."
+          },
+          {
+            "atSec": 69.107,
+            "kind": "shutter",
+            "note": "A dry image-registration sound marks the defect screenshot."
+          },
+          {
+            "atSec": 71.25,
+            "kind": "extract",
+            "note": "A physical document separation accompanies requirement formation."
+          },
+          {
+            "atSec": 73.393,
+            "kind": "resolve",
+            "note": "A mechanical lock confirms the repair plan."
+          }
+        ],
+        "visualDirection": "Open on the authentic 26-repository Architecture Map. Follow one visible call-chain arc through the existing SVG network. Keep the repository count large enough to read. At 69.107 cut to the Decision Board, running the secondary clip at 1.348148x. Retain the defect screenshot, the requirement it informs and the Lead AI diagnosis in one coherent reading path. Conclude on the repair plan."
+      },
+      {
+        "id": "engineering-proof",
+        "index": 12,
+        "startSec": 73.929,
+        "endSec": 82.5,
+        "durationSec": 8.571,
+        "startBar": 34.5,
+        "endBar": 38.5,
+        "theme": "paper",
+        "eyebrow": "ENGR · EXECUTION & VERIFICATION",
+        "titleZh": "从代码改动，到真实后台验收",
+        "titleEn": "From Code Change to Live Verification",
+        "titleJa": "コード修正から実画面での検証まで",
+        "purposeLineZh": "任务跨越三条泳道，以自然语言驱动已登录后台的实际编辑验证。",
+        "purposeLineEn": "Follow three execution lanes and verify live admin edits with natural-language instructions.",
+        "purposeLineJa": "三つの実行レーンを経て、ログイン済みの管理画面で編集操作を検証。",
+        "sourceAct": "act-07-engr",
+        "sourceStartSec": 303.9,
+        "sourceEndSec": 311.2,
+        "playbackRate": 1.362667,
+        "secondaryClip": {
+          "sourceAct": "act-07-engr",
+          "sourceStartSec": 315.0,
+          "sourceEndSec": 326.5,
+          "labelZh": "真实浏览器验证 · 通过",
+          "labelEn": "Live Browser Verification · PASS",
+          "labelJa": "実ブラウザ検証 · 合格"
+        },
+        "cameraMotion": "split-compare",
+        "transitionIn": "swiss-wipe",
+        "sfxHits": [
+          {
+            "atSec": 73.929,
+            "kind": "transit",
+            "note": "Three mechanical rails engage in sequence."
+          },
+          {
+            "atSec": 76.071,
+            "kind": "shutter",
+            "note": "A short register movement marks the visible code difference."
+          },
+          {
+            "atSec": 78.75,
+            "kind": "whoosh",
+            "note": "The verification browser expands into the primary reading area."
+          },
+          {
+            "atSec": 81.964,
+            "kind": "resolve",
+            "note": "One heavy physical seal confirms the recorded green PASS result."
+          }
+        ],
+        "visualDirection": "Start the three-lane execution footage and the pre-authenticated verification footage concurrently. Give the task flow the left two thirds until 78.750, retaining Lane 1 through Lane 3, traces and Git Diff. Run the browser footage at 1.431111x from 73.929 to 81.964. Expand the live admin edit matrix and natural-language verification card to full width as execution finishes. Hold the genuine green PASS frame until 82.500. Preserve native browser content and result colors."
+      },
+      {
+        "id": "open-jaw",
+        "index": 13,
+        "startSec": 82.5,
+        "endSec": 90.0,
+        "durationSec": 7.5,
+        "startBar": 38.5,
+        "endBar": 42.0,
+        "theme": "obsidian",
+        "eyebrow": "REINLAB LLC · ANALYSIS OS",
+        "titleZh": "五座实验室在线",
+        "titleEn": "Five Laboratories Online",
+        "titleJa": "五つのラボが稼働中",
+        "purposeLineZh": "自动化工作台与数据工程台，信号正在汇合。",
+        "purposeLineEn": "Automation and Data sectors are converging.",
+        "purposeLineJa": "自動化区画とデータ区画の信号が合流。",
+        "sourceAct": "act-08-open-jaw",
+        "sourceStartSec": 342.4,
+        "sourceEndSec": 354.643,
+        "playbackRate": 1.0,
+        "secondaryClip": {
+          "sourceAct": "act-08-open-jaw",
+          "sourceStartSec": 340.257,
+          "sourceEndSec": 342.4,
+          "labelZh": "自动化工作台 × 数据工程台",
+          "labelEn": "AUTO × DATA",
+          "labelJa": "自動化区画 × データ区画"
+        },
+        "cameraMotion": "hard-cut",
+        "transitionIn": "hard-cut",
+        "sfxHits": [
+          {
+            "atSec": 82.5,
+            "kind": "transit",
+            "note": "An archive mechanism returns to its original position."
+          },
+          {
+            "atSec": 83.571,
+            "kind": "riser",
+            "note": "Two opposing mechanical frequencies converge."
+          },
+          {
+            "atSec": 84.643,
+            "kind": "glitch",
+            "note": "A single signal interruption collapses the score through a 440Hz low-pass filter."
+          },
+          {
+            "atSec": 85.179,
+            "kind": "shutter",
+            "note": "A dry relay opens the centered security broadcast."
+          },
+          {
+            "atSec": 88.929,
+            "kind": "open-jaw-cut",
+            "note": "Razor shear at bar 41.5. Sever the picture and musical stems simultaneously. Retain only the physical after-ring."
+          }
+        ],
+        "visualDirection": "From 82.500 to 84.643 use the secondary convergence footage at native speed. Hold the wordmark and five-laboratory status while AUTO and DATA approach. At 84.643 run source 342.400 through 342.900 for the original signal interruption. Reveal the incomplete infinity symbol against #080808. Use source 342.900 through 344.543, then join on the matching stationary symbol to source 351.429 through 353.571. Keep the cold security broadcast isolated. At 88.929 reproduce the original razor shear and replace all imagery with solid #080808 through 90.000. The final 1.071 seconds contain no typography, logo or additional picture movement."
+      }
+    ],
+    "voClips": [
+      {
+        "id": "vo-access",
+        "sceneId": "access-os",
+        "atSec": 0.268,
+        "endSec": 4.018,
+        "maxDurationSec": 3.75,
+        "role": "narrator",
+        "zh": "个人AI操作系统，为研究与创作而生。",
+        "en": "A personal AI operating system for research and creation.",
+        "ja": "研究と創作のための、個人向けAI OS。"
+      },
+      {
+        "id": "vo-archive",
+        "sceneId": "archive-five",
+        "atSec": 4.286,
+        "endSec": 7.5,
+        "maxDurationSec": 3.214,
+        "role": "narrator",
+        "zh": "五座实验室在线，共用一个档案馆。",
+        "en": "Five labs online. One shared archive.",
+        "ja": "五つのラボが稼働。アーカイブは一つ。"
+      },
+      {
+        "id": "vo-research-network",
+        "sceneId": "research-network",
+        "atSec": 9.107,
+        "endSec": 14.464,
+        "maxDurationSec": 5.357,
+        "role": "narrator",
+        "zh": "预算上限二十元。六名智能体分头调查，交换发现。",
+        "en": "Set a twenty-yuan limit. Six AI researchers share their findings.",
+        "ja": "予算の上限は二十元。六つのAIが調査結果を共有。"
+      },
+      {
+        "id": "vo-research-provenance",
+        "sceneId": "research-provenance",
+        "atSec": 15.0,
+        "endSec": 17.946,
+        "maxDurationSec": 2.946,
+        "role": "narrator",
+        "zh": "循着引文，直达原始文献。",
+        "en": "Trace the citation to its source.",
+        "ja": "引用から原典へ。"
+      },
+      {
+        "id": "vo-skill-map",
+        "sceneId": "curriculum-live",
+        "atSec": 18.75,
+        "endSec": 23.036,
+        "maxDurationSec": 4.286,
+        "role": "narrator",
+        "zh": "从零学苏美尔语，先铺开五个技能节点。",
+        "en": "Five skills chart a path into Sumerian.",
+        "ja": "シュメール語の入門課程を、五つの技能で構成。"
+      },
+      {
+        "id": "vo-whiteboard",
+        "sceneId": "curriculum-live",
+        "atSec": 23.571,
+        "endSec": 27.321,
+        "maxDurationSec": 3.75,
+        "role": "narrator",
+        "zh": "白板上，结构一笔一笔展开。",
+        "en": "Watch the diagram take shape, stroke by stroke.",
+        "ja": "ホワイトボードに図が一筆ずつ現れる。"
+      },
+      {
+        "id": "vo-cinema-control",
+        "sceneId": "cinema-control",
+        "atSec": 28.393,
+        "endSec": 32.679,
+        "maxDurationSec": 4.286,
+        "role": "narrator",
+        "zh": "压低机位。让角色转身。监视器同步响应。",
+        "en": "Lower the camera. Turn the character. Watch the monitor.",
+        "ja": "カメラを下げ、人物の向きを変える。映像も連動。"
+      },
+      {
+        "id": "vo-cinema-preview",
+        "sceneId": "cinema-match",
+        "atSec": 33.214,
+        "endSec": 35.357,
+        "maxDurationSec": 2.143,
+        "role": "narrator",
+        "zh": "记住这道轮廓。",
+        "en": "Follow the silhouette.",
+        "ja": "輪郭に注目。"
+      },
+      {
+        "id": "vo-cinema-render",
+        "sceneId": "cinema-match",
+        "atSec": 36.429,
+        "endSec": 38.304,
+        "maxDurationSec": 1.875,
+        "role": "narrator",
+        "zh": "成片，分毫不差。",
+        "en": "Same frame. Final render.",
+        "ja": "構図は完全一致。"
+      },
+      {
+        "id": "vo-cinema-assets",
+        "sceneId": "cinema-assets",
+        "atSec": 39.107,
+        "endSec": 44.464,
+        "maxDurationSec": 5.357,
+        "role": "narrator",
+        "zh": "网络视频拆成角色、场景、运镜、表演和动作，随时复用。",
+        "en": "Turn online footage into reusable characters, sets, camera paths, performances and motion.",
+        "ja": "ネット映像を人物、背景、カメラ軌道、演技、動きに分けて再利用。"
+      },
+      {
+        "id": "vo-exploration-map",
+        "sceneId": "exploration-light",
+        "atSec": 45.268,
+        "endSec": 48.482,
+        "maxDurationSec": 3.214,
+        "role": "narrator",
+        "zh": "行程排定，大连海岸逐站落标。",
+        "en": "Each stop appears on Dalian’s coastal map.",
+        "ja": "大連の海岸に、行程順で地点を表示。"
+      },
+      {
+        "id": "vo-exploration-whitebox",
+        "sceneId": "exploration-light",
+        "atSec": 49.286,
+        "endSec": 54.107,
+        "maxDurationSec": 4.821,
+        "role": "narrator",
+        "zh": "用公开数据搭起街区，提前看清阴影落点。",
+        "en": "Model the city with public data. See where shadows fall.",
+        "ja": "公開データで街を立体化。影の位置を予測。"
+      },
+      {
+        "id": "vo-exploration-flight",
+        "sceneId": "exploration-flight",
+        "atSec": 55.714,
+        "endSec": 59.464,
+        "maxDurationSec": 3.75,
+        "role": "narrator",
+        "zh": "出发前，先沿航线飞一遍。",
+        "en": "Fly the route before setting out.",
+        "ja": "出発前に、海沿いの飛行ルートを確認。"
+      },
+      {
+        "id": "vo-engineering-map",
+        "sceneId": "engineering-diagnosis",
+        "atSec": 64.821,
+        "endSec": 68.571,
+        "maxDurationSec": 3.75,
+        "role": "narrator",
+        "zh": "追踪横跨二十六个仓库的调用链。",
+        "en": "Trace calls across twenty-six repositories.",
+        "ja": "二十六のリポジトリ間で呼び出しを追跡。"
+      },
+      {
+        "id": "vo-engineering-requirement",
+        "sceneId": "engineering-diagnosis",
+        "atSec": 69.107,
+        "endSec": 73.393,
+        "maxDurationSec": 4.286,
+        "role": "narrator",
+        "zh": "缺陷截图写进需求，智能体给出修复方案。",
+        "en": "A bug screenshot becomes a requirement. AI plans the fix.",
+        "ja": "不具合の画像を要件に反映。AIが修正案を提示。"
+      },
+      {
+        "id": "vo-engineering-execution",
+        "sceneId": "engineering-proof",
+        "atSec": 74.464,
+        "endSec": 78.214,
+        "maxDurationSec": 3.75,
+        "role": "narrator",
+        "zh": "任务走过三条泳道，逐行核对改动。",
+        "en": "Three lanes. Every code change in view.",
+        "ja": "タスクは三つのレーンへ。差分を確認。"
+      },
+      {
+        "id": "vo-engineering-pass",
+        "sceneId": "engineering-proof",
+        "atSec": 78.75,
+        "endSec": 82.232,
+        "maxDurationSec": 3.482,
+        "role": "narrator",
+        "zh": "在真实后台验证编辑操作。通过。",
+        "en": "Test edits in the live admin panel. Pass.",
+        "ja": "管理画面で編集を検証。合格。"
+      },
+      {
+        "id": "vo-security-lockdown",
+        "sceneId": "open-jaw",
+        "atSec": 85.179,
+        "endSec": 88.393,
+        "maxDurationSec": 3.214,
+        "role": "security",
+        "zh": "信号汇合。立即封锁两区。",
+        "en": "Signals converging. Lock down both sectors.",
+        "ja": "信号合流。両区画を封鎖。"
+      }
+    ],
+    "subtitles": [
+      {
+        "atSec": 0.268,
+        "endSec": 4.018,
+        "voice": "narrator",
+        "zh": "个人AI操作系统，为研究与创作而生。",
+        "en": "A personal AI operating system for research and creation.",
+        "ja": "研究と創作のための、個人向けAI OS。"
+      },
+      {
+        "atSec": 4.286,
+        "endSec": 7.5,
+        "voice": "narrator",
+        "zh": "五座实验室在线，共用一个档案馆。",
+        "en": "Five labs online. One shared archive.",
+        "ja": "五つのラボが稼働。アーカイブは一つ。"
+      },
+      {
+        "atSec": 9.107,
+        "endSec": 14.464,
+        "voice": "narrator",
+        "zh": "预算上限二十元。六名智能体分头调查，交换发现。",
+        "en": "Set a twenty-yuan limit. Six AI researchers share their findings.",
+        "ja": "予算の上限は二十元。六つのAIが調査結果を共有。"
+      },
+      {
+        "atSec": 15.0,
+        "endSec": 17.946,
+        "voice": "narrator",
+        "zh": "循着引文，直达原始文献。",
+        "en": "Trace the citation to its source.",
+        "ja": "引用から原典へ。"
+      },
+      {
+        "atSec": 18.75,
+        "endSec": 23.036,
+        "voice": "narrator",
+        "zh": "从零学苏美尔语，先铺开五个技能节点。",
+        "en": "Five skills chart a path into Sumerian.",
+        "ja": "シュメール語の入門課程を、五つの技能で構成。"
+      },
+      {
+        "atSec": 23.571,
+        "endSec": 27.321,
+        "voice": "narrator",
+        "zh": "白板上，结构一笔一笔展开。",
+        "en": "Watch the diagram take shape, stroke by stroke.",
+        "ja": "ホワイトボードに図が一筆ずつ現れる。"
+      },
+      {
+        "atSec": 28.393,
+        "endSec": 32.679,
+        "voice": "narrator",
+        "zh": "压低机位。让角色转身。监视器同步响应。",
+        "en": "Lower the camera. Turn the character. Watch the monitor.",
+        "ja": "カメラを下げ、人物の向きを変える。映像も連動。"
+      },
+      {
+        "atSec": 33.214,
+        "endSec": 35.357,
+        "voice": "narrator",
+        "zh": "记住这道轮廓。",
+        "en": "Follow the silhouette.",
+        "ja": "輪郭に注目。"
+      },
+      {
+        "atSec": 36.429,
+        "endSec": 38.304,
+        "voice": "narrator",
+        "zh": "成片，分毫不差。",
+        "en": "Same frame. Final render.",
+        "ja": "構図は完全一致。"
+      },
+      {
+        "atSec": 39.107,
+        "endSec": 44.464,
+        "voice": "narrator",
+        "zh": "网络视频拆成角色、场景、运镜、表演和动作，随时复用。",
+        "en": "Turn online footage into reusable characters, sets, camera paths, performances and motion.",
+        "ja": "ネット映像を人物、背景、カメラ軌道、演技、動きに分けて再利用。"
+      },
+      {
+        "atSec": 45.268,
+        "endSec": 48.482,
+        "voice": "narrator",
+        "zh": "行程排定，大连海岸逐站落标。",
+        "en": "Each stop appears on Dalian’s coastal map.",
+        "ja": "大連の海岸に、行程順で地点を表示。"
+      },
+      {
+        "atSec": 49.286,
+        "endSec": 54.107,
+        "voice": "narrator",
+        "zh": "用公开数据搭起街区，提前看清阴影落点。",
+        "en": "Model the city with public data. See where shadows fall.",
+        "ja": "公開データで街を立体化。影の位置を予測。"
+      },
+      {
+        "atSec": 55.714,
+        "endSec": 59.464,
+        "voice": "narrator",
+        "zh": "出发前，先沿航线飞一遍。",
+        "en": "Fly the route before setting out.",
+        "ja": "出発前に、海沿いの飛行ルートを確認。"
+      },
+      {
+        "atSec": 64.821,
+        "endSec": 68.571,
+        "voice": "narrator",
+        "zh": "追踪横跨二十六个仓库的调用链。",
+        "en": "Trace calls across twenty-six repositories.",
+        "ja": "二十六のリポジトリ間で呼び出しを追跡。"
+      },
+      {
+        "atSec": 69.107,
+        "endSec": 73.393,
+        "voice": "narrator",
+        "zh": "缺陷截图写进需求，智能体给出修复方案。",
+        "en": "A bug screenshot becomes a requirement. AI plans the fix.",
+        "ja": "不具合の画像を要件に反映。AIが修正案を提示。"
+      },
+      {
+        "atSec": 74.464,
+        "endSec": 78.214,
+        "voice": "narrator",
+        "zh": "任务走过三条泳道，逐行核对改动。",
+        "en": "Three lanes. Every code change in view.",
+        "ja": "タスクは三つのレーンへ。差分を確認。"
+      },
+      {
+        "atSec": 78.75,
+        "endSec": 82.232,
+        "voice": "narrator",
+        "zh": "在真实后台验证编辑操作。通过。",
+        "en": "Test edits in the live admin panel. Pass.",
+        "ja": "管理画面で編集を検証。合格。"
+      },
+      {
+        "atSec": 85.179,
+        "endSec": 88.393,
+        "voice": "security",
+        "zh": "信号汇合。立即封锁两区。",
+        "en": "Signals converging. Lock down both sectors.",
+        "ja": "信号合流。両区画を封鎖。"
+      }
+    ]
+  },
+  "sizzle40": {
+    "tier": "sizzle40",
+    "totalSec": 40.0,
+    "bars": 18.667,
+    "frames60": 2400,
+    "openJawCutSec": 39.0,
+    "musicArc": [
+      {
+        "startSec": 0.0,
+        "endSec": 4.286,
+        "bars": "0-2",
+        "energy": "ignition",
+        "notes": "Start at full authority. A dry steel impact, a short sub-bass column and a tightly gated quarter-note pulse establish 112 BPM. Expose the opening voice immediately. Introduce a mechanical eighth-note pattern as the archive appears."
+      },
+      {
+        "startSec": 4.286,
+        "endSec": 12.857,
+        "bars": "2-6",
+        "energy": "intelligence accelerating",
+        "notes": "Interlock six short relay transients against a steady low pulse. Introduce muted percussion as the citation opens. Transfer the same rhythmic pattern into five distinct skill-node accents. Keep the center channel clear for narration."
+      },
+      {
+        "startSec": 12.857,
+        "endSec": 19.286,
+        "bars": "6-9",
+        "energy": "cinematic detonation",
+        "notes": "A mechanical lens impact introduces camera control. Strip percussion during the final eighth-note before bar 8. At 17.143 seconds, release a single deep film-gate strike and restore the full rhythmic spectrum under the finished image."
+      },
+      {
+        "startSec": 19.286,
+        "endSec": 24.643,
+        "bars": "9-11.5",
+        "energy": "spatial release",
+        "notes": "Place dry map-pin impacts across the stereo field. Replace the upper percussion with a low brushed-metal sweep during the shadow simulation. Open the stereo width over the coastline while retaining the underlying tempo."
+      },
+      {
+        "startSec": 24.643,
+        "endSec": 33.214,
+        "bars": "11.5-15.5",
+        "energy": "maximum execution",
+        "notes": "Build a precise sixteenth-note mechanical pattern beneath the architecture arcs. Introduce a compressed low drum at bar 13. Increase rhythmic density through the execution lanes, then remove the upper percussion for the live verification result. Land a heavy dry approval stamp."
+      },
+      {
+        "startSec": 33.214,
+        "endSec": 36.429,
+        "bars": "15.5-17",
+        "energy": "system interception",
+        "notes": "Collapse the stereo field toward mono. Alternate two heavy electromagnetic relay sounds for AUTO and DATA. Remove the kick at 35.357 seconds. Interrupt the remaining rhythm with a single controlled signal rupture at 35.893 seconds."
+      },
+      {
+        "startSec": 36.429,
+        "endSec": 39.0,
+        "bars": "17-18.2",
+        "energy": "cold containment",
+        "notes": "Terminate percussion. Sustain a restrained 440 Hz carrier beneath the narrow-band security transmission. Leave the final 429 milliseconds free of speech. Contract the carrier and its low-frequency pressure into the razor cut."
+      },
+      {
+        "startSec": 39.0,
+        "endSec": 40.0,
+        "bars": "18.2-18.667",
+        "energy": "absolute silence",
+        "notes": "Hard mute every channel at frame 2340. Preserve exactly 60 frames of digital silence and uninterrupted obsidian. No sting, tail, logo recovery or fade."
+      }
+    ],
+    "scenes": [
+      {
+        "id": "s40-access",
+        "index": 1,
+        "startSec": 0.0,
+        "endSec": 4.286,
+        "durationSec": 4.286,
+        "startBar": 0.0,
+        "endBar": 2.0,
+        "theme": "obsidian",
+        "eyebrow": "REINLAB LLC · ANALYSIS OS",
+        "titleZh": "个人 AI 研究与创作操作系统",
+        "titleEn": "Personal AI Research & Creation OS",
+        "titleJa": "研究と創作のためのパーソナルAI OS",
+        "kineticHitZh": "研究 · 创作 · 一体化",
+        "kineticHitEn": "Research. Create. Connect.",
+        "kineticHitJa": "研究・創作・統合",
+        "purposeLineZh": "七座实验室，统一归档。",
+        "purposeLineEn": "Seven laboratories. One unified archive.",
+        "purposeLineJa": "七つのラボを、一つのアーカイブへ。",
+        "sourceAct": "act-01-access",
+        "sourceStartSec": 0.0,
+        "sourceEndSec": 1.79984,
+        "playbackRate": 1.12,
+        "secondaryClip": {
+          "sourceAct": "act-02-archive",
+          "sourceStartSec": 15.0,
+          "sourceEndSec": 18.7506,
+          "playbackRate": 1.4,
+          "atSec": 1.607,
+          "endSec": 4.286,
+          "transition": "hard-cut"
+        },
+        "cameraMotion": "push-in",
+        "transitionIn": "Cold open from absolute black. Full-frame slam at frame 0.",
+        "sfxHits": [
+          {
+            "atSec": 0.0,
+            "type": "steel-lock",
+            "gainDb": -5
+          },
+          {
+            "atSec": 0.536,
+            "type": "relay-engage",
+            "gainDb": -16
+          },
+          {
+            "atSec": 1.607,
+            "type": "archive-gate",
+            "gainDb": -9
+          },
+          {
+            "atSec": 3.214,
+            "type": "cassette-seat",
+            "gainDb": -15
+          }
+        ],
+        "visualDirection": "Place the complete ReinLab LLC · Analysis OS wordmark and localized product definition on frame 0. Hold both fully legible through the first 96 frames. Set the white wordmark across eight columns over #080808. Confine the rotating Möbius wireframe to the right third. A single #FF6A00 registration line crosses the grid as the seven-laboratory archive replaces the wireframe at frame 96. Maintain the brand in the upper-left corner. Reveal the kinetic hit on the archive and hold through the scene boundary. Exclude credentials entirely."
+      },
+      {
+        "id": "s40-rsch",
+        "index": 2,
+        "startSec": 4.286,
+        "endSec": 8.571,
+        "durationSec": 4.285,
+        "startBar": 2.0,
+        "endBar": 4.0,
+        "theme": "paper",
+        "eyebrow": "RSCH · RESEARCH LABORATORY",
+        "titleZh": "多智能体深度研究",
+        "titleEn": "Multi-Agent Deep Research",
+        "titleJa": "マルチエージェント調査",
+        "kineticHitZh": "六路协作 · 结论溯源",
+        "kineticHitEn": "Six Agents. Traceable Evidence.",
+        "kineticHitJa": "六者連携・根拠追跡",
+        "purposeLineZh": "预算设限，六名智能体协作研究，结论直达原始文献。",
+        "purposeLineEn": "Cap spending, coordinate six agents and trace findings to primary sources.",
+        "purposeLineJa": "予算の上限を設定。六つのAIが連携し、結論から原典まで追跡。",
+        "sourceAct": "act-03-rsch",
+        "sourceStartSec": 39.857,
+        "sourceEndSec": 43.6062,
+        "playbackRate": 1.4,
+        "secondaryClip": {
+          "sourceAct": "act-03-rsch",
+          "sourceStartSec": 63.957,
+          "sourceEndSec": 66.3675,
+          "playbackRate": 1.5,
+          "atSec": 6.964,
+          "endSec": 8.571,
+          "transition": "match-cut"
+        },
+        "cameraMotion": "push-in",
+        "transitionIn": "Replace the archive emblem with the Communication Bus hub on the same grid intersection.",
+        "sfxHits": [
+          {
+            "atSec": 4.286,
+            "type": "relay-bank",
+            "gainDb": -10
+          },
+          {
+            "atSec": 4.821,
+            "type": "signal-route",
+            "gainDb": -18
+          },
+          {
+            "atSec": 5.893,
+            "type": "message-transfer",
+            "gainDb": -16
+          },
+          {
+            "atSec": 6.964,
+            "type": "document-release",
+            "gainDb": -10
+          },
+          {
+            "atSec": 8.036,
+            "type": "evidence-stamp",
+            "gainDb": -12
+          }
+        ],
+        "visualDirection": "Flip to #F4F3EF with #141213 typography. Keep all six agent nodes visible while live communication edges and incoming messages build. Anchor the kinetic hit in the upper-left four columns for 2.143 seconds. Follow one existing communication edge toward the report citation. Cut directly to the provenance drawer at frame 418. End with a readable citation and its original source occupying the dominant portion of the composition. Use a steady optical push with no impact zoom."
+      },
+      {
+        "id": "s40-curr",
+        "index": 3,
+        "startSec": 8.571,
+        "endSec": 12.857,
+        "durationSec": 4.286,
+        "startBar": 4.0,
+        "endBar": 6.0,
+        "theme": "paper",
+        "eyebrow": "CURR · CURRICULUM STUDIO",
+        "titleZh": "从零构建学科课程",
+        "titleEn": "Build a Complete Curriculum",
+        "titleJa": "ゼロから組み立てる学習課程",
+        "kineticHitZh": "从零起步 · 五步进阶",
+        "kineticHitEn": "Five Steps to Mastery",
+        "kineticHitJa": "基礎から・五段階",
+        "purposeLineZh": "一份课程纲要，生成五节点技能图谱与配套教材。",
+        "purposeLineEn": "Turn a course charter into five connected skills and learning materials.",
+        "purposeLineJa": "講座の設計書から、五つの技能と対応する教材を編成。",
+        "sourceAct": "act-04-curr",
+        "sourceStartSec": 102.171,
+        "sourceEndSec": 108.6,
+        "playbackRate": 1.5,
+        "secondaryClip": null,
+        "cameraMotion": "orbit-tilt",
+        "transitionIn": "Carry the citation underline into the first Skill Map connector.",
+        "sfxHits": [
+          {
+            "atSec": 8.571,
+            "type": "paper-register",
+            "gainDb": -12
+          },
+          {
+            "atSec": 9.107,
+            "type": "node-seat",
+            "gainDb": -17
+          },
+          {
+            "atSec": 9.643,
+            "type": "node-seat",
+            "gainDb": -16
+          },
+          {
+            "atSec": 10.179,
+            "type": "node-seat",
+            "gainDb": -15
+          },
+          {
+            "atSec": 10.714,
+            "type": "node-seat",
+            "gainDb": -14
+          },
+          {
+            "atSec": 11.25,
+            "type": "node-lock",
+            "gainDb": -12
+          },
+          {
+            "atSec": 12.321,
+            "type": "binding-close",
+            "gainDb": -14
+          }
+        ],
+        "visualDirection": "Retain the visible Sumerian course context. Begin near the first skill and execute one restrained perspective correction toward a frontal view of the complete map. Place the kinetic hit across the left columns for the first two seconds. Let the original five-node materialization provide the motion. Use orange only for the current learning path. Preserve the final connected structure and attached learning materials in a stable wide composition for the closing second."
+      },
+      {
+        "id": "s40-crtv-control",
+        "index": 4,
+        "startSec": 12.857,
+        "endSec": 15.0,
+        "durationSec": 2.143,
+        "startBar": 6.0,
+        "endBar": 7.0,
+        "theme": "obsidian",
+        "eyebrow": "CRTV · CREATIVE STUDIO",
+        "titleZh": "实时三维导演台",
+        "titleEn": "Live 3D Direction",
+        "titleJa": "リアルタイム3D演出",
+        "kineticHitZh": "机位可控 · 角色可调",
+        "kineticHitEn": "Direct Every Frame",
+        "kineticHitJa": "カメラ制御・人物演出",
+        "purposeLineZh": "实时调整机位、视角与角色朝向，监视器同步呈现。",
+        "purposeLineEn": "Control camera position, field of view and character orientation in real time.",
+        "purposeLineJa": "カメラ位置、画角、人物の向きを調整し、映像へ即時反映。",
+        "sourceAct": "act-05-crtv",
+        "sourceStartSec": 174.8,
+        "sourceEndSec": 177.3716,
+        "playbackRate": 1.2,
+        "secondaryClip": null,
+        "cameraMotion": "split-compare",
+        "transitionIn": "Full-frame slam at frame 771. Replace the completed Skill Map with the Blender stage.",
+        "sfxHits": [
+          {
+            "atSec": 12.857,
+            "type": "lens-mount-impact",
+            "gainDb": -6
+          },
+          {
+            "atSec": 13.393,
+            "type": "camera-rail",
+            "gainDb": -13
+          },
+          {
+            "atSec": 14.464,
+            "type": "focus-lock",
+            "gainDb": -12
+          }
+        ],
+        "visualDirection": "Divide the composition into a five-column control region and a seven-column live monitor. Preserve the original interaction between the Blender camera and the 16:9 output. Use a single orange crosshair to connect the camera position with its monitor framing. Hold the kinetic hit for 1.607 seconds. Finish with the monitor edges aligned perfectly to the incoming pre-visualization image."
+      },
+      {
+        "id": "s40-crtv-match",
+        "index": 5,
+        "startSec": 15.0,
+        "endSec": 19.286,
+        "durationSec": 4.286,
+        "startBar": 7.0,
+        "endBar": 9.0,
+        "theme": "obsidian",
+        "eyebrow": "CRTV · PRE-VIS / FINAL FILM",
+        "titleZh": "三维预演直达成片",
+        "titleEn": "Pre-Visualization to Final Film",
+        "titleJa": "3Dプリビズから完成映像へ",
+        "kineticHitZh": "预演 · 成片 · 一比一",
+        "kineticHitEn": "Same Frame. Final Film.",
+        "kineticHitJa": "同一構図・完成映像",
+        "purposeLineZh": "锁定三维构图，让预演与成片精准对应。",
+        "purposeLineEn": "Preserve the planned camera composition through final rendering.",
+        "purposeLineJa": "設計したカメラ構図を完成映像まで維持。",
+        "sourceAct": "act-05-crtv",
+        "sourceStartSec": 182.8,
+        "sourceEndSec": 184.943,
+        "playbackRate": 1.0,
+        "secondaryClip": {
+          "sourceAct": "act-05-crtv",
+          "sourceStartSec": 189.743,
+          "sourceEndSec": 191.886,
+          "playbackRate": 1.0,
+          "atSec": 17.143,
+          "endSec": 19.286,
+          "transition": "match-cut"
+        },
+        "cameraMotion": "match-cut",
+        "transitionIn": "Expand the existing monitor crop to the full cinematic image without moving its optical center.",
+        "sfxHits": [
+          {
+            "atSec": 15.0,
+            "type": "film-transport",
+            "gainDb": -13
+          },
+          {
+            "atSec": 16.875,
+            "type": "percussion-gate",
+            "gainDb": -18
+          },
+          {
+            "atSec": 17.143,
+            "type": "film-gate-strike",
+            "gainDb": -5
+          },
+          {
+            "atSec": 18.214,
+            "type": "cinema-pressure-release",
+            "gainDb": -14
+          }
+        ],
+        "visualDirection": "Make this the visual centerpiece. Play the 3D pre-visualization at native speed for one complete bar. Preserve the original aspect ratio, horizon, architectural vanishing point and character position. At frame 1029, replace it with the corresponding temporal phase of the finished film. Use an instantaneous single-frame edit with identical crop geometry. No dissolve, artificial motion bridge, flash or digital zoom. Keep a small 1:1 registration mark stationary across the cut. Present the kinetic hit over the finished image for the remaining bar."
+      },
+      {
+        "id": "s40-expl-plan",
+        "index": 6,
+        "startSec": 19.286,
+        "endSec": 22.5,
+        "durationSec": 3.214,
+        "startBar": 9.0,
+        "endBar": 10.5,
+        "theme": "paper",
+        "eyebrow": "EXPL · EXPLORATION STUDIO",
+        "titleZh": "旅行与实地拍摄规划",
+        "titleEn": "Travel & Field Production",
+        "titleJa": "旅程とロケ撮影の設計",
+        "kineticHitZh": "路线落图 · 光影预演",
+        "kineticHitEn": "Map Routes. Simulate Light.",
+        "kineticHitJa": "経路設計・日照予測",
+        "purposeLineZh": "同步行程与地图，在三维白模中预判日照、阴影和取景。",
+        "purposeLineEn": "Synchronize stops and simulate sunlight, shadows and camera positions.",
+        "purposeLineJa": "行程と地図を同期し、3Dモデルで日照、影、撮影位置を確認。",
+        "sourceAct": "act-06-expl",
+        "sourceStartSec": 218.2,
+        "sourceEndSec": 220.6105,
+        "playbackRate": 1.5,
+        "secondaryClip": {
+          "sourceAct": "act-06-expl",
+          "sourceStartSec": 227.5,
+          "sourceEndSec": 229.9105,
+          "playbackRate": 1.5,
+          "atSec": 20.893,
+          "endSec": 22.5,
+          "transition": "match-cut"
+        },
+        "cameraMotion": "match-cut",
+        "transitionIn": "Register the final film horizon against the coastline on the empty map.",
+        "sfxHits": [
+          {
+            "atSec": 19.286,
+            "type": "map-unfold",
+            "gainDb": -11
+          },
+          {
+            "atSec": 19.821,
+            "type": "map-pin",
+            "gainDb": -15
+          },
+          {
+            "atSec": 20.357,
+            "type": "map-pin",
+            "gainDb": -13
+          },
+          {
+            "atSec": 20.893,
+            "type": "model-extrusion",
+            "gainDb": -10
+          },
+          {
+            "atSec": 21.964,
+            "type": "shadow-sweep",
+            "gainDb": -16
+          }
+        ],
+        "visualDirection": "Begin with the unpopulated Dalian coastline. Preserve the synchronization between itinerary stops and emerging pins. Maintain the kinetic hit across both source segments for 2.679 seconds. At frame 1254, match a map location to the three-dimensional whitebox viewport. Favor the moving boundary between sunlight and shadow. Place a single orange north marker against the monochrome geometry. Keep the original simulation readable."
+      },
+      {
+        "id": "s40-expl-flight",
+        "index": 7,
+        "startSec": 22.5,
+        "endSec": 24.643,
+        "durationSec": 2.143,
+        "startBar": 10.5,
+        "endBar": 11.5,
+        "theme": "obsidian",
+        "eyebrow": "EXPL · COASTAL PREVIEW",
+        "titleZh": "沿海航线预演",
+        "titleEn": "Coastal Route Preview",
+        "titleJa": "海岸ルートの飛行プレビュー",
+        "kineticHitZh": "未出发 · 先飞越",
+        "kineticHitEn": "Fly Before Departure",
+        "kineticHitJa": "出発前に・空から",
+        "purposeLineZh": "出发前，以空中视角检查整段路线。",
+        "purposeLineEn": "Inspect the planned route from the air before departure.",
+        "purposeLineJa": "出発前に、計画したルートを上空から確認。",
+        "sourceAct": "act-06-expl",
+        "sourceStartSec": 252.5,
+        "sourceEndSec": 255.0716,
+        "playbackRate": 1.2,
+        "secondaryClip": null,
+        "cameraMotion": "hard-cut",
+        "transitionIn": "Cut from simulated ground-level framing to the original aerial coastal trajectory.",
+        "sfxHits": [
+          {
+            "atSec": 22.5,
+            "type": "air-pressure-release",
+            "gainDb": -10
+          },
+          {
+            "atSec": 23.571,
+            "type": "coastal-air",
+            "gainDb": -19
+          },
+          {
+            "atSec": 24.375,
+            "type": "mechanical-intake",
+            "gainDb": -15
+          }
+        ],
+        "visualDirection": "Give the coastline the entire canvas. Preserve the continuous native aerial movement and remove supplementary camera animation. Set the kinetic hit in a compact obsidian strip aligned to the lower-left grid for 1.607 seconds. Allow terrain and water to carry the visual contrast. End on the route curvature that most closely resembles the incoming repository connections."
+      },
+      {
+        "id": "s40-engr-diagnose",
+        "index": 8,
+        "startSec": 24.643,
+        "endSec": 27.857,
+        "durationSec": 3.214,
+        "startBar": 11.5,
+        "endBar": 13.0,
+        "theme": "paper",
+        "eyebrow": "ENGR · ENGINEERING PLATFORM",
+        "titleZh": "跨仓库架构与缺陷诊断",
+        "titleEn": "Cross-Repository Defect Diagnosis",
+        "titleJa": "リポジトリ横断の不具合診断",
+        "kineticHitZh": "一张截图 · 跨仓诊断",
+        "kineticHitEn": "One Screenshot. Trace Defects.",
+        "kineticHitJa": "画面一枚・横断診断",
+        "purposeLineZh": "贯通二十六个代码仓库，将缺陷截图直接写入开发需求。",
+        "purposeLineEn": "Connect 26 repositories and turn a defect screenshot into an engineering requirement.",
+        "purposeLineJa": "26のリポジトリを接続し、不具合の画像から開発要件を作成。",
+        "sourceAct": "act-07-engr",
+        "sourceStartSec": 274.3,
+        "sourceEndSec": 276.7105,
+        "playbackRate": 1.5,
+        "secondaryClip": {
+          "sourceAct": "act-07-engr",
+          "sourceStartSec": 294.0,
+          "sourceEndSec": 296.4105,
+          "playbackRate": 1.5,
+          "atSec": 26.25,
+          "endSec": 27.857,
+          "transition": "hard-cut"
+        },
+        "cameraMotion": "push-in",
+        "transitionIn": "Replace the coastline curvature with a repository call-chain arc on the same diagonal.",
+        "sfxHits": [
+          {
+            "atSec": 24.643,
+            "type": "network-engage",
+            "gainDb": -10
+          },
+          {
+            "atSec": 25.179,
+            "type": "connection-route",
+            "gainDb": -16
+          },
+          {
+            "atSec": 25.714,
+            "type": "connection-route",
+            "gainDb": -15
+          },
+          {
+            "atSec": 26.25,
+            "type": "document-insert",
+            "gainDb": -10
+          },
+          {
+            "atSec": 27.321,
+            "type": "diagnostic-lock",
+            "gainDb": -12
+          }
+        ],
+        "visualDirection": "Expose the complete 26-repository architecture as a single readable network. Let the original SVG call chains draw across the map. Reinforce the repository count with large condensed typography in an unused grid bay. At frame 1575, replace the network with the Decision Board and the attached defect screenshot. Anchor the kinetic hit across the transition. Follow the image into the requirement area with a restrained continuous push."
+      },
+      {
+        "id": "s40-engr-execute",
+        "index": 9,
+        "startSec": 27.857,
+        "endSec": 33.214,
+        "durationSec": 5.357,
+        "startBar": 13.0,
+        "endBar": 15.5,
+        "theme": "paper",
+        "eyebrow": "ENGR · EXECUTION / VERIFICATION",
+        "titleZh": "自主开发与浏览器实测",
+        "titleEn": "Autonomous Coding & Live Verification",
+        "titleJa": "自律開発とブラウザ実機検証",
+        "kineticHitZh": "自主修复 · 实测通过",
+        "kineticHitEn": "Code. Verify. Pass.",
+        "kineticHitJa": "自律修正・検証合格",
+        "purposeLineZh": "任务跨三条执行通道推进，真实浏览器完成自然语言验收。",
+        "purposeLineEn": "Run three execution lanes and verify the result in a live browser using natural language.",
+        "purposeLineJa": "三つの実行レーンで開発を進め、自然言語の指示でブラウザ検証を実施。",
+        "sourceAct": "act-07-engr",
+        "sourceStartSec": 306.379,
+        "sourceEndSec": 311.2,
+        "playbackRate": 1.5,
+        "secondaryClip": {
+          "sourceAct": "act-07-engr",
+          "sourceStartSec": 323.2855,
+          "sourceEndSec": 326.5,
+          "playbackRate": 1.5,
+          "atSec": 31.071,
+          "endSec": 33.214,
+          "transition": "hard-cut"
+        },
+        "cameraMotion": "split-compare",
+        "transitionIn": "Full-frame slam at frame 1671. The requirement becomes the active execution board.",
+        "sfxHits": [
+          {
+            "atSec": 27.857,
+            "type": "execution-impact",
+            "gainDb": -5
+          },
+          {
+            "atSec": 28.393,
+            "type": "task-transfer",
+            "gainDb": -14
+          },
+          {
+            "atSec": 28.929,
+            "type": "task-transfer",
+            "gainDb": -13
+          },
+          {
+            "atSec": 29.464,
+            "type": "task-transfer",
+            "gainDb": -12
+          },
+          {
+            "atSec": 30.536,
+            "type": "diff-resolve",
+            "gainDb": -12
+          },
+          {
+            "atSec": 31.071,
+            "type": "browser-engage",
+            "gainDb": -11
+          },
+          {
+            "atSec": 32.143,
+            "type": "verification-stamp",
+            "gainDb": -6
+          }
+        ],
+        "visualDirection": "Keep the three execution lanes visible together. Follow active task movement from left to right while preserving the source traces, Git Diff and streaming output. Hold the kinetic hit for the first 2.143 seconds. At frame 1864, cut to the authenticated administrative editing matrix and natural-language verification card. Preserve the original green PASS indicator as the only semantic green accent in the trailer. Give the actual result maximum visual priority. Hold the final verification image steady through the transition."
+      },
+      {
+        "id": "s40-open-jaw-convergence",
+        "index": 10,
+        "startSec": 33.214,
+        "endSec": 36.429,
+        "durationSec": 3.215,
+        "startBar": 15.5,
+        "endBar": 17.0,
+        "theme": "obsidian",
+        "eyebrow": "AUTO / DATA · RESTRICTED SECTORS",
+        "titleZh": "自动化工作台与数据工程台",
+        "titleEn": "Automation & Data Engineering",
+        "titleJa": "自動化・データエンジニアリング",
+        "kineticHitZh": "自动化 · 数据工程",
+        "kineticHitEn": "Automation. Data Engineering.",
+        "kineticHitJa": "自動化・データ工学",
+        "purposeLineZh": "两座实验室开始接入，访问权限随即冻结。",
+        "purposeLineEn": "Two more laboratories begin connecting. Access locks.",
+        "purposeLineJa": "二つのラボが接続を開始。アクセスを凍結。",
+        "sourceAct": "act-08-open-jaw",
+        "sourceStartSec": 338.6494,
+        "sourceEndSec": 342.4,
+        "playbackRate": 1.4,
+        "secondaryClip": {
+          "sourceAct": "act-08-open-jaw",
+          "sourceStartSec": 342.4,
+          "sourceEndSec": 342.89848,
+          "playbackRate": 0.93,
+          "atSec": 35.893,
+          "endSec": 36.429,
+          "transition": "hard-cut"
+        },
+        "cameraMotion": "hard-cut",
+        "transitionIn": "Invert the paper field to #080808 while retaining the verification panel's central registration axis.",
+        "sfxHits": [
+          {
+            "atSec": 33.214,
+            "type": "sector-relay-left",
+            "gainDb": -10
+          },
+          {
+            "atSec": 34.286,
+            "type": "sector-relay-right",
+            "gainDb": -10
+          },
+          {
+            "atSec": 35.357,
+            "type": "magnetic-lockdown",
+            "gainDb": -8
+          },
+          {
+            "atSec": 35.893,
+            "type": "signal-rupture",
+            "gainDb": -7
+          }
+        ],
+        "visualDirection": "Place AUTO and DATA on opposing halves of the grid, separated by a single 1px orange vertical line. Hold the localized kinetic hit for 2.143 seconds. Advance the two original sector graphics toward the same central point. Remove surrounding labels as the connection tightens. At frame 2154, use the original signal interruption as one contained event. Keep the camera perfectly stationary. Avoid supplementary distortion, repeated flashes and decorative light effects."
+      },
+      {
+        "id": "s40-open-jaw-cut",
+        "index": 11,
+        "startSec": 36.429,
+        "endSec": 40.0,
+        "durationSec": 3.571,
+        "startBar": 17.0,
+        "endBar": 18.667,
+        "theme": "obsidian",
+        "eyebrow": "REINLAB LLC · ANALYSIS OS",
+        "titleZh": "访问中断",
+        "titleEn": "Access Interrupted",
+        "titleJa": "アクセス遮断",
+        "kineticHitZh": "信号中断 · 待命",
+        "kineticHitEn": "Signal Lost. Stand By.",
+        "kineticHitJa": "通信途絶・待機せよ",
+        "purposeLineZh": "自动化与数据工程，等待重新接入。",
+        "purposeLineEn": "Automation and data engineering await reconnection.",
+        "purposeLineJa": "自動化とデータ工学の再接続を待機。",
+        "sourceAct": "act-08-open-jaw",
+        "sourceStartSec": 349.7145,
+        "sourceEndSec": 353.571,
+        "playbackRate": 1.5,
+        "secondaryClip": {
+          "sourceAct": "act-08-open-jaw",
+          "sourceStartSec": 353.571,
+          "sourceEndSec": 354.571,
+          "playbackRate": 1.0,
+          "atSec": 39.0,
+          "endSec": 40.0,
+          "transition": "open-jaw-cut"
+        },
+        "cameraMotion": "hard-cut",
+        "transitionIn": "Resolve the interrupted signal into the original open infinity silhouette against pure obsidian.",
+        "sfxHits": [
+          {
+            "atSec": 36.429,
+            "type": "pa-channel-open",
+            "gainDb": -14
+          },
+          {
+            "atSec": 36.429,
+            "type": "muffled-440hz-carrier",
+            "gainDb": -25
+          },
+          {
+            "atSec": 38.571,
+            "type": "pa-channel-close",
+            "gainDb": -16
+          },
+          {
+            "atSec": 39.0,
+            "type": "open-jaw-cut",
+            "gainDb": -6
+          }
+        ],
+        "visualDirection": "Center the incomplete infinity silhouette on #080808. Leave the opening visibly unresolved. Set ReinLab LLC · Analysis OS above the symbol and the localized security instruction below it. Hold the complete composition from frame 2186 through frame 2339. Use one static #FF6A00 registration stroke at the unclosed edge. Deliver the PA voice in narrow mono with a restrained 440 Hz carrier. At frame 2340, execute an instantaneous razor shear, truncating its transient at the boundary. Override the remaining source image with solid #080808. Frames 2340 through 2399 contain no visible elements and no audio."
+      }
+    ],
+    "voClips": [
+      {
+        "id": "s40-vo-access",
+        "sceneId": "s40-access",
+        "atSec": 0.0,
+        "endSec": 4.018,
+        "maxDurationSec": 4.018,
+        "role": "narrator",
+        "zh": "ReinLab，个人AI研究与创作系统。",
+        "en": "ReinLab. Your personal AI operating system for research and creation.",
+        "ja": "レインラボ。研究と創作のためのパーソナルAI。"
+      },
+      {
+        "id": "s40-vo-rsch",
+        "sceneId": "s40-rsch",
+        "atSec": 4.286,
+        "endSec": 8.304,
+        "maxDurationSec": 4.018,
+        "role": "narrator",
+        "zh": "六名智能体协作。每个结论，都能溯源。",
+        "en": "Six agents investigate. Trace each claim to its source.",
+        "ja": "六つのAIが連携。結論から原典へ。"
+      },
+      {
+        "id": "s40-vo-curr",
+        "sceneId": "s40-curr",
+        "atSec": 8.571,
+        "endSec": 12.589,
+        "maxDurationSec": 4.018,
+        "role": "narrator",
+        "zh": "从零学苏美尔语。五步进阶。",
+        "en": "Learn Sumerian, one skill at a time.",
+        "ja": "シュメール語を基礎から。五段階で習得。"
+      },
+      {
+        "id": "s40-vo-control",
+        "sceneId": "s40-crtv-control",
+        "atSec": 12.857,
+        "endSec": 14.732,
+        "maxDurationSec": 1.875,
+        "role": "narrator",
+        "zh": "定机位，调视角。",
+        "en": "Set the camera height.",
+        "ja": "カメラの高さを設定。"
+      },
+      {
+        "id": "s40-vo-match",
+        "sceneId": "s40-crtv-match",
+        "atSec": 15.0,
+        "endSec": 19.018,
+        "maxDurationSec": 4.018,
+        "role": "narrator",
+        "zh": "从三维预演到成片，构图丝毫不变。",
+        "en": "From preview to final film, the framing holds.",
+        "ja": "三次元プレビューから本編へ。構図はそのまま。"
+      },
+      {
+        "id": "s40-vo-plan",
+        "sceneId": "s40-expl-plan",
+        "atSec": 19.286,
+        "endSec": 22.232,
+        "maxDurationSec": 2.946,
+        "role": "narrator",
+        "zh": "标出路线，推演光影。",
+        "en": "Plot the route. Test the light.",
+        "ja": "ルートを引き、日照を予測。"
+      },
+      {
+        "id": "s40-vo-flight",
+        "sceneId": "s40-expl-flight",
+        "atSec": 22.5,
+        "endSec": 24.375,
+        "maxDurationSec": 1.875,
+        "role": "narrator",
+        "zh": "出发前，先飞一遍。",
+        "en": "Fly it before departure.",
+        "ja": "出発前に、上空から。"
+      },
+      {
+        "id": "s40-vo-diagnose",
+        "sceneId": "s40-engr-diagnose",
+        "atSec": 24.643,
+        "endSec": 27.589,
+        "maxDurationSec": 2.946,
+        "role": "narrator",
+        "zh": "一张截图，跨仓定位缺陷。",
+        "en": "One screenshot. Trace the bug across repositories.",
+        "ja": "不具合の画像から、原因を特定。"
+      },
+      {
+        "id": "s40-vo-execute",
+        "sceneId": "s40-engr-execute",
+        "atSec": 27.857,
+        "endSec": 31.875,
+        "maxDurationSec": 4.018,
+        "role": "narrator",
+        "zh": "智能体修复代码。浏览器实测。",
+        "en": "Agents write the fix. A live browser runs the test.",
+        "ja": "AIがコードを修正。ブラウザで検証。"
+      },
+      {
+        "id": "s40-vo-pass",
+        "sceneId": "s40-engr-execute",
+        "atSec": 32.143,
+        "endSec": 32.946,
+        "maxDurationSec": 0.803,
+        "role": "narrator",
+        "zh": "通过。",
+        "en": "Passed.",
+        "ja": "合格。"
+      },
+      {
+        "id": "s40-vo-convergence",
+        "sceneId": "s40-open-jaw-convergence",
+        "atSec": 33.214,
+        "endSec": 35.625,
+        "maxDurationSec": 2.411,
+        "role": "narrator",
+        "zh": "自动化。数据工程。",
+        "en": "Automation. Data engineering.",
+        "ja": "自動化。データ工学。"
+      },
+      {
+        "id": "s40-vo-security",
+        "sceneId": "s40-open-jaw-cut",
+        "atSec": 36.429,
+        "endSec": 38.571,
+        "maxDurationSec": 2.142,
+        "role": "security",
+        "zh": "信号中断。待命。",
+        "en": "Signal lost. Stand by.",
+        "ja": "通信途絶。待機せよ。"
+      }
+    ],
+    "subtitles": [
+      {
+        "atSec": 0.0,
+        "endSec": 4.018,
+        "voice": "narrator",
+        "zh": "ReinLab，个人AI研究与创作系统。",
+        "en": "ReinLab. Your personal AI operating system for research and creation.",
+        "ja": "レインラボ。研究と創作のためのパーソナルAI。"
+      },
+      {
+        "atSec": 4.286,
+        "endSec": 8.304,
+        "voice": "narrator",
+        "zh": "六名智能体协作。每个结论，都能溯源。",
+        "en": "Six agents investigate. Trace each claim to its source.",
+        "ja": "六つのAIが連携。結論から原典へ。"
+      },
+      {
+        "atSec": 8.571,
+        "endSec": 12.589,
+        "voice": "narrator",
+        "zh": "从零学苏美尔语。五步进阶。",
+        "en": "Learn Sumerian, one skill at a time.",
+        "ja": "シュメール語を基礎から。五段階で習得。"
+      },
+      {
+        "atSec": 12.857,
+        "endSec": 14.732,
+        "voice": "narrator",
+        "zh": "定机位，调视角。",
+        "en": "Set the camera height.",
+        "ja": "カメラの高さを設定。"
+      },
+      {
+        "atSec": 15.0,
+        "endSec": 19.018,
+        "voice": "narrator",
+        "zh": "从三维预演到成片，构图丝毫不变。",
+        "en": "From preview to final film, the framing holds.",
+        "ja": "三次元プレビューから本編へ。構図はそのまま。"
+      },
+      {
+        "atSec": 19.286,
+        "endSec": 22.232,
+        "voice": "narrator",
+        "zh": "标出路线，推演光影。",
+        "en": "Plot the route. Test the light.",
+        "ja": "ルートを引き、日照を予測。"
+      },
+      {
+        "atSec": 22.5,
+        "endSec": 24.375,
+        "voice": "narrator",
+        "zh": "出发前，先飞一遍。",
+        "en": "Fly it before departure.",
+        "ja": "出発前に、上空から。"
+      },
+      {
+        "atSec": 24.643,
+        "endSec": 27.589,
+        "voice": "narrator",
+        "zh": "一张截图，跨仓定位缺陷。",
+        "en": "One screenshot. Trace the bug across repositories.",
+        "ja": "不具合の画像から、原因を特定。"
+      },
+      {
+        "atSec": 27.857,
+        "endSec": 31.875,
+        "voice": "narrator",
+        "zh": "智能体修复代码。浏览器实测。",
+        "en": "Agents write the fix. A live browser runs the test.",
+        "ja": "AIがコードを修正。ブラウザで検証。"
+      },
+      {
+        "atSec": 32.143,
+        "endSec": 32.946,
+        "voice": "narrator",
+        "zh": "通过。",
+        "en": "Passed.",
+        "ja": "合格。"
+      },
+      {
+        "atSec": 33.214,
+        "endSec": 35.625,
+        "voice": "narrator",
+        "zh": "自动化。数据工程。",
+        "en": "Automation. Data engineering.",
+        "ja": "自動化。データ工学。"
+      },
+      {
+        "atSec": 36.429,
+        "endSec": 38.571,
+        "voice": "security",
+        "zh": "信号中断。待命。",
+        "en": "Signal lost. Stand by.",
+        "ja": "通信途絶。待機せよ。"
+      }
+    ]
+  }
+}
