@@ -1,5 +1,69 @@
 import { request, requestBinary } from './research-live';
 
+export type CognitiveTier =
+  | 'k12_junior'
+  | 'k12_senior'
+  | 'general_zero'
+  | 'undergrad'
+  | 'practitioner'
+  | 'researcher';
+
+export type MathCeiling =
+  | 'arithmetic'
+  | 'basic_algebra'
+  | 'high_school'
+  | 'undergrad'
+  | 'advanced';
+
+export type ExplanationStyle =
+  | 'concrete_first'
+  | 'example_first'
+  | 'formal_first';
+
+export interface CognitiveProfileDto {
+  tier: CognitiveTier;
+  source: 'explicit' | 'inferred' | 'legacy';
+  confidence: number;
+  confirmed: boolean;
+  mathCeiling: MathCeiling;
+  allowedNotation: string[];
+  deferredTerms: string[];
+  analogyDomains: string[];
+  explanationStyle: ExplanationStyle;
+  knownConceptIds: string[];
+  learningGoal: string;
+  version: number;
+  updatedAt?: string;
+}
+
+export const COGNITIVE_TIER_OPTIONS: Array<{
+  value: CognitiveTier;
+  label: string;
+  ceiling: MathCeiling;
+  style: ExplanationStyle;
+}> = [
+  { value: 'k12_junior', label: '初中阶段', ceiling: 'basic_algebra', style: 'concrete_first' },
+  { value: 'k12_senior', label: '高中阶段', ceiling: 'high_school', style: 'example_first' },
+  { value: 'general_zero', label: '零基础通识', ceiling: 'arithmetic', style: 'concrete_first' },
+  { value: 'undergrad', label: '大学本科', ceiling: 'undergrad', style: 'example_first' },
+  { value: 'practitioner', label: '工程实战', ceiling: 'high_school', style: 'example_first' },
+  { value: 'researcher', label: '研究进阶', ceiling: 'advanced', style: 'formal_first' },
+];
+
+export const MATH_CEILING_LABELS: Record<MathCeiling, string> = {
+  arithmetic: '算术与直觉',
+  basic_algebra: '基础代数',
+  high_school: '高中数学',
+  undergrad: '大学高数/线代',
+  advanced: '高等抽象数学',
+};
+
+export const EXPLANATION_STYLE_LABELS: Record<ExplanationStyle, string> = {
+  concrete_first: '先具象动手，再抽象概念',
+  example_first: '先典型例题，再归纳规律',
+  formal_first: '先严格定义，再推导应用',
+};
+
 export interface TtsAudioResult {
   blob: Blob;
   url: string;

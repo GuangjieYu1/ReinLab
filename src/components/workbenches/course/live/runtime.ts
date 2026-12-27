@@ -3,8 +3,16 @@
 // ReinLab CURR Live Workbench Runtime — ported 1:1 from approved demos/curriculum-v3/app.js
 // Scoped strictly to rootEl (.curr-host), authenticated via LiveCurriculumAdapter, with full destroy() cleanup.
 
-import type { AnatomyProgressInfo, GameProgressInfo, LiveCurriculumAdapter } from "../../../../data/curriculum-live";
+import {
+  COGNITIVE_TIER_OPTIONS,
+  EXPLANATION_STYLE_LABELS,
+  MATH_CEILING_LABELS,
+  type AnatomyProgressInfo,
+  type GameProgressInfo,
+  type LiveCurriculumAdapter,
+} from "../../../../data/curriculum-live";
 import type { ResumePoint } from "../../../dossier/adapter";
+import { applySlideBackground, renderSlideElement } from "./slide-renderer";
 
 export interface TutorWhiteboardNode {
   id: string;
@@ -849,6 +857,7 @@ function renderV01() {
       </div>
       <div class="curr-bp-scroll" id="curr-bp-scroll">
         ${intakeRowHtml(p)}
+        ${cognitiveRowHtml(p)}
         ${dosRow('goal', 'SEC-01', '学习目标', 'OBJ', `<textarea id="bp-goal" class="curr-dos-ruled" rows="3" spellcheck="false">${esc(c.goal || '')}</textarea>`)}
         ${dosAnnot('VERIFICATION ROUTING', 'SWARM-CORE', 4)}
         ${dosRow('baseline', 'SEC-02', '现有基础', 'BASE', `<textarea id="bp-baseline" class="curr-dos-ruled" rows="2" spellcheck="false">${esc(c.baseline || '')}</textarea>`)}
@@ -931,11 +940,13 @@ function renderV01() {
   }));
 
   const bp = $('.curr-charter', v);
-  const markDirty = () => {
+  const markDirty = (e) => {
+    if (e?.target?.closest?.('.curr-cog-row')) return;
     S.bpDirty = true;
     const d = $('#bp-dirty'); if (d) d.hidden = false;
     $('#bp-save')?.setAttribute('data-dirty', '1');
   };
+  bindCognitiveCard(v, p);
   const refreshMemo = () => {
     const box = $('#curr-dos-memo');
     if (box) box.innerHTML = dossierMemoHtml(p, collectContract(), issued);
@@ -1100,6 +1111,98 @@ function intakeRowHtml(p) {
       ${(it.probes || []).length ? `<div class="curr-intake-line"><b>摸底</b><span class="curr-intake-probes">${it.probes.map(pr => `<em data-v="${esc(pr.verdict)}" title="${esc(pr.a || '')}">${esc(String(pr.q).slice(0, 28))} · ${V[pr.verdict] || esc(pr.verdict)}</em>`).join('')}</span></div>` : ''}
     </div>
   </div>`;
+}
+
+function cognitiveRowHtml(p) {
+  const cog = p?.learnerProfile?.cognitive;
+  if (!cog) return '';
+  const tierMeta = COGNITIVE_TIER_OPTIONS.find(o => o.value === cog.tier) || COGNITIVE_TIER_OPTIONS[3];
+  const srcLabel = cog.confirmed ? '已确认' : cog.source === 'legacy' ? '历史默认' : '自动推断';
+  const analogies = Array.isArray(cog.analogyDomains) ? cog.analogyDomains : [];
+  const editing = !!S.cogEditing;
+  if (editing) {
+    return `<div class="curr-bpfield curr-dos-row curr-cog-row" data-f="cognitive" data-edit="1">
+      <label class="curr-dos-rowlab"><b>SEC-00B</b><span>认知层级</span><small>COGNITIVE</small></label>
+      <div class="curr-dos-rowbody curr-cog-form">
+        <div class="curr-cog-grid">
+          <label><span>认知阶段</span>
+            <select id="cog-tier">${COGNITIVE_TIER_OPTIONS.map(o => `<option value="${esc(o.value)}" ${cog.tier === o.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
+          </label>
+          <label><span>数学/符号上限</span>
+            <select id="cog-ceiling">${Object.entries(MATH_CEILING_LABELS).map(([k, l]) => `<option value="${esc(k)}" ${cog.mathCeiling === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+          </label>
+          <label><span>讲解风格</span>
+            <select id="cog-style">${Object.entries(EXPLANATION_STYLE_LABELS).map(([k, l]) => `<option value="${esc(k)}" ${cog.explanationStyle === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+          </label>
+        </div>
+        <label class="curr-cog-full"><span>熟悉类比场景（用逗号或顿号分隔）</span>
+          <input id="cog-analogies" type="text" value="${esc(analogies.join('、'))}" placeholder="如：时钟、排队分组、铺瓷砖"/>
+        </label>
+        <label class="curr-cog-full"><span>当前阶段目标</span>
+          <input id="cog-goal" type="text" value="${esc(cog.learningGoal || '')}" placeholder="如：能自己动手搞懂整除、余数和素数"/>
+        </label>
+        <div class="curr-cog-btns">
+          <button type="button" class="curr-cog-save" id="cog-save">保存并锁定层级</button>
+          <button type="button" class="curr-cog-cancel" id="cog-cancel">取消</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  return `<div class="curr-bpfield curr-dos-row curr-cog-row" data-f="cognitive">
+    <label class="curr-dos-rowlab"><b>SEC-00B</b><span>认知层级</span><small>COGNITIVE</small></label>
+    <div class="curr-dos-rowbody curr-cog-body">
+      <div class="curr-cog-head">
+        <span class="curr-cog-badge" data-tier="${esc(cog.tier)}">${esc(tierMeta.label)}</span>
+        <span class="curr-cog-tag">${esc(MATH_CEILING_LABELS[cog.mathCeiling] || cog.mathCeiling || '')}</span>
+        <span class="curr-cog-tag">${esc(EXPLANATION_STYLE_LABELS[cog.explanationStyle] || cog.explanationStyle || '')}</span>
+        <em class="curr-cog-src" data-confirmed="${cog.confirmed ? '1' : '0'}">${esc(srcLabel)}</em>
+        <button type="button" class="curr-cog-editbtn" id="cog-edit">校准</button>
+      </div>
+      ${analogies.length ? `<div class="curr-intake-line"><b>熟悉场景</b><span class="curr-intake-scope">${analogies.map(s => `<i>${esc(s)}</i>`).join('')}</span></div>` : ''}
+      ${cog.learningGoal ? `<div class="curr-intake-line"><b>层级目标</b><span>${esc(cog.learningGoal)}</span></div>` : ''}
+    </div>
+  </div>`;
+}
+
+function bindCognitiveCard(v, p) {
+  $('#cog-edit', v)?.addEventListener('click', () => {
+    S.cogEditing = true;
+    renderV01();
+  });
+  $('#cog-cancel', v)?.addEventListener('click', () => {
+    S.cogEditing = false;
+    renderV01();
+  });
+  $('#cog-tier', v)?.addEventListener('change', (ev) => {
+    const opt = COGNITIVE_TIER_OPTIONS.find(o => o.value === ev.target.value);
+    if (!opt) return;
+    const cSel = $('#cog-ceiling', v);
+    const sSel = $('#cog-style', v);
+    if (cSel) cSel.value = opt.ceiling;
+    if (sSel) sSel.value = opt.style;
+  });
+  $('#cog-save', v)?.addEventListener('click', async () => {
+    const btn = $('#cog-save', v);
+    if (btn) btn.disabled = true;
+    const tier = $('#cog-tier', v)?.value || 'undergrad';
+    const mathCeiling = $('#cog-ceiling', v)?.value || 'undergrad';
+    const explanationStyle = $('#cog-style', v)?.value || 'example_first';
+    const analogyRaw = $('#cog-analogies', v)?.value || '';
+    const analogyDomains = analogyRaw.split(/[、,，/]+/).map(s => s.trim()).filter(Boolean).slice(0, 8);
+    const learningGoal = ($('#cog-goal', v)?.value || '').trim();
+    try {
+      const r = await api('PUT', `/api/projects/${p.id}/profile`, {
+        cognitive: { tier, mathCeiling, explanationStyle, analogyDomains, learningGoal },
+      });
+      S.project = r.project;
+      S.cogEditing = false;
+      renderV01();
+      toast('认知层级画像已保存并锁定', 'ok');
+    } catch (e) {
+      toast(`画像保存失败：${e.message}`, 'error');
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 async function sendClarify(preset, entryMode) {
@@ -4339,73 +4442,13 @@ function renderScene(scene, pg, lesson) {
   const frame = el('div', 'curr-slide-frame');
   frame.dataset.cw = CW; frame.dataset.ch = CH;
   frame.dataset.page = pg + 1;
-  const bg = canvas.background;
-  let bgColor = '#fbfaf6';
-  if (bg?.type === 'solid' && bg.color) bgColor = bg.color;
-  else if (bg?.type === 'gradient' && bg.stops?.length) bgColor = bg.stops[0].color || bgColor;
-  frame.style.background = bgColor;
+  applySlideBackground(frame, canvas.background, safeHttp);
   const elsBox = el('div', 'curr-slide-els');
-  for (const e of (canvas.elements || [])) {
-    const d = el('div', `curr-slide-el curr-el-${e.type}`);
-    if (e.id) d.dataset.elId = String(e.id);
-    d.style.left = `${e.left}px`;
-    d.style.top = `${e.top}px`;
-    d.style.width = `${e.width}px`;
-    d.style.height = `${e.height}px`;
-    if (e.rotate) d.style.transform = `rotate(${e.rotate}deg)`;
-    if (e.type === 'text') {
-      d.innerHTML = sanitizeHtml(e.content);
-      renderMathInEl(d);
-      if (e.defaultColor) d.style.color = e.defaultColor;
-    } else if (e.type === 'shape') {
-      const [vbW, vbH] = (e.viewBox && e.viewBox.length === 2) ? e.viewBox : [1, 1];
-      d.innerHTML = `<svg width="${e.width}" height="${e.height}" viewBox="0 0 ${vbW} ${vbH}" preserveAspectRatio="none" style="display:block">
-        <path d="${esc(e.path || `M 0 0 L ${vbW} 0 L ${vbW} ${vbH} L 0 ${vbH} Z`)}" fill="${esc(e.fill || '#e8e6e1')}"/></svg>`;
-    } else if (e.type === 'latex') {
-      if (e.color) d.style.color = e.color;
-      d.dataset.align = e.align || 'center';
-      const rendered = e.latex ? katexHtml(e.latex, true) : '';
-      d.innerHTML = rendered || (e.html ? sanitizeHtml(e.html) : `<code>${esc(e.latex || '')}</code>`);
-    } else if (e.type === 'table' && Array.isArray(e.data)) {
-      const cols = Array.isArray(e.colWidths) ? e.colWidths : [];
-      const colgroup = cols.length
-        ? `<colgroup>${cols.map(w => `<col style="width:${(Number(w) * 100).toFixed(2)}%">`).join('')}</colgroup>`
-        : '';
-      const rowsHtml = e.data.map(row => `<tr>${(row || []).map(cell => {
-        if (!cell) return '';
-        const st = cell.style || {};
-        const css = [
-          st.bold ? 'font-weight:700' : '',
-          st.color ? `color:${st.color}` : '',
-          st.backcolor ? `background:${st.backcolor}` : '',
-          st.fontsize ? `font-size:${Number(st.fontsize)}px` : '',
-          st.align ? `text-align:${st.align}` : '',
-        ].filter(Boolean).join(';');
-        const cs = cell.colspan > 1 ? ` colspan="${cell.colspan}"` : '';
-        const rs = cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : '';
-        const txt = String(cell.text ?? '');
-        const body = /\$|\\\(|\\\[/.test(txt) ? renderRichMd(txt) : esc(txt).replace(/\n/g, '<br>');
-        return `<td${cs}${rs}${css ? ` style="${esc(css)}"` : ''}>${body}</td>`;
-      }).join('')}</tr>`).join('');
-      d.innerHTML = `<table class="curr-slide-table">${colgroup}<tbody>${rowsHtml}</tbody></table>`;
-    } else if (e.type === 'line') {
-      const [sx, sy] = Array.isArray(e.start) ? e.start : [0, 0];
-      const [ex, ey] = Array.isArray(e.end) ? e.end : [Number(e.width) || 100, 0];
-      const w = Math.max(4, Math.abs(ex - sx) + 12, Number(e.width) || 0);
-      const h = Math.max(4, Math.abs(ey - sy) + 12, Number(e.height) || 0);
-      const sw = Math.max(1, Number(e.width) > 12 ? 2 : Number(e.width) || 2);
-      const stroke = esc(e.color || '#64748b');
-      const dash = e.style === 'dashed' ? ' stroke-dasharray="6 4"' : '';
-      d.style.width = `${w}px`;
-      d.style.height = `${h}px`;
-      d.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible">
-        <line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="${stroke}" stroke-width="${sw}"${dash}/></svg>`;
-    } else if (e.type === 'image' && e.src) {
-      const src = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(String(e.src)) ? String(e.src) : safeHttp(e.src);
-      if (src) d.innerHTML = `<img src="${esc(src)}" alt="" style="width:100%;height:100%;object-fit:contain;display:block">`;
-    }
-    elsBox.appendChild(d);
-  }
+  const sceneKey = `${lesson?.no || '00'}-${scene?.id || pg}`;
+  const renderHelpers = { esc, sanitizeHtml, renderMathInEl, katexHtml, renderRichMd, safeHttp };
+  (canvas.elements || []).forEach((e, idx) => {
+    elsBox.appendChild(renderSlideElement(e, sceneKey, idx, renderHelpers));
+  });
   frame.appendChild(elsBox);
   wrap.innerHTML = '';
   wrap.appendChild(frame);
@@ -4656,8 +4699,9 @@ function sceneLineEntries(scene) {
   const fallback = [];
   if (scene.title) fallback.push({ text: scene.title, elId: null, fx: null });
   for (const e of scene.content?.canvas?.elements || []) {
-    if (e.type !== 'text') continue;
-    const t = stripHtml(e.content);
+    const rawHtml = e.type === 'text' ? e.content : e.type === 'shape' ? (typeof e.text === 'string' ? e.text : e.text?.content) : '';
+    if (!rawHtml) continue;
+    const t = stripHtml(rawHtml);
     if (t && t !== scene.title) fallback.push({ text: t.slice(0, 500), elId: e.id || null, fx: 'spotlight' });
   }
   for (const q of scene.content?.questions || []) if (q.question) fallback.push({ text: q.question.slice(0, 500), elId: null, fx: null });

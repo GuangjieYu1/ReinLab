@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
 import type { ModelService } from "./models";
 import { lensSpecOf } from "./profiler";
+import { buildTeachingBrief } from "./cognitive";
 import type { CurriculumStore } from "./store";
 import { toPublicView } from "./store";
 import {
@@ -183,6 +184,7 @@ export function createAnatomyService(deps: {
     const userPrompt = `学科：${base.subject}（${lens.label}）
 当前单元：${node.id}《${node.title}》 · 难度档：${profile.calibratedDifficulty}
 推荐物理仪器隐喻：${lens.anatomyMetaphorHint}
+${buildTeachingBrief(profile, "anatomy")}
 
 要做成桌面等距机械原理剖面机的核心概念：
 ${concept}

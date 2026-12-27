@@ -26,6 +26,7 @@ import {
   type NodeLesson,
 } from "./types";
 import { intakeBrief } from "./learning";
+import { buildTeachingBrief } from "./cognitive";
 
 export const OPENMAIC_BASE_URL = "http://127.0.0.1:3000";
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
@@ -370,8 +371,9 @@ export class OpenmaicService {
       .filter(Boolean)
       .join("；");
     const priorityIds = anchorMaterialIds(lesson.anchor);
+    const cognitiveBrief = buildTeachingBrief(profile, "classroom");
     const payload: Record<string, unknown> = {
-      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）\n要求：请优先依据 pdfContent 中给出的真实教材/讲义原文、视频讲授字幕与代码片段展开讲解，尽量复用其中的真实案例、数据与符号，并在关键定义、例题或结论旁保留 [Mxx] 材料引用标号，不要脱离参考资料泛泛而谈。`,
+      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）\n${cognitiveBrief}\n课堂改写要求：必须按上述认知层级重写讲解，先生活实例后概念符号、先具象再抽象，严禁本科大纲式堆砌、严禁超纲证明与未铺垫的黑话。\n要求：请优先依据 pdfContent 中给出的真实教材/讲义原文、视频讲授字幕与代码片段展开讲解，尽量复用其中的真实案例、数据与符号，并在关键定义、例题或结论旁保留 [Mxx] 材料引用标号，不要脱离参考资料泛泛而谈。`,
       enableTTS: false,
       enableImageGeneration: false,
       enableVideoGeneration: false,

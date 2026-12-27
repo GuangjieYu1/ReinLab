@@ -3965,3 +3965,92 @@
   border: 1px dashed rgba(20, 20, 20, 0.25); background: rgba(255, 252, 245, 0.8);
 }
 .curr-host .curr-mt .curr-mt-fold button:hover { border-color: #1a1a1a; color: #111; }
+
+/* ── v1.1 Batch 1: OpenMAIC 完整元素渲染（shape.text / chart / code / fallback） ── */
+.curr-host .curr-el-text-inner { width: 100%; }
+.curr-host .curr-el-text-inner p,
+.curr-host .curr-el-text-inner ul,
+.curr-host .curr-el-text-inner ol { margin: 0; line-height: inherit; }
+.curr-host .curr-shape-text {
+  position: absolute; inset: 0; padding: 6px 10px; box-sizing: border-box;
+  display: flex; flex-direction: column; justify-content: center;
+  word-break: break-word; overflow: hidden; line-height: 1.3;
+  user-select: text; -webkit-user-select: text;
+}
+.curr-host .curr-shape-text[data-valign="top"] { justify-content: flex-start; }
+.curr-host .curr-shape-text[data-valign="bottom"] { justify-content: flex-end; }
+.curr-host .curr-shape-text p { margin: 0; }
+.curr-host .curr-slide-el.curr-el-chart { overflow: visible; }
+.curr-host .curr-chart-svg { display: block; width: 100%; height: 100%; }
+.curr-host .curr-chart-fallback,
+.curr-host .curr-el-fallback {
+  width: 100%; height: 100%; box-sizing: border-box; padding: 10px 12px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  border: 1px dashed rgba(20, 20, 19, 0.28); background: rgba(251, 250, 246, 0.92);
+  color: var(--rh-ink-2); text-align: center; font: 500 12px/1.4 var(--rh-f-ui);
+}
+.curr-host .curr-chart-fallback b,
+.curr-host .curr-el-fallback b { font-family: var(--rh-f-mono); font-size: 11px; letter-spacing: 0.06em; color: var(--rh-ink); }
+.curr-host .curr-slide-el.curr-el-code { overflow: hidden; }
+.curr-host .curr-slide-code {
+  width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+  border: 1px solid #2b2a29; background: #191817; color: #f4f1ea; border-radius: 4px; overflow: hidden;
+}
+.curr-host .curr-slide-code-head {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 10px; background: #262523; border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  font: 600 10.5px/1.2 var(--rh-f-mono); color: #e2dcd0;
+}
+.curr-host .curr-slide-code-head em { font-style: normal; color: #f59e0b; text-transform: uppercase; font-size: 9.5px; }
+.curr-host .curr-slide-code-body {
+  flex: 1 1 auto; margin: 0; padding: 8px 10px; overflow: auto;
+  font: 400 12.5px/1.5 var(--rh-f-mono); color: #f4f1ea;
+}
+.curr-host .curr-slide-code-line { display: flex; gap: 10px; white-space: pre; min-height: 1.45em; }
+.curr-host .curr-slide-code-ln {
+  flex: none; min-width: 22px; text-align: right; color: rgba(244, 241, 234, 0.36); user-select: none;
+}
+
+/* ── v1.1 Batch 1: 01 可编辑认知层级画像卡 ── */
+.curr-host .curr-cog-body { display: flex; flex-direction: column; gap: 6px; }
+.curr-host .curr-cog-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.curr-host .curr-cog-badge {
+  padding: 2px 8px; font: 700 11.5px/1.4 var(--rh-f-ui);
+  background: var(--rh-ink); color: var(--rh-white); letter-spacing: 0.02em;
+}
+.curr-host .curr-cog-badge[data-tier="k12_junior"],
+.curr-host .curr-cog-badge[data-tier="general_zero"] { background: #c94a2b; }
+.curr-host .curr-cog-tag {
+  padding: 2px 7px; font: 500 11px/1.35 var(--rh-f-ui);
+  border: 1px solid rgba(20, 20, 19, 0.22); background: var(--rh-paper); color: var(--rh-ink-2);
+}
+.curr-host .curr-cog-src {
+  font: 600 10px/1.3 var(--rh-f-mono); font-style: normal; color: #6b655c;
+  padding: 2px 6px; border: 1px dashed rgba(20, 20, 19, 0.22);
+}
+.curr-host .curr-cog-src[data-confirmed="1"] { color: #2f6b3e; border-color: rgba(47, 107, 62, 0.45); background: rgba(47, 107, 62, 0.08); }
+.curr-host .curr-cog-editbtn {
+  margin-left: auto; padding: 2px 8px; cursor: pointer;
+  font: 600 11px/1.3 var(--rh-f-ui); border: 1px solid var(--rh-ink); background: var(--rh-white); color: var(--rh-ink);
+}
+.curr-host .curr-cog-editbtn:hover { background: var(--rh-ink); color: var(--rh-white); }
+.curr-host .curr-cog-form { display: flex; flex-direction: column; gap: 8px; }
+.curr-host .curr-cog-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.curr-host .curr-cog-grid label,
+.curr-host .curr-cog-full { display: flex; flex-direction: column; gap: 3px; font: 600 10.5px/1.2 var(--rh-f-ui); color: var(--rh-ink-2); }
+.curr-host .curr-cog-form select,
+.curr-host .curr-cog-form input {
+  width: 100%; box-sizing: border-box; padding: 5px 7px;
+  font: 400 12px/1.3 var(--rh-f-ui); color: var(--rh-ink);
+  border: 1px solid rgba(20, 20, 19, 0.28); background: var(--rh-white);
+}
+.curr-host .curr-cog-btns { display: flex; gap: 6px; }
+.curr-host .curr-cog-save {
+  padding: 5px 12px; cursor: pointer; font: 600 11.5px/1.2 var(--rh-f-ui);
+  border: 1px solid var(--rh-ink); background: var(--rh-ink); color: var(--rh-white);
+}
+.curr-host .curr-cog-save:hover { background: #c94a2b; border-color: #c94a2b; }
+.curr-host .curr-cog-cancel {
+  padding: 5px 10px; cursor: pointer; font: 500 11.5px/1.2 var(--rh-f-ui);
+  border: 1px solid rgba(20, 20, 19, 0.28); background: transparent; color: var(--rh-ink-2);
+}

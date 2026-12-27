@@ -10,9 +10,12 @@
  *   2) 按中文字宽自动撑宽/撑高节点框 + 自动扩距防拥挤（含箭线标签留白），杜绝文字贴边与撞字；
  *   3) 确定性编译标准 draw.io `<mxfile>` XML，供 Excalidraw 顶栏一键导出 .drawio。
  */
+import { buildTeachingBrief } from "./cognitive";
 import {
   isRecord,
   text,
+  type CognitiveProfile,
+  type LearnerProfile,
   type TutorWhiteboardSpec,
   type WhiteboardColor,
   type WhiteboardEdge,
@@ -527,3 +530,13 @@ export const TUTOR_WHITEBOARD_PROMPT = `
 - 相邻节点水平中心距至少 300px、垂直中心距至少 150px，绝不紧贴；
 - **edges 的 label 务必极简（2~8 字短词）**，长解释写进节点或 caption，避免箭线撞字；
 - 可用 shape：rect / ellipse / diamond / note / text；可用 color：ink / accent / green / blue / red / amber。`;
+
+
+/** 将认知画像约束注入自主白板生成提示（与伴学导师共用同一套认知边界）。 */
+export function buildWhiteboardPrompt(
+  profile?: LearnerProfile | CognitiveProfile,
+): string {
+  return `${TUTOR_WHITEBOARD_PROMPT}
+
+${buildTeachingBrief(profile, "whiteboard")}`;
+}

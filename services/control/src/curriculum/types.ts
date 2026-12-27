@@ -7,7 +7,12 @@
  * universities 会映射成 background / targetUniversities。
  */
 
-export const CURRICULUM_SCHEMA_VERSION = 1;
+import {
+  inferCognitiveProfile,
+  normalizeCognitiveProfile,
+} from "./cognitive";
+
+export const CURRICULUM_SCHEMA_VERSION = 2;
 export const CURRICULUM_BUDGET_CNY = 10;
 export const PASS_RATIO = 0.8;
 export const MAX_MATERIAL_EXCERPT = 24_000;
@@ -46,6 +51,48 @@ export type Difficulty = (typeof DIFFICULTIES)[number];
 
 export type PriorLevel = "zero" | "beginner" | "intermediate" | "advanced";
 export type PreferredStyle = "platonic" | "direct" | "drill";
+
+export const COGNITIVE_TIERS = [
+  "k12_junior",
+  "k12_senior",
+  "general_zero",
+  "undergrad",
+  "practitioner",
+  "researcher",
+] as const;
+export type CognitiveTier = (typeof COGNITIVE_TIERS)[number];
+
+export const MATH_CEILINGS = [
+  "arithmetic",
+  "basic_algebra",
+  "high_school",
+  "undergrad",
+  "advanced",
+] as const;
+export type MathCeiling = (typeof MATH_CEILINGS)[number];
+
+export const EXPLANATION_STYLES = [
+  "concrete_first",
+  "example_first",
+  "formal_first",
+] as const;
+export type ExplanationStyle = (typeof EXPLANATION_STYLES)[number];
+
+export interface CognitiveProfile {
+  tier: CognitiveTier;
+  source: "explicit" | "inferred" | "legacy";
+  confidence: number; // 0..1
+  confirmed: boolean;
+  mathCeiling: MathCeiling;
+  allowedNotation: string[];
+  deferredTerms: string[];
+  analogyDomains: string[];
+  explanationStyle: ExplanationStyle;
+  knownConceptIds: string[];
+  learningGoal: string;
+  version: number;
+  updatedAt?: string;
+}
 export type NodeStatus = "locked" | "learning" | "mastered";
 
 export type ModelUsage =
@@ -846,6 +893,8 @@ export interface LearnerProfile {
   hintLevelByNode?: Record<string, number>;
   /** 学习行为汇总（教学导演的感知输入）。 */
   behavior?: LearningBehavior;
+  /** 认知层级与表达边界；与 calibratedDifficulty 正交解耦。 */
+  cognitive?: CognitiveProfile;
 }
 
 export interface Checkpoint {
@@ -1290,6 +1339,11 @@ export function normalizeLessonVariant(raw: unknown): LessonVariantRecord | null
  * pedagogicalMode 时保持缺省，绝不写默认值污染已有 JSON。
  */
 export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
+  if (isRecord(profile.cognitive)) {
+    profile.cognitive = normalizeCognitiveProfile(profile.cognitive);
+  } else if (profile.cognitive !== undefined) {
+    delete profile.cognitive;
+  }
   if (isRecord(profile.bktMastery)) {
     const mastery: Record<string, number> = {};
     for (const [key, value] of Object.entries(profile.bktMastery).slice(0, 64)) {
@@ -1321,6 +1375,9 @@ export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
   if (profile.behavior !== undefined && !isRecord(profile.behavior)) delete profile.behavior;
   return profile;
 }
+
+/** 侧写规范化别名：保留并透传 cognitive，不丢任何已有字段。 */
+export const normalizeLearnerProfile = normalizeProfile;
 
 export function emptyIntake(): LearnerIntake {
   return {
@@ -1365,6 +1422,22 @@ export function normalizeIntake(raw: unknown): LearnerIntake {
 
 
 /** demo 的侧写兜底；读接口和公开投影都会调用，不落盘。 */
+function legacyCognitiveFor(
+  project: CurriculumProject,
+  profile: { priorLevel?: PriorLevel; targetDepth?: CurriculumDepth },
+): CognitiveProfile {
+  return inferCognitiveProfile(
+    {
+      subject: project.subject,
+      searchContract: project.searchContract,
+      intake: project.intake,
+      priorLevel: profile.priorLevel,
+      targetDepth: profile.targetDepth,
+    },
+    { legacy: true },
+  );
+}
+
 export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile {
   if (!Array.isArray(project.checkpoints)) project.checkpoints = [];
   const inferred = inferDepthAndDifficulty({ searchContract: project.searchContract });
@@ -1383,6 +1456,16 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
       manualNote: "",
       difficultyLocked: false,
       updatedAt: nowIso(),
+      cognitive: inferCognitiveProfile(
+        {
+          subject: project.subject,
+          searchContract: project.searchContract,
+          intake: project.intake,
+          priorLevel: inferred.priorLevel,
+          targetDepth: inferred.targetDepth,
+        },
+        { legacy: true },
+      ),
     };
     return project.learnerProfile;
   }
@@ -1402,6 +1485,11 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
   profile.difficultyLocked = !!profile.difficultyLocked;
   if (!["zero", "beginner", "intermediate", "advanced"].includes(profile.priorLevel))
     profile.priorLevel = inferred.priorLevel;
+  if (!isRecord(profile.cognitive)) {
+    profile.cognitive = legacyCognitiveFor(project, profile);
+  } else {
+    profile.cognitive = normalizeCognitiveProfile(profile.cognitive);
+  }
   return normalizeProfile(profile);
 }
 
@@ -1789,6 +1877,26 @@ export function normalizeProject(
     }
   }
 
+  const normalizedSearchContract = normalizeSearchContract(record.searchContract);
+  const normalizedIntake = isRecord(record.intake)
+    ? normalizeIntake(record.intake)
+    : undefined;
+  const normalizedLearnerProfile = isRecord(record.learnerProfile)
+    ? normalizeProfile(record.learnerProfile as unknown as LearnerProfile)
+    : null;
+  if (normalizedLearnerProfile && !isRecord(normalizedLearnerProfile.cognitive)) {
+    normalizedLearnerProfile.cognitive = inferCognitiveProfile(
+      {
+        subject: text(record.subject, 120),
+        searchContract: normalizedSearchContract,
+        intake: normalizedIntake,
+        priorLevel: normalizedLearnerProfile.priorLevel,
+        targetDepth: normalizedLearnerProfile.targetDepth,
+      },
+      { legacy: true },
+    );
+  }
+
   return {
     ...(record as unknown as CurriculumProject),
     ...base,
@@ -1822,7 +1930,7 @@ export function normalizeProject(
         : [],
       ready: !!clarifyRaw.ready,
     },
-    searchContract: normalizeSearchContract(record.searchContract),
+    searchContract: normalizedSearchContract,
     contractConfirmed: !!record.contractConfirmed,
     scout: isRecord(record.scout) ? (record.scout as unknown as ScoutState) : null,
     syllabi: Array.isArray(record.syllabi)
@@ -1858,18 +1966,12 @@ export function normalizeProject(
     ...(isRecord(record.games)
       ? { games: record.games as Record<string, TutorGameArtifact[]> }
       : {}),
-    ...(isRecord(record.intake)
-      ? { intake: normalizeIntake(record.intake) }
-      : {}),
+    ...(normalizedIntake ? { intake: normalizedIntake } : {}),
     ...(Array.isArray(record.behaviorLog)
       ? { behaviorLog: (record.behaviorLog.filter(isRecord) as unknown as BehaviorEvent[]).slice(-300) }
       : {}),
     exams,
-    learnerProfile: isRecord(record.learnerProfile)
-      ? normalizeProfile(
-          record.learnerProfile as unknown as LearnerProfile,
-        )
-      : null,
+    learnerProfile: normalizedLearnerProfile,
     checkpoints: Array.isArray(record.checkpoints)
       ? (record.checkpoints.filter(isRecord) as unknown as Checkpoint[])
       : [],

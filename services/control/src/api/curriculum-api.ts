@@ -260,6 +260,7 @@ export function registerCurriculumApi(
         body.message,
         idempotency(c),
         body.entryMode,
+        body.cognitive,
       ),
     );
   });

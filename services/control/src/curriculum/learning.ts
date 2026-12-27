@@ -49,11 +49,16 @@ import {
   type TutorWhiteboardSpec,
 } from "./types";
 import {
-  TUTOR_WHITEBOARD_PROMPT,
+  buildWhiteboardPrompt,
   extractStreamingWhiteboard,
   extractTutorWhiteboard,
   normalizeWhiteboardSpec,
 } from "./whiteboard";
+import {
+  buildTeachingBrief,
+  inferCognitiveProfile,
+  mergeCognitivePatch,
+} from "./cognitive";
 import { lensSpecOf, type BackgroundProfiler } from "./profiler";
 import {
   BEHAVIOR_KINDS,
@@ -171,6 +176,7 @@ const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「学习顾问」——一�
 - 如果用户说的是一个「主题」而不是单一学科（如「想学 LLM」「想做量化交易」），帮他展开主题背后的学科版图（写入 intake.themeScope，如：线性代数 / 概率统计 / 深度学习基础 / Transformer / 训练与对齐 / 推理部署 / 应用开发），再请他选出最想要的部分或确认先后；他真正想学的可能比字面更宽或更窄。
 - 摸底：大致方向清楚后，挑最关键的 1 个先修点问一个随手能答的小问题（先说「答不上也没关系，只是看从哪里起步」）。下一轮根据他的回答在 intake.probe 里给出判读：solid（能说清）/ shaky（大概知道）/ missing（不会或没听过）。判读要诚实，不要给面子。
 - 目标要落到「学完能做什么」，如「能读懂 Transformer 论文并复现一个小模型」「能看懂研报里的利率传导分析」。
+- 认知阶段识别：留意用户透露的年龄/身份与认知阶段（如初中生、高中生、零基础成人、本科生、工程师、研究者），据此判断他的认知层级与表达边界；不要把初中生、高中生或零基础用户当成本科生来问超纲概念。若已能判断，可在返回 JSON 中附带可选 cognitive 字段：{"tier":"k12_junior|k12_senior|general_zero|undergrad|practitioner|researcher","learningGoal":"","confidence":0.8}；不确定就省略，绝不编造。
 
 两种开场（见上下文里的「开场方式」）：
 - explore（不太确定想学什么）：按 动机与场景 → 主题版图与取舍 → 现在能做到什么 + 1 个摸底小问 → 学完想做到什么 → 时间投入 的顺序推进，约 4–6 轮，不要跳步。
@@ -182,8 +188,8 @@ const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「学习顾问」——一�
 - universities 填与该学科最相关的真实知名院校/公开课平台；materialTypes 只能从 syllabus、textbook、video、github、corpus 中选；queries 给 4–8 条英文为主的检索式，不要带 site: 前缀；主题式学习时检索式要覆盖用户选中的子领域，并匹配他的起步程度（零基础就搜入门课，不要搜研究生课）。
 - ready=true 的条件：已知动机或目标、当前程度、目标程度，且 explore 模式下至少完成 1 个摸底判读。ready 时 reply 用 3–4 行总结你对他的理解（想学什么 / 为什么 / 从哪起步 / 到哪为止），请他确认或在左侧契约单修改后签发，options 给「就这样，签发」之类。
 - subject 给出简短凝炼的中文课程名（2–18 字）；主题式学习用主题名（如「大语言模型全栈技术」）；尚不明确可留空。
-只输出 JSON：{"subject":"","reply":"","options":[],"contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"intake":{"motivation":"","currentLevel":"","targetLevel":"","themeScope":[],"timeBudget":"","probe":null},"ready":false}
-其中 probe 为 null 或 {"q":"上一轮你问的摸底题","a":"用户回答要点","verdict":"solid|shaky|missing"}。`;
+只输出 JSON：{"subject":"","reply":"","options":[],"contract":{"goal":"","baseline":"","constraints":"","universities":[],"materialTypes":[],"queries":[]},"intake":{"motivation":"","currentLevel":"","targetLevel":"","themeScope":[],"timeBudget":"","probe":null},"cognitive":null,"ready":false}
+其中 probe 为 null 或 {"q":"上一轮你问的摸底题","a":"用户回答要点","verdict":"solid|shaky|missing"}；cognitive 为 null 或 {"tier":"k12_junior|k12_senior|general_zero|undergrad|practitioner|researcher","learningGoal":"","confidence":0.8}（可选）。`;
 
 const MAP_SYSTEM = `你是 ReinLab 课程总设计师。基于用户已确认的名校大纲、保留材料池和用户基础，聚合生成一张「专属技能地图」。
 要求：
@@ -425,6 +431,7 @@ export interface ProfileInput {
   removeBlindSpot?: unknown;
   removeCognitiveStyle?: unknown;
   removeInsight?: unknown;
+  cognitive?: unknown;
 }
 
 export interface CheckpointInput {
@@ -563,6 +570,7 @@ function examContext(project: CurriculumProject, node: CurriculumNode): string {
 ${project.intake ? `- 开课摸底画像：${intakeBrief(project.intake).replace(/\n/g, "；")}` : ""}
 - 立项目标与深度：${project.searchContract.goal || "未说明"} ｜ 深度标尺：${profile.targetDepth}
 - 校准难度档：${DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty}
+${buildTeachingBrief(profile, "exam")}
 - 本单元当前掌握度估计：${Math.round(masteryOf(profile.bktMastery, node.id) * 100)}%
 - 已掌握概念：${profile.masteredConcepts.slice(-10).join("、") || "（暂无）"}
 - 历史盲区：${profile.recurringBlindSpots.slice(-8).join("、") || "（暂无）"}
@@ -809,6 +817,7 @@ export class CurriculumLearningService {
     message: unknown,
     idempotencyKey?: string,
     entryMode?: unknown,
+    cognitivePatch?: unknown,
   ): Promise<ClarifyResult> {
     return this.idempotent(accountId, dossierId, "clarify", idempotencyKey, async () => {
       const base = await this.store.read(accountId, dossierId);
@@ -952,10 +961,48 @@ export class CurriculumLearningService {
             resolvedSubject = inferred;
           }
         }
+        // 认知画像：结合用户原话 + 模型返回的 cognitive + intake 推断；已确认层级绝不被自动推断改写。
+        const profile = ensureLearnerProfile(current);
+        let inferredCognitive = inferCognitiveProfile({
+          subject: current.subject,
+          searchContract: current.searchContract,
+          intake,
+          priorLevel: profile.priorLevel,
+          targetDepth: profile.targetDepth,
+          textHint: userText,
+        });
+        if (isRecord(content.cognitive)) {
+          inferredCognitive = mergeCognitivePatch(
+            inferredCognitive,
+            content.cognitive,
+            { explicit: false },
+          );
+        }
+        let nextCognitive = mergeCognitivePatch(
+          profile.cognitive ??
+            inferCognitiveProfile(
+              {
+                subject: current.subject,
+                searchContract: current.searchContract,
+                intake,
+                priorLevel: profile.priorLevel,
+                targetDepth: profile.targetDepth,
+              },
+              { legacy: true },
+            ),
+          inferredCognitive,
+          { explicit: false },
+        );
+        if (cognitivePatch !== undefined && cognitivePatch !== null) {
+          nextCognitive = mergeCognitivePatch(nextCognitive, cognitivePatch, {
+            explicit: true,
+          });
+        }
+        profile.cognitive = nextCognitive;
         // 不知道「现在在哪」就不放行：这是后面难度失控的根源。
         const knowsLevel = !!(intake.currentLevel || current.searchContract.background);
         current.clarify.ready = !!content.ready && knowsLevel;
-        if (current.clarify.ready) calibrateFromIntake(ensureLearnerProfile(current), intake);
+        if (current.clarify.ready) calibrateFromIntake(profile, intake);
         current.updatedAt = nowIso();
       });
       if (resolvedSubject && this.onSubjectResolved) {
@@ -1203,6 +1250,7 @@ export class CurriculumLearningService {
             willReset: ["map", "nodes", "tutor", "exams"],
           },
         );
+      const mapProfile = ensureLearnerProfile(base);
       const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
         system: MAP_SYSTEM,
         json: true,
@@ -1212,7 +1260,7 @@ export class CurriculumLearningService {
         messages: [
           {
             role: "user",
-            content: `学习主题：${base.subject}\n学习者画像（单元起点与坡度必须匹配；摸底为「不会」的先修要在 U1 补上）：\n${intakeBrief(base.intake)}\n检索契约：${JSON.stringify(
+            content: `学习主题：${base.subject}\n学习者画像（单元起点与坡度必须匹配；摸底为「不会」的先修要在 U1 补上）：\n${intakeBrief(base.intake)}\n认知画像与教学约束（起点与目标贴合认知边界）：\n${buildTeachingBrief(mapProfile, "map")}\n检索契约：${JSON.stringify(
               base.searchContract,
             )}\n\n名校大纲：\n${
               base.syllabi
@@ -1344,7 +1392,7 @@ export class CurriculumLearningService {
               role: "user",
               content: `学习主题：${base.subject}\n学习者基础：${
                 base.searchContract.background || "未说明"
-              }\n校准难度档：${DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty}\n${
+              }\n校准难度档：${DIFF_LABELS[profile.calibratedDifficulty] || profile.calibratedDifficulty}\n${buildTeachingBrief(profile, "plan")}\n${
                 base.intake ? `开课访谈画像（微课坡度与先修补课必须对齐）：\n${intakeBrief(base.intake)}\n` : ""
               }${
                 profile.recurringBlindSpots.length ? `近期高频卡点：${profile.recurringBlindSpots.slice(-6).join("、")}\n` : ""
@@ -1564,6 +1612,8 @@ ${directorPromptBlock(teaching)}
 ${(profile.recentInsights ?? []).length ? `- 近期关键突破：${profile.recentInsights!.slice(-3).join("；")}` : ""}
 ${profile.profilerNote ? `- 后台侧写建议：${profile.profilerNote}` : ""}
 
+${buildTeachingBrief(profile, "tutor")}
+
 单元目标：\n${node.objectives
           .map((objective, index) => `${index + 1}. ${objective}`)
           .join("\n")}
@@ -1595,7 +1645,7 @@ ${(() => {
 - 代码使用带语言标记的围栏代码块（如 \`\`\`python）；
 - 对比信息可用标准 Markdown 表格；小众文字/古文字/音标保持原样 Unicode；
 - 不要泄露考核题，也不要替用户完成验收。
-${TUTOR_WHITEBOARD_PROMPT}
+${buildWhiteboardPrompt(profile)}
 ${TUTOR_ACTION_PROMPT}`;
         const history = nodeTurns
           .slice(-12)
@@ -2108,6 +2158,23 @@ ${TUTOR_ACTION_PROMPT}`;
             profile.recentInsights = (profile.recentInsights ?? []).filter(
               (item) => item !== input.removeInsight,
             );
+          if (input.cognitive !== undefined && input.cognitive !== null) {
+            profile.cognitive = mergeCognitivePatch(
+              profile.cognitive ??
+                inferCognitiveProfile(
+                  {
+                    subject: current.subject,
+                    searchContract: current.searchContract,
+                    intake: current.intake,
+                    priorLevel: profile.priorLevel,
+                    targetDepth: profile.targetDepth,
+                  },
+                  { legacy: true },
+                ),
+              input.cognitive,
+              { explicit: true },
+            );
+          }
           profile.updatedAt = nowIso();
         });
         return {
@@ -2444,6 +2511,7 @@ ${TUTOR_ACTION_PROMPT}`;
               masteredAdd,
               blindSpotAdd: passed ? [] : allWeak,
             });
+            // 自适应升档只调 calibratedDifficulty；cognitive.tier 是认知边界，绝不被升档改写。
             if (!profile.difficultyLocked) {
               if (
                 passed &&

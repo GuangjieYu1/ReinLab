@@ -23,6 +23,7 @@ import {
   type LearnerProfile,
 } from "./types";
 import { intakeBrief } from "./learning";
+import { buildTeachingBrief, mergeCognitivePatch } from "./cognitive";
 
 export interface DisciplineLensSpec extends DisciplineLens {
   professorRule: string;
@@ -147,6 +148,7 @@ export function lensSpecOf(project: Pick<CurriculumProject, "subject" | "nodes" 
 
 const PROFILER_SYSTEM = `你是 ReinLab 的 Hermes 式后台学习者侧写蒸馏器（Background Cognitive Profiler）。
 你的任务是静默阅读学习者最近的伴学原对话、检查点与历史考卷错因，提炼出**高密度、长期复用**的学习者认知侧写增量，供后续伴学导师与考官精准适配（但绝不泄露对话原文）。
+认知上限纪律：所有侧写建议都必须落在当前学习者的认知层级与数学/符号上限之内；若认知画像已确认（confirmed=true），只能在既有认知边界内补充观察，绝不覆盖或改写其 tier / mathCeiling / explanationStyle。
 
 输出严格 JSON（仅保留有真实证据支持的条目，宁缺毋滥，严禁编造）：
 {
@@ -155,8 +157,10 @@ const PROFILER_SYSTEM = `你是 ReinLab 的 Hermes 式后台学习者侧写蒸�
   "blindSpotAdd": ["反复卡壳或存在误解的概念盲区（<=20字）"],
   "blindSpotResolved": ["已有历史盲区中，本轮已确认攻克可移出的原字符串"],
   "recentInsight": "一句话记录最近一次关键顿悟或思维突破（<=48字，无则空字符串）",
-  "profilerNote": "一句话动态总评当前学习状态与下阶段讲解策略建议（<=72字）"
-}`;
+  "profilerNote": "一句话动态总评当前学习状态与下阶段讲解策略建议（<=72字）",
+  "cognitivePatch": null
+}
+其中 cognitivePatch 可选，仅在发现明确认知阶段证据时给 {"tier":"...","learningGoal":"","knownConceptIds":[],"analogyDomains":[]}；若侧写中已标明 confirmed=true，严禁改写其 tier / mathCeiling / explanationStyle，宁可不返回该字段。`;
 
 function uniqMerge(base: string[], add: string[], cap: number): string[] {
   const out = [...base];
@@ -252,10 +256,16 @@ export function createBackgroundProfiler(deps: {
           .join("\n")
       : "";
 
+    const cognitiveBrief = buildTeachingBrief(currentProfile, "tutor");
     const userPrompt = `学科：${base.subject}（学科教授魂：${lens.label}）
 现有侧写：
 - 难度档：${currentProfile.calibratedDifficulty} · 目标：${currentProfile.targetDepth}
 - 基础：${currentProfile.priorSummary || "未填"}
+- 认知层级：${currentProfile.cognitive?.tier || "undergrad"}（confirmed=${
+      currentProfile.cognitive?.confirmed ? "true" : "false"
+    }；${currentProfile.cognitive?.confirmed ? "已由用户确认，严禁改写 tier / mathCeiling / explanationStyle" : "尚未确认，可仅根据明确证据补充"}）
+${cognitiveBrief}
+- 认知上限声明：以上「认知画像与教学约束」是本次侧写不可逾越的表达上限；若 confirmed=true，绝不能在 cognitivePatch 中覆盖 tier / mathCeiling / explanationStyle。
 ${base.intake ? `- 开课访谈画像：${intakeBrief(base.intake).replace(/\n/g, "；")}` : ""}
 - 已有认知偏好：${(currentProfile.cognitiveStyle ?? []).join("、") || "（暂无）"}
 - 已有已掌握：${currentProfile.masteredConcepts.slice(-10).join("、") || "（暂无）"}
@@ -311,6 +321,21 @@ ${
         lp.recentInsights = uniqMerge(lp.recentInsights ?? [], [insight], 8);
       }
       if (note) lp.profilerNote = note;
+      const cognitivePatch = isRecord(out.cognitivePatch)
+        ? out.cognitivePatch
+        : isRecord(out.cognitive)
+          ? out.cognitive
+          : null;
+      if (cognitivePatch) {
+        lp.cognitive = mergeCognitivePatch(
+          lp.cognitive ??
+            (ensureLearnerProfile(current).cognitive as NonNullable<
+              LearnerProfile["cognitive"]
+            >),
+          cognitivePatch,
+          { explicit: false },
+        );
+      }
       lp.lastDistilledAt = at;
       lp.distilledTurnCount = turnCount;
       lp.updatedAt = at;
