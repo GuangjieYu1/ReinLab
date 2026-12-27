@@ -3,8 +3,8 @@
 import type {
   FieldEvent, FieldEventRecord, OfflineManifest, BuildingScene,
   Photo, UploadBatch, CameraGroup, Comparison, Travelogue, ExperienceProposal,
-  AppliedOp, Basemap, CanvasObject, ExplorePlan, LngLat, Op, PendingChange, PlanUsage, Profile,
-  RefImage, Source, Viewport, WeatherSuggestion, WeatherView,
+  AppliedOp, Basemap, CanvasObject, ExplorePlan, LngLat, Op, PendingChange, PlanPitfall, PlanUsage, Profile,
+  RefImage, Source, StopPlanB, Viewport, WeatherSuggestion, WeatherView,
 } from '../../../../../packages/contracts/src/explore';
 import type { KernelCommand } from '../../../../../packages/contracts/src/asset';
 
@@ -155,6 +155,15 @@ export interface ExploreAdapter {
   chat(on: (items: ChatItem[], busy: boolean) => void): ChatSession;
   /** / 命令清单（探索台）；没有这个能力的适配器（内存预览）不提供。 */
   commands?(): Promise<KernelCommand[]>;
+  // ── v1.1：隐性坑自动审计、一键 Plan B 重排、极简离线决策卡导出 ──
+  pitfalls?(): Promise<{ items: PlanPitfall[]; revision: number }>;
+  swapPlanB?(input: {
+    stopId: string;
+    trigger: 'closed' | 'rain' | 'crowd' | 'manual';
+    candidateId?: string;
+    baseRevision?: number;
+  }): Promise<{ revision: number; selected: StopPlanB; pitfalls: PlanPitfall[] }>;
+  decisionCardUrl?(preview?: boolean): string;
 }
 
 // ── 第二版回顾 ──

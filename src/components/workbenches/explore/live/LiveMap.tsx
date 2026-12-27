@@ -7,6 +7,7 @@ import { CARD, FONT, FONT_BOLD, INK, MUTED, ORANGE, rhineStyle, withKey } from '
 import { boundsOf, canvasFeatures, center, routeFeatures, routeMidFeatures, stopFeatures, stopLabels, sunFeatures } from './overlays';
 import { dateToLocal, hm, localToDate, sunPos } from './sunlive';
 import { KIND_TEXT, lightAt } from './StopPanel';
+import { drawCategoryMapIcon, STOP_CATEGORY_LIST } from './stopMeta';
 import {
   buildPathSampler, chaseZoomAt, legCoordinates, lerpBearing, normalizeBearing, orderedStops,
   primaryRefForStop, stopMidMinutes, targetCameraForStop, travelDurationMs, type RehearseSpeed,
@@ -25,6 +26,10 @@ function arrowImage() {
 /** 计划图层：停留点、街区、路线、画布、太阳线。换底图后要重新挂。 */
 export function addOverlays(map: MLMap) {
   if (!map.hasImage('rh-arrow')) map.addImage('rh-arrow', arrowImage(), { sdf: true });
+  for (const cat of STOP_CATEGORY_LIST) {
+    const iconId = `cat-${cat.id}`;
+    if (!map.hasImage(iconId)) map.addImage(iconId, drawCategoryMapIcon(cat.id), { sdf: true });
+  }
   for (const id of [
     'areas', 'routes', 'route-mid', 'cv-fills', 'cv-lines', 'cv-heads', 'cv-notes', 'sun', 'stops', 'me',
     'rehearse-track', 'rehearse-done',
@@ -61,11 +66,42 @@ export function addOverlays(map: MLMap) {
   add({ id: 'rehearse-active-line', type: 'line', source: 'rehearse-active', layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: { 'line-color': ORANGE, 'line-width': 3.8, 'line-opacity': 0.98 } });
   add({ id: 'stop-pt', type: 'circle', source: 'stops',
-    paint: { 'circle-radius': ['case', ['get', 'sel'], 14, 12],
-      'circle-color': ['case', ['get', 'sel'], ORANGE, ['==', ['get', 'state'], 'confirmed'], INK, CARD],
-      'circle-stroke-color': ['case', ['all', ['==', ['get', 'state'], 'candidate'], ['!', ['get', 'sel']]], ORANGE, INK], 'circle-stroke-width': 2 } });
-  add({ id: 'stop-no', type: 'symbol', source: 'stops', layout: { 'text-field': ['get', 'label'], 'text-font': FONT_BOLD, 'text-size': 12, 'text-allow-overlap': true },
+    paint: { 'circle-radius': ['case', ['get', 'sel'], 15, 13],
+      'circle-color': [
+        'case',
+        ['get', 'sel'], ORANGE,
+        ['==', ['get', 'state'], 'candidate'], CARD,
+        ['match', ['get', 'category'],
+          'food', '#c44b00',
+          'museum', '#2c4a6e',
+          'cafe', '#6d4c3d',
+          'sight', '#235c45',
+          'market', '#6b3fa0',
+          'indoor', '#3d5a80',
+          INK],
+      ],
+      'circle-stroke-color': [
+        'case',
+        ['==', ['get', 'detoxRisk'], 'red'], '#c0392b',
+        ['==', ['get', 'detoxRisk'], 'yellow'], '#e67e22',
+        ['==', ['get', 'detoxRisk'], 'green'], '#1e8449',
+        ['all', ['==', ['get', 'state'], 'candidate'], ['!', ['get', 'sel']]], ORANGE,
+        INK,
+      ],
+      'circle-stroke-width': ['case', ['in', ['get', 'detoxRisk'], ['literal', ['red', 'yellow', 'green']]], 2.8, 2] } });
+  // 餐馆/博物馆/咖啡等非默认旅拍点直接在圆标内画几何图标，序号轻标在右上角；旅拍点保持清晰数字序号
+  add({ id: 'stop-cat-ico', type: 'symbol', source: 'stops',
+    filter: ['!=', ['get', 'category'], 'photo'],
+    layout: { 'icon-image': ['get', 'catIcon'], 'icon-size': 0.56, 'icon-allow-overlap': true },
+    paint: { 'icon-color': ['case', ['all', ['==', ['get', 'state'], 'confirmed'], ['!', ['get', 'sel']]], CARD, INK] } });
+  add({ id: 'stop-no', type: 'symbol', source: 'stops',
+    filter: ['==', ['get', 'category'], 'photo'],
+    layout: { 'text-field': ['get', 'label'], 'text-font': FONT_BOLD, 'text-size': 12, 'text-allow-overlap': true },
     paint: { 'text-color': ['case', ['all', ['==', ['get', 'state'], 'confirmed'], ['!', ['get', 'sel']]], CARD, INK] } });
+  add({ id: 'stop-no-sub', type: 'symbol', source: 'stops',
+    filter: ['!=', ['get', 'category'], 'photo'],
+    layout: { 'text-field': ['get', 'label'], 'text-font': FONT_BOLD, 'text-size': 9.5, 'text-offset': [1.05, -1.05], 'text-allow-overlap': true },
+    paint: { 'text-color': INK, 'text-halo-color': CARD, 'text-halo-width': 2.6 } });
   // 现场定位：我的位置（精度圈 + 点）；只在内存，不存轨迹
   add({ id: 'me-acc', type: 'circle', source: 'me', paint: { 'circle-radius': ['interpolate', ['exponential', 2], ['zoom'], 10, ['/', ['get', 'acc'], 150], 20, ['*', ['get', 'acc'], 7]], 'circle-color': '#2f7bff', 'circle-opacity': 0.12, 'circle-stroke-color': '#2f7bff', 'circle-stroke-width': 1 } });
   add({ id: 'me-dot', type: 'circle', source: 'me', paint: { 'circle-radius': 6, 'circle-color': '#2f7bff', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2 } });

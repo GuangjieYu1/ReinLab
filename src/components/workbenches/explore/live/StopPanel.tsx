@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import type { BuildingScene, ExplorePlan, Frame, RefImage, Stop, WeatherView } from '../../../../../packages/contracts/src/explore';
+import type { BuildingScene, ExplorePlan, Frame, PlanPitfall, RefImage, Stop, StopCategory, WeatherView } from '../../../../../packages/contracts/src/explore';
 import type { MapConfig } from './adapter';
 import { center, stopLabels } from './overlays';
 import { dateToLocal, dayLight, hm, horizonAt, localToDate, sunPos } from './sunlive';
 import { guidanceLines } from './guidance';
 import SafeBox from './SafeBox';
 import { FrameBox, LightCallout, PoseFigure, SettingsRow } from './diagrams';
+import { DetoxCard, inferStopCategory, STOP_CATEGORY_LIST, STOP_CATEGORY_MAP, StopCategoryIcon } from './stopMeta';
 
 export const KIND_TEXT: Record<Stop['kind'], string> = { spot: '固定机位', area: '一片街区', waypoint: '顺路点' };
 
@@ -24,9 +25,18 @@ export function StopCard({ plan, stop, tz, onKeep, onDrop, onOpen, compact }: {
   plan: ExplorePlan; stop: Stop; tz: string; onKeep: () => void; onDrop: () => void; onOpen?: () => void; compact?: boolean;
 }) {
   const label = stopLabels(plan)[stop.id];
+  const cat = inferStopCategory(stop);
+  const catMeta = STOP_CATEGORY_MAP[cat];
   return <div className="exl-stop" data-state={stop.state} data-compact={compact || undefined}>
-    <header><b>{label}</b><div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'} · {win(stop, stop.day, tz)}</small></div></header>
-    {stop.reason && <p>{stop.reason}</p>}
+    <header>
+      <b style={{ background: stop.state === 'confirmed' ? catMeta.accent : undefined }}>{label}</b>
+      <div>
+        <strong><StopCategoryIcon category={cat} size={13} /> {stop.name}</strong>
+        <small>{catMeta.label} · {stop.state === 'candidate' ? '候选' : '已确认'} · {win(stop, stop.day, tz)}</small>
+      </div>
+    </header>
+    {stop.detail?.detox && <DetoxCard detox={stop.detail.detox} logistics={stop.detail.logistics} compact />}
+    {stop.reason && !stop.detail?.detox && <p>{stop.reason}</p>}
     <div className="exl-stop-act">
       {stop.state === 'candidate'
         ? <><button className="rh-btn is-solid" onClick={onKeep}>留下</button><button className="rh-btn" onClick={onDrop}>不要</button></>
@@ -37,9 +47,12 @@ export function StopCard({ plan, stop, tz, onKeep, onDrop, onOpen, compact }: {
 }
 
 /** 地图右侧的选中停留点摘要（沿用原 .ex-card）。 */
-export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep, onDrop, onOpen, onClose }: {
+export function StopAside({ plan, stop, day, tz, minutes, weather, refs, pitfalls, onKeep, onDrop, onOpen, onClose, onCategory, onSwapPlanB }: {
   plan: ExplorePlan; stop: Stop; day: string; tz: string; minutes: number; weather: WeatherView | null; refs: RefImage[];
+  pitfalls?: PlanPitfall[];
   onKeep: () => void; onDrop: () => void; onOpen: () => void; onClose?: () => void;
+  onCategory?: (cat: StopCategory) => void;
+  onSwapPlanB?: (candidateId?: string, trigger?: 'closed' | 'rain' | 'crowd' | 'manual') => void;
 }) {
   const [zoom, setZoom] = useState<RefImage | null>(null);
   useEffect(() => {
@@ -53,17 +66,57 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose, zoom]);
   const l = lightAt(stop, day, tz, minutes), label = stopLabels(plan)[stop.id];
+  const cat = inferStopCategory(stop);
+  const catMeta = STOP_CATEGORY_MAP[cat];
   const w = weather?.byStop.find(g => g.stopId === stop.id)?.hours.find(h => Math.abs(dateToLocal(h.at, day, tz) - minutes) < 31);
   const spotRefs = refs
     .filter(r => (stop.refs.includes(r.id) || r.stopId === stop.id) && r.image)
     .sort((a, b) => (a.kind === 'same-spot' ? -1 : 1) - (b.kind === 'same-spot' ? -1 : 1))
     .slice(0, 3);
+  const myPitfalls = (pitfalls ?? []).filter(p => p.stopId === stop.id);
   return <aside className="ex-card exl-aside">
     <header>
-      <b>{label}</b>
-      <div><strong>{stop.name}</strong><small>{KIND_TEXT[stop.kind]} · {stop.state === 'candidate' ? '候选' : '已确认'}</small></div>
-      {onClose && <button type="button" className="exl-aside-close" aria-label="关闭机位摘要" title="关闭（Esc）" onClick={onClose}>×</button>}
+      <b style={{ background: stop.state === 'confirmed' ? catMeta.accent : undefined }}>{label}</b>
+      <div>
+        <strong><StopCategoryIcon category={cat} size={13} /> {stop.name}</strong>
+        <small>{catMeta.label} · {stop.state === 'candidate' ? '候选' : '已确认'}</small>
+      </div>
+      {onClose && <button type="button" className="exl-aside-close" aria-label="关闭地点摘要" title="关闭（Esc）" onClick={onClose}>×</button>}
     </header>
+    {onCategory && <div className="exl-cat-bar" role="group" aria-label="地点分类">
+      {STOP_CATEGORY_LIST.map(c => (
+        <button
+          key={c.id}
+          type="button"
+          className="exl-cat-pill"
+          data-on={cat === c.id || undefined}
+          title={`标为${c.label}`}
+          onClick={() => onCategory(c.id)}
+        >
+          <StopCategoryIcon category={c.id} size={11} />
+          <span>{c.short}</span>
+        </button>
+      ))}
+    </div>}
+    {myPitfalls.length > 0 && <ul className="exl-pitfall-mini">
+      {myPitfalls.map(pf => (
+        <li key={pf.id} data-sev={pf.severity}>
+          <span><b>{pf.title}</b> · {pf.message}{pf.countdownText ? `（${pf.countdownText}）` : ''}</span>
+          {onSwapPlanB && pf.recommendedPlanBId && (
+            <button type="button" className="rh-btn" onClick={() => onSwapPlanB(pf.recommendedPlanBId, pf.kind === 'closed_day' ? 'closed' : pf.kind === 'weather_plan_b' ? 'rain' : 'crowd')}>
+              换 {pf.recommendedPlanBName || 'Plan B'}
+            </button>
+          )}
+        </li>
+      ))}
+    </ul>}
+    <DetoxCard
+      detox={stop.detail?.detox}
+      logistics={stop.detail?.logistics}
+      planB={stop.detail?.planB}
+      compact
+      onSwapPlanB={onSwapPlanB ? (cid) => onSwapPlanB(cid, 'manual') : undefined}
+    />
     <dl className="ex-kv">
       <div><dt>时段</dt><dd>{win(stop, day, tz)}</dd></div>
       {stop.focal?.length ? <div><dt>焦段</dt><dd>{stop.focal.map(f => `${f}mm`).join(' · ')}</dd></div> : null}
@@ -72,6 +125,7 @@ export function StopAside({ plan, stop, day, tz, minutes, weather, refs, onKeep,
       {stop.light?.lit && <div><dt>见光</dt><dd>{stop.light.lit.length ? stop.light.lit.map(x => `${hm(dateToLocal(x.start, day, tz))}–${hm(dateToLocal(x.end, day, tz))}`).join('，') : '全天被山挡'}</dd></div>}
       {w && <div><dt>天气</dt><dd data-warn={(w.precipProb ?? 0) >= 40 || undefined}>云 {w.cloud ?? '—'}% · 降水 {w.precipProb ?? '—'}% · 风 {w.wind ?? '—'} m/s</dd></div>}
     </dl>
+    {stop.detail?.replacedFrom && <p className="exl-replaced-tag">已由「{stop.detail.replacedFrom.name}」一键切换 Plan B</p>}
     {stop.reason && <p className="ex-comp">{stop.reason}</p>}
     {spotRefs.length > 0 && <div className="exl-aside-gallery" data-count={spotRefs.length}>
       {spotRefs.map((ref, idx) => (
@@ -215,17 +269,24 @@ function SceneSection({ plan, stop, day, tz, minutes, onMinutes, api, mapCfg }: 
   </section>;
 }
 
-/** 机位面：选中停留点的全部信息。 */
-export function StopDetail({ plan, stop, day, tz, minutes, refs, hasPeople, onFrame, onMinutes, sceneApi, onRemoveRef, mapCfg }: {
+/** 机位/地点详情面：选中停留点的全部信息。 */
+export function StopDetail({ plan, stop, day, tz, minutes, refs, hasPeople, onFrame, onMinutes, sceneApi, onRemoveRef, mapCfg, onSwapPlanB }: {
   plan: ExplorePlan; stop: Stop; day: string; tz: string; minutes: number; refs: RefImage[]; hasPeople: boolean;
   onFrame?: (f: Frame) => void; onMinutes?: (m: number) => void; sceneApi?: SceneApi; onRemoveRef?: (id: string) => void; mapCfg?: MapConfig | null;
+  onSwapPlanB?: (candidateId?: string) => void;
 }) {
   const label = stopLabels(plan)[stop.id], c = center(stop), dl = dayLight(day, tz, c[0], c[1]), l = lightAt(stop, day, tz, minutes);
+  const cat = inferStopCategory(stop);
+  const catMeta = STOP_CATEGORY_MAP[cat];
   const mine = refs.filter(r => stop.refs.includes(r.id) || r.stopId === stop.id);
   const d = stop.detail ?? {};
   return <div className="ex-center exl-detail">
-    <header className="ex-head"><span className="ex-id">{label}</span><div className="ex-title"><strong>{stop.name}</strong><span>{KIND_TEXT[stop.kind]} <i>·</i> {stop.state === 'candidate' ? '候选' : '已确认'} <i>·</i> {win(stop, day, tz)}</span></div></header>
+    <header className="ex-head"><span className="ex-id" style={{ background: catMeta.accent }}>{label}</span><div className="ex-title"><strong><StopCategoryIcon category={cat} size={15} /> {stop.name}</strong><span>{catMeta.label} <i>·</i> {stop.state === 'candidate' ? '候选' : '已确认'} <i>·</i> {win(stop, day, tz)}</span></div></header>
     <div className="exl-detail-body">
+      {(d.detox || d.logistics || d.planB?.length) && <section className="is-wide">
+        <h3>评论区验毒体检卡 · 隐性坑与 Plan B</h3>
+        <DetoxCard detox={d.detox} logistics={d.logistics} planB={d.planB} onSwapPlanB={onSwapPlanB} />
+      </section>}
       <section><h3>光线</h3>
         {stop.light2 && <LightCallout camera={stop.light2.camera} subject={stop.light2.subject} now={localToDate(day, minutes, tz).getTime()} day={day} tz={tz} />}
         <dl className="ex-kv">

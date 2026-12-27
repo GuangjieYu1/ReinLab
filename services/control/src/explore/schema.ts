@@ -293,3 +293,12 @@ export const TravelogueBody = z
     markdown: z.string().min(1).max(200_000),
   })
   .strict();
+
+export const PlanBBody = z
+  .object({
+    stopId: z.string().min(1).max(64),
+    trigger: z.enum(["closed", "rain", "crowd", "manual"]).default("manual"),
+    candidateId: z.string().min(1).max(128).optional(),
+    baseRevision: z.number().int().optional(),
+  })
+  .strict();

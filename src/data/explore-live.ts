@@ -1,5 +1,5 @@
 // 探索台 live 适配器：控制面 /v1/explore/*（design/prd/07-explore-contract.md）。
-import type { Op, PendingChange, Profile, RefImage, Viewport, Basemap } from '../../packages/contracts/src/explore';
+import type { Op, PendingChange, PlanPitfall, Profile, RefImage, StopPlanB, Viewport, Basemap } from '../../packages/contracts/src/explore';
 import { ExploreError, type ChatItem, type ExploreAdapter, type ExploreEvent, type ExploreSnapshot } from '../components/workbenches/explore/live/adapter';
 import { api, decide, readEventStream, request, upload } from './research-live';
 import * as tus from 'tus-js-client';
@@ -162,6 +162,9 @@ export function createLiveExploreAdapter(dossierId: string): ExploreAdapter {
     review: liveReview(base),
     async recomputeLight(stopId) { await call('POST', `${base}/light/recompute`, { stopId }); },
     async commands() { return (await call<{ commands: KernelCommand[] }>('GET', '/v1/kernel/commands?bench=exploration')).commands; },
+    pitfalls: () => call<{ items: PlanPitfall[]; revision: number }>('GET', `${base}/pitfalls`),
+    swapPlanB: input => call<{ revision: number; selected: StopPlanB; pitfalls: PlanPitfall[] }>('POST', `${base}/plan-b`, input),
+    decisionCardUrl: preview => viaBackend(`${base}/decision-card${preview ? '?preview=1' : ''}`),
     async ping() {
       try { const r = await fetch('/backend/v1/explore/map-config', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4000) }); return r.status < 500; }
       catch { return false; }
