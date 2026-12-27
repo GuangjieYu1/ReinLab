@@ -3,7 +3,11 @@
 import http from 'node:http';
 import { createPageSessions } from './lib/test-resources.mjs';
 import {matchesReadOnlyRule} from '../engr-opus/verify-policy-proxy.mjs';
-import {openBrowser,runSteps,LOCAL_ORIGIN} from './lib/browser-actions.mjs';
+import {openBrowser,runSteps,LOCAL_ORIGIN,createPlaywrightVerifyDriver} from './lib/browser-actions.mjs';
+import { compileVerifyPlan, validateVerifyPlan } from './lib/verify-plan.mjs';
+import { executeVerifyPlan } from './lib/verify-kernel.mjs';
+import { diagnoseExecution } from './lib/verify-diagnosis.mjs';
+import { buildEvidencePacket, saveEvidencePacket, flowBackEvidencePacket } from './lib/verify-evidence.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -514,23 +518,52 @@ function getCopilotProgress(pid) {
 const ledger = {
   spentCny: 0,
   estUnknownCny: 0,
+  reservedCny: 0,
   calls: 0,
   unknownCalls: 0,
   promptTokens: 0,
   completionTokens: 0,
 };
 const roundCny = (x) => Math.round(x * 10000) / 10000;
+function reserveBudget({ estInChars = 4000, maxTokens = 2600 } = {}) {
+  const estInTokens = Math.ceil(Math.max(100, estInChars) / 2.5);
+  const maxCallCny = (estInTokens / 1e6) * PRICE_IN_PER_M + (Math.max(256, maxTokens) / 1e6) * PRICE_OUT_PER_M;
+  if (ledger.spentCny + ledger.estUnknownCny + ledger.reservedCny + maxCallCny > BUDGET_CNY) {
+    fail(402, 'BUDGET_EXHAUSTED', `会话模型费用（含本次预占 ¥${roundCny(maxCallCny)}）将超出上限 ¥${BUDGET_CNY.toFixed(2)}，拒绝继续调用。`);
+  }
+  ledger.reservedCny += maxCallCny;
+  return { maxCallCny, settled: false };
+}
+function settleBudget(reservation, { usage = null, estInChars = 0, estOutChars = 0, aborted = false } = {}) {
+  if (!reservation || reservation.settled) return;
+  reservation.settled = true;
+  ledger.reservedCny = Math.max(0, ledger.reservedCny - reservation.maxCallCny);
+  if (aborted) return;
+  ledger.calls += 1;
+  if (usage && typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
+    ledger.promptTokens += usage.prompt_tokens;
+    ledger.completionTokens += usage.completion_tokens;
+    ledger.spentCny += (usage.prompt_tokens / 1e6) * PRICE_IN_PER_M + (usage.completion_tokens / 1e6) * PRICE_OUT_PER_M;
+  } else {
+    ledger.unknownCalls += 1;
+    const estIn = Math.ceil(Math.max(1, estInChars) / 2.5);
+    const estOut = Math.ceil(Math.max(1, estOutChars) / 2.5);
+    ledger.estUnknownCny += (estIn / 1e6) * PRICE_IN_PER_M + (estOut / 1e6) * PRICE_OUT_PER_M;
+  }
+}
 function budgetView() {
+  const usageKnown = ledger.unknownCalls === 0;
   return {
-    spentCny: ledger.unknownCalls > 0 && ledger.spentCny === 0 ? null : roundCny(ledger.spentCny),
+    spentCny: usageKnown ? roundCny(ledger.spentCny) : null,
     budgetCny: BUDGET_CNY,
-    usageKnown: ledger.unknownCalls === 0,
+    reservedCny: roundCny(ledger.reservedCny),
+    usageKnown,
     unknownCalls: ledger.unknownCalls,
-    estUnknownCny: ledger.unknownCalls > 0 ? roundCny(ledger.estUnknownCny) : 'unknown',
+    estUnknownCny: ledger.unknownCalls > 0 ? roundCny(ledger.estUnknownCny) : null,
     calls: ledger.calls,
-    promptTokens: ledger.promptTokens,
-    completionTokens: ledger.completionTokens,
-    exhausted: ledger.spentCny + ledger.estUnknownCny >= BUDGET_CNY,
+    promptTokens: usageKnown ? ledger.promptTokens : null,
+    completionTokens: usageKnown ? ledger.completionTokens : null,
+    exhausted: ledger.spentCny + ledger.estUnknownCny + ledger.reservedCny >= BUDGET_CNY,
   };
 }
 
@@ -574,9 +607,6 @@ function messagesHaveImages(messages = []) {
 async function callModel({ system, messages = [], json = false, temperature = 0.35, maxTokens = 2600, fast = false, reasoningEffort = '', timeoutMs = 45000, verifyControl=false, signal }) {
   const cur = verifyControl ? MODEL_CATALOG.find(x=>x.id==='opencode-go/deepseek-v4.1-flash') : activeModel();
   if(verifyControl && (!cur || !/^http:\/\/(127\.0\.0\.1|localhost):3425\//.test(cur.url))) fail(503,'MODEL_MISSING','请连接本机 Magpie 的 OpenCode Go DeepSeek v4.1 Flash');
-  if (ledger.spentCny + ledger.estUnknownCny >= BUDGET_CNY) {
-    fail(402, 'BUDGET_EXHAUSTED', `会话模型费用已达上限 ¥${BUDGET_CNY.toFixed(1)}，拒绝继续调用。`);
-  }
   if (!cur || (!cur.isLocalGateway && !cur.key) || (cur.isLocalGateway && !magpieOnline)) {
     // Quick re-probe Magpie once if currently offline
     if (cur?.isLocalGateway) await refreshMagpieModels();
@@ -590,6 +620,8 @@ async function callModel({ system, messages = [], json = false, temperature = 0.
   const effectiveMax = verifyControl?Math.min(512,maxTokens):fast
     ? Math.max(Math.min(maxTokens, 6400), isDeepSeek ? 6000 : 1200)
     : (cur.isLocalGateway ? Math.max(maxTokens, 8192) : maxTokens);
+  const estInChars = String(system || '').length + JSON.stringify(messages || []).length;
+  const budgetReservation = reserveBudget({ estInChars, maxTokens: effectiveMax });
   const headers = { 'Content-Type': 'application/json' };
   if (cur.key) headers.Authorization = `Bearer ${cur.key}`;
 
@@ -631,6 +663,7 @@ async function callModel({ system, messages = [], json = false, temperature = 0.
         await new Promise((r) => setTimeout(r, attempt === 0 ? 1200 : 2800));
         continue;
       }
+      settleBudget(budgetReservation, { aborted: true });
       fail(502, 'MODEL_TRANSPORT_ERROR', `模型网络传输异常（已自动重试 ${maxTransportRetries} 次）：${scrub(String(netErr?.message || netErr)).slice(0, 220)}`);
     }
     if (!resp.ok) {
@@ -647,25 +680,16 @@ async function callModel({ system, messages = [], json = false, temperature = 0.
         await new Promise((r) => setTimeout(r, attempt === 0 ? 1200 : 2800));
         continue;
       }
+      settleBudget(budgetReservation, { aborted: true });
       fail(502, 'MODEL_UPSTREAM_ERROR', `模型接口返回 HTTP ${resp.status}：${scrub(raw.slice(0, 300))}`);
     }
     break;
   }
   let parsed;
-  try { parsed = JSON.parse(raw); } catch { fail(502, 'MODEL_BAD_JSON', '模型返回无法解析为 JSON'); }
+  try { parsed = JSON.parse(raw); } catch { settleBudget(budgetReservation, { aborted: true }); fail(502, 'MODEL_BAD_JSON', '模型返回无法解析为 JSON'); }
   const content = String(parsed?.choices?.[0]?.message?.content || '');
   const u = parsed?.usage;
-  ledger.calls += 1;
-  if (u && typeof u.prompt_tokens === 'number' && typeof u.completion_tokens === 'number') {
-    ledger.promptTokens += u.prompt_tokens;
-    ledger.completionTokens += u.completion_tokens;
-    ledger.spentCny += (u.prompt_tokens / 1e6) * PRICE_IN_PER_M + (u.completion_tokens / 1e6) * PRICE_OUT_PER_M;
-  } else {
-    ledger.unknownCalls += 1;
-    const estIn = Math.ceil((system.length + JSON.stringify(messages).length) / 3);
-    const estOut = Math.ceil(content.length / 3);
-    ledger.estUnknownCny += (estIn / 1e6) * PRICE_IN_PER_M + (estOut / 1e6) * PRICE_OUT_PER_M;
-  }
+  settleBudget(budgetReservation, { usage: u, estInChars, estOutChars: content.length });
   if (json) {
     const obj = extractJson(content);
     if (!obj) fail(502, 'MODEL_JSON_PARSE', '模型未返回有效 JSON 结构', scrub(content.slice(0, 240)));
@@ -1715,7 +1739,7 @@ async function fetchCopilotLiveTraffic() {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
-    const r = await fetch('http://127.0.0.1:4230/api/live-traffic', {
+    const r = await fetch(`${GATEWAY_BASE}/api/live-traffic`, {
       signal: ctrl.signal,
       headers: { accept: 'application/json' },
     });
@@ -3531,7 +3555,7 @@ function sendJson(res, status, data) {
 // ── Main HTTP Router
 async function handleRequest(req, res) {
   const host = String(req.headers.host || '');
-  if (!ALLOWED_HOSTS.has(host)) return sendJson(res, 403, { code: 'BAD_HOST', message: '仅允许本机回环访问 (127.0.0.1:4220 / localhost:4220)' });
+  if (!ALLOWED_HOSTS.has(host)) return sendJson(res, 403, { code: 'BAD_HOST', message: `仅允许本机回环访问 (127.0.0.1:${PORT} / localhost:${PORT})` });
   const origin = req.headers.origin;
   if (origin && !ALLOWED_ORIGINS.has(origin)) return sendJson(res, 403, { code: 'BAD_ORIGIN', message: '跨源写请求被拒绝' });
 
@@ -7714,7 +7738,7 @@ async function handleRequest(req, res) {
     const run=readVerifyRunSync(pid,runId);
     const item=run?.itemsByAc?.[acId];
     if(!run||run.interactionState!=='running'||item?.caseType!=='ui'||!item.browserPlan?.length||!item.allowedModes?.includes(run.targetMode)||
-       item.surfaceKey!==run.surfaceKey||item.requiresRealPersistence||!item.targetRoute?.startsWith('#/'))
+       item.surfaceKey!==run.surfaceKey||item.requiresRealPersistence||!(item.targetRoute?.startsWith('#/')||item.targetRoute?.startsWith('/')))
       fail(409,'NEEDS_BROWSER_PLAN','需要冻结可执行页面动作、预期断言和目标端。涉及写入时还需要隔离环境。');
     const checkpoint=async()=>{
       const x=await recheck(runId,{activeAcId:acId});
@@ -7733,11 +7757,11 @@ async function handleRequest(req, res) {
         if(!matchesReadOnlyRule(profile.egressPolicy.readOnlyRules,method,pathname,url.searchParams))return null;
       }else if(![ '/', '/'+run.surfaceKey+'/' ].includes(pathname) && !/\.(css|m?js|svg|png|jpeg|jpg|ico|woff2?|ttf|webp)$/i.test(pathname))return null;
       const resp=await fetch(url,{redirect:'error',signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(8000)])});
-      if(!resp.ok)return null;
       return {status:resp.status,body:Buffer.from(await resp.arrayBuffer()),contentType:resp.headers.get('content-type')||'application/octet-stream'};
     }});
     try{
-      await session.page.goto(LOCAL_ORIGIN+'/'+run.surfaceKey+'/'+item.targetRoute,{timeout:10000});
+      const navTarget=item.targetRoute.startsWith('#/')?`${LOCAL_ORIGIN}/${run.surfaceKey}/${item.targetRoute}`:`${LOCAL_ORIGIN}${item.targetRoute}`;
+      await session.page.goto(navTarget,{timeout:10000});
       const result=await runSteps(session,item.browserPlan,{checkpoint,snapshot:async()=>{},signal:ctl.signal});
       await checkpoint();
       const saved=await recordVerifyRunItem(pid,runId,acId,result,'browser');
@@ -8681,7 +8705,7 @@ async function handleRequest(req, res) {
       runContext: body.runContext && typeof body.runContext === 'object' && !Array.isArray(body.runContext) ? body.runContext : {},
       tryCallModel,
       getWorktreeDiff,
-      probeBaseUrl: 'http://127.0.0.1:4230',
+      probeBaseUrl: GATEWAY_BASE,
       sandboxStatus,
     });
     tc.status = judged.status;
@@ -8729,7 +8753,7 @@ async function handleRequest(req, res) {
       sandboxLogs,
       tryCallModel,
       getWorktreeDiff,
-      probeBaseUrl: 'http://127.0.0.1:4230',
+      probeBaseUrl: GATEWAY_BASE,
       sandboxStatus,
     });
     tc.diagnosis = diag.diagnosis;
@@ -8746,6 +8770,103 @@ async function handleRequest(req, res) {
     });
   }
 
+  const playwrightRunMatch = sub.match(/^\/verify\/cases\/([a-zA-Z0-9_-]+)\/playwright-run$/);
+  if (method === 'POST' && playwrightRunMatch) {
+    const bundle = await loadProjectBundle(pid);
+    const { tc, isDraft } = resolveVerifyCaseForRun(bundle, playwrightRunMatch[1]);
+    if (!tc) fail(404, 'CASE_NOT_FOUND', `未找到测试卡 ${playwrightRunMatch[1]}`);
+    const body = await readJsonBody(req);
+    const sf = (bundle.verifySurfaces || []).find((s) => s.id === (body.surfaceId || tc.surfaceId)) || bundle.verifySurfaces?.[0] || null;
+    const rawTarget = String(body.baseUrl || sf?.remoteUrl || sf?.externalUrl || sf?.url || '').trim();
+    const baseUrl = /^https?:\/\//i.test(rawTarget)
+      ? rawTarget
+      : (rawTarget.startsWith('/') ? `${GATEWAY_BASE}${rawTarget}` : '');
+    if (!baseUrl) fail(400, 'TARGET_URL_REQUIRED', '缺少可执行的测试目标 baseUrl');
+    const plan = compileVerifyPlan(body.verifyPlan ? { ...tc, verifyPlan: body.verifyPlan } : tc, { surfaceId: sf?.id || tc.surfaceId });
+    const check = validateVerifyPlan(plan);
+    if (!check.ok) fail(400, 'INVALID_VERIFY_PLAN', check.errors.join('；'));
+
+    const ctl = new AbortController();
+    res.once('close', () => ctl.abort());
+    const driver = await createPlaywrightVerifyDriver({
+      baseUrl,
+      extraHTTPHeaders: body.extraHTTPHeaders && typeof body.extraHTTPHeaders === 'object' ? body.extraHTTPHeaders : {},
+      storageState: body.storageState,
+      captureScreenshots: Boolean(body.captureScreenshots),
+      signal: ctl.signal,
+    });
+    try {
+      const result = await executeVerifyPlan({
+        plan,
+        driver,
+        versionProof: body.versionProof || null,
+        vars: body.vars && typeof body.vars === 'object' ? body.vars : {},
+        signal: ctl.signal,
+      });
+      tc.verifyPlan = plan;
+      tc.status = result.uiStatus;
+      tc.resultNote = result.summary;
+      tc.assertionResults = result.assertionResults;
+      tc.lastRunAt = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      tc.trace = result.stepResults.map((sr, i) => ({
+        idx: i + 1,
+        label: sr.detail || sr.stepId,
+        action: sr.op,
+        status: sr.status === 'passed' ? 'passed' : sr.status === 'failed' ? 'blocker' : 'warning',
+        detail: sr.detail,
+        ms: sr.durationMs,
+        at: tc.lastRunAt.slice(11, 19),
+      }));
+      let evidencePacket = null;
+      let flowback = null;
+      if (result.outcome !== 'passed') {
+        const chg = tc.changeId && !String(tc.changeId).startsWith('__')
+          ? (bundle.changes || []).find((c) => c.id === tc.changeId)
+          : null;
+        const matchedTasks = (bundle.kanban?.cards || []).filter((c) => !c.archived && chg && (c.changeId === chg.id || (chg.linkedTaskIds || []).includes(c.id)));
+        const diagnosis = diagnoseExecution({
+          plan,
+          result,
+          versionProof: body.versionProof || null,
+          exactTaskBinding: matchedTasks.length === 1,
+          budgetReserved: !budgetView().exhausted,
+        });
+        evidencePacket = buildEvidencePacket({
+          projectId: pid,
+          runId: body.runId || '',
+          testCase: tc,
+          plan,
+          result,
+          diagnosis,
+          versionProof: body.versionProof || null,
+          taskIds: matchedTasks.map((t) => t.id),
+        });
+        saveEvidencePacket(DATA_DIR, evidencePacket);
+        diagnosis.packetId = evidencePacket.packetId;
+        tc.diagnosis = diagnosis;
+        tc.evidencePacketId = evidencePacket.packetId;
+        tc.triage = {
+          route: diagnosis.route,
+          reason: diagnosis.summary,
+          fixInstructions: diagnosis.fixPlan,
+          handled: false,
+          handledAt: '',
+        };
+        flowback = flowBackEvidencePacket({ bundle, packet: evidencePacket, testCase: tc, isDraft });
+      } else {
+        tc.diagnosis = null;
+        tc.triage = null;
+      }
+      if (!isDraft) {
+        recordUserOp(bundle, `Playwright 内核实测 ${tc.id} → ${tc.status.toUpperCase()} (${result.reasonCode})`);
+        await saveProjectBundle(bundle);
+      }
+      return sendJson(res, 200, { ok: true, result, evidencePacket, flowback, testCase: tc, project: bundle, budget: budgetView() });
+    } finally {
+      await driver.close();
+    }
+  }
+
   const triageExecMatch = sub.match(/^\/verify\/cases\/([a-zA-Z0-9_-]+)\/triage-execute$/);
   if (method === 'POST' && triageExecMatch) {
     const bundle = await loadProjectBundle(pid);
@@ -8754,7 +8875,9 @@ async function handleRequest(req, res) {
     const body = await readJsonBody(req);
     const route = String(body.route || tc.triage?.route || 'fix_dev');
     const autoHeal = Boolean(body.autoHeal);
-    if (route === 'fix_dev' && (autoHeal || body.runId)) {
+    const diagCat = tc.diagnosis?.category || '';
+    const isCodeDefect = diagCat === 'business_bug' || diagCat === 'code_bug';
+    if (route === 'fix_dev' && (autoHeal || body.runId || diagCat)) {
       if (body.runId) {
         const run = readVerifyRunSync(pid, String(body.runId));
         if (!run || run.actualProof?.verified !== true || run.status === 'invalidated') {
@@ -8765,18 +8888,26 @@ async function handleRequest(req, res) {
           });
         }
       }
-      if (autoHeal && tc.diagnosis?.category && tc.diagnosis.category !== 'code_bug') {
+      if (diagCat && !isCodeDefect) {
         return sendJson(res, 409, {
           ok: false,
           code: 'AUTO_FIX_NON_CODE_DEFECT',
-          message: `当前诊断类别为「${tc.diagnosis.categoryLabel || tc.diagnosis.category}」，非可复现代码缺陷，禁止自动改码`,
+          message: `当前诊断类别为「${tc.diagnosis.categoryLabel || diagCat}」，非可复现业务代码缺陷，禁止回流改码`,
         });
       }
     }
     const now = new Date().toISOString();
-    const chg = (bundle.changes || []).find((c) => c.id === tc.changeId) || bundle.changes?.[0];
+    const explicitChangeId = tc.changeId && !String(tc.changeId).startsWith('__') ? tc.changeId : (body.changeId || '');
+    const chg = explicitChangeId ? (bundle.changes || []).find((c) => c.id === explicitChangeId) : null;
 
-    if (route === 'regrill_plan' && chg) {
+    if (route === 'regrill_plan') {
+      if (!chg) {
+        return sendJson(res, 409, {
+          ok: false,
+          code: 'CHANGE_BINDING_REQUIRED',
+          message: `测试卡 ${tc.id} 未精确关联 02 需求卡，禁止自动回退到其他需求`,
+        });
+      }
       const nextRound = Number(chg.round || 1) + 1;
       if ((chg.decisions || []).length) {
         chg.decisionHistory = [...(chg.decisionHistory || []), { round: chg.round || 1, decisions: chg.decisions }];
@@ -8808,24 +8939,41 @@ async function handleRequest(req, res) {
     }
 
     if (route === 'fix_dev') {
-      const task = (bundle.kanban?.cards || []).find((c) => c.changeId === chg?.id || (chg?.linkedTaskIds || []).includes(c.id))
-        || bundle.kanban?.cards?.[0];
-      if (!task) fail(404, 'TASK_NOT_FOUND', '未找到可回退的 03 落地任务卡');
+      const explicitTaskId = String(body.taskId || tc.diagnosis?.decisionChain?.targetTaskId || '').trim();
+      const matchedTasks = (bundle.kanban?.cards || []).filter((c) => {
+        if (c.archived) return false;
+        if (explicitTaskId) return c.id === explicitTaskId;
+        if (chg) return c.changeId === chg.id || (chg.linkedTaskIds || []).includes(c.id);
+        return false;
+      });
+      if (matchedTasks.length !== 1) {
+        return sendJson(res, 409, {
+          ok: false,
+          code: 'TASK_BINDING_REQUIRED',
+          message: matchedTasks.length === 0
+            ? `测试卡 ${tc.id} 未精确关联 03 改码任务卡，禁止回退到默认首卡`
+            : `测试卡 ${tc.id} 命中 ${matchedTasks.length} 张 03 任务卡，请显式指定目标 taskId`,
+          candidateTaskIds: matchedTasks.map((c) => c.id),
+        });
+      }
+      const task = matchedTasks[0];
       const fixNo = (task.fixRounds?.length || 0) + 1;
       const fixEntry = {
         id: `FIX-${fixNo}`,
         at: now.slice(11, 19),
         caseId: tc.id,
         caseTitle: tc.title,
+        packetId: tc.evidencePacketId || tc.diagnosis?.packetId || undefined,
         reason: tc.triage?.reason || tc.resultNote || '验收失败回流修复',
         instructions: tc.triage?.fixInstructions || '定位并修复失败断言',
-        status: autoHeal ? 'fixed' : 'open',
+        suspectedFiles: Array.isArray(tc.diagnosis?.suspectedFiles) ? tc.diagnosis.suspectedFiles.slice(0, 6) : [],
+        status: autoHeal ? 'running' : 'open',
       };
       task.fixRounds = [...(task.fixRounds || []), fixEntry];
       task.logs = task.logs || [];
 
       if (autoHeal) {
-        const repo = bundle.repos.find((r) => r.id === task.repoId) || bundle.repos[0];
+        const repo = bundle.repos.find((r) => r.id === task.repoId);
         if (!task.worktreePath && repo && fs.existsSync(repo.path)) {
           try {
             const wtDir = path.join(WORKTREES_DIR, pid, `${task.id.toLowerCase()}-${repo.id}`);
@@ -8833,49 +8981,69 @@ async function handleRequest(req, res) {
             task.worktreePath = wt.worktreePath;
           } catch {}
         }
-        let fixSummary = '';
-        if (dshAvailable() && task.worktreePath && fs.existsSync(task.worktreePath)) {
-          const dx = tc.diagnosis && typeof tc.diagnosis === 'object' ? tc.diagnosis : null;
-          const suspected = Array.isArray(dx?.suspectedFiles) ? dx.suspectedFiles.map(String).filter(Boolean).slice(0, 6) : [];
-          const envFacts = Array.isArray(dx?.envFindings)
-            ? dx.envFindings.map(String).filter((f) => /^[❌⚠️]/.test(f)).slice(0, 3)
-            : [];
-          const diagnosisLines = [
-            dx?.summary ? `- 诊断结论：${dx.summary}` : '',
-            suspected.length ? `- 精准定位文件：${suspected.join(', ')}` : '',
-            dx?.fixPlan ? `- 修复方案：${dx.fixPlan}` : '',
-            envFacts.length ? `- 环境探查：${envFacts.join('；')}` : '',
-          ].filter(Boolean).join('\n');
-          const healPrompt = `在隔离 Worktree (${task.worktreePath}) 修复 04 验收缺陷 ${fixEntry.id}：\n- 失败测试：${tc.id} ${tc.title}\n- 根因：${fixEntry.reason}\n- 修复指令：${fixEntry.instructions}\n${diagnosisLines ? `${diagnosisLines}\n` : ''}- 执行要求：直奔上述「精准定位文件」定位并最小化修改真实业务源码，禁止只改测试/文档/配置绕过；改完必须重编 H5（系统随后会自动 build H5）供 04 复测。\n- 允许路径：${(task.scope?.allowPaths || ['src/']).join(', ')}\n无需漫游 docs/，直接最小精准修改源码并保存。`;
-          const dshRes = await runDshHeadless({ cwd: task.worktreePath, prompt: healPrompt, permissionMode: 'workspace-write', timeoutMs: 300000 });
-          const buildRes = await buildWorktreeFrontend({ worktreePath: task.worktreePath, repoPath: repo?.path });
-          if (!buildRes.skipped) {
-            task.worktreeBuilt = buildRes.ok;
-            task.worktreeBuildDir = buildRes.outDir || '';
-            task.worktreeBuiltAt = new Date().toISOString().slice(0, 19).replace('T', ' ');
-          }
-          bundle.verifySurfaces = buildVerifySurfaces(bundle);
-          fixSummary = `DSH 实机修复(${dshRes.timedOut ? '超时' : dshRes.ok ? '成功' : '已执行'})${!buildRes.skipped ? (buildRes.ok ? ' + 本地 H5 已重编' : ' + H5 构建失败') : ''}，交回 04 自动复测。`;
-        } else {
-          const llmFix = await tryCallModel({
-            maxTokens: 320,
-            system: '你是莱茵生命 AUTO 自愈修复代理。用 1 句精炼中文（≤36字）汇报针对该验收缺陷的修复动作与验证结论。',
-            messages: [{ role: 'user', content: `任务:${task.id} ${task.title}; 失败测试:${tc.id} ${tc.title}; 根因:${fixEntry.reason}; 修复指令:${fixEntry.instructions}` }],
+        if (!dshAvailable() || !task.worktreePath || !fs.existsSync(task.worktreePath)) {
+          fixEntry.status = 'failed';
+          task.column = 'in_dev';
+          task.signal = 'red';
+          await saveProjectBundle(bundle);
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'AUTO_HEAL_UNAVAILABLE',
+            message: '缺少可用的 DSH 或隔离 Worktree，禁止用纯文字总结假冒自动修复完成',
+            fixEntry,
+            task,
           });
-          fixSummary = String(llmFix?.text || `已完成 ${fixEntry.id} 定点修复并复核红线，等待 04 自动复测。`).replace(/\s+/g, ' ').trim().slice(0, 72);
         }
-        task.column = 'done';
-        task.signal = 'green';
+        const dx = tc.diagnosis && typeof tc.diagnosis === 'object' ? tc.diagnosis : null;
+        const suspected = Array.isArray(dx?.suspectedFiles) ? dx.suspectedFiles.map(String).filter(Boolean).slice(0, 6) : [];
+        const envFacts = Array.isArray(dx?.envFindings)
+          ? dx.envFindings.map(String).filter((f) => /^[❌⚠️]/.test(f)).slice(0, 3)
+          : [];
+        const diagnosisLines = [
+          dx?.summary ? `- 诊断结论：${dx.summary}` : '',
+          suspected.length ? `- 精准定位文件：${suspected.join(', ')}` : '',
+          dx?.fixPlan ? `- 修复方案：${dx.fixPlan}` : '',
+          envFacts.length ? `- 环境探查：${envFacts.join('；')}` : '',
+        ].filter(Boolean).join('\n');
+        const healPrompt = `在隔离 Worktree (${task.worktreePath}) 修复 04 验收缺陷 ${fixEntry.id}：\n- 失败测试：${tc.id} ${tc.title}\n- 根因：${fixEntry.reason}\n- 修复指令：${fixEntry.instructions}\n${diagnosisLines ? `${diagnosisLines}\n` : ''}- 执行要求：直奔上述「精准定位文件」定位并最小化修改真实业务源码，禁止只改测试/文档/配置绕过。\n- 允许路径：${(task.scope?.allowPaths || ['src/']).join(', ')}\n无需漫游 docs/，直接最小精准修改源码并保存。`;
+        const dshRes = await runDshHeadless({ cwd: task.worktreePath, prompt: healPrompt, permissionMode: 'workspace-write', timeoutMs: 300000 });
+        const diffAfter = await getWorktreeDiff(task.worktreePath, repo?.branch || 'HEAD', task.scope || {}).catch(() => ({ files: [] }));
+        const hasRealDiff = Array.isArray(diffAfter?.files) && diffAfter.files.length > 0;
+        const buildRes = await buildWorktreeFrontend({ worktreePath: task.worktreePath, repoPath: repo?.path });
+        if (!buildRes.skipped) {
+          task.worktreeBuilt = buildRes.ok;
+          task.worktreeBuildDir = buildRes.outDir || '';
+          task.worktreeBuiltAt = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        }
+        bundle.verifySurfaces = buildVerifySurfaces(bundle);
+        const buildFailed = !buildRes.skipped && !buildRes.ok;
+        if (!dshRes.ok || dshRes.timedOut || !hasRealDiff || buildFailed) {
+          fixEntry.status = 'failed';
+          task.column = 'in_dev';
+          task.signal = 'red';
+          const failMsg = !hasRealDiff
+            ? 'DSH 未产生任何真实源码 diff，拒绝标记完成'
+            : buildFailed
+              ? '自动修复后构建失败，拒绝标记完成'
+              : `DSH 执行未成功 (${dshRes.timedOut ? '超时' : '非零退出'})`;
+          task.logs.push({ at: now, step: 'auto_fix_failed', engine: 'AUTO-HEAL', text: `[${fixEntry.id}] ${failMsg}` });
+          await saveProjectBundle(bundle);
+          return sendJson(res, 409, { ok: false, code: 'AUTO_HEAL_INCOMPLETE', message: failMsg, fixEntry, task, project: bundle, budget: budgetView() });
+        }
+        fixEntry.status = 'patched';
+        task.column = 'to_test';
+        task.signal = 'amber';
+        const fixSummary = `DSH 实机修改 ${diffAfter.files.length} 个文件${!buildRes.skipped ? ' + 构建成功' : ''}，状态置为 patched 等待 04 真实复测后方可转 verified。`;
         task.logs.push({ at: now, step: 'auto_fix', engine: 'AUTO-HEAL', text: `[${fixEntry.id}] ${fixSummary}` });
         bundle.autoComms = [
           ...(bundle.autoComms || []),
           { id: `CM-${Date.now().toString(36).slice(-4)}a`, at: now.slice(11, 19), from: 'TEST', to: 'DSH', tone: 'refute', taskId: task.id, stage: 'in_dev', text: `${tc.id} 失败打回 → ${fixEntry.reason}` },
-          { id: `CM-${Date.now().toString(36).slice(-4)}b`, at: now.slice(11, 19), from: 'DSH', to: 'TEST', tone: 'warm', taskId: task.id, stage: 'done', text: `${fixEntry.id} 自动修完 → 交回 04 复测` },
+          { id: `CM-${Date.now().toString(36).slice(-4)}b`, at: now.slice(11, 19), from: 'DSH', to: 'TEST', tone: 'warm', taskId: task.id, stage: 'to_test', text: `${fixEntry.id} 已产真实补丁 → 待 04 真实复测` },
         ].slice(-60);
         if (tc.triage) { tc.triage.handled = true; tc.triage.handledAt = now.slice(11, 19); }
-        recordUserOp(bundle, `AUTO 自愈 ${task.id} (${fixEntry.id}) 并交回 04 复测 ${tc.id}`);
+        recordUserOp(bundle, `AUTO 实机修复 ${task.id} (${fixEntry.id})，已产真实 diff 待 04 复测 ${tc.id}`);
         await saveProjectBundle(bundle);
-        return sendJson(res, 200, { route: 'fix_dev', healed: true, fixEntry, fixSummary, task, testCase: tc, project: bundle, budget: budgetView() });
+        return sendJson(res, 200, { route: 'fix_dev', healed: true, awaitingRetest: true, fixEntry, fixSummary, task, testCase: tc, project: bundle, budget: budgetView() });
       }
 
       // Manual bounce: reopen existing task card back into in_dev with red signal & Fix Round

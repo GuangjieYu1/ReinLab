@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:reinlab:bench:scorecard:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "metadata",
+    "metrics",
+    "usage",
+    "attributionBreakdown",
+    "tasks"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "reinlab.bench.scorecard.v1"
+    },
+    "metadata": { "$ref": "#/$defs/metadata" },
+    "metrics": { "$ref": "#/$defs/metrics" },
+    "usage": { "$ref": "#/$defs/usage" },
+    "attributionBreakdown": { "$ref": "#/$defs/breakdown" },
+    "tasks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/task" }
+    }
+  },
+  "$defs": {
+    "str": {
+      "type": "string",
+      "minLength": 1
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rate": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "amount": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "category": {
+      "enum": [
+        "business_bug",
+        "auth_expired",
+        "env_jitter",
+        "empty_data",
+        "selector_drift",
+        "spec_ambiguity",
+        "patch_failed",
+        "test_regression",
+        "task_unsolved",
+        "infra_error",
+        "timeout",
+        "budget_exhausted",
+        "invalid_sample",
+        "unknown",
+        null
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "timestamp",
+        "gitCommit",
+        "branch",
+        "tier",
+        "benchmarkName",
+        "subset",
+        "variant",
+        "datasetRevision",
+        "harnessVersion",
+        "model",
+        "reasoningEffort",
+        "budgetCapUsd",
+        "budgetCapCny",
+        "architecture",
+        "status"
+      ],
+      "properties": {
+        "runId": { "$ref": "#/$defs/str" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "gitCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "branch": { "$ref": "#/$defs/str" },
+        "tier": { "enum": [1, 2, 3] },
+        "benchmarkName": { "$ref": "#/$defs/str" },
+        "subset": { "enum": ["smoke", "curated", "full"] },
+        "variant": { "enum": ["baseline", "engr"] },
+        "datasetRevision": { "$ref": "#/$defs/str" },
+        "harnessVersion": { "$ref": "#/$defs/str" },
+        "model": { "$ref": "#/$defs/str" },
+        "reasoningEffort": { "$ref": "#/$defs/str" },
+        "budgetCapUsd": { "$ref": "#/$defs/amount" },
+        "budgetCapCny": { "type": "number", "minimum": 0 },
+        "architecture": { "$ref": "#/$defs/str" },
+        "status": {
+          "enum": ["completed", "partial", "aborted", "failed"]
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "planned",
+        "started",
+        "passed",
+        "evaluated",
+        "passRate",
+        "coverage",
+        "trueBugRecall",
+        "falsePositiveRate",
+        "authJitterSeparationAccuracy",
+        "rootCauseAccuracy",
+        "avgLatencyMs",
+        "p95LatencyMs",
+        "hitAt5",
+        "fileRecallAt5",
+        "crossModuleRecall",
+        "confusionMatrix"
+      ],
+      "properties": {
+        "planned": { "$ref": "#/$defs/count" },
+        "started": { "$ref": "#/$defs/count" },
+        "passed": { "$ref": "#/$defs/count" },
+        "evaluated": { "$ref": "#/$defs/count" },
+        "passRate": { "$ref": "#/$defs/rate" },
+        "coverage": { "$ref": "#/$defs/rate" },
+        "trueBugRecall": { "$ref": "#/$defs/rate" },
+        "falsePositiveRate": { "$ref": "#/$defs/rate" },
+        "authJitterSeparationAccuracy": { "$ref": "#/$defs/rate" },
+        "rootCauseAccuracy": { "$ref": "#/$defs/rate" },
+        "avgLatencyMs": { "$ref": "#/$defs/amount" },
+        "p95LatencyMs": { "$ref": "#/$defs/amount" },
+        "hitAt5": { "$ref": "#/$defs/rate" },
+        "fileRecallAt5": { "$ref": "#/$defs/rate" },
+        "crossModuleRecall": { "$ref": "#/$defs/rate" },
+        "confusionMatrix": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["tp", "fp", "tn", "fn"],
+          "properties": {
+            "tp": { "$ref": "#/$defs/count" },
+            "fp": { "$ref": "#/$defs/count" },
+            "tn": { "$ref": "#/$defs/count" },
+            "fn": { "$ref": "#/$defs/count" }
+          }
+        }
+      }
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "usageStatus",
+        "tokens",
+        "estimatedCostCny",
+        "reservedCny",
+        "rateVersion",
+        "budgetTripped",
+        "calls"
+      ],
+      "properties": {
+        "usageStatus": { "enum": ["known", "unknown"] },
+        "tokens": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["input", "output", "total"],
+          "properties": {
+            "input": { "$ref": "#/$defs/count" },
+            "output": { "$ref": "#/$defs/count" },
+            "total": { "$ref": "#/$defs/count" }
+          }
+        },
+        "estimatedCostCny": { "$ref": "#/$defs/amount" },
+        "reservedCny": { "type": "number", "minimum": 0 },
+        "rateVersion": { "$ref": "#/$defs/str" },
+        "budgetTripped": { "type": "boolean" },
+        "calls": { "$ref": "#/$defs/count" }
+      },
+      "if": {
+        "properties": {
+          "usageStatus": { "const": "unknown" }
+        }
+      },
+      "then": {
+        "properties": {
+          "tokens": { "type": "null" },
+          "estimatedCostCny": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "tokens": { "type": "object" },
+          "estimatedCostCny": { "type": "number" }
+        }
+      }
+    },
+    "breakdown": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/count" }
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "taskId",
+        "status",
+        "latencyMs",
+        "attribution",
+        "groundTruth",
+        "prediction",
+        "officialScore",
+        "rootCauseHit",
+        "usage",
+        "attempts"
+      ],
+      "properties": {
+        "taskId": { "$ref": "#/$defs/str" },
+        "repo": { "type": ["string", "null"] },
+        "baseCommit": { "type": ["string", "null"] },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "timeout",
+            "infra_error",
+            "budget_exhausted",
+            "invalid_sample",
+            "not_started"
+          ]
+        },
+        "latencyMs": { "$ref": "#/$defs/amount" },
+        "attribution": { "$ref": "#/$defs/category" },
+        "groundTruth": {
+          "enum": [
+            "healthy",
+            "business_bug",
+            "auth_expired",
+            "env_jitter",
+            "empty_data",
+            "selector_drift",
+            "spec_ambiguity",
+            null
+          ]
+        },
+        "prediction": { "$ref": "#/$defs/category" },
+        "officialScore": { "$ref": "#/$defs/rate" },
+        "rootCauseHit": { "type": ["boolean", "null"] },
+        "attempts": { "$ref": "#/$defs/count" },
+        "usage": { "$ref": "#/$defs/usage" },
+        "evidenceRef": { "type": ["string", "null"] },
+        "topFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/str" }
+        },
+        "goldFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/str" }
+        },
+        "failToPass": { "$ref": "#/$defs/testCounts" },
+        "passToPass": { "$ref": "#/$defs/testCounts" }
+      }
+    },
+    "testCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "total"],
+      "properties": {
+        "passed": { "$ref": "#/$defs/count" },
+        "total": { "$ref": "#/$defs/count" }
+      }
+    }
+  }
+}

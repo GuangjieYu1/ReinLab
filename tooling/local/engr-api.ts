@@ -3,10 +3,17 @@ import { resolve } from "node:path";
 import process from "node:process";
 
 const PORT = Number(process.env.ENGR_V2_PORT || 4220);
+const GATEWAY_PORT = Number(process.env.ENGR_GATEWAY_PORT || 4230);
+const GATEWAY_URL = process.env.ENGR_GATEWAY_URL || `http://127.0.0.1:${GATEWAY_PORT}`;
 const script = resolve("demos/engr-v2/server.mjs");
 const child = spawn(process.execPath, [script], {
   cwd: process.cwd(),
-  env: { ...process.env, ENGR_V2_PORT: String(PORT) },
+  env: {
+    ...process.env,
+    ENGR_V2_PORT: String(PORT),
+    ENGR_GATEWAY_PORT: String(GATEWAY_PORT),
+    ENGR_GATEWAY_URL: GATEWAY_URL,
+  },
   stdio: "inherit",
 });
 
