@@ -14,6 +14,8 @@ import { buildFromText, DEF, execOrder, MODELS, MODEL_KIND, WORKFLOWS, type GNod
 import { installed, useGraphRunner } from './graph/useGraphRunner';
 import LiveFace, { liveSections } from './live/LiveFace';
 import { useLive } from './live/useLive';
+import LiveAutomation from './live/LiveAutomation';
+import { liveBackend } from '../../../data/research-live';
 import '../engineering/dev.css';
 import './automation.css';
 
@@ -46,7 +48,12 @@ const LVIEWS: ExplorerViewDef[] = [
 ];
 const CONNECTORS: [string, string, string][] = [['arXiv RSS', '6 个分类', 'on'], ['~/Inbox', '本地文件夹 · 只读', 'on'], ['研究档案', 'R—014 · 读写', 'on'], ['runs 表', 'PostgreSQL · 只读账号', 'on'], ['创作台事件', 'creative.*', 'on'], ['相册', '每次询问', 'ask'], ['邮箱', '未连接', 'off'], ['GitHub', '未连接', 'off']];
 
-export default function AutomationStudio({ file, reduced, chrome }: BenchProps) {
+export default function AutomationStudio(props: BenchProps) {
+  if (liveBackend) return <LiveAutomation {...props} />;
+  return <MockAutomationStudio {...props} />;
+}
+
+function MockAutomationStudio({ file, reduced, chrome }: BenchProps) {
   const [face, setFace] = useState<Face>('compose');
   const [routines, setRoutines] = useState<Routine[]>(() => JSON.parse(JSON.stringify(ROUTINES)));
   const [sel, setSel] = useState(() => ROUTINES.find(r => r.file === file)!.id);

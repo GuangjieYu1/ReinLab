@@ -1,0 +1,976 @@
+/* ============================================================================
+   REINLAB AUTO COCKPIT · W3C DTCG 5-DIMENSIONAL STRUCTURAL SKINNING TOKENS
+   ----------------------------------------------------------------------------
+   Themes ([data-cockpit-theme]):
+     1. rhine     : Swiss architectural drafting / warm alabaster / hairline +
+     2. wandering : 550W MOSS / UEG dark tactical HUD / plasma cyan & crimson
+     3. atc       : Night avionics phosphor green PPI radar / chamfered HUD
+     4. editorial : Warm ivory newsroom / 3px ink top rule / vermilion & teal
+
+   Densities ([data-density]):
+     - war_room | balanced | editorial_calm
+
+   Visual Energy Allocation ([data-attention]):
+     - reference : muted, low-contrast, zero glow
+     - flow      : crisp operational contrast, clean active border
+     - hero      : elevated contrast + theme-calibrated edge glow
+     - critical  : high-chroma alert ramp + hazard accent
+   ============================================================================ */
+
+/* ── BASE / DEFAULT: RHINE (SWISS ARCHITECTURAL RESTRAINT) ────────────────── */
+.ck-root,
+[data-cockpit-theme='rhine'] {
+  /* Dimension 1: Semantic Surface, Ink, Border, Accent, Tracks, 5-Level Alert */
+  --ck-bg-canvas: #efede8;
+  --ck-bg-surface: #e6e3dc;
+  --ck-bg-panel: rgba(252, 251, 248, 0.90);
+  --ck-bg-panel-strong: #fbfaf7;
+  --ck-bg-panel-hover: #ffffff;
+  --ck-bg-rail: #f5f3ee;
+  --ck-bg-well: #f3f1ec;
+  --ck-bg-chip: rgba(23, 21, 20, 0.045);
+  --ck-bg-ticker: #171514;
+  --ck-floor-radial: radial-gradient(
+    ellipse 78% 68% at 54% 52%,
+    rgba(251, 250, 247, 0.94),
+    rgba(239, 237, 232, 0.72) 66%,
+    rgba(227, 224, 217, 0.85) 100%
+  );
+
+  --ck-ink-primary: #171514;
+  --ck-ink-secondary: #3d3936;
+  --ck-ink-muted: #6e6963;
+  --ck-ink-faint: #9d9890;
+  --ck-ink-inverse: #fbfaf7;
+  --ck-ink-ticker: #e9e6df;
+
+  --ck-border-subtle: rgba(23, 21, 20, 0.12);
+  --ck-border-strong: rgba(23, 21, 20, 0.26);
+  --ck-rim-highlight: rgba(255, 255, 255, 0.96);
+  --ck-shadow-panel: 0 1px 2px rgba(23, 21, 20, 0.04), 0 4px 14px rgba(23, 21, 20, 0.045);
+  --ck-shadow-active: 0 6px 20px rgba(224, 96, 20, 0.13), 0 0 0 1px var(--ck-accent);
+  --ck-scroll-thumb: rgba(23, 21, 20, 0.18);
+
+  --ck-accent: #e06014;
+  --ck-accent-2: #f08834;
+  --ck-accent-wash: rgba(224, 96, 20, 0.10);
+  --ck-accent-ink: #fbfaf7;
+  --ck-signal: #2b7a57;
+  --ck-signal-wash: rgba(43, 122, 87, 0.11);
+
+  /* 5-Level Alert Ramp */
+  --ck-sev-ok: #2b7a57;
+  --ck-sev-ok-wash: rgba(43, 122, 87, 0.11);
+  --ck-sev-info: #2563eb;
+  --ck-sev-info-wash: rgba(37, 99, 235, 0.10);
+  --ck-sev-warn: #d97706;
+  --ck-sev-warn-wash: rgba(217, 119, 6, 0.12);
+  --ck-sev-critical: #c43625;
+  --ck-sev-critical-wash: rgba(196, 54, 37, 0.11);
+  --ck-sev-neutral: #706b65;
+  --ck-sev-neutral-wash: rgba(23, 21, 20, 0.06);
+
+  /* Pipe & Hydro Track Palette */
+  --ck-pipe-wall: rgba(23, 21, 20, 0.14);
+  --ck-pipe-cavity: rgba(255, 255, 255, 0.86);
+  --ck-pipe-guide: rgba(23, 21, 20, 0.20);
+  --ck-pipe-hydrated: rgba(224, 96, 20, 0.22);
+  --ck-track-main: #e06014;
+  --ck-track-main-core: #fff6ed;
+  --ck-track-fork: #f08834;
+  --ck-track-merge: #c74c0c;
+  --ck-track-skip: #2b7a57;
+  --ck-track-jump: #c43625;
+  --ck-track-side-tap: #d97706;
+  --ck-capsule-bg: #171514;
+  --ck-capsule-border: #e06014;
+  --ck-capsule-ink: #fbfaf7;
+  --ck-glow-alpha: 0.16;
+  --ck-aura-fill: rgba(224, 96, 20, 0.10);
+  --ck-breathe-duration: 3.4s;
+
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(224, 96, 20, 0.10);
+  --ck-marquee-border: rgba(224, 96, 20, 0.78);
+  --ck-select-ring: #e06014;
+  --ck-select-glow: 0 0 0 2px rgba(224, 96, 20, 0.34), 0 6px 20px rgba(224, 96, 20, 0.16);
+
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(23, 21, 20, 0.36);
+  --ck-macro-header-bg: rgba(23, 21, 20, 0.055);
+  --ck-enclosure-border: rgba(224, 96, 20, 0.48);
+  --ck-enclosure-bg: rgba(224, 96, 20, 0.045);
+  --ck-enclosure-label: #b84a0b;
+  --ck-minimap-bg: rgba(251, 250, 247, 0.94);
+  --ck-minimap-viewport: rgba(224, 96, 20, 0.24);
+
+  /* Micro-texture grid */
+  --ck-grid-dot: rgba(23, 21, 20, 0.13);
+  --ck-grid-line: rgba(23, 21, 20, 0.045);
+
+  /* Dimension 2: Structural Geometry */
+  --ck-chamfer-sm: 0px;
+  --ck-chamfer-md: 0px;
+  --ck-chamfer-lg: 0px;
+  --ck-frame-radius: 0px;
+  --ck-top-rule-width: 1px;
+  --ck-top-rule-color: var(--ck-border-strong);
+  --ck-bracket-color-a: var(--ck-ink-primary);
+  --ck-bracket-color-b: var(--ck-ink-primary);
+
+  /* Dimension 3: Typography Discipline */
+  --ck-font-ui: var(--rh-f-ui, 'DM Sans', 'Noto Sans SC', -apple-system, sans-serif);
+  --ck-font-display: var(--rh-f-display, 'Archivo', 'Noto Sans SC', sans-serif);
+  --ck-font-mono: var(--rh-f-mono, 'IBM Plex Mono', ui-monospace, monospace);
+  --ck-font-heading: var(--rh-f-display, 'Archivo', 'Noto Sans SC', sans-serif);
+  --ck-heading-tracking: 0.05em;
+  --ck-heading-transform: uppercase;
+
+  /* Dimension 4: Default Density (balanced) */
+  --ck-pad-xs: 4px;
+  --ck-pad-sm: 7px;
+  --ck-pad-md: 10px;
+  --ck-pad-lg: 14px;
+  --ck-gap-xs: 4px;
+  --ck-gap-sm: 6px;
+  --ck-gap-md: 10px;
+  --ck-fs-micro: 8.5px;
+  --ck-fs-xs: 9.5px;
+  --ck-fs-sm: 11px;
+  --ck-fs-md: 12.5px;
+  --ck-fs-hero: 18px;
+  --ck-topbar-height: 44px;
+  --ck-rail-width: 316px;
+  --ck-dock-height: 164px;
+  --ck-row-height: 28px;
+
+  color-scheme: light;
+}
+
+/* ── THEME 2: ATC (PHOSPHOR GREEN AVIONICS RADAR HUD) ─────────────────────── */
+[data-cockpit-theme='atc'] {
+  --ck-bg-canvas: #030a08;
+  --ck-bg-surface: #06130f;
+  --ck-bg-panel: rgba(6, 18, 14, 0.84);
+  --ck-bg-panel-strong: rgba(8, 22, 17, 0.94);
+  --ck-bg-panel-hover: rgba(12, 31, 24, 0.97);
+  --ck-bg-rail: rgba(4, 13, 10, 0.94);
+  --ck-bg-well: rgba(3, 10, 8, 0.88);
+  --ck-bg-chip: rgba(0, 255, 136, 0.07);
+  --ck-bg-ticker: #040d0a;
+  --ck-floor-radial: radial-gradient(
+    ellipse 68% 60% at 55% 58%,
+    rgba(0, 255, 136, 0.09),
+    rgba(4, 15, 11, 0.90) 56%,
+    rgba(2, 7, 5, 0.99) 100%
+  );
+
+  --ck-ink-primary: #dcfce7;
+  --ck-ink-secondary: #9ad8b8;
+  --ck-ink-muted: #5a9478;
+  --ck-ink-faint: #335c49;
+  --ck-ink-inverse: #030a08;
+  --ck-ink-ticker: #b9f5d8;
+
+  --ck-border-subtle: rgba(0, 255, 136, 0.16);
+  --ck-border-strong: rgba(0, 255, 136, 0.34);
+  --ck-rim-highlight: rgba(0, 255, 136, 0.11);
+  --ck-shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.58);
+  --ck-shadow-active: 0 0 22px rgba(0, 255, 136, 0.24), 0 0 0 1px var(--ck-accent);
+  --ck-scroll-thumb: rgba(0, 255, 136, 0.28);
+
+  --ck-accent: #00ff88;
+  --ck-accent-2: #00d8ff;
+  --ck-accent-wash: rgba(0, 255, 136, 0.14);
+  --ck-accent-ink: #030a08;
+  --ck-signal: #ffb300;
+  --ck-signal-wash: rgba(255, 179, 0, 0.16);
+
+  --ck-sev-ok: #00ff88;
+  --ck-sev-ok-wash: rgba(0, 255, 136, 0.14);
+  --ck-sev-info: #00d8ff;
+  --ck-sev-info-wash: rgba(0, 216, 255, 0.14);
+  --ck-sev-warn: #ffb300;
+  --ck-sev-warn-wash: rgba(255, 179, 0, 0.16);
+  --ck-sev-critical: #ff3b4e;
+  --ck-sev-critical-wash: rgba(255, 59, 78, 0.20);
+  --ck-sev-neutral: #5a9478;
+  --ck-sev-neutral-wash: rgba(0, 255, 136, 0.06);
+
+  --ck-pipe-wall: rgba(0, 255, 136, 0.22);
+  --ck-pipe-cavity: rgba(0, 255, 136, 0.055);
+  --ck-pipe-guide: rgba(0, 255, 136, 0.24);
+  --ck-pipe-hydrated: rgba(0, 255, 136, 0.26);
+  --ck-track-main: #00ff88;
+  --ck-track-main-core: #d8ffec;
+  --ck-track-fork: #00d8ff;
+  --ck-track-merge: #00cc6e;
+  --ck-track-skip: #00d8ff;
+  --ck-track-jump: #ff3b4e;
+  --ck-track-side-tap: #ffb300;
+  --ck-capsule-bg: #030a08;
+  --ck-capsule-border: #00ff88;
+  --ck-capsule-ink: #00ff88;
+  --ck-glow-alpha: 0.48;
+  --ck-aura-fill: rgba(0, 255, 136, 0.17);
+
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(0, 255, 136, 0.11);
+  --ck-marquee-border: rgba(0, 255, 136, 0.85);
+  --ck-select-ring: #00ff88;
+  --ck-select-glow: 0 0 0 2px rgba(0, 255, 136, 0.42), 0 0 22px rgba(0, 255, 136, 0.24);
+
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(0, 255, 136, 0.52);
+  --ck-macro-header-bg: rgba(0, 255, 136, 0.09);
+  --ck-enclosure-border: rgba(0, 255, 136, 0.46);
+  --ck-enclosure-bg: rgba(0, 255, 136, 0.045);
+  --ck-enclosure-label: #00ff88;
+  --ck-minimap-bg: rgba(4, 13, 10, 0.92);
+  --ck-minimap-viewport: rgba(0, 255, 136, 0.22);
+
+  --ck-grid-dot: rgba(0, 255, 136, 0.15);
+  --ck-grid-line: rgba(0, 255, 136, 0.055);
+
+  --ck-chamfer-sm: 7px;
+  --ck-chamfer-md: 10px;
+  --ck-chamfer-lg: 14px;
+  --ck-top-rule-width: 0px;
+  --ck-bracket-color-a: #00ff88;
+  --ck-bracket-color-b: #00d8ff;
+
+  --ck-font-heading: var(--rh-f-mono, 'IBM Plex Mono', ui-monospace, monospace);
+  --ck-heading-tracking: 0.08em;
+  --ck-heading-transform: uppercase;
+
+  color-scheme: dark;
+}
+
+/* ── THEME 3: EDITORIAL (WARM IVORY NEWSROOM & SIGNAL VERMILION/TEAL) ─────── */
+[data-cockpit-theme='editorial'] {
+  --ck-bg-canvas: #f6f2e8;
+  --ck-bg-surface: #ede7da;
+  --ck-bg-panel: rgba(255, 253, 248, 0.94);
+  --ck-bg-panel-strong: #fffdf8;
+  --ck-bg-panel-hover: #ffffff;
+  --ck-bg-rail: #f9f6ee;
+  --ck-bg-well: #f4efe3;
+  --ck-bg-chip: rgba(27, 24, 23, 0.045);
+  --ck-bg-ticker: #1b1817;
+  --ck-floor-radial: radial-gradient(
+    ellipse 78% 68% at 54% 52%,
+    rgba(255, 253, 248, 0.96),
+    rgba(245, 240, 229, 0.78) 66%,
+    rgba(235, 228, 213, 0.88) 100%
+  );
+
+  --ck-ink-primary: #1b1817;
+  --ck-ink-secondary: #423c38;
+  --ck-ink-muted: #70665e;
+  --ck-ink-faint: #a3998f;
+  --ck-ink-inverse: #fffdf8;
+  --ck-ink-ticker: #f2ece0;
+
+  --ck-border-subtle: rgba(27, 24, 23, 0.12);
+  --ck-border-strong: rgba(27, 24, 23, 0.30);
+  --ck-rim-highlight: rgba(255, 255, 255, 0.96);
+  --ck-shadow-panel: 0 1px 2px rgba(27, 24, 23, 0.04), 0 6px 18px rgba(27, 24, 23, 0.045);
+  --ck-shadow-active: 0 6px 20px rgba(217, 56, 30, 0.13), 0 0 0 1.5px var(--ck-accent);
+  --ck-scroll-thumb: rgba(27, 24, 23, 0.20);
+
+  --ck-accent: #d9381e;
+  --ck-accent-2: #d97706;
+  --ck-accent-wash: rgba(217, 56, 30, 0.10);
+  --ck-accent-ink: #fffdf8;
+  --ck-signal: #0d7a6c;
+  --ck-signal-wash: rgba(13, 122, 108, 0.12);
+
+  --ck-sev-ok: #0d7a6c;
+  --ck-sev-ok-wash: rgba(13, 122, 108, 0.11);
+  --ck-sev-info: #1d4ed8;
+  --ck-sev-info-wash: rgba(29, 78, 216, 0.10);
+  --ck-sev-warn: #b45309;
+  --ck-sev-warn-wash: rgba(180, 83, 9, 0.12);
+  --ck-sev-critical: #c81e1e;
+  --ck-sev-critical-wash: rgba(200, 30, 30, 0.11);
+  --ck-sev-neutral: #756c64;
+  --ck-sev-neutral-wash: rgba(27, 24, 23, 0.06);
+
+  --ck-pipe-wall: rgba(27, 24, 23, 0.18);
+  --ck-pipe-cavity: rgba(255, 253, 248, 0.94);
+  --ck-pipe-guide: rgba(27, 24, 23, 0.22);
+  --ck-pipe-hydrated: rgba(217, 56, 30, 0.20);
+  --ck-track-main: #d9381e;
+  --ck-track-main-core: #fff4ed;
+  --ck-track-fork: #0d7a6c;
+  --ck-track-merge: #9f1e0e;
+  --ck-track-skip: #0d7a6c;
+  --ck-track-jump: #c81e1e;
+  --ck-track-side-tap: #b45309;
+  --ck-capsule-bg: #1b1817;
+  --ck-capsule-border: #d9381e;
+  --ck-capsule-ink: #fffdf8;
+  --ck-glow-alpha: 0.14;
+  --ck-aura-fill: rgba(217, 56, 30, 0.09);
+
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(217, 56, 30, 0.09);
+  --ck-marquee-border: rgba(217, 56, 30, 0.78);
+  --ck-select-ring: #d9381e;
+  --ck-select-glow: 0 0 0 2px rgba(217, 56, 30, 0.30), 0 6px 18px rgba(217, 56, 30, 0.14);
+
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(27, 24, 23, 0.44);
+  --ck-macro-header-bg: rgba(27, 24, 23, 0.055);
+  --ck-enclosure-border: rgba(217, 56, 30, 0.44);
+  --ck-enclosure-bg: rgba(217, 56, 30, 0.038);
+  --ck-enclosure-label: #b92d17;
+  --ck-minimap-bg: rgba(255, 253, 248, 0.95);
+  --ck-minimap-viewport: rgba(217, 56, 30, 0.22);
+
+  --ck-grid-dot: rgba(27, 24, 23, 0.09);
+  --ck-grid-line: rgba(27, 24, 23, 0.045);
+
+  --ck-chamfer-sm: 0px;
+  --ck-chamfer-md: 0px;
+  --ck-chamfer-lg: 0px;
+  --ck-top-rule-width: 3px;
+  --ck-top-rule-color: var(--ck-ink-primary);
+
+  --ck-font-heading: var(--rh-f-read, 'Noto Serif SC', Georgia, serif);
+  --ck-heading-tracking: 0.01em;
+  --ck-heading-transform: none;
+
+  color-scheme: light;
+}
+
+/* ── THEME 4: WANDERING (550W MOSS / UEG DARK TACTICAL HUD) ───────────────── */
+[data-cockpit-theme='wandering'] {
+  --ck-bg-canvas: #04070d;
+  --ck-bg-surface: #080e1a;
+  --ck-bg-panel: rgba(10, 18, 32, 0.80);
+  --ck-bg-panel-strong: rgba(12, 22, 38, 0.94);
+  --ck-bg-panel-hover: rgba(17, 30, 52, 0.97);
+  --ck-bg-rail: rgba(7, 13, 24, 0.94);
+  --ck-bg-well: rgba(5, 10, 19, 0.88);
+  --ck-bg-chip: rgba(0, 216, 255, 0.07);
+  --ck-bg-ticker: #060b14;
+  --ck-floor-radial: radial-gradient(
+    ellipse 68% 60% at 55% 58%,
+    rgba(0, 216, 255, 0.095),
+    rgba(7, 13, 24, 0.90) 56%,
+    rgba(3, 6, 11, 0.99) 100%
+  );
+
+  --ck-ink-primary: #e8f4ff;
+  --ck-ink-secondary: #a8c7e2;
+  --ck-ink-muted: #6787a6;
+  --ck-ink-faint: #3c546e;
+  --ck-ink-inverse: #04070d;
+  --ck-ink-ticker: #bfe6ff;
+
+  --ck-border-subtle: rgba(0, 216, 255, 0.16);
+  --ck-border-strong: rgba(0, 216, 255, 0.34);
+  --ck-rim-highlight: rgba(126, 249, 255, 0.10);
+  --ck-shadow-panel: 0 10px 26px rgba(0, 0, 0, 0.60), inset 0 0 16px rgba(0, 216, 255, 0.035);
+  --ck-shadow-active: 0 0 24px rgba(0, 216, 255, 0.26), 0 0 0 1px var(--ck-accent);
+  --ck-scroll-thumb: rgba(0, 216, 255, 0.28);
+
+  --ck-accent: #00d8ff;
+  --ck-accent-2: #ffb300;
+  --ck-accent-wash: rgba(0, 216, 255, 0.15);
+  --ck-accent-ink: #04070d;
+  --ck-signal: #ffb300;
+  --ck-signal-wash: rgba(255, 179, 0, 0.16);
+
+  --ck-sev-ok: #00e5a0;
+  --ck-sev-ok-wash: rgba(0, 229, 160, 0.15);
+  --ck-sev-info: #00d8ff;
+  --ck-sev-info-wash: rgba(0, 216, 255, 0.15);
+  --ck-sev-warn: #ffb300;
+  --ck-sev-warn-wash: rgba(255, 179, 0, 0.16);
+  --ck-sev-critical: #ff2a3c;
+  --ck-sev-critical-wash: rgba(255, 42, 60, 0.20);
+  --ck-sev-neutral: #6787a6;
+  --ck-sev-neutral-wash: rgba(0, 216, 255, 0.06);
+
+  --ck-pipe-wall: rgba(0, 216, 255, 0.22);
+  --ck-pipe-cavity: rgba(0, 216, 255, 0.06);
+  --ck-pipe-guide: rgba(0, 216, 255, 0.24);
+  --ck-pipe-hydrated: rgba(0, 216, 255, 0.28);
+  --ck-track-main: #00d8ff;
+  --ck-track-main-core: #d4fbff;
+  --ck-track-fork: #4da6ff;
+  --ck-track-merge: #0099cc;
+  --ck-track-skip: #00e5a0;
+  --ck-track-jump: #ff2a3c;
+  --ck-track-side-tap: #ffb300;
+  --ck-capsule-bg: #050b16;
+  --ck-capsule-border: #00d8ff;
+  --ck-capsule-ink: #7ef9ff;
+  --ck-glow-alpha: 0.50;
+  --ck-aura-fill: rgba(0, 216, 255, 0.18);
+
+  /* Spatial Selection & Marquee Box Tokens */
+  --ck-marquee-bg: rgba(0, 216, 255, 0.12);
+  --ck-marquee-border: rgba(0, 216, 255, 0.88);
+  --ck-select-ring: #00d8ff;
+  --ck-select-glow: 0 0 0 2px rgba(0, 216, 255, 0.44), 0 0 24px rgba(0, 216, 255, 0.28);
+
+  /* Hierarchical Semantic Zoom Tokens (Macro Chassis, Enclosures, L2 Mini-Map) */
+  --ck-macro-bezel: rgba(0, 216, 255, 0.54);
+  --ck-macro-header-bg: rgba(0, 216, 255, 0.095);
+  --ck-enclosure-border: rgba(0, 216, 255, 0.48);
+  --ck-enclosure-bg: rgba(0, 216, 255, 0.05);
+  --ck-enclosure-label: #7ef9ff;
+  --ck-minimap-bg: rgba(6, 12, 24, 0.92);
+  --ck-minimap-viewport: rgba(0, 216, 255, 0.24);
+
+  --ck-grid-dot: rgba(0, 216, 255, 0.14);
+  --ck-grid-line: rgba(0, 216, 255, 0.055);
+
+  --ck-chamfer-sm: 8px;
+  --ck-chamfer-md: 11px;
+  --ck-chamfer-lg: 15px;
+  --ck-top-rule-width: 0px;
+  --ck-bracket-color-a: #00d8ff;
+  --ck-bracket-color-b: #ffb300;
+
+  --ck-font-heading: var(--rh-f-mono, 'IBM Plex Mono', ui-monospace, monospace);
+  --ck-heading-tracking: 0.09em;
+  --ck-heading-transform: uppercase;
+
+  color-scheme: dark;
+}
+
+/* ── DIMENSION 4: DENSITY SCALING ─────────────────────────────────────────── */
+[data-density='war_room'] {
+  --ck-pad-xs: 3px;
+  --ck-pad-sm: 5px;
+  --ck-pad-md: 7px;
+  --ck-pad-lg: 10px;
+  --ck-gap-xs: 3px;
+  --ck-gap-sm: 4px;
+  --ck-gap-md: 7px;
+  --ck-fs-micro: 8px;
+  --ck-fs-xs: 9px;
+  --ck-fs-sm: 10.5px;
+  --ck-fs-md: 11.5px;
+  --ck-fs-hero: 16px;
+  --ck-topbar-height: 40px;
+  --ck-rail-width: 296px;
+  --ck-dock-height: 154px;
+  --ck-row-height: 24px;
+}
+
+[data-density='balanced'] {
+  --ck-pad-xs: 4px;
+  --ck-pad-sm: 7px;
+  --ck-pad-md: 10px;
+  --ck-pad-lg: 14px;
+  --ck-gap-xs: 4px;
+  --ck-gap-sm: 6px;
+  --ck-gap-md: 10px;
+  --ck-fs-micro: 8.5px;
+  --ck-fs-xs: 9.5px;
+  --ck-fs-sm: 11px;
+  --ck-fs-md: 12.5px;
+  --ck-fs-hero: 18px;
+  --ck-topbar-height: 44px;
+  --ck-rail-width: 316px;
+  --ck-dock-height: 164px;
+  --ck-row-height: 28px;
+}
+
+[data-density='editorial_calm'] {
+  --ck-pad-xs: 5px;
+  --ck-pad-sm: 9px;
+  --ck-pad-md: 12px;
+  --ck-pad-lg: 16px;
+  --ck-gap-xs: 5px;
+  --ck-gap-sm: 8px;
+  --ck-gap-md: 12px;
+  --ck-fs-micro: 9px;
+  --ck-fs-xs: 10px;
+  --ck-fs-sm: 11.5px;
+  --ck-fs-md: 13px;
+  --ck-fs-hero: 20px;
+  --ck-topbar-height: 48px;
+  --ck-rail-width: 332px;
+  --ck-dock-height: 174px;
+  --ck-row-height: 31px;
+}
+
+/* ── ROOT TYPOGRAPHY & TABULAR DISCIPLINE ─────────────────────────────────── */
+.ck-root {
+  background: var(--ck-bg-canvas);
+  color: var(--ck-ink-primary);
+  font-family: var(--ck-font-ui);
+  font-variant-numeric: tabular-nums;
+  position: relative;
+  transition: background-color 220ms ease, color 220ms ease;
+}
+
+.ck-root *,
+.ck-root *::before,
+.ck-root *::after {
+  box-sizing: border-box;
+  border-radius: var(--ck-frame-radius);
+  scrollbar-width: thin;
+  scrollbar-color: var(--ck-scroll-thumb) transparent;
+}
+
+.ck-root *::-webkit-scrollbar { width: 5px; height: 5px; }
+.ck-root *::-webkit-scrollbar-track { background: transparent; }
+.ck-root *::-webkit-scrollbar-thumb { background: var(--ck-scroll-thumb); }
+
+.ck-tabular {
+  font-family: var(--ck-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── DIMENSION 5: PROCEDURAL SURFACE MICRO-TEXTURES ───────────────────────── */
+.ck-floor-texture {
+  position: relative;
+  background-color: var(--ck-bg-canvas);
+  background-image:
+    var(--ck-floor-radial),
+    radial-gradient(circle at 1px 1px, var(--ck-grid-dot) 1px, transparent 0),
+    linear-gradient(90deg, var(--ck-grid-line) 1px, transparent 1px),
+    linear-gradient(180deg, var(--ck-grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px, 120px 120px, 120px 120px;
+  background-position: 0 0, 0 0, 0 0, 0 0;
+}
+
+/* ATC: CRT phosphor scanlines + subtle concentric radar grid rings */
+[data-cockpit-theme='atc'] .ck-floor-texture {
+  background-image:
+    var(--ck-floor-radial),
+    repeating-radial-gradient(
+      circle at 50% 50%,
+      transparent 0,
+      transparent 95px,
+      rgba(0, 255, 136, 0.055) 95px,
+      rgba(0, 255, 136, 0.055) 96px
+    ),
+    linear-gradient(90deg, var(--ck-grid-line) 1px, transparent 1px),
+    linear-gradient(180deg, var(--ck-grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+}
+
+[data-cockpit-theme='atc'] .ck-floor-texture::after,
+[data-cockpit-theme='wandering'] .ck-floor-texture::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.014) 0px,
+    rgba(255, 255, 255, 0.014) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+[data-cockpit-theme='atc'] .ck-floor-texture::after {
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(0, 255, 136, 0.015) 0px,
+    rgba(0, 255, 136, 0.015) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+[data-cockpit-theme='wandering'] .ck-floor-texture::after {
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(0, 216, 255, 0.015) 0px,
+    rgba(0, 216, 255, 0.015) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+/* Editorial: warm fine newsprint grain + editorial hairline grid */
+[data-cockpit-theme='editorial'] .ck-floor-texture {
+  background-image:
+    var(--ck-floor-radial),
+    radial-gradient(rgba(27, 24, 23, 0.032) 0.75px, transparent 0.75px),
+    linear-gradient(90deg, var(--ck-grid-line) 1px, transparent 1px),
+    linear-gradient(180deg, var(--ck-grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 6px 6px, 96px 96px, 96px 96px;
+}
+
+/* Rhine: crisp architectural 1px crosshair dot grid */
+[data-cockpit-theme='rhine'] .ck-floor-texture {
+  background-image:
+    var(--ck-floor-radial),
+    radial-gradient(circle at 1px 1px, var(--ck-grid-dot) 1px, transparent 0),
+    linear-gradient(90deg, var(--ck-grid-line) 1px, transparent 1px),
+    linear-gradient(180deg, var(--ck-grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px, 120px 120px, 120px 120px;
+}
+
+/* ============================================================================
+   UNIFIED <CockpitFrame> STRUCTURAL MORPHOLOGY & VISUAL ENERGY BUDGET
+   ============================================================================ */
+.ck-frame {
+  position: relative;
+  background: var(--ck-bg-panel);
+  border: 1px solid var(--ck-border-strong);
+  box-shadow: var(--ck-shadow-panel), inset 0 1px 0 var(--ck-rim-highlight);
+  color: var(--ck-ink-primary);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 180ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  min-width: 0;
+  min-height: 0;
+}
+
+.ck-frame[data-variant='card'] {
+  backdrop-filter: blur(12px);
+}
+
+.ck-frame[data-variant='dock'] {
+  background: var(--ck-bg-panel-strong);
+  border: 0;
+  border-right: 1px solid var(--ck-border-subtle);
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.ck-frame[data-variant='cavity'] {
+  background: var(--ck-bg-panel);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+}
+
+.ck-frame[data-variant='alert'] {
+  background: var(--ck-bg-panel-strong);
+  border: 2px solid var(--ck-sev-critical);
+  box-shadow: 0 20px 56px rgba(196, 54, 37, 0.30);
+}
+
+/* ── VISUAL ENERGY BUDGET (strictly reserve glow/chroma for hero & critical) ─ */
+.ck-frame[data-attention='reference'] {
+  border-color: var(--ck-border-subtle);
+  box-shadow: none;
+  background: var(--ck-bg-rail);
+  color: var(--ck-ink-secondary);
+}
+
+.ck-frame[data-attention='flow'] {
+  border-color: var(--ck-border-strong);
+}
+
+.ck-frame[data-attention='hero'] {
+  background: var(--ck-bg-panel-strong);
+  border-color: var(--ck-accent);
+  box-shadow: var(--ck-shadow-active);
+}
+
+.ck-frame[data-attention='critical'] {
+  background: var(--ck-bg-panel-strong);
+  border-color: var(--ck-sev-critical);
+  box-shadow: 0 0 0 1px var(--ck-sev-critical), 0 12px 28px var(--ck-sev-critical-wash);
+}
+
+.ck-frame[data-active='true'] {
+  background: var(--ck-bg-panel-strong);
+  border-color: var(--ck-accent);
+  box-shadow: var(--ck-shadow-active);
+}
+
+.ck-frame[data-excited='true'] {
+  border-color: var(--ck-accent);
+}
+
+/* ── STRUCTURAL GEOMETRY MORPHING BY ACTIVE THEME ─────────────────────────── */
+
+/* ATC & WANDERING: 45-degree chamfered corner HUD bezel + crisp ticks */
+[data-cockpit-theme='atc'] .ck-frame[data-variant='card'],
+[data-cockpit-theme='atc'] .ck-frame[data-variant='panel'],
+[data-cockpit-theme='atc'] .ck-frame[data-variant='cavity'],
+[data-cockpit-theme='atc'] .ck-frame[data-variant='alert'],
+[data-cockpit-theme='wandering'] .ck-frame[data-variant='card'],
+[data-cockpit-theme='wandering'] .ck-frame[data-variant='panel'],
+[data-cockpit-theme='wandering'] .ck-frame[data-variant='cavity'],
+[data-cockpit-theme='wandering'] .ck-frame[data-variant='alert'] {
+  clip-path: polygon(
+    0 0,
+    calc(100% - var(--ck-chamfer-md)) 0,
+    100% var(--ck-chamfer-md),
+    100% 100%,
+    var(--ck-chamfer-md) 100%,
+    0 calc(100% - var(--ck-chamfer-md))
+  );
+}
+
+[data-cockpit-theme='atc'] .ck-frame[data-variant='card'],
+[data-cockpit-theme='wandering'] .ck-frame[data-variant='card'] {
+  clip-path: polygon(
+    0 0,
+    calc(100% - var(--ck-chamfer-sm)) 0,
+    100% var(--ck-chamfer-sm),
+    100% 100%,
+    var(--ck-chamfer-sm) 100%,
+    0 calc(100% - var(--ck-chamfer-sm))
+  );
+}
+
+/* Restrained phosphor/tactical edge glow ONLY on hero / critical in dark HUD themes */
+[data-cockpit-theme='atc'] .ck-frame[data-attention='hero'],
+[data-cockpit-theme='wandering'] .ck-frame[data-attention='hero'] {
+  box-shadow: var(--ck-shadow-active), inset 0 0 12px var(--ck-accent-wash);
+}
+[data-cockpit-theme='wandering'] .ck-frame[data-attention='hero'] {
+  box-shadow: var(--ck-shadow-active), inset 0 0 12px rgba(255, 179, 0, 0.07);
+}
+[data-cockpit-theme='atc'] .ck-frame[data-attention='critical'],
+[data-cockpit-theme='wandering'] .ck-frame[data-attention='critical'] {
+  box-shadow: 0 0 20px var(--ck-sev-critical-wash), inset 0 0 12px var(--ck-sev-critical-wash);
+}
+/* Reference panels stay quiet even in dark HUD themes */
+[data-cockpit-theme='atc'] .ck-frame[data-attention='reference'],
+[data-cockpit-theme='wandering'] .ck-frame[data-attention='reference'] {
+  box-shadow: none;
+  border-color: var(--ck-border-subtle);
+}
+
+/* EDITORIAL: sharp 0px corners, museum paper elevation, refined ink top rule, zero sci-fi brackets! */
+[data-cockpit-theme='editorial'] .ck-frame[data-variant='card'] {
+  clip-path: none;
+  border-top: 2px solid var(--ck-ink-primary);
+}
+[data-cockpit-theme='editorial'] .ck-frame[data-variant='panel'],
+[data-cockpit-theme='editorial'] .ck-frame[data-variant='cavity'] {
+  clip-path: none;
+  border-top: 3px solid var(--ck-ink-primary);
+}
+[data-cockpit-theme='editorial'] .ck-frame[data-attention='reference'] {
+  border-top-width: 1px;
+  border-top-color: var(--ck-border-strong);
+}
+[data-cockpit-theme='editorial'] .ck-frame[data-attention='hero'] {
+  border-top-color: var(--ck-accent);
+  box-shadow: var(--ck-shadow-panel);
+}
+[data-cockpit-theme='editorial'] .ck-frame[data-attention='critical'] {
+  border-top-color: var(--ck-sev-critical);
+  box-shadow: var(--ck-shadow-panel);
+}
+
+/* RHINE: Swiss architectural 1px border + warm precision hairline elevation */
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='card'],
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='panel'],
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='cavity'] {
+  clip-path: none;
+  box-shadow: var(--ck-shadow-panel), inset 0 1px 0 var(--ck-rim-highlight);
+}
+
+/* ── FRAME CORNER ORNAMENTS (theme-reactive via pure CSS) ─────────────────── */
+.ck-frame-bezel {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* HUD corner brackets (visible on atc & wandering, hidden on editorial & rhine) */
+.ck-frame-tick-tl,
+.ck-frame-tick-br {
+  display: none;
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  pointer-events: none;
+}
+.ck-frame-tick-tl {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid var(--ck-bracket-color-a);
+  border-left: 2px solid var(--ck-bracket-color-a);
+}
+.ck-frame-tick-br {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid var(--ck-bracket-color-b);
+  border-right: 2px solid var(--ck-bracket-color-b);
+}
+[data-cockpit-theme='atc'] .ck-frame:not([data-variant='dock']) .ck-frame-tick-tl,
+[data-cockpit-theme='atc'] .ck-frame:not([data-variant='dock']) .ck-frame-tick-br,
+[data-cockpit-theme='wandering'] .ck-frame:not([data-variant='dock']) .ck-frame-tick-tl,
+[data-cockpit-theme='wandering'] .ck-frame:not([data-variant='dock']) .ck-frame-tick-br {
+  display: block;
+}
+.ck-frame[data-attention='reference'] .ck-frame-tick-tl,
+.ck-frame[data-attention='reference'] .ck-frame-tick-br {
+  opacity: 0.35;
+}
+.ck-frame[data-attention='critical'] .ck-frame-tick-tl,
+.ck-frame[data-attention='critical'] .ck-frame-tick-br {
+  border-color: var(--ck-sev-critical);
+}
+
+/* HUD diagonal chamfer stroke highlight (top-right & bottom-left) */
+.ck-frame-chamfer-svg {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+[data-cockpit-theme='atc'] .ck-frame:not([data-variant='dock']) > .ck-frame-chamfer-svg,
+[data-cockpit-theme='wandering'] .ck-frame:not([data-variant='dock']) > .ck-frame-chamfer-svg {
+  display: block;
+}
+
+/* Rhine Swiss registration crosshairs (+) at corners */
+.ck-frame-cross-tl,
+.ck-frame-cross-br {
+  display: none;
+  position: absolute;
+  font: 500 9px/1 var(--ck-font-mono);
+  color: var(--ck-ink-faint);
+  pointer-events: none;
+  user-select: none;
+}
+.ck-frame-cross-tl { top: 2px; left: 3px; }
+.ck-frame-cross-br { bottom: 2px; right: 3px; }
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='cavity'] .ck-frame-cross-tl,
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='cavity'] .ck-frame-cross-br,
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='panel'] .ck-frame-cross-tl,
+[data-cockpit-theme='rhine'] .ck-frame[data-variant='panel'] .ck-frame-cross-br {
+  display: block;
+}
+
+/* Alert hazard stripe */
+.ck-frame-hazard {
+  height: 6px;
+  width: 100%;
+  flex-shrink: 0;
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--ck-sev-critical) 0 9px,
+    var(--ck-bg-ticker) 9px 18px
+  );
+}
+[data-cockpit-theme='wandering'] .ck-frame-hazard {
+  background: repeating-linear-gradient(
+    -45deg,
+    #ffb300 0 9px,
+    #04070d 9px 18px
+  );
+}
+
+/* Optional built-in Frame Header & Body */
+.ck-frame-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ck-gap-sm);
+  padding: var(--ck-pad-xs) var(--ck-pad-sm);
+  border-bottom: 1px solid var(--ck-border-subtle);
+  background: var(--ck-bg-chip);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.ck-frame-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ck-frame-title {
+  font-family: var(--ck-font-heading);
+  font-weight: 700;
+  font-size: var(--ck-fs-sm);
+  line-height: 1.15;
+  letter-spacing: var(--ck-heading-tracking);
+  text-transform: var(--ck-heading-transform);
+  color: var(--ck-ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ck-frame-subtitle {
+  font-family: var(--ck-font-mono);
+  font-size: var(--ck-fs-micro);
+  color: var(--ck-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ck-frame-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ck-frame-body {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+/* ── CALM BREATHE & GPU FISSION/MERGE MOTION PRIMITIVES ───────────────────── */
+@keyframes ck-calm-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+.ck-breathe {
+  animation: ck-calm-breathe var(--ck-breathe-duration, 3.4s) ease-in-out infinite;
+}
+
+@keyframes ck-fission-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ck-fission-in {
+  animation: ck-fission-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+/* ── REDUCED MOTION DISCIPLINE ────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .ck-root *,
+  .ck-root *::before,
+  .ck-root *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+.ck-root[data-motion='reduce'] *,
+.ck-root[data-motion='reduce'] *::before,
+.ck-root[data-motion='reduce'] *::after {
+  animation-duration: 1ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 1ms !important;
+}

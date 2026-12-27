@@ -13,6 +13,7 @@ export const MAGPIE_DEFAULT_TIMEOUT_MS = 30_000;
 export type MagpieChatJsonInput = {
   system?: string;
   user: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
   signal?: AbortSignal;
   maxTokens?: number;
   timeoutMs?: number;
@@ -39,6 +40,7 @@ export type MagpieChatContext = {
 export type MagpieGatewayRunInput = {
   system?: string;
   user: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
   maxTokens: number;
   temperature: number;
   responseFormat: boolean;
@@ -194,6 +196,7 @@ export function createMagpieChatJson(run: MagpieGatewayRun): MagpieChatJson {
           {
             ...(input.system !== undefined ? { system: input.system } : {}),
             user: String(input.user ?? ""),
+            ...(input.history?.length ? { history: input.history } : {}),
             maxTokens,
             temperature,
             responseFormat,
@@ -242,8 +245,13 @@ export function createMagpieChatJson(run: MagpieGatewayRun): MagpieChatJson {
 async function directMagpieRun(input: MagpieGatewayRunInput): Promise<MagpieGatewayRunResult> {
   if (process.env.REINLAB_DISABLE_MAGPIE === "1")
     throw new MagpieUnavailableError("本机 Magpie 已被禁用。");
-  const messages: Array<{ role: "system" | "user"; content: string }> = [];
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
   if (input.system !== undefined && input.system !== "") messages.push({ role: "system", content: input.system });
+  for (const m of (input.history ?? []).slice(-12)) {
+    if ((m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim().length > 0) {
+      messages.push({ role: m.role, content: m.content.slice(0, 6000) });
+    }
+  }
   messages.push({ role: "user", content: String(input.user ?? "") });
   const signal = combinedSignal({
     user: input.user,

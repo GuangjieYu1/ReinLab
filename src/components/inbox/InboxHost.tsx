@@ -21,26 +21,35 @@ const defaultAdapter = () => (shared ??= mockAdapter());
 
 export function useInboxCount(adapter: InboxAdapter) {
   const [n, setN] = useState<number | null>(null);
-  const refresh = useMemo(() => () => adapter.load().then(({ promotions, approvals }) => setN(promotions.length + approvals.filter(a => a.state === 'pending').length)).catch(() => {}), [adapter]);
+  const [riskN, setRiskN] = useState<number>(0);
+  const refresh = useMemo(() => () => {
+    const p1 = adapter.load()
+      .then(({ promotions, approvals }) => setN(promotions.length + approvals.filter(a => a.state === 'pending').length))
+      .catch(() => {});
+    const p2 = adapter.reportFeed
+      ? adapter.reportFeed().then(feed => setRiskN(feed.unreadRiskCount)).catch(() => {})
+      : Promise.resolve();
+    return Promise.all([p1, p2]);
+  }, [adapter]);
   useEffect(() => {
     void refresh();
-    // 别处产生了新的待办（比如档案删除确认卡）时刷新数字；另外每 30 秒兜底一次
+    // 别处产生了新的待办（比如档案删除确认卡或风险预警）时刷新数字；另外可见时每 30 秒兜底一次
     const on = () => void refresh();
     window.addEventListener(INBOX_REFRESH, on);
-    const t = window.setInterval(on, 30000);
+    const t = window.setInterval(() => { if (!document.hidden) on(); }, 30000);
     return () => { window.removeEventListener(INBOX_REFRESH, on); window.clearInterval(t); };
   }, [refresh]);
-  return { n, setN, refresh };
+  return { n, setN, riskN, setRiskN, refresh };
 }
 
 export default function InboxHost({ autoOpen, adapter = defaultAdapter(), button = true, className }: {
   autoOpen: boolean; adapter?: InboxAdapter; button?: boolean; className?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const { n, setN, refresh } = useInboxCount(adapter);
+  const { n, setN, riskN, setRiskN, refresh } = useInboxCount(adapter);
   const opened = useRef(false), hiddenAt = useRef<number | null>(null);
 
-  // 只在到达终端时看第一次的数字；之后待办变多不弹（§13：不是每来一条就打扰）
+  // 只在到达终端时看第一次的待办数字；风险预警不自动弹窗抢焦点（§4.1）
   useEffect(() => {
     if (!autoOpen || opened.current || autoOpened || n === null) return;
     opened.current = true; autoOpened = true;
@@ -49,7 +58,8 @@ export default function InboxHost({ autoOpen, adapter = defaultAdapter(), button
   useEffect(() => {
     const onVis = () => {
       if (document.hidden) { hiddenAt.current = Date.now(); return; }
-      if (hiddenAt.current && Date.now() - hiddenAt.current > AWAY_MS) void refresh().then(() => setOpen(true));
+      void refresh();
+      if (hiddenAt.current && Date.now() - hiddenAt.current > AWAY_MS) setOpen(true);
       hiddenAt.current = null;
     };
     document.addEventListener('visibilitychange', onVis);
@@ -59,8 +69,8 @@ export default function InboxHost({ autoOpen, adapter = defaultAdapter(), button
   useEffect(() => { document.body.classList.toggle('ibx-lock', open); return () => document.body.classList.remove('ibx-lock'); }, [open]);
 
   return <>
-    {button && <button className={`ibx-open ${className ?? ''}`} data-n={n ? n : undefined} onClick={() => setOpen(true)} aria-label={`收件箱${n ? `，${n} 件待处理` : ''}`}><Inbox size={14} /> 收件箱</button>}
+    {button && <button className={`ibx-open ${className ?? ''}`} data-n={n ? n : undefined} data-risk-n={riskN ? riskN : undefined} onClick={() => setOpen(true)} aria-label={`收件箱${n ? `，${n} 件待处理` : ''}${riskN ? `，${riskN} 条未读风险预警` : ''}`}><Inbox size={14} /> 收件箱</button>}
     {/* 挂到 body：宿主（比如带 transform 的导航条）会把 position:fixed 限制在自己里面 */}
-    {open && createPortal(<InboxPanel adapter={adapter} onRemaining={setN} onClose={() => { setOpen(false); void refresh(); }} />, document.body)}
+    {open && createPortal(<InboxPanel adapter={adapter} onRemaining={setN} onUnreadRisk={setRiskN} onClose={() => { setOpen(false); void refresh(); }} />, document.body)}
   </>;
 }

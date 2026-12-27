@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SWARM_CARD, SwarmCardBody, cardAnswers, type SwarmCardAnswers } from './SwarmCard';
-import { BENCH, type InboxReport, RISK_TEXT, TARGET, type EvidenceView, type InboxAdapter, type InboxApproval, type InboxAsk, type AskAnswer, type InboxPromotion, type InboxQuestion, type Json, type PromotionDecision, type PromotionItem, type SupersededView } from './inboxTypes';
+import { BENCH, type InboxReport, type InboxRiskReport, RISK_TEXT, TARGET, type EvidenceView, type InboxAdapter, type InboxApproval, type InboxAsk, type AskAnswer, type InboxPromotion, type InboxQuestion, type Json, type PromotionDecision, type PromotionItem, type SupersededView } from './inboxTypes';
+import { navigate } from '../../nav';
 import '../../styles/rhine.css';
 import './inbox.css';
 
@@ -36,12 +37,29 @@ function editable(v: Json): Record<string, string> | string {
   return typeof v === 'string' ? v : JSON.stringify(v);
 }
 
-export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter: InboxAdapter; onClose: () => void; onRemaining?: (n: number) => void }) {
+export default function InboxPanel({ adapter, onClose, onRemaining, onUnreadRisk }: { adapter: InboxAdapter; onClose: () => void; onRemaining?: (n: number) => void; onUnreadRisk?: (n: number) => void }) {
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [reports, setReports] = useState<InboxReport[]>([]);
-  useEffect(() => { adapter.reports?.().then(setReports).catch(() => {}); }, [adapter]);
+  const [risks, setRisks] = useState<InboxRiskReport[]>([]);
+  const [riskError, setRiskError] = useState('');
+  const [riskRev, setRiskRev] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setRiskError('');
+    if (adapter.reportFeed) {
+      adapter.reportFeed().then(feed => {
+        if (!live) return;
+        setReports(feed.items);
+        setRisks(feed.risks);
+        onUnreadRisk?.(feed.unreadRiskCount);
+      }).catch(() => { if (live) setRiskError('风险预警与报告读取失败'); });
+    } else {
+      adapter.reports?.().then(items => { if (live) setReports(items); }).catch(() => {});
+    }
+    return () => { live = false; };
+  }, [adapter, riskRev, onUnreadRisk]);
   const [done, setDone] = useState<Record<string, Done>>({});
   const [sel, setSel] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,9 +73,25 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
   const [asks, setAsks] = useState<Record<string, AskDraft>>({});
   const sheet = useRef<HTMLElement>(null);
 
+  async function markRisk(r: InboxRiskReport) {
+    if (!adapter.markRiskRead || r.readAt) return;
+    try {
+      const res = await adapter.markRiskRead(r.id);
+      setRisks(list => list.map(x => x.id === r.id ? { ...x, readAt: res.readAt } : x));
+      onUnreadRisk?.(res.unreadRiskCount);
+      window.dispatchEvent(new Event('reinlab:inbox-refresh'));
+    } catch { /* keep unread on failure */ }
+  }
+  async function openRisk(r: InboxRiskReport) {
+    if (r.href) {
+      navigate(r.href);
+      onClose();
+      void markRisk(r);
+    }
+  }
   const [rev, setRev] = useState(0);
   // 别处（比如工作台对话里的审批卡）处理了待办：重新取，不显示已经处理过的
-  useEffect(() => { const on = () => setRev(r => r + 1); window.addEventListener('reinlab:inbox-refresh', on); return () => window.removeEventListener('reinlab:inbox-refresh', on); }, []);
+  useEffect(() => { const on = () => { setRev(r => r + 1); setRiskRev(r => r + 1); }; window.addEventListener('reinlab:inbox-refresh', on); return () => window.removeEventListener('reinlab:inbox-refresh', on); }, []);
   useEffect(() => {
     let live = true;
     setLoading(true); setLoadError('');
@@ -185,7 +219,29 @@ export default function InboxPanel({ adapter, onClose, onRemaining }: { adapter:
           {groups.map(g => <div key={g.b} className="ibx-group"><header><code>{BENCH[g.b].code}</code>{BENCH[g.b].name}<small>{g.list.length}</small></header>{g.list.map(row)}</div>)}
           {approvals.length > 0 && <h3>待确认动作 <small>只放行这一次</small></h3>}
           {approvals.length > 0 && <div className="ibx-group">{approvals.map(row)}</div>}
-          {entries?.length === 0 && <p className="ibx-empty">没有待处理的事项。</p>}
+          {entries?.length === 0 && risks.length === 0 && <p className="ibx-empty">没有待处理的事项。</p>}
+          {(risks.length > 0 || riskError) && <h3>风险预警 <small>自动化引擎 · 点击直达现场</small></h3>}
+          {riskError && <div className="ibx-risk-err"><span>{riskError}</span><button type="button" onClick={() => setRiskRev(x => x + 1)}>重试</button></div>}
+          {risks.length > 0 && <div className="ibx-group ibx-risks">{risks.map(r => {
+            const atText = r.at ? new Date(r.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+            return <div key={r.id} className="ibx-risk-card" data-sev={r.severity} data-unread={!r.readAt || undefined}>
+              <div className="ibx-risk-top">
+                <span className="ibx-risk-badge">{r.severity === 'critical' ? '严重预警' : '波动预警'}</span>
+                <code>v{r.flowVersion}</code>
+                <time>{atText}</time>
+                {!r.readAt && <i className="ibx-risk-dot" aria-label="未读" />}
+              </div>
+              <b>{r.title}</b>
+              <div className="ibx-risk-kv">
+                <span>实体 <code>{r.entityKey}</code></span>
+                <span>实测 <b>{Number(r.score.toFixed(2))}{r.unit ? ` ${r.unit}` : ''}</b> / 阈值 {r.threshold}{r.unit ? ` ${r.unit}` : ''}</span>
+              </div>
+              <div className="ibx-risk-act">
+                <button type="button" className="ibx-risk-open" onClick={() => void openRisk(r)}>查看证据 ↗</button>
+                {!r.readAt && adapter.markRiskRead && <button type="button" className="ibx-risk-read" onClick={() => void markRisk(r)}>标已读</button>}
+              </div>
+            </div>;
+          })}</div>}
           {reports.length > 0 && <h3>任务报告 <small>已结束，看了就行</small></h3>}
           {reports.length > 0 && <div className="ibx-group ibx-reports">{reports.map(r => <div key={r.id} className="ibx-report" data-state={r.state}>
             <span className="ibx-report-state">{REPORT_STATE[r.state]}</span>

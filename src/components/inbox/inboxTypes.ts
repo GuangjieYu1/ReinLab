@@ -34,9 +34,42 @@ export type SupersededView = { id: string; key: string; value: Json };
 /** 任务报告：任务结束（完成 / 中断 / 失败 / 被拒）后留在收件箱的一条只读记录。不需要批准，看了就行。 */
 export type InboxReport = { id: string; runId: string; title: string; state: 'completed' | 'interrupted' | 'failed' | 'cancelled' | 'rejected'; reason?: string; artifacts: number; at: string; source: InboxSource };
 
+/** 56：自动化台风险预警站内信（非审批卡；带版本锚定深链，点击直达 L2 示波器与值班复盘）。 */
+export type InboxRiskReport = {
+  kind: 'automation_risk';
+  id: string;
+  incidentId: string;
+  runId: string;
+  dossierId: string;
+  dossierTitle: string;
+  flowVersion: number;
+  nodeId: string;
+  ruleId: string;
+  entityKey: string;
+  severity: 'warning' | 'critical';
+  title: string;
+  score: number;
+  threshold: number;
+  unit: string;
+  at: string;
+  readAt: string | null;
+  href: string;
+};
+
+export type InboxReportFeed = {
+  items: InboxReport[];
+  risks: InboxRiskReport[];
+  unreadRiskCount: number;
+  nextRiskCursor: string | null;
+};
+
 export interface InboxAdapter {
   /** 最近结束的任务报告（可选；没实现时收件箱不显示报告区）。 */
   reports?(): Promise<InboxReport[]>;
+  /** 56：统一报告与风险预警流（单次 GET /v1/reports 兼返 items 与 risks）。 */
+  reportFeed?(cursor?: string): Promise<InboxReportFeed>;
+  /** 56：把一条自动化风险预警标为已读（只改 readAt，不解除事件、不等于批准或标 FP）。 */
+  markRiskRead?(id: string): Promise<{ id: string; readAt: string; unreadRiskCount: number }>;
   load(): Promise<{ promotions: InboxPromotion[]; approvals: InboxApproval[] }>;
   decidePromotion(id: string, decision: PromotionDecision): Promise<void>;
   /** kind 为 question 时，批准必须带 answers（每题一组所选标签，顺序与 questions 一致）；驳回不带。 */

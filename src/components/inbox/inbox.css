@@ -110,6 +110,29 @@ body.ibx-lock .cine-scene-viewport, body.ibx-lock .cine-fixed-stage { display:no
 /* 入口按钮（导航里） */
 .ibx-open { position:relative; }
 .ibx-open[data-n]::after { content:attr(data-n); position:absolute; top:-6px; right:-6px; min-width:16px; height:16px; padding:0 4px; display:grid; place-items:center; background:var(--rh-accent); color:var(--rh-ink); font:700 10px/1 var(--rh-f-mono); }
+.ibx-open[data-risk-n]::before { content:attr(data-risk-n); position:absolute; top:-6px; left:-6px; min-width:16px; height:16px; padding:0 4px; display:grid; place-items:center; background:var(--rh-danger); color:var(--rh-white); font:700 10px/1 var(--rh-f-mono); }
+
+/* 56：自动化台风险预警站内信 */
+.ibx-risks { display:grid; gap:6px; padding:0 12px 10px; }
+.ibx-risk-err { display:flex; align-items:center; justify-content:space-between; margin:0 12px 8px; padding:6px 10px; border:1px solid var(--rh-danger); background:var(--rh-danger-wash); font-size:12px; }
+.ibx-risk-err button { padding:2px 8px; border:1px solid var(--rh-ink); background:var(--rh-white); font-size:11px; }
+.ibx-risk-card { display:grid; gap:6px; padding:10px 12px; border:1px solid var(--rh-line); border-left:3px solid var(--rh-danger); background:var(--rh-white); }
+.ibx-risk-card[data-unread] { border-color:var(--rh-ink); border-left-color:var(--rh-danger); box-shadow:3px 3px 0 var(--rh-danger-wash); }
+.ibx-risk-top { display:flex; align-items:center; gap:6px; font:500 10px/1 var(--rh-f-mono); color:var(--rh-ink-4); }
+.ibx-risk-badge { padding:2px 5px; background:var(--rh-danger); color:var(--rh-white); font:700 10px/1 var(--rh-f-mono); }
+.ibx-risk-card[data-sev='warning'] .ibx-risk-badge { background:var(--rh-accent); color:var(--rh-ink); }
+.ibx-risk-top code { padding:1px 4px; border:1px solid var(--rh-line); color:var(--rh-ink-3); }
+.ibx-risk-top time { margin-left:auto; }
+.ibx-risk-dot { width:7px; height:7px; border-radius:50%; background:var(--rh-danger); }
+.ibx-risk-card > b { font:600 12.5px/1.35 var(--rh-f-ui); color:var(--rh-ink); }
+.ibx-risk-kv { display:flex; flex-wrap:wrap; gap:4px 10px; font:400 11px/1.4 var(--rh-f-mono); color:var(--rh-ink-3); }
+.ibx-risk-kv code { color:var(--rh-ink); font-weight:600; }
+.ibx-risk-kv b { color:var(--rh-danger); }
+.ibx-risk-act { display:flex; gap:6px; margin-top:2px; }
+.ibx-risk-open { padding:4px 9px; border:1px solid var(--rh-ink); background:var(--rh-ink); color:var(--rh-paper); font:600 11px/1 var(--rh-f-ui); }
+.ibx-risk-open:hover { box-shadow:inset 0 -2px 0 var(--rh-accent); }
+.ibx-risk-read { padding:4px 8px; border:1px solid var(--rh-line); background:var(--rh-white); color:var(--rh-ink-3); font:500 11px/1 var(--rh-f-ui); }
+.ibx-risk-read:hover { border-color:var(--rh-ink); color:var(--rh-ink); }
 
 @media (prefers-reduced-motion: reduce) { .ibx, .ibx-scrim, .ibx-doc, .ibx-bigstamp, .ibx-quote { animation:none; } }
 @media (max-width: 860px) { .ibx-body { grid-template-columns:1fr; } .ibx-list { max-height:34vh; border-right:0; border-bottom:1px solid var(--rh-ink); } .ibx-doc { padding:20px 20px 30px; } .ibx-detail { background:var(--rh-white); } }

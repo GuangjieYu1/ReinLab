@@ -12,6 +12,13 @@ import { applyConfirmation } from "../dossier/service";
 import { applyOps, type OpsOutcome } from "../explore/service";
 import { isSwarmCardKind } from "../swarm/cards";
 import { createProfile, updateProfile } from "../explore/profiles";
+import {
+  decodeCursor,
+  encodeCursor,
+  isUuid,
+  isoOf,
+  riskDeepLink,
+} from "../automation/common";
 
 const Decision = z
   .object({
@@ -309,8 +316,10 @@ export function registerApprovalInbox(
  * 只列该账户已经落终态的任务，不要求「批准」才能结束。
  */
 export function registerReports(app: Hono<ApiEnv>, db: Database) {
+  const RiskPageSize = 20;
   app.get("/v1/reports", (c) =>
     db.withAccount(c.get("accountId"), async (client) => {
+      const accountId = c.get("accountId");
       const rows = (
         await client.query(
           `select r.id "runId", r.dossier_id "dossierId", r.state, r.ended_at "endedAt",
@@ -324,9 +333,119 @@ export function registerReports(app: Hono<ApiEnv>, db: Database) {
              from run r join dossier d on d.account_id=r.account_id and d.id=r.dossier_id
             where r.account_id=$1 and r.state in ('completed','failed','cancelled','interrupted')
             order by r.ended_at desc nulls last limit 20`,
-          [c.get("accountId")],
+          [accountId],
         )
       ).rows;
+      const cursorRaw = c.req.query("riskCursor");
+      let cursor: unknown;
+      try {
+        cursor = decodeCursor(cursorRaw);
+      } catch {
+        throw new ApiFailure("INVALID_INPUT", 400, "riskCursor 无效。");
+      }
+      const riskParams: unknown[] = [accountId];
+      let riskWhere = "n.account_id=$1";
+      if (cursor !== undefined) {
+        if (
+          !Array.isArray(cursor) ||
+          cursor.length !== 2 ||
+          typeof cursor[0] !== "string" ||
+          typeof cursor[1] !== "string" ||
+          Number.isNaN(new Date(cursor[0]).getTime()) ||
+          !isUuid(cursor[1])
+        )
+          throw new ApiFailure("INVALID_INPUT", 400, "riskCursor 无效。");
+        riskParams.push(cursor[0], cursor[1]);
+        riskWhere += ` and (n.at, n.id) < ($${riskParams.length - 1}::timestamptz, $${riskParams.length}::uuid)`;
+      }
+      riskParams.push(RiskPageSize + 1);
+      const riskRows = (
+        await client.query(
+          `select n.id,n.incident_id,n.run_id,n.observation_id,n.kind,n.snapshot,
+                  n.at,n.read_at,d.id dossier_id,d.title dossier_title,
+                  i.rule_id,i.entity_key,r.version run_version
+             from auto_notification n
+             join auto_incident i
+               on i.account_id=n.account_id and i.incident_id=n.incident_id
+             join dossier d
+               on d.account_id=i.account_id and d.id=i.dossier_id
+             join auto_run r
+               on r.account_id=n.account_id and r.run_id=n.run_id
+            where ${riskWhere}
+            order by n.at desc,n.id desc limit $${riskParams.length}`,
+          riskParams,
+        )
+      ).rows;
+      const unreadRow = (
+        await client.query(
+          `select count(*)::int n from auto_notification
+            where account_id=$1 and read_at is null`,
+          [accountId],
+        )
+      ).rows[0];
+      const risks = riskRows.slice(0, RiskPageSize).map((row) => {
+        const snapshotRaw = row.snapshot;
+        const snapshot =
+          snapshotRaw && typeof snapshotRaw === "object" && !Array.isArray(snapshotRaw)
+            ? (snapshotRaw as Record<string, unknown>)
+            : {};
+        const ruleId = String(row.rule_id);
+        const entityKey = String(row.entity_key);
+        const nodeId =
+          typeof snapshot.nodeId === "string" && snapshot.nodeId
+            ? snapshot.nodeId
+            : ruleId;
+        const rawFlowVersion = Number(snapshot.flowVersion ?? row.run_version ?? 1);
+        const flowVersion =
+          Number.isFinite(rawFlowVersion) && rawFlowVersion >= 1
+            ? Math.trunc(rawFlowVersion)
+            : 1;
+        const scoreRaw = Number(snapshot.score);
+        const thresholdRaw = Number(snapshot.threshold);
+        const title =
+          typeof snapshot.title === "string" && snapshot.title
+            ? snapshot.title
+            : `${ruleId} · ${entityKey}`;
+        const href =
+          typeof snapshot.href === "string" && snapshot.href
+            ? snapshot.href
+            : riskDeepLink({
+                dossierId: String(row.dossier_id),
+                runId: String(row.run_id),
+                flowVersion,
+                nodeId,
+                entityKey,
+                incidentId: String(row.incident_id),
+              });
+        return {
+          kind: "automation_risk" as const,
+          id: String(row.id),
+          incidentId: String(row.incident_id),
+          runId: String(row.run_id),
+          dossierId: String(row.dossier_id),
+          dossierTitle: String(row.dossier_title ?? "").slice(0, 300),
+          flowVersion,
+          nodeId,
+          ruleId,
+          entityKey,
+          severity:
+            snapshot.severity === "critical"
+              ? ("critical" as const)
+              : ("warning" as const),
+          title: title.slice(0, 500),
+          score: Number.isFinite(scoreRaw) ? scoreRaw : 0,
+          threshold: Number.isFinite(thresholdRaw) ? thresholdRaw : 0,
+          unit: (typeof snapshot.unit === "string" ? snapshot.unit : "").slice(0, 64),
+          at: isoOf(row.at),
+          readAt: row.read_at ? isoOf(row.read_at) : null,
+          href: href.slice(0, 2000),
+        };
+      });
+      const lastRow = riskRows[RiskPageSize - 1];
+      const nextRiskCursor =
+        riskRows.length > RiskPageSize && lastRow
+          ? encodeCursor([isoOf(lastRow.at), String(lastRow.id)])
+          : null;
       return c.json({
         items: rows.map((row) => ({
           runId: row.runId,
@@ -337,7 +456,42 @@ export function registerReports(app: Hono<ApiEnv>, db: Database) {
           reason: row.reason ? String(row.reason) : null,
           produced: { layers: row.layers, findings: row.findings },
         })),
+        risks,
+        unreadRiskCount: Number(unreadRow?.n ?? 0),
+        nextRiskCursor,
       });
+    }),
+  );
+
+  app.post("/v1/reports/:id/read", (c) =>
+    mutate(c, db, z.object({}).strict(), async (client) => {
+      const accountId = c.get("accountId");
+      const id = c.req.param("id");
+      if (!isUuid(id)) throw denied();
+      const row = (
+        await client.query(
+          `update auto_notification set read_at=coalesce(read_at,now())
+            where account_id=$1 and id=$2
+            returning id,read_at`,
+          [accountId, id],
+        )
+      ).rows[0];
+      if (!row) throw denied();
+      const unread = (
+        await client.query(
+          `select count(*)::int n from auto_notification
+            where account_id=$1 and read_at is null`,
+          [accountId],
+        )
+      ).rows[0];
+      return {
+        status: 200,
+        body: {
+          id: String(row.id),
+          readAt: isoOf(row.read_at),
+          unreadRiskCount: Number(unread?.n ?? 0),
+        },
+      };
     }),
   );
 }

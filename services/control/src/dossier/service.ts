@@ -260,6 +260,21 @@ async function loadRow(client: Client, account: string, id: string) {
   ]);
 }
 
+async function assertNotSystemFlowDossier(client: Client, account: string, id: string): Promise<void> {
+  const res = await client.query(
+    `select 1 from auto_flow
+      where account_id=$1 and dossier_id=$2 and (kind='system' or slug='sys-000')
+      limit 1`,
+    [account, id],
+  );
+  if (res.rowCount)
+    throw new ApiFailure(
+      "READONLY_SYSTEM_FLOW",
+      403,
+      "SYS-000 全平台脉络为常驻只读系统档案，不能改名、归档或删除。",
+    );
+}
+
 /** 详情。已删除返回 410 + 墓碑，不带内容。 */
 export async function getDossier(client: Client, account: string, id: string) {
   const row = await loadRow(client, account, id);
@@ -359,6 +374,7 @@ export async function savePosition(
 
 /** 补名：这份档案已经有下载过的论文标题，就把占位名换成论文名（用户改过的不动）。 */
 export async function nameFromPaper(client: Client, account: string, dossier: string) {
+  await assertNotSystemFlowDossier(client, account, dossier);
   const row = await one(
     client,
     `select d.name_source,
@@ -437,6 +453,7 @@ export async function updateDossier(
   const row = await loadRow(client, account, id);
   if (!row) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份档案。");
   if (row.deletion !== "none") throw new ApiFailure("DOSSIER_DELETED", 410, "这份档案已删除。");
+  await assertNotSystemFlowDossier(client, account, id);
   if (Number(patch.baseVersion) !== row.version)
     throw new ApiFailure("VERSION_CONFLICT", 409, "别处刚改过这份档案，请用最新版本再改一次。", {
       latest: await getDossier(client, account, id),
@@ -510,6 +527,7 @@ export async function setArchived(
   const row = await loadRow(client, account, id);
   if (!row) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份档案。");
   if (row.deletion !== "none") throw new ApiFailure("DOSSIER_DELETED", 410, "这份档案已删除。");
+  await assertNotSystemFlowDossier(client, account, id);
   const work = await workOf(client, account, id);
   if (archived && work.state !== "idle")
     return {
@@ -833,6 +851,7 @@ export async function requestDelete(
   const row = await loadRow(client, account, id);
   if (!row) throw new ApiFailure("DOSSIER_NOT_FOUND", 404, "找不到这份档案。");
   if (row.deletion !== "none") throw new ApiFailure("DOSSIER_DELETED", 410, "这份档案已删除。");
+  await assertNotSystemFlowDossier(client, account, id);
   return { confirmation: await confirmationCard(client, account, row, "dossier.delete", via, origin) };
 }
 
@@ -855,6 +874,7 @@ export async function applyConfirmation(
   const originDossier: string | undefined = effects.origin?.dossier;
   const row = await loadRow(client, account, card.dossier_id);
   if (!row) return null;
+  await assertNotSystemFlowDossier(client, account, row.id);
   if (!approved) {
     emit(account, row.bench, {
       type: "confirmation.decided",
