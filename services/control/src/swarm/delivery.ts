@@ -2680,14 +2680,49 @@ function autoCompleteDeliveryBindings(input: {
   if (!isPlainObject(data)) {
     return preserveRawInitial ? (initialBindings as Record<string, unknown>[]) : sanitizedExisting;
   }
+  const validTargetIds = new Set(
+    (contract.targets ?? []).map((t) => String(t.targetId)),
+  );
+  const probeById = new Map<string, Record<string, any>>(
+    probeRows.map((p) => [String(p.id), p]),
+  );
+  const evidenceProbeMap = new Map<string, string>();
+  for (const e of evidenceRows) {
+    if (typeof e.probe_id === "string" && e.probe_id.trim()) {
+      evidenceProbeMap.set(String(e.id), String(e.probe_id));
+    }
+  }
   const passedProbeIds = probeRows
     .filter((p) => p.passed === true)
     .map((p) => String(p.id));
   const allEvidenceIds = evidenceRows.map((e) => String(e.id));
   const fallbackTarget = (candidateTarget: unknown): string | null => {
-    if (contract.mode === "discovery") return null;
-    if (typeof candidateTarget === "string" && candidateTarget.trim()) return candidateTarget;
+    const clean =
+      typeof candidateTarget === "string" &&
+      candidateTarget.trim() &&
+      candidateTarget !== "__global__"
+        ? candidateTarget.trim()
+        : null;
+    if (contract.mode === "discovery") {
+      return clean && validTargetIds.has(clean) ? clean : null;
+    }
+    if (clean && validTargetIds.has(clean)) return clean;
     return contract.targets?.[0]?.targetId ?? null;
+  };
+  const validReqIds = new Set(
+    (contract.assetRequirements ?? []).map((r) => String(r.id)),
+  );
+  const probeAllowedForTarget = (probeId: string, targetId: string | null): boolean => {
+    const p = probeById.get(probeId);
+    if (!p) return false;
+    const reqId = String(p.requirement_id ?? "");
+    if (reqId && reqId !== "global" && !validReqIds.has(reqId)) return false;
+    if (p.rule_version && String(p.rule_version) !== PREFLIGHT_RULE_VERSION) return false;
+    const tk = String(p.target_key ?? "__global__");
+    if (contract.mode === "discovery") {
+      return tk === "__global__" || (targetId !== null && tk === targetId);
+    }
+    return targetId !== null && tk === targetId;
   };
   const collectEntryUrls = (node: unknown): Set<string> => {
     const urls = new Set<string>();
@@ -2723,16 +2758,32 @@ function autoCompleteDeliveryBindings(input: {
           .filter((p) => {
             if (p.passed !== true) return false;
             const m = parseJsonObj(p.measurements);
-            const pUrls = [m.url, m.finalUrl, m.sourceUrl]
+            const repoUrl =
+              typeof m.canonicalRepo === "string" && m.canonicalRepo.includes("/")
+                ? `https://github.com/${m.canonicalRepo}`
+                : undefined;
+            const pUrls = [m.url, m.finalUrl, m.sourceUrl, repoUrl]
               .filter((u): u is string => typeof u === "string")
               .flatMap((u) => matchedUrls(u));
             return pUrls.some((u) => entryUrls.has(u));
           })
           .map((p) => String(p.id))
       : [];
+    const matchedProbeSet = new Set(matchedProbes);
+    const matchedProbeEvIds = matchedProbes.length
+      ? evidenceRows
+          .filter((e) => typeof e.probe_id === "string" && matchedProbeSet.has(String(e.probe_id)))
+          .map((e) => String(e.id))
+      : [];
     const matchedClaim =
       (preferredTarget
         ? claimRows.find((c) => String(c.target_id ?? "") === preferredTarget)
+        : null) ??
+      (matchedProbeEvIds.length
+        ? claimRows.find((c) => {
+            const cEv = claimEvidenceMap.get(`${c.id}:${c.version}`) ?? [];
+            return cEv.some((id: string) => matchedProbeEvIds.includes(id));
+          })
         : null) ??
       (matchedEvidences.length
         ? claimRows.find((c) => {
@@ -2741,48 +2792,99 @@ function autoCompleteDeliveryBindings(input: {
           })
         : null) ??
       claimRows[0];
-    const targetProbes = preferredTarget
-      ? probeRows
-          .filter(
-            (p) =>
-              p.passed === true &&
-              (String(p.target_key ?? "") === preferredTarget ||
-                String(p.target_key ?? "") === "__global__"),
-          )
-          .map((p) => String(p.id))
-      : passedProbeIds;
-    const bindingTargetId = fallbackTarget(preferredTarget ?? matchedClaim?.target_id);
+    let bindingTargetId = fallbackTarget(preferredTarget ?? matchedClaim?.target_id);
     // 严格遵守 buildContractResult 约束：
     // 1) 若绑定了 claimId，所附 evidenceIds 必须 100% 属于该 claim 当前版（绝不混入别的 claim 的 evidence）；
-    // 2) 非 discovery 模式下，所附 probeIds 必须属于同一 targetId 或 __global__（绝不跨 target 混绑）。
+    // 2) 非 discovery 模式下，所附 probeIds 必须属于同一 targetId；discovery 模式下只能是 __global__ 或 bindingTargetId；
+    // 3) 若同时存在有效 evidenceIds 与显式 probeIds，probeIds 必须 100% 由所绑定的证据 probe_id 追到（delivery.ts:928-933）。
     const claimEvs = matchedClaim
       ? (claimEvidenceMap.get(`${matchedClaim.id}:${matchedClaim.version}`) ?? [])
       : [];
     const claimEvSet = new Set(claimEvs);
     const evList = matchedClaim
       ? (() => {
+          const matchedOwnProbe = matchedProbeEvIds.filter((id) => claimEvSet.has(id));
+          if (matchedOwnProbe.length) return matchedOwnProbe.slice(0, 24);
           const matchedOwn = matchedEvidences.filter((id) => claimEvSet.has(id));
-          return matchedOwn.length ? matchedOwn : claimEvs.slice(0, 24);
+          return matchedOwn.length ? matchedOwn.slice(0, 24) : claimEvs.slice(0, 24);
         })()
       : matchedEvidences.length
-        ? matchedEvidences
+        ? matchedEvidences.slice(0, 24)
         : allEvidenceIds.slice(0, 6);
-    const probeAllowedForTarget = (probeId: string): boolean => {
-      if (!bindingTargetId) return true;
-      const p = probeRows.find((row) => String(row.id) === probeId);
-      if (!p) return false;
-      const tk = String(p.target_key ?? "");
-      return tk === bindingTargetId || tk === "__global__";
-    };
-    const scopedMatchedProbes = matchedProbes.filter(probeAllowedForTarget);
-    const scopedTargetProbes = targetProbes.filter(probeAllowedForTarget);
-    const probeList = scopedMatchedProbes.length
-      ? scopedMatchedProbes
-      : scopedTargetProbes.length
-        ? scopedTargetProbes.slice(0, 6)
-        : bindingTargetId
-          ? []
-          : passedProbeIds.slice(0, 6);
+    const effectiveEvIds = evList.length ? evList : claimEvs;
+    const derivedProbesFromEv = [
+      ...new Set(
+        effectiveEvIds
+          .map((id) => evidenceProbeMap.get(id))
+          .filter((pid): pid is string => typeof pid === "string" && pid.length > 0),
+      ),
+    ];
+    // discovery 模式下若证据衍生探针都归属同一个契约 targetId，顺手对齐 bindingTargetId，避免探针目标校验冲突。
+    if (contract.mode === "discovery" && bindingTargetId === null && derivedProbesFromEv.length) {
+      const nonGlobalTargets = [
+        ...new Set(
+          derivedProbesFromEv
+            .map((pid) => String(probeById.get(pid)?.target_key ?? "__global__"))
+            .filter((tk) => tk !== "__global__" && validTargetIds.has(tk)),
+        ),
+      ];
+      if (nonGlobalTargets.length === 1) bindingTargetId = nonGlobalTargets[0]!;
+    }
+    const scopedMatchedProbes = matchedProbes.filter((pid) =>
+      probeAllowedForTarget(pid, bindingTargetId),
+    );
+    // 若条目带真实 URL 且命中了已通过探针，但所选 claim 的证据并未关联该探针，
+    // 直接退为纯探针绑定（不附带不相关的 claimId/evidenceIds），既满足 walkSemantics URL 核验又绝不触发 probeIds 追溯报错。
+    if (
+      scopedMatchedProbes.length > 0 &&
+      effectiveEvIds.length > 0 &&
+      !scopedMatchedProbes.some((pid) => derivedProbesFromEv.includes(pid))
+    ) {
+      let probeOnlyTarget = bindingTargetId;
+      if (contract.mode === "discovery" && probeOnlyTarget === null) {
+        const tk = String(probeById.get(scopedMatchedProbes[0]!)?.target_key ?? "__global__");
+        if (tk !== "__global__" && validTargetIds.has(tk)) probeOnlyTarget = tk;
+      }
+      const alignedProbes = scopedMatchedProbes.filter((pid) =>
+        probeAllowedForTarget(pid, probeOnlyTarget),
+      );
+      if (alignedProbes.length > 0) {
+        return {
+          pointer,
+          targetId: probeOnlyTarget,
+          probeIds: alignedProbes.slice(0, 24),
+          from: "record",
+        };
+      }
+    }
+    let probeList: string[];
+    if (effectiveEvIds.length > 0) {
+      // 有有效 evidenceIds 时，显式 probeIds 必须是证据衍生探针的子集（且通过 target 校验）。
+      probeList = derivedProbesFromEv
+        .filter((pid) => probeAllowedForTarget(pid, bindingTargetId))
+        .slice(0, 24);
+    } else {
+      const targetProbes = preferredTarget
+        ? probeRows
+            .filter(
+              (p) =>
+                p.passed === true &&
+                (String(p.target_key ?? "") === preferredTarget ||
+                  String(p.target_key ?? "") === "__global__"),
+            )
+            .map((p) => String(p.id))
+        : passedProbeIds;
+      const scopedTargetProbes = targetProbes.filter((pid) =>
+        probeAllowedForTarget(pid, bindingTargetId),
+      );
+      probeList = scopedMatchedProbes.length
+        ? scopedMatchedProbes.slice(0, 24)
+        : scopedTargetProbes.length
+          ? scopedTargetProbes.slice(0, 6)
+          : passedProbeIds
+              .filter((pid) => probeAllowedForTarget(pid, bindingTargetId))
+              .slice(0, 6);
+    }
     if (!matchedClaim && probeList.length === 0 && evList.length === 0) return null;
     return {
       pointer,

@@ -287,6 +287,31 @@ try {
       port: 5183,
       node: nodeBin,
     });
+  // ENGR 工程台后端 (:4220) 与远端测试代理网关 (:4230)：随 local:up 一起拉起，无需手动开终端。
+  let engrOrigin: string | undefined;
+  await stopOwnedControl(join(paths.state, "engr-gateway.json"), resolve("tooling/local/engr-gateway.ts"));
+  await stopOwnedControl(join(paths.state, "engr-api.json"), resolve("tooling/local/engr-api.ts"));
+  try {
+    await startControlProcess({
+      script: resolve("tooling/local/engr-api.ts"),
+      cwd: paths.root,
+      env: { ...cliEnvironment },
+      recordFile: join(paths.state, "engr-api.json"),
+      port: 4220,
+      node: nodeBin,
+    });
+    await startControlProcess({
+      script: resolve("tooling/local/engr-gateway.ts"),
+      cwd: paths.root,
+      env: { ...cliEnvironment },
+      recordFile: join(paths.state, "engr-gateway.json"),
+      port: 4230,
+      node: nodeBin,
+    });
+    engrOrigin = "http://127.0.0.1:4230";
+  } catch {
+    // 工程台为增强子服务；若端口被外部手动实例占用或未安装依赖，不阻塞主控制面启动。
+  }
   // 手机/iPad 用的可信局域网入口：固定主机名 + 本机 CA 签的证书 + 同源反代构建后的前端。
   let lan:
     | { origin: string; fallback: string; ca: string; note: string; device: string }
@@ -342,6 +367,7 @@ try {
       stateDirectory: paths.state,
       realModels,
       ...(realModels ? { frontend: "http://127.0.0.1:5183" } : {}),
+      ...(engrOrigin ? { engr: engrOrigin } : {}),
       ...(lan ? { lan } : {}),
     }),
   );

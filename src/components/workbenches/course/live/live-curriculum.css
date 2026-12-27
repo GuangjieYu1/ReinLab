@@ -2755,11 +2755,11 @@
   position:relative;width:320px;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:var(--mt-paper);border-left:1px solid var(--mt-line);color:var(--mt-ink);overflow:hidden;transition:width 240ms var(--rh-ease-move)}
 .curr-host .curr-mt button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
 .curr-host .curr-mt-rail{display:none}
-.curr-host .curr-mt-head{display:grid;grid-template-rows:36px 22px;border-bottom:1px solid var(--mt-line)}
-.curr-host .curr-mt-title{display:flex;align-items:center;gap:8px;padding:0 8px 0 16px}
-.curr-host .curr-mt-title b{font:700 13px/1 var(--rh-f-ui);letter-spacing:.06em;color:var(--mt-ink)}
-.curr-host .curr-mt-title small{flex:1;font:500 9.5px/1 var(--rh-f-mono);letter-spacing:.18em;color:var(--mt-mute)}
-.curr-host .curr-mt-tog{width:28px;height:28px;display:grid;place-items:center;color:var(--mt-mute);transition:color 120ms}
+.curr-host .curr-mt-head{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:36px 22px auto;border-bottom:1px solid var(--mt-line);min-width:0}
+.curr-host .curr-mt-title{display:flex;align-items:center;gap:6px;padding:0 8px 0 14px;min-width:0;overflow:hidden}
+.curr-host .curr-mt-title b{flex:none;white-space:nowrap;font:700 13px/1 var(--rh-f-ui);letter-spacing:.06em;color:var(--mt-ink)}
+.curr-host .curr-mt-title small{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 9.5px/1 var(--rh-f-mono);letter-spacing:.14em;color:var(--mt-mute)}
+.curr-host .curr-mt-tog{flex:none;width:28px;height:28px;display:grid;place-items:center;color:var(--mt-mute);transition:color 120ms}
 .curr-host .curr-mt-tog:hover{color:var(--mt-ink)}
 .curr-host .curr-mt-tabs{display:flex;align-items:stretch;gap:18px;padding:0 16px;border-top:1px solid #ebe6da}
 .curr-host .curr-mt-tab{position:relative;font:500 12px/1 var(--rh-f-ui) !important;color:var(--mt-mute) !important;letter-spacing:.04em;transition:color 120ms}
@@ -2799,7 +2799,7 @@
 .curr-host .curr-mt-wave i{width:1.5px;height:4px;background:currentColor;animation:curr-mt-wave 900ms ease-in-out infinite}
 .curr-host .curr-mt-wave i:nth-child(2){animation-delay:-150ms}.curr-mt-wave i:nth-child(3){animation-delay:-300ms}.curr-mt-wave i:nth-child(4){animation-delay:-450ms}
 @keyframes curr-mt-wave{0%,100%{height:3px}50%{height:11px}}
-.curr-host .curr-mt-a>.curr-tutor-text{padding:0 0 0 12px;border-left:2px solid #dcd6ca;font:400 13px/1.72 var(--rh-f-ui);color:#26241f;transition:border-color 200ms}
+.curr-host .curr-mt-a>.curr-tutor-text{min-width:0;overflow-wrap:anywhere;word-break:break-word;padding:0 0 0 12px;border-left:2px solid #dcd6ca;font:400 13px/1.72 var(--rh-f-ui);color:#26241f;transition:border-color 200ms}
 .curr-host .curr-mt-a[data-speaking="1"]>.curr-tutor-text{border-left-color:var(--mt-acc)}
 .curr-host .curr-mt-a>.curr-chat-typing{padding:6px 0 6px 12px;border-left:2px solid #dcd6ca}
 .curr-host .curr-mt .curr-tutor-text p{margin:0 0 .6em}
@@ -3766,16 +3766,18 @@
 .curr-host .curr-mt-why b{flex:none;font:700 9.5px/1.3 var(--rh-f-mono);color:#1a1917;letter-spacing:.06em}
 .curr-host .curr-mt-suggest,.curr-host .curr-mt-nudge{
   display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;padding:7px 9px;
+  min-width:0;max-width:100%;box-sizing:border-box;
   border:1px dashed #ff5500;background:#fff7f2;font:500 11.5px/1.45 var(--rh-f-ui);color:#7c2d12;
 }
-.curr-host .curr-mt-suggest>span{flex:1 1 160px;min-width:0}
-.curr-host .curr-mt-suggest button,.curr-host .curr-mt-nudge button{
-  flex:none;padding:4px 9px;border:1px solid #1a1917;background:#fff;color:#1a1917;
-  font:600 11px/1.2 var(--rh-f-ui);cursor:pointer;
+.curr-host .curr-mt-suggest>span{flex:1 1 160px;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.curr-host .curr-mt .curr-mt-suggest button,.curr-host .curr-mt .curr-mt-nudge button{
+  flex:0 1 auto;max-width:100%;box-sizing:border-box;padding:5px 9px;border:1px solid #1a1917;background:#fff;color:#1a1917;
+  font:600 11.5px/1.45 var(--rh-f-ui);text-align:left;white-space:normal;overflow-wrap:anywhere;word-break:break-word;cursor:pointer;
 }
-.curr-host .curr-mt-suggest .curr-sg-yes{background:#1a1917;color:#faf9f5}
-.curr-host .curr-mt-suggest button:hover,.curr-host .curr-mt-nudge button:hover{background:#ff5500;border-color:#ff5500;color:#fff}
-.curr-host .curr-mt-nudge{border-style:solid;border-color:#1a1917;background:#fffdf8}
+.curr-host .curr-mt .curr-mt-suggest .curr-sg-yes{background:#1a1917;color:#faf9f5}
+.curr-host .curr-mt .curr-mt-suggest button:hover,.curr-host .curr-mt .curr-mt-nudge button:hover{background:#ff5500;border-color:#ff5500;color:#fff}
+.curr-host .curr-mt-nudge{flex-direction:column;align-items:stretch;border-style:solid;border-color:#1a1917;background:#fffdf8}
+.curr-host .curr-mt .curr-mt-nudge button{display:block;width:100%}
 .curr-host .curr-mt-game-btn{
   padding:2px 8px;margin-right:4px;border:1px solid #1a1917;background:#fffdf8;color:#1a1917;
   font:700 10.5px/1.3 var(--rh-f-mono);cursor:pointer;white-space:nowrap;
@@ -3909,47 +3911,57 @@
 }
 .curr-ap-supp small { font-size: 11px; color: #666; }
 
-/* ── 04 伴学多会话线程条与历史抽屉（极简莱茵档案风） ── */
-.curr-mt-thbar {
-  position: relative; display: flex; align-items: center; gap: 6px;
-  margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(20, 20, 20, 0.14);
+/* ── 04 伴学多会话线程条与历史抽屉（极简莱茵档案风，显式覆盖 .curr-mt button 复位） ── */
+.curr-host .curr-mt #curr-tutor-thbar {
+  min-width: 0; max-width: 100%; border-top: 1px solid #ebe6da; padding: 6px 10px 7px 14px;
 }
-.curr-mt-thbtn {
-  flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 3px 8px; font-size: 11px; text-align: left; cursor: pointer;
-  border: 1px solid rgba(20, 20, 20, 0.16); background: rgba(255, 252, 245, 0.9); color: #1a1a1a;
+.curr-host .curr-mt .curr-mt-thbar {
+  position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
 }
-.curr-mt-thbtn:hover { border-color: #1a1a1a; }
-.curr-mt-thtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.curr-mt-thbtn small { flex-shrink: 0; color: #666; font-size: 10px; }
-.curr-mt-newbtn {
-  flex-shrink: 0; padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+.curr-host .curr-mt button.curr-mt-thbtn {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 8px; font: 500 11px/1.2 var(--rh-f-ui); text-align: left; cursor: pointer;
+  border: 1px solid rgba(20, 20, 20, 0.18); background: rgba(255, 252, 245, 0.92); color: #1a1a1a;
+  overflow: hidden;
+}
+.curr-host .curr-mt button.curr-mt-thbtn:hover { border-color: #1a1a1a; }
+.curr-host .curr-mt .curr-mt-thtitle {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
+}
+.curr-host .curr-mt button.curr-mt-thbtn small {
+  flex: none; white-space: nowrap; color: #666; font: 500 10px/1 var(--rh-f-mono);
+}
+.curr-host .curr-mt button.curr-mt-newbtn {
+  flex: none; white-space: nowrap; padding: 4px 8px; font: 600 11px/1.2 var(--rh-f-ui); cursor: pointer;
   border: 1px solid #1a1a1a; background: #1a1a1a; color: #fbf8f1;
 }
-.curr-mt-newbtn:hover { background: #c94a2b; border-color: #c94a2b; }
-.curr-mt-thpop {
+.curr-host .curr-mt button.curr-mt-newbtn:hover { background: #c94a2b; border-color: #c94a2b; }
+.curr-host .curr-mt .curr-mt-thpop {
   position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
   border: 1px solid #1a1a1a; background: #fbf8f1; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
-  max-height: 260px; display: flex; flex-direction: column;
+  max-height: 260px; display: flex; flex-direction: column; min-width: 0;
 }
-.curr-mt-thpop-hd {
-  display: flex; align-items: center; justify-content: space-between; padding: 6px 8px;
-  font-size: 10px; border-bottom: 1px solid rgba(20, 20, 20, 0.12); background: #f3ede0; color: #333;
+.curr-host .curr-mt .curr-mt-thpop-hd {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
+  font: 600 10px/1.2 var(--rh-f-mono); border-bottom: 1px solid rgba(20, 20, 20, 0.12); background: #f3ede0; color: #333;
 }
-.curr-mt-thpop-hd small { color: #5f6f52; font-weight: 600; }
-.curr-mt-thlist { overflow-y: auto; display: flex; flex-direction: column; }
-.curr-mt-thitem {
-  display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; text-align: left; cursor: pointer;
+.curr-host .curr-mt .curr-mt-thpop-hd small { color: #5f6f52; font-weight: 600; white-space: nowrap; }
+.curr-host .curr-mt .curr-mt-thlist { overflow-y: auto; display: flex; flex-direction: column; min-width: 0; }
+.curr-host .curr-mt button.curr-mt-thitem {
+  width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; text-align: left; cursor: pointer;
   border: 0; border-bottom: 1px solid rgba(20, 20, 20, 0.08); background: transparent; color: #1a1a1a;
 }
-.curr-mt-thitem:hover { background: rgba(201, 74, 43, 0.08); }
-.curr-mt-thitem[data-on="1"] { background: #f3ede0; }
-.curr-mt-thname { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.curr-mt-thitem small { font-size: 10px; color: #666; }
-.curr-mt-thempty { margin: 0; padding: 10px; font-size: 11px; color: #777; }
-.curr-mt-fold { text-align: center; padding: 6px 0 10px; }
-.curr-mt-fold button {
-  font-size: 11px; padding: 4px 10px; cursor: pointer; color: #444;
+.curr-host .curr-mt button.curr-mt-thitem:hover { background: rgba(201, 74, 43, 0.08); }
+.curr-host .curr-mt button.curr-mt-thitem[data-on="1"] { background: #f3ede0; }
+.curr-host .curr-mt .curr-mt-thname {
+  display: block; max-width: 100%; font: 600 11.5px/1.3 var(--rh-f-ui);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.curr-host .curr-mt button.curr-mt-thitem small { font: 400 10px/1.2 var(--rh-f-mono); color: #666; }
+.curr-host .curr-mt .curr-mt-thempty { margin: 0; padding: 10px; font-size: 11px; color: #777; }
+.curr-host .curr-mt .curr-mt-fold { text-align: center; padding: 6px 0 10px; }
+.curr-host .curr-mt .curr-mt-fold button {
+  font: 500 11px/1.2 var(--rh-f-ui); padding: 4px 10px; cursor: pointer; color: #444;
   border: 1px dashed rgba(20, 20, 20, 0.25); background: rgba(255, 252, 245, 0.8);
 }
-.curr-mt-fold button:hover { border-color: #1a1a1a; color: #111; }
+.curr-host .curr-mt .curr-mt-fold button:hover { border-color: #1a1a1a; color: #111; }

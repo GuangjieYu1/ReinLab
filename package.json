@@ -22,7 +22,8 @@
     "local:up22": "bash tooling/local/start.sh",
     "openmaic:up": "bash tooling/local/openmaic-up.sh",
     "chrome:cdp": "bash tooling/local/chrome-cdp.sh",
-    "mcp:research": "node tooling/mcp-research/server.mjs"
+    "mcp:research": "node tooling/mcp-research/server.mjs",
+    "bench:engr": "node demos/engr-v2/bench/run-engr-bench.mjs"
   },
   "dependencies": {
     "@capacitor/browser": "^8.0.4",

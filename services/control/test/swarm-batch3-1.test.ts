@@ -899,6 +899,40 @@ describe("Swarm v2 Batch 3.1", () => {
           },
         ],
       });
+      // 写入一条与上述 claim 无直接 probe_id 关联的已通过探针，验证宿主自动补齐 /summary 绑定时
+      // 不会混入不可追溯的 probeIds 导致 BINDING_INVALID。
+      const detachedProbeId = randomUUID();
+      const detachedReceiptId = `rcpt-${randomUUID()}`;
+      await db.withAccount(f.account, async (client) => {
+        await client.query(
+          `insert into swarm_receipt(account_id,run_id,id,member,op,normalized_key,details,observed_at)
+           values($1::uuid,$2::uuid,$3,'lead','probe',$4,$5::jsonb,now())`,
+          [
+            f.account,
+            runId,
+            detachedReceiptId,
+            "https://github.com/amadeus4dev/amadeus-python",
+            JSON.stringify({ finalUrl: "https://github.com/amadeus4dev/amadeus-python" }),
+          ],
+        );
+        await client.query(
+          `insert into swarm_probe(id,account_id,run_id,receipt_id,target_key,requirement_id,rule_version,passed,reason,measurements,observed_at)
+           values($1::uuid,$2::uuid,$3::uuid,$4,'__global__','global',$5,true,'ok',$6::jsonb,now())`,
+          [
+            detachedProbeId,
+            f.account,
+            runId,
+            detachedReceiptId,
+            "preflight-v2",
+            JSON.stringify({
+              kind: "git_repo",
+              canonicalRepo: "amadeus4dev/amadeus-python",
+              url: "https://github.com/amadeus4dev/amadeus-python",
+              finalUrl: "https://github.com/amadeus4dev/amadeus-python",
+            }),
+          ],
+        );
+      });
       // 1) 省略 bindings 但含伪造 URL -> 仍被严格拦截
       await expect(
         deliverContractResult(f.account, runId, {
@@ -909,11 +943,14 @@ describe("Swarm v2 Batch 3.1", () => {
         }),
       ).rejects.toMatchObject({ status: 422, code: "BINDING_INVALID" });
 
-      // 2) 省略 bindings 且全部是真实抓取 URL -> 宿主自动补齐绑定并 0 schemaErrors 接受（故意交 1 条测试桩）
+      // 2) 省略 bindings 且混合 claim 文档 URL 与独立探针 GitHub URL -> 自动补齐绑定不得撞 probeIds 校验
       const stubRes = await deliverContractResult(f.account, runId, {
         data: {
           summary: "binding probe test record",
-          materials: [{ title: "MIT 15.401", url: "https://ocw.mit.edu/courses/15-401/" }],
+          materials: [
+            { title: "MIT 15.401", url: "https://ocw.mit.edu/courses/15-401/" },
+            { title: "amadeus-python", url: "https://github.com/amadeus4dev/amadeus-python" },
+          ],
         },
       });
       expect(stubRes.accepted).toBe(true);

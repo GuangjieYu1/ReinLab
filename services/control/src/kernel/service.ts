@@ -1025,7 +1025,7 @@ export class KernelService {
     await this.dependencies.db
       .withAccount(account, async (client) => {
         await client.query(
-          "update dsh_turn set state='failed', ended_at=now() where run_id=$1 and state='running'",
+          "update dsh_turn set state='failed', dispatch_key=null, ended_at=now() where run_id=$1 and state='running'",
           [runId],
         );
         await client.query(

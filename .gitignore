@@ -39,3 +39,21 @@ package-lock.json
 
 # Claude Code 聊天记录导出（7.8MB，给 Agy 读，不入库）
 design/handoff/claude-history/
+
+# ENGR 工程台本地运行态、隔离 Worktree、Benchmark 临时沙盒、第三方 vendor 仓与大视频
+demos/engr-v2/.data/
+demos/engr-v2/vendor/
+demos/engr-v1/
+demos/engr-studio/
+demos/curriculum-v*/
+demos/tianjin-nmmc*/
+demos/*.mp4
+experiments/
+**/__pycache__/
+
+# 宣传片/导览渲染成片与大体积素材缓存
+out/
+tooling/tour/promo-remotion/public/clips/
+tooling/tour/promo-remotion/public/audio/
+tooling/tour/promo-remotion/public/showdown/
+tooling/tour/promo-remotion/out/

@@ -1,0 +1,14 @@
+{
+  "name": "reinlab-engr-v2",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ReinLab ENGR v2 local engineering workbench backend (PGlite + OpenWiki + Git Worktree + Archify)",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "openwiki": "^0.9.0"
+  }
+}
