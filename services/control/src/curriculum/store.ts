@@ -26,6 +26,7 @@ import {
   type PublicMaterialItem,
   type TranscriptEntry,
 } from "./types";
+import { isClosedBookActive, publicTeachBack } from "./mastery";
 
 export const UUID_PATH_RE = /^[0-9a-f-]{36}$/;
 const SAFE_PART_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -161,14 +162,18 @@ function corrupt(dossierId: string): ApiFailure {
  */
 export function toPublicView(project: CurriculumProject): CurriculumPublicView {
   // anchors、lesson.variants 与 lesson.classroom 都是公开渲染所需字段：整档
-  // 深拷贝原样保留，只裁剪材料全文与试卷标准答案；四态切换不互相覆盖。
+  // 深拷贝原样保留，只裁剪材料全文、试卷标准答案与费曼隐藏迷思；闭卷考核
+  // 进行中返回最小投影，绝不通过 GET D 泄露讲稿/原材答案。
   const clone = JSON.parse(JSON.stringify(project)) as CurriculumProject;
   const profile = ensureLearnerProfile(clone);
+  const closedBookNodeId = isClosedBookActive(clone);
+  const closed = closedBookNodeId !== null;
   const materials: PublicMaterialItem[] = clone.materials.map((material) => {
     const { excerpt, ...rest } = material as MaterialItem;
     return {
       ...rest,
-      excerptPreview: typeof excerpt === "string" ? excerpt.slice(0, 400) : "",
+      excerptPreview:
+        !closed && typeof excerpt === "string" ? excerpt.slice(0, 400) : "",
     };
   });
   const exams: CurriculumPublicView["exams"] = {};
@@ -181,11 +186,33 @@ export function toPublicView(project: CurriculumProject): CurriculumPublicView {
       }),
     };
   }
+  const teachbacks: CurriculumPublicView["teachbacks"] = {};
+  for (const [nodeId, session] of Object.entries(clone.teachbacks ?? {})) {
+    teachbacks[nodeId] = publicTeachBack(session);
+  }
+  const patches = Array.isArray(clone.patches) ? clone.patches : [];
+  const nodes = closed
+    ? clone.nodes.map((node) =>
+        node.id === closedBookNodeId
+          ? {
+              ...node,
+              lessons: (node.lessons ?? []).map((lesson) => ({
+                ...lesson,
+                classroom: null,
+              })),
+            }
+          : node,
+      )
+    : clone.nodes;
   return {
     ...clone,
+    ...(closed ? { tutor: {}, tutorThreads: {}, nodes } : {}),
     learnerProfile: profile,
     materials,
     exams,
+    teachbacks,
+    patches,
+    closedBookNodeId,
   };
 }
 

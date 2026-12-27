@@ -48,10 +48,12 @@ import {
   type LessonProgress,
   type MaterialItem,
   type MaterialStatus,
+  type MasteryState,
   type ModelUsage,
   type NodeLesson,
   type PreferredStyle,
   type PublicCurriculumExamRecord,
+  type RemediationPatch,
   type SearchContract,
   type SyllabusEntry,
   type TranscriptEntry,
@@ -87,6 +89,11 @@ import {
   planTeaching,
 } from "./director";
 import { masteryOf } from "./scaffolding";
+import {
+  commitMasteryAndUnlock,
+  ensureNodeMastery,
+} from "./mastery";
+import { createRemediationPatch } from "./remediation";
 import {
   emptyIntake,
   normalizeIntake,
@@ -726,6 +733,8 @@ export interface CheckpointInput {
 export interface ExamSubmitResult extends CurriculumExamAttempt {
   unlocked: string | null;
   nodeStatus: CurriculumNode["status"];
+  mastery?: MasteryState;
+  patch?: RemediationPatch;
   project: CurriculumPublicView;
 }
 
@@ -1933,6 +1942,13 @@ export class CurriculumLearningService {
         lessons: [],
         lessonPlan: null,
         masteredAt: null,
+        mastery: {
+          policy: "dual_gate",
+          phase: "learning",
+          teachbackPassed: false,
+          practicalPassed: false,
+          weakConceptIds: [],
+        },
         ...(kind ? { kind } : {}),
         ...(stringList(item.conceptIds, 12, 80).length ? { conceptIds: stringList(item.conceptIds, 12, 80) } : {}),
         ...(originalMaterialIds.length ? { originalMaterialIds } : {}),
@@ -2879,108 +2895,235 @@ ${TUTOR_ACTION_PROMPT}`;
     dossierId: string,
     nodeId: string,
     idempotencyKey?: string,
+    opts?: { mode?: "full" | "targeted"; patchId?: string; dualGate?: boolean },
   ): Promise<{ exam: PublicCurriculumExamRecord }> {
-    return this.idempotent(
-      accountId,
-      dossierId,
-      `exam-generate:${nodeId}`,
-      idempotencyKey,
-      async () => {
-        const base = await this.store.read(accountId, dossierId);
-        const node = findNode(base, nodeId);
-        assertUnlocked(node);
-        const profile = ensureLearnerProfile(base);
-        const baseExamId = base.exams[node.id]?.id ?? "";
-        const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
-          system: EXAM_SYSTEM,
-          json: true,
-          temperature: 0.35,
-          maxTokens: 3_600,
-          purpose: `exam-generate:${node.id}`,
-          messages: [{ role: "user", content: examContext(base, node) }],
-        });
-        const questions: CurriculumExamQuestion[] = (
-          Array.isArray(result.content.questions) ? result.content.questions : []
-        )
-          .slice(0, 3)
-          .map((entry, index) => {
-            const item = isRecord(entry) ? entry : {};
-            const rubric = (Array.isArray(item.rubric) ? item.rubric : [])
-              .slice(0, 6)
-              .map((criterion) => {
-                const rule = isRecord(criterion) ? criterion : {};
-                return {
-                  criterion: text(rule.criterion, 400),
-                  points: Math.max(0, Math.round(Number(rule.points) || 0)),
-                };
-              })
-              .filter((rule) => rule.criterion && rule.points > 0);
-            const archetype = ARCHETYPES.includes(
-              text(item.archetype, 40) as (typeof ARCHETYPES)[number],
-            )
-              ? (text(item.archetype, 40) as CurriculumExamQuestion["archetype"])
-              : ARCHETYPES[index] ?? "applied_synthesis";
-            const difficulty = DIFFICULTIES.includes(
-              text(item.difficultyTag, 4) as Difficulty,
-            )
-              ? (text(item.difficultyTag, 4) as Difficulty)
-              : profile.calibratedDifficulty;
-            return {
-              id: `Q${index + 1}`,
-              archetype,
-              sourceOrigin: text(item.sourceOrigin, 180),
-              difficultyTag: difficulty,
-              prompt: text(item.prompt, 3_000),
-              objectiveRefs: (Array.isArray(item.objectiveRefs)
-                ? item.objectiveRefs
-                : []
-              )
-                .map(Number)
-                .filter(Number.isFinite)
-                .slice(0, 5),
-              materialRefs: stringList(item.materialRefs, 5, 8),
-              rubric,
-              max: rubric.reduce((sum, rule) => sum + rule.points, 0),
-              referenceAnswer: text(item.referenceAnswer, 3_000),
-            };
-          })
-          .filter((question) => question.prompt && question.rubric.length);
-        if (questions.length < 3)
-          throw new ApiFailure(
-            "EXAM_INCOMPLETE",
-            502,
-            `考官只给出 ${questions.length} 道有效题目（需要 3 道），请重试。`,
-          );
-        const exam = await this.store.mutateWithResult(
-          accountId,
-          dossierId,
-          (current) => {
-            const target = findNode(current, nodeId);
-            assertUnlocked(target);
-            const latest = current.exams[node.id];
-            if ((latest?.id ?? "") !== baseExamId)
-              throw new ApiFailure(
-                "EXAM_STALE",
-                409,
-                "生成试卷期间已产生新试卷，请刷新后重试。",
-              );
-            const record: CurriculumExamRecord = {
-              id: `E${Date.now().toString(36)}`,
-              at: nowIso(),
-              calibratedDifficulty: profile.calibratedDifficulty,
-              calibrationNote:
-                text(result.content.calibrationNote, 240) ||
-                `已按学习者侧写（${profile.calibratedDifficulty} · ${profile.targetDepth}）校准命题`,
-              questions,
-              attempts: latest?.attempts ?? [],
-            };
-            current.exams[node.id] = record;
-            return record;
-          },
+    const mode: "full" | "targeted" =
+      opts?.mode === "targeted" ? "targeted" : "full";
+    const patchIdOpt = text(opts?.patchId, 80);
+    const operation =
+      mode === "targeted"
+        ? `exam-generate:${nodeId}:targeted`
+        : `exam-generate:${nodeId}`;
+    return this.idempotent(accountId, dossierId, operation, idempotencyKey, async () => {
+      const base = await this.store.read(accountId, dossierId);
+      const node = findNode(base, nodeId);
+      assertUnlocked(node);
+      // 向后兼容：节点缺失 mastery（旧档案/旧测试手建节点）按 legacy 放行；
+      // 只有 dual_gate 节点或显式传入 dualGate:true 才强制先过费曼复述。
+      const dualGateRequired =
+        node.mastery?.policy === "dual_gate" || opts?.dualGate === true;
+      if (dualGateRequired && node.mastery?.teachbackPassed !== true) {
+        throw new ApiFailure(
+          "TEACHBACK_REQUIRED",
+          409,
+          "请先通过第一关「费曼复述」再开启闭卷实战考核。",
         );
-        return { exam: publicExam(exam.result)! };
-      },
-    );
+      }
+      const profile = ensureLearnerProfile(base);
+      const baseExamId = base.exams[node.id]?.id ?? "";
+      const targeted = mode === "targeted";
+      const priorExam = base.exams[node.id];
+      const lastAttempt = priorExam?.attempts?.slice(-1)[0];
+
+      let targetPatch: RemediationPatch | undefined;
+      if (targeted) {
+        if (patchIdOpt) {
+          targetPatch = (base.patches ?? []).find(
+            (item) => item.id === patchIdOpt && item.nodeId === nodeId,
+          );
+          if (!targetPatch)
+            throw new ApiFailure(
+              "PATCH_NOT_FOUND",
+              404,
+              "定向回炉补丁不存在。",
+            );
+        } else {
+          targetPatch = (base.patches ?? [])
+            .filter((item) => item.nodeId === nodeId && item.status !== "resolved")
+            .slice(-1)[0];
+        }
+      }
+
+      // 定向复考只重考薄弱点；此前已通过题目作为原证据保留计分。
+      let preservedScore = 0;
+      let preservedMax = 0;
+      if (targeted && priorExam?.mode === "targeted") {
+        preservedScore = Math.max(0, Number(priorExam.preservedScore) || 0);
+        preservedMax = Math.max(0, Number(priorExam.preservedMax) || 0);
+      }
+      if (targeted && lastAttempt) {
+        for (const item of lastAttempt.results ?? []) {
+          const itemMax = Math.max(0, Number(item.max) || 0);
+          const itemScore = Math.max(0, Number(item.score) || 0);
+          const passedItem =
+            item.errorType === "mastered" ||
+            (itemMax > 0 && itemScore / itemMax >= PASS_RATIO);
+          if (passedItem) {
+            preservedScore += itemScore;
+            preservedMax += itemMax;
+          }
+        }
+      }
+
+      const weakTargets: string[] = [];
+      const addWeak = (items: unknown) => {
+        for (const value of stringList(items, 12, 200)) {
+          if (!weakTargets.includes(value)) weakTargets.push(value);
+        }
+      };
+      if (targeted) {
+        addWeak(targetPatch?.failedConceptIds);
+        addWeak(targetPatch?.errorTypes);
+        if (targetPatch?.lastFeedback) addWeak([targetPatch.lastFeedback]);
+        for (const item of lastAttempt?.results ?? []) {
+          const itemMax = Math.max(0, Number(item.max) || 0);
+          const itemScore = Math.max(0, Number(item.score) || 0);
+          const passedItem =
+            item.errorType === "mastered" ||
+            (itemMax > 0 && itemScore / itemMax >= PASS_RATIO);
+          if (!passedItem) {
+            addWeak(item.weakPoints);
+            if (item.prescription) addWeak([item.prescription]);
+          }
+        }
+        addWeak(node.mastery?.weakConceptIds);
+        if (!weakTargets.length) addWeak(node.conceptIds);
+        if (!weakTargets.length) {
+          addWeak(node.objectives);
+          addWeak([node.title]);
+        }
+      }
+
+      const system = targeted
+        ? `${EXAM_SYSTEM}
+
+【定向复考模式（覆盖上面的“恰好 3 道”限制）】
+- 本次是不过关后的定向复考：只针对给定薄弱点出 1–2 道新题，严禁照抄上次原题，必须换数据或换情境，但考核同一薄弱概念/边界。
+- 每题仍给透明 rubric（合计 10 分）与仅供判分的 referenceAnswer，只输出 JSON。`
+        : EXAM_SYSTEM;
+      const userContent = targeted
+        ? `${examContext(base, node)}
+
+【定向复考】请只针对以下薄弱点出 1–2 道换数据/换情境的新题，帮助学习者验证补洞是否真正生效：
+- 补洞卡失败概念：${(targetPatch?.failedConceptIds ?? []).join("、") || "（见薄弱点）"}
+- 上次薄弱点：${weakTargets.join("、") || "（薄弱点）"}
+- 已通过并保留的原题证据得分：${preservedScore}/${preservedMax}（定向复考将按原权重与本卷新题合算）`
+        : examContext(base, node);
+      const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
+        system,
+        json: true,
+        temperature: 0.35,
+        maxTokens: 3_600,
+        purpose: `exam-generate:${node.id}`,
+        messages: [{ role: "user", content: userContent }],
+      });
+      const maxQuestions = targeted ? 2 : 3;
+      const minQuestions = targeted ? 1 : 3;
+      const questions: CurriculumExamQuestion[] = (
+        Array.isArray(result.content.questions) ? result.content.questions : []
+      )
+        .slice(0, maxQuestions)
+        .map((entry, index) => {
+          const item = isRecord(entry) ? entry : {};
+          const rubric = (Array.isArray(item.rubric) ? item.rubric : [])
+            .slice(0, 6)
+            .map((criterion) => {
+              const rule = isRecord(criterion) ? criterion : {};
+              return {
+                criterion: text(rule.criterion, 400),
+                points: Math.max(0, Math.round(Number(rule.points) || 0)),
+              };
+            })
+            .filter((rule) => rule.criterion && rule.points > 0);
+          const archetype = ARCHETYPES.includes(
+            text(item.archetype, 40) as (typeof ARCHETYPES)[number],
+          )
+            ? (text(item.archetype, 40) as CurriculumExamQuestion["archetype"])
+            : ARCHETYPES[index] ?? "applied_synthesis";
+          const difficulty = DIFFICULTIES.includes(
+            text(item.difficultyTag, 4) as Difficulty,
+          )
+            ? (text(item.difficultyTag, 4) as Difficulty)
+            : profile.calibratedDifficulty;
+          return {
+            id: `Q${index + 1}`,
+            archetype,
+            sourceOrigin: text(item.sourceOrigin, 180),
+            difficultyTag: difficulty,
+            prompt: text(item.prompt, 3_000),
+            objectiveRefs: (Array.isArray(item.objectiveRefs)
+              ? item.objectiveRefs
+              : []
+            )
+              .map(Number)
+              .filter(Number.isFinite)
+              .slice(0, 5),
+            materialRefs: stringList(item.materialRefs, 5, 8),
+            rubric,
+            max: rubric.reduce((sum, rule) => sum + rule.points, 0),
+            referenceAnswer: text(item.referenceAnswer, 3_000),
+          };
+        })
+        .filter((question) => question.prompt && question.rubric.length);
+      if (questions.length < minQuestions)
+        throw new ApiFailure(
+          "EXAM_INCOMPLETE",
+          502,
+          targeted
+            ? `考官只给出 ${questions.length} 道有效定向复考题（需要 1–2 道），请重试。`
+            : `考官只给出 ${questions.length} 道有效题目（需要 3 道），请重试。`,
+        );
+      const exam = await this.store.mutateWithResult(
+        accountId,
+        dossierId,
+        (current) => {
+          const target = findNode(current, nodeId);
+          assertUnlocked(target);
+          const latest = current.exams[node.id];
+          if ((latest?.id ?? "") !== baseExamId)
+            throw new ApiFailure(
+              "EXAM_STALE",
+              409,
+              "生成试卷期间已产生新试卷，请刷新后重试。",
+            );
+          const record: CurriculumExamRecord = {
+            id: `E${Date.now().toString(36)}`,
+            at: nowIso(),
+            calibratedDifficulty: profile.calibratedDifficulty,
+            calibrationNote:
+              text(result.content.calibrationNote, 240) ||
+              `已按学习者侧写（${profile.calibratedDifficulty} · ${profile.targetDepth}）校准命题`,
+            questions,
+            attempts: latest?.attempts ?? [],
+            mode,
+            ...(targeted
+              ? {
+                  preservedScore,
+                  preservedMax,
+                  ...(targetPatch ? { patchId: targetPatch.id } : {}),
+                }
+              : {}),
+          };
+          // 只要节点有 mastery（或显式 dualGate）开考即进入 exam_active 闭卷隔离；
+          // 无 mastery 的 legacy 旧节点/旧测试不强加闭卷副作用。
+          if (target.mastery || opts?.dualGate === true) {
+            const mastery = ensureNodeMastery(
+              target,
+              opts?.dualGate === true
+                ? "dual_gate"
+                : (target.mastery?.policy ?? "legacy"),
+            );
+            if (opts?.dualGate === true) mastery.policy = "dual_gate";
+            mastery.phase = "exam_active";
+            mastery.closedBookExamId = record.id;
+            mastery.updatedAt = nowIso();
+          }
+          current.exams[node.id] = record;
+          return record;
+        },
+      );
+      return { exam: publicExam(exam.result)! };
+    });
   }
 
   async submitExam(
@@ -2989,7 +3132,12 @@ ${TUTOR_ACTION_PROMPT}`;
     nodeId: string,
     answers: Record<string, unknown>,
     idempotencyKey?: string,
-  ): Promise<{ result: ExamSubmitResult; project: CurriculumPublicView }> {
+  ): Promise<{
+    result: ExamSubmitResult;
+    project: CurriculumPublicView;
+    mastery?: MasteryState;
+    patch?: RemediationPatch;
+  }> {
     return this.idempotent(
       accountId,
       dossierId,
@@ -3083,8 +3231,13 @@ ${TUTOR_ACTION_PROMPT}`;
             review: text(grade.review, 500) || prescription,
           };
         });
-        const total = graded.reduce((sum, item) => sum + item.score, 0);
-        const max = graded.reduce((sum, item) => sum + item.max, 0);
+        // 定向复考按原权重合算：保留已通过题目的原证据得分，不能拿局部满分冒充整卷满分。
+        const gradedTotal = graded.reduce((sum, item) => sum + item.score, 0);
+        const gradedMax = graded.reduce((sum, item) => sum + item.max, 0);
+        const preservedScore = Math.max(0, Number(exam.preservedScore) || 0);
+        const preservedMax = Math.max(0, Number(exam.preservedMax) || 0);
+        const total = preservedScore + gradedTotal;
+        const max = preservedMax + gradedMax;
         const ratio = max ? total / max : 0;
         const passed = max > 0 && ratio >= PASS_RATIO;
         const attempt: CurriculumExamAttempt = {
@@ -3098,6 +3251,60 @@ ${TUTOR_ACTION_PROMPT}`;
           passed,
           threshold: PASS_RATIO,
         };
+        const dualGateNode = node.mastery?.policy === "dual_gate";
+        let failurePatch: RemediationPatch | undefined;
+        if (dualGateNode && !passed) {
+          const failedConceptIds: string[] = [];
+          const addConcept = (items: unknown) => {
+            for (const value of stringList(items, 12, 200)) {
+              if (!failedConceptIds.includes(value))
+                failedConceptIds.push(value);
+            }
+          };
+          const activePatch = (base.patches ?? []).find(
+            (item) =>
+              item.nodeId === nodeId &&
+              item.id === (exam.patchId ?? node.mastery?.activePatchId),
+          );
+          addConcept(activePatch?.failedConceptIds);
+          for (const item of graded) {
+            const itemPassed =
+              item.errorType === "mastered" ||
+              (item.max > 0 && item.score / item.max >= PASS_RATIO);
+            if (!itemPassed) {
+              addConcept(item.weakPoints);
+              if (item.prescription) addConcept([item.prescription]);
+            }
+          }
+          addConcept(node.mastery?.weakConceptIds);
+          if (!failedConceptIds.length) addConcept(node.conceptIds);
+          if (!failedConceptIds.length) addConcept(node.objectives);
+          const errorTypes: string[] = [];
+          const addError = (value: string) => {
+            if (value && !errorTypes.includes(value)) errorTypes.push(value);
+          };
+          for (const item of graded) {
+            if (item.errorType && item.errorType !== "mastered")
+              addError(item.errorType);
+          }
+          for (const value of activePatch?.errorTypes ?? []) addError(value);
+          if (!errorTypes.length) addError("concept_gap");
+          const weakPoints = [
+            ...new Set(graded.flatMap((item) => item.weakPoints)),
+          ].slice(0, 12);
+          failurePatch = await createRemediationPatch({
+            models: this.models,
+            accountId,
+            project: base,
+            node,
+            source: "practical",
+            failedConceptIds: failedConceptIds.length
+              ? failedConceptIds
+              : weakPoints,
+            errorTypes,
+            weakPoints: weakPoints.length ? weakPoints : failedConceptIds,
+          });
+        }
         const applied = await this.store.mutateWithResult(
           accountId,
           dossierId,
@@ -3161,23 +3368,87 @@ ${TUTOR_ACTION_PROMPT}`;
                 profile.calibratedDifficulty = "L2";
             }
             let unlocked: string | null = null;
-            if (passed) {
-              target.status = "mastered";
-              target.masteredAt = nowIso();
-              const mastered = new Set(
-                current.nodes
-                  .filter((item) => item.status === "mastered")
-                  .map((item) => item.id),
+            let resultPatch: RemediationPatch | undefined;
+            let masteryOut: MasteryState | undefined;
+            const isDualGate = target.mastery?.policy === "dual_gate";
+            if (isDualGate) {
+              const mastery = ensureNodeMastery(target, "dual_gate");
+              masteryOut = mastery;
+              if (passed) {
+                const outcome = commitMasteryAndUnlock(
+                  current,
+                  target,
+                  true,
+                  false,
+                );
+                unlocked = outcome.unlocked;
+                masteryOut = target.mastery ?? mastery;
+                if (!outcome.mastered) {
+                  masteryOut.phase = masteryOut.teachbackPassed
+                    ? "exam_ready"
+                    : "teachback";
+                  delete masteryOut.closedBookExamId;
+                  masteryOut.updatedAt = nowIso();
+                }
+                let patchToResolve = (current.patches ?? []).find(
+                  (item) =>
+                    item.nodeId === nodeId &&
+                    item.id === (liveExam.patchId ?? masteryOut!.activePatchId),
+                );
+                if (!patchToResolve) {
+                  patchToResolve = (current.patches ?? [])
+                    .filter(
+                      (item) =>
+                        item.nodeId === nodeId && item.status !== "resolved",
+                    )
+                    .slice(-1)[0];
+                }
+                if (patchToResolve) {
+                  patchToResolve.status = "resolved";
+                  patchToResolve.resolvedAt = nowIso();
+                  if (masteryOut.activePatchId === patchToResolve.id)
+                    delete masteryOut.activePatchId;
+                  resultPatch = patchToResolve;
+                }
+              } else {
+                const patch = failurePatch!;
+                commitMasteryAndUnlock(current, target, false, false);
+                masteryOut = target.mastery ?? mastery;
+                masteryOut.phase = "remediation";
+                masteryOut.practicalPassed = false;
+                masteryOut.weakConceptIds = [...patch.failedConceptIds];
+                masteryOut.activePatchId = patch.id;
+                masteryOut.updatedAt = nowIso();
+                delete masteryOut.closedBookExamId;
+                current.patches = [...(current.patches ?? []), patch];
+                resultPatch = patch;
+              }
+            } else {
+              const outcome = commitMasteryAndUnlock(
+                current,
+                target,
+                passed,
+                false,
               );
-              for (const item of current.nodes) {
-                if (
-                  item.status === "locked" &&
-                  item.prerequisites.every((prerequisite) =>
-                    mastered.has(prerequisite),
-                  )
-                ) {
-                  item.status = "learning";
-                  unlocked ??= item.id;
+              unlocked = outcome.unlocked;
+              if (target.mastery) {
+                masteryOut = target.mastery;
+                delete masteryOut.closedBookExamId;
+                if (!passed && masteryOut.phase === "exam_active")
+                  masteryOut.phase = "exam_ready";
+                if (!passed) masteryOut.updatedAt = nowIso();
+                if (passed && masteryOut.activePatchId) {
+                  const patchToResolve = (current.patches ?? []).find(
+                    (item) =>
+                      item.id === masteryOut!.activePatchId &&
+                      item.nodeId === nodeId,
+                  );
+                  if (patchToResolve) {
+                    patchToResolve.status = "resolved";
+                    patchToResolve.resolvedAt = nowIso();
+                    delete masteryOut.activePatchId;
+                    resultPatch = patchToResolve;
+                  }
                 }
               }
             }
@@ -3187,17 +3458,50 @@ ${TUTOR_ACTION_PROMPT}`;
               ...attempt,
               unlocked,
               nodeStatus: target.status,
+              ...(masteryOut ? { mastery: masteryOut } : {}),
+              ...(resultPatch ? { patch: resultPatch } : {}),
             } satisfies Omit<ExamSubmitResult, "project">;
           },
         );
         // 考卷交卷后强制触发一次 Hermes 后台侧写，同步考场薄弱点与认知建议
         this.profiler?.scheduleDistill(accountId, dossierId, { force: true });
+        const view = this.view(applied.project);
         return {
-          result: { ...applied.result, project: this.view(applied.project) },
-          project: this.view(applied.project),
+          result: { ...applied.result, project: view },
+          project: view,
+          ...(applied.result.mastery
+            ? { mastery: applied.result.mastery }
+            : {}),
+          ...(applied.result.patch ? { patch: applied.result.patch } : {}),
         };
       },
     );
+  }
+
+  /** 退出闭卷考核状态：恢复 exam_ready 并清空 closedBookExamId。 */
+  async abandonExam(
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+  ): Promise<{ mastery: MasteryState | null; project: CurriculumPublicView }> {
+    const applied = await this.store.mutateWithResult(
+      accountId,
+      dossierId,
+      (current) => {
+        const target = findNode(current, nodeId);
+        if (!target.mastery)
+          return { mastery: null as MasteryState | null };
+        const mastery = ensureNodeMastery(target);
+        mastery.phase = "exam_ready";
+        delete mastery.closedBookExamId;
+        mastery.updatedAt = nowIso();
+        return { mastery };
+      },
+    );
+    return {
+      mastery: applied.result.mastery,
+      project: this.view(applied.project),
+    };
   }
 
   /** 导入/前台只读辅助：按节点取公开试卷。 */

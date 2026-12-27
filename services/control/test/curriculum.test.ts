@@ -1880,6 +1880,12 @@ describe("认知画像与 v1.0 兼容", () => {
       expect(tutorCall.system).toContain("同余");
       expect(tutorCall.system).toContain("白板绘制阶段");
 
+      // 本条只验证认知画像约束是否进入命题/伴学等 prompt；buildMap 新建的 v2 节点
+      // 默认是 dual_gate，这里按旧版 legacy 口径直接调用命题以隔离双门流程。
+      await localStore.mutate(A, localId, (current) => {
+        const u1 = current.nodes.find((item) => item.id === "U1");
+        if (u1?.mastery) u1.mastery.policy = "legacy";
+      });
       const examResult = await localLearning.generateExam(A, localId, "U1");
       expect(examResult.exam.questions).toHaveLength(3);
       const examCall = findCall("独立验收考官");

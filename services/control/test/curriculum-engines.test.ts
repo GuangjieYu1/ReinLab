@@ -24,7 +24,9 @@ import {
 import { fetchSafePublicUrl } from "../src/curriculum/materials-intake";
 import { buildDiscoveryContract } from "../src/curriculum/swarm";
 import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
-import { createCurriculumStore } from "../src/curriculum/store";
+import { createCurriculumStore, toPublicView } from "../src/curriculum/store";
+import { answerTeachBack, startTeachBack } from "../src/curriculum/mastery";
+import { completeRemediationPatch } from "../src/curriculum/remediation";
 import {
   buildDrawioXml,
   extractStreamingWhiteboard,
@@ -1603,7 +1605,616 @@ describe("teaching director", () => {
       expect(mapped.project.nodes[1].kind).toBe("prerequisite");
       expect(mapped.project.nodes[2].kind).toBe("core");
       expect(mapped.project.nodes[2].originalMaterialIds?.length).toBeGreaterThanOrEqual(1);
+      expect(
+        mapped.project.nodes.every(
+          (node) =>
+            node.mastery?.policy === "dual_gate" &&
+            node.mastery.phase === "learning" &&
+            node.mastery.teachbackPassed === false,
+        ),
+      ).toBe(true);
       expect(llmCalls).toBeGreaterThan(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Batch 4 双门费曼复述、闭卷隔离与定向复考", () => {
+  const okResult = (content: unknown) => ({
+    content,
+    model: "test-model",
+    provider: "test",
+    usage: "unknown" as const,
+  });
+
+  async function seedMasteryProject(
+    dir: string,
+    opts: { teachbackPassed?: boolean } = {},
+  ): Promise<{
+    store: ReturnType<typeof createCurriculumStore>;
+    project: CurriculumProject;
+  }> {
+    const store = createCurriculumStore(dir);
+    const project = createInitialProject(DOSSIER_ID, "证明写作与数论");
+    project.materials = [
+      {
+        id: "M01",
+        type: "textbook",
+        title: "Book of Proof",
+        source: "Richard Hammack",
+        url: "https://example.com/book-of-proof.pdf",
+        needsUpload: false,
+        status: "kept",
+        reason: "主教材",
+        excerpt:
+          "Chapter 2 Logic. ∀ε∃N 与 ∃N∀ε 不等价；否定含量词命题要翻转量词。",
+      },
+    ];
+    project.tutor = {
+      U1: [
+        {
+          role: "assistant",
+          content: "伴学原文：量词顺序决定依赖关系。",
+          at: "2026-12-13T00:00:00Z",
+        },
+      ],
+    };
+    project.tutorThreads = {
+      U1: [
+        {
+          id: "th1",
+          title: "量词伴学",
+          createdAt: "2026-12-13T00:00:00Z",
+          updatedAt: "2026-12-13T00:00:00Z",
+          turns: [
+            {
+              role: "assistant",
+              content: "伴学原文：量词顺序决定依赖关系。",
+              at: "2026-12-13T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    };
+    project.nodes = [
+      {
+        id: "U1",
+        title: "证明写作与逻辑量词",
+        summary: "掌握命题、全称与存在量词的顺序及否定。",
+        prerequisites: [],
+        boundMaterials: ["M01"],
+        materialScopes: { M01: "Chapter 2 Logic" },
+        objectives: [
+          "辨别 ∀ε∃N 与 ∃N∀ε 的本质差异",
+          "写出含量词命题的准确否定",
+        ],
+        status: "learning",
+        lessonPlan: { at: "2026-12-13T00:00:00Z" },
+        masteredAt: null,
+        conceptIds: ["quantifier_order"],
+        lessons: [
+          {
+            no: "01",
+            title: "命题、量词顺序与否定",
+            points: ["命题定义", "量词交换为何不等价", "量词否定法则"],
+            anchor: "[M01] Chapter 2 Logic",
+            requirement: "讲透量词顺序差异与机械否定",
+            gen: { status: "succeeded" },
+            classroom: {
+              id: "c1",
+              stage: "stage-1",
+              scenes: [{ title: "课堂讲稿机密" }],
+              fetchedAt: "2026-12-13T00:00:00Z",
+              url: "http://localhost/classroom/1",
+            },
+            progress: { page: 1, seen: [0] },
+            conceptIds: ["quantifier_order"],
+          },
+        ],
+        mastery: {
+          policy: "dual_gate",
+          phase: opts.teachbackPassed ? "exam_ready" : "learning",
+          teachbackPassed: opts.teachbackPassed === true,
+          practicalPassed: false,
+          weakConceptIds: [],
+        },
+      },
+      {
+        id: "U2",
+        title: "数论与同余",
+        summary: "后续单元",
+        prerequisites: ["U1"],
+        boundMaterials: ["M01"],
+        materialScopes: { M01: "Chapter 3" },
+        objectives: ["能够解释同余"],
+        status: "locked",
+        lessons: [],
+        lessonPlan: null,
+        masteredAt: null,
+        mastery: {
+          policy: "dual_gate",
+          phase: "learning",
+          teachbackPassed: false,
+          practicalPassed: false,
+          weakConceptIds: [],
+        },
+      },
+    ];
+    await store.write(ACCOUNT_ID, DOSSIER_ID, project);
+    return { store, project };
+  }
+
+  it("dual_gate 节点未过费曼复述直接 generateExam 返回 409 TEACHBACK_REQUIRED", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-batch4-gate-"));
+    try {
+      const { store } = await seedMasteryProject(dir);
+      let modelCalls = 0;
+      const models = {
+        callLLM: async () => {
+          modelCalls += 1;
+          return okResult({});
+        },
+      } as unknown as ModelService;
+      const learning = createCurriculumLearning({ store, models });
+      await expect(
+        learning.generateExam(ACCOUNT_ID, DOSSIER_ID, "U1"),
+      ).rejects.toMatchObject({
+        code: "TEACHBACK_REQUIRED",
+        status: 409,
+        message: "请先通过第一关「费曼复述」再开启闭卷实战考核。",
+      });
+      expect(modelCalls).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("费曼复述隐藏迷思不外泄，答错自动回炉补丁，补洞后复述正确通过第一关", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-batch4-teachback-"));
+    try {
+      const { store } = await seedMasteryProject(dir);
+      let stage: "wrong" | "fixed" = "wrong";
+      const models = {
+        callLLM: async (
+          _acc: string,
+          req: {
+            purpose?: string;
+            messages?: Array<{ content?: string }>;
+          },
+        ) => {
+          const purpose = String(req.purpose ?? "");
+          if (purpose === "teachback-start") {
+            return okResult({
+              menteeName: "小惑",
+              hiddenMisconception: "以为 ∀ε∃N 和 ∃N∀ε 可以随意交换",
+              openingQuestion: "为什么量词顺序换了，意思就完全不一样了？",
+              conceptIds: ["quantifier_order"],
+            });
+          }
+          if (purpose === "teachback-turn") {
+            const user = String(req.messages?.[0]?.content ?? "");
+            const round = Number(user.match(/当前是第 (\d+) 轮/)?.[1] ?? 1);
+            if (round === 1) {
+              return okResult({
+                question: "你能举个具体例子，说明谁依赖谁吗？",
+                rubric: null,
+              });
+            }
+            if (stage === "wrong") {
+              return okResult({
+                rubric: {
+                  coreCorrectness: 22,
+                  ownWordsExample: 10,
+                  misconceptionFix: 5,
+                  boundaryTransfer: 5,
+                  criticalMisconception: true,
+                  feedback: "仍把量词顺序当成可以随意交换。",
+                  weakPoints: ["量词顺序依赖关系", "错误交换 ∀ε∃N"],
+                },
+              });
+            }
+            return okResult({
+              rubric: {
+                coreCorrectness: 36,
+                ownWordsExample: 18,
+                misconceptionFix: 22,
+                boundaryTransfer: 14,
+                criticalMisconception: false,
+                feedback: "能用自己的话讲清依赖关系与反例。",
+                weakPoints: [],
+              },
+            });
+          }
+          if (purpose === "remediation-patch") {
+            return okResult({
+              explanation: "量词顺序决定 N 是否允许依赖 ε。",
+              example: "取 ε=0.1，∀ε∃N 里的 N 可以依赖 ε。",
+              exercise: "用自己的话说明 ∀ε∃N 与 ∃N∀ε 的差别。",
+              lessonNos: ["01"],
+              materialIds: ["M01"],
+            });
+          }
+          if (purpose === "remediation-grade") {
+            return okResult({ passed: true, feedback: "补洞微练已讲清依赖关系。" });
+          }
+          return okResult({});
+        },
+      } as unknown as ModelService;
+
+      const started = await startTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+      });
+      expect(started.session.menteeName).toBe("小惑");
+      expect("hiddenMisconception" in started.session).toBe(false);
+      expect("hiddenMisconception" in started.project.teachbacks.U1).toBe(false);
+      expect(started.project.teachbacks.U1.rounds[0]?.content ?? "").toBeTruthy();
+      expect(started.mastery.policy).toBe("dual_gate");
+      expect(started.mastery.phase).toBe("teachback");
+      expect(started.mastery.teachbackPassed).toBe(false);
+      const rawStarted = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawStarted.teachbacks?.U1.hiddenMisconception).toContain("∀ε∃N");
+
+      const turn1 = await answerTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        sessionId: started.session.id,
+        answer: "我觉得 ∀ε∃N 和 ∃N∀ε 应该差不多，只是写法不同。",
+      });
+      expect(turn1.question).toBeTruthy();
+      expect(turn1.session.status).toBe("active");
+      expect(turn1.verdict).toBeUndefined();
+
+      const turn2 = await answerTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        sessionId: started.session.id,
+        answer: "反正量词顺序可以随便换吧，我不太确定。",
+      });
+      expect(turn2.verdict?.total).toBe(42);
+      expect(turn2.verdict?.passed).toBe(false);
+      expect(turn2.verdict?.criticalMisconception).toBe(true);
+      expect(turn2.session.status).toBe("failed");
+      expect(turn2.patch?.source).toBe("teachback");
+      expect(turn2.patch?.status).toBe("ready");
+      expect(turn2.mastery.phase).toBe("remediation");
+      expect(turn2.mastery.activePatchId).toBe(turn2.patch!.id);
+      expect(turn2.mastery.weakConceptIds).toContain("量词顺序依赖关系");
+      const patchId = turn2.patch!.id;
+      expect(turn2.project.patches?.some((patch) => patch.id === patchId)).toBe(true);
+
+      const repaired = await completeRemediationPatch({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        patchId,
+        answer:
+          "∀ε>0 存在 N 依赖 ε 的取值；而 ∃N∀ε 要求同一个 N 同时应付所有 ε，二者完全不同，我要用依赖关系举例说明。",
+      });
+      expect(repaired.passed).toBe(true);
+      expect(repaired.retestReady).toBe(true);
+      expect(repaired.patch.status).toBe("retest_ready");
+      expect(repaired.mastery.phase).toBe("teachback");
+
+      stage = "fixed";
+      const restarted = await startTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        patchId,
+      });
+      expect(restarted.mastery.phase).toBe("teachback");
+      expect(restarted.mastery.weakConceptIds).toContain("量词顺序依赖关系");
+      const good1 = await answerTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        sessionId: restarted.session.id,
+        answer: "我先举一个具体例子：ε 不同时，选择的 N 可以跟着变。",
+      });
+      expect(good1.question).toBeTruthy();
+      expect(good1.session.status).toBe("active");
+
+      const good2 = await answerTeachBack({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        sessionId: restarted.session.id,
+        answer:
+          "∀ε∃N 表示每一个 ε 都能挑一个可能依赖 ε 的 N；∃N∀ε 表示存在一个固定 N 对所有 ε 都成立，后者强得多，所以不能交换，取 ε=0.1 就能看出依赖差别。",
+      });
+      expect(good2.verdict?.total).toBe(90);
+      expect(good2.verdict?.passed).toBe(true);
+      expect(good2.session.status).toBe("passed");
+      expect(good2.mastery.teachbackPassed).toBe(true);
+      expect(good2.mastery.phase).toBe("exam_ready");
+      expect(good2.patch?.status).toBe("resolved");
+      const rawFinal = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawFinal.nodes[0].mastery?.teachbackPassed).toBe(true);
+      expect(rawFinal.nodes[0].mastery?.phase).toBe("exam_ready");
+      expect(rawFinal.patches?.find((patch) => patch.id === patchId)?.status).toBe(
+        "resolved",
+      );
+      const publicFinal = toPublicView(rawFinal);
+      expect("hiddenMisconception" in publicFinal.teachbacks.U1).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("闭卷实战隔离：exam_active 返回最小投影且 abandonExam 可安全退出", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-batch4-closed-"));
+    try {
+      const { store } = await seedMasteryProject(dir, { teachbackPassed: true });
+      const models = {
+        callLLM: async (_acc: string, req: { purpose?: string }) => {
+          if (String(req.purpose ?? "").startsWith("exam-generate")) {
+            return okResult({
+              calibrationNote: "测试校准",
+              questions: [1, 2, 3].map((index) => ({
+                id: `Q${index}`,
+                archetype: ["human_benchmark", "concept_probe", "applied_synthesis"][
+                  index - 1
+                ],
+                sourceOrigin: "测试",
+                difficultyTag: "L2",
+                prompt: `闭卷题 ${index}`,
+                objectiveRefs: [1],
+                materialRefs: ["M01"],
+                rubric: [{ criterion: "要点", points: 10 }],
+                referenceAnswer: "参考答案",
+              })),
+            });
+          }
+          return okResult({});
+        },
+      } as unknown as ModelService;
+      const learning = createCurriculumLearning({ store, models });
+      const generated = await learning.generateExam(ACCOUNT_ID, DOSSIER_ID, "U1");
+      expect(generated.exam.questions).toHaveLength(3);
+      const raw = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(raw.nodes[0].mastery?.phase).toBe("exam_active");
+      expect(raw.nodes[0].mastery?.closedBookExamId).toBe(generated.exam.id);
+
+      const view = toPublicView(raw);
+      expect(view.closedBookNodeId).toBe("U1");
+      expect(view.materials[0]?.excerptPreview).toBe("");
+      expect(view.tutor).toEqual({});
+      expect(view.tutorThreads).toEqual({});
+      expect(view.nodes[0]?.lessons[0]?.classroom).toBeNull();
+      // 源档案不被投影破坏，退出闭卷后恢复公开可读。
+      expect(raw.nodes[0].lessons[0]?.classroom).not.toBeNull();
+
+      const abandoned = await learning.abandonExam(ACCOUNT_ID, DOSSIER_ID, "U1");
+      expect(abandoned.mastery?.phase).toBe("exam_ready");
+      expect(abandoned.mastery?.closedBookExamId).toBeUndefined();
+      expect(abandoned.project.closedBookNodeId).toBeNull();
+      expect(abandoned.project.materials[0]?.excerptPreview.length).toBeGreaterThan(0);
+      expect(abandoned.project.tutor.U1?.length).toBeGreaterThan(0);
+      expect(abandoned.project.nodes[0]?.lessons[0]?.classroom).not.toBeNull();
+      const rawAfter = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawAfter.nodes[0].mastery?.phase).toBe("exam_ready");
+      expect(rawAfter.nodes[0].mastery?.closedBookExamId).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("实战失败自动生成回炉补丁，补洞后定向复考按原权重合算并解锁后继", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-batch4-practical-"));
+    try {
+      const { store } = await seedMasteryProject(dir, { teachbackPassed: true });
+      let gradeAttempts = 0;
+      const models = {
+        callLLM: async (
+          _acc: string,
+          req: {
+            purpose?: string;
+            messages?: Array<{ content?: string }>;
+          },
+        ) => {
+          const purpose = String(req.purpose ?? "");
+          if (purpose === "remediation-patch") {
+            return okResult({
+              explanation: "量词否定要翻转量词并否定结论。",
+              example: "¬∀x P(x) 等价于 ∃x ¬P(x)。",
+              exercise: "写出否定命题并说明边界反例。",
+              lessonNos: ["01"],
+              materialIds: ["M01"],
+            });
+          }
+          if (purpose === "remediation-grade") {
+            return okResult({ passed: true, feedback: "补洞微练通过。" });
+          }
+          if (purpose.startsWith("exam-generate")) {
+            const user = String(req.messages?.[0]?.content ?? "");
+            const targeted = user.includes("【定向复考】");
+            const count = targeted ? 2 : 3;
+            return okResult({
+              calibrationNote: "测试校准",
+              questions: Array.from({ length: count }, (_, index) => ({
+                id: `Q${index + 1}`,
+                archetype: ["human_benchmark", "concept_probe", "applied_synthesis"][
+                  index % 3
+                ],
+                sourceOrigin: "测试",
+                difficultyTag: "L2",
+                prompt: `${targeted ? "定向新题" : "题目"} ${index + 1}`,
+                objectiveRefs: [1],
+                materialRefs: ["M01"],
+                rubric: [{ criterion: "要点", points: 10 }],
+                referenceAnswer: "参考答案",
+              })),
+            });
+          }
+          if (purpose.startsWith("exam-grade")) {
+            gradeAttempts += 1;
+            if (gradeAttempts === 1) {
+              return okResult({
+                results: [
+                  {
+                    id: "Q1",
+                    errorType: "mastered",
+                    criteria: [{ criterion: "要点", awarded: 10, max: 10, comment: "" }],
+                    comment: "好",
+                    nudge: "",
+                    weakPoints: [],
+                    prescription: "",
+                    review: "",
+                  },
+                  {
+                    id: "Q2",
+                    errorType: "mastered",
+                    criteria: [{ criterion: "要点", awarded: 10, max: 10, comment: "" }],
+                    comment: "好",
+                    nudge: "",
+                    weakPoints: [],
+                    prescription: "",
+                    review: "",
+                  },
+                  {
+                    id: "Q3",
+                    errorType: "concept_gap",
+                    criteria: [{ criterion: "要点", awarded: 0, max: 10, comment: "" }],
+                    comment: "未掌握",
+                    nudge: "看反例",
+                    weakPoints: ["量词边界反例"],
+                    prescription: "回看第 1 节量词否定",
+                    review: "重看",
+                  },
+                ],
+              });
+            }
+            return okResult({
+              results: [
+                {
+                  id: "Q1",
+                  errorType: "mastered",
+                  criteria: [{ criterion: "要点", awarded: 10, max: 10, comment: "" }],
+                  comment: "好",
+                  nudge: "",
+                  weakPoints: [],
+                  prescription: "",
+                  review: "",
+                },
+                {
+                  id: "Q2",
+                  errorType: "concept_gap",
+                  criteria: [{ criterion: "要点", awarded: 5, max: 10, comment: "" }],
+                  comment: "还差一点",
+                  nudge: "",
+                  weakPoints: ["定向薄弱点"],
+                  prescription: "",
+                  review: "",
+                },
+              ],
+            });
+          }
+          return okResult({});
+        },
+      } as unknown as ModelService;
+      const learning = createCurriculumLearning({ store, models });
+
+      const firstExam = await learning.generateExam(ACCOUNT_ID, DOSSIER_ID, "U1");
+      expect(firstExam.exam.questions).toHaveLength(3);
+      const failed = await learning.submitExam(ACCOUNT_ID, DOSSIER_ID, "U1", {
+        Q1: "答 1",
+        Q2: "答 2",
+        Q3: "答 3",
+      });
+      expect(failed.result.passed).toBe(false);
+      expect(failed.result.total).toBe(20);
+      expect(failed.result.max).toBe(30);
+      expect(failed.result.mastery?.phase).toBe("remediation");
+      expect(failed.patch?.source).toBe("practical");
+      expect(failed.patch?.status).toBe("ready");
+      expect(failed.patch?.failedConceptIds).toContain("量词边界反例");
+      expect(failed.result.mastery?.activePatchId).toBe(failed.patch!.id);
+      expect(
+        failed.project.patches?.some((patch) => patch.id === failed.patch!.id),
+      ).toBe(true);
+      const rawAfterFailure = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawAfterFailure.nodes[0].mastery?.closedBookExamId).toBeUndefined();
+      expect(
+        rawAfterFailure.nodes[0].mastery?.phase,
+      ).toBe("remediation");
+      expect(toPublicView(rawAfterFailure).closedBookNodeId).toBeNull();
+      const patchId = failed.patch!.id;
+
+      const repaired = await completeRemediationPatch({
+        store,
+        models,
+        accountId: ACCOUNT_ID,
+        dossierId: DOSSIER_ID,
+        nodeId: "U1",
+        patchId,
+        answer:
+          "我会先翻转量词再否定结论：¬∀x P(x) ⇔ ∃x ¬P(x)，并检查边界条件中量词顺序是否改变依赖关系。",
+      });
+      expect(repaired.passed).toBe(true);
+      expect(repaired.retestReady).toBe(true);
+      expect(repaired.patch.status).toBe("retest_ready");
+      expect(repaired.mastery.phase).toBe("exam_ready");
+      expect(repaired.mastery.activePatchId).toBe(patchId);
+
+      const retest = await learning.generateExam(
+        ACCOUNT_ID,
+        DOSSIER_ID,
+        "U1",
+        undefined,
+        { mode: "targeted", patchId },
+      );
+      expect(retest.exam.mode).toBe("targeted");
+      expect(retest.exam.questions).toHaveLength(2);
+      expect(retest.exam.questions.every((q) => q.prompt.includes("定向新题"))).toBe(true);
+      expect(retest.exam.preservedScore).toBe(20);
+      expect(retest.exam.preservedMax).toBe(20);
+      const rawRetest = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawRetest.exams.U1?.mode).toBe("targeted");
+      expect(rawRetest.exams.U1?.preservedScore).toBe(20);
+      expect(rawRetest.exams.U1?.preservedMax).toBe(20);
+      expect(rawRetest.nodes[0].mastery?.phase).toBe("exam_active");
+
+      const passed = await learning.submitExam(ACCOUNT_ID, DOSSIER_ID, "U1", {
+        Q1: "定向答 1",
+        Q2: "定向答 2",
+      });
+      expect(passed.result.passed).toBe(true);
+      expect(passed.result.total).toBe(35);
+      expect(passed.result.max).toBe(40);
+      expect(passed.result.ratio).toBeCloseTo(0.875, 3);
+      expect(passed.result.unlocked).toBe("U2");
+      expect(passed.result.nodeStatus).toBe("mastered");
+      expect(passed.result.mastery?.phase).toBe("mastered");
+      expect(passed.result.mastery?.practicalPassed).toBe(true);
+      expect(passed.patch?.status).toBe("resolved");
+      expect(passed.project.closedBookNodeId).toBeNull();
+      const rawFinal = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      expect(rawFinal.nodes[0].status).toBe("mastered");
+      expect(rawFinal.nodes[0].mastery?.phase).toBe("mastered");
+      expect(rawFinal.nodes[1].status).toBe("learning");
+      expect(rawFinal.nodes[0].mastery?.closedBookExamId).toBeUndefined();
+      expect(rawFinal.patches?.find((patch) => patch.id === patchId)?.status).toBe(
+        "resolved",
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

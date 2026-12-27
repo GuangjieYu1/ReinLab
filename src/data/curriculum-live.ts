@@ -123,6 +123,44 @@ export interface GapDiagnosisStateDto {
   updatedAt: string;
 }
 
+export type MasteryPolicy = 'legacy' | 'dual_gate';
+export type MasteryPhase =
+  | 'learning'
+  | 'teachback'
+  | 'exam_ready'
+  | 'exam_active'
+  | 'remediation'
+  | 'mastered';
+
+export interface MasteryStateDto {
+  policy: MasteryPolicy;
+  phase: MasteryPhase;
+  teachbackPassed: boolean;
+  practicalPassed: boolean;
+  weakConceptIds: string[];
+  activePatchId?: string;
+  closedBookExamId?: string;
+  updatedAt?: string;
+}
+
+export interface RemediationPatchDto {
+  id: string;
+  nodeId: string;
+  source: 'teachback' | 'practical';
+  failedConceptIds: string[];
+  errorTypes: string[];
+  lessonNos: string[];
+  explanation: string;
+  example: string;
+  exercise: string;
+  materialIds: string[];
+  status: 'awaiting_material' | 'ready' | 'studying' | 'retest_ready' | 'resolved';
+  lastAnswer?: string;
+  lastFeedback?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
 export interface TtsAudioResult {
   blob: Blob;
   url: string;

@@ -21,6 +21,11 @@ import {
   renderConsultMaterialsHtml,
   renderGapReportRowHtml,
 } from "./intake-materials";
+import {
+  activePatchForNode,
+  renderDualGateStepperHtml,
+  renderMasteryGateIfNeeded,
+} from "./mastery-panel";
 
 export interface TutorWhiteboardNode {
   id: string;
@@ -6368,7 +6373,14 @@ function openExam() {
   syncShellFlags();
   renderExam();
 }
-function closeExam() {
+async function closeExam() {
+  const p = S.project, n = curNode();
+  if (p && n && n.mastery?.phase === 'exam_active') {
+    try {
+      const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/exam/abandon`, {});
+      if (r?.project) S.project = r.project;
+    } catch { /* ignore */ }
+  }
   examTimerStop();
   S.examOpen = false;
   $('#curr-examroom')?.remove();
@@ -6519,6 +6531,24 @@ function renderExam() {
     </header>`;
 
   room.dataset.sealed = '0';
+  const masteryHandled = renderMasteryGateIfNeeded(room, p, n, telemetry(false), {
+    esc,
+    renderRichMd,
+    api,
+    toast,
+    onProjectUpdate: (proj) => { S.project = proj; renderExam(); },
+    onJumpLesson: (lessonNo) => {
+      void closeExam();
+      S.lessonNo = lessonNo;
+      S.lessonPage = 0;
+      renderV04();
+    },
+    onStartTargetedExam: (patchId) => { void examGenerate(p, n, { mode: 'targeted', patchId }); },
+    onStartFullExam: () => { void examGenerate(p, n, { mode: 'full', dualGate: true }); },
+    onCloseExam: () => { void closeExam(); },
+  });
+  if (masteryHandled) return;
+
   if (exam && !res && !examState.unsealed && !examState.busy) {
     examTimerStop();
     room.dataset.sealed = '1';
@@ -6580,14 +6610,18 @@ function renderExam() {
 
   if (!exam) {
     examTimerStop();
-    room.innerHTML = `${telemetry(false)}
+    const readyPatch = activePatchForNode(p, n.id);
+    const isTargeted = readyPatch?.status === 'retest_ready' && readyPatch.source === 'practical';
+    room.innerHTML = `${telemetry(false)}${renderDualGateStepperHtml(n)}
     <div class="curr-xd-start">
-      <div><small>EXAM DESK · ${esc(n.id)}</small><b>尚未生成考卷</b>
-      <p>独立考官将依据单元目标与绑定材料命制 3 道综合题（每题 10 分，附评分细则）。命题与判分都不读取伴学对话。</p>
-      <button class="curr-xd-primary" id="curr-exam-gen" ${examState.busy ? 'disabled' : ''}>${examState.busy ? '考官命题中…' : '请考官命题 →'}</button></div>
+      <div><small>EXAM DESK · ${esc(n.id)}</small><b>${isTargeted ? '准备开启定向闭卷复考' : '尚未生成考卷'}</b>
+      <p>${isTargeted ? '已保留你上次通过题目的成绩，考官将针对回炉补洞的薄弱点命制新情境复考题，工作台内严格闭卷。' : '独立考官将依据单元目标与绑定材料命制综合题（附评分细则）。命题与判分都不读取伴学对话，开考后将自动开启工作台闭卷隔离。'}</p>
+      <button class="curr-xd-primary" id="curr-exam-gen" ${examState.busy ? 'disabled' : ''}>${examState.busy ? '考官命题中…' : isTargeted ? '开启定向闭卷复考 →' : '请考官命题 →'}</button></div>
     </div>`;
     $('#curr-exam-close', room)?.addEventListener('click', closeExam);
-    $('#curr-exam-gen', room)?.addEventListener('click', () => examGenerate(p, n));
+    $('#curr-exam-gen', room)?.addEventListener('click', () =>
+      examGenerate(p, n, isTargeted ? { mode: 'targeted', patchId: readyPatch.id } : undefined),
+    );
     return;
   }
 
@@ -6858,17 +6892,18 @@ function examRoomRefClick(e) {
   openEvidence(b.dataset.mid);
 }
 
-async function examGenerate(p, n) {
+async function examGenerate(p, n, extra) {
   examState.busy = true;
   if (S.examOpen) renderExam();
   try {
     toast('考官命题中…');
-    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/exam/generate`);
+    const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/exam/generate`, extra || {});
     const oldId = examState.examId;
     S.project.exams = S.project.exams || {};
     S.project.exams[n.id] = r.exam;
+    if (r.project) S.project = r.project;
     if (oldId) examClearDraft(p, n, oldId);
-    examState = examFresh(p, n, r.exam, true);
+    examState = examFresh(S.project, n, r.exam, true);
   } catch (e) { toast(`命题失败：${e.message}`, 'error'); examState.busy = false; }
   if (S.examOpen) renderExam();
 }

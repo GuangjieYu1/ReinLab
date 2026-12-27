@@ -30,6 +30,12 @@ import type { GameService } from "../curriculum/game";
 import type { BackgroundProfiler } from "../curriculum/profiler";
 import { lensSpecOf } from "../curriculum/profiler";
 import type { CurriculumLearningService } from "../curriculum/learning";
+import {
+  answerTeachBack,
+  isClosedBookActive,
+  startTeachBack,
+} from "../curriculum/mastery";
+import { completeRemediationPatch } from "../curriculum/remediation";
 
 /** API 只依赖这些能力；测试可以注入更小的实现。 */
 export interface CurriculumMediaPort {
@@ -140,6 +146,12 @@ function lessonIndexOf(value: string): number {
   return index;
 }
 
+function recordOf(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 function findNode(project: CurriculumProject, nodeId: string): CurriculumNode {
   const node = project.nodes.find((item) => item.id === nodeId);
   if (!node) throw new ApiFailure("NODE_NOT_FOUND", 404, "单元节点不存在。");
@@ -212,6 +224,20 @@ export function registerCurriculumApi(
 
   const idempotency = (c: any): string | undefined =>
     c.req.header("Idempotency-Key");
+
+  /** 闭卷考核进行中拒绝伴学、教具与课件查阅，避免泄露讲稿/原材答案。 */
+  const assertNotClosedBook = async (
+    accountId: string,
+    dossierId: string,
+  ): Promise<void> => {
+    const project = await store.read(accountId, dossierId);
+    if (isClosedBookActive(project))
+      throw new ApiFailure(
+        "CLOSED_BOOK_ACTIVE",
+        403,
+        "闭卷考核进行中，已暂时屏蔽伴学、教具与课件查阅。",
+      );
+  };
 
   // ── 健康与模型 ────────────────────────────────────────────────────────
   app.get("/v1/curriculum/health", async (c) => {
@@ -556,6 +582,7 @@ export function registerCurriculumApi(
       const dossierId = uuid(c.req.param("id"));
       const index = lessonIndexOf(c.req.param("idx"));
       const project = await ownedProject(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const node = findNode(project, c.req.param("nodeId"));
       return c.json({ lesson: findLesson(node, index) });
     },
@@ -654,6 +681,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       return c.json(
         await learning.tutor(accountId, dossierId, c.req.param("nodeId"), {
@@ -670,6 +698,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       const nodeId = c.req.param("nodeId");
       const opId = body.opId ? body.opId : idempotency(c);
@@ -778,6 +807,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       return c.json(
         await anatomy.generate(accountId, dossierId, c.req.param("nodeId"), {
@@ -793,6 +823,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       const nodeId = c.req.param("nodeId");
       const encoder = new TextEncoder();
@@ -874,6 +905,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       return c.json(
         await game.generate(accountId, dossierId, c.req.param("nodeId"), {
@@ -887,6 +919,7 @@ export function registerCurriculumApi(
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      await assertNotClosedBook(accountId, dossierId);
       const body = await rawJson(c);
       const nodeId = c.req.param("nodeId");
       const encoder = new TextEncoder();
@@ -1006,17 +1039,117 @@ export function registerCurriculumApi(
   });
 
   app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/teachback/start",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = recordOf(await c.req.json().catch(() => ({})));
+      const patchId =
+        typeof body.patchId === "string" && body.patchId.trim()
+          ? body.patchId.trim().slice(0, 80)
+          : undefined;
+      return c.json(
+        await startTeachBack({
+          store,
+          models,
+          accountId,
+          dossierId,
+          nodeId: c.req.param("nodeId"),
+          ...(patchId ? { patchId } : {}),
+        }),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/teachback/answer",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+      const answer = typeof body.answer === "string" ? body.answer : "";
+      return c.json(
+        await answerTeachBack({
+          store,
+          models,
+          accountId,
+          dossierId,
+          nodeId: c.req.param("nodeId"),
+          sessionId,
+          answer,
+        }),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/patches/:patchId/complete",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      const answer = typeof body.answer === "string" ? body.answer : "";
+      return c.json(
+        await completeRemediationPatch({
+          store,
+          models,
+          accountId,
+          dossierId,
+          nodeId: c.req.param("nodeId"),
+          patchId: c.req.param("patchId"),
+          answer,
+        }),
+      );
+    },
+  );
+
+  app.post(
     "/v1/curriculum/dossiers/:id/nodes/:nodeId/exam/generate",
     async (c) => {
       const accountId = c.get("accountId");
       const dossierId = uuid(c.req.param("id"));
       await owned(accountId, dossierId);
+      const body = recordOf(await c.req.json().catch(() => ({})));
+      const mode =
+        body.mode === "targeted" || body.mode === "full"
+          ? body.mode
+          : undefined;
+      const patchId =
+        typeof body.patchId === "string" && body.patchId.trim()
+          ? body.patchId.trim().slice(0, 80)
+          : undefined;
+      const dualGate = body.dualGate === true;
       return c.json(
         await learning.generateExam(
           accountId,
           dossierId,
           c.req.param("nodeId"),
           idempotency(c),
+          {
+            ...(mode ? { mode } : {}),
+            ...(patchId ? { patchId } : {}),
+            ...(dualGate ? { dualGate } : {}),
+          },
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/exam/abandon",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      return c.json(
+        await learning.abandonExam(
+          accountId,
+          dossierId,
+          c.req.param("nodeId"),
         ),
       );
     },
