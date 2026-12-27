@@ -17,6 +17,7 @@ import {
   CURRICULUM_SCHEMA_VERSION,
   createInitialProject,
   ensureLearnerProfile,
+  isRecord,
   normalizeProject,
   nowIso,
   type CurriculumProject,
@@ -59,11 +60,32 @@ function within(root: string, target: string): boolean {
   return target === root || target.startsWith(root + path.sep);
 }
 
+export interface StoredSourceChunk {
+  chunkId: string;
+  index: number;
+  locator: string;
+  text: string;
+  chars: number;
+}
+
 export interface CurriculumStore {
   readonly kernelHome: string;
   curriculumPath: (accountId: string, dossierId: string) => string;
   transcriptPath: (accountId: string, dossierId: string) => string;
   ttsCachePath: (...parts: string[]) => string;
+  /** 原子写入材料分片全文：<root>/bundles/<account>/<dossier>/<source>/chunks.jsonl */
+  writeSourceChunks: (
+    accountId: string,
+    dossierId: string,
+    sourceId: string,
+    chunks: StoredSourceChunk[],
+  ) => Promise<void>;
+  /** 读取材料分片全文；文件不存在时返回空数组。 */
+  readSourceChunks: (
+    accountId: string,
+    dossierId: string,
+    sourceId: string,
+  ) => Promise<StoredSourceChunk[]>;
   read: (accountId: string, dossierId: string, subject?: string) => Promise<CurriculumProject>;
   exists: (accountId: string, dossierId: string) => Promise<boolean>;
   /** 同档串行读改写，返回落盘后的课程。 */
@@ -176,6 +198,7 @@ export function createCurriculumStore(kernelHome: string): CurriculumStore {
     );
 
   const curriculumRoot = path.join(kernelHome, "curriculum");
+  const bundlesRoot = path.join(curriculumRoot, "bundles");
   const transcriptRoot = path.join(kernelHome, "transcripts");
   const ttsRoot = path.join(curriculumRoot, "_tts-cache");
   const locks = new Map<string, Promise<void>>();
@@ -209,6 +232,26 @@ export function createCurriculumStore(kernelHome: string): CurriculumStore {
     const target = path.join(ttsRoot, ...safe);
     if (!within(ttsRoot, target))
       throw new ApiFailure("CURRICULUM_PATH_INVALID", 400, "TTS 缓存路径越界。");
+    return target;
+  };
+
+  const sourceChunksPath = (
+    accountId: string,
+    dossierId: string,
+    sourceId: string,
+  ): string => {
+    assertUuidSegment(accountId, "账户标识");
+    assertUuidSegment(dossierId);
+    const safeSourceId = assertSafePart(sourceId, "材料分片标识");
+    const target = path.join(
+      bundlesRoot,
+      accountId,
+      dossierId,
+      safeSourceId,
+      "chunks.jsonl",
+    );
+    if (!within(bundlesRoot, target))
+      throw new ApiFailure("CURRICULUM_PATH_INVALID", 400, "材料分片路径越界。");
     return target;
   };
 
@@ -272,6 +315,71 @@ export function createCurriculumStore(kernelHome: string): CurriculumStore {
       await rm(temporary, { force: true }).catch(() => {});
       throw error;
     });
+  };
+
+  const writeSourceChunks = async (
+    accountId: string,
+    dossierId: string,
+    sourceId: string,
+    chunks: StoredSourceChunk[],
+  ): Promise<void> => {
+    const file = sourceChunksPath(accountId, dossierId, sourceId);
+    const lines = (Array.isArray(chunks) ? chunks : [])
+      .filter((chunk) => chunk && typeof chunk.text === "string")
+      .map((chunk) =>
+        JSON.stringify({
+          chunkId: String(chunk.chunkId ?? ""),
+          index: Number.isFinite(Number(chunk.index)) ? Number(chunk.index) : 0,
+          locator: String(chunk.locator ?? ""),
+          text: chunk.text,
+          chars:
+            Number.isFinite(Number(chunk.chars)) && Number(chunk.chars) >= 0
+              ? Math.floor(Number(chunk.chars))
+              : chunk.text.length,
+        } satisfies StoredSourceChunk),
+      );
+    const body = lines.length ? `${lines.join("\n")}\n` : "";
+    await withLock(`chunks:${file}`, async () => {
+      await writeAtomic(file, body);
+    });
+  };
+
+  const readSourceChunks = async (
+    accountId: string,
+    dossierId: string,
+    sourceId: string,
+  ): Promise<StoredSourceChunk[]> => {
+    const file = sourceChunksPath(accountId, dossierId, sourceId);
+    const raw = await readFile(file, "utf8").catch((error: unknown) => {
+      if (isNodeError(error) && error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (raw === null) return [];
+    const chunks: StoredSourceChunk[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (!isRecord(parsed)) continue;
+        const chunkText = typeof parsed.text === "string" ? parsed.text : "";
+        if (!chunkText && !parsed.chunkId) continue;
+        chunks.push({
+          chunkId: String(parsed.chunkId ?? ""),
+          index: Number.isFinite(Number(parsed.index))
+            ? Math.max(0, Math.floor(Number(parsed.index)))
+            : chunks.length,
+          locator: String(parsed.locator ?? ""),
+          text: chunkText,
+          chars:
+            Number.isFinite(Number(parsed.chars)) && Number(parsed.chars) >= 0
+              ? Math.floor(Number(parsed.chars))
+              : chunkText.length,
+        });
+      } catch {
+        // 跳过损坏行，其余可读分片仍可恢复。
+      }
+    }
+    return chunks;
   };
 
   const writeUnlocked = async (
@@ -508,6 +616,8 @@ export function createCurriculumStore(kernelHome: string): CurriculumStore {
     curriculumPath,
     transcriptPath,
     ttsCachePath,
+    writeSourceChunks,
+    readSourceChunks,
     read,
     exists,
     mutate,

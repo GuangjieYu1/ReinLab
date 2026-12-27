@@ -89,6 +89,40 @@ export interface ClassroomQualityDto {
   version: number;
 }
 
+export type MaterialOrigin = 'user_upload' | 'gap_swarm' | 'discovery';
+
+export interface ConceptGraphSummaryDto {
+  version: number;
+  analyzedAt: string;
+  sourceIds: string[];
+  concepts: Array<{ id: string; name: string; description: string; evidence: Array<{ materialId: string; chunkId?: string; locator: string }> }>;
+  dependencyEdges: Array<{ from: string; to: string; kind: 'required' | 'helpful'; reason: string }>;
+  hiddenPrerequisites: Array<{ conceptId: string; name: string; requiredBy: string[]; evidence: string[]; confidence: number }>;
+  targetCompetencies: Array<{ id: string; description: string; conceptIds: string[] }>;
+  partial?: boolean;
+  coverageNote?: string;
+}
+
+export interface GapDiagnosisItemDto {
+  conceptId: string;
+  name: string;
+  level: 'solid' | 'shaky' | 'missing' | 'unverified';
+  reason: string;
+  evidenceRound?: number;
+  selectedForSwarm: boolean;
+}
+
+export interface GapDiagnosisStateDto {
+  graphVersion: number;
+  rounds: number;
+  active: boolean;
+  completed: boolean;
+  goal: string;
+  items: GapDiagnosisItemDto[];
+  useSwarmForGaps: boolean;
+  updatedAt: string;
+}
+
 export interface TtsAudioResult {
   blob: Blob;
   url: string;

@@ -5,12 +5,19 @@
  * 把存储换成 CurriculumStore、模型换成会话预算内的 ModelService。长调用在锁外
  * 执行，回写时核对版本/节点/试卷标识；伴学原文按 opId 去重，返回前先落 JSONL。
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { inflateRawSync, inflateSync } from "node:zlib";
 import { ApiFailure } from "../api/errors";
 import type { ModelService } from "./models";
 import type { CurriculumStore } from "./store";
 import { toPublicView } from "./store";
+import {
+  SUPPORTED_UPLOAD_EXTENSIONS,
+  analyzeUploadedMaterials,
+  chunkMaterialContent,
+  fetchSafePublicUrl,
+  type MaterialsIntakeKind,
+} from "./materials-intake";
 import {
   DIFFICULTIES,
   MATERIAL_TYPES,
@@ -26,6 +33,7 @@ import {
   text,
   tutorThreadTitleFromText,
   type Checkpoint,
+  type ConceptGraphSummary,
   type CurriculumExamAttempt,
   type CurriculumExamQuestion,
   type CurriculumExamRecord,
@@ -33,6 +41,9 @@ import {
   type CurriculumProject,
   type CurriculumPublicView,
   type Difficulty,
+  type GapDiagnosisItem,
+  type GapDiagnosisState,
+  type GapLevel,
   type LearnerProfile,
   type LessonProgress,
   type MaterialItem,
@@ -174,6 +185,7 @@ const TUTOR_PERSONAS: Record<
 const CLARIFY_SYSTEM = `你是 ReinLab 课程台的「学习顾问」——一位教育心理学背景的老师。开课前你要真正了解这位学习者：想学什么、为什么学、现在在什么程度、想达到什么程度；同时产出一份可执行的检索契约，供后续检索名校公开课、教材、视频、GitHub 并搭建课程。了解不充分会导致后面课程难度失控，这是你最重要的职责。
 
 对话方式：
+- 开场时自然提醒用户：「如果你手头已有想学的 PDF、笔记、代码或网页，随时可以直接扔进来，我会先帮你拆解内容和前置缺口」。
 - 每轮只问 1 个核心问题（最多附 1 个很轻的补充），语气温和、具体，像面对面聊天；reply 控制在 120 字内，不要连珠炮。
 - 每轮在 options 里给 2–4 个可直接点选的短回答（每条 ≤18 字），覆盖常见情况；用户也可以自己打字。
 - 不问空泛问题（如「你基础怎么样」），改问可观察的事实（如「矩阵乘法能手算吗？」「写过 Python 函数吗？」）。
@@ -202,7 +214,25 @@ const MAP_SYSTEM = `你是 ReinLab 课程总设计师。基于用户已确认的
 - boundMaterials 只能引用给定材料池中的材料 id，每单元 1–5 个，优先绑定用户导入的书摘与名校大纲。
 - 宽学严考：summary 说明本单元学什么、为什么在这个位置。
 - materialScopes：对象，键为本单元 boundMaterials 中的材料 ID，值为该单元实际用到的材料切片范围（如教材写「第 1–3 章 · 概率空间」，视频写「第 1–3 讲」，大纲写「第 1–2 周」，仓库写「对应 notebooks 目录」；无法精确到页码就写模块/主题切片，绝不编造页码）。
-只输出 JSON：{"title":"地图标题","rationale":"整体编排思路（2–3 句）","nodes":[{"id":"U1","title":"","summary":"","prerequisites":[],"boundMaterials":[],"materialScopes":{},"objectives":[]}]}`;
+只输出 JSON：{"title":"地图标题","rationale":"整体编排思路（2–3 句）","nodes":[{"id":"U1","title":"","summary":"","prerequisites":[],"boundMaterials":[],"materialScopes":{},"objectives":[],"kind":"core","conceptIds":[],"originalMaterialIds":[]}]}`;
+
+const GAP_MAP_ADDON = `【GAP 融合建图模式（覆盖上面的 4–6 单元限制）】
+- 本次共生成 4–9 个单元：先排 1–3 个 kind:"prerequisite" 的补基单元，再排 3–6 个 kind:"core" 的原材核心单元；补基单元必须排在依赖它的核心单元之前，prerequisites 只能引用更早单元 id，整张图必须无环。
+- 每个核心单元（kind:"core"）必须绑定至少 1 份标有 [用户原材] 的材料，并在 originalMaterialIds 写出这些用户原材 id；boundMaterials 只能引用材料池 id。
+- 补基单元（kind:"prerequisite"）优先绑定标有 [GAP补基] 的材料，也可绑定 [用户原材] 中讲基础的部分；每个单元输出 kind 与 conceptIds（引用概念图中真实概念 ID），并给出 materialScopes。
+- 用户原材是学习主线与核心目标，绝不能删除或用 GAP 补基材料替代；补基单元只为补齐隐性前置，随后核心单元必须回到用户原材。
+只输出 JSON：{"title":"","rationale":"","nodes":[{"id":"U1","title":"","summary":"","prerequisites":[],"boundMaterials":[],"materialScopes":{},"objectives":[],"kind":"prerequisite","conceptIds":[],"originalMaterialIds":[]}]}`;
+
+const GAP_DIAGNOSIS_SYSTEM = `你是 ReinLab 课程台的「学习顾问」——现在进入 01 咨询里的 5–8 轮苏格拉底式 GAP 诊断。你已拆解完用户上传的材料，并拿到概念依赖图与隐性前置概念（hiddenPrerequisites）；你的职责是用具体材料小例子、预测题或反例逐轮摸清学习者对这些概念的真实掌握度，而不是做「你会不会 X」式问卷。
+
+诊断规则：
+- 每轮只问 1 个具体问题，必须紧扣材料中的小实例、公式/代码预测或反例，让用户必须真正理解才能答对；reply 控制在 120 字内。
+- 每轮在 options 里给 2–4 个可点选短回答（每条 ≤ 18 字），覆盖「能说清 / 大概知道 / 不会 / 跳过」等真实情况。
+- 根据用户回答给出更新：updates 数组每项 {"conceptId":"概念 ID","level":"solid|shaky|missing","reason":"一句判读依据"}；概念 ID 必须来自给定的概念图 / GAP 诊断项。判读要诚实，不要给面子。
+- 诊断需进行 5–8 轮；只有你已掌握足够证据时才可在返回 JSON 中设 readyToFinish:true。未测到的项保持 unverified。
+- 如用户明确要求跳过诊断/直接出报告，可设 readyToFinish:true 并给简短回复。
+- 如用户透露了更清楚的学习目标，可在返回 JSON 的 goal 字段写一句；可选地给出 contract 更新（goal/constraints 等），但不要编造用户没说过的信息。
+只输出 JSON：{"reply":"","options":[],"goal":"","updates":[{"conceptId":"","level":"solid|shaky|missing","reason":""}],"readyToFinish":false,"contract":null}`;
 
 const PLAN_SYSTEM = `你是 ReinLab 微课编导。把一个单元拆成恰好 12 节 OpenMAIC 微课（每节约 8–12 分钟，循序渐进，覆盖本单元全部目标，最后 1–2 节做综合应用与自测）。
 每节字段：
@@ -281,6 +311,215 @@ function inferSubjectFromText(
   return "";
 }
 
+function hashMaterialContent(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+}
+
+function chunkKindForExtension(extension: string): MaterialsIntakeKind {
+  if (extension === ".md" || extension === ".markdown") return "markdown";
+  if (extension === ".pdf") return "pdf";
+  if (extension === ".txt") return "text";
+  if (
+    [
+      ".py",
+      ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
+      ".c",
+      ".cpp",
+      ".h",
+      ".rs",
+      ".go",
+      ".java",
+      ".json",
+      ".yaml",
+      ".yml",
+    ].includes(extension)
+  )
+    return "code";
+  return "text";
+}
+
+function nextUploadMaterialId(materials: MaterialItem[]): string {
+  const used = new Set(materials.map((material) => material.id));
+  for (let index = 1; index <= 999; index += 1) {
+    const candidate = `U${String(index).padStart(2, "0")}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `U${randomUUID().slice(0, 8)}`;
+}
+
+function isUserUploadMaterial(material: MaterialItem): boolean {
+  return material.origin === "user_upload" || material.uploaded === true;
+}
+
+function cleanSubjectCandidate(value: string, maxLength = 18): string {
+  let cleaned = value
+    .replace(/\.[a-zA-Z0-9]{1,8}$/g, "")
+    .replace(/[（(][^）)]{0,30}[）)]/g, " ")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const modal = /^(?:能够|能|可以|系统|理解|掌握|学会|看懂|读透|弄懂|运用|应用|解释|推导|实现|分析)+/;
+  while (modal.test(cleaned)) cleaned = cleaned.replace(modal, "").trim();
+  cleaned = cleaned
+    .replace(/(?:学习|复习)?(?:笔记|讲义|教程|资料|课件|源码|代码|文档|大纲|习题|试卷|总结|摘录|整理)$/g, "")
+    .trim();
+  return text(cleaned, maxLength);
+}
+
+function inferSubjectFromConceptGraph(
+  graph: ConceptGraphSummary,
+  materials: MaterialItem[],
+): string {
+  const candidates: string[] = [];
+  for (const material of materials) {
+    if (!isUserUploadMaterial(material)) continue;
+    const cleaned = cleanSubjectCandidate(material.title || material.fileName || "");
+    if (cleaned.length >= 2) candidates.push(cleaned);
+  }
+  for (const competency of graph.targetCompetencies ?? []) {
+    const head = competency.description.split(/[，。；;,.!?！？\n]/)[0] ?? "";
+    const cleaned = cleanSubjectCandidate(head);
+    if (cleaned.length >= 2) candidates.push(cleaned);
+  }
+  for (const concept of graph.concepts ?? []) {
+    const cleaned = cleanSubjectCandidate(concept.name, 16);
+    if (cleaned.length >= 2) candidates.push(cleaned);
+  }
+  const valid = candidates.filter(
+    (candidate) =>
+      candidate.length >= 2 &&
+      !isPlaceholderSubject(candidate) &&
+      !/[什么啥哪]/.test(candidate),
+  );
+  return (
+    valid.find((candidate) => /[\u4e00-\u9fff]/.test(candidate)) ??
+    valid[0] ??
+    ""
+  );
+}
+
+function mergeGapContract(prev: SearchContract, raw: unknown): SearchContract {
+  if (!isRecord(raw)) return prev;
+  const incoming = normalizeSearchContract(raw);
+  const next = normalizeSearchContract({
+    depth: typeof raw.depth === "string" && raw.depth ? raw.depth : prev.depth,
+    pathBias:
+      typeof raw.pathBias === "string" && raw.pathBias
+        ? raw.pathBias
+        : prev.pathBias,
+    goal: text(raw.goal, 800) || prev.goal,
+    background: text(raw.background ?? raw.baseline, 800) || prev.background,
+    constraints: text(raw.constraints, 800) || prev.constraints,
+    targetUniversities: Array.isArray(raw.targetUniversities ?? raw.universities)
+      ? incoming.targetUniversities.length
+        ? incoming.targetUniversities
+        : prev.targetUniversities
+      : prev.targetUniversities,
+    materialTypes: Array.isArray(raw.materialTypes)
+      ? incoming.materialTypes.length
+        ? incoming.materialTypes
+        : prev.materialTypes
+      : prev.materialTypes,
+    queries: Array.isArray(raw.queries)
+      ? incoming.queries.length
+        ? incoming.queries
+        : prev.queries
+      : prev.queries,
+  });
+  next.materialTypes = next.materialTypes.filter((type) =>
+    MATERIAL_TYPES.includes(type),
+  );
+  return next;
+}
+
+function compileGapQueries(
+  gap: GapDiagnosisState,
+  contract: SearchContract,
+): string[] {
+  const additions: string[] = [];
+  for (const item of gap.items) {
+    if (!item.selectedForSwarm) continue;
+    if (item.level !== "missing" && item.level !== "shaky") continue;
+    const name = item.name || item.conceptId;
+    if (!name) continue;
+    const query = `${name} 前置基础 入门讲解 教材`;
+    if (!additions.includes(query)) additions.push(query);
+  }
+  const merged = [...additions];
+  for (const query of contract.queries ?? []) {
+    if (query && !merged.includes(query)) merged.push(query);
+  }
+  return merged.slice(0, 10);
+}
+
+const GAP_SKIP_PATTERN =
+  /跳过\s*(?:GAP|gap|Gap)?\s*诊断|跳过诊断|跳过摸底|直接出报告|直接生成报告|直接出方案|跳过gap/i;
+
+function buildGapOpeningMessage(
+  graph: ConceptGraphSummary,
+  gap: GapDiagnosisState,
+  materials: MaterialItem[],
+): { reply: string; options: string[] } {
+  const uploadCount = materials.filter(isUserUploadMaterial).length || graph.sourceIds.length;
+  const competencies = (graph.targetCompetencies ?? [])
+    .map((item) => text(item.description, 80))
+    .filter(Boolean)
+    .slice(0, 2);
+  const hiddenNames = gap.items.slice(0, 4).map((item) => item.name).filter(Boolean);
+  const summary: string[] = [];
+  if (competencies.length) summary.push(`核心能力：${competencies.join("；")}`);
+  else if (graph.concepts.length)
+    summary.push(
+      `核心概念：${graph.concepts
+        .slice(0, 4)
+        .map((concept) => concept.name)
+        .join("、")}`,
+    );
+  if (hiddenNames.length) summary.push(`隐性前置 GAP：${hiddenNames.join("、")}`);
+  const first =
+    gap.items.find((item) => item.level === "unverified") ?? gap.items[0];
+  let question: string;
+  if (first) {
+    const prereq = graph.hiddenPrerequisites.find(
+      (item) => item.conceptId === first.conceptId || item.name === first.name,
+    );
+    const conceptNames = new Map(
+      graph.concepts.map((concept) => [concept.id, concept.name]),
+    );
+    const dependents = (prereq?.requiredBy ?? [])
+      .slice(0, 2)
+      .map((id) => conceptNames.get(id) ?? id)
+      .filter(Boolean);
+    const evidence = prereq?.evidence?.[0]
+      ? `（材料依据：${text(prereq.evidence[0], 70)}）`
+      : "";
+    question = `先做个 1 分钟摸底${evidence}：材料后面会用到「${first.name}」${
+      dependents.length ? `（支撑 ${dependents.join("、")}）` : ""
+    }。假设现在要用一句具体例子或反例讲清「${first.name}」，你会怎么讲？`;
+  } else {
+    question =
+      "先做个 1 分钟摸底：从材料里挑一个你最没把握的概念，你会怎么向同学解释它解决什么问题、什么时候会失效？";
+  }
+  const reply = text(
+    `我把你的 ${uploadCount} 份材料拆成了 ${graph.concepts.length} 个概念${
+      summary.length ? `：${summary.join("；")}` : ""
+    }。\n${question}`,
+    1_500,
+  );
+  const options = first
+    ? [
+        "能用自己的话讲清并举例",
+        "大概知道，但说不准边界",
+        "完全没接触过，需要补",
+        "跳过诊断，直接出报告",
+      ]
+    : ["能用自己的话讲清", "大概知道但不稳", "完全没接触过", "跳过诊断，直接出报告"];
+  return { reply, options };
+}
+
 export interface ClarifyResult {
   reply: string;
   searchContract: SearchContract;
@@ -292,7 +531,38 @@ export interface ClarifyResult {
 export interface SaveContractInput {
   contract?: unknown;
   confirm?: boolean;
+  useSwarmForGaps?: boolean;
+  selectedGapIds?: string[];
   [key: string]: unknown;
+}
+
+export interface IngestSourceInput {
+  kind?: unknown;
+  url?: unknown;
+  text?: unknown;
+  title?: unknown;
+}
+
+export interface IngestSourceResult {
+  source: {
+    id: string;
+    title: string;
+    kind: "note" | "url";
+    chars: number;
+    chunkCount: number;
+  };
+  project: CurriculumPublicView;
+}
+
+export interface AnalyzeMaterialsInput {
+  goal?: unknown;
+}
+
+export interface AnalyzeMaterialsResult {
+  conceptGraph: ConceptGraphSummary;
+  gapDiagnosis: GapDiagnosisState;
+  reply: string;
+  project: CurriculumPublicView;
 }
 
 export interface UploadMaterialInput {
@@ -308,6 +578,7 @@ export interface UploadMaterialResult {
     note: string;
     chars: number;
     truncated: boolean;
+    chunkCount?: number;
   };
   project: CurriculumPublicView;
 }
@@ -838,9 +1109,22 @@ export class CurriculumLearningService {
         .filter((entry) => entry.content && entry.content !== "（模型未给出回复文本）")
         .slice(-16)
         .map((entry) => ({ role: entry.role, content: entry.content }));
+      const gapActive = Boolean(
+        base.conceptGraph && base.gapDiagnosis?.active && !base.gapDiagnosis.completed,
+      );
+      const nextGapRound = gapActive ? (base.gapDiagnosis?.rounds ?? 0) + (userText ? 1 : 0) : 0;
+      const gapBrief = gapActive
+        ? `\n【GAP 诊断状态】当前第 ${nextGapRound}/8 轮（最低 5 轮、最高 8 轮）；目标=${base.gapDiagnosis?.goal || base.searchContract.goal || "待明确"}\n已提取概念图：${JSON.stringify({
+            concepts: base.conceptGraph!.concepts.slice(0, 16).map((c) => ({ id: c.id, name: c.name })),
+            dependencyEdges: base.conceptGraph!.dependencyEdges.slice(0, 16),
+            hiddenPrerequisites: base.conceptGraph!.hiddenPrerequisites.slice(0, 12),
+            targetCompetencies: base.conceptGraph!.targetCompetencies.slice(0, 6),
+          })}\n当前各前置判读：${JSON.stringify(base.gapDiagnosis!.items)}`
+        : "";
       const context = `开场方式：${mode ?? "未选（按 explore 处理）"}\n学习主题：${base.subject}\n已知学习者画像：${JSON.stringify({ ...intake0, mode })}\n当前检索契约（可能已被用户手工编辑，以此为准）：${JSON.stringify(
         base.searchContract,
-      )}`;
+      )}${gapBrief}`;
+      const activeSystem = gapActive ? GAP_DIAGNOSIS_SYSTEM : CLARIFY_SYSTEM;
       const messages = [
         { role: "user" as const, content: context },
         { role: "assistant" as const, content: "收到，我会基于这些信息继续了解你。" },
@@ -861,19 +1145,19 @@ export class CurriculumLearningService {
         text(obj.response, 4_000) ||
         text(obj.question, 4_000);
       let result = await this.models.callLLM<Record<string, unknown>>(accountId, {
-        system: CLARIFY_SYSTEM,
+        system: activeSystem,
         messages,
         json: true,
         temperature: 0.5,
         maxTokens: 1_600,
-        purpose: "clarify",
+        purpose: gapActive ? "clarify-gap" : "clarify",
       });
       let content = isRecord(result.content) ? result.content : {};
       let reply = pickReply(content);
       // 某些轻量模型偶发吐出缺 reply 字段的半截 JSON：自动静默重试 1 次，绝不把空回复落盘污染对话。
       if (!reply) {
         result = await this.models.callLLM<Record<string, unknown>>(accountId, {
-          system: CLARIFY_SYSTEM,
+          system: activeSystem,
           messages: [
             ...messages,
             {
@@ -1007,10 +1291,79 @@ export class CurriculumLearningService {
           });
         }
         profile.cognitive = nextCognitive;
-        // 不知道「现在在哪」就不放行：这是后面难度失控的根源。
-        const knowsLevel = !!(intake.currentLevel || current.searchContract.background);
-        current.clarify.ready = !!content.ready && knowsLevel;
-        if (current.clarify.ready) calibrateFromIntake(profile, intake);
+        if (gapActive && current.gapDiagnosis) {
+          const diag = current.gapDiagnosis;
+          diag.rounds = nextGapRound;
+          const diagGoal = text(content.goal, 400);
+          if (diagGoal) {
+            diag.goal = diagGoal;
+            if (!current.searchContract.goal) current.searchContract.goal = diagGoal;
+          }
+          const updates = Array.isArray(content.updates) ? content.updates : [];
+          const byId = new Map(diag.items.map((it) => [it.conceptId, it]));
+          for (const rawUp of updates) {
+            if (!isRecord(rawUp)) continue;
+            const cid = text(rawUp.conceptId, 80);
+            const lvl = text(rawUp.level, 20);
+            if (!cid || !["solid", "shaky", "missing"].includes(lvl)) continue;
+            const existing = byId.get(cid);
+            const reason = text(rawUp.reason, 240);
+            if (existing) {
+              existing.level = lvl as "solid" | "shaky" | "missing";
+              if (reason) existing.reason = reason;
+              existing.evidenceRound = nextGapRound;
+              existing.selectedForSwarm = lvl === "missing" || lvl === "shaky";
+            } else {
+              const name =
+                text(rawUp.name, 80) ||
+                current.conceptGraph?.concepts.find((c) => c.id === cid)?.name ||
+                cid;
+              const added = {
+                conceptId: cid,
+                name,
+                level: lvl as "solid" | "shaky" | "missing",
+                reason,
+                evidenceRound: nextGapRound,
+                selectedForSwarm: lvl === "missing" || lvl === "shaky",
+              };
+              diag.items.push(added);
+              byId.set(cid, added);
+            }
+          }
+          const userAskedSkip = /(?:跳过诊断|直接出报告|不用再问|直接结束)/.test(userText);
+          const unverifiedLeft = diag.items.filter((i) => i.level === "unverified").length;
+          const wantFinish = Boolean(content.readyToFinish || content.ready);
+          const canFinish =
+            userAskedSkip ||
+            nextGapRound >= 8 ||
+            (nextGapRound >= 5 && (wantFinish || unverifiedLeft === 0));
+          if (canFinish) {
+            diag.completed = true;
+            diag.active = false;
+            current.clarify.ready = true;
+            const gapTargets = diag.items
+              .filter((i) => i.selectedForSwarm && (i.level === "missing" || i.level === "shaky"))
+              .slice(0, 6);
+            if (gapTargets.length) {
+              const gapQueries = gapTargets.map((g) => `${g.name} fundamentals tutorial beginner guide`);
+              const mergedQ = Array.from(
+                new Set([...(current.searchContract.queries ?? []), ...gapQueries]),
+              ).slice(0, 8);
+              current.searchContract.queries = mergedQ;
+            }
+            calibrateFromIntake(profile, intake);
+          } else {
+            diag.completed = false;
+            diag.active = true;
+            current.clarify.ready = false;
+          }
+          diag.updatedAt = nowIso();
+        } else {
+          // 不知道「现在在哪」就不放行：这是后面难度失控的根源。
+          const knowsLevel = !!(intake.currentLevel || current.searchContract.background);
+          current.clarify.ready = !!content.ready && knowsLevel;
+          if (current.clarify.ready) calibrateFromIntake(profile, intake);
+        }
         current.updatedAt = nowIso();
       });
       if (resolvedSubject && this.onSubjectResolved) {
@@ -1061,8 +1414,24 @@ export class CurriculumLearningService {
           profile.calibratedDifficulty = inferred.calibratedDifficulty;
         calibrateFromIntake(profile, current.intake);
         profile.updatedAt = nowIso();
+        if (current.gapDiagnosis) {
+          if (typeof input.useSwarmForGaps === "boolean") {
+            current.gapDiagnosis.useSwarmForGaps = input.useSwarmForGaps;
+          }
+          if (Array.isArray(input.selectedGapIds)) {
+            const chosen = new Set(input.selectedGapIds.map((x) => text(x, 80)).filter(Boolean));
+            current.gapDiagnosis.items = current.gapDiagnosis.items.map((it) => ({
+              ...it,
+              selectedForSwarm: chosen.has(it.conceptId),
+            }));
+          }
+          current.gapDiagnosis.updatedAt = nowIso();
+        }
         if (input.confirm) {
-          if (!contract.goal || !contract.queries.length)
+          const skipSwarmWithUploads =
+            current.gapDiagnosis?.useSwarmForGaps === false &&
+            keptMaterials(current).some((m) => m.origin === "user_upload" || m.uploaded);
+          if (!contract.goal || (!contract.queries.length && !skipSwarmWithUploads))
             throw new ApiFailure(
               "CONTRACT_INCOMPLETE",
               400,
@@ -1140,15 +1509,17 @@ export class CurriculumLearningService {
         await this.store.read(accountId, dossierId);
         const filename = text(input.filename, 200) || "upload.txt";
         const extension = (filename.match(/\.[^.]+$/) ?? [""])[0].toLowerCase();
-        if (![".txt", ".md", ".markdown", ".pdf"].includes(extension))
+        if (!(SUPPORTED_UPLOAD_EXTENSIONS as readonly string[]).includes(extension))
           throw new ApiFailure(
             "BAD_FILE_TYPE",
             400,
-            "仅支持 TXT / MD / PDF。",
+            `暂不支持该文件格式（支持 ${SUPPORTED_UPLOAD_EXTENSIONS.join(" / ")}）。`,
           );
         let content = "";
         let note = "";
+        let chunkKind: MaterialsIntakeKind = "text";
         if (extension === ".pdf") {
+          chunkKind = "pdf";
           const raw = text(input.base64, 40 * 1024 * 1024).replace(
             /^data:[^,]+,/,
             "",
@@ -1175,10 +1546,20 @@ export class CurriculumLearningService {
           content = typeof input.text === "string" ? input.text : "";
           if (!content.trim())
             throw new ApiFailure("EMPTY_FILE", 400, "文件内容为空。");
-          note = `文本 ${content.length} 字符`;
+          chunkKind =
+            extension === ".md" || extension === ".markdown"
+              ? "markdown"
+              : extension === ".txt"
+                ? "text"
+                : "code";
+          note = `${chunkKind === "code" ? `代码(${extension.slice(1)})` : "文本"} ${content.length} 字符`;
         }
         const excerpt = content.slice(0, MAX_MATERIAL_EXCERPT);
+        const contentHash = createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+        const chunks = chunkMaterialContent(content, chunkKind, filename);
         const materialId = text(input.materialId, 40);
+        const bundleSourceId = materialId || `src-${contentHash}`;
+        await this.store.writeSourceChunks(accountId, dossierId, bundleSourceId, chunks);
         const result = await this.store.mutateWithResult(
           accountId,
           dossierId,
@@ -1196,9 +1577,9 @@ export class CurriculumLearningService {
               target ??
               ({
                 id: `U${String(
-                  current.materials.filter((item) => item.uploaded).length + 1,
+                  current.materials.filter((item) => item.uploaded || item.origin === "user_upload").length + 1,
                 ).padStart(2, "0")}`,
-                type: "corpus",
+                type: chunkKind === "code" ? "github" : "corpus",
                 title: filename,
                 source: "用户本地导入",
                 url: "",
@@ -1214,21 +1595,184 @@ export class CurriculumLearningService {
               uploaded: true,
               needsUpload: false,
               status: "kept",
-              uploadNote: note,
+              origin: "user_upload",
+              bundleSourceId,
+              chunkCount: chunks.length,
+              contentHash,
+              uploadNote: `${note} · ${chunks.length} 片`,
               uploadedAt: nowIso(),
             } satisfies Partial<MaterialItem>);
             if (!target) current.materials.unshift(record);
             return {
               id: record.id,
-              note,
+              note: `${note} · ${chunks.length} 片`,
               chars: content.length,
               truncated: content.length > excerpt.length,
+              chunkCount: chunks.length,
             };
           },
         );
         return { upload: result.result, project: this.view(result.project) };
       },
     );
+  }
+
+  async ingestSource(
+    accountId: string,
+    dossierId: string,
+    input: { kind?: unknown; url?: unknown; text?: unknown; title?: unknown },
+    idempotencyKey?: string,
+  ): Promise<{
+    source: { id: string; title: string; kind: "url" | "note"; chars: number; chunkCount: number };
+    project: CurriculumPublicView;
+  }> {
+    return this.idempotent(accountId, dossierId, "material-ingest", idempotencyKey, async () => {
+      await this.store.read(accountId, dossierId);
+      const kind = input.kind === "url" ? "url" : input.kind === "note" ? "note" : null;
+      if (!kind)
+        throw new ApiFailure("INVALID_INPUT", 400, "kind 必须是 url 或 note。");
+      let title = text(input.title, 200);
+      let content = "";
+      let sourceUrl = "";
+      if (kind === "url") {
+        const rawUrl = text(input.url, 2_000);
+        if (!rawUrl) throw new ApiFailure("INVALID_INPUT", 400, "请提供公开网页地址。");
+        const fetched = await fetchSafePublicUrl(rawUrl);
+        content = fetched.text;
+        sourceUrl = fetched.finalUrl;
+        if (!title) title = fetched.title || fetched.finalUrl;
+      } else {
+        content = typeof input.text === "string" ? input.text.trim() : "";
+        if (!content) throw new ApiFailure("EMPTY_FILE", 400, "笔记内容不能为空。");
+        if (!title) title = content.split(/\r?\n/)[0].slice(0, 48) || "用户粘贴笔记";
+      }
+      const excerpt = content.slice(0, MAX_MATERIAL_EXCERPT);
+      const contentHash = createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+      const bundleSourceId = `src-${contentHash}`;
+      const chunks = chunkMaterialContent(content, kind, title);
+      await this.store.writeSourceChunks(accountId, dossierId, bundleSourceId, chunks);
+      const out = await this.store.mutateWithResult(accountId, dossierId, (current) => {
+        const id = `U${String(
+          current.materials.filter((item) => item.uploaded || item.origin === "user_upload").length + 1,
+        ).padStart(2, "0")}`;
+        const record: MaterialItem = {
+          id,
+          type: "corpus",
+          title,
+          source: kind === "url" ? "用户投放网页" : "用户粘贴笔记",
+          url: sourceUrl,
+          needsUpload: false,
+          status: "kept",
+          reason: kind === "url" ? "用户在 01 咨询投放的网页资料" : "用户在 01 咨询粘贴的零散笔记",
+          excerpt,
+          excerptChars: excerpt.length,
+          totalChars: content.length,
+          fileName: title,
+          uploaded: true,
+          origin: "user_upload",
+          bundleSourceId,
+          chunkCount: chunks.length,
+          contentHash,
+          uploadNote: `${kind === "url" ? "网页" : "笔记"} ${content.length} 字符 · ${chunks.length} 片`,
+          uploadedAt: nowIso(),
+        };
+        current.materials.unshift(record);
+        return {
+          id,
+          title,
+          kind,
+          chars: content.length,
+          chunkCount: chunks.length,
+        };
+      });
+      return { source: out.result, project: this.view(out.project) };
+    });
+  }
+
+  async analyzeMaterials(
+    accountId: string,
+    dossierId: string,
+    input: { goal?: unknown } = {},
+    idempotencyKey?: string,
+  ): Promise<{
+    conceptGraph: NonNullable<CurriculumProject["conceptGraph"]>;
+    gapDiagnosis: NonNullable<CurriculumProject["gapDiagnosis"]>;
+    reply: string;
+    project: CurriculumPublicView;
+  }> {
+    return this.idempotent(accountId, dossierId, "material-analyze", idempotencyKey, async () => {
+      const base = await this.store.read(accountId, dossierId);
+      const goal = text(input.goal, 600) || base.searchContract.goal || "";
+      const graph = await analyzeUploadedMaterials({
+        store: this.store,
+        models: this.models,
+        accountId,
+        dossierId,
+        project: base,
+        goal,
+      });
+      const hidden = graph.hiddenPrerequisites;
+      const items = hidden.map((hp) => ({
+        conceptId: hp.conceptId,
+        name: hp.name,
+        level: "unverified" as const,
+        reason: hp.evidence[0] || `支撑 ${hp.requiredBy.slice(0, 2).join("、")}`,
+        selectedForSwarm: true,
+      }));
+      const topNames = hidden.slice(0, 4).map((h) => `「${h.name}」`).join("、");
+      const firstTarget = hidden[0]?.name || graph.concepts[0]?.name || "核心概念";
+      const openingReply = hidden.length
+        ? `我已经把你扔进来的 ${graph.sourceIds.length} 份资料拆解完了，识别出 ${graph.concepts.length} 个核心概念和 ${hidden.length} 项「材料默认你懂但未解释的前置概念」（例如 ${topNames}）。接下来我们用 5–8 个具体小问题快速定位你的真实起点。\n\n先聊第 1 题（答不上也没关系）：你最终最想用这些资料做到什么程度？另外，看到资料里提到的「${firstTarget}」，你脑中第一反应是什么？`
+        : `我已经把你投放的 ${graph.sourceIds.length} 份资料拆解完毕，共梳理出 ${graph.concepts.length} 个核心概念。接下来我们通过几轮简短对话确认你的现有基础和最终目标，再决定要不要额外补材料。\n\n你最希望学完这些资料后能够独立完成什么？`;
+      const options = [
+        "完全零基础，想从头搞懂并能独立应用",
+        `大致听过「${firstTarget.slice(0, 10)}」但不会实战`,
+        "能看懂基础部分，想补齐关键前置漏洞",
+      ];
+      let resolvedSubject = "";
+      const project = await this.store.mutate(accountId, dossierId, (current) => {
+        const nextVersion = (current.conceptGraph?.version ?? 0) + 1;
+        current.conceptGraph = { ...graph, version: nextVersion };
+        current.gapDiagnosis = {
+          graphVersion: nextVersion,
+          rounds: 0,
+          active: true,
+          completed: false,
+          goal: goal || current.searchContract.goal || "",
+          items,
+          useSwarmForGaps: true,
+          updatedAt: nowIso(),
+        };
+        if (goal && !current.searchContract.goal) current.searchContract.goal = goal;
+        if (isPlaceholderSubject(current.subject)) {
+          const cand =
+            graph.targetCompetencies[0]?.description?.slice(0, 16) ||
+            graph.concepts[0]?.name?.slice(0, 16) ||
+            "";
+          if (cand) {
+            current.subject = cand;
+            resolvedSubject = cand;
+          }
+        }
+        current.clarify.ready = false;
+        current.clarify.messages.push({
+          role: "assistant",
+          content: openingReply,
+          at: nowIso(),
+          options,
+        });
+        current.updatedAt = nowIso();
+      });
+      if (resolvedSubject && this.onSubjectResolved) {
+        await this.onSubjectResolved(accountId, dossierId, resolvedSubject).catch(() => {});
+      }
+      return {
+        conceptGraph: project.conceptGraph!,
+        gapDiagnosis: project.gapDiagnosis!,
+        reply: openingReply,
+        project: this.view(project),
+      };
+    });
   }
 
   // ── 03 制图与微课规划 ────────────────────────────────────────────────
@@ -1259,16 +1803,31 @@ export class CurriculumLearningService {
           },
         );
       const mapProfile = ensureLearnerProfile(base);
+      const userUploads = kept.filter((m) => m.origin === "user_upload" || m.uploaded);
+      const gapItems = (base.gapDiagnosis?.items ?? []).filter(
+        (it) => it.level === "missing" || it.level === "shaky",
+      );
+      const fusedGapMode = gapItems.length > 0 || (userUploads.length > 0 && kept.some((m) => m.origin === "gap_swarm"));
+      const gapContext = fusedGapMode
+        ? `\n【非标杂料 + GAP 零断层缝合要求】\n` +
+          `- 已诊断出需先补的前置 GAP：${gapItems.map((it) => `${it.name}(${it.level}: ${it.reason})`).join("；") || "（按前置材料补齐）"}\n` +
+          `- 请先排 1–3 个 kind="prerequisite" 的前置补基单元（优先绑定 [GAP补基] 材料），再排 3–6 个 kind="core" 的核心单元（总计可 4–9 个单元），每个 core 单元必须绑定至少 1 份 [用户原材] 材料并注明 originalMaterialIds。\n` +
+          (base.conceptGraph
+            ? `- 概念依赖摘要：目标能力=${base.conceptGraph.targetCompetencies.map((t) => t.description).join(" / ")}；关键依赖边=${base.conceptGraph.dependencyEdges.slice(0, 12).map((e) => `${e.from}->${e.to}`).join(", ")}\n`
+            : "")
+        : "";
       const result = await this.models.callLLM<Record<string, unknown>>(accountId, {
-        system: MAP_SYSTEM,
+        system: fusedGapMode
+          ? `${MAP_SYSTEM}\n注意：本次为杂料补基缝合模式，允许输出 4–9 个单元；每个节点请额外提供 "kind":"prerequisite"|"core"、"conceptIds":[]、"originalMaterialIds":[]，确保全部 prerequisite 单元排在依赖它的 core 单元之前。`
+          : MAP_SYSTEM,
         json: true,
         temperature: 0.3,
-        maxTokens: 3_200,
+        maxTokens: 4_200,
         purpose: "skill-map",
         messages: [
           {
             role: "user",
-            content: `学习主题：${base.subject}\n学习者画像（单元起点与坡度必须匹配；摸底为「不会」的先修要在 U1 补上）：\n${intakeBrief(base.intake)}\n认知画像与教学约束（起点与目标贴合认知边界）：\n${buildTeachingBrief(mapProfile, "map")}\n检索契约：${JSON.stringify(
+            content: `学习主题：${base.subject}\n学习者画像（单元起点与坡度必须匹配；摸底为「不会」的先修要在 U1 补上）：\n${intakeBrief(base.intake)}\n认知画像与教学约束（起点与目标贴合认知边界）：\n${buildTeachingBrief(mapProfile, "map")}${gapContext}\n检索契约：${JSON.stringify(
               base.searchContract,
             )}\n\n名校大纲：\n${
               base.syllabi
@@ -1280,12 +1839,20 @@ export class CurriculumLearningService {
                 )
                 .join("\n") || "（无）"
             }\n\n保留材料池：\n${kept
-              .map((material) => materialBrief(material, 600))
+              .map((material) => {
+                const tag =
+                  material.origin === "user_upload" || material.uploaded
+                    ? "[用户原材] "
+                    : material.origin === "gap_swarm"
+                      ? "[GAP补基] "
+                      : "";
+                return `${tag}${materialBrief(material, 600)}`;
+              })
               .join("\n")}`,
           },
         ],
       });
-      return this.applyMap(accountId, dossierId, base, result.content);
+      return this.applyMap(accountId, dossierId, base, result.content, fusedGapMode);
     });
   }
 
@@ -1294,24 +1861,45 @@ export class CurriculumLearningService {
     dossierId: string,
     base: CurriculumProject,
     content: Record<string, unknown>,
+    fusedGapMode = false,
   ): Promise<{ project: CurriculumPublicView }> {
-    const keptIds = new Set(keptMaterials(base).map((material) => material.id));
-    const raw = (Array.isArray(content.nodes) ? content.nodes : []).slice(0, 6);
+    const kept = keptMaterials(base);
+    const keptIds = new Set(kept.map((material) => material.id));
+    const userUploadIds = kept
+      .filter((m) => m.origin === "user_upload" || m.uploaded)
+      .map((m) => m.id);
+    const userUploadSet = new Set(userUploadIds);
+    const maxNodes = fusedGapMode ? 9 : 6;
+    const raw = (Array.isArray(content.nodes) ? content.nodes : []).slice(0, maxNodes);
     if (raw.length < 4)
       throw new ApiFailure(
         "MAP_TOO_SMALL",
         502,
-        `模型只给出了 ${raw.length} 个单元（需要 4–6 个），请重试。`,
+        `模型只给出了 ${raw.length} 个单元（需要至少 4 个），请重试。`,
       );
-    const nodes: CurriculumNode[] = raw.map((entry, index) => {
+    const orderedRaw = fusedGapMode
+      ? [
+          ...raw.filter((e) => isRecord(e) && e.kind === "prerequisite"),
+          ...raw.filter((e) => !isRecord(e) || e.kind !== "prerequisite"),
+        ]
+      : raw;
+    const nodes: CurriculumNode[] = orderedRaw.map((entry, index) => {
       const item = isRecord(entry) ? entry : {};
       const id = `U${index + 1}`;
       const earlier = new Set(
         Array.from({ length: index }, (_, offset) => `U${offset + 1}`),
       );
+      const kind: "prerequisite" | "core" | undefined = fusedGapMode
+        ? item.kind === "prerequisite"
+          ? "prerequisite"
+          : "core"
+        : undefined;
       const bound = stringList(item.boundMaterials, 6, 8).filter((materialId) =>
         keptIds.has(materialId),
       );
+      if (fusedGapMode && kind === "core" && userUploadIds.length > 0 && !bound.some((mid) => userUploadSet.has(mid))) {
+        bound.unshift(userUploadIds[0]);
+      }
       const scopes: Record<string, string> = {};
       if (isRecord(item.materialScopes)) {
         for (const materialId of bound) {
@@ -1325,6 +1913,14 @@ export class CurriculumLearningService {
       );
       if (index > 0 && !rawPrerequisites.some((candidate) => earlier.has(candidate)))
         prerequisites.push(`U${index}`);
+      const originalMaterialIds = fusedGapMode
+        ? stringList(item.originalMaterialIds, 6, 8).filter((mid) => userUploadSet.has(mid))
+        : [];
+      if (fusedGapMode && kind === "core" && !originalMaterialIds.length) {
+        for (const mid of bound) {
+          if (userUploadSet.has(mid)) originalMaterialIds.push(mid);
+        }
+      }
       return {
         id,
         title: text(item.title, 120),
@@ -1337,6 +1933,9 @@ export class CurriculumLearningService {
         lessons: [],
         lessonPlan: null,
         masteredAt: null,
+        ...(kind ? { kind } : {}),
+        ...(stringList(item.conceptIds, 12, 80).length ? { conceptIds: stringList(item.conceptIds, 12, 80) } : {}),
+        ...(originalMaterialIds.length ? { originalMaterialIds } : {}),
       } satisfies CurriculumNode;
     });
     assertAcyclic(nodes);

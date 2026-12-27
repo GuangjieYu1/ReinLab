@@ -15,6 +15,12 @@ import type { ResumePoint } from "../../../dossier/adapter";
 import { applySlideBackground, renderSlideElement } from "./slide-renderer";
 import { parseSceneActionEntries } from "./scene-actions";
 import { mountInteractiveBridge, prepareInteractiveHtml, type InteractiveBridgeHandle } from "./interactive-bridge";
+import {
+  bindConsultMaterials,
+  bindGapReportRow,
+  renderConsultMaterialsHtml,
+  renderGapReportRowHtml,
+} from "./intake-materials";
 
 export interface TutorWhiteboardNode {
   id: string;
@@ -860,6 +866,7 @@ function renderV01() {
       <div class="curr-bp-scroll" id="curr-bp-scroll">
         ${intakeRowHtml(p)}
         ${cognitiveRowHtml(p)}
+        ${renderGapReportRowHtml(p, esc)}
         ${dosRow('goal', 'SEC-01', '学习目标', 'OBJ', `<textarea id="bp-goal" class="curr-dos-ruled" rows="3" spellcheck="false">${esc(c.goal || '')}</textarea>`)}
         ${dosAnnot('VERIFICATION ROUTING', 'SWARM-CORE', 4)}
         ${dosRow('baseline', 'SEC-02', '现有基础', 'BASE', `<textarea id="bp-baseline" class="curr-dos-ruled" rows="2" spellcheck="false">${esc(c.baseline || '')}</textarea>`)}
@@ -883,12 +890,13 @@ function renderV01() {
                <button class="curr-bp-save" id="bp-save">保存编辑</button>
                <span class="curr-bp-dirty" id="bp-dirty" hidden><i></i>有未保存编辑</span>
              </div>
-             <button class="curr-bp-confirm curr-sign-btn" id="bp-confirm" ${p.clarify?.ready ? '' : 'disabled'} title="${p.clarify?.ready ? '签发契约并派出群研' : '继续澄清，待模型判定目标/基础/约束都明确后可签发'}">
-               <span class="curr-sign-seal">印</span><b>签发立项 · 派出群研</b><small>${p.clarify?.ready ? 'SIGN &amp; DISPATCH' : '待澄清完备'}</small>
+             <button class="curr-bp-confirm curr-sign-btn" id="bp-confirm" ${p.clarify?.ready ? '' : 'disabled'} title="${p.clarify?.ready ? '签发立项' : '继续澄清，待模型判定目标/基础/约束都明确后可签发'}">
+               <span class="curr-sign-seal">印</span><b>${p.gapDiagnosis && p.gapDiagnosis.useSwarmForGaps === false ? '确认立项 · 直接用原材建图' : p.gapDiagnosis?.completed ? '签发立项 · 派出 GAP 群研' : '签发立项 · 派出群研'}</b><small>${p.clarify?.ready ? 'SIGN &amp; DISPATCH' : '待澄清完备'}</small>
              </button>`}
       </div>
     </div>
     <div class="curr-chat-wrap">
+      ${renderConsultMaterialsHtml(p, !!S.mbarOpen, esc)}
       <div class="curr-chat-scroll" id="curr-chat-scroll">
         ${msgs.length === 0 ? intakeEntryHtml() : ''}
         ${msgs.map((m, mi) => `
@@ -924,6 +932,12 @@ function renderV01() {
   });
   $$('.curr-intake-card', v).forEach(b => b.addEventListener('click', () => {
     const mode = b.dataset.entry;
+    if (mode === 'materials') {
+      S.mbarOpen = true;
+      renderV01();
+      $('#curr-mbar-pick', v)?.focus();
+      return;
+    }
     S.clarifyEntry = mode;
     if (mode === 'explore') {
       void sendClarify('我还不太确定具体想学什么，想请你帮我理一理。', 'explore');
@@ -943,12 +957,20 @@ function renderV01() {
 
   const bp = $('.curr-charter', v);
   const markDirty = (e) => {
-    if (e?.target?.closest?.('.curr-cog-row')) return;
+    if (e?.target?.closest?.('.curr-cog-row,.curr-gap-row')) return;
     S.bpDirty = true;
     const d = $('#bp-dirty'); if (d) d.hidden = false;
     $('#bp-save')?.setAttribute('data-dirty', '1');
   };
   bindCognitiveCard(v, p);
+  const intakeDeps = {
+    esc,
+    api,
+    toast,
+    onProjectUpdate: (proj) => { S.project = proj; renderV01(); },
+  };
+  bindConsultMaterials(v, p, { open: !!S.mbarOpen, setOpen: (val) => { S.mbarOpen = val; } }, intakeDeps);
+  bindGapReportRow(v, p, intakeDeps);
   const refreshMemo = () => {
     const box = $('#curr-dos-memo');
     if (box) box.innerHTML = dossierMemoHtml(p, collectContract(), issued);
@@ -1065,21 +1087,28 @@ function collectContract() {
 
 async function saveContract(confirm) {
   const contract = collectContract();
+  const skipSwarm = !!(S.project?.gapDiagnosis && S.project.gapDiagnosis.useSwarmForGaps === false);
   try {
-    const r = await api('PUT', `/api/projects/${S.project.id}/contract`, { contract, confirm: !!confirm });
+    const r = await api('PUT', `/api/projects/${S.project.id}/contract`, {
+      contract,
+      confirm: !!confirm,
+      ...(S.project?.gapDiagnosis ? { useSwarmForGaps: !skipSwarm } : {}),
+    });
     S.project = r.project;
     S.bpChanged = new Set();
     S.bpDirty = false;
-    toast(confirm ? '立项已签发，正在派出群研…' : '契约已保存', 'ok');
+    toast(confirm ? (skipSwarm ? '立项已确认，直接进入藏书与建图…' : '立项已签发，正在派出群研…') : '契约已保存', 'ok');
     if (confirm) {
-      try {
-        const r2 = await api('POST', `/api/projects/${S.project.id}/scout`);
-        S.project = r2.project;
-      } catch (e) {
-        toast(`群研启动失败：${e.message}`, 'error');
+      if (!skipSwarm) {
+        try {
+          const r2 = await api('POST', `/api/projects/${S.project.id}/scout`);
+          S.project = r2.project;
+        } catch (e) {
+          toast(`群研启动失败：${e.message}`, 'error');
+        }
+        startSwarmPolling();
       }
       S.step = 2;
-      startSwarmPolling();
     }
     renderAll();
   } catch (e) { toast(`保存失败：${e.message}`, 'error'); }
@@ -1088,14 +1117,15 @@ async function saveContract(confirm) {
 function intakeEntryHtml() {
   if (S.clarifyEntry === 'direct') {
     return `<div class="curr-intake-entry" data-mode="direct">
-      <p class="curr-intake-lead">好，少废话。在下面写一句：<b>要学什么 · 现在到什么程度 · 想学到什么程度</b>。</p>
+      <p class="curr-intake-lead">好，少废话。在下面写一句：<b>要学什么 · 现在到什么程度 · 想学到什么程度</b>（如果有现成资料也可直接点上方「自有资料投放」扔进来）。</p>
       <p class="curr-intake-eg">例：「我要学 Transformer，会 Python 和一点线代，想能自己复现一个小 GPT」</p>
     </div>`;
   }
   return `<div class="curr-intake-entry">
-    <p class="curr-intake-lead">开课前，学习顾问想先认识一下你——这决定后面每一节课的起点和坡度。</p>
+    <p class="curr-intake-lead">开课前，学习顾问想先认识一下你——如果手头已有想学的资料，也可以直接扔进来一起诊断。</p>
     <button type="button" class="curr-intake-card" data-entry="explore"><b>还不太确定想学什么</b><small>陪我理一理：为什么学、学哪些、从哪起步</small></button>
     <button type="button" class="curr-intake-card" data-entry="direct"><b>我很清楚要学什么</b><small>少废话：两三句定下起点和目标</small></button>
+    <button type="button" class="curr-intake-card" data-entry="materials"><b>我手头有一堆现成资料</b><small>直接上传 PDF / 笔记 / 代码 / 网页，AI 拆解前置缺口并按需补研</small></button>
   </div>`;
 }
 
@@ -1722,7 +1752,8 @@ const MAT_STATUS_LABEL = { kept: '保留', need_upload: '待放入', dropped: '�
 const TIER1_TYPES = new Set(['textbook', 'syllabus']);
 
 function matSpine(m) {
-  if (m.uploaded) return { k: 'local', t: 'LOCAL COPY' };
+  if (m.origin === 'user_upload' || m.uploaded) return { k: 'local', t: '用户原材' };
+  if (m.origin === 'gap_swarm') return { k: 'gap', t: 'GAP 补基' };
   if (m.status === 'need_upload') return { k: 'slot', t: 'EMPTY SLOT' };
   if (m.url) return { k: 'full', t: 'FULL TEXT' };
   return { k: 'ref', t: 'REFERENCE' };
@@ -3249,8 +3280,10 @@ function renderV03(opts = {}) {
     const id = esc(n.id);
     const locked = n.status === 'locked', done = n.status === 'mastered';
     const unlock = unlockStatement(n);
+    const isPrereq = n.kind === 'prerequisite';
+    const prereqTag = isPrereq ? `<span class="curr-node-kind" data-kind="prerequisite">前置补基 · P${nodes.slice(0, i + 1).filter(x => x.kind === 'prerequisite').length}</span>` : '';
     return `
-      <div class="curr-node${quiet ? '' : ' curr-enter'}" data-nid="${id}" data-s="${esc(n.status)}" data-lv="${c}" role="button" tabindex="${locked ? -1 : 0}"
+      <div class="curr-node${quiet ? '' : ' curr-enter'}" data-nid="${id}" data-kind="${isPrereq ? 'prerequisite' : 'core'}" data-s="${esc(n.status)}" data-lv="${c}" role="button" tabindex="${locked ? -1 : 0}"
         aria-current="${S.nodeId === n.id ? 'true' : 'false'}"
         style="--tilt:${tilt}deg;--dy:${dy}px;${quiet ? '' : `animation-delay:${i * 60}ms`}" title="${locked ? '门禁：需先通过前置单元严格验收' : '点击查看单元详情'}">
         <span class="curr-node-pin" data-only="board">${PIN_SVG}</span>
@@ -3268,6 +3301,7 @@ function renderV03(opts = {}) {
           <span class="curr-node-code" data-only="board">STAGE ${id} // EVID-${no}</span>
           <span class="curr-node-code" data-only="pcb">IC-${id} // RL-NODE</span>
           <span class="curr-node-code" data-only="topo">${id} · ${camp.alt.toLocaleString('en-US')} m</span>
+          ${prereqTag}
           <span class="curr-node-st">${MAP_ST_LABEL[n.status] || esc(n.status)}</span></div>
         <div class="curr-node-title">${esc(n.title)}</div>
         ${unlock ? `<div class="curr-node-unlock"><small><span data-only="pcb">OUT · </span>UNLOCKABLE</small><p>${esc(unlock)}</p></div>` : ''}

@@ -328,12 +328,29 @@ function projectContextJson(project: CurriculumProject): { [key: string]: SwarmJ
 export function buildDiscoveryContract(project: CurriculumProject): SwarmContract {
   const subject = text(project.subject, 120) || "课程";
   const c = project.searchContract;
+  const gapDiag = project.gapDiagnosis;
+  const selectedGaps =
+    gapDiag?.completed && gapDiag.useSwarmForGaps !== false
+      ? gapDiag.items
+          .filter((it) => it.selectedForSwarm && (it.level === "missing" || it.level === "shaky"))
+          .slice(0, 6)
+      : [];
   const themeScopes = (project.intake?.themeScope ?? [])
     .map((s) => text(s, 80))
     .filter(Boolean)
     .slice(0, 4);
-  const targets =
-    themeScopes.length >= 2
+  const targets = selectedGaps.length
+    ? selectedGaps.map((g, index) => ({
+        targetId: `G${String(index + 1).padStart(2, "0")}`,
+        label: g.name,
+        context: {
+          conceptId: g.conceptId,
+          level: g.level,
+          reason: g.reason,
+          subject,
+        },
+      }))
+    : themeScopes.length >= 2
       ? themeScopes.map((scope, index) => ({
           targetId: `theme-${index + 1}`,
           label: scope,
@@ -352,8 +369,14 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
     tier === "k12_junior" || tier === "k12_senior" || tier === "general_zero";
   const teachingBrief = buildTeachingBrief(profile, "scout");
   const courseKind = juniorFriendly ? "系统入门与直观学习课程" : "大学级系统课程";
+  const gapSection = selectedGaps.length
+    ? `【GAP 前置补基模式】用户已上传原始学习材料，本次群研专门补齐下列诊断出的前置基础缺口（拿到后将与用户原材融合）：\n${selectedGaps.map((g, i) => `${i + 1}. ${g.name}（${g.level}）：${g.reason}`).join("\n")}`
+    : "";
   const question = [
-    `为「${subject}」构建${courseKind}材料库（curriculum.discovery）。`,
+    selectedGaps.length
+      ? `为「${subject}」补齐前置 GAP 基础材料库（curriculum.discovery.gap）。`
+      : `为「${subject}」构建${courseKind}材料库（curriculum.discovery）。`,
+    gapSection,
     juniorFriendly
       ? `认知层级：${COGNITIVE_TIER_LABELS[tier]}。需覆盖：1) 入门友好的公开课/学习大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威公开课平台与基础课程"}）；2) 入门图解教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 可视化、生活化讲解的带字幕公开课视频；4) 轻量示例代码仓或直观语料；5) 基础练习题/入门验收题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与入门阶段经典迷思清单（knownPitfalls）。`
       : `需覆盖：1) 名校公开大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威高校"}）；2) 核心教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 带字幕公开课视频；4) 开源 GitHub 代码仓或语料；5) exam_archive 人类社会真实试题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与学科经典迷思清单（knownPitfalls）。`,
@@ -1682,7 +1705,7 @@ export class CurriculumSwarmService {
             }
             const assignedId = nextId();
             if (u) usedUrls.add(u);
-            existing.push({ ...incoming, id: assignedId });
+            existing.push({ ...incoming, id: assignedId, origin: "gap_swarm" });
             if (incoming.status === "kept") addedIds.push(assignedId);
           }
           current.materials = existing;
@@ -1697,14 +1720,24 @@ export class CurriculumSwarmService {
             }
           }
         } else {
-          // discovery：保留用户已上传材料，写入新一轮结构化藏书与大纲。
-          const uploads = current.materials.filter((m) => m.uploaded);
-          const merged: MaterialItem[] = [...uploads, ...parsedMaterials].map(
+          // discovery：绝对保留全部用户上传原材，融合新一轮结构化藏书与 GAP 补基材料。
+          const isGapMode = Boolean(
+            current.gapDiagnosis?.completed && current.gapDiagnosis.useSwarmForGaps !== false,
+          );
+          const uploads = current.materials
+            .filter((m) => m.uploaded || m.origin === "user_upload")
+            .map((m) => ({ ...m, origin: "user_upload" as const }));
+          const fetched = parsedMaterials.map((m) => ({
+            ...m,
+            origin: (isGapMode ? "gap_swarm" : "discovery") as "gap_swarm" | "discovery",
+          }));
+          const merged: MaterialItem[] = [...uploads, ...fetched].map(
             (material, index) => ({
               ...material,
-              id: material.uploaded
-                ? text(material.id, 40)
-                : `M${String(index + 1).padStart(2, "0")}`,
+              id:
+                material.uploaded || material.origin === "user_upload"
+                  ? text(material.id, 40)
+                  : `M${String(index + 1).padStart(2, "0")}`,
             }),
           );
           const seen = new Set<string>();

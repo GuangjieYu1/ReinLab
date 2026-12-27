@@ -412,6 +412,46 @@ export function registerCurriculumApi(
     },
   );
 
+  app.post(
+    "/v1/curriculum/dossiers/:id/materials/ingest",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await rawJson(c);
+      return c.json(
+        await learning.ingestSource(
+          accountId,
+          dossierId,
+          body,
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/materials/analyze",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      await owned(accountId, dossierId);
+      const body = await c.req.json().catch(() => ({}));
+      const rec =
+        typeof body === "object" && body !== null && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : {};
+      return c.json(
+        await learning.analyzeMaterials(
+          accountId,
+          dossierId,
+          { goal: rec.goal },
+          idempotency(c),
+        ),
+      );
+    },
+  );
+
   // ── 03 制图与微课 ─────────────────────────────────────────────────────
   app.post("/v1/curriculum/dossiers/:id/map", async (c) => {
     const accountId = c.get("accountId");

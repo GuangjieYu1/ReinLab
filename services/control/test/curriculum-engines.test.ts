@@ -21,6 +21,8 @@ import {
   compileClassroomRequirement,
   validateManipulativeHtml,
 } from "../src/curriculum/visual";
+import { fetchSafePublicUrl } from "../src/curriculum/materials-intake";
+import { buildDiscoveryContract } from "../src/curriculum/swarm";
 import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
 import { createCurriculumStore } from "../src/curriculum/store";
 import {
@@ -1414,6 +1416,194 @@ describe("teaching director", () => {
       expect(rebuilt.quality?.interactiveSource).toBe("factory");
       const rebuiltScenes = (rebuilt.lesson.classroom?.scenes ?? []) as Array<{ type?: string }>;
       expect(rebuiltScenes.filter((s) => s.type === "interactive")).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Batch 3 多源上传分片(>24k)、SSRF拦截、概念图拆解、5–8轮GAP诊断与7单元零断层建图", async () => {
+    // 1. SSRF 防护拒绝内网地址
+    await expect(fetchSafePublicUrl("http://127.0.0.1:3113/secret")).rejects.toThrow();
+    await expect(fetchSafePublicUrl("http://192.168.1.1/admin")).rejects.toThrow();
+
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-batch3-gap-"));
+    try {
+      const { store } = await seedProject(dir, true);
+      let llmCalls = 0;
+      const models = {
+        callLLM: async (_acc: string, req: { purpose?: string }) => {
+          llmCalls += 1;
+          const p = req.purpose || "";
+          if (p.includes("chunk")) {
+            return {
+              content: {
+                introducedConcepts: [{ id: "pipeline", name: "数据管道", description: "批量读取与清洗分数", locator: "train.py:1-15" }],
+                assumedConcepts: [
+                  { id: "vars", name: "变量与数据类型", requiredBy: ["pipeline"], evidence: "代码直接使用字典与浮点除法", confidence: 0.9 },
+                  { id: "loops", name: "列表与循环遍历", requiredBy: ["pipeline"], evidence: "使用 for 循环累加成绩", confidence: 0.95 },
+                  { id: "mean", name: "算术平均与异常值", requiredBy: ["pipeline"], evidence: "计算平均分", confidence: 0.8 },
+                ],
+                dependencies: [
+                  { from: "vars", to: "loops", kind: "required", reason: "循环依赖变量" },
+                  { from: "loops", to: "pipeline", kind: "required", reason: "管道依赖循环" },
+                ],
+                targetSkills: [{ id: "t1", description: "独立读懂并修改数据处理脚本", conceptIds: ["pipeline"] }],
+              },
+              model: "deepseek-v4.1-flash",
+              provider: "opencode-go",
+              usage: { prompt: 120, completion: 120 },
+            };
+          }
+          if (p.includes("merge")) {
+            return {
+              content: {
+                concepts: [
+                  { id: "vars", name: "变量与数据类型", description: "数据容器", evidence: [{ materialId: "U01", locator: "train.py:L1-10" }] },
+                  { id: "loops", name: "列表与循环遍历", description: "重复遍历集合", evidence: [{ materialId: "U01", locator: "train.py:L11-20" }] },
+                  { id: "pipeline", name: "数据管道", description: "端到端分数统计", evidence: [{ materialId: "U01", locator: "train.py:L1-25" }] },
+                ],
+                dependencyEdges: [
+                  { from: "vars", to: "loops", kind: "required", reason: "先懂变量再懂循环" },
+                  { from: "loops", to: "pipeline", kind: "required", reason: "先懂循环再看脚本" },
+                ],
+                hiddenPrerequisites: [
+                  { conceptId: "vars", name: "变量与数据类型", requiredBy: ["pipeline"], evidence: ["U01 直接使用赋值"], confidence: 0.92 },
+                  { conceptId: "loops", name: "列表与循环遍历", requiredBy: ["pipeline"], evidence: ["U01 直接使用 for 遍历"], confidence: 0.95 },
+                  { conceptId: "mean", name: "算术平均与异常值", requiredBy: ["pipeline"], evidence: ["U02 提到加权平均"], confidence: 0.85 },
+                ],
+                targetCompetencies: [{ id: "tc1", description: "读懂并改造数据清洗程序", conceptIds: ["pipeline"] }],
+              },
+              model: "deepseek-v4.1-flash",
+              provider: "opencode-go",
+              usage: { prompt: 150, completion: 150 },
+            };
+          }
+          if (p.includes("clarify")) {
+            return {
+              content: {
+                reply: "好，我明白了。再看一个小例子：如果列表里有 3 个成绩，循环会跑几次？",
+                options: ["跑 3 次", "只跑 1 次", "不确定"],
+                updates: [
+                  { conceptId: "vars", level: "missing", reason: "不了解变量赋值语义" },
+                  { conceptId: "loops", level: "shaky", reason: "对循环边界模糊" },
+                ],
+                readyToFinish: true,
+                contract: { goal: "零基础读懂并修改数据处理程序", baseline: "无编程基础", queries: ["python variables loops beginner guide"] },
+              },
+              model: "deepseek-v4.1-flash",
+              provider: "opencode-go",
+              usage: { prompt: 100, completion: 100 },
+            };
+          }
+          if (p === "skill-map") {
+            return {
+              content: {
+                title: "零基础补基到项目改造地图",
+                rationale: "先补 2 个前置，再进 5 个原材核心单元",
+                nodes: [
+                  { id: "U1", kind: "prerequisite", title: "P1 变量与类型", summary: "补基", prerequisites: [], boundMaterials: ["M10"], objectives: ["能够解释变量赋值"] },
+                  { id: "U2", kind: "prerequisite", title: "P2 列表与循环", summary: "补基", prerequisites: ["U1"], boundMaterials: ["M10"], objectives: ["能够手推循环轨迹"] },
+                  { id: "U3", kind: "core", title: "U3 读懂数据入口", summary: "核心", prerequisites: ["U2"], boundMaterials: ["U01"], objectives: ["能够定位输入字段"] },
+                  { id: "U4", kind: "core", title: "U4 清洗逻辑拆解", summary: "核心", prerequisites: ["U3"], boundMaterials: ["U01"], objectives: ["能够解释过滤条件"] },
+                  { id: "U5", kind: "core", title: "U5 指标计算核验", summary: "核心", prerequisites: ["U4"], boundMaterials: ["U02"], objectives: ["能够验算平均分"] },
+                  { id: "U6", kind: "core", title: "U6 改造代码逻辑", summary: "核心", prerequisites: ["U5"], boundMaterials: ["U01"], objectives: ["能够增加去极值规则"] },
+                  { id: "U7", kind: "core", title: "U7 端到端实战验收", summary: "核心", prerequisites: ["U6"], boundMaterials: ["U01", "U02"], objectives: ["能够独立解释改造结果"] },
+                ],
+              },
+              model: "deepseek-v4.1-flash",
+              provider: "opencode-go",
+              usage: { prompt: 200, completion: 200 },
+            };
+          }
+          return { content: {}, model: "deepseek-v4.1-flash", provider: "opencode-go", usage: "unknown" as const };
+        },
+      } as unknown as ModelService;
+
+      const learning = createCurriculumLearning({ store, models });
+
+      // 2. 上传代码文件 + >24,000 字长 Markdown + 粘贴笔记
+      const pyUp = await learning.uploadMaterial(ACCOUNT_ID, DOSSIER_ID, {
+        filename: "train.py",
+        text: "scores = [60, 80, 90]\ntotal = 0\nfor s in scores:\n    total += s\nprint(total / len(scores))\n",
+      });
+      expect(pyUp.upload.chars).toBeGreaterThan(20);
+
+      const tailMarker = "TAIL_BEYOND_24K_MARKER_XYZ";
+      const longMd = `${"# 讲义段落\n这是一段用于测试超过两万四千字符切片的讲义正文。\n".repeat(900)}\n## 结尾补充\n${tailMarker}\n`;
+      expect(longMd.length).toBeGreaterThan(24_000);
+      const mdUp = await learning.uploadMaterial(ACCOUNT_ID, DOSSIER_ID, {
+        filename: "guide.md",
+        text: longMd,
+      });
+      expect(mdUp.upload.truncated).toBe(true);
+      const projAfterUp = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const mdMat = projAfterUp.materials.find((m) => m.fileName === "guide.md");
+      expect(mdMat?.origin).toBe("user_upload");
+      const chunks = await store.readSourceChunks(ACCOUNT_ID, DOSSIER_ID, mdMat!.bundleSourceId!);
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.some((c) => c.text.includes(tailMarker))).toBe(true);
+
+      const noteRes = await learning.ingestSource(ACCOUNT_ID, DOSSIER_ID, {
+        kind: "note",
+        title: "零散备忘",
+        text: "我完全不会写代码，但想搞懂怎么改这个统计平均分的脚本。",
+      });
+      expect(noteRes.source.kind).toBe("note");
+
+      // 3. 拆解概念图与隐性前置
+      const analyzed = await learning.analyzeMaterials(ACCOUNT_ID, DOSSIER_ID, {
+        goal: "零基础读懂并修改数据处理脚本",
+      });
+      expect(analyzed.conceptGraph.hiddenPrerequisites.length).toBeGreaterThanOrEqual(2);
+      expect(analyzed.gapDiagnosis.active).toBe(true);
+      expect(analyzed.gapDiagnosis.rounds).toBe(0);
+
+      // 4. 5–8 轮 GAP 诊断门控：前 4 轮绝不提前完成，第 5 轮完成
+      for (let r = 1; r <= 4; r += 1) {
+        const turn = await learning.clarify(ACCOUNT_ID, DOSSIER_ID, `第 ${r} 轮回答：不太确定变量和循环怎么运行`);
+        expect(turn.ready).toBe(false);
+        expect(turn.project.gapDiagnosis?.completed).toBe(false);
+      }
+      const turn5 = await learning.clarify(ACCOUNT_ID, DOSSIER_ID, "第 5 轮回答：我想从头补齐基础再看懂脚本");
+      expect(turn5.ready).toBe(true);
+      expect(turn5.project.gapDiagnosis?.completed).toBe(true);
+      expect(turn5.project.gapDiagnosis?.items.some((i) => i.level === "missing")).toBe(true);
+      expect(turn5.project.gapDiagnosis?.items.some((i) => i.level === "unverified")).toBe(true);
+
+      // 5. GAP 群研契约聚焦选中 GAP，且跳过群研也可确认立项
+      const rawProj = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const discContract = buildDiscoveryContract(rawProj);
+      expect(discContract.question).toContain("GAP");
+      expect(discContract.targets?.length).toBeGreaterThanOrEqual(1);
+
+      const skipConfirmed = await learning.saveContract(ACCOUNT_ID, DOSSIER_ID, {
+        contract: { goal: "零基础读懂并修改脚本", queries: [] },
+        confirm: true,
+        useSwarmForGaps: false,
+      });
+      expect(skipConfirmed.project.contractConfirmed).toBe(true);
+
+      // 6. 融合 GAP 补基材料后建图：7 单元（2 prerequisite + 5 core）不截断为 6，核心均绑用户原材
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.materials.push({
+          id: "M10",
+          type: "textbook",
+          title: "Python 零基础入门",
+          source: "Gap Swarm",
+          url: "https://example.com/py-basics",
+          needsUpload: false,
+          status: "kept",
+          origin: "gap_swarm",
+          reason: "补齐变量与循环前置",
+        });
+      });
+      const mapped = await learning.buildMap(ACCOUNT_ID, DOSSIER_ID, { confirmReset: true });
+      expect(mapped.project.nodes).toHaveLength(7);
+      expect(mapped.project.nodes[0].kind).toBe("prerequisite");
+      expect(mapped.project.nodes[1].kind).toBe("prerequisite");
+      expect(mapped.project.nodes[2].kind).toBe("core");
+      expect(mapped.project.nodes[2].originalMaterialIds?.length).toBeGreaterThanOrEqual(1);
+      expect(llmCalls).toBeGreaterThan(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
