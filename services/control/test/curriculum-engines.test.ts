@@ -14,7 +14,13 @@ import { createAnchorService } from "../src/curriculum/anchors";
 import { createAnatomyService, sanitizeAnatomyHtml } from "../src/curriculum/anatomy";
 import { createGameService, verifyGameHtml } from "../src/curriculum/game";
 import { createCurriculumLearning, extractTutorAction, stripStreamingActionBlock } from "../src/curriculum/learning";
+import { ensureLearnerProfile } from "../src/curriculum/types";
 import { createOpenmaicService } from "../src/curriculum/openmaic";
+import {
+  buildLessonFingerprint,
+  compileClassroomRequirement,
+  validateManipulativeHtml,
+} from "../src/curriculum/visual";
 import { createBackgroundProfiler, inferDisciplineLens } from "../src/curriculum/profiler";
 import { createCurriculumStore } from "../src/curriculum/store";
 import {
@@ -1203,6 +1209,211 @@ describe("teaching director", () => {
       expect(switched.project.tutor.U1?.[0]?.content).toContain("旧问题");
       const preservedNew = switched.threads.find((t) => t.id === created1.thread.id);
       expect(preservedNew?.turns.length).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Batch 2 通用视觉蓝图与编译对跨学科零硬编码，且指纹随认知/蓝图变更失效", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-visual-bp-"));
+    try {
+      const { store } = await seedProject(dir, true);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.subject = "初等数论入门";
+        ensureLearnerProfile(p).cognitive = {
+          tier: "k12_junior",
+          source: "explicit",
+          confidence: 1,
+          confirmed: true,
+          mathCeiling: "basic_algebra",
+          allowedNotation: ["整数", "余数"],
+          deferredTerms: ["群论", "商环"],
+          analogyDomains: ["时钟", "铺瓷砖"],
+          explanationStyle: "concrete_first",
+          knownConceptIds: [],
+          learningGoal: "动手玩懂同余与最大公约数",
+          version: 1,
+        };
+        p.nodes[0].lessons[0].visualBlueprint = {
+          id: "bp-clock",
+          conceptIds: ["mod_equiv"],
+          required: true,
+          visualMetaphor: "可拨动指针的 12 格圆盘",
+          objective: "直观理解同余与周期重合",
+          controls: ["模数滑块 N", "步数输入", "重置按钮"],
+          observable: "完整圈数、余数与指针终点",
+          predict: "走 15 格和走 3 格会停在同一格吗？",
+          observe: "对比 3、15、27 的余数读数",
+          explain: "为什么余数相同但数字本身不相等？",
+          invariants: ["终点位置 = ((step % N) + N) % N"],
+        };
+      });
+      const p1 = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const req1 = compileClassroomRequirement(p1, p1.nodes[0], p1.nodes[0].lessons[0]);
+      expect(req1).toContain("初中");
+      expect(req1).toContain("interactive");
+      expect(req1).toContain("可拨动指针的 12 格圆盘");
+      expect(req1).toContain("HIGHLIGHT_ELEMENT");
+      const fp1 = buildLessonFingerprint(p1, p1.nodes[0], p1.nodes[0].lessons[0]);
+
+      // 切换为完全不同的学科（电路物理）+ 升级认知画像版本
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.subject = "模拟电路与欧姆定律";
+        const cog = ensureLearnerProfile(p).cognitive!;
+        cog.tier = "practitioner";
+        cog.version = 2;
+        p.nodes[0].lessons[0].visualBlueprint = {
+          id: "bp-rc",
+          conceptIds: ["rc_time_constant"],
+          required: true,
+          visualMetaphor: "可调阻容的 RC 充电波形示波器",
+          objective: "直观观察时间常数 tau = R*C 对充电曲线的影响",
+          controls: ["电阻 R 滑块", "电容 C 滑块", "开关复位"],
+          observable: "63.2% 充电时刻与实时电压曲线",
+          predict: "电阻翻倍后充到 63% 的时间会怎么变？",
+          observe: "读取曲线与 tau 标记线",
+          explain: "为什么大电阻会拖慢电流补给速度？",
+          invariants: ["V(t) = V0 * (1 - exp(-t/(R*C)))"],
+        };
+      });
+      const p2 = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const req2 = compileClassroomRequirement(p2, p2.nodes[0], p2.nodes[0].lessons[0]);
+      expect(req2).toContain("RC 充电波形示波器");
+      expect(req2).toContain("V(t) = V0 * (1 - exp(-t/(R*C)))");
+      const fp2 = buildLessonFingerprint(p2, p2.nodes[0], p2.nodes[0].lessons[0]);
+      expect(fp2).not.toBe(fp1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Batch 2 静态质检拦截坏 HTML，且 OpenMAIC 缺失交互场景时自动调用通用工厂补页一次并支持重建", async () => {
+    expect(validateManipulativeHtml("<div>static</div>").ok).toBe(false);
+    expect(
+      validateManipulativeHtml(
+        '<!doctype html><html><head><script src="https://cdn.example/x.js"></script></head><body><svg></svg><button id="b">Go</button><script>document.getElementById("b").addEventListener("click",()=>{});</script></body></html>',
+      ).ok,
+    ).toBe(false);
+
+    const validLabHtml = `<!doctype html><html><head><style>html,body{margin:0;width:100%;height:100%;background:#fbfaf6;color:#1a1a1a}</style></head><body><svg id="stage" viewBox="0 0 240 160" width="240" height="160"><circle id="dot" cx="120" cy="80" r="24" fill="#d95d1e"/></svg><input id="slider" type="range" min="1" max="20" value="5"/><button id="reset">Reset</button><div id="out">5</div><script>(function(){var s=document.getElementById('slider');var o=document.getElementById('out');var c=document.getElementById('dot');function upd(){o.textContent=s.value;c.setAttribute('r',String(10+Number(s.value)));window.parent.postMessage({type:'WIDGET_EVENT',action:'input',summary:'value='+s.value,state:{v:Number(s.value)}},'*');}s.addEventListener('input',upd);document.getElementById('reset').addEventListener('click',function(){s.value='5';upd();});window.addEventListener('message',function(ev){if(ev.data&&ev.data.type==='SET_WIDGET_STATE'&&ev.data.v){s.value=String(ev.data.v);upd();}});window.parent.postMessage({type:'WIDGET_READY',controls:['slider','reset']},'*');})();</script></body></html>`;
+    expect(validateManipulativeHtml(validLabHtml).ok).toBe(true);
+
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-openmaic-factory-"));
+    try {
+      const { store } = await seedProject(dir, true);
+      await store.mutate(ACCOUNT_ID, DOSSIER_ID, (p) => {
+        p.nodes[0].lessons[0].visualBlueprint = {
+          id: "bp-any",
+          conceptIds: ["c1"],
+          required: true,
+          visualMetaphor: "交互参数滑块与实时几何响应",
+          objective: "观察参数与图形半径的实时联动",
+          controls: ["滑块", "重置"],
+          observable: "圆半径与读数",
+          predict: "滑块变大时半径怎么变？",
+          observe: "拖动滑块观察圆大小",
+          explain: "总结线性变化关系",
+          invariants: ["r = 10 + value"],
+        };
+      });
+
+      let factoryCalls = 0;
+      let postedBody: Record<string, unknown> | null = null;
+      const fakeModels = {
+        getHealth: async () => ({ exhausted: false }),
+        callLLM: async () => {
+          factoryCalls += 1;
+          return {
+            content: validLabHtml,
+            model: "deepseek-v4.1-flash",
+            provider: "opencode-go",
+            usage: { prompt: 200, completion: 300 },
+          };
+        },
+      } as unknown as ModelService;
+
+      const fakeFetch = async (url: string, init?: { method?: string; body?: string }) => {
+        if (url.endsWith("/api/generate-classroom") && init?.method === "POST") {
+          postedBody = JSON.parse(String(init.body ?? "{}"));
+          return {
+            ok: true,
+            status: 202,
+            text: async () =>
+              JSON.stringify({ success: true, jobId: "job-b2", status: "running", step: "outlines", progress: 10 }),
+          };
+        }
+        if (url.includes("/api/generate-classroom/job-b2")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                success: true,
+                status: "succeeded",
+                progress: 100,
+                result: {
+                  id: "cls-b2",
+                  stage: "ready",
+                  classroomId: "cls-b2",
+                  scenes: [
+                    { id: "s-intro", type: "slide", title: "开场", content: { type: "slide", canvas: { viewportSize: 1000, viewportRatio: 0.5625, elements: [] } } },
+                    { id: "s-quiz", type: "quiz", title: "小测", content: { type: "quiz", questions: [] } },
+                  ],
+                },
+              }),
+          };
+        }
+        if (url.includes("/api/classroom?id=cls-b2")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                success: true,
+                id: "cls-b2",
+                stage: "ready",
+                scenes: [
+                  { id: "s-intro", type: "slide", title: "开场", content: { type: "slide", canvas: { viewportSize: 1000, viewportRatio: 0.5625, elements: [] } } },
+                  { id: "s-quiz", type: "quiz", title: "小测", content: { type: "quiz", questions: [] } },
+                ],
+              }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => "{}" };
+      };
+
+      const openmaic = createOpenmaicService({
+        store,
+        fetch: fakeFetch,
+        background: false,
+      });
+      openmaic.attachModels(fakeModels);
+      await openmaic.start(ACCOUNT_ID, DOSSIER_ID, "U1", 1);
+      expect(postedBody?.agentMode).toBe("generate");
+      await openmaic.pollLesson(ACCOUNT_ID, DOSSIER_ID, "U1", 1);
+
+      const afterFirst = await store.read(ACCOUNT_ID, DOSSIER_ID);
+      const lesson = afterFirst.nodes[0].lessons[0];
+      expect(factoryCalls).toBe(1);
+      expect(lesson.quality?.interactiveSource).toBe("factory");
+      const scenes = (lesson.classroom?.scenes ?? []) as Array<{ id?: string; type?: string }>;
+      expect(scenes.filter((s) => s.type === "interactive")).toHaveLength(1);
+      // 补页应插在 quiz 之前
+      expect(scenes[1]?.type).toBe("interactive");
+      expect(scenes[2]?.type).toBe("quiz");
+
+      // 重建接口应替换而非重复插入
+      const rebuilt = await openmaic.regenerateInteractiveScene(
+        ACCOUNT_ID,
+        DOSSIER_ID,
+        "U1",
+        1,
+        "让交互更直观",
+      );
+      expect(factoryCalls).toBe(2);
+      expect(rebuilt.quality?.interactiveSource).toBe("factory");
+      const rebuiltScenes = (rebuilt.lesson.classroom?.scenes ?? []) as Array<{ type?: string }>;
+      expect(rebuiltScenes.filter((s) => s.type === "interactive")).toHaveLength(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -61,6 +61,10 @@ import {
 } from "./cognitive";
 import { lensSpecOf, type BackgroundProfiler } from "./profiler";
 import {
+  buildLessonFingerprint,
+  normalizeVisualBlueprint,
+} from "./visual";
+import {
   BEHAVIOR_KINDS,
   applyBehaviorEvent,
   behaviorOf,
@@ -207,7 +211,11 @@ const PLAN_SYSTEM = `你是 ReinLab 微课编导。把一个单元拆成恰好 1
 - points：3–5 条学习要点
 - anchor：对应原书/材料锚点，格式「[材料ID] 章节/页码/模块或视频段落」，只能引用给定材料 ID；无法精确定位就写到材料与模块级别，不要编造页码
 - requirement：发给 OpenMAIC 课堂生成器的中文需求，120–260 字，写清受众基础、本节目标、要讲的要点、需要的例题/图示、结尾随堂小测 2 题，语气为给课件生成器的指令
-只输出 JSON：{"lessons":[{"no":"01","title":"","points":[],"anchor":"","requirement":""}]}`;
+- conceptIds：2–5 个本节核心概念 ID 或简短标签（字符串数组）
+- visualBlueprint：适合动手实验/可视化探究的课节（每单元建议 3–5 节）输出结构化对象，纯引入/小结课可设为 null 或 {"required":false,...}；对象字段（全学科通用，按本节真实概念自由设计，严禁套用与概念无关的模板）：
+  {"required":true,"visualMetaphor":"最贴切的通用可视化隐喻，任意学科自由描述","objective":"操作后能达成的可观察目标","controls":["可调节控件1","可调节控件2","重置按钮"],"observable":"操作后界面上实时变化的观察量","predict":"POE 先预测的问题","observe":"POE 再观察的指引","explain":"POE 最后解释的问题","invariants":["必须遵守的确定性规律/数学或逻辑不变量"]}
+  visualBlueprint 每个字段保持简短精炼（每条不超过 50 字），保持整体 JSON 紧凑、不要输出多余解释或爆 token。
+只输出 JSON：{"lessons":[{"no":"01","title":"","points":[],"anchor":"","requirement":"","conceptIds":[],"visualBlueprint":null}]}`;
 
 const EXAM_SYSTEM = `你是 ReinLab 独立验收考官（Critic），与主讲/伴学完全隔离。你看不到任何伴学聊天记录，但你会读取脱敏后的「学习者侧写（基础、深度目标与校准难度档）」与「已学范围」，以确保试卷既具大学级含金量，又绝不超出学习者当前实际水平与已学范围！
 
@@ -1436,18 +1444,38 @@ export class CurriculumLearningService {
             const item = isRecord(entry) ? entry : {};
             const no = String(index + 1).padStart(2, "0");
             const keep = previous.get(no);
+            const title = text(item.title, 160);
+            const points = stringList(item.points, 6, 200);
             const requirement = text(item.requirement, 1_200);
+            const conceptIds = stringList(item.conceptIds, 16, 80);
+            const visualBlueprint = normalizeVisualBlueprint(
+              item.visualBlueprint,
+              `${nodeId}-${no}`,
+            );
+            const fingerprint = buildLessonFingerprint(current, target, {
+              no,
+              title,
+              requirement,
+              visualBlueprint,
+            });
+            const legacyReuse = keep?.requirement === requirement;
             const reuse =
               keep?.gen?.status === "succeeded" &&
-              keep.requirement === requirement;
+              (keep.generationFingerprint
+                ? keep.generationFingerprint === fingerprint
+                : legacyReuse);
             return {
               no,
-              title: text(item.title, 160),
-              points: stringList(item.points, 6, 200),
+              title,
+              points,
               anchor: text(item.anchor, 300),
               requirement,
+              conceptIds,
+              visualBlueprint,
+              generationFingerprint: fingerprint,
               gen: reuse ? keep!.gen : { status: "idle" },
               classroom: reuse ? keep!.classroom : null,
+              quality: reuse ? keep!.quality ?? null : null,
               progress: reuse ? keep!.progress : { page: 0, seen: [] },
             } satisfies NodeLesson;
           });

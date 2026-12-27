@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { renderChartSvg } from './slide-charts';
 import { applySlideBackground, renderSlideElement, type SlideRenderHelpers } from './slide-renderer';
+import { parseSceneActionEntries } from './scene-actions';
+import { prepareInteractiveHtml } from './interactive-bridge';
 
 class MiniEl {
   tagName: string;
@@ -174,5 +176,40 @@ describe('slide-renderer', () => {
       helpers,
     ) as unknown as MiniEl;
     expect(unknownEl.innerHTML).toContain('AUDIO');
+  });
+});
+
+describe('scene-actions & interactive-bridge', () => {
+  it('parses spotlight, widget_* commands, speech, and discussion beats', () => {
+    const beats = parseSceneActionEntries(
+      {
+        title: 'Demo',
+        actions: [
+          { type: 'spotlight', elementId: 'el-1' },
+          { type: 'widget_highlight', elementId: 'slider-n' },
+          { type: 'widget_setState', state: { n: 12 } },
+          { type: 'speech', text: '先试着拖动滑块看看变化。', agentName: '导师' },
+          { type: 'discussion', topic: '为什么 15 和 3 重合？', prompt: '用自己的话解释', agentId: '同学' },
+        ],
+      },
+      (h) => h,
+    );
+    expect(beats).toHaveLength(2);
+    expect(beats[0].elId).toBe('el-1');
+    expect(beats[0].widgetCommands.map((c) => c.messageType)).toEqual([
+      'HIGHLIGHT_ELEMENT',
+      'SET_WIDGET_STATE',
+    ]);
+    expect(beats[1].discussion?.topic).toContain('15 和 3');
+  });
+
+  it('strips blocking external scripts and injects bridge shim', () => {
+    const out = prepareInteractiveHtml(
+      '<html><head><script src="https://evil-cdn.example/lib.js"></script></head><body><button id="go">Go</button></body></html>',
+      'tok-123',
+    );
+    expect(out).not.toContain('evil-cdn.example');
+    expect(out).toContain('WIDGET_READY');
+    expect(out).toContain('tok-123');
   });
 });

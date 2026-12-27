@@ -64,6 +64,31 @@ export const EXPLANATION_STYLE_LABELS: Record<ExplanationStyle, string> = {
   formal_first: '先严格定义，再推导应用',
 };
 
+export interface VisualBlueprintDto {
+  id: string;
+  conceptIds: string[];
+  required: boolean;
+  visualMetaphor: string;
+  objective: string;
+  controls: string[];
+  observable: string;
+  predict: string;
+  observe: string;
+  explain: string;
+  invariants: string[];
+}
+
+export interface ClassroomQualityDto {
+  interactiveRequired: boolean;
+  interactiveSource: 'native' | 'factory' | 'none';
+  warnings: string[];
+  unsupportedElements: string[];
+  fallbackSceneIds: string[];
+  repaired?: boolean;
+  checkedAt: string;
+  version: number;
+}
+
 export interface TtsAudioResult {
   blob: Blob;
   url: string;

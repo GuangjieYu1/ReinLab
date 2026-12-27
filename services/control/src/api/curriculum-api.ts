@@ -16,6 +16,7 @@ import { toPublicView, type CurriculumStore } from "../curriculum/store";
 import type { ModelService } from "../curriculum/models";
 import type { PreviewService, TtsService, KatexAsset } from "../curriculum/media";
 import type {
+  ClassroomQuality,
   CurriculumGapKind,
   CurriculumNode,
   CurriculumProject,
@@ -73,6 +74,19 @@ export interface CurriculumOpenmaicPort {
     nodeId: string,
     lessonIdx: number,
   ) => Promise<LessonGeneration>;
+  /** main.ts 不注入 models 时由 registerCurriculumApi 补挂。 */
+  attachModels?: (models: ModelService) => void;
+  regenerateInteractiveScene?: (
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    lessonIdx: number,
+    reason?: string,
+  ) => Promise<{
+    lesson: NodeLesson;
+    quality: ClassroomQuality;
+    project: CurriculumPublicView;
+  }>;
 }
 
 export interface CurriculumApiOptions {
@@ -151,6 +165,7 @@ export function registerCurriculumApi(
   options: CurriculumApiOptions,
 ) {
   const { store, models, learning, openmaic } = options;
+  options.openmaic.attachModels?.(options.models);
 
   /** 账户内可见、未删除且 bench=curriculum 的档案才算存在。 */
   const owned = async (
@@ -446,6 +461,51 @@ export function registerCurriculumApi(
       const gen = await openmaic.start(accountId, dossierId, nodeId, index);
       const project = await store.read(accountId, dossierId);
       return c.json({ gen, project: toPublicView(project) });
+    },
+  );
+
+  app.post(
+    "/v1/curriculum/dossiers/:id/nodes/:nodeId/lessons/:idx/interactive/rebuild",
+    async (c) => {
+      const accountId = c.get("accountId");
+      const dossierId = uuid(c.req.param("id"));
+      const nodeId = c.req.param("nodeId");
+      const index = lessonIndexOf(c.req.param("idx"));
+      await owned(accountId, dossierId);
+      const body = await c.req.json().catch(() => ({}));
+      const record =
+        typeof body === "object" && body !== null && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : {};
+      const reason =
+        typeof record.reason === "string"
+          ? record.reason.trim().slice(0, 300)
+          : undefined;
+      if (!openmaic.regenerateInteractiveScene)
+        throw new ApiFailure(
+          "OPENMAIC_UNAVAILABLE",
+          503,
+          "当前 OpenMAIC 适配器不支持重建交互教具。",
+        );
+      const key = idempotency(c);
+      const rebuild = () =>
+        openmaic.regenerateInteractiveScene!(
+          accountId,
+          dossierId,
+          nodeId,
+          index,
+          reason,
+        );
+      const result = key
+        ? await store.runIdempotent(
+            accountId,
+            dossierId,
+            `interactive-rebuild:${nodeId}:${index}`,
+            key,
+            rebuild,
+          )
+        : await rebuild();
+      return c.json(result);
     },
   );
 

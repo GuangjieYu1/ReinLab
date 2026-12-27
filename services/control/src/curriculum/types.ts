@@ -11,6 +11,10 @@ import {
   inferCognitiveProfile,
   normalizeCognitiveProfile,
 } from "./cognitive";
+import {
+  normalizeClassroomQuality,
+  normalizeVisualBlueprint,
+} from "./visual";
 
 export const CURRICULUM_SCHEMA_VERSION = 2;
 export const CURRICULUM_BUDGET_CNY = 10;
@@ -431,6 +435,38 @@ export interface LessonVariantRecord {
   usage?: ModelUsage;
 }
 
+export interface VisualBlueprint {
+  id: string;
+  conceptIds: string[];
+  required: boolean;
+  /** 本节最贴切的通用可视化隐喻（任意学科自由描述，如“可拨动指针的圆盘”“可折叠对比的矩形面积”“可调阻值电路回路”“概率分布直方图”） */
+  visualMetaphor: string;
+  objective: string;
+  /** 学习者可以动手调节的控件（如 ["调节周期模数 N (2~24)", "拖动步数滑块", "重置按钮"]） */
+  controls: string[];
+  /** 操作后界面上实时变化的观察量 */
+  observable: string;
+  /** POE：先预测 */
+  predict: string;
+  /** POE：再观察 */
+  observe: string;
+  /** POE：最后解释 */
+  explain: string;
+  /** 教具必须遵守的确定性规律/数学或逻辑不变量 */
+  invariants: string[];
+}
+
+export interface ClassroomQuality {
+  interactiveRequired: boolean;
+  interactiveSource: "native" | "factory" | "none";
+  warnings: string[];
+  unsupportedElements: string[];
+  fallbackSceneIds: string[];
+  repaired?: boolean;
+  checkedAt: string;
+  version: number;
+}
+
 export interface NodeLesson {
   no: string;
   title: string;
@@ -442,6 +478,14 @@ export interface NodeLesson {
   /** 四态引擎变体；不碰 classroom（模式 0 仍原样读取）。 */
   variants?: Partial<Record<LessonEngineId, LessonVariantRecord>>;
   progress: LessonProgress;
+  /** 本节覆盖的核心概念 ID（全学科通用，不做学科枚举）。 */
+  conceptIds?: string[];
+  /** 课程可视化蓝图；纯引入/小结课可为 null。 */
+  visualBlueprint?: VisualBlueprint | null;
+  /** 课堂生成指纹：认知画像 + 需求 + 蓝图 + 材料版本摘要。 */
+  generationFingerprint?: string;
+  /** 课堂幻灯片静态质检与通用教具补页记录。 */
+  quality?: ClassroomQuality | null;
 }
 
 export interface LessonPlanMark {
@@ -1639,11 +1683,18 @@ function normalizeGeneration(raw: unknown): LessonGeneration {
   };
 }
 
-function normalizeLesson(raw: unknown, index: number): NodeLesson {
+function normalizeLesson(raw: unknown, index: number, nodeId = ""): NodeLesson {
   const record = isRecord(raw) ? raw : {};
   const no = /^\d{2}$/.test(text(record.no, 4))
     ? text(record.no, 2)
     : String(index + 1).padStart(2, "0");
+  const conceptIds = stringList(record.conceptIds, 24, 120);
+  const visualBlueprint = normalizeVisualBlueprint(
+    record.visualBlueprint,
+    nodeId ? `${nodeId}-${no}` : no,
+  );
+  const quality = normalizeClassroomQuality(record.quality);
+  const generationFingerprint = text(record.generationFingerprint, 128);
   const progress = isRecord(record.progress) ? record.progress : {};
   const classroom = isRecord(record.classroom)
     ? {
@@ -1674,6 +1725,19 @@ function normalizeLesson(raw: unknown, index: number): NodeLesson {
     gen: normalizeGeneration(record.gen),
     classroom,
     ...(isRecord(record.variants) ? { variants } : {}),
+    ...(Array.isArray(record.conceptIds) || conceptIds.length
+      ? { conceptIds }
+      : {}),
+    ...(record.visualBlueprint !== undefined
+      ? {
+          visualBlueprint:
+            record.visualBlueprint === null ? null : visualBlueprint,
+        }
+      : {}),
+    ...(generationFingerprint ? { generationFingerprint } : {}),
+    ...(record.quality !== undefined
+      ? { quality: record.quality === null ? null : quality }
+      : {}),
     progress: {
       page: Number.isFinite(Number(progress.page))
         ? Math.max(0, Math.round(Number(progress.page)))
@@ -1721,7 +1785,9 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
     objectives: stringList(record.objectives, 6, 240),
     status,
     lessons: Array.isArray(record.lessons)
-      ? record.lessons.map((lesson, lessonIndex) => normalizeLesson(lesson, lessonIndex))
+      ? record.lessons.map((lesson, lessonIndex) =>
+          normalizeLesson(lesson, lessonIndex, id),
+        )
       : [],
     lessonPlan: isRecord(record.lessonPlan)
       ? { at: text(record.lessonPlan.at, 40) }
