@@ -278,6 +278,18 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
   const [weather, setWeather] = useState<WeatherView | null>(null);
   const [sugs, setSugs] = useState<WeatherSuggestion[]>([]);
   const [pitfalls, setPitfalls] = useState<PlanPitfall[]>([]);
+  const pitfallFoldKey = dossier?.id ? `reinlab:explore:pitfalls-folded:${dossier.id}` : null;
+  const [pitfallsFolded, setPitfallsFolded] = useState<boolean>(() => {
+    if (!pitfallFoldKey) return false;
+    try { return localStorage.getItem(pitfallFoldKey) === '1'; } catch { return false; }
+  });
+  const togglePitfallsFolded = () => {
+    setPitfallsFolded(prev => {
+      const next = !prev;
+      if (pitfallFoldKey) { try { localStorage.setItem(pitfallFoldKey, next ? '1' : '0'); } catch {} }
+      return next;
+    });
+  };
   const loadPitfalls = () => {
     if (!adapter.pitfalls) return;
     void adapter.pitfalls().then(r => setPitfalls(r.items ?? []), () => {});
@@ -1023,26 +1035,39 @@ export default function LiveExplore({ file, reduced, chrome, dossier, adapter, o
       onClose={() => setOnboardOff(true)} />}
   </div> : <div className="ex-mapwrap exl-mapwrap"><div className="de"><p>{cfgErr ?? '地图读取中…'}</p></div></div>;
 
+  const highPitfallsCount = pitfalls.filter(p => p.severity === 'high').length;
   const banners: ReactNode = <div className="exl-banners">
-    {pitfalls.length > 0 && <div className="exl-pitfall-bar" role="status" aria-label="隐性坑自动审计提醒">
-      {pitfalls.slice(0, 3).map(pf => (
-        <div key={pf.id} className="exl-pitfall-row" data-sev={pf.severity}>
-          <span>
-            <b>{pf.title}</b> · {pf.message}
-            {pf.countdownText ? `（${pf.countdownText}）` : ''}
-          </span>
-          <span style={{ display: 'inline-flex', gap: 5, flex: 'none' }}>
-            <button type="button" className="rh-btn" onClick={() => setSel(pf.stopId)}>查看</button>
-            {adapter.swapPlanB && pf.recommendedPlanBId && (
-              <button
-                type="button"
-                className="rh-btn is-solid"
-                onClick={() => void swapPlanB(pf.stopId, pf.kind === 'closed_day' ? 'closed' : pf.kind === 'weather_plan_b' ? 'rain' : 'crowd', pf.recommendedPlanBId).catch(e => setErr(e instanceof Error ? e.message : '没能切换 Plan B'))}
-              >一键换 {pf.recommendedPlanBName || 'Plan B'}</button>
-            )}
-          </span>
-        </div>
-      ))}
+    {pitfalls.length > 0 && <div className="exl-pitfall-bar" data-folded={pitfallsFolded || undefined} role="status" aria-label="隐性坑自动审计提醒">
+      <div className="exl-pitfall-head">
+        <button type="button" className="exl-pitfall-summary" onClick={togglePitfallsFolded} aria-expanded={!pitfallsFolded}>
+          <i className="exl-pitfall-dot" data-high={highPitfallsCount > 0 || undefined} aria-hidden="true" />
+          <b>隐性坑提醒（{pitfalls.length}）</b>
+          {pitfallsFolded && <span className="exl-pitfall-preview">{pitfalls.slice(0, 3).map(pf => pf.title).join(' · ')}{pitfalls.length > 3 ? ` 等 ${pitfalls.length} 项` : ''}</span>}
+        </button>
+        <button type="button" className="rh-btn exl-pitfall-toggle" onClick={togglePitfallsFolded} aria-expanded={!pitfallsFolded}>
+          {pitfallsFolded ? '展开 ▾' : '收起 ▴'}
+        </button>
+      </div>
+      {!pitfallsFolded && <div className="exl-pitfall-list">
+        {pitfalls.slice(0, 4).map(pf => (
+          <div key={pf.id} className="exl-pitfall-row" data-sev={pf.severity}>
+            <span>
+              <b>{pf.title}</b> · {pf.message}
+              {pf.countdownText ? `（${pf.countdownText}）` : ''}
+            </span>
+            <span style={{ display: 'inline-flex', gap: 5, flex: 'none' }}>
+              <button type="button" className="rh-btn" onClick={() => setSel(pf.stopId)}>查看</button>
+              {adapter.swapPlanB && pf.recommendedPlanBId && (
+                <button
+                  type="button"
+                  className="rh-btn is-solid"
+                  onClick={() => void swapPlanB(pf.stopId, pf.kind === 'closed_day' ? 'closed' : pf.kind === 'weather_plan_b' ? 'rain' : 'crowd', pf.recommendedPlanBId).catch(e => setErr(e instanceof Error ? e.message : '没能切换 Plan B'))}
+                >一键换 {pf.recommendedPlanBName || 'Plan B'}</button>
+              )}
+            </span>
+          </div>
+        ))}
+      </div>}
     </div>}
     {pendingSug.map(s => <div key={s.id} className="exl-sug">
       <b>天气变了：{s.summary}</b>
