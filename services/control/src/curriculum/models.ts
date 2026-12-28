@@ -1107,10 +1107,12 @@ export function createModelService(options: ModelServiceOptions): ModelService {
     try {
       for (let index = 0; index < routes.length && attempts < 2; index += 1) {
         const candidate = routes[index]!;
-        const effectiveMax =
-          candidate.source === "external_magpie"
-            ? Math.max(requestedMax, 24_576)
-            : requestedMax;
+        const isReasoningModel =
+          candidate.source === "external_magpie" ||
+          /deepseek|r1|thinking|reasoner|o1|o3|o4|gpt-6/i.test(candidate.modelId);
+        const effectiveMax = isReasoningModel
+          ? Math.max(requestedMax, candidate.source === "external_magpie" ? 24_576 : 16_384)
+          : requestedMax;
         const requestedCny = estimateReservation(candidate, effectiveMax);
         const purpose = callOptions.purpose ?? "chat";
         if (!activeReservation) {
@@ -1152,17 +1154,46 @@ export function createModelService(options: ModelServiceOptions): ModelService {
           connection: "close",
           "user-agent": USER_AGENT,
         };
-        const signal = callOptions.signal ?? AbortSignal.timeout(180_000);
         attempts += 1;
-        let response: ModelTransportResponse;
-        try {
-          response = await transportCall(request.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(request.body),
-            signal,
-          });
-        } catch (error) {
+        let response: ModelTransportResponse | null = null;
+        let lastTransportErr: unknown = null;
+        const maxTransientAttempts = 2;
+        for (let transientTry = 0; transientTry < maxTransientAttempts; transientTry += 1) {
+          const signal = callOptions.signal ?? AbortSignal.timeout(180_000);
+          try {
+            const candidateResp = await transportCall(request.url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(request.body),
+              signal,
+            });
+            if (
+              (candidateResp.status === 502 || candidateResp.status === 503 || candidateResp.status === 504) &&
+              transientTry + 1 < maxTransientAttempts &&
+              !callOptions.signal?.aborted
+            ) {
+              await candidateResp.body?.cancel?.().catch(() => undefined);
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              continue;
+            }
+            response = candidateResp;
+            lastTransportErr = null;
+            break;
+          } catch (error) {
+            lastTransportErr = error;
+            if (
+              !callOptions.signal?.aborted &&
+              !isAbortError(error) &&
+              transientTry + 1 < maxTransientAttempts
+            ) {
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              continue;
+            }
+            break;
+          }
+        }
+        if (!response) {
+          const error = lastTransportErr;
           lastError = error;
           if (callOptions.signal?.aborted || isAbortError(error)) {
             await settleBudget(activeReservation, { usageKnown: false });

@@ -32,7 +32,9 @@ import type { SwarmService } from "../swarm/service";
 import type { CurriculumStore } from "./store";
 import { toPublicView } from "./store";
 import { intakeBrief } from "./learning";
+import { COGNITIVE_TIER_LABELS, buildTeachingBrief } from "./cognitive";
 import {
+  ensureLearnerProfile,
   isHttpUrl,
   isRecord,
   nowIso,
@@ -279,17 +281,31 @@ export function curriculumDeliverySchema(): JsonSchema {
 
 function projectContextJson(project: CurriculumProject): { [key: string]: SwarmJson } {
   const c = project.searchContract;
+  const profile = ensureLearnerProfile(project);
+  const teachingBrief = buildTeachingBrief(profile, "scout");
+  const cognitive = profile.cognitive;
   return {
     dossierId: project.id,
     subject: project.subject,
     depth: c.depth,
     pathBias: c.pathBias,
     goal: c.goal,
-    background: c.background,
+    background: [c.background, teachingBrief].filter(Boolean).join("\n\n"),
     constraints: c.constraints,
     targetUniversities: c.targetUniversities,
     materialTypes: c.materialTypes,
     queries: c.queries,
+    teachingBrief,
+    ...(cognitive
+      ? {
+          cognitive: {
+            tier: cognitive.tier,
+            mathCeiling: cognitive.mathCeiling,
+            explanationStyle: cognitive.explanationStyle,
+            confirmed: cognitive.confirmed,
+          },
+        }
+      : {}),
     ...(project.intake
       ? {
           intake: {
@@ -312,12 +328,29 @@ function projectContextJson(project: CurriculumProject): { [key: string]: SwarmJ
 export function buildDiscoveryContract(project: CurriculumProject): SwarmContract {
   const subject = text(project.subject, 120) || "课程";
   const c = project.searchContract;
+  const gapDiag = project.gapDiagnosis;
+  const selectedGaps =
+    gapDiag?.completed && gapDiag.useSwarmForGaps !== false
+      ? gapDiag.items
+          .filter((it) => it.selectedForSwarm && (it.level === "missing" || it.level === "shaky"))
+          .slice(0, 6)
+      : [];
   const themeScopes = (project.intake?.themeScope ?? [])
     .map((s) => text(s, 80))
     .filter(Boolean)
     .slice(0, 4);
-  const targets =
-    themeScopes.length >= 2
+  const targets = selectedGaps.length
+    ? selectedGaps.map((g, index) => ({
+        targetId: `G${String(index + 1).padStart(2, "0")}`,
+        label: g.name,
+        context: {
+          conceptId: g.conceptId,
+          level: g.level,
+          reason: g.reason,
+          subject,
+        },
+      }))
+    : themeScopes.length >= 2
       ? themeScopes.map((scope, index) => ({
           targetId: `theme-${index + 1}`,
           label: scope,
@@ -330,15 +363,31 @@ export function buildDiscoveryContract(project: CurriculumProject): SwarmContrac
         }))
       : undefined;
 
+  const profile = ensureLearnerProfile(project);
+  const tier = profile.cognitive?.tier ?? "undergrad";
+  const juniorFriendly =
+    tier === "k12_junior" || tier === "k12_senior" || tier === "general_zero";
+  const teachingBrief = buildTeachingBrief(profile, "scout");
+  const courseKind = juniorFriendly ? "系统入门与直观学习课程" : "大学级系统课程";
+  const gapSection = selectedGaps.length
+    ? `【GAP 前置补基模式】用户已上传原始学习材料，本次群研专门补齐下列诊断出的前置基础缺口（拿到后将与用户原材融合）：\n${selectedGaps.map((g, i) => `${i + 1}. ${g.name}（${g.level}）：${g.reason}`).join("\n")}`
+    : "";
   const question = [
-    `为「${subject}」构建大学级系统课程材料库（curriculum.discovery）。`,
-    `需覆盖：1) 名校公开大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威高校"}）；2) 核心教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 带字幕公开课视频；4) 开源 GitHub 代码仓或语料；5) exam_archive 人类社会真实试题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与学科经典迷思清单（knownPitfalls）。`,
+    selectedGaps.length
+      ? `为「${subject}」补齐前置 GAP 基础材料库（curriculum.discovery.gap）。`
+      : `为「${subject}」构建${courseKind}材料库（curriculum.discovery）。`,
+    gapSection,
+    juniorFriendly
+      ? `认知层级：${COGNITIVE_TIER_LABELS[tier]}。需覆盖：1) 入门友好的公开课/学习大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威公开课平台与基础课程"}）；2) 入门图解教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 可视化、生活化讲解的带字幕公开课视频；4) 轻量示例代码仓或直观语料；5) 基础练习题/入门验收题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与入门阶段经典迷思清单（knownPitfalls）。`
+      : `需覆盖：1) 名校公开大纲（${c.targetUniversities.length ? `优先 ${c.targetUniversities.join("、")}` : "权威高校"}）；2) 核心教材/讲义（标注 L1/L2/L3 难度分层，优先 1-hop 直链 PDF，无合法公开全文标 need_upload）；3) 带字幕公开课视频；4) 开源 GitHub 代码仓或语料；5) exam_archive 人类社会真实试题与解析（标注 hasSolutions）；6) 章节对齐表（moduleAlignment）与学科经典迷思清单（knownPitfalls）。`,
     c.goal && `学习目标：${c.goal}`,
+    c.background && `学习者背景：${c.background}`,
     project.intake && `学习者画像：\n${intakeBrief(project.intake)}`,
+    `认知画像与教学约束（材料检索与筛选必须遵守）：\n${teachingBrief}`,
   ]
     .filter(Boolean)
     .join("\n")
-    .slice(0, 1_900);
+    .slice(0, 2_800);
 
   const raw: SwarmContract = {
     version: 2,
@@ -605,13 +654,21 @@ export function buildSupplementContract(
     .map((m) => m.url)
     .slice(0, 20);
 
+  const supplementProfile = ensureLearnerProfile(project);
+  const supplementBrief = buildTeachingBrief(supplementProfile, "scout");
   const raw: SwarmContract = {
     version: 2,
     question: [
       `为「${text(project.subject, 100) || "课程"}」的目标「${label}」执行单缺口补件（curriculum.supplement，gapKind=${gapKind}）。`,
       input.reason ? `缺口说明：${text(input.reason, 400)}` : `定向补充：${dimLabel}。`,
+      project.searchContract.background &&
+        `学习者背景：${project.searchContract.background}`,
+      `认知画像与教学约束（补件材料必须贴合该认知层级）：\n${supplementBrief}`,
       "请避免重复现有链接，优先返回可验证直链与完整正文/目录/字幕/源码快照，并在 materials[*].targetIds 中写明目标 ID。",
-    ].join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 2_400),
     context: {
       ...projectContextJson(project),
       gapKind,
@@ -1648,7 +1705,7 @@ export class CurriculumSwarmService {
             }
             const assignedId = nextId();
             if (u) usedUrls.add(u);
-            existing.push({ ...incoming, id: assignedId });
+            existing.push({ ...incoming, id: assignedId, origin: "gap_swarm" });
             if (incoming.status === "kept") addedIds.push(assignedId);
           }
           current.materials = existing;
@@ -1663,14 +1720,24 @@ export class CurriculumSwarmService {
             }
           }
         } else {
-          // discovery：保留用户已上传材料，写入新一轮结构化藏书与大纲。
-          const uploads = current.materials.filter((m) => m.uploaded);
-          const merged: MaterialItem[] = [...uploads, ...parsedMaterials].map(
+          // discovery：绝对保留全部用户上传原材，融合新一轮结构化藏书与 GAP 补基材料。
+          const isGapMode = Boolean(
+            current.gapDiagnosis?.completed && current.gapDiagnosis.useSwarmForGaps !== false,
+          );
+          const uploads = current.materials
+            .filter((m) => m.uploaded || m.origin === "user_upload")
+            .map((m) => ({ ...m, origin: "user_upload" as const }));
+          const fetched = parsedMaterials.map((m) => ({
+            ...m,
+            origin: (isGapMode ? "gap_swarm" : "discovery") as "gap_swarm" | "discovery",
+          }));
+          const merged: MaterialItem[] = [...uploads, ...fetched].map(
             (material, index) => ({
               ...material,
-              id: material.uploaded
-                ? text(material.id, 40)
-                : `M${String(index + 1).padStart(2, "0")}`,
+              id:
+                material.uploaded || material.origin === "user_upload"
+                  ? text(material.id, 40)
+                  : `M${String(index + 1).padStart(2, "0")}`,
             }),
           );
           const seen = new Set<string>();

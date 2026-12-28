@@ -14,6 +14,7 @@ import vm from "node:vm";
 import { ApiFailure } from "../api/errors";
 import type { ModelService } from "./models";
 import { lensSpecOf } from "./profiler";
+import { buildTeachingBrief } from "./cognitive";
 import type { CurriculumStore } from "./store";
 import { toPublicView } from "./store";
 import {
@@ -369,6 +370,7 @@ export function createGameService(deps: {
       lessonTitles ? `本单元核心微课：${lessonTitles}` : "",
       focusConcept ? `本次特别聚焦概念/错因：${focusConcept}` : "",
       `学习者档位：${profile.calibratedDifficulty}${blindSpots ? `；近期高频盲点（可设计进关卡陷阱中）：${blindSpots}` : ""}`,
+      buildTeachingBrief(profile, "game"),
       anchorSummary ? `真实原书/代码参考片段：\n${anchorSummary}` : "",
       "请直接输出 ```json 元信息 + ```html 完整可运行微游戏（紧凑 160~240 行，确保零语法错误、一屏可玩、有趣且硬核）。",
     ]

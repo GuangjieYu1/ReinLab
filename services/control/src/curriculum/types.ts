@@ -7,7 +7,16 @@
  * universities 会映射成 background / targetUniversities。
  */
 
-export const CURRICULUM_SCHEMA_VERSION = 1;
+import {
+  inferCognitiveProfile,
+  normalizeCognitiveProfile,
+} from "./cognitive";
+import {
+  normalizeClassroomQuality,
+  normalizeVisualBlueprint,
+} from "./visual";
+
+export const CURRICULUM_SCHEMA_VERSION = 2;
 export const CURRICULUM_BUDGET_CNY = 10;
 export const PASS_RATIO = 0.8;
 export const MAX_MATERIAL_EXCERPT = 24_000;
@@ -46,7 +55,125 @@ export type Difficulty = (typeof DIFFICULTIES)[number];
 
 export type PriorLevel = "zero" | "beginner" | "intermediate" | "advanced";
 export type PreferredStyle = "platonic" | "direct" | "drill";
+
+export const COGNITIVE_TIERS = [
+  "k12_junior",
+  "k12_senior",
+  "general_zero",
+  "undergrad",
+  "practitioner",
+  "researcher",
+] as const;
+export type CognitiveTier = (typeof COGNITIVE_TIERS)[number];
+
+export const MATH_CEILINGS = [
+  "arithmetic",
+  "basic_algebra",
+  "high_school",
+  "undergrad",
+  "advanced",
+] as const;
+export type MathCeiling = (typeof MATH_CEILINGS)[number];
+
+export const EXPLANATION_STYLES = [
+  "concrete_first",
+  "example_first",
+  "formal_first",
+] as const;
+export type ExplanationStyle = (typeof EXPLANATION_STYLES)[number];
+
+export interface CognitiveProfile {
+  tier: CognitiveTier;
+  source: "explicit" | "inferred" | "legacy";
+  confidence: number; // 0..1
+  confirmed: boolean;
+  mathCeiling: MathCeiling;
+  allowedNotation: string[];
+  deferredTerms: string[];
+  analogyDomains: string[];
+  explanationStyle: ExplanationStyle;
+  knownConceptIds: string[];
+  learningGoal: string;
+  version: number;
+  updatedAt?: string;
+}
 export type NodeStatus = "locked" | "learning" | "mastered";
+
+export type MasteryPolicy = "legacy" | "dual_gate";
+export type MasteryPhase =
+  | "learning"
+  | "teachback"
+  | "exam_ready"
+  | "exam_active"
+  | "remediation"
+  | "mastered";
+
+export interface MasteryState {
+  policy: MasteryPolicy;
+  phase: MasteryPhase;
+  teachbackPassed: boolean;
+  practicalPassed: boolean;
+  weakConceptIds: string[];
+  activePatchId?: string;
+  closedBookExamId?: string;
+  updatedAt?: string;
+}
+
+export interface TeachBackTurn {
+  id: string;
+  role: "mentee" | "learner";
+  content: string;
+  at: string;
+}
+
+export interface TeachBackRubricScore {
+  coreCorrectness: number; // 0..40
+  ownWordsExample: number; // 0..20
+  misconceptionFix: number; // 0..25
+  boundaryTransfer: number; // 0..15
+  total: number; // 0..100
+  criticalMisconception: boolean;
+  passed: boolean;
+  feedback: string;
+  weakPoints: string[];
+}
+
+export interface TeachBackSession {
+  id: string;
+  nodeId: string;
+  patchId?: string;
+  menteeName: string;
+  /** 仅服务端保存，toPublicView 必须裁剪隐藏！ */
+  hiddenMisconception: string;
+  conceptIds: string[];
+  rounds: TeachBackTurn[];
+  learnerTurns: number;
+  status: "active" | "passed" | "failed";
+  verdict?: TeachBackRubricScore | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicTeachBackSession
+  extends Omit<TeachBackSession, "hiddenMisconception"> {}
+
+export interface RemediationPatch {
+  id: string;
+  nodeId: string;
+  source: "teachback" | "practical";
+  failedConceptIds: string[];
+  errorTypes: string[];
+  lessonNos: string[];
+  explanation: string;
+  example: string;
+  exercise: string;
+  materialIds: string[];
+  status: "awaiting_material" | "ready" | "studying" | "retest_ready" | "resolved";
+  lastAnswer?: string;
+  lastFeedback?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
 
 export type ModelUsage =
   | { prompt: number; completion: number }
@@ -115,6 +242,10 @@ export interface CurriculumExamRecord {
   attempts: CurriculumExamAttempt[];
   unlocked?: string | null;
   nodeStatus?: NodeStatus;
+  mode?: "full" | "targeted";
+  preservedScore?: number;
+  preservedMax?: number;
+  patchId?: string;
 }
 
 export interface PublicCurriculumExamQuestion
@@ -384,6 +515,38 @@ export interface LessonVariantRecord {
   usage?: ModelUsage;
 }
 
+export interface VisualBlueprint {
+  id: string;
+  conceptIds: string[];
+  required: boolean;
+  /** 本节最贴切的通用可视化隐喻（任意学科自由描述，如“可拨动指针的圆盘”“可折叠对比的矩形面积”“可调阻值电路回路”“概率分布直方图”） */
+  visualMetaphor: string;
+  objective: string;
+  /** 学习者可以动手调节的控件（如 ["调节周期模数 N (2~24)", "拖动步数滑块", "重置按钮"]） */
+  controls: string[];
+  /** 操作后界面上实时变化的观察量 */
+  observable: string;
+  /** POE：先预测 */
+  predict: string;
+  /** POE：再观察 */
+  observe: string;
+  /** POE：最后解释 */
+  explain: string;
+  /** 教具必须遵守的确定性规律/数学或逻辑不变量 */
+  invariants: string[];
+}
+
+export interface ClassroomQuality {
+  interactiveRequired: boolean;
+  interactiveSource: "native" | "factory" | "none";
+  warnings: string[];
+  unsupportedElements: string[];
+  fallbackSceneIds: string[];
+  repaired?: boolean;
+  checkedAt: string;
+  version: number;
+}
+
 export interface NodeLesson {
   no: string;
   title: string;
@@ -395,6 +558,14 @@ export interface NodeLesson {
   /** 四态引擎变体；不碰 classroom（模式 0 仍原样读取）。 */
   variants?: Partial<Record<LessonEngineId, LessonVariantRecord>>;
   progress: LessonProgress;
+  /** 本节覆盖的核心概念 ID（全学科通用，不做学科枚举）。 */
+  conceptIds?: string[];
+  /** 课程可视化蓝图；纯引入/小结课可为 null。 */
+  visualBlueprint?: VisualBlueprint | null;
+  /** 课堂生成指纹：认知画像 + 需求 + 蓝图 + 材料版本摘要。 */
+  generationFingerprint?: string;
+  /** 课堂幻灯片静态质检与通用教具补页记录。 */
+  quality?: ClassroomQuality | null;
 }
 
 export interface LessonPlanMark {
@@ -415,6 +586,14 @@ export interface CurriculumNode {
   masteredAt: string | null;
   /** 按单元缓存，同单元 12 节共享。 */
   anchors?: MaterialAnchorPack | null;
+  /** GAP 融合建图时的单元类型：前置补基或原材核心。 */
+  kind?: "prerequisite" | "core";
+  /** 本单元覆盖的概念 ID。 */
+  conceptIds?: string[];
+  /** 本单元绑定的用户原材 ID。 */
+  originalMaterialIds?: string[];
+  /** 双门掌握状态（费曼复述 + 闭卷实战）；旧档案缺省按 legacy 兼容。 */
+  mastery?: MasteryState;
 }
 
 export interface CurriculumMap {
@@ -666,6 +845,78 @@ export interface SyllabusEntry {
   url: string;
 }
 
+export type MaterialOrigin = "user_upload" | "gap_swarm" | "discovery";
+
+export interface ConceptEvidenceRef {
+  materialId: string;
+  chunkId?: string;
+  locator: string;
+}
+
+export interface ConceptNode {
+  id: string;
+  name: string;
+  description: string;
+  evidence: ConceptEvidenceRef[];
+}
+
+export interface ConceptDependencyEdge {
+  /** 必须先掌握的前置概念 ID。 */
+  from: string;
+  /** 依赖它的后续概念 ID。 */
+  to: string;
+  kind: "required" | "helpful";
+  reason: string;
+}
+
+export interface HiddenPrerequisite {
+  conceptId: string;
+  name: string;
+  requiredBy: string[];
+  evidence: string[];
+  confidence: number;
+}
+
+export interface TargetCompetency {
+  id: string;
+  description: string;
+  conceptIds: string[];
+}
+
+export interface ConceptGraphSummary {
+  version: number;
+  analyzedAt: string;
+  sourceIds: string[];
+  concepts: ConceptNode[];
+  dependencyEdges: ConceptDependencyEdge[];
+  hiddenPrerequisites: HiddenPrerequisite[];
+  targetCompetencies: TargetCompetency[];
+  partial?: boolean;
+  coverageNote?: string;
+}
+
+export type GapLevel = "solid" | "shaky" | "missing" | "unverified";
+
+export interface GapDiagnosisItem {
+  conceptId: string;
+  name: string;
+  level: GapLevel;
+  reason: string;
+  evidenceRound?: number;
+  selectedForSwarm: boolean;
+}
+
+export interface GapDiagnosisState {
+  graphVersion: number;
+  rounds: number;
+  active: boolean;
+  completed: boolean;
+  goal: string;
+  items: GapDiagnosisItem[];
+  useSwarmForGaps: boolean;
+  updatedAt: string;
+}
+
 export interface MaterialItem {
   id: string;
   type: MaterialType;
@@ -693,6 +944,10 @@ export interface MaterialItem {
   uploaded?: boolean;
   uploadNote?: string;
   uploadedAt?: string;
+  origin?: MaterialOrigin;
+  bundleSourceId?: string;
+  chunkCount?: number;
+  contentHash?: string;
 }
 
 export interface PublicMaterialItem extends Omit<MaterialItem, "excerpt"> {
@@ -846,6 +1101,8 @@ export interface LearnerProfile {
   hintLevelByNode?: Record<string, number>;
   /** 学习行为汇总（教学导演的感知输入）。 */
   behavior?: LearningBehavior;
+  /** 认知层级与表达边界；与 calibratedDifficulty 正交解耦。 */
+  cognitive?: CognitiveProfile;
 }
 
 export interface Checkpoint {
@@ -895,13 +1152,27 @@ export interface CurriculumProject {
   checkpoints: Checkpoint[];
   /** 导入来源（如 p_9a3883ebb8）；新档为空。 */
   sourceId?: string;
+  /** 01 咨询内多源材料解构出的概念依赖图。 */
+  conceptGraph?: ConceptGraphSummary | null;
+  /** 01 咨询内 5–8 轮苏格拉底 GAP 诊断状态。 */
+  gapDiagnosis?: GapDiagnosisState | null;
+  /** 费曼复述对局（按单元保存最近一局，hiddenMisconception 仅服务端可见）。 */
+  teachbacks?: Record<string, TeachBackSession>;
+  /** 定向回炉补洞卡（费曼或实战失败后自动生成）。 */
+  patches?: RemediationPatch[];
 }
 
 export interface CurriculumPublicView
-  extends Omit<CurriculumProject, "materials" | "exams" | "learnerProfile"> {
+  extends Omit<
+    CurriculumProject,
+    "materials" | "exams" | "learnerProfile" | "teachbacks"
+  > {
   materials: PublicMaterialItem[];
   exams: Record<string, PublicCurriculumExamRecord>;
   learnerProfile: LearnerProfile;
+  teachbacks: Record<string, PublicTeachBackSession>;
+  patches: RemediationPatch[];
+  closedBookNodeId?: string | null;
 }
 
 export interface TranscriptEntry {
@@ -1290,6 +1561,11 @@ export function normalizeLessonVariant(raw: unknown): LessonVariantRecord | null
  * pedagogicalMode 时保持缺省，绝不写默认值污染已有 JSON。
  */
 export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
+  if (isRecord(profile.cognitive)) {
+    profile.cognitive = normalizeCognitiveProfile(profile.cognitive);
+  } else if (profile.cognitive !== undefined) {
+    delete profile.cognitive;
+  }
   if (isRecord(profile.bktMastery)) {
     const mastery: Record<string, number> = {};
     for (const [key, value] of Object.entries(profile.bktMastery).slice(0, 64)) {
@@ -1321,6 +1597,9 @@ export function normalizeProfile(profile: LearnerProfile): LearnerProfile {
   if (profile.behavior !== undefined && !isRecord(profile.behavior)) delete profile.behavior;
   return profile;
 }
+
+/** 侧写规范化别名：保留并透传 cognitive，不丢任何已有字段。 */
+export const normalizeLearnerProfile = normalizeProfile;
 
 export function emptyIntake(): LearnerIntake {
   return {
@@ -1365,6 +1644,22 @@ export function normalizeIntake(raw: unknown): LearnerIntake {
 
 
 /** demo 的侧写兜底；读接口和公开投影都会调用，不落盘。 */
+function legacyCognitiveFor(
+  project: CurriculumProject,
+  profile: { priorLevel?: PriorLevel; targetDepth?: CurriculumDepth },
+): CognitiveProfile {
+  return inferCognitiveProfile(
+    {
+      subject: project.subject,
+      searchContract: project.searchContract,
+      intake: project.intake,
+      priorLevel: profile.priorLevel,
+      targetDepth: profile.targetDepth,
+    },
+    { legacy: true },
+  );
+}
+
 export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile {
   if (!Array.isArray(project.checkpoints)) project.checkpoints = [];
   const inferred = inferDepthAndDifficulty({ searchContract: project.searchContract });
@@ -1383,6 +1678,16 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
       manualNote: "",
       difficultyLocked: false,
       updatedAt: nowIso(),
+      cognitive: inferCognitiveProfile(
+        {
+          subject: project.subject,
+          searchContract: project.searchContract,
+          intake: project.intake,
+          priorLevel: inferred.priorLevel,
+          targetDepth: inferred.targetDepth,
+        },
+        { legacy: true },
+      ),
     };
     return project.learnerProfile;
   }
@@ -1402,6 +1707,11 @@ export function ensureLearnerProfile(project: CurriculumProject): LearnerProfile
   profile.difficultyLocked = !!profile.difficultyLocked;
   if (!["zero", "beginner", "intermediate", "advanced"].includes(profile.priorLevel))
     profile.priorLevel = inferred.priorLevel;
+  if (!isRecord(profile.cognitive)) {
+    profile.cognitive = legacyCognitiveFor(project, profile);
+  } else {
+    profile.cognitive = normalizeCognitiveProfile(profile.cognitive);
+  }
   return normalizeProfile(profile);
 }
 
@@ -1430,6 +1740,189 @@ export function createInitialProject(
     exams: {},
     learnerProfile: null,
     checkpoints: [],
+  };
+}
+
+const MATERIAL_ORIGINS: readonly MaterialOrigin[] = [
+  "user_upload",
+  "gap_swarm",
+  "discovery",
+];
+
+function normalizeMaterialOrigin(value: unknown): MaterialOrigin | undefined {
+  const raw = text(value, 32);
+  return MATERIAL_ORIGINS.includes(raw as MaterialOrigin)
+    ? (raw as MaterialOrigin)
+    : undefined;
+}
+
+function normalizeEvidenceRef(raw: unknown, fallbackMaterialId = ""): ConceptEvidenceRef | null {
+  if (typeof raw === "string") {
+    const locator = text(raw, 240);
+    if (!locator) return null;
+    return { materialId: fallbackMaterialId, locator };
+  }
+  if (!isRecord(raw)) return null;
+  const materialId = text(raw.materialId ?? raw.material ?? raw.sourceId, 80) || fallbackMaterialId;
+  const locator =
+    text(raw.locator ?? raw.location ?? raw.ref ?? raw.chunkId, 240) || "全文";
+  if (!materialId && !locator) return null;
+  const chunkId = text(raw.chunkId ?? raw.chunk_id, 80);
+  return {
+    materialId,
+    ...(chunkId ? { chunkId } : {}),
+    locator,
+  };
+}
+
+export function normalizeConceptGraph(raw: unknown): ConceptGraphSummary | null {
+  if (!isRecord(raw)) return null;
+  const sourceIds = stringList(raw.sourceIds, 64, 80);
+  const concepts: ConceptNode[] = [];
+  if (Array.isArray(raw.concepts)) {
+    for (const item of raw.concepts.filter(isRecord).slice(0, 120)) {
+      const id = text(item.id ?? item.conceptId, 80);
+      const name = text(item.name ?? item.title ?? id, 120);
+      if (!name && !id) continue;
+      const evidence: ConceptEvidenceRef[] = [];
+      if (Array.isArray(item.evidence)) {
+        for (const ref of item.evidence.slice(0, 12)) {
+          const normalized = normalizeEvidenceRef(ref, sourceIds[0] ?? "");
+          if (normalized) evidence.push(normalized);
+        }
+      }
+      concepts.push({
+        id: id || name,
+        name: name || id,
+        description: text(item.description ?? item.summary, 400),
+        evidence,
+      });
+    }
+  }
+  const dependencyEdges: ConceptDependencyEdge[] = [];
+  if (Array.isArray(raw.dependencyEdges)) {
+    for (const item of raw.dependencyEdges.filter(isRecord).slice(0, 200)) {
+      const from = text(item.from ?? item.prerequisite, 80);
+      const to = text(item.to ?? item.concept, 80);
+      if (!from || !to || from === to) continue;
+      dependencyEdges.push({
+        from,
+        to,
+        kind: text(item.kind, 20) === "helpful" ? "helpful" : "required",
+        reason: text(item.reason, 240),
+      });
+    }
+  }
+  const hiddenPrerequisites: HiddenPrerequisite[] = [];
+  if (Array.isArray(raw.hiddenPrerequisites)) {
+    for (const item of raw.hiddenPrerequisites.filter(isRecord).slice(0, 60)) {
+      const name = text(item.name ?? item.title ?? item.conceptId, 120);
+      const conceptId = text(item.conceptId ?? item.id, 80) || name;
+      if (!name && !conceptId) continue;
+      const evidence: string[] = [];
+      if (Array.isArray(item.evidence)) {
+        for (const ref of item.evidence.slice(0, 12)) {
+          if (typeof ref === "string") {
+            const value = text(ref, 240);
+            if (value) evidence.push(value);
+          } else if (isRecord(ref)) {
+            const materialId = text(ref.materialId ?? ref.material, 80);
+            const locator = text(ref.locator ?? ref.chunkId ?? ref.ref, 240);
+            const value = [materialId, locator].filter(Boolean).join(" · ");
+            if (value) evidence.push(value);
+          }
+        }
+      } else if (typeof item.evidence === "string") {
+        const value = text(item.evidence, 240);
+        if (value) evidence.push(value);
+      }
+      const confidenceRaw = Number(item.confidence);
+      hiddenPrerequisites.push({
+        conceptId: conceptId || name,
+        name: name || conceptId,
+        requiredBy: stringList(item.requiredBy, 12, 80),
+        evidence,
+        confidence: Number.isFinite(confidenceRaw)
+          ? Math.min(1, Math.max(0, confidenceRaw))
+          : 0.6,
+      });
+    }
+  }
+  const targetCompetencies: TargetCompetency[] = [];
+  if (Array.isArray(raw.targetCompetencies)) {
+    for (const item of raw.targetCompetencies.filter(isRecord).slice(0, 24)) {
+      const description = text(item.description ?? item.name ?? item.title, 300);
+      if (!description) continue;
+      const id = text(item.id, 80) || `T${targetCompetencies.length + 1}`;
+      targetCompetencies.push({
+        id,
+        description,
+        conceptIds: stringList(item.conceptIds, 24, 80),
+      });
+    }
+  }
+  const versionRaw = Math.floor(Number(raw.version));
+  const analyzedAt = text(raw.analyzedAt, 40) || nowIso();
+  return {
+    version: Number.isFinite(versionRaw) && versionRaw >= 1 ? versionRaw : 1,
+    analyzedAt,
+    sourceIds,
+    concepts,
+    dependencyEdges,
+    hiddenPrerequisites,
+    targetCompetencies,
+    ...(raw.partial === true ? { partial: true } : {}),
+    ...(text(raw.coverageNote, 400)
+      ? { coverageNote: text(raw.coverageNote, 400) }
+      : {}),
+  };
+}
+
+const GAP_LEVELS: readonly GapLevel[] = [
+  "solid",
+  "shaky",
+  "missing",
+  "unverified",
+];
+
+function normalizeGapLevel(value: unknown): GapLevel {
+  const raw = text(value, 20);
+  return GAP_LEVELS.includes(raw as GapLevel) ? (raw as GapLevel) : "unverified";
+}
+
+export function normalizeGapDiagnosis(raw: unknown): GapDiagnosisState | null {
+  if (!isRecord(raw)) return null;
+  const graphVersionRaw = Math.floor(Number(raw.graphVersion));
+  const roundsRaw = Math.floor(Number(raw.rounds));
+  const items: GapDiagnosisItem[] = [];
+  if (Array.isArray(raw.items)) {
+    for (const item of raw.items.filter(isRecord).slice(0, 80)) {
+      const conceptId = text(item.conceptId ?? item.id, 80);
+      const name = text(item.name ?? item.title, 120) || conceptId;
+      if (!conceptId && !name) continue;
+      const evidenceRoundRaw = Math.floor(Number(item.evidenceRound));
+      items.push({
+        conceptId: conceptId || name,
+        name: name || conceptId,
+        level: normalizeGapLevel(item.level),
+        reason: text(item.reason, 300),
+        ...(Number.isFinite(evidenceRoundRaw) && evidenceRoundRaw > 0
+          ? { evidenceRound: evidenceRoundRaw }
+          : {}),
+        selectedForSwarm: item.selectedForSwarm !== false,
+      });
+    }
+  }
+  return {
+    graphVersion:
+      Number.isFinite(graphVersionRaw) && graphVersionRaw >= 1 ? graphVersionRaw : 1,
+    rounds: Number.isFinite(roundsRaw) && roundsRaw > 0 ? roundsRaw : 0,
+    active: !!raw.active,
+    completed: !!raw.completed,
+    goal: text(raw.goal, 400),
+    items,
+    useSwarmForGaps: raw.useSwarmForGaps !== false,
+    updatedAt: text(raw.updatedAt, 40) || nowIso(),
   };
 }
 
@@ -1473,6 +1966,10 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
         }))
         .filter((b) => b.pointer)
     : undefined;
+  const origin = normalizeMaterialOrigin(raw.origin);
+  const bundleSourceId = text(raw.bundleSourceId, 120);
+  const chunkCountRaw = Math.floor(Number(raw.chunkCount));
+  const contentHash = text(raw.contentHash, 64);
   return {
     ...(raw as unknown as MaterialItem),
     id: text(raw.id, 40),
@@ -1504,6 +2001,12 @@ function normalizeMaterial(raw: unknown): MaterialItem | null {
     uploaded: !!raw.uploaded,
     uploadNote: raw.uploadNote ? text(raw.uploadNote, 200) : undefined,
     uploadedAt: raw.uploadedAt ? text(raw.uploadedAt, 40) : undefined,
+    ...(origin ? { origin } : {}),
+    ...(bundleSourceId ? { bundleSourceId } : {}),
+    ...(Number.isFinite(chunkCountRaw) && chunkCountRaw >= 0
+      ? { chunkCount: chunkCountRaw }
+      : {}),
+    ...(contentHash ? { contentHash } : {}),
   };
 }
 
@@ -1551,11 +2054,18 @@ function normalizeGeneration(raw: unknown): LessonGeneration {
   };
 }
 
-function normalizeLesson(raw: unknown, index: number): NodeLesson {
+function normalizeLesson(raw: unknown, index: number, nodeId = ""): NodeLesson {
   const record = isRecord(raw) ? raw : {};
   const no = /^\d{2}$/.test(text(record.no, 4))
     ? text(record.no, 2)
     : String(index + 1).padStart(2, "0");
+  const conceptIds = stringList(record.conceptIds, 24, 120);
+  const visualBlueprint = normalizeVisualBlueprint(
+    record.visualBlueprint,
+    nodeId ? `${nodeId}-${no}` : no,
+  );
+  const quality = normalizeClassroomQuality(record.quality);
+  const generationFingerprint = text(record.generationFingerprint, 128);
   const progress = isRecord(record.progress) ? record.progress : {};
   const classroom = isRecord(record.classroom)
     ? {
@@ -1586,6 +2096,19 @@ function normalizeLesson(raw: unknown, index: number): NodeLesson {
     gen: normalizeGeneration(record.gen),
     classroom,
     ...(isRecord(record.variants) ? { variants } : {}),
+    ...(Array.isArray(record.conceptIds) || conceptIds.length
+      ? { conceptIds }
+      : {}),
+    ...(record.visualBlueprint !== undefined
+      ? {
+          visualBlueprint:
+            record.visualBlueprint === null ? null : visualBlueprint,
+        }
+      : {}),
+    ...(generationFingerprint ? { generationFingerprint } : {}),
+    ...(record.quality !== undefined
+      ? { quality: record.quality === null ? null : quality }
+      : {}),
     progress: {
       page: Number.isFinite(Number(progress.page))
         ? Math.max(0, Math.round(Number(progress.page)))
@@ -1598,6 +2121,161 @@ function normalizeLesson(raw: unknown, index: number): NodeLesson {
         : [],
       at: progress.at ? text(progress.at, 40) : undefined,
     },
+  };
+}
+
+const MASTERY_POLICIES: readonly MasteryPolicy[] = ["legacy", "dual_gate"];
+const MASTERY_PHASES: readonly MasteryPhase[] = [
+  "learning",
+  "teachback",
+  "exam_ready",
+  "exam_active",
+  "remediation",
+  "mastered",
+];
+
+function clampScore(value: unknown, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(max, Math.max(0, Math.round(n)));
+}
+
+export function normalizeMasteryState(raw: unknown): MasteryState | null {
+  if (!isRecord(raw)) return null;
+  const rawPolicy = text(raw.policy, 20);
+  const policy: MasteryPolicy = MASTERY_POLICIES.includes(
+    rawPolicy as MasteryPolicy,
+  )
+    ? (rawPolicy as MasteryPolicy)
+    : "legacy";
+  const rawPhase = text(raw.phase, 20);
+  const phase: MasteryPhase = MASTERY_PHASES.includes(rawPhase as MasteryPhase)
+    ? (rawPhase as MasteryPhase)
+    : "learning";
+  const activePatchId = text(raw.activePatchId, 80);
+  const closedBookExamId = text(raw.closedBookExamId, 80);
+  const updatedAt = text(raw.updatedAt, 40);
+  return {
+    policy,
+    phase,
+    teachbackPassed: raw.teachbackPassed === true,
+    practicalPassed: raw.practicalPassed === true,
+    weakConceptIds: stringList(raw.weakConceptIds, 32, 160),
+    ...(activePatchId ? { activePatchId } : {}),
+    ...(closedBookExamId ? { closedBookExamId } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function normalizeTeachBackRubric(raw: unknown): TeachBackRubricScore | null {
+  if (!isRecord(raw)) return null;
+  const coreCorrectness = clampScore(raw.coreCorrectness, 40);
+  const ownWordsExample = clampScore(raw.ownWordsExample, 20);
+  const misconceptionFix = clampScore(raw.misconceptionFix, 25);
+  const boundaryTransfer = clampScore(raw.boundaryTransfer, 15);
+  return {
+    coreCorrectness,
+    ownWordsExample,
+    misconceptionFix,
+    boundaryTransfer,
+    total: coreCorrectness + ownWordsExample + misconceptionFix + boundaryTransfer,
+    criticalMisconception: raw.criticalMisconception === true,
+    passed: raw.passed === true,
+    feedback: text(raw.feedback, 2_000),
+    weakPoints: stringList(raw.weakPoints, 12, 200),
+  };
+}
+
+function normalizeTeachBackSession(
+  raw: unknown,
+  fallbackNodeId: string,
+): TeachBackSession | null {
+  if (!isRecord(raw)) return null;
+  const id = text(raw.id, 80) || `tb-${fallbackNodeId}`;
+  const nodeId = text(raw.nodeId, 12) || fallbackNodeId;
+  const rounds: TeachBackTurn[] = Array.isArray(raw.rounds)
+    ? raw.rounds
+        .filter(isRecord)
+        .slice(-80)
+        .map((turn, index) => ({
+          id: text(turn.id, 80) || `t${index + 1}`,
+          role: turn.role === "learner" ? "learner" : "mentee",
+          content: text(turn.content, 4_000),
+          at: text(turn.at, 40) || nowIso(),
+        }))
+    : [];
+  const patchId = text(raw.patchId, 80);
+  const rawStatus = text(raw.status, 20);
+  const status: TeachBackSession["status"] =
+    rawStatus === "passed" || rawStatus === "failed" ? rawStatus : "active";
+  return {
+    id,
+    nodeId,
+    ...(patchId ? { patchId } : {}),
+    menteeName: text(raw.menteeName, 80) || "困惑学徒",
+    hiddenMisconception: text(raw.hiddenMisconception, 2_000),
+    conceptIds: stringList(raw.conceptIds, 16, 120),
+    rounds,
+    learnerTurns: Math.max(0, Math.round(Number(raw.learnerTurns) || 0)),
+    status,
+    verdict:
+      raw.verdict === undefined
+        ? null
+        : raw.verdict === null
+          ? null
+          : normalizeTeachBackRubric(raw.verdict),
+    createdAt: text(raw.createdAt, 40) || nowIso(),
+    updatedAt: text(raw.updatedAt, 40) || nowIso(),
+  };
+}
+
+const PATCH_SOURCES: readonly RemediationPatch["source"][] = [
+  "teachback",
+  "practical",
+];
+const PATCH_STATUSES: readonly RemediationPatch["status"][] = [
+  "awaiting_material",
+  "ready",
+  "studying",
+  "retest_ready",
+  "resolved",
+];
+
+export function normalizeRemediationPatch(raw: unknown): RemediationPatch | null {
+  if (!isRecord(raw)) return null;
+  const id = text(raw.id, 80);
+  const nodeId = text(raw.nodeId, 12);
+  if (!id) return null;
+  const source: RemediationPatch["source"] = PATCH_SOURCES.includes(
+    text(raw.source, 20) as RemediationPatch["source"],
+  )
+    ? (text(raw.source, 20) as RemediationPatch["source"])
+    : "teachback";
+  const rawStatus = text(raw.status, 24);
+  const status: RemediationPatch["status"] = PATCH_STATUSES.includes(
+    rawStatus as RemediationPatch["status"],
+  )
+    ? (rawStatus as RemediationPatch["status"])
+    : "ready";
+  const lastAnswer = text(raw.lastAnswer, 4_000);
+  const lastFeedback = text(raw.lastFeedback, 2_000);
+  const resolvedAt = text(raw.resolvedAt, 40);
+  return {
+    id,
+    nodeId,
+    source,
+    failedConceptIds: stringList(raw.failedConceptIds, 16, 160),
+    errorTypes: stringList(raw.errorTypes, 12, 80),
+    lessonNos: stringList(raw.lessonNos, 12, 12),
+    explanation: text(raw.explanation, 2_000),
+    example: text(raw.example, 2_000),
+    exercise: text(raw.exercise, 2_000),
+    materialIds: stringList(raw.materialIds, 12, 80),
+    status,
+    ...(lastAnswer ? { lastAnswer } : {}),
+    ...(lastFeedback ? { lastFeedback } : {}),
+    createdAt: text(raw.createdAt, 40) || nowIso(),
+    ...(resolvedAt ? { resolvedAt } : {}),
   };
 }
 
@@ -1622,8 +2300,21 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
       : record.anchors === null
         ? null
         : normalizeAnchorPack(record.anchors, id);
+  const kind =
+    text(record.kind, 20) === "prerequisite" || text(record.kind, 20) === "core"
+      ? (text(record.kind, 20) as "prerequisite" | "core")
+      : undefined;
+  const conceptIds = Array.isArray(record.conceptIds)
+    ? stringList(record.conceptIds, 16, 80)
+    : undefined;
+  const originalMaterialIds = Array.isArray(record.originalMaterialIds)
+    ? stringList(record.originalMaterialIds, 12, 80)
+    : undefined;
+  const mastery = normalizeMasteryState(record.mastery);
+  const nodeRecord = { ...(record as unknown as Record<string, unknown>) };
+  delete nodeRecord.mastery;
   return {
-    ...(record as unknown as CurriculumNode),
+    ...(nodeRecord as unknown as CurriculumNode),
     id,
     title: text(record.title, 120),
     summary: text(record.summary, 600),
@@ -1633,13 +2324,19 @@ function normalizeNode(raw: unknown, index: number): CurriculumNode {
     objectives: stringList(record.objectives, 6, 240),
     status,
     lessons: Array.isArray(record.lessons)
-      ? record.lessons.map((lesson, lessonIndex) => normalizeLesson(lesson, lessonIndex))
+      ? record.lessons.map((lesson, lessonIndex) =>
+          normalizeLesson(lesson, lessonIndex, id),
+        )
       : [],
     lessonPlan: isRecord(record.lessonPlan)
       ? { at: text(record.lessonPlan.at, 40) }
       : null,
     masteredAt: record.masteredAt ? text(record.masteredAt, 40) : null,
     ...(anchors !== undefined ? { anchors } : {}),
+    ...(kind ? { kind } : {}),
+    ...(conceptIds ? { conceptIds } : {}),
+    ...(originalMaterialIds ? { originalMaterialIds } : {}),
+    ...(mastery ? { mastery } : {}),
   };
 }
 
@@ -1785,8 +2482,56 @@ export function normalizeProject(
         attempts: Array.isArray(exam.attempts)
           ? (exam.attempts.filter(isRecord) as unknown as CurriculumExamAttempt[])
           : [],
+        ...(exam.mode === "targeted" || exam.mode === "full"
+          ? { mode: exam.mode }
+          : {}),
+        ...(Number.isFinite(Number(exam.preservedScore))
+          ? { preservedScore: Math.max(0, Number(exam.preservedScore)) }
+          : {}),
+        ...(Number.isFinite(Number(exam.preservedMax))
+          ? { preservedMax: Math.max(0, Number(exam.preservedMax)) }
+          : {}),
+        ...(text(exam.patchId, 80) ? { patchId: text(exam.patchId, 80) } : {}),
       };
     }
+  }
+
+  const teachbacks: Record<string, TeachBackSession> = {};
+  if (isRecord(record.teachbacks)) {
+    for (const [nodeId, rawSession] of Object.entries(record.teachbacks).slice(0, 64)) {
+      const key = text(nodeId, 12) || nodeId;
+      const session = normalizeTeachBackSession(rawSession, key);
+      if (key && session) teachbacks[key] = session;
+    }
+  }
+  const patches: RemediationPatch[] = [];
+  if (Array.isArray(record.patches)) {
+    for (const item of record.patches.slice(-200)) {
+      const patch = normalizeRemediationPatch(item);
+      if (patch) patches.push(patch);
+    }
+  }
+
+  const normalizedSearchContract = normalizeSearchContract(record.searchContract);
+  const normalizedIntake = isRecord(record.intake)
+    ? normalizeIntake(record.intake)
+    : undefined;
+  const normalizedLearnerProfile = isRecord(record.learnerProfile)
+    ? normalizeProfile(record.learnerProfile as unknown as LearnerProfile)
+    : null;
+  const normalizedConceptGraph = normalizeConceptGraph(record.conceptGraph);
+  const normalizedGapDiagnosis = normalizeGapDiagnosis(record.gapDiagnosis);
+  if (normalizedLearnerProfile && !isRecord(normalizedLearnerProfile.cognitive)) {
+    normalizedLearnerProfile.cognitive = inferCognitiveProfile(
+      {
+        subject: text(record.subject, 120),
+        searchContract: normalizedSearchContract,
+        intake: normalizedIntake,
+        priorLevel: normalizedLearnerProfile.priorLevel,
+        targetDepth: normalizedLearnerProfile.targetDepth,
+      },
+      { legacy: true },
+    );
   }
 
   return {
@@ -1822,7 +2567,7 @@ export function normalizeProject(
         : [],
       ready: !!clarifyRaw.ready,
     },
-    searchContract: normalizeSearchContract(record.searchContract),
+    searchContract: normalizedSearchContract,
     contractConfirmed: !!record.contractConfirmed,
     scout: isRecord(record.scout) ? (record.scout as unknown as ScoutState) : null,
     syllabi: Array.isArray(record.syllabi)
@@ -1858,21 +2603,27 @@ export function normalizeProject(
     ...(isRecord(record.games)
       ? { games: record.games as Record<string, TutorGameArtifact[]> }
       : {}),
-    ...(isRecord(record.intake)
-      ? { intake: normalizeIntake(record.intake) }
-      : {}),
+    ...(isRecord(record.teachbacks) ? { teachbacks } : {}),
+    ...(Array.isArray(record.patches) ? { patches } : {}),
+    ...(normalizedIntake ? { intake: normalizedIntake } : {}),
     ...(Array.isArray(record.behaviorLog)
       ? { behaviorLog: (record.behaviorLog.filter(isRecord) as unknown as BehaviorEvent[]).slice(-300) }
       : {}),
     exams,
-    learnerProfile: isRecord(record.learnerProfile)
-      ? normalizeProfile(
-          record.learnerProfile as unknown as LearnerProfile,
-        )
-      : null,
+    learnerProfile: normalizedLearnerProfile,
     checkpoints: Array.isArray(record.checkpoints)
       ? (record.checkpoints.filter(isRecord) as unknown as Checkpoint[])
       : [],
     sourceId: record.sourceId ? text(record.sourceId, 80) : undefined,
+    ...(record.conceptGraph === null
+      ? { conceptGraph: null }
+      : normalizedConceptGraph
+        ? { conceptGraph: normalizedConceptGraph }
+        : {}),
+    ...(record.gapDiagnosis === null
+      ? { gapDiagnosis: null }
+      : normalizedGapDiagnosis
+        ? { gapDiagnosis: normalizedGapDiagnosis }
+        : {}),
   };
 }

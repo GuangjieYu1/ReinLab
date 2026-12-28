@@ -1,5 +1,166 @@
 import { request, requestBinary } from './research-live';
 
+export type CognitiveTier =
+  | 'k12_junior'
+  | 'k12_senior'
+  | 'general_zero'
+  | 'undergrad'
+  | 'practitioner'
+  | 'researcher';
+
+export type MathCeiling =
+  | 'arithmetic'
+  | 'basic_algebra'
+  | 'high_school'
+  | 'undergrad'
+  | 'advanced';
+
+export type ExplanationStyle =
+  | 'concrete_first'
+  | 'example_first'
+  | 'formal_first';
+
+export interface CognitiveProfileDto {
+  tier: CognitiveTier;
+  source: 'explicit' | 'inferred' | 'legacy';
+  confidence: number;
+  confirmed: boolean;
+  mathCeiling: MathCeiling;
+  allowedNotation: string[];
+  deferredTerms: string[];
+  analogyDomains: string[];
+  explanationStyle: ExplanationStyle;
+  knownConceptIds: string[];
+  learningGoal: string;
+  version: number;
+  updatedAt?: string;
+}
+
+export const COGNITIVE_TIER_OPTIONS: Array<{
+  value: CognitiveTier;
+  label: string;
+  ceiling: MathCeiling;
+  style: ExplanationStyle;
+}> = [
+  { value: 'k12_junior', label: '初中阶段', ceiling: 'basic_algebra', style: 'concrete_first' },
+  { value: 'k12_senior', label: '高中阶段', ceiling: 'high_school', style: 'example_first' },
+  { value: 'general_zero', label: '零基础通识', ceiling: 'arithmetic', style: 'concrete_first' },
+  { value: 'undergrad', label: '大学本科', ceiling: 'undergrad', style: 'example_first' },
+  { value: 'practitioner', label: '工程实战', ceiling: 'high_school', style: 'example_first' },
+  { value: 'researcher', label: '研究进阶', ceiling: 'advanced', style: 'formal_first' },
+];
+
+export const MATH_CEILING_LABELS: Record<MathCeiling, string> = {
+  arithmetic: '算术与直觉',
+  basic_algebra: '基础代数',
+  high_school: '高中数学',
+  undergrad: '大学高数/线代',
+  advanced: '高等抽象数学',
+};
+
+export const EXPLANATION_STYLE_LABELS: Record<ExplanationStyle, string> = {
+  concrete_first: '先具象动手，再抽象概念',
+  example_first: '先典型例题，再归纳规律',
+  formal_first: '先严格定义，再推导应用',
+};
+
+export interface VisualBlueprintDto {
+  id: string;
+  conceptIds: string[];
+  required: boolean;
+  visualMetaphor: string;
+  objective: string;
+  controls: string[];
+  observable: string;
+  predict: string;
+  observe: string;
+  explain: string;
+  invariants: string[];
+}
+
+export interface ClassroomQualityDto {
+  interactiveRequired: boolean;
+  interactiveSource: 'native' | 'factory' | 'none';
+  warnings: string[];
+  unsupportedElements: string[];
+  fallbackSceneIds: string[];
+  repaired?: boolean;
+  checkedAt: string;
+  version: number;
+}
+
+export type MaterialOrigin = 'user_upload' | 'gap_swarm' | 'discovery';
+
+export interface ConceptGraphSummaryDto {
+  version: number;
+  analyzedAt: string;
+  sourceIds: string[];
+  concepts: Array<{ id: string; name: string; description: string; evidence: Array<{ materialId: string; chunkId?: string; locator: string }> }>;
+  dependencyEdges: Array<{ from: string; to: string; kind: 'required' | 'helpful'; reason: string }>;
+  hiddenPrerequisites: Array<{ conceptId: string; name: string; requiredBy: string[]; evidence: string[]; confidence: number }>;
+  targetCompetencies: Array<{ id: string; description: string; conceptIds: string[] }>;
+  partial?: boolean;
+  coverageNote?: string;
+}
+
+export interface GapDiagnosisItemDto {
+  conceptId: string;
+  name: string;
+  level: 'solid' | 'shaky' | 'missing' | 'unverified';
+  reason: string;
+  evidenceRound?: number;
+  selectedForSwarm: boolean;
+}
+
+export interface GapDiagnosisStateDto {
+  graphVersion: number;
+  rounds: number;
+  active: boolean;
+  completed: boolean;
+  goal: string;
+  items: GapDiagnosisItemDto[];
+  useSwarmForGaps: boolean;
+  updatedAt: string;
+}
+
+export type MasteryPolicy = 'legacy' | 'dual_gate';
+export type MasteryPhase =
+  | 'learning'
+  | 'teachback'
+  | 'exam_ready'
+  | 'exam_active'
+  | 'remediation'
+  | 'mastered';
+
+export interface MasteryStateDto {
+  policy: MasteryPolicy;
+  phase: MasteryPhase;
+  teachbackPassed: boolean;
+  practicalPassed: boolean;
+  weakConceptIds: string[];
+  activePatchId?: string;
+  closedBookExamId?: string;
+  updatedAt?: string;
+}
+
+export interface RemediationPatchDto {
+  id: string;
+  nodeId: string;
+  source: 'teachback' | 'practical';
+  failedConceptIds: string[];
+  errorTypes: string[];
+  lessonNos: string[];
+  explanation: string;
+  example: string;
+  exercise: string;
+  materialIds: string[];
+  status: 'awaiting_material' | 'ready' | 'studying' | 'retest_ready' | 'resolved';
+  lastAnswer?: string;
+  lastFeedback?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
 export interface TtsAudioResult {
   blob: Blob;
   url: string;

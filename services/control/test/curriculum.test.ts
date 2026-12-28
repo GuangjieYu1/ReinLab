@@ -24,9 +24,18 @@ import {
   type CurriculumProject,
   type NodeLesson,
 } from "../src/curriculum/types";
-import { createModelService, type ModelTransport } from "../src/curriculum/models";
+import { createModelService, type ModelService, type ModelTransport } from "../src/curriculum/models";
 import { createCurriculumLearning } from "../src/curriculum/learning";
-import { createCurriculumSwarm } from "../src/curriculum/swarm";
+import {
+  buildDiscoveryContract,
+  buildSupplementContract,
+  createCurriculumSwarm,
+} from "../src/curriculum/swarm";
+import {
+  buildTeachingBrief,
+  inferCognitiveProfile,
+  mergeCognitivePatch,
+} from "../src/curriculum/cognitive";
 import { createOpenmaicService } from "../src/curriculum/openmaic";
 import {
   createPreviewService,
@@ -1356,6 +1365,565 @@ describe("OpenMAIC 与考试", () => {
       "learning",
     );
     modelMode.grade = "pass";
+  });
+});
+
+describe("认知画像与 v1.0 兼容", () => {
+  it("v1.0 旧档案缺 cognitive 时归一化为 legacy 默认画像且不重写旧进度/材料/课堂/考试", async () => {
+    const legacyId = randomUUID();
+    await addDossier(legacyId, A, "curriculum", "旧版 v1.0 课程");
+    const legacy = {
+      id: legacyId,
+      subject: "初等数论",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+      step: 4,
+      schemaVersion: 1,
+      revision: 3,
+      clarify: {
+        messages: [
+          {
+            role: "user",
+            content: "想学初等数论",
+            at: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        ready: true,
+      },
+      searchContract: {
+        depth: "读懂文献",
+        pathBias: "双轨并重",
+        goal: "能读懂初等数论",
+        background: "学过整数与余数",
+        constraints: "",
+        targetUniversities: [],
+        materialTypes: ["textbook"],
+        queries: ["elementary number theory"],
+      },
+      contractConfirmed: true,
+      scout: null,
+      syllabi: [],
+      materials: [
+        {
+          id: "M01",
+          type: "textbook",
+          title: "初等数论",
+          source: "测试",
+          url: "https://example.com/number-theory.pdf",
+          needsUpload: false,
+          status: "kept",
+          reason: "主教材",
+          excerpt: "正文片段：同余是余数相等的抽象。",
+        },
+      ],
+      map: {
+        title: "旧版地图",
+        rationale: "保留",
+        at: "2026-01-02T00:00:00.000Z",
+      },
+      nodes: [
+        {
+          id: "U1",
+          title: "同余",
+          summary: "理解同余",
+          prerequisites: [],
+          boundMaterials: ["M01"],
+          materialScopes: { M01: "第一章" },
+          objectives: ["能够解释同余"],
+          status: "learning",
+          lessons: [
+            {
+              no: "01",
+              title: "余数与同余",
+              points: ["余数"],
+              anchor: "[M01] 第一章",
+              requirement: "讲清余数与同余",
+              gen: { status: "succeeded", jobId: "job-old" },
+              classroom: {
+                id: "c-old",
+                stage: "stage-1",
+                scenes: [{ title: "旧课堂第 1 页" }],
+                fetchedAt: "2026-01-02T00:00:00.000Z",
+                url: "https://example.com/classroom",
+              },
+              progress: {
+                page: 1,
+                seen: [0, 1],
+                at: "2026-01-02T00:00:00.000Z",
+              },
+            },
+          ],
+          lessonPlan: { at: "2026-01-02T00:00:00.000Z" },
+          masteredAt: null,
+        },
+      ],
+      tutor: {},
+      exams: {
+        U1: {
+          id: "E-old",
+          at: "2026-01-02T00:00:00.000Z",
+          calibratedDifficulty: "L2",
+          calibrationNote: "旧卷",
+          questions: [
+            {
+              id: "Q1",
+              archetype: "concept_probe",
+              sourceOrigin: "旧卷",
+              difficultyTag: "L2",
+              prompt: "什么是同余？",
+              objectiveRefs: [1],
+              materialRefs: ["M01"],
+              rubric: [{ criterion: "要点", points: 10 }],
+              max: 10,
+              referenceAnswer: "余数相同",
+            },
+          ],
+          attempts: [
+            {
+              at: "2026-01-02T00:00:00.000Z",
+              examId: "E-old",
+              answers: [{ id: "Q1", answer: "余数相同" }],
+              results: [],
+              total: 10,
+              max: 10,
+              ratio: 1,
+              passed: true,
+              threshold: 0.8,
+            },
+          ],
+          unlocked: "U2",
+        },
+      },
+      learnerProfile: {
+        priorLevel: "beginner",
+        priorSummary: "学过整数与余数",
+        targetDepth: "读懂文献",
+        calibratedDifficulty: "L2",
+        preferredStyle: "platonic",
+        masteredConcepts: ["余数"],
+        recurringBlindSpots: [],
+        manualNote: "",
+        difficultyLocked: false,
+        updatedAt: "2026-01-02T00:00:00.000Z",
+      },
+      checkpoints: [],
+    };
+    const file = store.curriculumPath(A, legacyId);
+    await mkdir(path.dirname(file), { recursive: true });
+    const serialized = JSON.stringify(legacy);
+    await writeFile(file, serialized, "utf8");
+
+    const response = await api(`/v1/curriculum/dossiers/${legacyId}`);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    const project = body.project;
+    expect(project.learnerProfile.cognitive).toMatchObject({
+      source: "legacy",
+      confirmed: false,
+    });
+    expect(project.learnerProfile.cognitive.tier).toBeTruthy();
+    expect(project.learnerProfile.cognitive.mathCeiling).toBeTruthy();
+    expect(project.learnerProfile.cognitive.version).toBeGreaterThanOrEqual(1);
+
+    const node = project.nodes.find((item: { id: string }) => item.id === "U1");
+    expect(node.status).toBe("learning");
+    expect(node.lessons[0].gen.status).toBe("succeeded");
+    expect(node.lessons[0].classroom.id).toBe("c-old");
+    expect(node.lessons[0].progress).toMatchObject({ page: 1, seen: [0, 1] });
+    expect(project.exams.U1.id).toBe("E-old");
+    expect(project.exams.U1.unlocked).toBe("U2");
+    expect(project.exams.U1.attempts[0].ratio).toBe(1);
+    expect(project.materials[0].excerptPreview).toContain("正文片段");
+    // 读取旧档不能触发磁盘重写。
+    expect(await readFile(file, "utf8")).toBe(serialized);
+  });
+
+  it("初中生开课澄清推断 k12_junior / basic_algebra / concrete_first", async () => {
+    const juniorId = randomUUID();
+    await addDossier(juniorId, A, "curriculum", "初中生学同余");
+    const response = await api(`/v1/curriculum/dossiers/${juniorId}/clarify`, {
+      method: "POST",
+      body: JSON.stringify({
+        message: "我是初中生，刚学过简单方程，想弄懂同余是什么意思。",
+      }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.project.learnerProfile.cognitive).toMatchObject({
+      tier: "k12_junior",
+      mathCeiling: "basic_algebra",
+      explanationStyle: "concrete_first",
+      confirmed: false,
+    });
+    const reread = await api(`/v1/curriculum/dossiers/${juniorId}`);
+    const rereadBody = await reread.json();
+    expect(rereadBody.project.learnerProfile.cognitive.tier).toBe("k12_junior");
+    expect(rereadBody.project.learnerProfile.cognitive.mathCeiling).toBe(
+      "basic_algebra",
+    );
+    expect(rereadBody.project.learnerProfile.cognitive.explanationStyle).toBe(
+      "concrete_first",
+    );
+
+    // 文本线索识别覆盖各认知层级，默认回落大学本科。
+    expect(inferCognitiveProfile({ textHint: "初一学生" }).tier).toBe("k12_junior");
+    expect(inferCognitiveProfile({ textHint: "middle school" }).tier).toBe(
+      "k12_junior",
+    );
+    expect(inferCognitiveProfile({ textHint: "高中生" }).tier).toBe("k12_senior");
+    expect(inferCognitiveProfile({ textHint: "完全没学过，纯小白" }).tier).toBe(
+      "general_zero",
+    );
+    expect(inferCognitiveProfile({ textHint: "我是程序员，想落地写项目" }).tier).toBe(
+      "practitioner",
+    );
+    expect(inferCognitiveProfile({ textHint: "博士在读，要读论文发论文" }).tier).toBe(
+      "researcher",
+    );
+    expect(inferCognitiveProfile({ textHint: "想系统学习一门学科" }).tier).toBe(
+      "undergrad",
+    );
+  });
+
+  it("PUT profile 持久化 confirmed 与 version 递增；后续 clarify 与 L1→L2 升档不改写已确认 tier", async () => {
+    const id = randomUUID();
+    await addDossier(id, A, "curriculum", "确认认知边界");
+    await seedProject(A, id, "综合数学", (project) => {
+      seedExamProject(project);
+      project.exams.U1.calibratedDifficulty = "L1";
+      project.learnerProfile = {
+        priorLevel: "beginner",
+        priorSummary: "初中基础",
+        targetDepth: "读懂文献",
+        calibratedDifficulty: "L1",
+        preferredStyle: "platonic",
+        masteredConcepts: [],
+        recurringBlindSpots: [],
+        manualNote: "",
+        difficultyLocked: false,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    const before = await store.read(A, id);
+    const beforeVersion = before.learnerProfile?.cognitive?.version ?? 1;
+    expect(before.learnerProfile?.cognitive?.source).toBe("legacy");
+
+    const updated = await api(`/v1/curriculum/dossiers/${id}/profile`, {
+      method: "PUT",
+      body: JSON.stringify({
+        cognitive: { tier: "k12_junior", learningGoal: "看懂同余" },
+      }),
+    });
+    expect(updated.status).toBe(200);
+    const updatedBody = await updated.json();
+    expect(updatedBody.learnerProfile.cognitive).toMatchObject({
+      tier: "k12_junior",
+      source: "explicit",
+      confirmed: true,
+      confidence: 1,
+      mathCeiling: "basic_algebra",
+      explanationStyle: "concrete_first",
+      version: beforeVersion + 1,
+    });
+    expect(updatedBody.learnerProfile.cognitive.updatedAt).toBeTruthy();
+    const onDisk = JSON.parse(
+      await readFile(store.curriculumPath(A, id), "utf8"),
+    );
+    expect(onDisk.learnerProfile.cognitive.confirmed).toBe(true);
+    expect(onDisk.learnerProfile.cognitive.version).toBe(beforeVersion + 1);
+
+    const clarified = await api(`/v1/curriculum/dossiers/${id}/clarify`, {
+      method: "POST",
+      body: JSON.stringify({
+        message: "其实我是高中生，想了解微积分和群论。",
+      }),
+    });
+    expect(clarified.status).toBe(200);
+    const clarifiedBody = await clarified.json();
+    expect(clarifiedBody.project.learnerProfile.cognitive).toMatchObject({
+      tier: "k12_junior",
+      source: "explicit",
+      confirmed: true,
+      version: beforeVersion + 1,
+      mathCeiling: "basic_algebra",
+      explanationStyle: "concrete_first",
+    });
+
+    modelMode.grade = "pass";
+    const submitted = await api(
+      `/v1/curriculum/dossiers/${id}/nodes/U1/exam/submit`,
+      {
+        method: "POST",
+        body: JSON.stringify({ answers: { Q1: "答", Q2: "答", Q3: "答" } }),
+      },
+    );
+    expect(submitted.status).toBe(200);
+    const submittedBody = await submitted.json();
+    expect(submittedBody.result.passed).toBe(true);
+    expect(submittedBody.result.ratio).toBeGreaterThanOrEqual(0.92);
+    expect(submittedBody.project.learnerProfile.calibratedDifficulty).toBe("L2");
+    expect(submittedBody.project.learnerProfile.cognitive.tier).toBe("k12_junior");
+    expect(submittedBody.project.learnerProfile.cognitive.confirmed).toBe(true);
+    expect(submittedBody.project.learnerProfile.cognitive.version).toBe(
+      beforeVersion + 1,
+    );
+
+    // 显式合并的边界语义：tier 变更刷新未显式提供的默认字段。
+    const base = inferCognitiveProfile({ textHint: "初中生" });
+    const explicit = mergeCognitivePatch(
+      base,
+      { tier: "k12_senior" },
+      { explicit: true },
+    );
+    expect(explicit).toMatchObject({
+      tier: "k12_senior",
+      source: "explicit",
+      confirmed: true,
+      confidence: 1,
+      mathCeiling: "high_school",
+      explanationStyle: "concrete_first",
+      version: (base.version || 1) + 1,
+    });
+  });
+
+  it("buildTeachingBrief 约束进入 buildMap/planLessons/openmaic.start/tutor/generateExam 与 swarm discovery/supplement", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "reinlab-cognitive-brief-"));
+    try {
+      const localStore = createCurriculumStore(dir);
+      const localId = randomUUID();
+      const project = createInitialProject(localId, "数论入门");
+      project.step = 4;
+      project.contractConfirmed = true;
+      project.searchContract.goal = "理解同余的直观含义";
+      project.searchContract.background = "初中生，刚学过简单方程";
+      project.searchContract.queries = ["elementary number theory congruence"];
+      project.materials = [
+        {
+          id: "M01",
+          type: "textbook",
+          title: "数论入门",
+          source: "测试",
+          url: "https://example.com/nt.pdf",
+          needsUpload: false,
+          status: "kept",
+          reason: "主教材",
+          excerpt: "同余：两个整数除以同一个数余数相同。",
+        },
+      ];
+      project.nodes = [
+        {
+          id: "U1",
+          title: "同余初步",
+          summary: "从生活余数认识同余",
+          prerequisites: [],
+          boundMaterials: ["M01"],
+          materialScopes: { M01: "第一章" },
+          objectives: ["能够用时钟解释同余"],
+          status: "learning",
+          lessons: [],
+          lessonPlan: null,
+          masteredAt: null,
+        },
+      ];
+      await localStore.write(A, localId, project, { expectedRevision: 0 });
+
+      const calls: Array<{
+        system: string;
+        messages: Array<{ role: string; content: string }>;
+      }> = [];
+      const okResult = (content: unknown) => ({
+        content,
+        model: "test-model",
+        provider: "test",
+        usage: "unknown" as const,
+      });
+      const localModels = {
+        callLLM: async (_accountId: string, opts: Record<string, unknown>) => {
+          const system = String(opts?.system ?? "");
+          const rawMessages = Array.isArray(opts?.messages)
+            ? (opts.messages as Array<{ role?: unknown; content?: unknown }>)
+            : [];
+          const messages = rawMessages.map((message) => ({
+            role: String(message?.role ?? ""),
+            content: String(message?.content ?? ""),
+          }));
+          calls.push({ system, messages });
+          if (system.includes("课程总设计师")) {
+            return okResult({
+              title: "数论入门地图",
+              rationale: "从生活余数到同余记号",
+              nodes: [1, 2, 3, 4].map((index) => ({
+                id: `U${index}`,
+                title: `单元 ${index}`,
+                summary: `单元 ${index} 概览`,
+                prerequisites: index === 1 ? [] : [`U${index - 1}`],
+                boundMaterials: ["M01"],
+                materialScopes: { M01: `第 ${index} 章` },
+                objectives: ["能够解释核心概念"],
+              })),
+            });
+          }
+          if (system.includes("微课编导")) {
+            return okResult({
+              lessons: Array.from({ length: 12 }, (_, index) => ({
+                no: String(index + 1).padStart(2, "0"),
+                title: `第 ${index + 1} 节`,
+                points: ["要点"],
+                anchor: "[M01] 第一章",
+                requirement: "先讲生活实例，再解释本节核心概念。",
+              })),
+            });
+          }
+          if (system.includes("伴学导师")) {
+            return okResult("先看时钟上的余数，再记同余记号。");
+          }
+          if (system.includes("独立验收考官")) {
+            return okResult({
+              calibrationNote: "按初中认知层级命题，但考核目标不放水",
+              questions: [0, 1, 2].map((index) => ({
+                id: `Q${index + 1}`,
+                archetype: [
+                  "human_benchmark",
+                  "concept_probe",
+                  "applied_synthesis",
+                ][index],
+                sourceOrigin: "测试",
+                difficultyTag: "L2",
+                prompt: `题目 ${index + 1}`,
+                objectiveRefs: [1],
+                materialRefs: ["M01"],
+                rubric: [{ criterion: "要点", points: 10 }],
+                referenceAnswer: "参考答案",
+              })),
+            });
+          }
+          return okResult({});
+        },
+      } as unknown as ModelService;
+      const localLearning = createCurriculumLearning({
+        store: localStore,
+        models: localModels,
+      });
+
+      await localLearning.updateProfile(A, localId, {
+        cognitive: { tier: "k12_junior", learningGoal: "看懂同余" },
+      });
+
+      const findCall = (needle: string) => {
+        const hit = [...calls]
+          .reverse()
+          .find(
+            (call) =>
+              call.system.includes(needle) ||
+              call.messages.some((message) => message.content.includes(needle)),
+          );
+        expect(hit, `未找到包含 ${needle} 的模型调用`).toBeTruthy();
+        return hit!;
+      };
+
+      await localLearning.buildMap(A, localId, { confirmReset: true });
+      const mapCall = findCall("课程总设计师");
+      const mapPrompt = mapCall.messages.map((m) => m.content).join("\n");
+      expect(mapPrompt).toContain("认知层级：初中阶段");
+      expect(mapPrompt).toContain("basic_algebra");
+      expect(mapPrompt).toContain("concrete_first");
+      expect(mapPrompt).toContain("起点与目标贴合认知边界");
+
+      await localLearning.planLessons(A, localId, "U1");
+      const planCall = findCall("微课编导");
+      const planPrompt = planCall.messages.map((m) => m.content).join("\n");
+      expect(planPrompt).toContain("认知层级：初中阶段");
+      expect(planPrompt).toContain("basic_algebra");
+      expect(planPrompt).toContain("concrete_first");
+      expect(planPrompt).toContain("12 节课");
+
+      let postedRequirement = "";
+      const localOpenmaic = createOpenmaicService({
+        store: localStore,
+        background: false,
+        fetch: async (_url, init) => {
+          const payload = JSON.parse(String(init.body ?? "{}")) as {
+            requirement?: string;
+          };
+          postedRequirement = String(payload.requirement ?? "");
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                success: true,
+                jobId: "job-cognitive",
+                status: "queued",
+              }),
+          };
+        },
+      });
+      await localOpenmaic.start(A, localId, "U1", 1);
+      localOpenmaic.stop();
+      expect(postedRequirement).toContain("认知层级：初中阶段");
+      expect(postedRequirement).toContain("basic_algebra");
+      expect(postedRequirement).toContain("concrete_first");
+      expect(postedRequirement).toContain("先生活实例后概念符号");
+      expect(postedRequirement).toContain("严禁超纲证明");
+      expect(postedRequirement).toContain("同余");
+
+      await localLearning.tutor(A, localId, "U1", {
+        message: "为什么时钟上的余数能帮助理解同余？",
+        opId: "op-cognitive-brief",
+      });
+      const tutorCall = findCall("伴学导师");
+      expect(tutorCall.system).toContain("认知层级：初中阶段");
+      expect(tutorCall.system).toContain("basic_algebra");
+      expect(tutorCall.system).toContain("concrete_first");
+      expect(tutorCall.system).toContain("时钟");
+      expect(tutorCall.system).toContain("群论");
+      expect(tutorCall.system).toContain("同余");
+      expect(tutorCall.system).toContain("白板绘制阶段");
+
+      // 本条只验证认知画像约束是否进入命题/伴学等 prompt；buildMap 新建的 v2 节点
+      // 默认是 dual_gate，这里按旧版 legacy 口径直接调用命题以隔离双门流程。
+      await localStore.mutate(A, localId, (current) => {
+        const u1 = current.nodes.find((item) => item.id === "U1");
+        if (u1?.mastery) u1.mastery.policy = "legacy";
+      });
+      const examResult = await localLearning.generateExam(A, localId, "U1");
+      expect(examResult.exam.questions).toHaveLength(3);
+      const examCall = findCall("独立验收考官");
+      const examPrompt = examCall.messages.map((m) => m.content).join("\n");
+      expect(examPrompt).toContain("认知层级：初中阶段");
+      expect(examPrompt).toContain("basic_algebra");
+      expect(examPrompt).toContain("题面符合认知层级");
+      expect(examPrompt).toContain("考核目标不放水");
+      expect(examPrompt).toContain("同余");
+
+      const saved = await localStore.read(A, localId);
+      const brief = buildTeachingBrief(saved.learnerProfile, "classroom");
+      expect(brief).toContain("初中阶段");
+      expect(brief).toContain("basic_algebra");
+      expect(brief).toContain("concrete_first");
+      expect(brief).toContain("同余");
+      expect(buildTeachingBrief(saved.learnerProfile, "scout")).toContain(
+        "不能只找研究生或硬核本科教材",
+      );
+
+      const discovery = buildDiscoveryContract(saved);
+      expect(discovery.question).toContain("系统入门与直观学习课程");
+      expect(discovery.question).not.toContain("大学级系统课程");
+      expect(discovery.question).toContain("初中阶段");
+      expect(discovery.question).toContain("不能只找研究生或硬核本科教材");
+      const context = discovery.context as Record<string, unknown>;
+      expect(String(context.teachingBrief)).toContain("初中阶段");
+      expect(String(context.background)).toContain("初中阶段");
+
+      const supplement = buildSupplementContract(saved, {
+        targetId: "U1",
+        gapKind: "missing_prereq",
+      });
+      expect(supplement.question).toContain("初中阶段");
+      expect(supplement.question).toContain("不能只找研究生或硬核本科教材");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

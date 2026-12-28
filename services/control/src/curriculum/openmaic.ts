@@ -11,21 +11,34 @@
 import { randomUUID } from "node:crypto";
 import { ApiFailure } from "../api/errors";
 import type { AnchorService } from "./anchors";
-import type { CurriculumStore } from "./store";
+import type { ModelService } from "./models";
+import { toPublicView, type CurriculumStore } from "./store";
 import {
   ensureLearnerProfile,
   isRecord,
   nowIso,
   text,
+  type ClassroomQuality,
   type ClassroomSnapshot,
   type CurriculumNode,
   type CurriculumProject,
+  type CurriculumPublicView,
   type LessonGeneration,
   type MaterialAnchorPack,
   type MaterialItem,
   type NodeLesson,
+  type VisualBlueprint,
 } from "./types";
-import { intakeBrief } from "./learning";
+import {
+  buildLessonFingerprint,
+  compileClassroomRequirement,
+  inspectClassroomQuality,
+  validateManipulativeHtml,
+} from "./visual";
+import {
+  factorySceneId,
+  generateInteractiveManipulative,
+} from "./manipulative-factory";
 
 export const OPENMAIC_BASE_URL = "http://127.0.0.1:3000";
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
@@ -49,6 +62,8 @@ export interface OpenmaicServiceOptions {
   store: CurriculumStore;
   /** 可选：真实材料锚点抽取服务；缺手动书摘时自动把 PDF 教材章节 / GitHub 源码送进 OpenMAIC。 */
   anchors?: AnchorService;
+  /** 可选：模型服务；用于启动前预算检查与通用教具工厂补页/重建。 */
+  models?: ModelService;
   /** 仅测试注入；生产固定 127.0.0.1:3000。 */
   baseUrl?: string;
   fetch?: OpenmaicFetch;
@@ -224,9 +239,148 @@ function anchorExcerpts(
     .slice(0, 14_000);
 }
 
+
+function uniqueWarnings(items: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const item = text(raw, 500);
+    if (item && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function sceneIsInteractive(scene: unknown): boolean {
+  if (!isRecord(scene)) return false;
+  const content = isRecord(scene.content) ? scene.content : {};
+  return scene.type === "interactive" || content.type === "interactive";
+}
+
+function sceneIdOf(scene: unknown): string {
+  return isRecord(scene) ? text(scene.id, 160) : "";
+}
+
+/** 替换候选场景/同 id 旧场景后插入：有损坏 interactive 场景则原位替换，否则插在 quiz 之前或末尾。 */
+function mergeGeneratedScene(
+  scenes: unknown[],
+  scene: Record<string, unknown>,
+  candidateIds: string[],
+): unknown[] {
+  const genId = text(scene.id, 160);
+  const candidateSet = new Set(
+    candidateIds.map((id) => text(id, 160)).filter(Boolean),
+  );
+  let targetIndex = -1;
+  for (let index = 0; index < scenes.length; index += 1) {
+    const sid = sceneIdOf(scenes[index]);
+    if (sid && candidateSet.has(sid)) {
+      targetIndex = index;
+      break;
+    }
+  }
+  if (targetIndex < 0 && genId) {
+    targetIndex = scenes.findIndex((item) => sceneIdOf(item) === genId);
+  }
+  const kept: unknown[] = [];
+  let insertAt = -1;
+  for (let index = 0; index < scenes.length; index += 1) {
+    const item = scenes[index];
+    const sid = sceneIdOf(item);
+    const isCandidate = Boolean(sid && candidateSet.has(sid));
+    const isSame = Boolean(genId && sid === genId);
+    if (isCandidate || isSame) {
+      if (targetIndex >= 0 && index === targetIndex && insertAt < 0) {
+        insertAt = kept.length;
+      }
+      continue;
+    }
+    kept.push(item);
+  }
+  if (targetIndex >= 0 && insertAt >= 0) {
+    kept.splice(insertAt, 0, scene);
+    return kept;
+  }
+  let quizIndex = -1;
+  for (let index = 0; index < kept.length; index += 1) {
+    const item = kept[index];
+    if (!isRecord(item)) continue;
+    const content = isRecord(item.content) ? item.content : {};
+    if (item.type === "quiz" || content.type === "quiz") {
+      quizIndex = index;
+      break;
+    }
+  }
+  if (quizIndex >= 0) kept.splice(quizIndex, 0, scene);
+  else kept.push(scene);
+  return kept;
+}
+
+function findReusableFactoryScene(
+  lesson: NodeLesson,
+  classroomId: string,
+  expectedId: string,
+): Record<string, unknown> | null {
+  if (!expectedId) return null;
+  if (lesson.classroom?.id !== classroomId) return null;
+  if (lesson.quality?.interactiveSource !== "factory") return null;
+  const scenes = Array.isArray(lesson.classroom.scenes)
+    ? lesson.classroom.scenes
+    : [];
+  for (const item of scenes) {
+    if (!isRecord(item)) continue;
+    if (text(item.id, 160) !== expectedId) continue;
+    const content = isRecord(item.content) ? item.content : {};
+    const html =
+      typeof content.html === "string"
+        ? content.html
+        : typeof item.html === "string"
+          ? item.html
+          : "";
+    if (!validateManipulativeHtml(html).ok) continue;
+    return { ...item, id: expectedId };
+  }
+  return null;
+}
+
+/** 课节暂无蓝图时按标题/要点构造一个全学科通用蓝图（不写死任何学科模板）。 */
+function fallbackVisualBlueprint(
+  node: CurriculumNode,
+  lesson: NodeLesson,
+): VisualBlueprint {
+  const topic = lesson.title || node.title || "本节核心概念";
+  const points = lesson.points?.length ? lesson.points : [topic];
+  return {
+    id: `${node.id}-${lesson.no}-auto`,
+    conceptIds:
+      lesson.conceptIds?.length && lesson.conceptIds.length > 0
+        ? lesson.conceptIds
+        : [topic],
+    required: true,
+    visualMetaphor: `可动手调节的「${topic}」实时实验台：把核心变量映射为可拖动滑块/可点击部件，图形与读数随操作同步联动`,
+    objective: `通过亲手调节与对照观察，理解「${topic}」的核心规律与边界条件`,
+    controls: [
+      "拖动/点击核心参数控件",
+      "步进演示一次变化",
+      "重置回初始状态",
+    ],
+    observable: `主图与读数面板实时显示「${topic}」相关量的变化`,
+    predict: `动手前先猜：改变与「${points[0] ?? topic}」相关的参数，结果会怎样变化？`,
+    observe: `调节控件并记录 2–3 组对比数据，观察「${topic}」如何随参数变化。`,
+    explain: `用自己的话解释「${topic}」背后的规律，并说明什么条件下不变量仍成立。`,
+    invariants: [
+      "所有读数与图形由同一套确定性实时计算驱动，重置后回到初始状态",
+      `在合法输入范围内保持「${topic}」的核心关系一致`,
+    ],
+  };
+}
+
 export class OpenmaicService {
   private readonly store: CurriculumStore;
   private readonly anchors?: AnchorService;
+  private models?: ModelService;
   private readonly baseUrl: string;
   private readonly fetchImpl: OpenmaicFetch;
   private readonly background: boolean;
@@ -247,6 +401,7 @@ export class OpenmaicService {
       );
     this.store = options.store;
     this.anchors = options.anchors;
+    this.models = options.models;
     const base = text(options.baseUrl, 300) || OPENMAIC_BASE_URL;
     let parsed: URL;
     try {
@@ -275,6 +430,11 @@ export class OpenmaicService {
     );
     this.maxPollMisses = Math.max(1, options.maxPollMisses ?? DEFAULT_MAX_MISSES);
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** 由装配层在 main.ts 不可改动的情况下补注入模型服务。 */
+  attachModels(models: ModelService): void {
+    if (models) this.models = models;
   }
 
   health = async (): Promise<boolean> => {
@@ -318,6 +478,15 @@ export class OpenmaicService {
     nodeId: string,
     lessonNo: string,
   ): Promise<LessonGeneration> {
+    if (this.models) {
+      const health = await this.models.getHealth(accountId);
+      if (health.exhausted)
+        throw new ApiFailure(
+          "BUDGET_EXHAUSTED",
+          402,
+          "模型预算已耗尽，无法启动微课生成。请调整预算或更换模型后再试。",
+        );
+    }
     const project = await this.store.read(accountId, dossierId);
     const { node, lesson } = lessonOf(project, nodeId, Number(lessonNo));
     if (node.status === "locked")
@@ -358,24 +527,8 @@ export class OpenmaicService {
       target.lesson.classroom = null;
     });
 
-    const profile = ensureLearnerProfile(project);
-    const learnerNote = [
-      `校准难度档：${profile.calibratedDifficulty}（目标深度：${profile.targetDepth}）`,
-      profile.priorSummary ? `基础：${profile.priorSummary}` : "",
-      profile.recurringBlindSpots.length
-        ? `近期卡点（讲解时重点拆慢并给反例）：${profile.recurringBlindSpots.slice(-5).join("、")}`
-        : "",
-      project.intake ? `开课画像：${intakeBrief(project.intake).replace(/\n/g, "；")}` : "",
-    ]
-      .filter(Boolean)
-      .join("；");
+    ensureLearnerProfile(project);
     const priorityIds = anchorMaterialIds(lesson.anchor);
-    const payload: Record<string, unknown> = {
-      requirement: `${lesson.requirement}\n\n（系列：${project.subject} · ${nodeId}《${node.title}》第 ${lesson.no}/12 节《${lesson.title}》；材料锚点：${lesson.anchor}；学习者校准：${learnerNote}）\n要求：请优先依据 pdfContent 中给出的真实教材/讲义原文、视频讲授字幕与代码片段展开讲解，尽量复用其中的真实案例、数据与符号，并在关键定义、例题或结论旁保留 [Mxx] 材料引用标号，不要脱离参考资料泛泛而谈。`,
-      enableTTS: false,
-      enableImageGeneration: false,
-      enableVideoGeneration: false,
-    };
     const localEx = materialExcerpts(node, project.materials, priorityIds);
     const pack =
       node.anchors ??
@@ -392,6 +545,15 @@ export class OpenmaicService {
       .filter(Boolean)
       .join("\n\n")
       .slice(0, 14_000);
+    const anchorBrief = [anchorText, localEx.text].filter(Boolean).join("\n\n").slice(0, 1_600);
+    const payload: Record<string, unknown> = {
+      requirement: compileClassroomRequirement(project, node, lesson, anchorBrief),
+      agentMode: "generate",
+      enableTTS: false,
+      enableImageGeneration: false,
+      enableVideoGeneration: false,
+      enableWebSearch: false,
+    };
     if (excerpts) payload.pdfContent = { text: excerpts, images: [] };
 
     let response: OpenmaicResponse;
@@ -757,10 +919,99 @@ export class OpenmaicService {
     classroom: ClassroomPayload,
   ): Promise<void> {
     const at = this.now().toISOString();
+    const baseProject = await this.store.read(record.accountId, record.dossierId);
+    const baseTarget = lessonOf(baseProject, record.nodeId, Number(record.lessonNo));
+    const baseLesson = baseTarget.lesson;
+    if (baseLesson.gen.jobId !== record.jobId) return;
+    if (
+      record.requestKey &&
+      baseLesson.gen.requestKey &&
+      baseLesson.gen.requestKey !== record.requestKey
+    )
+      return;
+
+    const blueprint = baseLesson.visualBlueprint ?? null;
+    const inspected = inspectClassroomQuality(classroom.scenes, blueprint);
+    let scenes = inspected.scenes;
+    let quality: ClassroomQuality = inspected.quality;
+
+    if (inspected.needsFactory && this.models && blueprint && blueprint.required) {
+      const expectedId = factorySceneId(blueprint, baseLesson);
+      const reusable = findReusableFactoryScene(
+        baseLesson,
+        classroom.id,
+        expectedId,
+      );
+      if (reusable) {
+        scenes = mergeGeneratedScene(scenes, reusable, []);
+        const finalCheck = inspectClassroomQuality(scenes, blueprint);
+        quality = {
+          ...finalCheck.quality,
+          interactiveRequired: true,
+          interactiveSource: "factory",
+          fallbackSceneIds: [expectedId],
+          repaired: true,
+          warnings: uniqueWarnings([
+            ...finalCheck.quality.warnings,
+            ...(baseLesson.quality?.warnings ?? []),
+            "沿用已生成的通用交互教具场景（重复回写未重复插页）。",
+          ]),
+          checkedAt: this.now().toISOString(),
+          version: 1,
+        };
+      } else {
+        try {
+          const generated = await generateInteractiveManipulative({
+            models: this.models,
+            accountId: record.accountId,
+            project: baseProject,
+            node: baseTarget.node,
+            lesson: baseLesson,
+            blueprint,
+            anchorBrief: baseLesson.anchor,
+            reason:
+              "OpenMAIC 课堂缺少合格的原生 interactive 场景，由通用教具工厂自动补页。",
+          });
+          scenes = mergeGeneratedScene(
+            scenes,
+            generated.scene,
+            inspected.quality.fallbackSceneIds,
+          );
+          const finalCheck = inspectClassroomQuality(scenes, blueprint);
+          quality = {
+            ...finalCheck.quality,
+            interactiveRequired: true,
+            interactiveSource: "factory",
+            fallbackSceneIds: [String(generated.scene.id ?? expectedId)],
+            repaired: true,
+            warnings: uniqueWarnings([
+              ...finalCheck.quality.warnings,
+              ...generated.warnings,
+              ...(inspected.quality.fallbackSceneIds.length
+                ? ["检测到不完整的原生 interactive 场景，已由通用教具工厂原地替换。"]
+                : []),
+            ]),
+            checkedAt: this.now().toISOString(),
+            version: 1,
+          };
+        } catch (error) {
+          quality = {
+            ...inspected.quality,
+            warnings: uniqueWarnings([
+              ...inspected.quality.warnings,
+              `通用教具工厂补页失败：${errorMessage(error)}`,
+            ]),
+            checkedAt: this.now().toISOString(),
+            version: 1,
+          };
+        }
+      }
+    }
+
     const snapshot: ClassroomSnapshot = {
       id: classroom.id,
       stage: classroom.stage,
-      scenes: classroom.scenes,
+      scenes,
       fetchedAt: at,
       url: classroom.url,
     };
@@ -775,6 +1026,7 @@ export class OpenmaicService {
           target.classroom?.id === snapshot.id &&
           (target.progress.page > 0 || target.progress.seen.length > 0);
         target.classroom = snapshot;
+        target.quality = quality;
         if (!preserveProgress) target.progress = { page: 0, seen: [], at };
         target.gen = {
           ...target.gen,
@@ -784,12 +1036,12 @@ export class OpenmaicService {
           progress: 100,
           scenesGenerated:
             body.scenesGenerated === undefined || body.scenesGenerated === null
-              ? classroom.scenes.length
-              : Number(body.scenesGenerated) || classroom.scenes.length,
+              ? scenes.length
+              : Number(body.scenesGenerated) || scenes.length,
           totalScenes:
             body.totalScenes === undefined || body.totalScenes === null
-              ? classroom.scenes.length
-              : Number(body.totalScenes) || classroom.scenes.length,
+              ? scenes.length
+              : Number(body.totalScenes) || scenes.length,
           classroomId: classroom.id,
           finishedAt: at,
           polledAt: at,
@@ -800,6 +1052,122 @@ export class OpenmaicService {
       if (error instanceof PollerSuperseded) return;
       throw error;
     }
+  }
+
+  /**
+   * 运行态「重做交互教具」：按当前 visualBlueprint（缺失时按标题/要点构造通用蓝图）
+   * 调用通用教具工厂，原子替换/插入该课节的 interactive 场景并更新 quality。
+   */
+  async regenerateInteractiveScene(
+    accountId: string,
+    dossierId: string,
+    nodeId: string,
+    lessonIdx: number,
+    reason?: string,
+  ): Promise<{
+    lesson: NodeLesson;
+    quality: ClassroomQuality;
+    project: CurriculumPublicView;
+  }> {
+    if (!this.models)
+      throw new ApiFailure(
+        "MODELS_UNAVAILABLE",
+        503,
+        "课程模型服务未挂载，无法重建交互教具。",
+      );
+    const base = await this.store.read(accountId, dossierId);
+    const { node, lesson } = lessonOf(base, nodeId, lessonIdx);
+    if (node.status === "locked")
+      throw new ApiFailure("NODE_LOCKED", 409, "该单元尚未解锁，不能重建交互教具。");
+    if (!lesson.classroom || !Array.isArray(lesson.classroom.scenes))
+      throw new ApiFailure(
+        "CLASSROOM_NOT_READY",
+        409,
+        "该课节尚未生成课堂，无法重建交互教具。",
+      );
+    const blueprint = lesson.visualBlueprint ?? fallbackVisualBlueprint(node, lesson);
+    const generated = await generateInteractiveManipulative({
+      models: this.models,
+      accountId,
+      project: base,
+      node,
+      lesson,
+      blueprint,
+      anchorBrief: lesson.anchor,
+      reason: text(reason, 300) || "用户请求重做交互教具",
+    });
+    const lessonNo = String(lessonIdx).padStart(2, "0");
+    const mutated = await this.store.mutateWithResult(
+      accountId,
+      dossierId,
+      (project) => {
+        const target = lessonOf(project, nodeId, Number(lessonNo));
+        const current = target.lesson;
+        if (!current.classroom)
+          throw new ApiFailure(
+            "CLASSROOM_NOT_READY",
+            409,
+            "该课节尚未生成课堂，无法重建交互教具。",
+          );
+        const normalized = inspectClassroomQuality(
+          current.classroom.scenes,
+          current.visualBlueprint ?? blueprint,
+        );
+        const interactiveIds = normalized.scenes
+          .filter((scene) => sceneIsInteractive(scene))
+          .map((scene) => sceneIdOf(scene))
+          .filter(Boolean);
+        const mergedScenes = mergeGeneratedScene(
+          normalized.scenes,
+          generated.scene,
+          interactiveIds,
+        );
+        const finalCheck = inspectClassroomQuality(
+          mergedScenes,
+          current.visualBlueprint ?? blueprint,
+        );
+        const quality: ClassroomQuality = {
+          ...finalCheck.quality,
+          interactiveRequired: (current.visualBlueprint ?? blueprint).required,
+          interactiveSource: "factory",
+          fallbackSceneIds: [String(generated.scene.id ?? "")],
+          repaired: true,
+          warnings: uniqueWarnings([
+            ...finalCheck.quality.warnings,
+            ...generated.warnings,
+          ]),
+          checkedAt: this.now().toISOString(),
+          version: 1,
+        };
+        current.classroom = {
+          ...current.classroom,
+          scenes: mergedScenes,
+        };
+        if (!current.visualBlueprint) current.visualBlueprint = blueprint;
+        current.quality = quality;
+        current.generationFingerprint = buildLessonFingerprint(
+          project,
+          target.node,
+          {
+            no: current.no,
+            title: current.title,
+            requirement: current.requirement,
+            visualBlueprint: current.visualBlueprint,
+          },
+        );
+        if (mergedScenes.length > 0 && current.progress.page >= mergedScenes.length)
+          current.progress = {
+            ...current.progress,
+            page: mergedScenes.length - 1,
+          };
+        return { lesson: current, quality };
+      },
+    );
+    return {
+      lesson: mutated.result.lesson,
+      quality: mutated.result.quality,
+      project: toPublicView(mutated.project),
+    };
   }
 
   private async markPollFailure(record: PollerRecord, message: string): Promise<void> {
