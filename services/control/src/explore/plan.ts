@@ -22,6 +22,11 @@ import type {
   LngLat,
   ShootKind,
   Stop,
+  StopCategory,
+  StopDetox,
+  StopLogistics,
+  StopPlanB,
+  StopReplacedFrom,
   Viewport,
   Frame,
   GuidanceLine,
@@ -149,6 +154,233 @@ export function planOf(dossierId: string, plan: StoredPlan): ExplorePlan {
   };
 }
 
+const STOP_CATEGORIES = new Set<StopCategory>([
+  "photo",
+  "food",
+  "museum",
+  "cafe",
+  "sight",
+  "market",
+  "indoor",
+]);
+
+export function normalizeStopCategory(value: unknown): StopCategory | undefined {
+  return typeof value === "string" && STOP_CATEGORIES.has(value as StopCategory)
+    ? (value as StopCategory)
+    : undefined;
+}
+
+function normalizeDetox(value: unknown): StopDetox | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const o = value as Record<string, unknown>;
+  const text = (v: unknown, max = 400): string | undefined =>
+    typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
+  const strArr = (v: unknown, maxItems = 6, maxLen = 240): string[] =>
+    Array.isArray(v)
+      ? v.map((x) => text(x, maxLen)).filter((x): x is string => Boolean(x)).slice(0, maxItems)
+      : [];
+  const riskRaw = text(o.risk, 20);
+  const risk: StopDetox["risk"] =
+    riskRaw === "green" || riskRaw === "yellow" || riskRaw === "red" || riskRaw === "unknown"
+      ? riskRaw
+      : "unknown";
+  const shillRaw = text(o.shillRisk, 20);
+  const shillRisk: StopDetox["shillRisk"] =
+    shillRaw === "low" || shillRaw === "medium" || shillRaw === "high" || shillRaw === "unknown"
+      ? shillRaw
+      : "unknown";
+  const verdict = text(o.verdict, 400) ?? "";
+  const shillSignals = strArr(o.shillSignals, 6, 200);
+  const sarcasmSignals = strArr(o.sarcasmSignals, 6, 220);
+  const evidenceIds = strArr(o.evidenceIds, 20, 128);
+  let trend: StopDetox["trend"];
+  if (o.trend && typeof o.trend === "object" && !Array.isArray(o.trend)) {
+    const t = o.trend as Record<string, unknown>;
+    const stRaw = text(t.status, 30);
+    const status =
+      stRaw === "stable" ||
+      stRaw === "declining" ||
+      stRaw === "improving" ||
+      stRaw === "closed_or_moved" ||
+      stRaw === "unknown"
+        ? stRaw
+        : "unknown";
+    const summary = text(t.summary, 320);
+    const trigger = text(t.trigger, 120);
+    const winRaw = typeof t.windowDays === "number" ? t.windowDays : null;
+    const windowDays = winRaw === 30 || winRaw === 90 ? winRaw : null;
+    if (summary || status !== "unknown") {
+      trend = {
+        status,
+        ...(windowDays !== null ? { windowDays } : {}),
+        summary: summary ?? "",
+        ...(trigger ? { trigger } : {}),
+      };
+    }
+  }
+  const complaints = Array.isArray(o.complaints)
+    ? o.complaints
+        .map((c) => {
+          if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+          const r = c as Record<string, unknown>;
+          const line = text(r.text, 260);
+          if (!line) return null;
+          const quote = text(r.quote, 260);
+          const sourceName = text(r.sourceName, 80);
+          const urlRaw = text(r.sourceUrl, 800);
+          const sourceUrl = urlRaw && /^https?:\/\//i.test(urlRaw) ? urlRaw : undefined;
+          const evidenceId = text(r.evidenceId, 128);
+          const itemId = text(r.itemId, 128);
+          return {
+            text: line,
+            ...(quote ? { quote } : {}),
+            ...(sourceName ? { sourceName } : {}),
+            ...(sourceUrl ? { sourceUrl } : {}),
+            ...(evidenceId ? { evidenceId } : {}),
+            ...(itemId ? { itemId } : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .slice(0, 3)
+    : [];
+  const avoid = text(o.avoid, 260);
+  const queueTip = text(o.queueTip, 260);
+  const auditedAt = text(o.auditedAt, 64);
+  if (
+    !verdict &&
+    !complaints.length &&
+    !shillSignals.length &&
+    !sarcasmSignals.length &&
+    !trend &&
+    !avoid &&
+    !queueTip
+  ) {
+    return undefined;
+  }
+  return {
+    risk,
+    shillRisk,
+    ...(shillSignals.length ? { shillSignals } : {}),
+    ...(sarcasmSignals.length ? { sarcasmSignals } : {}),
+    ...(trend ? { trend } : {}),
+    ...(complaints.length ? { complaints } : {}),
+    verdict: verdict || "已做评论区初步验毒，详见槽点与提醒。",
+    ...(avoid ? { avoid } : {}),
+    ...(queueTip ? { queueTip } : {}),
+    ...(auditedAt ? { auditedAt } : {}),
+    ...(evidenceIds.length ? { evidenceIds } : {}),
+  };
+}
+
+function normalizeLogistics(value: unknown): StopLogistics | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const o = value as Record<string, unknown>;
+  const out: StopLogistics = {};
+  if (Array.isArray(o.closedWeekdays)) {
+    const days = [
+      ...new Set(
+        o.closedWeekdays
+          .map((d) => Number(d))
+          .filter((d) => Number.isInteger(d) && d >= 1 && d <= 7),
+      ),
+    ].sort((a, b) => a - b);
+    if (days.length) out.closedWeekdays = days;
+  }
+  if (typeof o.releaseLeadDays === "number" && Number.isInteger(o.releaseLeadDays) && o.releaseLeadDays >= 0 && o.releaseLeadDays <= 180) {
+    out.releaseLeadDays = o.releaseLeadDays;
+  }
+  if (typeof o.releaseTime === "string" && /^([01]\d|2[0-3]):([0-5]\d)$/.test(o.releaseTime.trim())) {
+    out.releaseTime = o.releaseTime.trim();
+  }
+  if (typeof o.queueMin === "number" && Number.isFinite(o.queueMin) && o.queueMin >= 0 && o.queueMin <= 600) {
+    out.queueMin = Math.round(o.queueMin);
+  }
+  if (typeof o.securityMin === "number" && Number.isFinite(o.securityMin) && o.securityMin >= 0 && o.securityMin <= 240) {
+    out.securityMin = Math.round(o.securityMin);
+  }
+  if (typeof o.indoor === "boolean") out.indoor = o.indoor;
+  if (typeof o.openHours === "string" && o.openHours.trim()) out.openHours = o.openHours.trim().slice(0, 160);
+  if (Array.isArray(o.evidenceIds)) {
+    const ev = o.evidenceIds.map((x) => (typeof x === "string" ? x.trim().slice(0, 128) : "")).filter(Boolean).slice(0, 12);
+    if (ev.length) out.evidenceIds = ev;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function normalizePlanB(value: unknown): StopPlanB[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: StopPlanB[] = [];
+  for (let i = 0; i < Math.min(value.length, 6); i += 1) {
+    const raw = value[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const o = raw as Record<string, unknown>;
+    const name = typeof o.name === "string" ? o.name.trim().slice(0, 120) : "";
+    if (!name) continue;
+    let coords: LngLat | null = null;
+    if (Array.isArray(o.coordinates) && o.coordinates.length === 2) {
+      const lng = Number(o.coordinates[0]);
+      const lat = Number(o.coordinates[1]);
+      if (Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 90 && !(lng === 0 && lat === 0)) {
+        coords = [lng, lat];
+      }
+    } else if (typeof o.lng === "number" && typeof o.lat === "number" && Number.isFinite(o.lng) && Number.isFinite(o.lat)) {
+      if (Math.abs(o.lng) <= 180 && Math.abs(o.lat) <= 90 && !(o.lng === 0 && o.lat === 0)) {
+        coords = [o.lng, o.lat];
+      }
+    }
+    if (!coords) continue;
+    const riskRaw = typeof o.risk === "string" ? o.risk.trim() : "";
+    const risk: StopPlanB["risk"] =
+      riskRaw === "green" || riskRaw === "yellow" || riskRaw === "red" || riskRaw === "unknown"
+        ? riskRaw
+        : "unknown";
+    const id = typeof o.id === "string" && o.id.trim() ? o.id.trim().slice(0, 64) : `planb-${i + 1}`;
+    const cat = normalizeStopCategory(o.category);
+    const distRaw = typeof o.distanceM === "number" && Number.isFinite(o.distanceM) && o.distanceM >= 0 ? Math.round(o.distanceM) : null;
+    const ev = Array.isArray(o.evidenceIds)
+      ? o.evidenceIds.map((x) => (typeof x === "string" ? x.trim().slice(0, 128) : "")).filter(Boolean).slice(0, 8)
+      : [];
+    out.push({
+      id,
+      name,
+      ...(cat ? { category: cat } : {}),
+      coordinates: coords,
+      indoor: Boolean(o.indoor),
+      ...(distRaw !== null ? { distanceM: distRaw } : {}),
+      reason: typeof o.reason === "string" && o.reason.trim() ? o.reason.trim().slice(0, 260) : "就近已验毒备选",
+      risk,
+      verdict: typeof o.verdict === "string" && o.verdict.trim() ? o.verdict.trim().slice(0, 260) : "可替代原站点",
+      ...(typeof o.avoid === "string" && o.avoid.trim() ? { avoid: o.avoid.trim().slice(0, 200) } : {}),
+      ...(typeof o.queueTip === "string" && o.queueTip.trim() ? { queueTip: o.queueTip.trim().slice(0, 200) } : {}),
+      ...(ev.length ? { evidenceIds: ev } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function normalizeReplacedFrom(value: unknown): StopReplacedFrom | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const o = value as Record<string, unknown>;
+  const name = typeof o.name === "string" ? o.name.trim().slice(0, 120) : "";
+  if (!name || !Array.isArray(o.coordinates) || o.coordinates.length !== 2) return undefined;
+  const lng = Number(o.coordinates[0]);
+  const lat = Number(o.coordinates[1]);
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return undefined;
+  const trigRaw = typeof o.trigger === "string" ? o.trigger : "manual";
+  const trigger: StopReplacedFrom["trigger"] =
+    trigRaw === "closed" || trigRaw === "rain" || trigRaw === "crowd" || trigRaw === "manual"
+      ? trigRaw
+      : "manual";
+  const cat = normalizeStopCategory(o.category);
+  return {
+    name,
+    ...(cat ? { category: cat } : {}),
+    coordinates: [lng, lat],
+    trigger,
+    replacedAt: typeof o.replacedAt === "string" && o.replacedAt.trim() ? o.replacedAt.trim().slice(0, 64) : new Date().toISOString(),
+  };
+}
+
 /**
  * 停留点 detail 归一化：契约里 rules 是 {text, source?}[]、guidance/palette 是字符串数组，
  * 模型常写成单个字符串或纯字符串数组。这里统一收成契约形状，别让它在排版时才炸。
@@ -196,6 +428,14 @@ export function normalizeStopDetail(input: unknown): Stop["detail"] | undefined 
   if (normalizedRules.length) detail.rules = normalizedRules;
   const fallback = text(source.fallback);
   if (fallback) detail.fallback = fallback;
+  const detox = normalizeDetox(source.detox);
+  if (detox) detail.detox = detox;
+  const logistics = normalizeLogistics(source.logistics);
+  if (logistics) detail.logistics = logistics;
+  const planB = normalizePlanB(source.planB);
+  if (planB) detail.planB = planB;
+  const replacedFrom = normalizeReplacedFrom(source.replacedFrom);
+  if (replacedFrom) detail.replacedFrom = replacedFrom;
   return Object.keys(detail).length ? detail : undefined;
 }
 
@@ -342,6 +582,7 @@ const SERVER_OWNED_STOP_KEYS = new Set(["id", "state", "source", "light", "light
 /** stop.update 真正允许改的字段（契约 §1 的 Stop）。写别的键会被明确拒掉。 */
 const PATCHABLE_STOP_KEYS = new Set([
   "kind",
+  "category",
   "name",
   "geometry",
   "entry",
@@ -463,6 +704,7 @@ const stopFieldLabel = (key: string): string =>
   ({
     name: "名称",
     kind: "类型",
+    category: "业态分类",
     geometry: "位置",
     day: "日期",
     window: "时段",
@@ -537,9 +779,11 @@ function normalizeStop(
   if (!dayLike(draft.day)) throw invalid("停留点要有当地日期（YYYY-MM-DD）。");
   assertGeometry(kind, draft.geometry);
   assertWindow(draft.window ?? null);
+  const category = normalizeStopCategory(draft.category);
   return {
     id: newId(),
     kind,
+    ...(category ? { category } : {}),
     name: draft.name.trim().slice(0, 120),
     state: draft.state === "confirmed" ? "confirmed" : "candidate",
     geometry: draft.geometry,
@@ -703,6 +947,11 @@ export function applyBatch(input: BatchInput): Batch {
         if (patch.day !== undefined && !dayLike(patch.day)) throw invalid("日期要写成 YYYY-MM-DD。");
         if (patch.name !== undefined && (typeof patch.name !== "string" || !patch.name.trim()))
           throw invalid("名字不能为空。");
+        if ("category" in patch) {
+          const cat = normalizeStopCategory(patch.category);
+          if (!cat) delete patch.category;
+          else patch.category = cat;
+        }
         if ("subjectPoint" in patch)
           patch.subjectPoint = pointOrNull(patch.subjectPoint, "模特点");
         if ("areaRef" in patch) {

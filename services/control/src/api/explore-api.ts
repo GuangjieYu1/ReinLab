@@ -25,8 +25,11 @@ import {
   ProfileBody,
   ProfilePatchBody,
   SettingsBody,
+  PlanBBody,
   isIanaTimezone,
 } from "../explore/schema";
+import { auditPlanPitfalls, resolvePlanBSwap } from "../explore/pitfalls";
+import { renderOfflineDecisionCardHtml } from "../explore/decision-card";
 import { runWeatherCheck } from "../explore/weather-check";
 import {
   applyOps,
@@ -1095,6 +1098,90 @@ export function registerExploreApi(app: Hono<ApiEnv>, database: Database, option
 
   app.get("/v1/explore/map-config", (c) =>
     c.json((options.mapConfig ?? (() => mapConfigFrom({})))()),
+  );
+
+  // ── v1.1：隐性坑自动审计、一键 Plan B 重排、极简离线决策卡导出 ──────────
+  app.get("/v1/explore/plans/:dossierId/pitfalls", (c) =>
+    database.withAccount(c.get("accountId"), async (client) => {
+      const account = c.get("accountId");
+      const dossierId = c.req.param("dossierId");
+      const bundle = await readPlan(client, account, dossierId);
+      const wx = await weatherView(client, account, dossierId, {
+        transport: options.weatherTransport,
+      }).catch(() => null);
+      const tz = bundle.plan.destination?.timezone ?? (await accountTimezone(client, account)) ?? "Asia/Shanghai";
+      const items = auditPlanPitfalls({ plan: bundle.plan, weather: wx, timezone: tz });
+      return c.json({ items, revision: bundle.plan.revision });
+    }),
+  );
+
+  app.post("/v1/explore/plans/:dossierId/plan-b", async (c) => {
+    const account = c.get("accountId");
+    const dossierId = c.req.param("dossierId");
+    let settled: OpsOutcome | null = null;
+    const response = await mutate(c, database, PlanBBody, async (client, input) => {
+      const bundle = await readPlan(client, account, dossierId);
+      const { selected, ops } = resolvePlanBSwap({
+        plan: bundle.plan,
+        stopId: input.stopId,
+        trigger: input.trigger,
+        candidateId: input.candidateId,
+      });
+      const outcome = await applyOps(client, account, dossierId, {
+        ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
+        ops,
+        actor: "page",
+      });
+      settled = outcome;
+      const tz = outcome.plan.destination?.timezone ?? "Asia/Shanghai";
+      const pitfalls = auditPlanPitfalls({ plan: outcome.plan, timezone: tz });
+      return {
+        status: 200,
+        body: {
+          revision: outcome.revision,
+          applied: outcome.applied,
+          selected,
+          pitfalls,
+        },
+      };
+    });
+    if (settled) publishOps(account, settled);
+    return response;
+  });
+
+  app.get("/v1/explore/plans/:dossierId/decision-card", (c) =>
+    database.withAccount(c.get("accountId"), async (client) => {
+      const account = c.get("accountId");
+      const dossierId = c.req.param("dossierId");
+      const bundle = await readPlan(client, account, dossierId);
+      const titleRow = (
+        await client.query("select title from dossier where account_id=$1 and id=$2", [account, dossierId])
+      ).rows[0];
+      const title =
+        typeof titleRow?.title === "string" && titleRow.title.trim()
+          ? titleRow.title.trim()
+          : bundle.plan.destination?.name || "探索防踩坑决策卡";
+      const wx = await weatherView(client, account, dossierId, {
+        transport: options.weatherTransport,
+      }).catch(() => null);
+      const html = renderOfflineDecisionCardHtml({
+        title,
+        plan: bundle.plan,
+        weather: wx,
+      });
+      const preview = c.req.query("preview") === "1";
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "content-disposition": preview
+            ? 'inline; filename="explore-decision-card.html"'
+            : 'attachment; filename="explore-decision-card.html"',
+        },
+      });
+    }),
   );
 
   app.get("/v1/account/settings", (c) =>

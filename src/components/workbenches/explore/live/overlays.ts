@@ -1,6 +1,7 @@
 // 计划 → 地图叠加层（GeoJSON）。全部画在地图画布里，地图快照才能把它们一起拍进去。
 import type { CanvasObject, ExplorePlan, LngLat, Stop } from '../../../../../packages/contracts/src/explore';
 import { dayLight, localToDate, sunPos } from './sunlive';
+import { inferStopCategory } from './stopMeta';
 
 type FC = { type: 'FeatureCollection'; features: any[] };
 const fc = (features: any[]): FC => ({ type: 'FeatureCollection', features });
@@ -29,7 +30,19 @@ export function stopFeatures(plan: ExplorePlan, selected: string | null) {
   const labels = stopLabels(plan);
   const points: any[] = [], areas: any[] = [];
   for (const s of plan.stops) {
-    const props = { id: s.id, label: labels[s.id], name: s.name, state: s.state, kind: s.kind, sel: s.id === selected };
+    const category = inferStopCategory(s);
+    const detoxRisk = s.detail?.detox?.risk ?? 'none';
+    const props = {
+      id: s.id,
+      label: labels[s.id],
+      name: s.name,
+      state: s.state,
+      kind: s.kind,
+      category,
+      catIcon: `cat-${category}`,
+      detoxRisk,
+      sel: s.id === selected,
+    };
     if (s.geometry.type === 'Polygon') { areas.push({ type: 'Feature', geometry: s.geometry, properties: props }); points.push({ type: 'Feature', geometry: { type: 'Point', coordinates: center(s) }, properties: props }); }
     else points.push({ type: 'Feature', geometry: s.geometry, properties: props });
   }

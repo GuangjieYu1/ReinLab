@@ -4,7 +4,8 @@ import type { ExploreAdapter, MapConfig } from '../adapter';
 import FieldScene from './FieldScene';
 import LiveMap from '../LiveMap';
 import { center, stopLabels } from '../overlays';
-import { KIND_TEXT, lightAt } from '../StopPanel';
+import { lightAt } from '../StopPanel';
+import { DetoxCard, inferStopCategory, STOP_CATEGORY_MAP, StopCategoryIcon } from '../stopMeta';
 import { dateToLocal, hm } from '../sunlive';
 import { guidanceLines } from '../guidance';
 import { PoseFigure } from '../diagrams';
@@ -30,6 +31,7 @@ export type FieldProps = {
   offlinePack: PackRecord | null;          // 正在用的离线包（离线页面）
   serverRevision: number | null;           // 服务端计划修订（知道时）；比离线包新就提示更新
   onSituation?: (text: string) => void;    // 在线时把情况交给助手（第一版探索会话）
+  onSwapPlanB?: (stopId: string, trigger: 'closed' | 'rain' | 'crowd' | 'manual', candidateId?: string) => Promise<void>;
 };
 
 export default function LiveField(p: FieldProps) {
@@ -103,7 +105,30 @@ export default function LiveField(p: FieldProps) {
   const [sitOpen, setSitOpen] = useState(false);
   const [sitText, setSitText] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
+  const [swapping, setSwapping] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
+
+  const runPlanB = async (trigger: 'closed' | 'rain' | 'crowd' | 'manual', candidateId?: string) => {
+    if (!current || !p.onSwapPlanB) return;
+    setSwapping(true);
+    setMsg(null);
+    try {
+      await p.onSwapPlanB(current.id, trigger, candidateId);
+      await log.add({
+        kind: 'situation',
+        situation: trigger === 'rain' ? 'rain' : trigger === 'crowd' ? 'crowd' : 'other',
+        stopId: current.id,
+        stopName: current.name,
+        text: `一键切换 Plan B（${trigger === 'rain' ? '下雨/大风' : trigger === 'closed' ? '闭园/闭店' : trigger === 'crowd' ? '排队爆表' : '手动'}）`,
+      });
+      setMsg('已一键切换就近已验毒 Plan B 并重算路线');
+      setSitOpen(false);
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : '当前没有可用的已验毒 Plan B');
+    } finally {
+      setSwapping(false);
+    }
+  };
 
   const situation = async (key: typeof SITUATIONS[number]['key'] | 'other', label: string) => {
     const text = sitText.trim();
@@ -133,10 +158,19 @@ export default function LiveField(p: FieldProps) {
 
     <section className="exf-now">
       {current ? <>
-        <span className="exf-kicker">现在 · {labels[current.id]} 号 · {KIND_TEXT[current.kind]}</span>
+        <span className="exf-kicker">现在 · {labels[current.id]} 号 · <StopCategoryIcon category={inferStopCategory(current)} size={12} /> {STOP_CATEGORY_MAP[inferStopCategory(current)].label}</span>
         <h2>{current.name}</h2>
         <p className="exf-window">{current.window ? `${hm(dateToLocal(current.window.start, day, tz))}–${hm(dateToLocal(current.window.end, day, tz))}` : '时段未定'}</p>
         <p className="exf-leave" data-warn={leave.warn || undefined}>{next ? `下一个：${labels[next.id]} 号 ${next.name} · ` : ''}{leave.text}</p>
+        {(current.detail?.detox || current.detail?.logistics || current.detail?.planB?.length) && (
+          <DetoxCard
+            detox={current.detail?.detox}
+            logistics={current.detail?.logistics}
+            planB={current.detail?.planB}
+            compact
+            onSwapPlanB={online && p.onSwapPlanB ? (cid) => void runPlanB('manual', cid) : undefined}
+          />
+        )}
       </> : <h2>今天还没有停留点</h2>}
       <div className="exf-pick">
         {stops.length > 0
@@ -179,6 +213,13 @@ export default function LiveField(p: FieldProps) {
         <button className="rh-btn exf-mapbtn" onClick={() => setMapOpen(v => !v)}>{mapOpen ? '收起地图' : '地图'}</button>
       </div>
       {sitOpen && <div className="exf-sit">
+        {online && current && p.onSwapPlanB && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+            <button type="button" className="rh-btn is-solid" disabled={swapping} onClick={() => void runPlanB('closed')}>闭园/闭店 → 换 Plan B</button>
+            <button type="button" className="rh-btn is-solid" disabled={swapping} onClick={() => void runPlanB('rain')}>下雨/大风 → 换室内 Plan B</button>
+            <button type="button" className="rh-btn is-solid" disabled={swapping} onClick={() => void runPlanB('crowd')}>排队爆表 → 换 Plan B</button>
+          </div>
+        )}
         <div>{SITUATIONS.map(s => <button key={s.key} className="exf-big" onClick={() => void situation(s.key, s.label)}>{s.label}</button>)}</div>
         <input value={sitText} onChange={e => setSitText(e.target.value)} placeholder="补一句（可以用键盘语音输入）" aria-label="情况补充" />
         {sitText.trim() && <button className="rh-btn is-solid" onClick={() => void situation('other', '情况')}>只发这句</button>}

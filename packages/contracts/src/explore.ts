@@ -37,9 +37,100 @@ export type ExplorePlan = {
 };
 
 export type StopKind = 'spot' | 'area' | 'waypoint';     // 固定机位 / 一片街区 / 顺路点
+export type StopCategory = 'photo' | 'food' | 'museum' | 'cafe' | 'sight' | 'market' | 'indoor';
+export type StopDetoxRisk = 'green' | 'yellow' | 'red' | 'unknown';
+export type StopShillRisk = 'low' | 'medium' | 'high' | 'unknown';
+export type StopTrendStatus = 'stable' | 'declining' | 'improving' | 'closed_or_moved' | 'unknown';
+
+export type StopDetoxComplaint = {
+  text: string;
+  quote?: string;
+  sourceName?: string;
+  sourceUrl?: string;
+  evidenceId?: string;
+  itemId?: string;
+};
+
+export type StopDetox = {
+  risk: StopDetoxRisk;
+  shillRisk: StopShillRisk;
+  shillSignals?: string[];
+  sarcasmSignals?: string[];
+  trend?: {
+    status: StopTrendStatus;
+    windowDays?: 30 | 90 | null;
+    summary: string;
+    trigger?: string;
+  };
+  complaints?: StopDetoxComplaint[];
+  verdict: string;
+  avoid?: string;
+  queueTip?: string;
+  auditedAt?: string;
+  evidenceIds?: string[];
+};
+
+export type StopLogistics = {
+  /** ISO 星期几闭馆/休息：1=周一 … 7=周日 */
+  closedWeekdays?: number[];
+  /** 提前多少天放票/开放预约（如故宫为 7） */
+  releaseLeadDays?: number | null;
+  /** 放票/开抢时刻，当地 HH:mm（如 "20:00"） */
+  releaseTime?: string | null;
+  /** 常见等位/排队耗时（分钟） */
+  queueMin?: number | null;
+  /** 常见安检/入园缓冲耗时（分钟） */
+  securityMin?: number | null;
+  /** 是否室内（雨雪/大风可避险） */
+  indoor?: boolean;
+  /** 核实过的营业/开放时段说明 */
+  openHours?: string;
+  evidenceIds?: string[];
+};
+
+export type StopPlanB = {
+  id: string;
+  name: string;
+  category?: StopCategory;
+  coordinates: LngLat;
+  indoor: boolean;
+  distanceM?: number | null;
+  reason: string;
+  risk: StopDetoxRisk;
+  verdict: string;
+  avoid?: string;
+  queueTip?: string;
+  evidenceIds?: string[];
+};
+
+export type StopReplacedFrom = {
+  name: string;
+  category?: StopCategory;
+  coordinates: LngLat;
+  trigger: 'closed' | 'rain' | 'crowd' | 'manual';
+  replacedAt: string;
+};
+
+export type PlanPitfallKind = 'closed_day' | 'ticket_release' | 'queue_overrun' | 'weather_plan_b';
+export type PlanPitfallSeverity = 'high' | 'medium' | 'info';
+export type PlanPitfall = {
+  id: string;
+  stopId: string;
+  stopName: string;
+  kind: PlanPitfallKind;
+  severity: PlanPitfallSeverity;
+  title: string;
+  message: string;
+  dueAt?: string;
+  countdownText?: string;
+  recommendedPlanBId?: string;
+  recommendedPlanBName?: string;
+};
+
 export type Stop = {
   id: string;
   kind: StopKind;
+  category?: StopCategory;                        // v1.1 地点业态分类（决定地图图标与审计规则）
   state: 'candidate' | 'confirmed';               // "不要"就是删除，没有第三种状态
   name: string;
   geometry: GeoJSON.Point | GeoJSON.Polygon;      // area 用 Polygon；spot / waypoint 用 Point
@@ -56,6 +147,11 @@ export type Stop = {
     outfit?: { palette?: string[]; notes?: string };
     rules?: { text: string; source?: Source }[];
     fallback?: string;                            // 雨天 / 备选
+    // v1.1：评论区验毒体检卡、隐性坑物流参数、已验毒 Plan B 与替换留痕
+    detox?: StopDetox;
+    logistics?: StopLogistics;
+    planB?: StopPlanB[];
+    replacedFrom?: StopReplacedFrom;
   };
   refs: string[];                                 // 关联的 RefImage id
   source: 'agent' | 'user';

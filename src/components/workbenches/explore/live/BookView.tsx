@@ -1,6 +1,7 @@
 import type { ExplorePlan, RefImage, Stop, WeatherView } from '../../../../../packages/contracts/src/explore';
 import { center, stopLabels } from './overlays';
 import { KIND_TEXT, RefTile } from './StopPanel';
+import { DetoxCard, inferStopCategory, STOP_CATEGORY_MAP } from './stopMeta';
 import { dateToLocal, dayLight, hm } from './sunlive';
 import { firstGuidance, guidanceLines } from './guidance';
 
@@ -11,10 +12,11 @@ const KIND_SHOOT: Record<string, string> = { portrait: '人像', landscape: '风
 const win = (s: Stop, tz: string) => s.window ? `${hm(dateToLocal(s.window.start, s.day, tz))}–${hm(dateToLocal(s.window.end, s.day, tz))}` : '时段未定';
 const unknown = <em className="exl-unk">未知</em>;
 
-export default function BookView({ plan, title, refs, weather, variant, onVariant, onPdf, pdfState }: {
+export default function BookView({ plan, title, refs, weather, variant, onVariant, onPdf, pdfState, decisionCardUrl }: {
   plan: ExplorePlan; title: string; refs: RefImage[]; weather: WeatherView | null;
   variant: 'brief' | 'full'; onVariant: (v: 'brief' | 'full') => void;
   onPdf: (v: 'brief' | 'full') => void; pdfState: { variant: 'brief' | 'full'; state: 'working' | 'done' | 'failed'; text: string } | null;
+  decisionCardUrl?: (preview?: boolean) => string;
 }) {
   const tz = plan.destination?.timezone ?? 'UTC';
   const stops = plan.stops.filter(s => s.state === 'confirmed').sort((a, b) => (a.window?.start ?? '~').localeCompare(b.window?.start ?? '~'));
@@ -54,6 +56,10 @@ export default function BookView({ plan, title, refs, weather, variant, onVarian
     <div className="exl-book-bar">
       <div className="ex-seg"><button aria-pressed={variant === 'brief'} onClick={() => onVariant('brief')}>精简版</button><button aria-pressed={variant === 'full'} onClick={() => onVariant('full')}>详细版</button></div>
       <button className="rh-btn" onClick={() => window.print()}>打印</button>
+      {decisionCardUrl && <>
+        <a className="rh-btn" href={decisionCardUrl(true)} target="_blank" rel="noreferrer">预览离线决策卡 ↗</a>
+        <a className="rh-btn is-solid" href={decisionCardUrl(false)} download="explore-decision-card.html">导出极简离线卡 (HTML)</a>
+      </>}
       <button className="rh-btn is-solid" disabled={pdfState?.state === 'working' || stops.length === 0} onClick={() => onPdf(variant)}>生成 PDF · {variant === 'brief' ? '精简' : '详细'}</button>
       {pdfState && <span className="exl-pdf" data-state={pdfState.state}>{pdfState.text}</span>}
     </div>
@@ -68,7 +74,8 @@ export default function BookView({ plan, title, refs, weather, variant, onVarian
         <section data-n="01"><h2>总览</h2>{facts}{timetable}</section>
         {plan.feel && <section data-n="02"><h2>想要的感觉</h2><ul>{plan.feel.observations.map((o, i) => <li key={i}>{o.text}</li>)}{plan.feel.guesses.map((g, i) => <li key={`g${i}`}>{g.text} <em className="exl-unk">推测</em></li>)}</ul></section>}
         {stops.map((s, i) => <section key={s.id} data-n={String(i + 3).padStart(2, '0')} className="exl-book-stop">
-          <h2>{labels[s.id]} · {s.name} <small>{KIND_TEXT[s.kind]} · {win(s, tz)}</small></h2>
+          <h2>{labels[s.id]} · {s.name} <small>{STOP_CATEGORY_MAP[inferStopCategory(s)].label} · {win(s, tz)}</small></h2>
+          {(s.detail?.detox || s.detail?.logistics || s.detail?.planB?.length) && <DetoxCard detox={s.detail?.detox} logistics={s.detail?.logistics} planB={s.detail?.planB} />}
           <dl className="ex-kv">
             <div><dt>光线</dt><dd>{s.light?.lit ? (s.light.lit.length ? `地形见光 ${s.light.lit.map(x => `${hm(dateToLocal(x.start, s.day, tz))}–${hm(dateToLocal(x.end, s.day, tz))}`).join('，')}` : '全天被山挡') : unknown}</dd></div>
             <div><dt>构图</dt><dd>{s.detail?.composition ?? unknown}{s.facing !== undefined ? ` · 朝向 ${Math.round(s.facing)}°` : ''}</dd></div>
