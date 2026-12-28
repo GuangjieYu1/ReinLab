@@ -616,7 +616,14 @@ export function mergeCognitivePatch(
     return next;
   }
 
-  const nextTier: CognitiveTier = isTier(p.tier) ? p.tier : base.tier;
+  const rawPatchTier: CognitiveTier | null = isTier(p.tier) ? p.tier : null;
+  // 已有非默认自动推断层级（如 k12_junior / general_zero）时，禁止后续中性轮次被默认兜底 undergrad 冲回。
+  const preserveSpecializedTier =
+    rawPatchTier === "undergrad" &&
+    base.source !== "legacy" &&
+    base.tier !== "undergrad";
+  const nextTier: CognitiveTier =
+    rawPatchTier && !preserveSpecializedTier ? rawPatchTier : base.tier;
   const tierChanged = nextTier !== base.tier;
   const defaults = defaultCognitiveForTier(nextTier);
   const patchSource = isSource(p.source) && p.source !== "explicit" ? p.source : null;

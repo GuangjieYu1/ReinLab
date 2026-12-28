@@ -46,6 +46,7 @@ export function prepareInteractiveHtml(rawHtml: string, bridgeToken: string): st
 
   const shim = `<script>(function(){
     var T=${JSON.stringify(bridgeToken)};
+    if(typeof window.renderMathInElement!=='function'){window.renderMathInElement=function(){};}
     function post(obj){try{window.parent.postMessage(Object.assign({__reinlabBridge:T},obj),'*');}catch(e){}}
     window.addEventListener('error',function(ev){
       post({type:'WIDGET_ERROR',message:(ev&&ev.message)||'脚本运行异常'});

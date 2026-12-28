@@ -15,6 +15,8 @@ export interface MasteryPanelDeps {
   onCloseExam: () => void;
 }
 
+const dismissedTeachbackIds = new Set<string>();
+
 export function activePatchForNode(p: any, nodeId: string): any | null {
   const patches: any[] = Array.isArray(p?.patches) ? p.patches : [];
   const node = (p?.nodes || []).find((x: any) => x.id === nodeId);
@@ -148,9 +150,14 @@ export function renderMasteryGateIfNeeded(
     return true;
   }
 
-  // ── View B: Gate 1 — Feynman Teach-Back ──────────────────────────────
-  if (!m.teachbackPassed) {
-    const tb = p?.teachbacks?.[n.id] || null;
+  // ── View B: Gate 1 — Feynman Teach-Back (含通过后的评分总结页，点按钮再入第 ② 关) ──
+  const tb = p?.teachbacks?.[n.id] || null;
+  const showPassSummary =
+    !!m.teachbackPassed &&
+    !n.exam &&
+    !!tb?.verdict?.passed &&
+    !dismissedTeachbackIds.has(String(tb.id || ''));
+  if (!m.teachbackPassed || showPassSummary) {
     const isActive = tb && tb.status === 'active';
     const verdict = tb?.verdict || null;
     room.dataset.sealed = '0';
@@ -260,7 +267,10 @@ export function renderMasteryGateIfNeeded(
         btn.textContent = '发送我的讲解 →';
       }
     });
-    room.querySelector('#curr-tb-next')?.addEventListener('click', () => deps.onStartFullExam());
+    room.querySelector('#curr-tb-next')?.addEventListener('click', () => {
+      if (tb?.id) dismissedTeachbackIds.add(String(tb.id));
+      deps.onStartFullExam();
+    });
     return true;
   }
 

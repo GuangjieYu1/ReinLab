@@ -457,11 +457,12 @@ function toast(msg, type = 'info') {
   let wrap = $('.curr-toast-wrap');
   if (!wrap) { wrap = el('div', 'curr-toast-wrap'); rootEl.appendChild(wrap); }
   while (wrap.children.length >= 3) wrap.firstChild.remove();
-  const t = el('div', `curr-toast${type === 'error' ? '" data-t="error' : ''}`, esc(msg));
+  const t = el('div', 'curr-toast', esc(msg));
   if (type === 'ok') t.setAttribute('data-t', 'ok');
   if (type === 'error') t.setAttribute('data-t', 'error');
   wrap.appendChild(t);
-  setTimeout(() => { t.setAttribute('data-out', '1'); setTimeout(() => t.remove(), 220); }, 2600);
+  const ttl = type === 'error' ? 5000 : 2800;
+  setTimeout(() => { t.setAttribute('data-out', '1'); setTimeout(() => t.remove(), 220); }, ttl);
 }
 
 // ── 顶栏 ───────────────────────────────────────────────────────────────────────
@@ -1386,21 +1387,28 @@ function renderV02() {
       toast(`补件发起失败：${e.message}`, 'error');
     }
   }));
-  const finish = async (msg) => {
+  const finish = async (msg, btn) => {
+    const prevText = btn?.textContent || '';
+    if (btn) { btn.disabled = true; btn.textContent = '收拢发布中…'; }
     try {
       const r = await api('POST', `/api/projects/${p.id}/scout/finish`);
       S.project = r.project;
       startSwarmPolling();
       renderV02();
       toast(msg, 'ok');
-    } catch (e) { toast(e.message, 'error'); }
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+      toast(e.message, 'error');
+    }
   };
-  $('#curr-scout-finish')?.addEventListener('click', () => finish('已请求收拢材料'));
+  $('#curr-scout-finish')?.addEventListener('click', (e) => finish('已请求收拢材料', e.currentTarget));
   v.querySelector('[data-open-research]')?.addEventListener('click', (e) => { const did = e.currentTarget.dataset.openResearch; opts.onOpenResearch(did || undefined); });
-  $('#curr-scout-retry')?.addEventListener('click', () => finish('重试规范化中…'));
+  $('#curr-scout-retry')?.addEventListener('click', (e) => finish('重试规范化中…', e.currentTarget));
   $('#curr-cta-map')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
+    const prevHtml = btn.innerHTML;
     btn.disabled = true;
+    btn.innerHTML = '正在聚合专属技能地图（约 20–40 秒）… <i></i>';
     try {
       toast('正在聚合技能地图…');
       const r = await api('POST', `/api/projects/${p.id}/map`);
@@ -1409,7 +1417,11 @@ function renderV02() {
       S.nodeId = r.project.nodes?.[0]?.id || null;
       renderAll();
       toast('技能地图生成成功', 'ok');
-    } catch (err) { toast(`生成失败：${err.message}`, 'error'); btn.disabled = false; }
+    } catch (err) {
+      toast(`生成失败：${err.message}`, 'error');
+      btn.disabled = false;
+      btn.innerHTML = prevHtml;
+    }
   });
 
   bindSyllabiView(v);
@@ -3669,7 +3681,11 @@ function renderInspector(p) {
         ? `<button class="curr-cta" id="curr-insp-enter">剖开此单元 · 进入深度学习 →<i></i></button>` : ''}
     </div>`;
 
-  $('#curr-insp-plan')?.addEventListener('click', async () => {
+  $('#curr-insp-plan')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在规划 12 节微课…';
     try {
       toast('正在规划微课目录…');
       const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/plan-lessons`);
@@ -3677,7 +3693,11 @@ function renderInspector(p) {
       S.step = 3;
       renderV03({ quiet: true });
       toast('微课目录已生成', 'ok');
-    } catch (e) { toast(`规划失败：${e.message}`, 'error'); }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = prev;
+      toast(`规划失败：${e.message}`, 'error');
+    }
   });
   $('#curr-insp-enter')?.addEventListener('click', () => {
     S.step = 4;
@@ -4087,7 +4107,9 @@ function renderLessonsPanel() {
     b.addEventListener('blur', hideTip);
   });
   $('#curr-plan-lessons', box)?.addEventListener('click', async (e) => {
-    e.currentTarget.disabled = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '正在规划 12 节微课…';
     try {
       toast('正在规划微课…');
       const r = await api('POST', `/api/projects/${p.id}/nodes/${n.id}/plan-lessons`);
