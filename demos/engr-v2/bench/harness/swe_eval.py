@@ -56,6 +56,22 @@ def cmd_fetch(args):
                 if cands:
                     selected.append(cands[0])
                     used.add(cands[0]["instance_id"])
+    elif subset == "hard":
+        # Strictly >4 hours first, then 1-4 hours (round-robin across repos so multi-repo diversity comes first)
+        hard_rows = [r for r in rows if ">4" in str(r.get("difficulty", "")) or "1-4" in str(r.get("difficulty", ""))]
+        gt4 = sorted([r for r in hard_rows if ">4" in str(r.get("difficulty", ""))], key=lambda r: r["instance_id"])
+        h14 = sorted([r for r in hard_rows if "1-4" in str(r.get("difficulty", ""))], key=lambda r: r["instance_id"])
+        # Interleave 1-4h tasks across repos so any --limit N covers maximum repository diversity
+        by_repo = {}
+        for r in h14:
+            by_repo.setdefault(r["repo"], []).append(r)
+        repo_order = sorted(by_repo.keys())
+        interleaved = []
+        while any(by_repo.values()):
+            for repo in repo_order:
+                if by_repo[repo]:
+                    interleaved.append(by_repo[repo].pop(0))
+        selected = gt4 + interleaved
     else:
         selected = sorted(rows, key=lambda r: r["instance_id"])
 
@@ -139,13 +155,15 @@ def cmd_evaluate(args):
         "--split", "test",
         "--predictions_path", str(pred_path),
         "--max_workers", str(args.max_workers),
+        "--timeout", str(args.timeout_sec),
         "--run_id", run_id,
         "--report_dir", str(work_dir),
         "--instance_ids", *instance_ids,
     ]
     env = dict(os.environ)
     env["DOCKER_DEFAULT_PLATFORM"] = "linux/amd64"
-    proc = subprocess.run(cmd, cwd=str(work_dir), env=env, capture_output=True, text=True, timeout=args.timeout_sec)
+    total_timeout = max(args.timeout_sec, args.timeout_sec * max(1, (len(instance_ids) + max(1, args.max_workers) - 1) // max(1, args.max_workers))) + 300
+    proc = subprocess.run(cmd, cwd=str(work_dir), env=env, capture_output=True, text=True, timeout=total_timeout)
 
     # Locate official swebench summary report JSON and per-instance eval reports
     summary_files = sorted(glob.glob(str(work_dir / f"*.{run_id}.json")))

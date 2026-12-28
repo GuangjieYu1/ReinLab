@@ -53,7 +53,11 @@ async function main() {
     const subset = String(flags.subset || 'curated');
     const limit = Number(flags.limit || 20);
     const budgetCny = Number(flags['budget-cny'] ?? 1.5);
+    const globalCapCny = flags['global-cap-cny'] !== undefined ? Number(flags['global-cap-cny']) : undefined;
     const workers = Number(flags.workers || 1);
+    const instanceIds = flags['instance-ids']
+      ? String(flags['instance-ids']).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
     const model = String(flags.model || (benchmark === 'web-faults' ? 'deterministic-kernel' : 'deepseek-chat'));
     const reasoningEffort = String(flags.effort || (benchmark === 'web-faults' ? 'none' : 'high'));
     const variants = String(flags.variants || flags.variant || 'engr').split(',').map((s) => s.trim()).filter(Boolean);
@@ -68,7 +72,9 @@ async function main() {
         model,
         reasoningEffort,
         budgetCny: variants.length > 1 ? budgetCny / variants.length : budgetCny,
+        ...(globalCapCny !== undefined ? { globalCapCny } : {}),
         workers,
+        instanceIds,
       });
       summaries.push({
         runId: res.runId,

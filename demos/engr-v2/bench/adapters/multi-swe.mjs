@@ -2,6 +2,7 @@
 // Supports controlled A/B comparison (`baseline` lexical localization vs `engr` CodeGraph 2-hop dependency expansion)
 // under identical tasks, model, and budget protocol.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -74,6 +75,81 @@ export async function prepareMultiSwe({ subset = 'smoke', limit = 2, benchDataRo
   return meta;
 }
 
+function prewarmDeps({ language, worktreePath, repo, baseCommit, benchDataRoot }) {
+  const safeKey = `${repo.replace('/', '__')}-${String(baseCommit || '').slice(0, 10)}`;
+  if (language === 'go') {
+    try {
+      execFileSync('bash', ['-lc', 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; go mod download'], {
+        cwd: worktreePath,
+        stdio: 'pipe',
+        timeout: 180000,
+      });
+    } catch {}
+    return '';
+  }
+  if (language === 'ts') {
+    const cacheDir = path.join(os.tmpdir(), 'reinlab-bench-dep-cache', safeKey);
+    const cachedNm = path.join(cacheDir, 'node_modules');
+    if (!fs.existsSync(cachedNm)) {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      for (const f of ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', '.npmrc']) {
+        const src = path.join(worktreePath, f);
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(cacheDir, f));
+      }
+      try {
+        execFileSync('bash', ['-lc', 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; npm install --ignore-scripts --no-audit --no-fund'], {
+          cwd: cacheDir,
+          stdio: 'pipe',
+          timeout: 300000,
+        });
+      } catch {}
+    }
+    if (fs.existsSync(cachedNm)) {
+      const targetNm = path.join(worktreePath, 'node_modules');
+      if (!fs.existsSync(targetNm)) {
+        try { fs.symlinkSync(cachedNm, targetNm, 'dir'); } catch {}
+      }
+      return cachedNm;
+    }
+  }
+  return '';
+}
+
+function createMultiSweTestRunner({ language, worktreePath, benchDataRoot = '', allowedReadPaths = [] }) {
+  const isMac = process.platform === 'darwin';
+  const denyBench = benchDataRoot ? `(deny file-read* (subpath "${benchDataRoot.replace(/"/g, '')}"))` : '';
+  const allowDeps = allowedReadPaths
+    .filter(Boolean)
+    .map((p) => `(allow file-read* (subpath "${p.replace(/"/g, '')}"))`)
+    .join('');
+  const seatbeltProfile = `(version 1)(allow default)(deny network-outbound)${denyBench}${allowDeps}`;
+  return {
+    isHealthy: () => true,
+    async run(command) {
+      const t0 = Date.now();
+      const shellCmd = `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; ${command}`;
+      try {
+        const { stdout, stderr } = isMac
+          ? await execFileAsync('sandbox-exec', ['-p', seatbeltProfile, 'bash', '-lc', shellCmd], {
+            cwd: worktreePath,
+            timeout: 120000,
+            maxBuffer: 4 * 1024 * 1024,
+          })
+          : await execFileAsync('bash', ['-lc', shellCmd], {
+            cwd: worktreePath,
+            timeout: 120000,
+            maxBuffer: 4 * 1024 * 1024,
+          });
+        return { ok: true, exitCode: 0, output: `${stdout}\n${stderr}`.trim(), durationMs: Date.now() - t0 };
+      } catch (err) {
+        const combined = `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`.trim();
+        return { ok: false, exitCode: Number(err.code || 1), output: combined, durationMs: Date.now() - t0 };
+      }
+    },
+    async close() {},
+  };
+}
+
 export async function runMultiSweBenchmark({
   subset = 'smoke',
   limit = 2,
@@ -84,8 +160,12 @@ export async function runMultiSweBenchmark({
   benchDataRoot,
   runDir,
   runId,
+  instanceIds = [],
 } = {}) {
-  const { meta, tasks: officialTasks, oracle } = await fetchMultiSweSubset({ subset, limit, benchDataRoot });
+  const { meta, tasks: fetchedTasks, oracle } = await fetchMultiSweSubset({ subset, limit: instanceIds.length ? 100 : limit, benchDataRoot });
+  const officialTasks = instanceIds.length
+    ? fetchedTasks.filter((t) => instanceIds.includes(t.instance_id))
+    : fetchedTasks;
   const py = pythonBin(benchDataRoot);
   const predictions = [];
   const tasks = [];
@@ -127,6 +207,33 @@ export async function runMultiSweBenchmark({
       repoCacheDir = wt.repoCacheDir;
       wtDir = wt.wtDir;
 
+      // Copy to standalone history-free dir in os.tmpdir() so agent cannot inspect future git history or .data/bench
+      const standaloneDir = path.join(os.tmpdir(), `reinlab-multiswe-${runId}-${inst.instance_id.replace(/[^a-zA-Z0-9_.-]/g, '_')}`);
+      fs.rmSync(standaloneDir, { recursive: true, force: true });
+      fs.cpSync(wtDir, standaloneDir, { recursive: true, filter: (src) => path.basename(src) !== '.git' });
+      execFileSync('git', ['init', '-q'], { cwd: standaloneDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.email', 'bench@reinlab.local'], { cwd: standaloneDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.name', 'ReinLab Bench'], { cwd: standaloneDir, stdio: 'pipe' });
+      execFileSync('git', ['add', '-A'], { cwd: standaloneDir, stdio: 'pipe' });
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base'], { cwd: standaloneDir, stdio: 'pipe' });
+      cleanupWorktree(repoCacheDir, wtDir);
+      repoCacheDir = '';
+      wtDir = standaloneDir;
+
+      const cachedNm = prewarmDeps({
+        language: inst.language,
+        worktreePath: wtDir,
+        repo: inst.repo,
+        baseCommit: inst.base_commit,
+        benchDataRoot,
+      });
+
+      const testRunner = createMultiSweTestRunner({
+        language: inst.language,
+        worktreePath: wtDir,
+        benchDataRoot,
+        allowedReadPaths: cachedNm ? [cachedNm] : [],
+      });
       const repair = await runRepairAgent({
         worktreePath: wtDir,
         issueText: inst.problem_statement,
@@ -134,7 +241,9 @@ export async function runMultiSweBenchmark({
         variant,
         model,
         budget,
-        maxRounds: 2,
+        testRunner,
+        maxTurns: 36,
+        tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
       });
 
       if (!repair.ok || !repair.patch.trim()) {
@@ -166,8 +275,9 @@ export async function runMultiSweBenchmark({
         fix_patch: repair.patch,
       });
 
-      // Reset worktree to clean base_commit before official patch + test_patch evaluation
-      execFileSync('git', ['checkout', '--', '.'], { cwd: wtDir, stdio: 'pipe' });
+      // Reset worktree cleanly (including any newly created files) while preserving prewarmed node_modules symlink
+      execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: wtDir, stdio: 'pipe' });
+      execFileSync('git', ['clean', '-fd', '-e', 'node_modules'], { cwd: wtDir, stdio: 'pipe' });
       const fixPatchFile = path.join(runDir, `${inst.instance_id}.fix.patch`);
       const testPatchFile = path.join(runDir, `${inst.instance_id}.test.patch`);
       fs.writeFileSync(fixPatchFile, repair.patch, 'utf8');
@@ -229,6 +339,7 @@ export async function runMultiSweBenchmark({
       });
     } finally {
       if (repoCacheDir && wtDir) cleanupWorktree(repoCacheDir, wtDir);
+      else if (wtDir) fs.rmSync(wtDir, { recursive: true, force: true });
     }
   }
 

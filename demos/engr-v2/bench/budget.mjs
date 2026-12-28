@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const RATE_VERSION = 'deepseek-peak-cny-v1';
+export const RATE_VERSION = 'deepseek-peak-cny-v2-cached';
 export const PEAK_IN_CNY_PER_M = 2.0;
+export const PEAK_CACHE_HIT_CNY_PER_M = 0.2; // DeepSeek official peak cache-hit input rate
 export const PEAK_OUT_CNY_PER_M = 8.0; // Conservative peak output rate (covers DeepSeek reasoner/chat peaks)
 export const GLOBAL_SESSION_CAP_CNY = 10.0;
 
@@ -154,8 +155,17 @@ export function createBudgetController({
     global.calls = Number(global.calls || 0) + 1;
 
     if (usage && typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
+      const rawCached = Number(
+        usage?.prompt_tokens_details?.cached_tokens
+          ?? usage?.opencode?.tokens?.cache_read
+          ?? 0,
+      );
+      const cachedIn = Math.max(0, Math.min(usage.prompt_tokens, Number.isFinite(rawCached) ? rawCached : 0));
+      const uncachedIn = Math.max(0, usage.prompt_tokens - cachedIn);
       const cost = round6(
-        (usage.prompt_tokens / 1e6) * PEAK_IN_CNY_PER_M + (usage.completion_tokens / 1e6) * PEAK_OUT_CNY_PER_M,
+        (uncachedIn / 1e6) * PEAK_IN_CNY_PER_M
+          + (cachedIn / 1e6) * PEAK_CACHE_HIT_CNY_PER_M
+          + (usage.completion_tokens / 1e6) * PEAK_OUT_CNY_PER_M,
       );
       runInputTokens += usage.prompt_tokens;
       runOutputTokens += usage.completion_tokens;

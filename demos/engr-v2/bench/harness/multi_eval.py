@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -203,38 +204,61 @@ def cmd_eval_patch(args):
         pkgs = sorted({f"./{Path(tf).parent.as_posix()}" for tf in test_files if tf.endswith(".go")})
         if not pkgs:
             pkgs = ["./..."]
-        # Prefer local go or docker golang:1.22
-        cmd = ["docker", "run", "--rm", "-v", f"{wt}:/repo", "-w", "/repo", "golang:1.22", "go", "test", "-count=1", *pkgs]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_sec)
-        if proc.returncode != 0 and ("Unable to find image" in proc.stderr or "Cannot connect" in proc.stderr):
-            print(json.dumps({"evaluated": False, "resolved": False, "patchApplied": True, "error": proc.stderr[-500:]}))
-            return
+        go_bin = shutil.which("go")
+        if go_bin:
+            cmd = [go_bin, "test", "-count=1", *pkgs]
+            proc = subprocess.run(cmd, cwd=str(wt), capture_output=True, text=True, timeout=args.timeout_sec)
+        else:
+            cmd = ["docker", "run", "--rm", "-v", f"{wt}:/repo", "-w", "/repo", "golang:1.22", "go", "test", "-count=1", *pkgs]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_sec)
+            if proc.returncode != 0 and ("Unable to find image" in proc.stderr or "Cannot connect" in proc.stderr):
+                print(json.dumps({"evaluated": False, "resolved": False, "patchApplied": True, "error": proc.stderr[-500:]}))
+                return
         print(json.dumps({
             "evaluated": True,
             "resolved": proc.returncode == 0,
             "patchApplied": True,
-            "testCmd": " ".join(cmd[-len(pkgs)-2:]),
+            "testCmd": "go test -count=1 " + " ".join(pkgs),
             "stdoutTail": proc.stdout[-800:],
             "stderrTail": proc.stderr[-800:],
         }))
         return
 
     if lang == "ts":
-        # Run inside already-cached node:22-bookworm-slim container
+        # Auto-detect nearest jest.config.{js,ts,cjs,mjs} for target test files (e.g., DarkReader nested jest configs)
+        jest_cfg = ""
+        if test_files:
+            cur = (wt / test_files[0]).parent
+            while True:
+                for cand in ("jest.config.js", "jest.config.ts", "jest.config.cjs", "jest.config.mjs"):
+                    if (cur / cand).exists():
+                        jest_cfg = (cur / cand).relative_to(wt).as_posix()
+                        break
+                if jest_cfg or cur == wt or cur.parent == cur:
+                    break
+                cur = cur.parent
         target_arg = " ".join(test_files[:4])
+        jest_cmd = f"npx jest --config={jest_cfg} {target_arg}" if jest_cfg else f"npx jest {target_arg}"
         shell_cmd = (
-            "if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile --ignore-scripts || npm install --ignore-scripts; "
-            "elif [ -f yarn.lock ]; then corepack enable && yarn install --ignore-scripts || npm install --ignore-scripts; "
-            "else npm install --ignore-scripts; fi && "
-            f"(npx vitest run {target_arg} || npx jest {target_arg} || npm test)"
+            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
+            "if [ ! -d node_modules ]; then "
+            "  if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile --ignore-scripts || npm install --ignore-scripts --no-audit --no-fund; "
+            "  elif [ -f yarn.lock ]; then corepack enable && yarn install --ignore-scripts || npm install --ignore-scripts --no-audit --no-fund; "
+            "  else npm install --ignore-scripts --no-audit --no-fund; fi; "
+            "fi && "
+            f"(npx vitest run {target_arg} 2>/dev/null || {jest_cmd})"
         )
-        cmd = ["docker", "run", "--rm", "-v", f"{wt}:/repo", "-w", "/repo", "node:22-bookworm-slim", "bash", "-lc", shell_cmd]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_sec)
+        npx_bin = shutil.which("npx")
+        if npx_bin and (wt / "node_modules").exists():
+            proc = subprocess.run(["bash", "-lc", shell_cmd], cwd=str(wt), capture_output=True, text=True, timeout=args.timeout_sec)
+        else:
+            cmd = ["docker", "run", "--rm", "-v", f"{wt}:/repo", "-w", "/repo", "node:22-bookworm-slim", "bash", "-lc", shell_cmd]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_sec)
         print(json.dumps({
             "evaluated": True,
             "resolved": proc.returncode == 0,
             "patchApplied": True,
-            "testCmd": f"node:22 test {target_arg}",
+            "testCmd": jest_cmd,
             "stdoutTail": proc.stdout[-800:],
             "stderrTail": proc.stderr[-800:],
         }))

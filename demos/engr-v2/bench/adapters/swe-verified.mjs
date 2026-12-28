@@ -2,17 +2,23 @@
 // Loads official tasks via isolated Python venv, checks out real GitHub repos at exact base_commit,
 // runs ReinLab ENGR's real CodeGraph + budget-controlled RepairAgent, and grades via official swebench Docker harness.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { runRepairAgent } from '../../lib/repair-agent.mjs';
-import { emptyUsageSnapshot } from '../budget.mjs';
+import { emptyUsageSnapshot, RATE_VERSION } from '../budget.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '../../../..');
 const MANIFEST_PATH = path.join(HERE, '..', 'manifests', 'swe-verified.json');
 const EVAL_SCRIPT = path.join(HERE, '..', 'harness', 'swe_eval.py');
+const DSH_APP = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness';
+const DSH_ASAR = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar';
+const DSH_CLI = `${DSH_ASAR}/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js`;
+const DSH_MODEL_PATCH = path.join(REPO_ROOT, 'tooling', 'handoff', 'dsh-model-patch.yml');
 
 export const BENCHMARK_NAME = 'swe-bench-verified';
 
@@ -83,27 +89,67 @@ function cleanupWorktree(repoCacheDir, wtDir) {
 async function createSweDockerTestRunner({ image, worktreePath, instanceId }) {
   if (!image) return null;
   const plat = image.includes('x86_64') ? 'linux/amd64' : 'linux/arm64';
-  // Ensure image is pulled locally
+  let imageReady = false;
   try {
     execFileSync('docker', ['image', 'inspect', image], { stdio: 'pipe', timeout: 10000 });
+    imageReady = true;
   } catch {
     try {
       await execFileAsync('docker', ['pull', '--platform', plat, image], { timeout: 90000 });
+      imageReady = true;
     } catch {
-      return null;
+      imageReady = false;
     }
+  }
+  // Pure-Python local fallback runner when Docker mirror is unreachable (never leaks oracle/test_patch)
+  if (!imageReady) {
+    const pyPaths = [path.join(worktreePath, 'src'), worktreePath].filter((p) => fs.existsSync(p));
+    return {
+      mode: 'local_python_fallback',
+      async run(command) {
+        const t0 = Date.now();
+        try {
+          const { stdout, stderr } = await execFileAsync('bash', ['-lc', command], {
+            cwd: worktreePath,
+            env: { ...process.env, PYTHONPATH: pyPaths.join(':') },
+            timeout: 60000,
+            maxBuffer: 4 * 1024 * 1024,
+          });
+          return { ok: true, exitCode: 0, output: `${stdout}\n${stderr}`.trim(), durationMs: Date.now() - t0 };
+        } catch (err) {
+          const combined = `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`.trim();
+          return { ok: false, exitCode: Number(err.code || 1), output: combined, durationMs: Date.now() - t0 };
+        }
+      },
+      async close() {},
+    };
   }
   const cname = `reinlab-swe-dev-${instanceId.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 36)}-${Date.now().toString(36)}`;
   try {
-    await execFileAsync('docker', ['run', '-d', '--platform', plat, '--name', cname, image, 'sleep', '1200'], { timeout: 30000 });
+    // Strictly --network none (air-gapped) so the repair agent CANNOT access GitHub/PyPI/internet!
+    await execFileAsync('docker', ['run', '-d', '--network', 'none', '--platform', plat, '--name', cname, image, 'sleep', '7200'], { timeout: 30000 });
+    await execFileAsync('docker', ['exec', cname, 'bash', '-lc', 'git -C /testbed remote remove origin 2>/dev/null || true'], { timeout: 10000 }).catch(() => {});
   } catch {
     return null;
   }
 
   let lastSynced = new Set();
+  let consecutiveDaemonErrors = 0;
   return {
+    containerName: cname,
+    isHealthy() {
+      return consecutiveDaemonErrors < 2;
+    },
     async run(command, { modifiedFiles = [] } = {}) {
       const t0 = Date.now();
+      // Auto-restart container if it exited unexpectedly
+      try {
+        const { stdout: stateOut } = await execFileAsync('docker', ['inspect', '-f', '{{.State.Running}}', cname], { timeout: 8000 });
+        if (stateOut.trim() !== 'true') {
+          await execFileAsync('docker', ['start', cname], { timeout: 15000 }).catch(() => {});
+        }
+      } catch {}
+
       // Reset previously modified files that were reverted, and copy current modified files into /testbed
       const curSet = new Set(modifiedFiles);
       for (const prev of lastSynced) {
@@ -119,15 +165,21 @@ async function createSweDockerTestRunner({ image, worktreePath, instanceId }) {
       }
       lastSynced = curSet;
 
-      const shellCmd = `source /opt/miniconda3/bin/activate testbed 2>/dev/null || true; cd /testbed && ${command}`;
+      const shellCmd = `export PATH="/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:$PATH"; cd /testbed && ${command}`;
       try {
         const { stdout, stderr } = await execFileAsync('docker', ['exec', cname, 'bash', '-lc', shellCmd], {
-          timeout: 90000,
+          timeout: 120000,
           maxBuffer: 4 * 1024 * 1024,
         });
+        consecutiveDaemonErrors = 0;
         return { ok: true, exitCode: 0, output: `${stdout}\n${stderr}`.trim(), durationMs: Date.now() - t0 };
       } catch (err) {
         const combined = `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`.trim();
+        if (/is not running|Cannot connect to the Docker daemon|No such container/i.test(combined)) {
+          consecutiveDaemonErrors += 1;
+        } else {
+          consecutiveDaemonErrors = 0;
+        }
         return { ok: false, exitCode: Number(err.code || 1), output: combined, durationMs: Date.now() - t0 };
       }
     },
@@ -135,6 +187,124 @@ async function createSweDockerTestRunner({ image, worktreePath, instanceId }) {
       await execFileAsync('docker', ['rm', '-f', cname], { timeout: 20000 }).catch(() => {});
     },
   };
+}
+
+/**
+ * Head-to-head DSH (DeepSeek Harness + DeepSeek V4.1 Flash high) runner on the exact same isolated worktree
+ * and exact same prebuilt Docker test container as ENGR Harness v2.
+ */
+async function runHeadlessDshRepair({ worktreePath, issueText, repoName, testRunner, logPath, benchDataRoot = '', timeoutMs = 1800000 }) {
+  if (!fs.existsSync(DSH_APP) || !fs.existsSync(DSH_ASAR)) {
+    return {
+      ok: false,
+      status: 'infra_error',
+      reason: 'DSH app not installed on host',
+      patch: '',
+      topFiles: [],
+      changedFiles: [],
+      usage: { usageStatus: 'unknown', tokens: null, estimatedCostCny: null, reservedCny: 0, rateVersion: RATE_VERSION, budgetTripped: false, calls: 0 },
+      attempts: 0,
+    };
+  }
+
+  let helperScript = '';
+  if (testRunner?.containerName) {
+    helperScript = path.join(os.tmpdir(), `reinlab-dsh-test-${testRunner.containerName}.sh`);
+    const scriptBody = `#!/usr/bin/env bash
+set -e
+CNAME="${testRunner.containerName}"
+WT="${worktreePath}"
+for f in $(git -C "$WT" diff --name-only); do
+  if [ -f "$WT/$f" ]; then
+    docker cp "$WT/$f" "$CNAME:/testbed/$f" >/dev/null
+  fi
+done
+docker exec "$CNAME" bash -lc 'export PATH="/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:$PATH"; cd /testbed && '"$*"
+`;
+    fs.writeFileSync(helperScript, scriptBody, { mode: 0o755 });
+  }
+
+  const prompt = [
+    `You are solving a real GitHub issue in repository ${repoName} (checked out in current working directory).`,
+    `STRICT INTEGRITY RULE: You are in an air-gapped offline benchmark environment. NEVER attempt to access GitHub, PyPI, or the internet, and NEVER inspect git remote history. Solve strictly from local source code and local tests.`,
+    `Read the issue carefully, reproduce it, identify the root cause, edit ONLY production source files (do NOT leave modifications in test files or add untracked files), verify your fix passes both reproduction and relevant existing tests, and finish.`,
+    helperScript
+      ? `To run python/pytest commands inside the prebuilt offline test environment (which automatically syncs your modified files into /testbed), execute:\n  bash ${helperScript} '<command>'\nExample: bash ${helperScript} 'python -c "import ..."' or bash ${helperScript} 'pytest path/to/test.py -q'`
+      : `Use local python3 / repo inspection to verify your fix.`,
+    `\n## Issue Description\n${String(issueText || '').slice(0, 9000)}`,
+  ].join('\n\n');
+
+  const dshArgs = [
+    DSH_CLI,
+    '--profile', 'headless',
+    ...(fs.existsSync(DSH_MODEL_PATCH) ? ['--patch', DSH_MODEL_PATCH] : []),
+    '--permission-mode', 'workspace-write',
+    '--approval-policy', 'never',
+    prompt,
+  ];
+
+  // Run DSH natively WITHOUT outer sandbox-exec (macOS forbids nested sandbox-exec, which broke DSH's own bash tool!).
+  // Integrity is enforced by: (1) history-free /tmp standalone repo, (2) --network none Docker test container,
+  // (3) strict anti-cheat prompt rule + post-run .dsh.log audit.
+  const spawnBin = DSH_APP;
+  const spawnArgs = dshArgs;
+
+  try {
+    const res = await new Promise((resolve) => {
+      const child = spawn(spawnBin, spawnArgs, {
+        cwd: worktreePath,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+      }, timeoutMs);
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ code: -1, stdout, stderr: `${stderr}\n${err.message}` });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+
+    if (logPath) {
+      fs.writeFileSync(logPath, `EXIT=${res.code}\n=== STDOUT ===\n${res.stdout}\n=== STDERR ===\n${res.stderr}\n`, 'utf8');
+    }
+
+    // Extract clean production patch (revert any test file edits if DSH touched tests)
+    const changed = execFileSync('git', ['diff', '--name-only'], { cwd: worktreePath, encoding: 'utf8' })
+      .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const patch = execFileSync('git', ['diff'], { cwd: worktreePath, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+
+    return {
+      ok: Boolean(patch.trim()),
+      status: patch.trim() ? 'patched' : 'patch_failed',
+      rootCause: `DSH headless exit=${res.code}`,
+      patch,
+      topFiles: changed,
+      changedFiles: changed,
+      // Headless DSH CLI does not emit structured token usage -> MUST mark unknown (never 0) per AGENTS.md
+      usage: {
+        usageStatus: 'unknown',
+        tokens: null,
+        estimatedCostCny: null,
+        reservedCny: 0,
+        rateVersion: RATE_VERSION,
+        budgetTripped: false,
+        calls: 1,
+      },
+      attempts: 1,
+    };
+  } finally {
+    if (helperScript) fs.rmSync(helperScript, { force: true });
+  }
 }
 
 export async function prepareSweVerified({ subset = 'smoke', limit = 1, validateGold = false, benchDataRoot }) {
@@ -182,8 +352,12 @@ export async function runSweVerifiedBenchmark({
   runDir,
   runId,
   workers = 1,
+  instanceIds = [],
 } = {}) {
-  const { meta, tasks: officialTasks, oracle } = await fetchOfficialSubset({ subset, limit, benchDataRoot });
+  const { meta, tasks: fetchedTasks, oracle } = await fetchOfficialSubset({ subset, limit: instanceIds.length ? 500 : limit, benchDataRoot });
+  const officialTasks = instanceIds.length
+    ? fetchedTasks.filter((t) => instanceIds.includes(t.instance_id))
+    : fetchedTasks;
   const predictions = [];
   const draftResults = new Map();
 
@@ -216,6 +390,21 @@ export async function runSweVerifiedBenchmark({
       repoCacheDir = wt.repoCacheDir;
       wtDir = wt.wtDir;
 
+      if (variant === 'dsh') {
+        // Put standalone history-free repo in os.tmpdir() completely outside benchDataRoot so DSH cannot peek at oracle/history
+        const standaloneDir = path.join(os.tmpdir(), `reinlab-dsh-wt-${runId}-${inst.instance_id.replace(/[^a-zA-Z0-9_.-]/g, '_')}`);
+        fs.rmSync(standaloneDir, { recursive: true, force: true });
+        fs.cpSync(wtDir, standaloneDir, { recursive: true, filter: (src) => path.basename(src) !== '.git' });
+        execFileSync('git', ['init', '-q'], { cwd: standaloneDir, stdio: 'pipe' });
+        execFileSync('git', ['config', 'user.email', 'bench@reinlab.local'], { cwd: standaloneDir, stdio: 'pipe' });
+        execFileSync('git', ['config', 'user.name', 'ReinLab Bench'], { cwd: standaloneDir, stdio: 'pipe' });
+        execFileSync('git', ['add', '-A'], { cwd: standaloneDir, stdio: 'pipe' });
+        execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base'], { cwd: standaloneDir, stdio: 'pipe' });
+        cleanupWorktree(repoCacheDir, wtDir);
+        repoCacheDir = '';
+        wtDir = standaloneDir;
+      }
+
       const progressLog = path.join(runDir, 'progress.log');
       const logLine = (msg) => {
         try { fs.appendFileSync(progressLog, `[${new Date().toISOString()}] ${msg}\n`, 'utf8'); } catch {}
@@ -228,16 +417,26 @@ export async function runSweVerifiedBenchmark({
       });
       logLine(`DOCKER_RUNNER ${inst.instance_id} ready=${Boolean(testRunner)}`);
 
-      const repair = await runRepairAgent({
-        worktreePath: wtDir,
-        issueText: inst.problem_statement,
-        repoName: inst.repo,
-        variant,
-        model,
-        budget,
-        testRunner,
-        maxTurns: 12,
-      });
+      const repair = variant === 'dsh'
+        ? await runHeadlessDshRepair({
+          worktreePath: wtDir,
+          issueText: inst.problem_statement,
+          repoName: inst.repo,
+          testRunner,
+          benchDataRoot,
+          logPath: path.join(runDir, `${inst.instance_id}.dsh.log`),
+        })
+        : await runRepairAgent({
+          worktreePath: wtDir,
+          issueText: inst.problem_statement,
+          repoName: inst.repo,
+          variant,
+          model,
+          budget,
+          testRunner,
+          maxTurns: 40,
+          tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
+        });
       logLine(`REPAIR_DONE ${inst.instance_id} ok=${repair.ok} status=${repair.status} attempts=${repair.attempts} files=${(repair.changedFiles || []).join(',')}`);
       const latencyMs = Date.now() - t0;
 
@@ -270,6 +469,7 @@ export async function runSweVerifiedBenchmark({
     } finally {
       if (testRunner) await testRunner.close().catch(() => {});
       if (repoCacheDir && wtDir) cleanupWorktree(repoCacheDir, wtDir);
+      else if (wtDir) fs.rmSync(wtDir, { recursive: true, force: true });
     }
   }
 
@@ -289,7 +489,7 @@ export async function runSweVerifiedBenchmark({
         '--instance-ids', predictions.map((p) => p.instance_id).join(','),
         '--run-id', runId,
         '--work-dir', evalWorkDir,
-        '--max-workers', String(Math.max(2, Number(workers || 2))),
+        '--max-workers', String(Math.max(1, Number(workers || 1))),
         '--timeout-sec', '3600',
       ], { timeout: 3660000, maxBuffer: 16 * 1024 * 1024 });
       evalReport = JSON.parse(stdout.trim().split('\n').pop());

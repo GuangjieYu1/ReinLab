@@ -30,6 +30,11 @@
       ],
       "limit": 6
     },
+    "hard": {
+      "description": "Hard-only subset from official SWE-bench Verified (strictly >4 hours and 1-4 hours difficulty; zero easy <15m tasks)",
+      "difficulties": [">4 hours", "1-4 hours"],
+      "limit": 45
+    },
     "full": {
       "description": "Full 500-instance official SWE-bench Verified test split"
     }

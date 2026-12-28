@@ -60,7 +60,9 @@ export async function runBenchmark({
   model = 'deterministic-kernel',
   reasoningEffort = 'none',
   budgetCny = 1.5,
+  globalCapCny = GLOBAL_SESSION_CAP_CNY,
   workers = 1,
+  instanceIds = [],
 } = {}) {
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   const runId = `${benchmark}_${variant}_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}_${crypto.randomBytes(2).toString('hex')}`;
@@ -70,7 +72,7 @@ export async function runBenchmark({
   const budget = createBudgetController({
     ledgerPath: LEDGER_PATH,
     runBudgetCny: Number(budgetCny),
-    globalCapCny: GLOBAL_SESSION_CAP_CNY,
+    globalCapCny: Number(globalCapCny),
   });
 
   let outcome;
@@ -95,6 +97,7 @@ export async function runBenchmark({
       runDir,
       runId,
       workers,
+      instanceIds,
     });
   } else if (benchmark === 'multi-swe') {
     const mod = await loadOptionalAdapter('./adapters/multi-swe.mjs');
@@ -110,6 +113,7 @@ export async function runBenchmark({
       runDir,
       runId,
       workers,
+      instanceIds,
     });
   } else if (benchmark === 'webarena') {
     const mod = await loadOptionalAdapter('./adapters/webarena.mjs');
@@ -141,8 +145,8 @@ export async function runBenchmark({
       branch: git.branch,
       tier: outcome.tier,
       benchmarkName: outcome.benchmarkName,
-      subset: ['smoke', 'curated', 'full'].includes(subset) ? subset : 'curated',
-      variant: variant === 'baseline' ? 'baseline' : 'engr',
+      subset: ['smoke', 'curated', 'hard', 'full'].includes(subset) ? subset : 'curated',
+      variant: ['baseline', 'engr', 'dsh'].includes(variant) ? variant : 'engr',
       datasetRevision: outcome.datasetRevision || 'unknown',
       harnessVersion: HARNESS_VERSION,
       model: outcome.model || model,
