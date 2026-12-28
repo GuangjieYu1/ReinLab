@@ -558,3 +558,87 @@ export function localizeFilesWithCodeGraph({
     ranked,
   };
 }
+
+/**
+ * General-purpose discovery of existing repository test files related to a set of modified production files.
+ * Works across Python, Go, TypeScript, JavaScript, and Java without any repo-specific hardcoding.
+ */
+export function findRelatedExistingTests({ repoPath, modifiedFiles = [], limit = 6 } = {}) {
+  const mods = (modifiedFiles || []).filter(Boolean);
+  if (!mods.length) return [];
+  const allFiles = listRepoSourceFiles(repoPath, 4000);
+  const testFiles = allFiles.filter((f) => TEST_FILE_RE.test(f));
+  if (!testFiles.length) return [];
+
+  const modStems = new Set(mods.map((f) => path.basename(f).replace(/\.[^.]+$/, '').toLowerCase()).filter((s) => s.length >= 3 && s !== 'index' && s !== '__init__' && s !== 'base' && s !== 'utils'));
+  const modDirs = new Set(mods.map((f) => path.dirname(f).toLowerCase()));
+  const modDirLasts = new Set([...modDirs].map((d) => path.basename(d)).filter((s) => s && s !== '.' && s !== 'src' && s !== 'core'));
+
+  const scored = [];
+  for (const tf of testFiles) {
+    const tfLow = tf.toLowerCase();
+    const tfStem = path.basename(tfLow).replace(/\.[^.]+$/, '');
+    const tfDir = path.dirname(tfLow);
+    let score = 0;
+    // Direct same-package Go/JS/TS colocated test (e.g. foo.go -> foo_test.go)
+    if (modDirs.has(tfDir)) score += 12;
+    for (const st of modStems) {
+      if (tfStem === `test_${st}` || tfStem === `${st}_test` || tfStem === `${st}.test` || tfStem === `${st}.spec` || tfStem === `${st}.tests`) {
+        score += 20;
+      } else if (tfStem.includes(st)) {
+        score += 10;
+      } else if (tfLow.includes(st)) {
+        score += 4;
+      }
+    }
+    for (const dl of modDirLasts) {
+      if (tfLow.includes(`/${dl}/`) || tfStem.includes(dl)) score += 5;
+    }
+    if (score > 0) scored.push({ file: tf, score });
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+    .slice(0, limit)
+    .map((x) => x.file);
+}
+
+/**
+ * General-purpose CodeGraph 1-hop impact & sibling file detector for adversarial review.
+ * Surfaces untouched callers, callees, and same-directory siblings so the reviewer catches half-finished multi-file changes.
+ */
+export function findImpactSiblings({ repoPath, modifiedFiles = [], limit = 10 } = {}) {
+  const mods = (modifiedFiles || []).filter(Boolean);
+  if (!mods.length) return [];
+  const modSet = new Set(mods);
+  const index = indexRepoForBenchmark(repoPath);
+  const candidates = new Map(); // rel -> { file, relations: Set<string>, symbols: string[] }
+
+  const addCand = (rel, relation) => {
+    if (!rel || modSet.has(rel)) return;
+    const rec = index.files.get(rel);
+    if (!rec || rec.isTest) return;
+    if (!candidates.has(rel)) {
+      candidates.set(rel, { file: rel, relations: new Set(), symbols: (rec.symbols || []).slice(0, 8), score: 0 });
+    }
+    const c = candidates.get(rel);
+    c.relations.add(relation);
+    c.score += relation === 'caller' ? 4 : relation === 'callee' ? 3 : 2;
+  };
+
+  for (const m of mods) {
+    for (const inc of (index.incoming.get(m) || [])) addCand(inc, 'caller');
+    for (const out of (index.outgoing.get(m) || [])) addCand(out, 'callee');
+    const dir = path.dirname(m);
+    for (const sib of (index.byDir.get(dir) || []).slice(0, 12)) addCand(sib, 'sibling');
+  }
+
+  return [...candidates.values()]
+    .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+    .slice(0, limit)
+    .map((c) => ({
+      file: c.file,
+      relations: [...c.relations],
+      symbols: c.symbols,
+    }));
+}

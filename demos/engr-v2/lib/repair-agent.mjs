@@ -4,11 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { localizeFilesWithCodeGraph } from './codegraph-engine.mjs';
+import { localizeFilesWithCodeGraph, findRelatedExistingTests, findImpactSiblings } from './codegraph-engine.mjs';
 import { readLocalEnvKeyInMemory, mergeUsageSnapshots, emptyUsageSnapshot } from '../bench/budget.mjs';
 
 const TEST_FILE_EDIT_RE = /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|test_[^/]+\.py)$/i;
 const FORBIDDEN_CMD_RE = /(?:rm\s+-rf\s+\/|\bshutdown\b|\breboot\b|\bcurl\b|\bwget\b|\burllib\b|\bhttp\.client\b|api\.github\.com|raw\.githubusercontent\.com|pypi\.org|files\.pythonhosted\.org|\bgit\s+(?:push|remote|fetch|pull|clone|fsck|reflog)\b|\bgit\s+log\b[^\n]*--all|\bpip\s+install\b|\.\.\/\.\.)/i;
+const SLOW_POLL_CMD_RE = /(?:\bsleep\s+(?:[5-9]|[1-9]\d+)\b|\bsetsid\b)/i;
+const EXISTING_TEST_CMD_RE = /(?:\bpytest\b|\bruntests\.py\b|\bunittest\b|\bgo\s+test\b|\bjest\b|\bvitest\b|\bmocha\b|\bnpm\s+test\b|\bpnpm\s+test\b|\byarn\s+test\b|\bmake\s+test\b|\bmvn\s+test\b|\bgradle\s+test\b|\bcargo\s+test\b)/i;
 
 // Static OpenAI-compatible tool definitions (kept 100% immutable across turns for KV prefix caching!)
 const TOOL_DEFINITIONS = [
@@ -386,17 +388,40 @@ async function callChatCompletion({ endpoint, messages, tools = null, budget, ma
 
 /**
  * Independent Read-Only Adversarial Reviewer (fresh zero-context check before accepting finish).
+ * General-purpose v2.2: inspects Issue + Git Diff + CodeGraph 1-hop impact/sibling files + existing test contracts.
  */
-async function runIndependentAdversarialReview({ endpoint, budget, repoName, issueText, diff, verificationSummary, lastTestOutput }) {
+async function runIndependentAdversarialReview({
+  endpoint,
+  budget,
+  repoName,
+  issueText,
+  diff,
+  verificationSummary,
+  lastTestOutput,
+  impactSiblings = [],
+  relatedTestExcerpt = '',
+}) {
   const sys = `You are an independent, strict, read-only adversarial code reviewer for ${repoName}.
-Inspect the Issue Description, the proposed git diff, and the verification output.
+Inspect the Issue Description, the proposed git diff, the CodeGraph 1-hop impact/sibling modules, existing test contract excerpts, and the verification output.
 Output ONLY a strict JSON object:
-{"verdict":"APPROVE|REQUEST_CHANGES","issues":["concrete bug, missed edge case, missed sibling/base class, or missing test coverage"]}
-Be rigorous: APPROVE only if the diff cleanly fixes the root cause for ALL cases implied by the issue without regressions or hacky workarounds.`;
+{"verdict":"APPROVE|REQUEST_CHANGES","issues":["concrete bug, missed sibling/caller file, violated existing test contract, or missing edge case"]}
+Be rigorous:
+1. Check whether any untouched sibling/caller/callee file listed in the CodeGraph impact map MUST also be updated to keep the codebase consistent.
+2. Check whether the diff violates any existing API, formatting, serialization, or assertion contract shown in the existing test excerpt.
+3. APPROVE only if the diff cleanly fixes the root cause across ALL affected files without regressions or incomplete workarounds.`;
+
+  const impactBlock = impactSiblings.length
+    ? `\n## CodeGraph Untouched 1-Hop Impact / Sibling Modules\n${impactSiblings.map((s) => `- ${s.file} [${s.relations.join(',')}] symbols=[${s.symbols.join(', ')}]`).join('\n')}`
+    : '';
+  const testBlock = relatedTestExcerpt
+    ? `\n## Existing Repository Test Contract Excerpt\n${relatedTestExcerpt.slice(0, 2600)}`
+    : '';
 
   const user = [
     `## Issue\n${String(issueText || '').slice(0, 5000)}`,
     `\n## Proposed Git Diff\n${String(diff || '').slice(0, 10000)}`,
+    impactBlock,
+    testBlock,
     `\n## Verification Summary\n${String(verificationSummary || '').slice(0, 1200)}`,
     `\n## Last Test Output\n${String(lastTestOutput || '').slice(0, 2500)}`,
   ].join('\n');
@@ -481,9 +506,9 @@ Follow this disciplined engineering workflow:
 1. **Reproduce First**: Immediately use \`run_shell\` (e.g. \`python -c "..."\`, \`go test ./pkg/...\`, or \`npx jest ...\`) to observe the EXACT failure, traceback, or wrong behavior in the live runtime!
 2. **Trace the True Root Cause**: Use \`search_code\`, \`find_files\`, and \`read_file\` (batched in parallel) to trace the full call chain, inherited base classes/mixins, and related modules. Never guess — read the exact code. Also inspect existing test files in the repo to understand conventions and edge cases.
 3. **Minimal, Complete Fix**: Edit or create ONLY production source files via \`edit_file\` / \`create_file\`. Handle all related cases cleanly without breaking backward compatibility.
-4. **Verify Thoroughly**: After your final edit, use \`run_shell\` to confirm:
-   - Your reproduction passes completely (plus extra edge cases you construct);
-   - The relevant existing test suite (\`pytest ...\`, \`./tests/runtests.py ...\`, \`go test ...\`, or \`npx jest/vitest ...\`) passes with 0 regressions!
+4. **Verify Thoroughly & Fast**: After your final edit, use \`run_shell\` with **targeted single-test / single-package invocations** first (e.g. \`pytest path/test.py::TestCls::test_fn -q\`, \`go test ./pkg/... -run TestName\`, \`npx jest file -t name\`) for fast feedback — NEVER run slow background \`sleep\` polling loops! Confirm BOTH:
+   - Your reproduction & edge cases pass completely;
+   - The **existing repository test file(s)** covering your modified modules pass with 0 regressions!
 5. **Review & Submit Promptly**: As soon as your reproduction script AND relevant existing test suite both pass with exit code 0 after your final edit, call \`git_diff\` to verify the patch is clean and minimal, then call \`finish\` immediately — do NOT waste extra turns re-running identical checks.
 6. **Air-Gapped Integrity & Focus**: The test environment is strictly offline (--network none) with truncated git history. NEVER waste turns probing git history (\`git log\`/\`fsck\`/\`reflog\`), parent directories, or network endpoints — focus 100% on reading the relevant code, reproducing the bug, applying your surgical fix, and verifying with local tests.`;
 
@@ -509,6 +534,8 @@ Follow this disciplined engineering workflow:
   const errorCounts = new Map();
   let lastEditTurn = 0;
   let lastPassingTestTurn = 0;
+  let lastPassingRepoSuiteTurn = 0;
+  let repoSuiteNudges = 0;
   let totalTestsRun = 0;
   let lastTestOutput = '';
   let reviewBounces = 0;
@@ -635,32 +662,63 @@ Follow this disciplined engineering workflow:
           const cmd = String(args.command || '').trim();
           if (!cmd || FORBIDDEN_CMD_RE.test(cmd)) {
             resultText = 'Command refused (empty or forbidden operation).';
+          } else if (SLOW_POLL_CMD_RE.test(cmd)) {
+            resultText = 'Command refused: do NOT spawn background `setsid` or `sleep` polling loops. Run a targeted single test function/package directly (e.g. `pytest file.py::test_name -q`, `go test ./pkg -run TestName`, `npx jest file -t name`) for instant synchronous feedback.';
           } else {
             totalTestsRun += 1;
             const modFiles = getModifiedFiles(worktreePath);
-            const tr = await testRunner.run(cmd, { modifiedFiles: modFiles });
+            const wrappedCmd = `PYTHONUNBUFFERED=1 ${cmd}`;
+            const tr = await testRunner.run(wrappedCmd, { modifiedFiles: modFiles });
             lastTestOutput = tr.output.slice(-3000);
             if (tr.ok) {
               lastPassingTestTurn = turn;
+              if (EXISTING_TEST_CMD_RE.test(cmd)) {
+                lastPassingRepoSuiteTurn = turn;
+              }
               resultText = `[EXIT 0 in ${tr.durationMs}ms]\n${tr.output.slice(-7000)}`;
             } else {
               const fp = `shell:${tr.exitCode}:${tr.output.slice(-100)}`;
               const cnt = (errorCounts.get(fp) || 0) + 1;
               errorCounts.set(fp, cnt);
-              resultText = `[EXIT ${tr.exitCode} in ${tr.durationMs}ms]\n${tr.output.slice(-7000)}${cnt >= 2 ? '\n[CIRCUIT BREAKER] Same failure repeated — inspect the traceback/caller/base class deeply instead of repeating.' : ''}`;
+              const timeoutHint = /timed out|ETIMEDOUT|SIGTERM|124/i.test(tr.output)
+                ? '\n[TIMEOUT HINT] That test scope was too broad. Narrow it to a single test file/function (e.g. `-k test_name` or `-run TestName`) for fast feedback!'
+                : '';
+              resultText = `[EXIT ${tr.exitCode} in ${tr.durationMs}ms]\n${tr.output.slice(-7000)}${timeoutHint}${cnt >= 2 ? '\n[CIRCUIT BREAKER] Same failure repeated — inspect the traceback/caller/base class deeply instead of repeating.' : ''}`;
             }
           }
         }
       } else if (fnName === 'finish') {
         const patch = getGitDiff(worktreePath);
+        const modFiles = getModifiedFiles(worktreePath);
         const runnerAlive = hasTestRunner && (typeof testRunner.isHealthy !== 'function' || testRunner.isHealthy());
+        const relatedTests = findRelatedExistingTests({ repoPath: worktreePath, modifiedFiles: modFiles, limit: 5 });
         if (!patch.trim()) {
           resultText = '[STOP GATE REJECTED] git diff is empty. Apply your production fix with edit_file first.';
         } else if (runnerAlive && (totalTestsRun === 0 || lastPassingTestTurn < lastEditTurn)) {
           resultText = '[STOP GATE REJECTED] You have NOT run a passing verification command via run_shell AFTER your latest edit! Run your reproduction + relevant test suite first.';
+        } else if (
+          runnerAlive
+          && relatedTests.length > 0
+          && lastPassingRepoSuiteTurn < lastEditTurn
+          && repoSuiteNudges < 1
+          && maxTurns - turn >= 4
+        ) {
+          repoSuiteNudges += 1;
+          resultText = `[STOP GATE REJECTED — EXISTING SUITE REQUIRED] You only ran ad-hoc commands after your last edit. Run at least one existing repository test file (targeted fast subset) to verify existing contracts & zero regressions before finishing. Related test files found:\n- ${relatedTests.join('\n- ')}`;
         } else {
-          // Stage 2: Independent Read-Only Adversarial Review (max 1 bounce)
+          // Stage 2: Independent Read-Only Adversarial Review with CodeGraph 1-hop Impact + Existing Test Excerpt (max 1 bounce)
           if (reviewBounces < 1 && maxTurns - turn >= 3) {
+            const impactSiblings = findImpactSiblings({ repoPath: worktreePath, modifiedFiles: modFiles, limit: 10 });
+            let relatedTestExcerpt = '';
+            if (relatedTests.length > 0) {
+              try {
+                const firstTestAbs = path.join(worktreePath, relatedTests[0]);
+                if (fs.existsSync(firstTestAbs)) {
+                  const rawT = fs.readFileSync(firstTestAbs, 'utf8');
+                  relatedTestExcerpt = `FILE ${relatedTests[0]} (head):\n${rawT.slice(0, 2400)}`;
+                }
+              } catch {}
+            }
             const rev = await runIndependentAdversarialReview({
               endpoint,
               budget,
@@ -669,6 +727,8 @@ Follow this disciplined engineering workflow:
               diff: patch,
               verificationSummary: args.verification_summary,
               lastTestOutput,
+              impactSiblings,
+              relatedTestExcerpt,
             });
             usages.push(rev.usage);
             writeTrace({ turn, event: 'adversarial_review', verdict: rev.verdict, issues: rev.issues });

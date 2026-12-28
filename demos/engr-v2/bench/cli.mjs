@@ -58,12 +58,15 @@ async function main() {
     const instanceIds = flags['instance-ids']
       ? String(flags['instance-ids']).split(',').map((s) => s.trim()).filter(Boolean)
       : [];
+    const keepImages = Boolean(flags['keep-images']);
     const model = String(flags.model || (benchmark === 'web-faults' ? 'deterministic-kernel' : 'deepseek-chat'));
     const reasoningEffort = String(flags.effort || (benchmark === 'web-faults' ? 'none' : 'high'));
     const variants = String(flags.variants || flags.variant || 'engr').split(',').map((s) => s.trim()).filter(Boolean);
 
     const summaries = [];
-    for (const variant of variants) {
+    for (let vi = 0; vi < variants.length; vi += 1) {
+      const variant = variants[vi];
+      const isLastVariant = vi === variants.length - 1;
       const res = await runBenchmark({
         benchmark,
         subset,
@@ -75,6 +78,7 @@ async function main() {
         ...(globalCapCny !== undefined ? { globalCapCny } : {}),
         workers,
         instanceIds,
+        cleanupImages: !keepImages && isLastVariant,
       });
       summaries.push({
         runId: res.runId,

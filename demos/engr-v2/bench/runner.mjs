@@ -39,6 +39,11 @@ export async function prepareBenchmark({ benchmark, subset = 'smoke', limit = 1,
     if (!mod) throw new Error('swe-verified adapter not yet installed (Batch 3)');
     return mod.prepareSweVerified({ subset, limit, validateGold, benchDataRoot: BENCH_DATA_ROOT });
   }
+  if (benchmark === 'swe-pro') {
+    const mod = await loadOptionalAdapter('./adapters/swe-pro.mjs');
+    if (!mod) throw new Error('swe-pro adapter not yet installed');
+    return mod.prepareSwePro({ subset, limit, benchDataRoot: BENCH_DATA_ROOT });
+  }
   if (benchmark === 'multi-swe') {
     const mod = await loadOptionalAdapter('./adapters/multi-swe.mjs');
     if (!mod) throw new Error('multi-swe adapter not yet installed (Batch 4)');
@@ -63,6 +68,7 @@ export async function runBenchmark({
   globalCapCny = GLOBAL_SESSION_CAP_CNY,
   workers = 1,
   instanceIds = [],
+  cleanupImages = true,
 } = {}) {
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   const runId = `${benchmark}_${variant}_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}_${crypto.randomBytes(2).toString('hex')}`;
@@ -98,6 +104,22 @@ export async function runBenchmark({
       runId,
       workers,
       instanceIds,
+    });
+  } else if (benchmark === 'swe-pro') {
+    const mod = await loadOptionalAdapter('./adapters/swe-pro.mjs');
+    if (!mod) throw new Error('swe-pro adapter not yet installed');
+    outcome = await mod.runSweProBenchmark({
+      subset,
+      limit,
+      variant,
+      model,
+      reasoningEffort,
+      budget,
+      benchDataRoot: BENCH_DATA_ROOT,
+      runDir,
+      runId,
+      instanceIds,
+      cleanupImages,
     });
   } else if (benchmark === 'multi-swe') {
     const mod = await loadOptionalAdapter('./adapters/multi-swe.mjs');
