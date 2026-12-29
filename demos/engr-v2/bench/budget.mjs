@@ -127,9 +127,9 @@ export function createBudgetController({
 
   function reserve({ estInputChars = 4000, maxOutputTokens = 2048 } = {}) {
     const maxCallCny = estimateMaxCallCny({ estInputChars, maxOutputTokens });
-    const global = readGlobalLedger();
+    const globalLedger = readGlobalLedger();
     const projectedRun = runSpentCny + runUnknownReservedCny + runInFlightReservedCny + maxCallCny;
-    const projectedGlobal = Number(global.spentCny || 0) + Number(global.unknownReservedCny || 0) + runInFlightReservedCny + maxCallCny;
+    const projectedGlobal = Number(globalLedger.spentCny || 0) + Number(globalLedger.unknownReservedCny || 0) + runInFlightReservedCny + maxCallCny;
     if (projectedRun > runBudgetCny || projectedGlobal > globalCapCny) {
       tripped = true;
       return {
@@ -151,8 +151,8 @@ export function createBudgetController({
     if (aborted) return emptyUsageSnapshot();
 
     runCalls += 1;
-    const global = readGlobalLedger();
-    global.calls = Number(global.calls || 0) + 1;
+    const globalLedger = readGlobalLedger();
+    globalLedger.calls = Number(globalLedger.calls || 0) + 1;
 
     if (usage && typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
       const rawCached = Number(
@@ -170,8 +170,8 @@ export function createBudgetController({
       runInputTokens += usage.prompt_tokens;
       runOutputTokens += usage.completion_tokens;
       runSpentCny = round6(runSpentCny + cost);
-      global.spentCny = round6(Number(global.spentCny || 0) + cost);
-      writeGlobalLedger(global);
+      globalLedger.spentCny = round6(Number(globalLedger.spentCny || 0) + cost);
+      writeGlobalLedger(globalLedger);
       return {
         usageStatus: 'known',
         tokens: {
@@ -190,8 +190,8 @@ export function createBudgetController({
     // Usage unknown -> NEVER record 0; keep conservative reservation for safety and mark unknown
     runUnknownCalls += 1;
     runUnknownReservedCny = round6(runUnknownReservedCny + reservation.maxCallCny);
-    global.unknownReservedCny = round6(Number(global.unknownReservedCny || 0) + reservation.maxCallCny);
-    writeGlobalLedger(global);
+    globalLedger.unknownReservedCny = round6(Number(globalLedger.unknownReservedCny || 0) + reservation.maxCallCny);
+    writeGlobalLedger(globalLedger);
     return {
       usageStatus: 'unknown',
       tokens: null,

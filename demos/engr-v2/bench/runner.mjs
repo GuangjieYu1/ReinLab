@@ -23,10 +23,12 @@ export const RUNS_DIR = path.join(BENCH_DATA_ROOT, 'runs');
 export const LEDGER_PATH = path.join(BENCH_DATA_ROOT, 'budget-ledger.json');
 export const HARNESS_VERSION = 'reinlab-engr-v1.1.0';
 
-async function loadOptionalAdapter(relPath) {
-  const full = path.join(HERE, relPath);
-  if (!fs.existsSync(full)) return null;
-  return import(full);
+async function loadOptionalAdapter(name) {
+  if (name === 'swe-verified') return import('./adapters/swe-verified.mjs');
+  if (name === 'swe-pro') return import('./adapters/swe-pro.mjs');
+  if (name === 'multi-swe') return import('./adapters/multi-swe.mjs');
+  if (name === 'webarena') return import('./adapters/webarena.mjs');
+  return null;
 }
 
 export async function prepareBenchmark({ benchmark, subset = 'smoke', limit = 1, validateGold = false, app = 'gitea' }) {
@@ -35,22 +37,22 @@ export async function prepareBenchmark({ benchmark, subset = 'smoke', limit = 1,
     return prepareWebFaults({ app });
   }
   if (benchmark === 'swe-verified') {
-    const mod = await loadOptionalAdapter('./adapters/swe-verified.mjs');
+    const mod = await loadOptionalAdapter('swe-verified');
     if (!mod) throw new Error('swe-verified adapter not yet installed (Batch 3)');
     return mod.prepareSweVerified({ subset, limit, validateGold, benchDataRoot: BENCH_DATA_ROOT });
   }
   if (benchmark === 'swe-pro') {
-    const mod = await loadOptionalAdapter('./adapters/swe-pro.mjs');
+    const mod = await loadOptionalAdapter('swe-pro');
     if (!mod) throw new Error('swe-pro adapter not yet installed');
     return mod.prepareSwePro({ subset, limit, benchDataRoot: BENCH_DATA_ROOT });
   }
   if (benchmark === 'multi-swe') {
-    const mod = await loadOptionalAdapter('./adapters/multi-swe.mjs');
+    const mod = await loadOptionalAdapter('multi-swe');
     if (!mod) throw new Error('multi-swe adapter not yet installed (Batch 4)');
     return mod.prepareMultiSwe({ subset, limit, benchDataRoot: BENCH_DATA_ROOT });
   }
   if (benchmark === 'webarena') {
-    const mod = await loadOptionalAdapter('./adapters/webarena.mjs');
+    const mod = await loadOptionalAdapter('webarena');
     if (!mod) throw new Error('webarena adapter not yet installed (Batch 4)');
     return mod.prepareWebArena({ subset, limit, benchDataRoot: BENCH_DATA_ROOT });
   }
@@ -90,7 +92,7 @@ export async function runBenchmark({
       runId,
     });
   } else if (benchmark === 'swe-verified') {
-    const mod = await loadOptionalAdapter('./adapters/swe-verified.mjs');
+    const mod = await loadOptionalAdapter('swe-verified');
     if (!mod) throw new Error('swe-verified adapter not yet installed (Batch 3)');
     outcome = await mod.runSweVerifiedBenchmark({
       subset,
@@ -106,7 +108,7 @@ export async function runBenchmark({
       instanceIds,
     });
   } else if (benchmark === 'swe-pro') {
-    const mod = await loadOptionalAdapter('./adapters/swe-pro.mjs');
+    const mod = await loadOptionalAdapter('swe-pro');
     if (!mod) throw new Error('swe-pro adapter not yet installed');
     outcome = await mod.runSweProBenchmark({
       subset,
@@ -122,7 +124,7 @@ export async function runBenchmark({
       cleanupImages,
     });
   } else if (benchmark === 'multi-swe') {
-    const mod = await loadOptionalAdapter('./adapters/multi-swe.mjs');
+    const mod = await loadOptionalAdapter('multi-swe');
     if (!mod) throw new Error('multi-swe adapter not yet installed (Batch 4)');
     outcome = await mod.runMultiSweBenchmark({
       subset,
@@ -138,7 +140,7 @@ export async function runBenchmark({
       instanceIds,
     });
   } else if (benchmark === 'webarena') {
-    const mod = await loadOptionalAdapter('./adapters/webarena.mjs');
+    const mod = await loadOptionalAdapter('webarena');
     if (!mod) throw new Error('webarena adapter not yet installed (Batch 4)');
     outcome = await mod.runWebArenaBenchmark({
       subset,

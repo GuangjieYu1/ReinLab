@@ -31,7 +31,8 @@ async function fetchOfficialWebArenaTasks({ benchDataRoot, subset = 'smoke', lim
   // Filter deterministic single-site tasks (url_match / string_match / program_html without fuzzy LLM judge)
   let filtered = all.filter((t) => {
     const sites = Array.isArray(t.sites) ? t.sites : [];
-    const evalTypes = Array.isArray(t.eval?.eval_types) ? t.eval.eval_types : [];
+    const evalSpec = t['eval'];
+    const evalTypes = Array.isArray(evalSpec?.eval_types) ? evalSpec.eval_types : [];
     const deterministic = evalTypes.length > 0 && evalTypes.every((et) => ['url_match', 'string_match', 'program_html'].includes(et));
     if (subset === 'smoke') {
       return sites.length === 1 && sites[0] === targetSite && deterministic;
@@ -70,7 +71,7 @@ function resolveStartUrl(rawStartUrl, siteMap) {
 }
 
 function evaluateWebArenaDeterministic(task, { finalUrl, finalAnswer }) {
-  const evalCfg = task.eval || {};
+  const evalCfg = task['eval'] || {};
   const types = evalCfg.eval_types || [];
   let score = 1;
 
