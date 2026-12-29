@@ -19,6 +19,7 @@ const DSH_APP = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harn
 const DSH_ASAR = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar';
 const DSH_CLI = `${DSH_ASAR}/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js`;
 const DSH_MODEL_PATCH = path.join(REPO_ROOT, 'tooling', 'handoff', 'dsh-model-patch.yml');
+const CODEX_BIN = process.env.CODEX_BIN || '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 
 export const BENCHMARK_NAME = 'multi-swe-bench';
 
@@ -268,6 +269,134 @@ async function runHeadlessDshMultiSwe({ worktreePath, issueText, repoName, langu
   };
 }
 
+async function runHeadlessCodexMultiSwe({
+  worktreePath,
+  issueText,
+  repoName,
+  language,
+  model = 'gpt-6.3-astra',
+  reasoningEffort = 'high',
+  logPath,
+  timeoutMs = 1200000,
+}) {
+  if (!fs.existsSync(CODEX_BIN)) {
+    return {
+      ok: false,
+      status: 'infra_error',
+      reason: `Codex CLI not found at ${CODEX_BIN}`,
+      patch: '',
+      topFiles: [],
+      changedFiles: [],
+      usage: { usageStatus: 'unknown', tokens: null, estimatedCostCny: null, reservedCny: 0, rateVersion: RATE_VERSION, budgetTripped: false, calls: 0 },
+      attempts: 0,
+    };
+  }
+
+  const codexModel = String(model || 'gpt-6.3-astra').replace(/^codex\//i, '');
+  const effort = ['low', 'medium', 'high'].includes(String(reasoningEffort || '').toLowerCase())
+    ? String(reasoningEffort).toLowerCase()
+    : 'high';
+  const testHint = language === 'go'
+    ? 'Run `go test ./pkg/...` directly in the workspace (dependencies are pre-downloaded).'
+    : 'Run `./node_modules/.bin/vitest run ...` or `npx jest ...` directly in the workspace (`node_modules` is pre-installed).';
+
+  const prompt = [
+    `You are solving a real GitHub issue in ${language.toUpperCase()} repository ${repoName} (checked out in current working directory).`,
+    `STRICT INTEGRITY RULE: You are in an air-gapped offline benchmark environment. NEVER access GitHub, npm, go proxy, or the internet, and NEVER inspect files outside the current working directory.`,
+    `Read the issue carefully, reproduce it, identify the root cause across all affected files, edit/create ONLY production source files (do NOT leave modifications in test files or untracked temporary files), verify with local tests, and finish.`,
+    testHint,
+    `\n## Issue Description\n${String(issueText || '').slice(0, 11000)}`,
+  ].join('\n\n');
+
+  const codexArgs = [
+    'exec',
+    '--skip-git-repo-check',
+    '--web-search', 'disabled',
+    '-C', worktreePath,
+    '-s', 'workspace-write',
+    '-m', codexModel,
+    '-c', `model_reasoning_effort="${effort}"`,
+    prompt,
+  ];
+
+  const nodeBinDir = path.dirname(process.execPath);
+  const goCacheDir = path.join(os.tmpdir(), 'reinlab-codex-gocache');
+  fs.mkdirSync(goCacheDir, { recursive: true });
+
+  const res = await new Promise((resolve) => {
+    const child = spawn(CODEX_BIN, codexArgs, {
+      cwd: worktreePath,
+      env: {
+        ...process.env,
+        PATH: `${nodeBinDir}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
+        GOCACHE: goCacheDir,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: `${stderr}\n${err.message}` });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+
+  if (logPath) {
+    fs.writeFileSync(logPath, `EXIT=${res.code}\n=== STDOUT ===\n${res.stdout}\n=== STDERR ===\n${res.stderr}\n`, 'utf8');
+  }
+
+  // Keep only production code edits so test edits never collide with official test_patch apply
+  const TEST_RE = /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?)$/i;
+  const preChanged = execFileSync('git', ['diff', '--name-only'], { cwd: worktreePath, encoding: 'utf8' })
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  for (const f of preChanged) {
+    if (TEST_RE.test(f)) {
+      execFileSync('git', ['checkout', '--', f], { cwd: worktreePath, stdio: 'pipe' });
+    }
+  }
+  const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd: worktreePath, encoding: 'utf8' })
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  for (const u of untracked) {
+    if (u === 'node_modules' || u.startsWith('node_modules/')) continue;
+    if (!TEST_RE.test(u)) {
+      execFileSync('git', ['add', '-N', '--', u], { cwd: worktreePath, stdio: 'pipe' });
+    }
+  }
+  const changed = execFileSync('git', ['diff', '--name-only'], { cwd: worktreePath, encoding: 'utf8' })
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const patch = execFileSync('git', ['diff'], { cwd: worktreePath, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+
+  return {
+    ok: Boolean(patch.trim()),
+    status: patch.trim() ? 'patched' : 'patch_failed',
+    rootCause: `Codex CLI exit=${res.code}`,
+    patch,
+    topFiles: changed,
+    changedFiles: changed,
+    // Codex CLI prints only aggregate token count (not input/output split) -> mark unknown per AGENTS.md (never 0)
+    usage: {
+      usageStatus: 'unknown',
+      tokens: null,
+      estimatedCostCny: null,
+      reservedCny: 0,
+      rateVersion: RATE_VERSION,
+      budgetTripped: false,
+      calls: 1,
+    },
+    attempts: 1,
+  };
+}
+
 export async function runMultiSweBenchmark({
   subset = 'smoke',
   limit = 2,
@@ -360,18 +489,28 @@ export async function runMultiSweBenchmark({
           language: inst.language,
           logPath: path.join(runDir, `${inst.instance_id}.dsh.log`),
         })
-        : await runRepairAgent({
-          worktreePath: wtDir,
-          issueText: inst.problem_statement,
-          repoName: inst.repo,
-          variant,
-          model,
-          reasoningEffort,
-          budget,
-          testRunner,
-          maxTurns: 36,
-          tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
-        });
+        : variant === 'codex'
+          ? await runHeadlessCodexMultiSwe({
+            worktreePath: wtDir,
+            issueText: inst.problem_statement,
+            repoName: inst.repo,
+            language: inst.language,
+            model,
+            reasoningEffort,
+            logPath: path.join(runDir, `${inst.instance_id}.codex.log`),
+          })
+          : await runRepairAgent({
+            worktreePath: wtDir,
+            issueText: inst.problem_statement,
+            repoName: inst.repo,
+            variant,
+            model,
+            reasoningEffort,
+            budget,
+            testRunner,
+            maxTurns: 36,
+            tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
+          });
 
       if (!repair.ok || !repair.patch.trim()) {
         const attr = repair.status === 'budget_exhausted' ? 'budget_exhausted' : repair.status === 'infra_error' ? 'infra_error' : 'patch_failed';

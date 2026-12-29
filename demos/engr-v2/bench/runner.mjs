@@ -168,7 +168,7 @@ export async function runBenchmark({
       tier: outcome.tier,
       benchmarkName: outcome.benchmarkName,
       subset: ['smoke', 'curated', 'hard', 'full'].includes(subset) ? subset : 'curated',
-      variant: ['baseline', 'engr', 'dsh'].includes(variant) ? variant : 'engr',
+      variant: ['baseline', 'engr', 'dsh', 'codex'].includes(variant) ? variant : 'engr',
       datasetRevision: outcome.datasetRevision || 'unknown',
       harnessVersion: HARNESS_VERSION,
       model: outcome.model || model,

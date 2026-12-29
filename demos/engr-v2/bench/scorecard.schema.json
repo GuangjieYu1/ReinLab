@@ -93,7 +93,7 @@
         "tier": { "enum": [1, 2, 3] },
         "benchmarkName": { "$ref": "#/$defs/str" },
         "subset": { "enum": ["smoke", "curated", "hard", "full"] },
-        "variant": { "enum": ["baseline", "engr", "dsh"] },
+        "variant": { "enum": ["baseline", "engr", "dsh", "codex"] },
         "datasetRevision": { "$ref": "#/$defs/str" },
         "harnessVersion": { "$ref": "#/$defs/str" },
         "model": { "$ref": "#/$defs/str" },
