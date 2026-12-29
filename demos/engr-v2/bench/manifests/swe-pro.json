@@ -1,0 +1,28 @@
+{
+  "benchmarkName": "swe-bench-pro",
+  "datasetName": "ScaleAI/SWE-bench_Pro",
+  "split": "test",
+  "verifierBaseUrl": "https://raw.githubusercontent.com/scaleapi/SWE-bench_Pro-os/main/v2/tasks",
+  "subsets": {
+    "smoke": {
+      "description": "3-language smoke subset from official SWE-bench Pro HARD-51 (1 Python, 1 Go, 1 JS)",
+      "hfConfig": "hard",
+      "limit": 3
+    },
+    "hard": {
+      "description": "Official ScaleAI SWE-bench Pro HARD-51 subset (round-robin across Python, Go, JS, TS)",
+      "hfConfig": "hard",
+      "limit": 51
+    },
+    "curated": {
+      "description": "Official ScaleAI SWE-bench Pro V2 multi-language curated subset (round-robin across Go, Python, JS, TS)",
+      "hfConfig": "default",
+      "limit": 12
+    },
+    "full": {
+      "description": "Full 642-task official ScaleAI SWE-bench Pro V2 public split",
+      "hfConfig": "default",
+      "limit": 642
+    }
+  }
+}

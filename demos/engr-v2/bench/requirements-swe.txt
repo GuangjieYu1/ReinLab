@@ -1,0 +1,4 @@
+datasets>=3.0.0
+pyarrow>=17.0.0
+swebench>=3.0.0
+docker>=7.0.0

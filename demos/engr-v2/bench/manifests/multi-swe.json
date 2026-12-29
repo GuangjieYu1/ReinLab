@@ -1,0 +1,29 @@
+{
+  "benchmarkName": "multi-swe-bench",
+  "datasetRepo": "ByteDance-Seed/Multi-SWE-bench",
+  "hfBaseUrl": "https://huggingface.co/datasets/ByteDance-Seed/Multi-SWE-bench/resolve/main",
+  "sources": [
+    {
+      "language": "ts",
+      "file": "ts/axios__axios_dataset.jsonl",
+      "fallbackFiles": [
+        "ts/vuejs__core_dataset.jsonl",
+        "ts/colinhacks__zod_dataset.jsonl",
+        "ts/darkreader__darkreader_dataset.jsonl"
+      ]
+    },
+    {
+      "language": "go",
+      "file": "go/zeromicro__go-zero_dataset.jsonl",
+      "fallbackFiles": [
+        "go/gin-gonic__gin_dataset.jsonl",
+        "go/cli__cli_dataset.jsonl"
+      ]
+    }
+  ],
+  "proV2Interface": {
+    "datasetRepo": "ScaleAI/SWE-bench_Pro",
+    "protocol": "harbor-v2",
+    "enabledInV11": false
+  }
+}

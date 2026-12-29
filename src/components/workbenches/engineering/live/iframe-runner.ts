@@ -222,19 +222,19 @@ async function fetchTraffic(projectId?: string): Promise<LiveTrafficItem[]> {
 }
 
 /* Wait until UniApp loading spinner clears AND real /api traffic settles (prevents 0-row false warnings!) */
-async function waitForUiAndTrafficSettle(doc: Document, baseIds: Set<string>, minWaitMs = 450, maxWaitMs = 2800, signal?: AbortSignal) {
+async function waitForUiAndTrafficSettle(doc: Document, baseIds: Set<string>, minWaitMs = 450, maxWaitMs = 2800, signal?: AbortSignal, projectId?: string) {
   const t0 = Date.now();
   await wait(minWaitMs, signal);
   while (Date.now() - t0 < maxWaitMs) {
     const loadingSpin = findVisibleAll(doc, '.ac-spinner, .ac-state').some((el) => /加载中|loading/i.test(el.innerText || ''));
-    const traffic = await fetchTraffic();
+    const traffic = await fetchTraffic(projectId);
     const gotNew = traffic.some((t) => !baseIds.has(t.id));
     if (!loadingSpin && (gotNew || Date.now() - t0 > 1350)) {
       return traffic;
     }
     await wait(240, signal);
   }
-  return fetchTraffic();
+  return fetchTraffic(projectId);
 }
 
 function activePageTitle(doc: Document): string {
@@ -1100,7 +1100,7 @@ export async function runLiveTakeoverTest({
     return { status: 'warning', resultNote: '左侧目标页未就绪或跨域受限', trace };
   }
 
-  const baseTraffic = await fetchTraffic();
+  const baseTraffic = await fetchTraffic(projectId);
   const baseIds = new Set(baseTraffic.map((t) => t.id));
   const restoredInputs: { el: HTMLInputElement; orig: string }[] = [];
   let viewportChanged = false;
@@ -1279,7 +1279,7 @@ export async function runLiveTakeoverTest({
       await wait(240, signal);
     }
 
-    const postTraffic = (await fetchTraffic()).filter((t) => !baseIds.has(t.id));
+    const postTraffic = (await fetchTraffic(projectId)).filter((t) => !baseIds.has(t.id));
     const apiSum = postTraffic.length
       ? postTraffic.slice(0, 2).map((t) => `${t.method} ${t.path.split('?')[0]} → ${t.status} (${t.ms}ms)`).join(' · ')
       : '';
@@ -1318,7 +1318,7 @@ export async function runLiveTakeoverTest({
       onProgress({ caseId: testCase.id, caseTitle: testCase.title, stepIdx: 1, totalSteps: plan.length + 2, label: `切换到「${expected.title || expected.route}」`, action: 'navigate', thought: `当前在「${snap0.pageTitleHint || snap0.url}」，先切到目标页`, status: 'running', detail: `正在进入 ${expected.title || expected.route}`, mode: 'run' });
       const navRes = await navigateIframeToRoute({ iframe, targetRoute: expected.route, targetTitle: expected.title, groupHint: expected.group, onNavigateSurface, signal });
       try { doc = iframe?.contentDocument || doc; win = iframe?.contentWindow || win; } catch {}
-      await waitForUiAndTrafficSettle(doc, baseIds, 450, 2400, signal);
+      await waitForUiAndTrafficSettle(doc, baseIds, 450, 2400, signal, projectId);
       const navSnap = captureDomSnapshot(doc, win).snapshot;
       const navTitlePart = caseTitleSensitive ? ` · 实测 ${titleObservation(navSnap)}` : '';
       trace.push({
@@ -1345,7 +1345,7 @@ export async function runLiveTakeoverTest({
     // 3. Intelligent Recovery Check: If output falls short (e.g. 0 rows / scrollable offscreen / no API traffic captured), summon DeepSeek HIGH to ask: "是不是没滚动或漏操作？"
     for (let rIdx = 0; rIdx < 2; rIdx++) {
       const midSnap = captureDomSnapshot(doc, win).snapshot;
-      const midTraffic = (await fetchTraffic()).filter((t) => !baseIds.has(t.id));
+      const midTraffic = (await fetchTraffic(projectId)).filter((t) => !baseIds.has(t.id));
       const needsScrollOrRecovery = aiRetryNeeded
         || !midSnap.loggedIn
         || midSnap.errorToasts.length > 0
@@ -1386,7 +1386,7 @@ export async function runLiveTakeoverTest({
 
     // 4. Final DeepSeek HIGH Judge on settled DOM & full captured traffic (BEFORE restoring search input!)
     const finalSnap = captureDomSnapshot(doc, win).snapshot;
-    const finalTraffic = (await fetchTraffic()).filter((t) => !baseIds.has(t.id));
+    const finalTraffic = (await fetchTraffic(projectId)).filter((t) => !baseIds.has(t.id));
     onProgress({
       caseId: testCase.id,
       caseTitle: testCase.title,

@@ -1,0 +1,25 @@
+{
+  "benchmarkName": "webarena",
+  "repoUrl": "https://github.com/web-arena-x/webarena",
+  "rawConfigUrl": "https://raw.githubusercontent.com/web-arena-x/webarena/main/config_files/test.raw.json",
+  "defaultSites": {
+    "reddit": {
+      "envVar": "WEBARENA_REDDIT_URL",
+      "defaultUrl": "http://127.0.0.1:9999"
+    },
+    "shopping": {
+      "envVar": "WEBARENA_SHOPPING_URL",
+      "defaultUrl": "http://127.0.0.1:7770"
+    },
+    "shopping_admin": {
+      "envVar": "WEBARENA_SHOPPING_ADMIN_URL",
+      "defaultUrl": "http://127.0.0.1:7780/admin"
+    },
+    "gitlab": {
+      "envVar": "WEBARENA_GITLAB_URL",
+      "defaultUrl": "http://127.0.0.1:8023"
+    }
+  },
+  "smokeSite": "reddit",
+  "smokeLimit": 3
+}

@@ -105,7 +105,18 @@ export interface ChangeOrder {
   pushedAt?: string;
   archived?: boolean;
   archivedAt?: string;
+  verificationFeedback?: VerifyFeedbackItem[];
   messages?: { role: 'user' | 'assistant'; at?: string; text: string }[];
+}
+
+export interface VerifyFeedbackItem {
+  packetId: string;
+  caseId: string;
+  category: VerifyFailureCategory | null;
+  summary: string;
+  assertionIds: string[];
+  status: string;
+  createdAt: string;
 }
 
 export interface TaskFixRound {
@@ -113,9 +124,13 @@ export interface TaskFixRound {
   at: string;
   caseId: string;
   caseTitle: string;
+  packetId?: string;
   reason: string;
   instructions: string;
-  status: 'open' | 'fixed' | string;
+  suspectedFiles?: string[];
+  patchCommit?: string;
+  retestRunId?: string;
+  status: 'open' | 'running' | 'patched' | 'retesting' | 'verified' | 'failed' | 'fixed' | string;
 }
 
 export interface KanbanCard {
@@ -250,9 +265,87 @@ export interface VerifyDecisionChain {
   targetTaskId?: string;
 }
 
+export type VerifyFailureCategory =
+  | 'business_bug'
+  | 'auth_expired'
+  | 'env_jitter'
+  | 'empty_data'
+  | 'selector_drift'
+  | 'spec_ambiguity'
+  | 'code_bug'
+  | 'env_issue'
+  | 'test_issue';
+
+export interface VerifyStep {
+  id: string;
+  label: string;
+  op: 'goto' | 'click' | 'fill' | 'select' | 'check' | 'wait' | 'reload' | 'press_key' | 'assert';
+  effect: 'read' | 'write';
+  target?: {
+    eid?: string;
+    role?: string;
+    name?: string;
+    ariaLabel?: string;
+    placeholder?: string;
+    text?: string;
+    css?: string;
+    testId?: string;
+    scope?: 'page' | 'activeDialog';
+  };
+  value?: string;
+  valueRef?: string;
+  route?: string;
+  timeoutMs?: number;
+  assertionIds: string[];
+}
+
+export interface VerifyAssertion {
+  id: string;
+  kind: 'url' | 'dom' | 'text' | 'number' | 'network' | 'console' | 'layout' | 'persistence';
+  stepId?: string;
+  label: string;
+  target?: Record<string, unknown> | string;
+  field?: string;
+  operator: string;
+  expected: unknown;
+  required?: boolean;
+  timeoutMs?: number;
+}
+
+export interface VerifyPlan {
+  version: 1;
+  caseId: string;
+  revision: number;
+  changeId?: string | null;
+  surfaceId: string;
+  targetRoute: string;
+  steps: VerifyStep[];
+  assertions: VerifyAssertion[];
+  requiresSample: boolean;
+  requiresPersistence: boolean;
+  planHash: string;
+}
+
+export interface AssertionResult {
+  assertionId: string;
+  kind: string;
+  stepId: string | null;
+  label: string;
+  required: boolean;
+  passed: boolean;
+  expected: unknown;
+  actual: unknown;
+  detail: string;
+}
+
 export interface VerifyDiagnosis {
-  category: 'code_bug' | 'env_issue' | 'test_issue' | string;
+  category: VerifyFailureCategory | null | string;
   categoryLabel: string;
+  confidence?: number;
+  ruleIds?: string[];
+  evidenceIds?: string[];
+  reasonCode?: string;
+  reproducible?: boolean;
   summary: string;
   envFindings: string[];
   codeFindings: string[];
@@ -260,6 +353,7 @@ export interface VerifyDiagnosis {
   canAutoFix: boolean;
   fixPlan: string;
   decisionChain?: VerifyDecisionChain;
+  packetId?: string;
   generatedAt?: string;
 }
 
@@ -360,6 +454,9 @@ export interface VerifyTestCase {
   recordingUrl?: string;
   resultNote?: string;
   aiThought?: string;
+  verifyPlan?: VerifyPlan;
+  assertionResults?: AssertionResult[];
+  evidencePacketId?: string;
   triage?: VerifyTriage | null;
   diagnosis?: VerifyDiagnosis;
   lastRunAt?: string;

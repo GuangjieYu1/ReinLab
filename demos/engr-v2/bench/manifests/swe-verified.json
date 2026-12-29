@@ -1,0 +1,42 @@
+{
+  "benchmarkName": "swe-bench-verified",
+  "datasetName": "SWE-bench/SWE-bench_Verified",
+  "split": "test",
+  "subsets": {
+    "smoke": {
+      "description": "Deterministic 2-instance smoke subset from official SWE-bench Verified",
+      "instanceIds": [
+        "astropy__astropy-12907",
+        "sympy__sympy-20590"
+      ]
+    },
+    "curated": {
+      "description": "Frozen 6-repo curated SWE-bench Verified subset (Django, scikit-learn, Astropy, SymPy, pytest, requests)",
+      "instanceIds": [
+        "django__django-10554",
+        "scikit-learn__scikit-learn-25102",
+        "astropy__astropy-12907",
+        "sympy__sympy-20590",
+        "pytest-dev__pytest-10356",
+        "psf__requests-1142"
+      ],
+      "targetRepos": [
+        "django/django",
+        "scikit-learn/scikit-learn",
+        "astropy/astropy",
+        "sympy/sympy",
+        "pytest-dev/pytest",
+        "psf/requests"
+      ],
+      "limit": 6
+    },
+    "hard": {
+      "description": "Hard-only subset from official SWE-bench Verified (strictly >4 hours and 1-4 hours difficulty; zero easy <15m tasks)",
+      "difficulties": [">4 hours", "1-4 hours"],
+      "limit": 45
+    },
+    "full": {
+      "description": "Full 500-instance official SWE-bench Verified test split"
+    }
+  }
+}

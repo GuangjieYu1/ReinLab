@@ -2,11 +2,18 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import process from "node:process";
 
-const PORT = Number(process.env.ENGR_GATEWAY_PORT || 4230);
+const PORT = Number(process.env.ENGR_GATEWAY_PORT || process.env.PORT || 4230);
+const UPSTREAM_PORT = Number(process.env.UPSTREAM_PORT || process.env.ENGR_V2_PORT || 4220);
 const script = resolve("demos/engr-opus/serve.mjs");
 const child = spawn(process.execPath, [script], {
   cwd: process.cwd(),
-  env: { ...process.env, ENGR_GATEWAY_PORT: String(PORT) },
+  env: {
+    ...process.env,
+    PORT: String(PORT),
+    ENGR_GATEWAY_PORT: String(PORT),
+    UPSTREAM_PORT: String(UPSTREAM_PORT),
+    ENGR_V2_PORT: String(UPSTREAM_PORT),
+  },
   stdio: "inherit",
 });
 

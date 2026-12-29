@@ -42,6 +42,16 @@ const STATUS_META: Record<VerifyCaseStatus, { label: string; cls: string }> = {
   pending: { label: '待测', cls: '' },
 };
 
+const CATEGORY_ACTION_META: Record<string, { label: string; route: 'fix_dev' | 'regrill_plan' | 'stay_verify'; cls: string }> = {
+  business_bug: { label: '回流 03 修复', route: 'fix_dev', cls: 'is-accent' },
+  code_bug: { label: '回流 03 修复', route: 'fix_dev', cls: 'is-accent' },
+  auth_expired: { label: '恢复登录并重跑', route: 'stay_verify', cls: '' },
+  env_jitter: { label: '重试本卡', route: 'stay_verify', cls: '' },
+  empty_data: { label: '查看样本要求', route: 'stay_verify', cls: '' },
+  selector_drift: { label: '重新定位并试跑', route: 'stay_verify', cls: '' },
+  spec_ambiguity: { label: '回退 02 拍板', route: 'regrill_plan', cls: 'is-solid' },
+};
+
 const statusOf = (s?: string): VerifyCaseStatus =>
   s === 'passed' || s === 'warning' || s === 'blocker' ? s : 'pending';
 
@@ -269,6 +279,44 @@ export default function EngrVerifyFace({
       toast(r.diagnosis ? `诊断完成：${r.diagnosis.categoryLabel}` : '诊断完成');
     } catch (e) {
       toast(`诊断失败：${errMsg(e)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const executeTriage = async (tc: VerifyTestCase, route: 'fix_dev' | 'regrill_plan' | 'stay_verify') => {
+    if (!pid) return;
+    if (route === 'stay_verify') {
+      const cat = String(tc.diagnosis?.category || '');
+      if (cat === 'auth_expired') {
+        setReloadKey((k) => k + 1);
+        toast('请在左侧受控窗口恢复登录态后点击「拟人实测」重跑', 'warn');
+        return;
+      }
+      if (cat === 'empty_data') {
+        toast('当前环境无可用样本数据（total=0），请先准备测试样本后复测', 'warn');
+        return;
+      }
+      void runCase(tc);
+      return;
+    }
+    setBusyKey(`triage:${tc.id}`);
+    try {
+      const r = await api<{ route?: string; project?: ProjectBundle }>(
+        `/api/projects/${encodeURIComponent(pid)}/verify/cases/${encodeURIComponent(tc.id)}/triage-execute`,
+        { method: 'POST', body: { route } },
+      );
+      if (r.project) onProjectChange(r.project);
+      else await onRefreshProject();
+      if (route === 'fix_dev') {
+        toast(`${tc.id} 根因证据已回流至 03 改码任务卡`, 'ok');
+        onSwitchFace('03');
+      } else if (route === 'regrill_plan') {
+        toast(`${tc.id} 已回退 02 拍板澄清验收口径`, 'ok');
+        onSwitchFace('02');
+      }
+    } catch (e) {
+      toast(`分诊回流受阻：${errMsg(e)}`, 'error');
     } finally {
       setBusyKey(null);
     }
@@ -590,9 +638,38 @@ export default function EngrVerifyFace({
                               <div style={{ display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px solid var(--rh-line-2)', fontSize: 12 }}>
                                 <div><b>预期：</b>{tc.expected}</div>
                                 {tc.diagnosis && (
-                                  <div className="rh-approval">
-                                    <strong>{tc.diagnosis.categoryLabel}：</strong>
-                                    {tc.diagnosis.summary}
+                                  <div className="rh-approval" style={{ display: 'grid', gap: 6 }}>
+                                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                                      <span className={`enlive-badge ${tc.diagnosis.category === 'business_bug' || tc.diagnosis.category === 'code_bug' ? 'is-bad' : 'is-accent'}`}>
+                                        {tc.diagnosis.categoryLabel}
+                                      </span>
+                                      {typeof tc.diagnosis.confidence === 'number' && (
+                                        <span className="enlive-badge">置信度 {Math.round(tc.diagnosis.confidence * 100)}%</span>
+                                      )}
+                                      {tc.diagnosis.reproducible && (
+                                        <span className="enlive-badge is-ink">已复现</span>
+                                      )}
+                                      {tc.diagnosis.packetId && (
+                                        <span className="enlive-badge rh-mono">{tc.diagnosis.packetId}</span>
+                                      )}
+                                    </div>
+                                    <div>{tc.diagnosis.summary}</div>
+                                    {((tc.diagnosis.codeFindings?.length || 0) > 0 || (tc.diagnosis.envFindings?.length || 0) > 0 || (tc.diagnosis.suspectedFiles?.length || 0) > 0) && (
+                                      <details style={{ fontSize: 11.5, color: 'var(--rh-ink-2)' }}>
+                                        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>根因证据摘要</summary>
+                                        <div style={{ display: 'grid', gap: 4, paddingTop: 4 }}>
+                                          {(tc.diagnosis.codeFindings || []).slice(0, 3).map((f, idx) => (
+                                            <div key={`cf-${idx}`}>• 代码/断言：{f}</div>
+                                          ))}
+                                          {(tc.diagnosis.envFindings || []).slice(0, 3).map((f, idx) => (
+                                            <div key={`ef-${idx}`}>• 环境探查：{f}</div>
+                                          ))}
+                                          {(tc.diagnosis.suspectedFiles || []).length > 0 && (
+                                            <div className="rh-mono">• 疑似文件：{(tc.diagnosis.suspectedFiles || []).join(', ')}</div>
+                                          )}
+                                        </div>
+                                      </details>
+                                    )}
                                   </div>
                                 )}
                               </div>
@@ -606,6 +683,16 @@ export default function EngrVerifyFace({
                                   onClick={() => void runCase(tc)}
                                 >
                                   {runningCaseId === tc.id ? '执行中…' : '▶ 拟人实测'}
+                                </button>
+                              )}
+                              {!archiveView && tc.status !== 'passed' && tc.diagnosis?.category && CATEGORY_ACTION_META[String(tc.diagnosis.category)] && (
+                                <button
+                                  type="button"
+                                  className={`rh-btn enlive-btn-sm ${CATEGORY_ACTION_META[String(tc.diagnosis.category)].cls}`}
+                                  disabled={busyKey === `triage:${tc.id}` || Boolean(runningCaseId)}
+                                  onClick={() => void executeTriage(tc, CATEGORY_ACTION_META[String(tc.diagnosis!.category)].route)}
+                                >
+                                  {busyKey === `triage:${tc.id}` ? '处理中…' : CATEGORY_ACTION_META[String(tc.diagnosis.category)].label}
                                 </button>
                               )}
                               {tc.trace?.length ? (

@@ -11,9 +11,9 @@ import { createVerifyPolicyProxy, isBlockedProdHost } from './verify-policy-prox
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const STUDIO_DIST = process.env.ENGR_STUDIO_DIST || path.join(ROOT, 'engr-studio', 'dist');
-const PORT = Number(process.env.PORT || 4230);
+const PORT = Number(process.env.ENGR_GATEWAY_PORT || process.env.PORT || 4230);
 const UP_HOST = '127.0.0.1';
-const UP_PORT = Number(process.env.UPSTREAM_PORT || 4220);
+const UP_PORT = Number(process.env.UPSTREAM_PORT || process.env.ENGR_V2_PORT || 4220);
 const UP = `${UP_HOST}:${UP_PORT}`;
 const REAL_ENV_HOST = process.env.ENGR_REAL_HOST || 'test.boriq.cn';
 
@@ -827,7 +827,7 @@ function rewriteAssetForTestEnv(text, basePrefix, remoteBasePath = '', isCss = f
 
 async function hydrateTestEnvSurfacesFromBackend(pid) {
   try {
-    const resp = await fetch(`http://127.0.0.1:4220/api/projects/${encodeURIComponent(pid)}/test-env/state`, {
+    const resp = await fetch(`http://${UP_HOST}:${UP_PORT}/api/projects/${encodeURIComponent(pid)}/test-env/state`, {
       signal: AbortSignal.timeout(4000),
     });
     if (!resp.ok) return false;
@@ -1494,6 +1494,19 @@ const server = http.createServer(async (req, res) => {
   // Live API traffic inspector endpoint for 04 验收 (project-bucketed!)
   if (pathname === '/api/live-traffic') {
     const qPid = String(parsedReqUrl.searchParams.get('projectId') || '').trim();
+    const qRunId = String(parsedReqUrl.searchParams.get('runId') || '').trim();
+    const qStepId = String(parsedReqUrl.searchParams.get('stepId') || '').trim();
+    const qSince = Number(parsedReqUrl.searchParams.get('sinceMs') || 0);
+    const filterItems = (arr = []) => arr.filter((t) => {
+      if (!t) return false;
+      if (qRunId && t.runId && t.runId !== qRunId) return false;
+      if (qStepId && t.stepId && t.stepId !== qStepId) return false;
+      if (qSince > 0 && t.at) {
+        const ts = Date.parse(String(t.at));
+        if (Number.isFinite(ts) && ts < qSince) return false;
+      }
+      return true;
+    });
     if (req.method === 'DELETE') {
       if (qPid) {
         liveTrafficByProject.set(qPid, []);
@@ -1505,7 +1518,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ ok: true, items: [] }));
     }
     if (qPid && qPid !== LEGACY_BORIQ_PID) {
-      const items = liveTrafficByProject.get(qPid) || [];
+      const items = filterItems(liveTrafficByProject.get(qPid) || []);
       const sbSurfaces = sandboxRegistry.get(qPid) ? [...sandboxRegistry.get(qPid).values()] : [];
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify({ ok: true, projectId: qPid, upstream: 'docker-sandbox', verifyMode: 'local', sandboxSurfaces: sbSurfaces, worktrees: {}, localBackends: {}, items }));
@@ -1513,10 +1526,10 @@ const server = http.createServer(async (req, res) => {
     const wtMap = worktreesStatusMap();
     refreshLocalBackends(false).then((backends) => {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, upstream: REAL_ENV_HOST, verifyMode, worktreeAdminLive: Boolean(wtMap.admin?.live), worktrees: wtMap, localBackends: backends, items: liveTraffic }));
+      res.end(JSON.stringify({ ok: true, upstream: REAL_ENV_HOST, verifyMode, worktreeAdminLive: Boolean(wtMap.admin?.live), worktrees: wtMap, localBackends: backends, items: filterItems(liveTraffic) }));
     }).catch(() => {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, upstream: REAL_ENV_HOST, verifyMode, worktreeAdminLive: Boolean(wtMap.admin?.live), worktrees: wtMap, localBackends: {}, items: liveTraffic }));
+      res.end(JSON.stringify({ ok: true, upstream: REAL_ENV_HOST, verifyMode, worktreeAdminLive: Boolean(wtMap.admin?.live), worktrees: wtMap, localBackends: {}, items: filterItems(liveTraffic) }));
     });
     return;
   }
