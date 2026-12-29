@@ -341,7 +341,7 @@ function getGitDiff(worktreePath) {
   }
 }
 
-async function callChatCompletion({ endpoint, messages, tools = null, budget, maxOutputTokens = 4096 }) {
+async function callChatCompletion({ endpoint, messages, tools = null, budget, maxOutputTokens = 4096, reasoningEffort = 'high' }) {
   const estChars = messages.reduce((s, m) => s + String(m.content || '').length + JSON.stringify(m.tool_calls || '').length, 0) + (tools ? 3200 : 0);
   const resv = budget.reserve({ estInputChars: estChars, maxOutputTokens });
   if (!resv.ok) {
@@ -361,7 +361,9 @@ async function callChatCompletion({ endpoint, messages, tools = null, budget, ma
     bodyObj.tools = tools;
     bodyObj.tool_choice = 'auto';
   }
-  if (endpoint.isLocalGateway) bodyObj.reasoning_effort = 'high';
+  if (endpoint.isLocalGateway && reasoningEffort && reasoningEffort !== 'none') {
+    bodyObj.reasoning_effort = reasoningEffort;
+  }
 
   try {
     const resp = await fetch(endpoint.url, {
@@ -456,6 +458,7 @@ export async function runRepairAgent({
   repoName = '',
   variant = 'engr',
   model = 'opencode-go/deepseek-v4.1-flash',
+  reasoningEffort = 'high',
   budget,
   testRunner = null,
   maxTurns = 40,
@@ -550,6 +553,7 @@ Follow this disciplined engineering workflow:
       tools: TOOL_DEFINITIONS,
       budget,
       maxOutputTokens: 4096,
+      reasoningEffort,
     });
     usages.push(callRes.usage);
 

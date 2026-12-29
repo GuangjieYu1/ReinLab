@@ -246,6 +246,7 @@ export function buildProjectCodeGraph({ project, repoId = '__panorama__' }) {
 
 // ── Benchmark Mode: Full-Repo Multi-Language CodeGraph Indexer & 1-2 Hop Dependency Localizer ──
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|fixtures?|testdata|benchmarks?)(?:\/|$)|(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|test_[^/]+\.py|[^/]+_test\.py)$/i;
+const DOC_DEMO_RE = /(?:^|\/)(?:docs?|examples?|demos?|website|storybook|scripts?|samples?)(?:\/|$)/i;
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'when', 'should', 'would', 'could', 'have', 'been',
   'into', 'does', 'not', 'are', 'was', 'were', 'has', 'had', 'but', 'can', 'will', 'all', 'any', 'use', 'using',
@@ -499,6 +500,11 @@ export function localizeFilesWithCodeGraph({
     // Slight damping on mega __init__.py barrel files unless explicitly mentioned
     if (relLow.endsWith('/__init__.py') && !pathHints.some((p) => p.endsWith('__init__.py'))) {
       score *= 0.45;
+    }
+    // General-purpose damping on documentation, demo, example, and build-script directories
+    // so monorepo docs/examples never outrank real production source modules unless explicitly named
+    if (DOC_DEMO_RE.test(relLow) && !pathHints.some((p) => relLow.includes(p))) {
+      score *= 0.2;
     }
     if (score > 0) lexicalScores.set(rel, score);
   }

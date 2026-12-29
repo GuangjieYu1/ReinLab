@@ -378,6 +378,7 @@ export async function runSweProBenchmark({
           repoName: inst.repo,
           variant,
           model,
+          reasoningEffort,
           budget,
           testRunner: sandbox,
           maxTurns: 40,

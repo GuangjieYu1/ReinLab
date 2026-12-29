@@ -4,16 +4,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { runRepairAgent } from '../../lib/repair-agent.mjs';
-import { emptyUsageSnapshot } from '../budget.mjs';
+import { emptyUsageSnapshot, RATE_VERSION } from '../budget.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '../../../..');
 const MANIFEST_PATH = path.join(HERE, '..', 'manifests', 'multi-swe.json');
 const EVAL_SCRIPT = path.join(HERE, '..', 'harness', 'multi_eval.py');
+const DSH_APP = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness';
+const DSH_ASAR = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar';
+const DSH_CLI = `${DSH_ASAR}/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js`;
+const DSH_MODEL_PATCH = path.join(REPO_ROOT, 'tooling', 'handoff', 'dsh-model-patch.yml');
 
 export const BENCHMARK_NAME = 'multi-swe-bench';
 
@@ -88,6 +93,20 @@ function prewarmDeps({ language, worktreePath, repo, baseCommit, benchDataRoot }
     return '';
   }
   if (language === 'ts') {
+    const nodeBinDir = path.dirname(process.execPath);
+    const fullPath = `${nodeBinDir}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`;
+    // Monorepo / pnpm repos (e.g. vuejs/core) use pnpm's global hardlink store: install directly in worktree in seconds!
+    if (fs.existsSync(path.join(worktreePath, 'pnpm-lock.yaml')) || fs.existsSync(path.join(worktreePath, 'pnpm-workspace.yaml'))) {
+      try {
+        execFileSync('bash', ['-lc', 'CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install --ignore-scripts --no-frozen-lockfile </dev/null || CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install --ignore-scripts </dev/null'], {
+          cwd: worktreePath,
+          env: { ...process.env, PATH: fullPath, CI: 'true', COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
+          stdio: 'pipe',
+          timeout: 300000,
+        });
+        return '';
+      } catch {}
+    }
     const cacheDir = path.join(os.tmpdir(), 'reinlab-bench-dep-cache', safeKey);
     const cachedNm = path.join(cacheDir, 'node_modules');
     if (!fs.existsSync(cachedNm)) {
@@ -97,8 +116,9 @@ function prewarmDeps({ language, worktreePath, repo, baseCommit, benchDataRoot }
         if (fs.existsSync(src)) fs.copyFileSync(src, path.join(cacheDir, f));
       }
       try {
-        execFileSync('bash', ['-lc', 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; npm install --ignore-scripts --no-audit --no-fund'], {
+        execFileSync('bash', ['-lc', 'npm install --ignore-scripts --no-audit --no-fund'], {
           cwd: cacheDir,
+          env: { ...process.env, PATH: fullPath },
           stdio: 'pipe',
           timeout: 300000,
         });
@@ -117,6 +137,7 @@ function prewarmDeps({ language, worktreePath, repo, baseCommit, benchDataRoot }
 
 function createMultiSweTestRunner({ language, worktreePath, benchDataRoot = '', allowedReadPaths = [] }) {
   const isMac = process.platform === 'darwin';
+  const nodeBinDir = path.dirname(process.execPath);
   const denyBench = benchDataRoot ? `(deny file-read* (subpath "${benchDataRoot.replace(/"/g, '')}"))` : '';
   const allowDeps = allowedReadPaths
     .filter(Boolean)
@@ -127,7 +148,7 @@ function createMultiSweTestRunner({ language, worktreePath, benchDataRoot = '', 
     isHealthy: () => true,
     async run(command) {
       const t0 = Date.now();
-      const shellCmd = `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; ${command}`;
+      const shellCmd = `export PATH="${nodeBinDir}:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${command}`;
       try {
         const { stdout, stderr } = isMac
           ? await execFileAsync('sandbox-exec', ['-p', seatbeltProfile, 'bash', '-lc', shellCmd], {
@@ -147,6 +168,103 @@ function createMultiSweTestRunner({ language, worktreePath, benchDataRoot = '', 
       }
     },
     async close() {},
+  };
+}
+
+async function runHeadlessDshMultiSwe({ worktreePath, issueText, repoName, language, logPath, timeoutMs = 1200000 }) {
+  if (!fs.existsSync(DSH_APP) || !fs.existsSync(DSH_ASAR)) {
+    return {
+      ok: false,
+      status: 'infra_error',
+      reason: 'DSH app not installed on host',
+      patch: '',
+      topFiles: [],
+      changedFiles: [],
+      usage: { usageStatus: 'unknown', tokens: null, estimatedCostCny: null, reservedCny: 0, rateVersion: RATE_VERSION, budgetTripped: false, calls: 0 },
+      attempts: 0,
+    };
+  }
+
+  const testHint = language === 'go'
+    ? 'Run `go test ./pkg/...` directly in the workspace (dependencies are pre-downloaded).'
+    : 'Run `npx jest ...` or `npx vitest ...` directly in the workspace (`node_modules` is pre-installed).';
+
+  const prompt = [
+    `You are solving a real GitHub issue in ${language.toUpperCase()} repository ${repoName} (checked out in current working directory).`,
+    `STRICT INTEGRITY RULE: You are in an air-gapped offline benchmark environment. NEVER access GitHub, npm, go proxy, or the internet, and NEVER inspect files outside the current working directory.`,
+    `Read the issue carefully, reproduce it, identify the root cause across all affected files, edit/create ONLY production source files (do NOT leave modifications in test files or untracked temporary files), verify with local tests, and finish.`,
+    testHint,
+    `\n## Issue Description\n${String(issueText || '').slice(0, 11000)}`,
+  ].join('\n\n');
+
+  const dshArgs = [
+    DSH_CLI,
+    '--profile', 'headless',
+    ...(fs.existsSync(DSH_MODEL_PATCH) ? ['--patch', DSH_MODEL_PATCH] : []),
+    '--permission-mode', 'workspace-write',
+    '--approval-policy', 'never',
+    prompt,
+  ];
+
+  const nodeBinDir = path.dirname(process.execPath);
+  const res = await new Promise((resolve) => {
+    const child = spawn(DSH_APP, dshArgs, {
+      cwd: worktreePath,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PATH: `${nodeBinDir}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}` },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: `${stderr}\n${err.message}` });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+
+  if (logPath) {
+    fs.writeFileSync(logPath, `EXIT=${res.code}\n=== STDOUT ===\n${res.stdout}\n=== STDERR ===\n${res.stderr}\n`, 'utf8');
+  }
+
+  // Track newly created production files (ignore node_modules and test files)
+  const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd: worktreePath, encoding: 'utf8' })
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  for (const u of untracked) {
+    if (u === 'node_modules' || u.startsWith('node_modules/')) continue;
+    if (!/(?:^|\/)(?:tests?|__tests__)(?:\/|$)|(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?)$/i.test(u)) {
+      execFileSync('git', ['add', '-N', '--', u], { cwd: worktreePath, stdio: 'pipe' });
+    }
+  }
+  const changed = execFileSync('git', ['diff', '--name-only'], { cwd: worktreePath, encoding: 'utf8' })
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const patch = execFileSync('git', ['diff'], { cwd: worktreePath, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+
+  return {
+    ok: Boolean(patch.trim()),
+    status: patch.trim() ? 'patched' : 'patch_failed',
+    rootCause: `DSH headless exit=${res.code}`,
+    patch,
+    topFiles: changed,
+    changedFiles: changed,
+    usage: {
+      usageStatus: 'unknown',
+      tokens: null,
+      estimatedCostCny: null,
+      reservedCny: 0,
+      rateVersion: RATE_VERSION,
+      budgetTripped: false,
+      calls: 1,
+    },
+    attempts: 1,
   };
 }
 
@@ -234,17 +352,26 @@ export async function runMultiSweBenchmark({
         benchDataRoot,
         allowedReadPaths: cachedNm ? [cachedNm] : [],
       });
-      const repair = await runRepairAgent({
-        worktreePath: wtDir,
-        issueText: inst.problem_statement,
-        repoName: inst.repo,
-        variant,
-        model,
-        budget,
-        testRunner,
-        maxTurns: 36,
-        tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
-      });
+      const repair = variant === 'dsh'
+        ? await runHeadlessDshMultiSwe({
+          worktreePath: wtDir,
+          issueText: inst.problem_statement,
+          repoName: inst.repo,
+          language: inst.language,
+          logPath: path.join(runDir, `${inst.instance_id}.dsh.log`),
+        })
+        : await runRepairAgent({
+          worktreePath: wtDir,
+          issueText: inst.problem_statement,
+          repoName: inst.repo,
+          variant,
+          model,
+          reasoningEffort,
+          budget,
+          testRunner,
+          maxTurns: 36,
+          tracePath: path.join(runDir, `${inst.instance_id}.trace.jsonl`),
+        });
 
       if (!repair.ok || !repair.patch.trim()) {
         const attr = repair.status === 'budget_exhausted' ? 'budget_exhausted' : repair.status === 'infra_error' ? 'infra_error' : 'patch_failed';
@@ -275,9 +402,9 @@ export async function runMultiSweBenchmark({
         fix_patch: repair.patch,
       });
 
-      // Reset worktree cleanly (including any newly created files) while preserving prewarmed node_modules symlink
+      // Reset worktree cleanly (including any newly created files) while preserving prewarmed node_modules (root & monorepo packages)
       execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: wtDir, stdio: 'pipe' });
-      execFileSync('git', ['clean', '-fd', '-e', 'node_modules'], { cwd: wtDir, stdio: 'pipe' });
+      execFileSync('git', ['clean', '-fd', '-e', 'node_modules', '-e', '**/node_modules'], { cwd: wtDir, stdio: 'pipe' });
       const fixPatchFile = path.join(runDir, `${inst.instance_id}.fix.patch`);
       const testPatchFile = path.join(runDir, `${inst.instance_id}.test.patch`);
       fs.writeFileSync(fixPatchFile, repair.patch, 'utf8');

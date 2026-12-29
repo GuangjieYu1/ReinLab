@@ -109,11 +109,12 @@ def cmd_fetch(args):
             files = discover_hf_files(lang)
         except Exception:
             files = []
-        # Prefer well-known medium repos for fast local verification
+        # Prefer well-known multi-repo diversity (round-robin across repos so one repo never dominates)
         preferred = [
             f for f in files
-            if any(k in f.lower() for k in ["zod", "axios", "gin", "go-zero", "cli__cli", "darkreader", "redux", "dayjs"])
-        ] + files
+            if any(k in f.lower() for k in ["darkreader", "vuejs__core", "cli__cli", "go-zero", "zod", "axios", "gin"])
+        ] + [f for f in files if not any(k in f.lower() for k in ["darkreader", "vuejs__core", "cli__cli", "go-zero", "zod", "axios", "gin"])]
+        per_repo_cap = max(1, (per_lang + 1) // 2)
         picked_for_lang = 0
         for rel in preferred:
             if picked_for_lang >= per_lang:
@@ -140,8 +141,9 @@ def cmd_fetch(args):
                 and p["oracle"]["test_patch"]
             ]
             valid.sort(key=lambda p: (0 if len(p["oracle"]["gold_files"]) >= 2 else 1, p["agent"]["instance_id"]))
+            picked_from_repo = 0
             for p in valid:
-                if picked_for_lang >= per_lang:
+                if picked_for_lang >= per_lang or picked_from_repo >= per_repo_cap:
                     break
                 iid = p["agent"]["instance_id"]
                 if iid in oracle_map:
@@ -149,7 +151,8 @@ def cmd_fetch(args):
                 agent_tasks.append(p["agent"])
                 oracle_map[iid] = p["oracle"]
                 picked_for_lang += 1
-            if picked_for_lang > 0 and rel not in used_sources:
+                picked_from_repo += 1
+            if picked_from_repo > 0 and rel not in used_sources:
                 used_sources.append(rel)
 
     if args.limit and args.limit > 0:
@@ -239,17 +242,19 @@ def cmd_eval_patch(args):
                 cur = cur.parent
         target_arg = " ".join(test_files[:4])
         jest_cmd = f"npx jest --config={jest_cfg} {target_arg}" if jest_cfg else f"npx jest {target_arg}"
+        node_dir = str(Path(shutil.which("node")).parent) if shutil.which("node") else "/usr/local/bin"
         shell_cmd = (
-            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
+            f"export PATH=\"{node_dir}:/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
             "if [ ! -d node_modules ]; then "
-            "  if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile --ignore-scripts || npm install --ignore-scripts --no-audit --no-fund; "
-            "  elif [ -f yarn.lock ]; then corepack enable && yarn install --ignore-scripts || npm install --ignore-scripts --no-audit --no-fund; "
+            "  if [ -f pnpm-lock.yaml ]; then pnpm install --ignore-scripts --no-frozen-lockfile || npm install --ignore-scripts --no-audit --no-fund; "
+            "  elif [ -f yarn.lock ]; then yarn install --ignore-scripts || npm install --ignore-scripts --no-audit --no-fund; "
             "  else npm install --ignore-scripts --no-audit --no-fund; fi; "
             "fi && "
-            f"(npx vitest run {target_arg} 2>/dev/null || {jest_cmd})"
+            f"(if [ -x node_modules/.bin/vitest ]; then ./node_modules/.bin/vitest run {target_arg}; "
+            f"elif [ -x node_modules/.bin/jest ]; then {jest_cmd}; "
+            f"else npx vitest run {target_arg} 2>/dev/null || {jest_cmd}; fi)"
         )
-        npx_bin = shutil.which("npx")
-        if npx_bin and (wt / "node_modules").exists():
+        if shutil.which("node") and (wt / "node_modules").exists():
             proc = subprocess.run(["bash", "-lc", shell_cmd], cwd=str(wt), capture_output=True, text=True, timeout=args.timeout_sec)
         else:
             cmd = ["docker", "run", "--rm", "-v", f"{wt}:/repo", "-w", "/repo", "node:22-bookworm-slim", "bash", "-lc", shell_cmd]
